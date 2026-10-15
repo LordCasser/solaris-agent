@@ -1,0 +1,31 @@
+{
+  "research_date": "2026-10-15",
+  "method": "read-only source inspection; no test execution",
+  "repositories": {
+    "pi": {
+      "repository": "earendil-works/pi",
+      "commit": "9a3ca68bda4db67efc506ec114bffe64635e8569"
+    },
+    "grow": {
+      "repository": "LordCasser/grow",
+      "commit": "0a0dd07cd3aa35d39365ae971df8f9b316185c9d"
+    },
+    "cordis": {
+      "repository": "cordiverse/cordis",
+      "commit": "9aa1415af032f9a8f48253e7138a518da0dc7ed0"
+    },
+    "dsh": {
+      "repository": "deepseek-ai/deepseek-harness",
+      "commit": "571902028a75c64c1d767f4ae5fd099485f0ddf0"
+    }
+  },
+  "historical_report": {
+    "pi": "4270522473e677ddba7b093caa0064a3df51d459",
+    "grow": "7b7d56ab98a686223bc659567c79c1363729cd66"
+  },
+  "blog": {
+    "url": "https://earendil.com/posts/pi-durable/",
+    "published": "2026-10-01",
+    "retrieved": "2026-10-15"
+  }
+}
