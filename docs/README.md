@@ -19,6 +19,10 @@
 - [跨项目对照与未决问题](research/comparison-and-open-questions.md)
 - [固定来源清单](research/source-manifest.json)
 
+## 提交历史与软件工程专题
+
+- [DeepSeek Harness：问题演进与架构取舍](research/deepseek-harness/README.md)：Cordis 生命周期、上下文计量/压缩、权限/Subagent、核心运行时与持久化，逐案关联提交、现态代码和测试。
+
 ## 如何阅读
 
 1. **用户要求**仅表示实际提出过的需求。

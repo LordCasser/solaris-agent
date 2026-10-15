@@ -1,0 +1,1308 @@
+{
+  "snapshot": "571902028a75c64c1d767f4ae5fd099485f0ddf0",
+  "note": "Only explicit DSH commit links in these case-study documents. Not all discovered candidate commits; not a claim that every changed file of each commit was exhaustively audited. Titles are retrieval aids, not proof of current behavior.",
+  "count": 118,
+  "commits": [
+    {
+      "sha": "2df41ee1d33afa0ae78c51175e4970a77aa76712",
+      "author_time": "2026-06-15T00:25:17+08:00",
+      "committer_time": "2026-06-15T01:06:13+08:00",
+      "subject": "fix: make the six registration methods atomic under a throwing change-listener (P1-1)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/2df41ee1d33afa0ae78c51175e4970a77aa76712"
+    },
+    {
+      "sha": "6d37b6c33d4d47035fb0de354f6d46eec517635e",
+      "author_time": "2026-06-18T03:12:37+08:00",
+      "committer_time": "2026-06-18T03:12:37+08:00",
+      "subject": "fix(acp): server crashed on connect — drop `export default`, read optional service cwd-independently",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/6d37b6c33d4d47035fb0de354f6d46eec517635e"
+    },
+    {
+      "sha": "7c168fca34f88ca95aa06cc5e441fb24ec0b4350",
+      "author_time": "2026-06-18T03:48:33+08:00",
+      "committer_time": "2026-06-18T03:48:33+08:00",
+      "subject": "fix(acp): address Codex review — strict ctx.get, correct fiber-ownership doc + test",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/7c168fca34f88ca95aa06cc5e441fb24ec0b4350"
+    },
+    {
+      "sha": "d6da8ca29aa027df8928f0cdb60e583899b17fb5",
+      "author_time": "2026-06-26T13:51:01+08:00",
+      "committer_time": "2026-06-26T13:51:01+08:00",
+      "subject": "fix(compact): decide step-alignment from surface tool-pairing, fire compaction pre-step (CBR-001)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/d6da8ca29aa027df8928f0cdb60e583899b17fb5"
+    },
+    {
+      "sha": "1808570933d866ec5c7ceff83181e0456f3ddaf6",
+      "author_time": "2026-06-29T16:56:44+08:00",
+      "committer_time": "2026-06-29T16:56:44+08:00",
+      "subject": "fix(compact): harden summarization convergence",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/1808570933d866ec5c7ceff83181e0456f3ddaf6"
+    },
+    {
+      "sha": "b0eae94fc8062ab66d4776f32e484c2f7eaa1029",
+      "author_time": "2026-06-30T10:56:34+08:00",
+      "committer_time": "2026-06-30T10:56:34+08:00",
+      "subject": "fix pre-step cancellation and compaction convergence",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/b0eae94fc8062ab66d4776f32e484c2f7eaa1029"
+    },
+    {
+      "sha": "f256f3961d834391ac1210d8d84d7211221339a0",
+      "author_time": "2026-07-05T01:54:46+08:00",
+      "committer_time": "2026-07-05T01:54:46+08:00",
+      "subject": "feat(system-prompt): prompt variables, persona-as-section, tool-guidance ownership",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "prompt-assembly-and-cache.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/f256f3961d834391ac1210d8d84d7211221339a0"
+    },
+    {
+      "sha": "3529b3c166955d9bc111a7d7d74873b18b531870",
+      "author_time": "2026-07-12T00:31:46+08:00",
+      "committer_time": "2026-07-12T00:31:46+08:00",
+      "subject": "fix(scope): close final ownership races",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "approval-and-sandbox.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/3529b3c166955d9bc111a7d7d74873b18b531870"
+    },
+    {
+      "sha": "c5b1a7941fa5b78c2992d8c7aac02909f1176116",
+      "author_time": "2026-07-12T08:57:05+08:00",
+      "committer_time": "2026-07-12T08:57:05+08:00",
+      "subject": "fix(scope): harden lifecycle ownership foundation",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/c5b1a7941fa5b78c2992d8c7aac02909f1176116"
+    },
+    {
+      "sha": "02ca71db5755e1a55fffbdd37586eda4749ece2a",
+      "author_time": "2026-07-12T22:39:01+08:00",
+      "committer_time": "2026-07-12T22:39:01+08:00",
+      "subject": "refactor(core): simplify tools prompts and trusted services",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "approval-and-sandbox.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/02ca71db5755e1a55fffbdd37586eda4749ece2a"
+    },
+    {
+      "sha": "06e0450b8d8aae6f107818f4a29667c641af44c9",
+      "author_time": "2026-07-16T15:26:30+08:00",
+      "committer_time": "2026-07-16T15:26:30+08:00",
+      "subject": "fix(token-meter): keep pressure anchors conservative",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/06e0450b8d8aae6f107818f4a29667c641af44c9"
+    },
+    {
+      "sha": "171bae5c20ee23abfafaf7a244e13ce1a2692649",
+      "author_time": "2026-07-16T18:28:31+08:00",
+      "committer_time": "2026-07-16T18:28:31+08:00",
+      "subject": "fix(compact): harden pruning integration (round 2)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/171bae5c20ee23abfafaf7a244e13ce1a2692649"
+    },
+    {
+      "sha": "0d00106fa8a25c148eb67538210104f010cec70d",
+      "author_time": "2026-07-19T17:20:36+08:00",
+      "committer_time": "2026-07-19T17:20:36+08:00",
+      "subject": "fix(session): persist the delegation depth in the session header",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/0d00106fa8a25c148eb67538210104f010cec70d"
+    },
+    {
+      "sha": "3b0b0cefebb82901ed27ef64c0f4ff1d233ff54a",
+      "author_time": "2026-07-20T03:34:19+08:00",
+      "committer_time": "2026-07-20T03:34:19+08:00",
+      "subject": "feat: implement bounded LLM request recovery",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/3b0b0cefebb82901ed27ef64c0f4ff1d233ff54a"
+    },
+    {
+      "sha": "2530bf8aa3bc3fca2fb3a4e2ade0494e556ab1f2",
+      "author_time": "2026-07-20T13:59:18+08:00",
+      "committer_time": "2026-07-20T13:59:18+08:00",
+      "subject": "fix(sandbox): address PR #309 review — TOCTOU direction, denial metadata, shared roots, docs",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "approval-and-sandbox.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/2530bf8aa3bc3fca2fb3a4e2ade0494e556ab1f2"
+    },
+    {
+      "sha": "a0268d25099c50f44b988d9c093af25e0032ca1f",
+      "author_time": "2026-07-21T13:55:22+08:00",
+      "committer_time": "2026-07-21T13:55:22+08:00",
+      "subject": "fix(compact-basic): replay conversation prefix so summarization reuses KV cache",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/a0268d25099c50f44b988d9c093af25e0032ca1f"
+    },
+    {
+      "sha": "5261ebab383a3e33fba7546844bbd023b22f0e16",
+      "author_time": "2026-07-21T16:34:28+08:00",
+      "committer_time": "2026-07-21T16:34:28+08:00",
+      "subject": "fix(compact-basic): fence surface changes only",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/5261ebab383a3e33fba7546844bbd023b22f0e16"
+    },
+    {
+      "sha": "8351cdbe65d51677d96360d415dcae322c72e755",
+      "author_time": "2026-07-21T22:09:19+08:00",
+      "committer_time": "2026-07-21T22:09:19+08:00",
+      "subject": "feat(scope): add scoped-layer storage",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/8351cdbe65d51677d96360d415dcae322c72e755"
+    },
+    {
+      "sha": "1d209932d6e13ffd2c592090c0a43ff9ecea7747",
+      "author_time": "2026-07-21T22:14:49+08:00",
+      "committer_time": "2026-07-21T22:14:49+08:00",
+      "subject": "refactor(scope): migrate tool and prompt layers",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/1d209932d6e13ffd2c592090c0a43ff9ecea7747"
+    },
+    {
+      "sha": "0180cdecd05f13b021569dcd45c9c98feaff4a01",
+      "author_time": "2026-07-22T12:06:42+08:00",
+      "committer_time": "2026-07-22T12:06:42+08:00",
+      "subject": "fix(scope): detach drained entry generations",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/0180cdecd05f13b021569dcd45c9c98feaff4a01"
+    },
+    {
+      "sha": "a2f17d71ed796bf94d6d70384d21a800c3c48423",
+      "author_time": "2026-07-22T10:55:17+08:00",
+      "committer_time": "2026-07-22T14:29:28+08:00",
+      "subject": "fix(vendor/include): config hot-reload keeps the last good tree and its patches",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/a2f17d71ed796bf94d6d70384d21a800c3c48423"
+    },
+    {
+      "sha": "4989494e75733f3c30c6bcbdb2ddbc233e4b985c",
+      "author_time": "2026-07-29T16:45:06+08:00",
+      "committer_time": "2026-07-29T16:45:06+08:00",
+      "subject": "feat(llm): topology event and configurable-provider directory",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/4989494e75733f3c30c6bcbdb2ddbc233e4b985c"
+    },
+    {
+      "sha": "f290a8b8513f82757f0348ac58a655e770ff94ff",
+      "author_time": "2026-07-29T13:58:21+08:00",
+      "committer_time": "2026-07-29T21:15:42+08:00",
+      "subject": "refactor(cli)!: one shared base config with per-surface overlays",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/f290a8b8513f82757f0348ac58a655e770ff94ff"
+    },
+    {
+      "sha": "54f95d7669af550c7c8f986bca223b908a7f1ef6",
+      "author_time": "2026-07-30T15:51:35+08:00",
+      "committer_time": "2026-07-30T15:51:35+08:00",
+      "subject": "fix(llm): atomic route replacement, whole-snapshot requests, and loud credential misses",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/54f95d7669af550c7c8f986bca223b908a7f1ef6"
+    },
+    {
+      "sha": "faac9b4fd5ae5ea68005c8492b36f76529a2085e",
+      "author_time": "2026-07-30T17:40:25+08:00",
+      "committer_time": "2026-07-30T17:40:25+08:00",
+      "subject": "round 1: implement bracket-first manual compaction",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/faac9b4fd5ae5ea68005c8492b36f76529a2085e"
+    },
+    {
+      "sha": "54c60f40791ea798c1b214735e601ce36d9128f2",
+      "author_time": "2026-07-30T23:23:18+08:00",
+      "committer_time": "2026-07-30T23:23:18+08:00",
+      "subject": "fix(llm,settings): refuse post-disposal route replacement and teardown notifications",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/54c60f40791ea798c1b214735e601ce36d9128f2"
+    },
+    {
+      "sha": "ce0aa90c1e1080fe3c85b9b91d02475b773c64ed",
+      "author_time": "2026-07-31T02:00:01+08:00",
+      "committer_time": "2026-07-31T16:20:54+08:00",
+      "subject": "feat(cli): dsh --dump-config / --dump-default-config print the composed tree",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/ce0aa90c1e1080fe3c85b9b91d02475b773c64ed"
+    },
+    {
+      "sha": "195f7fa9af0ff33e75f44e767a23b8e1e8aaa200",
+      "author_time": "2026-07-30T03:11:16+08:00",
+      "committer_time": "2026-08-02T01:25:01+08:00",
+      "subject": "fix(cordis): make config reload transactional",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/195f7fa9af0ff33e75f44e767a23b8e1e8aaa200"
+    },
+    {
+      "sha": "853f4d5cfbd7dd2cb54626556f8f6c80fae37e18",
+      "author_time": "2026-07-30T17:47:48+08:00",
+      "committer_time": "2026-08-02T12:51:08+08:00",
+      "subject": "refactor(subagent): drop host-user authority and split lifecycle publication",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/853f4d5cfbd7dd2cb54626556f8f6c80fae37e18"
+    },
+    {
+      "sha": "59df683ef137de126f267a00fce7e05dea3260f8",
+      "author_time": "2026-08-06T02:50:38+08:00",
+      "committer_time": "2026-08-06T02:50:38+08:00",
+      "subject": "fix(token-meter): bound projection state via logged shadow prices",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/59df683ef137de126f267a00fce7e05dea3260f8"
+    },
+    {
+      "sha": "ed8431cdd025ba08121cf307000a6e2d8014dafa",
+      "author_time": "2026-08-06T19:35:24+08:00",
+      "committer_time": "2026-08-06T19:36:15+08:00",
+      "subject": "fix: projection error",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/ed8431cdd025ba08121cf307000a6e2d8014dafa"
+    },
+    {
+      "sha": "702e2d024a0f6957c785b6f597a28ee53da458aa",
+      "author_time": "2026-08-08T19:29:43+08:00",
+      "committer_time": "2026-08-08T19:29:43+08:00",
+      "subject": "fix(windows): canonicalize native watch paths",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/702e2d024a0f6957c785b6f597a28ee53da458aa"
+    },
+    {
+      "sha": "d769d3cbb7c32cc4f1a4ff32cf5b30af96ea9f34",
+      "author_time": "2026-08-06T13:46:55+08:00",
+      "committer_time": "2026-08-08T20:02:37+08:00",
+      "subject": "feat(subagent): let ancestors interrupt descendants",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/d769d3cbb7c32cc4f1a4ff32cf5b30af96ea9f34"
+    },
+    {
+      "sha": "2dd9af6f4b0b9354c428a3d0822f76068a6d557e",
+      "author_time": "2026-08-08T20:11:01+08:00",
+      "committer_time": "2026-08-08T20:11:01+08:00",
+      "subject": "fix(sandbox): keep read-only strictly zero-grant by dropping the write-allowlist SID from list I",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "approval-and-sandbox.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/2dd9af6f4b0b9354c428a3d0822f76068a6d557e"
+    },
+    {
+      "sha": "441927c5268e1abd2be024d3b5bb69e3869b6f06",
+      "author_time": "2026-08-08T21:55:02+08:00",
+      "committer_time": "2026-08-08T21:55:02+08:00",
+      "subject": "fix(sandbox): drop Authenticated Users from both restricting lists — close the C:\\\\-root escape, CIM unavailable in every confined mode",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "approval-and-sandbox.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/441927c5268e1abd2be024d3b5bb69e3869b6f06"
+    },
+    {
+      "sha": "3a518021f6f16bc5e4e7d5591ba4c6b9ca5f6796",
+      "author_time": "2026-08-08T23:56:00+08:00",
+      "committer_time": "2026-08-08T23:56:00+08:00",
+      "subject": "fix(windows): drain native coverage lifecycles",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/3a518021f6f16bc5e4e7d5591ba4c6b9ca5f6796"
+    },
+    {
+      "sha": "455e6ec583d3bdbc5deebf229af5e0b7b488348e",
+      "author_time": "2026-08-09T16:40:13+08:00",
+      "committer_time": "2026-08-09T16:40:13+08:00",
+      "subject": "fix(hmr): await module watcher readiness",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/455e6ec583d3bdbc5deebf229af5e0b7b488348e"
+    },
+    {
+      "sha": "501c3a8ab68f44628551eeac16332a53e41c94a7",
+      "author_time": "2026-08-10T19:17:37+08:00",
+      "committer_time": "2026-08-10T19:17:37+08:00",
+      "subject": "fix(subagent): pin delegated child approvals to 'never' within the inherited sandbox scope",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/501c3a8ab68f44628551eeac16332a53e41c94a7"
+    },
+    {
+      "sha": "7e3a82eacc5ba8206a70ab187ddea882f8030f76",
+      "author_time": "2026-08-07T17:27:38+08:00",
+      "committer_time": "2026-08-10T23:45:04+08:00",
+      "subject": "refactor(loader): resolve config after injected services",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/7e3a82eacc5ba8206a70ab187ddea882f8030f76"
+    },
+    {
+      "sha": "c598989d0856316e29c143040e657e53114cca6a",
+      "author_time": "2026-08-11T14:17:13+08:00",
+      "committer_time": "2026-08-11T18:00:15+08:00",
+      "subject": "refactor(cmdline): trim the command-line seams to existing interfaces",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/c598989d0856316e29c143040e657e53114cca6a"
+    },
+    {
+      "sha": "82db1515fbbf3c161a62e6a989d4e19fca6dde85",
+      "author_time": "2026-08-06T18:39:28+08:00",
+      "committer_time": "2026-08-20T10:05:16+08:00",
+      "subject": "fix(sandbox): isolate bwrap PID namespace",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "approval-and-sandbox.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/82db1515fbbf3c161a62e6a989d4e19fca6dde85"
+    },
+    {
+      "sha": "42164508c86a37e8da2ca9d213ee9dbfce8353ea",
+      "author_time": "2026-08-24T19:15:30+08:00",
+      "committer_time": "2026-08-24T19:15:30+08:00",
+      "subject": "feat(llm): 在 compaction 中按路由为图片请求压力计价",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/42164508c86a37e8da2ca9d213ee9dbfce8353ea"
+    },
+    {
+      "sha": "5183bc2b652f324a5e30fd52aa70e68e7ce84d92",
+      "author_time": "2026-08-24T19:48:52+08:00",
+      "committer_time": "2026-08-24T19:48:52+08:00",
+      "subject": "fix(compaction): 摘要收缩改按路由价并补齐定价访问路径",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/5183bc2b652f324a5e30fd52aa70e68e7ce84d92"
+    },
+    {
+      "sha": "7c626fb5d2a5ff32542c3bee5b64642d21856b90",
+      "author_time": "2026-08-25T15:13:30+08:00",
+      "committer_time": "2026-08-27T12:00:02+08:00",
+      "subject": "fix(subagent): gate model selection with explicit allowlist",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/7c626fb5d2a5ff32542c3bee5b64642d21856b90"
+    },
+    {
+      "sha": "675efe73f2d83202eccf145f8d9da14905c526d3",
+      "author_time": "2026-08-29T16:09:45+08:00",
+      "committer_time": "2026-08-29T17:37:50+08:00",
+      "subject": "fix: node 24.9 internal issue",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/675efe73f2d83202eccf145f8d9da14905c526d3"
+    },
+    {
+      "sha": "f99b06eaed81d6fe4fc64d44687450e18ef68a67",
+      "author_time": "2026-09-01T03:10:18+08:00",
+      "committer_time": "2026-09-02T04:00:01+08:00",
+      "subject": "feat(session)!: embed assistant streams in format v2",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/f99b06eaed81d6fe4fc64d44687450e18ef68a67"
+    },
+    {
+      "sha": "7e5b72ceee067d91500df0a71aaa415826e57ccf",
+      "author_time": "2026-09-02T02:27:43+08:00",
+      "committer_time": "2026-09-02T04:00:33+08:00",
+      "subject": "fix(session): harden embedded assistant streams",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/7e5b72ceee067d91500df0a71aaa415826e57ccf"
+    },
+    {
+      "sha": "f9870325b276271a992d8b37ba3e331398a25492",
+      "author_time": "2026-09-03T15:44:04+08:00",
+      "committer_time": "2026-09-03T15:44:04+08:00",
+      "subject": "fix(session): validate compaction spans by surface order",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/f9870325b276271a992d8b37ba3e331398a25492"
+    },
+    {
+      "sha": "a84a8da9e19ee3a2f7530c3114c1164248d23755",
+      "author_time": "2026-09-06T02:05:09+08:00",
+      "committer_time": "2026-09-06T02:05:09+08:00",
+      "subject": "refactor(session-format): introduce streaming migration stages",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/a84a8da9e19ee3a2f7530c3114c1164248d23755"
+    },
+    {
+      "sha": "46196d6f9592f40b32975ff64e739ed49039307a",
+      "author_time": "2026-09-06T02:05:27+08:00",
+      "committer_time": "2026-09-06T02:05:27+08:00",
+      "subject": "perf(session-format): stream released v0-to-v2 migrations",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/46196d6f9592f40b32975ff64e739ed49039307a"
+    },
+    {
+      "sha": "ec2f63dbdb896f28ffa5682560b899380649809b",
+      "author_time": "2026-09-06T02:05:40+08:00",
+      "committer_time": "2026-09-06T02:05:40+08:00",
+      "subject": "perf(session-persistence): stream migration publication and verification",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/ec2f63dbdb896f28ffa5682560b899380649809b"
+    },
+    {
+      "sha": "1adcd8203a7a3ef1c7875835d29f7f55347733de",
+      "author_time": "2026-09-06T00:05:26+08:00",
+      "committer_time": "2026-09-06T20:42:43+08:00",
+      "subject": "fix(token-meter): anchor usage after admitted prompt inputs",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/1adcd8203a7a3ef1c7875835d29f7f55347733de"
+    },
+    {
+      "sha": "425a0a55e31e5684bbeb64f336594e2e76316261",
+      "author_time": "2026-09-06T12:19:46+08:00",
+      "committer_time": "2026-09-07T11:09:39+08:00",
+      "subject": "fix(agent-loop): reconcile prompts after retry compaction",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/425a0a55e31e5684bbeb64f336594e2e76316261"
+    },
+    {
+      "sha": "96a1749db6cc0c6912ce90204ac46cb01085e009",
+      "author_time": "2026-09-09T16:52:42+08:00",
+      "committer_time": "2026-09-09T16:52:42+08:00",
+      "subject": "fix(ptc): preserve literal braces in generated SDK prompts",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "prompt-assembly-and-cache.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/96a1749db6cc0c6912ce90204ac46cb01085e009"
+    },
+    {
+      "sha": "e07f41d5fd8ca172287fda0f923b4d1f69c592f3",
+      "author_time": "2026-09-09T17:32:09+08:00",
+      "committer_time": "2026-09-09T17:32:09+08:00",
+      "subject": "Revert #932 transactional Cordis reload changes",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/e07f41d5fd8ca172287fda0f923b4d1f69c592f3"
+    },
+    {
+      "sha": "2abb542a222032b1ad3c5abd7bb65ffffe15b8de",
+      "author_time": "2026-09-09T17:33:32+08:00",
+      "committer_time": "2026-09-09T17:33:32+08:00",
+      "subject": "Adapt current consumers to nontransactional Cordis Loader",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/2abb542a222032b1ad3c5abd7bb65ffffe15b8de"
+    },
+    {
+      "sha": "b5e7fca4a53892b7c26eaca7c7d1fe1b91229fa1",
+      "author_time": "2026-09-10T16:47:50+08:00",
+      "committer_time": "2026-09-10T16:47:50+08:00",
+      "subject": "feat(compaction): record image offload decisions without message replacement",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/b5e7fca4a53892b7c26eaca7c7d1fe1b91229fa1"
+    },
+    {
+      "sha": "debb4b9a9c14e87f0a9bc66c2cd99d8146c30057",
+      "author_time": "2026-09-11T10:56:48+08:00",
+      "committer_time": "2026-09-11T10:56:48+08:00",
+      "subject": "fix(compaction): recover durable image offload in summary requests",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/debb4b9a9c14e87f0a9bc66c2cd99d8146c30057"
+    },
+    {
+      "sha": "73e10fb80c439cb2024709003f1717506fa3f89e",
+      "author_time": "2026-09-11T10:58:36+08:00",
+      "committer_time": "2026-09-11T10:58:36+08:00",
+      "subject": "fix(compaction): preserve summary diagnostics on cancellation",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/73e10fb80c439cb2024709003f1717506fa3f89e"
+    },
+    {
+      "sha": "838da1d07e0552edeef46917708a1cda38a105be",
+      "author_time": "2026-09-12T00:54:12+08:00",
+      "committer_time": "2026-09-12T15:03:01+08:00",
+      "subject": "fix(subprocess): separate process quiescence from caller control streams",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/838da1d07e0552edeef46917708a1cda38a105be"
+    },
+    {
+      "sha": "d06e6b551968410944524d87967e7b5514bfc517",
+      "author_time": "2026-09-14T22:47:56+08:00",
+      "committer_time": "2026-09-14T23:09:06+08:00",
+      "subject": "feat: coordinate profile management through dsh-hmr",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/d06e6b551968410944524d87967e7b5514bfc517"
+    },
+    {
+      "sha": "b77c19c376275cea7e7a2e9f2d41b9cc6850c028",
+      "author_time": "2026-09-15T14:13:57+08:00",
+      "committer_time": "2026-09-15T14:13:57+08:00",
+      "subject": "fix(hmr): retain consecutive profile configuration changes",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/b77c19c376275cea7e7a2e9f2d41b9cc6850c028"
+    },
+    {
+      "sha": "ac2f890291a0c1f5b8bc785fca2ae39005343819",
+      "author_time": "2026-09-16T20:23:44+08:00",
+      "committer_time": "2026-09-16T20:23:44+08:00",
+      "subject": "fix(cordis): dispose only the registered logger exporter",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/ac2f890291a0c1f5b8bc785fca2ae39005343819"
+    },
+    {
+      "sha": "8696ec6cefd31344b9bb86c99369da133e764bd8",
+      "author_time": "2026-09-16T23:55:48+08:00",
+      "committer_time": "2026-09-17T00:00:44+08:00",
+      "subject": "feat(session): fork exact event prefixes with synthetic tail results",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/8696ec6cefd31344b9bb86c99369da133e764bd8"
+    },
+    {
+      "sha": "0fadb08fbdd3316c4605fc4e6be96cb9990b56c6",
+      "author_time": "2026-09-18T14:59:36+08:00",
+      "committer_time": "2026-09-19T19:56:51+08:00",
+      "subject": "fix(compaction): gate pressure on the message budget, not the whole window",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/0fadb08fbdd3316c4605fc4e6be96cb9990b56c6"
+    },
+    {
+      "sha": "555b664b08db05e1cf8eeebb7eb00960ddf785b7",
+      "author_time": "2026-09-18T17:38:59+08:00",
+      "committer_time": "2026-09-19T19:56:53+08:00",
+      "subject": "fix(compaction): reserve configurable 64K pressure headroom",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/555b664b08db05e1cf8eeebb7eb00960ddf785b7"
+    },
+    {
+      "sha": "ec7030afd3643773a96198f9d1c8e9c7fc5e3da1",
+      "author_time": "2026-09-19T12:18:15+08:00",
+      "committer_time": "2026-09-19T19:56:54+08:00",
+      "subject": "fix(compaction): default summary output cap to headroom",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/ec7030afd3643773a96198f9d1c8e9c7fc5e3da1"
+    },
+    {
+      "sha": "1b51a1ad2da163c5ab92b7ec18a1b758de033787",
+      "author_time": "2026-09-20T01:04:50+08:00",
+      "committer_time": "2026-09-20T01:31:52+08:00",
+      "subject": "fix(session): label list projection blocks with their sequence space",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/1b51a1ad2da163c5ab92b7ec18a1b758de033787"
+    },
+    {
+      "sha": "3f7016a4226777b2898eb1919f1527ab9915bbcd",
+      "author_time": "2026-09-21T00:04:06+08:00",
+      "committer_time": "2026-09-21T00:04:06+08:00",
+      "subject": "feat(config): add volatile schemas and watcher-driven updates (#4579)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/3f7016a4226777b2898eb1919f1527ab9915bbcd"
+    },
+    {
+      "sha": "a0f59aac40eb87c6ae297979102602da91bd68c6",
+      "author_time": "2026-09-21T11:53:37+08:00",
+      "committer_time": "2026-09-21T03:53:37Z",
+      "subject": "fix(llm-pi-ai): stop re-parsing streamed tool-call arguments on every delta (#4740)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/a0f59aac40eb87c6ae297979102602da91bd68c6"
+    },
+    {
+      "sha": "35f3abf1fa76a9de9110fb24cb7f489c2ba0d14e",
+      "author_time": "2026-09-21T11:44:37+08:00",
+      "committer_time": "2026-09-21T11:45:03+08:00",
+      "subject": "fix(agent-loop): copy the cancel cause before logging turn/end",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/35f3abf1fa76a9de9110fb24cb7f489c2ba0d14e"
+    },
+    {
+      "sha": "4767528ed8eba96abddf43401e7c134917bbac73",
+      "author_time": "2026-09-21T15:03:20+08:00",
+      "committer_time": "2026-09-21T15:08:10+08:00",
+      "subject": "fix(subagent): await pending descendants during activation disposal",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/4767528ed8eba96abddf43401e7c134917bbac73"
+    },
+    {
+      "sha": "6e38051503e35b56cb384edc0eb7dec4108d7fa2",
+      "author_time": "2026-09-21T15:21:09+08:00",
+      "committer_time": "2026-09-21T15:21:09+08:00",
+      "subject": "fix(subagent): preserve parent answers when cleanup fails",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/6e38051503e35b56cb384edc0eb7dec4108d7fa2"
+    },
+    {
+      "sha": "809e0942b9d233b89f0080fa1efb903d897f0ca5",
+      "author_time": "2026-09-22T01:08:15+08:00",
+      "committer_time": "2026-09-22T01:08:15+08:00",
+      "subject": "fix(session): retire confirmed steering echoes on resync",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/809e0942b9d233b89f0080fa1efb903d897f0ca5"
+    },
+    {
+      "sha": "cfa84ed4e373a2cd8f0068c5169cffeb24e17789",
+      "author_time": "2026-09-22T12:40:07+08:00",
+      "committer_time": "2026-09-22T12:40:07+08:00",
+      "subject": "fix(subprocess-local): contain spill file failures instead of killing the host",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/cfa84ed4e373a2cd8f0068c5169cffeb24e17789"
+    },
+    {
+      "sha": "6a6f350b9437cf24e34a34f39ee4dfd107897d0c",
+      "author_time": "2026-09-19T12:47:40+08:00",
+      "committer_time": "2026-09-25T23:48:44+08:00",
+      "subject": "fix(agent-loop): settle pending tool results before failed steps close",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/6a6f350b9437cf24e34a34f39ee4dfd107897d0c"
+    },
+    {
+      "sha": "8de4e51875d0957fcac4259a0a6a008d3bdffd8c",
+      "author_time": "2026-09-26T00:13:35+08:00",
+      "committer_time": "2026-09-26T00:13:35+08:00",
+      "subject": "fix(session): tolerate a pending-free tool/result during recovery",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/8de4e51875d0957fcac4259a0a6a008d3bdffd8c"
+    },
+    {
+      "sha": "c772c85c173d6727504195f7a3d8546a23de259f",
+      "author_time": "2026-09-26T16:52:54+08:00",
+      "committer_time": "2026-09-26T16:52:54+08:00",
+      "subject": "refactor(agent-team): send directly through Agent inbox steering",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/c772c85c173d6727504195f7a3d8546a23de259f"
+    },
+    {
+      "sha": "a5098110cff77f81a700cc65918dd405e073b939",
+      "author_time": "2026-09-27T15:01:00+08:00",
+      "committer_time": "2026-09-27T15:01:00+08:00",
+      "subject": "refactor(agent-team): stop delivering historical mailbox records",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/a5098110cff77f81a700cc65918dd405e073b939"
+    },
+    {
+      "sha": "9a8d21dfe750845856b46f5fe70a2f6bb0d82f77",
+      "author_time": "2026-09-29T15:58:09+08:00",
+      "committer_time": "2026-09-29T15:58:09+08:00",
+      "subject": "fix(goal-round-driver): withdraw a goal round parked by cancellation",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/9a8d21dfe750845856b46f5fe70a2f6bb0d82f77"
+    },
+    {
+      "sha": "1b1b09e1fbee329aac942b4c9d26dc5c952cf107",
+      "author_time": "2026-09-29T16:57:25+08:00",
+      "committer_time": "2026-09-29T16:57:25+08:00",
+      "subject": "fix(schedule): enforce the caller restriction in the tool layer",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/1b1b09e1fbee329aac942b4c9d26dc5c952cf107"
+    },
+    {
+      "sha": "f899e87a1e02d4fb09207bbaa338ff3f56d8dfaf",
+      "author_time": "2026-09-30T14:28:13+08:00",
+      "committer_time": "2026-09-30T15:25:24+08:00",
+      "subject": "fix(jobs): persist owned job lifecycle timing in sessions",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/f899e87a1e02d4fb09207bbaa338ff3f56d8dfaf"
+    },
+    {
+      "sha": "dbb150ff0e589ec5b34a261c201a853affe71a29",
+      "author_time": "2026-10-02T13:02:47+08:00",
+      "committer_time": "2026-10-02T13:02:47+08:00",
+      "subject": "fix(timeout): end an idle demand the transport abandons",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/dbb150ff0e589ec5b34a261c201a853affe71a29"
+    },
+    {
+      "sha": "99670bab728b8cd3803bf02de29c83937abe58f3",
+      "author_time": "2026-10-02T13:22:19+08:00",
+      "committer_time": "2026-10-02T13:22:19+08:00",
+      "subject": "fix(timeout): keep the deadline reaction per demand",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/99670bab728b8cd3803bf02de29c83937abe58f3"
+    },
+    {
+      "sha": "b1c5f861b6644b9fe61bc703ac89ece473728a89",
+      "author_time": "2026-10-02T00:34:13+08:00",
+      "committer_time": "2026-10-02T13:54:51+08:00",
+      "subject": "fix(hmr): preserve loaded entry identities across manifest changes",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/b1c5f861b6644b9fe61bc703ac89ece473728a89"
+    },
+    {
+      "sha": "a4af361ed79ad3134c45ea442bfb8872513cb5d1",
+      "author_time": "2026-10-03T02:16:21+08:00",
+      "committer_time": "2026-10-03T02:16:21+08:00",
+      "subject": "fix(workflow): keep background workflow runs running after their step closes",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/a4af361ed79ad3134c45ea442bfb8872513cb5d1"
+    },
+    {
+      "sha": "d3c2b3e642fc16eb99405d336ec34aa4e37e57f7",
+      "author_time": "2026-10-03T10:16:11+08:00",
+      "committer_time": "2026-10-03T10:16:11+08:00",
+      "subject": "fix(workflow-run): infer interruption only from crash or fork closers",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/d3c2b3e642fc16eb99405d336ec34aa4e37e57f7"
+    },
+    {
+      "sha": "288a2bd6dcb13e8310eb31cbe65db9ae149bf436",
+      "author_time": "2026-10-04T16:09:45+08:00",
+      "committer_time": "2026-10-04T16:09:45+08:00",
+      "subject": "fix(cordis): adopt effect disposers from their owning fiber",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/288a2bd6dcb13e8310eb31cbe65db9ae149bf436"
+    },
+    {
+      "sha": "14e9bf61cb31189e60e9403c3755f9b53df72a1f",
+      "author_time": "2026-10-05T10:11:58+08:00",
+      "committer_time": "2026-10-05T10:12:31+08:00",
+      "subject": "fix(hmr,skills): contain watcher errors that arrive after close",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/14e9bf61cb31189e60e9403c3755f9b53df72a1f"
+    },
+    {
+      "sha": "6f0174b5a2b5a57fede82c7727ca89daaee01cfb",
+      "author_time": "2026-10-06T00:14:06+08:00",
+      "committer_time": "2026-10-06T00:26:32+08:00",
+      "subject": "fix(subagent): consume accepted input before structured completion",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/6f0174b5a2b5a57fede82c7727ca89daaee01cfb"
+    },
+    {
+      "sha": "df655fd11e4a5651ff6ebb9690a1393de4db70d7",
+      "author_time": "2026-10-05T15:45:07+08:00",
+      "committer_time": "2026-10-06T01:31:51+08:00",
+      "subject": "fix(agent-loop): restore runtime context after compaction before request admission",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/df655fd11e4a5651ff6ebb9690a1393de4db70d7"
+    },
+    {
+      "sha": "9c679b21f491af8fd2fa1ce8a9c9d7819650ee24",
+      "author_time": "2026-10-05T16:58:48+08:00",
+      "committer_time": "2026-10-06T01:31:52+08:00",
+      "subject": "fix(agent-loop): refresh provider context at actual request admission",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md",
+        "core-runtime-and-persistence.md",
+        "prompt-assembly-and-cache.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/9c679b21f491af8fd2fa1ce8a9c9d7819650ee24"
+    },
+    {
+      "sha": "1dbbc59d3eb6ccdf2d01896b311c24208e0ab0c6",
+      "author_time": "2026-10-06T02:45:30+08:00",
+      "committer_time": "2026-10-06T02:46:21+08:00",
+      "subject": "fix(subagent): retain local failures without a durable ending",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/1dbbc59d3eb6ccdf2d01896b311c24208e0ab0c6"
+    },
+    {
+      "sha": "b730d6c0c9a9212a2026b534b0f364725654f64e",
+      "author_time": "2026-10-06T03:07:24+08:00",
+      "committer_time": "2026-10-06T03:07:24+08:00",
+      "subject": "fix(subagent): let parked inboxes stop delaying host completion",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/b730d6c0c9a9212a2026b534b0f364725654f64e"
+    },
+    {
+      "sha": "2be7329142fcfc46d55ecf8503f166ff5d29c639",
+      "author_time": "2026-10-08T12:47:48+08:00",
+      "committer_time": "2026-10-08T12:47:48+08:00",
+      "subject": "fix(jobs): preserve lifecycle order and headless settlement",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/2be7329142fcfc46d55ecf8503f166ff5d29c639"
+    },
+    {
+      "sha": "e3a92c9de51b625142eca63362f81c7db870ce66",
+      "author_time": "2026-10-08T14:57:36+08:00",
+      "committer_time": "2026-10-08T14:57:36+08:00",
+      "subject": "fix(ptc): confine persistent memory and isolate temporary approvals",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "approval-and-sandbox.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/e3a92c9de51b625142eca63362f81c7db870ce66"
+    },
+    {
+      "sha": "bff2d40dee9b29756685193ccc1b80ccfbdfd0b3",
+      "author_time": "2026-10-08T15:13:50+08:00",
+      "committer_time": "2026-10-08T15:13:50+08:00",
+      "subject": "fix(agent-loop): keep shutdown ownership local to the loop",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/bff2d40dee9b29756685193ccc1b80ccfbdfd0b3"
+    },
+    {
+      "sha": "54c13688a853e78aa907ce175dbd39dd700378d8",
+      "author_time": "2026-10-08T16:17:52+08:00",
+      "committer_time": "2026-10-08T16:17:52+08:00",
+      "subject": "fix(jobs): use one durable job id and ordered shutdown",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/54c13688a853e78aa907ce175dbd39dd700378d8"
+    },
+    {
+      "sha": "e493fd40dcfa6397e20e0b92b82b203af2699481",
+      "author_time": "2026-10-08T21:04:58+08:00",
+      "committer_time": "2026-10-08T21:04:58+08:00",
+      "subject": "fix(jobs): use short UUIDs for visible job ids",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/e493fd40dcfa6397e20e0b92b82b203af2699481"
+    },
+    {
+      "sha": "a9afe7620000f3bb933266a0c34548b44678ee63",
+      "author_time": "2026-10-08T23:51:22+08:00",
+      "committer_time": "2026-10-09T00:13:17+08:00",
+      "subject": "feat(subagent): select and restore presets for spawned agents",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/a9afe7620000f3bb933266a0c34548b44678ee63"
+    },
+    {
+      "sha": "1b8a55116e57865474d6057fc405de2eabbc8cdb",
+      "author_time": "2026-10-09T11:29:04+08:00",
+      "committer_time": "2026-10-09T11:29:04+08:00",
+      "subject": "fix(session): claim named Sessions in arrival order before resolving presets",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/1b8a55116e57865474d6057fc405de2eabbc8cdb"
+    },
+    {
+      "sha": "648ab5167e0fcf3aa9eceb417bbef48d147785fe",
+      "author_time": "2026-10-09T12:12:02+08:00",
+      "committer_time": "2026-10-09T12:12:02+08:00",
+      "subject": "refactor(subagent): compose new children through presets",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/648ab5167e0fcf3aa9eceb417bbef48d147785fe"
+    },
+    {
+      "sha": "2075717e2f48f9950f4922b9bc8502c7bae31c79",
+      "author_time": "2026-10-09T13:42:52+08:00",
+      "committer_time": "2026-10-09T13:42:52+08:00",
+      "subject": "docs(cordis): audit cleanup dependency lifetimes as P0",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/2075717e2f48f9950f4922b9bc8502c7bae31c79"
+    },
+    {
+      "sha": "4d9047be2d03710e3e4cfce576bc397389c4be67",
+      "author_time": "2026-10-09T13:46:43+08:00",
+      "committer_time": "2026-10-09T13:46:43+08:00",
+      "subject": "fix(session): retain JSONL resources through provider-triggered teardown",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md",
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/4d9047be2d03710e3e4cfce576bc397389c4be67"
+    },
+    {
+      "sha": "3d89cded59396be6e4a6fd15986776ede5902047",
+      "author_time": "2026-10-09T14:21:29+08:00",
+      "committer_time": "2026-10-09T14:21:29+08:00",
+      "subject": "refactor(jobs): remove launcher shutdown registry",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/3d89cded59396be6e4a6fd15986776ede5902047"
+    },
+    {
+      "sha": "b9863a9e287c84a43ca02c5fe37f960a42786920",
+      "author_time": "2026-10-09T16:43:56+08:00",
+      "committer_time": "2026-10-09T16:43:56+08:00",
+      "subject": "fix(ptc): cancel pending runs when Session policy changes",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "approval-and-sandbox.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/b9863a9e287c84a43ca02c5fe37f960a42786920"
+    },
+    {
+      "sha": "0bec9479aea3651479ea52a7569e2717e6c02d76",
+      "author_time": "2026-10-10T13:07:36+08:00",
+      "committer_time": "2026-10-10T13:08:00+08:00",
+      "subject": "feat(sdk): add explicit persisted session resume",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/0bec9479aea3651479ea52a7569e2717e6c02d76"
+    },
+    {
+      "sha": "36779dcf0998674d6d5bfa74a2cace01a501b2db",
+      "author_time": "2026-10-11T21:53:49+08:00",
+      "committer_time": "2026-10-11T23:25:19+08:00",
+      "subject": "fix(web): keep process-specific values out of the system prompt",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "prompt-assembly-and-cache.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/36779dcf0998674d6d5bfa74a2cace01a501b2db"
+    },
+    {
+      "sha": "59aec39e45f52dea9d50e09e77fc52994bb0ebd8",
+      "author_time": "2026-10-12T15:33:39+08:00",
+      "committer_time": "2026-10-12T15:33:39+08:00",
+      "subject": "docs(cordis): address lifecycle audit review feedback",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/59aec39e45f52dea9d50e09e77fc52994bb0ebd8"
+    },
+    {
+      "sha": "5e9f1340d306bd8bd2b23a0a392c74bf18999ac3",
+      "author_time": "2026-10-12T15:46:03+08:00",
+      "committer_time": "2026-10-12T15:46:03+08:00",
+      "subject": "fix(cordis): align audit evidence and SDK test with current provider",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/5e9f1340d306bd8bd2b23a0a392c74bf18999ac3"
+    },
+    {
+      "sha": "d99d8afa43ae61b05c948ecf30e5dd114a534ebf",
+      "author_time": "2026-10-12T20:56:21+08:00",
+      "committer_time": "2026-10-12T20:56:21+08:00",
+      "subject": "fix(goal): start goal rounds only after progressing descendants settle",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/d99d8afa43ae61b05c948ecf30e5dd114a534ebf"
+    },
+    {
+      "sha": "219be197c9cbecc02de4250d1471d710ba9f660b",
+      "author_time": "2026-10-13T11:12:49+08:00",
+      "committer_time": "2026-10-13T11:12:49+08:00",
+      "subject": "fix(agent-team): inject member identity through required runtime context",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "authority-and-subagents.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/219be197c9cbecc02de4250d1471d710ba9f660b"
+    },
+    {
+      "sha": "b56042399506a4d26c0774ed21b900d3cbfa2edf",
+      "author_time": "2026-10-13T11:25:18+08:00",
+      "committer_time": "2026-10-13T11:25:18+08:00",
+      "subject": "fix(minimal): configure tools and complete image offload recovery",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/b56042399506a4d26c0774ed21b900d3cbfa2edf"
+    },
+    {
+      "sha": "c3689391511e05eafa40bfa411d1c4314f6591fe",
+      "author_time": "2026-10-13T12:22:01+08:00",
+      "committer_time": "2026-10-13T12:26:21+08:00",
+      "subject": "fix(llm): 修复响应转换产生空文本及旧会话重放失败",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/c3689391511e05eafa40bfa411d1c4314f6591fe"
+    },
+    {
+      "sha": "30aa47281d22ad8fbf5c083fa6d03e90c5c2bd7f",
+      "author_time": "2026-10-13T12:58:08+08:00",
+      "committer_time": "2026-10-13T12:58:08+08:00",
+      "subject": "fix(llm): 保留原始协议历史并验证跨协议无损往返",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-runtime-and-persistence.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/30aa47281d22ad8fbf5c083fa6d03e90c5c2bd7f"
+    },
+    {
+      "sha": "879ad372ac96e688d788737d41b3f76d16276878",
+      "author_time": "2026-10-13T22:15:57+08:00",
+      "committer_time": "2026-10-13T22:15:57+08:00",
+      "subject": "feat(hmr): replace plugins whose package files changed during profile recomposition",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "cordis-lifecycle-and-reload.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/879ad372ac96e688d788737d41b3f76d16276878"
+    },
+    {
+      "sha": "33c37200f8df66e6f73739476790afaa3580ef81",
+      "author_time": "2026-10-14T00:12:08+08:00",
+      "committer_time": "2026-10-14T01:32:16+08:00",
+      "subject": "perf(token-meter): keep only system prompts in the context breakdown state",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/33c37200f8df66e6f73739476790afaa3580ef81"
+    },
+    {
+      "sha": "571902028a75c64c1d767f4ae5fd099485f0ddf0",
+      "author_time": "2026-10-14T21:15:15+08:00",
+      "committer_time": "2026-10-14T21:15:15+08:00",
+      "subject": "Merge pull request #6241 from deepseek-harness/worktree/sync-dsh-0.2.1-alpha.3-to-master",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "context-and-compaction.md"
+      ],
+      "url": "https://github.com/deepseek-ai/deepseek-harness/commit/571902028a75c64c1d767f4ae5fd099485f0ddf0"
+    }
+  ]
+}

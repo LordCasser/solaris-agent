@@ -1,0 +1,58 @@
+{
+  "repository": "deepseek-ai/deepseek-harness",
+  "head": "571902028a75c64c1d767f4ae5fd099485f0ddf0",
+  "tracked_remote_master": "571902028a75c64c1d767f4ae5fd099485f0ddf0",
+  "snapshot_date": "2026-10-15",
+  "release_version": "0.2.1-alpha.3",
+  "reachable_commits": 22273,
+  "non_merge_commits": 13664,
+  "first_parent_commits": 2158,
+  "roots": [
+    {
+      "sha": "b67e81ac97647270b3002d78532baf3a5b68cbc3",
+      "commit_time": "2026-06-10T22:58:56+08:00"
+    }
+  ],
+  "method": "Full reachable Git history available. Topic path and symbol searches; selected parent diffs cross-checked with HEAD implementation and regression test sources. Not an exhaustive review of every commit. No upstream tests executed.",
+  "path_search_scopes": {
+    "cordis-lifecycle": [
+      "vendor/cordis",
+      "vendor/loader",
+      "vendor/include",
+      "packages/boot/hmr"
+    ],
+    "context-compaction": [
+      "packages/llm/token-meter",
+      "packages/compaction",
+      "packages/session"
+    ],
+    "prompt": [
+      "packages/core/system-prompt",
+      "packages/context"
+    ],
+    "authority-subagents": [
+      "packages/interaction/user-approval",
+      "packages/interaction/permission-presets",
+      "packages/sandbox",
+      "packages/subagent",
+      "packages/fs/fs-sandbox"
+    ],
+    "core-runtime": [
+      "packages/core/agent-loop",
+      "packages/core/tools",
+      "packages/llm",
+      "packages/session/session-persistence",
+      "packages/session/session-persistence-jsonl",
+      "packages/storage",
+      "packages/jobs"
+    ]
+  },
+  "path_history_nonmerge_counts": {
+    "cordis-lifecycle": 104,
+    "context-compaction": 516,
+    "prompt": 432,
+    "authority-subagents": 992,
+    "core-runtime": 1444
+  },
+  "counts_note": "Topic path counts overlap and are discovery scope only, not numbers of diffs manually audited."
+}

@@ -27,5 +27,13 @@
     "url": "https://earendil.com/posts/pi-durable/",
     "published": "2026-10-01",
     "retrieved": "2026-10-15"
-  }
+  },
+  "deepseek_history_audit": {
+    "snapshot": "571902028a75c64c1d767f4ae5fd099485f0ddf0",
+    "scope_file": "deepseek-harness/history-scope.json",
+    "case_commit_index": "deepseek-harness/referenced-commits.json",
+    "no_tests_executed": true,
+    "note": "Case histories include reversions and current implementation checks; not a complete security audit or exhaustive review of every reachable commit."
+  },
+  "project_scope_clarification": "Solaris requirements and design remain undefined. Research records external patterns, trade-offs and applicability; no Solaris organization recommendation."
 }

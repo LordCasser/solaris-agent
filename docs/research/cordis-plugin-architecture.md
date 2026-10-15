@@ -2,6 +2,8 @@
 
 固定来源：Cordis `9aa1415af032f9a8f48253e7138a518da0dc7ed0`；DeepSeek Harness `571902028a75c64c1d767f4ae5fd099485f0ddf0`。本文分别标记上游框架和应用集成，不把两个版本的实现拼成一个版本。
 
+> 提交历史补充：DSH vendored Cordis 与本页对照的上游 Cordis 并非同一清理实现。请同时阅读 [生命周期与热更新历史审计](deepseek-harness/cordis-lifecycle-and-reload.md)，尤其事务 Loader 的回退及 provider-cleanup 尚未闭合的边界。
+
 ## 1. 名称与关系
 
 **Cordis** 是此处研究的插件/服务生命周期框架。**Chord** 是 Earendil/Pi 仓库的另一个包；Pi Durable 的依赖声明引用 chord，并没有因此变成 Cordis 应用。见 [packages/durable/package.json](https://github.com/earendil-works/pi/blob/9a3ca68bda4db67efc506ec114bffe64635e8569/packages/durable/package.json)、[packages/chord/README.md](https://github.com/earendil-works/pi/blob/9a3ca68bda4db67efc506ec114bffe64635e8569/packages/chord/README.md)。
