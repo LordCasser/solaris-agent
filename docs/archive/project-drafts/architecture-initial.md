@@ -12,7 +12,7 @@
 - **Document / Work Object**：应用状态，不能假定写入即自动进入模型上下文或 UI。
 - **Plugin / Extension**：有不同层次：资源包、提示词/工具贡献、服务生命周期、外部进程协议。名称相同不代表语义相同。
 
-依据：[2026-10-12 历史对照](pi-durable/2026-10-12-pi-durable-grow-report.md)、[原话与讨论演进](pi-durable/discussion-record.md)、[当前代码研究](research/pi-durable-prompts-extensions.md)。
+依据：[2026-10-12 历史对照](../reports/2026-10-12-pi-durable-grow-report.md)、[原话与讨论演进](../../sources/discussions/pi-durable.md)、[当前代码研究](../../research/pi-durable/prompts-and-extensions.md)。
 
 ## 2. 候选分层及边界
 
@@ -39,7 +39,7 @@ Doc 可作为模型工具查询、提示词投影和 UI 订阅的共同状态源
 
 ## 5. 插件与提示词
 
-Pi Durable 提供 conversation 选择的 extension registry；Cordis 提供服务依赖和可撤销 effect 的生命周期；Grow 提供插件资源发现、信任、能力接线与稳定/可变提示词层。三者可以启发不同层面，但不能因此认定必须拼装三套框架。见 [Cordis 研究](research/cordis-plugin-architecture.md)、[Grow 研究](research/grow-prompts-plugins.md)。
+Pi Durable 提供 conversation 选择的 extension registry；Cordis 提供服务依赖和可撤销 effect 的生命周期；Grow 提供插件资源发现、信任、能力接线与稳定/可变提示词层。三者可以启发不同层面，但不能因此认定必须拼装三套框架。见 [Cordis 研究](../../research/cordis/architecture-overview.md)、[Grow 研究](../../research/grow/prompts-and-plugins.md)。
 
 ## 6. 正确性问题清单
 

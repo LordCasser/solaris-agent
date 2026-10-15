@@ -1,34 +1,35 @@
-# 文档导航
+# 调研文档导航
 
-## 需求与初步架构
+本仓库当前保存原始调研和讨论材料。Solaris 的产品需求、技术选型与组织方案尚未确定；以下材料不是已批准设计。
 
-- [前期需求梳理](requirements-discovery.md)：用户明确要求、候选能力、尚缺产品定义。
-- [原始架构分析](architecture-initial.md)：基于讨论重建的概念与边界草图，非已批准设计。
+## 从这里开始
 
-## Pi Durable 原始材料
+| 想看什么 | 入口 |
+|---|---|
+| DSH 踩过哪些坑、为什么修改或回退 | [DeepSeek Harness 历史审计](research/deepseek-harness/README.md) |
+| Cordis 插件运行时自身的演进和边界 | [Cordis 上游研究](research/cordis/README.md) |
+| 各项目如何拆模块、暴露接口、组织插件代码 | [软件工程与代码组织对照](comparisons/software-engineering/README.md) |
+| Pi Durable 的 Plan / Document / Task 与扩展 | [Pi Durable 研究](research/pi-durable/README.md) |
+| Grow 已有的提示词与插件机制 | [Grow 研究](research/grow/README.md) |
+| 当时究竟讨论了什么 | [对话与来源](sources/README.md) |
+| 早期报告和尚未确认的项目草稿 | [历史材料](archive/README.md) |
 
-- [讨论摘录与演进](pi-durable/discussion-record.md)：可访问原话、用户纠正与读取缺口。
-- [2026-10-12 Pi Durable / Grow 原分析报告](pi-durable/2026-10-12-pi-durable-grow-report.md)：保留54 KB原始交付版本；结论属于当时固定提交。
+## 目录规则
 
-## 带代码来源的补充研究（2026-10-15）
+```text
+docs/
+├── research/       按被研究项目归档；实现事实、历史问题与取舍
+├── comparisons/    跨项目对照；真实接口、模块树、可借鉴亮点
+├── sources/        原始讨论摘录、来源与固定版本清单
+└── archive/        早期完整报告和项目草稿；不作为当前方案
+```
 
-- [Pi Durable 提示词与可插拔扩展](research/pi-durable-prompts-extensions.md)
-- [Grow 提示词与插件机制](research/grow-prompts-plugins.md)
-- [Cordis 插件生命周期与 DSH 提示词接线](research/cordis-plugin-architecture.md)
-- [Pi 技术博客的议题到实现地图](research/pi-blog-implementation-map.md)
-- [跨项目对照与未决问题](research/comparison-and-open-questions.md)
-- [固定来源清单](research/source-manifest.json)
+每个专题自己的 README 管理详细目录，顶层只保留入口。后续同一项目的新增研究放进对应项目目录，不继续在 research 根目录堆文件。
 
-## 提交历史与软件工程专题
+## 证据如何读
 
-- [DeepSeek Harness：问题演进与架构取舍](research/deepseek-harness/README.md)：Cordis 生命周期、上下文计量/压缩、权限/Subagent、核心运行时与持久化，逐案关联提交、现态代码和测试。
-
-## 如何阅读
-
-1. **用户要求**仅表示实际提出过的需求。
-2. **源码事实**对应固定commit、文件与尽可能精确的行段。
-3. **历史分析**保留原版本边界；后续研究不覆盖历史记录。
-4. **推论/候选**是讨论材料，不意味着已经采用或完成。
-5. **验证入口**是后续可执行的示例/测试；本轮未运行测试。
-
-原始私有会话链接只有有权访问该会话的人才能打开；仓库内已经保存可读取的相关摘录，不依赖读者必须打开会话。原会话中无法读取的助手长回复明确留缺，不补造全文。
+- 固定 commit 的代码链接说明实际分析版本；历史 commit 与 HEAD 现态会分别核对。
+- 作者记录的理由、代码事实、研究者推论、待复现问题分别标明。
+- “测试证据”表示阅读测试及断言；本轮未运行这些外部项目的测试。
+- 可借鉴点有代价与适用前提，不代表已经决定给 Solaris 采用。
+- 部分原私有会话正文无法读取，留缺已明确；不伪造完整逐字稿。

@@ -10,7 +10,7 @@
 4. “热重载失败会回滚”不能当作统一承诺。当前配置树变更是非事务的；源码模块 replacement 有局部恢复；profile 包文件升级有意停止旧代码、报告失败并等待下一次正确配置。三种流程必须分别对用户报告。
 5. 可独立观察的工程亮点是**明确所有权的注册 API + 实际 Loader 组合测试 + 受控 promise 的时序回归**。Node 私有模块缓存 HMR、任意 YAML 表达式与跨库 volatile schema 则各自引入更强的平台、信任与维护前提。本页不替尚未明确的 Solaris 需求选择架构。
 
-相关总览：[Cordis 插件架构研究](../cordis-plugin-architecture.md)。本页补充失败历史与反例，不替代总览。
+相关总览：[Cordis 插件架构研究](../cordis/architecture-overview.md)。本页补充失败历史与反例，不替代总览。
 
 ## 当前实现分层
 

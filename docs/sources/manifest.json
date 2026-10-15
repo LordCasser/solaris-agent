@@ -21,7 +21,8 @@
   },
   "historical_report": {
     "pi": "4270522473e677ddba7b093caa0064a3df51d459",
-    "grow": "7b7d56ab98a686223bc659567c79c1363729cd66"
+    "grow": "7b7d56ab98a686223bc659567c79c1363729cd66",
+    "path": "docs/archive/reports/2026-10-12-pi-durable-grow-report.md"
   },
   "blog": {
     "url": "https://earendil.com/posts/pi-durable/",
@@ -30,10 +31,17 @@
   },
   "deepseek_history_audit": {
     "snapshot": "571902028a75c64c1d767f4ae5fd099485f0ddf0",
-    "scope_file": "deepseek-harness/history-scope.json",
-    "case_commit_index": "deepseek-harness/referenced-commits.json",
+    "scope_file": "docs/research/deepseek-harness/history-scope.json",
+    "case_commit_index": "docs/research/deepseek-harness/referenced-commits.json",
     "no_tests_executed": true,
     "note": "Case histories include reversions and current implementation checks; not a complete security audit or exhaustive review of every reachable commit."
   },
-  "project_scope_clarification": "Solaris requirements and design remain undefined. Research records external patterns, trade-offs and applicability; no Solaris organization recommendation."
+  "project_scope_clarification": "Solaris requirements and design remain undefined. Research records external patterns, trade-offs and applicability; no Solaris organization recommendation.",
+  "cordis_history_audit": {
+    "snapshot": "9aa1415af032f9a8f48253e7138a518da0dc7ed0",
+    "scope_file": "docs/research/cordis/history-scope.json",
+    "case_commit_index": "docs/research/cordis/referenced-commits.json",
+    "no_tests_executed": true,
+    "note": "Independent upstream study; do not transfer guarantees to DeepSeek Harness vendored Cordis without checking that snapshot."
+  }
 }

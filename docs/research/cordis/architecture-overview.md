@@ -2,7 +2,9 @@
 
 固定来源：Cordis `9aa1415af032f9a8f48253e7138a518da0dc7ed0`；DeepSeek Harness `571902028a75c64c1d767f4ae5fd099485f0ddf0`。本文分别标记上游框架和应用集成，不把两个版本的实现拼成一个版本。
 
-> 提交历史补充：DSH vendored Cordis 与本页对照的上游 Cordis 并非同一清理实现。请同时阅读 [生命周期与热更新历史审计](deepseek-harness/cordis-lifecycle-and-reload.md)，尤其事务 Loader 的回退及 provider-cleanup 尚未闭合的边界。
+> 提交历史补充：DSH vendored Cordis 与本页对照的上游 Cordis 并非同一清理实现。请同时阅读 [生命周期与热更新历史审计](../deepseek-harness/cordis-lifecycle-and-reload.md)，尤其事务 Loader 的回退及 provider-cleanup 尚未闭合的边界。
+
+> 另见 [Cordis 上游独立历史专题](README.md)：从上游实际 parent diff、现态实现和回归代码追踪核心及 Loader/HMR 的演进。
 
 ## 1. 名称与关系
 

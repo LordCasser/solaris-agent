@@ -38,7 +38,7 @@
 
 Chord 当前 README 描述跨进程对象引用、可观察JSON状态、snapshot/delta、principal、热替换与迁移。它与 Pi Durable 自己的 task/storage/extension 职责不同。请看 [packages/chord/README.md](https://github.com/earendil-works/pi/blob/9a3ca68bda4db67efc506ec114bffe64635e8569/packages/chord/README.md)、[packages/chord/docs/spec.md](https://github.com/earendil-works/pi/blob/9a3ca68bda4db67efc506ec114bffe64635e8569/packages/chord/docs/spec.md)。
 
-Cordis 则单列在 [插件架构研究](cordis-plugin-architecture.md)，用其上游源码及 DeepSeek Harness 的实际应用作证据。不要从名称接近推导依赖关系，也不要把 Chord 的能力全部归为 Pi Durable 已暴露的应用功能。
+Cordis 则单列在 [插件架构研究](../cordis/architecture-overview.md)，用其上游源码及 DeepSeek Harness 的实际应用作证据。不要从名称接近推导依赖关系，也不要把 Chord 的能力全部归为 Pi Durable 已暴露的应用功能。
 
 ## 5. 待补的验证
 

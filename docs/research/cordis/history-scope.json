@@ -1,0 +1,14 @@
+{
+  "repository": "cordiverse/cordis",
+  "head": "9aa1415af032f9a8f48253e7138a518da0dc7ed0",
+  "snapshot_date": "2026-10-15",
+  "core_package_version": "4.0.0-rc.11",
+  "reachable_commits": 600,
+  "nonmerge_commits": 600,
+  "first_parent_commits": 600,
+  "roots": [
+    "716d079806b03502657bd0b6eb605c71549f7986"
+  ],
+  "oldest_commit_time": "2022-05-18T02:52:29+08:00",
+  "method": "Read-only historical parent diffs, current source and regression tests. Complete reachable history available; selected problem chains audited, not every diff exhaustively reviewed. No upstream code or tests executed."
+}

@@ -14,7 +14,7 @@
 
 ## 2. 先前明确要求深入理解的问题
 
-2026-10-12 用户指出此前分析“不够具体”，要求聚焦：Pi 的 Plan、Durable Document、主 Agent 与 Subagent / Task 的控制关系。见 [原始讨论摘录](pi-durable/discussion-record.md)。这是明确的研究关注点，尚不等于要求原样移植全部机制。
+2026-10-12 用户指出此前分析“不够具体”，要求聚焦：Pi 的 Plan、Durable Document、主 Agent 与 Subagent / Task 的控制关系。见 [原始讨论摘录](../../sources/discussions/pi-durable.md)。这是明确的研究关注点，尚不等于要求原样移植全部机制。
 
 ## 3. 从讨论提取的候选产品能力
 

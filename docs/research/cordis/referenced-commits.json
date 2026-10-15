@@ -1,0 +1,914 @@
+{
+  "snapshot": "9aa1415af032f9a8f48253e7138a518da0dc7ed0",
+  "note": "Explicit upstream commit links in the case studies and overview. Metadata indexes evidence; it does not prove current behavior or exhaustive review of all files of all 600 commits.",
+  "count": 82,
+  "commits": [
+    {
+      "sha": "413a99911429a9508fc59bbcef0e9bf8727366c4",
+      "author_time": "2024-02-04T01:03:53+08:00",
+      "committer_time": "2024-02-04T01:03:53+08:00",
+      "subject": "feat: add cli, loader, hmr packages",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/413a99911429a9508fc59bbcef0e9bf8727366c4"
+    },
+    {
+      "sha": "957e74d9ade9da0f6e51c3f43830a38392858ab4",
+      "author_time": "2024-02-07T23:36:04+08:00",
+      "committer_time": "2024-02-07T23:36:12+08:00",
+      "subject": "fix(core): fix effect disposal from outer context, fix #8",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/957e74d9ade9da0f6e51c3f43830a38392858ab4"
+    },
+    {
+      "sha": "a763e1c87c40da112a44ba8cee86cd0b55df0d57",
+      "author_time": "2024-02-23T02:36:12+08:00",
+      "committer_time": "2024-02-23T02:36:12+08:00",
+      "subject": "feat(core): support `Context.isolate` for service isolation",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/a763e1c87c40da112a44ba8cee86cd0b55df0d57"
+    },
+    {
+      "sha": "0fb99bd4812c94711ea46b06f21754faa56851e6",
+      "author_time": "2024-05-12T15:52:57+08:00",
+      "committer_time": "2024-05-12T15:52:57+08:00",
+      "subject": "feat(loader): support internal based module loader",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/0fb99bd4812c94711ea46b06f21754faa56851e6"
+    },
+    {
+      "sha": "28c5bfcee6d2eafa3fad2485d2c681a2bd54a13a",
+      "author_time": "2024-05-29T04:25:50+08:00",
+      "committer_time": "2024-05-29T04:25:50+08:00",
+      "subject": "feat(loader): support experimental cjs-esm dedup",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/28c5bfcee6d2eafa3fad2485d2c681a2bd54a13a"
+    },
+    {
+      "sha": "6688d23d344f8a8789e0b59e20cc37408cbf8434",
+      "author_time": "2024-05-29T23:38:11+08:00",
+      "committer_time": "2024-05-29T23:38:11+08:00",
+      "subject": "feat(loader): initial support for !!js",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/6688d23d344f8a8789e0b59e20cc37408cbf8434"
+    },
+    {
+      "sha": "5589bca52f30c0b43dd17290a2aa6d082fdac0e3",
+      "author_time": "2024-08-15T11:42:11+08:00",
+      "committer_time": "2024-08-15T11:42:11+08:00",
+      "subject": "feat(cordis): cancel with invalid config",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/5589bca52f30c0b43dd17290a2aa6d082fdac0e3"
+    },
+    {
+      "sha": "ead7215a98f8b28cb486462b40d35ee2d9d85aca",
+      "author_time": "2024-08-25T11:02:57+08:00",
+      "committer_time": "2024-08-25T11:02:57+08:00",
+      "subject": "fix(hmr): require --expose-internals for hmr",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/ead7215a98f8b28cb486462b40d35ee2d9d85aca"
+    },
+    {
+      "sha": "d5f17865a38568ae9f63d81bdea607860f3b60b3",
+      "author_time": "2024-11-02T22:46:19+08:00",
+      "committer_time": "2024-11-02T22:46:19+08:00",
+      "subject": "refa: migrate to pure esm",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/d5f17865a38568ae9f63d81bdea607860f3b60b3"
+    },
+    {
+      "sha": "016f705436ecec6738b1083db1efc0a955ffa68c",
+      "author_time": "2024-11-09T12:54:42+08:00",
+      "committer_time": "2024-11-09T12:54:42+08:00",
+      "subject": "feat: support generator effect",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/016f705436ecec6738b1083db1efc0a955ffa68c"
+    },
+    {
+      "sha": "61ac1121793a9300c20caa0b9c89ba9fdf5f07dd",
+      "author_time": "2024-11-09T12:54:51+08:00",
+      "committer_time": "2024-11-09T12:54:51+08:00",
+      "subject": "feat: dispose in reverse order",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/61ac1121793a9300c20caa0b9c89ba9fdf5f07dd"
+    },
+    {
+      "sha": "da109338f9931e453c0749f9ea6f7931efa1b093",
+      "author_time": "2024-11-30T23:23:53+08:00",
+      "committer_time": "2024-11-30T23:23:53+08:00",
+      "subject": "feat: support effect returning iterable of disposables",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/da109338f9931e453c0749f9ea6f7931efa1b093"
+    },
+    {
+      "sha": "566aee7fed39de9ed2be0754cb6e2fd0c4c835b2",
+      "author_time": "2025-03-23T01:35:27Z",
+      "committer_time": "2025-03-23T09:35:27+08:00",
+      "subject": "fix: DisposableList using `this.sn` in callback is not safe (#22)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/566aee7fed39de9ed2be0754cb6e2fd0c4c835b2"
+    },
+    {
+      "sha": "1d2b0da0950317140fe0fdf742c6fad3c43c312f",
+      "author_time": "2025-03-25T12:16:00+08:00",
+      "committer_time": "2025-03-25T12:16:00+08:00",
+      "subject": "refa: loader/patch-context event",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/1d2b0da0950317140fe0fdf742c6fad3c43c312f"
+    },
+    {
+      "sha": "d6f04a042ba52d13d69beef2880fdcb55883b6fb",
+      "author_time": "2025-03-26T03:40:34+08:00",
+      "committer_time": "2025-03-26T03:40:34+08:00",
+      "subject": "feat: initial support for async effects",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/d6f04a042ba52d13d69beef2880fdcb55883b6fb"
+    },
+    {
+      "sha": "d7fc02d072e09bdd5f100c1874ffe77bd40afea9",
+      "author_time": "2025-03-26T12:01:15+08:00",
+      "committer_time": "2025-03-26T12:01:15+08:00",
+      "subject": "feat: handle error for async effects",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/d7fc02d072e09bdd5f100c1874ffe77bd40afea9"
+    },
+    {
+      "sha": "78c7ca4bf11a64cf5589aee3cb6bb1a5e8988db3",
+      "author_time": "2025-03-26T12:14:47+08:00",
+      "committer_time": "2025-03-26T12:14:47+08:00",
+      "subject": "fix: handle async effect rejections",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/78c7ca4bf11a64cf5589aee3cb6bb1a5e8988db3"
+    },
+    {
+      "sha": "776367f45696974a65db8785e46f1e8c7ed77263",
+      "author_time": "2025-03-28T04:31:13+08:00",
+      "committer_time": "2025-03-28T04:31:13+08:00",
+      "subject": "feat: cached service store for disposition",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/776367f45696974a65db8785e46f1e8c7ed77263"
+    },
+    {
+      "sha": "4a526ea5992a243076166071ffecad46e597b704",
+      "author_time": "2025-04-01T22:00:24+08:00",
+      "committer_time": "2025-04-01T22:00:24+08:00",
+      "subject": "feat: add UNLOADING state",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/4a526ea5992a243076166071ffecad46e597b704"
+    },
+    {
+      "sha": "c21bb22737eaad1185b72ac60b9619fa8971c806",
+      "author_time": "2025-04-02T20:23:08+08:00",
+      "committer_time": "2025-04-02T20:23:08+08:00",
+      "subject": "feat: support fiber = await ctx.plugin()",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/c21bb22737eaad1185b72ac60b9619fa8971c806"
+    },
+    {
+      "sha": "9d3962832000d7311968a4f06e66f1c9053b7b05",
+      "author_time": "2025-04-02T20:45:55+08:00",
+      "committer_time": "2025-04-02T20:45:55+08:00",
+      "subject": "refa: adjust exports",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/9d3962832000d7311968a4f06e66f1c9053b7b05"
+    },
+    {
+      "sha": "667a899ade3a81af9a5e70a23fb58546c2002faf",
+      "author_time": "2025-04-03T02:01:46+08:00",
+      "committer_time": "2025-04-03T02:01:46+08:00",
+      "subject": "feat: rework inject checker",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/667a899ade3a81af9a5e70a23fb58546c2002faf"
+    },
+    {
+      "sha": "5b922feb256af596cc4c91a5656cbbc576bff6d5",
+      "author_time": "2025-04-03T14:16:31+08:00",
+      "committer_time": "2025-04-03T14:16:31+08:00",
+      "subject": "feat: set / provide semantics",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/5b922feb256af596cc4c91a5656cbbc576bff6d5"
+    },
+    {
+      "sha": "1c4db194e2479cc66ed378f4873bbe627a24ea14",
+      "author_time": "2025-04-03T17:06:04+08:00",
+      "committer_time": "2025-04-03T17:06:04+08:00",
+      "subject": "feat: reflect.notify",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/1c4db194e2479cc66ed378f4873bbe627a24ea14"
+    },
+    {
+      "sha": "e3545f75a735d7fa574c748e8154fc4445196dd6",
+      "author_time": "2025-04-03T22:40:27+08:00",
+      "committer_time": "2025-04-03T22:40:27+08:00",
+      "subject": "feat: fiber version lock",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/e3545f75a735d7fa574c748e8154fc4445196dd6"
+    },
+    {
+      "sha": "3315005cc6d2a1a98c01012167e75566d9837a9c",
+      "author_time": "2025-05-31T00:58:22+08:00",
+      "committer_time": "2025-05-31T00:58:22+08:00",
+      "subject": "fix: allow service self access",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/3315005cc6d2a1a98c01012167e75566d9837a9c"
+    },
+    {
+      "sha": "9e09d745cb6fca10823074922ffd5ce4d8e5d7ff",
+      "author_time": "2025-06-01T00:08:47+08:00",
+      "committer_time": "2025-06-01T00:08:47+08:00",
+      "subject": "fix: service always await for dep dispose",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/9e09d745cb6fca10823074922ffd5ce4d8e5d7ff"
+    },
+    {
+      "sha": "c16111d442535ea33860b320ba30838925840303",
+      "author_time": "2025-06-05T05:01:07Z",
+      "committer_time": "2025-07-07T00:02:37+08:00",
+      "subject": "refa: move node-specific logic to cli package",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/c16111d442535ea33860b320ba30838925840303"
+    },
+    {
+      "sha": "63a9ec55486ad9def8077708310f1a91599ba9ed",
+      "author_time": "2025-08-30T17:25:49+08:00",
+      "committer_time": "2025-08-30T17:25:49+08:00",
+      "subject": "refa: delims move to isolate",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/63a9ec55486ad9def8077708310f1a91599ba9ed"
+    },
+    {
+      "sha": "9797afb8a21852d0e27daca419eaf737bb2f33c3",
+      "author_time": "2026-03-24T23:34:29+08:00",
+      "committer_time": "2026-03-24T23:34:29+08:00",
+      "subject": "fix(loader): do not write config if loader itself is disposed",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/9797afb8a21852d0e27daca419eaf737bb2f33c3"
+    },
+    {
+      "sha": "a20ca9732306bd8d7e45504123485e2879199087",
+      "author_time": "2026-03-25T00:02:22+08:00",
+      "committer_time": "2026-03-25T00:02:22+08:00",
+      "subject": "refa: separate plugin group and include",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/a20ca9732306bd8d7e45504123485e2879199087"
+    },
+    {
+      "sha": "a6f8a97d1ce8d08746d97667cba7f1abe5b46926",
+      "author_time": "2026-03-25T01:13:03+08:00",
+      "committer_time": "2026-03-25T01:13:03+08:00",
+      "subject": "feat(hmr): support node 24 loader",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/a6f8a97d1ce8d08746d97667cba7f1abe5b46926"
+    },
+    {
+      "sha": "27900141259de482ebf39db24452829a5addc4fe",
+      "author_time": "2026-03-25T05:06:01+08:00",
+      "committer_time": "2026-03-25T05:06:01+08:00",
+      "subject": "feat: support .loader.mjs fallback import",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/27900141259de482ebf39db24452829a5addc4fe"
+    },
+    {
+      "sha": "bacf5412d36706cbc41fbc3908bf4d965965ee82",
+      "author_time": "2026-03-27T01:56:57+08:00",
+      "committer_time": "2026-03-27T01:56:57+08:00",
+      "subject": "fix(loader): use new URL() for relative import resolution",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/bacf5412d36706cbc41fbc3908bf4d965965ee82"
+    },
+    {
+      "sha": "81bdd0ef638bfba86186c22c9c361f7cb85b637a",
+      "author_time": "2026-03-28T01:32:07+08:00",
+      "committer_time": "2026-03-28T01:32:07+08:00",
+      "subject": "feat: decouple loader and import tree",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/81bdd0ef638bfba86186c22c9c361f7cb85b637a"
+    },
+    {
+      "sha": "8df40cb6565f3ccc42eef6a7bee44547e460691e",
+      "author_time": "2026-03-28T03:03:49+08:00",
+      "committer_time": "2026-03-28T03:03:49+08:00",
+      "subject": "refa: move ImportTree logic to include",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/8df40cb6565f3ccc42eef6a7bee44547e460691e"
+    },
+    {
+      "sha": "345636048b648b51daa395e7a4b362a10f9ac492",
+      "author_time": "2026-03-28T03:12:58+08:00",
+      "committer_time": "2026-03-28T03:12:58+08:00",
+      "subject": "feat(include): patches support for config overrides and entry insertion",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/345636048b648b51daa395e7a4b362a10f9ac492"
+    },
+    {
+      "sha": "b73c75ce07122fdf2882a967207f88e85c5702e9",
+      "author_time": "2026-03-30T23:08:51+08:00",
+      "committer_time": "2026-03-30T23:08:51+08:00",
+      "subject": "feat(include): support usage outside loader",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/b73c75ce07122fdf2882a967207f88e85c5702e9"
+    },
+    {
+      "sha": "e20aef4e7512a222bb8eb461bba9a3cfde570062",
+      "author_time": "2026-04-18T10:55:24+08:00",
+      "committer_time": "2026-04-18T10:55:24+08:00",
+      "subject": "fix: include should resolve baseUrl from parent context",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/e20aef4e7512a222bb8eb461bba9a3cfde570062"
+    },
+    {
+      "sha": "b4b5501b18b614b520cd60ac6e2d2a52d9f160a3",
+      "author_time": "2026-05-12T00:12:36+08:00",
+      "committer_time": "2026-05-12T00:12:36+08:00",
+      "subject": "feat(core): remove optional inject semantics",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/b4b5501b18b614b520cd60ac6e2d2a52d9f160a3"
+    },
+    {
+      "sha": "938513ba6188fbfc414d3cc8f5e283105d0e46fd",
+      "author_time": "2026-05-12T15:14:11+08:00",
+      "committer_time": "2026-05-12T15:14:11+08:00",
+      "subject": "fix(core): do not emit unhandleRejections",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/938513ba6188fbfc414d3cc8f5e283105d0e46fd"
+    },
+    {
+      "sha": "8618a49c170948564e9f94a2b8e7bf7aa8e36cbf",
+      "author_time": "2026-07-13T16:49:45+08:00",
+      "committer_time": "2026-07-13T16:49:45+08:00",
+      "subject": "fix(core): fiber.update() on wrapped fiber (#29)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/8618a49c170948564e9f94a2b8e7bf7aa8e36cbf"
+    },
+    {
+      "sha": "542728e5a30d249508911341a0c21a9e6a49f06e",
+      "author_time": "2026-07-15T00:15:30+08:00",
+      "committer_time": "2026-07-15T00:15:30+08:00",
+      "subject": "fix(core): emit internal/service event on service availability change",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/542728e5a30d249508911341a0c21a9e6a49f06e"
+    },
+    {
+      "sha": "8487fc5514a085a7a3f26bc60da5cf633765d246",
+      "author_time": "2026-07-15T00:20:43+08:00",
+      "committer_time": "2026-07-15T00:20:43+08:00",
+      "subject": "fix(core): make ctx.parallel await all listeners and aggregate errors",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/8487fc5514a085a7a3f26bc60da5cf633765d246"
+    },
+    {
+      "sha": "15a7b80d34b5d68b9a1731f65ef656abcec4c7b3",
+      "author_time": "2026-07-15T00:46:34+08:00",
+      "committer_time": "2026-07-15T00:46:34+08:00",
+      "subject": "feat(loader): use internal loader without `--expose-internals` (#30)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/15a7b80d34b5d68b9a1731f65ef656abcec4c7b3"
+    },
+    {
+      "sha": "fd96b0a14559473cebce2a563e5b00b3ee0a5a90",
+      "author_time": "2026-08-06T17:53:55+08:00",
+      "committer_time": "2026-08-06T17:53:55+08:00",
+      "subject": "fix(core): logger exporter dispose (#36)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/fd96b0a14559473cebce2a563e5b00b3ee0a5a90"
+    },
+    {
+      "sha": "29581f6d0120a41d00a28610ff8b0187274e85b2",
+      "author_time": "2026-08-06T18:39:51+08:00",
+      "committer_time": "2026-08-06T18:39:51+08:00",
+      "subject": "perf(core): avoid binding callbacks in event dispatch (#38)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/29581f6d0120a41d00a28610ff8b0187274e85b2"
+    },
+    {
+      "sha": "be7d36ea758e83563e9bf3d3e7afe30a626853f2",
+      "author_time": "2026-08-06T18:48:10+08:00",
+      "committer_time": "2026-08-06T18:48:10+08:00",
+      "subject": "fix(core): apply shadows to callable services (#37)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/be7d36ea758e83563e9bf3d3e7afe30a626853f2"
+    },
+    {
+      "sha": "752dbee9515f43f6c84c7adbb1caeaa6ecab4c0a",
+      "author_time": "2026-08-07T16:36:30+08:00",
+      "committer_time": "2026-08-07T16:36:30+08:00",
+      "subject": "fix(core): keep wrapped fiber state canonical (#40)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/752dbee9515f43f6c84c7adbb1caeaa6ecab4c0a"
+    },
+    {
+      "sha": "8abd90346c539d52a5a30247de2906cc6a3d5558",
+      "author_time": "2026-08-07T16:39:29+08:00",
+      "committer_time": "2026-08-07T16:39:29+08:00",
+      "subject": "fix(core): track direct service callers (#35)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/8abd90346c539d52a5a30247de2906cc6a3d5558"
+    },
+    {
+      "sha": "10194debe2ed403487a11452a20296b9004a6de2",
+      "author_time": "2026-08-29T02:51:46+08:00",
+      "committer_time": "2026-08-29T02:51:46+08:00",
+      "subject": "fix(core): do not re-enter lifecycle from a failed outcome (#98)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/10194debe2ed403487a11452a20296b9004a6de2"
+    },
+    {
+      "sha": "1c1a10e37e6e08abb280f267f50917e605a5e87c",
+      "author_time": "2026-08-29T23:43:20+08:00",
+      "committer_time": "2026-08-29T23:43:20+08:00",
+      "subject": "fix(core): dispatch symbol and prototype-named events (#51)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/1c1a10e37e6e08abb280f267f50917e605a5e87c"
+    },
+    {
+      "sha": "4cfd19aa58c671c6414a4d2e235593629d5b9e82",
+      "author_time": "2026-08-31T22:49:33+08:00",
+      "committer_time": "2026-08-31T22:49:33+08:00",
+      "subject": "fix: resolve def-site service injection",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/4cfd19aa58c671c6414a4d2e235593629d5b9e82"
+    },
+    {
+      "sha": "5b195b3b90a1fffa7b59c7986a627576f542fcf8",
+      "author_time": "2026-08-31T23:43:30+08:00",
+      "committer_time": "2026-08-31T23:43:30+08:00",
+      "subject": "fix(core): guard waterfall continuations (#44)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/5b195b3b90a1fffa7b59c7986a627576f542fcf8"
+    },
+    {
+      "sha": "00278924a984fedfaffb4bc3d5eb7d8e76215643",
+      "author_time": "2026-09-01T00:46:20+08:00",
+      "committer_time": "2026-09-01T00:46:20+08:00",
+      "subject": "fix(hmr): nested entry trees hmr and rollback (#103)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/00278924a984fedfaffb4bc3d5eb7d8e76215643"
+    },
+    {
+      "sha": "2df12b5fa2d2dba34df1cdb1713c539c17f092af",
+      "author_time": "2026-09-03T11:33:47+08:00",
+      "committer_time": "2026-09-03T11:33:47+08:00",
+      "subject": "fix(loader): detect internal API by runtime shape",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/2df12b5fa2d2dba34df1cdb1713c539c17f092af"
+    },
+    {
+      "sha": "2ceea231802cc23892b4ad10012c55c7dd4982d4",
+      "author_time": "2026-09-03T18:43:16+08:00",
+      "committer_time": "2026-09-03T18:43:16+08:00",
+      "subject": "fix(core): do not leave fiber failures unhandled (#109)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/2ceea231802cc23892b4ad10012c55c7dd4982d4"
+    },
+    {
+      "sha": "1b7d0f263b5345d6c36aa9ff48cd6fe525147726",
+      "author_time": "2026-09-03T21:39:21+08:00",
+      "committer_time": "2026-09-03T21:39:21+08:00",
+      "subject": "fix(loader): await nested reconciliation during config update",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/1b7d0f263b5345d6c36aa9ff48cd6fe525147726"
+    },
+    {
+      "sha": "b280b6c57b82361e6cd5d64c2148eeea16cc6d80",
+      "author_time": "2026-09-05T18:37:47+08:00",
+      "committer_time": "2026-09-05T18:37:47+08:00",
+      "subject": "feat(hmr): three-stage partial reload with per-fiber drain (#111)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/b280b6c57b82361e6cd5d64c2148eeea16cc6d80"
+    },
+    {
+      "sha": "303cfd21e41aa4168d83419efe4196c414cce3d2",
+      "author_time": "2026-09-05T22:45:27+08:00",
+      "committer_time": "2026-09-05T22:52:45+08:00",
+      "subject": "feat(hmr): keep config reloading available without loader internals",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/303cfd21e41aa4168d83419efe4196c414cce3d2"
+    },
+    {
+      "sha": "c2835d833cb097b246264f8f62c96bc5e25c3412",
+      "author_time": "2026-09-06T19:59:57+08:00",
+      "committer_time": "2026-09-06T19:59:57+08:00",
+      "subject": "fix(loader): resolve bare specifiers from the project (#123)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/c2835d833cb097b246264f8f62c96bc5e25c3412"
+    },
+    {
+      "sha": "c594d1aa4e901992f8836f9d747d5a640c9b9d58",
+      "author_time": "2026-09-06T22:48:08+08:00",
+      "committer_time": "2026-09-06T22:48:08+08:00",
+      "subject": "fix(include): reconcile file and runtime edits through a journal (#121)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/c594d1aa4e901992f8836f9d747d5a640c9b9d58"
+    },
+    {
+      "sha": "caab04ecf5c5718b974a4b556a8e29d830defd1b",
+      "author_time": "2026-09-08T00:11:02+08:00",
+      "committer_time": "2026-09-08T00:11:02+08:00",
+      "subject": "feat(hmr): support hmr.watch() (#128)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/caab04ecf5c5718b974a4b556a8e29d830defd1b"
+    },
+    {
+      "sha": "143159831b23ee614523eabc007237829d9223c5",
+      "author_time": "2026-10-09T22:55:41+08:00",
+      "committer_time": "2026-10-09T22:55:41+08:00",
+      "subject": "feat(core): resolve plugin config on every reload (#134)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md",
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/143159831b23ee614523eabc007237829d9223c5"
+    },
+    {
+      "sha": "ade19d057b93b938c0ed2631fe736469ea365a33",
+      "author_time": "2026-10-09T23:35:56+08:00",
+      "committer_time": "2026-10-10T00:16:59+08:00",
+      "subject": "fix(hmr): guard absent process.argv[1] when collecting externals (#170)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/ade19d057b93b938c0ed2631fe736469ea365a33"
+    },
+    {
+      "sha": "00432efbfddd88fec1c4b0c4a29840259757a064",
+      "author_time": "2026-10-10T00:18:21+08:00",
+      "committer_time": "2026-10-10T00:18:21+08:00",
+      "subject": "fix(loader): keep `_initTask` set until init settles (#166)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/00432efbfddd88fec1c4b0c4a29840259757a064"
+    },
+    {
+      "sha": "7580bfc8e1dd5aa7ffa242a98ed2f50cb90a4763",
+      "author_time": "2026-10-10T00:23:20+08:00",
+      "committer_time": "2026-10-10T00:23:20+08:00",
+      "subject": "fix(include): only treat ENOENT as a missing file (#171)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/7580bfc8e1dd5aa7ffa242a98ed2f50cb90a4763"
+    },
+    {
+      "sha": "518b8bc8a390c212c6b0e0db5bc5e2e36b5ab58e",
+      "author_time": "2026-10-10T01:00:39+08:00",
+      "committer_time": "2026-10-10T01:00:39+08:00",
+      "subject": "fix(loader): reject entry ids containing the tree separator (#172)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/518b8bc8a390c212c6b0e0db5bc5e2e36b5ab58e"
+    },
+    {
+      "sha": "9f5e69062995a939f5c76b8d503a4421b80a0bf3",
+      "author_time": "2026-10-10T01:48:43+08:00",
+      "committer_time": "2026-10-10T01:48:43+08:00",
+      "subject": "fix(core): report parallel dispatch mode (#136)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/9f5e69062995a939f5c76b8d503a4421b80a0bf3"
+    },
+    {
+      "sha": "7d0a90dde2cc4ed6d3c1c6294e8f4fd758eb02c4",
+      "author_time": "2026-10-10T14:20:11+08:00",
+      "committer_time": "2026-10-10T14:20:11+08:00",
+      "subject": "fix(core): dispose internal/update hooks with the fiber (#56)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/7d0a90dde2cc4ed6d3c1c6294e8f4fd758eb02c4"
+    },
+    {
+      "sha": "91708e7befacbd7990f8dacf90c330c09103e809",
+      "author_time": "2026-10-10T14:21:21+08:00",
+      "committer_time": "2026-10-10T14:21:21+08:00",
+      "subject": "fix(hmr): match watch paths that differ in case from baseDir on Windows (#157)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/91708e7befacbd7990f8dacf90c330c09103e809"
+    },
+    {
+      "sha": "c261dd2c13d65b1994adb1cdc10d7dba61542523",
+      "author_time": "2026-10-10T15:43:31+08:00",
+      "committer_time": "2026-10-10T15:43:31+08:00",
+      "subject": "fix(core): track reload revisions in fiber epochs (#189)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/c261dd2c13d65b1994adb1cdc10d7dba61542523"
+    },
+    {
+      "sha": "1d9ad957eb1da28c77ff74b4aab04e8e14231677",
+      "author_time": "2026-10-13T15:14:14+08:00",
+      "committer_time": "2026-10-13T15:14:14+08:00",
+      "subject": "feat(loader): evaluate `!!js` expressions in `disabled` (#179)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/1d9ad957eb1da28c77ff74b4aab04e8e14231677"
+    },
+    {
+      "sha": "147e4f2908a95f365157d9669f71f5f5e3a1e3a6",
+      "author_time": "2026-10-13T17:50:42+08:00",
+      "committer_time": "2026-10-13T17:50:42+08:00",
+      "subject": "fix(core): unregister a service impl after an isolate move (#191)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md",
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/147e4f2908a95f365157d9669f71f5f5e3a1e3a6"
+    },
+    {
+      "sha": "fabd555a087ee51252518c4a424792809c20b76a",
+      "author_time": "2026-10-13T21:24:16+08:00",
+      "committer_time": "2026-10-13T21:24:16+08:00",
+      "subject": "fix(hmr): do not rebuild an entry disabled or removed during unload (#190)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/fabd555a087ee51252518c4a424792809c20b76a"
+    },
+    {
+      "sha": "9cad5e8e03ac718c2033ed0f17a744735daac152",
+      "author_time": "2026-10-14T01:51:00+08:00",
+      "committer_time": "2026-10-14T01:51:00+08:00",
+      "subject": "fix(core): dispose providers after their dependents (#196)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "README.md",
+        "core-lifecycle-history.md",
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/9cad5e8e03ac718c2033ed0f17a744735daac152"
+    },
+    {
+      "sha": "bbc1103a1eb504c6e45fe26d97f800def9ce7bf2",
+      "author_time": "2026-10-14T13:52:37+08:00",
+      "committer_time": "2026-10-14T13:52:37+08:00",
+      "subject": "fix(include): accept an absolute path for `path` (#200)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/bbc1103a1eb504c6e45fe26d97f800def9ce7bf2"
+    },
+    {
+      "sha": "a71c65892e3c1dc74079f6e2fe4f20de8a9be66b",
+      "author_time": "2026-10-14T14:30:50+08:00",
+      "committer_time": "2026-10-14T14:30:50+08:00",
+      "subject": "fix(hmr): ignore nested paths on Windows (#197)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/a71c65892e3c1dc74079f6e2fe4f20de8a9be66b"
+    },
+    {
+      "sha": "1a87f460c997f371f4b11a6c3e015181316ccfe9",
+      "author_time": "2026-10-14T17:32:02+08:00",
+      "committer_time": "2026-10-14T17:32:02+08:00",
+      "subject": "feat(core): describe the failing event in parallel AggregateError (#205)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/1a87f460c997f371f4b11a6c3e015181316ccfe9"
+    },
+    {
+      "sha": "db20555225887a3e8a752530cf1e7e8701bd21f7",
+      "author_time": "2026-10-14T17:32:25+08:00",
+      "committer_time": "2026-10-14T17:32:25+08:00",
+      "subject": "fix(loader): keep the resolve helper usable under a blocked rename (#188)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/db20555225887a3e8a752530cf1e7e8701bd21f7"
+    },
+    {
+      "sha": "7e9eb09bdcd7fd676afb14fdfa2df55e4ba5e258",
+      "author_time": "2026-10-14T21:12:05+08:00",
+      "committer_time": "2026-10-14T21:12:05+08:00",
+      "subject": "feat(core): merge injected metadata before context intercepts (#206)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/7e9eb09bdcd7fd676afb14fdfa2df55e4ba5e258"
+    },
+    {
+      "sha": "9aa1415af032f9a8f48253e7138a518da0dc7ed0",
+      "author_time": "2026-10-14T22:11:26+08:00",
+      "committer_time": "2026-10-14T22:11:26+08:00",
+      "subject": "refactor(core): move `ctx.root` to `ctx[Context.root]` (#207)",
+      "is_ancestor_of_snapshot": true,
+      "referenced_by": [
+        "core-lifecycle-history.md",
+        "loader-config-hmr-history.md"
+      ],
+      "url": "https://github.com/cordiverse/cordis/commit/9aa1415af032f9a8f48253e7138a518da0dc7ed0"
+    }
+  ]
+}

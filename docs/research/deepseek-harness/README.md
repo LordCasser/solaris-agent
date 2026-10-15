@@ -17,6 +17,7 @@
 | [历史范围与检索口径](history-scope.json) | 固定head、根提交、可达数量、子系统路径检索范围 |
 | [引用提交索引](referenced-commits.json) | 文档实际引用的提交、标题、时间、HEAD祖先关系 |
 
+另有独立的[软件工程与代码组织对照](../../comparisons/software-engineering/README.md)：真实模块树、接口公开形式与短代码片段。它与这里的故障演进分析互补。
 
 ## 一、不能用几个口号概括的结论
 
