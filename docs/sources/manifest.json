@@ -65,5 +65,21 @@
     "method": "Call chains, state ownership, token budgets, async compaction, permission enforcement, control/message channels, ACP boundaries, selected commit diffs and test assertions.",
     "no_upstream_tests_executed": true,
     "known_historical_citation_errata": "docs/archive/README.md"
+  },
+  "input_to_completion_study": {
+    "research_date": "2026-10-16",
+    "snapshots_unchanged": true,
+    "entry": "docs/comparisons/input-to-completion.md",
+    "paths": {
+      "grow": "docs/research/grow/input-to-completion.md",
+      "pi_coding_agent": "docs/research/pi-coding-agent/input-to-completion.md",
+      "pi_durable": "docs/research/pi-durable/input-to-completion.md",
+      "deepseek_harness": "docs/research/deepseek-harness/input-to-completion.md",
+      "cordis_application_wiring": "docs/research/cordis/application-execution-chain.md"
+    },
+    "method": "Trace actual producers, dispatch and registration, receivers, state owners, payload conversions, provider wire/stream, concrete tool execution, result return, persistence and lifecycle branches. Scenarios are static reconstructions, not observed executions.",
+    "entry_boundaries": "Pi coding-agent and Pi Durable are separate runtimes. Durable uses actual official programmatic-input examples at this snapshot, not a fabricated TUI. Cordis is analyzed as application wiring, with DSH vendor distinguished from independent upstream.",
+    "coverage": "Per-document branch ledgers distinguish deep traced paths, interfaces and unverified deployment/runtime behavior; no claim to exhaust every provider, platform or extension.",
+    "no_upstream_software_or_tests_executed": true
   }
 }

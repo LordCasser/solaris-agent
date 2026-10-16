@@ -4,6 +4,7 @@
 
 ## 导航
 
+- [应用执行接线](application-execution-chain.md)：从 DSH 的真实启动配置，追到插件激活、工具注册、一次调用的 hook/dispatch，再到重载与释放；独立上游和 DSH vendor 分别核对。
 - [架构概览](architecture-overview.md)：此前按固定源码整理的机制说明；下面两篇进一步追踪提交历史和失败边界。
 
 - [核心生命周期历史](core-lifecycle-history.md)：Context/Service/Fiber、注入身份、scope/isolate、注册effect、清理与事件语义。

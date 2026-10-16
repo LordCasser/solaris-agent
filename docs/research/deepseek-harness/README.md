@@ -6,6 +6,8 @@
 
 ## 阅读导航
 
+系统阅读先看[从 Web 输入到最终输出](input-to-completion.md)：由真实组件和 remote command 开始，沿完整执行与 UI 回流链追踪。插件的实际启动/注册/卸载接线见 [Cordis 应用执行链](../cordis/application-execution-chain.md)。
+
 建议先读 2026-10-16 补充的[请求执行链与控制边界](runtime-mechanisms.md)：把 turn/step/attempt、权限、压缩、子任务、ACP 串成同一条现态调用链，再按下面专题追踪历史问题。特别注意：自动压缩在 pre-step/retry 上被 await，不等于同一个 Agent 在前台继续生成时的后台压缩。
 
 | 专题 | 主要分析对象 |

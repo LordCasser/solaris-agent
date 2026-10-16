@@ -1,5 +1,7 @@
 # Grow
 
+先读[从 TUI 输入到最终完成](input-to-completion.md)：从 Enter 的真实 handler 追踪输入分流、ACP/队列、模型 wire/stream、ReadFile 执行、工具回环、TUI 回流和持久化。下面专题解释沿途机制，不替代这条主线。
+
 ## 核心运行机制（2026-10-16 补充）
 
 按一次请求的执行链阅读，而非仅按插件目录阅读：

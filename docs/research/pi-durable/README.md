@@ -1,5 +1,7 @@
 # Pi Durable
 
+先读[从宿主输入到执行结束](input-to-completion.md)：基于固定版本的真实官方示例，追踪输入、事务、调度、模型/工具、结果和恢复。该版本没有可套用的 TUI Enter 链；[经典 Pi CLI/TUI](../pi-coding-agent/input-to-completion.md)另行追踪，避免混写运行时。
+
 ## 核心运行机制（2026-10-16 补充）
 
 - [异步上下文压缩完整协议](context-and-compaction.md)：usage 锚点与估计、切分和工具配对、select/summarize/retry checkpoint、后台提交、stale 条件、并发 edit、失败和恢复。
