@@ -6,8 +6,11 @@
 
 ## 阅读导航
 
+建议先读 2026-10-16 补充的[请求执行链与控制边界](runtime-mechanisms.md)：把 turn/step/attempt、权限、压缩、子任务、ACP 串成同一条现态调用链，再按下面专题追踪历史问题。特别注意：自动压缩在 pre-step/retry 上被 await，不等于同一个 Agent 在前台继续生成时的后台压缩。
+
 | 专题 | 主要分析对象 |
 |---|---|
+| [现态运行链与控制边界](runtime-mechanisms.md) | 状态 owner、persona/preset、请求准入、计量/压缩时序、内部消息与 ACP server/client 能力差异 |
 | [Cordis 生命周期与热更新](cordis-lifecycle-and-reload.md) | DI元数据、effect归属、注册重入、配置求值、事务化回退、HMR、provider与consumer清理 |
 | [上下文计量与压缩](context-and-compaction.md) | 预算、usage锚点、工具配对、摘要收敛、部分持久提交、并发压缩、恢复锁、图片offload、UI计量 |
 | [提示词组装与缓存](prompt-assembly-and-cache.md) | 事实owner、模板/字面文本、请求准入时刷新、历史system兼容 |

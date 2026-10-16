@@ -6,6 +6,8 @@
 
 - [2026-10-12 Pi Durable 与 Grow 架构对照](reports/2026-10-12-pi-durable-grow-report.md)：保留原完整报告及固定源码基线。
 
+2026-10-16 引用勘误：该历史报告的“版本迁移实现”链接写为 `documents.ts#L181-L222`，但对应固定文件只有 208 行。应查阅[版本检查与迁移调用 178–208](https://github.com/earendil-works/pi/blob/4270522473e677ddba7b093caa0064a3df51d459/packages/durable/src/documents.ts#L178-L208)。这里登记勘误，原报告正文保持不变。
+
 ## 早期项目草稿
 
 - [前期需求梳理](project-drafts/requirements-discovery.md)

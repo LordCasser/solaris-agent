@@ -43,5 +43,27 @@
     "case_commit_index": "docs/research/cordis/referenced-commits.json",
     "no_tests_executed": true,
     "note": "Independent upstream study; do not transfer guarantees to DeepSeek Harness vendored Cordis without checking that snapshot."
+  },
+  "runtime_mechanisms_expansion": {
+    "research_date": "2026-10-16",
+    "snapshots_unchanged": true,
+    "comparison": "docs/comparisons/runtime-mechanisms.md",
+    "grow": [
+      "docs/research/grow/control-and-sideband.md",
+      "docs/research/grow/context-and-compaction.md",
+      "docs/research/grow/authority-and-channels.md"
+    ],
+    "pi_durable": [
+      "docs/research/pi-durable/context-and-compaction.md",
+      "docs/research/pi-durable/runtime-and-channels.md"
+    ],
+    "deepseek_harness": "docs/research/deepseek-harness/runtime-mechanisms.md",
+    "history_scope": [
+      "docs/research/grow/history-scope.json",
+      "docs/research/pi-durable/history-scope.json"
+    ],
+    "method": "Call chains, state ownership, token budgets, async compaction, permission enforcement, control/message channels, ACP boundaries, selected commit diffs and test assertions.",
+    "no_upstream_tests_executed": true,
+    "known_historical_citation_errata": "docs/archive/README.md"
   }
 }

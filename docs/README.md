@@ -6,11 +6,12 @@
 
 | 想看什么 | 入口 |
 |---|---|
+| 先系统理解一次 Agent 执行，以及压缩、权限、通信怎样衔接 | [运行机制对照](comparisons/runtime-mechanisms.md) |
 | DSH 踩过哪些坑、为什么修改或回退 | [DeepSeek Harness 历史审计](research/deepseek-harness/README.md) |
 | Cordis 插件运行时自身的演进和边界 | [Cordis 上游研究](research/cordis/README.md) |
 | 各项目如何拆模块、暴露接口、组织插件代码 | [软件工程与代码组织对照](comparisons/software-engineering/README.md) |
-| Pi Durable 的 Plan / Document / Task 与扩展 | [Pi Durable 研究](research/pi-durable/README.md) |
-| Grow 已有的提示词与插件机制 | [Grow 研究](research/grow/README.md) |
+| Pi Durable 的异步压缩、Plan / Document / Task 与控制通道 | [Pi Durable 研究](research/pi-durable/README.md) |
+| Grow 的运行控制、Behavior / Role、Sideband、权限与异步压缩 | [Grow 研究](research/grow/README.md) |
 | 当时究竟讨论了什么 | [对话与来源](sources/README.md) |
 | 早期报告和尚未确认的项目草稿 | [历史材料](archive/README.md) |
 

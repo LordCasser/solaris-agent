@@ -1,0 +1,152 @@
+{
+  "research_date": "2026-10-16",
+  "repository": "LordCasser/grow",
+  "snapshot": "0a0dd07cd3aa35d39365ae971df8f9b316185c9d",
+  "shallow": false,
+  "reachable_commits": 597,
+  "first_parent_commits": 495,
+  "root_commits": [
+    "c68e39f60462f28d9be5e683d9cbe2c57b1a5027"
+  ],
+  "method": "Fixed-snapshot source inspection with selected historical diffs and static test-assertion review; not exhaustive diff review of all reachable commits.",
+  "tests_executed": false,
+  "referenced_historical_commit_count": 15,
+  "referenced_historical_commits": [
+    {
+      "commit": "241675f725653d5f85aeddc1a70ab357a54ffcd0",
+      "subject": "refactor!: anchor Behavior transitions in Timeline Control",
+      "committer_date": "2026-08-24T14:47:15+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/control-and-sideband.md"
+      ]
+    },
+    {
+      "commit": "e6144c8ffb320ac6fc2e02cddae397bae69eb86b",
+      "subject": "refactor!: project Agent roles through Timeline Control",
+      "committer_date": "2026-08-24T15:36:26+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/control-and-sideband.md"
+      ]
+    },
+    {
+      "commit": "2652ccb981b9e1d90f8860cd3ae710287d75c55a",
+      "subject": "refactor!: project the final request envelope before compaction",
+      "committer_date": "2026-08-24T18:59:04+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/context-and-compaction.md"
+      ]
+    },
+    {
+      "commit": "a46ec7dc1a3620dd1917d13159cc92d44637b4c2",
+      "subject": "fix(timeline): validate control-owned sideband coordinates",
+      "committer_date": "2026-08-24T19:46:13+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/control-and-sideband.md"
+      ]
+    },
+    {
+      "commit": "244cbdf174de6c6257e9e68ca400219926a96054",
+      "subject": "refactor!: freeze Sideband request budgets",
+      "committer_date": "2026-08-24T20:23:45+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/control-and-sideband.md"
+      ]
+    },
+    {
+      "commit": "4d65d76e21f8dc026ea88c80175d9ca3ab5d5abc",
+      "subject": "refactor!: make Sideband capability-free",
+      "committer_date": "2026-08-24T20:59:49+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/control-and-sideband.md"
+      ]
+    },
+    {
+      "commit": "685d00dc06c81ead5a626925967eb2fb6fad0199",
+      "subject": "refactor!: enforce Sideband output contracts",
+      "committer_date": "2026-08-24T21:35:38+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/control-and-sideband.md"
+      ]
+    },
+    {
+      "commit": "4c257777f95e2f15b926fa205225143c665b83b7",
+      "subject": "build(acp): migrate stable v1 stack to rust sdk 2",
+      "committer_date": "2026-08-31T01:06:25+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/authority-and-channels.md"
+      ]
+    },
+    {
+      "commit": "ed3b8cf59594dcd0e8563b62f6b110728d928d08",
+      "subject": "feat: add asynchronous proactive compaction",
+      "committer_date": "2026-09-02T14:04:16+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/context-and-compaction.md"
+      ]
+    },
+    {
+      "commit": "667e1bdf0ca8b2df49ea19ca2415ebbfb0135451",
+      "subject": "fix: close async compaction admission and publication races",
+      "committer_date": "2026-09-02T14:58:36+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/context-and-compaction.md"
+      ]
+    },
+    {
+      "commit": "c03a62fae8f879e93321d8c00cd4ad1ac6191ec7",
+      "subject": "feat(subagents): add sideband questions and durable parent interventions",
+      "committer_date": "2026-09-10T16:50:20+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/authority-and-channels.md"
+      ]
+    },
+    {
+      "commit": "f8652cb65876c9c9ef07d18d342290dcdaaedf38",
+      "subject": "release: prepare v2.1.6 with sampling recovery and Goal usage improvements",
+      "committer_date": "2026-09-10T18:57:56+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/context-and-compaction.md"
+      ]
+    },
+    {
+      "commit": "48dbcf24c847ecc9cbc01601f7ce463b3a9250fb",
+      "subject": "fix: preserve tool evidence across sidebands",
+      "committer_date": "2026-09-17T18:13:24+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/context-and-compaction.md",
+        "docs/research/grow/control-and-sideband.md"
+      ]
+    },
+    {
+      "commit": "b0a835cc043882e4c529281f9a274beb8aa8df2f",
+      "subject": "chore: checkpoint current Grow workspace changes",
+      "committer_date": "2026-09-23T10:50:40+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/context-and-compaction.md"
+      ]
+    },
+    {
+      "commit": "1d075b36bc4a305d5763060830cfb035471a25ad",
+      "subject": "feat: harden permission and subagent lifecycles",
+      "committer_date": "2026-09-28T00:22:34+08:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/grow/authority-and-channels.md"
+      ]
+    }
+  ]
+}

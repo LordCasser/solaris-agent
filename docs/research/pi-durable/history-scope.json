@@ -1,0 +1,70 @@
+{
+  "research_date": "2026-10-16",
+  "repository": "earendil-works/pi",
+  "snapshot": "9a3ca68bda4db67efc506ec114bffe64635e8569",
+  "shallow": false,
+  "reachable_commits": 6945,
+  "first_parent_commits": 5479,
+  "root_commits": [
+    "a74c5da112c29466f182a03108337a488c785d76"
+  ],
+  "method": "Fixed-snapshot source inspection with selected historical diffs and static test-assertion review; not exhaustive diff review of all reachable commits.",
+  "tests_executed": false,
+  "referenced_historical_commit_count": 6,
+  "referenced_historical_commits": [
+    {
+      "commit": "ed0d6b91b68b7bd180c19a92f49ee816ab0ef52f",
+      "subject": "feat(durable): compaction and overflow (Package 20)",
+      "committer_date": "2026-09-30T18:23:25+02:00",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/pi-durable/context-and-compaction.md"
+      ]
+    },
+    {
+      "commit": "cb437549318e06de1c3b00786f84236a0a4c896e",
+      "subject": "fix(durable): scheduler no longer visits every live task on each pass",
+      "committer_date": "2026-10-10T14:56:43Z",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/pi-durable/runtime-and-channels.md"
+      ]
+    },
+    {
+      "commit": "ea448f454af474f3e2fe9733b331e17b0662f5d6",
+      "subject": "fix(durable): bound the scheduler's ownership indexes by live work",
+      "committer_date": "2026-10-10T19:29:35Z",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/pi-durable/runtime-and-channels.md"
+      ]
+    },
+    {
+      "commit": "15e7bdc14cae38786c4cde24870ffce888e062cd",
+      "subject": "fix(coding-agent,durable): omit thinking from compaction summaries",
+      "committer_date": "2026-10-11T15:45:13Z",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/pi-durable/context-and-compaction.md"
+      ]
+    },
+    {
+      "commit": "89e5c2c075535e2f427c30fc74720d65b2944ff9",
+      "subject": "fix(durable): fail a run whose blocking compaction failed; keep compaction failures visible",
+      "committer_date": "2026-10-11T15:45:13Z",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/pi-durable/context-and-compaction.md"
+      ]
+    },
+    {
+      "commit": "eb2fce43d22cb41771c4538e0c9f5e9614e5e2a1",
+      "subject": "fix(durable): reject waits that close a wait cycle",
+      "committer_date": "2026-10-12T10:15:26Z",
+      "ancestor_of_snapshot": true,
+      "referenced_by": [
+        "docs/research/pi-durable/runtime-and-channels.md"
+      ]
+    }
+  ]
+}
