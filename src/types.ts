@@ -1,0 +1,102 @@
+export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+export type Principal = { namespace: string; id: string; scope: string };
+export type ModelRef = { endpoint: string; modelId: string };
+export type Usage = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; reasoning?: number };
+export type Endpoint = {
+  id: string;
+  type: 'chat-completions';
+  baseUrl: string;
+  auth: { scheme: 'bearer' | 'x-api-key'; credentialRef: string };
+  models: { id: string; contextTokens: number; maxOutputTokens: number }[];
+  outputLimitField?: 'max_completion_tokens' | 'max_tokens';
+};
+export type GenerationConfig<I extends Json = Json, O extends Json = Json> = {
+  name: string;
+  version: string;
+  instructions?: string;
+  knowledge?: { source: string; text: string }[];
+  generate: { model: ModelRef; instructions: string; sampling: { maxOutputTokens: number } };
+  limits?: { timeoutMs?: number; requestTimeoutMs?: number; maxAttempts?: number; headroomTokens?: number };
+  parseInput?: (content: unknown) => I;
+  renderInput?: (input: I) => string;
+  readOutput: (text: string, input: I) => O;
+};
+export type GenerationChannel<I extends Json = Json, O extends Json = Json> = GenerationConfig<I, O> & { kind: 'generation' };
+export type ConversationConfig = GenerationConfig['generate'] & { tools?: readonly string[]; modelTools?: readonly string[] };
+export type WorkflowCall = { status: 'working'; ref: string } | { status: 'completed'; ref: string; text: string };
+export type WorkflowContext<I extends Json = Json, C extends Json = Json> = {
+  readonly input: I; readonly deadlineAt: number; readonly signal: AbortSignal;
+  request(key: string, role: string, material: string): Promise<WorkflowCall>;
+  investigate(key: string, role: string, material: string, deadlineAt?: number): Promise<WorkflowCall>;
+  save(checkpoint: C): Promise<void>;
+  finish(candidate: string): Promise<void>;
+};
+export type WorkflowConfig<I extends Json = Json, O extends Json = Json, C extends Json = Json> = {
+  name: string; version: string; instructions?: string; knowledge?: { source: string; text: string }[];
+  tools?: readonly string[];
+  limits?: GenerationConfig['limits'] & { maxTransitions?: number; maxModelCalls?: number; maxToolCalls?: number; maxToolAttempts?: number; toolTimeoutMs?: number };
+  parseInput?: (content: unknown) => I;
+  readOutput: (text: string, input: I) => O;
+  execute: {
+    roles?: Record<string, ConversationConfig>;
+    initial(input: I): C;
+    advance(checkpoint: C, context: WorkflowContext<I,C>): Promise<void> | void;
+    progress?(checkpoint: C): Json;
+  };
+};
+export type WorkflowChannel<I extends Json = Json, O extends Json = Json, C extends Json = Json> = WorkflowConfig<I,O,C> & { kind: 'workflow' };
+export type InteractiveConfig = {
+  name:string; version:string; instructions?:string; knowledge?:{source:string;text:string}[];
+  tools?:readonly string[]; conversation:ConversationConfig;
+  limits?:Omit<NonNullable<WorkflowConfig['limits']>,'maxTransitions'> & {maxQueuedInputs?:number};
+};
+export type InteractiveChannel = InteractiveConfig & {kind:'interactive'};
+export type Channel = GenerationChannel<any,any> | WorkflowChannel<any,any,any> | InteractiveChannel;
+export type Access = {
+  principal: Principal;
+  owner?: Principal;
+  action: 'create' | 'read' | 'execute' | 'cancel' | 'tool';
+  channel: string;
+  sources: readonly string[];
+  model?: ModelRef;
+  tool?: { name: string; arguments?: Json };
+};
+export type Authorize = (access: Access, signal: AbortSignal) => Promise<boolean | 'unknown'> | boolean | 'unknown';
+export type ModelPayload = {
+  model: string;
+  messages: ModelMessage[];
+  tools?: ModelTool[];
+  maxOutputTokens: number;
+};
+export type ModelTool = { name: string; description: string; parameters: { [key: string]: Json } };
+export type ModelToolCall = { id: string; name: string; arguments: string };
+export type ModelMessage =
+  | { role: 'system' | 'user'; content: string }
+  | { role: 'assistant'; content: string; toolCalls?: ModelToolCall[] }
+  | { role: 'tool'; content: string; callId: string };
+export type ModelResult = { text: string; stop: 'stop' | 'tools' | 'length'; toolCalls?: ModelToolCall[]; usage?: Usage; usageFinal?: boolean };
+export type ModelEvent = {type:'delta';text:string} | { type: 'usage'; usage: Usage; usageFinal?: boolean } | ({ type: 'result' } & ModelResult);
+export type ModelRequest = { endpoint: Endpoint; payload: ModelPayload; secret: string };
+export type EndpointProtocol = { stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> };
+export type InputView = {
+  sessionId: string; requestId: string; commitSeq: number; contentVersion: string;
+  status: 'accepted' | 'working' | 'blocked' | 'completed' | 'failed' | 'cancelled' | 'discarded';
+  delivery?:'queued'|'included'|'discarded'; turnId?:string; deadlineAt?:number;
+  cancelRequested: boolean;
+  progress: { phase: string; details?: Json };
+  output?: Json;
+  error?: { code: string; message: string };
+};
+export type InputResult = { status: 'completed'; output: Json } | { status: 'failed' | 'cancelled'|'discarded'; code: string };
+export type PublicMessage = {messageId:string;turnId:string;position:{commitSeq:number;index:number};role:'user'|'assistant'|'tool';content:string};
+export type PartialMessage = {turnId:string;requestRef:string;attempt:number;messageId:string;text:string};
+export type WatchEvent = { type: 'snapshot' | 'progress' | 'result'|'message'|'delta'; input: InputView;
+  partial?:PartialMessage|null; message?:PublicMessage; delta?:Omit<PartialMessage,'text'> & {text:string;sequence:number};
+};
+export type MessagePage = {items:PublicMessage[];untilCommit:number;cursor?:string};
+export type SessionView = {
+  sessionId: string; channel: string; kind: 'generation' | 'workflow'|'interactive'; commitSeq: number;
+  capabilities: { queue: boolean; steer: false; interrupt: false; textStream: boolean; manualCompact: false };
+  conversationId?:string;activeTurnId?:string;queuedRequestIds?:string[];
+  active: boolean; cancelRequested: boolean; latestInput?: InputView;
+};

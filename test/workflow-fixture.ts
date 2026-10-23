@@ -1,0 +1,66 @@
+import { createAgentServer, defineWorkflowChannel, defineTool } from '../src/index.js';
+import type { AgentServer, ServerOptions, Endpoint, EndpointProtocol, Json, WorkflowContext, ToolConfig } from '../src/index.js';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { TestContext } from 'node:test';
+
+export const owner={namespace:'test',id:'alice',scope:'team'};
+export const endpoint:Endpoint={id:'model',type:'chat-completions',baseUrl:'https://example.invalid/v1',auth:{scheme:'bearer',credentialRef:'test'},models:[{id:'text',contextTokens:16_384,maxOutputTokens:1024}]};
+export const role={model:{endpoint:'model',modelId:'text'},instructions:'Investigate only the supplied case.',sampling:{maxOutputTokens:256}};
+export type Checkpoint={phase:'investigate'|'report';conclusion:string};
+export function workflow(options:{tools?:string[];limits?:Record<string,number>;beforeAdopt?:(ctx:WorkflowContext<string,Checkpoint>)=>Promise<void>;report?:(ctx:WorkflowContext<string,Checkpoint>)=>Promise<void>}={}) {
+  const tools=options.tools??['query'];
+  return defineWorkflowChannel<string,{report:string},Checkpoint>({
+    name:'investigation',version:'1',instructions:'Keep conclusions tied to evidence.',tools,
+    limits:{timeoutMs:20_000,toolTimeoutMs:10_000,...options.limits},
+    readOutput:text=>{if(!text.trim())throw new Error('empty');return {report:text};},
+    execute:{roles:{investigator:{...role,tools},reporter:role},
+      initial:()=>({phase:'investigate',conclusion:''}),
+      progress:c=>({total:2,completed:c.phase==='report'?1:0,...(c.phase==='report'?{conclusion:c.conclusion}:{})}),
+      async advance(c,ctx) {
+        if(c.phase==='investigate') {
+          const result=await ctx.investigate('evidence.1','investigator',ctx.input);
+          if(result.status==='working')return;
+          if(!result.text.trim())throw new Error('invalid conclusion');
+          await options.beforeAdopt?.(ctx);
+          await ctx.save({phase:'report',conclusion:result.text});
+        } else {
+          await options.report?.(ctx);
+          const result=await ctx.request('report.1','reporter',c.conclusion);
+          if(result.status==='working')return;
+          await ctx.finish(result.text);
+        }
+      },
+    },
+  });
+}
+export const query=():ToolConfig<{caseId:string},Json>=>({name:'query',description:'Read case evidence.',parameters:{type:'object',properties:{caseId:{type:'string'}},required:['caseId'],additionalProperties:false},sources:['cases'],parseArguments:v=>v as {caseId:string},execute:()=>({data:{finding:'observed'}})});
+export const protocol:EndpointProtocol={async *stream(request) {
+  const p=request.payload;
+  if(!p.tools?.length){yield {type:'result',text:'validated report',stop:'stop'};return;}
+  if(p.messages.some(m=>m.role==='tool')){yield {type:'result',text:'evidence-based conclusion',stop:'stop'};return;}
+  yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'tool1',name:'query',arguments:'{"caseId":"42"}'}]};
+}};
+export async function setup(t:TestContext,options:Partial<ServerOptions>={}) {
+  const dataDir=options.dataDir??await mkdtemp(join(tmpdir(),'solaris-workflow-'));
+  const defaults:ServerOptions={dataDir,channels:[workflow()],endpoints:[endpoint],tools:[defineTool(query())],implementationHash:'a'.repeat(64),authorize:()=>true,resolveCredential:()=> 'test-secret',protocol,...options};
+  const servers:AgentServer[]=[];
+  const open=async(extra:Partial<ServerOptions>={})=>{const core=await createAgentServer({...defaults,...extra});servers.push(core);return core;};
+  const core=await open();
+  t.after(async()=>{for(const server of servers)await server.close();await rm(dataDir,{recursive:true,force:true});});
+  const create=()=>core.createSession({channel:'investigation',sessionId:randomUUID(),principal:owner});
+  const records=async(id:string)=>readRecords(dataDir,id);
+  return {core,open,create,dataDir,records};
+}
+export async function readRecords(dataDir:string,id:string):Promise<Map<string,any>> {
+  const text=await readFile(join(dataDir,'investigation','sessions',id,'main.jsonl'),'utf8');
+  const records=new Map<string,any>();
+  for(const line of text.trim().split('\n'))for(const change of JSON.parse(line).changes)records.set(change.id,change.value);
+  return records;
+}
+export const values=(records:Map<string,any>,prefix:string)=>[...records].filter(([key])=>key.startsWith(prefix)).map(([,value])=>value);
+export function deferred(){let resolve!:(value?:void)=>void;const promise=new Promise<void>(r=>resolve=r);return {promise,resolve};}
+export async function until(test:()=>boolean|Promise<boolean>){for(let i=0;i<400;i++){if(await test())return;await delay(5);}throw new Error('Condition timed out');}

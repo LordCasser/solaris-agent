@@ -1,0 +1,171 @@
+import type { EndpointProtocol, ModelEvent, ModelRequest, ModelResult, ModelToolCall, Usage } from './types.js';
+import { ModelError, usage } from './util.js';
+
+function normalized(raw: Record<string, any>): Usage {
+  return usage({
+    ...(raw.prompt_tokens !== undefined ? { input: raw.prompt_tokens } : {}),
+    ...(raw.completion_tokens !== undefined ? { output: raw.completion_tokens } : {}),
+    ...(raw.prompt_tokens_details?.cached_tokens !== undefined ? { cacheRead: raw.prompt_tokens_details.cached_tokens } : {}),
+    ...(raw.completion_tokens_details?.reasoning_tokens !== undefined ? { reasoning: raw.completion_tokens_details.reasoning_tokens } : {}),
+  });
+}
+function responseError(status: number, code?: string) {
+  if (code === 'context_length_exceeded' || code === 'context_overflow') return new ModelError('context-overflow');
+  if (status === 401 || status === 403) return new ModelError('model-auth');
+  if (status === 429) return new ModelError('rate-limit',true);
+  if (status >= 500) return new ModelError('transport',true);
+  return new ModelError('invalid-request');
+}
+
+type PartialToolCall = { id: string; name: string; arguments: string };
+
+function wireMessages(request: ModelRequest) {
+  return request.payload.messages.map(message => {
+    if (message.role === 'tool') return { role: 'tool', tool_call_id: message.callId, content: message.content };
+    if (message.role === 'assistant' && message.toolCalls?.length) return {
+      role: 'assistant', content: message.content,
+      tool_calls: message.toolCalls.map(call => ({
+        id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments },
+      })),
+    };
+    return { role: message.role, content: message.content };
+  });
+}
+
+function wireTools(request: ModelRequest) {
+  return request.payload.tools?.map(tool => ({
+    type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+  }));
+}
+
+function appendToolDeltas(delta: unknown, calls: Map<number, PartialToolCall>): void {
+  if (!Array.isArray(delta)) throw new ModelError('invalid-stream');
+  for (const item of delta) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new ModelError('invalid-stream');
+    const index = (item as Record<string, unknown>).index;
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index >= 64) throw new ModelError('invalid-stream');
+    if (!calls.has(index) && calls.size >= 64) throw new ModelError('invalid-stream');
+    const call = calls.get(index) ?? { id: '', name: '', arguments: '' };
+    const fragment = item as Record<string, unknown>;
+    if (fragment.id !== undefined) {
+      if (typeof fragment.id !== 'string') throw new ModelError('invalid-stream');
+      call.id += fragment.id;
+    }
+    if (fragment.type !== undefined && fragment.type !== 'function') throw new ModelError('invalid-stream');
+    if (fragment.function !== undefined) {
+      if (!fragment.function || typeof fragment.function !== 'object' || Array.isArray(fragment.function)) throw new ModelError('invalid-stream');
+      const fn = fragment.function as Record<string, unknown>;
+      if (fn.name !== undefined) {
+        if (typeof fn.name !== 'string') throw new ModelError('invalid-stream');
+        call.name += fn.name;
+      }
+      if (fn.arguments !== undefined) {
+        if (typeof fn.arguments !== 'string') throw new ModelError('invalid-stream');
+        call.arguments += fn.arguments;
+      }
+    }
+    calls.set(index, call);
+  }
+}
+
+function completeToolCalls(calls: Map<number, PartialToolCall>): ModelToolCall[] {
+  const complete = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => {
+    if (!call.id || !call.name) throw new ModelError('invalid-stream');
+    return call;
+  });
+  const ids = new Set<string>();
+  for (const call of complete) {
+    if (ids.has(call.id)) throw new ModelError('invalid-stream');
+    ids.add(call.id);
+  }
+  return complete;
+}
+
+// This protocol performs exactly one HTTP request; retry accounting belongs to core.
+export const chatCompletions: EndpointProtocol = {
+  async *stream(request: ModelRequest, signal: AbortSignal): AsyncGenerator<ModelEvent> {
+    const { endpoint, payload, secret } = request;
+    const url = new URL('chat/completions',endpoint.baseUrl.replace(/\/?$/,'/'));
+    let response: Response;
+    try {
+      response = await fetch(url, { method:'POST',signal,redirect:'error', headers:{
+        'content-type':'application/json',accept:'text/event-stream',
+        ...(endpoint.auth.scheme==='bearer' ? {authorization:`Bearer ${secret}`} : {'x-api-key':secret}),
+      }, body:JSON.stringify({model:payload.model,messages:wireMessages(request),...(wireTools(request)?{tools:wireTools(request)}:{}),stream:true,stream_options:{include_usage:true},[endpoint.outputLimitField ?? 'max_completion_tokens']:payload.maxOutputTokens}) });
+    } catch { signal.throwIfAborted(); throw new ModelError('transport',true); }
+    if (!response.ok) {
+      let code: string|undefined;
+      // Never persist or expose the provider's error body, which may echo secrets or inputs.
+      try {
+        const reader=response.body?.getReader();
+        if(reader) {
+          const first=await reader.read(); await reader.cancel();
+          if(first.value && first.value.byteLength<=8192) code=JSON.parse(new TextDecoder().decode(first.value))?.error?.code;
+        }
+      } catch { /* Status still determines the safe error. */ }
+      throw responseError(response.status,code);
+    }
+    if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) throw new ModelError('invalid-stream');
+    const reader=response.body.getReader(), decoder=new TextDecoder('utf-8',{fatal:true});
+    let buffer='', total=0, text='', finish: ModelResult['stop']|undefined, done=false, sawTools=false, sawLegacyFunctionCall=false;
+    const toolCalls = new Map<number, PartialToolCall>();
+    let finalUsage: Usage|undefined;
+    try {
+      while(true) {
+        const chunk=await reader.read();
+        if(chunk.done) { buffer+=decoder.decode(); break; }
+        total+=chunk.value.byteLength;
+        if(total>512*1024) throw new ModelError('model-output-too-large');
+        buffer+=decoder.decode(chunk.value,{stream:true});
+        // Normalize only complete line endings so a CRLF split across chunks is preserved.
+        let match: RegExpExecArray|null;
+        while((match=/\r?\n\r?\n/.exec(buffer))) {
+          const frame=buffer.slice(0,match.index); buffer=buffer.slice(match.index+match[0].length);
+          const lines=frame.split(/\r?\n/).filter(line=>line.startsWith('data:')).map(line=>line.slice(5).replace(/^ /,''));
+          if(!lines.length)continue;
+          const encoded=lines.join('\n');
+          if(done)throw new ModelError('invalid-stream');
+          if(encoded==='[DONE]') { done=true;continue; }
+          let raw: Record<string,any>;
+          try { raw=JSON.parse(encoded); } catch { throw new ModelError('invalid-stream'); }
+          if(raw.error)throw new ModelError('model-error');
+          if(raw.usage) {
+            finalUsage=normalized(raw.usage);
+            yield {type:'usage',usage:finalUsage,usageFinal:finalUsage.input!==undefined && finalUsage.output!==undefined};
+          }
+          if(!Array.isArray(raw.choices))throw new ModelError('invalid-stream');
+          for(const choice of raw.choices) {
+            if(choice.index!==0 || finish)throw new ModelError('invalid-stream');
+            if(choice.delta?.tool_calls !== undefined) {
+              sawTools=true;
+              appendToolDeltas(choice.delta.tool_calls, toolCalls);
+            }
+            if(choice.delta?.function_call !== undefined) {
+              if (!choice.delta.function_call || typeof choice.delta.function_call !== 'object' || Array.isArray(choice.delta.function_call)) throw new ModelError('invalid-stream');
+              sawTools=true;
+              sawLegacyFunctionCall=true;
+            }
+            if(choice.delta?.content!==undefined && choice.delta.content!==null) {
+              if(typeof choice.delta.content!=='string')throw new ModelError('invalid-stream');
+              text+=choice.delta.content;
+              if(choice.delta.content)yield {type:'delta',text:choice.delta.content};
+            }
+            if(choice.finish_reason!==null && choice.finish_reason!==undefined) {
+              if(!['stop','tool_calls','function_call','length'].includes(choice.finish_reason))throw new ModelError('unsupported-finish-reason');
+              finish=choice.finish_reason==='length'?'length':choice.finish_reason==='stop'?'stop':'tools';
+            }
+          }
+        }
+      }
+      if(!done || !finish || buffer.trim())throw new ModelError('incomplete-stream',true);
+      const completedCalls = finish === 'length' || sawLegacyFunctionCall ? [] : completeToolCalls(toolCalls);
+      yield {
+        type:'result', text,
+        stop: finish === 'length' ? 'length' : sawTools ? 'tools' : finish,
+        ...(completedCalls.length ? { toolCalls: completedCalls } : {}),
+        ...(finalUsage?{usage:finalUsage,usageFinal:finalUsage.input!==undefined && finalUsage.output!==undefined}:{}),
+      };
+    } catch(error) { signal.throwIfAborted(); if(error instanceof ModelError)throw error; throw new ModelError('transport',true); }
+    finally { await reader.cancel().catch(()=>{}); reader.releaseLock(); }
+  },
+};

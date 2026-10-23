@@ -1,0 +1,115 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { once } from 'node:events';
+import type { AgentServer } from './core.js';
+import type { Json, Principal } from './types.js';
+import { bounded, keys, object, ServiceError } from './util.js';
+
+export function createHttpServer(core: AgentServer, authenticate: (request: IncomingMessage) => Promise<Principal | undefined> | Principal | undefined) {
+  const send=(response:ServerResponse,status:number,value:unknown)=>{
+    response.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
+    response.end(JSON.stringify(value));
+  };
+  const identity=async(request:IncomingMessage,signal?:AbortSignal)=>{
+    const principal=await bounded(()=>authenticate(request),5000,signal);
+    if(!principal)throw new ServiceError('unauthenticated',401);
+    return principal;
+  };
+  const sameIdentity = (a:Principal,b:Principal) => a.id===b.id && a.namespace===b.namespace && a.scope===b.scope;
+  async function body(request:IncomingMessage) {
+    if(!/^application\/json(?:;|$)/i.test(request.headers['content-type']??''))throw new ServiceError('json-required',415);
+    const chunks:Buffer[]=[];let size=0;
+    for await(const chunk of request) {
+      size+=chunk.length;if(size>128*1024)throw new ServiceError('body-too-large',413);chunks.push(chunk);
+    }
+    try { return object(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+    catch {throw new ServiceError('invalid-json');}
+  }
+  return createServer({requestTimeout:15_000,headersTimeout:10_000},(request,response)=>{
+    void (async()=>{
+      const principal=await identity(request);
+      const url=new URL(request.url??'/', 'http://localhost');
+      const parts=url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+      if(parts[0]!=='channels'||parts[2]!=='sessions'||parts.length<3||parts.length>7)throw new ServiceError('not-found',404);
+      const channel=parts[1],sessionId=parts[3],resource=parts[4],requestId=parts[5],events=parts[6];
+      const method=request.method??'GET';
+      const allowed = !sessionId ? ['GET'] : !resource ? ['GET','PUT'] : resource==='inputs' && !requestId ? ['GET','POST'] : resource==='inputs' && requestId && (!events||events==='events') ? ['GET'] : resource==='messages' && !requestId ? ['GET'] : resource==='cancellations' && !requestId ? ['POST'] : [];
+      if(!allowed.length)throw new ServiceError('not-found',404);
+      if(!allowed.includes(method)){response.setHeader('Allow',allowed.join(', '));throw new ServiceError('method-not-allowed',405);}
+      if(!sessionId) {
+        const limit=url.searchParams.has('limit')?Number(url.searchParams.get('limit')):undefined;
+        send(response,200,await core.listSessions({channel,principal,...(limit!==undefined?{limit}:{}),...(url.searchParams.has('cursor')?{cursor:url.searchParams.get('cursor')!}:{})}));return;
+      }
+      if(method==='PUT') {
+        keys(await body(request),[]);
+        const session=await core.createSession({channel,sessionId,principal});
+        if(session.created)response.setHeader('Location',url.pathname);
+        send(response,session.created?201:200,await session.view());return;
+      }
+      const session=await core.openSession({channel,sessionId,principal,...(resource==='cancellations'?{access:'cancel' as const}:{})});
+      if(!resource){send(response,200,await session.view());return;}
+      if(resource==='cancellations') {
+        const value=await body(request);keys(value,['turnId']);
+        if(value.turnId!==undefined&&typeof value.turnId!=='string')throw new ServiceError('invalid-turn-id');
+        send(response,200,await session.abort(value.turnId===undefined?{}:{turnId:value.turnId}));return;
+      }
+      const pageOptions=()=>({
+        ...(url.searchParams.has('limit')?{limit:Number(url.searchParams.get('limit'))}:{}),
+        ...(url.searchParams.has('cursor')?{cursor:url.searchParams.get('cursor')!}:{}),
+      });
+      if(resource==='messages') {
+        const view=await session.view();
+        if(view.kind!=='interactive')throw new ServiceError('not-found',404);
+        send(response,200,await session.messages({
+          ...pageOptions(),
+          ...(url.searchParams.has('untilCommit')?{untilCommit:Number(url.searchParams.get('untilCommit'))}:{}),
+        }));return;
+      }
+      if(method==='POST') {
+        const value=await body(request);keys(value,['requestId','content','mode']);
+        if(typeof value.requestId!=='string'||!Object.hasOwn(value,'content'))throw new ServiceError('invalid-input');
+        if(value.mode!==undefined&&typeof value.mode!=='string')throw new ServiceError('invalid-input-mode');
+        const receipt=await session.submit({requestId:value.requestId,content:value.content as Json,...(value.mode!==undefined?{mode:value.mode as 'followUp'}:{})});
+        // A disconnect or loss of read permission does not roll back this acceptance.
+        if(!sameIdentity(await identity(request),principal))throw new ServiceError('forbidden',403);
+        await session.view();
+        if(receipt.created)response.setHeader('Location',`${url.pathname}/${encodeURIComponent(receipt.requestId)}`);
+        send(response,receipt.created?202:200,receipt.input);return;
+      }
+      if(!requestId){send(response,200,await session.listInputs(pageOptions()));return;}
+      if(!events){const input=await session.findInput(requestId);if(!input)throw new ServiceError('input-not-found',404);send(response,200,input);return;}
+      const controller=new AbortController();
+      const close=()=>controller.abort(new ServiceError('observation-closed',503));
+      response.once('close',close);
+      let writing=Promise.resolve(),heartbeatPending=false;
+      // Events and heartbeats share one bounded authorization/write path.
+      const write=(text:string)=>{
+        const next=writing.then(async()=>{
+          const current=await identity(request,controller.signal);
+          if(!sameIdentity(current,principal))throw new ServiceError('forbidden',403);
+          await session.view();
+          controller.signal.throwIfAborted();
+          if(!response.headersSent)response.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-store','x-accel-buffering':'no'});
+          if(!response.write(text))await bounded(signal=>once(response,'drain',{signal}),5000,controller.signal);
+        });
+        writing=next.catch(()=>{close();});
+        return next;
+      };
+      const heartbeat=setInterval(()=>{
+        if(!response.headersSent||response.writableEnded||controller.signal.aborted||heartbeatPending)return;
+        heartbeatPending=true;
+        void write(': keep-alive\n\n').catch(()=>{if(!response.writableEnded)response.destroy();}).finally(()=>{heartbeatPending=false;});
+      },15_000);
+      try {
+        // Fetch and authorize the first snapshot before sending SSE headers.
+        for await(const event of session.watch({requestId,signal:controller.signal})) {
+          await write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        }
+        response.end();
+      } finally {clearInterval(heartbeat);controller.abort();response.off('close',close);}
+    })().catch(error=>{
+      if(response.headersSent){response.destroy();return;}
+      const safe=error instanceof ServiceError?error:new ServiceError('internal-error',500);
+      if(!response.destroyed)send(response,safe.status,{error:{code:safe.code,message:safe.code}});
+    });
+  });
+}

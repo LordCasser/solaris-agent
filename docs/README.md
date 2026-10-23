@@ -1,11 +1,18 @@
-# 调研文档导航
+# 文档导航
 
-本仓库当前保存原始调研和讨论材料。Solaris 的产品需求、技术选型与组织方案尚未确定；以下材料不是已批准设计。
+本仓库保存产品需求、目标架构、外部调研和原始讨论。[PRD](prd/README.md) 与实施计划定义需求和优先级，[OpenSpec](../openspec/README.md) 拆分待实现增量，[架构设计](design/README.md) 解释技术合同。research 与 comparisons 不自动成为产品需求，也不构成采用外部代码或依赖的承诺。
 
 ## 从这里开始
 
 | 想看什么 | 入口 |
 |---|---|
+| 当前实现如何运行、已验证什么、还缺什么 | [本地开发与验收](development.md) |
+| 核心需求、次要需求及用户场景 | [产品需求 PRD](prd/README.md) |
+| NL2SQL、告警研判、威胁狩猎的使用过程及架构差异 | [场景对照](prd/README.md#三个使用场景) |
+| MVP 顺序、特性优先级和 OpenSpec 对应 | [实施计划](prd/delivery-plan.md) |
+| feedback、业务 schema 和 IAM 等暂缓事项 | [待确认清单](prd/deferred-decisions.md) |
+| 当前项目的架构主线、channel、上下文、存储、对话委派和三个场景 | [Solaris Agent 架构设计](design/README.md) |
+| 统一反馈、分析及审批发布的候选设计，P4 暂缓 | [Feedback 与改进发布](design/service/09-feedback.md) |
 | 从真实输入开始，连续跟到模型、工具、后续循环和最终输出 | [端到端执行路径](comparisons/input-to-completion.md) |
 | 在理解主线后，比较压缩、权限、通信等具体机制 | [运行机制对照](comparisons/runtime-mechanisms.md) |
 | DSH 踩过哪些坑、为什么修改或回退 | [DeepSeek Harness 历史审计](research/deepseek-harness/README.md) |
@@ -21,6 +28,8 @@
 
 ```text
 docs/
+├── prd/            产品需求、MVP 顺序、特性优先级与待确认项
+├── design/         架构介绍；service、runtime、validation、references 分专题保存细则
 ├── research/       按被研究项目归档；实现事实、历史问题与取舍
 ├── comparisons/    跨项目对照；真实接口、模块树、可借鉴亮点
 ├── sources/        原始讨论摘录、来源与固定版本清单
@@ -34,5 +43,5 @@ docs/
 - 固定 commit 的代码链接说明实际分析版本；历史 commit 与 HEAD 现态会分别核对。
 - 作者记录的理由、代码事实、研究者推论、待复现问题分别标明。
 - “测试证据”表示阅读测试及断言；本轮未运行这些外部项目的测试。
-- 可借鉴点有代价与适用前提，不代表已经决定给 Solaris 采用。
+- 可借鉴点标明来源、机制范围、代价与适用前提；借鉴机制不代表采用其代码、运行时或库依赖。
 - 部分原私有会话正文无法读取，留缺已明确；不伪造完整逐字稿。

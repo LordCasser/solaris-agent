@@ -1,0 +1,99 @@
+# Solaris Agent 架构
+
+Solaris 是一个部署在自有服务器上的 TypeScript agent 服务。同一服务承载 SQL 生成、告警研判和交互式威胁狩猎等 channel，共用模型接入、工具、权限、上下文和恢复机制。首版使用一个 Docker 进程，session 按 channel 保存为 JSONL；SQLite 只用于需要时可重建的查询索引。
+
+本文描述目标架构。当前 P0、P1 固定 workflow 和 P2 交互 MVP 均已实现并验收归档，见[开发记录](../development.md)。需求和实施范围以 [PRD](../prd/README.md) 与 [MVP 计划](../prd/delivery-plan.md) 为准：P0 持久单次生成、P1 工具 workflow、P2 交互及独立扩展、P3 可选增强。专题中“首版”约束该能力首次实现的方式，不要求第一个 MVP 实现整篇文档。
+
+通用执行、权限和恢复合同继续保留。业务示例的字段、枚举、工具名和数值不是已确认产品合同；feedback 的数据结构、API 和审批发布细节整体列为 P4 暂缓，见[待确认清单](../prd/deferred-decisions.md)。源码调研不等于运行验收已通过。
+
+## 从服务入口到一次工作
+
+channel 定义一类服务的输入、输出和能力范围。调用者选择 channel、创建 session，再用 requestId 提交业务输入。服务器先验证身份和内容，持久接纳后返回凭据。处理过程不依赖原 HTTP 连接；浏览器关闭或刷新后，可以通过同一 session 和输入 ID 查询结果、重新订阅进度。
+
+session 保存用户归属、配置快照、输入及实际执行记录，是串行提交的范围。submission 表示一次已接纳输入，conversation 保存独立上下文，turn 保存其中一轮处理及结果。同一个 turn 可以纳入多条输入；排队等待的输入则启动下一 turn。不存在通用 task 或独立 step，也没有另一套 Agent/Subagent 实例。
+
+generation 直接处理一次生成，workflow 保存自己的流程检查点，只有调查需要时创建 conversation；interactive 才初始化一个持续交互的主 conversation。模型请求、工具调用和压缩各自保存恢复所需事实，不包装为同一种任务。委派归属直接指向创建它的流程或工具调用，停止向下传播，父级等后代收尾；材料访问另查权限。
+
+## 三类 channel 怎样推进
+
+类型差异来自业务控制方式，具体使用过程见 [PRD 场景对照](../prd/README.md#三个使用场景)。有网页或用户发起请求，并不一定需要交互式 channel；需要程序控制的阶段，也不一定需要一个总控对话。同类型可装配多个用途不同的 channel，类型本身不授予工具或数据权限。
+
+| 场景及架构原因 | 执行结构 | 调用方看到的内容 |
+|---|---|---|
+| NL2SQL 只需一次受约束的转换，选 generation | 唯一输入、直接模型请求和输出校验；无 conversation/turn、数据库工具或修复循环 | 接纳状态、失败原因或完整 SQL 结果；不流出未经校验的 SQL |
+| 告警研判需要无人值守地完成整项调查，选 workflow | 程序检查点控制整体推进，仅调查创建 conversation；阶段结果由程序采用 | 固定阶段及结论；启用动态计划后显示计划版本与总数；最后交付报告 |
+| 威胁狩猎需要用户持续调整调查方向，选 interactive | 持续主 conversation、turn 与输入队列；专项委派按需开启 | 正文流、持久消息、工具活动与每轮结果；已实现压缩时显示其状态 |
+
+告警研判的目标流程先生成计划，再逐阶段调查，最后汇总报告；MVP 先验证固定阶段，动态计划另行交付。workflow 的整体上下文保存在 session 的流程检查点中，包括原始目标、计划、已采用结论和证据引用。程序状态与顶层上下文使用同一份记录，不复制一套聊天版计划，也不需要每个阶段后额外调用总控模型。局部回答已经生成，不表示阶段已经通过校验，更不表示整个流程完成。
+
+威胁狩猎的主 conversation 持续处理用户输入：followUp 等下一 turn，steer 在当前 turn 的安全边界插入；interrupt 是用户明确发出的控制要求，中断指定调用后仍在原 turn 继续，不能从文字语义推断。多个纳入同一 turn 的输入共享结果。需要隔离调查时，delegate 工具从 channel 的 delegateTargets 中选择普通对话配置，创建有独立历史的 conversation。委派结果返回原工具调用，主对话据此继续判断。首版只允许受创建方监督的前台委派，不开放递归或脱离父工作的后台执行。
+
+恢复也随执行结构区分：generation 找回原请求或结果，workflow 找回原阶段及调查，interactive 找回历史、活动 turn 和队列。三者共用 JSONL 提交、权限检查和有限收尾，但不为了统一接口互相补建执行对象。输入、进度与正文都通过已有观察入口交付，使用 SSE 不表示必须提供聊天正文流。
+
+三类 SDK 配置及完整场景见[第 3 章](service/03-channels.md)。输入去重、队列、HTTP/SSE 和网页恢复见[第 2 章](service/02-api.md)。
+
+## 一次生成发送哪些内容
+
+core 从固定配置和已提交记录准备请求。基础行为规则约束来源和结果表述；channel.instructions 规定共同业务范围；ConversationConfig.instructions 规定当前职责和输出。conversation 创建时完成工具选择与入口收紧，固定实际 modelTools 的名称、描述、schema、顺序及提醒，后续请求 不重新筛选。
+
+固定知识放在输入前，动态经验和证据按出现顺序追加。新输入或阶段通常选择一次参考材料，沿原生成准备检查点保存并登记其上下文位置；后续请求 继续引用，必要的新增或失效说明加入尾部。材料不冒充用户输入或授权，旧依据不自动变成当前结论。程序仍检查权限、期限、阶段推进和输出，固定工具或缓存命中均不能替代执行检查。
+
+skill 也是指导材料。ConversationConfig.skills 限定角色可读范围，preloadSkills 选择每次请求都需要的固定正文；其余正文通过 load_skill 显式读取。前者适合 SQL、规划和报告等无工具角色，后者避免调查对话预先装入全部方法。二者使用同一份 session 快照和材料权限，没有独立的加载状态机。load_skill 不执行脚本、安装依赖或注册工具。
+
+准备完成后，请求、来源及新增材料引用同批保存。重试和恢复沿原快照并重查权限，摘要或 ask 回答也保留原来源限制。压缩只替换允许的旧区间，不删除原记录、不改写计划或授权。启用缓存且 endpoint 支持时，键按第 8.2 节的主体、锁定范围、BYOK、模型及固定内容派生；所有依据相同才跨 session 复用，不合并历史或结果，不增加随机缓存 ID。上下文与 skill 见[第 15 章](runtime/15-context.md)，缓存、预算和摘要见[第 8 章](runtime/08-context-budget.md)。
+
+## 工具、提交和恢复
+
+服务使用普通 TypeScript 模块和显式装配，不建设插件系统或 Cordis 式容器。工具、endpoint、hook 和流程函数保留各自接口，由 channel 选择；不增加统一插件协议。
+
+native 与 MCP 工具使用同一执行入口。参数准备、权限检查、实际调用和结果提交有明确边界。外部动作与本地 JSONL 无法原子提交：调用已经发出而结果未保存时，恢复只能依据工具的允许再次执行的声明处理，不能声称远端恰好执行一次。
+
+工具返回后先保存证据，再准备有界的模型结果。最终工具消息只在所属子工作收尾后与终态一起提交。一个工具失败可以成为模型下一步判断的错误结果；turn 或直接处理失败/取消则停止后续工作。串行批次约束业务派发，不阻止其他位置的通用取消收尾。
+
+每次 JSONL 提交是一行完整变更批次。写入确认后才更新内存视图和观察事件；提交结果不明时停止派发，重新打开日志核对。重启恢复检查点和归属，不恢复 JavaScript 调用栈。首版保证进程中断后的完整记录恢复，不承诺主机断电后已确认写入零丢失。
+
+旧 session 使用自己的配置和内容快照。运行代码缺失、实现不匹配或当前授权无法确认时，相关业务保持 blocked；结构完整时仍允许授权查询和通用取消。已提交终态不会因恢复被重新执行。存储合同见[第 4 章](runtime/04-storage.md)，调度、停止判定及子工作收尾见[第 5 章](runtime/05-conversations.md)。
+
+## 可选能力和观察
+
+通信、提前压缩、权限自动分类按 channel 或角色开启，使用原调用记录、sampler 和权限检查。sideband 只隔离辅助采样的输入输出，不建立另一种 session。ask 根据目标固定上下文回答，send 在目标工具批次闭合后加入补充消息；通信不转交生命周期责任。
+
+反馈改进保留独立分析、管理员批准后发布、新 session 使用新内容的方向，当前不实现。具体数据和接口待业务确认，不能从第 9 章候选方案直接生成服务。基础配置快照与恢复不依赖反馈模块或发布系统。
+
+观察分成三部分：transcript 保存已提交事实及材料引用；运行 log 记录脱敏后的关键故障；report API 汇总 token 和按 channel 的业务请求平均耗时。三者使用原有记录关联，但不互相替代，也不互相授予读取权限。
+
+## 文档目录
+
+专题保留固定章节号，便于引用。阅读顺序由问题决定，不必按文件编号逐页阅读。
+
+```text
+design/
+├── README.md       架构介绍
+├── service/        channel、SDK、HTTP、反馈、统计与观察
+├── runtime/        权限、执行、存储、模型、上下文、委派与通信
+├── validation/     首版范围、故障验收、待定功能和 IAM 缺口
+└── references/     源码依据与采用范围、历次审查记录
+```
+
+| 专题 | 定义位置 |
+|---|---|
+| 部署、对象、身份、权限、工具与模块装配 | [1. 系统边界](runtime/01-system.md) |
+| Core API、HTTP、输入、SSE | [2. 服务接口](service/02-api.md) |
+| Channel 配置与三个场景 | [3. Channel 定义](service/03-channels.md) |
+| JSONL、附件、恢复、保留与删除 | [4. Session 存储](runtime/04-storage.md) |
+| 输入、turn、委派、并发与收尾 | [5. 对话执行与委派](runtime/05-conversations.md) |
+| 首版范围、实现职责、故障测试和 IAM 接入缺口 | [6. 实现验收](validation/06-validation.md) |
+| BYOK、三种协议与自定义 endpoint | [7. 模型接入](runtime/07-models.md) |
+| 缓存、usage、估算与摘要 | [8. 上下文预算](runtime/08-context-budget.md) |
+| Feedback、事后分析和审批发布 | [9. 反馈改进](service/09-feedback.md) |
+| 提前摘要、等待和安全采用 | [10. 异步压缩](runtime/10-convenience.md) |
+| Submission、turn、sampler 与 sideband | [11. 执行边界](runtime/11-execution-boundaries.md) |
+| 同 session ask/send | [12. 对话通信](runtime/12-agent-communication.md) |
+| 用量与平均耗时查询 | [13. Report API](service/13-reports.md) |
+| 内部轨迹读取和运行日志 | [14. 执行记录](service/14-observability.md) |
+| 指令、材料、工具提醒和 skill 加载 | [15. 模型上下文](runtime/15-context.md) |
+| 暂不实现的能力，包括命令转后台 | [ROADMAP：待排期特性](validation/deferred-features.md) |
+| 固定源码与采用边界 | [参考附录](references/appendix-references.md) |
+| 已替代规则及修订原因 | [审查记录](references/review-history.md) |
+
+各专题给出能力实施时的技术合同，验收条目按所选增量使用；范围和待确认状态由 PRD 管理。历史审查保留当时的接口和结论，仅供追溯。架构借鉴 Pi Durable、Grow 和旧 Solaris 的具体机制，不依赖这些项目的运行时或库。

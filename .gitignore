@@ -1,0 +1,8 @@
+node_modules/
+.atlas/
+.DS_Store
+dist/
+data/
+.env
+.env.*
+!.env.example
