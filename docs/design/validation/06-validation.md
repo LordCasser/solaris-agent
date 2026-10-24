@@ -18,6 +18,8 @@
 
 以下是目标能力的实现验收要求，不表示本次已经运行测试。按当前 change 选择相关场景；未实施能力不为满足测试列表而提前开发。
 
+loop 当前只有设计与规格；其节拍、独立上下文、空闲取消及重启竞争的增量验收集中在 [add-loop-channel/tasks](../../../openspec/changes/archive/2026-10-24-add-loop-channel/tasks.md)，不复制为另一套测试清单。
+
 | 条件 | 应观察到的行为 |
 |---|---|
 | 活动 turn 超时，后面已有 queued/pending 输入 | 停止决定与未纳入输入 discarded 同批保存；已纳入输入等待原 turn 收尾，不自动启动后续调查 |
@@ -38,7 +40,7 @@
 | 角色只在 execute.roles，或两个映射存在同名键 | delegate 不能选择未列入目标的角色；按各自范围解析，不合并名单或按全局名字兜底 |
 | workflow/generation 初始化及重启 | root() 返回 undefined，不补建主 conversation；前者恢复流程检查点，后者恢复原请求/结果 |
 | workflow 尚未创建角色便取消，或等待角色时取消 | session.abort 覆盖入口及所有后代，收尾后才提交入口终态；没有模型调用时 token 为零 |
-| 三类 channel 的身份、凭证及能力投影 | 均保存稳定 owner 并检查当前授权；generation/workflow 不开放 followUp、textStream 或 manualCompact |
+| 四类 channel 的身份、凭证及能力投影 | 均保存稳定 owner 并检查当前授权；generation/workflow/loop 不开放 followUp、textStream 或 manualCompact |
 | workflow 未创建角色、角色已回答或等待下一阶段时撤权 | 入口推进与结果采用仍检查当前授权，不能因没有模型请求而绕过；恢复受阻与运行失败按原规则区分 |
 | 普通 workflow 的角色只藏在闭包，或运行中传入新配置 | 装配只快照 execute.roles 声明的角色；创建拒绝未声明配置，不新增配置注册层 |
 | 普通工具尝试启动任意后台工作或伪装创建入口 | 无通用 task/任意事务入口；child 只能由绑定流程或 callRef 的入口创建 |
@@ -199,7 +201,7 @@
 
 ### 6.4.1 输入接纳
 
-session 串行接纳外部输入、压缩与控制要求。三类输入都保存 submission/requestId；只有实际对话使用 turn，多个输入可纳入同一 turn。重复 ID 返回首次接纳凭据，不覆盖正文。查询索引从原记录重建，不另存权威请求账本；运行时查询通过 session，启动扫描在派发执行前完成。
+session 串行接纳外部输入、loop 定时输入、压缩与控制要求。四类 channel 的业务输入都保存 submission/requestId；只有实际对话使用 turn，多个输入可纳入同一 turn。重复 ID 返回首次接纳凭据，不覆盖正文。查询索引从原记录重建，不另存权威请求账本；运行时查询通过 session，启动扫描在派发执行前完成。
 
 ### 6.4.2 存储
 
@@ -290,7 +292,7 @@ feedback 模块负责反馈、分析材料和管理 API；channel 服务负责�
 
 该项在接入真实多用户系统前必须落实。本轮仅记录缺口及必要边界，不增加自建用户库、IAM 适配框架或账号迁移机制。这里讨论的是访问 agent server 的身份认证，与第 7 章 LLM endpoint 全部 BYOK、不提供模型订阅 OAuth 的约束无关。
 
-## 6.8 三类 channel 与计划调查验收
+## 6.8 Channel 与计划调查验收
 
 以下是待实现验收要求，不表示测试已运行。
 

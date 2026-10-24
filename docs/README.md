@@ -8,10 +8,10 @@
 |---|---|
 | 当前实现如何运行、已验证什么、还缺什么 | [本地开发与验收](development.md) |
 | 核心需求、次要需求及用户场景 | [产品需求 PRD](prd/README.md) |
-| NL2SQL、告警研判、威胁狩猎的使用过程及架构差异 | [场景对照](prd/README.md#三个使用场景) |
+| NL2SQL、告警研判、威胁狩猎、固定间隔 loop 的使用过程及架构差异 | [场景对照](prd/README.md#四个使用场景) |
 | MVP 顺序、特性优先级和 OpenSpec 对应 | [实施计划](prd/delivery-plan.md) |
 | feedback、业务 schema 和 IAM 等暂缓事项 | [待确认清单](prd/deferred-decisions.md) |
-| 当前项目的架构主线、channel、上下文、存储、对话委派和三个场景 | [Solaris Agent 架构设计](design/README.md) |
+| 当前项目的架构主线、channel、上下文、存储、对话委派和四个场景 | [Solaris Agent 架构设计](design/README.md) |
 | 统一反馈、分析及审批发布的候选设计，P4 暂缓 | [Feedback 与改进发布](design/service/09-feedback.md) |
 | 从真实输入开始，连续跟到模型、工具、后续循环和最终输出 | [端到端执行路径](comparisons/input-to-completion.md) |
 | 在理解主线后，比较压缩、权限、通信等具体机制 | [运行机制对照](comparisons/runtime-mechanisms.md) |

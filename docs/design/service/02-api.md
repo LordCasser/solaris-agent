@@ -4,7 +4,7 @@
 
 ## 2.1 SDK
 
-三类 channel 都接纳 submission，执行方式由类型决定。服务不要求先取得 conversation 才能提交单次业务输入。
+四类 channel 都接纳 submission，执行方式由类型决定。服务不要求先取得 conversation 才能提交单次业务输入。loop 的单轮执行及定时接纳见[第 3.5 节](03-channels.md#35-固定间隔-loop)。
 
 ```ts
 const session = await core.openSession({ channel: channelName, sessionId, principal });
@@ -18,13 +18,13 @@ const result = await submission.wait({ signal });
 | core.createSession | 接收 channel、sessionId、principal，按服务已注册配置解析并保存初始化；仅 interactive 创建主 conversation；同 ID 不覆盖 |
 | core.openSession | 打开已有记录，不创建或恢复执行，也不暂停已经运行的工作 |
 | core.recover | 可信宿主启动时扫描现有 session 并调用同一恢复检查；不创建新 session，不由 HTTP 读接口触发 |
-| session.submit | 统一外部接纳入口；保存来源、原文、转换结果和期限，再启用允许的执行 |
+| session.submit | 统一外部接纳入口；保存来源、原文、转换结果和期限，再启用允许的执行；loop 只接受首次启动输入，后续轮由服务接纳 |
 | session.root | 返回 interactive 已有主 conversation，其他类型返回 undefined |
-| session.findInput(requestId) / session.submission(requestId) | 按外部 requestId 查询输入视图或取得观察凭据；不存在不创建，wait/watch 报不存在；内部 submissionId 不另开放公共查找入口 |
+| session.findInput(requestId) / session.submission(requestId) | 按业务 requestId 查询输入视图或取得观察凭据，包含 loop 服务生成的输入；不存在不创建，wait/watch 报不存在；内部 submissionId 不另开放公共查找入口 |
 | submission.wait({signal}) | 等待输入关联的处理结果或 discarded；退出等待不取消业务 |
 | session.watch({requestId, signal}) | 固定提交边界的快照及后续变化，详见 2.4 |
 | session.interrupt({requestId, turnId}) | 将既有未使用输入交给指定活动 turn，并中断其当前请求/批次 |
-| session.abort({turnId?}) | 指定 interactive turn 或当前整个 session 的工作停止，等待有限收尾 |
+| session.abort({turnId?}) | 指定 interactive turn 或当前整个 session 的工作停止，等待有限收尾；loop 还持久停止未来触发 |
 | conversation.entries | 授权读取该对话历史；不隐式恢复或调用模型 |
 | session.resume / session.close | 宿主显式重新检查恢复条件并启用执行 / 关闭本地调用保留检查点；都不改变输入身份 |
 
@@ -36,7 +36,7 @@ const result = await submission.wait({ signal });
 
 core.close 使该服务的旧句柄失效，包括查询、原 ID 重试和观察。并发或重复 close 等待同一次关闭结果；一个 session 清理失败也要继续关闭其余 session 和 Journal，全部清理结束后才释放卷占用，并向调用方报告错误。后续由新的服务实例打开记录，旧句柄不能再次取得写入权。
 
-requestId 由输入方指定，外部在 session 内去重；内部输入由创建入口生成，在 child conversation 内去重。submissionId 是保存输入的内部 ID；turnId 是实际对话处理的 ID，不能互换。模型请求、工具调用分别用 requestRef/callRef 定位，不把这些 ID 映射为公共 CRUD 资源。
+requestId 由输入方指定，外部在 session 内去重；child 的内部输入由创建入口生成，在 child conversation 内去重。loop 后续业务输入由服务生成 requestId，在 session 内去重，和 child 输入分开。submissionId 是保存输入的内部 ID；turnId 是实际对话处理的 ID，不能互换。模型请求、工具调用分别用 requestRef/callRef 定位，不把这些 ID 映射为公共 CRUD 资源。
 
 wait 返回 `{status: completed, output, turnId?}` 或 `{status: failed | cancelled | discarded, code, turnId?}`。included 输入共享所属 turn 的结果；未纳入便 discarded 的输入没有回答。blocked 不是终态，观察方可以 signal 退出等待，服务仍保存原输入。内部 child 的结果由创建方在全部收尾后取得，再做业务校验；子回答不能直接作为父工具或流程的成功结果。
 
@@ -50,12 +50,12 @@ wait 返回 `{status: completed, output, turnId?}` 或 `{status: failed | cancel
 | GET /channels/:channel/sessions | 当前主体的 session，limit/cursor 分页 | 200 | P0 |
 | GET /channels/:channel/sessions/:session | 状态及已实现能力，按类型扩展活动视图 | 200 | P0 起 |
 | POST /channels/:channel/sessions/:session/inputs | requestId、content；交互增加 mode、targetTurnId | 首次 202，重复 200 | P0；followUp P2，steer P3 |
-| GET /channels/:channel/sessions/:session/inputs | 按接纳顺序查询外部输入 | 200 | P0 |
+| GET /channels/:channel/sessions/:session/inputs | 按接纳顺序查询业务输入；loop 增量还包含后续定时输入 | 200 | P0；loop 为 P2 |
 | GET /channels/:channel/sessions/:session/inputs/:requestId | 输入投递及关联处理结果 | 200 | P0 |
 | GET /channels/:channel/sessions/:session/inputs/:requestId/events | 输入快照和 SSE 变化 | 200，text/event-stream | P0 状态；P2 正文流 |
 | GET /channels/:channel/sessions/:session/messages | interactive 公开消息和活动历史 | 200 | P2 |
 | POST /channels/:channel/sessions/:session/interruptions | requestId、turnId，明确打断并继续该 turn | 首次 202，重复 200 | P3 |
-| POST /channels/:channel/sessions/:session/cancellations | {} 停止当前整个 session；{turnId} 停止指定 interactive turn | 收尾完成 200 | P0；指定 turn 为 P2 |
+| POST /channels/:channel/sessions/:session/cancellations | {} 停止当前整个 session；loop 还停止未来触发；{turnId} 仅停止指定 interactive turn | 收尾完成 200 | P0；指定 turn 和 loop 为 P2 |
 | POST /channels/:channel/sessions/:session/compactions | operationId，空闲 interactive 的手动压缩 | 首次 202，重复 200 | P3 |
 | GET /channels/:channel/sessions/:session/compactions/:operationId | 既有压缩的状态 | 200 | P3 |
 | GET /report?from=...&to=...&channel=... | 已授权范围的用量和输入处理耗时 | 200 | P2 独立增量 |
@@ -77,7 +77,7 @@ SDK 的 mode/targetTurnId 与 HTTP 同义；deadlineAt 只由服务计算，不�
 | discarded | 对话输入未纳入便终止，没有执行结果 |
 | blocked | 继续处理所需实现、配置或授权暂不可确认；期限和通用收尾继续 |
 
-capabilities 明确返回 queue、steer、interrupt、textStream、manualCompact，按 kind 和锁定配置计算；generation/workflow 均为 false，interactive 的 textStream 为 true。session 视图含 commitSeq、kind、锁定 capabilities、active、cancelRequested、activeTurnId?、latestInput?、context?、compaction?、auxiliary?。latestInput 不代替输入列表，activeTurnId 不从最近一条消息猜测。输入投递、业务进度与正文读取权限分别处理。
+capabilities 明确返回 queue、steer、interrupt、textStream、manualCompact，按 kind 和锁定配置计算；generation/workflow/loop 均为 false，interactive 的 textStream 为 true。session 视图含 commitSeq、kind、锁定 capabilities、active、cancelRequested、activeTurnId?、latestInput?、context?、compaction?、auxiliary?。loop 另返回第 3.5 节的调度投影，输入视图增加可信 source 与 scheduledAt。latestInput 不代替输入列表，activeTurnId 不从最近一条消息猜测。输入投递、业务进度与正文读取权限分别处理。
 
 错误返回 `{error:{code,message}}`，不附凭证/原始供应商响应。401 未认证，403 无权，404 未知，400 报文或配置能力不符，413 过大，415 非 JSON，409 类型输入名额已用、目标 turn 失效或状态冲突，429 容量不足，503 blocked/关闭中或当前授权无法确认；405 提供 Allow。列表为空返回空 items。
 
@@ -85,11 +85,11 @@ capabilities 明确返回 queue、steer、interrupt、textStream、manualCompact
 
 ## 2.3 输入接纳、排队和明确中断
 
-外部 requestId 限 1–128 个 ASCII 字母、数字、-、_、.，不得恰为 . 或 ..。同 ID 第一次接纳生效，不另存正文摘要账本；不同意图使用新 ID。初次接纳保存认证来源、原输入、parseInput/renderInput 结果、服务计算的绝对期限及配置标识，恢复不重新转换。正文不能携带或伪造来源。
+外部 requestId 限 1–128 个 ASCII 字母、数字、-、_、.，不得恰为 . 或 ..。loop 首次外部输入另保留 `loop-` 前缀给服务生成的 ID，详见第 3.5 节。同 ID 第一次接纳生效，不另存正文摘要账本；不同意图使用新 ID。初次接纳保存认证来源、原输入、parseInput/renderInput 结果、服务计算的绝对期限及配置标识，恢复不重新转换。正文不能携带或伪造来源。
 
 每个 session 的输入、压缩和外部控制使用同一宿主串行入口；实际 commit 仍须重查重复 ID、当前执行资格、期限、容量、取消/关闭与压缩互斥，因为调度器可以同时完成工作。身份/准备 I/O 不在文件写锁内等待。提交成功后才启用执行，wait/GET 不绕过恢复检查。
 
-仅 interactive 支持以下模式。缺省 mode=followUp；它在空闲时启动 turn，在忙时排队，channel 未开启排队则 409。followUp 不接受 targetTurnId，混用返回 400。steer 必须启用能力且携带确切 targetTurnId；目标必须是本 session 的活动主 turn、未停止且未过期。提交后绑定该 turn，等当前请求/工具批次闭合纳入，不能静默退化为 followUp 或改投下一 turn。generation/workflow 不接收 mode/targetTurnId，唯一输入失败后仍需新 session。
+仅 interactive 支持以下模式。缺省 mode=followUp；它在空闲时启动 turn，在忙时排队，channel 未开启排队则 409。followUp 不接受 targetTurnId，混用返回 400。steer 必须启用能力且携带确切 targetTurnId；目标必须是本 session 的活动主 turn、未停止且未过期。提交后绑定该 turn，等当前请求/工具批次闭合纳入，不能静默退化为 followUp 或改投下一 turn。generation/workflow/loop 不接收 mode/targetTurnId；generation/workflow 唯一输入失败后仍需新 session，loop 后续定时接纳另按第 3.5 节。
 
 打断是另一个控制动作，前端可这样绑定按键：
 
@@ -108,7 +108,7 @@ POST .../interruptions {"requestId":"q2","turnId":"t1"}
 
 ## 2.4 SSE、刷新和历史
 
-session.watch 返回 AsyncIterable，只观察已有外部输入；不存在即报错，不等待未来接纳、不启动执行。queued 只报告输入状态，pending 可以展示目标 turn 及 child 的活动，但不交付回答正文或 delta；included 才观察所属 turn 的对话及共享回答。discarded 只返回该输入的终止原因，不再跟随原目标 turn。generation/workflow 直接观察自己的处理检查点，不创建主 conversation。signal、迭代器退出或网页断连仅移除观察者。
+session.watch 返回 AsyncIterable，只观察已有业务输入（含 loop 定时输入）；不存在即报错，不等待未来接纳、不启动执行。queued 只报告输入状态，pending 可以展示目标 turn 及 child 的活动，但不交付回答正文或 delta；included 才观察所属 turn 的对话及共享回答。discarded 只返回该输入的终止原因，不再跟随原目标 turn。generation/workflow 和 loop 单轮直接观察自己的处理检查点，不创建主 conversation。signal、迭代器退出或网页断连仅移除观察者。
 
 SSE 建立前检查身份、目标和读取权，失败返回 JSON 401/403/404/503，不先发 200。建立后逐项检查正文权限；失权、凭证过期或权限不明时丢弃缓冲并关流，不修改业务状态或发泄露正文的快照。200 只说明观察建立。
 
@@ -121,6 +121,7 @@ HTTP SSE 的 data 与 SDK watch 使用同一事件对象：共同字段为 type�
 | generation | 接纳、生成、校验活动与最终业务结果；不公开未校验增量 |
 | workflow | 流程活动、已保存计划与阶段结论，替换式 progress；固定流程可给出程序确定的阶段总数，不伪造动态计划 |
 | interactive | 输入投递、turn、工具/child、压缩和重试；message 为持久消息，delta 为临时文本 |
+| loop | 指定一轮的 workflow 进度和结果；session 查询另外显示调度，单输入观察不跨轮 |
 
 workflow 的 progress 是检查点的纯投影，业务提交时同批保存，缺失旧实现仍能读取已有公开状态。外部输入观察不交付内部规划、调查或报告请求的正文 delta；已采用结论通过获准 progress 展示，最终结果通过 terminal result 交付。停止收尾状态覆盖缓存；投影出错按流程实现错误处理，不忽略错误继续。计划动态修订见第 3.2 节。公开内容经服务过滤，不直接透传工具参数、凭证、内部提示词或推理内容。
 
@@ -144,11 +145,11 @@ messages 从持久日志投影，含公开用户消息、助手消息及获准�
 
 ## 2.5 取消与关闭
 
-interrupt 继续原 turn；cancellations 结束处理，不能混为一个模式。指定 turnId 只用于 interactive 主 turn，已经终结则返回原结果而不取消下一 turn；未知 ID 404。目标仍活动时按第 5.5 节停止其请求、工具、child 及相关辅助工作，并撤销当时仍 queued 的后续输入；pending 未使用项 discarded。整个 session 取消正文为 {}，覆盖提交时全部未完成业务、队列和辅助工作。
+interrupt 继续原 turn；cancellations 结束处理，不能混为一个模式。指定 turnId 只用于 interactive 主 turn，已经终结则返回原结果而不取消下一 turn；未知 ID 404。目标仍活动时按第 5.5 节停止其请求、工具、child 及相关辅助工作，并撤销当时仍 queued 的后续输入；pending 未使用项 discarded。整个 session 取消正文为 {}，覆盖提交时全部未完成业务、队列和辅助工作。loop 还同批保存调度停止事实，禁止未来触发，空闲时也适用；有限收尾后返回 `{sessionId, status: "stopped", cancelRequested: true}`，不附带业务正文，不能以最近一轮的成功结果代替停止确认。
 
 取消每次检查当前操作权限，同批固定停止范围与原因。终态先提交则保留；停止先提交则禁止成功。正在收尾时拒绝新输入及通信；主 conversation 不保留阻止未来新 turn 的永久标记。结构完整但旧业务实现/BYOK 不可用仍可取消，不调用原业务函数才能收尾。
 
-只有持久收尾及本地调用有限退出后返回 200 与该边界状态，不把“已发信号”当完成，也不承诺远端副作用已撤销。响应中断不停止收尾。指定 turnId 可安全重复，作用范围不扩大到新 turn；{} 每次针对当时全部工作，SDK/代理不得自动重试，响应丢失先查询，只有调用者明确仍要停止全部当前工作才再次提交。无未完成工作时不创建空停止记录。
+只有持久收尾及本地调用有限退出后返回 200 与该边界状态，不把“已发信号”当完成，也不承诺远端副作用已撤销。响应中断不停止收尾。指定 turnId 可安全重复，作用范围不扩大到新 turn；{} 每次针对当时全部工作，SDK/代理不得自动重试，响应丢失先查询，只有调用者明确仍要停止全部当前工作才再次提交。非 loop 且无未完成工作时不创建空停止记录；loop 的永久停止事实由第 3.5 节定义，resume 不清除它。
 
 进程关闭先停接纳，再取消本地 I/O、观察和存储；shutdown 保留检查点，不记为用户取消。session.close 与持久 abort 分别处理。写入不明或损坏依第 4.3 节停止，不能据内存状态返回成功。
 
@@ -162,7 +163,7 @@ interrupt 继续原 turn；cancellations 结束处理，不能混为一个模式
 
 中断响应丢失按原 requestId/turnId 重复控制，不改目标；普通输入丢回执按原 ID 和原正文重试。404 可能与原提交竞争，不能换 ID 再执行。session/compaction 同理按各自原 ID 找回。取消 {} 不采用自动重试。
 
-列表 limit 缺省 50、上限 200；无效 cursor/limit 为 400。session 列表按初始化顺序，仅列当前主体获准会话；inputs 按接纳顺序返回原业务输入及视图，不含内部材料。每页授权，cursor 不授予权限。页面不将最新成功结果当作当前输入完成。session 已删除或卷丢失应明确不可恢复，不用空会话冒充。
+列表 limit 缺省 50、上限 200；无效 cursor/limit 为 400。session 列表按初始化顺序，仅列当前主体获准会话；inputs 按接纳顺序返回原业务输入及视图，不含内部材料，loop 包含定时接纳的业务输入。每页授权，cursor 不授予权限。loop 的 session 列表和 GET 先检查主体及 channel 读取权；附带 latestInput 或读取 inputs 时另查相应轮的来源，某轮无权则不交付该输入视图，明确查询该 ID 返回 403。调度元数据不携带材料或业务 output。页面不将最新成功结果当作当前输入完成。session 已删除或卷丢失应明确不可恢复，不用空会话冒充。
 
 HTTP 服务每 15 秒尝试发送注释心跳。业务事件和心跳沿同一连接串行重新认证，再检查当前读取与材料权限，不能沿用异步认证等待前的检查；空闲期间发现凭证失效、身份变化或读取权不足也关流，不修改业务状态或 JSONL。前次心跳未结束时跳过本次，连接结束清理定时器和观察；等待认证或写出有时限，断连使迟到认证结果失效。
 

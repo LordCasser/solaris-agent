@@ -1,25 +1,25 @@
 # 3. Channel 定义
 
-本章描述完整目标及拼装示例，实施顺序见 [MVP 计划](../../prd/delivery-plan.md)。三类执行结构及权限/恢复边界保留；示例业务字段、报告枚举、工具名、阶段上限和 SQL 方言仍需真实需求确认，不能当作已冻结业务合同。
+本章描述完整目标及拼装示例，实施顺序见 [MVP 计划](../../prd/delivery-plan.md)。四类 channel 均已有实施子集，当前支持范围见开发记录。示例业务字段、报告枚举、工具名、阶段上限和 SQL 方言仍需真实需求确认，不能当作已冻结业务合同。
 
-## 3.1 三类 channel 与 SDK 入口
+## 3.1 四类 channel 与 SDK 入口
 
-channel 明确分为 `generation`、`workflow`、`interactive`。类型决定输入接纳、执行方式及公开反馈；调用者是用户还是系统不决定类型。三类共享存储、权限、模型与工具调用边界；不强迫它们具有相同执行结构。业务选择依据见 [PRD 场景对照](../../prd/README.md#三个使用场景)：一次转换用 generation，程序负责整项调查用 workflow，持续接纳人的问题和干预用 interactive；同一种类型可以装配多个 channel。
+channel 分为 `generation`、`workflow`、`interactive`、`loop`。类型决定输入接纳、执行方式及公开反馈；调用者是用户还是系统不决定类型。四类共享存储、权限、模型与工具调用边界，不强迫它们具有相同执行结构。业务选择依据见 [PRD 场景对照](../../prd/README.md#四个使用场景)：一次转换用 generation，程序负责整项调查用 workflow，持续接纳人的问题和干预用 interactive，固定间隔重复有限流程用 loop。同一种类型可以装配多个 channel。
 
-| 约束 | generation：单次生成 | workflow：业务流程 | interactive：交互式 |
-|---|---|---|---|
-| 外部输入 | 一个 session 只接纳一个不同 requestId | 一个 session 只接纳一个不同 requestId | 同一 session 多轮输入 |
-| 执行 | 一次成功生成，随后校验输出 | 程序控制流程边界，可由模型规划和调查 | 根据对话选择工具并生成回答 |
-| 工具与委派 | 禁止 | 按流程和对话权限开放 | 按对话权限开放 |
-| 后续输入 | 拒绝，包括失败后 | 拒绝，包括失败后 | followUp 排队，可选 steer 和明确 interrupt |
-| 上下文 | 固定材料和本次输入；超预算失败 | 各调查保持局部历史；W-05 实现后支持阻塞压缩 | 主对话跨 turn 保留历史；W-05 实现后压缩，手动压缩另行开启 |
-| 公开反馈 | 状态和校验后的结果 | 计划、阶段进度和最终结果 | 消息流、工具、委派、压缩和 turn 结果 |
+| 约束 | generation：单次生成 | workflow：业务流程 | interactive：交互式 | loop：固定间隔 |
+|---|---|---|---|---|
+| 外部输入 | 一个 session 只接纳一个不同 requestId | 一个 session 只接纳一个不同 requestId | 同一 session 多轮输入 | 一个外部输入启动；后续由服务定时接纳 |
+| 执行 | 一次成功生成，随后校验输出 | 程序控制流程边界，可由模型规划和调查 | 根据对话选择工具并生成回答 | 按固定时间点串行执行有限 workflow |
+| 工具与委派 | 禁止 | 按流程和对话权限开放 | 按对话权限开放 | 沿用每轮 workflow 的权限；未实施的能力不随 loop 提前开放 |
+| 后续输入 | 拒绝，包括失败后 | 拒绝，包括失败后 | followUp 排队，可选 steer 和明确 interrupt | 拒绝外部补充；改目标使用新 session |
+| 上下文 | 固定材料和本次输入；超预算失败 | 各调查保持局部历史；W-05 实现后支持阻塞压缩 | 主对话跨 turn 保留历史；W-05 实现后压缩，手动压缩另行开启 | 每轮独立，历史归档需显式读取 |
+| 公开反馈 | 状态和校验后的结果 | 计划、阶段进度和最终结果 | 消息流、工具、委派、压缩和 turn 结果 | 下次时间、当前轮阶段、历次结果；无整体完成百分比 |
 
 网络错误的有界重试不算新的业务生成；generation 不自动修复格式或进行反思。workflow 不要求步骤全部预先写死，但状态转换、权限和预算必须由程序约束。interactive 的一轮回答结束不关闭 session。
 
 ### 定义接口
 
-以下是 SDK 设计草案。三个定义函数返回以 kind 为判别字段的 Channel 联合类型；不另设与 kind 重复的场景类型开关。输入与输出校验使用普通 TypeScript 函数，不要求额外 schema 库。
+以下是 SDK 设计草案。四个定义函数返回以 kind 为判别字段的 Channel 联合类型；不另设与 kind 重复的场景类型开关。输入与输出校验使用普通 TypeScript 函数，不要求额外 schema 库。
 
 ```ts
 type ConversationConfig = {
@@ -39,21 +39,24 @@ const server = createAgentServer({
 });
 ```
 
-三个定义函数推导业务输入、输出类型，返回普通配置对象，不创建运行时实例。均可配置 instructions 作为 channel 公共业务指令；ConversationConfig.instructions 是角色正文，组装顺序与护栏见第 15.1 节。name、version 必填；skills、tools 缺省为空列表；modelTools 缺省取 tools，不必重复列出相同工具。各函数的最小配置如下：
+四个定义函数推导业务输入、输出类型，返回普通配置对象，不创建运行时实例。均可配置 instructions 作为 channel 公共业务指令；ConversationConfig.instructions 是角色正文，组装顺序与护栏见第 15.1 节。name、version 必填；skills、tools 缺省为空列表；modelTools 缺省取 tools，不必重复列出相同工具。各函数的最小配置如下：
 
 | 定义函数 | 必填配置 | 可选业务转换 |
 |---|---|---|
 | defineGenerationChannel | name、version、generate、readOutput | parseInput、renderInput |
 | defineWorkflowChannel | name、version、execute、readOutput | parseInput；由 execute 准备内部材料，无 renderInput |
 | defineInteractiveChannel | name、version、conversation | parseInput、renderInput、readOutput |
+| defineLoopChannel | name、version、intervalMs、execute、readOutput | parseInput；沿用 workflow 材料准备 |
 
-parseInput 接收 unknown，返回可序列化业务输入；缺省只接收非空文本。renderInput 将解析结果转成模型内容，文本缺省原样使用，对象必须显式转换。readOutput 的草案签名为 `readOutput(text, input)`；interactive 的第二参数为 `inputs` 数组。其来源为：generation/workflow 是 parseInput 保存的业务输入，interactive 是当前 turn 按实际纳入顺序排列的外部解析输入数组；内部 send 不混入该数组。interactive 缺省返回非空 `{text}`，其余必须显式校验。三个函数均同步、无外部 I/O；保存转换结果，恢复不重新解释已接纳输入或已完成 output。
+parseInput 接收 unknown，返回可序列化业务输入；缺省只接收非空文本。renderInput 将解析结果转成模型内容，文本缺省原样使用，对象必须显式转换。readOutput 的草案签名为 `readOutput(text, input)`；interactive 的第二参数为 `inputs` 数组。其来源为：generation/workflow/loop 是 parseInput 保存的业务输入，interactive 是当前 turn 按实际纳入顺序排列的外部解析输入数组；内部 send 不混入该数组。interactive 缺省返回非空 `{text}`，其余必须显式校验。这三个转换函数均同步、无外部 I/O；保存转换结果，恢复不重新解释已接纳输入或已完成 output。
 
 generation 使用 generate 配置，字段限 model、instructions、skills、preloadSkills、sampling；直接保存请求及结果，不创建 conversation/turn。SDK 禁止 tools、mcp、delegateTargets、communication 和提前压缩，不要求业务填写空工具数组。无工具单次请求仍经过同一上下文组装、预算和 sampler。
 
 interactive 使用 conversation 配置；`input` 可选，缺省 `{queue: true, steer: false, interrupt: false}`。queue 控制忙时能否接纳 followUp；steer 控制绑定活动 turn 的安全边界插入；interrupt 控制第 2.3 节的明确中断 API。interrupt 与 steer 不相互隐含授权；开启 interrupt 时 queue/steer 至少启用一个，否则装配报错。queue=false 时可对已接纳且未使用的 steer 输入执行 interrupt。前端读取锁定 capabilities，不通过文本语义推测模式。manualCompact 缺省 false；自动预算检查无重复开关。
 
 workflow 的 execute 是本流程的普通检查点处理配置，不登记通用执行类型。它可声明角色配置，但不要求主 conversation；规划或报告用一次受控模型请求，调查按需创建 conversation。communication 为 interactive/workflow 的布尔配置，缺省 false；权限分类与其独立。长调查可选提前压缩，单次规划/报告不配置。
+
+loop 沿用 workflow 的 execute、角色、工具及每轮限制，额外配置见第 3.5 节。下文 workflow 的流程、委派和权限分类合同也约束 loop 的单轮执行，但不扩大本轮实施范围：loop 初始增量只采用已实现的固定流程与工具能力。
 
 interactive/workflow 还可配置 permissionClassification，缺省 false，与 communication 独立。对象形式只指定已授权的分类模型与需额外审查的工具名称；generation 不接受此配置。
 
@@ -317,3 +320,97 @@ POST /channels/threat-hunting/sessions/<uuid>/inputs
 输入与 SSE 使用不同请求。关闭 SSE 后重新连接，不创建新 session，也不重新提交调查任务。
 
 需要结构化调查报告时，channel 的 readOutput 按行为、判断、建议、证据和缺失材料检查结果；不把这一业务结构加入 core 的通用消息类型，也不套用到 NL2SQL。人工反馈单独关联某个 requestId；修正当前调查走新输入及明确的插入/中断控制，反馈记录不注入活动的主/子对话。
+
+## 3.5 固定间隔 loop
+
+本节为 [L-01 至 L-05](../../prd/loop.md) 的设计合同，已实现的技术范围见[开发记录](../../development.md)。loop 适合每小时采集信息、分析并归档等长期服务。每轮是有限 workflow，下一轮由时间触发，不等待用户提问，也不让模型决定是否永久继续。
+
+### 配置和启动
+
+`defineLoopChannel` 使用 workflow 的普通配置，只增加必填 `intervalMs`（正安全整数，单位毫秒）。每轮有独立有限 deadline；调用和阶段限额沿用 workflow 的请求、调查与检查点范围，不累积为整个 loop 的额度。execute.initial、roles、progress、readOutput 与 workflow 相同；advance 的 ctx 增加只读 `scheduledAt`，表示本轮所属的固定时间点，恢复不重新计算它。无需另包一份 workflow channel 或设置重复的调度类型。
+
+```ts
+// marketBriefing 是业务提供的普通 workflow execute 配置。
+const market = defineLoopChannel({
+  name: "market-briefing",
+  version: "1",
+  intervalMs: 60 * 60 * 1000,
+  instructions: "只使用获准来源，区分事实、分析和缺失证据。",
+  tools: ["market-news", "archive-brief"],
+  limits: { timeoutMs: 10 * 60 * 1000, maxModelCalls: 8, maxToolCalls: 16 },
+  execute: marketBriefing,
+  parseInput: parseMarketScope,
+  readOutput: readArchivedBrief,
+});
+```
+
+示例不冻结金融业务 schema。业务流程负责取得证据、分析并调用归档工具，保存真实归档回执后才形成可校验的输出；模型说“已归档”不证明归档完成。所有外部 I/O 仍通过现有工具入口，不能放进定时回调、initial、progress 或 readOutput。信息源、查询窗口、归档去重与输出形状待 D-07 确认。
+
+创建 session 仅锁定配置。首次 `session.submit({requestId, content})` 经当前授权后，同批保存原输入及解析结果、调度起点、第一轮流程检查点，随后立即执行。该外部输入本身就是第一轮 submission，不额外创建“启动任务”。相同 ID 重试只返回原输入；第二个外部输入返回 409，不接受 followUp、steer、interrupt 或中途改配置。
+
+后续每轮由服务生成独立 submissionId/requestId，沿用首次保存的业务输入，记录可信来源 `schedule` 及 scheduledAt；不重新 parseInput，不伪造用户再次提交。首次输入来源为 `external`，也保存 scheduledAt。来源由服务确认，HTTP 正文不能指定。外部首次 requestId 保留 `loop-` 前缀给服务生成的 ID，例如 `loop-<scheduledAt>`；该前缀在 loop 首次外部接纳时拒绝，其他类型的 ID 规则不变。对已有自动输入 ID 的 POST 仍只按当前读取权限返回原记录。
+
+### 固定节拍与单轮执行
+
+首次接纳时间为 `anchorAt`，也是第一轮 scheduledAt；后续时间点为 `anchorAt + n × intervalMs`，n 为正整数。时间使用 UTC 毫秒，不解释 cron、自然日或时区。定时器只是唤醒提示，实际接纳仍检查持久 nextAt、当前时间、权限、停止和是否有未收尾轮。
+
+授权等待期间可能再次跨过时间点，实际提交按当时的时间选择最近已到点；时钟回拨到 nextAt 之前则继续等待，不提前执行。nextAt 的推进必须是可精确表示的毫秒时间，超出安全整数范围时拒绝启动或阻塞后续调度，不能靠溢出的定时器连续触发。
+
+| 情况 | 处理 |
+|---|---|
+| 空闲且到达 nextAt | 接纳该时间点的一轮，再启动流程 |
+| 正常进程的唤醒迟到，已经跨过多个时间点 | 只取不晚于当前时间的最近时间点，更早的点跳过；不积压补跑 |
+| 上一轮仍在执行、blocked 或收尾 | 不创建新输入，不重叠；本轮收尾后取严格晚于收尾时间的下一个固定时间点 |
+| 已启动的调度在进程恢复时没有活动轮 | 跳过恢复时已到的所有时间点，等待严格晚于恢复时间的下一个点；不立即补跑；尚未首次提交的 session 保持 idle |
+| 时钟向前调整 | 按上述迟到/恢复规则跳过旧时间点，不重复已接纳的点 |
+| 时钟向后调整 | 保留持久 nextAt，不重选较早时间点；尚未到期继续等待 |
+
+例如 10:00 启动、间隔一小时，本轮 11:20 才收尾，下一轮为 12:00；11:00 不形成一条排队输入。若空闲服务在 12:10 恢复，则等待 13:00。nextAt 始终只前进；已保存的更晚位置不能因时钟回拨或重复 resume 被退回。
+
+同一 session 至多一个尚未全部收尾的流程。每轮都有独立期限、预算、流程检查点和必要的 conversation，单轮调查仍按第 3.1 节的 request/investigate/save/finish 推进。流程 key 的范围是 `(submissionId, key)`，同名阶段不能读到前一轮结果。轮次不是 turn，也不增加 run、task 或单独的轮次实例。
+
+新轮从固定指令、知识和该轮材料开始。旧对话、摘要、证据及结果不自动加入；需要历史时，通过获准工具显式读取并保存来源。每轮采用时仍检查当前权限，缓存命中也不能替代授权。压缩仅处理本轮某个调查的历史，不负责滚动保存跨轮记忆。
+
+### 持久化与竞争
+
+调度与各轮事实共用 session 的 main.jsonl 和 commitSeq。调度仅需首次输入引用、anchorAt、nextAt、活动 submission 引用及停止/阻塞事实；intervalMs、指令和工具来自锁定配置。不维护另一份轮次列表，历史由 submissions 投影。
+
+首次启动或后续触发都在同一提交中保存本轮身份、scheduledAt、输入来源、有限 deadlineAt、初始流程检查点、活动引用及下一时间点。先保存再执行；同一时间点只能接纳一次。截止时间从实际 acceptedAt 计算，scheduledAt 只标识时间点，不替代期限；重试和恢复不延长期限。恢复已有初始检查点不重新执行 initial；未提交的纯初始化可以重新计算。
+
+首次外部接纳的 parseInput/initial 失败则拒绝输入，不启用调度。后续触发的 initial 失败则保存调度阻塞原因，不留下半初始化轮、不立即重试；宿主修复并 resume 后按空闲恢复规则跳过已到时间点。业务初始化失败不能成为无界定时重试。
+
+流程完成及所属工作全部收尾后，同批保存本轮终态、terminalAt、清除活动引用并将 nextAt 推进到允许的未来时间点。检查点、请求、工具和 child 都保留本轮归属；旧回调只能提交原位置，不能在新轮采用迟到结果。写入不明时停止派发，重新读取完整提交决定继续或收尾。
+
+普通模型错误、输出校验失败或本轮到期，在有限收尾后等待下一固定时间点，不立即重试整个流程。下一轮是新输入，不是失败轮的重试。外部副作用仍可能在本地结束后继续，串行只保证本服务不同时监督两轮；归档工具必须处理自己的去重，不能用定时器或新 requestId 证明外部恰好一次。
+
+### 权限、停止和恢复
+
+调度使用 session 的可信 owner 与锁定范围，不保存一张永久授权票据。每次接纳新轮、派发请求/工具及结果交付都检查当前权限；本轮只使用自己的材料来源，不因同属一个 session 获得历史证据的访问权。后续主动读取旧归档时另查该材料权限。对外读取某轮结果按该轮来源完整检查，禁止裁剪后冒充完整结果。
+
+授权不明、确认撤权或实现不可用均阻止未来触发，调度显示 blocked，不自动轮询权限。活动轮遵循第 5.5 节：运行中确认撤权则失败收尾；恢复时条件不足则 blocked，原期限继续。宿主显式 resume 重新检查；已失败或取消的轮不会复活，可继续的原轮沿检查点恢复，没有活动轮则等下一未来时间点。某轮因 deadline 先结束，也不能绕过已经发现的调度授权阻塞。
+
+`session.abort()` / `POST .../cancellations {}` 持久停止整个 loop，包括未来触发；即使当前空闲或尚未首次提交，也须保存停止事实。取消与接纳使用同一提交边界：接纳先提交则本轮进入收尾，取消先提交则不创建新轮。若本轮成功已提交，保留原成功，仍停止未来触发。全部本地工作有限退出后才确认停止，不删除历史。取消后不接纳新的启动输入，resume 也不重新启用；需要再次开始则创建新 session。本增量不提供仅取消一轮的接口。
+
+session.close、服务关闭或进程中断只停止本地定时器和调用，保留调度；旧句柄及迟到唤醒失效。启动恢复先处理已保存停止和本轮到期，再检查实现、配置与权限。重复恢复不会重置 nextAt 或产生第二个定时器；运行中的正常恢复调用不跳过原定时点。等待、blocked 均不占用模型/工具并发许可。
+
+整个 loop session 使用同一份配置和实现标识。新轮不解析 latest，不自动采用新提示词、间隔或模型；相关实现已改变时恢复受阻。切换版本须先停止旧 session，再创建新的；本增量不实现热更新或多版本执行。
+
+### 查询和进度
+
+loop 的 queue、steer、interrupt、textStream、manualCompact 均为 false。session 视图增加 `loop: {status, intervalMs, nextAt?, reason?}`；status 从现有调度及活动引用投影为 idle、waiting、working、blocked、stopping 或 stopped，不再持久保存一套视图状态，reason 只返回安全原因码。取消收尾优先显示 stopping，收尾后 stopped；没有取消时，恢复或授权受阻显示 blocked，其余按活动轮/定时等待投影。idle 表示尚未首次提交；nextAt 仅在 waiting 返回实际下一触发时间，blocked 时不把一个旧时间显示为承诺。active 表示本轮仍未收尾，不表示长期调度是否启用；session.cancelRequested 来自调度的持久取消事实，各 input 的取消状态仍来自各自处理。
+
+inputs 列表包含首次外部输入与后续定时输入，按接纳顺序分页；loop 输入视图增加 source、scheduledAt 和 deadlineAt。latestInput 是最近一轮，完成后的 output 不代表整个 loop 已停止。读取列表逐项按相应轮检查权限，未经授权的正文不进入结果；调度状态和输入视图的交付规则见第 2 章。
+
+```text
+PUT  /channels/market-briefing/sessions/<uuid>  {}
+POST /channels/market-briefing/sessions/<uuid>/inputs
+     {"requestId":"start-1","content":"跟踪约定范围内的市场信息"}
+GET  /channels/market-briefing/sessions/<uuid>
+GET  /channels/market-briefing/sessions/<uuid>/inputs
+GET  /channels/market-briefing/sessions/<uuid>/inputs/<requestId>/events
+POST /channels/market-briefing/sessions/<uuid>/cancellations  {}
+```
+
+wait/SSE 只跟随指定输入，输出采用 workflow 的已保存阶段进度及最终结果，不交付内部模型正文。它们在该轮结束后返回或关流，不等待永久循环结束。调用方轮询 session/inputs 发现新轮，再选择原输入观察；不增加 loop 专用 SSE 或调度资源。刷新、读取和重连均不触发下一轮。
+
+SSE 在异步重新认证之后，按所观察输入重新检查该轮的来源权限，包括心跳。不能用当前轮或仅有调度元数据的读取权代替历史轮的检查。

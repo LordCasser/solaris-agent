@@ -10,7 +10,8 @@ context: |
   全部 BYOK；普通模块装配；无插件容器、通用 task 或独立 step。
   每项能力随实现交付权限、取消、有限收尾和恢复，不复制运行时。
   docs/prd/deferred-decisions.md 中 P4 业务事项须经用户确认细节后才展开。
-  P0 本地实现、故障测试及 BigModel 真实联调已通过，change 未归档；P1/P2 未开工，须另行选择实施增量。
+  P0、P1 固定 workflow、P2 interactive 已验收归档，规格已合并；P0 已完成限定 BigModel endpoint 的真实联调。
+  add-loop-channel 已完成本地故障测试及 Node.js 24 Docker 验收，规格已合并并归档；真实金融巡检业务仍待 D-07。
 
 rules:
   proposal:

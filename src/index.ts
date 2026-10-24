@@ -1,4 +1,4 @@
-export { defineGenerationChannel, defineWorkflowChannel, defineInteractiveChannel } from './channel.js';
+export { defineGenerationChannel, defineWorkflowChannel, defineInteractiveChannel, defineLoopChannel } from './channel.js';
 export { defineTool } from './tools.js';
 export { defineMcpTool } from './mcp.js';
 export type { McpToolConfig } from './mcp.js';

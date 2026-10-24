@@ -45,13 +45,19 @@ export type WorkflowConfig<I extends Json = Json, O extends Json = Json, C exten
   };
 };
 export type WorkflowChannel<I extends Json = Json, O extends Json = Json, C extends Json = Json> = WorkflowConfig<I,O,C> & { kind: 'workflow' };
+export type LoopContext<I extends Json = Json, C extends Json = Json> = WorkflowContext<I,C> & { readonly scheduledAt: number };
+export type LoopConfig<I extends Json = Json, O extends Json = Json, C extends Json = Json> = Omit<WorkflowConfig<I,O,C>, 'execute'> & {
+  intervalMs: number;
+  execute: Omit<WorkflowConfig<I,O,C>['execute'], 'advance'> & { advance(checkpoint: C, context: LoopContext<I,C>): Promise<void> | void };
+};
+export type LoopChannel<I extends Json = Json, O extends Json = Json, C extends Json = Json> = LoopConfig<I,O,C> & { kind: 'loop' };
 export type InteractiveConfig = {
   name:string; version:string; instructions?:string; knowledge?:{source:string;text:string}[];
   tools?:readonly string[]; conversation:ConversationConfig;
   limits?:Omit<NonNullable<WorkflowConfig['limits']>,'maxTransitions'> & {maxQueuedInputs?:number};
 };
 export type InteractiveChannel = InteractiveConfig & {kind:'interactive'};
-export type Channel = GenerationChannel<any,any> | WorkflowChannel<any,any,any> | InteractiveChannel;
+export type Channel = GenerationChannel<any,any> | WorkflowChannel<any,any,any> | InteractiveChannel | LoopChannel<any,any,any>;
 export type Access = {
   principal: Principal;
   owner?: Principal;
@@ -82,6 +88,7 @@ export type InputView = {
   sessionId: string; requestId: string; commitSeq: number; contentVersion: string;
   status: 'accepted' | 'working' | 'blocked' | 'completed' | 'failed' | 'cancelled' | 'discarded';
   delivery?:'queued'|'included'|'discarded'; turnId?:string; deadlineAt?:number;
+  source?:'external'|'schedule'; scheduledAt?:number;
   cancelRequested: boolean;
   progress: { phase: string; details?: Json };
   output?: Json;
@@ -95,7 +102,8 @@ export type WatchEvent = { type: 'snapshot' | 'progress' | 'result'|'message'|'d
 };
 export type MessagePage = {items:PublicMessage[];untilCommit:number;cursor?:string};
 export type SessionView = {
-  sessionId: string; channel: string; kind: 'generation' | 'workflow'|'interactive'; commitSeq: number;
+  sessionId: string; channel: string; kind: Channel['kind']; commitSeq: number;
+  loop?: { status:'idle'|'waiting'|'working'|'blocked'|'stopping'|'stopped'; intervalMs:number; nextAt?:number; reason?:string };
   capabilities: { queue: boolean; steer: false; interrupt: false; textStream: boolean; manualCompact: false };
   conversationId?:string;activeTurnId?:string;queuedRequestIds?:string[];
   active: boolean; cancelRequested: boolean; latestInput?: InputView;

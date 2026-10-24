@@ -8,7 +8,7 @@
 |---|---|---|
 | P0 | 可持久执行的单次生成服务，MVP-0 | 已验收并归档，规格已合并 |
 | P1 | 工具调查与固定程序 workflow，MVP-1 | 已完成技术验收并归档，规格已合并 |
-| P2 | 交互 MVP，以及独立的动态计划、委派和覆盖面扩展 | 交互 MVP 已验收归档；其余保留特性边界，选中后再细化 |
+| P2 | 交互 MVP，以及 loop、动态计划、委派和覆盖面扩展 | 交互 MVP 已验收归档；loop 已实现，技术验证见[开发记录](../development.md)；其余按特性选取 |
 | P3 | 效率和交互增强 | 有目标合同，按需要选取；不阻塞前三个 MVP |
 | P4 | 未确认的业务合同、feedback 与业务改进闭环 | 暂缓，须用户确认细节；优先级最低，不自动开工 |
 
@@ -29,10 +29,11 @@ MVP-1 的调查 child 是程序创建的普通 conversation，不意味着已支
 | [build-durable-generation](../../openspec/changes/archive/2026-10-23-build-durable-generation/proposal.md) | P0 | session-service、generation-channel | 基础服务与一条生成路径；已验收归档 |
 | [add-tool-workflows](../../openspec/changes/archive/2026-10-23-add-tool-workflows/proposal.md) | P1 | tool-conversations、workflow-channel | 工具、单 turn 调查和固定流程；已验收归档，依赖已验收的 P0 |
 | [add-interactive-channel](../../openspec/changes/archive/2026-10-23-add-interactive-channel/proposal.md) | P2 | interactive-channel | 已验收归档；多 turn、followUp 队列、正文流与历史 |
+| [add-loop-channel](../../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) | P2 独立特性 | loop-channel、session-service | L-01 至 L-05；依赖 P1，固定间隔与独立上下文，已实现，技术验证见[开发记录](../development.md) |
 
 每个 change 包含 proposal、delta specs、design、tasks。P0 实现、故障测试及限定 endpoint 的真实联调已记录并归档；P1 实现和受控场景测试已完成并归档，规格已合并至 `openspec/specs/`；P2 interactive 也已完成技术验收并归档。下游文档齐全不代表依赖已完成，OpenSpec 的制品状态也不执行跨 change 的依赖调度；实施者按本表检查。
 
-这三个 change 按表中顺序实施，interactive 实际复用 P1 的对话、工具和收尾，不要求每个交互 channel 先运行 workflow。独立特性按下表前置条件选取，不必等待同优先级其他特性全部完成。W-05 阻塞压缩可在 P1 后独立加入，无需等待交互 MVP；在它实现前，P1/P2 都按硬预算失败，保留历史。
+前三个 change 按表中顺序实施，interactive 实际复用 P1 的对话、工具和收尾，不要求每个交互 channel 先运行 workflow。loop 是随后选中的独立特性，依赖 P1，不依赖 interactive、压缩、动态计划或委派；它不新增第四个 MVP，也不扩大 P0。其他特性按下表前置条件选取，不必等待同优先级其他特性全部完成。W-05 阻塞压缩可在 P1 后独立加入，无需等待交互 MVP；在它实现前，P1/P2 都按硬预算失败，保留历史。
 
 P0、P1 和 P2 交互 MVP 已完成审查修复和场景验收，三个 change 均已归档且规格已合并至 `openspec/specs/`。若前置实现改变合同，下游开工前须重新核对，不能把草案当成已经发布的 API。
 

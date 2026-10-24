@@ -1,4 +1,4 @@
-import type { GenerationConfig, GenerationChannel, WorkflowConfig, WorkflowChannel, InteractiveConfig, InteractiveChannel, ConversationConfig, Json, Endpoint } from './types.js';
+import type { GenerationConfig, GenerationChannel, WorkflowConfig, WorkflowChannel, LoopConfig, LoopChannel, InteractiveConfig, InteractiveChannel, ConversationConfig, Json, Endpoint } from './types.js';
 import { freeze, json, keys, positive, ServiceError, validChannel } from './util.js';
 
 export function defineGenerationChannel<I extends Json = string, O extends Json = Json>(config: GenerationConfig<I, O>): GenerationChannel<I, O> {
@@ -80,4 +80,11 @@ export function defineInteractiveChannel(config:InteractiveConfig):InteractiveCh
   conversationChannel(config,[...conversationLimits,'maxQueuedInputs']);
   conversationConfig(config.conversation,config.tools??[]);
   return freeze({...json(config),kind:'interactive'});
+}
+
+export function defineLoopChannel<I extends Json = string, O extends Json = Json, C extends Json = Json>(config:LoopConfig<I,O,C>):LoopChannel<I,O,C> {
+  const {intervalMs,...workflow}=config;
+  positive(intervalMs);
+  const {kind,...checked}=defineWorkflowChannel(workflow);
+  return freeze({...checked,kind:'loop',intervalMs});
 }

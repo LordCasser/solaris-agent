@@ -24,7 +24,7 @@ interactive 的后续 turn 还在原轮次末尾投影其已保存的失败/取�
 
 ### 配置与行为护栏
 
-三种 channel 定义均可填写 `instructions?: string`，缺省为空；ConversationConfig.instructions 继续表示角色正文。只有部署代码和第 9 章批准的明确文本目标可提供这些指令，HTTP 输入不能覆盖它们。首版不提供 replace-system、Full/Extend 或任意层级覆盖开关。基础规则和程序生成的执行边界不属于反馈可发布文本。
+四类 channel 定义均可填写 `instructions?: string`，缺省为空；ConversationConfig.instructions 继续表示角色正文。只有部署代码和第 9 章批准的明确文本目标可提供这些指令，HTTP 输入不能覆盖它们。首版不提供 replace-system、Full/Extend 或任意层级覆盖开关。基础规则和程序生成的执行边界不属于反馈可发布文本。
 
 channel 公共指令不能要求所有角色都输出同一份最终报告。规划格式写入 planner，阶段结论写入 investigator，最终格式写入 reporter；对应解析和校验仍由流程代码执行。固定方法放入角色指令或明确预装的 skill；准备 hook 只补充有来源的动态材料，不在每次请求改写可信指令或工具定义。已知配置矛盾在装配时拒绝，自由文本冲突由作者修正，不能声称程序能证明任意提示词语义相容。固定指令无法正确装配或渲染时拒绝创建相应配置的 session/conversation，不以空文本继续。
 

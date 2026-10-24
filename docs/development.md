@@ -1,8 +1,8 @@
 # 本地开发与验证
 
-当前实现包括无工具 generation、固定 workflow 和 P2 interactive。workflow 由程序推进阶段，必要时创建单轮调查 conversation，在固定工具范围内调用 native/MCP，再校验结论并生成报告。三类 channel 共用 SDK、HTTP、JSONL、取消和权限检查；interactive 另提供正文 SSE 与消息历史。
+当前实现包括 generation、workflow、interactive 和 loop。workflow 由程序推进阶段，必要时创建单轮调查 conversation，在固定工具范围内调用 native/MCP，再校验结论并生成报告。四类 channel 共用 SDK、HTTP、JSONL、取消和权限检查；interactive 另提供正文 SSE 与消息历史。
 
-P0 [build-durable-generation](../openspec/changes/archive/2026-10-23-build-durable-generation/tasks.md) 和 P1 [add-tool-workflows](../openspec/changes/archive/2026-10-23-add-tool-workflows/tasks.md) 均已验收归档；P2 同样已验收归档，明细见 [add-interactive-channel](../openspec/changes/archive/2026-10-23-add-interactive-channel/tasks.md)。动态计划、模型委派、压缩、sideband 和 feedback 尚未实施。完整目标仍见[架构文档](design/README.md)，不能把那里列出的能力当成当前实现。
+P0 [build-durable-generation](../openspec/changes/archive/2026-10-23-build-durable-generation/tasks.md) 和 P1 [add-tool-workflows](../openspec/changes/archive/2026-10-23-add-tool-workflows/tasks.md) 均已验收归档；P2 同样已验收归档，明细见 [add-interactive-channel](../openspec/changes/archive/2026-10-23-add-interactive-channel/tasks.md)。[loop](../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) 已实现固定间隔调度与每轮独立执行；动态计划、模型委派、压缩、sideband 和 feedback 尚未实施。完整目标仍见[架构文档](design/README.md)，不能把那里列出的能力当成当前实现。
 
 ## 运行
 
@@ -79,11 +79,11 @@ for await (const event of reopened.watch({ requestId: 'question-1', signal })) {
 }
 ```
 
-`sessionId` 是调用方生成的标准小写 UUID，`requestId` 在 session 内唯一。相同 requestId 返回原输入，不采用重试正文；generation/workflow 的新业务输入使用新 session，interactive 在同一 session 用新 requestId 继续对话。`wait({signal})` 和 `watch({signal})` 的 signal 只停止观察。业务取消可调用 `session.abort()`；interactive 可用 `session.abort({turnId})` 只取消指定 turn。宿主的 `session.close()` / `core.close()` 只关闭本地调用，保留恢复检查点，丢弃旧观察尚未交付的缓冲。
+`sessionId` 是调用方生成的标准小写 UUID，`requestId` 在 session 内唯一。相同 requestId 返回原输入，不采用重试正文；generation/workflow 的新业务输入使用新 session，interactive 在同一 session 用新 requestId 继续对话；loop 只接受一个外部启动输入，后续由服务生成独立输入。`wait({signal})` 和 `watch({signal})` 的 signal 只停止观察。业务取消可调用 `session.abort()`；interactive 可用 `session.abort({turnId})` 只取消指定 turn。宿主的 `session.close()` / `core.close()` 只关闭本地调用，保留恢复检查点，丢弃旧观察尚未交付的缓冲。
 
 session.close 后仍可显式 resume，新恢复不采用关闭前尚未结束的检查。未提交输入不能沿旧调用继续接纳；已经保存的输入保留接纳回执和原期限，旧调用不能重新挂上计时器。core.close 后原服务及其句柄失效，包括读取、原 ID 重试和观察；并发 close 等待同一清理结果，单个 session 清理出错不跳过其他 session。全部清理结束后再释放卷占用，由新的服务实例打开，旧 Journal 不能重新开启写入。
 
-HTTP 路径和状态码见[接口表](design/service/02-api.md#22-http-资源和状态)。三类 channel 共用 session、inputs 和 cancellations 路由；interactive 另外提供 `GET .../messages`。创建正文为 `{}`，输入正文为 `{requestId, content}`，interactive 可附 `mode: "followUp"`，取消正文可带 `turnId`；首次创建 201，首次接纳 202，原 ID 重试 200。没有独立 workflow 或 HTTP resume 接口。
+HTTP 路径和状态码见[接口表](design/service/02-api.md#22-http-资源和状态)。四类 channel 共用 session、inputs 和 cancellations 路由；interactive 另外提供 `GET .../messages`。创建正文为 `{}`，输入正文为 `{requestId, content}`，interactive 可附 `mode: "followUp"`，取消正文可带 `turnId`；首次创建 201，首次接纳 202，原 ID 重试 200。没有独立 workflow 或 HTTP resume 接口。
 
 ## 交互式对话
 
@@ -113,7 +113,7 @@ const result = await second.wait();
 
 刷新后用原 `sessionId` 打开 session，并用 `requestId` 查输入或恢复观察。服务启动时由可信宿主调用 `core.recover()`；实现或权限暂不可用时，修复后由宿主显式调用 `session.resume()`。HTTP 查询和重新登录只读取状态，不恢复执行。`session.abort({turnId})` 作用于指定 interactive turn；旧 turn 已终结时重试返回原状态，不会停止后续 turn。
 
-`session.watch({requestId, signal})` 对 interactive 返回包含 `type`、`input` 的事件。snapshot 明确带 `partial`：当前临时正文或 `null`；`delta` 是临时片段，`message` 是已提交正文，`result` 是输入处理终态。输入视图和正文分别合并：输入按 `requestId`、对话按 `turnId`，持久消息按 `messageId` 与 `position`。消息写入后会清空对应 partial；断连或进程重启后只以新 snapshot 的 partial 为准，不把旧临时正文恢复成消息。HTTP SSE 的 `data` 对三类 channel 都发送与 SDK 相同的事件对象；共同字段为 `type`、`input`，interactive 按事件附带 `partial`、`delta` 或 `message`。
+`session.watch({requestId, signal})` 对 interactive 返回包含 `type`、`input` 的事件。snapshot 明确带 `partial`：当前临时正文或 `null`；`delta` 是临时片段，`message` 是已提交正文，`result` 是输入处理终态。输入视图和正文分别合并：输入按 `requestId`、对话按 `turnId`，持久消息按 `messageId` 与 `position`。消息写入后会清空对应 partial；断连或进程重启后只以新 snapshot 的 partial 为准，不把旧临时正文恢复成消息。HTTP SSE 的 `data` 对四类 channel 都发送与 SDK 相同的事件对象；共同字段为 `type`、`input`，interactive 按事件附带 `partial`、`delta` 或 `message`。
 
 历史通过 `session.messages({untilCommit, limit, cursor})` 或 `GET .../messages?untilCommit=...&limit=...&cursor=...` 分页读取。第一页省略 `untilCommit` 时采用当前完整提交边界；返回的 cursor 固定该边界和位置，后续页继续使用同一 `untilCommit`。重连或切换正文观察时，先接收新 snapshot，以其 `input.commitSeq` 作为 `untilCommit` 补齐历史；按 message ID 合并并按原 position 排序。`commitSeq` 表示状态读取边界，不代表此前消息已经全部收到。
 
@@ -164,6 +164,37 @@ const channel = defineWorkflowChannel<string, string, Checkpoint>({
 
 默认每个 workflow 最多推进 32 次检查点；每个调查最多 12 个模型请求、24 个工具调用名额。模型请求各自仍受 maxAttempts 限制；安全工具再次执行也消耗工具名额，每个 call 最多 2 次尝试。工具期限在批次保存时固定为不超过调查期限的 30 秒，排队也消耗这个时间。服务默认最多 4 个工具在途、64 个等待；单个调查的工具批次始终串行。所有限制随 session 保存，恢复不重置。更短的调查期限到期会停止整个 workflow。
 
+## 固定间隔 loop
+
+`defineLoopChannel` 接受 workflow 的同一套字段，增加 `intervalMs`；`ctx.scheduledAt` 是本轮固定时间点。下面演示每小时独立生成一次结果，不接入真实金融来源或归档服务：
+
+```ts
+const hourly = defineLoopChannel<string, string, null>({
+  name: 'hourly-review', version: '1', intervalMs: 60 * 60 * 1000,
+  limits: { timeoutMs: 120_000 },
+  readOutput: text => text,
+  execute: {
+    roles: { analyst: model },
+    initial: () => null,
+    async advance(_, ctx) {
+      const answer = await ctx.request('review', 'analyst',
+        `${ctx.input}\n本轮时间点：${new Date(ctx.scheduledAt).toISOString()}`);
+      if (answer.status === 'completed') await ctx.finish(answer.text);
+    },
+  },
+});
+```
+
+创建 session 不启动定时工作，首次外部提交立即执行第一轮；之后按首次接纳时间加整数倍 intervalMs 触发。轮内限制沿用 workflow 的请求、调查和阶段限额；每轮都有新的 deadlineAt，不延用前轮历史、证据或额度。相同流程 key 在不同轮各自生效。需要历史时通过获准工具显式读取。
+
+定时器只负责唤醒。长轮次错过的点跳过，结束后等待下一个未来点；正常运行唤醒迟到取最近已到点，空闲重启则跳过全部离线时间点。不会堆积补跑或并行开启下一轮。普通单轮失败继续未来触发；授权不明、撤权、初始化失败或缺少原实现阻塞调度，只有宿主显式 resume 重新检查。已结束轮不复活。
+
+`session.view().loop` 返回 idle/waiting/working/blocked/stopping/stopped、intervalMs，以及 waiting 时的 nextAt；各轮 input 返回 source、scheduledAt、deadlineAt、持久进度和结果。`listInputs` 按接纳顺序分页，`wait/watch` 只观察指定 requestId。历史读取及 SSE 重新认证按所观察轮检查材料权限；无权的轮不进入列表或 latestInput。定时输入 ID 使用保留的 `loop-` 前缀，外部只能重试已经存在的 ID，不能以新 ID 再次启动。
+
+`abort()` 持久停止未来触发，并收尾当前轮，返回 `{sessionId, status: 'stopped', cancelRequested: true}`；空闲时取消同样生效。成功先提交则保留原结果，仍停止后续调度。close 只关闭本地活动；恢复已接纳轮沿原请求、证据和期限继续。取消后的 session 不能重新启用，变更间隔、输入或版本使用新 session。
+
+JSONL 顶层 `loop` 保存首次输入引用、anchorAt、nextAt、活动引用和停止/阻塞事实；各轮普通流程记录使用 `l:<submissionId>:` 前缀，仍共用一个提交序号。接纳同批保存输入、流程初始化和调度；终态与清除活动引用、推进 nextAt 同批提交。未新增轮次类、持久队列或单独调度文件。记录持续增长，尚未做长期日志分段或性能容量承诺；也未提供 cron、补跑、热更新、暂停或仅取消一轮的接口。
+
 ## 工具与 MCP
 
 native 工具使用 `defineTool({name, description, parameters, parseArguments, execute, ...})`。parameters 是 object 根节点的 JSON Schema；默认按 draft 2020-12 校验，也接受显式 draft-07。先校验模型参数，再运行同步 parseArguments，再校验其 JSON 结果；不通过则返回工具错误，不执行动作。execute 返回 `{data, isError?}`，data 必须可序列化。可选 toModel 是同步纯格式化函数。`parallel: true` 拒绝装配。
@@ -190,7 +221,7 @@ P1 使用 Streamable HTTP，每次实际调用前建立连接并核对远端工�
 
 channel.tools 是上限，角色 tools 是子集，modelTools 可再收紧模型可见范围。调查创建时用 `action: 'tool', tool: {name}` 检查初始可用性；未给 arguments 表示能力检查，不表示允许任何资源。实际执行使用已校验完整参数再次授权，权限未知时阻塞。工具的 sources 声明须覆盖其可能返回的来源，资源级限制由 authorize 检查 arguments。
 
-证据保存后，继续执行、采用结果和读取 session 均使用 `action: 'read', tool: {name, arguments}` 复查原调用对应的资源；读取历史不要求继续持有该工具的执行权。P1 保守地把所有已保存工具证据及其 sources 纳入整个 session 的检查，即使结果尚未被业务采用。权限恢复不复活已经失败的输入。view/findInput/列表返回鉴权前捕获的快照，防止异步鉴权期间新增证据后，带出未检查的新结果；随后读取可取得更新的 commitSeq。
+证据保存后，继续执行、采用结果和读取 session 均使用 `action: 'read', tool: {name, arguments}` 复查原调用对应的资源；读取历史不要求继续持有该工具的执行权。generation、workflow 和 interactive 把其已保存材料纳入 session 检查，即使证据尚未被业务采用；loop 则按每轮独立检查，调度元数据读取不授予历次结果的读取权。权限恢复不复活已经失败的输入。view/findInput/列表返回鉴权前捕获的快照，防止异步鉴权期间新增证据后，带出未检查的新结果；随后读取可取得更新的 commitSeq。
 
 先保存参数，再保存“可能已执行”标记，然后调用工具；证据与模型回执分开提交。恢复若已有证据，只重新格式化；已有回执则直接继续；存在标记而没有证据时，按原 replay、权限、次数和期限处理。格式化失败保存工具错误，不重新查询。取消给尚未配对的调用补停止回执，有限收尾后结束；迟到结果不写证据、不推进阶段。JSONL 恢复检查回执与上下文中的原工具调用配对。
 
@@ -200,7 +231,7 @@ channel.tools 是上限，角色 tools 是子集，modelTools 可再收紧模型
 
 ## 恢复与记录
 
-session 保存在 `data/<channel>/sessions/<sessionId>/main.jsonl`。每行是一个有序批次，记录初始化、输入、冻结请求和各 attempt 的更新；workflow 的检查点，以及 interactive 的主 conversation、turn 和消息也在同一文件。只有大证据另存不可变附件。完整写入后才发布内存视图、派发调用和确认接纳。这里只保证约定的进程恢复，不承诺主机断电零丢失。
+session 保存在 `data/<channel>/sessions/<sessionId>/main.jsonl`。每行是一个有序批次，记录初始化、输入、冻结请求和各 attempt 的更新；workflow 的检查点、interactive 的主 conversation，以及 loop 调度和各轮记录也在同一文件。只有大证据另存不可变附件。完整写入后才发布内存视图、派发调用和确认接纳。这里只保证约定的进程恢复，不承诺主机断电零丢失。
 
 只读打开忽略但不截除末尾半行；显式恢复或取消时才检查并修复尾部。完整行损坏则报错，不跳过。写入结果不明后，该 session 停止派发并拒绝沿旧内存返回正文；关闭后重新打开，以磁盘记录判断事实。
 
@@ -218,7 +249,7 @@ session 保存在 `data/<channel>/sessions/<sessionId>/main.jsonl`。每行是�
 
 ## 本地验证记录
 
-2026-10-23：Node.js 26.12.0 本地和 Node.js 24 Docker 构建均为 127 项测试通过、0 项失败，类型检查通过。测试覆盖 P0、P1 和 P2 交互 MVP；测试使用真实临时文件、可控模型协议和本地 HTTP 服务，不把 mock 结果记为真实 BYOK 联调。测试数以下一次 `npm test` 输出为准。
+2026-10-24：Node.js 26.12.0 本地和 Node.js 24 Docker 构建均为 155 项测试通过、0 项失败，类型检查通过。测试覆盖 P0、P1、P2 交互 MVP 和 loop；测试使用真实临时文件、可控模型协议和本地 HTTP 服务，不把 mock 结果记为真实 BYOK 联调。测试数以下一次 `npm test` 输出为准。
 
 | PRD | 已验证的边界 | 证据 |
 |---|---|---|
@@ -236,11 +267,13 @@ session 保存在 `data/<channel>/sessions/<sessionId>/main.jsonl`。每行是�
 | I-01、I-02、C-05 | 正文流中及成功提交后的 SIGKILL；原 conversation、turn、requestRef、期限和次数，完成不重做、queued 仅纳入一次 | [interactive-recovery.test.ts](../test/interactive-recovery.test.ts) |
 | W-04、C-05、C-06 | 工具派发后、证据保存后、阶段采用前后 SIGKILL；safe/never 分别恢复，原 callRef、turn 和期限保留，安全重发继续扣额度 | [workflow-recovery.test.ts](../test/workflow-recovery.test.ts) |
 
-JSONL 测试另覆盖部分写入、半行、完整损坏行、无效 UTF-8、提交失败和只读打开不修改磁盘。P0 Docker 启动检查已验证创建 session、缺凭证 blocked 及获准取消；P1 镜像曾以 UID 1000 在禁用网络的容器内完成纯程序 workflow；本次 P2 镜像在相同限制下完成两轮对话、验证 4 条持久消息并重新打开历史，容器随后自动删除。未向外部模型发请求。
+| L-01 至 L-05 | 固定节拍、长轮次跳过、时钟调整、每轮上下文与 usage 隔离、权限恢复、取消竞争、历史 SSE 重新认证；接纳/证据/终态附近 SIGKILL、半行和写入不明恢复 | [loop.test.ts](../test/loop.test.ts)、[loop-http.test.ts](../test/loop-http.test.ts)、[loop-recovery.test.ts](../test/loop-recovery.test.ts) |
 
-P0、P1 和 P2 交互 MVP 均已完成技术验收并归档；P1、P2 各 10/10 任务和合并规格分别见归档 change 与 `openspec/specs/`。当前没有未完成的 change。真实业务 MCP、告警输入输出及判定规则仍待确认，不影响受控 fixture 的技术验收。
+JSONL 测试另覆盖部分写入、半行、完整损坏行、无效 UTF-8、提交失败和只读打开不修改磁盘。P0 Docker 启动检查已验证创建 session、缺凭证 blocked 及获准取消；P1 镜像曾以 UID 1000 在禁用网络的容器内完成纯程序 workflow；本次 P2 镜像在相同限制下完成两轮对话、验证 4 条持久消息并重新打开历史，容器随后自动删除。loop 镜像在禁用网络、非 root 的容器内完成首次输入与后续定时输入、整体停止及重开验证。未向外部模型发请求。
 
-OpenSpec 的 5 项已合并规格严格校验通过；文档本地链接和代码围栏检查通过。格式检查不代替运行或业务验收。
+P0、P1、P2 交互 MVP 和 loop 均已完成技术验收并归档；任务与合并规格见对应归档 change 和 `openspec/specs/`。当前没有未完成的 change。真实业务 MCP、告警输入输出及判定规则仍待确认，不影响受控 fixture 的技术验收。
+
+OpenSpec 的 6 项已合并规格严格校验通过；文档本地链接和代码围栏检查通过。格式检查不代替运行或业务验收。
 
 P0 的关闭句柄、恢复竞争、SSE 重新认证与心跳回归继续通过。P1 测试还修正了短摘要丢失附件引用、工具超时后迟到权限检查写执行标记、JSONL 完成调用缺少配对历史，以及仅检查来源名称而漏查具体证据资源的边界。取消先提交仍按原停止原因收尾，成功先提交仍保留结果。
 

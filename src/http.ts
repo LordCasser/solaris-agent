@@ -71,7 +71,7 @@ export function createHttpServer(core: AgentServer, authenticate: (request: Inco
         const receipt=await session.submit({requestId:value.requestId,content:value.content as Json,...(value.mode!==undefined?{mode:value.mode as 'followUp'}:{})});
         // A disconnect or loss of read permission does not roll back this acceptance.
         if(!sameIdentity(await identity(request),principal))throw new ServiceError('forbidden',403);
-        await session.view();
+        await session.findInput(receipt.requestId);
         if(receipt.created)response.setHeader('Location',`${url.pathname}/${encodeURIComponent(receipt.requestId)}`);
         send(response,receipt.created?202:200,receipt.input);return;
       }
@@ -86,7 +86,7 @@ export function createHttpServer(core: AgentServer, authenticate: (request: Inco
         const next=writing.then(async()=>{
           const current=await identity(request,controller.signal);
           if(!sameIdentity(current,principal))throw new ServiceError('forbidden',403);
-          await session.view();
+          await session.findInput(requestId);
           controller.signal.throwIfAborted();
           if(!response.headersSent)response.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-store','x-accel-buffering':'no'});
           if(!response.write(text))await bounded(signal=>once(response,'drain',{signal}),5000,controller.signal);

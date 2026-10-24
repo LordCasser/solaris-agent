@@ -14,11 +14,13 @@ submission 保存 acceptedAt；处理终态和时间保存在 turn 或 generatio
 | tokens.input / output | 各返回 `{ observed, reportedAttempts }`：已提交值之和及报告该字段的 attempt 数 |
 | tokens.incompleteAttempts | usageFinal 不为 true，或 input/output 任一未知的 attempt 数 |
 | tokens.total | 仅当全部 attempt 的 input/output 均为最终已知值时返回两者之和，否则 null |
-| requests.finished | 筛选范围内已经终结的外部业务输入数，包含成功、失败、取消及未使用便 discarded |
+| requests.finished | 筛选范围内已经终结的业务输入数，包含成功、失败、取消及未使用便 discarded；loop 实施后包括定时接纳输入，不含 child 内部输入 |
 | requests.timed | finished 中具备有效耗时的样本数 |
 | requests.averageDurationMs | 有效样本的 `(terminalAt - acceptedAt)` 总和除以 timed；没有样本时为 null |
 
-这里统计每条外部输入从接纳到取得结果或 discarded 的等待时间，不是 turn 吞吐量。同一 turn 纳入三条输入，形成三个不同 acceptedAt、同一结果 terminalAt 的样本；不把它们算成三次模型执行。耗时包含排队、工具、子工作等待及离线恢复时间，不代表模型延迟或仅成功请求的平均耗时。尚未终结的输入不参与平均值；时钟倒退或时间缺失的记录不作为有效样本，不能填零。并行子调用的耗时不相加到业务耗时里；输入结束后继续的提前摘要会增加 token，但不改变输入终态时间。
+这里统计每条业务输入从接纳到取得结果或 discarded 的等待时间，不是 turn 吞吐量。同一 turn 纳入三条输入，形成三个不同 acceptedAt、同一结果 terminalAt 的样本；不把它们算成三次模型执行。耗时包含排队、工具、子工作等待及离线恢复时间，不代表模型延迟或仅成功请求的平均耗时。尚未终结的输入不参与平均值；时钟倒退或时间缺失的记录不作为有效样本，不能填零。并行子调用的耗时不相加到业务耗时里；输入结束后继续的提前摘要会增加 token，但不改变输入终态时间。
+
+loop 的每个已接纳轮形成一个业务输入样本；首次外部输入就是第一轮，不能重复计数。时间仍从 acceptedAt 起算，不计接纳前的周期等待；跳过的时间点没有输入或样本。各轮及调查的 usage 沿原 attempt 只计一次，不统计整个长期 session 的“完成耗时”。report 本身仍是独立待实现能力，loop 不以它为前置依赖。
 
 usage 的归一、缓存/reasoning 分项及缺失值以第 8.3 节为准。report 首版只汇总 input/output，不返回 cache、reasoning 或按模型/purpose 分组；原始字段仍保留在 transcript 中。某字段完全没有观测时 observed=null；整个范围没有 attempt 时 observed=0、reportedAttempts=0、incompleteAttempts=0、total=0。已知局部值可以展示，但不能用估值补齐，不重复加上缓存或 reasoning。统计是已观测消耗，不是账单、金额或费用硬限额。
 

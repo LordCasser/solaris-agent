@@ -12,18 +12,18 @@
 
 | 对象 | 含义与范围 |
 |---|---|
-| channel | generation、workflow 或 interactive 的业务配置和服务入口 |
+| channel | generation、workflow、interactive 或 loop 的业务配置和服务入口 |
 | session | 持久存储、用户归属和锁定配置的范围，保存输入及实际执行记录 |
 | submission | 一次已接纳输入；保存来源、幂等标识、内容及投递位置 |
 | conversation | 独立消息历史和有效上下文，供连续 turn 使用 |
 | turn | conversation 的一轮处理，可纳入多个 submission；保存执行位置、限制和结果 |
 | 对话配置 | 模型、指令、知识和工具的普通数据，初始化锁定；不是执行实例 |
 
-generation 在 session 内直接处理唯一 submission；workflow 保存自己的流程检查点，按需创建调查 conversation；interactive 初始化一个主 conversation，持续接纳输入并执行 turn。不定义通用 task、独立 step 或 Agent/Subagent。模型请求和工具调用保存具体回执与恢复位置，不再包一层通用执行对象。
+generation 在 session 内直接处理唯一 submission；workflow 保存自己的流程检查点，按需创建调查 conversation；interactive 初始化一个主 conversation，持续接纳输入并执行 turn。loop 在同一 session 保存长期调度，每轮使用独立 submission 和 workflow 检查点。不定义通用 task、run、轮次实例、独立 step 或 Agent/Subagent。模型请求和工具调用保存具体回执与恢复位置，不再包一层通用执行对象。
 
-conversation 是上下文范围，turn 是它当前这轮处理，submission 是进入它的输入。三者不能互相代替：中途输入可以纳入同一 turn，后续排队输入启动下一 turn；generation/workflow 则不必有 turn。具体关系见第 5.1 节。
+conversation 是上下文范围，turn 是它当前这轮处理，submission 是进入它的输入。三者不能互相代替：中途输入可以纳入同一 turn，后续排队输入启动下一 turn；generation/workflow/loop 则不必有 turn。loop 的每轮 submission 关联自己的 workflow 检查点，不自动复用上一轮 conversation 或历史。具体关系见第 5.1 节及[固定间隔 loop 架构](../service/03-channels.md#35-固定间隔-loop)。
 
-委派创建的仍是普通 conversation，“子”只说明本次创建归属。workflow child 归流程的外部 submission 与稳定角色键，模型委派 child 归发起 turn 的工具 callRef。生命周期归属负责监督和停止，业务结果由创建方核验，访问材料另查权限。配置共享不共享上下文或授权。
+委派创建的仍是普通 conversation，“子”只说明本次创建归属。workflow child 归流程的 submission 与稳定角色键，loop 中归本轮 submission；模型委派 child 归发起 turn 的工具 callRef。生命周期归属负责监督和停止，业务结果由创建方核验，访问材料另查权限。配置共享不共享上下文或授权。
 
 ## 1.3 依赖方向
 
@@ -111,7 +111,7 @@ workflow 入口受 session 的身份、初始化时保存的 channel 权限上�
 
 ## 1.6 Session 的用户归属
 
-三类 channel 的 session 都是服务器保存的业务记录，与浏览器登录会话、网页标签和 SSE 连接分别管理。创建时将认证入口确认的稳定主体标识、身份命名空间及访问范围写入初始化记录，作为 owner；不用显示名、邮箱、浏览器连接 ID 或临时 access token 作为归属标识。身份命名空间用于区分不同组织或身份来源中的同名用户，具体映射留待第 6.7 节的 IAM 接入设计。
+四类 channel 的 session 都是服务器保存的业务记录，与浏览器登录会话、网页标签和 SSE 连接分别管理。创建时将认证入口确认的稳定主体标识、身份命名空间及访问范围写入初始化记录，作为 owner；不用显示名、邮箱、浏览器连接 ID 或临时 access token 作为归属标识。身份命名空间用于区分不同组织或身份来源中的同名用户，具体映射留待第 6.7 节的 IAM 接入设计。
 
 首版业务 session 默认只允许 owner 操作；管理员访问必须另有明确授权。读取历史、订阅、输入、取消、附件和反馈均检查当前身份与访问范围，不因拥有 session ID 放行。归属不随重新登录、凭证轮换或刷新网页变化，也不由重试 PUT 改写；首版不提供转让或多人协作权限模型。子 conversation 继承所属 session 的用户归属，其创建归属 只表达执行生命周期。
 

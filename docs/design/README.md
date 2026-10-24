@@ -1,8 +1,8 @@
 # Solaris Agent 架构
 
-Solaris 是一个部署在自有服务器上的 TypeScript agent 服务。同一服务承载 SQL 生成、告警研判和交互式威胁狩猎等 channel，共用模型接入、工具、权限、上下文和恢复机制。首版使用一个 Docker 进程，session 按 channel 保存为 JSONL；SQLite 只用于需要时可重建的查询索引。
+Solaris 是一个部署在自有服务器上的 TypeScript agent 服务。同一服务承载 SQL 生成、告警研判、交互式威胁狩猎和固定间隔 loop 等 channel，共用模型接入、工具、权限、上下文和恢复机制。首版使用一个 Docker 进程，session 按 channel 保存为 JSONL；SQLite 只用于需要时可重建的查询索引。
 
-本文描述目标架构。当前 P0、P1 固定 workflow 和 P2 交互 MVP 均已实现并验收归档，见[开发记录](../development.md)。需求和实施范围以 [PRD](../prd/README.md) 与 [MVP 计划](../prd/delivery-plan.md) 为准：P0 持久单次生成、P1 工具 workflow、P2 交互及独立扩展、P3 可选增强。专题中“首版”约束该能力首次实现的方式，不要求第一个 MVP 实现整篇文档。
+本文描述目标架构。当前 P0、P1 固定 workflow 和 P2 交互 MVP 均已实现并验收归档，见[开发记录](../development.md)。loop 已实现，技术验证见[开发记录](../development.md)，不增加第四个 MVP。需求和实施范围以 [PRD](../prd/README.md) 与 [MVP 计划](../prd/delivery-plan.md) 为准：P0 持久单次生成、P1 工具 workflow、P2 交互及独立扩展、P3 可选增强。专题中“首版”约束该能力首次实现的方式，不要求第一个 MVP 实现整篇文档。
 
 通用执行、权限和恢复合同继续保留。业务示例的字段、枚举、工具名和数值不是已确认产品合同；feedback 的数据结构、API 和审批发布细节整体列为 P4 暂缓，见[待确认清单](../prd/deferred-decisions.md)。源码调研不等于运行验收已通过。
 
@@ -12,25 +12,26 @@ channel 定义一类服务的输入、输出和能力范围。调用者选择 ch
 
 session 保存用户归属、配置快照、输入及实际执行记录，是串行提交的范围。submission 表示一次已接纳输入，conversation 保存独立上下文，turn 保存其中一轮处理及结果。同一个 turn 可以纳入多条输入；排队等待的输入则启动下一 turn。不存在通用 task 或独立 step，也没有另一套 Agent/Subagent 实例。
 
-generation 直接处理一次生成，workflow 保存自己的流程检查点，只有调查需要时创建 conversation；interactive 才初始化一个持续交互的主 conversation。模型请求、工具调用和压缩各自保存恢复所需事实，不包装为同一种任务。委派归属直接指向创建它的流程或工具调用，停止向下传播，父级等后代收尾；材料访问另查权限。
+generation 直接处理一次生成，workflow 保存自己的流程检查点，只有调查需要时创建 conversation；interactive 才初始化一个持续交互的主 conversation。loop 在同一 session 长期保存调度与锁定配置；首次外部提交立即启动第一轮，后续由服务按固定间隔生成输入。每轮是独立 submission 和 workflow 检查点，调查 conversation 按需创建，轮间不自动继承历史，不新增 task、run 或轮次实例。模型请求、工具调用和压缩各自保存恢复所需事实。委派归属直接指向创建它的流程或工具调用，停止向下传播，父级等后代收尾；材料访问另查权限。
 
-## 三类 channel 怎样推进
+## 四类 channel 怎样推进
 
-类型差异来自业务控制方式，具体使用过程见 [PRD 场景对照](../prd/README.md#三个使用场景)。有网页或用户发起请求，并不一定需要交互式 channel；需要程序控制的阶段，也不一定需要一个总控对话。同类型可装配多个用途不同的 channel，类型本身不授予工具或数据权限。
+类型差异来自业务控制方式，具体使用过程见 [PRD 场景对照](../prd/README.md#四个使用场景)。有网页或用户发起请求，并不一定需要交互式 channel；需要程序控制的阶段，也不一定需要一个总控对话。同类型可装配多个用途不同的 channel，类型本身不授予工具或数据权限。
 
 | 场景及架构原因 | 执行结构 | 调用方看到的内容 |
 |---|---|---|
 | NL2SQL 只需一次受约束的转换，选 generation | 唯一输入、直接模型请求和输出校验；无 conversation/turn、数据库工具或修复循环 | 接纳状态、失败原因或完整 SQL 结果；不流出未经校验的 SQL |
 | 告警研判需要无人值守地完成整项调查，选 workflow | 程序检查点控制整体推进，仅调查创建 conversation；阶段结果由程序采用 | 固定阶段及结论；启用动态计划后显示计划版本与总数；最后交付报告 |
 | 威胁狩猎需要用户持续调整调查方向，选 interactive | 持续主 conversation、turn 与输入队列；专项委派按需开启 | 正文流、持久消息、工具活动与每轮结果；已实现压缩时显示其状态 |
+| 固定间隔巡检需要反复运行有限流程，选 loop | 同一 session 保存调度；每轮独立 submission 和 workflow 检查点，调查 conversation 按需创建，不继承前轮历史 | 调度状态及每轮提交的进度和结果 |
 
 告警研判的目标流程先生成计划，再逐阶段调查，最后汇总报告；MVP 先验证固定阶段，动态计划另行交付。workflow 的整体上下文保存在 session 的流程检查点中，包括原始目标、计划、已采用结论和证据引用。程序状态与顶层上下文使用同一份记录，不复制一套聊天版计划，也不需要每个阶段后额外调用总控模型。局部回答已经生成，不表示阶段已经通过校验，更不表示整个流程完成。
 
 威胁狩猎的主 conversation 持续处理用户输入：followUp 等下一 turn，steer 在当前 turn 的安全边界插入；interrupt 是用户明确发出的控制要求，中断指定调用后仍在原 turn 继续，不能从文字语义推断。多个纳入同一 turn 的输入共享结果。需要隔离调查时，delegate 工具从 channel 的 delegateTargets 中选择普通对话配置，创建有独立历史的 conversation。委派结果返回原工具调用，主对话据此继续判断。首版只允许受创建方监督的前台委派，不开放递归或脱离父工作的后台执行。
 
-恢复也随执行结构区分：generation 找回原请求或结果，workflow 找回原阶段及调查，interactive 找回历史、活动 turn 和队列。三者共用 JSONL 提交、权限检查和有限收尾，但不为了统一接口互相补建执行对象。输入、进度与正文都通过已有观察入口交付，使用 SSE 不表示必须提供聊天正文流。
+恢复也随执行结构区分：generation 找回原请求或结果，workflow 找回原阶段及调查，interactive 找回历史、活动 turn 和队列，loop 找回长期调度与当前轮检查点。loop 不重叠执行轮次，也不补跑错过的时间点；显式取消停止后续触发并收尾当前轮，关闭或重启保留恢复。每轮独立检查当前权限、有限期限和预算。四类共用 JSONL 提交、权限检查和有限收尾，但不为了统一接口互相补建执行对象。输入、进度与正文都通过已有观察入口交付，使用 SSE 不表示必须提供聊天正文流。
 
-三类 SDK 配置及完整场景见[第 3 章](service/03-channels.md)。输入去重、队列、HTTP/SSE 和网页恢复见[第 2 章](service/02-api.md)。
+四类 SDK 配置及完整场景见[第 3 章](service/03-channels.md)，loop 合同见[3.5 固定间隔 loop](service/03-channels.md#35-固定间隔-loop)和[loop PRD](../prd/loop.md)。输入去重、队列、HTTP/SSE 和网页恢复见[第 2 章](service/02-api.md)。
 
 ## 一次生成发送哪些内容
 
@@ -79,7 +80,7 @@ design/
 |---|---|
 | 部署、对象、身份、权限、工具与模块装配 | [1. 系统边界](runtime/01-system.md) |
 | Core API、HTTP、输入、SSE | [2. 服务接口](service/02-api.md) |
-| Channel 配置与三个场景 | [3. Channel 定义](service/03-channels.md) |
+| Channel 配置与四个场景 | [3. Channel 定义](service/03-channels.md) |
 | JSONL、附件、恢复、保留与删除 | [4. Session 存储](runtime/04-storage.md) |
 | 输入、turn、委派、并发与收尾 | [5. 对话执行与委派](runtime/05-conversations.md) |
 | 首版范围、实现职责、故障测试和 IAM 接入缺口 | [6. 实现验收](validation/06-validation.md) |

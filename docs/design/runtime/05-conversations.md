@@ -4,6 +4,8 @@
 
 运行时不设通用 task，也不把一次模型请求和随后的工具批次包装成 step。session 保存输入；有持续上下文的工作使用 conversation 和 turn；单次生成保存模型请求及结果；workflow 保存自己的流程检查点。它们共用串行提交、权限检查、sampler、工具执行门和有限收尾，不共用一套任务定义或任意依赖图。
 
+loop 的 session 另保存固定间隔调度，每轮以独立 submission 关联普通流程检查点，调查按需创建 conversation；不让一条 turn 永久循环。单轮沿用本章执行与收尾规则，未来触发的停止与恢复统一见[第 3.5 节](../service/03-channels.md#35-固定间隔-loop)。
+
 ### 5.1.1 Submission 与 turn
 
 submission 记录一次已接纳输入的身份、来源、原文、解析和渲染结果、接纳顺序、绝对期限及投递位置。外部 requestId 在 session 内去重，内部输入在 conversation 内去重；submissionId 标识这条持久记录。正文与来源接纳后不改写。
@@ -15,7 +17,7 @@ submission 记录一次已接纳输入的身份、来源、原文、解析和渲
 | included | 已随上下文变更持久保存；不证明远端模型已经读到 |
 | discarded | 未纳入便被取消、过期或因所属工作结束而撤销；保存原因，没有回答 |
 
-表中投递状态只用于对话输入。generation/workflow 的 submission 直接关联该 session 的单次处理检查点，不伪造对话投递或 turn。输入的业务状态由其实际处理记录投影，不在 submission 上再复制执行状态机。
+表中投递状态只用于对话输入。generation/workflow 的 submission 直接关联该 session 的单次处理检查点；loop 每轮 submission 关联自己的 workflow 检查点，不伪造对话投递或 turn。loop 服务生成的输入在 session 内去重，不属于 child 内部输入。输入的业务状态由其实际处理记录投影，不在 submission 上再复制执行状态机。
 
 turn 记录一个 conversation 当前这轮处理的输入成员、模型请求引用、工具批次、计数、期限、停止决定和最终结果。每个 conversation 最多一个未收尾 turn。一个 submission 至多绑定一个 turn，一个 turn 可以纳入多个 submission；turn 结束后继续交互才创建下一个 turn。结果属于 turn，纳入其中的输入查询同一结果，不逐输入生成回答或重复存储 output。
 
