@@ -166,11 +166,11 @@ const channel = defineWorkflowChannel<string, string, Checkpoint>({
 
 ## 固定间隔 loop
 
-`defineLoopChannel` 接受 workflow 的同一套字段，增加 `intervalMs`；`ctx.scheduledAt` 是本轮固定时间点。下面演示每小时独立生成一次结果，不接入真实金融来源或归档服务：
+`defineLoopChannel` 接受 workflow 的同一套字段，增加 `intervalMs`；`ctx.scheduledAt` 是本轮固定时间点。下面用周期复核示意每小时独立执行一轮；数据源、应用工具和归档合同由接入该 core 的应用提供：
 
 ```ts
-const hourly = defineLoopChannel<string, string, null>({
-  name: 'hourly-review', version: '1', intervalMs: 60 * 60 * 1000,
+const periodicReview = defineLoopChannel<string, string, null>({
+  name: 'periodic-review', version: '1', intervalMs: 60 * 60 * 1000,
   limits: { timeoutMs: 120_000 },
   readOutput: text => text,
   execute: {
@@ -271,7 +271,7 @@ session 保存在 `data/<channel>/sessions/<sessionId>/main.jsonl`。每行是�
 
 JSONL 测试另覆盖部分写入、半行、完整损坏行、无效 UTF-8、提交失败和只读打开不修改磁盘。P0 Docker 启动检查已验证创建 session、缺凭证 blocked 及获准取消；P1 镜像曾以 UID 1000 在禁用网络的容器内完成纯程序 workflow；本次 P2 镜像在相同限制下完成两轮对话、验证 4 条持久消息并重新打开历史，容器随后自动删除。loop 镜像在禁用网络、非 root 的容器内完成首次输入与后续定时输入、整体停止及重开验证。未向外部模型发请求。
 
-P0、P1、P2 交互 MVP 和 loop 均已完成技术验收并归档；任务与合并规格见对应归档 change 和 `openspec/specs/`。当前没有未完成的 change。真实业务 MCP、告警输入输出及判定规则仍待确认，不影响受控 fixture 的技术验收。
+P0、P1、P2 交互 MVP 和 loop 均已完成技术验收并归档；任务与合并规格见对应归档 change 和 `openspec/specs/`。当前没有未完成的 change。真实业务数据源、工具、输入输出及判定规则由独立应用确认和联调，不影响受控 fixture 对 core 机制的技术验收。
 
 OpenSpec 的 6 项已合并规格严格校验通过；文档本地链接和代码围栏检查通过。格式检查不代替运行或业务验收。
 

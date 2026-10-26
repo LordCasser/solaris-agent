@@ -323,28 +323,28 @@ POST /channels/threat-hunting/sessions/<uuid>/inputs
 
 ## 3.5 固定间隔 loop
 
-本节为 [L-01 至 L-05](../../prd/loop.md) 的设计合同，已实现的技术范围见[开发记录](../../development.md)。loop 适合每小时采集信息、分析并归档等长期服务。每轮是有限 workflow，下一轮由时间触发，不等待用户提问，也不让模型决定是否永久继续。
+本节为 [L-01 至 L-05](../../prd/loop.md) 的设计合同，已实现的技术范围见[开发记录](../../development.md)。loop 适合周期性复核等长期服务。每轮是有限 workflow，下一轮由时间触发，不等待用户提问，也不让模型决定是否永久继续。领域输入、数据源、专用依赖和归档由应用装配，不属于 core。
 
 ### 配置和启动
 
 `defineLoopChannel` 使用 workflow 的普通配置，只增加必填 `intervalMs`（正安全整数，单位毫秒）。每轮有独立有限 deadline；调用和阶段限额沿用 workflow 的请求、调查与检查点范围，不累积为整个 loop 的额度。execute.initial、roles、progress、readOutput 与 workflow 相同；advance 的 ctx 增加只读 `scheduledAt`，表示本轮所属的固定时间点，恢复不重新计算它。无需另包一份 workflow channel 或设置重复的调度类型。
 
 ```ts
-// marketBriefing 是业务提供的普通 workflow execute 配置。
-const market = defineLoopChannel({
-  name: "market-briefing",
+// reviewWorkflow 是应用提供的普通 workflow execute 配置。
+const periodicReview = defineLoopChannel({
+  name: "periodic-review",
   version: "1",
   intervalMs: 60 * 60 * 1000,
-  instructions: "只使用获准来源，区分事实、分析和缺失证据。",
-  tools: ["market-news", "archive-brief"],
+  instructions: "收集本轮所需证据，按应用规则复核并保存结果。",
+  tools: ["collect-evidence", "archive-result"],
   limits: { timeoutMs: 10 * 60 * 1000, maxModelCalls: 8, maxToolCalls: 16 },
-  execute: marketBriefing,
-  parseInput: parseMarketScope,
-  readOutput: readArchivedBrief,
+  execute: reviewWorkflow,
+  parseInput: parseReviewScope,
+  readOutput: readArchivedResult,
 });
 ```
 
-示例不冻结金融业务 schema。业务流程负责取得证据、分析并调用归档工具，保存真实归档回执后才形成可校验的输出；模型说“已归档”不证明归档完成。所有外部 I/O 仍通过现有工具入口，不能放进定时回调、initial、progress 或 readOutput。信息源、查询窗口、归档去重与输出形状待 D-07 确认。
+示例只展示应用如何装配通用 loop，不冻结领域 schema。应用流程负责取得证据并调用归档工具；需要确认归档完成时，应保存并校验工具回执。所有外部 I/O 仍通过现有工具入口，不能放进定时回调、initial、progress 或 readOutput。数据源、查询窗口、去重与输出形状由应用决定，见 D-07。
 
 创建 session 仅锁定配置。首次 `session.submit({requestId, content})` 经当前授权后，同批保存原输入及解析结果、调度起点、第一轮流程检查点，随后立即执行。该外部输入本身就是第一轮 submission，不额外创建“启动任务”。相同 ID 重试只返回原输入；第二个外部输入返回 409，不接受 followUp、steer、interrupt 或中途改配置。
 
@@ -402,13 +402,13 @@ loop 的 queue、steer、interrupt、textStream、manualCompact 均为 false。s
 inputs 列表包含首次外部输入与后续定时输入，按接纳顺序分页；loop 输入视图增加 source、scheduledAt 和 deadlineAt。latestInput 是最近一轮，完成后的 output 不代表整个 loop 已停止。读取列表逐项按相应轮检查权限，未经授权的正文不进入结果；调度状态和输入视图的交付规则见第 2 章。
 
 ```text
-PUT  /channels/market-briefing/sessions/<uuid>  {}
-POST /channels/market-briefing/sessions/<uuid>/inputs
-     {"requestId":"start-1","content":"跟踪约定范围内的市场信息"}
-GET  /channels/market-briefing/sessions/<uuid>
-GET  /channels/market-briefing/sessions/<uuid>/inputs
-GET  /channels/market-briefing/sessions/<uuid>/inputs/<requestId>/events
-POST /channels/market-briefing/sessions/<uuid>/cancellations  {}
+PUT  /channels/periodic-review/sessions/<uuid>  {}
+POST /channels/periodic-review/sessions/<uuid>/inputs
+     {"requestId":"start-1","content":"复核指定范围"}
+GET  /channels/periodic-review/sessions/<uuid>
+GET  /channels/periodic-review/sessions/<uuid>/inputs
+GET  /channels/periodic-review/sessions/<uuid>/inputs/<requestId>/events
+POST /channels/periodic-review/sessions/<uuid>/cancellations  {}
 ```
 
 wait/SSE 只跟随指定输入，输出采用 workflow 的已保存阶段进度及最终结果，不交付内部模型正文。它们在该轮结束后返回或关流，不等待永久循环结束。调用方轮询 session/inputs 发现新轮，再选择原输入观察；不增加 loop 专用 SSE 或调度资源。刷新、读取和重连均不触发下一轮。
