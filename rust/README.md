@@ -1,8 +1,20 @@
 # Solaris Agent for Rust
 
-Rust SDK 遵循仓库根目录的共享 OpenSpec：[OpenSpec](../openspec/specs/)。它是供应用集成的 crate；应用提供 channel handler、授权器和凭据解析器，SDK 负责 session 生命周期、持久化、模型调用与 HTTP 路由。
+Rust SDK 是供应用集成的 `solaris-agent` crate，使用 Rust 2024、Tokio 和 Axum。应用提供 channel handler、授权器和凭据解析器，SDK 负责 session 生命周期、持久化、模型调用与 HTTP 路由。
+
+阅读入口：
+
+- [根共享 OpenSpec](../openspec/specs/)：三种语言共同遵守的功能、HTTP 和执行合同。
+- [Rust OpenSpec](openspec/README.md)：trait 装配、所有权、任务生命周期与序列化的原生约束。
+- [Rust 架构](docs/architecture.md)：当前 crate/module、提交边界和已知债务。
+- [Rust 开发与验证](docs/development.md)：构建、受控故障测试、MCP feature 与验收边界。
+- [跨语言实施记录](../docs/implementation-matrix.md)：各语言的历史验收范围。
+
+不可变共享快照已实现并[验收归档](openspec/changes/archive/2026-10-26-share-record-snapshots/tasks.md)；[阻塞存储隔离](openspec/changes/archive/2026-10-26-isolate-blocking-storage/tasks.md)与[模型 attempt 类型闭环](openspec/changes/archive/2026-10-26-type-core-records/tasks.md)均已实现、审查并归档；其余核心记录仍使用 JSON，按真实变更需要再评估。
 
 Rust 公开 API 使用 snake_case，例如 `create_session`、`submit_mode` 和 `deadline_at`；写入配置的 JSON 保持共享合同的 camelCase，例如 `maxOutputTokens`、`requestTimeoutMs`、`outputLimitField`。不要把 Rust 字段名直接写入配置 JSON。
+
+SDK 支持入口是 crate root 的显式导出，例如 `use solaris_agent::{AgentServer, Channel, Handler};`。`0.1.0` 开发基线明确了初始公共边界：`journal`、`history`、`attempt` 及其他源码模块不作为下游模块路径公开；应用应依赖 crate root 导出的 API。内部 journal/history 故障与算法验证保留在 crate unit tests。
 
 TypeScript、Rust 和 Python 遵循共同的行为与 HTTP 合同，但不承诺一个语言创建的 JSONL 数据卷可由另一个语言打开。部署时为每个 SDK 选择并持续使用自己的数据卷。
 
@@ -14,9 +26,13 @@ TypeScript、Rust 和 Python 遵循共同的行为与 HTTP 合同，但不承诺
 cargo check --locked
 cargo test --locked
 cargo test --locked --features mcp
+cargo check --locked --examples
+python3 scripts/check-package.py
 ```
 
 Cargo.lock 固定该 crate 的依赖解析；构建和发布建议使用 `--locked`。
+
+文档改动可在 `rust/` 中执行 `openspec validate --all --strict --no-interactive`；根共享规格须另在仓库根验证。完整命令和清理边界见[开发指南](docs/development.md)。
 
 ## 示例
 
@@ -48,6 +64,8 @@ cargo run --locked --example server
 [dependencies]
 solaris-agent = { path = "../rust" }
 ```
+
+registry 发布后，下游可按发布版本声明 `solaris-agent` 依赖；当前仓库示例使用 path dependency。两种情况下均从 crate root 导入 API，不依赖仓库内部模块路径。
 
 应用创建 `Channel` 并实现 `Handler`，为 `ServerOptions` 提供 `Authorizer` 与 `CredentialResolver`，然后调用 `AgentServer::create`。需要 HTTP 时，将 `create_http_router` 提供给 Axum。应用负责选择数据目录、生成部署实现哈希、配置网络入口和管理环境变量。
 

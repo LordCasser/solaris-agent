@@ -1,5 +1,7 @@
 # workflow-channel Specification
 
+共同 Schema：`workflow-channel@0.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+
 设计依据：[workflow 与工具接口](../../../docs/design/service/03-channels.md)、[对话执行与委派](../../../docs/design/runtime/05-conversations.md)。
 
 ## Purpose

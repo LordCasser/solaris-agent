@@ -1,0 +1,109 @@
+# native-runtime Specification
+
+## Purpose
+
+约束 TypeScript SDK 以 Node.js 原生机制实现共同合同。共同语义分别见 [session-service](../../../../openspec/specs/session-service/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md) 与 [multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)。本规格不重复这些行为与 HTTP 字段。
+
+## Requirements
+
+### Requirement: 原生 ESM 与结构类型装配
+
+SDK SHALL 通过 ESM 与生成的 TypeScript 声明提供公开入口，使用普通配置、判别联合与受 JSON 约束的泛型表达 channel、输入、输出及检查点。宿主 SHALL 显式传入认证、授权、凭证、工具和流程回调；持久记录仅保存 JSON 数据与实现摘要，不序列化函数、Promise 或 SDK 活动对象。
+
+#### Scenario: 应用定义工作流
+- **WHEN** TypeScript 应用通过定义函数与回调装配 workflow
+- **THEN** 本 Node 进程执行流程回调，JSON 检查点进入 session Journal；无需调用另一语言进程或运行插件容器
+
+### Requirement: 稳定的 SDK 服务句柄
+
+TypeScript 根入口 SHALL 通过 `createAgentServer` 返回冻结的 `AgentServer` 句柄，其公开操作仅包括 `createSession`、`openSession`、`listSessions`、`recover` 与 `close`。运行时 Map、许可池、配置、协议及关闭状态 SHALL 保持在 SDK 实现边界内；`AgentRuntime` 可以供仓库源码级白盒测试使用，但 SHALL NOT 由 package 根入口或 package exports 暴露。`Session` 与 `Submission` SHALL 由公开工厂产生并通过类型声明描述。
+
+runtime SHALL 在装配时保存 `ServerOptions` 的浅拷贝并冻结该副本，后续修改调用者的 options 顶层字段不得改变已创建服务。channel 与 endpoint 数据继续由既有定义及校验路径复制冻结；回调函数仍由部署进程持有。
+
+#### Scenario: 独立安装根包
+- **WHEN** 消费者只安装打包后的通用 SDK 并调用 `createAgentServer`
+- **THEN** 得到的句柄只包含五个服务操作，不暴露 sessions、options、permits 或 AgentRuntime 构造入口；严格 TypeScript 消费者不能访问这些内部成员
+
+#### Scenario: 工厂之后替换装配 options
+- **WHEN** 调用方在创建服务后替换原 options 的实现摘要、授权回调、协议或 endpoint 列表
+- **THEN** 已创建服务继续使用装配时保存的顶层配置，且既有 session 仍按原实现依赖和授权检查处理
+
+#### Scenario: 定义 0.1.0 初始服务句柄
+- **WHEN** TypeScript SDK 确定首次正式打包版本的公共边界
+- **THEN** 根入口只提供 `createAgentServer` 工厂及五个公开服务操作，不将实现类和值对象作为稳定入口；该边界不声明已有发布或兼容迁移
+
+### Requirement: Promise 调度与合作取消
+
+运行时 SHALL 用 Promise 管理异步调用，使用 AbortSignal 传递本地取消与期限。session 写入 SHALL 由串行 Promise 队列协调；模型和工具的进程内许可 SHALL 与持久 attempt、执行标记及期限分别管理。异步完成后 SHALL 核对有效 invocation，不能以 Promise 已完成代替持久采用。
+
+#### Scenario: 关闭前的异步回调迟到
+- **WHEN** 旧回调在 session 关闭或后续恢复后才返回
+- **THEN** 旧 invocation 不能提交状态或重新挂上定时器；恢复使用持久记录重新建立本地任务和信号
+
+### Requirement: Node 文件提交与历史引用
+
+Journal SHALL 使用 Node 文件 API 串行追加 JSONL 批次，完整写入后才发布 Map 视图和提交序号。只读重放 SHALL 不修复尾部；显式可写恢复才可截除末尾不完整批次。冻结 payload SHALL 引用不可变消息前缀，压缩仅为替代请求建立投影，不改写原消息或旧请求。
+
+#### Scenario: FileHandle 部分写入后失败
+- **WHEN** 一行批次只写入部分字节便发生写入错误
+- **THEN** Journal 进入故障状态，不发布候选内存视图；重新打开按磁盘完整行确定事实，恢复不能沿旧 Map 继续派发
+
+### Requirement: 异步协议与工具边界
+
+模型协议 SHALL 通过 `AsyncIterable<ModelEvent>` 向 core 提供单次发送的事件流，持久重试由 core 管理。工具 SHALL 通过普通定义及 execute/bind 回调进入共同执行路径；MCP 活动连接及临时凭证 SHALL 仅属于本次绑定，不进入 session JSON。
+
+#### Scenario: 已保存工具证据后重新打开
+- **WHEN** 证据已有持久记录而工具回执尚待格式化
+- **THEN** 运行时使用已有 JSON 或附件证据继续，不因旧 Promise 或 MCP 连接已经消失而重新执行工具
+
+### Requirement: Node HTTP 与可替换宿主
+
+HTTP 适配 SHALL 使用公开 Session 接口与 Node HTTP Server，SSE SHALL 消费同一异步观察事件。宿主认证回调 SHALL 独立于业务输入；观察连接和 Promise 缓冲不拥有持久业务执行。实现细节和验证入口 SHALL 在语言 docs 中维护。
+
+#### Scenario: HTTP 观察断开
+- **WHEN** Node response 关闭并中止观察 AbortSignal
+- **THEN** 适配层清理观察和心跳，本次业务执行继续遵循根 session-service 合同
+
+### Requirement: 可选 MCP 子路径
+
+TypeScript SDK SHALL 将 MCP 作者接口限定在 `solaris-agent/mcp` 子路径，并以 optional peer 声明官方 MCP client。根入口的执行依赖与公开类型声明 SHALL 不要求安装或加载 MCP client；源码开发与 MCP 验证可以使用开发依赖。
+
+#### Scenario: 应用只安装通用 SDK
+- **WHEN** 消费者在干净目录安装打包 SDK 并省略开发依赖，且没有显式安装 MCP client
+- **THEN** 根 SDK、HTTP 与模型协议可导入，根公开类型可由消费者编译；未请求的 MCP 包不会被自动安装或加载
+
+#### Scenario: 应用显式采用 MCP
+- **WHEN** 消费者安装受支持的 MCP client 并导入 MCP 子路径
+- **THEN** 可以构造原生 ToolDefinition 并沿现有 core 执行；schema、授权、取消与未知动作恢复仍遵守共同合同
+
+#### Scenario: 应用未安装 MCP 却导入集成
+- **WHEN** 未安装 MCP client 的消费者显式导入 MCP 子路径
+- **THEN** 标准模块解析明确失败，不静默启用替代实现或运行时安装依赖
+
+### Requirement: 模型客户端替换的单次发送保真
+
+TypeScript 模型协议替换 SHALL 先以现有协议 fixture 核验发送次数、工具增量、usage、完整终态、错误映射及取消，再决定采用或保留当前实现。若采用官方 SDK，SHALL 关闭隐藏重试；core 的持久 attempt、冻结请求与原期限保持唯一执行依据，不增加协议内恢复层。
+
+#### Scenario: 候选 SDK 默认自动重试
+- **WHEN** 评估的官方 SDK 对传输或限流错误缺省进行重试
+- **THEN** 替换方案显式关闭该重试，并以一次 protocol 调用只有一次 HTTP 请求的受控验证作为采用前提
+
+#### Scenario: SDK 无法保持现有受控协议语义
+- **WHEN** 候选 SDK 的工具流、结束判断或错误映射未能通过既有协议失败场景
+- **THEN** 继续使用当前实现并记录差异，不通过新增兼容开关或隐藏重发掩盖偏差
+
+#### Scenario: 解析事件丢弃结束证据
+- **WHEN** SDK typed stream 对正常结束、缺少 DONE 或 DONE 后额外数据返回完全相同的 chunk 序列
+- **THEN** 不以 chunk 归约推断原始流完整；评估公开 raw Response 能否保留证据及减少自有实现，不能因采用 SDK 而放宽当前终态校验
+
+### Requirement: 持久记录解释与活动执行分离
+
+TypeScript 运行时 SHALL 在内部记录模块集中定义持久记录类型、只读投影与唯一完整性校验，使用同一校验检查重放批次和候选提交。记录解释 SHALL 只依赖记录及锁定配置，不依赖 core 活动状态。Journal 继续拥有串行提交和发布边界；StoredSession 继续拥有 epoch、invocation、恢复 Promise、观察与计时器，不复制执行事实或另建调度器。
+
+#### Scenario: 重放与运行时提交检查同一记录
+- **WHEN** 冻结请求、不可变消息或工具调用配对不满足完整性规则
+- **THEN** 重放和候选提交使用同一记录校验拒绝该状态，不通过活动执行恢复、修补或忽略完整批次
+
+#### Scenario: 关闭后的旧执行回调返回
+- **WHEN** core 关闭或显式恢复后，原异步回调迟到
+- **THEN** 原 StoredSession 沿既有 epoch、invocation 与 Journal 提交边界检查采用资格，记录模块不保存第二份资格或重新派发任务

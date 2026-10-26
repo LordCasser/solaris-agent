@@ -4,7 +4,7 @@
 
 ## A.1 来源与证据范围
 
-本设计起于云端多业务 agent 服务的需求：告警研判由程序固定步骤，NL2SQL 只生成语句，威胁狩猎允许持续输入和有限委派。部署约束是自有服务器、Docker、TypeScript、尽量少的外部依赖；session 按 channel 保存为 JSONL，SQLite 只在需要可重建索引时引入。
+本设计起于云端多业务 agent 服务的需求：告警研判由程序固定步骤，NL2SQL 只生成语句，威胁狩猎允许持续输入和有限委派。当时的部署约束是自有服务器、Docker、TypeScript、尽量少的外部依赖；现在由三种原生实现遵循共同合同；session 按 channel 保存为 JSONL，SQLite 只在需要可重建索引时引入。
 
 这些约束决定了本文按输入、对话处理、具体调用和流程检查点分别保存事实，不建立公共 Run 对象、通用工作流平台或独立 subagent 调度系统。本文借鉴 Pi Durable 在执行、持久化和恢复上的机制，参考程度以本附录列明的具体边界为准；这不构成依赖或采用 Pi 运行时、库及其代码实现的决定。原始研究中讨论的 Grow 适配方案也不自动成为 Solaris 的实现要求。
 
@@ -260,7 +260,7 @@ Grow 固定源码的 SidebandRequest 保存用途、来源、预算与路由，�
 | [Pi Durable 工具类型](https://github.com/earendil-works/pi/blob/9a3ca68bda4db67efc506ec114bffe64635e8569/packages/durable/src/harness/types.ts) 区分模型输出、结构化结果及展示信息，并提供输出限额和调用绑定接口 | 区分证据、模型投影与公开展示；使用普通工具定义及受控上下文。不引入 code mode、动态 addTools 或 ToolControl |
 | [Pi Agent 工具循环](https://github.com/earendil-works/pi/blob/9a3ca68bda4db67efc506ec114bffe64635e8569/packages/agent/src/agent-loop.ts) 在存在串行工具时将整批串行，按原顺序整理结果 | 采用整批选择规则，在现有任务列表保存顺序；这是 Pi Agent 的参考事实，不混称为 Durable 调度实现 |
 | [Codex 并行执行](https://github.com/openai/codex/blob/fb0781b9eee6d2da741b984bed9dde95834d909d/codex-rs/core/src/tools/parallel.rs) 依据 supports_parallel 区分共享和独占执行；[工具结果](https://github.com/openai/codex/blob/fb0781b9eee6d2da741b984bed9dde95834d909d/codex-rs/core/src/tools/context.rs) 保留原始 MCP 结果并裁剪模型载荷 | 参考能力声明和结果投影的分离，不引入读写锁；MCP 只读提示不自动赋予并行或安全重放能力 |
-| [Grow 工具接口](https://github.com/LordCasser/grow/blob/0a0dd07cd3aa35d39365ae971df8f9b316185c9d/crates/common/tool-runtime/src/tool.rs) 将类型化参数、结果与统一调用入口连接 | TS 泛型服务于工具作者，运行入口仍校验 unknown；不照搬 Rust trait、actor 或 crate 分层 |
+| [Grow 工具接口](https://github.com/LordCasser/grow/blob/0a0dd07cd3aa35d39365ae971df8f9b316185c9d/crates/common/tool-runtime/src/tool.rs) 将类型化参数、结果与统一调用入口连接 | 各语言用原生类型帮助工具作者表达参数与结果，外部 JSON 仍做运行时校验；不照搬参考项目的模块或执行模型 |
 | [Grow 调用许可核验](https://github.com/LordCasser/grow/blob/0a0dd07cd3aa35d39365ae971df8f9b316185c9d/crates/codegen/shell/src/session/actor/tool/dispatch.rs) 检查动作参数、执行代次与 MCP 客户端绑定，旧绑定不能继续派发 | 在已有执行门核验连接实例及内存代次，权限分类同样绑定实际目标；不建立独立持久许可系统 |
 | [Cordis 资源生命周期](https://github.com/cordiverse/cordis/blob/9aa1415af032f9a8f48253e7138a518da0dc7ed0/packages/core/src/fiber.ts) 处理依赖使用者与资源清理的先后关系 | 宿主登记关闭函数，按创建依赖反序释放；不采用 Fiber、依赖注入容器或热更新框架 |
 | [Pi Durable 一致性测试入口](https://github.com/earendil-works/pi/blob/9a3ca68bda4db67efc506ec114bffe64635e8569/packages/durable/src/testing/index.ts)、[Grow 可控持久化确认](https://github.com/LordCasser/grow/blob/0a0dd07cd3aa35d39365ae971df8f9b316185c9d/crates/codegen/chat-state/src/persistence.rs)、[Codex 可控 SSE 片段](https://github.com/openai/codex/blob/fb0781b9eee6d2da741b984bed9dde95834d909d/codex-rs/core/tests/common/streaming_sse.rs) 分别提供存储合同、手动确认及流事件时序的测试方式 | 在测试中控制时钟、写入确认、模型事件和工具完成顺序，同时验证真实 JSONL；不增加生产测试总线或公共测试 SDK |
@@ -324,6 +324,6 @@ Solaris 采用独立只读加载工具、来源保存、正文快照及单次上
 
 ## A.39 P1 的 MCP 和参数校验依赖
 
-2026-10-23 的实现使用 [MCP 官方 TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) 的 `@modelcontextprotocol/client` 2.3.1，以及 Ajv 8.20.0。具体版本和传递依赖以项目 package-lock.json 为准。MCP 仅启用 Streamable HTTP、显式凭证及文本/结构化结果；工具 schema 核对、当前授权、可能执行标记和结果恢复由 Solaris core 负责，SDK 本身不提供业务动作恰好一次保证。
+2026-10-23 的 TypeScript 历史实现使用 [MCP 官方 TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) 的 `@modelcontextprotocol/client` 2.3.1，以及 Ajv 8.20.0。该语言的具体版本和传递依赖以 typescript/package-lock.json 为准；当前原生实现细节见 [TypeScript 文档](../../../typescript/docs/architecture.md)。MCP 仅启用 Streamable HTTP、显式凭证及文本/结构化结果；工具 schema 核对、当前授权、可能执行标记和结果恢复由 Solaris core 负责，SDK 本身不提供业务动作恰好一次保证。
 
-P1 使用可控 HTTP MCP 服务验证协议与调用边界，使用 SIGKILL 验证工具、证据和阶段检查点；这些测试不代表业务 MCP 联调或真实告警正确率。记录见[开发文档](../../development.md#本地验证记录)。
+P1 使用可控 HTTP MCP 服务验证协议与调用边界，使用 SIGKILL 验证工具、证据和阶段检查点；这些测试不代表业务 MCP 联调或真实告警正确率。记录见[开发文档](../../../typescript/docs/development.md#本地验证记录)。

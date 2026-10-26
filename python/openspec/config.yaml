@@ -1,0 +1,19 @@
+schema: spec-driven
+
+context: |
+  Language: Chinese
+  All artifacts must be written in Chinese.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+  本目录只维护 Python 原生实现约束，功能、HTTP 和可观察执行语义引用 ../../openspec/specs/。
+  实现位于 ../src/solaris_agent/，架构及开发说明位于 ../docs/。
+  Python 使用 dataclass 与普通回调装配；asyncio 单事件循环拥有状态，session 存储锁串行提交，文件操作在线程执行后回到循环发布；外部授权、模型和工具等待不持存储锁。
+  HTTP 使用 aiohttp，默认 Chat Completions 通过 aiohttp 适配，MCP 为按需安装的可选依赖。
+  不把其他语言模块结构、未来设计或历史 TypeScript 验收当作 Python 当前实现。
+
+rules:
+  specs:
+    - 描述 Python 原生实现约束与失败边界，引用根共享规格，不复制公开行为合同。
+  design:
+    - 先对照 Python 源码和测试，说明标准库、现有运行时与适配器的职责及取舍。
+  tasks:
+    - 功能变更在根 change 中逐语言记录实现和失败/恢复验证；局部完成不得宣称跨语言完成。

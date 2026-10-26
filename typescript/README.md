@@ -1,6 +1,6 @@
 # Solaris Agent for TypeScript
 
-Node.js 24 或更新版本。四类 channel、HTTP、工具/MCP 和阻塞压缩遵循根目录的 [OpenSpec](../openspec/)。
+Node.js 24 或更新版本，以 ESM 提供原生 SDK。四类 channel、HTTP、工具/MCP 和阻塞压缩遵循根目录的[共同规格](../openspec/)。TypeScript 的实现约束见[语言层 OpenSpec](openspec/README.md)。
 
 ```sh
 npm ci
@@ -10,4 +10,30 @@ npm run build
 
 构建后 SDK 入口为 `dist/src/index.js`，包 exports 同时提供 TypeScript 类型声明。在本 package 内可用 `import { createAgentServer, defineGenerationChannel } from 'solaris-agent'`；其他本地应用可以依赖本目录。`npm pack` 会先构建。当前包不发布到公共 registry。
 
-装配、BYOK 环境变量、SDK/HTTP 调用、Docker 与故障验证见[开发文档](../docs/development.md)。`npm start` 启动最小 `text` channel；业务应用自行提供 channel、认证授权与工具。各语言按同一行为规格验收，但持久化编码是实现细节，不承诺互开数据卷。
+仅使用 core、HTTP 和模型协议时，不需要安装 MCP 客户端。MCP 单独从 `solaris-agent/mcp` 导入；使用它的应用先显式安装可选 peer：
+
+```sh
+npm install @modelcontextprotocol/client@2.3.1
+```
+
+```ts
+import { createAgentServer, defineTool } from 'solaris-agent';
+import { defineMcpTool } from 'solaris-agent/mcp';
+import type { McpToolConfig } from 'solaris-agent/mcp';
+```
+
+`defineMcpTool` 与 `McpToolConfig` 不再由根入口导出。仓库开发时 `npm ci` 会安装 MCP 开发依赖；消费 tarball 或裁剪生产依赖时，可选 peer 不会自动安装。
+
+从仓库根目录执行时，先 `cd typescript`。`npm start` 启动最小 `text` channel；业务应用自行提供 channel、认证授权与工具。
+
+- [架构细节](docs/architecture.md)：真实模块、结构类型与回调、Promise 调度、取消、Node 存储及依赖边界。
+- [开发与验证](docs/development.md)：BYOK 环境变量、SDK 装配、HTTP、Docker、故障验证入口及历史联调记录。
+- [三语言宏观架构](../docs/design/README.md)与[实现矩阵](../docs/implementation-matrix.md)：共同职责和逐语言进度。
+
+各语言按同一行为规格验收，持久化编码是实现细节，不承诺互开数据卷。历史 TypeScript 验收不表示其他语言已经通过。
+
+## SDK 边界与 0.1.0 初始版本
+
+`createAgentServer(options)` 返回冻结的宿主句柄，只含 `createSession`、`openSession`、`listSessions`、`recover` 和 `close`。根入口的 `AgentServer`、`Session`、`Submission` 是类型；服务必须通过工厂创建。运行时 Map、并发许可、配置和关闭状态属于实现细节，不可通过 SDK 句柄访问。`ServerOptions` 在创建时浅复制并冻结；之后替换调用方 options 的字段不会改变已创建服务，channel 与 endpoint 的数据定义另按既有校验和冻结流程处理。
+
+这是 TypeScript SDK 0.1.0 初始版本的公共边界，不代表已有正式版本或需要用户执行兼容迁移。调用方通过 `createAgentServer(options)` 创建服务，并使用上述五个服务器操作；Session 和 Submission 由公开工厂产生。共同 HTTP 与执行语义不因此变化，也不新增 schema 或 HTTP 版本字段。

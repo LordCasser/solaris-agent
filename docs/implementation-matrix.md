@@ -10,22 +10,76 @@
 | add-loop-channel / loop-channel | 同上 | 已实现；回归通过 | 已实现；回归通过 |
 | add-blocking-compaction / tool-conversations 增量 | 同上 | 已实现；回归通过 | 已实现；回归通过 |
 
-每列完成须核对 SDK/HTTP、当前权限、持久接纳和原 ID 去重、冻结请求及原期限/额度恢复、取消与关闭竞争、工具结果未知及证据持久化、历史与工具配对、消息分页/SSE、预算与压缩采用。测试、示例和构建命令见各语言 README。
+每列完成须核对 SDK/HTTP、当前权限、持久接纳和原 ID 去重、冻结请求及原期限/额度恢复、取消与关闭竞争、工具结果未知及证据持久化、历史与工具配对、消息分页/SSE、预算与压缩采用。具体测试组织、示例及命令见 [TypeScript](../typescript/docs/development.md)、[Python](../python/docs/development.md)、[Rust](../rust/docs/development.md)。本表只汇总共同合同的交付状态。
 
 真实 BYOK 联调仅在 TypeScript 的限定 BigModel endpoint 通过。其他语言的受控模型、HTTP 和 MCP fixture 不应表述为真实 provider 联调。
 
-## 本次验证（2026-10-26）
+## 原生 SDK 首次交付验证（2026-10-26，历史记录）
 
-- TypeScript：`cd typescript && npm test`，179 项通过；SDK exports 自引用导入通过，`npm pack --dry-run` 包含可导入代码与类型声明。
-- Python：`python/.venv/bin/python -m pytest -q python/tests`，45 项通过；受控 generation 示例通过；`uv build --project python --out-dir /tmp/solaris-python-dist` 成功生成 wheel/sdist。
-- Rust：`cargo test --manifest-path rust/Cargo.toml --locked --all-features`，37 项通过；`cargo check --locked --examples` 与受控 generation 示例通过，MCP 为可选 feature。
+- TypeScript：179 项通过；SDK 自引用导入和发布包代码/类型声明核对通过。
+- Python：45 项通过；受控 generation 示例通过，wheel/sdist 构建成功。
+- Rust：包含 MCP 的 37 项测试通过；示例编译及受控 generation 示例通过。
 
 Python 的 [运行时](../python/tests/test_runtime.py)、[停止/授权/恢复边界](../python/tests/test_boundaries.py)、[压缩恢复](../python/tests/test_compaction_recovery.py)、[读取快照](../python/tests/test_read_snapshot.py)、[HTTP/SSE](../python/tests/test_http.py)、[日志](../python/tests/test_journal.py)、[模型协议](../python/tests/test_protocol.py) 和 [MCP](../python/tests/test_mcp.py) 测试分别覆盖上述合同。
 
-Rust 的 [运行时](../rust/tests/runtime.rs)、[压缩与工具恢复](../rust/tests/recovery.rs)、[读取快照](../rust/tests/read_snapshot.rs)、[HTTP/SSE](../rust/tests/http_sessions.rs)、[HTTP 错误](../rust/tests/http.rs)、[日志](../rust/tests/journal.rs)、[模型协议](../rust/tests/protocol.rs) 和 [MCP](../rust/tests/mcp.rs) 测试分别覆盖上述合同。
+Rust 的 [运行时](../rust/tests/runtime.rs)、[压缩与工具恢复](../rust/tests/recovery.rs)、[读取快照](../rust/tests/read_snapshot.rs)、[HTTP/SSE](../rust/tests/http_sessions.rs)、[HTTP 错误](../rust/tests/http.rs)、[日志](../rust/src/internal_tests/journal.rs)、[模型协议](../rust/tests/protocol.rs) 和 [MCP](../rust/tests/mcp.rs) 测试分别覆盖上述合同。
 
 新增语言的 Dockerfile 提供部署配方，本次未构建或运行这两个镜像。验证范围不包含真实 provider、IAM 接入、跨语言数据卷互开或容量承诺。
 
 ## 后续对抗性审查
 
-基于 `accc107` 的逐项审查发现了首次回归未覆盖的取消、恢复、workflow 并发、正文事件与摘要来源偏差，已修复并补齐回归。当前验证为 TypeScript 182 项、Python 76 项、Rust 64 项，7 项 OpenSpec 规格校验通过。具体问题、对应规格与测试见[审查记录](native-sdk-audit.md)。本轮按既有规格修正实现，不新增共享能力。
+基于 `accc107` 的逐项审查发现了首次回归未覆盖的取消、恢复、workflow 并发、正文事件与摘要来源偏差，已修复并补齐回归。该轮验证为 TypeScript 182 项、Python 76 项、Rust 64 项，7 项 OpenSpec 规格校验通过。具体问题、对应规格与测试见[审查记录](native-sdk-audit.md)。该轮按既有规格修正实现，不新增共享能力。
+
+文档分层整理只调整规格和说明的归属，没有重新运行上述运行时验收。语言实现约束分别见 [TypeScript](../typescript/openspec/README.md)、[Rust](../rust/openspec/README.md)、[Python](../python/openspec/README.md)；本表不要求三种语言复制模块树或内部机制。
+
+## 语言原生架构调整（2026-10-26）
+
+第一轮完成四个语言内部 change，保留共同 HTTP 字段、接纳、停止和恢复合同。实现决策及故障证据保存在各语言目录。
+
+| 语言 | 已完成并归档的 change | 验证 |
+|---|---|---|
+| TypeScript | [可选 MCP 子路径](../typescript/openspec/changes/archive/2026-10-26-make-mcp-optional/proposal.md)：核心 SDK 可独立安装，MCP 从 `solaris-agent/mcp` 导入 | 全量 182 项、真实打包消费 1 项和类型检查通过；消费测试覆盖未安装及显式安装 MCP |
+| Rust | [共享不可变记录快照](../rust/openspec/changes/archive/2026-10-26-share-record-snapshots/proposal.md)：后续提交不会改变既有读取或冻结请求 | 全 feature 68 项、默认 examples 检查与 server 构建通过；覆盖长历史共享、拒绝提交、写入失败、取消、失权和工具配对 |
+| Python | [日志进程持久性](../python/openspec/changes/archive/2026-10-26-fix-journal-process-durability/proposal.md)、[模型 HTTP 客户端复用](../python/openspec/changes/archive/2026-10-26-reuse-model-http-client/proposal.md) | 全量 91 项通过；覆盖接纳及完成后 SIGKILL、短写和失败不发布、凭证与 Cookie 隔离、取消和关闭释放、101 请求无额外连接池排队 |
+
+[共同 HTTP 检查](../scripts/check-http-contract.py) 在该轮三语言实现上通过：相同请求的 13 组稳定可观察结果一致。检查同时覆盖观察断开、成功与取消的先后、截断输出、完成后 SIGKILL 不重采样，以及在途 SIGKILL 后以相同冻结请求恢复；模型调用次数也参与比较。运行方法与范围见[开发入口](development.md#同一-http-合同的三语言检查)。这项检查使用本地模型 fixture；不代表所有 channel 的行为等价证明，也不扩大到真实 provider、IAM、Docker 或主机断电验收。
+
+该轮根层与语言层规格及活动 change 共 15 项 strict 校验通过，四个新归档也单独通过 strict 校验；171 篇 Markdown 的 740 个本地链接检查通过。验证结束后已清理本项目 Rust `target/`（1.6 GiB），保留锁文件及全局依赖缓存。
+
+该轮另将五项架构债务拆成独立 change，当时未实施。后续处理与验收如下，前述历史测试计数保留不变。
+
+## 五项架构债务处理（2026-10-26）
+
+五项分别完成评估、必要实现和对抗审查后归档。没有新增共享功能；语言内部结构可以不同，合法公开字段、接纳、停止和恢复语义保持共同合同。
+
+| 独立 change | 最终决策与交付 | 验证重点 |
+|---|---|---|
+| TypeScript [官方模型 SDK 评估](../typescript/openspec/changes/archive/2026-10-26-evaluate-official-model-sdk/proposal.md) | 保留当前 fetch/SSE 实现，未引入候选生产依赖；评估完成不等于 SDK 迁移 | 官方 `openai@7.43.0` 与当前实现的 33 组同字节对照；typed stream 丢失终止证据，raw Response 保留字节但不能省去现有解析责任。实验及取舍见[评估记录](../typescript/docs/model-sdk-evaluation.md) |
+| TypeScript [core 职责拆分](../typescript/openspec/changes/archive/2026-10-26-separate-core-runtime-concerns/proposal.md) | 持久记录类型、只读投影和唯一校验实现形成内部模块，运行状态及调度仍由 core 持有 | 迁出表达式及保留执行分支逐字比对，模块无反向依赖；损坏日志、冻结请求、取消/恢复、观察权限和工具配对回归 |
+| Rust [阻塞存储隔离](../rust/openspec/changes/archive/2026-10-26-isolate-blocking-storage/proposal.md) | 异步 runtime 隔离文件等待，同 session 仍按单一提交顺序发布 | 慢重放期间其他 session 公开读取可推进；取消等待不遗失写入，close 接管在途操作，旧调用不越过关闭，部分写入不发布，附件配对保持 |
+| Rust [模型 attempt 类型化](../rust/openspec/changes/archive/2026-10-26-type-core-records/proposal.md) | 以工作类型和互斥终态承接模型登记、重试、累计 usage 及摘要额度；JSON 日志仍为唯一持久事实 | 旧合法 wire fixture 往返、未知计量和扩展字段保留；拒绝损坏字段及冲突状态，验证 serde 不吞错或覆盖类型化新值。不宣称整个 core 已类型化 |
+| Python [存储移出事件循环](../python/openspec/changes/archive/2026-10-26-move-storage-off-event-loop/proposal.md) | 文件等待在线程执行，资格检查、候选构造及记录/事件发布仍归事件循环 | 短写、部分写和完整落盘后结果不明；重复取消、同 session 排队重查、关闭接管、工厂卷归属、旧 loop 恢复失效，以及大附件配对后真实 SIGKILL 恢复 |
+
+最终原生验收：TypeScript `npm test` **182/182**，类型检查与真实打包消费者 **1/1**；Rust `cargo test --locked --all-features` **78 项**，全 feature examples 检查及默认 server 构建通过；Python `python/.venv/bin/python -m pytest -q python/tests` **115 项**。各 change 保存各自执行时的测试计数和失败路径证据。
+
+独立审查后再次运行 [check-http-contract.py](../scripts/check-http-contract.py)，最终三语言的 **13 组稳定公开结果一致**，包括 HTTP 错误与字段、接纳去重、SSE 观察断开、取消与成功顺序、截断输出、完成后 SIGKILL 不重采样、在途冻结请求恢复及模型调用次数。此前还分别验证 TypeScript/Rust 存储候选和 TypeScript/Python 候选，最终结果以三语言同轮检查为准。
+
+慢文件 fixture 证明调度隔离，不代表生产吞吐或尾延迟承诺。Python 提交校验/编码仍占用事件循环，线程回放仍受 GIL 影响；Rust 单 session 读取仍等待其存储事务。具体测量和资源边界见各语言文档。真实 provider、IAM、Docker、跨语言数据卷和主机断电的验收范围没有扩大。
+
+归档后，根层与语言层当前规格 **10/10**、三个语言目录的归档 change **9/9** 均通过 strict 校验；172 篇 Markdown 的 789 个本地链接及代码围栏检查通过，`git diff --check` 无错误。最终联测后已清理本项目 Rust `target/`（2.1 GiB），保留锁文件和全局依赖缓存。
+
+## 核心 SDK 包边界与分发验收（2026-10-26）
+
+[prepare-consumable-core-sdk](../openspec/changes/archive/2026-10-26-prepare-consumable-core-sdk/proposal.md) 收敛三语言公开入口，业务项目通过包依赖获得核心更新。TypeScript 工厂只提供服务操作；Python 将服务和 workflow 控制状态标为私有并隔离装配定义；Rust 通过私有模块及根导出保留扩展接口。共同 HTTP、数据和恢复语义保持原合同；详细发现、修复和验收边界见[审查记录](native-sdk-audit.md#核心包边界复核初始-010)。
+
+整体、三语言包及六项共同 schema 均为 **0.1.0**。这些是首次正式发布前的实现与本地消费验证，没有递增版本、创建发布 tag 或发布到 registry。
+
+| 实现 | 本轮回归 | 实际包消费者 |
+|---|---|---|
+| TypeScript | `npm test` **182/182**、`npm run check` 通过 | tarball 消费 **1/1**，含默认无 MCP 与显式 MCP、公开类型负例、原选项/工具突变、generation 与 workflow/native tool、关闭重开与原 ID 去重 |
+| Python | pytest **118 项**通过 | 从真实 sdist 构建 wheel，干净 venv 非 editable 安装；默认与 MCP extra 均通过，执行 generation、workflow/native tool，验证工具结果及已完成工作重开去重 |
+| Rust | 默认 **80 项**、全 feature **84 项**通过；含 3 项私有模块编译失败文档测试；默认及全 feature examples 检查、server 构建、fmt 通过 | 解包实际 `.crate`，独立 consumer 默认 **2 项**、MCP **3 项**通过；公开 trait、generation、workflow/native tool、关闭重开与显式恢复、原 ID 去重 |
+
+最终同轮 [HTTP 检查](../scripts/check-http-contract.py) 三语言 **13 组稳定结果一致**，覆盖 generation 的 HTTP/SSE、接纳去重、观察断开、取消顺序、截断输出及 SIGKILL 后已完成结果和冻结请求恢复。该检查不扩展为所有 channel 的行为等价证明或真实 provider 验收。
+
+`check-release.py --tag v0.1.0` 通过，错误 tag `v0.2.0` 按预期拒绝。CI YAML、构建路径和包消费顺序已审查，实际 npm tarball、wheel/sdist、crate 已生成至本地 `dist/sdk/`；未在远端执行 GitHub Actions。归档后当前根层/语言层规格 **10/10** strict 通过，根目录 7 项归档任务完成检查通过；176 篇 Markdown 的 822 个本地文件链接及代码围栏检查通过，`git diff --check` 无错误。最终清理本项目 Rust `target/`，释放约 **5.9 GiB**，保留锁文件和全局依赖缓存。

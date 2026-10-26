@@ -1,0 +1,74 @@
+# TypeScript 原生架构
+
+本页描述当前源码。功能与 HTTP 行为由[根共享规格](../../openspec/)约束；TypeScript 的实现要求见[原生运行时规格](../openspec/specs/native-runtime/spec.md)。根设计文档包含尚未实现的目标能力，不能直接作为本包的 API 清单。SDK 命名、内部模块与 JSONL 编码由本实现维护，不要求其他语言使用相同结构或互开数据卷；共同功能或可观察语义改变才进入根 change。
+
+## 包与实际模块
+
+[package.json](../package.json) 定义一个 Node.js 24+ 的 ESM 包，根 `exports` 指向 `dist/src/index.js` 与类型声明，`./mcp` 单独指向 MCP 模块与声明。[tsconfig.json](../tsconfig.json) 使用 `NodeNext`、`strict` 和声明生成；源码相对导入使用 `.js` 后缀，构建同时编译 `src/` 和 `test/`。没有按产品拆包，也没有插件发现、安装或依赖注入容器。
+
+| 模块 | 当前职责 |
+|---|---|
+| [index.ts](../src/index.ts)、[types.ts](../src/types.ts) | 公共导出、JSON 数据、判别联合、channel 与宿主回调类型 |
+| [channel.ts](../src/channel.ts) | 四类 channel 的普通函数定义、配置校验与冻结 |
+| [core.ts](../src/core.ts) | 内部 `AgentRuntime`、公开句柄接口 `AgentServer`、由工厂产生的 `Session`/`Submission`、内部 `StoredSession`；接纳、权限、派发、工作流、交互、压缩采用、取消与恢复 |
+| [session-records.ts](../src/session-records.ts) | 持久记录类型、只读投影、锁定配置预算及唯一完整性校验；不持有活动执行状态 |
+| [journal.ts](../src/journal.ts) | session 串行批次、重放、尾部修复、故障与关闭状态 |
+| [history.ts](../src/history.ts)、[compaction.ts](../src/compaction.ts) | 不可变历史引用、冻结 payload 投影、闭合范围选择及摘要验证 |
+| [loop.ts](../src/loop.ts) | 调度记录、每轮记录前缀与固定时间点计算；实际唤醒与生命周期仍由 core 驱动 |
+| [protocol.ts](../src/protocol.ts) | Chat Completions 单次 HTTP 流、wire 编码、工具 delta、usage 与预算估值 |
+| [tools.ts](../src/tools.ts)、[mcp.ts](../src/mcp.ts)、[artifacts.ts](../src/artifacts.ts) | 原生工具定义、参数 schema、官方 MCP 连接绑定、证据附件与分页 |
+| [http.ts](../src/http.ts)、[main.ts](../src/main.ts) | Node HTTP/SSE 适配；最小演示装配和退出处理 |
+| [util.ts](../src/util.ts) | JSON 边界、错误类型、产物 hash 和有界异步调用 |
+
+这里保留现有平铺模块。根设计早期建议的 `server/`、`channels/`、`feedback/`、`core/` 目录没有作为本实现的已完成重构；目前也没有 feedback 模块。业务 channel 由应用装配，不放进通用运行时。
+
+## 根入口的服务句柄
+
+根入口通过 `createAgentServer` 返回冻结对象，只公开 `createSession`、`openSession`、`listSessions`、`recover`、`close`。`AgentServer` 是对应的 TypeScript 接口；`AgentRuntime` 仅由源码模块导出，供仓库白盒测试使用，不在 package exports 或根入口提供。运行时的 Map、Permits、协议、options 和关闭状态不属于消费者 API。
+
+创建时 runtime 保存 `ServerOptions` 的浅拷贝并冻结该副本，避免调用方后来替换 `implementationHash`、授权/凭证回调或其他顶层选项而改变服务。channel 与 endpoint 数据继续在现有定义/验证路径内复制冻结；回调闭包本身仍由调用方持有。
+
+## 结构类型与回调
+
+公开配置是普通对象；`defineGenerationChannel` 等函数返回带 `kind` 的配置。`Channel`、`WorkflowCall`、`ModelEvent`、`InputResult` 通过判别联合表达分支；输入、输出和检查点泛型受 `Json` 约束。`readonly` 描述调用边界，持久快照另外经过 JSON 复制和递归冻结；TypeScript 类型在运行时不替代 JSON 或 schema 校验。
+
+`parseInput`、generation 的 `renderInput`、`readOutput`、workflow 的 `initial`/`progress` 是同步部署回调。`advance` 可以同步返回或返回 Promise，通过 `ctx.request/investigate/save/finish` 操作持久检查点。工具 `execute` 和宿主 `authorize`、`resolveCredential` 接受同步值或 Promise；运行时负责等待与期限。回调函数留在当前部署，session 只保存 JSON 配置、结果、检查点和实现摘要，不序列化闭包。
+
+`authorize` 收到由宿主确认的 principal 和本次 action、sources、model 或具体工具参数；`resolveCredential` 在派发时解析 BYOK。HTTP 的 `authenticate` 是独立宿主回调。演示入口只映射一个主体，生产 IAM 由应用实现。工具与模型协议通过显式函数参数装配，不通过继承构造第二套执行器。
+
+## Promise、队列和取消
+
+一个服务的 `sessions` 使用 `Map<string, Promise<StoredSession>>` 合并同一 session 的并发加载。每个 Journal 用 Promise 链排队 `commit`、`barrier` 和 `close`；业务状态在这个串行提交边界核对。`StoredSession` 用当前 job、恢复 Promise 和 epoch 保持一次有效执行，异步等待结束后仍要核对当前资格；关闭前的回调不能在恢复或下一轮中提交。
+
+模型与工具分别使用 core 的 `Permits`，默认各 4 个在途、64 个等待。等待者保存 Promise 的 resolve/reject 和 AbortSignal，取消时从等待队列移除，释放时 FIFO 移交许可。许可是进程内资源；attempt、工具执行标记、原期限和额度保存在 JSONL。interactive 的 queued 输入是持久业务队列，和许可等待队列分开；一个调查里的工具批次按顺序执行。
+
+`AbortController`/`AbortSignal` 传播本地停止，`bounded` 通过 Promise race 和计时器限制等待。取消信号不能撤销远端副作用，也不能强制终止不响应 signal 的任意用户 Promise；core 依靠已保存停止决定与 invocation/epoch 检查拒绝迟到提交。宿主回调必须配合 signal 并避免遗留异步工作。`session.abort()` 提交业务停止；`session.close()`/`core.close()` 中止本地调用并保留检查点；`wait/watch` 的 signal 只结束观察。
+
+loop 的 `setTimeout` 只是唤醒方式，调度事实保存在同一个 Journal。恢复按持久 `anchorAt`、`nextAt` 和活动轮计算，不从旧进程定时器继续。服务关闭通过共享 closing Promise 等待所有 session 的清理，`Promise.allSettled` 保证单项错误不跳过其他清理。
+
+## Node 文件与内存视图
+
+`Journal.open()` 用 `node:fs/promises.readFile` 重放完整 JSONL 行，构建 `Map` 视图；只读打开不创建可写 FileHandle，也不截除末尾半行。显式恢复或取消进入 `repairTail()`，以 `a+` 打开文件，必要时截除不完整尾部。完整行的 JSON、序号、UTF-8 或状态不变量损坏直接失败。
+
+`commit(make)` 在队列内构建候选 Map、验证变更，编码一行 `{version, seq, changes}`，通过 FileHandle.write 循环处理部分写入。完整写完后才替换内存视图与提交序号；单批上限 1 MiB。写入异常使 Journal faulted，不能继续用旧内存确认事实。这里没有 `fsync` 断电保证或跨进程锁：进程内按 realpath 拒绝第二个数据卷 owner，部署必须保证同卷单进程写入。
+
+`session-records.ts` 集中持久记录类型及其只读解释。core 将 `validateSessionRecords` 传入 Journal，重放、尾部恢复和候选提交共用该完整性校验，包括 loop 每轮、冻结请求、历史消息及工具配对约束。预算计算同时服务装配、运行与压缩重放校验，只读取锁定配置。记录模块不导入 core；提交构造、权限检查、epoch/invocation、观察和定时器仍属于 core，没有第二份执行状态。
+
+消息正文位于不可变 `message:<historyId>:<index>` 记录，冻结请求保存 `history.id/count` 及停止说明位置；后续输入不能进入旧请求。`compaction.ts` 计算闭合前缀、摘要输入和验证规则，core 保存辅助请求与原子替代请求；摘要仅改变新 payload 的投影，原消息和旧请求仍保留。完整证据过大时由 `artifacts.ts` 保存不可变文件及 SHA-256 引用，不把活动连接或 SDK 对象写入日志。
+
+## 模型、MCP 与 HTTP
+
+`EndpointProtocol.stream` 是返回 `AsyncIterable<ModelEvent>` 的结构类型。当前默认 `chatCompletions` 使用 Node 内置 fetch、ReadableStream reader 和 TextDecoder 手工处理 SSE；**当前没有引入 OpenAI SDK**。2026-10-26 对 `openai@7.43.0` 的[受控评估](model-sdk-evaluation.md)决定保留现状：typed stream 丢失 DONE 与尾部完整性证据，raw Response 路线仍需现有 parser。协议层每次只发送一次，core 管理持久 attempt 与重试。预算以 wire JSON 的 UTF-8 字节数除以 3 估值，不是 tokenizer 的精确计算。测试通过注入 protocol 控制模型事件和失败时序。
+
+`defineTool` 使用 Ajv 对原参数及同步 `parseArguments` 的转换结果各校验一次，返回普通 `ToolDefinition`。MCP 定义适配成同一工具接口，通过 `bind` 在实际调用前创建官方客户端、列出工具并核对所选 input schema，返回绑定的 execute/close。连接和 tools/list_changed 失效不会把旧调用转发到新连接，tools/call 不隐式重发；凭证只在本次绑定中持有。
+
+MCP 通过 `solaris-agent/mcp` 子路径提供，根入口及其声明不引用 mcp.ts。`@modelcontextprotocol/client` 是 optional peer，同时是仓库的开发依赖；只用 core/HTTP/协议的生产消费者不安装它。应用显式安装 peer 并导入子路径后，mcp.ts 静态加载官方客户端，实际连接仍按工具调用建立。这里使用标准 ESM 与 npm 依赖边界，没有动态导入或运行时安装器；业务产品 SDK 也没有被默认打包。
+
+HTTP 使用 `node:http`，返回原生 Server；SSE 用异步迭代消费 `Session.watch()`。事件与 15 秒注释心跳共用 Promise 写出链，交付前重新认证和检查读取权，响应背压等待 `drain`。core 的观察缓冲有界，慢观察者结束后以快照与固定提交边界的历史分页补齐；网络连接不拥有业务生命周期。
+
+## 架构评估
+
+- [官方模型 SDK 评估](../openspec/changes/archive/2026-10-26-evaluate-official-model-sdk/proposal.md)已归档，结论为保留当前实现；33 组对照、完整回归和独立交叉审查通过。评估完成不代表已迁移；后续协议演进仍由当前实现维护。
+- [core 职责拆分](../openspec/changes/archive/2026-10-26-separate-core-runtime-concerns/proposal.md)已实现并归档，持久记录解释与唯一校验独立于运行调度，保留单一 Journal 提交边界和 StoredSession 活动状态；本地回归、tarball 消费者、独立源码审查与共同 HTTP/SSE、SIGKILL 验证通过，共同验收见[根实现矩阵](../../docs/implementation-matrix.md)。
+
+开发命令、SDK 示例、测试文件和保留的历史证据见[开发与验证](development.md)。本页根据源码及局部 Atlas 查询核对；本次可选 MCP 包边界的执行证据另记于开发指南，不改变原历史验收归属。

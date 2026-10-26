@@ -1,11 +1,17 @@
 export { defineGenerationChannel, defineWorkflowChannel, defineInteractiveChannel, defineLoopChannel } from './channel.js';
 export { defineTool } from './tools.js';
-export { defineMcpTool } from './mcp.js';
-export type { McpToolConfig } from './mcp.js';
 export type { ToolConfig, ToolDefinition, ToolContext, ToolResult } from './tools.js';
-export { createAgentServer, AgentServer, Session, Submission } from './core.js';
-export type { ServerOptions } from './core.js';
+export { createAgentServer } from './core.js';
+export type { AgentServer, Session, Submission, ServerOptions } from './core.js';
 export { createHttpServer } from './http.js';
 export { chatCompletions } from './protocol.js';
 export { hashArtifacts, ServiceError, ModelError } from './util.js';
-export type * from './types.js';
+export type {
+  Json, Principal, ModelRef, Usage, Endpoint,
+  GenerationConfig, GenerationChannel, ConversationConfig,
+  WorkflowCall, WorkflowContext, WorkflowConfig, WorkflowChannel,
+  LoopContext, LoopConfig, LoopChannel, InteractiveConfig, InteractiveChannel, Channel,
+  Access, Authorize, ModelPayload, ModelTool, ModelToolCall, ModelMessage, ModelResult,
+  ModelEvent, ModelRequest, EndpointProtocol, InputView, InputResult, PublicMessage,
+  PartialMessage, WatchEvent, MessagePage, SessionView,
+} from './types.js';

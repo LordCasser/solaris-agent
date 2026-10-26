@@ -1,0 +1,92 @@
+# Rust 开发与验证
+
+从 [Rust 原生规范](../openspec/specs/native-runtime/spec.md)和[架构](architecture.md)确认涉及的模块，再读对应[根共享 spec](../../openspec/specs/)。共享功能变化先在根 change 中定义，tasks 分别列出三种语言的实现和失败/恢复验证；纯 Rust 内部结构调整留在本地。设计中的未来能力不自动进入当前范围。
+
+## 构建与装配
+
+以下命令均在 `rust/` 执行，需要支持 edition 2024 的 Rust 工具链。`Cargo.lock` 固定解析结果，使用 `--locked` 防止验证顺带改变依赖。
+
+```sh
+cargo check --locked
+cargo test --locked
+cargo test --locked --features mcp
+cargo check --locked --examples
+python3 scripts/check-package.py
+```
+
+`scripts/check-package.py` 打包当前 crate、解到临时目录，再让独立 consumer 分别通过默认配置和 `mcp` feature 编译并执行 crate root API 测试。测试装配 generation 与 workflow/native tool，确认实际工具结果、关闭重开后读取原结果和同 ID 去重；它复用本项目 `target/` 作为 `CARGO_TARGET_DIR`，退出时清理 consumer 临时目录。
+
+默认 feature 为空；只需 MCP 时添加 `features = ["mcp"]`。`--all-features` 当前等同于启用这一可选能力，但具体改动优先选择对应入口，不重复全量运行已经通过且没有新疑点的测试。
+
+可直接从 [`examples/generation.rs`](../examples/generation.rs) 看完整 crate 装配：普通 handler、授权和凭据 trait，替换受控 `Protocol`，创建 session、提交并等待结果，显式关闭。该示例不连接外部模型：
+
+```sh
+cargo run --locked --example generation
+```
+
+HTTP/BYOK 的 [`examples/server.rs`](../examples/server.rs) 使用默认 `ChatCompletions`、Axum、演示认证与环境凭据，启动时由宿主显式 `recover`，退出时 await core 关闭。环境变量和 Docker build context 见 [Rust README](../README.md)。演示主体不是生产 IAM 实现；真实联调记录应写明 endpoint、模型、授权方式和覆盖路径，不把示例构建通过当作联调成功。
+
+## 按失败路径选测试
+
+| 改动边界 | 受控验证入口 | 需要主动验证的条件 |
+|---|---|---|
+| 接纳、授权、额度与停止 | [`runtime.rs`](../tests/runtime.rs)、[`audit_runtime.rs`](../tests/audit_runtime.rs)、[`audit_workflow.rs`](../tests/audit_workflow.rs) | 原 ID 重试、当前 model 授权、取消旧 turn 不停止新 worker、并发 workflow 只创建一个 active 调用、finish 后 context 失效、原预算与期限不重置 |
+| 关闭、timer 与恢复资格 | [`audit_lifecycle.rs`](../tests/audit_lifecycle.rs)、[`recovery.rs`](../tests/recovery.rs) | 授权等待后 close/abort、loop timer 迟到、队列已取消后的恢复、冻结 request 重发、已保存结果不重新采样、未知外部结果不重放 |
+| 日志及冻结历史 | [`journal.rs`](../src/internal_tests/journal.rs)、[`audit_history.rs`](../src/internal_tests/audit_history.rs)、[`recovery.rs`](../tests/recovery.rs) | 完整历史不可改写、仅修复尾片段、批次失败不前进、工具组闭合、摘要只引用选区证据、取消后不采用迟到摘要 |
+| 不可变共享快照 | [`record_snapshots.rs`](../src/internal_tests/record_snapshots.rs)、[`journal` 单元测试](../src/journal.rs)、[`read_snapshot.rs`](../tests/read_snapshot.rs) | 长历史记录引用共享、提交后旧版本和冻结 payload 不变、校验/写入失败不发布、授权等待期间失权拒绝交付、取消后不采用新结果 |
+| 读取、消息和 SSE | [`read_snapshot.rs`](../tests/read_snapshot.rs)、[`audit_events.rs`](../tests/audit_events.rs)、[`http_sessions.rs`](../tests/http_sessions.rs) | 授权等待期间返回捕获快照、已提交消息不丢失、断连不取消业务、身份/材料失权关闭观察、首事件前失权仍为 JSON 错误 |
+| HTTP 与定义 | [`http.rs`](../tests/http.rs)、[`audit_http.rs`](../tests/audit_http.rs)、[`audit_definition.rs`](../tests/audit_definition.rs) | 路径编码、请求体限制、可信身份字段、generation 拒绝工具配置、错误不泄露 provider 正文或凭据 |
+| 模型 attempt 类型边界 | `attempt`、`core::attempt_record_tests` 和 [`runtime.rs`](../tests/runtime.rs) | 旧 wire fixture 重放、缺/坏必需字段、非法终态与错误字段组合、key 一致性、未知扩展保留、usage 累计覆盖且缺失保持未知 |
+| Chat Completions | [`protocol.rs`](../tests/protocol.rs)、[`audit_definition.rs`](../tests/audit_definition.rs) | 分块 UTF-8/CRLF、结束标识不完整、重复 finish/tool ID、usage 未知、provider 错误分类、wire 字段与估值一致 |
+| MCP feature | [`mcp.rs`](../tests/mcp.rs) 与启用 feature 的完整回归 | 参数 schema、RMCP fixture、绑定连接和显式关闭；连接变化、停止与未知结果还要结合共享工具合同审查 |
+
+例如只验证生命周期竞争可执行：
+
+```sh
+cargo test --locked --test audit_lifecycle
+```
+
+测试文件是代码证据，不表示表中每条合同都已有穷尽测试。尤其自定义 handler 的阻塞行为、真实远端取消和磁盘延迟不能由受控 fixture 自动推导；新增相关实现时须补对应失败验证。
+
+## 文档与 OpenSpec
+
+仅修改文档和链接时，不要求触发 Cargo 编译。两层规格分别验证：
+
+```sh
+# 在 rust/ 验证原生实现约束
+openspec validate --all --strict --no-interactive
+
+# 回仓库根验证共同合同
+cd ..
+openspec validate --all --strict --no-interactive
+```
+
+同时检查 Markdown 相对文件链接，确认根 spec 的功能仍只有一份、本地文档准确区分已完成的 attempt 闭环和其余动态记录。历史验收数量和真实联调范围统一引用[实施矩阵](../../docs/implementation-matrix.md)及[原生审查](../../docs/native-sdk-audit.md)，本地不再维护另一份完成清单。
+
+## 共享快照验证记录（2026-10-26）
+
+[share-record-snapshots](../openspec/changes/archive/2026-10-26-share-record-snapshots/tasks.md) 已审查并归档，记录表改为标准库 Arc 共享快照。`CARGO_BUILD_JOBS=2 cargo test --locked --all-features` 通过 68 项；`CARGO_BUILD_JOBS=2 cargo check --locked --examples` 与默认 `cargo build --locked --example server` 均通过。另通过 `cargo fmt --check`、Rust 范围 `git diff --check`、归档前本地 OpenSpec strict（4/4）和 18 个 Markdown 文件的相对文件链接检查。
+
+新增证据包括 128 条长历史的引用共享、旧快照及冻结 payload 隔离、validator 借用未变正文、确定性文件写入失败不发布、授权等待期间失权拒绝交付与取消后旧视图不采用结果；既有工具未配对测试还验证损坏候选不污染旧快照。没有改写上一轮 64 项回归的历史记录，亦未新增真实 provider、IAM、Docker 或容量验收。当时阻塞 I/O 隔离和核心记录类型化仍为未完成提案；后续存储隔离实施记录见下。
+
+归档后本地 OpenSpec strict 通过 3 项（current spec 与两项未完成 change）；归档记录和入口的相对文件链接检查通过。
+
+## 阻塞存储验证记录（2026-10-26）
+
+[isolate-blocking-storage](../openspec/changes/archive/2026-10-26-isolate-blocking-storage/tasks.md) 已完成实现、审查并归档。`core::storage_tests` 的单线程 Tokio fixture 覆盖取消 await 后事务完成一次、同 session 次序、关闭等待在途提交及关闭先行后的旧提交拒绝；Unix FIFO 对真实 replay 读取施加等待，同步基线约 105ms，隔离后仍挂起时其他 session 公开 open、10ms timer 和并发同 key load 约 12ms 完成。`journal::partial_write_tests` 验证实际 write_all 部分写入失败、fault 不发布、修尾后续写。workflow 工具回归增加真实大附件写入、读取、hash 和 journal receipt 配对。
+
+这是受控调度与恢复证据，不是生产磁盘性能、掉电或远端动作取消承诺。最终构建命令和测试计数在本 change tasks 记录，历史 68 项共享快照验收不改写。
+
+## 模型 attempt 类型验证记录（2026-10-26）
+
+[type-core-records](../openspec/changes/archive/2026-10-26-type-core-records/tasks.md) 已完成模型 attempt 闭环、审查并归档。新增 4 项单元测试和 1 项生产集成测试：旧 wire 形状三批 JSONL 重放、serde 未知字段/usage 往返、必需字段及终态/错误组合损坏拒绝、提交拒绝不发布、累计计量覆盖及缺失 output 保持未知。optional flattened enum 吞错和错误字段落入扩展后覆盖 typed 状态均有反例覆盖。
+
+这不是全部核心记录类型化，也不新增真实 provider/IAM 证据。最终全 feature 78 项测试、examples 检查与默认 server 构建通过，证据见本 change tasks；历史共享快照及存储隔离验收不改写。
+
+最终三语言 HTTP/SSE/SIGKILL 共同检查通过，13 组稳定可观察结果一致；范围与证据见[根实施矩阵](../../docs/implementation-matrix.md#语言原生架构调整2026-10-26)。两个 change 均使用 `--skip-specs` 归档，已合并的 current spec 不重复应用。
+
+## 构建产物
+
+2026-10-26 初始 `0.1.0` 包边界验收：`cargo test --locked` **80 项**、`cargo test --locked --all-features` **84 项**通过，计数包含私有模块的 3 个编译失败文档测试。默认 examples 检查、格式检查与 diff 检查通过。实际 `.crate` 解包后的独立消费者使用默认配置通过 **2 项**、MCP 配置通过 **3 项**，覆盖公开 trait、generation、workflow/native tool、关闭重开及恢复、原 ID 幂等重试和 MCP 根入口。测试只使用本地 fixture，没有发布到 registry。
+
+Rust 验证结束及时清理本次产生的项目 `target/` 编译残留，保留 `Cargo.lock` 和全局 Cargo 缓存。若 target 在任务开始前已有文件或其他进程正在构建，先确认产物归属，不能删除他人验证结果。只做文档检查时不构建，也不顺手清理既有 target。

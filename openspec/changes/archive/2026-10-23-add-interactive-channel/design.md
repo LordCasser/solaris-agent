@@ -18,7 +18,7 @@
 
 公共消息保存稳定 ID、turnId 和 `{commitSeq, index}` 位置。正文由主对话记录投影，固定材料和内部状态指令不作为公开消息；工具公开回执只说明响应已保存，不直接公开参数或证据。所有已保存证据仍保守地参与整个 session 的当前读取检查。历史分页的 cursor 固定 session、提交边界和位置，不提供读取授权。
 
-重连不补发旧 delta。snapshot 带当前 partial 或 null，模型请求重试清空上一 attempt 的临时正文；正文被采用时先交付持久 message，再交付 partial 为 null 的状态。模型与工具循环继续使用原检查点，不从公开消息或客户端回传文本重建请求。具体 SDK 和 HTTP 字段见[开发文档](../../../../docs/development.md#交互式对话)。
+重连不补发旧 delta。snapshot 带当前 partial 或 null，模型请求重试清空上一 attempt 的临时正文；正文被采用时先交付持久 message，再交付 partial 为 null 的状态。模型与工具循环继续使用原检查点，不从公开消息或客户端回传文本重建请求。具体 SDK 和 HTTP 字段见[开发文档](../../../../typescript/docs/development.md#交互式对话)。
 
 ## Failure and Recovery
 

@@ -30,7 +30,11 @@ def request(base_url):
 
 
 async def collect(req):
-    return [event async for event in ChatCompletions().stream(req)]
+    protocol = ChatCompletions()
+    try:
+        return [event async for event in protocol.stream(req)]
+    finally:
+        await protocol.close()
 
 
 def test_parses_sse_usage_and_interleaved_tool_deltas():

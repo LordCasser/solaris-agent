@@ -112,9 +112,24 @@ def _complete_tool_calls(calls: dict[int, dict[str, str]]) -> list[dict[str, str
 
 
 class ChatCompletions:
+    def __init__(self):
+        self._session = None
+        self._closing = None
+
+    async def close(self):
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._close())
+        await asyncio.shield(self._closing)
+
+    async def _close(self):
+        if self._session is not None:
+            await self._session.close()
+
     async def stream(self, request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
         import aiohttp
 
+        if self._closing is not None:
+            raise ModelError("protocol-closed")
         endpoint, payload, secret = request["endpoint"], request["payload"], request["secret"]
         url = urljoin(endpoint["baseUrl"].rstrip("/") + "/", "chat/completions")
         headers = {"content-type": "application/json", "accept": "text/event-stream"}
@@ -131,114 +146,116 @@ class ChatCompletions:
             raise ModelError("invalid-request") from None
 
         try:
-            timeout = aiohttp.ClientTimeout(total=None)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, data=encoded_body.encode("utf-8"), headers=headers, allow_redirects=False) as response:
-                    if response.status < 200 or response.status >= 300:
-                        code = None
-                        try:
-                            sample = await response.content.read(8193)
-                            if len(sample) <= 8192:
-                                code = json.loads(sample.decode("utf-8")).get("error", {}).get("code")
-                        except Exception:
-                            pass
-                        raise _response_error(response.status, code if isinstance(code, str) else None)
-                    if "text/event-stream" not in response.headers.get("content-type", ""):
-                        raise ModelError("invalid-stream")
-
-                    decoder = codecs.getincrementaldecoder("utf-8")("strict")
-                    buffer = ""
-                    total = 0
-                    text = ""
-                    finish = None
-                    done = False
-                    saw_tools = False
-                    saw_legacy_function_call = False
-                    calls: dict[int, dict[str, str]] = {}
-                    final_usage = None
-
-                    async for chunk in response.content.iter_chunked(8192):
-                        total += len(chunk)
-                        if total > 512 * 1024:
-                            raise ModelError("model-output-too-large")
-                        try:
-                            buffer += decoder.decode(chunk, final=False)
-                        except UnicodeDecodeError:
-                            raise ModelError("transport", True) from None
-                        while True:
-                            match = re.search(r"\r?\n\r?\n", buffer)
-                            if match is None:
-                                break
-                            frame, buffer = buffer[:match.start()], buffer[match.end():]
-                            lines = [line[5:].removeprefix(" ") for line in re.split(r"\r?\n", frame) if line.startswith("data:")]
-                            if not lines:
-                                continue
-                            encoded = "\n".join(lines)
-                            if done:
-                                raise _invalid_stream()
-                            if encoded == "[DONE]":
-                                done = True
-                                continue
-                            try:
-                                raw = json.loads(encoded)
-                            except (json.JSONDecodeError, ValueError):
-                                raise _invalid_stream() from None
-                            if not isinstance(raw, dict):
-                                raise _invalid_stream()
-                            if "error" in raw and raw["error"] is not None and raw["error"] is not False and raw["error"] != 0 and raw["error"] != "":
-                                raise ModelError("model-error")
-                            if raw.get("usage") is not None:
-                                if not isinstance(raw["usage"], dict):
-                                    raise ModelError("invalid-usage")
-                                final_usage = _usage(raw["usage"])
-                                yield {"type": "usage", "usage": final_usage,
-                                       "usageFinal": "input" in final_usage and "output" in final_usage}
-                            choices = raw.get("choices")
-                            if not isinstance(choices, list):
-                                raise _invalid_stream()
-                            for choice in choices:
-                                choice_index = choice.get("index") if isinstance(choice, dict) else None
-                                if not isinstance(choice, dict) or isinstance(choice_index, bool) or not isinstance(choice_index, (int, float)) or choice_index != 0 or finish is not None:
-                                    raise _invalid_stream()
-                                delta = choice.get("delta")
-                                if delta is not None and not isinstance(delta, dict):
-                                    raise _invalid_stream()
-                                delta = delta or {}
-                                if "tool_calls" in delta:
-                                    saw_tools = True
-                                    _append_tool_deltas(delta["tool_calls"], calls)
-                                if "function_call" in delta:
-                                    if not isinstance(delta["function_call"], dict):
-                                        raise _invalid_stream()
-                                    saw_tools = saw_legacy_function_call = True
-                                content = delta.get("content")
-                                if content is not None:
-                                    if not isinstance(content, str):
-                                        raise _invalid_stream()
-                                    text += content
-                                    if content:
-                                        yield {"type": "delta", "text": content}
-                                reason = choice.get("finish_reason")
-                                if reason is not None:
-                                    if reason not in ("stop", "tool_calls", "function_call", "length"):
-                                        raise ModelError("unsupported-finish-reason")
-                                    finish = "length" if reason == "length" else "stop" if reason == "stop" else "tools"
+            if self._session is None:
+                self._session = aiohttp.ClientSession(
+                    connector=aiohttp.TCPConnector(limit=0),
+                    timeout=aiohttp.ClientTimeout(total=None), cookie_jar=aiohttp.DummyCookieJar())
+            async with self._session.post(url, data=encoded_body.encode("utf-8"), headers=headers, allow_redirects=False) as response:
+                if response.status < 200 or response.status >= 300:
+                    code = None
                     try:
-                        buffer += decoder.decode(b"", final=True)
+                        sample = await response.content.read(8193)
+                        if len(sample) <= 8192:
+                            code = json.loads(sample.decode("utf-8")).get("error", {}).get("code")
+                    except Exception:
+                        pass
+                    raise _response_error(response.status, code if isinstance(code, str) else None)
+                if "text/event-stream" not in response.headers.get("content-type", ""):
+                    raise ModelError("invalid-stream")
+
+                decoder = codecs.getincrementaldecoder("utf-8")("strict")
+                buffer = ""
+                total = 0
+                text = ""
+                finish = None
+                done = False
+                saw_tools = False
+                saw_legacy_function_call = False
+                calls: dict[int, dict[str, str]] = {}
+                final_usage = None
+
+                async for chunk in response.content.iter_chunked(8192):
+                    total += len(chunk)
+                    if total > 512 * 1024:
+                        raise ModelError("model-output-too-large")
+                    try:
+                        buffer += decoder.decode(chunk, final=False)
                     except UnicodeDecodeError:
                         raise ModelError("transport", True) from None
-                    # The upstream parser only dispatches complete frames; any tail is incomplete.
-                    if not done or not finish or buffer.strip():
-                        raise ModelError("incomplete-stream", True)
-                    completed = [] if finish == "length" or saw_legacy_function_call else _complete_tool_calls(calls)
-                    result = {"type": "result", "text": text,
-                              "stop": "length" if finish == "length" else "tools" if saw_tools else finish}
-                    if completed:
-                        result["toolCalls"] = completed
-                    if final_usage is not None:
-                        result["usage"] = final_usage
-                        result["usageFinal"] = "input" in final_usage and "output" in final_usage
-                    yield result
+                    while True:
+                        match = re.search(r"\r?\n\r?\n", buffer)
+                        if match is None:
+                            break
+                        frame, buffer = buffer[:match.start()], buffer[match.end():]
+                        lines = [line[5:].removeprefix(" ") for line in re.split(r"\r?\n", frame) if line.startswith("data:")]
+                        if not lines:
+                            continue
+                        encoded = "\n".join(lines)
+                        if done:
+                            raise _invalid_stream()
+                        if encoded == "[DONE]":
+                            done = True
+                            continue
+                        try:
+                            raw = json.loads(encoded)
+                        except (json.JSONDecodeError, ValueError):
+                            raise _invalid_stream() from None
+                        if not isinstance(raw, dict):
+                            raise _invalid_stream()
+                        if "error" in raw and raw["error"] is not None and raw["error"] is not False and raw["error"] != 0 and raw["error"] != "":
+                            raise ModelError("model-error")
+                        if raw.get("usage") is not None:
+                            if not isinstance(raw["usage"], dict):
+                                raise ModelError("invalid-usage")
+                            final_usage = _usage(raw["usage"])
+                            yield {"type": "usage", "usage": final_usage,
+                                   "usageFinal": "input" in final_usage and "output" in final_usage}
+                        choices = raw.get("choices")
+                        if not isinstance(choices, list):
+                            raise _invalid_stream()
+                        for choice in choices:
+                            choice_index = choice.get("index") if isinstance(choice, dict) else None
+                            if not isinstance(choice, dict) or isinstance(choice_index, bool) or not isinstance(choice_index, (int, float)) or choice_index != 0 or finish is not None:
+                                raise _invalid_stream()
+                            delta = choice.get("delta")
+                            if delta is not None and not isinstance(delta, dict):
+                                raise _invalid_stream()
+                            delta = delta or {}
+                            if "tool_calls" in delta:
+                                saw_tools = True
+                                _append_tool_deltas(delta["tool_calls"], calls)
+                            if "function_call" in delta:
+                                if not isinstance(delta["function_call"], dict):
+                                    raise _invalid_stream()
+                                saw_tools = saw_legacy_function_call = True
+                            content = delta.get("content")
+                            if content is not None:
+                                if not isinstance(content, str):
+                                    raise _invalid_stream()
+                                text += content
+                                if content:
+                                    yield {"type": "delta", "text": content}
+                            reason = choice.get("finish_reason")
+                            if reason is not None:
+                                if reason not in ("stop", "tool_calls", "function_call", "length"):
+                                    raise ModelError("unsupported-finish-reason")
+                                finish = "length" if reason == "length" else "stop" if reason == "stop" else "tools"
+                try:
+                    buffer += decoder.decode(b"", final=True)
+                except UnicodeDecodeError:
+                    raise ModelError("transport", True) from None
+                # The upstream parser only dispatches complete frames; any tail is incomplete.
+                if not done or not finish or buffer.strip():
+                    raise ModelError("incomplete-stream", True)
+                completed = [] if finish == "length" or saw_legacy_function_call else _complete_tool_calls(calls)
+                result = {"type": "result", "text": text,
+                          "stop": "length" if finish == "length" else "tools" if saw_tools else finish}
+                if completed:
+                    result["toolCalls"] = completed
+                if final_usage is not None:
+                    result["usage"] = final_usage
+                    result["usageFinal"] = "input" in final_usage and "output" in final_usage
+                yield result
         except asyncio.CancelledError:
             raise
         except ModelError:

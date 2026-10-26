@@ -1,7 +1,7 @@
+pub use crate::journal::Records;
 use crate::{Error, Result};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-pub type Records = BTreeMap<String, Value>;
+use std::collections::BTreeSet;
 pub type Changes = Vec<(String, Value)>;
 
 pub fn read_history(records: &Records, history: &Value) -> Result<Vec<Value>> {
@@ -253,7 +253,7 @@ pub fn summary_payload(records: &Records, payload: &Value, span: &Value) -> Resu
         .map(|(_, value)| value)
         .ok_or_else(corrupt)?;
     let conversation_key = conversation["key"].as_str().ok_or_else(corrupt)?;
-    for (k, v) in records {
+    for (k, v) in records.iter() {
         if k.starts_with("input:") && refs.contains(v["turnId"].as_str().unwrap_or("")) {
             for key in ["requestId", "submissionId"] {
                 if let Some(id) = v[key].as_str() {

@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execute = promisify(execFile);
+const packageRoot = fileURLToPath(new URL('../../', import.meta.resolve('solaris-agent')));
+
+test('packed SDK runs and type-checks without MCP, then enables the explicitly installed subpath', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'solaris-package-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const archives = join(directory, 'archives'), consumer = join(directory, 'consumer');
+  await mkdir(archives);
+  await mkdir(consumer);
+  const metadata = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'));
+  const packed = await execute('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', archives], { cwd: packageRoot });
+  const [{ filename }] = JSON.parse(packed.stdout) as { filename: string }[];
+  await writeFile(join(consumer, 'package.json'), JSON.stringify({ name: 'sdk-consumer', private: true, type: 'module' }));
+  // Compiler tooling is installed in the consumer too: no repository type roots can hide a leak.
+  await execute('npm', ['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', join(archives, filename),
+    `typescript@${metadata.devDependencies.typescript}`, `@types/node@${metadata.devDependencies['@types/node']}`], { cwd: consumer });
+  await assert.rejects(access(join(consumer, 'node_modules/@modelcontextprotocol/client')), { code: 'ENOENT' });
+
+  await writeFile(join(consumer, 'core.mjs'), `
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import * as sdk from 'solaris-agent';
+assert.equal('defineMcpTool' in sdk, false);
+assert.equal(typeof sdk.chatCompletions.stream, 'function');
+assert.deepEqual(Object.keys(sdk).sort(), ['ModelError','ServiceError','chatCompletions','createAgentServer','createHttpServer','defineGenerationChannel','defineInteractiveChannel','defineLoopChannel','defineTool','defineWorkflowChannel','hashArtifacts'].sort());
+const channel = sdk.defineGenerationChannel({ name: 'text', version: '1', generate: {
+  model: { endpoint: 'local', modelId: 'test' }, instructions: 'Reply from the fixture.', sampling: { maxOutputTokens: 64 }
+}, readOutput: text => ({ text }) });
+let modelCalls = 0;
+const options = {
+  dataDir: 'data', implementationHash: 'a'.repeat(64), channels: [channel],
+  endpoints: [{ id: 'local', type: 'chat-completions', baseUrl: 'https://model.invalid/v1',
+    auth: { scheme: 'bearer', credentialRef: 'fixture' }, models: [{ id: 'test', contextTokens: 8192, maxOutputTokens: 64 }] }],
+  authorize: () => true, resolveCredential: () => 'fixture-secret',
+  protocol: { async *stream() { modelCalls++; yield { type: 'result', text: 'fixture', stop: 'stop' }; } }
+};
+const original = { implementationHash: options.implementationHash, authorize: options.authorize,
+  resolveCredential: options.resolveCredential, protocol: options.protocol, endpoints: options.endpoints };
+const core = await sdk.createAgentServer(options);
+assert.equal(Object.isFrozen(core), true);
+assert.deepEqual(Object.keys(core).sort(), ['createSession','openSession','listSessions','recover','close'].sort());
+options.implementationHash = 'b'.repeat(64);
+options.authorize = () => false;
+options.resolveCredential = () => { throw new Error('replacement credential callback used'); };
+options.protocol = { async *stream() { throw new Error('replacement protocol used'); } };
+options.endpoints = [];
+try {
+  const http = sdk.createHttpServer(core, () => ({ namespace: 'test', id: 'owner', scope: 'test' }));
+  assert.equal(typeof http.listen, 'function');
+  const session = await core.createSession({ channel: 'text', sessionId: randomUUID(), principal: { namespace: 'test', id: 'owner', scope: 'test' } });
+  assert.deepEqual(await (await session.submit({ requestId: 'request', content: 'hello' })).wait(), { status: 'completed', output: { text: 'fixture' } });
+} finally { await core.close(); }
+assert.equal(modelCalls, 1);
+Object.assign(options, original);
+const reopened = await sdk.createAgentServer(options);
+try {
+  await reopened.recover();
+  const session = await reopened.openSession({ channel: 'text', sessionId: (await reopened.listSessions({ channel: 'text', principal: { namespace: 'test', id: 'owner', scope: 'test' } })).items[0].sessionId, principal: { namespace: 'test', id: 'owner', scope: 'test' } });
+  assert.deepEqual(await (await session.submit({ requestId: 'request', content: 'different retry body' })).wait(), { status: 'completed', output: { text: 'fixture' } });
+  assert.equal(modelCalls, 1);
+} finally { await reopened.close(); }
+await assert.rejects(import('solaris-agent/mcp'), error => error.code === 'ERR_MODULE_NOT_FOUND' && error.message.includes('@modelcontextprotocol/client'));
+`);
+  await execute(process.execPath, ['core.mjs'], { cwd: consumer });
+  await writeFile(join(consumer, 'tsconfig.json'), JSON.stringify({
+    compilerOptions: { target: 'ES2024', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true, noEmit: true,
+      skipLibCheck: false, types: ['node'] }, include: ['*.ts'],
+  }));
+  await writeFile(join(consumer, 'core.ts'), `
+import { createAgentServer, createHttpServer, defineGenerationChannel, chatCompletions } from 'solaris-agent';
+import type { AgentServer, ServerOptions, Session, Submission, EndpointProtocol, ToolConfig, Json } from 'solaris-agent';
+// @ts-expect-error AgentRuntime is restricted to source-level white-box tests
+import type { AgentRuntime } from 'solaris-agent';
+export const channel = defineGenerationChannel<string, { text: string }>({ name: 'text', version: '1',
+  generate: { model: { endpoint: 'local', modelId: 'test' }, instructions: 'fixture', sampling: { maxOutputTokens: 64 } },
+  readOutput: text => ({ text }) });
+export const protocol: EndpointProtocol = chatCompletions;
+export type ConsumerTypes = { options: ServerOptions; session: Session; receipt: Submission; tool: ToolConfig<Json, Json>; data: Json };
+export type ServerContract = AgentServer;
+export { createAgentServer, createHttpServer };
+async function inaccessible(server: AgentServer) {
+  // @ts-expect-error runtime maps are not part of AgentServer
+  server.sessions;
+  // @ts-expect-error construction options are not part of AgentServer
+  server.options;
+  // @ts-expect-error permit pools are not part of AgentServer
+  server.permits;
+  // @ts-expect-error AgentServer is an interface, not a constructible runtime class
+  new AgentServer();
+}
+`);
+  const compiler = join(consumer, 'node_modules/typescript/bin/tsc');
+  await execute(process.execPath, [compiler, '--project', 'tsconfig.json'], { cwd: consumer });
+  t.diagnostic('tarball --omit=dev: MCP absent; core execution, HTTP/protocol imports and strict consumer types passed');
+
+  await writeFile(join(consumer, 'workflow.mjs'), `
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { createAgentServer, defineWorkflowChannel } from 'solaris-agent';
+const owner = { namespace: 'test', id: 'owner', scope: 'team' };
+let modelCalls = 0, toolCalls = 0, mutatedToolCalls = 0;
+const authorizedToolSources = [];
+const parameters = { type: 'object', properties: { needle: { type: 'string' } }, required: ['needle'], additionalProperties: false };
+const sources = ['records'];
+const role = { model: { endpoint: 'local', modelId: 'test' }, instructions: 'Use the tool result.', sampling: { maxOutputTokens: 64 } };
+const channel = defineWorkflowChannel({
+  name: 'workflow', version: '1', tools: ['lookup'], readOutput: text => ({ report: text }),
+  execute: {
+    roles: { investigator: { ...role, tools: ['lookup'] }, reporter: role },
+    initial: () => ({ phase: 'investigate' }),
+    async advance(checkpoint, ctx) {
+      if (checkpoint.phase === 'investigate') {
+        const result = await ctx.investigate('evidence', 'investigator', ctx.input);
+        if (result.status === 'working') return;
+        await ctx.save({ phase: 'report', evidence: result.text });
+      } else {
+        const result = await ctx.request('report', 'reporter', checkpoint.evidence);
+        if (result.status === 'working') return;
+        await ctx.finish(result.text);
+      }
+    },
+  },
+});
+const tool = { name: 'lookup', description: 'Look up evidence.', parameters, replay: 'never', sources,
+  parseArguments: value => value, execute: () => { toolCalls++; return { data: { found: true } }; } };
+const originalExecute = tool.execute;
+const options = { dataDir: 'workflow-data', implementationHash: 'c'.repeat(64), channels: [channel], tools: [tool],
+  endpoints: [{ id: 'local', type: 'chat-completions', baseUrl: 'https://model.invalid/v1', auth: { scheme: 'bearer', credentialRef: 'fixture' }, models: [{ id: 'test', contextTokens: 8192, maxOutputTokens: 64 }] }],
+  authorize: access => { if (access.action === 'tool') authorizedToolSources.push([...access.sources]); return true; }, resolveCredential: () => 'fixture-secret',
+  protocol: { async *stream(request) { modelCalls++; if (request.payload.tools?.length && !request.payload.messages.some(message => message.role === 'tool')) {
+    assert.deepEqual(request.payload.tools[0].parameters, { type: 'object', properties: { needle: { type: 'string' } }, required: ['needle'], additionalProperties: false });
+    yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 'call', name: 'lookup', arguments: '{"needle":"original"}' }] };
+  } else { yield { type: 'result', text: request.payload.tools?.length ? 'evidence found' : 'workflow report', stop: 'stop' }; } } } };
+const id = randomUUID();
+const first = await createAgentServer(options);
+tool.execute = () => { mutatedToolCalls++; return { data: { found: false } }; };
+tool.parameters = { type: 'object', properties: { wrong: { type: 'number' } } };
+tool.sources = ['changed-records'];
+parameters.properties.needle.type = 'number';
+sources[0] = 'changed-records';
+try {
+  const session = await first.createSession({ channel: 'workflow', sessionId: id, principal: owner });
+  assert.deepEqual(await (await session.submit({ requestId: 'same', content: 'inspect' })).wait(), { status: 'completed', output: { report: 'workflow report' } });
+} finally { await first.close(); }
+assert.equal(modelCalls, 3);
+assert.equal(toolCalls, 1);
+assert.equal(mutatedToolCalls, 0);
+assert.ok(authorizedToolSources.length > 0);
+assert.ok(authorizedToolSources.every(value => JSON.stringify(value) === JSON.stringify(['records'])));
+tool.execute = originalExecute;
+tool.parameters = parameters;
+tool.sources = sources;
+parameters.properties.needle.type = 'string';
+sources[0] = 'records';
+const second = await createAgentServer(options);
+try {
+  await second.recover();
+  const session = await second.openSession({ channel: 'workflow', sessionId: id, principal: owner });
+  assert.deepEqual(await (await session.submit({ requestId: 'same', content: 'retry' })).wait(), { status: 'completed', output: { report: 'workflow report' } });
+  assert.equal(modelCalls, 3);
+  assert.equal(toolCalls, 1);
+} finally { await second.close(); }
+`);
+  await execute(process.execPath, ['workflow.mjs'], { cwd: consumer });
+  t.diagnostic('workflow consumer: native tool executes once and saved result survives close/reopen with same-ID retry');
+
+  await execute('npm', ['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund',
+    `@modelcontextprotocol/client@${metadata.peerDependencies['@modelcontextprotocol/client']}`], { cwd: consumer });
+  await writeFile(join(consumer, 'mcp.mjs'), `
+import assert from 'node:assert/strict';
+import { defineMcpTool } from 'solaris-agent/mcp';
+const tool = defineMcpTool({ name: 'lookup', description: 'fixture', parameters: { type: 'object' },
+  mcp: { url: 'http://127.0.0.1:1/mcp', tool: 'lookup' } });
+assert.equal(tool.name, 'lookup');
+assert.equal(typeof tool.bind, 'function');
+`);
+  await execute(process.execPath, ['mcp.mjs'], { cwd: consumer });
+  await writeFile(join(consumer, 'mcp.ts'), `
+import { defineMcpTool } from 'solaris-agent/mcp';
+import type { McpToolConfig } from 'solaris-agent/mcp';
+import type { ToolDefinition } from 'solaris-agent';
+export const config: McpToolConfig = { name: 'lookup', description: 'fixture', parameters: { type: 'object' },
+  mcp: { url: 'http://127.0.0.1:1/mcp', tool: 'lookup' } };
+export const tool: ToolDefinition = defineMcpTool(config);
+`);
+  await execute(process.execPath, [compiler, '--project', 'tsconfig.json'], { cwd: consumer });
+  t.diagnostic('explicit MCP install: public subpath runtime and consumer declarations passed');
+});

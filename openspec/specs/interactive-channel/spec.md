@@ -1,5 +1,7 @@
 # interactive-channel Specification
 
+共同 Schema：`interactive-channel@0.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+
 ## Purpose
 让分析人员在同一个受权限约束的 session 中连续提问和观察调查，通过可恢复的输入队列、流式正文和持久历史，在网页刷新、慢连接或服务重启后仍能正确识别每条输入及其回答。
 

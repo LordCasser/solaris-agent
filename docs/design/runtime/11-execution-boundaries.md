@@ -30,22 +30,17 @@ loop 的“一轮”指一次定时接纳的业务输入及其有限 workflow，
 | loop 下一次触发 | 新时间点接纳新的 submission 与流程；不是上轮重试，也不续接上轮 turn |
 | 从日志重建状态 | 只读取已提交事实；后续是否执行另做恢复检查 |
 
-明确 interrupt 后纳入新输入产生新请求，不算旧请求重试；阻塞压缩产生的新有效请求同样须记录所替换区间及来源。不能修改一个已有 attempt 的正文，或恢复 JavaScript 调用栈。
+明确 interrupt 后纳入新输入产生新请求，不算旧请求重试；阻塞压缩产生的新有效请求同样须记录所替换区间及来源。不能修改一个已有 attempt 的正文，或恢复 进程调用栈。
 
 ## 11.2 Sampler
 
 sampler 是模型请求与 EndpointProtocol 之间的普通函数。主回答、摘要、ask 和权限分类共用它，不建立 actor、服务或第二套调度器。
 
-```ts
-// 请求记录已保存本次 attempt；示例是内部调用边界。
-for await (const event of sample(preparedRequest, { signal, principal, deadlineAt })) {
-  // 调用方保存结果与 usage，决定是否继续或采用。
-}
-```
+调用方先保存本次 attempt，再把冻结请求、可信主体与原期限交给采样边界。事件按序返回，调用方负责持久化结果与用量，并判断结果是否仍可采用。
 
 preparedRequest 保存非敏感内容及配置引用，不接受模型提供的任意 endpoint 或 secret。sample 检查授权、期限和 BYOK，申请现有全局模型许可，取得许可后发送前再检查，然后只调用一次 EndpointProtocol.stream。许可不包围整个 turn，不持有 session 写锁。
 
-流沿同一 AsyncIterable 交付。协议 result/error 先暂存，迭代器正常结束且本地调用收尾后才交出唯一终态；重复终态、终态后事件、断流或超时转规范化错误，保留已知 usage。正常和异常路径均释放许可；消费者提前退出同样取消并有限收尾，不能遗留后台读取。
+流沿同一异步事件序列 交付。协议 result/error 先暂存，迭代器正常结束且本地调用收尾后才交出唯一终态；重复终态、终态后事件、断流或超时转规范化错误，保留已知 usage。正常和异常路径均释放许可；消费者提前退出同样取消并有限收尾，不能遗留后台读取。
 
 协议实现负责 wire 编码、认证头、流解析和 usage 归一。sampler 不组装业务上下文、不执行工具、不决定压缩、不重试、不提交业务回答。请求记录保存 purpose=answer/summary/ask/permission；官方 SDK 隐藏重试关闭。登记 attempt 后即使发送前失败也保留该次记录，缺失 usage 不是已知零。
 
@@ -82,11 +77,7 @@ sideband 是 core 中供模型请求、压缩和工具调用使用的普通函�
 | conversation | 指定 conversation 在固定提交边界的完整有效模型上下文，末尾追加本次辅助问题 | 对话间 ask |
 | explicit | 仅使用基础来源规则、该用途指令及显式材料，不加载业务角色的工具指导或最终报告格式 | 压缩摘要；权限分类的策略、动作和来源证据 |
 
-```ts
-// 内部准备接口草案；返回非敏感请求，由调用方的具体记录先保存，再调用 sampler。
-prepareSideband({ context: "conversation", conversationId, sourceCommit, prompt });
-prepareSideband({ context: "explicit", instructions, material, sourceRefs });
-```
+辅助请求有两种准备来源：从某个 conversation 的固定提交位置取得上下文，或从调用方明确提供的指令、材料和来源引用组装。两者都先保存非敏感请求，再进入同一模型调用边界。
 
 conversation 模式在上下文意义上等同于从指定对话分出一次计算：沿用固定指令、已生效知识、摘要及完整有效历史，包括边界内已登记的动态材料引用，保持原顺序。它不是公开消息摘录，也不把 JSONL 全文或已被摘要替换的原文重新放入。来源在最近闭合的模型/工具边界固定；在途 delta、未闭合工具批次和待消费 send 不在该边界内。使用正常上下文投影及必要协议元数据，不重新选择经验或执行准备 hook；辅助问题仅属于本次 sideband。
 

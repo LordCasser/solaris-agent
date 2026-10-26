@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import { test } from 'node:test';
-import { defineMcpTool } from '../src/mcp.js';
+import { defineMcpTool } from 'solaris-agent/mcp';
 import { toolSpec, type ToolContext } from '../src/tools.js';
 import type { Json, ModelTool } from '../src/types.js';
 import { ServiceError } from '../src/util.js';

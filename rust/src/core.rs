@@ -1,5 +1,6 @@
 use crate::{
     Error, Result,
+    attempt::{Attempt, AttemptOutcome},
     config::{Channel, Kind, Tool, ToolContext, identifier, session_id, validate_endpoint},
     history::{self, Changes, Records},
     journal::Journal,
@@ -67,6 +68,81 @@ fn record(records: &Records, key: &str) -> Result<Value> {
         .get(key)
         .cloned()
         .ok_or_else(|| Error::new("corrupt-session", 503))
+}
+
+#[cfg(test)]
+mod attempt_record_tests {
+    use super::*;
+
+    const SAVED: &str = include_str!("../tests/fixtures/model-attempt-v1.jsonl");
+
+    #[test]
+    fn replays_the_existing_flat_attempt_wire_format() {
+        let path = std::env::temp_dir().join(format!("solaris-attempt-{}.jsonl", uid()));
+        std::fs::write(&path, SAVED).unwrap();
+        let journal = Journal::open_validated(&path, validate_records).unwrap();
+        assert_eq!(journal.seq, 3);
+        let value = &journal.records["attempt:frozen:1"];
+        let attempt = Attempt::read(value).unwrap();
+        assert!(matches!(
+            attempt.outcome,
+            Some(AttemptOutcome::Error {
+                retryable: true,
+                retry_at: 81,
+                ..
+            })
+        ));
+        assert_eq!(attempt.into_value(), *value);
+        assert_eq!(value["usage"], json!({"input":7,"futureMeter":3}));
+        assert!(value["usage"].get("output").is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn invalid_attempt_updates_are_rejected_on_commit_and_replay() {
+        let path = std::env::temp_dir().join(format!("solaris-attempt-{}.jsonl", uid()));
+        std::fs::write(&path, SAVED).unwrap();
+        let mut journal = Journal::open_validated(&path, validate_records).unwrap();
+        journal.repair_tail().unwrap();
+        let before = journal.records.clone();
+        let original = before["attempt:frozen:1"].clone();
+        let mut malformed = original.clone();
+        malformed.as_object_mut().unwrap().remove("recordedAt");
+        for value in [
+            malformed,
+            set(&original, "number", json!(2)),
+            set(&original, "outcome", json!("unknown")),
+        ] {
+            assert_eq!(
+                journal
+                    .commit(vec![("attempt:frozen:1".into(), value.clone())])
+                    .unwrap_err()
+                    .code,
+                "corrupt-session"
+            );
+            assert_eq!(journal.seq, 3);
+            assert_eq!(journal.records["attempt:frozen:1"], original);
+            let corrupt_path = path.with_extension("corrupt.jsonl");
+            std::fs::write(
+                &corrupt_path,
+                format!(
+                    "{SAVED}{}\n",
+                    json!({"version":1,"seq":4,"changes":[{"id":"attempt:frozen:1","value":value}]})
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                Journal::open_validated(&corrupt_path, validate_records)
+                    .err()
+                    .unwrap()
+                    .code,
+                "corrupt-session"
+            );
+            std::fs::remove_file(corrupt_path).unwrap();
+        }
+        journal.close().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,7 +249,7 @@ struct Inner {
     channels: HashMap<String, Channel>,
     endpoints: HashMap<String, Value>,
     tools: HashMap<String, Tool>,
-    sessions: Mutex<HashMap<(String, String), Arc<Stored>>>,
+    sessions: tokio::sync::Mutex<HashMap<(String, String), Arc<Stored>>>,
     closed: std::sync::atomic::AtomicBool,
     closing: tokio::sync::Mutex<Option<Result<()>>>,
     requests: Permits,
@@ -198,8 +274,13 @@ impl AgentServer {
         {
             return Err(err("invalid-limit"));
         }
-        std::fs::create_dir_all(&options.data_dir)?;
-        options.data_dir = std::fs::canonicalize(&options.data_dir)?;
+        let data_dir = options.data_dir.clone();
+        options.data_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+            std::fs::create_dir_all(&data_dir)?;
+            Ok(std::fs::canonicalize(data_dir)?)
+        })
+        .await
+        .expect("storage task panicked")?;
         let mut endpoints = HashMap::new();
         for endpoint in &options.endpoints {
             let checked = validate_endpoint(endpoint)?;
@@ -238,7 +319,7 @@ impl AgentServer {
             channels,
             endpoints,
             tools,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: tokio::sync::Mutex::new(HashMap::new()),
             closed: std::sync::atomic::AtomicBool::new(false),
             closing: tokio::sync::Mutex::new(None),
             requests,
@@ -341,16 +422,15 @@ impl AgentServer {
             Authorization::Unknown => Err(Error::new("authorization-unavailable", 503)),
         }
     }
-    fn load(&self, channel: &str, id: &str) -> Result<Arc<Stored>> {
+    async fn load(&self, channel: &str, id: &str) -> Result<Arc<Stored>> {
         if self.closed() {
             return Err(Error::new("server-closed", 503));
         }
         identifier(channel, false)?;
         session_id(id)?;
-        let mut sessions = self.0.sessions.lock().unwrap();
         let key = (channel.to_owned(), id.to_owned());
-        if let Some(stored) = sessions.get(&key) {
-            return Ok(stored.clone());
+        if let Some(stored) = self.0.sessions.lock().await.get(&key).cloned() {
+            return Ok(stored);
         }
         let folder = self
             .0
@@ -359,7 +439,14 @@ impl AgentServer {
             .join(channel)
             .join("sessions")
             .join(id);
-        let journal = Journal::open_validated(folder.join("main.jsonl"), validate_records)?;
+        let path = folder.join("main.jsonl");
+        let journal =
+            tokio::task::spawn_blocking(move || Journal::open_validated(path, validate_records))
+                .await
+                .expect("storage task panicked")?;
+        if self.closed() {
+            return Err(Error::new("server-closed", 503));
+        }
         if let Some(init) = journal.records.get("init") {
             if init["sessionId"] != id || init["channel"] != channel {
                 return Err(Error::new("corrupt-session", 503));
@@ -370,7 +457,7 @@ impl AgentServer {
         let stored = Arc::new(Stored {
             server: Arc::downgrade(&self.0),
             folder,
-            state: Mutex::new(Runtime {
+            state: State::new(Runtime {
                 journal,
                 ready: false,
                 blocked: "recovery-required".into(),
@@ -384,13 +471,16 @@ impl AgentServer {
             signal,
             resuming: tokio::sync::Mutex::new(()),
         });
-        sessions.insert(key, stored.clone());
-        Ok(stored)
+        let mut sessions = self.0.sessions.lock().await;
+        if self.closed() {
+            return Err(Error::new("server-closed", 503));
+        }
+        Ok(sessions.entry(key).or_insert(stored).clone())
     }
     pub async fn create_session(&self, channel: &str, id: &str, owner: Value) -> Result<Session> {
         principal(&owner)?;
-        let stored = self.load(channel, id)?;
-        if stored.init().is_some() {
+        let stored = self.load(channel, id).await?;
+        if stored.init().await.is_some() {
             stored.require(&owner, "read", None).await?;
             return Ok(Session {
                 stored,
@@ -430,12 +520,15 @@ impl AgentServer {
             return Err(Error::new("server-closed", 503));
         }
         let created = {
-            let mut state = stored.state.lock().unwrap();
+            let mut state = stored.state.lock().await;
+            if self.closed() {
+                return Err(Error::new("server-closed", 503));
+            }
             if state.journal.records.contains_key("init") {
                 false
             } else {
-                state.journal.repair_tail()?;
-                commit_locked(&mut state, changes, &stored.notices)?;
+                state.blocking(|state| state.journal.repair_tail()).await?;
+                commit_locked(&mut state, changes, &stored.notices).await?;
                 true
             }
         };
@@ -460,8 +553,8 @@ impl AgentServer {
         action: &str,
     ) -> Result<Session> {
         principal(&owner)?;
-        let stored = self.load(channel, id)?;
-        if stored.init().is_none() {
+        let stored = self.load(channel, id).await?;
+        if stored.init().await.is_none() {
             return Err(Error::new("session-not-found", 404));
         }
         stored.require(&owner, action, None).await?;
@@ -471,7 +564,7 @@ impl AgentServer {
             created: false,
         })
     }
-    pub fn ids(&self, channel: Option<&str>) -> Result<Vec<(String, String)>> {
+    fn ids(&self, channel: Option<&str>) -> Result<Vec<(String, String)>> {
         if self.closed() {
             return Err(Error::new("server-closed", 503));
         }
@@ -501,8 +594,12 @@ impl AgentServer {
         Ok(ids)
     }
     pub async fn recover(&self) -> Result<()> {
-        for (channel, id) in self.ids(None)? {
-            self.load(&channel, &id)?.resume().await?;
+        let server = self.clone();
+        let ids = tokio::task::spawn_blocking(move || server.ids(None))
+            .await
+            .expect("storage task panicked")?;
+        for (channel, id) in ids {
+            self.load(&channel, &id).await?.resume().await?;
         }
         Ok(())
     }
@@ -518,14 +615,19 @@ impl AgentServer {
             .0
             .sessions
             .lock()
-            .unwrap()
+            .await
             .values()
             .cloned()
             .collect::<Vec<_>>();
         let mut result = Ok(());
         for stored in sessions {
             stored.close().await;
-            let closed = stored.state.lock().unwrap().journal.close();
+            let closed = stored
+                .state
+                .lock()
+                .await
+                .blocking(|state| state.journal.close())
+                .await;
             if result.is_ok() {
                 result = closed;
             }
@@ -615,7 +717,10 @@ fn validate_records(records: &Records, previous: Option<&Records>) -> Result<()>
         return Err(Error::new("corrupt-session", 503));
     }
     let mut histories = BTreeMap::new();
-    for (k, v) in records {
+    for (k, v) in records.iter() {
+        if k.starts_with("attempt:") && Attempt::read(v)?.key() != *k {
+            return Err(Error::new("corrupt-session", 503));
+        }
         if k.starts_with("conversation:") {
             histories.insert(s(&v["id"]).to_owned(), n(&v["messageCount"]) as usize);
             history::read_history(records, &json!({"id":v["id"],"count":v["messageCount"]}))?;
@@ -676,7 +781,7 @@ fn state_notice(state: &Runtime, changed: &[String], messages: Vec<Value>) -> Va
         .collect::<Vec<_>>();
     json!({"type":"change","inputs":inputs,"messages":messages,"partial":state.partial})
 }
-fn commit_locked(
+fn publish_commit(
     state: &mut Runtime,
     mut changes: Changes,
     notices: &broadcast::Sender<Value>,
@@ -719,10 +824,59 @@ fn commit_locked(
     }
     result
 }
+// Disk operations own the session lock until publication, even if their caller is cancelled.
+// Async contenders wait on Tokio's mutex rather than blocking an executor thread.
+struct State(Arc<tokio::sync::Mutex<Runtime>>);
+struct StateGuard(Option<tokio::sync::OwnedMutexGuard<Runtime>>);
+impl State {
+    fn new(runtime: Runtime) -> Self {
+        Self(Arc::new(tokio::sync::Mutex::new(runtime)))
+    }
+    async fn lock(&self) -> StateGuard {
+        StateGuard(Some(self.0.clone().lock_owned().await))
+    }
+}
+impl std::ops::Deref for StateGuard {
+    type Target = Runtime;
+    fn deref(&self) -> &Runtime {
+        self.0.as_ref().unwrap()
+    }
+}
+impl std::ops::DerefMut for StateGuard {
+    fn deref_mut(&mut self) -> &mut Runtime {
+        self.0.as_mut().unwrap()
+    }
+}
+impl StateGuard {
+    async fn blocking<T: Send + 'static>(
+        &mut self,
+        operation: impl FnOnce(&mut Runtime) -> T + Send + 'static,
+    ) -> T {
+        let mut state = self.0.take().unwrap();
+        let (state, result) = tokio::task::spawn_blocking(move || {
+            let result = operation(&mut state);
+            (state, result)
+        })
+        .await
+        .expect("storage task panicked");
+        self.0 = Some(state);
+        result
+    }
+}
+async fn commit_locked(
+    state: &mut StateGuard,
+    changes: Changes,
+    notices: &broadcast::Sender<Value>,
+) -> Result<u64> {
+    let notices = notices.clone();
+    state
+        .blocking(move |state| publish_commit(state, changes, &notices))
+        .await
+}
 struct Stored {
     server: Weak<Inner>,
     folder: PathBuf,
-    state: Mutex<Runtime>,
+    state: State,
     notices: broadcast::Sender<Value>,
     signal: watch::Sender<bool>,
     resuming: tokio::sync::Mutex<()>,
@@ -734,60 +888,58 @@ impl Stored {
             .map(AgentServer)
             .ok_or_else(|| Error::new("server-closed", 503))
     }
-    fn records(&self) -> Records {
-        self.state.lock().unwrap().journal.records.clone()
+    async fn records(&self) -> Records {
+        self.state.lock().await.journal.records.clone()
     }
-    fn init(&self) -> Option<Value> {
+    async fn init(&self) -> Option<Value> {
+        self.state.lock().await.journal.records.get("init").cloned()
+    }
+    async fn config(&self) -> Value {
+        self.init().await.unwrap()["config"].clone()
+    }
+    async fn input(&self, id: &str) -> Option<Value> {
         self.state
             .lock()
-            .unwrap()
-            .journal
-            .records
-            .get("init")
-            .cloned()
-    }
-    fn config(&self) -> Value {
-        self.init().unwrap()["config"].clone()
-    }
-    fn input(&self, id: &str) -> Option<Value> {
-        self.state
-            .lock()
-            .unwrap()
+            .await
             .journal
             .records
             .get(&format!("input:{id}"))
             .cloned()
     }
-    fn inputs(&self) -> Vec<Value> {
+    async fn inputs(&self) -> Vec<Value> {
         let mut inputs = self
             .records()
-            .into_iter()
+            .await
+            .iter()
             .filter(|(k, _)| k.starts_with("input:"))
-            .map(|(_, v)| v)
+            .map(|(_, v)| v.clone())
             .collect::<Vec<_>>();
         inputs.sort_by_key(|v| n(&v["acceptedSeq"]));
         inputs
     }
-    fn active(&self) -> Option<Value> {
+    async fn active(&self) -> Option<Value> {
         self.inputs()
+            .await
             .into_iter()
             .find(|i| i["terminal"].is_null() && i["delivery"] != "queued")
     }
-    fn current(&self) -> Option<Value> {
-        if self.init()?["kind"] == "interactive" {
-            let records = self.records();
-            return self.input(s(&records.get("conversation:main")?["turn"]["requestId"]));
+    async fn current(&self) -> Option<Value> {
+        if self.init().await?["kind"] == "interactive" {
+            let records = self.records().await;
+            return self
+                .input(s(&records.get("conversation:main")?["turn"]["requestId"]))
+                .await;
         }
-        self.inputs().last().cloned()
+        self.inputs().await.last().cloned()
     }
-    fn epoch(&self) -> u64 {
-        self.state.lock().unwrap().epoch
+    async fn epoch(&self) -> u64 {
+        self.state.lock().await.epoch
     }
-    fn live(&self, epoch: u64, id: &str) -> bool {
+    async fn live(&self, epoch: u64, id: &str) -> bool {
         let Ok(server) = self.server() else {
             return false;
         };
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().await;
         state.ready
             && !server.closed()
             && !state.journal.faulted
@@ -798,10 +950,10 @@ impl Stored {
                 .get(&format!("input:{id}"))
                 .is_some_and(|i| i["stop"].is_null() && i["terminal"].is_null())
     }
-    fn active_commit(&self, epoch: u64, id: &str, changes: Changes) -> Result<bool> {
-        self.checked_commit(epoch, id, changes, |_| Ok(()))
+    async fn active_commit(&self, epoch: u64, id: &str, changes: Changes) -> Result<bool> {
+        self.checked_commit(epoch, id, changes, |_| Ok(())).await
     }
-    fn checked_commit(
+    async fn checked_commit(
         &self,
         epoch: u64,
         id: &str,
@@ -809,7 +961,7 @@ impl Stored {
         check: impl FnOnce(&Records) -> Result<()>,
     ) -> Result<bool> {
         let server = self.server()?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().await;
         let input = state.journal.records.get(&format!("input:{id}"));
         if !state.ready
             || server.closed()
@@ -821,21 +973,21 @@ impl Stored {
         }
         if n(&input.unwrap()["deadlineAt"]) <= now() {
             drop(state);
-            self.save_stop(id, "cancelled", "deadline")?;
+            self.save_stop(id, "cancelled", "deadline", epoch).await?;
             return Ok(false);
         }
         check(&state.journal.records)?;
-        commit_locked(&mut state, changes, &self.notices)?;
+        commit_locked(&mut state, changes, &self.notices).await?;
         Ok(true)
     }
-    fn access(
+    async fn access(
         &self,
         owner: &Value,
         action: &str,
         input: Option<&Value>,
         model: Option<&Value>,
     ) -> (Value, Vec<Value>) {
-        let init = self.init().unwrap();
+        let init = self.init().await.unwrap();
         let config = &init["config"];
         let mut sources = array(&config["knowledge"])
             .iter()
@@ -843,14 +995,15 @@ impl Stored {
             .collect::<Vec<_>>();
         let calls = self
             .records()
-            .into_iter()
+            .await
+            .iter()
             .filter(|(k, v)| {
                 k.starts_with("call:")
                     && !v["evidence"].is_null()
                     && (init["kind"] != "loop"
                         || input.is_some_and(|i| i["submissionId"] == v["submissionId"]))
             })
-            .map(|(_, v)| v)
+            .map(|(_, v)| v.clone())
             .collect::<Vec<_>>();
         for c in &calls {
             if let Some(spec) = array(&config["tools"])
@@ -880,7 +1033,7 @@ impl Stored {
         model: Option<&Value>,
     ) -> Result<Authorization> {
         let server = self.server()?;
-        let (access, calls) = self.access(owner, action, input, model);
+        let (access, calls) = self.access(owner, action, input, model).await;
         let result = server.allowed(access.clone()).await;
         if result != Authorization::Allowed {
             return Ok(result);
@@ -902,10 +1055,10 @@ impl Stored {
         if server.closed() {
             return Err(Error::new("server-closed", 503));
         }
-        if !owned(owner, &self.init().unwrap()["owner"]) {
+        if !owned(owner, &self.init().await.unwrap()["owner"]) {
             return Err(Error::new("forbidden", 403));
         }
-        if self.state.lock().unwrap().journal.faulted {
+        if self.state.lock().await.journal.faulted {
             return Err(Error::new("storage-failed", 503));
         }
         match self.allowed(owner, action, input, None).await? {
@@ -916,7 +1069,7 @@ impl Stored {
         if server.closed() {
             return Err(Error::new("server-closed", 503));
         }
-        if self.state.lock().unwrap().journal.faulted {
+        if self.state.lock().await.journal.faulted {
             return Err(Error::new("storage-failed", 503));
         }
         Ok(())
@@ -926,7 +1079,7 @@ impl Stored {
         let init = if let Some(init) = init {
             init
         } else {
-            own = self.init().unwrap();
+            own = self.init().await.unwrap();
             &own
         };
         let mut tools = vec![];
@@ -944,8 +1097,11 @@ impl Stored {
         }
         Ok(tools)
     }
-    fn block(&self, code: &str) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+    async fn block(&self, code: &str, epoch: u64) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if state.epoch != epoch || self.server()?.closed() {
+            return Ok(());
+        }
         state.ready = false;
         state.blocked = code.into();
         state.epoch += 1;
@@ -957,7 +1113,8 @@ impl Stored {
                     &mut state,
                     vec![("loop".into(), set(&loop_state, "blocked", json!(code)))],
                     &self.notices,
-                )?;
+                )
+                .await?;
             }
         }
         let notice = state_notice(&state, &[], vec![]);
@@ -967,37 +1124,38 @@ impl Stored {
         Ok(())
     }
     async fn execution_allowed(&self, epoch: u64, id: &str, model: Option<&Value>) -> Result<bool> {
-        if !self.live(epoch, id) {
+        if !self.live(epoch, id).await {
             return Ok(false);
         }
-        let item = self.input(id).unwrap();
+        let item = self.input(id).await.unwrap();
         if n(&item["deadlineAt"]) <= now() {
-            self.save_stop(id, "cancelled", "deadline")?;
+            self.save_stop(id, "cancelled", "deadline", epoch).await?;
             return Ok(false);
         }
         let result = self
             .allowed(
-                &self.init().unwrap()["owner"],
+                &self.init().await.unwrap()["owner"],
                 "execute",
                 Some(&item),
                 model,
             )
             .await?;
-        if !self.live(epoch, id) {
+        if !self.live(epoch, id).await {
             return Ok(false);
         }
         if n(&item["deadlineAt"]) <= now() {
-            self.save_stop(id, "cancelled", "deadline")?;
+            self.save_stop(id, "cancelled", "deadline", epoch).await?;
             return Ok(false);
         }
         match result {
             Authorization::Allowed => Ok(true),
             Authorization::Denied => {
-                self.save_stop(id, "failed", "authorization-revoked")?;
+                self.save_stop(id, "failed", "authorization-revoked", epoch)
+                    .await?;
                 Ok(false)
             }
             Authorization::Unknown => {
-                self.block("authorization-unavailable")?;
+                self.block("authorization-unavailable", epoch).await?;
                 Ok(false)
             }
         }
@@ -1008,9 +1166,12 @@ impl Stored {
         if server.closed() {
             return Err(Error::new("server-closed", 503));
         }
-        let generation = self.state.lock().unwrap().observer_generation;
+        let generation = self.state.lock().await.observer_generation;
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().await;
+            if state.observer_generation != generation || server.closed() {
+                return Ok(());
+            }
             if state.ready
                 && state.journal.records["init"]["kind"] == "loop"
                 && state.journal.records["loop"]["blocked"].is_null()
@@ -1020,30 +1181,35 @@ impl Stored {
             if state.ready && state.worker.as_ref().is_some_and(|w| !w.is_finished()) {
                 return Ok(());
             }
-            state.journal.repair_tail()?;
+            state.blocking(|state| state.journal.repair_tail()).await?;
         }
-        self.expire()?;
-        self.finish_stops()?;
-        if self.state.lock().unwrap().observer_generation != generation || server.closed() {
+        self.expire(generation).await?;
+        self.finish_stops(generation).await?;
+        if self.state.lock().await.observer_generation != generation || server.closed() {
             return Ok(());
         }
-        let epoch = self.epoch();
+        let epoch = self.epoch().await;
         if self
             .init()
+            .await
             .is_some_and(|i| ["generation", "workflow"].contains(&s(&i["kind"])))
-            && self.current().is_some_and(|i| !i["terminal"].is_null())
+            && self
+                .current()
+                .await
+                .is_some_and(|i| !i["terminal"].is_null())
         {
             return Ok(());
         }
         if self
             .records()
+            .await
             .get("loop")
             .is_some_and(|l| !l["stoppedAt"].is_null())
         {
             return Ok(());
         }
-        self.arm_timer();
-        let init = self.init().unwrap();
+        self.arm_timer().await;
+        let init = self.init().await.unwrap();
         let config = &init["config"];
         let definition = server.0.channels.get(s(&init["channel"]));
         let roles = if init["kind"] == "generation" {
@@ -1069,27 +1235,32 @@ impl Stored {
                         .is_none_or(|d| d.spec != *t)
             })
         {
-            self.block("implementation-unavailable")?;
+            self.block("implementation-unavailable", epoch).await?;
             return Ok(());
         }
         let allowed = self
-            .allowed(&init["owner"], "execute", self.active().as_ref(), None)
+            .allowed(
+                &init["owner"],
+                "execute",
+                self.active().await.as_ref(),
+                None,
+            )
             .await?;
-        if epoch != self.epoch() || server.closed() {
+        if epoch != self.epoch().await || server.closed() {
             return Ok(());
         }
-        self.expire()?;
-        self.finish_stops()?;
-        if self.state.lock().unwrap().observer_generation != generation || server.closed() {
+        self.expire(generation).await?;
+        self.finish_stops(generation).await?;
+        if self.state.lock().await.observer_generation != generation || server.closed() {
             return Ok(());
         }
-        let epoch = self.epoch();
+        let epoch = self.epoch().await;
         if allowed != Authorization::Allowed {
-            self.block("authorization-unavailable")?;
+            self.block("authorization-unavailable", epoch).await?;
             return Ok(());
         }
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().await;
             if state.epoch != epoch || server.closed() {
                 return Ok(());
             }
@@ -1105,21 +1276,21 @@ impl Stored {
                 if !loop_state["first"].is_null() && !active {
                     loop_state["nextAt"] = json!(loop_time(&loop_state, config, true)?);
                 }
-                commit_locked(&mut state, vec![("loop".into(), loop_state)], &self.notices)?;
+                commit_locked(&mut state, vec![("loop".into(), loop_state)], &self.notices).await?;
             }
             state.ready = true;
             state.blocked.clear();
         }
         let _ = self.signal.send_replace(false);
-        let notice = state_notice(&self.state.lock().unwrap(), &[], vec![]);
+        let notice = state_notice(&*self.state.lock().await, &[], vec![]);
         let _ = self.notices.send(notice);
-        self.schedule();
-        self.arm_timer();
+        self.schedule().await;
+        self.arm_timer().await;
         Ok(())
     }
     async fn close(&self) {
         let (worker, timer) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().await;
             state.ready = false;
             state.blocked = "session-closed".into();
             state.epoch += 1;
@@ -1134,68 +1305,78 @@ impl Stored {
             let _ = task.await;
         }
     }
-    fn schedule(self: &Arc<Self>) {
-        let mut state = self.state.lock().unwrap();
-        if !state.ready
-            || self.server().is_err()
-            || state.worker.as_ref().is_some_and(|w| !w.is_finished())
-        {
-            return;
-        }
-        if !state
-            .journal
-            .records
-            .iter()
-            .any(|(k, v)| k.starts_with("input:") && v["terminal"].is_null())
-        {
-            return;
-        }
-        let stored = self.clone();
-        self.signal.send_replace(false);
-        let mut stopped = self.signal.subscribe();
-        state.worker = Some(tokio::spawn(async move {
-            let result = tokio::select! {
-                biased;
-                _ = stopped.changed() => Ok(()),
-                result = stored.drive() => result,
-            };
-            let result = result.and_then(|_| stored.finish_stops());
-            if let Err(error) = result {
-                {
-                    let mut state = stored.state.lock().unwrap();
-                    state.ready = false;
-                    state.blocked = error.code.clone();
-                    state.epoch += 1;
-                }
-                let _ = stored.signal.send_replace(true);
-                let _ = stored
-                    .notices
-                    .send(json!({"type":"error","code":error.code}));
-            }
+    fn schedule(self: &Arc<Self>) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut state = self.state.lock().await;
+            if !state.ready
+                || self.server().is_err()
+                || state.worker.as_ref().is_some_and(|w| !w.is_finished())
             {
-                let mut state = stored.state.lock().unwrap();
-                if state
-                    .worker
-                    .as_ref()
-                    .is_none_or(|worker| worker.id() != tokio::task::id())
-                {
-                    return;
-                }
-                state.worker = None;
+                return;
             }
-            stored.arm_timer();
-            stored.schedule();
-        }));
+            if !state
+                .journal
+                .records
+                .iter()
+                .any(|(k, v)| k.starts_with("input:") && v["terminal"].is_null())
+            {
+                return;
+            }
+            let stored = self.clone();
+            let generation = state.observer_generation;
+            self.signal.send_replace(false);
+            let mut stopped = self.signal.subscribe();
+            state.worker = Some(tokio::spawn(async move {
+                let result = tokio::select! {
+                    biased;
+                    _ = stopped.changed() => Ok(()),
+                    result = stored.drive() => result,
+                };
+                let result = match result {
+                    Ok(()) => stored.finish_stops(generation).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    {
+                        let mut state = stored.state.lock().await;
+                        state.ready = false;
+                        state.blocked = error.code.clone();
+                        state.epoch += 1;
+                    }
+                    let _ = stored.signal.send_replace(true);
+                    let _ = stored
+                        .notices
+                        .send(json!({"type":"error","code":error.code}));
+                }
+                {
+                    let mut state = stored.state.lock().await;
+                    if state
+                        .worker
+                        .as_ref()
+                        .is_none_or(|worker| worker.id() != tokio::task::id())
+                    {
+                        return;
+                    }
+                    state.worker = None;
+                }
+                stored.arm_timer().await;
+                stored.schedule().await;
+            }));
+        })
     }
     async fn drive(self: &Arc<Self>) -> Result<()> {
         loop {
-            if !self.state.lock().unwrap().ready || self.server()?.closed() {
-                return Ok(());
-            }
-            self.expire()?;
-            self.finish_stops()?;
+            let generation = {
+                let state = self.state.lock().await;
+                if !state.ready || self.server()?.closed() {
+                    return Ok(());
+                }
+                state.observer_generation
+            };
+            self.expire(generation).await?;
+            self.finish_stops(generation).await?;
             let item = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock().await;
                 if !state.ready || self.server()?.closed() {
                     return Ok(());
                 }
@@ -1210,7 +1391,7 @@ impl Stored {
                     .find(|i| i["delivery"] == "queued" && n(&i["deadlineAt"]) > now())
                 {
                     let changes = inclusion_changes(&state.journal.records, item)?;
-                    commit_locked(&mut state, changes, &self.notices)?;
+                    commit_locked(&mut state, changes, &self.notices).await?;
                     let included =
                         state.journal.records[&format!("input:{}", s(&item["requestId"]))].clone();
                     let _ = self.notices.send(json!({"type":"change"}));
@@ -1220,25 +1401,28 @@ impl Stored {
                 }
             };
             let id = s(&item["requestId"]).to_owned();
-            let epoch = self.epoch();
-            let result = match s(&self.init().unwrap()["kind"]) {
+            let epoch = self.epoch().await;
+            let result = match s(&self.init().await.unwrap()["kind"]) {
                 "generation" => self.generation(&id, epoch).await,
                 "interactive" => self.investigate("main", &id, epoch).await,
                 _ => self.workflow(&id, epoch).await,
             };
             if let Err(error) = result {
-                if self.live(epoch, &id) {
-                    self.save_stop(&id, "failed", &error.code)?;
+                if self.live(epoch, &id).await {
+                    self.save_stop(&id, "failed", &error.code, epoch).await?;
                 }
             }
-            self.finish_stops()?;
-            if self.active().is_some() {
+            self.finish_stops(generation).await?;
+            if self.active().await.is_some() {
                 return Ok(());
             }
         }
     }
-    fn save_stop(&self, id: &str, status: &str, code: &str) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+    async fn save_stop(&self, id: &str, status: &str, code: &str, epoch: u64) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if state.epoch != epoch || self.server()?.closed() {
+            return Ok(());
+        }
         let records = state.journal.records.clone();
         let Some(item) = records.get(&format!("input:{id}")) else {
             return Ok(());
@@ -1267,15 +1451,18 @@ impl Stored {
         if records["init"]["kind"] == "loop" && code == "authorization-revoked" {
             changes.push(("loop".into(), set(&records["loop"], "blocked", json!(code))));
         }
-        commit_locked(&mut state, changes, &self.notices)?;
+        commit_locked(&mut state, changes, &self.notices).await?;
         state.epoch += 1;
         state.partial = Value::Null;
         drop(state);
         let _ = self.signal.send_replace(true);
         Ok(())
     }
-    fn finish_stops(&self) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+    async fn finish_stops(&self, generation: u64) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if state.observer_generation != generation || self.server()?.closed() {
+            return Ok(());
+        }
         let ids = state
             .journal
             .records
@@ -1336,28 +1523,33 @@ impl Stored {
                 l["nextAt"] = json!(loop_time(&l, &records["init"]["config"], true)?);
                 changes.push(("loop".into(), l));
             }
-            commit_locked(&mut state, changes, &self.notices)?;
+            commit_locked(&mut state, changes, &self.notices).await?;
         }
         drop(state);
         Ok(())
     }
-    fn finish_round(&self, changes: &mut Changes) -> Result<()> {
-        if self.init().unwrap()["kind"] == "loop" {
-            let mut loop_state = self.records()["loop"].clone();
+    async fn finish_round(&self, changes: &mut Changes) -> Result<()> {
+        if self.init().await.unwrap()["kind"] == "loop" {
+            let mut loop_state = self.records().await["loop"].clone();
             remove(&mut loop_state, "active");
-            loop_state["nextAt"] = json!(loop_time(&loop_state, &self.config(), true)?);
+            loop_state["nextAt"] = json!(loop_time(&loop_state, &self.config().await, true)?);
             changes.push(("loop".into(), loop_state));
         }
         Ok(())
     }
-    fn expire(&self) -> Result<()> {
+    async fn expire(&self, generation: u64) -> Result<()> {
         for item in self
             .inputs()
+            .await
             .iter()
             .filter(|i| i["terminal"].is_null() && n(&i["deadlineAt"]) <= now())
         {
             let key = format!("input:{}", s(&item["requestId"]));
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().await;
+            if state.observer_generation != generation || self.server()?.closed() {
+                return Ok(());
+            }
+            let epoch = state.epoch;
             let current = state.journal.records[&key].clone();
             if !current["terminal"].is_null() || n(&current["deadlineAt"]) > now() {
                 continue;
@@ -1367,119 +1559,132 @@ impl Stored {
                 discarded["delivery"] = json!("discarded");
                 discarded["terminal"] = json!({"status":"discarded","code":"deadline"});
                 discarded["terminalAt"] = json!(now());
-                commit_locked(&mut state, vec![(key, discarded)], &self.notices)?;
+                commit_locked(&mut state, vec![(key, discarded)], &self.notices).await?;
                 drop(state);
             } else {
                 drop(state);
-                self.save_stop(s(&current["requestId"]), "cancelled", "deadline")?;
+                self.save_stop(s(&current["requestId"]), "cancelled", "deadline", epoch)
+                    .await?;
             }
         }
         Ok(())
     }
-    fn arm_timer(self: &Arc<Self>) {
-        let server = match self.server() {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        let records = self.records();
-        if server.closed() || records.is_empty() {
-            return;
-        }
-        let state = self.state.lock().unwrap();
-        if state.journal.faulted || state.blocked == "session-closed" {
-            return;
-        }
-        let ready = state.ready;
-        drop(state);
-        let mut times = self
-            .inputs()
-            .iter()
-            .filter(|i| i["terminal"].is_null())
-            .map(|i| n(&i["deadlineAt"]))
-            .collect::<Vec<_>>();
-        if let Some(l) = records.get("loop") {
-            if ready
-                && l["blocked"].is_null()
-                && l["stoppedAt"].is_null()
-                && !l["first"].is_null()
-                && self.active().is_none()
-            {
-                times.push(n(&l["nextAt"]));
-            }
-        }
-        let mut state = self.state.lock().unwrap();
-        if let Some(timer) = state.timer.take() {
-            timer.abort();
-        }
-        let Some(at) = times.into_iter().min() else {
-            return;
-        };
-        let stored = self.clone();
-        let generation = state.observer_generation;
-        state.timer = Some(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))).await;
-            if stored.state.lock().unwrap().observer_generation != generation
-                || stored.server().map_or(true, |s| s.closed())
+    fn arm_timer(self: &Arc<Self>) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let server = match self.server() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let mut state = self.state.lock().await;
+            let records = &state.journal.records;
+            if server.closed()
+                || records.is_empty()
+                || state.journal.faulted
+                || state.blocked == "session-closed"
             {
                 return;
             }
-            if let Err(error) = stored.expire().and_then(|_| stored.finish_stops()) {
-                let _ = stored
-                    .notices
-                    .send(json!({"type":"error","code":error.code}));
-                return;
-            }
-            let epoch = stored.epoch();
-            if let Err(error) = stored.tick_loop(epoch).await {
-                if stored.epoch() == epoch
-                    && !stored.server().map_or(true, |s| s.closed())
-                    && !stored.state.lock().unwrap().journal.faulted
+            let inputs = inputs_from(records);
+            let mut times = inputs
+                .iter()
+                .filter(|i| i["terminal"].is_null())
+                .map(|i| n(&i["deadlineAt"]))
+                .collect::<Vec<_>>();
+            if let Some(l) = records.get("loop") {
+                if state.ready
+                    && l["blocked"].is_null()
+                    && l["stoppedAt"].is_null()
+                    && !l["first"].is_null()
+                    && !inputs
+                        .iter()
+                        .any(|i| i["terminal"].is_null() && i["delivery"] != "queued")
                 {
-                    let _ = stored.block(&error.code);
+                    times.push(n(&l["nextAt"]));
                 }
             }
-            {
-                let mut state = stored.state.lock().unwrap();
-                if state.observer_generation != generation {
+            if let Some(timer) = state.timer.take() {
+                timer.abort();
+            }
+            let Some(at) = times.into_iter().min() else {
+                return;
+            };
+            let stored = self.clone();
+            let generation = state.observer_generation;
+            state.timer = Some(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))).await;
+                if stored.state.lock().await.observer_generation != generation
+                    || stored.server().map_or(true, |s| s.closed())
+                {
                     return;
                 }
-                state.timer = None;
-            }
-            stored.schedule();
-            stored.arm_timer();
-        }));
+                let maintenance = async {
+                    stored.expire(generation).await?;
+                    stored.finish_stops(generation).await
+                }
+                .await;
+                if let Err(error) = maintenance {
+                    let _ = stored
+                        .notices
+                        .send(json!({"type":"error","code":error.code}));
+                    return;
+                }
+                let epoch = stored.epoch().await;
+                if let Err(error) = stored.tick_loop(epoch).await {
+                    if stored.epoch().await == epoch
+                        && !stored.server().map_or(true, |s| s.closed())
+                        && !stored.state.lock().await.journal.faulted
+                    {
+                        let _ = stored.block(&error.code, epoch).await;
+                    }
+                }
+                {
+                    let mut state = stored.state.lock().await;
+                    if state.observer_generation != generation {
+                        return;
+                    }
+                    state.timer = None;
+                }
+                stored.schedule().await;
+                stored.arm_timer().await;
+            }));
+        })
     }
     async fn tick_loop(&self, epoch: u64) -> Result<()> {
-        let records = self.records();
+        let records = self.records().await;
         let Some(loop_state) = records.get("loop") else {
             return Ok(());
         };
-        if !self.state.lock().unwrap().ready
+        if !self.state.lock().await.ready
             || !loop_state["stoppedAt"].is_null()
             || !loop_state["blocked"].is_null()
-            || self.active().is_some()
+            || self.active().await.is_some()
             || loop_state["first"].is_null()
             || n(&loop_state["nextAt"]) > now()
         {
             return Ok(());
         }
-        let init = self.init().unwrap();
+        let init = self.init().await.unwrap();
         let allowed = self.allowed(&init["owner"], "execute", None, None).await?;
-        if epoch != self.epoch() || self.server()?.closed() {
+        if epoch != self.epoch().await || self.server()?.closed() {
             return Ok(());
         }
         if allowed != Authorization::Allowed {
-            self.block(if allowed == Authorization::Denied {
-                "authorization-revoked"
-            } else {
-                "authorization-unavailable"
-            })?;
+            self.block(
+                if allowed == Authorization::Denied {
+                    "authorization-revoked"
+                } else {
+                    "authorization-unavailable"
+                },
+                epoch,
+            )
+            .await?;
             return Ok(());
         }
         let server = self.server()?;
         let handler = &server.0.channels[s(&init["channel"])].handler;
         let original = self
             .input(s(&loop_state["first"]))
+            .await
             .ok_or_else(|| Error::new("corrupt-session", 503))?;
         let checkpoint = handler
             .initial(original["parsed"].clone())
@@ -1490,12 +1695,19 @@ impl Stored {
             original["parsed"].clone(),
             workflow,
             epoch,
-        )?;
+        )
+        .await?;
         Ok(())
     }
-    fn admit_loop(&self, content: Value, parsed: Value, workflow: Value, epoch: u64) -> Result<()> {
+    async fn admit_loop(
+        &self,
+        content: Value,
+        parsed: Value,
+        workflow: Value,
+        epoch: u64,
+    ) -> Result<()> {
         let server = self.server()?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().await;
         let mut loop_state = state.journal.records["loop"].clone();
         if state.epoch != epoch
             || !state.ready
@@ -1524,7 +1736,8 @@ impl Stored {
                 (format!("workflow:{}", s(&item["submissionId"])), workflow),
             ],
             &self.notices,
-        )?;
+        )
+        .await?;
         drop(state);
         Ok(())
     }
@@ -1565,12 +1778,17 @@ pub struct Session {
 }
 impl Session {
     pub fn session_id(&self) -> String {
-        s(&self.stored.init().unwrap()["sessionId"]).to_owned()
+        self.stored
+            .folder
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
     }
     pub async fn view(&self) -> Result<Value> {
         let stored = &self.stored;
         let (mut view, latest, is_loop) = {
-            let state = stored.state.lock().unwrap();
+            let state = stored.state.lock().await;
             let records = &state.journal.records;
             let init = &records["init"];
             let inputs = inputs_from(records);
@@ -1648,7 +1866,7 @@ impl Session {
     pub async fn find_input(&self, id: &str) -> Result<Option<Value>> {
         identifier(id, true)?;
         let (item, view) = {
-            let state = self.stored.state.lock().unwrap();
+            let state = self.stored.state.lock().await;
             let item = state.journal.records.get(&format!("input:{id}")).cloned();
             let view = item.as_ref().map(|i| project_input(&state, i));
             (item, view)
@@ -1669,8 +1887,8 @@ impl Session {
     ) -> Result<Submission> {
         identifier(id, true)?;
         let stored = &self.stored;
-        let init = stored.init().unwrap();
-        let epoch = stored.epoch();
+        let init = stored.init().await.unwrap();
+        let epoch = stored.epoch().await;
         if mode.is_some_and(|m| m != "followUp" || init["kind"] != "interactive") {
             return Err(err("unsupported-input-mode"));
         }
@@ -1683,22 +1901,23 @@ impl Session {
             });
         }
         stored
-            .require(&self.principal, "execute", stored.active().as_ref())
+            .require(&self.principal, "execute", stored.active().await.as_ref())
             .await?;
         if stored
             .records()
+            .await
             .get("loop")
             .is_some_and(|l| !l["stoppedAt"].is_null())
         {
             return Err(Error::new("loop-stopped", 409));
         }
-        if !stored.state.lock().unwrap().ready || epoch != stored.epoch() {
+        if !stored.state.lock().await.ready || epoch != stored.epoch().await {
             return Err(Error::new("session-blocked", 503));
         }
         if init["kind"] == "loop" && id.starts_with("loop-") {
             return Err(err("reserved-request-id"));
         }
-        if init["kind"] != "interactive" && !stored.inputs().is_empty() {
+        if init["kind"] != "interactive" && !stored.inputs().await.is_empty() {
             return Err(Error::new("input-limit", 409));
         }
         if serde_json::to_vec(&content)
@@ -1740,16 +1959,16 @@ impl Session {
             None
         };
         stored
-            .require(&self.principal, "execute", stored.active().as_ref())
+            .require(&self.principal, "execute", stored.active().await.as_ref())
             .await?;
         // Admission and a competing stop/close share the same state lock.
-        let mut state = stored.state.lock().unwrap();
+        let mut state = stored.state.lock().await;
         if let Some(item) = state.journal.records.get(&format!("input:{id}")).cloned() {
             drop(state);
             return Ok(Submission {
                 session: self.clone(),
                 request_id: id.into(),
-                input: stored.input_view(&item),
+                input: stored.input_view(&item).await,
                 created: false,
             });
         }
@@ -1827,14 +2046,14 @@ impl Session {
             changes.push((format!("workflow:{}", s(&item["submissionId"])), workflow));
         }
         changes.push((format!("input:{id}"), item.clone()));
-        let seq = commit_locked(&mut state, changes, &stored.notices)?;
+        let seq = commit_locked(&mut state, changes, &stored.notices).await?;
         drop(state);
-        let mut receipt = stored.input_view(&item);
+        let mut receipt = stored.input_view(&item).await;
         receipt["status"] = json!("accepted");
         receipt["commitSeq"] = json!(seq);
         receipt["progress"]["phase"] = json!("accepted");
-        stored.schedule();
-        stored.arm_timer();
+        stored.schedule().await;
+        stored.arm_timer().await;
         Ok(Submission {
             session: self.clone(),
             request_id: id.into(),
@@ -1845,7 +2064,7 @@ impl Session {
     pub async fn list_inputs(&self, limit: usize, cursor: Option<&str>) -> Result<Value> {
         page_limit(limit)?;
         let (captured, is_loop) = {
-            let state = self.stored.state.lock().unwrap();
+            let state = self.stored.state.lock().await;
             let inputs = inputs_from(&state.journal.records);
             let start = after(&inputs, cursor, "requestId")?;
             (
@@ -1886,11 +2105,11 @@ impl Session {
     ) -> Result<Value> {
         page_limit(limit)?;
         let stored = &self.stored;
-        let init = stored.init().unwrap();
+        let init = stored.init().await.unwrap();
         if init["kind"] != "interactive" {
             return Err(err("unsupported-capability"));
         }
-        let seq = stored.state.lock().unwrap().journal.seq;
+        let seq = stored.state.lock().await.journal.seq;
         let mut until = until_commit.unwrap_or(seq);
         let mut start = 0;
         if let Some(cursor) = cursor {
@@ -1908,7 +2127,7 @@ impl Session {
         if until == 0 || until > seq {
             return Err(err("invalid-commit"));
         }
-        let records = stored.records();
+        let records = stored.records().await;
         let c = &records["conversation:main"];
         let history =
             history::read_history(&records, &json!({"id":c["id"],"count":c["messageCount"]}))?
@@ -1940,13 +2159,17 @@ impl Session {
     }
     pub async fn abort(&self, turn_id: Option<&str>) -> Result<Value> {
         let stored = &self.stored;
+        let generation = stored.state.lock().await.observer_generation;
         stored.require(&self.principal, "cancel", None).await?;
         if let Some(turn) = turn_id {
             session_id(turn)?;
         }
         let (init, target, worker, timer) = {
-            let mut state = stored.state.lock().unwrap();
-            state.journal.repair_tail()?;
+            let mut state = stored.state.lock().await;
+            if state.observer_generation != generation || stored.server()?.closed() {
+                return Err(Error::new("session-closed", 503));
+            }
+            state.blocking(|state| state.journal.repair_tail()).await?;
             let init = state.journal.records["init"].clone();
             let inputs = inputs_from(&state.journal.records);
             let active = inputs
@@ -2005,7 +2228,7 @@ impl Session {
                 }
             }
             if !changes.is_empty() {
-                commit_locked(&mut state, changes, &stored.notices)?;
+                commit_locked(&mut state, changes, &stored.notices).await?;
             }
             let cancel_worker = stopping || init["kind"] == "loop";
             let (worker, timer) = if cancel_worker {
@@ -2032,16 +2255,18 @@ impl Session {
             task.abort();
             let _ = task.await;
         }
-        stored.finish_stops()?;
-        stored.arm_timer();
+        stored.finish_stops(generation).await?;
+        stored.arm_timer().await;
         if init["kind"] == "loop" {
             return Ok(
                 json!({"sessionId":init["sessionId"],"status":"stopped","cancelRequested":true}),
             );
         }
-        let current = target
-            .as_ref()
-            .and_then(|i| stored.input(s(&i["requestId"])));
+        let current = if let Some(item) = &target {
+            stored.input(s(&item["requestId"])).await
+        } else {
+            None
+        };
         let status = current
             .as_ref()
             .and_then(|i| i["terminal"]["status"].as_str())
@@ -2069,7 +2294,7 @@ impl Session {
         let id = id.to_owned();
         let mut notices = stored.notices.subscribe();
         let (initial, partial, generation, interactive) = {
-            let state = stored.state.lock().unwrap();
+            let state = stored.state.lock().await;
             let item = state
                 .journal
                 .records
@@ -2171,29 +2396,29 @@ impl AgentServer {
     ) -> Result<Value> {
         page_limit(limit)?;
         let mut items = vec![];
-        for (ch, id) in self.ids(Some(channel))? {
-            let stored = self.load(&ch, &id)?;
-            if stored.init().is_some_and(|i| owned(&owner, &i["owner"])) {
-                items.push(stored);
+        let server = self.clone();
+        let channel_name = channel.to_owned();
+        let ids = tokio::task::spawn_blocking(move || server.ids(Some(&channel_name)))
+            .await
+            .expect("storage task panicked")?;
+        for (ch, id) in ids {
+            let stored = self.load(&ch, &id).await?;
+            if let Some(init) = stored.init().await.filter(|i| owned(&owner, &i["owner"])) {
+                items.push((init, stored));
             }
         }
-        items.sort_by_key(|stored| {
-            (
-                n(&stored.init().unwrap()["createdAt"]),
-                s(&stored.init().unwrap()["sessionId"]).to_owned(),
-            )
-        });
+        items.sort_by_key(|(init, _)| (n(&init["createdAt"]), s(&init["sessionId"]).to_owned()));
         let start = if let Some(cursor) = cursor {
             items
                 .iter()
-                .position(|s| s.init().unwrap()["sessionId"] == cursor)
+                .position(|(init, _)| init["sessionId"] == cursor)
                 .ok_or_else(|| err("invalid-cursor"))?
                 + 1
         } else {
             0
         };
         let mut visible = vec![];
-        for stored in items.into_iter().skip(start) {
+        for (_, stored) in items.into_iter().skip(start) {
             match (Session {
                 stored,
                 principal: owner.clone(),
@@ -2215,17 +2440,18 @@ impl AgentServer {
 }
 impl Stored {
     async fn authorize_watch(&self, owner: &Value, id: &str, generation: u64) -> Result<()> {
-        if self.state.lock().unwrap().observer_generation != generation {
+        if self.state.lock().await.observer_generation != generation {
             return Err(Error::new("session-closed", 503));
         }
-        self.require(owner, "read", self.input(id).as_ref()).await?;
-        if self.state.lock().unwrap().observer_generation != generation {
+        self.require(owner, "read", self.input(id).await.as_ref())
+            .await?;
+        if self.state.lock().await.observer_generation != generation {
             return Err(Error::new("session-closed", 503));
         }
         Ok(())
     }
-    fn input_view(&self, input: &Value) -> Value {
-        project_input(&self.state.lock().unwrap(), input)
+    async fn input_view(&self, input: &Value) -> Value {
+        project_input(&*self.state.lock().await, input)
     }
 }
 fn inputs_from(records: &Records) -> Vec<Value> {
@@ -2326,21 +2552,21 @@ struct Invocation {
     observed: bool,
 }
 impl WorkflowContext {
-    fn check(&self) -> Result<()> {
+    async fn check(&self) -> Result<()> {
         let usable = {
             let invocation = self.invocation.lock().unwrap();
             invocation.open && !invocation.changed
         };
         if !usable
-            || !self.stored.live(self.epoch, &self.request_id)
-            || n(&self.stored.records()[&self.key]["revision"]) != self.revision
+            || !self.stored.live(self.epoch, &self.request_id).await
+            || n(&self.stored.records().await[&self.key]["revision"]) != self.revision
         {
             return Err(Error::new("stale-invocation", 503));
         }
         Ok(())
     }
     async fn authorized(&self) -> Result<()> {
-        self.check()?;
+        self.check().await?;
         if !self
             .stored
             .execution_allowed(self.epoch, &self.request_id, None)
@@ -2348,10 +2574,10 @@ impl WorkflowContext {
         {
             return Err(Error::new("stale-invocation", 503));
         }
-        self.check()
+        self.check().await
     }
-    fn settled(&self) -> bool {
-        self.settled_in(&self.stored.records())
+    async fn settled(&self) -> bool {
+        self.settled_in(&self.stored.records().await)
     }
     fn settled_in(&self, records: &Records) -> bool {
         let workflow = records[&self.key].clone();
@@ -2404,7 +2630,7 @@ impl WorkflowContext {
             return Err(err("invalid-workflow-call"));
         }
         let stored = &self.stored;
-        let config = stored.config();
+        let config = stored.config().await;
         let role = &config["roles"][role_name];
         if role.is_null() {
             return Err(err("invalid-workflow-call"));
@@ -2414,7 +2640,7 @@ impl WorkflowContext {
         {
             return Err(err("direct-request-tools"));
         }
-        let input = stored.input(&self.request_id).unwrap();
+        let input = stored.input(&self.request_id).await.unwrap();
         let prefix = format!("{}:{key}", s(&input["submissionId"]));
         let ref_key = format!(
             "{}:{prefix}",
@@ -2432,7 +2658,7 @@ impl WorkflowContext {
                 "request:w"
             }
         );
-        let records = stored.records();
+        let records = stored.records().await;
         if records.contains_key(&other) {
             return Err(err("workflow-key-conflict"));
         }
@@ -2485,11 +2711,13 @@ impl WorkflowContext {
         };
         self.authorized().await?;
         if now() >= deadline {
-            stored.save_stop(&self.request_id, "cancelled", "deadline")?;
+            stored
+                .save_stop(&self.request_id, "cancelled", "deadline", self.epoch)
+                .await?;
             return Err(err("deadline"));
         }
         let (record, mut changes) = if kind == "request" {
-            stored.prepare_request(role,json!(messages(&config,role,&[],Some(material))),json!({"role":role_name,"material":material,"revision":self.revision,"deadlineAt":deadline,"submissionId":input["submissionId"]}),&[])?
+            stored.prepare_request(role,json!(messages(&config,role,&[],Some(material))),json!({"role":role_name,"material":material,"revision":self.revision,"deadlineAt":deadline,"submissionId":input["submissionId"]}),&[]).await?
         } else {
             let visible = visible_tools(role, &tools);
             let c = json!({"id":uid(),"key":prefix,"role":role_name,"material":material,"revision":self.revision,"ownerSubmissionId":input["submissionId"],"tools":tools,"modelTools":visible,"messageCount":0,"turn":{"id":uid(),"requestId":self.request_id,"deadlineAt":deadline,"modelCalls":0,"toolCalls":0}});
@@ -2502,84 +2730,90 @@ impl WorkflowContext {
         let mut next = workflow.clone();
         next["active"] = json!({"kind":kind,"key":prefix,"ref":ref_key});
         changes.push((self.key.clone(), next));
-        stored.checked_commit(self.epoch, &self.request_id, changes, |records| {
-            if n(&records[&self.key]["revision"]) != self.revision
-                || !records[&self.key]["candidate"].is_null()
-            {
-                return Err(Error::new("stale-invocation", 503));
-            }
-            if !records[&self.key]["active"].is_null()
-                || records.contains_key(&ref_key)
-                || records.contains_key(&other)
-            {
-                return Err(err("workflow-active-call"));
-            }
-            Ok(())
-        })?;
+        stored
+            .checked_commit(self.epoch, &self.request_id, changes, |records| {
+                if n(&records[&self.key]["revision"]) != self.revision
+                    || !records[&self.key]["candidate"].is_null()
+                {
+                    return Err(Error::new("stale-invocation", 503));
+                }
+                if !records[&self.key]["active"].is_null()
+                    || records.contains_key(&ref_key)
+                    || records.contains_key(&other)
+                {
+                    return Err(err("workflow-active-call"));
+                }
+                Ok(())
+            })
+            .await?;
         self.invocation.lock().unwrap().requested = true;
         Ok(json!({"status":"working","ref":ref_key}))
     }
     pub async fn save(&self, checkpoint: Value) -> Result<()> {
         self.authorized().await?;
         let changed = self.invocation.lock().unwrap().changed;
-        if changed || !self.settled() {
+        if changed || !self.settled().await {
             return Err(err("workflow-unsettled"));
         }
-        let config = self.stored.config();
+        let config = self.stored.config().await;
         if self.revision >= n(&config["limits"]["maxTransitions"]) {
             return Err(err("workflow-transition-limit"));
         }
         let server = self.stored.server()?;
-        let progress = server.0.channels[s(&self.stored.init().unwrap()["channel"])]
+        let progress = server.0.channels[s(&self.stored.init().await.unwrap()["channel"])]
             .handler
             .progress(checkpoint.clone())?;
-        self.stored.checked_commit(
-            self.epoch,
-            &self.request_id,
-            vec![(
-                self.key.clone(),
-                json!({"checkpoint":checkpoint,"progress":progress,"revision":self.revision+1}),
-            )],
-            |records| {
-                if n(&records[&self.key]["revision"]) != self.revision
-                    || !records[&self.key]["candidate"].is_null()
-                {
-                    return Err(Error::new("stale-invocation", 503));
-                }
-                if !self.settled_in(records) {
-                    return Err(err("workflow-unsettled"));
-                }
-                Ok(())
-            },
-        )?;
+        self.stored
+            .checked_commit(
+                self.epoch,
+                &self.request_id,
+                vec![(
+                    self.key.clone(),
+                    json!({"checkpoint":checkpoint,"progress":progress,"revision":self.revision+1}),
+                )],
+                |records| {
+                    if n(&records[&self.key]["revision"]) != self.revision
+                        || !records[&self.key]["candidate"].is_null()
+                    {
+                        return Err(Error::new("stale-invocation", 503));
+                    }
+                    if !self.settled_in(records) {
+                        return Err(err("workflow-unsettled"));
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
         self.invocation.lock().unwrap().changed = true;
         Ok(())
     }
     pub async fn finish(&self, candidate: &str) -> Result<()> {
         self.authorized().await?;
         let changed = self.invocation.lock().unwrap().changed;
-        if changed || !self.settled() {
+        if changed || !self.settled().await {
             return Err(err("workflow-unsettled"));
         }
-        let mut workflow = self.stored.records()[&self.key].clone();
+        let mut workflow = self.stored.records().await[&self.key].clone();
         remove(&mut workflow, "active");
         workflow["candidate"] = json!(candidate);
-        self.stored.checked_commit(
-            self.epoch,
-            &self.request_id,
-            vec![(self.key.clone(), workflow)],
-            |records| {
-                if n(&records[&self.key]["revision"]) != self.revision
-                    || !records[&self.key]["candidate"].is_null()
-                {
-                    return Err(Error::new("stale-invocation", 503));
-                }
-                if !self.settled_in(records) {
-                    return Err(err("workflow-unsettled"));
-                }
-                Ok(())
-            },
-        )?;
+        self.stored
+            .checked_commit(
+                self.epoch,
+                &self.request_id,
+                vec![(self.key.clone(), workflow)],
+                |records| {
+                    if n(&records[&self.key]["revision"]) != self.revision
+                        || !records[&self.key]["candidate"].is_null()
+                    {
+                        return Err(Error::new("stale-invocation", 503));
+                    }
+                    if !self.settled_in(records) {
+                        return Err(err("workflow-unsettled"));
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
         self.invocation.lock().unwrap().changed = true;
         Ok(())
     }
@@ -2587,12 +2821,12 @@ impl WorkflowContext {
 impl Stored {
     async fn workflow(self: &Arc<Self>, id: &str, epoch: u64) -> Result<()> {
         let server = self.server()?;
-        let init = self.init().unwrap();
+        let init = self.init().await.unwrap();
         let handler = &server.0.channels[s(&init["channel"])].handler;
-        let input = self.input(id).unwrap();
+        let input = self.input(id).await.unwrap();
         let key = format!("workflow:{}", s(&input["submissionId"]));
         while self.execution_allowed(epoch, id, None).await? {
-            let workflow = record(&self.records(), &key)?;
+            let workflow = record(&self.records().await, &key)?;
             if let Some(candidate) = workflow["candidate"].as_str() {
                 return self.complete(candidate, id, epoch).await;
             }
@@ -2601,11 +2835,11 @@ impl Stored {
                 if active["kind"] == "conversation" {
                     self.investigate(s(&active["key"]), id, epoch).await?;
                 } else {
-                    let request = record(&self.records(), s(&active["ref"]))?;
+                    let request = record(&self.records().await, s(&active["ref"]))?;
                     if let Some(result) = self
                         .sample(
                             s(&active["ref"]),
-                            &self.config()["roles"][s(&request["owner"]["role"])],
+                            &self.config().await["roles"][s(&request["owner"]["role"])],
                             id,
                             epoch,
                         )
@@ -2624,7 +2858,7 @@ impl Stored {
             if !self.execution_allowed(epoch, id, None).await? {
                 return Ok(());
             }
-            let workflow = record(&self.records(), &key)?;
+            let workflow = record(&self.records().await, &key)?;
             let invocation = Arc::new(Mutex::new(Invocation {
                 open: true,
                 changed: false,
@@ -2651,14 +2885,14 @@ impl Stored {
             .map_err(|_| err("deadline"))?;
             invocation.lock().unwrap().open = false;
             result?;
-            if !self.live(epoch, id) {
+            if !self.live(epoch, id).await {
                 return Ok(());
             }
             let (changed, requested) = {
                 let status = invocation.lock().unwrap();
                 (status.changed, status.requested)
             };
-            if !changed && (!requested || ctx.settled()) {
+            if !changed && (!requested || ctx.settled().await) {
                 return Err(err("workflow-no-progress"));
             }
         }
@@ -2671,17 +2905,19 @@ impl Stored {
         if !self.execution_allowed(epoch, id, None).await? {
             return Ok(false);
         }
-        let config = self.config();
+        let config = self.config().await;
         let spec = array(&config["tools"])
             .into_iter()
             .find(|t| t["name"] == call["name"])
             .ok_or_else(|| err("unknown-tool"))?;
-        let (mut access, _) = self.access(
-            &self.init().unwrap()["owner"],
-            "tool",
-            self.input(id).as_ref(),
-            None,
-        );
+        let (mut access, _) = self
+            .access(
+                &self.init().await.unwrap()["owner"],
+                "tool",
+                self.input(id).await.as_ref(),
+                None,
+            )
+            .await;
         let mut sources = array(&access["sources"]);
         for source in array(&spec["sources"]) {
             if !sources.contains(&source) {
@@ -2694,15 +2930,15 @@ impl Stored {
             access["tool"]["arguments"] = call["prepared"].clone();
         }
         let result = self.server()?.allowed(access).await;
-        if !self.live(epoch, id) {
+        if !self.live(epoch, id).await {
             return Ok(false);
         }
         if result == Authorization::Unknown {
-            self.block("authorization-unavailable")?;
+            self.block("authorization-unavailable", epoch).await?;
         }
         Ok(result == Authorization::Allowed)
     }
-    fn tool_message(
+    async fn tool_message(
         &self,
         ref_id: &str,
         message: &str,
@@ -2710,7 +2946,7 @@ impl Stored {
         id: &str,
         epoch: u64,
     ) -> Result<()> {
-        let records = self.records();
+        let records = self.records().await;
         let key = format!("call:{ref_id}");
         let mut call = record(&records, &key)?;
         if !call["outcome"].is_null() {
@@ -2725,34 +2961,35 @@ impl Stored {
             vec![json!({"role":"tool","content":message,"callId":call["providerId"]})],
         )?;
         changes.push((key, call));
-        self.active_commit(epoch, id, changes)?;
+        self.active_commit(epoch, id, changes).await?;
         Ok(())
     }
     async fn execute_tool(&self, ref_id: &str, id: &str, epoch: u64) -> Result<()> {
         use sha2::{Digest, Sha256};
         let server = self.server()?;
-        let config = self.config();
+        let config = self.config().await;
         let limits = &config["limits"];
         let key = format!("call:{ref_id}");
-        let mut call = record(&self.records(), &key)?;
+        let mut call = record(&self.records().await, &key)?;
         if !call["outcome"].is_null() {
             return Ok(());
         }
         let c_key = format!("conversation:{}", s(&call["conversationKey"]));
-        let c = record(&self.records(), &c_key)?;
+        let c = record(&self.records().await, &c_key)?;
         let spec = array(&config["tools"])
             .into_iter()
             .find(|t| t["name"] == call["name"]);
         let tool = server.0.tools.get(s(&call["name"]));
-        let fail = |code: &str| {
+        let fail = async |code: &str| {
             self.tool_message(ref_id, &format!("Tool error: {code}."), "failed", id, epoch)
+                .await
         };
         if spec.is_none()
             || !array(&c["tools"]).contains(&call["name"])
             || !array(&c["modelTools"]).contains(&call["name"])
             || tool.is_none() && call["name"] != "read_artifact"
         {
-            return fail("tool-not-allowed");
+            return fail("tool-not-allowed").await;
         }
         let spec = spec.unwrap();
         if now() >= n(&call["deadlineAt"]) {
@@ -2760,7 +2997,8 @@ impl Stored {
                 "tool-timeout-outcome-unknown"
             } else {
                 "tool-timeout-not-executed"
-            });
+            })
+            .await;
         }
         if call["prepared"].is_null() {
             let parsed = serde_json::from_str::<Value>(s(&call["rawArguments"]))
@@ -2779,26 +3017,27 @@ impl Stored {
                 });
             let parsed = match parsed {
                 Ok(v) => v,
-                Err(_) => return fail("invalid-tool-arguments"),
+                Err(_) => return fail("invalid-tool-arguments").await,
             };
             call["prepared"] = parsed;
-            self.active_commit(epoch, id, vec![(key.clone(), call.clone())])?;
+            self.active_commit(epoch, id, vec![(key.clone(), call.clone())])
+                .await?;
         }
         if !self.tool_allowed(&call, id, epoch).await? {
-            if self.live(epoch, id) {
-                fail("tool-permission-denied")?;
+            if self.live(epoch, id).await {
+                fail("tool-permission-denied").await?;
             }
             return Ok(());
         }
         if call["evidence"].is_null() {
             if n(&call["attempts"]) > 0 && spec["replay"] != "safe" {
-                return fail("external-outcome-unknown");
+                return fail("external-outcome-unknown").await;
             }
             if n(&call["attempts"]) >= n(&limits["maxToolAttempts"])
                 || n(&call["attempts"]) > 0
                     && n(&c["turn"]["toolCalls"]) >= n(&limits["maxToolCalls"])
             {
-                return fail("tool-attempt-limit");
+                return fail("tool-attempt-limit").await;
             }
             let execute = async {
                 let _permit = server.0.tool_permits.acquire().await?;
@@ -2806,9 +3045,9 @@ impl Stored {
                     return Ok(());
                 }
                 let context = ToolContext {
-                    principal: self.init().unwrap()["owner"].clone(),
-                    channel: s(&self.init().unwrap()["channel"]).into(),
-                    session_id: s(&self.init().unwrap()["sessionId"]).into(),
+                    principal: self.init().await.unwrap()["owner"].clone(),
+                    channel: s(&self.init().await.unwrap()["channel"]).into(),
+                    session_id: s(&self.init().await.unwrap()["sessionId"]).into(),
                     conversation_id: s(&c["id"]).into(),
                     turn_id: s(&c["turn"]["id"]).into(),
                     call_ref: ref_id.into(),
@@ -2822,11 +3061,26 @@ impl Stored {
                 };
                 let outcome=async {
                 if !self.tool_allowed(&call,id,epoch).await?{return Ok(());}
-                let mut current=record(&self.records(),&key)?;let mut changes=vec![];if n(&current["attempts"])>0{let mut c=record(&self.records(),&c_key)?;c["turn"]["toolCalls"]=json!(n(&c["turn"]["toolCalls"])+1);changes.push((c_key.clone(),c));}current["attempts"]=json!(n(&current["attempts"])+1);changes.push((key.clone(),current));if !self.active_commit(epoch,id,changes)?{return Ok(());}if !self.tool_allowed(&call,id,epoch).await?{return Ok(());}
+                let mut current=record(&self.records().await,&key)?;let mut changes=vec![];if n(&current["attempts"])>0{let mut c=record(&self.records().await,&c_key)?;c["turn"]["toolCalls"]=json!(n(&c["turn"]["toolCalls"])+1);changes.push((c_key.clone(),c));}current["attempts"]=json!(n(&current["attempts"])+1);changes.push((key.clone(),current));if !self.active_commit(epoch,id,changes).await?{return Ok(());}if !self.tool_allowed(&call,id,epoch).await?{return Ok(());}
                 let result=if call["name"]=="read_artifact"{self.artifact_slice(s(&call["conversationKey"]),&call["prepared"],id,epoch).await?}else if let Some(bound)=binding.as_mut(){bound.execute(call["prepared"].clone()).await?}else{tool.unwrap().handler.execute(call["prepared"].clone(),context).await?};
-                if !self.live(epoch,id){return Ok(());}if result.get("data").is_none()||result.get("isError").is_some_and(|v|!v.is_boolean()){return Err(err("invalid-tool-result"));}let data=serde_json::to_vec(&result["data"]).map_err(|_|err("invalid-tool-result"))?;if data.len()>n(&limits["maxArtifactBytes"]) as usize{return Err(err("tool-evidence-too-large"));}
+                if !self.live(epoch,id).await{return Ok(());}if result.get("data").is_none()||result.get("isError").is_some_and(|v|!v.is_boolean()){return Err(err("invalid-tool-result"));}let data=serde_json::to_vec(&result["data"]).map_err(|_|err("invalid-tool-result"))?;if data.len()>n(&limits["maxArtifactBytes"]) as usize{return Err(err("tool-evidence-too-large"));}
                 let model_limit=spec["maxModelOutputBytes"].as_u64().unwrap_or(u64::MAX).min(n(&limits["maxModelOutputBytes"])) as usize;let mut evidence=json!({"isError":result["isError"]==true});
-                if data.len()>model_limit{let folder=self.folder.join("artifacts");std::fs::create_dir_all(&folder)?;let artifact_ref=uid();let temp=folder.join(format!("{artifact_ref}.tmp"));std::fs::write(&temp,&data)?;std::fs::rename(temp,folder.join(format!("{artifact_ref}.json")))?;evidence["artifact"]=json!({"ref":artifact_ref,"bytes":data.len(),"sha256":format!("{:x}",Sha256::digest(&data))});}else{evidence["data"]=result["data"].clone();}let receipt=set(&record(&self.records(),&key)?,"evidence",evidence);self.active_commit(epoch,id,vec![(key.clone(),receipt)])?;Ok(())
+                if data.len()>model_limit {
+                    let folder = self.folder.join("artifacts");
+                    let artifact_ref = uid();
+                    evidence["artifact"] = json!({"ref":artifact_ref,"bytes":data.len(),"sha256":format!("{:x}",Sha256::digest(&data))});
+                    let mut state = self.state.lock().await;
+                    if !state.ready || state.epoch != epoch || server.closed() {
+                        return Ok(());
+                    }
+                    state.blocking(move |_state| -> Result<()> {
+                        std::fs::create_dir_all(&folder)?;
+                        let temp = folder.join(format!("{artifact_ref}.tmp"));
+                        std::fs::write(&temp, &data)?;
+                        std::fs::rename(temp, folder.join(format!("{artifact_ref}.json")))?;
+                        Ok(())
+                    }).await?;
+                }else{evidence["data"]=result["data"].clone();}let receipt=set(&record(&self.records().await,&key)?,"evidence",evidence);self.active_commit(epoch,id,vec![(key.clone(),receipt)]).await?;Ok(())
                 }.await;
                 if let Some(bound) = binding.as_mut() {
                     let _ = bound.close().await;
@@ -2840,22 +3094,22 @@ impl Stored {
             .await
             .unwrap_or_else(|_| Err(err("external-outcome-unknown")));
             if let Err(error) = result {
-                if self.live(epoch, id) {
-                    fail(&error.code)?;
+                if self.live(epoch, id).await {
+                    fail(&error.code).await?;
                 }
                 return Ok(());
             }
         }
-        if !self.live(epoch, id) {
+        if !self.live(epoch, id).await {
             return Ok(());
         }
-        call = record(&self.records(), &key)?;
+        call = record(&self.records().await, &key)?;
         if !call["outcome"].is_null() || call["evidence"].is_null() {
             return Ok(());
         }
         if !self.tool_allowed(&call, id, epoch).await? {
-            if self.live(epoch, id) {
-                fail("tool-permission-denied")?;
+            if self.live(epoch, id).await {
+                fail("tool-permission-denied").await?;
             }
             return Ok(());
         }
@@ -2863,11 +3117,14 @@ impl Stored {
         let value = if evidence["artifact"].is_null() {
             evidence["data"].clone()
         } else {
-            match self.read_artifact(&evidence["artifact"]).and_then(|b| {
-                serde_json::from_slice(&b).map_err(|_| err("tool-result-unavailable"))
-            }) {
+            match self
+                .read_artifact(&evidence["artifact"])
+                .await
+                .and_then(|b| {
+                    serde_json::from_slice(&b).map_err(|_| err("tool-result-unavailable"))
+                }) {
                 Ok(v) => v,
-                Err(_) => return fail("tool-result-unavailable"),
+                Err(_) => return fail("tool-result-unavailable").await,
             }
         };
         let projected = if let Some(tool) = tool {
@@ -2877,7 +3134,7 @@ impl Stored {
         };
         let text = match projected {
             Ok(text) => text,
-            Err(_) => return fail("tool-result-unavailable"),
+            Err(_) => return fail("tool-result-unavailable").await,
         };
         let text = if evidence["isError"] == true {
             format!("Tool returned an error: {text}")
@@ -2900,19 +3157,26 @@ impl Stored {
                 },
                 id,
                 epoch,
-            )?;
+            )
+            .await?;
         }
         Ok(())
     }
-    fn read_artifact(&self, artifact: &Value) -> Result<Vec<u8>> {
+    async fn read_artifact(&self, artifact: &Value) -> Result<Vec<u8>> {
         use sha2::{Digest, Sha256};
         session_id(s(&artifact["ref"]))?;
-        let bytes = std::fs::read(
-            self.folder
-                .join("artifacts")
-                .join(format!("{}.json", s(&artifact["ref"]))),
-        )
-        .map_err(|_| Error::new("artifact-unavailable", 503))?;
+        let path = self
+            .folder
+            .join("artifacts")
+            .join(format!("{}.json", s(&artifact["ref"])));
+        let mut state = self.state.lock().await;
+        if state.blocked == "session-closed" || self.server()?.closed() {
+            return Err(Error::new("session-closed", 503));
+        }
+        let bytes = state
+            .blocking(move |_state| std::fs::read(path))
+            .await
+            .map_err(|_| Error::new("artifact-unavailable", 503))?;
         if bytes.len() != n(&artifact["bytes"]) as usize
             || format!("{:x}", Sha256::digest(&bytes)) != s(&artifact["sha256"])
         {
@@ -2921,7 +3185,7 @@ impl Stored {
         Ok(bytes)
     }
     async fn artifact_slice(&self, key: &str, args: &Value, id: &str, epoch: u64) -> Result<Value> {
-        let config = self.config();
+        let config = self.config().await;
         let limit = n(&config["limits"]["maxModelOutputBytes"]) as usize;
         let offset = args["offset"]
             .as_u64()
@@ -2934,19 +3198,20 @@ impl Stored {
         }
         let call = self
             .records()
-            .into_iter()
+            .await
+            .iter()
             .find(|(k, c)| {
                 k.starts_with("call:")
                     && c["conversationKey"] == key
                     && !c["outcome"].is_null()
                     && c["evidence"]["artifact"]["ref"] == args["artifactRef"]
             })
-            .map(|(_, c)| c)
+            .map(|(_, c)| c.clone())
             .ok_or_else(|| err("artifact-forbidden"))?;
         if !self.execution_allowed(epoch, id, None).await? {
             return Err(err("artifact-forbidden"));
         }
-        let bytes = self.read_artifact(&call["evidence"]["artifact"])?;
+        let bytes = self.read_artifact(&call["evidence"]["artifact"]).await?;
         let text = std::str::from_utf8(&bytes).map_err(|_| err("artifact-corrupt"))?;
         if !text.is_char_boundary(offset) {
             return Err(err("invalid-artifact-range"));
@@ -2991,14 +3256,14 @@ fn bounded_text(text: &str, limit: usize, reference: Option<&str>) -> Result<Str
 }
 
 impl Stored {
-    fn prepare_request(
+    async fn prepare_request(
         &self,
         role: &Value,
         messages: Value,
         owner: Value,
         tools: &[Value],
     ) -> Result<(Value, Changes)> {
-        let config = self.config();
+        let config = self.config().await;
         let request_ref = uid();
         let mut fixed = json!({"model":role["model"]["modelId"],"maxOutputTokens":role["sampling"]["maxOutputTokens"]});
         if !tools.is_empty() {
@@ -3014,7 +3279,7 @@ impl Stored {
             fixed["history"] = messages.clone();
             (fixed, vec![])
         };
-        let mut candidate = self.records();
+        let mut candidate = self.records().await;
         for (k, v) in &changes {
             candidate.insert(k.clone(), v.clone());
         }
@@ -3027,15 +3292,17 @@ impl Stored {
             changes,
         ))
     }
-    fn attempts(&self, request_ref: &str) -> Vec<Value> {
+    async fn attempts(&self, request_ref: &str) -> Result<Vec<Attempt>> {
         let mut attempts = self
             .records()
-            .into_iter()
-            .filter(|(k, v)| k.starts_with("attempt:") && v["requestRef"] == request_ref)
-            .map(|(_, v)| v)
-            .collect::<Vec<_>>();
-        attempts.sort_by_key(|a| n(&a["number"]));
-        attempts
+            .await
+            .iter()
+            .filter(|(k, _)| k.starts_with("attempt:"))
+            .map(|(_, v)| Attempt::read(v))
+            .collect::<Result<Vec<_>>>()?;
+        attempts.retain(|attempt| attempt.request_ref == request_ref);
+        attempts.sort_by_key(|attempt| attempt.number);
+        Ok(attempts)
     }
     async fn sample(
         &self,
@@ -3045,62 +3312,73 @@ impl Stored {
         epoch: u64,
     ) -> Result<Option<Value>> {
         let server = self.server()?;
-        let config = self.config();
+        let config = self.config().await;
         let limits = &config["limits"];
         let mut key = original_key.to_owned();
         while self
             .execution_allowed(epoch, id, Some(&role["model"]))
             .await?
         {
-            let request = record(&self.records(), &key)?;
+            let request = record(&self.records().await, &key)?;
             if let Some(next) = request["replacedBy"].as_str() {
                 key = format!("request:{next}");
                 continue;
             }
             let deadline = n(&request["owner"]["deadlineAt"]);
             if now() >= deadline {
-                self.save_stop(id, "cancelled", "deadline")?;
+                self.save_stop(id, "cancelled", "deadline", epoch).await?;
                 return Ok(None);
             }
             if !request["result"].is_null() {
                 return Ok(Some(request["result"].clone()));
             }
-            let attempts = self.attempts(s(&request["requestRef"]));
-            let previous = attempts.last().cloned().unwrap_or(json!({}));
+            let attempts = self.attempts(s(&request["requestRef"])).await?;
+            let previous = attempts.last().and_then(|attempt| attempt.outcome.as_ref());
+            let failure = match previous {
+                Some(AttemptOutcome::Error {
+                    code,
+                    retryable,
+                    retry_at,
+                }) => Some((code.as_str(), *retryable, *retry_at)),
+                _ => None,
+            };
             if request["purpose"] == "answer"
                 && !request["owner"]["conversationKey"].is_null()
                 && (self
                     .records()
+                    .await
                     .contains_key(&format!("compaction:{}", s(&request["requestRef"])))
                     || n(&request["estimatedInputTokens"]) as usize >= budget(role, limits)?.0
-                    || previous["code"] == "context-overflow"
+                    || failure.is_some_and(|(code, _, _)| code == "context-overflow")
                         && request["compactionAttempted"] != true)
             {
                 self.compact(&key, role, id, epoch).await?;
-                if !self.live(epoch, id) || record(&self.records(), &key)?["replacedBy"].is_null() {
+                if !self.live(epoch, id).await
+                    || record(&self.records().await, &key)?["replacedBy"].is_null()
+                {
                     return Ok(None);
                 }
                 continue;
             }
             if request["purpose"] == "summary"
-                && ((previous["outcome"] == "error" && previous["retryable"] != true)
-                    || attempts.len() >= 2)
+                && (failure.is_some_and(|(_, retryable, _)| !retryable) || attempts.len() >= 2)
             {
                 return Err(err("context-budget"));
             }
-            if previous["outcome"] == "error" && previous["retryable"] != true {
-                return Err(err(s(&previous["code"])));
+            if let Some((code, false, _)) = failure {
+                return Err(err(code));
             }
             if attempts.len()
                 >= request["attemptLimit"]
                     .as_u64()
                     .unwrap_or(n(&limits["maxAttempts"])) as usize
             {
-                return Err(err(previous["code"].as_str().unwrap_or("attempt-limit")));
+                return Err(err(failure.map_or("attempt-limit", |(code, _, _)| code)));
             }
-            if n(&previous["retryAt"]) > now() {
+            let retry_at = failure.map_or(0, |(_, _, retry_at)| retry_at);
+            if retry_at > now() {
                 tokio::time::sleep(Duration::from_millis(
-                    n(&previous["retryAt"])
+                    retry_at
                         .saturating_sub(now())
                         .min(deadline.saturating_sub(now())),
                 ))
@@ -3116,7 +3394,7 @@ impl Stored {
             let secret = tokio::time::timeout(
                 Duration::from_millis(server.0.options.authorization_timeout_ms),
                 server.0.options.resolve_credential.resolve(
-                    self.init().unwrap()["owner"].clone(),
+                    self.init().await.unwrap()["owner"].clone(),
                     s(&role["endpoint"]["auth"]["credentialRef"]),
                 ),
             )
@@ -3124,8 +3402,8 @@ impl Stored {
             let secret = match secret {
                 Ok(Ok(secret)) if !secret.is_empty() => secret,
                 _ => {
-                    if self.live(epoch, id) {
-                        self.block("credential-unavailable")?;
+                    if self.live(epoch, id).await {
+                        self.block("credential-unavailable", epoch).await?;
                     }
                     return Ok(None);
                 }
@@ -3137,10 +3415,16 @@ impl Stored {
                 return Ok(None);
             }
             let number = attempts.len() + 1;
-            let attempt_key = format!("attempt:{}:{number}", s(&request["requestRef"]));
-            if !self.active_commit(epoch,id,vec![(attempt_key.clone(),json!({"requestRef":request["requestRef"],"number":number,"recordedAt":now(),"usage":{},"usageFinal":false}))])?{return Ok(None);}
+            let attempt = Attempt::new(s(&request["requestRef"]).to_owned(), number, now());
+            let attempt_key = attempt.key();
+            if !self
+                .active_commit(epoch, id, vec![(attempt_key.clone(), attempt.into_value())])
+                .await?
             {
-                self.state.lock().unwrap().partial = Value::Null;
+                return Ok(None);
+            }
+            {
+                self.state.lock().await.partial = Value::Null;
             }
             if !self
                 .execution_allowed(epoch, id, Some(&role["model"]))
@@ -3148,7 +3432,7 @@ impl Stored {
             {
                 return Ok(None);
             }
-            let payload = history::read_payload(&self.records(), &request["payload"])?;
+            let payload = history::read_payload(&self.records().await, &request["payload"])?;
             let mut sequence = 0;
             let mut result = None;
             let sampling = async {
@@ -3160,17 +3444,25 @@ impl Stored {
                     .await?;
                 while let Some(event) = stream.next().await {
                     let event = event?;
-                    if !self.live(epoch, id) {
+                    if !self.live(epoch, id).await {
                         return Ok(());
                     }
                     if result.is_some() {
                         return Err(Error::model("invalid-stream", false));
                     }
                     if event["type"] == "delta" {
-                        if self.init().unwrap()["kind"] == "interactive"
+                        if self.init().await.unwrap()["kind"] == "interactive"
                             && !request["messageId"].is_null()
                         {
-                            let mut state = self.state.lock().unwrap();
+                            let mut state = self.state.lock().await;
+                            if !state.ready
+                                || server.closed()
+                                || state.epoch != epoch
+                                || !self.input_without_lock(&state, id)?["stop"].is_null()
+                                || !self.input_without_lock(&state, id)?["terminal"].is_null()
+                            {
+                                return Ok(());
+                            }
                             let text =
                                 format!("{}{}", s(&state.partial["text"]), s(&event["text"]));
                             if text.len() > 1024 * 1024 {
@@ -3197,16 +3489,20 @@ impl Stored {
                         {
                             return Err(Error::model("invalid-usage", false));
                         }
-                        let mut attempt = record(&self.records(), &attempt_key)?;
+                        let mut attempt =
+                            Attempt::read(&record(&self.records().await, &attempt_key)?)?;
                         for (k, v) in usage {
-                            attempt["usage"][k] = v.clone();
+                            attempt.usage.insert(k.clone(), v.clone());
                         }
-                        attempt["usageFinal"] = json!(
-                            event["usageFinal"] == true
-                                && !attempt["usage"]["input"].is_null()
-                                && !attempt["usage"]["output"].is_null()
-                        );
-                        self.active_commit(epoch, id, vec![(attempt_key.clone(), attempt)])?;
+                        attempt.usage_final = event["usageFinal"] == true
+                            && attempt.usage.get("input").is_some_and(|v| !v.is_null())
+                            && attempt.usage.get("output").is_some_and(|v| !v.is_null());
+                        self.active_commit(
+                            epoch,
+                            id,
+                            vec![(attempt_key.clone(), attempt.into_value())],
+                        )
+                        .await?;
                     }
                     if event["type"] == "result" {
                         let mut saved = event.clone();
@@ -3229,29 +3525,32 @@ impl Stored {
             )
             .await
             .unwrap_or_else(|_| Err(Error::model("transport", true)));
-            if !self.live(epoch, id) {
+            if !self.live(epoch, id).await {
                 return Ok(None);
             }
-            let mut attempt = record(&self.records(), &attempt_key)?;
+            let mut attempt = Attempt::read(&record(&self.records().await, &attempt_key)?)?;
             match sampled {
                 Ok(()) => {
-                    attempt["outcome"] = json!("result");
+                    attempt.outcome = Some(AttemptOutcome::Result);
                     self.active_commit(
                         epoch,
                         id,
                         vec![
-                            (attempt_key, attempt),
+                            (attempt_key, attempt.into_value()),
                             (key.clone(), set(&request, "result", result.unwrap())),
                         ],
-                    )?;
+                    )
+                    .await?;
                 }
                 Err(error) => {
-                    self.state.lock().unwrap().partial = Value::Null;
-                    attempt["outcome"] = json!("error");
-                    attempt["code"] = json!(error.code);
-                    attempt["retryable"] = json!(error.retryable);
-                    attempt["retryAt"] = json!(now() + error.retry_after_ms.clamp(100, 30000));
-                    self.active_commit(epoch, id, vec![(attempt_key, attempt)])?;
+                    self.state.lock().await.partial = Value::Null;
+                    attempt.outcome = Some(AttemptOutcome::Error {
+                        code: error.code,
+                        retryable: error.retryable,
+                        retry_at: now() + error.retry_after_ms.clamp(100, 30000),
+                    });
+                    self.active_commit(epoch, id, vec![(attempt_key, attempt.into_value())])
+                        .await?;
                 }
             }
         }
@@ -3268,19 +3567,21 @@ impl Stored {
         if !self.execution_allowed(epoch, id, None).await? {
             return Ok(());
         }
-        let item = self.input(id).unwrap();
-        let config = self.config();
+        let item = self.input(id).await.unwrap();
+        let config = self.config().await;
         let role = &config["generate"];
         let key = format!("request:g:{}", s(&item["submissionId"]));
-        if !self.records().contains_key(&key) {
-            let (request, mut changes) = self.prepare_request(
-                role,
-                json!(messages(&config, role, &[], Some(s(&item["rendered"])))),
-                json!({"deadlineAt":item["deadlineAt"],"submissionId":item["submissionId"]}),
-                &[],
-            )?;
+        if !self.records().await.contains_key(&key) {
+            let (request, mut changes) = self
+                .prepare_request(
+                    role,
+                    json!(messages(&config, role, &[], Some(s(&item["rendered"])))),
+                    json!({"deadlineAt":item["deadlineAt"],"submissionId":item["submissionId"]}),
+                    &[],
+                )
+                .await?;
             changes.push((key.clone(), request));
-            self.active_commit(epoch, id, changes)?;
+            self.active_commit(epoch, id, changes).await?;
         }
         if let Some(result) = self.sample(&key, role, id, epoch).await? {
             if self.execution_allowed(epoch, id, None).await? {
@@ -3298,8 +3599,8 @@ impl Stored {
     }
     async fn complete(&self, text: &str, id: &str, epoch: u64) -> Result<()> {
         let server = self.server()?;
-        let init = self.init().unwrap();
-        let item = self.input(id).unwrap();
+        let init = self.init().await.unwrap();
+        let item = self.input(id).await.unwrap();
         let handler = &server.0.channels[s(&init["channel"])].handler;
         let output = handler
             .read_output(text, item["parsed"].clone())
@@ -3307,20 +3608,20 @@ impl Stored {
         if !self.execution_allowed(epoch, id, None).await? {
             return Ok(());
         }
-        let mut terminal = self.input(id).unwrap();
+        let mut terminal = self.input(id).await.unwrap();
         terminal["terminal"] = json!({"status":"completed","output":output});
         terminal["terminalAt"] = json!(now());
         let mut changes = vec![(format!("input:{id}"), terminal)];
-        self.finish_round(&mut changes)?;
-        self.active_commit(epoch, id, changes)?;
+        self.finish_round(&mut changes).await?;
+        self.active_commit(epoch, id, changes).await?;
         Ok(())
     }
-    fn model_history(&self, c: &Value) -> Result<Value> {
+    async fn model_history(&self, c: &Value) -> Result<Value> {
         let mut history = json!({"id":c["id"],"count":c["messageCount"]});
-        let messages = history::read_history(&self.records(), &history)?;
+        let messages = history::read_history(&self.records().await, &history)?;
         let mut notes = vec![];
         let mut previous = Value::Null;
-        let inputs = self.inputs();
+        let inputs = self.inputs().await;
         for i in 0..=messages.len() {
             let turn = messages
                 .get(i)
@@ -3347,50 +3648,52 @@ impl Stored {
     }
     async fn investigate(&self, conversation_key: &str, id: &str, epoch: u64) -> Result<()> {
         let key = format!("conversation:{conversation_key}");
-        let config = self.config();
+        let config = self.config().await;
         let limits = &config["limits"];
         while self.execution_allowed(epoch, id, None).await? {
-            let mut c = record(&self.records(), &key)?;
+            let mut c = record(&self.records().await, &key)?;
             if !c["turn"]["terminal"].is_null() {
                 return Ok(());
             }
             if now() >= n(&c["turn"]["deadlineAt"]) {
-                self.save_stop(id, "cancelled", "deadline")?;
+                self.save_stop(id, "cancelled", "deadline", epoch).await?;
                 return Ok(());
             }
             let role = &config["roles"][s(&c["role"])];
             if let Some(batch) = c["turn"]["batch"].as_array() {
                 for call in batch {
                     self.execute_tool(s(call), id, epoch).await?;
-                    if !self.live(epoch, id) {
+                    if !self.live(epoch, id).await {
                         return Ok(());
                     }
                 }
-                c = record(&self.records(), &key)?;
+                c = record(&self.records().await, &key)?;
+                let records = self.records().await;
                 if array(&c["turn"]["batch"])
                     .iter()
-                    .any(|r| self.records()[&format!("call:{}", s(r))]["outcome"].is_null())
+                    .any(|r| records[&format!("call:{}", s(r))]["outcome"].is_null())
                 {
                     return Err(err("unclosed-tool-batch"));
                 }
                 remove(&mut c["turn"], "batch");
-                self.active_commit(epoch, id, vec![(key.clone(), c)])?;
+                self.active_commit(epoch, id, vec![(key.clone(), c)])
+                    .await?;
                 continue;
             }
             if c["turn"]["request"].is_null() {
                 if n(&c["turn"]["modelCalls"]) >= n(&limits["maxModelCalls"]) {
                     return Err(err("model-call-limit"));
                 }
-                let(request,mut changes)=self.prepare_request(role,self.model_history(&c)?,json!({"conversationKey":conversation_key,"turnId":c["turn"]["id"],"role":c["role"],"deadlineAt":c["turn"]["deadlineAt"],"submissionId":self.input(id).unwrap()["submissionId"]}),&array(&c["modelTools"]))?;
+                let(request,mut changes)=self.prepare_request(role,self.model_history(&c).await?,json!({"conversationKey":conversation_key,"turnId":c["turn"]["id"],"role":c["role"],"deadlineAt":c["turn"]["deadlineAt"],"submissionId":self.input(id).await.unwrap()["submissionId"]}),&array(&c["modelTools"])).await?;
                 let mut request = request;
-                if self.init().unwrap()["kind"] == "interactive" {
+                if self.init().await.unwrap()["kind"] == "interactive" {
                     request["messageId"] = json!(uid());
                 }
                 let ref_key = format!("request:{}", s(&request["requestRef"]));
                 c["turn"]["modelCalls"] = json!(n(&c["turn"]["modelCalls"]) + 1);
                 c["turn"]["request"] = json!(ref_key);
                 changes.extend([(ref_key, request), (key.clone(), c)]);
-                self.active_commit(epoch, id, changes)?;
+                self.active_commit(epoch, id, changes).await?;
                 continue;
             }
             let Some(result) = self
@@ -3405,8 +3708,8 @@ impl Stored {
             {
                 return Ok(());
             }
-            c = record(&self.records(), &key)?;
-            let request = record(&self.records(), s(&c["turn"]["request"]))?;
+            c = record(&self.records().await, &key)?;
+            let request = record(&self.records().await, s(&c["turn"]["request"]))?;
             remove(&mut c["turn"], "request");
             if result["stop"] == "length" {
                 return Err(err("truncated-output"));
@@ -3422,13 +3725,13 @@ impl Stored {
                 c["turn"]["terminal"] = json!({"status":"completed","text":result["text"]});
                 c["turn"]["terminalAt"] = json!(now());
                 let mut changes = conversation_changes(&c, vec![message])?;
-                if self.init().unwrap()["kind"] == "interactive" {
-                    let mut terminal = self.input(id).unwrap();
+                if self.init().await.unwrap()["kind"] == "interactive" {
+                    let mut terminal = self.input(id).await.unwrap();
                     terminal["terminal"] = json!({"status":"completed","output":result["text"]});
                     terminal["terminalAt"] = json!(now());
                     changes.push((format!("input:{id}"), terminal));
                 }
-                self.active_commit(epoch, id, changes)?;
+                self.active_commit(epoch, id, changes).await?;
                 return Ok(());
             }
             let calls = array(&result["toolCalls"]);
@@ -3444,7 +3747,8 @@ impl Stored {
             {
                 return Err(err("invalid-tool-calls"));
             }
-            let batch=calls.iter().map(|v|json!({"callRef":uid(),"conversationKey":conversation_key,"turnId":c["turn"]["id"],"submissionId":self.input(id).unwrap()["submissionId"],"providerId":v["id"],"name":v["name"],"rawArguments":v["arguments"],"deadlineAt":n(&c["turn"]["deadlineAt"]).min(now()+n(&limits["toolTimeoutMs"])),"attempts":0})).collect::<Vec<_>>();
+            let submission_id = self.input(id).await.unwrap()["submissionId"].clone();
+            let batch=calls.iter().map(|v|json!({"callRef":uid(),"conversationKey":conversation_key,"turnId":c["turn"]["id"],"submissionId":submission_id,"providerId":v["id"],"name":v["name"],"rawArguments":v["arguments"],"deadlineAt":n(&c["turn"]["deadlineAt"]).min(now()+n(&limits["toolTimeoutMs"])),"attempts":0})).collect::<Vec<_>>();
             c["turn"]["batch"] = json!(
                 batch
                     .iter()
@@ -3459,7 +3763,7 @@ impl Stored {
                     .iter()
                     .map(|v| (format!("call:{}", s(&v["callRef"])), v.clone())),
             );
-            self.active_commit(epoch, id, changes)?;
+            self.active_commit(epoch, id, changes).await?;
             if n(&c["turn"]["toolCalls"]) > n(&limits["maxToolCalls"]) {
                 return Err(err("tool-call-limit"));
             }
@@ -3467,32 +3771,33 @@ impl Stored {
         Ok(())
     }
     async fn compact(&self, key: &str, role: &Value, id: &str, epoch: u64) -> Result<()> {
-        let config = self.config();
+        let config = self.config().await;
         let limits = &config["limits"];
-        let mut source = record(&self.records(), key)?;
+        let mut source = record(&self.records().await, key)?;
         let remaining = source["attemptLimit"]
             .as_u64()
             .unwrap_or(n(&limits["maxAttempts"]))
-            .saturating_sub(self.attempts(s(&source["requestRef"])).len() as u64);
+            .saturating_sub(self.attempts(s(&source["requestRef"])).await?.len() as u64);
         if remaining == 0 {
             return Err(err("context-budget"));
         }
         let span_key = format!("compaction:{}", s(&source["requestRef"]));
-        let span = if let Some(span) = self.records().get(&span_key) {
+        let span = if let Some(span) = self.records().await.get(&span_key) {
             span.clone()
         } else {
             if source["compactionAttempted"] == true {
                 return Err(err("context-budget"));
             }
             let selected = history::select_range(
-                &self.records(),
+                &self.records().await,
                 &source["payload"],
                 1 + array(&config["knowledge"]).len(),
                 s(&source["owner"]["turnId"]),
                 budget(role, limits)?.1,
             )?
             .ok_or_else(|| err("context-budget"))?;
-            let payload = history::summary_payload(&self.records(), &source["payload"], &selected)?;
+            let payload =
+                history::summary_payload(&self.records().await, &source["payload"], &selected)?;
             let ref_id = uid();
             let mut stored = payload.clone();
             remove(&mut stored, "messages");
@@ -3527,7 +3832,7 @@ impl Stored {
                 (span_key.clone(), span.clone()),
                 (format!("request:{ref_id}"), summary),
             ]);
-            if !self.active_commit(epoch, id, changes)? {
+            if !self.active_commit(epoch, id, changes).await? {
                 return Ok(());
             }
             span
@@ -3544,19 +3849,22 @@ impl Stored {
         {
             return Ok(());
         }
-        source = record(&self.records(), key)?;
+        source = record(&self.records().await, key)?;
         let c_key = format!("conversation:{}", s(&source["owner"]["conversationKey"]));
-        let mut c = record(&self.records(), &c_key)?;
+        let mut c = record(&self.records().await, &c_key)?;
         if c["turn"]["request"] != key
             || c["turn"]["id"] != source["owner"]["turnId"]
             || c["compaction"] != span["previous"]
         {
             return Ok(());
         }
-        let summary = record(&self.records(), &format!("request:{}", s(&span["summary"])))?;
+        let summary = record(
+            &self.records().await,
+            &format!("request:{}", s(&span["summary"])),
+        )?;
         if !history::valid_summary(
             &result,
-            &history::read_payload(&self.records(), &summary["payload"])?,
+            &history::read_payload(&self.records().await, &summary["payload"])?,
         ) {
             return Err(err("context-budget"));
         }
@@ -3564,7 +3872,7 @@ impl Stored {
         let adopted = set(&span, "replacement", json!(ref_id));
         let mut payload = source["payload"].clone();
         payload["history"]["compaction"] = source["requestRef"].clone();
-        let mut candidate = self.records();
+        let mut candidate = self.records().await;
         candidate.insert(span_key.clone(), adopted.clone());
         let estimated = estimate_input_tokens(&history::read_payload(&candidate, &payload)?);
         if estimated >= budget(role, limits)?.0
@@ -3589,7 +3897,8 @@ impl Stored {
                 (format!("request:{ref_id}"), replacement),
                 (c_key, c),
             ],
-        )?;
+        )
+        .await?;
         Ok(())
     }
 }
@@ -3609,4 +3918,346 @@ fn inclusion_changes(records: &Records, item: &Value) -> Result<Changes> {
         vec![json!({"role":"user","content":item["content"]})],
     )?);
     Ok(changes)
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("solaris-storage-{}", uid()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn stored(folder: &std::path::Path) -> Arc<Stored> {
+        let mut journal = Journal::open(folder.join("main.jsonl")).unwrap();
+        journal.repair_tail().unwrap();
+        let (notices, _) = broadcast::channel(32);
+        let (signal, _) = watch::channel(false);
+        Arc::new(Stored {
+            server: Weak::new(),
+            folder: folder.to_owned(),
+            state: State::new(Runtime {
+                journal,
+                ready: true,
+                blocked: String::new(),
+                epoch: 0,
+                observer_generation: 0,
+                worker: None,
+                timer: None,
+                partial: Value::Null,
+            }),
+            notices,
+            signal,
+            resuming: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_waiter_keeps_commit_ownership_and_close_waits_in_order() {
+        let temp = TempDir::new();
+        let stored = stored(&temp.0);
+        let before = stored.records().await;
+        let mut notices = stored.notices.subscribe();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = {
+            let stored = stored.clone();
+            tokio::spawn(async move {
+                let mut state = stored.state.lock().await;
+                let notices = stored.notices.clone();
+                state
+                    .blocking(move |state| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        publish_commit(state, vec![("first".into(), json!(1))], &notices)
+                    })
+                    .await
+                    .unwrap();
+            })
+        };
+        entered_rx.await.unwrap();
+        assert!(notices.try_recv().is_err());
+        assert!(before.is_empty());
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        let second = {
+            let stored = stored.clone();
+            tokio::spawn(async move {
+                let mut state = stored.state.lock().await;
+                assert!(state.ready);
+                assert_eq!(state.journal.seq, 1);
+                commit_locked(
+                    &mut state,
+                    vec![("second".into(), json!(2))],
+                    &stored.notices,
+                )
+                .await
+                .unwrap()
+            })
+        };
+        tokio::task::yield_now().await;
+        let close = {
+            let stored = stored.clone();
+            tokio::spawn(async move {
+                stored.close().await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!second.is_finished());
+        assert!(!close.is_finished());
+        release_tx.send(()).unwrap();
+        assert_eq!(second.await.unwrap(), 2);
+        close.await.unwrap();
+        let state = stored.state.lock().await;
+        assert_eq!(state.epoch, 1);
+        assert!(!state.ready);
+        assert_eq!(state.journal.seq, 2);
+        assert_eq!(state.journal.records["first"], 1);
+        assert_eq!(state.journal.records["second"], 2);
+        assert!(before.is_empty());
+        drop(state);
+        assert_eq!(notices.try_recv().unwrap()["type"], "change");
+        assert_eq!(notices.try_recv().unwrap()["type"], "change");
+        assert_eq!(notices.try_recv().unwrap()["type"], "closed");
+        assert!(notices.try_recv().is_err());
+        let replayed = Journal::open(temp.0.join("main.jsonl")).unwrap();
+        assert_eq!(replayed.seq, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn faulted_commit_does_not_publish_and_invalidates_execution() {
+        let temp = TempDir::new();
+        let stored = stored(&temp.0);
+        let mut notices = stored.notices.subscribe();
+        let mut state = stored.state.lock().await;
+        state.journal.faulted = true;
+        let before = state.journal.records.clone();
+        let error = commit_locked(
+            &mut state,
+            vec![("unpublished".into(), json!(true))],
+            &stored.notices,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "storage-failed");
+        assert!(!state.ready);
+        assert_eq!(state.epoch, 1);
+        assert_eq!(state.journal.seq, 0);
+        assert!(state.journal.records.is_empty());
+        assert!(before.is_empty());
+        assert_eq!(notices.try_recv().unwrap()["type"], "error");
+        assert!(notices.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_wins_over_a_stale_commit_waiting_for_storage_ownership() {
+        let temp = TempDir::new();
+        let server = AgentServer::create(ServerOptions::new(
+            temp.0.join("server"),
+            vec![],
+            vec![],
+            "a".repeat(64),
+            Arc::new(Allow),
+            Arc::new(Allow),
+        ))
+        .await
+        .unwrap();
+        let mut stored = stored(&temp.0);
+        Arc::get_mut(&mut stored).unwrap().server = Arc::downgrade(&server.0);
+        {
+            let mut state = stored.state.lock().await;
+            commit_locked(
+                &mut state,
+                vec![
+                    ("init".into(), json!({"kind":"generation"})),
+                    (
+                        "input:turn".into(),
+                        json!({"requestId":"turn","deadlineAt":now()+60_000}),
+                    ),
+                ],
+                &stored.notices,
+            )
+            .await
+            .unwrap();
+        }
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner = {
+            let stored = stored.clone();
+            tokio::spawn(async move {
+                stored
+                    .state
+                    .lock()
+                    .await
+                    .blocking(move |_| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    })
+                    .await;
+            })
+        };
+        entered_rx.await.unwrap();
+        let close = {
+            let stored = stored.clone();
+            tokio::spawn(async move {
+                stored.close().await;
+            })
+        };
+        tokio::task::yield_now().await;
+        let stale = {
+            let stored = stored.clone();
+            tokio::spawn(async move {
+                stored
+                    .active_commit(0, "turn", vec![("late".into(), json!(true))])
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        release_tx.send(()).unwrap();
+        owner.await.unwrap();
+        close.await.unwrap();
+        assert!(!stale.await.unwrap().unwrap());
+        assert!(!stored.records().await.contains_key("late"));
+        assert_eq!(stored.state.lock().await.journal.seq, 1);
+        server.close().await.unwrap();
+    }
+
+    struct Allow;
+    #[async_trait]
+    impl Authorizer for Allow {
+        async fn authorize(&self, _: Value) -> Authorization {
+            Authorization::Allowed
+        }
+    }
+    #[async_trait]
+    impl CredentialResolver for Allow {
+        async fn resolve(&self, _: Value, _: &str) -> Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    // A FIFO makes the actual replay read wait for EOF without production delay hooks.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_replay_leaves_other_session_open_and_timers_runnable() {
+        use std::io::Write;
+        let temp = TempDir::new();
+        let baseline_path = temp.0.join("baseline.jsonl");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&baseline_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let writer_path = baseline_path.clone();
+        let baseline_writer = std::thread::spawn(move || {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(writer_path)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            drop(file);
+        });
+        let tick = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        });
+        tokio::task::yield_now().await;
+        let baseline_start = std::time::Instant::now();
+        Journal::open(baseline_path).unwrap();
+        let baseline_elapsed = baseline_start.elapsed();
+        assert!(!tick.is_finished());
+        baseline_writer.join().unwrap();
+        tick.await.unwrap();
+        eprintln!(
+            "synchronous FIFO replay occupied executor for {:?}",
+            baseline_elapsed
+        );
+
+        let server = AgentServer::create(ServerOptions::new(
+            temp.0.clone(),
+            vec![],
+            vec![],
+            "a".repeat(64),
+            Arc::new(Allow),
+            Arc::new(Allow),
+        ))
+        .await
+        .unwrap();
+        let fast = server
+            .load("fast", "11111111-1111-4111-8111-111111111111")
+            .await
+            .unwrap();
+        {
+            let mut state = fast.state.lock().await;
+            state
+                .blocking(|state| state.journal.repair_tail())
+                .await
+                .unwrap();
+            commit_locked(&mut state, vec![("init".into(), json!({"kind":"generation","config":{},"channel":"fast","sessionId":"11111111-1111-4111-8111-111111111111","owner":{"id":"alice","namespace":"test","scope":"team"}}))], &fast.notices).await.unwrap();
+        }
+        let folder = temp
+            .0
+            .join("slow/sessions/22222222-2222-4222-8222-222222222222");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("main.jsonl");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let fifo = tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            file.flush().unwrap();
+        });
+        let replay = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                server
+                    .load("slow", "22222222-2222-4222-8222-222222222222")
+                    .await
+            })
+        };
+        entered_rx.await.unwrap();
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            let principal = json!({"id":"alice","namespace":"test","scope":"team"});
+            server
+                .open_session("fast", "11111111-1111-4111-8111-111111111111", principal)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let first = server.load("other", "33333333-3333-4333-8333-333333333333");
+            let second = server.load("other", "33333333-3333-4333-8333-333333333333");
+            let (first, second) = tokio::join!(first, second);
+            assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
+        })
+        .await
+        .unwrap();
+        eprintln!(
+            "blocked FIFO replay: other session open + timer + concurrent load completed in {:?}",
+            started.elapsed()
+        );
+        assert!(!replay.is_finished());
+        release_tx.send(()).unwrap();
+        fifo.await.unwrap();
+        replay.await.unwrap().unwrap();
+        server.close().await.unwrap();
+    }
 }

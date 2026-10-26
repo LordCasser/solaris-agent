@@ -36,14 +36,14 @@ from/to 必填，使用 UTC ISO 8601 时间，范围为 `[from,to)`，须满足 
 
 响应形状示意：
 
-```ts
-{
-  scope: { from, to, channel? },
-  snapshot: { readStartedAt, readFinishedAt },
-  totals: { tokens, requests },
-  channels: [{ channel, tokens, requests }]
-}
-```
+| 响应部分 | 内容 |
+|---|---|
+| scope | from、to 及可选 channel |
+| snapshot | 读取开始与结束时间 |
+| totals | 总用量及业务输入耗时统计 |
+| channels | 各 channel 的同口径统计 |
+
+这是待实现接口的语义分组，具体字段在相应共同 change 中冻结。
 
 tokens/requests 按第 13.1 节返回。channels 每个纳入的 channel 一项，即使该时间范围没有记录也返回空统计。totals 从同一批记录计算，token 按已知值合并、覆盖次数和缺失计数累加；全范围有 attempt 但某字段全部未知时，该字段仍为 null，不能因某个空 channel 的零值把它变成已知零。任一 attempt 不完整时 totals.tokens.total 为 null；平均耗时按样本总和/样本数计算，不平均各 channel 的平均值。指定单个 channel 时 totals 与该行相同。
 

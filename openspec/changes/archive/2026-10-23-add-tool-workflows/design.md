@@ -15,7 +15,7 @@
 5. 沿用 [第 8 章](../../../../docs/design/runtime/08-context-budget.md) 的完整输入估值和输出预留，每次模型调用前检查。超限或 endpoint 返回 context-overflow 时明确结束调查，不按网络错误反复重试，不删除历史、工具配对或输入约束。阻塞摘要在 W-05 单独实现；本 change 不预建 sideband、摘要请求或采用检查点。
 6. workflow 使用 initial/advance 和绑定流程的 request/investigate/save/finish。阶段串行，当前直接请求或 child 未全部收尾不能推进；progress 是持久检查点的公开投影。外部观察不订阅内部模型正文流，只有已提交的获准进度和最终结果进入 workflow SSE。
 
-实现使用原 session 的一个执行循环和同一 main.jsonl。MCP 采用官方客户端，逐次建立并核验 Streamable HTTP 连接；JSON Schema 由 Ajv 校验，不自建协议栈或校验器。工具使用声明的 sources 参与资源授权，已保存证据的来源保守地约束整个 session。read_artifact 在 P1 只开放本 conversation 已终结工具的附件，未实现固定材料附件或跨对话交付。SDK 返回值、默认额度和装配示例见[开发文档](../../../../docs/development.md#固定-workflow)。
+实现使用原 session 的一个执行循环和同一 main.jsonl。MCP 采用官方客户端，逐次建立并核验 Streamable HTTP 连接；JSON Schema 由 Ajv 校验，不自建协议栈或校验器。工具使用声明的 sources 参与资源授权，已保存证据的来源保守地约束整个 session。read_artifact 在 P1 只开放本 conversation 已终结工具的附件，未实现固定材料附件或跨对话交付。SDK 返回值、默认额度和装配示例见[开发文档](../../../../typescript/docs/development.md#固定-workflow)。
 
 ## Failure and Recovery
 

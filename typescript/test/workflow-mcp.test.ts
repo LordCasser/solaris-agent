@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { createAgentServer, type ServerOptions } from '../src/core.js';
 import { defineWorkflowChannel } from '../src/channel.js';
-import { defineMcpTool } from '../src/mcp.js';
+import { defineMcpTool } from 'solaris-agent/mcp';
 import type { Endpoint, EndpointProtocol, Json, ModelRequest, ModelTool } from '../src/types.js';
 
 const owner = { namespace: 'tenant', id: 'operator', scope: 'team' };

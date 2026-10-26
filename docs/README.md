@@ -1,6 +1,19 @@
 # 文档导航
 
-本仓库保存产品需求、目标架构、外部调研和原始讨论。[PRD](prd/README.md) 与实施计划定义需求和优先级，[OpenSpec](../openspec/README.md) 拆分待实现增量，[架构设计](design/README.md) 解释技术合同。research 与 comparisons 不自动成为产品需求，也不构成采用外部代码或依赖的承诺。
+根目录保存三种语言共用的产品需求、宏观架构、跨语言验收、外部调研和原始讨论。[PRD](prd/README.md) 定义范围与优先级，[根 OpenSpec](../openspec/README.md) 定义共同功能与接口，[架构设计](design/README.md) 解释系统边界和取舍。语言 API、源码结构、并发与资源管理、依赖、安装和部署放在语言目录。research 与 comparisons 不自动成为产品需求，也不构成采用外部代码或依赖的承诺。
+
+## 两层文档
+
+| 层次 | 入口与责任 |
+|---|---|
+| 根 `docs/` | 共同对象、执行与持久化边界、HTTP/SSE、权限、恢复、能力范围及验收状态 |
+| [typescript/docs](../typescript/docs/README.md) | TypeScript 类型与回调、Node 异步和文件机制、实际模块、开发与部署 |
+| [rust/docs](../rust/docs/README.md) | Rust trait 与所有权、Tokio 任务、crate/feature、开发与部署 |
+| [python/docs](../python/docs/README.md) | Python 配置与 callable、asyncio 生命周期、package/extras、开发与部署 |
+
+共同架构不要求三种语言有相同的类、目录树或内部 JSON 编码。语言层说明当前实现怎样满足共同边界，架构债务单独记录；不能把一种语言的惯例当作另外两种语言的实现模板。
+
+根 spec 是当前行为合同，根 design 可以包含明确标记的未来目标；语言 spec 是实现约束，语言 docs 解释实现事实与取舍。修改共同功能时维护根合同和逐语言验收，纯语言内部重构只维护该语言层。
 
 ## 从这里开始
 
@@ -29,12 +42,14 @@
 ```text
 docs/
 ├── prd/            产品需求、MVP 顺序、特性优先级与待确认项
-├── design/         架构介绍；service、runtime、validation、references 分专题保存细则
+├── design/         共同架构；系统边界、状态归属、接口语义及失败/恢复原则
 ├── research/       按被研究项目归档；实现事实、历史问题与取舍
 ├── comparisons/    跨项目对照；真实接口、模块树、可借鉴亮点
 ├── sources/        原始讨论摘录、来源与固定版本清单
 └── archive/        早期完整报告和项目草稿；不作为当前方案
 ```
+
+历史归档和外部研究保留当时的语言、接口及代码路径，作为来源证据，不作为当前实现模板；它们不因文档分层迁成某种语言的规范。各语言自己的实现说明必须进入本语言 docs。
 
 每个专题自己的 README 管理详细目录，顶层只保留入口。后续同一项目的新增研究放进对应项目目录，不继续在 research 根目录堆文件。
 

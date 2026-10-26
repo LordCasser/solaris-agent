@@ -6,13 +6,7 @@
 
 ConversationConfig 的 backgroundCompactAt 缺省为 0，表示关闭；启用时取 (0, 1) 内的比例，按第 8 章可用输入预算 B 计算。generation、规划和报告角色禁用；interactive 主对话、长调查角色及允许的调查委派对话可按需启用。初始化锁定配置，旧 session 不因默认配置改变而切换行为。已有阻塞压缩始终保留。
 
-```ts
-// ConversationConfig 配置增量，其余字段见第 3 章。
-const huntingConversation = {
-  /* 模型、指令及工具省略 */
-  backgroundCompactAt: 0.8,
-};
-```
+对话可以在已使用预算达到给定比例时提前准备摘要，例如 0.8。具体配置表示由语言实现决定；这一目标能力尚未交付，不是当前阻塞压缩的开关。
 
 ## 10.2 观察与生命周期
 

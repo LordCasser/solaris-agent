@@ -12,8 +12,8 @@ use async_stream::stream;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServer, Authorization, Authorizer, CredentialResolver, Handler, Protocol, Result,
-    ServerOptions, define_generation_channel, protocol::ModelStream,
+    AgentServer, Authorization, Authorizer, CredentialResolver, Handler, ModelStream, Protocol,
+    Result, ServerOptions, define_generation_channel,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -44,6 +44,7 @@ impl Drop for TempDir {
 
 struct ReadGate {
     armed: AtomicBool,
+    denied: AtomicBool,
     entered: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -54,7 +55,11 @@ impl Authorizer for ReadGate {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        Authorization::Allowed
+        if access["action"] == "read" && self.denied.load(Ordering::SeqCst) {
+            Authorization::Denied
+        } else {
+            Authorization::Allowed
+        }
     }
 }
 #[async_trait]
@@ -124,7 +129,14 @@ fn project(query: Query, value: &Value) -> (String, u64, Value) {
     }
 }
 
-async fn verify_snapshot(query: Query) {
+#[derive(Clone, Copy)]
+enum Change {
+    Complete,
+    Cancel,
+    Revoke,
+}
+
+async fn verify_snapshot(query: Query, change: Change) {
     let temp = TempDir::new();
     let model_entered = Arc::new(Notify::new());
     let model_release = Arc::new(Notify::new());
@@ -132,6 +144,7 @@ async fn verify_snapshot(query: Query) {
     let read_release = Arc::new(Notify::new());
     let authorizer = Arc::new(ReadGate {
         armed: AtomicBool::new(false),
+        denied: AtomicBool::new(false),
         entered: read_entered.clone(),
         release: read_release.clone(),
     });
@@ -169,43 +182,73 @@ async fn verify_snapshot(query: Query) {
         }
     });
     within(read_entered.notified()).await;
+    if matches!(change, Change::Cancel) {
+        assert_eq!(
+            within(session.abort(None)).await.unwrap()["status"],
+            "cancelled"
+        );
+    }
     model_release.notify_one();
-    assert_eq!(
-        within(receipt.wait()).await.unwrap(),
+    let expected = if matches!(change, Change::Cancel) {
+        json!({"status":"cancelled","code":"cancelled"})
+    } else {
         json!({"status":"completed","output":{"text":ANSWER}})
-    );
+    };
+    assert_eq!(within(receipt.wait()).await.unwrap(), expected);
     let completed = match query {
         Query::Find => within(session.find_input("q")).await.unwrap().unwrap(),
         Query::View => within(session.view()).await.unwrap()["latestInput"].clone(),
         Query::List => within(session.list_inputs(10, None)).await.unwrap()["items"][0].clone(),
     };
-    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["status"], expected["status"]);
+    if matches!(change, Change::Revoke) {
+        authorizer.denied.store(true, Ordering::SeqCst);
+    }
     read_release.notify_one();
-    let old = query_task.await.unwrap().unwrap();
-    let (status, old_seq, _) = project(query, &old);
-    assert_eq!(status, "working");
-    assert!(old_seq < completed["commitSeq"].as_u64().unwrap());
+    let old = query_task.await.unwrap();
+    if matches!(change, Change::Revoke) {
+        assert_eq!(old.unwrap_err().code, "forbidden");
+        authorizer.denied.store(false, Ordering::SeqCst);
+    } else {
+        let (status, old_seq, output) = project(query, &old.unwrap());
+        assert_eq!(status, "working");
+        assert_eq!(output, Value::Null);
+        assert!(old_seq < completed["commitSeq"].as_u64().unwrap());
+    }
     let fresh = match query {
         Query::Find => within(session.find_input("q")).await.unwrap().unwrap(),
         Query::View => within(session.view()).await.unwrap(),
         Query::List => within(session.list_inputs(10, None)).await.unwrap(),
     };
     let (status, fresh_seq, output) = project(query, &fresh);
-    assert_eq!(status, "completed");
+    assert_eq!(status, expected["status"].as_str().unwrap());
     assert_eq!(fresh_seq, completed["commitSeq"].as_u64().unwrap());
-    assert_eq!(output, json!({"text":ANSWER}));
+    assert_eq!(
+        output,
+        expected.get("output").cloned().unwrap_or(Value::Null)
+    );
     within(server.close()).await.unwrap();
 }
 
 #[tokio::test]
 async fn find_input_returns_the_captured_working_snapshot() {
-    verify_snapshot(Query::Find).await;
+    verify_snapshot(Query::Find, Change::Complete).await;
 }
 #[tokio::test]
 async fn view_returns_the_captured_working_snapshot() {
-    verify_snapshot(Query::View).await;
+    verify_snapshot(Query::View, Change::Complete).await;
 }
 #[tokio::test]
 async fn list_inputs_returns_the_captured_working_snapshot() {
-    verify_snapshot(Query::List).await;
+    verify_snapshot(Query::List, Change::Complete).await;
+}
+
+#[tokio::test]
+async fn captured_snapshot_does_not_adopt_a_later_cancelled_result() {
+    verify_snapshot(Query::Find, Change::Cancel).await;
+}
+
+#[tokio::test]
+async fn captured_snapshot_is_not_delivered_after_read_permission_is_revoked() {
+    verify_snapshot(Query::Find, Change::Revoke).await;
 }

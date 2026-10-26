@@ -6,31 +6,25 @@
 
 四类 channel 都接纳 submission，执行方式由类型决定。服务不要求先取得 conversation 才能提交单次业务输入。loop 的单轮执行及定时接纳见[第 3.5 节](03-channels.md#35-固定间隔-loop)。
 
-```ts
-const session = await core.openSession({ channel: channelName, sessionId, principal });
-// 宿主已完成恢复和当前授权检查。
-const submission = await session.submit({ requestId, content });
-const result = await submission.wait({ signal });
-```
+调用顺序为：打开或创建 session → 明确恢复可执行工作 → 以 requestId 提交输入 → 查询或观察结果。等待者退出只结束等待，不替代业务取消。
 
-| 接口 | 合同 |
+| 操作 | 共同语义 |
 |---|---|
-| core.createSession | 接收 channel、sessionId、principal，按服务已注册配置解析并保存初始化；仅 interactive 创建主 conversation；同 ID 不覆盖 |
-| core.openSession | 打开已有记录，不创建或恢复执行，也不暂停已经运行的工作 |
-| core.recover | 可信宿主启动时扫描现有 session 并调用同一恢复检查；不创建新 session，不由 HTTP 读接口触发 |
-| session.submit | 统一外部接纳入口；保存来源、原文、转换结果和期限，再启用允许的执行；loop 只接受首次启动输入，后续轮由服务接纳 |
-| session.root | 返回 interactive 已有主 conversation，其他类型返回 undefined |
-| session.findInput(requestId) / session.submission(requestId) | 按业务 requestId 查询输入视图或取得观察凭据，包含 loop 服务生成的输入；不存在不创建，wait/watch 报不存在；内部 submissionId 不另开放公共查找入口 |
-| submission.wait({signal}) | 等待输入关联的处理结果或 discarded；退出等待不取消业务 |
-| session.watch({requestId, signal}) | 固定提交边界的快照及后续变化，详见 2.4 |
-| session.interrupt({requestId, turnId}) | 将既有未使用输入交给指定活动 turn，并中断其当前请求/批次 |
-| session.abort({turnId?}) | 指定 interactive turn 或当前整个 session 的工作停止，等待有限收尾；loop 还持久停止未来触发 |
-| conversation.entries | 授权读取该对话历史；不隐式恢复或调用模型 |
-| session.resume / session.close | 宿主显式重新检查恢复条件并启用执行 / 关闭本地调用保留检查点；都不改变输入身份 |
+| 创建 session | 保存归属与锁定配置；同 ID 不覆盖，仅 interactive 创建主 conversation |
+| 打开与查询 | 仅读取已有记录，不创建、不启动恢复，也不暂停已有工作 |
+| 宿主恢复 | 显式扫描或恢复指定 session，先检查停止、期限、依赖及当前授权 |
+| 提交输入 | 以 requestId 去重，持久接纳后才执行；loop 只接受首次外部启动输入 |
+| 查询输入、等待与观察 | 返回固定提交边界的视图及后续变化；退出等待不取消业务 |
+| 查询主对话与历史 | 仅有对应 conversation 时返回，经当前授权读取，不隐式调用模型 |
+| 明确中断 | 将已接纳的未使用输入交给指定活动 turn，收尾其当前调用后继续 |
+| 取消 | 保存停止决定并有限收尾；loop 同时停止未来触发 |
+| 本地关闭 | 关闭调用和观察、使旧调用资格失效，保留可恢复检查点 |
+
+原生接口与调用示例见 [TypeScript](../../../typescript/docs/development.md)、[Rust](../../../rust/docs/development.md)、[Python](../../../python/docs/development.md)。下文的 submit/resume/close 等名称表示操作，不规定三种 SDK 必须使用同名方法。
 
 外部输入一律走 session.submit，首版不同时提供一个语义相同的主对话 submit。内部 child 由绑定当前调用资格的 createChild 操作同批创建、接纳唯一输入并建立初始 turn，业务工具拿不到任意 session.commit。workflow 使用第 3 章的受控请求、调查和检查点操作；它们委托 core 的同一提交路径，不暴露通用事务、任务注册或依赖图。
 
-`session.resume()` 是可信宿主的恢复入口：服务启动时调用，运行中修复授权或依赖后也由宿主显式调用。入口自身先处理终态、停止和到期，再核对原实现、配置和当前授权；通过后才启用调度，检查期间的新停止仍优先。未通过继续 blocked，重复调用不创建第二次处理。首版不新增 HTTP 恢复资源、权限订阅或自动轮询；HTTP 查询、重试输入和重新登录不代替这个入口。
+显式 resume 操作是可信宿主的恢复入口：服务启动时调用，运行中修复授权或依赖后也由宿主显式调用。入口自身先处理终态、停止和到期，再核对原实现、配置和当前授权；通过后才启用调度，检查期间的新停止仍优先。未通过继续 blocked，重复调用不创建第二次处理。首版不新增 HTTP 恢复资源、权限订阅或自动轮询；HTTP 查询、重试输入和重新登录不代替这个入口。
 
 恢复检查在等待存储或授权期间被 close，会失去本次启用资格。session.close 丢弃已有观察的未交付缓冲；未提交的输入不能随旧调用继续接纳，已提交输入保留原记录，但旧调用不能重新挂上计时器或启动执行。之后可由同一宿主显式 resume，新调用不等待或采用已失效的恢复检查；原期限仍有效，恢复时已到期则按到期收尾。
 
@@ -108,13 +102,13 @@ POST .../interruptions {"requestId":"q2","turnId":"t1"}
 
 ## 2.4 SSE、刷新和历史
 
-session.watch 返回 AsyncIterable，只观察已有业务输入（含 loop 定时输入）；不存在即报错，不等待未来接纳、不启动执行。queued 只报告输入状态，pending 可以展示目标 turn 及 child 的活动，但不交付回答正文或 delta；included 才观察所属 turn 的对话及共享回答。discarded 只返回该输入的终止原因，不再跟随原目标 turn。generation/workflow 和 loop 单轮直接观察自己的处理检查点，不创建主 conversation。signal、迭代器退出或网页断连仅移除观察者。
+观察入口交付异步事件序列，只观察已有业务输入（含 loop 定时输入）；不存在即报错，不等待未来接纳、不启动执行。queued 只报告输入状态，pending 可以展示目标 turn 及 child 的活动，但不交付回答正文或 delta；included 才观察所属 turn 的对话及共享回答。discarded 只返回该输入的终止原因，不再跟随原目标 turn。generation/workflow 和 loop 单轮直接观察自己的处理检查点，不创建主 conversation。signal、迭代器退出或网页断连仅移除观察者。
 
 SSE 建立前检查身份、目标和读取权，失败返回 JSON 401/403/404/503，不先发 200。建立后逐项检查正文权限；失权、凭证过期或权限不明时丢弃缓冲并关流，不修改业务状态或发泄露正文的快照。200 只说明观察建立。
 
 HTTP SSE 的 data 与 SDK watch 使用同一事件对象：共同字段为 type、input，输入状态及提交边界在 input 中；interactive 按事件附带 partial、delta 或 message。下文 snapshot.commitSeq 指 snapshot 的 input.commitSeq。
 
-观察注册在 session 提交队列内固定 snapshot.commitSeq，并开始接收更大序号的批次。同一 commit 的多条 message/progress/result 共享序号、按原顺序交付，不能去重掉同批后续项；该输入的 terminal result 排在本批相关 message/progress 之后，交付完才结束观察。snapshot、持久变化和临时 delta 共用一条有界队列；注册时在不含 await 的本地片段按投递状态固定该观察可呈现的 partial 并划定后续分片起点，已在快照中的前缀不重复入队。异步鉴权和发送逐项进行，不允许倒序交付。
+观察注册在 session 提交队列内固定 snapshot.commitSeq，并开始接收更大序号的批次。同一 commit 的多条 message/progress/result 共享序号、按原顺序交付，不能去重掉同批后续项；该输入的 terminal result 排在本批相关 message/progress 之后，交付完才结束观察。snapshot、持久变化和临时 delta 共用一条有界队列；注册时在不可被其他提交交错的本地临界区按投递状态固定该观察可呈现的 partial 并划定后续分片起点，已在快照中的前缀不重复入队。异步鉴权和发送逐项进行，不允许倒序交付。
 
 | channel | progress 和事件 |
 |---|---|

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::json;
-use solaris_agent::{Handler, Protocol, define_generation_channel, protocol::ChatCompletions};
+use solaris_agent::{ChatCompletions, Handler, Protocol, define_generation_channel};
 use std::sync::Arc;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},

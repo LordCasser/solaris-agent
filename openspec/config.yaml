@@ -4,23 +4,31 @@ context: |
   Language: Chinese
   All artifacts must be written in Chinese.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
-  Solaris 是 SDK 类云端 agent monorepo，typescript/、rust/、python/ 各自原生实现单进程服务，JSONL 保存 session。
-  openspec/ 和 docs/ 共同维护语言无关合同；新 change 须同时实现并验证三种语言。
-  需求和优先级以 docs/prd/README.md、docs/prd/delivery-plan.md 为准。
-  docs/design 描述目标架构；未进入当前增量的能力不因已有设计而自动实现。
-  全部 BYOK；普通模块装配；无插件容器、通用 task 或独立 step。
-  每项能力随实现交付权限、取消、有限收尾和恢复；每种语言内四类 channel 共用同一运行时。
-  docs/prd/deferred-decisions.md 中 P4 业务事项须经用户确认细节后才展开。
-  P0、P1 固定 workflow、P2 interactive 已验收归档，规格已合并；P0 已完成限定 BigModel endpoint 的真实联调。
-  add-loop-channel 已完成本地故障测试及 Node.js 24 Docker 验收，规格已合并并归档；领域周期任务由独立应用装配，core 不包含业务数据源或领域合同。
+  Solaris 是云端 agent SDK monorepo，typescript/、rust/、python/ 分别原生实现。
+  根 openspec 只描述三语言共同功能、公开 HTTP/SSE 资源与字段、可观察执行语义。
+  各语言 openspec 描述本语言实现约束，引用根合同，不复制共同规格。
+  根 docs 解释共同宏观架构；语言 API、模块、并发、资源与依赖细节放在语言 docs。
+  不要求三种语言拥有相同目录树、SDK 方法拼写、异步原语或内部日志编码。
+  需求与优先级以 docs/prd/README.md、docs/prd/delivery-plan.md 为准。
+  docs/design 中未进入当前增量的目标能力不是当前产品合同。
+  每种实现单进程持有可写数据卷，以 JSONL 保存 session，不承诺跨语言互开数据卷。
+  全部 BYOK；普通模块显式装配；无插件容器、通用 task 或独立 step。
+  当前能力及逐语言验证以 docs/implementation-matrix.md 为准，历史 archive 不作原生实现模板。
+  版本与兼容性遵循根 README 和 multilanguage-sdk：0.x 可声明破坏性更新且不要求后向兼容，1.0.0 起必须考虑兼容，常规破坏性更新延期到下一大版本。
+  首次正式打包发布前的所有修改归入0.1.0初始版本，不递增整体、包或schema版本；本地打包验证不是正式发布。
+  共同数据契约在根 spec 声明独立 schema 标识和版本；根 README 维护整体版本、语言包版本与 schema 版本的发布映射，不混用内容版本或内部日志格式版本。
+  P4 未确认业务事项不得直接生成实现规格。
 
 rules:
   proposal:
-    - 引用 PRD 需求编号，写明优先级、前置 change、最小范围和不做的内容。
+    - 引用 PRD 需求编号，写明前置 change、最小范围和不做的内容。
+    - 仅本语言内部改动放对应语言 change；共同功能或接口变化在根立项。
+    - 评估公开 API、共同 schema、执行语义及持久数据的兼容性；破坏性更新说明影响与升级路径，并遵循当前版本阶段的承诺。
   specs:
-    - 只规定当前增量可观察的行为及失败场景；不要固化未确认的业务 schema。
+    - 只规定当前增量三语言一致的可观察行为及失败场景，不固化 SDK 拼写或语言机制。
+    - 共同结构或语义变化时更新合同及根 README 映射；首次正式发布前保持0.1.0，发布后再递增受影响的schema版本，不将未交付契约登记为已支持。
   design:
-    - 引用现有架构合同，说明当前采用的子集，不为后续能力预建实体。
+    - 说明共同架构决策，链接各语言实现设计，不在根复制代码示例或语言目录树。
   tasks:
-    - 将实现与故障验收列为未完成任务；依赖未验收或业务未确认时不能越过前置条件。
-    - 分别列出 TypeScript、Rust、Python 的实现与对抗性验收；全部完成后才归档，并更新 docs/implementation-matrix.md。
+    - 分别列出 TypeScript、Rust、Python 实现与对抗性验收，链接语言层证据，不能以文档完成代替验证。
+    - 全部完成后才归档并更新 docs/implementation-matrix.md；保留历史验收的真实范围。

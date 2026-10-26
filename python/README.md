@@ -1,6 +1,11 @@
 # Solaris Agent for Python
 
-原生 Python 运行时，要求 Python 3.11 或更新版本。它与 TypeScript SDK 共享 [OpenSpec](../openspec/)，但目前不承诺跨语言共用同一数据卷。真实 provider 联调尚未验收。
+原生 Python SDK，要求 Python 3.11 或更新版本。generation、workflow、interactive 和 loop 共用一个 `asyncio` 运行时，通过普通函数装配，不启动其他语言的服务。目前不承诺跨语言共用同一数据卷；Python 真实 provider 联调尚未验收。
+
+- [Python 文档](docs/README.md)：原生架构、装配和验证。
+- [Python 实现规格](openspec/README.md)：Python 的数据、异步执行和依赖边界。
+- [根共享规格](../openspec/specs/)：三种语言共同遵守的功能、HTTP 与执行语义。
+- [实施矩阵](../docs/implementation-matrix.md)：跨语言验收状态；历史归档记录保持原验收范围。
 
 安装默认依赖（`aiohttp` 与 `jsonschema`）并运行测试：
 
@@ -20,6 +25,19 @@ python -m pip install -e '.[mcp]'
 ```
 
 Python SDK 的方法使用 `snake_case`。持久化模型配置和 HTTP 请求字段按协议保留 `camelCase`。
+
+`Channel` / `Tool` 使用 dataclass 保存 JSON 定义和部署回调；SDK 返回 `Session` / `Submission` 对象，`watch()` 是异步生成器。HTTP 入口为 `solaris_agent.http.create_http_app`，返回 `aiohttp.web.Application`。可选 MCP 入口为 `solaris_agent.mcp.define_mcp_tool`。完整接线见[开发指南](docs/development.md)。
+
+公开 SDK 由定义函数、`AgentServer` 工厂及 session/submission/workflow 调用组成。server 的运行态和装配映射使用下划线前缀作为内部实现；构造时会复制 `Channel.config`、`Tool.spec` 和 endpoint JSON，之后改动宿主持有的定义对象不会改变已装配实例。Python 无法冻结回调闭包，宿主负责不在装配后替换其依赖实现，并据此提供 `implementation_hash`。
+
+用 wheel 在干净虚拟环境检查独立安装及 consumer 调用：
+
+```sh
+python -m pip install build
+python scripts/check-package.py
+```
+
+脚本默认只安装 SDK 运行依赖；需要额外验证 MCP 安装时运行 `python scripts/check-package.py --mcp`。
 
 ## 示例
 

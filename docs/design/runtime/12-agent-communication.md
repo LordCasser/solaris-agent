@@ -4,14 +4,7 @@
 
 channel 可以启用同 session 内调查 conversation 之间的 ask/send。默认关闭；开启后的范围固定为同一 channel、同一 session 内，不能因为 channel 相同就跨 session。首版不提供跨 channel、跨进程、广播或共享消息服务。
 
-```ts
-const hunting = defineInteractiveChannel({
-  name: "threat-hunting", version: 1,
-  conversation: huntingConversation,
-  delegateTargets: { endpoint: endpointInvestigation, identity: identityInvestigation },
-  communication: true, // 缺省 false；同时启用 ask/send
-});
-```
+通信由 channel 明确开启，默认关闭；启用后同时提供 ask/send 语义。角色选择、目标范围和当前材料权限仍受原 session 约束。配置形式由各语言实现定义。
 
 workflow 也可配置 communication；用于调查角色及其委派对话。generation 不接受该配置；plannedInvestigation 的 planner/reporter 仍无工具。workflow 入口没有 conversationId，不能作为通信目标；通信只发生在实际创建的角色及委派对话之间。开启通信不赋予新的委派权限，不改变模型委派创建入口禁止递归委派的规定。
 
@@ -23,11 +16,12 @@ SDK 在启用时把 conversation_message 纳入调查角色的 tools 上限及�
 
 ## 12.2 一个入口，两种语义
 
-```ts
-// 模型工具参数；来源和幂等身份由运行时注入。
-conversation_message({ mode: "ask", target: "<conversationId>", content: "已核实哪些登录来源？" });
-conversation_message({ mode: "send", target: "<conversationId>", content: "发现关联账号 B，请在原调查范围内关注。" });
-```
+| 模式 | 输入与含义 |
+|---|---|
+| ask | 目标 conversation 与问题，例如询问已核实的登录来源 |
+| send | 目标 conversation 与补充材料，例如新增关联账号线索 |
+
+来源和幂等身份由运行时注入，模型不能自行声明。
 
 | 模式 | 行为 | 返回 |
 |---|---|---|

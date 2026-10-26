@@ -12,25 +12,20 @@
 
 以下为 Solaris 内部接口草案；具体事件字段在实现时按文本、推理、工具参数、用量及结束原因定义，不透传供应商原始事件：
 
-```ts
-type ModelRef = { endpoint: string; modelId: string };
-
-type EndpointProtocol = {
-  stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent>;
-};
-```
+模型引用由 endpoint 标识与模型标识组成。协议边界接收已准备请求和取消/期限约束，交付异步事件序列；函数、trait、迭代器及回调的具体形状由语言实现决定。
 
 `ModelRequest` 包含模型配置、消息、工具定义、采样选项和本次解析的认证数据，仅存在于请求内存中。`ModelEvent` 区分进度、完整结果和错误；每次调用必须以一个完整结果或错误结束，异常及无终态的断流都按失败处理。最终结果包含结构化内容、工具调用、用量和结束原因。协议本身不提交业务结果，由原 turn 或单次处理路径校验保存。
 
 协议实现使用以下最小事件合同；所有 JSON 数据必须可序列化，错误对象不保存 SDK exception 实例：
 
-```ts
-type ModelEvent =
-  | { type: "usage"; usage: Usage; usageFinal?: boolean }
-  | { type: "delta"; index: number; kind: "text" | "reasoning" | "tool-arguments"; text: string }
-  | { type: "result"; message: ModelMessage; stop: "stop" | "tools" | "length"; usage?: Usage; usageFinal?: boolean }
-  | { type: "error"; code: "auth" | "context-overflow" | "rate-limit" | "transport" | "invalid-request" | "cancelled" | "other"; retryable: boolean; retryAfterMs?: number; usage?: Usage; usageFinal?: boolean };
-```
+| 事件 | 语义 |
+|---|---|
+| usage | 同一 attempt 的累计用量，可注明是否最终确认 |
+| delta | 有序的文本、推理或工具参数增量，不代表可提交结果 |
+| result | 完整消息、结束原因及已知用量；结束原因区分正常、工具调用和截断 |
+| error | 认证、上下文溢出、限流、传输、参数、取消等错误，以及明确的可重试性和已知用量 |
+
+事件的内部类型与序列化由各语言维护；对外 SSE 仍遵守共同合同。
 
 `ModelMessage` 保存 role 与有序内容块：文本块含 text；推理块含 text 及可选签名；工具调用块含 callId、name 和已解析 JSON 参数；工具结果块含 callId、内容与 isError。协议额外需要的消息 ID、加密推理内容等保存在该消息的协议专用 metadata 内，只允许实现显式声明的可持久字段，不保存 HTTP 头、密钥、完整 SDK 响应或任意调试对象。内部元数据不直接发给 SSE 客户端。
 
@@ -54,19 +49,14 @@ Solaris 面向配置使用 endpoint：一个 endpoint 指定服务地址、协�
 
 以下是 **Solaris 配置示意**，不是已经实现的 API。`credentialRef` 指向受服务管理的 BYOK secret，不是 key 本身。
 
-```ts
-// 这里的 token 数值仅用于说明字段。
-const endpoint = {
-  id: "primary",
-  type: "responses",
-  baseUrl: "https://llm.example.net/v1",
-  auth: { scheme: "bearer", credentialRef: "team-a/llm-key" },
-  models: [{ id: "analysis-model", contextTokens: 64000, maxOutputTokens: 4096, tools: true, reasoningValues: ["low", "medium"] }],
-};
+| 配置内容 | 作用 |
+|---|---|
+| endpoint 标识、协议类型、API 根地址 | 固定请求发往哪个服务及如何编码 |
+| 认证方式、凭证引用 | 调用时解析 BYOK；快照只保存非敏感引用 |
+| 模型目录、上下文与输出上限、工具能力 | 发送前确定能力与预算 |
+| 模型引用 | 选择该 endpoint 中一个已登记模型，不复制凭证 |
 
-// Solaris ModelRef。
-const model = { endpoint: "primary", modelId: "analysis-model" };
-```
+具体装配代码与已支持协议见各语言文档。
 
 模型能力数字仅为示例，部署必须按实际服务填写；不支持的推理选项在装配时拒绝。endpoint 内容标识覆盖 type、baseUrl、非敏感认证方式与 credentialRef、模型能力、兼容选项及协议实现版本，不覆盖 key 本身。
 

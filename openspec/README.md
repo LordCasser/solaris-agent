@@ -1,6 +1,41 @@
-# OpenSpec 实施入口
+# OpenSpec：共同合同与原生实现
 
-需求见 [PRD](../docs/prd/README.md)，完整实施顺序见 [MVP 计划](../docs/prd/delivery-plan.md)。本目录使用默认 spec-driven schema，不自定义流程或增加运行时机制。
+OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、公开 HTTP 资源与字段、可观察执行语义；语言目录下的 `openspec/` 规定怎样在本语言实现这些合同。语言层通过链接引用根规格，不复制整套场景，也不能削弱共同约束。
+
+| 层次 | 保存什么 | 不在此层决定什么 |
+|---|---|---|
+| 根 `openspec/` | 接纳、幂等、授权、停止、恢复、channel 行为及 HTTP/SSE 合同 | SDK 方法拼写、类/trait、异步原语、源码目录、依赖和内部日志编码 |
+| [TypeScript](../typescript/openspec/README.md) | TypeScript/Node 的实现约束 | 另定义一套公开行为 |
+| [Rust](../rust/openspec/README.md) | Rust 的所有权、并发、资源与 crate 边界 | 照译 TypeScript 模块或 Promise |
+| [Python](../python/openspec/README.md) | Python 的配置、协程、生命周期与 package 边界 | 照译其他语言的类型和模块树 |
+
+产品范围与优先级见 [PRD](../docs/prd/README.md)，共同架构理由见 [docs/design](../docs/design/README.md)，具体 API、目录和开发流程见各语言 docs。`SHALL`/`MUST` 约束各自层次；语言实现与根合同冲突时，以根行为为准并修正语言层，不能借本地规格改变外部语义。
+
+整体版本与各共同 schema 的对应关系见[根 README](../README.md#版本与兼容性)。`0.x.x` 可明确声明破坏性更新，不要求后向兼容；从 `1.0.0` 起必须考虑兼容性，同一大版本内默认兼容，常规破坏性更新延期到下一大版本边界。共同 schema 在根 spec 标注独立版本，当前首次登记的基线如下；版本号不代表新增 HTTP 字段、独立 JSON Schema 文件或跨语言数据卷格式。
+
+## 规格入口
+
+| 共同能力 / Schema 标识 | Schema 版本 | 合同 |
+|---|---|---|
+| [session-service](specs/session-service/spec.md) | `0.1.0` | 身份、接纳、查询、停止、持久恢复与用量 |
+| [generation-channel](specs/generation-channel/spec.md) | `0.1.0` | 单次无工具生成和完整输出 |
+| [workflow-channel](specs/workflow-channel/spec.md) | `0.1.0` | 程序检查点、稳定调用与阶段采用 |
+| [interactive-channel](specs/interactive-channel/spec.md) | `0.1.0` | 队列、turn、历史和正文事件 |
+| [loop-channel](specs/loop-channel/spec.md) | `0.1.0` | 固定节拍、轮次隔离和整体停止 |
+| [tool-conversations](specs/tool-conversations/spec.md) | `0.1.0` | 工具、证据、冻结上下文和阻塞压缩 |
+| [multilanguage-sdk](specs/multilanguage-sdk/spec.md) | — | 原生 SDK、接口一致性、版本治理与共同验收；不另定义数据 schema |
+
+## Change 放在哪一层
+
+共同功能或公开语义变化在根创建 change。proposal 写明需求及范围，specs 写可观察行为与失败场景，design 解释共同决策并链接各语言实现设计，tasks 逐语言列出实现和失败/恢复验证。三种语言全部完成后才可归档，进展汇总到[实现矩阵](../docs/implementation-matrix.md)。
+
+首次正式打包发布前的修改均归入 `0.1.0` 初始版本，不递增整体、包或 schema 版本，本地打包验证不是正式发布。正式发布后，共同结构或语义变化同时评估 schema 升版及发布映射；仅内部实现修复且合同不变时，schema 保持原版本。从整体 `1.0.0` 起，兼容性评估还须覆盖已有公开 API、数据读写及恢复路径，不得通过仅改变 schema 编号绕过整体版本承诺。具体规则以 [multilanguage-sdk](specs/multilanguage-sdk/spec.md) 为准。
+
+只改变一种语言的内部结构、类型或依赖，而不改变共同合同的 change，放该语言的 `openspec/changes/`。只需验证该实现仍满足根合同；不要求其他语言复制同一重构。如果涉及公开字段、恢复或停止语义，先提升为根 change。多语言 change 使用同一 change 标识关联语言设计，不建立另一套行为规格或重复验收账本。
+
+文档整理不代表实现或验收完成。`tasks.md` 不能因 artifact 齐备或格式通过而勾选；CLI 的 artifact complete 不检查业务或跨 change 依赖。尚未进入交付范围的目标架构只保留在 docs，不先发布成当前 spec。
+
+## 历史基线
 
 | 顺序 | Change | 状态 |
 |---|---|---|
@@ -11,16 +46,15 @@
 | P2 / 核心机制 | [add-blocking-compaction](changes/archive/2026-10-26-add-blocking-compaction/proposal.md) | 已验收并归档，规格已合并；不含手动和提前压缩 |
 | SDK / 多语言 | [add-multilanguage-sdks](changes/archive/2026-10-26-add-multilanguage-sdks/proposal.md) | 三种语言已实现并回归；共享规格与验收规则已合并 |
 
-每项包含 proposal、specs、design、tasks。`tasks.md` 的复选框记录实现进展，不能因文档生成或格式检查通过而勾选。CLI 的 artifact complete 只说明文件齐备，不说明业务可用，也不会替项目检查跨 change 依赖。
+`changes/archive/` 保留当时的提案、实现设计和验收证据，其中早期内容使用 TypeScript API。它们是历史记录，不是现在的语言实现模板；本次不改写验收结论。当前规范以 `specs/` 和各语言 `openspec/specs/` 为准。跨语言补齐和后续修复见实现矩阵，不能把早期 TypeScript 勾选外推到其他语言。[可独立消费的核心 SDK](changes/archive/2026-10-26-prepare-consumable-core-sdk/proposal.md) 已完成三语言验收并归档，公共包边界已合入当前规格。语言层五项独立架构债务已完成评估、必要实现及验收后归档，范围与限制见[实现矩阵](../docs/implementation-matrix.md#五项架构债务处理2026-10-26)及各语言 OpenSpec 入口。
 
-`specs/` 保存语言无关的 P0、P1、P2 交互、loop 及阻塞压缩规格。上表历史归档记录的是 TypeScript 基线验收，不代表新增语言已验收。[add-multilanguage-sdks](changes/archive/2026-10-26-add-multilanguage-sdks/proposal.md) 已完成并归档，逐语言验证见[实现矩阵](../docs/implementation-matrix.md)。当前没有活动 change。
+## 校验
 
-后续每个 change 的 tasks 须分别列出 TypeScript、Rust、Python 的实现与故障验收；三种语言均通过后才归档。共享规格不按语言复制，语言内部 API 可遵循本语言习惯，HTTP 合同与行为保持一致。其余方案按 PRD 排期，选中后再建 change。不能先将完整目标架构同步成当前产品行为。P4 业务未确认事项不建实现规格。
+根目录和三个语言目录分别运行：
 
 ```sh
-openspec list
 openspec list --specs
 openspec validate --all --strict --no-interactive
 ```
 
-本机初始化和格式核验使用 OpenSpec 1.11.0；未安装新的运行时依赖或 AI 工具集成。结构依据见 [OpenSpec 官方入门](https://github.com/Fission-AI/OpenSpec/blob/main/docs/getting-started.md)。
+每层独立使用 `spec-driven` schema；语言层不导入一份复制的根规格。校验只检查文档结构，运行时验证仍由各语言开发指南规定。

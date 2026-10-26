@@ -44,7 +44,7 @@ def define_tool(*, name, description, parameters, execute, parse_arguments=lambd
         except Exception:
             raise ServiceError("invalid-tool-arguments") from None
 
-    spec = dict(name=name, description=description, parameters=schema, replay=replay, sources=list(sources))
+    spec = dict(name=name, description=description, parameters=clone(schema), replay=replay, sources=list(sources))
     if max_model_output_bytes is not None:
         positive(max_model_output_bytes)
         spec["maxModelOutputBytes"] = max_model_output_bytes

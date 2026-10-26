@@ -1,8 +1,12 @@
 # Solaris Agent 架构
 
-Solaris 是一个部署在自有服务器上的 TypeScript agent 服务。同一服务承载 SQL 生成、告警研判、交互式威胁狩猎和固定间隔 loop 等 channel，共用模型接入、工具、权限、上下文和恢复机制。首版使用一个 Docker 进程，session 按 channel 保存为 JSONL；SQLite 只用于需要时可重建的查询索引。
+Solaris 是部署在自有服务器上的 agent SDK，提供 TypeScript、Rust、Python 三种原生实现。同一服务承载 SQL 生成、告警研判、交互式威胁狩猎和固定间隔 loop 等 channel，共用模型接入、工具、权限、上下文和恢复机制。首版使用一个 Docker 进程，session 按 channel 保存为 JSONL；SQLite 只用于需要时可重建的查询索引。
 
-本文描述目标架构。当前 P0、P1 固定 workflow 和 P2 交互 MVP 均已实现并验收归档，见[开发记录](../development.md)。loop 已实现，技术验证见[开发记录](../development.md)，不增加第四个 MVP。需求和实施范围以 [PRD](../prd/README.md) 与 [MVP 计划](../prd/delivery-plan.md) 为准：P0 持久单次生成、P1 工具 workflow、P2 交互及独立扩展、P3 可选增强。专题中“首版”约束该能力首次实现的方式，不要求第一个 MVP 实现整篇文档。
+本文描述三种实现共同的系统边界、状态归属和目标架构，不规定源码目录、类/trait 或异步原语。原生实现见 [TypeScript](../../typescript/docs/README.md)、[Rust](../../rust/docs/README.md)、[Python](../../python/docs/README.md)；可验收的当前行为以根 [OpenSpec](../../openspec/README.md) 为准。下文配置名用于说明共同概念，不要求 SDK 使用相同拼写。
+
+核心以各语言的版本化包交付。应用通过公开入口提供业务定义和宿主回调，SDK 保持执行状态与提交所有权；内部 Journal、队列和历史投影不构成应用扩展点。应用独立管理业务依赖，通过升级 SDK 包获得核心更新，分支和 worktree 只用于开发隔离。包消费与升级规则见[开发指南](../development.md#sdk-包消费与发布检查)，整体与共同 schema 的版本映射见[根 README](../../README.md#版本与兼容性)。
+
+P0、P1 固定 workflow、P2 交互和 loop 的 TypeScript 基线验收已归档，之后补齐了 Rust 与 Python；逐语言状态及验证范围见[实现矩阵](../implementation-matrix.md)。loop 不增加第四个 MVP。需求和实施范围以 [PRD](../prd/README.md) 与 [MVP 计划](../prd/delivery-plan.md) 为准：P0 持久单次生成、P1 工具 workflow、P2 交互及独立扩展、P3 可选增强。专题中“首版”约束该能力首次实现的方式，不要求第一个 MVP 实现整篇文档。
 
 通用执行、权限和恢复合同继续保留。业务示例的字段、枚举、工具名和数值不是已确认产品合同；feedback 的数据结构、API 和审批发布细节整体列为 P4 暂缓，见[待确认清单](../prd/deferred-decisions.md)。源码调研不等于运行验收已通过。
 
@@ -45,13 +49,13 @@ skill 也是指导材料。ConversationConfig.skills 限定角色可读范围，
 
 ## 工具、提交和恢复
 
-服务使用普通 TypeScript 模块和显式装配，不建设插件系统或 Cordis 式容器。工具、endpoint、hook 和流程函数保留各自接口，由 channel 选择；不增加统一插件协议。
+服务使用本语言普通模块和显式装配，不建设插件系统或 Cordis 式容器。工具、endpoint、hook 和流程函数保留各自接口，由 channel 选择；不增加统一插件协议。
 
 native 与 MCP 工具使用同一执行入口。参数准备、权限检查、实际调用和结果提交有明确边界。外部动作与本地 JSONL 无法原子提交：调用已经发出而结果未保存时，恢复只能依据工具的允许再次执行的声明处理，不能声称远端恰好执行一次。
 
 工具返回后先保存证据，再准备有界的模型结果。最终工具消息只在所属子工作收尾后与终态一起提交。一个工具失败可以成为模型下一步判断的错误结果；turn 或直接处理失败/取消则停止后续工作。串行批次约束业务派发，不阻止其他位置的通用取消收尾。
 
-每次 JSONL 提交是一行完整变更批次。写入确认后才更新内存视图和观察事件；提交结果不明时停止派发，重新打开日志核对。重启恢复检查点和归属，不恢复 JavaScript 调用栈。首版保证进程中断后的完整记录恢复，不承诺主机断电后已确认写入零丢失。
+每次 JSONL 提交是一行完整变更批次。写入确认后才更新内存视图和观察事件；提交结果不明时停止派发，重新打开日志核对。重启恢复检查点和归属，不恢复 进程调用栈。首版保证进程中断后的完整记录恢复，不承诺主机断电后已确认写入零丢失。
 
 旧 session 使用自己的配置和内容快照。运行代码缺失、实现不匹配或当前授权无法确认时，相关业务保持 blocked；结构完整时仍允许授权查询和通用取消。已提交终态不会因恢复被重新执行。存储合同见[第 4 章](runtime/04-storage.md)，调度、停止判定及子工作收尾见[第 5 章](runtime/05-conversations.md)。
 
@@ -70,7 +74,7 @@ native 与 MCP 工具使用同一执行入口。参数准备、权限检查、�
 ```text
 design/
 ├── README.md       架构介绍
-├── service/        channel、SDK、HTTP、反馈、统计与观察
+├── service/        channel 语义、HTTP、反馈、统计与观察
 ├── runtime/        权限、执行、存储、模型、上下文、委派与通信
 ├── validation/     首版范围、故障验收、待定功能和 IAM 缺口
 └── references/     源码依据与采用范围、历次审查记录

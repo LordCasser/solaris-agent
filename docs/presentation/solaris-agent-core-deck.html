@@ -1,0 +1,1165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Solaris Agent · 云端 Agent Core 技术架构</title>
+<style>
+:root{
+  --red:#C00000; --red2:#D53C44; --red3:#E3787D; --red4:#F1B4B7; --red5:#FFF1EF;
+  --ink:#1D1D1A; --gray:#666666; --g1:#8C8C8C; --g2:#BFBFBF; --g3:#D9D9D9; --g4:#F2F2F2;
+  --s:1;
+}
+*{box-sizing:border-box;-webkit-font-smoothing:antialiased}
+html,body{margin:0;padding:0;background:#E8E8E8}
+body{font-family:"Microsoft YaHei","微软雅黑","PingFang SC","Hiragino Sans GB","Source Han Sans SC",Arial,sans-serif;color:var(--ink)}
+#deck{height:100vh;overflow-y:auto;overflow-x:hidden;scroll-snap-type:y mandatory;scroll-behavior:smooth}
+.slidewrap{position:relative;width:100%;height:100vh;overflow:hidden;scroll-snap-align:center;scroll-snap-stop:always}
+.stage{position:absolute;left:50%;top:50%;width:1280px;height:720px;background:#fff;
+  transform:translate(-50%,-50%) scale(var(--s));box-shadow:0 10px 34px rgba(0,0,0,.16);overflow:hidden}
+
+/* ---------- 页眉 / 页脚 ---------- */
+.hd{position:absolute;left:50px;right:50px;top:24px}
+.h1{margin:0;font-size:30px;line-height:1.2;font-weight:700;color:var(--red);letter-spacing:.2px}
+.h1.dark{color:var(--ink)}
+.sub{margin:7px 0 0;font-size:13.5px;line-height:1.35;color:var(--gray)}
+.ft{position:absolute;left:50px;right:50px;bottom:18px;display:flex;justify-content:space-between;
+  align-items:center;font-size:10.5px;color:var(--gray);letter-spacing:.2px}
+.ft .l{display:flex;gap:10px;align-items:center}
+.ft .pg{color:var(--ink);font-weight:700}
+.ft .mark{display:flex;gap:6px;align-items:center}
+.ft .dot{width:10px;height:10px;background:var(--red);border-radius:50%}
+
+/* ---------- 内容区 ---------- */
+.bd{position:absolute;left:50px;right:50px;top:100px;bottom:56px;display:flex;flex-direction:column;gap:12px}
+.row{display:flex;gap:14px;min-height:0}
+.col{display:flex;flex-direction:column;gap:10px;min-height:0}
+.f1{flex:1}.f2{flex:2}.f3{flex:3}
+
+/* ---------- 面板 / 卡片 ---------- */
+.panel{border:1px solid var(--g3);background:#fff;display:flex;flex-direction:column;min-height:0}
+.panel>.bar{background:var(--red);color:#fff;font-size:15px;font-weight:700;height:26px;
+  display:flex;align-items:center;padding:0 10px;letter-spacing:.3px;flex:none}
+.panel>.bar.gray{background:var(--g4);color:var(--red)}
+.panel>.pb{padding:10px 12px;font-size:12.5px;line-height:1.55;flex:1;min-height:0}
+
+.card{border:1px solid var(--g3);background:#fff;padding:9px 11px;min-height:0;display:flex;flex-direction:column}
+.card.red{border-color:var(--red)}
+.card.pink{border-color:var(--red4);background:#fff}
+.card.gray{background:#FAFAFA}
+.card>.body{flex:1}
+.foot{margin-top:auto;border-top:1px dashed var(--g3);padding-top:6px;font-size:10.5px;line-height:1.5;color:var(--gray)}
+.foot b{color:var(--ink);font-weight:400}
+.io{display:flex;gap:6px;font-size:10.5px;color:var(--gray);margin-bottom:5px}
+.io span{border:1px solid var(--g3);background:#FAFAFA;padding:1px 5px}
+.ct{font-size:13.5px;font-weight:700;color:var(--red);margin-bottom:5px;line-height:1.3}
+.ct .n{display:inline-block;min-width:16px;height:16px;line-height:16px;text-align:center;background:var(--red);
+  color:#fff;font-size:11px;margin-right:6px;padding:0 3px}
+.body{font-size:12.5px;line-height:1.55}
+.body p{margin:0 0 5px}
+.body p:last-child{margin-bottom:0}
+.sm{font-size:10.5px;color:var(--gray);line-height:1.45}
+
+ul.li{margin:0;padding:0;list-style:none}
+ul.li>li{position:relative;padding-left:13px;font-size:12.5px;line-height:1.55;margin-bottom:5px}
+ul.li>li:last-child{margin-bottom:0}
+ul.li>li:before{content:"";position:absolute;left:0;top:7px;width:4px;height:4px;background:var(--red)}
+ul.li.gray>li:before{background:var(--g1)}
+b{font-weight:700;color:var(--ink)}
+.k{color:var(--red);font-weight:700}
+.mono{font-family:"SF Mono",Menlo,Consolas,monospace;font-size:11.5px;color:var(--ink);
+  background:var(--g4);padding:1px 5px;border:1px solid #E8E8E8}
+.callout{background:var(--red5);border-left:2px solid var(--red);padding:8px 12px;font-size:12.5px;line-height:1.55}
+.callout .t{font-weight:700;color:var(--red)}
+.hr{height:1px;background:var(--g3);flex:none}
+.tag{display:inline-block;border:1px solid var(--g3);background:var(--g4);color:var(--gray);
+  font-size:10.5px;padding:1px 6px;margin:0 4px 4px 0;letter-spacing:.3px}
+.tag.red{border-color:var(--red4);background:var(--red5);color:var(--red)}
+
+/* ---------- 表格 ---------- */
+table{width:100%;border-collapse:collapse;font-size:12px;line-height:1.5}
+th{text-align:left;font-weight:700;color:var(--red);background:var(--g4);padding:6px 8px;
+  border-bottom:1px solid var(--g3);white-space:nowrap}
+td{padding:6px 8px;border-bottom:1px solid #EDEDED;vertical-align:top}
+tr:last-child td{border-bottom:none}
+td.kc,th.kc{color:var(--ink);font-weight:700;white-space:nowrap}
+table.tight td,table.tight th{padding:4px 7px;font-size:11.5px}
+
+/* ---------- 数字 / KPI ---------- */
+.kpi{display:flex;gap:10px}
+.kpi .n{font-size:38px;line-height:1;font-weight:700;color:var(--red);font-family:Arial,sans-serif}
+.kpi .u{font-size:12px;color:var(--gray);line-height:1.4}
+
+/* ---------- 流程条 ---------- */
+.steps{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}
+.step{border:1px solid var(--g3);background:#fff;display:flex;flex-direction:column;min-height:0}
+.step .sh{height:24px;background:var(--red);color:#fff;font-size:12.5px;font-weight:700;
+  display:flex;align-items:center;gap:6px;padding:0 8px;flex:none}
+.step .sh i{font-style:normal;font-size:10.5px;background:#fff;color:var(--red);padding:0 4px;font-weight:700}
+.step .sb{padding:8px;font-size:11.5px;line-height:1.5;flex:1}
+.step .sf{border-top:1px dashed var(--g2);padding:5px 8px;font-size:10.5px;color:var(--gray);line-height:1.4}
+
+/* ---------- 分层图 ---------- */
+.layer{display:flex;align-items:stretch;border:1px solid var(--g3);background:#fff;min-height:0}
+.layer .lname{width:104px;background:var(--red);color:#fff;font-size:12.5px;font-weight:700;
+  display:flex;align-items:center;justify-content:center;flex:none;text-align:center;padding:0 6px;line-height:1.3}
+.layer .lbody{flex:1;padding:8px 12px;font-size:12px;line-height:1.5}
+.layer .lbody em{font-style:normal;color:var(--gray);font-size:10.5px}
+.down{display:flex;justify-content:center;color:var(--red);font-size:12px;line-height:1;height:10px}
+
+/* ---------- 目录 ---------- */
+.toc{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.toc .ch{border:1px solid var(--g3);border-top:2px solid var(--red);background:#fff;padding:14px 16px;display:flex;flex-direction:column}
+.toc .no{font-size:34px;font-weight:700;color:var(--red4);font-family:Arial,sans-serif;line-height:1}
+.toc .nm{font-size:15px;font-weight:700;color:var(--ink);margin:6px 0 8px}
+.toc .it{font-size:12px;color:var(--gray);line-height:1.7;border-top:1px dashed var(--g3);padding-top:8px}
+
+/* ---------- 封面 ---------- */
+.cover .brand{display:flex;align-items:center;gap:10px;font-size:11px;letter-spacing:2.4px;color:var(--gray)}
+.cover .sq{width:18px;height:18px;background:var(--red)}
+.cover h1{position:absolute;left:50px;top:228px;margin:0;width:900px;font-size:52px;line-height:1.28;
+  font-weight:700;color:var(--red);letter-spacing:.5px}
+.cover .ul{position:absolute;left:50px;top:392px;width:132px;height:2px;background:var(--red)}
+.cover .st{position:absolute;left:50px;top:416px;width:820px;font-size:15px;line-height:1.75;color:var(--ink)}
+.cover .meta{position:absolute;left:50px;bottom:56px;display:flex;gap:26px;font-size:11px;color:var(--gray)}
+.cover .meta b{color:var(--ink)}
+.cover .ghost{position:absolute;right:50px;top:150px;width:300px;height:300px;border:1px solid var(--g3)}
+.cover .ghost:before{content:"";position:absolute;inset:24px;border:1px solid var(--g3)}
+.cover .ghost:after{content:"";position:absolute;left:24px;top:24px;width:96px;height:96px;background:var(--red5);border:1px solid var(--red4)}
+.cover .ghost .gl{position:absolute;right:22px;bottom:22px;font-size:10.5px;color:var(--g1);letter-spacing:1.6px}
+
+/* ---------- 章节页 / 结束 ---------- */
+.end .big{position:absolute;left:50px;top:150px;font-size:34px;line-height:1.4;font-weight:700;color:var(--ink);width:1050px}
+.end .big .k{color:var(--red)}
+
+/* ---------- 屏幕外装饰 ---------- */
+.chrome{position:fixed;right:18px;bottom:14px;font-size:12px;color:#8C8C8C;font-family:Arial,sans-serif;
+  letter-spacing:.6px;z-index:9;user-select:none}
+.chrome b{color:var(--red)}
+#prog{position:fixed;left:0;top:0;height:2px;background:var(--red);width:0;z-index:10;transition:width .15s linear}
+@media print{
+  @page{size:338.7mm 190.5mm;margin:0}
+  html,body{background:#fff}
+  #deck{height:auto;overflow:visible}
+  .slidewrap{height:auto;page-break-after:always;overflow:visible}
+  .stage{position:static;transform:none;box-shadow:none;margin:0;page-break-after:always}
+  .chrome,#prog{display:none}
+}
+</style>
+</head>
+<body>
+<div id="prog"></div>
+<div class="chrome"><b id="pn">01</b> / 19</div>
+<div id="deck">
+
+<!-- ============ 01 封面 ============ -->
+<section class="slidewrap">
+  <div class="stage cover">
+    <div class="brand" style="position:absolute;left:50px;top:44px"><span class="sq"></span>SOLARIS AGENT · 技术架构</div>
+    <h1>面向多场景的<br>云端 Agent Core</h1>
+    <div class="ul"></div>
+    <div class="st">同一套执行内核承载单次生成、程序化流程、持续对话与定时巡检。<br>
+      本文说明需求约束、预期特性，以及由此推导出的上下文、skill、hook 与模型接入设计。</div>
+    <div class="meta">
+      <span>原生实现 <b>TypeScript · Rust · Python</b></span>
+      <span>共同合同 <b>OpenSpec</b></span>
+      <span>版本 <b>0.1.0</b></span>
+      <span><b>2026.10</b></span>
+    </div>
+    <div class="ghost"><span class="gl">CORE / SDK</span></div>
+  </div>
+</section>
+
+<!-- ============ 02 目录 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">目录：从需求约束推到可执行机制</h1>
+      <p class="sub">三章分别回答为什么这样切、内核里有什么、一次请求怎样真正到达模型</p>
+    </div>
+    <div class="bd">
+      <div class="toc" style="margin-top:6px">
+        <div class="ch">
+          <div class="no">01</div>
+          <div class="nm">需求与形态</div>
+          <div class="it">四类场景的执行差异<br>channel 决定哪四件事<br>预期特性与不变量<br>session 作为租约</div>
+        </div>
+        <div class="ch">
+          <div class="no">02</div>
+          <div class="nm">执行内核</div>
+          <div class="it">对象分层：submission / turn<br>四层架构与依赖方向<br>上下文组装与压缩<br>KV cache 与 skill / hook</div>
+        </div>
+        <div class="ch">
+          <div class="no">03</div>
+          <div class="nm">从输入到模型</div>
+          <div class="it">五段链路与检查点<br>三种 wire 协议<br>权限执行门<br>恢复与设计边界</div>
+        </div>
+      </div>
+      <div class="callout" style="margin-top:2px">
+        <span class="t">阅读提示　</span>全文只描述共同执行语义，不规定三种语言的目录、类型与并发原语。示例业务字段属于应用侧配置，不是 core 的产品合同。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">02</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 03 核心需求 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">场景的执行形态不同，内核只能保留四件共同的事</h1>
+      <p class="sub">需求起点：一个云端服务同时承接单次转换、程序化调查、持续对话与定时巡检</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="card red f1">
+          <div class="ct"><span class="n">01</span>NL2SQL · 一次受约束的转换</div>
+          <div class="body">
+            <p>唯一输入、单次模型请求、输出校验。没有 conversation、没有工具、没有修复循环。</p>
+            <p>固定方言、输出格式与必要 schema 排在问题之前；按输入选择的局部表结构作为本次材料。</p>
+            <p class="sm">不做：多轮自检、反思式重写、未经校验的 SQL 外流。</p>
+          </div>
+          <div class="foot">入口是 <b>submission</b>，不产生 turn；预算不足直接失败，因为没有可压缩的历史。</div>
+        </div>
+        <div class="card red f1">
+          <div class="ct"><span class="n">02</span>告警研判 · 程序推进的调查</div>
+          <div class="body">
+            <p>程序控制阶段边界与采用条件，只有调查按需创建 conversation；处理中不接纳补充输入。</p>
+            <p>整体上下文保存在流程检查点：原始目标、计划版本、已采用结论与证据引用。</p>
+            <p class="sm">不做：每阶段后再调一次总控模型，或复制一份聊天版计划。</p>
+          </div>
+          <div class="foot">阶段完成 = 结论 + 证据引用 + 缺口，三者同批提交；证据不足可以是正常结论。</div>
+        </div>
+        <div class="card red f1">
+          <div class="ct"><span class="n">03</span>威胁狩猎 · 人持续调整方向</div>
+          <div class="body">
+            <p>主 conversation 跨 turn 保留历史；followUp 排队、steer 在安全边界插入、interrupt 明确打断。</p>
+            <p>需要隔离调查时，delegate 从 channel 的 delegateTargets 选择配置，创建有独立历史的普通 conversation。</p>
+            <p class="sm">不做：从"停止""继续"这类文字推断中断，或把 steer 隐含成 interrupt。</p>
+          </div>
+          <div class="foot">同一 turn 纳入的多条输入共享一个结果；turn 结束才启动下一条 queued 输入。</div>
+        </div>
+        <div class="card red f1">
+          <div class="ct"><span class="n">04</span>固定巡检 · 按时间重复有限流程</div>
+          <div class="body">
+            <p>同一 session 保存长期调度，每轮独立 submission 与流程检查点，调查按需创建、不继承前轮历史。</p>
+            <p>首次外部提交立即启动第一轮，之后由服务按固定间隔生成输入；每轮重新检查权限、期限与预算。</p>
+            <p class="sm">不做：轮次重叠、补跑错过的时间点、用一轮 turn 永久循环。</p>
+          </div>
+          <div class="foot">显式取消会停止后续触发并收尾当前轮；关闭或重启只保留恢复，不重建调度。</div>
+        </div>
+      </div>
+      <div class="panel" style="flex:none">
+        <div class="bar">由此收敛的四项共同能力：其余差异全部下沉到 channel 配置</div>
+        <div class="pb" style="display:flex;gap:18px">
+          <div class="f1"><b>持久接纳与去重</b><br><span class="sm">先落盘再执行，requestId 在 session 内幂等</span></div>
+          <div class="f1"><b>统一权限与工具执行门</b><br><span class="sm">native 与 MCP 走同一检查入口</span></div>
+          <div class="f1"><b>一次模型请求的采样边界</b><br><span class="sm">主回答、摘要、ask、分类共用 sampler</span></div>
+          <div class="f1"><b>可恢复的提交与有限收尾</b><br><span class="sm">冻结请求、检查点、停止优先</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">03</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 04 Channel 对照 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">channel 只决定四件事：谁推进、上下文多长、能否再输入、对外看到什么</h1>
+      <p class="sub">类型是业务控制方式的声明，不是能力授权；同一种类型可以装配多个用途不同的 channel</p>
+    </div>
+    <div class="bd">
+      <div class="panel f1">
+        <div class="bar">四类 channel 的执行语义对照</div>
+        <div class="pb" style="padding:0">
+          <table>
+            <thead><tr><th style="width:88px">维度</th><th>generation　单次生成</th><th>workflow　业务流程</th><th>interactive　交互式</th><th>loop　固定间隔</th></tr></thead>
+            <tbody>
+              <tr><td class="kc">外部输入</td><td>一个 session 只接纳一个不同 requestId</td><td>一个 session 只接纳一个不同 requestId</td><td>多轮；followUp / steer / interrupt</td><td>一次外部启动，后续由服务定时生成</td></tr>
+              <tr><td class="kc">推进者</td><td>一次模型请求加输出校验</td><td>程序检查点控制阶段边界</td><td>模型按对话选择工具并回答</td><td>固定间隔串行执行有限流程</td></tr>
+              <tr><td class="kc">上下文</td><td>固定材料加本次输入，超预算失败</td><td>各调查局部历史，可阻塞压缩</td><td>主对话跨 turn 保留，可压缩</td><td>每轮独立，不继承前轮历史</td></tr>
+              <tr><td class="kc">后续输入</td><td>拒绝，包括失败之后</td><td>拒绝，包括失败之后</td><td>queue 排队、steer 插入、interrupt 打断</td><td>拒绝；改目标须新建 session</td></tr>
+              <tr><td class="kc">公开反馈</td><td>接纳状态、失败原因或校验后结果</td><td>计划、阶段进度、最终结果</td><td>正文流、持久消息、工具活动、每轮结果</td><td>下次时间、当前轮阶段、历次结果</td></tr>
+              <tr><td class="kc">工具与委派</td><td>禁止；装配期为无工具配置</td><td>按流程与角色权限开放；可创建调查 child</td><td>按对话权限开放；可委派与通信</td><td>沿用每轮 workflow 权限，不随 loop 提前开放</td></tr>
+              <tr><td class="kc">恢复目标</td><td>找回原请求或结果</td><td>找回原阶段及其调查</td><td>找回历史、活动 turn、队列</td><td>找回长期调度与当前轮检查点</td></tr>
+              <tr><td class="kc">与用户的关系</td><td>调用方可能是程序，也可能是人</td><td>无人值守，不暂停等审批</td><td>必须有人持续输入</td><td>由时间驱动，不依赖在线</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="row" style="flex:0 0 auto;gap:14px">
+        <div class="card f1">
+          <div class="ct" style="font-size:12.5px">类型不授予能力</div>
+          <div class="sm" style="color:var(--ink)">调用者是用户还是系统，不决定类型；有网页入口也不一定需要 interactive。同一种类型可装配多个用途不同的 channel，类型本身不带来工具或数据权限。</div>
+        </div>
+        <div class="card f1">
+          <div class="ct" style="font-size:12.5px">能力由配置收窄</div>
+          <div class="sm" style="color:var(--ink)">channel 的 tools 是工具上限，角色配置的 modelTools 只能收窄；未显式收窄时采用上限。generation 禁止注入工具或委派。</div>
+        </div>
+        <div class="card f1">
+          <div class="ct" style="font-size:12.5px">不为统一补齐对象</div>
+          <div class="sm" style="color:var(--ink)">四类共用 JSONL 提交、权限检查、预算与有限收尾，但不为了让接口一致而互相补建 task、run 或空的 conversation。</div>
+        </div>
+      </div>
+      <div class="callout" style="flex:none">
+        <span class="t">解耦收益　</span>新增业务只提供配置与流程函数，不改调度、存储与模型接入；差异下沉到 channel，内核才敢只维护四条不变量。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">04</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 05 预期特性 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">预期特性围绕一个目标：长任务在无人值守时仍然可信</h1>
+      <p class="sub">不是功能清单的堆叠，而是六条可被对抗性验证的执行承诺</p>
+    </div>
+    <div class="bd">
+      <div class="row f1">
+        <div class="card f1"><div class="ct"><span class="n">A</span>持久接纳</div><div class="body">先落盘再执行。重复 requestId 返回原输入，不产生第二次执行；写入失败则停止派发。</div><div class="foot">验证：同一 requestId 不同正文仍返回首次接纳记录。</div></div>
+        <div class="card f1"><div class="ct"><span class="n">B</span>断线可续</div><div class="body">处理不依赖原 HTTP 连接。关掉网页后仍可按 session 与 requestId 查询结果、重新订阅进度。</div><div class="foot">验证：SSE 退出只结束等待，不取消业务。</div></div>
+        <div class="card f1"><div class="ct"><span class="n">C</span>停止优先</div><div class="body">取消与中断是持久决定。迟到结果、旧候选和旧分类不能越过取消提交。</div><div class="foot">验证：中断先提交则旧候选不得成为终态。</div></div>
+      </div>
+      <div class="row f1">
+        <div class="card f1"><div class="ct"><span class="n">D</span>上下文可控</div><div class="body">完整请求参与估算，超预算只压缩一次；压不下去明确失败，不删护栏腾空间。</div><div class="foot">验证：摘要变长或仍超预算则不发送主请求。</div></div>
+        <div class="card f1"><div class="ct"><span class="n">E</span>权限收口</div><div class="body">四层交集逐次检查。schema 可见性只减少无效调用，真正的拒绝在 dispatch。</div><div class="foot">验证：撤销权限后恢复执行须 blocked，不回退默认 key。</div></div>
+        <div class="card f1"><div class="ct"><span class="n">F</span>依赖可核</div><div class="body">session 绑定配置、内容与实现标识。缺失或不匹配即 blocked，不静默降级换模型。</div><div class="foot">验证：同名 endpoint 改地址后阻止恢复。</div></div>
+      </div>
+      <div class="panel" style="flex:none">
+        <div class="bar gray">对照：这些承诺各自由谁保证</div>
+        <div class="pb" style="display:flex;gap:16px">
+          <div class="f1"><b>存储</b><span class="sm">　一行一 commit、尾部截断恢复、附件摘要校验</span></div>
+          <div class="f1"><b>执行</b><span class="sm">　冻结请求、幂等计数、有限收尾与停止判定</span></div>
+          <div class="f1"><b>接入</b><span class="sm">　sampler 许可、BYOK 解析、协议内部重试关闭</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">05</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 06 Session 隔离 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">session 是一次租约：单一写者、按主体归属、以一行提交为单位</h1>
+      <p class="sub">云端多用户的第一道边界不是模型，而是谁拥有这份记录、谁有权写它</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="panel f1">
+          <div class="bar">归属：谁能读、谁能写</div>
+          <div class="pb">
+            <ul class="li">
+              <li><b>owner 是稳定主体标识</b>：创建时写入认证入口确认的主体、身份命名空间与访问范围，不用显示名、邮箱、连接 ID 或临时 token。</li>
+              <li><b>知道 sessionId 不等于有访问权</b>：读历史、订阅、输入、取消、附件都按当前身份与访问范围重新检查。</li>
+              <li><b>归属不随重登变化</b>：重新登录、凭证轮换、刷新网页都不改写 owner；重试 PUT 也不改。</li>
+              <li><b>子对话继承归属</b>：创建的"子"只表达执行生命周期，不改变用户归属，也不自动获得更多权限。</li>
+            </ul>
+          </div>
+        </div>
+        <div class="panel f1">
+          <div class="bar">写入：为什么首版不需要分布式锁</div>
+          <div class="pb">
+            <ul class="li">
+              <li><b>一个 session 只允许一个进程持有写权</b>，多个 session 可以并发执行。由此省去分布式租约、共享任务队列与跨节点事务。</li>
+              <li><b>一次 commit 就是一行 UTF-8 JSON</b>：格式版本、严格递增的提交序号、本次变更数组，一起成功或一起失败。</li>
+              <li><b>写入完成才更新内存与事件</b>：先提交、后发布观察；提交结果不明时停止派发，重新打开日志核对。</li>
+              <li><b>不做部分批次</b>：创建子对话、保存归属、推进父检查点在同一行内提交。</li>
+            </ul>
+          </div>
+        </div>
+        <div class="col" style="flex:0 0 300px">
+          <div class="card pink" style="flex:none">
+            <div class="ct">隔离的三个维度</div>
+            <div class="body">
+              <p><b>身份隔离</b>　主体命名空间区分同名用户</p>
+              <p><b>存储隔离</b>　一个目录对应一个 session 范围</p>
+              <p><b>执行隔离</b>　单写者串行提交，不共享调用栈</p>
+              <p><b>授权隔离</b>　子对话只继承归属，不继承授权</p>
+            </div>
+          </div>
+          <div class="card gray f1">
+            <div class="ct">三类凭证分开处理</div>
+            <div class="body">
+              <p>登录凭证：浏览器身份，到期即失效。</p>
+              <p>执行授权：已接纳工作使用的许可，按持久主体标识重新确认。</p>
+              <p>BYOK：模型调用凭证，只存引用与归属。</p>
+            </div>
+            <div class="foot">只有短期浏览器凭证、无法重新确认授权时，不能承诺无人在线仍可持续执行。</div>
+          </div>
+          <div class="card" style="flex:none">
+            <div class="ct">代价写清楚</div>
+            <div class="body">扩 HTTP 副本之前必须先解决写入归属；不能让多个容器共享目录并同时打开同一 session。分支与 worktree 不作为下游分发方式。</div>
+          </div>
+        </div>
+      </div>
+      <div class="callout" style="flex:none">
+        <span class="t">关键判断　</span>隔离不是给模型加一句"不要泄露"，而是让每条读写都经过 session 归属检查；权限判断不依赖路径、文件名或调用方自报身份。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">06</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 07 对象分层 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">不造通用 task：四类事实各自回答一个问题</h1>
+      <p class="sub">对象按"实际需要恢复什么"划分，不按"看起来像什么流程"划分</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="col f2">
+          <div style="border:1px solid var(--g2);padding:10px 12px;flex:1;display:flex;flex-direction:column;gap:8px;background:#fff">
+            <div class="sm" style="letter-spacing:.6px">CONVERSATION ─ 独立历史与有效上下文，供连续 turn 使用</div>
+            <div style="border:1px dashed var(--red4);background:var(--red5);padding:9px 11px;flex:1;display:flex;flex-direction:column;gap:7px">
+              <div class="sm" style="color:var(--red);letter-spacing:.6px">TURN ─ 这一轮处理：纳入哪些输入、推进到哪、何时停</div>
+              <div style="display:flex;gap:8px;align-items:stretch">
+                <div class="card" style="flex:1;background:#fff"><div class="ct" style="font-size:12px">requestRef</div><div class="sm" style="color:var(--ink)">冻结的请求与结果<br>网络重试不换引用</div></div>
+                <div style="align-self:center;color:var(--red)">›</div>
+                <div class="card" style="flex:1;background:#fff"><div class="ct" style="font-size:12px">attempt</div><div class="sm" style="color:var(--ink)">每次实际发送递增<br>重启不重置</div></div>
+              </div>
+              <div class="card" style="background:#fff">
+                <div class="ct" style="font-size:12px">callRef · 工具批次</div>
+                <div class="sm" style="color:var(--ink)">按 assistant entry 与调用序号定位：参数准备、实际调用标记、证据、模型投影、收尾结果</div>
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex:none">
+            <div class="card" style="flex:none;border-color:var(--red);background:var(--red);color:#fff;padding:6px 12px">
+              <span style="font-size:12.5px;font-weight:700;color:#fff">submission</span>
+              <span style="font-size:10.5px;color:#F1B4B7">　已接纳的输入</span>
+            </div>
+            <div style="color:var(--red);font-size:14px">──▶ 绑定 / 纳入 ──▶</div>
+            <div class="sm">输入进入处理的位置；generation 与 workflow 的外部输入同样是 submission，只是没有 turn</div>
+          </div>
+        </div>
+        <div class="panel f1" style="flex:0 0 380px">
+          <div class="bar">五条不变量</div>
+          <div class="pb">
+            <ul class="li">
+              <li><b>一个 turn 可纳入多个 submission</b>，一个 submission 至多绑定一个 turn；结果属于 turn，纳入的输入共享同一结果。</li>
+              <li><b>requestRef 冻结后不改写</b>：重试只递增 attempt，不能把新上下文塞进旧请求。</li>
+              <li><b>没有 step / stepId</b>：工具批次直接引用模型响应中的调用列表，不包一层通用执行对象。</li>
+              <li><b>loop 的"一轮"不是新类型</b>：它是定时接纳的 submission 加自己的流程检查点。</li>
+              <li><b>委派创建普通 conversation</b>：只多一层创建归属，不新增 Agent / Subagent 实例类型。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="callout" style="flex:none">
+        <span class="t">为什么重要　</span>恢复时只需要问"这条输入的投递到哪、这轮推进到哪、这份请求冻结了什么、这个体检点执行到哪"，而不必重建一个通用任务状态机。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">07</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 08 架构总览 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">四层单向依赖：HTTP 管认证、channel 管选择、core 管执行、endpoint 管落地</h1>
+      <p class="sub">职责边界不是目录树；三种语言按各自惯例组织模块，但不改变共同执行语义</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="col f2" style="gap:6px">
+          <div class="layer"><div class="lname">调用方</div><div class="lbody">浏览器 / 业务系统　<em>提交输入、查询结果、订阅进度、发出中断</em></div></div>
+          <div class="down">▼</div>
+          <div class="layer"><div class="lname">HTTP · SSE</div><div class="lbody">认证 · 请求校验 · 连接管理 · 公开视图　<em>不执行业务，不重试模型</em></div></div>
+          <div class="down">▼</div>
+          <div class="layer"><div class="lname">Channel</div><div class="lbody">generation / workflow / interactive / loop 的配置、流程函数与 hook 数组　<em>选择能力，不实现权限</em></div></div>
+          <div class="down">▼</div>
+          <div class="layer" style="border-color:var(--red)"><div class="lname">Core</div><div class="lbody">上下文组装 · 预算与压缩 · 权限与工具执行门 · conversation / turn 检查点 · 委派与通信　<em>维护执行状态与提交所有权</em></div></div>
+          <div class="down">▼</div>
+          <div style="display:flex;gap:8px">
+            <div class="layer f1"><div class="lname" style="background:#1D1D1A">JSONL</div><div class="lbody" style="font-size:11.5px">提交日志<br>附件与摘要</div></div>
+            <div class="layer f1"><div class="lname" style="background:#1D1D1A">Endpoint</div><div class="lbody" style="font-size:11.5px">三种协议<br>BYOK 解析</div></div>
+            <div class="layer f1"><div class="lname" style="background:#1D1D1A">Tools</div><div class="lbody" style="font-size:11.5px">native / MCP<br>统一执行门</div></div>
+          </div>
+        </div>
+        <div class="col" style="flex:0 0 360px">
+          <div class="panel f1">
+            <div class="bar">三条边界</div>
+            <div class="pb">
+              <ul class="li">
+                <li><b>core 不认识业务名词</b>：没有"告警""SQL""威胁狩猎"分支，只有 channel 类型与配置。</li>
+                <li><b>channel 不写第二套执行器</b>：工具名解析、权限检查、结果提交都在同一入口完成。</li>
+                <li><b>协议只负责一次请求</b>：wire 编码、认证头、流解析与 usage 归一；不提交业务结果。</li>
+              </ul>
+            </div>
+          </div>
+          <div class="card gray" style="flex:none">
+            <div class="ct">装配方式</div>
+            <div class="body">工具、endpoint 协议、hook 与流程函数都是本语言普通模块导出，启动时显式登记。不建统一 Plugin 对象、安装协议或插件生命周期；缺依赖时拒绝创建 session。</div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">08</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 09 上下文组装 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">上下文是七层投影，不是聊天记录</h1>
+      <p class="sub">同样的历史，按来源和可信度分层；层序固定，材料不被当成指令</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="col f3" style="gap:5px">
+          <div class="layer" style="border-color:var(--red)"><div class="lname" style="width:120px">1 基础规则</div><div class="lbody">core 固定版本文本：区分指令与材料、不把工具或他对话文字当授权、未执行的动作不得声称完成　<em>程序生成</em></div></div>
+          <div class="layer" style="border-color:var(--red)"><div class="lname" style="width:120px">2 公共指令</div><div class="lbody">channel.instructions：业务范围、共同判断原则、所有角色都适用的禁止项　<em>部署配置</em></div></div>
+          <div class="layer" style="border-color:var(--red)"><div class="lname" style="width:120px">3 职责指令</div><div class="lbody">角色配置的 instructions：职责、工作方法、该角色输出格式；创建后不切换角色　<em>部署配置</em></div></div>
+          <div class="layer"><div class="lname" style="width:120px">4 执行边界</div><div class="lbody">是否接受后续输入、能否委派或通信、结果交给谁、工具使用提醒　<em>由 channel 类型与最终 modelTools 生成并固定</em></div></div>
+          <div class="layer"><div class="lname" style="width:120px">5 知识目录</div><div class="lbody">session 固定材料、明确预装的 skill 正文；仅在 load_skill 可见时列出可读目录的名称与简述　<em>快照版本</em></div></div>
+          <div class="layer"><div class="lname" style="width:120px">6 有效历史</div><div class="lbody">已纳入输入、已采用摘要与保留原文、近期消息、工具调用与结果、此前追加的参考材料　<em>保持原顺序与来源</em></div></div>
+          <div class="layer"><div class="lname" style="width:120px">7 新输入</div><div class="lbody">本次安全边界纳入的业务输入，以及尚未提供的经验、阶段证据或必要状态变化　<em>只在历史末尾出现一次</em></div></div>
+        </div>
+        <div class="col" style="flex:0 0 360px">
+          <div class="panel f1">
+            <div class="bar">三条落地规则</div>
+            <div class="pb">
+              <ul class="li">
+                <li><b>只有前三层进指令字段</b>。知识、经验、阶段证据与工具正文保留为带来源的材料，即使 wire 上用 user 内容块承载，内部来源也不变。</li>
+                <li><b>冻结保存实际 payload</b>：消息、来源、工具定义与上下文截止位置一起存；重试与恢复不按最新计划、内容版本或当前时间重新渲染。</li>
+                <li><b>权限不足就停</b>：不能改用对外读取时过滤后的消息列表继续发请求，也不静默删改冻结正文。</li>
+              </ul>
+            </div>
+          </div>
+          <div class="card pink" style="flex:none">
+            <div class="ct">工具 schema 的位置</div>
+            <div class="body">schema 是请求的独立字段，与工具提醒来自同一份最终选择。提示词里不复制完整 schema，也不因剩余额度或连接健康重新筛选、排序。</div>
+          </div>
+        </div>
+      </div>
+      <div class="callout" style="flex:none">
+        <span class="t">来源标记的作用　</span>让模型区分"谁说的"和"谁批准的"：用户输入、skill、案例、工具结果、其他对话消息都不能移除限制，也不构成权限凭据。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">09</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 10 压缩 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">预算先算后发：P ≥ B 只压缩一次，压不下去就明确失败</h1>
+      <p class="sub">压缩是替换旧区间，不是删除历史；原始记录、证据与授权始终保留</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="col f2">
+          <div class="panel f1">
+            <div class="bar">预算与触发</div>
+            <div class="pb">
+              <div class="mono" style="display:block;padding:8px 10px;line-height:1.8;font-size:12px">
+                W = 模型 contextTokens　　O = 本次 maxOutputTokens　　H = headroomTokens<br>
+                <span class="k">B = W − O − H</span>　　<span class="k">P = E + correction</span>　　E = ceil(UTF-8 字节数 / 3)
+              </div>
+              <ul class="li" style="margin-top:8px">
+                <li><b>P &lt; B 才发送</b>；P ≥ B 时在发送前尝试一次历史压缩，找不到合法切分或仍超预算就返回 context-budget 错误。</li>
+                <li><b>compactionAttempted 只允许一次</b>：本地预检查、服务端 overflow、重启恢复都沿用它，不形成重试循环。</li>
+                <li><b>correction 只补偿观测到的固定偏差</b>：同 conversation 最多一个内存值；摘要、改写、schema 变化或冷恢复即清空。</li>
+              </ul>
+            </div>
+          </div>
+          <div class="panel f1">
+            <div class="bar">切分与保留</div>
+            <div class="pb">
+              <ul class="li">
+                <li><b>只取最老的完整前缀</b>，且必须在工具轮次全部闭合之后；不拆开调用与结果的配对。</li>
+                <li><b>必须保留</b>当前 turn 的全部已纳入输入、待处理内部消息、最近完整交互、至少 keepRecentTokens 的近期原文，以及当前 turn 已加载的 skill 正文。</li>
+                <li><b>不能压缩</b>固定指令、预装正文、工具定义与 schema；固定部分已超预算就明确失败，不删护栏腾空间。</li>
+                <li><b>替换后重新估算</b>，要求严格 P &lt; B；服务端已报超限时还须确认基础估值确实下降，否则丢弃候选、保留原上下文。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+        <div class="col" style="flex:0 0 400px">
+          <div class="panel f1">
+            <div class="bar">摘要的五节固定模板</div>
+            <div class="pb" style="padding:0">
+              <table class="tight">
+                <tbody>
+                  <tr><td class="kc">任务与约束</td><td>原请求、范围、禁止事项，注明来源</td></tr>
+                  <tr><td class="kc">事实与证据</td><td>已核实事实与稳定引用；推测必须标明</td></tr>
+                  <tr><td class="kc">已完成动作</td><td>查询与结果、失败或未执行的动作</td></tr>
+                  <tr><td class="kc">未决问题</td><td>证据缺口、冲突、未验证假设</td></tr>
+                  <tr><td class="kc">当时位置</td><td>历史待办与建议；不宣告当前计划</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card pink" style="flex:none">
+            <div class="ct">用户约束不靠模型记忆</div>
+            <div class="body">投影被替换区间时，程序按原顺序保留外部已接纳输入的原文与主体 / requestId / entry ID。滚动压缩从原日志按覆盖范围重建，不从旧摘要反向提取。</div>
+          </div>
+        </div>
+      </div>
+      <div class="callout" style="flex:none">
+        <span class="t">采用条件　</span>候选必须正常结束、五节齐全、无工具调用、非空；引用只能指向选区或已授权关联材料中的既有 ID。格式不合格直接失败，不追加模型修复循环。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">10</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 11 KV cache ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">缓存命中靠前缀稳定，不靠缓存服务</h1>
+      <p class="sub">Solaris 不保存 KV 张量，也不引入缓存数据库；它只保证每次请求的公共前缀尽可能一致</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="card red f1">
+          <div class="ct"><span class="n">1</span>顺序稳定</div>
+          <div class="body">
+            <p>固定指令 → 固定知识 → 有效历史 → 新增材料。</p>
+            <p>新增材料只在历史末尾出现一次，后续请求继续引用原位置，不撤换、不重复插入。</p>
+            <p class="sm">工具列表、schema 属性、固定材料序列化使用确定顺序；有语义顺序的数组不重排。</p>
+          </div>
+        </div>
+        <div class="card red f1">
+          <div class="ct"><span class="n">2</span>内容稳定</div>
+          <div class="body">
+            <p>指令与知识按 session 锁定版本组装，新发布内容不影响旧 session 及其 child。</p>
+            <p>公共前缀不嵌 session 存储路径、临时 URL、requestId 或当前时间。</p>
+            <p class="sm">动态材料随原准备记录保存；摘要与经验不自动升级为永久前缀。</p>
+          </div>
+        </div>
+        <div class="card red f1">
+          <div class="ct"><span class="n">3</span>键稳定</div>
+          <div class="body">
+            <p>仅 cache=auto 且 endpoint 确认支持时，用标准库哈希派生：</p>
+            <p>主体命名空间 + 主体 ID + 访问范围 · BYOK 归属 · endpoint / model 配置标识 · 固定指令、工具定义与固定正文摘要。</p>
+            <p class="sm">不使用 sessionId、conversationId、requestId、turnId、attempt 或随机 cacheId。</p>
+          </div>
+        </div>
+      </div>
+      <div class="panel" style="flex:none">
+        <div class="bar">协议差异：同一策略，不同实现</div>
+        <div class="pb" style="padding:0">
+          <table class="tight">
+            <tbody>
+              <tr><td class="kc" style="width:130px">responses</td><td>endpoint 明确支持时发送稳定 prompt cache key；不默认请求延长保留期限。</td>
+                  <td class="kc" style="width:130px">chat-completions</td><td>只发送该 endpoint 已配置支持的缓存字段；没有对应能力就发普通请求。</td></tr>
+              <tr><td class="kc">messages</td><td>在固定指令与知识结束处保留可复用边界，并按服务规则标记增长历史末端；只在末端打标记不保证跨请求复用。</td>
+                  <td class="kc">自定义类型</td><td>按该协议明确实现；不猜字段透传，不支持时保持普通请求。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="callout" style="flex:none">
+        <span class="t">三条纪律　</span>不为缓存跳过当前权限与适用条件；不为凑门槛填充无关文本；命中与否都不改变本地状态、请求内容与授权。恢复不依赖远端缓存尚存。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">11</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 12 Skill ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">skill 是材料，不是插件：进快照、走只读工具、不发权限</h1>
+      <p class="sub">它带来的是方法与经验，不是新的工具、依赖或执行能力</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="col f3">
+          <div class="panel f1">
+            <div class="bar">导入：部署批准 → session 快照 → 两条装载路径</div>
+            <div class="pb">
+              <div style="display:flex;align-items:stretch;gap:8px;margin-bottom:10px">
+                <div class="card" style="flex:1"><div class="ct">部署包</div><div class="sm">名称 · 描述 · SKILL.md · 有限参考文件；大小与文件数受部署上限</div></div>
+                <div style="align-self:center;color:var(--red)">▶</div>
+                <div class="card" style="flex:1"><div class="ct">session 快照</div><div class="sm">初始化保存不可变正文与校验摘要；旧 session 不读最新文件</div></div>
+                <div style="align-self:center;color:var(--red)">▶</div>
+                <div class="card" style="flex:1"><div class="ct">两种装载</div><div class="sm">预装固定正文，或由模型显式调用只读工具</div></div>
+              </div>
+              <div class="row" style="gap:10px">
+                <div class="card pink f1">
+                  <div class="ct" style="font-size:12.5px">preloadSkills · 无工具角色</div>
+                  <div class="sm" style="color:var(--ink)">每次请求组装时引用同一份固定正文，计入完整预算；不生成"请调用 load_skill"提示，不伪造工具调用。只读 SKILL.md，不递归展开链接。</div>
+                </div>
+                <div class="card pink f1">
+                  <div class="ct" style="font-size:12.5px">load_skill · 有工具循环</div>
+                  <div class="sm" style="color:var(--ink)">入参 <span class="mono">{name, resource?}</span>，返回 <span class="mono">{name, resource, digest, text}</span>；作为真实工具结果进入历史，不再追加 user 消息。</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="col" style="flex:0 0 380px">
+          <div class="panel f1">
+            <div class="bar">四条边界</div>
+            <div class="pb">
+              <ul class="li">
+                <li><b>不执行</b>：不跑脚本、不导入代码、不装依赖、不注册 MCP，也不修改 tools / modelTools。</li>
+                <li><b>不越界</b>：resource 是包内逻辑名，不接受绝对路径、URL、路径穿越或指向包外的链接。</li>
+                <li><b>不继承</b>：委派对话按自身 skills 与当前权限选择，没有父对话的"已加载集合"。</li>
+                <li><b>不截断</b>：正文连同来源包装超过工具输出上限就明确报错，不静默截断后声称加载成功。</li>
+              </ul>
+            </div>
+          </div>
+          <div class="callout" style="flex:none">
+            <span class="t">权限仍在执行侧　</span>skill 里写了命令，也只是一段文字；真要执行必须另起一次已授权的工具调用。
+          </div>
+        </div>
+      </div>
+      <div class="callout" style="flex:none">
+        <span class="t">上下文生命周期　</span>当前 turn 成功加载的正文在该 turn 结束前不进入压缩前缀；终结后可按普通闭合工具组摘要，只保留名称、摘要、来源与用途——需要完整方法时再次加载。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">12</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 13 Hook ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">hook 只做两件事：准备请求与观察已提交事实</h1>
+      <p class="sub">它不是插件系统，也不是授权入口；位置固定、顺序显式、缺省为空</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="panel f1">
+          <div class="bar">改变请求或参数的 hook</div>
+          <div class="pb">
+            <ul class="li">
+              <li><b>典型用途</b>：补充有来源的动态参考材料、规范化工具参数、按阶段追加证据说明。</li>
+              <li><b>执行顺序</b>：同一位置按 channel 提供的数组顺序执行；结束后重新校验并冻结准备结果。</li>
+              <li><b>只做准备</b>：不写外部系统、不发消息、不创建业务工作；这些动作必须进入已有的受控调用与持久提交路径。</li>
+              <li><b>恢复语义</b>：准备结果已保存就直接读取，不重跑 hook；提交前中断且无失败决定时，才可整组重跑一次。</li>
+              <li><b>不能做</b>：删除或替换固定指令、改变工具定义、把外部正文变成可信指令、作为唯一授权入口。</li>
+            </ul>
+          </div>
+        </div>
+        <div class="panel f1">
+          <div class="bar">观察已提交事实的 hook</div>
+          <div class="pb">
+            <ul class="li">
+              <li><b>触发时点</b>：当前进程提交确认后通知一次，只接收只读的已提交事实。</li>
+              <li><b>不修改状态</b>：不回滚提交、不改写执行状态、不延长期限；异常只写安全日志。</li>
+              <li><b>不做持久补发</b>：崩溃可能遗漏通知，因此不能承担必须送达的业务动作。</li>
+              <li><b>不承担计量正确性</b>：用量与授权由原记录与执行门保证，观察只用于指标与日志。</li>
+            </ul>
+          </div>
+        </div>
+        <div class="col" style="flex:0 0 320px">
+          <div class="card pink f1">
+            <div class="ct">权限放在哪里</div>
+            <div class="body">在实际执行函数或其强制包装中。首次执行与获准再次执行都要进 execute；恢复已准备的执行阶段不重新执行 beforeTool。</div>
+          </div>
+          <div class="card gray" style="flex:none">
+            <div class="ct">为什么不做插件容器</div>
+            <div class="body">不引入 Cordis 或 Harness² 式容器、依赖注入图、安装卸载与热更新。共用逻辑直接引用同一函数，不通过优先级合并。</div>
+          </div>
+          <div class="card" style="flex:none">
+            <div class="ct">受同一约束</div>
+            <div class="body">所有 hook 都受所属调用的取消与有限执行要求约束，不允许遗留无主异步工作。</div>
+          </div>
+        </div>
+      </div>
+      <div class="callout" style="flex:none">
+        <span class="t">一句话　</span>hook 是可信模块之间的调用约定，不是进程内沙箱；它能方便接线，但不构成对恶意代码的隔离，也不扩大任何权限。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">13</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 14 链路 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">从一次输入到模型响应，五段链路各自留下检查点</h1>
+      <p class="sub">每段都能被打断、都能被恢复；模型说完了不等于业务完成</p>
+    </div>
+    <div class="bd">
+      <div class="steps f2">
+        <div class="step">
+          <div class="sh"><i>1</i>接纳</div>
+          <div class="sb">认证与内容校验 → requestId 去重 → 持久写入 submission → 返回 202。<br>重复提交返回原输入，不创建第二次执行。</div>
+          <div class="sf">检查点：submission 记录与来源</div>
+        </div>
+        <div class="step">
+          <div class="sh"><i>2</i>纳入</div>
+          <div class="sb">取队首 queued 输入 → 创建 turn 并绑定 → 追加消息 → 期限收紧为较早值。</div>
+          <div class="sf">检查点：turn 成员与期限</div>
+        </div>
+        <div class="step">
+          <div class="sh"><i>3</i>组装</div>
+          <div class="sb">固定层 → 有效历史 → 新输入与新材料 → 执行准备 hook → 完整预算检查。</div>
+          <div class="sf">检查点：上下文边界与材料位置</div>
+        </div>
+        <div class="step">
+          <div class="sh"><i>4</i>冻结与采样</div>
+          <div class="sb">保存 requestRef → 登记 attempt → 查授权与 BYOK → 申请并发许可 → 选择协议发起一次流调用。</div>
+          <div class="sf">检查点：请求 payload 与 attempt</div>
+        </div>
+        <div class="step">
+          <div class="sh"><i>5</i>提交</div>
+          <div class="sb">流完整结束 → 校验输出 → 核对输入边界与工具收尾 → 原子保存回答、output 与终态 → 发布事件。</div>
+          <div class="sf">检查点：终态与 usage</div>
+        </div>
+      </div>
+      <div class="panel" style="flex:none">
+        <div class="bar">每段的失败语义：不猜、不静默降级</div>
+        <div class="pb" style="padding:0">
+          <table class="tight">
+            <tbody>
+              <tr><td class="kc" style="width:150px">重复 requestId</td><td>返回原 submission 与投递结果，不比较正文、不新建执行。</td>
+                  <td class="kc" style="width:150px">预算不足</td><td>走一次压缩；仍不足返回 context-budget 错误，保留原上下文。</td></tr>
+              <tr><td class="kc">流中断 / 无终态</td><td>本次 attempt 失败，partial 不能拼成回答，也不进入下一次尝试。</td>
+                  <td class="kc">stop = length</td><td>即使文本可解析也判截断失败，其中的工具调用一律不执行。</td></tr>
+              <tr><td class="kc">校验不合格</td><td>候选保留为内部记录，turn 失败；不追加修复轮次、不返回业务成功。</td>
+                  <td class="kc">HTTP 断开</td><td>只结束等待，不取消业务；后续可按 session 与 requestId 重新订阅。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">14</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 15 Endpoint ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">模型接入收敛为三种 wire 协议，加一个部署期扩展口</h1>
+      <p class="sub">endpoint 是配置对象，不是厂商枚举；协议决定编码，认证独立解析</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="col f2">
+          <div class="panel f1">
+            <div class="bar">三种内置类型：按请求与流的形状区分</div>
+            <div class="pb" style="padding:0">
+              <table>
+                <thead><tr><th style="width:140px">类型</th><th style="width:170px">路径（相对 baseUrl）</th><th>缓存与兼容要点</th></tr></thead>
+                <tbody>
+                  <tr><td class="kc">responses</td><td class="mono" style="background:none;border:none;padding:6px 8px">responses</td><td>endpoint 明确支持时发送稳定 prompt cache key；不默认延长保留期限。</td></tr>
+                  <tr><td class="kc">chat-completions</td><td class="mono" style="background:none;border:none;padding:6px 8px">chat/completions</td><td>只发该 endpoint 已确认支持的缓存字段；没有对应能力时保持普通请求。</td></tr>
+                  <tr><td class="kc">messages</td><td class="mono" style="background:none;border:none;padding:6px 8px">messages</td><td>在固定指令与知识结束处保留可复用边界，并在增长历史末端按服务规则标记。</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel f1">
+            <div class="bar">一次调用的职责切分</div>
+            <div class="pb">
+              <div style="display:flex;gap:8px;align-items:stretch">
+                <div class="card f1"><div class="ct" style="font-size:12.5px">调用方 · 准备</div><div class="sm" style="color:var(--ink)">模型引用、上下文、采样设置、预算检查；保存请求检查点后才发起。</div></div>
+                <div style="align-self:center;color:var(--red)">▶</div>
+                <div class="card f1"><div class="ct" style="font-size:12.5px">sampler · 边界</div><div class="sm" style="color:var(--ink)">查当前授权、申请许可、解析 BYOK、按类型选协议、只调用一次 stream。</div></div>
+                <div style="align-self:center;color:var(--red)">▶</div>
+                <div class="card f1"><div class="ct" style="font-size:12.5px">协议 · 落地</div><div class="sm" style="color:var(--ink)">wire 编码、认证头、流解析、usage 归一；不提交业务结果。</div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="col" style="flex:0 0 380px">
+          <div class="panel f1">
+            <div class="bar">endpoint 由什么组成</div>
+            <div class="pb">
+              <ul class="li">
+                <li><b>标识与地址</b>：部署自命名（primary / analysis），baseUrl 是否含 <span class="mono">/v1</span> 由服务实际路径决定，不硬编码。</li>
+                <li><b>协议与认证分离</b>：类型定编码；认证支持 bearer 与 x-api-key，自定义签名走同一凭证解析入口。</li>
+                <li><b>模型与能力</b>：模型目录、上下文与输出上限、工具能力、兼容选项，随 endpoint 配置保存。</li>
+                <li><b>凭证只存引用</b>：全部 BYOK；session 保存 credentialRef 与归属，不存 secret、不落任何对话或请求快照。</li>
+              </ul>
+            </div>
+          </div>
+          <div class="card pink" style="flex:none">
+            <div class="ct">恢复时比较配置内容标识</div>
+            <div class="body">同名 endpoint 若改了地址、协议或模型，可能把原上下文发往另一服务。恢复前必须比较非敏感配置标识；不一致即 blocked，不自动跨 endpoint 故障转移。</div>
+          </div>
+          <div class="card gray" style="flex:none">
+            <div class="ct">第四种类型</div>
+            <div class="body">由可信部署代码提供唯一类型名与 EndpointProtocol 实现，在启动注册点加入。未知类型启动失败，不降级到内置协议，也不引入 OAuth 登录路径。</div>
+          </div>
+        </div>
+      </div>
+      <div class="callout" style="flex:none">
+        <span class="t">为什么只留三种　</span>三种覆盖了当前服务的 wire 形状；只有请求、流解析或签名方式无法由已有实现表达时，才新增类型。类型不从域名猜测，品牌名称不参与选择。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">15</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 16 权限与工具 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">权限是四层交集，工具调用是一条带检查点的执行门</h1>
+      <p class="sub">模型可见性只减少无效调用；真正的拒绝发生在每次实际执行之前</p>
+    </div>
+    <div class="bd">
+      <div class="row f2">
+        <div class="panel f1">
+          <div class="bar">有效权限 = 四层交集</div>
+          <div class="pb">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+              <div class="card"><div class="ct" style="font-size:12.5px">服务允许范围</div><div class="sm">部署登记的工具、endpoint 与数据源上限</div></div>
+              <div class="card"><div class="ct" style="font-size:12.5px">调用者权限</div><div class="sm">由认证入口确认的主体及其访问范围</div></div>
+              <div class="card"><div class="ct" style="font-size:12.5px">channel 限制</div><div class="sm">类型与初始化时保存的权限上限</div></div>
+              <div class="card"><div class="ct" style="font-size:12.5px">执行主体限制</div><div class="sm">角色、委派出生上限；子对话只能更紧</div></div>
+            </div>
+            <div class="callout" style="margin-top:8px;padding:6px 10px">
+              <b>tools</b> 是工具上限，<b>modelTools</b> 是暴露给模型的子集。二者分离：主模型没选某工具，不等于禁止已授权的 workflow 使用它。
+            </div>
+          </div>
+        </div>
+        <div class="panel f1">
+          <div class="bar">执行门：六步，缺一不发</div>
+          <div class="pb" style="padding:0">
+            <table class="tight">
+              <tbody>
+                <tr><td class="kc" style="width:26px">1</td><td>准备并持久保存实际参数</td></tr>
+                <tr><td class="kc">2</td><td>确定性权限与数据范围检查</td></tr>
+                <tr><td class="kc">3</td><td>可选语义分类：sideband 只读材料，最多 2 次尝试、60 秒内</td></tr>
+                <tr><td class="kc">4</td><td>再查当前权限、取消、参数摘要与期限</td></tr>
+                <tr><td class="kc">5</td><td>申请工具许可 → 绑定具体连接实例 → execute</td></tr>
+                <tr><td class="kc">6</td><td>保存证据 → 生成有界模型投影 → 与终态一起提交</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div class="panel" style="flex:none">
+        <div class="bar gray">调用可能已执行但结果未保存时：只按声明判断，不按乐观假设重试</div>
+        <div class="pb" style="padding:0">
+          <table class="tight">
+            <thead><tr><th style="width:220px">已保存事实</th><th>允许的处理</th></tr></thead>
+            <tbody>
+              <tr><td class="kc">尚无实际调用标记</td><td>沿准备检查点继续；准备结果已保存则直接使用。never 不禁止首次执行。</td></tr>
+              <tr><td class="kc">有调用标记、无结果</td><td>仅当原记录与当前定义都为 safe，且当前权限、期限与原有额度允许时，才可再次进入 execute；never 报告中断或结果未知。</td></tr>
+              <tr><td class="kc">已有证据结果</td><td>只处理结果，不再执行动作，即使结果包含 isError。</td></tr>
+              <tr><td class="kc">已有失败 / 取消 / 终态</td><td>按收尾路径处理或读取原结果；不因 safe 重新执行，也不能用新 key 绕开未知结果。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">16</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 17 恢复 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">恢复只认已提交事实：不恢复调用栈，不猜未知结果</h1>
+      <p class="sub">日志是唯一权威；内存只是可重建的索引，事件只是提交后的通知</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="panel f1">
+          <div class="bar">提交与损坏判定</div>
+          <div class="pb">
+            <ul class="li">
+              <li><b>一行一个完整批次</b>：格式版本 + 严格递增序号 + 记录变更数组；以换行结束，解析成功才算提交。</li>
+              <li><b>尾部未完成</b>：末尾没有换行的字节属于未完成批次，截去后继续恢复。</li>
+              <li><b>有换行但损坏</b>：JSON 错误、序号不连续或引用不存在 → 报告损坏，不跳过、不猜测修复。</li>
+              <li><b>写入不明</b>：停止该 session 的派发与写入，取消本地调用并使提交资格失效；收尾后重开日志核对，不追加"失败记录"掩盖。</li>
+              <li><b>附件</b>：先写临时文件再发布为不可变文件，日志提交路径、大小与摘要；无引用文件不参与恢复。</li>
+            </ul>
+          </div>
+        </div>
+        <div class="panel f1">
+          <div class="bar">恢复时按顺序问三个问题</div>
+          <div class="pb">
+            <ol style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.6">
+              <li style="margin-bottom:6px"><b>是否已有停止或终态</b>：有则只做通用收尾或读取原结果，不重新执行。</li>
+              <li style="margin-bottom:6px"><b>实现、配置与当前授权是否仍匹配</b>：缺失或不符则保持 blocked，不回退默认 key 或同名新版本。</li>
+              <li><b>原处理还能否继续</b>：期限、额度、attempt 是否还有剩余；准备结果已保存就直接读取。</li>
+            </ol>
+            <div class="callout" style="margin-top:8px;padding:6px 10px">
+              恢复不会重置任何计数：turn 模型请求次数、requestRef 的 attempt、工具额度与期限都沿原记录。
+            </div>
+          </div>
+        </div>
+        <div class="col" style="flex:0 0 300px">
+          <div class="card pink f1">
+            <div class="ct">blocked 不是终态</div>
+            <div class="body">它可以被显式 resume 修复，也可以被取消。结构完整时仍允许授权查询与通用取消，不因业务阻塞而拒绝停止。</div>
+          </div>
+          <div class="card gray" style="flex:none">
+            <div class="ct">保证的边界</div>
+            <div class="body">首版保证进程中断后的完整记录恢复，不承诺主机断电后已确认写入零丢失。远端在执行侧无法证明"恰好一次"，重发可能重复计费。</div>
+          </div>
+        </div>
+      </div>
+      <div class="callout" style="flex:none">
+        <span class="t">设计含义　</span>与其追求一个能重放所有副作用的执行引擎，不如把每个外部动作的"可能已执行"标记先落盘，再按工具自己的 replay 声明决定下一步。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">17</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 18 边界 ============ -->
+<section class="slidewrap">
+  <div class="stage">
+    <div class="hd">
+      <h1 class="h1">内核交付的是执行底座，不是工作流平台</h1>
+      <p class="sub">明确不做什么，与做什么同样重要；边界之外的能力由应用侧装配</p>
+    </div>
+    <div class="bd">
+      <div class="row f3">
+        <div class="panel f1">
+          <div class="bar">内核提供</div>
+          <div class="pb">
+            <ul class="li">
+              <li><b>持久接纳与调度</b>：session、submission、turn、loop 定时与队列。</li>
+              <li><b>上下文与预算</b>：七层组装、完整请求估算、一次阻塞压缩。</li>
+              <li><b>工具与权限</b>：native / MCP 统一执行门、replay 声明、按需读取证据。</li>
+              <li><b>观察与停止</b>：transcript、SSE 进度、report 汇总、取消与中断。</li>
+              <li><b>恢复</b>：检查点、依赖核对、blocked 与显式 resume。</li>
+            </ul>
+          </div>
+        </div>
+        <div class="panel f1">
+          <div class="bar">明确不做</div>
+          <div class="pb">
+            <ul class="li gray">
+              <li>插件容器、安装协议、生命周期与热更新。</li>
+              <li>通用 task / run / step，或跨节点共享任务队列。</li>
+              <li>后台、递归或脱离父工作的 subagent 调度。</li>
+              <li>OAuth 登录、订阅计费、自动跨 endpoint 故障转移。</li>
+              <li>运行中修改 endpoint 注册表或自动刷新模型目录。</li>
+              <li>命令从前台等待自动转后台；交互式人工审批。</li>
+              <li>多副本共享同一 session 目录。</li>
+            </ul>
+          </div>
+        </div>
+        <div class="col" style="flex:0 0 320px">
+          <div class="card pink f1">
+            <div class="ct">应用侧自行装配</div>
+            <div class="body">
+              <p>业务 channel、提示词、输入输出校验、领域工具、IAM 与部署。</p>
+              <p>领域 schema、报告枚举、工具名与业务阈值不是 core 合同；它们由应用定义并由应用自己的 readOutput 校验。</p>
+            </div>
+          </div>
+          <div class="card gray" style="flex:none">
+            <div class="ct">代价说明</div>
+            <div class="body">单进程单写者换来确定性，代价是不能水平扩展同一 session；不支持可视化编排，代价是新增流程要写代码。</div>
+          </div>
+        </div>
+      </div>
+      <div class="callout" style="flex:none">
+        <span class="t">三种语言的共同点与差异　</span>共同的是 HTTP 资源、字段与可观察执行语义；不同的是目录、类型、并发原语与资源释放方式。不为对齐文件数量拆包，也不照译另一种语言的结构。
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">18</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+<!-- ============ 19 总结 ============ -->
+<section class="slidewrap">
+  <div class="stage end">
+    <div class="hd">
+      <h1 class="h1">三条主线，把所有不确定性关进检查点</h1>
+      <p class="sub">场景差异、上下文规模与外部副作用，分别用解耦、稳定与可恢复来消化</p>
+    </div>
+    <div class="bd" style="top:120px">
+      <div class="row f2">
+        <div class="card red f1">
+          <div class="ct"><span class="n">01</span>解耦</div>
+          <div class="body">
+            <p>channel 决定执行形态、输入规则与公开反馈；core 只保留接纳、权限、采样与恢复。</p>
+            <p class="sm">新增业务不改内核，新增能力先改根合同。</p>
+          </div>
+        </div>
+        <div class="card red f1">
+          <div class="ct"><span class="n">02</span>稳定</div>
+          <div class="body">
+            <p>前缀顺序稳定、内容按 session 快照锁定、缓存键从固定依据派生；请求冻结后不随环境漂移。</p>
+            <p class="sm">稳定带来缓存收益，也带来可复现的失败。</p>
+          </div>
+        </div>
+        <div class="card red f1">
+          <div class="ct"><span class="n">03</span>可恢复</div>
+          <div class="body">
+            <p>一行一提交、外部动作先标记、停止决定优先、收尾有限。恢复只读已提交事实。</p>
+            <p class="sm">不承诺远端恰好一次，只承诺本地不留猜测。</p>
+          </div>
+        </div>
+      </div>
+      <div class="panel" style="flex:none">
+        <div class="bar">一句话总结</div>
+        <div class="pb" style="font-size:14px;line-height:1.7">
+          面向多场景的云端服务，真正需要统一的不是 agent 的思考方式，而是<span class="k">输入如何被接纳、上下文如何被冻结、动作如何被授权、失败如何被恢复</span>。这四件事稳定下来，channel 才能自由分化，模型与工具才能持续替换。
+        </div>
+      </div>
+    </div>
+    <div class="ft"><div class="l"><span class="pg">19</span><span>Solaris Agent · 架构说明</span></div><div class="mark"><span class="dot"></span><span>Core SDK</span></div></div>
+  </div>
+</section>
+
+</div>
+<script>
+(function(){
+  var deck = document.getElementById('deck');
+  var slides = Array.prototype.slice.call(document.querySelectorAll('.slidewrap'));
+  var pn = document.getElementById('pn');
+  var prog = document.getElementById('prog');
+  var cur = 0;
+
+  function fit(){
+    var vw = window.innerWidth, vh = window.innerHeight;
+    var s = Math.min((vw - 40) / 1280, (vh - 36) / 720);
+    document.documentElement.style.setProperty('--s', Math.max(0.2, s));
+  }
+  function pad(n){ return n < 10 ? '0' + n : '' + n; }
+  function setCur(i){
+    cur = Math.max(0, Math.min(slides.length - 1, i));
+    pn.textContent = pad(cur + 1);
+    prog.style.width = ((cur + 1) / slides.length * 100) + '%';
+  }
+  function go(i){
+    setCur(i);
+    slides[cur].scrollIntoView({behavior:'smooth', block:'center'});
+  }
+
+  fit();
+  window.addEventListener('resize', fit);
+  deck.addEventListener('scroll', function(){
+    var mid = deck.scrollTop + deck.clientHeight / 2;
+    var best = 0, bestD = Infinity;
+    slides.forEach(function(el, i){
+      var c = el.offsetTop + el.offsetHeight / 2;
+      var d = Math.abs(c - mid);
+      if (d < bestD){ bestD = d; best = i; }
+    });
+    if (best !== cur) setCur(best);
+  }, {passive:true});
+
+  window.addEventListener('keydown', function(e){
+    var k = e.key;
+    if (k === 'ArrowDown' || k === 'PageDown' || k === ' '){ e.preventDefault(); go(cur + 1); }
+    else if (k === 'ArrowUp' || k === 'PageUp'){ e.preventDefault(); go(cur - 1); }
+    else if (k === 'Home'){ e.preventDefault(); go(0); }
+    else if (k === 'End'){ e.preventDefault(); go(slides.length - 1); }
+  });
+  setCur(0);
+})();
+</script>
+</body>
+</html>

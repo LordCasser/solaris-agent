@@ -4,10 +4,8 @@ use async_trait::async_trait;
 use axum::{http::HeaderMap, serve};
 use serde_json::{Value, json};
 use solaris_agent::{
-    Authorization, Result,
-    config::Channel,
-    core::{AgentServer, Authorizer, CredentialResolver, ServerOptions},
-    http::{Authenticator, create_http_router},
+    AgentServer, Authenticator, Authorization, Authorizer, Channel, CredentialResolver, Result,
+    ServerOptions, create_http_router,
 };
 use tokio::net::TcpListener;
 

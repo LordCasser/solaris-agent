@@ -154,7 +154,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         receipt = await within(session.submit(request_id="cancel", content={"prompt": "work"}))
         await within(started.wait())
         aborting = asyncio.create_task(session.abort())
-        stored = server.sessions[("generate", session.session_id)]
+        stored = server._sessions[("generate", session.session_id)]
         await within(stored.signal.wait())
         release.set()
         self.assertEqual((await within(aborting))["status"], "cancelled")
@@ -252,7 +252,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.finish(handle.submission("run")), {"status": "completed", "output": {"report": "final report"}})
         self.assertEqual(tool_calls, 1)
         self.assertTrue(any(request["payload"].get("tools") for request in model_calls))
-        stored = reopened.sessions[("workflow", session.session_id)]
+        stored = reopened._sessions[("workflow", session.session_id)]
         conversation = next(value for key, value in stored.records.items() if key.startswith("conversation:"))
         history = [stored.records[f"message:{conversation['id']}:{index}"] for index in range(conversation["messageCount"])]
         assistant = next(message for message in history if message.get("toolCalls"))
@@ -350,7 +350,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         result = await self.finish(session.submission("trigger"))
         self.assertEqual(result, {"status": "failed", "code": "context-budget"})
         self.assertEqual(len(summary_requests), 1)
-        records = server.sessions[("compact", session.session_id)].records
+        records = server._sessions[("compact", session.session_id)].records
         span = next(value for key, value in records.items() if key.startswith("compaction:"))
         self.assertNotIn("replacement", span)
         source = records["request:" + span["source"]]

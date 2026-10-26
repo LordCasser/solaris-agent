@@ -136,7 +136,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
         session = await self.create(server, "ticker")
         receipt = await within(session.submit(request_id="start", content="fixed"))
         await within(advance_started.wait())
-        stored = server.sessions[("ticker", session.session_id)]
+        stored = server._sessions[("ticker", session.session_id)]
         original_deadline = stored.input("start")["deadlineAt"]
         try_to_finish.set()
 
@@ -225,7 +225,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
 
         working = [value for value in outcomes if isinstance(value, dict) and value.get("status") == "working"]
         conflicts = [value for value in outcomes if isinstance(value, ServiceError) and value.code == "workflow-active-call"]
-        records = server.sessions[("workflow", session.session_id)].records
+        records = server._sessions[("workflow", session.session_id)].records
         created = [key for key in records if key.startswith("request:w:")]
         self.assertEqual((len(working), len(conflicts), len(created)), (1, 1, 1), outcomes)
 
@@ -248,7 +248,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
         session = await self.create(server, "ticker")
         await within(session.submit(request_id="start", content="fixed input"))
         await within(started.wait())
-        deadline = server.sessions[("ticker", session.session_id)].input("start")["deadlineAt"]
+        deadline = server._sessions[("ticker", session.session_id)].input("start")["deadlineAt"]
         await within(server.close())
         await within(asyncio.sleep(max(0, (deadline - time.time_ns() // 1_000_000) / 1000) + 0.02))
 
@@ -274,7 +274,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
         session = await self.create(server, "chat")
         await within(session.submit(request_id="first", content="first question"))
         await within(started.wait())
-        deadline = server.sessions[("chat", session.session_id)].input("first")["deadlineAt"]
+        deadline = server._sessions[("chat", session.session_id)].input("first")["deadlineAt"]
         await within(server.close())
         await within(asyncio.sleep(max(0, (deadline - time.time_ns() // 1_000_000) / 1000) + 0.02))
 
@@ -298,7 +298,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ServiceError) as error:
             await within(session.submit(request_id="too-late", content="fixed"))
         self.assertEqual(error.exception.code, "loop-time-overflow")
-        stored = server.sessions[("ticker", session.session_id)]
+        stored = server._sessions[("ticker", session.session_id)]
         self.assertEqual(stored.inputs(), [])
         self.assertNotIn("first", stored.records["loop"])
 

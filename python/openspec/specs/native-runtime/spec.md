@@ -1,0 +1,107 @@
+# native-runtime Specification
+
+## Purpose
+
+规定 Solaris Python SDK 的原生实现边界，使共同执行合同落在 Python 的数据对象、可调用对象、协作式异步任务和日志提交上。公开行为分别引用根 [multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)、[session-service](../../../../openspec/specs/session-service/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md) 与 [tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)。本规格不另行定义这些行为。
+
+## Requirements
+
+### Requirement: JSON 定义与 Python 回调分离
+
+Python SDK SHALL 以 `Channel`、`Tool` dataclass 和普通定义函数装配运行时，将可持久化配置与部署 callable 分离。SDK 方法及 Python 参数 SHALL 使用 `snake_case`，共享 JSON 与 HTTP 字段保留共同拼写。恢复 SHALL 根据保存的配置和实现摘要使用宿主提供的代码，不序列化函数或 Python 对象图。
+
+#### Scenario: 部署回调不能随记录恢复
+- **WHEN** session 被重新打开，原实现摘要对应的部署代码不可用
+- **THEN** 日志仍可投影已保存事实；执行沿共享恢复合同阻塞，不从持久数据反序列化或猜测替代函数
+
+### Requirement: Python SDK 公开边界与装配隔离
+
+Python SDK SHALL 以工厂、session/submission/workflow 操作及明确适配入口提供公开调用面；`AgentServer` 的运行态、装配映射和生命周期辅助 SHALL 使用单下划线私有命名约定。server 构造 SHALL 独立复制 channel 配置、tool spec 与 endpoint JSON，工具参数校验器 SHALL 不与公开 spec 共享可变 schema。SDK 不得声称能隔离或复制宿主回调闭包；实现代码及其摘要仍由宿主负责。该边界不构成 Python 反射机制下的安全沙箱。
+
+#### Scenario: 宿主修改已传入的定义对象
+- **WHEN** channel/tool/endpoint 对象已交给 server 构造，宿主随后修改原 JSON 定义
+- **THEN** 已装配实例与持久快照仍使用构造时复制的定义
+
+#### Scenario: 修改公开工具 spec 的 schema
+- **WHEN** 宿主修改 `Tool.spec` 中的参数 schema
+- **THEN** 已创建工具的参数 validator 保持其独立 schema，不随公开 spec 的嵌套可变对象变化
+
+### Requirement: 单事件循环拥有执行状态
+
+同一 `AgentServer` 及其句柄 SHALL 由一个 `asyncio` 事件循环使用。session 持久状态变更 SHALL 通过本 session 的 `asyncio.Lock` 串行取得所有权，在锁内复查执行资格和当前记录再构造批次；文件操作在线程完成，records/seq、faulted 与观察器仍由事件循环发布。授权、模型、工具和部署回调的外部等待不得持存储锁；存储 `await` 返回后改变 ready、调度或派发前 SHALL 再检查原 epoch 与关闭状态。运行时以 `Task`、`Event`、epoch 和 workflow revision 管理执行与失效，以 `Semaphore` 限制请求及工具容量。
+
+#### Scenario: 授权挂起期间关闭或竞争创建
+- **WHEN** 一个调用等待授权，另一个调用先关闭执行资格或占用 workflow active slot
+- **THEN** 原调用返回后复查 epoch、当前记录及 active slot，不能以挂起前状态启动或提交新的工作
+
+### Requirement: 日志单写者提交是发布边界
+
+Python Journal SHALL 在事件循环校验并编码候选 JSONL 批次，由存储所有者在线程追加完整字节，再回到事件循环一次发布内存记录表和序号；线程不得修改公开记录投影或观察队列。回放与修复在线程构造独立快照，再由事件循环安装。读打开保留末尾半行，显式可写恢复才修复尾部；写入不明进入 faulted，不能继续依赖旧内存派发。该边界不宣称具备未实现的逐提交 `fsync`、跨进程写入锁或消除 GIL/同步校验的 CPU 成本。
+
+#### Scenario: 批次追加抛错
+- **WHEN** Journal 写入失败或只完成部分追加
+- **THEN** 不发布候选记录表，session 停止派发；重新打开后以完整日志批次确定事实，不能沿旧对象继续确认成功
+
+### Requirement: callable 与异步生命周期配合
+
+输入解析、输入渲染、输出校验、workflow initial/progress 及工具参数解析 SHALL 是同步且无外部副作用的部署函数。需要等待的授权、凭证解析、工具执行和 workflow advance SHALL 通过运行时已有的可等待调用路径接入；宿主 SHALL 避免在事件循环内执行阻塞的外部 I/O。关闭与恢复 SHALL 使用现有任务、停止信号和失效检查完成，不依赖重新登录或读取触发执行。
+
+#### Scenario: workflow 已完成本次阶段提交
+- **WHEN** advance 已调用 save 或 finish，随后仍尝试通过旧 context 创建调用
+- **THEN** context 的 changed/revision/epoch 检查拒绝旧调用，不创建没有有效阶段归属的请求
+
+### Requirement: HTTP 和模型协议使用原生适配边界
+
+Python HTTP SHALL 使用 `aiohttp.web.Application` 将共享资源转发到同一 SDK。`watch()` SHALL 以异步生成器交付事件，关闭生成器时释放观察器；HTTP SSE 连接管理及认证不接管业务执行。模型适配 SHALL 接收冻结请求并通过 `stream(request)` 异步迭代器返回协议事件，attempt 和期限归 core 管理。当前默认适配器为 aiohttp 上的 Chat Completions 实现，不声明 ASGI 或官方 OpenAI SDK 已接入。
+
+#### Scenario: HTTP 观察连接断开
+- **WHEN** SSE 客户端断开或取消本地观察任务
+- **THEN** 适配器关闭事件生成器并清理连接任务，业务继续按 session 的已保存状态运行
+
+### Requirement: MCP 按需装配
+
+Python MCP SHALL 通过可选 extra 与独立 `define_mcp_tool` 入口装配，使用 MCP 官方客户端及异步上下文管理连接。默认 SDK 导入不得要求安装 MCP；MCP 绑定 SHALL 保留固定工具定义、当前凭证和原工具调用期限的边界。
+
+#### Scenario: 没有安装 MCP extra
+- **WHEN** 宿主只安装默认依赖并使用 generation 或 native tool
+- **THEN** SDK 正常装配；只有实际绑定 MCP 工具时才需要其可选客户端依赖
+
+### Requirement: 日志确认不依赖进程退出刷缓冲
+
+Python Journal SHALL 在完整批次已交给操作系统后才发布内存记录及确认成功，不能依赖后续 close 刷新 Python 用户态缓冲。该约束保持完整字节追加后才发布，不扩大为断电 fsync 保证。
+
+#### Scenario: 确认后直接终止进程
+- **WHEN** 接纳或完成结果已交付，进程没有执行 close 即被 SIGKILL
+- **THEN** 新进程从原数据目录找到完整确认批次，原输入和已完成结果不丢失
+
+### Requirement: 模型 HTTP 客户端有明确所有者
+
+Python 默认 ChatCompletions SHALL 在实例内复用 aiohttp ClientSession，逐请求提供凭证与 headers，响应在成功、失败及取消时释放。派发容量 SHALL 由 core 现有许可管理，连接池不得添加另一层总并发限制。AgentServer SHALL 在本地执行清理后关闭自建协议，注入协议由宿主关闭。关闭开始后不得通过旧协议重开连接。
+
+#### Scenario: 多请求使用不同凭证
+- **WHEN** 同一协议先后或并发处理不同 BYOK 请求
+- **THEN** 可复用传输连接，每次只发送自身凭证，不能继承前一请求认证 header 或 cookie
+
+#### Scenario: core 关闭并发与注入协议
+- **WHEN** 多个调用同时关闭 core
+- **THEN** 等待同一清理结果，自建协议关闭一次；注入协议仍由宿主管理
+
+#### Scenario: core 容量超过 aiohttp 默认连接数
+- **WHEN** 当前有效调用数量超过 100 且均已取得 core 许可
+- **THEN** 协议可派发全部请求，不在默认连接总上限处另行排队
+
+### Requirement: 异步存储保留单写者发布所有权
+
+Python 文件操作 SHALL 使用标准库线程执行，存储所有者持有待定 Task 直到确认写入并完成 loop 发布或故障阻断；取消等待者不能取消该 Task、提前释放存储锁或使已写批次丢失。close SHALL 先使执行资格失效，再等待在途加载、修复、追加及附件 I/O 和临界区退出，最后关闭 Journal 并释放卷。异步工厂 SHALL 仅在线程准备目录，运行态和卷登记在事件循环一次完成。
+
+#### Scenario: 写入挂起期间停止和关闭
+- **WHEN** 一个批次已取得存储所有权，等待者多次取消，业务 abort 与 core.close 随后到达
+- **THEN** 已取得所有权的批次按序完成发布或故障；等锁调用复查当前状态，close 等待待定写入且不能提前释放卷，不因旧资格检查复活执行
+
+#### Scenario: loop 恢复最后一次写入期间本地关闭
+- **WHEN** resume 已取得最后一个调度批次的写入所有权，文件写入挂起时 session.close 使原 epoch 失效
+- **THEN** 该批次可完成发布，但旧 resume 不能设置 ready、重新装配 timer 或派发工作
+
+#### Scenario: 异步工厂准备目录期间取消
+- **WHEN** 工厂在线程等待目录操作时调用方取消，或者两个工厂同时创建同一数据卷
+- **THEN** 取消准备不会登记无人拥有的运行态；同卷最多一个构造在事件循环获得所有权

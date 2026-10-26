@@ -13,9 +13,8 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServer, Authorization, Authorizer, CredentialResolver, Error, Handler, Protocol, Result,
-    ServerOptions, Tool, ToolContext, ToolHandler, define_interactive_channel,
-    protocol::ModelStream,
+    AgentServer, Authorization, Authorizer, CredentialResolver, Error, Handler, ModelStream,
+    Protocol, Result, ServerOptions, Tool, ToolContext, ToolHandler, define_interactive_channel,
 };
 use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;

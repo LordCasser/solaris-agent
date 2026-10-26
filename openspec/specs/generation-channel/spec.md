@@ -1,5 +1,7 @@
 # generation-channel Specification
 
+共同 Schema：`generation-channel@0.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+
 ## Purpose
 提供受配置、模型预算和输出校验约束的一次生成服务，使业务开发者通过普通配置完成无工具的内容转换，同时沿用共享服务的身份、持久记录、观察与恢复行为。
 

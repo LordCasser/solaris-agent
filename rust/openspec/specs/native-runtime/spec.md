@@ -1,0 +1,105 @@
+# native-runtime Specification
+
+## Purpose
+
+规定 Rust SDK 如何通过 crate、trait、所有权和 Tokio 任务实现共同合同。共同功能与接口由根规格负责：[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)、[session-service](../../../../openspec/specs/session-service/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)。本规范不另定义行为版本或跨语言数据卷格式。
+
+## Requirements
+
+### Requirement: 原生 crate 与显式宿主装配
+
+Rust SDK SHALL 以本语言 crate 提供 `AgentServer`、`Session`、channel 定义和可选 HTTP 装配入口。宿主 SHALL 使用 `ServerOptions` 与普通 trait 实现提供业务 handler、授权和凭据解析，模型协议由 `Protocol` 注入；SDK 不依赖其他语言进程执行工作，也不引入业务客户端注册容器。
+
+下游 API SHALL 由 crate root 的显式 re-export 构成；journal、history 投影和 attempt 类型等运行时内部模块 SHALL 保持 crate 内部可见，不通过集成测试路径公开。公共 trait 签名涉及的类型 SHALL 能通过 crate root 导入。
+
+#### Scenario: 应用只使用 SDK
+- **WHEN** 应用提供 `Handler`、`Authorizer` 和 `CredentialResolver` 并创建 `AgentServer`
+- **THEN** 应用可直接创建 session、提交输入和等待结果；HTTP 由应用另行调用 `create_http_router` 装配
+
+#### Scenario: 外部 crate 实现公开扩展 trait
+- **WHEN** 下游 crate 实现 `ToolHandler` 并返回一个 `BoundTool`
+- **THEN** 所需 trait 与签名类型均可从 crate root 导入，内部 journal/history 模块不可通过 crate API 导入
+
+### Requirement: 共享句柄与资源归属
+
+Rust SDK SHALL 使用可克隆句柄共享服务和 session 状态；跨任务的宿主扩展 SHALL 通过 `Send + Sync` trait 与 `Arc` 共享。每个 session 的 journal、执行资格及 worker/timer 句柄 SHALL 归于同一运行状态，反向引用不形成服务与 session 的强引用环。显式异步关闭负责等待任务退出及关闭资源，不依赖句柄析构完成异步收尾。
+
+#### Scenario: 多个句柄引用同一 session
+- **WHEN** 应用克隆 `AgentServer` 或 `Session` 后并发调用
+- **THEN** 调用共享原 session 的运行状态和提交边界，不创建第二份 journal 或独立执行循环
+
+### Requirement: Tokio 任务与提交资格
+
+Rust SDK SHALL 在 Tokio 上驱动 session worker、loop timer 和异步扩展；模型与工具并发名额由运行时统一管理。对 session 的接纳、停止、阶段推进和结果采用 SHALL 在同一 session 提交锁内复核相应执行资格；等待授权或网络期间不得持有该锁。停止信号与任务取消只影响本地执行，提交资格还 SHALL 通过 session epoch、当前输入及停止/终态复核，关闭后的观察资格 SHALL 单独失效。
+
+#### Scenario: 授权等待期间执行资格失效
+- **WHEN** 已开始的异步调用在 session 停止或关闭后才返回
+- **THEN** 调用在恢复提交前复核资格，旧 worker、timer 或 workflow context 不能继续接纳或采用结果；具体停止与恢复行为仍遵循根 session-service
+
+### Requirement: Rust 类型与 JSON 边界
+
+Rust SDK SHALL 以具名 struct、enum 和 trait 表达宿主装配、channel kind、授权结果及流程/工具上下文，语言方法和字段使用 Rust 的 snake_case。配置、HTTP 与持久 JSON 的字段 SHALL 显式遵守共享命名；业务正文及当前开放 JSON 配置/记录可使用 `serde_json::Value`，不能由 Rust 标识符拼写推断共享 JSON 字段名。错误 SHALL 通过本地 `Result<T>` 和 `Error` 传播，再由 HTTP 层映射。
+
+#### Scenario: Rust 字段与外部字段不同
+- **WHEN** 应用读取 `ToolContext.deadline_at` 或配置模型输出额度
+- **THEN** Rust API 使用本地字段名，JSON 仍使用合同中的 `deadlineAt`、`maxOutputTokens` 等字段；不得将 snake_case 自动当作外部格式
+
+### Requirement: 单个 journal 的同步提交边界
+
+Rust 实现 SHALL 由 session 独占的 crate-private `Journal` 顺序提交 JSONL 批次；写入成功后才更新内存记录与发布对应通知。`Journal` 的实现接口保持同步；异步 runtime SHALL 用 Tokio 阻塞任务承接文件操作，并以同一 session owned guard 保留资格检查、写入及发布的顺序边界。下游不通过 crate API 直接操作 `Journal`；读取、修尾、提交及关闭的失败语义遵循根共享合同。
+
+#### Scenario: 异步执行路径调用同步 journal
+- **WHEN** runtime 从 worker、接纳、恢复或关闭调用 journal 文件操作
+- **THEN** 文件工作在阻塞线程内执行，其他异步任务不通过同步状态锁等待磁盘；本地 future 被取消不被解释为写入已停止
+
+### Requirement: 模型适配与按需 MCP
+
+Rust SDK SHALL 通过 `Protocol` 隔离模型协议，当前 `ChatCompletions` 使用 reqwest 实现 Chat Completions 流适配；模型重试资格与已持久化请求由 core 管理。MCP SHALL 通过显式 `mcp` Cargo feature 启用 RMCP 客户端和 `define_mcp_tool`，默认 feature 不包含该依赖。绑定后的工具连接 SHALL 由 `BoundTool` 表达独占可变使用及显式关闭，不能将丢弃本地 future 当作远端动作已撤销的证据。
+
+#### Scenario: 默认构建与 MCP 构建
+- **WHEN** 应用分别使用默认依赖和 `features = ["mcp"]`
+- **THEN** 默认构建不导出 MCP 模块和工厂，启用 feature 的构建通过相同 `Tool` 与 core 执行边界装配 RMCP，不创建另一套运行时
+
+### Requirement: 不可变共享记录快照
+
+Rust 运行时 SHALL 使用标准库共享所有权持有不可变记录快照。获取快照不得深复制全部记录或历史正文；候选提交 SHALL 共享未改变的记录，仅替换本批变更的值，写入成功后才发布新快照。旧快照 SHALL 保持原记录版本，持有快照不代替当前授权、停止及执行资格检查。模型 payload 与对外 JSON 仍按需要从相应记录投影，不引入第二套持久账本。
+
+#### Scenario: 长历史快照后提交状态更新
+- **WHEN** session 已有长历史，运行时取得快照后提交一项状态更新
+- **THEN** 获取快照仅共享记录表，候选与旧表共享未变正文，旧快照仍观察更新前状态，新的当前表仅在提交成功后可见
+
+#### Scenario: 快照后写入失败或读取失权
+- **WHEN** 候选已建立但文件写入失败，或异步授权等待期间读取权失效
+- **THEN** 写入失败不发布候选，旧记录不被修改；读取失权拒绝交付已捕获结果，不能借共享快照绕过权限检查
+
+### Requirement: 阻塞文件操作隔离
+
+Rust 运行时 SHALL 将可能等待磁盘的 journal、附件及异步入口的目录文件操作移出 Tokio 异步执行线程。session SHALL 使用异步锁等待串行状态所有权，获得资格的阻塞任务 SHALL 持有 owned guard，顺序完成写入与内存发布；关闭 SHALL 等待先取得所有权的存储操作完成。公开文件工具 `hash_artifacts` SHALL 明确同步性质；journal 与 session 目录枚举保持内部可见。
+
+#### Scenario: 慢磁盘与并发 session
+- **WHEN** 一个 session 的重放或文件提交被阻塞，另一个 session 有可执行工作
+- **THEN** 其他 session 的公开 open 和异步定时任务仍可推进，全局 registry 不跨磁盘等待持锁，同一 session 不发生批次重排，尚未成功的提交不发布
+
+#### Scenario: 等待写入时关闭
+- **WHEN** 阻塞操作已取得 session guard，但原 await 被取消或宿主关闭 session
+- **THEN** 原阻塞任务仍顺序完成此次写入及至多一次发布，关闭等待该所有权释放后使旧调用失效；尚未取得所有权的旧调用在新锁等待后重新检查资格，不得采用迟到结果
+
+#### Scenario: 部分写入失败
+- **WHEN** journal 的实际 append 在写入前缀后失败
+- **THEN** 候选 records 与 seq 不发布、session fault；重新打开只采用完整前缀，显式 repair 后才允许继续写入
+
+### Requirement: 模型 attempt 的单一工作类型
+
+Rust 运行时 SHALL 以具名 struct 表达模型 attempt 的必需字段，以 enum 表达结果与带完整错误字段的失败，未终结 SHALL 保留结果未知。采样、重试、usage 更新和摘要额度读取 SHALL 使用该工作类型，在通用 JSON journal 边界转换，不保留平行 typed cache 或第二账本。serde SHALL 保留现有扁平字段、未知扩展及计量缺失语义；开放业务正文仍可使用 JSON。
+
+#### Scenario: 已保存 attempt 重放
+- **WHEN** 运行时读取既有合法 JSONL 的登记、部分 usage 或终态 attempt
+- **THEN** 还原原 requestRef、number、recordedAt、usage 和终态；缺失计量不变成零或 null，未知扩展仍可在更新后保留
+
+#### Scenario: 类型化状态推进
+- **WHEN** 模型调用报告累计 usage 或从已登记状态进入结果或失败
+- **THEN** 同一 attempt 的工作类型承载更新，累计值覆盖原键，Result 与带 code/retryable/retryAt 的 Error 互斥，提交仍经过原资格及 journal 发布边界
+
+#### Scenario: 损坏 attempt 被拒绝
+- **WHEN** attempt 缺少必需字段、字段类型或 outcome 非法、失败缺少错误字段、非失败状态带有错误专属字段，或记录 key 与 requestRef/number 不一致
+- **THEN** 提交及重放拒绝该记录为 corrupt-session，不发布坏候选；optional flattened enum 的解析失败不得被当成未终结，扩展字段不得覆盖 typed 错误字段

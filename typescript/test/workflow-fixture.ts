@@ -1,5 +1,6 @@
-import { createAgentServer, defineWorkflowChannel, defineTool } from '../src/index.js';
-import type { AgentServer, ServerOptions, Endpoint, EndpointProtocol, Json, WorkflowContext, ToolConfig } from '../src/index.js';
+import { defineWorkflowChannel, defineTool } from '../src/index.js';
+import { AgentRuntime } from '../src/core.js';
+import type { ServerOptions, Endpoint, EndpointProtocol, Json, WorkflowContext, ToolConfig } from '../src/index.js';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -47,8 +48,8 @@ export const protocol:EndpointProtocol={async *stream(request) {
 export async function setup(t:TestContext,options:Partial<ServerOptions>={}) {
   const dataDir=options.dataDir??await mkdtemp(join(tmpdir(),'solaris-workflow-'));
   const defaults:ServerOptions={dataDir,channels:[workflow()],endpoints:[endpoint],tools:[defineTool(query())],implementationHash:'a'.repeat(64),authorize:()=>true,resolveCredential:()=> 'test-secret',protocol,...options};
-  const servers:AgentServer[]=[];
-  const open=async(extra:Partial<ServerOptions>={})=>{const core=await createAgentServer({...defaults,...extra});servers.push(core);return core;};
+  const servers:AgentRuntime[]=[];
+  const open=async(extra:Partial<ServerOptions>={})=>{const core=await AgentRuntime.create({...defaults,...extra});servers.push(core);return core;};
   const core=await open();
   t.after(async()=>{for(const server of servers)await server.close();await rm(dataDir,{recursive:true,force:true});});
   const create=()=>core.createSession({channel:'investigation',sessionId:randomUUID(),principal:owner});

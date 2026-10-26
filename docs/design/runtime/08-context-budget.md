@@ -6,13 +6,13 @@ core 负责稳定上下文、估算完整输入和决定是否压缩；endpoint 
 
 模型配置已有 `contextTokens` 和 `maxOutputTokens`。增加以下可选配置，数值均按 token 计：
 
-```ts
-type ContextBudget = {
-  headroomTokens?: number;   // 缺省 max(1024, ceil(contextTokens * 0.05))
-  keepRecentTokens?: number; // 缺省 floor(可用输入预算 * 0.25)
-};
-type CachePolicy = "auto" | "off";       // endpoint 配置，缺省 auto
-```
+| 配置 | 共同语义 |
+|---|---|
+| headroomTokens | 预留余量；缺省为 max(1024, ceil(contextTokens × 0.05)) |
+| keepRecentTokens | 保留近期历史的预算；缺省为可用输入预算的四分之一向下取整 |
+| cache | endpoint 的缓存策略 auto/off；只在支持该能力时采用 |
+
+原生配置类型与字段映射由语言层说明。
 
 模型配置的 `context` 使用 ContextBudget，endpoint 的 `cache` 使用 CachePolicy。上下文窗口来自部署确认的模型能力。安全余量是启发式余量，不是最大估算误差的证明。配置及估算算法版本纳入现有内容标识；不新增配置注册服务。
 
@@ -39,15 +39,14 @@ type CachePolicy = "auto" | "off";       // endpoint 配置，缺省 auto
 
 ## 8.3 Usage 口径
 
-```ts
-type Usage = {
-  input?: number;       // 完整输入，包括命中与写入缓存的部分
-  output?: number;      // 完整输出，包括服务已计入的 reasoning
-  cacheRead?: number;   // input 的分项，不另加到 input
-  cacheWrite?: number;  // input 的分项，不另加到 input
-  reasoning?: number;  // output 的分项，不另加到 output
-};
-```
+| 用量项 | 口径 |
+|---|---|
+| input | 完整输入，包括缓存命中与写入部分 |
+| output | 完整输出，包括服务已计入的 reasoning |
+| cacheRead / cacheWrite | input 的分项，不重复累加 |
+| reasoning | output 的分项，不重复累加 |
+
+字段缺失表示未知，不补为零。
 
 字段必须是非负整数；未知就缺省，零只表示服务明确报告为零。不保存重复的 total；只有 input/output 都已知时才能计算总量。协议实现负责判断原始 input 是否已经包含缓存：若原始值仅为未缓存输入，则加上协议定义的缓存读写分项；若已经是完整输入则保持原值。reasoning 同理。不能把一个协议的字段相加方式套到另一个协议。
 
@@ -65,7 +64,7 @@ usageFinal 表示 input/output 均为协议确认的最终用量，不要求可�
 
 准备 hook 执行后、请求检查点冻结前估算输入。工具消息使用第 1.9 节已保存的有界模型投影，不能为估算或压缩加载完整证据替代它。范围包括实际发送的 system、消息、工具 schema 和协议包装；不包含密钥、URL、缓存 key 或 max output 的数值本身。序列化与估算使用同一份准备结果，避免估算后又改变消息。
 
-有已验证适配当前模型的本地计数器时使用它；首版不要求安装全部模型 tokenizer，也不默认发起额外远端计数请求。没有计数器时，对协议转换后的输入内容及其结构序列化文本取 `ceil(UTF8字节数 / 3)` 作为基础估值 E。选择字节而非 JS length，避免将中文直接按英文字符比例处理；这个系数仍可能低估或高估，不称为精确计数。外层服务隐含的模板开销由安全余量覆盖风险，不宣称已被精确测量。
+有已验证适配当前模型的本地计数器时使用它；首版不要求安装全部模型 tokenizer，也不默认发起额外远端计数请求。没有计数器时，对协议转换后的输入内容及其结构序列化文本取 `ceil(UTF8字节数 / 3)` 作为基础估值 E。选择 UTF-8 字节数而非语言字符串长度，避免将中文直接按英文字符比例处理；这个系数仍可能低估或高估，不称为精确计数。外层服务隐含的模板开销由安全余量覆盖风险，不宣称已被精确测量。
 
 该通用回退适用于文本及文本工具结果。图片、音频和不透明原生片段需要 endpoint 的明确估值规则；没有规则则该模型配置不允许相应输入，不能用图片 URL 或 base64 字符数冒充视觉 token。协议专用计数只是该模块的普通函数，不建立动态估算插件系统。
 

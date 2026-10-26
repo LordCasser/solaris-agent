@@ -17,4 +17,4 @@
 - [x] 3.2 验证慢连接、断连、队列超时及失败后的 discarded；重启后检查成功/取消收尾后的实际上下文、历史来源失权时不删正文继续、无输入不续轮、未实现 W-05 时预算失败，复用真实 JSONL 故障测试。
 - [x] 3.3 核对 I-01、I-02 及场景，回归受影响的生成/流程单次输入限制和公共权限、恢复路径；明确 UI 和真实业务接入尚未完成，实现验收后再归档。
 
-实现与技术验收完成。Node.js 26.12.0 本地及 Node.js 24 Docker 均通过 127 项测试，非 root 镜像离线完成两轮对话及历史重开。P2 的证据见 [交互测试](../../../../test/interactive.test.ts)、[HTTP 测试](../../../../test/interactive-http.test.ts)、[最小客户端验证](../../../../test/interactive-client.test.ts)和 [SIGKILL 恢复测试](../../../../test/interactive-recovery.test.ts)。P0/P1 回归同时通过；没有将 fixture 视为真实业务或 UI/IAM 验收。
+实现与技术验收完成。Node.js 26.12.0 本地及 Node.js 24 Docker 均通过 127 项测试，非 root 镜像离线完成两轮对话及历史重开。P2 的证据见 [交互测试](../../../../typescript/test/interactive.test.ts)、[HTTP 测试](../../../../typescript/test/interactive-http.test.ts)、[最小客户端验证](../../../../typescript/test/interactive-client.test.ts)和 [SIGKILL 恢复测试](../../../../typescript/test/interactive-recovery.test.ts)。P0/P1 回归同时通过；没有将 fixture 视为真实业务或 UI/IAM 验收。

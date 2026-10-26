@@ -1,5 +1,7 @@
 # loop-channel Specification
 
+共同 Schema：`loop-channel@0.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+
 ## Purpose
 定义固定间隔 loop 的持久接纳、每轮独立执行、停止与恢复，以及现有 session/input 接口中的进度与权限边界。
 
@@ -7,7 +9,7 @@
 
 ### Requirement: 固定间隔执行有限流程
 
-服务 SHALL 提供 `kind: "loop"` 和 `defineLoopChannel`，使用普通 workflow 配置与正安全整数 intervalMs。每轮使用独立 submission、流程检查点及按需 conversation；单轮期限和额度有限，不创建长期 turn 或通用 task/run。advance 的 ctx SHALL 提供本轮持久 scheduledAt，其他流程接口遵守 workflow-channel。
+服务 SHALL 提供 `kind: "loop"` 的 channel 与原生 SDK 装配入口，沿用 workflow 配置，并以正安全整数 intervalMs 表示固定间隔。每轮使用独立 submission、流程检查点及按需 conversation；单轮期限和额度有限，不创建长期 turn 或通用 task/run。流程推进时 SHALL 能读取本轮持久 scheduledAt，其他流程行为遵守 workflow-channel；原生函数和上下文类型由语言层定义。
 
 #### Scenario: 后续轮开始
 - **WHEN** 同一 loop 的上一轮已收尾，新时间点获准接纳

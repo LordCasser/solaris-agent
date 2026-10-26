@@ -124,7 +124,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["status"], "completed", {"request": index, "result": result})
             if len(self.values(session._stored.records, "compaction:")) >= 2:
                 break
-        records = server.sessions[("chat", session.session_id)].records
+        records = server._sessions[("chat", session.session_id)].records
         spans = self.values(records, "compaction:")
         self.assertGreaterEqual(len(spans), 2)
         self.assertTrue(all(span.get("replacement") for span in spans))
@@ -190,7 +190,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         handle = await within(recovered.open_session(channel="chat", session_id=session.session_id, principal=OWNER))
         await within(handle.resume())
         await within(handle.submission("q4").wait())
-        records = recovered.sessions[("chat", session.session_id)].records
+        records = recovered._sessions[("chat", session.session_id)].records
         attempts = [item for item in self.values(records, "attempt:") if item["requestRef"] == summary["requestRef"]]
         self.assertEqual(summary_calls, 2)
         self.assertEqual(len(attempts), 2)
@@ -215,10 +215,10 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         session = await self.create(server)
         await self.seed(session, 4)
         stored = session._stored
-        commit = stored.journal.commit
+        commit = stored.journal.acommit
 
-        def save_candidate_then_interrupt(changes):
-            seq = commit(changes)
+        async def save_candidate_then_interrupt(changes):
+            seq = await commit(changes)
             if not checkpoint.is_set() and any(
                 entry["id"].startswith("request:") and "result" in entry["value"]
                 and entry["value"].get("purpose") == "summary" for entry in changes
@@ -228,7 +228,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 checkpoint.set()
             return seq
 
-        stored.journal.commit = save_candidate_then_interrupt
+        stored.journal.acommit = save_candidate_then_interrupt
         await within(session.submit(request_id="q4", content="question 4; retain this exact instruction"))
         await within(checkpoint.wait())
         await within(server.close())
@@ -241,7 +241,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         handle = await within(reopened.open_session(channel="chat", session_id=session.session_id, principal=OWNER))
         await within(handle.resume())
         await within(handle.submission("q4").wait())
-        after = reopened.sessions[("chat", session.session_id)].records
+        after = reopened._sessions[("chat", session.session_id)].records
         self.assertEqual(summary_calls, 1)
         self.assertEqual(after[f"request:{span['summary']}"]["result"], candidate)
         self.assertTrue(after[f"compaction:{span['source']}"].get("replacement"))
@@ -450,17 +450,17 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(channels=[channel], tools=[tool], protocol=Protocol(stream))
         session = await self.create(server, "workflow_evidence")
         stored = session._stored
-        commit = stored.journal.commit
+        commit = stored.journal.acommit
 
-        def interrupt_after_evidence(changes):
-            seq = commit(changes)
+        async def interrupt_after_evidence(changes):
+            seq = await commit(changes)
             if not evidence_saved.is_set() and any(entry["id"].startswith("call:") and entry["value"].get("evidence") for entry in changes):
                 stored.ready = False
                 stored.epoch += 1
                 evidence_saved.set()
             return seq
 
-        stored.journal.commit = interrupt_after_evidence
+        stored.journal.acommit = interrupt_after_evidence
         await within(session.submit(request_id="run", content={"prompt": "investigate"}))
         await within(evidence_saved.wait())
         await within(server.close())

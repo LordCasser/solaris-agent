@@ -12,16 +12,23 @@ use async_trait::async_trait;
 use futures_util::stream as futures_stream;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServer, Authorization, Authorizer, Channel, CredentialResolver, Error, Handler, Protocol,
-    Result, ServerOptions, WorkflowContext, define_generation_channel, define_interactive_channel,
-    define_workflow_channel,
-    protocol::{ModelStream, estimate_input_tokens},
+    AgentServer, Authorization, Authorizer, Channel, CredentialResolver, Error, Handler,
+    ModelStream, Protocol, Result, ServerOptions, WorkflowContext, define_generation_channel,
+    define_interactive_channel, define_workflow_channel,
 };
 use tokio::time::timeout;
 use uuid::Uuid;
 
 const OWNER: &str = r#"{"namespace":"workflow-audit","id":"owner","scope":"team"}"#;
 const HASH: &str = "a";
+
+fn serialized_message_tokens(messages: Value) -> usize {
+    (serde_json::to_vec(&json!({"messages":messages}))
+        .unwrap()
+        .len()
+        + 2)
+        / 3
+}
 const LIMIT: Duration = Duration::from_secs(4);
 const LONG_ANSWER: &str = "historical answer ";
 
@@ -303,7 +310,7 @@ async fn generation_uses_five_percent_default_headroom_for_32000_context_tokens(
         let middle = (low + high) / 2;
         let system = format!("{prefix}{}\n\nNo tools are available.", "x".repeat(middle));
         let payload = json!({"messages":[{"role":"system","content":system},{"role":"user","content":"task"}]});
-        if estimate_input_tokens(&payload) < 30_560 {
+        if serialized_message_tokens(payload["messages"].clone()) < 30_560 {
             low = middle + 1;
         } else {
             high = middle;
@@ -312,8 +319,8 @@ async fn generation_uses_five_percent_default_headroom_for_32000_context_tokens(
     let instructions = "x".repeat(low);
     let system = format!("{prefix}{instructions}\n\nNo tools are available.");
     let input = "task";
-    let estimate = estimate_input_tokens(
-        &json!({"messages":[{"role":"system","content":system},{"role":"user","content":input}]}),
+    let estimate = serialized_message_tokens(
+        json!([{"role":"system","content":system},{"role":"user","content":input}]),
     );
     assert!(
         (30_272..30_848).contains(&estimate),

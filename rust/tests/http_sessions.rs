@@ -13,10 +13,8 @@ use async_trait::async_trait;
 use axum::{http::HeaderMap, serve};
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServer, Authorization, Authorizer, CredentialResolver, Handler, Protocol, Result,
-    ServerOptions, define_generation_channel,
-    http::{Authenticator, create_http_router},
-    protocol::ModelStream,
+    AgentServer, Authenticator, Authorization, Authorizer, CredentialResolver, Handler,
+    ModelStream, Protocol, Result, ServerOptions, create_http_router, define_generation_channel,
 };
 use tokio::{net::TcpListener, sync::Notify};
 use uuid::Uuid;

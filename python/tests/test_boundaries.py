@@ -127,7 +127,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         await within(reopened.close())
         gate.set()
         await within(resuming)
-        stored = reopened.sessions[("generation", session.session_id)]
+        stored = reopened._sessions[("generation", session.session_id)]
         self.assertFalse(stored.ready)
         self.assertEqual(stored.blocked, "session-closed")
 
@@ -167,16 +167,16 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(authorize=authorize, protocol=Protocol(stream))
         session = await self.create(server)
         stored = session._stored
-        commit = stored.journal.commit
+        commit = stored.journal.acommit
 
-        def commit_then_revoke(changes):
+        async def commit_then_revoke(changes):
             nonlocal allow
-            seq = commit(changes)
+            seq = await commit(changes)
             if any(entry["id"].startswith("attempt:") for entry in changes):
                 allow = False
             return seq
 
-        stored.journal.commit = commit_then_revoke
+        stored.journal.acommit = commit_then_revoke
         result = await within((await within(session.submit(request_id="race", content={"prompt": "x"}))).wait())
         self.assertEqual(result, {"status": "failed", "code": "authorization-revoked"})
         self.assertEqual(calls, 0)

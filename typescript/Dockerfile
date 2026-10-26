@@ -9,6 +9,7 @@ COPY src ./src
 COPY test ./test
 RUN npm test
 RUN npm prune --omit=dev
+RUN node --input-type=module -e "import 'solaris-agent'"
 
 FROM node:24-bookworm-slim AS runtime
 

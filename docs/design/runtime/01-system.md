@@ -41,17 +41,7 @@ HTTP 负责认证、请求校验和连接管理。channel 负责业务选择。c
 
 core 维护 session、对话及具体调用的检查点，登记工具和协议实现。channel 定义业务配置与流程函数；运行时按各自记录推进，不提供任务定义注册表。模型请求和工具 I/O 在事务之外执行；事务只提交状态变化。一个 session 的写入串行化，不要求它的所有网络请求串行执行。
 
-建议保持一个 TypeScript 工程，不提前拆 npm 包：
-
-```text
-src/
-  server/       HTTP、认证、SSE、启动与关闭
-  channels/     业务及可选内部 channel；内容读取、校验与装配
-  feedback/     可选的反馈接收、材料准备、动议与管理入口
-  core/         运行时接线、上下文、权限、MCP、模块装配、存储接线
-```
-
-目录表示职责，不要求每一项单独成为类或接口。模型调用通过 endpoint 配置选择协议实现；注册与配置边界见[第 7 章](07-models.md)。MCP 客户端放在实际使用它的模块中，不设统一的 `adapters` 层。
+以上划分是职责边界，不是一份必须照搬的目录树。TypeScript、Rust、Python 分别依据模块系统、类型约束、所有权和异步运行时组织代码；具体模块映射见 [TypeScript](../../../typescript/docs/architecture.md)、[Rust](../../../rust/docs/architecture.md)、[Python](../../../python/docs/architecture.md)。不为对齐文件数量而拆包或增加转接层。模型调用通过 endpoint 配置选择协议实现；注册与配置边界见[第 7 章](07-models.md)。MCP 客户端放在实际使用它的模块中，不设统一的 `adapters` 层。
 
 ## 1.4 Core 的职责
 
@@ -73,7 +63,7 @@ MCP server 的连接配置由部署提供。session 保存连接配置、所选�
 
 skill 是加载到上下文中的知识或操作说明，不因为包含命令就获得执行权。首版从部署批准的 skill 包生成 session 快照，通过普通只读 load_skill 工具显式加载，或由角色配置明确预装；范围、引用与恢复统一见第 15.2 节。经管理员批准的提示词和领域经验可以按第 9 章发布为不可变内容；新 session 选择版本并保存实际内容，后续读取不解析 latest。
 
-工具、endpoint 协议、hook 和流程函数由普通 TypeScript 模块导出，在服务启动时显式装配；channel 从已登记定义中选择能力。指令和 skill 沿既有配置与内容快照装配。不建立统一 Plugin 对象、安装协议或插件生命周期。缺少所需实现时拒绝创建相关 session；旧 session 按第 4.5 节保持恢复受阻，不静默降级。
+工具、endpoint 协议、hook 和流程函数由本语言普通模块导出，在服务启动时显式装配；channel 从已登记定义中选择能力。指令和 skill 沿既有配置与内容快照装配。不建立统一 Plugin 对象、安装协议或插件生命周期。缺少所需实现时拒绝创建相关 session；旧 session 按第 4.5 节保持恢复受阻，不静默降级。
 
 不采用 Cordis 或 DeepSeek Harness 式插件容器，也不自建同类机制；这不是待排期功能。依赖通过普通模块导入和函数参数传入，不增加服务注入图、插件发现、安装卸载或热更新协议。第三方产品 SDK 按 channel 需求安装，不打包全部产品客户端。
 
@@ -157,12 +147,12 @@ allow 仅保留在当前 invocation 的内存中供这次固定动作使用；�
 
 ## 1.8 工具开发接口
 
-`defineTool` 是返回普通注册定义的泛型函数，不创建 actor 或第二套执行器。原生工具通过它登记；MCP 工具由部署配置和已核对的 schema 转成同一内部定义，不让每个 channel 再写一套调用包装。
+工具装配通过本语言的定义接口完成，不创建第二套执行器。原生工具经此登记；MCP 工具由部署配置和已核对的 schema 转成同一内部定义，不让每个 channel 再写一套调用包装。
 
 | 字段 | 最小合同 |
 |---|---|
 | name、description | 稳定工具名称与模型说明；重名按第 3.1 节拒绝 |
-| parameters、parseArguments | 模型可见 JSON Schema 与 `unknown → Args` 运行时校验；优先由同一份定义产生，特殊业务检查放在同一校验函数 |
+| parameters、parseArguments | 模型可见 JSON Schema 与 外部 JSON 到已校验参数的转换；优先由同一份定义产生，特殊业务检查放在同一校验函数 |
 | parallel | 布尔值，缺省 false；仅可信注册/部署配置能开启，含义见第 5.4 节 |
 | replay | `safe` 或 `never`，缺省 never；只声明工具动作可能已执行但结果未保存时，是否允许再次调用 execute，不控制准备函数或模型请求 |
 | execute | 接收已校验 Args 与受控调用上下文，异步返回可序列化结果及 isError；调度器负责保存 |
@@ -170,9 +160,9 @@ allow 仅保留在当前 invocation 的内存中供这次固定动作使用；�
 | maxModelOutputBytes | 可选工具上限，只能收紧服务的模型工具输出上限 |
 | sources | 工具可能返回的材料来源范围；传入当前授权检查，具体资源限制仍检查完整参数 |
 
-schema、校验函数、执行、格式化及上述策略随工具实现纳入 session 依赖检查。TS 泛型推导作者侧 Args/Result，运行入口仍接收 unknown 并校验；不自行实现完整 schema 类型系统，不要求每种工具安装不同校验库。requestId、submissionId、turnId、conversationId、requestRef、callRef 保存为字符串，运行时检查格式及归属，不为这些标识建立独立类。
+schema、校验函数、执行、格式化及上述策略随工具实现纳入 session 依赖检查。各语言用原生类型机制表达作者侧参数和结果，外部 JSON 仍在实际调用边界校验；类型表示及校验库选择由语言层决定，不自行实现完整 schema 类型系统。requestId、submissionId、turnId、conversationId、requestRef、callRef 保存为字符串，运行时检查格式及归属，内部是否使用包装类型由语言实现决定，不改变公开标识及其归属。
 
-P1 的 parameters 根节点必须是 object。运行时先用 Ajv 校验原参数，再执行同步 parseArguments，再校验转换结果；parallel 只能缺省或 false。`defineMcpTool` 接受固定 URL、远端工具名、schema 和可选凭证引用，通过官方 MCP 客户端建立受控连接。每次实际调用前核对远端 input schema，忽略对象键顺序，其他差异拒绝执行；连接失效或工具列表变化不隐式重发。当前配置形状和权限回调见[开发文档](../../development.md#工具与-mcp)，不预建产品客户端、OAuth 或后台任务。
+P1 的 parameters 根节点必须是 object。运行时先按 schema 校验原参数，再执行同步业务转换并核对转换结果；parallel 只能缺省或 false。MCP 工具装配接收固定 URL、远端工具名、schema 和可选凭证引用，通过官方 MCP 客户端建立受控连接。每次实际调用前核对远端 input schema，忽略对象键顺序，其他差异拒绝执行；连接失效或工具列表变化不隐式重发。当前配置形状和权限回调见[各语言开发指南](../../development.md)，不预建产品客户端、OAuth 或后台任务。
 
 首版不把 native/MCP 的进度事件、作业 ID 或 accepted/running 返回值自动转换成 core 后台任务，也不订阅其完成通知来驱动模型。工具结果按声明的业务含义解释：提交请求的回执不证明远端工作完成；要求取得最终调查结果的工具，不能用回执冒充该结果。需要持续监督的外部工作须在原工具执行合同内处理，不能提前返回后留下无主本地调用。命令跨模型请求执行另列在 [ROADMAP](../validation/deferred-features.md#命令前台等待后转后台)，不属于本接口。
 

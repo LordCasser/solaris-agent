@@ -1,5 +1,7 @@
 # tool-conversations Specification
 
+共同 Schema：`tool-conversations@0.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+
 设计依据：[对话执行与委派](../../../docs/design/runtime/05-conversations.md)、[服务接口](../../../docs/design/service/02-api.md)。
 
 ## Purpose
@@ -45,15 +47,15 @@
 
 ### Requirement: 完整上下文预算
 
-调查 SHALL 在每次模型调用前对固定内容、历史、工具定义和输出预留检查完整预算。本阶段超预算或 endpoint 报告上下文超限时结束调查，不删除约束、截断历史或自动调用摘要；恢复不重置原额度和期限。
+服务 SHALL 在每次模型调用前对固定内容、历史、工具定义和输出预留检查完整预算。conversation 主请求超预算时仅可采用下文规定的 W-05 阻塞压缩；无合法压缩机会、压缩失败或仍超预算时 SHALL 按 context-budget 收尾，不删除约束或截断历史。generation 和 workflow 的无 conversation 直接请求不进入该压缩路径。恢复不得重置原额度和期限。
 
 #### Scenario: 工具结果加入后预算不足
-- **WHEN** 工具回执已保存且配对，准备下一模型请求时完整输入超预算
-- **THEN** 服务保留历史和证据，按预算失败收尾，不继续生成、截断原输入或预建压缩工作
+- **WHEN** 工具回执已保存且配对，下一模型请求超预算，且没有合法压缩机会或压缩后仍无法满足预算
+- **THEN** 服务保留历史和证据，按预算失败收尾，不继续生成或截断原输入
 
 #### Scenario: 本地估算允许但服务端报告超限
 - **WHEN** endpoint 返回明确的 context-overflow
-- **THEN** 服务以预算错误结束，不按可重试网络错误反复发送相同内容
+- **THEN** 服务进入下文规定的阻塞压缩判定；无法压缩时以预算错误结束，不按可重试网络错误反复发送相同内容
 
 ### Requirement: 停止传播与收尾
 
@@ -80,7 +82,7 @@ Conversation 主请求 SHALL 按完整输入估值、输出预留和安全余量
 - **THEN** 服务进入同一阻塞压缩路径，不按网络错误重复发送相同 payload
 
 #### Scenario: 同一请求恢复后再次达到预算
-- **WHEN** 请求已持久化 `compactionAttempted`，恢复或后续 attempt 再次触发上下文超限
+- **WHEN** 请求已持久记录本次压缩机会已使用，恢复或后续 attempt 再次触发上下文超限
 - **THEN** 服务不得创建第二次压缩，并按预算错误收尾
 
 ### Requirement: 摘要只处理闭合的历史前缀

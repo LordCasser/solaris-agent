@@ -66,7 +66,7 @@ struct MockProtocol {
 
 #[async_trait]
 impl Protocol for MockProtocol {
-    async fn stream(&self, _request: Value) -> Result<solaris_agent::protocol::ModelStream> {
+    async fn stream(&self, _request: Value) -> Result<solaris_agent::ModelStream> {
         let result = self.result;
         Ok(Box::pin(futures_util::stream::iter(vec![Ok(json!({
             "type":"result","text":result,"stop":"stop"
@@ -75,12 +75,12 @@ impl Protocol for MockProtocol {
 }
 
 struct ScriptProtocol {
-    respond: Arc<dyn Fn(Value) -> solaris_agent::protocol::ModelStream + Send + Sync>,
+    respond: Arc<dyn Fn(Value) -> solaris_agent::ModelStream + Send + Sync>,
 }
 
 #[async_trait]
 impl Protocol for ScriptProtocol {
-    async fn stream(&self, request: Value) -> Result<solaris_agent::protocol::ModelStream> {
+    async fn stream(&self, request: Value) -> Result<solaris_agent::ModelStream> {
         Ok((self.respond)(request))
     }
 }
@@ -527,7 +527,7 @@ struct StalledProtocol {
 
 #[async_trait]
 impl Protocol for StalledProtocol {
-    async fn stream(&self, _request: Value) -> Result<solaris_agent::protocol::ModelStream> {
+    async fn stream(&self, _request: Value) -> Result<solaris_agent::ModelStream> {
         let started = self.started.clone();
         let calls = self.calls.clone();
         Ok(Box::pin(stream! {
@@ -683,7 +683,7 @@ struct RecoveryProtocol {
 
 #[async_trait]
 impl Protocol for RecoveryProtocol {
-    async fn stream(&self, _request: Value) -> Result<solaris_agent::protocol::ModelStream> {
+    async fn stream(&self, _request: Value) -> Result<solaris_agent::ModelStream> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Box::pin(futures_util::stream::iter(vec![Ok(json!({
             "type":"result","text":"answer","stop":"stop"
@@ -721,7 +721,7 @@ async fn cancelling_a_completed_old_turn_does_not_drop_the_current_stream() {
                 if call == 0 {
                     Box::pin(futures_util::stream::iter(vec![Ok(json!({
                         "type":"result","text":"first answer","stop":"stop"
-                    }))])) as solaris_agent::protocol::ModelStream
+                    }))])) as solaris_agent::ModelStream
                 } else {
                     let second_started = second_started.clone();
                     let second_dropped = second_dropped.clone();
@@ -731,7 +731,7 @@ async fn cancelling_a_completed_old_turn_does_not_drop_the_current_stream() {
                         second_started.notify_one();
                         std::future::pending::<()>().await;
                         yield Ok(json!({"type":"result","text":"unreachable","stop":"stop"}));
-                    }) as solaris_agent::protocol::ModelStream
+                    }) as solaris_agent::ModelStream
                 }
             }
         }),

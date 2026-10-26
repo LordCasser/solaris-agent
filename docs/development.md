@@ -1,309 +1,75 @@
-# 本地开发与验证
+# 开发与验收入口
 
-仓库按语言提供原生 SDK：[TypeScript](../typescript/README.md)、[Python](../python/README.md)、[Rust](../rust/README.md)。跨语言实施与验收见[实现矩阵](implementation-matrix.md)。下文的 API 拼写、部署入口和历史测试编号以 TypeScript 为例；其他语言的运行入口在各自 README。
+三种 SDK 独立构建和部署，共同实现根 [OpenSpec](../openspec/README.md)。选择一种语言后，按其原生实现规格和开发指南装配服务；不要求安装另外两种语言的运行时。
 
-当前实现包括 generation、workflow、interactive 和 loop。workflow 由程序推进阶段，必要时创建单轮调查 conversation，在固定工具范围内调用 native/MCP，再校验结论并生成报告。四类 channel 共用 SDK、HTTP、JSONL、取消和权限检查；interactive 另提供正文 SSE 与消息历史。
-
-P0 [build-durable-generation](../openspec/changes/archive/2026-10-23-build-durable-generation/tasks.md) 和 P1 [add-tool-workflows](../openspec/changes/archive/2026-10-23-add-tool-workflows/tasks.md) 均已验收归档；P2 同样已验收归档，明细见 [add-interactive-channel](../openspec/changes/archive/2026-10-23-add-interactive-channel/tasks.md)。[loop](../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) 已实现固定间隔调度与每轮独立执行；[W-05](../openspec/changes/archive/2026-10-26-add-blocking-compaction/proposal.md) 已实现通过无工具辅助采样进行阻塞压缩。动态计划、模型委派、手动及提前压缩、其他 sideband 用途和 feedback 尚未实施。完整目标仍见[架构文档](design/README.md)，不能把那里列出的能力当成当前实现。
-
-## 运行
-
-需要 Node.js 24 或更新版本。持久化、HTTP 和调度使用 Node 标准库；MCP 使用官方 `@modelcontextprotocol/client`，JSON Schema 校验使用 Ajv。TypeScript 和 Node 类型是开发依赖，版本由 package-lock.json 固定。默认包没有各业务系统的产品客户端。
-
-```sh
-cd typescript
-npm ci
-npm test
-npm run build
-npm start
-```
-
-`npm start` 前通过部署环境设置以下变量。密钥不写进源码、URL、session 或命令示例。
-
-| 变量 | 用途 |
-|---|---|
-| SOLARIS_API_TOKEN | 调用本服务的 Bearer 凭证，至少 24 字符 |
-| SOLARIS_ENDPOINT | Chat Completions API 根地址，例如包含 `/v1` 的根；协议追加 `/chat/completions` |
-| SOLARIS_MODEL | endpoint 的模型 ID |
-| SOLARIS_CONTEXT_TOKENS | 模型上下文上限，正整数 |
-| SOLARIS_MAX_OUTPUT_TOKENS | 输出预留及模型输出上限，正整数 |
-| SOLARIS_LLM_KEY | 调用模型的 BYOK 密钥；派发时才解析 |
-| SOLARIS_DATA_DIR | 可写数据卷目录，默认 `data`；镜像中为 `/data` |
-| HOST / PORT | 默认 `0.0.0.0:3000` |
-
-[main.ts](../typescript/src/main.ts) 是最小部署入口：装配 `text` channel，将受控 API 凭证映射到固定演示主体，启动时调用 `core.recover()`，收到退出信号后关闭本地调用。该凭证只代表一个主体；多用户部署应替换认证与授权函数，不能给所有终端用户共用演示身份。真实 IAM 映射仍待业务确认。
-
-Docker 镜像内使用非 root 用户，构建时运行全部测试：
-
-```sh
-docker build -f typescript/Dockerfile -t solaris-agent:p2 typescript
-docker run --rm --env-file .env -p 127.0.0.1:3000:3000 \
-  --mount type=volume,src=solaris-data,dst=/data solaris-agent:p2
-```
-
-一个可写数据卷只交给一个服务进程；不要为同一卷启动多副本。进程内会拒绝第二个 owner，跨进程独占由部署保证。默认测试文件和临时目录自行清理，不连接真实模型服务；手动联调单独执行。
-
-## 装配与调用
-
-[index.ts](../typescript/src/index.ts) 导出普通函数与类型；当前没有独立网络客户端包。channel 定义输入输出函数、固定材料和模型选择，不定义执行循环：
-
-```ts
-const channel = defineGenerationChannel({
-  name: 'text',
-  version: '1',
-  generate: {
-    model: { endpoint: 'primary', modelId: 'configured-model' },
-    instructions: '根据提供的材料回答问题。',
-    sampling: { maxOutputTokens: 256 },
-  },
-  readOutput(text) {
-    if (!text.trim()) throw new Error('Empty answer');
-    return { text };
-  },
-});
-```
-
-generation 默认输入为非空字符串。自定义 JSON 输入须同时配置 `parseInput` 和 `renderInput`；`readOutput` 返回 JSON。三个函数均为同步、无外部副作用的部署代码。接纳前完成输入解析，恢复使用已保存的解析结果；已保存模型回答但未完成校验时，可重新执行输出校验。generation 仍拒绝 tools、skills 和交互输入 mode。
-
-`createAgentServer` 接受 channel、endpoint、工具定义、数据目录、实现摘要、`authorize` 和 `resolveCredential`。`authorize` 分别处理 create/read/execute/cancel/tool，并检查传入的主体、channel、材料来源及模型范围；执行与正文读取都必须检查材料权限。返回 `unknown` 或抛错代表权限暂不可确认。取消检查不依赖材料正文读取权。BYOK 解析函数只返回当前密钥，不将密钥保存到快照。
-
-宿主完成认证后使用所得 principal 调用 SDK，不从业务正文取得身份：
-
-```ts
-const session = await core.createSession({ channel: 'text', sessionId, principal });
-const receipt = await session.submit({ requestId: 'question-1', content: '说明这段材料' });
-const result = await receipt.wait();
-
-// 断连后仍使用原 ID；这些操作不会重新执行模型请求。
-const reopened = await core.openSession({ channel: 'text', sessionId, principal });
-const current = await reopened.findInput('question-1');
-for await (const event of reopened.watch({ requestId: 'question-1', signal })) {
-  // snapshot / progress / result，只交付状态和校验后的结果。
-}
-```
-
-`sessionId` 是调用方生成的标准小写 UUID，`requestId` 在 session 内唯一。相同 requestId 返回原输入，不采用重试正文；generation/workflow 的新业务输入使用新 session，interactive 在同一 session 用新 requestId 继续对话；loop 只接受一个外部启动输入，后续由服务生成独立输入。`wait({signal})` 和 `watch({signal})` 的 signal 只停止观察。业务取消可调用 `session.abort()`；interactive 可用 `session.abort({turnId})` 只取消指定 turn。宿主的 `session.close()` / `core.close()` 只关闭本地调用，保留恢复检查点，丢弃旧观察尚未交付的缓冲。
-
-session.close 后仍可显式 resume，新恢复不采用关闭前尚未结束的检查。未提交输入不能沿旧调用继续接纳；已经保存的输入保留接纳回执和原期限，旧调用不能重新挂上计时器。core.close 后原服务及其句柄失效，包括读取、原 ID 重试和观察；并发 close 等待同一清理结果，单个 session 清理出错不跳过其他 session。全部清理结束后再释放卷占用，由新的服务实例打开，旧 Journal 不能重新开启写入。
-
-HTTP 路径和状态码见[接口表](design/service/02-api.md#22-http-资源和状态)。四类 channel 共用 session、inputs 和 cancellations 路由；interactive 另外提供 `GET .../messages`。创建正文为 `{}`，输入正文为 `{requestId, content}`，interactive 可附 `mode: "followUp"`，取消正文可带 `turnId`；首次创建 201，首次接纳 202，原 ID 重试 200。没有独立 workflow 或 HTTP resume 接口。
-
-## 交互式对话
-
-interactive 为一个 session 创建唯一主 conversation。输入是非空字符串；每次提交接受一个输入，缺省模式为 `followUp`，也可显式传入该模式。忙时按接纳顺序进入有界队列，当前 turn 成功收尾后逐项启动；P2 不支持 steer 或 interrupt。配置没有 `readOutput`：turn 的模型回答作为文本保存并通过输入结果与消息历史读取。
-
-```ts
-const channel = defineInteractiveChannel({
-  name: 'chat', version: '1',
-  tools: ['case_lookup'],
-  conversation: {
-    model: { endpoint: 'primary', modelId: 'configured-model' },
-    instructions: '只根据获准材料回答。',
-    sampling: { maxOutputTokens: 512 },
-    tools: ['case_lookup'],
-    modelTools: ['case_lookup'],
-  },
-  limits: { maxQueuedInputs: 16 },
-});
-
-const chat = await core.createSession({ channel: 'chat', sessionId, principal });
-const first = await chat.submit({ requestId: 'q1', content: '调查这个账号' });
-const second = await chat.submit({ requestId: 'q2', content: '再检查关联账号', mode: 'followUp' });
-const result = await second.wait();
-```
-
-`tools` 是 channel 的工具上限，`conversation.tools` 选择主对话可调用的工具，`modelTools` 可进一步限制模型可见项。公开消息只说明工具响应已保存，不包含工具参数或证据正文；已保存证据仍按 session 的来源权限整体检查。interactive 的每个输入视图包括 `delivery`、服务计算的 `deadlineAt` 和绑定后的 `turnId`；queued 尚未绑定 turn。每个输入和 turn 均沿用原期限，入队、刷新或重连不会延长它。
-
-刷新后用原 `sessionId` 打开 session，并用 `requestId` 查输入或恢复观察。服务启动时由可信宿主调用 `core.recover()`；实现或权限暂不可用时，修复后由宿主显式调用 `session.resume()`。HTTP 查询和重新登录只读取状态，不恢复执行。`session.abort({turnId})` 作用于指定 interactive turn；旧 turn 已终结时重试返回原状态，不会停止后续 turn。
-
-`session.watch({requestId, signal})` 对 interactive 返回包含 `type`、`input` 的事件。snapshot 明确带 `partial`：当前临时正文或 `null`；`delta` 是临时片段，`message` 是已提交正文，`result` 是输入处理终态。输入视图和正文分别合并：输入按 `requestId`、对话按 `turnId`，持久消息按 `messageId` 与 `position`。消息写入后会清空对应 partial；断连或进程重启后只以新 snapshot 的 partial 为准，不把旧临时正文恢复成消息。HTTP SSE 的 `data` 对四类 channel 都发送与 SDK 相同的事件对象；共同字段为 `type`、`input`，interactive 按事件附带 `partial`、`delta` 或 `message`。
-
-历史通过 `session.messages({untilCommit, limit, cursor})` 或 `GET .../messages?untilCommit=...&limit=...&cursor=...` 分页读取。第一页省略 `untilCommit` 时采用当前完整提交边界；返回的 cursor 固定该边界和位置，后续页继续使用同一 `untilCommit`。重连或切换正文观察时，先接收新 snapshot，以其 `input.commitSeq` 作为 `untilCommit` 补齐历史；按 message ID 合并并按原 position 排序。`commitSeq` 表示状态读取边界，不代表此前消息已经全部收到。
-
-失败或取消决定与当时 queued 输入的 discarded 同批保存；这些输入没有回答，也不自动恢复。单项排队到期只丢弃该项。停止收尾后可按当前权限接纳新输入，原已纳入消息和配对停止回执仍进入下一 turn；服务从已保存 turn 状态补充停止说明，不采用旧候选或 partial，不把旧目标自动续作待办。取消回执归属停止提交时的目标，即使返回前已有新输入也不改用新输入的状态。
-
-## 固定 workflow
-
-下面只演示 SDK 接线，不定义告警业务字段。将 `case_lookup` 工具与该 channel 一起传给 `createAgentServer`，即可使用上一节的 session 接口。
-
-```ts
-type Checkpoint = { phase: 'investigate' } | { phase: 'report'; conclusion: string };
-const model = {
-  model: { endpoint: 'primary', modelId: 'configured-model' },
-  instructions: '只根据已取得的证据回答，说明缺失信息。',
-  sampling: { maxOutputTokens: 512 },
-};
-const channel = defineWorkflowChannel<string, string, Checkpoint>({
-  name: 'investigation', version: '1', tools: ['case_lookup'],
-  readOutput(text) {
-    if (!text.trim()) throw new Error('Empty report');
-    return text;
-  },
-  execute: {
-    roles: { investigator: { ...model, tools: ['case_lookup'] }, reporter: model },
-    initial: () => ({ phase: 'investigate' }),
-    progress: checkpoint => ({ phase: checkpoint.phase }),
-    async advance(checkpoint, ctx) {
-      if (checkpoint.phase === 'investigate') {
-        const answer = await ctx.investigate('evidence', 'investigator', ctx.input);
-        if (answer.status === 'working') return;
-        if (!answer.text.trim()) throw new Error('Missing conclusion');
-        await ctx.save({ phase: 'report', conclusion: answer.text });
-      } else {
-        const answer = await ctx.request('report', 'reporter', checkpoint.conclusion);
-        if (answer.status === 'working') return;
-        await ctx.finish(answer.text);
-      }
-    },
-  },
-});
-```
-
-只有 investigate 创建 conversation，并与唯一 included 输入、turn 同批保存。request 是无工具请求，不创建主 conversation，也不接受带 tools/modelTools 的角色。workflow 可配置 `parseInput` 返回业务 JSON，材料由 advance 显式传给 request/investigate，不使用 generation 的 renderInput。
-
-两种调用都返回 `{status: 'working', ref}` 或 `{status: 'completed', ref, text}`。working 表示本次 advance 应退出；运行时处理调用后重新进入原检查点。ref 供内部追溯，不是新增公开资源或读取凭证。key 最长 64 字符，允许字母、数字、下划线、连字符和点；同一 key 不能跨请求/调查、阶段、角色、材料或有效期限复用。冲突报 workflow-key-conflict，不悄悄创建新工作。调查可传入较早的绝对 deadlineAt，不能延长原 submission 期限；应从已保存检查点取得这个值，不在每次进入时重新计算。
-
-每个检查点至多处理一个调用。save/finish 要求程序先取得已收尾的结果；ctx 在 advance 退出、取消、阻塞或关闭后失效。阶段验证在 advance 中完成，外部 I/O 只走受控 request/investigate。initial、progress、readOutput 均为同步纯函数；progress 与检查点同批保存，观察直接读取 `progress.details`。finish 保存候选后，由运行时执行 readOutput 并提交终态；等待最终结果用 receipt.wait，不把 finish 返回当作已公开成功。最终状态与最后保存的阶段投影分别表达，不自动改写业务进度字段。
-
-默认每个 workflow 最多推进 32 次检查点；每个调查最多 12 个模型请求、24 个工具调用名额。模型请求各自仍受 maxAttempts 限制；安全工具再次执行也消耗工具名额，每个 call 最多 2 次尝试。工具期限在批次保存时固定为不超过调查期限的 30 秒，排队也消耗这个时间。服务默认最多 4 个工具在途、64 个等待；单个调查的工具批次始终串行。所有限制随 session 保存，恢复不重置。更短的调查期限到期会停止整个 workflow。
-
-## 固定间隔 loop
-
-`defineLoopChannel` 接受 workflow 的同一套字段，增加 `intervalMs`；`ctx.scheduledAt` 是本轮固定时间点。下面用周期复核示意每小时独立执行一轮；数据源、应用工具和归档合同由接入该 core 的应用提供：
-
-```ts
-const periodicReview = defineLoopChannel<string, string, null>({
-  name: 'periodic-review', version: '1', intervalMs: 60 * 60 * 1000,
-  limits: { timeoutMs: 120_000 },
-  readOutput: text => text,
-  execute: {
-    roles: { analyst: model },
-    initial: () => null,
-    async advance(_, ctx) {
-      const answer = await ctx.request('review', 'analyst',
-        `${ctx.input}\n本轮时间点：${new Date(ctx.scheduledAt).toISOString()}`);
-      if (answer.status === 'completed') await ctx.finish(answer.text);
-    },
-  },
-});
-```
-
-创建 session 不启动定时工作，首次外部提交立即执行第一轮；之后按首次接纳时间加整数倍 intervalMs 触发。轮内限制沿用 workflow 的请求、调查和阶段限额；每轮都有新的 deadlineAt，不延用前轮历史、证据或额度。相同流程 key 在不同轮各自生效。需要历史时通过获准工具显式读取。
-
-定时器只负责唤醒。长轮次错过的点跳过，结束后等待下一个未来点；正常运行唤醒迟到取最近已到点，空闲重启则跳过全部离线时间点。不会堆积补跑或并行开启下一轮。普通单轮失败继续未来触发；授权不明、撤权、初始化失败或缺少原实现阻塞调度，只有宿主显式 resume 重新检查。已结束轮不复活。
-
-`session.view().loop` 返回 idle/waiting/working/blocked/stopping/stopped、intervalMs，以及 waiting 时的 nextAt；各轮 input 返回 source、scheduledAt、deadlineAt、持久进度和结果。`listInputs` 按接纳顺序分页，`wait/watch` 只观察指定 requestId。历史读取及 SSE 重新认证按所观察轮检查材料权限；无权的轮不进入列表或 latestInput。定时输入 ID 使用保留的 `loop-` 前缀，外部只能重试已经存在的 ID，不能以新 ID 再次启动。
-
-`abort()` 持久停止未来触发，并收尾当前轮，返回 `{sessionId, status: 'stopped', cancelRequested: true}`；空闲时取消同样生效。成功先提交则保留原结果，仍停止后续调度。close 只关闭本地活动；恢复已接纳轮沿原请求、证据和期限继续。取消后的 session 不能重新启用，变更间隔、输入或版本使用新 session。
-
-JSONL 顶层 `loop` 保存首次输入引用、anchorAt、nextAt、活动引用和停止/阻塞事实；各轮普通流程记录使用 `l:<submissionId>:` 前缀，仍共用一个提交序号。接纳同批保存输入、流程初始化和调度；终态与清除活动引用、推进 nextAt 同批提交。未新增轮次类、持久队列或单独调度文件。记录持续增长，尚未做长期日志分段或性能容量承诺；也未提供 cron、补跑、热更新、暂停或仅取消一轮的接口。
-
-## 工具与 MCP
-
-native 工具使用 `defineTool({name, description, parameters, parseArguments, execute, ...})`。parameters 是 object 根节点的 JSON Schema；默认按 draft 2020-12 校验，也接受显式 draft-07。先校验模型参数，再运行同步 parseArguments，再校验其 JSON 结果；不通过则返回工具错误，不执行动作。execute 返回 `{data, isError?}`，data 必须可序列化。可选 toModel 是同步纯格式化函数。`parallel: true` 拒绝装配。
-
-MCP 工具使用同一个执行门，部署侧显式绑定远端工具：
-
-```ts
-const lookup = defineMcpTool({
-  name: 'case_lookup', description: '读取指定事件的证据。',
-  parameters: {
-    type: 'object', properties: { caseId: { type: 'string' } },
-    required: ['caseId'], additionalProperties: false,
-  },
-  sources: ['cases'], replay: 'safe',
-  mcp: { url: configuredMcpUrl, tool: 'lookup_case', credentialRef: 'case-reader' },
-  resolveCredential: (principal, reference, signal) =>
-    credentials.resolve(principal, reference, signal),
-});
-```
-
-这里的 safe 以该工具确为可重复的只读查询为前提。缺省 replay 为 never；safe 仅允许中断后结果未知的原调用再次执行，不开启普通错误自动重试。native 上下文提供 principal、channel、sessionId、conversationId、turnId、callRef、deadlineAt、signal。若依据是远端幂等写入，由工具作者从稳定 callRef 派生幂等键，不能在每次调用中重新生成。MCP 不自动注入幂等参数；无法证明重复安全的远端工具保持 never。
-
-P1 使用 Streamable HTTP，每次实际调用前建立连接并核对远端工具名和 input schema，schema 对象键顺序不影响比较。连接关闭或 tools/list_changed 使本次绑定失效；重建连接也必须重新核对。实际 tools/call 单发，不隐式重连重发、不协商 OAuth、不跟随重定向，不接管远端后台任务。只接收文本块和 structuredContent，非文本内容报工具错误。凭证按当前主体临时解析，快照只保存 credentialRef。
-
-channel.tools 是上限，角色 tools 是子集，modelTools 可再收紧模型可见范围。调查创建时用 `action: 'tool', tool: {name}` 检查初始可用性；未给 arguments 表示能力检查，不表示允许任何资源。实际执行使用已校验完整参数再次授权，权限未知时阻塞。工具的 sources 声明须覆盖其可能返回的来源，资源级限制由 authorize 检查 arguments。
-
-证据保存后，继续执行、采用结果和读取 session 均使用 `action: 'read', tool: {name, arguments}` 复查原调用对应的资源；读取历史不要求继续持有该工具的执行权。generation、workflow 和 interactive 把其已保存材料纳入 session 检查，即使证据尚未被业务采用；loop 则按每轮独立检查，调度元数据读取不授予历次结果的读取权。权限恢复不复活已经失败的输入。view/findInput/列表返回鉴权前捕获的快照，防止异步鉴权期间新增证据后，带出未检查的新结果；随后读取可取得更新的 commitSeq。
-
-先保存参数，再保存“可能已执行”标记，然后调用工具；证据与模型回执分开提交。恢复若已有证据，只重新格式化；已有回执则直接继续；存在标记而没有证据时，按原 replay、权限、次数和期限处理。格式化失败保存工具错误，不重新查询。取消给尚未配对的调用补停止回执，有限收尾后结束；迟到结果不写证据、不推进阶段。JSONL 恢复检查回执与上下文中的原工具调用配对。
-
-模型工具正文默认上限 8192 UTF-8 字节，工具可以通过 maxModelOutputBytes 收紧。超过正文上限的原始证据保存到 session 的 `artifacts/`，JSONL 记录随机引用、字节数与 SHA-256。证据默认上限 8 MiB，超出则工具失败；孤立附件不证明提交成功。附件按 session 一起保留，当前没有单独清理服务。格式化即使只返回短摘要，也保留完整证据引用。
-
-需要分页时，在 channel 和角色中显式加入保留名称 read_artifact，无须另注册函数。P1 仅允许读取**当前 conversation 自己已终结工具的附件**；同 session、知道引用或正文提到引用都不能扩权。参数为 artifactRef、offset、maxBytes，按 UTF-8 字节分页并校验原附件摘要；输出预留引用和 nextOffset 的空间，拒绝非法字符边界，失败不回源补查。固定材料附件和跨 conversation 交付尚未实施。不存在公开附件读取接口。
-
-## 恢复与记录
-
-session 保存在 `data/<channel>/sessions/<sessionId>/main.jsonl`。每行是一个有序批次，记录初始化、输入、冻结请求和各 attempt 的更新；workflow 的检查点、interactive 的主 conversation，以及 loop 调度和各轮记录也在同一文件。只有大证据另存不可变附件。完整写入后才发布内存视图、派发调用和确认接纳。这里只保证约定的进程恢复，不承诺主机断电零丢失。
-
-消息正文只写入不可变的 `message:<historyId>:<index>` 记录。conversation 保存消息数量，冻结 payload 用 `history.id/count` 指向准备时的前缀，并保存该次停止说明的插入位置。发送与恢复解析原前缀，不将后续输入纳入旧请求；更新结果、调用计数和取消状态不再复制历史正文。消息与关联检查点仍按原边界同批提交。新结构不提供旧消息内嵌格式的迁移。
-
-只读打开忽略但不截除末尾半行；显式恢复或取消时才检查并修复尾部。完整行损坏则报错，不跳过。写入结果不明后，该 session 停止派发并拒绝沿旧内存返回正文；关闭后重新打开，以磁盘记录判断事实。
-
-恢复先处理已有终态、停止和到期，再检查原实现、endpoint 和当前执行权限。运行中确认撤权保存失败；恢复时条件不足或权限不明保持 blocked。条件修复后，可信宿主显式调用 `session.resume()`；GET、重新登录、重复提交都不解除 blocked。恢复不重置期限、次数或原输入，不复活失败或取消的处理。
-
-演示入口以编译后的服务代码及锁文件计算 `implementationHash`。自定义宿主也须覆盖所有业务函数和运行代码，不能以手写版本号代替。配置内容随 session 保存；未完成工作只能在原实现及 endpoint 仍可用时继续。已完成结果不再依赖旧模型凭证或旧业务实现，但每次读取仍检查当前权限。
-
-模型请求由 core 管理有限 attempt，协议每次只发送一次。attempt 写入完成后、实际发送前重新检查当前执行与材料权限；登记不证明已经发送。默认总期限 120 秒、单次请求最多 60 秒、最多 2 次 attempt；全局最多 4 个请求在途、64 个请求等待。原请求已登记但远端结果未知时，恢复可能重新请求并重复计费，不承诺远端恰好调用一次。
-
-预算按协议转换后的 messages、工具 schema 及包装的 UTF-8 字节数除以 3 向上取整，加输出预留和安全余量检查。generation 默认余量为 1024 与上下文上限 5% 中的较大值，workflow 默认 1024；模型配置的 `context.headroomTokens` 可覆盖 channel 的余量，`context.keepRecentTokens` 缺省为可用输入预算的四分之一，并在装配时验证大于零且小于输入预算。这仍是启发式估值，未做 tokenizer 校正或缓存收益验证。
-
-conversation 请求达到硬预算或收到 provider 的 context-overflow 时，会在原请求仍有剩余 attempt 和期限的条件下尝试一次阻塞压缩。摘要仅接收最老闭合前缀、无工具，使用相同模型及期限，独立最多两次 attempt。五节摘要通过结构、来源引用、完整替换块缩短和严格预算检查后，与替代请求及剩余额度同批采用。历史输入原文由程序从原日志保留，固定内容、当前输入、最近完整交互及近期原文不丢弃；无合法范围或摘要仍超限时明确失败，不递归摘要。取消先提交不采用迟到候选，候选保存后重启不重新采样。手动与提前压缩未实现。
-
-已知 usage 更新原 attempt，重发另记 attempt；缺失字段保持未知，不填零。input/output 为总量，缓存和 reasoning 字段为其中明细，不额外加到总量。接纳、attempt 登记及终态保存原时间。运行 log 仅输出脱敏故障代码和归属；`/report` 及统计聚合未实现。
-
-输入原始 JSON 上限 64 KiB，HTTP 正文上限 128 KiB，单条持久批次上限 1 MiB，模型 SSE 响应上限 512 KiB。SSE 使用有界缓冲，慢观察者断开后重新读取快照；断连不会取消工作。HTTP 每 15 秒尝试发送注释心跳，心跳与业务事件串行重新认证并检查当前读取权；前次心跳未结束时跳过本次。空闲时失权也关流，心跳不写 JSONL，连接结束清理定时器。interactive 支持正文 delta，但 SSE 没有事件 ID 或逐条补发游标，重连通过快照和固定提交边界的历史分页补齐。
-
-## 本地验证记录
-
-2026-10-26：W-05 阻塞压缩全量回归通过 179 项测试。新增预算触发及等于预算边界、滚动摘要与输入原文、工具配对、overflow 共用机会、主请求剩余额度、摘要独立重试、无效引用和超限拒绝、撤权、原 deadline、取消与采用竞争、候选与在途恢复、采用批次部分写入的对抗性场景。均为通用 core fixture，未访问金融分支，也未将本地结果记为真实 BYOK 摘要验证。
-
-2026-10-26：main 上的历史持久化修复通过 161 项测试。新增通用多轮长消息累积、关闭后冻结请求与排队输入隔离、消息与终态批次部分写入故障、历史与请求前缀改写拒绝的回归；原有 SIGKILL、取消与恢复测试继续通过。未引入领域应用或摘要压缩。
-
-2026-10-24：Node.js 26.12.0 本地和 Node.js 24 Docker 构建均为 155 项测试通过、0 项失败，类型检查通过。测试覆盖 P0、P1、P2 交互 MVP 和 loop；测试使用真实临时文件、可控模型协议和本地 HTTP 服务，不把 mock 结果记为真实 BYOK 联调。测试数以下一次 `npm test` 输出为准。
-
-| PRD | 已验证的边界 | 证据 |
+| 语言 | 实现设计 | 安装、运行、测试与部署 |
 |---|---|---|
-| C-01、C-07、G-01 | 普通配置、无工具限制、输入名额、硬预算、正常结束与输出校验 | [core.test.ts](../typescript/test/core.test.ts) |
-| C-02 | 两个主体隔离、当前授权、撤权失败、授权未知、读取与取消分开、列表过滤 | core 与 [HTTP 测试](../typescript/test/http.test.ts) |
-| C-03 | 原 ID 去重、并发创建、完整写入但回执丢失后找回 | core 与 [journal 测试](../typescript/test/journal.test.ts) |
-| C-04、G-03 | REST 状态码、SSE 快照、断连重连、凭证失效、GET 不执行 | HTTP 测试 |
-| C-05、C-06 | SIGKILL 后恢复、原期限和请求、缺实现或旧 endpoint、恢复检查中取消、迟到结果 | core 测试 |
-| C-08 | 累计 usage 更新、未知字段、原时间、不保存密钥、log 失败不重试 | core 与 [协议测试](../typescript/test/protocol.test.ts) |
-| G-02 | 请求封装、Bearer/X-API-Key、UTF-8 SSE、结束标志、协议错误脱敏 | 协议测试与下述 BigModel 真实联调 |
-| W-01、W-02 | 固定 workflow 的请求、调查、采用、报告；唯一输入、key 冲突、原配置和无主 conversation | [workflow.test.ts](../typescript/test/workflow.test.ts) 与 [workflow-mcp.test.ts](../typescript/test/workflow-mcp.test.ts) |
-| W-03 | 程序阶段进度、HTTP/SSE 重连、内部正文不公开、未采用子结论不公开、缺旧实现读取进度 | [workflow-http.test.ts](../typescript/test/workflow-http.test.ts) 与 workflow 测试 |
-| W-04 | 串行参数校验、工具权限、证据与回执、取消及迟到结果、次数和完整预算、附件边界 | workflow 测试与 [mcp.test.ts](../typescript/test/mcp.test.ts) |
-| I-01、I-02 | 多 turn 锁定历史、FIFO、期限、失败/取消与 discarded 原子提交、指定取消竞争、partial 交接、固定边界分页、权限和慢连接 | [interactive.test.ts](../typescript/test/interactive.test.ts)、[interactive-http.test.ts](../typescript/test/interactive-http.test.ts)、[客户端验证](../typescript/test/interactive-client.test.ts) |
-| I-01、I-02、C-05 | 正文流中及成功提交后的 SIGKILL；原 conversation、turn、requestRef、期限和次数，完成不重做、queued 仅纳入一次 | [interactive-recovery.test.ts](../typescript/test/interactive-recovery.test.ts) |
-| W-04、C-05、C-06 | 工具派发后、证据保存后、阶段采用前后 SIGKILL；safe/never 分别恢复，原 callRef、turn 和期限保留，安全重发继续扣额度 | [workflow-recovery.test.ts](../typescript/test/workflow-recovery.test.ts) |
+| TypeScript | [原生规格](../typescript/openspec/README.md) · [架构](../typescript/docs/architecture.md) | [开发指南](../typescript/docs/development.md) |
+| Rust | [原生规格](../rust/openspec/README.md) · [架构](../rust/docs/architecture.md) | [开发指南](../rust/docs/development.md) |
+| Python | [原生规格](../python/openspec/README.md) · [架构](../python/docs/architecture.md) | [开发指南](../python/docs/development.md) |
 
-| L-01 至 L-05 | 固定节拍、长轮次跳过、时钟调整、每轮上下文与 usage 隔离、权限恢复、取消竞争、历史 SSE 重新认证；接纳/证据/终态附近 SIGKILL、半行和写入不明恢复 | [loop.test.ts](../typescript/test/loop.test.ts)、[loop-http.test.ts](../typescript/test/loop-http.test.ts)、[loop-recovery.test.ts](../typescript/test/loop-recovery.test.ts) |
+## 当前范围
 
-JSONL 测试另覆盖部分写入、半行、完整损坏行、无效 UTF-8、提交失败和只读打开不修改磁盘。P0 Docker 启动检查已验证创建 session、缺凭证 blocked 及获准取消；P1 镜像曾以 UID 1000 在禁用网络的容器内完成纯程序 workflow；本次 P2 镜像在相同限制下完成两轮对话、验证 4 条持久消息并重新打开历史，容器随后自动删除。loop 镜像在禁用网络、非 root 的容器内完成首次输入与后续定时输入、整体停止及重开验证。未向外部模型发请求。
+已实现 generation、固定 workflow、interactive、固定间隔 loop 和 W-05 阻塞压缩。四类 channel 共用持久接纳、当前授权、模型/工具调用、取消与恢复；interactive 另外提供正文 SSE 和消息历史。逐项验证与历史测试结果见[实现矩阵](implementation-matrix.md)。
 
-P0、P1、P2 交互 MVP、loop 和 W-05 阻塞压缩均已完成技术验收并归档；任务与合并规格见对应归档 change 和 `openspec/specs/`。当前没有未完成的 change。真实业务数据源、工具、输入输出及判定规则由独立应用确认和联调，不影响受控 fixture 对 core 机制的技术验收。
+动态计划、模型委派、手动及提前压缩、ask/send、权限分类和 feedback 等仍按 [PRD](prd/delivery-plan.md) 排期。根架构文档解释这些能力的目标边界，不代表已经开放配置或接口。
 
-OpenSpec 的 6 项已合并规格严格校验通过；文档本地链接和代码围栏检查通过。格式检查不代替运行或业务验收。
+## 共同部署边界
 
-P0 的关闭句柄、恢复竞争、SSE 重新认证与心跳回归继续通过。P1 测试还修正了短摘要丢失附件引用、工具超时后迟到权限检查写执行标记、JSONL 完成调用缺少配对历史，以及仅检查来源名称而漏查具体证据资源的边界。取消先提交仍按原停止原因收尾，成功先提交仍保留结果。
+一个可写数据卷只交给一个服务进程；部署负责跨进程写入归属。HTTP 连接和观察者的断开不取消业务，宿主关闭保留检查点，重新启动由宿主显式恢复。公开查询不触发执行。
 
-协议字段依据 [Chat Completions 官方参考](https://developers.openai.com/api/reference/resources/chat)，测试使用 [Node 内置 test runner](https://nodejs.org/api/test.html)。兼容协议不是所有 provider 行为一致的保证。
+模型与工具由可信部署代码装配，BYOK 在调用时解析，不进入 session 或日志。示例服务中的单一演示身份不能代替多用户 IAM；真实身份映射仍需应用接入。各语言的数据编码和磁盘布局是实现细节，目前不承诺跨语言互开数据卷。
 
-## BigModel 联调
+## SDK 包消费与发布检查
 
-2026-10-23 按用户指示，从本机 Grow 的 bigmodel provider 配置在进程内读取密钥，模型选择已配置的 `glm-5.3-flash`。请求仅包含合成的 `Reply with only OK.`，没有发送项目代码或业务材料。每种原始协议调用一次，输出上限 512，不带工具；三次均为 HTTP 200、正常结束并观察到正文。
+业务项目通过公开包入口装配 SDK，自己的 channel、工具和授权代码随应用维护。下游不依赖源码相对路径或继承 runtime；正式发布后升级依赖和锁文件、验证业务，再重新部署。一个数据卷仍只交给一个进程，旧工作按实现摘要及原恢复条件处理，更新包不自动迁移执行中的工作。
 
-| 协议 | 实际请求 URL | 认证与输出上限字段 | 结束与 usage |
-|---|---|---|---|
-| Chat Completions | https://open.bigmodel.cn/api/coding/paas/v4/chat/completions | Bearer；max_tokens | stop 和 [DONE]；input 17、output 56，其中 reasoning 51 |
-| Messages | https://open.bigmodel.cn/api/anthropic/v1/messages | x-api-key、anthropic-version；max_tokens | end_turn 和 message_stop；input 17、output 62 |
-| Responses | https://open.bigmodel.cn/api/v1/responses | Bearer；max_output_tokens、store=false | response.completed；input 17、output 57，其中 reasoning 53 |
+当前处于首次正式发布前，整体、三语言包与已登记 schema 均为 `0.1.0`。本地测试包和 CI artifacts 是消费验证产物，不构成正式发布或触发版本递增。完整政策和映射在[根 README](../README.md#版本与兼容性)。
 
-三个响应的缓存读取均报告 0；未知字段不补零，reasoning 不另加到 output。Messages 与 Responses 不发送 [DONE]。以上是本次响应的观测值，不是吞吐、账单或全量协议兼容性评测。入口来自[官方快速开始](https://docs.bigmodel.cn/cn/coding-plan/quick-start)，完整路径及差异参见 [Messages 说明](https://docs.bigmodel.cn/cn/guide/develop/claude/introduction)和 [Responses 说明](https://docs.bigmodel.cn/cn/guide/develop/responses/introduction)。
+完成各语言开发依赖安装后，从根目录执行版本检查及包消费验证：
 
-另用实际 P0 core 和 Chat Completions 实现做了两次独立验证，每次严格校验结果为 OK。最新构建的这次保存 usage 为 input 66、output 40、cacheRead 64、reasoning 37，usageFinal=true；缓存读取已包含在 input 中。每次验证中，重复提交不发新请求；关闭服务再打开后，watch 取得 snapshot/result，各自仍只有一次模型请求。JSONL 未包含密钥，临时数据已清理。中断请求的恢复与取消竞争由本地故障测试验证，没有把保存结果的真实恢复冒充远端中断重试验证。
+```sh
+python/.venv/bin/python scripts/check-release.py
+npm --prefix typescript run test:package
+python/.venv/bin/python python/scripts/check-package.py
+python/.venv/bin/python python/scripts/check-package.py --mcp
+python/.venv/bin/python rust/scripts/check-package.py
+```
 
-[手动脚本](../typescript/scripts/check-bigmodel.mjs) 从 BIGMODEL_API_KEY 环境变量读取凭证；不自行读取 Grow 配置，也不加入 npm test 或 Docker 构建。脚本先做三种原始协议探测，再测试 P0；`--service-only` 只测试 P0。运行前先在 `typescript/` 执行 `npm run build`，凭证由受控环境提供，输出仅含脱敏状态、结束标志和用量。P0 的 endpoint 使用 `outputLimitField: 'max_tokens'`；本次未验证默认 max_completion_tokens 在该 endpoint 上的行为。
+TypeScript 在临时消费者安装 npm tarball，验证默认无 MCP、类型边界、generation 与 workflow/native tool、已保存结果重开及原 ID 去重。Python 在临时独立 venv 安装 wheel；Rust 解包实际 crate，由独立消费者依赖解包后的包，不依赖仓库路径。语言内部测试仍可访问实现用于故障注入，不能因此扩大公共入口。各语言开发指南记录实际验证范围。
 
-Messages 和 Responses 此次仅验证入口与流式格式，没有新增产品协议、配置类型或重试层；C-09 仍按后续独立增量实施。模型额度依据[官方模型说明](https://docs.bigmodel.cn/cn/guide/models/vlm/glm-5.3-flash)配置，测试未触及上下文上限。
+[版本检查脚本](../scripts/check-release.py)核对三语言 manifest/锁文件、README 整体与包版本映射及六项 schema 的 spec 声明；可加 `--tag v0.1.0` 核对拟用 tag，不会创建 tag 或发布。共同 schema 未改变时可继续使用原版本，不能把包版本自动当作 schema 版本。
+
+[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行语言回归、规格检查、包消费及共同 HTTP 对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及许可证，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充外部发布完成。
+
+本地生成验证产物的标准命令：
+
+```sh
+mkdir -p dist/sdk
+npm pack ./typescript --pack-destination dist/sdk
+python/.venv/bin/python -m build python --outdir dist/sdk
+cargo package --manifest-path rust/Cargo.toml --locked --allow-dirty
+cp rust/target/package/solaris-agent-*.crate dist/sdk/
+```
+
+`--allow-dirty` 用于尚未提交的本地验证；正式发布应从经过验收的提交构建。Rust 验证完成并保留所需 crate 后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本项目编译残留，保留锁文件和全局依赖缓存。
+
+## 修改与验证
+
+共同功能先更新根 spec，再分别实现和验证三种语言。语言内部调整只维护本语言 spec/docs，但仍须满足根合同。根 change 记录逐语言验收结果并链接本地证据，不能用一个实现通过来替代另外两个。
+
+对抗性验证至少覆盖：持久接纳和原 ID 去重、当前授权、停止与成功的提交顺序、冻结请求及原期限恢复、工具配对与结果未知、明确恢复和观察的只读性。锁、队列、任务取消与文件写入的具体测试安排由语言层说明。
+
+受控测试、真实 provider/MCP 联调、Docker 和 IAM 验收分别记录。现有真实 BYOK 证据仅覆盖 TypeScript 的限定 BigModel endpoint，原始过程保存在 [TypeScript 开发记录](../typescript/docs/development.md)。此前文档整理没有重新执行运行时测试；后续语言实现调整和五项架构债务的受控验收见[实现矩阵](implementation-matrix.md#五项架构债务处理2026-10-26)，各轮证据分别记录。
+
+## 同一 HTTP 合同的三语言检查
+
+[check-http-contract.py](../scripts/check-http-contract.py) 使用标准库启动三个语言现有的 `text` 示例服务和本地模型 fixture。先按各语言开发指南完成依赖安装、TypeScript 构建及 Rust server 示例构建，再从仓库根目录运行：
+
+```sh
+python3 scripts/check-http-contract.py
+```
+
+也可在命令后指定 `typescript`、`rust` 或 `python` 单独定位失败。脚本检查公开状态码与错误、接纳回执和原 ID 去重、generation 不交付正文增量、观察断开不取消业务、取消与成功先后，以及 SIGKILL 后的已完成结果和冻结请求恢复。最后比较各实现的稳定公开结果及模型调用次数。
+
+fixture 只使用临时数据卷、测试凭证和本地 HTTP；退出清理子进程及数据。它验证 generation 的共同 HTTP 边界，不替代各语言的 workflow、interactive、loop、MCP、授权竞争和日志故障测试，也不代表真实 provider 或主机断电验收。

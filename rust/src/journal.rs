@@ -2,7 +2,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
+    ops::Index,
     path::Path,
+    sync::Arc,
 };
 
 use serde_json::{Value, json};
@@ -11,10 +13,52 @@ use crate::error::{Error, Result};
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
-pub type Validate = fn(&BTreeMap<String, Value>, Option<&BTreeMap<String, Value>>) -> Result<()>;
+/// A snapshot shares its index; changed snapshots copy only keys and record references.
+#[derive(Clone, Debug, Default)]
+pub struct Records(Arc<BTreeMap<String, Arc<Value>>>);
+
+impl Records {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.0.get(key).map(Arc::as_ref)
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.0.iter().map(|(key, value)| (key, value.as_ref()))
+    }
+
+    pub fn insert(&mut self, key: String, value: Value) {
+        Arc::make_mut(&mut self.0).insert(key, Arc::new(value));
+    }
+}
+
+impl Index<&str> for Records {
+    type Output = Value;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        &self.0[key]
+    }
+}
+
+pub type Validate = fn(&Records, Option<&Records>) -> Result<()>;
 
 pub struct Journal {
-    pub records: BTreeMap<String, Value>,
+    pub records: Records,
     pub seq: u64,
     pub faulted: bool,
     path: std::path::PathBuf,
@@ -56,13 +100,10 @@ fn valid_json(value: &Value) -> bool {
     }
 }
 
-fn decode(
-    bytes: &[u8],
-    validate: Option<Validate>,
-) -> Result<(BTreeMap<String, Value>, u64, usize)> {
+fn decode(bytes: &[u8], validate: Option<Validate>) -> Result<(Records, u64, usize)> {
     let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
     let text = std::str::from_utf8(&bytes[..complete]).map_err(|_| corrupt())?;
-    let mut records = BTreeMap::new();
+    let mut records = Records::new();
     let mut seq = 0_u64;
     if !text.is_empty() {
         for line in text[..text.len() - 1].split('\n') {
@@ -105,7 +146,8 @@ fn decode(
 }
 
 impl Journal {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_inner(path, None)
     }
 
@@ -116,7 +158,7 @@ impl Journal {
     fn open_inner(path: impl AsRef<Path>, validate: Option<Validate>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut journal = Self {
-            records: BTreeMap::new(),
+            records: Records::new(),
             seq: 0,
             faulted: false,
             path,
@@ -247,5 +289,105 @@ impl Journal {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_file_write_keeps_the_published_snapshot_and_sequence() {
+        let path = std::env::temp_dir().join(format!(
+            "solaris-failed-write-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        let mut journal = Journal::open(&path).unwrap();
+        journal.repair_tail().unwrap();
+        journal
+            .commit(vec![("state".into(), json!({"status":"working"}))])
+            .unwrap();
+        let before = journal.records.clone();
+        assert!(Arc::ptr_eq(&before.0, &journal.records.0));
+
+        // A read-only writer fails deterministically without a production fault hook.
+        journal.file = Some(File::open(&path).unwrap());
+        let error = journal
+            .commit(vec![("state".into(), json!({"status":"completed"}))])
+            .unwrap_err();
+        assert_eq!(error.code, "storage-failed");
+        assert!(journal.faulted);
+        assert_eq!(journal.seq, 1);
+        assert!(Arc::ptr_eq(&before.0, &journal.records.0));
+        assert_eq!(journal.records["state"]["status"], "working");
+        assert_eq!(
+            journal
+                .commit(vec![("later".into(), json!(true))])
+                .unwrap_err()
+                .code,
+            "storage-failed"
+        );
+        journal.close().unwrap();
+
+        let reopened = Journal::open(&path).unwrap();
+        assert_eq!(reopened.seq, 1);
+        assert_eq!(reopened.records["state"]["status"], "working");
+        assert!(!reopened.records.contains_key("later"));
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod partial_write_tests {
+    use super::*;
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    #[test]
+    fn partial_append_faults_without_publication_and_repair_keeps_the_complete_prefix() {
+        let path = std::env::temp_dir().join(format!(
+            "solaris-partial-write-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        let mut journal = Journal::open(&path).unwrap();
+        journal.repair_tail().unwrap();
+        journal.commit(vec![("saved".into(), json!(1))]).unwrap();
+        let before = journal.records.clone();
+        let complete_len = fs::metadata(&path).unwrap().len();
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        let receive_path = path.clone();
+        let receiver = std::thread::spawn(move || {
+            let mut fragment = [0; 4096];
+            let read = reader.read(&mut fragment).unwrap();
+            assert!(read > 0);
+            OpenOptions::new()
+                .append(true)
+                .open(receive_path)
+                .unwrap()
+                .write_all(&fragment[..read])
+                .unwrap();
+            // Closing after a prefix forces write_all to fail after making progress.
+        });
+        journal.file = Some(File::from(OwnedFd::from(writer)));
+        let error = journal
+            .commit(vec![("partial".into(), json!("x".repeat(900_000)))])
+            .unwrap_err();
+        receiver.join().unwrap();
+        assert_eq!(error.code, "storage-failed");
+        assert!(journal.faulted);
+        assert_eq!(journal.seq, 1);
+        assert!(Arc::ptr_eq(&before.0, &journal.records.0));
+        assert!(!journal.records.contains_key("partial"));
+        assert!(fs::metadata(&path).unwrap().len() > complete_len);
+        let _ = journal.close();
+        let mut recovered = Journal::open(&path).unwrap();
+        assert_eq!(recovered.seq, 1);
+        assert_eq!(recovered.records["saved"], 1);
+        assert!(!recovered.records.contains_key("partial"));
+        recovered.repair_tail().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), complete_len);
+        recovered.commit(vec![("after".into(), json!(2))]).unwrap();
+        assert_eq!(recovered.seq, 2);
+        recovered.close().unwrap();
+        fs::remove_file(path).unwrap();
     }
 }

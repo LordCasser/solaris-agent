@@ -1,5 +1,6 @@
 """Append-only JSONL journal with atomic in-memory publication per batch."""
 
+import asyncio
 import json
 import math
 import os
@@ -99,7 +100,7 @@ def _decode_log(data: bytes, validate: Validate | None) -> tuple[dict[str, objec
 
 
 class Journal:
-    """Synchronous journal; call methods directly from async code for atomicity."""
+    """JSONL storage; the runtime serializes preparation and publication."""
 
     def __init__(self, path: str | os.PathLike[str], validate: Validate | None = None):
         self.path = Path(path)
@@ -125,36 +126,61 @@ class Journal:
         if self._handle is not None:
             return
         try:
+            self._handle, self.records, self.seq = self._open_writer()
+        except ServiceError as error:
+            if error.code != "corrupt-session":
+                self.faulted = True
+            raise
+
+    def _open_writer(self):
+        handle = None
+        try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            handle = self.path.open("a+b")
-            self._handle = handle
+            handle = self.path.open("a+b", buffering=0)
             handle.seek(0)
             data = handle.read()
             records, seq, complete_bytes = _decode_log(data, self.validate)
             if complete_bytes != len(data):
                 handle.truncate(complete_bytes)
                 handle.flush()
-            self.records, self.seq = records, seq
-        except ServiceError as error:
-            self._close_handle()
-            if error.code == "corrupt-session":
-                raise
-            self.faulted = True
-            raise _storage_failure() from None
+            return handle, records, seq
+        except ServiceError:
+            if handle is not None:
+                handle.close()
+            raise
         except OSError:
-            self.faulted = True
-            self._close_handle()
+            if handle is not None:
+                handle.close()
             raise _storage_failure() from None
 
-    def _close_handle(self) -> None:
-        if self._handle is not None:
+    async def arepair_tail(self) -> None:
+        if self._closed:
+            raise ServiceError("session-closed", 503)
+        if self.faulted:
+            raise _storage_failure()
+        if self._handle is None:
             try:
-                self._handle.close()
-            except OSError:
-                pass
-            self._handle = None
+                handle, records, seq = await asyncio.to_thread(self._open_writer)
+            except ServiceError as error:
+                if error.code != "corrupt-session":
+                    self.faulted = True
+                raise
+            self._handle, self.records, self.seq = handle, records, seq
 
     def commit(self, changes: list[dict[str, object]]) -> int:
+        prepared = self._prepare(changes)
+        if prepared is None:
+            return self.seq
+        candidate, next_seq, data = prepared
+        try:
+            self._append(data)
+        except ServiceError:
+            self.faulted = True
+            raise
+        self.records, self.seq = candidate, next_seq
+        return next_seq
+
+    def _prepare(self, changes):
         if self._closed:
             raise ServiceError("session-closed", 503)
         if self.faulted:
@@ -173,7 +199,7 @@ class Journal:
                 raise ServiceError("invalid-json") from None
             proposed.append({"id": change["id"], "value": value})
         if not proposed:
-            return self.seq
+            return None
         ids = [change["id"] for change in proposed]
         if len(set(ids)) != len(ids):
             raise ServiceError("invalid-change")
@@ -189,6 +215,9 @@ class Journal:
             raise ServiceError("invalid-json") from None
         if len(data) > MAX_RECORD_BYTES:
             raise ServiceError("record-too-large", 413)
+        return candidate, next_seq, data
+
+    def _append(self, data):
         try:
             view = memoryview(data)
             offset = 0
@@ -198,8 +227,18 @@ class Journal:
                     raise OSError("write made no progress")
                 offset += written
         except (OSError, ValueError):
-            self.faulted = True
             raise _storage_failure() from None
+
+    async def acommit(self, changes):
+        prepared = self._prepare(changes)
+        if prepared is None:
+            return self.seq
+        candidate, next_seq, data = prepared
+        try:
+            await asyncio.to_thread(self._append, data)
+        except ServiceError:
+            self.faulted = True
+            raise
         self.records, self.seq = candidate, next_seq
         return next_seq
 

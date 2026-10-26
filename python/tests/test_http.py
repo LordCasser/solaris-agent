@@ -88,7 +88,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             yield {"type": "result", "text": "finished", "stop": "stop"}
 
-        self.core.protocol.stream = stream
+        self.core._protocol.stream = stream
         session_id, path = await self.make_session()
         await self.request(path + "/inputs", "POST", {"requestId": "q", "content": "hello"})
         await entered.wait()
@@ -108,7 +108,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             yield {"type": "result", "text": "private-answer-marker", "stop": "stop"}
 
-        self.core.protocol.stream = stream
+        self.core._protocol.stream = stream
         _, path = await self.make_session()
         await self.request(path + "/inputs", "POST", {"requestId": "q", "content": "hello"})
         await entered.wait()

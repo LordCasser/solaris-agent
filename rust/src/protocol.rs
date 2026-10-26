@@ -45,8 +45,40 @@ fn wire_input(payload: &Value) -> Value {
     Value::Object(result)
 }
 
-pub fn estimate_input_tokens(payload: &Value) -> usize {
+pub(crate) fn estimate_input_tokens(payload: &Value) -> usize {
     (serde_json::to_vec(&wire_input(payload)).map_or(0, |bytes| bytes.len()) + 2) / 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::estimate_input_tokens;
+    use serde_json::json;
+
+    #[test]
+    fn estimate_counts_the_wire_messages_tools_and_utf8_bytes() {
+        let payload = json!({
+            "model":"m",
+            "messages":[{"role":"user","content":"你好"}],
+            "tools":[{"name":"lookup","description":"d","parameters":{"type":"object"}}],
+            "maxOutputTokens":50
+        });
+        let wire = json!({
+            "messages":[{"role":"user","content":"你好"}],
+            "tools":[{"type":"function","function":{"name":"lookup","description":"d","parameters":{"type":"object"}}}]
+        });
+        let bytes = serde_json::to_vec(&wire).unwrap().len();
+        assert_eq!(estimate_input_tokens(&payload), (bytes + 2) / 3);
+    }
+
+    #[test]
+    fn tool_messages_use_provider_wire_names() {
+        let payload = json!({"messages":[{"role":"tool","callId":"c1","content":"done"}]});
+        let wire = json!({"messages":[{"role":"tool","tool_call_id":"c1","content":"done"}]});
+        assert_eq!(
+            estimate_input_tokens(&payload),
+            (serde_json::to_vec(&wire).unwrap().len() + 2) / 3
+        );
+    }
 }
 
 fn normalized(raw: &Value) -> Result<Value> {

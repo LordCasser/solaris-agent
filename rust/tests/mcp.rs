@@ -4,10 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
 use serde_json::{Value, json};
-use solaris_agent::{
-    config::{Tool, ToolContext},
-    mcp::define_mcp_tool,
-};
+use solaris_agent::{Tool, ToolContext, define_mcp_tool};
 use tokio::net::TcpListener;
 
 fn spec(url: String) -> Value {

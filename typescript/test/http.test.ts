@@ -18,7 +18,7 @@ async function host(t:test.TestContext,protocol:EndpointProtocol={async *stream(
   const address=server.address();assert.ok(address&&typeof address==='object');const base=`http://127.0.0.1:${address.port}`;
   t.after(async()=>{server.close();server.closeAllConnections();await core.close();await rm(dataDir,{recursive:true,force:true});});
   async function request(path:string,method='GET',body?:unknown,token='a') {return fetch(base+path,{method,headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});}
-  return {base,request,core,denyRead:()=>{readable=false;},restoreRead:()=>{readable=true;},expireToken:()=>{tokenValid=false;}};
+  return {base,request,core,dataDir,denyRead:()=>{readable=false;},restoreRead:()=>{readable=true;},expireToken:()=>{tokenValid=false;}};
 }
 
 test('REST statuses, Location, original ID, methods, and input restrictions',async t=>{
@@ -128,13 +128,13 @@ for(const denial of ['expired credential','revoked material read'] as const) {
     t.mock.timers.enable({apis:['setInterval']});
     let release!:()=>void,started!:()=>void;
     const gate=new Promise<void>(resolve=>release=resolve),running=new Promise<void>(resolve=>started=resolve);
-    const {request,core,expireToken,denyRead,restoreRead}=await host(t,{async *stream(){started();await gate;yield {type:'result',text:'saved',stop:'stop'};}});
+    const {request,core,dataDir,expireToken,denyRead,restoreRead}=await host(t,{async *stream(){started();await gate;yield {type:'result',text:'saved',stop:'stop'};}});
     t.after(()=>release());
     const id=randomUUID(),path=`/channels/text/sessions/${id}`;
     await request(path,'PUT',{});await request(`${path}/inputs`,'POST',{requestId:'q',content:'x'});await running;
     const response=await request(`${path}/inputs/q/events`),reader=response.body!.getReader();
     await reader.read();
-    const file=join(core.dataDir,'text','sessions',id,'main.jsonl'),before=await readFile(file,'utf8');
+    const file=join(dataDir,'text','sessions',id,'main.jsonl'),before=await readFile(file,'utf8');
     if(denial==='expired credential')expireToken();else denyRead();
     t.mock.timers.tick(15_000);
     const next=await reader.read().catch(()=>({done:true}));

@@ -19,6 +19,7 @@ def test_repairs_partial_tail_and_keeps_sequence(tmp_path):
     journal = Journal(path)
     assert journal.records == {"a": 1}
     assert journal.seq == 1
+    assert path.read_bytes() == complete + b'{"version":1,"seq":2'
     journal.repair_tail()
     assert path.read_bytes() == complete
     assert journal.commit([{"id": "b", "value": {"ok": True}}]) == 2
@@ -69,3 +70,40 @@ def test_rejects_non_json_numbers_and_oversized_batch(tmp_path):
     assert error.value.code == "record-too-large"
     assert journal.seq == 0
     journal.close()
+
+
+@pytest.mark.parametrize("failure", ["short", "error", "zero"])
+def test_partial_writes_finish_or_fault_without_publication(tmp_path, failure):
+    path = tmp_path / "journal.jsonl"
+    journal = Journal(path)
+    journal.repair_tail()
+    handle = journal._handle
+
+    class PartialWriter:
+        count = 0
+
+        def write(self, data):
+            self.count += 1
+            if self.count > 1 and failure != "short":
+                if failure == "error":
+                    raise OSError("partial write")
+                return 0
+            return handle.write(data[:7])
+
+    journal._handle = PartialWriter()
+    try:
+        if failure == "short":
+            assert journal.commit([{"id": "saved", "value": 1}]) == 1
+            assert Journal(path).records == {"saved": 1}
+        else:
+            with pytest.raises(ServiceError, match="storage-failed"):
+                journal.commit([{"id": "lost", "value": 1}])
+            assert journal.faulted
+            assert journal.records == {}
+            assert journal.seq == 0
+            with pytest.raises(ServiceError, match="storage-failed"):
+                journal.commit([{"id": "later", "value": 2}])
+            assert Journal(path).records == {}
+    finally:
+        journal._handle = handle
+        journal.close()

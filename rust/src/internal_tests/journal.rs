@@ -1,8 +1,8 @@
-use serde_json::json;
-use solaris_agent::{
+use crate::{
     Error, Result,
-    journal::{Journal, Validate},
+    journal::{Journal, Records, Validate},
 };
+use serde_json::json;
 
 fn path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
@@ -48,10 +48,7 @@ fn rejects_duplicate_keys_in_a_batch_without_advancing_sequence() {
     std::fs::remove_file(path).unwrap();
 }
 
-fn validate_frozen(
-    records: &std::collections::BTreeMap<String, serde_json::Value>,
-    previous: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
-) -> Result<()> {
+fn validate_frozen(records: &Records, previous: Option<&Records>) -> Result<()> {
     if previous.is_some_and(|previous| {
         previous.get("frozen").is_some() && records.get("frozen") != previous.get("frozen")
     }) {

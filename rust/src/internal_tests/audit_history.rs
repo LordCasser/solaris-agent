@@ -1,5 +1,8 @@
+use crate::{
+    history::{read_payload, select_range, summary_payload, valid_summary},
+    journal::Records,
+};
 use serde_json::{Value, json};
-use solaris_agent::history::{Records, read_payload, select_range, summary_payload, valid_summary};
 
 fn records() -> (Records, &'static str) {
     let id = "history";
@@ -35,7 +38,9 @@ fn compaction_projection_keeps_frozen_history_and_source_input() {
         json!({"historyId":id,"from":0,"to":2,"summary":"sum-1","replacement":"request:new"}),
     );
     let frozen = read_payload(&records, &json!({"history":{"id":id,"count":3}})).unwrap();
-    records.get_mut("init").unwrap()["kind"] = json!("workflow");
+    let mut init = records["init"].clone();
+    init["kind"] = json!("workflow");
+    records.insert("init".into(), init);
     let projected = read_payload(
         &records,
         &json!({"history":{"id":id,"count":3,"compaction":"compact-1"}}),
@@ -201,10 +206,14 @@ fn range_rejects_unclosed_and_unpaired_tool_batches() {
         json!({"role":"tool","callId":"unknown","content":"orphan"}),
     ] {
         let (mut records, id) = records();
-        records.insert(format!("message:{id}:1"), tool_message);
         let payload = json!({"history":{"id":id,"count":3},"model":"m","maxOutputTokens":10});
+        let closed = records.clone();
+        let frozen = read_payload(&closed, &payload).unwrap();
+        records.insert(format!("message:{id}:1"), tool_message);
         let error = select_range(&records, &payload, 1, "turn-2", 0).unwrap_err();
         assert!(error.code == "unclosed-tool-batch" || error.code == "corrupt-session");
+        assert!(select_range(&closed, &payload, 1, "turn-2", 0).is_ok());
+        assert_eq!(read_payload(&closed, &payload).unwrap(), frozen);
     }
 }
 

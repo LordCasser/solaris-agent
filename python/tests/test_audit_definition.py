@@ -83,6 +83,23 @@ def test_tool_preserves_model_formatter_and_rejects_invalid_sources():
         )
 
 
+def test_tool_validator_schema_is_independent_from_public_spec():
+    tool = define_tool(
+        name="lookup",
+        description="Lookup",
+        parameters={
+            "type": "object",
+            "properties": {"count": {"type": "integer"}},
+            "required": ["count"],
+            "additionalProperties": False,
+        },
+        execute=lambda _args, _ctx: {"ok": True},
+    )
+
+    tool.spec["parameters"]["properties"]["count"]["type"] = "string"
+    assert tool.parse_arguments({"count": 3}) == {"count": 3}
+
+
 async def _serve(body: bytes):
     async def handler(reader, writer):
         headers = await reader.readuntil(b"\r\n\r\n")
@@ -112,14 +129,16 @@ def test_protocol_preserves_empty_usage_and_rejects_empty_error_object():
             "payload": {"model": "test", "messages": [], "maxOutputTokens": 20},
             "secret": "secret",
         }
+        protocol = ChatCompletions()
         try:
-            stream = ChatCompletions().stream(request)
+            stream = protocol.stream(request)
             usage_event = await anext(stream)
             assert usage_event == {"type": "usage", "usage": {}, "usageFinal": False}
             with pytest.raises(ModelError) as error:
                 await anext(stream)
             assert error.value.code == "model-error"
         finally:
+            await protocol.close()
             server.close()
             await server.wait_closed()
 

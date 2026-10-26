@@ -13,10 +13,10 @@ use async_trait::async_trait;
 use futures_util::stream as futures_stream;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServer, Authorization, Authorizer, Channel, CredentialResolver, Error, Handler, Protocol,
-    Result, ServerOptions, Tool, ToolContext, ToolHandler, WorkflowContext,
+    AgentServer, Authorization, Authorizer, Channel, CredentialResolver, Error, Handler,
+    ModelStream, Protocol, Result, ServerOptions, Tool, ToolContext, ToolHandler, WorkflowContext,
     define_generation_channel, define_interactive_channel, define_loop_channel,
-    define_workflow_channel, protocol::ModelStream,
+    define_workflow_channel,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -39,6 +39,26 @@ impl TempDir {
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
+}
+
+fn read_jsonl_changes(path: impl AsRef<std::path::Path>) -> Vec<(String, Value)> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .flat_map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|change| {
+                    (
+                        change["id"].as_str().unwrap().to_owned(),
+                        change["value"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 impl Drop for TempDir {
@@ -285,6 +305,66 @@ async fn generation_idempotency_conflict_and_output_validation() {
 }
 
 #[tokio::test]
+async fn cumulative_usage_updates_one_attempt_without_filling_unknown_fields() {
+    let temp = TempDir::new();
+    let protocol = Arc::new(MockProtocol::new(|_| {
+        Box::pin(futures_stream::iter(vec![
+            Ok(json!({"type":"usage","usage":{"input":2},"usageFinal":false})),
+            Ok(json!({"type":"usage","usage":{"input":5,"futureMeter":9},"usageFinal":true})),
+            Ok(json!({"type":"usage","usage":{"output":3},"usageFinal":true})),
+            Ok(json!({"type":"result","text":"done","stop":"stop"})),
+        ]))
+    }));
+    let server = create_server(
+        &temp.0,
+        vec![generation_channel(false)],
+        protocol,
+        Arc::new(Allow),
+    )
+    .await;
+    let session = create_session(&server, "generate").await;
+    let receipt = within(session.submit("usage", json!({"prompt":"measure"})))
+        .await
+        .unwrap();
+    assert_eq!(within(receipt.wait()).await.unwrap()["status"], "completed");
+    within(server.close()).await.unwrap();
+    let changes = read_jsonl_changes(
+        temp.0
+            .join("generate/sessions")
+            .join(session.session_id())
+            .join("main.jsonl"),
+    );
+    let attempts = changes
+        .iter()
+        .filter(|(key, _)| key.starts_with("attempt:"))
+        .map(|(key, value)| (key, value))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(attempts.len(), 1);
+    let (key, attempt) = attempts.into_iter().next().unwrap();
+    assert_eq!(
+        attempt["usage"],
+        json!({"input":5,"output":3,"futureMeter":9})
+    );
+    assert_eq!(attempt["usageFinal"], true);
+    assert_eq!(attempt["outcome"], "result");
+    let versions = changes
+        .iter()
+        .filter(|(change_key, _)| change_key == key)
+        .map(|(_, value)| value.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(versions.len(), 5);
+    assert_eq!(versions[0]["usage"], json!({}));
+    assert_eq!(versions[1]["usage"], json!({"input":2}));
+    assert_eq!(versions[2]["usageFinal"], false);
+    assert!(versions[2]["usage"].get("output").is_none());
+    assert!(
+        versions
+            .iter()
+            .all(|value| value["recordedAt"] == attempt["recordedAt"])
+    );
+}
+
+#[tokio::test]
 async fn close_requires_explicit_resume_and_reuses_the_frozen_request() {
     let temp = TempDir::new();
     let started = Arc::new(Notify::new());
@@ -472,7 +552,7 @@ struct LookupTool {
 impl ToolHandler for LookupTool {
     async fn execute(&self, args: Value, _context: ToolContext) -> Result<Value> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(json!({"finding": args["key"].as_str().unwrap_or("none")}))
+        Ok(json!({"data":{"finding": args["key"].as_str().unwrap_or("none").repeat(16_384)}}))
     }
 }
 
@@ -532,7 +612,7 @@ async fn workflow_runs_investigation_tools_then_a_separate_report_request() {
         json!({
             "name": "lookup", "description": "Look up evidence.",
             "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]},
-            "replay": "safe", "sources": ["records"]
+            "replay": "safe", "sources": ["records"], "maxModelOutputBytes": 512
         }),
         Arc::new(LookupTool { calls: tool_calls.clone() }),
     )
@@ -607,6 +687,36 @@ async fn workflow_runs_investigation_tools_then_a_separate_report_request() {
             .as_array()
             .is_some_and(|messages| messages.iter().any(|m| m["role"] == "tool"))
     }));
+    drop(requests);
+    let folder = temp.0.join("workflow/sessions").join(session.session_id());
+    let changes = read_jsonl_changes(folder.join("main.jsonl"));
+    let call = changes
+        .iter()
+        .filter(|(key, _)| key.starts_with("call:"))
+        .map(|(_, value)| value)
+        .last()
+        .unwrap();
+    assert_eq!(call["outcome"], "completed");
+    let artifact = &call["evidence"]["artifact"];
+    let bytes = std::fs::read(
+        folder
+            .join("artifacts")
+            .join(format!("{}.json", artifact["ref"].as_str().unwrap())),
+    )
+    .unwrap();
+    assert_eq!(bytes.len() as u64, artifact["bytes"].as_u64().unwrap());
+    use sha2::{Digest, Sha256};
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), artifact["sha256"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["finding"],
+        "x".repeat(16_384)
+    );
+    assert!(
+        call["message"]
+            .as_str()
+            .unwrap()
+            .contains(artifact["ref"].as_str().unwrap())
+    );
     within(server.close()).await.unwrap();
 }
 

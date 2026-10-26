@@ -1,0 +1,78 @@
+name: SDK contracts and packages
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Prepare runtimes and dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          npm ci --prefix typescript
+          python -m pip install uv
+          uv sync --project python --locked --extra test --extra mcp
+          uv pip install --python python/.venv/bin/python pip build
+      - name: Check versions and schemas
+        run: python scripts/check-release.py
+      - name: Validate specifications
+        run: |
+          npm install --global @fission-ai/openspec@1.11.0
+          for directory in . typescript python rust; do
+            (cd "$directory" && openspec validate --all --strict --no-interactive)
+          done
+      - name: Check release tag
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python scripts/check-release.py --tag "$RELEASE_TAG"
+      - name: TypeScript regression and package consumers
+        working-directory: typescript
+        run: |
+          npm test
+          npm run check
+          npm run test:package
+      - name: Python regression and wheel consumers
+        run: |
+          python/.venv/bin/python -m pytest -q python/tests
+          python/.venv/bin/python python/scripts/check-package.py
+          python/.venv/bin/python python/scripts/check-package.py --mcp
+      - name: Rust regression and crate consumers
+        working-directory: rust
+        run: |
+          cargo test --locked
+          cargo test --locked --all-features
+          cargo check --locked --all-features --examples
+          cargo build --locked --example server
+          ../python/.venv/bin/python scripts/check-package.py
+      - name: Cross-language HTTP contract
+        run: python scripts/check-http-contract.py
+      - name: Build distribution artifacts
+        run: |
+          mkdir -p dist/sdk
+          npm pack ./typescript --pack-destination dist/sdk
+          python/.venv/bin/python -m build python --outdir dist/sdk
+          cp rust/target/package/solaris-agent-*.crate dist/sdk/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdk-packages
+          path: dist/sdk/*
+          if-no-files-found: error

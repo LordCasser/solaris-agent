@@ -1,9 +1,6 @@
 use futures_util::StreamExt;
 use serde_json::json;
-use solaris_agent::{
-    Error, Protocol,
-    protocol::{ChatCompletions, estimate_input_tokens},
-};
+use solaris_agent::{ChatCompletions, Error, Protocol};
 use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -221,31 +218,4 @@ async fn maps_provider_errors_safely_and_only_rate_limit_is_retryable() {
     })
     .await
     .expect("protocol test timed out");
-}
-
-#[test]
-fn estimate_counts_the_wire_messages_tools_and_utf8_bytes() {
-    let payload = json!({
-        "model":"m",
-        "messages":[{"role":"user","content":"你好"}],
-        "tools":[{"name":"lookup","description":"d","parameters":{"type":"object"}}],
-        "maxOutputTokens":50
-    });
-    let wire = json!({
-        "messages":[{"role":"user","content":"你好"}],
-        "tools":[{"type":"function","function":{"name":"lookup","description":"d","parameters":{"type":"object"}}}]
-    });
-    let bytes = serde_json::to_vec(&wire).unwrap().len();
-    assert_eq!(estimate_input_tokens(&payload), (bytes + 2) / 3);
-}
-
-#[test]
-fn tool_messages_use_provider_wire_names() {
-    let payload = json!({"messages":[{"role":"tool","callId":"c1","content":"done"}]});
-    // The model estimator includes tool_call_id and content in its serialized wire form.
-    let wire = json!({"messages":[{"role":"tool","tool_call_id":"c1","content":"done"}]});
-    assert_eq!(
-        estimate_input_tokens(&payload),
-        (serde_json::to_vec(&wire).unwrap().len() + 2) / 3
-    );
 }
