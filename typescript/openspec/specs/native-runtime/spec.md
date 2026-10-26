@@ -107,3 +107,19 @@ TypeScript 运行时 SHALL 在内部记录模块集中定义持久记录类型�
 #### Scenario: 关闭后的旧执行回调返回
 - **WHEN** core 关闭或显式恢复后，原异步回调迟到
 - **THEN** 原 StoredSession 沿既有 epoch、invocation 与 Journal 提交边界检查采用资格，记录模块不保存第二份资格或重新派发任务
+
+### Requirement: 调查结束候选使用原生判别联合与同一证据路径
+
+TypeScript SHALL 通过可选 `ConversationConfig.end` 表达冻结的 object JSON Schema，并在 `investigate` 开始前要求该定义。直接请求与调查的结果 SHALL 分别使用 `WorkflowRequest` 与 `WorkflowInvestigation`；后者的 completed 分支提供 `callRef` 和 `ToolFactValue`，内部调查终态使用 callRef 分支，不用空 text 兼容旧结果。共同完成义务、独占批次、停止与恢复规则见根 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)。
+
+#### Scenario: 同一进程恢复已经保存的 end 证据
+- **WHEN** 调查的工具证据已写入，而配对、batch 收尾或调查终态未完成
+- **THEN** Promise 调度继续原 call 的剩余提交，候选仍引用原 evidence，公共结果不要求序列化旧闭包或重建 MCP 连接
+
+### Requirement: 只读事实绑定不可变记录视图
+
+TypeScript SHALL 在异步授权前绑定原 Journal 的不可变记录视图与提交序号，以公开 Session/WorkflowContext 方法投影已闭合 ToolCall，并通过字段引用读取原验证参数及 evidence/artifact。不得为读取复制全历史 Map 或增加持久事实账本。结构化收尾及读取共同语义见根 [tool-conversations](../../../../openspec/specs/tool-conversations/spec.md) 和 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)。
+
+#### Scenario: 授权等待期间产生新提交
+- **WHEN** 事实页等待宿主 read 授权，调查同时保存新工具回执
+- **THEN** 该页仍采用进入读取时的记录视图与边界，后续按同一边界读取不会增加新回执；新的边界才能观察新事实

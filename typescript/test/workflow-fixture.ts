@@ -10,7 +10,7 @@ import type { TestContext } from 'node:test';
 
 export const owner={namespace:'test',id:'alice',scope:'team'};
 export const endpoint:Endpoint={id:'model',type:'chat-completions',baseUrl:'https://example.invalid/v1',auth:{scheme:'bearer',credentialRef:'test'},models:[{id:'text',contextTokens:16_384,maxOutputTokens:1024}]};
-export const role={model:{endpoint:'model',modelId:'text'},instructions:'Investigate only the supplied case.',sampling:{maxOutputTokens:256}};
+export const role={model:{endpoint:'model',modelId:'text'},instructions:'Investigate only the supplied case.',sampling:{maxOutputTokens:256},end:{type:'object',properties:{text:{type:'string'}},required:['text'],additionalProperties:false}};
 export type Checkpoint={phase:'investigate'|'report';conclusion:string};
 export function workflow(options:{tools?:string[];limits?:Record<string,number>;beforeAdopt?:(ctx:WorkflowContext<string,Checkpoint>)=>Promise<void>;report?:(ctx:WorkflowContext<string,Checkpoint>)=>Promise<void>}={}) {
   const tools=options.tools??['query'];
@@ -25,9 +25,9 @@ export function workflow(options:{tools?:string[];limits?:Record<string,number>;
         if(c.phase==='investigate') {
           const result=await ctx.investigate('evidence.1','investigator',ctx.input);
           if(result.status==='working')return;
-          if(!result.text.trim())throw new Error('invalid conclusion');
+          if(!('value' in result.candidate?(result.candidate.value as {text:string}).text:'').trim())throw new Error('invalid conclusion');
           await options.beforeAdopt?.(ctx);
-          await ctx.save({phase:'report',conclusion:result.text});
+          await ctx.save({phase:'report',conclusion:('value' in result.candidate?(result.candidate.value as {text:string}).text:'')});
         } else {
           await options.report?.(ctx);
           const result=await ctx.request('report.1','reporter',c.conclusion);
@@ -42,7 +42,7 @@ export const query=():ToolConfig<{caseId:string},Json>=>({name:'query',descripti
 export const protocol:EndpointProtocol={async *stream(request) {
   const p=request.payload;
   if(!p.tools?.length){yield {type:'result',text:'validated report',stop:'stop'};return;}
-  if(p.messages.some(m=>m.role==='tool')){yield {type:'result',text:'evidence-based conclusion',stop:'stop'};return;}
+  if(p.messages.some(m=>m.role==='tool')){yield endResult('evidence-based conclusion');return;}
   yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'tool1',name:'query',arguments:'{"caseId":"42"}'}]};
 }};
 export async function setup(t:TestContext,options:Partial<ServerOptions>={}) {
@@ -65,3 +65,5 @@ export async function readRecords(dataDir:string,id:string):Promise<Map<string,a
 export const values=(records:Map<string,any>,prefix:string)=>[...records].filter(([key])=>key.startsWith(prefix)).map(([,value])=>value);
 export function deferred(){let resolve!:(value?:void)=>void;const promise=new Promise<void>(r=>resolve=r);return {promise,resolve};}
 export async function until(test:()=>boolean|Promise<boolean>){for(let i=0;i<400;i++){if(await test())return;await delay(5);}throw new Error('Condition timed out');}
+
+export function endResult(text:string) {return {type:'result' as const,text:'',stop:'tools' as const,toolCalls:[{id:'end-call',name:'end',arguments:JSON.stringify({text})}]};}

@@ -81,6 +81,55 @@ async for event in session.watch(request_id="q1"):
 
 workflow / loop 的 `advance(checkpoint, context)` 调用 `context.request()` 或 `context.investigate()`；收到 `status="working"` 时退出，运行时处理调用后重新进入原检查点，拿到完成结果后再 `save()` 或 `finish()`。`initial`、`progress` 与 `read_output` 是同步部署函数。`context.deadline_at`、loop 的 `context.scheduled_at` 与停止 `context.signal` 为 Python 参数形式；稳定 key、额度和采用条件仍由共同规格定义。
 
+每个被 `investigate()` 使用的 role 必须配置 `end` object schema。SDK 会声明 `end` 工具和必须单独调用它的 system 约束；不需要在 `tools` 或 `modelTools` 手工登记 end。例如：
+
+```python
+analyst = {
+    "model": {"endpoint": "primary", "modelId": "configured-model"},
+    "instructions": "调查材料并提交候选。",
+    "sampling": {"maxOutputTokens": 512},
+    "tools": ["lookup"],
+    "end": {
+        "type": "object",
+        "properties": {"report": {"type": "string"}},
+        "required": ["report"],
+        "additionalProperties": False,
+    },
+}
+
+async def advance(checkpoint, context):
+    result = await context.investigate("analysis", "analyst", context.input)
+    if result["status"] != "completed":
+        return
+    page = await context.tool_facts(result["ref"])
+    facts = list(page["items"])
+    while page.get("cursor"):
+        page = await context.tool_facts(result["ref"], cursor=page["cursor"])
+        facts.extend(page["items"])
+    if not any(f["name"] == "lookup" and f["outcome"] == "succeeded" for f in facts):
+        raise ValueError("missing required evidence")
+    candidate = result["candidate"]
+    if "value" in candidate:
+        value = candidate["value"]
+    else:
+        import json
+        offset, parts = 0, []
+        while True:
+            part = await context.read_tool_value(
+                result["ref"], result["callRef"], "evidence", offset=offset,
+            )
+            parts.append(part["text"])
+            offset = part["nextOffset"]
+            if part["done"]:
+                break
+        value = json.loads("".join(parts))
+    await context.finish(value["report"])
+```
+
+上例的 `lookup` 是宿主通过 `define_tool(..., execute=...)` 注册的本机工具；换成 `define_mcp_tool` 时事实语义不变。业务需要更严格的材料检查时，检查实际工具身份、验证参数、`isError`、调用所属调查以及业务候选。模型自述不证明工具已执行。失败、取消或外部结果未知的事实不能计作成功。普通文本结束调查会报 `missing-end-call`；无效 end 参数及非独占批次可在原预算内纠正，不会额外赠送采样。
+
+调查完成结果只暴露候选；最终业务结果仍由 `finish()` 提交字符串并经过 channel 的 `read_output`。`request()` 不启用工具循环，仍返回 `text`。终态重启后的宿主只读操作用 `session.tool_facts(ref, request_id="原 ID", until_commit=...)` 和 `session.read_tool_value(...)`，无需 resume；引用必须由原调查返回并由宿主保存，不能用另一次调查替代。
+
 ## HTTP 与容器
 
 [server 示例](../examples/server.py) 使用 `create_http_app`、`aiohttp.web.AppRunner` / `TCPSite`，由 `asyncio.run(main())` 拥有事件循环，启动后 recover，收到退出信号时关闭 HTTP 与 core。
@@ -122,6 +171,7 @@ docker run --rm --env-file .env -p 127.0.0.1:3000:3000 \
 | 冻结历史、闭合工具前缀、摘要在途/候选恢复与迟到取消 | [test_history_audit.py](../tests/test_history_audit.py)、[test_compaction_recovery.py](../tests/test_compaction_recovery.py) |
 | HTTP 状态、SSE 认证、断连、路径及请求解析 | [test_http.py](../tests/test_http.py)、[test_http_audit.py](../tests/test_http_audit.py) |
 | 模型 SSE 与 usage；可选 MCP schema、连接和凭证 | [test_protocol.py](../tests/test_protocol.py)、[test_mcp.py](../tests/test_mcp.py) |
+| end 结构化候选、工具事实、分页及独立当前读取权；四个提交边界和真实 SIGKILL 恢复；本机/受控 MCP | [test_tool_facts_end.py](../tests/test_tool_facts_end.py) |
 | 模型连接复用、BYOK/cookie 隔离、失败/取消释放、关闭所有权和清理失败 | [test_protocol_lifecycle.py](../tests/test_protocol_lifecycle.py) |
 
 新增失败场景时主动控制挂起点，验证取消、关闭或新提交先赢后旧调用如何退出；同时检查日志事实和外部调用次数，不仅断言返回错误。模型响应已保存后恢复不能重新采样，证据已保存后不能为生成模型文本再次执行工具。

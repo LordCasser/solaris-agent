@@ -29,10 +29,10 @@
 |---|---|---|---|
 | `0.1.0` | `session-service` | `0.1.0` | [session、输入、查询与观察的共同数据及语义](openspec/specs/session-service/spec.md) |
 | `0.1.0` | `generation-channel` | `0.1.0` | [generation channel 的共同定义、输入输出约束](openspec/specs/generation-channel/spec.md) |
-| `0.1.0` | `workflow-channel` | `0.1.0` | [workflow channel 的共同定义、检查点与进度约束](openspec/specs/workflow-channel/spec.md) |
+| `0.1.0` | `workflow-channel` | `0.1.0` | [workflow 定义、必备 end、工具事实读取、检查点与进度](openspec/specs/workflow-channel/spec.md) |
 | `0.1.0` | `interactive-channel` | `0.1.0` | [interactive channel 的共同定义、消息历史与正文事件](openspec/specs/interactive-channel/spec.md) |
 | `0.1.0` | `loop-channel` | `0.1.0` | [loop channel 的共同定义、调度视图与轮次输入](openspec/specs/loop-channel/spec.md) |
-| `0.1.0` | `tool-conversations` | `0.1.0` | [工具定义、调用与结果配对的共同约束](openspec/specs/tool-conversations/spec.md) |
+| `0.1.0` | `tool-conversations` | `0.1.0` | [本机/MCP 工具定义、结构化执行事实与结果配对](openspec/specs/tool-conversations/spec.md) |
 | `0.1.0` | `timeline` | — | 当前没有独立的 timeline 契约；正式定义时再登记版本及三语言验收 |
 
 schema 版本目前由规格和本表声明，不新增 HTTP/SSE 的 `schemaVersion` 字段，也不声明已提供独立的 JSON Schema 文件。它标识共同数据结构及其语义，不统一三种语言的类、函数或内部记录编码。`channel.version` 与响应中的 `contentVersion` 是应用内容配置版本，JSONL 的 `version` 是语言内部记录格式，`implementationHash` 是执行代码依赖标识，均不能代替 schema 版本。
@@ -46,6 +46,8 @@ schema 版本目前由规格和本表声明，不新增 HTTP/SSE 的 `schemaVers
 业务项目独立管理 channel、提示词、输入输出校验、工具、IAM 和部署，通过所选语言的公开包入口装配核心。SDK 负责持久接纳、调度、上下文、观察、停止与恢复。业务项目不复制 runtime 源码，也不依赖内部日志、队列或记录类型；核心更新通过更新包版本、锁文件及重新部署采用。
 
 初始版本的公共入口：TypeScript 通过 `createAgentServer` 创建服务，`AgentServer`、`Session`、`Submission` 为类型入口；Python 运行态属性使用私有约定；Rust 从 crate 根导入支持的类型和函数，`journal`、`history` 等内部模块不公开。具体安装和装配示例见 [TypeScript](typescript/README.md)、[Python](python/README.md)、[Rust](rust/README.md)。
+
+workflow 调查角色需定义结束候选 schema；SDK 自动提供本机 `end` 工具及 system prompt 完成约束。有效 end 保存证据和成功回执后交付结构化候选，不额外采样结束语。父流程通过公开 SDK 读取所属调查的工具事实，再决定业务校验和阶段推进。本机业务工具不依赖 MCP；可选 MCP 适配沿用同一执行合同。无工具直接请求、generation 和 interactive 保持各自完成方式。
 
 本地验证使用 npm tarball、Python wheel/sdist 与 Rust crate；[SDK 验证与打包流程](docs/development.md#sdk-包消费与发布检查)说明独立安装、版本/schema 检查和 CI 产物。实际 registry 地址、访问权限及许可证由项目发布配置确定，本地打包不构成正式发布。
 

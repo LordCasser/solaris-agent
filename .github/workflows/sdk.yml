@@ -62,9 +62,12 @@ jobs:
           cargo test --locked --all-features
           cargo check --locked --all-features --examples
           cargo build --locked --example server
+          cargo build --locked --example workflow_contract
           ../python/.venv/bin/python scripts/check-package.py
       - name: Cross-language HTTP contract
         run: python scripts/check-http-contract.py
+      - name: Cross-language workflow contract
+        run: python scripts/check-workflow-contract.py
       - name: Build distribution artifacts
         run: |
           mkdir -p dist/sdk

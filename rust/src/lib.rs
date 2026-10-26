@@ -31,7 +31,7 @@ pub use config::{
 };
 pub use core::{
     AgentServer, Authorization, Authorizer, CredentialResolver, ServerOptions, Session, Submission,
-    WorkflowContext,
+    ToolFactsOptions, ToolValueField, WorkflowContext,
 };
 pub use error::{Error, Result};
 pub use http::{Authenticator, create_http_router};

@@ -66,6 +66,22 @@ Python MCP SHALL 通过可选 extra 与独立 `define_mcp_tool` 入口装配，�
 - **WHEN** 宿主只安装默认依赖并使用 generation 或 native tool
 - **THEN** SDK 正常装配；只有实际绑定 MCP 工具时才需要其可选客户端依赖
 
+### Requirement: Python 调查候选沿原记录交付
+
+Python SHALL 以 role 的 `end` JSON schema 装配本机结束工具，并使用原 asyncio 工具执行和持久化提交路径实现根 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md) 的调查完成合同。`WorkflowContext.investigate()` SHALL 以字典返回调查 ref、成功 end callRef 和 ToolValue 候选；无工具 request 保留文本结果。候选不得另建账本。重放校验 SHALL 验证终态引用的 call 属于相同调查、turn 和 submission，并有非错误证据及成功配对。
+
+#### Scenario: Python 恢复至原调查结束边界
+- **WHEN** end 证据、配对或调查终态已经追加，父 advance 尚未保存下一检查点
+- **THEN** 原 asyncio 状态机复用这些记录继续收尾及候选交付，不重新调用模型或创建另一个候选提交
+
+### Requirement: Python 已提交工具事实是只读投影
+
+Python SHALL 提供 `Session.tool_facts()`、`Session.read_tool_value()` 及绑定当前输入的 WorkflowContext 委托，实现根 [tool-conversations](../../../../openspec/specs/tool-conversations/spec.md) 的已提交事实合同。投影 SHALL 使用原闭合 call 的稳定 commitSeq 与 JSON 字典，不保存历史快照。参数和证据大值 SHALL 使用原 artifacts 机制，UTF-8 分片不切开字符。读取授权 SHALL 独立检查知识来源及每个工具自己的来源和验证参数，不能调用执行授权或隐式 resume。
+
+#### Scenario: 终态 session 只读打开
+- **WHEN** 宿主持有调查 ref 和原 request ID，在重启后读取固定边界的事实或值片段
+- **THEN** 公共方法按当前 read 权返回有界字典，模型与工具调用次数不变；跨 submission 引用被拒绝
+
 ### Requirement: 日志确认不依赖进程退出刷缓冲
 
 Python Journal SHALL 在完整批次已交给操作系统后才发布内存记录及确认成功，不能依赖后续 close 刷新 Python 用户态缓冲。该约束保持完整字节追加后才发布，不扩大为断电 fsync 保证。

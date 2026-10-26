@@ -73,3 +73,17 @@ python3 scripts/check-http-contract.py
 也可在命令后指定 `typescript`、`rust` 或 `python` 单独定位失败。脚本检查公开状态码与错误、接纳回执和原 ID 去重、generation 不交付正文增量、观察断开不取消业务、取消与成功先后，以及 SIGKILL 后的已完成结果和冻结请求恢复。最后比较各实现的稳定公开结果及模型调用次数。
 
 fixture 只使用临时数据卷、测试凭证和本地 HTTP；退出清理子进程及数据。它验证 generation 的共同 HTTP 边界，不替代各语言的 workflow、interactive、loop、MCP、授权竞争和日志故障测试，也不代表真实 provider 或主机断电验收。
+
+## 同一 Workflow 合同的三语言检查
+
+[check-workflow-contract.py](../scripts/check-workflow-contract.py) 将[同一组受控模型响应](../scripts/workflow-contract-cases.json)分别交给三个只使用公开 SDK 的适配程序，比较 end 完成、工具事实和重开只读行为。构建 TypeScript 及 Rust 对照示例后执行：
+
+```sh
+npm --prefix typescript run build
+cargo build --manifest-path rust/Cargo.toml --locked --example workflow_contract
+python3 scripts/check-workflow-contract.py
+```
+
+十组场景覆盖直接 end、本机取证后 end、明确工具错误、外部结果未知、参数纠正、混合及多个 end、纯文本停止、缺少 schema 和 end 授权拒绝。比较结果状态、结构化候选、调用来源、工具事实原因、模型/工具次数，以及关闭重开后读取原提交边界不触发执行。SDK 类型、内部标识及日志提交粒度不要求相同。
+
+该对照使用受控协议；各语言测试另覆盖可选 MCP 传输、取消与撤权竞争、提交中断、分页和大值。源码目录外的实际分发包消费仍独立执行，不由这个检查替代。

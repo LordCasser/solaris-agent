@@ -19,10 +19,10 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 |---|---|---|
 | [session-service](specs/session-service/spec.md) | `0.1.0` | 身份、接纳、查询、停止、持久恢复与用量 |
 | [generation-channel](specs/generation-channel/spec.md) | `0.1.0` | 单次无工具生成和完整输出 |
-| [workflow-channel](specs/workflow-channel/spec.md) | `0.1.0` | 程序检查点、稳定调用与阶段采用 |
+| [workflow-channel](specs/workflow-channel/spec.md) | `0.1.0` | 程序检查点、稳定调用、工具事实读取、end 候选与阶段采用 |
 | [interactive-channel](specs/interactive-channel/spec.md) | `0.1.0` | 队列、turn、历史和正文事件 |
 | [loop-channel](specs/loop-channel/spec.md) | `0.1.0` | 固定节拍、轮次隔离和整体停止 |
-| [tool-conversations](specs/tool-conversations/spec.md) | `0.1.0` | 工具、证据、冻结上下文和阻塞压缩 |
+| [tool-conversations](specs/tool-conversations/spec.md) | `0.1.0` | 本机/MCP 工具、结构化事实、证据、冻结上下文和阻塞压缩 |
 | [multilanguage-sdk](specs/multilanguage-sdk/spec.md) | — | 原生 SDK、接口一致性、版本治理与共同验收；不另定义数据 schema |
 
 ## Change 放在哪一层
@@ -45,6 +45,8 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 | P2 / 独立特性 | [add-loop-channel](changes/archive/2026-10-24-add-loop-channel/proposal.md) | 已验收并归档，规格已合并 |
 | P2 / 核心机制 | [add-blocking-compaction](changes/archive/2026-10-26-add-blocking-compaction/proposal.md) | 已验收并归档，规格已合并；不含手动和提前压缩 |
 | SDK / 多语言 | [add-multilanguage-sdks](changes/archive/2026-10-26-add-multilanguage-sdks/proposal.md) | 三种语言已实现并回归；共享规格与验收规则已合并 |
+| P1 / 应用接入 | [add-committed-tool-facts](changes/archive/2026-10-26-add-committed-tool-facts/proposal.md) | 三语言工具事实与有界只读已验收归档，规格已合并 |
+| P1 / 应用接入 | [add-workflow-end-tool](changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) | 三语言必备 end、提示、候选与恢复已验收归档，规格已合并 |
 
 `changes/archive/` 保留当时的提案、实现设计和验收证据，其中早期内容使用 TypeScript API。它们是历史记录，不是现在的语言实现模板；本次不改写验收结论。当前规范以 `specs/` 和各语言 `openspec/specs/` 为准。跨语言补齐和后续修复见实现矩阵，不能把早期 TypeScript 勾选外推到其他语言。[可独立消费的核心 SDK](changes/archive/2026-10-26-prepare-consumable-core-sdk/proposal.md) 已完成三语言验收并归档，公共包边界已合入当前规格。语言层五项独立架构债务已完成评估、必要实现及验收后归档，范围与限制见[实现矩阵](../docs/implementation-matrix.md#五项架构债务处理2026-10-26)及各语言 OpenSpec 入口。
 

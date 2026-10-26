@@ -146,7 +146,7 @@ test('historical loop SSE rechecks the historical round evidence after a later r
   let modelRound=0,currentTool='';
   const roundProtocol:EndpointProtocol={async *stream(request){
     if(request.payload.messages.some(message=>message.role==='tool')) {
-      yield {type:'result',text:`${currentTool} result`,stop:'stop'};
+      yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'end',name:'end',arguments:JSON.stringify({text:`${currentTool} result`})}]};
       return;
     }
     modelRound++;
@@ -174,7 +174,7 @@ test('historical loop SSE rechecks the historical round evidence after a later r
       progress:()=>({ready:true}),
       async advance(_checkpoint,ctx){
         const result=await ctx.investigate('evidence','investigator',ctx.input);
-        if(result.status==='completed')await ctx.finish(result.text);
+        if(result.status==='completed')await ctx.finish('value' in result.candidate?(result.candidate.value as {text:string}).text:'');
       },
     },
   });

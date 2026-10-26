@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use solaris_agent::{
     AgentServer, Authenticator, Authorization, Authorizer, BoundTool, ChatCompletions,
     CredentialResolver, Error, Handler, ModelStream, Protocol, Result, ServerOptions, Tool,
-    ToolContext, ToolHandler, WorkflowContext, create_http_router, define_generation_channel,
-    define_workflow_channel, hash_artifacts,
+    ToolContext, ToolFactsOptions, ToolHandler, ToolValueField, WorkflowContext,
+    create_http_router, define_generation_channel, define_workflow_channel, hash_artifacts,
 };
 use uuid::Uuid;
 
@@ -36,9 +36,38 @@ impl Handler for App {
             .investigate("lookup", "analyst", "Find the requested fact.", None)
             .await?;
         if result["status"] == "completed" {
+            let reference = result["ref"].as_str().unwrap();
+            let page = context
+                .tool_facts(reference, ToolFactsOptions::new(""))
+                .await?;
+            let facts = page["items"].as_array().unwrap();
+            assert!(
+                facts
+                    .iter()
+                    .any(|f| f["name"] == "lookup" && f["outcome"] == "succeeded")
+            );
+            let end = facts
+                .iter()
+                .find(|f| f["callRef"] == result["callRef"])
+                .unwrap();
+            assert_eq!(end["name"], "end");
+            let candidate = context
+                .read_tool_value(
+                    reference,
+                    end["callRef"].as_str().unwrap(),
+                    ToolValueField::Evidence,
+                    0,
+                    8192,
+                    page["untilCommit"].as_u64(),
+                )
+                .await?;
+            assert_eq!(
+                serde_json::from_str::<Value>(candidate["text"].as_str().unwrap()).unwrap(),
+                result["candidate"]["value"]
+            );
             context
                 .finish(
-                    result["text"]
+                    result["candidate"]["value"]["text"]
                         .as_str()
                         .ok_or_else(|| Error::new("invalid-result", 500))?,
                 )
@@ -96,7 +125,7 @@ impl Protocol for MockProtocol {
         let event = if tools {
             self.0.workflow_calls.fetch_add(1, Ordering::SeqCst);
             if has_tool_result {
-                json!({"type":"result","text":"workflow found the fact","stop":"stop"})
+                json!({"type":"result","text":"","stop":"tools","toolCalls":[{"id":"end","name":"end","arguments":"{\"text\":\"workflow found the fact\"}"}]})
             } else {
                 json!({
                     "type":"result","text":"","stop":"tools",
@@ -164,7 +193,8 @@ fn role(tools: &[&str]) -> Value {
         "model":{"endpoint":"primary","modelId":"test"},
         "instructions":"Use the supplied evidence.",
         "sampling":{"maxOutputTokens":128},
-        "tools":tools
+        "tools":tools,
+        "end":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}
     })
 }
 

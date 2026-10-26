@@ -72,3 +72,17 @@ HTTP 使用 `node:http`，返回原生 Server；SSE 用异步迭代消费 `Sessi
 - [core 职责拆分](../openspec/changes/archive/2026-10-26-separate-core-runtime-concerns/proposal.md)已实现并归档，持久记录解释与唯一校验独立于运行调度，保留单一 Journal 提交边界和 StoredSession 活动状态；本地回归、tarball 消费者、独立源码审查与共同 HTTP/SSE、SIGKILL 验证通过，共同验收见[根实现矩阵](../../docs/implementation-matrix.md)。
 
 开发命令、SDK 示例、测试文件和保留的历史证据见[开发与验证](development.md)。本页根据源码及局部 Atlas 查询核对；本次可选 MCP 包边界的执行证据另记于开发指南，不改变原历史验收归属。
+
+## 调查候选与已提交工具事实
+
+`ConversationConfig.end` 是 object 根节点的 JSON Schema。它只用于 workflow/loop 的 `investigate`；无工具 `request` 角色可以省略。channel 定义时用 Ajv 编译已提供的 schema，创建调查前检查必备定义及当前 `end` 工具权限。`end` 为 SDK 保留名，普通 native、MCP 映射和手工 ToolDefinition 注册均不能占用。`LockedModel` 随 session 保存 schema；`contextMessages` 在调查 system 中追加完成义务，`prepareRequest` 将对应本机工具放进实际请求。它自动加入调查工具列表，不受业务 `modelTools` 的收窄影响。压缩沿原不可变 system 消息及工具定义构造请求。
+
+`WorkflowRequest` 的 completed 分支保留 `text`；`WorkflowInvestigation` 的 completed 分支为 `{status, ref, callRef, candidate}`。candidate 是 `ToolFactValue`：`{value: Json}` 或 `{ref: {callRef, field, bytes, sha256}}`。小值直接交付，超过 `min(8192, maxModelOutputBytes)` 的值交付引用；分页空间不足时也可把 inline 投影为引用。引用对应现有 call 的 validated `prepared` 或 evidence，不保存另一份候选或执行账本。大的 evidence 沿 `artifacts.ts` 保存；大的参数仍读原 validated 参数记录。
+
+`investigate` 在整个批次派发前检查 `end` 独占性。混合或多个 `end` 为全批提交未执行回执；有效 `end` 走同一参数校验、预算、权限、证据及回执路径。core 先清理 batch，再从成功 `end` 提交带 `callRef` 的调查终态；下一循环优先识别既有成功 `end`，因此 batch/终态之间中断也不会再采样。父流程仍通过既有 `save`/`finish` 及 `readOutput` 进行业务采纳。正文 stop 使用 `missing-end-call`；错误纠正消费原模型/工具名额。
+
+`Session.toolFacts({requestId, investigationRef, untilCommit?, cursor?, limit?, maxBytes?})` 和 `Session.readToolValue({requestId, investigationRef, callRef, field, offset, maxBytes, untilCommit?})` 是公开只读入口；WorkflowContext 上同名方法隐含当前 requestId。Session 入口使已终结调查在重启后无需 resume 即可读取。requestId 绑定所属 submission，investigationRef 来自 `investigate` 的 ref，不是读取凭证。WorkflowContext 在异步读取前后检查自身 invocation；Session 方法只检查当前 read、来源和具体工具参数，不要求重新执行工具的权限。
+
+ToolCall 的原收尾记录新增结构化 `factStatus`/`reason` 和成功配对所在 `commitSeq`。公开 `ToolFact` 提供 `investigationRef`、`submissionId`、`callRef`、`name`、验证通过才有的 `arguments`、`outcome`、`code?`、`evidence?`、`isError?`、`commitSeq`。`outcome` 为 succeeded/failed/not-executed/cancelled/unknown；明确的 `isError` 证据与没有持久证据的外部结果未知分别记录；结果格式或大小超限也保留具体 code，但不据临时返回值声明已知结果。cancelled 表示取消收尾，不声明外部动作尚未发生。证据保留和成功配对分别表达；格式化失败或取消不会因为已有 evidence 变成 succeeded。完整性校验禁止改写已闭合 call，并验证调查终态只关联同一调查的成功 `end`。
+
+事实读取在授权等待前绑定既有不可变 Map 视图及提交序号，仅投影该边界已经闭合的 call，按 `(commitSeq, callRef)` 排序。没有新增历史快照、持久索引或查询账本。每页默认 50 条、最大 100 条；完整页 JSON 默认为 64 KiB，可配置 256..65536 字节，含 cursor 与边界元数据。ToolValue 读取返回 `{text, nextOffset, done, bytes, sha256}`，UTF-8 分片为 1..65536 字节，无法容纳一个完整字符时返回 `fact-page-too-small`，不会给出无进展分页。cursor 固定 session、submission、调查和提交边界；每次分页和值读取都复查当前来源及具体工具资源读取权。HTTP 未增加事实正文端点。

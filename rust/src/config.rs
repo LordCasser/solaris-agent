@@ -217,6 +217,9 @@ fn normalized_base(mut config: Value) -> Result<Value> {
     for tool in tools {
         let tool = tool.as_str().ok_or_else(|| invalid("invalid-tools"))?;
         identifier(tool, false)?;
+        if tool == "end" {
+            return Err(invalid("reserved-tool-name"));
+        }
         if !seen.insert(tool) {
             return Err(invalid("invalid-tools"));
         }
@@ -237,9 +240,15 @@ fn validate_role(role: &Value, channel_tools: &[Value], generation: bool) -> Res
             "context",
             "tools",
             "modelTools",
+            "end",
         ],
         "unsupported-configuration",
     )?;
+    if let Some(schema) = role.get("end") {
+        if schema["type"] != "object" || jsonschema::validator_for(schema).is_err() {
+            return Err(invalid("invalid-end-schema"));
+        }
+    }
     let model = role.get("model").ok_or_else(|| invalid("invalid-model"))?;
     keys(model, &["endpoint", "modelId"], "invalid-model")?;
     for key in ["endpoint", "modelId"] {
@@ -640,7 +649,7 @@ impl Tool {
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("invalid-tool"))?;
         identifier(name, false)?;
-        if name == "read_artifact" {
+        if matches!(name, "read_artifact" | "end") {
             return Err(invalid("reserved-tool-name"));
         }
         if !map.get("description").is_some_and(Value::is_string) {

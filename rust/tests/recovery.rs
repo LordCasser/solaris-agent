@@ -676,7 +676,9 @@ impl Handler for NeverWorkflow {
             .investigate("evidence", "analyst", "Find evidence", None)
             .await?;
         if result["status"] == "completed" {
-            context.finish(result["text"].as_str().unwrap()).await?;
+            context
+                .finish(result["candidate"]["value"]["text"].as_str().unwrap())
+                .await?;
         }
         Ok(())
     }
@@ -688,6 +690,8 @@ impl Handler for NeverWorkflow {
 fn never_workflow_channel() -> solaris_agent::Channel {
     let mut analyst = role();
     analyst["tools"] = json!(["lookup"]);
+    analyst["end"] =
+        json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]});
     define_workflow_channel(
         json!({"name":"workflow","version":"1","tools":["lookup"],"roles":{"analyst":analyst}}),
         Arc::new(NeverWorkflow),
@@ -705,7 +709,7 @@ async fn interrupted_never_tool_is_not_reexecuted_after_recovery() {
         let messages = request["payload"]["messages"].as_array().unwrap();
         let has_tool = messages.iter().any(|m| m["role"] == "tool");
         let result = if has_tool {
-            json!({"type":"result","text":"report","stop":"stop"})
+            json!({"type":"result","text":"","stop":"tools","toolCalls":[{"id":"end","name":"end","arguments":"{\"text\":\"report\"}"}]})
         } else {
             json!({"type":"result","text":"","stop":"tools","toolCalls":[{"id":"call-1","name":"lookup","arguments":"{\"key\":\"x\"}"}]})
         };
@@ -746,7 +750,7 @@ async fn interrupted_never_tool_is_not_reexecuted_after_recovery() {
             .iter()
             .any(|m| m["role"] == "tool");
         let result = if has_tool {
-            json!({"type":"result","text":"report","stop":"stop"})
+            json!({"type":"result","text":"","stop":"tools","toolCalls":[{"id":"end","name":"end","arguments":"{\"text\":\"report\"}"}]})
         } else {
             json!({"type":"result","text":"","stop":"tools","toolCalls":[{"id":"call-1","name":"lookup","arguments":"{\"key\":\"x\"}"}]})
         };

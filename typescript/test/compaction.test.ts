@@ -126,14 +126,14 @@ test('keepRecentTokens is validated against each role input budget at assembly',
 test('workflow tool investigation compacts only closed call/receipt groups and retains its internal initial task',async t=>{
   let business=0,summaries=0;
   const task='internal investigation task; retain this exact scope';
-  const channel=defineWorkflowChannel({name:'investigation',version:'1',tools:['query'],execute:{roles:{worker:{...role,tools:['query'],context:{headroomTokens:0,keepRecentTokens:500}}},initial:()=>null,async advance(_c,ctx){const r=await ctx.investigate('case','worker',task);if(r.status==='completed')await ctx.finish(r.text);}},readOutput:t=>t});
+  const channel=defineWorkflowChannel({name:'investigation',version:'1',tools:['query'],execute:{roles:{worker:{...role,tools:['query'],context:{headroomTokens:0,keepRecentTokens:500}}},initial:()=>null,async advance(_c,ctx){const r=await ctx.investigate('case','worker',task);if(r.status==='completed')await ctx.finish(('value' in r.candidate?(r.candidate.value as {text:string}).text:''));}},readOutput:t=>t});
   const sent:ModelPayload[]=[];
   const f=await setup(t,{channels:[channel],endpoints:[compactEndpoint],tools:[defineTool({...query(),execute:()=>({data:'evidence '+ 'x'.repeat(3500)})})],protocol:{async *stream(r){
     sent.push(r.payload);
     if(isSummary(r.payload)){summaries++;yield {type:'result',text:summaryText+'\n[ref:call1]',stop:'stop'};return;}
     business++;
     if(business<=5)yield {type:'result',text:'',stop:'tools',toolCalls:[{id:`call${business}`,name:'query',arguments:'{"caseId":"42"}'}]};
-    else yield {type:'result',text:'done',stop:'stop'};
+    else yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'end',name:'end',arguments:'{"text":"done"}'}]};
   }}});
   const s=await f.create();assert.deepEqual(await(await s.submit({requestId:'case',content:'case'})).wait(),{status:'completed',output:'done'});
   assert.ok(summaries>=1);
@@ -144,7 +144,7 @@ test('workflow tool investigation compacts only closed call/receipt groups and r
     for(const message of payload.messages){if(message.role==='assistant')for(const call of message.toolCalls??[])pending.add(call.id);if(message.role==='tool')assert.equal(pending.delete(message.callId),true);}
     assert.equal(pending.size,0);
   }
-  assert.equal(values(await f.records(s.sessionId),'call:').length,5);
+  assert.equal(values(await f.records(s.sessionId),'call:').length,6);
 });
 
 test('a complete replacement exactly at the input budget is rejected',async t=>{

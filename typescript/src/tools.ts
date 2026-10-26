@@ -43,7 +43,7 @@ export function argumentParser<A extends Json>(parameters: ModelTool['parameters
 export function defineTool<A extends Json = Json, R extends Json = Json>(config: ToolConfig<A,R>): ToolDefinition<A,R> {
   keys(config,['name','description','parameters','parallel','replay','sources','maxModelOutputBytes','parseArguments','execute','toModel']);
   validChannel(config.name);
-  if(config.name==='read_artifact')throw new ServiceError('reserved-tool-name');
+  if((config.name==='read_artifact'||config.name==='end'))throw new ServiceError('reserved-tool-name');
   if(config.parallel!==undefined&&config.parallel!==false)throw new ServiceError('unsupported-tool-parallelism');
   if(typeof config.description!=='string'||typeof config.parseArguments!=='function'||typeof config.execute!=='function'||(config.toModel!==undefined&&typeof config.toModel!=='function'))throw new ServiceError('invalid-tool');
   if(config.replay!==undefined&&!['safe','never'].includes(config.replay))throw new ServiceError('invalid-tool-replay');
@@ -78,4 +78,9 @@ export function boundedText(text:string, limit:number, reference?:string):string
   let end=remaining;
   while(end>0&&(bytes[end]&0xc0)===0x80)end--;
   return bytes.subarray(0,end).toString('utf8')+suffix;
+}
+
+export function endTool(parameters:ModelTool['parameters']):ToolDefinition {
+  return {name:'end',description:'Submit the current investigation candidate and finish it. Call end alone.',parameters,
+    replay:'safe',sources:[],parseArguments:argumentParser(parameters,value=>json(value) as Json),execute:args=>({data:args})};
 }

@@ -83,3 +83,19 @@ Rust 的 [运行时](../rust/tests/runtime.rs)、[压缩与工具恢复](../rust
 最终同轮 [HTTP 检查](../scripts/check-http-contract.py) 三语言 **13 组稳定结果一致**，覆盖 generation 的 HTTP/SSE、接纳去重、观察断开、取消顺序、截断输出及 SIGKILL 后已完成结果和冻结请求恢复。该检查不扩展为所有 channel 的行为等价证明或真实 provider 验收。
 
 `check-release.py --tag v0.1.0` 通过，错误 tag `v0.2.0` 按预期拒绝。CI YAML、构建路径和包消费顺序已审查，实际 npm tarball、wheel/sdist、crate 已生成至本地 `dist/sdk/`；未在远端执行 GitHub Actions。归档后当前根层/语言层规格 **10/10** strict 通过，根目录 7 项归档任务完成检查通过；176 篇 Markdown 的 822 个本地文件链接及代码围栏检查通过，`git diff --check` 无错误。最终清理本项目 Rust `target/`，释放约 **5.9 GiB**，保留锁文件和全局依赖缓存。
+
+## Workflow 工具事实与 end 交付（2026-10-26）
+
+[add-committed-tool-facts](../openspec/changes/archive/2026-10-26-add-committed-tool-facts/proposal.md) 与 [add-workflow-end-tool](../openspec/changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) 完成三语言实现、独立对抗复核和实际分发包消费后归档。共同规格定义本机/MCP 一致的执行事实、有界只读、必备 end、自动完成提示、候选关联与停止/恢复；语言层规格与 docs 分别描述类型、协程、所有权和持久提交机制。以下记录不改写前文历史计数。
+
+| 实现 | 最终回归 | 实际包消费者 |
+|---|---|---|
+| TypeScript | `npm test` **205/205**，`npm run check` 通过 | 真实 tarball **1/1**；默认无 MCP 与安装可选 peer 后的受控 HTTP MCP，取证、end、公开事实/值读取、重开只读 |
+| Python | pytest **160 项**通过，含 **42 项**新调查/事实测试 | 从 sdist 构建 wheel，源码外干净 venv；默认无 MCP 的 Sentinel 形态三阶段流程及 MCP extra 均通过，父流程按候选和事实门控 |
+| Rust | 默认 **95 项**／MCP **100 项**通过，含 3 项 compile-fail doctest；server/workflow 示例构建及 fmt 通过 | 实际 `.crate` 解包至源码外，默认 **2 项**／MCP **3 项**消费者通过 |
+
+最终同轮 [workflow 检查](../scripts/check-workflow-contract.py) **10 组**场景全部通过；[HTTP 检查](../scripts/check-http-contract.py) **13 组**稳定结果三语言一致。前者覆盖直接 end、本机取证、明确失败、结果未知、无效参数纠正、混合/多个 end、文本停止、缺少 schema、拒绝 end，同时比较真实提示/工具定义、候选来源、调用次数与重开后的固定事实边界。分页、撤权、停止和各提交边界恢复由原生测试补足，具体修复见[审查记录](native-sdk-audit.md#workflow-end-与工具事实复核初始-010)。
+
+整体、三语言包及共同 schema 仍为初始 **0.1.0**。已生成最新 `dist/sdk/` 产物，核对其中 TypeScript 构建文件、Python 源码及 Rust 源码与最终实现一致；本地打包不构成正式发布。验证后已清理本项目 Rust `target/`，保留 Cargo.lock、分发产物及全局依赖缓存。本轮只记录受控模型/native/MCP 与本地进程恢复，没有扩展真实联调范围。
+
+归档后，根层及语言层当前规格 **10/10** strict 校验通过；根目录 **9 项**、语言目录合计 **9 项**归档任务完成检查通过。两个新增 change 归档前均通过 strict 校验，由 OpenSpec 合并共 **9 项**新增 requirement。185 篇 Markdown 的 897 个本地文件链接检查通过，`git diff --check` 无错误，`check-release.py --tag v0.1.0` 确认三种包/锁文件和六项共同 schema 映射一致。

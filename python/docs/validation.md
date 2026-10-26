@@ -66,3 +66,33 @@ python/.venv/bin/python -m pytest -q python/tests
 cd python && .venv/bin/python scripts/check-package.py
 # 从标准 sdist 构建 0.1.0 wheel，干净 venv 非 editable 安装及默认 consumer 验证通过
 ```
+
+## 2026-10-26：已提交工具事实与调查 end
+
+实现根 [add-committed-tool-facts](../../openspec/changes/archive/2026-10-26-add-committed-tool-facts/proposal.md) 与 [add-workflow-end-tool](../../openspec/changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) 的 Python 路径。role.end 锁定 JSON schema，本机 end 沿原执行、证据、配对及停止门完成调查；公开 Session/WorkflowContext 只读事实与分片读取使用原闭合 call 的 commitSeq、验证参数及证据，不依赖私有日志消费或新增账本。原 workflow 恢复测试已改为 end 候选，原直接 request、interactive 与 generation 行为保留。
+
+[test_tool_facts_end.py](../tests/test_tool_facts_end.py) 的 42 项新增测试覆盖：workflow 和 loop 首次 end 无额外采样；schema/prompt 装配隔离与 modelTools 自动保留；缺少 schema、普通文本结束、非法参数、混合或多个 end 全量未执行配对及原额度纠正；本机及受控 MCP 的成功/明确错误；大参数与候选附件、完整 JSON 分片还原、固定边界分页、较小页将 inline 改为 ref、范围与游标错误；按两个工具各自来源检查当前 read 权、撤权和跨输入拒绝；证据、回执、调查终态和父检查点四个持久边界恢复；证据后取消保留证据但不成功、child 终态后父取消不发布业务结果、回执后撤销 end 权限不提交调查成功；从派发前到调查终态前七个 end 权限检查点分别注入拒绝与未知，明确拒绝保持结构化状态和配对，未知阻塞并复用原调用恢复；调查较早期限在最后 end 授权等待中到达时，提交锁内按 deadline 取消；授权未知阻塞并仅在显式 resume 后继续原 key/deadline；损坏终态与 call 关联被拒绝；阻塞压缩保留 end schema 与 system 义务。Session 终态重开只读不采样、不执行、不 resume。
+
+另一个真实子进程测试在 end 已完成、父检查点尚未保存时直接 SIGKILL，不调用 close。重开从公共 tool_facts 读取相同边界、callRef 和原候选，然后显式 resume 完成父业务结果，模型调用保持零。该实验只覆盖进程终止；没有逐提交 fsync、内核故障或断电实验。
+
+最终命令与证据：
+
+```sh
+cd python
+.venv/bin/python -m pytest -q tests
+# 160 passed in 6.16s
+.venv/bin/python scripts/check-package.py
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl
+.venv/bin/python scripts/check-package.py --mcp
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl (with MCP extra)
+openspec validate --all --strict --no-interactive
+# spec/native-runtime: 1 passed, 0 failed
+
+cd ..
+python/.venv/bin/python scripts/check-workflow-contract.py python
+# 1 implementations: 10 workflow scenarios passed
+```
+
+wheel 从 sdist 构建后安装到源码目录外的新 venv，移除 PYTHONPATH。默认路径明确确认未安装 MCP；公开 SDK 完成三阶段调查，每阶段先成功本机 lookup 再 end，父流程逐阶段读取事实并保存检查点，6 次模型采样、3 次该流程的工具执行；关闭重开读取三个原调查边界不增加调用。MCP extra 路径另外通过已安装 wheel 的官方 MCP 类型和受控 ClientSession 完成 lookup→end→父业务校验。该记录是受控 MCP，不是远端业务 MCP、provider、真实 IAM 或容器验收。
+
+版本保持 `0.1.0`，没有正式发布。公开调查结果由 text 改为 ToolValue 候选，宿主需添加 end schema 并改用 candidate。内部 call 新增结构化结果、commitSeq 和可选参数附件，不提供旧内部格式兼容层；部署仍须以准确 implementation_hash 标识原代码。两个根 change 的跨语言验收及归档由根任务单独记录。

@@ -90,3 +90,27 @@ openspec validate --all --strict --no-interactive
 2026-10-26 初始 `0.1.0` 包边界验收：`cargo test --locked` **80 项**、`cargo test --locked --all-features` **84 项**通过，计数包含私有模块的 3 个编译失败文档测试。默认 examples 检查、格式检查与 diff 检查通过。实际 `.crate` 解包后的独立消费者使用默认配置通过 **2 项**、MCP 配置通过 **3 项**，覆盖公开 trait、generation、workflow/native tool、关闭重开及恢复、原 ID 幂等重试和 MCP 根入口。测试只使用本地 fixture，没有发布到 registry。
 
 Rust 验证结束及时清理本次产生的项目 `target/` 编译残留，保留 `Cargo.lock` 和全局 Cargo 缓存。若 target 在任务开始前已有文件或其他进程正在构建，先确认产物归属，不能删除他人验证结果。只做文档检查时不构建，也不顺手清理既有 target。
+
+## 调查 end 与工具事实验证（2026-10-26）
+
+`tests/tool_facts_end.rs` 验证本机 end 首轮完成、无 schema/纯文本失败、无效参数纠正、混合/多个 end 全部配对且零副作用、loop 继承、大参数/证据分片、固定提交位置和跨 submission 拒绝、读取撤权、终态重开只读。证据保存后阻塞授权的受控竞争覆盖取消与 end 撤权；权限未知覆盖阻塞、原接纳输入与显式恢复。
+
+恢复验证将已关闭 journal 保留到证据、配对、调查终态三个完整提交前缀，再重开并显式恢复，检查候选身份和一次模型调用不变；其中调查终态前缀也覆盖父 handler 尚未保存 finish 的边界。重开时提供不同结束 schema，原候选仍按保存定义读取。这些是提交边界重放测试；实际磁盘失败与不发布内存的验证仍由 journal/storage 单元测试承担，不把截取前缀描述为真实磁盘故障。
+
+启用 MCP 后，同文件通过本地 RMCP HTTP fixture 调用工具，再通过本机 end 完成，验证与本机工具相同的参数、证据和事实。该 fixture 不代表真实业务 MCP 或模型服务联调。`tests/public_api.rs` 在父 handler 中只用 crate root API 读取事实与候选原值，供 `scripts/check-package.py` 从实际 `.crate` 分发产物运行默认/MCP 外部消费验证。
+
+根 `scripts/workflow-contract-cases.json` 的 10 组共同受控响应由 `examples/workflow_contract.rs` 消费：
+
+```sh
+cargo build --locked --example workflow_contract
+cd ..
+python3 scripts/check-workflow-contract.py rust
+```
+
+适配器只通过公开 API 取数，比较调用次数、成功候选来源、结构化工具状态、schema/system 义务与关闭重开后的事实。它不读取根 expected 来决定响应，也不把普通文本改装为 end。
+
+本轮最终验证：`cargo test --locked` 95 项、`cargo test --locked --features mcp` 100 项通过（均含 3 项 crate 私有模块 compile-fail doctest）；新调查/事实测试分别为 15/16 项。`cargo build --locked --example server --example workflow_contract`、`cargo fmt --check`、Rust OpenSpec strict（1/1）、更新文档相对链接与 `git diff --check` 通过。共同 workflow fixture 的 10 项 Rust 响应全部匹配。实际 `solaris-agent-0.1.0.crate` 解包后的源码外 consumer 默认 2 项/MCP feature 3 项通过，使用公开事实和值读取入口；本次仍是初始 0.1.0 本地分发验证，没有正式发布或真实 provider 联调。
+
+独立对抗复核另外补充三个定点回归：父期限尚未到达、最后 end 授权跨过子期限时仍按 deadline 取消；格式化完成后的最后配对授权被撤销时，保存明确失败配对且不出现 unclosed-tool-batch；无结果证据时保留 invalid-tool-result/tool-evidence-too-large 的结构化原因及 unknown 结果状态。
+
+end 当前工具授权的 8 个位置均有覆盖：出生检查，以及其后 7 个检查位置的 Denied/Unknown 共 14 组交错；Denied 先配对再失败，Unknown 保持未终态并沿原调用显式恢复，所有恢复仍只采样一次。

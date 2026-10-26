@@ -77,6 +77,8 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
         raise ServiceError("invalid-tools")
     for tool in tools:
         identifier(tool)
+        if tool == "end":
+            raise ServiceError("reserved-tool-name")
     if not isinstance(knowledge, (list, tuple)):
         raise ServiceError("invalid-knowledge")
     for item in knowledge:
@@ -96,7 +98,7 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
     for key, value in config["limits"].items():
         positive(value, key == "headroomTokens")
     for role in ([generate] if kind == "generation" else config["roles"].values()):
-        _keys(role, {"model", "instructions", "sampling", "context", "tools", "modelTools"})
+        _keys(role, {"model", "instructions", "sampling", "context", "tools", "modelTools", "end"})
         model = role.get("model")
         _keys(model, {"endpoint", "modelId"})
         if not all(isinstance(model.get(key), str) and model[key] for key in ("endpoint", "modelId")):
@@ -112,6 +114,14 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
             if key not in ("headroomTokens", "keepRecentTokens"):
                 raise ServiceError("unsupported-configuration")
             positive(value, key == "headroomTokens")
+        if "end" in role:
+            from jsonschema import Draft202012Validator
+            if kind not in ("workflow", "loop") or not isinstance(role["end"], dict) or role["end"].get("type") != "object":
+                raise ServiceError("invalid-end-schema")
+            try:
+                Draft202012Validator.check_schema(role["end"])
+            except Exception:
+                raise ServiceError("invalid-end-schema") from None
         selected = role.get("tools", [])
         visible = role.get("modelTools", selected)
         if (kind == "generation" and (selected or visible)) or not set(visible) <= set(selected) <= set(tools):

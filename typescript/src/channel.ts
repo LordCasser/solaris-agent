@@ -1,5 +1,6 @@
 import type { GenerationConfig, GenerationChannel, WorkflowConfig, WorkflowChannel, LoopConfig, LoopChannel, InteractiveConfig, InteractiveChannel, ConversationConfig, Json, Endpoint } from './types.js';
 import { freeze, json, keys, positive, ServiceError, validChannel } from './util.js';
+import { argumentParser } from './tools.js';
 
 export function defineGenerationChannel<I extends Json = string, O extends Json = Json>(config: GenerationConfig<I, O>): GenerationChannel<I, O> {
   keys(config, ['name','version','instructions','knowledge','generate','limits','parseInput','renderInput','readOutput']);
@@ -61,8 +62,10 @@ function conversationChannel(config:Pick<InteractiveConfig,'name'|'version'|'ins
   for(const [key,value] of Object.entries(config.limits??{})) {if(key==='headroomTokens'&&value===0)continue;positive(value);}
 }
 function conversationConfig(role:ConversationConfig,channelTools:readonly string[]) {
-  keys(role,['model','instructions','sampling','context','tools','modelTools']);
-  const {tools=[],modelTools=tools,...model}=role;toolNames(tools);toolNames(modelTools);
+  keys(role,['model','instructions','sampling','context','tools','modelTools','end']);
+  const {tools=[],modelTools=tools,end,...model}=role;
+  if(end!==undefined) {try {argumentParser(end,value=>json(value) as Json);}catch {throw new ServiceError('invalid-end-schema');}}
+  if(tools.includes('end')||modelTools.includes('end'))throw new ServiceError('reserved-tool-name');toolNames(tools);toolNames(modelTools);
   if(tools.some(t=>!channelTools.includes(t))||modelTools.some(t=>!tools.includes(t)))throw new ServiceError('tool-outside-channel');
   defineGenerationChannel({name:'role',version:'1',generate:model,readOutput:text=>text});
 }

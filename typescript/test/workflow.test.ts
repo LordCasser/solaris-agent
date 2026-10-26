@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
 import { defineTool, ModelError, defineWorkflowChannel } from '../src/index.js';
 import type { EndpointProtocol, ModelPayload, WorkflowContext } from '../src/index.js';
-import { setup, workflow, owner, protocol, query, endpoint, values, deferred, until } from './workflow-fixture.js';
+import { setup, workflow, owner, protocol, query, endpoint, values, deferred, until, endResult } from './workflow-fixture.js';
 import { readHistory } from '../src/history.js';
 
 test('fixed workflow adopts a closed investigation and persists only program progress',async t=>{
@@ -21,7 +21,7 @@ test('fixed workflow adopts a closed investigation and persists only program pro
   assert.equal((await s.submit({requestId:'case',content:'changed'})).created,false);
   const records=await f.records(s.sessionId);const [c]=values(records,'conversation:');
   assert.equal(values(records,'conversation:').length,1);assert.equal(c.input.turnId,c.turn.id);assert.equal(c.turn.terminal.status,'completed');
-  assert.equal(readHistory(records,{id:c.id,count:c.messageCount}).filter(m=>m.role==='tool').length,1);
+  assert.equal(readHistory(records,{id:c.id,count:c.messageCount}).filter(m=>m.role==='tool').length,2);
   assert.equal(values(records,'request:').length,3);
   assert.equal(values(records,'call:')[0].attempts,1);
 });
@@ -38,8 +38,8 @@ test('a serial batch pairs disallowed names and malformed or unauthorized argume
   const f=await setup(t,{tools:[tool],protocol:p,authorize:a=>!(a.action==='tool'&&a.tool?.arguments&&(a.tool.arguments as any).caseId==='denied')});
   const session=await f.create();assert.equal((await(await session.submit({requestId:'q',content:'x'})).wait()).status,'completed');
   assert.equal(executions,2);assert.equal(peak,1);assert.deepEqual(order,['one','two']);
-  const calls=values(await f.records(session.sessionId),'call:');assert.equal(calls.length,5);
-  assert.deepEqual(calls.map(c=>c.outcome),['failed','failed','failed','completed','completed']);assert.ok(calls.every(c=>c.message));
+  const calls=values(await f.records(session.sessionId),'call:');assert.equal(calls.length,6);
+  assert.deepEqual(calls.map(c=>c.outcome),['failed','failed','failed','completed','completed','completed']);assert.ok(calls.every(c=>c.message));
 });
 
 test('cancellation closes a non-cooperative tool; its late result cannot publish evidence or progress',async t=>{
@@ -105,7 +105,7 @@ test('tool schema wire wrappers count toward the context budget before sampling'
   let payload:ModelPayload|undefined;
   const probe=await setup(t,{channels:[workflow({tools:names})],tools,protocol:{async *stream(r){
     if(r.payload.tools)payload=r.payload;
-    yield {type:'result',text:'conclusion',stop:'stop'};
+    if(r.payload.tools?.length)yield endResult('conclusion');else yield {type:'result',text:'report',stop:'stop'};
   }}});
   const first=await probe.create();assert.equal((await(await first.submit({requestId:'q',content:'x'})).wait()).status,'completed');
   assert.ok(payload);
@@ -114,7 +114,7 @@ test('tool schema wire wrappers count toward the context budget before sampling'
   let sampled=0;
   const f=await setup(t,{channels:[workflow({tools:names,limits:{headroomTokens:0}})],tools,
     endpoints:[{...endpoint,models:[{id:'text',contextTokens:budget+payload.maxOutputTokens,maxOutputTokens:1024}]}],
-    protocol:{async *stream(){sampled++;yield {type:'result',text:'conclusion',stop:'stop'};}},
+    protocol:{async *stream(){sampled++;yield endResult('conclusion');}},
   });
   const session=await f.create();
   assert.deepEqual(await(await session.submit({requestId:'q',content:'x'})).wait(),{status:'failed',code:'context-budget'});

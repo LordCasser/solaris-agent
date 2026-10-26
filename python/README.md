@@ -39,6 +39,8 @@ python scripts/check-package.py
 
 脚本默认只安装 SDK 运行依赖；需要额外验证 MCP 安装时运行 `python scripts/check-package.py --mcp`。
 
+workflow / loop 调查的 role 必须提供 `end` object JSON schema；SDK 自动装配本机 end 与完成提示。`context.investigate()` 成功返回 `ref`、`callRef` 和结构化 `candidate`，父流程通过 `context.tool_facts()` 校验已提交工具事实后再推进。大值由 `read_tool_value()` 分段读取；Session 也提供这两个只读入口，终态重开不触发执行。无工具 `request()` 保留 text 结果。配置与消费示例见[开发指南](docs/development.md)，验证范围见[验证记录](docs/validation.md)。
+
 ## 示例
 
 受控模型的 generation 流程不访问网络，可直接运行：

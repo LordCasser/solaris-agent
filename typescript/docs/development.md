@@ -144,15 +144,23 @@ const channel = defineWorkflowChannel<string, string, Checkpoint>({
     return text;
   },
   execute: {
-    roles: { investigator: { ...model, tools: ['case_lookup'] }, reporter: model },
+    roles: { investigator: { ...model, tools: ['case_lookup'], end: {
+      type: 'object', properties: { conclusion: { type: 'string' } },
+      required: ['conclusion'], additionalProperties: false,
+    } }, reporter: model },
     initial: () => ({ phase: 'investigate' }),
     progress: checkpoint => ({ phase: checkpoint.phase }),
     async advance(checkpoint, ctx) {
       if (checkpoint.phase === 'investigate') {
         const answer = await ctx.investigate('evidence', 'investigator', ctx.input);
         if (answer.status === 'working') return;
-        if (!answer.text.trim()) throw new Error('Missing conclusion');
-        await ctx.save({ phase: 'report', conclusion: answer.text });
+        if (!('value' in answer.candidate)) throw new Error('Read the candidate reference before adoption');
+        const candidate = answer.candidate.value as { conclusion: string };
+        const facts = await ctx.toolFacts({ investigationRef: answer.ref });
+        if (!facts.items.some(fact => fact.name === 'case_lookup' && fact.outcome === 'succeeded')) {
+          throw new Error('Missing successful case evidence');
+        }
+        await ctx.save({ phase: 'report', conclusion: candidate.conclusion });
       } else {
         const answer = await ctx.request('report', 'reporter', checkpoint.conclusion);
         if (answer.status === 'working') return;
@@ -165,7 +173,7 @@ const channel = defineWorkflowChannel<string, string, Checkpoint>({
 
 只有 investigate 创建 conversation，并与唯一 included 输入、turn 同批保存。request 是无工具请求，不创建主 conversation，也不接受带 tools/modelTools 的角色。workflow 可配置 `parseInput` 返回业务 JSON，材料由 advance 显式传给 request/investigate，不使用 generation 的 renderInput。
 
-两种调用都返回 `{status: 'working', ref}` 或 `{status: 'completed', ref, text}`。working 表示本次 advance 应退出；运行时处理调用后重新进入原检查点。ref 供内部追溯，不是新增公开资源或读取凭证。key 最长 64 字符，允许字母、数字、下划线、连字符和点；同一 key 不能跨请求/调查、阶段、角色、材料或有效期限复用。冲突报 workflow-key-conflict，不悄悄创建新工作。调查可传入较早的绝对 deadlineAt，不能延长原 submission 期限；应从已保存检查点取得这个值，不在每次进入时重新计算。
+两种调用进行中都返回 `{status: 'working', ref}`；request 完成返回 `{status: 'completed', ref, text}`，investigate 完成返回 `{status: 'completed', ref, callRef, candidate}`。调查必须配置角色的 `end` schema；SDK 自动追加 system 完成义务并装配同名本机工具，模型必须独立调用它。candidate 的 inline 值或引用来自原工具 evidence，父流程自行校验业务条件。上例只读取第一页；多次取证的业务应按 cursor 继续读取以覆盖全部事实。working 表示本次 advance 应退出；运行时处理调用后重新进入原检查点。ref 供内部追溯，不是新增公开资源或读取凭证。key 最长 64 字符，允许字母、数字、下划线、连字符和点；同一 key 不能跨请求/调查、阶段、角色、材料或有效期限复用。冲突报 workflow-key-conflict，不悄悄创建新工作。调查可传入较早的绝对 deadlineAt，不能延长原 submission 期限；应从已保存检查点取得这个值，不在每次进入时重新计算。
 
 每个检查点至多处理一个调用。save/finish 要求程序先取得已收尾的结果；ctx 在 advance 退出、取消、阻塞或关闭后失效。阶段验证在 advance 中完成，外部 I/O 只走受控 request/investigate。initial、progress、readOutput 均为同步纯函数；progress 与检查点同批保存，观察直接读取 `progress.details`。finish 保存候选后，由运行时执行 readOutput 并提交终态；等待最终结果用 receipt.wait，不把 finish 返回当作已公开成功。最终状态与最后保存的阶段投影分别表达，不自动改写业务进度字段。
 
@@ -329,3 +337,17 @@ P0 的关闭句柄、恢复竞争、SSE 重新认证与心跳回归继续通过�
 [手动脚本](../scripts/check-bigmodel.mjs) 从 BIGMODEL_API_KEY 环境变量读取凭证；不自行读取 Grow 配置，也不加入 npm test 或 Docker 构建。脚本先做三种原始协议探测，再测试 P0；`--service-only` 只测试 P0。运行前先在 `typescript/` 执行 `npm run build`，凭证由受控环境提供，输出仅含脱敏状态、结束标志和用量。P0 的 endpoint 使用 `outputLimitField: 'max_tokens'`；本次未验证默认 max_completion_tokens 在该 endpoint 上的行为。
 
 Messages 和 Responses 此次仅验证入口与流式格式，没有新增产品协议、配置类型或重试层；C-09 仍按后续独立增量实施。模型额度依据[官方模型说明](https://docs.bigmodel.cn/cn/guide/models/vlm/glm-5.3-flash)配置，测试未触及上下文上限。
+
+## 2026-10-26 调查 end 与公开事实验收
+
+本次 `add-committed-tool-facts`、`add-workflow-end-tool` 的 TypeScript 实现通过 `npm test` 205/205、`npm run check` 和 `npm run test:package` 1/1。包、整体和共同 schema 保持初始 `0.1.0`。这是首次正式发布前的破坏性收敛：宿主需为 investigate 角色增加 `end` schema，改为读取 candidate/callRef；旧内部调查收尾记录不提供兼容解释或自动迁移。request、generation 与 interactive 保持各自原结果类型和行为。
+
+[tool-facts-end.test.ts](../test/tool-facts-end.test.ts) 覆盖首响应 end 仅一次采样、冻结提示/schema、modelTools 自动保留 end、缺少/非法 schema、保留名、无效参数、混合/多个 end 的全批未执行回执、纯文本 stop、明确失败与未知外部结果、固定提交分页、完整页字节上限、参数/证据 UTF-8 引用读取、跨 request/调查与 boundary 拒绝、单工具来源隔离、授权等待期间关闭服务拒绝空页/正文、撤权、权限未知阻塞后显式恢复、取消时保留证据及父流程采纳前停止。调用已登记但结果因格式或大小不能持久保存时，事实保留具体 code 并表示 unknown，不声称已取得可信结果或成功。
+
+end 的 evidence、配对回执、batch 清理、调查终态、父流程 candidate 五个提交边界分别用已提交日志前缀模拟重开。每次显式恢复均读取原候选，原模型采样次数保持一次；evidence 尚未配对时事实页为空。原有 [workflow-recovery.test.ts](../test/workflow-recovery.test.ts) 继续以真实子进程 SIGKILL 验证 native 工具执行登记、证据及父检查点边界，safe/never 的再次执行策略、身份、次数与原期限保持。
+
+[workflow-mcp.test.ts](../test/workflow-mcp.test.ts) 在受控 HTTP MCP 服务上完成取证、end 和公开事实读取；MCP 调用一次，调查两次模型响应后直接交付父流程，下一次采样仅来自显式 request 的报告角色。[compaction.test.ts](../test/compaction.test.ts) 的调查压缩样例也使用 end，保留完成约束及工具预算。loop 的调查 fixtures 使用同一候选路径，原历史、调度和停止验证继续通过。
+
+[package.test.ts](../test/package/package.test.ts) 使用真实 `npm pack` tarball，在源码目录外的临时 consumer 安装并运行。未安装 MCP 时完成 generation、native 取证、end、事实/值读取与重启，并检查公开声明；确认没有自动安装 MCP。显式安装 optional peer 后，另启动本地 HTTP MCP fixture，经 `solaris-agent/mcp` 完成一次取证、end 候选及重开只读验证，模型调用两次、MCP 动作一次。consumer 在自身依赖目录严格编译新结果与事实类型，临时包、数据和服务均清理。
+
+跨语言相同模型脚本由根 [workflow-contract-cases.json](../../scripts/workflow-contract-cases.json) 驱动，TypeScript 适配器 [workflow-contract-runner.ts](../test/workflow-contract-runner.ts) 只使用公开 SDK。构建后在根运行 `python scripts/check-workflow-contract.py typescript`，10/10 个场景通过：直接 end、本机取证、明确工具失败、未知结果、参数纠正、混合批次、多个 end、文本停止、缺少 schema 和拒绝 end。适配器核对实际 schema/system 义务、候选 callRef、模型/工具次数、重开边界稳定与读取不采样；三语言比较由根验收记录汇总。本轮均为受控模型/native/MCP 测试，未新增真实模型 provider 或业务 MCP 联调记录。

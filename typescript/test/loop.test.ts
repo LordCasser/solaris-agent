@@ -82,7 +82,7 @@ test('cancel wins against a trigger waiting for authorization and cannot be undo
 test('cancel after admission stops the active child and rejects late completion',async t=>{
   let entered=false;const gate=deferred();
   const f=await setup(t,{channels:[loop({intervalMs:100_000,execute:{roles:{analyst:role},initial:()=>null,async advance(_,ctx){
-    const result=await ctx.investigate('child','analyst','fixed');if(result.status==='completed')await ctx.finish(result.text);
+    const result=await ctx.investigate('child','analyst','fixed');if(result.status==='completed')await ctx.finish('value' in result.candidate?(result.candidate.value as {text:string}).text:'');
   }}})],protocol:{async *stream(){entered=true;await gate.promise;yield {type:'result',stop:'stop',text:'late'};}}});
   const s=await f.create();const receipt=await s.submit({requestId:'start',content:'fixed'});await until(()=>entered);
   assert.equal((await s.abort()).status,'stopped');gate.resolve();await setImmediate();
@@ -134,9 +134,9 @@ test('later initialization errors block without partial input; first failure doe
 test('current and historical rounds authorize their own retained evidence',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:anchor});let denied='';
   const f=await setup(t,{channels:[loop({tools:['query'],execute:{roles:{analyst:{...role,tools:['query']}},initial:()=>null,async advance(_,ctx){
-    const r=await ctx.investigate('child','analyst',String(ctx.scheduledAt));if(r.status==='completed')await ctx.finish(r.text);
+    const r=await ctx.investigate('child','analyst',String(ctx.scheduledAt));if(r.status==='completed')await ctx.finish(('value' in r.candidate?(r.candidate.value as {text:string}).text:''));
   }}})],tools:[defineTool(query())],authorize:a=>!(a.action==='read'&&a.tool?.arguments&& (a.tool.arguments as {caseId:string}).caseId===denied),protocol:{async *stream(r){
-    if(r.payload.messages.some(m=>m.role==='tool')){yield {type:'result',stop:'stop',text:'done'};return;}
+    if(r.payload.messages.some(m=>m.role==='tool')){yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'end',name:'end',arguments:'{"text":"done"}'}]};return;}
     const material=r.payload.messages.at(-1)!.content;
     yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'x',name:'query',arguments:JSON.stringify({caseId:material})}]};
   }}});

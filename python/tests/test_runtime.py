@@ -201,13 +201,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         tool = define_tool(name="lookup", description="Look up evidence.",
                            parameters={"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]},
-                           replay="safe", sources=["records"], execute=lambda _args: {"finding": "observed"})
+                           replay="safe", sources=["records"], execute=lambda _args, _context: {"data": {"finding": "observed"}})
 
         async def advance(checkpoint, context):
             if checkpoint["phase"] == 0:
                 result = await context.investigate("evidence", "analyst", context.input["prompt"])
                 if result["status"] == "completed":
-                    await context.save({"phase": 1, "evidence": result["text"]})
+                    await context.save({"phase": 1, "evidence": result["candidate"]["value"]["report"]})
                     checkpoint_saved.set()
                     await gate.wait()
             else:
@@ -217,7 +217,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         workflow = define_workflow_channel(
             name="workflow", version="1", tools=["lookup"],
-            roles={"analyst": {**ROLE, "tools": ["lookup"]}, "reporter": ROLE},
+            roles={"analyst": {**ROLE, "tools": ["lookup"], "end": {"type": "object", "properties": {"report": {"type": "string"}}, "required": ["report"]}}, "reporter": ROLE},
             initial=lambda _value: {"phase": 0}, progress=lambda cp: {"phase": cp["phase"]},
             parse_input=lambda value: value,
             advance=advance, read_output=lambda text, _input: {"report": text},
@@ -229,7 +229,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             payload = request["payload"]
             if payload.get("tools"):
                 if any(message["role"] == "tool" for message in payload["messages"]):
-                    yield {"type": "result", "text": "finding confirmed", "stop": "stop"}
+                    yield {"type": "result", "text": "", "stop": "tools", "toolCalls": [{"id": "end-call", "name": "end", "arguments": '{"report":"finding confirmed"}'}]}
                 else:
                     tool_calls += 1
                     evidence_started.set()

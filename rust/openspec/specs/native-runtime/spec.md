@@ -103,3 +103,21 @@ Rust 运行时 SHALL 以具名 struct 表达模型 attempt 的必需字段，以
 #### Scenario: 损坏 attempt 被拒绝
 - **WHEN** attempt 缺少必需字段、字段类型或 outcome 非法、失败缺少错误字段、非失败状态带有错误专属字段，或记录 key 与 requestRef/number 不一致
 - **THEN** 提交及重放拒绝该记录为 corrupt-session，不发布坏候选；optional flattened enum 的解析失败不得被当成未终结，扩展字段不得覆盖 typed 错误字段
+
+### Requirement: 调查的本机结束工具与引用候选
+
+Rust SHALL 通过角色 `end` JSON Schema 和 crate root 的 `WorkflowContext::investigate` 实现共同 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md) 的调查完成合同。内建工具 SHALL 进入原执行、参数校验、证据、配对及恢复路径；实际模型工具和 system 完成义务随 session 定义冻结。调查终态 SHALL 只关联原成功 callRef，公开候选通过同一证据投影，父 handler 通过原 `save`/`finish` 资格边界采用。
+
+#### Scenario: 证据后中断再恢复
+- **WHEN** end 证据、配对或调查终态已提交，父 handler 尚未完成阶段采用
+- **THEN** 显式恢复复用原调用与 schema，不重复采样候选；取消或当前权限否定仍先行生效，权限未知维持可恢复阻塞
+
+### Requirement: 有界的公开工具事实读取
+
+Rust SHALL 从原 call 记录通过 `Session::tool_facts` 和 `read_tool_value` 公开共同 [tool-conversations](../../../../openspec/specs/tool-conversations/spec.md) 的工具事实。`ToolFactsOptions` 与 `ToolValueField` SHALL 从 crate root 导出；WorkflowContext SHALL 隐式绑定当前 request 并委托相同读取实现。结果沿现有公开读取接口采用 `serde_json::Value`，不公开 journal/history 模块。
+
+records 与默认提交序号 SHALL 在同一异步状态锁内捕获，分页 SHALL 仅包含边界内已配对的调用，按终结提交位置/调用身份稳定排序。整个 page 的 JSON UTF-8 字节和项数 SHALL 有界，参数与证据超过内联/页预算时 SHALL 返回原值引用，分片读取 SHALL 绑定调查、submission、调用、字段与可选固定提交位置。每次交付 SHALL 复查当前来源和实际工具参数的 read 权限，不调用执行资格检查、模型、工具或 resume，也不维护第二账本。
+
+#### Scenario: 终态重启只读大值
+- **WHEN** 外部 crate 重开终态 session 并持有原调查和大值引用
+- **THEN** 当前获准读取者可分页还原原 JSON 和 hash；失权或越调查引用被拒绝，读取不会创建模型或工具工作

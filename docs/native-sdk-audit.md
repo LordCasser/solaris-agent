@@ -42,3 +42,20 @@
 包消费检查使用实际 npm tarball、从 sdist 构建的 wheel 和解包后的 crate，在仓库源码以外装配应用。父审查还修正了 Python 消费者临时数据目录泄漏、仅凭模型调用次数判断工具成功，以及 Rust 消费者只编译而未执行的问题。工具流程须断言实际执行与结果，关闭后读取已完成结果不能再次调用模型。
 
 整体、包/锁文件与 schema 的一致性由 [check-release.py](../scripts/check-release.py) 检查，错误的发布 tag 会失败。CI 工作流及产物命令已本地审查，未宣称远端 CI 已执行，也未向 registry 发布。最终计数、共同 HTTP 验证与清理记录见[本轮实现矩阵](implementation-matrix.md#核心-sdk-包边界与分发验收2026-10-26)。
+
+## Workflow end 与工具事实复核（初始 0.1.0）
+
+三位 GPT-6.1 Sol agent 分别完成语言实现，再由父审查和非作者 Sol agent 核对失败路径。复核使用受控授权等待、提交边界与公开包消费者，修复以下问题后才冻结实现并运行共同合同检查。
+
+| 边界 | 发现与修复 | 验证 |
+|---|---|---|
+| 事实分页 | 完整页预算包含边界和游标；小页先把内联值改为引用。记录快照与默认提交位置同时取得，避免授权等待期间的新提交污染分页边界。 | 完整页字节上限、固定边界、多字节 UTF-8 分片及无法前进的预算 |
+| 读取授权 | 每个调用按自己的来源和已验证参数授权；事实读取只要求当前读取权。TypeScript 在授权等待后重新确认服务仍打开。 | 两个不同来源的工具、执行权撤销后只读、来源撤权、跨输入引用与关闭期间读取 |
+| end 授权与配对 | Python/Rust 的内部提前返回曾遗漏失败回执；现于明确拒绝时完成配对，再按权限失败收尾。未知权限保持 blocked，显式恢复原调用。 | 从出生至终态的授权检查，证据已保存后的拒绝与未知，不产生 unclosed-tool-batch 或伪成功 |
+| 子调查期限 | 最后一次异步授权可能跨过较早的 child deadline。调查成功提交在存储提交边界再次检查子期限。 | 父期限仍有效而子期限已到，迟到 end 不提交成功 |
+| 结果未知 | 已登记调用但无可信结果证据时，格式错误或过大结果不能表示为已知执行失败。 | 保留 invalid-tool-result/tool-evidence-too-large 原因，同时投影 unknown |
+| 候选与恢复 | 成功终态必须关联同一调查、turn、submission 的成功 end；候选复用原证据。 | 证据、回执、批次、调查终态、父检查点边界恢复；父停止优先；Python 真实 SIGKILL 后只读及显式恢复不重新采样 |
+
+具体回归见 [TypeScript](../typescript/test/tool-facts-end.test.ts)、[Python](../python/tests/test_tool_facts_end.py)、[Rust](../rust/tests/tool_facts_end.rs)。原 generation、interactive、直接 request 和 loop 回归继续通过；interactive 中伪造 end 不获得 workflow 完成权限。
+
+冻结实现后，TypeScript **205**、Python **160**、Rust 默认 **95**／MCP **100** 项通过，三种实际包的源码外消费者均通过。[共同 workflow 脚本](../scripts/check-workflow-contract.py) 的 **10 组**场景核对提示/schema、候选身份、事实、模型/工具次数与重开只读；[HTTP 脚本](../scripts/check-http-contract.py) 的 **13 组**稳定结果三语言一致。这是本地受控验证，没有新增真实 provider、业务 MCP、IAM、容器或主机断电验收。

@@ -52,7 +52,7 @@ export function defineMcpTool(config: McpToolConfig): ToolDefinition {
   keys(config, ['name', 'description', 'parameters', 'replay', 'sources', 'maxModelOutputBytes', 'mcp', 'resolveCredential']);
   keys(config.mcp, ['url', 'tool', 'credentialRef']);
   validChannel(config.name);
-  if (config.name === 'read_artifact') throw new ServiceError('reserved-tool-name');
+  if ((config.name === 'read_artifact' || config.name === 'end')) throw new ServiceError('reserved-tool-name');
   if (typeof config.description !== 'string' || !config.description || typeof config.mcp.tool !== 'string' || !config.mcp.tool) throw new ServiceError('invalid-tool');
   if (config.replay !== undefined && config.replay !== 'safe' && config.replay !== 'never') throw new ServiceError('invalid-tool-replay');
   if (config.maxModelOutputBytes !== undefined) positive(config.maxModelOutputBytes);

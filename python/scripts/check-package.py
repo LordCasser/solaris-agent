@@ -117,6 +117,92 @@ async def main():
         assert "native tool result" in tool_messages[0]["content"]
         await core.close()
 
+        # Three Sentinel-shaped stages: inspect committed facts before accepting
+        # each candidate, save a checkpoint, then publish the business result.
+        refs = []
+        async def advance_stages(checkpoint, context):
+            stage = checkpoint["stage"]
+            result = await context.investigate(f"stage-{stage}", "analyst", f"stage {stage}")
+            if result["status"] != "completed":
+                return
+            facts = await context.tool_facts(result["ref"])
+            assert any(f["name"] == "lookup" and f["outcome"] == "succeeded" for f in facts["items"])
+            assert any(f["callRef"] == result["callRef"] and f["name"] == "end" for f in facts["items"])
+            assert result["candidate"]["value"] == {"stage": stage}
+            refs.append((result["ref"], facts))
+            if stage < 2:
+                await context.save({"stage": stage+1})
+            else:
+                await context.finish("three stages accepted")
+        staged = define_workflow_channel(
+            name="staged", version="1", tools=["lookup"],
+            roles={"analyst": {**ROLE, "tools": ["lookup"], "modelTools": ["lookup"],
+                    "end": {"type": "object", "properties": {"stage": {"type": "integer"}}, "required": ["stage"], "additionalProperties": False}}},
+            initial=lambda _: {"stage": 0}, advance=advance_stages,
+            read_output=lambda text, _: text)
+        staged_model = Protocol([
+            event for stage in range(3) for event in (
+                [{"type": "result", "text": "", "stop": "tools", "toolCalls": [{"id": f"lookup-{stage}", "name": "lookup", "arguments": "{}"}]}],
+                [{"type": "result", "text": "", "stop": "tools", "toolCalls": [{"id": f"end-{stage}", "name": "end", "arguments": '{"stage":%d}' % stage}]}],
+            )
+        ])
+        staged_dir = Path(directory) / "staged"
+        core = await server(staged_dir, staged, staged_model, [tool])
+        session = await core.create_session(channel="staged", session_id="00000000-0000-4000-8000-000000000004", principal=OWNER)
+        assert await (await session.submit(request_id="stages", content="start")).wait() == {"status": "completed", "output": "three stages accepted"}
+        assert staged_model.calls == 6 and tool_executions == 4 and len(refs) == 3
+        await core.close()
+        no_sampling = Protocol([])
+        core = await server(staged_dir, staged, no_sampling, [tool])
+        session = await core.open_session(channel="staged", session_id="00000000-0000-4000-8000-000000000004", principal=OWNER)
+        for ref, facts in refs:
+            assert await session.tool_facts(ref, request_id="stages", until_commit=facts["untilCommit"]) == facts
+        assert no_sampling.calls == 0
+        await core.close()
+
+        import importlib.util
+        if importlib.util.find_spec("mcp") is not None:
+            from types import SimpleNamespace
+            from unittest.mock import patch
+            import mcp
+            from mcp.types import CallToolResult, TextContent, Tool as McpTool
+            from solaris_agent.mcp import define_mcp_tool
+
+            class ControlledSession:
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *_):
+                    pass
+                def __init__(self, *_args, **_kwargs):
+                    pass
+                async def initialize(self):
+                    pass
+                async def list_tools(self):
+                    return SimpleNamespace(tools=[McpTool(name="lookup", inputSchema={"type": "object"})])
+                async def call_tool(self, name, arguments):
+                    assert name == "lookup" and arguments == {}
+                    return CallToolResult(content=[TextContent(text="MCP evidence")])
+
+            async def advance_remote(_checkpoint, context):
+                result = await context.investigate("remote", "analyst", "remote facts")
+                if result["status"] == "completed":
+                    facts = await context.tool_facts(result["ref"])
+                    assert [f["outcome"] for f in facts["items"]] == ["succeeded", "succeeded"]
+                    assert facts["items"][0]["evidence"]["value"]["content"][0]["text"] == "MCP evidence"
+                    await context.finish("remote accepted")
+            remote = define_mcp_tool(name="lookup", description="lookup", parameters={"type": "object"}, url="https://example.invalid/mcp", tool="lookup")
+            remote_channel = define_workflow_channel(name="remote", version="1", tools=["lookup"], roles={"analyst": {**ROLE, "tools": ["lookup"], "end": {"type": "object"}}}, initial=lambda _: {}, advance=advance_remote, read_output=lambda text, _: text)
+            remote_model = Protocol([
+                [{"type": "result", "text": "", "stop": "tools", "toolCalls": [{"id": "remote-1", "name": "lookup", "arguments": "{}"}]}],
+                [{"type": "result", "text": "", "stop": "tools", "toolCalls": [{"id": "remote-end", "name": "end", "arguments": "{}"}]}],
+            ])
+            with patch.object(mcp, "ClientSession", ControlledSession):
+                core = await server(Path(directory)/"remote", remote_channel, remote_model, [remote])
+                session = await core.create_session(channel="remote", session_id="00000000-0000-4000-8000-000000000005", principal=OWNER)
+                assert await (await session.submit(request_id="remote", content="start")).wait() == {"status": "completed", "output": "remote accepted"}
+                assert remote_model.calls == 2
+                await core.close()
+
 asyncio.run(main())
 '''
 

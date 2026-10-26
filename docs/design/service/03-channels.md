@@ -67,6 +67,14 @@ ctx 只开放绑定当前流程的具体操作：`request(key, role, material)` 
 
 request 使用原 workflow submission 的身份、期限、锁定配置和受控 sampler；不需要伪造 conversationId。investigate 的 child 归属原 submission/key，创建与初始输入/turn 同批保存，不留下等待“将来输入”的空 child；可指定更早的绝对期限，不能超过父 submission 期限，P1 调查到期会停止整个流程。save/finish 均复核检查点、权限、期限和当前 advance 调用；save 只有在当前直接请求或 child 收尾、程序取得并处理所需结果后才可推进，不能跳过在途调用或用旧回调覆盖新状态。纯程序阶段可直接 save；首版 workflow 不在这些操作外直接调用裸模型/MCP 客户端。
 
+workflow 调查的成功入口是 SDK 提供的本机 `end` 工具。每个调查定义结束候选的参数 schema，SDK 自动把同一份定义提供给模型，并在 system prompt 中声明完成时必须单独调用 end。模型普通正文不能结束调查；正常停止但未提交 end 按 `missing-end-call` 收尾。无工具直接请求及纯程序流程沿用自己的完成方式；loop 的单轮调查继承 end 合同。
+
+end 验证参数、保存候选证据及成功配对回执，待批次收尾后提交调查终态，不再要求模型生成结束语。终态关联原 callRef，候选复用该调用证据；父流程仍须校验业务内容及必要工具事实，再决定 save/finish。混合 end 与其他工具或同批多个 end 时，在任何工具派发前为所有调用保存未执行错误回执，让模型在原额度内纠正，不选择任意一个候选。
+
+父流程可通过公开 SDK 按调查引用读取已提交工具事实；独立 session 读取还绑定原 requestId，避免在 loop 中串用另一轮调查。结果包含稳定调用身份、工具身份、已验证参数、结果状态及受限证据。事实来自已闭合调用，不依据模型自述；本机处理器和 MCP 适配共用相同语义。读取按提交边界分页，参数或证据过大时返回引用并分段读取；每次读取核对当前来源权限，不触发调查、工具或隐式恢复，不增加 HTTP 资源。
+
+这些接口的语言类型和用法见 [TypeScript](../../../typescript/docs/architecture.md)、[Python](../../../python/docs/architecture.md)、[Rust](../../../rust/docs/architecture.md)。方法材料是否满足要求、分析质量是否足够、是否重试以及如何保存报告仍由宿主决定。
+
 progress 仅读已有检查点，在业务提交时同批保存公开投影；P1 通过通用输入视图的 progress.details 交付，沿用 session/input HTTP 路由。SDK 示例和当前限制见[各语言开发指南](../../development.md)。plannedInvestigation 是第 3.2 节尚未交付的流程组合设计，内置计划和阶段处理，不增加阶段 DSL 或第二个调度器。
 
 finish 在当前流程调用内用锁定 readOutput 校验固定候选与原输入，再核验必要证据引用。当前角色结果未处理，或直接请求、child 及其辅助工作尚未收尾时声明成功是实现错误，走失败收尾；不先写 success 等所属工作结束。校验通过后按第 5.5 节检查停止、权限及提交资格，原子保存 output、terminalAt 与成功结果。校验失败同样先服从已存在的停止决定。候选已保存但完成提交前崩溃可重做纯校验，不请求新报告；完成后只读原 output。无需独立结束工作或通用回调协议。

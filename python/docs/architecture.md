@@ -66,6 +66,20 @@ Python SDK 将持久状态机放在一个 `asyncio` 事件循环中，由普通 
 
 [mcp.py](../src/solaris_agent/mcp.py) 在实际 bind 时导入可选 MCP 客户端，使用官方 `ClientSession` / Streamable HTTP 和 `AsyncExitStack` 管理连接。绑定时及调用前检查锁定 schema，凭证临时解析，执行沿原工具 deadline 和停止信号；默认包不加载产品客户端。
 
+## 调查候选与已提交工具事实
+
+workflow / loop 的调查 role 用 `end` 保存 object JSON Schema。SDK 将它随 session 配置锁定，在创建调查时加入本机 `end` 定义和 system 完成约束，并自动将它加入 `modelTools`。该定义仅进入 `investigate()`；无工具 `request()` 仍返回 `text`。普通工具和 MCP 映射均不能注册保留名 `end`。配置缺失在调查派发前报 `missing-end-schema`，非法 schema 报 `invalid-end-schema`。
+
+`_Stored.tool_spec()` 按所属 role 取得锁定 end schema，仍沿同一个参数校验、当前 tool 授权、额度、执行登记、证据和配对路径。整个 batch 接纳后先检查 end 独占条件；混合或多个 end 的每个调用均保存 `not-executed/end-exclusive-batch` 回执，任何处理器都不会派发。有效 end 证据及配对成功后，调查在持久提交锁内复查自身期限后，移除 batch 并保存 `{status: "completed", callRef}` 终态；下一次 advance 直接取得原候选，不再调用模型。`_validate()` 校验此 callRef 属于同一调查、turn 和 submission，且指向非错误证据和已成功配对的 end；闭合调用不能改写。
+
+Python 调查结果是 `{status: "completed", ref, callRef, candidate}`；`candidate` 是 `ToolValue`，形状为 `{value: JSON}` 或 `{ref: {callRef, field, bytes, sha256}}`。`field` 为 `arguments` 或 `evidence`，end 候选使用后者。父流程通过同一 context 的 `tool_facts()` 读取工具事实，再自行 `save()` / `finish()`。这两个提交仍检查原 epoch、revision、授权和停止；调查成功本身不发布业务成功。
+
+[facts.py](../src/solaris_agent/facts.py) 只投影原 call 记录中已收尾的调用。配对提交把稳定 `commitSeq` 存回原记录，查询以该序号固定边界，没有工具账本或全历史快照。每项包含 `investigationRef`、`submissionId`、`callRef`、`name`、`outcome`、`commitSeq`，以及存在时的 `code`、已验证 `arguments`、`evidence`、`isError`。`outcome` 区分 `succeeded`、`failed`、`not-executed`、`cancelled`、`unknown`；失败原因来自结构化字段，不解析模型或错误文本。未配对的证据暂不作为公开事实，显式恢复仍沿原工具路径收尾。
+
+公开只读入口为 `Session.tool_facts(investigation_ref, request_id=..., until_commit=None, limit=50, max_bytes=65536, cursor=None)` 和 `Session.read_tool_value(investigation_ref, call_ref, field, request_id=..., until_commit=None, offset=0, max_bytes=8192)`。`WorkflowContext` 提供相同方法并自动绑定当前 request ID。调查引用必须属于该 session 的相应 submission；分页游标绑定 session、request、调查、原边界及最后 callRef。读取独立于 ready、模型、工具和 resume，终态重开也可读取。
+
+事实页默认最多 50 项，允许 1–100 项；紧凑 UTF-8 JSON 完整页受 256–65536 字节限制。inline 上限为 `min(8192, maxModelOutputBytes)`，较小页会将 inline 值改为引用后再检查页预算，无法容纳元数据报 `fact-page-too-small`。大参数使用原 artifacts 存储，end 的大候选复用其参数附件作为证据；结果附件仍保留长度与 SHA-256。分段读取返回 `{text, nextOffset, done, bytes, sha256}`，text 是原 JSON 的 UTF-8 片段，可拼接后解码，单片最多 65536 字节且不切开字符。每次读取先检查知识来源，再逐调用检查该工具自己的 sources 与完整验证参数；附件 I/O 后再次检查，不因同 session、旧 ref 或原执行权限绕过当前 read 权。
+
 ## 需要单独处理的限制
 
 现阶段结构适合一个进程和一个事件循环。文件操作隔离及待定提交所有权见[存储迁移 change](../openspec/changes/archive/2026-10-26-move-storage-off-event-loop/proposal.md)和[验证记录](validation.md)：慢盘不再占住整个循环，但默认线程池、GIL、同步部署函数和提交校验仍有实际容量与 CPU 限制。是否采用官方 OpenAI SDK、增加 ASGI 适配器或增加断电持久保证，须依据实际接入需要决定，并保留冻结请求、取消和发布不变量，不预建第二套运行时。

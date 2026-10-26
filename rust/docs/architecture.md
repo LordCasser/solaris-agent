@@ -101,3 +101,19 @@ Rust API 使用 `create_session`、`deadline_at` 等 snake_case；配置与输�
 | 模型 attempt 以外的核心状态仍依赖动态 JSON | input、request、conversation、tool call 和 compaction 保持原 JSON 表达 | 本次 [attempt 闭环](../openspec/changes/archive/2026-10-26-type-core-records/proposal.md) 已实施；其他记录仅在对应真实变更需要时再评估，不预建 DTO、兼容层或批量重写 |
 
 共享记录快照、阻塞存储隔离及模型 attempt 闭环均已实现、审查并归档。原始审查事实仍保留于[历史记录](../../docs/native-sdk-audit.md)。后续重构须保留共享的提交、当前授权、停止优先级与显式恢复不变量，并通过相应竞争路径测试。
+
+## 调查结果与已提交工具事实
+
+workflow/loop 的 `WorkflowContext::investigate` 使用角色的 `end` 对象 JSON Schema。SDK 将本机 `end` 注入实际模型工具定义和初始 system 消息；`tools`、`modelTools` 只配置业务工具，省略 `end` 不会移除完成义务。业务 `Tool` 和 MCP 工厂不能注册同名工具。schema、指令和额度来自已保存的 session 定义，恢复不读取新配置来解释原候选。`request` 仍用于无工具的直接请求，返回原来的 `text`；generation/interactive 不使用调查完成协议。
+
+调查完成返回 `{status:"completed", ref, callRef, candidate}`。`candidate` 与工具事实中的参数、证据共用 `ToolValue`：小值为 `{value: ...}`，大值为 `{ref:{callRef,field,bytes,sha256}}`。内联阈值为 `min(8192, maxModelOutputBytes)`。终态只存成功 `end` 的 `callRef`，读取时从原工具证据投影候选；不会复制候选账本。父 handler 仍须检查候选和所需工具事实，再调用 `save` 或 `finish`。
+
+批次接纳后、任何派发前检查 `end` 独占条件；混合/多个 `end` 的全部调用分别配对为 `end-exclusive-batch`，没有外部执行。无效参数允许在原额度内纠正；普通文本停止为 `missing-end-call`。证据、工具配对和调查终态分别持久提交，成功后不再采样。end 当前权限否定为 `tool-permission-denied`；权限未知会阻塞，显式 `resume` 沿原输入期限继续。停止和 epoch 检查仍在原提交边界生效；调查终态提交在锁内另外复核子调查期限，最后一次异步授权跨过子期限也不能成功。
+
+公开只读接口集中于 `Session::tool_facts` 和 `Session::read_tool_value`，`WorkflowContext` 委托同一实现。`ToolFactsOptions::new(request_id)` 默认每页 50 项/65536 字节；可设置 `until_commit`、`cursor`、`limit`（1..100）及 `max_bytes`（256..65536）。父 context 隐式覆盖为本次 request ID。调查引用必须属于该 submission；跨 session、调查和 submission 的调用引用不能互相替代。
+
+事实从原 call 记录投影，仅交付已配对的调用，包含 `investigationRef`、`submissionId`、`callRef`、`name`、`outcome` 和 `commitSeq`，以及存在时的 `arguments`、`code`、`evidence`、`isError`。`arguments` 只在原 schema 验证成功后出现；`outcome` 区分 `succeeded`、`failed`、`not-executed`、`cancelled`、`unknown`，不解析格式化消息。外部适配器将无结果证据的未知异常映射为 `external-outcome-unknown`，Rust `Error` 中已有的结构化原因保持原 code；显式 `isError` 结果保留证据并记为 `tool-returned-error`。证据存在不代表已成功配对。
+
+records 与默认提交位置在同一 session 锁内捕获，分页按终结提交位置和调用引用排序。cursor 绑定 session、调查、request 和固定提交位置；整个 JSON page 受字节限制，必要时将内联值改为引用，最小引用也放不下则返回 `fact-page-too-small`。不创建历史全量快照或第二份持久索引。
+
+`read_tool_value(investigation_ref, request_id, call_ref, ToolValueField::{Arguments,Evidence}, offset, max_bytes, until_commit)` 分片读取原 JSON UTF-8 字节，`max_bytes` 为 1..65536，返回 `{text,nextOffset,done,bytes,sha256}`。传递 page 的提交边界可阻止读取较新的调用；每片可按 `nextOffset` 继续还原完整 JSON。引用不是权限：page 与每个值读取复查所属主体、知识/工具来源及实际 `{name,arguments}` 的当前 read 授权。终态重启后也可读取，不触发执行授权、模型、工具或隐式恢复。附件沿原长度/hash 校验与阻塞文件隔离路径读取。

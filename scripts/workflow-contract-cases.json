@@ -1,0 +1,556 @@
+[
+  {
+    "id": "direct-end",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      },
+      "modelTools": []
+    },
+    "expected": {
+      "status": "completed",
+      "candidate": {
+        "answer": "done"
+      },
+      "modelCalls": 1,
+      "toolExecutions": 0,
+      "facts": [
+        {
+          "name": "end",
+          "outcome": "succeeded",
+          "code": null
+        }
+      ]
+    }
+  },
+  {
+    "id": "local-then-end",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "lookup-1",
+              "name": "lookup",
+              "arguments": "{\"query\":\"evidence\"}"
+            }
+          ]
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      }
+    },
+    "expected": {
+      "status": "completed",
+      "candidate": {
+        "answer": "done"
+      },
+      "modelCalls": 2,
+      "toolExecutions": 1,
+      "facts": [
+        {
+          "name": "lookup",
+          "outcome": "succeeded",
+          "code": null
+        },
+        {
+          "name": "end",
+          "outcome": "succeeded",
+          "code": null
+        }
+      ]
+    }
+  },
+  {
+    "id": "tool-error-then-end",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "lookup-1",
+              "name": "lookup",
+              "arguments": "{\"query\":\"evidence\"}"
+            }
+          ]
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "message": "fixture error"
+        },
+        "isError": true
+      }
+    },
+    "expected": {
+      "status": "completed",
+      "candidate": {
+        "answer": "done"
+      },
+      "modelCalls": 2,
+      "toolExecutions": 1,
+      "facts": [
+        {
+          "name": "lookup",
+          "outcome": "failed",
+          "code": "tool-returned-error"
+        },
+        {
+          "name": "end",
+          "outcome": "succeeded",
+          "code": null
+        }
+      ]
+    }
+  },
+  {
+    "id": "unknown-then-end",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "lookup-1",
+              "name": "lookup",
+              "arguments": "{\"query\":\"evidence\"}"
+            }
+          ]
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      },
+      "toolThrows": true
+    },
+    "expected": {
+      "status": "completed",
+      "candidate": {
+        "answer": "done"
+      },
+      "modelCalls": 2,
+      "toolExecutions": 1,
+      "facts": [
+        {
+          "name": "lookup",
+          "outcome": "unknown",
+          "code": "external-outcome-unknown"
+        },
+        {
+          "name": "end",
+          "outcome": "succeeded",
+          "code": null
+        }
+      ]
+    }
+  },
+  {
+    "id": "invalid-end-then-correct",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "bad-end",
+              "name": "end",
+              "arguments": "{\"wrong\":\"value\"}"
+            }
+          ]
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      }
+    },
+    "expected": {
+      "status": "completed",
+      "candidate": {
+        "answer": "done"
+      },
+      "modelCalls": 2,
+      "toolExecutions": 0,
+      "facts": [
+        {
+          "name": "end",
+          "outcome": "not-executed",
+          "code": "invalid-tool-arguments"
+        },
+        {
+          "name": "end",
+          "outcome": "succeeded",
+          "code": null
+        }
+      ]
+    }
+  },
+  {
+    "id": "mixed-batch-then-correct",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "lookup-1",
+              "name": "lookup",
+              "arguments": "{\"query\":\"evidence\"}"
+            },
+            {
+              "id": "mixed-end",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      }
+    },
+    "expected": {
+      "status": "completed",
+      "candidate": {
+        "answer": "done"
+      },
+      "modelCalls": 2,
+      "toolExecutions": 0,
+      "facts": [
+        {
+          "name": "lookup",
+          "outcome": "not-executed",
+          "code": "end-exclusive-batch"
+        },
+        {
+          "name": "end",
+          "outcome": "not-executed",
+          "code": "end-exclusive-batch"
+        },
+        {
+          "name": "end",
+          "outcome": "succeeded",
+          "code": null
+        }
+      ]
+    }
+  },
+  {
+    "id": "multiple-end-then-correct",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "first",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            },
+            {
+              "id": "second",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      }
+    },
+    "expected": {
+      "status": "completed",
+      "candidate": {
+        "answer": "done"
+      },
+      "modelCalls": 2,
+      "toolExecutions": 0,
+      "facts": [
+        {
+          "name": "end",
+          "outcome": "not-executed",
+          "code": "end-exclusive-batch"
+        },
+        {
+          "name": "end",
+          "outcome": "not-executed",
+          "code": "end-exclusive-batch"
+        },
+        {
+          "name": "end",
+          "outcome": "succeeded",
+          "code": null
+        }
+      ]
+    }
+  },
+  {
+    "id": "missing-end",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "I am finished",
+          "stop": "stop"
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      }
+    },
+    "expected": {
+      "status": "failed",
+      "code": "missing-end-call",
+      "modelCalls": 1,
+      "toolExecutions": 0,
+      "facts": []
+    }
+  },
+  {
+    "id": "missing-schema",
+    "input": {
+      "endSchema": null,
+      "responses": [],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      }
+    },
+    "expected": {
+      "status": "failed",
+      "code": "missing-end-schema",
+      "modelCalls": 0,
+      "toolExecutions": 0,
+      "facts": []
+    }
+  },
+  {
+    "id": "end-denied",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      },
+      "denyEnd": true
+    },
+    "expected": {
+      "status": "failed",
+      "code": "tool-permission-denied",
+      "modelCalls": 0,
+      "toolExecutions": 0,
+      "facts": []
+    }
+  }
+]

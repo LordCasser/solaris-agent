@@ -34,7 +34,7 @@ for(const point of ['call','evidence','adoption','stage'] as const)for(const rep
     assert.equal(childAfter.turn.deadlineAt,oldChild.turn.deadlineAt);assert.equal(after.get('input').deadlineAt,before.get('input').deadlineAt);
     assert.equal(values(after,'conversation:').length,1);
     if(point==='call'&&replay==='never'){assert.equal(call.outcome,'failed');assert.match(call.message,/external-outcome-unknown/);}
-    if(point==='call'&&replay==='safe'){assert.equal(call.attempts,2);assert.equal(childAfter.turn.toolCalls,2);}
+    if(point==='call'&&replay==='safe'){assert.equal(call.attempts,2);assert.equal(childAfter.turn.toolCalls,3);}
     if(point==='evidence')assert.equal(call.outcome,'completed');
     if(point==='stage')assert.deepEqual(after.get('workflow').checkpoint,before.get('workflow').checkpoint);
   });

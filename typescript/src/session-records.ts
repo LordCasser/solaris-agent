@@ -44,11 +44,12 @@ export type Conversation = {
   messageCount:number;
   compaction?:string;
   turn: { id:string; inputRequestId?:string; deadlineAt:number; modelCalls:number; toolCalls:number; request?:string; batch?:string[];
-    terminal?: { status:'completed'; text:string } | { status:'failed'|'cancelled'; code:string }; terminalAt?:number };
+    terminal?: { status:'completed'; text:string } | {status:'completed';callRef:string} | { status:'failed'|'cancelled'; code:string }; terminalAt?:number };
 };
 export type ToolCall = {
   callRef:string; conversationKey:string; turnId:string; providerId:string; name:string; rawArguments:string;
   deadlineAt:number; attempts:number; prepared?:Json; evidence?: { data?:Json; artifact?:Artifact; isError:boolean };
+  reason?:string; factStatus?:'succeeded'|'failed'|'not-executed'|'cancelled'|'unknown'; commitSeq?:number;
   message?:string; outcome?:'completed'|'failed'|'cancelled'; terminalAt?:number;
 };
 export type Data = { init: Init; input?: Input; request?: Request; attempts: Attempt[]; workflow?:Workflow };
@@ -169,6 +170,7 @@ export function validateSessionRecords(records: ReadonlyMap<string, unknown>,pri
         if(c.turn.batch?.some(ref=>!records.has(`call:${ref}`)))throw 0;
         if(c.turn.terminal&&(c.turn.batch||!Number.isSafeInteger(c.turn.terminalAt)||calls.some(([,call])=>call.turnId===c.turn.id&&!call.outcome)))throw 0;
         if(d.input.terminal&&!c.turn.terminal)throw 0;
+        if(c.turn.terminal?.status==='completed'&&d.init.kind==='workflow') {const end=records.get(`call:${'callRef' in c.turn.terminal?c.turn.terminal.callRef:undefined}`) as ToolCall|undefined;if(!end||end.name!=='end'||end.conversationKey!==c.key||end.turnId!==c.turn.id||end.outcome!=='completed'||!end.evidence||end.evidence.isError)throw 0;}
         // A saved tool receipt must still match the assistant call in context.
         const remaining=calls.map(([,call])=>call).filter(call=>call.conversationKey===c.key);
         const pending=new Map<string,ToolCall>();
@@ -192,6 +194,10 @@ export function validateSessionRecords(records: ReadonlyMap<string, unknown>,pri
         const c=records.get(`conversation:${call.conversationKey}`) as Conversation|undefined;
         if(!c||(c.turn.id!==call.turnId&&!(d.init.kind==='interactive'&&savedTurn(records,call.turnId)))||id!==`call:${call.callRef}`||!call.providerId||!Number.isSafeInteger(call.attempts))throw 0;
         if(call.outcome&&(typeof call.message!=='string'||!Number.isSafeInteger(call.terminalAt)))throw 0;
+        const prior=priorRecords?.get(id) as ToolCall|undefined;
+        if(prior?.outcome&&digest(prior)!==digest(call))throw 0;
+        if(call.outcome&&(!['succeeded','failed','not-executed','cancelled','unknown'].includes(call.factStatus!)||!Number.isSafeInteger(call.commitSeq)||call.commitSeq!<1))throw 0;
+        if(call.outcome==='completed'&&(call.factStatus!=='succeeded'||!call.evidence||call.evidence.isError)||call.factStatus==='succeeded'&&call.outcome!=='completed')throw 0;
         if(call.evidence&&(call.prepared===undefined||call.attempts<1))throw 0;
       }
     }

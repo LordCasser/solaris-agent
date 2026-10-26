@@ -22,12 +22,23 @@ export type GenerationConfig<I extends Json = Json, O extends Json = Json> = {
   readOutput: (text: string, input: I) => O;
 };
 export type GenerationChannel<I extends Json = Json, O extends Json = Json> = GenerationConfig<I, O> & { kind: 'generation' };
-export type ConversationConfig = GenerationConfig['generate'] & { tools?: readonly string[]; modelTools?: readonly string[] };
-export type WorkflowCall = { status: 'working'; ref: string } | { status: 'completed'; ref: string; text: string };
+export type ConversationConfig = GenerationConfig['generate'] & { tools?: readonly string[]; modelTools?: readonly string[]; end?: { [key: string]: Json } };
+export type ToolFactValue = { value:Json } | { ref:{callRef:string;field:'arguments'|'evidence';bytes:number;sha256:string} };
+export type ToolFact = { investigationRef:string; submissionId:string; callRef:string; name:string; arguments?:ToolFactValue;
+  outcome:'succeeded'|'failed'|'not-executed'|'cancelled'|'unknown'; code?:string; evidence?:ToolFactValue; isError?:boolean; commitSeq:number };
+export type ToolFactsQuery = { investigationRef:string; requestId:string; untilCommit?:number; cursor?:string; limit?:number; maxBytes?:number };
+export type ToolFactsPage = { items:ToolFact[]; untilCommit:number; cursor?:string };
+export type ToolFactValueQuery = Omit<ToolFactsQuery,'cursor'|'limit'> & { callRef:string; field:'arguments'|'evidence'; offset:number; maxBytes:number };
+export type ToolFactValuePage = { text:string; nextOffset:number; done:boolean; bytes:number; sha256:string };
+export type WorkflowRequest = {status:'working';ref:string}|{status:'completed';ref:string;text:string};
+export type WorkflowInvestigation = {status:'working';ref:string}|{status:'completed';ref:string;callRef:string;candidate:ToolFactValue};
+export type WorkflowCall = WorkflowRequest | WorkflowInvestigation;
 export type WorkflowContext<I extends Json = Json, C extends Json = Json> = {
   readonly input: I; readonly deadlineAt: number; readonly signal: AbortSignal;
-  request(key: string, role: string, material: string): Promise<WorkflowCall>;
-  investigate(key: string, role: string, material: string, deadlineAt?: number): Promise<WorkflowCall>;
+  request(key: string, role: string, material: string): Promise<WorkflowRequest>;
+  investigate(key: string, role: string, material: string, deadlineAt?: number): Promise<WorkflowInvestigation>;
+  toolFacts(args:Omit<ToolFactsQuery,'requestId'>):Promise<ToolFactsPage>;
+  readToolValue(args:Omit<ToolFactValueQuery,'requestId'>):Promise<ToolFactValuePage>;
   save(checkpoint: C): Promise<void>;
   finish(candidate: string): Promise<void>;
 };

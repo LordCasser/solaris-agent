@@ -394,7 +394,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 nonlocal model_calls
                 model_calls += 1
                 if any(message["role"] == "tool" for message in request["payload"]["messages"]):
-                    yield {"type": "result", "text": "report", "stop": "stop"}
+                    yield {"type": "result", "text": "", "stop": "tools", "toolCalls": [{"id": "end-call", "name": "end", "arguments": '{"report":"report"}'}]}
                 else:
                     yield {"type": "result", "text": "", "stop": "tools",
                            "toolCalls": [{"id": "call-1", "name": "lookup", "arguments": '{"key":"x"}'}]}
@@ -442,7 +442,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         async def stream(request):
             if any(message["role"] == "tool" for message in request["payload"]["messages"]):
-                yield {"type": "result", "text": "report", "stop": "stop"}
+                yield {"type": "result", "text": "", "stop": "tools", "toolCalls": [{"id": "end-call", "name": "end", "arguments": '{"report":"report"}'}]}
             else:
                 yield {"type": "result", "text": "", "stop": "tools",
                        "toolCalls": [{"id": "call-1", "name": "lookup", "arguments": '{"key":"x"}'}]}
@@ -484,11 +484,11 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         async def advance(_checkpoint, context):
             result = await context.investigate("evidence", "analyst", context.input["prompt"])
             if result["status"] == "completed":
-                await context.finish(result["text"])
+                await context.finish(result["candidate"]["value"]["report"])
 
         return define_workflow_channel(
             name=name, version="1", tools=["lookup"],
-            roles={"analyst": {**ROLE, "tools": ["lookup"]}},
+            roles={"analyst": {**ROLE, "tools": ["lookup"], "end": {"type": "object", "properties": {"report": {"type": "string"}}, "required": ["report"]}}},
             initial=lambda _value: {}, parse_input=lambda value: value,
             advance=advance, read_output=lambda text, _input: {"report": text},
         )

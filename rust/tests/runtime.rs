@@ -579,7 +579,7 @@ impl Handler for WorkflowHandler {
                 .await?;
             if result["status"] == "completed" {
                 context
-                    .save(json!({"phase": 1, "evidence": result["text"]}))
+                    .save(json!({"phase": 1, "evidence": result["candidate"]["value"]["text"]}))
                     .await?;
             }
         } else {
@@ -619,6 +619,8 @@ async fn workflow_runs_investigation_tools_then_a_separate_report_request() {
     .unwrap();
     let mut analyst = role();
     analyst["tools"] = json!(["lookup"]);
+    analyst["end"] =
+        json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]});
     let mut reporter = role();
     reporter["tools"] = json!([]);
     let workflow = define_workflow_channel(
@@ -647,7 +649,7 @@ async fn workflow_runs_investigation_tools_then_a_separate_report_request() {
                     "toolCalls": [{"id": "provider-call", "name": "lookup", "arguments": "{\"key\":\"x\"}"}]
                 })
             } else if has_tools {
-                json!({"type": "result", "text": "finding confirmed", "stop": "stop"})
+                json!({"type":"result","text":"","stop":"tools","toolCalls":[{"id":"end","name":"end","arguments":"{\"text\":\"finding confirmed\"}"}]})
             } else {
                 json!({"type": "result", "text": "final report", "stop": "stop"})
             };
@@ -692,7 +694,7 @@ async fn workflow_runs_investigation_tools_then_a_separate_report_request() {
     let changes = read_jsonl_changes(folder.join("main.jsonl"));
     let call = changes
         .iter()
-        .filter(|(key, _)| key.starts_with("call:"))
+        .filter(|(key, value)| key.starts_with("call:") && value["name"] == "lookup")
         .map(|(_, value)| value)
         .last()
         .unwrap();

@@ -85,7 +85,7 @@ function makeWorkflow(options: {
       roles: {
         investigator: {
           model: { endpoint: endpoint.id, modelId: 'fake' }, instructions: 'Investigate the question.',
-          sampling: { maxOutputTokens: 256 }, tools: ['lookup'], modelTools: ['lookup'],
+          end:{type:'object',properties:{text:{type:'string'}},required:['text']}, sampling: { maxOutputTokens: 256 }, tools: ['lookup'], modelTools: ['lookup'],
         },
         writer: {
           model: { endpoint: endpoint.id, modelId: 'fake' }, instructions: 'Write from the adopted evidence.',
@@ -99,8 +99,8 @@ function makeWorkflow(options: {
         if (state.phase === 'investigate') {
           const child = await context.investigate('investigation', 'investigator', 'Investigate the local record.');
           if (child.status === 'working') return;
-          await options.afterInvestigation?.(child.text);
-          await context.save({ phase: 'adopted', evidence: child.text });
+          await options.afterInvestigation?.(('value' in child.candidate?(child.candidate.value as {text:string}).text:''));
+          await context.save({ phase: 'adopted', evidence: ('value' in child.candidate?(child.candidate.value as {text:string}).text:'') });
           return;
         }
         const draft = await context.request('draft', 'writer', `Use the adopted investigation: ${state.evidence}`);
@@ -128,7 +128,7 @@ function modelProtocol(options: { conclusion?: string; duringCall?: (request: Mo
         assert(toolMessage?.role === 'tool');
         if (options.duringCall) await options.duringCall(request);
         signal.throwIfAborted();
-        yield { type: 'result', text: options.conclusion ?? 'The record was verified by the investigation.', stop: 'stop' };
+        yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'end',name:'end',arguments:JSON.stringify({text:options.conclusion ?? 'The record was verified by the investigation.'})}]};
         return;
       }
       assert.match(last, /adopted investigation|Draft/);
@@ -167,9 +167,12 @@ test('fixed workflow investigates, adopts a checkpoint, requests a draft, and fi
     status: 'completed', output: { answer: 'Final answer: the adopted finding supports the requested answer' },
   });
   assert.equal(mcp.calls.filter(call => call.method === 'tools/call').length, 1);
-  assert.deepEqual(requests.map(request => request.payload.tools?.map(tool => tool.name) ?? []), [['lookup'], ['lookup'], []]);
+  assert.deepEqual(requests.map(request => request.payload.tools?.map(tool => tool.name) ?? []), [['lookup','end'], ['lookup','end'], []]);
   assert(requests.at(-1)?.payload.messages.at(-1)?.content.includes('The record was verified by the investigation.'));
   assert.equal((await session.view()).latestInput?.status, 'completed');
+  const facts=await session.toolFacts({requestId:'research-1',investigationRef:'conversation:investigation'});
+  assert.deepEqual(facts.items.map(fact=>[fact.name,fact.outcome]),[['lookup','succeeded'],['end','succeeded']]);
+  assert.deepEqual(facts.items[0].arguments,{value:{query:'local record'}});
 });
 
 test('remote schema mismatch prevents the MCP call during the fixed workflow', async t => {
