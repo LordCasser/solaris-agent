@@ -82,7 +82,7 @@ correction = max(0, I₀ - E₀)
 
 ## 8.5 预算与压缩触发
 
-预算检查从 P0 起实施。以下摘要路径在 W-05 独立增量实现；此前的 generation、工具 workflow 和基础 interactive 在本地或服务端超限时直接按 context-budget 失败，保留历史和证据，不递归重试或静默删减上下文。W-05 的实施与验收见 [MVP 计划](../../prd/delivery-plan.md)。
+预算检查从 P0 起实施。W-05 已为 conversation 实现以下阻塞摘要路径；generation 和无可压缩历史的请求仍直接失败，保留历史和证据。手动压缩和提前压缩继续独立排期。W-05 的实施与验收见 [MVP 计划](../../prd/delivery-plan.md)。
 
 每次生成分别计算，父子对话不共用一个上下文窗口：
 

@@ -94,7 +94,7 @@ test('budget and provider context overflow preserve paired history and do not re
     let requests=0;
     const f=await setup(t,{endpoints:[{...endpoint,models:[{id:'text',contextTokens:mode==='local'?2100:16_384,maxOutputTokens:1024}]}],tools:[defineTool({...query(),execute:()=>({data:'x'.repeat(6000)})})],protocol:{async *stream(r,s){requests++;if(mode==='provider'&&requests===2)throw new ModelError('context-overflow');yield* protocol.stream(r,s);}}});
     const session=await f.create();const result=await(await session.submit({requestId:'q',content:'x'})).wait();
-    assert.deepEqual(result,{status:'failed',code:mode==='local'?'context-budget':'context-overflow'});assert.equal(requests,mode==='local'?1:2);
+    assert.deepEqual(result,{status:'failed',code:'context-budget'});assert.equal(requests,mode==='local'?1:2);
     const records=await f.records(session.sessionId);assert.equal(values(records,'call:')[0].outcome,'completed');assert.equal(values(records,'conversation:')[0].turn.terminal.status,'failed');
   }
 });

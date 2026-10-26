@@ -2,7 +2,7 @@
 
 当前实现包括 generation、workflow、interactive 和 loop。workflow 由程序推进阶段，必要时创建单轮调查 conversation，在固定工具范围内调用 native/MCP，再校验结论并生成报告。四类 channel 共用 SDK、HTTP、JSONL、取消和权限检查；interactive 另提供正文 SSE 与消息历史。
 
-P0 [build-durable-generation](../openspec/changes/archive/2026-10-23-build-durable-generation/tasks.md) 和 P1 [add-tool-workflows](../openspec/changes/archive/2026-10-23-add-tool-workflows/tasks.md) 均已验收归档；P2 同样已验收归档，明细见 [add-interactive-channel](../openspec/changes/archive/2026-10-23-add-interactive-channel/tasks.md)。[loop](../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) 已实现固定间隔调度与每轮独立执行；动态计划、模型委派、压缩、sideband 和 feedback 尚未实施。完整目标仍见[架构文档](design/README.md)，不能把那里列出的能力当成当前实现。
+P0 [build-durable-generation](../openspec/changes/archive/2026-10-23-build-durable-generation/tasks.md) 和 P1 [add-tool-workflows](../openspec/changes/archive/2026-10-23-add-tool-workflows/tasks.md) 均已验收归档；P2 同样已验收归档，明细见 [add-interactive-channel](../openspec/changes/archive/2026-10-23-add-interactive-channel/tasks.md)。[loop](../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) 已实现固定间隔调度与每轮独立执行；[W-05](../openspec/changes/archive/2026-10-26-add-blocking-compaction/proposal.md) 已实现通过无工具辅助采样进行阻塞压缩。动态计划、模型委派、手动及提前压缩、其他 sideband 用途和 feedback 尚未实施。完整目标仍见[架构文档](design/README.md)，不能把那里列出的能力当成当前实现。
 
 ## 运行
 
@@ -243,13 +243,17 @@ session 保存在 `data/<channel>/sessions/<sessionId>/main.jsonl`。每行是�
 
 模型请求由 core 管理有限 attempt，协议每次只发送一次。attempt 写入完成后、实际发送前重新检查当前执行与材料权限；登记不证明已经发送。默认总期限 120 秒、单次请求最多 60 秒、最多 2 次 attempt；全局最多 4 个请求在途、64 个请求等待。原请求已登记但远端结果未知时，恢复可能重新请求并重复计费，不承诺远端恰好调用一次。
 
-预算按实际 messages 的 UTF-8 字节数除以 3 向上取整，加输出预留和安全余量检查；workflow 计入固定工具 schema 和完整历史，interactive 计入主对话历史及获准工具定义。generation 默认余量为 1024 与上下文上限 5% 中的较大值，workflow 默认 1024，可用 headroomTokens 调整。这是启发式估值，未做 tokenizer 校正或缓存收益验证；无历史压缩和自动修复。provider 报超限、输出截断、generation 意外工具调用或输出校验失败均有明确失败结果。
+预算按协议转换后的 messages、工具 schema 及包装的 UTF-8 字节数除以 3 向上取整，加输出预留和安全余量检查。generation 默认余量为 1024 与上下文上限 5% 中的较大值，workflow 默认 1024；模型配置的 `context.headroomTokens` 可覆盖 channel 的余量，`context.keepRecentTokens` 缺省为可用输入预算的四分之一，并在装配时验证大于零且小于输入预算。这仍是启发式估值，未做 tokenizer 校正或缓存收益验证。
+
+conversation 请求达到硬预算或收到 provider 的 context-overflow 时，会在原请求仍有剩余 attempt 和期限的条件下尝试一次阻塞压缩。摘要仅接收最老闭合前缀、无工具，使用相同模型及期限，独立最多两次 attempt。五节摘要通过结构、来源引用、完整替换块缩短和严格预算检查后，与替代请求及剩余额度同批采用。历史输入原文由程序从原日志保留，固定内容、当前输入、最近完整交互及近期原文不丢弃；无合法范围或摘要仍超限时明确失败，不递归摘要。取消先提交不采用迟到候选，候选保存后重启不重新采样。手动与提前压缩未实现。
 
 已知 usage 更新原 attempt，重发另记 attempt；缺失字段保持未知，不填零。input/output 为总量，缓存和 reasoning 字段为其中明细，不额外加到总量。接纳、attempt 登记及终态保存原时间。运行 log 仅输出脱敏故障代码和归属；`/report` 及统计聚合未实现。
 
 输入原始 JSON 上限 64 KiB，HTTP 正文上限 128 KiB，单条持久批次上限 1 MiB，模型 SSE 响应上限 512 KiB。SSE 使用有界缓冲，慢观察者断开后重新读取快照；断连不会取消工作。HTTP 每 15 秒尝试发送注释心跳，心跳与业务事件串行重新认证并检查当前读取权；前次心跳未结束时跳过本次。空闲时失权也关流，心跳不写 JSONL，连接结束清理定时器。interactive 支持正文 delta，但 SSE 没有事件 ID 或逐条补发游标，重连通过快照和固定提交边界的历史分页补齐。
 
 ## 本地验证记录
+
+2026-10-26：W-05 阻塞压缩全量回归通过 179 项测试。新增预算触发及等于预算边界、滚动摘要与输入原文、工具配对、overflow 共用机会、主请求剩余额度、摘要独立重试、无效引用和超限拒绝、撤权、原 deadline、取消与采用竞争、候选与在途恢复、采用批次部分写入的对抗性场景。均为通用 core fixture，未访问金融分支，也未将本地结果记为真实 BYOK 摘要验证。
 
 2026-10-26：main 上的历史持久化修复通过 161 项测试。新增通用多轮长消息累积、关闭后冻结请求与排队输入隔离、消息与终态批次部分写入故障、历史与请求前缀改写拒绝的回归；原有 SIGKILL、取消与恢复测试继续通过。未引入领域应用或摘要压缩。
 
@@ -275,7 +279,7 @@ session 保存在 `data/<channel>/sessions/<sessionId>/main.jsonl`。每行是�
 
 JSONL 测试另覆盖部分写入、半行、完整损坏行、无效 UTF-8、提交失败和只读打开不修改磁盘。P0 Docker 启动检查已验证创建 session、缺凭证 blocked 及获准取消；P1 镜像曾以 UID 1000 在禁用网络的容器内完成纯程序 workflow；本次 P2 镜像在相同限制下完成两轮对话、验证 4 条持久消息并重新打开历史，容器随后自动删除。loop 镜像在禁用网络、非 root 的容器内完成首次输入与后续定时输入、整体停止及重开验证。未向外部模型发请求。
 
-P0、P1、P2 交互 MVP 和 loop 均已完成技术验收并归档；任务与合并规格见对应归档 change 和 `openspec/specs/`。当前没有未完成的 change。真实业务数据源、工具、输入输出及判定规则由独立应用确认和联调，不影响受控 fixture 对 core 机制的技术验收。
+P0、P1、P2 交互 MVP、loop 和 W-05 阻塞压缩均已完成技术验收并归档；任务与合并规格见对应归档 change 和 `openspec/specs/`。当前没有未完成的 change。真实业务数据源、工具、输入输出及判定规则由独立应用确认和联调，不影响受控 fixture 对 core 机制的技术验收。
 
 OpenSpec 的 6 项已合并规格严格校验通过；文档本地链接和代码围栏检查通过。格式检查不代替运行或业务验收。
 

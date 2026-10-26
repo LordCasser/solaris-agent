@@ -6,7 +6,12 @@ export function defineGenerationChannel<I extends Json = string, O extends Json 
   validChannel(config.name);
   if (!config.version || typeof config.version !== 'string' || typeof config.readOutput !== 'function') throw new ServiceError('invalid-channel');
   if (config.instructions !== undefined && typeof config.instructions !== 'string') throw new ServiceError('invalid-instructions');
-  keys(config.generate, ['model','instructions','sampling']);
+  keys(config.generate, ['model','instructions','sampling','context']);
+  keys(config.generate.context??{},['headroomTokens','keepRecentTokens']);
+  for(const [key,value] of Object.entries(config.generate.context??{})) {
+    if(key==='headroomTokens'&&value===0)continue;
+    positive(value);
+  }
   keys(config.generate.model, ['endpoint','modelId']);
   keys(config.generate.sampling, ['maxOutputTokens']);
   if (typeof config.generate.instructions !== 'string' || !config.generate.model.endpoint || !config.generate.model.modelId) throw new ServiceError('invalid-model');
@@ -56,7 +61,7 @@ function conversationChannel(config:Pick<InteractiveConfig,'name'|'version'|'ins
   for(const [key,value] of Object.entries(config.limits??{})) {if(key==='headroomTokens'&&value===0)continue;positive(value);}
 }
 function conversationConfig(role:ConversationConfig,channelTools:readonly string[]) {
-  keys(role,['model','instructions','sampling','tools','modelTools']);
+  keys(role,['model','instructions','sampling','context','tools','modelTools']);
   const {tools=[],modelTools=tools,...model}=role;toolNames(tools);toolNames(modelTools);
   if(tools.some(t=>!channelTools.includes(t))||modelTools.some(t=>!tools.includes(t)))throw new ServiceError('tool-outside-channel');
   defineGenerationChannel({name:'role',version:'1',generate:model,readOutput:text=>text});

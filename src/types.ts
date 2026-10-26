@@ -15,7 +15,7 @@ export type GenerationConfig<I extends Json = Json, O extends Json = Json> = {
   version: string;
   instructions?: string;
   knowledge?: { source: string; text: string }[];
-  generate: { model: ModelRef; instructions: string; sampling: { maxOutputTokens: number } };
+  generate: { model: ModelRef; instructions: string; sampling: { maxOutputTokens: number }; context?:{headroomTokens?:number;keepRecentTokens?:number} };
   limits?: { timeoutMs?: number; requestTimeoutMs?: number; maxAttempts?: number; headroomTokens?: number };
   parseInput?: (content: unknown) => I;
   renderInput?: (input: I) => string;

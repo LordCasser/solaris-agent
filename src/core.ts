@@ -9,7 +9,8 @@ import { loopInputs, loopRecords, loopPrefix, loopTime, type LoopSchedule } from
 import { chatCompletions, estimateInputTokens } from './protocol.js';
 import { artifactTool, boundedText, toolSpec, type ToolContext, type ToolDefinition, type ToolResult, type ToolSpec } from './tools.js';
 import { readArtifact, saveArtifact, type Artifact } from './artifacts.js';
-import { historyChanges, readHistory, readPayload, storePayload, type History, type StoredMessage, type StoredPayload } from './history.js';
+import { historyChanges, readHistory, readPayload, storePayload, type Compaction, type History, type StoredMessage, type StoredPayload } from './history.js';
+import { selectRange, summaryPayload, validSummary } from './compaction.js';
 
 type GenerationSnapshot = {
   name: string; version: string; instructions: string;
@@ -37,6 +38,7 @@ type Input = {
 };
 type Request = { requestRef: string; payload: StoredPayload; estimatedInputTokens: number; result?: ModelResult;
   messageId?:string;
+  purpose:'answer'|'summary';summaryFor?:string;attemptLimit?:number;compactionAttempted?:true;replaces?:string;replacedBy?:string;
   owner?: { key: string; revision: number; role: string; material: string; deadlineAt: number; conversationKey?: string; turnId?:string };
   stop?: { status: 'failed'|'cancelled'; code:string };
 };
@@ -46,6 +48,7 @@ type Conversation = {
   id: string; key:string; role:string; ownerSubmissionId:string; revision:number; material:string; tools:string[]; modelTools:string[];
   input: { submissionId:string; delivery:'included'; turnId:string; content:string };
   messageCount:number;
+  compaction?:string;
   turn: { id:string; inputRequestId?:string; deadlineAt:number; modelCalls:number; toolCalls:number; request?:string; batch?:string[];
     terminal?: { status:'completed'; text:string } | { status:'failed'|'cancelled'; code:string }; terminalAt?:number };
 };
@@ -102,6 +105,13 @@ function contextMessages(config:WorkflowSnapshot,model:LockedModel,tools:readonl
 function conversationChanges(c:Conversation,messages:StoredMessage[]=[]):{id:string;value:unknown}[] {
   return [{id:`conversation:${c.key}`,value:{...c,messageCount:c.messageCount+messages.length}},...historyChanges(c.id,c.messageCount,messages)];
 }
+function contextBudget(model:LockedModel,limits:GenerationSnapshot['limits']) {
+  const catalog=model.endpoint.models.find(m=>m.id===model.model.modelId)!;
+  const available=catalog.contextTokens-model.sampling.maxOutputTokens-(model.context?.headroomTokens??limits.headroomTokens);
+  const recent=model.context?.keepRecentTokens??Math.floor(available*0.25);
+  if(available<=0||recent<=0||recent>=available)throw new ServiceError('invalid-budget');
+  return {available,recent};
+}
 function validate(records: ReadonlyMap<string, unknown>,priorRecords?:ReadonlyMap<string,unknown>) {
   if (!records.size) return;
   const init=records.get('init') as Init;
@@ -155,8 +165,13 @@ function validate(records: ReadonlyMap<string, unknown>,priorRecords?:ReadonlyMa
     const histories=new Map(conversations.map(([,c])=>[c.id,c.messageCount]));
     for(const [id,request] of requests) {
       if(!d.input||!request.requestRef||!Number.isSafeInteger(request.estimatedInputTokens))throw 0;
+      if(!['answer','summary'].includes(request.purpose)||request.attemptLimit!==undefined&&(!Number.isSafeInteger(request.attemptLimit)||request.attemptLimit<=0)||request.compactionAttempted!==undefined&&request.compactionAttempted!==true)throw 0;
+      if((request.purpose==='summary')!==!!request.summaryFor)throw 0;
       const prior=priorRecords?.get(id) as Request|undefined;
       if(prior&&prior!==request&&digest(prior.payload)!==digest(request.payload))throw 0;
+      if(prior&&prior!==request&&digest([prior.requestRef,prior.owner,prior.purpose,prior.summaryFor,prior.replaces,prior.attemptLimit])!==digest([request.requestRef,request.owner,request.purpose,request.summaryFor,request.replaces,request.attemptLimit]))throw 0;
+      if(prior?.compactionAttempted&&!request.compactionAttempted||prior?.replacedBy&&prior.replacedBy!==request.replacedBy)throw 0;
+      if(prior?.result&&prior!==request&&digest(prior.result)!==digest(request.result))throw 0;
       readPayload(records,request.payload);
       const history=request.payload.history;
       if(request.owner?.conversationKey) {
@@ -253,9 +268,32 @@ function validate(records: ReadonlyMap<string, unknown>,priorRecords?:ReadonlyMa
       for(const [id,turn] of turns)if(id!==`turn:${turn.id}`||turn.id===main.turn?.id||!turn.terminal||!inputs.some(([,i])=>i.turnId===turn.id))throw 0;
     } else if(inputs.length||turns.length)throw 0;
     const messages=entriesOf<StoredMessage>(records,'message:');
+    const compactions=entriesOf<Compaction>(records,'compaction:');
+    for(const [id,range] of compactions) {
+      const source=records.get(`request:${range.source}`) as Request,summary=records.get(`request:${range.summary}`) as Request;
+      const c=source?.owner?.conversationKey?records.get(`conversation:${source.owner.conversationKey}`) as Conversation:undefined;
+      if(id!==`compaction:${range.source}`||!source?.compactionAttempted||!c||c.id!==range.historyId||range.previous!==source.payload.history.compaction||summary?.summaryFor!==range.source||summary.purpose!=='summary'||summary.attemptLimit!==2||summary.payload.tools?.length||summary.owner?.deadlineAt!==source.owner?.deadlineAt)throw 0;
+      const role=(d.init.config as WorkflowSnapshot).roles[source.owner!.role];
+      const selected=selectRange(records,source.payload,1+d.init.config.knowledge.length,source.owner!.turnId!,contextBudget(role,d.init.config.limits).recent);
+      if(!selected||selected.from!==range.from||selected.to!==range.to)throw 0;
+      if(digest(readPayload(records,summary.payload))!==digest(summaryPayload(records,source.payload,range)))throw 0;
+      const prior=priorRecords?.get(id) as Compaction|undefined;
+      const {replacement:_next,...fixed}=range;
+      if(prior){const {replacement:_previous,...old}=prior;if(digest(old)!==digest(fixed)||prior.replacement&&prior.replacement!==range.replacement)throw 0;}
+      if(range.replacement) {
+        const replacement=records.get(`request:${range.replacement}`) as Request;
+        if(!summary.result||!validSummary(summary.result,readPayload(records,summary.payload))||source.replacedBy!==range.replacement||replacement?.replaces!==range.source||replacement.payload.history.compaction!==range.source||replacement.attemptLimit!==(source.attemptLimit??d.init.config.limits.maxAttempts)-attemptsFor(records,source.requestRef).length)throw 0;
+      }
+    }
+    for(const [,request] of requests) {
+      if(request.summaryFor&&!records.has(`compaction:${request.summaryFor}`)||request.replacedBy&&!records.has(`request:${request.replacedBy}`))throw 0;
+      if(request.compactionAttempted&&!request.replaces&&!records.has(`compaction:${request.requestRef}`))throw 0;
+      if(request.replaces&&(records.get(`request:${request.replaces}`) as Request|undefined)?.replacedBy!==request.requestRef)throw 0;
+    }
+    for(const [,c] of conversations)if(c.compaction&&!(records.get(`compaction:${c.compaction}`) as Compaction|undefined)?.replacement)throw 0;
     if(messages.length!==[...histories.values()].reduce((sum,count)=>sum+count,0))throw 0;
     if(messages.some(([id,value])=>priorRecords?.has(id)&&priorRecords.get(id)!==value))throw 0;
-    if(records.size!==1+(d.init.kind==='interactive'?inputs.length+turns.length:d.input?1:0)+(d.workflow?1:0)+requests.length+entriesOf(records,'attempt:').length+calls.length+conversations.length+messages.length)throw 0;
+    if(records.size!==1+(d.init.kind==='interactive'?inputs.length+turns.length:d.input?1:0)+(d.workflow?1:0)+requests.length+entriesOf(records,'attempt:').length+calls.length+conversations.length+messages.length+compactions.length)throw 0;
   } catch { throw new ServiceError('corrupt-session', 503); }
 }
 
@@ -333,14 +371,15 @@ export class AgentServer {
       }
       const tools=(channel.tools??[]).map(name=>{const tool=this.tools.get(name);if(!tool)throw new ServiceError('unknown-tool');return toolSpec(tool);});
       const limits={timeoutMs:120_000,requestTimeoutMs:60_000,maxAttempts:2,headroomTokens:1024,...(channel.kind!=='interactive'?{maxTransitions:32}:{maxQueuedInputs:16}),maxModelCalls:12,maxToolCalls:24,maxToolAttempts:2,toolTimeoutMs:30_000,...channel.limits,maxModelOutputBytes:this.options.maxModelOutputBytes??8192,maxArtifactBytes:this.options.maxArtifactBytes??8*1024*1024};
-      for(const role of Object.values(roles)){const model=role.endpoint.models.find(m=>m.id===role.model.modelId)!;if(model.contextTokens-role.sampling.maxOutputTokens-limits.headroomTokens<=0)throw new ServiceError('invalid-budget');}
+      for(const role of Object.values(roles))contextBudget(role,limits);
       return freeze(json({name:channel.name,version:channel.version,instructions:channel.instructions??'',knowledge:channel.knowledge??[],roles,tools,limits,...(channel.kind==='loop'?{intervalMs:channel.intervalMs}:{})}));
     }
     const endpoint = this.endpoints.get(channel.generate.model.endpoint);
     const model = endpoint?.models.find(m => m.id === channel.generate.model.modelId);
     if (!endpoint || !model) throw new ServiceError('unknown-model');
     const limits = { timeoutMs: 120_000, requestTimeoutMs: 60_000, maxAttempts: 2, headroomTokens: Math.max(1024, Math.ceil(model.contextTokens*0.05)), ...channel.limits };
-    if (channel.generate.sampling.maxOutputTokens > model.maxOutputTokens || model.contextTokens - channel.generate.sampling.maxOutputTokens - limits.headroomTokens <= 0) throw new ServiceError('invalid-budget');
+    if (channel.generate.sampling.maxOutputTokens > model.maxOutputTokens) throw new ServiceError('invalid-budget');
+    contextBudget({...channel.generate,endpoint},limits);
     return freeze(json({ name: channel.name, version: channel.version, instructions: channel.instructions ?? '', knowledge: channel.knowledge ?? [], generate: channel.generate, endpoint, limits }));
   }
   async allowed(access: Access): Promise<boolean | 'unknown'> {
@@ -862,10 +901,9 @@ class StoredSession {
           { role:'user', content:this.state.input!.rendered! },
         ], maxOutputTokens: config.generate.sampling.maxOutputTokens };
         const estimatedInputTokens = estimateInputTokens(payload);
-        const model = config.endpoint.models.find(m=>m.id===payload.model)!;
-        if (estimatedInputTokens >= model.contextTokens-payload.maxOutputTokens-config.limits.headroomTokens) { await this.saveStop('failed','context-budget'); return; }
+        if (estimatedInputTokens >= contextBudget({...config.generate,endpoint:config.endpoint},config.limits).available) { await this.saveStop('failed','context-budget'); return; }
         const requestRef=randomUUID(),frozen=storePayload(payload,requestRef);
-        await this.activeCommit(epoch,()=>[{ id:'request', value:{ requestRef,payload:frozen.payload,estimatedInputTokens } },...frozen.changes]);
+        await this.activeCommit(epoch,()=>[{ id:'request', value:{ requestRef,payload:frozen.payload,estimatedInputTokens,purpose:'answer' } },...frozen.changes]);
       }
       if(!this.live(epoch))return;
       const result=await this.sample('request',{...config.generate,endpoint:config.endpoint},epoch,signal);
@@ -884,18 +922,81 @@ class StoredSession {
     await this.activeCommit(epoch,d=>[{id:'input',value:{...d.input!,terminal:{status:'completed',output},terminalAt:Date.now()}}]);
     clearTimeout(this.deadline);
   }
+  compactionCurrent(source:Request,epoch:number):boolean {
+    const key=source.owner?.conversationKey;
+    const c=key?this.records.get(`conversation:${key}`) as Conversation|undefined:undefined;
+    return this.live(epoch)&&!source.stop&&!source.result&&!source.replacedBy&&!!c&&!c.turn.batch&&!c.turn.terminal&&c.turn.id===source.owner!.turnId&&c.turn.request===`request:${source.requestRef}`;
+  }
+  async compact(key:string,model:LockedModel,epoch:number,signal:AbortSignal):Promise<void> {
+    let source=this.records.get(key) as Request;
+    if(!this.compactionCurrent(source,epoch))return;
+    const config=this.state.init.config,budget=contextBudget(model,config.limits);
+    const remaining=()=> (source.attemptLimit??config.limits.maxAttempts)-attemptsFor(this.records,source.requestRef).length;
+    if(remaining()<=0)throw new ServiceError('context-budget');
+    const id=`compaction:${source.requestRef}`;
+    let range=this.records.get(id) as Compaction|undefined;
+    if(!range) {
+      if(source.compactionAttempted)throw new ServiceError('context-budget');
+      const fixedEnd=1+config.knowledge.length;
+      const selected=selectRange(this.records,source.payload,fixedEnd,source.owner!.turnId!,budget.recent);
+      if(!selected)throw new ServiceError('context-budget');
+      const payload=summaryPayload(this.records,source.payload,selected);
+      const estimatedInputTokens=estimateInputTokens(payload),catalog=model.endpoint.models.find(m=>m.id===payload.model)!;
+      if(estimatedInputTokens>=catalog.contextTokens-payload.maxOutputTokens-(model.context?.headroomTokens??config.limits.headroomTokens))throw new ServiceError('context-budget');
+      const requestRef=randomUUID(),frozen=storePayload(payload,requestRef);
+      const {conversationKey:_conversation,...owner}=source.owner!;
+      const summary:Request={requestRef,payload:frozen.payload,estimatedInputTokens,owner,purpose:'summary',summaryFor:source.requestRef,attemptLimit:2};
+      range={source:source.requestRef,summary:requestRef,historyId:source.payload.history.id,...selected,...(source.payload.history.compaction?{previous:source.payload.history.compaction}:{})};
+      await this.activeCommit(epoch,()=>this.compactionCurrent(source,epoch)?[{id:key,value:{...source,compactionAttempted:true}},{id,value:range!},{id:`request:${requestRef}`,value:summary},...frozen.changes]:[]);
+      source=this.records.get(key) as Request;
+      if(!this.compactionCurrent(source,epoch))return;
+    }
+    let result:ModelResult|undefined;
+    try {result=await this.sample(`request:${range.summary}`,model,epoch,signal);}
+    catch(error){if(this.compactionCurrent(this.records.get(key) as Request,epoch))throw error;return;}
+    source=this.records.get(key) as Request;
+    if(!result||!this.compactionCurrent(source,epoch)||!await this.executionAllowed(epoch,model.model))return;
+    if(Date.now()>=source.owner!.deadlineAt){await this.saveStop('cancelled','deadline');return;}
+    const summary=this.records.get(`request:${range.summary}`) as Request;
+    if(!validSummary(result,readPayload(this.records,summary.payload)))throw new ServiceError('context-budget');
+    const c=this.records.get(`conversation:${source.owner!.conversationKey}`) as Conversation;
+    if(c.compaction!==range.previous||c.messageCount<source.payload.history.count||remaining()<=0)throw new ServiceError('context-budget');
+    const requestRef=randomUUID(),adopted={...range,replacement:requestRef};
+    const payload={...source.payload,history:{...source.payload.history,compaction:source.requestRef}};
+    const candidate=new Map(this.records);candidate.set(id,adopted);
+    const estimatedInputTokens=estimateInputTokens(readPayload(candidate,payload));
+    if(estimatedInputTokens>=budget.available||estimatedInputTokens>=source.estimatedInputTokens)throw new ServiceError('context-budget');
+    const replacement:Request={...source,requestRef,payload,estimatedInputTokens,replaces:source.requestRef,attemptLimit:remaining()};
+    await this.activeCommit(epoch,()=>this.compactionCurrent(source,epoch)?[
+      {id,value:adopted},{id:key,value:{...source,replacedBy:requestRef}},{id:`request:${requestRef}`,value:replacement},
+      {id:`conversation:${c.key}`,value:{...c,compaction:source.requestRef,turn:{...c.turn,request:`request:${requestRef}`}}},
+    ]:[]);
+  }
   async sample(key:string,model:LockedModel,epoch:number,signal:AbortSignal):Promise<ModelResult|undefined> {
       const config=this.state.init.config;
       while(this.live(epoch)&&!await this.stopped()) {
         const request=this.records.get(key) as Request;
         if(!request)throw new ServiceError('missing-request',503);
+        if(request.replacedBy){key=`request:${request.replacedBy}`;continue;}
+        if(request.summaryFor) {
+          const source=this.records.get(`request:${request.summaryFor}`) as Request;
+          if(!source||!this.compactionCurrent(source,epoch))return;
+          if(attemptsFor(this.records,source.requestRef).length>=(source.attemptLimit??config.limits.maxAttempts))throw new ServiceError('context-budget');
+        }
         const deadlineAt=request.owner?.deadlineAt??this.state.input!.deadlineAt;
         if(Date.now()>=deadlineAt){await this.saveStop('cancelled','deadline');return;}
         if(!await this.executionAllowed(epoch,model.model))return;
         if(request.result)return request.result;
         const attempts=attemptsFor(this.records,request.requestRef),previous=attempts.at(-1);
+        if(request.owner?.conversationKey&&request.purpose==='answer'&&(this.records.has(`compaction:${request.requestRef}`)||request.estimatedInputTokens>=contextBudget(model,config.limits).available||previous?.code==='context-overflow'&&!request.compactionAttempted)) {
+          await this.compact(key,model,epoch,signal);
+          if(!this.live(epoch))return;
+          if(!(this.records.get(key) as Request).replacedBy)return;
+          continue;
+        }
+        if(request.purpose==='summary'&&(previous?.outcome==='error'&&!previous.retryable||attempts.length>=2))throw new ServiceError('context-budget');
         if(previous?.outcome==='error'&&!previous.retryable){await this.saveStop('failed',previous.code??'model-error');return;}
-        if(attempts.length>=config.limits.maxAttempts){await this.saveStop('failed',previous?.code??'attempt-limit');return;}
+        if(attempts.length>=(request.attemptLimit??config.limits.maxAttempts)){await this.saveStop('failed',previous?.code??'attempt-limit');return;}
         if (previous?.retryAt && previous.retryAt > Date.now()) await bounded(s=>new Promise<void>((resolve,reject)=>{
           const timer=setTimeout(resolve,previous.retryAt!-Date.now());
           s.addEventListener('abort',()=>{clearTimeout(timer);reject(s.reason);},{once:true});
@@ -963,10 +1064,9 @@ class StoredSession {
     const fixed={model:model.model.modelId,maxOutputTokens:model.sampling.maxOutputTokens,...(tools.length?{tools}:{})};
     const payload:ModelPayload=Array.isArray(messages)?{...fixed,messages}:readPayload(this.records,{...fixed,history:messages});
     const estimatedInputTokens=estimateInputTokens(payload);
-    const catalog=model.endpoint.models.find(m=>m.id===model.model.modelId)!;
-    if(estimatedInputTokens>=catalog.contextTokens-payload.maxOutputTokens-config.limits.headroomTokens)throw new ServiceError('context-budget');
+    if(Array.isArray(messages)&&estimatedInputTokens>=contextBudget(model,config.limits).available)throw new ServiceError('context-budget');
     const requestRef=randomUUID(),frozen=storePayload(payload,requestRef,Array.isArray(messages)?undefined:messages);
-    return {request:{requestRef,payload:frozen.payload,estimatedInputTokens,owner},changes:frozen.changes};
+    return {request:{requestRef,payload:frozen.payload,estimatedInputTokens,owner,purpose:'answer'},changes:frozen.changes};
   }
   async workWorkflow(epoch:number,signal:AbortSignal) {
     const config=this.workflowConfig,channel=this.server.channels.get(this.state.init.channel) as WorkflowChannel;
@@ -1066,7 +1166,7 @@ class StoredSession {
   async investigate(key:string,epoch:number,signal:AbortSignal) {
     const id=`conversation:${key}`,config=this.workflowConfig;
     while(await this.executionAllowed(epoch)) {
-      const c=this.records.get(id) as Conversation;
+      let c=this.records.get(id) as Conversation;
       if(c.turn.terminal)return;
       if(Date.now()>=c.turn.deadlineAt){await this.saveStop('cancelled','deadline');return;}
       const model=config.roles[c.role];
@@ -1086,9 +1186,10 @@ class StoredSession {
       }
       const result=await this.sample(c.turn.request,model,epoch,signal);
       if(!result||!await this.executionAllowed(epoch,model.model))return;
+      c=this.records.get(id) as Conversation;
       if(result.stop==='length'){await this.saveStop('failed','truncated-output');return;}
       const {request:_request,...turn}=c.turn;
-      const messageId=(this.records.get(c.turn.request) as Request).messageId;
+      const messageId=(this.records.get(c.turn.request!) as Request).messageId;
       if(result.stop==='stop') {
         if(!result.text.trim()||result.toolCalls?.length){await this.saveStop('failed','invalid-output');return;}
         await this.activeCommit(epoch,d=>[...conversationChanges({...c,turn:{...turn,terminal:{status:'completed',text:result.text},terminalAt:Date.now()}},[{role:'assistant',content:result.text,...(messageId?{messageId}:{})}]),
@@ -1114,7 +1215,7 @@ class StoredSession {
       if(turnId!==previous)stopped(index,previous);
       previous=turnId;
     }
-    stopped(c.messageCount,previous);return {id:c.id,count:c.messageCount,...(notes.length?{notes}:{})};
+    stopped(c.messageCount,previous);return {id:c.id,count:c.messageCount,...(notes.length?{notes}:{}),...(c.compaction?{compaction:c.compaction}:{})};
   }
   async toolAllowed(call:ToolCall,epoch:number):Promise<boolean> {
     if(!await this.executionAllowed(epoch))return false;

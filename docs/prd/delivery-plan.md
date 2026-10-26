@@ -30,10 +30,11 @@ MVP-1 的调查 child 是程序创建的普通 conversation，不意味着已支
 | [add-tool-workflows](../../openspec/changes/archive/2026-10-23-add-tool-workflows/proposal.md) | P1 | tool-conversations、workflow-channel | 工具、单 turn 调查和固定流程；已验收归档，依赖已验收的 P0 |
 | [add-interactive-channel](../../openspec/changes/archive/2026-10-23-add-interactive-channel/proposal.md) | P2 | interactive-channel | 已验收归档；多 turn、followUp 队列、正文流与历史 |
 | [add-loop-channel](../../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) | P2 独立特性 | loop-channel、session-service | L-01 至 L-05；依赖 P1，固定间隔与独立上下文，已实现，技术验证见[开发记录](../development.md) |
+| [add-blocking-compaction](../../openspec/changes/archive/2026-10-26-add-blocking-compaction/proposal.md) | P2 独立核心机制 | tool-conversations | W-05；预算触发、原文保留、工具配对、原子采用与恢复已验收归档；不包含手动或提前压缩 |
 
 每个 change 包含 proposal、delta specs、design、tasks。P0 实现、故障测试及限定 endpoint 的真实联调已记录并归档；P1 实现和受控场景测试已完成并归档，规格已合并至 `openspec/specs/`；P2 interactive 也已完成技术验收并归档。下游文档齐全不代表依赖已完成，OpenSpec 的制品状态也不执行跨 change 的依赖调度；实施者按本表检查。
 
-前三个 change 按表中顺序实施，interactive 实际复用 P1 的对话、工具和收尾，不要求每个交互 channel 先运行 workflow。loop 是随后选中的独立特性，依赖 P1，不依赖 interactive、压缩、动态计划或委派；它不新增第四个 MVP，也不扩大 P0。其他特性按下表前置条件选取，不必等待同优先级其他特性全部完成。W-05 阻塞压缩可在 P1 后独立加入，无需等待交互 MVP；在它实现前，P1/P2 都按硬预算失败，保留历史。
+前三个 change 按表中顺序实施，interactive 实际复用 P1 的对话、工具和收尾，不要求每个交互 channel 先运行 workflow。loop 是随后选中的独立特性，依赖 P1，不依赖 interactive、压缩、动态计划或委派；它不新增第四个 MVP，也不扩大 P0。W-05 阻塞压缩已作为独立核心增量完成，依赖 P1，不要求 interactive；无合法历史前缀或压缩仍超限时继续明确失败并保留历史。其他特性按下表前置条件选取，不必等待同优先级其他特性全部完成。
 
 P0、P1 和 P2 交互 MVP 已完成审查修复和场景验收，三个 change 均已归档且规格已合并至 `openspec/specs/`。若前置实现改变合同，下游开工前须重新核对，不能把草案当成已经发布的 API。
 
@@ -43,7 +44,6 @@ P0、P1 和 P2 交互 MVP 已完成审查修复和场景验收，三个 change �
 
 | 需求 | 优先级 | 候选 change | 前置条件与最小范围 |
 |---|---|---|---|
-| W-05 阻塞压缩 | P2 | add-blocking-compaction | P1；按[上下文预算合同](../design/runtime/08-context-budget.md)验收合法历史切分、输入原文保留、摘要预算与校验，以及采用、取消、重启一致性；无合法区间或仍超限则失败；不依赖 interactive |
 | W-06 动态调查计划 | P2 | add-dynamic-investigation-plans | P1；用 fixture 验证规划、阶段 ID、有限修订、进度与恢复；不依赖委派、压缩或 interactive；真实告警规则仍待 D-02 |
 | W-07 受监督委派 | P2 | add-supervised-delegation | P1；名单、出生权限、child 名额、父级收尾；不开放递归和后台执行 |
 | C-09 endpoint 覆盖 | P2 | extend-byok-protocols | P0；补齐另两种协议及自定义第四种协议验收，不增加 OAuth |

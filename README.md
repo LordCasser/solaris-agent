@@ -1,6 +1,6 @@
 # Solaris Agent
 
-面向自有云服务器的 TypeScript agent server。四个 OpenSpec change 已验收归档：持久单次生成、固定 workflow 与工具调查、交互式多轮对话、固定间隔 loop。技术验证见[开发记录](docs/development.md)。P0 的 BigModel 真实 BYOK 联调已通过；workflow、interactive 和 loop 使用受控模型、工具与 MCP 验证执行和恢复。
+面向自有云服务器的 TypeScript agent server。核心 OpenSpec change 已验收归档：持久单次生成、固定 workflow 与工具调查、交互式多轮对话、固定间隔 loop、W-05 阻塞压缩。技术验证见[开发记录](docs/development.md)。P0 的 BigModel 真实 BYOK 联调已通过；其余机制使用受控模型、工具与 MCP 验证执行和恢复。
 
 先读 [产品需求 PRD](docs/prd/README.md) 和 [MVP 实施计划](docs/prd/delivery-plan.md)：当前三个 MVP 覆盖持久单次生成、工具 workflow 和交互对话；固定间隔 loop 作为后续独立特性已实现，不新增第四个 MVP。各阶段按 [OpenSpec](openspec/README.md) 组织提案、规格、设计与任务。[本地开发与验证](docs/development.md) 说明当前入口、配置、测试和未验收项。
 
