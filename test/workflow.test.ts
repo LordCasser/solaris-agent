@@ -6,6 +6,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { defineTool, ModelError, defineWorkflowChannel } from '../src/index.js';
 import type { EndpointProtocol, ModelPayload, WorkflowContext } from '../src/index.js';
 import { setup, workflow, owner, protocol, query, endpoint, values, deferred, until } from './workflow-fixture.js';
+import { readHistory } from '../src/history.js';
 
 test('fixed workflow adopts a closed investigation and persists only program progress',async t=>{
   let executions=0;
@@ -20,7 +21,7 @@ test('fixed workflow adopts a closed investigation and persists only program pro
   assert.equal((await s.submit({requestId:'case',content:'changed'})).created,false);
   const records=await f.records(s.sessionId);const [c]=values(records,'conversation:');
   assert.equal(values(records,'conversation:').length,1);assert.equal(c.input.turnId,c.turn.id);assert.equal(c.turn.terminal.status,'completed');
-  assert.equal(c.messages.filter((m:any)=>m.role==='tool').length,1);
+  assert.equal(readHistory(records,{id:c.id,count:c.messageCount}).filter(m=>m.role==='tool').length,1);
   assert.equal(values(records,'request:').length,3);
   assert.equal(values(records,'call:')[0].attempts,1);
 });
@@ -238,8 +239,7 @@ test('JSONL with a completed call but missing paired history is rejected rather 
   const f=await setup(t);const s=await f.create();await(await s.submit({requestId:'q',content:'x'})).wait();await f.core.close();
   const path=join(f.dataDir,'investigation','sessions',s.sessionId,'main.jsonl');
   const rows=(await readFile(path,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  const last=rows.at(-1);const c=values(await f.records(s.sessionId),'conversation:')[0];
-  rows.push({version:1,seq:last.seq+1,changes:[{id:`conversation:${c.key}`,value:{...c,messages:c.messages.filter((m:any)=>m.role!=='tool')}}]});
+  for(const row of rows)row.changes=row.changes.filter((change:any)=>!(change.id.startsWith('message:')&&change.value.role==='tool'));
   await writeFile(path,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
   const restored=await f.open();await assert.rejects(restored.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner}),/corrupt-session/);
 });
@@ -249,7 +249,8 @@ test('tool quota stops and pairs the whole requested batch before any action',as
   const f=await setup(t,{channels:[workflow({limits:{maxToolCalls:1}})],tools:[defineTool({...query(),execute:()=>{executed++;return {data:'x'};}})],protocol:{async *stream(){yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'a',name:'query',arguments:'{"caseId":"1"}'},{id:'b',name:'query',arguments:'{"caseId":"2"}'}]};}}});
   const s=await f.create();assert.deepEqual(await(await s.submit({requestId:'q',content:'x'})).wait(),{status:'failed',code:'tool-call-limit'});assert.equal(executed,0);
   const records=await f.records(s.sessionId);assert.ok(values(records,'call:').every(c=>c.outcome==='failed'&&c.attempts===0));
-  assert.equal(values(records,'conversation:')[0].messages.filter((m:any)=>m.role==='tool').length,2);
+  const conversation=values(records,'conversation:')[0];
+  assert.equal(readHistory(records,{id:conversation.id,count:conversation.messageCount}).filter(m=>m.role==='tool').length,2);
 });
 
 test('retained evidence checks original resource arguments for reading without requiring tool execution permission',async t=>{

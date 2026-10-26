@@ -35,12 +35,14 @@ function encodeChange(change: unknown): Change {
   }
 }
 
-function decodeLog(bytes: Buffer, validate?: (records: ReadonlyMap<string, unknown>) => void) {
+type Validate = (records:ReadonlyMap<string,unknown>,previous?:ReadonlyMap<string,unknown>)=>void;
+
+function decodeLog(bytes: Buffer, validate?: Validate) {
   const completeBytes = bytes.lastIndexOf(0x0a) + 1;
   let text: string;
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, completeBytes)); }
   catch { throw corrupt(); }
-  const records = new Map<string, unknown>();
+  let records = new Map<string, unknown>();
   let seq = 0;
 
   if (text) {
@@ -52,6 +54,7 @@ function decodeLog(bytes: Buffer, validate?: (records: ReadonlyMap<string, unkno
         const row = entry as Record<string, unknown>;
         if (row.version !== 1 || !Number.isSafeInteger(row.seq) || (row.seq as number) !== seq + 1 || !Array.isArray(row.changes)) throw corrupt();
         const changed = new Set<string>();
+        const candidate=new Map(records);
         for (const raw of row.changes) {
           if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw corrupt();
           const change = raw as Record<string, unknown>;
@@ -60,9 +63,10 @@ function decodeLog(bytes: Buffer, validate?: (records: ReadonlyMap<string, unkno
           try { value = freeze(json(change.value)); }
           catch { throw corrupt(); }
           changed.add(change.id);
-          records.set(change.id, value);
+          candidate.set(change.id, value);
         }
-        validate?.(records);
+        validate?.(candidate,records);
+        records=candidate;
         seq = row.seq as number;
       }
     } catch {
@@ -82,9 +86,9 @@ export class Journal {
   private isFaulted = false;
   private closed = false;
 
-  private constructor(private readonly file: string, private readonly validate?: (records: ReadonlyMap<string, unknown>) => void) {}
+  private constructor(private readonly file: string, private readonly validate?: Validate) {}
 
-  static async open(file: string, validate?: (records: ReadonlyMap<string, unknown>) => void): Promise<Journal> {
+  static async open(file: string, validate?: Validate): Promise<Journal> {
     const journal = new Journal(file, validate);
     let bytes: Buffer;
     try { bytes = await readFile(file); }
@@ -160,7 +164,7 @@ export class Journal {
 
       const candidate = new Map(this.current);
       for (const change of proposed) candidate.set(change.id, change.value);
-      this.validate?.(candidate);
+      this.validate?.(candidate,this.current);
 
       const nextSeq = this.sequence + 1;
       const bytes = Buffer.from(JSON.stringify({ version: 1, seq: nextSeq, changes: proposed }) + '\n', 'utf8');

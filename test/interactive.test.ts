@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { defineInteractiveChannel, defineTool, ModelError } from '../src/index.js';
 import type { InteractiveConfig, ModelPayload, WatchEvent } from '../src/index.js';
 import { setup, owner, role, endpoint, query, deferred, until, values } from './workflow-fixture.js';
+import { readPayload } from '../src/history.js';
 
 const chat=(options:Partial<InteractiveConfig>={})=>defineInteractiveChannel({name:'investigation',version:'1',conversation:role,limits:{timeoutMs:10_000},...options});
 const path=(dir:string,id:string)=>join(dir,'investigation','sessions',id,'main.jsonl');
@@ -88,11 +89,17 @@ test('cancel and queued discard are one commit; stopped tool receipts and stop r
   const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],tools:[defineTool({...query(),execute:async()=>{start.resolve();await release.promise;return {data:'late evidence'};}})],protocol:{async *stream(r){payloads.push(r.payload);if(++calls===1)yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'c',name:'query',arguments:'{"caseId":"42"}'}]};else yield {type:'result',text:'new answer',stop:'stop'};}}});
   const s=await f.create();const a=await s.submit({requestId:'a',content:'old goal'});await start.promise;
   const b=await s.submit({requestId:'b',content:'discard me'});const turnId=(await s.findInput('a'))!.turnId!;
+  const before=await f.records(s.sessionId),request=values(before,'request:')[0];
+  const frozen=readPayload(before,request.payload);
   assert.equal((await s.abort({turnId})).status,'cancelled');
   assert.deepEqual(await b.wait(),{status:'discarded',code:'cancelled'});assert.equal((await a.wait()).status,'cancelled');
   const log=(await readFile(path(f.dataDir,s.sessionId),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
   const stop=log.find(row=>row.changes.some((c:any)=>c.id==='input:a'&&c.value.stop));
   assert.ok(stop.changes.some((c:any)=>c.id==='input:b'&&c.value.delivery==='discarded'));
+  const cleanup=log.find(row=>row.changes.some((c:any)=>c.id.startsWith('message:')&&c.value.role==='tool'));
+  assert.ok(cleanup.changes.some((c:any)=>c.id.startsWith('call:')&&c.value.outcome==='cancelled'));
+  assert.ok(cleanup.changes.some((c:any)=>c.id==='conversation:main'&&c.value.turn.terminal?.status==='cancelled'));
+  assert.ok(cleanup.changes.some((c:any)=>c.id==='input:a'&&c.value.terminal?.status==='cancelled'));
   release.resolve();await f.core.close();const core=await f.open();await core.recover();
   const h=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
   assert.equal((await(await h.submit({requestId:'c',content:'new goal'})).wait()).status,'completed');
@@ -101,6 +108,7 @@ test('cancel and queued discard are one commit; stopped tool receipts and stop r
   assert.ok(history.some(m=>m.role==='system'&&m.content.includes('unfinished goal is not a pending instruction')));
   assert.equal(history.some(m=>m.content.includes('discard me')||m.content.includes('late evidence')),false);
   assert.equal((await h.abort({turnId})).status,'cancelled');assert.equal(calls,2);
+  assert.deepEqual(readPayload(await f.records(s.sessionId),request.payload),frozen);
 });
 
 test('target cancellation cannot reach a newer turn if completion wins while cancellation waits to commit',async t=>{
@@ -199,7 +207,7 @@ test('recovery rejects missing public message positions instead of silently losi
   const f=await setup(t,{channels:[chat()],protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}});
   const s=await f.create();await(await s.submit({requestId:'a',content:'question'})).wait();await f.core.close();
   const rows=(await readFile(path(f.dataDir,s.sessionId),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  const main=rows.at(-1).changes.find((c:any)=>c.id==='conversation:main').value;delete main.messages.at(-1).position;
+  const message=rows.at(-1).changes.find((c:any)=>c.id.startsWith('message:')).value;delete message.position;
   await writeFile(path(f.dataDir,s.sessionId),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
   const core=await f.open();await assert.rejects(core.recover(),/corrupt-session/);
 });

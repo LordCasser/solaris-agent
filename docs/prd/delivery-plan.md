@@ -43,7 +43,6 @@ P0、P1 和 P2 交互 MVP 已完成审查修复和场景验收，三个 change �
 
 | 需求 | 优先级 | 候选 change | 前置条件与最小范围 |
 |---|---|---|---|
-| 持久化债务 | P2 | reduce-duplicate-persistence-history | P1；减少创建模型请求时 conversation 与 payload 的历史重复持久化，保留原子提交、历史、恢复和取消语义；不以提高批次上限代替修复，不混入压缩实现 |
 | W-05 阻塞压缩 | P2 | add-blocking-compaction | P1；按[上下文预算合同](../design/runtime/08-context-budget.md)验收合法历史切分、输入原文保留、摘要预算与校验，以及采用、取消、重启一致性；无合法区间或仍超限则失败；不依赖 interactive |
 | W-06 动态调查计划 | P2 | add-dynamic-investigation-plans | P1；用 fixture 验证规划、阶段 ID、有限修订、进度与恢复；不依赖委派、压缩或 interactive；真实告警规则仍待 D-02 |
 | W-07 受监督委派 | P2 | add-supervised-delegation | P1；名单、出生权限、child 名额、父级收尾；不开放递归和后台执行 |
@@ -64,7 +63,7 @@ P0、P1 和 P2 交互 MVP 已完成审查修复和场景验收，三个 change �
 
 I-04、W-08 各包含几个独立增强项，完成其中一项只关闭该行的验收，不代表整个需求组完成。后续 change 引用编号时须同时写明具体特性，不合并成一次“大增强”。
 
-持久化债务已复现：固定知识 520000 ASCII 字节、输入 20000 字节、contextTokens 1000000 时，创建请求同批重写完整 conversation 与 payload，1 MiB JSONL 批次上限先于模型预算触发，返回 `record-too-large` 且未采样。该项与 W-05 阻塞压缩独立处理；手动压缩和提前压缩仍另行排期，不并入 W-05。
+`reduce-duplicate-persistence-history` 已独立实现：消息按序不可变保存，conversation 保留数量，冻结请求引用原历史前缀。回归使用通用多轮长消息累积，验证大历史不再随检查点和 payload 反复写入，并覆盖原子提交、恢复及取消。该项不改变 1 MiB 批次上限，也不实现 W-05 压缩；手动压缩和提前压缩仍另行排期。
 
 ## 实施纪律
 

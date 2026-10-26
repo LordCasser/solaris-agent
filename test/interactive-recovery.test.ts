@@ -11,6 +11,7 @@ import type { TestContext } from 'node:test';
 import { defineInteractiveChannel } from '../src/index.js';
 import type { EndpointProtocol } from '../src/types.js';
 import { setup, owner, endpoint, readRecords, values } from './workflow-fixture.js';
+import { readHistory, readPayload } from '../src/history.js';
 
 function interactive() {
   return defineInteractiveChannel({
@@ -50,7 +51,7 @@ test('a stream crash reuses the active turn and request, drops partial text, the
   assert.equal(oldQ1.delivery, 'included');
   assert.equal(oldQ2.delivery, 'queued');
   assert.equal(oldMain.turn.deadlineAt, oldQ1.deadlineAt);
-  assert.equal(oldMain.messages.some((message: any) => message.content.includes('uncommitted partial')), false);
+  assert.equal(readHistory(before,{id:oldMain.id,count:oldMain.messageCount}).some(message => message.content.includes('uncommitted partial')), false);
   assert.equal(values(before, 'attempt:').filter((attempt: any) => attempt.requestRef === oldRequestRef).length, 1);
 
   const callsFile = join(dataDir, 'model-calls');
@@ -78,17 +79,18 @@ test('a stream crash reuses the active turn and request, drops partial text, the
   assert.equal((after.get(`turn:${oldTurnId}`) as any).deadlineAt, oldMain.turn.deadlineAt);
   assert.equal((after.get(`turn:${oldTurnId}`) as any).terminal.status, 'completed');
   assert.equal(q2.delivery, 'included');
-  assert.equal(main.messages.filter((message: any) => message.role === 'user' && message.content === 'second question').length, 1);
-  assert.deepEqual(main.messages.filter((message: any) => message.role !== 'system').map((message: any) => [message.role, message.content]), [
+  const messages=readHistory(after,{id:main.id,count:main.messageCount});
+  assert.equal(messages.filter(message => message.role === 'user' && message.content === 'second question').length, 1);
+  assert.deepEqual(messages.filter(message => message.role !== 'system').map(message => [message.role, message.content]), [
     ['user', 'first question'], ['assistant', 'first answer'], ['user', 'second question'], ['assistant', 'second answer'],
   ]);
   const requests = values(after, 'request:');
   const q1Request = requests.find((request: any) => request.requestRef === oldRequestRef);
   assert.ok(q1Request);
-  assert.ok(requests.some((request: any) => request.owner?.material === 'second question' && request.payload.messages.some((message: any) => message.role === 'assistant' && message.content === 'first answer')));
+  assert.ok(requests.some((request: any) => request.owner?.material === 'second question' && readPayload(after,request.payload).messages.some(message => message.role === 'assistant' && message.content === 'first answer')));
   assert.equal(values(after, 'attempt:').filter((attempt: any) => attempt.requestRef === oldRequestRef).length, 2);
   assert.equal(lineCount(await readFile(callsFile, 'utf8')), 3);
-  assert.equal(main.messages.some((message: any) => message.content.includes('uncommitted partial')), false);
+  assert.equal(messages.some(message => message.content.includes('uncommitted partial')), false);
 });
 
 test('a crash after completion keeps the completed turn and runs only its already queued successor', async t => {
@@ -130,7 +132,7 @@ test('a crash after completion keeps the completed turn and runs only its alread
   assert.ok(q1After.result);
   assert.equal(values(after, 'attempt:').filter((attempt: any) => attempt.requestRef === oldQ1Request?.requestRef).length, 1);
   assert.equal(lineCount(await readFile(callsFile, 'utf8')), 2);
-  assert.deepEqual(main.messages.filter((message: any) => message.role !== 'system').map((message: any) => [message.role, message.content]), [
+  assert.deepEqual(readHistory(after,{id:main.id,count:main.messageCount}).filter(message => message.role !== 'system').map(message => [message.role, message.content]), [
     ['user', 'first question'], ['assistant', 'first answer'], ['user', 'second question'], ['assistant', 'second answer'],
   ]);
 });
