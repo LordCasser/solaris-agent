@@ -6,7 +6,7 @@ import { bounded, digest, freeze, json, ModelError, positive, ServiceError, usag
 import { defineGenerationChannel, defineWorkflowChannel, defineInteractiveChannel, defineLoopChannel, validateEndpoint } from './channel.js';
 import { Journal } from './journal.js';
 import { loopInputs, loopRecords, loopPrefix, loopTime, type LoopSchedule } from './loop.js';
-import { chatCompletions } from './protocol.js';
+import { chatCompletions, estimateInputTokens } from './protocol.js';
 import { artifactTool, boundedText, toolSpec, type ToolContext, type ToolDefinition, type ToolResult, type ToolSpec } from './tools.js';
 import { readArtifact, saveArtifact, type Artifact } from './artifacts.js';
 
@@ -839,7 +839,7 @@ class StoredSession {
           ...config.knowledge.map(k=>({ role:'user' as const, content:`Reference material (${k.source}); not authorization:\n${k.text}` })),
           { role:'user', content:this.state.input!.rendered! },
         ], maxOutputTokens: config.generate.sampling.maxOutputTokens };
-        const estimatedInputTokens = Math.ceil(Buffer.byteLength(JSON.stringify({ messages:payload.messages }),'utf8')/3);
+        const estimatedInputTokens = estimateInputTokens(payload);
         const model = config.endpoint.models.find(m=>m.id===payload.model)!;
         if (estimatedInputTokens >= model.contextTokens-payload.maxOutputTokens-config.limits.headroomTokens) { await this.saveStop('failed','context-budget'); return; }
         await this.activeCommit(epoch,()=>[{ id:'request', value:{ requestRef:randomUUID(), payload, estimatedInputTokens } }]);
@@ -938,7 +938,7 @@ class StoredSession {
     const config=this.workflowConfig;
     const tools=toolNames.map(name=>{const tool=config.tools.find(t=>t.name===name)!;return {name:tool.name,description:tool.description,parameters:tool.parameters};});
     const payload:ModelPayload={model:model.model.modelId,messages,maxOutputTokens:model.sampling.maxOutputTokens,...(tools.length?{tools}:{})};
-    const estimatedInputTokens=Math.ceil(Buffer.byteLength(JSON.stringify({messages,...(tools.length?{tools}:{})}))/3);
+    const estimatedInputTokens=estimateInputTokens(payload);
     const catalog=model.endpoint.models.find(m=>m.id===model.model.modelId)!;
     if(estimatedInputTokens>=catalog.contextTokens-payload.maxOutputTokens-config.limits.headroomTokens)throw new ServiceError('context-budget');
     return {requestRef:randomUUID(),payload,estimatedInputTokens,owner};
@@ -1200,7 +1200,7 @@ class StoredSession {
     const limit=this.workflowConfig.limits.maxModelOutputBytes;
     if(typeof artifactRef!=='string'||!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(maxBytes)||maxBytes<=0||maxBytes>limit)throw new ServiceError('invalid-artifact-range');
     const source=entriesOf<ToolCall>(this.records,'call:').map(([,call])=>call).find(call=>call.conversationKey===conversationKey&&call.outcome&&call.evidence?.artifact?.ref===artifactRef);
-    if(!source||!await this.toolAllowed(source,epoch))throw new ServiceError('artifact-forbidden');
+    if(!source||!await this.executionAllowed(epoch))throw new ServiceError('artifact-forbidden');
     const bytes=await readArtifact(join(this.server.dataDir,this.state.init.channel,'sessions',this.state.init.sessionId),source.evidence!.artifact!);
     if(offset>bytes.length||(offset<bytes.length&&(bytes[offset]&0xc0)===0x80))throw new ServiceError('invalid-artifact-range');
     let end=Math.min(bytes.length,offset+maxBytes);

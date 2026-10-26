@@ -1,4 +1,4 @@
-import type { EndpointProtocol, ModelEvent, ModelRequest, ModelResult, ModelToolCall, Usage } from './types.js';
+import type { EndpointProtocol, ModelEvent, ModelPayload, ModelRequest, ModelResult, ModelToolCall, Usage } from './types.js';
 import { ModelError, usage } from './util.js';
 
 function normalized(raw: Record<string, any>): Usage {
@@ -19,8 +19,8 @@ function responseError(status: number, code?: string) {
 
 type PartialToolCall = { id: string; name: string; arguments: string };
 
-function wireMessages(request: ModelRequest) {
-  return request.payload.messages.map(message => {
+function wireInput(payload: ModelPayload) {
+  const messages=payload.messages.map(message => {
     if (message.role === 'tool') return { role: 'tool', tool_call_id: message.callId, content: message.content };
     if (message.role === 'assistant' && message.toolCalls?.length) return {
       role: 'assistant', content: message.content,
@@ -30,12 +30,14 @@ function wireMessages(request: ModelRequest) {
     };
     return { role: message.role, content: message.content };
   });
-}
-
-function wireTools(request: ModelRequest) {
-  return request.payload.tools?.map(tool => ({
+  const tools=payload.tools?.map(tool => ({
     type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters },
   }));
+  return {messages,...(tools?{tools}:{})};
+}
+
+export function estimateInputTokens(payload: ModelPayload): number {
+  return Math.ceil(Buffer.byteLength(JSON.stringify(wireInput(payload)),'utf8')/3);
 }
 
 function appendToolDeltas(delta: unknown, calls: Map<number, PartialToolCall>): void {
@@ -91,7 +93,7 @@ export const chatCompletions: EndpointProtocol = {
       response = await fetch(url, { method:'POST',signal,redirect:'error', headers:{
         'content-type':'application/json',accept:'text/event-stream',
         ...(endpoint.auth.scheme==='bearer' ? {authorization:`Bearer ${secret}`} : {'x-api-key':secret}),
-      }, body:JSON.stringify({model:payload.model,messages:wireMessages(request),...(wireTools(request)?{tools:wireTools(request)}:{}),stream:true,stream_options:{include_usage:true},[endpoint.outputLimitField ?? 'max_completion_tokens']:payload.maxOutputTokens}) });
+      }, body:JSON.stringify({model:payload.model,...wireInput(payload),stream:true,stream_options:{include_usage:true},[endpoint.outputLimitField ?? 'max_completion_tokens']:payload.maxOutputTokens}) });
     } catch { signal.throwIfAborted(); throw new ModelError('transport',true); }
     if (!response.ok) {
       let code: string|undefined;

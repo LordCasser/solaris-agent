@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { test } from 'node:test';
-import { chatCompletions } from '../src/protocol.js';
+import { chatCompletions, estimateInputTokens } from '../src/protocol.js';
 import type { Endpoint, ModelEvent, ModelRequest } from '../src/types.js';
 import { ModelError } from '../src/util.js';
 
@@ -73,6 +73,7 @@ test('sends the chat completions request with bearer auth and the configured out
   assert.deepEqual(body.stream_options, { include_usage: true });
   assert.equal('tools' in body, false);
   assert.equal(bodyText.includes('do-not-send-in-body'), false);
+  assert.equal(estimateInputTokens(request(server.baseUrl).payload),Math.ceil(Buffer.byteLength(JSON.stringify({messages:body.messages}))/3));
 });
 
 test('uses XApiKey auth and the max_tokens field when configured', async t => {
@@ -95,7 +96,7 @@ test('uses XApiKey auth and the max_tokens field when configured', async t => {
   assert.equal(JSON.stringify(body).includes('do-not-send-in-body'), false);
 });
 
-test('serializes tool definitions and assistant/tool messages to Chat Completions wire format', async t => {
+test('serializes and estimates tool definitions and assistant/tool messages in Chat Completions wire format', async t => {
   let body: Record<string, unknown> = {};
   const server = await serve(async (req, res) => {
     let text = '';
@@ -108,8 +109,8 @@ test('serializes tool definitions and assistant/tool messages to Chat Completion
   const req = request(server.baseUrl);
   req.payload.tools = [{ name: 'lookup', description: 'Look up a record', parameters: { type: 'object', properties: { key: { type: 'string' } } } }];
   req.payload.messages = [
-    { role: 'assistant', content: '', toolCalls: [{ id: 'call-1', name: 'lookup', arguments: '{"key":"x"}' }] },
-    { role: 'tool', content: '{"value":1}', callId: 'call-1' },
+    { role: 'assistant', content: '', toolCalls: [{ id: 'call-1', name: 'lookup', arguments: '{"key":"中文"}' }] },
+    { role: 'tool', content: '{"value":"证据\\n"}', callId: 'call-1' },
   ];
   await collect(req);
 
@@ -117,9 +118,14 @@ test('serializes tool definitions and assistant/tool messages to Chat Completion
     name: 'lookup', description: 'Look up a record', parameters: { type: 'object', properties: { key: { type: 'string' } } },
   } }]);
   assert.deepEqual(body.messages, [
-    { role: 'assistant', content: '', tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'lookup', arguments: '{"key":"x"}' } }] },
-    { role: 'tool', tool_call_id: 'call-1', content: '{"value":1}' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'lookup', arguments: '{"key":"中文"}' } }] },
+    { role: 'tool', tool_call_id: 'call-1', content: '{"value":"证据\\n"}' },
   ]);
+  const input=JSON.stringify({messages:body.messages,tools:body.tools});
+  const expected=Math.ceil(Buffer.byteLength(input,'utf8')/3);
+  assert.equal(estimateInputTokens(req.payload),expected);
+  assert.ok(expected>Math.ceil(input.length/3));
+  assert.ok(expected>Math.ceil(Buffer.byteLength(JSON.stringify({messages:req.payload.messages,tools:req.payload.tools}))/3));
 });
 
 test('parses UTF-8 SSE across byte boundaries and CRLF frames, then returns complete usage', async t => {

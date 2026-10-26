@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
 import { defineTool, ModelError, defineWorkflowChannel } from '../src/index.js';
-import type { EndpointProtocol, WorkflowContext } from '../src/index.js';
+import type { EndpointProtocol, ModelPayload, WorkflowContext } from '../src/index.js';
 import { setup, workflow, owner, protocol, query, endpoint, values, deferred, until } from './workflow-fixture.js';
 
 test('fixed workflow adopts a closed investigation and persists only program progress',async t=>{
@@ -95,6 +95,58 @@ test('budget and provider context overflow preserve paired history and do not re
     const session=await f.create();const result=await(await session.submit({requestId:'q',content:'x'})).wait();
     assert.deepEqual(result,{status:'failed',code:mode==='local'?'context-budget':'context-overflow'});assert.equal(requests,mode==='local'?1:2);
     const records=await f.records(session.sessionId);assert.equal(values(records,'call:')[0].outcome,'completed');assert.equal(values(records,'conversation:')[0].turn.terminal.status,'failed');
+  }
+});
+
+test('tool schema wire wrappers count toward the context budget before sampling',async t=>{
+  const tools=Array.from({length:50},(_,i)=>defineTool({...query(),name:`query${i}`}));
+  const names=tools.map(tool=>tool.name);
+  let payload:ModelPayload|undefined;
+  const probe=await setup(t,{channels:[workflow({tools:names})],tools,protocol:{async *stream(r){
+    if(r.payload.tools)payload=r.payload;
+    yield {type:'result',text:'conclusion',stop:'stop'};
+  }}});
+  const first=await probe.create();assert.equal((await(await first.submit({requestId:'q',content:'x'})).wait()).status,'completed');
+  assert.ok(payload);
+  // This budget fits the internal representation but not the protocol's function wrappers.
+  const budget=Math.ceil(Buffer.byteLength(JSON.stringify({messages:payload.messages,tools:payload.tools}))/3)+1;
+  let sampled=0;
+  const f=await setup(t,{channels:[workflow({tools:names,limits:{headroomTokens:0}})],tools,
+    endpoints:[{...endpoint,models:[{id:'text',contextTokens:budget+payload.maxOutputTokens,maxOutputTokens:1024}]}],
+    protocol:{async *stream(){sampled++;yield {type:'result',text:'conclusion',stop:'stop'};}},
+  });
+  const session=await f.create();
+  assert.deepEqual(await(await session.submit({requestId:'q',content:'x'})).wait(),{status:'failed',code:'context-budget'});
+  assert.equal(sampled,0);
+});
+
+test('artifact reads retain resource read checks without requiring the source tool execution permission',async t=>{
+  for(const allowArtifact of [true,false]) {
+    let canExecute=true,executions=0,requests=0,resourceReads=0;
+    const f=await setup(t,{channels:[workflow({tools:['query','read_artifact']})],maxModelOutputBytes:256,
+      tools:[defineTool({...query(),execute:()=>{executions++;return {data:'evidence'.repeat(100)};}})],
+      authorize:a=>{
+        if(a.action==='read'&&a.tool?.name==='query'){assert.deepEqual(a.tool.arguments,{caseId:'42'});resourceReads++;}
+        if(a.action==='tool'&&a.tool?.name==='query')return canExecute;
+        if(a.action==='tool'&&a.tool?.name==='read_artifact')return canExecute||allowArtifact;
+        return true;
+      },
+      protocol:{async *stream(r,s){
+        if(r.payload.tools&&++requests===2) {
+          canExecute=false;
+          const receipt=r.payload.messages.find(m=>m.role==='tool')!;
+          const artifactRef=/artifactRef=([a-f0-9-]+)/.exec(receipt.content)![1];
+          yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'page',name:'read_artifact',arguments:JSON.stringify({artifactRef,offset:0,maxBytes:120})}]};return;
+        }
+        yield* protocol.stream(r,s);
+      }},
+    });
+    const session=await f.create();assert.equal((await(await session.submit({requestId:'q',content:'x'})).wait()).status,'completed');
+    const calls=values(await f.records(session.sessionId),'call:');
+    assert.equal(executions,1);assert.equal(calls[0].attempts,1);assert.ok(resourceReads>0);
+    assert.equal(calls[1].outcome,allowArtifact?'completed':'failed');
+    if(allowArtifact)assert.match(JSON.parse(calls[1].message).text,/evidence/);
+    else assert.match(calls[1].message,/tool-permission-denied/);
   }
 });
 
