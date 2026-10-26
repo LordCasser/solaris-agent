@@ -9,6 +9,7 @@ P0 [build-durable-generation](../openspec/changes/archive/2026-10-23-build-durab
 需要 Node.js 24 或更新版本。持久化、HTTP 和调度使用 Node 标准库；MCP 使用官方 `@modelcontextprotocol/client`，JSON Schema 校验使用 Ajv。TypeScript 和 Node 类型是开发依赖，版本由 package-lock.json 固定。默认包没有各业务系统的产品客户端。
 
 ```sh
+cd typescript
 npm ci
 npm test
 npm run build
@@ -28,12 +29,12 @@ npm start
 | SOLARIS_DATA_DIR | 可写数据卷目录，默认 `data`；镜像中为 `/data` |
 | HOST / PORT | 默认 `0.0.0.0:3000` |
 
-[main.ts](../src/main.ts) 是最小部署入口：装配 `text` channel，将受控 API 凭证映射到固定演示主体，启动时调用 `core.recover()`，收到退出信号后关闭本地调用。该凭证只代表一个主体；多用户部署应替换认证与授权函数，不能给所有终端用户共用演示身份。真实 IAM 映射仍待业务确认。
+[main.ts](../typescript/src/main.ts) 是最小部署入口：装配 `text` channel，将受控 API 凭证映射到固定演示主体，启动时调用 `core.recover()`，收到退出信号后关闭本地调用。该凭证只代表一个主体；多用户部署应替换认证与授权函数，不能给所有终端用户共用演示身份。真实 IAM 映射仍待业务确认。
 
 Docker 镜像内使用非 root 用户，构建时运行全部测试：
 
 ```sh
-docker build -t solaris-agent:p2 .
+docker build -f typescript/Dockerfile -t solaris-agent:p2 typescript
 docker run --rm --env-file .env -p 127.0.0.1:3000:3000 \
   --mount type=volume,src=solaris-data,dst=/data solaris-agent:p2
 ```
@@ -42,7 +43,7 @@ docker run --rm --env-file .env -p 127.0.0.1:3000:3000 \
 
 ## 装配与调用
 
-[index.ts](../src/index.ts) 导出普通函数与类型；当前没有独立网络客户端包。channel 定义输入输出函数、固定材料和模型选择，不定义执行循环：
+[index.ts](../typescript/src/index.ts) 导出普通函数与类型；当前没有独立网络客户端包。channel 定义输入输出函数、固定材料和模型选择，不定义执行循环：
 
 ```ts
 const channel = defineGenerationChannel({
@@ -301,6 +302,6 @@ P0 的关闭句柄、恢复竞争、SSE 重新认证与心跳回归继续通过�
 
 另用实际 P0 core 和 Chat Completions 实现做了两次独立验证，每次严格校验结果为 OK。最新构建的这次保存 usage 为 input 66、output 40、cacheRead 64、reasoning 37，usageFinal=true；缓存读取已包含在 input 中。每次验证中，重复提交不发新请求；关闭服务再打开后，watch 取得 snapshot/result，各自仍只有一次模型请求。JSONL 未包含密钥，临时数据已清理。中断请求的恢复与取消竞争由本地故障测试验证，没有把保存结果的真实恢复冒充远端中断重试验证。
 
-[手动脚本](../scripts/check-bigmodel.mjs) 从 BIGMODEL_API_KEY 环境变量读取凭证；不自行读取 Grow 配置，也不加入 npm test 或 Docker 构建。脚本先做三种原始协议探测，再测试 P0；`--service-only` 只测试 P0。运行前先执行 `npm run build`，凭证由受控环境提供，输出仅含脱敏状态、结束标志和用量。P0 的 endpoint 使用 `outputLimitField: 'max_tokens'`；本次未验证默认 max_completion_tokens 在该 endpoint 上的行为。
+[手动脚本](../typescript/scripts/check-bigmodel.mjs) 从 BIGMODEL_API_KEY 环境变量读取凭证；不自行读取 Grow 配置，也不加入 npm test 或 Docker 构建。脚本先做三种原始协议探测，再测试 P0；`--service-only` 只测试 P0。运行前先在 `typescript/` 执行 `npm run build`，凭证由受控环境提供，输出仅含脱敏状态、结束标志和用量。P0 的 endpoint 使用 `outputLimitField: 'max_tokens'`；本次未验证默认 max_completion_tokens 在该 endpoint 上的行为。
 
 Messages 和 Responses 此次仅验证入口与流式格式，没有新增产品协议、配置类型或重试层；C-09 仍按后续独立增量实施。模型额度依据[官方模型说明](https://docs.bigmodel.cn/cn/guide/models/vlm/glm-5.3-flash)配置，测试未触及上下文上限。
