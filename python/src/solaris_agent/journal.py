@@ -1,0 +1,214 @@
+"""Append-only JSONL journal with atomic in-memory publication per batch."""
+
+import json
+import math
+import os
+import re
+from pathlib import Path
+from typing import Callable
+
+from .errors import ServiceError
+
+Change = dict[str, object]
+Validate = Callable[[dict[str, object], dict[str, object] | None], None]
+
+MAX_RECORD_BYTES = 1024 * 1024
+_VALID_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def _json_value(value: object) -> object:
+    def check(item: object) -> None:
+        if item is None or isinstance(item, (str, bool)):
+            return
+        if isinstance(item, int):
+            if not math.isfinite(float(item)):
+                raise ValueError()
+            return
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError()
+            return
+        if isinstance(item, list):
+            for nested in item:
+                check(nested)
+            return
+        if isinstance(item, dict) and all(isinstance(key, str) for key in item):
+            for nested in item.values():
+                check(nested)
+            return
+        raise ValueError()
+
+    try:
+        check(value)
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return json.loads(encoded, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise ServiceError("invalid-json") from None
+
+
+def _valid_id(value: object) -> bool:
+    return isinstance(value, str) and value not in (".", "..") and _VALID_ID.fullmatch(value) is not None
+
+
+def _corrupt() -> ServiceError:
+    return ServiceError("corrupt-session", 503)
+
+
+def _storage_failure() -> ServiceError:
+    return ServiceError("storage-failed", 503)
+
+
+def _decode_log(data: bytes, validate: Validate | None) -> tuple[dict[str, object], int, int]:
+    complete_bytes = data.rfind(b"\n") + 1
+    try:
+        text = data[:complete_bytes].decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise _corrupt() from None
+    records: dict[str, object] = {}
+    seq = 0
+    if text:
+        try:
+            for line in text[:-1].split("\n"):
+                row = json.loads(line, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+                version = row.get("version") if isinstance(row, dict) else None
+                row_seq = row.get("seq") if isinstance(row, dict) else None
+                valid_seq = (not isinstance(row_seq, bool) and isinstance(row_seq, (int, float))
+                             and (not isinstance(row_seq, float) or row_seq.is_integer()))
+                if not isinstance(row, dict) or isinstance(version, bool) or not isinstance(version, (int, float)) or version != 1 or not valid_seq:
+                    raise ValueError()
+                if row_seq > 9007199254740991 or row_seq != seq + 1 or not isinstance(row.get("changes"), list):
+                    raise ValueError()
+                changed: set[str] = set()
+                candidate = records.copy()
+                for raw in row["changes"]:
+                    if not isinstance(raw, dict) or not _valid_id(raw.get("id")) or "value" not in raw or raw["id"] in changed:
+                        raise ValueError()
+                    changed.add(raw["id"])
+                    candidate[raw["id"]] = _json_value(raw["value"])
+                if validate:
+                    validate(candidate, records)
+                records, seq = candidate, int(row_seq)
+        except Exception:
+            raise _corrupt() from None
+    try:
+        if validate:
+            validate(records)
+    except Exception:
+        raise _corrupt() from None
+    return records, seq, complete_bytes
+
+
+class Journal:
+    """Synchronous journal; call methods directly from async code for atomicity."""
+
+    def __init__(self, path: str | os.PathLike[str], validate: Validate | None = None):
+        self.path = Path(path)
+        self.validate = validate
+        self.records: dict[str, object] = {}
+        self.seq = 0
+        self.faulted = False
+        self._handle = None
+        self._closed = False
+        try:
+            data = self.path.read_bytes()
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise _storage_failure() from None
+        self.records, self.seq, _ = _decode_log(data, validate)
+
+    def repair_tail(self) -> None:
+        if self._closed:
+            raise ServiceError("session-closed", 503)
+        if self.faulted:
+            raise _storage_failure()
+        if self._handle is not None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            handle = self.path.open("a+b")
+            self._handle = handle
+            handle.seek(0)
+            data = handle.read()
+            records, seq, complete_bytes = _decode_log(data, self.validate)
+            if complete_bytes != len(data):
+                handle.truncate(complete_bytes)
+                handle.flush()
+            self.records, self.seq = records, seq
+        except ServiceError as error:
+            self._close_handle()
+            if error.code == "corrupt-session":
+                raise
+            self.faulted = True
+            raise _storage_failure() from None
+        except OSError:
+            self.faulted = True
+            self._close_handle()
+            raise _storage_failure() from None
+
+    def _close_handle(self) -> None:
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            except OSError:
+                pass
+            self._handle = None
+
+    def commit(self, changes: list[dict[str, object]]) -> int:
+        if self._closed:
+            raise ServiceError("session-closed", 503)
+        if self.faulted:
+            raise _storage_failure()
+        if self._handle is None:
+            raise ServiceError("session-paused", 503)
+        if not isinstance(changes, list):
+            raise ServiceError("invalid-change")
+        proposed: list[Change] = []
+        for change in changes:
+            if not isinstance(change, dict) or not _valid_id(change.get("id")) or "value" not in change:
+                raise ServiceError("invalid-change")
+            try:
+                value = _json_value(change["value"])
+            except ServiceError:
+                raise ServiceError("invalid-json") from None
+            proposed.append({"id": change["id"], "value": value})
+        if not proposed:
+            return self.seq
+        ids = [change["id"] for change in proposed]
+        if len(set(ids)) != len(ids):
+            raise ServiceError("invalid-change")
+        candidate = self.records.copy()
+        for change in proposed:
+            candidate[change["id"]] = change["value"]
+        if self.validate:
+            self.validate(candidate, self.records)
+        next_seq = self.seq + 1
+        try:
+            data = (json.dumps({"version": 1, "seq": next_seq, "changes": proposed}, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
+        except (TypeError, ValueError, UnicodeEncodeError):
+            raise ServiceError("invalid-json") from None
+        if len(data) > MAX_RECORD_BYTES:
+            raise ServiceError("record-too-large", 413)
+        try:
+            view = memoryview(data)
+            offset = 0
+            while offset < len(view):
+                written = self._handle.write(view[offset:])
+                if not written:
+                    raise OSError("write made no progress")
+                offset += written
+        except (OSError, ValueError):
+            self.faulted = True
+            raise _storage_failure() from None
+        self.records, self.seq = candidate, next_seq
+        return next_seq
+
+    def close(self) -> None:
+        self._closed = True
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                self.faulted = True
+                raise _storage_failure() from None

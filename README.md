@@ -1,6 +1,16 @@
 # Solaris Agent
 
-面向自有云服务器的 TypeScript agent server。核心 OpenSpec change 已验收归档：持久单次生成、固定 workflow 与工具调查、交互式多轮对话、固定间隔 loop、W-05 阻塞压缩。技术验证见[开发记录](docs/development.md)。P0 的 BigModel 真实 BYOK 联调已通过；其余机制使用受控模型、工具与 MCP 验证执行和恢复。
+面向自有云服务器的 agent SDK monorepo。开发者在对应语言内装配 channel、模型、工具和认证授权，再部署自己的服务。各语言原生实现同一份 [OpenSpec](openspec/README.md)，特性演进须同步实现和验收。
+
+| 目录 | 内容 |
+|---|---|
+| [typescript/](typescript/) | TypeScript SDK、测试和 Docker 部署入口 |
+| [rust/](rust/) | Rust crate、异步运行时与 HTTP 接口 |
+| [python/](python/) | Python package、异步运行时与 HTTP 接口 |
+| [openspec/](openspec/) | 共享行为规格和 change |
+| [docs/](docs/) | 产品、架构、开发与来源记录 |
+
+三种语言已补齐共享规格，逐项状态与验证证据见[实现矩阵](docs/implementation-matrix.md)。TypeScript 基线 `9253eaf` 已包含持久生成、workflow、interactive、loop 和 W-05 阻塞压缩，迁移后 179 项测试通过。P0 的 BigModel 真实 BYOK 联调仅在 TypeScript 验证过；受控测试不代表其他语言已完成真实 provider 联调。
 
 先读 [产品需求 PRD](docs/prd/README.md) 和 [MVP 实施计划](docs/prd/delivery-plan.md)：当前三个 MVP 覆盖持久单次生成、工具 workflow 和交互对话；固定间隔 loop 作为后续独立特性已实现，不新增第四个 MVP。各阶段按 [OpenSpec](openspec/README.md) 组织提案、规格、设计与任务。[本地开发与验证](docs/development.md) 说明当前入口、配置、测试和未验收项。
 

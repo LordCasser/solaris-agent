@@ -4,11 +4,12 @@ context: |
   Language: Chinese
   All artifacts must be written in Chinese.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
-  Solaris 是 TypeScript 单进程云端 agent server，Docker 部署，JSONL 保存 session。
+  Solaris 是 SDK 类云端 agent monorepo，typescript/、rust/、python/ 各自原生实现单进程服务，JSONL 保存 session。
+  openspec/ 和 docs/ 共同维护语言无关合同；新 change 须同时实现并验证三种语言。
   需求和优先级以 docs/prd/README.md、docs/prd/delivery-plan.md 为准。
   docs/design 描述目标架构；未进入当前增量的能力不因已有设计而自动实现。
   全部 BYOK；普通模块装配；无插件容器、通用 task 或独立 step。
-  每项能力随实现交付权限、取消、有限收尾和恢复，不复制运行时。
+  每项能力随实现交付权限、取消、有限收尾和恢复；每种语言内四类 channel 共用同一运行时。
   docs/prd/deferred-decisions.md 中 P4 业务事项须经用户确认细节后才展开。
   P0、P1 固定 workflow、P2 interactive 已验收归档，规格已合并；P0 已完成限定 BigModel endpoint 的真实联调。
   add-loop-channel 已完成本地故障测试及 Node.js 24 Docker 验收，规格已合并并归档；领域周期任务由独立应用装配，core 不包含业务数据源或领域合同。
@@ -22,3 +23,4 @@ rules:
     - 引用现有架构合同，说明当前采用的子集，不为后续能力预建实体。
   tasks:
     - 将实现与故障验收列为未完成任务；依赖未验收或业务未确认时不能越过前置条件。
+    - 分别列出 TypeScript、Rust、Python 的实现与对抗性验收；全部完成后才归档，并更新 docs/implementation-matrix.md。

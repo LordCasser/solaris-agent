@@ -1,0 +1,29 @@
+[package]
+name = "solaris-agent"
+version = "0.1.0"
+edition = "2024"
+description = "Durable cloud agent SDK"
+
+[dependencies]
+async-stream = "0.3"
+async-trait = "0.1"
+axum = "0.8"
+futures-util = "0.3"
+jsonschema = { version = "0.52", default-features = false }
+reqwest = { version = "0.13", features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+rmcp = { version = "3.7.0", optional = true, default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
+
+[features]
+default = []
+mcp = ["dep:rmcp"]
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

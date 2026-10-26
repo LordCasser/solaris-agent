@@ -1,0 +1,220 @@
+"""aiohttp transport for the session HTTP contract."""
+import asyncio
+import inspect
+import json
+import math
+
+from aiohttp import web
+
+from .errors import ServiceError
+
+
+MAX_BODY = 128 * 1024
+
+
+def _reject_json_constant(_value):
+    raise ValueError
+
+
+def create_http_app(core, authenticate):
+    async def principal(request):
+        value = authenticate(request)
+        if inspect.isawaitable(value):
+            try:
+                value = await asyncio.wait_for(value, 5)
+            except TimeoutError:
+                raise ServiceError("timeout", 503) from None
+        if value is None:
+            raise ServiceError("unauthenticated", 401)
+        return value
+
+    async def body(request):
+        if request.content_type != "application/json":
+            raise ServiceError("json-required", 415)
+        chunks = []
+        size = 0
+        async for chunk in request.content.iter_chunked(8192):
+            size += len(chunk)
+            if size > MAX_BODY:
+                raise ServiceError("body-too-large", 413)
+            chunks.append(chunk)
+        try:
+            value = json.loads(b"".join(chunks), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            raise ServiceError("invalid-json") from None
+        if not isinstance(value, dict):
+            raise ServiceError("invalid-json")
+        return value
+
+    def keys(value, allowed):
+        if set(value) - set(allowed):
+            raise ServiceError("invalid-input")
+
+    def number(value):
+        try:
+            parsed = float(value)
+        except ValueError:
+            return math.nan
+        return int(parsed) if parsed.is_integer() else parsed
+
+    async def require_identity(request, expected):
+        current = await principal(request)
+        if any(current.get(key) != expected.get(key) for key in ("id", "namespace", "scope")):
+            raise ServiceError("forbidden", 403)
+
+    async def sse(request, response, session, principal_value, request_id):
+        events = session.watch(request_id=request_id).__aiter__()
+        response_started = False
+
+        async def write(value):
+            nonlocal response_started
+            await require_identity(request, principal_value)
+            await session.find_input(request_id)
+            if not response_started:
+                await response.prepare(request)
+                response_started = True
+            await response.write(value.encode())
+
+        event_task = None
+        heartbeat_task = None
+        try:
+            # Resolve the first event and all access checks before sending SSE headers.
+            first = await anext(events)
+            await write(f"event: {first['type']}\ndata: {json.dumps(first, separators=(',', ':'))}\n\n")
+            event_task = asyncio.create_task(anext(events))
+            heartbeat_task = asyncio.create_task(asyncio.sleep(15))
+            while True:
+                done, _ = await asyncio.wait((event_task, heartbeat_task), return_when=asyncio.FIRST_COMPLETED)
+                if event_task in done:
+                    try:
+                        event = event_task.result()
+                    except StopAsyncIteration:
+                        break
+                    await write(f"event: {event['type']}\ndata: {json.dumps(event, separators=(',', ':'))}\n\n")
+                    event_task = asyncio.create_task(anext(events))
+                    if heartbeat_task in done:
+                        heartbeat_task = asyncio.create_task(asyncio.sleep(15))
+                else:
+                    await write(": keep-alive\n\n")
+                    heartbeat_task = asyncio.create_task(asyncio.sleep(15))
+            await response.write_eof()
+        finally:
+            for task in (event_task, heartbeat_task):
+                if task and not task.done():
+                    task.cancel()
+            pending = [task for task in (event_task, heartbeat_task) if task]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            await events.aclose()
+
+    async def handle(request):
+        stream_response = None
+        try:
+            principal_value = await principal(request)
+            parts = [part for part in request.path.split("/") if part]
+            if (len(parts) < 3 or len(parts) > 7 or parts[0] != "channels" or parts[2] != "sessions"):
+                raise ServiceError("not-found", 404)
+            channel = parts[1]
+            session_id = parts[3] if len(parts) > 3 else None
+            resource = parts[4] if len(parts) > 4 else None
+            request_id = parts[5] if len(parts) > 5 else None
+            events = parts[6] if len(parts) > 6 else None
+            method = request.method
+
+            allowed = (["GET"] if not session_id else ["GET", "PUT"] if not resource else
+                       ["GET", "POST"] if resource == "inputs" and not request_id else
+                       ["GET"] if resource == "inputs" and request_id and (not events or events == "events") else
+                       ["GET"] if resource == "messages" and not request_id else
+                       ["POST"] if resource == "cancellations" and not request_id else [])
+            if not allowed:
+                raise ServiceError("not-found", 404)
+            if method not in allowed:
+                return web.json_response({"error": {"code": "method-not-allowed", "message": "method-not-allowed"}},
+                                         status=405, headers={"Allow": ", ".join(allowed), "Cache-Control": "no-store"})
+
+            if not session_id:
+                options = {}
+                if "limit" in request.query:
+                    options["limit"] = number(request.query["limit"])
+                if "cursor" in request.query:
+                    options["cursor"] = request.query["cursor"]
+                return web.json_response(await core.list_sessions(channel=channel, principal=principal_value, **options), headers={"Cache-Control": "no-store"})
+
+            if method == "PUT":
+                keys(await body(request), ())
+                session = await core.create_session(channel=channel, session_id=session_id, principal=principal_value)
+                headers = {"Cache-Control": "no-store"}
+                if session.created:
+                    headers["Location"] = request.path
+                return web.json_response(await session.view(), status=201 if session.created else 200, headers=headers)
+
+            session = await core.open_session(channel=channel, session_id=session_id, principal=principal_value,
+                                              **({"access": "cancel"} if resource == "cancellations" else {}))
+            if not resource:
+                return web.json_response(await session.view(), headers={"Cache-Control": "no-store"})
+            if resource == "cancellations":
+                value = await body(request)
+                keys(value, ("turnId",))
+                turn_id = value.get("turnId")
+                if "turnId" in value and not isinstance(turn_id, str):
+                    raise ServiceError("invalid-turn-id")
+                return web.json_response(await session.abort(turn_id=turn_id), headers={"Cache-Control": "no-store"})
+
+            options = {}
+            if "limit" in request.query:
+                options["limit"] = number(request.query["limit"])
+            if "cursor" in request.query:
+                options["cursor"] = request.query["cursor"]
+            if resource == "messages":
+                view = await session.view()
+                if view["kind"] != "interactive":
+                    raise ServiceError("not-found", 404)
+                if "untilCommit" in request.query:
+                    options["until_commit"] = number(request.query["untilCommit"])
+                return web.json_response(await session.messages(**options), headers={"Cache-Control": "no-store"})
+
+            if method == "POST":
+                value = await body(request)
+                keys(value, ("requestId", "content", "mode"))
+                if not isinstance(value.get("requestId"), str) or "content" not in value:
+                    raise ServiceError("invalid-input")
+                if "mode" in value and not isinstance(value["mode"], str):
+                    raise ServiceError("invalid-input-mode")
+                receipt = await session.submit(request_id=value["requestId"], content=value["content"], mode=value.get("mode"))
+                # Acceptance is durable even if the client disconnects; recheck before returning its data.
+                await require_identity(request, principal_value)
+                await session.find_input(receipt.request_id)
+                headers = {"Cache-Control": "no-store"}
+                if receipt.created:
+                    headers["Location"] = f"{request.path}/{receipt.request_id}"
+                return web.json_response(receipt.input, status=202 if receipt.created else 200, headers=headers)
+
+            if not request_id:
+                return web.json_response(await session.list_inputs(**options), headers={"Cache-Control": "no-store"})
+            if not events:
+                value = await session.find_input(request_id)
+                if value is None:
+                    raise ServiceError("input-not-found", 404)
+                return web.json_response(value, headers={"Cache-Control": "no-store"})
+
+            stream_response = web.StreamResponse(headers={"Content-Type": "text/event-stream; charset=utf-8",
+                                                           "Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+            await sse(request, stream_response, session, principal_value, request_id)
+            return stream_response
+        except asyncio.CancelledError:
+            raise
+        except ServiceError as error:
+            if stream_response and stream_response.prepared:
+                stream_response.force_close()
+                return stream_response
+            return web.json_response({"error": {"code": error.code, "message": error.code}}, status=error.status,
+                                     headers={"Cache-Control": "no-store"})
+        except (ConnectionResetError, asyncio.IncompleteReadError):
+            raise
+        except Exception:
+            return web.json_response({"error": {"code": "internal-error", "message": "internal-error"}}, status=500,
+                                     headers={"Cache-Control": "no-store"})
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", handle)
+    return app

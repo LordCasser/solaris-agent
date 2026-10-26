@@ -1,0 +1,82 @@
+import asyncio
+import json
+
+import pytest
+
+from solaris_agent.errors import ModelError
+from solaris_agent.protocol import ChatCompletions, estimate_input_tokens
+
+
+async def serve(body, *, status=200, content_type="text/event-stream"):
+    async def handler(reader, writer):
+        headers = await reader.readuntil(b"\r\n\r\n")
+        content_length = next((int(line.split(b":", 1)[1]) for line in headers.split(b"\r\n") if line.lower().startswith(b"content-length:")), 0)
+        await reader.readexactly(content_length)
+        payload = body if isinstance(body, bytes) else body.encode()
+        writer.write(f"HTTP/1.1 {status} {'OK' if status == 200 else 'Error'}\r\nContent-Type: {content_type}\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode() + payload)
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    return server, f"http://127.0.0.1:{port}/v1"
+
+
+def request(base_url):
+    return {"endpoint": {"baseUrl": base_url, "auth": {"scheme": "bearer"}},
+            "payload": {"model": "test", "messages": [{"role": "user", "content": "hello"}], "maxOutputTokens": 20},
+            "secret": "secret-value"}
+
+
+async def collect(req):
+    return [event async for event in ChatCompletions().stream(req)]
+
+
+def test_parses_sse_usage_and_interleaved_tool_deltas():
+    async def scenario():
+        frames = [
+            'data: {"choices":[{"index":0,"delta":{"content":"你","tool_calls":[{"index":0,"id":"call-","function":{"name":"lo","arguments":"{\\\"x\\\":"}}]},"finish_reason":null}]}\r\n\r\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1}}}\r\n\r\n',
+            'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"1","function":{"name":"okup","arguments":"1}"}}]},"finish_reason":"tool_calls"}]}\r\n\r\n',
+            'data: [DONE]\r\n\r\n',
+        ]
+        server, url = await serve("".join(frames).encode("utf-8"))
+        try:
+            events = await collect(request(url))
+        finally:
+            server.close()
+            await server.wait_closed()
+        assert events == [
+            {"type": "delta", "text": "你"},
+            {"type": "usage", "usage": {"input": 4, "output": 2, "cacheRead": 1}, "usageFinal": True},
+            {"type": "result", "text": "你", "stop": "tools", "toolCalls": [{"id": "call-1", "name": "lookup", "arguments": '{"x":1}'}],
+             "usage": {"input": 4, "output": 2, "cacheRead": 1}, "usageFinal": True},
+        ]
+    asyncio.run(scenario())
+
+def test_rejects_malformed_sse_json_and_incomplete_tool_call():
+    async def scenario():
+        for frame in (
+            "data: {bad json}\n\ndata: [DONE]\n\n",
+            'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+        ):
+            server, url = await serve(frame)
+            try:
+                with pytest.raises(ModelError) as error:
+                    await collect(request(url))
+                assert error.value.code == "invalid-stream"
+            finally:
+                server.close()
+                await server.wait_closed()
+    asyncio.run(scenario())
+
+def test_estimates_tokens_from_chat_completions_wire_json():
+    payload = {"model": "test", "messages": [{"role": "assistant", "content": "", "toolCalls": [{"id": "c", "name": "lookup", "arguments": "{}"}]},
+                                                {"role": "tool", "callId": "c", "content": "✓"}], "maxOutputTokens": 10,
+               "tools": [{"name": "lookup", "description": "find", "parameters": {"type": "object"}}]}
+    wire = {"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+                         {"role": "tool", "tool_call_id": "c", "content": "✓"}],
+            "tools": [{"type": "function", "function": {"name": "lookup", "description": "find", "parameters": {"type": "object"}}}]}
+    encoded = json.dumps(wire, ensure_ascii=False, separators=(",", ":")).encode()
+    assert estimate_input_tokens(payload) == (len(encoded) + 2) // 3

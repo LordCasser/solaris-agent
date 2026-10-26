@@ -1,0 +1,873 @@
+use std::{
+    future::Future,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use async_stream::stream;
+use async_trait::async_trait;
+use futures_util::stream as futures_stream;
+use serde_json::{Value, json};
+use solaris_agent::{
+    AgentServer, Authorization, Authorizer, Channel, CredentialResolver, Error, Handler, Protocol,
+    Result, ServerOptions, Tool, ToolContext, ToolHandler, WorkflowContext,
+    define_generation_channel, define_interactive_channel, define_loop_channel,
+    define_workflow_channel, protocol::ModelStream,
+};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+const PRINCIPAL: &str = r#"{"namespace":"runtime-test","id":"alice","scope":"team"}"#;
+const HASH: &str = "a";
+const TEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn within<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(TEST_TIMEOUT, future)
+        .await
+        .expect("runtime test timed out")
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("solaris-runtime-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn principal() -> Value {
+    serde_json::from_str(PRINCIPAL).unwrap()
+}
+
+fn endpoint(context_tokens: u64) -> Value {
+    json!({
+        "id": "model",
+        "type": "chat-completions",
+        "baseUrl": "https://example.invalid/v1",
+        "auth": {"scheme": "bearer", "credentialRef": "test-key"},
+        "models": [{"id": "text", "contextTokens": context_tokens, "maxOutputTokens": 1024}]
+    })
+}
+
+fn role() -> Value {
+    json!({
+        "model": {"endpoint": "model", "modelId": "text"},
+        "instructions": "Use supplied evidence.",
+        "sampling": {"maxOutputTokens": 256}
+    })
+}
+
+struct MockProtocol {
+    respond: Arc<dyn Fn(Value) -> ModelStream + Send + Sync>,
+}
+
+impl MockProtocol {
+    fn new(respond: impl Fn(Value) -> ModelStream + Send + Sync + 'static) -> Self {
+        Self {
+            respond: Arc::new(respond),
+        }
+    }
+}
+
+#[async_trait]
+impl Protocol for MockProtocol {
+    async fn stream(&self, request: Value) -> Result<ModelStream> {
+        Ok((self.respond)(request))
+    }
+}
+
+fn immediate(text: &'static str) -> Arc<dyn Protocol> {
+    Arc::new(MockProtocol::new(move |_request| {
+        Box::pin(futures_stream::iter(vec![Ok(json!({
+            "type": "result", "text": text, "stop": "stop"
+        }))]))
+    }))
+}
+
+struct Allow;
+
+#[async_trait]
+impl Authorizer for Allow {
+    async fn authorize(&self, _access: Value) -> Authorization {
+        Authorization::Allowed
+    }
+}
+
+#[async_trait]
+impl CredentialResolver for Allow {
+    async fn resolve(&self, _principal: Value, _reference: &str) -> Result<String> {
+        Ok("test-secret".into())
+    }
+}
+
+struct DynamicAuthorizer {
+    state: Arc<AtomicU8>,
+    unknown_seen: Arc<Notify>,
+}
+
+#[async_trait]
+impl Authorizer for DynamicAuthorizer {
+    async fn authorize(&self, access: Value) -> Authorization {
+        if access["action"] != "execute" {
+            return Authorization::Allowed;
+        }
+        match self.state.load(Ordering::SeqCst) {
+            0 => Authorization::Allowed,
+            1 => Authorization::Denied,
+            _ => {
+                self.unknown_seen.notify_one();
+                Authorization::Unknown
+            }
+        }
+    }
+}
+
+fn options(
+    data_dir: PathBuf,
+    channels: Vec<Channel>,
+    protocol: Arc<dyn Protocol>,
+    authorizer: Arc<dyn Authorizer>,
+) -> ServerOptions {
+    let resolver = Arc::new(Allow);
+    let mut options = ServerOptions::new(
+        data_dir,
+        channels,
+        vec![endpoint(8192)],
+        HASH.repeat(64),
+        authorizer,
+        resolver,
+    );
+    options.protocol = protocol;
+    options
+}
+
+async fn create_server(
+    data_dir: &PathBuf,
+    channels: Vec<Channel>,
+    protocol: Arc<dyn Protocol>,
+    authorizer: Arc<dyn Authorizer>,
+) -> AgentServer {
+    within(AgentServer::create(options(
+        data_dir.clone(),
+        channels,
+        protocol,
+        authorizer,
+    )))
+    .await
+    .unwrap()
+}
+
+async fn create_session(server: &AgentServer, channel: &str) -> solaris_agent::Session {
+    let id = Uuid::new_v4().to_string();
+    within(server.create_session(channel, &id, principal()))
+        .await
+        .unwrap()
+}
+
+struct GenerationHandler {
+    invalid_output: bool,
+}
+
+struct DefaultHandler;
+
+#[async_trait]
+impl Handler for DefaultHandler {}
+
+#[async_trait]
+impl Handler for GenerationHandler {
+    fn parse_input(&self, value: Value) -> Result<Value> {
+        if value.get("prompt").and_then(Value::as_str).is_some() {
+            Ok(value)
+        } else {
+            Err(Error::new("invalid-input", 400))
+        }
+    }
+
+    fn render_input(&self, value: Value) -> Result<String> {
+        value["prompt"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::new("invalid-input", 400))
+    }
+
+    fn read_output(&self, text: &str, _input: Value) -> Result<Value> {
+        if self.invalid_output {
+            Err(Error::new("invalid-output", 400))
+        } else {
+            Ok(json!({"text": text}))
+        }
+    }
+}
+
+fn generation_channel(invalid_output: bool) -> Channel {
+    define_generation_channel(
+        json!({
+            "name": "generate", "version": "1",
+            "generate": {"model": role()["model"], "instructions": "Generate.", "sampling": {"maxOutputTokens": 128}}
+        }),
+        Arc::new(GenerationHandler { invalid_output }),
+    )
+    .unwrap()
+}
+
+fn interactive_channel(limits: Value, tools: Vec<&str>) -> Channel {
+    define_interactive_channel(
+        json!({
+            "name": "interactive", "version": "1", "tools": tools, "limits": limits,
+            "conversation": role()
+        }),
+        Arc::new(DefaultHandler),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn generation_idempotency_conflict_and_output_validation() {
+    let temp = TempDir::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let protocol = MockProtocol::new({
+        let calls = calls.clone();
+        move |_request| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(futures_stream::iter(vec![Ok(json!({
+                "type": "result", "text": "candidate", "stop": "stop"
+            }))]))
+        }
+    });
+    let server = create_server(
+        &temp.0,
+        vec![generation_channel(true)],
+        Arc::new(protocol),
+        Arc::new(Allow),
+    )
+    .await;
+    let session = create_session(&server, "generate").await;
+
+    let first = within(session.submit("same", json!({"prompt": "first"})))
+        .await
+        .unwrap();
+    assert!(first.created);
+    assert_eq!(
+        within(first.wait()).await.unwrap(),
+        json!({"status": "failed", "code": "invalid-output"})
+    );
+
+    let duplicate = within(session.submit("same", json!({"prompt": "different"})))
+        .await
+        .unwrap();
+    assert!(!duplicate.created);
+    assert_eq!(duplicate.input["requestId"], "same");
+    assert_eq!(
+        within(session.find_input("same")).await.unwrap().unwrap()["error"]["code"],
+        "invalid-output"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let error = within(session.submit("new", json!({"prompt": "second"})))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "input-limit");
+
+    within(server.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn close_requires_explicit_resume_and_reuses_the_frozen_request() {
+    let temp = TempDir::new();
+    let started = Arc::new(Notify::new());
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let protocol = MockProtocol::new({
+        let started = started.clone();
+        let captured = captured.clone();
+        move |request| {
+            captured.lock().unwrap().push(request);
+            let started = started.clone();
+            Box::pin(stream! {
+                started.notify_one();
+                futures_util::future::pending::<()>().await;
+                yield Ok(json!({"type":"result","text":"unreachable","stop":"stop"}));
+            })
+        }
+    });
+    let server = create_server(
+        &temp.0,
+        vec![generation_channel(false)],
+        Arc::new(protocol),
+        Arc::new(Allow),
+    )
+    .await;
+    let session = create_session(&server, "generate").await;
+    within(session.submit("recover", json!({"prompt": "frozen prompt"})))
+        .await
+        .unwrap();
+    within(started.notified()).await;
+    let original_request = captured.lock().unwrap()[0].clone();
+    let original_messages = original_request["payload"]["messages"].clone();
+
+    within(server.close()).await.unwrap();
+    let resumed_protocol = MockProtocol::new({
+        let captured = captured.clone();
+        move |request| {
+            captured.lock().unwrap().push(request);
+            Box::pin(futures_stream::iter(vec![Ok(json!({
+                "type": "result", "text": "recovered", "stop": "stop"
+            }))]))
+        }
+    });
+    let reopened = create_server(
+        &temp.0,
+        vec![generation_channel(false)],
+        Arc::new(resumed_protocol),
+        Arc::new(Allow),
+    )
+    .await;
+    let handle = within(reopened.open_session("generate", &session.session_id(), principal()))
+        .await
+        .unwrap();
+    let blocked = within(handle.find_input("recover")).await.unwrap().unwrap();
+    assert_eq!(blocked["status"], "blocked");
+
+    within(handle.resume()).await.unwrap();
+    assert_eq!(
+        within(handle.submission("recover").wait()).await.unwrap(),
+        json!({"status": "completed", "output": {"text": "recovered"}})
+    );
+    let requests = captured.lock().unwrap();
+    let resumed_request = requests.last().unwrap();
+    assert_eq!(resumed_request["payload"]["messages"], original_messages);
+    assert_eq!(
+        resumed_request["payload"]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"],
+        "frozen prompt"
+    );
+    within(reopened.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_discards_a_late_generation_result() {
+    let temp = TempDir::new();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let protocol = MockProtocol::new({
+        let started = started.clone();
+        let release = release.clone();
+        move |_request| {
+            let started = started.clone();
+            let release = release.clone();
+            Box::pin(stream! {
+                started.notify_one();
+                release.notified().await;
+                yield Ok(json!({"type":"result","text":"late result","stop":"stop"}));
+            })
+        }
+    });
+    let server = create_server(
+        &temp.0,
+        vec![generation_channel(false)],
+        Arc::new(protocol),
+        Arc::new(Allow),
+    )
+    .await;
+    let session = create_session(&server, "generate").await;
+    let receipt = within(session.submit("cancel", json!({"prompt": "work"})))
+        .await
+        .unwrap();
+    within(started.notified()).await;
+
+    let canceled = within(session.abort(None)).await.unwrap();
+    assert_eq!(canceled["status"], "cancelled");
+    release.notify_one();
+    assert_eq!(
+        within(receipt.wait()).await.unwrap(),
+        json!({"status": "cancelled", "code": "cancelled"})
+    );
+    let input = within(session.find_input("cancel")).await.unwrap().unwrap();
+    assert_eq!(input["error"]["code"], "cancelled");
+    assert_ne!(input.get("output"), Some(&json!("late result")));
+    within(server.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_authorization_blocks_until_explicit_resume() {
+    let temp = TempDir::new();
+    let state = Arc::new(AtomicU8::new(0));
+    let unknown_seen = Arc::new(Notify::new());
+    let authorizer = Arc::new(DynamicAuthorizer {
+        state: state.clone(),
+        unknown_seen: unknown_seen.clone(),
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let protocol = MockProtocol::new({
+        let state = state.clone();
+        let calls = calls.clone();
+        move |_request| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let state = state.clone();
+            Box::pin(stream! {
+                yield Ok(json!({"type":"result","text":"saved","stop":"stop"}));
+                state.store(2, Ordering::SeqCst);
+            })
+        }
+    });
+    let server = create_server(
+        &temp.0,
+        vec![generation_channel(false)],
+        Arc::new(protocol),
+        authorizer,
+    )
+    .await;
+    let session = create_session(&server, "generate").await;
+    within(session.submit("blocked", json!({"prompt": "task"})))
+        .await
+        .unwrap();
+    within(unknown_seen.notified()).await;
+    let blocked = within(async {
+        loop {
+            let view = session.find_input("blocked").await.unwrap().unwrap();
+            if view["status"] == "blocked" {
+                break view;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(blocked["status"], "blocked");
+
+    state.store(0, Ordering::SeqCst);
+    let duplicate = within(session.submit("blocked", json!({"prompt": "changed"})))
+        .await
+        .unwrap();
+    assert!(!duplicate.created);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    within(session.resume()).await.unwrap();
+    assert_eq!(
+        within(session.submission("blocked").wait()).await.unwrap(),
+        json!({"status": "completed", "output": {"text": "saved"}})
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    within(server.close()).await.unwrap();
+}
+
+struct LookupTool {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ToolHandler for LookupTool {
+    async fn execute(&self, args: Value, _context: ToolContext) -> Result<Value> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"finding": args["key"].as_str().unwrap_or("none")}))
+    }
+}
+
+struct WorkflowHandler;
+
+#[async_trait]
+impl Handler for WorkflowHandler {
+    fn parse_input(&self, value: Value) -> Result<Value> {
+        if value.get("prompt").and_then(Value::as_str).is_some() {
+            Ok(value)
+        } else {
+            Err(Error::new("invalid-input", 400))
+        }
+    }
+
+    fn initial(&self, _input: Value) -> Result<Value> {
+        Ok(json!({"phase": 0}))
+    }
+
+    async fn advance(&self, checkpoint: Value, context: WorkflowContext) -> Result<()> {
+        if checkpoint["phase"] == 0 {
+            let result = context
+                .investigate("evidence", "analyst", "Investigate the record", None)
+                .await?;
+            if result["status"] == "completed" {
+                context
+                    .save(json!({"phase": 1, "evidence": result["text"]}))
+                    .await?;
+            }
+        } else {
+            let result = context
+                .request(
+                    "report",
+                    "reporter",
+                    &checkpoint["evidence"].as_str().unwrap_or_default(),
+                )
+                .await?;
+            if result["status"] == "completed" {
+                context
+                    .finish(result["text"].as_str().unwrap_or_default())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_output(&self, text: &str, _input: Value) -> Result<Value> {
+        Ok(json!({"report": text}))
+    }
+}
+
+#[tokio::test]
+async fn workflow_runs_investigation_tools_then_a_separate_report_request() {
+    let temp = TempDir::new();
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let tool = Tool::new(
+        json!({
+            "name": "lookup", "description": "Look up evidence.",
+            "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]},
+            "replay": "safe", "sources": ["records"]
+        }),
+        Arc::new(LookupTool { calls: tool_calls.clone() }),
+    )
+    .unwrap();
+    let mut analyst = role();
+    analyst["tools"] = json!(["lookup"]);
+    let mut reporter = role();
+    reporter["tools"] = json!([]);
+    let workflow = define_workflow_channel(
+        json!({
+            "name": "workflow", "version": "1", "tools": ["lookup"],
+            "roles": {"analyst": analyst, "reporter": reporter}
+        }),
+        Arc::new(WorkflowHandler),
+    )
+    .unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let protocol = MockProtocol::new({
+        let requests = requests.clone();
+        move |request| {
+            let payload = request["payload"].clone();
+            requests.lock().unwrap().push(payload.clone());
+            let has_tools = payload["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty());
+            let has_tool_receipt = payload["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
+            let result = if has_tools && !has_tool_receipt {
+                json!({
+                    "type": "result", "text": "", "stop": "tools",
+                    "toolCalls": [{"id": "provider-call", "name": "lookup", "arguments": "{\"key\":\"x\"}"}]
+                })
+            } else if has_tools {
+                json!({"type": "result", "text": "finding confirmed", "stop": "stop"})
+            } else {
+                json!({"type": "result", "text": "final report", "stop": "stop"})
+            };
+            Box::pin(futures_stream::iter(vec![Ok(result)]))
+        }
+    });
+    let mut options = options(
+        temp.0.clone(),
+        vec![workflow],
+        Arc::new(protocol),
+        Arc::new(Allow),
+    );
+    options.tools = vec![tool];
+    let server = within(AgentServer::create(options)).await.unwrap();
+    let session = create_session(&server, "workflow").await;
+    let receipt = within(session.submit("run", json!({"prompt": "Investigate and report"})))
+        .await
+        .unwrap();
+    assert_eq!(
+        within(receipt.wait()).await.unwrap(),
+        json!({"status": "completed", "output": {"report": "final report"}})
+    );
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+    let requests = requests.lock().unwrap();
+    assert!(requests.iter().any(|payload| {
+        payload["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    }));
+    assert!(
+        requests
+            .iter()
+            .any(|payload| payload["tools"].as_array().is_none_or(Vec::is_empty))
+    );
+    assert!(requests.iter().any(|payload| {
+        payload["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|m| m["role"] == "tool"))
+    }));
+    within(server.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn interactive_queue_has_fixed_page_boundary_and_old_turn_cancel_is_scoped() {
+    let temp = TempDir::new();
+    let first_started = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let second_started = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let protocol = MockProtocol::new({
+        let first_started = first_started.clone();
+        let release_first = release_first.clone();
+        let second_started = second_started.clone();
+        let calls = calls.clone();
+        move |_request| {
+            let number = calls.fetch_add(1, Ordering::SeqCst);
+            if number == 0 {
+                let first_started = first_started.clone();
+                let release_first = release_first.clone();
+                Box::pin(stream! {
+                    first_started.notify_one();
+                    release_first.notified().await;
+                    yield Ok(json!({"type":"result","text":"first answer","stop":"stop"}));
+                }) as ModelStream
+            } else {
+                let second_started = second_started.clone();
+                Box::pin(stream! {
+                    second_started.notify_one();
+                    futures_util::future::pending::<()>().await;
+                    yield Ok(json!({"type":"result","text":"unreachable","stop":"stop"}));
+                }) as ModelStream
+            }
+        }
+    });
+    let server = create_server(
+        &temp.0,
+        vec![interactive_channel(json!({"maxQueuedInputs": 2}), vec![])],
+        Arc::new(protocol),
+        Arc::new(Allow),
+    )
+    .await;
+    let session = create_session(&server, "interactive").await;
+    let first = within(session.submit("one", json!("first question")))
+        .await
+        .unwrap();
+    within(first_started.notified()).await;
+    let before = within(session.messages(None, 100, None)).await.unwrap();
+    let second = within(session.submit("two", json!("second question")))
+        .await
+        .unwrap();
+    assert_eq!(second.input["delivery"], "queued");
+    assert_eq!(
+        within(session.view()).await.unwrap()["latestInput"]["requestId"],
+        "one"
+    );
+    release_first.notify_one();
+    within(second_started.notified()).await;
+
+    let old_page =
+        within(session.messages(Some(before["untilCommit"].as_u64().unwrap()), 100, None))
+            .await
+            .unwrap();
+    assert_eq!(old_page["untilCommit"], before["untilCommit"]);
+    assert!(
+        !old_page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["content"] == "second question")
+    );
+    let turn_id = first.input["turnId"].as_str().unwrap();
+    let old_cancel = within(session.abort(Some(turn_id))).await.unwrap();
+    assert_eq!(old_cancel["status"], "completed");
+    assert_eq!(
+        within(session.find_input("two")).await.unwrap().unwrap()["status"],
+        "working"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        within(session.abort(None)).await.unwrap()["status"],
+        "cancelled"
+    );
+    within(server.close()).await.unwrap();
+}
+
+struct LoopHandler {
+    rounds: Arc<AtomicUsize>,
+    second_round: Arc<Notify>,
+    release_second: Arc<Notify>,
+}
+
+#[async_trait]
+impl Handler for LoopHandler {
+    fn initial(&self, input: Value) -> Result<Value> {
+        Ok(json!({"input": input}))
+    }
+
+    async fn advance(&self, _checkpoint: Value, context: WorkflowContext) -> Result<()> {
+        if self.rounds.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+            self.second_round.notify_one();
+            self.release_second.notified().await;
+        }
+        context.finish("round complete").await
+    }
+
+    fn read_output(&self, text: &str, _input: Value) -> Result<Value> {
+        Ok(json!({"text": text}))
+    }
+}
+
+#[tokio::test]
+async fn loop_rounds_are_independent_and_stop_prevents_another_round() {
+    let temp = TempDir::new();
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let second_round = Arc::new(Notify::new());
+    let release_second = Arc::new(Notify::new());
+    let channel = define_loop_channel(
+        json!({"name":"ticker","version":"1","intervalMs":100,"roles":{}}),
+        Arc::new(LoopHandler {
+            rounds: rounds.clone(),
+            second_round: second_round.clone(),
+            release_second: release_second.clone(),
+        }),
+    )
+    .unwrap();
+    let server = create_server(&temp.0, vec![channel], immediate("unused"), Arc::new(Allow)).await;
+    let session = create_session(&server, "ticker").await;
+    let first = within(session.submit("start", json!("fixed input")))
+        .await
+        .unwrap();
+    assert_eq!(within(first.wait()).await.unwrap()["status"], "completed");
+    within(second_round.notified()).await;
+
+    let view = within(session.view()).await.unwrap();
+    assert_eq!(view["loop"]["status"], "working");
+    assert_eq!(
+        within(session.abort(None)).await.unwrap()["status"],
+        "stopped"
+    );
+    release_second.notify_one();
+    let page = within(session.list_inputs(10, None)).await.unwrap();
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["requestId"], "start");
+    assert_eq!(items[0]["source"], "external");
+    assert_eq!(items[1]["source"], "schedule");
+    assert_ne!(items[0]["requestId"], items[1]["requestId"]);
+    assert_eq!(
+        within(session.view()).await.unwrap()["loop"]["status"],
+        "stopped"
+    );
+    assert_eq!(rounds.load(Ordering::SeqCst), 2);
+    within(server.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn compaction_keeps_original_inputs_and_rejects_an_invalid_summary() {
+    let temp = TempDir::new();
+    let mut compact_endpoint = endpoint(2000);
+    compact_endpoint["models"][0]["maxOutputTokens"] = json!(512);
+    let mut conversation = role();
+    conversation["context"] = json!({"headroomTokens": 0, "keepRecentTokens": 300});
+    let channel = define_interactive_channel(
+        json!({"name":"compact","version":"1","conversation":conversation,"limits":{"timeoutMs":10000}}),
+        Arc::new(DefaultHandler),
+    )
+    .unwrap();
+    let summary_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let regular_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let protocol = MockProtocol::new({
+        let summary_requests = summary_requests.clone();
+        let regular_requests = regular_requests.clone();
+        move |request| {
+            let payload = request["payload"].clone();
+            let messages = payload["messages"].as_array().unwrap();
+            if messages
+                .first()
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|text| text.starts_with("Summarize only"))
+            {
+                summary_requests.lock().unwrap().push(payload);
+                Box::pin(futures_stream::iter(vec![Ok(json!({
+                    "type":"result", "text":"not a valid summary", "stop":"stop"
+                }))])) as ModelStream
+            } else {
+                regular_requests.lock().unwrap().push(payload);
+                Box::pin(futures_stream::iter(vec![Ok(json!({
+                    "type":"result", "text":format!("answer {}", "x".repeat(100)), "stop":"stop"
+                }))])) as ModelStream
+            }
+        }
+    });
+    let mut options = options(
+        temp.0.clone(),
+        vec![channel],
+        Arc::new(protocol),
+        Arc::new(Allow),
+    );
+    options.endpoints = vec![compact_endpoint];
+    let server = within(AgentServer::create(options)).await.unwrap();
+    let session = create_session(&server, "compact").await;
+    for index in 0..4 {
+        let receipt = within(session.submit(
+            &format!("q{index}"),
+            json!(format!("question {index}; preserve this exact text")),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(within(receipt.wait()).await.unwrap()["status"], "completed");
+    }
+    let trigger = format!(
+        "question with an exact retained constraint {}",
+        "z".repeat(5000)
+    );
+    within(session.submit("trigger", json!(trigger.clone())))
+        .await
+        .unwrap();
+    let failure = within(session.submission("trigger").wait()).await.unwrap();
+    assert_eq!(failure, json!({"status":"failed","code":"context-budget"}));
+    assert_eq!(summary_requests.lock().unwrap().len(), 1);
+    assert!(
+        within(session.find_input("trigger"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let summary_requests = summary_requests.lock().unwrap();
+    let summary_messages = &summary_requests[0]["messages"];
+    assert!(summary_messages.as_array().unwrap().iter().any(|message| {
+        message["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("question 0; preserve this exact text"))
+    }));
+    assert!(!regular_requests.lock().unwrap().is_empty());
+    within(server.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn completed_success_wins_over_a_later_generic_cancel() {
+    let temp = TempDir::new();
+    let server = create_server(
+        &temp.0,
+        vec![generation_channel(false)],
+        immediate("success"),
+        Arc::new(Allow),
+    )
+    .await;
+    let session = create_session(&server, "generate").await;
+    let receipt = within(session.submit("done", json!({"prompt":"finished"})))
+        .await
+        .unwrap();
+    let result = within(receipt.wait()).await.unwrap();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(
+        within(session.abort(None)).await.unwrap()["status"],
+        "completed"
+    );
+    assert_eq!(
+        within(session.find_input("done")).await.unwrap().unwrap()["output"],
+        result["output"]
+    );
+    within(server.close()).await.unwrap();
+}

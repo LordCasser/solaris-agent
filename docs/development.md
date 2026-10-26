@@ -1,5 +1,7 @@
 # 本地开发与验证
 
+仓库按语言提供原生 SDK：[TypeScript](../typescript/README.md)、[Python](../python/README.md)、[Rust](../rust/README.md)。跨语言实施与验收见[实现矩阵](implementation-matrix.md)。下文的 API 拼写、部署入口和历史测试编号以 TypeScript 为例；其他语言的运行入口在各自 README。
+
 当前实现包括 generation、workflow、interactive 和 loop。workflow 由程序推进阶段，必要时创建单轮调查 conversation，在固定工具范围内调用 native/MCP，再校验结论并生成报告。四类 channel 共用 SDK、HTTP、JSONL、取消和权限检查；interactive 另提供正文 SSE 与消息历史。
 
 P0 [build-durable-generation](../openspec/changes/archive/2026-10-23-build-durable-generation/tasks.md) 和 P1 [add-tool-workflows](../openspec/changes/archive/2026-10-23-add-tool-workflows/tasks.md) 均已验收归档；P2 同样已验收归档，明细见 [add-interactive-channel](../openspec/changes/archive/2026-10-23-add-interactive-channel/tasks.md)。[loop](../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) 已实现固定间隔调度与每轮独立执行；[W-05](../openspec/changes/archive/2026-10-26-add-blocking-compaction/proposal.md) 已实现通过无工具辅助采样进行阻塞压缩。动态计划、模型委派、手动及提前压缩、其他 sideband 用途和 feedback 尚未实施。完整目标仍见[架构文档](design/README.md)，不能把那里列出的能力当成当前实现。
@@ -262,21 +264,21 @@ conversation 请求达到硬预算或收到 provider 的 context-overflow 时，
 
 | PRD | 已验证的边界 | 证据 |
 |---|---|---|
-| C-01、C-07、G-01 | 普通配置、无工具限制、输入名额、硬预算、正常结束与输出校验 | [core.test.ts](../test/core.test.ts) |
-| C-02 | 两个主体隔离、当前授权、撤权失败、授权未知、读取与取消分开、列表过滤 | core 与 [HTTP 测试](../test/http.test.ts) |
-| C-03 | 原 ID 去重、并发创建、完整写入但回执丢失后找回 | core 与 [journal 测试](../test/journal.test.ts) |
+| C-01、C-07、G-01 | 普通配置、无工具限制、输入名额、硬预算、正常结束与输出校验 | [core.test.ts](../typescript/test/core.test.ts) |
+| C-02 | 两个主体隔离、当前授权、撤权失败、授权未知、读取与取消分开、列表过滤 | core 与 [HTTP 测试](../typescript/test/http.test.ts) |
+| C-03 | 原 ID 去重、并发创建、完整写入但回执丢失后找回 | core 与 [journal 测试](../typescript/test/journal.test.ts) |
 | C-04、G-03 | REST 状态码、SSE 快照、断连重连、凭证失效、GET 不执行 | HTTP 测试 |
 | C-05、C-06 | SIGKILL 后恢复、原期限和请求、缺实现或旧 endpoint、恢复检查中取消、迟到结果 | core 测试 |
-| C-08 | 累计 usage 更新、未知字段、原时间、不保存密钥、log 失败不重试 | core 与 [协议测试](../test/protocol.test.ts) |
+| C-08 | 累计 usage 更新、未知字段、原时间、不保存密钥、log 失败不重试 | core 与 [协议测试](../typescript/test/protocol.test.ts) |
 | G-02 | 请求封装、Bearer/X-API-Key、UTF-8 SSE、结束标志、协议错误脱敏 | 协议测试与下述 BigModel 真实联调 |
-| W-01、W-02 | 固定 workflow 的请求、调查、采用、报告；唯一输入、key 冲突、原配置和无主 conversation | [workflow.test.ts](../test/workflow.test.ts) 与 [workflow-mcp.test.ts](../test/workflow-mcp.test.ts) |
-| W-03 | 程序阶段进度、HTTP/SSE 重连、内部正文不公开、未采用子结论不公开、缺旧实现读取进度 | [workflow-http.test.ts](../test/workflow-http.test.ts) 与 workflow 测试 |
-| W-04 | 串行参数校验、工具权限、证据与回执、取消及迟到结果、次数和完整预算、附件边界 | workflow 测试与 [mcp.test.ts](../test/mcp.test.ts) |
-| I-01、I-02 | 多 turn 锁定历史、FIFO、期限、失败/取消与 discarded 原子提交、指定取消竞争、partial 交接、固定边界分页、权限和慢连接 | [interactive.test.ts](../test/interactive.test.ts)、[interactive-http.test.ts](../test/interactive-http.test.ts)、[客户端验证](../test/interactive-client.test.ts) |
-| I-01、I-02、C-05 | 正文流中及成功提交后的 SIGKILL；原 conversation、turn、requestRef、期限和次数，完成不重做、queued 仅纳入一次 | [interactive-recovery.test.ts](../test/interactive-recovery.test.ts) |
-| W-04、C-05、C-06 | 工具派发后、证据保存后、阶段采用前后 SIGKILL；safe/never 分别恢复，原 callRef、turn 和期限保留，安全重发继续扣额度 | [workflow-recovery.test.ts](../test/workflow-recovery.test.ts) |
+| W-01、W-02 | 固定 workflow 的请求、调查、采用、报告；唯一输入、key 冲突、原配置和无主 conversation | [workflow.test.ts](../typescript/test/workflow.test.ts) 与 [workflow-mcp.test.ts](../typescript/test/workflow-mcp.test.ts) |
+| W-03 | 程序阶段进度、HTTP/SSE 重连、内部正文不公开、未采用子结论不公开、缺旧实现读取进度 | [workflow-http.test.ts](../typescript/test/workflow-http.test.ts) 与 workflow 测试 |
+| W-04 | 串行参数校验、工具权限、证据与回执、取消及迟到结果、次数和完整预算、附件边界 | workflow 测试与 [mcp.test.ts](../typescript/test/mcp.test.ts) |
+| I-01、I-02 | 多 turn 锁定历史、FIFO、期限、失败/取消与 discarded 原子提交、指定取消竞争、partial 交接、固定边界分页、权限和慢连接 | [interactive.test.ts](../typescript/test/interactive.test.ts)、[interactive-http.test.ts](../typescript/test/interactive-http.test.ts)、[客户端验证](../typescript/test/interactive-client.test.ts) |
+| I-01、I-02、C-05 | 正文流中及成功提交后的 SIGKILL；原 conversation、turn、requestRef、期限和次数，完成不重做、queued 仅纳入一次 | [interactive-recovery.test.ts](../typescript/test/interactive-recovery.test.ts) |
+| W-04、C-05、C-06 | 工具派发后、证据保存后、阶段采用前后 SIGKILL；safe/never 分别恢复，原 callRef、turn 和期限保留，安全重发继续扣额度 | [workflow-recovery.test.ts](../typescript/test/workflow-recovery.test.ts) |
 
-| L-01 至 L-05 | 固定节拍、长轮次跳过、时钟调整、每轮上下文与 usage 隔离、权限恢复、取消竞争、历史 SSE 重新认证；接纳/证据/终态附近 SIGKILL、半行和写入不明恢复 | [loop.test.ts](../test/loop.test.ts)、[loop-http.test.ts](../test/loop-http.test.ts)、[loop-recovery.test.ts](../test/loop-recovery.test.ts) |
+| L-01 至 L-05 | 固定节拍、长轮次跳过、时钟调整、每轮上下文与 usage 隔离、权限恢复、取消竞争、历史 SSE 重新认证；接纳/证据/终态附近 SIGKILL、半行和写入不明恢复 | [loop.test.ts](../typescript/test/loop.test.ts)、[loop-http.test.ts](../typescript/test/loop-http.test.ts)、[loop-recovery.test.ts](../typescript/test/loop-recovery.test.ts) |
 
 JSONL 测试另覆盖部分写入、半行、完整损坏行、无效 UTF-8、提交失败和只读打开不修改磁盘。P0 Docker 启动检查已验证创建 session、缺凭证 blocked 及获准取消；P1 镜像曾以 UID 1000 在禁用网络的容器内完成纯程序 workflow；本次 P2 镜像在相同限制下完成两轮对话、验证 4 条持久消息并重新打开历史，容器随后自动删除。loop 镜像在禁用网络、非 root 的容器内完成首次输入与后续定时输入、整体停止及重开验证。未向外部模型发请求。
 
