@@ -25,3 +25,7 @@ Python 的 [运行时](../python/tests/test_runtime.py)、[停止/授权/恢复�
 Rust 的 [运行时](../rust/tests/runtime.rs)、[压缩与工具恢复](../rust/tests/recovery.rs)、[读取快照](../rust/tests/read_snapshot.rs)、[HTTP/SSE](../rust/tests/http_sessions.rs)、[HTTP 错误](../rust/tests/http.rs)、[日志](../rust/tests/journal.rs)、[模型协议](../rust/tests/protocol.rs) 和 [MCP](../rust/tests/mcp.rs) 测试分别覆盖上述合同。
 
 新增语言的 Dockerfile 提供部署配方，本次未构建或运行这两个镜像。验证范围不包含真实 provider、IAM 接入、跨语言数据卷互开或容量承诺。
+
+## 后续对抗性审查
+
+基于 `accc107` 的逐项审查发现了首次回归未覆盖的取消、恢复、workflow 并发、正文事件与摘要来源偏差，已修复并补齐回归。当前验证为 TypeScript 182 项、Python 76 项、Rust 64 项，7 项 OpenSpec 规格校验通过。具体问题、对应规格与测试见[审查记录](native-sdk-audit.md)。本轮按既有规格修正实现，不新增共享能力。

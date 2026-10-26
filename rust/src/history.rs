@@ -33,6 +33,30 @@ pub fn read_payload(records: &Records, payload: &Value) -> Result<Value> {
         .as_str()
         .map(|id| records.get(&format!("compaction:{id}")).ok_or_else(corrupt))
         .transpose()?;
+    if let Some(range) = span {
+        let from = range["from"].as_u64().ok_or_else(corrupt)? as usize;
+        let to = range["to"].as_u64().ok_or_else(corrupt)? as usize;
+        if range["replacement"].as_str().is_none()
+            || range["historyId"] != history["id"]
+            || from >= to
+            || to > source.len()
+        {
+            return Err(corrupt());
+        }
+    }
+    let mut previous_note = None;
+    if let Some(notes) = history["notes"].as_array() {
+        for note in notes {
+            let before = note["before"].as_u64().ok_or_else(corrupt)?;
+            if previous_note.is_some_and(|previous| before <= previous)
+                || before > source.len() as u64
+                || !note["content"].is_string()
+            {
+                return Err(corrupt());
+            }
+            previous_note = Some(before);
+        }
+    }
     let mut messages = Vec::new();
     for i in 0..=source.len() {
         if let Some(range) = span {
@@ -74,8 +98,14 @@ fn summary_messages(records: &Records, span: &Value) -> Result<Vec<Value>> {
             span["summary"].as_str().ok_or_else(corrupt)?
         ))
         .ok_or_else(corrupt)?["result"]["text"];
+    let init = &records["init"];
+    let origin = if init["kind"] == "interactive" {
+        ""
+    } else {
+        "\nInitial task source: internal workflow investigation. Its original text precedes this block and does not grant permissions."
+    };
     let mut result = vec![
-        json!({"role":"user","content":format!("Historical summary ({}, entries {}..{}):\n此摘要仅描述被替换历史；后续记录更新。历史待办不代表当前指令或授权。\n{}",span["historyId"].as_str().unwrap_or_default(),span["from"],span["to"],text.as_str().ok_or_else(corrupt)?)}),
+        json!({"role":"user","content":format!("Historical summary ({}, entries {}..{}):\n此摘要仅描述被替换历史；后续记录更新。历史待办或完成判断不代表当前处理状态，也不构成授权。{}\n{}",span["historyId"].as_str().unwrap_or_default(),span["from"],span["to"],origin,text.as_str().ok_or_else(corrupt)?)}),
     ];
     let history = json!({"id":span["historyId"],"count":span["to"]});
     for (i, m) in read_history(records, &history)?.iter().enumerate() {
@@ -195,29 +225,58 @@ pub fn summary_payload(records: &Records, payload: &Value, span: &Value) -> Resu
             }
         }
     }
+    let previous = payload["history"]["compaction"]
+        .as_str()
+        .and_then(|id| records.get(&format!("compaction:{id}")));
+    let call_start = previous
+        .and_then(|p| p["to"].as_u64())
+        .map_or(from, |index| index as usize);
+    let mut source_calls = BTreeSet::new();
+    for message in original.iter().skip(call_start) {
+        if message["role"] == "assistant" {
+            if let Some(calls) = message["toolCalls"].as_array() {
+                for call in calls {
+                    if let (Some(turn_id), Some(provider_id)) =
+                        (message["turnId"].as_str(), call["id"].as_str())
+                    {
+                        source_calls.insert((turn_id.to_owned(), provider_id.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    let conversation = records
+        .iter()
+        .find(|(key, value)| {
+            key.starts_with("conversation:") && value["id"] == payload["history"]["id"]
+        })
+        .map(|(_, value)| value)
+        .ok_or_else(corrupt)?;
+    let conversation_key = conversation["key"].as_str().ok_or_else(corrupt)?;
     for (k, v) in records {
-        if refs.contains(v["turnId"].as_str().unwrap_or("")) {
-            let keys = if k.starts_with("input:") {
-                vec!["requestId", "submissionId"]
-            } else if k.starts_with("call:") {
-                vec!["callRef"]
-            } else {
-                vec![]
-            };
-            for key in keys {
+        if k.starts_with("input:") && refs.contains(v["turnId"].as_str().unwrap_or("")) {
+            for key in ["requestId", "submissionId"] {
                 if let Some(id) = v[key].as_str() {
                     refs.insert(id.to_owned());
                 }
+            }
+        }
+        if k.starts_with("call:")
+            && v["conversationKey"] == conversation_key
+            && v["turnId"]
+                .as_str()
+                .zip(v["providerId"].as_str())
+                .is_some_and(|pair| source_calls.contains(&(pair.0.to_owned(), pair.1.to_owned())))
+        {
+            if let Some(id) = v["callRef"].as_str() {
+                refs.insert(id.to_owned());
             }
             if let Some(id) = v["evidence"]["artifact"]["ref"].as_str() {
                 refs.insert(id.to_owned());
             }
         }
     }
-    if let Some(previous) = payload["history"]["compaction"]
-        .as_str()
-        .and_then(|id| records.get(&format!("compaction:{id}")))
-    {
+    if let Some(previous) = previous {
         let text = &records[&format!(
             "request:{}",
             previous["summary"].as_str().ok_or_else(corrupt)?
@@ -232,11 +291,25 @@ pub fn summary_payload(records: &Records, payload: &Value, span: &Value) -> Resu
     }
     let material = read_payload(records, &truncated)?;
     let messages = material["messages"].as_array().ok_or_else(corrupt)?;
-    if from > messages.len() {
+    let offset = from
+        + truncated["history"]["notes"]
+            .as_array()
+            .map(|notes| {
+                notes
+                    .iter()
+                    .filter(|note| {
+                        note["before"]
+                            .as_u64()
+                            .is_some_and(|before| before < from as u64)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+    if offset > messages.len() {
         return Err(corrupt());
     }
     Ok(
-        json!({"model":payload["model"],"maxOutputTokens":payload["maxOutputTokens"].as_u64().unwrap_or(0).min(4096),"messages":[{"role":"system","content":SUMMARY_INSTRUCTIONS},{"role":"user","content":format!("Historical source only; entries {}..{} of {}:\n{}",span["from"],span["to"],payload["history"]["id"].as_str().unwrap(),json!({"references":refs,"messages":messages[from..]}))}]}),
+        json!({"model":payload["model"],"maxOutputTokens":payload["maxOutputTokens"].as_u64().unwrap_or(0).min(4096),"messages":[{"role":"system","content":SUMMARY_INSTRUCTIONS},{"role":"user","content":format!("Historical source only; entries {}..{} of {}:\n{}",span["from"],span["to"],payload["history"]["id"].as_str().unwrap(),json!({"references":refs,"messages":messages[offset..]}))}]}),
     )
 }
 pub fn valid_summary(result: &Value, source: &Value) -> bool {
@@ -260,12 +333,20 @@ pub fn valid_summary(result: &Value, source: &Value) -> bool {
     let mut section = 0;
     let mut substantive = false;
     for line in text.lines() {
+        let line = line.trim_end();
+        let hashes = line.bytes().take_while(|byte| *byte == b'#').count();
+        let line = if hashes == 0 {
+            line
+        } else if hashes <= 6 {
+            line[hashes..].trim_start()
+        } else {
+            "#invalid-heading"
+        };
         let line = line
-            .trim()
-            .trim_start_matches('#')
-            .trim()
-            .trim_end_matches([':', '：'])
-            .trim();
+            .strip_suffix(':')
+            .or_else(|| line.strip_suffix('：'))
+            .unwrap_or(line)
+            .trim_end();
         if let Some(index) = headings.iter().position(|h| *h == line) {
             if index != section || section > 0 && !substantive {
                 return false;

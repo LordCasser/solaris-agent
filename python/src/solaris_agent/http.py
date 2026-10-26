@@ -3,6 +3,8 @@ import asyncio
 import inspect
 import json
 import math
+import re
+from urllib.parse import unquote_to_bytes
 
 from aiohttp import web
 
@@ -26,7 +28,26 @@ def create_http_app(core, authenticate):
                 raise ServiceError("timeout", 503) from None
         if value is None:
             raise ServiceError("unauthenticated", 401)
+        if not isinstance(value, dict) or any(
+            not isinstance(value.get(key), str) or not value[key]
+            for key in ("namespace", "id", "scope")
+        ):
+            raise ServiceError("unauthenticated", 401)
         return value
+
+    def path_parts(request):
+        raw_path = request.raw_path.split("?", 1)[0]
+        parts = []
+        for part in raw_path.split("/"):
+            if not part:
+                continue
+            if re.search(r"%(?![0-9A-Fa-f]{2})", part):
+                raise ServiceError("invalid-request")
+            try:
+                parts.append(unquote_to_bytes(part).decode("utf-8"))
+            except UnicodeDecodeError:
+                raise ServiceError("invalid-request") from None
+        return parts
 
     async def body(request):
         if request.content_type != "application/json":
@@ -111,7 +132,7 @@ def create_http_app(core, authenticate):
         stream_response = None
         try:
             principal_value = await principal(request)
-            parts = [part for part in request.path.split("/") if part]
+            parts = path_parts(request)
             if (len(parts) < 3 or len(parts) > 7 or parts[0] != "channels" or parts[2] != "sessions"):
                 raise ServiceError("not-found", 404)
             channel = parts[1]

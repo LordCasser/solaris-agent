@@ -148,7 +148,7 @@ fn append_tool_deltas(
 }
 
 fn parse_frame(frame: &[u8]) -> Result<Vec<String>> {
-    let text = std::str::from_utf8(frame).map_err(|_| model_error("invalid-stream", false))?;
+    let text = std::str::from_utf8(frame).map_err(|_| model_error("transport", true))?;
     Ok(text
         .split("\r\n")
         .flat_map(|line| line.split('\n'))
@@ -311,7 +311,7 @@ impl Protocol for ChatCompletions {
                     }
                 }
             }
-            let trailing = std::str::from_utf8(&buffer).map_err(|_| model_error("invalid-stream", false))?;
+            let trailing = std::str::from_utf8(&buffer).map_err(|_| model_error("transport", true))?;
             if !done || finish.is_none() || !trailing.trim().is_empty() { Err(model_error("incomplete-stream", true))?; }
             let mut complete_calls = Vec::new();
             if finish != Some("length") && !saw_legacy {

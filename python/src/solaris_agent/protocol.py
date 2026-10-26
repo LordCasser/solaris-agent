@@ -185,9 +185,9 @@ class ChatCompletions:
                                 raise _invalid_stream() from None
                             if not isinstance(raw, dict):
                                 raise _invalid_stream()
-                            if raw.get("error"):
+                            if "error" in raw and raw["error"] is not None and raw["error"] is not False and raw["error"] != 0 and raw["error"] != "":
                                 raise ModelError("model-error")
-                            if raw.get("usage"):
+                            if raw.get("usage") is not None:
                                 if not isinstance(raw["usage"], dict):
                                     raise ModelError("invalid-usage")
                                 final_usage = _usage(raw["usage"])

@@ -1084,7 +1084,7 @@ class StoredSession {
       if(!await this.executionAllowed(epoch))return;
       const revision=this.state.workflow!.revision;
       let open=true,changed=false,observed=false,requested=false;
-      const check=()=>{if(!open||!this.live(epoch)||this.state.workflow!.revision!==revision)throw new ServiceError('stale-invocation',503);};
+      const check=()=>{if(!open||changed||!this.live(epoch)||this.state.workflow!.revision!==revision)throw new ServiceError('stale-invocation',503);};
       const authorized=async()=>{check();if(!await this.executionAllowed(epoch))throw new ServiceError('stale-invocation',503);check();};
       const settled=()=>{
         const current=this.state.workflow!.active;

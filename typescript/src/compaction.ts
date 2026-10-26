@@ -38,7 +38,8 @@ export function selectRange(records:ReadonlyMap<string,unknown>,payload:StoredPa
 
 export function summaryPayload(records:ReadonlyMap<string,unknown>,payload:StoredPayload,range:Pick<Compaction,'from'|'to'>):ModelPayload {
   const history={...payload.history,count:range.to,...(payload.history.notes?{notes:payload.history.notes.filter(note=>note.before<=range.to)}:{})};
-  const messages=readPayload(records,{...payload,history}).messages.slice(range.from);
+  const offset=range.from+(history.notes??[]).filter(note=>note.before<range.from).length;
+  const messages=readPayload(records,{...payload,history}).messages.slice(offset);
   const original=readHistory(records,history);
   const previous=history.compaction?records.get(`compaction:${history.compaction}`) as Compaction:undefined;
   const start=previous?.to??range.from,source=original.slice(start);

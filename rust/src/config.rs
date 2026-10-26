@@ -321,6 +321,9 @@ fn validate_role(role: &Value, channel_tools: &[Value], generation: bool) -> Res
 }
 
 fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<Channel> {
+    if kind == Kind::Generation && input.get("tools").is_some() {
+        return Err(invalid("unsupported-configuration"));
+    }
     let mut config = normalized_base(input)?;
     let allowed_limits: &[&str] = match kind {
         Kind::Generation => &[

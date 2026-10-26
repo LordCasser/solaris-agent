@@ -28,6 +28,16 @@ def positive(value: int, zero: bool = False) -> None:
         raise ServiceError("invalid-limit")
 
 
+def _keys(value: Any, allowed: set[str]) -> None:
+    if not isinstance(value, dict) or set(value) - allowed:
+        raise ServiceError("unsupported-configuration")
+
+
+def _arguments(kwargs: dict, allowed: set[str]) -> None:
+    if set(kwargs) - allowed:
+        raise ServiceError("unsupported-configuration")
+
+
 @dataclass(frozen=True)
 class Channel:
     kind: str
@@ -51,6 +61,8 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
     identifier(name)
     if not isinstance(version, str) or not version:
         raise ServiceError("invalid-channel")
+    if not isinstance(instructions, str):
+        raise ServiceError("invalid-instructions")
     if kind == "generation" and (tools or generate is None or read_output is None):
         raise ServiceError("invalid-channel")
     if kind in ("workflow", "loop") and (initial is None or advance is None or read_output is None):
@@ -65,8 +77,11 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
         raise ServiceError("invalid-tools")
     for tool in tools:
         identifier(tool)
+    if not isinstance(knowledge, (list, tuple)):
+        raise ServiceError("invalid-knowledge")
     for item in knowledge:
-        if not item.get("source") or not isinstance(item.get("text"), str):
+        _keys(item, {"source", "text"})
+        if not isinstance(item.get("source"), str) or not item["source"] or not isinstance(item.get("text"), str):
             raise ServiceError("invalid-knowledge")
     if generate is not None:
         config["generate"] = generate
@@ -77,15 +92,23 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
     if kind != "generation":
         allowed |= {"maxModelCalls", "maxToolCalls", "maxToolAttempts", "toolTimeoutMs"}
         allowed.add("maxQueuedInputs" if kind == "interactive" else "maxTransitions")
-    if set(config["limits"]) - allowed:
-        raise ServiceError("unsupported-configuration")
+    _keys(config["limits"], allowed)
     for key, value in config["limits"].items():
         positive(value, key == "headroomTokens")
     for role in ([generate] if kind == "generation" else config["roles"].values()):
-        if set(role) - {"model", "instructions", "sampling", "context", "tools", "modelTools"}:
-            raise ServiceError("unsupported-configuration")
-        positive(role["sampling"]["maxOutputTokens"])
-        for key, value in role.get("context", {}).items():
+        _keys(role, {"model", "instructions", "sampling", "context", "tools", "modelTools"})
+        model = role.get("model")
+        _keys(model, {"endpoint", "modelId"})
+        if not all(isinstance(model.get(key), str) and model[key] for key in ("endpoint", "modelId")):
+            raise ServiceError("invalid-model")
+        if not isinstance(role.get("instructions"), str):
+            raise ServiceError("invalid-model")
+        sampling = role.get("sampling")
+        _keys(sampling, {"maxOutputTokens"})
+        positive(sampling.get("maxOutputTokens"))
+        context = role.get("context") or {}
+        _keys(context, {"headroomTokens", "keepRecentTokens"})
+        for key, value in context.items():
             if key not in ("headroomTokens", "keepRecentTokens"):
                 raise ServiceError("unsupported-configuration")
             positive(value, key == "headroomTokens")
@@ -97,34 +120,50 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
 
 
 def define_generation_channel(**kwargs) -> Channel:
+    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "limits", "generate", "parse_input", "render_input", "read_output"})
     return _channel("generation", **kwargs)
 
 
 def define_workflow_channel(**kwargs) -> Channel:
+    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "parse_input", "read_output", "roles", "initial", "advance", "progress"})
     return _channel("workflow", **kwargs)
 
 
 def define_interactive_channel(**kwargs) -> Channel:
+    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "conversation"})
     return _channel("interactive", **kwargs)
 
 
 def define_loop_channel(**kwargs) -> Channel:
+    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "parse_input", "read_output", "roles", "initial", "advance", "progress", "interval_ms"})
     return _channel("loop", **kwargs)
 
 
 def validate_endpoint(endpoint: dict) -> dict:
+    _keys(endpoint, {"id", "type", "baseUrl", "auth", "models", "outputLimitField"})
     identifier(endpoint["id"])
-    url = urlsplit(endpoint["baseUrl"])
-    if (endpoint.get("type") != "chat-completions" or url.scheme not in ("http", "https")
-            or not url.hostname or url.username or url.password or url.query or url.fragment):
-        raise ServiceError("invalid-endpoint")
-    if endpoint["auth"]["scheme"] not in ("bearer", "x-api-key") or not endpoint["auth"]["credentialRef"]:
+    try:
+        url = urlsplit(endpoint["baseUrl"])
+        url.port
+    except ValueError:
+        raise ServiceError("invalid-endpoint-url") from None
+    if endpoint.get("type") != "chat-completions":
+        raise ServiceError("unsupported-endpoint")
+    if (url.scheme not in ("http", "https") or not url.hostname or url.username or url.password
+            or url.query or url.fragment):
+        raise ServiceError("invalid-endpoint-url")
+    _keys(endpoint["auth"], {"scheme", "credentialRef"})
+    if (endpoint["auth"]["scheme"] not in ("bearer", "x-api-key")
+            or not isinstance(endpoint["auth"]["credentialRef"], str) or not endpoint["auth"]["credentialRef"]):
         raise ServiceError("invalid-auth")
     if endpoint.get("outputLimitField", "max_completion_tokens") not in ("max_tokens", "max_completion_tokens"):
         raise ServiceError("invalid-output-limit-field")
     if not endpoint["models"] or len({m["id"] for m in endpoint["models"]}) != len(endpoint["models"]):
         raise ServiceError("invalid-models")
     for model in endpoint["models"]:
+        _keys(model, {"id", "contextTokens", "maxOutputTokens"})
+        if not isinstance(model.get("id"), str) or not model["id"]:
+            raise ServiceError("invalid-model")
         positive(model["contextTokens"])
         positive(model["maxOutputTokens"])
     return clone(endpoint)

@@ -175,7 +175,8 @@ class AgentServer:
         if definition is None:
             raise ServiceError("unknown-channel", 404)
         config = self.snapshot(definition)
-        await self.require(dict(principal=principal, channel=channel, action="create", sources=[k["source"] for k in config["knowledge"]]))
+        await self.require(dict(principal=principal, channel=channel, action="create", sources=[k["source"] for k in config["knowledge"]],
+                                **({"model": config["generate"]["model"]} if definition.kind == "generation" else {})))
         if self.closed:
             raise ServiceError("server-closed", 503)
         if stored.init:
@@ -299,7 +300,8 @@ def _validate(records, previous=None):
         return
     try:
         init = records["init"]
-        assert init["kind"] in ("generation", "workflow", "interactive", "loop")
+        if not (init["kind"] in ("generation", "workflow", "interactive", "loop")):
+            raise ServiceError("corrupt-session", 503)
         session_id(init["sessionId"])
         _principal(init["owner"])
         histories = {}
@@ -310,30 +312,41 @@ def _validate(records, previous=None):
                 pending = set()
                 for message in history:
                     if message["role"] == "tool":
-                        assert message["callId"] in pending
+                        if not (message["callId"] in pending):
+                            raise ServiceError("corrupt-session", 503)
                         pending.remove(message["callId"])
                     else:
-                        assert not pending
+                        if not (not pending):
+                            raise ServiceError("corrupt-session", 503)
                         pending.update(c["id"] for c in message.get("toolCalls", []))
                 if record.get("turn", {}).get("terminal"):
-                    assert not pending
+                    if not (not pending):
+                        raise ServiceError("corrupt-session", 503)
             elif key.startswith("request:"):
                 read_payload(records, record["payload"])
                 h = record["payload"]["history"]
                 histories[h["id"]] = max(histories.get(h["id"], 0), h["count"])
                 if previous and key in previous:
-                    assert previous[key]["payload"] == record["payload"]
-                    assert not previous[key].get("result") or previous[key]["result"] == record.get("result")
+                    if not (previous[key]["payload"] == record["payload"]):
+                        raise ServiceError("corrupt-session", 503)
+                    if not (not previous[key].get("result") or previous[key]["result"] == record.get("result")):
+                        raise ServiceError("corrupt-session", 503)
             elif key.startswith("input:"):
-                assert key == "input:" + record["requestId"]
-                assert record["deadlineAt"] >= record["acceptedAt"]
+                if not (key == "input:" + record["requestId"]):
+                    raise ServiceError("corrupt-session", 503)
+                if not (record["deadlineAt"] >= record["acceptedAt"]):
+                    raise ServiceError("corrupt-session", 503)
                 if record.get("terminal"):
-                    assert "terminalAt" in record
-                    assert record["terminal"]["status"] == "completed" and not record.get("stop") or record.get("stop") == record["terminal"] or record["terminal"]["status"] == "discarded"
+                    if not ("terminalAt" in record):
+                        raise ServiceError("corrupt-session", 503)
+                    if not (record["terminal"]["status"] == "completed" and not record.get("stop") or record.get("stop") == record["terminal"] or record["terminal"]["status"] == "discarded"):
+                        raise ServiceError("corrupt-session", 503)
             elif key.startswith("message:") and previous and key in previous:
-                assert previous[key] == record
-        assert len([k for k in records if k.startswith("message:")]) == sum(histories.values())
-    except (AssertionError, KeyError, TypeError, ValueError, ServiceError):
+                if not (previous[key] == record):
+                    raise ServiceError("corrupt-session", 503)
+        if not (len([k for k in records if k.startswith("message:")]) == sum(histories.values())):
+            raise ServiceError("corrupt-session", 503)
+    except (KeyError, TypeError, ValueError, ServiceError):
         raise ServiceError("corrupt-session", 503) from None
 
 
@@ -341,7 +354,7 @@ class _Stored:
     def __init__(self, server, journal, folder):
         self.server, self.journal, self.folder = server, journal, folder
         self.ready, self.blocked, self.epoch = False, "recovery-required", 0
-        self.job = self.timer = self.resuming = None
+        self.job = self.timer = self.resuming = self.triggering = None
         self.watchers, self.partial, self.delta_sequence = set(), None, 0
         self.signal = asyncio.Event()
 
@@ -381,8 +394,8 @@ class _Stored:
             spec = next(t for t in self.config["tools"] if t["name"] == call["name"])
             sources.extend(spec["sources"])
         access = dict(principal=principal, owner=self.init["owner"], action=action, channel=self.init["channel"], sources=[] if action == "cancel" else sorted(set(sources)))
-        if model:
-            access["model"] = model
+        if model or self.init["kind"] == "generation":
+            access["model"] = model if model else self.config["generate"]["model"]
         return access, calls
 
     async def allowed(self, principal, action, input=None, model=None):
@@ -442,11 +455,14 @@ class _Stored:
         return {k: ("Tool response saved." if k == "content" and message["role"] == "tool" else message[k]) for k in ("messageId", "turnId", "position", "role", "content")}
 
     def input_view(self, input):
-        status = input.get("terminal", {}).get("status", "working" if input.get("stop") or self.ready else "blocked")
         workflow = self.records.get("workflow:" + input["submissionId"])
+        request = self.records.get("request:g:" + input["submissionId"])
+        working = bool(workflow or request or input.get("delivery") == "included")
+        status = input.get("terminal", {}).get("status", "working" if input.get("stop") else "blocked" if not self.ready else "working" if working else "accepted")
+        phase = status if input.get("terminal") else "stopping" if input.get("stop") else self.blocked if not self.ready else "queued" if input.get("delivery") == "queued" else "conversation" if input.get("delivery") == "included" else "workflow" if workflow else "validating" if request and request.get("result") else "generating" if request and self.attempts(request["requestRef"]) else "accepted"
         view = dict(sessionId=self.init["sessionId"], requestId=input["requestId"], commitSeq=self.journal.seq,
                     contentVersion=self.config["version"], status=status, cancelRequested=input.get("stop", {}).get("status") == "cancelled",
-                    progress={"phase": status if input.get("terminal") else "stopping" if input.get("stop") else self.blocked if not self.ready else input.get("delivery", "workflow" if workflow else "generating")})
+                    progress={"phase": phase})
         if workflow:
             view["progress"]["details"] = clone(workflow["progress"])
         for key in ("delivery", "turnId", "source", "scheduledAt"):
@@ -522,19 +538,27 @@ class _Stored:
             raise ServiceError("server-closed", 503)
         if self.resuming:
             return await asyncio.shield(self.resuming)
-        self.resuming = asyncio.create_task(self._resume())
+        pending = asyncio.create_task(self._resume())
+        self.resuming = pending
         try:
-            await asyncio.shield(self.resuming)
+            await asyncio.shield(pending)
         finally:
-            self.resuming = None
+            if self.resuming is pending:
+                self.resuming = None
 
     async def _resume(self):
         epoch = self.epoch
+        if self.init["kind"] == "loop" and self.ready and not self.records["loop"].get("blocked"):
+            return
         if self.ready and self.job and not self.job.done():
             return
         self.journal.repair_tail()
         self.expire()
         self.finish_stops()
+        epoch = self.epoch
+        current = self.current()
+        if self.init["kind"] in ("generation", "workflow") and current and current.get("terminal"):
+            return
         if self.init["kind"] == "loop" and "stoppedAt" in self.records["loop"]:
             return
         self.arm_timer()
@@ -550,8 +574,7 @@ class _Stored:
             return
         self.expire()
         self.finish_stops()
-        if epoch != self.epoch:
-            return
+        epoch = self.epoch
         if allowed is not True:
             self.block("authorization-unavailable")
             return
@@ -700,13 +723,15 @@ class _Stored:
             return
         times = [i["deadlineAt"] for i in self.inputs() if not i.get("terminal")]
         loop = self.records.get("loop")
-        if loop and self.ready and not loop.get("blocked") and "stoppedAt" not in loop and loop.get("first") and not self.active():
+        if loop and self.ready and not loop.get("blocked") and "stoppedAt" not in loop and loop.get("first") and not self.active() and not self.triggering:
             times.append(loop["nextAt"])
         if times:
             self.timer = asyncio.get_running_loop().call_later(max(0, min(times)-now())/1000, self.timer_fired)
 
     def timer_fired(self):
         self.timer = None
+        if self.triggering and not self.triggering.done():
+            return
         async def run():
             try:
                 self.expire()
@@ -730,8 +755,10 @@ class _Stored:
                 if not self.server.closed and not self.journal.faulted:
                     self.block(error.code if isinstance(error, ServiceError) else "loop-initialization-failed")
             finally:
-                self.arm_timer()
-        asyncio.create_task(run())
+                if self.triggering is asyncio.current_task():
+                    self.triggering = None
+                    self.arm_timer()
+        self.triggering = asyncio.create_task(run())
 
     def admit_loop(self, content, parsed, workflow, request_id=None):
         loop = clone(self.records["loop"])
@@ -739,7 +766,13 @@ class _Stored:
             raise ServiceError("loop-stopped", 409)
         if loop.get("active") or loop.get("first") and request_id:
             raise ServiceError("input-limit", 409)
+        if not self.ready or self.server.closed or loop.get("blocked"):
+            raise ServiceError("session-blocked", 503)
+        if request_id is None and loop["nextAt"] > now():
+            return None, self.journal.seq
         at = now() if request_id else self.loop_time(loop, future=False)
+        if at + self.config["intervalMs"] > 2**53 - 1:
+            raise ServiceError("loop-time-overflow")
         request_id = request_id or f"loop-{at}"
         item = dict(submissionId=uid(), requestId=request_id, content=clone(content), parsed=clone(parsed),
                     acceptedAt=now(), deadlineAt=now()+self.config["limits"]["timeoutMs"], source="external" if not loop.get("first") else "schedule", scheduledAt=at)
@@ -752,13 +785,15 @@ class _Stored:
         self.epoch += 1
         self.signal.set()
         self.partial = None
+        self.resuming = None
         if self.timer:
             self.timer.cancel()
             self.timer = None
         self.notify(error=ServiceError("session-closed", 503))
-        if self.job:
-            task = self.job
+        tasks = [task for task in (self.job, self.triggering) if task]
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             try:
                 await task
             except asyncio.CancelledError:
@@ -790,12 +825,12 @@ class _Stored:
             if request.get("replacedBy"):
                 key = "request:" + request["replacedBy"]
                 continue
-            if request.get("result"):
-                return request["result"]
             deadline = request["owner"]["deadlineAt"]
             if now() >= deadline:
                 self.save_stop(request_id, "cancelled", "deadline")
                 return
+            if request.get("result"):
+                return request["result"]
             attempts = self.attempts(request["requestRef"])
             previous = attempts[-1] if attempts else {}
             if request["purpose"] == "answer" and request["owner"].get("conversationKey") and (
@@ -805,6 +840,8 @@ class _Stored:
                 if not self.live(epoch, request_id) or not self.records[key].get("replacedBy"):
                     return
                 continue
+            if request["purpose"] == "summary" and (previous.get("outcome") == "error" and not previous.get("retryable") or len(attempts) >= 2):
+                raise ServiceError("context-budget")
             if previous.get("outcome") == "error" and not previous.get("retryable"):
                 raise ServiceError(previous.get("code", "model-error"))
             if len(attempts) >= request.get("attemptLimit", limits["maxAttempts"]):
@@ -1255,7 +1292,7 @@ class WorkflowContext:
         self.signal = stored.signal
 
     def check(self):
-        if not self.open or not self._stored.live(self._epoch, self._request_id) or self._stored.records[self._key]["revision"] != self._revision:
+        if not self.open or self.changed or not self._stored.live(self._epoch, self._request_id) or self._stored.records[self._key]["revision"] != self._revision:
             raise ServiceError("stale-invocation", 503)
 
     async def authorized(self):
@@ -1325,6 +1362,9 @@ class WorkflowContext:
                           turn={"id": uid(), "requestId": self._request_id, "deadlineAt": deadline, "modelCalls": 0, "toolCalls": 0})
             entries = stored.conversation_changes(record, _messages(stored.config, role, visible, material))
             record, messages = entries[0]["value"], entries[1:]
+        self.check()
+        if stored.records[self._key].get("active") or ref in stored.records or other in stored.records:
+            raise ServiceError("workflow-active-call")
         stored.active_commit(self._epoch, self._request_id, [change(ref, record), *messages, change(self._key, {**stored.records[self._key], "active": {"kind": kind, "ref": ref, "key": prefix}})])
         self.requested = True
         return {"status": "working", "ref": ref}
@@ -1520,7 +1560,7 @@ class Session:
     async def abort(self, *, turn_id=None):
         stored = self._stored
         await stored.require(self._principal, "cancel")
-        if turn_id:
+        if turn_id is not None:
             if stored.init["kind"] != "interactive":
                 raise ServiceError("unsupported-capability")
             session_id(turn_id)
@@ -1543,6 +1583,8 @@ class Session:
             stored.signal.set()
         elif target and not target.get("terminal"):
             stored.save_stop(target["requestId"], "cancelled", "cancelled")
+        elif turn_id is None and stored.init["kind"] == "interactive":
+            stored.commit([change("input:" + i["requestId"], {**i, "delivery": "discarded", "terminal": {"status": "discarded", "code": "cancelled"}, "terminalAt": now()}) for i in stored.inputs() if i.get("delivery") == "queued"])
         if target and not target.get("terminal") and stored.job:
             task = stored.job
             task.cancel()
@@ -1556,7 +1598,7 @@ class Session:
             return dict(sessionId=self.session_id, status="stopped", cancelRequested=True)
         latest = stored.input(target["requestId"]) if target else None
         status = latest.get("terminal", {}).get("status", "idle") if latest else "idle"
-        return dict(sessionId=self.session_id, **({"turnId": turn_id} if turn_id else {}), status=status, cancelRequested=status == "cancelled")
+        return dict(sessionId=self.session_id, **({"turnId": turn_id} if turn_id is not None else {}), status=status, cancelRequested=status == "cancelled")
 
     async def resume(self):
         await self._stored.resume()

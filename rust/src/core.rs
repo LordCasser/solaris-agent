@@ -267,6 +267,19 @@ impl AgentServer {
         }
         config["limits"] = limits;
         if channel.kind == Kind::Generation {
+            if channel.config["limits"].get("headroomTokens").is_none() {
+                let endpoint = self
+                    .0
+                    .endpoints
+                    .get(s(&config["generate"]["model"]["endpoint"]))
+                    .ok_or_else(|| err("unknown-model"))?;
+                let catalog = array(&endpoint["models"])
+                    .into_iter()
+                    .find(|m| m["id"] == config["generate"]["model"]["modelId"])
+                    .ok_or_else(|| err("unknown-model"))?;
+                config["limits"]["headroomTokens"] =
+                    json!(1024_u64.max(n(&catalog["contextTokens"]).div_ceil(20)));
+            }
             let role = self.lock_role(&config["generate"], &config["limits"])?;
             config["generate"] = role;
         } else {
@@ -391,7 +404,11 @@ impl AgentServer {
             .get(channel)
             .ok_or_else(|| Error::new("unknown-channel", 404))?;
         let config = self.snapshot(definition)?;
-        self.require(json!({"principal":owner,"channel":channel,"action":"create","sources":array(&config["knowledge"]).iter().map(|k|k["source"].clone()).collect::<Vec<_>>()})).await?;
+        let mut access = json!({"principal":owner,"channel":channel,"action":"create","sources":array(&config["knowledge"]).iter().map(|k|k["source"].clone()).collect::<Vec<_>>()});
+        if definition.kind == Kind::Generation {
+            access["model"] = config["generate"]["model"].clone();
+        }
+        self.require(access).await?;
         let init = json!({"sessionId":id,"channel":channel,"kind":definition.kind.as_str(),"owner":owner,"config":config,"implementationHash":self.0.options.implementation_hash,"createdAt":now()});
         let mut changes = vec![("init".into(), init.clone())];
         if definition.kind == Kind::Loop {
@@ -418,7 +435,7 @@ impl AgentServer {
                 false
             } else {
                 state.journal.repair_tail()?;
-                commit_locked(&mut state, changes)?;
+                commit_locked(&mut state, changes, &stored.notices)?;
                 true
             }
         };
@@ -647,7 +664,23 @@ struct Runtime {
     timer: Option<JoinHandle<()>>,
     partial: Value,
 }
-fn commit_locked(state: &mut Runtime, mut changes: Changes) -> Result<u64> {
+fn state_notice(state: &Runtime, changed: &[String], messages: Vec<Value>) -> Value {
+    let inputs = state
+        .journal
+        .records
+        .iter()
+        .filter(|(k, i)| {
+            k.starts_with("input:") && (i["terminal"].is_null() || changed.contains(k))
+        })
+        .map(|(_, i)| project_input(state, i))
+        .collect::<Vec<_>>();
+    json!({"type":"change","inputs":inputs,"messages":messages,"partial":state.partial})
+}
+fn commit_locked(
+    state: &mut Runtime,
+    mut changes: Changes,
+    notices: &broadcast::Sender<Value>,
+) -> Result<u64> {
     let interactive = state
         .journal
         .records
@@ -663,10 +696,26 @@ fn commit_locked(state: &mut Runtime, mut changes: Changes) -> Result<u64> {
             index += 1;
         }
     }
+    let changed = changes.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+    let published = changes
+        .iter()
+        .filter(|(k, m)| interactive && k.starts_with("message:") && !m["position"].is_null())
+        .map(|(_, m)| public_message(m))
+        .collect::<Vec<_>>();
+    let stopping = changes
+        .iter()
+        .any(|(k, i)| k.starts_with("input:") && !i["stop"].is_null());
     let result = state.journal.commit(changes);
+    if result.is_ok() {
+        if stopping || !published.is_empty() {
+            state.partial = Value::Null;
+        }
+        let _ = notices.send(state_notice(state, &changed, published));
+    }
     if result.is_err() && state.journal.faulted {
         state.ready = false;
         state.epoch += 1;
+        let _ = notices.send(json!({"type":"error","code":"storage-failed"}));
     }
     result
 }
@@ -749,27 +798,16 @@ impl Stored {
                 .get(&format!("input:{id}"))
                 .is_some_and(|i| i["stop"].is_null() && i["terminal"].is_null())
     }
-    fn commit(&self, changes: Changes) -> Result<u64> {
-        let ids = changes
-            .iter()
-            .filter(|(k, _)| k.starts_with("message:"))
-            .map(|(k, _)| k.clone())
-            .collect::<Vec<_>>();
-        let mut state = self.state.lock().unwrap();
-        let result = commit_locked(&mut state, changes);
-        let published = ids
-            .iter()
-            .filter_map(|k| state.journal.records.get(k))
-            .filter(|m| !m["position"].is_null())
-            .map(public_message)
-            .collect::<Vec<_>>();
-        drop(state);
-        let _ = self
-            .notices
-            .send(json!({"type":"change","messages":published}));
-        result
-    }
     fn active_commit(&self, epoch: u64, id: &str, changes: Changes) -> Result<bool> {
+        self.checked_commit(epoch, id, changes, |_| Ok(()))
+    }
+    fn checked_commit(
+        &self,
+        epoch: u64,
+        id: &str,
+        changes: Changes,
+        check: impl FnOnce(&Records) -> Result<()>,
+    ) -> Result<bool> {
         let server = self.server()?;
         let mut state = self.state.lock().unwrap();
         let input = state.journal.records.get(&format!("input:{id}"));
@@ -786,25 +824,8 @@ impl Stored {
             self.save_stop(id, "cancelled", "deadline")?;
             return Ok(false);
         }
-        let ids = changes
-            .iter()
-            .filter(|(k, _)| k.starts_with("message:"))
-            .map(|(k, _)| k.clone())
-            .collect::<Vec<_>>();
-        commit_locked(&mut state, changes)?;
-        let published = ids
-            .iter()
-            .filter_map(|k| state.journal.records.get(k))
-            .filter(|m| !m["position"].is_null())
-            .map(public_message)
-            .collect::<Vec<_>>();
-        if !published.is_empty() {
-            state.partial = Value::Null;
-        }
-        drop(state);
-        let _ = self
-            .notices
-            .send(json!({"type":"change","messages":published}));
+        check(&state.journal.records)?;
+        commit_locked(&mut state, changes, &self.notices)?;
         Ok(true)
     }
     fn access(
@@ -846,6 +867,8 @@ impl Stored {
         let mut access = json!({"principal":owner,"owner":init["owner"],"action":action,"channel":init["channel"],"sources":if action=="cancel"{vec![]}else{sources}});
         if let Some(model) = model {
             access["model"] = model.clone();
+        } else if init["kind"] == "generation" {
+            access["model"] = config["generate"]["model"].clone();
         }
         (access, calls)
     }
@@ -922,22 +945,25 @@ impl Stored {
         Ok(tools)
     }
     fn block(&self, code: &str) -> Result<()> {
-        {
-            let mut state = self.state.lock().unwrap();
-            state.ready = false;
-            state.blocked = code.into();
-            state.epoch += 1;
-            state.partial = Value::Null;
+        let mut state = self.state.lock().unwrap();
+        state.ready = false;
+        state.blocked = code.into();
+        state.epoch += 1;
+        state.partial = Value::Null;
+        if state.journal.records["init"]["kind"] == "loop" {
+            let loop_state = state.journal.records["loop"].clone();
+            if loop_state["stoppedAt"].is_null() {
+                commit_locked(
+                    &mut state,
+                    vec![("loop".into(), set(&loop_state, "blocked", json!(code)))],
+                    &self.notices,
+                )?;
+            }
         }
-        let _ = self.signal.send_replace(true);
-        let records = self.records();
-        if records["init"]["kind"] == "loop" && records["loop"]["stoppedAt"].is_null() {
-            self.commit(vec![(
-                "loop".into(),
-                set(&records["loop"], "blocked", json!(code)),
-            )])?;
-        }
-        let _ = self.notices.send(json!({"type":"change"}));
+        let notice = state_notice(&state, &[], vec![]);
+        drop(state);
+        self.signal.send_replace(true);
+        let _ = self.notices.send(notice);
         Ok(())
     }
     async fn execution_allowed(&self, epoch: u64, id: &str, model: Option<&Value>) -> Result<bool> {
@@ -982,9 +1008,15 @@ impl Stored {
         if server.closed() {
             return Err(Error::new("server-closed", 503));
         }
-        let epoch = self.epoch();
+        let generation = self.state.lock().unwrap().observer_generation;
         {
             let mut state = self.state.lock().unwrap();
+            if state.ready
+                && state.journal.records["init"]["kind"] == "loop"
+                && state.journal.records["loop"]["blocked"].is_null()
+            {
+                return Ok(());
+            }
             if state.ready && state.worker.as_ref().is_some_and(|w| !w.is_finished()) {
                 return Ok(());
             }
@@ -992,6 +1024,17 @@ impl Stored {
         }
         self.expire()?;
         self.finish_stops()?;
+        if self.state.lock().unwrap().observer_generation != generation || server.closed() {
+            return Ok(());
+        }
+        let epoch = self.epoch();
+        if self
+            .init()
+            .is_some_and(|i| ["generation", "workflow"].contains(&s(&i["kind"])))
+            && self.current().is_some_and(|i| !i["terminal"].is_null())
+        {
+            return Ok(());
+        }
         if self
             .records()
             .get("loop")
@@ -1037,28 +1080,39 @@ impl Stored {
         }
         self.expire()?;
         self.finish_stops()?;
-        if epoch != self.epoch() {
+        if self.state.lock().unwrap().observer_generation != generation || server.closed() {
             return Ok(());
         }
+        let epoch = self.epoch();
         if allowed != Authorization::Allowed {
             self.block("authorization-unavailable")?;
             return Ok(());
         }
-        if init["kind"] == "loop" {
-            let mut loop_state = self.records()["loop"].clone();
-            remove(&mut loop_state, "blocked");
-            if !loop_state["first"].is_null() && self.active().is_none() {
-                loop_state["nextAt"] = json!(loop_time(&loop_state, config, true)?);
-            }
-            self.commit(vec![("loop".into(), loop_state)])?;
-        }
         {
             let mut state = self.state.lock().unwrap();
+            if state.epoch != epoch || server.closed() {
+                return Ok(());
+            }
+            if init["kind"] == "loop" {
+                let mut loop_state = state.journal.records["loop"].clone();
+                if !loop_state["stoppedAt"].is_null() {
+                    return Ok(());
+                }
+                remove(&mut loop_state, "blocked");
+                let active = state.journal.records.iter().any(|(k, i)| {
+                    k.starts_with("input:") && i["terminal"].is_null() && i["delivery"] != "queued"
+                });
+                if !loop_state["first"].is_null() && !active {
+                    loop_state["nextAt"] = json!(loop_time(&loop_state, config, true)?);
+                }
+                commit_locked(&mut state, vec![("loop".into(), loop_state)], &self.notices)?;
+            }
             state.ready = true;
             state.blocked.clear();
         }
         let _ = self.signal.send_replace(false);
-        let _ = self.notices.send(json!({"type":"change"}));
+        let notice = state_notice(&self.state.lock().unwrap(), &[], vec![]);
+        let _ = self.notices.send(notice);
         self.schedule();
         self.arm_timer();
         Ok(())
@@ -1118,7 +1172,17 @@ impl Stored {
                     .notices
                     .send(json!({"type":"error","code":error.code}));
             }
-            stored.state.lock().unwrap().worker = None;
+            {
+                let mut state = stored.state.lock().unwrap();
+                if state
+                    .worker
+                    .as_ref()
+                    .is_none_or(|worker| worker.id() != tokio::task::id())
+                {
+                    return;
+                }
+                state.worker = None;
+            }
             stored.arm_timer();
             stored.schedule();
         }));
@@ -1130,18 +1194,30 @@ impl Stored {
             }
             self.expire()?;
             self.finish_stops()?;
-            let item = if let Some(item) = self.active() {
-                item
-            } else if let Some(item) = self
-                .inputs()
-                .into_iter()
-                .find(|i| i["delivery"] == "queued")
-            {
-                let changes = self.include(&item)?;
-                self.commit(changes)?;
-                self.input(s(&item["requestId"])).unwrap()
-            } else {
-                return Ok(());
+            let item = {
+                let mut state = self.state.lock().unwrap();
+                if !state.ready || self.server()?.closed() {
+                    return Ok(());
+                }
+                let inputs = inputs_from(&state.journal.records);
+                if let Some(item) = inputs
+                    .iter()
+                    .find(|i| i["terminal"].is_null() && i["delivery"] != "queued")
+                {
+                    item.clone()
+                } else if let Some(item) = inputs
+                    .iter()
+                    .find(|i| i["delivery"] == "queued" && n(&i["deadlineAt"]) > now())
+                {
+                    let changes = inclusion_changes(&state.journal.records, item)?;
+                    commit_locked(&mut state, changes, &self.notices)?;
+                    let included =
+                        state.journal.records[&format!("input:{}", s(&item["requestId"]))].clone();
+                    let _ = self.notices.send(json!({"type":"change"}));
+                    included
+                } else {
+                    return Ok(());
+                }
             };
             let id = s(&item["requestId"]).to_owned();
             let epoch = self.epoch();
@@ -1160,22 +1236,6 @@ impl Stored {
                 return Ok(());
             }
         }
-    }
-    fn include(&self, item: &Value) -> Result<Changes> {
-        let mut c = self.records()["conversation:main"].clone();
-        let turn = uid();
-        let mut item = item.clone();
-        item["turnId"] = json!(turn);
-        item["delivery"] = json!("included");
-        c["ownerSubmissionId"] = item["submissionId"].clone();
-        c["material"] = item["content"].clone();
-        c["turn"] = json!({"id":turn,"requestId":item["requestId"],"deadlineAt":item["deadlineAt"],"modelCalls":0,"toolCalls":0});
-        let mut changes = vec![(format!("input:{}", s(&item["requestId"])), item.clone())];
-        changes.extend(conversation_changes(
-            &c,
-            vec![json!({"role":"user","content":item["content"]})],
-        )?);
-        Ok(changes)
     }
     fn save_stop(&self, id: &str, status: &str, code: &str) -> Result<()> {
         let mut state = self.state.lock().unwrap();
@@ -1207,12 +1267,11 @@ impl Stored {
         if records["init"]["kind"] == "loop" && code == "authorization-revoked" {
             changes.push(("loop".into(), set(&records["loop"], "blocked", json!(code))));
         }
-        commit_locked(&mut state, changes)?;
+        commit_locked(&mut state, changes, &self.notices)?;
         state.epoch += 1;
         state.partial = Value::Null;
         drop(state);
         let _ = self.signal.send_replace(true);
-        let _ = self.notices.send(json!({"type":"change"}));
         Ok(())
     }
     fn finish_stops(&self) -> Result<()> {
@@ -1277,10 +1336,9 @@ impl Stored {
                 l["nextAt"] = json!(loop_time(&l, &records["init"]["config"], true)?);
                 changes.push(("loop".into(), l));
             }
-            commit_locked(&mut state, changes)?;
+            commit_locked(&mut state, changes, &self.notices)?;
         }
         drop(state);
-        let _ = self.notices.send(json!({"type":"change"}));
         Ok(())
     }
     fn finish_round(&self, changes: &mut Changes) -> Result<()> {
@@ -1298,17 +1356,22 @@ impl Stored {
             .iter()
             .filter(|i| i["terminal"].is_null() && n(&i["deadlineAt"]) <= now())
         {
-            if item["delivery"] == "queued" {
-                let mut discarded = item.clone();
+            let key = format!("input:{}", s(&item["requestId"]));
+            let mut state = self.state.lock().unwrap();
+            let current = state.journal.records[&key].clone();
+            if !current["terminal"].is_null() || n(&current["deadlineAt"]) > now() {
+                continue;
+            }
+            if current["delivery"] == "queued" {
+                let mut discarded = current;
                 discarded["delivery"] = json!("discarded");
                 discarded["terminal"] = json!({"status":"discarded","code":"deadline"});
                 discarded["terminalAt"] = json!(now());
-                self.commit(vec![(
-                    format!("input:{}", s(&item["requestId"])),
-                    discarded,
-                )])?;
+                commit_locked(&mut state, vec![(key, discarded)], &self.notices)?;
+                drop(state);
             } else {
-                self.save_stop(s(&item["requestId"]), "cancelled", "deadline")?;
+                drop(state);
+                self.save_stop(s(&current["requestId"]), "cancelled", "deadline")?;
             }
         }
         Ok(())
@@ -1352,14 +1415,21 @@ impl Stored {
             return;
         };
         let stored = self.clone();
-        let epoch = state.epoch;
+        let generation = state.observer_generation;
         state.timer = Some(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))).await;
-            if stored.epoch() != epoch {
+            if stored.state.lock().unwrap().observer_generation != generation
+                || stored.server().map_or(true, |s| s.closed())
+            {
                 return;
             }
-            let _ = stored.expire();
-            let _ = stored.finish_stops();
+            if let Err(error) = stored.expire().and_then(|_| stored.finish_stops()) {
+                let _ = stored
+                    .notices
+                    .send(json!({"type":"error","code":error.code}));
+                return;
+            }
+            let epoch = stored.epoch();
             if let Err(error) = stored.tick_loop(epoch).await {
                 if stored.epoch() == epoch
                     && !stored.server().map_or(true, |s| s.closed())
@@ -1368,7 +1438,13 @@ impl Stored {
                     let _ = stored.block(&error.code);
                 }
             }
-            stored.state.lock().unwrap().timer = None;
+            {
+                let mut state = stored.state.lock().unwrap();
+                if state.observer_generation != generation {
+                    return;
+                }
+                state.timer = None;
+            }
             stored.schedule();
             stored.arm_timer();
         }));
@@ -1413,45 +1489,44 @@ impl Stored {
             original["content"].clone(),
             original["parsed"].clone(),
             workflow,
-            None,
+            epoch,
         )?;
         Ok(())
     }
-    fn admit_loop(
-        &self,
-        content: Value,
-        parsed: Value,
-        workflow: Value,
-        id: Option<&str>,
-    ) -> Result<(Value, u64)> {
-        let mut loop_state = self.records()["loop"].clone();
-        if !loop_state["stoppedAt"].is_null() {
-            return Err(Error::new("loop-stopped", 409));
+    fn admit_loop(&self, content: Value, parsed: Value, workflow: Value, epoch: u64) -> Result<()> {
+        let server = self.server()?;
+        let mut state = self.state.lock().unwrap();
+        let mut loop_state = state.journal.records["loop"].clone();
+        if state.epoch != epoch
+            || !state.ready
+            || server.closed()
+            || !loop_state["blocked"].is_null()
+            || !loop_state["stoppedAt"].is_null()
+            || !loop_state["active"].is_null()
+            || n(&loop_state["nextAt"]) > now()
+        {
+            return Ok(());
         }
-        if !loop_state["active"].is_null() || id.is_some() && !loop_state["first"].is_null() {
-            return Err(Error::new("input-limit", 409));
+        let config = &state.journal.records["init"]["config"];
+        let at = loop_time(&loop_state, config, false)?;
+        let id = format!("loop-{at}");
+        if state.journal.records.contains_key(&format!("input:{id}")) {
+            return Ok(());
         }
-        let at = if id.is_some() {
-            now()
-        } else {
-            loop_time(&loop_state, &self.config(), false)?
-        };
-        let request_id = id
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("loop-{at}"));
-        let item = json!({"submissionId":uid(),"requestId":request_id,"content":content,"parsed":parsed,"acceptedAt":now(),"acceptedSeq":self.state.lock().unwrap().journal.seq+1,"deadlineAt":now()+n(&self.config()["limits"]["timeoutMs"]),"source":if id.is_some(){"external"}else{"schedule"},"scheduledAt":at});
-        if loop_state["first"].is_null() {
-            loop_state["first"] = json!(request_id);
-            loop_state["anchorAt"] = json!(at);
-        }
-        loop_state["nextAt"] = json!(at + n(&self.config()["intervalMs"]));
-        loop_state["active"] = json!(request_id);
-        let seq = self.commit(vec![
-            ("loop".into(), loop_state),
-            (format!("input:{request_id}"), item.clone()),
-            (format!("workflow:{}", s(&item["submissionId"])), workflow),
-        ])?;
-        Ok((item, seq))
+        let item = json!({"submissionId":uid(),"requestId":id,"content":content,"parsed":parsed,"acceptedAt":now(),"acceptedSeq":state.journal.seq+1,"deadlineAt":now()+n(&config["limits"]["timeoutMs"]),"source":"schedule","scheduledAt":at});
+        loop_state["nextAt"] = json!(at + n(&config["intervalMs"]));
+        loop_state["active"] = json!(id);
+        commit_locked(
+            &mut state,
+            vec![
+                ("loop".into(), loop_state),
+                (format!("input:{id}"), item.clone()),
+                (format!("workflow:{}", s(&item["submissionId"])), workflow),
+            ],
+            &self.notices,
+        )?;
+        drop(state);
+        Ok(())
     }
 }
 fn loop_time(loop_state: &Value, config: &Value, future: bool) -> Result<u64> {
@@ -1738,6 +1813,12 @@ impl Session {
         }
         if init["kind"] == "loop" {
             let at = now();
+            if at
+                .checked_add(n(&init["config"]["intervalMs"]))
+                .is_none_or(|next| next > 9_007_199_254_740_991)
+            {
+                return Err(err("loop-time-overflow"));
+            }
             item["source"] = json!("external");
             item["scheduledAt"] = json!(at);
             changes.push(("loop".into(),json!({"first":id,"anchorAt":at,"nextAt":at+n(&init["config"]["intervalMs"]),"active":id})));
@@ -1746,9 +1827,8 @@ impl Session {
             changes.push((format!("workflow:{}", s(&item["submissionId"])), workflow));
         }
         changes.push((format!("input:{id}"), item.clone()));
-        let seq = commit_locked(&mut state, changes)?;
+        let seq = commit_locked(&mut state, changes, &stored.notices)?;
         drop(state);
-        let _ = stored.notices.send(json!({"type":"change"}));
         let mut receipt = stored.input_view(&item);
         receipt["status"] = json!("accepted");
         receipt["commitSeq"] = json!(seq);
@@ -1861,64 +1941,99 @@ impl Session {
     pub async fn abort(&self, turn_id: Option<&str>) -> Result<Value> {
         let stored = &self.stored;
         stored.require(&self.principal, "cancel", None).await?;
-        let init = stored.init().unwrap();
-        let target = if let Some(turn) = turn_id {
-            if init["kind"] != "interactive" {
-                return Err(err("unsupported-capability"));
-            }
+        if let Some(turn) = turn_id {
             session_id(turn)?;
-            Some(
-                stored
-                    .inputs()
-                    .into_iter()
-                    .find(|i| i["turnId"] == turn)
-                    .ok_or_else(|| Error::new("turn-not-found", 404))?,
-            )
-        } else {
-            stored.active().or_else(|| stored.current())
-        };
-        {
-            stored.state.lock().unwrap().journal.repair_tail()?;
         }
-        if init["kind"] == "loop" {
+        let (init, target, worker, timer) = {
             let mut state = stored.state.lock().unwrap();
-            let loop_state = state.journal.records["loop"].clone();
-            if loop_state["stoppedAt"].is_null() {
-                let mut changes =
-                    vec![("loop".into(), set(&loop_state, "stoppedAt", json!(now())))];
-                if let Some(input) = &target {
-                    let current =
-                        state.journal.records[&format!("input:{}", s(&input["requestId"]))].clone();
-                    if current["terminal"].is_null() && current["stop"].is_null() {
-                        let code = if now() >= n(&current["deadlineAt"]) {
-                            "deadline"
-                        } else {
-                            "cancelled"
-                        };
-                        changes.push((
-                            format!("input:{}", s(&current["requestId"])),
-                            set(&current, "stop", json!({"status":"cancelled","code":code})),
-                        ));
-                    }
+            state.journal.repair_tail()?;
+            let init = state.journal.records["init"].clone();
+            let inputs = inputs_from(&state.journal.records);
+            let active = inputs
+                .iter()
+                .find(|i| i["terminal"].is_null() && i["delivery"] != "queued");
+            let target = if let Some(turn) = turn_id {
+                if init["kind"] != "interactive" {
+                    return Err(err("unsupported-capability"));
                 }
-                commit_locked(&mut state, changes)?;
+                Some(
+                    inputs
+                        .iter()
+                        .find(|i| i["turnId"] == turn)
+                        .cloned()
+                        .ok_or_else(|| Error::new("turn-not-found", 404))?,
+                )
+            } else if let Some(active) = active {
+                Some(active.clone())
+            } else if init["kind"] == "interactive" {
+                state
+                    .journal
+                    .records
+                    .get(&format!(
+                        "input:{}",
+                        s(&state.journal.records["conversation:main"]["turn"]["requestId"])
+                    ))
+                    .cloned()
+            } else {
+                inputs.last().cloned()
+            };
+            let stopping = target.as_ref().is_some_and(|i| i["terminal"].is_null());
+            let mut changes = vec![];
+            if init["kind"] == "loop" {
+                let loop_state = &state.journal.records["loop"];
+                if loop_state["stoppedAt"].is_null() {
+                    changes.push(("loop".into(), set(loop_state, "stoppedAt", json!(now()))));
+                }
+            }
+            let stop=target.as_ref().map(|i|if i["stop"].is_null(){json!({"status":"cancelled","code":if now()>=n(&i["deadlineAt"]){"deadline"}else{"cancelled"}})}else{i["stop"].clone()});
+            if stopping {
+                let input = target.as_ref().unwrap();
+                if input["stop"].is_null() {
+                    changes.push((
+                        format!("input:{}", s(&input["requestId"])),
+                        set(input, "stop", stop.clone().unwrap()),
+                    ));
+                }
+            }
+            if init["kind"] == "interactive" && (turn_id.is_none() || stopping) {
+                for queued in inputs.iter().filter(|i| i["delivery"] == "queued") {
+                    let mut discarded = queued.clone();
+                    discarded["delivery"] = json!("discarded");
+                    discarded["terminal"] = json!({"status":"discarded","code":if stopping{s(&stop.as_ref().unwrap()["code"])}else{"cancelled"}});
+                    discarded["terminalAt"] = json!(now());
+                    changes.push((format!("input:{}", s(&queued["requestId"])), discarded));
+                }
+            }
+            if !changes.is_empty() {
+                commit_locked(&mut state, changes, &stored.notices)?;
+            }
+            let cancel_worker = stopping || init["kind"] == "loop";
+            let (worker, timer) = if cancel_worker {
                 state.epoch += 1;
-            }
-            state.ready = false;
-        } else if let Some(target) = &target {
-            stored.save_stop(s(&target["requestId"]), "cancelled", "cancelled")?;
-        }
-        let _ = stored.signal.send_replace(true);
-        if target.as_ref().is_some_and(|i| i["terminal"].is_null()) {
-            let worker = stored.state.lock().unwrap().worker.take();
-            if let Some(worker) = worker {
-                worker.abort();
-                let _ = worker.await;
-            }
+                state.partial = Value::Null;
+                if init["kind"] == "loop" {
+                    state.ready = false;
+                }
+                stored.signal.send_replace(true);
+                (
+                    state.worker.take(),
+                    if init["kind"] == "loop" {
+                        state.timer.take()
+                    } else {
+                        None
+                    },
+                )
+            } else {
+                (None, None)
+            };
+            (init, target, worker, timer)
+        };
+        for task in [worker, timer].into_iter().flatten() {
+            task.abort();
+            let _ = task.await;
         }
         stored.finish_stops()?;
         stored.arm_timer();
-        let _ = stored.notices.send(json!({"type":"change"}));
         if init["kind"] == "loop" {
             return Ok(
                 json!({"sessionId":init["sessionId"],"status":"stopped","cancelRequested":true}),
@@ -1953,24 +2068,43 @@ impl Session {
         let owner = self.principal.clone();
         let id = id.to_owned();
         let mut notices = stored.notices.subscribe();
-        let observer_generation = stored.state.lock().unwrap().observer_generation;
+        let (initial, partial, generation, interactive) = {
+            let state = stored.state.lock().unwrap();
+            let item = state
+                .journal
+                .records
+                .get(&format!("input:{id}"))
+                .ok_or_else(|| Error::new("input-not-found", 404))?;
+            (
+                project_input(&state, item),
+                state.partial.clone(),
+                state.observer_generation,
+                state.journal.records["init"]["kind"] == "interactive",
+            )
+        };
         Ok(Box::pin(async_stream::try_stream! {
-            let mut first=true;loop{
-                if stored.state.lock().unwrap().observer_generation!=observer_generation{return Err(Error::new("session-closed",503))?;}
-                let (item,view,partial)=stored.captured_input(&id)?;
-                stored.require(&owner,"read",Some(&item)).await?;
-                if stored.state.lock().unwrap().observer_generation!=observer_generation{return Err(Error::new("session-closed",503))?;}
-                let interactive=stored.init().unwrap()["kind"]=="interactive";let mut event=json!({"type":if first||interactive{"snapshot"}else{"progress"},"input":view.clone()});if interactive{event["partial"]=if partial["turnId"]==item["turnId"]{partial}else{Value::Null};}yield event;first=false;
-                if !item["terminal"].is_null(){stored.require(&owner,"read",Some(&item)).await?;if stored.state.lock().unwrap().observer_generation!=observer_generation{return Err(Error::new("session-closed",503))?;}yield json!({"type":"result","input":view});break;}
-                let notice=notices.recv().await.map_err(|_|Error::new("slow-observer",503))?;
-                if notice["type"]=="closed"{return Err(Error::new("session-closed",503))?;}if notice["type"]=="error"{return Err(Error::new(s(&notice["code"]),503))?;}
-                for message in array(&notice["messages"]).iter().filter(|m|m["turnId"]==item["turnId"]){
-                    stored.require(&owner,"read",Some(&item)).await?;
-                    if stored.state.lock().unwrap().observer_generation!=observer_generation{return Err(Error::new("session-closed",503))?;}
-                    yield json!({"type":"message","input":stored.input_view(&stored.input(&id).unwrap()),"message":message});
+            stored.authorize_watch(&owner,&id,generation).await?;
+            let mut snapshot=json!({"type":"snapshot","input":initial});
+            if interactive{snapshot["partial"]=if partial["turnId"]==initial["turnId"]{partial}else{Value::Null};}
+            yield snapshot;
+            if terminal_view(&initial){stored.authorize_watch(&owner,&id,generation).await?;yield json!({"type":"result","input":initial});return;}
+            while let Ok(notice)=notices.recv().await {
+                if notice["type"]=="closed"{Err(Error::new("session-closed",503))?;}
+                if notice["type"]=="error"{Err(Error::new(s(&notice["code"]),503))?;}
+                if notice["type"]=="delta" {
+                    if notice["input"]["requestId"]==id{stored.authorize_watch(&owner,&id,generation).await?;yield json!({"type":"delta","input":notice["input"],"delta":notice["delta"]});}
+                    continue;
                 }
-                if notice["type"]=="delta"&&notice["delta"]["turnId"]==item["turnId"]{stored.require(&owner,"read",Some(&item)).await?;if stored.state.lock().unwrap().observer_generation!=observer_generation{return Err(Error::new("session-closed",503))?;}yield json!({"type":"delta","input":stored.input_view(&item),"delta":notice["delta"]});}
+                for view in array(&notice["inputs"]).into_iter().filter(|v|v["requestId"]==id){
+                    for message in array(&notice["messages"]).into_iter().filter(|m|m["turnId"]==view["turnId"]){stored.authorize_watch(&owner,&id,generation).await?;yield json!({"type":"message","input":view,"message":message});}
+                    stored.authorize_watch(&owner,&id,generation).await?;
+                    let mut event=json!({"type":if interactive{"snapshot"}else{"progress"},"input":view});
+                    if interactive{event["partial"]=if notice["partial"]["turnId"]==view["turnId"]{notice["partial"].clone()}else{Value::Null};}
+                    yield event;
+                    if terminal_view(&view){stored.authorize_watch(&owner,&id,generation).await?;yield json!({"type":"result","input":view});return;}
+                }
             }
+            Err(Error::new("slow-observer",503))?;
         }))
     }
 }
@@ -2080,19 +2214,15 @@ impl AgentServer {
     }
 }
 impl Stored {
-    fn captured_input(&self, id: &str) -> Result<(Value, Value, Value)> {
-        let state = self.state.lock().unwrap();
-        let item = state
-            .journal
-            .records
-            .get(&format!("input:{id}"))
-            .cloned()
-            .ok_or_else(|| Error::new("input-not-found", 404))?;
-        Ok((
-            item.clone(),
-            project_input(&state, &item),
-            state.partial.clone(),
-        ))
+    async fn authorize_watch(&self, owner: &Value, id: &str, generation: u64) -> Result<()> {
+        if self.state.lock().unwrap().observer_generation != generation {
+            return Err(Error::new("session-closed", 503));
+        }
+        self.require(owner, "read", self.input(id).as_ref()).await?;
+        if self.state.lock().unwrap().observer_generation != generation {
+            return Err(Error::new("session-closed", 503));
+        }
+        Ok(())
     }
     fn input_view(&self, input: &Value) -> Value {
         project_input(&self.state.lock().unwrap(), input)
@@ -2107,19 +2237,31 @@ fn inputs_from(records: &Records) -> Vec<Value> {
     items.sort_by_key(|i| n(&i["acceptedSeq"]));
     items
 }
+fn terminal_view(view: &Value) -> bool {
+    ["completed", "failed", "cancelled", "discarded"].contains(&s(&view["status"]))
+}
 fn project_input(state: &Runtime, input: &Value) -> Value {
     let init = &state.journal.records["init"];
     let workflow = state
         .journal
         .records
         .get(&format!("workflow:{}", s(&input["submissionId"])));
-    let status = input["terminal"]["status"].as_str().unwrap_or(
-        if !input["stop"].is_null() || state.ready {
+    let request = state
+        .journal
+        .records
+        .get(&format!("request:g:{}", s(&input["submissionId"])));
+    let working = workflow.is_some() || request.is_some() || input["delivery"] == "included";
+    let status = input["terminal"]["status"]
+        .as_str()
+        .unwrap_or(if !input["stop"].is_null() {
+            "working"
+        } else if !state.ready {
+            "blocked"
+        } else if working {
             "working"
         } else {
-            "blocked"
-        },
-    );
+            "accepted"
+        });
     let phase = if !input["terminal"].is_null() {
         status
     } else if !input["stop"].is_null() {
@@ -2128,10 +2270,21 @@ fn project_input(state: &Runtime, input: &Value) -> Value {
         &state.blocked
     } else if input["delivery"] == "queued" {
         "queued"
+    } else if input["delivery"] == "included" {
+        "conversation"
     } else if workflow.is_some() {
         "workflow"
-    } else {
+    } else if request.is_some_and(|r| !r["result"].is_null()) {
+        "validating"
+    } else if request.is_some_and(|r| {
+        state
+            .journal
+            .records
+            .contains_key(&format!("attempt:{}:1", s(&r["requestRef"])))
+    }) {
         "generating"
+    } else {
+        "accepted"
     };
     let mut view = json!({"sessionId":init["sessionId"],"requestId":input["requestId"],"commitSeq":state.journal.seq,"contentVersion":init["config"]["version"],"status":status,"cancelRequested":input["stop"]["status"]=="cancelled","progress":{"phase":phase}});
     if let Some(w) = workflow {
@@ -2174,7 +2327,11 @@ struct Invocation {
 }
 impl WorkflowContext {
     fn check(&self) -> Result<()> {
-        if !self.invocation.lock().unwrap().open
+        let usable = {
+            let invocation = self.invocation.lock().unwrap();
+            invocation.open && !invocation.changed
+        };
+        if !usable
             || !self.stored.live(self.epoch, &self.request_id)
             || n(&self.stored.records()[&self.key]["revision"]) != self.revision
         {
@@ -2194,14 +2351,15 @@ impl WorkflowContext {
         self.check()
     }
     fn settled(&self) -> bool {
-        let workflow = self.stored.records()[&self.key].clone();
+        self.settled_in(&self.stored.records())
+    }
+    fn settled_in(&self, records: &Records) -> bool {
+        let workflow = records[&self.key].clone();
         let active = &workflow["active"];
         if active.is_null() {
             return true;
         }
-        let record = self
-            .stored
-            .records()
+        let record = records
             .get(s(&active["ref"]))
             .cloned()
             .unwrap_or(Value::Null);
@@ -2344,13 +2502,27 @@ impl WorkflowContext {
         let mut next = workflow.clone();
         next["active"] = json!({"kind":kind,"key":prefix,"ref":ref_key});
         changes.push((self.key.clone(), next));
-        stored.active_commit(self.epoch, &self.request_id, changes)?;
+        stored.checked_commit(self.epoch, &self.request_id, changes, |records| {
+            if n(&records[&self.key]["revision"]) != self.revision
+                || !records[&self.key]["candidate"].is_null()
+            {
+                return Err(Error::new("stale-invocation", 503));
+            }
+            if !records[&self.key]["active"].is_null()
+                || records.contains_key(&ref_key)
+                || records.contains_key(&other)
+            {
+                return Err(err("workflow-active-call"));
+            }
+            Ok(())
+        })?;
         self.invocation.lock().unwrap().requested = true;
         Ok(json!({"status":"working","ref":ref_key}))
     }
     pub async fn save(&self, checkpoint: Value) -> Result<()> {
         self.authorized().await?;
-        if self.invocation.lock().unwrap().changed || !self.settled() {
+        let changed = self.invocation.lock().unwrap().changed;
+        if changed || !self.settled() {
             return Err(err("workflow-unsettled"));
         }
         let config = self.stored.config();
@@ -2361,29 +2533,52 @@ impl WorkflowContext {
         let progress = server.0.channels[s(&self.stored.init().unwrap()["channel"])]
             .handler
             .progress(checkpoint.clone())?;
-        self.stored.active_commit(
+        self.stored.checked_commit(
             self.epoch,
             &self.request_id,
             vec![(
                 self.key.clone(),
                 json!({"checkpoint":checkpoint,"progress":progress,"revision":self.revision+1}),
             )],
+            |records| {
+                if n(&records[&self.key]["revision"]) != self.revision
+                    || !records[&self.key]["candidate"].is_null()
+                {
+                    return Err(Error::new("stale-invocation", 503));
+                }
+                if !self.settled_in(records) {
+                    return Err(err("workflow-unsettled"));
+                }
+                Ok(())
+            },
         )?;
         self.invocation.lock().unwrap().changed = true;
         Ok(())
     }
     pub async fn finish(&self, candidate: &str) -> Result<()> {
         self.authorized().await?;
-        if self.invocation.lock().unwrap().changed || !self.settled() {
+        let changed = self.invocation.lock().unwrap().changed;
+        if changed || !self.settled() {
             return Err(err("workflow-unsettled"));
         }
         let mut workflow = self.stored.records()[&self.key].clone();
         remove(&mut workflow, "active");
         workflow["candidate"] = json!(candidate);
-        self.stored.active_commit(
+        self.stored.checked_commit(
             self.epoch,
             &self.request_id,
             vec![(self.key.clone(), workflow)],
+            |records| {
+                if n(&records[&self.key]["revision"]) != self.revision
+                    || !records[&self.key]["candidate"].is_null()
+                {
+                    return Err(Error::new("stale-invocation", 503));
+                }
+                if !self.settled_in(records) {
+                    return Err(err("workflow-unsettled"));
+                }
+                Ok(())
+            },
         )?;
         self.invocation.lock().unwrap().changed = true;
         Ok(())
@@ -2887,6 +3082,12 @@ impl Stored {
                 }
                 continue;
             }
+            if request["purpose"] == "summary"
+                && ((previous["outcome"] == "error" && previous["retryable"] != true)
+                    || attempts.len() >= 2)
+            {
+                return Err(err("context-budget"));
+            }
             if previous["outcome"] == "error" && previous["retryable"] != true {
                 return Err(err(s(&previous["code"])));
             }
@@ -2976,12 +3177,16 @@ impl Stored {
                                 return Err(Error::model("output-too-large", false));
                             }
                             state.partial = json!({"turnId":self.input_without_lock(&state,id)?["turnId"],"requestRef":request["requestRef"],"attempt":number,"messageId":request["messageId"],"text":text});
+                            let input_view =
+                                project_input(&state, self.input_without_lock(&state, id)?);
                             let mut delta = state.partial.clone();
                             delta["text"] = event["text"].clone();
                             sequence += 1;
                             delta["sequence"] = json!(sequence);
                             drop(state);
-                            let _ = self.notices.send(json!({"type":"delta","delta":delta}));
+                            let _ = self
+                                .notices
+                                .send(json!({"type":"delta","delta":delta,"input":input_view}));
                         }
                         continue;
                     }
@@ -3387,4 +3592,21 @@ impl Stored {
         )?;
         Ok(())
     }
+}
+
+fn inclusion_changes(records: &Records, item: &Value) -> Result<Changes> {
+    let mut c = records["conversation:main"].clone();
+    let turn = uid();
+    let mut item = item.clone();
+    item["turnId"] = json!(turn);
+    item["delivery"] = json!("included");
+    c["ownerSubmissionId"] = item["submissionId"].clone();
+    c["material"] = item["content"].clone();
+    c["turn"] = json!({"id":turn,"requestId":item["requestId"],"deadlineAt":item["deadlineAt"],"modelCalls":0,"toolCalls":0});
+    let mut changes = vec![(format!("input:{}", s(&item["requestId"])), item.clone())];
+    changes.extend(conversation_changes(
+        &c,
+        vec![json!({"role":"user","content":item["content"]})],
+    )?);
+    Ok(changes)
 }

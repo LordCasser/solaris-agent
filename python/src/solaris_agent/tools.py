@@ -19,12 +19,17 @@ class Tool:
 
 
 def define_tool(*, name, description, parameters, execute, parse_arguments=lambda x: x,
-                replay="never", sources=(), max_model_output_bytes=None, parallel=False) -> Tool:
+                replay="never", sources=(), max_model_output_bytes=None, parallel=False,
+                to_model=None) -> Tool:
     identifier(name)
     if name == "read_artifact":
         raise ServiceError("reserved-tool-name")
     if parallel or replay not in ("safe", "never") or parameters.get("type") != "object":
         raise ServiceError("invalid-tool")
+    if not isinstance(description, str) or not callable(parse_arguments) or not callable(execute) or (to_model is not None and not callable(to_model)):
+        raise ServiceError("invalid-tool")
+    if not isinstance(sources, (list, tuple)) or any(not isinstance(source, str) or not source for source in sources) or len(set(sources)) != len(sources):
+        raise ServiceError("invalid-tool-sources")
     schema = clone(parameters)
     validator_type = Draft7Validator if schema.get("$schema") == "http://json-schema.org/draft-07/schema#" else Draft202012Validator
     validator_type.check_schema(schema)
@@ -43,7 +48,7 @@ def define_tool(*, name, description, parameters, execute, parse_arguments=lambd
     if max_model_output_bytes is not None:
         positive(max_model_output_bytes)
         spec["maxModelOutputBytes"] = max_model_output_bytes
-    return Tool(spec, parse, execute)
+    return Tool(spec, parse, execute, to_model)
 
 
 def bounded_text(text, limit, reference=None):
