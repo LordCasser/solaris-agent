@@ -49,3 +49,17 @@ D-J01 只处理 Rust Journal 的候选/校验成本，共同语义见根 [change
 `internal_tests/journal_candidates.rs` 对每个合法/损坏批次分别提交到 optimized Journal 和独立 full Journal，比较结果/Error、records、seq；每批从各自持久文件重新 open(full)，不复用热候选索引。旧 Arc 快照保留原值。覆盖冻结 payload/result、非法 message 位置别名、旧摘要输入/turn 别名、compaction 源、current/branch/node/safe-point/history-base、坏中间批次和实际优化路径的阻塞所有权/丢回执/close。
 
 原 storage、journal 与 integration 测试继续验证半行、read-only writer、失败不发布、rewind 竞争、旧授权/停止/恢复和工具配对；它们与新的冷 oracle 一起作为等价性证据。没有进行真实 provider 联调或断电实验。最终命令与数量见 [development](development.md)。
+
+## D-J02：重复旧 node 保留原资源与路径
+
+对 [Python D-J02](../../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 的独立核对复现了 Rust 的同范围缺陷。Rust 没有 head 到整份 Records 的版本表，冻结 payload 显式固定 history id/count、compaction 与 notes；但 `Indexes::insert` 会对重复旧 node 重建 path/resources。内部批次改动 evidence 已保存、outcome 未终结的 call.prepared，再同值写回旧 node，full/hot 和各自文件 cold 均接受，旧 head 资源参数却从 original 变成 changed，原 Arc 快照仍为 original。`Stored::access` 会以这组资源的 prepared 作为具体工具的当前授权参数。
+
+修复见 [Rust D-J02](../openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md)：已提交 node 直接复用其 path/resources，主记录照原流程更新，相同 JSON 允许，不同 JSON 仍由原 validator 拒绝。prepare、publish、cold 都通过同一 `Records::insert`，不增加校验开关、平行版本表或 call 一般不可变规则。后继节点从原资源 root 继承。公开 runtime 当前只创建新 node，保存 evidence 后也不改写 prepared；内部 Journal 是复现入口。
+
+新增两个实际 Journal 回归：`repeated_node_keeps_original_resource_arguments` 覆盖 call/node 双向顺序、非法旧 node 拒绝、后继 root 与独立 cold 的原授权参数；`repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind` 覆盖同值 node/compaction、新摘要与 conversation、非法 message/summary/node、旧 payload/快照/安全点、rewind 的 history-base、新后缀与冷重放。read-only writer 的真实 append 失败回归增加候选 call、同值旧 node 和新后继，证明原资源/记录/序号不发布。既有 partial append、owned guard、关闭和公开 timeline 竞争继续通过。
+
+## 独立债务 D-J03：已采用 compaction 可重绑定合法摘要
+
+临时内部 probe 使用 `Pair` 的 full/hot Journal：第一批保存 S1/S2 两个合法 summary、指向 S1 的 span 和引用 span 的冻结 request；第二批只把 span.summary 改为 S2，不写 node。full/hot/两份独立 cold 都接受，旧 request 的当前和冷 payload 变为 S2，旧 Arc 快照仍为 S1。该 probe 实际运行后移除，不将确认既有缺陷的断言当成通过的产品回归。精简复现与未完成任务见 [freeze-adopted-compaction-records](../openspec/changes/freeze-adopted-compaction-records/design.md)。
+
+`Stored::compact` 首次采用会补写 replacement，恢复沿原 span 复用，当前未发现公开 runtime 更换已采用 span.summary；缺口在内部持久接纳规则。它不依赖重复 node，D-J02 不修也不宣称全部冻结违规消失；待 D-J03 独立设计不可变边界和验收。

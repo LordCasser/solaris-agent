@@ -36,6 +36,6 @@
 
 共同 HTTP 13、workflow 15、timeline 4、Journal 6 组通过。三语言同轮对照后，TypeScript 最后修复校验计划生命周期，再独立复跑全部四个共同脚本；其余两语言和脚本未改变。Journal 验证损坏中间行不能被尾部恢复掩盖、冻结 payload、伪造安全点类型、错误 rewind 来源、缺失原文及半行恢复。没有新增真实 provider/IAM/业务 MCP 或主机断电验收。
 
-对抗审查修复 Python 缺失键/turn 引用与 falsey terminal 发布异常，TypeScript 分组墓碑、反向失效边积累及旧 head 保留校验计划。旧完整 validator、独立物化/文件 oracle、原有授权/停止/取消与工具配对仍保留；完整 cold 成本和 Rust 主表首写 O(N) 明确记录。Python 既有同值旧 node 重绑定问题另立 [D-J02](../../../../python/openspec/changes/preserve-frozen-node-versions/proposal.md)，仅登记未实施。
+对抗审查修复 Python 缺失键/turn 引用与 falsey terminal 发布异常，TypeScript 分组墓碑、反向失效边积累及旧 head 保留校验计划。旧完整 validator、独立物化/文件 oracle、原有授权/停止/取消与工具配对仍保留；完整 cold 成本和 Rust 主表首写 O(N) 明确记录。Python 既有同值旧 node 重绑定问题另立 [D-J02](../../../../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md)，仅登记未实施。
 
 四个最终分发包的 81 个运行时/构建文件与最终源码逐字节一致。整体、三语言包及七项 schema 保持 0.1.0；未发布。验证后 cargo clean 释放本项目 4.7 GiB，保留锁文件、分发包与全局缓存。

@@ -398,3 +398,8 @@ interactive/workflow 提供 `safePoints({branchId?,limit?,cursor?})` 和 `rewind
 D-J01 的实际改动、反向约束边界与计数/独立墙钟命令见 [Journal 验证记录](journal-candidate-validation.md)。热候选、timeline 索引和 validation plan 共享现有 RecordTree；cold 仍逐行完整校验。原生回归 **249/249**、类型检查、真实 tarball 源码外消费者 **1/1** 与 native change/current spec strict 通过。新增逐批合法/损坏差分、旧快照、校验失败与完整行丢回执、派生分组移出/移回，原 Promise/授权/取消/迟到回调与半行恢复测试继续通过。共同 runners 由 npm build 产生，根验收和归档由父任务统一记录。
 
 64 轮/321 批/386 记录 fixture：旧 attempt 更新 3 个 unit、16 次读取、3 项分类记录、0 正文，正常 result/terminal 更新只检查实际反向闭包；完整 validator 单次仍展开约 2.86 万条记录。具体墙钟和分配不能由这些计数替代，详见专页。没有新的 provider/MCP/IAM 或断电联调结论。
+
+
+## 2026-10-27 D-J02 head 出生版本核对
+
+新增 [frozen-head.test.ts](../test/frozen-head.test.ts) 使用真实 Journal、压缩日志及确定性 UUID 碰撞，核对旧 head 重用在热/冷路径均拒绝，旧快照/请求、失败候选、新 head 后续提交与 rewind 保持一致。相关测试 **53/53**、完整 `npm test` **251/251**、`npm run check` 通过，运行时和 0.1.0 包版本未变。本轮不重新执行未变包的消费者测试，也不宣称已解决所有冻结引用债务；节点身份的具体证据和范围见 [timeline 说明](timeline-branches.md)。

@@ -361,8 +361,12 @@ mod tests {
                     json!({"role":"assistant","content":"original"}),
                 ),
                 (
+                    "call:one".into(),
+                    json!({"prepared":{"query":"original"},"evidence":{"data":"saved"}}),
+                ),
+                (
                     "timeline-node:root".into(),
-                    json!({"head":"root","parent":null,"commitSeq":1}),
+                    json!({"head":"root","parent":null,"commitSeq":1,"authRefs":["call:one"]}),
                 ),
             ])
             .unwrap();
@@ -374,6 +378,14 @@ mod tests {
         let error = journal
             .commit(vec![
                 ("state".into(), json!({"status":"completed"})),
+                (
+                    "call:one".into(),
+                    json!({"prepared":{"query":"unpublished"},"evidence":{"data":"saved"}}),
+                ),
+                (
+                    "timeline-node:root".into(),
+                    before["timeline-node:root"].clone(),
+                ),
                 (
                     "message:branch:1".into(),
                     json!({"role":"assistant","content":"unpublished"}),
@@ -393,6 +405,16 @@ mod tests {
         assert_eq!(journal.records["state"]["status"], "working");
         assert_eq!(
             journal
+                .records
+                .resources("root")
+                .unwrap()
+                .range(0, 1, false)[0]
+                .1
+                .value["prepared"]["query"],
+            "original"
+        );
+        assert_eq!(
+            journal
                 .commit(vec![("later".into(), json!(true))])
                 .unwrap_err()
                 .code,
@@ -403,6 +425,16 @@ mod tests {
         let reopened = Journal::open(&path).unwrap();
         assert_eq!(reopened.seq, 1);
         assert_eq!(reopened.records["state"]["status"], "working");
+        assert_eq!(
+            reopened
+                .records
+                .resources("root")
+                .unwrap()
+                .range(0, 1, false)[0]
+                .1
+                .value["prepared"]["query"],
+            "original"
+        );
         assert!(!reopened.records.contains_key("later"));
         std::fs::remove_file(path).unwrap();
     }

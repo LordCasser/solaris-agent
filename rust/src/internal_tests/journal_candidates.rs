@@ -386,6 +386,243 @@ fn optimized_timeline_writes_check_old_safe_point_originals_and_current_branch()
     );
 }
 #[test]
+fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
+    let mut pair = Pair::new();
+    let mut base = vec![
+        (
+            "init".into(),
+            json!({"owner":{"id":"owner","namespace":"test","scope":"test"},"sessionId":"b098f3e9-09a4-4345-a655-114f6ad06b54","kind":"interactive"}),
+        ),
+        (
+            "message:h:0".into(),
+            json!({"role":"assistant","content":"one"}),
+        ),
+        (
+            "message:h:1".into(),
+            json!({"role":"assistant","content":"two"}),
+        ),
+        (
+            "message:h:2".into(),
+            json!({"role":"assistant","content":"three"}),
+        ),
+        (
+            "conversation:main".into(),
+            json!({"id":"h","key":"main","messageCount":3,"compaction":"old"}),
+        ),
+        (
+            "request:summary-old".into(),
+            json!({"payload":{"history":{"id":"h","count":2}},"result":{"text":"old summary"}}),
+        ),
+        (
+            "compaction:old".into(),
+            json!({"historyId":"h","from":0,"to":2,"summary":"summary-old","replacement":"request:frozen"}),
+        ),
+        (
+            "request:frozen".into(),
+            json!({"payload":{"history":{"id":"h","count":3,"compaction":"old","notes":[{"before":3,"content":"old note"}]}}}),
+        ),
+    ];
+    add_timeline(&Records::new(), &mut base, 1).unwrap();
+    pair.apply(base, true);
+    let before = pair.optimized.records.clone();
+    let branch = before["timeline-current"].clone();
+    let node_key = format!("timeline-node:{}", s(&branch["head"]));
+    let old_node = before[&node_key].clone();
+    let point_key = format!("safe-point:{}", s(&old_node["pointId"]));
+    let payload = before["request:frozen"]["payload"].clone();
+    let frozen = history::read_payload(&before, &payload).unwrap();
+    pair.apply(vec![(node_key.clone(), old_node.clone())], true);
+    pair.apply(vec![
+        (node_key.clone(), old_node.clone()),
+        ("compaction:old".into(), before["compaction:old"].clone()),
+        ("request:summary-new".into(), json!({"payload":{"history":{"id":"h","count":3}},"result":{"text":"new summary"}})),
+        ("compaction:new".into(), json!({"historyId":"h","from":0,"to":3,"summary":"summary-new","replacement":"request:new"})),
+        ("request:new".into(), json!({"payload":{"history":{"id":"h","count":3,"compaction":"new"}}})),
+        ("conversation:main".into(), json!({"id":"h","key":"main","messageCount":3,"compaction":"new"})),
+    ], true);
+    pair.apply(
+        vec![
+            (
+                node_key.clone(),
+                set(
+                    &old_node,
+                    "conversation",
+                    json!({"id":"h","messageCount":2}),
+                ),
+            ),
+            ("state".into(), json!({"status":"must not publish"})),
+        ],
+        false,
+    );
+    pair.apply(
+        vec![
+            (node_key.clone(), old_node.clone()),
+            (
+                "request:summary-old".into(),
+                set(
+                    &before["request:summary-old"],
+                    "result",
+                    json!({"text":"rewritten"}),
+                ),
+            ),
+        ],
+        false,
+    );
+    pair.apply(
+        vec![
+            (node_key.clone(), old_node.clone()),
+            (
+                "compaction:old".into(),
+                set(&before["compaction:old"], "summary", json!("missing")),
+            ),
+        ],
+        false,
+    );
+    pair.apply(
+        vec![
+            (node_key.clone(), old_node.clone()),
+            (
+                "message:h:0".into(),
+                json!({"role":"assistant","content":"rewritten"}),
+            ),
+        ],
+        false,
+    );
+
+    // Use the same facts as Session::rewind, then append only on its new history.
+    let mut archived_branch =
+        before[&format!("timeline-branch:{}", s(&branch["branchId"]))].clone();
+    archived_branch["frozen"] = json!(true);
+    let new_branch = json!({"branchId":"fork","head":branch["head"]});
+    let seq = pair.optimized.seq + 1;
+    pair.apply(vec![
+        ("history-base:fork-history".into(), json!({"source":"h","count":3,"pointId":old_node["pointId"]})),
+        (format!("timeline-branch:{}", s(&branch["branchId"])), archived_branch),
+        ("timeline-branch:fork".into(), json!({"branchId":"fork","head":branch["head"],"createdSeq":seq,"frozen":false,"seed":old_node["pointId"]})),
+        ("timeline-current".into(), new_branch.clone()),
+        ("rewind:fork".into(), json!({"parameters":{"operationId":"fork","pointId":old_node["pointId"],"expectedHead":branch},"receipt":{"operationId":"fork","pointId":old_node["pointId"],"from":branch,"branch":new_branch,"commitSeq":seq}})),
+        ("conversation:main".into(), json!({"id":"fork-history","key":"main","messageCount":3,"compaction":"old"})),
+    ], true);
+    let mut suffix = vec![
+        (
+            "message:fork-history:3".into(),
+            json!({"role":"assistant","content":"fork suffix"}),
+        ),
+        (
+            "conversation:main".into(),
+            json!({"id":"fork-history","key":"main","messageCount":4,"compaction":"old"}),
+        ),
+    ];
+    add_timeline(&pair.optimized.records, &mut suffix, pair.optimized.seq + 1).unwrap();
+    pair.apply(suffix, true);
+    let fork_head = pair.optimized.records["timeline-current"].clone();
+    pair.apply(vec![(node_key.clone(), old_node.clone())], true);
+    for records in [&before, &pair.optimized.records, &pair.full.records] {
+        assert_eq!(history::read_payload(records, &payload).unwrap(), frozen);
+        assert_eq!(records[&node_key], old_node);
+        assert_eq!(records[&point_key], before[&point_key]);
+        assert_eq!(records.path(s(&branch["head"])).unwrap().len(), 1);
+    }
+    for path in &pair.paths {
+        let cold = Journal::open_validated(path, validate_records).unwrap();
+        assert_eq!(
+            history::read_payload(&cold.records, &payload).unwrap(),
+            frozen
+        );
+        assert_eq!(cold.records["timeline-current"], fork_head);
+        assert_eq!(cold.records.path(s(&branch["head"])).unwrap().len(), 1);
+        assert_eq!(cold.records.path(s(&fork_head["head"])).unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn repeated_node_keeps_original_resource_arguments() {
+    let mut pair = Pair::new();
+    let mut base = vec![
+        (
+            "init".into(),
+            json!({"owner":{"id":"owner","namespace":"test","scope":"test"},"sessionId":"b098f3e9-09a4-4345-a655-114f6ad06b54","kind":"interactive"}),
+        ),
+        (
+            "conversation:main".into(),
+            json!({"id":"h","key":"main","messageCount":1}),
+        ),
+        (
+            "message:h:0".into(),
+            json!({"role":"assistant","content":"start"}),
+        ),
+        (
+            "call:one".into(),
+            json!({"name":"lookup","prepared":{"query":"original"},"evidence":{"data":"saved"}}),
+        ),
+    ];
+    add_timeline(&Records::new(), &mut base, 1).unwrap();
+    pair.apply(base, true);
+    let before = pair.optimized.records.clone();
+    let head = s(&before["timeline-current"]["head"]);
+    let key = format!("timeline-node:{head}");
+    let mut changed_call = before["call:one"].clone();
+    changed_call["prepared"]["query"] = json!("changed");
+    pair.apply(
+        vec![
+            ("call:one".into(), changed_call.clone()),
+            (key.clone(), before[&key].clone()),
+        ],
+        true,
+    );
+    changed_call["prepared"]["query"] = json!("reversed");
+    pair.apply(
+        vec![
+            (key.clone(), before[&key].clone()),
+            ("call:one".into(), changed_call.clone()),
+        ],
+        true,
+    );
+    pair.apply(
+        vec![
+            (key.clone(), set(&before[&key], "parent", json!(head))),
+            (
+                "call:one".into(),
+                set(&changed_call, "prepared", json!({"query":"rejected"})),
+            ),
+        ],
+        false,
+    );
+    let mut descendant = vec![("state".into(), json!({"status":"working"}))];
+    add_timeline(
+        &pair.optimized.records,
+        &mut descendant,
+        pair.optimized.seq + 1,
+    )
+    .unwrap();
+    pair.apply(descendant, true);
+    let descendant_head = pair.optimized.records["timeline-current"]["head"].clone();
+    for records in [&before, &pair.optimized.records, &pair.full.records] {
+        assert_eq!(
+            records.resources(head).unwrap().range(0, 1, false)[0]
+                .1
+                .value["prepared"],
+            json!({"query":"original"})
+        );
+    }
+    assert_eq!(
+        pair.optimized.records["call:one"]["prepared"],
+        json!({"query":"reversed"})
+    );
+    for path in &pair.paths {
+        let cold = Journal::open_validated(path, validate_records).unwrap();
+        for selected in [head, s(&descendant_head)] {
+            assert_eq!(
+                cold.records.resources(selected).unwrap().range(0, 1, false)[0]
+                    .1
+                    .value["prepared"],
+                json!({"query":"original"})
+            );
+        }
+    }
+}
+
+#[test]
 fn cold_oracle_rejects_bad_middle_batch_even_after_later_repair() {
     let path = std::env::temp_dir().join(format!("solaris-dj01-middle-{}.jsonl", uid()));
     let mut raw = Journal::open(&path).unwrap();

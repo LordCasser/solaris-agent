@@ -163,3 +163,13 @@ end 当前工具授权的 8 个位置均有覆盖：出生检查，以及其后 
 七项新增测试覆盖独立 optimized/full Journal 逐批合法/损坏对照、各自文件冷重建、旧 Arc 快照、旧压缩请求的 input/turn 来源覆盖、current/branch/safe-point/history-base、坏中间行后伪修复、无关 timeline 索引共享，以及真实 optimized commit 在 owned guard 持有期间丢弃调用 future、完整行丢回执及 close 等待。既有实际半行写入、read-only writer、失败不发布、rewind 迟到提交/资格与授权竞争、冻结请求和工具配对测试同批通过。
 
 只读 TypeScript peer 审查核对 `journal.ts`、`record-tree.ts`、`record-validation.ts`、`session-records.ts`、`history.ts`、`compaction.ts` 的候选发布、依赖失效与完整 oracle；未发现可复现的新增问题。根共同 HTTP/workflow/timeline 结果由根任务记账，本地不重复执行或自行归档。`rust/target` 保留至共同联测完成，随后由根协调清理；保留 Cargo.lock，不动全局缓存。没有真实 provider/IAM/远端 MCP 或断电验收。
+
+## D-J02：旧节点派生身份冻结（2026-10-27）
+
+实现与边界见 [journal-candidate-validation](journal-candidate-validation.md#d-j02重复旧-node-保留原资源与路径) 与 [本地 change](../openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/tasks.md)。`timeline::Indexes::insert` 只为新 node 创建 path/resources；旧 node 保留原资源授权参数和路径。公开 API、HTTP、JSONL、schema、依赖和初始 0.1.0 均不变。
+
+`cargo test --locked` **124 项**通过（37 unit、84 integration、3 compile-fail doctest）；`cargo test --locked --features mcp` **129 项**通过（37 unit、89 integration、3 doctest）。两个新增实际 Journal 测试比较 full/hot、各自独立 cold、旧 payload/Arc 快照、安全点、rewind、新后缀与后继资源；真实 read-only append 故障用例扩展到同值旧 node 和候选 call，原资源不发布。`cargo build --locked --examples`、`cargo fmt --check` 和 Rust diff 检查通过。
+
+`python3 scripts/check-package.py` 从实际 `solaris-agent-0.1.0.crate` 解包，在源码目录之外运行默认 **3 项**、MCP **4 项**公开消费者测试，包含 timeline 分叉、固定旧页、关闭重开和原 ID 幂等。没有正式发布，也没有新增真实 provider/IAM/远端 MCP 或断电验收。根共同复测完成后已统一清理项目 target，释放 4.5 GiB，保留 Cargo.lock、分发包和全局缓存。
+
+D-J02 仅收敛 node 的派生身份，不宣称一般冻结规则全部完备；另发现的已采用 compaction 合法 summary 重绑定已单列 [D-J03](../openspec/changes/freeze-adopted-compaction-records/proposal.md)，本轮只登记，未实施、未归档。

@@ -175,6 +175,8 @@ class Indexes:
                 histories[key[8:]] = History(messages, inputs)
         nodes = [item for item in changes if item["id"].startswith("node:")]
         for item in nodes:
+            if item["id"][5:] in self.versions:
+                raise ServiceError("corrupt-session", 503)
             node = item["value"]
             parent = self.versions.get(node.get("parent"))
             if node.get("parent") and parent is None:

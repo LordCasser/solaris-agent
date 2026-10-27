@@ -31,8 +31,12 @@
 
 当前完整状态的 conversation 存在性读取、受影响 conversation 的工具配对仍可遍历完整消息，新的 request 仍需要验证自身冻结投影，JSON 编码仍取决于写集字节数。cold 保留逐批完整校验，会随历史增长显著变慢；没有 startup snapshot。本轮不声称整次提交 O(W)、消除 GIL CPU 成本、达到某种磁盘吞吐或提供逐提交 fsync/断电保证。具体回归、包消费与联调边界见[验证记录](validation.md)。
 
-## 已知基线问题：同值旧 node 可重新生成冻结版本
+## D-J02：旧 node 重绑问题的独立修复
 
-此问题另按 D-J02 登记，本次不修。`timeline.Indexes.prepare()` 对写集中每个 `node:` 都从 parent 和该批变化重新计算 `versions[nodeId]`，即使 node JSON 与原值相同；`publish()` 随后覆盖原版本。`core._validate()` 允许已有 node 的同值写入，而 `history.read_payload()` 在准备校验时只读取已发布的 `indexes.versions`，所以准备与发布后的版本可能不同。
+以下记录的是 D-J01 审查时的基线行为；后续已由 [D-J02](../openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 独立修复。`timeline.Indexes.prepare()` 对写集中每个 `node:` 都从 parent 和该批变化重新计算 `versions[nodeId]`，即使 node JSON 与原值相同；`publish()` 随后覆盖原版本。`core._validate()` 允许已有 node 的同值写入，而 `history.read_payload()` 在准备校验时只读取已发布的 `indexes.versions`，所以准备与发布后的版本可能不同。
 
-精简复现：创建 interactive session 并完成两次 turn；保存摘要、采用 compaction 并创建绑定原 head 的 replacement request，确认原冻结 payload 可读取；再同批写入原值 `node:<该 head>` 和将该 compaction 的 `to` 改为超出消息数量的值（例如 10000）。原 full Journal 与本轮 hot Journal 都接受该批；发布后读取旧 payload 返回 `corrupt-session`，两份独立 cold Journal 同样拒绝。当前公开 runtime 只写新 node，不会生成这种旧 node 写集；此为原基线内部批次/版本索引问题，不由 D-J01 改变公开拒绝规则。失败候选仍没有发布索引，不影响此前 root。尚未证明其他语言存在同一问题，不能按 Python 结构类推。
+精简复现：创建 interactive session 并完成两次 turn；保存摘要、采用 compaction 并创建绑定原 head 的 replacement request，确认原冻结 payload 可读取；再同批写入原值 `node:<该 head>` 和将该 compaction 的 `to` 改为超出消息数量的值（例如 10000）。原 full Journal 与本轮 hot Journal 都接受该批；发布后读取旧 payload 返回 `corrupt-session`，两份独立 cold Journal 同样拒绝。公开 runtime 只写新 UUID node，不会主动生成这种旧 node 写集。D-J02 在 `Indexes.prepare()` 遇到已发布版本 ID 时统一返回 `corrupt-session`，包括同值；full/hot/cold 共用该检查，追加前拒绝整批，文件、seq、records、旧 root 与 payload 不变，不进入追加不明的 faulted 状态。不同值 node 同样拒绝。正常新 node 沿原线程确认发布，部分行/完整行丢回执按原恢复规则处理。
+
+`test_frozen_node_versions.py` 的 23 项回归覆盖同值/不同值、夹带控制与合法/越界摘要来源、完整坏中间行、正常新 head、候选不发布、独立 cold、公开 rewind 及显式 resume。修复前最小 8 项 full/hot 同值重复拒绝测试均红；修复后通过。Rust 同行另确认同值节点可重建授权资源 root，按其原生结构保留出生绑定；TypeScript 的 head 唯一性已有检查，新增独立验证。各语言内部重复编码规则可以不同，共同限制是旧 head 内容不被改写。
+
+此修复不表示所有冻结来源问题已经消失。没有 node 改写的共享 turn alias 问题已独立复现并列为 [D-J04 设计债务](../openspec/changes/freeze-head-local-source-lookups/proposal.md)，尚未实施；Rust 采用摘要记录的可变来源另由其独立债务维护。

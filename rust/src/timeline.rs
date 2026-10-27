@@ -359,6 +359,10 @@ impl Indexes {
                 }
             }
         } else if let Some(id) = key.strip_prefix("timeline-node:") {
+            // A committed head retains its original path and resource references.
+            if records.contains_key(key) {
+                return;
+            }
             let mut resources = value["parent"]
                 .as_str()
                 .and_then(|p| self.resources.get(p))

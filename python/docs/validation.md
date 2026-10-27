@@ -185,3 +185,27 @@ openspec validate --all --strict --no-interactive
 两条包验证均由实际 sdist 构建 wheel，安装源码目录外的全新 venv、清除 PYTHONPATH 后运行公开 consumer；默认导入无 MCP，MCP extra 使用官方类型与受控客户端。日志分别为 `/tmp/solaris-python-dj01-package.log`、`/tmp/solaris-python-dj01-package-mcp.log`，测量原始 JSON 为 `/tmp/solaris-python-dj01-measurements.json`。Python 局部文档不代替父级共同 HTTP/workflow/timeline 验收。当前 conversation 的完整配对与存在读取、冷重建/GIL CPU 和真实存储成本仍有明确限制；本轮无真实 provider、远端 MCP、IAM 或断电验收。
 
 TypeScript owner 完成 Python 只读对抗审查及新增 20 项复核；Python owner 对 Rust `validate_changes`/完整校验、COW 发布、history 投影和故障测试完成只读审查，未发现新增可复现阻断。本轮发现原基线同值旧 node 与 compaction 同批改写可使 full/hot 接受而发布后/cold 拒绝，已在[原生设计末尾](journal-candidate-validation.md)给出函数及精简步骤，另归 D-J02 设计登记；当前公开 runtime 不生成旧 node 写集，本轮不混入修复。D-J01 共同验收与归档仍由父级完成。
+
+## 2026-10-27：D-J02 固定旧 node 的出生版本
+
+[D-J02](../openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 从基线 `a650328` 独立实施。公开 `_Stored._commit()` 总是产生新 UUID head；Python 选择在 `Indexes.prepare()` 统一拒绝已有 node ID，包括相同 JSON，返回 `corrupt-session`/503。检查共用于 full/hot 和每个完整 cold 批次，位于文件追加与索引发布之前。没有改变 SDK/HTTP、JSONL schema、依赖或 `0.1.0` 版本，没有增加开关或状态表。
+
+仓库新 `test_frozen_node_versions.py` 基于真实两轮 interactive、采用摘要及绑定原 head 的 replacement request。修复前运行 `.venv/bin/python -m pytest -q tests/test_frozen_node_versions.py -k existing_head`：**8 failed**，full/hot 对同值旧 node 单独、夹控制记录、夹合法摘要范围和夹越界摘要范围均接受，未按预期拒绝。原基线在确认后可改变旧 payload，甚至使它及 cold 返回损坏。修复后 23 项全部通过：同值/不同值均拒绝；seq/文件/records/root/旧快照/摘要 payload 不变且不 faulted；完整重复 node 中间行不能由完整尾行掩盖；正常新 head 保留原出生版本，部分追加和完整行丢回执均不发布候选，独立 cold 分别恢复旧/新完整 head；显式可写修复后可以继续追加。坏 sibling input 仍阻止新版本发布。公开 close/reopen 后仍 ready=false，rewind 不派发，显式 resume 后只执行新分支输入。
+
+```sh
+cd python
+.venv/bin/python -m pytest -q tests/test_frozen_node_versions.py tests/test_candidate_validation.py tests/test_timeline.py tests/test_async_storage.py
+# 86 passed in 1.39s
+.venv/bin/python -m pytest -q tests
+# 252 passed in 8.36s（原 229 + D-J02 23）
+.venv/bin/python scripts/check-package.py
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl
+.venv/bin/python scripts/check-package.py --mcp
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl (with MCP extra)
+openspec validate --all --strict --no-interactive
+# native-runtime、D-J02 与未实施 D-J04：3 passed
+```
+
+默认和 MCP consumer 均从实际 sdist 构建 wheel、安装源码外的新 venv 并移除 PYTHONPATH，日志 `/tmp/solaris-python-dj02-package.log` 与 `/tmp/solaris-python-dj02-package-mcp.log`。这些是受控公开包消费和本地故障证据，不代表真实 provider、IAM、远端 MCP 或断电保证。TypeScript owner 独立复跑本语言新增 23 项并审查共享准备入口、局部派生及拒绝不污染；Python owner 只读核对 TS 的生产 Journal head 唯一性与实际压缩日志碰撞测试，以及 Rust 保留已有 path/resources 的修复、双写入顺序和 full/hot/cold 资源参数测试，未发现 D-J02 阻断。
+
+审查还复现了不含 node 改写的 Python 全局 turn alias 来源问题：full/hot 接受新 input key 后，旧 payload 与旧 snapshot 抛 `KeyError('input:alias')`，独立 cold 拒绝。该问题仅登记为 [D-J04](../openspec/changes/freeze-head-local-source-lookups/proposal.md) 待处理设计，未修改运行时。Rust 已采用 compaction 来源变化另列 D-J03。D-J02 只关闭旧 node 重绑路径，不宣称全部冻结违规均已消除。跨语言核对及共同检查已由父级汇总，Python/Rust 两个 D-J02 change 已统一归档。

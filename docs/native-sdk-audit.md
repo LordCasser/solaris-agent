@@ -105,4 +105,18 @@
 
 共同 Journal 检查只证明安全点类型/来源伪造被拒绝；完整父子采用约束仍由原生 workflow 安全点测试覆盖。小写集计数、真实文件耗时和 cold 成本分别记录在语言文档；Rust 仍保留主表和相关索引首写 O(N)，三语言 cold 仍逐批完整验证。
 
-另发现 Python 基线已有的同值旧 node 重写问题：full/hot 都接受，但发布会重绑定旧 head 的版本，旧 payload 和 cold 随后失败。公开 runtime 当前不重写旧 node，复现使用内部 Journal 批次。该问题单列 [D-J02：preserve-frozen-node-versions](../python/openspec/changes/preserve-frozen-node-versions/proposal.md)，本轮仅登记，未混入 D-J01 或宣称修复。模型身份与 usage 两个 change 也保持设计状态。
+另发现 Python 基线已有的同值旧 node 重写问题：full/hot 都接受，但发布会重绑定旧 head 的版本，旧 payload 和 cold 随后失败。公开 runtime 当前不重写旧 node，复现使用内部 Journal 批次。该问题单列 [D-J02：preserve-frozen-node-versions](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md)，本轮仅登记，未混入 D-J01 或宣称修复。模型身份与 usage 两个 change 也保持设计状态。
+
+## D-J02：旧节点的冻结身份复核（2026-10-27）
+
+基线为 `a650328`。三位 GPT-6.1 Sol agent 分别修复 Python、核对 TypeScript 和核对 Rust；交叉审查又在 Rust 复现了同值旧节点重采样资源参数。D-J02 的范围是重复写入已提交节点时保持原 head 的冻结身份。Python 和 Rust 各自维护原生 change，共同合同继续使用既有 timeline 约束。
+
+| 实现 | 实际反例与最终机制 | 对抗证据 |
+|---|---|---|
+| Python | full/hot 原先接受旧 node 的同值写入，发布后会重绑其版本。现在在共享准备入口拒绝已提交 node，热提交和逐批冷重放执行同一规则。 | 修前 8 项红测；同值/不同值、夹带控制或摘要事实、旧 payload/root、完整损坏中间行、半行/完整行丢回执、新 head、公开 rewind 与显式恢复 |
+| Rust | 同值旧 node 会按当前调用重新取得资源参数；旧 Arc 快照与当前 head 因而不一致。现在旧 node 保留原路径和资源引用，不同值仍按原规则拒绝。 | 真实 full/hot Journal 双写入顺序、独立 cold、旧资源参数、后代继承、摘要与分叉、坏记录及 append 失败不发布 |
+| TypeScript | head 属于提交身份；已有 head 在派生候选前被拒绝，无需修改运行时。 | 仅注入 UUID 碰撞，生产 Journal 执行四类批次；核对校验/索引未执行、磁盘和旧 payload 不变、新 head 可继续、rewind 与冷重放一致 |
+
+各语言的内部重复写入策略可以不同；共同约束是已提交 head 的内容与来源不随后续事实变化。检查比较实际 payload、资源参数和持久重建结果，没有用相同消息数量替代内容等价。具体命令与计数见[实现矩阵](implementation-matrix.md)。
+
+核对期间还发现两项不依赖旧节点重写的既有问题，按项目原则单独登记：Rust [D-J03：已采用摘要记录的冻结](../rust/openspec/changes/freeze-adopted-compaction-records/proposal.md)和 Python [D-J04：固定 head 的来源查找](../python/openspec/changes/freeze-head-local-source-lookups/proposal.md)。它们在本轮保持设计状态；D-J02 的通过结论仅覆盖节点身份修复及列出的验证边界。

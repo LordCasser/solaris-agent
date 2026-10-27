@@ -54,3 +54,24 @@ JSONL 业务行保存不可推断顺序的 UUID head、parent 和 branchId；控
 `record-tree.ts` 为历史记录版本保存共享 AVL root；现有整 Map 候选与完整不变量校验仍保留。`history.ts` 使用最多 32 条引用的叶块与累计数量节点；History.ref 固定请求源版本，摘要另外固定源 ref、首末原 messageId、previous 和 replacement。停止说明和实际 prepared/evidence 资源采用稀疏索引，不读取已压缩的 assistant/tool 正文来筛选它们。模型请求和摘要 source 均去掉 messageId/turnId/callRefs/position 内部元数据。
 
 SDK 通过对象参数 `submit({requestId,branchId,content})`、`submit({requestId,branchId,continuation:true})`、`abort({branchId,turnId?})`、`safePoints`、`rewind` 和 `messages({branchId?,head?,untilCommit?,cursor?})` 操作。generation/loop 的 rewind capability 为 false；interactive/workflow 为 true。首次正式发布前版本保持 0.1.0，新日志不为旧线性卷提供兼容迁移。
+
+
+## D-J02：head 出生版本独立核对
+
+2026-10-27 对 Python 旧 node 同值重写问题进行 TypeScript 独立审查。本实现的 head 是 JSONL 批次元数据，不是通用记录 Map 中的 `node:` key。`Journal.apply` 在构造记录版本及 history 索引前拒绝已存在的 `row.head`；`commit` 正常创建新 UUID。rewind 通过独立控制批次引用原 `point.records`，不重新采样旧 head 的记录 root。未发现需要修改 TypeScript runtime 的同类重绑定路径。
+
+[frozen-head.test.ts](../test/frozen-head.test.ts) 用生产 Journal 和实际五轮压缩日志分别执行完整/增量校验，仅替换 UUID 来源确定性地制造旧 head 碰撞。原批次同值重放、新 attempt、同值 compaction 携带新 attempt、不同 compaction 携带新 attempt 四类提交全部在 validator/history 派生前返回 `corrupt-session`/503；字节、提交序号、current、旧 root 和冻结 payload 不变，Journal 不进入 faulted。恢复正常 UUID 后同一新 attempt 可成功，rewind 直接复用原 point root，独立冷重建还原相同旧快照及压缩前后的 payload。
+
+另直接追加具有合法 next seq/current parent 的完整重复 head 行，分别测试同值/不同值内容及其后再有完整尾行；冷重放均拒绝中间重复身份。原 request 与 replacement 共享消息 history.ref 时，冻结摘要投影仍不同；所有这些断言同时比较旧快照、旧 payload 和重新打开后的内容。既有 timeline/compaction/recovery 测试继续覆盖半行、完整行丢回执与失败候选不发布。
+
+相关 journal/timeline/compaction/validation 测试 **53/53**，新增两组回归后完整 `npm test` **251/251**、`npm run check` 通过；命令见下。runtime、公开 SDK、HTTP、日志 schema 和 0.1.0 版本均未修改，因此未重复执行未变产物的消费者或真实 provider 联调。此结论限定 head 的出生版本身份，不替代对所有可变摘要/来源引用的冻结证明；跨语言其他独立债务由根任务分别记录，不并入本轮完成声明。
+
+一次完整回归中，既有 `loop HTTP accepts one external input and exposes its single-round result` 在 [loop-http.test.ts](../test/loop-http.test.ts):103 的立即读取断言观察到 `working` 而非 `completed`（250/251）。该文件独立运行 3/3、随后未改代码的完整回归 251/251 通过。未稳定复现，未据此判断环境或运行时根因，未修改等待/重试机制，也不将该时序失败算作 D-J02 修复。
+
+```sh
+cd typescript
+npm run build
+node --test dist/test/{frozen-head,journal,journal-validation,timeline,compaction,compaction-recovery,context-persistence}.test.js
+npm test
+npm run check
+```

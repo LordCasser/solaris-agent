@@ -158,6 +158,26 @@ OpenSpec 归档合并 **2 项新增、1 项修订 requirement**。归档后当�
 
 四个最新分发包的 **81 个**运行时/构建文件与最终源码逐字节一致；整体、三语言包与七项 schema 仍为 **0.1.0**，未向 registry 发布。`cargo clean` 清理本项目 **4.7 GiB**，保留锁文件、分发包及全局缓存。
 
-Python 原有同值旧 node 重绑定冻结版本的问题单列 [D-J02](../python/openspec/changes/preserve-frozen-node-versions/proposal.md)，本轮只登记，未实施。两项 provider/model 与 token/cache change 同样保持设计状态；未扩大真实 provider、业务 MCP、IAM 或主机断电验收范围。
+Python 原有同值旧 node 重绑定冻结版本的问题单列 [D-J02](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md)，本轮只登记，未实施。两项 provider/model 与 token/cache change 同样保持设计状态；未扩大真实 provider、业务 MCP、IAM 或主机断电验收范围。
 
 归档后根与三语言 current specs 及保留的设计 change 共 **14/14** strict 校验通过。Luna 独立核对 **246 篇**文档的 **1096 个**本地文件链接，未发现缺失；四个 D-J01 archive tasks 无未完成项。版本/schema 检查与 `git diff --check` 通过。
+
+## D-J02：旧节点的冻结身份（2026-10-27）
+
+基于 `a650328` 独立处理旧 node 再次写入导致的快照重绑定。[Python](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 与 [Rust](../rust/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 两个原生 change 已在三语言核对、对抗验证通过后归档，各新增一项 native-runtime requirement。共同功能、接口及冻结语义沿用既有 timeline 合同。
+
+| 实现 | 处理方式 | 最终证据 |
+|---|---|---|
+| Python | 在完整校验、写集校验及逐批冷重建共用的准备入口拒绝已提交 node，包括同值；生产改动 2 行。 | 修前 8 项红测，新增 23 项、全量 **252 项**通过；实际 sdist→wheel 默认/MCP 源码外消费通过 |
+| Rust | 已有 node 不重建 path/resources，保留首次授权参数；不同值仍由原校验拒绝。 | 默认 **124**／MCP **129**，examples/fmt；实际 crate 默认 **3**／MCP **4**消费者通过 |
+| TypeScript | 原 head 唯一性规则已在候选派生前拒绝重复身份；只增加验证。 | 热/完整校验及真实冷日志碰撞反例，相关 **53**、全量 **251**、类型检查通过；未重复执行未变运行时产物消费者 |
+
+三位 GPT-6.1 Sol agent 分语言处理，Python、TypeScript 作者分别复核对方及 Rust 修复，父代理检查准备/发布/重放路径。反例比较实际旧 payload、摘要来源、资源参数和 root 身份，覆盖同值/不同值 node、同批新旧事实、失败不发布、半行/完整行丢回执、后继继承、rewind、显式恢复及独立冷重建。共同 HTTP **13**、workflow **15**、timeline **4**、Journal **6** 组三语言一致；详见[审查记录](native-sdk-audit.md#d-j02旧节点的冻结身份复核2026-10-27)。
+
+TypeScript 既有 loop HTTP 测试有一次立即读取到 working 的瞬态失败；独立 **3/3** 和随后未改代码的全量 **251/251** 通过，未修改其等待、未确定根因，也不将其算作本轮修复。复现与日志边界见 [TS 记录](../typescript/docs/timeline-branches.md)。
+
+审查发现的不含旧 node 改写的 Rust [D-J03 摘要记录冻结](../rust/openspec/changes/freeze-adopted-compaction-records/proposal.md)和 Python [D-J04 固定 head 来源定位](../python/openspec/changes/freeze-head-local-source-lookups/proposal.md)仅登记设计，未实施、未归档。D-J02 关闭的是节点重绑定路径，不表示所有冻结约束已无缺口；provider/model 与 token/cache 两个 change 继续只保留设计。
+
+本轮刷新 Python/Rust 分发包，四个 SDK 归档的 **81 个**运行时/构建文件与最终源码逐字节一致；整体、包及七项 schema 保持 **0.1.0**，未发布到 registry。联测结束后 `cargo clean` 清理项目 **4.5 GiB**，保留锁文件、分发包和全局缓存。验证为受控模型、本地故障与进程 SIGKILL，未扩展真实 provider/IAM/远端业务 MCP 或断电验收。
+
+归档后 current specs 及保留设计共 **15/15** strict 通过。Luna 独立核对 **258 篇**文档的 **1142 个**本地文件目标，未发现缺失；两个 D-J02 archive tasks 均完成，D-J03/D-J04 的实现与验收任务继续待办。版本/schema 与差异格式检查通过。
