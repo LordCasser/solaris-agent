@@ -37,6 +37,8 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 
 ## 历史基线
 
+新增设计：[use-provider-model-identity](changes/use-provider-model-identity/proposal.md) 与 [add-token-cache-statistics](changes/add-token-cache-statistics/proposal.md)。后者依赖前者；本轮仅设计/spec，三语言实现及验收待完成，未加入已支持 schema 表，也未归档。
+
 | 顺序 | Change | 状态 |
 |---|---|---|
 | P0 / MVP-0 | [build-durable-generation](changes/archive/2026-10-23-build-durable-generation/proposal.md) | 已验收并归档，规格已合并 |

@@ -39,6 +39,8 @@ core 负责稳定上下文、估算完整输入和决定是否压缩；endpoint 
 
 ## 8.3 Usage 口径
 
+本节计数含义继续保留；逐字段最终确认与对外统计以 2026-10-27 [设计草案第 17 章](17-model-identity-and-usage.md)及 [add-token-cache-statistics](../../../openspec/changes/add-token-cache-statistics/proposal.md) 为准。当前运行时仍使用单一 usageFinal，新 finalFields 尚未实现。
+
 | 用量项 | 口径 |
 |---|---|
 | input | 完整输入，包括缓存命中与写入部分 |
@@ -50,13 +52,13 @@ core 负责稳定上下文、估算完整输入和决定是否压缩；endpoint 
 
 字段必须是非负整数；未知就缺省，零只表示服务明确报告为零。不保存重复的 total；只有 input/output 都已知时才能计算总量。协议实现负责判断原始 input 是否已经包含缓存：若原始值仅为未缓存输入，则加上协议定义的缓存读写分项；若已经是完整输入则保持原值。reasoning 同理。不能把一个协议的字段相加方式套到另一个协议。
 
-流式 usage 作为本次 attempt 的累计快照处理：更新已报告字段，不逐事件相加；终态消息中的 usage 覆盖同名值。每个 attempt 在原模型请求记录中保存最终已知 usage 及协议确认的 usageFinal，按 `(requestRef, attempt)` 计一次，不另外建设账本。模型错误、截断或业务校验失败也保存已取得的 usage；缺少终态的快照不作为完整上下文校正依据。
+流式 usage 作为本次 attempt 的累计快照处理：更新已报告字段，不逐事件相加；后续值可修正尚未最终确认的字段，已最终确认值仅接受相同重报。每个 attempt 在原记录中保存已知 usage 及协议确认的 finalFields，按 `(requestRef, attempt)` 计一次，不另外建设账本。模型错误、截断或业务校验失败也保存已取得的 usage；临时 input 不作为完整上下文校正依据。
 
 每次请求记录用途（answer/summary/ask/permission），不能合并为同一 attempt；摘要、ask 与 permission usage 不更新主对话估算校正。压缩或 ask 请求的统计可按来源展示，但 session 汇总仍只按 (requestRef, attempt) 计一次。
 
 进程在收到 usage 后、提交前中断，可能丢失这次计量；重发也可能再次收费。因此本地汇总是已观测用量，不是精确账单或费用硬限额。展示汇总时同时标明有多少 attempt 用量不完整，不能用缺省字段填零。
 
-usageFinal 表示 input/output 均为协议确认的最终用量，不要求可选缓存/reasoning 分项齐全。对外字段及汇总口径统一见[第 13 章](../service/13-reports.md)，不由前端累加 SSE。
+新的 finalFields 分别记录五个字段的最终确认，不能由 input/output 齐全就推断缓存分项完成。协议已经确认的字段不因业务失败抹掉，未再次报告的临时字段也不自动升级。对外统计统一见[第 13 章](../service/13-reports.md)和第 17 章，不由前端累加 SSE。
 
 缓存命中的输入仍占上下文。窗口判断不扣 cacheRead，费用展示和上下文压力不使用同一个 total 解释。不得把多个 attempt 的累计用量用于判断下一次请求长度。
 

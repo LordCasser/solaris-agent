@@ -1,5 +1,7 @@
 # 7. 模型接入
 
+本章为共同目标设计。2026-10-27 新增的 [provider/model 身份](../../../openspec/changes/use-provider-model-identity/proposal.md)仍为草案：当前实现仍使用 endpoint/modelId，未来统一为下述 provider/model；不表示运行时已切换。身份与计量决策见[第 17 章](17-model-identity-and-usage.md)。
+
 ## 7.1 接入入口
 
 模型调用来自 generation、workflow 的直接请求、conversation 的 turn，或压缩、ask/权限分类，共用 sampler。channel 为这些调用选择已注册的 endpoint 与模型配置；协议实现只负责一次模型请求，不管理 session 或业务流程。
@@ -12,7 +14,7 @@
 
 以下为 Solaris 内部接口草案；具体事件字段在实现时按文本、推理、工具参数、用量及结束原因定义，不透传供应商原始事件：
 
-模型引用由 endpoint 标识与模型标识组成。协议边界接收已准备请求和取消/期限约束，交付异步事件序列；函数、trait、迭代器及回调的具体形状由语言实现决定。
+模型引用使用唯一完整目录 key `providerId/modelId`；它与实际传输的 wireModelId 分离。协议边界接收已准备请求和取消/期限约束，交付异步事件序列；函数、trait、迭代器及回调的具体形状由语言实现决定。
 
 `ModelRequest` 包含模型配置、消息、工具定义、采样选项和本次解析的认证数据，仅存在于请求内存中。`ModelEvent` 区分进度、完整结果和错误；每次调用必须以一个完整结果或错误结束，异常及无终态的断流都按失败处理。最终结果包含结构化内容、工具调用、用量和结束原因。协议本身不提交业务结果，由原 turn 或单次处理路径校验保存。
 
@@ -29,13 +31,13 @@
 
 `ModelMessage` 保存 role 与有序内容块：文本块含 text；推理块含 text 及可选签名；工具调用块含 callId、name 和已解析 JSON 参数；工具结果块含 callId、内容与 isError。协议额外需要的消息 ID、加密推理内容等保存在该消息的协议专用 metadata 内，只允许实现显式声明的可持久字段，不保存 HTTP 头、密钥、完整 SDK 响应或任意调试对象。内部元数据不直接发给 SSE 客户端。
 
-`ModelRequest` 的持久部分是 endpoint/model 配置标识、消息数组、固定工具定义、输出 token 上限、推理选项及第 8.2 节适用的缓存字段和非敏感派生依据；认证数据在发送前单独合入内存。协议实现保持内容块、历史消息及工具定义的稳定转换，不插入每次变化的上下文前缀。delta 不表示工具参数合法，最终 result 才提供完整消息；终态后的事件按协议错误处理。Usage 口径见[第 8.3 节](08-context-budget.md#83-usage-口径)。无 usage 表示未知，错误和截断也保存已取得用量；usageFinal 缺省 false，只有 input/output 均为协议确认的最终用量时才给 true，不按 result/stop 自动推断。可选缓存/reasoning 字段可以缺失；后续本地或业务校验失败不抹掉已确认的用量，也不把局部快照升级为最终值。
+`ModelRequest` 的持久部分是选中的 provider/model key、原接入配置引用、wire model、消息数组、固定工具定义、输出 token 上限、推理选项及第 8.2 节适用的缓存字段和非敏感派生依据；认证数据在发送前单独合入内存。协议实现保持内容块、历史消息及工具定义的稳定转换，不插入每次变化的上下文前缀。delta 不表示工具参数合法，最终 result 才提供完整消息；终态后的事件按协议错误处理。Usage 口径见[第 8.3 节](08-context-budget.md#83-usage-口径)，逐字段最终确认采用第 17 章 finalFields 草案，不按 result/stop 或字段齐全自动推断。无 usage 表示未知，错误和截断也保存已取得用量；可选缓存/reasoning 字段可以缺失，后续本地或业务校验失败不抹掉已确认值，也不把局部快照升级为最终值。
 
 这种职责划分参考 Pi 的模型调用链；endpoint 的协议与认证分离参考 Grow，来源见附录。
 
-## 7.2 Endpoint、协议和模型
+## 7.2 Provider、协议和模型
 
-Solaris 面向配置使用 endpoint：一个 endpoint 指定服务地址、协议类型、BYOK 凭证引用及模型目录。endpoint ID 由部署自行命名，例如 `primary`、`analysis`，不使用厂商品牌作为内置分类。模型通过 `{ endpoint, modelId }` 引用它，不增加另一套 provider 注册表。
+目标配置使用 provider 承接现有 endpoint 的职责：指定服务地址、协议类型、BYOK 凭证引用及模型目录。provider ID 由部署命名，不使用厂商品牌作为协议分类。模型通过精确 `providerId/modelId` 选择；wireModelId 可单独配置，缺省为目录 modelId。不同时保留 endpoint/provider 两份注册表或选择入口。下文 endpoint 表示实际接入地址及协议边界，不是另一个配置身份。
 
 三种内置类型按 wire 协议区分：
 
