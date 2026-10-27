@@ -32,21 +32,28 @@ export function createHttpServer(core: AgentServer, authenticate: (request: Inco
       if(parts[0]!=='channels'||parts[2]!=='sessions'||parts.length<3||parts.length>7)throw new ServiceError('not-found',404);
       const channel=parts[1],sessionId=parts[3],resource=parts[4],requestId=parts[5],events=parts[6];
       const method=request.method??'GET';
-      const allowed = !sessionId ? ['GET'] : !resource ? ['GET','PUT'] : resource==='inputs' && !requestId ? ['GET','POST'] : resource==='inputs' && requestId && (!events||events==='events') ? ['GET'] : (resource==='messages'||resource==='safe-points'||resource==='usage') && !requestId ? ['GET'] : resource==='rewinds'&&!requestId?['POST'] : resource==='cancellations' && !requestId ? ['POST'] : [];
+      const allowed = !sessionId ? ['GET'] : !resource ? ['GET','PUT'] : resource==='inputs' && !requestId ? ['GET','POST'] : resource==='inputs' && requestId && (!events||events==='events') ? ['GET'] : (resource==='messages'||resource==='safe-points'||resource==='usage') && !requestId ? ['GET'] : resource==='configuration'&&!requestId?['GET','PUT'] : resource==='rewinds'&&!requestId?['POST'] : resource==='cancellations' && !requestId ? ['POST'] : [];
       if(!allowed.length)throw new ServiceError('not-found',404);
       if(!allowed.includes(method)){response.setHeader('Allow',allowed.join(', '));throw new ServiceError('method-not-allowed',405);}
       if(!sessionId) {
         const limit=url.searchParams.has('limit')?Number(url.searchParams.get('limit')):undefined;
         send(response,200,await core.listSessions({channel,principal,...(limit!==undefined?{limit}:{}),...(url.searchParams.has('cursor')?{cursor:url.searchParams.get('cursor')!}:{})}));return;
       }
-      if(method==='PUT') {
+      if(method==='PUT'&&!resource) {
         keys(await body(request),[]);
         const session=await core.createSession({channel,sessionId,principal});
         if(session.created)response.setHeader('Location',url.pathname);
         send(response,session.created?201:200,await session.view());return;
       }
-      const session=await core.openSession({channel,sessionId,principal,...(resource==='cancellations'?{access:'cancel' as const}:{})});
+      const session=await core.openSession({channel,sessionId,principal,...(resource==='cancellations'?{access:'cancel' as const}:resource==='configuration'&&method==='PUT'?{access:'configure' as const}:{})});
       if(!resource){send(response,200,await session.view());return;}
+      if(resource==='configuration') {
+        if(url.searchParams.size)throw new ServiceError('invalid-configuration');
+        if(method==='GET'){send(response,200,await session.configuration());return;}
+        const value=await body(request);
+        if(Object.keys(value).some(key=>!['values','branchId'].includes(key))||!Object.hasOwn(value,'values'))throw new ServiceError('invalid-configuration');
+        send(response,200,await session.configure(value as {values:import('./types.js').ConfigurationValues;branchId?:string}));return;
+      }
       if(resource==='usage') {
         if([...url.searchParams.keys()].some(key=>!['requestId','investigationRef'].includes(key))||['requestId','investigationRef'].some(key=>url.searchParams.getAll(key).length>1))throw new ServiceError('invalid-usage-scope');
         if(!sameIdentity(await identity(request),principal))throw new ServiceError('forbidden',403);

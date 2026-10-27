@@ -25,6 +25,7 @@ mod history;
 mod http;
 #[cfg(feature = "mcp")]
 mod mcp;
+mod session_configuration;
 mod timeline;
 mod usage;
 pub use config::{

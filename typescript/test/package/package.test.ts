@@ -72,6 +72,14 @@ try {
 await assert.rejects(import('solaris-agent/mcp'), error => error.code === 'ERR_MODULE_NOT_FOUND' && error.message.includes('@modelcontextprotocol/client'));
 `);
   await execute(process.execPath, ['core.mjs'], { cwd: consumer });
+  const configurationRunner=(await readFile(join(packageRoot,'dist/test/configuration-contract-runner.js'),'utf8')).replace("'../src/index.js'","'solaris-agent'");
+  await writeFile(join(consumer,'configuration.mjs'),configurationRunner);
+  const configured=JSON.parse((await execute(process.execPath,['configuration.mjs'],{cwd:consumer})).stdout);
+  assert.equal(configured.privateHidden,true);assert.equal(configured.invalidAtomic,true);assert.equal(configured.queuedModelsFrozen,true);assert.equal(configured.coldStable,true);
+  assert.deepEqual(configured.skillIds,['software-engineer/archtecture']);
+  assert.deepEqual(configured.payloads,[{model:'old',output:1000,review:false,skill:false},{model:'old',output:1000,review:false,skill:false},{model:'new',output:2000,review:true,skill:true}]);
+  assert.deepEqual(configured.statuses,['completed','completed','completed']);
+  assert.deepEqual(configured.budgets,{model:{status:'failed',code:'model-call-limit',withinLimit:true,coldStable:true},tool:{status:'failed',code:'tool-call-limit',externalCalls:0,coldStable:true}});
   const delegationRunner=(await readFile(join(packageRoot,'dist/test/delegation-contract-runner.js'),'utf8')).replace("'../src/index.js'","'solaris-agent'");
   await writeFile(join(consumer,'delegation.mjs'),delegationRunner);
   for(const kind of ['workflow','interactive']) {
@@ -88,7 +96,7 @@ await assert.rejects(import('solaris-agent/mcp'), error => error.code === 'ERR_M
   }));
   await writeFile(join(consumer, 'core.ts'), `
 import { createAgentServer, createHttpServer, defineGenerationChannel, chatCompletions } from 'solaris-agent';
-import type { AgentServer, ServerOptions, Session, Submission, ProviderProtocol, Provider, SessionUsage, UsageOptions, UsageField, ToolConfig, Json, ToolFact, ToolFactValue, WorkflowInvestigation, WorkflowRequest, BranchHead, SafePoint, RewindReceipt, DelegationConfig } from 'solaris-agent';
+import type { AgentServer, ServerOptions, Session, Submission, ProviderProtocol, Provider, SessionUsage, UsageOptions, UsageField, ToolConfig, Json, ToolFact, ToolFactValue, WorkflowInvestigation, WorkflowRequest, BranchHead, SafePoint, RewindReceipt, DelegationConfig, ChannelConfiguration, ConfigurationValues, ConfigurationView } from 'solaris-agent';
 // @ts-expect-error AgentRuntime is restricted to source-level white-box tests
 import type { AgentRuntime } from 'solaris-agent';
 export const channel = defineGenerationChannel<string, { text: string }>({ name: 'text', version: '1',
@@ -97,6 +105,8 @@ export const channel = defineGenerationChannel<string, { text: string }>({ name:
 export const protocol: ProviderProtocol = chatCompletions;
 export type ConsumerTypes = { options: ServerOptions; session: Session; receipt: Submission; tool: ToolConfig<Json, Json>; data: Json; fact: ToolFact; candidate: ToolFactValue; investigation: WorkflowInvestigation; request: WorkflowRequest };
 export type ServerContract = AgentServer;
+export const selectable:ChannelConfiguration={conversations:{generate:{instructions:{review:{value:'Review'}},model:['local/test'],maxOutputTokens:{min:1,max:64}}}};
+async function configure(session:Session,values:ConfigurationValues):Promise<ConfigurationView>{return session.configure({values});}
 export const delegation:DelegationConfig={targets:{},maxGeneration:1,maxChildren:4};
 export { createAgentServer, createHttpServer };
 async function readUsage(session:Session,options:UsageOptions):Promise<SessionUsage> {return session.usage(options);}

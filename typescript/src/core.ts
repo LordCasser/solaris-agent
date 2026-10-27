@@ -1,9 +1,10 @@
+import { applyConfiguration, configurationOptions, lockConfiguration, selectedConfiguration } from './configuration.js';
 import { projectUsage, validateUsageOptions } from './usage.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { readdir, mkdir, realpath } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
-import type { Access, Authorize, Channel, Provider, ProviderProtocol, InputResult, InputView, Json, ModelMessage, ModelPayload, ModelRef, ModelResult, Principal, SessionView, WatchEvent, WorkflowCall, WorkflowChannel, WorkflowContext, WorkflowRequest, WorkflowInvestigation, LoopContext, PublicMessage, PartialMessage, MessagePage, ToolFact, ToolFactValue, ToolFactsQuery, ToolFactsPage, ToolFactValueQuery, ToolFactValuePage, BranchHead, SafePointPage, RewindArgs, RewindReceipt, UsageOptions, SessionUsage } from './types.js';
+import type { Access, Authorize, Channel, ConfigurationValues, ConfigurationView, Provider, ProviderProtocol, InputResult, InputView, Json, ModelMessage, ModelPayload, ModelRef, ModelResult, Principal, SessionView, WatchEvent, WorkflowCall, WorkflowChannel, WorkflowContext, WorkflowRequest, WorkflowInvestigation, LoopContext, PublicMessage, PartialMessage, MessagePage, ToolFact, ToolFactValue, ToolFactsQuery, ToolFactsPage, ToolFactValueQuery, ToolFactValuePage, BranchHead, SafePointPage, RewindArgs, RewindReceipt, UsageOptions, SessionUsage } from './types.js';
 import { bounded, digest, freeze, json, ModelError, positive, ServiceError, usage, mergeUsage, validChannel, validRequest, validSession } from './util.js';
 import { defineGenerationChannel, defineWorkflowChannel, defineInteractiveChannel, defineLoopChannel, validateProvider, modelParts, catalogModel, wireModel } from './channel.js';
 import { Journal } from './journal.js';
@@ -14,6 +15,8 @@ import { artifactTool, endTool, conversationTool, SYSTEM_TOOLS, boundedText, too
 import { readArtifact, saveArtifact, type Artifact } from './artifacts.js';
 import { historyChanges, historyRange, historyNotes, historyCalls, historyEvidence, readHistory, readPayload, storePayload, type Compaction, type History, type StoredMessage } from './history.js';
 import { selectRange, summaryPayload, validSummary } from './compaction.js';
+
+const configurationChanged = Symbol('configuration-changed');
 
 export type ServerOptions = {
   dataDir: string;
@@ -35,7 +38,7 @@ export type ServerOptions = {
 };
 export interface AgentServer {
   createSession(args: { channel: string; sessionId: string; principal: Principal }): Promise<Session>;
-  openSession(args: { channel: string; sessionId: string; principal: Principal; access?: 'read' | 'cancel' }): Promise<Session>;
+  openSession(args: { channel: string; sessionId: string; principal: Principal; access?: 'read' | 'cancel' | 'configure' }): Promise<Session>;
   listSessions(args: { channel: string; principal: Principal; limit?: number; cursor?: string }): Promise<{ items: SessionView[]; cursor?: string }>;
   recover(): Promise<void>;
   close(): Promise<void>;
@@ -113,7 +116,7 @@ export class AgentRuntime implements AgentServer {
     for (const channel of options.channels) {
       if (!['generation','workflow','interactive','loop'].includes(channel.kind) || this.channels.has(channel.name)) throw new ServiceError('unsupported-channel');
       const checked = channel.kind==='generation' ? defineGenerationChannel((({kind,...config})=>config)(channel)) : channel.kind==='workflow'?defineWorkflowChannel((({kind,...config})=>config)(channel)):channel.kind==='loop'?defineLoopChannel((({kind,...config})=>config)(channel)):defineInteractiveChannel((({kind,...config})=>config)(channel));
-      this.channels.set(channel.name, checked); this.snapshot(checked);
+      this.channels.set(channel.name, checked); this.snapshot(checked,false);
     }
     const concurrency = options.maxConcurrentRequests ?? 4, waiting = options.maxWaitingRequests ?? 64;
     positive(concurrency); positive(waiting); positive(options.authorizationTimeoutMs ?? 5000);
@@ -128,7 +131,12 @@ export class AgentRuntime implements AgentServer {
     if (volumes.has(path)) throw new ServiceError('volume-already-open', 409);
     const server = new AgentRuntime(Object.freeze({ ...options }), path); volumes.add(path); return server;
   }
-  snapshot(channel: Channel): Snapshot {
+  snapshot(channel: Channel,readSkills=true): Snapshot {
+    const base=this.baseSnapshot(channel);
+    if(channel.configuration===undefined)return base;
+    return freeze({...base,configuration:lockConfiguration(channel.configuration,channel.kind,base,this.providers,readSkills)});
+  }
+  private baseSnapshot(channel: Channel): Snapshot {
     if(channel.kind!=='generation') {
       const roles:Record<string,LockedModel>={};
       const definitions={...(channel.kind!=='interactive'?channel.execute.roles??{}:{main:channel.conversation}),...Object.fromEntries(Object.entries(channel.delegation?.targets??{}).map(([name,role])=>[`delegate:${name}`,role]))};
@@ -194,7 +202,7 @@ export class AgentRuntime implements AgentServer {
       }
       const modelTools=[...(model.modelTools??model.tools??[]).filter(t=>tools.includes(t)),...coordinationTools(init.config,0)];
       tools.push(...coordinationTools(init.config,0));
-      main={id:randomUUID(),key:'main',role:'main',revision:0,material:'',tools,modelTools,messageCount:0} as Conversation;
+      main={id:randomUUID(),key:'main',role:'main',revision:0,material:'',tools,modelTools,...(config.configuration?{birthTools:tools,birthModelTools:modelTools}:{}),messageCount:0} as Conversation;
       initialMessages=contextMessages(init.config,model,modelTools);
       if(init.config.delegation)initialMessages[0].content+=`\nConversation identity: ${main.id}. Generation: 0.`;
     }
@@ -202,7 +210,7 @@ export class AgentRuntime implements AgentServer {
     let created = false;
     await stored.commit(records => {
       if (records.has('init')) return [];
-      created = true; return [{ id: 'init', value: init },...(init.kind==='loop'?[{id:'loop',value:{}}]:[]),...(main?conversationChanges(main,initialMessages):[])];
+      created = true; return [{ id: 'init', value: init },...(config.configuration?[{id:'configuration',value:{}}]:[]),...(init.kind==='loop'?[{id:'loop',value:{}}]:[]),...(main?conversationChanges(main,initialMessages):[])];
     });
     await stored.require(args.principal, 'read');
     if (created) await stored.resume();
@@ -212,11 +220,11 @@ export class AgentRuntime implements AgentServer {
     if (!p || !p.id || !p.namespace || !p.scope) throw new ServiceError('unauthenticated', 401);
     json(p);
   }
-  async openSession(args: { channel: string; sessionId: string; principal: Principal; access?: 'read' | 'cancel' }): Promise<Session> {
+  async openSession(args: { channel: string; sessionId: string; principal: Principal; access?: 'read' | 'cancel' | 'configure' }): Promise<Session> {
     this.validatePrincipal(args.principal);
     const stored = await this.load(args.channel, args.sessionId);
     if (!stored.state.init) throw new ServiceError('session-not-found', 404);
-    if(args.access==='cancel')await stored.require(args.principal,'cancel',undefined,new Map([['init',stored.state.init]]));
+    if(args.access==='cancel'||args.access==='configure')await stored.require(args.principal,args.access,undefined,new Map([['init',stored.state.init]]));
     else await stored.requireBaseRead(args.principal);
     return new Session(stored, args.principal, false);
   }
@@ -320,20 +328,40 @@ class StoredSession {
     return this.recordsFor(inputs.find(i=>i.submissionId===this.loop!.active)??inputs.at(-1));
   }
   get state() { return data(this.records); }
+  get config():Snapshot {return selectedConfiguration(this.state.init.config,this.state.input);}
+  defaults(records=this.journal.records):ConfigurationValues {return (records.get('configuration')??{}) as ConfigurationValues;}
+  nextConfig(records=this.journal.records):Snapshot {return applyConfiguration(this.state.init.config,this.defaults(records));}
   scopedConversation():Conversation|undefined {const scope=this.execution.getStore();return scope?this.records.get(`conversation:${scope.key}`) as Conversation:undefined;}
   scopedEvidence(records:ReadonlyMap<string,unknown>) {const scope=this.execution.getStore();return [...historyEvidence(records)].filter(call=>!scope||call.conversationKey===scope.key);}
   scopedSources(records:ReadonlyMap<string,unknown>):string[] {
     const scope=this.execution.getStore(),c=scope?records.get(`conversation:${scope.key}`) as Conversation:undefined;
     return [...new Set([...(c?this.targetSources(c,records):[]),...scope?.askSources??[]])];
   }
+  async admissionConfiguration(principal:Principal):Promise<ConfigurationValues> {
+    const values=this.defaults();
+    if(!this.state.init.config.configuration)return values;
+    const config=applyConfiguration(this.state.init.config,values),access=this.access(principal,'execute');
+    const models='generate' in config?[config.generate.model]:this.state.init.kind==='interactive'?[config.roles.main.model]:Object.values(values.conversations??{}).flatMap(selection=>selection.model?[selection.model]:[]);
+    const sources=[...new Set([...access.sources,...config.knowledge.map(item=>item.source)])];
+    if(!models.length)await this.server.require({...access,sources});
+    for(const model of new Set(models))await this.server.require({...access,sources,model});
+    return values;
+  }
+  checkConfiguration(records:ReadonlyMap<string,unknown>,values:ConfigurationValues) {
+    if(digest(this.defaults(records))!==digest(values))throw configurationChanged;
+  }
   access(principal: Principal, action: Access['action'], records=this.records): Access {
     const { init } = this.state;
-    const sources=init.config.knowledge.map(k=>k.source);
+    const input=data(records).input,config=selectedConfiguration(init.config,input);
+    const sources=config.knowledge.map(k=>k.source);
+    // Retained answers carry the material provenance of the inputs that produced them.
+    if(init.config.configuration&&init.kind==='interactive'&&(action==='read'||action==='execute'||action==='tool'))for(const [,accepted] of entriesOf<Input>(records,'input:'))
+      if(accepted.delivery==='included')sources.push(...(accepted.configuration?.knowledge??[]).map(id=>`skill:${id}`));
     if(init.kind!=='generation')for(const call of this.scopedEvidence(records)) {
       if(call.evidence)sources.push(...(init.config.tools.find(t=>t.name===call.name)?.sources??[]));
     }
     if(init.kind!=='generation')for(const ref of this.scopedSources(records)){const call=records.get(`call:${ref}`) as ToolCall;sources.push(...(init.config.tools.find(tool=>tool.name===call.name)?.sources??[]));}
-    return { principal, owner: init.owner, channel: init.channel, action, sources: action === 'cancel' ? [] : [...new Set(sources)], ...(init.kind==='generation'?{model:init.config.generate.model}:{}) };
+    return { principal, owner: init.owner, channel: init.channel, action, sources: action === 'cancel' ? [] : [...new Set(sources)], ...('generate' in config&&action!=='configure'?{model:config.generate.model}:{}) };
   }
   async requireBaseRead(principal:Principal,init=this.state.init) {
     const available=()=>{
@@ -361,6 +389,7 @@ class StoredSession {
     const seed=selectedInput?.seedHead?this.journal.at(selectedInput.seedHead):records===this.records?this.seedRecords:undefined;
     const evidence=[...this.scopedEvidence(records),...(seed&&this.state.init.kind==='workflow'?historyEvidence(seed):[])];
     const access={...this.access(principal,action,records),...(model?{model}:{})};
+    if(seed&&action!=='cancel')access.sources=[...new Set([...access.sources,...selectedConfiguration(this.state.init.config,data(seed).input).knowledge.map(item=>item.source)])];
     if(seed&&this.state.init.kind==='workflow')for(const call of historyEvidence(seed))if(call.evidence)access.sources=[...new Set([...access.sources,...this.workflowConfig.tools.find(t=>t.name===call.name)?.sources??[]])];
     const allowed=await this.server.allowed({...access,...(model?{model}:{})});
     if(allowed!==true)return allowed;
@@ -506,9 +535,11 @@ class StoredSession {
     catch {throw new ServiceError('loop-initialization-failed');}
     await this.admitLoop(original.content,original.parsed,workflow,epoch);
   }
-  async admitLoop(content:Json,parsed:Json,workflow:Workflow,epoch:number,requestId?:string) {
+  async admitLoop(content:Json,parsed:Json,workflow:Workflow,epoch:number,requestId?:string):Promise<{seq:number;accepted?:Input}> {
+    const selection=await this.admissionConfiguration(this.state.init.owner);
     let accepted:Input|undefined;
     const seq=await this.commit(records=>{
+      this.checkConfiguration(records,selection);
       const loop=records.get('loop') as LoopSchedule;
       if(requestId&&loopInputs<Input>(records).some(i=>i.requestId===requestId))return [];
       if(loop.stoppedAt!==undefined)throw new ServiceError('loop-stopped',409);
@@ -518,10 +549,11 @@ class StoredSession {
       const now=Date.now(),interval=(this.state.init.config as LoopSnapshot).intervalMs;
       if(!requestId&&loop.nextAt!>now)return [];
       const at=requestId?loopTime(now,interval,now,now,false):loopTime(loop.anchorAt!,interval,now,loop.nextAt!,false);
-      accepted={submissionId:randomUUID(),requestId:requestId??`loop-${at}`,content,parsed,acceptedAt:now,deadlineAt:now+this.state.init.config.limits.timeoutMs,source:requestId?'external':'schedule',scheduledAt:at};
+      accepted={submissionId:randomUUID(),requestId:requestId??`loop-${at}`,content,parsed,acceptedAt:now,deadlineAt:now+this.nextConfig(records).limits.timeoutMs,...(this.state.init.config.configuration?{configuration:this.defaults(records)}:{}),source:requestId?'external':'schedule',scheduledAt:at};
       return [{id:'loop',value:{...loop,first:loop.first??accepted.submissionId,anchorAt:loop.anchorAt??at,nextAt:at+interval,active:accepted.submissionId}},
         {id:loopPrefix(accepted.submissionId)+'input',value:accepted},{id:loopPrefix(accepted.submissionId)+'workflow',value:workflow}];
-    },true);
+    },true).catch(error=>{if(error===configurationChanged)return undefined;throw error;});
+    if(seq===undefined)return this.admitLoop(content,parsed,workflow,epoch,requestId);
     if(accepted&&epoch===this.epoch&&!this.server.closed) {this.epoch++;this.armDeadline();this.schedule();}
     return {seq,accepted};
   }
@@ -548,7 +580,7 @@ class StoredSession {
     this.armDeadline();
     const { init } = this.state;
     const channel = this.server.channels.get(init.channel);
-    const providers=init.kind==='generation'?[init.config.provider]:Object.values(init.config.roles).map(r=>r.provider);
+    const effective=this.config,providers=[...('generate' in effective?[effective.provider]:Object.values(effective.roles).map(r=>r.provider))];
     const tools=init.kind!=='generation'?init.config.tools:[];
     if (!channel || channel.kind!==init.kind || init.implementationHash !== this.server.options.implementationHash || providers.some(e=>!this.server.providers.has(e.id)||digest(this.server.providers.get(e.id))!==digest(e)) || tools.some(t=>!this.server.tools.has(t.name)||digest(toolSpec(this.server.tools.get(t.name)!))!==digest(t))) { await this.block('implementation-unavailable'); return; }
     const allowed = await this.allowed(init.owner, 'execute');
@@ -675,10 +707,12 @@ class StoredSession {
   }
   include(records:ReadonlyMap<string,unknown>,input:Input):{id:string;value:unknown}[] {
     const c=records.get('conversation:main') as Conversation,turnId=randomUUID(),content=input.content as string;
-    return [...(c.turn?[{id:`turn:${c.turn.id}`,value:c.turn}]:[]),
+    const config=selectedConfiguration(this.state.init.config,input) as WorkflowSnapshot,role=config.roles.main;
+    const tools=config.configuration?[...c.birthTools!.filter(name=>(role.tools??[]).includes(name)),...coordinationTools(config,0)]:c.tools,modelTools=config.configuration?[...c.birthModelTools!.filter(name=>(role.modelTools??role.tools??[]).includes(name)),...coordinationTools(config,0)]:c.modelTools;
+    return [...(c.turn?[{id:`turn:${c.turn.id}`,value:{...c.turn,tools:c.tools,modelTools:c.modelTools}}]:[]),
       {id:`input:${input.requestId}`,value:{...input,delivery:'included',turnId}},
-      ...conversationChanges({...c,ownerSubmissionId:input.submissionId,material:content,input:{submissionId:input.submissionId,delivery:'included',turnId,content},
-        turn:{id:turnId,inputRequestId:input.requestId,deadlineAt:input.deadlineAt,modelCalls:0,toolCalls:0}},[{role:'user',content}])];
+      ...conversationChanges({...c,tools,modelTools,ownerSubmissionId:input.submissionId,material:content,input:{submissionId:input.submissionId,delivery:'included',turnId,content},
+        turn:{id:turnId,inputRequestId:input.requestId,deadlineAt:input.deadlineAt,modelCalls:0,toolCalls:0,tools,modelTools}},[{role:'user',content}])];
   }
   async startQueued() {
     await this.commit(records=>{
@@ -704,14 +738,31 @@ class StoredSession {
     return true;
   }
   async activeCommit(epoch: number, make: (d: Data) => { id: string; value: unknown }[]) {
+    let sharedStop=false;
     await this.commit(records=> {
       const d = data(records);
       if (!this.live(epoch) || !d.input) return [];
       if (Date.now() >= d.input.deadlineAt) return this.stopChanges(records,'cancelled','deadline');
       const scoped=this.scopedConversation();
       if(scoped&&Date.now()>=scoped.turn.deadlineAt)throw new ServiceError('deadline');
-      return make(d);
+      const changes=make(d),policy=d.init.config.configuration?.limits;
+      if(!policy)return changes;
+      const config=selectedConfiguration(d.init.config,d.input) as WorkflowSnapshot;
+      const belongs=(key:string|undefined,turnId:string|undefined)=>d.init.kind!=='interactive'||turnId===d.input!.turnId||key!=='main'&&(records.get(`conversation:${key}`) as Conversation|undefined)?.ownerSubmissionId===d.input!.submissionId;
+      const requests=changes.filter(change=>(change.id==='request'||change.id.startsWith('request:'))&&!records.has(change.id)&&!(change.value as Request).replaces);
+      if(policy.maxModelCalls&&requests.length) {
+        const used=entriesOf<Request>(records,'request:').filter(([,request])=>!request.replaces&&belongs(request.owner?.key,request.owner?.turnId)).length+Number(records.has('request'));
+        if(used+requests.length>config.limits.maxModelCalls){sharedStop=true;return this.stopChanges(records,'failed','model-call-limit');}
+      }
+      const calls=changes.filter(change=>change.id.startsWith('call:')&&!records.has(change.id));
+      if(policy.maxToolCalls&&calls.length) {
+        const used=entriesOf<ToolCall>(records,'call:').filter(([,call])=>belongs(call.conversationKey,call.turnId)).length;
+        // Preserve the provider's whole batch so finite stop cleanup can pair every invocation.
+        if(used+calls.length>config.limits.maxToolCalls){sharedStop=true;return [...changes,...this.stopChanges(records,'failed','tool-call-limit')];}
+      }
+      return changes;
     });
+    if(sharedStop){this.epoch++;this.controller?.abort();this.clearPartial();}
   }
   async work(epoch: number, signal: AbortSignal) {
     try {
@@ -719,7 +770,8 @@ class StoredSession {
       const init=this.state.init;
       if(init.kind==='workflow'||init.kind==='loop'){await this.workWorkflow(epoch,signal);return;}
       if(init.kind==='interactive'){await this.investigate('main',epoch,signal);return;}
-      const config=init.config;
+      const config=this.config;
+      if(!('generate' in config))throw new ServiceError('invalid-channel');
       if (!this.state.request) {
         const payload: ModelPayload = { model: wireModel(config.provider,config.generate.model), messages: [
           { role:'system', content:[BASE,config.instructions,config.generate.instructions].filter(Boolean).join('\n\n') },
@@ -756,14 +808,14 @@ class StoredSession {
   async compact(key:string,model:LockedModel,epoch:number,signal:AbortSignal):Promise<void> {
     let source=this.records.get(key) as Request;
     if(!this.compactionCurrent(source,epoch))return;
-    const config=this.state.init.config,budget=contextBudget(model,config.limits);
+    const config=this.config,budget=contextBudget(model,config.limits);
     const remaining=()=> (source.attemptLimit??config.limits.maxAttempts)-attemptsFor(this.records,source.requestRef).length;
     if(remaining()<=0)throw new ServiceError('context-budget');
     const id=`compaction:${source.requestRef}`;
     let range=this.records.get(id) as Compaction|undefined;
     if(!range) {
       if(source.compactionAttempted)throw new ServiceError('context-budget');
-      const fixedEnd=1+config.knowledge.length;
+      const fixedEnd=source.payload.history.prefix?.count??1+config.knowledge.length;
       const selected=selectRange(this.records,source.payload,fixedEnd,source.owner!.turnId!,budget.recent);
       if(!selected)throw new ServiceError('context-budget');
       const payload=summaryPayload(this.records,source.payload,selected);
@@ -799,7 +851,7 @@ class StoredSession {
     ]:[]);
   }
   async sample(key:string,model:LockedModel,epoch:number,signal:AbortSignal):Promise<ModelResult|undefined> {
-      const config=this.state.init.config;
+      const config=this.config;
       while(this.live(epoch)&&!await this.stopped()) {
         const request=this.records.get(key) as Request;
         if(!request)throw new ServiceError('missing-request',503);
@@ -830,6 +882,7 @@ class StoredSession {
         const release = await this.server.permits.acquire(signal);
         try {
           if (!await this.executionAllowed(epoch,model.model,deadlineAt)) return;
+          if(!this.server.providers.has(model.provider.id)||digest(this.server.providers.get(model.provider.id))!==digest(model.provider)){await this.block('implementation-unavailable');return;}
           let secret: string;
           try { secret = await bounded(s=>this.server.options.resolveCredential(this.state.init.owner,model.provider.auth.credentialRef,s),this.server.options.authorizationTimeoutMs ?? 5000,signal); }
           catch { if (this.live(epoch)) await this.block('credential-unavailable'); return; }
@@ -880,7 +933,7 @@ class StoredSession {
   get workflowConfig():WorkflowSnapshot {
     const init=this.state.init;
     if(init.kind==='generation')throw new ServiceError('not-conversation-channel');
-    return init.config;
+    return this.config as WorkflowSnapshot;
   }
   messages(model:LockedModel,material:string,toolNames:readonly string[]=[]):ModelMessage[] {
     return contextMessages(this.workflowConfig,model,toolNames,material);
@@ -1295,7 +1348,13 @@ class StoredSession {
   }
   modelHistory(c:Conversation):History {
     const notes=historyNotes(this.records,c.id,c.messageCount);
-    return {id:c.id,count:c.messageCount,...(notes.length?{notes}:{}),...(c.compaction?{compaction:c.compaction}:{})};
+    let prefix:History['prefix'];
+    if(this.state.init.config.configuration&&this.state.init.kind==='interactive'&&!c.parent) {
+      const config=this.workflowConfig,messages=contextMessages(config,config.roles[c.role],c.modelTools);
+      if(config.delegation)messages[0].content+=`\nConversation identity: ${c.id}. Generation: 0.`;
+      prefix={count:1+this.state.init.config.knowledge.length,messages};
+    }
+    return {id:c.id,count:c.messageCount,...(prefix?{prefix}:{}),...(notes.length?{notes}:{}),...(c.compaction?{compaction:c.compaction}:{})};
   }
 
   async toolAllowed(call:ToolCall,epoch:number):Promise<boolean> {
@@ -1448,7 +1507,7 @@ class StoredSession {
     if(!c&&inherited){const original=inherited.get(args.investigationRef) as Conversation|undefined;if(original?.turn.terminal){records=inherited;c=original;}}
     if(!input||!args.investigationRef.startsWith('conversation:')||!c||c.ownerSubmissionId!==input.submissionId&&records!==inherited||this.state.init.kind==='interactive')throw new ServiceError('investigation-forbidden',403);
     const init=this.state.init;
-    const access:Access={principal,owner:init.owner,channel:init.channel,action:'read',sources:init.config.knowledge.map(item=>item.source)};
+    const access:Access={principal,owner:init.owner,channel:init.channel,action:'read',sources:selectedConfiguration(init.config,data(records).input).knowledge.map(item=>item.source)};
     const commitSeq=this.journal.seq;
     await this.server.require(access);
     if(this.server.closed||this.journal.faulted)throw new ServiceError('session-unavailable',503);
@@ -1458,7 +1517,7 @@ class StoredSession {
     if(this.server.closed||this.journal.faulted)throw new ServiceError('session-unavailable',503);
     const init=records.get('init') as Init;
     const spec=init.kind==='generation'?undefined:init.config.tools.find(t=>t.name===call.name);
-    await this.server.require({principal,owner:init.owner,channel:init.channel,action:'read',sources:[...new Set([...init.config.knowledge.map(k=>k.source),...(spec?.sources??[])])],tool:{name:call.name,...(call.prepared!==undefined?{arguments:call.prepared}:{})}});
+    await this.server.require({principal,owner:init.owner,channel:init.channel,action:'read',sources:[...new Set([...selectedConfiguration(init.config,data(records).input).knowledge.map(k=>k.source),...(spec?.sources??[])])],tool:{name:call.name,...(call.prepared!==undefined?{arguments:call.prepared}:{})}});
     if(this.server.closed||this.journal.faulted)throw new ServiceError('session-unavailable',503);
   }
   async toolFacts(principal:Principal,args:ToolFactsQuery):Promise<ToolFactsPage> {
@@ -1542,6 +1601,31 @@ class StoredSession {
 export class Session {
   constructor(private readonly stored: StoredSession, private readonly principal: Principal, readonly created: boolean) {}
   get sessionId() { return this.stored.state.init.sessionId; }
+  private configurationView():ConfigurationView {
+    const stored=this.stored;
+    return json({sessionId:this.sessionId,commitSeq:stored.journal.seq,...(stored.journal.branch?{branchId:stored.journal.branch.branchId}:{}),options:configurationOptions(stored.state.init.config.configuration),values:stored.defaults()});
+  }
+  async configuration():Promise<ConfigurationView> {
+    await this.stored.requireBaseRead(this.principal);
+    return this.configurationView();
+  }
+  async configure(args:{values:ConfigurationValues;branchId?:string}):Promise<ConfigurationView> {
+    const stored=this.stored,epoch=stored.epoch;
+    if(!args||Object.keys(args).some(key=>!['values','branchId'].includes(key))||!Object.hasOwn(args,'values'))throw new ServiceError('invalid-configuration');
+    if(args.branchId!==undefined&&typeof args.branchId!=='string')throw new ServiceError('invalid-branch-id');
+    const values=json(args.values),config=applyConfiguration(stored.state.init.config,values);
+    stored.checkBranch(args.branchId);
+    await stored.require(this.principal,'configure',undefined,new Map([['init',stored.state.init]]));
+    const models=Object.values(values.conversations??{}).flatMap(selection=>selection.model?[selection.model]:[]);
+    for(const model of models.length?new Set(models):[undefined])await stored.server.require({principal:this.principal,owner:stored.state.init.owner,channel:stored.state.init.channel,action:'configure',...(model?{model}:{}),sources:config.knowledge.map(item=>item.source)});
+    await stored.commit(records=>{
+      stored.checkBranch(args.branchId);
+      if(epoch!==stored.epoch||stored.server.closed||stored.journal.isClosed||stored.blocked==='session-closed')throw new ServiceError('session-closed',503);
+      if(digest(stored.defaults(records))===digest(values))return [];
+      return [{id:'configuration',value:values}];
+    },true);
+    return this.configurationView();
+  }
   toolFacts(args:ToolFactsQuery):Promise<ToolFactsPage> {return this.stored.toolFacts(this.principal,args);}
   readToolValue(args:ToolFactValueQuery):Promise<ToolFactValuePage> {return this.stored.readToolValue(this.principal,args);}
   async usage(options:UsageOptions={}):Promise<SessionUsage> {
@@ -1561,6 +1645,9 @@ export class Session {
     return input;
   }
   async submit(args: { requestId: string; content?: Json; mode?:'followUp';branchId?:string;continuation?:true }): Promise<Submission> {
+    for(;;)try {return await this.submitInput(args);}catch(error){if(error!==configurationChanged)throw error;}
+  }
+  private async submitInput(args: { requestId: string; content?: Json; mode?:'followUp';branchId?:string;continuation?:true }): Promise<Submission> {
     const stored = this.stored, epoch = stored.epoch;
     validRequest(args.requestId);
     if (Object.keys(args).some(k=>!['requestId','content','mode','branchId','continuation'].includes(k))||args.mode!==undefined&&(args.mode!=='followUp'||stored.state.init.kind!=='interactive')) throw new ServiceError('unsupported-input-mode');
@@ -1607,6 +1694,7 @@ export class Session {
         status:'accepted',cancelRequested:false,source:accepted.source!,scheduledAt:accepted.scheduledAt!,deadlineAt:accepted.deadlineAt,progress:{phase:'accepted',details:workflow!.progress}}:(await this.findInput(args.requestId))!;
       return new Submission(this,args.requestId,view,!!accepted);
     }
+    const selection=await stored.admissionConfiguration(this.principal);
     let created = false;
     const commitSeq = await stored.commit(records=> {
       stored.checkBranch(args.branchId);
@@ -1614,8 +1702,9 @@ export class Session {
       if (d.input?.requestId === args.requestId) return [];
       if (epoch !== stored.epoch || !stored.ready || stored.server.closed) throw new ServiceError('session-blocked',503);
       if (d.input) throw new ServiceError('input-limit',409);
+      stored.checkConfiguration(records,selection);
       const acceptedAt=Date.now(); created=true;
-      const input: Input = { submissionId:randomUUID(),requestId:args.requestId,content,parsed,...(stored.journal.branch?{branchId:args.branchId,...(args.continuation?{seedHead:stored.journal.branches.get(args.branchId!)!.seed}:{})}:{}),...(rendered!==undefined?{rendered}:{}),acceptedAt,deadlineAt:acceptedAt+d.init.config.limits.timeoutMs };
+      const input: Input = { submissionId:randomUUID(),requestId:args.requestId,content,parsed,...(stored.journal.branch?{branchId:args.branchId,...(args.continuation?{seedHead:stored.journal.branches.get(args.branchId!)!.seed}:{})}:{}),...(rendered!==undefined?{rendered}:{}),acceptedAt,deadlineAt:acceptedAt+stored.nextConfig(records).limits.timeoutMs,...(d.init.config.configuration?{configuration:stored.defaults(records)}:{}) };
       return [{id:'input',value:input},...(workflow?[{id:'workflow',value:workflow}]:[])];
     });
     const accepted: InputView = created ? {
@@ -1629,18 +1718,20 @@ export class Session {
     const stored=this.stored,content=json(args.content);
     if(typeof content!=='string'||!content.trim())throw new ServiceError('invalid-input');
     if(Buffer.byteLength(content)>64*1024)throw new ServiceError('input-too-large',413);
+    const selection=await stored.admissionConfiguration(this.principal);
     let acceptedInput:Input|undefined;
     const commitSeq=await stored.commit(records=>{
       stored.checkBranch(args.branchId);
       if(records.has(`input:${args.requestId}`))return [];
       if(epoch!==stored.epoch||!stored.ready||stored.server.closed)throw new ServiceError('session-blocked',503);
+      stored.checkConfiguration(records,selection);
       const current=data(records).input;
       if(current?.stop&&!current.terminal)throw new ServiceError('session-stopping',409);
       const queued=entriesOf<Input>(records,'input:').filter(([,i])=>i.delivery==='queued');
       const busy=!!current&&!current.terminal||queued.length>0;
       if(busy&&queued.length>=stored.workflowConfig.limits.maxQueuedInputs!)throw new ServiceError('queue-full',429);
       const acceptedAt=Date.now();
-      const input:Input={submissionId:randomUUID(),requestId:args.requestId,branchId:args.branchId,content,parsed:content,acceptedAt,deadlineAt:acceptedAt+stored.state.init.config.limits.timeoutMs,delivery:'queued'};
+      const input:Input={submissionId:randomUUID(),requestId:args.requestId,branchId:args.branchId,content,parsed:content,acceptedAt,deadlineAt:acceptedAt+stored.nextConfig(records).limits.timeoutMs,...(stored.state.init.config.configuration?{configuration:stored.defaults(records)}:{}),delivery:'queued'};
       if(busy){acceptedInput=input;return [{id:`input:${args.requestId}`,value:input}];}
       stored.partial=null;
       const changes=stored.include(records,input);acceptedInput=changes.find(c=>c.id===`input:${args.requestId}`)!.value as Input;return changes;

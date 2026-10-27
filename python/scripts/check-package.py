@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build a wheel, install it in a clean venv, and exercise the installed SDK."""
 import argparse
+import json
+import runpy
 import os
 from pathlib import Path
 import subprocess
@@ -247,11 +249,19 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="solaris-wheel-check-") as temporary:
         temporary_path = Path(temporary)
+        source_dists = temporary_path / "source-dists"
+        source_dists.mkdir()
+        subprocess.run(
+            [sys.executable, "-m", "build", "--sdist", "--outdir", str(source_dists)],
+            cwd=ROOT, check=True,
+        )
+        source_dist, = source_dists.glob("*.tar.gz")
         wheels = temporary_path / "wheels"
         wheels.mkdir()
         subprocess.run(
-            [sys.executable, "-m", "build", "--outdir", str(wheels)],
-            cwd=ROOT, check=True,
+            [sys.executable, "-m", "pip", "wheel", "--disable-pip-version-check", "--no-deps",
+             "--wheel-dir", str(wheels), str(source_dist)],
+            cwd=temporary_path, check=True,
         )
         wheel, = wheels.glob("*.whl")
 
@@ -268,6 +278,11 @@ def main() -> None:
                 cwd=temporary_path, env=child_env, check=True,
             )
         subprocess.run([str(python), "-c", CONSUMER], cwd=temporary_path, env=child_env, check=True)
+        configuration_runner = temporary_path / "configuration-contract-runner.py"
+        configuration_runner.write_text((ROOT / "scripts" / "configuration-contract-runner.py").read_text())
+        configured = subprocess.run([str(python), str(configuration_runner)], cwd=temporary_path, env=child_env, check=True, capture_output=True, text=True)
+        expected = runpy.run_path(str(ROOT.parent / "scripts" / "check-configuration-contract.py"))["EXPECTED"]
+        assert json.loads(configured.stdout) == expected, configured.stdout
         delegation_runner = (ROOT / "scripts" / "delegation-contract-runner.py").read_text()
         for kind in ("workflow", "interactive"):
             subprocess.run([str(python), "-c", delegation_runner], input='{"kind":"'+kind+'"}', text=True,

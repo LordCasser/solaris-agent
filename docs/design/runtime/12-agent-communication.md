@@ -12,7 +12,7 @@ SDK 在配置 delegation 时自动提供 conversation_message，mode 只有 ask/
 
 主对话、父子及兄弟调查对话可在同一有效归属树内通信。请求准备时只向创建/观测/取消暴露直接子项；ask/send 目标按当前来源权限和树归属检查。ask 可读取活动目标或已终结目标最近的闭合快照；send 只接纳到活动 turn，终态目标拒绝。目标身份来自现有 conversation/归属记录，不另建实例注册表或发现服务；同 session 不自动允许读取兄弟对话全文。
 
-初始化锁定 delegation 与相关角色配置。部署变更只影响新 session；旧 session 继续原配置及当前授权。删除实际依赖的实现仍按第 4 章 blocked，不自动迁移。
+初始化锁定 delegation 的宿主上限、候选模板与相关角色配置。部署变更只影响新 session；宿主可按 [session-configuration](../../../openspec/specs/session-configuration/spec.md) 开放有限默认选择，输入接纳后父子树共同沿用该输入冻结的配置和当前授权。删除实际依赖的实现仍按第 4 章 blocked，不自动迁移。
 
 ## 12.2 一个入口，两种语义
 

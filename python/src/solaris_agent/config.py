@@ -12,6 +12,39 @@ def clone(value: Any) -> Any:
     return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
 
 
+def execution_config(config: dict, kind: str, item: dict) -> dict:
+    """Project the frozen per-input selections over a deployment snapshot."""
+    config = clone(config)
+    values = item.get("configurationValues", {})
+    for selector, selection in values.get("conversations", {}).items():
+        role = config["generate"] if selector == "generate" and kind == "generation" else config["roles"].get(selector)
+        if not role:
+            continue
+        if "instructions" in selection:
+            role["instructions"] = config["configuration"]["conversations"][selector]["instructions"][selection["instructions"]]["value"]
+        if "model" in selection:
+            provider_id, model_id = model_key(selection["model"])
+            role["model"] = selection["model"]
+            role["provider"] = clone(config["configurationModels"][selection["model"]])
+            catalog = next(model for model in role["provider"]["models"] if model["id"] == model_id)
+            role["sampling"]["maxOutputTokens"] = min(role["sampling"]["maxOutputTokens"], catalog["maxOutputTokens"])
+        if "maxOutputTokens" in selection:
+            role["sampling"]["maxOutputTokens"] = selection["maxOutputTokens"]
+        if "tools" in selection:
+            role["tools"] = [name for name in role.get("tools", []) if name in selection["tools"]]
+            role["modelTools"] = [name for name in role.get("modelTools", role.get("tools", [])) if name in role["tools"]]
+    config["limits"].update(values.get("limits", {}))
+    for field, selected in values.get("delegation", {}).items():
+        if field in config.get("delegation", {}):
+            config["delegation"][field] = selected
+    if "knowledge" in values:
+        config["knowledge"] = [*config["knowledge"], *[
+            dict(source="skill:" + skill_id, text=config["skillContents"][skill_id])
+            for skill_id in values["knowledge"]
+        ]]
+    return config
+
+
 def identifier(value: str, kind: str = "channel") -> None:
     pattern = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}" if kind == "channel" else r"[A-Za-z0-9_.-]{1,128}"
     if not isinstance(value, str) or not re.fullmatch(pattern, value) or value in (".", ".."):
@@ -57,7 +90,7 @@ class Channel:
 def _channel(kind: str, *, name: str, version: str, instructions: str = "", knowledge=(),
              tools=(), limits=None, generate=None, conversation=None, roles=None,
              interval_ms=None, delegation=None, parse_input=None, render_input=None, read_output=None,
-             initial=None, advance=None, progress=None) -> Channel:
+             initial=None, advance=None, progress=None, configuration=None) -> Channel:
     identifier(name)
     if not isinstance(version, str) or not version:
         raise ServiceError("invalid-channel")
@@ -73,6 +106,8 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
         positive(interval_ms)
     config = dict(name=name, version=version, instructions=instructions, knowledge=list(knowledge),
                   tools=list(tools), limits=limits or {})
+    if configuration is not None:
+        config["configuration"] = clone(configuration)
     if len(set(tools)) != len(tools):
         raise ServiceError("invalid-tools")
     for tool in tools:
@@ -135,26 +170,103 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
         visible = role.get("modelTools", selected)
         if (kind == "generation" and (selected or visible)) or not set(visible) <= set(selected) <= set(tools):
             raise ServiceError("tool-outside-channel")
+    if configuration is not None:
+        _validate_configuration_declaration(configuration, kind, config)
     return Channel(kind, clone(config), parse_input, render_input, read_output, initial, advance, progress)
 
 
+def _validate_configuration_declaration(declaration, kind, config):
+    invalid = ServiceError("invalid-configuration")
+    if not isinstance(declaration, dict) or set(declaration) - {"conversations", "limits", "delegation", "knowledge"}:
+        raise invalid
+    conversations = declaration.get("conversations", {})
+    declared_roles = {"generate"} if kind == "generation" else set(config["roles"])
+    if kind != "generation" and config.get("delegation"):
+        declared_roles.update("delegate:" + target for target in config["delegation"]["targets"])
+    if not isinstance(conversations, dict) or set(conversations) - declared_roles:
+        raise invalid
+    for selector, options in conversations.items():
+        if selector == "generate":
+            role = config["generate"]
+        elif selector in config["roles"]:
+            role = config["roles"][selector]
+        else:
+            role = config["delegation"]["targets"][selector.removeprefix("delegate:")]
+        if not isinstance(options, dict) or set(options) - {"instructions", "model", "maxOutputTokens", "tools"}:
+            raise invalid
+        if kind == "generation" and "tools" in options:
+            raise invalid
+        if "instructions" in options:
+            presets = options["instructions"]
+            if not isinstance(presets, dict) or not presets:
+                raise invalid
+            for key, preset in presets.items():
+                if not isinstance(key, str) or not key or not isinstance(preset, dict) or set(preset) - {"label", "value"} or not isinstance(preset.get("value"), str) or ("label" in preset and not isinstance(preset["label"], str)):
+                    raise invalid
+        if "model" in options:
+            models = options["model"]
+            if not isinstance(models, list) or not models or any(not isinstance(model, str) for model in models) or len(set(models)) != len(models):
+                raise invalid
+            for model in models:
+                try:
+                    model_key(model)
+                except ServiceError:
+                    raise invalid from None
+        if "maxOutputTokens" in options:
+            bounds = options["maxOutputTokens"]
+            if not isinstance(bounds, dict) or set(bounds) != {"min", "max"} or type(bounds["min"]) is not int or type(bounds["max"]) is not int or bounds["min"] < 1 or bounds["max"] < bounds["min"] or bounds["max"] > 2**53 - 1:
+                raise invalid
+        if "tools" in options:
+            available = options["tools"]
+            if not isinstance(available, list) or any(not isinstance(name, str) for name in available) or len(set(available)) != len(available) or not set(available) <= set(role.get("tools", [])):
+                raise invalid
+    allowed_limits = {"timeoutMs"} if kind == "generation" else {"timeoutMs", "maxModelCalls", "maxToolCalls", "maxTransitions"}
+    if kind == "interactive":
+        allowed_limits.remove("maxTransitions")
+    limits = declaration.get("limits", {})
+    if not isinstance(limits, dict) or set(limits) - allowed_limits:
+        raise invalid
+    limit_ceilings = {"timeoutMs": 120000, "maxModelCalls": 12, "maxToolCalls": 24, "maxTransitions": 32}
+    limit_ceilings.update(config["limits"])
+    for key, bounds in limits.items():
+        if not isinstance(bounds, dict) or set(bounds) != {"min", "max"} or type(bounds["min"]) is not int or type(bounds["max"]) is not int or bounds["min"] < 1 or bounds["max"] < bounds["min"] or bounds["max"] > limit_ceilings[key]:
+            raise invalid
+    delegation_options = declaration.get("delegation", {})
+    if "delegation" in declaration:
+        if not config.get("delegation") or not isinstance(delegation_options, dict) or set(delegation_options) - {"maxGeneration", "maxChildren", "targets"}:
+            raise invalid
+        for key in ("maxGeneration", "maxChildren"):
+            if key in delegation_options:
+                bounds = delegation_options[key]
+                ceiling = config["delegation"][key]
+                minimum = 0 if key == "maxGeneration" else 1
+                if not isinstance(bounds, dict) or set(bounds) != {"min", "max"} or type(bounds["min"]) is not int or type(bounds["max"]) is not int or bounds["min"] < minimum or bounds["max"] < bounds["min"] or bounds["max"] > ceiling:
+                    raise invalid
+        if "targets" in delegation_options and (not isinstance(delegation_options["targets"], list) or any(not isinstance(name, str) for name in delegation_options["targets"]) or len(set(delegation_options["targets"])) != len(delegation_options["targets"]) or not set(delegation_options["targets"]) <= set(config["delegation"]["targets"])):
+            raise invalid
+    if "knowledge" in declaration:
+        knowledge = declaration["knowledge"]
+        if not isinstance(knowledge, dict) or set(knowledge) - {"directory", "ids"} or not isinstance(knowledge.get("directory"), str) or not knowledge["directory"] or ("ids" in knowledge and (not isinstance(knowledge["ids"], list) or any(not isinstance(item, str) or not item for item in knowledge["ids"]) or len(set(knowledge["ids"])) != len(knowledge["ids"]))):
+            raise invalid
+
+
 def define_generation_channel(**kwargs) -> Channel:
-    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "limits", "generate", "parse_input", "render_input", "read_output"})
+    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "limits", "generate", "parse_input", "render_input", "read_output", "configuration"})
     return _channel("generation", **kwargs)
 
 
 def define_workflow_channel(**kwargs) -> Channel:
-    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "delegation", "parse_input", "read_output", "roles", "initial", "advance", "progress"})
+    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "delegation", "parse_input", "read_output", "roles", "initial", "advance", "progress", "configuration"})
     return _channel("workflow", **kwargs)
 
 
 def define_interactive_channel(**kwargs) -> Channel:
-    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "delegation", "conversation"})
+    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "delegation", "conversation", "configuration"})
     return _channel("interactive", **kwargs)
 
 
 def define_loop_channel(**kwargs) -> Channel:
-    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "delegation", "parse_input", "read_output", "roles", "initial", "advance", "progress", "interval_ms"})
+    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "delegation", "parse_input", "read_output", "roles", "initial", "advance", "progress", "interval_ms", "configuration"})
     return _channel("loop", **kwargs)
 
 

@@ -4,12 +4,13 @@ import base64
 import hashlib
 import inspect
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 import time
 from uuid import uuid4
 
-from .config import Channel, clone, identifier, positive, session_id, validate_provider, model_key
+from .config import Channel, clone, execution_config as project_execution_config, identifier, positive, session_id, validate_provider, model_key
 from .errors import ServiceError, ModelError
 from .history import history_changes, read_history, read_payload, select_range, summary_payload, valid_summary
 from .journal import Journal
@@ -135,13 +136,46 @@ class AgentServer:
         self._sessions, self._closed, self._closing = {}, False, None
         self._loading = {}
         for channel in self._channels.values():
-            self._snapshot(channel)
+            self._snapshot(channel, load_skills=False)
         if self._data_dir in _volumes:
             raise ServiceError("volume-already-open", 409)
         _volumes.add(self._data_dir)
 
-    def _snapshot(self, channel):
+    def _snapshot(self, channel, *, load_skills=True):
         config = clone(channel.config)
+        if load_skills and config.get("configuration", {}).get("knowledge"):
+            knowledge = config["configuration"]["knowledge"]
+            root = Path(knowledge["directory"])
+            if not root.is_dir():
+                raise ServiceError("invalid-configuration")
+            if (root / "SKILL.md").exists():
+                raise ServiceError("invalid-configuration")
+            skills = {}
+            pending = [root]
+            try:
+                while pending:
+                    folder = pending.pop()
+                    for entry in os.scandir(folder):
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+                        elif entry.name == "SKILL.md" and entry.is_file(follow_symlinks=False):
+                            skill_id = Path(entry.path).parent.relative_to(root).as_posix()
+                            try:
+                                skills[skill_id] = Path(entry.path).read_text(encoding="utf-8")
+                            except (OSError, UnicodeError):
+                                raise ServiceError("invalid-configuration") from None
+            except OSError:
+                raise ServiceError("invalid-configuration") from None
+            if knowledge.get("ids") is not None:
+                if (len(set(knowledge["ids"])) != len(knowledge["ids"])
+                        or not set(knowledge["ids"]) <= set(skills)):
+                    raise ServiceError("invalid-configuration")
+                knowledge["ids"] = list(knowledge["ids"])
+            else:
+                knowledge["ids"] = sorted(skills)
+            config["skillContents"] = skills
         limits = dict(timeoutMs=120000, requestTimeoutMs=60000, maxAttempts=2, headroomTokens=1024)
         if channel.kind != "generation":
             limits.update(maxTransitions=32, maxQueuedInputs=16, maxModelCalls=12, maxToolCalls=24,
@@ -152,6 +186,19 @@ class AgentServer:
         if config.get("delegation"):
             config["roles"].update({"delegate:" + name: clone(role) for name, role in config["delegation"]["targets"].items()})
         roles = [config["generate"]] if channel.kind == "generation" else config["roles"].values()
+        configuration_models = {}
+        for selector, choices in config.get("configuration", {}).get("conversations", {}).items():
+            for model_key_value in choices.get("model", []):
+                try:
+                    provider_id, model_id = model_key(model_key_value)
+                except ServiceError:
+                    raise ServiceError("invalid-configuration") from None
+                provider = self._providers.get(provider_id)
+                if not provider or not any(candidate["id"] == model_id for candidate in provider["models"]):
+                    raise ServiceError("invalid-configuration")
+                configuration_models[model_key_value] = clone(provider)
+        if configuration_models:
+            config["configurationModels"] = configuration_models
         for role in roles:
             provider_id, model_id = model_key(role["model"])
             provider = self._providers.get(provider_id)
@@ -236,6 +283,8 @@ class AgentServer:
         init = dict(sessionId=session_id, channel=channel, owner=clone(principal), kind=definition.kind,
                     implementationHash=self._implementation_hash, createdAt=now(), config=config)
         changes = [change("init", init)]
+        if "configuration" in config:
+            changes.append(change("configuration", {"values": {}}))
         if definition.kind == "loop":
             changes.append(change("loop", {}))
         if definition.kind == "interactive":
@@ -406,10 +455,21 @@ def _validate_request_identity(record, before, init, records, requests, birth):
             raise ServiceError("corrupt-session", 503)
     config = init.get("config")
     if config:
-        role = config["generate"] if init["kind"] == "generation" else config["roles"].get(owner.get("role"))
-        catalog = next((item for item in role["provider"]["models"] if item["id"] == model_id), None) if role else None
-        if (catalog is None or role["model"] != record["model"] or role["provider"]["id"] != provider_id
-                or record["payload"]["model"] != catalog.get("wireModelId", catalog["id"])):
+        input_record = next((value for key, value in records.items()
+                             if key.startswith("input:") and value.get("submissionId") == owner["submissionId"]), None)
+        selected_config = project_execution_config(config, init["kind"], input_record or {})
+        role_name = "generate" if init["kind"] == "generation" else owner.get("role")
+        role = selected_config["generate"] if init["kind"] == "generation" else selected_config["roles"].get(role_name)
+        expected_model = role["model"] if role else None
+        provider_snapshot = role.get("provider") if role else None
+        catalog = next((item for item in provider_snapshot["models"] if item["id"] == model_id), None) if provider_snapshot else None
+        expected_output = min(4096, role["sampling"]["maxOutputTokens"]) if role and record["purpose"] == "ask" else role["sampling"]["maxOutputTokens"] if role else None
+        payload_output = record["payload"].get("maxOutputTokens")
+        output_mismatch = (payload_output > expected_output if record["purpose"] == "summary" and type(payload_output) is int
+                           else payload_output != expected_output)
+        if (catalog is None or expected_model != record["model"] or provider_snapshot["id"] != provider_id
+                or record["payload"]["model"] != catalog.get("wireModelId", catalog["id"])
+                or ("configuration" in config and output_mismatch)):
             raise ServiceError("corrupt-session", 503)
     if before is not None and any(before.get(field) is not record.get(field) and digest(before.get(field)) != digest(record.get(field)) for field in ("model", "owner", "purpose", "requestRef", "summaryFor", "askCall", "askTarget", "askSources", "sourceCommit")):
         raise ServiceError("corrupt-session", 503)
@@ -834,8 +894,21 @@ class _Stored:
         inputs = self.branch_inputs()
         return inputs[-1] if inputs else None
 
+    def configuration_values(self, head=None):
+        if head:
+            records = self.journal.records.indexes.view(head)
+        elif self.records.get("current"):
+            records = self.journal.records.indexes.view(self.records["current"]["head"])
+        else:
+            records = self.records
+        return clone(records.get("configuration", {}).get("values", {}))
+
+    def execution_config(self, item):
+        return project_execution_config(self.config, self.init["kind"], item)
+
     def access(self, principal, action, input=None, model=None, records=None):
-        sources = [k["source"] for k in self.config["knowledge"]]
+        config = self.execution_config(input) if input else self.config
+        sources = [k["source"] for k in config["knowledge"]]
         if records is None and self.records.get("current"):
             head = self.records["current"]["head"]
             if input and (input.get("terminal") or input.get("branchId") != self.records["current"]["branchId"]):
@@ -843,8 +916,19 @@ class _Stored:
             records = self.journal.records.indexes.view(head)
         records = self.records if records is None else records
         candidates = records.prefix("call:") if hasattr(records, "prefix") else records.items()
-        conversation = delegates.current(self)
-        calls = [c for k, c in candidates if k.startswith("call:") and c.get("evidence") and
+        if action in ("read", "execute", "tool"):
+            for key, prior_input in records.items():
+                retained = (self.init["kind"] == "interactive" and prior_input.get("delivery") == "included")
+                retained |= records is not self.records and self.init["kind"] in ("workflow", "loop")
+                if key.startswith("input:") and retained:
+                    sources.extend("skill:" + skill_id for skill_id in prior_input.get("configurationValues", {}).get("knowledge", []))
+        if action in ("read", "execute", "tool") and input and input.get("inheritedRequestId") and input.get("inheritedHead"):
+            inherited = self.journal.records.indexes.view(input["inheritedHead"])
+            seed = inherited.get("input:" + input["inheritedRequestId"])
+            if seed:
+                sources.extend("skill:" + skill_id for skill_id in seed.get("configurationValues", {}).get("knowledge", []))
+        conversation = delegates.current(self) if action in ("read", "execute", "tool") else None
+        calls = [c for k, c in candidates if action in ("read", "execute", "tool") and k.startswith("call:") and c.get("evidence") and
                  (not conversation or c["conversationKey"] == conversation["key"]) and
                  (self.init["kind"] != "loop" or input and c["submissionId"] == input["submissionId"])]
         if conversation:
@@ -855,8 +939,8 @@ class _Stored:
             spec = self.tool_spec(call["name"], self.records["conversation:" + call["conversationKey"]]["role"])
             sources.extend(spec["sources"])
         access = dict(principal=principal, owner=self.init["owner"], action=action, channel=self.init["channel"], sources=[] if action == "cancel" else sorted(set(sources)))
-        if model or self.init["kind"] == "generation":
-            access["model"] = model if model else self.config["generate"]["model"]
+        if model or action in ("read", "execute") and self.init["kind"] == "generation":
+            access["model"] = model if model else config["generate"]["model"]
         return access, calls
 
     async def _allowed(self, principal, action, input=None, model=None, records=None):
@@ -892,6 +976,26 @@ class _Stored:
             raise ServiceError("forbidden" if result is False else "authorization-unavailable", 403 if result is False else 503)
         if self.server._closed or self.journal.faulted:
             raise ServiceError("server-closed" if self.server._closed else "storage-failed", 503)
+
+    async def _require_configuration(self, principal, action, values, inherited=None):
+        if "configuration" not in self.config:
+            return
+        sources = [item["source"] for item in self.config["knowledge"]]
+        sources.extend("skill:" + skill_id for skill_id in values.get("knowledge", []))
+        if inherited:
+            sources.extend("skill:" + skill_id for skill_id in inherited.get("configurationValues", {}).get("knowledge", []))
+        models = [selection["model"] for selection in values.get("conversations", {}).values() if "model" in selection]
+        default_selector = ("generate" if self.init["kind"] == "generation" else
+                            "main" if self.init["kind"] == "interactive" else None) if action == "execute" else None
+        if default_selector and "model" not in values.get("conversations", {}).get(default_selector, {}):
+            role = self.config["generate"] if default_selector == "generate" else self.config["roles"][default_selector]
+            models.append(role["model"])
+        for model in models or [None]:
+            result = await self.server._allowed(dict(principal=principal, owner=self.init["owner"],
+                                                      channel=self.init["channel"], action=action,
+                                                      sources=sorted(set(sources)), **({"model": model} if model else {})))
+            if result is not True:
+                raise ServiceError("forbidden" if result is False else "authorization-unavailable", 403 if result is False else 503)
 
     async def commit(self, changes):
         return await self.io(self._commit(changes))
@@ -1028,6 +1132,57 @@ class _Stored:
         async with self.storage:
             return await self._active_commit(epoch, request_id, changes, check)
 
+    def _shared_limit(self, item, name):
+        declared = self.config.get("configuration", {}).get("limits", {})
+        if name not in declared:
+            return None
+        return item.get("configurationValues", {}).get("limits", {}).get(name, self.config["limits"][name])
+
+    def _shared_used(self, item, name, proposed=()):
+        submission_id = item["submissionId"]
+        if name == "maxModelCalls":
+            used = sum(1 for key, value in self.records.items()
+                       if key.startswith("request:") and value.get("owner", {}).get("submissionId") == submission_id
+                       and not value.get("replaces"))
+            added = sum(1 for entry in proposed if entry["id"].startswith("request:")
+                        and entry["id"] not in self.records
+                        and entry["value"].get("owner", {}).get("submissionId") == submission_id
+                        and not entry["value"].get("replaces"))
+        else:
+            used = sum(1 for key, value in self.records.items()
+                       if key.startswith("call:") and value.get("submissionId") == submission_id)
+            added = sum(1 for entry in proposed if entry["id"].startswith("call:")
+                        and entry["id"] not in self.records
+                        and entry["value"].get("submissionId") == submission_id)
+        return used + added
+
+    def _halt_after_stop(self):
+        self.epoch += 1
+        self.signal.set()
+        for signal in self.child_signals.values():
+            signal.set()
+        for task in self.child_jobs.values():
+            if task is not asyncio.current_task():
+                task.cancel()
+        if self.job and self.job is not asyncio.current_task():
+            self.job.cancel()
+        self.partial = None
+        self.notify()
+
+    def _root_stop_changes(self, request_id, status, code):
+        item = self.input(request_id)
+        if not item or item.get("terminal") or item.get("stop"):
+            return []
+        stop = {"status": "cancelled", "code": "deadline"} if now() >= item["deadlineAt"] else {"status": status, "code": code}
+        changes = [change("input:" + request_id, {**item, "stop": stop})]
+        if self.init["kind"] == "interactive":
+            changes += [change("input:" + queued["requestId"], {**queued, "delivery": "discarded",
+                        "terminal": {"status": "discarded", "code": stop["code"]}, "terminalAt": now()})
+                        for queued in self.branch_inputs() if queued.get("delivery") == "queued"]
+        if self.init["kind"] == "loop" and code == "authorization-revoked":
+            changes.append(change("loop", {**self.records["loop"], "blocked": code}))
+        return changes
+
     async def _active_commit(self, epoch, request_id, changes, check=None):
         if check is not None:
             check()
@@ -1039,7 +1194,22 @@ class _Stored:
         if deadline <= now():
             await self._save_stop(request_id, "cancelled", "deadline")
             return False
-        await self.commit(changes())
+        proposed = changes()
+        model_limit = self._shared_limit(item, "maxModelCalls")
+        if model_limit is not None and self._shared_used(item, "maxModelCalls", proposed) > model_limit:
+            stop_changes = self._root_stop_changes(request_id, "failed", "model-call-limit")
+            if stop_changes:
+                await self.commit(stop_changes)
+                self._halt_after_stop()
+            return False
+        tool_limit = self._shared_limit(item, "maxToolCalls")
+        if tool_limit is not None and self._shared_used(item, "maxToolCalls", proposed) > tool_limit:
+            stop_changes = self._root_stop_changes(request_id, "failed", "tool-call-limit")
+            if stop_changes:
+                await self.commit([*proposed, *stop_changes])
+                self._halt_after_stop()
+            return False
+        await self.commit(proposed)
         return True
 
     async def block(self, code, epoch=None, request_id=None):
@@ -1100,23 +1270,24 @@ class _Stored:
             return _end_spec(definition) if definition and "end" in definition else None
         return next((t for t in self.config["tools"] if t["name"] == name), None)
 
-    async def effective_tools(self, role, init=None, generation=0):
+    async def effective_tools(self, role, init=None, generation=0, item=None):
         init = init or self.init
         result = []
+        config = self.execution_config(item) if item else init["config"]
         for name in role.get("tools", []):
-            spec = next(t for t in init["config"]["tools"] if t["name"] == name)
-            allowed = await self.server._allowed(dict(principal=init["owner"], owner=init["owner"], action="tool", channel=init["channel"], sources=[k["source"] for k in init["config"]["knowledge"]] + spec["sources"], tool={"name": name}))
+            spec = next(t for t in config["tools"] if t["name"] == name)
+            allowed = await self.server._allowed(dict(principal=init["owner"], owner=init["owner"], action="tool", channel=init["channel"], sources=[k["source"] for k in config["knowledge"]] + spec["sources"], tool={"name": name}))
             if allowed not in (True, False):
                 raise ServiceError("authorization-unavailable", 503)
             if allowed:
                 result.append(name)
         if "end" in role:
-            access = dict(principal=init["owner"], owner=init["owner"], action="tool", channel=init["channel"], sources=[k["source"] for k in init["config"]["knowledge"]], tool={"name": "end"})
+            access = dict(principal=init["owner"], owner=init["owner"], action="tool", channel=init["channel"], sources=[k["source"] for k in config["knowledge"]], tool={"name": "end"})
             allowed = await self.server._allowed(access)
             if allowed is not True:
                 raise ServiceError("tool-permission-denied" if allowed is False else "authorization-unavailable")
             result.append("end")
-        result.extend(delegates.available(init["config"], generation))
+        result.extend(delegates.available(config, generation))
         return result
 
     async def resume(self):
@@ -1158,7 +1329,16 @@ class _Stored:
             return
         self.arm_timer()
         definition = self.server._channels.get(self.init["channel"])
-        roles = [self.config["generate"]] if self.init["kind"] == "generation" else self.config["roles"].values()
+        if self.init["kind"] == "generation":
+            roles = [self.config["generate"]]
+            pending_inputs = [item for item in self.branch_inputs() if not item.get("terminal")]
+        else:
+            roles = list(self.config["roles"].values())
+            pending_inputs = [item for item in self.branch_inputs()
+                              if not item.get("terminal") and item.get("delivery") != "discarded"]
+        for item in pending_inputs:
+            execution = self.execution_config(item)
+            roles.extend([execution["generate"]] if self.init["kind"] == "generation" else execution["roles"].values())
         if (definition is None or definition.kind != self.init["kind"] or self.init["implementationHash"] != self.server._implementation_hash
                 or any(self.server._providers.get(r["provider"]["id"]) != r["provider"] for r in roles)
                 or any(t["name"] != "read_artifact" and (t["name"] not in self.server._tools or self.server._tools[t["name"]].spec != t) for t in self.config["tools"])):
@@ -1254,8 +1434,15 @@ class _Stored:
             c["notes"] = c.get("notes", []) + [dict(before=c["messageCount"], content=f"The preceding turn ended ({old['terminal']['status']}: {old['terminal']['code']}). Its unfinished goal is not a pending instruction. Continue only from the next user input; retained evidence does not grant authorization.")]
         turn_id = uid()
         item = {**item, "delivery": "included", "turnId": turn_id}
+        execution = self.execution_config(item)
+        role = execution["roles"]["main"]
+        coordination = delegates.available(execution, c.get("generation", 0))
+        turn_tools = [name for name in c["tools"] if name in coordination or name == "end" or name in role.get("tools", [])]
+        turn_model_tools = [name for name in c["modelTools"] if name in coordination or name == "end" or name in role.get("modelTools", role.get("tools", []))]
         c.update(ownerSubmissionId=item["submissionId"], material=item["content"],
-                 turn={"id": turn_id, "requestId": item["requestId"], "deadlineAt": item["deadlineAt"], "modelCalls": 0, "toolCalls": 0})
+                 turn={"id": turn_id, "requestId": item["requestId"], "deadlineAt": item["deadlineAt"],
+                       "modelCalls": 0, "toolCalls": 0, "configurationTools": turn_tools,
+                       "configurationModelTools": turn_model_tools})
         return [change("input:" + item["requestId"], item), *self.conversation_changes(c, [{"role": "user", "content": item["content"]}])]
 
     async def save_stop(self, request_id, status, code, epoch=None):
@@ -1268,27 +1455,11 @@ class _Stored:
         if c and c.get("parent"):
             await delegates.stop(self, c["key"], status, code, locked=True)
             return
-        item = self.input(request_id)
-        if not item or item.get("terminal") or item.get("stop"):
+        changes = self._root_stop_changes(request_id, status, code)
+        if not changes:
             return
-        stop = {"status": "cancelled", "code": "deadline"} if now() >= item["deadlineAt"] else {"status": status, "code": code}
-        changes = [change("input:" + request_id, {**item, "stop": stop})]
-        if self.init["kind"] == "interactive":
-            changes += [change("input:" + i["requestId"], {**i, "delivery": "discarded", "terminal": {"status": "discarded", "code": stop["code"]}, "terminalAt": now()}) for i in self.branch_inputs() if i.get("delivery") == "queued"]
-        if self.init["kind"] == "loop" and code == "authorization-revoked":
-            changes.append(change("loop", {**self.records["loop"], "blocked": code}))
         await self.commit(changes)
-        self.epoch += 1
-        self.signal.set()
-        for signal in self.child_signals.values():
-            signal.set()
-        for task in self.child_jobs.values():
-            if task is not asyncio.current_task():
-                task.cancel()
-        if self.job and self.job is not asyncio.current_task():
-            self.job.cancel()
-        self.partial = None
-        self.notify()
+        self._halt_after_stop()
 
     async def finish_stops(self):
         async with self.storage:
@@ -1401,10 +1572,16 @@ class _Stored:
         self.triggering = asyncio.create_task(run())
 
     async def admit_loop(self, content, parsed, workflow, request_id=None):
-        async with self.storage:
-            return await self._admit_loop(content, parsed, workflow, request_id)
+        while True:
+            configuration_values = self.configuration_values()
+            await self._require_configuration(self.init["owner"], "execute", configuration_values)
+            async with self.storage:
+                if configuration_values != self.configuration_values():
+                    continue
+                return await self._admit_loop(content, parsed, workflow, request_id,
+                                              configuration_values=configuration_values)
 
-    async def _admit_loop(self, content, parsed, workflow, request_id=None):
+    async def _admit_loop(self, content, parsed, workflow, request_id=None, *, configuration_values=None):
         loop = clone(self.records["loop"])
         if "stoppedAt" in loop:
             raise ServiceError("loop-stopped", 409)
@@ -1418,8 +1595,13 @@ class _Stored:
         if at + self.config["intervalMs"] > 2**53 - 1:
             raise ServiceError("loop-time-overflow")
         request_id = request_id or f"loop-{at}"
+        configuration_values = self.configuration_values() if configuration_values is None else configuration_values
+        if configuration_values != self.configuration_values():
+            raise ServiceError("configuration-changed", 409)
+        timeout = configuration_values.get("limits", {}).get("timeoutMs", self.config["limits"]["timeoutMs"])
         item = dict(submissionId=uid(), requestId=request_id, content=clone(content), parsed=clone(parsed),
-                    acceptedAt=now(), deadlineAt=now()+self.config["limits"]["timeoutMs"], source="external" if not loop.get("first") else "schedule", scheduledAt=at)
+                    acceptedAt=now(), deadlineAt=now()+timeout, source="external" if not loop.get("first") else "schedule", scheduledAt=at,
+                    configurationValues=configuration_values)
         loop.update(first=loop.get("first", request_id), anchorAt=loop.get("anchorAt", at), nextAt=at+self.config["intervalMs"], active=request_id)
         seq = await self.commit([change("loop", loop), change("input:" + request_id, item), change("workflow:" + item["submissionId"], workflow)])
         return item, seq
@@ -1449,13 +1631,14 @@ class _Stored:
                 raise result
 
 
-    def prepare_request(self, role, messages, owner, tools=()):
+    def prepare_request(self, role, messages, owner, tools=(), configuration=None):
+        configuration = configuration or self.config
         ref = uid()
         catalog = next(m for m in role["provider"]["models"] if m["id"] == model_key(role["model"])[1])
         fixed = dict(model=catalog.get("wireModelId", catalog["id"]), maxOutputTokens=role["sampling"]["maxOutputTokens"])
         if tools:
-            specs = [t for t in self.config["tools"] if t["name"] in tools]
-            specs.extend(delegates.specs(self.config["delegation"]["targets"])[name] for name in tools if name in delegates.SYSTEM_TOOLS)
+            specs = [t for t in configuration["tools"] if t["name"] in tools]
+            specs.extend(delegates.specs(configuration["delegation"]["targets"])[name] for name in tools if name in delegates.SYSTEM_TOOLS)
             if "end" in tools:
                 specs.append(_end_spec(role))
             fixed["tools"] = [{k: t[k] for k in ("name", "description", "parameters")} for t in specs]
@@ -1466,7 +1649,9 @@ class _Stored:
             payload, appended = {**fixed, "history": messages}, []
         candidate = overlay(self.records, appended)
         estimate = estimate_input_tokens(read_payload(candidate, payload))
-        if isinstance(messages, list) and estimate >= self.server._budget(role, self.config["limits"])[0]:
+        input_record = next((item for item in self.inputs() if item.get("submissionId") == owner.get("submissionId")), None)
+        limits = self.execution_config(input_record)["limits"] if input_record else self.config["limits"]
+        if isinstance(messages, list) and estimate >= self.server._budget(role, limits)[0]:
             raise ServiceError("context-budget")
         return dict(requestRef=ref, model=role["model"], payload=payload, estimatedInputTokens=estimate, owner=owner, purpose="answer"), appended
 
@@ -1474,8 +1659,11 @@ class _Stored:
         return sorted([v for k, v in self.records.items() if k.startswith("attempt:") and v["requestRef"] == ref], key=lambda a: a["number"])
 
     async def sample(self, key, role, request_id, epoch):
-        limits = self.config["limits"]
+        limits = self.execution_config(self.input(request_id))["limits"]
         while await self.execution_allowed(epoch, request_id, role["model"], self.records[key]["owner"]["deadlineAt"]):
+            if self.server._providers.get(role["provider"]["id"]) != role["provider"]:
+                await self.block("implementation-unavailable", epoch, request_id)
+                return
             request = self.records[key]
             if request.get("replacedBy"):
                 key = "request:" + request["replacedBy"]
@@ -1572,10 +1760,12 @@ class _Stored:
     async def generation(self, request_id, epoch):
         if not await self.execution_allowed(epoch, request_id):
             return
-        item, role = self.input(request_id), self.config["generate"]
+        item = self.input(request_id)
+        execution = self.execution_config(item)
+        role = execution["generate"]
         key = "request:g:" + item["submissionId"]
         if key not in self.records:
-            request, appended = self.prepare_request(role, _messages(self.config, role, material=item["rendered"]), dict(deadlineAt=item["deadlineAt"], submissionId=item["submissionId"]))
+            request, appended = self.prepare_request(role, _messages(execution, role, material=item["rendered"]), dict(deadlineAt=item["deadlineAt"], submissionId=item["submissionId"]), configuration=execution)
             await self.active_commit(epoch, request_id, lambda: [change(key, request), *appended])
         result = await self.sample(key, role, request_id, epoch)
         if result and await self.execution_allowed(epoch, request_id):
@@ -1595,7 +1785,7 @@ class _Stored:
         self.finish_round(changes)
         await self.active_commit(epoch, request_id, lambda: changes)
 
-    def model_history(self, c):
+    def model_history(self, c, *, prefix=None, replace_prefix_count=0):
         history = dict(id=c["id"], count=c["messageCount"], ref=c["historyRef"])
         if self.records.get("current"):
             history.update(branchId=self.records["current"]["branchId"], head=self.records["current"]["head"])
@@ -1603,6 +1793,9 @@ class _Stored:
             history["notes"] = clone(c["notes"])
         if c.get("compaction"):
             history["compaction"] = c["compaction"]
+        if prefix is not None:
+            history["configurationPrefix"] = clone(prefix)
+            history["replacePrefixCount"] = replace_prefix_count
         return history
 
     async def investigate(self, conversation_key, request_id, epoch):
@@ -1617,7 +1810,7 @@ class _Stored:
 
     async def _investigate(self, conversation_key, request_id, epoch):
         key = "conversation:" + conversation_key
-        limits = self.config["limits"]
+        limits = self.execution_config(self.input(request_id))["limits"]
         while self.live(epoch, request_id):
             c = self.records[key]
             if c["turn"].get("terminal"):
@@ -1627,7 +1820,8 @@ class _Stored:
             if now() >= c["turn"]["deadlineAt"]:
                 await self.save_stop(request_id, "cancelled", "deadline", epoch)
                 return
-            role = self.config["roles"][c["role"]]
+            execution = self.execution_config(self.input(request_id))
+            role = execution["roles"][c["role"]]
             if await delegates.consume(self, conversation_key, request_id, epoch):
                 continue
             if c["turn"].get("batch"):
@@ -1672,7 +1866,15 @@ class _Stored:
                     raise ServiceError("model-call-limit")
                 owner = dict(conversationKey=conversation_key, turnId=c["turn"]["id"], role=c["role"],
                              deadlineAt=c["turn"]["deadlineAt"], submissionId=self.input(request_id)["submissionId"])
-                request, appended = self.prepare_request(role, self.model_history(c), owner, c["modelTools"])
+                history = self.model_history(c)
+                selected_model_tools = c["turn"].get("configurationModelTools", c["modelTools"])
+                if "configuration" in self.config and self.init["kind"] == "interactive" and conversation_key == "main":
+                    prefix = _messages(execution, role, selected_model_tools)
+                    if execution.get("delegation"):
+                        prefix[0]["content"] += f"\n\nYour conversation ID is {c['id']}; generation {c.get('generation', 0)}."
+                    history = self.model_history(c, prefix=prefix,
+                                                  replace_prefix_count=1+len(self.config["knowledge"]))
+                request, appended = self.prepare_request(role, history, owner, selected_model_tools, execution)
                 if self.init["kind"] == "interactive" and conversation_key == "main":
                     request["messageId"] = uid()
                 request_key = "request:" + request["requestRef"]
@@ -1748,7 +1950,7 @@ class _Stored:
 
     async def compact(self, key, role, request_id, epoch):
         source = self.records[key]
-        limits = self.config["limits"]
+        limits = self.execution_config(self.input(request_id))["limits"]
         remaining = source.get("attemptLimit", limits["maxAttempts"]) - len(self.attempts(source["requestRef"]))
         if remaining <= 0:
             raise ServiceError("context-budget")
@@ -1757,7 +1959,11 @@ class _Stored:
         if span is None:
             if source.get("compactionAttempted"):
                 raise ServiceError("context-budget")
-            selected = select_range(self.records, source["payload"], 1+len(self.config["knowledge"]), source["owner"]["turnId"], self.server._budget(role, limits)[1], estimate_input_tokens)
+            execution = self.execution_config(self.input(request_id))
+            fixed_end = (1+len(self.config["knowledge"])
+                         if self.init["kind"] == "interactive" and source["owner"].get("conversationKey") == "main"
+                         else 1+len(execution["knowledge"]))
+            selected = select_range(self.records, source["payload"], fixed_end, source["owner"]["turnId"], self.server._budget(role, limits)[1], estimate_input_tokens)
             if selected is None:
                 raise ServiceError("context-budget")
             payload = summary_payload(self.records, source["payload"], selected)
@@ -1809,7 +2015,8 @@ class _Stored:
                     await self.investigate(active["key"], request_id, epoch)
                 else:
                     request = self.records[active["ref"]]
-                    result = await self.sample(active["ref"], self.config["roles"][request["owner"]["role"]], request_id, epoch)
+                    execution = self.execution_config(self.input(request_id))
+                    result = await self.sample(active["ref"], execution["roles"][request["owner"]["role"]], request_id, epoch)
                     if result and (result["stop"] != "stop" or result.get("toolCalls")):
                         raise ServiceError("truncated-output" if result["stop"] == "length" else "unexpected-tool-call")
             if not await self.execution_allowed(epoch, request_id):
@@ -1859,10 +2066,14 @@ class _Stored:
             await self.tool_message(ref, f"Tool error: {code}.", "failed", request_id, epoch, code, status)
             if call["name"] == "end" and code == "tool-permission-denied":
                 raise ServiceError(code)
-        if call["name"] == "conversation_create" and self.config.get("delegation") and c.get("generation", 0) >= self.config["delegation"]["maxGeneration"]:
+        execution = self.execution_config(self.input(request_id))
+        if call["name"] == "conversation_create" and execution.get("delegation") and c.get("generation", 0) >= execution["delegation"]["maxGeneration"]:
             await fail("delegation-generation-limit")
             return
-        if not spec or call["name"] not in c["tools"] or call["name"] not in c["modelTools"] or not tool and call["name"] not in ("read_artifact", "end", *delegates.SYSTEM_TOOLS):
+        turn = c.get("turn", {})
+        allowed_tools = turn.get("configurationTools", c["tools"])
+        visible_tools = turn.get("configurationModelTools", c["modelTools"])
+        if not spec or call["name"] not in allowed_tools or call["name"] not in visible_tools or not tool and call["name"] not in ("read_artifact", "end", *delegates.SYSTEM_TOOLS):
             await fail("tool-not-allowed")
             return
         if now() >= call["deadlineAt"]:
@@ -1921,7 +2132,7 @@ class _Stored:
             if call["attempts"] and spec["replay"] != "safe":
                 await fail("external-outcome-unknown")
                 return
-            limits = self.config["limits"]
+            limits = self.execution_config(self.input(request_id))["limits"]
             if call["attempts"] >= limits["maxToolAttempts"] or call["attempts"] and c["turn"]["toolCalls"] >= limits["maxToolCalls"]:
                 await fail("tool-attempt-limit")
                 return
@@ -2115,7 +2326,9 @@ class WorkflowContext:
         if len(key) > 64 or not isinstance(material, str) or not material.strip() or type(deadline) is not int:
             raise ServiceError("invalid-workflow-call")
         stored = self._stored
-        role = stored.config["roles"].get(role_name)
+        input_record = stored.input(self._request_id)
+        execution = stored.execution_config(input_record)
+        role = execution["roles"].get(role_name)
         if not role:
             raise ServiceError("invalid-workflow-call")
         if kind == "conversation" and "end" not in role:
@@ -2149,7 +2362,7 @@ class WorkflowContext:
         if not await stored.execution_allowed(self._epoch, self._request_id, role["model"]):
             raise ServiceError("stale-invocation", 503)
         try:
-            tools = await stored.effective_tools(role) if kind == "conversation" else []
+            tools = await stored.effective_tools(role, item=input_record) if kind == "conversation" else []
         except ServiceError as error:
             if kind == "conversation" and error.code == "authorization-unavailable":
                 await stored.block(error.code, self._epoch, self._request_id)
@@ -2159,14 +2372,15 @@ class WorkflowContext:
             await stored.save_stop(self._request_id, "cancelled", "deadline", self._epoch)
             raise ServiceError("deadline")
         if kind == "request":
-            record, messages = stored.prepare_request(role, _messages(stored.config, role, material=material), dict(role=role_name, material=material, revision=self._revision, deadlineAt=deadline, submissionId=stored.input(self._request_id)["submissionId"]))
+            record, messages = stored.prepare_request(role, _messages(execution, role, material=material), dict(role=role_name, material=material, revision=self._revision, deadlineAt=deadline, submissionId=input_record["submissionId"]), configuration=execution)
         else:
             visible = [name for name in role.get("modelTools", role.get("tools", [])) if name in tools] + [name for name in tools if name in delegates.SYSTEM_TOOLS or name == "end"]
             record = dict(id=uid(), key=prefix, role=role_name, material=material, revision=self._revision,
-                          ownerSubmissionId=stored.input(self._request_id)["submissionId"], tools=tools, modelTools=visible, messageCount=0, generation=0,
-                          turn={"id": uid(), "requestId": self._request_id, "deadlineAt": deadline, "modelCalls": 0, "toolCalls": 0})
-            messages = _messages(stored.config, role, visible, material)
-            if stored.config.get("delegation"):
+                          ownerSubmissionId=input_record["submissionId"], tools=tools, modelTools=visible, messageCount=0, generation=0,
+                          turn={"id": uid(), "requestId": self._request_id, "deadlineAt": deadline, "modelCalls": 0, "toolCalls": 0,
+                                "configurationTools": clone(tools), "configurationModelTools": clone(visible)})
+            messages = _messages(execution, role, visible, material)
+            if execution.get("delegation"):
                 messages[0]["content"] += f"\n\nYour conversation ID is {record['id']}; generation 0."
             entries = stored.conversation_changes(record, messages)
             record, messages = entries[0]["value"], entries[1:]
@@ -2195,7 +2409,7 @@ class WorkflowContext:
         if self._changed or not self._settled():
             raise ServiceError("workflow-unsettled")
         stored = self._stored
-        if self._revision >= stored.config["limits"]["maxTransitions"]:
+        if self._revision >= stored.execution_config(stored.input(self._request_id))["limits"]["maxTransitions"]:
             raise ServiceError("workflow-transition-limit")
         checkpoint = clone(checkpoint)
         definition = stored.server._channels[stored.init["channel"]]
@@ -2270,6 +2484,142 @@ class Session:
         await self._stored._require(self._principal, "read", item)
         return view
 
+    def _configuration_view(self, records=None):
+        stored = self._stored
+        declaration = stored.config.get("configuration", {})
+        options = clone(declaration)
+        for choices in options.get("conversations", {}).values():
+            if "instructions" in choices:
+                choices["instructions"] = {key: {"label": value.get("label", key)}
+                                            for key, value in choices["instructions"].items()}
+        if "knowledge" in options:
+            options["knowledge"] = clone(options["knowledge"].get("ids", []))
+        if records is None and stored.records.get("current"):
+            records = stored.journal.records.indexes.view(stored.records["current"]["head"])
+        values = (records or stored.records).get("configuration", {}).get("values", {})
+        result = dict(sessionId=self.session_id, commitSeq=stored.journal.seq,
+                      options=options, values=clone(values))
+        current = stored.records.get("current")
+        if current:
+            result["branchId"] = current["branchId"]
+        return result
+
+    def _validate_configuration(self, values):
+        declaration = self._stored.config.get("configuration", {})
+        invalid = ServiceError("invalid-configuration")
+        if not isinstance(values, dict) or set(values) - set(declaration):
+            raise invalid
+        conversations = values.get("conversations", {})
+        if not isinstance(conversations, dict) or set(conversations) - set(declaration.get("conversations", {})):
+            raise invalid
+        for selector, selection in conversations.items():
+            available = declaration["conversations"][selector]
+            if not isinstance(selection, dict) or set(selection) - set(available):
+                raise invalid
+            for field, selected in selection.items():
+                choices = available[field]
+                if field == "instructions":
+                    if not isinstance(selected, str) or selected not in choices:
+                        raise invalid
+                elif field in ("model", "tools"):
+                    if field == "model":
+                        if not isinstance(selected, str) or selected not in choices:
+                            raise invalid
+                    elif (not isinstance(selected, list) or any(not isinstance(name, str) for name in selected)
+                          or len(set(selected)) != len(selected)
+                          or not set(selected) <= set(choices)):
+                        raise invalid
+                else:
+                    if type(selected) is not int or not choices["min"] <= selected <= choices["max"]:
+                        raise invalid
+            if "maxOutputTokens" in selection or "model" in selection:
+                base = self._stored.config["generate"] if selector == "generate" and self._stored.init["kind"] == "generation" else self._stored.config["roles"][selector]
+                role = clone(base)
+                model_id = model_key(role["model"])[1]
+                output = selection.get("maxOutputTokens", role["sampling"]["maxOutputTokens"])
+                if "model" in selection:
+                    _, model_id = model_key(selection["model"])
+                    role["model"] = selection["model"]
+                    role["provider"] = clone(self._stored.config["configurationModels"][selection["model"]])
+                catalog = next(model for model in role["provider"]["models"] if model["id"] == model_id)
+                if output > catalog["maxOutputTokens"]:
+                    raise invalid
+                role["sampling"]["maxOutputTokens"] = output
+                try:
+                    self._stored.server._budget(role, {**self._stored.config["limits"], **values.get("limits", {})})
+                except ServiceError:
+                    raise invalid from None
+        limits = values.get("limits", {})
+        if not isinstance(limits, dict) or set(limits) - set(declaration.get("limits", {})):
+            raise invalid
+        for key, selected in limits.items():
+            bounds = declaration["limits"][key]
+            if type(selected) is not int or not bounds["min"] <= selected <= bounds["max"]:
+                raise invalid
+        delegation = values.get("delegation", {})
+        if not isinstance(delegation, dict) or set(delegation) - set(declaration.get("delegation", {})):
+            raise invalid
+        for key, selected in delegation.items():
+            choices = declaration["delegation"][key]
+            if key == "targets":
+                if (not isinstance(selected, list) or any(not isinstance(name, str) for name in selected)
+                        or len(set(selected)) != len(selected)
+                        or not set(selected) <= set(choices)):
+                    raise invalid
+            elif type(selected) is not int or not choices["min"] <= selected <= choices["max"]:
+                raise invalid
+        if "knowledge" in values:
+            available = declaration.get("knowledge", {}).get("ids", [])
+            selected = values["knowledge"]
+            if (not isinstance(selected, list) or any(not isinstance(skill_id, str) for skill_id in selected)
+                    or len(set(selected)) != len(selected)
+                    or not set(selected) <= set(available)):
+                raise invalid
+
+    async def configuration(self):
+        stored = self._stored
+        await stored._base_read(self._principal)
+        current = stored.records.get("current")
+        records = stored.journal.records.indexes.view(current["head"]) if current else stored.records
+        return self._configuration_view(records)
+
+    async def configure(self, *, values, branch_id=None):
+        stored = self._stored
+        if not isinstance(values, dict) or "configuration" not in stored.config and values:
+            raise ServiceError("invalid-configuration")
+        self._validate_configuration(values)
+        if branch_id is not None and not isinstance(branch_id, str):
+            raise ServiceError("invalid-branch-id")
+        current = stored.records.get("current")
+        if current:
+            if branch_id is None:
+                raise ServiceError("invalid-branch-id")
+            if branch_id != current["branchId"]:
+                raise ServiceError("stale-branch", 409)
+        epoch = stored.epoch
+        await stored._require(self._principal, "configure")
+        await stored._require_configuration(self._principal, "configure", values)
+        if stored.server._closed or stored.journal.faulted or epoch != stored.epoch:
+            raise ServiceError("server-closed" if stored.server._closed else "storage-failed" if stored.journal.faulted else "session-blocked", 503)
+        async with stored.storage:
+            if stored.server._closed or stored.journal.faulted or epoch != stored.epoch:
+                raise ServiceError("server-closed" if stored.server._closed else "storage-failed" if stored.journal.faulted else "session-blocked", 503)
+            await stored.repair()
+            if stored.server._closed or stored.journal.faulted or epoch != stored.epoch:
+                raise ServiceError("server-closed" if stored.server._closed else "storage-failed" if stored.journal.faulted else "session-blocked", 503)
+            current = stored.records.get("current")
+            if current and branch_id != current["branchId"]:
+                raise ServiceError("stale-branch", 409)
+            current_records = stored.journal.records.indexes.view(current["head"]) if current else stored.records
+            previous = current_records.get("configuration", {"values": {}})
+            normalized = clone(values)
+            if previous.get("values", {}) == normalized:
+                result = self._configuration_view(current_records)
+            else:
+                await stored.commit([change("configuration", {"values": normalized})])
+                result = self._configuration_view()
+        return result
+
     async def submit(self, *, request_id, content=_ABSENT, branch_id=None, continuation=False, mode=None):
         identifier(request_id, "request")
         stored = self._stored
@@ -2308,10 +2658,12 @@ class Session:
         if stored.init["kind"] != "interactive" and stored.branch_inputs():
             raise ServiceError("input-limit", 409)
         definition = stored.server._channels[stored.init["channel"]]
+        inherited_configuration_input = None
         try:
             if continuation:
                 source = stored.journal.records.indexes.view(seed["head"])
                 original = source["input:" + seed["requestId"]]
+                inherited_configuration_input = original
                 content, parsed = clone(original["content"]), clone(original["parsed"])
                 checkpoint = source[seed["workflowKey"]]
                 workflow = dict(checkpoint=clone(checkpoint["checkpoint"]), progress=clone(checkpoint["progress"]), revision=0, inheritedHead=seed["head"])
@@ -2337,6 +2689,8 @@ class Session:
             raise
         except Exception:
             raise ServiceError("invalid-input") from None
+        configuration_values = stored.configuration_values()
+        await stored._require_configuration(self._principal, "execute", configuration_values, inherited_configuration_input)
         await stored._require(self._principal, "execute", stored.active())
         async with stored.storage:
             # Duplicate admission wins over a changed body or deployment configuration.
@@ -2346,16 +2700,20 @@ class Session:
                 raise ServiceError("stale-branch", 409)
             if epoch != stored.epoch or not stored.ready or stored.server._closed:
                 raise ServiceError("session-blocked", 503)
+            if configuration_values != stored.configuration_values():
+                raise ServiceError("configuration-changed", 409)
             if stored.init["kind"] != "interactive" and stored.branch_inputs():
                 raise ServiceError("input-limit", 409)
             if stored.init["kind"] == "loop":
-                item, seq = await stored._admit_loop(content, parsed, workflow, request_id)
+                item, seq = await stored._admit_loop(content, parsed, workflow, request_id, configuration_values=configuration_values)
             else:
-                item = dict(submissionId=uid(), requestId=request_id, content=content, parsed=parsed, acceptedAt=now(), deadlineAt=now()+stored.config["limits"]["timeoutMs"])
+                timeout = configuration_values.get("limits", {}).get("timeoutMs", stored.config["limits"]["timeoutMs"])
+                item = dict(submissionId=uid(), requestId=request_id, content=content, parsed=parsed, acceptedAt=now(), deadlineAt=now()+timeout, configurationValues=configuration_values)
                 if branch_id:
                     item["branchId"] = branch_id
                 if continuation:
                     item["inheritedHead"] = seed["head"]
+                    item["inheritedRequestId"] = seed["requestId"]
                 if rendered is not None:
                     item["rendered"] = rendered
                 changes = [change("input:" + request_id, item)]

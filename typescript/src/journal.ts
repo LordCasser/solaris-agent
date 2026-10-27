@@ -53,7 +53,10 @@ type State={usage:UsageFacts;records:ReadonlyMap<string,unknown>;version:RecordT
 const empty=():State=>({usage:emptyUsageFacts(),records:new RecordTree(),version:new RecordTree(),seq:0,nodes:new RecordTree(),branches:new RecordTree(),receipts:new RecordTree(),inputHeads:new RecordTree()});
 function forkRecords(records:RecordTree<unknown>):RecordTree<unknown>{
   const init=records.get('init') as {kind:string};
-  return init.kind==='workflow'?new RecordTree<unknown>().set('init',init):records;
+  if(init.kind!=='workflow')return records;
+  let next=new RecordTree<unknown>().set('init',init);
+  if(records.has('configuration'))next=next.set('configuration',records.get('configuration'));
+  return next;
 }
 function apply(state:State,row:Row,validate?:Validate,create=false){
   if(row.version!==1||row.seq!==state.seq+1||!Array.isArray(row.changes))throw corrupt();

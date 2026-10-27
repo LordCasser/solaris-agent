@@ -5,6 +5,7 @@
 - [架构](architecture.md)：模块职责、trait 与 `Arc` 所有权、Tokio 任务、同步存储、协议适配和后续债务。
 - [开发与验证](development.md)：装配入口、验证命令、失败路径测试与产物清理。
 - [Timeline 分支与索引](timeline-branches.md)：rewind、Arc 共享历史、阻塞提交与原生验证。
+- [会话配置](../openspec/specs/native-runtime/spec.md#requirement-rust-会话配置入口)：配置声明、持久默认值与每次接纳的冻结选择遵循根 [session-configuration](../../openspec/specs/session-configuration/spec.md) 合同。
 - [Journal 候选与写集校验](journal-candidate-validation.md)：D-J01 测量、旧引用完整回退、冷 oracle 和原子发布。
 - [模型身份与用量](model-identity-and-usage.md)：已实现的 provider/model、Attempt 确认与共享快照统计。
 - [共享快照验收归档](../openspec/changes/archive/2026-10-26-share-record-snapshots/tasks.md)：不可变记录共享、失败不发布与授权/取消竞争的本地验证。

@@ -10,6 +10,23 @@
 | add-loop-channel / loop-channel | 同上 | 已实现；回归通过 | 已实现；回归通过 |
 | add-blocking-compaction / tool-conversations 增量 | 同上 | 已实现；回归通过 | 已实现；回归通过 |
 | add-supervised-delegation / conversation-delegation | 已实现；283 项回归及 tarball 消费通过 | 已实现；384 项回归及双 wheel 消费通过 | 已实现；默认 151 / MCP 156 项及双 crate 消费通过 |
+| add-session-configuration / session-configuration | 已实现；315 项及 tarball 消费通过 | 已实现；411 项及默认/MCP wheel 消费通过 | 已实现；默认 171 / MCP 176 项及 crate 消费通过 |
+
+## 会话受限配置与输入树预算（2026-10-27）
+
+[共同合同](../openspec/specs/session-configuration/spec.md) 定义 channel 显式开放的 conversation 指令预设、模型、输出预算、工具、输入预算、委派限制和 skills。GET/PUT `/configuration` 只返回选项及选择元数据，configure 独立授权。会话默认值随分支保存，已接纳输入和其子项、ask、压缩、重试及恢复沿用原冻结选择。新 session 读取最新 SKILL.md，既有 session 使用原目录快照，删除源目录后仍能恢复。
+
+| 实现 | 最终回归 | 实际分发产物消费 |
+|---|---|---|
+| TypeScript | `npm test` **315 项**，含配置专项 **19 项**；类型构建通过 | tarball **1 项**，源码外安装、默认无 MCP 与显式 MCP；完整配置 fixture 结果断言通过 |
+| Python | pytest **411 项** | sdist→wheel，默认和 MCP extra 均在源码外新 venv 消费，完整配置 fixture 结果断言通过 |
+| Rust | 默认 **171 项**／MCP **176 项**，含 3 项 doctest；examples 构建及 fmt 通过 | 实际 crate 解包至源码外，默认/MCP 消费及完整配置 fixture 结果断言通过 |
+
+对抗审查修复并验证：配置读写权限分离；更新未来默认值不依赖旧模型或历史工具成果权限；关闭/恢复期间的更新不能越过提交资格；排队输入冻结；主 conversation 工具出生上限和配置重置；创建提示与实际调用使用同一代数限制；delegate、workflow 直接请求和 ask 使用所属输入模型、预算及技能正文；当前及历史技能来源继续参与执行/读取授权。共享模型／工具额度从原请求与 ToolCall 事实派生，最后额度竞争、超额工具不执行、根输入停止、配对回执和冷恢复均有受控验证。
+
+同轮共同回归：[HTTP](../scripts/check-http-contract.py) 15 组、[workflow](../scripts/check-workflow-contract.py) 15 组、[timeline](../scripts/check-timeline-contract.py) 4 组、[Journal](../scripts/check-journal-contract.py) 8 组、[模型/用量](../scripts/check-model-usage-contract.py) 23 组、[委派](../scripts/check-delegation-contract.py) 4 组，合计 **69 组**。新增[配置检查](../scripts/check-configuration-contract.py)比较队列冻结、整树模型额度和整树工具额度三个场景，三语言结果一致；共同检查及实际包消费均断言真实公开 API/协议结果。配置检查已接入 CI，没有宣称远端 CI 已运行。
+
+根合同、语言约束和实现同步完成；[change](../openspec/changes/archive/2026-10-27-add-session-configuration/tasks.md) 归档。整体、三语言包及 11 项共同 schema 保持首次正式发布前的 **0.1.0**；没有发布 registry，也不提供旧内部日志自动迁移。验证范围为受控模型、本机/MCP 与本地进程恢复，未扩大真实 provider 联调范围。完成共同检查后清理本项目 Rust target，释放 **5.5 GiB**，保留锁文件和全局缓存。
 
 ## 父子 conversation 委派（2026-10-27）
 

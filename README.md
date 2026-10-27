@@ -28,6 +28,7 @@
 | 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
 |---|---|---|---|
 | `0.1.0` | `session-service` | `0.1.0` | [session、输入、查询与观察的共同数据及语义](openspec/specs/session-service/spec.md) |
+| `0.1.0` | `session-configuration` | `0.1.0` | [有限配置选项、skills 目录选择、输入冻结与共享执行预算](openspec/specs/session-configuration/spec.md) |
 | `0.1.0` | `generation-channel` | `0.1.0` | [generation channel 的共同定义、输入输出约束](openspec/specs/generation-channel/spec.md) |
 | `0.1.0` | `workflow-channel` | `0.1.0` | [workflow 定义、必备 end、工具事实读取、检查点与进度](openspec/specs/workflow-channel/spec.md) |
 | `0.1.0` | `interactive-channel` | `0.1.0` | [interactive channel 的共同定义、消息历史与正文事件](openspec/specs/interactive-channel/spec.md) |
@@ -49,6 +50,8 @@ schema 版本目前由规格和本表声明，不新增 HTTP/SSE 的 `schemaVers
 业务项目独立管理 channel、提示词、输入输出校验、工具、IAM 和部署，通过所选语言的公开包入口装配核心。SDK 负责持久接纳、调度、上下文、观察、停止与恢复。业务项目不复制 runtime 源码，也不依赖内部日志、队列或记录类型；核心更新通过更新包版本、锁文件及重新部署采用。
 
 workflow 与 interactive 共用父子 conversation 委派，loop 继承 workflow 能力。channel 配置 `delegation.targets`、`maxGeneration` 和 `maxChildren`；父级使用 create/observe/cancel 管理多个并行子项，以 ask/send 问询或补充材料。`observe(wait=true)` 挂起原工具调用，等待期间不采样、不占模型或外部工具许可。权限只能沿父子关系收紧，创建代数在工具装配和实际提交两处检查。
+
+channel 可通过 `configuration` 声明公开选择：特定 conversation 的指令预设、模型、输出预算和工具，以及输入预算、委派限制与 skills。GET/PUT session 的 `/configuration` 资源只返回声明选项和选择值；输入接纳后固定配置，排队、委派和恢复均沿用原选择。开放的模型／工具调用预算由该输入及全部子项共享。`knowledge` 选择器使用宿主 skills 根目录下的相对目录 ID，如 `software-engineer/archtecture`；宿主路径、指令及技能正文不公开。接口与失败规则见[共同合同](openspec/specs/session-configuration/spec.md)。
 
 初始版本的公共入口：TypeScript 通过 `createAgentServer` 创建服务，`AgentServer`、`Session`、`Submission` 为类型入口；Python 运行态属性使用私有约定；Rust 从 crate 根导入支持的类型和函数，`journal`、`history` 等内部模块不公开。具体安装和装配示例见 [TypeScript](typescript/README.md)、[Python](python/README.md)、[Rust](rust/README.md)。
 

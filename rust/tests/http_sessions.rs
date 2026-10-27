@@ -32,6 +32,7 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 struct Controls {
     current_id: std::sync::Mutex<String>,
     readable: AtomicBool,
+    configure_only: AtomicBool,
     auth_calls: AtomicUsize,
     flip_after_first: AtomicBool,
 }
@@ -40,6 +41,7 @@ impl Controls {
         Self {
             current_id: std::sync::Mutex::new("owner".into()),
             readable: AtomicBool::new(true),
+            configure_only: AtomicBool::new(false),
             auth_calls: AtomicUsize::new(0),
             flip_after_first: AtomicBool::new(false),
         }
@@ -67,6 +69,9 @@ struct Policy(Arc<Controls>);
 #[async_trait]
 impl Authorizer for Policy {
     async fn authorize(&self, access: Value) -> Authorization {
+        if access["action"] == "read" && self.0.configure_only.load(Ordering::SeqCst) {
+            return Authorization::Denied;
+        }
         if access["action"] == "read"
             && access["sources"]
                 .as_array()
@@ -120,7 +125,7 @@ impl Harness {
 }
 
 fn channel() -> solaris_agent::Channel {
-    define_generation_channel(json!({"name":"text","version":"1","knowledge":[{"source":"materials","text":"private knowledge"}],"generate":{"model":"model/text","instructions":"Answer from the supplied material.","sampling":{"maxOutputTokens":50}}}),Arc::new(OutputHandler)).unwrap()
+    define_generation_channel(json!({"name":"text","version":"1","knowledge":[{"source":"materials","text":"private knowledge"}],"generate":{"model":"model/text","instructions":"Answer from the supplied material.","sampling":{"maxOutputTokens":50}},"configuration":{"conversations":{"generate":{"instructions":{"short":{"label":"Short","value":"Answer briefly."}}}}}}),Arc::new(OutputHandler)).unwrap()
 }
 struct OutputHandler;
 #[async_trait]
@@ -277,6 +282,57 @@ async fn session_routes_return_created_accepted_duplicate_ok_and_location() {
     assert_eq!(
         within(handle.submission("q").wait()).await.unwrap()["status"],
         "completed"
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn configuration_put_requires_configure_without_requiring_read() {
+    let h = harness(None).await;
+    let c = client();
+    let sid = Uuid::new_v4().to_string();
+    assert_eq!(make_session(&c, &h.base, &sid).await.status(), 201);
+    h.controls.configure_only.store(true, Ordering::SeqCst);
+    let path = format!("{}/configuration", route(&h.base, &sid));
+    for response in [
+        c.get(format!("{path}?unexpected=value"))
+            .bearer_auth("token")
+            .send()
+            .await
+            .unwrap(),
+        c.put(format!("{path}?unexpected=value"))
+            .bearer_auth("token")
+            .json(&json!({"values":{}}))
+            .send()
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "invalid-configuration"
+        );
+    }
+    assert_eq!(
+        c.get(&path)
+            .bearer_auth("token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let updated = c
+        .put(&path)
+        .bearer_auth("token")
+        .json(&json!({"values":{"conversations":{"generate":{"instructions":"short"}}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), 200);
+    assert_eq!(
+        updated.json::<Value>().await.unwrap()["values"]["conversations"]["generate"]["instructions"],
+        "short"
     );
     h.close().await;
 }

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import os
+import json
+import runpy
 import shutil
 import subprocess
 import tarfile
@@ -16,9 +18,23 @@ RUST_DIR = Path(__file__).resolve().parents[1]
 TARGET_DIR = RUST_DIR / "target"
 
 
-def run(command: list[str], *, cwd: Path, env: dict[str, str]) -> None:
+def run(
+    command: list[str], *, cwd: Path, env: dict[str, str], capture: bool = False
+) -> str | None:
     print("+", " ".join(command), flush=True)
-    subprocess.run(command, cwd=cwd, env=env, check=True)
+    result = subprocess.run(
+        command,
+        cwd=cwd,
+        env=env,
+        check=True,
+        capture_output=capture,
+        text=capture,
+    )
+    if capture:
+        print(result.stdout, end="", flush=True)
+        print(result.stderr, end="", flush=True)
+        return result.stdout
+    return None
 
 
 def main() -> None:
@@ -59,6 +75,7 @@ def main() -> None:
         (consumer / "tests").mkdir(parents=True)
         (consumer / "examples").mkdir()
         shutil.copyfile(RUST_DIR / "examples" / "delegation_contract.rs", consumer / "examples" / "delegation_contract.rs")
+        shutil.copyfile(RUST_DIR / "examples" / "configuration_contract.rs", consumer / "examples" / "configuration_contract.rs")
         shutil.copyfile(RUST_DIR / "tests" / "public_api.rs", consumer / "tests" / "public_api.rs")
         manifest = consumer / "Cargo.toml"
         manifest.write_text(
@@ -92,6 +109,17 @@ def main() -> None:
             cwd=consumer,
             env=env,
         )
+        output = run(
+            ["cargo", "run", "--manifest-path", str(manifest), "--example", "configuration_contract"],
+            cwd=consumer,
+            env=env,
+            capture=True,
+        )
+        expected = runpy.run_path(
+            str(RUST_DIR.parent / "scripts" / "check-configuration-contract.py")
+        )["EXPECTED"]
+        if json.loads(output or "null") != expected:
+            raise AssertionError("packaged configuration contract output differs from the shared fixture")
         run(
             [
                 "cargo",

@@ -9,7 +9,7 @@
 
 ### Requirement: 连续对话与有界队列
 
-interactive SHALL 使用一个持续主 conversation，历史沿当前分支投影；在空闲时开始下一条有效输入，忙时将 followUp 排队，每次只启动队首一项，不自动合并队列或延长原期限。新输入 SHALL 绑定当前 branchId，后续 turn 使用原锁定配置及该分支的已提交历史，并重新检查材料发送权限；不得只展示历史却将每轮作为无历史的单次生成。没有有效输入时不自行启动业务 turn。rewind 后不继承原队列或截点之后的输入。
+interactive SHALL 使用一个持续主 conversation，历史沿当前分支投影；在空闲时开始下一条有效输入，忙时将 followUp 排队，每次只启动队首一项，不自动合并队列或延长原期限。新输入 SHALL 绑定当前 branchId，后续 turn 使用该输入接纳时锁定的配置及该分支的已提交历史（受限默认选择见 [session-configuration](../session-configuration/spec.md)），并重新检查材料发送权限；不得只展示历史却将每轮作为无历史的单次生成。没有有效输入时不自行启动业务 turn。rewind 后不继承原队列或截点之后的输入。
 
 主 conversation 可按 [conversation-delegation](../conversation-delegation/spec.md) 委派并行子项；该能力不改变主输入 FIFO。子项正文及 delta 不进入主公开流；进入主历史的内部 send 消息 SHALL 带 `senderConversationId` 和来源说明，不冒充外部用户输入。当前主 turn 完成前必须收尾其子项，旧 turn 的 child 不成为下一输入的可控对象。
 

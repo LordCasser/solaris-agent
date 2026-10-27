@@ -67,6 +67,7 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
         (Some(_), Some("inputs"), None, _) => &[Method::GET, Method::POST],
         (Some(_), Some("inputs"), Some(_), None | Some("events")) => &[Method::GET],
         (Some(_), Some("messages" | "usage"), None, None) => &[Method::GET],
+        (Some(_), Some("configuration"), None, None) => &[Method::GET, Method::PUT],
         (Some(_), Some("cancellations" | "rewinds"), None, None) => &[Method::POST],
         (Some(_), Some("safe-points"), None, None) => &[Method::GET],
         _ => &[],
@@ -88,6 +89,9 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
     }
 
     let query = url.query().map(parse_query).unwrap_or_default();
+    if resource == Some("configuration") && !query.is_empty() {
+        return Err(Error::new("invalid-configuration", 400));
+    }
     let Some(session_id) = session_id else {
         let limit = query
             .get("limit")
@@ -101,7 +105,7 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
         return Ok(json_response(StatusCode::OK, value));
     };
 
-    if method == Method::PUT {
+    if method == Method::PUT && resource.is_none() {
         let value = read_object(request).await?;
         require_keys(&value, &[])?;
         let session = state
@@ -124,7 +128,12 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
         return Ok(response);
     }
 
-    let session = if resource == Some("usage") {
+    let session = if resource == Some("configuration") && method == Method::PUT {
+        state
+            .core
+            .open_with_access(channel, session_id, principal.clone(), "configure")
+            .await?
+    } else if resource == Some("usage") {
         if query
             .keys()
             .any(|key| !["requestId", "investigationRef"].contains(&key.as_str()))
@@ -166,6 +175,30 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
                     investigation_ref: query.get("investigationRef").cloned(),
                 })
                 .await?,
+        ));
+    }
+
+    if resource == Some("configuration") {
+        if method == Method::GET {
+            return Ok(json_response(
+                StatusCode::OK,
+                session.configuration().await?,
+            ));
+        }
+        let value = read_object(request).await?;
+        require_keys(&value, &["values", "branchId"])?;
+        let values = value
+            .get("values")
+            .cloned()
+            .ok_or_else(|| Error::new("invalid-configuration", 400))?;
+        let branch_id = match value.get("branchId") {
+            None => None,
+            Some(Value::String(id)) => Some(id.clone()),
+            Some(_) => return Err(Error::new("invalid-branch-id", 400)),
+        };
+        return Ok(json_response(
+            StatusCode::OK,
+            session.configure(values, branch_id).await?,
         ));
     }
 

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -113,6 +114,381 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ServiceError) as error:
             await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="new", content={"prompt": "two"}))
         self.assertEqual(error.exception.code, "input-limit")
+
+    async def test_session_configuration_is_private_metadata_and_atomic(self):
+        channel = define_generation_channel(
+            name="generate", version="1", limits={},
+            generate={**ROLE, "sampling": {"maxOutputTokens": 128}},
+            parse_input=lambda value: value,
+            render_input=lambda value: value["prompt"],
+            read_output=lambda text, _value: {"text": text},
+            configuration={"conversations": {"generate": {
+                "instructions": {"review": {"label": "Review", "value": "private instructions"}},
+                "model": ["model/text"],
+                "maxOutputTokens": {"min": 1, "max": 1024},
+            }}, "limits": {"timeoutMs": {"min": 1000, "max": 120000}}},
+        )
+        server = await self.open_server(channels=[channel])
+        session = await self.create(server)
+        before = await within(session.configuration())
+        self.assertEqual(before["options"]["conversations"]["generate"]["instructions"], {"review": {"label": "Review"}})
+        self.assertNotIn("private instructions", str(before))
+        updated = await within(session.configure(values={"conversations": {"generate": {"instructions": "review"}},
+                                                        "limits": {"timeoutMs": 5000}}))
+        self.assertEqual(updated["values"]["limits"]["timeoutMs"], 5000)
+        with self.assertRaises(ServiceError) as error:
+            await within(session.configure(values={"conversations": {"missing": {"model": "model/text"}}}))
+        self.assertEqual(error.exception.code, "invalid-configuration")
+        self.assertEqual((await within(session.configuration()))["values"], updated["values"])
+        with self.assertRaises(ServiceError) as error:
+            await within(session.configure(values={"knowledge": []}))
+        self.assertEqual(error.exception.code, "invalid-configuration")
+        self.assertEqual((await within(session.configuration()))["values"], updated["values"])
+
+    async def test_session_configuration_combines_model_and_output_before_validation(self):
+        channel = define_generation_channel(
+            name="generate", version="1", limits={},
+            generate={**ROLE, "sampling": {"maxOutputTokens": 800}},
+            parse_input=lambda value: value,
+            render_input=lambda value: value["prompt"],
+            read_output=lambda text, _value: {"text": text},
+            configuration={"conversations": {"generate": {
+                "model": ["model/text", "model/small"],
+                "maxOutputTokens": {"min": 1, "max": 1000},
+            }}},
+        )
+        provider = {**PROVIDER, "models": [
+            {"id": "text", "contextTokens": 8192, "maxOutputTokens": 1024},
+            {"id": "small", "contextTokens": 4096, "maxOutputTokens": 512},
+        ]}
+        server = await self.open_server(channels=[channel], providers=[provider])
+        session = await self.create(server)
+        value = await within(session.configure(values={"conversations": {"generate": {
+            "model": "model/small", "maxOutputTokens": 400,
+        }}}))
+        self.assertEqual(value["values"]["conversations"]["generate"], {"model": "model/small", "maxOutputTokens": 400})
+
+    async def test_unconfigured_session_empty_configuration_is_authorized_noop(self):
+        server = await self.open_server()
+        session = await self.create(server)
+        result = await within(session.configure(values={}))
+        self.assertEqual(result["options"], {})
+        self.assertEqual(result["values"], {})
+
+    async def test_configure_authorization_ignores_retained_tool_sources(self):
+        root = self.data_dir / "configure-skills"
+        (root / "review").mkdir(parents=True)
+        (root / "review" / "SKILL.md").write_text("review material", encoding="utf-8")
+        allow_private = True
+        configure_sources = []
+
+        async def authorize(access):
+            if access["action"] == "configure":
+                configure_sources.append(access["sources"])
+            return allow_private or not any(source in ("private", "skill:review") for source in access["sources"])
+
+        turns = 0
+
+        async def stream(_request):
+            nonlocal turns
+            turns += 1
+            if turns == 1:
+                yield {"type": "result", "text": "", "stop": "tools",
+                       "toolCalls": [{"id": "query-1", "name": "query", "arguments": "{}"}]}
+            else:
+                yield {"type": "result", "text": "answer", "stop": "stop"}
+
+        tool = define_tool(name="query", description="Query private material", parameters={"type": "object"},
+                           sources=["private"], execute=lambda *_: {"data": "evidence"})
+        channel = define_interactive_channel(
+            name="chat", version="1", tools=["query"], conversation=ROLE,
+            configuration={
+                "knowledge": {"directory": str(root)},
+                "conversations": {"main": {"instructions": {"review": {"label": "Review", "value": "private instructions"}}}},
+            },
+        )
+        server = await self.open_server(channels=[channel], tools=[tool], protocol=Protocol(stream), authorize=authorize)
+        session = await self.create(server, "chat")
+        branch_id = (await within(session.view()))["branch"]["branchId"]
+        self.assertEqual(await self.finish(await within(session.submit(branch_id=branch_id, request_id="query", content="query"))),
+                         {"status": "completed", "output": "answer"})
+
+        allow_private = False
+        with self.assertRaises(ServiceError) as error:
+            await within(session.configure(values={"knowledge": ["review"]}, branch_id=branch_id))
+        self.assertEqual(error.exception.code, "forbidden")
+        await within(session.configure(values={"conversations": {"main": {"instructions": "review"}}}, branch_id=branch_id))
+        self.assertEqual(configure_sources[-1], [])
+
+    async def test_configuration_waiter_cannot_commit_after_close(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def authorize(access):
+            if access["action"] == "configure":
+                entered.set()
+                await release.wait()
+            return True
+
+        server = await self.open_server(channels=[generation()], authorize=authorize)
+        session = await self.create(server)
+        task = asyncio.create_task(session.configure(values={}))
+        await within(entered.wait())
+        await within(server.close())
+        release.set()
+        with self.assertRaises(ServiceError) as error:
+            await within(task)
+        self.assertEqual(error.exception.status, 503)
+        self.assertEqual(session._stored.records.get("configuration"), None)
+
+    async def test_rewind_restores_configuration_at_safe_point(self):
+        requests = []
+
+        async def stream(request):
+            requests.append(request["payload"])
+            yield {"type": "result", "text": "answer", "stop": "stop"}
+
+        channel = define_interactive_channel(
+            name="chat", version="1", conversation=ROLE,
+            configuration={"conversations": {"main": {
+                "instructions": {"review": {"label": "Review", "value": "PRIVATE_REVIEW"}},
+            }}},
+        )
+        server = await self.open_server(channels=[channel], protocol=Protocol(stream))
+        session = await self.create(server, "chat")
+        branch_id = (await within(session.view()))["branch"]["branchId"]
+        await within(session.configure(values={"conversations": {"main": {"instructions": "review"}}}, branch_id=branch_id))
+        await self.finish(await within(session.submit(branch_id=branch_id, request_id="first", content="first")))
+        safe = await within(session.safe_points(branch_id=branch_id))
+        point = next(item for item in safe["items"] if item.get("requestId") == "first")
+        await within(session.configure(values={}, branch_id=branch_id))
+        await self.finish(await within(session.submit(branch_id=branch_id, request_id="second", content="second")))
+        expected_head = (await within(session.view()))["branch"]
+        rewind = await within(session.rewind(operation_id=str(uuid4()), point_id=point["pointId"], expected_head=expected_head))
+        self.assertEqual((await within(session.configuration()))["values"], {"conversations": {"main": {"instructions": "review"}}})
+        with self.assertRaises(ServiceError) as error:
+            await within(session.configure(values={}, branch_id=branch_id))
+        self.assertEqual(error.exception.code, "stale-branch")
+        await self.finish(await within(session.submit(branch_id=rewind["branch"]["branchId"], request_id="after-rewind", content="third")))
+        self.assertIn("PRIVATE_REVIEW", json.dumps(requests[-1]["messages"], ensure_ascii=False))
+
+    async def test_workflow_continuation_retains_seed_skill_authorization(self):
+        from solaris_agent import define_workflow_channel
+
+        root = self.data_dir / "continuation-skills"
+        skill = root / "review" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("PRIVATE_SKILL", encoding="utf-8")
+        checkpointed, release = asyncio.Event(), asyncio.Event()
+        allow_skill = True
+
+        async def authorize(access):
+            return allow_skill or not any(source == "skill:review" for source in access["sources"])
+
+        async def advance(checkpoint, context):
+            if checkpoint["stage"] == 0:
+                await context.save({"stage": 1})
+            else:
+                checkpointed.set()
+                await release.wait()
+                await context.finish("done")
+
+        channel = define_workflow_channel(
+            name="flow", version="1", roles={}, initial=lambda _value: {"stage": 0}, advance=advance,
+            read_output=lambda text, _value: {"text": text},
+            configuration={"knowledge": {"directory": str(root)}},
+        )
+        server = await self.open_server(channels=[channel], authorize=authorize)
+        session = await self.create(server, "flow")
+        branch_id = (await within(session.view()))["branch"]["branchId"]
+        await within(session.configure(values={"knowledge": ["review"]}, branch_id=branch_id))
+        submitted = await within(session.submit(branch_id=branch_id, request_id="seed", content="task"))
+        await within(checkpointed.wait())
+        points = await within(session.safe_points(branch_id=branch_id))
+        point = next(item for item in points["items"] if item["kind"] == "workflow-checkpoint")
+        await within(session.abort(branch_id=branch_id))
+        self.assertEqual((await within(submitted.wait()))["status"], "cancelled")
+        new_branch = await within(session.rewind(operation_id=str(uuid4()), point_id=point["pointId"],
+                                                 expected_head=(await within(session.view()))["branch"]))
+        await within(session.configure(values={}, branch_id=new_branch["branch"]["branchId"]))
+        allow_skill = False
+        with self.assertRaises(ServiceError) as error:
+            await within(session.submit(branch_id=new_branch["branch"]["branchId"], request_id="continuation", continuation=True))
+        self.assertEqual(error.exception.code, "forbidden")
+        release.set()
+
+    async def test_session_configuration_skills_freeze_deep_ids_and_ignore_symlinks(self):
+        from solaris_agent import define_generation_channel
+
+        root = self.data_dir / "skills"
+        first = root / "a" / "review" / "SKILL.md"
+        second = root / "b" / "review" / "SKILL.md"
+        first.parent.mkdir(parents=True)
+        second.parent.mkdir(parents=True)
+        first.write_text("private alpha", encoding="utf-8")
+        second.write_text("private beta", encoding="utf-8")
+        outside = self.data_dir / "outside"
+        outside.mkdir()
+        (outside / "SKILL.md").write_text("not discovered", encoding="utf-8")
+        (root / "linked").symlink_to(outside, target_is_directory=True)
+
+        channel = define_generation_channel(
+            name="generate", version="1", limits={},
+            generate={**ROLE, "sampling": {"maxOutputTokens": 128}},
+            parse_input=lambda value: value,
+            render_input=lambda value: value["prompt"],
+            read_output=lambda text, _value: {"text": text},
+            configuration={"knowledge": {"directory": str(root)}},
+        )
+        requests = []
+
+        async def stream(request):
+            requests.append(request)
+            yield {"type": "result", "text": "answer", "stop": "stop"}
+
+        allow_skill = True
+
+        async def authorize(access):
+            return allow_skill or not any(source.startswith("skill:") for source in access["sources"])
+
+        server = await self.open_server(channels=[channel], protocol=Protocol(stream), authorize=authorize)
+        session = await self.create(server)
+        public = await within(session.configuration())
+        self.assertEqual(public["options"]["knowledge"], ["a/review", "b/review"])
+        self.assertNotIn(str(root), str(public))
+        self.assertNotIn("private alpha", str(public))
+        await within(session.configure(values={"knowledge": ["b/review"]}))
+        first.write_text("changed after server creation", encoding="utf-8")
+        accepted = await within(session.submit(request_id="skill-run", content={"prompt": "do it"}))
+        input_record = session._stored.input("skill-run")
+        self.assertEqual(input_record["configurationValues"]["knowledge"], ["b/review"])
+        await self.finish(accepted)
+        messages = requests[0]["payload"]["messages"]
+        self.assertTrue(any("Reference material (skill:b/review)" in item["content"] and "private beta" in item["content"] for item in messages))
+        self.assertFalse(any("changed after server creation" in item.get("content", "") for item in messages))
+        allow_skill = False
+        await within(session.configure(values={}))
+        self.assertEqual((await within(session.configuration()))["values"], {})
+
+    async def test_frozen_skills_restore_without_directory_and_new_sessions_read_latest(self):
+        root = self.data_dir / "lifecycle-skills"
+        skill = root / "review" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("SKILL_VERSION_ONE", encoding="utf-8")
+        data_dir = self.data_dir / "lifecycle-data"
+        channel = define_interactive_channel(
+            name="chat", version="1", conversation=ROLE,
+            configuration={"knowledge": {"directory": str(root)}},
+        )
+        payloads = []
+
+        async def stream(request):
+            payloads.append(request["payload"])
+            yield {"type": "result", "text": "answer", "stop": "stop"}
+
+        server = await self.open_server(channels=[channel], protocol=Protocol(stream), data_dir=data_dir)
+        first_id = str(uuid4())
+        first = await within(server.create_session(channel="chat", session_id=first_id, principal=OWNER))
+        first_branch = (await within(first.view()))["branch"]["branchId"]
+        await within(first.configure(values={"knowledge": ["review"]}, branch_id=first_branch))
+        await self.finish(await within(first.submit(branch_id=first_branch, request_id="first", content="first")))
+        self.assertIn("SKILL_VERSION_ONE", json.dumps(payloads[-1]["messages"]))
+
+        skill.write_text("SKILL_VERSION_TWO", encoding="utf-8")
+        second_id = str(uuid4())
+        second = await within(server.create_session(channel="chat", session_id=second_id, principal=OWNER))
+        second_branch = (await within(second.view()))["branch"]["branchId"]
+        await within(second.configure(values={"knowledge": ["review"]}, branch_id=second_branch))
+        await self.finish(await within(second.submit(branch_id=second_branch, request_id="second", content="second")))
+        self.assertIn("SKILL_VERSION_TWO", json.dumps(payloads[-1]["messages"]))
+
+        await within(server.close())
+        skill.unlink()
+        skill.parent.rmdir()
+        root.rmdir()
+        restored_server = await self.open_server(channels=[channel], protocol=Protocol(stream), data_dir=data_dir)
+        restored = await within(restored_server.open_session(channel="chat", session_id=first_id, principal=OWNER))
+        self.assertEqual((await within(restored.configuration()))["values"], {"knowledge": ["review"]})
+        branch = (await within(restored.view()))["branch"]["branchId"]
+        call_count = len(payloads)
+        self.assertFalse(restored._stored.ready)
+        await within(restored.configure(values={}, branch_id=branch))
+        await within(restored.configure(values={"knowledge": ["review"]}, branch_id=branch))
+        self.assertEqual(len(payloads), call_count)
+        self.assertFalse(restored._stored.ready)
+        await within(restored_server.recover())
+        self.assertTrue(restored._stored.ready, restored._stored.blocked)
+        await self.finish(await within(restored.submit(branch_id=branch, request_id="restored", content="restored")))
+        self.assertIn("SKILL_VERSION_ONE", json.dumps(payloads[-1]["messages"]))
+        self.assertNotIn("SKILL_VERSION_TWO", json.dumps(payloads[-1]["messages"]))
+
+    async def test_retained_interactive_skill_history_requires_current_read_access(self):
+        root = self.data_dir / "retained-skills"
+        skill = root / "review" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("private review context", encoding="utf-8")
+        allow_skill = True
+        payloads = []
+
+        async def authorize(access):
+            return allow_skill or not any(source == "skill:review" for source in access["sources"])
+
+        async def stream(request):
+            payloads.append(request["payload"])
+            yield {"type": "result", "text": "retained result", "stop": "stop"}
+
+        channel = define_interactive_channel(
+            name="chat", version="1", conversation=ROLE,
+            configuration={"knowledge": {"directory": str(root)}},
+        )
+        server = await self.open_server(channels=[channel], protocol=Protocol(stream), authorize=authorize)
+        session = await self.create(server, "chat")
+        branch_id = (await within(session.view()))["branch"]["branchId"]
+        await within(session.configure(values={"knowledge": ["review"]}, branch_id=branch_id))
+        first = await within(session.submit(branch_id=branch_id, request_id="with-skill", content="use review"))
+        self.assertEqual(await self.finish(first), {"status": "completed", "output": "retained result"})
+        self.assertTrue(any("private review context" in message["content"] for message in payloads[0]["messages"]))
+
+        allow_skill = False
+        await within(session.configure(values={}, branch_id=branch_id))
+        with self.assertRaises(ServiceError) as error:
+            await within(session.submit(branch_id=branch_id, request_id="without-skill", content="continue"))
+        self.assertEqual(error.exception.code, "forbidden")
+        self.assertEqual(len(payloads), 1)
+
+    async def test_workflow_active_request_uses_its_frozen_model_selection(self):
+        provider = {**PROVIDER, "models": [
+            {"id": "text", "contextTokens": 8192, "maxOutputTokens": 1024},
+            {"id": "new", "contextTokens": 8192, "maxOutputTokens": 1024},
+        ]}
+        requests, authorized_models = [], []
+
+        async def authorize(access):
+            if "model" in access:
+                authorized_models.append(access["model"])
+            return True
+
+        async def stream(request):
+            requests.append((request["provider"]["id"], request["payload"]["model"]))
+            yield {"type": "result", "text": "workflow answer", "stop": "stop"}
+
+        async def advance(_checkpoint, context):
+            result = await context.request("task", "task", "do work")
+            if result["status"] == "completed":
+                await context.finish(result["text"])
+
+        channel = define_workflow_channel(
+            name="flow", version="1", roles={"task": {**ROLE, "model": "model/text"}},
+            initial=lambda _value: {}, advance=advance, read_output=lambda text, _value: {"text": text},
+            configuration={"conversations": {"task": {"model": ["model/text", "model/new"]}}},
+        )
+        server = await self.open_server(channels=[channel], providers=[provider], protocol=Protocol(stream), authorize=authorize)
+        session = await self.create(server, "flow")
+        branch_id = (await within(session.view()))["branch"]["branchId"]
+        await within(session.configure(values={"conversations": {"task": {"model": "model/new"}}}, branch_id=branch_id))
+        result = await self.finish(await within(session.submit(branch_id=branch_id, request_id="workflow-model", content="task")))
+        self.assertEqual(result, {"status": "completed", "output": {"text": "workflow answer"}})
+        self.assertTrue(requests and all(provider_id == "model" and wire_model == "new" for provider_id, wire_model in requests))
+        self.assertIn("model/new", authorized_models)
 
     async def test_close_reopen_requires_explicit_recovery_and_reuses_frozen_request(self):
         started = asyncio.Event()

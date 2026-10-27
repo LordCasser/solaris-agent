@@ -380,6 +380,7 @@ fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<
                     "tools",
                     "limits",
                     "generate",
+                    "configuration",
                 ],
                 "unsupported-configuration",
             )?;
@@ -409,6 +410,7 @@ fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<
                     "conversation",
                     "roles",
                     "delegation",
+                    "configuration",
                 ],
                 "unsupported-configuration",
             )?;
@@ -438,6 +440,7 @@ fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<
                 "roles",
                 "execute",
                 "delegation",
+                "configuration",
             ];
             if is_loop {
                 allowed.push("intervalMs");
@@ -500,6 +503,11 @@ fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<
             delegation[field] = json!(safe_integer(&delegation[field]).unwrap());
         }
     }
+    crate::session_configuration::validate_declaration(
+        config.get("configuration").unwrap_or(&Value::Null),
+        &config,
+        kind.as_str(),
+    )?;
     Ok(Channel {
         kind,
         config,

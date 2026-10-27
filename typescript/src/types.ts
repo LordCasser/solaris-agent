@@ -11,11 +11,33 @@ export type Provider = {
   models: { id: string; wireModelId?: string; contextTokens: number; maxOutputTokens: number }[];
   outputLimitField?: 'max_completion_tokens' | 'max_tokens';
 };
+export type ConfigurationRange = { min:number; max:number };
+export type ChannelConfiguration = {
+  conversations?:Record<string,{
+    instructions?:Record<string,{label?:string;value:string}>;
+    model?:string[]; maxOutputTokens?:ConfigurationRange; tools?:string[];
+  }>;
+  limits?:Partial<Record<'timeoutMs'|'maxModelCalls'|'maxToolCalls'|'maxTransitions',ConfigurationRange>>;
+  delegation?:{maxGeneration?:ConfigurationRange;maxChildren?:ConfigurationRange;targets?:string[]};
+  knowledge?:{directory:string;ids?:string[]};
+};
+export type ConfigurationValues = {
+  conversations?:Record<string,{instructions?:string;model?:string;maxOutputTokens?:number;tools?:string[]}>;
+  limits?:Partial<Record<'timeoutMs'|'maxModelCalls'|'maxToolCalls'|'maxTransitions',number>>;
+  delegation?:{maxGeneration?:number;maxChildren?:number;targets?:string[]};
+  knowledge?:string[];
+};
+export type ConfigurationOptions = Omit<ChannelConfiguration,'conversations'|'knowledge'> & {
+  conversations?:Record<string,Omit<NonNullable<ChannelConfiguration['conversations']>[string],'instructions'> & {instructions?:Record<string,{label:string}>}>;
+  knowledge?:string[];
+};
+export type ConfigurationView = {sessionId:string;commitSeq:number;branchId?:string;options:ConfigurationOptions;values:ConfigurationValues};
 export type GenerationConfig<I extends Json = Json, O extends Json = Json> = {
   name: string;
   version: string;
   instructions?: string;
   knowledge?: { source: string; text: string }[];
+  configuration?:ChannelConfiguration;
   generate: { model: ModelRef; instructions: string; sampling: { maxOutputTokens: number }; context?:{headroomTokens?:number;keepRecentTokens?:number} };
   limits?: { timeoutMs?: number; requestTimeoutMs?: number; maxAttempts?: number; headroomTokens?: number };
   parseInput?: (content: unknown) => I;
@@ -46,6 +68,7 @@ export type WorkflowContext<I extends Json = Json, C extends Json = Json> = {
 };
 export type WorkflowConfig<I extends Json = Json, O extends Json = Json, C extends Json = Json> = {
   name: string; version: string; instructions?: string; knowledge?: { source: string; text: string }[];
+  configuration?:ChannelConfiguration;
   tools?: readonly string[];
   delegation?: DelegationConfig;
   limits?: GenerationConfig['limits'] & { maxTransitions?: number; maxModelCalls?: number; maxToolCalls?: number; maxToolAttempts?: number; toolTimeoutMs?: number };
@@ -67,6 +90,7 @@ export type LoopConfig<I extends Json = Json, O extends Json = Json, C extends J
 export type LoopChannel<I extends Json = Json, O extends Json = Json, C extends Json = Json> = LoopConfig<I,O,C> & { kind: 'loop' };
 export type InteractiveConfig = {
   name:string; version:string; instructions?:string; knowledge?:{source:string;text:string}[];
+  configuration?:ChannelConfiguration;
   tools?:readonly string[]; conversation:ConversationConfig;
   delegation?: DelegationConfig;
   limits?:Omit<NonNullable<WorkflowConfig['limits']>,'maxTransitions'> & {maxQueuedInputs?:number};
@@ -76,7 +100,7 @@ export type Channel = GenerationChannel<any,any> | WorkflowChannel<any,any,any> 
 export type Access = {
   principal: Principal;
   owner?: Principal;
-  action: 'create' | 'read' | 'execute' | 'cancel' | 'tool' | 'rewind';
+  action: 'create' | 'read' | 'execute' | 'cancel' | 'tool' | 'rewind' | 'configure';
   channel: string;
   sources: readonly string[];
   model?: ModelRef;

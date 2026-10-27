@@ -6,7 +6,7 @@ import type { ToolCall } from './session-records.js';
 import { RecordTree } from './record-tree.js';
 
 export type StoredMessage = ModelMessage & {messageId?:string;turnId?:string;callRefs?:string[];position?:PublicMessage['position'];senderConversationId?:string};
-export type History = {id:string;count:number;ref?:string;notes?:{before:number;content:string}[];compaction?:string};
+export type History = {id:string;count:number;ref?:string;notes?:{before:number;content:string}[];compaction?:string;prefix?:{count:number;messages:ModelMessage[]}};
 export type StoredPayload = Omit<ModelPayload,'messages'> & {history:History};
 export type Compaction = {source:string;summary:string;historyId:string;historyRef?:string;fromMessage?:string;toMessage?:string;from:number;to:number;previous?:string;replacement?:string};
 
@@ -108,6 +108,12 @@ export function storePayload(payload:ModelPayload,id:string,history?:History):{p
 
 export function projectHistory(records:ReadonlyMap<string,unknown>,history:History,from=0,to=history.count,tail=true):ModelMessage[]{
   const messages:ModelMessage[]=[];
+  if(history.prefix) {
+    const prefix=history.prefix;
+    if(!Number.isSafeInteger(prefix.count)||prefix.count<1||prefix.count>history.count||!Array.isArray(prefix.messages)||!prefix.messages.length||prefix.messages.some((message,index)=>message.role!==(index===0?'system':'user')||typeof message.content!=='string'))throw new ServiceError('corrupt-session',503);
+    if(from===0){messages.push(...prefix.messages);from=prefix.count;}
+    else if(from<prefix.count)throw new ServiceError('corrupt-session',503);
+  }
   let previous=-1;
   for(const note of history.notes??[]){if(!Number.isSafeInteger(note.before)||note.before<=previous||note.before>history.count||typeof note.content!=='string')throw new ServiceError('corrupt-session',503);previous=note.before;}
   const notes=new Map(history.notes?.map(note=>[note.before,note.content]));

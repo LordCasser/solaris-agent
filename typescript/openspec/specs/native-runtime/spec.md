@@ -6,6 +6,14 @@
 
 ## Requirements
 
+### Requirement: 原生会话配置与冻结前缀
+
+TypeScript SHALL 按[会话配置共同合同](../../../../openspec/specs/session-configuration/spec.md)以结构类型暴露宿主声明和 Session 操作。默认选择与输入选择 SHALL 沿原 Journal 提交，装配只验证声明和 provider，技能目录由 Node 文件 API 在新 session 初始化时读取并冻结，既有 session 恢复不依赖原目录。配置前缀 SHALL 是冻结 payload 的投影，不覆盖不可变消息；请求恢复校验沿其原 input 获取模型与预算。
+
+#### Scenario: tarball 消费者切换默认配置
+- **WHEN** 消费者在源码外安装实际 tarball 后更新默认模型并接纳新输入
+- **THEN** 已接纳的排队输入保持旧模型，新输入使用新选择；重新打开保持原选择与已保存用量，无需内部模块入口
+
 ### Requirement: 原生受监督 conversation 调度
 
 TypeScript SHALL 以 Node Promise、AbortController、AsyncLocalStorage 和现有 Journal 实现[共同委派合同](../../../../openspec/specs/conversation-delegation/spec.md)，不增设第二套持久任务账本。执行作用域 SHALL 使子项失败、权限和请求归属不污染兄弟或父级。等待提交通知 SHALL 先登记再复查，并在取消及关闭时释放监听；等待 SHALL NOT 占据模型或外部工具许可。

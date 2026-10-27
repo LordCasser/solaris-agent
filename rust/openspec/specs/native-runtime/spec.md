@@ -2,7 +2,7 @@
 
 ## Purpose
 
-规定 Rust SDK 如何通过 crate、trait、所有权和 Tokio 任务实现共同合同。共同功能与接口由根规格负责：[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)、[session-service](../../../../openspec/specs/session-service/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)。本规范不另定义行为版本或跨语言数据卷格式。
+规定 Rust SDK 如何通过 crate、trait、所有权和 Tokio 任务实现共同合同。共同功能与接口由根规格负责：[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)、[session-service](../../../../openspec/specs/session-service/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)、[session-configuration](../../../../openspec/specs/session-configuration/spec.md)。本规范不另定义行为版本或跨语言数据卷格式。
 
 ## Requirements
 
@@ -87,6 +87,14 @@ Rust 运行时 SHALL 将可能等待磁盘的 journal、附件及异步入口的
 #### Scenario: 部分写入失败
 - **WHEN** journal 的实际 append 在写入前缀后失败
 - **THEN** 候选 records 与 seq 不发布、session fault；重新打开只采用完整前缀，显式 repair 后才允许继续写入
+
+### Requirement: Rust 会话配置入口
+
+Rust SHALL 通过 `Session::configuration()` 和 `Session::configure(values, branch_id)` 实现根 [session-configuration](../../../../openspec/specs/session-configuration/spec.md) 合同。配置默认值、每 input 固定值和 Timeline rewind 快照 SHALL 沿现有 `Records` 与同步 Journal 提交边界保存；configuration API SHALL 不启动 worker。服务装配只验证声明与 provider 选择，不读取 skills 文件；创建新 session 时冻结其 skills 目录，已有 session 的恢复 SHALL 只使用 Journal 快照。
+
+#### Scenario: 更新后已有 input 与新 input 并存
+- **WHEN** interactive 队列中已有冻结 input，随后更新默认值并接纳新 input
+- **THEN** 旧 input 与其请求保持旧选择，新 input 固定新选择；冷恢复按请求所属 input 校验冻结模型和预算。
 
 ### Requirement: 模型 attempt 的单一工作类型
 

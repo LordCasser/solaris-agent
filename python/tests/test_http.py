@@ -6,7 +6,7 @@ from pathlib import Path
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from solaris_agent import create_agent_server, define_generation_channel
+from solaris_agent import create_agent_server, define_generation_channel, define_interactive_channel
 from solaris_agent.http import create_http_app
 
 
@@ -17,12 +17,15 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.readable = True
+        self.configure_allowed = True
         self.current_id = "a"
 
         async def stream(_request):
             yield {"type": "result", "text": "answer", "stop": "stop"}
 
         async def authorize(access):
+            if access["action"] == "configure":
+                return self.configure_allowed
             return access["action"] != "read" or "materials" not in access["sources"] or self.readable
 
         self.core = await create_agent_server(
@@ -30,7 +33,15 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             channels=[define_generation_channel(
                 name="text", version="1", knowledge=[{"source": "materials", "text": "private"}],
                 generate={"model": "test/x", "instructions": "Answer",
-                          "sampling": {"maxOutputTokens": 50}}, read_output=lambda text, _parsed=None: {"text": text})],
+                          "sampling": {"maxOutputTokens": 50}}, read_output=lambda text, _parsed=None: {"text": text},
+                configuration={"conversations": {"generate": {
+                    "instructions": {"review": {"label": "Review", "value": "PRIVATE_REVIEW"}},
+                }}}), define_interactive_channel(
+                name="chat", version="1", conversation={"model": "test/x", "instructions": "Chat",
+                                                           "sampling": {"maxOutputTokens": 50}},
+                configuration={"conversations": {"main": {
+                    "instructions": {"review": {"label": "Review", "value": "PRIVATE_REVIEW"}},
+                }}})],
             providers=[{"id": "test", "type": "chat-completions", "baseUrl": "https://example.invalid",
                         "auth": {"scheme": "bearer", "credentialRef": "key"},
                         "models": [{"id": "x", "contextTokens": 4096, "maxOutputTokens": 100}]}],
@@ -56,9 +67,9 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             kwargs["json"] = value
         return await self.client.request(method, path, **kwargs)
 
-    async def make_session(self):
+    async def make_session(self, channel="text"):
         session_id = "123e4567-e89b-12d3-a456-426614174000"
-        path = f"/channels/text/sessions/{session_id}"
+        path = f"/channels/{channel}/sessions/{session_id}"
         response = await self.request(path, "PUT", {})
         self.assertEqual(response.status, 201)
         return session_id, path
@@ -79,6 +90,61 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await (await self.request("/channels/text/sessions")).json())["items"][0]["sessionId"], session_id)
         self.assertEqual((await self.request(path + "/inputs/missing")).status, 404)
         self.assertEqual((await self.request(path, "DELETE")).status, 405)
+
+    async def test_configuration_http_get_put_and_permission(self):
+        _, path = await self.make_session()
+        response = await self.request(path + "/configuration")
+        self.assertEqual(response.status, 200)
+        value = await response.json()
+        self.assertEqual(value["options"]["conversations"]["generate"]["instructions"],
+                         {"review": {"label": "Review"}})
+        self.assertNotIn("PRIVATE_REVIEW", json.dumps(value))
+        query = await self.request(path + "/configuration?branchId=anything")
+        self.assertEqual(query.status, 400)
+        self.assertEqual((await query.json())["error"]["code"], "invalid-configuration")
+        bad_branch_type = await self.request(path + "/configuration", "PUT", {"values": {}, "branchId": 7})
+        self.assertEqual(bad_branch_type.status, 400)
+        self.assertEqual((await bad_branch_type.json())["error"]["code"], "invalid-branch-id")
+
+        self.configure_allowed = False
+        denied = await self.request(path + "/configuration", "PUT", {
+            "values": {"conversations": {"generate": {"instructions": "review"}}},
+        })
+        self.assertEqual(denied.status, 403)
+        self.assertEqual((await (await self.request(path + "/configuration")).json())["values"], {})
+
+        self.configure_allowed = True
+        updated = await self.request(path + "/configuration", "PUT", {
+            "values": {"conversations": {"generate": {"instructions": "review"}}},
+        })
+        self.assertEqual(updated.status, 200)
+        self.assertEqual((await updated.json())["values"],
+                         {"conversations": {"generate": {"instructions": "review"}}})
+        self.assertEqual((await (await self.request(path + "/configuration")).json())["values"],
+                         {"conversations": {"generate": {"instructions": "review"}}})
+        invalid = await self.request(path + "/configuration", "PUT", {"values": {"knowledge": []}})
+        self.assertEqual(invalid.status, 400)
+        self.assertEqual((await invalid.json())["error"]["code"], "invalid-configuration")
+
+    async def test_branch_configuration_requires_current_branch_id(self):
+        _, path = await self.make_session("chat")
+        current = await (await self.request(path)).json()
+        branch_id = current["branch"]["branchId"]
+        values = {"values": {"conversations": {"main": {"instructions": "review"}}}}
+        missing = await self.request(path + "/configuration", "PUT", values)
+        self.assertEqual(missing.status, 400)
+        self.assertEqual((await missing.json())["error"]["code"], "invalid-branch-id")
+        invalid = await self.request(path + "/configuration", "PUT", {**values, "branchId": 7})
+        self.assertEqual(invalid.status, 400)
+        self.assertEqual((await invalid.json())["error"]["code"], "invalid-branch-id")
+        stale = await self.request(path + "/configuration", "PUT", {**values, "branchId": "old-branch"})
+        self.assertEqual(stale.status, 409)
+        self.assertEqual((await stale.json())["error"]["code"], "stale-branch")
+        empty_string = await self.request(path + "/configuration", "PUT", {**values, "branchId": ""})
+        self.assertEqual(empty_string.status, 409)
+        self.assertEqual((await empty_string.json())["error"]["code"], "stale-branch")
+        success = await self.request(path + "/configuration", "PUT", {**values, "branchId": branch_id})
+        self.assertEqual(success.status, 200)
 
     async def test_disconnecting_observer_does_not_cancel_work(self):
         entered, release = asyncio.Event(), asyncio.Event()

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-规定 Solaris Python SDK 的原生实现边界，使共同执行合同落在 Python 的数据对象、可调用对象、协作式异步任务和日志提交上。公开行为分别引用根 [multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)、[session-service](../../../../openspec/specs/session-service/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md) 与 [tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)。本规格不另行定义这些行为。
+规定 Solaris Python SDK 的原生实现边界，使共同执行合同落在 Python 的数据对象、可调用对象、协作式异步任务和日志提交上。公开行为分别引用根 [multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)、[session-service](../../../../openspec/specs/session-service/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md) 与 [session-configuration](../../../../openspec/specs/session-configuration/spec.md)。本规格不另行定义这些行为。
 
 ## Requirements
 

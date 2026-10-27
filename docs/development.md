@@ -128,3 +128,13 @@ python3 scripts/check-model-usage-contract.py
 ## 委派与用量集成对照
 
 构建 Rust 的 `delegation_contract` example 后运行 `python3 scripts/check-delegation-contract.py`。可指定语言单独定位；两种模式分别核对父子并行、ask/代数边界，以及 provider/model、7/3/2 最终计量、父输入/根调查子树、用途与缓存覆盖、无目录冷读取和日志不变。统计原语与旧 65 项共同检查分别保留，不把调度时序当成固定 parent 采样次数。该步骤已接入 CI。
+
+## 会话配置共同检查
+
+[check-configuration-contract.py](../scripts/check-configuration-contract.py) 对照公开选项脱敏、非法更新原子拒绝、排队输入采用原选择、后续输入采用新选择，以及重开只读。另用并行子项竞争模型额度、子项工具超额的场景验证整棵输入树共享预算与恢复结果。先构建 TypeScript 及 Rust 的 `configuration_contract` example，再执行：
+
+```sh
+python3 scripts/check-configuration-contract.py
+```
+
+[fixture 约定](../scripts/configuration-contract-fixture.md) 固定共同输出；各语言的 tarball、wheel、crate 消费检查也在源码目录外运行该公开 SDK 适配程序。默认及可选 MCP 依赖分别验证，受控协议结果不代表真实 provider 联调。

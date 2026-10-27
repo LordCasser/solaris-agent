@@ -874,6 +874,286 @@ def test_ask_cannot_exceed_sender_model_call_budget(tmp_path):
     asyncio.run(scenario())
 
 
+def test_shared_model_budget_is_atomic_across_parallel_children(tmp_path):
+    async def scenario():
+        child_started, never = asyncio.Event(), asyncio.Event()
+        child_payloads = []
+
+        class Model:
+            async def stream(self, request):
+                payload = request["payload"]
+                if "PARENT" in payload["messages"][0]["content"]:
+                    yield response(
+                        call("conversation_create", dict(key="a", target="worker", material="A")),
+                        call("conversation_create", dict(key="b", target="worker", material="B")),
+                    )
+                else:
+                    child_payloads.append(payload)
+                    child_started.set()
+                    await never.wait()
+        channel = define_interactive_channel(
+            name="delegation", version="1", conversation=MAIN,
+            delegation=dict(targets={"worker": ROLE}, maxGeneration=1, maxChildren=2),
+            limits=dict(timeoutMs=10000, maxModelCalls=12, maxToolCalls=40),
+            configuration={"limits": {"maxModelCalls": {"min": 1, "max": 12}}},
+        )
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER],
+                                         implementation_hash="d"*64, authorize=lambda _: True,
+                                         resolve_credential=lambda *_: "key", protocol=Model(), max_concurrent_requests=4)
+        session = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
+        branch_id = (await session.view())["branch"]["branchId"]
+        await session.configure(values={"limits": {"maxModelCalls": 2}}, branch_id=branch_id)
+        try:
+            submitted = await session.submit(branch_id=branch_id, request_id="run", content="root")
+            result = await asyncio.wait_for(submitted.wait(), 5)
+            await asyncio.wait_for(child_started.wait(), 5)
+            assert result == {"status": "failed", "code": "model-call-limit"}
+            records = session._stored.records
+            logical_requests = [value for key, value in records.items()
+                                if key.startswith("request:") and value.get("owner", {}).get("submissionId") == records["input:run"]["submissionId"]
+                                and not value.get("replaces")]
+            assert len(logical_requests) == 2
+            assert len(child_payloads) <= 1
+        finally:
+            never.set()
+            await core.close()
+    asyncio.run(scenario())
+
+
+def test_child_model_budget_exhaustion_stops_waiting_parent_submission(tmp_path):
+    async def scenario():
+        query_executed = asyncio.Event()
+        actual_queries = []
+
+        async def query(_args, _context):
+            actual_queries.append("query")
+            query_executed.set()
+            return {"data": "observed"}
+
+        class Model:
+            async def stream(self, request):
+                payload = request["payload"]
+                system = payload["messages"][0]["content"]
+                if "PARENT" in system:
+                    if not receipts(payload):
+                        yield response(call("conversation_create", dict(key="child", target="worker", material="work")))
+                    else:
+                        await asyncio.wait_for(query_executed.wait(), 5)
+                        yield {"type": "result", "text": "parent finished", "stop": "stop"}
+                else:
+                    assert "CHILD" in system
+                    assert not any(message["role"] == "tool" for message in payload["messages"])
+                    yield response(call("query", {}, "child-query"))
+
+        channel = define_interactive_channel(
+            name="delegation", version="1", conversation={**MAIN, "tools": ["query"]}, tools=["query"],
+            delegation=dict(targets={"worker": {**ROLE, "tools": ["query"]}}, maxGeneration=1, maxChildren=1),
+            limits=dict(timeoutMs=10000, maxModelCalls=8, maxToolCalls=40),
+            configuration={"limits": {"maxModelCalls": {"min": 1, "max": 8}}},
+        )
+        query_tool = define_tool(name="query", description="Query", parameters={"type": "object"}, execute=query)
+        core = await create_agent_server(
+            data_dir=tmp_path, channels=[channel], providers=[PROVIDER], tools=[query_tool],
+            implementation_hash="d"*64, authorize=lambda _: True, resolve_credential=lambda *_: "key",
+            protocol=Model(), max_concurrent_requests=4,
+        )
+        session = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
+        branch_id = (await session.view())["branch"]["branchId"]
+        await session.configure(values={"limits": {"maxModelCalls": 3}}, branch_id=branch_id)
+        try:
+            result = await asyncio.wait_for(
+                (await session.submit(branch_id=branch_id, request_id="run", content="root task")).wait(), 5,
+            )
+            assert result == {"status": "failed", "code": "model-call-limit"}
+            assert actual_queries == ["query"]
+            parent = session._stored.records["conversation:main"]
+            child = next(value for key, value in session._stored.records.items()
+                         if key.startswith("conversation:") and value.get("parent"))
+            assert parent["turn"]["terminal"] == {"status": "failed", "code": "model-call-limit"}
+            assert child["turn"]["terminal"] == {"status": "failed", "code": "model-call-limit"}
+        finally:
+            await core.close()
+    asyncio.run(scenario())
+
+
+def test_configured_delegate_model_skill_and_ask_survive_reopen(tmp_path):
+    async def scenario():
+        skill_root = tmp_path / "skills"
+        skill = skill_root / "review" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("FROZEN_CHILD_SKILL", encoding="utf-8")
+        providers = [{**PROVIDER, "models": [
+            {"id": "text", "wireModelId": "old-wire", "contextTokens": 100000, "maxOutputTokens": 1024},
+            {"id": "new", "wireModelId": "new-wire", "contextTokens": 100000, "maxOutputTokens": 1024},
+        ]}]
+        payloads = []
+
+        class Model:
+            async def stream(self, request):
+                payload = request["payload"]
+                payloads.append(payload)
+                messages = payload["messages"]
+                serialized = json.dumps(messages, ensure_ascii=False)
+                system = messages[0]["content"]
+                if "PARENT" in system:
+                    saved = receipts(payload)
+                    created = next((value for value in saved if "conversationId" in value), None)
+                    if not created:
+                        yield response(call("conversation_create", dict(key="review-child", target="worker", material="review task")))
+                    elif not any("answer" in value for value in saved):
+                        yield response(call("conversation_message", dict(mode="ask", conversationId=created["conversationId"], content="What evidence supports the result?")))
+                    else:
+                        yield {"type": "result", "text": "parent done", "stop": "stop"}
+                elif any("Answer this inquiry only" in message.get("content", "") for message in messages):
+                    assert "FROZEN_CHILD_SKILL" in serialized
+                    yield {"type": "result", "text": "answer from selected child context", "stop": "stop"}
+                else:
+                    assert "SELECTED_CHILD_INSTRUCTIONS" in system
+                    assert "FROZEN_CHILD_SKILL" in serialized
+                    yield response(call("end", {"result": "child result uses selected skill"}, "child-end"))
+
+        configuration = {
+            "conversations": {"delegate:worker": {
+                "instructions": {"review": {"label": "Review", "value": "SELECTED_CHILD_INSTRUCTIONS"}},
+                "model": ["model/text", "model/new"],
+                "maxOutputTokens": {"min": 1, "max": 512},
+            }},
+            "knowledge": {"directory": str(skill_root)},
+        }
+        channel = define_interactive_channel(
+            name="delegation", version="1", conversation=MAIN,
+            delegation=dict(targets={"worker": ROLE}, maxGeneration=1, maxChildren=1),
+            configuration=configuration,
+        )
+        core = await create_agent_server(
+            data_dir=tmp_path / "data", channels=[channel], providers=providers, implementation_hash="d"*64,
+            authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model(),
+        )
+        session_id = str(uuid4())
+        session = await core.create_session(channel="delegation", session_id=session_id, principal=OWNER)
+        branch_id = (await session.view())["branch"]["branchId"]
+        selected = {"conversations": {"delegate:worker": {
+            "instructions": "review", "model": "model/new", "maxOutputTokens": 123,
+        }}, "knowledge": ["review"]}
+        await session.configure(values=selected, branch_id=branch_id)
+        try:
+            result = await asyncio.wait_for((await session.submit(branch_id=branch_id, request_id="configured-child", content="research" )).wait(), 5)
+            assert result == {"status": "completed", "output": "parent done"}
+            ask_payloads = [payload for payload in payloads if any("Answer this inquiry only" in message.get("content", "") for message in payload["messages"])]
+            child_payloads = [payload for payload in payloads
+                              if "SELECTED_CHILD_INSTRUCTIONS" in payload["messages"][0]["content"]
+                              and payload not in ask_payloads]
+            assert len(child_payloads) == 1 and len(ask_payloads) == 1
+            assert child_payloads[0]["model"] == ask_payloads[0]["model"] == "new-wire"
+            assert child_payloads[0]["maxOutputTokens"] == ask_payloads[0]["maxOutputTokens"] == 123
+            assert "FROZEN_CHILD_SKILL" in json.dumps(child_payloads[0]["messages"])
+            assert "FROZEN_CHILD_SKILL" in json.dumps(ask_payloads[0]["messages"])
+            attempts = (await session.usage(request_id="configured-child"))["totals"]["attempts"]
+            status_before = await session.find_input("configured-child")
+            call_count = len(payloads)
+            await core.close()
+
+            restored_core = await create_agent_server(
+                data_dir=tmp_path / "data", channels=[channel], providers=providers, implementation_hash="d"*64,
+                authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model(),
+            )
+            try:
+                restored = await restored_core.open_session(channel="delegation", session_id=session_id, principal=OWNER)
+                assert await restored.find_input("configured-child") == status_before
+                assert (await restored.configuration())["values"] == selected
+                assert (await restored.usage(request_id="configured-child"))["totals"]["attempts"] == attempts
+                assert len(payloads) == call_count
+            finally:
+                await restored_core.close()
+        finally:
+            if not core._closed:
+                await core.close()
+    asyncio.run(scenario())
+
+
+def test_selected_max_generation_zero_hides_and_rejects_create_then_reset_restores_it(tmp_path):
+    async def scenario():
+        payloads = []
+
+        class Model:
+            async def stream(self, request):
+                payload = request["payload"]
+                payloads.append(payload)
+                if len(payloads) == 1:
+                    visible = [tool["name"] for tool in payload.get("tools", [])]
+                    assert "conversation_create" not in visible
+                    yield response(call("conversation_create", dict(key="forged", target="worker", material="work")))
+                else:
+                    yield {"type": "result", "text": "finished", "stop": "stop"}
+
+        channel = define_interactive_channel(
+            name="delegation", version="1", conversation=MAIN,
+            delegation=dict(targets={"worker": ROLE}, maxGeneration=1, maxChildren=1),
+            configuration={"delegation": {"maxGeneration": {"min": 0, "max": 1}}},
+        )
+        core = await create_agent_server(
+            data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64,
+            authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model(),
+        )
+        session = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
+        branch_id = (await session.view())["branch"]["branchId"]
+        await session.configure(values={"delegation": {"maxGeneration": 0}}, branch_id=branch_id)
+        try:
+            result = await asyncio.wait_for(
+                (await session.submit(branch_id=branch_id, request_id="limited", content="limited")).wait(), 5,
+            )
+            assert result == {"status": "completed", "output": "finished"}
+            records = session._stored.records
+            assert not any(key.startswith("conversation:") and value.get("parent") for key, value in records.items())
+            forged = next(value for key, value in records.items() if key.startswith("call:") and value["name"] == "conversation_create")
+            assert forged["reason"] == "delegation-generation-limit" and forged["attempts"] == 0
+
+            await session.configure(values={}, branch_id=branch_id)
+            restored = await asyncio.wait_for(
+                (await session.submit(branch_id=branch_id, request_id="restored", content="restored")).wait(), 5,
+            )
+            assert restored == {"status": "completed", "output": "finished"}
+            assert "conversation_create" in [tool["name"] for tool in payloads[-1]["tools"]]
+        finally:
+            await core.close()
+    asyncio.run(scenario())
+
+
+def test_shared_tool_budget_stops_whole_batch_before_any_child_is_created(tmp_path):
+    async def scenario():
+        class Model:
+            async def stream(self, request):
+                if "PARENT" in request["payload"]["messages"][0]["content"]:
+                    yield response(*(call("conversation_create", dict(key=f"child-{i}", target="worker", material=f"task-{i}")) for i in range(3)))
+                else:
+                    pytest.fail("the over-budget tool batch must not start children")
+        channel = define_interactive_channel(
+            name="delegation", version="1", conversation=MAIN,
+            delegation=dict(targets={"worker": ROLE}, maxGeneration=1, maxChildren=4),
+            limits=dict(timeoutMs=10000, maxModelCalls=12, maxToolCalls=40),
+            configuration={"limits": {"maxToolCalls": {"min": 1, "max": 40}}},
+        )
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER],
+                                         implementation_hash="d"*64, authorize=lambda _: True,
+                                         resolve_credential=lambda *_: "key", protocol=Model())
+        session = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
+        branch_id = (await session.view())["branch"]["branchId"]
+        await session.configure(values={"limits": {"maxToolCalls": 2}}, branch_id=branch_id)
+        try:
+            result = await asyncio.wait_for((await session.submit(branch_id=branch_id, request_id="run", content="root")).wait(), 5)
+            assert result == {"status": "failed", "code": "tool-call-limit"}
+            records = session._stored.records
+            assert len([key for key in records if key.startswith("conversation:")]) == 1
+            calls = [value for key, value in records.items() if key.startswith("call:")]
+            assert len(calls) == 3
+            assert all(value.get("outcome") == "failed" and value["attempts"] == 0 for value in calls)
+            assert sum(1 for message in session._stored.journal.records.indexes.view(records["current"]["head"]).values()
+                       if isinstance(message, dict) and message.get("role") == "tool") == 3
+        finally:
+            await core.close()
+    asyncio.run(scenario())
+
+
 def test_empty_targets_use_valid_unsatisfiable_create_schema():
     from jsonschema import Draft202012Validator
     from solaris_agent.delegation import specs

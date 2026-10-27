@@ -143,6 +143,7 @@ def create_http_app(core, authenticate):
             method = request.method
 
             allowed = (["GET"] if not session_id else ["GET", "PUT"] if not resource else
+                       ["GET", "PUT"] if resource == "configuration" and not request_id else
                        ["GET", "POST"] if resource == "inputs" and not request_id else
                        ["GET"] if resource == "inputs" and request_id and (not events or events == "events") else
                        ["GET"] if resource in ("messages", "safe-points", "usage") and not request_id else
@@ -161,6 +162,21 @@ def create_http_app(core, authenticate):
                 if "cursor" in request.query:
                     options["cursor"] = request.query["cursor"]
                 return web.json_response(await core.list_sessions(channel=channel, principal=principal_value, **options), headers={"Cache-Control": "no-store"})
+
+            if resource == "configuration":
+                if request.query:
+                    raise ServiceError("invalid-configuration")
+                session = await core.open_session(channel=channel, session_id=session_id, principal=principal_value,
+                                                  **({"access": "configure"} if method == "PUT" else {}))
+                if method == "GET":
+                    return web.json_response(await session.configuration(), headers={"Cache-Control": "no-store"})
+                value = await body(request)
+                if set(value) - {"values", "branchId"}:
+                    raise ServiceError("invalid-configuration")
+                if "values" not in value:
+                    raise ServiceError("invalid-configuration")
+                return web.json_response(await session.configure(values=value["values"], branch_id=value.get("branchId")),
+                                         headers={"Cache-Control": "no-store"})
 
             if method == "PUT":
                 keys(await body(request), ())

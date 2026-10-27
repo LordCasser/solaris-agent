@@ -3,7 +3,7 @@ import { freeze, json, keys, positive, ServiceError, validChannel } from './util
 import { argumentParser, SYSTEM_TOOLS } from './tools.js';
 
 export function defineGenerationChannel<I extends Json = string, O extends Json = Json>(config: GenerationConfig<I, O>): GenerationChannel<I, O> {
-  keys(config, ['name','version','instructions','knowledge','generate','limits','parseInput','renderInput','readOutput']);
+  keys(config, ['name','version','instructions','knowledge','configuration','generate','limits','parseInput','renderInput','readOutput']);
   validChannel(config.name);
   if (!config.version || typeof config.version !== 'string' || typeof config.readOutput !== 'function') throw new ServiceError('invalid-channel');
   if (config.instructions !== undefined && typeof config.instructions !== 'string') throw new ServiceError('invalid-instructions');
@@ -78,7 +78,7 @@ function delegationConfig(config:DelegationConfig|undefined,tools:readonly strin
   for(const [name,role] of Object.entries(config.targets)) {validChannel(name);conversationConfig(role,tools);if(!role.end)throw new ServiceError('missing-end-schema');}
 }
 export function defineWorkflowChannel<I extends Json = string, O extends Json = Json, C extends Json = Json>(config: WorkflowConfig<I,O,C>): WorkflowChannel<I,O,C> {
-  keys(config,['name','version','instructions','knowledge','tools','limits','parseInput','readOutput','execute','delegation']);
+  keys(config,['name','version','instructions','knowledge','configuration','tools','limits','parseInput','readOutput','execute','delegation']);
   conversationChannel(config,[...conversationLimits,'maxTransitions']);
   delegationConfig(config.delegation,config.tools??[]);
   if(typeof config.readOutput!=='function')throw new ServiceError('invalid-channel');
@@ -93,7 +93,7 @@ export function defineWorkflowChannel<I extends Json = string, O extends Json = 
 }
 
 export function defineInteractiveChannel(config:InteractiveConfig):InteractiveChannel {
-  keys(config,['name','version','instructions','knowledge','tools','conversation','limits','delegation']);
+  keys(config,['name','version','instructions','knowledge','configuration','tools','conversation','limits','delegation']);
   conversationChannel(config,[...conversationLimits,'maxQueuedInputs']);
   conversationConfig(config.conversation,config.tools??[]);
   delegationConfig(config.delegation,config.tools??[]);

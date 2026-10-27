@@ -42,9 +42,15 @@ def _investigation(stored, principal, ref, request_id):
 async def _authorize(stored, principal, conversation, calls):
     if stored.server._closed:
         raise ServiceError("server-closed", 503)
-    sources = [k["source"] for k in stored.config["knowledge"]]
+    input_record = next((item for item in stored.inputs()
+                         if item["submissionId"] == conversation.get("ownerSubmissionId")), None)
+    execution = stored.execution_config(input_record) if input_record else stored.config
+    sources = [item["source"] for item in execution["knowledge"]]
+    role = execution["roles"].get(conversation["role"])
     access = dict(principal=principal, owner=stored.init["owner"], action="read",
                   channel=stored.init["channel"], sources=sorted(set(sources)))
+    if role:
+        access["model"] = role["model"]
     await stored.server._require(access)
     for call in calls:
         tool = {"name": call["name"]}

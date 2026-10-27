@@ -1,4 +1,5 @@
-import type { ConversationConfig, Provider, GenerationChannel, Json, ModelResult, Principal, Usage, UsageField, SafePoint } from './types.js';
+import type { ConversationConfig, ConfigurationValues, Provider, GenerationChannel, Json, ModelResult, Principal, Usage, UsageField, SafePoint } from './types.js';
+import { applyConfiguration, selectedConfiguration, type LockedConfiguration } from './configuration.js';
 import { catalogModel, wireModel } from './channel.js';
 import type { Change } from './journal.js';
 import type { ToolSpec } from './tools.js';
@@ -13,6 +14,7 @@ import { digest, positive, ServiceError, mergeUsage, validChannel, validRequest,
 
 type GenerationSnapshot = {
   name: string; version: string; instructions: string;
+  configuration?:LockedConfiguration;
   knowledge: { source: string; text: string }[];
   generate: GenerationChannel['generate']; provider: Provider;
   limits: { timeoutMs: number; requestTimeoutMs: number; maxAttempts: number; headroomTokens: number };
@@ -29,6 +31,7 @@ export type Init = { sessionId: string; channel: string; owner: Principal; imple
   ({ kind: 'generation'; config: GenerationSnapshot } | { kind: 'workflow'; config: WorkflowSnapshot } | {kind:'interactive';config:WorkflowSnapshot} | {kind:'loop';config:LoopSnapshot});
 export type Input = {
   submissionId: string; requestId: string; content: Json; parsed: Json; rendered?: string;
+  configuration?:ConfigurationValues;
   acceptedAt: number; deadlineAt: number; branchId?:string; seedHead?:string;
   delivery?:'queued'|'included'|'discarded'; turnId?:string;
   source?:'external'|'schedule'; scheduledAt?:number;
@@ -50,9 +53,10 @@ export type Conversation = {
   input: { submissionId:string; delivery:'included'; turnId:string; content:string };
   messageCount:number;
   materialSources?:string[];
+  birthTools?:string[];birthModelTools?:string[];
   parent?:{key:string;turnId:string;callRef:string;keyName:string};generation?:number;
   compaction?:string;
-  turn: { id:string; inputRequestId?:string; deadlineAt:number; modelCalls:number; toolCalls:number; request?:string; batch?:string[];
+  turn: { id:string; inputRequestId?:string; deadlineAt:number; modelCalls:number; toolCalls:number; request?:string; batch?:string[]; tools?:string[]; modelTools?:string[];
     terminal?: { status:'completed'; text:string } | {status:'completed';callRef:string} | { status:'failed'|'cancelled'; code:string }; terminalAt?:number };
 };
 export type ToolCall = {
@@ -77,6 +81,25 @@ export function savedTurn(records:ReadonlyMap<string,unknown>,id:string):Convers
   const current=(records.get('conversation:main') as Conversation|undefined)?.turn;
   return current?.id===id?current:(records.get(`turn:${id}`) as Conversation['turn']|undefined)??entriesOf<Conversation>(records,'conversation:').find(([,c])=>c.turn?.id===id)?.[1].turn;
 }
+export function requestConfiguration(records:ReadonlyMap<string,unknown>,request:Request):Snapshot {
+  const init=records.get('init') as Init;
+  if(!init.config.configuration)return init.config;
+  let input=records.get('input') as Input|undefined;
+  if(init.kind==='interactive') {
+    input=entriesOf<Input>(records,`@input-turn:${request.owner?.turnId}`)[0]?.[1];
+    if(!input){const c=records.get(`conversation:${request.owner?.key}`) as Conversation|undefined;if(c)input=entriesOf<Input>(records,`@input-submission:${c.ownerSubmissionId}`)[0]?.[1];}
+    if(!input)throw new ServiceError('corrupt-session',503);
+  }
+  return selectedConfiguration(init.config,input);
+}
+function requestModel(records:ReadonlyMap<string,unknown>,request:Request):LockedModel {
+  const config=requestConfiguration(records,request);
+  return 'generate' in config?{...config.generate,provider:config.provider}:config.roles[request.owner!.role];
+}
+function validateConfiguration(records:ReadonlyMap<string,unknown>) {
+  const init=records.get('init') as Init;
+  if(records.has('configuration'))applyConfiguration(init.config,records.get('configuration') as ConfigurationValues);
+}
 export function contextBudget(model:LockedModel,limits:GenerationSnapshot['limits']) {
   const catalog=catalogModel(model.provider,model.model);
   const available=catalog.contextTokens-model.sampling.maxOutputTokens-(model.context?.headroomTokens??limits.headroomTokens);
@@ -88,6 +111,7 @@ const fullEntries=<T>(records:ReadonlyMap<string,unknown>,prefix:string)=>[...re
 const fullAttempts=(records:ReadonlyMap<string,unknown>,ref?:string)=>fullEntries<Attempt>(records,'attempt:').map(([,value])=>value).filter(value=>value.requestRef===ref).sort((a,b)=>a.number-b.number);
 export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>,priorRecords?:ReadonlyMap<string,unknown>) {
   if (!records.size) return;
+  try {validateConfiguration(records);}catch {throw new ServiceError('corrupt-session',503);}
   const init=records.get('init') as Init;
   if(priorRecords?.has('init')&&priorRecords.get('init')!==init&&digest(priorRecords.get('init'))!==digest(init))throw new ServiceError('corrupt-session',503);
   if(init?.kind==='loop') {
@@ -96,7 +120,7 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
       if(!schedule)throw 0;
       positive(init.config.intervalMs);
       const inputs=loopInputs<Input>(records),seen=new Set<number>(),ids=new Set<string>();
-      let count=2,previous=-Infinity;
+      let count=2+Number(records.has('configuration')),previous=-Infinity;
       for(const input of inputs) {
         const scoped=new Map(loopRecords(records,input.submissionId));
         scoped.set('init',{...init,kind:'workflow'});const beforeRecords=priorRecords?new Map(loopRecords(priorRecords,input.submissionId)):undefined;beforeRecords?.set('init',{...init,kind:'workflow'});validateSessionRecordsFull(scoped,beforeRecords);count+=scoped.size-1;
@@ -128,6 +152,7 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
     for(const selected of d.init.kind==='generation'?[{...d.init.config.generate,provider:d.init.config.provider}]:Object.values(d.init.config.roles))catalogModel(selected.provider,selected.model);
     if (d.input) {
       validateInputIdentity(d.input,priorRecords?.get(inputRecordId(records)) as Input|undefined);
+      selectedConfiguration(d.init.config,d.input);
       validRequest(d.input.requestId); validSession(d.input.submissionId);
       if (!Number.isSafeInteger(d.input.acceptedAt) || !Number.isSafeInteger(d.input.deadlineAt) || d.input.deadlineAt < d.input.acceptedAt || (d.init.kind==='generation'&&typeof d.input.rendered !== 'string')) throw 0;
       if (d.input.stop && !['failed','cancelled'].includes(d.input.stop.status)) throw 0;
@@ -151,8 +176,9 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
       if(prior?.compactionAttempted&&!request.compactionAttempted||prior?.replacedBy&&prior.replacedBy!==request.replacedBy)throw 0;
       if(prior?.result&&prior!==request&&digest(prior.result)!==digest(request.result))throw 0;
       readPayload(records,request.payload);
-      const selected=d.init.kind==='generation'?{...d.init.config.generate,provider:d.init.config.provider}:d.init.config.roles[request.owner!.role];
+      const selected=requestModel(records,request);
       if(request.model!==selected.model||request.payload.model!==wireModel(selected.provider,selected.model))throw 0;
+      if(d.init.config.configuration&&request.payload.maxOutputTokens!==(request.purpose==='answer'?selected.sampling.maxOutputTokens:Math.min(selected.sampling.maxOutputTokens,4096)))throw 0;
       const history=request.payload.history;
       if(history.ref!==request.requestRef&&!requests.some(([,source])=>source.requestRef===history.ref))throw 0;
       if(request.owner?.conversationKey) {
@@ -238,6 +264,7 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
       }
       for(const [id,input] of inputs){
         validateInputIdentity(input,priorRecords?.get(id) as Input|undefined);
+        selectedConfiguration(d.init.config,input);
         validRequest(input.requestId);validSession(input.submissionId);
         if(id!==`input:${input.requestId}`||!Number.isSafeInteger(input.deadlineAt)||input.deadlineAt<input.acceptedAt)throw 0;
         if(input.delivery==='included'){
@@ -262,8 +289,8 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
       const source=records.get(`request:${range.source}`) as Request,summary=records.get(`request:${range.summary}`) as Request;
       const c=source?.owner?.conversationKey?records.get(`conversation:${source.owner.conversationKey}`) as Conversation:undefined;
       if(id!==`compaction:${range.source}`||!source?.compactionAttempted||!c||c.id!==range.historyId||range.previous!==source.payload.history.compaction||summary?.summaryFor!==range.source||summary.purpose!=='summary'||summary.attemptLimit!==2||summary.payload.tools?.length||summary.owner?.deadlineAt!==source.owner?.deadlineAt)throw 0;
-      const role=(d.init.config as WorkflowSnapshot).roles[source.owner!.role];
-      const selected=selectRange(records,source.payload,1+d.init.config.knowledge.length,source.owner!.turnId!,contextBudget(role,d.init.config.limits).recent);
+      const role=requestModel(records,source);
+      const selected=selectRange(records,source.payload,(source.payload.history.prefix?.count??1+requestConfiguration(records,source).knowledge.length),source.owner!.turnId!,contextBudget(role,requestConfiguration(records,source).limits).recent);
       if(!selected||selected.from!==range.from||selected.to!==range.to||range.historyRef!==source.payload.history.ref)throw 0;
       const original=readHistory(records,source.payload.history);if(range.fromMessage!==original[range.from]?.messageId||range.toMessage!==original[range.to-1]?.messageId)throw 0;
       if(digest(readPayload(records,summary.payload))!==digest(summaryPayload(records,source.payload,range)))throw 0;
@@ -283,7 +310,7 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
     for(const [,c] of conversations)if(c.compaction&&!(records.get(`compaction:${c.compaction}`) as Compaction|undefined)?.replacement)throw 0;
     if(messages.length!==[...histories.values()].reduce((sum,count)=>sum+count,0))throw 0;
     if(messages.some(([id,value])=>priorRecords?.has(id)&&priorRecords.get(id)!==value))throw 0;
-    if(records.size!==1+(d.init.kind==='interactive'?inputs.length+turns.length:d.input?1:0)+(d.workflow?1:0)+requests.length+fullEntries(records,'attempt:').length+calls.length+conversations.length+messages.length+compactions.length+fullEntries(records,'inbox:').length)throw 0;
+    if(records.size!==1+Number(records.has('configuration'))+(d.init.kind==='interactive'?inputs.length+turns.length:d.input?1:0)+(d.workflow?1:0)+requests.length+fullEntries(records,'attempt:').length+calls.length+conversations.length+messages.length+compactions.length+fullEntries(records,'inbox:').length)throw 0;
     validateDelegation(records,priorRecords);
   } catch { throw new ServiceError('corrupt-session', 503); }
 }
@@ -311,13 +338,14 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
     const previous=priorRecords?new Map(loopRecords(priorRecords,id)):undefined;previous?.set('init',{...init,kind:'workflow'});validateSessionRecordsFull(scoped,previous);return;
   }
   if(kind==='loop'){
+    validateConfiguration(records);
     const init=records.get('init') as Init & {kind:'loop'};
     positive(init.config.intervalMs);
       const schedule=records.get('loop') as LoopSchedule;
       if(!schedule)throw 0;
       positive(init.config.intervalMs);
       const inputs=recordEntries<Input>(records,'@loop-inputs').map(([,value])=>value),seen=new Set<number>(),ids=new Set<string>();
-      let count=2,previous=-Infinity;
+      let count=2+Number(records.has('configuration')),previous=-Infinity;
       for(const input of inputs) {
         count+=recordCount(records,`@loop:${input.submissionId}`);
         const at=input.scheduledAt!;
@@ -339,6 +367,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
     validateSessionRecordsFull(new Map([['init',{...init,kind:'workflow'}]]));return;
   }
   if(kind==='base'){
+    validateConfiguration(records);
     const d = validationData(records);
     if (!d.init || !['generation','workflow','interactive'].includes(d.init.kind) || !d.init.owner?.id || !d.init.owner.namespace || !d.init.owner.scope || !d.init.config || !/^[a-f0-9]{64}$/.test(d.init.implementationHash)) throw 0;
     validSession(d.init.sessionId); validChannel(d.init.channel);
@@ -346,6 +375,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
     for(const selected of d.init.kind==='generation'?[{...d.init.config.generate,provider:d.init.config.provider}]:Object.values(d.init.config.roles))catalogModel(selected.provider,selected.model);
     if (d.input) {
       validateInputIdentity(d.input,priorRecords?.get(inputRecordId(records)) as Input|undefined);
+      selectedConfiguration(d.init.config,d.input);
       validRequest(d.input.requestId); validSession(d.input.submissionId);
       if (!Number.isSafeInteger(d.input.acceptedAt) || !Number.isSafeInteger(d.input.deadlineAt) || d.input.deadlineAt < d.input.acceptedAt || (d.init.kind==='generation'&&typeof d.input.rendered !== 'string')) throw 0;
       if (d.input.stop && !['failed','cancelled'].includes(d.input.stop.status)) throw 0;
@@ -376,8 +406,9 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
     const request=records.get(id) as Request;
     if(recordCount(records,`@request:${request.requestRef}`)!==1)throw 0;
       if(!d.input||!request.requestRef||!Number.isSafeInteger(request.estimatedInputTokens))throw 0;
-      const selected=d.init.kind==='generation'?{...d.init.config.generate,provider:d.init.config.provider}:d.init.config.roles[request.owner!.role];
+      const selected=requestModel(records,request);
       if(request.model!==selected.model||request.payload.model!==wireModel(selected.provider,selected.model))throw 0;
+      if(d.init.config.configuration&&request.payload.maxOutputTokens!==(request.purpose==='answer'?selected.sampling.maxOutputTokens:Math.min(selected.sampling.maxOutputTokens,4096)))throw 0;
       const history=request.payload.history;
       if(history.ref!==request.requestRef&&!requestWithRef(records,history.ref!))throw 0;
       if(request.owner?.conversationKey) {
@@ -480,6 +511,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
       }
       for(const [id,input] of inputs){
         validateInputIdentity(input,priorRecords?.get(id) as Input|undefined);
+        selectedConfiguration(d.init.config,input);
         validRequest(input.requestId);validSession(input.submissionId);
         if(id!==`input:${input.requestId}`||!Number.isSafeInteger(input.deadlineAt)||input.deadlineAt<input.acceptedAt)throw 0;
         if(input.delivery==='included'){
@@ -507,8 +539,8 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
       const source=records.get(`request:${range.source}`) as Request,summary=records.get(`request:${range.summary}`) as Request;
       const c=source?.owner?.conversationKey?records.get(`conversation:${source.owner.conversationKey}`) as Conversation:undefined;
       if(id!==`compaction:${range.source}`||!source?.compactionAttempted||!c||c.id!==range.historyId||range.previous!==source.payload.history.compaction||summary?.summaryFor!==range.source||summary.purpose!=='summary'||summary.attemptLimit!==2||summary.payload.tools?.length||summary.owner?.deadlineAt!==source.owner?.deadlineAt)throw 0;
-      const role=(d.init.config as WorkflowSnapshot).roles[source.owner!.role];
-      const selected=selectRange(records,source.payload,1+d.init.config.knowledge.length,source.owner!.turnId!,contextBudget(role,d.init.config.limits).recent);
+      const role=requestModel(records,source);
+      const selected=selectRange(records,source.payload,(source.payload.history.prefix?.count??1+requestConfiguration(records,source).knowledge.length),source.owner!.turnId!,contextBudget(role,requestConfiguration(records,source).limits).recent);
       if(!selected||selected.from!==range.from||selected.to!==range.to||range.historyRef!==source.payload.history.ref)throw 0;
       const original=readHistory(records,source.payload.history);if(range.fromMessage!==original[range.from]?.messageId||range.toMessage!==original[range.to-1]?.messageId)throw 0;
       if(digest(readPayload(records,summary.payload))!==digest(summaryPayload(records,source.payload,range)))throw 0;
@@ -536,7 +568,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
     for(const [,request] of requests)histories.set(request.payload.history.id,request.payload.history.count);
     for(const [,c] of conversations)if(c.compaction&&!(records.get(`compaction:${c.compaction}`) as Compaction|undefined)?.replacement)throw 0;
     if(recordCount(records,'message:')!==[...histories.values()].reduce((sum,count)=>sum+count,0))throw 0;
-    if(records.size!==1+(d.init.kind==='interactive'?recordCount(records,'input:')+recordCount(records,'turn:'):d.input?1:0)+(d.workflow?1:0)+recordCount(records,'request:')+Number(records.has('request'))+recordCount(records,'attempt:')+recordCount(records,'call:')+recordCount(records,'conversation:')+recordCount(records,'message:')+recordCount(records,'compaction:')+recordCount(records,'inbox:'))throw 0;
+    if(records.size!==1+Number(records.has('configuration'))+(d.init.kind==='interactive'?recordCount(records,'input:')+recordCount(records,'turn:'):d.input?1:0)+(d.workflow?1:0)+recordCount(records,'request:')+Number(records.has('request'))+recordCount(records,'attempt:')+recordCount(records,'call:')+recordCount(records,'conversation:')+recordCount(records,'message:')+recordCount(records,'compaction:')+recordCount(records,'inbox:'))throw 0;
     return;
   }
 }
@@ -558,6 +590,8 @@ function validateDelegation(records:ReadonlyMap<string,unknown>,previous?:Readon
   const conversations=entriesOf<Conversation>(records,'conversation:');
   for(const [id,c] of conversations) {
     if(!c.parent)continue;
+    const input=init.kind==='interactive'?entriesOf<Input>(records,`@input-submission:${c.ownerSubmissionId}`)[0]?.[1]:records.get('input') as Input|undefined;
+    const effective=selectedConfiguration(init.config,input) as WorkflowSnapshot,config=effective.delegation!;
     const parent=records.get(`conversation:${c.parent.key}`) as Conversation,call=records.get(`call:${c.parent.callRef}`) as ToolCall;
     const prior=previous?.get(id) as Conversation|undefined;
     if(!parent||!call||call.name!=='conversation_create'||call.conversationKey!==parent.key||call.turnId!==c.parent.turnId||parent.ownerSubmissionId!==c.ownerSubmissionId&&parent.key!=='main')throw 0;
@@ -566,7 +600,7 @@ function validateDelegation(records:ReadonlyMap<string,unknown>,previous?:Readon
     if(!request||c.parent.keyName!==request.key||c.material!==request.material||config.targets[request.target]!==c.role)throw 0;
     const parentTurn=savedTurn(records,c.parent.turnId),receipt=call.evidence?.data as {conversationId?:string;generation?:number}|undefined;
     if(!parentTurn||c.turn.deadlineAt!==parentTurn.deadlineAt||c.key!==`d:${c.parent.turnId}:${request.key}`||receipt?.conversationId!==c.id||receipt.generation!==c.generation)throw 0;
-    if(c.tools.some(name=>name!=='end'&&!SYSTEM_TOOLS.includes(name)&&(!parent.tools.includes(name)||!parent.modelTools.includes(name))))throw 0;
+    if(c.tools.some(name=>name!=='end'&&!SYSTEM_TOOLS.includes(name)&&(!(parentTurn?.tools??parent.tools).includes(name)||!(parentTurn?.modelTools??parent.modelTools).includes(name))))throw 0;
     if(c.modelTools.some(name=>!c.tools.includes(name))||c.generation===config.maxGeneration&&(c.tools.includes('conversation_create')||c.modelTools.includes('conversation_create')))throw 0;
     if(!Array.isArray(c.materialSources)||new Set(c.materialSources).size!==c.materialSources.length)throw 0;
     for(const ref of c.materialSources){const source=records.get(`call:${ref}`) as ToolCall;if(!source?.evidence||!source.outcome||SYSTEM_TOOLS.includes(source.name)||source.name==='end'||!c.tools.includes(source.name)||!c.modelTools.includes(source.name))throw 0;}
@@ -627,5 +661,6 @@ function validateAttempt(attempt:Attempt,previous?:Attempt) {
 }
 
 function validateInputIdentity(input:Input,previous?:Input) {
+  if(previous&&digest(previous.configuration??{})!==digest(input.configuration??{}))throw 0;
   if(previous&&(previous.submissionId!==input.submissionId||previous.requestId!==input.requestId||previous.turnId!==undefined&&previous.turnId!==input.turnId||previous.delivery==='included'&&input.delivery!=='included'))throw 0;
 }

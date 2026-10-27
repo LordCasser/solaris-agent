@@ -9,6 +9,7 @@ export { hashArtifacts, ServiceError, ModelError } from './util.js';
 export type {
   Json, Principal, ModelRef, Usage, UsageField, UsageOptions, UsageMetric, UsageTotals, SessionUsage, Provider,
   GenerationConfig, GenerationChannel, ConversationConfig, DelegationConfig,
+  ChannelConfiguration, ConfigurationRange, ConfigurationValues, ConfigurationOptions, ConfigurationView,
   ToolFactValue, ToolFact, ToolFactsQuery, ToolFactsPage, ToolFactValueQuery, ToolFactValuePage, WorkflowRequest, WorkflowInvestigation, WorkflowCall, WorkflowContext, WorkflowConfig, WorkflowChannel,
   LoopContext, LoopConfig, LoopChannel, InteractiveConfig, InteractiveChannel, Channel,
   Access, Authorize, ModelPayload, ModelTool, ModelToolCall, ModelMessage, ModelResult,

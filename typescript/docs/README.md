@@ -7,5 +7,6 @@
 - [TypeScript 实现规格](../openspec/README.md)：本语言原生运行时的约束与变更归属。
 - [Timeline 分支与索引](timeline-branches.md)：rewind、Promise 提交边界、固定历史投影与原生验证。
 - [模型身份与用量](model-identity-and-usage.md)：已实现的 provider/model、逐字段确认和统计投影。
+- [会话配置](session-configuration.md)：有限选项声明、skills 目录、输入冻结与配置 API。
 
 构建与包入口见 [TypeScript README](../README.md)。本目录不把根目标设计中的未来能力记为当前交付，也不把历史 TypeScript 验收当作跨语言完成。

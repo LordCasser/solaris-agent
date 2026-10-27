@@ -131,7 +131,15 @@ def _at_head(records, history):
 
 def read_payload(records, payload):
     records = _at_head(records, payload["history"])
-    return {**{k: v for k, v in payload.items() if k != "history"}, "messages": clone(project_range(records, payload["history"]))}
+    history = payload["history"]
+    messages = clone(project_range(records, history))
+    prefix = history.get("configurationPrefix")
+    if prefix is not None:
+        count = history.get("replacePrefixCount")
+        if type(count) is not int or count < 1 or not isinstance(prefix, list):
+            raise ServiceError("corrupt-session", 503)
+        messages = clone(prefix) + messages[count:]
+    return {**{k: v for k, v in payload.items() if k != "history"}, "messages": messages}
 
 
 def select_range(records, payload, fixed_end, turn_id, keep_recent, estimate):

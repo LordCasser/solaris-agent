@@ -265,6 +265,16 @@ pub(super) fn validate_delegation<'a>(
                 .get(&format!("call:{}", s(&value["parent"]["callRef"])))
                 .ok_or_else(bad)?;
             let config = &records["init"]["config"];
+            let parent_tools = value["parent"]
+                .get("tools")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_else(|| array(&parent["tools"]));
+            let parent_model_tools = value["parent"]
+                .get("modelTools")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_else(|| array(&parent["modelTools"]));
             if creator["name"] != "conversation_create"
                 || creator["conversationKey"] != parent["key"]
                 || creator["turnId"] != value["parent"]["turnId"]
@@ -281,10 +291,7 @@ pub(super) fn validate_delegation<'a>(
                 || array(&value["tools"])
                     .iter()
                     .filter(|t| !system_tool_name(s(t)) && *t != "end")
-                    .any(|t| {
-                        !array(&parent["tools"]).contains(t)
-                            || !array(&parent["modelTools"]).contains(t)
-                    })
+                    .any(|t| !parent_tools.contains(t) || !parent_model_tools.contains(t))
                 || n(&value["turn"]["deadlineAt"]) > n(&creator["deadlineAt"])
             {
                 return Err(bad());
@@ -649,7 +656,9 @@ impl Stored {
         if received.is_empty() {
             return Ok(false);
         }
-        let config = self.config().await;
+        let base_config = self.config().await;
+        let input = self.input(id).await.unwrap();
+        let config = config_for_input(&base_config, &input);
         let model = &conversation_role(&config, s(&receiver["role"]))["model"];
         for (_, message) in &received {
             let sources = array(&message["sourceCallRefs"])
@@ -825,7 +834,9 @@ impl Stored {
             &self.records().await,
             &format!("conversation:{}", s(&call["conversationKey"])),
         )?;
-        let config = self.config().await;
+        let base_config = self.config().await;
+        let input = self.input(id).await.unwrap();
+        let config = config_for_input(&base_config, &input);
         let result = async {
             if call["name"] == "conversation_create" && n(&c["generation"]) >= n(&config["delegation"]["maxGeneration"]) { return Err(err("delegation-generation-limit")); }
             if !array(&c["tools"]).contains(&call["name"]) || !array(&c["modelTools"]).contains(&call["name"]) { return Err(err("tool-not-allowed")); }
@@ -873,7 +884,17 @@ impl Stored {
     }
 
     async fn create_child(self: &Arc<Self>, call: &Value, id: &str, epoch: u64) -> Result<()> {
-        let config = self.config().await;
+        let base_config = self.config().await;
+        let records = self.records().await;
+        let input = records
+            .iter()
+            .find_map(|(key, input)| {
+                (key.starts_with("input:") && input["submissionId"] == call["submissionId"])
+                    .then_some(input)
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        let config = config_for_input(&base_config, &input);
         let args = &call["prepared"];
         let role_name = format!("delegation:{}", s(&args["target"]));
         let role = conversation_role(&config, &role_name);
@@ -994,7 +1015,7 @@ impl Stored {
                 if active >= n(&config["delegation"]["maxChildren"]) as usize {
                     return Err(err("delegation-capacity"));
                 }
-                json!({"id":uid(),"key":child_key,"role":role_name,"material":args["material"],"materialSources":source_records.iter().map(|source|source["callRef"].clone()).collect::<Vec<_>>(),"ownerSubmissionId":current["ownerSubmissionId"],"generation":generation,"parent":{"key":current["key"],"turnId":current["turn"]["id"],"callRef":call["callRef"]},"tools":allowed,"modelTools":visible,"messageCount":0,"turn":{"id":uid(),"requestId":id,"deadlineAt":current["turn"]["deadlineAt"],"modelCalls":0,"toolCalls":0}})
+                json!({"id":uid(),"key":child_key,"role":role_name,"material":args["material"],"materialSources":source_records.iter().map(|source|source["callRef"].clone()).collect::<Vec<_>>(),"ownerSubmissionId":current["ownerSubmissionId"],"generation":generation,"parent":{"key":current["key"],"turnId":current["turn"]["id"],"callRef":call["callRef"],"tools":current["turn"].get("tools").cloned().unwrap_or_else(||current["tools"].clone()),"modelTools":current["turn"].get("modelTools").cloned().unwrap_or_else(||current["modelTools"].clone())},"tools":allowed,"modelTools":visible,"messageCount":0,"turn":{"id":uid(),"requestId":id,"deadlineAt":current["turn"]["deadlineAt"],"modelCalls":0,"toolCalls":0,"tools":allowed,"modelTools":visible}})
             };
             let data = json!({"conversationId":child["id"],"generation":child["generation"],"status":"working"});
             let mut changes = self.system_receipt(&records, call, data, state.journal.seq + 1)?;
@@ -1005,7 +1026,17 @@ impl Stored {
                         &config,
                         &child,
                         Some(&current),
-                        messages(&config, role, &visible, Some(s(&args["material"]))),
+                        messages(
+                            &config,
+                            role,
+                            &visible,
+                            Some(s(&args["material"])),
+                            records.iter().find_map(|(key, input)| {
+                                (key.starts_with("input:")
+                                    && input["submissionId"] == current["ownerSubmissionId"])
+                                    .then_some(input)
+                            }),
+                        ),
                     ),
                 )?);
             }
@@ -1100,7 +1131,9 @@ impl Stored {
             &self.records().await,
             &format!("conversation:{}", s(&call["conversationKey"])),
         )?;
-        let config = self.config().await;
+        let base_config = self.config().await;
+        let input = self.input(id).await.unwrap();
+        let config = config_for_input(&base_config, &input);
         let source_records = self.records().await;
         let sources = context_sources(&source_records, &sender)?;
         if !self
@@ -1241,7 +1274,9 @@ impl Stored {
 
     async fn ask_message(&self, call: &Value, id: &str, epoch: u64) -> Result<()> {
         let request_key = format!("request:ask:{}", s(&call["callRef"]));
-        let config = self.config().await;
+        let base_config = self.config().await;
+        let input = self.input(id).await.unwrap();
+        let config = config_for_input(&base_config, &input);
         if !self.records().await.contains_key(&request_key) {
             let target = self.message_target(call).await?;
             let (records, seq) = {

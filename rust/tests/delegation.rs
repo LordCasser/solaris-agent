@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -202,6 +202,282 @@ async fn done(sub: &Submission) -> Value {
         .await
         .expect("delegation timeout")
         .unwrap()
+}
+fn shared_budget_channel(kind: &str) -> Channel {
+    let mut channel = channel(kind, 1, 4);
+    let mut config = channel.config.clone();
+    config["configuration"] =
+        json!({"limits":{"maxModelCalls":{"min":1,"max":4},"maxToolCalls":{"min":1,"max":4}}});
+    channel.config = config;
+    channel
+}
+async fn configure_budget(session: &Session, values: Value) {
+    let state = session.configuration().await.unwrap();
+    session
+        .configure(values, state["branchId"].as_str().map(str::to_owned))
+        .await
+        .unwrap();
+}
+#[tokio::test]
+async fn delegated_children_share_input_model_budget_at_request_commit() {
+    for kind in ["interactive", "workflow"] {
+        let dir = Temp::new();
+        let models = Arc::new(AtomicUsize::new(0));
+        let children = Arc::new(AtomicUsize::new(0));
+        let protocol = script({
+            let models = models.clone();
+            let children = children.clone();
+            move |request| {
+                let models = models.clone();
+                let children = children.clone();
+                Box::pin(async move {
+                    models.fetch_add(1, Ordering::SeqCst);
+                    if is_child(&request) {
+                        children.fetch_add(1, Ordering::SeqCst);
+                        Ok(end())
+                    } else {
+                        Ok(calls(vec![
+                            ("conversation_create", create("one")),
+                            ("conversation_create", create("two")),
+                        ]))
+                    }
+                })
+            }
+        });
+        let core = server(&dir, shared_budget_channel(kind), protocol, 4).await;
+        let session = core
+            .create_session("test", &uuid::Uuid::new_v4().to_string(), owner())
+            .await
+            .unwrap();
+        configure_budget(&session, json!({"limits":{"maxModelCalls":2}})).await;
+        let branch = session.view().await.unwrap()["branch"]["branchId"]
+            .as_str()
+            .map(str::to_owned);
+        let submission = session
+            .submit(
+                "budget-run",
+                json!("task"),
+                InputOptions {
+                    branch_id: branch,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let result = done(&submission).await;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["code"], "model-call-limit");
+        assert!(models.load(Ordering::SeqCst) <= 2);
+        core.close().await.unwrap();
+    }
+}
+#[tokio::test]
+async fn delegated_tool_batch_over_shared_budget_is_persisted_without_dispatch() {
+    for kind in ["interactive", "workflow"] {
+        let dir = Temp::new();
+        let models = Arc::new(AtomicUsize::new(0));
+        let children = Arc::new(AtomicUsize::new(0));
+        let protocol = script({
+            let models = models.clone();
+            let children = children.clone();
+            move |_| {
+                let models = models.clone();
+                let children = children.clone();
+                Box::pin(async move {
+                    models.fetch_add(1, Ordering::SeqCst);
+                    children.fetch_add(1, Ordering::SeqCst);
+                    Ok(calls(vec![
+                        ("conversation_create", create("one")),
+                        ("conversation_create", create("two")),
+                    ]))
+                })
+            }
+        });
+        let core = server(&dir, shared_budget_channel(kind), protocol, 4).await;
+        let session = core
+            .create_session("test", &uuid::Uuid::new_v4().to_string(), owner())
+            .await
+            .unwrap();
+        configure_budget(&session, json!({"limits":{"maxToolCalls":1}})).await;
+        let branch = session.view().await.unwrap()["branch"]["branchId"]
+            .as_str()
+            .map(str::to_owned);
+        let submission = session
+            .submit(
+                "tool-budget-run",
+                json!("task"),
+                InputOptions {
+                    branch_id: branch,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let result = done(&submission).await;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["code"], "tool-call-limit");
+        assert_eq!(models.load(Ordering::SeqCst), 1);
+        assert_eq!(children.load(Ordering::SeqCst), 1);
+        core.close().await.unwrap();
+    }
+}
+
+struct ConfiguredTargetScript {
+    parent_calls: AtomicUsize,
+    child_calls: AtomicUsize,
+    asks: AtomicUsize,
+    payloads: Mutex<Vec<Value>>,
+}
+fn configured_target_channel(skills: &PathBuf) -> Channel {
+    let end_schema = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false});
+    let main = json!({"model":"p/old","instructions":"PARENT","sampling":{"maxOutputTokens":256}});
+    let child = json!({"model":"p/old","instructions":"CHILD","sampling":{"maxOutputTokens":256},"end":end_schema});
+    define_interactive_channel(json!({
+        "name":"configured","version":"1","conversation":main,
+        "delegation":{"targets":{"worker":child},"maxGeneration":1,"maxChildren":2},
+        "limits":{"timeoutMs":20000,"maxModelCalls":20,"maxToolCalls":30},
+        "configuration":{
+            "conversations":{"delegate:worker":{"instructions":{"selected":{"label":"Selected","value":"CHILD_SELECTED"}},"model":["p/old","p/new"],"maxOutputTokens":{"min":1,"max":4000}}},
+            "knowledge":{"directory":skills}
+        }
+    }), Arc::new(Flow)).unwrap()
+}
+#[async_trait]
+impl Protocol for ConfiguredTargetScript {
+    async fn stream(&self, request: Value) -> Result<ModelStream> {
+        let payload = request["payload"].clone();
+        self.payloads.lock().unwrap().push(payload.clone());
+        let messages = payload["messages"].as_array().unwrap();
+        let all_text = messages
+            .iter()
+            .map(|message| message["content"].as_str().unwrap_or(""))
+            .collect::<String>();
+        let event = if all_text.contains("following internal question") {
+            self.asks.fetch_add(1, Ordering::SeqCst);
+            json!({"type":"result","text":"child summary","stop":"stop"})
+        } else if all_text.contains("CHILD_SELECTED") {
+            self.child_calls.fetch_add(1, Ordering::SeqCst);
+            end()
+        } else {
+            match self.parent_calls.fetch_add(1, Ordering::SeqCst) {
+                0 => calls(vec![("conversation_create", create("configured-child"))]),
+                1 => {
+                    let child = messages
+                        .iter()
+                        .filter(|message| message["role"] == "tool")
+                        .filter_map(|message| message["content"].as_str())
+                        .filter_map(|content| serde_json::from_str::<Value>(content).ok())
+                        .find_map(|receipt| receipt["conversationId"].as_str().map(str::to_owned))
+                        .expect("create receipt has child id");
+                    calls(vec![(
+                        "conversation_message",
+                        json!({"mode":"ask","conversationId":child,"content":"summarize selected context"}),
+                    )])
+                }
+                2 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                _ => text(),
+            }
+        };
+        Ok(Box::pin(stream::iter(vec![Ok(event)])))
+    }
+}
+#[tokio::test]
+async fn delegated_target_configuration_freezes_model_skill_for_child_and_ask() {
+    let dir = Temp::new();
+    let skills = dir.0.join("skills");
+    std::fs::create_dir_all(skills.join("guide")).unwrap();
+    std::fs::write(skills.join("guide/SKILL.md"), "PRIVATE_SKILL").unwrap();
+    let script = Arc::new(ConfiguredTargetScript {
+        parent_calls: AtomicUsize::new(0),
+        child_calls: AtomicUsize::new(0),
+        asks: AtomicUsize::new(0),
+        payloads: Mutex::new(vec![]),
+    });
+    let channel = configured_target_channel(&skills);
+    let mut options = ServerOptions::new(
+        dir.0.clone(),
+        vec![channel],
+        vec![
+            json!({"id":"p","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"old","wireModelId":"old-wire","contextTokens":32768,"maxOutputTokens":1024},{"id":"new","wireModelId":"new-wire","contextTokens":32768,"maxOutputTokens":4096}]}),
+        ],
+        "e".repeat(64),
+        Arc::new(Auth),
+        Arc::new(Auth),
+    );
+    options.protocol = script.clone();
+    let core = AgentServer::create(options).await.unwrap();
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let session = core
+        .create_session("configured", &session_id, owner())
+        .await
+        .unwrap();
+    let metadata = session.configuration().await.unwrap();
+    session.configure(json!({"conversations":{"delegate:worker":{"instructions":"selected","model":"p/new","maxOutputTokens":2048}},"knowledge":["guide"]}), metadata["branchId"].as_str().map(str::to_owned)).await.unwrap();
+    let branch = session.view().await.unwrap()["branch"]["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    let submission = session
+        .submit(
+            "configured-run",
+            json!("task"),
+            InputOptions {
+                branch_id: branch,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done(&submission).await["status"], "completed");
+    assert_eq!(script.asks.load(Ordering::SeqCst), 1);
+    let payloads = script.payloads.lock().unwrap().clone();
+    let asked = payloads
+        .iter()
+        .find(|payload| {
+            payload["messages"]
+                .to_string()
+                .contains("following internal question")
+        })
+        .unwrap();
+    assert_eq!(asked["model"], "new-wire");
+    assert_eq!(asked["maxOutputTokens"], 2048);
+    assert!(asked["messages"].to_string().contains("PRIVATE_SKILL"));
+    let child = payloads
+        .iter()
+        .find(|payload| payload["messages"].to_string().contains("CHILD_SELECTED"))
+        .unwrap();
+    assert_eq!(child["model"], "new-wire");
+    assert_eq!(child["maxOutputTokens"], 2048);
+    assert!(child["messages"].to_string().contains("PRIVATE_SKILL"));
+    let calls = script.payloads.lock().unwrap().len();
+    core.close().await.unwrap();
+    let reopened = {
+        let mut options = ServerOptions::new(
+            dir.0.clone(),
+            vec![configured_target_channel(&skills)],
+            vec![
+                json!({"id":"p","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"old","wireModelId":"old-wire","contextTokens":32768,"maxOutputTokens":1024},{"id":"new","wireModelId":"new-wire","contextTokens":32768,"maxOutputTokens":4096}]}),
+            ],
+            "e".repeat(64),
+            Arc::new(Auth),
+            Arc::new(Auth),
+        );
+        options.protocol = script.clone();
+        AgentServer::create(options).await.unwrap()
+    };
+    let cold = reopened
+        .open_session("configured", &session_id, owner())
+        .await
+        .unwrap();
+    assert_eq!(
+        cold.configuration().await.unwrap()["values"]["conversations"]["delegate:worker"]["model"],
+        "p/new"
+    );
+    assert_eq!(
+        cold.find_input("configured-run").await.unwrap().unwrap()["status"],
+        "completed"
+    );
+    assert_eq!(script.payloads.lock().unwrap().len(), calls);
+    reopened.close().await.unwrap();
 }
 fn records(dir: &Temp) -> BTreeMap<String, Value> {
     let file = std::fs::read_dir(dir.0.join("test/sessions"))
@@ -488,6 +764,111 @@ async fn forged_create_at_generation_limit_is_paired_and_does_not_stop_parent() 
             .filter(|(k, v)| k.starts_with("conversation:") && !v["parent"].is_null())
             .count(),
         1
+    );
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn interactive_configuration_filters_system_tools_by_frozen_generation() {
+    let dir = Temp::new();
+    let configured_seen = Arc::new(AtomicBool::new(false));
+    let configured_check = configured_seen.clone();
+    let restored_seen = Arc::new(AtomicBool::new(false));
+    let restored_check = restored_seen.clone();
+    let protocol = script(move |request| {
+        let configured_seen = configured_check.clone();
+        let restored_seen = restored_check.clone();
+        Box::pin(async move {
+            let tools = request["payload"]["tools"].to_string();
+            let messages = request["payload"]["messages"].as_array().unwrap();
+            let latest_user = messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+                .map(|message| message["content"].as_str().unwrap_or(""))
+                .unwrap_or("");
+            if latest_user.contains("restore-task") {
+                assert!(tools.contains("conversation_create"), "tools: {tools}");
+                restored_seen.store(true, Ordering::SeqCst);
+                Ok(text())
+            } else if latest_user.contains("configured-limit") {
+                assert!(!tools.contains("conversation_create"), "tools: {tools}");
+                if !configured_seen.swap(true, Ordering::SeqCst) {
+                    Ok(calls(vec![("conversation_create", create("forged"))]))
+                } else {
+                    Ok(end())
+                }
+            } else {
+                Ok(end())
+            }
+        })
+    });
+    let mut channel = channel("interactive", 1, 2);
+    channel.config["configuration"] = json!({
+        "delegation":{"maxGeneration":{"min":0,"max":1}}
+    });
+    let server = server(&dir, channel, protocol, 1).await;
+    let session = server
+        .create_session("test", &uuid::Uuid::new_v4().to_string(), owner())
+        .await
+        .unwrap();
+    let branch = session.view().await.unwrap()["branch"]["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    session
+        .configure(json!({"delegation":{"maxGeneration":0}}), branch.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        session.configuration().await.unwrap()["values"]["delegation"]["maxGeneration"],
+        0
+    );
+    let first = session
+        .submit(
+            "configured-limit",
+            json!("configured-limit"),
+            InputOptions {
+                branch_id: branch,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        records(&dir)
+            .iter()
+            .find(|(key, _)| key.as_str() == "input:configured-limit")
+            .unwrap()
+            .1["configuration"]["delegation"]["maxGeneration"],
+        0
+    );
+    assert_eq!(done(&first).await["status"], "failed");
+
+    let branch = session.view().await.unwrap()["branch"]["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    session.configure(json!({}), branch.clone()).await.unwrap();
+    let second = session
+        .submit(
+            "restored-limit",
+            json!("restore-task"),
+            InputOptions {
+                branch_id: branch,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done(&second).await["status"], "completed");
+    assert!(restored_seen.load(Ordering::SeqCst));
+    assert_eq!(
+        records(&dir)
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with("conversation:") && key.as_str() != "conversation:main"
+            })
+            .count(),
+        0
     );
     server.close().await.unwrap();
 }

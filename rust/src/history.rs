@@ -112,6 +112,13 @@ pub fn read_payload(records: &Records, payload: &Value) -> Result<Value> {
         messages.push(wire_message(&entry.value)?);
     }
     emit_notes(&mut messages, count);
+    if let Some(prefix) = history.get("prefix").and_then(Value::as_array) {
+        let replace = history["prefixCount"].as_u64().ok_or_else(corrupt)? as usize;
+        if replace > messages.len() || prefix.is_empty() {
+            return Err(corrupt());
+        }
+        messages.splice(0..replace, prefix.iter().cloned());
+    }
     let mut fixed = payload.clone();
     fixed.as_object_mut().ok_or_else(corrupt)?.remove("history");
     fixed["messages"] = json!(messages);

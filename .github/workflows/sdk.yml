@@ -66,6 +66,7 @@ jobs:
           cargo build --locked --example timeline_contract_server
           cargo build --locked --example model_usage_contract
           cargo build --locked --example delegation_contract
+          cargo build --locked --example configuration_contract
           ../python/.venv/bin/python scripts/check-package.py
       - name: Cross-language HTTP contract
         run: python scripts/check-http-contract.py
@@ -79,6 +80,8 @@ jobs:
         run: python scripts/check-model-usage-contract.py
       - name: Cross-language delegation and usage contract
         run: python scripts/check-delegation-contract.py
+      - name: Cross-language session configuration contract
+        run: python scripts/check-configuration-contract.py
       - name: Build distribution artifacts
         run: |
           mkdir -p dist/sdk

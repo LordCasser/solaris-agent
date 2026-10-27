@@ -18,6 +18,7 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 | 共同能力 / Schema 标识 | Schema 版本 | 合同 |
 |---|---|---|
 | [session-service](specs/session-service/spec.md) | `0.1.0` | 身份、接纳、查询、停止、持久恢复与用量 |
+| [session-configuration](specs/session-configuration/spec.md) | `0.1.0` | 显式配置选项、skills 目录、输入冻结和输入树共享预算 |
 | [generation-channel](specs/generation-channel/spec.md) | `0.1.0` | 单次无工具生成和完整输出 |
 | [workflow-channel](specs/workflow-channel/spec.md) | `0.1.0` | 程序检查点、稳定调用、工具事实读取、end 候选与阶段采用 |
 | [interactive-channel](specs/interactive-channel/spec.md) | `0.1.0` | 队列、turn、历史和正文事件 |
