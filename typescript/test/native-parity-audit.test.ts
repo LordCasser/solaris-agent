@@ -22,7 +22,7 @@ test('finish invalidates the workflow invocation before a later request can crea
   });
   const f = await setup(t, { channels: [channel] });
   const session = await f.create();
-  const receipt = await session.submit({ requestId: 'finished', content: 'task' });
+  const receipt = await session.submit({branchId:'main', requestId: 'finished', content: 'task' });
   assert.deepEqual(await receipt.wait(), { status: 'completed', output: 'finished candidate' });
   assert.equal(staleCode, 'stale-invocation');
   const records = await f.records(session.sessionId);
@@ -47,7 +47,7 @@ test('nonretryable and exhausted summary attempts finish with context-budget', a
     const session = await f.create();
     await seed(session, 2);
     active = true;
-    const result = await (await session.submit({ requestId: 'trigger', content: 'trigger compaction' })).wait();
+    const result = await (await session.submit({branchId:'main', requestId: 'trigger', content: 'trigger compaction' })).wait();
     assert.deepEqual(result, { status: 'failed', code: 'context-budget' });
     assert.equal(answerCalls, 1);
     assert.equal(summaryCalls, expectedCalls);

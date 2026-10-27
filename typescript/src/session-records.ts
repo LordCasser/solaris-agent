@@ -1,4 +1,5 @@
-import type { ConversationConfig, Endpoint, GenerationChannel, Json, ModelResult, Principal, Usage } from './types.js';
+import type { ConversationConfig, Endpoint, GenerationChannel, Json, ModelResult, Principal, Usage, SafePoint } from './types.js';
+import type { Change } from './journal.js';
 import type { ToolSpec } from './tools.js';
 import type { Artifact } from './artifacts.js';
 import { readHistory, readPayload, type Compaction, type StoredMessage, type StoredPayload } from './history.js';
@@ -23,7 +24,7 @@ export type Init = { sessionId: string; channel: string; owner: Principal; imple
   ({ kind: 'generation'; config: GenerationSnapshot } | { kind: 'workflow'; config: WorkflowSnapshot } | {kind:'interactive';config:WorkflowSnapshot} | {kind:'loop';config:LoopSnapshot});
 export type Input = {
   submissionId: string; requestId: string; content: Json; parsed: Json; rendered?: string;
-  acceptedAt: number; deadlineAt: number;
+  acceptedAt: number; deadlineAt: number; branchId?:string; seedHead?:string;
   delivery?:'queued'|'included'|'discarded'; turnId?:string;
   source?:'external'|'schedule'; scheduledAt?:number;
   stop?: { status: 'failed' | 'cancelled'; code: string };
@@ -136,6 +137,7 @@ export function validateSessionRecords(records: ReadonlyMap<string, unknown>,pri
       if(prior?.result&&prior!==request&&digest(prior.result)!==digest(request.result))throw 0;
       readPayload(records,request.payload);
       const history=request.payload.history;
+      if(history.ref!==request.requestRef&&!requests.some(([,source])=>source.requestRef===history.ref))throw 0;
       if(request.owner?.conversationKey) {
         const c=records.get(`conversation:${request.owner.conversationKey}`) as Conversation|undefined;
         if(!c||history.id!==c.id||history.count>c.messageCount)throw 0;
@@ -181,9 +183,9 @@ export function validateSessionRecords(records: ReadonlyMap<string, unknown>,pri
             pending.delete(message.callId);
           } else {
             if(pending.size)throw 0;
-            if(message.role==='assistant')for(const invocation of message.toolCalls??[]) {
+            if(message.role==='assistant')for(const [at,invocation] of (message.toolCalls??[]).entries()) {
               const call=remaining.shift();
-              if(!call||call.providerId!==invocation.id||call.name!==invocation.name||call.rawArguments!==invocation.arguments||pending.has(invocation.id)||d.init.kind==='interactive'&&message.turnId!==call.turnId)throw 0;
+              if(!call||message.callRefs?.[at]!==call.callRef||call.providerId!==invocation.id||call.name!==invocation.name||call.rawArguments!==invocation.arguments||pending.has(invocation.id)||d.init.kind==='interactive'&&message.turnId!==call.turnId)throw 0;
               pending.set(invocation.id,call);
             }
           }
@@ -242,7 +244,8 @@ export function validateSessionRecords(records: ReadonlyMap<string, unknown>,pri
       if(id!==`compaction:${range.source}`||!source?.compactionAttempted||!c||c.id!==range.historyId||range.previous!==source.payload.history.compaction||summary?.summaryFor!==range.source||summary.purpose!=='summary'||summary.attemptLimit!==2||summary.payload.tools?.length||summary.owner?.deadlineAt!==source.owner?.deadlineAt)throw 0;
       const role=(d.init.config as WorkflowSnapshot).roles[source.owner!.role];
       const selected=selectRange(records,source.payload,1+d.init.config.knowledge.length,source.owner!.turnId!,contextBudget(role,d.init.config.limits).recent);
-      if(!selected||selected.from!==range.from||selected.to!==range.to)throw 0;
+      if(!selected||selected.from!==range.from||selected.to!==range.to||range.historyRef!==source.payload.history.ref)throw 0;
+      const original=readHistory(records,source.payload.history);if(range.fromMessage!==original[range.from]?.messageId||range.toMessage!==original[range.to-1]?.messageId)throw 0;
       if(digest(readPayload(records,summary.payload))!==digest(summaryPayload(records,source.payload,range)))throw 0;
       const prior=priorRecords?.get(id) as Compaction|undefined;
       const {replacement:_next,...fixed}=range;
@@ -262,4 +265,25 @@ export function validateSessionRecords(records: ReadonlyMap<string, unknown>,pri
     if(messages.some(([id,value])=>priorRecords?.has(id)&&priorRecords.get(id)!==value))throw 0;
     if(records.size!==1+(d.init.kind==='interactive'?inputs.length+turns.length:d.input?1:0)+(d.workflow?1:0)+requests.length+entriesOf(records,'attempt:').length+calls.length+conversations.length+messages.length+compactions.length)throw 0;
   } catch { throw new ServiceError('corrupt-session', 503); }
+}
+
+// A safe point describes the same complete business batch on replay and on append.
+export function timelinePoint(changes:readonly Change[],previous:ReadonlyMap<string,unknown>,records:ReadonlyMap<string,unknown>):Omit<SafePoint,'pointId'|'branchId'|'commitSeq'>|undefined {
+  const init=records.get('init') as Init|undefined;if(!init)return;
+  if(init.kind==='interactive'){
+    if(!previous.has('init'))return {kind:'interactive-start'};
+    const ended=changes.find(c=>c.id.startsWith('input:')&&(c.value as Input).terminal&&(c.value as Input).delivery==='included')?.value as Input|undefined;
+    if(ended&&savedTurn(records,ended.turnId!)?.terminal&&!entriesOf<ToolCall>(records,'call:').some(([,call])=>call.turnId===ended.turnId&&!call.outcome))return {kind:'interactive-turn',requestId:ended.requestId};
+  }
+  if(init.kind==='workflow'){
+    const next=changes.find(c=>c.id==='workflow')?.value as Workflow|undefined,prior=previous.get('workflow') as Workflow|undefined,input=data(records).input;
+    if(!input||!next||next.active||next.candidate!==undefined||prior&&next.revision<=prior.revision)return;
+    if(entriesOf<Conversation>(records,'conversation:').some(([,c])=>!c.turn.terminal)||entriesOf<ToolCall>(records,'call:').some(([,call])=>!call.outcome)||entriesOf<Request>(records,'request:').some(([,request])=>!request.result&&!request.stop&&!request.replacedBy))return;
+    return {kind:prior?'workflow-checkpoint':'workflow-start',requestId:input.requestId};
+  }
+}
+
+export function timelineIdle(records:ReadonlyMap<string,unknown>):boolean {
+  const d=data(records);
+  return (!d.input||!!d.input.terminal)&&!entriesOf<Input>(records,'input:').some(([,input])=>!input.terminal)&&!entriesOf<Conversation>(records,'conversation:').some(([,c])=>c.turn&&!c.turn.terminal)&&!entriesOf<ToolCall>(records,'call:').some(([,call])=>!call.outcome);
 }

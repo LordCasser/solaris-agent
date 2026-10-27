@@ -202,6 +202,7 @@ def check(language, session_ids):
             headers, view = expect(port, "PUT", path, 201, {})
             assert next(v for k, v in headers.items() if k.lower() == "location") == path
             assert view["kind"] == "generation"
+            assert view["capabilities"]["rewind"] is False
             transcript["session-shape"] = (sorted(view), view["capabilities"], view["active"], view["cancelRequested"])
             return path
 
@@ -218,6 +219,10 @@ def check(language, session_ids):
 
         path = create()
         expect(port, "PUT", path, 200, {})
+        for method, suffix, body in (("GET", "/safe-points", None),
+                                     ("POST", "/rewinds", {"operationId": "unsupported", "pointId": "point", "expectedHead": {"branchId": "branch", "head": "head"}})):
+            _, unsupported = expect(port, method, path + suffix, 400, body)
+            assert unsupported["error"]["code"] == "unsupported-capability", unsupported
         headers, method = expect(port, "DELETE", path, 405)
         assert next(v for k, v in headers.items() if k.lower() == "allow") == "GET, PUT"
         transcript["method"] = method

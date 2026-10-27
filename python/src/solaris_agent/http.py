@@ -145,7 +145,8 @@ def create_http_app(core, authenticate):
             allowed = (["GET"] if not session_id else ["GET", "PUT"] if not resource else
                        ["GET", "POST"] if resource == "inputs" and not request_id else
                        ["GET"] if resource == "inputs" and request_id and (not events or events == "events") else
-                       ["GET"] if resource == "messages" and not request_id else
+                       ["GET"] if resource in ("messages", "safe-points") and not request_id else
+                       ["POST"] if resource == "rewinds" and not request_id else
                        ["POST"] if resource == "cancellations" and not request_id else [])
             if not allowed:
                 raise ServiceError("not-found", 404)
@@ -175,33 +176,44 @@ def create_http_app(core, authenticate):
                 return web.json_response(await session.view(), headers={"Cache-Control": "no-store"})
             if resource == "cancellations":
                 value = await body(request)
-                keys(value, ("turnId",))
+                keys(value, ("turnId", "branchId"))
                 turn_id = value.get("turnId")
                 if "turnId" in value and not isinstance(turn_id, str):
                     raise ServiceError("invalid-turn-id")
-                return web.json_response(await session.abort(turn_id=turn_id), headers={"Cache-Control": "no-store"})
+                return web.json_response(await session.abort(turn_id=turn_id, branch_id=value.get("branchId")), headers={"Cache-Control": "no-store"})
+
+            if resource == "rewinds":
+                value = await body(request)
+                keys(value, ("operationId", "pointId", "expectedHead"))
+                result, created = await session._rewind(operation_id=value.get("operationId"), point_id=value.get("pointId"), expected_head=value.get("expectedHead"))
+                return web.json_response(result, status=201 if created else 200, headers={"Cache-Control": "no-store"})
 
             options = {}
+            if resource in ("messages", "safe-points") and "branchId" in request.query:
+                options["branch_id"] = request.query["branchId"]
             if "limit" in request.query:
                 options["limit"] = number(request.query["limit"])
             if "cursor" in request.query:
                 options["cursor"] = request.query["cursor"]
+            if resource == "safe-points":
+                return web.json_response(await session.safe_points(**options), headers={"Cache-Control": "no-store"})
             if resource == "messages":
-                view = await session.view()
-                if view["kind"] != "interactive":
-                    raise ServiceError("not-found", 404)
+                if "head" in request.query:
+                    options["head"] = request.query["head"]
                 if "untilCommit" in request.query:
                     options["until_commit"] = number(request.query["untilCommit"])
                 return web.json_response(await session.messages(**options), headers={"Cache-Control": "no-store"})
 
             if method == "POST":
                 value = await body(request)
-                keys(value, ("requestId", "content", "mode"))
-                if not isinstance(value.get("requestId"), str) or "content" not in value:
+                keys(value, ("requestId", "content", "mode", "branchId", "continuation"))
+                if not isinstance(value.get("requestId"), str):
+                    raise ServiceError("invalid-input")
+                if value.get("continuation") is True and "mode" in value:
                     raise ServiceError("invalid-input")
                 if "mode" in value and not isinstance(value["mode"], str):
                     raise ServiceError("invalid-input-mode")
-                receipt = await session.submit(request_id=value["requestId"], content=value["content"], mode=value.get("mode"))
+                receipt = await session.submit(request_id=value["requestId"], **({"content": value["content"]} if "content" in value else {}), branch_id=value.get("branchId"), continuation=value.get("continuation", False), mode=value.get("mode"))
                 # Acceptance is durable even if the client disconnects; recheck before returning its data.
                 await require_identity(request, principal_value)
                 await session.find_input(receipt.request_id)

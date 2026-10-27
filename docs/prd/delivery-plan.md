@@ -45,6 +45,8 @@ P0、P1 和 P2 交互 MVP 已完成审查修复和场景验收，三个 change �
 
 模型身份与用量按 [M-01 至 U-05](model-usage.md) 拆成 [use-provider-model-identity](../../openspec/changes/use-provider-model-identity/proposal.md)、[add-token-cache-statistics](../../openspec/changes/add-token-cache-statistics/proposal.md)。本轮只完成设计/spec；统计先覆盖 session/输入/调查，C-10 的跨 session 时间窗及平均耗时仍延期，不能将旧 report 全章当成本增量范围。
 
+2026-10-27 [R-01 至 R-06：timeline rewind](timeline-rewind.md) 已完成三语言实现、失败恢复验证及归档，见 [add-timeline-branch-rewind](../../openspec/changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md)。交付范围为 interactive/workflow，不扩大本表的其他特性。D-J01 的 Journal 候选与校验成本仍单独处理。
+
 这些条目不是新的 MVP，也不与第三个 MVP 捆绑。相同优先级按实际需要选择；没有依赖关系的不强制按表序实施。候选 change 名仅用于排期，尚不创建空的规格目录。
 
 | 需求 | 优先级 | 候选 change | 前置条件与最小范围 |

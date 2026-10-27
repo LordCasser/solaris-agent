@@ -65,7 +65,7 @@ def test_finish_makes_workflow_context_stale_before_later_request_can_create_rec
 
             server = await within(open_server(Path(directory), channels=[channel], protocol=Protocol(stream)))
             session = await within(server.create_session(channel="finish-audit", session_id=str(uuid4()), principal=OWNER))
-            receipt = await within(session.submit(request_id="finished", content="task"))
+            receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="finished", content="task"))
             assert await within(receipt.wait()) == {"status": "completed", "output": "finished candidate"}
             records = session._stored.records
             assert stale_codes == ["stale-invocation"]
@@ -103,10 +103,10 @@ def test_nonretryable_or_exhausted_summary_attempts_end_as_context_budget():
                 server = await within(open_server(Path(directory), channels=[channel], protocol=Protocol(stream)))
                 session = await within(server.create_session(channel="chat", session_id=str(uuid4()), principal=OWNER))
                 for index in range(2):
-                    result = await within((await within(session.submit(request_id=f"seed-{index}", content=f"history {index}"))).wait())
+                    result = await within((await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id=f"seed-{index}", content=f"history {index}"))).wait())
                     assert result["status"] == "completed"
                 active = True
-                receipt = await within(session.submit(request_id="trigger", content="trigger compaction"))
+                receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="trigger", content="trigger compaction"))
                 assert await within(receipt.wait()) == {"status": "failed", "code": "context-budget"}
                 assert summary_calls == expected_summary_calls
                 assert answer_calls == 1

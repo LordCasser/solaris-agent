@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
-import type { AgentServer } from './core.js';
+import { rewindCreated, type AgentServer } from './core.js';
 import type { Json, Principal } from './types.js';
 import { bounded, keys, object, ServiceError } from './util.js';
 
@@ -32,7 +32,7 @@ export function createHttpServer(core: AgentServer, authenticate: (request: Inco
       if(parts[0]!=='channels'||parts[2]!=='sessions'||parts.length<3||parts.length>7)throw new ServiceError('not-found',404);
       const channel=parts[1],sessionId=parts[3],resource=parts[4],requestId=parts[5],events=parts[6];
       const method=request.method??'GET';
-      const allowed = !sessionId ? ['GET'] : !resource ? ['GET','PUT'] : resource==='inputs' && !requestId ? ['GET','POST'] : resource==='inputs' && requestId && (!events||events==='events') ? ['GET'] : resource==='messages' && !requestId ? ['GET'] : resource==='cancellations' && !requestId ? ['POST'] : [];
+      const allowed = !sessionId ? ['GET'] : !resource ? ['GET','PUT'] : resource==='inputs' && !requestId ? ['GET','POST'] : resource==='inputs' && requestId && (!events||events==='events') ? ['GET'] : (resource==='messages'||resource==='safe-points') && !requestId ? ['GET'] : resource==='rewinds'&&!requestId?['POST'] : resource==='cancellations' && !requestId ? ['POST'] : [];
       if(!allowed.length)throw new ServiceError('not-found',404);
       if(!allowed.includes(method)){response.setHeader('Allow',allowed.join(', '));throw new ServiceError('method-not-allowed',405);}
       if(!sessionId) {
@@ -48,27 +48,29 @@ export function createHttpServer(core: AgentServer, authenticate: (request: Inco
       const session=await core.openSession({channel,sessionId,principal,...(resource==='cancellations'?{access:'cancel' as const}:{})});
       if(!resource){send(response,200,await session.view());return;}
       if(resource==='cancellations') {
-        const value=await body(request);keys(value,['turnId']);
+        const value=await body(request);keys(value,['turnId','branchId']);
         if(value.turnId!==undefined&&typeof value.turnId!=='string')throw new ServiceError('invalid-turn-id');
-        send(response,200,await session.abort(value.turnId===undefined?{}:{turnId:value.turnId}));return;
+        send(response,200,await session.abort({...(value.turnId===undefined?{}:{turnId:value.turnId}),...(typeof value.branchId==='string'?{branchId:value.branchId}:{})}));return;
       }
       const pageOptions=()=>({
         ...(url.searchParams.has('limit')?{limit:Number(url.searchParams.get('limit'))}:{}),
         ...(url.searchParams.has('cursor')?{cursor:url.searchParams.get('cursor')!}:{}),
       });
+      if(resource==='rewinds'){const value=await body(request);keys(value,['operationId','pointId','expectedHead']);const expected=object(value.expectedHead);keys(expected,['branchId','head']);if(typeof value.operationId!=='string'||typeof value.pointId!=='string'||typeof expected.branchId!=='string'||typeof expected.head!=='string')throw new ServiceError('invalid-rewind');const receipt=await session.rewind({operationId:value.operationId,pointId:value.pointId,expectedHead:{branchId:expected.branchId,head:expected.head}});send(response,rewindCreated(receipt)?201:200,receipt);return;}
+      if(resource==='safe-points'){send(response,200,await session.safePoints({...pageOptions(),...(url.searchParams.has('branchId')?{branchId:url.searchParams.get('branchId')!}:{})}));return;}
       if(resource==='messages') {
-        const view=await session.view();
-        if(view.kind!=='interactive')throw new ServiceError('not-found',404);
         send(response,200,await session.messages({
           ...pageOptions(),
+          ...(url.searchParams.has('branchId')?{branchId:url.searchParams.get('branchId')!}:{}),
+          ...(url.searchParams.has('head')?{head:url.searchParams.get('head')!}:{}),
           ...(url.searchParams.has('untilCommit')?{untilCommit:Number(url.searchParams.get('untilCommit'))}:{}),
-        }));return;
+        }).catch(error=>{if(error instanceof ServiceError&&error.code==='unsupported-capability')throw new ServiceError('not-found',404);throw error;}));return;
       }
       if(method==='POST') {
-        const value=await body(request);keys(value,['requestId','content','mode']);
-        if(typeof value.requestId!=='string'||!Object.hasOwn(value,'content'))throw new ServiceError('invalid-input');
+        const value=await body(request);keys(value,['requestId','content','mode','branchId','continuation']);
+        if(typeof value.requestId!=='string')throw new ServiceError('invalid-input');
         if(value.mode!==undefined&&typeof value.mode!=='string')throw new ServiceError('invalid-input-mode');
-        const receipt=await session.submit({requestId:value.requestId,content:value.content as Json,...(value.mode!==undefined?{mode:value.mode as 'followUp'}:{})});
+        const receipt=await session.submit({requestId:value.requestId,...(Object.hasOwn(value,'content')?{content:value.content as Json}:{}),...(typeof value.branchId==='string'?{branchId:value.branchId}:{}),...(Object.hasOwn(value,'continuation')?{continuation:value.continuation as true}:{}),...(value.mode!==undefined?{mode:value.mode as 'followUp'}:{})});
         // A disconnect or loss of read permission does not roll back this acceptance.
         if(!sameIdentity(await identity(request),principal))throw new ServiceError('forbidden',403);
         await session.findInput(receipt.requestId);

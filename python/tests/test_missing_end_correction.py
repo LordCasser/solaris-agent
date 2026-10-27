@@ -15,7 +15,7 @@ def text(value="Candidate from existing evidence"):
 
 def history(handle):
     c = handle._stored.records[ref_for(handle)]
-    return read_history(handle._stored.records, {"id": c["id"], "count": c["messageCount"]})
+    return read_history(handle._stored.records, {"id": c["id"], "count": c["messageCount"], "ref": c["historyRef"]})
 
 
 def feedback(messages):
@@ -34,7 +34,7 @@ def test_plain_stop_continues_native_investigation_and_reuses_evidence(tmp_path,
         core = await open_core(tmp_path, channel({**ROLE, "tools": ["lookup"]}, kind=kind), model, [tool])
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             original = handle._stored.input("run")
             assert (await finish(handle))["status"] == "completed"
             assert executions == [1] and len(model.requests) == 3
@@ -61,7 +61,7 @@ def test_repeated_and_empty_stops_preserve_result_without_empty_assistant_histor
         core = await open_core(tmp_path, channel(), model)
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert (await finish(handle))["status"] == "completed"
             messages = history(handle)
             assert len(feedback(messages)) == 3
@@ -83,7 +83,7 @@ def test_correction_uses_original_model_call_limit(tmp_path, limit):
         core = await open_core(tmp_path, definition, model)
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert await finish(handle) == {"status": "failed", "code": "model-call-limit"}
             assert len(model.requests) == limit and len(feedback(history(handle))) == limit
             assert handle._stored.records[ref_for(handle)]["turn"]["modelCalls"] == limit
@@ -98,7 +98,7 @@ def test_stop_with_tool_calls_is_invalid_and_never_corrected_or_executed(tmp_pat
         core = await open_core(tmp_path, channel(), model)
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert await finish(handle) == {"status": "failed", "code": "invalid-output"}
             assert len(model.requests) == 1 and feedback(history(handle)) == []
             assert not any(k.startswith("call:") for k in handle._stored.records)
@@ -114,7 +114,7 @@ def test_correction_history_is_subject_to_original_context_budget(tmp_path):
         core = await open_core(tmp_path, channel(role), model)
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert await finish(handle) == {"status": "failed", "code": "context-budget"}
             assert len(model.requests) == 1 and len(feedback(history(handle))) == 1
             assert handle._stored.records[ref_for(handle)]["turn"]["modelCalls"] == 2
@@ -150,7 +150,7 @@ def test_replay_at_each_correction_boundary_preserves_original_result_and_eviden
             return seq
         stored.journal.acommit = interrupt
         try:
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             await asyncio.wait_for(stopped.wait(), 3)
             assert len(model.requests) == 2 and executions == [1]
             saved = next(v for k, v in stored.records.items() if k.startswith("request:") and v.get("result", {}).get("stop") == "stop")
@@ -204,10 +204,10 @@ def test_current_eligibility_and_child_deadline_win_before_correction(tmp_path, 
         handle = await session(core)
         stored = handle._stored
         try:
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             await asyncio.wait_for(checking.wait(), 3)
             if decision == "cancel":
-                await handle.abort()
+                await handle.abort(branch_id=handle._stored.records.get("current", {}).get("branchId"), )
             elif decision == "close":
                 await handle.close()
             elif decision == "deadline":
@@ -257,7 +257,7 @@ def test_correction_history_can_be_compacted_without_accepted_input_fabrication(
         core = await open_core(tmp_path, channel(role), CompactingModel(), [tool])
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert (await finish(handle))["status"] == "completed"
             assert len(main) == 5 and len(summaries) == 1
             source = json.loads(summaries[0]["payload"]["messages"][1]["content"].split("\n", 1)[1])
@@ -296,7 +296,7 @@ async def main():
             yield response(call("lookup", {}, "lookup")) if self.calls == 1 else {"type": "result", "text": "candidate after evidence", "stop": "stop"}
     core = await open_core(sys.argv[1], channel({**ROLE, "tools": ["lookup"]}), ProcessModel(), [tool])
     handle = await core.create_session(channel="workflow", session_id="11111111-1111-4111-8111-111111111111", principal={"namespace": "facts", "id": "owner", "scope": "test"})
-    await handle.submit(request_id="run", content="task")
+    await handle.submit(branch_id=(await handle.view()).get("branch", {}).get("branchId"), request_id="run", content="task")
     await asyncio.Event().wait()
 asyncio.run(main())
 '''
@@ -363,7 +363,7 @@ def test_child_deadline_during_result_authorization_precedes_denial_or_unknown(t
         handle = await session(core)
         stored = handle._stored
         try:
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             await asyncio.wait_for(entered.wait(), 3)
             with patch("solaris_agent.core.now", return_value=child_deadline):
                 release.set()
@@ -402,7 +402,7 @@ def test_child_deadline_before_corrected_request_dispatch_precedes_authorization
         handle = await session(core)
         stored = handle._stored
         try:
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             await asyncio.wait_for(entered.wait(), 3)
             with patch("solaris_agent.core.now", return_value=child_deadline):
                 release.set()

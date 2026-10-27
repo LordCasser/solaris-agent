@@ -15,6 +15,7 @@
 | [interactive-channel](../../openspec/specs/interactive-channel/spec.md) | `core` 的 conversation、队列、观察与 `http` SSE |
 | [loop-channel](../../openspec/specs/loop-channel/spec.md) | `core` 的 workflow、timer 与接纳提交 |
 | [tool-conversations](../../openspec/specs/tool-conversations/spec.md) | `ToolHandler`、`history`、`protocol`、可选 `mcp` |
+| [timeline-branches](../../openspec/specs/timeline-branches/spec.md) | `timeline`、`Records`、状态锁/阻塞提交、SDK 控制参数和 HTTP |
 
 新增功能或改变可观察语义时，先修改根共享 change，逐语言列出实现与失败/恢复验证；Rust change 只记录该功能所需的本地实现决策。仅涉及 Rust 内部结构时，可在本地记录，不借此扩大共享功能范围。目标架构或债务不算已交付能力，历史归档验收不重写。
 
@@ -33,3 +34,5 @@ openspec validate --all --strict --no-interactive
 - [type-core-records](changes/archive/2026-10-26-type-core-records/proposal.md)：模型 attempt 记录闭环已类型化、审查并归档；其他核心记录保持原 JSON。
 
 current spec 只记录已实施边界；其他记录的未来类型化目标不表示已交付能力。
+
+[Timeline 原生实现](changes/archive/2026-10-27-add-timeline-history-index/proposal.md)已完成实现、共同验收并归档，约束已合入 native-runtime。Arc 索引、提交所有权和实际 crate 消费证据见[开发记录](../docs/development.md)。

@@ -26,12 +26,17 @@ def value_projection(stored, call, field, force_ref=False):
 def _investigation(stored, principal, ref, request_id):
     item = stored.input(request_id)
     conversation = stored.records.get(ref)
+    inherited = None
+    if item and item.get("inheritedHead") and isinstance(ref, str):
+        inherited = stored.journal.records.indexes.view(item["inheritedHead"]).get(ref)
+        if inherited and inherited.get("turn", {}).get("terminal", {}).get("status") != "completed":
+            inherited = None
     if (stored.init["kind"] not in ("workflow", "loop") or not item or not isinstance(ref, str)
             or not ref.startswith("conversation:") or not conversation
-            or conversation.get("ownerSubmissionId") != item["submissionId"]
+            or conversation.get("ownerSubmissionId") != item["submissionId"] and not inherited
             or any(principal.get(k) != stored.init["owner"][k] for k in ("id", "namespace"))):
         raise ServiceError("investigation-forbidden", 403)
-    return conversation
+    return {**inherited, "inheritedHead": item["inheritedHead"]} if inherited else conversation
 
 
 async def _authorize(stored, principal, conversation, calls):
@@ -60,7 +65,9 @@ def _boundary(stored, boundary):
 
 
 def _calls(stored, conversation, boundary):
-    return sorted((c for k, c in stored.records.items() if k.startswith("call:")
+    records = stored.journal.records.indexes.view(conversation["inheritedHead"]) if conversation.get("inheritedHead") else stored.records
+    candidates = records.prefix("call:") if hasattr(records, "prefix") else records.items()
+    return sorted((c for k, c in candidates if k.startswith("call:")
                    and c["conversationKey"] == conversation["key"] and c.get("outcome")
                    and c["commitSeq"] <= boundary), key=lambda c: (c["commitSeq"], c["callRef"]))
 

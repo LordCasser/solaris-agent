@@ -105,7 +105,18 @@ async fn run(data_dir: PathBuf) -> Result<()> {
             .create_session("text", &Uuid::new_v4().to_string(), owner)
             .await?;
         let submission = session
-            .submit("example-request", json!({"prompt": "解释持久化生成。"}))
+            .submit(
+                "example-request",
+                json!({"prompt": "解释持久化生成。"}),
+                solaris_agent::InputOptions {
+                    branch_id: session
+                        .view()
+                        .await
+                        .ok()
+                        .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                    ..Default::default()
+                },
+            )
             .await?;
         println!("{}", submission.wait().await?);
         Ok::<(), Error>(())

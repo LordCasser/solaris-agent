@@ -85,7 +85,7 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     async def test_persistent_final_message_survives_a_slow_read_gate(self):
-        receipt = await within(self.session.submit(request_id="turn", content="investigate"))
+        receipt = await within(self.session.submit(branch_id=self.session._stored.records.get("current", {}).get("branchId"), request_id="turn", content="investigate"))
         await within(self.first_poll.wait())
         events = []
         tool_message_seen = asyncio.Event()
@@ -117,9 +117,9 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("raw-tool-parameter", json.dumps(events))
 
     async def test_queued_input_is_published_as_a_user_message(self):
-        first = await within(self.session.submit(request_id="first", content="first prompt"))
+        first = await within(self.session.submit(branch_id=self.session._stored.records.get("current", {}).get("branchId"), request_id="first", content="first prompt"))
         await within(self.first_poll.wait())
-        queued = await within(self.session.submit(request_id="queued", content="queued prompt"))
+        queued = await within(self.session.submit(branch_id=self.session._stored.records.get("current", {}).get("branchId"), request_id="queued", content="queued prompt"))
         self.assertEqual(queued.input["delivery"], "queued")
         events = []
         snapshot_seen = asyncio.Event()

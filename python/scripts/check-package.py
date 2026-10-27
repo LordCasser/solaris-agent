@@ -59,14 +59,14 @@ async def main():
         first_model = Protocol([[{"type": "result", "text": "saved", "stop": "stop"}]])
         core = await server(directory, channel, first_model)
         session = await core.create_session(channel="generate", session_id="00000000-0000-4000-8000-000000000001", principal=OWNER)
-        receipt = await session.submit(request_id="same-request", content="first")
+        receipt = await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="same-request", content="first")
         assert await receipt.wait() == {"status": "completed", "output": {"text": "saved"}}
         await core.close()
 
         second_model = Protocol([])
         core = await server(directory, channel, second_model)
         session = await core.create_session(channel="generate", session_id="00000000-0000-4000-8000-000000000001", principal=OWNER)
-        duplicate = await session.submit(request_id="same-request", content="different body")
+        duplicate = await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="same-request", content="different body")
         assert not duplicate.created
         assert await duplicate.wait() == {"status": "completed", "output": {"text": "saved"}}
         assert second_model.calls == 0
@@ -81,7 +81,7 @@ async def main():
         )
         core = await server(Path(directory) / "workflow", workflow, Protocol([]))
         session = await core.create_session(channel="workflow", session_id="00000000-0000-4000-8000-000000000002", principal=OWNER)
-        receipt = await session.submit(request_id="workflow-request", content="start")
+        receipt = await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="workflow-request", content="start")
         assert await receipt.wait() == {"status": "completed", "output": {"text": "workflow complete"}}
         await core.close()
 
@@ -107,7 +107,7 @@ async def main():
         ])
         core = await server(Path(directory) / "tools", chat, model, [tool])
         session = await core.create_session(channel="chat", session_id="00000000-0000-4000-8000-000000000003", principal=OWNER)
-        receipt = await session.submit(request_id="chat-request", content="run tool")
+        receipt = await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="chat-request", content="run tool")
         result = await receipt.wait()
         assert result == {"status": "completed", "output": "tool completed"}
         assert tool_executions == 1
@@ -115,6 +115,26 @@ async def main():
         tool_messages = [message for message in model.requests[1]["payload"]["messages"] if message["role"] == "tool"]
         assert len(tool_messages) == 1
         assert "native tool result" in tool_messages[0]["content"]
+        await core.close()
+
+        timeline_channel = define_interactive_channel(name="timeline", version="1", conversation=ROLE)
+        timeline_model = Protocol([[{"type": "result", "text": text, "stop": "stop"}] for text in ("A1", "A2", "B2")])
+        core = await server(Path(directory) / "timeline", timeline_channel, timeline_model)
+        session = await core.create_session(channel="timeline", session_id="00000000-0000-4000-8000-000000000005", principal=OWNER)
+        a = (await session.view())["branch"]["branchId"]
+        await (await session.submit(branch_id=a, request_id="A1", content="A1")).wait()
+        point = (await session.safe_points())["items"][-1]
+        await (await session.submit(branch_id=a, request_id="A2", content="A2")).wait()
+        expected = (await session.view())["branch"]
+        receipt = await session.rewind(operation_id="fork", point_id=point["pointId"], expected_head=expected)
+        await (await session.submit(branch_id=receipt["branch"]["branchId"], request_id="B2", content="B2")).wait()
+        assert [m["content"] for m in timeline_model.requests[-1]["payload"]["messages"] if m["role"] == "user"] == ["A1", "B2"]
+        assert [m["content"] for m in (await session.messages(branch_id=a))["items"] if m["role"] == "user"] == ["A1", "A2"]
+        assert await session.rewind(operation_id="fork", point_id=point["pointId"], expected_head=expected) == receipt
+        await core.close()
+        core = await server(Path(directory) / "timeline", timeline_channel, Protocol([]))
+        session = await core.open_session(channel="timeline", session_id="00000000-0000-4000-8000-000000000005", principal=OWNER)
+        assert [m["content"] for m in (await session.messages())["items"] if m["role"] == "user"] == ["A1", "B2"]
         await core.close()
 
         # Three Sentinel-shaped stages: inspect committed facts before accepting
@@ -149,7 +169,7 @@ async def main():
         staged_dir = Path(directory) / "staged"
         core = await server(staged_dir, staged, staged_model, [tool])
         session = await core.create_session(channel="staged", session_id="00000000-0000-4000-8000-000000000004", principal=OWNER)
-        assert await (await session.submit(request_id="stages", content="start")).wait() == {"status": "completed", "output": "three stages accepted"}
+        assert await (await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="stages", content="start")).wait() == {"status": "completed", "output": "three stages accepted"}
         assert staged_model.calls == 7 and tool_executions == 4 and len(refs) == 3
         corrected = staged_model.requests[1]["payload"]["messages"]
         assert any(m["role"] == "assistant" and m["content"] == "candidate before collecting evidence" for m in corrected)
@@ -202,7 +222,7 @@ async def main():
             with patch.object(mcp, "ClientSession", ControlledSession):
                 core = await server(Path(directory)/"remote", remote_channel, remote_model, [remote])
                 session = await core.create_session(channel="remote", session_id="00000000-0000-4000-8000-000000000005", principal=OWNER)
-                assert await (await session.submit(request_id="remote", content="start")).wait() == {"status": "completed", "output": "remote accepted"}
+                assert await (await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="remote", content="start")).wait() == {"status": "completed", "output": "remote accepted"}
                 assert remote_model.calls == 2
                 await core.close()
 

@@ -50,10 +50,10 @@ test('workflow HTTP SSE reconnect preserves adopted progress until final result'
   const path=`/channels/investigation/sessions/${session.sessionId}`;
   assert.equal((await request(path,'PUT',{})).status,200);
   const inputs=`${path}/inputs`;
-  assert.equal((await request(inputs,'POST',{requestId:'case-1',content:'private case details'})).status,202);
+  assert.equal((await request(inputs,'POST',{branchId:'main',requestId:'case-1',content:'private case details'})).status,202);
   await reportStarted.promise;
 
-  const conflicting=await request(inputs,'POST',{requestId:'different-case',content:'another case'});
+  const conflicting=await request(inputs,'POST',{branchId:'main',requestId:'different-case',content:'another case'});
   assert.equal(conflicting.status,409);
 
   const eventsPath=`${inputs}/case-1/events`;

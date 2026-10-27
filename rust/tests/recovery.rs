@@ -155,10 +155,20 @@ async fn create_session(server: &AgentServer) -> solaris_agent::Session {
 }
 async fn seed(session: &solaris_agent::Session, count: usize) {
     for i in 0..count {
-        let receipt = within(session.submit(
-            &format!("q{i}"),
-            json!(format!("question {i}; keep this exact constraint")),
-        ))
+        let receipt = within(
+            session.submit(
+                &format!("q{i}"),
+                json!(format!("question {i}; keep this exact constraint")),
+                solaris_agent::InputOptions {
+                    branch_id: session
+                        .view()
+                        .await
+                        .ok()
+                        .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                    ..Default::default()
+                },
+            ),
+        )
         .await
         .unwrap();
         assert_eq!(within(receipt.wait()).await.unwrap()["status"], "completed");
@@ -221,9 +231,22 @@ async fn valid_summary_replaces_history_without_rewriting_messages_or_losing_inp
         .unwrap()
         .to_owned();
     seed(&session, 4).await;
-    let receipt = within(session.submit("q4", json!("question 4; keep this exact constraint")))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "q4",
+            json!("question 4; keep this exact constraint"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(within(receipt.wait()).await.unwrap()["status"], "completed");
     let payloads = payloads.lock().unwrap();
     let summary_calls = payloads.iter().filter(|p| summary_text(p)).count();
@@ -326,9 +349,22 @@ async fn inflight_summary_retries_with_the_same_payload_deadline_and_remaining_a
         .unwrap()
         .to_owned();
     seed(&session, 4).await;
-    within(session.submit("q4", json!("question 4; keep this exact constraint")))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "q4",
+            json!("question 4; keep this exact constraint"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(started.notified()).await;
     let before = records(&journal(&dir, "chat", &sid));
     let span = before
@@ -429,9 +465,22 @@ async fn saved_summary_result_is_adopted_after_recovery_without_a_second_sample(
         .unwrap()
         .to_owned();
     seed(&session, 4).await;
-    within(session.submit("q4", json!("question 4; keep this exact constraint")))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "q4",
+            json!("question 4; keep this exact constraint"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(reached.notified()).await;
     let before = records(&journal(&dir, "chat", &sid));
     let span = before
@@ -507,9 +556,22 @@ async fn cancellation_after_a_saved_summary_result_does_not_adopt_it() {
         .unwrap()
         .to_owned();
     seed(&session, 4).await;
-    within(session.submit("q4", json!("question 4; keep this exact constraint")))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "q4",
+            json!("question 4; keep this exact constraint"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(reached.notified()).await;
     let before = records(&journal(&dir, "chat", &sid));
     let span = before
@@ -522,7 +584,18 @@ async fn cancellation_after_a_saved_summary_result_does_not_adopt_it() {
         before[&format!("request:{}", span["summary"].as_str().unwrap())]["result"]["text"],
         SUMMARY
     );
-    let aborted = within(session.abort(None)).await.unwrap();
+    let aborted = within(
+        session.abort(solaris_agent::CancelOptions {
+            branch_id: session
+                .view()
+                .await
+                .ok()
+                .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+            turn_id: None,
+        }),
+    )
+    .await
+    .unwrap();
     assert_eq!(aborted["status"], "cancelled");
     let after = records(&journal(&dir, "chat", &sid));
     assert!(
@@ -604,9 +677,22 @@ async fn saved_generation_result_recovers_without_resampling_before_read_output(
     let session = within(server.create_session("generate", &sid, owner()))
         .await
         .unwrap();
-    let receipt = within(session.submit("request", json!({"prompt":"generate once"})))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "request",
+            json!({"prompt":"generate once"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(reached.notified()).await;
     let before = records(&journal(&dir, "generate", &sid));
     assert!(
@@ -730,9 +816,22 @@ async fn interrupted_never_tool_is_not_reexecuted_after_recovery() {
     let session = within(server.create_session("workflow", &sid, owner()))
         .await
         .unwrap();
-    within(session.submit("run", json!({"prompt":"investigate"})))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "run",
+            json!({"prompt":"investigate"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(started.notified()).await;
     let before = records(&journal(&dir, "workflow", &sid));
     let call_key = before

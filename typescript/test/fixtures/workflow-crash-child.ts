@@ -17,4 +17,4 @@ const server=await createAgentServer({dataDir,implementationHash:'a'.repeat(64),
   authorize:()=>true,resolveCredential:()=> 'test',protocol,
 });
 const session=await server.createSession({channel:'investigation',sessionId,principal:owner});
-await session.submit({requestId:'q',content:'case 42'});
+await session.submit({branchId:'main',requestId:'q',content:'case 42'});

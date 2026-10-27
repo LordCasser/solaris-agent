@@ -25,10 +25,10 @@ const protocol: EndpointProtocol = { async *stream(request) {
   if (calls === 1) {
     if (point === 'stream') {
       yield { type: 'delta', text: 'uncommitted partial' };
-      await session!.submit({ requestId: 'q2', content: 'second question', mode: 'followUp' });
+      await session!.submit({branchId:'main', requestId: 'q2', content: 'second question', mode: 'followUp' });
       pause();
     } else {
-      await session!.submit({ requestId: 'q2', content: 'second question', mode: 'followUp' });
+      await session!.submit({branchId:'main', requestId: 'q2', content: 'second question', mode: 'followUp' });
     }
   }
   const userMessages = request.payload.messages.filter(message => message.role === 'user');
@@ -51,4 +51,4 @@ const server = await createAgentServer({
   authorize: () => true, resolveCredential: () => 'test-secret', protocol,
 });
 session = await server.createSession({ channel: 'investigation', sessionId, principal: owner });
-await session.submit({ requestId: 'q1', content: 'first question' });
+await session.submit({branchId:'main', requestId: 'q1', content: 'first question' });

@@ -171,9 +171,22 @@ async fn finish_invalidates_the_invocation_before_a_later_request_can_create_wor
     let session = within(server.create_session("finish-audit", &session_id, owner()))
         .await
         .unwrap();
-    let receipt = within(session.submit("finished", json!("task")))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "finished",
+            json!("task"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         within(receipt.wait()).await.unwrap(),
         json!({"status":"completed","output":"finished candidate"})
@@ -265,16 +278,41 @@ async fn nonretryable_and_exhausted_summary_attempts_end_with_context_budget() {
             .await
             .unwrap();
         for index in 0..2 {
-            let receipt =
-                within(session.submit(&format!("seed-{index}"), json!(format!("history {index}"))))
-                    .await
-                    .unwrap();
+            let receipt = within(
+                session.submit(
+                    &format!("seed-{index}"),
+                    json!(format!("history {index}")),
+                    solaris_agent::InputOptions {
+                        branch_id: session
+                            .view()
+                            .await
+                            .ok()
+                            .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .unwrap();
             assert_eq!(within(receipt.wait()).await.unwrap()["status"], "completed");
         }
         active.store(true, Ordering::SeqCst);
-        let receipt = within(session.submit("trigger", json!("trigger compaction")))
-            .await
-            .unwrap();
+        let receipt = within(
+            session.submit(
+                "trigger",
+                json!("trigger compaction"),
+                solaris_agent::InputOptions {
+                    branch_id: session
+                        .view()
+                        .await
+                        .ok()
+                        .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             within(receipt.wait()).await.unwrap(),
             json!({"status":"failed","code":"context-budget"})
@@ -347,7 +385,22 @@ async fn generation_uses_five_percent_default_headroom_for_32000_context_tokens(
     let session = within(server.create_session("generate", &session_id, owner()))
         .await
         .unwrap();
-    let receipt = within(session.submit("large", json!(input))).await.unwrap();
+    let receipt = within(
+        session.submit(
+            "large",
+            json!(input),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         within(receipt.wait()).await.unwrap(),
         json!({"status":"failed","code":"context-budget"})

@@ -777,10 +777,249 @@ fn validate_records(records: &Records, previous: Option<&Records>) -> Result<()>
             return Err(Error::new("corrupt-session", 503));
         }
     }
-    if records.keys().filter(|k| k.starts_with("message:")).count()
-        != histories.values().sum::<usize>()
-    {
-        return Err(Error::new("corrupt-session", 503));
+    validate_timeline(records, previous)?;
+    Ok(())
+}
+fn init_kind(records: &Records) -> &str {
+    s(&records["init"]["kind"])
+}
+fn validate_closed_history(records: &Records, c: &Value) -> Result<()> {
+    let mut pending = HashSet::new();
+    let corrupt = || Error::new("corrupt-session", 503);
+    let sequence = records.history(s(&c["id"])).ok_or_else(corrupt)?;
+    for (_, entry) in sequence.range(0, n(&c["messageCount"]) as usize, false) {
+        let message = entry.value.as_ref();
+        if let Some(calls) = message["toolCalls"].as_array() {
+            for call in calls {
+                if !pending.insert((message["turnId"].clone(), call["id"].clone())) {
+                    return Err(corrupt());
+                }
+            }
+        }
+        if message["role"] == "tool"
+            && !pending.remove(&(message["turnId"].clone(), message["callId"].clone()))
+        {
+            return Err(corrupt());
+        }
+    }
+    if !pending.is_empty() {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+fn validate_timeline(records: &Records, previous: Option<&Records>) -> Result<()> {
+    if !branched(records) {
+        return Ok(());
+    }
+    let corrupt = || Error::new("corrupt-session", 503);
+    let current = records.get("timeline-current").ok_or_else(corrupt)?;
+    serde_json::from_value::<BranchHead>(current.clone()).map_err(|_| corrupt())?;
+    let branch = records
+        .get(&format!("timeline-branch:{}", s(&current["branchId"])))
+        .ok_or_else(corrupt)?;
+    if branch["head"] != current["head"] || branch["frozen"] != false {
+        return Err(corrupt());
+    }
+    for (key, value) in records.iter() {
+        if ["timeline-node:", "safe-point:", "history-base:", "rewind:"]
+            .iter()
+            .any(|p| key.starts_with(p))
+            && previous
+                .and_then(|p| p.get(key))
+                .is_some_and(|old| old != value)
+        {
+            return Err(corrupt());
+        }
+        if key.starts_with("timeline-node:") {
+            if key != &format!("timeline-node:{}", s(&value["head"]))
+                || n(&value["commitSeq"]) == 0
+                || records.path(s(&value["head"])).is_none()
+            {
+                return Err(corrupt());
+            }
+            if !value["parent"].is_null() {
+                let parent = records
+                    .get(&format!("timeline-node:{}", s(&value["parent"])))
+                    .ok_or_else(corrupt)?;
+                if n(&parent["commitSeq"]) >= n(&value["commitSeq"]) {
+                    return Err(corrupt());
+                }
+            }
+            if !value["conversation"].is_null() {
+                let c = &value["conversation"];
+                if n(&c["messageCount"]) > 0
+                    && records
+                        .history(s(&c["id"]))
+                        .is_none_or(|sequence| n(&c["messageCount"]) as usize > sequence.len())
+                {
+                    return Err(corrupt());
+                }
+            }
+        }
+        if key.starts_with("history-base:") {
+            let source = records.history(s(&value["source"])).ok_or_else(corrupt)?;
+            let point = records
+                .get(&format!("safe-point:{}", s(&value["pointId"])))
+                .ok_or_else(corrupt)?;
+            if n(&value["count"]) as usize > source.len()
+                || point["conversation"]["id"] != value["source"]
+                || point["conversation"]["messageCount"] != value["count"]
+            {
+                return Err(corrupt());
+            }
+        }
+        if key.starts_with("safe-point:") {
+            if key != &format!("safe-point:{}", s(&value["pointId"])) {
+                return Err(corrupt());
+            }
+            let saved = records
+                .get(&format!("timeline-node:{}", s(&value["head"])))
+                .ok_or_else(corrupt)?;
+            if saved["pointId"] != value["pointId"]
+                || saved["commitSeq"] != value["commitSeq"]
+                || saved["safeKind"] != value["kind"]
+                || saved["branchId"] != value["branchId"]
+                || saved["conversation"] != value["conversation"]
+            {
+                return Err(corrupt());
+            }
+            let input = &value["input"];
+            let workflow = &value["workflow"];
+            let c = &value["conversation"];
+            match s(&value["kind"]) {
+                "interactive-start" => {
+                    if init_kind(records) != "interactive"
+                        || !saved["parent"].is_null()
+                        || !c["turn"].is_null()
+                        || !input.is_null()
+                    {
+                        return Err(corrupt());
+                    }
+                }
+                "interactive-turn" => {
+                    if init_kind(records) != "interactive"
+                        || input["terminal"].is_null()
+                        || c["turn"]["terminal"].is_null()
+                        || input["turnId"] != c["turn"]["id"]
+                        || input["requestId"] != c["turn"]["requestId"]
+                        || input["submissionId"] != c["ownerSubmissionId"]
+                        || !c["turn"]["batch"].is_null()
+                        || !c["turn"]["request"].is_null()
+                    {
+                        return Err(corrupt());
+                    }
+                }
+                "workflow-start" | "workflow-checkpoint" => {
+                    if init_kind(records) != "workflow"
+                        || !workflow["active"].is_null()
+                        || !workflow["candidate"].is_null()
+                        || !c.is_null()
+                    {
+                        return Err(corrupt());
+                    }
+                    if value["kind"] == "workflow-start"
+                        && (n(&workflow["revision"]) != 0
+                            || input["acceptedSeq"] != value["commitSeq"])
+                    {
+                        return Err(corrupt());
+                    }
+                    if value["kind"] == "workflow-checkpoint" && n(&workflow["revision"]) == 0 {
+                        return Err(corrupt());
+                    }
+                    if let Some(previous) = previous.filter(|r| !r.contains_key(key)) {
+                        let workflow_key = format!("workflow:{}", s(&input["submissionId"]));
+                        if records.get(&workflow_key) != Some(workflow) {
+                            return Err(corrupt());
+                        }
+                        if let Some(old) = previous.get(&workflow_key) {
+                            if n(&workflow["revision"]) != n(&old["revision"]) + 1 {
+                                return Err(corrupt());
+                            }
+                            let active = &old["active"];
+                            if !active.is_null() {
+                                let child = records.get(s(&active["ref"])).ok_or_else(corrupt)?;
+                                if active["kind"] == "request" {
+                                    if child["result"].is_null()
+                                        || child["owner"]["submissionId"] != input["submissionId"]
+                                    {
+                                        return Err(corrupt());
+                                    }
+                                } else if child["turn"]["terminal"]["status"] != "completed"
+                                    || child["ownerSubmissionId"] != input["submissionId"]
+                                {
+                                    return Err(corrupt());
+                                }
+                            }
+                        } else if value["kind"] != "workflow-start" {
+                            return Err(corrupt());
+                        }
+                    }
+                }
+                _ => return Err(corrupt()),
+            }
+            if !input.is_null() {
+                let original = records
+                    .get(&format!("input:{}", s(&input["requestId"])))
+                    .ok_or_else(corrupt)?;
+                if value["requestId"] != input["requestId"]
+                    || value["branchId"] != input["branchId"]
+                    || input["submissionId"] != original["submissionId"]
+                    || input["parsed"] != original["parsed"]
+                    || input["content"] != original["content"]
+                {
+                    return Err(corrupt());
+                }
+            }
+            if !c.is_null() && previous.is_none_or(|r| !r.contains_key(key)) {
+                validate_closed_history(records, c)?;
+            }
+        }
+        if key.starts_with("timeline-branch:") {
+            if key != &format!("timeline-branch:{}", s(&value["branchId"]))
+                || !value["frozen"].is_boolean()
+            {
+                return Err(corrupt());
+            }
+            if !records.contains_key(&format!("timeline-node:{}", s(&value["head"])))
+                || n(&value["createdSeq"]) == 0
+            {
+                return Err(corrupt());
+            }
+            if previous.and_then(|r| r.get(key)).is_some_and(|old| {
+                old["frozen"] == true && (old["head"] != value["head"] || value["frozen"] != true)
+            }) {
+                return Err(corrupt());
+            }
+        }
+        if key.starts_with("rewind:") {
+            let receipt = &value["receipt"];
+            let parameters = &value["parameters"];
+            let options: RewindOptions =
+                serde_json::from_value(parameters.clone()).map_err(|_| corrupt())?;
+            identifier(&options.operation_id, true).map_err(|_| corrupt())?;
+            if key != &format!("rewind:{}", options.operation_id) {
+                return Err(corrupt());
+            }
+            serde_json::from_value::<BranchHead>(receipt["branch"].clone())
+                .map_err(|_| corrupt())?;
+            let created = records
+                .get(&format!(
+                    "timeline-branch:{}",
+                    s(&receipt["branch"]["branchId"])
+                ))
+                .ok_or_else(corrupt)?;
+            let point = records
+                .get(&format!("safe-point:{}", s(&receipt["pointId"])))
+                .ok_or_else(corrupt)?;
+            if receipt["pointId"] != parameters["pointId"]
+                || receipt["operationId"] != parameters["operationId"]
+                || receipt["from"] != parameters["expectedHead"]
+                || receipt["commitSeq"] != created["createdSeq"]
+                || receipt["branch"]["head"] != point["head"]
+            {
+                return Err(corrupt());
+            }
+        }
     }
     Ok(())
 }
@@ -809,6 +1048,138 @@ fn state_notice(state: &Runtime, changed: &[String], messages: Vec<Value>) -> Va
         .collect::<Vec<_>>();
     json!({"type":"change","inputs":inputs,"messages":messages,"partial":state.partial})
 }
+fn branched(records: &Records) -> bool {
+    records
+        .get("init")
+        .is_some_and(|i| ["interactive", "workflow"].contains(&s(&i["kind"])))
+}
+fn current_branch(records: &Records) -> Value {
+    records
+        .get("timeline-current")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+fn on_current(records: &Records, input: &Value) -> bool {
+    !branched(records) || input["branchId"] == records["timeline-current"]["branchId"]
+}
+fn reachable(records: &Records, head: &str, seq: u64) -> bool {
+    records.path(head).is_some_and(|p| p.contains_seq(seq))
+}
+fn node(records: &Records, head: &str) -> Result<Value> {
+    record(records, &format!("timeline-node:{head}"))
+}
+fn add_timeline(records: &Records, changes: &mut Changes, seq: u64) -> Result<()> {
+    let init = changes
+        .iter()
+        .find(|(k, _)| k == "init")
+        .map(|(_, v)| v)
+        .or_else(|| records.get("init"))
+        .cloned();
+    if !init
+        .as_ref()
+        .is_some_and(|i| ["interactive", "workflow"].contains(&s(&i["kind"])))
+        || changes.iter().any(|(k, _)| k == "timeline-current")
+    {
+        return Ok(());
+    }
+    let first = !records.contains_key("timeline-current");
+    let branch = if first {
+        json!({"branchId":uid(),"head":Value::Null})
+    } else {
+        current_branch(records)
+    };
+    let head = uid();
+    for (key, value) in changes.iter_mut() {
+        if key.starts_with("input:")
+            && !value["terminal"].is_null()
+            && value["historyHead"].is_null()
+        {
+            value["historyHead"] = json!(head);
+        }
+    }
+    let main = changes
+        .iter()
+        .find(|(k, _)| k == "conversation:main")
+        .map(|(_, v)| v)
+        .or_else(|| records.get("conversation:main"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let auth_refs = changes
+        .iter()
+        .filter(|(k, v)| {
+            k.starts_with("call:")
+                && !v["evidence"].is_null()
+                && records.get(k).is_none_or(|old| old["evidence"].is_null())
+        })
+        .map(|(k, _)| k.clone())
+        .collect::<Vec<_>>();
+    let mut saved = json!({"authRefs":auth_refs,"head":head,"parent":branch["head"],"branchId":branch["branchId"],"commitSeq":seq,"conversation":main});
+    let mut safe = None;
+    if first && init.as_ref().unwrap()["kind"] == "interactive" {
+        safe = Some(("interactive-start", Value::Null, Value::Null));
+    }
+    for (key, value) in changes.iter() {
+        if key.starts_with("input:")
+            && !value["terminal"].is_null()
+            && init.as_ref().unwrap()["kind"] == "interactive"
+            && value["delivery"] != "discarded"
+            && !main["turn"]["terminal"].is_null()
+        {
+            safe = Some(("interactive-turn", value.clone(), Value::Null));
+        }
+        if key.starts_with("workflow:") && value["active"].is_null() && value["candidate"].is_null()
+        {
+            let changed = records
+                .get(key)
+                .is_none_or(|old| old["revision"] != value["revision"]);
+            if changed {
+                let submission = key.strip_prefix("workflow:").unwrap();
+                let input = changes
+                    .iter()
+                    .find(|(k, v)| k.starts_with("input:") && v["submissionId"] == submission)
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| {
+                        records
+                            .iter()
+                            .find(|(k, v)| {
+                                k.starts_with("input:") && v["submissionId"] == submission
+                            })
+                            .map(|(_, v)| v.clone())
+                    });
+                if let Some(input) = input {
+                    safe = Some((
+                        if n(&value["revision"]) == 0 {
+                            "workflow-start"
+                        } else {
+                            "workflow-checkpoint"
+                        },
+                        input,
+                        value.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some((kind, input, workflow)) = safe {
+        let point = uid();
+        saved["pointId"] = json!(point);
+        saved["safeKind"] = json!(kind);
+        changes.push((format!("safe-point:{point}"),json!({"pointId":point,"branchId":branch["branchId"],"head":head,"commitSeq":seq,"kind":kind,"requestId":input["requestId"],"input":input,"workflow":workflow,"conversation":main})));
+    }
+    changes.push((format!("timeline-node:{head}"), saved));
+    changes.push((
+        "timeline-current".into(),
+        json!({"branchId":branch["branchId"],"head":head}),
+    ));
+    let key = format!("timeline-branch:{}", s(&branch["branchId"]));
+    let mut metadata = records
+        .get(&key)
+        .cloned()
+        .unwrap_or(json!({"branchId":branch["branchId"],"createdSeq":seq,"frozen":false}));
+    metadata["head"] = json!(head);
+    changes.push((key, metadata));
+    Ok(())
+}
 fn publish_commit(
     state: &mut Runtime,
     mut changes: Changes,
@@ -832,6 +1203,7 @@ fn publish_commit(
             index += 1;
         }
     }
+    add_timeline(&state.journal.records, &mut changes, state.journal.seq + 1)?;
     let changed = changes.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
     let published = changes
         .iter()
@@ -841,8 +1213,22 @@ fn publish_commit(
     let stopping = changes
         .iter()
         .any(|(k, i)| k.starts_with("input:") && !i["stop"].is_null());
+    let switching = state
+        .journal
+        .records
+        .get("timeline-current")
+        .is_some_and(|old| {
+            changes.iter().any(|(key, value)| {
+                key == "timeline-current" && old["branchId"] != value["branchId"]
+            })
+        });
     let result = state.journal.commit(changes);
     if result.is_ok() {
+        if switching {
+            state.epoch += 1;
+            state.observer_generation += 1;
+            state.partial = Value::Null;
+        }
         if stopping || !published.is_empty() {
             state.partial = Value::Null;
         }
@@ -961,7 +1347,12 @@ impl Stored {
                 .input(s(&records.get("conversation:main")?["turn"]["requestId"]))
                 .await;
         }
-        self.inputs().await.last().cloned()
+        let records = self.records().await;
+        self.inputs()
+            .await
+            .into_iter()
+            .filter(|i| on_current(&records, i))
+            .last()
     }
     async fn epoch(&self) -> u64 {
         self.state.lock().await.epoch
@@ -979,7 +1370,11 @@ impl Stored {
                 .journal
                 .records
                 .get(&format!("input:{id}"))
-                .is_some_and(|i| i["stop"].is_null() && i["terminal"].is_null())
+                .is_some_and(|i| {
+                    on_current(&state.journal.records, i)
+                        && i["stop"].is_null()
+                        && i["terminal"].is_null()
+                })
     }
     async fn active_commit(&self, epoch: u64, id: &str, changes: Changes) -> Result<bool> {
         self.checked_commit(epoch, id, changes, |_| Ok(())).await
@@ -998,7 +1393,11 @@ impl Stored {
             || server.closed()
             || state.journal.faulted
             || state.epoch != epoch
-            || input.is_none_or(|i| !i["terminal"].is_null() || !i["stop"].is_null())
+            || input.is_none_or(|i| {
+                !on_current(&state.journal.records, i)
+                    || !i["terminal"].is_null()
+                    || !i["stop"].is_null()
+            })
         {
             return Ok(false);
         }
@@ -1024,18 +1423,44 @@ impl Stored {
             .iter()
             .map(|k| k["source"].clone())
             .collect::<Vec<_>>();
-        let calls = self
-            .records()
-            .await
-            .iter()
-            .filter(|(k, v)| {
-                k.starts_with("call:")
-                    && !v["evidence"].is_null()
-                    && (init["kind"] != "loop"
-                        || input.is_some_and(|i| i["submissionId"] == v["submissionId"]))
+        let records = self.records().await;
+        let head = input
+            .and_then(|i| i["historyHead"].as_str())
+            .or_else(|| {
+                input
+                    .and_then(|i| i["branchId"].as_str())
+                    .and_then(|id| records.get(&format!("timeline-branch:{id}")))
+                    .and_then(|b| b["head"].as_str())
             })
-            .map(|(_, v)| v.clone())
-            .collect::<Vec<_>>();
+            .unwrap_or(s(
+                &records.get("timeline-current").unwrap_or(&Value::Null)["head"]
+            ));
+        let calls = if branched(&records) {
+            if ["read", "rewind"].contains(&action) && input.is_none() {
+                vec![]
+            } else {
+                records
+                    .resources(head)
+                    .map(|r| {
+                        r.range(0, r.len(), false)
+                            .into_iter()
+                            .map(|(_, e)| e.value.as_ref().clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            }
+        } else {
+            records
+                .iter()
+                .filter(|(k, v)| {
+                    k.starts_with("call:")
+                        && !v["evidence"].is_null()
+                        && (init["kind"] != "loop"
+                            || input.is_some_and(|i| i["submissionId"] == v["submissionId"]))
+                })
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        };
         for c in &calls {
             if let Some(spec) = array(&config["tools"])
                 .into_iter()
@@ -1637,7 +2062,10 @@ impl Stored {
             {
                 return;
             }
-            let inputs = inputs_from(records);
+            let inputs = inputs_from(records)
+                .into_iter()
+                .filter(|i| on_current(records, i))
+                .collect::<Vec<_>>();
             let mut times = inputs
                 .iter()
                 .filter(|i| i["terminal"].is_null())
@@ -1841,6 +2269,134 @@ fn call_spec(config: &Value, conversation: &Value, name: &Value) -> Option<Value
             .find(|t| t["name"] == *name)
     }
 }
+fn boundary_cursor(
+    session: &str,
+    records: &Records,
+    branch: &Value,
+    until: u64,
+    after: usize,
+    resource: &str,
+) -> String {
+    json!({"session":session,"channel":records["init"]["channel"],"branchId":branch["branchId"],"head":branch["head"],"untilCommit":until,"after":after,"resource":resource}).to_string()
+}
+fn read_boundary(
+    records: &Records,
+    seq: u64,
+    session: &str,
+    branch_id: Option<&str>,
+    head: Option<&str>,
+    until: Option<u64>,
+    cursor: Option<&str>,
+    resource: &str,
+) -> Result<(Value, u64, usize)> {
+    let parsed = cursor
+        .map(|v| serde_json::from_str::<Value>(v).map_err(|_| err("invalid-cursor")))
+        .transpose()?;
+    let cursor = parsed.as_ref();
+    if let Some(c) = cursor {
+        if c["session"] != session
+            || c["channel"] != records["init"]["channel"]
+            || c["resource"] != resource
+            || branch_id.is_some_and(|b| c["branchId"] != b)
+            || head.is_some_and(|h| c["head"] != h)
+            || until.is_some_and(|u| c["untilCommit"] != u)
+            || c["after"].as_u64().is_none()
+        {
+            return Err(err("invalid-cursor"));
+        }
+    }
+    let id = branch_id
+        .or_else(|| cursor.and_then(|c| c["branchId"].as_str()))
+        .unwrap_or(s(&records["timeline-current"]["branchId"]));
+    let metadata = records
+        .get(&format!("timeline-branch:{id}"))
+        .ok_or_else(|| err("invalid-branch"))?;
+    let until = until
+        .or_else(|| cursor.and_then(|c| c["untilCommit"].as_u64()))
+        .unwrap_or(seq);
+    if until > seq || until < n(&metadata["createdSeq"]) {
+        return Err(err("invalid-commit"));
+    }
+    let selected = if let Some(head) = head.or_else(|| cursor.and_then(|c| c["head"].as_str())) {
+        let selected = node(records, head).map_err(|_| err("invalid-head"))?;
+        if !reachable(records, s(&metadata["head"]), n(&selected["commitSeq"]))
+            || n(&selected["commitSeq"]) > until
+        {
+            return Err(err("invalid-head"));
+        }
+        head.to_owned()
+    } else {
+        records
+            .path(s(&metadata["head"]))
+            .and_then(|p| p.floor(until))
+            .map(|e| s(&e.value["head"]).to_owned())
+            .ok_or_else(|| err("invalid-head"))?
+    };
+    Ok((
+        json!({"branchId":id,"head":selected}),
+        until,
+        cursor.map_or(0, |c| n(&c["after"]) as usize),
+    ))
+}
+/// Input admission is tied to the branch observed by the caller.
+#[derive(Clone, Debug, Default)]
+pub struct InputOptions {
+    pub branch_id: Option<String>,
+    pub mode: Option<String>,
+    pub continuation: bool,
+}
+#[derive(Clone, Debug)]
+pub struct HistoryOptions {
+    pub branch_id: Option<String>,
+    pub head: Option<String>,
+    pub until_commit: Option<u64>,
+    pub limit: usize,
+    pub cursor: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct SafePointsOptions {
+    pub branch_id: Option<String>,
+    pub limit: usize,
+    pub cursor: Option<String>,
+}
+impl Default for HistoryOptions {
+    fn default() -> Self {
+        Self {
+            branch_id: None,
+            head: None,
+            until_commit: None,
+            limit: 50,
+            cursor: None,
+        }
+    }
+}
+impl Default for SafePointsOptions {
+    fn default() -> Self {
+        Self {
+            branch_id: None,
+            limit: 50,
+            cursor: None,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BranchHead {
+    pub branch_id: String,
+    pub head: String,
+}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RewindOptions {
+    pub operation_id: String,
+    pub point_id: String,
+    pub expected_head: BranchHead,
+}
+#[derive(Clone, Debug, Default)]
+pub struct CancelOptions {
+    pub branch_id: Option<String>,
+    pub turn_id: Option<String>,
+}
 impl Session {
     pub fn session_id(&self) -> String {
         self.stored
@@ -1871,7 +2427,11 @@ impl Session {
             } else {
                 inputs.last().cloned()
             };
-            let mut view = json!({"sessionId":init["sessionId"],"channel":init["channel"],"kind":init["kind"],"commitSeq":state.journal.seq,"capabilities":{"queue":interactive,"steer":false,"interrupt":false,"textStream":interactive,"manualCompact":false},"active":active,"cancelRequested":latest.as_ref().is_some_and(|i|i["stop"]["status"]=="cancelled")});
+            let mut view = json!({"sessionId":init["sessionId"],"channel":init["channel"],"kind":init["kind"],"commitSeq":state.journal.seq,"capabilities":{"queue":interactive,"steer":false,"interrupt":false,"textStream":interactive,"manualCompact":false,"rewind":false},"active":active,"cancelRequested":latest.as_ref().is_some_and(|i|i["stop"]["status"]=="cancelled")});
+            if branched(records) {
+                view["branch"] = current_branch(records);
+                view["capabilities"]["rewind"] = json!(true);
+            }
             if let Some(input) = &latest {
                 view["latestInput"] = project_input(&state, input);
             }
@@ -1914,7 +2474,12 @@ impl Session {
             }
             (view, latest, init["kind"] == "loop")
         };
-        stored.require(&self.principal, "read", None).await?;
+        let fixed = view
+            .get("branch")
+            .map(|b| json!({"branchId":b["branchId"],"historyHead":b["head"]}));
+        stored
+            .require(&self.principal, "read", fixed.as_ref())
+            .await?;
         if is_loop {
             if let Some(latest) = latest {
                 if let Err(error) = stored.require(&self.principal, "read", Some(&latest)).await {
@@ -1941,15 +2506,13 @@ impl Session {
             .await?;
         Ok(view)
     }
-    pub async fn submit(&self, id: &str, content: Value) -> Result<Submission> {
-        self.submit_mode(id, content, None).await
-    }
-    pub async fn submit_mode(
+    pub async fn submit(
         &self,
         id: &str,
         content: Value,
-        mode: Option<&str>,
+        options: InputOptions,
     ) -> Result<Submission> {
+        let mode = options.mode.as_deref();
         identifier(id, true)?;
         let stored = &self.stored;
         let init = stored.init().await.unwrap();
@@ -1982,7 +2545,42 @@ impl Session {
         if init["kind"] == "loop" && id.starts_with("loop-") {
             return Err(err("reserved-request-id"));
         }
-        if init["kind"] != "interactive" && !stored.inputs().await.is_empty() {
+        let captured = stored.records().await;
+        if branched(&captured) && options.branch_id.is_none() {
+            return Err(err("invalid-branch"));
+        }
+        if branched(&captured)
+            && options.branch_id.as_deref() != captured["timeline-current"]["branchId"].as_str()
+        {
+            return Err(Error::new("stale-branch", 409));
+        }
+        let seed = if branched(&captured) {
+            captured
+                .get(&format!(
+                    "timeline-branch:{}",
+                    s(&captured["timeline-current"]["branchId"])
+                ))
+                .and_then(|b| b["seed"].as_str())
+                .and_then(|id| captured.get(&format!("safe-point:{id}")))
+                .cloned()
+        } else {
+            None
+        };
+        if options.continuation {
+            if init["kind"] != "workflow" || seed.is_none() || !content.is_null() || mode.is_some()
+            {
+                return Err(err("invalid-input"));
+            }
+        } else if init["kind"] == "workflow" && seed.is_some() {
+            return Err(err("invalid-input"));
+        }
+        if init["kind"] != "interactive"
+            && stored
+                .inputs()
+                .await
+                .iter()
+                .any(|i| on_current(&captured, i))
+        {
             return Err(Error::new("input-limit", 409));
         }
         if serde_json::to_vec(&content)
@@ -1994,7 +2592,9 @@ impl Session {
         }
         let server = stored.server()?;
         let handler = &server.0.channels[s(&init["channel"])].handler;
-        let parsed = if init["kind"] == "interactive" {
+        let parsed = if options.continuation {
+            seed.as_ref().unwrap()["input"]["parsed"].clone()
+        } else if init["kind"] == "interactive" {
             if content.as_str().is_none_or(|text| text.trim().is_empty()) {
                 return Err(err("invalid-input"));
             }
@@ -2013,7 +2613,12 @@ impl Session {
         } else {
             None
         };
-        let workflow = if ["workflow", "loop"].contains(&s(&init["kind"])) {
+        let workflow = if options.continuation {
+            let seed = seed.as_ref().unwrap();
+            Some(
+                json!({"checkpoint":seed["workflow"]["checkpoint"],"progress":seed["workflow"]["progress"],"revision":0,"seedHead":seed["head"]}),
+            )
+        } else if ["workflow", "loop"].contains(&s(&init["kind"])) {
             let checkpoint = handler
                 .initial(parsed.clone())
                 .map_err(|_| err("invalid-input"))?;
@@ -2037,20 +2642,32 @@ impl Session {
                 created: false,
             });
         }
+        if branched(&state.journal.records)
+            && options.branch_id.as_deref()
+                != state.journal.records["timeline-current"]["branchId"].as_str()
+        {
+            return Err(Error::new("stale-branch", 409));
+        }
         if !state.ready || epoch != state.epoch || server.closed() {
             return Err(Error::new("session-blocked", 503));
         }
         if init["kind"] != "interactive"
-            && state
-                .journal
-                .records
-                .keys()
-                .any(|k| k.starts_with("input:"))
+            && inputs_from(&state.journal.records)
+                .iter()
+                .any(|i| on_current(&state.journal.records, i))
         {
             return Err(Error::new("input-limit", 409));
         }
         let item = json!({"submissionId":uid(),"requestId":id,"content":content,"parsed":parsed,"acceptedAt":now(),"acceptedSeq":state.journal.seq+1,"deadlineAt":now()+n(&init["config"]["limits"]["timeoutMs"])});
         let mut item = item;
+        if branched(&state.journal.records) {
+            item["branchId"] = state.journal.records["timeline-current"]["branchId"].clone();
+        }
+        if options.continuation {
+            let seed = seed.as_ref().unwrap();
+            item["seedHead"] = seed["head"].clone();
+            item["content"] = seed["input"]["content"].clone();
+        }
         let mut changes = vec![];
         if let Some(rendered) = rendered {
             if rendered.trim().is_empty() {
@@ -2162,59 +2779,205 @@ impl Session {
         }
         Ok(page(visible, limit, "requestId"))
     }
-    pub async fn messages(
-        &self,
-        until_commit: Option<u64>,
-        limit: usize,
-        cursor: Option<&str>,
-    ) -> Result<Value> {
+    pub async fn messages(&self, options: HistoryOptions) -> Result<Value> {
+        let limit = options.limit;
         page_limit(limit)?;
-        let stored = &self.stored;
-        let init = stored.init().await.unwrap();
-        if init["kind"] != "interactive" {
+        let (records, seq) = {
+            let state = self.stored.state.lock().await;
+            (state.journal.records.clone(), state.journal.seq)
+        };
+        if records["init"]["kind"] != "interactive" {
             return Err(err("unsupported-capability"));
         }
-        let seq = stored.state.lock().await.journal.seq;
-        let mut until = until_commit.unwrap_or(seq);
-        let mut start = 0;
-        if let Some(cursor) = cursor {
-            let cursor: Value = serde_json::from_str(cursor).map_err(|_| err("invalid-cursor"))?;
-            if cursor["session"] != init["sessionId"]
-                || cursor["channel"] != init["channel"]
-                || until_commit.is_some_and(|u| u != n(&cursor["untilCommit"]))
-                || cursor["after"].as_u64().is_none()
-            {
-                return Err(err("invalid-cursor"));
-            }
-            until = n(&cursor["untilCommit"]);
-            start = n(&cursor["after"]) as usize + 1;
-        }
-        if until == 0 || until > seq {
-            return Err(err("invalid-commit"));
-        }
-        let records = stored.records().await;
-        let c = &records["conversation:main"];
-        let history =
-            history::read_history(&records, &json!({"id":c["id"],"count":c["messageCount"]}))?
-                .iter()
-                .filter(|m| !m["position"].is_null() && n(&m["position"]["commitSeq"]) <= until)
-                .map(public_message)
-                .collect::<Vec<_>>();
-        if start > 0 && start > history.len() {
+        let (branch, until, start) = read_boundary(
+            &records,
+            seq,
+            &self.session_id(),
+            options.branch_id.as_deref(),
+            options.head.as_deref(),
+            options.until_commit,
+            options.cursor.as_deref(),
+            "messages",
+        )?;
+        let saved = node(&records, s(&branch["head"]))?;
+        let c = &saved["conversation"];
+        let sequence = records
+            .history(s(&c["id"]))
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        let count = n(&c["messageCount"]) as usize;
+        if start > count {
             return Err(err("invalid-cursor"));
         }
-        let items = history
+        let entries = sequence.query(start, count, 2, limit + 1);
+        let public = entries
             .iter()
-            .skip(start)
-            .take(limit)
-            .cloned()
+            .filter(|(_, e)| !e.value["position"].is_null())
+            .take(limit + 1)
             .collect::<Vec<_>>();
-        let mut result = json!({"items":items,"untilCommit":until});
-        if start + items.len() < history.len() {
-            result["cursor"]=json!(json!({"session":init["sessionId"],"channel":init["channel"],"untilCommit":until,"after":start+items.len()-1}).to_string());
+        let items = public
+            .iter()
+            .take(limit)
+            .map(|(_, e)| public_message(&e.value))
+            .collect::<Vec<_>>();
+        let mut result = json!({"items":items,"branchId":branch["branchId"],"head":branch["head"],"untilCommit":until});
+        if public.len() > limit {
+            let after = public[limit - 1].0 + 1;
+            result["cursor"] = json!(boundary_cursor(
+                &self.session_id(),
+                &records,
+                &branch,
+                until,
+                after,
+                "messages"
+            ));
         }
-        stored.require(&self.principal, "read", None).await?;
+        self.stored
+            .require(
+                &self.principal,
+                "read",
+                Some(&json!({"branchId":branch["branchId"],"historyHead":branch["head"]})),
+            )
+            .await?;
         Ok(result)
+    }
+    pub async fn safe_points(&self, options: SafePointsOptions) -> Result<Value> {
+        let limit = options.limit;
+        page_limit(limit)?;
+        let (records, seq) = {
+            let state = self.stored.state.lock().await;
+            (state.journal.records.clone(), state.journal.seq)
+        };
+        if !branched(&records) {
+            return Err(err("unsupported-capability"));
+        }
+        let (branch, until, start) = read_boundary(
+            &records,
+            seq,
+            &self.session_id(),
+            options.branch_id.as_deref(),
+            None,
+            None,
+            options.cursor.as_deref(),
+            "safe-points",
+        )?;
+        let path = records
+            .path(s(&branch["head"]))
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        if start > path.len() {
+            return Err(err("invalid-cursor"));
+        }
+        let points = path.query(start, path.len(), 1, limit + 1);
+        let items=points.iter().take(limit).map(|(_,e)|{let p=&records[&format!("safe-point:{}",s(&e.value["pointId"]))];let mut item=json!({"pointId":p["pointId"],"branchId":p["branchId"],"commitSeq":p["commitSeq"],"kind":p["kind"]});if !p["requestId"].is_null(){item["requestId"]=p["requestId"].clone();}item}).collect::<Vec<_>>();
+        let mut result = json!({"items":items,"branch":branch,"untilCommit":until});
+        if points.len() > limit {
+            result["cursor"] = json!(boundary_cursor(
+                &self.session_id(),
+                &records,
+                &branch,
+                until,
+                points[limit - 1].0 + 1,
+                "safe-points"
+            ));
+        }
+        self.stored
+            .require(
+                &self.principal,
+                "read",
+                Some(&json!({"branchId":branch["branchId"],"historyHead":branch["head"]})),
+            )
+            .await?;
+        Ok(result)
+    }
+    pub async fn rewind(&self, options: RewindOptions) -> Result<Value> {
+        identifier(&options.operation_id, true)?;
+        let records = self.stored.records().await;
+        if !branched(&records) {
+            return Err(err("unsupported-capability"));
+        }
+        let point = records
+            .get(&format!("safe-point:{}", options.point_id))
+            .cloned()
+            .ok_or_else(|| Error::new("rewind-point-not-found", 404))?;
+        self.stored
+            .require(
+                &self.principal,
+                "rewind",
+                Some(&json!({"branchId":point["branchId"],"historyHead":point["head"]})),
+            )
+            .await?;
+        self.stored
+            .require(
+                &self.principal,
+                "read",
+                Some(&json!({"branchId":point["branchId"],"historyHead":point["head"]})),
+            )
+            .await?;
+        let signature = serde_json::to_value(&options).map_err(|_| err("invalid-input"))?;
+        let mut state = self.stored.state.lock().await;
+        let key = format!("rewind:{}", options.operation_id);
+        if let Some(old) = state.journal.records.get(&key) {
+            if old["parameters"] != signature {
+                return Err(Error::new("rewind-id-conflict", 409));
+            }
+            let mut receipt = old["receipt"].clone();
+            receipt["created"] = json!(false);
+            return Ok(receipt);
+        }
+        if current_branch(&state.journal.records)
+            != serde_json::to_value(&options.expected_head).unwrap()
+        {
+            return Err(Error::new("stale-branch", 409));
+        }
+        if inputs_from(&state.journal.records)
+            .iter()
+            .any(|i| on_current(&state.journal.records, i) && i["terminal"].is_null())
+            || state.worker.as_ref().is_some_and(|w| !w.is_finished())
+        {
+            return Err(Error::new("rewind-busy", 409));
+        }
+        if state.journal.faulted
+            || self.stored.server()?.closed()
+            || state.blocked == "session-closed"
+        {
+            return Err(Error::new("session-closed", 503));
+        }
+        state.blocking(|state| state.journal.repair_tail()).await?;
+        let from = current_branch(&state.journal.records);
+        let branch = json!({"branchId":uid(),"head":point["head"]});
+        let seq = state.journal.seq + 1;
+        let receipt = json!({"operationId":options.operation_id,"pointId":options.point_id,"from":from,"branch":branch,"commitSeq":seq});
+        let old_key = format!("timeline-branch:{}", s(&from["branchId"]));
+        let mut old = state.journal.records[&old_key].clone();
+        old["frozen"] = json!(true);
+        let mut changes = vec![
+            (old_key, old),
+            (
+                format!("timeline-branch:{}", s(&branch["branchId"])),
+                json!({"branchId":branch["branchId"],"head":branch["head"],"createdSeq":seq,"frozen":false,"seed":point["pointId"]}),
+            ),
+            ("timeline-current".into(), branch.clone()),
+            (key, json!({"parameters":signature,"receipt":receipt})),
+        ];
+        if state.journal.records["init"]["kind"] == "interactive" {
+            let current = state.journal.records["conversation:main"].clone();
+            let source = &point["conversation"];
+            let mut conversation = source.clone();
+            let id = uid();
+            conversation["id"] = json!(id);
+            remove(&mut conversation, "turn");
+            remove(&mut conversation, "ownerSubmissionId");
+            remove(&mut conversation, "material");
+            changes.insert(0,(format!("history-base:{id}"),json!({"source":source["id"],"count":source["messageCount"],"pointId":point["pointId"]})));
+            changes.push((
+                format!("conversation:archived:{}", s(&current["id"])),
+                current,
+            ));
+            changes.push(("conversation:main".into(), conversation));
+        }
+        commit_locked(&mut state, changes, &self.stored.notices).await?;
+        let mut receipt = receipt;
+        receipt["created"] = json!(true);
+        Ok(receipt)
     }
     pub async fn resume(&self) -> Result<()> {
         self.stored.resume().await
@@ -2222,7 +2985,8 @@ impl Session {
     pub async fn close(&self) {
         self.stored.close().await;
     }
-    pub async fn abort(&self, turn_id: Option<&str>) -> Result<Value> {
+    pub async fn abort(&self, options: CancelOptions) -> Result<Value> {
+        let turn_id = options.turn_id.as_deref();
         let stored = &self.stored;
         let generation = stored.state.lock().await.observer_generation;
         stored.require(&self.principal, "cancel", None).await?;
@@ -2231,7 +2995,7 @@ impl Session {
         }
         let (init, target, worker, timer) = {
             let mut state = stored.state.lock().await;
-            if state.observer_generation != generation || stored.server()?.closed() {
+            if state.blocked == "session-closed" || stored.server()?.closed() {
                 return Err(Error::new("session-closed", 503));
             }
             state.blocking(|state| state.journal.repair_tail()).await?;
@@ -2265,6 +3029,36 @@ impl Session {
             } else {
                 inputs.last().cloned()
             };
+            if branched(&state.journal.records) {
+                if options.branch_id.is_none() {
+                    return Err(err("invalid-branch"));
+                }
+                let exact_terminal = turn_id.is_some()
+                    && target.as_ref().is_some_and(|i| {
+                        !i["terminal"].is_null()
+                            && i["branchId"].as_str() == options.branch_id.as_deref()
+                    });
+                if !exact_terminal
+                    && options.branch_id.as_deref()
+                        != state.journal.records["timeline-current"]["branchId"].as_str()
+                {
+                    return Err(Error::new("stale-branch", 409));
+                }
+                if turn_id.is_some()
+                    && target
+                        .as_ref()
+                        .is_some_and(|i| i["branchId"].as_str() != options.branch_id.as_deref())
+                {
+                    return Err(Error::new("stale-branch", 409));
+                }
+            }
+            if state.observer_generation != generation
+                && (!branched(&state.journal.records)
+                    || options.branch_id.as_deref()
+                        == state.journal.records["timeline-current"]["branchId"].as_str())
+            {
+                return Err(Error::new("session-closed", 503));
+            }
             let stopping = target.as_ref().is_some_and(|i| i["terminal"].is_null());
             let mut changes = vec![];
             if init["kind"] == "loop" {
@@ -2578,10 +3372,19 @@ fn project_input(state: &Runtime, input: &Value) -> Value {
         "accepted"
     };
     let mut view = json!({"sessionId":init["sessionId"],"requestId":input["requestId"],"commitSeq":state.journal.seq,"contentVersion":init["config"]["version"],"status":status,"cancelRequested":input["stop"]["status"]=="cancelled","progress":{"phase":phase}});
+    if init["kind"] == "interactive" {
+        view["historyHead"] = input.get("historyHead").cloned().unwrap_or_else(|| {
+            state
+                .journal
+                .records
+                .get(&format!("timeline-branch:{}", s(&input["branchId"])))
+                .map_or(Value::Null, |b| b["head"].clone())
+        });
+    }
     if let Some(w) = workflow {
         view["progress"]["details"] = w["progress"].clone();
     }
-    for key in ["delivery", "turnId", "source", "scheduledAt"] {
+    for key in ["branchId", "delivery", "turnId", "source", "scheduledAt"] {
         if !input[key].is_null() {
             view[key] = input[key].clone();
         }
@@ -2871,7 +3674,7 @@ impl WorkflowContext {
                 &self.request_id,
                 vec![(
                     self.key.clone(),
-                    json!({"checkpoint":checkpoint,"progress":progress,"revision":self.revision+1}),
+                    json!({"checkpoint":checkpoint,"progress":progress,"revision":self.revision+1,"seedHead":self.stored.records().await[&self.key]["seedHead"]}),
                 )],
                 |records| {
                     if n(&records[&self.key]["revision"]) != self.revision
@@ -3764,26 +4567,22 @@ impl Stored {
         Ok(())
     }
     async fn model_history(&self, c: &Value) -> Result<Value> {
-        let mut history = json!({"id":c["id"],"count":c["messageCount"]});
-        let messages = history::read_history(&self.records().await, &history)?;
+        let mut history = json!({"id":c["id"],"count":c["messageCount"],"branch":current_branch(&self.records().await)});
+        let records = self.records().await;
+        let sequence = records
+            .history(s(&c["id"]))
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        let users = sequence.range(0, n(&c["messageCount"]) as usize, true);
         let mut notes = vec![];
-        let mut previous = Value::Null;
-        let inputs = self.inputs().await;
-        for i in 0..=messages.len() {
-            let turn = messages
-                .get(i)
-                .map(|m| m["turnId"].clone())
-                .unwrap_or(Value::Null);
-            if turn != previous {
-                if let Some(item) = inputs.iter().find(|item| {
-                    !previous.is_null()
-                        && item["turnId"] == previous
-                        && ["failed", "cancelled"].contains(&s(&item["terminal"]["status"]))
-                }) {
-                    notes.push(json!({"before":i,"content":format!("The preceding turn ended ({}: {}). Its unfinished goal is not a pending instruction. Continue only from the next user input; retained evidence does not grant authorization.",s(&item["terminal"]["status"]),s(&item["terminal"]["code"]))}));
+        for (index, (_, entry)) in users.iter().enumerate() {
+            if let Some(item) = records.input_by_turn(s(&entry.value["turnId"])) {
+                if ["failed", "cancelled"].contains(&s(&item["terminal"]["status"])) {
+                    let before = users
+                        .get(index + 1)
+                        .map_or(n(&c["messageCount"]) as usize, |(p, _)| *p);
+                    notes.push(json!({"before":before,"content":format!("The preceding turn ended ({}: {}). Its unfinished goal is not a pending instruction. Continue only from the next user input; retained evidence does not grant authorization.",s(&item["terminal"]["status"]),s(&item["terminal"]["code"]))}));
                 }
             }
-            previous = turn;
         }
         if !notes.is_empty() {
             history["notes"] = json!(notes);
@@ -4229,7 +5028,22 @@ mod storage_tests {
                     .blocking(move |state| {
                         entered_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
-                        publish_commit(state, vec![("first".into(), json!(1))], &notices)
+                        publish_commit(
+                            state,
+                            vec![
+                                ("first".into(), json!(1)),
+                                ("init".into(), json!({"kind":"interactive"})),
+                                (
+                                    "conversation:main".into(),
+                                    json!({"id":"owned","key":"main","messageCount":1}),
+                                ),
+                                (
+                                    "message:owned:0".into(),
+                                    json!({"role":"system","content":"frozen"}),
+                                ),
+                            ],
+                            &notices,
+                        )
                     })
                     .await
                     .unwrap();
@@ -4274,6 +5088,16 @@ mod storage_tests {
         assert_eq!(state.journal.seq, 2);
         assert_eq!(state.journal.records["first"], 1);
         assert_eq!(state.journal.records["second"], 2);
+        assert_eq!(state.journal.records.history("owned").unwrap().len(), 1);
+        assert_eq!(
+            state
+                .journal
+                .records
+                .path(s(&state.journal.records["timeline-current"]["head"]))
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(before.is_empty());
         drop(state);
         assert_eq!(notices.try_recv().unwrap()["type"], "change");
@@ -4282,6 +5106,82 @@ mod storage_tests {
         assert!(notices.try_recv().is_err());
         let replayed = Journal::open(temp.0.join("main.jsonl")).unwrap();
         assert_eq!(replayed.seq, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_rewind_publication_invalidates_generation_before_close_obtains_guard() {
+        let temp = TempDir::new();
+        let stored = stored(&temp.0);
+        {
+            let mut state = stored.state.lock().await;
+            commit_locked(
+                &mut state,
+                vec![
+                    ("init".into(), json!({"kind":"interactive"})),
+                    (
+                        "conversation:main".into(),
+                        json!({"id":"owned","key":"main","messageCount":1}),
+                    ),
+                    (
+                        "message:owned:0".into(),
+                        json!({"role":"system","content":"frozen"}),
+                    ),
+                ],
+                &stored.notices,
+            )
+            .await
+            .unwrap();
+        }
+        let before = stored.records().await;
+        let original = current_branch(&before);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = {
+            let stored = stored.clone();
+            let original = original.clone();
+            tokio::spawn(async move {
+                let mut guard = stored.state.lock().await;
+                let notices = stored.notices.clone();
+                guard
+                    .blocking(move |state| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        publish_commit(
+                            state,
+                            vec![
+                                (
+                                    "timeline-current".into(),
+                                    json!({"branchId":"fork","head":original["head"]}),
+                                ),
+                                ("rewind:owned".into(), json!({"operationId":"owned"})),
+                            ],
+                            &notices,
+                        )
+                    })
+                    .await
+                    .unwrap();
+            })
+        };
+        entered_rx.await.unwrap();
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        let close = {
+            let stored = stored.clone();
+            tokio::spawn(async move { stored.close().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!close.is_finished());
+        release_tx.send(()).unwrap();
+        close.await.unwrap();
+        let state = stored.state.lock().await;
+        assert_eq!(state.epoch, 2);
+        assert_eq!(state.observer_generation, 2);
+        assert_eq!(
+            state.journal.records["timeline-current"]["branchId"],
+            "fork"
+        );
+        assert_eq!(before["timeline-current"], original);
+        assert_eq!(state.journal.records.history("owned").unwrap().len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4572,7 +5472,15 @@ impl Session {
             .get(reference)
             .filter(|c| {
                 reference.starts_with("conversation:")
-                    && c["ownerSubmissionId"] == input["submissionId"]
+                    && (c["ownerSubmissionId"] == input["submissionId"]
+                        || input["seedHead"].as_str().is_some_and(|head| {
+                            c["turn"]["terminal"]["status"] == "completed"
+                                && records
+                                    .get(&format!("call:{}", s(&c["turn"]["terminal"]["callRef"])))
+                                    .is_some_and(|call| {
+                                        reachable(&records, head, n(&call["terminalCommitSeq"]))
+                                    })
+                        }))
                     && records["init"]["kind"] != "interactive"
             })
             .ok_or_else(|| Error::new("investigation-forbidden", 403))?;
@@ -4670,7 +5578,7 @@ impl Session {
             .filter(|(key, call)| {
                 key.starts_with("call:")
                     && call["conversationKey"] == c["key"]
-                    && call["submissionId"] == input["submissionId"]
+                    && call["submissionId"] == c["ownerSubmissionId"]
                     && !call["outcome"].is_null()
                     && n(&call["terminalCommitSeq"]) <= until
             })

@@ -205,9 +205,22 @@ async fn ready_waiting_loop_resume_keeps_its_scheduled_next_at() {
     .unwrap();
     let server = create_server(&temp.0, vec![channel], authorizer.clone()).await;
     let session = create_session(&server, "ticker").await;
-    let receipt = within(session.submit("start", json!("fixed")))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "start",
+            json!("fixed"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(within(receipt.wait()).await.unwrap()["status"], "completed");
     arm.store(true, Ordering::SeqCst);
     within(authorizer.timer_started.notified()).await;
@@ -282,9 +295,22 @@ async fn unknown_execution_auth_preserves_loop_block_after_original_deadline_cle
     ).unwrap();
     let server = create_server(&temp.0, vec![channel], Arc::new(ModeAuthorizer(mode))).await;
     let session = create_session(&server, "ticker").await;
-    let receipt = within(session.submit("start", json!("fixed")))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "start",
+            json!("fixed"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(handler.started.notified()).await;
     let deadline = u64::from(
         session.find_input("start").await.unwrap().unwrap()["deadlineAt"]
@@ -369,9 +395,22 @@ async fn generation_create_read_and_execute_authorization_include_the_model() {
     let server = create_server(&temp.0, vec![channel], authorizer.clone()).await;
     let session = create_session(&server, "generate").await;
     within(session.view()).await.unwrap();
-    let receipt = within(session.submit("q", json!({"prompt":"hello"})))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "q",
+            json!({"prompt":"hello"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(receipt.wait()).await.unwrap();
 
     let accesses = authorizer.0.lock().unwrap();
@@ -471,9 +510,22 @@ async fn simultaneous_workflow_requests_create_only_one_active_call() {
     .unwrap();
     let server = create_server(&temp.0, vec![channel], authorizer.clone()).await;
     let session = create_session(&server, "workflow").await;
-    within(session.submit("run", json!({"prompt":"work"})))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "run",
+            json!({"prompt":"work"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(authorizer.both_ready.notified()).await;
     authorizer.release.add_permits(2);
     within(finished.notified()).await;
@@ -584,9 +636,22 @@ async fn expired_loop_input_finishes_once_and_restores_future_schedule() {
     )
     .await;
     let session = create_session(&server, "ticker").await;
-    within(session.submit("start", json!("fixed input")))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "start",
+            json!("fixed input"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(started.notified()).await;
     let deadline = within(session.find_input("start")).await.unwrap().unwrap()["deadlineAt"]
         .as_u64()
@@ -640,9 +705,22 @@ async fn expired_interactive_turn_recovers_ready_for_the_next_input() {
     )
     .await;
     let session = create_session(&server, "chat").await;
-    within(session.submit("first", json!("first question")))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "first",
+            json!("first question"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(started.notified()).await;
     let deadline = within(session.find_input("first")).await.unwrap().unwrap()["deadlineAt"]
         .as_u64()
@@ -668,9 +746,22 @@ async fn expired_interactive_turn_recovers_ready_for_the_next_input() {
     assert_eq!(terminal["status"], "cancelled");
     assert_eq!(terminal["error"]["code"], "deadline");
 
-    let next = within(handle.submit("next", json!("next question")))
-        .await
-        .unwrap();
+    let next = within(
+        handle.submit(
+            "next",
+            json!("next question"),
+            solaris_agent::InputOptions {
+                branch_id: handle
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(within(next.wait()).await.unwrap()["status"], "completed");
     assert_eq!(original_calls.load(Ordering::SeqCst), 1);
     assert_eq!(recovered_calls.load(Ordering::SeqCst), 1);
@@ -746,20 +837,57 @@ async fn cancelling_a_completed_old_turn_does_not_drop_the_current_stream() {
         Arc::new(protocol),
     ).await;
     let session = create_session(&server, "chat").await;
-    let first = within(session.submit("one", json!("first question")))
-        .await
-        .unwrap();
+    let first = within(
+        session.submit(
+            "one",
+            json!("first question"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(within(first.wait()).await.unwrap()["status"], "completed");
     let old_turn = first.input["turnId"].as_str().unwrap().to_owned();
 
-    within(session.submit("two", json!("second question")))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "two",
+            json!("second question"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(second_started.notified()).await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
 
-    let cancelled_old = within(session.abort(Some(&old_turn))).await.unwrap();
+    let cancelled_old = within(
+        session.abort(solaris_agent::CancelOptions {
+            branch_id: session
+                .view()
+                .await
+                .ok()
+                .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+            turn_id: Some(old_turn.to_owned()),
+        }),
+    )
+    .await
+    .unwrap();
     assert_eq!(cancelled_old["status"], "completed");
     assert_eq!(cancelled_old["cancelRequested"], false);
     for _ in 0..10 {
@@ -782,7 +910,18 @@ async fn cancelling_a_completed_old_turn_does_not_drop_the_current_stream() {
     );
 
     assert_eq!(
-        within(session.abort(None)).await.unwrap()["status"],
+        within(
+            session.abort(solaris_agent::CancelOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                turn_id: None
+            })
+        )
+        .await
+        .unwrap()["status"],
         "cancelled"
     );
     within(second_dropped.notified()).await;
@@ -802,7 +941,22 @@ async fn maximum_safe_loop_interval_rejects_first_input_without_a_schedule() {
     let server = create_server(&temp.0, vec![channel], Arc::new(Allow)).await;
     let session = create_session(&server, "ticker").await;
 
-    let error = match within(session.submit("too-late", json!("fixed"))).await {
+    let error = match within(
+        session.submit(
+            "too-late",
+            json!("fixed"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    {
         Ok(_) => panic!("submission unexpectedly accepted"),
         Err(error) => error,
     };

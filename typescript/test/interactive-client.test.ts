@@ -132,7 +132,7 @@ test('reconnect applies snapshot before fixed-boundary history and merges an uns
   const p: EndpointProtocol = { async *stream() { yield { type: 'result', text: 'verified result', stop: 'stop' }; } };
   const f = await setup(t, { channels: [interactive()], protocol: p });
   const session = await f.create();
-  const submission = await session.submit({ requestId: 'q1', content: 'investigate this' });
+  const submission = await session.submit({branchId:'main', requestId: 'q1', content: 'investigate this' });
   assert.deepEqual(await submission.wait(), { status: 'completed', output: 'verified result' });
 
   const client = makeProjection();
@@ -172,7 +172,7 @@ test('observation disconnect and queue overflow leave the turn running; reconnec
   } };
   const f = await setup(t, { channels: [interactive()], protocol: p });
   const session = await f.create();
-  const submission = await session.submit({ requestId: 'q1', content: 'produce a result' });
+  const submission = await session.submit({branchId:'main', requestId: 'q1', content: 'produce a result' });
   await started.promise;
 
   const controller = new AbortController();
@@ -221,9 +221,9 @@ test('reconnecting to a queued follow-up backfills the prior answer into its sel
   } };
   const f = await setup(t, { channels: [interactive()], protocol: p });
   const session = await f.create();
-  const q1 = await session.submit({ requestId: 'q1', content: 'question one' });
+  const q1 = await session.submit({branchId:'main', requestId: 'q1', content: 'question one' });
   await q1Started.promise;
-  await session.submit({ requestId: 'q2', content: 'question two', mode: 'followUp' });
+  await session.submit({branchId:'main', requestId: 'q2', content: 'question two', mode: 'followUp' });
 
   const oldObservation = session.watch({ requestId: 'q2' });
   const queued = await oldObservation.next();

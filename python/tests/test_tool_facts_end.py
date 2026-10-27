@@ -75,7 +75,7 @@ def test_end_is_frozen_visible_and_completes_without_extra_sampling(tmp_path, ki
         try:
             definition.config["roles"]["analyst"]["end"] = {"type": "object", "required": ["changed"]}
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert await finish(handle) == {"status": "completed", "output": "accepted"}
             assert len(model.requests) == 1
             payload = model.requests[0]["payload"]
@@ -99,7 +99,7 @@ def test_end_definition_and_permission_fail_explicitly(tmp_path, mode):
                                authorize=lambda a: not (mode == "denied" and a.get("tool", {}).get("name") == "end"))
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             expected = "missing-end-schema" if mode == "schema" else "tool-permission-denied"
             assert await finish(handle) == {"status": "failed", "code": expected}
             assert len(model.requests) == 0
@@ -128,7 +128,7 @@ def test_invalid_end_batches_pair_every_call_before_any_dispatch_and_allow_corre
         core = await open_core(tmp_path, channel({**ROLE, "tools": ["lookup"]}), model, [tool])
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert (await finish(handle))["status"] == "completed"
             assert executions == [] and len(model.requests) == 2
             facts = (await handle.tool_facts(ref_for(handle), request_id="run"))["items"]
@@ -157,7 +157,7 @@ def test_large_values_paging_authorization_and_terminal_restart_are_read_only(tm
         handle = await session(core)
         sid = handle.session_id
         try:
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert (await finish(handle))["status"] == "completed"
             ref = ref_for(handle)
             first = await handle.tool_facts(ref, request_id="run", limit=1, max_bytes=2048)
@@ -231,7 +231,7 @@ def test_end_recovery_reuses_original_candidate_at_each_commit_boundary(tmp_path
             return seq
         stored.journal.acommit = interrupt
         try:
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             await asyncio.wait_for(stopped.wait(), 3)
             assert len(model.requests) == 1
         finally:
@@ -264,7 +264,7 @@ def test_controlled_mcp_uses_the_same_committed_fact_and_end_path(tmp_path, erro
         core = await open_core(tmp_path, channel({**ROLE, "tools": ["lookup"]}), Model([response(call("lookup", {}, "lookup")), response(call())]), [tool])
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert (await finish(handle))["status"] == "completed"
             facts = (await handle.tool_facts(ref_for(handle), request_id="run"))["items"]
             lookup = next(f for f in facts if f["name"] == "lookup")
@@ -296,9 +296,9 @@ def test_cancel_after_end_evidence_keeps_evidence_without_success(tmp_path):
             return seq
         handle._stored.journal.acommit = observe
         try:
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             await asyncio.wait_for(checking.wait(), 3)
-            await handle.abort()
+            await handle.abort(branch_id=handle._stored.records.get("current", {}).get("branchId"), )
             assert await finish(handle) == {"status": "cancelled", "code": "cancelled"}
             fact, = (await handle.tool_facts(ref_for(handle), request_id="run"))["items"]
             assert fact["outcome"] == "cancelled" and fact["code"] == "cancelled"
@@ -321,9 +321,9 @@ def test_cancel_after_child_terminal_prevents_parent_adoption(tmp_path):
         core = await open_core(tmp_path, channel(advance=advance), Model([response(call())]))
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             await asyncio.wait_for(child_done.wait(), 3)
-            await handle.abort()
+            await handle.abort(branch_id=handle._stored.records.get("current", {}).get("branchId"), )
             release.set()
             assert await finish(handle) == {"status": "cancelled", "code": "cancelled"}
             fact, = (await handle.tool_facts(ref_for(handle), request_id="run"))["items"]
@@ -354,7 +354,7 @@ async def main():
     core=await open_core(sys.argv[1],channel(advance=advance),Model([response(call())]))
     handle=await session(core)
     print(handle.session_id,flush=True)
-    await handle.submit(request_id="run",content="task")
+    await handle.submit(branch_id=(await handle.view()).get("branch", {}).get("branchId"), request_id="run",content="task")
     await asyncio.Event().wait()
 asyncio.run(main())
 '''
@@ -394,7 +394,7 @@ def test_page_can_reference_inline_values_and_rejects_invalid_ranges_and_tampere
         core = await open_core(tmp_path, channel(), model)
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert (await finish(handle))["status"] == "completed"
             ref = ref_for(handle)
             facts = await handle.tool_facts(ref, request_id="run", max_bytes=1024)
@@ -441,7 +441,7 @@ def test_end_permission_revocation_after_receipt_prevents_terminal_success(tmp_p
             return seq
         handle._stored.journal.acommit = revoke
         try:
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert await finish(handle) == {"status": "failed", "code": "tool-permission-denied"}
             assert handle._stored.records[ref_for(handle)]["turn"]["terminal"]["status"] == "failed"
         finally:
@@ -466,7 +466,7 @@ def test_fact_read_authorizes_each_tools_own_sources(tmp_path):
         core = await open_core(tmp_path, channel(role, advance), Model([response(call("alpha", {}, "a"), call("beta", {}, "b")), response(call())]), tools, authorize)
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert (await finish(handle))["status"] == "completed"
             restricted = True
             page = await handle.tool_facts(ref_for(handle), request_id="run")
@@ -490,7 +490,7 @@ def test_unknown_end_authorization_blocks_until_explicit_resume_with_original_bu
         core = await open_core(tmp_path, channel(), model, authorize=authorize)
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             original = handle._stored.input("run")
             await asyncio.wait_for(checked.wait(), 3)
             for _ in range(100):
@@ -501,7 +501,7 @@ def test_unknown_end_authorization_blocks_until_explicit_resume_with_original_bu
             assert view["status"] == "blocked" and "terminal" not in handle._stored.input("run")
             assert model.requests == []
             current = True
-            await handle.submit(request_id="run", content="different")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="different")
             assert model.requests == []
             await handle.resume()
             assert (await finish(handle))["status"] == "completed" and len(model.requests) == 1
@@ -534,7 +534,7 @@ def test_compaction_preserves_end_schema_and_system_obligation(tmp_path):
         core = await open_core(tmp_path, channel(role), CompactingModel(), [tool])
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert (await finish(handle))["status"] == "completed"
             assert len(main_requests) == 4 and len(summaries) == 1
             assert "tools" not in summaries[0]["payload"]
@@ -559,7 +559,7 @@ def test_direct_request_retains_text_and_interactive_end_is_an_unknown_tool(tmp_
         core = await open_core(tmp_path/"direct", channel(advance=advance), direct_model)
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert await finish(handle) == {"status": "completed", "output": "direct text"}
             assert "tools" not in direct_model.requests[0]["payload"]
         finally:
@@ -569,7 +569,7 @@ def test_direct_request_retains_text_and_interactive_end_is_an_unknown_tool(tmp_
         core = await open_core(tmp_path/"interactive", interactive, model)
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert await finish(handle) == {"status": "completed", "output": "chat text"}
             assert any("tool-not-allowed" in m["content"] for m in model.requests[-1]["payload"]["messages"] if m["role"] == "tool")
         finally:
@@ -601,7 +601,7 @@ def test_child_deadline_expiring_during_final_end_authorization_wins(tmp_path):
             return seq
         handle._stored.journal.acommit = observe
         try:
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             await asyncio.wait_for(checking.wait(), 3)
             await asyncio.sleep(max(0, (child_deadline-int(time.time()*1000)+10)/1000))
             release.set()
@@ -639,7 +639,7 @@ def test_final_receipt_permission_denial_pairs_and_unknown_blocks_without_resamp
             return seq
         handle._stored.journal.acommit = observe
         try:
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             await asyncio.wait_for(checked.wait(), 3)
             if decision is False:
                 assert await finish(handle) == {"status": "failed", "code": "tool-permission-denied"}
@@ -679,7 +679,7 @@ def test_all_end_permission_checkpoints_settle_or_block_without_orphaning_calls(
         core = await open_core(tmp_path, channel(), model, authorize=authorize)
         try:
             handle = await session(core)
-            await handle.submit(request_id="run", content="task")
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             await asyncio.wait_for(checked.wait(), 3)
             if decision is False:
                 assert await finish(handle) == {"status": "failed", "code": "tool-permission-denied"}

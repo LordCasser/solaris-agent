@@ -13,5 +13,5 @@ export type {
   LoopContext, LoopConfig, LoopChannel, InteractiveConfig, InteractiveChannel, Channel,
   Access, Authorize, ModelPayload, ModelTool, ModelToolCall, ModelMessage, ModelResult,
   ModelEvent, ModelRequest, EndpointProtocol, InputView, InputResult, PublicMessage,
-  PartialMessage, WatchEvent, MessagePage, SessionView,
+  PartialMessage, WatchEvent, MessagePage, SessionView, BranchHead, SafePoint, SafePointPage, RewindArgs, RewindReceipt,
 } from './types.js';

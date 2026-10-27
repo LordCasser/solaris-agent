@@ -214,7 +214,22 @@ async fn a_new_resume_rechecks_after_close_invalidates_an_inflight_resume() {
     gate.first_release.notify_one();
     within(gate.second_entered.notified()).await;
     assert!(!fresh.is_finished());
-    let blocked = match within(session.submit("must-wait", json!("not yet ready"))).await {
+    let blocked = match within(
+        session.submit(
+            "must-wait",
+            json!("not yet ready"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    {
         Err(error) => error,
         Ok(_) => panic!("stale resume must not make the closed session ready"),
     };
@@ -224,7 +239,21 @@ async fn a_new_resume_rechecks_after_close_invalidates_an_inflight_resume() {
     within(fresh).await.unwrap().unwrap();
     assert_eq!(gate.calls.load(Ordering::SeqCst), 3);
 
-    let receipt = within(session.submit("after-resume", json!("fresh execution"))).await;
+    let receipt = within(
+        session.submit(
+            "after-resume",
+            json!("fresh execution"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await;
     assert!(receipt.is_ok());
     within(server.close()).await.unwrap();
 }
@@ -277,15 +306,39 @@ async fn late_loop_timer_authorization_after_abort_cannot_admit_or_reschedule() 
     let session = within(server.create_session("ticker", &session_id, principal()))
         .await
         .unwrap();
-    let first = within(session.submit("first", json!("fixed input")))
-        .await
-        .unwrap();
+    let first = within(
+        session.submit(
+            "first",
+            json!("fixed input"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(within(first.wait()).await.unwrap()["status"], "completed");
 
     gate.armed.store(true, Ordering::SeqCst);
     within(gate.entered.notified()).await;
     assert_eq!(
-        within(session.abort(None)).await.unwrap()["status"],
+        within(
+            session.abort(solaris_agent::CancelOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                turn_id: None
+            })
+        )
+        .await
+        .unwrap()["status"],
         "stopped"
     );
     gate.release.notify_one();
@@ -352,13 +405,39 @@ async fn queued_input_cancelled_during_recovery_stays_discarded_in_jsonl_commits
     let session = within(server.create_session("interactive", &session_id, principal()))
         .await
         .unwrap();
-    within(session.submit("active", json!("first question")))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "active",
+            json!("first question"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(first_started.notified()).await;
-    let queued = within(session.submit("queued", json!("must not be revived")))
-        .await
-        .unwrap();
+    let queued = within(
+        session.submit(
+            "queued",
+            json!("must not be revived"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     let accepted_deadline = queued.input["deadlineAt"].clone();
     within(server.close()).await.unwrap();
 
@@ -392,7 +471,18 @@ async fn queued_input_cancelled_during_recovery_stays_discarded_in_jsonl_commits
     within(gate.entered.notified()).await;
 
     assert_eq!(
-        within(handle.abort(None)).await.unwrap()["status"],
+        within(
+            handle.abort(solaris_agent::CancelOptions {
+                branch_id: handle
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                turn_id: None
+            })
+        )
+        .await
+        .unwrap()["status"],
         "cancelled"
     );
     assert_eq!(

@@ -89,7 +89,7 @@ def test_slow_append_keeps_other_session_and_loop_running_without_early_publicat
         stored.journal._handle = held
         notifications = []
         stored.watchers.add(lambda *_: notifications.append(stored.journal.seq))
-        submit = asyncio.create_task(a.submit(request_id="first", content="original"))
+        submit = asyncio.create_task(a.submit(branch_id=a._stored.records.get("current", {}).get("branchId"), request_id="first", content="original"))
         try:
             await entered(held)
             assert held.thread != threading.get_ident()
@@ -97,7 +97,7 @@ def test_slow_append_keeps_other_session_and_loop_running_without_early_publicat
             assert stored.input("first") is None
             assert notifications == []
             assert (await asyncio.wait_for(a.view(), 1))["commitSeq"] == before
-            assert (await asyncio.wait_for(b.submit(request_id="other", content="other session"), 1)).created
+            assert (await asyncio.wait_for(b.submit(branch_id=b._stored.records.get("current", {}).get("branchId"), request_id="other", content="other session"), 1)).created
             assert not submit.done()
             held.release.set()
             receipt = await asyncio.wait_for(submit, 3)
@@ -122,10 +122,10 @@ def test_same_session_waiter_rechecks_after_inflight_admission(tmp_path, followu
         session = await create(core)
         held = HeldFile(session._stored.journal._handle)
         session._stored.journal._handle = held
-        first = asyncio.create_task(session.submit(request_id="original", content="original"))
+        first = asyncio.create_task(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="original", content="original"))
         try:
             await entered(held)
-            second = asyncio.create_task(session.submit(request_id="original" if followup == "duplicate" else "other", content=None if followup == "duplicate" else "other"))
+            second = asyncio.create_task(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="original" if followup == "duplicate" else "other", content=None if followup == "duplicate" else "other"))
             await asyncio.sleep(0)
             assert not second.done()
             if followup == "cancelled-waiter":
@@ -158,12 +158,12 @@ def test_repeated_cancel_then_abort_and_close_join_owned_append(tmp_path, failur
         before = stored.journal.seq
         held = HeldFile(stored.journal._handle, failure=failure)
         stored.journal._handle = held
-        submission = asyncio.create_task(session.submit(request_id="original", content="original"))
+        submission = asyncio.create_task(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="original", content="original"))
         await entered(held)
         submission.cancel()
         await asyncio.sleep(0)
         submission.cancel()
-        abort = asyncio.create_task(session.abort())
+        abort = asyncio.create_task(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), ))
         await asyncio.sleep(0)
         closing = asyncio.create_task(core.close())
         await asyncio.sleep(0)
@@ -288,7 +288,7 @@ def test_old_mutation_waiting_for_storage_cannot_override_local_close(tmp_path, 
     async def scenario():
         core, model = await server(tmp_path)
         session = await create(core)
-        receipt = await session.submit(request_id="active", content="original")
+        receipt = await session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="active", content="original")
         await asyncio.wait_for(model.entered.wait(), 3)
         stored = session._stored
         before, epoch = stored.journal.seq, stored.epoch
@@ -319,7 +319,7 @@ def test_abort_and_result_adoption_follow_actual_commit_ownership(tmp_path, firs
     async def scenario():
         core, model = await server(tmp_path)
         session = await create(core)
-        receipt = await session.submit(request_id="active", content="original")
+        receipt = await session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="active", content="original")
         await asyncio.wait_for(model.entered.wait(), 3)
         stored = session._stored
         held = HeldFile(stored.journal._handle)
@@ -334,7 +334,7 @@ def test_abort_and_result_adoption_follow_actual_commit_ownership(tmp_path, firs
         model.release.set()
         try:
             await entered(held)
-            abort = asyncio.create_task(session.abort())
+            abort = asyncio.create_task(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), ))
             await asyncio.sleep(0)
             assert not abort.done()
             held.release.set()
@@ -383,14 +383,14 @@ def test_large_artifact_write_does_not_adopt_late_evidence_and_keeps_tool_pairin
                 raise OSError("test gate was not released")
             write(ref, data)
         monkeypatch.setattr(stored, "write_artifact", held_write)
-        receipt = await session.submit(request_id="active", content="retrieve")
+        receipt = await session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="active", content="retrieve")
         try:
             assert await asyncio.wait_for(asyncio.to_thread(entered_file.wait, 2), 3)
             calls = [value for key, value in stored.records.items() if key.startswith("call:")]
             assert len(calls) == 1 and not calls[0].get("evidence")
-            assert (await asyncio.wait_for(other.submit(request_id="other", content="progress"), 1)).created
+            assert (await asyncio.wait_for(other.submit(branch_id=other._stored.records.get("current", {}).get("branchId"), request_id="other", content="progress"), 1)).created
             if cancel:
-                assert (await asyncio.wait_for(session.abort(), 1))["status"] == "cancelled"
+                assert (await asyncio.wait_for(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), ), 1))["status"] == "cancelled"
                 closing = asyncio.create_task(core.close())
                 await asyncio.sleep(0)
                 assert not closing.done()
@@ -422,10 +422,10 @@ def test_explicit_cancel_is_idempotent_and_available_after_local_close(tmp_path)
     async def scenario():
         core, model = await server(tmp_path)
         session = await create(core)
-        await session.submit(request_id="active", content="original")
+        await session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="active", content="original")
         await asyncio.wait_for(model.entered.wait(), 3)
         await session.close()
-        results = await asyncio.gather(session.abort(), session.abort())
+        results = await asyncio.gather(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), ), session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), ))
         assert all(result["status"] == "cancelled" for result in results)
         assert (await session.find_input("active"))["error"]["code"] == "cancelled"
         await core.close()

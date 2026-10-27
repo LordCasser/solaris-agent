@@ -95,7 +95,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
                                    read_output=lambda text, _value: {"text": text})
         server = await self.open_server(channels=[loop], authorize=authorize)
         session = await self.create(server, "ticker")
-        receipt = await within(session.submit(request_id="start", content="fixed"))
+        receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="start", content="fixed"))
         self.assertEqual((await within(receipt.wait()))["status"], "completed")
         gate_on = True
         await within(timer_auth_started.wait())
@@ -134,7 +134,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
                                    read_output=lambda text, _value: {"text": text})
         server = await self.open_server(channels=[loop], authorize=authorize)
         session = await self.create(server, "ticker")
-        receipt = await within(session.submit(request_id="start", content="fixed"))
+        receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="start", content="fixed"))
         await within(advance_started.wait())
         stored = server._sessions[("ticker", session.session_id)]
         original_deadline = stored.input("start")["deadlineAt"]
@@ -175,7 +175,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(channels=[channel], authorize=authorize)
         session = await self.create(server, "generate")
         await within(session.view())
-        receipt = await within(session.submit(request_id="q", content={"prompt": "hello"}))
+        receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="q", content={"prompt": "hello"}))
         await within(receipt.wait())
 
         required = {"create", "read", "execute"}
@@ -218,7 +218,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
         )
         server = await self.open_server(channels=[workflow], authorize=authorize)
         session = await self.create(server, "workflow")
-        await within(session.submit(request_id="run", content={"prompt": "work"}))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="run", content={"prompt": "work"}))
         await within(both_model_checks.wait())
         release_model_checks.set()
         await within(advanced.wait())
@@ -246,7 +246,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
             protocol=StallingProtocol(started, calls),
         )
         session = await self.create(server, "ticker")
-        await within(session.submit(request_id="start", content="fixed input"))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="start", content="fixed input"))
         await within(started.wait())
         deadline = server._sessions[("ticker", session.session_id)].input("start")["deadlineAt"]
         await within(server.close())
@@ -272,7 +272,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
             protocol=StallingProtocol(started, calls),
         )
         session = await self.create(server, "chat")
-        await within(session.submit(request_id="first", content="first question"))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="first", content="first question"))
         await within(started.wait())
         deadline = server._sessions[("chat", session.session_id)].input("first")["deadlineAt"]
         await within(server.close())
@@ -284,7 +284,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
         terminal = await within(handle.find_input("first"))
         self.assertEqual((terminal["status"], terminal["error"]["code"]), ("cancelled", "deadline"))
 
-        next_receipt = await within(handle.submit(request_id="next", content="next question"))
+        next_receipt = await within(handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="next", content="next question"))
         self.assertEqual((await within(next_receipt.wait()))["status"], "completed")
         self.assertEqual(calls[0], 1)
 
@@ -296,7 +296,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
         session = await self.create(server, "ticker")
 
         with self.assertRaises(ServiceError) as error:
-            await within(session.submit(request_id="too-late", content="fixed"))
+            await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="too-late", content="fixed"))
         self.assertEqual(error.exception.code, "loop-time-overflow")
         stored = server._sessions[("ticker", session.session_id)]
         self.assertEqual(stored.inputs(), [])
@@ -323,11 +323,11 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(channels=[channel], authorize=lambda _access: True,
                                         protocol=ReleasableProtocol())
         session = await self.create(server, "chat")
-        receipt = await within(session.submit(request_id="q", content="question"))
+        receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="q", content="question"))
         await within(started.wait())
 
         with self.assertRaises(ServiceError) as error:
-            await within(session.abort(turn_id=""))
+            await within(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), turn_id=""))
         self.assertEqual(error.exception.code, "invalid-session-id")
         self.assertFalse(cancelled.is_set())
         self.assertEqual(calls[0], 1)

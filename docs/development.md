@@ -10,7 +10,7 @@
 
 ## 当前范围
 
-已实现 generation、固定 workflow、interactive、固定间隔 loop 和 W-05 阻塞压缩。四类 channel 共用持久接纳、当前授权、模型/工具调用、取消与恢复；interactive 另外提供正文 SSE 和消息历史。逐项验证与历史测试结果见[实现矩阵](implementation-matrix.md)。
+已实现 generation、固定 workflow、interactive、固定间隔 loop 和 W-05 阻塞压缩。四类 channel 共用持久接纳、当前授权、模型/工具调用、取消与恢复；interactive 另外提供正文 SSE 和消息历史。interactive/workflow 还支持 timeline 分支、rewind 与共享上下文索引，新接纳和取消显式绑定 branchId。逐项验证与历史测试结果见[实现矩阵](implementation-matrix.md)。
 
 动态计划、模型委派、手动及提前压缩、ask/send、权限分类和 feedback 等仍按 [PRD](prd/delivery-plan.md) 排期。根架构文档解释这些能力的目标边界，不代表已经开放配置或接口。
 
@@ -38,9 +38,9 @@ python/.venv/bin/python rust/scripts/check-package.py
 
 TypeScript 在临时消费者安装 npm tarball，验证默认无 MCP、类型边界、generation 与 workflow/native tool、已保存结果重开及原 ID 去重。Python 在临时独立 venv 安装 wheel；Rust 解包实际 crate，由独立消费者依赖解包后的包，不依赖仓库路径。语言内部测试仍可访问实现用于故障注入，不能因此扩大公共入口。各语言开发指南记录实际验证范围。
 
-[版本检查脚本](../scripts/check-release.py)核对三语言 manifest/锁文件、README 整体与包版本映射及六项 schema 的 spec 声明；可加 `--tag v0.1.0` 核对拟用 tag，不会创建 tag 或发布。共同 schema 未改变时可继续使用原版本，不能把包版本自动当作 schema 版本。
+[版本检查脚本](../scripts/check-release.py)核对三语言 manifest/锁文件、README 整体与包版本映射及七项 schema 的 spec 声明；可加 `--tag v0.1.0` 核对拟用 tag，不会创建 tag 或发布。共同 schema 未改变时可继续使用原版本，不能把包版本自动当作 schema 版本。
 
-[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行语言回归、规格检查、包消费及共同 HTTP/workflow 对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及许可证，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充外部发布完成。
+[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行语言回归、规格检查、包消费及共同 HTTP/workflow/timeline 对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及许可证，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充外部发布完成。
 
 本地生成验证产物的标准命令：
 
@@ -87,3 +87,17 @@ python3 scripts/check-workflow-contract.py
 场景还覆盖直接 end、明确工具错误、外部结果未知、参数纠正、混合及多个 end、缺少 schema 和 end 授权拒绝。比较结果状态、结构化候选、调用来源、工具事实原因、模型/工具次数，以及关闭重开后读取原提交边界不触发执行。SDK 类型、内部标识及日志提交粒度不要求相同。
 
 该对照使用受控协议；各语言测试另覆盖可选 MCP 传输、取消与撤权竞争、提交中断、分页和大值。源码目录外的实际分发包消费仍独立执行，不由这个检查替代。
+
+## 同一 Timeline 合同的三语言检查
+
+[check-timeline-contract.py](../scripts/check-timeline-contract.py) 通过三个公开 HTTP 适配器运行同一组 interactive/workflow 操作；[fixture 约定](../scripts/timeline-contract-fixture.md) 只装配公开 SDK，不另存分支状态。先构建再运行：
+
+```sh
+npm --prefix typescript run build
+cargo build --manifest-path rust/Cargo.toml --locked --example timeline_contract_server
+python3 scripts/check-timeline-contract.py
+```
+
+四组场景覆盖共享前缀与二次分叉、同 head 不同 branch 的 CAS、并发 rewind、跨 session 点拒绝、原 operationId 回执、旧分页/SSE、取消与队列收尾、workflow 父检查点及显式续行、滚动压缩后分叉再压缩，以及真实 SIGKILL 后重建。检查实际模型 payload、原输入与结果、工具事实名称和调用次数，不只比较页面消息数量。可用 `--case interactive|cancellation|workflow|compaction` 单独定位。
+
+该脚本使用本地受控模型协议与实际服务进程；压缩通过受控 provider overflow 触发现有路径。授权等待、存储故障、索引访问与分配计数仍由原生测试验证。它不代表真实 provider、业务 MCP、IAM 或主机断电验收。

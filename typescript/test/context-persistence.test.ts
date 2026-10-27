@@ -33,7 +33,7 @@ test('large multi-turn history uses immutable message records and frozen request
   const expected: [string, string][] = [];
   for (let index = 1; index <= 8; index++) {
     const text = input(index);
-    assert.equal((await (await s.submit({ requestId: `q${index}`, content: text })).wait()).status, 'completed');
+    assert.equal((await (await s.submit({branchId:'main', requestId: `q${index}`, content: text })).wait()).status, 'completed');
     expected.push(['user', text], ['assistant', answer]);
   }
   assert.ok(expected.reduce((total, [, content]) => total + Buffer.byteLength(content), 0) > 520_000);
@@ -43,7 +43,7 @@ test('large multi-turn history uses immutable message records and frozen request
   const reopened = await f.open();
   await reopened.recover();
   const restored = await reopened.openSession({ channel: 'investigation', sessionId: s.sessionId, principal: owner });
-  assert.equal((await (await restored.submit({ requestId: 'q9', content: 'small-input' })).wait()).status, 'completed');
+  assert.equal((await (await restored.submit({branchId:'main', requestId: 'q9', content: 'small-input' })).wait()).status, 'completed');
   expected.push(['user', 'small-input'], ['assistant', 'small-answer']);
 
   const raw = await readFile(file, 'utf8');
@@ -90,9 +90,9 @@ test('close and recovery replay the frozen active prefix before including queued
     protocol,
   });
   const s = await f.create();
-  await s.submit({ requestId: 'q1', content: 'first-input' });
+  await s.submit({branchId:'main', requestId: 'q1', content: 'first-input' });
   await started.promise;
-  const queued = await s.submit({ requestId: 'q2', content: 'queued-input' });
+  const queued = await s.submit({branchId:'main', requestId: 'q2', content: 'queued-input' });
   assert.equal(queued.input?.delivery, 'queued');
   const before = await f.records(s.sessionId);
   const originalRequest = [...before.entries()].find(([id]) => id.startsWith('request:'))![1] as any;

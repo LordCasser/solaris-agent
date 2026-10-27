@@ -15,3 +15,5 @@
 - [可选 MCP 子路径](changes/archive/2026-10-26-make-mcp-optional/proposal.md)已实现并归档，[验证证据](changes/archive/2026-10-26-make-mcp-optional/design.md#2026-10-26-执行证据)包含真实打包消费与运行时回归。
 - [官方模型 SDK 评估](changes/archive/2026-10-26-evaluate-official-model-sdk/proposal.md)已完成并归档，结论是保留当前 fetch/SSE；33 组受控对照和独立交叉审查通过，替换前的单次发送保真约束已进入当前规格。
 - [core 职责拆分](changes/archive/2026-10-26-separate-core-runtime-concerns/proposal.md)已实现并归档，唯一持久记录校验与活动执行状态分离；本地回归、打包消费者、独立源码审查与共同 HTTP/SSE、SIGKILL 验证通过，共同验收见[根实现矩阵](../../docs/implementation-matrix.md)。
+
+- [Timeline 原生实现](changes/archive/2026-10-27-implement-timeline-branches/proposal.md)已实现、共同验收并归档，约束已合入 native-runtime；受控回归和实际 tarball 消费见语言开发记录。

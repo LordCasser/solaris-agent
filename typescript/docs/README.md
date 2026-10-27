@@ -5,6 +5,7 @@
 - [架构细节](architecture.md)：真实模块、结构类型与回调、Promise/AbortSignal、Node 存储及当前依赖债务。
 - [开发与验证](development.md)：SDK 装配、BYOK、HTTP、Docker、对抗性验证入口及原有历史证据。
 - [TypeScript 实现规格](../openspec/README.md)：本语言原生运行时的约束与变更归属。
+- [Timeline 分支与索引](timeline-branches.md)：rewind、Promise 提交边界、固定历史投影与原生验证。
 - [模型身份与用量设计](model-identity-and-usage.md)：尚未实现的 provider/model、逐字段确认和统计投影。
 
 构建与包入口见 [TypeScript README](../README.md)。本目录不把根目标设计中的未来能力记为当前交付，也不把历史 TypeScript 验收当作跨语言完成。

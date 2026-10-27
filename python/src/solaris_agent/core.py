@@ -13,9 +13,12 @@ from .config import Channel, clone, identifier, positive, session_id, validate_e
 from .errors import ServiceError, ModelError
 from .history import history_changes, read_history, read_payload, select_range, summary_payload, valid_summary
 from .journal import Journal
+from .timeline import overlay, entries, at, View
 from .protocol import ChatCompletions, estimate_input_tokens
 from .tools import Tool, bounded_text
 
+
+_ABSENT = object()
 
 MISSING_END_FEEDBACK = "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish."
 
@@ -253,7 +256,7 @@ class AgentServer:
         stored = await self._load(channel, session_id)
         if not stored.init:
             raise ServiceError("session-not-found", 404)
-        await stored._require(principal, access)
+        await stored._require(principal, access, records={} if access == "read" else None)
         return Session(stored, principal, False)
 
     def _ids(self, channel=None):
@@ -369,7 +372,7 @@ def _validate(records, previous=None):
         for key, record in records.items():
             if key.startswith("conversation:"):
                 histories[record["id"]] = record["messageCount"]
-                history = read_history(records, {"id": record["id"], "count": record["messageCount"]})
+                history = read_history(records, {"id": record["id"], "count": record["messageCount"], **({"ref": record["historyRef"]} if record.get("historyRef") else {})})
                 pending = set()
                 for message in history:
                     if message["role"] == "tool":
@@ -398,7 +401,7 @@ def _validate(records, previous=None):
                 if key != "call:" + record["callRef"]:
                     raise ServiceError("corrupt-session", 503)
                 c = records["conversation:" + record["conversationKey"]]
-                if record["turnId"] != c["turn"]["id"] and init["kind"] != "interactive":
+                if init["kind"] != "interactive" and record["turnId"] != c["turn"]["id"]:
                     raise ServiceError("corrupt-session", 503)
                 if record.get("outcome"):
                     if type(record.get("commitSeq")) is not int or record["commitSeq"] < 1 or not record.get("terminalAt") or record.get("factStatus") not in ("succeeded", "failed", "not-executed", "cancelled", "unknown"):
@@ -429,6 +432,14 @@ def _validate(records, previous=None):
                     raise ServiceError("corrupt-session", 503)
                 if not (record["deadlineAt"] >= record["acceptedAt"]):
                     raise ServiceError("corrupt-session", 503)
+                if init["kind"] in ("interactive", "workflow"):
+                    origin = records["branch:" + record["branchId"]]
+                    version = records.candidate_versions.get(origin["head"]) or records.indexes.versions.get(origin["head"])
+                    node = records["node:" + record["historyHead"]]
+                    if version is None or node["depth"] > version.path.count or at(version.path, node["depth"]-1) != record["historyHead"]:
+                        raise ServiceError("corrupt-session", 503)
+                if previous and key in previous and previous[key].get("terminal") and previous[key] != record:
+                    raise ServiceError("corrupt-session", 503)
                 if record.get("terminal"):
                     if not ("terminalAt" in record):
                         raise ServiceError("corrupt-session", 503)
@@ -437,8 +448,91 @@ def _validate(records, previous=None):
             elif key.startswith("message:") and previous and key in previous:
                 if not (previous[key] == record):
                     raise ServiceError("corrupt-session", 503)
-        if not (len([k for k in records if k.startswith("message:")]) == sum(histories.values())):
+        referenced = set()
+        for key, record in records.items():
+            if key.startswith("history:"):
+                if len(set(record["entries"])) != len(record["entries"]) or referenced.intersection(record["entries"]) or any(not entry.startswith("message:" + record["conversationId"] + ":") for entry in record["entries"]):
+                    raise ServiceError("corrupt-session", 503)
+                if record.get("parent") and records["history:" + record["parent"]]["conversationId"] != record["conversationId"]:
+                    raise ServiceError("corrupt-session", 503)
+                referenced.update(record["entries"])
+            elif key.startswith("request:") and not record["payload"]["history"].get("ref"):
+                h = record["payload"]["history"]
+                referenced.update(f"message:{h['id']}:{i}" for i in range(h["count"]))
+        if {key for key in records if key.startswith("message:")} != referenced:
             raise ServiceError("corrupt-session", 503)
+        if init["kind"] in ("interactive", "workflow"):
+            current = records["current"]
+            branch = records["branch:" + current["branchId"]]
+            if branch.get("frozen") or branch["head"] != current["head"] or "node:" + current["head"] not in records:
+                raise ServiceError("corrupt-session", 503)
+            current_version = records.candidate_versions.get(current["head"]) or records.indexes.versions.get(current["head"])
+            if current_version:
+                state = View(current_version.root, records.indexes)
+                for _, conversation in state.prefix("conversation:"):
+                    h = dict(id=conversation["id"], ref=conversation["historyRef"], count=conversation["messageCount"])
+                    read_history(state, h)
+                    if conversation.get("compaction") and "compaction:" + conversation["compaction"] not in state:
+                        raise ServiceError("corrupt-session", 503)
+            for key, node in records.items():
+                if key.startswith("node:"):
+                    if previous is not None and key not in previous and node["seq"] != records.commit_seq:
+                        raise ServiceError("corrupt-session", 503)
+                    parent = records.get("node:" + (node.get("parent") or ""))
+                    if node.get("parent") and (not parent or parent["seq"] >= node["seq"] or parent["depth"] + 1 != node["depth"]):
+                        raise ServiceError("corrupt-session", 503)
+                    if previous and key in previous and previous[key] != node:
+                        raise ServiceError("corrupt-session", 503)
+                elif key.startswith("branch:"):
+                    if previous is not None and key not in previous and node["createdSeq"] != records.commit_seq:
+                        raise ServiceError("corrupt-session", 503)
+                    if key != "branch:" + node["branchId"] or type(node["createdSeq"]) is not int or node["createdSeq"] < 1:
+                        raise ServiceError("corrupt-session", 503)
+                    if "node:" + node["head"] not in records or "node:" + node["baseHead"] not in records or previous and previous.get(key, {}).get("frozen") and previous[key] != node:
+                        raise ServiceError("corrupt-session", 503)
+                elif key.startswith("point:"):
+                    origin = records["node:" + node["head"]]
+                    if node["commitSeq"] != origin["seq"] or node["branchId"] != origin["branchId"]:
+                        raise ServiceError("corrupt-session", 503)
+                    version = records.candidate_versions.get(node["head"]) or records.indexes.versions.get(node["head"])
+                    state = View(version.root, records.indexes) if version else records
+                    if node["kind"] == "interactive-start":
+                        if init["kind"] != "interactive" or state["conversation:main"].get("turn"):
+                            raise ServiceError("corrupt-session", 503)
+                    elif node["kind"] == "interactive-turn":
+                        turn = state["conversation:main"]["turn"]
+                        if not turn.get("terminal") or turn.get("batch") or turn.get("request") or turn["requestId"] != node["requestId"] or not state["input:" + node["requestId"]].get("terminal"):
+                            raise ServiceError("corrupt-session", 503)
+                    elif node["kind"] in ("workflow-start", "workflow-checkpoint"):
+                        workflow = state[node["workflowKey"]]
+                        item = state["input:" + node["requestId"]]
+                        if init["kind"] != "workflow" or node["workflowKey"] != "workflow:" + item["submissionId"] or item["branchId"] != node["branchId"] or workflow.get("active") or "candidate" in workflow or (workflow["revision"] == 0) != (node["kind"] == "workflow-start"):
+                            raise ServiceError("corrupt-session", 503)
+                        for _, child in state.prefix("conversation:"):
+                            if child.get("ownerSubmissionId") == item["submissionId"] and (child.get("turn", {}).get("terminal", {}).get("status") != "completed" or child["turn"].get("request") or child["turn"].get("batch")):
+                                raise ServiceError("corrupt-session", 503)
+                        for _, request in state.prefix("request:"):
+                            owner = request.get("owner", {})
+                            if owner.get("submissionId") == item["submissionId"] and not owner.get("conversationKey") and not request.get("result") and not request.get("replacedBy"):
+                                raise ServiceError("corrupt-session", 503)
+                    else:
+                        raise ServiceError("corrupt-session", 503)
+                    if previous and key in previous and previous[key] != node:
+                        raise ServiceError("corrupt-session", 503)
+                elif key.startswith("rewind:"):
+                    if set(node) != {"operationId", "pointId", "from", "branch", "commitSeq"} or set(node["from"]) != {"branchId", "head"} or set(node["branch"]) != {"branchId", "head"} or key != "rewind:" + node["operationId"]:
+                        raise ServiceError("corrupt-session", 503)
+                    point = records["point:" + node["pointId"]]
+                    source = records["branch:" + node["from"]["branchId"]]
+                    created = records["branch:" + node["branch"]["branchId"]]
+                    if source.get("frozen") is not True or source["head"] != node["from"]["head"] or created["baseHead"] != point["head"] or node["branch"]["head"] != point["head"] or type(node["commitSeq"]) is not int or node["commitSeq"] != created["createdSeq"] or node["from"]["branchId"] == node["branch"]["branchId"]:
+                        raise ServiceError("corrupt-session", 503)
+                    if init["kind"] == "workflow" and created.get("seed") != {key: point[key] for key in ("head", "requestId", "workflowKey")}:
+                        raise ServiceError("corrupt-session", 503)
+                    if previous and key in previous and previous[key] != node:
+                        raise ServiceError("corrupt-session", 503)
+                elif key.startswith("history:") and previous and key in previous and previous[key] != node:
+                    raise ServiceError("corrupt-session", 503)
     except (KeyError, TypeError, ValueError, ServiceError):
         raise ServiceError("corrupt-session", 503) from None
 
@@ -450,6 +544,7 @@ class _Stored:
         self.job = self.timer = self.resuming = self.triggering = None
         self.storage = asyncio.Lock()
         self.pending_io = set()
+        self.callbacks = set()
         self.watchers, self.partial, self.delta_sequence = set(), None, 0
         self.signal = asyncio.Event()
 
@@ -468,8 +563,12 @@ class _Stored:
     def inputs(self):
         return [v for k, v in self.records.items() if k.startswith("input:")]
 
+    def branch_inputs(self):
+        branch = self.records.get("current", {}).get("branchId")
+        return [item for item in self.inputs() if branch is None or item.get("branchId") == branch]
+
     def active(self):
-        return next((i for i in self.inputs() if not i.get("terminal") and i.get("delivery") != "queued"), None)
+        return next((i for i in self.branch_inputs() if not i.get("terminal") and i.get("delivery") != "queued"), None)
 
     def input(self, request_id):
         return self.records.get("input:" + request_id)
@@ -477,13 +576,21 @@ class _Stored:
     def current(self):
         if self.init["kind"] == "interactive":
             request_id = self.records["conversation:main"].get("turn", {}).get("requestId")
-            return self.input(request_id) if request_id else None
-        inputs = self.inputs()
+            item = self.input(request_id) if request_id else None
+            return item if item and item.get("branchId") == self.records["current"]["branchId"] else None
+        inputs = self.branch_inputs()
         return inputs[-1] if inputs else None
 
-    def access(self, principal, action, input=None, model=None):
+    def access(self, principal, action, input=None, model=None, records=None):
         sources = [k["source"] for k in self.config["knowledge"]]
-        calls = [c for k, c in self.records.items() if k.startswith("call:") and c.get("evidence") and
+        if records is None and self.records.get("current"):
+            head = self.records["current"]["head"]
+            if input and (input.get("terminal") or input.get("branchId") != self.records["current"]["branchId"]):
+                head = input["historyHead"]
+            records = self.journal.records.indexes.view(head)
+        records = self.records if records is None else records
+        candidates = records.prefix("call:") if hasattr(records, "prefix") else records.items()
+        calls = [c for k, c in candidates if k.startswith("call:") and c.get("evidence") and
                  (self.init["kind"] != "loop" or input and c["submissionId"] == input["submissionId"])]
         for call in calls:
             spec = self.tool_spec(call["name"], self.records["conversation:" + call["conversationKey"]]["role"])
@@ -493,8 +600,8 @@ class _Stored:
             access["model"] = model if model else self.config["generate"]["model"]
         return access, calls
 
-    async def _allowed(self, principal, action, input=None, model=None):
-        access, calls = self.access(principal, action, input, model)
+    async def _allowed(self, principal, action, input=None, model=None, records=None):
+        access, calls = self.access(principal, action, input, model, records)
         result = await self.server._allowed(access)
         if result is not True:
             return result
@@ -505,14 +612,14 @@ class _Stored:
                     return result
         return True
 
-    async def _require(self, principal, action, input=None):
+    async def _require(self, principal, action, input=None, records=None):
         if self.server._closed:
             raise ServiceError("server-closed", 503)
         if self.journal.faulted:
             raise ServiceError("storage-failed", 503)
         if not _owned(principal, self.init["owner"]):
             raise ServiceError("forbidden", 403)
-        result = await self._allowed(principal, action, input)
+        result = await self._allowed(principal, action, input, records=records)
         if result is not True:
             raise ServiceError("forbidden" if result is False else "authorization-unavailable", 403 if result is False else 503)
         if self.server._closed or self.journal.faulted:
@@ -544,6 +651,39 @@ class _Stored:
                 entry["value"].setdefault("messageId", uid())
                 entry["value"]["position"] = {"commitSeq": self.journal.seq + 1, "index": len(published)}
                 published.append(self.public_message(entry["value"]))
+        init = self.init or next((entry["value"] for entry in changes if entry["id"] == "init"), None)
+        if init and init["kind"] in ("interactive", "workflow") and not any(entry["id"] == "current" for entry in changes):
+            current = self.records.get("current")
+            branch_id = current["branchId"] if current else uid()
+            head = uid()
+            parent = current["head"] if current else None
+            seq = self.journal.seq + 1
+            for entry in changes:
+                if entry["id"].startswith("request:") and entry["id"] not in self.records and entry["value"]["payload"]["history"].get("compaction"):
+                    entry["value"]["payload"]["history"].update(head=head, branchId=branch_id)
+                if entry["id"].startswith("input:"):
+                    entry["value"].setdefault("branchId", branch_id)
+                    entry["value"]["historyHead"] = head
+            point = None
+            if not current and init["kind"] == "interactive":
+                point = dict(kind="interactive-start")
+            elif init["kind"] == "interactive":
+                ended = next((entry["value"] for entry in changes if entry["id"].startswith("input:") and entry["value"].get("terminal") and entry["value"].get("delivery") != "discarded"), None)
+                if ended:
+                    point = dict(kind="interactive-turn", requestId=ended["requestId"])
+            else:
+                saved = next((entry for entry in changes if entry["id"].startswith("workflow:") and not entry["value"].get("active") and "candidate" not in entry["value"]), None)
+                if saved:
+                    submission = saved["id"][9:]
+                    item = next((entry["value"] for entry in changes if entry["id"].startswith("input:") and entry["value"]["submissionId"] == submission), None)
+                    item = item or next(i for i in self.inputs() if i["submissionId"] == submission)
+                    point = dict(kind="workflow-start" if saved["value"]["revision"] == 0 else "workflow-checkpoint", requestId=item["requestId"], workflowKey=saved["id"])
+            if point:
+                point_id = uid()
+                changes.append(change("point:" + point_id, dict(pointId=point_id, branchId=branch_id, head=head, commitSeq=seq, **point)))
+            node = dict(parent=parent, branchId=branch_id, seq=seq, depth=self.records["node:" + parent]["depth"]+1 if parent else 1)
+            branch = self.records.get("branch:" + branch_id, dict(branchId=branch_id, createdSeq=seq, baseHead=head))
+            changes.extend([change("node:" + head, node), change("branch:" + branch_id, {**branch, "head": head}), change("current", dict(branchId=branch_id, head=head))])
         try:
             seq = await self.journal.acommit(changes)
         except Exception as error:
@@ -552,6 +692,9 @@ class _Stored:
                 self.epoch += 1
                 self.notify(error=error)
             raise
+        if any(entry["id"].startswith("rewind:") for entry in changes):
+            self.epoch += 1
+            self.partial = None
         if published or any(e["id"].startswith("input:") and e["value"].get("stop") for e in changes):
             self.partial = None
         self.notify(messages=published)
@@ -560,8 +703,15 @@ class _Stored:
     def conversation_changes(self, c, messages=()):
         saved = clone(c)
         appended = [{**m, **({"turnId": c["turn"]["id"]} if c.get("turn") else {})} for m in messages]
+        changes = []
+        if appended or not c.get("historyRef"):
+            ref = uid()
+            message_keys = [f"message:{c['id']}:{uid()}" for _ in appended]
+            changes.extend(change(key, message) for key, message in zip(message_keys, appended))
+            changes.append(change("history:" + ref, dict(parent=c.get("historyRef"), conversationId=c["id"], entries=message_keys, count=c["messageCount"]+len(appended))))
+            saved["historyRef"] = ref
         saved["messageCount"] += len(appended)
-        return [change("conversation:" + c["key"], saved), *history_changes(c["id"], c["messageCount"], appended)]
+        return [change("conversation:" + c["key"], saved), *changes]
 
     @staticmethod
     def public_message(message):
@@ -578,9 +728,11 @@ class _Stored:
                     progress={"phase": phase})
         if workflow:
             view["progress"]["details"] = clone(workflow["progress"])
-        for key in ("delivery", "turnId", "source", "scheduledAt"):
+        for key in ("branchId", "historyHead", "delivery", "turnId", "source", "scheduledAt"):
             if key in input:
                 view[key] = input[key]
+        if "historyHead" in view and not input.get("terminal") and input.get("branchId") == self.records["current"]["branchId"]:
+            view["historyHead"] = self.records["current"]["head"]
         if "delivery" in input or "source" in input:
             view["deadlineAt"] = input["deadlineAt"]
         if input.get("terminal", {}).get("status") == "completed":
@@ -595,7 +747,7 @@ class _Stored:
 
     def live(self, epoch, request_id):
         item = self.input(request_id)
-        return self.ready and not self.server._closed and self.epoch == epoch and not self.journal.faulted and item and not item.get("stop") and not item.get("terminal")
+        return self.ready and not self.server._closed and self.epoch == epoch and not self.journal.faulted and item and (not self.records.get("current") or item.get("branchId") == self.records["current"]["branchId"]) and not item.get("stop") and not item.get("terminal")
 
     async def active_commit(self, epoch, request_id, changes, check=None):
         async with self.storage:
@@ -760,7 +912,7 @@ class _Stored:
                         return
                     item = self.active()
                     if item is None:
-                        item = next((i for i in self.inputs() if i.get("delivery") == "queued"), None)
+                        item = next((i for i in self.branch_inputs() if i.get("delivery") == "queued"), None)
                         if item:
                             await self.commit(self.include(item))
                             item = self.input(item["requestId"])
@@ -800,6 +952,9 @@ class _Stored:
 
     def include(self, item):
         c = clone(self.records["conversation:main"])
+        old = self.input(c.get("turn", {}).get("requestId")) if c.get("turn") else None
+        if old and old.get("terminal", {}).get("status") in ("failed", "cancelled"):
+            c["notes"] = c.get("notes", []) + [dict(before=c["messageCount"], content=f"The preceding turn ended ({old['terminal']['status']}: {old['terminal']['code']}). Its unfinished goal is not a pending instruction. Continue only from the next user input; retained evidence does not grant authorization.")]
         turn_id = uid()
         item = {**item, "delivery": "included", "turnId": turn_id}
         c.update(ownerSubmissionId=item["submissionId"], material=item["content"],
@@ -818,7 +973,7 @@ class _Stored:
         stop = {"status": "cancelled", "code": "deadline"} if now() >= item["deadlineAt"] else {"status": status, "code": code}
         changes = [change("input:" + request_id, {**item, "stop": stop})]
         if self.init["kind"] == "interactive":
-            changes += [change("input:" + i["requestId"], {**i, "delivery": "discarded", "terminal": {"status": "discarded", "code": stop["code"]}, "terminalAt": now()}) for i in self.inputs() if i.get("delivery") == "queued"]
+            changes += [change("input:" + i["requestId"], {**i, "delivery": "discarded", "terminal": {"status": "discarded", "code": stop["code"]}, "terminalAt": now()}) for i in self.branch_inputs() if i.get("delivery") == "queued"]
         if self.init["kind"] == "loop" and code == "authorization-revoked":
             changes.append(change("loop", {**self.records["loop"], "blocked": code}))
         await self.commit(changes)
@@ -837,7 +992,7 @@ class _Stored:
 
     async def _finish_stops(self):
         epoch = self.epoch
-        for item in self.inputs():
+        for item in self.branch_inputs():
             if epoch != self.epoch or self.server._closed:
                 return
             if not item.get("stop") or item.get("terminal"):
@@ -871,7 +1026,7 @@ class _Stored:
 
     async def expire(self):
         epoch = self.epoch
-        for item in self.inputs():
+        for item in self.branch_inputs():
             if not item.get("terminal") and now() >= item["deadlineAt"]:
                 if item.get("delivery") == "queued":
                     async with self.storage:
@@ -898,7 +1053,7 @@ class _Stored:
             self.timer = None
         if self.server._closed or self.blocked == "session-closed" or self.journal.faulted:
             return
-        times = [i["deadlineAt"] for i in self.inputs() if not i.get("terminal")]
+        times = [i["deadlineAt"] for i in self.branch_inputs() if not i.get("terminal")]
         loop = self.records.get("loop")
         if loop and self.ready and not loop.get("blocked") and "stoppedAt" not in loop and loop.get("first") and not self.active() and not self.triggering:
             times.append(loop["nextAt"])
@@ -998,7 +1153,7 @@ class _Stored:
             appended = history_changes(ref, 0, messages)
         else:
             payload, appended = {**fixed, "history": messages}, []
-        candidate = {**self.records, **{v["id"]: v["value"] for v in appended}}
+        candidate = overlay(self.records, appended)
         estimate = estimate_input_tokens(read_payload(candidate, payload))
         if isinstance(messages, list) and estimate >= self.server._budget(role, self.config["limits"])[0]:
             raise ServiceError("context-budget")
@@ -1088,7 +1243,7 @@ class _Stored:
                     if result is None:
                         raise ModelError("incomplete-stream", True)
                 try:
-                    await bounded(stream(), min(limits["requestTimeoutMs"], deadline-now()))
+                    await self.bounded(stream(), min(limits["requestTimeoutMs"], deadline-now()))
                     if not self.live(epoch, request_id):
                         return
                     await self.active_commit(epoch, request_id, lambda: [change(attempt_key, {**self.records[attempt_key], "outcome": "result"}), change(key, {**request, "result": result})])
@@ -1128,19 +1283,11 @@ class _Stored:
         await self.active_commit(epoch, request_id, lambda: changes)
 
     def model_history(self, c):
-        history = dict(id=c["id"], count=c["messageCount"])
-        notes, previous = [], None
-        inputs = {i.get("turnId"): i for i in self.inputs() if i.get("turnId")}
-        messages = read_history(self.records, history)
-        for index in range(len(messages)+1):
-            turn_id = messages[index].get("turnId") if index < len(messages) else None
-            if turn_id != previous:
-                item = inputs.get(previous)
-                if item and item.get("terminal", {}).get("status") in ("failed", "cancelled"):
-                    notes.append(dict(before=index, content=f"The preceding turn ended ({item['terminal']['status']}: {item['terminal']['code']}). Its unfinished goal is not a pending instruction. Continue only from the next user input; retained evidence does not grant authorization."))
-            previous = turn_id
-        if notes:
-            history["notes"] = notes
+        history = dict(id=c["id"], count=c["messageCount"], ref=c["historyRef"])
+        if self.records.get("current"):
+            history.update(branchId=self.records["current"]["branchId"], head=self.records["current"]["head"])
+        if c.get("notes"):
+            history["notes"] = clone(c["notes"])
         if c.get("compaction"):
             history["compaction"] = c["compaction"]
         return history
@@ -1280,7 +1427,7 @@ class _Stored:
                 raise ServiceError("context-budget")
             summary = dict(requestRef=ref, payload=stored, estimatedInputTokens=estimate,
                            owner={k: v for k, v in source["owner"].items() if k != "conversationKey"}, purpose="summary", summaryFor=source["requestRef"], attemptLimit=2)
-            span = dict(source=source["requestRef"], summary=ref, historyId=source["payload"]["history"]["id"], **selected)
+            span = dict(source=source["requestRef"], summary=ref, historyId=source["payload"]["history"]["id"], historyRef=source["payload"]["history"].get("ref"), **selected)
             if source["payload"]["history"].get("compaction"):
                 span["previous"] = source["payload"]["history"]["compaction"]
             if not await self.active_commit(epoch, request_id, lambda: [change(key, {**source, "compactionAttempted": True}), change(span_key, span), change("request:"+ref, summary), *history_changes(ref, 0, payload["messages"])]):
@@ -1297,7 +1444,7 @@ class _Stored:
         ref = uid()
         adopted = {**span, "replacement": ref}
         payload = {**source["payload"], "history": {**source["payload"]["history"], "compaction": source["requestRef"]}}
-        estimate = estimate_input_tokens(read_payload({**self.records, span_key: adopted}, payload))
+        estimate = estimate_input_tokens(read_payload(overlay(self.records, [change(span_key, adopted)]), {**payload, "history": {**payload["history"], "head": None}}))
         if estimate >= self.server._budget(role, limits)[0] or estimate >= source["estimatedInputTokens"]:
             raise ServiceError("context-budget")
         replacement = {**source, "requestRef": ref, "payload": payload, "estimatedInputTokens": estimate,
@@ -1326,7 +1473,7 @@ class _Stored:
                 return
             context = WorkflowContext(self, workflow_key, request_id, epoch)
             try:
-                await bounded(invoke(definition.advance, clone(self.records[workflow_key]["checkpoint"]), context), self.input(request_id)["deadlineAt"]-now())
+                await self.bounded(invoke(definition.advance, clone(self.records[workflow_key]["checkpoint"]), context), self.input(request_id)["deadlineAt"]-now())
             finally:
                 context._open = False
             if not self.live(epoch, request_id):
@@ -1467,7 +1614,7 @@ class _Stored:
                         if binding:
                             await binding.close()
             try:
-                await bounded(execute(), call["deadlineAt"]-now())
+                await self.bounded(execute(), call["deadlineAt"]-now())
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -1498,6 +1645,12 @@ class _Stored:
             await self.tool_message(ref, message, "failed" if evidence["isError"] else "completed", request_id, epoch, "tool-returned-error" if evidence["isError"] else None)
         elif self.live(epoch, request_id):
             await fail("tool-permission-denied")
+
+    async def bounded(self, awaitable, milliseconds):
+        task = asyncio.ensure_future(awaitable)
+        self.callbacks.add(task)
+        task.add_done_callback(self.callbacks.discard)
+        return await bounded(task, milliseconds)
 
     async def prepared_arguments(self, call):
         if "preparedArtifact" in call:
@@ -1704,13 +1857,15 @@ class Session:
 
     async def view(self):
         stored = self._stored
-        inputs = stored.inputs()
+        inputs = stored.branch_inputs()
         latest = stored.current()
         c = stored.records.get("conversation:main")
         interactive = stored.init["kind"] == "interactive"
         view = dict(sessionId=self.session_id, channel=stored.init["channel"], kind=stored.init["kind"], commitSeq=stored.journal.seq,
-                    capabilities=dict(queue=interactive, steer=False, interrupt=False, textStream=interactive, manualCompact=False),
+                    capabilities=dict(queue=interactive, steer=False, interrupt=False, textStream=interactive, manualCompact=False, rewind=stored.init["kind"] in ("interactive", "workflow")),
                     active=stored.active() is not None, cancelRequested=bool(latest and latest.get("stop", {}).get("status") == "cancelled"))
+        if stored.records.get("current"):
+            view["branch"] = clone(stored.records["current"])
         if latest:
             view["latestInput"] = stored.input_view(latest)
         if interactive:
@@ -1743,12 +1898,10 @@ class Session:
         await self._stored._require(self._principal, "read", item)
         return view
 
-    async def submit(self, *, request_id, content, mode=None):
+    async def submit(self, *, request_id, content=_ABSENT, branch_id=None, continuation=False, mode=None):
         identifier(request_id, "request")
         stored = self._stored
         epoch = stored.epoch
-        if mode is not None and (mode != "followUp" or stored.init["kind"] != "interactive"):
-            raise ServiceError("unsupported-input-mode")
         previous = await self.find_input(request_id)
         if previous is None:
             async with stored.storage:
@@ -1758,6 +1911,21 @@ class Session:
                 await stored._require(self._principal, "read", item)
         if previous:
             return Submission(self, request_id, previous, False)
+        if stored.records.get("current"):
+            if not isinstance(branch_id, str) or not branch_id:
+                raise ServiceError("invalid-branch-id")
+            if branch_id != stored.records["current"]["branchId"]:
+                raise ServiceError("stale-branch", 409)
+        if mode is not None and (mode != "followUp" or stored.init["kind"] != "interactive"):
+            raise ServiceError("unsupported-input-mode")
+        branch = stored.records.get("branch:" + branch_id) if branch_id else None
+        seed = branch.get("seed") if branch else None
+        if type(continuation) is not bool or continuation and (stored.init["kind"] != "workflow" or not seed or content is not _ABSENT or mode is not None):
+            raise ServiceError("invalid-input")
+        if stored.init["kind"] == "workflow" and bool(seed) != continuation:
+            raise ServiceError("invalid-input")
+        if not continuation and content is _ABSENT:
+            raise ServiceError("invalid-input")
         await stored._require(self._principal, "execute", stored.active())
         if stored.init["kind"] == "loop" and "stoppedAt" in stored.records["loop"]:
             raise ServiceError("loop-stopped", 409)
@@ -1765,22 +1933,32 @@ class Session:
             raise ServiceError("session-blocked", 503)
         if stored.init["kind"] == "loop" and request_id.startswith("loop-"):
             raise ServiceError("reserved-request-id")
-        if stored.init["kind"] != "interactive" and stored.inputs():
+        if stored.init["kind"] != "interactive" and stored.branch_inputs():
             raise ServiceError("input-limit", 409)
         definition = stored.server._channels[stored.init["channel"]]
         try:
-            content = clone(content)
+            if continuation:
+                source = stored.journal.records.indexes.view(seed["head"])
+                original = source["input:" + seed["requestId"]]
+                content, parsed = clone(original["content"]), clone(original["parsed"])
+                checkpoint = source[seed["workflowKey"]]
+                workflow = dict(checkpoint=clone(checkpoint["checkpoint"]), progress=clone(checkpoint["progress"]), revision=0, inheritedHead=seed["head"])
+                rendered = None
+            else:
+                content = clone(content)
             if len(json.dumps(content, ensure_ascii=False).encode()) > 64*1024:
                 raise ServiceError("input-too-large", 413)
-            parsed = clone(definition.parse_input(content)) if definition.parse_input else clone(content)
-            if definition.parse_input is None and (not isinstance(parsed, str) or not parsed.strip()):
+            if not continuation:
+                parsed = clone(definition.parse_input(content)) if definition.parse_input else clone(content)
+            if not continuation and definition.parse_input is None and (not isinstance(parsed, str) or not parsed.strip()):
                 raise ValueError
-            workflow, rendered = None, None
+            if not continuation:
+                workflow, rendered = None, None
             if stored.init["kind"] == "generation":
                 rendered = definition.render_input(clone(parsed)) if definition.render_input else parsed
                 if not isinstance(rendered, str) or not rendered.strip():
                     raise ValueError
-            elif stored.init["kind"] in ("workflow", "loop"):
+            elif not continuation and stored.init["kind"] in ("workflow", "loop"):
                 checkpoint = clone(definition.initial(clone(parsed)))
                 workflow = dict(checkpoint=checkpoint, progress=clone(definition.progress(clone(checkpoint))) if definition.progress else None, revision=0)
         except ServiceError:
@@ -1792,14 +1970,20 @@ class Session:
             # Duplicate admission wins over a changed body or deployment configuration.
             if stored.input(request_id):
                 return Submission(self, request_id, stored.input_view(stored.input(request_id)), False)
+            if stored.records.get("current") and branch_id != stored.records["current"]["branchId"]:
+                raise ServiceError("stale-branch", 409)
             if epoch != stored.epoch or not stored.ready or stored.server._closed:
                 raise ServiceError("session-blocked", 503)
-            if stored.init["kind"] != "interactive" and stored.inputs():
+            if stored.init["kind"] != "interactive" and stored.branch_inputs():
                 raise ServiceError("input-limit", 409)
             if stored.init["kind"] == "loop":
                 item, seq = await stored._admit_loop(content, parsed, workflow, request_id)
             else:
                 item = dict(submissionId=uid(), requestId=request_id, content=content, parsed=parsed, acceptedAt=now(), deadlineAt=now()+stored.config["limits"]["timeoutMs"])
+                if branch_id:
+                    item["branchId"] = branch_id
+                if continuation:
+                    item["inheritedHead"] = seed["head"]
                 if rendered is not None:
                     item["rendered"] = rendered
                 changes = [change("input:" + request_id, item)]
@@ -1809,7 +1993,7 @@ class Session:
                     current = stored.active()
                     if current and current.get("stop"):
                         raise ServiceError("session-stopping", 409)
-                    queued = [i for i in stored.inputs() if i.get("delivery") == "queued"]
+                    queued = [i for i in stored.branch_inputs() if i.get("delivery") == "queued"]
                     busy = current is not None or bool(queued)
                     if busy and len(queued) >= stored.config["limits"]["maxQueuedInputs"]:
                         raise ServiceError("queue-full", 429)
@@ -1818,7 +2002,7 @@ class Session:
                         changes = stored.include(item)
                         item = next(e["value"] for e in changes if e["id"] == "input:"+request_id)
                 seq = await stored.commit(changes)
-        receipt = {**stored.input_view(item), "status": "accepted", "commitSeq": seq, "progress": {"phase": "accepted", **({"details": workflow["progress"]} if workflow else {})}}
+        receipt = {**stored.input_view(stored.input(request_id)), "status": "accepted", "commitSeq": seq, "progress": {"phase": "accepted", **({"details": workflow["progress"]} if workflow else {})}}
         stored.schedule()
         stored.arm_timer()
         return Submission(self, request_id, receipt, True)
@@ -1850,35 +2034,150 @@ class Session:
         from .facts import read_tool_value
         return await read_tool_value(self._stored, self._principal, investigation_ref, request_id, call_ref, field, until_commit, offset, max_bytes)
 
-    async def messages(self, *, until_commit=None, limit=50, cursor=None):
+    def _branch_snapshot(self, branch_id=None, head=None, until_commit=None):
+        stored = self._stored
+        if stored.init["kind"] not in ("interactive", "workflow"):
+            raise ServiceError("unsupported-capability")
+        current = stored.records["current"]
+        branch_id = current["branchId"] if branch_id is None else branch_id
+        branch = stored.records.get("branch:" + branch_id) if isinstance(branch_id, str) else None
+        if not branch:
+            raise ServiceError("invalid-branch-id")
+        boundary = stored.journal.seq if until_commit is None else until_commit
+        if type(boundary) is not int or not branch["createdSeq"] <= boundary <= stored.journal.seq:
+            raise ServiceError("invalid-commit")
+        indexes = stored.journal.records.indexes
+        path = indexes.versions[branch["head"]].path
+        if head is None:
+            lo, hi = 0, path.count
+            while lo < hi:
+                mid = (lo+hi)//2
+                if stored.records["node:" + at(path, mid)]["seq"] <= boundary:
+                    lo = mid+1
+                else:
+                    hi = mid
+            if not lo:
+                raise ServiceError("invalid-commit")
+            head = at(path, lo-1)
+        node = stored.records.get("node:" + head) if isinstance(head, str) else None
+        if not node or node["depth"] > path.count or at(path, node["depth"]-1) != head:
+            raise ServiceError("invalid-head")
+        if node["seq"] > boundary:
+            raise ServiceError("invalid-commit")
+        return dict(branchId=branch_id, head=head), boundary, indexes.view(head)
+
+    def _read_cursor(self, cursor, branch_id, head, until_commit, resource="messages"):
+        if not cursor:
+            return branch_id, head, until_commit, 0
+        try:
+            page = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+            if page["session"] != self.session_id or page["channel"] != self._stored.init["channel"] or page["resource"] != resource or type(page["after"]) is not int or page["after"] < 0:
+                raise ValueError
+            if branch_id is not None and branch_id != page["branchId"] or head is not None and head != page["head"] or until_commit is not None and until_commit != page["untilCommit"]:
+                raise ValueError
+            return page["branchId"], page["head"], page["untilCommit"], page["after"]
+        except Exception:
+            raise ServiceError("invalid-cursor") from None
+
+    def _cursor(self, branch, boundary, after, resource="messages"):
+        return base64.urlsafe_b64encode(json.dumps(dict(session=self.session_id, channel=self._stored.init["channel"], resource=resource, **branch, untilCommit=boundary, after=after)).encode()).decode().rstrip("=")
+
+    async def messages(self, *, branch_id=None, head=None, until_commit=None, limit=50, cursor=None):
         _limit(limit)
         stored = self._stored
         if stored.init["kind"] != "interactive":
             raise ServiceError("unsupported-capability")
-        boundary, after = until_commit if until_commit is not None else stored.journal.seq, -1
-        if cursor:
-            try:
-                page = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
-                if page["session"] != self.session_id or page["channel"] != stored.init["channel"] or until_commit is not None and page["untilCommit"] != until_commit or type(page["after"]) is not int or page["after"] < 0:
-                    raise ValueError
-                boundary, after = page["untilCommit"], page["after"]
-            except Exception:
-                raise ServiceError("invalid-cursor") from None
-        if type(boundary) is not int or not 1 <= boundary <= stored.journal.seq:
-            raise ServiceError("invalid-commit")
-        c = stored.records["conversation:main"]
-        messages = [stored.public_message(m) for m in read_history(stored.records, {"id": c["id"], "count": c["messageCount"]}) if m.get("position", {}).get("commitSeq", boundary+1) <= boundary]
-        if after >= len(messages):
+        branch_id, head, until_commit, after = self._read_cursor(cursor, branch_id, head, until_commit)
+        branch, boundary, records = self._branch_snapshot(branch_id, head, until_commit)
+        c = records["conversation:main"]
+        from .history import message_refs
+        from .timeline import history_root
+        history = dict(id=c["id"], ref=c["historyRef"], count=c["messageCount"])
+        # Public positions are sparse: fixed system/material entries are omitted.
+        root = history_root(records, history).messages
+        lo, hi = 0, root.count
+        while lo < hi:
+            mid = (lo+hi)//2
+            if records[at(root, mid)].get("position"):
+                hi = mid
+            else:
+                lo = mid+1
+        count = root.count-lo
+        if after > count:
             raise ServiceError("invalid-cursor")
-        items = messages[after+1:after+limit+1]
-        result = dict(items=items, untilCommit=boundary)
-        if after+1+len(items) < len(messages):
-            result["cursor"] = base64.urlsafe_b64encode(json.dumps(dict(session=self.session_id, channel=stored.init["channel"], untilCommit=boundary, after=after+len(items))).encode()).decode().rstrip("=")
-        await stored._require(self._principal, "read")
+        items = [stored.public_message(records[key]) for key in message_refs(records, history, lo+after, lo+after+limit)]
+        result = dict(items=items, untilCommit=boundary, **branch)
+        if after+len(items) < count:
+            result["cursor"] = self._cursor(branch, boundary, after+len(items))
+        await stored._require(self._principal, "read", records=records)
         return result
 
-    async def abort(self, *, turn_id=None):
+    async def safe_points(self, *, branch_id=None, limit=50, cursor=None):
+        _limit(limit)
+        branch_id, head, boundary, after = self._read_cursor(cursor, branch_id, None, None, "safe-points")
+        branch, boundary, records = self._branch_snapshot(branch_id, head, boundary)
+        points = self._stored.journal.records.indexes.versions[branch["head"]].points
+        count = points.count if points else 0
+        if after > count:
+            raise ServiceError("invalid-cursor")
+        items = [{key: value for key, value in records[ref].items() if key in ("pointId", "branchId", "commitSeq", "kind", "requestId")} for ref in entries(points, after, after+limit)]
+        result = dict(items=items, branch=branch, untilCommit=boundary)
+        if after+len(items) < count:
+            result["cursor"] = self._cursor(branch, boundary, after+len(items), "safe-points")
+        await self._stored._require(self._principal, "read", records=records)
+        return result
+
+    async def rewind(self, *, operation_id, point_id, expected_head):
+        result, _ = await self._rewind(operation_id=operation_id, point_id=point_id, expected_head=expected_head)
+        return result
+
+    async def _rewind(self, *, operation_id, point_id, expected_head):
         stored = self._stored
+        if stored.init["kind"] not in ("interactive", "workflow"):
+            raise ServiceError("unsupported-capability")
+        identifier(operation_id, "operation")
+        if not isinstance(point_id, str) or not isinstance(expected_head, dict) or set(expected_head) != {"branchId", "head"} or not all(isinstance(v, str) and v for v in expected_head.values()):
+            raise ServiceError("invalid-input")
+        point = stored.records.get("point:" + point_id)
+        if not point:
+            raise ServiceError("rewind-point-not-found", 404)
+        target = stored.journal.records.indexes.view(point["head"])
+        await stored._require(self._principal, "rewind", records=target)
+        await stored._require(self._principal, "read", records=target)
+        async with stored.storage:
+            if stored.server._closed or stored.journal.faulted:
+                raise ServiceError("storage-failed" if stored.journal.faulted else "server-closed", 503)
+            old = stored.records.get("rewind:" + operation_id)
+            if old:
+                if old["pointId"] != point_id or old["from"] != expected_head:
+                    raise ServiceError("rewind-id-conflict", 409)
+                return clone(old), False
+            if stored.records["current"] != expected_head:
+                raise ServiceError("stale-branch", 409)
+            if any(not item.get("terminal") for item in stored.branch_inputs()) or stored.job and not stored.job.done() or stored.callbacks or stored.pending_io or stored.resuming and not stored.resuming.done():
+                raise ServiceError("rewind-busy", 409)
+            await stored.repair()
+            branch_id, seq = uid(), stored.journal.seq+1
+            branch = dict(branchId=branch_id, head=point["head"])
+            new = dict(**branch, baseHead=point["head"], createdSeq=seq)
+            if stored.init["kind"] == "workflow":
+                new["seed"] = {key: point[key] for key in ("head", "requestId", "workflowKey")}
+            old_branch = stored.records["branch:" + expected_head["branchId"]]
+            receipt = dict(operationId=operation_id, pointId=point_id, **{"from": clone(expected_head)}, branch=branch, commitSeq=seq)
+            changes = [change("branch:" + expected_head["branchId"], {**old_branch, "frozen": True}), change("branch:" + branch_id, new), change("current", branch), change("rewind:" + operation_id, receipt)]
+            if stored.init["kind"] == "interactive":
+                c = clone(target["conversation:main"])
+                c.pop("turn", None)
+                c.pop("ownerSubmissionId", None)
+                c.pop("material", None)
+                changes.append(change("conversation:main", c))
+            await stored.commit(changes)
+            return clone(receipt), True
+
+    async def abort(self, *, turn_id=None, branch_id=None):
+        stored = self._stored
+        if stored.records.get("current") and (not isinstance(branch_id, str) or not branch_id):
+            raise ServiceError("invalid-branch-id")
         await stored._require(self._principal, "cancel")
         async with stored.storage:
             if stored.server._closed:
@@ -1888,10 +2187,12 @@ class Session:
                     raise ServiceError("unsupported-capability")
                 session_id(turn_id)
                 target = next((i for i in stored.inputs() if i.get("turnId") == turn_id), None)
-                if target is None:
+                if target is None or target.get("branchId") != branch_id:
                     raise ServiceError("turn-not-found", 404)
             else:
                 target = stored.active() or stored.current()
+            if stored.records.get("current") and branch_id != stored.records["current"]["branchId"] and not (turn_id is not None and target.get("terminal")):
+                raise ServiceError("stale-branch", 409)
             await stored.repair()
             if stored.server._closed:
                 raise ServiceError("session-closed", 503)
@@ -1909,7 +2210,7 @@ class Session:
             elif target and not target.get("terminal"):
                 await stored._save_stop(target["requestId"], "cancelled", "cancelled")
             elif turn_id is None and stored.init["kind"] == "interactive":
-                await stored.commit([change("input:" + i["requestId"], {**i, "delivery": "discarded", "terminal": {"status": "discarded", "code": "cancelled"}, "terminalAt": now()}) for i in stored.inputs() if i.get("delivery") == "queued"])
+                await stored.commit([change("input:" + i["requestId"], {**i, "delivery": "discarded", "terminal": {"status": "discarded", "code": "cancelled"}, "terminalAt": now()}) for i in stored.branch_inputs() if i.get("delivery") == "queued"])
         if target and not target.get("terminal") and stored.job:
             task = stored.job
             task.cancel()

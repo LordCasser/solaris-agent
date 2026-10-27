@@ -24,6 +24,8 @@ python -m pytest
 python -m pip install -e '.[mcp]'
 ```
 
+interactive/workflow 的新输入与取消须显式传入 `branch_id=(await session.view())["branch"]["branchId"]`。安全点、rewind、workflow 续行和固定分支历史见 [timeline 接口](docs/timeline-branches.md)。
+
 Python SDK 的方法使用 `snake_case`。持久化模型配置和 HTTP 请求字段按协议保留 `camelCase`。
 
 `Channel` / `Tool` 使用 dataclass 保存 JSON 定义和部署回调；SDK 返回 `Session` / `Submission` 对象，`watch()` 是异步生成器。HTTP 入口为 `solaris_agent.http.create_http_app`，返回 `aiohttp.web.Application`。可选 MCP 入口为 `solaris_agent.mcp.define_mcp_tool`。完整接线见[开发指南](docs/development.md)。

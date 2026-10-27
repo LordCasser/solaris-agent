@@ -57,7 +57,7 @@ try {
   const http = sdk.createHttpServer(core, () => ({ namespace: 'test', id: 'owner', scope: 'test' }));
   assert.equal(typeof http.listen, 'function');
   const session = await core.createSession({ channel: 'text', sessionId: randomUUID(), principal: { namespace: 'test', id: 'owner', scope: 'test' } });
-  assert.deepEqual(await (await session.submit({ requestId: 'request', content: 'hello' })).wait(), { status: 'completed', output: { text: 'fixture' } });
+  assert.deepEqual(await (await session.submit({requestId: 'request', content: 'hello' })).wait(), { status: 'completed', output: { text: 'fixture' } });
 } finally { await core.close(); }
 assert.equal(modelCalls, 1);
 Object.assign(options, original);
@@ -65,7 +65,7 @@ const reopened = await sdk.createAgentServer(options);
 try {
   await reopened.recover();
   const session = await reopened.openSession({ channel: 'text', sessionId: (await reopened.listSessions({ channel: 'text', principal: { namespace: 'test', id: 'owner', scope: 'test' } })).items[0].sessionId, principal: { namespace: 'test', id: 'owner', scope: 'test' } });
-  assert.deepEqual(await (await session.submit({ requestId: 'request', content: 'different retry body' })).wait(), { status: 'completed', output: { text: 'fixture' } });
+  assert.deepEqual(await (await session.submit({requestId: 'request', content: 'different retry body' })).wait(), { status: 'completed', output: { text: 'fixture' } });
   assert.equal(modelCalls, 1);
 } finally { await reopened.close(); }
 await assert.rejects(import('solaris-agent/mcp'), error => error.code === 'ERR_MODULE_NOT_FOUND' && error.message.includes('@modelcontextprotocol/client'));
@@ -77,7 +77,7 @@ await assert.rejects(import('solaris-agent/mcp'), error => error.code === 'ERR_M
   }));
   await writeFile(join(consumer, 'core.ts'), `
 import { createAgentServer, createHttpServer, defineGenerationChannel, chatCompletions } from 'solaris-agent';
-import type { AgentServer, ServerOptions, Session, Submission, EndpointProtocol, ToolConfig, Json, ToolFact, ToolFactValue, WorkflowInvestigation, WorkflowRequest } from 'solaris-agent';
+import type { AgentServer, ServerOptions, Session, Submission, EndpointProtocol, ToolConfig, Json, ToolFact, ToolFactValue, WorkflowInvestigation, WorkflowRequest, BranchHead, SafePoint, RewindReceipt } from 'solaris-agent';
 // @ts-expect-error AgentRuntime is restricted to source-level white-box tests
 import type { AgentRuntime } from 'solaris-agent';
 export const channel = defineGenerationChannel<string, { text: string }>({ name: 'text', version: '1',
@@ -91,6 +91,12 @@ async function readFacts(session: Session) {
   const page = await session.toolFacts({requestId:'request',investigationRef:'conversation:step'});
   const fact:ToolFact = page.items[0];
   return session.readToolValue({requestId:'request',investigationRef:fact.investigationRef,callRef:fact.callRef,field:'arguments',offset:0,maxBytes:128,untilCommit:page.untilCommit});
+}
+async function timeline(session:Session) {
+  const page=await session.safePoints();const point:SafePoint=page.items[0];const expectedHead:BranchHead=page.branch;
+  const receipt:RewindReceipt=await session.rewind({operationId:'fork',pointId:point.pointId,expectedHead});
+  await session.submit({branchId:receipt.branch.branchId,requestId:'continuation',continuation:true});
+  return session.messages({branchId:receipt.branch.branchId,head:receipt.branch.head});
 }
 async function inaccessible(server: AgentServer) {
   // @ts-expect-error runtime maps are not part of AgentServer
@@ -158,7 +164,7 @@ parameters.properties.needle.type = 'number';
 sources[0] = 'changed-records';
 try {
   const session = await first.createSession({ channel: 'workflow', sessionId: id, principal: owner });
-  assert.deepEqual(await (await session.submit({ requestId: 'same', content: 'inspect' })).wait(), { status: 'completed', output: { report: 'workflow report' } });
+  assert.deepEqual(await (await session.submit({branchId:'main', requestId: 'same', content: 'inspect' })).wait(), { status: 'completed', output: { report: 'workflow report' } });
 } finally { await first.close(); }
 assert.equal(modelCalls, 4);
 assert.equal(toolCalls, 1);
@@ -174,16 +180,24 @@ const second = await createAgentServer(options);
 try {
   await second.recover();
   const session = await second.openSession({ channel: 'workflow', sessionId: id, principal: owner });
-  assert.deepEqual(await (await session.submit({ requestId: 'same', content: 'retry' })).wait(), { status: 'completed', output: { report: 'workflow report' } });
+  assert.deepEqual(await (await session.submit({branchId:'main', requestId: 'same', content: 'retry' })).wait(), { status: 'completed', output: { report: 'workflow report' } });
   assert.equal(modelCalls, 4);
   assert.equal(toolCalls, 1);
   const facts = await session.toolFacts({requestId:'same',investigationRef:'conversation:evidence'});
   assert.deepEqual(facts.items.map(fact=>[fact.name,fact.outcome]),[['lookup','succeeded'],['end','succeeded']]);
   assert.deepEqual(JSON.parse((await session.readToolValue({requestId:'same',investigationRef:'conversation:evidence',callRef:facts.items[1].callRef,field:'evidence',offset:0,maxBytes:1024})).text),{text:'evidence found'});
+  const point=(await session.safePoints()).items.find(point=>point.kind==='workflow-checkpoint');assert.ok(point);
+  const fork=await session.rewind({operationId:'consumer-fork',pointId:point.pointId,expectedHead:(await session.view()).branch});
+  assert.equal((await session.view()).active,false);await session.resume();assert.equal(modelCalls,4);
+  const resumed=await session.submit({requestId:'continued',branchId:fork.branch.branchId,continuation:true});
+  assert.deepEqual(await resumed.wait(),{status:'completed',output:{report:'workflow report'}});
+  assert.deepEqual((await session.toolFacts({requestId:'continued',investigationRef:'conversation:evidence'})).items,facts.items);
+  assert.equal((await session.findInput('same')).branchId,'main');assert.equal(modelCalls,5);assert.equal(toolCalls,1);
+  assert.deepEqual(await session.rewind({operationId:'consumer-fork',pointId:point.pointId,expectedHead:fork.from}),fork);
 } finally { await second.close(); }
 `);
   await execute(process.execPath, ['workflow.mjs'], { cwd: consumer });
-  t.diagnostic('workflow consumer: ordinary stop corrects to end, native tool executes once and saved result survives close/reopen with same-ID retry');
+  t.diagnostic('workflow consumer: corrected end, native tool once, restart, rewind/continuation with inherited facts and fresh requests, immutable old input and receipt retry passed');
 
   await execute('npm', ['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund',
     `@modelcontextprotocol/client@${metadata.peerDependencies['@modelcontextprotocol/client']}`], { cwd: consumer });
@@ -222,7 +236,7 @@ const options={dataDir:'mcp-data',implementationHash:'d'.repeat(64),channels:[ch
 let server;
 try {
   server=await createAgentServer(options);const id=randomUUID();const session=await server.createSession({channel:'mcp',sessionId:id,principal:owner});
-  assert.deepEqual(await(await session.submit({requestId:'q',content:'material'})).wait(),{status:'completed',output:{answer:'done'}});
+  assert.deepEqual(await(await session.submit({branchId:'main',requestId:'q',content:'material'})).wait(),{status:'completed',output:{answer:'done'}});
   const before=await session.toolFacts({requestId:'q',investigationRef:'conversation:step'});await server.close();server=await createAgentServer(options);
   const reopened=await server.openSession({channel:'mcp',sessionId:id,principal:owner});assert.deepEqual(await reopened.toolFacts({requestId:'q',investigationRef:'conversation:step',untilCommit:before.untilCommit}),before);
   assert.equal(actions,1);assert.equal(samples,2);

@@ -27,14 +27,14 @@ for (const lateOutcome of ['success', 'error'] as const) {
     const f = await compactSetup(t, { protocol });
     const session = await f.create();
     await seed(session, 4);
-    const active = await session.submit({ requestId: 'q4', content: 'question 4; keep this exact constraint' });
+    const active = await session.submit({branchId:'main', requestId: 'q4', content: 'question 4; keep this exact constraint' });
     await started.promise;
-    const queued = await session.submit({ requestId: 'q5', content: 'queued question' });
+    const queued = await session.submit({branchId:'main', requestId: 'q5', content: 'queued question' });
     const sourceRef = (values(await f.records(session.sessionId), 'request:') as any[])
       .find(request => request.owner?.material === 'question 4; keep this exact constraint')?.requestRef;
     assert.ok(sourceRef);
 
-    await session.abort();
+    await session.abort({branchId:'main'});
     assert.equal((await queued.wait()).status, 'discarded');
     release.resolve();
     assert.equal((await active.wait()).status, 'cancelled');
@@ -44,7 +44,7 @@ for (const lateOutcome of ['success', 'error'] as const) {
     assert.equal((records.get(`compaction:${sourceRef}`) as any).replacement, undefined);
     assert.equal((records.get('input:q5') as any).delivery, 'discarded');
 
-    const fresh = await session.submit({ requestId: 'q6', content: 'fresh turn' });
+    const fresh = await session.submit({branchId:'main', requestId: 'q6', content: 'fresh turn' });
     assert.deepEqual(await fresh.wait(), { status: 'completed', output: 'fresh answer' });
     records = await f.records(session.sessionId);
     assert.equal((records.get(`request:${sourceRef}`) as any).replacedBy, undefined);
@@ -68,7 +68,7 @@ test('restart retries the same in-flight summary with its original request, sour
   const f = await compactSetup(t, { protocol });
   const session = await f.create();
   await seed(session, 4);
-  await session.submit({ requestId: 'q4', content: 'question 4; keep this exact constraint' });
+  await session.submit({branchId:'main', requestId: 'q4', content: 'question 4; keep this exact constraint' });
   await started.promise;
   const before = await f.records(session.sessionId);
   const compaction = values(before, 'compaction:')[0];
@@ -119,7 +119,7 @@ test('restart after candidate persistence adopts it without another summary call
     }
     return seq;
   };
-  await session.submit({ requestId: 'q4', content: 'question 4; keep this exact constraint' });
+  await session.submit({branchId:'main', requestId: 'q4', content: 'question 4; keep this exact constraint' });
   await until(() => crashed);
   const before = await f.records(session.sessionId);
   const range = values(before, 'compaction:')[0];
@@ -158,7 +158,7 @@ test('a partial adoption batch changes neither the prefix nor the request and re
     }
     return changes;
   });
-  await session.submit({requestId:'q4',content:'next'});await until(()=>journal.faulted);
+  await session.submit({branchId:'main',requestId:'q4',content:'next'});await until(()=>journal.faulted);
   const range=values(journal.records,'compaction:')[0];
   assert.equal(range.replacement,undefined);assert.equal(journal.records.get('conversation:main').compaction,undefined);
   assert.equal(journal.records.get(`request:${range.source}`).replacedBy,undefined);

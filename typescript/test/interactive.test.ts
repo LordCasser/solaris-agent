@@ -23,8 +23,8 @@ test('empty main has no turn; concurrent inputs remain FIFO in one conversation 
   const s=await f.create(),initial=await s.view();
   assert.ok(initial.conversationId);assert.equal(initial.activeTurnId,undefined);assert.deepEqual((await s.messages()).items,[]);
   assert.equal(values(await f.records(s.sessionId),'conversation:')[0].turn,undefined);
-  const a=await s.submit({requestId:'a',content:'first'});await started.promise;
-  const [b,c]=await Promise.all([s.submit({requestId:'b',content:'second'}),s.submit({requestId:'c',content:'third'})]);
+  const a=await s.submit({branchId:'main',requestId:'a',content:'first'});await started.promise;
+  const [b,c]=await Promise.all([s.submit({branchId:'main',requestId:'b',content:'second'}),s.submit({branchId:'main',requestId:'c',content:'third'})]);
   assert.equal(b.input?.delivery,'queued');assert.equal(b.input?.turnId,undefined);
   assert.equal(c.input?.delivery,'queued');release.resolve();
   for(const receipt of [a,b,c])assert.equal((await receipt.wait()).status,'completed');
@@ -34,7 +34,7 @@ test('empty main has no turn; concurrent inputs remain FIFO in one conversation 
   await f.core.close();
   const core=await f.open({channels:[chat({version:'2',instructions:'new instructions'})]});await core.recover();
   const reopened=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
-  const next=await reopened.submit({requestId:'d',content:'fourth'});assert.equal((await next.wait()).status,'completed');
+  const next=await reopened.submit({branchId:'main',requestId:'d',content:'fourth'});assert.equal((await next.wait()).status,'completed');
   assert.match(payloads[3].messages[0].content,/locked instructions/);assert.doesNotMatch(payloads[3].messages[0].content,/new instructions/);
   assert.equal(payloads[3].messages.filter(m=>m.role==='assistant').length,3);
   assert.equal((await reopened.view()).conversationId,initial.conversationId);
@@ -46,16 +46,16 @@ test('an accepted receipt remains its original snapshot if close overtakes its r
   let calls=0;const f=await setup(t,{channels:[chat()],protocol:{async *stream(){calls++;yield {type:'result',text:'answer',stop:'stop'};}}});
   const s=await f.create(),stored=(s as any).stored,commit=stored.commit.bind(stored);let closed=false;
   stored.commit=async(make:any)=>{const seq=await commit(make);if(!closed&&stored.state.input){closed=true;await s.close();}return seq;};
-  const accepted=await s.submit({requestId:'a',content:'question'});
+  const accepted=await s.submit({branchId:'main',requestId:'a',content:'question'});
   assert.equal(accepted.input?.status,'accepted');assert.equal(accepted.input?.delivery,'included');assert.equal(calls,0);assert.equal(stored.deadline,undefined);
   await s.resume();assert.equal((await accepted.wait()).status,'completed');assert.equal(calls,1);
 });
 
 test('fixed history pages exclude later turns and recheck current read permission',async t=>{
   let readable=true;const f=await setup(t,{channels:[chat()],authorize:a=>a.action!=='read'||readable,protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}});
-  const s=await f.create();await(await s.submit({requestId:'a',content:'first'})).wait();
+  const s=await f.create();await(await s.submit({branchId:'main',requestId:'a',content:'first'})).wait();
   const page=await s.messages({limit:1});assert.ok(page.cursor);
-  await(await s.submit({requestId:'b',content:'second'})).wait();
+  await(await s.submit({branchId:'main',requestId:'b',content:'second'})).wait();
   const next=await s.messages({cursor:page.cursor,limit:1});assert.equal(next.untilCommit,page.untilCommit);assert.equal(next.cursor,undefined);assert.equal(next.items[0].content,'answer');
   assert.equal((await s.messages()).items.length,4);
   await assert.rejects(s.messages({cursor:page.cursor,untilCommit:page.untilCommit+1}),/invalid-cursor/);
@@ -69,7 +69,7 @@ test('tools share the current turn, publish message before partial clear and pre
     sent.push(r.payload);if(++calls===1){start.resolve();await release.promise;yield {type:'delta',text:'Investigating.'};yield {type:'result',text:'Investigating.',stop:'tools',toolCalls:[{id:'call1',name:'query',arguments:'{"caseId":"42"}'}]};}
     else yield {type:'result',text:'done',stop:'stop'};
   }}});
-  const s=await f.create();const receipt=await s.submit({requestId:'a',content:'investigate'});await start.promise;
+  const s=await f.create();const receipt=await s.submit({branchId:'main',requestId:'a',content:'investigate'});await start.promise;
   const events:WatchEvent[]=[];const observation=(async()=>{for await(const event of s.watch({requestId:'a'}))events.push(event);})();
   await until(()=>events.length>0);release.resolve();await toolStart.promise;
   await until(()=>events.some(e=>e.type==='message'));
@@ -78,7 +78,7 @@ test('tools share the current turn, publish message before partial clear and pre
   assert.equal(events.some(e=>e.type==='result'),false);toolRelease.resolve();await observation;
   assert.equal((await receipt.wait()).status,'completed');
   assert.equal(events.find(e=>e.type==='delta')?.delta?.messageId,events[index].message?.messageId);
-  await(await s.submit({requestId:'b',content:'continue'})).wait();
+  await(await s.submit({branchId:'main',requestId:'b',content:'continue'})).wait();
   assert.equal(sent[2].messages.filter(m=>m.role==='tool')[0].content,'private evidence');
   assert.equal((await s.messages()).items.some(m=>m.content.includes('private evidence')),false);
   assert.equal(JSON.stringify(sent[2]).includes('messageId'),false);
@@ -87,11 +87,11 @@ test('tools share the current turn, publish message before partial clear and pre
 test('cancel and queued discard are one commit; stopped tool receipts and stop reason survive restart without reviving the old goal',async t=>{
   const start=deferred(),release=deferred();let calls=0;const payloads:ModelPayload[]=[];
   const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],tools:[defineTool({...query(),execute:async()=>{start.resolve();await release.promise;return {data:'late evidence'};}})],protocol:{async *stream(r){payloads.push(r.payload);if(++calls===1)yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'c',name:'query',arguments:'{"caseId":"42"}'}]};else yield {type:'result',text:'new answer',stop:'stop'};}}});
-  const s=await f.create();const a=await s.submit({requestId:'a',content:'old goal'});await start.promise;
-  const b=await s.submit({requestId:'b',content:'discard me'});const turnId=(await s.findInput('a'))!.turnId!;
+  const s=await f.create();const a=await s.submit({branchId:'main',requestId:'a',content:'old goal'});await start.promise;
+  const b=await s.submit({branchId:'main',requestId:'b',content:'discard me'});const turnId=(await s.findInput('a'))!.turnId!;
   const before=await f.records(s.sessionId),request=values(before,'request:')[0];
   const frozen=readPayload(before,request.payload);
-  assert.equal((await s.abort({turnId})).status,'cancelled');
+  assert.equal((await s.abort({branchId:'main',turnId})).status,'cancelled');
   assert.deepEqual(await b.wait(),{status:'discarded',code:'cancelled'});assert.equal((await a.wait()).status,'cancelled');
   const log=(await readFile(path(f.dataDir,s.sessionId),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
   const stop=log.find(row=>row.changes.some((c:any)=>c.id==='input:a'&&c.value.stop));
@@ -102,23 +102,23 @@ test('cancel and queued discard are one commit; stopped tool receipts and stop r
   assert.ok(cleanup.changes.some((c:any)=>c.id==='input:a'&&c.value.terminal?.status==='cancelled'));
   release.resolve();await f.core.close();const core=await f.open();await core.recover();
   const h=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
-  assert.equal((await(await h.submit({requestId:'c',content:'new goal'})).wait()).status,'completed');
+  assert.equal((await(await h.submit({branchId:'main',requestId:'c',content:'new goal'})).wait()).status,'completed');
   const history=payloads.at(-1)!.messages;
   assert.ok(history.some(m=>m.role==='tool'&&m.content.includes('outcome unknown')));
   assert.ok(history.some(m=>m.role==='system'&&m.content.includes('unfinished goal is not a pending instruction')));
   assert.equal(history.some(m=>m.content.includes('discard me')||m.content.includes('late evidence')),false);
-  assert.equal((await h.abort({turnId})).status,'cancelled');assert.equal(calls,2);
+  assert.equal((await h.abort({branchId:'main',turnId})).status,'cancelled');assert.equal(calls,2);
   assert.deepEqual(readPayload(await f.records(s.sessionId),request.payload),frozen);
 });
 
 test('target cancellation cannot reach a newer turn if completion wins while cancellation waits to commit',async t=>{
   const first=deferred(),second=deferred(),cancelEntered=deferred(),allowCancel=deferred();let calls=0;
   const f=await setup(t,{channels:[chat()],protocol:{async *stream(){if(++calls===1)await first.promise;else await second.promise;yield {type:'result',text:'ok',stop:'stop'};}}});
-  const s=await f.create();await s.submit({requestId:'a',content:'first'});await until(()=>calls===1);
-  const turnId=(await s.findInput('a'))!.turnId!;await s.submit({requestId:'b',content:'next'});
+  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'first'});await until(()=>calls===1);
+  const turnId=(await s.findInput('a'))!.turnId!;await s.submit({branchId:'main',requestId:'b',content:'next'});
   const stored=(s as any).stored,repair=stored.journal.repairTail.bind(stored.journal);
   stored.journal.repairTail=async()=>{cancelEntered.resolve();await allowCancel.promise;await repair();};
-  const cancelling=s.abort({turnId});await cancelEntered.promise;first.resolve();await until(()=>calls===2);
+  const cancelling=s.abort({branchId:'main',turnId});await cancelEntered.promise;first.resolve();await until(()=>calls===2);
   allowCancel.resolve();assert.equal((await cancelling).status,'completed');assert.equal((await s.findInput('b'))!.status,'working');
   second.resolve();assert.equal((await s.submission('b').wait()).status,'completed');
 });
@@ -126,11 +126,11 @@ test('target cancellation cannot reach a newer turn if completion wins while can
 test('session cancellation returns the stopped input even when a new input is accepted before its reply',async t=>{
   const closed=deferred(),reply=deferred(),second=deferred();let calls=0;
   const f=await setup(t,{channels:[chat()],protocol:{async *stream(){if(++calls===1)await new Promise(()=>{});else await second.promise;yield {type:'result',text:'new answer',stop:'stop'};}}});
-  const s=await f.create();await s.submit({requestId:'a',content:'old'});await until(()=>calls===1);
+  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'old'});await until(()=>calls===1);
   const stored=(s as any).stored,finish=stored.finishStop.bind(stored);let held=false;
   stored.finishStop=async()=>{await finish();if(!held){held=true;closed.resolve();await reply.promise;}};
-  const cancel=s.abort();await closed.promise;
-  await s.submit({requestId:'b',content:'new'});reply.resolve();
+  const cancel=s.abort({branchId:'main'});await closed.promise;
+  await s.submit({branchId:'main',requestId:'b',content:'new'});reply.resolve();
   assert.equal((await cancel).status,'cancelled');await until(()=>calls===2);
   assert.equal((await s.findInput('b'))?.status,'working');second.resolve();await s.submission('b').wait();
 });
@@ -138,28 +138,28 @@ test('session cancellation returns the stopped input even when a new input is ac
 test('recovery finishes an expired turn and its queue before allowing a genuinely new input',async t=>{
   const start=deferred();let calls=0;
   const f=await setup(t,{channels:[chat({limits:{timeoutMs:60}})],protocol:{async *stream(){calls++;start.resolve();await new Promise(()=>{});}}});
-  const s=await f.create();await s.submit({requestId:'a',content:'old'});await start.promise;
-  await s.submit({requestId:'b',content:'queued'});await f.core.close();await delay(65);
+  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'old'});await start.promise;
+  await s.submit({branchId:'main',requestId:'b',content:'queued'});await f.core.close();await delay(65);
   const core=await f.open({protocol:{async *stream(){calls++;yield {type:'result',text:'fresh',stop:'stop'};}}});await core.recover();
   const h=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
   assert.deepEqual(await h.submission('a').wait(),{status:'cancelled',code:'deadline'});
   assert.deepEqual(await h.submission('b').wait(),{status:'discarded',code:'deadline'});
-  assert.equal((await(await h.submit({requestId:'c',content:'new'})).wait()).status,'completed');assert.equal(calls,2);
+  assert.equal((await(await h.submit({branchId:'main',requestId:'c',content:'new'})).wait()).status,'completed');assert.equal(calls,2);
 });
 
 test('a restarted completed session blocks on unreadable historic evidence and permits new input only after authorization returns',async t=>{
   let modelCalls=0,toolCalls=0,readAllowed=true;const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],tools:[defineTool({...query(),execute:()=>{toolCalls++;return {data:'protected'};}})],authorize:a=>a.action==='read'&&a.tool?readAllowed:true,protocol:{async *stream(){if(++modelCalls===1)yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'x',name:'query',arguments:'{"caseId":"42"}'}]};else yield {type:'result',text:'done',stop:'stop'};}}});
-  const s=await f.create();await(await s.submit({requestId:'a',content:'investigate'})).wait();await f.core.close();readAllowed=false;
+  const s=await f.create();await(await s.submit({branchId:'main',requestId:'a',content:'investigate'})).wait();await f.core.close();readAllowed=false;
   const core=await f.open();await core.recover();const h=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner,access:'cancel'});
-  await assert.rejects(h.messages(),/forbidden/);await assert.rejects(h.submit({requestId:'b',content:'continue'}),/forbidden/);
+  await assert.rejects(h.messages(),/forbidden/);await assert.rejects(h.submit({branchId:'main',requestId:'b',content:'continue'}),/forbidden/);
   assert.equal(modelCalls,2);assert.equal(toolCalls,1);
-  readAllowed=true;await h.resume();await(await h.submit({requestId:'b',content:'continue'})).wait();assert.equal(modelCalls,3);assert.equal(toolCalls,1);
+  readAllowed=true;await h.resume();await(await h.submit({branchId:'main',requestId:'b',content:'continue'})).wait();assert.equal(modelCalls,3);assert.equal(toolCalls,1);
 });
 
 test('retry clears failed attempt partial; only the adopted answer has a persistent message',async t=>{
   const start=deferred(),release=deferred();let calls=0;const events:WatchEvent[]=[];
   const f=await setup(t,{channels:[chat()],protocol:{async *stream(){if(++calls===1){start.resolve();await release.promise;yield {type:'delta',text:'old draft'};throw new ModelError('temporary',true);}yield {type:'delta',text:'new answer'};yield {type:'result',text:'new answer',stop:'stop'};}}});
-  const s=await f.create();await s.submit({requestId:'a',content:'question'});await start.promise;
+  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'question'});await start.promise;
   const observing=(async()=>{for await(const e of s.watch({requestId:'a'}))events.push(e);})();await until(()=>events.length>0);release.resolve();await observing;
   const old=events.findIndex(e=>e.delta?.text==='old draft'),next=events.findIndex(e=>e.delta?.text==='new answer');
   assert.ok(events.slice(old+1,next).some(e=>e.type==='snapshot'&&e.partial===null));
@@ -170,8 +170,8 @@ test('retry clears failed attempt partial; only the adopted answer has a persist
 test('context overflow closes the turn and discards the queue instead of truncating history',async t=>{
   const start=deferred(),release=deferred();let calls=0;
   const f=await setup(t,{channels:[chat()],endpoints:[{...endpoint,models:[{id:'text',contextTokens:2300,maxOutputTokens:1024}]}],protocol:{async *stream(){calls++;start.resolve();await release.promise;yield {type:'result',text:'x'.repeat(4000),stop:'stop'};}}});
-  const s=await f.create();await s.submit({requestId:'a',content:'first'});await start.promise;
-  await s.submit({requestId:'b',content:'second'});await s.submit({requestId:'c',content:'third'});release.resolve();
+  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'first'});await start.promise;
+  await s.submit({branchId:'main',requestId:'b',content:'second'});await s.submit({branchId:'main',requestId:'c',content:'third'});release.resolve();
   assert.deepEqual(await s.submission('b').wait(),{status:'failed',code:'context-budget'});
   assert.deepEqual(await s.submission('c').wait(),{status:'discarded',code:'context-budget'});
   assert.equal(calls,1);assert.equal((await s.messages()).items.length,3);
@@ -179,18 +179,18 @@ test('context overflow closes the turn and discards the queue instead of truncat
 
 test('queue capacity and input modes are explicit; input text does not invoke cancellation',async t=>{
   const release=deferred();const f=await setup(t,{channels:[chat({limits:{timeoutMs:10_000,maxQueuedInputs:1}})],protocol:{async *stream(){await release.promise;yield {type:'result',text:'ok',stop:'stop'};}}});
-  const s=await f.create();await s.submit({requestId:'a',content:'停止'});const queued=await s.submit({requestId:'b',content:'next'});
-  await assert.rejects(s.submit({requestId:'c',content:'overflow'}),/queue-full/);
-  await assert.rejects(s.submit({requestId:'c',content:'interrupt',mode:'interrupt' as any}),/unsupported-input-mode/);
-  assert.equal((await s.submit({requestId:'b',content:'different'})).created,false);
+  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'停止'});const queued=await s.submit({branchId:'main',requestId:'b',content:'next'});
+  await assert.rejects(s.submit({branchId:'main',requestId:'c',content:'overflow'}),/queue-full/);
+  await assert.rejects(s.submit({branchId:'main',requestId:'c',content:'interrupt',mode:'interrupt' as any}),/unsupported-input-mode/);
+  assert.equal((await s.submit({branchId:'main',requestId:'b',content:'different'})).created,false);
   assert.equal((await s.findInput('b'))?.deadlineAt,queued.input?.deadlineAt);assert.equal((await s.findInput('a'))?.cancelRequested,false);
   release.resolve();await s.submission('b').wait();
 });
 
 test('recovery discards only an expired queued item, preserving the next queued deadline',async t=>{
   const start=deferred();const f=await setup(t,{channels:[chat()],protocol:{async *stream(){start.resolve();await new Promise(()=>{});}}});
-  const s=await f.create();await s.submit({requestId:'a',content:'first'});await start.promise;
-  const b=await s.submit({requestId:'b',content:'expired'}),c=await s.submit({requestId:'c',content:'valid'});await f.core.close();
+  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'first'});await start.promise;
+  const b=await s.submit({branchId:'main',requestId:'b',content:'expired'}),c=await s.submit({branchId:'main',requestId:'c',content:'valid'});await f.core.close();
   // Keep the saved queue order but simulate one caller's original deadline already elapsed.
   const rows=(await readFile(path(f.dataDir,s.sessionId),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
   for(const row of rows)for(const change of row.changes)if(change.id==='input:b'){change.value.acceptedAt=Date.now()-2000;change.value.deadlineAt=Date.now()-1000;}
@@ -205,7 +205,7 @@ test('recovery discards only an expired queued item, preserving the next queued 
 
 test('recovery rejects missing public message positions instead of silently losing saved history',async t=>{
   const f=await setup(t,{channels:[chat()],protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}});
-  const s=await f.create();await(await s.submit({requestId:'a',content:'question'})).wait();await f.core.close();
+  const s=await f.create();await(await s.submit({branchId:'main',requestId:'a',content:'question'})).wait();await f.core.close();
   const rows=(await readFile(path(f.dataDir,s.sessionId),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
   const message=rows.at(-1).changes.find((c:any)=>c.id.startsWith('message:')).value;delete message.position;
   await writeFile(path(f.dataDir,s.sessionId),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');

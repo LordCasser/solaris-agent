@@ -14,7 +14,7 @@ export async function compactSetup(t:TestContext,options:Partial<ServerOptions>=
 }
 export async function seed(session:Session,count=4) {
   for(let index=0;index<count;index++) {
-    const result=await(await session.submit({requestId:`q${index}`,content:`question ${index}; keep this exact constraint`})).wait();
+    const result=await(await session.submit({branchId:'main',requestId:`q${index}`,content:`question ${index}; keep this exact constraint`})).wait();
     if(result.status!=='completed')throw new Error(`Seed q${index} failed: ${JSON.stringify(result)}`);
   }
 }

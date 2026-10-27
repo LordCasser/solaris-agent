@@ -230,3 +230,61 @@ fn projection_rejects_out_of_bounds_compaction() {
     );
     assert_eq!(result.unwrap_err().code, "corrupt-session");
 }
+
+#[test]
+fn compaction_notes_belong_to_original_half_open_range_and_do_not_replay_after_adoption() {
+    let mut records = Records::new();
+    records.insert(
+        "init".into(),
+        json!({"kind":"interactive","owner":{"id":"owner"}}),
+    );
+    records.insert(
+        "conversation:main".into(),
+        json!({"key":"main","id":"notes","messageCount":8}),
+    );
+    for i in 0..8 {
+        records.insert(
+            format!("message:notes:{i}"),
+            json!({"role":"assistant","content":format!("m{i}")}),
+        );
+    }
+    let notes = json!([{"before":1,"content":"note1"},{"before":2,"content":"note2"},{"before":4,"content":"note4"},{"before":8,"content":"note8"}]);
+    let payload = json!({"model":"m","history":{"id":"notes","count":8,"notes":notes}});
+    let source = summary_payload(&records, &payload, &json!({"from":1,"to":4})).unwrap();
+    let text = source["messages"][1]["content"].as_str().unwrap();
+    assert!(text.contains("note1"));
+    assert!(text.contains("note2"));
+    assert!(!text.contains("note4"));
+    assert!(!text.contains("note8"));
+    records.insert(
+        "request:summary1".into(),
+        json!({"result":{"text":"summary1"}}),
+    );
+    records.insert(
+        "compaction:one".into(),
+        json!({"historyId":"notes","from":1,"to":4,"summary":"summary1","replacement":"new"}),
+    );
+    let mut adopted = payload.clone();
+    adopted["history"]["compaction"] = json!("one");
+    let rendered = read_payload(&records, &adopted).unwrap();
+    let messages = rendered["messages"].as_array().unwrap();
+    let text = messages
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>();
+    assert!(!text.contains(&"note1"));
+    assert!(!text.contains(&"note2"));
+    assert_eq!(text.iter().filter(|v| **v == "note4").count(), 1);
+    assert_eq!(text.iter().filter(|v| **v == "note8").count(), 1);
+    assert!(
+        text.iter().position(|v| *v == "note4").unwrap()
+            < text.iter().position(|v| *v == "m4").unwrap()
+    );
+    let second = summary_payload(&records, &adopted, &json!({"from":1,"to":6})).unwrap();
+    let second = second["messages"][1]["content"].as_str().unwrap();
+    assert!(second.contains("summary1"));
+    assert!(second.contains("note4"));
+    assert!(!second.contains("note1"));
+    assert!(!second.contains("note2"));
+    assert!(!second.contains("note8"));
+}

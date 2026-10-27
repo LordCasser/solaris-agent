@@ -155,7 +155,7 @@ async function setup(t: test.TestContext, args: { schema?: ModelTool['parameters
 
 async function createSubmission(core: Awaited<ReturnType<typeof createAgentServer>>) {
   const session = await core.createSession({ channel: 'research', sessionId: randomUUID(), principal: owner });
-  const submission = await session.submit({ requestId: 'research-1', content: 'What does the record show?' });
+  const submission = await session.submit({branchId:'main', requestId: 'research-1', content: 'What does the record show?' });
   return { session, submission };
 }
 
@@ -200,7 +200,7 @@ test('cancellation after child conclusion never publishes the unadopted sub-conc
   });
   const { session, submission } = await createSubmission(core);
   assert.equal(await childConcluded.promise, secretConclusion);
-  assert.equal((await session.abort()).status, 'cancelled');
+  assert.equal((await session.abort({branchId:'main'})).status, 'cancelled');
   allowAdoption.resolve();
   assert.deepEqual(await submission.wait(), { status: 'cancelled', code: 'cancelled' });
   const view = await session.view();

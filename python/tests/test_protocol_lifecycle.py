@@ -204,7 +204,7 @@ def test_core_close_stops_active_stream_before_closing_client(tmp_path):
             try:
                 session = await core.create_session(channel="text", session_id="11111111-1111-4111-8111-111111111111",
                                                     principal={"namespace": "test", "id": "owner", "scope": "test"})
-                receipt = await session.submit(request_id="active", content="question")
+                receipt = await session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="active", content="question")
                 observer = asyncio.create_task(receipt.wait())
                 await asyncio.wait_for(entered.wait(), 3)
                 http = core._protocol._session

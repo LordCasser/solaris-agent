@@ -275,18 +275,44 @@ async fn generation_idempotency_conflict_and_output_validation() {
     .await;
     let session = create_session(&server, "generate").await;
 
-    let first = within(session.submit("same", json!({"prompt": "first"})))
-        .await
-        .unwrap();
+    let first = within(
+        session.submit(
+            "same",
+            json!({"prompt": "first"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert!(first.created);
     assert_eq!(
         within(first.wait()).await.unwrap(),
         json!({"status": "failed", "code": "invalid-output"})
     );
 
-    let duplicate = within(session.submit("same", json!({"prompt": "different"})))
-        .await
-        .unwrap();
+    let duplicate = within(
+        session.submit(
+            "same",
+            json!({"prompt": "different"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert!(!duplicate.created);
     assert_eq!(duplicate.input["requestId"], "same");
     assert_eq!(
@@ -295,10 +321,23 @@ async fn generation_idempotency_conflict_and_output_validation() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    let error = within(session.submit("new", json!({"prompt": "second"})))
-        .await
-        .err()
-        .unwrap();
+    let error = within(
+        session.submit(
+            "new",
+            json!({"prompt": "second"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .err()
+    .unwrap();
     assert_eq!(error.code, "input-limit");
 
     within(server.close()).await.unwrap();
@@ -323,9 +362,22 @@ async fn cumulative_usage_updates_one_attempt_without_filling_unknown_fields() {
     )
     .await;
     let session = create_session(&server, "generate").await;
-    let receipt = within(session.submit("usage", json!({"prompt":"measure"})))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "usage",
+            json!({"prompt":"measure"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(within(receipt.wait()).await.unwrap()["status"], "completed");
     within(server.close()).await.unwrap();
     let changes = read_jsonl_changes(
@@ -390,9 +442,22 @@ async fn close_requires_explicit_resume_and_reuses_the_frozen_request() {
     )
     .await;
     let session = create_session(&server, "generate").await;
-    within(session.submit("recover", json!({"prompt": "frozen prompt"})))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "recover",
+            json!({"prompt": "frozen prompt"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(started.notified()).await;
     let original_request = captured.lock().unwrap()[0].clone();
     let original_messages = original_request["payload"]["messages"].clone();
@@ -465,12 +530,36 @@ async fn cancellation_discards_a_late_generation_result() {
     )
     .await;
     let session = create_session(&server, "generate").await;
-    let receipt = within(session.submit("cancel", json!({"prompt": "work"})))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "cancel",
+            json!({"prompt": "work"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(started.notified()).await;
 
-    let canceled = within(session.abort(None)).await.unwrap();
+    let canceled = within(
+        session.abort(solaris_agent::CancelOptions {
+            branch_id: session
+                .view()
+                .await
+                .ok()
+                .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+            turn_id: None,
+        }),
+    )
+    .await
+    .unwrap();
     assert_eq!(canceled["status"], "cancelled");
     release.notify_one();
     assert_eq!(
@@ -513,9 +602,22 @@ async fn unknown_authorization_blocks_until_explicit_resume() {
     )
     .await;
     let session = create_session(&server, "generate").await;
-    within(session.submit("blocked", json!({"prompt": "task"})))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "blocked",
+            json!({"prompt": "task"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(unknown_seen.notified()).await;
     let blocked = within(async {
         loop {
@@ -530,9 +632,22 @@ async fn unknown_authorization_blocks_until_explicit_resume() {
     assert_eq!(blocked["status"], "blocked");
 
     state.store(0, Ordering::SeqCst);
-    let duplicate = within(session.submit("blocked", json!({"prompt": "changed"})))
-        .await
-        .unwrap();
+    let duplicate = within(
+        session.submit(
+            "blocked",
+            json!({"prompt": "changed"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert!(!duplicate.created);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     within(session.resume()).await.unwrap();
@@ -665,9 +780,22 @@ async fn workflow_runs_investigation_tools_then_a_separate_report_request() {
     options.tools = vec![tool];
     let server = within(AgentServer::create(options)).await.unwrap();
     let session = create_session(&server, "workflow").await;
-    let receipt = within(session.submit("run", json!({"prompt": "Investigate and report"})))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "run",
+            json!({"prompt": "Investigate and report"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         within(receipt.wait()).await.unwrap(),
         json!({"status": "completed", "output": {"report": "final report"}})
@@ -762,14 +890,47 @@ async fn interactive_queue_has_fixed_page_boundary_and_old_turn_cancel_is_scoped
     )
     .await;
     let session = create_session(&server, "interactive").await;
-    let first = within(session.submit("one", json!("first question")))
-        .await
-        .unwrap();
+    let first = within(
+        session.submit(
+            "one",
+            json!("first question"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(first_started.notified()).await;
-    let before = within(session.messages(None, 100, None)).await.unwrap();
-    let second = within(session.submit("two", json!("second question")))
-        .await
-        .unwrap();
+    let before = within(session.messages(solaris_agent::HistoryOptions {
+        until_commit: None,
+        limit: 100,
+        cursor: None,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    let second = within(
+        session.submit(
+            "two",
+            json!("second question"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(second.input["delivery"], "queued");
     assert_eq!(
         within(session.view()).await.unwrap()["latestInput"]["requestId"],
@@ -778,10 +939,14 @@ async fn interactive_queue_has_fixed_page_boundary_and_old_turn_cancel_is_scoped
     release_first.notify_one();
     within(second_started.notified()).await;
 
-    let old_page =
-        within(session.messages(Some(before["untilCommit"].as_u64().unwrap()), 100, None))
-            .await
-            .unwrap();
+    let old_page = within(session.messages(solaris_agent::HistoryOptions {
+        until_commit: Some(before["untilCommit"].as_u64().unwrap()),
+        limit: 100,
+        cursor: None,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
     assert_eq!(old_page["untilCommit"], before["untilCommit"]);
     assert!(
         !old_page["items"]
@@ -791,7 +956,18 @@ async fn interactive_queue_has_fixed_page_boundary_and_old_turn_cancel_is_scoped
             .any(|message| message["content"] == "second question")
     );
     let turn_id = first.input["turnId"].as_str().unwrap();
-    let old_cancel = within(session.abort(Some(turn_id))).await.unwrap();
+    let old_cancel = within(
+        session.abort(solaris_agent::CancelOptions {
+            branch_id: session
+                .view()
+                .await
+                .ok()
+                .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+            turn_id: Some(turn_id.to_owned()),
+        }),
+    )
+    .await
+    .unwrap();
     assert_eq!(old_cancel["status"], "completed");
     assert_eq!(
         within(session.find_input("two")).await.unwrap().unwrap()["status"],
@@ -799,7 +975,18 @@ async fn interactive_queue_has_fixed_page_boundary_and_old_turn_cancel_is_scoped
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(
-        within(session.abort(None)).await.unwrap()["status"],
+        within(
+            session.abort(solaris_agent::CancelOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                turn_id: None
+            })
+        )
+        .await
+        .unwrap()["status"],
         "cancelled"
     );
     within(server.close()).await.unwrap();
@@ -847,16 +1034,40 @@ async fn loop_rounds_are_independent_and_stop_prevents_another_round() {
     .unwrap();
     let server = create_server(&temp.0, vec![channel], immediate("unused"), Arc::new(Allow)).await;
     let session = create_session(&server, "ticker").await;
-    let first = within(session.submit("start", json!("fixed input")))
-        .await
-        .unwrap();
+    let first = within(
+        session.submit(
+            "start",
+            json!("fixed input"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(within(first.wait()).await.unwrap()["status"], "completed");
     within(second_round.notified()).await;
 
     let view = within(session.view()).await.unwrap();
     assert_eq!(view["loop"]["status"], "working");
     assert_eq!(
-        within(session.abort(None)).await.unwrap()["status"],
+        within(
+            session.abort(solaris_agent::CancelOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                turn_id: None
+            })
+        )
+        .await
+        .unwrap()["status"],
         "stopped"
     );
     release_second.notify_one();
@@ -922,10 +1133,20 @@ async fn compaction_keeps_original_inputs_and_rejects_an_invalid_summary() {
     let server = within(AgentServer::create(options)).await.unwrap();
     let session = create_session(&server, "compact").await;
     for index in 0..4 {
-        let receipt = within(session.submit(
-            &format!("q{index}"),
-            json!(format!("question {index}; preserve this exact text")),
-        ))
+        let receipt = within(
+            session.submit(
+                &format!("q{index}"),
+                json!(format!("question {index}; preserve this exact text")),
+                solaris_agent::InputOptions {
+                    branch_id: session
+                        .view()
+                        .await
+                        .ok()
+                        .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                    ..Default::default()
+                },
+            ),
+        )
         .await
         .unwrap();
         assert_eq!(within(receipt.wait()).await.unwrap()["status"], "completed");
@@ -934,9 +1155,22 @@ async fn compaction_keeps_original_inputs_and_rejects_an_invalid_summary() {
         "question with an exact retained constraint {}",
         "z".repeat(5000)
     );
-    within(session.submit("trigger", json!(trigger.clone())))
-        .await
-        .unwrap();
+    within(
+        session.submit(
+            "trigger",
+            json!(trigger.clone()),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     let failure = within(session.submission("trigger").wait()).await.unwrap();
     assert_eq!(failure, json!({"status":"failed","code":"context-budget"}));
     assert_eq!(summary_requests.lock().unwrap().len(), 1);
@@ -968,13 +1202,37 @@ async fn completed_success_wins_over_a_later_generic_cancel() {
     )
     .await;
     let session = create_session(&server, "generate").await;
-    let receipt = within(session.submit("done", json!({"prompt":"finished"})))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "done",
+            json!({"prompt":"finished"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     let result = within(receipt.wait()).await.unwrap();
     assert_eq!(result["status"], "completed");
     assert_eq!(
-        within(session.abort(None)).await.unwrap()["status"],
+        within(
+            session.abort(solaris_agent::CancelOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                turn_id: None
+            })
+        )
+        .await
+        .unwrap()["status"],
         "completed"
     );
     assert_eq!(

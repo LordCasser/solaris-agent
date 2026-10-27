@@ -63,7 +63,7 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     async def assert_snapshot_query(self, query, snapshot_view):
-        receipt = await within(self.session.submit(request_id="q", content="hello"))
+        receipt = await within(self.session.submit(branch_id=self.session._stored.records.get("current", {}).get("branchId"), request_id="q", content="hello"))
         await within(self.protocol.entered.wait())
 
         self.pause_next_read = True

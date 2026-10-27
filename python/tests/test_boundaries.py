@@ -89,14 +89,14 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         server = await self.open_server(protocol=Protocol(slow))
         session = await self.create(server)
-        await within(session.submit(request_id="old", content={"prompt": "input"}))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="old", content={"prompt": "input"}))
         await within(started.wait())
         await within(asyncio.gather(server.close(), server.close()))
         with self.assertRaises(ServiceError) as error:
             await within(session.view())
         self.assertEqual(error.exception.code, "server-closed")
         with self.assertRaises(ServiceError) as error:
-            await within(session.submit(request_id="new", content={"prompt": "late"}))
+            await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="new", content={"prompt": "late"}))
         self.assertEqual(error.exception.code, "server-closed")
 
         reopened = await self.open_server(protocol=success("resumed"))
@@ -143,7 +143,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(authorize=authorize)
         session = await self.create(server)
         block = True
-        submission = asyncio.create_task(session.submit(request_id="during-close", content={"prompt": "must not persist"}))
+        submission = asyncio.create_task(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="during-close", content={"prompt": "must not persist"}))
         await within(entered.wait())
         await within(server.close())
         release.set()
@@ -177,7 +177,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
             return seq
 
         stored.journal.acommit = commit_then_revoke
-        result = await within((await within(session.submit(request_id="race", content={"prompt": "x"}))).wait())
+        result = await within((await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="race", content={"prompt": "x"}))).wait())
         self.assertEqual(result, {"status": "failed", "code": "authorization-revoked"})
         self.assertEqual(calls, 0)
         self.assertTrue(any(key.startswith("attempt:") for key in stored.records))
@@ -201,7 +201,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         server = await self.open_server(authorize=authorize, protocol=Protocol(stream))
         session = await self.create(server)
-        await within(session.submit(request_id="saved", content={"prompt": "persist this result"}))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="saved", content={"prompt": "persist this result"}))
         await within(waiting_auth.wait())
         stored = session._stored
         self.assertTrue(any(key.startswith("request:") and record.get("result", {}).get("text") == "durable candidate"
@@ -220,10 +220,10 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_completed_success_wins_over_later_generic_cancel(self):
         server = await self.open_server()
         session = await self.create(server)
-        receipt = await within(session.submit(request_id="finished", content={"prompt": "done"}))
+        receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="finished", content={"prompt": "done"}))
         result = await within(receipt.wait())
         self.assertEqual(result["status"], "completed")
-        self.assertEqual((await within(session.abort()))["status"], "completed")
+        self.assertEqual((await within(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), )))["status"], "completed")
         self.assertEqual((await within(session.find_input("finished")))["output"], result["output"])
 
     async def test_queued_interactive_input_never_enters_the_current_frozen_request(self):
@@ -241,9 +241,9 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         server = await self.open_server(channels=[interactive_channel()], protocol=Protocol(stream))
         session = await self.create(server, "interactive")
-        await within(session.submit(request_id="first", content="original question"))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="first", content="original question"))
         await within(first_started.wait())
-        await within(session.submit(request_id="queued", content="must remain queued"))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="queued", content="must remain queued"))
         self.assertEqual((await within(session.view()))["latestInput"]["requestId"], "first")
         release_first.set()
         await within(second_started.wait())
@@ -288,15 +288,15 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         tool = type(tool)(tool.spec, tool.parse_arguments, execute)
         server = await self.open_server(channels=[interactive_channel(tools=["lookup"])], tools=[tool], protocol=Protocol(stream))
         session = await self.create(server, "interactive")
-        first = await within(session.submit(request_id="first", content="investigate evidence"))
+        first = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="first", content="investigate evidence"))
         await within(tool_started.wait())
-        queued = await within(session.submit(request_id="queued", content="discard this input"))
+        queued = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="queued", content="discard this input"))
         turn_id = first.input["turnId"]
         await within(second_model_started.wait())
-        stopped = await within(session.abort(turn_id=turn_id))
+        stopped = await within(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), turn_id=turn_id))
         self.assertEqual(stopped["status"], "cancelled")
         self.assertEqual(await within(session.submission("queued").wait()), {"status": "discarded", "code": "cancelled"})
-        follow = await within(session.submit(request_id="follow", content="new question"))
+        follow = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="follow", content="new question"))
         self.assertEqual((await within(follow.wait()))["status"], "completed")
         history = payloads[-1]["messages"]
         assistant = next(message for message in history if message.get("toolCalls"))
@@ -326,13 +326,13 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         server = await self.open_server(channels=[interactive_channel()], protocol=Protocol(stream))
         session = await self.create(server, "interactive")
-        first = await within(session.submit(request_id="first", content="failing question"))
+        first = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="first", content="failing question"))
         await within(first_started.wait())
-        queued = await within(session.submit(request_id="queued", content="drop this queued input"))
+        queued = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="queued", content="drop this queued input"))
         release_first.set()
         self.assertEqual(await within(first.wait()), {"status": "failed", "code": "provider-failed"})
         self.assertEqual(await within(queued.wait()), {"status": "discarded", "code": "provider-failed"})
-        fresh = await within(session.submit(request_id="fresh", content="new independent question"))
+        fresh = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="fresh", content="new independent question"))
         self.assertEqual(await within(fresh.wait()), {"status": "completed", "output": "fresh answer"})
         contents = [message["content"] for message in payloads[-1]["messages"]]
         self.assertIn("failing question", contents)
@@ -353,9 +353,9 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         server = await self.open_server(channels=[interactive_channel()], protocol=Protocol(stream))
         session = await self.create(server, "interactive")
-        await within(session.submit(request_id="active", content="stop me"))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="active", content="stop me"))
         await within(started.wait())
-        await within(session.submit(request_id="queued", content="must not dispatch"))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="queued", content="must not dispatch"))
         journal = session._stored.journal
         handle = journal._handle
         original_write = handle.write
@@ -372,14 +372,14 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         journal._handle = FailingWriter()
         with self.assertRaises(ServiceError) as error:
-            await within(session.abort())
+            await within(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), ))
         self.assertEqual(error.exception.code, "storage-failed")
         self.assertTrue(journal.faulted)
         self.assertEqual(calls, 1)
         self.assertEqual(session._stored.input("active")["stop"]["status"], "cancelled")
         self.assertEqual(session._stored.input("queued")["delivery"], "discarded")
         with self.assertRaises(ServiceError) as error:
-            await within(session.submit(request_id="later", content="must remain blocked"))
+            await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="later", content="must remain blocked"))
         self.assertEqual(error.exception.code, "storage-failed")
 
         await within(server.close())

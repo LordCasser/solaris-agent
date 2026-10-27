@@ -108,7 +108,7 @@ def test_workflow_context_exposes_business_interface_but_hides_lifecycle_state()
                     channel="workflow", session_id=str(uuid4()),
                     principal={"namespace": "test", "id": "user", "scope": "test"},
                 )
-                submission = await session.submit(request_id="q", content="start")
+                submission = await session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="q", content="start")
                 assert await submission.wait() == {"status": "completed", "output": "done"}
             finally:
                 await server.close()

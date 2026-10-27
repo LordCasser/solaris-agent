@@ -103,15 +103,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(channels=[generation(read_output=lambda _text, _input: (_ for _ in ()).throw(ValueError()))],
                                         protocol=Protocol(stream))
         session = await self.create(server)
-        first = await within(session.submit(request_id="same", content={"prompt": "one"}))
+        first = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="same", content={"prompt": "one"}))
         result = await self.finish(first)
         self.assertEqual(result, {"status": "failed", "code": "invalid-output"})
-        duplicate = await within(session.submit(request_id="same", content={"prompt": "different"}))
+        duplicate = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="same", content={"prompt": "different"}))
         self.assertFalse(duplicate.created)
         self.assertEqual((await within(session.find_input("same")))["error"]["code"], "invalid-output")
         self.assertEqual(calls, 1)
         with self.assertRaises(ServiceError) as error:
-            await within(session.submit(request_id="new", content={"prompt": "two"}))
+            await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="new", content={"prompt": "two"}))
         self.assertEqual(error.exception.code, "input-limit")
 
     async def test_close_reopen_requires_explicit_recovery_and_reuses_frozen_request(self):
@@ -128,7 +128,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         channel = generation()
         server = await self.open_server(channels=[channel], protocol=Protocol(stalled))
         session = await self.create(server)
-        await within(session.submit(request_id="recover", content={"prompt": "frozen prompt"}))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="recover", content={"prompt": "frozen prompt"}))
         await within(started.wait())
         await within(server.close())
         reopened_protocol = immediate("recovered")
@@ -151,9 +151,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         server = await self.open_server(protocol=Protocol(ignoring_cancel))
         session = await self.create(server)
-        receipt = await within(session.submit(request_id="cancel", content={"prompt": "work"}))
+        receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="cancel", content={"prompt": "work"}))
         await within(started.wait())
-        aborting = asyncio.create_task(session.abort())
+        aborting = asyncio.create_task(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), ))
         stored = server._sessions[("generate", session.session_id)]
         await within(stored.signal.wait())
         release.set()
@@ -176,7 +176,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(authorize=lambda access: authorization["value"] if access["action"] == "execute" else True,
                                         protocol=Protocol(stream))
         session = await self.create(server)
-        await within(session.submit(request_id="blocked", content={"prompt": "task"}))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="blocked", content={"prompt": "task"}))
         await within(started.wait())
         authorization["value"] = "unknown"
         release.set()
@@ -187,7 +187,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await within(asyncio.sleep(0.01))
         self.assertEqual(view["status"], "blocked")
         authorization["value"] = True
-        await within(session.submit(request_id="blocked", content={"prompt": "changed"}))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="blocked", content={"prompt": "changed"}))
         self.assertEqual(calls, 1)
         await within(session.resume())
         self.assertEqual(await self.finish(session.submission("blocked")), {"status": "completed", "output": {"text": "saved"}})
@@ -240,7 +240,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         server = await self.open_server(channels=[workflow], tools=[tool], protocol=Protocol(stream))
         session = await self.create(server, "workflow")
-        receipt = await within(session.submit(request_id="run", content={"prompt": "investigate this"}))
+        receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="run", content={"prompt": "investigate this"}))
         await within(evidence_started.wait())
         await within(checkpoint_saved.wait())
         await within(server.close())
@@ -254,7 +254,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(request["payload"].get("tools") for request in model_calls))
         stored = reopened._sessions[("workflow", session.session_id)]
         conversation = next(value for key, value in stored.records.items() if key.startswith("conversation:"))
-        history = [stored.records[f"message:{conversation['id']}:{index}"] for index in range(conversation["messageCount"])]
+        from solaris_agent.history import read_history
+        history = read_history(stored.records, {"id": conversation["id"], "count": conversation["messageCount"], "ref": conversation["historyRef"]})
         assistant = next(message for message in history if message.get("toolCalls"))
         tool_message = next(message for message in history if message["role"] == "tool")
         self.assertEqual(assistant["toolCalls"][0]["id"], "provider-call")
@@ -279,20 +280,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         server = await self.open_server(channels=[chat(limits={"maxQueuedInputs": 2})], protocol=Protocol(stream))
         session = await self.create(server, "chat")
-        first = await within(session.submit(request_id="one", content="first question"))
+        first = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="one", content="first question"))
         await within(first_started.wait())
         before = await within(session.messages(limit=1))
-        second = await within(session.submit(request_id="two", content="second question"))
+        second = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="two", content="second question"))
         self.assertEqual(second.input["delivery"], "queued")
         release_first.set()
         await within(second_started.wait())
         old_page = await within(session.messages(until_commit=before["untilCommit"], limit=10))
         self.assertEqual([item["content"] for item in old_page["items"]], [item["content"] for item in before["items"]])
         old_turn = first.input["turnId"]
-        self.assertEqual((await within(session.abort(turn_id=old_turn)))["status"], "completed")
+        self.assertEqual((await within(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), turn_id=old_turn)))["status"], "completed")
         self.assertEqual((await within(session.find_input("two")))["status"], "working")
         self.assertEqual(calls, 2)
-        await within(session.abort())
+        await within(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), ))
 
     async def test_loop_runs_on_interval_and_stop_prevents_later_ticks(self):
         interval = 40
@@ -311,11 +312,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                    read_output=lambda text, _value: {"text": text})
         server = await self.open_server(channels=[loop])
         session = await self.create(server, "ticker")
-        first = await within(session.submit(request_id="start", content="fixed"))
+        first = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="start", content="fixed"))
         self.assertEqual((await self.finish(first))["status"], "completed")
         await within(next_round.wait())
         self.assertEqual((await within(session.view()))["loop"]["status"], "working")
-        self.assertEqual((await within(session.abort()))["status"], "stopped")
+        self.assertEqual((await within(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), )))["status"], "stopped")
         stopped_count = len((await within(session.list_inputs()))["items"])
         await within(asyncio.sleep(interval / 1000 * 2))
         self.assertEqual(len((await within(session.list_inputs()))["items"]), stopped_count)
@@ -343,10 +344,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(channels=[channel], endpoints=[compact_endpoint], protocol=Protocol(stream))
         session = await self.create(server, "compact")
         for index in range(4):
-            receipt = await within(session.submit(request_id=f"q{index}", content=f"question {index}; preserve this exact text"))
+            receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id=f"q{index}", content=f"question {index}; preserve this exact text"))
             self.assertEqual((await self.finish(receipt))["status"], "completed")
         trigger = "question with an exact retained constraint " + "z" * 5000
-        await within(session.submit(request_id="trigger", content=trigger))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="trigger", content=trigger))
         result = await self.finish(session.submission("trigger"))
         self.assertEqual(result, {"status": "failed", "code": "context-budget"})
         self.assertEqual(len(summary_requests), 1)

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable
 
 from .errors import ServiceError
+from .timeline import Records
 
 Change = dict[str, object]
 Validate = Callable[[dict[str, object], dict[str, object] | None], None]
@@ -65,7 +66,7 @@ def _decode_log(data: bytes, validate: Validate | None) -> tuple[dict[str, objec
         text = data[:complete_bytes].decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         raise _corrupt() from None
-    records: dict[str, object] = {}
+    records: dict[str, object] = Records()
     seq = 0
     if text:
         try:
@@ -86,8 +87,12 @@ def _decode_log(data: bytes, validate: Validate | None) -> tuple[dict[str, objec
                         raise ValueError()
                     changed.add(raw["id"])
                     candidate[raw["id"]] = _json_value(raw["value"])
+                candidate.commit_seq = int(row_seq)
+                prepared_indexes = records.indexes.prepare(candidate, row["changes"])
+                candidate.candidate_versions = prepared_indexes[1]
                 if validate:
                     validate(candidate, records)
+                records.indexes.publish(prepared_indexes)
                 records, seq = candidate, int(row_seq)
         except Exception:
             raise _corrupt() from None
@@ -105,7 +110,7 @@ class Journal:
     def __init__(self, path: str | os.PathLike[str], validate: Validate | None = None):
         self.path = Path(path)
         self.validate = validate
-        self.records: dict[str, object] = {}
+        self.records: dict[str, object] = Records()
         self.seq = 0
         self.faulted = False
         self._handle = None
@@ -171,12 +176,13 @@ class Journal:
         prepared = self._prepare(changes)
         if prepared is None:
             return self.seq
-        candidate, next_seq, data = prepared
+        candidate, next_seq, data, indexes = prepared
         try:
             self._append(data)
         except ServiceError:
             self.faulted = True
             raise
+        self.records.indexes.publish(indexes)
         self.records, self.seq = candidate, next_seq
         return next_seq
 
@@ -206,6 +212,9 @@ class Journal:
         candidate = self.records.copy()
         for change in proposed:
             candidate[change["id"]] = change["value"]
+        candidate.commit_seq = self.seq + 1
+        indexes = self.records.indexes.prepare(candidate, proposed)
+        candidate.candidate_versions = indexes[1]
         if self.validate:
             self.validate(candidate, self.records)
         next_seq = self.seq + 1
@@ -215,7 +224,7 @@ class Journal:
             raise ServiceError("invalid-json") from None
         if len(data) > MAX_RECORD_BYTES:
             raise ServiceError("record-too-large", 413)
-        return candidate, next_seq, data
+        return candidate, next_seq, data, indexes
 
     def _append(self, data):
         try:
@@ -233,12 +242,13 @@ class Journal:
         prepared = self._prepare(changes)
         if prepared is None:
             return self.seq
-        candidate, next_seq, data = prepared
+        candidate, next_seq, data, indexes = prepared
         try:
             await asyncio.to_thread(self._append, data)
         except ServiceError:
             self.faulted = True
             raise
+        self.records.indexes.publish(indexes)
         self.records, self.seq = candidate, next_seq
         return next_seq
 

@@ -71,6 +71,8 @@ native 与 MCP 工具使用同一执行入口。参数准备、权限检查、�
 
 [17. 模型身份与用量](runtime/17-model-identity-and-usage.md)是未实现的设计草案，分别对应 provider/model 唯一身份与 token/cache 统计两个 change；先交付 session 内统计，跨 session report 另行设计。
 
+[16. Timeline 分支与 rewind](runtime/16-timeline-branches.md)描述同文件分支、父子安全点、原子切换、显式续行与上下文索引。对应独立 change，三语言实现及验收按该 change 记录；显式恢复仍沿既有 session 生命周期。
+
 专题保留固定章节号，便于引用。阅读顺序由问题决定，不必按文件编号逐页阅读。
 
 ```text

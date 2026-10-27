@@ -296,7 +296,18 @@ async fn generation_and_tool_workflow_survive_close_reopen_and_idempotent_retrie
         .await
         .unwrap();
     let generation_input = generation
-        .submit("request-1", json!("question"))
+        .submit(
+            "request-1",
+            json!("question"),
+            solaris_agent::InputOptions {
+                branch_id: generation
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert!(generation_input.created);
@@ -305,7 +316,18 @@ async fn generation_and_tool_workflow_survive_close_reopen_and_idempotent_retrie
         json!({"status":"completed","output":"generated answer"})
     );
     let generation_duplicate = generation
-        .submit("request-1", json!("changed question"))
+        .submit(
+            "request-1",
+            json!("changed question"),
+            solaris_agent::InputOptions {
+                branch_id: generation
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert!(!generation_duplicate.created);
@@ -320,7 +342,18 @@ async fn generation_and_tool_workflow_survive_close_reopen_and_idempotent_retrie
         .await
         .unwrap();
     let workflow_input = workflow
-        .submit("request-2", json!("investigate this"))
+        .submit(
+            "request-2",
+            json!("investigate this"),
+            solaris_agent::InputOptions {
+                branch_id: workflow
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert!(workflow_input.created);
@@ -329,7 +362,18 @@ async fn generation_and_tool_workflow_survive_close_reopen_and_idempotent_retrie
         json!({"status":"completed","output":"workflow found the fact"})
     );
     let workflow_duplicate = workflow
-        .submit("request-2", json!("changed investigation"))
+        .submit(
+            "request-2",
+            json!("changed investigation"),
+            solaris_agent::InputOptions {
+                branch_id: workflow
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert!(!workflow_duplicate.created);
@@ -349,7 +393,18 @@ async fn generation_and_tool_workflow_survive_close_reopen_and_idempotent_retrie
         .await
         .unwrap();
     let duplicate = generation
-        .submit("request-1", json!("post-reopen change"))
+        .submit(
+            "request-1",
+            json!("post-reopen change"),
+            solaris_agent::InputOptions {
+                branch_id: generation
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert!(!duplicate.created);
@@ -362,7 +417,18 @@ async fn generation_and_tool_workflow_survive_close_reopen_and_idempotent_retrie
         .await
         .unwrap();
     let duplicate = workflow
-        .submit("request-2", json!("post-reopen change"))
+        .submit(
+            "request-2",
+            json!("post-reopen change"),
+            solaris_agent::InputOptions {
+                branch_id: workflow
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert!(!duplicate.created);
@@ -382,4 +448,131 @@ fn optional_mcp_factory_is_available_from_the_crate_root() {
     use solaris_agent::define_mcp_tool;
 
     let _factory: fn(Value, Option<Arc<dyn CredentialResolver>>) -> Result<Tool> = define_mcp_tool;
+}
+
+#[tokio::test]
+async fn packaged_timeline_api_forks_and_preserves_old_pages_after_restart() {
+    let temp = TempDir::new();
+    let counts = Arc::new(Counts::default());
+    let mut configuration = options(temp.0.clone(), counts.clone());
+    configuration.channels.push(solaris_agent::define_interactive_channel(json!({"name":"chat","version":"1","conversation":{"model":{"endpoint":"primary","modelId":"test"},"instructions":"Answer","sampling":{"maxOutputTokens":128}}}),Arc::new(App)).unwrap());
+    let server = AgentServer::create(configuration).await.unwrap();
+    let session = server
+        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .await
+        .unwrap();
+    let branch: solaris_agent::BranchHead =
+        serde_json::from_value(session.view().await.unwrap()["branch"].clone()).unwrap();
+    for id in ["A1", "A2"] {
+        session
+            .submit(
+                id,
+                json!(id),
+                solaris_agent::InputOptions {
+                    branch_id: Some(branch.branch_id.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let points = session
+        .safe_points(solaris_agent::SafePointsOptions::default())
+        .await
+        .unwrap();
+    let point = points["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["requestId"] == "A1")
+        .unwrap()["pointId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old = session
+        .messages(solaris_agent::HistoryOptions {
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let operation = solaris_agent::RewindOptions {
+        operation_id: "consumer-fork".into(),
+        point_id: point,
+        expected_head: serde_json::from_value(session.view().await.unwrap()["branch"].clone())
+            .unwrap(),
+    };
+    let receipt = session.rewind(operation.clone()).await.unwrap();
+    session
+        .submit(
+            "B2",
+            json!("B2"),
+            solaris_agent::InputOptions {
+                branch_id: receipt["branch"]["branchId"].as_str().map(String::from),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let original = session
+        .messages(solaris_agent::HistoryOptions {
+            cursor: old["cursor"].as_str().map(String::from),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(original["branchId"], branch.branch_id);
+    assert!(
+        original["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == "A2")
+    );
+    let messages = session
+        .messages(solaris_agent::HistoryOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        !messages["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == "A2")
+    );
+    assert!(
+        messages["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == "B2")
+    );
+    let sid = session.session_id();
+    server.close().await.unwrap();
+    let mut configuration = options(temp.0.clone(), counts);
+    configuration.channels.push(solaris_agent::define_interactive_channel(json!({"name":"chat","version":"1","conversation":{"model":{"endpoint":"primary","modelId":"test"},"instructions":"Answer","sampling":{"maxOutputTokens":128}}}),Arc::new(App)).unwrap());
+    let reopened = AgentServer::create(configuration).await.unwrap();
+    let session = reopened
+        .open_session("chat", &sid, principal())
+        .await
+        .unwrap();
+    assert_eq!(
+        session
+            .messages(solaris_agent::HistoryOptions::default())
+            .await
+            .unwrap(),
+        messages
+    );
+    assert_eq!(
+        session.rewind(operation).await.unwrap()["branch"],
+        receipt["branch"]
+    );
+    reopened.close().await.unwrap();
 }

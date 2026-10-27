@@ -72,3 +72,20 @@
 | 原子推进与恢复 | 原回答、反馈和消费请求位置同批提交，不能只保存提示而重复消费结果。 | 原结果、纠正批次、下一冻结请求三边界恢复；Python 在下一冻结请求已启动时真实 SIGKILL，重开 payload 相同、反馈仅一次、成功工具不重执行 |
 
 新增定点回归见 [TypeScript](../typescript/test/missing-end.test.ts)、[Python](../python/tests/test_missing_end_correction.py)、[Rust](../rust/tests/tool_facts_end.rs)。原额度内持续遗漏按调用上限终止；空正文不伪造回答，正常 stop 夹工具按 invalid-output 拒绝。有效 end 后不再采样，旧终态不因新行为复活。最终计数、共同脚本和包消费证据见[实现矩阵](implementation-matrix.md)。
+
+## Timeline 分支、rewind 与上下文索引复核（2026-10-27）
+
+三位 GPT-6.1 Sol agent 分别实现 TypeScript、Python、Rust，并按 TypeScript→Python、Python→Rust、Rust→TypeScript 交叉检查。父代理独立检查 Journal 重放、固定历史与共同接口，通过三个真实 HTTP 服务驱动相同操作。D-J01 的候选记录复制与全量校验另立 change，本次没有把局部消息索引成本写成整个提交的性能保证。
+
+| 边界 | 审查发现及验收要求 | 证据入口 |
+|---|---|---|
+| 原输入与原分支 | 旧输入的读取和 SSE 必须固定原输入边界；后续同分支输入的失权资源不能污染旧输入。原 requestId 重试不接纳到新分支。 | [TS timeline](../typescript/test/timeline.test.ts)、[Python timeline](../python/tests/test_timeline.py)、[Rust timeline](../rust/tests/timeline.rs) |
+| HTTP 定位与目标授权 | 打开句柄校验主体及基础 read；旧输入、历史、事实的来源权由各查询固定范围检查，避免预先被 current 的后缀来源拒绝。rewind 分别检查目标 rewind/read 权及原参数资源权，不能挪用当前全路径或省去无工具目标的 read 门。 | 实际 HTTP 旧输入/历史/SSE、旧 requestId 重试、失权后缀拒绝及原生目标授权反例 |
+| 冷重放与回执 | 真实提交中伪造活动 turn/未采用 child 安全点、缺失原消息或 rewind 字段必须拒绝；operationId 找回原回执，不能改变后来的 current。TS head/point 改用独立身份，避免跨 session 同序号误命中。 | 原生损坏日志、半行/完整行丢回执测试，以及共同脚本的 foreign point、并发 CAS 和 SIGKILL |
+| 分叉接纳 | Rust interactive 分叉后曾误用 workflow 种子正文，现要求仅 continuation 继承原输入。所有新接纳与取消显式绑定 branchId。 | 共同脚本比较 A1/A2/B4 实际模型 payload，并拒绝旧 branch 接纳/取消 |
+| 压缩与 notes | Rust 的摘要右边界及内部 notes 曾被重复重放。摘要材料纳入 from/内部说明，采用后只在原间隙保留 to/count；滚动摘要不堆叠旧替换块。 | 三语言 notes 四边界、滚动压缩、重复 provider ID 调用归属测试；共同脚本再压缩新分支并重开 |
+| HTTP 字段 | interactive historyHead 统一为字符串；safe-point 出生分支与查询页分支分开；capabilities.rewind 对四种 kind 均为布尔。 | 共同 timeline/HTTP 脚本比较实际字段、状态码和旧 SSE |
+| 共享索引 | 冻结版本共享不可变消息 root，追加只复制末端路径；摘要采用状态不能只按消息 root 合并。完整链 oracle、稀疏正文访问、空分叉与失败候选发布分别验证。 | 原生访问/分配计数及热读/冷重建测试，具体数量见语言验收文档 |
+| 关闭与调用方取消 | Python rewind 不再隐式 resume，只读重开仍须宿主显式恢复。Rust 将 epoch/观察者/partial 的失效放入提交发布区，等待 future 被丢弃后仍与分支切换一起完成。 | Python 关闭/重开后 rewind 的授权与 ready 断言；Rust 阻塞 publication、丢弃等待者和 close 竞争 |
+
+共同脚本及原生测试的最终结果记录在[实现矩阵](implementation-matrix.md)。证据分为受控模型/native/MCP、本地故障注入和真实子进程 SIGKILL；本轮没有新增真实 provider、业务 MCP、IAM、Docker 或主机断电验收。

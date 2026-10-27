@@ -15,9 +15,33 @@ const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 /// A snapshot shares its index; changed snapshots copy only keys and record references.
 #[derive(Clone, Debug, Default)]
-pub struct Records(Arc<BTreeMap<String, Arc<Value>>>);
+pub struct Records(
+    Arc<BTreeMap<String, Arc<Value>>>,
+    Arc<crate::timeline::Indexes>,
+);
 
 impl Records {
+    pub(crate) fn history(&self, id: &str) -> Option<&crate::timeline::Sequence> {
+        self.1.histories.get(id)
+    }
+    pub(crate) fn call_by_provider(&self, turn: &str, provider: &str) -> Option<&Value> {
+        self.1
+            .calls
+            .get(&(turn.to_owned(), provider.to_owned()))
+            .map(Arc::as_ref)
+    }
+    pub(crate) fn conversation_by_history(&self, id: &str) -> Option<&Value> {
+        self.1.conversations.get(id).map(Arc::as_ref)
+    }
+    pub(crate) fn input_by_turn(&self, turn: &str) -> Option<&Value> {
+        self.1.inputs.get(turn).map(Arc::as_ref)
+    }
+    pub(crate) fn resources(&self, head: &str) -> Option<&crate::timeline::Sequence> {
+        self.1.resources.get(head)
+    }
+    pub(crate) fn path(&self, head: &str) -> Option<&crate::timeline::Sequence> {
+        self.1.paths.get(head)
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -34,16 +58,14 @@ impl Records {
         self.0.is_empty()
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &String> {
-        self.0.keys()
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
         self.0.iter().map(|(key, value)| (key, value.as_ref()))
     }
 
     pub fn insert(&mut self, key: String, value: Value) {
-        Arc::make_mut(&mut self.0).insert(key, Arc::new(value));
+        let value = Arc::new(value);
+        Arc::make_mut(&mut self.1).insert(&key, value.clone(), &self.0);
+        Arc::make_mut(&mut self.0).insert(key, value);
     }
 }
 
@@ -305,7 +327,17 @@ mod tests {
         let mut journal = Journal::open(&path).unwrap();
         journal.repair_tail().unwrap();
         journal
-            .commit(vec![("state".into(), json!({"status":"working"}))])
+            .commit(vec![
+                ("state".into(), json!({"status":"working"})),
+                (
+                    "message:branch:0".into(),
+                    json!({"role":"assistant","content":"original"}),
+                ),
+                (
+                    "timeline-node:root".into(),
+                    json!({"head":"root","parent":null,"commitSeq":1}),
+                ),
+            ])
             .unwrap();
         let before = journal.records.clone();
         assert!(Arc::ptr_eq(&before.0, &journal.records.0));
@@ -313,11 +345,23 @@ mod tests {
         // A read-only writer fails deterministically without a production fault hook.
         journal.file = Some(File::open(&path).unwrap());
         let error = journal
-            .commit(vec![("state".into(), json!({"status":"completed"}))])
+            .commit(vec![
+                ("state".into(), json!({"status":"completed"})),
+                (
+                    "message:branch:1".into(),
+                    json!({"role":"assistant","content":"unpublished"}),
+                ),
+                (
+                    "timeline-node:next".into(),
+                    json!({"head":"next","parent":"root","commitSeq":2}),
+                ),
+            ])
             .unwrap_err();
         assert_eq!(error.code, "storage-failed");
         assert!(journal.faulted);
         assert_eq!(journal.seq, 1);
+        assert_eq!(journal.records.history("branch").unwrap().len(), 1);
+        assert!(journal.records.path("next").is_none());
         assert!(Arc::ptr_eq(&before.0, &journal.records.0));
         assert_eq!(journal.records["state"]["status"], "working");
         assert_eq!(

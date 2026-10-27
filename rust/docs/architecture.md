@@ -15,6 +15,7 @@
 | [`attempt`](../src/attempt.rs) | 私有模型 attempt 工作类型及互斥结果/错误；serde 维持原扁平 JSON、开放 usage 和未知扩展 |
 | [`journal`](../src/journal.rs) | JSONL 批次序号、重放、尾片段修复、记录校验回调与故障锁定；存储接口为同步函数 |
 | [`history`](../src/history.rs) | `Records`/`Changes`、不可变消息前缀、冻结 payload 投影、闭合压缩选区与摘要来源验证 |
+| [`timeline`](../src/timeline.rs) | 从原日志派生 Arc 分块消息/完整路径/资源序列及稀疏输入、调用与 conversation 定位；不另建持久索引 |
 | [`protocol`](../src/protocol.rs) | `Protocol`/`ModelStream`、`ChatCompletions`、provider wire 映射与输入估值，不负责业务接纳或恢复 |
 | [`http`](../src/http.rs) | `Authenticator`、Axum `Router`、路径及 JSON 请求、错误响应、分页和 SSE；调用同一个 core |
 | [`mcp`](../src/mcp.rs) | `mcp` feature 下的 RMCP Streamable HTTP 客户端，经普通 `Tool` 接入 |
@@ -54,7 +55,7 @@ session 载入时，`Journal::open_validated` 重放 `main.jsonl`，`Runtime` �
 
 执行侧的 `active_commit`/`checked_commit` 在同一 session 锁内核对 ready、server closed、journal faulted、epoch、输入 stop/terminal、deadline，以及 workflow 所需的 active/revision/settled 条件。异步调用前做检查不够：授权等待或网络请求结束后，session 可能已经关闭或推进，所以采用结果仍须回到这个边界。
 
-`Stored::records()` 在锁内克隆 `Records` 的根 `Arc`，取得不可变版本，跨 await 继续读同一组记录。`Records` 位于 `journal`，封装 `Arc<BTreeMap<String, Arc<Value>>>`；获取快照为 O(1)，不复制索引或历史正文。`get`、索引及 iterator 返回 `&Value`，需要修改单项或输出业务 JSON 时才克隆该项。
+`Stored::records()` 在锁内克隆 `Records` 的根 `Arc`，取得不可变版本，跨 await 继续读同一组记录。`Records` 位于 `journal`，封装 `Arc<BTreeMap<String, Arc<Value>>>` 及同边界派生的索引 Arc；获取快照为 O(1)，不复制索引或历史正文。`get`、索引及 iterator 返回 `&Value`，需要修改单项或输出业务 JSON 时才克隆该项。
 
 候选表首次 `insert` 通过 `Arc::make_mut` 复制索引键与记录引用，未改记录继续共享；替换记录获得新 Arc。因而旧快照保持原状态，候选校验失败或写入失败也不会污染已发布版本。候选索引复制仍为 O(记录数)，不是持久树的 O(变更数) 更新；模型 payload 投影与已有 validator 的历史重建成本仍然存在。共享快照消除的是每次快照及候选表克隆隐式复制全部正文的路径，没有容量承诺。实现与对抗性验证见[已归档的 share-record-snapshots](../openspec/changes/archive/2026-10-26-share-record-snapshots/design.md)。
 
@@ -117,3 +118,10 @@ workflow/loop 的 `WorkflowContext::investigate` 使用角色的 `end` 对象 JS
 records 与默认提交位置在同一 session 锁内捕获，分页按终结提交位置和调用引用排序。cursor 绑定 session、调查、request 和固定提交位置；整个 JSON page 受字节限制，必要时将内联值改为引用，最小引用也放不下则返回 `fact-page-too-small`。不创建历史全量快照或第二份持久索引。
 
 `read_tool_value(investigation_ref, request_id, call_ref, ToolValueField::{Arguments,Evidence}, offset, max_bytes, until_commit)` 分片读取原 JSON UTF-8 字节，`max_bytes` 为 1..65536，返回 `{text,nextOffset,done,bytes,sha256}`。传递 page 的提交边界可阻止读取较新的调用；每片可按 `nextOffset` 继续还原完整 JSON。引用不是权限：page 与每个值读取复查所属主体、知识/工具来源及实际 `{name,arguments}` 的当前 read 授权。终态重启后也可读取，不触发执行授权、模型、工具或隐式恢复。附件沿原长度/hash 校验与阻塞文件隔离路径读取。
+
+
+## Timeline 与安全点
+
+interactive/workflow 在原 `publish_commit` 中保存完整提交节点及 current `{branchId, head}`。节点仅固定主 conversation 的必要版本，安全点另外固定原输入与 workflow checkpoint/progress；所有原调用仍保留原 owner。rewind 同批冻结原分支、建立新分支/history-base、选择 current 并保存 operationId 回执，确认后失效旧 epoch/观察 generation。新分支不启动 worker，workflow 的显式新接纳跳过 parse/initial 并采用新期限和额度。
+
+主 conversation 的新 history id 共享原序列前缀，旧请求的 history id/count/compaction/notes 不变。`timeline::Sequence` 用不可变 Arc 叶块与平衡节点做范围与稀疏查询；采用状态由冻结请求或 conversation 版本固定，不由消息 root 判等。完整重放仍校验原始引用和父子收尾；既有 Journal 整表候选复制与完整校验成本单独属于 D-J01。API、复杂度和验证边界见 [timeline-branches](timeline-branches.md)。

@@ -86,3 +86,6 @@ HTTP 使用 `node:http`，返回原生 Server；SSE 用异步迭代消费 `Sessi
 ToolCall 的原收尾记录新增结构化 `factStatus`/`reason` 和成功配对所在 `commitSeq`。公开 `ToolFact` 提供 `investigationRef`、`submissionId`、`callRef`、`name`、验证通过才有的 `arguments`、`outcome`、`code?`、`evidence?`、`isError?`、`commitSeq`。`outcome` 为 succeeded/failed/not-executed/cancelled/unknown；明确的 `isError` 证据与没有持久证据的外部结果未知分别记录；结果格式或大小超限也保留具体 code，但不据临时返回值声明已知结果。cancelled 表示取消收尾，不声明外部动作尚未发生。证据保留和成功配对分别表达；格式化失败或取消不会因为已有 evidence 变成 succeeded。完整性校验禁止改写已闭合 call，并验证调查终态只关联同一调查的成功 `end`。
 
 事实读取在授权等待前绑定既有不可变 Map 视图及提交序号，仅投影该边界已经闭合的 call，按 `(commitSeq, callRef)` 排序。没有新增历史快照、持久索引或查询账本。每页默认 50 条、最大 100 条；完整页 JSON 默认为 64 KiB，可配置 256..65536 字节，含 cursor 与边界元数据。ToolValue 读取返回 `{text, nextOffset, done, bytes, sha256}`，UTF-8 分片为 1..65536 字节，无法容纳一个完整字符时返回 `fact-page-too-small`，不会给出无进展分页。cursor 固定 session、submission、调查和提交边界；每次分页和值读取都复查当前来源及具体工具资源读取权。HTTP 未增加事实正文端点。
+
+
+Timeline 的历史可变记录版本由 `record-tree.ts` 的共享 AVL root 定位，Journal 的每个 head 只保留 root；消息索引位于 `history.ts`，由同批事实增量派生平衡分块序列和稀疏输入、停止说明、具体 evidence 引用。`session-records.timelinePoint/timelineIdle` 同时约束重放和运行时安全边界。既有整 Map 提交候选与全量不变量校验未被改写为增量校验，仍作为 D-J01 独立债务。

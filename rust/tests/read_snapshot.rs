@@ -168,9 +168,22 @@ async fn verify_snapshot(query: Query, change: Change) {
     let session = within(server.create_session("text", &session_id, principal))
         .await
         .unwrap();
-    let receipt = within(session.submit("q", json!({"prompt":"wait for model"})))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "q",
+            json!({"prompt":"wait for model"}),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(model_entered.notified()).await;
     authorizer.armed.store(true, Ordering::SeqCst);
     let query_session = session.clone();
@@ -184,7 +197,18 @@ async fn verify_snapshot(query: Query, change: Change) {
     within(read_entered.notified()).await;
     if matches!(change, Change::Cancel) {
         assert_eq!(
-            within(session.abort(None)).await.unwrap()["status"],
+            within(
+                session.abort(solaris_agent::CancelOptions {
+                    branch_id: session
+                        .view()
+                        .await
+                        .ok()
+                        .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                    turn_id: None
+                })
+            )
+            .await
+            .unwrap()["status"],
             "cancelled"
         );
     }

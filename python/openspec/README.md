@@ -8,6 +8,8 @@
 
 修改公开行为时先修改根 change，并逐语言安排实现与失败/恢复验收；Python 特有实现约束在此维护。语言局部规格校验通过不表示三语言完成，也不改变历史归档验收记录。
 
+[Timeline 原生实现](changes/archive/2026-10-27-implement-timeline-branches/proposal.md)已完成实现、共同验收并归档，约束合入 native-runtime；协程/线程发布、持久 treap 与分块索引的验证见[验收记录](../docs/validation.md)。
+
 从 `python/` 运行：
 
 ```sh

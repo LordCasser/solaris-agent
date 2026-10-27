@@ -124,3 +124,24 @@ end 当前工具授权的 8 个位置均有覆盖：出生检查，以及其后 
 最终 `cargo test --locked` **102 项**、`cargo test --locked --features mcp` **107 项**通过，均包含 3 项 compile-fail doctest；调查/事实文件分别为 22/23 项。`cargo build --locked --example server --example workflow_contract`、`cargo fmt --check`、Rust OpenSpec strict 与 Rust 范围 diff 检查通过。实际 `.crate` 解到源码目录之外后，公开 API 消费者默认 **2 项**、MCP **3 项**通过，覆盖取证后文本遗漏 end、接收反馈后用原工具结果完成及关闭重开幂等读取。
 
 这些是本地受控协议、权限暂停和完整提交前缀重放验证，没有新增真实模型服务、IAM 或业务 MCP 联调。共同 workflow/HTTP/SIGKILL 同轮结果由根 change 与实施矩阵记录。跨语言验收仍使用本项目 `target/` 的 examples，待根验收结束统一清理，保留锁文件与全局依赖缓存。
+
+## Timeline 分支与历史索引验证（2026-10-27）
+
+本轮承接根 `add-timeline-branch-rewind`，本地实现 change 为 [add-timeline-history-index](../openspec/changes/archive/2026-10-27-add-timeline-history-index/proposal.md)，现已完成共同验收并归档。公开 SDK 接纳/取消签名已改为显式 options；旧调用点和实际 crate consumer 同步迁移。版本仍为 0.1.0，不修改 provider/model 或 usage 的未来设计。
+
+根任务与实际代码证据对应如下，测试是受控验证：
+
+| 根任务 | 验证入口与实际断言 |
+|---|---|
+| 4.1 | `timeline::tests::balanced_append_shares_body_and_right_path_without_mutating_old_leaf`：4,095→4,096 追加只改变末叶/路径，至少 4,063 项仍由相同 Arc 子树共享；前缀分叉与旧快照保持原值。Journal read-only writer 故障测试同时验证候选消息索引/path 不发布。 |
+| 4.2 | `immutable_forks_receipts_fixed_pages_and_restart`：A1/A2/A3/A4→B4、固定旧分页、旧 requestId、CAS、同参原回执及重开；`workflow_checkpoint_continues_without_parse_initial_or_child_reexecution`：父 save 后点、busy、显式新 requestId、parse/initial 各一次、原 child 事实与四次实际受控模型派发。`packaged_timeline_api_forks_and_preserves_old_pages_after_restart` 从公开 crate API 再执行分叉/旧页/重开。 |
+| 4.3 | `cancelled_waiter_keeps_commit_ownership_and_close_waits_in_order` 现真实发布 interactive timeline/message index；`cancelled_rewind_publication_invalidates_generation_before_close_obtains_guard` 阻塞 switch publication、丢弃 awaiter、close 等待并验证 records/epoch/observer 同锁发布。`cancellation_authorized_before_switch_cannot_stop_new_branch` 验证旧授权等待取消不停止新输入。`cold_replay_rejects_forged_active_point_and_foreign_point_is_not_found` 与 `cold_replay_rejects_a_receipt_with_missing_operation_parameters` 验证完整损坏行拒绝。 |
+| 4.4 | 默认/MCP 全量回归、`cargo build --locked --examples`、actual `.crate` 源码外 consumer 默认及 MCP。consumer 明确执行 interactive rewind、旧分支游标、新后缀与重开，不只编译旧 API。根 HTTP 验收完成前保留 target，最终由根协调清理。 |
+| 4.5 | `compaction_projection_keeps_frozen_history_and_source_input` 固定旧请求与同消息 root 不同摘要采用；`compaction_notes_belong_to_original_half_open_range_and_do_not_replay_after_adoption` 使用 m0..m7、notes 1/2/4/8、[1,4) 和 S1→S2，证明右边界不入摘要、内部说明不独立重放、尾部说明各一次。`summary_refs_exclude_same_turn_calls_after_range_end`、`range_rejects_unclosed_and_unpaired_tool_batches` 固定原始调用范围与配对。recovery 的 saved-summary-result/adoption、cancel-before-adoption、frozen-summary-payload 测试保留并通过。 |
+| 4.6 / 5.5 | `sparse_aggregates_and_fixed_tail_do_not_expand_control_or_summary_prefix` 使用 16,384 条消息，固定四条尾部和一条稀疏输入读取均少于 40 个索引节点；`empty_branch_depth_and_control_commits_share_the_exact_message_root` 使用 256 层空别名及 4,096 项控制记录，消息 root Arc 与固定尾部访问计数不变。`source_authorization_excludes_sibling_suffix_but_retains_shared_tools` 对实际工具参数撤权，SDK 与真实 Axum/reqwest 的旧 input、messages 固定 head、SSE 均返回 200；旧 requestId 在切换前后使用原 branchId 仍返回 200 且不派发模型；当前受撤权 suffix 输入仍返回 403。兄弟后缀不影响新分支，原分支历史仍拒绝。 |
+
+这些计数仅针对消息索引范围定位和共享，不包含实际正文输出、必须保留输入、具体资源授权、候选 BTreeMap 复制或完整 Journal 校验。冷重建读取完整日志；没有启动快照或第二个索引文件。阻塞 publication 测试复用 rewind 实际使用的提交/发布函数，不伪称主机断电、真实 provider 或远端工具撤销验收。根脚本的三语言真实 HTTP/SSE 与本地假 provider 结果由根共同验收记录负责。
+
+最终代码验证通过：`cargo test --locked` 115 项（含 3 项 doctest），`cargo test --locked --features mcp` 120 项；`cargo build --locked --examples`、`cargo fmt --check`、Rust 范围 `git diff --check` 均通过。本地 OpenSpec strict 为 2/2，7 份新增/相关文档的本地相对链接检查通过。实际 crate 消费命令 `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 python3 rust/scripts/check-package.py` 通过默认 3 项、MCP 4 项，均包含公开 timeline 分叉/固定旧页/重开用例；consumer 在源码目录之外从实际 `.crate` 解包依赖，临时目录由脚本清理。
+
+额外对抗审查确认 rewind 目标即使没有工具来源也需独立 `read` 授权，`rewind_requires_target_read_even_without_tool_dependencies` 验证拒绝后 current 不变。未来性能债务 D-J01 保持独立；没有实测真实 provider/IAM/远端 MCP 或主机断电。旧版本数据卷只离线保留，不用新运行时隐式迁移。

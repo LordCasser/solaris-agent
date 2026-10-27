@@ -118,3 +118,43 @@ openspec validate --all --strict --no-interactive
 ```
 
 包验证仍从实际 sdist 构建 wheel，安装到源码外的干净 venv 并移除 PYTHONPATH。默认无 MCP 和 MCP extra 两条路径均通过新增的 text 纠正→native lookup→end 场景；三阶段调查共 7 次模型采样、3 次调查 lookup，父流程逐阶段读取事实并持久推进，终态重开只读不增加调用。MCP 路径仍为官方类型与受控 ClientSession，不代表真实远端 MCP、provider 或 IAM 联调。版本保持 `0.1.0`，没有正式发布。
+
+## 2026-10-27：timeline 分支、rewind 与共享上下文索引
+
+实现根 [add-timeline-branch-rewind](../../openspec/changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md) 的 Python 路径；本语言实现 change 为 [implement-timeline-branches](../openspec/changes/archive/2026-10-27-implement-timeline-branches/proposal.md)，已在父级完成跨语言复核后归档。版本保持 `0.1.0`，没有正式发布。内部日志新增不可变 node/history 与 branch/point/current/receipt，不提供旧卷迁移或格式兼容层；原卷离线保留，新目录运行本轮格式。
+
+`timeline.py` 使用持久 treap 保存记录版本，以最多 32 项叶块的平衡序列保存消息引用及路径。各完整 node 保留树 root，没有每 node 整份 dict 快照。消息历史索引、稀疏输入与具体调用查找从完整 JSONL 增量派生。候选版本供完整校验，文件线程确认后才发布；原 Journal 的整 dict 候选复制、完整校验和冷启动扫描仍属 D-J01，不把局部索引成本写成整个提交的复杂度。
+
+本轮 [test_timeline.py](../tests/test_timeline.py) 共 20 个用例（含 5 个回执参数化反例）。根任务证据对应如下：
+
+| 根任务 | 原生证据 |
+|---|---|
+| 3.1、3.2 | `test_branches_keep_old_payload_pages_receipts_and_rebuild`：A3/A4/B4、冻结分支再分叉、旧 requestId、CAS、原回执、固定页与旧 payload；`test_workflow_parent_safe_point_and_fresh_continuation_inherits_facts`：child end 未被父 save 采用时不发点、忙拒绝、取消后独立新 submission、不重跑 parse/initial、原 owner 与事实继承 |
+| 3.3 | `test_rewind_caller_cancellation_does_not_undo_thread_commit`：线程挂起时重复取消等待者仍确认原提交；`test_failed_rewind_append_never_publishes_candidate_and_repairs_tail`：半行失败不发布、faulted、重开修复后重试；`test_branch_authorization_excludes_sibling_and_cancel_race`：旧取消授权等待后切换、冻结精确 turn 重试、来源及完整参数撤权、旧输入/SSE/重复接纳固定边界。既有 `test_async_storage.py` 继续验证 close 等待在途线程和锁后复查；`test_process_durability.py`、`test_missing_end_correction.py` 的真实 SIGKILL 场景继续通过 |
+| 3.4 | 实际 sdist 构建 wheel，源码外全新 venv 分别安装默认依赖与 MCP extra，移除 PYTHONPATH；公开 consumer 完成 A1/A2→B2、固定旧分支页、回执重试、终态重开；既有三阶段调查和受控 MCP consumer 保留 |
+| 3.5 | `test_summary_notes_and_rolling_projection_use_original_gaps` 覆盖 from/内部/to/count 四种 notes；`test_same_message_root_separates_candidate_adoption_and_old_frozen_payload` 覆盖相同消息 root 的候选/采用状态、旧请求不漂移、采用前点不继承未来摘要、重开及摘要存在但原文丢失拒绝。既有 `test_compaction_recovery.py` 覆盖滚动摘要、原输入恰一次、工具闭合、在途摘要原 payload/期限恢复、候选已保存后无重复采样采用、取消后迟到候选不采用 |
+| 3.6、5.5 | `test_empty_forks_share_exact_version_and_sequence_allocations_are_bounded`：80 次空分叉始终同一 Version，不增加 node root；8192 项序列追加的分配数小于 `3*height+3`，末尾两项定位访问少于 `3*height`。`test_persistent_sequence_shared_tail_and_sparse_payload_reads`：5000 条历史、2 个保留输入、5 条固定尾部；实际模型投影读取不超过 10 条原消息、滚动范围选择不超过 6 条、下一摘要准备少于 20 条，不读取已替换的大段 assistant/tool 正文。`test_complete_path_oracle_matches_hot_and_cold_versions` 独立展开 JSONL parent 链逐版本比较热态索引及冷重建；`test_damaged_original_node_or_message_rejected_on_reopen` 验证原 node/message 缺失拒绝 |
+
+完整 JSONL 还注入活动 interactive turn 与未被父 save 采用的 child end 安全点，`test_forged_safe_points_into_active_turn_or_unadopted_child_fail_cold_replay` 均按 corrupt-session 拒绝。`test_malformed_rewind_receipt_rejected_by_cold_replay` 分别删除新 branchId、修改 pointId/operationId/from.head/commitSeq，均在重开拒绝；首次 node/branch 序号绑定实际批次，旧回执不依赖后来 current。`test_rewind_never_resumes_closed_or_read_only_runtime` 断言 rewind 只作目标 rewind/read 授权、保持 ready=false；新接纳仍须宿主显式 resume。`test_rewind_requires_current_read_even_when_target_has_no_tool_calls` 覆盖没有工具依赖时独立目标 read 权拒绝，不能仅以 rewind action 通过代替读取权。
+
+```sh
+cd python
+.venv/bin/python -m pytest -q tests
+# 209 passed in 7.13s
+openspec validate --all --strict --no-interactive
+# change/implement-timeline-branches 与 spec/native-runtime：2 passed
+.venv/bin/python scripts/check-package.py
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl
+.venv/bin/python scripts/check-package.py --mcp
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl (with MCP extra)
+```
+
+[共同 HTTP fixture](../scripts/timeline-contract-server.py) 只装配公开 SDK/HTTP。父级独立执行根 `scripts/check-timeline-contract.py` 的真实本地 HTTP/SSE、受控 provider、workflow 续行、进程 SIGKILL、滚动压缩与分叉比较；其最终跨语言结果由根验收记录维护。以上原生测试与本地 fixture 不代表真实 provider、远端业务 MCP、真实 IAM 或主机断电验收。
+
+### SDK/HTTP 基础读取门补充
+
+`test_http_fixed_prefix_reads_do_not_authorize_revoked_suffix` 使用真实 aiohttp HTTP/SSE adapter：先保存公共 prefix，再执行 suffix 的 secret 来源工具，撤销该来源及具体参数的读取权。重新打开 SDK 句柄、HTTP 原输入、原输入 SSE、固定 head/untilCommit 消息页及旧 requestId 重试均成功；suffix 输入/SSE、完整消息和当前 session view 仍返回 403。另分别拒绝基础 read 和错误 owner，固定 prefix 也必须 403。
+
+句柄打开仅检查 owner 和锁定 knowledge 的基础 read，不预先授权当前分支全部工具闭包。HTTP 不再使用仅 owner 的 access=None 绕行；取消仍使用独立 cancel 权。view 按当前完整范围、input/SSE/重复接纳按原输入固定范围、messages/safe-points 按捕获版本、facts 按原调查和逐调用完整参数完成具体读取授权。messages 不先调用 view 探测类型，SSE 的首事件、每次写入与心跳都重新检查原 requestId。
+
+本次改动后全量 209 项通过（7.13 秒），默认依赖与 MCP extra 的实际 sdist→wheel 源码外 consumer 均重新通过；日志 `/tmp/solaris-python-timeline-http-scope-package.log`。该 HTTP 测试仍为本地受控 provider/IAM 回调，不代表真实外部服务权限联调。

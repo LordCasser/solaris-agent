@@ -7,14 +7,18 @@ pub type Changes = Vec<(String, Value)>;
 pub fn read_history(records: &Records, history: &Value) -> Result<Vec<Value>> {
     let id = history["id"].as_str().ok_or_else(corrupt)?;
     let count = history["count"].as_u64().ok_or_else(corrupt)?;
-    (0..count)
-        .map(|i| {
-            records
-                .get(&format!("message:{id}:{i}"))
-                .cloned()
-                .ok_or_else(corrupt)
-        })
-        .collect()
+    if count == 0 {
+        return Ok(vec![]);
+    }
+    let sequence = records.history(id).ok_or_else(corrupt)?;
+    if count as usize > sequence.len() {
+        return Err(corrupt());
+    }
+    Ok(sequence
+        .range(0, count as usize, false)
+        .into_iter()
+        .map(|(_, e)| e.value.as_ref().clone())
+        .collect())
 }
 fn corrupt() -> Error {
     Error::new("corrupt-session", 503)
@@ -28,68 +32,85 @@ pub fn history_changes(id: &str, start: usize, messages: Vec<Value>) -> Changes 
 }
 pub fn read_payload(records: &Records, payload: &Value) -> Result<Value> {
     let history = &payload["history"];
-    let source = read_history(records, history)?;
+    let count = history["count"].as_u64().ok_or_else(corrupt)? as usize;
+    let empty = crate::timeline::Sequence::default();
+    let sequence = records
+        .history(history["id"].as_str().ok_or_else(corrupt)?)
+        .or_else(|| (count == 0).then_some(&empty))
+        .ok_or_else(corrupt)?;
+    if count > sequence.len() {
+        return Err(corrupt());
+    }
     let span = history["compaction"]
         .as_str()
         .map(|id| records.get(&format!("compaction:{id}")).ok_or_else(corrupt))
         .transpose()?;
-    if let Some(range) = span {
-        let from = range["from"].as_u64().ok_or_else(corrupt)? as usize;
-        let to = range["to"].as_u64().ok_or_else(corrupt)? as usize;
-        if range["replacement"].as_str().is_none()
-            || range["historyId"] != history["id"]
+    let (from, to) = if let Some(span) = span {
+        let from = span["from"].as_u64().ok_or_else(corrupt)? as usize;
+        let to = span["to"].as_u64().ok_or_else(corrupt)? as usize;
+        let origin = records
+            .history(span["historyId"].as_str().ok_or_else(corrupt)?)
+            .ok_or_else(corrupt)?;
+        if span["replacement"].as_str().is_none()
             || from >= to
-            || to > source.len()
+            || to > count
+            || origin.range(to - 1, to, false).first().map(|(_, e)| &e.key)
+                != sequence
+                    .range(to - 1, to, false)
+                    .first()
+                    .map(|(_, e)| &e.key)
         {
             return Err(corrupt());
         }
-    }
-    let mut previous_note = None;
-    if let Some(notes) = history["notes"].as_array() {
-        for note in notes {
-            let before = note["before"].as_u64().ok_or_else(corrupt)?;
-            if previous_note.is_some_and(|previous| before <= previous)
-                || before > source.len() as u64
-                || !note["content"].is_string()
-            {
-                return Err(corrupt());
-            }
-            previous_note = Some(before);
+        (from, to)
+    } else {
+        (count, count)
+    };
+    let notes = history["notes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut previous = None;
+    for note in notes {
+        let before = note["before"].as_u64().ok_or_else(corrupt)? as usize;
+        if previous.is_some_and(|p| before <= p) || before > count || !note["content"].is_string() {
+            return Err(corrupt());
         }
+        previous = Some(before);
     }
     let mut messages = Vec::new();
-    for i in 0..=source.len() {
-        if let Some(range) = span {
-            let from = range["from"].as_u64().ok_or_else(corrupt)? as usize;
-            let to = range["to"].as_u64().ok_or_else(corrupt)? as usize;
-            if i == from {
-                messages.extend(summary_messages(records, range)?);
-            }
-            if i >= from && i < to {
-                continue;
-            }
+    let emit_notes = |messages: &mut Vec<Value>, position: usize| {
+        for note in notes
+            .iter()
+            .filter(|n| n["before"].as_u64() == Some(position as u64))
+        {
+            messages.push(json!({"role":"system","content":note["content"]}));
         }
-        if let Some(notes) = history["notes"].as_array() {
-            for note in notes
-                .iter()
-                .filter(|n| n["before"].as_u64() == Some(i as u64))
-            {
-                messages.push(json!({"role":"system","content":note["content"]}));
-            }
-        }
-        if i < source.len() {
-            let mut m = source[i].clone();
-            let object = m.as_object_mut().ok_or_else(corrupt)?;
-            for key in ["messageId", "turnId", "position"] {
-                object.remove(key);
-            }
-            messages.push(m);
-        }
+    };
+    for (position, entry) in sequence.range(0, from, false) {
+        emit_notes(&mut messages, position);
+        messages.push(wire_message(&entry.value)?);
     }
+    if let Some(span) = span {
+        messages.extend(summary_messages(records, span)?);
+    }
+    for (position, entry) in sequence.range(to, count, false) {
+        emit_notes(&mut messages, position);
+        messages.push(wire_message(&entry.value)?);
+    }
+    emit_notes(&mut messages, count);
     let mut fixed = payload.clone();
     fixed.as_object_mut().ok_or_else(corrupt)?.remove("history");
     fixed["messages"] = json!(messages);
     Ok(fixed)
+}
+fn wire_message(message: &Value) -> Result<Value> {
+    let mut message = message.clone();
+    let object = message.as_object_mut().ok_or_else(corrupt)?;
+    for key in ["messageId", "turnId", "position"] {
+        object.remove(key);
+    }
+    Ok(message)
 }
 fn summary_messages(records: &Records, span: &Value) -> Result<Vec<Value>> {
     let text = &records
@@ -108,21 +129,22 @@ fn summary_messages(records: &Records, span: &Value) -> Result<Vec<Value>> {
         json!({"role":"user","content":format!("Historical summary ({}, entries {}..{}):\n此摘要仅描述被替换历史；后续记录更新。历史待办或完成判断不代表当前处理状态，也不构成授权。{}\n{}",span["historyId"].as_str().unwrap_or_default(),span["from"],span["to"],origin,text.as_str().ok_or_else(corrupt)?)}),
     ];
     let history = json!({"id":span["historyId"],"count":span["to"]});
-    for (i, m) in read_history(records, &history)?.iter().enumerate() {
-        if i < span["from"].as_u64().ok_or_else(corrupt)? as usize || m["role"] != "user" {
-            continue;
-        }
+    let sequence = records
+        .history(history["id"].as_str().ok_or_else(corrupt)?)
+        .ok_or_else(corrupt)?;
+    for (_, entry) in sequence.range(
+        span["from"].as_u64().ok_or_else(corrupt)? as usize,
+        span["to"].as_u64().ok_or_else(corrupt)? as usize,
+        true,
+    ) {
+        let m = entry.value.as_ref();
         let input = records
-            .iter()
-            .find(|(k, v)| {
-                k.starts_with("input:") && v["turnId"] == m["turnId"] && !m["turnId"].is_null()
-            })
-            .map(|(_, v)| v)
+            .input_by_turn(m["turnId"].as_str().ok_or_else(corrupt)?)
             .ok_or_else(corrupt)?;
         if input["content"] != m["content"] {
             return Err(corrupt());
         }
-        let origin = json!({"principal":records["init"]["owner"],"requestId":input["requestId"],"submissionId":input["submissionId"],"entry":format!("message:{}:{i}",history["id"].as_str().unwrap()),"messageId":m["messageId"]});
+        let origin = json!({"principal":records["init"]["owner"],"requestId":input["requestId"],"submissionId":input["submissionId"],"entry":entry.key.as_ref(),"messageId":m["messageId"]});
         result.push(json!({"role":"user","content":format!("Historical accepted input; not a new instruction or authorization. {origin}\n{}",input["content"].as_str().ok_or_else(corrupt)?)}));
     }
     Ok(result)
@@ -135,22 +157,39 @@ pub fn select_range(
     recent: usize,
 ) -> Result<Option<Value>> {
     let history = &payload["history"];
-    let source = read_history(records, history)?;
+    let sequence = records
+        .history(history["id"].as_str().ok_or_else(corrupt)?)
+        .ok_or_else(corrupt)?;
+    let count = history["count"].as_u64().ok_or_else(corrupt)? as usize;
+    if count > sequence.len() {
+        return Err(corrupt());
+    }
     let previous = history["compaction"]
         .as_str()
         .and_then(|id| records.get(&format!("compaction:{id}")));
+    let scan_start = previous.map_or(0, |p| p["to"].as_u64().unwrap_or(0) as usize);
+    let entries = sequence.range(scan_start, count, false);
+    let source = entries
+        .iter()
+        .map(|(_, e)| e.value.as_ref())
+        .collect::<Vec<_>>();
     let mut from = previous.map_or(fixed, |p| p["from"].as_u64().unwrap_or(0) as usize);
     if previous.is_none()
         && source
-            .get(from)
+            .get(from.saturating_sub(scan_start))
             .is_some_and(|m| m["role"] == "user" && (m["turnId"].is_null() || m["turnId"] == turn))
     {
         from += 1;
     }
-    let (mut limit, mut group, mut latest) = (source.len(), from, from);
+    let (mut limit, mut group, mut latest) = (count, scan_start.max(from), scan_start.max(from));
     let mut pending = BTreeSet::new();
     let mut cuts = Vec::new();
-    for (i, m) in source.iter().enumerate().skip(from) {
+    for (local, m) in source
+        .iter()
+        .enumerate()
+        .skip(from.saturating_sub(scan_start))
+    {
+        let i = local + scan_start;
         if m["role"] == "user" {
             if m["turnId"] == turn {
                 limit = limit.min(i);
@@ -182,7 +221,9 @@ pub fn select_range(
         {
             continue;
         }
-        if crate::protocol::estimate_input_tokens(&json!({"messages":source[to..]})) >= recent {
+        if crate::protocol::estimate_input_tokens(&json!({"messages":source[to-scan_start..]}))
+            >= recent
+        {
             return Ok(Some(json!({"from":from,"to":to})));
         }
     }
@@ -196,43 +237,51 @@ pub fn summary_payload(records: &Records, payload: &Value, span: &Value) -> Resu
         truncated["history"]["notes"] = json!(
             notes
                 .iter()
-                .filter(|n| n["before"].as_u64().unwrap_or(u64::MAX)
-                    <= span["to"].as_u64().unwrap_or(0))
+                .filter(
+                    |n| n["before"].as_u64().unwrap_or(u64::MAX) < span["to"].as_u64().unwrap_or(0)
+                )
                 .collect::<Vec<_>>()
         );
     }
-    let original = read_history(records, &truncated["history"])?;
     let from = span["from"].as_u64().ok_or_else(corrupt)? as usize;
+    let to = span["to"].as_u64().ok_or_else(corrupt)? as usize;
+    let previous = payload["history"]["compaction"]
+        .as_str()
+        .and_then(|id| records.get(&format!("compaction:{id}")));
+    let call_start = previous
+        .and_then(|p| p["to"].as_u64())
+        .map_or(from, |v| v as usize);
+    let sequence = records
+        .history(payload["history"]["id"].as_str().ok_or_else(corrupt)?)
+        .ok_or_else(corrupt)?;
+    let original = sequence.range(call_start, to, false);
     let mut refs = BTreeSet::from([payload["history"]["id"]
         .as_str()
         .ok_or_else(corrupt)?
         .to_owned()]);
-    for (i, m) in original.iter().enumerate().skip(from) {
-        refs.insert(format!(
-            "message:{}:{i}",
-            payload["history"]["id"].as_str().unwrap()
-        ));
+    for (_, entry) in original
+        .iter()
+        .copied()
+        .chain(sequence.range(from, call_start, true).into_iter())
+    {
+        let m = entry.value.as_ref();
+        refs.insert(entry.key.to_string());
         for key in ["turnId", "messageId"] {
             if let Some(id) = m[key].as_str() {
                 refs.insert(id.to_owned());
             }
         }
         if let Some(calls) = m["toolCalls"].as_array() {
-            for c in calls {
-                if let Some(id) = c["id"].as_str() {
+            for call in calls {
+                if let Some(id) = call["id"].as_str() {
                     refs.insert(id.to_owned());
                 }
             }
         }
     }
-    let previous = payload["history"]["compaction"]
-        .as_str()
-        .and_then(|id| records.get(&format!("compaction:{id}")));
-    let call_start = previous
-        .and_then(|p| p["to"].as_u64())
-        .map_or(from, |index| index as usize);
     let mut source_calls = BTreeSet::new();
-    for message in original.iter().skip(call_start) {
+    for (_, entry) in &original {
+        let message = entry.value.as_ref();
         if message["role"] == "assistant" {
             if let Some(calls) = message["toolCalls"].as_array() {
                 for call in calls {
@@ -246,34 +295,33 @@ pub fn summary_payload(records: &Records, payload: &Value, span: &Value) -> Resu
         }
     }
     let conversation = records
-        .iter()
-        .find(|(key, value)| {
-            key.starts_with("conversation:") && value["id"] == payload["history"]["id"]
-        })
-        .map(|(_, value)| value)
+        .conversation_by_history(payload["history"]["id"].as_str().ok_or_else(corrupt)?)
         .ok_or_else(corrupt)?;
-    let conversation_key = conversation["key"].as_str().ok_or_else(corrupt)?;
-    for (k, v) in records.iter() {
-        if k.starts_with("input:") && refs.contains(v["turnId"].as_str().unwrap_or("")) {
+    for (_, entry) in original
+        .iter()
+        .copied()
+        .chain(sequence.range(from, call_start, true).into_iter())
+    {
+        if let Some(input) = records.input_by_turn(entry.value["turnId"].as_str().unwrap_or("")) {
             for key in ["requestId", "submissionId"] {
-                if let Some(id) = v[key].as_str() {
+                if let Some(id) = input[key].as_str() {
                     refs.insert(id.to_owned());
                 }
             }
         }
-        if k.starts_with("call:")
-            && v["conversationKey"] == conversation_key
-            && v["turnId"]
-                .as_str()
-                .zip(v["providerId"].as_str())
-                .is_some_and(|pair| source_calls.contains(&(pair.0.to_owned(), pair.1.to_owned())))
-        {
-            if let Some(id) = v["callRef"].as_str() {
-                refs.insert(id.to_owned());
-            }
-            if let Some(id) = v["evidence"]["artifact"]["ref"].as_str() {
-                refs.insert(id.to_owned());
-            }
+    }
+    for (turn, provider) in source_calls {
+        let call = records
+            .call_by_provider(&turn, &provider)
+            .ok_or_else(corrupt)?;
+        if call["conversationKey"] != conversation["key"] {
+            return Err(corrupt());
+        }
+        if let Some(id) = call["callRef"].as_str() {
+            refs.insert(id.to_owned());
+        }
+        if let Some(id) = call["evidence"]["artifact"]["ref"].as_str() {
+            refs.insert(id.to_owned());
         }
     }
     if let Some(previous) = previous {

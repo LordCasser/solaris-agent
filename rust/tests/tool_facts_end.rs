@@ -235,7 +235,21 @@ async fn run(server: &AgentServer) -> (solaris_agent::Session, Value) {
         .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
         .await
         .unwrap();
-    let r = s.submit("run", json!("work")).await.unwrap();
+    let r = s
+        .submit(
+            "run",
+            json!("work"),
+            solaris_agent::InputOptions {
+                branch_id: s
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), r.wait())
         .await
         .unwrap()
@@ -696,7 +710,21 @@ async fn loop_round_uses_the_same_end_contract() {
         .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
         .await
         .unwrap();
-    let r = s.submit("run", json!("work")).await.unwrap();
+    let r = s
+        .submit(
+            "run",
+            json!("work"),
+            solaris_agent::InputOptions {
+                branch_id: s
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), r.wait())
         .await
         .unwrap()
@@ -707,7 +735,16 @@ async fn loop_round_uses_the_same_end_contract() {
         flow.results.lock().unwrap()[0]["candidate"]["value"]["answer"],
         "loop answer"
     );
-    s.abort(None).await.unwrap();
+    s.abort(solaris_agent::CancelOptions {
+        branch_id: s
+            .view()
+            .await
+            .ok()
+            .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+        turn_id: None,
+    })
+    .await
+    .unwrap();
     server.close().await.unwrap();
 }
 
@@ -733,12 +770,35 @@ async fn stop_and_end_revocation_after_evidence_preserve_evidence_without_succes
             .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
             .await
             .unwrap();
-        let submission = s.submit("run", json!("work")).await.unwrap();
+        let submission = s
+            .submit(
+                "run",
+                json!("work"),
+                solaris_agent::InputOptions {
+                    branch_id: s
+                        .view()
+                        .await
+                        .ok()
+                        .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(5), auth.entered.notified())
             .await
             .unwrap();
         if cancel {
-            s.abort(None).await.unwrap();
+            s.abort(solaris_agent::CancelOptions {
+                branch_id: s
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                turn_id: None,
+            })
+            .await
+            .unwrap();
         } else {
             auth.deny_end.store(true, Ordering::SeqCst);
             auth.release.notify_one();
@@ -859,7 +919,21 @@ async fn unknown_end_authorization_blocks_until_explicit_resume_with_original_in
         .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
         .await
         .unwrap();
-    let first = s.submit("run", json!("work")).await.unwrap();
+    let first = s
+        .submit(
+            "run",
+            json!("work"),
+            solaris_agent::InputOptions {
+                branch_id: s
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), auth.unknown_seen.notified())
         .await
         .unwrap();
@@ -899,7 +973,21 @@ async fn unknown_end_authorization_blocks_until_explicit_resume_with_original_in
     };
     let original = saved_input(&journal);
     auth.unknown_end.store(false, Ordering::SeqCst);
-    let duplicate = s.submit("run", json!("changed")).await.unwrap();
+    let duplicate = s
+        .submit(
+            "run",
+            json!("changed"),
+            solaris_agent::InputOptions {
+                branch_id: s
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     assert!(!duplicate.created);
     assert_eq!(first.input["commitSeq"], duplicate.input["commitSeq"]);
     assert_eq!(first.input["requestId"], duplicate.input["requestId"]);
@@ -947,7 +1035,18 @@ async fn interactive_spoofed_end_remains_an_unregistered_tool() {
         .await
         .unwrap();
     let r = s
-        .submit("run", json!("work"))
+        .submit(
+            "run",
+            json!("work"),
+            solaris_agent::InputOptions {
+                branch_id: s
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap()
         .wait()
@@ -1003,7 +1102,21 @@ async fn child_deadline_wins_when_final_end_authorization_returns_late() {
         .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
         .await
         .unwrap();
-    let submission = s.submit("run", json!("work")).await.unwrap();
+    let submission = s
+        .submit(
+            "run",
+            json!("work"),
+            solaris_agent::InputOptions {
+                branch_id: s
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), auth.entered.notified())
         .await
         .unwrap();
@@ -1045,7 +1158,21 @@ async fn denial_at_the_final_pairing_check_pairs_end_before_failing_parent() {
         .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
         .await
         .unwrap();
-    let submission = s.submit("run", json!("work")).await.unwrap();
+    let submission = s
+        .submit(
+            "run",
+            json!("work"),
+            solaris_agent::InputOptions {
+                branch_id: s
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), auth.entered.notified())
         .await
         .unwrap();
@@ -1153,7 +1280,21 @@ async fn every_end_authorization_checkpoint_pairs_denial_or_blocks_unknown() {
                 .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
                 .await
                 .unwrap();
-            let submission = s.submit("run", json!("work")).await.unwrap();
+            let submission = s
+                .submit(
+                    "run",
+                    json!("work"),
+                    solaris_agent::InputOptions {
+                        branch_id: s
+                            .view()
+                            .await
+                            .ok()
+                            .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
             tokio::time::timeout(Duration::from_secs(5), auth.entered.notified())
                 .await
                 .unwrap();
@@ -1505,7 +1646,21 @@ async fn correction_commit_obeys_cancel_close_child_deadline_and_current_authori
             .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
             .await
             .unwrap();
-        let submission = session.submit("run", json!("work")).await.unwrap();
+        let submission = session
+            .submit(
+                "run",
+                json!("work"),
+                solaris_agent::InputOptions {
+                    branch_id: session
+                        .view()
+                        .await
+                        .ok()
+                        .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(5), auth.entered.notified())
             .await
             .unwrap();
@@ -1518,7 +1673,17 @@ async fn correction_commit_obeys_cancel_close_child_deadline_and_current_authori
         );
         match mode {
             "cancel" => {
-                session.abort(None).await.unwrap();
+                session
+                    .abort(solaris_agent::CancelOptions {
+                        branch_id: session
+                            .view()
+                            .await
+                            .ok()
+                            .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                        turn_id: None,
+                    })
+                    .await
+                    .unwrap();
             }
             "close" => {
                 server.close().await.unwrap();
@@ -1728,7 +1893,21 @@ async fn child_deadline_precedes_denied_or_unknown_authorization_at_saved_result
                 .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
                 .await
                 .unwrap();
-            let submission = session.submit("run", json!("work")).await.unwrap();
+            let submission = session
+                .submit(
+                    "run",
+                    json!("work"),
+                    solaris_agent::InputOptions {
+                        branch_id: session
+                            .view()
+                            .await
+                            .ok()
+                            .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
             let sid = session.session_id();
             let path = journal_path(&dir, &sid);
             let (server, session, expected_calls) = if boundary == "sample" {

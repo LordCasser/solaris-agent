@@ -69,7 +69,7 @@ const channel = defineGenerationChannel({
 
 generation 默认输入为非空字符串。自定义 JSON 输入须同时配置 `parseInput` 和 `renderInput`；`readOutput` 返回 JSON。三个函数均为同步、无外部副作用的部署代码。接纳前完成输入解析，恢复使用已保存的解析结果；已保存模型回答但未完成校验时，可重新执行输出校验。generation 仍拒绝 tools、skills 和交互输入 mode。
 
-`createAgentServer` 接受 channel、endpoint、工具定义、数据目录、实现摘要、`authorize` 和 `resolveCredential`。`authorize` 分别处理 create/read/execute/cancel/tool，并检查传入的主体、channel、材料来源及模型范围；执行与正文读取都必须检查材料权限。返回 `unknown` 或抛错代表权限暂不可确认。取消检查不依赖材料正文读取权。BYOK 解析函数只返回当前密钥，不将密钥保存到快照。
+`createAgentServer` 接受 channel、endpoint、工具定义、数据目录、实现摘要、`authorize` 和 `resolveCredential`。`authorize` 分别处理 create/read/execute/cancel/tool/rewind，并检查传入的主体、channel、材料来源及模型范围；执行与正文读取都必须检查材料权限。返回 `unknown` 或抛错代表权限暂不可确认。取消检查不依赖材料正文读取权。BYOK 解析函数只返回当前密钥，不将密钥保存到快照。
 
 宿主完成认证后使用所得 principal 调用 SDK，不从业务正文取得身份：
 
@@ -86,11 +86,11 @@ for await (const event of reopened.watch({ requestId: 'question-1', signal })) {
 }
 ```
 
-`sessionId` 是调用方生成的标准小写 UUID，`requestId` 在 session 内唯一。相同 requestId 返回原输入，不采用重试正文；generation/workflow 的新业务输入使用新 session，interactive 在同一 session 用新 requestId 继续对话；loop 只接受一个外部启动输入，后续由服务生成独立输入。`wait({signal})` 和 `watch({signal})` 的 signal 只停止观察。业务取消可调用 `session.abort()`；interactive 可用 `session.abort({turnId})` 只取消指定 turn。宿主的 `session.close()` / `core.close()` 只关闭本地调用，保留恢复检查点，丢弃旧观察尚未交付的缓冲。
+`sessionId` 是调用方生成的标准小写 UUID，`requestId` 在 session 内唯一。相同 requestId 返回原输入，不采用重试正文；generation 的新业务输入使用新 session；workflow 的首次业务输入按分支接纳，分叉后用新 requestId 显式 continuation；interactive 在同一 session 用新 requestId 继续对话；loop 只接受一个外部启动输入，后续由服务生成独立输入。`wait({signal})` 和 `watch({signal})` 的 signal 只停止观察。generation/loop 业务取消调用 `session.abort()`；interactive/workflow 必须传 `session.abort({branchId})`，interactive 可用 `session.abort({branchId,turnId})` 只取消指定 turn。宿主的 `session.close()` / `core.close()` 只关闭本地调用，保留恢复检查点，丢弃旧观察尚未交付的缓冲。
 
 session.close 后仍可显式 resume，新恢复不采用关闭前尚未结束的检查。未提交输入不能沿旧调用继续接纳；已经保存的输入保留接纳回执和原期限，旧调用不能重新挂上计时器。core.close 后原服务及其句柄失效，包括读取、原 ID 重试和观察；并发 close 等待同一清理结果，单个 session 清理出错不跳过其他 session。全部清理结束后再释放卷占用，由新的服务实例打开，旧 Journal 不能重新开启写入。
 
-HTTP 路径和状态码见[接口表](../../docs/design/service/02-api.md#22-http-资源和状态)。四类 channel 共用 session、inputs 和 cancellations 路由；interactive 另外提供 `GET .../messages`。创建正文为 `{}`，输入正文为 `{requestId, content}`，interactive 可附 `mode: "followUp"`，取消正文可带 `turnId`；首次创建 201，首次接纳 202，原 ID 重试 200。没有独立 workflow 或 HTTP resume 接口。
+HTTP 路径和状态码见[接口表](../../docs/design/service/02-api.md#22-http-资源和状态)。四类 channel 共用 session、inputs 和 cancellations 路由；interactive 另外提供 `GET .../messages`。创建正文为 `{}`，generation/loop 输入正文为 `{requestId, content}`；interactive/workflow 增加必需 branchId，分叉 workflow 续行使用 `{requestId,branchId,continuation:true}`。interactive 可附 `mode: "followUp"`，取消正文可带 `turnId`；首次创建 201，首次接纳 202，原 ID 重试 200。没有独立 workflow 或 HTTP resume 接口。
 
 ## 交互式对话
 
@@ -111,18 +111,19 @@ const channel = defineInteractiveChannel({
 });
 
 const chat = await core.createSession({ channel: 'chat', sessionId, principal });
-const first = await chat.submit({ requestId: 'q1', content: '调查这个账号' });
-const second = await chat.submit({ requestId: 'q2', content: '再检查关联账号', mode: 'followUp' });
+const branchId = (await chat.view()).branch!.branchId;
+const first = await chat.submit({ branchId, requestId: 'q1', content: '调查这个账号' });
+const second = await chat.submit({ branchId, requestId: 'q2', content: '再检查关联账号', mode: 'followUp' });
 const result = await second.wait();
 ```
 
 `tools` 是 channel 的工具上限，`conversation.tools` 选择主对话可调用的工具，`modelTools` 可进一步限制模型可见项。公开消息只说明工具响应已保存，不包含工具参数或证据正文；已保存证据仍按 session 的来源权限整体检查。interactive 的每个输入视图包括 `delivery`、服务计算的 `deadlineAt` 和绑定后的 `turnId`；queued 尚未绑定 turn。每个输入和 turn 均沿用原期限，入队、刷新或重连不会延长它。
 
-刷新后用原 `sessionId` 打开 session，并用 `requestId` 查输入或恢复观察。服务启动时由可信宿主调用 `core.recover()`；实现或权限暂不可用时，修复后由宿主显式调用 `session.resume()`。HTTP 查询和重新登录只读取状态，不恢复执行。`session.abort({turnId})` 作用于指定 interactive turn；旧 turn 已终结时重试返回原状态，不会停止后续 turn。
+刷新后用原 `sessionId` 打开 session，并用 `requestId` 查输入或恢复观察。服务启动时由可信宿主调用 `core.recover()`；实现或权限暂不可用时，修复后由宿主显式调用 `session.resume()`。HTTP 查询和重新登录只读取状态，不恢复执行。`session.abort({branchId,turnId})` 作用于指定 interactive turn；旧 turn 已终结时重试返回原状态，不会停止后续 turn。
 
 `session.watch({requestId, signal})` 对 interactive 返回包含 `type`、`input` 的事件。snapshot 明确带 `partial`：当前临时正文或 `null`；`delta` 是临时片段，`message` 是已提交正文，`result` 是输入处理终态。输入视图和正文分别合并：输入按 `requestId`、对话按 `turnId`，持久消息按 `messageId` 与 `position`。消息写入后会清空对应 partial；断连或进程重启后只以新 snapshot 的 partial 为准，不把旧临时正文恢复成消息。HTTP SSE 的 `data` 对四类 channel 都发送与 SDK 相同的事件对象；共同字段为 `type`、`input`，interactive 按事件附带 `partial`、`delta` 或 `message`。
 
-历史通过 `session.messages({untilCommit, limit, cursor})` 或 `GET .../messages?untilCommit=...&limit=...&cursor=...` 分页读取。第一页省略 `untilCommit` 时采用当前完整提交边界；返回的 cursor 固定该边界和位置，后续页继续使用同一 `untilCommit`。重连或切换正文观察时，先接收新 snapshot，以其 `input.commitSeq` 作为 `untilCommit` 补齐历史；按 message ID 合并并按原 position 排序。`commitSeq` 表示状态读取边界，不代表此前消息已经全部收到。
+历史通过 `session.messages({branchId, head, untilCommit, limit, cursor})` 或 `GET .../messages?untilCommit=...&limit=...&cursor=...` 分页读取。第一页省略 `untilCommit` 时采用当前完整提交边界；返回的 cursor 固定该边界和位置，后续页继续使用同一 `untilCommit`。重连或切换正文观察时，先接收新 snapshot，以其 `input.branchId`、`input.historyHead` 和 `input.commitSeq` 固定分支、head 和 untilCommit 补齐历史；按 message ID 合并并按原 position 排序。`commitSeq` 表示状态读取边界，不代表此前消息已经全部收到。
 
 失败或取消决定与当时 queued 输入的 discarded 同批保存；这些输入没有回答，也不自动恢复。单项排队到期只丢弃该项。停止收尾后可按当前权限接纳新输入，原已纳入消息和配对停止回执仍进入下一 turn；服务从已保存 turn 状态补充停止说明，不采用旧候选或 partial，不把旧目标自动续作待办。取消回执归属停止提交时的目标，即使返回前已有新输入也不改用新输入的状态。
 
@@ -360,3 +361,33 @@ end 的 evidence、配对回执、batch 清理、调查终态、父流程 candid
 [missing-end.test.ts](../test/missing-end.test.ts) 新增 22 个受控场景：取证前后文本纠正、复用证据、多次及空正文、最后模型名额、stop 夹工具、原结果/纠正历史/下一冻结请求三个重开边界、授权未知与撤权、取消和关闭期间的异步授权、调查提前到期、保存结果返回和采用两个授权位置的到期与拒绝/未知组合、已完成子调查到期后的父恢复、实际历史压缩、完整预算失败、loop 继承及旧终态不复活。重开测试使用真实已提交 JSONL 前缀，沿用现有故障注入方式，不将其记为新的 SIGKILL 验证。
 
 本轮 `npm test` 227/227、`npm run check` 和 `npm run test:package` 1/1 通过；包消费者增加 native 工具成功后普通文本 stop、反馈及 end 场景，确认取证只执行一次，后续直接报告请求及重开结果保持原行为。共同 runner 从实际 payload 投影纠正历史，并接受原 channel limits，供根共同 fixture 比较；`python scripts/check-workflow-contract.py typescript` 15/15 场景通过。以上为受控模型、本地文件与真实 tarball 消费验证，未新增真实 provider 或业务 MCP 联调。
+
+
+## 2026-10-27 Timeline 分支与历史索引
+
+interactive/workflow 提供 `safePoints({branchId?,limit?,cursor?})` 和 `rewind({operationId,pointId,expectedHead:{branchId,head}})`。安全点保留原出生分支；页面与消息游标固定读取分支/head/物理上界。rewind 只创建等待输入的新分支，不调用模型或 workflow initial/advance；忙时先通过原取消入口完成本地收尾。workflow 新分支通过 `submit({requestId,branchId,continuation:true})` 从种子 checkpoint 继续，解析值、原事实 owner 与原终态不改，新期限和预算独立。
+
+本地受控验证：`npm test` **242/242**，`npm run check` 通过。新增 timeline 测试覆盖两次分叉、冻结 A3/A4/B4 与原输入/游标、workflow 种子事实和 parse/initial 恰一次、CAS/授权等待/旧取消、外来点和完整行伪造安全点、部分行及完整行丢回执、摘要内分叉与再次压缩、notes 的 from/内部/to/count、兄弟分支复用 provider ID 和冷重建。
+
+索引计数使用 8192 条原消息：追加分配少于 30 个序列节点，固定末页读取 4 条正文且访问少于 25 个索引节点；覆盖区间只有一条外部输入时，稀疏读取只访问该正文。64 次空分叉不分配消息块，固定空页不读取正文；重开取得相同 current 与安全点。这些是消息索引的计数，不是整 session 提交或冷启动性能保证。Journal 整 Map 候选与全量校验仍是 D-J01。
+
+`npm run test:package` 在源码目录之外实际安装 npm pack 产物和独立 TypeScript/Node types；不安装 MCP 时核心执行和严格消费者类型通过，显式安装 MCP 后集成通过。消费者同时执行 workflow rewind/continuation、继承原事实、新请求计量与旧回执幂等；包版本仍为 0.1.0。
+
+共同真实 HTTP/SSE 与本地假 provider 的驱动入口为 `dist/test/timeline-contract-server.js`，由根 `scripts/check-timeline-contract.py` 执行，跨语言结果以根验收记录为准。受控故障不代表真实 provider/MCP 或主机断电验收。既有旧线性日志卷应离线保留；本版本不静默迁移或继续旧卷。
+
+
+### Timeline 根任务证据映射
+
+| 根任务 | 已执行的 TypeScript 证据 |
+|---|---|
+| 2.1 不可变路径与原子 rewind | `immutable branches retain original inputs...` 比较 A3/A4/B4、冻结分支、二次分叉、旧游标/输入与重开；`CAS checks branch identity...` 在同一 head 上竞争两次切换。原生 change `implement-timeline-branches` strict 通过。 |
+| 2.2 分支接纳、续行及 HTTP/观察 | `workflow publishes a parent checkpoint...` 验证父保存后安全点、忙时拒绝、新 parsed/initial 各一次、原事实 owner 和新 submission；`old input, SSE and duplicate admission...` 固定旧输入 head；`real HTTP opens a base-authorized handle...` 验证 SDK handle 定位与 messages/rewinds 路由不先按 current 授权，旧 input/head/SSE/重试可读而 suffix/current 仍拒绝；共同 HTTP adapter fixture 已提供，根驱动结果由根记录。 |
+| 2.3 失败/恢复 | `rewind authorization is revalidated...`、`CAS checks...` 覆盖授权等待与取消/CAS；两个 `rewind ... write` 覆盖半行与完整行丢回执且不发布 candidate；`cancelled non-cooperative tool callback...` 在切换后释放旧工具 Promise，确认 A/B 都不新增提交；`foreign safe points...` 与 `cold rewind batches...` 拒绝外来点、伪造安全点和控制字段损坏。 |
+| 2.4 回归/分发 | `npm test` 242/242、`npm run check`；`npm run test:package` 1/1 实际源码外 npm tarball 安装，独立严格消费者 tsc、无 MCP 默认依赖及按需 MCP 通过；消费者实测 workflow rewind/continuation 与原事实。 |
+| 2.5 原始范围与摘要 | `forking inside an older summary range...` 覆盖截点未来摘要排除、B 再次滚动压缩、输入恰一次、原 frozen payload 和重开；同一 history.ref 的 source/replacement 产生不同 payload，消息 root 不替换历史前驱。`summary source uses original gaps...` 覆盖 notes 四边界与 A4/B4 相同 provider ID 的原 callRef；既有 compaction/recovery 测试覆盖工具组与采用边界故障。 |
+| 2.6 / 5.5 索引与 oracle | 8192 消息的 `shared message chunks...` 以访问/正文/分配计数验证共享末块、固定末页与稀疏输入。`empty fork depth...` 验证 64 个空分叉无消息块分配、固定页无正文访问且重开等价。第一项分支测试另从原始 JSONL parent 路径独立展开并直接读取原 message key，作为索引公开历史的 oracle。 |
+
+上述计数没有测量宿主授权等待或总写入时间，也没有宣称全量 Journal 校验已经消失。无消息提交的 root 共享由正常 request/attempt/usage 与采用提交及 frozen payload 回归覆盖；没有另做大规模控制提交的端到端墙钟基准。实际输出很大或外部输入/权限来源很多时，成本仍随必要内容增长。
+
+
+`openSession` 只完成 session 主体与锁定基础来源/model 的读取授权，具体资源在 `view`、`findInput`、`messages`、facts 等实际固定范围中重查。HTTP messages 和 rewinds 不先读取 current view；首次 rewind 的 201/同参重试的 200 来自同一 core 结果的临时传输标记，不另写回执账本或增加公共 JSON 字段。

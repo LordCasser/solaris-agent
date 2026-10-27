@@ -53,7 +53,7 @@ async def main():
         authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model())
     session = await core.create_session(
         channel="text", session_id="11111111-1111-4111-8111-111111111111", principal=owner)
-    receipt = await session.submit(request_id="confirmed", content="original input")
+    receipt = await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="confirmed", content="original input")
     if phase == "completed":
         await receipt.wait()
     print(json.dumps(session._stored.input("confirmed")), flush=True)
@@ -96,7 +96,7 @@ def test_confirmation_survives_sigkill_without_close(tmp_path, phase):
             record = session._stored.input("confirmed")
             for key in ("submissionId", "acceptedAt", "deadlineAt", "content"):
                 assert record[key] == confirmed[key]
-            assert (await session.submit(request_id="confirmed", content="changed input")).created is False
+            assert (await session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="confirmed", content="changed input")).created is False
             assert calls == 0
             if phase == "completed":
                 assert saved["status"] == "completed"
@@ -135,7 +135,7 @@ async def main():
             yield {"type": "result", "text": "", "stop": "tool_calls", "toolCalls": [{"id": "provider-call", "name": "lookup", "arguments": "{}"}]}
     core = await create_agent_server(data_dir=sys.argv[1], channels=[channel], endpoints=[endpoint], tools=[tool], implementation_hash="a" * 64, authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model())
     session = await core.create_session(channel="text", session_id="11111111-1111-4111-8111-111111111111", principal={"namespace": "process", "id": "owner", "scope": "test"})
-    await session.submit(request_id="evidence", content="retain evidence")
+    await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="evidence", content="retain evidence")
     await asyncio.Event().wait()
 asyncio.run(main())
 '''
@@ -184,7 +184,7 @@ def test_sigkill_after_artifact_and_tool_observation_preserves_pair_without_tool
             data = (stored.folder / "artifacts" / (artifact["ref"] + ".json")).read_bytes()
             assert len(data) == artifact["bytes"] and hashlib.sha256(data).hexdigest() == artifact["sha256"]
             conversation = stored.records["conversation:main"]
-            messages = read_history(stored.records, {"id": conversation["id"], "count": conversation["messageCount"]})
+            messages = read_history(stored.records, {"id": conversation["id"], "count": conversation["messageCount"], "ref": conversation["historyRef"]})
             assert len([message for message in messages if message.get("callId") == "provider-call"]) == 1
             assert executions == requests == 0
             await session.resume()

@@ -199,9 +199,22 @@ async fn final_message_commit_survives_slow_read_authorization() {
     ))
     .await
     .unwrap();
-    let receipt = within(session.submit("turn", json!("investigate")))
-        .await
-        .unwrap();
+    let receipt = within(
+        session.submit(
+            "turn",
+            json!("investigate"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(first.notified()).await;
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -325,13 +338,39 @@ async fn queued_input_inclusion_publishes_its_user_message() {
     ))
     .await
     .unwrap();
-    let first = within(session.submit("first", json!("first prompt")))
-        .await
-        .unwrap();
+    let first = within(
+        session.submit(
+            "first",
+            json!("first prompt"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     within(first_entered.notified()).await;
-    let queued = within(session.submit("queued", json!("queued prompt")))
-        .await
-        .unwrap();
+    let queued = within(
+        session.submit(
+            "queued",
+            json!("queued prompt"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(queued.input["delivery"], "queued");
 
     let (tx, mut rx) = mpsc::unbounded_channel();

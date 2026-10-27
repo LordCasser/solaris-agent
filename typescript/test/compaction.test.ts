@@ -50,7 +50,7 @@ test('summary errors retry only within their own two attempts and do not spend t
       yield {type:'result',text:isSummary(r.payload)?summaryText:longAnswer,stop:'stop'};
     }}});
     const s=await f.create();await seed(s);
-    const result=await(await s.submit({requestId:'q4',content:'next'})).wait();
+    const result=await(await s.submit({branchId:'main',requestId:'q4',content:'next'})).wait();
     assert.equal(result.status,succeed?'completed':'failed');assert.equal(calls,2);assert.deepEqual(payloads[0],payloads[1]);
     const records=await f.records(s.sessionId),range=values(records,'compaction:')[0];
     assert.equal(values(records,'attempt:').filter(attempt=>attempt.requestRef===range.source).length,0);
@@ -68,7 +68,7 @@ test('provider overflow shares one compaction opportunity and preserves the rema
       yield {type:'result',text:longAnswer,stop:'stop'};
     }}});
     const s=await f.create();await seed(s,2);active=true;
-    const result=await(await s.submit({requestId:'q2',content:'next'})).wait();
+    const result=await(await s.submit({branchId:'main',requestId:'q2',content:'next'})).wait();
     assert.equal(result.status,mode==='success'?'completed':'failed');assert.equal(summaries,mode==='exhausted'?0:1);assert.equal(answers,mode==='exhausted'?1:2);
     if(mode!=='exhausted') {
       const records=await f.records(s.sessionId),range=values(records,'compaction:')[0];
@@ -90,7 +90,7 @@ test('invalid or non-shrinking summary candidates fail once without adopting or 
     let calls=0;
     const f=await compactSetup(t,{protocol:{async *stream(r){if(isSummary(r.payload)){calls++;yield {type:'result',...candidate};}else yield {type:'result',text:longAnswer,stop:'stop'};}}});
     const s=await f.create();await seed(s);const before=await f.records(s.sessionId);
-    assert.deepEqual(await(await s.submit({requestId:'q4',content:'next'})).wait(),{status:'failed',code:'context-budget'});
+    assert.deepEqual(await(await s.submit({branchId:'main',requestId:'q4',content:'next'})).wait(),{status:'failed',code:'context-budget'});
     const after=await f.records(s.sessionId);assert.equal(calls,1);
     assert.equal(values(after,'compaction:')[0].replacement,undefined);
     assert.equal(after.get('conversation:main').compaction,before.get('conversation:main').compaction);
@@ -103,7 +103,7 @@ test('the complete replacement includes retained original inputs and the current
   const f=await compactSetup(t,{protocol:{async *stream(r){if(isSummary(r.payload))summaries++;yield {type:'result',text:isSummary(r.payload)?summaryText:longAnswer,stop:'stop'};}}});
   const s=await f.create();await seed(s);
   const input='do not drop this constraint: '+ 'y'.repeat(12_000);
-  assert.deepEqual(await(await s.submit({requestId:'large',content:input})).wait(),{status:'failed',code:'context-budget'});
+  assert.deepEqual(await(await s.submit({branchId:'main',requestId:'large',content:input})).wait(),{status:'failed',code:'context-budget'});
   assert.equal(summaries,1);assert.equal(values(await f.records(s.sessionId),'compaction:')[0].replacement,undefined);
   assert.equal((await s.messages()).items.at(-1)?.content,input);
 });
@@ -112,7 +112,7 @@ test('an oversized summary source fails before sampling and never recursively su
   let summaries=0;
   const f=await compactSetup(t,{protocol:{async *stream(r){if(isSummary(r.payload))summaries++;yield {type:'result',text:isSummary(r.payload)?summaryText:'answer '+ 'n\n'.repeat(1300),stop:'stop'};}}});
   const s=await f.create();await seed(s);
-  assert.deepEqual(await(await s.submit({requestId:'q4',content:'next'})).wait(),{status:'failed',code:'context-budget'});
+  assert.deepEqual(await(await s.submit({branchId:'main',requestId:'q4',content:'next'})).wait(),{status:'failed',code:'context-budget'});
   assert.equal(summaries,0);
 });
 
@@ -135,7 +135,7 @@ test('workflow tool investigation compacts only closed call/receipt groups and r
     if(business<=5)yield {type:'result',text:'',stop:'tools',toolCalls:[{id:`call${business}`,name:'query',arguments:'{"caseId":"42"}'}]};
     else yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'end',name:'end',arguments:'{"text":"done"}'}]};
   }}});
-  const s=await f.create();assert.deepEqual(await(await s.submit({requestId:'case',content:'case'})).wait(),{status:'completed',output:'done'});
+  const s=await f.create();assert.deepEqual(await(await s.submit({branchId:'main',requestId:'case',content:'case'})).wait(),{status:'completed',output:'done'});
   assert.ok(summaries>=1);
   assert.ok(sent.some(payload=>payload.messages.some(m=>m.content.includes('Initial task source: internal workflow investigation'))));
   for(const payload of sent.filter(p=>!isSummary(p))) {
@@ -164,7 +164,7 @@ test('a complete replacement exactly at the input budget is rejected',async t=>{
     }else yield {type:'result',text:longAnswer,stop:'stop'};
   }}});
   const s=await f.create();await seed(s);
-  assert.deepEqual(await(await s.submit({requestId:'q4',content:'next'})).wait(),{status:'failed',code:'context-budget'});
+  assert.deepEqual(await(await s.submit({branchId:'main',requestId:'q4',content:'next'})).wait(),{status:'failed',code:'context-budget'});
   assert.equal(exact,4744);assert.equal(values(await f.records(s.sessionId),'compaction:')[0].replacement,undefined);
 });
 
@@ -177,14 +177,14 @@ test('summary output reservation is capped at 4096 without changing the answer r
     yield {type:'result',text:longAnswer,stop:'stop'};
   }}});
   const s=await f.create();await seed(s,2);active=true;
-  assert.equal((await(await s.submit({requestId:'next',content:'next'})).wait()).status,'completed');assert.equal(limit,4096);
+  assert.equal((await(await s.submit({branchId:'main',requestId:'next',content:'next'})).wait()).status,'completed');assert.equal(limit,4096);
 });
 
 test('execution revocation during summary prevents adoption and preserves the old context',async t=>{
   let allowed=true;
   const f=await compactSetup(t,{authorize:a=>a.action==='execute'?allowed:true,protocol:{async *stream(r){if(isSummary(r.payload))allowed=false;yield {type:'result',text:isSummary(r.payload)?summaryText:longAnswer,stop:'stop'};}}});
   const s=await f.create();await seed(s);
-  assert.deepEqual(await(await s.submit({requestId:'q4',content:'next'})).wait(),{status:'failed',code:'authorization-revoked'});
+  assert.deepEqual(await(await s.submit({branchId:'main',requestId:'q4',content:'next'})).wait(),{status:'failed',code:'authorization-revoked'});
   const records=await f.records(s.sessionId);assert.equal(values(records,'compaction:')[0].replacement,undefined);assert.equal(records.get('conversation:main').compaction,undefined);
 });
 
@@ -193,7 +193,7 @@ test('the original deadline cancels a non-cooperative summary without adopting i
   const {kind:_,...config}=compactChannel();
   const f=await compactSetup(t,{channels:[defineInteractiveChannel({...config,limits:{timeoutMs:300}})],protocol:{async *stream(r){if(isSummary(r.payload))await release.promise;yield {type:'result',text:isSummary(r.payload)?summaryText:longAnswer,stop:'stop'};}}});
   const s=await f.create();await seed(s);
-  const result=await(await s.submit({requestId:'q4',content:'next'})).wait();release.resolve();
+  const result=await(await s.submit({branchId:'main',requestId:'q4',content:'next'})).wait();release.resolve();
   assert.deepEqual(result,{status:'cancelled',code:'deadline'});assert.equal(values(await f.records(s.sessionId),'compaction:')[0].replacement,undefined);
 });
 
@@ -203,8 +203,8 @@ test('adoption committed before cancellation remains adopted while cancellation 
   const s=await f.create();await seed(s);after=true;
   const stored=(s as any).stored,commit=stored.commit.bind(stored);let waiting=false;
   stored.commit=async(make:any)=>{const seq=await commit(make);if(!waiting&&values(stored.records,'compaction:').some(range=>range.replacement)){waiting=true;adopted.resolve();await release.promise;}return seq;};
-  const receipt=await s.submit({requestId:'q4',content:'next'});await adopted.promise;
-  const cancellation=s.abort();release.resolve();assert.equal((await cancellation).status,'cancelled');assert.equal((await receipt.wait()).status,'cancelled');
+  const receipt=await s.submit({branchId:'main',requestId:'q4',content:'next'});await adopted.promise;
+  const cancellation=s.abort({branchId:'main'});release.resolve();assert.equal((await cancellation).status,'cancelled');assert.equal((await receipt.wait()).status,'cancelled');
   const records=await f.records(s.sessionId),range=values(records,'compaction:')[0];
   assert.ok(range.replacement);assert.equal(records.get('conversation:main').compaction,range.source);
   assert.equal(records.get(`request:${range.replacement}`).stop.status,'cancelled');assert.equal(summaries,1);assert.equal(answers,0);

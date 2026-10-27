@@ -117,3 +117,25 @@ Rust 的 [运行时](../rust/tests/runtime.rs)、[压缩与工具恢复](../rust
 整体、三语言包及共同 schema 保持初始 **0.1.0**。最新四个分发归档保存于 `dist/sdk/`，其中 **71 个**运行时/构建文件与最终源码逐字节一致。本地打包未发布至 registry。联测后清理 Rust `target/`，释放 **5.0 GiB**，保留锁文件、分发包及全局依赖缓存。验证范围为受控模型/native/MCP 和本地进程恢复，没有扩大真实联调范围。
 
 OpenSpec 归档合并 **2 项新增、1 项修订 requirement**。归档后当前根层/语言层规格 **10/10** strict 校验通过，根目录 **10 项**及语言目录合计 **9 项**归档任务完成检查通过。**189 篇** Markdown 的 **926 个**本地文件链接无缺失；`git diff --check` 和 `check-release.py --tag v0.1.0` 通过，四层均无活动 change。
+
+## Timeline 分支、rewind 与上下文索引（2026-10-27）
+
+[add-timeline-branch-rewind](../openspec/changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md) 及三个原生实现 change 已完成实现、交叉对抗审查、共同验收和归档。interactive/workflow 在同一 JSONL 保存分支，通过安全边界原子切换；新分支等待新输入或显式 workflow continuation。旧输入、工具事实、历史页和 SSE 保留原边界，压缩不改写前驱或原消息；共享索引支持固定范围及稀疏来源读取。
+
+| 实现 | 最终原生回归 | 实际分发包消费 |
+|---|---|---|
+| TypeScript | `npm test` **242/242**、类型检查通过 | tarball 源码外消费者 **1/1**，包括严格消费者类型、默认无 MCP/按需 MCP、workflow rewind/续行及继承原事实 |
+| Python | pytest **209 项**通过 | 实际 sdist→wheel，默认及 MCP extra 均在源码外新 venv 安装；公开分支、旧页、回执重试、重开及原 workflow 流程通过 |
+| Rust | 默认 **115 项**／MCP **120 项**（含 3 项 doctest），examples/fmt 通过 | 实际 crate 源码外消费者默认 **3 项**／MCP **4 项**，包括公开 rewind、新后缀、固定旧游标和重开 |
+
+三位 GPT-6.1 Sol agent 分别实现并交叉审查，父代理独立驱动真实服务和复核持久边界。修复了 notes 右边界与重复播放、旧输入及 HTTP 前置 current 授权污染、rewind 目标 read 门、跨 session 点碰撞、损坏 point/回执冷重放、Python 隐式 resume，以及 Rust 等待 future 被丢弃后的原子发布问题。最终实际 HTTP 反例验证旧 prefix 输入/历史/SSE及旧 requestId 重试可读，失权 suffix/current 仍拒绝；详见[审查记录](native-sdk-audit.md#timeline-分支rewind-与上下文索引复核2026-10-27)。
+
+最终同轮 [HTTP](../scripts/check-http-contract.py) **13 组**、[workflow](../scripts/check-workflow-contract.py) **15 组**、[timeline](../scripts/check-timeline-contract.py) **4 组**三语言一致。timeline 覆盖 A3/A4/B4、再次分叉、并发 CAS、原回执、foreign point、旧 SSE/分页、取消及队列收尾、父 checkpoint 与继承事实、滚动压缩后分叉并再次压缩，以及真实 SIGKILL 后恢复。对比实际模型 payload、调用次数和原始内容，未以消息数量替代语义检查。
+
+索引测试另验证原始链展开 oracle、热读/冷重建、共享末块、空分叉、同 root 不同采用状态和失败候选不发布。TypeScript 在 8192 条消息上读取 4 条末页正文且访问少于 25 个索引节点；Python 在 5000 条历史上构造压缩投影最多读 10 条正文、滚动范围选择最多读 6 条；Rust 在 16384 条消息上定位四条尾部或一条稀疏输入均少于 40 个索引节点。具体访问/分配方法见各语言验收文档；这些不是整体提交或冷启动性能承诺。
+
+整体、三语言包和七项共同 schema 保持初始 **0.1.0**。`dist/sdk/` 四个最新分发包的 **76 个**运行时/构建文件与最终源码逐字节一致；未发布到 registry。联测后 `cargo clean` 清理本项目 **4.5 GiB**，保留 Cargo.lock、分发包与全局缓存。旧内部日志不自动迁移，原数据卷离线保留。
+
+归档新增根 capability `timeline-branches`，合并根 **14 项新增、4 项修订** requirement 及三语言原生约束。当前根/语言规格 **11/11** strict 通过；加上三个 active change 共 **14/14** 通过。根 **11 项**、三语言合计 **12 项**历史归档任务检查通过；Luna 只读检查 **231 篇**文档的 **1087 条**本地文件链接无缺失。版本/schema 检查及 `git diff --check` 通过，CI 已接入 timeline 对照，未宣称远端 CI 已运行。
+
+[D-J01](../openspec/changes/optimize-journal-candidate-validation/proposal.md) 仍是独立 active change，测量、实现与验收尚未执行；本轮不优化整份候选 Map/dict/BTreeMap 或完整 Journal 校验。provider/model 身份和 token/cache 统计两个 change 仍只交付设计/spec。验收范围为受控模型/native/MCP、本地故障注入与进程 SIGKILL，没有新增真实 provider、业务 MCP、IAM、Docker 或主机断电验证。

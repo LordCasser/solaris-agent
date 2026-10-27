@@ -136,12 +136,12 @@ def test_late_loop_timer_authorization_after_abort_cannot_admit_or_reschedule():
             )
             server = await within(make_server(Path(directory), channels=[channel], authorize=authorize))
             session = await within(server.create_session(channel="ticker", session_id=str(uuid4()), principal=OWNER))
-            first = await within(session.submit(request_id="first", content="fixed input"))
+            first = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="first", content="fixed input"))
             assert await within(first.wait()) == {"status": "completed", "output": "done"}
 
             block_timer = True
             await within(entered.wait())
-            assert (await within(session.abort()))["status"] == "stopped"
+            assert (await within(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), )))["status"] == "stopped"
             gate.set()
             await asyncio.sleep(0.08)
 
@@ -180,9 +180,9 @@ def test_queued_input_cancelled_during_recovery_is_not_started_after_resume_auth
             server = await within(make_server(data_dir, channels=[interactive()], authorize=authorize,
                                               protocol=Protocol(first_stream)))
             session = await within(server.create_session(channel="interactive", session_id=str(uuid4()), principal=OWNER))
-            await within(session.submit(request_id="active", content="first question"))
+            await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="active", content="first question"))
             await within(first_started.wait())
-            queued = await within(session.submit(request_id="queued", content="must stay discarded"))
+            queued = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="queued", content="must stay discarded"))
             accepted_deadline = queued.input["deadlineAt"]
             await within(server.close())
 
@@ -198,7 +198,7 @@ def test_queued_input_cancelled_during_recovery_is_not_started_after_resume_auth
             resume = asyncio.create_task(handle.resume())
             await within(resume_entered.wait())
 
-            assert (await within(handle.abort()))["status"] == "cancelled"
+            assert (await within(handle.abort(branch_id=handle._stored.records.get("current", {}).get("branchId"), )))["status"] == "cancelled"
             queued_result = await within(handle.submission("queued").wait())
             assert queued_result == {"status": "discarded", "code": "cancelled"}
             resume_release.set()

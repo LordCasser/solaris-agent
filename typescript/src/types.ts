@@ -72,7 +72,7 @@ export type Channel = GenerationChannel<any,any> | WorkflowChannel<any,any,any> 
 export type Access = {
   principal: Principal;
   owner?: Principal;
-  action: 'create' | 'read' | 'execute' | 'cancel' | 'tool';
+  action: 'create' | 'read' | 'execute' | 'cancel' | 'tool' | 'rewind';
   channel: string;
   sources: readonly string[];
   model?: ModelRef;
@@ -96,9 +96,9 @@ export type ModelEvent = {type:'delta';text:string} | { type: 'usage'; usage: Us
 export type ModelRequest = { endpoint: Endpoint; payload: ModelPayload; secret: string };
 export type EndpointProtocol = { stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> };
 export type InputView = {
-  sessionId: string; requestId: string; commitSeq: number; contentVersion: string;
+  sessionId: string; requestId: string; branchId?:string; commitSeq: number; contentVersion: string;
   status: 'accepted' | 'working' | 'blocked' | 'completed' | 'failed' | 'cancelled' | 'discarded';
-  delivery?:'queued'|'included'|'discarded'; turnId?:string; deadlineAt?:number;
+  delivery?:'queued'|'included'|'discarded'; turnId?:string; deadlineAt?:number; historyHead?:string;
   source?:'external'|'schedule'; scheduledAt?:number;
   cancelRequested: boolean;
   progress: { phase: string; details?: Json };
@@ -111,11 +111,18 @@ export type PartialMessage = {turnId:string;requestRef:string;attempt:number;mes
 export type WatchEvent = { type: 'snapshot' | 'progress' | 'result'|'message'|'delta'; input: InputView;
   partial?:PartialMessage|null; message?:PublicMessage; delta?:Omit<PartialMessage,'text'> & {text:string;sequence:number};
 };
-export type MessagePage = {items:PublicMessage[];untilCommit:number;cursor?:string};
+export type MessagePage = {items:PublicMessage[];branchId?:string;head?:string;untilCommit:number;cursor?:string};
 export type SessionView = {
   sessionId: string; channel: string; kind: Channel['kind']; commitSeq: number;
   loop?: { status:'idle'|'waiting'|'working'|'blocked'|'stopping'|'stopped'; intervalMs:number; nextAt?:number; reason?:string };
-  capabilities: { queue: boolean; steer: false; interrupt: false; textStream: boolean; manualCompact: false };
+  branch?:BranchHead;
+  capabilities: { rewind:boolean; queue: boolean; steer: false; interrupt: false; textStream: boolean; manualCompact: false };
   conversationId?:string;activeTurnId?:string;queuedRequestIds?:string[];
   active: boolean; cancelRequested: boolean; latestInput?: InputView;
 };
+
+export type BranchHead={branchId:string;head:string};
+export type SafePoint={pointId:string;branchId:string;commitSeq:number;kind:'interactive-start'|'interactive-turn'|'workflow-start'|'workflow-checkpoint';requestId?:string};
+export type SafePointPage={items:SafePoint[];branch:BranchHead;untilCommit:number;cursor?:string};
+export type RewindArgs={operationId:string;pointId:string;expectedHead:BranchHead};
+export type RewindReceipt={operationId:string;pointId:string;from:BranchHead;branch:BranchHead;commitSeq:number};

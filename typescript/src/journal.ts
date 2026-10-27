@@ -1,7 +1,12 @@
+import { randomUUID } from 'node:crypto';
+import { timelinePoint, timelineIdle } from './session-records.js';
 import { open as openFile, mkdir, readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { freeze, json, ServiceError } from './util.js';
+import { freeze, json, ServiceError, validRequest, validSession } from './util.js';
+import { RecordTree } from './record-tree.js';
+import { indexHistory } from './history.js';
+import type { BranchHead, SafePoint, RewindReceipt } from './types.js';
 
 export type Change = { id: string; value: unknown };
 
@@ -37,50 +42,63 @@ function encodeChange(change: unknown): Change {
 
 type Validate = (records:ReadonlyMap<string,unknown>,previous?:ReadonlyMap<string,unknown>)=>void;
 
-function decodeLog(bytes: Buffer, validate?: Validate) {
-  const completeBytes = bytes.lastIndexOf(0x0a) + 1;
-  let text: string;
-  try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, completeBytes)); }
-  catch { throw corrupt(); }
-  let records = new Map<string, unknown>();
-  let seq = 0;
-
-  if (text) {
-    const lines = text.slice(0, -1).split('\n');
-    try {
-      for (const line of lines) {
-        const entry: unknown = JSON.parse(line);
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw corrupt();
-        const row = entry as Record<string, unknown>;
-        if (row.version !== 1 || !Number.isSafeInteger(row.seq) || (row.seq as number) !== seq + 1 || !Array.isArray(row.changes)) throw corrupt();
-        const changed = new Set<string>();
-        const candidate=new Map(records);
-        for (const raw of row.changes) {
-          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw corrupt();
-          const change = raw as Record<string, unknown>;
-          if (!validId(change.id) || !Object.hasOwn(change, 'value') || changed.has(change.id)) throw corrupt();
-          let value: unknown;
-          try { value = freeze(json(change.value)); }
-          catch { throw corrupt(); }
-          changed.add(change.id);
-          candidate.set(change.id, value);
-        }
-        validate?.(candidate,records);
-        records=candidate;
-        seq = row.seq as number;
-      }
-    } catch {
-      throw corrupt();
-    }
+type Node={records:RecordTree<unknown>;parent?:string;branchId:string;seq:number;depth:number;ancestors:string[];points?:PointLink};
+type PointLink={point:SafePoint;previous?:PointLink};
+type Branch={branchId:string;head:string;frozen:boolean;seed?:string;createdSeq:number;records:RecordTree<unknown>};
+type Rewind={operationId:string;pointId:string;expectedHead:BranchHead;branchId:string};
+type Row={version:number;seq:number;changes:Change[];head?:string;branchId?:string;parent?:string;point?:SafePoint;rewind?:Rewind};
+type State={records:ReadonlyMap<string,unknown>;version:RecordTree<unknown>;seq:number;nodes:Map<string,Node>;branches:Map<string,Branch>;receipts:Map<string,RewindReceipt>;inputHeads:Map<string,string>;current?:BranchHead};
+const empty=():State=>({records:new Map(),version:new RecordTree(),seq:0,nodes:new Map(),branches:new Map(),receipts:new Map(),inputHeads:new Map()});
+function forkRecords(records:RecordTree<unknown>):RecordTree<unknown>{
+  const init=records.get('init') as {kind:string};
+  return init.kind==='workflow'?new RecordTree<unknown>().set('init',init):records;
+}
+function apply(state:State,row:Row,validate?:Validate,create=false){
+  if(row.version!==1||row.seq!==state.seq+1||!Array.isArray(row.changes))throw corrupt();
+  if(row.rewind){
+    const r=row.rewind,from=state.current;
+    if(!r||typeof r!=='object'||Array.isArray(r)||!r.expectedHead||typeof r.expectedHead!=='object'||Object.keys(r.expectedHead).length!==2||!from||row.head!==undefined||row.point!==undefined||row.branchId!==from.branchId||row.parent!==from.head||!timelineIdle(state.records))throw corrupt();
+    validRequest(r.operationId);validSession(r.pointId);validSession(r.branchId);
+    const point=state.nodes.get(r.pointId);
+    if(!from||row.changes.length||!point?.points||point.points.point.pointId!==r.pointId||state.receipts.has(r.operationId)||state.branches.has(r.branchId)||from.branchId!==r.expectedHead.branchId||from.head!==r.expectedHead.head)throw corrupt();
+    const records=forkRecords(point.records),branch={branchId:r.branchId,head:r.pointId,frozen:false,seed:r.pointId,createdSeq:row.seq,records};
+    indexHistory(point.records,records,[]);
+    state.branches.set(from.branchId,{...state.branches.get(from.branchId)!,frozen:true});state.branches.set(r.branchId,branch);
+    state.current=freeze({branchId:r.branchId,head:r.pointId});state.records=records;state.version=records;
+    state.receipts.set(r.operationId,freeze({operationId:r.operationId,pointId:r.pointId,from,branch:state.current,commitSeq:row.seq}));
+    state.seq=row.seq;return;
   }
-  try { validate?.(records); }
-  catch { throw corrupt(); }
-  return { records, seq, completeBytes };
+  const init=row.changes.find(c=>c.id==='init')?.value as {kind?:string}|undefined;
+  const timeline=state.current||init&&['interactive','workflow'].includes(init.kind!);
+  if(timeline){
+    if(!row.head||!validId(row.head)||state.nodes.has(row.head)||!row.branchId||row.parent!==state.current?.head||state.current&&row.branchId!==state.current.branchId)throw corrupt();
+  }else if(row.head||row.branchId||row.parent||row.point)throw corrupt();
+  const changed=new Set<string>(),records=new Map(state.records);let version=state.version;
+  for(const raw of row.changes){if(!raw||!validId(raw.id)||!Object.hasOwn(raw,'value')||changed.has(raw.id))throw corrupt();changed.add(raw.id);const value=create?raw.value:freeze(json(raw.value));records.set(raw.id,value);version=version.set(raw.id,value);}
+  indexHistory(state.records,records,row.changes.map(change=>({id:change.id,value:records.get(change.id)})));
+  validate?.(records,state.records);
+  indexHistory(records,version,[]);
+  if(timeline){
+    const head=row.head!,parent=state.current?.head,previous=parent?state.nodes.get(parent)?.points:undefined;
+    const expected=timelinePoint(row.changes,state.records,records);
+    if(create&&expected)row.point={...expected,pointId:head,branchId:row.branchId!,commitSeq:row.seq};
+    if(!!row.point!==!!expected||row.point&&(row.point.pointId!==head||row.point.branchId!==row.branchId||row.point.commitSeq!==row.seq||row.point.kind!==expected!.kind||row.point.requestId!==expected!.requestId))throw corrupt();
+    const ancestors:string[]=[];if(parent){ancestors.push(parent);for(let i=1;;i++){const ancestor=state.nodes.get(ancestors[i-1])?.ancestors[i-1];if(!ancestor)break;ancestors.push(ancestor);}}
+    state.nodes.set(head,{records:version,parent,branchId:row.branchId!,seq:row.seq,depth:parent?state.nodes.get(parent)!.depth+1:0,ancestors,points:row.point?{point:freeze(row.point),previous}:previous});
+    const old=state.branches.get(row.branchId!);state.branches.set(row.branchId!,{...old,branchId:row.branchId!,head,frozen:false,createdSeq:old?.createdSeq??row.seq,records:version});state.current=freeze({branchId:row.branchId!,head});
+    for(const {id,value} of row.changes)if(id==='input'||id.startsWith('input:')){const input=value as {requestId?:string};if(input.requestId)state.inputHeads.set(input.requestId,head);}
+  }
+  state.records=records;state.version=version;state.seq=row.seq;
+}
+function decodeLog(bytes:Buffer,validate?:Validate){
+  const completeBytes=bytes.lastIndexOf(0x0a)+1,state=empty();
+  try{const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,completeBytes));if(text)for(const line of text.slice(0,-1).split('\n'))apply(state,JSON.parse(line),validate);validate?.(state.records);}
+  catch{throw corrupt();}
+  return {...state,completeBytes};
 }
 
 export class Journal {
-  private current = new Map<string, unknown>();
-  private sequence = 0;
+  private state:State=empty();
   private handle?: FileHandle;
   private tail: Promise<void> = Promise.resolve();
   private isFaulted = false;
@@ -97,13 +115,29 @@ export class Journal {
       throw storageFailure();
     }
     const loaded = decodeLog(bytes, validate);
-    journal.current = loaded.records;
-    journal.sequence = loaded.seq;
+    journal.state=loaded;
     return journal;
   }
 
-  get records(): ReadonlyMap<string, unknown> { return this.current; }
-  get seq(): number { return this.sequence; }
+  get records(): ReadonlyMap<string, unknown> { return this.state.records; }
+  get seq(): number { return this.state.seq; }
+  get branch():BranchHead|undefined{return this.state.current;}
+  get branches(){return this.state.branches as ReadonlyMap<string,Branch>;}
+  receipt(operationId:string){return this.state.receipts.get(operationId);}
+  at(head:string):ReadonlyMap<string,unknown>{const node=this.state.nodes.get(head);if(!node)throw new ServiceError('invalid-head',400);return node.records;}
+  inputRecords(requestId:string):ReadonlyMap<string,unknown>|undefined{const head=this.state.inputHeads.get(requestId);return head?this.at(head):undefined;}
+  inputHead(requestId:string){return this.state.inputHeads.get(requestId);}
+  inputIds(){return this.state.inputHeads.keys();}
+  points(branchId:string){const branch=this.state.branches.get(branchId);if(!branch)throw new ServiceError('branch-not-found',404);const result:SafePoint[]=[];for(let link=this.state.nodes.get(branch.head)?.points;link;link=link.previous)result.push(link.point);return result.reverse();}
+  point(pointId:string){const node=this.state.nodes.get(pointId);return node?.points?.point.pointId===pointId?node.points.point:undefined;}
+  branchSnapshot(branchId:string,until=this.seq,head?:string):{branch:BranchHead;records:ReadonlyMap<string,unknown>}{
+    const b=this.state.branches.get(branchId);if(!b)throw new ServiceError('branch-not-found',404);
+    if(until<b.createdSeq)throw new ServiceError('invalid-commit');
+    let selected=head??b.head;const found=this.state.nodes.get(selected);if(!found)throw new ServiceError('invalid-head');let node:Node=found;
+    if(head){let cursor=b.head,difference=this.state.nodes.get(cursor)!.depth-node.depth;if(difference<0||node.seq>until)throw new ServiceError('invalid-head');for(let bit=0;difference;bit++,difference=Math.floor(difference/2))if(difference%2)cursor=this.state.nodes.get(cursor)!.ancestors[bit];if(cursor!==head)throw new ServiceError('invalid-head');}
+    if(node.seq>until){for(let i=node.ancestors.length-1;i>=0;i--){const ancestor:string|undefined=node.ancestors[i],candidate:Node|undefined=ancestor?this.state.nodes.get(ancestor):undefined;if(candidate&&candidate.seq>until){selected=ancestor;node=candidate;}}if(node.seq>until){if(!node.parent)throw new ServiceError('invalid-commit');selected=node.parent;node=this.state.nodes.get(selected)!;}}
+    return {branch:{branchId,head:selected},records:!head&&until===this.seq?b.records:node.records};
+  }
   get faulted(): boolean { return this.isFaulted; }
 
   private enqueue<T>(fn: () => Promise<T> | T): Promise<T> {
@@ -124,8 +158,7 @@ export class Journal {
         const bytes = await readFile(this.file);
         const loaded = decodeLog(bytes, this.validate);
         if (loaded.completeBytes !== bytes.length) await handle.truncate(loaded.completeBytes);
-        this.current = loaded.records;
-        this.sequence = loaded.seq;
+        this.state=loaded;
       } catch (error) {
         if (error instanceof ServiceError && error.code === 'corrupt-session') {
           await this.handle?.close().catch(() => undefined);
@@ -140,7 +173,7 @@ export class Journal {
     });
   }
 
-  async commit(make: (records: ReadonlyMap<string, unknown>) => Change[]): Promise<number> {
+  async commit(make: (records: ReadonlyMap<string, unknown>) => Change[], options:{rewind?:Rewind}={}): Promise<number> {
     return this.enqueue(async () => {
       if (this.closed) throw failure('session-closed', 503);
       if (this.isFaulted) throw storageFailure();
@@ -148,7 +181,7 @@ export class Journal {
 
       let proposed: Change[];
       try {
-        const result = make(new Map(this.current));
+        const result = make(new Map(this.state.records));
         if (!Array.isArray(result)) throw failure('invalid-change', 400);
         proposed = result.map(encodeChange);
       } catch (error) {
@@ -156,18 +189,20 @@ export class Journal {
       }
 
       const ids = new Set<string>();
-      if (proposed.length === 0) return this.sequence;
+      if(proposed.length===0&&(!options.rewind||this.state.receipts.has(options.rewind.operationId)))return this.seq;
       for (const change of proposed) {
         if (ids.has(change.id)) throw failure('invalid-change', 400);
         ids.add(change.id);
       }
 
-      const candidate = new Map(this.current);
-      for (const change of proposed) candidate.set(change.id, change.value);
-      this.validate?.(candidate,this.current);
-
-      const nextSeq = this.sequence + 1;
-      const bytes = Buffer.from(JSON.stringify({ version: 1, seq: nextSeq, changes: proposed }) + '\n', 'utf8');
+      const nextSeq=this.seq+1,init=proposed.find(c=>c.id==='init')?.value as {kind?:string}|undefined;
+      const branchId=this.branch?.branchId??(init&&['interactive','workflow'].includes(init.kind!)?'main':undefined);
+      const head=branchId&&!options.rewind?randomUUID():undefined;
+      const row:Row={version:1,seq:nextSeq,changes:proposed,...(branchId?{branchId,...(head?{head}:{}),...(this.branch?{parent:this.branch.head}:{})}:{}),...(options.rewind?{rewind:options.rewind}:{})};
+      // Prepare only newly copied index paths. Publication follows the complete write.
+      const candidate:State={...this.state,nodes:new Map(this.state.nodes),branches:new Map(this.state.branches),receipts:new Map(this.state.receipts),inputHeads:new Map(this.state.inputHeads)};
+      apply(candidate,row,this.validate,true);
+      const bytes=Buffer.from(JSON.stringify(row)+'\n','utf8');
       if (bytes.length > MAX_RECORD_BYTES) throw failure('record-too-large', 413);
 
       try {
@@ -182,8 +217,7 @@ export class Journal {
         throw storageFailure();
       }
 
-      this.current = candidate;
-      this.sequence = nextSeq;
+      this.state=candidate;
       return nextSeq;
     });
   }

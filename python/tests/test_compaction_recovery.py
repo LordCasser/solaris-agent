@@ -1,3 +1,4 @@
+from solaris_agent.history import read_history
 import asyncio
 import tempfile
 import unittest
@@ -73,7 +74,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def seed(self, session, count):
         for index in range(count):
-            receipt = await within(session.submit(request_id=f"q{index}", content=f"question {index}; retain this exact instruction"))
+            receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id=f"q{index}", content=f"question {index}; retain this exact instruction"))
             result = await within(receipt.wait())
             self.assertEqual(result["status"], "completed", {"request": index, "result": result})
 
@@ -119,7 +120,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(channels=[channel], endpoint=endpoint, protocol=Protocol(stream), tools=[tool])
         session = await self.create(server)
         for index in range(30):
-            receipt = await within(session.submit(request_id=f"q{index}", content=f"question {index}; retain this exact instruction"))
+            receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id=f"q{index}", content=f"question {index}; retain this exact instruction"))
             result = await within(receipt.wait())
             self.assertEqual(result["status"], "completed", {"request": index, "result": result})
             if len(self.values(session._stored.records, "compaction:")) >= 2:
@@ -152,8 +153,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         calls = self.values(records, "call:")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].get("outcome"), "completed")
-        assistant = next(message for message in (records[f"message:{records['conversation:main']['id']}:{i}"] for i in range(records["conversation:main"]["messageCount"])) if message.get("toolCalls"))
-        tool_message = next(message for message in (records[f"message:{records['conversation:main']['id']}:{i}"] for i in range(records["conversation:main"]["messageCount"])) if message["role"] == "tool")
+        assistant = next(message for message in read_history(records, {"id": records["conversation:main"]["id"], "count": records["conversation:main"]["messageCount"], "ref": records["conversation:main"]["historyRef"]}) if message.get("toolCalls"))
+        tool_message = next(message for message in read_history(records, {"id": records["conversation:main"]["id"], "count": records["conversation:main"]["messageCount"], "ref": records["conversation:main"]["historyRef"]}) if message["role"] == "tool")
         self.assertEqual(assistant["toolCalls"][0]["id"], tool_message["callId"])
 
     async def test_inflight_summary_recovers_same_attempt_payload_and_deadline(self):
@@ -176,7 +177,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(endpoint=endpoint, protocol=Protocol(stream))
         session = await self.create(server)
         await self.seed(session, 4)
-        await within(session.submit(request_id="q4", content="question 4; retain this exact instruction"))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="q4", content="question 4; retain this exact instruction"))
         await within(started.wait())
         stored = session._stored
         before = stored.records.copy()
@@ -229,7 +230,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             return seq
 
         stored.journal.acommit = save_candidate_then_interrupt
-        await within(session.submit(request_id="q4", content="question 4; retain this exact instruction"))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="q4", content="question 4; retain this exact instruction"))
         await within(checkpoint.wait())
         await within(server.close())
         before = stored.records.copy()
@@ -268,13 +269,13 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(protocol=Protocol(stream))
         session = await self.create(server)
         await self.seed(session, 4)
-        active = await within(session.submit(request_id="q4", content="question 4; retain this exact instruction"))
+        active = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="q4", content="question 4; retain this exact instruction"))
         await within(summary_started.wait())
-        queued = await within(session.submit(request_id="q5", content="queued after active"))
+        queued = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="q5", content="queued after active"))
         stored = session._stored
         span = next(value for key, value in stored.records.items() if key.startswith("compaction:"))
         turn_id = active.input["turnId"]
-        result = await within(session.abort(turn_id=turn_id))
+        result = await within(session.abort(branch_id=session._stored.records.get("current", {}).get("branchId"), turn_id=turn_id))
         self.assertEqual(result["status"], "cancelled")
         self.assertEqual(await within(queued.wait()), {"status": "discarded", "code": "cancelled"})
         await within(cancelled_candidate.wait())
@@ -303,7 +304,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         server = await self.open_server(channels=[channel], endpoint=endpoint, protocol=Protocol(stream))
         session = await self.create(server)
         await self.seed(session, 2)
-        receipt = await within(session.submit(request_id="overflow", content="question overflow"))
+        receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="overflow", content="question overflow"))
         self.assertEqual(await within(receipt.wait()), {"status": "failed", "code": "context-budget"})
         self.assertEqual(overflow_calls, 1)
         self.assertEqual(summaries, 0)
@@ -332,7 +333,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             server = await self.open_server(channels=[channel], endpoint=endpoint, protocol=Protocol(stream))
             session = await self.create(server)
             await self.seed(session, 4)
-            await within(session.submit(request_id="trigger", content="question trigger"))
+            await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="trigger", content="question trigger"))
             result = await within(session.submission("trigger").wait())
             self.assertEqual(result, {"status": "failed", "code": "context-budget"})
             self.assertEqual(summary_calls, 1)
@@ -366,7 +367,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             return actual_estimate(payload)
 
         with patch.object(core_module, "estimate_input_tokens", overbudget_summary):
-            await within(session.submit(request_id="source-too-large", content="trigger compression"))
+            await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="source-too-large", content="trigger compression"))
             result = await within(session.submission("source-too-large").wait())
         self.assertEqual(result, {"status": "failed", "code": "context-budget"})
         self.assertGreaterEqual(summary_estimates, 1)
@@ -401,7 +402,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
             server = await self.open_server(channels=[workflow], tools=[tool], protocol=Protocol(stream))
             session = await self.create(server, channel_name)
-            await within(session.submit(request_id="run", content={"prompt": "investigate"}))
+            await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="run", content={"prompt": "investigate"}))
             await within(tool_started.wait())
             old_records = session._stored.records.copy()
             old_call = next(value for key, value in old_records.items() if key.startswith("call:"))
@@ -461,7 +462,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             return seq
 
         stored.journal.acommit = interrupt_after_evidence
-        await within(session.submit(request_id="run", content={"prompt": "investigate"}))
+        await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="run", content={"prompt": "investigate"}))
         await within(evidence_saved.wait())
         await within(server.close())
         evidence_record = next(value for key, value in stored.records.items() if key.startswith("call:"))

@@ -125,7 +125,18 @@ async fn main() {
         .await
         .unwrap();
     let result = session
-        .submit("run", json!("work"))
+        .submit(
+            "run",
+            json!("work"),
+            solaris_agent::InputOptions {
+                branch_id: session
+                    .view()
+                    .await
+                    .ok()
+                    .and_then(|v| v["branch"]["branchId"].as_str().map(String::from)),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap()
         .wait()

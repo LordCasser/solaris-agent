@@ -13,7 +13,10 @@ use serde_json::{Map, Value, json};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::{
-    core::{AgentServer, Session},
+    core::{
+        AgentServer, CancelOptions, HistoryOptions, InputOptions, RewindOptions, SafePointsOptions,
+        Session,
+    },
     error::{Error, Result},
 };
 
@@ -64,7 +67,8 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
         (Some(_), Some("inputs"), None, _) => &[Method::GET, Method::POST],
         (Some(_), Some("inputs"), Some(_), None | Some("events")) => &[Method::GET],
         (Some(_), Some("messages"), None, None) => &[Method::GET],
-        (Some(_), Some("cancellations"), None, None) => &[Method::POST],
+        (Some(_), Some("cancellations" | "rewinds"), None, None) => &[Method::POST],
+        (Some(_), Some("safe-points"), None, None) => &[Method::GET],
         _ => &[],
     };
     if allowed.is_empty() {
@@ -125,6 +129,11 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
             .core
             .open_with_access(channel, session_id, principal.clone(), "cancel")
             .await?
+    } else if resource == Some("rewinds") {
+        state
+            .core
+            .open_with_access(channel, session_id, principal.clone(), "rewind")
+            .await?
     } else {
         state
             .core
@@ -137,13 +146,24 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
 
     if resource == Some("cancellations") {
         let value = read_object(request).await?;
-        require_keys(&value, &["turnId"])?;
+        require_keys(&value, &["turnId", "branchId"])?;
         let turn = match value.get("turnId") {
             None => None,
             Some(Value::String(turn)) => Some(turn.as_str()),
             Some(_) => return Err(Error::new("invalid-turn-id", 400)),
         };
-        return Ok(json_response(StatusCode::OK, session.abort(turn).await?));
+        return Ok(json_response(
+            StatusCode::OK,
+            session
+                .abort(CancelOptions {
+                    turn_id: turn.map(String::from),
+                    branch_id: value
+                        .get("branchId")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                })
+                .await?,
+        ));
     }
 
     let limit = query
@@ -151,31 +171,100 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
         .map(|v| query_usize(v))
         .unwrap_or(DEFAULT_LIMIT);
     let cursor = query.get("cursor").map(String::as_str);
+    if resource == Some("safe-points") {
+        let value = session
+            .safe_points(SafePointsOptions {
+                branch_id: query.get("branchId").cloned(),
+                limit,
+                cursor: cursor.map(String::from),
+            })
+            .await?;
+        return Ok(json_response(StatusCode::OK, value));
+    }
+    if resource == Some("rewinds") {
+        let value = read_object(request).await?;
+        require_keys(&value, &["operationId", "pointId", "expectedHead"])?;
+        let options: RewindOptions = serde_json::from_value(Value::Object(value))
+            .map_err(|_| Error::new("invalid-input", 400))?;
+        let mut value = session.rewind(options).await?;
+        let created = value["created"] == true;
+        value.as_object_mut().unwrap().remove("created");
+        return Ok(json_response(
+            if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
+            value,
+        ));
+    }
     if resource == Some("messages") {
-        if session.view().await?["kind"] != "interactive" {
-            return Err(Error::new("not-found", 404));
-        }
         let until = query.get("untilCommit").map(|v| query_u64(v));
-        let value = session.messages(until, limit, cursor).await?;
+        let value = session
+            .messages(HistoryOptions {
+                branch_id: query.get("branchId").cloned(),
+                head: query.get("head").cloned(),
+                until_commit: until,
+                limit,
+                cursor: cursor.map(String::from),
+            })
+            .await
+            .map_err(|error| {
+                if error.code == "unsupported-capability" {
+                    Error::new("not-found", 404)
+                } else {
+                    error
+                }
+            })?;
         return Ok(json_response(StatusCode::OK, value));
     }
     if method == Method::POST {
         let value = read_object(request).await?;
-        require_keys(&value, &["requestId", "content", "mode"])?;
+        require_keys(
+            &value,
+            &["requestId", "content", "mode", "branchId", "continuation"],
+        )?;
         let request_id = value
             .get("requestId")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::new("invalid-input", 400))?;
-        let content = value
-            .get("content")
-            .cloned()
-            .ok_or_else(|| Error::new("invalid-input", 400))?;
+        let continuation = match value.get("continuation") {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            _ => return Err(Error::new("invalid-input", 400)),
+        };
+        if continuation && (value.contains_key("content") || value.contains_key("mode")) {
+            return Err(Error::new("invalid-input", 400));
+        }
+        let content = if continuation {
+            Value::Null
+        } else {
+            value
+                .get("content")
+                .cloned()
+                .ok_or_else(|| Error::new("invalid-input", 400))?
+        };
+        let branch_id = match value.get("branchId") {
+            Some(Value::String(id)) => Some(id.clone()),
+            None => None,
+            _ => return Err(Error::new("invalid-input", 400)),
+        };
         let mode = match value.get("mode") {
             None => None,
             Some(Value::String(mode)) => Some(mode.as_str()),
             Some(_) => return Err(Error::new("invalid-input-mode", 400)),
         };
-        let receipt = session.submit_mode(request_id, content, mode).await?;
+        let receipt = session
+            .submit(
+                request_id,
+                content,
+                InputOptions {
+                    branch_id,
+                    mode: mode.map(String::from),
+                    continuation,
+                },
+            )
+            .await?;
         require_same_identity(&state, headers, &principal).await?;
         session.find_input(&receipt.request_id).await?;
         let status = if receipt.created {

@@ -57,11 +57,11 @@ test('interactive inputs and messages expose fixed-boundary pagination; unsuppor
   const {request}=await host(t,{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}});
   const path='/channels/chat/sessions/123e4567-e89b-42d3-a456-426614174000';
   assert.equal((await request(path,'PUT',{})).status,201);
-  let response=await request(`${path}/inputs`,'POST',{requestId:'q1',content:'first',mode:'steer'});
+  let response=await request(`${path}/inputs`,'POST',{branchId:'main',requestId:'q1',content:'first',mode:'steer'});
   assert.equal(response.status,400);
-  response=await request(`${path}/inputs`,'POST',{requestId:'q1',content:'first',mode:'followUp'});
+  response=await request(`${path}/inputs`,'POST',{branchId:'main',requestId:'q1',content:'first',mode:'followUp'});
   assert.equal(response.status,202);
-  response=await request(`${path}/inputs`,'POST',{requestId:'q2',content:'second'});
+  response=await request(`${path}/inputs`,'POST',{branchId:'main',requestId:'q2',content:'second'});
   assert.equal(response.status,202);
   const q2Events=await request(`${path}/inputs/q2/events`);
   const q2Text=await q2Events.text();
@@ -90,19 +90,19 @@ test('turn cancellation is scoped to its target and an old-target retry leaves l
   const {request}=await host(t,protocol);
   const path='/channels/chat/sessions/123e4567-e89b-42d3-a456-426614174001';
   await request(path,'PUT',{});
-  const first=await(await request(`${path}/inputs`,'POST',{requestId:'q1',content:'first'})).json() as {turnId:string};
+  const first=await(await request(`${path}/inputs`,'POST',{branchId:'main',requestId:'q1',content:'first'})).json() as {turnId:string};
   await firstStarted;
-  await request(`${path}/inputs`,'POST',{requestId:'q2',content:'queued'});
-  let response=await request(`${path}/cancellations`,'POST',{turnId:first.turnId});
+  await request(`${path}/inputs`,'POST',{branchId:'main',requestId:'q2',content:'queued'});
+  let response=await request(`${path}/cancellations`,'POST',{branchId:'main',turnId:first.turnId});
   assert.equal(response.status,200);
   assert.equal((await(await request(`${path}/inputs/q1`)).json() as {status:string}).status,'cancelled');
   assert.equal((await(await request(`${path}/inputs/q2`)).json() as {status:string}).status,'discarded');
 
-  await request(`${path}/inputs`,'POST',{requestId:'q3',content:'later'});
+  await request(`${path}/inputs`,'POST',{branchId:'main',requestId:'q3',content:'later'});
   const laterEvents=await request(`${path}/inputs/q3/events`);
   const laterText=await laterEvents.text();
   assert.ok(parseEvents(laterText).some(event=>event.type==='result'&&event.data.input.status==='completed'));
-  const oldRetry=await request(`${path}/cancellations`,'POST',{turnId:first.turnId});
+  const oldRetry=await request(`${path}/cancellations`,'POST',{branchId:'main',turnId:first.turnId});
   assert.equal(oldRetry.status,200);
   assert.equal((await(await request(`${path}/inputs/q3`)).json() as {status:string}).status,'completed');
   assert.equal(calls,2);
@@ -117,7 +117,7 @@ test('interactive SSE carries structured snapshots and deltas; message reads rec
   const {request}=await host(t,protocol,()=>readable);
   t.after(()=>{releaseDelta();releaseResult();});
   const path='/channels/chat/sessions/123e4567-e89b-42d3-a456-426614174002';
-  await request(path,'PUT',{});await request(`${path}/inputs`,'POST',{requestId:'q1',content:'question'});
+  await request(path,'PUT',{});await request(`${path}/inputs`,'POST',{branchId:'main',requestId:'q1',content:'question'});
   const response=await request(`${path}/inputs/q1/events`);assert.equal(response.status,200);
   const reader=response.body!.getReader();
   const snapshotText=await readUntil(reader,text=>parseEvents(text).some(event=>event.type==='snapshot'));

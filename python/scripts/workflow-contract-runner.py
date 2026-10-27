@@ -52,7 +52,7 @@ async def run(value):
         handle = await core.create_session(channel="workflow", session_id=str(uuid4()), principal=owner)
         sid = handle.session_id
         try:
-            result = await (await handle.submit(request_id="run", content="task")).wait()
+            result = await (await handle.submit(branch_id=(await handle.view()).get("branch", {}).get("branchId"), request_id="run", content="task")).wait()
             before = model_calls
             facts = await handle.tool_facts(investigation_ref, request_id="run") if investigation_ref else None
             output = dict(status=result["status"], modelCalls=model_calls, toolExecutions=tool_executions,
