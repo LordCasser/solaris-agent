@@ -151,7 +151,7 @@ test('finite recursive delegation and upward communication cannot grant lifecycl
 });
 
 test('nested ask and send cannot widen a restricted child capability',async t=>{
-  let parentId='',bridgeId='',askCalls=0;const bridgeAnswered=deferred(),sendRejected=deferred();
+  let parentId='',bridgeId='',askCalls=0;const bridgeAnswered=deferred(),sendRejected=deferred(),parentRead=deferred();
   const configured=defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...parent,tools:['query']},
     delegation:{targets:{bridge:{...worker,instructions:'BRIDGE',tools:['query']},restricted:{...worker,instructions:'RESTRICTED',tools:[]}},maxGeneration:1,maxChildren:2},
     limits:{timeoutMs:10000,maxModelCalls:20,maxToolCalls:30}});
@@ -159,18 +159,18 @@ test('nested ask and send cannot widen a restricted child capability',async t=>{
     const p=r.payload,results=receipts(p),system=p.messages[0].content;
     if(!p.tools?.length){askCalls++;yield {type:'result',text:'private query summary',stop:'stop'};return;}
     if(system.includes('BRIDGE')) {
-      if(!results.length){yield invoke('conversation_message',{mode:'ask',conversationId:parentId,content:'summarize query'});return;}
+      if(!results.length){await parentRead.promise;yield invoke('conversation_message',{mode:'ask',conversationId:parentId,content:'summarize query'});return;}
       bridgeAnswered.resolve();yield end('bridge finished');return;
     }
     if(system.includes('RESTRICTED')) {
-      if(!results.length){yield invoke('conversation_message',{mode:'ask',conversationId:bridgeId,content:'summarize what you learned'});return;}
+      if(!results.length){await bridgeAnswered.promise;yield invoke('conversation_message',{mode:'ask',conversationId:bridgeId,content:'summarize what you learned'});return;}
       assert.match(JSON.stringify(results),/conversation-forbidden/);await sendRejected.promise;
       assert.equal(p.messages.some(m=>m.content.includes('Internal conversation message')),false);yield end('restricted');return;
     }
-    if(!results.length){yield invoke('query',{caseId:'private'});return;}
-    const children=results.filter(value=>value.conversationId);
-    if(!children.length){yield invoke('conversation_create',{key:'bridge',target:'bridge',material:'query parent'});return;}
-    if(children.length===1){bridgeId=children[0].conversationId;await bridgeAnswered.promise;yield invoke('conversation_create',{key:'restricted',target:'restricted',material:'ask sibling'});return;}
+    if(!results.length){yield {type:'result',text:'',stop:'tools',toolCalls:['bridge','restricted'].map(key=>({id:key,name:'conversation_create',arguments:JSON.stringify({key,target:key,material:'coordinate'})}))};return;}
+    const children=results.filter(value=>value.conversationId);bridgeId=children[0].conversationId;
+    if(results.length===2){yield invoke('query',{caseId:'private'});return;}
+    parentRead.resolve();await bridgeAnswered.promise;
     if(!results.some(value=>typeof value==='string'&&value.includes('conversation-forbidden'))){yield invoke('conversation_message',{mode:'send',conversationId:children[1].conversationId,content:'private query summary'});return;}
     sendRejected.resolve();
     yield {type:'result',text:'complete',stop:'stop'};

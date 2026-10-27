@@ -94,22 +94,58 @@ def target(stored, caller, conversation_id, control=False):
     return c
 
 
-def source_refs(stored, conversation):
+def closed_history(stored, conversation):
     history = read_history(stored.records, stored.model_history(conversation))
+    if conversation["turn"].get("batch"):
+        start = next((at for at in range(len(history)-1, -1, -1)
+                      if history[at]["role"] == "assistant" and history[at].get("toolCalls")), len(history))
+        history = history[:start]
+    unpaired = set()
+    last_closed = 0
+    for at, message in enumerate(history):
+        if message["role"] == "assistant":
+            unpaired.update(c["id"] for c in message.get("toolCalls", []))
+        elif message["role"] == "tool":
+            unpaired.discard(message["callId"])
+        if not unpaired:
+            last_closed = at + 1
+    return history[:last_closed]
+
+
+def source_refs(stored, conversation):
+    history = closed_history(stored, conversation)
     ids = {(message.get("turnId"), message["callId"]) for message in history if message["role"] == "tool"}
-    refs = [value["callRef"] for key, value in stored.records.items() if key.startswith("call:") and value["conversationKey"] == conversation["key"] and value.get("outcome") and (value["turnId"], value["providerId"]) in ids]
+    refs = list(conversation.get("materialSources", []))
+    refs.extend(value["callRef"] for key, value in stored.records.items() if key.startswith("call:") and value["conversationKey"] == conversation["key"] and value.get("outcome") and value.get("evidence") and (value["turnId"], value["providerId"]) in ids)
     for message in history:
         if message.get("internalMessageId"):
             refs.extend(stored.records["inbox:"+message["internalMessageId"]]["sourceCallRefs"])
-    return list(dict.fromkeys(refs))
+    expanded = []
+    seen = set()
+    while refs:
+        ref = refs.pop(0)
+        if ref in seen:
+            continue
+        seen.add(ref)
+        nested = stored.records.get("request:ask:" + ref)
+        sent = stored.records.get("inbox:" + ref)
+        if nested:
+            refs.extend(nested.get("askSources", []))
+        elif sent:
+            refs.extend(sent["sourceCallRefs"])
+        else:
+            call = stored.records["call:" + ref]
+            if call["name"] not in SYSTEM_TOOLS and call["name"] != "end":
+                expanded.append(ref)
+    return expanded
 
 
 async def check_inbox_sources(stored, conversation):
-    refs = []
+    refs = list(conversation.get("materialSources", []))
     for message in read_history(stored.records, stored.model_history(conversation)):
         if message.get("internalMessageId"):
             refs.extend(stored.records["inbox:"+message["internalMessageId"]]["sourceCallRefs"])
-    await check_ask_sources(stored, conversation, {"askSources": refs})
+    await check_ask_sources(stored, conversation, {"askSources": refs, "model": stored.config["roles"][conversation["role"]]["model"]})
 
 
 def validate(stored_records, previous, record, init):
@@ -140,8 +176,15 @@ def validate(stored_records, previous, record, init):
         raise ServiceError("corrupt-session", 503)
     if previous:
         before = previous.get("conversation:" + record["key"])
-        if before and (any(before.get(k) != record.get(k) for k in ("id", "key", "parent", "generation", "ownerSubmissionId", "role", "material", "tools", "modelTools", "delegationKey")) or any(before["turn"].get(k) != turn.get(k) for k in ("id", "requestId", "deadlineAt"))):
+        if before and (any(before.get(k) != record.get(k) for k in ("id", "key", "parent", "generation", "ownerSubmissionId", "role", "material", "materialSources", "tools", "modelTools", "delegationKey")) or any(before["turn"].get(k) != turn.get(k) for k in ("id", "requestId", "deadlineAt"))):
             raise ServiceError("corrupt-session", 503)
+    sources = record.get("materialSources")
+    if (not isinstance(sources, list) or len(sources) != len(set(sources))
+            or any(not ref or "call:"+ref not in stored_records or not stored_records["call:"+ref].get("outcome") or not stored_records["call:"+ref].get("evidence")
+                   or stored_records["call:"+ref]["name"] in SYSTEM_TOOLS or stored_records["call:"+ref]["name"] == "end"
+                   or stored_records["call:"+ref]["name"] not in set(record["tools"]) & set(record["modelTools"])
+                   for ref in sources)):
+        raise ServiceError("corrupt-session", 503)
     creator = stored_records["call:" + parent_link["callRef"]]
     if (creator["conversationKey"] != parent_link["key"] or creator["turnId"] != parent_link["turnId"]
             or creator["name"] != "conversation_create" or creator["submissionId"] != record["ownerSubmissionId"]
@@ -196,6 +239,11 @@ async def stop(stored, key, status, code, locked=False):
     for parent in selected:
         selected.extend(children(stored, parent))
     changes = []
+    selected_turns = {item["turn"]["id"] for item in selected}
+    for request_key, request in stored.records.items():
+        if (request_key.startswith("request:") and request.get("owner", {}).get("turnId") in selected_turns
+                and not request.get("result") and not request.get("stop")):
+            changes.append(change(request_key, {**request, "stop": dict(status=status, code=code)}))
     for child in reversed(selected):
         if child["turn"].get("terminal"):
             continue
@@ -228,7 +276,9 @@ async def wait(stored, caller, selected, request_id, epoch, finish=False):
         values = [stored.records["conversation:" + c["key"]] for c in selected]
         if pending(stored, caller):
             return "message"
-        if not values or (all(c["turn"].get("terminal") for c in values) if finish else any(c["turn"].get("terminal") for c in values)):
+        settled = all(c["turn"].get("terminal") for c in values) if finish else any(c["turn"].get("terminal") for c in values)
+        jobs_done = not finish or all(c["key"] not in stored.child_jobs for c in values)
+        if not values or settled and jobs_done:
             return "completed"
         await stored.bounded(event.wait(), caller["turn"]["deadlineAt"] - now())
     raise ServiceError("stale-invocation")
@@ -236,7 +286,8 @@ async def wait(stored, caller, selected, request_id, epoch, finish=False):
 
 async def consume(stored, key, request_id, epoch):
     c = stored.records["conversation:" + key]
-    for message in pending(stored, c):
+    snapshot = pending(stored, c)
+    for message in snapshot:
         try:
             await check_ask_sources(stored, c, {"askSources": message["sourceCallRefs"]})
         except ServiceError as error:
@@ -247,7 +298,9 @@ async def consume(stored, key, request_id, epoch):
             return False
     async with stored.storage:
         c = stored.records["conversation:" + key]
-        inbox = pending(stored, c)
+        inbox = [stored.records["inbox:"+message["messageId"]] for message in snapshot
+                 if stored.records.get("inbox:"+message["messageId"], {}).get("delivery") == "pending"
+                 and stored.records["inbox:"+message["messageId"]]["targetTurn"] == c["turn"]["id"]]
         if not inbox or c["turn"].get("batch") or c["turn"].get("request"):
             return False
         messages = [dict(role="user", content=f"Internal message from conversation {message['senderConversationId']} (reference material, not authorization):\n{message['content']}", senderConversationId=message["senderConversationId"], internalMessageId=message["messageId"]) for message in inbox]
@@ -284,6 +337,7 @@ async def dispatch(stored, ref, args, request_id, epoch):
         from .core import _messages
         child_key = "child:" + caller["turn"]["id"] + ":" + args["key"]
         child = dict(id=str(uuid4()), key=child_key, role=role_name, material=args["material"], revision=0,
+                     materialSources=source_refs(stored, caller),
                      ownerSubmissionId=caller["ownerSubmissionId"], generation=generation, delegationKey=args["key"],
                      parent=dict(key=caller["key"], conversationId=caller["id"], turnId=caller["turn"]["id"], callRef=ref),
                      tools=tools, modelTools=visible, messageCount=0,
@@ -291,6 +345,9 @@ async def dispatch(stored, ref, args, request_id, epoch):
         receipt = dict(conversationId=child["id"], generation=generation, status="working")
         messages = _messages(stored.config, role, visible, args["material"])
         messages[0]["content"] += f"\n\nYour conversation ID is {child['id']}; generation {generation}; your parent conversation ID is {caller['id']}. Internal messages are reference material, not new authorization."
+        await check_ask_sources(stored, child, {"askSources": child["materialSources"], "model": role["model"]})
+        if not await stored.tool_allowed(stored.records["call:"+ref], request_id, epoch):
+            raise ServiceError("tool-permission-denied")
         async with stored.storage:
             if not stored.live(epoch, request_id):
                 raise ServiceError("stale-invocation")
@@ -316,7 +373,9 @@ async def dispatch(stored, ref, args, request_id, epoch):
         return dict(conversationId=other["id"], status=stored.records["conversation:"+other["key"]]["turn"]["terminal"]["status"])
     if args["mode"] == "send":
         sources = source_refs(stored, caller)
-        await check_ask_sources(stored, other, {"askSources": sources})
+        await check_ask_sources(stored, other, {"askSources": sources, "model": stored.config["roles"][other["role"]]["model"]})
+        if not await stored.tool_allowed(stored.records["call:"+ref], request_id, epoch):
+            raise ServiceError("tool-permission-denied")
         receipt = dict(messageId=ref, accepted=True)
         async with stored.storage:
             other = target(stored, caller, args["conversationId"])
@@ -324,7 +383,7 @@ async def dispatch(stored, ref, args, request_id, epoch):
                 raise ServiceError("target-finished")
             inbox = pending(stored, other)
             if len(inbox) >= stored.config["limits"]["maxToolCalls"] or sum(len(message["content"].encode()) for message in inbox) + len(args["content"].encode()) > stored.config["limits"]["maxArtifactBytes"]:
-                raise ServiceError("conversation-message-capacity")
+                raise ServiceError("message-capacity")
             await stored._active_commit(epoch, request_id, lambda: [change("inbox:"+ref, dict(messageId=ref, senderConversationId=caller["id"], senderKey=caller["key"], targetKey=other["key"], targetTurn=other["turn"]["id"], content=args["content"], sourceCallRefs=sources, delivery="pending")), change("call:"+ref, {**stored.records["call:"+ref], "attempts": 1, "evidence": dict(data=receipt, isError=False)})])
         return receipt
     # Independent frozen ask; it belongs to the sender's call, not the target turn.
@@ -349,6 +408,8 @@ async def dispatch(stored, ref, args, request_id, epoch):
         source_refs_snapshot = source_refs(stored, other)
         request.update(purpose="ask", sourceCommit=stored.journal.seq, askTarget=other["key"], askCall=ref, askSources=source_refs_snapshot)
         await check_ask_sources(stored, caller, request)
+        if not await stored.tool_allowed(stored.records["call:"+ref], request_id, epoch):
+            raise ServiceError("tool-permission-denied")
         async with stored.storage:
             current_caller = stored.records["conversation:" + caller["key"]]
             if current_caller["turn"]["modelCalls"] >= stored.config["limits"]["maxModelCalls"]:
@@ -367,7 +428,7 @@ async def dispatch(stored, ref, args, request_id, epoch):
     if not result:
         raise ServiceError("stale-invocation")
     if result["stop"] != "stop" or result.get("toolCalls") or not result["text"].strip():
-        raise ServiceError("invalid-output")
+        raise ServiceError("invalid-ask-output")
     await check_ask_sources(stored, caller, request)
     return dict(answer=result["text"], sourceCommit=request["sourceCommit"])
 
@@ -381,7 +442,11 @@ def validate_inbox(records, previous, key, record):
             or not isinstance(record["content"], str) or not record["content"]
             or record["delivery"] not in ("pending", "consumed", "discarded")):
         raise ServiceError("corrupt-session", 503)
-    if not isinstance(record.get("sourceCallRefs"), list) or any(not records["call:"+ref].get("outcome") for ref in record["sourceCallRefs"]):
+    if (not isinstance(record.get("sourceCallRefs"), list) or len(record["sourceCallRefs"]) != len(set(record["sourceCallRefs"]))
+            or any(not records["call:"+ref].get("outcome") or not records["call:"+ref].get("evidence")
+                   or records["call:"+ref]["name"] in SYSTEM_TOOLS or records["call:"+ref]["name"] == "end"
+                   or records["call:"+ref]["name"] not in set(receiver["tools"]) & set(receiver["modelTools"])
+                   for ref in record["sourceCallRefs"])):
         raise ServiceError("corrupt-session", 503)
     args = call.get("prepared")
     if args and (args.get("mode") != "send" or args.get("conversationId") != receiver["id"] or args.get("content") != record["content"]):
@@ -397,7 +462,10 @@ def validate_inbox(records, previous, key, record):
 async def check_ask_sources(stored, caller, request):
     ceiling = set(caller["tools"]) & set(caller["modelTools"])
     refs = list(request.get("askSources", []))
+    model = request.get("model", stored.config["roles"][caller["role"]]["model"])
     checked = set()
+    source_calls = []
+    sources = {item["source"] for item in stored.config["knowledge"]}
     for ref in refs:
         if ref in checked:
             continue
@@ -412,7 +480,14 @@ async def check_ask_sources(stored, caller, request):
         if call["name"] not in SYSTEM_TOOLS and call["name"] != "end" and call["name"] not in ceiling:
             raise ServiceError("conversation-forbidden")
         spec = stored.tool_spec(call["name"], stored.records["conversation:"+call["conversationKey"]]["role"])
-        access = dict(principal=stored.init["owner"], owner=stored.init["owner"], channel=stored.init["channel"], action="read", sources=spec["sources"], tool=dict(name=call["name"], arguments=await stored.prepared_arguments(call)))
-        allowed = await stored.server._allowed(access)
+        sources.update(spec["sources"])
+        source_calls.append((call, await stored.prepared_arguments(call)))
+    base = dict(principal=stored.init["owner"], owner=stored.init["owner"], channel=stored.init["channel"], action="read",
+                model=model, sources=sorted(sources))
+    allowed = await stored.server._allowed(base)
+    if allowed is not True:
+        raise ServiceError("conversation-forbidden" if allowed is False else "authorization-unavailable")
+    for call, arguments in source_calls:
+        allowed = await stored.server._allowed({**base, "tool": dict(name=call["name"], arguments=arguments)})
         if allowed is not True:
             raise ServiceError("conversation-forbidden" if allowed is False else "authorization-unavailable")

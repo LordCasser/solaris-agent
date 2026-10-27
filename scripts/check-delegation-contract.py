@@ -37,4 +37,26 @@ for kind in ("workflow", "interactive"):
         assert result.returncode == 0, (kind, language, result.stdout, result.stderr)
         assert json.loads(result.stdout) == expected, (kind, language, result.stdout)
     print(f"{kind}: {len(languages)} native SDKs agree on delegation, identity, usage and cold reads", flush=True)
-print(f"{len(languages)} implementations: 2 delegation/usage scenarios passed", flush=True)
+
+AUDIT_EXPECTED = {
+    "status": "completed",
+    "children": 1,
+    "childModelCalls": 2,
+    "narrowChildModelCalls": 0,
+    "askCalls": 1,
+    "observeStatuses": ["completed"],
+    "observeReasons": ["snapshot", "completed"],
+    "narrowCreateError": "conversation-forbidden",
+    "sendAccepted": True,
+}
+for mode in ("workflow", "interactive"):
+    for language in languages:
+        result = subprocess.run(COMMANDS[language], input=json.dumps({"scenario": "audit", "mode": mode}), text=True,
+                                capture_output=True, timeout=40, cwd=ROOT,
+                                env={**os.environ, "PYTHONPATH": str(ROOT / "python/src")})
+        assert result.returncode == 0, ("audit", mode, language, result.stdout, result.stderr)
+        actual = json.loads(result.stdout)
+        comparable = {key: actual.get(key) for key in AUDIT_EXPECTED}
+        assert comparable == AUDIT_EXPECTED, ("audit", mode, language, comparable)
+    print(f"audit/{mode}: {len(languages)} native SDKs agree on snapshot/wait, restricted creation, send and ask", flush=True)
+print(f"{len(languages)} implementations: 4 delegation contract scenarios passed", flush=True)

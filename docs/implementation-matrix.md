@@ -262,3 +262,19 @@ TypeScript 既有 loop HTTP 测试有一次立即读取到 working 的瞬态失�
 原用户演示文档、图片删除、docs.zip 与 .playwright 等 **46 条路径**逐一按 SHA256/缺失状态复核保持原样，不纳入本次提交。所有包/schema 保持初始 **0.1.0**，共同 schema 合计十项。验证为受控模型/本地故障及实际包消费，不新增真实 provider/IAM/远端业务 MCP/断电证据。父子权限、IDLE 唤醒与取消/恢复的另一轮已授权独立审计由并行任务接续，独立问题不混入本次合并提交；Rust target 留给该任务复测并最终清理。
 
 本轮收尾：四个实际分发包的 **89 个**运行时/构建文件与最终源码逐字节一致；归档后 current specs **14/14** strict、十项 schema/包锁映射、本地文档链接及 diff 检查通过。新的集成 change 按实际验收归档，历史 model/usage 八份归档及 delegation 归档均保留。
+
+## 委派权限、IDLE 与取消恢复复审（2026-10-27）
+
+[本轮审计](../openspec/changes/archive/2026-10-27-harden-conversation-delegation/proposal.md)在集成提交后独立进行，先更新根合同，再同步三语言。修复创建 material 丢失工具来源、异步授权后仍接纳 send、ask 被目标后续证据污染、Python 消费未经本次授权的新消息，以及 Python/Rust 将未读取的父/兄弟证据带入子项执行授权的问题。材料来源随现有 conversation 冻结，系统副作用提交前重验工具授权；生命周期摘要与 send 不要求读取目标历史。
+
+三语言统一闭合快照来源、接收模型的当前读取权限、观测 reason 与原 turn 期限。Python 父级收尾等待 child job 清理；局部取消同时终结所属未完成 request，保留已保存结果。确定性测试验证监听登记前后完成、低权限向父级汇报、真实兄弟及上一 submission 的控制拒绝、出生上限与来源恢复、撤权时不投递、取消后重开不重新采用或采样已完成子项。既有单许可、迟到非合作工具、局部失败与显式恢复测试继续通过。
+
+| 实现 | 全量回归 | 实际源码外包消费 |
+|---|---|---|
+| TypeScript | **296/296**，其中新增审计 **12** 项 | npm tarball **1/1**，默认无 MCP 与显式 MCP |
+| Python | **393/393**，委派专项 **22** 项 | sdist→wheel 默认及 MCP 均通过 |
+| Rust | 默认 **159/159**，MCP **164/164**，委派专项 **16** 项 | crate consumer 默认 **4/4**，MCP **5/5** |
+
+根共同对照 **69** 组全部通过：HTTP/SSE/取消/SIGKILL **15**、workflow **15**、timeline **4**、Journal 恢复/损坏 **8**、model/usage **23**、delegation **4**。新增的 workflow/interactive audit runner 通过公开 SDK 证明空观测的 snapshot/completed、窄创建明确拒绝且无子采样、宽子项 send 接纳和独立 ask；原两个并行委派/用量场景继续通过。语言内部记录形状未要求相同。
+
+审计 change 已归档；根与三语言 current specs、初始 0.1.0 的十项 schema/包锁映射及差异检查通过。本轮为受控协议与故障测试、真实本地包消费，没有新增真实 provider/IAM/远端业务 MCP 联调。最后清理本项目 Rust target，保留 Cargo.lock 与全局缓存；用户演示文档、图片删除、docs.zip 和 .playwright-mcp 等无关改动未纳入提交。

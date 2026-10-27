@@ -1647,7 +1647,7 @@ impl Stored {
         action: &str,
         input: Option<&Value>,
         model: Option<&Value>,
-    ) -> (Value, Vec<Value>) {
+    ) -> Result<(Value, Vec<Value>)> {
         let init = self.init().await.unwrap();
         let config = &init["config"];
         let mut sources = array(&config["knowledge"])
@@ -1655,42 +1655,61 @@ impl Stored {
             .map(|k| k["source"].clone())
             .collect::<Vec<_>>();
         let records = self.records().await;
-        let head = input
-            .and_then(|i| i["historyHead"].as_str())
-            .or_else(|| {
-                input
-                    .and_then(|i| i["branchId"].as_str())
-                    .and_then(|id| records.get(&format!("timeline-branch:{id}")))
-                    .and_then(|b| b["head"].as_str())
-            })
-            .unwrap_or(s(
-                &records.get("timeline-current").unwrap_or(&Value::Null)["head"]
-            ));
-        let calls = if branched(&records) {
-            if ["read", "rewind"].contains(&action) && input.is_none() {
-                vec![]
+        let calls = if let Ok(key) = CONVERSATION_SCOPE.try_with(Clone::clone) {
+            let conversation = record(&records, &format!("conversation:{key}"))?;
+            let mut calls = records
+                .prefix("call:")
+                .filter(|(_, call)| call["conversationKey"] == key && !call["evidence"].is_null())
+                .map(|(_, call)| call.clone())
+                .collect::<Vec<_>>();
+            let mut seen = calls
+                .iter()
+                .map(|call| s(&call["callRef"]).to_owned())
+                .collect::<std::collections::HashSet<_>>();
+            for call in delegation::context_sources(&records, &conversation)? {
+                if seen.insert(s(&call["callRef"]).to_owned()) {
+                    calls.push(call);
+                }
+            }
+            calls
+        } else {
+            let head = input
+                .and_then(|i| i["historyHead"].as_str())
+                .or_else(|| {
+                    input
+                        .and_then(|i| i["branchId"].as_str())
+                        .and_then(|id| records.get(&format!("timeline-branch:{id}")))
+                        .and_then(|b| b["head"].as_str())
+                })
+                .unwrap_or(s(
+                    &records.get("timeline-current").unwrap_or(&Value::Null)["head"]
+                ));
+            if branched(&records) {
+                if ["read", "rewind"].contains(&action) && input.is_none() {
+                    vec![]
+                } else {
+                    records
+                        .resources(head)
+                        .map(|r| {
+                            r.range(0, r.len(), false)
+                                .into_iter()
+                                .map(|(_, e)| e.value.as_ref().clone())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                }
             } else {
                 records
-                    .resources(head)
-                    .map(|r| {
-                        r.range(0, r.len(), false)
-                            .into_iter()
-                            .map(|(_, e)| e.value.as_ref().clone())
-                            .collect::<Vec<_>>()
+                    .iter()
+                    .filter(|(k, v)| {
+                        k.starts_with("call:")
+                            && !v["evidence"].is_null()
+                            && (init["kind"] != "loop"
+                                || input.is_some_and(|i| i["submissionId"] == v["submissionId"]))
                     })
-                    .unwrap_or_default()
+                    .map(|(_, v)| v.clone())
+                    .collect::<Vec<_>>()
             }
-        } else {
-            records
-                .iter()
-                .filter(|(k, v)| {
-                    k.starts_with("call:")
-                        && !v["evidence"].is_null()
-                        && (init["kind"] != "loop"
-                            || input.is_some_and(|i| i["submissionId"] == v["submissionId"]))
-                })
-                .map(|(_, v)| v.clone())
-                .collect::<Vec<_>>()
         };
         for c in &calls {
             if let Some(spec) = array(&config["tools"])
@@ -1710,7 +1729,7 @@ impl Stored {
         } else if init["kind"] == "generation" {
             access["model"] = config["generate"]["model"].clone();
         }
-        (access, calls)
+        Ok((access, calls))
     }
     async fn allowed(
         &self,
@@ -1720,7 +1739,7 @@ impl Stored {
         model: Option<&Value>,
     ) -> Result<Authorization> {
         let server = self.server()?;
-        let (access, calls) = self.access(owner, action, input, model).await;
+        let (access, calls) = self.access(owner, action, input, model).await?;
         let result = server.allowed(access.clone()).await;
         if result != Authorization::Allowed {
             return Ok(result);
@@ -3882,7 +3901,7 @@ impl WorkflowContext {
             let init = stored.init().await.unwrap();
             let (mut access, _) = stored
                 .access(&init["owner"], "tool", Some(&input), None)
-                .await;
+                .await?;
             access["tool"] = json!({"name":"end"});
             match stored.server()?.allowed(access).await {
                 Authorization::Allowed => tools.push(json!("end")),
@@ -4119,7 +4138,7 @@ impl Stored {
                 self.input(id).await.as_ref(),
                 None,
             )
-            .await;
+            .await?;
         let mut sources = array(&access["sources"]);
         for source in array(&spec["sources"]) {
             if !sources.contains(&source) {
@@ -5189,7 +5208,7 @@ impl Stored {
                 return Err(err("invalid-tool-calls"));
             }
             let submission_id = self.input(id).await.unwrap()["submissionId"].clone();
-            let batch=calls.iter().map(|v|json!({"callRef":uid(),"conversationKey":conversation_key,"turnId":c["turn"]["id"],"submissionId":submission_id,"providerId":v["id"],"name":v["name"],"rawArguments":v["arguments"],"deadlineAt":if system_tool_name(s(&v["name"])) {n(&c["turn"]["deadlineAt"])} else {n(&c["turn"]["deadlineAt"]).min(now()+n(&limits["toolTimeoutMs"]))},"attempts":0})).collect::<Vec<_>>();
+            let batch=calls.iter().map(|v|json!({"callRef":uid(),"conversationKey":conversation_key,"turnId":c["turn"]["id"],"submissionId":submission_id,"providerId":v["id"],"name":v["name"],"rawArguments":v["arguments"],"deadlineAt":if system_tool_name(s(&v["name"])) || v["name"] == "end" {n(&c["turn"]["deadlineAt"])} else {n(&c["turn"]["deadlineAt"]).min(now()+n(&limits["toolTimeoutMs"]))},"attempts":0})).collect::<Vec<_>>();
             c["turn"]["batch"] = json!(
                 batch
                     .iter()

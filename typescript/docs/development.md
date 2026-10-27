@@ -462,3 +462,11 @@ Journal 候选测试额外核对失败校验及整行写完丢回执都不发布
 共同 [delegation runner](../test/delegation-contract-runner.ts) 的 TypeScript 双模式输出按新增 usage 合同通过：worker 为两次 child 和一次 ask，ask 单列 10 token，缓存共同样本命中率 2/7、覆盖率均为 1；输入/session/根调查投影一致。关闭后移除全部当前 channel/provider 冷开，完整统计与原快照相等，查询前后 JSONL 字节不变，凭证和协议回调均不执行。跨语言整体结果由根验收记录。
 
 最终 `npm run test:package` **1/1** 通过：实际 npm tarball 在源码树之外默认不安装 MCP，严格消费者类型与核心执行通过，并通过公开包入口复跑 workflow/interactive 委派及完整 usage 合同；随后显式安装 MCP 并验证本地受控 HTTP 工具、事实和子路径声明。以上均为本地受控验证，未新增真实 provider 或远端 MCP 联调。
+
+## 委派权限与恢复复审（2026-10-27）
+
+根 `harden-conversation-delegation` 审查先复现四个失败：创建 material 丢失来源、send 在异步来源检查撤权后仍接纳、ask 的回答被目标后来新增证据拒绝、受限子项向父级汇报时被要求读取父级历史。现沿 conversation 保存不可变 materialSources，从原历史最近闭合批次提取来源；ask 的 payload/source 同步冻结，创建、投递和问答冻结之前重验工具授权。模型采用时的逐来源授权保留 selected model。observe/cancel 使用归属与工具权限，协调及 end 使用原 turn 期限。
+
+`test/delegation-audit.test.ts` 12 项覆盖上述问题、监听登记前后完成、出生上限在授权放宽后的恢复、材料来源冷重开及撤权、父取消优先于已保存子结果、真实兄弟/上轮 submission ID 的控制拒绝，以及父子不同模型时未读历史的权限隔离。已有 delegation 回归继续验证单模型/工具许可、局部取消、迟到非合作工具、ask 已保存结果恢复和递归限额。原 nested ask 用例改为先创建受限 child 再取得私有证据，以继续验证转述来源而不先触发新的创建拒绝。
+
+最终 `npm test` **296/296**；`npm run test:package` **1/1** 实际源码外 tarball 消费通过，包括默认无 MCP、显式 MCP 和委派/usage 公开入口。根共同 runner 结果另见实现矩阵。以上为受控时序、权限回调及本地包消费，不代表真实 provider 或远端 IAM 联调；包及 schema 保持首次正式发布前 **0.1.0**。

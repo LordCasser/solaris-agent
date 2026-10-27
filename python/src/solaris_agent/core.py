@@ -391,7 +391,10 @@ def _validate_request_identity(record, before, init, records, requests, birth):
             raise ServiceError("corrupt-session", 503)
         for ref in record.get("askSources", []):
             source = records["call:"+ref]
-            if not source.get("outcome"):
+            reader = records["conversation:"+call["conversationKey"]]
+            if (not source.get("outcome") or not source.get("evidence")
+                    or source["name"] in delegates.SYSTEM_TOOLS or source["name"] == "end"
+                    or source["name"] not in set(reader["tools"]) & set(reader["modelTools"])):
                 raise ServiceError("corrupt-session", 503)
     if record["purpose"] == "summary":
         source = requests(record.get("summaryFor"))
@@ -840,8 +843,14 @@ class _Stored:
             records = self.journal.records.indexes.view(head)
         records = self.records if records is None else records
         candidates = records.prefix("call:") if hasattr(records, "prefix") else records.items()
+        conversation = delegates.current(self)
         calls = [c for k, c in candidates if k.startswith("call:") and c.get("evidence") and
+                 (not conversation or c["conversationKey"] == conversation["key"]) and
                  (self.init["kind"] != "loop" or input and c["submissionId"] == input["submissionId"])]
+        if conversation:
+            known = {call["callRef"] for call in calls}
+            calls.extend(self.records["call:"+ref] for ref in delegates.source_refs(self, conversation)
+                         if ref not in known and self.records.get("call:"+ref, {}).get("evidence"))
         for call in calls:
             spec = self.tool_spec(call["name"], self.records["conversation:" + call["conversationKey"]]["role"])
             sources.extend(spec["sources"])

@@ -12,7 +12,7 @@ import { loopInputs, loopRecords, loopPrefix, loopTime, type LoopSchedule } from
 import { chatCompletions, estimateInputTokens } from './protocol.js';
 import { artifactTool, endTool, conversationTool, SYSTEM_TOOLS, boundedText, toolSpec, type ToolContext, type ToolDefinition, type ToolResult } from './tools.js';
 import { readArtifact, saveArtifact, type Artifact } from './artifacts.js';
-import { historyChanges, historyRange, historyNotes, historyCalls, historyEvidence, readPayload, storePayload, type Compaction, type History, type StoredMessage } from './history.js';
+import { historyChanges, historyRange, historyNotes, historyCalls, historyEvidence, readHistory, readPayload, storePayload, type Compaction, type History, type StoredMessage } from './history.js';
 import { selectRange, summaryPayload, validSummary } from './compaction.js';
 
 export type ServerOptions = {
@@ -360,7 +360,7 @@ class StoredSession {
     const selectedInput=data(records).input;
     const seed=selectedInput?.seedHead?this.journal.at(selectedInput.seedHead):records===this.records?this.seedRecords:undefined;
     const evidence=[...this.scopedEvidence(records),...(seed&&this.state.init.kind==='workflow'?historyEvidence(seed):[])];
-    const access=this.access(principal,action,records);
+    const access={...this.access(principal,action,records),...(model?{model}:{})};
     if(seed&&this.state.init.kind==='workflow')for(const call of historyEvidence(seed))if(call.evidence)access.sources=[...new Set([...access.sources,...this.workflowConfig.tools.find(t=>t.name===call.name)?.sources??[]])];
     const allowed=await this.server.allowed({...access,...(model?{model}:{})});
     if(allowed!==true)return allowed;
@@ -1034,7 +1034,7 @@ class StoredSession {
   }
   async consumeMessages(c:Conversation,epoch:number) {
     const pending=this.pendingMessages(c);
-    for(const [,entry] of pending)await this.sourcesReadable(c,entry.sourceCallRefs);
+    for(const [,entry] of pending)await this.sourcesReadable(c,entry.sourceCallRefs,this.workflowConfig.roles[c.role].model);
     await this.activeCommit(epoch,()=>{
       const current=this.records.get(`conversation:${c.key}`) as Conversation;
       if(current.turn.request||current.turn.batch||current.turn.terminal)return [];
@@ -1065,7 +1065,7 @@ class StoredSession {
         const {request:_request,batch:_batch,...turn}=c.turn;
         changes.push(...conversationChanges({...c,turn:{...turn,terminal:{status,code},terminalAt:Date.now()}},messages));
       }
-      for(const [id,request] of entriesOf<Request>(records,'request:'))if(request.owner&&stopped.has(request.owner.conversationKey??request.owner.key)&&!request.result&&!request.stop)changes.push({id,value:{...request,stop:{status,code}}});
+      for(const [id,request] of entriesOf<Request>(records,'request:'))if(request.owner?.turnId&&conversations.some(([,c])=>stopped.has(c.key)&&c.turn.id===request.owner!.turnId)&&!request.result&&!request.stop)changes.push({id,value:{...request,stop:{status,code}}});
       for(const [id,message] of entriesOf<Inbox>(records,'inbox:'))if(stopped.has(message.targetKey)&&!message.consumed&&!message.discarded)changes.push({id,value:{...message,discarded:true}});
       return changes;
     });
@@ -1078,9 +1078,6 @@ class StoredSession {
     if(root(target)!==root(c))throw new ServiceError('conversation-forbidden');
     return target;
   }
-  async targetReadable(c:Conversation,target:Conversation) {
-    await this.sourcesReadable(c,this.targetSources(target),this.workflowConfig.roles[target.role].model);
-  }
   async sourcesReadable(c:Conversation,refs:readonly string[],model?:ModelRef) {
     const access={...this.access(this.state.init.owner,'read'),...(model?{model}:{})};
     const require=async(value:Access)=>{const allowed=await this.server.allowed(value);if(allowed==='unknown'){await this.block('authorization-unavailable');throw new ServiceError('authorization-unavailable');}if(!allowed)throw new ServiceError('conversation-forbidden');};
@@ -1092,8 +1089,12 @@ class StoredSession {
     }
   }
   targetSources(target:Conversation,records=this.records):string[] {
-    const refs=new Set<string>();
-    for(const call of historyEvidence(records))if(call.conversationKey===target.key&&call.outcome) {
+    const refs=new Set<string>(target.materialSources??[]);
+    let messages=readHistory(records,{id:target.id,count:target.messageCount});
+    if(target.turn.batch){const start=messages.findLastIndex(message=>message.role==='assistant'&&!!message.toolCalls?.length);messages=messages.slice(0,start);}
+    for(const message of messages)for(const ref of message.callRefs??[]) {
+      const call=records.get(`call:${ref}`) as ToolCall;
+      if(!call.evidence||!call.outcome)continue;
       if(call.askRef)for(const ref of (records.get(`request:ask:${call.callRef}`) as Request).askSources??[])refs.add(ref);
       if(!SYSTEM_TOOLS.includes(call.name)&&call.name!=='end')refs.add(call.callRef);
     }
@@ -1101,6 +1102,7 @@ class StoredSession {
     return [...refs];
   }
   async systemEvidence(ref:string,value:Json,epoch:number,extra:{id:string;value:unknown}[]=[]) {
+    if(!await this.toolAllowed(this.records.get(`call:${ref}`) as ToolCall,epoch)){if(this.live(epoch))throw new ServiceError('tool-permission-denied');return;}
     await this.activeCommit(epoch,()=>{const current=this.records.get(`call:${ref}`) as ToolCall;return current.evidence||current.outcome?[]:[...extra,{id:`call:${ref}`,value:{...current,attempts:Math.max(1,current.attempts),evidence:{data:value,isError:false}}}];});
   }
   async coordinate(call:ToolCall,c:Conversation,epoch:number,signal:AbortSignal) {
@@ -1108,7 +1110,7 @@ class StoredSession {
     if(call.name==='conversation_create') {
       const delegation=config.delegation!;
       const roleName=delegation.targets[args.target],model=config.roles[roleName];
-      if(!model)throw new ServiceError('unknown-delegation-target');
+      if(!model)throw new ServiceError('delegation-target-not-allowed');
       const generation=(c.generation??0)+1;
       if(generation>delegation.maxGeneration)throw new ServiceError('delegation-generation-limit');
       let child=this.directChildren(c).find(child=>child.parent!.keyName===args.key);
@@ -1130,9 +1132,11 @@ class StoredSession {
         const turnId=randomUUID(),key=`d:${c.turn.id}:${args.key}`;
         const modelTools=[...(model.modelTools??model.tools??[]).filter(name=>tools.includes(name)),'end',...coordinationTools(config,generation)];
         const messages=contextMessages(config,model,modelTools,args.material);
-        child={id:randomUUID(),key,role:roleName,ownerSubmissionId:c.ownerSubmissionId,revision:c.revision,material:args.material,tools,modelTools,generation,parent:{key:c.key,turnId:c.turn.id,callRef:call.callRef,keyName:args.key},input:{submissionId:randomUUID(),delivery:'included',turnId,content:args.material},messageCount:messages.length,turn:{id:turnId,deadlineAt:c.turn.deadlineAt,modelCalls:0,toolCalls:0}};
+        child={id:randomUUID(),key,role:roleName,ownerSubmissionId:c.ownerSubmissionId,revision:c.revision,material:args.material,materialSources:this.targetSources(c),tools,modelTools,generation,parent:{key:c.key,turnId:c.turn.id,callRef:call.callRef,keyName:args.key},input:{submissionId:randomUUID(),delivery:'included',turnId,content:args.material},messageCount:messages.length,turn:{id:turnId,deadlineAt:c.turn.deadlineAt,modelCalls:0,toolCalls:0}};
         messages[0].content+=`\nConversation identity: ${child.id}. Generation: ${generation}. Parent conversation: ${c.id}. You may communicate with the parent; you cannot observe or cancel it.`;
         const created=child;
+        await this.sourcesReadable(created,created.materialSources!,model.model);
+        if(!await this.toolAllowed(call,epoch)){if(this.live(epoch))throw new ServiceError('tool-permission-denied');return;}
         await this.activeCommit(epoch,()=>{
           const parent=this.records.get(`conversation:${c.key}`) as Conversation;
           if(parent.turn.id!==c.turn.id||parent.turn.terminal)throw new ServiceError('stale-invocation');
@@ -1148,22 +1152,22 @@ class StoredSession {
     if(call.name==='conversation_observe') {
       const targets:Conversation[]=args.conversationIds?args.conversationIds.map((id:string)=>this.relatedTarget(c,id,true)):this.directChildren(c);
       if(targets.length>100)throw new ServiceError('observation-too-large');
-      for(const child of targets){await this.targetReadable(c,child);this.startChild(child,epoch);}
+      for(const child of targets)this.startChild(child,epoch);
       if(args.wait&&targets.length)await this.untilChanged(()=>!this.live(epoch)||this.pendingMessages(c).length>0||targets.some(child=>(this.records.get(`conversation:${child.key}`) as Conversation).turn.terminal!==undefined),signal,c.turn.deadlineAt);
       if(!this.live(epoch))return;
-      for(const child of targets)await this.targetReadable(c,this.records.get(`conversation:${child.key}`) as Conversation);
       await this.systemEvidence(call.callRef,{items:targets.map(child=>this.childStatus(this.records.get(`conversation:${child.key}`) as Conversation)),reason:args.wait?this.pendingMessages(c).length?'message':'completed':'snapshot'},epoch);return;
     }
     const target=this.relatedTarget(c,args.conversationId,call.name==='conversation_cancel');
     if(call.name==='conversation_cancel') {
+      if(!await this.toolAllowed(call,epoch)){if(this.live(epoch))throw new ServiceError('tool-permission-denied');return;}
       await this.stopChild(target.key,'cancelled','cancelled');
       await this.children.get(target.key)?.job;
       await this.systemEvidence(call.callRef,{conversationId:target.id,status:(this.records.get(`conversation:${target.key}`) as Conversation).turn.terminal!.status},epoch);return;
     }
-    await this.targetReadable(c,target);
     if(args.mode==='send') {
       const sourceCallRefs=this.targetSources(c);
-      await this.sourcesReadable(target,sourceCallRefs);
+      await this.sourcesReadable(target,sourceCallRefs,config.roles[target.role].model);
+      if(!await this.toolAllowed(call,epoch)){if(this.live(epoch))throw new ServiceError('tool-permission-denied');return;}
       await this.activeCommit(epoch,()=>{
         const current=this.records.get(`conversation:${target.key}`) as Conversation,original=this.records.get(`call:${call.callRef}`) as ToolCall;
         if(original.evidence)return [];
@@ -1187,20 +1191,19 @@ class StoredSession {
       const frozen=storePayload(payload,requestRef);
       request={requestRef,model:model.model,payload:frozen.payload,estimatedInputTokens,purpose:'ask',askSources:this.targetSources(target),owner:{key:c.key,revision:c.revision,role:target.role,material:args.content,deadlineAt:call.deadlineAt,turnId:c.turn.id}};
       const prepared=request;
+      await this.sourcesReadable(c,prepared.askSources!,model.model);
+      if(!await this.toolAllowed(call,epoch)){if(this.live(epoch))throw new ServiceError('tool-permission-denied');return;}
       await this.activeCommit(epoch,()=>{
         const sender=this.records.get(`conversation:${c.key}`) as Conversation;
         if(sender.turn.modelCalls>=config.limits.maxModelCalls)throw new ServiceError('model-call-limit');
         return [{id:requestKey,value:prepared},...frozen.changes,{id:`conversation:${c.key}`,value:{...sender,turn:{...sender.turn,modelCalls:sender.turn.modelCalls+1}}},{id:`call:${call.callRef}`,value:{...this.records.get(`call:${call.callRef}`) as ToolCall,attempts:1,askRef:requestRef,targetKey:target.key,sourceCommit}}];
       });
     }
-    for(const ref of request.askSources??[]) {
-      const source=this.records.get(`call:${ref}`) as ToolCall;
-      if(!c.tools.includes(source.name)||!c.modelTools.includes(source.name))throw new ServiceError('conversation-forbidden');
-    }
+    await this.sourcesReadable(c,request.askSources??[],model.model);
     const result=await this.execution.run({...this.execution.getStore()!,ask:true,askSources:request.askSources},()=>this.sample(requestKey,model,epoch,signal));
     if(!result||!this.live(epoch))return;
     if(result.stop!=='stop'||result.toolCalls?.length||!result.text.trim())throw new ServiceError('invalid-ask-output');
-    await this.targetReadable(c,target);
+    await this.sourcesReadable(c,request.askSources??[],model.model);
     await this.systemEvidence(call.callRef,{answer:result.text,sourceCommit:(this.records.get(`call:${call.callRef}`) as ToolCall).sourceCommit!},epoch);
   }
   async investigate(key:string,epoch:number,signal:AbortSignal):Promise<void> {
@@ -1285,7 +1288,7 @@ class StoredSession {
       }
       const calls=result.toolCalls;
       if(!calls?.length||calls.length>64||new Set(calls.map(t=>t.id)).size!==calls.length||calls.some(t=>!t.id||!t.name||typeof t.arguments!=='string')){await this.saveStop('failed','invalid-tool-calls');return;}
-      const batch:ToolCall[]=calls.map(t=>({callRef:randomUUID(),conversationKey:key,turnId:c.turn.id,providerId:t.id,name:t.name,rawArguments:t.arguments,deadlineAt:t.name==='conversation_observe'||t.name==='conversation_cancel'||t.name==='end'?c.turn.deadlineAt:Math.min(c.turn.deadlineAt,Date.now()+config.limits.toolTimeoutMs),attempts:0}));
+      const batch:ToolCall[]=calls.map(t=>({callRef:randomUUID(),conversationKey:key,turnId:c.turn.id,providerId:t.id,name:t.name,rawArguments:t.arguments,deadlineAt:SYSTEM_TOOLS.includes(t.name)||t.name==='end'?c.turn.deadlineAt:Math.min(c.turn.deadlineAt,Date.now()+config.limits.toolTimeoutMs),attempts:0}));
       await this.activeCommit(epoch,()=>[...conversationChanges({...c,turn:{...turn,toolCalls:c.turn.toolCalls+calls.length,batch:batch.map(t=>t.callRef)}},[{role:'assistant',content:result.text,toolCalls:calls,callRefs:batch.map(call=>call.callRef),...(messageId?{messageId}:{})}]),...batch.map(call=>({id:`call:${call.callRef}`,value:call}))]);
       if(c.turn.toolCalls+calls.length>config.limits.maxToolCalls){await this.saveStop('failed','tool-call-limit');return;}
     }

@@ -4,7 +4,8 @@ use futures_util::stream;
 use serde_json::{Value, json};
 use solaris_agent::{
     AgentServer, Authorization, Authorizer, CredentialResolver, Handler, ModelStream, Protocol,
-    Result, ServerOptions, WorkflowContext, define_interactive_channel, define_workflow_channel,
+    Result, ServerOptions, Tool, WorkflowContext, define_interactive_channel,
+    define_workflow_channel,
 };
 use std::{
     io::Read,
@@ -345,15 +346,304 @@ pub async fn run(kind: &str) -> Result<Value> {
         json!({"status":result["status"],"children":script.receipts.lock().unwrap().len(),"childModelCalls":script.children.load(Ordering::SeqCst),"askCalls":script.asks.load(Ordering::SeqCst),"observeStatuses":script.statuses.lock().unwrap().iter().map(|item|item["status"].clone()).collect::<Vec<_>>(),"askAnswer":script.answer.lock().unwrap().clone(),"createVisibleAtLimit":script.at_limit.load(Ordering::SeqCst),"parallel":script.children.load(Ordering::SeqCst)==2,"usage":usage_contract}),
     )
 }
+struct AuditTool;
+#[async_trait]
+impl solaris_agent::ToolHandler for AuditTool {
+    async fn execute(&self, _: Value, _: solaris_agent::ToolContext) -> Result<Value> {
+        Ok(json!({"data":{"finding":"private evidence"}}))
+    }
+}
+struct AuditScript {
+    mode: String,
+    stage: AtomicUsize,
+    child_model_calls: AtomicUsize,
+    narrow_child_model_calls: AtomicUsize,
+    ask_calls: AtomicUsize,
+    child_id: Mutex<String>,
+    children: AtomicUsize,
+    root_id: Mutex<String>,
+    reasons: Mutex<Vec<Value>>,
+    statuses: Mutex<Vec<Value>>,
+    narrow_error: Mutex<String>,
+    send_accepted: AtomicBool,
+}
+#[async_trait]
+impl Authorizer for AuditScript {
+    async fn authorize(&self, _: Value) -> Authorization {
+        Authorization::Allowed
+    }
+}
+#[async_trait]
+impl CredentialResolver for AuditScript {
+    async fn resolve(&self, _: Value, _: &str) -> Result<String> {
+        Ok("fixture".into())
+    }
+}
+#[async_trait]
+impl Handler for AuditScript {
+    async fn advance(&self, _: Value, ctx: WorkflowContext) -> Result<()> {
+        let result = ctx.investigate("parent", "parent", "audit", None).await?;
+        if result["status"] == "completed" {
+            ctx.finish("done").await?;
+        }
+        Ok(())
+    }
+}
+#[async_trait]
+impl Protocol for AuditScript {
+    async fn stream(&self, request: Value) -> Result<ModelStream> {
+        let payload = &request["payload"];
+        let tools = payload["tools"].as_array().cloned().unwrap_or_default();
+        let messages = payload["messages"].as_array().unwrap();
+        let prompt = messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if tools.is_empty() {
+            self.ask_calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(Box::pin(stream::iter(vec![Ok(
+                json!({"type":"result","text":"child summary","stop":"stop"}),
+            )])));
+        }
+        if !prompt.contains("PARENT") && (prompt.contains("WORKER") || prompt.contains("NARROW")) {
+            self.child_model_calls.fetch_add(1, Ordering::SeqCst);
+            if prompt.contains("NARROW") {
+                self.narrow_child_model_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(tail) = prompt.split("Conversation coordination identity: ").nth(1) {
+                if let Some((object, _)) = tail.split_once("}.") {
+                    if let Ok(identity) = serde_json::from_str::<Value>(&format!("{object}}}")) {
+                        if let Some(parent_id) = identity["parentConversationId"].as_str() {
+                            *self.root_id.lock().unwrap() = parent_id.to_string();
+                        }
+                    }
+                }
+            }
+            let lower_prompt = prompt.to_lowercase();
+            let parent_marker = "your parent conversation id is ";
+            let conversation_marker = "parent conversation: ";
+            let (position, offset) = if let Some(position) = lower_prompt.find(parent_marker) {
+                (position, parent_marker.len())
+            } else if let Some(position) = lower_prompt.find(conversation_marker) {
+                (position, conversation_marker.len())
+            } else {
+                (usize::MAX, 0)
+            };
+            if position != usize::MAX {
+                let tail = &prompt[position + offset..];
+                let identity = tail
+                    .split(|ch: char| ch == '.' || ch == ';' || ch == ' ')
+                    .next()
+                    .unwrap_or("");
+                if !identity.is_empty() {
+                    *self.root_id.lock().unwrap() = identity.to_string();
+                }
+            }
+            let prior = messages
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .filter_map(|m| serde_json::from_str::<Value>(m["content"].as_str()?).ok())
+                .collect::<Vec<_>>();
+            let event = if prior.iter().any(|value| value["accepted"] == true) {
+                self.send_accepted.store(true, Ordering::SeqCst);
+                calls(vec![("end", json!({"answer":"child"}))])
+            } else {
+                let root_id = self.root_id.lock().unwrap().clone();
+                calls(vec![(
+                    "conversation_message",
+                    json!({"mode":"send","conversationId":root_id,"content":"child completed"}),
+                )])
+            };
+            return Ok(Box::pin(stream::iter(vec![Ok(event)])));
+        }
+        let results = messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| serde_json::from_str::<Value>(m["content"].as_str()?).ok())
+            .collect::<Vec<_>>();
+        let stage = self.stage.load(Ordering::SeqCst);
+        if matches!(stage, 1 | 2) {
+            if let Some(observed) = results
+                .iter()
+                .rev()
+                .find(|value| value.get("reason").is_some())
+            {
+                if let Some(reason) = observed.get("reason") {
+                    self.reasons.lock().unwrap().push(reason.clone());
+                }
+            }
+        }
+        let event = match stage {
+            0 => calls(vec![("conversation_observe", json!({"wait":false}))]),
+            1 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+            2 => calls(vec![("query", json!({"query":"private"}))]),
+            3 => calls(vec![(
+                "conversation_create",
+                json!({"key":"narrow","target":"narrow","material":"private evidence"}),
+            )]),
+            4 => {
+                if prompt.contains("conversation-forbidden") {
+                    *self.narrow_error.lock().unwrap() = "conversation-forbidden".into();
+                }
+                calls(vec![(
+                    "conversation_create",
+                    json!({"key":"wide","target":"worker","material":"private evidence"}),
+                )])
+            }
+            5 => {
+                let created = results
+                    .iter()
+                    .filter_map(|value| value["conversationId"].as_str())
+                    .collect::<Vec<_>>();
+                let id = created.last().copied().unwrap_or_default().to_string();
+                self.children.store(created.len(), Ordering::SeqCst);
+                *self.child_id.lock().unwrap() = id.clone();
+                calls(vec![(
+                    "conversation_observe",
+                    json!({"conversationIds":[id],"wait":true}),
+                )])
+            }
+            6 => {
+                let observed = results
+                    .iter()
+                    .rev()
+                    .find(|value| value.get("reason").is_some());
+                if let Some(items) = observed.and_then(|value| value["items"].as_array()) {
+                    self.statuses.lock().unwrap().extend(
+                        items
+                            .iter()
+                            .filter(|item| item["status"] == "completed")
+                            .map(|item| item["status"].clone()),
+                    );
+                }
+                if self.statuses.lock().unwrap().is_empty() {
+                    calls(vec![(
+                        "conversation_observe",
+                        json!({"conversationIds":[self.child_id.lock().unwrap().clone()],"wait":true}),
+                    )])
+                } else {
+                    calls(vec![(
+                        "conversation_message",
+                        json!({"mode":"ask","conversationId":self.child_id.lock().unwrap().clone(),"content":"summarize the child"}),
+                    )])
+                }
+            }
+            _ => {
+                if self.mode == "interactive" {
+                    json!({"type":"result","text":"done","stop":"stop"})
+                } else {
+                    calls(vec![("end", json!({"answer":"done"}))])
+                }
+            }
+        };
+        if stage != 6 || !self.statuses.lock().unwrap().is_empty() {
+            self.stage.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(Box::pin(stream::iter(vec![
+            Ok(
+                json!({"type":"usage","usage":{"input":1,"output":1},"finalFields":["input","output"]}),
+            ),
+            Ok(event),
+        ])))
+    }
+}
+async fn run_audit(mode: &str) -> Result<Value> {
+    let end = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false});
+    let parent = json!({"model":"model/parent","instructions":"PARENT","sampling":{"maxOutputTokens":256},"tools":["query"],"end":end});
+    let worker = json!({"model":"model/worker","instructions":"WORKER","sampling":{"maxOutputTokens":256},"tools":["query"],"end":end});
+    let mut narrow = worker.clone();
+    narrow["instructions"] = json!("NARROW");
+    narrow["tools"] = json!([]);
+    let script = Arc::new(AuditScript {
+        mode: mode.into(),
+        stage: AtomicUsize::new(0),
+        child_model_calls: AtomicUsize::new(0),
+        narrow_child_model_calls: AtomicUsize::new(0),
+        ask_calls: AtomicUsize::new(0),
+        child_id: Mutex::new(String::new()),
+        children: AtomicUsize::new(0),
+        root_id: Mutex::new(String::new()),
+        reasons: Mutex::new(vec![]),
+        statuses: Mutex::new(vec![]),
+        narrow_error: Mutex::new(String::new()),
+        send_accepted: AtomicBool::new(false),
+    });
+    let mut config = json!({"name":"delegation","version":"1","tools":["query"],"delegation":{"targets":{"narrow":narrow,"worker":worker},"maxGeneration":1,"maxChildren":3},"limits":{"timeoutMs":20000,"maxModelCalls":20,"maxToolCalls":30}});
+    let channel = if mode == "interactive" {
+        let mut conversation = parent.clone();
+        conversation.as_object_mut().unwrap().remove("end");
+        config["conversation"] = conversation;
+        define_interactive_channel(config, script.clone())?
+    } else {
+        config["roles"] = json!({"parent":parent});
+        define_workflow_channel(config, script.clone())?
+    };
+    let tool = Tool::new(
+        json!({"name":"query","description":"Read private evidence.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false},"replay":"never","sources":["private"]}),
+        Arc::new(AuditTool),
+    )?;
+    let dir =
+        std::env::temp_dir().join(format!("solaris-delegation-audit-{}", uuid::Uuid::new_v4()));
+    let mut opts = ServerOptions::new(
+        dir.clone(),
+        vec![channel],
+        vec![
+            json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"parent","wireModelId":"parent","contextTokens":32768,"maxOutputTokens":1024},{"id":"worker","wireModelId":"worker","contextTokens":32768,"maxOutputTokens":1024}]}),
+        ],
+        "b".repeat(64),
+        script.clone(),
+        script.clone(),
+    );
+    opts.tools = vec![tool];
+    opts.protocol = script.clone();
+    opts.max_concurrent_requests = 3;
+    let server = AgentServer::create(opts).await?;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let owner = json!({"namespace":"contract","id":"owner","scope":"team"});
+    let session = server
+        .create_session("delegation", &session_id, owner)
+        .await?;
+    let view = session.view().await?;
+    *script.root_id.lock().unwrap() = view["conversationId"].as_str().unwrap_or_default().into();
+    let receipt = session
+        .submit(
+            "audit",
+            json!("audit"),
+            solaris_agent::InputOptions {
+                branch_id: view["branch"]["branchId"].as_str().map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let result = tokio::time::timeout(Duration::from_secs(10), receipt.wait())
+        .await
+        .expect("audit timed out")?;
+    let reasons = script.reasons.lock().unwrap().clone();
+    let mut statuses = script.statuses.lock().unwrap().clone();
+    statuses.sort_by_key(|value| value.as_str().unwrap_or("").to_string());
+    let output = json!({
+        "status":result["status"], "children":script.children.load(Ordering::SeqCst),
+        "childModelCalls":script.child_model_calls.load(Ordering::SeqCst), "narrowChildModelCalls":script.narrow_child_model_calls.load(Ordering::SeqCst),
+        "askCalls":script.ask_calls.load(Ordering::SeqCst), "observeStatuses":statuses, "observeReasons":reasons,
+        "narrowCreateError":script.narrow_error.lock().unwrap().clone(),
+        "sendAccepted":script.send_accepted.load(Ordering::SeqCst)
+    });
+    server.close().await?;
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(output)
+}
 #[allow(dead_code)]
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).unwrap();
     let value: Value = serde_json::from_str(&input).unwrap();
-    println!(
-        "{}",
+    let result = if value["scenario"] == "audit" {
+        run_audit(value["mode"].as_str().unwrap_or("workflow")).await?
+    } else {
         run(value["kind"].as_str().unwrap_or("workflow")).await?
-    );
+    };
+    println!("{result}");
     Ok(())
 }

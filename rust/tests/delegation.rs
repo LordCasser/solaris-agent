@@ -3,7 +3,7 @@ use futures_util::{future::BoxFuture, stream};
 use serde_json::{Value, json};
 use solaris_agent::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -33,6 +33,44 @@ impl Authorizer for Auth {
 }
 #[async_trait]
 impl CredentialResolver for Auth {
+    async fn resolve(&self, _: Value, _: &str) -> Result<String> {
+        Ok("key".into())
+    }
+}
+struct SlowEndAuth;
+#[async_trait]
+impl Authorizer for SlowEndAuth {
+    async fn authorize(&self, access: Value) -> Authorization {
+        if access["tool"]["name"] == "end" {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Authorization::Allowed
+    }
+}
+#[async_trait]
+impl CredentialResolver for SlowEndAuth {
+    async fn resolve(&self, _: Value, _: &str) -> Result<String> {
+        Ok("key".into())
+    }
+}
+struct ParentModelPrivateRead;
+#[async_trait]
+impl Authorizer for ParentModelPrivateRead {
+    async fn authorize(&self, access: Value) -> Authorization {
+        if access["action"] == "read"
+            && access["model"] == "e/child"
+            && access["sources"]
+                .as_array()
+                .is_some_and(|sources| sources.contains(&json!("private")))
+        {
+            Authorization::Denied
+        } else {
+            Authorization::Allowed
+        }
+    }
+}
+#[async_trait]
+impl CredentialResolver for ParentModelPrivateRead {
     async fn resolve(&self, _: Value, _: &str) -> Result<String> {
         Ok("key".into())
     }
@@ -766,13 +804,16 @@ async fn narrow_child_cannot_ask_through_parent_prior_ask_to_wider_sibling() {
     let wide = Arc::new(AtomicUsize::new(0));
     let narrow = Arc::new(AtomicUsize::new(0));
     let asks = Arc::new(AtomicUsize::new(0));
+    let ask_ready = Arc::new(Notify::new());
     let protocol = script({
         let asks = asks.clone();
+        let ask_ready = ask_ready.clone();
         move |r| {
             let p = p.clone();
             let wide = wide.clone();
             let narrow = narrow.clone();
             let asks = asks.clone();
+            let ask_ready = ask_ready.clone();
             Box::pin(async move {
                 let all = r["payload"]["messages"].to_string();
                 if all.contains("following internal question") {
@@ -787,34 +828,41 @@ async fn narrow_child_cannot_ask_through_parent_prior_ask_to_wider_sibling() {
                     });
                 }
                 if all.contains("CHILD_NARROW") {
-                    return Ok(if narrow.fetch_add(1, Ordering::SeqCst) == 0 {
-                        assert!(!r["payload"]["tools"].to_string().contains("secret"));
-                        let identity = r["payload"]["messages"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .find_map(|m| {
-                                m["content"].as_str().and_then(|s| {
-                                    s.strip_prefix("Conversation coordination identity: ")
-                                })
+                    if narrow.load(Ordering::SeqCst) == 0 {
+                        ask_ready.notified().await;
+                    }
+                    assert!(!r["payload"]["tools"].to_string().contains("secret"));
+                    let identity = r["payload"]["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find_map(|m| {
+                            m["content"].as_str().and_then(|s| {
+                                s.strip_prefix("Conversation coordination identity: ")
                             })
-                            .unwrap();
-                        let identity: Value =
-                            serde_json::from_str(identity.split(". Internal").next().unwrap())
-                                .unwrap();
-                        calls(vec![(
+                        })
+                        .unwrap();
+                    let identity: Value =
+                        serde_json::from_str(identity.split(". Internal").next().unwrap()).unwrap();
+                    return Ok(match narrow.fetch_add(1, Ordering::SeqCst) {
+                        0 => calls(vec![(
+                            "conversation_message",
+                            json!({"mode":"send","conversationId":identity["parentConversationId"],"content":"SAFE CHILD UPDATE"}),
+                        )]),
+                        1 => calls(vec![(
                             "conversation_message",
                             json!({"mode":"ask","conversationId":identity["parentConversationId"],"content":"Repeat your classified answer"}),
-                        )])
-                    } else {
-                        assert!(
-                            receipts(&r)
-                                .last()
-                                .unwrap()
-                                .to_string()
-                                .contains("conversation-forbidden")
-                        );
-                        end()
+                        )]),
+                        _ => {
+                            assert!(
+                                receipts(&r)
+                                    .last()
+                                    .unwrap()
+                                    .to_string()
+                                    .contains("conversation-forbidden")
+                            );
+                            end()
+                        }
                     });
                 }
                 let receipts = receipts(&r);
@@ -825,17 +873,25 @@ async fn narrow_child_cannot_ask_through_parent_prior_ask_to_wider_sibling() {
                     )]),
                     1 => calls(vec![("conversation_observe", json!({"wait":true}))]),
                     2 => calls(vec![(
-                        "conversation_message",
-                        json!({"mode":"ask","conversationId":receipts[0]["conversationId"],"content":"Summarize"}),
-                    )]),
-                    3 => calls(vec![(
                         "conversation_create",
                         json!({"key":"narrow","target":"narrow","material":"narrow"}),
                     )]),
-                    4 => calls(vec![(
-                        "conversation_observe",
-                        json!({"wait":true,"conversationIds":[receipts.last().unwrap()["conversationId"]]}),
+                    3 => calls(vec![(
+                        "conversation_message",
+                        json!({"mode":"ask","conversationId":receipts[0]["conversationId"],"content":"Summarize"}),
                     )]),
+                    4 => {
+                        ask_ready.notify_one();
+                        let narrow = receipts
+                            .iter()
+                            .filter(|r| r["conversationId"].is_string() && r["generation"] == 1)
+                            .last()
+                            .unwrap();
+                        calls(vec![(
+                            "conversation_observe",
+                            json!({"wait":true,"conversationIds":[narrow["conversationId"]]}),
+                        )])
+                    }
                     _ => text(),
                 })
             })
@@ -1127,8 +1183,8 @@ async fn parent_cannot_control_grandchild_directly_but_cancel_cleans_entire_subt
             })
         })
     });
-    let server = server(&dir, channel("interactive", 2, 3), protocol, 3).await;
-    let (_, sub) = submit(&server).await;
+    let initial_server = server(&dir, channel("interactive", 2, 3), protocol.clone(), 3).await;
+    let (session, sub) = submit(&initial_server).await;
     assert_eq!(done(&sub).await["status"], "completed");
     let all = records(&dir);
     let children = all
@@ -1141,7 +1197,36 @@ async fn parent_cannot_control_grandchild_directly_but_cancel_cleans_entire_subt
             .iter()
             .all(|(_, c)| c["turn"]["terminal"]["status"] == "cancelled")
     );
-    server.close().await.unwrap();
+    let stopped_turns = children
+        .iter()
+        .map(|(_, child)| child["turn"]["id"].as_str().unwrap())
+        .collect::<HashSet<_>>();
+    assert!(
+        all.iter()
+            .filter(|(key, request)| {
+                key.starts_with("request:")
+                    && stopped_turns.contains(request["owner"]["turnId"].as_str().unwrap_or(""))
+            })
+            .all(|(_, request)| !request["result"].is_null() || !request["stop"].is_null())
+    );
+    initial_server.close().await.unwrap();
+    let recovered_server = server(&dir, channel("interactive", 2, 3), protocol, 3).await;
+    let recovered = recovered_server
+        .open_session("test", &session.session_id(), owner())
+        .await
+        .unwrap();
+    recovered.resume().await.unwrap();
+    let recovered_records = records(&dir);
+    assert!(
+        recovered_records
+            .iter()
+            .filter(|(key, request)| {
+                key.starts_with("request:")
+                    && stopped_turns.contains(request["owner"]["turnId"].as_str().unwrap_or(""))
+            })
+            .all(|(_, request)| !request["result"].is_null() || !request["stop"].is_null())
+    );
+    recovered_server.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -1208,25 +1293,40 @@ async fn send_provenance_cannot_be_forwarded_or_queried_by_a_narrow_receiver() {
                     "conversation_create",
                     json!({"key":"wide","target":"wide","material":"wide"}),
                 )]),
-                1 => calls(vec![("conversation_observe", json!({"wait":true}))]),
-                2 => {
-                    assert!(all.contains("SECRET FROM WIDE"));
-                    calls(vec![(
-                        "conversation_create",
-                        json!({"key":"narrow","target":"narrow","material":"narrow"}),
-                    )])
-                }
-                3 => calls(vec![(
-                    "conversation_message",
-                    json!({"mode":"send","conversationId":receipts.last().unwrap()["conversationId"],"content":"SECRET FROM WIDE"}),
+                1 => calls(vec![(
+                    "conversation_create",
+                    json!({"key":"narrow","target":"narrow","material":"narrow"}),
                 )]),
+                2 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                3 => {
+                    assert!(all.contains("SECRET FROM WIDE"));
+                    let narrow = receipts
+                        .iter()
+                        .find(|r| {
+                            r["generation"] == 1
+                                && r["conversationId"] != receipts[0]["conversationId"]
+                        })
+                        .unwrap();
+                    calls(vec![
+                        (
+                            "conversation_create",
+                            json!({"key":"after-private","target":"narrow","material":"late"}),
+                        ),
+                        (
+                            "conversation_message",
+                            json!({"mode":"send","conversationId":narrow["conversationId"],"content":"SECRET FROM WIDE"}),
+                        ),
+                    ])
+                }
                 4 => {
                     assert!(
                         receipts
-                            .last()
-                            .unwrap()
-                            .to_string()
-                            .contains("conversation-forbidden")
+                            .iter()
+                            .filter(|receipt| receipt
+                                .to_string()
+                                .contains("conversation-forbidden"))
+                            .count()
+                            >= 2
                     );
                     gate.notify_one();
                     let narrow = receipts
@@ -1276,6 +1376,193 @@ async fn send_provenance_cannot_be_forwarded_or_queried_by_a_narrow_receiver() {
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].1["status"], "consumed");
     assert!(!inbox[0].1["sourceCallRefs"].as_array().unwrap().is_empty());
+    let narrow_child = all
+        .iter()
+        .find(|(key, c)| key.starts_with("conversation:") && c["role"] == "delegation:narrow")
+        .unwrap();
+    assert!(narrow_child.1["materialSources"].is_array());
+    for reference in narrow_child.1["materialSources"].as_array().unwrap() {
+        assert!(all.contains_key(&format!("call:{}", reference.as_str().unwrap())));
+    }
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn child_freezes_sources_from_the_parents_closed_context() {
+    let dir = Temp::new();
+    let parent = Arc::new(AtomicUsize::new(0));
+    let protocol = script(move |request| {
+        let parent = parent.clone();
+        Box::pin(async move {
+            if is_child(&request) {
+                return Ok(end());
+            }
+            Ok(match parent.fetch_add(1, Ordering::SeqCst) {
+                0 => calls(vec![("secret", json!({}))]),
+                1 => calls(vec![("conversation_create", create("a"))]),
+                2 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                _ => text(),
+            })
+        })
+    });
+    let mut worker = role();
+    worker["tools"] = json!(["secret"]);
+    let mut main = role();
+    main.as_object_mut().unwrap().remove("end");
+    main["tools"] = json!(["secret"]);
+    let definition = define_interactive_channel(
+        json!({"name":"test","version":"1","tools":["secret"],"conversation":main,"delegation":{"targets":{"worker":worker},"maxGeneration":1,"maxChildren":2},"limits":{"timeoutMs":60000,"maxModelCalls":20,"maxToolCalls":32}}),
+        Arc::new(Flow),
+    )
+    .unwrap();
+    let mut options = ServerOptions::new(
+        dir.0.clone(),
+        vec![definition],
+        vec![
+            json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]}),
+        ],
+        "a".repeat(64),
+        Arc::new(Auth),
+        Arc::new(Auth),
+    );
+    options.protocol = protocol;
+    options.tools = vec![
+        Tool::new(
+            json!({"name":"secret","description":"secret data","parameters":{"type":"object","properties":{}},"replay":"safe","sources":["private"]}),
+            Arc::new(Secret),
+        )
+        .unwrap(),
+    ];
+    let server = AgentServer::create(options).await.unwrap();
+    let (_, submission) = submit(&server).await;
+    assert_eq!(done(&submission).await["status"], "completed");
+    let all = records(&dir);
+    let child = all
+        .iter()
+        .find(|(key, c)| key.starts_with("conversation:") && !c["parent"].is_null())
+        .unwrap();
+    let sources = child.1["materialSources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1, "child={:#?}", child.1);
+    let source = &all[&format!("call:{}", sources[0].as_str().unwrap())];
+    assert_eq!(source["name"], "secret");
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn private_parent_history_does_not_block_child_send_end_or_parent_observe() {
+    let dir = Temp::new();
+    let parent = Arc::new(AtomicUsize::new(0));
+    let child_steps = Arc::new(AtomicUsize::new(0));
+    let child_ready = Arc::new(Notify::new());
+    let protocol = script({
+        let child_ready = child_ready.clone();
+        let child_steps = child_steps.clone();
+        move |request| {
+            let parent = parent.clone();
+            let child_ready = child_ready.clone();
+            let child_steps = child_steps.clone();
+            Box::pin(async move {
+                if is_child(&request) {
+                    return Ok(if child_steps.fetch_add(1, Ordering::SeqCst) == 0 {
+                        child_ready.notified().await;
+                        let identity = request["payload"]["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find_map(|message| {
+                                message["content"].as_str().and_then(|content| {
+                                    content.strip_prefix("Conversation coordination identity: ")
+                                })
+                            })
+                            .unwrap();
+                        let identity: Value =
+                            serde_json::from_str(identity.split(". Internal").next().unwrap())
+                                .unwrap();
+                        calls(vec![(
+                            "conversation_message",
+                            json!({"mode":"send","conversationId":identity["parentConversationId"],"content":"SAFE UPDATE"}),
+                        )])
+                    } else {
+                        end()
+                    });
+                }
+                Ok(match parent.fetch_add(1, Ordering::SeqCst) {
+                    0 => calls(vec![("conversation_create", create("a"))]),
+                    1 => calls(vec![("secret", json!({}))]),
+                    2 => {
+                        child_ready.notify_one();
+                        calls(vec![("conversation_observe", json!({"wait":true}))])
+                    }
+                    3 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                    _ => text(),
+                })
+            })
+        }
+    });
+    let mut worker = role();
+    worker["instructions"] = json!("CHILD");
+    worker["model"] = json!("e/child");
+    let mut main = role();
+    main.as_object_mut().unwrap().remove("end");
+    main["tools"] = json!(["secret"]);
+    let definition = define_interactive_channel(
+        json!({"name":"test","version":"1","tools":["secret"],"conversation":main,"delegation":{"targets":{"worker":worker},"maxGeneration":1,"maxChildren":2},"limits":{"timeoutMs":60000,"maxModelCalls":20,"maxToolCalls":32}}),
+        Arc::new(Flow),
+    )
+    .unwrap();
+    let mut options = ServerOptions::new(
+        dir.0.clone(),
+        vec![definition],
+        vec![
+            json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024},{"id":"child","contextTokens":32768,"maxOutputTokens":1024}]}),
+        ],
+        "a".repeat(64),
+        Arc::new(ParentModelPrivateRead),
+        Arc::new(ParentModelPrivateRead),
+    );
+    options.protocol = protocol;
+    options.tools = vec![
+        Tool::new(
+            json!({"name":"secret","description":"secret data","parameters":{"type":"object","properties":{}},"replay":"safe","sources":["private"]}),
+            Arc::new(Secret),
+        )
+        .unwrap(),
+    ];
+    let server = AgentServer::create(options).await.unwrap();
+    let (_, submission) = submit(&server).await;
+    let result = done(&submission).await;
+    let all = records(&dir);
+    assert_eq!(
+        result["status"],
+        "completed",
+        "calls={:?}",
+        all.iter()
+            .filter(|(key, _)| key.starts_with("call:"))
+            .map(|(_, call)| (
+                &call["name"],
+                &call["outcome"],
+                &call["reason"],
+                &call["conversationKey"]
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        all.iter().any(|(key, call)| {
+            key.starts_with("call:")
+                && call["name"] == "conversation_message"
+                && call["prepared"]["mode"] == "send"
+                && call["outcome"] == "completed"
+        }),
+        "calls={:#?}",
+        all.iter()
+            .filter(|(key, _)| key.starts_with("call:"))
+            .collect::<Vec<_>>()
+    );
+    assert!(all.iter().any(|(key, conversation)| {
+        key.starts_with("conversation:")
+            && !conversation["parent"].is_null()
+            && conversation["turn"]["terminal"]["status"] == "completed"
+    }));
     server.close().await.unwrap();
 }
 
@@ -1286,28 +1573,35 @@ async fn empty_target_catalog_keeps_a_valid_schema_and_rejects_forged_creation()
     let protocol = script(move |request| {
         let steps = steps.clone();
         Box::pin(async move {
-            if steps.fetch_add(1, Ordering::SeqCst) == 0 {
-                let spec = request["payload"]["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|tool| tool["name"] == "conversation_create")
-                    .unwrap();
-                assert_eq!(
-                    spec["parameters"]["properties"]["target"],
-                    json!({"type":"string","not":{}})
-                );
-                jsonschema::validator_for(&spec["parameters"]).unwrap();
-                Ok(calls(vec![("conversation_create", create("none"))]))
-            } else {
-                assert!(
-                    receipts(&request)
-                        .last()
+            match steps.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    let spec = request["payload"]["tools"]
+                        .as_array()
                         .unwrap()
-                        .to_string()
-                        .contains("invalid-tool-arguments")
-                );
-                Ok(text())
+                        .iter()
+                        .find(|tool| tool["name"] == "conversation_create")
+                        .unwrap();
+                    assert_eq!(
+                        spec["parameters"]["properties"]["target"],
+                        json!({"type":"string","not":{}})
+                    );
+                    jsonschema::validator_for(&spec["parameters"]).unwrap();
+                    Ok(calls(vec![("conversation_observe", json!({"wait":true}))]))
+                }
+                1 => {
+                    assert_eq!(receipts(&request).last().unwrap()["reason"], "completed");
+                    Ok(calls(vec![("conversation_create", create("none"))]))
+                }
+                _ => {
+                    assert!(
+                        receipts(&request)
+                            .last()
+                            .unwrap()
+                            .to_string()
+                            .contains("invalid-tool-arguments")
+                    );
+                    Ok(text())
+                }
             }
         })
     });
@@ -1316,6 +1610,45 @@ async fn empty_target_catalog_keeps_a_valid_schema_and_rejects_forged_creation()
     let server = server(&dir, definition, protocol, 1).await;
     let (_, sub) = submit(&server).await;
     assert_eq!(done(&sub).await["status"], "completed");
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn child_end_uses_parent_turn_deadline_instead_of_tool_timeout() {
+    let dir = Temp::new();
+    let parent = Arc::new(AtomicUsize::new(0));
+    let protocol = script(move |request| {
+        let parent = parent.clone();
+        Box::pin(async move {
+            if is_child(&request) {
+                return Ok(end());
+            }
+            Ok(match parent.fetch_add(1, Ordering::SeqCst) {
+                0 => calls(vec![("conversation_create", create("a"))]),
+                1 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                _ => text(),
+            })
+        })
+    });
+    let mut definition = channel("interactive", 1, 2);
+    definition.config["limits"]["toolTimeoutMs"] = json!(1);
+    let mut options = ServerOptions::new(
+        dir.0.clone(),
+        vec![definition],
+        vec![
+            json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]}),
+        ],
+        "a".repeat(64),
+        Arc::new(SlowEndAuth),
+        Arc::new(SlowEndAuth),
+    );
+    options.protocol = protocol;
+    let server = AgentServer::create(options).await.unwrap();
+    let (_, submission) = submit(&server).await;
+    assert_eq!(done(&submission).await["status"], "completed");
+    assert!(records(&dir).iter().any(|(key, call)| {
+        key.starts_with("call:") && call["name"] == "end" && call["outcome"] == "completed"
+    }));
     server.close().await.unwrap();
 }
 

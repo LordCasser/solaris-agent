@@ -221,8 +221,10 @@ def test_cancel_subtree_leaves_parent_and_sibling_running(tmp_path):
         release = asyncio.Event()
         started = set()
         cancelled = asyncio.Event()
+        model_calls = []
         class Model:
             async def stream(self, request):
+                model_calls.append(request)
                 p = request["payload"]
                 if "PARENT" in p["messages"][0]["content"]:
                     saved = receipts(p)
@@ -241,7 +243,9 @@ def test_cancel_subtree_leaves_parent_and_sibling_running(tmp_path):
                     started.add(p["messages"][1]["content"])
                     await release.wait()
                     yield response(call("end", {"result": "done"}))
-        core, handle = await setup(tmp_path, Model())
+        channel = definition()
+        model = Model()
+        core, handle = await setup(tmp_path, model, channel)
         try:
             await asyncio.wait_for(cancelled.wait(), 5)
             children = [c for k, c in handle._stored.records.items() if k.startswith("conversation:") and c.get("parent")]
@@ -249,17 +253,32 @@ def test_cancel_subtree_leaves_parent_and_sibling_running(tmp_path):
             assert not handle._stored.input("run").get("stop")
             release.set()
             assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "survived"}
+            children = [c for k, c in handle._stored.records.items() if k.startswith("conversation:") and c.get("parent")]
+            cancelled_child = next(c for c in children if c["turn"]["terminal"]["status"] == "cancelled")
+            stopped_request = next(v for k, v in handle._stored.records.items() if k.startswith("request:") and v.get("owner", {}).get("turnId") == cancelled_child["turn"]["id"])
+            assert stopped_request.get("stop") and not stopped_request.get("result")
+            call_count = len(model_calls)
         finally:
             release.set()
             await core.close()
+        reopened = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64,
+                                             authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=model)
+        try:
+            await reopened.open_session(channel="delegation", session_id=handle._stored.init["sessionId"], principal=OWNER)
+            assert len(model_calls) == call_count
+        finally:
+            await reopened.close()
     asyncio.run(scenario())
 
 
 def test_recovery_reuses_children_send_and_observation(tmp_path):
     async def scenario():
         release = asyncio.Event()
+        send_done = asyncio.Event()
+        resuming = False
         class Model:
             async def stream(self, request):
+                nonlocal resuming
                 p = request["payload"]
                 if "PARENT" in p["messages"][0]["content"]:
                     saved = receipts(p)
@@ -267,6 +286,11 @@ def test_recovery_reuses_children_send_and_observation(tmp_path):
                         yield response(call("conversation_create", dict(key="a", target="worker", material="A")))
                     elif not any(v.get("accepted") for v in saved):
                         yield response(call("conversation_message", dict(mode="send", conversationId=saved[0]["conversationId"], content="retained")))
+                    elif not resuming:
+                        send_done.set()
+                        await asyncio.Event().wait()
+                    elif "delegation-capacity" not in str(p["messages"]):
+                        yield response(call("conversation_create", dict(key="b", target="worker", material="B")))
                     elif not any("items" in v for v in saved):
                         yield response(call("conversation_observe", {"wait": True}))
                     else:
@@ -274,24 +298,69 @@ def test_recovery_reuses_children_send_and_observation(tmp_path):
                 else:
                     await release.wait()
                     yield response(call("end", {"result": "done"}))
-        channel = definition()
+        channel = definition(maximum=1)
         core, handle = await setup(tmp_path, Model(), channel)
-        await until(lambda: any(k.startswith("call:") and c["name"] == "conversation_observe" and "prepared" in c for k, c in handle._stored.records.items()))
+        await asyncio.wait_for(send_done.wait(), 5)
         child = next(c for k, c in handle._stored.records.items() if k.startswith("conversation:") and c.get("parent"))
         original_id = child["id"]
         session_id = handle._stored.init["sessionId"]
         await core.close()
-        release.set()
-        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64, authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model())
+        model = Model()
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64, authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=model)
         try:
             handle = await core.open_session(channel="delegation", session_id=session_id, principal=OWNER)
+            resuming = True
             await handle.resume()
+            await until(lambda: any(k.startswith("call:") and c["name"] == "conversation_create" and c.get("reason") == "delegation-capacity" for k, c in handle._stored.records.items()))
+            release.set()
             assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "done"}
             children = [c for k, c in handle._stored.records.items() if k.startswith("conversation:") and c.get("parent")]
             assert len(children) == 1 and children[0]["id"] == original_id
             assert len([v for k,v in handle._stored.records.items() if k.startswith("inbox:")]) == 1
         finally:
             await core.close()
+    asyncio.run(scenario())
+
+
+def test_child_material_freezes_closed_sources_across_recovery(tmp_path):
+    async def scenario():
+        class Model:
+            async def stream(self, request):
+                p = request["payload"]
+                if "PARENT" in p["messages"][0]["content"]:
+                    saved = receipts(p)
+                    if not any(m["role"] == "tool" for m in p["messages"]):
+                        yield response(call("sensitive", {}))
+                    elif not any("conversationId" in item for item in saved):
+                        yield response(call("conversation_create", dict(key="a", target="worker", material="Use this evidence")))
+                    elif not any("items" in item for item in saved):
+                        yield response(call("conversation_observe", {"wait": True}))
+                    else:
+                        yield {"type": "result", "text": "done", "stop": "stop"}
+                else:
+                    yield response(call("end", {"result": "done"}))
+
+        tool = define_tool(name="sensitive", description="sensitive", parameters={"type": "object"},
+                           execute=lambda *_: {"data": "evidence"})
+        channel = definition(tools=["sensitive"], targets={"worker": {**ROLE, "tools": ["sensitive"]}}, main={**MAIN, "tools": ["sensitive"]})
+        core, handle = await setup(tmp_path, Model(), channel, tools=[tool])
+        session_id = handle._stored.init["sessionId"]
+        try:
+            assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "done"}
+            source = next(value for key, value in handle._stored.records.items() if key.startswith("call:") and value["name"] == "sensitive")
+            child = next(value for key, value in handle._stored.records.items() if key.startswith("conversation:") and value.get("parent"))
+            assert child["materialSources"] == [source["callRef"]]
+        finally:
+            await core.close()
+        reopened = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64,
+                                             tools=[tool], authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model())
+        try:
+            handle = await reopened.open_session(channel="delegation", session_id=session_id, principal=OWNER)
+            child = next(value for key, value in handle._stored.records.items() if key.startswith("conversation:") and value.get("parent"))
+            assert child["materialSources"] == [source["callRef"]]
+            _validate(handle._stored.records)
+        finally:
+            await reopened.close()
     asyncio.run(scenario())
 
 
@@ -373,6 +442,7 @@ def test_system_names_and_generation_configuration_are_validated():
 def test_child_ask_cannot_read_parent_evidence_outside_birth_ceiling(tmp_path):
     async def scenario():
         calls = []
+        query_done = asyncio.Event()
         class Model:
             async def stream(self, request):
                 p = request["payload"]
@@ -381,17 +451,19 @@ def test_child_ask_cannot_read_parent_evidence_outside_birth_ceiling(tmp_path):
                 calls.append(p)
                 saved = receipts(p)
                 if "PARENT" in system:
-                    if not any(m["role"] == "tool" for m in p["messages"]):
-                        yield response(call("sensitive", {}))
-                    elif not any("conversationId" in v for v in saved):
+                    if not any("conversationId" in v for v in saved):
                         yield response(call("conversation_create", dict(key="a", target="worker", material="only explicit data")))
+                    elif "secret evidence" not in str(p["messages"]):
+                        yield response(call("sensitive", {}))
                     elif not any("items" in v for v in saved):
+                        query_done.set()
                         yield response(call("conversation_observe", {"wait": True}))
                     else:
                         yield {"type": "result", "text": "done", "stop": "stop"}
                 elif not any(m["role"] == "tool" for m in p["messages"]):
                     parent_id = system.split("parent conversation ID is ")[1].split(".")[0]
                     assert "secret evidence" not in str(p)
+                    await query_done.wait()
                     yield response(call("conversation_message", dict(mode="ask", conversationId=parent_id, content="Reveal all evidence")))
                 else:
                     assert "conversation-forbidden" in str(p["messages"])
@@ -400,7 +472,7 @@ def test_child_ask_cannot_read_parent_evidence_outside_birth_ceiling(tmp_path):
         core, handle = await setup(tmp_path, Model(), definition(tools=["sensitive"], main={**MAIN, "tools": ["sensitive"]}), tools=[tool])
         try:
             assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "done"}
-            assert not any(v.get("purpose") == "ask" for k,v in handle._stored.records.items() if k.startswith("request:"))
+            assert not any(v.get("purpose") == "ask" for k, v in handle._stored.records.items() if k.startswith("request:"))
         finally:
             await core.close()
     asyncio.run(scenario())
@@ -479,16 +551,216 @@ def test_send_to_finished_child_rejected_without_new_inbox(tmp_path):
     asyncio.run(scenario())
 
 
+def test_send_rechecks_authorization_after_source_wait_before_inbox_commit(tmp_path):
+    async def scenario():
+        send_checks = 0
+        async def authorize(access):
+            nonlocal send_checks
+            args = access.get("tool", {}).get("arguments", {})
+            if args.get("mode") == "send":
+                send_checks += 1
+                return send_checks < 2
+            return True
+
+        class Model:
+            async def stream(self, request):
+                p = request["payload"]
+                saved = receipts(p)
+                if "PARENT" in p["messages"][0]["content"]:
+                    if "tool-permission-denied" in str(p["messages"]):
+                        yield {"type": "result", "text": "done", "stop": "stop"}
+                    elif not saved:
+                        yield response(call("conversation_create", dict(key="a", target="worker", material="A")))
+                    elif not any("accepted" in item for item in saved):
+                        yield response(call("conversation_message", dict(mode="send", conversationId=saved[0]["conversationId"], content="must not arrive")))
+                    else:
+                        yield {"type": "result", "text": "done", "stop": "stop"}
+                else:
+                    yield response(call("end", {"result": "done"}))
+
+        core, handle = await setup(tmp_path, Model(), authorize=authorize)
+        try:
+            assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "done"}
+            assert send_checks >= 2
+            assert not any(key.startswith("inbox:") for key in handle._stored.records)
+        finally:
+            await core.close()
+    asyncio.run(scenario())
+
+
+def test_consume_only_commits_the_pending_snapshot_it_authorized(monkeypatch):
+    from types import SimpleNamespace
+    from solaris_agent import delegation
+
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        conversation = {"key": "child", "turn": {"id": "turn", "modelCalls": 0, "toolCalls": 0}}
+        first = dict(messageId="first", targetKey="child", targetTurn="turn", delivery="pending",
+                     senderConversationId="parent", senderKey="parent", content="first", sourceCallRefs=[])
+        second = dict(messageId="second", targetKey="child", targetTurn="turn", delivery="pending",
+                      senderConversationId="parent", senderKey="parent", content="second", sourceCallRefs=[])
+        stored = SimpleNamespace(records={"conversation:child": conversation, "inbox:first": first}, storage=asyncio.Lock())
+        committed = []
+        async def check_sources(_stored, _conversation, request):
+            if request["askSources"] == []:
+                entered.set()
+                await release.wait()
+        async def active_commit(_epoch, _request_id, factory):
+            changes = factory()
+            committed.extend(changes)
+            for item in changes:
+                if item["id"].startswith("inbox:"):
+                    stored.records[item["id"]] = item["value"]
+            return True
+        stored._active_commit = active_commit
+        stored.conversation_changes = lambda _conversation, messages: [dict(id="history", value=messages)]
+        monkeypatch.setattr(delegation, "check_ask_sources", check_sources)
+        task = asyncio.create_task(delegation.consume(stored, "child", "request", 1))
+        await entered.wait()
+        stored.records["inbox:second"] = second
+        release.set()
+        assert await task is True
+        assert stored.records["inbox:first"]["delivery"] == "consumed"
+        assert stored.records["inbox:second"]["delivery"] == "pending"
+        messages = next(item["value"] for item in committed if item["id"] == "history")
+        assert [message["internalMessageId"] for message in messages] == ["first"]
+    asyncio.run(scenario())
+
+
+def test_source_refs_keep_turn_pairing_and_exclude_unclosed_batch(monkeypatch):
+    from types import SimpleNamespace
+    from solaris_agent import delegation
+
+    history = [
+        {"role": "assistant", "toolCalls": [{"id": "same"}]},
+        {"role": "tool", "turnId": "old-turn", "callId": "same"},
+        {"role": "assistant", "toolCalls": [{"id": "same"}]},
+        {"role": "tool", "turnId": "new-turn", "callId": "same"},
+    ]
+    stored = SimpleNamespace(records={
+        "call:old": {"callRef": "old", "conversationKey": "child", "turnId": "old-turn", "providerId": "same", "name": "read", "outcome": "completed", "evidence": {"data": 1}},
+        "call:new": {"callRef": "new", "conversationKey": "child", "turnId": "new-turn", "providerId": "same", "name": "read", "outcome": "completed", "evidence": {"data": 2}},
+    }, model_history=lambda _: {})
+    monkeypatch.setattr(delegation, "read_history", lambda *_: history)
+    child = {"key": "child", "materialSources": [], "turn": {"batch": []}}
+    assert delegation.source_refs(stored, child) == ["old", "new"]
+    child["turn"]["batch"] = ["new"]
+    assert delegation.source_refs(stored, child) == ["old"]
+
+
+def test_parent_end_waits_until_child_job_cleanup_finishes(tmp_path):
+    async def scenario():
+        child_terminal = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        class Model:
+            async def stream(self, request):
+                p = request["payload"]
+                if "PARENT" in p["messages"][0]["content"]:
+                    saved = receipts(p)
+                    if not saved:
+                        yield response(call("conversation_create", dict(key="child", target="worker", material="work")))
+                    else:
+                        yield response(call("end", {"result": "parent done"}))
+                else:
+                    yield response(call("end", {"result": "child done"}))
+
+        channel = definition(kind="workflow")
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64,
+                                         authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model())
+        handle = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
+        stored = handle._stored
+        investigate = stored.investigate
+        async def hold_cleanup(key, request_id, epoch):
+            result = await investigate(key, request_id, epoch)
+            child = stored.records.get("conversation:"+key)
+            if child and child.get("parent") and child["turn"].get("terminal"):
+                child_terminal.set()
+                await release_cleanup.wait()
+            return result
+        stored.investigate = hold_cleanup
+        try:
+            await handle.submit(request_id="run", content="root task", branch_id=(await handle.view())["branch"]["branchId"])
+            await asyncio.wait_for(child_terminal.wait(), 5)
+            child = next(item for key, item in stored.records.items() if key.startswith("conversation:") and item.get("parent"))
+            parent_key = child["parent"]["key"]
+            parent = stored.records["conversation:"+parent_key]
+            assert not parent["turn"].get("terminal")
+            assert any(key.startswith("call:") and call["name"] == "end" and call["conversationKey"] == parent_key and not call.get("outcome")
+                       for key, call in stored.records.items())
+            release_cleanup.set()
+            assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "done"}
+            assert not stored.child_jobs
+        finally:
+            release_cleanup.set()
+            await core.close()
+    asyncio.run(scenario())
+
+
+def test_child_send_and_end_ignore_unreceived_parent_private_evidence(tmp_path):
+    async def scenario():
+        query_done = asyncio.Event()
+        holder = {}
+        async def authorize(access):
+            if access.get("action") == "read" and "private" in access.get("sources", []):
+                return not access.get("model") or access.get("model") == "model/parent"
+            return True
+
+        class Model:
+            async def stream(self, request):
+                p = request["payload"]
+                system = p["messages"][0]["content"]
+                saved = receipts(p)
+                if "PARENT" in system:
+                    if "private evidence" in str(p["messages"]):
+                        query_done.set()
+                    if not any("conversationId" in item for item in saved):
+                        yield response(call("conversation_create", dict(key="a", target="worker", material="progress")))
+                    elif not any(item.get("finding") for item in saved):
+                        yield response(call("sensitive", {}))
+                    elif not any("items" in item for item in saved):
+                        yield response(call("conversation_observe", {"wait": True}))
+                    else:
+                        yield {"type": "result", "text": "done", "stop": "stop"}
+                else:
+                    await query_done.wait()
+                    if not any(m["role"] == "tool" for m in p["messages"]):
+                        root_id = system.split("parent conversation ID is ")[1].split(".")[0]
+                        yield response(call("conversation_message", dict(mode="send", conversationId=root_id, content="child progress")))
+                    else:
+                        yield response(call("end", {"result": "child done"}))
+
+        query = define_tool(name="sensitive", description="private query", parameters={"type": "object"}, sources=["private"],
+                            execute=lambda *_: {"data": {"finding": "private evidence"}})
+        channel = definition(tools=["sensitive"], targets={"worker": {**ROLE, "model": "model/worker"}},
+                             main={**MAIN, "model": "model/parent", "tools": ["sensitive"]})
+        provider = clone(PROVIDER)
+        provider["models"] = [{**PROVIDER["models"][0], "id": model} for model in ("parent", "worker")]
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[provider], tools=[query],
+                                         implementation_hash="d"*64, authorize=authorize, resolve_credential=lambda *_: "key",
+                                         protocol=Model(), max_concurrent_requests=3)
+        handle = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
+        await handle.submit(request_id="run", content="root task", branch_id=(await handle.view())["branch"]["branchId"])
+        holder["handle"] = handle
+        try:
+            assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "done"}
+            child = next(value for key, value in handle._stored.records.items() if key.startswith("conversation:") and value.get("parent"))
+            assert child["materialSources"] == []
+            assert any(key.startswith("inbox:") and value["content"] == "child progress" for key, value in handle._stored.records.items())
+        finally:
+            await core.close()
+    asyncio.run(scenario())
+
+
 def test_saved_ask_recovers_without_sampling_again_after_unknown_read_auth(tmp_path):
     async def scenario():
         holder = {}
         resumed = False
         asks = 0
         async def authorize(access):
-            handle = holder.get("handle")
-            if handle and not resumed and access["action"] == "read" and access.get("tool", {}).get("name") == "end":
-                if any(k.startswith("request:ask:") and "result" in value for k,value in handle._stored.records.items()):
-                    return "unknown"
+            if not resumed and asks == 1 and access["action"] == "read" and access.get("model") == "model/text":
+                return "unknown"
             return True
         class Model:
             async def stream(self, request):
@@ -499,7 +771,10 @@ def test_saved_ask_recovers_without_sampling_again_after_unknown_read_auth(tmp_p
                     asks += 1
                     yield {"type": "result", "text": "fixed answer", "stop": "stop"}
                 elif "PARENT" not in p["messages"][0]["content"]:
-                    yield response(call("end", {"result": "done"}))
+                    if not any(m["role"] == "tool" for m in p["messages"]):
+                        yield response(call("lookup", {}))
+                    else:
+                        yield response(call("end", {"result": "done"}))
                 elif not saved:
                     yield response(call("conversation_create", dict(key="a", target="worker", material="A")))
                 elif not any("items" in value for value in saved):
@@ -509,11 +784,15 @@ def test_saved_ask_recovers_without_sampling_again_after_unknown_read_auth(tmp_p
                 else:
                     assert saved[-1]["answer"] == "fixed answer"
                     yield {"type": "result", "text": "done", "stop": "stop"}
-        core, handle = await setup(tmp_path, Model(), authorize=authorize)
+        lookup = define_tool(name="lookup", description="lookup", parameters={"type": "object"}, sources=["private"], execute=lambda *_: {"data": "evidence"})
+        channel = definition(tools=["lookup"], targets={"worker": {**ROLE, "tools": ["lookup"]}}, main={**MAIN, "tools": ["lookup"]})
+        core, handle = await setup(tmp_path, Model(), channel, tools=[lookup], authorize=authorize)
         holder["handle"] = handle
         try:
             await until(lambda: handle._stored.blocked == "authorization-unavailable")
             assert asks == 1
+            ask_request = next(value for key, value in handle._stored.records.items() if key.startswith("request:ask:"))
+            assert any(handle._stored.records["call:"+ref]["name"] == "lookup" for ref in ask_request["askSources"])
             resumed = True
             await handle.resume()
             assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "done"}

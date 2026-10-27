@@ -253,3 +253,12 @@ Session::usage 与 HTTP 使用完整物理 Records，覆盖全部分支与 loop 
 公开 `delegation_contract` 使用 model/parent 与 model/worker 两个 selected key、同一 same-wire；每次 stream 报告最终 input=7/output=3/cacheRead=2。runner 核对 session/input/父调查监督树、worker 的两次 child 和一次 ask、独立 ask purpose、缓存分母、空目录/实现冷读取和查询不改日志；它同时用于 crate 源码外消费。
 
 最终原目录验证：`cargo test --locked` **156 项**（46 unit、107 integration、3 compile-fail doctest）；`cargo test --locked --features mcp` **161 项**（46 unit、112 integration、3 doctest）。全部 examples 构建、fmt、Rust diff 及 current native OpenSpec strict **1/1** 通过。`CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/check-package.py` 将实际 0.1.0 crate 解包到源码目录之外，默认 consumer **4 项**、MCP consumer **5 项**通过，含上述真实委派和计量断言。共同脚本由根任务统一记录；本次没有真实 provider/IAM/远端 MCP 或主机断电实验。target 保留到根共同验收后清理，Cargo.lock、版本和全局缓存不变。
+## 委派审计补充（2026-10-27）
+
+子项将父项最近闭合上下文的普通工具来源固定在 `materialSources`。该来源在后续 ask、send、create 中继续传递；校验要求引用存在、已有证据、来源工具处于子项出生工具与模型工具交集，并且来源提交早于创建。冻结 ask 的来源先展开为普通来源；系统协调工具与 end 不作为来源转交。
+
+创建时以目标模型复核当前来源读取权和子项出生能力。运行中授权只聚合当前 conversation 自身已产生的证据，以及冻结材料、已消费消息和 ask 来源；不把父项后续的私有历史加入子项授权。observe 只读直接子项活动，不要求读取正文；`wait:false` 返回 `snapshot`，有待收消息的等待返回 `message`，其余完成条件返回 `completed`。send 只按接收方模型检查交付来源，不要求发送方读取接收方历史。cancel 在解析目标后、停止子树前再次检查工具授权，并为子树尚无结果或 stop 的模型请求保存 stop。
+
+系统协调工具和 end 使用原 turn deadline，普通外部工具仍用 `toolTimeoutMs`。`tests/delegation.rs` 的定点回归覆盖窄权限出生拒绝与来源继承、父私有历史不阻塞子项 send/end 和父观测、empty observe reason、end 经慢授权超过 `toolTimeoutMs`、子树取消后的 request stop 在恢复后保留。
+
+最终验证：默认 `cargo test` **159 项**（46 unit、110 integration、3 doctest），`cargo test --features mcp` **164 项**（46 unit、115 integration、3 doctest），委派定点 **16/16** 通过；修改的 Rust 文件 `rustfmt --check --edition 2024 src/core.rs src/delegation.rs tests/delegation.rs` 与 `git diff --check` 通过。共同 69 个场景均通过；源码外 crate consumer 默认 **4 项**、MCP **5 项**通过（由根协调验证）。本轮未清理 `target/`，由根任务统一清理。

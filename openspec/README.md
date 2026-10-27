@@ -43,6 +43,8 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 
 已完成 [integrate-delegation-usage](changes/archive/2026-10-27-integrate-delegation-usage/proposal.md)：main 合并双方已交付能力，统一 ask、输入与根调查监督树统计，三语言 67 项共同对照及实际包消费通过。
 
+已完成 [harden-conversation-delegation](changes/archive/2026-10-27-harden-conversation-delegation/proposal.md)：三语言统一来源授权、冻结 ask、IDLE 收尾与取消恢复，69 组共同对照和实际包消费通过。
+
 ## 历史基线
 
 已完成：[use-provider-model-identity](changes/archive/2026-10-27-use-provider-model-identity/proposal.md) 与 [add-token-cache-statistics](changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。后者依赖前者；三语言按身份→统计顺序实现，通过原生回归、65 项共同对照、对抗审查与实际包消费后归档。两项根能力及三语言各两项原生 change 均已合入当前规格，当时登记九项共同 schema；与 delegation 合并后，当前表合计十项。

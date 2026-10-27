@@ -49,6 +49,7 @@ export type Conversation = {
   id: string; key:string; role:string; ownerSubmissionId:string; revision:number; material:string; tools:string[]; modelTools:string[];
   input: { submissionId:string; delivery:'included'; turnId:string; content:string };
   messageCount:number;
+  materialSources?:string[];
   parent?:{key:string;turnId:string;callRef:string;keyName:string};generation?:number;
   compaction?:string;
   turn: { id:string; inputRequestId?:string; deadlineAt:number; modelCalls:number; toolCalls:number; request?:string; batch?:string[];
@@ -567,7 +568,9 @@ function validateDelegation(records:ReadonlyMap<string,unknown>,previous?:Readon
     if(!parentTurn||c.turn.deadlineAt!==parentTurn.deadlineAt||c.key!==`d:${c.parent.turnId}:${request.key}`||receipt?.conversationId!==c.id||receipt.generation!==c.generation)throw 0;
     if(c.tools.some(name=>name!=='end'&&!SYSTEM_TOOLS.includes(name)&&(!parent.tools.includes(name)||!parent.modelTools.includes(name))))throw 0;
     if(c.modelTools.some(name=>!c.tools.includes(name))||c.generation===config.maxGeneration&&(c.tools.includes('conversation_create')||c.modelTools.includes('conversation_create')))throw 0;
-    if(prior&&digest([prior.id,prior.turn.id,prior.turn.deadlineAt,prior.parent,prior.generation,prior.tools,prior.modelTools,prior.role,prior.ownerSubmissionId,prior.input,prior.material])!==digest([c.id,c.turn.id,c.turn.deadlineAt,c.parent,c.generation,c.tools,c.modelTools,c.role,c.ownerSubmissionId,c.input,c.material]))throw 0;
+    if(!Array.isArray(c.materialSources)||new Set(c.materialSources).size!==c.materialSources.length)throw 0;
+    for(const ref of c.materialSources){const source=records.get(`call:${ref}`) as ToolCall;if(!source?.evidence||!source.outcome||SYSTEM_TOOLS.includes(source.name)||source.name==='end'||!c.tools.includes(source.name)||!c.modelTools.includes(source.name))throw 0;}
+    if(prior&&digest([prior.id,prior.turn.id,prior.turn.deadlineAt,prior.parent,prior.generation,prior.tools,prior.modelTools,prior.role,prior.ownerSubmissionId,prior.input,prior.material,prior.materialSources])!==digest([c.id,c.turn.id,c.turn.deadlineAt,c.parent,c.generation,c.tools,c.modelTools,c.role,c.ownerSubmissionId,c.input,c.material,c.materialSources]))throw 0;
     if(c.turn.terminal&&conversations.some(([,child])=>child.parent?.key===c.key&&child.parent.turnId===c.turn.id&&!child.turn.terminal))throw 0;
   }
   if(conversations.filter(([,c])=>c.parent&&!c.turn.terminal).length>config.maxChildren)throw 0;

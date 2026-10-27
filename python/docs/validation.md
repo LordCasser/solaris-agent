@@ -305,3 +305,22 @@ PYTHONPATH="$PWD/python/src" python/.venv/bin/python python/scripts/check-packag
 最终 runner 保留原 workflow/interactive 的并行创建、IDLE、ask 结果断言，并输出 usage 归一结果：每次 stream 报 input=7/output=3/cacheRead=2，worker 两个 child 加一次 ask 共 3 attempt，ask 10 token，全部尝试/输入缓存覆盖为 1、命中率为 2/7。实际公共根调查与输入统计一致；interactive 不伪造 investigationRef。关闭后以空 providers/channels 重开，禁止协议与凭证调用，完整 usage 一致且查询前后 main.jsonl 字节不变。两种模式也在两条安装 wheel consumer 中实际运行。
 
 证据日志为 `/tmp/solaris-python-merged-delegation-pytest.log`、`/tmp/solaris-python-merged-delegation-package.log` 和 `/tmp/solaris-python-merged-delegation-package-mcp.log`；运行时 SHA256 清单为 `/tmp/solaris-python-merged-delegation-hashes.json`。本语言不提交或归档，父级协调三语言共同验收和提交。版本保持 `0.1.0`；上述模型、IAM 与 MCP 为受控验证，不代表真实外部服务或断电验收。
+
+## 2026-10-27：conversation delegation 来源与提交授权
+
+按根 `conversation-delegation` 合同补齐 Python 路径：创建时保存闭合历史中的普通工具/转述来源 `materialSources`，来源须落在 child 出生工具与模型工具交集中并通过当前读取授权；后续来源提取继承该冻结集合、展开 ask/inbox 的原始普通工具来源，并排除尚未闭合的 assistant/tool batch。执行 scope 中的读/执行授权只聚合当前 conversation 的 evidence 及其冻结/已消费来源；scope 外公开读取保持原边界。重放校验冻结该字段及其已闭合 call evidence。create/send/ask 在异步授权与来源检查完成后再次核对系统工具授权，拒绝时不提交 child、inbox 或 ask request。inbox 消费只使用授权前捕获的 pending 快照；局部停止为 subtree 内尚未完成的 answer/ask/summary request 保存 stop，已有 result 不覆盖。错误码统一为 `message-capacity` 与 `invalid-ask-output`。
+
+新增受控回归覆盖 material 来源在冷重开后保留、send 来源授权等待后撤权不接纳 inbox、授权期间新 inbox 不越过本次消费快照、父私有证据不影响 child send/end、取消 request 在恢复后不再采样、活动 child 达到出生容量后恢复仍拒绝新建。两种 channel 的公开 audit runner 均验证窄 child 创建返回 `conversation-forbidden` 且没有窄 child 被采样。执行结果：
+
+```sh
+cd python
+.venv/bin/python -m pytest -q tests/test_delegation.py
+# 22 passed
+.venv/bin/python -m pytest -q tests
+# 393 passed
+.venv/bin/python scripts/check-package.py
+.venv/bin/python scripts/check-package.py --mcp
+# 两种实际 sdist→wheel、源码外 consumer 均通过
+```
+
+父级 finish 等待 child terminal 提交和 child job 清理的门控回归通过；两类 package consumer 日志为 `/tmp/solaris-python-delegation-final-package.log` 与 `/tmp/solaris-python-delegation-final-package-mcp.log`。以上为本地受控模型与授权回调测试；未执行真实 provider、IAM、远端 MCP 或断电验收。
