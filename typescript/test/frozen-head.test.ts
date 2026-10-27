@@ -5,9 +5,10 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Journal, type Change } from '../src/journal.js';
-import { readPayload, historyStats, type Compaction } from '../src/history.js';
-import { validateSessionRecords, validateSessionRecordsFull, type Attempt, type Request } from '../src/session-records.js';
-import { compactSetup, seed } from './compaction-fixture.js';
+import { readPayload, readHistory, storePayload, historyStats, type Compaction } from '../src/history.js';
+import { validateSessionRecords, validateSessionRecordsFull, type Attempt, type Request, type Input, type Conversation } from '../src/session-records.js';
+import { compactSetup, seed, isSummary, summaryText, longAnswer } from './compaction-fixture.js';
+import { ModelError } from '../src/index.js';
 
 for(const [mode,validate] of [['hot',validateSessionRecords],['full',validateSessionRecordsFull]] as const){
   test(`${mode}: a repeated persisted head cannot rebind snapshots or frozen payloads before or after compaction`,async t=>{
@@ -79,6 +80,92 @@ for(const [mode,validate] of [['hot',validateSessionRecords],['full',validateSes
       // A later complete row cannot hide an illegal intermediate rebinding attempt.
       await writeFile(damaged,Buffer.concat([await readFile(damaged),Buffer.from(JSON.stringify({...duplicate,seq:duplicate.seq+1,head:crypto.randomUUID(),parent:origin.head,changes:[]})+'\n')]));
       await assert.rejects(Journal.open(damaged,validateSessionRecordsFull),/corrupt-session/);
+    }
+  });
+}
+
+for(const [mode,validate] of [['hot',validateSessionRecords],['full',validateSessionRecordsFull]] as const){
+  test(`${mode}: adopted summaries and accepted input sources stay frozen across candidates, forks and cold replay`,async t=>{
+    let overflowed=false;
+    const f=await compactSetup(t,{protocol:{async *stream(request){
+      if(!isSummary(request.payload)&&request.payload.messages.at(-1)?.content==='question 6; keep this exact constraint'&&!overflowed){overflowed=true;throw new ModelError('context-overflow');}
+      yield {type:'result',text:isSummary(request.payload)?summaryText:longAnswer,stop:'stop'};
+    }}}),session=await f.create();await seed(session,8);await f.core.close();
+    const original=join(f.dataDir,'investigation','sessions',session.sessionId,'main.jsonl');
+    const rows=(await readFile(original,'utf8')).trim().split('\n').map(line=>JSON.parse(line) as {changes:Change[]});
+    const adoption=rows.findIndex(row=>row.changes.some(({id,value})=>id.startsWith('compaction:')&&(value as Compaction).replacement));
+    assert.ok(adoption>0);
+    const file=join(f.dataDir,`frozen-sources-${mode}.jsonl`);
+    await writeFile(file,rows.slice(0,adoption).map(row=>JSON.stringify(row)+'\n').join(''));
+    const journal=await Journal.open(file,validate);await journal.repairTail();t.after(()=>journal.close());
+    const [firstId,first]=[...journal.records].find(([id])=>id.startsWith('compaction:'))! as [string,Compaction];
+    assert.equal(first.replacement,undefined);
+    const source=journal.records.get(`request:${first.source}`) as Request;
+    const beforeAdoption=journal.records,beforeAdoptionHead=journal.branch!.head,unadopted=readPayload(beforeAdoption,source.payload);
+    // Replay the real atomic adoption and rolling summaries through the selected production validator.
+    for(const row of rows.slice(adoption))await journal.commit(()=>row.changes);
+    assert.ok((journal.records.get(firstId) as Compaction).replacement);
+    assert.equal((beforeAdoption.get(firstId) as Compaction).replacement,undefined);
+    assert.deepEqual(readPayload(beforeAdoption,source.payload),unadopted);
+    const ranges=[...journal.records].filter(([id])=>id.startsWith('compaction:')) as [string,Compaction][];
+    const [id,range]=ranges.at(-1)!;assert.ok(range.replacement);assert.ok(range.previous);
+    const requests=[...journal.records].filter(([id])=>id.startsWith('request:')).map(([,value])=>value as Request);
+    const snapshot=journal.records,head=journal.branch!.head,frozen=requests.map(request=>readPayload(snapshot,request.payload));
+    const summary=journal.records.get(`request:${range.summary}`) as Request;
+    // A legal second saved summary for this source isolates frozen identity from missing-target checks.
+    const alternateRef=crypto.randomUUID(),stored=storePayload(readPayload(snapshot,summary.payload),alternateRef);
+    const alternate={...summary,requestRef:alternateRef,payload:stored.payload,result:{...summary.result!,text:summary.result!.text+'\nAlternate valid summary.'}};
+    const attempt=[...snapshot].filter(([key])=>key.startsWith('attempt:')).map(([,value])=>value as Attempt).find(value=>value.requestRef===summary.requestRef)!;
+    await journal.commit(()=>[{id:`request:${alternateRef}`,value:alternate},...stored.changes,{id:`attempt:${alternateRef}:1`,value:{...attempt,requestRef:alternateRef,number:1}}]);
+    assert.deepEqual(readPayload(journal.records,alternate.payload).messages,readPayload(snapshot,summary.payload).messages);
+    assert.notEqual(alternate.result.text,summary.result!.text);
+    await journal.commit(()=>[{id,value:structuredClone(range)}]);
+    const input=journal.records.get('input:q0') as Input;
+    await journal.commit(()=>[{id:'input:q0',value:structuredClone(input)}]);
+    const {previous:_previous,...withoutPrevious}=range,{replacement:_replacement,...withoutReplacement}=range;
+    const variants:Change[][]=[
+      ...Object.entries({source:alternateRef,summary:alternateRef,historyId:alternateRef,historyRef:alternateRef,fromMessage:alternateRef,toMessage:alternateRef,from:range.from+1,to:range.to-1,previous:alternateRef,replacement:alternateRef}).map(([field,value])=>[{id,value:{...range,[field]:value}}]),
+      [{id,value:withoutPrevious}],[{id,value:withoutReplacement}],
+      [{id,value:{...range,replacement:first.source}}],
+      [{id:'input:alias',value:{...input,requestId:'alias',submissionId:crypto.randomUUID()}}],
+      [{id:'input:missing-source',value:{...input,requestId:'missing-source',turnId:crypto.randomUUID()}}],
+      [{id:'input:q0',value:{...input,submissionId:crypto.randomUUID()}}],
+      [{id:'input:q0',value:{...input,content:'rewritten original input'}}],
+      [{id:`request:${range.summary}`,value:{...summary,result:alternate.result}}],
+    ];
+    const stable=journal.records,branch=journal.branch!,seq=journal.seq,bytes=await readFile(file);
+    const check=()=>{
+      assert.equal(journal.records,stable);assert.equal(journal.seq,seq);assert.deepEqual(journal.branch,branch);assert.equal(journal.faulted,false);
+      assert.equal(journal.at(head),snapshot);
+      assert.deepEqual(requests.map(request=>readPayload(snapshot,request.payload)),frozen);
+      assert.deepEqual(requests.map(request=>readPayload(journal.records,request.payload)),frozen);
+      assert.deepEqual(readPayload(beforeAdoption,source.payload),unadopted);
+    };
+    for(const [number,changes] of variants.entries()){
+      await assert.rejects(journal.commit(()=>changes),error=>(error as {code:string}).code==='corrupt-session');
+      check();assert.deepEqual(await readFile(file),bytes);
+      const damaged=join(f.dataDir,`frozen-sources-${mode}-${number}.jsonl`);
+      const row={version:1,seq:seq+1,head:crypto.randomUUID(),branchId:branch.branchId,parent:branch.head,changes};
+      await writeFile(damaged,Buffer.concat([bytes,Buffer.from(JSON.stringify(row)+'\n')]));
+      for(const coldValidate of [validateSessionRecordsFull,validateSessionRecords])await assert.rejects(Journal.open(damaged,coldValidate),/corrupt-session/);
+    }
+    // A failed alias candidate cannot poison the old index or the next successful publication.
+    await journal.commit(()=>[{id:'input:q0',value:structuredClone(input)}]);
+    assert.deepEqual(requests.map(request=>readPayload(journal.records,request.payload)),frozen);
+    const leaving=journal.branch!,point=journal.points('main').find(point=>point.kind==='interactive-turn')!;
+    const prefix=journal.at(point.pointId),conversation=prefix.get('conversation:main') as Conversation;
+    const prefixMessages=readHistory(prefix,{id:conversation.id,count:conversation.messageCount});
+    await journal.commit(()=>[],{rewind:{operationId:'frozen-sources',pointId:point.pointId,expectedHead:leaving,branchId:crypto.randomUUID()}});
+    assert.equal(journal.records,prefix);assert.equal(prefix.has(id),false);
+    assert.deepEqual(requests.map(request=>readPayload(journal.at(leaving.head),request.payload)),frozen);
+    await journal.close();
+    for(const coldValidate of [validateSessionRecordsFull,validateSessionRecords]){
+      const cold=await Journal.open(file,coldValidate);t.after(()=>cold.close());
+      assert.deepEqual(requests.map(request=>readPayload(cold.at(head),request.payload)),frozen);
+      assert.deepEqual(requests.map(request=>readPayload(cold.at(leaving.head),request.payload)),frozen);
+      assert.deepEqual(readHistory(cold.records,{id:conversation.id,count:conversation.messageCount}),prefixMessages);
+      assert.deepEqual(readPayload(cold.at(beforeAdoptionHead),source.payload),unadopted);
+      assert.equal((cold.at(beforeAdoptionHead).get(firstId) as Compaction).replacement,undefined);
     }
   });
 }

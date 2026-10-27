@@ -18,6 +18,6 @@ Python 新增 23 项，原生全量 252 项及实际 sdist→wheel 源码外默�
 
 共同 HTTP 13、workflow 15、timeline 4、Journal 6 组三语言一致。受控模型、存储故障和进程 SIGKILL 均沿已有 fixture；不新增真实 provider/IAM/远端业务 MCP 或主机断电验收。TypeScript 既有 loop HTTP 测试曾瞬时读到 working，独立3/3与随后未改代码全量251/251通过；没有修改其等待或判定根因，详见 [TS 记录](../../../../../typescript/docs/timeline-branches.md)。
 
-D-J02 只关闭重复旧节点导致的重绑定。无 node 写入的 [D-J04](../../freeze-head-local-source-lookups/proposal.md) 与 [D-J03](../../../../../rust/openspec/changes/freeze-adopted-compaction-records/proposal.md) 保持未实施、未归档设计。
+D-J02 只关闭重复旧节点导致的重绑定。无 node 写入的 [D-J04](../2026-10-27-freeze-head-local-source-lookups/proposal.md) 与 [D-J03](../../../../../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) 保持未实施、未归档设计。
 
 本轮刷新 Python/Rust 分发包并核对四个 SDK 归档的 81 个运行时/构建文件与源码一致；cargo clean 释放项目 4.5 GiB，保留锁文件、分发包与全局缓存。

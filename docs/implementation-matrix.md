@@ -176,8 +176,28 @@ Python 原有同值旧 node 重绑定冻结版本的问题单列 [D-J02](../pyth
 
 TypeScript 既有 loop HTTP 测试有一次立即读取到 working 的瞬态失败；独立 **3/3** 和随后未改代码的全量 **251/251** 通过，未修改其等待、未确定根因，也不将其算作本轮修复。复现与日志边界见 [TS 记录](../typescript/docs/timeline-branches.md)。
 
-审查发现的不含旧 node 改写的 Rust [D-J03 摘要记录冻结](../rust/openspec/changes/freeze-adopted-compaction-records/proposal.md)和 Python [D-J04 固定 head 来源定位](../python/openspec/changes/freeze-head-local-source-lookups/proposal.md)仅登记设计，未实施、未归档。D-J02 关闭的是节点重绑定路径，不表示所有冻结约束已无缺口；provider/model 与 token/cache 两个 change 继续只保留设计。
+审查发现的不含旧 node 改写的 Rust [D-J03 摘要记录冻结](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md)和 Python [D-J04 固定 head 来源定位](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md)仅登记设计，未实施、未归档。D-J02 关闭的是节点重绑定路径，不表示所有冻结约束已无缺口；provider/model 与 token/cache 两个 change 继续只保留设计。
 
 本轮刷新 Python/Rust 分发包，四个 SDK 归档的 **81 个**运行时/构建文件与最终源码逐字节一致；整体、包及七项 schema 保持 **0.1.0**，未发布到 registry。联测结束后 `cargo clean` 清理项目 **4.5 GiB**，保留锁文件、分发包和全局缓存。验证为受控模型、本地故障与进程 SIGKILL，未扩展真实 provider/IAM/远端业务 MCP 或断电验收。
 
 归档后 current specs 及保留设计共 **15/15** strict 通过。Luna 独立核对 **258 篇**文档的 **1142 个**本地文件目标，未发现缺失；两个 D-J02 archive tasks 均完成，D-J03/D-J04 的实现与验收任务继续待办。版本/schema 与差异格式检查通过。
+
+## D-J03 / D-J04：摘要采用与来源冻结（2026-10-27）
+
+以 `3975c40` 为基线独立实施两项债务。核对确认 Python/Rust 都存在两类问题，因此各语言分别维护 [D-J03](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) 和 [D-J04](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) 原生 change；四份 change 已分别完成实现、对抗验证、共同核对并归档，各新增一项原生 requirement。共同接口、schema 和冻结合同沿用既有 timeline 规格。
+
+| 实现 | 改动与对抗覆盖 | 最终验证 |
+|---|---|---|
+| Python | 两阶段摘要全 JSON 冻结；按不可变版本定位输入和调用来源；拒绝 turn alias、已绑定身份改写及缺失 head。覆盖固定 head/no-head、旧 View/Records、候选 head、摘要/附件、同批/兄弟分支及追加失败。 | 新增 **71**、全量 **323**；实际 sdist→wheel 默认/MCP 源码外消费通过 |
+| Rust | 摘要首次只允许原样补 replacement；固定已绑定 turn 的输入身份，以前一提交及候选索引核对归属。同值、首次采用、queued 首次绑定、正常 parsed/终态更新仍允许。 | 默认 **127**／MCP **132**，examples/fmt；实际 crate 默认 **3**／MCP **4**消费者通过 |
+| TypeScript | 原有不可变快照、摘要冻结与输入归属约束满足同一边界，只补生产 Journal full/hot/cold 验证。 | 相关 **55**、全量 **253**、类型检查通过；未重复执行未变运行时产物消费者 |
+
+三位 GPT-6.1 Sol agent 并行实现与交叉审查，父代理独立复现无 head 的摘要重指和同正文来源 alias。审查修复了 Python 字典比较把数字/布尔值视同值的绕过，并保持工具调用二元组身份的区分能力；没有新增持久账本、来源副本或产品开关。具体原生机制及完整命令见 [Python](../python/docs/validation.md)、[Rust](../rust/docs/development.md) 与 [TS](../typescript/docs/timeline-branches.md)，审查边界见[对抗记录](native-sdk-audit.md#d-j03--d-j04摘要与来源冻结复核2026-10-27)。
+
+原生测试比较实际 payload、来源 requestId/submissionId、原 call/附件引用与旧快照，不以相同正文或消息数量代表冻结。覆盖字段修改/删除、类型变化、同批 alias、无来源、合法首次采用、滚动摘要/分叉、完整坏中间行后还原、半行/完整行丢回执及重复取消/close。独立冷重建按完整批次拒绝损坏，不使用候选缓存充当 oracle。
+
+最终共同 HTTP **13**、workflow **15**、timeline **4**、Journal **8** 组三语言一致，共 **40 项**。Journal 新增两项真实持久反例：将旧 span 重指到另一已保存摘要、同正文但新输入身份复用旧 turn；服务启动均返回 corrupt-session 且不派发模型，半行恢复仍保持旧/新分支及原回执。
+
+刷新 Python/Rust 分发包后，四个 SDK 归档的 **81 个**运行时/构建文件与最终源码逐字节一致；整体、三语言包及七项 schema 仍为 **0.1.0**，未向 registry 发布。共同联测后 `cargo clean` 清理项目 **3.1 GiB**，保留锁文件、分发包及全局缓存。验收为受控模型、本地故障与进程 SIGKILL，没有扩大到真实 provider/IAM/远端业务 MCP 或主机断电。两项 provider/model 与 token/cache change 继续仅保留设计。
+
+归档后 current specs 与两项保留设计共 **13/13** strict 通过。Luna 独立核对 **266 篇**文档的 **1180 个**本地文件目标，未发现缺失；四份 archive tasks 全部完成，语言层无活动 change。版本/schema 检查与差异格式检查通过。

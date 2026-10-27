@@ -208,4 +208,27 @@ openspec validate --all --strict --no-interactive
 
 默认和 MCP consumer 均从实际 sdist 构建 wheel、安装源码外的新 venv 并移除 PYTHONPATH，日志 `/tmp/solaris-python-dj02-package.log` 与 `/tmp/solaris-python-dj02-package-mcp.log`。这些是受控公开包消费和本地故障证据，不代表真实 provider、IAM、远端 MCP 或断电保证。TypeScript owner 独立复跑本语言新增 23 项并审查共享准备入口、局部派生及拒绝不污染；Python owner 只读核对 TS 的生产 Journal head 唯一性与实际压缩日志碰撞测试，以及 Rust 保留已有 path/resources 的修复、双写入顺序和 full/hot/cold 资源参数测试，未发现 D-J02 阻断。
 
-审查还复现了不含 node 改写的 Python 全局 turn alias 来源问题：full/hot 接受新 input key 后，旧 payload 与旧 snapshot 抛 `KeyError('input:alias')`，独立 cold 拒绝。该问题仅登记为 [D-J04](../openspec/changes/freeze-head-local-source-lookups/proposal.md) 待处理设计，未修改运行时。Rust 已采用 compaction 来源变化另列 D-J03。D-J02 只关闭旧 node 重绑路径，不宣称全部冻结违规均已消除。跨语言核对及共同检查已由父级汇总，Python/Rust 两个 D-J02 change 已统一归档。
+审查还复现了不含 node 改写的 Python 全局 turn alias 来源问题：full/hot 接受新 input key 后，旧 payload 与旧 snapshot 抛 `KeyError('input:alias')`，独立 cold 拒绝。该问题仅登记为 [D-J04](../openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) 待处理设计，未修改运行时。Rust 已采用 compaction 来源变化另列 D-J03。D-J02 只关闭旧 node 重绑路径，不宣称全部冻结违规均已消除。跨语言核对及共同检查已由父级汇总，Python/Rust 两个 D-J02 change 已统一归档。
+
+## 2026-10-27：D-J03/D-J04 摘要采用与版本内来源
+
+基线 `3975c40`。本轮分别完成 [D-J03](../openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) 和 [D-J04](../openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md)，保持 `0.1.0`，未改 SDK/HTTP、持久 schema 或依赖；两项原生约束在共同验收后合入 native-runtime。
+
+D-J03 原无 head 的 S1→S2 full/hot 两项红测均未拒绝；直接 `dict ==` 的 0→False 两项亦红。现复用 `digest()` 比较完整 JSON：仅允许未采用 object 首次补字符串 replacement；采用前基础与扩展字段保持，采用后全值冻结，字段类型也不能漂移。D-J04 仓库红测确认 no-head 同/异正文 alias 四项、固定 head alias 一项，以及 full/hot call alias 两项；后者从旧 View 抛 `KeyError('call:alias')`。明确缺失 head 的两个投影入口共四项也先红后绿。
+
+修复复用 Records/Version 的持久 root 来源引用；global turns 仅证明已有及同批 turn 的唯一 input 归属，bound 身份不能改写，共享 calls map 删除。两个投影均先定位 candidate/birth head，旧 root 不借全局来源。新增 71 项覆盖候选/采用字段、类型、冷坏中间行、queued 首次绑定/正常新 turn、alias 分支与正文、旧快照、缺失输入/head、调用附件及坐标编码；实际线程追加的部分行/完整行丢回执、重复 CancelledError 和 close 均保持候选发布边界。正常来源读取和写入使用已有 treap 的期望 O(log R)，没有逐摘要全量来源扫描或新增账本。
+
+```sh
+cd python
+.venv/bin/python -m pytest -q tests/test_frozen_sources.py tests/test_adopted_compaction.py
+# 71 passed in 0.23s
+.venv/bin/python -m pytest -q tests
+# 323 passed in 8.55s（252 + 新增 71）
+.venv/bin/python scripts/check-package.py
+.venv/bin/python scripts/check-package.py --mcp
+# 两条实际 sdist→wheel、源码外新 venv consumer 均通过
+openspec validate --all --strict --no-interactive
+# 归档前 native-runtime、D-J03、D-J04：3 passed
+```
+
+包消费日志为 `/tmp/solaris-python-dj03-dj04-package.log`、`/tmp/solaris-python-dj03-dj04-package-mcp.log`。TS/Rust owner 独立审查 Python 来源及摘要规则；Rust peer 找到的 bool/number 比较绕过已红绿修正。Python owner 只读审查 Rust 的候选保存→仅补 replacement 采用流程、common validator 全值规则及其 field deletion/cold/快照证据，未发现阻断。父级独立完成三语言 HTTP 13、workflow 15、timeline 4、Journal 8 共同场景；该结果不替代真实 provider、远端 MCP、IAM 或断电验收。运行时已冻结，四份原生 change 已由父级统一验收归档。

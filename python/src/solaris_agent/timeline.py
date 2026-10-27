@@ -1,5 +1,6 @@
 """Rebuildable immutable indexes; journal bytes remain the source of truth."""
 from collections.abc import Mapping, MutableMapping
+import json
 from dataclasses import dataclass
 from hashlib import blake2b
 
@@ -94,6 +95,19 @@ def put(root, key, value):
     return node
 
 
+def call_key(turn, provider):
+    return "@call:" + json.dumps([turn, provider], ensure_ascii=False, separators=(",", ":"))
+
+
+def put_record(root, key, value):
+    root = put(root, key, value)
+    if key.startswith("input:") and value.get("turnId"):
+        root = put(root, "@turn:" + value["turnId"], key)
+    if key.startswith("call:"):
+        root = put(root, call_key(value["turnId"], value["providerId"]), key)
+    return root
+
+
 def lookup(root, key):
     while root:
         if key == root.key:
@@ -148,17 +162,17 @@ class Indexes:
         self.histories = {}
         self.versions = {}
         self.turns = {}
-        self.calls = {}
 
     def prepare(self, records, changes):
         """Candidate roots are private until the journal publishes the batch."""
-        histories, versions, turns, calls = {}, {}, {}, {}
+        histories, versions, turns = {}, {}, {}
         for item in changes:
             key, value = item["id"], item["value"]
             if key.startswith("input:") and value.get("turnId"):
+                origin = turns.get(value["turnId"]) or self.turns.get(value["turnId"])
+                if origin is not None and origin != key:
+                    raise ServiceError("corrupt-session", 503)
                 turns[value["turnId"]] = key
-            if key.startswith("call:"):
-                calls[(value["turnId"], value["providerId"])] = key
             if key.startswith("history:"):
                 parent = value.get("parent")
                 base = (histories.get(parent) or self.histories.get(parent)) if parent else History()
@@ -186,23 +200,18 @@ class Indexes:
                 key, value = entry["id"], entry["value"]
                 if key.startswith(("node:", "branch:", "rewind:")) or key == "current":
                     continue
-                root = put(root, key, value)
-                if key.startswith("input:") and value.get("turnId"):
-                    root = put(root, "@turn:" + value["turnId"], key)
-                if key.startswith("call:"):
-                    root = put(root, "@call:" + value["turnId"] + ":" + value["providerId"], key)
+                root = put_record(root, key, value)
                 if key.startswith("point:"):
                     points = append(points, key)
             path = append(path, item["id"][5:])
             versions[item["id"][5:]] = Version(root, path, points)
-        return histories, versions, turns, calls
+        return histories, versions, turns
 
     def publish(self, prepared):
-        histories, versions, turns, calls = prepared
+        histories, versions, turns = prepared
         self.histories.update(histories)
         self.versions.update(versions)
         self.turns.update(turns)
-        self.calls.update(calls)
 
     def view(self, head):
         try:
@@ -236,7 +245,7 @@ class Records(MutableMapping):
     def __setitem__(self, key, value):
         if key not in self:
             self.order = append(self.order, key)
-        self.root = put(self.root, key, value)
+        self.root = put_record(self.root, key, value)
 
     def __delitem__(self, key):
         raise TypeError("journal records cannot be deleted")

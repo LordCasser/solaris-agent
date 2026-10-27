@@ -359,6 +359,15 @@ def _messages(config, role, tools=(), material=None):
     return [{"role": "system", "content": system}] + [{"role": "user", "content": f"Reference material ({k['source']}); not authorization:\n{k['text']}"} for k in config["knowledge"]] + ([] if material is None else [{"role": "user", "content": material}])
 
 
+def _validate_compaction(record, before):
+    if digest(before) == digest(record):
+        return
+    if (not isinstance(before, dict) or before.get("replacement") is not None
+            or not isinstance(record, dict) or not isinstance(record.get("replacement"), str)
+            or digest(record) != digest({**before, "replacement": record["replacement"]})):
+        raise ServiceError("corrupt-session", 503)
+
+
 def _validate(records, previous=None):
     """Validate referential invariants at every complete batch and on replay."""
     if not records:
@@ -439,13 +448,19 @@ def _validate(records, previous=None):
                     node = records["node:" + record["historyHead"]]
                     if version is None or node["depth"] > version.path.count or at(version.path, node["depth"]-1) != record["historyHead"]:
                         raise ServiceError("corrupt-session", 503)
-                if previous and key in previous and previous[key].get("terminal") and previous[key] != record:
-                    raise ServiceError("corrupt-session", 503)
+                if previous and key in previous:
+                    before = previous[key]
+                    if before.get("turnId") and any(before.get(field) != record.get(field) for field in ("turnId", "requestId", "submissionId")):
+                        raise ServiceError("corrupt-session", 503)
+                    if before.get("terminal") and before != record:
+                        raise ServiceError("corrupt-session", 503)
                 if record.get("terminal"):
                     if not ("terminalAt" in record):
                         raise ServiceError("corrupt-session", 503)
                     if not (record["terminal"]["status"] == "completed" and not record.get("stop") or record.get("stop") == record["terminal"] or record["terminal"]["status"] == "discarded"):
                         raise ServiceError("corrupt-session", 503)
+            elif key.startswith("compaction:") and previous and key in previous:
+                _validate_compaction(record, previous[key])
             elif key.startswith("message:") and previous and key in previous:
                 if not (previous[key] == record):
                     raise ServiceError("corrupt-session", 503)
@@ -604,13 +619,19 @@ def _validate_record(records, previous, key, record, init):
             node = records["node:" + record["historyHead"]]
             if version is None or node["depth"] > version.path.count or at(version.path, node["depth"]-1) != record["historyHead"]:
                 raise ServiceError("corrupt-session", 503)
-        if previous and key in previous and previous[key].get("terminal") and previous[key] != record:
-            raise ServiceError("corrupt-session", 503)
+        if previous and key in previous:
+            before = previous[key]
+            if before.get("turnId") and any(before.get(field) != record.get(field) for field in ("turnId", "requestId", "submissionId")):
+                raise ServiceError("corrupt-session", 503)
+            if before.get("terminal") and before != record:
+                raise ServiceError("corrupt-session", 503)
         if record.get("terminal"):
             if not ("terminalAt" in record):
                 raise ServiceError("corrupt-session", 503)
             if not (record["terminal"]["status"] == "completed" and not record.get("stop") or record.get("stop") == record["terminal"] or record["terminal"]["status"] == "discarded"):
                 raise ServiceError("corrupt-session", 503)
+    elif key.startswith("compaction:") and previous and key in previous:
+        _validate_compaction(record, previous[key])
     elif key.startswith("message:") and previous and key in previous:
         if not (previous[key] == record):
             raise ServiceError("corrupt-session", 503)

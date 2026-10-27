@@ -93,6 +93,24 @@ def corruption_cases(language, original):
                           if item["id"].startswith("message:") and item["value"].get("role") == "assistant")
     rows[index]["changes"] = [item for item in rows[index]["changes"] if item["id"] != message["id"]]
     mutations["missing-original-message-with-summary-present"] = encoded(rows)
+
+    # The replacement summary and accepted input are real committed facts;
+    # only their frozen attribution is forged, not their JSON representation.
+    rows = deepcopy(source)
+    saved = {item["id"]: item["value"] for _, item in entries(rows)}
+    spans = [(key, value) for key, value in saved.items()
+             if key.startswith("compaction:") and value.get("replacement")]
+    key, span = spans[0]
+    other = next(value for _, value in spans if value["summary"] != span["summary"])
+    replace_at(rows, len(rows)-1, {"id": key, "value": {**span, "summary": other["summary"]}})
+    mutations["adopted-summary-reference-rebinding"] = encoded(rows)
+
+    rows = deepcopy(source)
+    accepted = next(value for key, value in saved.items()
+                    if key.startswith("input:") and value.get("turnId"))
+    alias = {**accepted, "requestId": "forged-source-alias", "submissionId": str(uuid.uuid4())}
+    replace_at(rows, len(rows)-1, {"id": "input:forged-source-alias", "value": alias})
+    mutations["same-content-input-source-rebinding"] = encoded(rows)
     return mutations
 
 

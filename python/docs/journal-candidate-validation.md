@@ -39,4 +39,4 @@
 
 `test_frozen_node_versions.py` 的 23 项回归覆盖同值/不同值、夹带控制与合法/越界摘要来源、完整坏中间行、正常新 head、候选不发布、独立 cold、公开 rewind 及显式 resume。修复前最小 8 项 full/hot 同值重复拒绝测试均红；修复后通过。Rust 同行另确认同值节点可重建授权资源 root，按其原生结构保留出生绑定；TypeScript 的 head 唯一性已有检查，新增独立验证。各语言内部重复编码规则可以不同，共同限制是旧 head 内容不被改写。
 
-此修复不表示所有冻结来源问题已经消失。没有 node 改写的共享 turn alias 问题已独立复现并列为 [D-J04 设计债务](../openspec/changes/freeze-head-local-source-lookups/proposal.md)，尚未实施；Rust 采用摘要记录的可变来源另由其独立债务维护。
+D-J02 之后的共享 turn/call 来源问题已由 [D-J04](../openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) 独立修复；未固定 head 的采用摘要改写也已由 [D-J03](../openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) 在 Python 原记录校验层修复。当前 Records 与固定 View 复用 root 内的 @turn/@call，明确 head 在候选/已发布版本中定位，缺失时拒绝；global turns 只证明唯一归属，共享 calls map 已删除。候选基础不变、仅首次补 replacement，采用后以现有 digest 固定整条 JSON。来源读为期望 O(log R)，input/call 写入多更新一个现有 treap 来源键，未增加每快照全量字典或逐消息依赖账本。

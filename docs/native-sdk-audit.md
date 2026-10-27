@@ -119,4 +119,20 @@
 
 各语言的内部重复写入策略可以不同；共同约束是已提交 head 的内容与来源不随后续事实变化。检查比较实际 payload、资源参数和持久重建结果，没有用相同消息数量替代内容等价。具体命令与计数见[实现矩阵](implementation-matrix.md)。
 
-核对期间还发现两项不依赖旧节点重写的既有问题，按项目原则单独登记：Rust [D-J03：已采用摘要记录的冻结](../rust/openspec/changes/freeze-adopted-compaction-records/proposal.md)和 Python [D-J04：固定 head 的来源查找](../python/openspec/changes/freeze-head-local-source-lookups/proposal.md)。它们在本轮保持设计状态；D-J02 的通过结论仅覆盖节点身份修复及列出的验证边界。
+核对期间还发现两项不依赖旧节点重写的既有问题，按项目原则单独登记：Rust [D-J03：已采用摘要记录的冻结](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md)和 Python [D-J04：固定 head 的来源查找](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md)。它们在本轮保持设计状态；D-J02 的通过结论仅覆盖节点身份修复及列出的验证边界。
+
+## D-J03 / D-J04：摘要与来源冻结复核（2026-10-27）
+
+基线为 `3975c40`。两项债务分别处理，三位 GPT-6.1 Sol agent 并行实现与交叉审查。核对确认两种问题都影响 Python 和 Rust；两语言各维护 D-J03、D-J04 原生 change，TypeScript 已有约束通过生产 Journal 反例验证。共同合同继续沿用已有 timeline 的冻结请求及来源规则。
+
+| 边界 | 反例与修复 | 验证方式 |
+|---|---|---|
+| 摘要身份 | Rust 与 Python 的无 head 请求原先都允许把旧 span 的 S1 换成合法 S2，旧快照仍输出 S1，当前和 cold 输出 S2。现在固定原记录，首次采用只允许原样补入 replacement，之后仅允许同值重写。 | 合法两阶段采用、同值重复、字段修改/删除、滚动摘要、分叉及完整坏中间行后还原 |
+| 输入来源 | 同正文 alias 也能改写原文块中的 requestId/submissionId；只比较正文不足。两语言固定已绑定 turn 的输入身份，并拒绝同批或跨批的归属冲突。 | 比较实际来源块；保留 queued 首次绑定、新 turn 和合法状态/终态更新 |
+| 按版本查找 | Python 的共享全局来源映射还能让旧 View/Records 访问后来才有的 key。输入和工具来源改从各自不可变 root 定位，显式 head 同时约束正文和摘要材料投影。 | 旧 View、旧 Records、当前 Records 加旧 head、候选 head、原 call/附件引用及缺失来源/head |
+| Python 类型比较 | `0 == False` 会让原字典比较漏过摘要改写，且改变冻结正文。改用既有 JSON digest；转移工具来源索引时用二元组编码保留原 tuple key 的区分能力。 | 数字/布尔值及嵌套字段、含分隔符的调用身份反例 |
+| 持久确认 | 准备好索引不代表已经提交；失败不能改变原 payload 或来源。 | full/hot 与独立 cold、半行/完整行丢回执、取消/close，以及真实服务日志启动拒绝 |
+
+父代理另用无 head 的独立 Journal 复现 Python 两个问题，并在修复后核对同正文 alias 被一致拒绝。共同 [Journal 检查](../scripts/check-journal-contract.py) 新增两个持久反例，摘要目标和原输入都来自真实已保存事实，只伪造冻结归属；验证启动明确报错且不派发模型。原 HTTP、workflow、timeline 检查继续比较三语言公开结果。
+
+此次结论针对摘要采用及来源索引的冻结边界。完整回归、包消费、共同检查与归档证据见[实现矩阵](implementation-matrix.md)，语言机制和命令留在各自目录。

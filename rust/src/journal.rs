@@ -356,6 +356,7 @@ mod tests {
         journal
             .commit(vec![
                 ("state".into(), json!({"status":"working"})),
+                ("compaction:span".into(), json!({"source":"source","summary":"summary","historyId":"branch","from":0,"to":1})),
                 (
                     "message:branch:0".into(),
                     json!({"role":"assistant","content":"original"}),
@@ -378,6 +379,7 @@ mod tests {
         let error = journal
             .commit(vec![
                 ("state".into(), json!({"status":"completed"})),
+                ("compaction:span".into(), json!({"source":"source","summary":"summary","historyId":"branch","from":0,"to":1,"replacement":"unpublished"})),
                 (
                     "call:one".into(),
                     json!({"prepared":{"query":"unpublished"},"evidence":{"data":"saved"}}),
@@ -404,6 +406,10 @@ mod tests {
         assert!(Arc::ptr_eq(&before.0, &journal.records.0));
         assert_eq!(journal.records["state"]["status"], "working");
         assert_eq!(
+            journal.records["compaction:span"],
+            before["compaction:span"]
+        );
+        assert_eq!(
             journal
                 .records
                 .resources("root")
@@ -425,6 +431,10 @@ mod tests {
         let reopened = Journal::open(&path).unwrap();
         assert_eq!(reopened.seq, 1);
         assert_eq!(reopened.records["state"]["status"], "working");
+        assert_eq!(
+            reopened.records["compaction:span"],
+            before["compaction:span"]
+        );
         assert_eq!(
             reopened
                 .records

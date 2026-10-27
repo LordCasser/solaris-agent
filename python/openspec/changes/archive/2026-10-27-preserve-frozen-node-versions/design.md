@@ -8,4 +8,4 @@ Python 的每个已提交 head 已在 `Indexes.versions` 中绑定完整 `Versio
 
 正常新 node 继续生效。追加部分字节或完整行后丢回执均不发布候选版本；原对象 faulted，独立 cold 分别保留原 head 或恢复完整新 head，旧 payload 都保持原样。显式可写修复后可继续追加；公开 session 重开保持 ready=false，rewind 不派发，显式 resume 后新输入沿新分支执行。完整验证与包消费见 [验证记录](../../../../docs/validation.md)。
 
-本轮不修改共享 turn 索引的来源定位。无旧 node 写入的 input turn alias 问题另见 [D-J04](../../freeze-head-local-source-lookups/proposal.md)，仍为设计债务；Rust 已采用摘要来源变化也由其独立 change 处理。
+本轮不修改共享 turn 索引的来源定位。无旧 node 写入的 input turn alias 问题另见 [D-J04](../2026-10-27-freeze-head-local-source-lookups/proposal.md)，仍为设计债务；Rust 已采用摘要来源变化也由其独立 change 处理。

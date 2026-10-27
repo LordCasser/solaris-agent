@@ -515,6 +515,46 @@ fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
     ];
     add_timeline(&pair.optimized.records, &mut suffix, pair.optimized.seq + 1).unwrap();
     pair.apply(suffix, true);
+    let prior = pair.optimized.records.clone();
+    let prior_payload = prior["request:new"]["payload"].clone();
+    let prior_projection = history::read_payload(&prior, &prior_payload).unwrap();
+    let fork_payload = json!({"history":{"id":"fork-history","count":4,"compaction":"fork-span"}});
+    let mut rolling = vec![
+        (
+            "request:fork-source".into(),
+            json!({"payload":{"history":{"id":"fork-history","count":4,"compaction":"old"}}}),
+        ),
+        (
+            "request:fork-summary".into(),
+            json!({"payload":{"history":{"id":"fork-history","count":4,"compaction":"old"}},"result":{"text":"fork summary"}}),
+        ),
+        (
+            "compaction:fork-span".into(),
+            json!({"source":"fork-source","historyId":"fork-history","from":0,"to":4,"summary":"fork-summary","previous":"old","replacement":"fork-replacement"}),
+        ),
+        (
+            "request:fork-replacement".into(),
+            json!({"payload":fork_payload}),
+        ),
+        (
+            "conversation:main".into(),
+            json!({"id":"fork-history","key":"main","messageCount":4,"compaction":"fork-span"}),
+        ),
+    ];
+    add_timeline(&prior, &mut rolling, pair.optimized.seq + 1).unwrap();
+    pair.apply(rolling, true);
+    pair.apply(
+        vec![(
+            "compaction:old".into(),
+            set(&before["compaction:old"], "summary", json!("fork-summary")),
+        )],
+        false,
+    );
+    assert_eq!(
+        history::read_payload(&pair.optimized.records, &prior_payload).unwrap(),
+        prior_projection
+    );
+    assert!(history::read_payload(&pair.optimized.records, &fork_payload).unwrap()["messages"][0]["content"].as_str().unwrap().contains("fork summary"));
     let fork_head = pair.optimized.records["timeline-current"].clone();
     pair.apply(vec![(node_key.clone(), old_node.clone())], true);
     for records in [&before, &pair.optimized.records, &pair.full.records] {
@@ -531,7 +571,7 @@ fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
         );
         assert_eq!(cold.records["timeline-current"], fork_head);
         assert_eq!(cold.records.path(s(&branch["head"])).unwrap().len(), 1);
-        assert_eq!(cold.records.path(s(&fork_head["head"])).unwrap().len(), 2);
+        assert_eq!(cold.records.path(s(&fork_head["head"])).unwrap().len(), 3);
     }
 }
 
@@ -620,6 +660,331 @@ fn repeated_node_keeps_original_resource_arguments() {
             );
         }
     }
+}
+
+#[test]
+fn adopted_compaction_rejects_rebinding_and_field_deletion() {
+    let mut pair = Pair::new();
+    let mut base = history_fixture(4);
+    for (id, text) in [("s1", "old summary"), ("s2", "new summary")] {
+        base.insert(
+            format!("request:{id}"),
+            json!({"payload":{"history":{"id":"h","count":2}},"result":{"text":text}}),
+        );
+    }
+    base.insert("compaction:previous".into(), json!({"source":"r1","historyId":"h","from":0,"to":1,"summary":"s1","replacement":"previous"}));
+    base.insert(
+        "request:previous".into(),
+        json!({"payload":{"history":{"id":"h","count":4,"compaction":"previous"}}}),
+    );
+    base.insert(
+        "request:r0".into(),
+        json!({"payload":{"history":{"id":"h","count":4,"compaction":"previous"}}}),
+    );
+    let span = json!({"source":"r0","historyId":"h","from":0,"to":2,"summary":"s1","previous":"previous","replacement":"frozen"});
+    base.insert("compaction:span".into(), span.clone());
+    let payload = json!({"history":{"id":"h","count":4,"compaction":"span"}});
+    base.insert("request:frozen".into(), json!({"payload":payload}));
+    pair.apply(
+        base.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        true,
+    );
+    let before = pair.optimized.records.clone();
+    let frozen = history::read_payload(&before, &payload).unwrap();
+    let seq = pair.optimized.seq;
+    let bytes = pair.paths.each_ref().map(|p| std::fs::read(p).unwrap());
+    pair.apply(vec![("compaction:span".into(), span.clone())], true);
+    for (field, value) in [
+        ("summary", json!("s2")),
+        ("source", json!("another-source")),
+        ("historyId", json!("another-history")),
+        ("from", json!(1)),
+        ("to", json!(3)),
+        ("previous", json!("another-previous")),
+        ("replacement", json!("another-replacement")),
+        ("replacement", Value::Null),
+        ("extra", json!(true)),
+    ] {
+        pair.apply(
+            vec![
+                ("compaction:span".into(), set(&span, field, value)),
+                ("state".into(), json!({"must":"not publish"})),
+            ],
+            false,
+        );
+    }
+    for field in span.as_object().unwrap().keys() {
+        let mut changed = span.clone();
+        changed.as_object_mut().unwrap().remove(field);
+        pair.apply(vec![("compaction:span".into(), changed)], false);
+    }
+    assert_eq!(pair.optimized.seq, seq + 1);
+    assert!(!pair.optimized.records.contains_key("state"));
+    for records in [&before, &pair.optimized.records, &pair.full.records] {
+        assert_eq!(history::read_payload(records, &payload).unwrap(), frozen);
+    }
+    for (path, original) in pair.paths.iter().zip(bytes) {
+        let saved = std::fs::read(path).unwrap();
+        assert!(saved.starts_with(&original));
+        assert_eq!(
+            saved[original.len()..]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count(),
+            1
+        );
+        let cold = Journal::open_validated(path, validate_records).unwrap();
+        assert_eq!(
+            history::read_payload(&cold.records, &payload).unwrap(),
+            frozen
+        );
+    }
+    let path = std::env::temp_dir().join(format!("solaris-dj03-middle-{}.jsonl", uid()));
+    std::fs::copy(&pair.paths[0], &path).unwrap();
+    let mut repair = Journal::open_validated(&path, validate_records).unwrap();
+    let mut raw = Journal::open(&path).unwrap();
+    raw.repair_tail().unwrap();
+    raw.commit(vec![(
+        "compaction:span".into(),
+        set(&span, "summary", json!("s2")),
+    )])
+    .unwrap();
+    raw.commit(vec![("compaction:span".into(), span)]).unwrap();
+    raw.close().unwrap();
+    assert_eq!(
+        Journal::open_validated(&path, validate_records)
+            .err()
+            .unwrap()
+            .code,
+        "corrupt-session"
+    );
+    assert_eq!(
+        Journal::open_incremental(&path, validate_records, validate_changes)
+            .err()
+            .unwrap()
+            .code,
+        "corrupt-session"
+    );
+    assert_eq!(repair.repair_tail().unwrap_err().code, "corrupt-session");
+    assert_eq!(repair.seq, pair.optimized.seq);
+    assert_eq!(
+        history::read_payload(&repair.records, &payload).unwrap(),
+        frozen
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn pending_compaction_only_adds_replacement_and_survives_reopen() {
+    let mut pair = Pair::new();
+    let mut base = history_fixture(4);
+    base.insert(
+        "request:summary".into(),
+        json!({"payload":{"history":{"id":"h","count":2}}}),
+    );
+    let pending = json!({"source":"r0","historyId":"h","from":0,"to":2,"summary":"summary"});
+    base.insert("compaction:span".into(), pending.clone());
+    base.insert("compaction:unused".into(), json!(false));
+    pair.apply(
+        base.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        true,
+    );
+    let before = pair.optimized.records.clone();
+    let original = history::read_payload(&before, &before["request:r0"]["payload"]).unwrap();
+    pair.apply(
+        vec![("compaction:unused".into(), json!({"replacement":"frozen"}))],
+        false,
+    );
+    pair.apply(vec![("compaction:span".into(), pending.clone())], true);
+    for field in pending.as_object().unwrap().keys() {
+        let mut changed = set(&pending, "replacement", json!("frozen"));
+        changed.as_object_mut().unwrap().remove(field);
+        pair.apply(vec![("compaction:span".into(), changed)], false);
+    }
+    for (field, value) in [
+        ("summary", json!("r0")),
+        ("to", json!(3)),
+        ("previous", json!("new")),
+        ("extra", json!(true)),
+    ] {
+        let changed = set(&set(&pending, field, value), "replacement", json!("frozen"));
+        pair.apply(vec![("compaction:span".into(), changed)], false);
+    }
+    for value in [Value::Null, json!(7)] {
+        pair.apply(
+            vec![(
+                "compaction:span".into(),
+                set(&pending, "replacement", value),
+            )],
+            false,
+        );
+    }
+    pair.apply(
+        vec![(
+            "request:summary".into(),
+            set(
+                &before["request:summary"],
+                "result",
+                json!({"text":"saved summary"}),
+            ),
+        )],
+        true,
+    );
+    pair.optimized.close().unwrap();
+    pair.full.close().unwrap();
+    pair.optimized =
+        Journal::open_incremental(&pair.paths[0], validate_records, validate_changes).unwrap();
+    pair.full = Journal::open_validated(&pair.paths[1], validate_records).unwrap();
+    pair.optimized.repair_tail().unwrap();
+    pair.full.repair_tail().unwrap();
+    assert_eq!(pair.optimized.records["compaction:span"], pending);
+    let adopted = set(&pending, "replacement", json!("frozen"));
+    let payload = json!({"history":{"id":"h","count":4,"compaction":"span"}});
+    assert!(history::read_payload(&before, &payload).is_err());
+    pair.apply(
+        vec![
+            ("compaction:span".into(), adopted.clone()),
+            ("request:frozen".into(), json!({"payload":payload})),
+            (
+                "request:r0".into(),
+                set(&before["request:r0"], "replacedBy", json!("frozen")),
+            ),
+            (
+                "conversation:main".into(),
+                json!({"id":"h","messageCount":4,"compaction":"span"}),
+            ),
+        ],
+        true,
+    );
+    let frozen = history::read_payload(&pair.optimized.records, &payload).unwrap();
+    pair.apply(vec![("compaction:span".into(), adopted)], true);
+    for path in &pair.paths {
+        let cold = Journal::open_validated(path, validate_records).unwrap();
+        assert_eq!(
+            history::read_payload(&cold.records, &payload).unwrap(),
+            frozen
+        );
+        assert_eq!(
+            history::read_payload(&cold.records, &before["request:r0"]["payload"]).unwrap(),
+            original
+        );
+    }
+    assert_eq!(
+        history::read_payload(&before, &before["request:r0"]["payload"]).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn same_content_turn_alias_preserves_frozen_input_identity() {
+    let mut pair = Pair::new();
+    let mut base = history_fixture(3);
+    base.insert(
+        "message:h:0".into(),
+        json!({"role":"user","content":"accepted","turnId":"turn"}),
+    );
+    base.insert(
+        "input:one".into(),
+        json!({"requestId":"one","turnId":"turn","submissionId":"sub","content":"accepted"}),
+    );
+    base.insert(
+        "request:summary".into(),
+        json!({"payload":{"history":{"id":"h","count":2}},"result":{"text":"summary"}}),
+    );
+    base.insert(
+        "compaction:span".into(),
+        json!({"historyId":"h","from":0,"to":2,"summary":"summary","replacement":"compacted"}),
+    );
+    let payload = json!({"history":{"id":"h","count":3,"compaction":"span"}});
+    base.insert("request:compacted".into(), json!({"payload":payload}));
+    pair.apply(
+        base.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        true,
+    );
+    let before = pair.optimized.records.clone();
+    let frozen = history::read_payload(&before, &payload).unwrap();
+    pair.apply(vec![("input:alias".into(), json!({"requestId":"alias","turnId":"turn","submissionId":"other","content":"accepted"}))], false);
+    for (field, value) in [
+        ("submissionId", json!("other")),
+        ("turnId", json!("other-turn")),
+        ("turnId", Value::Null),
+    ] {
+        pair.apply(
+            vec![("input:one".into(), set(&before["input:one"], field, value))],
+            false,
+        );
+    }
+    for field in ["turnId", "requestId", "submissionId"] {
+        let mut changed = before["input:one"].clone();
+        changed.as_object_mut().unwrap().remove(field);
+        pair.apply(vec![("input:one".into(), changed)], false);
+    }
+    for reverse in [false, true] {
+        let mut aliases = ["left", "right"].map(|id| (format!("input:{id}"), json!({"requestId":id,"turnId":"new-turn","submissionId":"new-sub","content":"same"}))).to_vec();
+        if reverse {
+            aliases.reverse();
+        }
+        pair.apply(aliases, false);
+    }
+    let mut updated = before["input:one"].clone();
+    updated["parsed"] = json!({"saved":"value"});
+    updated["terminal"] = json!({"status":"completed"});
+    pair.apply(vec![("input:one".into(), updated)], true);
+    let queued = json!({"requestId":"queued","submissionId":"queue-sub","content":"queued"});
+    pair.apply(vec![("input:queued".into(), queued.clone())], true);
+    pair.apply(
+        vec![(
+            "input:queued".into(),
+            set(&queued, "turnId", json!("queue-turn")),
+        )],
+        true,
+    );
+    let current = history::read_payload(&pair.optimized.records, &payload).unwrap();
+    assert_eq!(history::read_payload(&before, &payload).unwrap(), frozen);
+    for path in &pair.paths {
+        let cold = Journal::open_validated(path, validate_records).unwrap();
+        assert_eq!(
+            history::read_payload(&cold.records, &payload).unwrap(),
+            current
+        );
+    }
+    assert_eq!(current, frozen);
+    let path = std::env::temp_dir().join(format!("solaris-dj04-middle-{}.jsonl", uid()));
+    std::fs::copy(&pair.paths[0], &path).unwrap();
+    let mut repair = Journal::open_validated(&path, validate_records).unwrap();
+    let mut raw = Journal::open(&path).unwrap();
+    raw.repair_tail().unwrap();
+    raw.commit(vec![(
+        "input:alias".into(),
+        json!({"requestId":"alias","turnId":"turn","submissionId":"other","content":"accepted"}),
+    )])
+    .unwrap();
+    raw.commit(vec![(
+        "input:one".into(),
+        pair.optimized.records["input:one"].clone(),
+    )])
+    .unwrap();
+    raw.close().unwrap();
+    assert_eq!(
+        Journal::open_validated(&path, validate_records)
+            .err()
+            .unwrap()
+            .code,
+        "corrupt-session"
+    );
+    assert_eq!(
+        Journal::open_incremental(&path, validate_records, validate_changes)
+            .err()
+            .unwrap()
+            .code,
+        "corrupt-session"
+    );
+    assert_eq!(repair.repair_tail().unwrap_err().code, "corrupt-session");
+    assert_eq!(
+        history::read_payload(&repair.records, &payload).unwrap(),
+        frozen
+    );
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

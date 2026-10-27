@@ -75,3 +75,11 @@ node --test dist/test/{frozen-head,journal,journal-validation,timeline,compactio
 npm test
 npm run check
 ```
+
+## D-J03 / D-J04：摘要记录与输入来源独立核对
+
+2026-10-27 核对 Rust 摘要重指与 Python 全局 turn 索引债务时，TypeScript 未发现同类 runtime 缺陷。完整及写集 validator 均固定 compaction 除 `replacement` 外的全部字段，`replacement` 只允许首次填写或同值重写；已保存 summary result 也不可变。`history.ts` 的输入索引由每个记录版本在其 WeakMap 项中保存，以不可变 RecordTree 从前一版本派生；`input:alias` 复用旧 turn 时还必须满足该 turn 的原 `inputRequestId`，不能把新输入身份用作旧输入来源。
+
+[frozen-head.test.ts](../test/frozen-head.test.ts) 新增 full/hot 两组生产 Journal 回归：从真实摘要候选已保存的日志前缀开始，提交原首次采用批次并继续滚动摘要；额外保存同一源请求的合法第二份摘要，确认仍不能把既有 compaction 指向它。覆盖源范围、消息边界、summary、previous、replacement 的改写，previous/replacement 移除，同值重复、summary result 改写、turn alias、缺失来源及原输入主体/来源身份改写。非法候选不发布记录、索引、head、seq 或文件字节，旧 snapshot/head 的全部冻结 payload 保持原值，随后同值合法提交仍成功。独立构造非法完整尾行，两种 cold validator 均拒绝；合法日志分叉后重开，仍还原旧摘要 payload、采用前状态与分叉原文。
+
+相关 Journal、timeline、compaction 和恢复回归 **55/55**，完整 `npm test` **253/253**，`npm run check` 通过。复用上节命令；现有 compaction recovery 测试另覆盖候选保存后恢复、半行采用与原请求/摘要期限。只修改测试和本验证记录，未改变 runtime、公开入口、HTTP、schema 或 `0.1.0`；本轮未重复执行未变产物的 tarball 消费或真实 provider/MCP 联调。

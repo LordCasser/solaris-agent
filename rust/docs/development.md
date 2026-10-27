@@ -172,4 +172,22 @@ end 当前工具授权的 8 个位置均有覆盖：出生检查，以及其后 
 
 `python3 scripts/check-package.py` 从实际 `solaris-agent-0.1.0.crate` 解包，在源码目录之外运行默认 **3 项**、MCP **4 项**公开消费者测试，包含 timeline 分叉、固定旧页、关闭重开和原 ID 幂等。没有正式发布，也没有新增真实 provider/IAM/远端 MCP 或断电验收。根共同复测完成后已统一清理项目 target，释放 4.5 GiB，保留 Cargo.lock、分发包和全局缓存。
 
-D-J02 仅收敛 node 的派生身份，不宣称一般冻结规则全部完备；另发现的已采用 compaction 合法 summary 重绑定已单列 [D-J03](../openspec/changes/freeze-adopted-compaction-records/proposal.md)，本轮只登记，未实施、未归档。
+D-J02 仅收敛 node 的派生身份，不宣称一般冻结规则全部完备；当时发现的已采用 compaction 合法 summary 重绑定单列 [D-J03](../openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md)，D-J02 当轮只登记，后续独立实施记录见下。
+
+## D-J03：compaction 两阶段固定规则（2026-10-27）
+
+[本地 change](../openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/tasks.md) 在既有共同 validator 比较完整旧值：同值重复允许，未采用时只允许原样补首次 string replacement，采用后字段固定。首次 span、summary.result 与原子采用仍沿 `Stored::compact`，没有 typed compaction 实体或采用账本。
+
+`adopted_compaction_rejects_rebinding_and_field_deletion` 的合法 S1→S2 回归先红，修复后 full/hot/各自 cold 拒绝所有字段的变更/删除、replacement 回退和新增字段；同值重复正常。`pending_compaction_only_adds_replacement_and_survives_reopen` 验证 pending 同值、夹带修改拒绝、保存 summary.result 后实际关闭/重开 Journal、首次采用与同值重试，旧原文 request/Arc 及采用后冷 payload 固定。分叉 fixture 扩展到共享 S1、A 的 S2 和 B 的滚动摘要；旧 span 不得改绑兄弟合法 summary。实际 read-only writer 失败候选包含 replacement 补写，提交失败后记录仍未采用；中间坏 span 即使尾部恢复原值，open/repair 仍拒绝。
+
+公开 runtime 的在途摘要恢复、候选结果恢复、取消前未采用、合法压缩及原输入保留由 `tests/recovery.rs` 与现有完整回归覆盖。没有改变公开 API、HTTP、JSONL、schema、依赖或初始 0.1.0。
+
+## D-J04：turn 来源身份（2026-10-27）
+
+[本地 change](../openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/tasks.md) 在同一 validator 固定已绑定 input 的 turnId/requestId/submissionId，并核对 previous/candidate 的 turn 持有者。实际 `Pair` 回归先证实同正文新 alias 会让 full/hot/cold 的旧摘要来源身份改变，旧 Arc 保持原值；修复后拒绝该批以及同批双 alias、绑定身份更换/删除。queued 首次绑定、parsed/terminal 合法更新保持正常，不把整个 input 冻结，也不新增来源索引。
+
+`same_content_turn_alias_preserves_frozen_input_identity` 覆盖上述边界、旧 Arc/当前/各自 cold payload 和 alias 坏中间行后尾部伪修复。两项 change 的源码集中在原 validator 与相应测试；TypeScript 同行对两条规则独立审查无阻断。
+
+D-J03 与 D-J04 最终合并验证：`cargo test --locked` **127 项**（40 unit、84 integration、3 compile-fail doctest），`cargo test --locked --features mcp` **132 项**（40 unit、89 integration、3 doctest）通过。`cargo build --locked --examples`、`cargo fmt --check`、Rust diff、归档前原生 OpenSpec strict **3/3** 和相关 10 份文档本地链接检查通过。
+
+`CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/check-package.py` 从实际 `.crate` 解包至源码目录之外，默认 consumer **3 项**、MCP consumer **4 项**通过，包括公开 generation/workflow、timeline 分叉与固定旧页、关闭重开和原 ID 幂等。两个 change 已分别完成验收并由根任务统一归档，本地打包不构成正式发布；共同 40 组结果由根任务记录。共同复测后已清理 target 3.1 GiB，保留锁文件、分发包与全局 Cargo 缓存。以上是受控本地验证，没有新增真实 provider/IAM/远端 MCP 或断电证据。

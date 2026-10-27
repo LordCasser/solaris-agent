@@ -39,4 +39,4 @@ current spec 只记录已实施边界；其他记录的未来类型化目标不�
 
 [D-J01 写集校验](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md)已实现、对抗审查及共同验收后归档。保留主 BTreeMap 首写成本和逐批完整 cold 校验，具体计数见语言 Journal 文档。
 
-[D-J02 旧节点派生身份](changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md)已固定原 path/resources，通过三语言核对及实际 Journal 对抗验证后归档。[D-J03 已采用摘要记录的冻结](changes/freeze-adopted-compaction-records/proposal.md)为独立未实施设计，不计入节点修复范围。
+[D-J02 旧节点派生身份](changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md)已固定原 path/resources，通过三语言核对及实际 Journal 对抗验证后归档。[D-J03 已采用摘要记录的冻结](changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md)和 [D-J04 turn 来源身份](changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md)随后分别实现，通过 full/hot/cold、源码外 crate 消费及三语言核对后归档。当前没有 Rust 活动 change。

@@ -42,7 +42,7 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 
 已完成 [add-timeline-branch-rewind](changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md)：三语言实现、交叉审查、共同 HTTP/SSE、恢复及实际包消费通过后归档；根合同与三个原生实现规格均已合并。
 
-独立架构债务 [D-J01：optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) 已完成三语言测量、必要优化、对抗审查和共同验收后归档。候选、热校验与冷重建的成本分别记录，不把局部消息索引等同于整个提交。[D-J02](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 已修复 Python 旧节点版本重绑和 Rust 同类资源重采样，TypeScript 冻结身份核对通过；两个原生 change 已归档。另发现的 Rust [D-J03](../rust/openspec/changes/freeze-adopted-compaction-records/proposal.md) 与 Python [D-J04](../python/openspec/changes/freeze-head-local-source-lookups/proposal.md) 保持独立未实施设计，不能把节点修复等同于所有冻结约束均无缺口。
+独立架构债务 [D-J01：optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) 已完成三语言测量、必要优化、对抗审查和共同验收后归档。候选、热校验与冷重建的成本分别记录，不把局部消息索引等同于整个提交。[D-J02](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 已修复 Python 旧节点版本重绑和 Rust 同类资源重采样。[D-J03](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) 与 [D-J04](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) 随后分别修复摘要采用和来源身份：两语言各有原生 change，TypeScript 已有约束经独立核对通过，四份 change 均已验收归档。当前语言层没有活动 change，根层两项模型身份/用量设计仍待实施。
 
 | 顺序 | Change | 状态 |
 |---|---|---|
@@ -58,6 +58,8 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 | P2 / 历史分支 | [add-timeline-branch-rewind](changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md) | 三语言分支、rewind、显式续行和上下文索引已验收归档；D-J01 单独保留 |
 | SDK / 独立债务 | [optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) | 三语言候选与校验优化、完整 oracle、共同恢复和实际包消费已验收归档 |
 | SDK / 独立债务 | [preserve-frozen-node-versions](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) | Python/Rust 旧节点冻结身份已修复，三语言核对及对抗验证通过，两个原生 change 已归档 |
+| SDK / 独立债务 | [freeze-adopted-compaction-records](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) | Python/Rust 两阶段采用与摘要身份冻结已实现，三语言验证通过，两个原生 change 已归档 |
+| SDK / 独立债务 | [freeze-head-local-source-lookups](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) | Python/Rust 来源身份与版本内查找已实现，三语言验证通过，两个原生 change 已归档 |
 
 `changes/archive/` 保留当时的提案、实现设计和验收证据，其中早期内容使用 TypeScript API。它们是历史记录，不是现在的语言实现模板；本次不改写验收结论。当前规范以 `specs/` 和各语言 `openspec/specs/` 为准。跨语言补齐和后续修复见实现矩阵，不能把早期 TypeScript 勾选外推到其他语言。[可独立消费的核心 SDK](changes/archive/2026-10-26-prepare-consumable-core-sdk/proposal.md) 已完成三语言验收并归档，公共包边界已合入当前规格。语言层五项独立架构债务已完成评估、必要实现及验收后归档，范围与限制见[实现矩阵](../docs/implementation-matrix.md#五项架构债务处理2026-10-26)及各语言 OpenSpec 入口。
 

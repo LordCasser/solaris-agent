@@ -802,6 +802,17 @@ fn validate_record_set<'a>(
                 }
             }
         }
+        if k.starts_with("compaction:") {
+            if let Some(old) = previous.and_then(|r| r.get(k)) {
+                let adoption = old.is_object()
+                    && old["replacement"].is_null()
+                    && v["replacement"].is_string()
+                    && set(old, "replacement", v["replacement"].clone()) == *v;
+                if old != v && !adoption {
+                    return Err(Error::new("corrupt-session", 503));
+                }
+            }
+        }
         if k.starts_with("call:")
             && previous
                 .and_then(|r| r.get(k))
@@ -831,11 +842,32 @@ fn validate_record_set<'a>(
         {
             return Err(Error::new("corrupt-session", 503));
         }
-        if k.starts_with("input:")
-            && (k != &format!("input:{}", s(&v["requestId"]))
-                || n(&v["deadlineAt"]) < n(&v["acceptedAt"]))
-        {
-            return Err(Error::new("corrupt-session", 503));
+        if k.starts_with("input:") {
+            let changed_identity = previous.and_then(|r| r.get(k)).is_some_and(|old| {
+                !old["turnId"].is_null()
+                    && ["turnId", "requestId", "submissionId"]
+                        .iter()
+                        .any(|field| old[*field] != v[*field])
+            });
+            let conflicting_turn = v["turnId"].as_str().is_some_and(|turn| {
+                [
+                    records.input_by_turn(turn),
+                    previous.and_then(|r| r.input_by_turn(turn)),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|owner| {
+                    owner["requestId"] != v["requestId"]
+                        || owner["submissionId"] != v["submissionId"]
+                })
+            });
+            if k != &format!("input:{}", s(&v["requestId"]))
+                || n(&v["deadlineAt"]) < n(&v["acceptedAt"])
+                || changed_identity
+                || conflicting_turn
+            {
+                return Err(Error::new("corrupt-session", 503));
+            }
         }
     }
     validate_timeline(records, previous, entries)?;

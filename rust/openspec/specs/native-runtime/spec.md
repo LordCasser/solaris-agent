@@ -177,3 +177,31 @@ Rust 已提交 timeline node 的 path/resources SHALL 保留首次提交时的�
 #### Scenario: 非法旧 node 或 append 失败
 - **WHEN** 批次改写旧 node 的 JSON，或合法候选的文件追加失败
 - **THEN** 旧路径、资源引用和已发布序号保持原值，不发布候选状态
+
+### Requirement: Rust 已采用 compaction 固定摘要身份
+
+Rust SHALL 固定 compaction 首次保存的完整 JSON。未采用记录只 SHALL 允许原样补入首次 string replacement；已采用记录只 SHALL 允许同值重复。首次采用不得夹带 source、summary、historyId、范围、previous 或其他字段变化，采用后不得改变或删除字段。完整校验、写集校验和逐批冷重建 SHALL 采用同一约束，使旧 request 保持原 payload。
+
+#### Scenario: 旧 compaction 更换合法 summary
+- **WHEN** 内部批次把既有已采用 compaction 的 summary 引用从 S1 改为另一合法 S2
+- **THEN** 拒绝该重绑定，旧请求、旧 Arc 快照和独立冷重建仍得到 S1 的原 payload
+
+#### Scenario: 保存候选后恢复首次采用
+- **WHEN** 原 span 已保存且 replacement 缺省，summary.result 保存后进程重开，再提交原 span 补首次 replacement
+- **THEN** 正常采用原候选并保持所有保存字段不变；同值重试允许，夹带字段变动或采用后回退拒绝
+
+#### Scenario: 非法中间提交后恢复原值
+- **WHEN** 日志中间完整批次更换已采用 span 的字段，后续批次写回原值
+- **THEN** open 与 repair 按中间批次拒绝损坏，不只验证最终值
+
+### Requirement: Rust 持久 turn 输入身份唯一
+
+Rust SHALL 固定已绑定 turn 的 input.turnId、requestId 与 submissionId；一个 turn 不得由不同输入身份持有。候选及 previous 的来源查找 SHALL 与这些持久身份一致，完整校验、写集校验与逐批冷重建 SHALL 采用相同规则。合法首次 turn 绑定和 parsed/状态/终态更新仍 SHALL 沿原记录流程保存，不新增来源账本。
+
+#### Scenario: 同正文 input alias
+- **WHEN** 内部批次新增同正文但 requestId/submissionId 不同的 input，并复用旧 turn，或同批多个新 input 共用新 turn
+- **THEN** 拒绝该批，不改变旧冻结摘要来源、旧 Arc 快照和原持久记录；冷重放按每个完整批次拒绝冲突
+
+#### Scenario: 排队输入首次纳入与终态更新
+- **WHEN** 未绑定 turn 的合法输入首次纳入 turn，或原输入保存 parsed、状态与终态且身份不变
+- **THEN** 正常提交，后续冻结读取仍保留原 requestId/submissionId

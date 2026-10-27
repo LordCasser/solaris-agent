@@ -58,8 +58,22 @@ D-J01 只处理 Rust Journal 的候选/校验成本，共同语义见根 [change
 
 新增两个实际 Journal 回归：`repeated_node_keeps_original_resource_arguments` 覆盖 call/node 双向顺序、非法旧 node 拒绝、后继 root 与独立 cold 的原授权参数；`repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind` 覆盖同值 node/compaction、新摘要与 conversation、非法 message/summary/node、旧 payload/快照/安全点、rewind 的 history-base、新后缀与冷重放。read-only writer 的真实 append 失败回归增加候选 call、同值旧 node 和新后继，证明原资源/记录/序号不发布。既有 partial append、owned guard、关闭和公开 timeline 竞争继续通过。
 
-## 独立债务 D-J03：已采用 compaction 可重绑定合法摘要
+## D-J03 发现记录（D-J02 阶段）
 
-临时内部 probe 使用 `Pair` 的 full/hot Journal：第一批保存 S1/S2 两个合法 summary、指向 S1 的 span 和引用 span 的冻结 request；第二批只把 span.summary 改为 S2，不写 node。full/hot/两份独立 cold 都接受，旧 request 的当前和冷 payload 变为 S2，旧 Arc 快照仍为 S1。该 probe 实际运行后移除，不将确认既有缺陷的断言当成通过的产品回归。精简复现与未完成任务见 [freeze-adopted-compaction-records](../openspec/changes/freeze-adopted-compaction-records/design.md)。
+临时内部 probe 使用 `Pair` 的 full/hot Journal：第一批保存 S1/S2 两个合法 summary、指向 S1 的 span 和引用 span 的冻结 request；第二批只把 span.summary 改为 S2，不写 node。full/hot/两份独立 cold 都接受，旧 request 的当前和冷 payload 变为 S2，旧 Arc 快照仍为 S1。该 probe 实际运行后移除，不将确认既有缺陷的断言当成通过的产品回归。精简复现与未完成任务见 [freeze-adopted-compaction-records](../openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/design.md)。
 
-`Stored::compact` 首次采用会补写 replacement，恢复沿原 span 复用，当前未发现公开 runtime 更换已采用 span.summary；缺口在内部持久接纳规则。它不依赖重复 node，D-J02 不修也不宣称全部冻结违规消失；待 D-J03 独立设计不可变边界和验收。
+`Stored::compact` 首次采用会补写 replacement，恢复沿原 span 复用，当前未发现公开 runtime 更换已采用 span.summary；缺口在内部持久接纳规则。它不依赖重复 node，当时按 D-J03 单列，D-J02 没有混入该修复。实施见下。
+
+## D-J03：保存字段固定与首次采用
+
+独立 [change](../openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) 保留原两阶段流程：首次保存 span，summary.result 后续保存，采用只补 replacement，并同批更新 source.replacedBy、新 replacement request 和 conversation。共同 `validate_record_set` 现要求旧 compaction 同值重复，或旧 object 尚未采用时原样补一个 string replacement；完整 JSON 其余部分必须相同，采用后不再接受任何字段变更/删除。原写集对 compaction 变动的 full 回退保留，cold 仍逐批比较 previous，没有新账本或来源规则。
+
+`adopted_compaction_rejects_rebinding_and_field_deletion` 先对合法 S1→S2 红，再覆盖所有保存字段的变更、删除、新字段、replacement 回退与同值重复，比较旧 Arc/当前/各自 cold payload；伪造中间非法 span、尾部写回原值仍被 open/repair 拒绝。`pending_compaction_only_adds_replacement_and_survives_reopen` 保存候选结果后关闭并重开两个实际 Journal，确认原样首次采用和重试合法、夹带变化失败，旧原文请求不变。分叉 fixture 增加 B 上新滚动摘要，A 的 S2 与共享 S1 及旧 payload 保持各自身份，不能把合法兄弟摘要重绑到旧 span。真实 read-only writer 测试的 replacement 候选写入失败后仍保持未采用；公开 summary 在途、保存候选后恢复、取消前未采用和预算路径沿既有 runtime 回归验证。
+
+## D-J04：持久 turn 输入归属
+
+核对 [Python D-J04](../../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) 时，实际 Rust Pair 复现了同正文别身份 alias：新增 input 复用旧 turn 后，full/hot/独立 cold 的旧摘要来源由 one/sub 变 alias/other，旧 Arc 保持 one/sub。Rust 索引本来已 COW；根因是持久事实允许 turn 交换输入归属，正文相等不足以证明来源身份相同。
+
+[本地 change](../openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) 在共同 validator 固定已绑定 turn 的 turnId/requestId/submissionId，同时比较 candidate/previous 的 turn 持有者。previous 防止跨批替换，candidate 拒绝同批双 input 争用新 turn，最终 full(None) 也能逐 input 发现冲突。没有新增来源索引，queued 初次绑定与 parsed/terminal 合法更新继续沿原路径。
+
+`same_content_turn_alias_preserves_frozen_input_identity` 由红转绿，覆盖同正文 alias、原身份更换/删除、同批双 alias 两种顺序、queued 首次绑定与合法更新、旧 Arc 和各自冷 payload。非法 alias 中间行后即使尾部再写原 input，open/repair 仍拒绝；D-J04 与 compaction 两阶段规则分别有任务和证据，不扩大成一般 input 不可变或完整来源框架。
