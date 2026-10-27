@@ -41,7 +41,7 @@ channel SHALL 可选声明 `configuration`。未声明的字段不可通过 API 
 
 `limits` 只开放上述每输入预算；generation 只支持 `timeoutMs`，interactive 不支持 `maxTransitions`。范围最大值不能超过 channel 的有效宿主上限。`maxOutputTokens` 同时受所选模型上限与上下文预算约束。委派范围不得超过宿主上限，目标只能是已声明目标的子集；没有 delegation 的 channel 不可声明对应选项。全局并发、队列、重试、凭据、provider 连接、工具实现、回调、结束 schema 和 loop 间隔保持宿主私有。
 
-通过 `configuration.limits` 声明的 `maxModelCalls`、`maxToolCalls` SHALL 是单次外部输入及其全部后代共享的额度，缺省选择使用该输入固定的宿主值。没有开放这些字段的 channel 保持既有 conversation 限额。原 turn 限额仍须满足，不能通过创建子项重置共享额度。模型额度按首次冻结的逻辑请求计数，包含 ask 和压缩摘要；同一冻结请求的传输重试及压缩后的替代请求不重复扣逻辑额度。工具额度按已接纳的 ToolCall 计数，包含系统工具、end 和无效调用；同一 ToolCall 的传输重试受原重试上限约束，不产生第二个逻辑调用。计数从既有请求和工具事实派生，恢复、取消子项或变更后续默认值均不返还额度。
+通过 `configuration.limits` 声明的 `maxModelCalls`、`maxToolCalls` SHALL 是单次外部输入及其全部后代共享的额度，缺省选择使用该输入固定的宿主值。没有开放这些字段的 channel 保持既有 conversation 限额。原 turn 限额仍使用 session 初始化的宿主上限；所选共享额度独立约束逻辑调用，不能通过创建子项重置。模型额度按首次冻结的逻辑请求计数，包含 ask 和压缩摘要；同一冻结请求的传输重试及压缩后的替代请求不重复扣逻辑额度。工具额度按已接纳的 ToolCall 计数，包含系统工具、end 和无效调用；同一 ToolCall 的传输重试受原重试上限约束，不产生第二个逻辑调用。计数从既有请求和工具事实派生，恢复、取消子项或变更后续默认值均不返还额度。
 
 新增请求与共享剩余额度检查 SHALL 在同一输入提交边界完成，防止并行 child 超额。准备超额模型请求时不冻结也不派发该请求，保存整个输入的 `model-call-limit` 失败决定。模型返回的工具批次会超额时 SHALL 保存原调用及未执行的配对回执并以 `tool-call-limit` 结束整个输入；批次中任意工具都不得实际执行。第一持久停止原因仍优先，输入停止覆盖全部未完成后代并中止本地在途工作，迟到结果不得采纳；其他已接纳输入保持原选择，沿既有队列停止规则处理。
 
@@ -52,6 +52,10 @@ channel SHALL 可选声明 `configuration`。未声明的字段不可通过 API 
 #### Scenario: 取消子项后再次委派
 - **WHEN** 一个子项已消耗逻辑请求额度后被取消，父级再创建子项
 - **THEN** 原消耗仍计入同一输入，新的子项不能得到重新开始的共享预算
+
+#### Scenario: 共享工具额度用满后的安全重试
+- **WHEN** 输入已接纳一项 ToolCall、共享 maxToolCalls 为 1，安全重放工具的首次 attempt 在关闭时中断，宿主原重试与 turn 额度仍允许再次尝试
+- **THEN** 恢复可重试原 ToolCall，不新增逻辑调用或返还额度，不得用所选共享额度代替宿主重试限制；业务取消仍禁止恢复执行
 
 #### Scenario: 私有配置不能通过选择器修改
 - **WHEN** 调用方提交未声明的 conversation、字段、指令 ID、模型或工具，或数字超出范围
@@ -85,7 +89,7 @@ channel SHALL 可选声明 `configuration`。未声明的字段不可通过 API 
 
 PUT 接受 `{values, branchId?}`，以一次原子提交**完整替换**显式选择；`values: {}` 恢复初始化默认值。值结构为 `{conversations?: {<selector>: {instructions?: <presetId>, model?: <id>, maxOutputTokens?: <integer>, tools?: [<name>]}}, limits?: {...}, delegation?: {maxGeneration?, maxChildren?, targets?: [<name>]}, knowledge?: [<skillId>]}`。不接受 `null`、重复数组项或额外字段。支持 branch 的 session 必须携带当前 branchId；过期分支返回 409。更新由现有 session Journal 串行提交，返回同 GET 的视图；相同选择重试不产生业务工作，也不需要新的业务输入 ID。
 
-GET 需要当前 read 权限，PUT 需要新增的 `configure` 权限；更新检查所选模型和材料的当前权限，不要求旧选择或历史工具成果的读取权限，执行仍按原有 execute/tool 检查。权限未知返回 503，拒绝返回 403。配置回执及读取只返回选择元数据，不返回 provider、指令正文、技能正文或任意工具参数。读取和更新均不启动、恢复、取消或打断业务工作。关闭、提交失败和失去提交资格遵循 session-service。
+GET 需要当前 read 权限，PUT 需要新增的 `configure` 权限；更新检查所选模型和材料的当前权限，不要求旧选择或历史工具成果的读取权限，执行仍按原有 execute/tool 检查。尚无输入时的读取只检查 session 元数据权限；新输入按即将固定的选择检查执行权限，已接纳输入及其成果按原选择检查，不能额外要求未使用的宿主默认模型权限。权限未知返回 503，拒绝返回 403。配置回执及读取只返回选择元数据，不返回 provider、指令正文、技能正文或任意工具参数。读取和更新均不启动、恢复、取消或打断业务工作。关闭、提交失败和失去提交资格遵循 session-service。
 
 #### Scenario: 无配置权限的可读用户
 - **WHEN** 主体可 read session，但不能 configure
@@ -104,6 +108,10 @@ interactive 的历史消息和原冻结请求 SHALL 保持不可变；后续输�
 #### Scenario: 运行中切换后有排队输入
 - **WHEN** A 正执行，B 已接纳排队，更新默认模型/指令/预算/skills 后接纳 C
 - **THEN** A 和 B 保持旧选择，C 使用新选择；更新不会中断 A、重设 B 的期限或污染 A 的冻结请求
+
+#### Scenario: 配置更新发生在输入授权等待期间
+- **WHEN** 输入按默认选择 A 等待授权，随后更新 B 先于该输入提交
+- **THEN** 接纳重新读取并授权 B，再在同一提交边界固定 B；不能仅授权 A 后接纳 B，也不向客户端暴露内部配置竞争错误。若 B 无当前执行权限，输入不被接纳；已接纳的重复 requestId 仍按原输入及其读取权限返回
 
 #### Scenario: 子项权限和代数不能跨输入放宽
 - **WHEN** 输入产生子 conversation 后，调用方提高后续默认委派限制或工具选择

@@ -36,6 +36,6 @@ await session.configure({
 
 当前默认值作为同一 Journal 的 configuration 记录保存，输入接纳保存选择。异步授权期间默认值变化会重新检查后接纳；已经排队的输入不受后续修改影响。interactive 请求通过历史引用的固定前缀投影采用该输入的指令和材料，原消息与旧请求不重写；压缩仍使用原历史坐标。恢复校验沿请求所属 input 查找模型。主 turn 保存当时工具权限，防止后续选择改变历史 child 出生权限的校验依据。
 
-开放 `configuration.limits.maxModelCalls` 或 `maxToolCalls` 后，该字段约束一次输入及全部后代。`activeCommit` 在原提交锁内从请求／ToolCall 事实计算已用量，再接纳新调用；ask 和压缩摘要计入模型额度，取消子项不返还额度。额度耗尽保存整个输入的停止决定并中止本地任务；超额工具批次完整配对为未执行，不会执行其中的部分工具。请求重试和压缩替代请求的计数边界见根合同，没有增加第二份额度账本。
+开放 `configuration.limits.maxModelCalls` 或 `maxToolCalls` 后，该字段约束一次输入及全部后代的逻辑调用；原 turn 和重试上限仍使用初始化时的宿主值，同一 ToolCall 的安全重放不会重复扣共享额度。`activeCommit` 在原提交锁内从请求／ToolCall 事实计算已用量，再接纳新调用；ask 和压缩摘要计入模型额度，取消子项不返还额度。额度耗尽保存整个输入的停止决定并中止本地任务；超额工具批次完整配对为未执行，不会执行其中的部分工具。请求重试和压缩替代请求的计数边界见根合同，没有增加第二份额度账本。
 
 验证入口：`npm test`、`npm run test:package`，以及根 `python3 scripts/check-configuration-contract.py typescript`（先运行 `npm run build`）。打包测试在源码目录之外安装 tarball，再运行同一公共 API fixture。

@@ -242,6 +242,158 @@ async fn run_budget(mode: &'static str) -> Value {
         json!({"status":input["status"],"code":input["error"]["code"],"externalCalls":external_before_reopen,"coldStable":cold_stable})
     }
 }
+
+struct AdmissionRaceRuntime {
+    payloads: Mutex<Vec<Value>>,
+    protocol_calls: AtomicUsize,
+    gate_old: AtomicBool,
+    deny_new: AtomicBool,
+    old_entered: Notify,
+    release_old: Notify,
+}
+#[async_trait]
+impl Authorizer for AdmissionRaceRuntime {
+    async fn authorize(&self, access: Value) -> Authorization {
+        if access["action"] == "execute"
+            && access["model"] == "p/old"
+            && self.gate_old.swap(false, Ordering::SeqCst)
+        {
+            self.old_entered.notify_one();
+            self.release_old.notified().await;
+        }
+        if access["action"] == "execute"
+            && access["model"] == "p/new"
+            && self.deny_new.load(Ordering::SeqCst)
+        {
+            Authorization::Denied
+        } else {
+            Authorization::Allowed
+        }
+    }
+}
+#[async_trait]
+impl CredentialResolver for AdmissionRaceRuntime {
+    async fn resolve(&self, _: Value, _: &str) -> Result<String> {
+        Ok("credential".into())
+    }
+}
+#[async_trait]
+impl Protocol for AdmissionRaceRuntime {
+    async fn stream(&self, request: Value) -> Result<ModelStream> {
+        self.protocol_calls.fetch_add(1, Ordering::SeqCst);
+        self.payloads
+            .lock()
+            .unwrap()
+            .push(request["payload"].clone());
+        Ok(Box::pin(stream::iter(vec![Ok(
+            json!({"type":"result","text":"ok","stop":"stop"}),
+        )])))
+    }
+}
+
+async fn admission_race_server(
+    path: PathBuf,
+    runtime: Arc<AdmissionRaceRuntime>,
+    directory: &str,
+) -> AgentServer {
+    let channel = define_interactive_channel(json!({
+        "name":"chat","version":"1","conversation":{"model":"p/old","instructions":"OLD","sampling":{"maxOutputTokens":1000}},
+        "limits":{"timeoutMs":120000},
+        "configuration":{"conversations":{"main":{"instructions":{"review":{"label":"Review","value":"PRIVATE_REVIEW"}},"model":["p/old","p/new"],"maxOutputTokens":{"min":1,"max":4000}}},"limits":{"timeoutMs":{"min":1000,"max":120000}},"knowledge":{"directory":directory}}
+    }), Arc::new(Input)).unwrap();
+    let mut options = ServerOptions::new(
+        path,
+        vec![channel],
+        vec![
+            json!({"id":"p","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test"},"models":[{"id":"old","wireModelId":"old","contextTokens":32000,"maxOutputTokens":8000},{"id":"new","wireModelId":"new","contextTokens":32000,"maxOutputTokens":8000}]}),
+        ],
+        "c".repeat(64),
+        runtime.clone(),
+        runtime.clone(),
+    );
+    options.protocol = runtime;
+    AgentServer::create(options).await.unwrap()
+}
+
+async fn run_admission_race(directory: &str) -> Value {
+    let data = std::env::temp_dir().join(format!("solaris-configuration-admission-race-{}", id()));
+    let session_id = id();
+    let runtime = Arc::new(AdmissionRaceRuntime {
+        payloads: Mutex::new(vec![]),
+        protocol_calls: AtomicUsize::new(0),
+        gate_old: AtomicBool::new(false),
+        deny_new: AtomicBool::new(false),
+        old_entered: Notify::new(),
+        release_old: Notify::new(),
+    });
+    let core = admission_race_server(data.clone(), runtime.clone(), directory).await;
+    let session = core
+        .create_session("chat", &session_id, owner())
+        .await
+        .unwrap();
+    session.resume().await.unwrap();
+    runtime.gate_old.store(true, Ordering::SeqCst);
+    let branch = session.configuration().await.unwrap()["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    let pending_session = session.clone();
+    let pending = tokio::spawn(async move {
+        pending_session
+            .submit(
+                "admission-race",
+                json!("race input"),
+                InputOptions {
+                    branch_id: branch,
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    runtime.old_entered.notified().await;
+    let current = session.configuration().await.unwrap();
+    session
+        .configure(json!({
+            "conversations":{"main":{"instructions":"review","model":"p/new","maxOutputTokens":2000}},
+            "knowledge":["software-engineer/archtecture"]
+        }), current["branchId"].as_str().map(str::to_owned))
+        .await
+        .unwrap();
+    runtime.deny_new.store(true, Ordering::SeqCst);
+    runtime.release_old.notify_one();
+    let denied = pending.await.unwrap();
+    let denied_before_acceptance = denied.is_err_and(|error| error.status == 403)
+        && session
+            .find_input("admission-race")
+            .await
+            .unwrap()
+            .is_none()
+        && runtime.protocol_calls.load(Ordering::SeqCst) == 0;
+
+    runtime.deny_new.store(false, Ordering::SeqCst);
+    let retry = submit(&session, "admission-race", "retry").await;
+    let result = retry.wait().await.unwrap();
+    let payloads = runtime.payloads.lock().unwrap().clone();
+    let latest_selection = result["status"] == "completed"
+        && payloads.len() == 1
+        && projected(&payloads[0])
+            == json!({"model":"new","output":2000,"review":true,"skill":true});
+    core.close().await.unwrap();
+
+    let reopened = admission_race_server(data.clone(), runtime.clone(), directory).await;
+    let cold = reopened
+        .open_session("chat", &session_id, owner())
+        .await
+        .unwrap();
+    let selected = cold.configuration().await.unwrap()["values"].clone();
+    let input = cold.find_input("admission-race").await.unwrap().unwrap();
+    let cold_stable = input["status"] == "completed"
+        && selected["conversations"]["main"]["model"] == "p/new"
+        && runtime.protocol_calls.load(Ordering::SeqCst) == 1;
+    reopened.close().await.unwrap();
+    let _ = fs::remove_dir_all(data);
+    json!({"deniedBeforeAcceptance":denied_before_acceptance,"latestSelection":latest_selection,"coldStable":cold_stable})
+}
+
 fn projected(payload: &Value) -> Value {
     let messages = payload["messages"].as_array().unwrap();
     let text = messages
@@ -344,11 +496,12 @@ async fn main() {
         .unwrap_or(0);
     let cold_stable = selected["conversations"]["main"]["model"] == "p/new" && attempts == 3;
     reopened.close().await.unwrap();
+    let admission_race = run_admission_race(directory.to_str().unwrap()).await;
+    let budgets = json!({"model":run_budget("model").await,"tool":run_budget("tool").await});
     let _ = fs::remove_dir_all(data);
     let _ = fs::remove_dir_all(directory);
-    let budgets = json!({"model":run_budget("model").await,"tool":run_budget("tool").await});
     println!(
         "{}",
-        json!({"skillIds":initial["options"]["knowledge"],"privateHidden":private_hidden,"invalidAtomic":invalid_atomic,"payloads":payloads,"queuedModelsFrozen":queued_models_frozen,"coldStable":cold_stable,"statuses":statuses,"budgets":budgets})
+        json!({"skillIds":initial["options"]["knowledge"],"privateHidden":private_hidden,"invalidAtomic":invalid_atomic,"payloads":payloads,"queuedModelsFrozen":queued_models_frozen,"coldStable":cold_stable,"statuses":statuses,"admissionRace":admission_race,"budgets":budgets})
     );
 }

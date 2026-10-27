@@ -1353,6 +1353,17 @@ impl Stored {
                 set(call, "attempts", json!(1)),
             ));
             changes.push((format!("conversation:{}", s(&caller["key"])), caller));
+            if let Some(code) = shared_budget_exceeded(&state.journal.records, id, &changes) {
+                let stopped = root_stop_changes(&state.journal.records, id, "failed", code);
+                if !stopped.is_empty() {
+                    commit_locked(&mut state, stopped, &self.notices).await?;
+                    state.epoch += 1;
+                    state.partial = Value::Null;
+                    drop(state);
+                    let _ = self.signal.send_replace(true);
+                }
+                return Ok(());
+            }
             commit_locked(&mut state, changes, &self.notices).await?;
         }
         let request = record(&self.records().await, &request_key)?;

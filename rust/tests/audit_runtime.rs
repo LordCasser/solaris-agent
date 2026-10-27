@@ -423,9 +423,9 @@ async fn generation_create_read_and_execute_authorization_include_the_model() {
                 .filter(|access| access["action"] == **action)
                 .collect();
             matching.is_empty()
-                || matching
+                || !matching
                     .iter()
-                    .any(|access| access.get("model") != Some(&model))
+                    .any(|access| access.get("model") == Some(&model))
         })
         .copied()
         .collect();

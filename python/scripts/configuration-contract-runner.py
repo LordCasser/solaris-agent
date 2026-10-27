@@ -227,6 +227,77 @@ async def run_budget_cases(temp):
     }
 
 
+async def run_admission_race(temp, skills_root):
+    data_dir = temp / "admission-race-data"
+    entered, release = asyncio.Event(), asyncio.Event()
+    gate_used = False
+    allow_new = True
+    payloads = []
+
+    async def authorize(access):
+        nonlocal gate_used
+        if access["action"] == "execute" and access.get("model") == "p/old" and not gate_used:
+            gate_used = True
+            entered.set()
+            await release.wait()
+        if access["action"] == "execute" and access.get("model") == "p/new":
+            return allow_new
+        return True
+
+    class RaceProtocol:
+        async def stream(self, request):
+            payloads.append(request["payload"])
+            yield {"type": "result", "text": "latest selection", "stop": "stop"}
+
+    race_channel = channel(skills_root)
+    race_server = await create_agent_server(
+        data_dir=data_dir, channels=[race_channel], providers=[PROVIDER],
+        implementation_hash=IMPLEMENTATION_HASH, authorize=authorize,
+        resolve_credential=lambda _owner, _reference: "fixture-secret", protocol=RaceProtocol(),
+    )
+    session_id = str(uuid4())
+    session = await race_server.create_session(channel="chat", session_id=session_id, principal=PRINCIPAL)
+    branch_id = (await session.view())["branch"]["branchId"]
+    pending = asyncio.create_task(session.submit(branch_id=branch_id, request_id="admission-race", content="race"))
+    await asyncio.wait_for(entered.wait(), 5)
+    await session.configure(values={
+        "conversations": {"main": {"model": "p/new", "maxOutputTokens": 2000}},
+        "knowledge": ["software-engineer/archtecture"],
+    }, branch_id=branch_id)
+    allow_new = False
+    release.set()
+    denied = False
+    try:
+        await pending
+    except ServiceError as error:
+        denied = error.status == 403
+    denied_before_acceptance = denied and await session.find_input("admission-race") is None and not payloads
+
+    allow_new = True
+    completed = await (await session.submit(branch_id=branch_id, request_id="admission-race", content="race")).wait()
+    selected = await session.configuration()
+    expected_payload = {"model": "new", "output": 2000, "review": False, "skill": True}
+    latest_selection = (completed["status"] == "completed" and len(payloads) == 1
+                        and payload_view(payloads[0]) == expected_payload
+                        and selected["values"].get("knowledge") == ["software-engineer/archtecture"])
+    attempts = (await session.usage())["totals"]["attempts"]
+    await race_server.close()
+
+    restored_server = await create_agent_server(
+        data_dir=data_dir, channels=[race_channel], providers=[PROVIDER],
+        implementation_hash=IMPLEMENTATION_HASH, authorize=lambda _access: True,
+        resolve_credential=lambda _owner, _reference: "fixture-secret", protocol=RaceProtocol(),
+    )
+    restored = await restored_server.open_session(channel="chat", session_id=session_id, principal=PRINCIPAL)
+    restored_input = await restored.find_input("admission-race")
+    cold_stable = (await restored.configuration())["values"] == selected["values"]
+    cold_stable &= restored_input["status"] == "completed"
+    cold_stable &= (await restored.usage())["totals"]["attempts"] == attempts == len(payloads) == 1
+    await restored_server.close()
+    return {"deniedBeforeAcceptance": denied_before_acceptance,
+            "latestSelection": latest_selection, "coldStable": cold_stable}
+
+
 async def run():
     temp = Path(tempfile.mkdtemp(prefix="solaris-configuration-contract-"))
     data_dir = temp / "data"
@@ -280,6 +351,7 @@ async def run():
         restored = [await reopened.find_input(request_id) for request_id in
                     ("configuration-A", "configuration-B", "configuration-C")]
         budgets = await run_budget_cases(temp)
+        admission_race = await run_admission_race(temp, skills_root)
         final = {
             "skillIds": public["options"]["knowledge"],
             "privateHidden": private_hidden,
@@ -289,6 +361,7 @@ async def run():
             "coldStable": cold_stable,
             "statuses": [item["status"] for item in restored],
             "budgets": budgets,
+            "admissionRace": admission_race,
         }
         print(json.dumps(final, separators=(",", ":"), ensure_ascii=False))
     finally:

@@ -19,6 +19,7 @@ EXPECTED = {
                  for model, output, selected in [("old", 1000, False), ("old", 1000, False), ("new", 2000, True)]],
     "queuedModelsFrozen": True, "coldStable": True,
     "statuses": ["completed", "completed", "completed"],
+    "admissionRace": {"deniedBeforeAcceptance": True, "latestSelection": True, "coldStable": True},
     "budgets": {
         "model": {"status": "failed", "code": "model-call-limit", "withinLimit": True, "coldStable": True},
         "tool": {"status": "failed", "code": "tool-call-limit", "externalCalls": 0, "coldStable": True},
@@ -32,7 +33,7 @@ def main():
                                 env={**os.environ, "PYTHONPATH": str(ROOT / "python/src")}, timeout=40)
         assert result.returncode == 0, (language, result.stdout, result.stderr)
         assert json.loads(result.stdout) == EXPECTED, (language, result.stdout)
-        print(f"{language}: public options, queued selection, shared tree budgets and cold recovery agree", flush=True)
+        print(f"{language}: public options, admission race, queued selection, shared tree budgets and cold recovery agree", flush=True)
 
 
 if __name__ == "__main__":

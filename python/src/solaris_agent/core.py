@@ -907,7 +907,9 @@ class _Stored:
         return project_execution_config(self.config, self.init["kind"], item)
 
     def access(self, principal, action, input=None, model=None, records=None):
-        config = self.execution_config(input) if input else self.config
+        config = (self.execution_config(input) if input else
+                  self.execution_config({"configurationValues": self.configuration_values()})
+                  if action == "execute" and self.init["kind"] == "generation" else self.config)
         sources = [k["source"] for k in config["knowledge"]]
         if records is None and self.records.get("current"):
             head = self.records["current"]["head"]
@@ -939,7 +941,8 @@ class _Stored:
             spec = self.tool_spec(call["name"], self.records["conversation:" + call["conversationKey"]]["role"])
             sources.extend(spec["sources"])
         access = dict(principal=principal, owner=self.init["owner"], action=action, channel=self.init["channel"], sources=[] if action == "cancel" else sorted(set(sources)))
-        if model or action in ("read", "execute") and self.init["kind"] == "generation":
+        if (model or action == "execute" and self.init["kind"] == "generation"
+                or action == "read" and input is not None and self.init["kind"] == "generation"):
             access["model"] = model if model else config["generate"]["model"]
         return access, calls
 
@@ -2468,11 +2471,11 @@ class Session:
             if status == "blocked":
                 view["loop"]["reason"] = loop.get("blocked", stored.blocked)
         await stored._require(self._principal, "read")
-        if latest and stored.init["kind"] == "loop":
+        if latest:
             try:
                 await stored._require(self._principal, "read", latest)
             except ServiceError as error:
-                if error.code != "forbidden":
+                if error.code != "forbidden" or stored.init["kind"] != "loop":
                     raise
                 view.pop("latestInput", None)
         return view
@@ -2512,6 +2515,13 @@ class Session:
         conversations = values.get("conversations", {})
         if not isinstance(conversations, dict) or set(conversations) - set(declaration.get("conversations", {})):
             raise invalid
+        limits = values.get("limits", {})
+        if not isinstance(limits, dict) or set(limits) - set(declaration.get("limits", {})):
+            raise invalid
+        for key, selected in limits.items():
+            bounds = declaration["limits"][key]
+            if type(selected) is not int or not bounds["min"] <= selected <= bounds["max"]:
+                raise invalid
         for selector, selection in conversations.items():
             available = declaration["conversations"][selector]
             if not isinstance(selection, dict) or set(selection) - set(available):
@@ -2549,13 +2559,6 @@ class Session:
                     self._stored.server._budget(role, {**self._stored.config["limits"], **values.get("limits", {})})
                 except ServiceError:
                     raise invalid from None
-        limits = values.get("limits", {})
-        if not isinstance(limits, dict) or set(limits) - set(declaration.get("limits", {})):
-            raise invalid
-        for key, selected in limits.items():
-            bounds = declaration["limits"][key]
-            if type(selected) is not int or not bounds["min"] <= selected <= bounds["max"]:
-                raise invalid
         delegation = values.get("delegation", {})
         if not isinstance(delegation, dict) or set(delegation) - set(declaration.get("delegation", {})):
             raise invalid
@@ -2624,6 +2627,15 @@ class Session:
         identifier(request_id, "request")
         stored = self._stored
         epoch = stored.epoch
+
+        async def existing_submission():
+            async with stored.storage:
+                existing = stored.input(request_id)
+            if existing is None:
+                return None
+            await stored._require(self._principal, "read", existing)
+            return Submission(self, request_id, stored.input_view(existing), False)
+
         previous = await self.find_input(request_id)
         if previous is None:
             async with stored.storage:
@@ -2648,7 +2660,6 @@ class Session:
             raise ServiceError("invalid-input")
         if not continuation and content is _ABSENT:
             raise ServiceError("invalid-input")
-        await stored._require(self._principal, "execute", stored.active())
         if stored.init["kind"] == "loop" and "stoppedAt" in stored.records["loop"]:
             raise ServiceError("loop-stopped", 409)
         if not stored.ready or epoch != stored.epoch:
@@ -2689,49 +2700,67 @@ class Session:
             raise
         except Exception:
             raise ServiceError("invalid-input") from None
-        configuration_values = stored.configuration_values()
-        await stored._require_configuration(self._principal, "execute", configuration_values, inherited_configuration_input)
-        await stored._require(self._principal, "execute", stored.active())
-        async with stored.storage:
-            # Duplicate admission wins over a changed body or deployment configuration.
-            if stored.input(request_id):
-                return Submission(self, request_id, stored.input_view(stored.input(request_id)), False)
-            if stored.records.get("current") and branch_id != stored.records["current"]["branchId"]:
-                raise ServiceError("stale-branch", 409)
-            if epoch != stored.epoch or not stored.ready or stored.server._closed:
-                raise ServiceError("session-blocked", 503)
-            if configuration_values != stored.configuration_values():
-                raise ServiceError("configuration-changed", 409)
-            if stored.init["kind"] != "interactive" and stored.branch_inputs():
-                raise ServiceError("input-limit", 409)
-            if stored.init["kind"] == "loop":
-                item, seq = await stored._admit_loop(content, parsed, workflow, request_id, configuration_values=configuration_values)
-            else:
-                timeout = configuration_values.get("limits", {}).get("timeoutMs", stored.config["limits"]["timeoutMs"])
-                item = dict(submissionId=uid(), requestId=request_id, content=content, parsed=parsed, acceptedAt=now(), deadlineAt=now()+timeout, configurationValues=configuration_values)
-                if branch_id:
-                    item["branchId"] = branch_id
-                if continuation:
-                    item["inheritedHead"] = seed["head"]
-                    item["inheritedRequestId"] = seed["requestId"]
-                if rendered is not None:
-                    item["rendered"] = rendered
-                changes = [change("input:" + request_id, item)]
-                if workflow is not None:
-                    changes.append(change("workflow:" + item["submissionId"], workflow))
-                if stored.init["kind"] == "interactive":
-                    current = stored.active()
-                    if current and current.get("stop"):
-                        raise ServiceError("session-stopping", 409)
-                    queued = [i for i in stored.branch_inputs() if i.get("delivery") == "queued"]
-                    busy = current is not None or bool(queued)
-                    if busy and len(queued) >= stored.config["limits"]["maxQueuedInputs"]:
-                        raise ServiceError("queue-full", 429)
-                    item["delivery"] = "queued"
-                    if not busy:
-                        changes = stored.include(item)
-                        item = next(e["value"] for e in changes if e["id"] == "input:"+request_id)
-                seq = await stored.commit(changes)
+        while True:
+            existing = await existing_submission()
+            if existing:
+                return existing
+            configuration_values = stored.configuration_values()
+            try:
+                await stored._require_configuration(self._principal, "execute", configuration_values, inherited_configuration_input)
+                await stored._require(self._principal, "execute", stored.active())
+            except ServiceError:
+                existing = await existing_submission()
+                if existing:
+                    return existing
+                raise
+            duplicate = None
+            retry_configuration = False
+            async with stored.storage:
+                # A concurrent first admission wins regardless of this retry's body or configuration.
+                duplicate = stored.input(request_id)
+                if duplicate is None:
+                    if stored.records.get("current") and branch_id != stored.records["current"]["branchId"]:
+                        raise ServiceError("stale-branch", 409)
+                    if epoch != stored.epoch or not stored.ready or stored.server._closed:
+                        raise ServiceError("session-blocked", 503)
+                    if configuration_values != stored.configuration_values():
+                        retry_configuration = True
+                    elif stored.init["kind"] != "interactive" and stored.branch_inputs():
+                        raise ServiceError("input-limit", 409)
+                    elif stored.init["kind"] == "loop":
+                        item, seq = await stored._admit_loop(content, parsed, workflow, request_id, configuration_values=configuration_values)
+                    else:
+                        timeout = configuration_values.get("limits", {}).get("timeoutMs", stored.config["limits"]["timeoutMs"])
+                        item = dict(submissionId=uid(), requestId=request_id, content=content, parsed=parsed, acceptedAt=now(), deadlineAt=now()+timeout, configurationValues=configuration_values)
+                        if branch_id:
+                            item["branchId"] = branch_id
+                        if continuation:
+                            item["inheritedHead"] = seed["head"]
+                            item["inheritedRequestId"] = seed["requestId"]
+                        if rendered is not None:
+                            item["rendered"] = rendered
+                        changes = [change("input:" + request_id, item)]
+                        if workflow is not None:
+                            changes.append(change("workflow:" + item["submissionId"], workflow))
+                        if stored.init["kind"] == "interactive":
+                            current = stored.active()
+                            if current and current.get("stop"):
+                                raise ServiceError("session-stopping", 409)
+                            queued = [i for i in stored.branch_inputs() if i.get("delivery") == "queued"]
+                            busy = current is not None or bool(queued)
+                            if busy and len(queued) >= stored.config["limits"]["maxQueuedInputs"]:
+                                raise ServiceError("queue-full", 429)
+                            item["delivery"] = "queued"
+                            if not busy:
+                                changes = stored.include(item)
+                                item = next(e["value"] for e in changes if e["id"] == "input:"+request_id)
+                        seq = await stored.commit(changes)
+            if duplicate is not None:
+                await stored._require(self._principal, "read", duplicate)
+                return Submission(self, request_id, stored.input_view(duplicate), False)
+            if retry_configuration:
+                continue
+            break
         receipt = {**stored.input_view(stored.input(request_id)), "status": "accepted", "commitSeq": seq, "progress": {"phase": "accepted", **({"details": workflow["progress"]} if workflow else {})}}
         stored.schedule()
         stored.arm_timer()

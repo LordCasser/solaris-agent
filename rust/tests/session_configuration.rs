@@ -12,11 +12,22 @@ use std::{
 struct Runtime {
     payloads: Mutex<Vec<Value>>,
     deny_configure: AtomicBool,
+    deny_selected_skill: AtomicBool,
+    deny_old_model: AtomicBool,
 }
 #[async_trait]
 impl Authorizer for Runtime {
     async fn authorize(&self, access: Value) -> Authorization {
-        if access["action"] == "configure" && self.deny_configure.load(Ordering::SeqCst) {
+        if access["action"] == "configure" && self.deny_configure.load(Ordering::SeqCst)
+            || access["action"] == "execute"
+                && access["model"] == "model/text"
+                && self.deny_old_model.load(Ordering::SeqCst)
+            || access["action"] == "execute"
+                && access["sources"]
+                    .as_array()
+                    .is_some_and(|sources| sources.contains(&json!("skill:guide")))
+                && self.deny_selected_skill.load(Ordering::SeqCst)
+        {
             Authorization::Denied
         } else {
             Authorization::Allowed
@@ -44,6 +55,48 @@ impl Protocol for Runtime {
 struct Handler;
 #[async_trait]
 impl solaris_agent::Handler for Handler {}
+
+struct DuplicateRuntime {
+    gate_execute: AtomicBool,
+    denied_reads: AtomicUsize,
+    deny_reads: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: AtomicUsize,
+}
+#[async_trait]
+impl Authorizer for DuplicateRuntime {
+    async fn authorize(&self, access: Value) -> Authorization {
+        let selected_skill = access["sources"]
+            .as_array()
+            .is_some_and(|sources| sources.contains(&json!("skill:guide")));
+        if access["action"] == "execute" && self.gate_execute.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        if access["action"] == "read" && selected_skill && self.deny_reads.load(Ordering::SeqCst) {
+            self.denied_reads.fetch_add(1, Ordering::SeqCst);
+            Authorization::Denied
+        } else {
+            Authorization::Allowed
+        }
+    }
+}
+#[async_trait]
+impl CredentialResolver for DuplicateRuntime {
+    async fn resolve(&self, _: Value, _: &str) -> Result<String> {
+        Ok("secret".into())
+    }
+}
+#[async_trait]
+impl Protocol for DuplicateRuntime {
+    async fn stream(&self, _: Value) -> Result<ModelStream> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::pin(futures_util::stream::iter(vec![Ok(
+            json!({"type":"result","text":"done","stop":"stop"}),
+        )])))
+    }
+}
 fn owner() -> Value {
     json!({"id":"owner","namespace":"test","scope":"team"})
 }
@@ -60,7 +113,7 @@ async fn server(path: PathBuf, runtime: Arc<Runtime>, configuration: Value) -> A
         vec![channel],
         vec![json!({
             "id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test"},
-            "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":256}]
+            "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":256},{"id":"other","contextTokens":8192,"maxOutputTokens":256}]
         })],
         "a".repeat(64),
         runtime.clone(),
@@ -74,6 +127,8 @@ async fn metadata_is_private_and_values_replace_atomically() {
     let runtime = Arc::new(Runtime {
         payloads: Mutex::new(vec![]),
         deny_configure: AtomicBool::new(false),
+        deny_selected_skill: AtomicBool::new(false),
+        deny_old_model: AtomicBool::new(false),
     });
     let core = server(folder(), runtime.clone(), json!({
         "conversations":{"main":{"instructions":{"review":{"label":"Review","value":"private prompt"}},"model":["model/text"],"maxOutputTokens":{"min":1,"max":128}}},
@@ -293,6 +348,185 @@ async fn deselecting_skill_does_not_authorize_use_of_retained_history() {
 }
 
 #[tokio::test]
+async fn selected_skill_execute_permission_is_checked_before_input_acceptance() {
+    let directory = folder();
+    std::fs::create_dir_all(directory.join("guide")).unwrap();
+    std::fs::write(directory.join("guide/SKILL.md"), "private skill").unwrap();
+    let runtime = Arc::new(Runtime {
+        payloads: Mutex::new(vec![]),
+        deny_configure: AtomicBool::new(false),
+        deny_selected_skill: AtomicBool::new(false),
+        deny_old_model: AtomicBool::new(false),
+    });
+    let core = server(
+        folder(),
+        runtime.clone(),
+        json!({"knowledge":{"directory":directory}}),
+    )
+    .await;
+    let session = core
+        .create_session("chat", "11111111-1111-4111-8111-111111111124", owner())
+        .await
+        .unwrap();
+    let branch = session.configuration().await.unwrap()["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    session
+        .configure(json!({"knowledge":["guide"]}), branch.clone())
+        .await
+        .unwrap();
+    runtime.deny_selected_skill.store(true, Ordering::SeqCst);
+    let result = session
+        .submit(
+            "denied-skill",
+            json!("task"),
+            InputOptions {
+                branch_id: branch,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(result.err().unwrap().code, "forbidden");
+    assert!(session.find_input("denied-skill").await.unwrap().is_none());
+    assert!(runtime.payloads.lock().unwrap().is_empty());
+    core.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test]
+async fn new_input_authorization_uses_selected_model_instead_of_unused_channel_model() {
+    let runtime = Arc::new(Runtime {
+        payloads: Mutex::new(vec![]),
+        deny_configure: AtomicBool::new(false),
+        deny_selected_skill: AtomicBool::new(false),
+        deny_old_model: AtomicBool::new(false),
+    });
+    let core = server(
+        folder(),
+        runtime.clone(),
+        json!({"conversations":{"main":{"model":["model/text","model/other"]}}}),
+    )
+    .await;
+    let session = core
+        .create_session("chat", "11111111-1111-4111-8111-111111111125", owner())
+        .await
+        .unwrap();
+    let branch = session.configuration().await.unwrap()["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    session
+        .configure(
+            json!({"conversations":{"main":{"model":"model/other"}}}),
+            branch.clone(),
+        )
+        .await
+        .unwrap();
+    session.resume().await.unwrap();
+    runtime.deny_old_model.store(true, Ordering::SeqCst);
+    let submission = session
+        .submit(
+            "selected-model",
+            json!("task"),
+            InputOptions {
+                branch_id: branch,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(submission.wait().await.unwrap()["status"], "completed");
+    assert_eq!(runtime.payloads.lock().unwrap()[0]["model"], "other");
+    core.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_submission_rechecks_read_authority_for_the_committed_input() {
+    let directory = folder();
+    std::fs::create_dir_all(directory.join("guide")).unwrap();
+    std::fs::write(directory.join("guide/SKILL.md"), "private skill").unwrap();
+    let runtime = Arc::new(DuplicateRuntime {
+        gate_execute: AtomicBool::new(false),
+        denied_reads: AtomicUsize::new(0),
+        deny_reads: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        calls: AtomicUsize::new(0),
+    });
+    let channel = define_interactive_channel(
+        json!({
+            "name":"chat","version":"1",
+            "conversation":{"model":"model/text","instructions":"base","sampling":{"maxOutputTokens":64}},
+            "configuration":{"knowledge":{"directory":directory}}
+        }),
+        Arc::new(Handler),
+    )
+    .unwrap();
+    let mut options = ServerOptions::new(
+        folder(),
+        vec![channel],
+        vec![
+            json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":256}]}),
+        ],
+        "a".repeat(64),
+        runtime.clone(),
+        runtime.clone(),
+    );
+    options.protocol = runtime.clone();
+    let core = AgentServer::create(options).await.unwrap();
+    let session = core
+        .create_session("chat", "11111111-1111-4111-8111-111111111126", owner())
+        .await
+        .unwrap();
+    let branch = session.configuration().await.unwrap()["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    session
+        .configure(json!({"knowledge":["guide"]}), branch.clone())
+        .await
+        .unwrap();
+    session.resume().await.unwrap();
+    runtime.gate_execute.store(true, Ordering::SeqCst);
+    let first_session = session.clone();
+    let first = tokio::spawn(async move {
+        first_session
+            .submit(
+                "shared-id",
+                json!("first"),
+                InputOptions {
+                    branch_id: branch.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    runtime.entered.notified().await;
+    let duplicate_branch = session.configuration().await.unwrap()["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    let duplicate = session
+        .submit(
+            "shared-id",
+            json!("duplicate"),
+            InputOptions {
+                branch_id: duplicate_branch,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate.wait().await.unwrap()["status"], "completed");
+    runtime.deny_reads.store(true, Ordering::SeqCst);
+    runtime.release.notify_one();
+    let late = first.await.unwrap();
+    assert!(late.is_err_and(|error| error.code == "forbidden"));
+    assert_eq!(runtime.denied_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
+    core.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test]
 async fn skills_are_frozen_per_new_session_and_cold_open_never_rescans_the_directory() {
     let directory = folder();
     std::fs::create_dir_all(directory.join("guide")).unwrap();
@@ -300,6 +534,8 @@ async fn skills_are_frozen_per_new_session_and_cold_open_never_rescans_the_direc
     let runtime = Arc::new(Runtime {
         payloads: Mutex::new(vec![]),
         deny_configure: AtomicBool::new(false),
+        deny_selected_skill: AtomicBool::new(false),
+        deny_old_model: AtomicBool::new(false),
     });
     let channel = || {
         define_interactive_channel(

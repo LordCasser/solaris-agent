@@ -29,3 +29,7 @@ Also include a `budgets` field in the output with the following object. Use sepa
 - Tool case: base maxToolCalls is 8; expose range 1..8 and select 1. Parent first response creates exactly one child; child first response calls ordinary registered `query`, allowed to parent and child. Its handler increments an external-call counter. Parent later responses may finish with text. The create has consumed the only tool slot, so child's query must not execute and the whole input must fail tool-call-limit. `externalCalls` remains zero. Cold recovery preserves the result and counter.
 
 The original queue fixture's required fields remain unchanged. Budget cases must assert actual outcomes, not synthesize success fields.
+
+## Admission authorization race
+
+Add `admissionRace: {deniedBeforeAcceptance:true,latestSelection:true,coldStable:true}` from an isolated session. Gate execute authorization for the old selected model after the admission selection is captured. While authorization waits, configure the new model/output=2000/skill and deny execute for the new selection. Release the old authorization: submission must fail with 403, `findInput` must return no input for that ID, and no protocol request may start. Then grant execute, submit the same ID, and verify the actual new wire model, output and skill. Close/open and verify the completed input, selected values and protocol call count remain stable. A stale authorization cannot admit the new selection, and internal config conflicts must be retried within the API.

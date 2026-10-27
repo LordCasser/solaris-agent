@@ -111,6 +111,20 @@ fn create(key: &str) -> Value {
 fn text() -> Value {
     json!({"type":"result","text":"done","stop":"stop"})
 }
+struct RetrySafeTool {
+    attempts: AtomicUsize,
+    first_started: Notify,
+}
+#[async_trait]
+impl ToolHandler for RetrySafeTool {
+    async fn execute(&self, _: Value, _: ToolContext) -> Result<Value> {
+        if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.first_started.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(json!({"data":"safe result"}))
+    }
+}
 fn metered(mut event: Value, input: u64) -> Value {
     event["usage"] = json!({"input":input,"output":1,"cacheRead":input});
     event["finalFields"] = json!(["input", "output", "cacheRead"]);
@@ -270,6 +284,183 @@ async fn delegated_children_share_input_model_budget_at_request_commit() {
         assert!(models.load(Ordering::SeqCst) <= 2);
         core.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn over_budget_ask_is_not_frozen_after_parent_and_child_consume_shared_slots() {
+    let dir = Temp::new();
+    let parent_calls = Arc::new(AtomicUsize::new(0));
+    let protocol = script(move |request| {
+        let parent_calls = parent_calls.clone();
+        Box::pin(async move {
+            if is_child(&request) {
+                return Ok(end());
+            }
+            match parent_calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(calls(vec![(
+                    "conversation_create",
+                    create("ask-budget-child"),
+                )])),
+                1 => Ok(calls(vec![("conversation_observe", json!({"wait":true}))])),
+                2 => {
+                    let child = receipts(&request)
+                        .iter()
+                        .find_map(|receipt| receipt["conversationId"].as_str().map(str::to_owned))
+                        .expect("create receipt retains child id");
+                    Ok(calls(vec![(
+                        "conversation_message",
+                        json!({"mode":"ask","conversationId":child,"content":"summarize"}),
+                    )]))
+                }
+                _ => Ok(text()),
+            }
+        })
+    });
+    let mut configured = channel("interactive", 1, 2);
+    configured.config["configuration"] = json!({
+        "limits":{"maxModelCalls":{"min":1,"max":8}}
+    });
+    let server = server(&dir, configured, protocol, 2).await;
+    let session = server
+        .create_session("test", &uuid::Uuid::new_v4().to_string(), owner())
+        .await
+        .unwrap();
+    let branch = session.view().await.unwrap()["branch"]["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    session
+        .configure(json!({"limits":{"maxModelCalls":4}}), branch.clone())
+        .await
+        .unwrap();
+    let submission = session
+        .submit(
+            "ask-budget",
+            json!("task"),
+            InputOptions {
+                branch_id: branch,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let result = done(&submission).await;
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["code"], "model-call-limit");
+    let snapshot = records(&dir);
+    assert!(!snapshot.keys().any(|key| key.starts_with("request:ask:")));
+    assert_eq!(
+        snapshot
+            .keys()
+            .filter(|key| key.starts_with("request:"))
+            .count(),
+        4
+    );
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn configured_tree_tool_quota_does_not_replace_host_retry_capacity() {
+    let dir = Temp::new();
+    let retry = Arc::new(RetrySafeTool {
+        attempts: AtomicUsize::new(0),
+        first_started: Notify::new(),
+    });
+    let tool = Tool::new(
+        json!({"name":"query","description":"query","parameters":{"type":"object","properties":{},"additionalProperties":false},"replay":"safe"}),
+        retry.clone(),
+    )
+    .unwrap();
+    let mut main = role();
+    main.as_object_mut().unwrap().remove("end");
+    main["tools"] = json!(["query"]);
+    let channel = define_interactive_channel(
+        json!({
+            "name":"retry-quota","version":"1","tools":["query"],"conversation":main,
+            "limits":{"timeoutMs":60000,"maxModelCalls":8,"maxToolCalls":8,"maxToolAttempts":2},
+            "configuration":{"limits":{"maxToolCalls":{"min":1,"max":8}}}
+        }),
+        Arc::new(Flow),
+    )
+    .unwrap();
+    let protocol = script(|request| {
+        Box::pin(async move {
+            let has_receipt = request["payload"]["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
+            if has_receipt {
+                Ok(text())
+            } else {
+                Ok(calls(vec![("query", json!({}))]))
+            }
+        })
+    });
+    let build = |protocol: Arc<dyn Protocol>| {
+        let mut options = ServerOptions::new(
+            dir.0.clone(),
+            vec![channel.clone()],
+            vec![
+                json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024} ]}),
+            ],
+            "f".repeat(64),
+            Arc::new(Auth),
+            Arc::new(Auth),
+        );
+        options.tools = vec![tool.clone()];
+        options.protocol = protocol;
+        options
+    };
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let core = AgentServer::create(build(protocol.clone())).await.unwrap();
+    let session = core
+        .create_session("retry-quota", &session_id, owner())
+        .await
+        .unwrap();
+    let branch = session.configuration().await.unwrap()["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    session
+        .configure(json!({"limits":{"maxToolCalls":1}}), branch.clone())
+        .await
+        .unwrap();
+    let _submission = session
+        .submit(
+            "safe-retry",
+            json!("task"),
+            InputOptions {
+                branch_id: branch,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    retry.first_started.notified().await;
+    let before = records(&dir);
+    let initial_call = before
+        .iter()
+        .find(|(key, _)| key.starts_with("call:"))
+        .unwrap()
+        .1;
+    assert_eq!(initial_call["attempts"], 1);
+    core.close().await.unwrap();
+
+    let recovered = AgentServer::create(build(protocol)).await.unwrap();
+    let cold = recovered
+        .open_session("retry-quota", &session_id, owner())
+        .await
+        .unwrap();
+    cold.resume().await.unwrap();
+    let result = cold.submission("safe-retry").wait().await.unwrap();
+    assert_eq!(result["status"], "completed");
+    let after = records(&dir);
+    let calls = after
+        .iter()
+        .filter(|(key, _)| key.starts_with("call:"))
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["attempts"], 2);
+    assert_eq!(calls[0].1["outcome"], "completed");
+    assert_eq!(retry.attempts.load(Ordering::SeqCst), 2);
+    recovered.close().await.unwrap();
 }
 #[tokio::test]
 async fn delegated_tool_batch_over_shared_budget_is_persisted_without_dispatch() {
@@ -480,7 +671,16 @@ async fn delegated_target_configuration_freezes_model_skill_for_child_and_ask() 
     reopened.close().await.unwrap();
 }
 fn records(dir: &Temp) -> BTreeMap<String, Value> {
-    let file = std::fs::read_dir(dir.0.join("test/sessions"))
+    let session_root = if dir.0.join("test/sessions").is_dir() {
+        dir.0.join("test/sessions")
+    } else {
+        std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("sessions"))
+            .find(|path| path.is_dir())
+            .unwrap()
+    };
+    let file = std::fs::read_dir(session_root)
         .unwrap()
         .next()
         .unwrap()

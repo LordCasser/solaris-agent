@@ -79,6 +79,7 @@ await assert.rejects(import('solaris-agent/mcp'), error => error.code === 'ERR_M
   assert.deepEqual(configured.skillIds,['software-engineer/archtecture']);
   assert.deepEqual(configured.payloads,[{model:'old',output:1000,review:false,skill:false},{model:'old',output:1000,review:false,skill:false},{model:'new',output:2000,review:true,skill:true}]);
   assert.deepEqual(configured.statuses,['completed','completed','completed']);
+  assert.deepEqual(configured.admissionRace,{deniedBeforeAcceptance:true,latestSelection:true,coldStable:true});
   assert.deepEqual(configured.budgets,{model:{status:'failed',code:'model-call-limit',withinLimit:true,coldStable:true},tool:{status:'failed',code:'tool-call-limit',externalCalls:0,coldStable:true}});
   const delegationRunner=(await readFile(join(packageRoot,'dist/test/delegation-contract-runner.js'),'utf8')).replace("'../src/index.js'","'solaris-agent'");
   await writeFile(join(consumer,'delegation.mjs'),delegationRunner);

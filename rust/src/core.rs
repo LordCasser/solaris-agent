@@ -163,6 +163,47 @@ fn shared_limit(init: &Value, input: &Value, name: &str) -> Option<u64> {
             .unwrap_or(n(&init["config"]["limits"][name])),
     )
 }
+fn shared_budget_exceeded(records: &Records, id: &str, changes: &Changes) -> Option<&'static str> {
+    let input = records.get(&format!("input:{id}"))?;
+    let submission = &input["submissionId"];
+    let model_limit = shared_limit(&records["init"], input, "maxModelCalls");
+    let model_count = records
+        .iter()
+        .filter(|(key, request)| {
+            key.starts_with("request:")
+                && request["owner"]["submissionId"] == *submission
+                && request["replaces"].is_null()
+        })
+        .count() as u64;
+    let new_models = changes
+        .iter()
+        .filter(|(key, request)| {
+            key.starts_with("request:")
+                && !records.contains_key(key)
+                && request["owner"]["submissionId"] == *submission
+                && request["replaces"].is_null()
+        })
+        .count() as u64;
+    if model_limit.is_some_and(|limit| model_count.saturating_add(new_models) > limit) {
+        return Some("model-call-limit");
+    }
+    let tool_limit = shared_limit(&records["init"], input, "maxToolCalls");
+    let tool_count = records
+        .iter()
+        .filter(|(key, call)| key.starts_with("call:") && call["submissionId"] == *submission)
+        .count() as u64;
+    let new_tools = changes
+        .iter()
+        .filter(|(key, call)| {
+            key.starts_with("call:")
+                && !records.contains_key(key)
+                && call["submissionId"] == *submission
+        })
+        .count() as u64;
+    tool_limit
+        .is_some_and(|limit| tool_count.saturating_add(new_tools) > limit)
+        .then_some("tool-call-limit")
+}
 fn root_stop_changes(records: &Records, id: &str, status: &str, code: &str) -> Changes {
     let Some(input) = records.get(&format!("input:{id}")) else {
         return vec![];
@@ -1817,55 +1858,13 @@ impl Stored {
             self.save_stop(id, "cancelled", "deadline", epoch).await?;
             return Ok(false);
         }
-        let input = input.unwrap();
         check(&state.journal.records)?;
-        let submission = &input["submissionId"];
-        let model_limit = shared_limit(&state.journal.records["init"], input, "maxModelCalls");
-        let tool_limit = shared_limit(&state.journal.records["init"], input, "maxToolCalls");
-        let model_count = state
-            .journal
-            .records
-            .iter()
-            .filter(|(key, request)| {
-                key.starts_with("request:")
-                    && request["owner"]["submissionId"] == *submission
-                    && request["replaces"].is_null()
-            })
-            .count() as u64;
-        let new_models = changes
-            .iter()
-            .filter(|(key, request)| {
-                key.starts_with("request:")
-                    && !state.journal.records.contains_key(key)
-                    && request["owner"]["submissionId"] == *submission
-                    && request["replaces"].is_null()
-            })
-            .count() as u64;
-        let model_exceeded =
-            model_limit.is_some_and(|limit| model_count.saturating_add(new_models) > limit);
-        let tool_count = state
-            .journal
-            .records
-            .iter()
-            .filter(|(key, call)| key.starts_with("call:") && call["submissionId"] == *submission)
-            .count() as u64;
-        let new_tools = changes
-            .iter()
-            .filter(|(key, call)| {
-                key.starts_with("call:")
-                    && !state.journal.records.contains_key(key)
-                    && call["submissionId"] == *submission
-            })
-            .count() as u64;
-        let tool_exceeded =
-            tool_limit.is_some_and(|limit| tool_count.saturating_add(new_tools) > limit);
-        if model_exceeded || tool_exceeded {
-            let code = if model_exceeded {
-                "model-call-limit"
+        if let Some(code) = shared_budget_exceeded(&state.journal.records, id, &changes) {
+            let mut stopped = if code == "model-call-limit" {
+                Vec::new()
             } else {
-                "tool-call-limit"
+                changes
             };
-            let mut stopped = if model_exceeded { Vec::new() } else { changes };
             stopped.extend(root_stop_changes(
                 &state.journal.records,
                 id,
@@ -1892,7 +1891,26 @@ impl Stored {
         model: Option<&Value>,
     ) -> Result<(Value, Vec<Value>)> {
         let init = self.init().await.unwrap();
-        let config = &init["config"];
+        let records = self.records().await;
+        let selected = if input.is_none() && action == "execute" {
+            records
+                .get("session-configuration")
+                .cloned()
+                .unwrap_or_else(|| json!({}))
+        } else {
+            json!({})
+        };
+        let pending = json!({"configuration":selected});
+        let effective = input
+            .map(|input| config_for_input(&init["config"], input))
+            .unwrap_or_else(|| {
+                if action == "execute" {
+                    config_for_input(&init["config"], &pending)
+                } else {
+                    init["config"].clone()
+                }
+            });
+        let config = &effective;
         let mut sources = array(&config["knowledge"])
             .iter()
             .map(|k| k["source"].clone())
@@ -1911,7 +1929,6 @@ impl Stored {
                 }
             }
         }
-        let records = self.records().await;
         if init["kind"] == "interactive" && ["read", "execute", "tool"].contains(&action) {
             if let Some(main) = records.get("conversation:main") {
                 if let Some(history) = records.history(s(&main["id"])) {
@@ -2011,10 +2028,79 @@ impl Stored {
         let mut access = json!({"principal":owner,"owner":init["owner"],"action":action,"channel":init["channel"],"sources":if action=="cancel"{vec![]}else{sources}});
         if let Some(model) = model {
             access["model"] = model.clone();
-        } else if init["kind"] == "generation" && action != "configure" {
-            access["model"] = config["generate"]["model"].clone();
+        } else if input.is_some() || action == "execute" {
+            if init["kind"] == "generation" {
+                access["model"] = config["generate"]["model"].clone();
+            } else if init["kind"] == "interactive" {
+                access["model"] = config["roles"]["main"]["model"].clone();
+            }
         }
         Ok((access, calls))
+    }
+    async fn authorize_configuration(
+        &self,
+        principal: &Value,
+        init: &Value,
+        values: &Value,
+    ) -> Result<()> {
+        let config = config_for_input(&init["config"], &json!({"configuration":values}));
+        let mut sources = array(&init["config"]["knowledge"])
+            .iter()
+            .map(|material| material["source"].clone())
+            .collect::<Vec<_>>();
+        sources.extend(
+            values["knowledge"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|id| json!(format!("skill:{}", s(id)))),
+        );
+        sources.sort_by_key(Value::to_string);
+        sources.dedup();
+        let mut models = match s(&init["kind"]) {
+            "generation" => vec![config["generate"]["model"].clone()],
+            "interactive" => vec![config["roles"]["main"]["model"].clone()],
+            _ => {
+                let selected = values["conversations"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, selection)| selection.get("model"))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if selected.is_empty() {
+                    config["roles"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(_, role)| role.get("model"))
+                        .cloned()
+                        .collect()
+                } else {
+                    selected
+                }
+            }
+        };
+        models.sort_by_key(Value::to_string);
+        models.dedup();
+        if models.is_empty() {
+            models.push(Value::Null);
+        }
+        let server = self.server()?;
+        for model in models {
+            let mut access = json!({"principal":principal,"owner":init["owner"],"channel":init["channel"],"action":"execute","sources":sources});
+            if !model.is_null() {
+                access["model"] = model;
+            }
+            match server.allowed(access).await {
+                Authorization::Allowed => (),
+                Authorization::Denied => return Err(Error::new("forbidden", 403)),
+                Authorization::Unknown => {
+                    return Err(Error::new("authorization-unavailable", 503));
+                }
+            }
+        }
+        Ok(())
     }
     async fn allowed(
         &self,
@@ -2715,22 +2801,6 @@ impl Stored {
             return Ok(());
         }
         let init = self.init().await.unwrap();
-        let allowed = self.allowed(&init["owner"], "execute", None, None).await?;
-        if epoch != self.epoch().await || self.server()?.closed() {
-            return Ok(());
-        }
-        if allowed != Authorization::Allowed {
-            self.block(
-                if allowed == Authorization::Denied {
-                    "authorization-revoked"
-                } else {
-                    "authorization-unavailable"
-                },
-                epoch,
-            )
-            .await?;
-            return Ok(());
-        }
         let server = self.server()?;
         let handler = &server.0.channels[s(&init["channel"])].handler;
         let original = self
@@ -2758,47 +2828,88 @@ impl Stored {
         epoch: u64,
     ) -> Result<()> {
         let server = self.server()?;
-        let mut state = self.state.lock().await;
-        let mut loop_state = state.journal.records["loop"].clone();
-        if state.epoch != epoch
-            || !state.ready
-            || server.closed()
-            || !loop_state["blocked"].is_null()
-            || !loop_state["stoppedAt"].is_null()
-            || !loop_state["active"].is_null()
-            || n(&loop_state["nextAt"]) > now()
-        {
+        let init = self.init().await.unwrap();
+        loop {
+            let selected = {
+                let state = self.state.lock().await;
+                let loop_state = &state.journal.records["loop"];
+                if state.epoch != epoch
+                    || !state.ready
+                    || server.closed()
+                    || !loop_state["blocked"].is_null()
+                    || !loop_state["stoppedAt"].is_null()
+                    || !loop_state["active"].is_null()
+                    || n(&loop_state["nextAt"]) > now()
+                {
+                    return Ok(());
+                }
+                state
+                    .journal
+                    .records
+                    .get("session-configuration")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}))
+            };
+            if let Err(error) = self
+                .authorize_configuration(&init["owner"], &init, &selected)
+                .await
+            {
+                let code = if error.status == 403 {
+                    "authorization-revoked"
+                } else if error.status == 503 {
+                    "authorization-unavailable"
+                } else {
+                    return Err(error);
+                };
+                self.block(code, epoch).await?;
+                return Ok(());
+            }
+            let mut state = self.state.lock().await;
+            let loop_state = &state.journal.records["loop"];
+            if state.epoch != epoch
+                || !state.ready
+                || server.closed()
+                || !loop_state["blocked"].is_null()
+                || !loop_state["stoppedAt"].is_null()
+                || !loop_state["active"].is_null()
+                || n(&loop_state["nextAt"]) > now()
+            {
+                return Ok(());
+            }
+            let latest = state
+                .journal
+                .records
+                .get("session-configuration")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if latest != selected {
+                drop(state);
+                continue;
+            }
+            let mut loop_state = loop_state.clone();
+            let config = &state.journal.records["init"]["config"];
+            let at = loop_time(&loop_state, config, false)?;
+            let id = format!("loop-{at}");
+            if state.journal.records.contains_key(&format!("input:{id}")) {
+                return Ok(());
+            }
+            let effective_config = config_for_input(config, &json!({"configuration":selected}));
+            let item = json!({"submissionId":uid(),"requestId":id,"content":content,"parsed":parsed,"acceptedAt":now(),"acceptedSeq":state.journal.seq+1,"deadlineAt":now()+n(&effective_config["limits"]["timeoutMs"]),"source":"schedule","scheduledAt":at,"configuration":selected});
+            loop_state["nextAt"] = json!(at + n(&config["intervalMs"]));
+            loop_state["active"] = json!(id);
+            commit_locked(
+                &mut state,
+                vec![
+                    ("loop".into(), loop_state),
+                    (format!("input:{id}"), item.clone()),
+                    (format!("workflow:{}", s(&item["submissionId"])), workflow),
+                ],
+                &self.notices,
+            )
+            .await?;
+            drop(state);
             return Ok(());
         }
-        let config = &state.journal.records["init"]["config"];
-        let at = loop_time(&loop_state, config, false)?;
-        let id = format!("loop-{at}");
-        if state.journal.records.contains_key(&format!("input:{id}")) {
-            return Ok(());
-        }
-        let selected_configuration = state
-            .journal
-            .records
-            .get("session-configuration")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let effective_config =
-            config_for_input(config, &json!({"configuration":selected_configuration}));
-        let item = json!({"submissionId":uid(),"requestId":id,"content":content,"parsed":parsed,"acceptedAt":now(),"acceptedSeq":state.journal.seq+1,"deadlineAt":now()+n(&effective_config["limits"]["timeoutMs"]),"source":"schedule","scheduledAt":at,"configuration":selected_configuration});
-        loop_state["nextAt"] = json!(at + n(&config["intervalMs"]));
-        loop_state["active"] = json!(id);
-        commit_locked(
-            &mut state,
-            vec![
-                ("loop".into(), loop_state),
-                (format!("input:{id}"), item.clone()),
-                (format!("workflow:{}", s(&item["submissionId"])), workflow),
-            ],
-            &self.notices,
-        )
-        .await?;
-        drop(state);
-        Ok(())
     }
 }
 fn loop_time(loop_state: &Value, config: &Value, future: bool) -> Result<u64> {
@@ -3092,14 +3203,12 @@ impl Session {
         stored
             .require(&self.principal, "read", fixed.as_ref())
             .await?;
-        if is_loop {
-            if let Some(latest) = latest {
-                if let Err(error) = stored.require(&self.principal, "read", Some(&latest)).await {
-                    if error.code == "forbidden" {
-                        remove(&mut view, "latestInput");
-                    } else {
-                        return Err(error);
-                    }
+        if let Some(latest) = latest {
+            if let Err(error) = stored.require(&self.principal, "read", Some(&latest)).await {
+                if is_loop && error.code == "forbidden" {
+                    remove(&mut view, "latestInput");
+                } else {
+                    return Err(error);
                 }
             }
         }
@@ -3131,6 +3240,14 @@ impl Session {
             result["branchId"] = json!(branch);
         }
         Ok(result)
+    }
+    async fn authorize_admission_configuration(&self, init: &Value, values: &Value) -> Result<()> {
+        if !init["config"]["configuration"].is_object() {
+            return Ok(());
+        }
+        self.stored
+            .authorize_configuration(&self.principal, init, values)
+            .await
     }
     /// Atomically replace session-default selections. They apply only to future input admissions.
     pub async fn configure(&self, values: Value, branch_id: Option<String>) -> Result<Value> {
@@ -3263,6 +3380,18 @@ impl Session {
             .await?;
         Ok(view)
     }
+    async fn existing_submission_or(&self, id: &str, error: Error) -> Result<Submission> {
+        if let Some(input) = self.find_input(id).await? {
+            Ok(Submission {
+                session: self.clone(),
+                request_id: id.into(),
+                input,
+                created: false,
+            })
+        } else {
+            Err(error)
+        }
+    }
     pub async fn submit(
         &self,
         id: &str,
@@ -3285,9 +3414,9 @@ impl Session {
                 created: false,
             });
         }
-        stored
-            .require(&self.principal, "execute", stored.active().await.as_ref())
-            .await?;
+        if let Err(error) = stored.require(&self.principal, "execute", None).await {
+            return self.existing_submission_or(id, error).await;
+        }
         if stored
             .records()
             .await
@@ -3385,156 +3514,181 @@ impl Session {
         } else {
             None
         };
-        stored
-            .require(&self.principal, "execute", stored.active().await.as_ref())
-            .await?;
-        // Admission and a competing stop/close share the same state lock.
-        let mut state = stored.state.lock().await;
-        if let Some(item) = state.journal.records.get(&format!("input:{id}")).cloned() {
+        if let Err(error) = stored.require(&self.principal, "execute", None).await {
+            return self.existing_submission_or(id, error).await;
+        }
+        loop {
+            let selected_configuration = {
+                let state = stored.state.lock().await;
+                state
+                    .journal
+                    .records
+                    .get("session-configuration")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}))
+            };
+            if let Err(error) = self
+                .authorize_admission_configuration(&init, &selected_configuration)
+                .await
+            {
+                return self.existing_submission_or(id, error).await;
+            }
+            // Admission and a competing stop/close share the same state lock.
+            let mut state = stored.state.lock().await;
+            if let Some(item) = state.journal.records.get(&format!("input:{id}")).cloned() {
+                drop(state);
+                stored.require(&self.principal, "read", Some(&item)).await?;
+                return Ok(Submission {
+                    session: self.clone(),
+                    request_id: id.into(),
+                    input: stored.input_view(&item).await,
+                    created: false,
+                });
+            }
+            if branched(&state.journal.records)
+                && options.branch_id.as_deref()
+                    != state.journal.records["timeline-current"]["branchId"].as_str()
+            {
+                return Err(Error::new("stale-branch", 409));
+            }
+            if !state.ready || epoch != state.epoch || server.closed() {
+                return Err(Error::new("session-blocked", 503));
+            }
+            if init["kind"] != "interactive"
+                && inputs_from(&state.journal.records)
+                    .iter()
+                    .any(|i| on_current(&state.journal.records, i))
+            {
+                return Err(Error::new("input-limit", 409));
+            }
+            let current_configuration = state
+                .journal
+                .records
+                .get("session-configuration")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if current_configuration != selected_configuration {
+                drop(state);
+                continue;
+            }
+            let effective_config = config_for_input(
+                &init["config"],
+                &json!({"configuration":selected_configuration}),
+            );
+            let item = json!({"submissionId":uid(),"requestId":id,"content":content,"parsed":parsed,"acceptedAt":now(),"acceptedSeq":state.journal.seq+1,"deadlineAt":now()+n(&effective_config["limits"]["timeoutMs"]),"configuration":selected_configuration});
+            let mut item = item;
+            if branched(&state.journal.records) {
+                item["branchId"] = state.journal.records["timeline-current"]["branchId"].clone();
+            }
+            if options.continuation {
+                let seed = seed.as_ref().unwrap();
+                item["seedHead"] = seed["head"].clone();
+                item["content"] = seed["input"]["content"].clone();
+                item["inheritedSources"] = seed["input"]["configuration"]["knowledge"].clone();
+            }
+            let mut changes = vec![];
+            if let Some(rendered) = rendered.clone() {
+                if rendered.trim().is_empty() {
+                    return Err(err("invalid-input"));
+                }
+                item["rendered"] = json!(rendered);
+            }
+            if init["kind"] == "interactive" {
+                let current = state
+                    .journal
+                    .records
+                    .iter()
+                    .find(|(k, i)| {
+                        k.starts_with("input:")
+                            && i["terminal"].is_null()
+                            && i["delivery"] != "queued"
+                    })
+                    .map(|(_, v)| v.clone());
+                if current.as_ref().is_some_and(|i| !i["stop"].is_null()) {
+                    return Err(Error::new("session-stopping", 409));
+                }
+                let queued = state
+                    .journal
+                    .records
+                    .iter()
+                    .filter(|(k, i)| k.starts_with("input:") && i["delivery"] == "queued")
+                    .count();
+                let busy = current.is_some() || queued > 0;
+                if busy && queued >= n(&init["config"]["limits"]["maxQueuedInputs"]) as usize {
+                    return Err(Error::new("queue-full", 429));
+                }
+                item["delivery"] = json!("queued");
+                if !busy {
+                    let mut c = state.journal.records["conversation:main"].clone();
+                    let turn = uid();
+                    item["delivery"] = json!("included");
+                    item["turnId"] = json!(turn);
+                    c["ownerSubmissionId"] = item["submissionId"].clone();
+                    c["material"] = item["content"].clone();
+                    c["turn"] = json!({"id":turn,"requestId":id,"deadlineAt":item["deadlineAt"],"modelCalls":0,"toolCalls":0});
+                    let turn_config = config_for_input(&init["config"], &item);
+                    let role = &turn_config["roles"]["main"];
+                    let intrinsic = system_tools(&turn_config, 0);
+                    c["tools"] = json!(
+                        array(&c["birthTools"])
+                            .into_iter()
+                            .filter(|tool| if system_tool_name(s(tool)) {
+                                intrinsic.contains(tool)
+                            } else {
+                                array(&role["tools"]).contains(tool)
+                            })
+                            .collect::<Vec<_>>()
+                    );
+                    c["modelTools"] = json!(
+                        array(&c["birthModelTools"])
+                            .into_iter()
+                            .filter(|tool| if system_tool_name(s(tool)) {
+                                intrinsic.contains(tool)
+                            } else {
+                                array(role.get("modelTools").unwrap_or(&role["tools"]))
+                                    .contains(tool)
+                            })
+                            .collect::<Vec<_>>()
+                    );
+                    c["turn"]["tools"] = c["tools"].clone();
+                    c["turn"]["modelTools"] = c["modelTools"].clone();
+                    changes.extend(conversation_changes(
+                        &c,
+                        vec![json!({"role":"user","content":item["content"]})],
+                    )?);
+                }
+            }
+            if init["kind"] == "loop" {
+                let at = now();
+                if at
+                    .checked_add(n(&init["config"]["intervalMs"]))
+                    .is_none_or(|next| next > 9_007_199_254_740_991)
+                {
+                    return Err(err("loop-time-overflow"));
+                }
+                item["source"] = json!("external");
+                item["scheduledAt"] = json!(at);
+                changes.push(("loop".into(),json!({"first":id,"anchorAt":at,"nextAt":at+n(&init["config"]["intervalMs"]),"active":id})));
+            }
+            if let Some(workflow) = workflow.clone() {
+                changes.push((format!("workflow:{}", s(&item["submissionId"])), workflow));
+            }
+            changes.push((format!("input:{id}"), item.clone()));
+            let seq = commit_locked(&mut state, changes, &stored.notices).await?;
             drop(state);
+            let mut receipt = stored.input_view(&item).await;
+            receipt["status"] = json!("accepted");
+            receipt["commitSeq"] = json!(seq);
+            receipt["progress"]["phase"] = json!("accepted");
+            stored.schedule().await;
+            stored.arm_timer().await;
             return Ok(Submission {
                 session: self.clone(),
                 request_id: id.into(),
-                input: stored.input_view(&item).await,
-                created: false,
+                input: receipt,
+                created: true,
             });
         }
-        if branched(&state.journal.records)
-            && options.branch_id.as_deref()
-                != state.journal.records["timeline-current"]["branchId"].as_str()
-        {
-            return Err(Error::new("stale-branch", 409));
-        }
-        if !state.ready || epoch != state.epoch || server.closed() {
-            return Err(Error::new("session-blocked", 503));
-        }
-        if init["kind"] != "interactive"
-            && inputs_from(&state.journal.records)
-                .iter()
-                .any(|i| on_current(&state.journal.records, i))
-        {
-            return Err(Error::new("input-limit", 409));
-        }
-        let selected_configuration = state
-            .journal
-            .records
-            .get("session-configuration")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let effective_config = config_for_input(
-            &init["config"],
-            &json!({"configuration":selected_configuration}),
-        );
-        let item = json!({"submissionId":uid(),"requestId":id,"content":content,"parsed":parsed,"acceptedAt":now(),"acceptedSeq":state.journal.seq+1,"deadlineAt":now()+n(&effective_config["limits"]["timeoutMs"]),"configuration":selected_configuration});
-        let mut item = item;
-        if branched(&state.journal.records) {
-            item["branchId"] = state.journal.records["timeline-current"]["branchId"].clone();
-        }
-        if options.continuation {
-            let seed = seed.as_ref().unwrap();
-            item["seedHead"] = seed["head"].clone();
-            item["content"] = seed["input"]["content"].clone();
-            item["inheritedSources"] = seed["input"]["configuration"]["knowledge"].clone();
-        }
-        let mut changes = vec![];
-        if let Some(rendered) = rendered {
-            if rendered.trim().is_empty() {
-                return Err(err("invalid-input"));
-            }
-            item["rendered"] = json!(rendered);
-        }
-        if init["kind"] == "interactive" {
-            let current = state
-                .journal
-                .records
-                .iter()
-                .find(|(k, i)| {
-                    k.starts_with("input:") && i["terminal"].is_null() && i["delivery"] != "queued"
-                })
-                .map(|(_, v)| v.clone());
-            if current.as_ref().is_some_and(|i| !i["stop"].is_null()) {
-                return Err(Error::new("session-stopping", 409));
-            }
-            let queued = state
-                .journal
-                .records
-                .iter()
-                .filter(|(k, i)| k.starts_with("input:") && i["delivery"] == "queued")
-                .count();
-            let busy = current.is_some() || queued > 0;
-            if busy && queued >= n(&init["config"]["limits"]["maxQueuedInputs"]) as usize {
-                return Err(Error::new("queue-full", 429));
-            }
-            item["delivery"] = json!("queued");
-            if !busy {
-                let mut c = state.journal.records["conversation:main"].clone();
-                let turn = uid();
-                item["delivery"] = json!("included");
-                item["turnId"] = json!(turn);
-                c["ownerSubmissionId"] = item["submissionId"].clone();
-                c["material"] = item["content"].clone();
-                c["turn"] = json!({"id":turn,"requestId":id,"deadlineAt":item["deadlineAt"],"modelCalls":0,"toolCalls":0});
-                let turn_config = config_for_input(&init["config"], &item);
-                let role = &turn_config["roles"]["main"];
-                let intrinsic = system_tools(&turn_config, 0);
-                c["tools"] = json!(
-                    array(&c["birthTools"])
-                        .into_iter()
-                        .filter(|tool| if system_tool_name(s(tool)) {
-                            intrinsic.contains(tool)
-                        } else {
-                            array(&role["tools"]).contains(tool)
-                        })
-                        .collect::<Vec<_>>()
-                );
-                c["modelTools"] = json!(
-                    array(&c["birthModelTools"])
-                        .into_iter()
-                        .filter(|tool| if system_tool_name(s(tool)) {
-                            intrinsic.contains(tool)
-                        } else {
-                            array(role.get("modelTools").unwrap_or(&role["tools"])).contains(tool)
-                        })
-                        .collect::<Vec<_>>()
-                );
-                c["turn"]["tools"] = c["tools"].clone();
-                c["turn"]["modelTools"] = c["modelTools"].clone();
-                changes.extend(conversation_changes(
-                    &c,
-                    vec![json!({"role":"user","content":item["content"]})],
-                )?);
-            }
-        }
-        if init["kind"] == "loop" {
-            let at = now();
-            if at
-                .checked_add(n(&init["config"]["intervalMs"]))
-                .is_none_or(|next| next > 9_007_199_254_740_991)
-            {
-                return Err(err("loop-time-overflow"));
-            }
-            item["source"] = json!("external");
-            item["scheduledAt"] = json!(at);
-            changes.push(("loop".into(),json!({"first":id,"anchorAt":at,"nextAt":at+n(&init["config"]["intervalMs"]),"active":id})));
-        }
-        if let Some(workflow) = workflow {
-            changes.push((format!("workflow:{}", s(&item["submissionId"])), workflow));
-        }
-        changes.push((format!("input:{id}"), item.clone()));
-        let seq = commit_locked(&mut state, changes, &stored.notices).await?;
-        drop(state);
-        let mut receipt = stored.input_view(&item).await;
-        receipt["status"] = json!("accepted");
-        receipt["commitSeq"] = json!(seq);
-        receipt["progress"]["phase"] = json!("accepted");
-        stored.schedule().await;
-        stored.arm_timer().await;
-        Ok(Submission {
-            session: self.clone(),
-            request_id: id.into(),
-            input: receipt,
-            created: true,
-        })
     }
     pub async fn list_inputs(&self, limit: usize, cursor: Option<&str>) -> Result<Value> {
         page_limit(limit)?;

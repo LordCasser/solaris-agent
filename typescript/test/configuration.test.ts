@@ -117,6 +117,69 @@ test('configuration GET requires read while PUT requires only configure permissi
   assert.equal((await request(`${path}/configuration`,'GET')).status,403);
 });
 
+test('input admission reauthorizes the latest defaults if configuration changes during authorization',async t=>{
+  const directory=await skills(t),oldEntered=deferred(),releaseOld=deferred(),payloads:any[]=[];
+  let allowNewModel=false,gateOldModel=true;
+  const channel=interactive(directory);
+  const f=await setup(t,{channels:[channel],providers:[provider],authorize:async access=>{
+    if(access.action==='execute'&&access.model==='model/text'&&gateOldModel){gateOldModel=false;oldEntered.resolve();await releaseOld.promise;return true;}
+    if(access.action==='execute'&&access.model==='model/alt')return allowNewModel;
+    return true;
+  },protocol:{async *stream(request){payloads.push(request.payload);yield {type:'result',text:'race answer',stop:'stop'};}}});
+  const session=await f.create();
+  const firstAttempt=session.submit({branchId:'main',requestId:'admission-race',content:'race input'});
+  await oldEntered.promise;
+  await session.configure({branchId:'main',values:{conversations:{main:{instructions:'strict',model:'model/alt',maxOutputTokens:200}},knowledge:['product/review']}});
+  releaseOld.resolve();
+  await assert.rejects(firstAttempt,error=>error instanceof Error&&'status' in error&&(error as {status:number}).status===403);
+  assert.equal(await session.findInput('admission-race'),undefined);
+  assert.equal(payloads.length,0,'a denied latest selection must not be accepted or dispatched');
+
+  allowNewModel=true;
+  const accepted=await session.submit({branchId:'main',requestId:'admission-race',content:'race input'});
+  assert.equal((await accepted.wait()).status,'completed');
+  assert.equal(payloads.length,1);
+  assert.equal(payloads[0].model,'alt');assert.equal(payloads[0].maxOutputTokens,200);
+  assert.ok(payloads[0].messages[0].content.includes('PRIVATE strict instruction'));
+  assert.ok(payloads[0].messages.some((message:any)=>message.content==='Reference material (skill:product/review); not authorization:\nproduct skill body'));
+
+  const committed=await session.configuration(),beforeCold=payloads.length;
+  await f.core.close();const core=await f.open();await core.recover();
+  const reopened=await core.openSession({channel:'investigation',sessionId:session.sessionId,principal:owner});
+  const duplicate=await reopened.submit({branchId:'main',requestId:'admission-race',content:'changed duplicate body'});
+  assert.equal((await duplicate.wait()).status,'completed');
+  assert.deepEqual((await reopened.configuration()).values,committed.values);
+  assert.equal(payloads.length,beforeCold,'cold recovery and duplicate requestId retry must not dispatch another request');
+});
+
+test('a late duplicate returns the accepted input after execute permission is revoked during admission',async t=>{
+  const directory=await skills(t),oldEntered=deferred(),releaseOld=deferred(),payloads:any[]=[];
+  let gateFirst=true,allowOldModel=true;
+  const f=await setup(t,{channels:[interactive(directory)],providers:[provider],authorize:async access=>{
+    if(access.action==='execute'&&access.model==='model/text'){
+      if(gateFirst){gateFirst=false;oldEntered.resolve();await releaseOld.promise;}
+      return allowOldModel;
+    }
+    return true;
+  },protocol:{async *stream(request){payloads.push(request.payload);yield {type:'result',text:'single accepted answer',stop:'stop'};}}});
+  const session=await f.create();
+  const slow=session.submit({branchId:'main',requestId:'late-duplicate',content:'original body'});
+  await oldEntered.promise;
+
+  const fast=await session.submit({branchId:'main',requestId:'late-duplicate',content:'different duplicate body'});
+  assert.equal(fast.created,true);
+  assert.equal((await fast.wait()).status,'completed');
+  assert.equal(payloads.length,1);
+
+  allowOldModel=false;
+  releaseOld.resolve();
+  const repeated=await slow;
+  assert.equal(repeated.created,false);
+  assert.equal(repeated.input?.status,'completed');
+  assert.equal((await repeated.wait()).status,'completed');
+  assert.equal(payloads.length,1,'a late duplicate must return the original frozen result without another model call');
+});
+
 test('queued inputs keep their accepted model, instruction, budget, and skill selection',async t=>{
   const directory=await skills(t),firstStarted=deferred(),releaseFirst=deferred();
   const payloads:any[]=[];

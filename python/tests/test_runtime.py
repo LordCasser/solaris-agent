@@ -1,4 +1,5 @@
 import asyncio
+from contextvars import ContextVar
 import json
 import tempfile
 import unittest
@@ -144,6 +145,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await within(session.configure(values={"knowledge": []}))
         self.assertEqual(error.exception.code, "invalid-configuration")
         self.assertEqual((await within(session.configuration()))["values"], updated["values"])
+        with self.assertRaises(ServiceError) as error:
+            await within(session.configure(values={
+                "conversations": {"generate": {"maxOutputTokens": 64}},
+                "limits": [],
+            }))
+        self.assertEqual(error.exception.code, "invalid-configuration")
+        self.assertEqual((await within(session.configuration()))["values"], updated["values"])
 
     async def test_session_configuration_combines_model_and_output_before_validation(self):
         channel = define_generation_channel(
@@ -239,6 +247,249 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await within(task)
         self.assertEqual(error.exception.status, 503)
         self.assertEqual(session._stored.records.get("configuration"), None)
+
+    async def test_submit_reauthorizes_defaults_after_configuration_changes_during_auth(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        execute_checks = 0
+        authorized_models = []
+
+        async def authorize(access):
+            nonlocal execute_checks
+            if access["action"] == "execute":
+                authorized_models.append(access.get("model"))
+                execute_checks += 1
+                if execute_checks == 2:
+                    entered.set()
+                    await release.wait()
+            return True
+
+        channel = define_generation_channel(
+            name="generate", version="1", limits={},
+            generate={**ROLE, "sampling": {"maxOutputTokens": 128}},
+            parse_input=lambda value: value,
+            render_input=lambda value: value["prompt"],
+            read_output=lambda text, _input: {"text": text},
+            configuration={"conversations": {"generate": {"model": ["model/text", "model/new"]}}},
+        )
+        provider = {**PROVIDER, "models": [
+            {"id": "text", "contextTokens": 8192, "maxOutputTokens": 1024},
+            {"id": "new", "contextTokens": 8192, "maxOutputTokens": 1024},
+        ]}
+        server = await self.open_server(channels=[channel], providers=[provider], authorize=authorize)
+        session = await self.create(server)
+        submit_task = asyncio.create_task(session.submit(request_id="raced", content={"prompt": "hello"}))
+        await within(entered.wait())
+        await within(session.configure(values={"conversations": {"generate": {"model": "model/new"}}}))
+        release.set()
+        receipt = await within(submit_task)
+        self.assertTrue(receipt.created)
+        self.assertEqual(session._stored.input("raced")["configurationValues"],
+                         {"conversations": {"generate": {"model": "model/new"}}})
+        self.assertIn("model/new", authorized_models)
+
+    async def test_submit_rejects_old_authorization_then_retries_latest_selection(self):
+        root = self.data_dir / "admission-race-skills"
+        (root / "review").mkdir(parents=True)
+        (root / "review" / "SKILL.md").write_text("LATEST_SKILL", encoding="utf-8")
+        entered, release = asyncio.Event(), asyncio.Event()
+        execute_old_checks = 0
+        allow_new = True
+        payloads = []
+        accesses = []
+
+        async def authorize(access):
+            nonlocal execute_old_checks
+            accesses.append((access["action"], access.get("model"), tuple(access["sources"])))
+            if access["action"] == "execute" and access.get("model") == "model/text":
+                execute_old_checks += 1
+                if execute_old_checks == 1:
+                    entered.set()
+                    await release.wait()
+            if access["action"] == "execute" and access.get("model") == "model/new":
+                return allow_new
+            return True
+
+        async def stream(request):
+            payloads.append(request["payload"])
+            yield {"type": "result", "text": "accepted with latest config", "stop": "stop"}
+
+        channel = define_interactive_channel(
+            name="chat", version="1", conversation={**ROLE, "model": "model/text"},
+            configuration={
+                "conversations": {"main": {
+                    "model": ["model/text", "model/new"],
+                    "maxOutputTokens": {"min": 1, "max": 4000},
+                }},
+                "knowledge": {"directory": str(root)},
+            },
+        )
+        provider = {**PROVIDER, "models": [
+            {"id": "text", "contextTokens": 8192, "maxOutputTokens": 4096},
+            {"id": "new", "contextTokens": 8192, "maxOutputTokens": 4096},
+        ]}
+        server = await self.open_server(channels=[channel], providers=[provider], protocol=Protocol(stream), authorize=authorize)
+        session = await self.create(server, "chat")
+        branch_id = (await within(session.view()))["branch"]["branchId"]
+        pending = asyncio.create_task(session.submit(branch_id=branch_id, request_id="admission-race", content="go"))
+        await within(entered.wait())
+        await within(session.configure(values={
+            "conversations": {"main": {"model": "model/new", "maxOutputTokens": 2000}},
+            "knowledge": ["review"],
+        }, branch_id=branch_id))
+        self.assertEqual(session._stored.configuration_values(), {
+            "conversations": {"main": {"model": "model/new", "maxOutputTokens": 2000}},
+            "knowledge": ["review"],
+        })
+        self.assertFalse(payloads)
+        allow_new = False
+        release.set()
+        try:
+            await within(pending)
+        except ServiceError as error:
+            self.assertEqual(error.code, "forbidden")
+        else:
+            self.fail(f"old selection was accepted: accesses={accesses!r}")
+        self.assertIsNone(await within(session.find_input("admission-race")))
+        self.assertEqual(payloads, [])
+
+        allow_new = True
+        result = await self.finish(await within(session.submit(branch_id=branch_id, request_id="admission-race", content="go")))
+        self.assertEqual(result, {"status": "completed", "output": "accepted with latest config"})
+        serialized = json.dumps(payloads[0]["messages"], ensure_ascii=False)
+        self.assertEqual((payloads[0]["model"], payloads[0]["maxOutputTokens"]), ("new", 2000))
+        self.assertIn("LATEST_SKILL", serialized)
+        attempts = (await within(session.usage()))["totals"]["attempts"]
+        self.assertEqual((len(payloads), attempts), (1, 1))
+
+    async def test_generation_submit_checks_selected_model_without_implicit_default_read(self):
+        reject_old = False
+        checked_models = []
+
+        async def authorize(access):
+            if access["action"] == "read":
+                self.assertIn(access.get("model"), (None, "model/new"))
+                return True
+            if access["action"] == "execute" and access.get("model"):
+                checked_models.append(access["model"])
+                return not (reject_old and access["model"] == "model/text")
+            return True
+
+        payloads = []
+
+        async def stream(request):
+            payloads.append(request["payload"])
+            yield {"type": "result", "text": "selected model", "stop": "stop"}
+
+        channel = define_generation_channel(
+            name="generate", version="1", limits={},
+            generate={**ROLE, "sampling": {"maxOutputTokens": 128}},
+            parse_input=lambda value: value,
+            render_input=lambda value: value["prompt"],
+            read_output=lambda text, _input: {"text": text},
+            configuration={"conversations": {"generate": {"model": ["model/text", "model/new"]}}},
+        )
+        provider = {**PROVIDER, "models": [
+            {"id": "text", "contextTokens": 8192, "maxOutputTokens": 1024},
+            {"id": "new", "contextTokens": 8192, "maxOutputTokens": 1024},
+        ]}
+        server = await self.open_server(channels=[channel], providers=[provider], protocol=Protocol(stream), authorize=authorize)
+        session = await self.create(server)
+        await within(session.configure(values={"conversations": {"generate": {"model": "model/new"}}}))
+        checked_models.clear()
+        reject_old = True
+        await within(session.configuration())
+        result = await self.finish(await within(session.submit(request_id="selected-model", content={"prompt": "go"})))
+        self.assertEqual(result, {"status": "completed", "output": {"text": "selected model"}})
+        self.assertEqual(payloads[0]["model"], "new")
+        self.assertIn("model/new", checked_models)
+        self.assertNotIn("model/text", checked_models)
+
+    async def test_raced_duplicate_request_rechecks_read_authorization(self):
+        first_execute_entered = asyncio.Event()
+        second_execute_entered, release_second = asyncio.Event(), asyncio.Event()
+        allow_read = True
+        submit_tag = ContextVar("submit_tag", default=None)
+
+        async def authorize(access):
+            if access["action"] == "read":
+                return allow_read
+            if access["action"] == "execute":
+                if submit_tag.get() == "first":
+                    first_execute_entered.set()
+                    await release_first.wait()
+                elif submit_tag.get() == "second":
+                    second_execute_entered.set()
+                    await release_second.wait()
+            return True
+
+        async def submit(tag, content):
+            token = submit_tag.set(tag)
+            try:
+                return await session.submit(branch_id=branch_id, request_id="same", content=content)
+            finally:
+                submit_tag.reset(token)
+
+        server = await self.open_server(channels=[chat()], authorize=authorize)
+        session = await self.create(server, "chat")
+        branch_id = (await within(session.view()))["branch"]["branchId"]
+        release_first = asyncio.Event()
+        first = asyncio.create_task(submit("first", "first"))
+        await within(first_execute_entered.wait())
+        second = asyncio.create_task(submit("second", "different"))
+        await within(second_execute_entered.wait())
+        release_first.set()
+        await within(first)
+        allow_read = False
+        release_second.set()
+        with self.assertRaises(ServiceError) as error:
+            await within(second)
+        self.assertEqual(error.exception.code, "forbidden")
+
+    async def test_shared_tool_budget_does_not_block_safe_retry_after_recovery(self):
+        entered = asyncio.Event()
+        tool_attempts = 0
+        model_calls = []
+
+        async def execute(_args, _context):
+            nonlocal tool_attempts
+            tool_attempts += 1
+            if tool_attempts == 1:
+                entered.set()
+                await asyncio.Future()
+            return {"data": "safe replay result"}
+
+        tool = define_tool(name="lookup", description="Lookup", parameters={"type": "object"},
+                           replay="safe", execute=execute)
+
+        async def stream(request):
+            model_calls.append(request["payload"])
+            if len(model_calls) == 1:
+                yield {"type": "result", "text": "", "stop": "tools",
+                       "toolCalls": [{"id": "lookup-1", "name": "lookup", "arguments": "{}"}]}
+            else:
+                yield {"type": "result", "text": "recovered", "stop": "stop"}
+
+        channel = define_interactive_channel(
+            name="chat", version="1", tools=["lookup"], conversation={**ROLE, "tools": ["lookup"]},
+            limits={"maxModelCalls": 8, "maxToolCalls": 8},
+            configuration={"limits": {"maxToolCalls": {"min": 1, "max": 8}}},
+        )
+        server = await self.open_server(channels=[channel], tools=[tool], protocol=Protocol(stream))
+        session_id = str(uuid4())
+        session = await within(server.create_session(channel="chat", session_id=session_id, principal=OWNER))
+        branch_id = (await within(session.view()))["branch"]["branchId"]
+        await within(session.configure(values={"limits": {"maxToolCalls": 1}}, branch_id=branch_id))
+        receipt = await within(session.submit(branch_id=branch_id, request_id="safe-retry", content="run"))
+        await within(entered.wait())
+        await within(server.close())
+
+        recovered_server = await self.open_server(channels=[channel], tools=[tool], protocol=Protocol(stream))
+        recovered = await within(recovered_server.open_session(channel="chat", session_id=session_id, principal=OWNER))
+        await within(recovered.resume())
+        self.assertEqual(await self.finish(recovered.submission("safe-retry")), {"status": "completed", "output": "recovered"})
+        self.assertEqual(tool_attempts, 2)
+        saved_call = next(value for key, value in recovered._stored.records.items() if key.startswith("call:"))
+        self.assertEqual(saved_call["attempts"], 2)
 
     async def test_rewind_restores_configuration_at_safe_point(self):
         requests = []

@@ -149,3 +149,19 @@
 读取权限使用当前 owner 与基础 read（空 sources、无 model）；正文交付保留原完整授权。HTTP 复用公开 open 预检查，再进入 usage 固定快照；已固定快照后的授权等待不能把新提交混入旧 seq。原生反例覆盖失权、关闭、临时与最终字段、摘要/loop 实际归属、重试、追加失败、半行、完整行丢回执和冷重建；受控模型与本地故障结果不等同真实 provider、IAM、远端业务 MCP 或断电验证。
 
 最终验收在 `codex/model-identity-usage` 隔离工作树完成。原目录被另一任务并行写入 delegation，隔离时保留该任务文件，不将其功能或未验收改动混入本次交付。具体最终命令与结果见[实现矩阵](implementation-matrix.md)和各语言开发记录。
+
+
+## 会话配置与委派预算提交边界复核（2026-10-27）
+
+基线为 `3f8df18`。本轮按[会话配置合同](../openspec/specs/session-configuration/spec.md)与[父子委派合同](../openspec/specs/conversation-delegation/spec.md)构造授权等待、共享额度与关闭恢复反例。修复沿原提交锁、请求事实和停止决定，不新增持久预算账本。
+
+| 边界 | 反例与修复 | 回归依据 |
+|---|---|---|
+| 默认选择与接纳 | Rust 原来在等待后直接固定最新配置，未授权新模型/技能；Python 原来返回内部 `configuration-changed`。现在授权所捕获的选择，锁内重比，变化时放锁重读并重新授权；外部输入与定时 loop 均适用。 | 公共配置 fixture 的 `admissionRace`：A 授权等待时提交 B，拒绝 B 则无输入/无采样；随后同 ID 以 B 成功，冷打开稳定。 |
+| 重复 ID 与读取权 | 同 ID 在授权等待期间已被另一请求接纳时，慢请求可能因新 execute 权限失败，或在晚发现重复时未经 read 检查交付原结果。现在只按原输入的当前 read 权限返回，不重新执行，也不绕过材料/模型权限。 | 原生 gate 驱动快慢提交，确认原回执、单次采样及撤权拒绝。 |
+| ask 共享额度 | Rust ask 曾直接冻结超额请求，之后在 sample 才停止。现在冻结与整树额度判断在同一串行边界，超额只保存根停止决定，不能留下该 ask 请求。 | 原生 ask 额度耗尽、无超额请求、原工具配对和冷恢复无新增派发。 |
+| 逻辑额度与工具重试 | TypeScript/Python 把选中的共享 maxToolCalls=1 同时当作原 turn 尝试上限，导致已接纳的 safe ToolCall 在关闭重开后无法重试。共享额度从固定选择读取，原 turn/重试仍使用初始化宿主上限。 | 同一逻辑调用、两次允许的 attempt；业务取消后原调用仍终止，不因恢复复活。 |
+| 选中模型的权限 | 没有输入时，metadata read 和执行预检查可能要求未使用的原默认模型；Rust 对已有输入的隐式模型检查也需要固定到该输入。现在接纳按待固定选择，成果按原输入选择。Python view 另按 latest input 重验权限。 | 选中新模型后撤销旧模型 read/execute，仍能合法接纳和冷读新模型结果；新模型撤权仍拒绝。 |
+| 配置形状的原子拒绝 | Python 合法输出预算与非法 limits 类型组合会在预算运算中抛 TypeError。现在先验证 limits 形状/范围，再检查静态组合，返回 invalid-configuration，不提交选择。 | 非法配置更新返回 400，默认值、采样及执行状态不变。 |
+
+原生测试分别见 [TypeScript](../typescript/test/configuration-audit.test.ts)、[配置竞态](../typescript/test/configuration.test.ts)、[Python](../python/tests/test_runtime.py)、[模型读取授权](../python/tests/test_runtime_audit.py)、[Rust 配置](../rust/tests/session_configuration.rs)、[定时与停止](../rust/tests/audit_lifecycle.rs)、[模型读取](../rust/tests/audit_runtime.rs)及[委派](../rust/tests/delegation.rs)。最终完整回归、源码外分发消费与共同检查记录在[实现矩阵](implementation-matrix.md)。本轮使用受控协议和本地关闭/恢复，没有扩大真实 provider/IAM 联调范围。

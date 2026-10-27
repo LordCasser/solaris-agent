@@ -33,7 +33,8 @@ def execution_config(config: dict, kind: str, item: dict) -> dict:
         if "tools" in selection:
             role["tools"] = [name for name in role.get("tools", []) if name in selection["tools"]]
             role["modelTools"] = [name for name in role.get("modelTools", role.get("tools", [])) if name in role["tools"]]
-    config["limits"].update(values.get("limits", {}))
+    config["limits"].update({key: value for key, value in values.get("limits", {}).items()
+                             if key not in ("maxModelCalls", "maxToolCalls")})
     for field, selected in values.get("delegation", {}).items():
         if field in config.get("delegation", {}):
             config["delegation"][field] = selected

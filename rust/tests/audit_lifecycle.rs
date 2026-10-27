@@ -159,6 +159,34 @@ struct LoopGate {
     release: Notify,
 }
 
+struct LoopConfigurationGate {
+    gate_old: AtomicBool,
+    deny_new: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl Authorizer for LoopConfigurationGate {
+    async fn authorize(&self, access: Value) -> Authorization {
+        if access["action"] == "execute"
+            && access["model"] == "model/text"
+            && self.gate_old.swap(false, Ordering::SeqCst)
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        if access["action"] == "execute"
+            && access["model"] == "model/other"
+            && self.deny_new.load(Ordering::SeqCst)
+        {
+            Authorization::Denied
+        } else {
+            Authorization::Allowed
+        }
+    }
+}
+
 #[async_trait]
 impl Authorizer for LoopGate {
     async fn authorize(&self, access: Value) -> Authorization {
@@ -351,6 +379,93 @@ async fn late_loop_timer_authorization_after_abort_cannot_admit_or_reschedule() 
         within(session.view()).await.unwrap()["loop"]["status"],
         "stopped"
     );
+    within(server.close()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_round_reauthorizes_the_latest_configuration_before_admission() {
+    let temp = TempDir::new();
+    let gate = Arc::new(LoopConfigurationGate {
+        gate_old: AtomicBool::new(false),
+        deny_new: AtomicBool::new(false),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let channel = define_loop_channel(
+        json!({
+            "name":"ticker","version":"1","intervalMs":250,
+            "roles":{"main":{"model":"model/text","instructions":"tick","sampling":{"maxOutputTokens":128}}},
+            "configuration":{"conversations":{"main":{"model":["model/text","model/other"]}}}
+        }),
+        Arc::new(LoopHandler {
+            rounds: rounds.clone(),
+        }),
+    )
+    .unwrap();
+    let protocol = MockProtocol::new(|_| {
+        Box::pin(futures_stream::iter(vec![Ok(
+            json!({"type":"result","text":"unused","stop":"stop"}),
+        )]))
+    });
+    let mut options = ServerOptions::new(
+        temp.0.clone(),
+        vec![channel],
+        vec![
+            json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test-key"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":1024},{"id":"other","contextTokens":8192,"maxOutputTokens":1024}]}),
+        ],
+        "a".repeat(64),
+        gate.clone(),
+        Arc::new(Allow),
+    );
+    options.protocol = Arc::new(protocol);
+    let server = within(AgentServer::create(options)).await.unwrap();
+    let session = within(server.create_session("ticker", &Uuid::new_v4().to_string(), principal()))
+        .await
+        .unwrap();
+    within(session.resume()).await.unwrap();
+    let branch_id = session.configuration().await.unwrap()["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    let first = within(session.submit(
+        "first",
+        json!("start"),
+        solaris_agent::InputOptions {
+            branch_id,
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(within(first.wait()).await.unwrap()["status"], "completed");
+
+    gate.gate_old.store(true, Ordering::SeqCst);
+    within(gate.entered.notified()).await;
+    let current = session.configuration().await.unwrap();
+    within(session.configure(
+        json!({"conversations":{"main":{"model":"model/other"}}}),
+        current["branchId"].as_str().map(str::to_owned),
+    ))
+    .await
+    .unwrap();
+    gate.deny_new.store(true, Ordering::SeqCst);
+    gate.release.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let state = session.view().await.unwrap()["loop"].clone();
+            if state["status"] == "blocked" {
+                assert_eq!(state["reason"], "authorization-revoked");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("round should block after selected-model authorization is denied");
+    let inputs = session.list_inputs(10, None).await.unwrap();
+    assert_eq!(inputs["items"].as_array().unwrap().len(), 1);
+    assert_eq!(rounds.load(Ordering::SeqCst), 1);
     within(server.close()).await.unwrap();
 }
 

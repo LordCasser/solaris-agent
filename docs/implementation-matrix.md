@@ -11,6 +11,23 @@
 | add-blocking-compaction / tool-conversations 增量 | 同上 | 已实现；回归通过 | 已实现；回归通过 |
 | add-supervised-delegation / conversation-delegation | 已实现；283 项回归及 tarball 消费通过 | 已实现；384 项回归及双 wheel 消费通过 | 已实现；默认 151 / MCP 156 项及双 crate 消费通过 |
 | add-session-configuration / session-configuration | 已实现；315 项及 tarball 消费通过 | 已实现；411 项及默认/MCP wheel 消费通过 | 已实现；默认 171 / MCP 176 项及 crate 消费通过 |
+| audit-session-configuration-boundaries / 配置边界复核 | 320 项及 tarball 消费通过 | 416 项及默认/MCP wheel 消费通过 | 默认 177 / MCP 182 项及 crate 消费通过 |
+
+## 配置接纳、权限与预算对抗复核（2026-10-27）
+
+以 `3f8df18` 为基线，[审查记录](native-sdk-audit.md#会话配置与委派预算提交边界复核2026-10-27)保存实际反例、修复及测试入口。根合同明确授权等待期间更新默认值时重新授权、原输入的幂等读取，以及共享逻辑额度独立于宿主原 turn/重试上限；仍为初始 schema `0.1.0`。
+
+| 实现 | 最终回归 | 源码外消费 |
+|---|---|---|
+| TypeScript | **320 项**；配置及本轮审查专项共 **24 项** | 实际 tarball **1 项**，默认无 MCP 与显式 MCP，含完整配置/竞争 fixture |
+| Python | **416 项** | 默认及 MCP extra 的 sdist→wheel 均通过，完整配置/竞争 fixture 与委派消费者通过 |
+| Rust | 默认 **177 项**／MCP **182 项**，均含 3 项 doctest；fmt、examples 通过 | 实际 crate 默认 **4 项**／MCP **5 项**消费者及完整配置/竞争 fixture 通过 |
+
+Rust 外部输入及 loop 定时输入现在先授权捕获的选择，锁内重比后才接纳；ask 超额时不冻结请求。TypeScript/Python 恢复同一 safe ToolCall 时保留宿主原重试额度，业务取消仍不可恢复执行。三语言对迟到的重复 ID 重新检查原输入 read 权限；无输入的 metadata read 不要求默认模型，生成接纳与成果读取分别检查待选及原冻结模型。Python 还在组合预算运算前拒绝非法 limits 形状。
+
+共同对照复跑 **69 组**既有场景及[配置 fixture](../scripts/configuration-contract-fixture.md)的队列、模型额度、工具额度、授权竞争四个场景。新增竞争验证 B 被拒绝时零接纳/零派发，同 ID 后续以 B 完成且冷读取不重采样；与真实分发包中的同一公开 API 适配程序使用相同预期。结果由[共同检查](../scripts/check-configuration-contract.py)及各原生失败/恢复测试验证。
+
+[本 change](../openspec/changes/archive/2026-10-27-audit-session-configuration-boundaries/tasks.md)完成三语言补齐后归档。包及 schema 版本仍为 `0.1.0`；本轮仅为受控模型、本机/MCP、本地关闭与恢复验证，没有扩大真实 provider/IAM 验收。最后清理本项目 Rust target，释放 **4.8 GiB**，保留锁文件及全局缓存。
 
 ## 会话受限配置与输入树预算（2026-10-27）
 

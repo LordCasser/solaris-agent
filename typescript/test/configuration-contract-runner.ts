@@ -93,10 +93,51 @@ async function main() {
     const modelColdStable=modelAfter.status===modelResult.status&&('code' in modelAfter?modelAfter.code:undefined)===modelCode&&(await coldModel.usage()).totals.attempts===modelUsage.totals.attempts&&modelBudgetCalls===modelCallsBefore;
     const toolColdStable=toolAfter.status===toolResult.status&&('code' in toolAfter?toolAfter.code:undefined)===toolCode&&(await coldTool.usage()).totals.attempts===toolUsage.totals.attempts&&toolBudgetCalls===toolCallsBefore&&externalCalls===0;
     const coldStable=JSON.stringify(coldConfiguration.values)===JSON.stringify(configuration.values)&&coldUsage.totals.attempts===3&&usage.totals.attempts===3;
+    const raceDataDir=join(dataDir,'admission-race');
+    const racePayloads:Array<{model:string;output:number;review:boolean;skill:boolean}>=[];
+    let raceAllowNew=false,raceHoldOld=true,raceEntered!:()=>void,raceRelease!:()=>void;
+    const raceOldEntered=new Promise<void>(resolve=>raceEntered=resolve),raceOldGate=new Promise<void>(resolve=>raceRelease=resolve);
+    const raceCore=await createAgentServer({dataDir:raceDataDir,implementationHash:'d'.repeat(64),channels:[channel],providers:[provider],authorize:async access=>{
+      if(access.action==='execute'&&access.model==='p/old'&&raceHoldOld){raceHoldOld=false;raceEntered();await raceOldGate;return true;}
+      if(access.action==='execute'&&access.model==='p/new')return raceAllowNew;
+      return true;
+    },resolveCredential:()=> 'fixture-secret',protocol:{async *stream(request){
+      const payload=request.payload;
+      racePayloads.push({model:payload.model,output:payload.maxOutputTokens,review:payload.messages.some(message=>message.content.includes('PRIVATE_REVIEW')),skill:payload.messages.some(message=>message.content.includes('PRIVATE_SKILL'))});
+      yield {type:'result',text:'race answer',stop:'stop'};
+    }}});
+    let admissionRace:{deniedBeforeAcceptance:boolean;latestSelection:boolean;coldStable:boolean};
+    try {
+      const raceSession=await raceCore.createSession({channel:channel.name,sessionId:'123e4567-e89b-42d3-a456-426614174004',principal});
+      const raceView=await raceSession.configuration();
+      const pending=raceSession.submit({branchId:raceView.branchId,requestId:'admission-race',content:'raced input'});
+      await raceOldEntered;
+      await raceSession.configure({branchId:raceView.branchId,values:{conversations:{main:{instructions:'review',model:'p/new',maxOutputTokens:2000}},knowledge:['software-engineer/archtecture']}});
+      raceRelease();
+      let denied=false;
+      try {await pending;} catch(error) {denied=error instanceof Error&&'status' in error&&(error as {status:number}).status===403;}
+      const absent=await raceSession.findInput('admission-race')===undefined;
+      const deniedBeforeAcceptance=denied&&absent&&racePayloads.length===0;
+      raceAllowNew=true;
+      const accepted=await raceSession.submit({branchId:raceView.branchId,requestId:'admission-race',content:'raced input'});
+      const acceptedResult=await accepted.wait(),configured=await raceSession.configuration(),dispatched=racePayloads.length;
+      const actual=racePayloads[0];
+      const latestSelection=acceptedResult.status==='completed'&&dispatched===1&&actual.model==='new'&&actual.output===2000&&actual.review&&actual.skill;
+      await raceCore.close();
+      const reopenedCore=await createAgentServer({dataDir:raceDataDir,implementationHash:'d'.repeat(64),channels:[channel],providers:[provider],authorize:()=>true,resolveCredential:()=> 'fixture-secret',protocol:{async *stream(){throw new Error('recovery must not dispatch');}}});
+      try {
+        await reopenedCore.recover();
+        const reopened=await reopenedCore.openSession({channel:channel.name,sessionId:'123e4567-e89b-42d3-a456-426614174004',principal});
+        const duplicate=await reopened.submit({branchId:raceView.branchId,requestId:'admission-race',content:'changed duplicate'});
+        const duplicateResult=await duplicate.wait(),reopenedConfig=await reopened.configuration();
+        admissionRace={deniedBeforeAcceptance,latestSelection,coldStable:duplicateResult.status==='completed'&&JSON.stringify(reopenedConfig.values)===JSON.stringify(configured.values)&&racePayloads.length===dispatched};
+      } finally {await reopenedCore.close();}
+    } finally {await raceCore.close();}
     const budgets={model:{status:modelResult.status,code:modelCode,withinLimit:modelBudgetCalls<=2,coldStable:modelColdStable},tool:{status:toolResult.status,code:toolCode,externalCalls,coldStable:toolColdStable}};
-    const output={skillIds:(firstView.options as any).knowledge,privateHidden,invalidAtomic,payloads,queuedModelsFrozen,coldStable,statuses,budgets};
+    const output={skillIds:(firstView.options as any).knowledge,privateHidden,invalidAtomic,payloads,queuedModelsFrozen,coldStable,statuses,budgets,admissionRace};
     if(JSON.stringify(payloads)!==JSON.stringify(expectedPayloads)||JSON.stringify(statuses)!==JSON.stringify(['completed','completed','completed'])||inputs.length!==3)throw new Error(`configuration fixture mismatch: ${JSON.stringify(output)}`);
     if(JSON.stringify(budgets)!==JSON.stringify({model:{status:'failed',code:'model-call-limit',withinLimit:true,coldStable:true},tool:{status:'failed',code:'tool-call-limit',externalCalls:0,coldStable:true}}))throw new Error(`configuration budget fixture mismatch: ${JSON.stringify(output)}`);
+    if(JSON.stringify(admissionRace)!==JSON.stringify({deniedBeforeAcceptance:true,latestSelection:true,coldStable:true}))throw new Error(`configuration admission-race fixture mismatch: ${JSON.stringify(output)}`);
     process.stdout.write(JSON.stringify(output)+'\n');
   } finally {await core.close();await rm(dataDir,{recursive:true,force:true});}
 }

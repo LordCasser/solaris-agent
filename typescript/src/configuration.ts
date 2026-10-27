@@ -101,7 +101,7 @@ export function applyConfiguration(base:Snapshot,values:ConfigurationValues={}):
     if(selection.tools!==undefined){role.tools=subset(selection.tools,options.tools!);role.modelTools=(role.modelTools??available[selector].tools??[]).filter(name=>role.tools!.includes(name));}
   }
   if('generate' in result){const {provider,...generate}=available.generate;result.generate=generate;result.provider=provider;}
-  if(values.limits!==undefined){only(values.limits,Object.keys(policy.limits??{}));for(const [key,value] of Object.entries(values.limits)){number(value,(policy.limits as any)[key]);(result.limits as any)[key]=value;}}
+  if(values.limits!==undefined){only(values.limits,Object.keys(policy.limits??{}));for(const [key,value] of Object.entries(values.limits)){number(value,(policy.limits as any)[key]);if(key!=='maxModelCalls'&&key!=='maxToolCalls')(result.limits as any)[key]=value;}}
   if(values.delegation!==undefined) {
     only(values.delegation,Object.keys(policy.delegation??{}));
     if(!('delegation' in result)||!result.delegation)invalid();

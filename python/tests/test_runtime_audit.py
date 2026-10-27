@@ -183,8 +183,9 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
             action: [access.get("model") for access in accesses if access["action"] == action]
             for action in required
         }
-        self.assertTrue(all(observed[action] and all(value == MODEL for value in observed[action]) for action in required),
-                        observed)
+        self.assertTrue(observed["create"] and all(value == MODEL for value in observed["create"]), observed)
+        self.assertTrue(observed["execute"] and all(value == MODEL for value in observed["execute"]), observed)
+        self.assertTrue(observed["read"] and None in observed["read"] and MODEL in observed["read"], observed)
 
     async def test_concurrent_workflow_requests_claim_only_one_active_call(self):
         model_auth_calls = 0

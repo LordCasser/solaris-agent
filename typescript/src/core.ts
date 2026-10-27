@@ -352,7 +352,7 @@ class StoredSession {
   }
   access(principal: Principal, action: Access['action'], records=this.records): Access {
     const { init } = this.state;
-    const input=data(records).input,config=selectedConfiguration(init.config,input);
+    const input=data(records).input,config=!input&&action==='execute'?this.nextConfig():selectedConfiguration(init.config,input);
     const sources=config.knowledge.map(k=>k.source);
     // Retained answers carry the material provenance of the inputs that produced them.
     if(init.config.configuration&&init.kind==='interactive'&&(action==='read'||action==='execute'||action==='tool'))for(const [,accepted] of entriesOf<Input>(records,'input:'))
@@ -361,7 +361,7 @@ class StoredSession {
       if(call.evidence)sources.push(...(init.config.tools.find(t=>t.name===call.name)?.sources??[]));
     }
     if(init.kind!=='generation')for(const ref of this.scopedSources(records)){const call=records.get(`call:${ref}`) as ToolCall;sources.push(...(init.config.tools.find(tool=>tool.name===call.name)?.sources??[]));}
-    return { principal, owner: init.owner, channel: init.channel, action, sources: action === 'cancel' ? [] : [...new Set(sources)], ...('generate' in config&&action!=='configure'?{model:config.generate.model}:{}) };
+    return { principal, owner: init.owner, channel: init.channel, action, sources: action === 'cancel' ? [] : [...new Set(sources)], ...('generate' in config&&action!=='configure'&&(input||action==='execute')?{model:config.generate.model}:{}) };
   }
   async requireBaseRead(principal:Principal,init=this.state.init) {
     const available=()=>{
@@ -752,13 +752,13 @@ class StoredSession {
       const requests=changes.filter(change=>(change.id==='request'||change.id.startsWith('request:'))&&!records.has(change.id)&&!(change.value as Request).replaces);
       if(policy.maxModelCalls&&requests.length) {
         const used=entriesOf<Request>(records,'request:').filter(([,request])=>!request.replaces&&belongs(request.owner?.key,request.owner?.turnId)).length+Number(records.has('request'));
-        if(used+requests.length>config.limits.maxModelCalls){sharedStop=true;return this.stopChanges(records,'failed','model-call-limit');}
+        if(used+requests.length>(d.input.configuration?.limits?.maxModelCalls??config.limits.maxModelCalls)){sharedStop=true;return this.stopChanges(records,'failed','model-call-limit');}
       }
       const calls=changes.filter(change=>change.id.startsWith('call:')&&!records.has(change.id));
       if(policy.maxToolCalls&&calls.length) {
         const used=entriesOf<ToolCall>(records,'call:').filter(([,call])=>belongs(call.conversationKey,call.turnId)).length;
         // Preserve the provider's whole batch so finite stop cleanup can pair every invocation.
-        if(used+calls.length>config.limits.maxToolCalls){sharedStop=true;return [...changes,...this.stopChanges(records,'failed','tool-call-limit')];}
+        if(used+calls.length>(d.input.configuration?.limits?.maxToolCalls??config.limits.maxToolCalls)){sharedStop=true;return [...changes,...this.stopChanges(records,'failed','tool-call-limit')];}
       }
       return changes;
     });
@@ -1645,7 +1645,14 @@ export class Session {
     return input;
   }
   async submit(args: { requestId: string; content?: Json; mode?:'followUp';branchId?:string;continuation?:true }): Promise<Submission> {
-    for(;;)try {return await this.submitInput(args);}catch(error){if(error!==configurationChanged)throw error;}
+    for(;;)try {return await this.submitInput(args);}catch(error){
+      if(error===configurationChanged)continue;
+      if(error instanceof ServiceError&&(error.code==='forbidden'||error.code==='authorization-unavailable')) {
+        const previous=await this.findInput(args.requestId);
+        if(previous)return new Submission(this,args.requestId,previous,false);
+      }
+      throw error;
+    }
   }
   private async submitInput(args: { requestId: string; content?: Json; mode?:'followUp';branchId?:string;continuation?:true }): Promise<Submission> {
     const stored = this.stored, epoch = stored.epoch;
