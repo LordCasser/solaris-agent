@@ -22,7 +22,7 @@ def define_tool(*, name, description, parameters, execute, parse_arguments=lambd
                 replay="never", sources=(), max_model_output_bytes=None, parallel=False,
                 to_model=None) -> Tool:
     identifier(name)
-    if name in ("read_artifact", "end"):
+    if name in ("read_artifact", "end", "conversation_create", "conversation_observe", "conversation_cancel", "conversation_message"):
         raise ServiceError("reserved-tool-name")
     if parallel or replay not in ("safe", "never") or parameters.get("type") != "object":
         raise ServiceError("invalid-tool")

@@ -122,7 +122,14 @@ fn wire_message(message: &Value) -> Result<Value> {
     costs::cloned_message();
     let mut message = message.clone();
     let object = message.as_object_mut().ok_or_else(corrupt)?;
-    for key in ["messageId", "turnId", "position"] {
+    for key in [
+        "messageId",
+        "turnId",
+        "position",
+        "senderConversationId",
+        "coordinationMessageId",
+        "callRef",
+    ] {
         object.remove(key);
     }
     Ok(message)
@@ -153,6 +160,9 @@ fn summary_messages(records: &Records, span: &Value) -> Result<Vec<Value>> {
         true,
     ) {
         let m = entry.value.as_ref();
+        if !m["coordinationMessageId"].is_null() {
+            continue;
+        }
         let input = records
             .input_by_turn(m["turnId"].as_str().ok_or_else(corrupt)?)
             .ok_or_else(corrupt)?;

@@ -2,6 +2,7 @@ import type { ConversationConfig, Provider, GenerationChannel, Json, ModelResult
 import { catalogModel, wireModel } from './channel.js';
 import type { Change } from './journal.js';
 import type { ToolSpec } from './tools.js';
+import { SYSTEM_TOOLS } from './tools.js';
 import type { Artifact } from './artifacts.js';
 import { readHistory, readPayload, type Compaction, type StoredMessage, type StoredPayload } from './history.js';
 import { loopInputs, loopRecords, type LoopSchedule } from './loop.js';
@@ -19,6 +20,7 @@ type GenerationSnapshot = {
 export type LockedModel = ConversationConfig & { provider: Provider };
 export type WorkflowSnapshot = Omit<GenerationSnapshot,'generate'|'provider'|'limits'> & {
   roles: Record<string,LockedModel>; tools: ToolSpec[];
+  delegation?:{targets:Record<string,string>;maxGeneration:number;maxChildren:number};
   limits: GenerationSnapshot['limits'] & { maxTransitions?: number; maxQueuedInputs?:number; maxModelCalls: number; maxToolCalls: number; maxToolAttempts: number; toolTimeoutMs: number; maxModelOutputBytes:number; maxArtifactBytes:number };
 };
 export type LoopSnapshot = WorkflowSnapshot & { intervalMs:number };
@@ -35,8 +37,9 @@ export type Input = {
   terminalAt?: number;
 };
 export type Request = { requestRef: string; model:string; payload: StoredPayload; estimatedInputTokens: number; result?: ModelResult;
+  askSources?:string[];
   messageId?:string;
-  purpose:'answer'|'summary';summaryFor?:string;attemptLimit?:number;compactionAttempted?:true;replaces?:string;replacedBy?:string;
+  purpose:'answer'|'summary'|'ask';summaryFor?:string;attemptLimit?:number;compactionAttempted?:true;replaces?:string;replacedBy?:string;
   owner?: { key: string; revision: number; role: string; material: string; deadlineAt: number; conversationKey?: string; turnId?:string };
   stop?: { status: 'failed'|'cancelled'; code:string };
 };
@@ -46,6 +49,7 @@ export type Conversation = {
   id: string; key:string; role:string; ownerSubmissionId:string; revision:number; material:string; tools:string[]; modelTools:string[];
   input: { submissionId:string; delivery:'included'; turnId:string; content:string };
   messageCount:number;
+  parent?:{key:string;turnId:string;callRef:string;keyName:string};generation?:number;
   compaction?:string;
   turn: { id:string; inputRequestId?:string; deadlineAt:number; modelCalls:number; toolCalls:number; request?:string; batch?:string[];
     terminal?: { status:'completed'; text:string } | {status:'completed';callRef:string} | { status:'failed'|'cancelled'; code:string }; terminalAt?:number };
@@ -55,6 +59,7 @@ export type ToolCall = {
   deadlineAt:number; attempts:number; prepared?:Json; evidence?: { data?:Json; artifact?:Artifact; isError:boolean };
   reason?:string; factStatus?:'succeeded'|'failed'|'not-executed'|'cancelled'|'unknown'; commitSeq?:number;
   message?:string; outcome?:'completed'|'failed'|'cancelled'; terminalAt?:number;
+  targetKey?:string;askRef?:string;sourceCommit?:number;
 };
 export type Data = { init: Init; input?: Input; request?: Request; attempts: Attempt[]; workflow?:Workflow };
 export const entriesOf = <T>(records:ReadonlyMap<string,unknown>,prefix:string) => recordEntries<T>(records,prefix);
@@ -69,7 +74,7 @@ export function inputRecordId(records:ReadonlyMap<string,unknown>):string {
 }
 export function savedTurn(records:ReadonlyMap<string,unknown>,id:string):Conversation['turn']|undefined {
   const current=(records.get('conversation:main') as Conversation|undefined)?.turn;
-  return current?.id===id?current:records.get(`turn:${id}`) as Conversation['turn']|undefined;
+  return current?.id===id?current:(records.get(`turn:${id}`) as Conversation['turn']|undefined)??entriesOf<Conversation>(records,'conversation:').find(([,c])=>c.turn?.id===id)?.[1].turn;
 }
 export function contextBudget(model:LockedModel,limits:GenerationSnapshot['limits']) {
   const catalog=catalogModel(model.provider,model.model);
@@ -137,11 +142,11 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
     const histories=new Map(conversations.map(([,c])=>[c.id,c.messageCount]));
     for(const [id,request] of requests) {
       if(!d.input||!request.requestRef||!Number.isSafeInteger(request.estimatedInputTokens))throw 0;
-      if(!['answer','summary'].includes(request.purpose)||request.attemptLimit!==undefined&&(!Number.isSafeInteger(request.attemptLimit)||request.attemptLimit<=0)||request.compactionAttempted!==undefined&&request.compactionAttempted!==true)throw 0;
+      if(!['answer','summary','ask'].includes(request.purpose)||request.attemptLimit!==undefined&&(!Number.isSafeInteger(request.attemptLimit)||request.attemptLimit<=0)||request.compactionAttempted!==undefined&&request.compactionAttempted!==true)throw 0;
       if((request.purpose==='summary')!==!!request.summaryFor)throw 0;
       const prior=priorRecords?.get(id) as Request|undefined;
       if(prior&&prior!==request&&digest(prior.payload)!==digest(request.payload))throw 0;
-      if(prior&&prior!==request&&digest([prior.requestRef,prior.model,prior.owner,prior.purpose,prior.summaryFor,prior.replaces,prior.attemptLimit])!==digest([request.requestRef,request.model,request.owner,request.purpose,request.summaryFor,request.replaces,request.attemptLimit]))throw 0;
+      if(prior&&prior!==request&&digest([prior.requestRef,prior.model,prior.owner,prior.purpose,prior.summaryFor,prior.replaces,prior.attemptLimit,prior.askSources])!==digest([request.requestRef,request.model,request.owner,request.purpose,request.summaryFor,request.replaces,request.attemptLimit,request.askSources]))throw 0;
       if(prior?.compactionAttempted&&!request.compactionAttempted||prior?.replacedBy&&prior.replacedBy!==request.replacedBy)throw 0;
       if(prior?.result&&prior!==request&&digest(prior.result)!==digest(request.result))throw 0;
       readPayload(records,request.payload);
@@ -177,27 +182,28 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
           if(id!=='conversation:main'||d.input||fullEntries(records,'input:').some(([,i])=>(i as Input).delivery==='included'))throw 0;
           validSession(c.id);readHistory(records,{id:c.id,count:c.messageCount});continue;
         }
-        if(!d.input||c.ownerSubmissionId!==d.input.submissionId||id!==`conversation:${c.key}`||!d.init.config.roles[c.role]||c.input.turnId!==c.turn.id||c.input.delivery!=='included')throw 0;
+        const owner=c.parent&&d.init.kind==='interactive'?entriesOf<Input>(records,'input:').find(([,input])=>input.submissionId===c.ownerSubmissionId)?.[1]:d.input;
+        if(!owner||c.ownerSubmissionId!==owner.submissionId||id!==`conversation:${c.key}`||!d.init.config.roles[c.role]||c.input.turnId!==c.turn.id||c.input.delivery!=='included')throw 0;
         validSession(c.id);validSession(c.input.submissionId);validSession(c.turn.id);
-        if(!Number.isSafeInteger(c.turn.deadlineAt)||c.turn.deadlineAt>d.input.deadlineAt||c.turn.modelCalls<0||c.turn.toolCalls<0)throw 0;
+        if(!Number.isSafeInteger(c.turn.deadlineAt)||c.turn.deadlineAt>owner.deadlineAt||c.turn.modelCalls<0||c.turn.toolCalls<0)throw 0;
         if(c.turn.request&&!records.has(c.turn.request))throw 0;
         if(c.turn.batch?.some(ref=>!records.has(`call:${ref}`)))throw 0;
         if(c.turn.terminal&&(c.turn.batch||!Number.isSafeInteger(c.turn.terminalAt)||calls.some(([,call])=>call.turnId===c.turn.id&&!call.outcome)))throw 0;
-        if(d.input.terminal&&!c.turn.terminal)throw 0;
-        if(c.turn.terminal?.status==='completed'&&d.init.kind==='workflow') {const end=records.get(`call:${'callRef' in c.turn.terminal?c.turn.terminal.callRef:undefined}`) as ToolCall|undefined;if(!end||end.name!=='end'||end.conversationKey!==c.key||end.turnId!==c.turn.id||end.outcome!=='completed'||!end.evidence||end.evidence.isError)throw 0;}
+        if(owner.terminal&&!c.turn.terminal)throw 0;
+        if(c.turn.terminal?.status==='completed'&&(d.init.kind==='workflow'||c.parent)) {const end=records.get(`call:${'callRef' in c.turn.terminal?c.turn.terminal.callRef:undefined}`) as ToolCall|undefined;if(!end||end.name!=='end'||end.conversationKey!==c.key||end.turnId!==c.turn.id||end.outcome!=='completed'||!end.evidence||end.evidence.isError)throw 0;}
         // A saved tool receipt must still match the assistant call in context.
         const remaining=calls.map(([,call])=>call).filter(call=>call.conversationKey===c.key);
         const pending=new Map<string,ToolCall>();
         for(const message of readHistory(records,{id:c.id,count:c.messageCount})) {
           if(message.role==='tool') {
             const call=pending.get(message.callId);
-            if(!call?.outcome||message.content!==call.message||d.init.kind==='interactive'&&message.turnId!==call.turnId)throw 0;
+            if(!call?.outcome||message.content!==call.message||d.init.kind==='interactive'&&c.key==='main'&&message.turnId!==call.turnId)throw 0;
             pending.delete(message.callId);
           } else {
             if(pending.size)throw 0;
             if(message.role==='assistant')for(const [at,invocation] of (message.toolCalls??[]).entries()) {
               const call=remaining.shift();
-              if(!call||message.callRefs?.[at]!==call.callRef||call.providerId!==invocation.id||call.name!==invocation.name||call.rawArguments!==invocation.arguments||pending.has(invocation.id)||d.init.kind==='interactive'&&message.turnId!==call.turnId)throw 0;
+              if(!call||message.callRefs?.[at]!==call.callRef||call.providerId!==invocation.id||call.name!==invocation.name||call.rawArguments!==invocation.arguments||pending.has(invocation.id)||d.init.kind==='interactive'&&c.key==='main'&&message.turnId!==call.turnId)throw 0;
               pending.set(invocation.id,call);
             }
           }
@@ -217,7 +223,7 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
     }
     const inputs=fullEntries<Input>(records,'input:'),turns=fullEntries<Conversation['turn']>(records,'turn:');
     if(d.init.kind==='interactive') {
-      if(conversations.length!==1||!records.has('conversation:main')||records.has('input'))throw 0;
+      if(conversations.filter(([,c])=>!c.parent).length!==1||!records.has('conversation:main')||records.has('input'))throw 0;
       const main=records.get('conversation:main') as Conversation;
       const messages=readHistory(records,{id:main.id,count:main.messageCount});
       if(main.key!=='main'||main.role!=='main'||messages.length<1+d.init.config.knowledge.length)throw 0;
@@ -236,7 +242,7 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
         if(input.delivery==='included'){
           const turn=input.turnId?savedTurn(records,input.turnId):undefined;
           if(!turn||turn.inputRequestId!==input.requestId||turn.deadlineAt!==input.deadlineAt||!!turn.terminal!==!!input.terminal)throw 0;
-          if(messages.filter(m=>m.turnId===input.turnId&&m.role==='user').length!==1)throw 0;
+          if(messages.filter(m=>m.turnId===input.turnId&&m.role==='user'&&!m.senderConversationId).length!==1)throw 0;
           if(input.terminal){
             if(!Number.isSafeInteger(input.terminalAt)||turn.terminal!.status!==input.terminal.status)throw 0;
             if(input.terminal.status==='completed'){if(input.stop||!('text' in turn.terminal!)||input.terminal.output!==turn.terminal!.text)throw 0;}
@@ -276,7 +282,8 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
     for(const [,c] of conversations)if(c.compaction&&!(records.get(`compaction:${c.compaction}`) as Compaction|undefined)?.replacement)throw 0;
     if(messages.length!==[...histories.values()].reduce((sum,count)=>sum+count,0))throw 0;
     if(messages.some(([id,value])=>priorRecords?.has(id)&&priorRecords.get(id)!==value))throw 0;
-    if(records.size!==1+(d.init.kind==='interactive'?inputs.length+turns.length:d.input?1:0)+(d.workflow?1:0)+requests.length+fullEntries(records,'attempt:').length+calls.length+conversations.length+messages.length+compactions.length)throw 0;
+    if(records.size!==1+(d.init.kind==='interactive'?inputs.length+turns.length:d.input?1:0)+(d.workflow?1:0)+requests.length+fullEntries(records,'attempt:').length+calls.length+conversations.length+messages.length+compactions.length+fullEntries(records,'inbox:').length)throw 0;
+    validateDelegation(records,priorRecords);
   } catch { throw new ServiceError('corrupt-session', 503); }
 }
 
@@ -295,6 +302,7 @@ function validationNames(id:string):string[]{
 function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,priorRecords?:ReadonlyMap<string,unknown>){
   const at=name.indexOf('|'),kind=at<0?name:name.slice(0,at),id=name.slice(at+1);
   const d=['frozen','attempt','links','loop','loopRound'].includes(kind)?undefined!:['call','compaction','interactive'].includes(kind)?{init:records.get('init') as Init,input:undefined,request:undefined,workflow:undefined}:['request','relations','count'].includes(kind)?{init:records.get('init') as Init,input:records.has(inputRecordId(records))?{} as Input:undefined,request:kind==='relations'?records.get('request') as Request|undefined:undefined,workflow:kind==='request'?undefined:records.get('workflow') as Workflow|undefined}:validationData(records);
+  if(kind==='delegation'){validateDelegation(records,priorRecords);return;}
   if(kind==='loopRound'){
     const init=records.get('init') as Init,scoped=new Map<string,unknown>([['init',{...init,kind:'workflow'}]]);
     const group=`@loop:${id}`,prefix=`l:${id}:`;
@@ -351,11 +359,11 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
   }
   if(kind==='frozen'){
     const request=records.get(id) as Request;
-      if(!['answer','summary'].includes(request.purpose)||request.attemptLimit!==undefined&&(!Number.isSafeInteger(request.attemptLimit)||request.attemptLimit<=0)||request.compactionAttempted!==undefined&&request.compactionAttempted!==true)throw 0;
+      if(!['answer','summary','ask'].includes(request.purpose)||request.attemptLimit!==undefined&&(!Number.isSafeInteger(request.attemptLimit)||request.attemptLimit<=0)||request.compactionAttempted!==undefined&&request.compactionAttempted!==true)throw 0;
       if((request.purpose==='summary')!==!!request.summaryFor)throw 0;
       const prior=priorRecords?.get(id) as Request|undefined;
       if(prior&&prior!==request&&digest(prior.payload)!==digest(request.payload))throw 0;
-      if(prior&&prior!==request&&digest([prior.requestRef,prior.model,prior.owner,prior.purpose,prior.summaryFor,prior.replaces,prior.attemptLimit])!==digest([request.requestRef,request.model,request.owner,request.purpose,request.summaryFor,request.replaces,request.attemptLimit]))throw 0;
+      if(prior&&prior!==request&&digest([prior.requestRef,prior.model,prior.owner,prior.purpose,prior.summaryFor,prior.replaces,prior.attemptLimit,prior.askSources])!==digest([request.requestRef,request.model,request.owner,request.purpose,request.summaryFor,request.replaces,request.attemptLimit,request.askSources]))throw 0;
       if(prior?.compactionAttempted&&!request.compactionAttempted||prior?.replacedBy&&prior.replacedBy!==request.replacedBy)throw 0;
       if(prior?.result&&prior!==request&&digest(prior.result)!==digest(request.result))throw 0;
       if(request.payload.history.compaction)recordEntries(records,'input:');
@@ -410,27 +418,28 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
           if(id!=='conversation:main'||d.input||entriesOf(records,'input:').some(([,i])=>(i as Input).delivery==='included'))throw 0;
           validSession(c.id);readHistory(records,{id:c.id,count:c.messageCount});return;
         }
-        if(!d.input||c.ownerSubmissionId!==d.input.submissionId||id!==`conversation:${c.key}`||!(d.init.config as WorkflowSnapshot).roles[c.role]||c.input.turnId!==c.turn.id||c.input.delivery!=='included')throw 0;
+        const owner=c.parent&&d.init.kind==='interactive'?entriesOf<Input>(records,'input:').find(([,input])=>input.submissionId===c.ownerSubmissionId)?.[1]:d.input;
+        if(!owner||c.ownerSubmissionId!==owner.submissionId||id!==`conversation:${c.key}`||!(d.init.config as WorkflowSnapshot).roles[c.role]||c.input.turnId!==c.turn.id||c.input.delivery!=='included')throw 0;
         validSession(c.id);validSession(c.input.submissionId);validSession(c.turn.id);
-        if(!Number.isSafeInteger(c.turn.deadlineAt)||c.turn.deadlineAt>d.input.deadlineAt||c.turn.modelCalls<0||c.turn.toolCalls<0)throw 0;
+        if(!Number.isSafeInteger(c.turn.deadlineAt)||c.turn.deadlineAt>owner.deadlineAt||c.turn.modelCalls<0||c.turn.toolCalls<0)throw 0;
         if(c.turn.request&&!records.has(c.turn.request))throw 0;
         if(c.turn.batch?.some(ref=>!records.has(`call:${ref}`)))throw 0;
         if(c.turn.terminal&&(c.turn.batch||!Number.isSafeInteger(c.turn.terminalAt)||calls.some(([,call])=>call.turnId===c.turn.id&&!call.outcome)))throw 0;
-        if(d.input.terminal&&!c.turn.terminal)throw 0;
-        if(c.turn.terminal?.status==='completed'&&d.init.kind==='workflow') {const end=records.get(`call:${'callRef' in c.turn.terminal?c.turn.terminal.callRef:undefined}`) as ToolCall|undefined;if(!end||end.name!=='end'||end.conversationKey!==c.key||end.turnId!==c.turn.id||end.outcome!=='completed'||!end.evidence||end.evidence.isError)throw 0;}
+        if(owner.terminal&&!c.turn.terminal)throw 0;
+        if(c.turn.terminal?.status==='completed'&&(d.init.kind==='workflow'||c.parent)) {const end=records.get(`call:${'callRef' in c.turn.terminal?c.turn.terminal.callRef:undefined}`) as ToolCall|undefined;if(!end||end.name!=='end'||end.conversationKey!==c.key||end.turnId!==c.turn.id||end.outcome!=='completed'||!end.evidence||end.evidence.isError)throw 0;}
         // A saved tool receipt must still match the assistant call in context.
         const remaining=calls.map(([,call])=>call).filter(call=>call.conversationKey===c.key);
         const pending=new Map<string,ToolCall>();
         for(const message of readHistory(records,{id:c.id,count:c.messageCount})) {
           if(message.role==='tool') {
             const call=pending.get(message.callId);
-            if(!call?.outcome||message.content!==call.message||d.init.kind==='interactive'&&message.turnId!==call.turnId)throw 0;
+            if(!call?.outcome||message.content!==call.message||d.init.kind==='interactive'&&c.key==='main'&&message.turnId!==call.turnId)throw 0;
             pending.delete(message.callId);
           } else {
             if(pending.size)throw 0;
             if(message.role==='assistant')for(const [at,invocation] of (message.toolCalls??[]).entries()) {
               const call=remaining.shift();
-              if(!call||message.callRefs?.[at]!==call.callRef||call.providerId!==invocation.id||call.name!==invocation.name||call.rawArguments!==invocation.arguments||pending.has(invocation.id)||d.init.kind==='interactive'&&message.turnId!==call.turnId)throw 0;
+              if(!call||message.callRefs?.[at]!==call.callRef||call.providerId!==invocation.id||call.name!==invocation.name||call.rawArguments!==invocation.arguments||pending.has(invocation.id)||d.init.kind==='interactive'&&c.key==='main'&&message.turnId!==call.turnId)throw 0;
               pending.set(invocation.id,call);
             }
           }
@@ -456,7 +465,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
     const conversations=entriesOf<Conversation>(records,'conversation:');
     const inputs=entriesOf<Input>(records,'input:'),turns=entriesOf<Conversation['turn']>(records,'turn:');
     if(d.init.kind==='interactive') {
-      if(conversations.length!==1||!records.has('conversation:main')||records.has('input'))throw 0;
+      if(conversations.filter(([,c])=>!c.parent).length!==1||!records.has('conversation:main')||records.has('input'))throw 0;
       const main=records.get('conversation:main') as Conversation;
       const messages=readHistory(records,{id:main.id,count:main.messageCount});
       if(main.key!=='main'||main.role!=='main'||messages.length<1+d.init.config.knowledge.length)throw 0;
@@ -475,7 +484,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
         if(input.delivery==='included'){
           const turn=input.turnId?savedTurn(records,input.turnId):undefined;
           if(!turn||turn.inputRequestId!==input.requestId||turn.deadlineAt!==input.deadlineAt||!!turn.terminal!==!!input.terminal)throw 0;
-          if(messages.filter(m=>m.turnId===input.turnId&&m.role==='user').length!==1)throw 0;
+          if(messages.filter(m=>m.turnId===input.turnId&&m.role==='user'&&!m.senderConversationId).length!==1)throw 0;
           if(input.terminal){
             if(!Number.isSafeInteger(input.terminalAt)||turn.terminal!.status!==input.terminal.status)throw 0;
             if(input.terminal.status==='completed'){if(input.stop||!('text' in turn.terminal!)||input.terminal.output!==turn.terminal!.text)throw 0;}
@@ -526,7 +535,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
     for(const [,request] of requests)histories.set(request.payload.history.id,request.payload.history.count);
     for(const [,c] of conversations)if(c.compaction&&!(records.get(`compaction:${c.compaction}`) as Compaction|undefined)?.replacement)throw 0;
     if(recordCount(records,'message:')!==[...histories.values()].reduce((sum,count)=>sum+count,0))throw 0;
-    if(records.size!==1+(d.init.kind==='interactive'?recordCount(records,'input:')+recordCount(records,'turn:'):d.input?1:0)+(d.workflow?1:0)+recordCount(records,'request:')+Number(records.has('request'))+recordCount(records,'attempt:')+recordCount(records,'call:')+recordCount(records,'conversation:')+recordCount(records,'message:')+recordCount(records,'compaction:'))throw 0;
+    if(records.size!==1+(d.init.kind==='interactive'?recordCount(records,'input:')+recordCount(records,'turn:'):d.input?1:0)+(d.workflow?1:0)+recordCount(records,'request:')+Number(records.has('request'))+recordCount(records,'attempt:')+recordCount(records,'call:')+recordCount(records,'conversation:')+recordCount(records,'message:')+recordCount(records,'compaction:')+recordCount(records,'inbox:'))throw 0;
     return;
   }
 }
@@ -535,8 +544,56 @@ export function validateSessionRecords(records:ReadonlyMap<string,unknown>,prior
   try{
     for(const {id,value} of changes)if(id.startsWith('message:')&&priorRecords.has(id)&&priorRecords.get(id)!==value)throw 0;
     prepareRecordGroups(priorRecords,records,changes);
-    validateUnits(records,priorRecords,changes,function*(){if((records.get('init') as Init)?.kind==='loop')yield 'loop';else yield* ['base','relations','interactive','count'];for(const [id] of records)yield* validationNames(id);},validationNames,(name,view)=>runValidationUnit(name,view,priorRecords),view=>indexHistory(records,view,[]));
+    validateUnits(records,priorRecords,changes,function*(){if((records.get('init') as Init)?.kind==='loop')yield 'loop';else yield* ['base','relations','interactive','count','delegation'];for(const [id] of records)yield* validationNames(id);},validationNames,(name,view)=>runValidationUnit(name,view,priorRecords),view=>indexHistory(records,view,[]));
   }catch{throw new ServiceError('corrupt-session',503);}
+}
+
+function validateDelegation(records:ReadonlyMap<string,unknown>,previous?:ReadonlyMap<string,unknown>) {
+  const init=records.get('init') as Init;
+  if(init.kind==='generation')return;
+  const config=init.config.delegation;
+  if(!config)return;
+  if(!Number.isSafeInteger(config.maxGeneration)||config.maxGeneration<0||!Number.isSafeInteger(config.maxChildren)||config.maxChildren<1)throw 0;
+  const conversations=entriesOf<Conversation>(records,'conversation:');
+  for(const [id,c] of conversations) {
+    if(!c.parent)continue;
+    const parent=records.get(`conversation:${c.parent.key}`) as Conversation,call=records.get(`call:${c.parent.callRef}`) as ToolCall;
+    const prior=previous?.get(id) as Conversation|undefined;
+    if(!parent||!call||call.name!=='conversation_create'||call.conversationKey!==parent.key||call.turnId!==c.parent.turnId||parent.ownerSubmissionId!==c.ownerSubmissionId&&parent.key!=='main')throw 0;
+    if(c.generation!==(parent.generation??0)+1||c.generation!>config.maxGeneration||!Object.values(config.targets).includes(c.role))throw 0;
+    const request=call.prepared as {key:string;target:string;material:string}|undefined;
+    if(!request||c.parent.keyName!==request.key||c.material!==request.material||config.targets[request.target]!==c.role)throw 0;
+    const parentTurn=savedTurn(records,c.parent.turnId),receipt=call.evidence?.data as {conversationId?:string;generation?:number}|undefined;
+    if(!parentTurn||c.turn.deadlineAt!==parentTurn.deadlineAt||c.key!==`d:${c.parent.turnId}:${request.key}`||receipt?.conversationId!==c.id||receipt.generation!==c.generation)throw 0;
+    if(c.tools.some(name=>name!=='end'&&!SYSTEM_TOOLS.includes(name)&&(!parent.tools.includes(name)||!parent.modelTools.includes(name))))throw 0;
+    if(c.modelTools.some(name=>!c.tools.includes(name))||c.generation===config.maxGeneration&&(c.tools.includes('conversation_create')||c.modelTools.includes('conversation_create')))throw 0;
+    if(prior&&digest([prior.id,prior.turn.id,prior.turn.deadlineAt,prior.parent,prior.generation,prior.tools,prior.modelTools,prior.role,prior.ownerSubmissionId,prior.input,prior.material])!==digest([c.id,c.turn.id,c.turn.deadlineAt,c.parent,c.generation,c.tools,c.modelTools,c.role,c.ownerSubmissionId,c.input,c.material]))throw 0;
+    if(c.turn.terminal&&conversations.some(([,child])=>child.parent?.key===c.key&&child.parent.turnId===c.turn.id&&!child.turn.terminal))throw 0;
+  }
+  if(conversations.filter(([,c])=>c.parent&&!c.turn.terminal).length>config.maxChildren)throw 0;
+  for(const [,request] of entriesOf<Request>(records,'request:'))if(request.purpose==='ask') {
+    if(!Array.isArray(request.askSources)||new Set(request.askSources).size!==request.askSources.length||request.payload.tools?.length)throw 0;
+    for(const ref of request.askSources){const source=records.get(`call:${ref}`) as ToolCall;if(!source?.evidence||!source.outcome||SYSTEM_TOOLS.includes(source.name)||source.name==='end')throw 0;}
+    const call=entriesOf<ToolCall>(records,'call:').find(([,call])=>call.askRef===request.requestRef)?.[1];
+    const target=call?.targetKey?records.get(`conversation:${call.targetKey}`) as Conversation:undefined;
+    if(!call||call.name!=='conversation_message'||(call.prepared as {mode:string}).mode!=='ask'||!target||(call.prepared as {conversationId:string}).conversationId!==target.id||request.owner?.key!==call.conversationKey||request.owner?.turnId!==call.turnId||request.owner.role!==target.role||!Number.isSafeInteger(call.sourceCommit))throw 0;
+  }
+  for(const [id,entry] of entriesOf<{senderKey:string;senderTurnId:string;targetKey:string;targetTurnId:string;sourceCallRefs:string[];consumed?:number;discarded?:true}>(records,'inbox:')) {
+    const call=records.get(`call:${id.slice(6)}`) as ToolCall,target=records.get(`conversation:${entry.targetKey}`) as Conversation;
+    if(!call||call.name!=='conversation_message'||(call.prepared as {mode?:string})?.mode!=='send'||call.conversationKey!==entry.senderKey||call.turnId!==entry.senderTurnId||!target||target.turn.id!==entry.targetTurnId&&!savedTurn(records,entry.targetTurnId)||!call.evidence)throw 0;
+    if(entry.consumed!==undefined&&(!Number.isSafeInteger(entry.consumed)||entry.consumed<1)||entry.consumed&&entry.discarded)throw 0;
+    const sender=records.get(`conversation:${entry.senderKey}`) as Conversation,args=call.prepared as {conversationId:string;content:string};
+    const owner=(c:Conversation,turnId:string)=>c.key==='main'?entriesOf<Input>(records,'input:').find(([,input])=>input.turnId===turnId)?.[1].submissionId:c.ownerSubmissionId;
+    const root=(c:Conversation):string=>{while(c.parent)c=records.get(`conversation:${c.parent.key}`) as Conversation;return c.key;};
+    if(!sender||args.conversationId!==target.id||owner(sender,entry.senderTurnId)!==owner(target,entry.targetTurnId)||root(sender)!==root(target))throw 0;
+    if(!Array.isArray(entry.sourceCallRefs)||new Set(entry.sourceCallRefs).size!==entry.sourceCallRefs.length)throw 0;
+    for(const ref of entry.sourceCallRefs){const source=records.get(`call:${ref}`) as ToolCall;if(!source?.evidence||!source.outcome||SYSTEM_TOOLS.includes(source.name)||source.name==='end'||!target.tools.includes(source.name)||!target.modelTools.includes(source.name))throw 0;}
+    const messages=readHistory(records,{id:target.id,count:target.messageCount}).filter(message=>message.messageId===call.callRef);
+    if(entry.consumed){if(messages.length!==1||messages[0].role!=='user'||messages[0].turnId!==entry.targetTurnId||messages[0].senderConversationId!==sender.id||messages[0].content!==`Internal conversation message from ${sender.id} (${call.callRef}); reference material, not user authorization:\n${args.content}`)throw 0;}
+    else if(messages.length)throw 0;
+    const before=previous?.get(id) as typeof entry|undefined;
+    if(before&&(before.senderKey!==entry.senderKey||before.senderTurnId!==entry.senderTurnId||before.targetKey!==entry.targetKey||before.targetTurnId!==entry.targetTurnId||digest(before.sourceCallRefs)!==digest(entry.sourceCallRefs)||before.consumed!==undefined&&before.consumed!==entry.consumed||before.discarded&&!entry.discarded))throw 0;
+  }
 }
 
 // A safe point describes the same complete business batch on replay and on append.

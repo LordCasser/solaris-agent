@@ -36,6 +36,7 @@
 | `0.1.0` | `timeline-branches` | `0.1.0` | [同文件分支、安全点、rewind、固定历史与显式续行](openspec/specs/timeline-branches/spec.md) |
 | `0.1.0` | `model-catalog` | `0.1.0` | [provider/model 唯一身份、wire 映射、冻结请求与授权](openspec/specs/model-catalog/spec.md) |
 | `0.1.0` | `usage-statistics` | `0.1.0` | [逐字段确认、token 与缓存覆盖、session 只读统计](openspec/specs/usage-statistics/spec.md) |
+| `0.1.0` | `conversation-delegation` | `0.1.0` | [父子并行、事件驱动观测、局部取消、ask/send 与权限及代数边界](openspec/specs/conversation-delegation/spec.md) |
 
 schema 版本目前由规格和本表声明，不新增 HTTP/SSE 的 `schemaVersion` 字段，也不声明已提供独立的 JSON Schema 文件。它标识共同数据结构及其语义，不统一三种语言的类、函数或内部记录编码。`channel.version` 与响应中的 `contentVersion` 是应用内容配置版本，JSONL 的 `version` 是语言内部记录格式，`implementationHash` 是执行代码依赖标识，均不能代替 schema 版本。
 
@@ -46,6 +47,8 @@ schema 版本目前由规格和本表声明，不新增 HTTP/SSE 的 `schemaVers
 ## 作为核心 SDK 使用
 
 业务项目独立管理 channel、提示词、输入输出校验、工具、IAM 和部署，通过所选语言的公开包入口装配核心。SDK 负责持久接纳、调度、上下文、观察、停止与恢复。业务项目不复制 runtime 源码，也不依赖内部日志、队列或记录类型；核心更新通过更新包版本、锁文件及重新部署采用。
+
+workflow 与 interactive 共用父子 conversation 委派，loop 继承 workflow 能力。channel 配置 `delegation.targets`、`maxGeneration` 和 `maxChildren`；父级使用 create/observe/cancel 管理多个并行子项，以 ask/send 问询或补充材料。`observe(wait=true)` 挂起原工具调用，等待期间不采样、不占模型或外部工具许可。权限只能沿父子关系收紧，创建代数在工具装配和实际提交两处检查。
 
 初始版本的公共入口：TypeScript 通过 `createAgentServer` 创建服务，`AgentServer`、`Session`、`Submission` 为类型入口；Python 运行态属性使用私有约定；Rust 从 crate 根导入支持的类型和函数，`journal`、`history` 等内部模块不公开。具体安装和装配示例见 [TypeScript](typescript/README.md)、[Python](python/README.md)、[Rust](rust/README.md)。
 

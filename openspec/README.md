@@ -26,6 +26,7 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 | [timeline-branches](specs/timeline-branches/spec.md) | `0.1.0` | 同文件分支、安全点、rewind、固定历史、授权与显式续行 |
 | [model-catalog](specs/model-catalog/spec.md) | `0.1.0` | 精确 provider/model 身份、唯一 provider 目录、wire 映射与请求冻结 |
 | [usage-statistics](specs/usage-statistics/spec.md) | `0.1.0` | 逐字段确认、token/cache 统计、覆盖率与只读 scope |
+| [conversation-delegation](specs/conversation-delegation/spec.md) | `0.1.0` | 受监督父子并行、无采样等待、ask/send、局部取消及权限/代数边界 |
 | [multilanguage-sdk](specs/multilanguage-sdk/spec.md) | — | 原生 SDK、接口一致性、版本治理与共同验收；不另定义数据 schema |
 
 ## Change 放在哪一层
@@ -38,9 +39,13 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 
 文档整理不代表实现或验收完成。`tasks.md` 不能因 artifact 齐备或格式通过而勾选；CLI 的 artifact complete 不检查业务或跨 change 依赖。尚未进入交付范围的目标架构只保留在 docs，不先发布成当前 spec。
 
+已完成 [add-supervised-delegation](changes/archive/2026-10-27-add-supervised-delegation/proposal.md)：三语言共享父子执行、create/observe/cancel、ask/send、权限与代数边界、显式恢复及实际包消费已验收归档；等待阶段不新增模型采样。
+
+已完成 [integrate-delegation-usage](changes/archive/2026-10-27-integrate-delegation-usage/proposal.md)：main 合并双方已交付能力，统一 ask、输入与根调查监督树统计，三语言 67 项共同对照及实际包消费通过。
+
 ## 历史基线
 
-已完成：[use-provider-model-identity](changes/archive/2026-10-27-use-provider-model-identity/proposal.md) 与 [add-token-cache-statistics](changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。后者依赖前者；三语言按身份→统计顺序实现，通过原生回归、65 项共同对照、对抗审查与实际包消费后归档。两项根能力及三语言各两项原生 change 均已合入当前规格，已登记九项共同 schema。
+已完成：[use-provider-model-identity](changes/archive/2026-10-27-use-provider-model-identity/proposal.md) 与 [add-token-cache-statistics](changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。后者依赖前者；三语言按身份→统计顺序实现，通过原生回归、65 项共同对照、对抗审查与实际包消费后归档。两项根能力及三语言各两项原生 change 均已合入当前规格，当时登记九项共同 schema；与 delegation 合并后，当前表合计十项。
 
 已完成 [add-timeline-branch-rewind](changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md)：三语言实现、交叉审查、共同 HTTP/SSE、恢复及实际包消费通过后归档；根合同与三个原生实现规格均已合并。
 

@@ -57,6 +57,8 @@ def main() -> None:
 
         consumer = temp_dir / "consumer"
         (consumer / "tests").mkdir(parents=True)
+        (consumer / "examples").mkdir()
+        shutil.copyfile(RUST_DIR / "examples" / "delegation_contract.rs", consumer / "examples" / "delegation_contract.rs")
         shutil.copyfile(RUST_DIR / "tests" / "public_api.rs", consumer / "tests" / "public_api.rs")
         manifest = consumer / "Cargo.toml"
         manifest.write_text(

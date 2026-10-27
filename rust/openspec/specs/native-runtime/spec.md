@@ -2,7 +2,7 @@
 
 ## Purpose
 
-规定 Rust SDK 如何通过 crate、trait、所有权和 Tokio 任务实现共同合同。共同功能与接口由根规格负责：[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)、[session-service](../../../../openspec/specs/session-service/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)。本规范不另定义行为版本或跨语言数据卷格式。
+规定 Rust SDK 如何通过 crate、trait、所有权和 Tokio 任务实现共同合同。共同功能与接口由根规格负责：[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)、[session-service](../../../../openspec/specs/session-service/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)。本规范不另定义行为版本或跨语言数据卷格式。
 
 ## Requirements
 
@@ -228,7 +228,7 @@ Rust SHALL 复用 Attempt 保存 final_fields，按安全整数原子合并每�
 
 ### Requirement: Rust 完整 Records 的基础统计读取
 
-Session::usage SHALL 固定完整物理 Records/seq，再在锁外执行当前基础 read 授权及交付复核，覆盖所有分支和 loop 轮。调查 SHALL 绑定原 requestId 与公开 ref，分组排序、null/zero、checked_add 溢出及 HTTP 错误遵守根 usage 合同。
+Session::usage SHALL 固定完整物理 Records/seq，再在锁外执行当前基础 read 授权及交付复核，覆盖所有分支和 loop 轮。调查 SHALL 绑定原 requestId 与 workflow/loop 的实际根调查 ref；投影沿冻结 parent key/turnId 纳入监督后代，不暴露 child 别名或 interactive 调查入口。ask SHALL 使用目标 role 的 selected key、发送方原 conversation/submission 归属，interactive 输入范围包含所属 child。分组排序、null/zero、checked_add 溢出及 HTTP 错误遵守根 usage 合同。
 
 #### Scenario: 授权等待期间新计量提交
 - **WHEN** 查询已经捕获原 Arc 快照，等待授权期间当前 attempt 继续提交
@@ -237,3 +237,22 @@ Session::usage SHALL 固定完整物理 Records/seq，再在锁外执行当前�
 #### Scenario: 仅模型或正文来源不可用
 - **WHEN** 当前主体基础读取权成立而旧目录、实现、凭证或正文来源不可用
 - **THEN** SDK 可打开句柄并读取数字；正文接口继续独立核对其来源，不为数字查询恢复业务
+
+
+### Requirement: Tokio 父子 conversation 的原提交边界
+
+Rust SHALL 以同一 session 的 conversation、ToolCall、request 和 journal 实现根 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)，由 Tokio 子任务执行子 conversation。子任务的提交资格 SHALL 通过 task-local conversation 身份、原 session epoch、所属 submission、父 turn 与祖先终态共同复核；本地 watch 取消只作用于目标子树，不能把子项失败写成整个输入停止。父级完成 SHALL 等待子任务清理。
+
+`conversation_create`、`conversation_observe`、`conversation_cancel` 与 `conversation_message` SHALL 作为 SDK intrinsic ToolCall 进入原配对、当前授权与恢复路径，不借用宿主 ToolHandler 或外部工具许可。`observe(wait=true)` SHALL 先订阅 commit 通知再读状态；挂起的是原调用 future，不登记模型 attempt、新 turn 或轮询请求。
+
+#### Scenario: 等待父级与正在运行的子项通信
+- **WHEN** 模型和外部工具并发名额均为 1，父级挂起 observe，子项通过 ask/send 协调
+- **THEN** 等待不占并发名额，ask 使用独立冻结无工具请求，send 的原回执与收件事实同提交保存；接收者只在闭合边界消费，主消息投影保留 senderConversationId，模型消息保留正文来源标记
+
+#### Scenario: 子任务中断与当前权限复核
+- **WHEN** 子任务被取消、父级停止、运行时关闭或收到迟到外部结果
+- **THEN** 原同锁资格阻止迟到采用，局部 ToolContext watch 传播子树停止，其他子项可继续；恢复复用闭合调用及原未完成创建、消息、问答和观察，ask 固定 sourceCommit 与原调用来源引用并递归复查出生工具上限和当前读取权
+
+#### Scenario: 限深与投影隔离
+- **WHEN** 子项达到 channel 的 maxGeneration 或模型伪造更深的 create 调用
+- **THEN** 工具 schema 与提示不暴露 create，实际派发仍独立拒绝；子项模型流及历史不写入 interactive 主消息或 partial，usage 通过原 submission 汇总，并将 ask 请求保留为独立 purpose

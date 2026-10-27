@@ -7,8 +7,9 @@ import { ServiceError, usageFields } from './util.js';
 // A derived index of physical facts: rewind never erases a consumed attempt.
 // It shares original immutable records and contains no cumulative counters.
 type InputScope=Pick<Input,'submissionId'|'requestId'|'turnId'|'delivery'>;
-type RequestScope={request:Request;submissionId:string};
-export type UsageFacts={inputs:RecordTree<InputScope>;requests:RecordTree<RequestScope>;attempts:RecordTree<Attempt>;investigations:RecordTree<string>};
+type InvestigationScope={conversationId:string;ancestors:readonly string[]};
+type RequestScope={request:Request;submissionId:string;investigation?:InvestigationScope};
+export type UsageFacts={inputs:RecordTree<InputScope>;requests:RecordTree<RequestScope>;attempts:RecordTree<Attempt>;investigations:RecordTree<InvestigationScope>};
 export const emptyUsageFacts=():UsageFacts=>({inputs:new RecordTree(),requests:new RecordTree(),attempts:new RecordTree(),investigations:new RecordTree()});
 export function indexUsage(previous:UsageFacts,before:ReadonlyMap<string,unknown>,records:ReadonlyMap<string,unknown>,changes:readonly Change[]):UsageFacts {
   let {inputs,requests,attempts,investigations}=previous;
@@ -24,13 +25,22 @@ export function indexUsage(previous:UsageFacts,before:ReadonlyMap<string,unknown
       const request=records.get(change.id) as Request,prior=requests.get(request.requestRef);
       if(prior&&!before.has(change.id))throw new ServiceError('corrupt-session',503);
       const input=records.get(prefix+'input') as Input|undefined;
-      const submissionId=prior?.submissionId??input?.submissionId??'';
-      requests=requests.set(request.requestRef,{request,submissionId});
+      const conversation=records.get(prefix+`conversation:${request.owner?.conversationKey??request.owner?.key}`) as {ownerSubmissionId:string}|undefined;
+      const submissionId=prior?.submissionId??input?.submissionId??conversation?.ownerSubmissionId??(request.summaryFor?requests.get(request.summaryFor)?.submissionId:undefined)??'';
+      const investigation=prior?.investigation??investigations.get(`${submissionId}/conversation:${request.purpose==='ask'?request.owner?.key:request.owner?.conversationKey}`);
+      requests=requests.set(request.requestRef,{request,submissionId,...(investigation?{investigation}:{})});
     }
     if(id.startsWith('attempt:')) {const attempt=records.get(change.id) as Attempt;attempts=attempts.set(`${attempt.requestRef}/${attempt.number}`,attempt);}
     if(id.startsWith('conversation:')) {
-      const conversation=change.value as {key:string;ownerSubmissionId?:string};
-      if(conversation.ownerSubmissionId)investigations=investigations.set(`${conversation.ownerSubmissionId}/${id}`,conversation.key);
+      const conversation=change.value as {id:string;key:string;ownerSubmissionId?:string;parent?:{key:string;turnId:string}};
+      if(conversation.ownerSubmissionId) {
+        const key=`${conversation.ownerSubmissionId}/${id}`;
+        if(!investigations.has(key)) {
+          const parent=conversation.parent?investigations.get(`${conversation.ownerSubmissionId}/conversation:${conversation.parent.key}`):undefined;
+          if(conversation.parent&&!parent)throw new ServiceError('corrupt-session',503);
+          investigations=investigations.set(key,{conversationId:conversation.id,ancestors:parent?[...parent.ancestors,parent.conversationId]:[]});
+        }
+      }
     }
   }
   return {inputs,requests,attempts,investigations};
@@ -55,13 +65,14 @@ export function validateUsageOptions(options:UsageOptions):void {
 export function projectUsage(facts:UsageFacts,init:Init,commitSeq:number,options:UsageOptions):SessionUsage {
   const input=options.requestId===undefined?undefined:facts.inputs.get(options.requestId);
   if(options.requestId!==undefined&&!input)throw new ServiceError('usage-scope-not-found',404);
-  if(options.investigationRef!==undefined&&(!['workflow','loop'].includes(init.kind)||!facts.investigations.has(`${input!.submissionId}/${options.investigationRef}`)))throw new ServiceError('usage-scope-not-found',404);
+  const investigation=options.investigationRef===undefined?undefined:facts.investigations.get(`${input!.submissionId}/${options.investigationRef}`);
+  if(options.investigationRef!==undefined&&(!['workflow','loop'].includes(init.kind)||!investigation||investigation.ancestors.length!==0))throw new ServiceError('usage-scope-not-found',404);
   const scoped=(entry:RequestScope):boolean=> {
     const {request}=entry;
     if(request.purpose==='summary') {const source=facts.requests.get(request.summaryFor!);if(!source)throw new ServiceError('corrupt-session',503);return scoped(source);}
     if(!input)return true;
-    if(init.kind==='interactive')return input.delivery==='included'&&!!input.turnId&&request.owner?.turnId===input.turnId;
-    return entry.submissionId===input.submissionId&&(options.investigationRef===undefined||`conversation:${request.owner?.conversationKey}`===options.investigationRef);
+    if(init.kind==='interactive')return input.delivery==='included'&&(entry.submissionId===input.submissionId||!!input.turnId&&request.owner?.turnId===input.turnId);
+    return entry.submissionId===input.submissionId&&(!investigation||entry.investigation?.conversationId===investigation.conversationId||entry.investigation?.ancestors.includes(investigation.conversationId)===true);
   };
   const selected=new Map<string,Request>();
   for(const [ref,entry] of facts.requests)if(scoped(entry))selected.set(ref,entry.request);

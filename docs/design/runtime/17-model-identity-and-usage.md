@@ -102,9 +102,9 @@ inputCoverage       = eligibleInputTokens / Σ input(所有 attempt)
 | 阻塞摘要 | 被服务的原请求的业务输入/turn/调查范围，保留独立 requestRef 和 summary 用途 |
 | loop | 原轮次 submission，读取全 session 时包含所有轮，不能只扫描当前轮投影 |
 
-父流程总量直接从所属 attempt 集合计算。已经扫描子调查的 attempt，就不能再加一次 child 小计。调查范围同时给出外部 requestId 和实际返回的 investigationRef；不同 loop 轮次可复用同一局部名，但公开引用带原轮次命名空间，不接受局部名回退。同一 turn 将来若纳入多个输入，各输入视图都能引用该 turn 的统计，但这些重叠视图不能相加为 session 总量。queued/discarded 且未纳入的输入没有执行用量。
+父流程总量直接从所属 attempt 集合计算。已经扫描子调查的 attempt，就不能再加一次 child 小计。调查范围同时给出外部 requestId 和实际返回的 investigationRef；不同 loop 轮次可复用同一局部名，但公开引用带原轮次命名空间，不接受局部名回退。同一 turn 将来若纳入多个输入，各输入视图都能引用该 turn 的统计，但这些重叠视图不能相加为 session 总量。queued/discarded 且未纳入的输入没有执行用量。公开根调查 ref 统计其监督子树；内部 child key 或生命周期 ID 不能作为查询别名，interactive 继续使用 session/input 范围。
 
-分组提供 byModel 和 byPurpose，各自是同一范围的完整划分；二者是两个观察角度，不能把两组再相加。当前用途只生成 answer/summary，不因为设计提到 ask、permission、后台 agent 就伪造新执行记录。
+分组提供 byModel 和 byPurpose，各自是同一范围的完整划分；二者是两个观察角度，不能把两组再相加。当前真实用途包含 answer、summary 和委派 ask；ask 使用目标角色的模型，但归发送方的原输入与调查树。observe/send 不创建模型 attempt，未实现的 permission 或后台能力不产生占位计量。
 
 重试另计 attempt；重新查询、从日志恢复、原 requestId 去重、读既有工具事实都不新增用量。进程在 provider 实际消耗后、计量提交前退出，会留下未知/临时数据；不为了填满统计重发模型或请求账单。
 
@@ -126,7 +126,7 @@ SDK usage 入口固定已提交快照，在该快照中解析输入、调查、�
 
 共同层只规定身份和统计结果。TypeScript 复用不可变 JSON 与 Journal Promise 提交，Python 复用 asyncio 状态所有权与线程文件读取，Rust 复用 Records/Arc 快照与类型化 Attempt；均在原持久事实之上做只读计算，不要求相同模块树或字节编码。
 
-按两个 change 分别实施与验收：先完成 provider/model 身份贯通，再完成字段确认与统计。首次发布前保持 0.1.0，不建 endpoint/provider 双入口兼容层，不默认迁移已有日志。旧数据卷离线保留为原格式历史，新服务使用新目录；新旧格式不可静默互读。升级与恢复证据逐语言记录，验收后才登记共同 schema 和归档。
+两个 change 已分别验收归档：先完成 provider/model 身份贯通，再完成字段确认与统计；与委派的组合行为随后在独立集成 change 中核对。首次发布前保持 0.1.0，不建 endpoint/provider 双入口兼容层，不默认迁移已有日志。旧数据卷离线保留为原格式历史，新服务使用新目录；新旧格式不可静默互读。升级与恢复证据逐语言记录，共同 schema 已按验收结果登记，历史卷不默认迁移。
 
 ## 17.8 参考依据与采用范围
 

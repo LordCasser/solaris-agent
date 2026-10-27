@@ -595,3 +595,24 @@ async fn packaged_timeline_api_forks_and_preserves_old_pages_after_restart() {
     );
     reopened.close().await.unwrap();
 }
+
+#[path = "../examples/delegation_contract.rs"]
+mod delegation_contract;
+
+#[tokio::test]
+async fn packaged_delegation_runs_parallel_children_and_tool_free_questions() {
+    for kind in ["workflow", "interactive"] {
+        let result = delegation_contract::run(kind).await.unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["children"], 2);
+        assert_eq!(result["childModelCalls"], 2);
+        assert_eq!(result["askCalls"], 1);
+        assert_eq!(
+            result["observeStatuses"],
+            serde_json::json!(["completed", "completed"])
+        );
+        assert_eq!(result["askAnswer"], "child summary");
+        assert_eq!(result["createVisibleAtLimit"], false);
+        assert_eq!(result["parallel"], true);
+    }
+}

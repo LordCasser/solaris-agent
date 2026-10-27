@@ -30,3 +30,10 @@ result = await session.usage(request_id="input", investigation_ref=child["ref"])
 返回 `{scope,snapshot,totals,byModel,byPurpose}`，Metric/cache 的 null/零/覆盖率直接沿根合同。查询在 lock 内只捕获完整 root/seq，之后两次基础 owner/read 授权，sources=[] 且无 model；不借正文授权，不要求旧业务可运行。HTTP `/usage` 复用公开 open_session 基础预检与同一方法，未知参数或缺调查 requestId 为 400，范围不存在为 404，计量求和溢出为 503。查询不读附件、不修尾、不 resume。
 
 当前完整表保留所有物理分支及 loop 各轮；输入/调查/摘要从原 request owner/summaryFor 定位，不按当前对话别名猜。临时 requestRef 表只用于一次投影，热提交通过已有 treap 的 `@request` 引用定位，不存计量或 scope 副本。相关失败、包消费及受控范围见 [validation](validation.md)。原模型配置和 usageFinal 日志离线保留，不默认迁移或推断缺失身份/确认。
+
+
+## 父子 conversation 计量
+
+委派仍使用同一 provider 目录和原 request/attempt。ask 使用目标角色的 selected key 和 wire，却把 purpose=ask、owner 与额度固定在发送方；summaryFor 继续指向实际被摘要的请求。输入范围匹配原 submission 或原主 turn，因而 child 的独立 turn 不漏计，原共享主 turn 语义也保留；未纳入的 queued/discarded 输入仍为空。
+
+workflow/loop 的公共 investigationRef 覆盖根调查及其监督后代；ask 按发送方所在树归属。投影一次建立原 conversationId/turnId 的临时祖先关系并缓存判定，不依赖当前活动父 turn，不新增持久账本。rewind 后旧物理分支仍计入 session，旧输入及调查仍可查询；interactive 不开放调查 scope，猜测 child 内部 key 也不成为新的统计入口。

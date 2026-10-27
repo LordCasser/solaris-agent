@@ -31,7 +31,7 @@ export function selectRange(records:ReadonlyMap<string,unknown>,payload:StoredPa
   if(pending.size)throw new ServiceError('unclosed-tool-batch');
   for(const to of cuts.reverse()) {
     if(to<=from||to>recent||to>limit||previous&&to<=previous.to)continue;
-    const tail={model:payload.model,maxOutputTokens:payload.maxOutputTokens,messages:[...historyRange(records,history,to,history.count)].map(({message:{messageId:_id,turnId:_turn,position:_position,callRefs:_refs,...message}})=>message)};
+    const tail={model:payload.model,maxOutputTokens:payload.maxOutputTokens,messages:[...historyRange(records,history,to,history.count)].map(({message:{messageId:_id,turnId:_turn,position:_position,callRefs:_refs,senderConversationId:_sender,...message}})=>message)};
     if(estimateInputTokens(tail)>=keepRecent)return {from,to};
   }
 }

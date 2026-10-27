@@ -179,3 +179,32 @@ docker run --rm --env-file .env -p 127.0.0.1:3000:3000 \
 文档及规格修改可从 `python/` 执行 `openspec validate --all --strict --no-interactive`，并检查本地 Markdown 链接；根共享规格从仓库根校验。文档校验不代替运行测试。
 
 2026-10-26 的[原生审查记录](../../docs/native-sdk-audit.md)记录此前 Python 76 项受控测试通过；日志和连接生命周期修复后全量 91 项通过；后续异步存储验证另见最新记录，详见[验证记录](validation.md)。当前 Python 真实 BYOK、真实 IAM 与容器运行验收没有完成；MCP 测试使用可控客户端，不是远端联调。后续记录按实际执行时间、命令和受控/真实边界更新[实施矩阵](../../docs/implementation-matrix.md)，不改写历史 TypeScript 验收记录。
+
+## 配置委派
+
+在 `define_workflow_channel`、`define_interactive_channel` 或 `define_loop_channel` 上配置 `delegation`；未配置时不提供系统委派工具。目标使用普通 role 配置且必须提供 `end` object schema，interactive 主 conversation 仍以正文完成：
+
+```python
+channel = define_interactive_channel(
+    name="assistant", version="1", conversation=main_role,
+    tools=["lookup"],
+    delegation={
+        "targets": {"research": analyst},
+        "maxGeneration": 2,
+        "maxChildren": 4,
+    },
+)
+```
+
+`analyst` 的普通工具也必须在 channel 工具集中；子项只能继承父级实际可授予的部分。根为第 0 代，`maxGeneration=0` 不允许创建。内建名称 `conversation_create`、`conversation_observe`、`conversation_cancel`、`conversation_message` 不可注册成普通工具或手工加入 tools。
+
+父模型调用 `conversation_create({key,target,material})` 后立即取得 child 身份；同一父 turn 的 key 固定目标和材料。`conversation_observe({conversationIds,wait:true})` 在首次目标终结或内部消息到达时返回；继续等待时只传尚未终结的 ID。`conversation_message({mode:"ask",conversationId,content})` 独立询问固定上下文，`mode:"send"` 接纳补充给目标下一安全边界。`conversation_cancel` 只控制直接子项及其后代；这些操作都不能扩大工具权限。
+
+`tests/test_delegation.py` 覆盖并发、深度双检查、权限收紧、IDLE 单许可、局部失败、内部消息、冻结问答恢复和公开历史隔离。公开 SDK 共同验收入口从 stdin 接收 `{"kind":"workflow"}` 或 `{"kind":"interactive"}`：
+
+```sh
+.venv/bin/python scripts/delegation-contract-runner.py <<<'{"kind":"workflow"}'
+.venv/bin/python scripts/delegation-contract-runner.py <<<'{"kind":"interactive"}'
+```
+
+`check-package.py` 同时将这两种场景放入源码目录之外的实际 wheel consumer 执行。runner 还比较原 requestId 与 session 的真实 usage、workflow 根调查子树统计，以及空目录冷开的计量和日志只读性；ask 使用 worker 的 selected key，计入发送方原输入。

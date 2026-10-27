@@ -217,7 +217,7 @@ fn normalized_base(mut config: Value) -> Result<Value> {
     for tool in tools {
         let tool = tool.as_str().ok_or_else(|| invalid("invalid-tools"))?;
         identifier(tool, false)?;
-        if tool == "end" {
+        if tool == "end" || system_tool_name(tool) {
             return Err(invalid("reserved-tool-name"));
         }
         if !seen.insert(tool) {
@@ -408,6 +408,7 @@ fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<
                     "limits",
                     "conversation",
                     "roles",
+                    "delegation",
                 ],
                 "unsupported-configuration",
             )?;
@@ -436,6 +437,7 @@ fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<
                 "limits",
                 "roles",
                 "execute",
+                "delegation",
             ];
             if is_loop {
                 allowed.push("intervalMs");
@@ -472,6 +474,30 @@ fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<
                 .as_object_mut()
                 .unwrap()
                 .insert("roles".into(), Value::Object(roles.clone()));
+        }
+    }
+    if let Some(delegation) = config.get("delegation") {
+        keys(
+            delegation,
+            &["targets", "maxGeneration", "maxChildren"],
+            "invalid-delegation",
+        )?;
+        safe_integer(&delegation["maxGeneration"]).ok_or_else(|| invalid("invalid-limit"))?;
+        positive(
+            safe_integer(&delegation["maxChildren"]).ok_or_else(|| invalid("invalid-limit"))?,
+        )?;
+        let targets = object(&delegation["targets"], "invalid-delegation")?;
+        for (name, role) in targets {
+            identifier(name, false)?;
+            validate_role(role, &channel_tools, false)?;
+            if role.get("end").is_none() {
+                return Err(invalid("missing-end-schema"));
+            }
+        }
+    }
+    if let Some(delegation) = config.get_mut("delegation") {
+        for field in ["maxGeneration", "maxChildren"] {
+            delegation[field] = json!(safe_integer(&delegation[field]).unwrap());
         }
     }
     Ok(Channel {
@@ -657,7 +683,7 @@ impl Tool {
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("invalid-tool"))?;
         identifier(name, false)?;
-        if matches!(name, "read_artifact" | "end") {
+        if matches!(name, "read_artifact" | "end") || system_tool_name(name) {
             return Err(invalid("reserved-tool-name"));
         }
         if !map.get("description").is_some_and(Value::is_string) {
@@ -721,4 +747,15 @@ impl Tool {
         }
         Ok(parsed)
     }
+}
+
+// Intrinsic runtime controls cannot be rebound to host or MCP handlers.
+pub(crate) fn system_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "conversation_create"
+            | "conversation_observe"
+            | "conversation_cancel"
+            | "conversation_message"
+    )
 }

@@ -123,3 +123,8 @@ python3 scripts/check-model-usage-contract.py
 ```
 
 脚本核对同 wire 的不同目录 key、授权身份、逐字段确认、未知与明确零、累计修正、非法更新原子拒绝、缓存分母/覆盖、安全整数与 UTF-8 排序；查询及无目录冷打开不能改变原文件或派发模型。HTTP/timeline 共同对照另核对重启后的未知 attempt、rewind 全分支统计及摘要归属；原生测试承担 loop、并发授权、关闭和写入故障验证。
+
+
+## 委派与用量集成对照
+
+构建 Rust 的 `delegation_contract` example 后运行 `python3 scripts/check-delegation-contract.py`。可指定语言单独定位；两种模式分别核对父子并行、ask/代数边界，以及 provider/model、7/3/2 最终计量、父输入/根调查子树、用途与缓存覆盖、无目录冷读取和日志不变。统计原语与旧 65 项共同检查分别保留，不把调度时序当成固定 parent 采样次数。该步骤已接入 CI。

@@ -61,20 +61,20 @@ interrupt 是用户明确的程序控制动作，例如前端把第二次 Enter 
 
 ## 5.2 委派创建与恢复
 
-委派创建普通 conversation，提交固定材料并等待结果；没有独立 Agent/Subagent 类型或后台委派。生命周期归属与访问授权分别保存。
+委派创建普通 conversation，提交固定材料后立即返回身份；父级只可 observe/cancel 同一 turn 创建的直接 child，读取事实或等待 child 收尾后校验结果。生命周期只有 create/observe/cancel 三个原语，不建 Agent/Subagent 类型或独立后台任务。信息问答与材料补充复用 ask/send。生命周期归属与访问授权分别保存。
 
 | 创建入口 | child 保存的固定归属 | 配置来源 |
 |---|---|---|
 | workflow 调查 | 外部 submissionId 与流程内稳定 key | session 锁定的 execute.roles |
-| 模型 delegate | 发起 turnId、工具 callRef 与调用内稳定 key | session 锁定的 delegateTargets |
+| 模型委派 | 发起 turnId、工具 callRef 与调用内稳定 key | session 锁定的 delegation.targets |
 
 归属只从已有工作指向新 conversation，创建后不可改父级。首版 child、唯一初始 submission 和初始 turn 在同一 commit 保存：输入直接 included，追加消息并固定材料、配置、出生权限上限和截止时间；实际模型请求随后派发。不开放“先创建空 child、以后提交”的 SDK 接口，因此不需要未开始 child 的独立关闭协议。child 只执行这个初始 turn；原稳定键重试找回它，不重置输入或重新申请名额。
 
 委派的顺序是：先按原 callRef/key 找已有 child；只有新建路径才检查配置、数量及可选权限分类；提交内再次核对授权结论、invocation、停止事实、原键与容量，然后创建 child 和输入。工具检查点记录 childId，返回本地调度，不持有外部工具许可或异步等待句柄。child 已完成与登记等待竞争时直接读取结果；重启同样扫描持久结果，不丢失唤醒。
 
-已有 child 不受“新建数量已满”阻止恢复，也不能因工具函数重新进入而另建一个。工具句柄只在当前 invocation 有效，过期句柄不能提交新工作。workflow 程序调用和模型委派分别校验可选名单，不允许传任意配置、代码、MCP 地址或凭证。模型委派创建时移除 delegate 及其别名，固定有效工具列表；workflow 调查角色仍可使用获准委派，见第 3.1 节。
+interactive 主 conversation 和 workflow 直接创建的调查为第 0 代；child 的代数为 parent.generation+1。channel 锁定 `delegation.targets`、非负整数 `maxGeneration` 和正整数 `maxChildren`。同一父 turn 的 key 固定 target/material，重试返回已有 child；会话级名额按尚未全部收尾的子项计算。达到 maxGeneration 时不提供创建能力，创建提交再核代数。已有 child 不受“新建数量已满”阻止恢复，也不能因工具函数重新进入而另建一个。workflow 程序调用和模型委派分别校验可选名单，不允许传任意配置、代码、MCP 地址或凭证。达到代数上限的 child 不获得创建工具；其他 child 的有效工具列表在创建时固定，恢复不重新过滤。
 
-首版 child 初始输入一经创建便不可再追加 submission；communication 开启时可接收第 12 章的内部消息。完成回答还要取消并收尾其辅助压缩；创建方只在 child 全部收尾后取结果并释放活动名额。结果不可用时返回明确错误，不能用空字符串代替答案。
+child 初始输入一经创建便不可再追加 submission；获准的同树 conversation 可通过第 12 章 ask/send 协调。父可 observe 已结束 child，并用 ask 从目标最近已闭合上下文读取有限回答。创建方只在 child 及其后代全部收尾后采用结果并释放活动名额。结果不可用时返回明确错误，不能用空字符串代替答案。
 
 ## 5.3 材料与权限
 
@@ -82,7 +82,7 @@ child 使用锁定的配置和明确交付的材料，不复制父对话全文�
 
 工具分类从该工具请求冻结时已纳入 turn 的真实外部输入追溯意图；后续排队输入和尚未纳入的 steer 不授权旧动作。委派沿 callRef 及发起 turn 的固定输入边界追溯，workflow 沿原外部 submission 追溯。委派说明、send、摘要和工具输出保留来源，不成为用户授权。
 
-模型委派结果作为父工具结果进入发起 conversation；workflow 调查结果由流程代码校验后写检查点。evidenceIds 必须指向存在、已交付且当前可读的来源；生命周期归属不授予全文读取权。原始大材料留在不可变附件，父级取得有限结论及明确引用，不新增证据库。
+模型创建回执只返回子项身份；活动概要通过 observe 获取，结论通过 ask 问询，补充材料通过 send 交付。workflow 父调查结果由流程代码校验后写检查点。目标业务的 evidenceIds 必须指向存在、已交付且当前可读的来源；生命周期归属不授予全文读取权。原始大材料留在不可变附件，父级取得有限结论及明确引用，不新增证据库。
 
 委派权限在恢复和结果交付前仍检查。运行中无法继续监督 child 时，委派调用失败并取消 child，收尾后返回错误工具结果；恢复检查暂不能确认权限则 blocked。整个主体或 channel 的授权失效按第 5.5 节停止对应业务，不由模型错误处理继续绕过。
 

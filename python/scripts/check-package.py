@@ -268,6 +268,10 @@ def main() -> None:
                 cwd=temporary_path, env=child_env, check=True,
             )
         subprocess.run([str(python), "-c", CONSUMER], cwd=temporary_path, env=child_env, check=True)
+        delegation_runner = (ROOT / "scripts" / "delegation-contract-runner.py").read_text()
+        for kind in ("workflow", "interactive"):
+            subprocess.run([str(python), "-c", delegation_runner], input='{"kind":"'+kind+'"}', text=True,
+                           cwd=temporary_path, env=child_env, check=True)
         if args.mcp:
             subprocess.run(
                 [str(python), "-c", "from solaris_agent.mcp import define_mcp_tool; assert callable(define_mcp_tool)"],

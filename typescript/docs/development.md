@@ -4,7 +4,38 @@
 
 当前实现包括 generation、workflow、interactive 和 loop。workflow 由程序推进阶段，必要时创建单轮调查 conversation，在固定工具范围内调用 native/MCP，再校验结论并生成报告。四类 channel 共用 SDK、HTTP、JSONL、取消和权限检查；interactive 另提供正文 SSE 与消息历史。
 
-P0 [build-durable-generation](../../openspec/changes/archive/2026-10-23-build-durable-generation/tasks.md) 和 P1 [add-tool-workflows](../../openspec/changes/archive/2026-10-23-add-tool-workflows/tasks.md) 均已验收归档；P2 同样已验收归档，明细见 [add-interactive-channel](../../openspec/changes/archive/2026-10-23-add-interactive-channel/tasks.md)。[loop](../../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) 已实现固定间隔调度与每轮独立执行；[W-05](../../openspec/changes/archive/2026-10-26-add-blocking-compaction/proposal.md) 已实现通过无工具辅助采样进行阻塞压缩。动态计划、模型委派、手动及提前压缩、其他 sideband 用途和外部 feedback 尚未实施。完整目标仍见[架构文档](../../docs/design/README.md)，不能把那里列出的能力当成当前实现。
+P0 [build-durable-generation](../../openspec/changes/archive/2026-10-23-build-durable-generation/tasks.md) 和 P1 [add-tool-workflows](../../openspec/changes/archive/2026-10-23-add-tool-workflows/tasks.md) 均已验收归档；P2 同样已验收归档，明细见 [add-interactive-channel](../../openspec/changes/archive/2026-10-23-add-interactive-channel/tasks.md)。[loop](../../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) 已实现固定间隔调度与每轮独立执行；[W-05](../../openspec/changes/archive/2026-10-26-add-blocking-compaction/proposal.md) 已实现通过无工具辅助采样进行阻塞压缩。父子委派及 ask/send 见下节。动态计划、手动及提前压缩、其他 sideband 用途和外部 feedback 尚未实施。完整目标仍见[架构文档](../../docs/design/README.md)，不能把那里列出的能力当成当前实现。
+
+## 父子 conversation 委派
+
+workflow、interactive 以及复用 workflow 的 loop 使用同一 `DelegationConfig`；generation 不提供工具。配置中的 target 是已有 `ConversationConfig`，必须提供 object 根节点的 end schema，例如：
+
+```ts
+delegation: {
+  targets: {
+    researcher: {
+      model: 'primary/configured-model',
+      instructions: '根据任务材料调查，并用 end 提交结果。',
+      sampling: { maxOutputTokens: 512 },
+      tools: ['search'],
+      end: {
+        type: 'object',
+        properties: { conclusion: { type: 'string' } },
+        required: ['conclusion'],
+        additionalProperties: false,
+      },
+    },
+  },
+  maxGeneration: 2,
+  maxChildren: 4,
+}
+```
+
+channel 与父 conversation 都须允许 target 需要的普通工具；子项的有效权限取交集，后续授权放宽不会提高出生上限。根为第 0 代，达到 maxGeneration 后创建工具从实际 schema 和提示中移除；运行时仍拒绝伪造创建。maxChildren 限制整个 session 的活动子项。
+
+父模型调用 `conversation_create({key,target,material})` 后可继续创建、协调；`conversation_observe({conversationIds,wait:true})` 挂起当前 ToolCall，等任一目标终结或父级收到消息。观察返回活动概要，不含正文。用 `conversation_message({mode:'ask',conversationId,content})` 问询目标闭合上下文，包括已完成 child；用 `mode:'send'` 向活动目标补材料。ask 占发送方模型额度；send 与等待不采样。`conversation_cancel({conversationId})` 只停止直属 child 的子树。消息与问答保留原工具来源，不能扩大接收方权限。
+
+受控验证位于 [delegation.test.ts](../test/delegation.test.ts)：双模式并行、单模型/工具许可下 IDLE、消息与结束竞争、代数双检查、子树取消、局部失败、恢复、嵌套 ask/send 来源和 ask 额度。公共入口共享场景见 [delegation-contract-runner.ts](../test/delegation-contract-runner.ts)，实际 tarball 消费在源码目录外复跑双模式。具体测试数量和三语言结果见[根实现矩阵](../../docs/implementation-matrix.md)。
 
 ## 运行
 
@@ -421,3 +452,13 @@ Journal 候选测试额外核对失败校验及整行写完丢回执都不发布
 根[共同计量脚本](../../scripts/check-model-usage-contract.py)的 TypeScript 分支 23/23 case 通过，runner 为 [model-usage-contract-runner.ts](../test/model-usage-contract-runner.ts)：公共 workflow/SDK/HTTP、同 wire 多 key、逐字段更新与非法事件、UTF-8 排序、去掉旧目录的冷开、范围错误和查询前后日志字节一致均按共同数据比较；跨语言最终结果与归档由根验收维护。Rust 代理独立审查了 TypeScript 的索引发布、冻结映射、逐字段校验和范围/基础权限边界，未发现阻断，并实际执行 15 项 model-usage 专项全部通过。
 
 隔离工作树复验：从干净基线仅重建本轮 provider/model 与 usage 改动，排除另一项 delegation 工作后，`npm test` 270/270、`npm run check`、实际 tarball `npm run test:package` 1/1、native OpenSpec strict 3/3、共同计量 23/23、workflow 15/15 和 timeline HTTP 四组再次通过。对抗核对确认物理 attempt 索引仍随原 Journal 批次发布，冻结请求保留原 key/wire 映射，范围与基础读取授权不依赖 delegation。
+
+## 2026-10-27 委派与计量合并验收
+
+合并保留 provider/model、逐字段 finalFields、基础数值读取授权及 Journal 物理 attempt 索引的最终实现，并加入受监督 child、IDLE 观测和 ask/send。完整 `npm test` **284/284**、`npm run check`、native OpenSpec strict **1/1**、`git diff --check` 通过；旧共同计量 **23/23**、workflow **15/15**、timeline HTTP **4 组**继续通过。
+
+[delegation.test.ts](../test/delegation.test.ts) 的 14 项同时验证双模式并行与停止/恢复边界。交互反例让父/子/ask 真实报告已确认 token：同 wire 的两个目录 key 分组保持独立，外部输入包含所有实际调用，workflow 根调查包含后代及 child 发起的 ask，内部 child key/CID 不成为统计别名。重开、后续输入和 rewind 新分支执行保留原物理调用；缺当前目录时以基础 read 冷开可读，撤权拒绝交付。
+
+共同 [delegation runner](../test/delegation-contract-runner.ts) 的 TypeScript 双模式输出按新增 usage 合同通过：worker 为两次 child 和一次 ask，ask 单列 10 token，缓存共同样本命中率 2/7、覆盖率均为 1；输入/session/根调查投影一致。关闭后移除全部当前 channel/provider 冷开，完整统计与原快照相等，查询前后 JSONL 字节不变，凭证和协议回调均不执行。跨语言整体结果由根验收记录。
+
+最终 `npm run test:package` **1/1** 通过：实际 npm tarball 在源码树之外默认不安装 MCP，严格消费者类型与核心执行通过，并通过公开包入口复跑 workflow/interactive 委派及完整 usage 合同；随后显式安装 MCP 并验证本地受控 HTTP 工具、事实和子路径声明。以上均为本地受控验证，未新增真实 provider 或远端 MCP 联调。

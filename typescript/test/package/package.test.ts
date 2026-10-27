@@ -72,13 +72,23 @@ try {
 await assert.rejects(import('solaris-agent/mcp'), error => error.code === 'ERR_MODULE_NOT_FOUND' && error.message.includes('@modelcontextprotocol/client'));
 `);
   await execute(process.execPath, ['core.mjs'], { cwd: consumer });
+  const delegationRunner=(await readFile(join(packageRoot,'dist/test/delegation-contract-runner.js'),'utf8')).replace("'../src/index.js'","'solaris-agent'");
+  await writeFile(join(consumer,'delegation.mjs'),delegationRunner);
+  for(const kind of ['workflow','interactive']) {
+    const stdout=await new Promise<string>((resolve,reject)=>{
+      const child=execFile(process.execPath,['delegation.mjs'],{cwd:consumer},(error,stdout)=>error?reject(error):resolve(stdout));
+      child.stdin!.end(JSON.stringify({kind}));
+    });
+    const result=JSON.parse(stdout);assert.equal(result.status,'completed');assert.equal(result.parallel,true);assert.equal(result.children,2);assert.equal(result.askAnswer,'child summary');
+    assert.deepEqual(result.usage,{attemptsMatchCalls:true,totalMatchesCalls:true,inputMatchesSession:true,models:['model/parent','model/worker'],workerAttempts:3,askAttempts:1,askTokens:10,cacheHitRate:2/7,cacheAttemptCoverage:1,cacheInputCoverage:1,investigationMatchesInput:kind==='workflow'?true:null,coldStable:true,readOnly:true,wireModels:['same-wire']});
+  }
   await writeFile(join(consumer, 'tsconfig.json'), JSON.stringify({
     compilerOptions: { target: 'ES2024', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true, noEmit: true,
       skipLibCheck: false, types: ['node'] }, include: ['*.ts'],
   }));
   await writeFile(join(consumer, 'core.ts'), `
 import { createAgentServer, createHttpServer, defineGenerationChannel, chatCompletions } from 'solaris-agent';
-import type { AgentServer, ServerOptions, Session, Submission, ProviderProtocol, Provider, SessionUsage, UsageOptions, UsageField, ToolConfig, Json, ToolFact, ToolFactValue, WorkflowInvestigation, WorkflowRequest, BranchHead, SafePoint, RewindReceipt } from 'solaris-agent';
+import type { AgentServer, ServerOptions, Session, Submission, ProviderProtocol, Provider, SessionUsage, UsageOptions, UsageField, ToolConfig, Json, ToolFact, ToolFactValue, WorkflowInvestigation, WorkflowRequest, BranchHead, SafePoint, RewindReceipt, DelegationConfig } from 'solaris-agent';
 // @ts-expect-error AgentRuntime is restricted to source-level white-box tests
 import type { AgentRuntime } from 'solaris-agent';
 export const channel = defineGenerationChannel<string, { text: string }>({ name: 'text', version: '1',
@@ -87,6 +97,7 @@ export const channel = defineGenerationChannel<string, { text: string }>({ name:
 export const protocol: ProviderProtocol = chatCompletions;
 export type ConsumerTypes = { options: ServerOptions; session: Session; receipt: Submission; tool: ToolConfig<Json, Json>; data: Json; fact: ToolFact; candidate: ToolFactValue; investigation: WorkflowInvestigation; request: WorkflowRequest };
 export type ServerContract = AgentServer;
+export const delegation:DelegationConfig={targets:{},maxGeneration:1,maxChildren:4};
 export { createAgentServer, createHttpServer };
 async function readUsage(session:Session,options:UsageOptions):Promise<SessionUsage> {return session.usage(options);}
 const countField:UsageField='cacheWrite';

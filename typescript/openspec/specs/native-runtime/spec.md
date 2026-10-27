@@ -6,6 +6,22 @@
 
 ## Requirements
 
+### Requirement: 原生受监督 conversation 调度
+
+TypeScript SHALL 以 Node Promise、AbortController、AsyncLocalStorage 和现有 Journal 实现[共同委派合同](../../../../openspec/specs/conversation-delegation/spec.md)，不增设第二套持久任务账本。执行作用域 SHALL 使子项失败、权限和请求归属不污染兄弟或父级。等待提交通知 SHALL 先登记再复查，并在取消及关闭时释放监听；等待 SHALL NOT 占据模型或外部工具许可。
+
+#### Scenario: 并行调查与重开
+- **WHEN** 父项创建多个 child，挂起观测后关闭并显式恢复 session
+- **THEN** 从同一 Journal 和未完成 ToolCall 重建 Promise 执行，复用已接纳 child 与原期限；已完成结果不重新采样
+
+#### Scenario: 源码外 SDK 消费
+- **WHEN** 消费者安装实际 tarball 并只从包根入口配置 delegation
+- **THEN** workflow 与 interactive 均可创建并行 child、观测及 ask，无需导入内部调度类型或安装 MCP
+
+#### Scenario: 委派计量沿出生归属读取
+- **WHEN** 根调查委派后代并由树内发送方 ask，随后新输入或 rewind 改变活动 turn
+- **THEN** 原 Journal 派生索引以出生 conversationId 及祖先身份保留范围，根 investigationRef 包含整棵子树的唯一 attempt；child 内部 key 或 conversationId 查询返回 404，interactive 仅接受输入或 session 范围
+
 ### Requirement: 原生 ESM 与结构类型装配
 
 SDK SHALL 通过 ESM 与生成的 TypeScript 声明提供公开入口，使用普通配置、判别联合与受 JSON 约束的泛型表达 channel、输入、输出及检查点。宿主 SHALL 显式传入认证、授权、凭证、工具和流程回调；持久记录仅保存 JSON 数据与实现摘要，不序列化函数、Promise 或 SDK 活动对象。

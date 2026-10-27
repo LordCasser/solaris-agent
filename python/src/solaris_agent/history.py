@@ -113,7 +113,7 @@ def project_range(records, history, start=0, stop=None):
         for index, message in enumerate(read_history(records, history, left, right), left):
             if index in notes:
                 messages.append({"role": "system", "content": notes[index]})
-            messages.append({k: v for k, v in message.items() if k not in ("turnId", "messageId", "position")})
+            messages.append({k: v for k, v in message.items() if k not in ("turnId", "messageId", "position", "senderConversationId", "internalMessageId")})
     if stop in notes:
         messages.append({"role": "system", "content": notes[stop]})
     return messages

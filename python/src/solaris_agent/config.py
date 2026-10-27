@@ -56,7 +56,7 @@ class Channel:
 
 def _channel(kind: str, *, name: str, version: str, instructions: str = "", knowledge=(),
              tools=(), limits=None, generate=None, conversation=None, roles=None,
-             interval_ms=None, parse_input=None, render_input=None, read_output=None,
+             interval_ms=None, delegation=None, parse_input=None, render_input=None, read_output=None,
              initial=None, advance=None, progress=None) -> Channel:
     identifier(name)
     if not isinstance(version, str) or not version:
@@ -77,7 +77,7 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
         raise ServiceError("invalid-tools")
     for tool in tools:
         identifier(tool)
-        if tool == "end":
+        if tool in ("end", "conversation_create", "conversation_observe", "conversation_cancel", "conversation_message"):
             raise ServiceError("reserved-tool-name")
     if not isinstance(knowledge, (list, tuple)):
         raise ServiceError("invalid-knowledge")
@@ -88,6 +88,17 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
     if generate is not None:
         config["generate"] = generate
     config["roles"] = {"main": conversation} if kind == "interactive" else (roles or {})
+    if delegation is not None:
+        _keys(delegation, {"targets", "maxGeneration", "maxChildren"})
+        positive(delegation.get("maxGeneration"), True)
+        positive(delegation.get("maxChildren"))
+        if not isinstance(delegation.get("targets"), dict):
+            raise ServiceError("invalid-delegation")
+        for target, role in delegation["targets"].items():
+            identifier(target)
+            if "end" not in role:
+                raise ServiceError("missing-end-schema")
+        config["delegation"] = delegation
     if interval_ms is not None:
         config["intervalMs"] = interval_ms
     allowed = {"timeoutMs", "requestTimeoutMs", "maxAttempts", "headroomTokens"}
@@ -97,7 +108,7 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
     _keys(config["limits"], allowed)
     for key, value in config["limits"].items():
         positive(value, key == "headroomTokens")
-    for role in ([generate] if kind == "generation" else config["roles"].values()):
+    for role in ([generate] if kind == "generation" else [*config["roles"].values(), *(delegation or {}).get("targets", {}).values()]):
         _keys(role, {"model", "instructions", "sampling", "context", "tools", "modelTools", "end"})
         model = role.get("model")
         model_key(model)
@@ -114,7 +125,7 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
             positive(value, key == "headroomTokens")
         if "end" in role:
             from jsonschema import Draft202012Validator
-            if kind not in ("workflow", "loop") or not isinstance(role["end"], dict) or role["end"].get("type") != "object":
+            if kind == "generation" or kind == "interactive" and role is config["roles"]["main"] or not isinstance(role["end"], dict) or role["end"].get("type") != "object":
                 raise ServiceError("invalid-end-schema")
             try:
                 Draft202012Validator.check_schema(role["end"])
@@ -133,17 +144,17 @@ def define_generation_channel(**kwargs) -> Channel:
 
 
 def define_workflow_channel(**kwargs) -> Channel:
-    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "parse_input", "read_output", "roles", "initial", "advance", "progress"})
+    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "delegation", "parse_input", "read_output", "roles", "initial", "advance", "progress"})
     return _channel("workflow", **kwargs)
 
 
 def define_interactive_channel(**kwargs) -> Channel:
-    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "conversation"})
+    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "delegation", "conversation"})
     return _channel("interactive", **kwargs)
 
 
 def define_loop_channel(**kwargs) -> Channel:
-    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "parse_input", "read_output", "roles", "initial", "advance", "progress", "interval_ms"})
+    _arguments(kwargs, {"name", "version", "instructions", "knowledge", "tools", "limits", "delegation", "parse_input", "read_output", "roles", "initial", "advance", "progress", "interval_ms"})
     return _channel("loop", **kwargs)
 
 

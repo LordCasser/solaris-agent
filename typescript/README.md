@@ -26,6 +26,8 @@ import type { McpToolConfig } from 'solaris-agent/mcp';
 
 从仓库根目录执行时，先 `cd typescript`。`npm start` 启动最小 `text` channel；业务应用自行提供 channel、认证授权与工具。
 
+workflow、interactive 及复用 workflow 的 loop 可配置 `delegation: { targets, maxGeneration, maxChildren }`。targets 的每个 conversation 配置必须有 end schema。父级使用内建 create/observe/cancel 管理并行 child，通过 `conversation_message` 的 ask/send 问询和补充材料；`observe(wait=true)` 等待期间不调用模型。API 示例与验证见[开发指南](docs/development.md)，权限和恢复语义见[共同合同](../openspec/specs/conversation-delegation/spec.md)。
+
 - [架构细节](docs/architecture.md)：真实模块、结构类型与回调、Promise 调度、取消、Node 存储及依赖边界。
 - [开发与验证](docs/development.md)：BYOK 环境变量、SDK 装配、HTTP、Docker、故障验证入口及历史联调记录。
 - [三语言宏观架构](../docs/design/README.md)与[实现矩阵](../docs/implementation-matrix.md)：共同职责和逐语言进度。

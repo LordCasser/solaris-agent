@@ -50,6 +50,10 @@ loop 的 `setTimeout` 只是唤醒方式，调度事实保存在同一个 Journa
 
 ## Node 文件与内存视图
 
+父子委派遵循[共同合同](../../openspec/specs/conversation-delegation/spec.md)。workflow 调查与 interactive 主 turn 共用 `AsyncLocalStorage` 执行作用域，将授权来源、停止、工具与模型请求绑定到各自 conversation。子项的 Promise/AbortController 只负责进程内执行；归属、代数、出生工具上限、冻结请求和终态仍在同一 Journal 保存。创建工具先持久接纳 child，再立即返回；父级成功提交等待所属 child 收尾。
+
+`conversation_observe(wait=true)` 通过现有提交通知挂起原 ToolCall，先登记监听再复查事实；等待不持有模型或工具许可，恢复重建监听。ask 从目标最近闭合上下文冻结独立无工具请求，保留原工具来源和 `purpose=ask`，计入发送方原 submission。send 以 callRef 原子保存接纳与收件事实，在批次闭合边界消费；消息标明发送方，不修改在途 payload。取消只终结直属 child 的子树并拒绝迟到提交。interactive 的子项正文与 delta 不进入 main 公开流。
+
 `Journal.open()` 用 `node:fs/promises.readFile` 重放完整 JSONL 行，构建供完整校验枚举的 `Map` 与共享记录 root；只读打开不创建可写 FileHandle，也不截除末尾半行。显式恢复或取消进入 `repairTail()`，以 `a+` 打开文件，必要时截除不完整尾部。完整行的 JSON、序号、UTF-8 或状态不变量损坏直接失败。
 
 `commit(make)` 在队列内按写集派生 RecordTree 候选、验证变更，编码一行 `{version, seq, changes}`，通过 FileHandle.write 循环处理部分写入。完整写完后才替换内存视图与提交序号；单批上限 1 MiB。写入异常使 Journal faulted，不能继续用旧内存确认事实。这里没有 `fsync` 断电保证或跨进程锁：进程内按 realpath 拒绝第二个数据卷 owner，部署必须保证同卷单进程写入。

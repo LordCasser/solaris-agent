@@ -20,7 +20,7 @@
 | MVP-1 | 无人中途输入的固定调查流程，通过允许的 MCP/native 工具取证，逐阶段反馈并输出报告 | W-01 至 W-04 | MVP-0；工具检查点、串行批次、调查 child、预算失败及流程恢复通过；公开进度不透传内部正文流，fixture 报告不代表业务定型 |
 | MVP-2 | 同一 session 连续对话，忙时排队，流式显示并在刷新后补齐历史 | I-01、I-02 | MVP-1 的对话与工具；后续请求沿用获准历史、队列、取消、SSE/历史合并与账号隔离通过；无输入不续轮，不以压缩或共享回答为前提 |
 
-MVP-1 的调查 child 是程序创建的普通 conversation，不意味着已支持模型 delegate。MVP-2 不含 steer/interrupt，仍可显式取消当前 turn；其能力声明必须反映实际实现。
+MVP-1 的调查 child 是程序创建的普通 conversation；模型委派由后续 add-supervised-delegation 单独交付，不追认到 MVP-1。MVP-2 不含 steer/interrupt，仍可显式取消当前 turn；其能力声明必须反映实际实现。
 
 ## OpenSpec 拆分
 
@@ -34,6 +34,7 @@ MVP-1 的调查 child 是程序创建的普通 conversation，不意味着已支
 | [add-committed-tool-facts](../../openspec/changes/archive/2026-10-26-add-committed-tool-facts/proposal.md) | P1 应用接入补齐 | tool-conversations、workflow-channel | 本机/MCP 工具的已提交事实、结构化状态及有界只读；三语言验收归档 |
 | [add-workflow-end-tool](../../openspec/changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) | P1 应用接入补齐 | workflow-channel | 必备本机 end、自动提示、结构化候选与恢复；依赖工具事实，三语言验收归档 |
 | [correct-missing-workflow-end](../../openspec/changes/archive/2026-10-27-correct-missing-workflow-end/proposal.md) | P1 完成协议补齐 | workflow-channel | 遗漏 end 时沿原预算有限纠正、原子历史与恢复；依赖 end 与工具事实，三语言验收归档 |
+| [add-supervised-delegation](../../openspec/changes/archive/2026-10-27-add-supervised-delegation/proposal.md) | P2 独立特性 | conversation-delegation | 有界递归的 conversation 生命周期、IDLE 观测、ask/send 协调；三语言验收并归档 |
 
 每个 change 包含 proposal、delta specs、design、tasks。P0 实现、故障测试及限定 endpoint 的真实联调已记录并归档；P1 实现和受控场景测试已完成并归档，规格已合并至 `openspec/specs/`；P2 interactive 也已完成技术验收并归档。下游文档齐全不代表依赖已完成，OpenSpec 的制品状态也不执行跨 change 的依赖调度；实施者按本表检查。
 
@@ -52,14 +53,14 @@ P0、P1 和 P2 交互 MVP 已完成审查修复和场景验收，三个 change �
 | 需求 | 优先级 | 候选 change | 前置条件与最小范围 |
 |---|---|---|---|
 | W-06 动态调查计划 | P2 | add-dynamic-investigation-plans | P1；用 fixture 验证规划、阶段 ID、有限修订、进度与恢复；不依赖委派、压缩或 interactive；真实告警规则仍待 D-02 |
-| W-07 受监督委派 | P2 | add-supervised-delegation | P1；名单、出生权限、child 名额、父级收尾；不开放递归和后台执行 |
+| W-07 受监督委派 | P2 | add-supervised-delegation | P1；锁定 targets、出生权限、maxGeneration/maxChildren、父级收尾；有界递归。IDLE 观测挂起原 ToolCall，不自动启动模型轮次 |
 | C-09 endpoint 覆盖 | P2 | extend-byok-protocols | P0；补齐另两种协议及自定义第四种协议验收，不增加 OAuth |
 | C-10 基础 report | P2 | add-usage-reports | P0 已保存的 usage/时间/归属；token 总量和按 channel 平均耗时，查询重新鉴权 |
 | C-11 skill | P2 | add-explicit-skills | P1；固定快照、preloadSkills 与 load_skill、来源检查；不执行脚本 |
 | I-03 插入与明确打断 | P3 | add-steering-and-interruption | P2 交互；输入归属、同 turn 继续、候选竞争与工具/child 收尾 |
 | I-04 手动压缩 | P3 | add-manual-compaction | P2 交互及 W-05；空闲互斥、同 ID 查询，不增加通用操作调度 |
 | I-04/W-08 提前压缩 | P3 | add-background-compaction | W-05；候选、等待者变化、原子采用和 child 清理；交互 channel 启用还依赖 MVP-2 |
-| W-08 ask/send | P3 | add-conversation-communication | 委派及生命周期已验证；同 session、固定快照问答或安全边界投递 |
+| W-08 ask/send | P3 | add-supervised-delegation | 复用既有通信语义；ask 使用模型额度，send 在安全边界投递；问答不替代 IDLE 生命周期观测 |
 | W-08 权限自动分类 | P3 | add-permission-classification | P1 确定性权限与来源；只在上限内辅助判断，不创建授权系统 |
 | W-08 工具批次并行 | P3 | add-parallel-tool-batches | P1 串行结果检查点及有限收尾；可信 parallel 声明，全局许可及失败隔离 |
 | C-12 缓存与估算校正 | P3 | tune-context-cache | P0/P1 稳定上下文与 usage；收益实测，缓存不影响权限和恢复 |

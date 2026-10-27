@@ -263,3 +263,45 @@ cd python && openspec validate --all --strict --no-interactive
 日志为 `/tmp/solaris-python-model-usage-isolated-pytest.log`、`/tmp/solaris-python-model-usage-isolated-default.log`、`/tmp/solaris-python-model-usage-isolated-mcp.log`。隔离首次默认 consumer 因安装 pip 继承 PYTHONPATH 而把源树 egg-info 误认为已安装，随后源码外 import 失败；消费脚本现于安装前清除该变量，双 consumer 均确认实际安装 wheel 后通过。此前共享工作区 MCP consumer 一次 native tool 终态断言失败后重跑通过，未定位为生产缺陷；最终隔离双消费通过。
 
 TS peer 独立审查找到的缺省 usage 确认、缺 requestRef、local close 与 HTTP 授权组合问题均已修正并加入回归。Python owner 只读审查 Rust 的原 attempt 合并、范围投影、冻结字段、协议最终帧及两次基础授权；发现的 fresh request 缺身份绕过已由 Rust owner 改为无条件验证。跨语言共同脚本由父级在最终隔离树独立重跑及登记，当前 specs、归档和提交也由父级完成。这里的包、MCP 和模型均为受控消费，未执行真实 provider、远端 MCP、IAM 或断电验收。
+
+## 2026-10-27：父子 conversation 委派
+
+实现根 [conversation-delegation](../../openspec/specs/conversation-delegation/spec.md)，保持初始包版本 `0.1.0`。workflow/interactive 共用系统创建、观测、取消及 ask/send；Python 使用 ContextVar、独立 child Task/Event 和原存储锁。生命周期只控制直接子项；普通工具权限向下取交集，generation 在提示和提交路径双重限制。接收事实使用独立 inbox 记录，消费状态与内部消息同批保存；公开 interactive 消息保留 senderConversationId，child 历史和 delta 不进入主流。
+
+新增 `tests/test_delegation.py` 15 项受控测试覆盖双模式并行、模型/工具许可均为一的无采样 IDLE、父运行中 send、child ask 等待中的父、深度 2 与最深层伪造创建、权限收紧、child 局部失败与取消、key/容量、close 后原身份和消息恢复、主历史隔离、ask 出生权限限制、内部来源与 submission usage、已终结目标 send 拒绝，ask 回答保存后授权 unknown 的显式恢复不重采样、特权 child 向受限 sibling 发送工具证据的拒绝，以及 ask 首次冻结计入发送方模型额度、额度耗尽不派发模型。full/hot 均拒绝 child 身份、代数、工具上限、期限和已消费 inbox 改写，拒绝后序号不变。
+
+```sh
+cd python
+.venv/bin/python -m pytest -q tests/test_delegation.py
+# 15 passed in 0.83s
+.venv/bin/python -m pytest -q tests
+# 384 passed in 11.09s
+.venv/bin/python scripts/check-package.py
+.venv/bin/python scripts/check-package.py --mcp
+# 两条实际 sdist→wheel、源码外新 venv consumer 均通过
+openspec validate --all --strict --no-interactive
+# native-runtime 与既有两项未发布 change：3 passed
+```
+
+包消费日志为 `/tmp/solaris-python-delegation-package.log`、`/tmp/solaris-python-delegation-package-mcp.log`。两种 wheel consumer 均包含 `scripts/delegation-contract-runner.py` 的 workflow/interactive 场景，只通过公开定义、提交、ToolCall 回执与等待验证；两个 child 请求必须同时到达 gate 才继续，随后沿尚在运行的 ID 等待首次完成并汇总结果。两种模式均输出 children=2、childModelCalls=2、askCalls=1、observeStatuses=[completed,completed]、askAnswer=child summary、createVisibleAtLimit=false、parallel=true。默认安装未带 MCP；MCP consumer 使用可控客户端。这些是本地受控验证，不代表真实 provider、IAM、远端 MCP 或断电验收。
+
+## 2026-10-27：模型身份/usage 与 conversation delegation 合并
+
+在原目录合并 `b99968f` 与可恢复委派快照 `ef00e789`，保留共同基线 `e27bccc` 以来两组功能。冲突保留完整 selected key、wire、冻结 requestRef/owner/purpose/summaryFor、原 `@request` 引用、数值 1.0 语义、choices 先检查和 open→usage 双基础授权；ask 增加自己的冻结来源字段。自动合并出现的两组完全相同 `_base_read/usage` 方法仅保留一份。初次合并全量 385 项通过，新增两个双模式交互测试后最终为 387 项。
+
+输入范围按原 submission 或主 turn 匹配；委派 child 不因独立 turn 漏计，未纳入输入仍为空。workflow/loop 的公开根调查 ref 包含持久监督后代，祖先判断使用一次查询的原 conversationId/turnId 映射及记忆结果，不用仅适用于当前活动父 turn 的执行 helper，不新增持久账本。ask 模型采用目标角色的目录 key，执行/计量归发送方；summaryFor 沿被服务请求归属。interactive 不开放调查 scope，猜 child 内部 key 在两模式均 404。
+
+新测试先复现 interactive 回到初始安全点时合法 main 无 turn，child 期限校验先取 parent.turn 而使 rewind 报 corrupt-session；现仅在原父 turnId 仍匹配时比较期限。两种模式各产生 6 attempt/72 token，两个 selected key 共用同一 wire，ask 按 target key、sender 树计量；仓库回归验证旧快照、rewind、无目录冷开、当前正文撤权但基础读取允许，以及没有 attempt 的缺身份请求在 hot/full/独立完整冷行均 503。坏候选不增加 seq、不改字节；child summary 的投影进入父调查且不重复计数。
+
+```sh
+# 仓库根目录
+PYTHONPATH="$PWD/python/src" python/.venv/bin/python -m pytest -q python/tests
+# 387 passed in 10.40s
+PYTHONPATH="$PWD/python/src" python/.venv/bin/python python/scripts/check-package.py
+PYTHONPATH="$PWD/python/src" python/.venv/bin/python python/scripts/check-package.py --mcp
+# 两条实际 sdist→wheel、源码外新 venv consumer 均通过
+```
+
+最终 runner 保留原 workflow/interactive 的并行创建、IDLE、ask 结果断言，并输出 usage 归一结果：每次 stream 报 input=7/output=3/cacheRead=2，worker 两个 child 加一次 ask 共 3 attempt，ask 10 token，全部尝试/输入缓存覆盖为 1、命中率为 2/7。实际公共根调查与输入统计一致；interactive 不伪造 investigationRef。关闭后以空 providers/channels 重开，禁止协议与凭证调用，完整 usage 一致且查询前后 main.jsonl 字节不变。两种模式也在两条安装 wheel consumer 中实际运行。
+
+证据日志为 `/tmp/solaris-python-merged-delegation-pytest.log`、`/tmp/solaris-python-merged-delegation-package.log` 和 `/tmp/solaris-python-merged-delegation-package-mcp.log`；运行时 SHA256 清单为 `/tmp/solaris-python-merged-delegation-hashes.json`。本语言不提交或归档，父级协调三语言共同验收和提交。版本保持 `0.1.0`；上述模型、IAM 与 MCP 为受控验证，不代表真实外部服务或断电验收。

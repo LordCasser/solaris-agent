@@ -27,7 +27,7 @@ pub(crate) fn request_identity(request: &Value) -> Result<(&str, &str, &str)> {
     model_parts(&request["model"]).map_err(|_| corrupt())?;
     let purpose = request["purpose"]
         .as_str()
-        .filter(|purpose| ["answer", "summary"].contains(purpose))
+        .filter(|purpose| ["answer", "summary", "ask"].contains(purpose))
         .ok_or_else(corrupt)?;
     if !request["owner"].is_object()
         || request["owner"]["submissionId"]
@@ -140,6 +140,28 @@ fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
     (denominator > 0).then(|| numerator as f64 / denominator as f64)
 }
 
+fn in_conversation(records: &Records, owner: &Value, root: &Value) -> bool {
+    let Some(mut key) = owner["conversationKey"].as_str() else {
+        return false;
+    };
+    let mut turn = &owner["turnId"];
+    let mut visited = BTreeSet::new();
+    while visited.insert(key) {
+        if root["key"] == key && root["turn"]["id"] == *turn {
+            return true;
+        }
+        let Some(conversation) = records.get(&format!("conversation:{key}")) else {
+            return false;
+        };
+        let Some(parent) = conversation["parent"]["key"].as_str() else {
+            return false;
+        };
+        key = parent;
+        turn = &conversation["parent"]["turnId"];
+    }
+    false
+}
+
 pub(crate) fn project(records: &Records, seq: u64, options: &UsageOptions) -> Result<Value> {
     if options.investigation_ref.is_some() && options.request_id.is_none()
         || options.request_id.as_ref().is_some_and(String::is_empty)
@@ -162,6 +184,7 @@ pub(crate) fn project(records: &Records, seq: u64, options: &UsageOptions) -> Re
             .filter(|_| reference.starts_with("conversation:"))
             .ok_or_else(missing)?;
         if !["workflow", "loop"].contains(&init["kind"].as_str().unwrap_or_default())
+            || !conversation["parent"].is_null()
             || conversation["ownerSubmissionId"] != input.unwrap()["submissionId"]
         {
             return Err(missing());
@@ -190,6 +213,14 @@ pub(crate) fn project(records: &Records, seq: u64, options: &UsageOptions) -> Re
             .ok_or_else(corrupt)?;
         if init["kind"] == "interactive"
             && !turns.contains(&(submission, owner["turnId"].as_str().ok_or_else(corrupt)?))
+            && !owner["conversationKey"]
+                .as_str()
+                .and_then(|key| records.get(&format!("conversation:{key}")))
+                .is_some_and(|conversation| {
+                    !conversation["parent"].is_null()
+                        && conversation["ownerSubmissionId"] == submission
+                        && conversation["turn"]["id"] == owner["turnId"]
+                })
         {
             return Err(corrupt());
         }
@@ -206,29 +237,21 @@ pub(crate) fn project(records: &Records, seq: u64, options: &UsageOptions) -> Re
         model_parts(&request["model"]).map_err(|_| corrupt())?;
         let purpose = request["purpose"]
             .as_str()
-            .filter(|p| ["answer", "summary"].contains(p))
+            .filter(|p| ["answer", "summary", "ask"].contains(p))
             .ok_or_else(corrupt)?;
         let owner = original_owner(&requests, request)?;
-        let submission = owner["submissionId"]
-            .as_str()
-            .filter(|id| submissions.contains(id))
-            .ok_or_else(corrupt)?;
-        if init["kind"] == "interactive"
-            && !turns.contains(&(submission, owner["turnId"].as_str().ok_or_else(corrupt)?))
-        {
-            return Err(corrupt());
-        }
         let included = input.is_none_or(|input| {
             if init["kind"] == "interactive" {
-                input["turnId"].is_string() && input["turnId"] == owner["turnId"]
+                input["turnId"].is_string()
+                    && (input["submissionId"] == owner["submissionId"]
+                        || input["turnId"] == owner["turnId"])
             } else {
                 input["submissionId"] == owner["submissionId"]
             }
-        }) && options.investigation_ref.as_ref().is_none_or(|reference| {
-            owner["conversationKey"]
-                .as_str()
-                .is_some_and(|key| format!("conversation:{key}") == *reference)
-        });
+        }) && options
+            .investigation_ref
+            .as_ref()
+            .is_none_or(|reference| in_conversation(records, owner, &records[reference]));
         if included {
             totals.push(&attempt)?;
             models.entry(model).or_default().push(&attempt)?;
@@ -387,7 +410,7 @@ mod tests {
             ("two", "sub-two", "b/shared"),
         ] {
             let reference = format!("conversation:{sub}:scan");
-            data.insert(reference.clone(), json!({"ownerSubmissionId":sub}));
+            data.insert(reference.clone(), json!({"key":format!("{sub}:scan"),"turn":{"id":format!("turn-{sub}")},"ownerSubmissionId":sub}));
             push(
                 &mut data,
                 id,

@@ -24,6 +24,7 @@ export type GenerationConfig<I extends Json = Json, O extends Json = Json> = {
 };
 export type GenerationChannel<I extends Json = Json, O extends Json = Json> = GenerationConfig<I, O> & { kind: 'generation' };
 export type ConversationConfig = GenerationConfig['generate'] & { tools?: readonly string[]; modelTools?: readonly string[]; end?: { [key: string]: Json } };
+export type DelegationConfig = { targets:Record<string,ConversationConfig>; maxGeneration:number; maxChildren:number };
 export type ToolFactValue = { value:Json } | { ref:{callRef:string;field:'arguments'|'evidence';bytes:number;sha256:string} };
 export type ToolFact = { investigationRef:string; submissionId:string; callRef:string; name:string; arguments?:ToolFactValue;
   outcome:'succeeded'|'failed'|'not-executed'|'cancelled'|'unknown'; code?:string; evidence?:ToolFactValue; isError?:boolean; commitSeq:number };
@@ -46,6 +47,7 @@ export type WorkflowContext<I extends Json = Json, C extends Json = Json> = {
 export type WorkflowConfig<I extends Json = Json, O extends Json = Json, C extends Json = Json> = {
   name: string; version: string; instructions?: string; knowledge?: { source: string; text: string }[];
   tools?: readonly string[];
+  delegation?: DelegationConfig;
   limits?: GenerationConfig['limits'] & { maxTransitions?: number; maxModelCalls?: number; maxToolCalls?: number; maxToolAttempts?: number; toolTimeoutMs?: number };
   parseInput?: (content: unknown) => I;
   readOutput: (text: string, input: I) => O;
@@ -66,6 +68,7 @@ export type LoopChannel<I extends Json = Json, O extends Json = Json, C extends 
 export type InteractiveConfig = {
   name:string; version:string; instructions?:string; knowledge?:{source:string;text:string}[];
   tools?:readonly string[]; conversation:ConversationConfig;
+  delegation?: DelegationConfig;
   limits?:Omit<NonNullable<WorkflowConfig['limits']>,'maxTransitions'> & {maxQueuedInputs?:number};
 };
 export type InteractiveChannel = InteractiveConfig & {kind:'interactive'};
@@ -107,7 +110,7 @@ export type InputView = {
   error?: { code: string; message: string };
 };
 export type InputResult = { status: 'completed'; output: Json } | { status: 'failed' | 'cancelled'|'discarded'; code: string };
-export type PublicMessage = {messageId:string;turnId:string;position:{commitSeq:number;index:number};role:'user'|'assistant'|'tool';content:string};
+export type PublicMessage = {messageId:string;turnId:string;position:{commitSeq:number;index:number};role:'user'|'assistant'|'tool';content:string;senderConversationId?:string};
 export type PartialMessage = {turnId:string;requestRef:string;attempt:number;messageId:string;text:string};
 export type WatchEvent = { type: 'snapshot' | 'progress' | 'result'|'message'|'delta'; input: InputView;
   partial?:PartialMessage|null; message?:PublicMessage; delta?:Omit<PartialMessage,'text'> & {text:string;sequence:number};

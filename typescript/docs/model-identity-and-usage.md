@@ -18,7 +18,7 @@ Chat Completions 只在非空 usage 且 `choices=[]` 的明确计量块中确认
 
 `Session.usage({requestId?,investigationRef?})` 与 `GET /channels/{channel}/sessions/{sessionId}/usage` 返回相同 scope/snapshot/totals/byModel/byPurpose。未知查询字段、缺少调查所需 requestId 为 `400 invalid-usage-scope`；范围缺失或不匹配为 `404 usage-scope-not-found`；任何求和超过安全整数上限为 `503 usage-overflow`。未知值显式为 null，分组按 UTF-8 字节序。具体 Metric、命中率和覆盖定义由根合同维护。
 
-Journal State 用共享 RecordTree 保存从原提交写集派生的 request/attempt/input/调查关联。它只引用原不可变事实，不存总量、不另持久化；冷打开从完整 JSONL 同一路重建，候选及索引在整行写完后一起发布。rewind 保留所有物理分支的真实 attempt；每次统计遍历事实集合一次，不扫描各 head 的历史前缀。loop 通过原记录前缀绑定每轮 submission；摘要按 summaryFor 归属，interactive 按 included turn 绑定，queued/discarded 未纳入输入为空。
+Journal State 用共享 RecordTree 保存从原提交写集派生的 request/attempt/input/调查关联。它只引用原不可变事实，不存总量、不另持久化；冷打开从完整 JSONL 同一路重建，候选及索引在整行写完后一起发布。rewind 保留所有物理分支的真实 attempt；每次统计遍历事实集合一次，不扫描各 head 的历史前缀。loop 通过原记录前缀绑定每轮 submission；摘要按 summaryFor 归属。委派请求保留原外部 submission；ask 的模型身份来自目标配置，计量归发送方。调查范围从出生时保存的 conversationId 与祖先 CID 纳入整棵监督子树，不查当前父 turn 或重扫各历史 head。公开 investigationRef 只接纳程序创建的根调查；内部 child key 或 conversationId 不成为用量查询别名。interactive 按原 submission 或 included 主 turn 绑定，queued/discarded 未纳入输入为空，仍不接受 investigationRef。
 
 读取在 await 授权前同时捕获索引和 commitSeq，交付前复核当前 session 所有权、基础 read（sources 为空且不携 model）和关闭/存储状态。不会遍历证据读取权、加载正文附件、解析凭证、恢复业务或修复尾部；原 JSONL 完整性校验保留。
 

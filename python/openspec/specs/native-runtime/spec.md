@@ -241,3 +241,24 @@ Python SHALL 在原 attempt 上原子合并五字段 usage 和 finalFields；整
 #### Scenario: 范围与源码外消费
 - **WHEN** SDK/HTTP 查询整个 session、输入或实际调查 ref
 - **THEN** 返回共同字段与明确错误；父子/摘要不重复累计，默认包及 MCP consumer 均通过公开入口读取原事实
+
+### Requirement: Python 父子 conversation 使用原持久执行边界
+
+Python SHALL 实现根 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md) 合同，使用 `ContextVar` 绑定一次调查的 conversation/turn，不以 session 全局可变 current 指针区分并发子项。每个活动 child 由独立 `asyncio.Task` 推进，持久身份、出生权限和创建回执仍由原 Journal 批次保存；临时 Task/Event 不承担恢复事实。父调查和 interactive 主 turn SHALL 复用同一执行循环、系统 ToolCall、请求 attempt 和原 submission 的 usage。
+
+#### Scenario: 单许可 IDLE 与局部停止
+- **WHEN** 父调查等待子项且模型/外部工具容量均为一，或某 child 失败/取消
+- **THEN** Event 等待不占模型/外部工具许可、不产生新采样；ContextVar 将局部停止限于该 child 子树，父级和兄弟继续有效
+
+#### Scenario: 并发接收和终态竞争
+- **WHEN** sender 在目标采样或收尾时发送内部消息
+- **THEN** 原 callRef 的独立 inbox 接收记录与 accepted 回执同批保存，接收记录不会被旧 conversation 快照覆盖；安全边界将消息及 consumed 状态同批提交，终态在同一存储锁内复查待收消息
+
+#### Scenario: 冻结问答与恢复
+- **WHEN** ask 针对正在等待的父项或已终结 child，之后发生 close 或授权未知
+- **THEN** 问答使用独立无工具冻结请求，检查原上下文与嵌套 ask 的证据读取权和调用方出生工具上限；显式恢复沿原 request/call/inbox 继续，不重复已保存回答或闭合工具
+
+
+#### Scenario: 委派计量与历史父身份
+- **WHEN** 子项拥有独立 turn，发送方 ask 使用另一目标角色，或主 turn 在后续输入及 rewind 中变化
+- **THEN** 输入按原 submission 或主 turn 关联真实 attempt，公共根调查包含持久监督后代；ask 采用目标 selected key 并归发送方，摘要沿 summaryFor 归属，旧父关系不由当前活动 turn 重新推断；child 内部 key 不开放 usage scope

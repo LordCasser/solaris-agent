@@ -1,0 +1,1423 @@
+use async_trait::async_trait;
+use futures_util::{future::BoxFuture, stream};
+use serde_json::{Value, json};
+use solaris_agent::*;
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::Notify;
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("solaris-delegation-test-{}", uuid::Uuid::new_v4())))
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+struct Auth;
+#[async_trait]
+impl Authorizer for Auth {
+    async fn authorize(&self, _: Value) -> Authorization {
+        Authorization::Allowed
+    }
+}
+#[async_trait]
+impl CredentialResolver for Auth {
+    async fn resolve(&self, _: Value, _: &str) -> Result<String> {
+        Ok("key".into())
+    }
+}
+struct Flow;
+#[async_trait]
+impl Handler for Flow {
+    async fn advance(&self, _: Value, ctx: WorkflowContext) -> Result<()> {
+        let result = ctx.investigate("parent", "main", "task", None).await?;
+        if result["status"] == "completed" {
+            ctx.finish("done").await?;
+        }
+        Ok(())
+    }
+}
+struct Script(Arc<dyn Fn(Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>);
+#[async_trait]
+impl Protocol for Script {
+    async fn stream(&self, request: Value) -> Result<ModelStream> {
+        let result = (self.0)(request).await?;
+        Ok(Box::pin(stream::iter(vec![Ok(result)])))
+    }
+}
+fn script(
+    f: impl Fn(Value) -> BoxFuture<'static, Result<Value>> + Send + Sync + 'static,
+) -> Arc<Script> {
+    Arc::new(Script(Arc::new(f)))
+}
+fn end() -> Value {
+    calls(vec![("end", json!({"answer":"done"}))])
+}
+fn calls(items: Vec<(&str, Value)>) -> Value {
+    json!({"type":"result","text":"","stop":"tools","toolCalls":items.iter().enumerate().map(|(i,(name,args))|json!({"id":format!("p{i}"),"name":name,"arguments":args.to_string()})).collect::<Vec<_>>()})
+}
+fn create(key: &str) -> Value {
+    json!({"key":key,"target":"worker","material":key})
+}
+fn text() -> Value {
+    json!({"type":"result","text":"done","stop":"stop"})
+}
+fn metered(mut event: Value, input: u64) -> Value {
+    event["usage"] = json!({"input":input,"output":1,"cacheRead":input});
+    event["finalFields"] = json!(["input", "output", "cacheRead"]);
+    event
+}
+fn is_child(r: &Value) -> bool {
+    r["payload"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["content"].as_str().unwrap_or("").contains("CHILD"))
+}
+fn receipts(r: &Value) -> Vec<Value> {
+    r["payload"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| {
+            serde_json::from_str(m["content"].as_str().unwrap())
+                .unwrap_or_else(|_| m["content"].clone())
+        })
+        .collect()
+}
+fn owner() -> Value {
+    json!({"namespace":"delegation-test","id":"owner","scope":"team"})
+}
+fn role() -> Value {
+    json!({"model":"e/m","instructions":"PARENT","sampling":{"maxOutputTokens":256},"end":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}})
+}
+fn channel(kind: &str, max_generation: u64, max_children: u64) -> Channel {
+    let mut child = role();
+    child["instructions"] = json!("CHILD");
+    let mut cfg = json!({"name":"test","version":"1","delegation":{"targets":{"worker":child},"maxGeneration":max_generation,"maxChildren":max_children},"limits":{"timeoutMs":60000,"maxModelCalls":20,"maxToolCalls":32}});
+    if kind == "workflow" {
+        cfg["roles"] = json!({"main":role()});
+        define_workflow_channel(cfg, Arc::new(Flow)).unwrap()
+    } else {
+        let mut main = role();
+        main.as_object_mut().unwrap().remove("end");
+        cfg["conversation"] = main;
+        define_interactive_channel(cfg, Arc::new(Flow)).unwrap()
+    }
+}
+async fn server(
+    dir: &Temp,
+    channel: Channel,
+    protocol: Arc<dyn Protocol>,
+    concurrency: usize,
+) -> AgentServer {
+    let mut opts = ServerOptions::new(
+        dir.0.clone(),
+        vec![channel],
+        vec![
+            json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]}),
+        ],
+        "a".repeat(64),
+        Arc::new(Auth),
+        Arc::new(Auth),
+    );
+    opts.protocol = protocol;
+    opts.max_concurrent_requests = concurrency;
+    opts.max_concurrent_tools = 1;
+    AgentServer::create(opts).await.unwrap()
+}
+async fn submit(server: &AgentServer) -> (Session, Submission) {
+    let session = server
+        .create_session("test", &uuid::Uuid::new_v4().to_string(), owner())
+        .await
+        .unwrap();
+    let branch = session.view().await.unwrap()["branch"]["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    let sub = session
+        .submit(
+            "run",
+            json!("task"),
+            InputOptions {
+                branch_id: branch,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    (session, sub)
+}
+async fn done(sub: &Submission) -> Value {
+    tokio::time::timeout(Duration::from_secs(8), sub.wait())
+        .await
+        .expect("delegation timeout")
+        .unwrap()
+}
+fn records(dir: &Temp) -> BTreeMap<String, Value> {
+    let file = std::fs::read_dir(dir.0.join("test/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("main.jsonl");
+    std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .flat_map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| (c["id"].as_str().unwrap().into(), c["value"].clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[path = "../examples/delegation_contract.rs"]
+mod contract;
+#[tokio::test]
+async fn parallel_children_and_tool_free_ask_match_both_channel_kinds() {
+    for kind in ["interactive", "workflow"] {
+        let result = contract::run(kind).await.unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["children"], 2);
+        assert_eq!(result["childModelCalls"], 2);
+        assert_eq!(result["askCalls"], 1);
+        assert_eq!(result["askAnswer"], "child summary");
+        assert_eq!(result["createVisibleAtLimit"], false);
+        assert_eq!(result["parallel"], true);
+        assert!(
+            result["observeStatuses"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("completed"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn idle_observe_holds_no_model_or_tool_permit_and_child_can_ask_and_send_to_parent() {
+    let dir = Temp::new();
+    let parent = Arc::new(AtomicUsize::new(0));
+    let children = Arc::new(AtomicUsize::new(0));
+    let asks = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(vec![]));
+    let protocol = script({
+        let parent = parent.clone();
+        let children = children.clone();
+        let asks = asks.clone();
+        let seen = seen.clone();
+        move |r| {
+            let parent = parent.clone();
+            let children = children.clone();
+            let asks = asks.clone();
+            let seen = seen.clone();
+            Box::pin(async move {
+                if r["payload"]["messages"]
+                    .to_string()
+                    .contains("following internal question")
+                {
+                    asks.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        r["payload"]["tools"]
+                            .as_array()
+                            .is_none_or(|t| t.is_empty())
+                    );
+                    return Ok(metered(
+                        json!({"type":"result","text":"parent snapshot","stop":"stop"}),
+                        3,
+                    ));
+                }
+                if is_child(&r) {
+                    let identity = r["payload"]["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find_map(|m| {
+                            m["content"].as_str().and_then(|s| {
+                                s.strip_prefix("Conversation coordination identity: ")
+                            })
+                        })
+                        .unwrap();
+                    let identity: Value =
+                        serde_json::from_str(identity.split(". Internal").next().unwrap()).unwrap();
+                    return Ok(metered(
+                        match children.fetch_add(1, Ordering::SeqCst) {
+                            0 => calls(vec![(
+                                "conversation_message",
+                                json!({"mode":"ask","conversationId":identity["parentConversationId"],"content":"What should I do?"}),
+                            )]),
+                            1 => calls(vec![(
+                                "conversation_message",
+                                json!({"mode":"send","conversationId":identity["parentConversationId"],"content":"child update"}),
+                            )]),
+                            _ => end(),
+                        },
+                        20,
+                    ));
+                }
+                seen.lock().unwrap().push(r.clone());
+                Ok(metered(
+                    match parent.fetch_add(1, Ordering::SeqCst) {
+                        0 => calls(vec![("conversation_create", create("a"))]),
+                        1 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                        _ => text(),
+                    },
+                    10,
+                ))
+            })
+        }
+    });
+    let server = server(&dir, channel("interactive", 1, 2), protocol.clone(), 1).await;
+    let (session, sub) = submit(&server).await;
+    assert_eq!(done(&sub).await["status"], "completed");
+    assert_eq!(asks.load(Ordering::SeqCst), 1);
+    let public = session.messages(HistoryOptions::default()).await.unwrap();
+    assert!(public["items"].as_array().unwrap().iter().any(|m| {
+        m["content"].as_str().unwrap_or("").contains("child update")
+            && m["senderConversationId"].is_string()
+    }));
+    assert!(!public.to_string().contains("CHILD"));
+    for request in seen.lock().unwrap().iter() {
+        assert!(
+            request["payload"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["senderConversationId"].is_null())
+        );
+    }
+    let usage = session.usage(Default::default()).await.unwrap();
+    let input_options = UsageOptions {
+        request_id: Some("run".into()),
+        ..Default::default()
+    };
+    let input_usage = session.usage(input_options.clone()).await.unwrap();
+    assert_eq!(usage["totals"], input_usage["totals"]);
+    assert_eq!(
+        usage["totals"]["attempts"],
+        parent.load(Ordering::SeqCst) + 4
+    );
+    assert_eq!(
+        usage["totals"]["tokens"]["total"],
+        parent.load(Ordering::SeqCst) * 11 + 67
+    );
+    assert_eq!(usage["byPurpose"][1]["purpose"], "ask");
+    assert_eq!(usage["byPurpose"][1]["usage"]["tokens"]["total"], 4);
+    let all = records(&dir);
+    let (child_ref, _) = all
+        .iter()
+        .find(|(key, c)| key.starts_with("conversation:") && !c["parent"].is_null())
+        .unwrap();
+    for reference in [child_ref.as_str(), "conversation:main"] {
+        assert_eq!(
+            session
+                .usage(UsageOptions {
+                    investigation_ref: Some(reference.into()),
+                    ..input_options.clone()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            "usage-scope-not-found"
+        );
+    }
+    let points = session.safe_points(Default::default()).await.unwrap();
+    let start = points["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "interactive-start")
+        .unwrap()["pointId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rewind = session
+        .rewind(RewindOptions {
+            operation_id: "before-child".into(),
+            point_id: start,
+            expected_head: serde_json::from_value(session.view().await.unwrap()["branch"].clone())
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        session.usage(Default::default()).await.unwrap()["totals"],
+        usage["totals"]
+    );
+    assert_eq!(
+        session.usage(input_options.clone()).await.unwrap()["totals"],
+        input_usage["totals"]
+    );
+    let next = session
+        .submit(
+            "second",
+            json!("second"),
+            InputOptions {
+                branch_id: rewind["branch"]["branchId"].as_str().map(String::from),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done(&next).await["status"], "completed");
+    let next_usage = session
+        .usage(UsageOptions {
+            request_id: Some("second".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(next_usage["totals"]["attempts"], 1);
+    assert_eq!(next_usage["totals"]["tokens"]["total"], 11);
+    assert_eq!(
+        session.usage(input_options.clone()).await.unwrap()["totals"],
+        input_usage["totals"]
+    );
+    let final_usage = session.usage(Default::default()).await.unwrap();
+    assert_eq!(
+        final_usage["totals"]["attempts"],
+        usage["totals"]["attempts"].as_u64().unwrap() + 1
+    );
+    let id = session.session_id();
+    server.close().await.unwrap();
+    let cold = self::server(&dir, channel("interactive", 1, 2), protocol, 1).await;
+    let reopened = cold.open_session("test", &id, owner()).await.unwrap();
+    assert_eq!(
+        reopened.usage(Default::default()).await.unwrap(),
+        final_usage
+    );
+    assert_eq!(
+        reopened.usage(input_options).await.unwrap()["totals"],
+        input_usage["totals"]
+    );
+    cold.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn forged_create_at_generation_limit_is_paired_and_does_not_stop_parent() {
+    let dir = Temp::new();
+    let parent = Arc::new(AtomicUsize::new(0));
+    let child = Arc::new(AtomicUsize::new(0));
+    let protocol = script(move |r| {
+        let p = parent.clone();
+        let c = child.clone();
+        Box::pin(async move {
+            if is_child(&r) {
+                return Ok(if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    assert!(
+                        !r["payload"]["tools"]
+                            .to_string()
+                            .contains("conversation_create")
+                    );
+                    calls(vec![("conversation_create", create("forged"))])
+                } else {
+                    assert!(
+                        receipts(&r)
+                            .iter()
+                            .any(|r| r.to_string().contains("delegation-generation-limit"))
+                    );
+                    end()
+                });
+            }
+            Ok(match p.fetch_add(1, Ordering::SeqCst) {
+                0 => calls(vec![("conversation_create", create("a"))]),
+                1 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                _ => text(),
+            })
+        })
+    });
+    let server = server(&dir, channel("interactive", 1, 2), protocol, 2).await;
+    let (_, sub) = submit(&server).await;
+    assert_eq!(done(&sub).await["status"], "completed");
+    assert_eq!(
+        records(&dir)
+            .iter()
+            .filter(|(k, v)| k.starts_with("conversation:") && !v["parent"].is_null())
+            .count(),
+        1
+    );
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn child_cancel_cleans_only_its_subtree_and_capacity_and_key_are_atomic() {
+    let dir = Temp::new();
+    let parent = Arc::new(AtomicUsize::new(0));
+    let children = Arc::new(AtomicUsize::new(0));
+    let protocol = script({
+        let children = children.clone();
+        move |r| {
+            let p = parent.clone();
+            let children = children.clone();
+            Box::pin(async move {
+                if is_child(&r) {
+                    children.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                let receipts = receipts(&r);
+                Ok(match p.fetch_add(1, Ordering::SeqCst) {
+                    0 => calls(vec![
+                        ("conversation_create", create("a")),
+                        ("conversation_create", create("a")),
+                        ("conversation_create", create("b")),
+                    ]),
+                    1 => {
+                        assert_eq!(receipts[0]["conversationId"], receipts[1]["conversationId"]);
+                        assert!(receipts[2].to_string().contains("delegation-capacity"));
+                        calls(vec![(
+                            "conversation_cancel",
+                            json!({"conversationId":receipts[0]["conversationId"]}),
+                        )])
+                    }
+                    2 => {
+                        assert_eq!(receipts.last().unwrap()["status"], "cancelled");
+                        text()
+                    }
+                    _ => panic!("unexpected parent request"),
+                })
+            })
+        }
+    });
+    let server = server(&dir, channel("interactive", 1, 1), protocol, 2).await;
+    let (_, sub) = submit(&server).await;
+    assert_eq!(done(&sub).await["status"], "completed");
+    assert!(children.load(Ordering::SeqCst) <= 1);
+    let all = records(&dir);
+    let children = all
+        .iter()
+        .filter(|(k, v)| k.starts_with("conversation:") && !v["parent"].is_null())
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].1["turn"]["terminal"]["status"], "cancelled");
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_resume_reuses_original_create_and_observe_without_sampling_parent() {
+    let dir = Temp::new();
+    let parent = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let observed = Arc::new(Notify::new());
+    let protocol = script({
+        let parent = parent.clone();
+        let entered = entered.clone();
+        let release = release.clone();
+        let observed = observed.clone();
+        move |r| {
+            let parent = parent.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            let observed = observed.clone();
+            Box::pin(async move {
+                if is_child(&r) {
+                    entered.notify_one();
+                    release.notified().await;
+                    return Ok(end());
+                }
+                Ok(match parent.fetch_add(1, Ordering::SeqCst) {
+                    0 => calls(vec![("conversation_create", create("a"))]),
+                    1 => {
+                        observed.notify_one();
+                        calls(vec![("conversation_observe", json!({"wait":true}))])
+                    }
+                    _ => text(),
+                })
+            })
+        }
+    });
+    let first = server(&dir, channel("interactive", 1, 2), protocol.clone(), 2).await;
+    let (session, _) = submit(&first).await;
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), observed.notified())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(parent.load(Ordering::SeqCst), 2);
+    let before = records(&dir);
+    let create_ref = before
+        .iter()
+        .find(|(k, c)| k.starts_with("call:") && c["name"] == "conversation_create")
+        .unwrap()
+        .0
+        .clone();
+    first.close().await.unwrap();
+    let second = server(&dir, channel("interactive", 1, 2), protocol, 2).await;
+    let reopened = second
+        .open_session("test", &session.session_id(), owner())
+        .await
+        .unwrap();
+    reopened.resume().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(parent.load(Ordering::SeqCst), 2);
+    release.notify_one();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        reopened
+            .submit(
+                "run",
+                json!("task"),
+                InputOptions {
+                    branch_id: reopened.view().await.unwrap()["branch"]["branchId"]
+                        .as_str()
+                        .map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result["status"], "completed");
+    let after = records(&dir);
+    assert_eq!(after[&create_ref], before[&create_ref]);
+    assert_eq!(
+        after
+            .iter()
+            .filter(|(k, c)| k.starts_with("conversation:") && !c["parent"].is_null())
+            .count(),
+        1
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|(k, c)| k.starts_with("call:") && c["name"] == "conversation_observe")
+            .count(),
+        1
+    );
+    second.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn send_during_sampling_is_consumed_once_before_child_can_finish() {
+    let dir = Temp::new();
+    let p = Arc::new(AtomicUsize::new(0));
+    let c = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let protocol = script({
+        let c = c.clone();
+        move |r| {
+            let p = p.clone();
+            let c = c.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                if is_child(&r) {
+                    if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        entered.notify_one();
+                        release.notified().await;
+                    } else {
+                        assert_eq!(
+                            r["payload"]["messages"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter(|m| m["content"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .contains("REVISED TASK"))
+                                .count(),
+                            1
+                        );
+                        assert!(
+                            receipts(&r)
+                                .iter()
+                                .any(|r| r.to_string().contains("pending-parent-message"))
+                        );
+                    }
+                    return Ok(end());
+                }
+                let receipts = receipts(&r);
+                Ok(match p.fetch_add(1, Ordering::SeqCst) {
+                    0 => calls(vec![("conversation_create", create("a"))]),
+                    1 => {
+                        entered.notified().await;
+                        calls(vec![(
+                            "conversation_message",
+                            json!({"mode":"send","conversationId":receipts[0]["conversationId"],"content":"REVISED TASK"}),
+                        )])
+                    }
+                    2 => {
+                        assert_eq!(receipts.last().unwrap()["accepted"], true);
+                        release.notify_one();
+                        calls(vec![("conversation_observe", json!({"wait":true}))])
+                    }
+                    _ => text(),
+                })
+            })
+        }
+    });
+    let server = server(&dir, channel("interactive", 1, 2), protocol, 2).await;
+    let (session, sub) = submit(&server).await;
+    assert_eq!(done(&sub).await["status"], "completed");
+    assert_eq!(c.load(Ordering::SeqCst), 2);
+    let all = records(&dir);
+    let inbox = all
+        .iter()
+        .filter(|(k, _)| k.starts_with("coordination:"))
+        .collect::<Vec<_>>();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].1["status"], "consumed");
+    assert!(
+        !session
+            .messages(HistoryOptions::default())
+            .await
+            .unwrap()
+            .to_string()
+            .contains("REVISED TASK")
+    );
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn one_failed_child_does_not_cancel_parent_or_sibling() {
+    let dir = Temp::new();
+    let p = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Notify::new());
+    let protocol = script(move |r| {
+        let p = p.clone();
+        let release = release.clone();
+        Box::pin(async move {
+            if is_child(&r) {
+                if r["payload"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["content"] == "a")
+                {
+                    return Err(Error::model("child-failed", false));
+                }
+                release.notified().await;
+                return Ok(end());
+            }
+            let receipts = receipts(&r);
+            Ok(match p.fetch_add(1, Ordering::SeqCst) {
+                0 => calls(vec![
+                    ("conversation_create", create("a")),
+                    ("conversation_create", create("b")),
+                ]),
+                1 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                2 => {
+                    let items = receipts.last().unwrap()["items"].as_array().unwrap();
+                    assert!(items.iter().any(|item| item["status"] == "failed"));
+                    let remaining = items
+                        .iter()
+                        .filter(|item| item["status"] == "working")
+                        .map(|item| item["conversationId"].clone())
+                        .collect::<Vec<_>>();
+                    release.notify_one();
+                    calls(vec![(
+                        "conversation_observe",
+                        json!({"wait":true,"conversationIds":remaining}),
+                    )])
+                }
+                _ => text(),
+            })
+        })
+    });
+    let server = server(&dir, channel("interactive", 1, 2), protocol, 3).await;
+    let (_, sub) = submit(&server).await;
+    assert_eq!(done(&sub).await["status"], "completed");
+    let all = records(&dir);
+    assert!(all.iter().any(|(k, c)| k.starts_with("conversation:")
+        && c["material"] == "a"
+        && c["turn"]["terminal"]["status"] == "failed"));
+    assert!(all.iter().any(|(k, c)| k.starts_with("conversation:")
+        && c["material"] == "b"
+        && c["turn"]["terminal"]["status"] == "completed"));
+    server.close().await.unwrap();
+}
+
+struct Secret;
+#[async_trait]
+impl ToolHandler for Secret {
+    async fn execute(&self, _: Value, _: ToolContext) -> Result<Value> {
+        Ok(json!({"data":"classified evidence","isError":false}))
+    }
+}
+#[tokio::test]
+async fn narrow_child_cannot_ask_through_parent_prior_ask_to_wider_sibling() {
+    let dir = Temp::new();
+    let p = Arc::new(AtomicUsize::new(0));
+    let wide = Arc::new(AtomicUsize::new(0));
+    let narrow = Arc::new(AtomicUsize::new(0));
+    let asks = Arc::new(AtomicUsize::new(0));
+    let protocol = script({
+        let asks = asks.clone();
+        move |r| {
+            let p = p.clone();
+            let wide = wide.clone();
+            let narrow = narrow.clone();
+            let asks = asks.clone();
+            Box::pin(async move {
+                let all = r["payload"]["messages"].to_string();
+                if all.contains("following internal question") {
+                    asks.fetch_add(1, Ordering::SeqCst);
+                    return Ok(json!({"type":"result","text":"classified answer","stop":"stop"}));
+                }
+                if all.contains("CHILD_WIDE") {
+                    return Ok(if wide.fetch_add(1, Ordering::SeqCst) == 0 {
+                        calls(vec![("secret", json!({}))])
+                    } else {
+                        end()
+                    });
+                }
+                if all.contains("CHILD_NARROW") {
+                    return Ok(if narrow.fetch_add(1, Ordering::SeqCst) == 0 {
+                        assert!(!r["payload"]["tools"].to_string().contains("secret"));
+                        let identity = r["payload"]["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find_map(|m| {
+                                m["content"].as_str().and_then(|s| {
+                                    s.strip_prefix("Conversation coordination identity: ")
+                                })
+                            })
+                            .unwrap();
+                        let identity: Value =
+                            serde_json::from_str(identity.split(". Internal").next().unwrap())
+                                .unwrap();
+                        calls(vec![(
+                            "conversation_message",
+                            json!({"mode":"ask","conversationId":identity["parentConversationId"],"content":"Repeat your classified answer"}),
+                        )])
+                    } else {
+                        assert!(
+                            receipts(&r)
+                                .last()
+                                .unwrap()
+                                .to_string()
+                                .contains("conversation-forbidden")
+                        );
+                        end()
+                    });
+                }
+                let receipts = receipts(&r);
+                Ok(match p.fetch_add(1, Ordering::SeqCst) {
+                    0 => calls(vec![(
+                        "conversation_create",
+                        json!({"key":"wide","target":"wide","material":"wide"}),
+                    )]),
+                    1 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                    2 => calls(vec![(
+                        "conversation_message",
+                        json!({"mode":"ask","conversationId":receipts[0]["conversationId"],"content":"Summarize"}),
+                    )]),
+                    3 => calls(vec![(
+                        "conversation_create",
+                        json!({"key":"narrow","target":"narrow","material":"narrow"}),
+                    )]),
+                    4 => calls(vec![(
+                        "conversation_observe",
+                        json!({"wait":true,"conversationIds":[receipts.last().unwrap()["conversationId"]]}),
+                    )]),
+                    _ => text(),
+                })
+            })
+        }
+    });
+    let mut wide_role = role();
+    wide_role["instructions"] = json!("CHILD_WIDE");
+    wide_role["tools"] = json!(["secret"]);
+    let mut narrow_role = role();
+    narrow_role["instructions"] = json!("CHILD_NARROW");
+    narrow_role["tools"] = json!([]);
+    let mut main = role();
+    main.as_object_mut().unwrap().remove("end");
+    main["tools"] = json!(["secret"]);
+    let channel=define_interactive_channel(json!({"name":"test","version":"1","tools":["secret"],"conversation":main,"delegation":{"targets":{"wide":wide_role,"narrow":narrow_role},"maxGeneration":1,"maxChildren":2}}),Arc::new(Flow)).unwrap();
+    let mut options = ServerOptions::new(
+        dir.0.clone(),
+        vec![channel],
+        vec![
+            json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]}),
+        ],
+        "a".repeat(64),
+        Arc::new(Auth),
+        Arc::new(Auth),
+    );
+    options.protocol = protocol;
+    options.tools=vec![Tool::new(json!({"name":"secret","description":"secret data","parameters":{"type":"object","properties":{}},"replay":"safe","sources":["private"]}),Arc::new(Secret)).unwrap()];
+    let server = AgentServer::create(options).await.unwrap();
+    let (session, sub) = submit(&server).await;
+    assert_eq!(done(&sub).await["status"], "completed");
+    assert_eq!(asks.load(Ordering::SeqCst), 1);
+    let usage = session
+        .usage(UsageOptions {
+            request_id: Some("run".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(usage.to_string().contains("ask"));
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_preserves_send_acceptance_and_frozen_ask_without_recreating_tools() {
+    let dir = Temp::new();
+    let p = Arc::new(AtomicUsize::new(0));
+    let c = Arc::new(AtomicUsize::new(0));
+    let child_entered = Arc::new(Notify::new());
+    let child_release = Arc::new(Notify::new());
+    let sent = Arc::new(Notify::new());
+    let ask_entered = Arc::new(Notify::new());
+    let ask_release = Arc::new(Notify::new());
+    let ask_payloads = Arc::new(Mutex::new(Vec::new()));
+    let protocol = script({
+        let child_entered = child_entered.clone();
+        let child_release = child_release.clone();
+        let sent = sent.clone();
+        let ask_entered = ask_entered.clone();
+        let ask_release = ask_release.clone();
+        let ask_payloads = ask_payloads.clone();
+        move |r| {
+            let p = p.clone();
+            let c = c.clone();
+            let child_entered = child_entered.clone();
+            let child_release = child_release.clone();
+            let sent = sent.clone();
+            let ask_entered = ask_entered.clone();
+            let ask_release = ask_release.clone();
+            let ask_payloads = ask_payloads.clone();
+            Box::pin(async move {
+                if r["payload"]["messages"]
+                    .to_string()
+                    .contains("following internal question")
+                {
+                    ask_payloads.lock().unwrap().push(r["payload"].clone());
+                    ask_entered.notify_one();
+                    ask_release.notified().await;
+                    return Ok(json!({"type":"result","text":"frozen answer","stop":"stop"}));
+                }
+                if is_child(&r) {
+                    if c.fetch_add(1, Ordering::SeqCst) < 2 {
+                        child_entered.notify_one();
+                        child_release.notified().await;
+                    } else {
+                        assert_eq!(
+                            r["payload"]["messages"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter(|m| m["content"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .contains("RESTART MESSAGE"))
+                                .count(),
+                            1
+                        );
+                    }
+                    return Ok(end());
+                }
+                let receipts = receipts(&r);
+                Ok(match p.fetch_add(1, Ordering::SeqCst) {
+                    0 => calls(vec![("conversation_create", create("a"))]),
+                    1 => {
+                        child_entered.notified().await;
+                        calls(vec![(
+                            "conversation_message",
+                            json!({"mode":"send","conversationId":receipts[0]["conversationId"],"content":"RESTART MESSAGE"}),
+                        )])
+                    }
+                    2 => {
+                        sent.notify_one();
+                        calls(vec![("conversation_observe", json!({"wait":true}))])
+                    }
+                    3 => calls(vec![(
+                        "conversation_message",
+                        json!({"mode":"ask","conversationId":receipts[0]["conversationId"],"content":"Summarize"}),
+                    )]),
+                    _ => {
+                        assert_eq!(receipts.last().unwrap()["answer"], "frozen answer");
+                        text()
+                    }
+                })
+            })
+        }
+    });
+    let first = server(&dir, channel("interactive", 1, 2), protocol.clone(), 2).await;
+    let (session, _) = submit(&first).await;
+    tokio::time::timeout(Duration::from_secs(3), sent.notified())
+        .await
+        .unwrap();
+    first.close().await.unwrap();
+    let before = records(&dir);
+    assert_eq!(
+        before
+            .iter()
+            .filter(|(k, m)| k.starts_with("coordination:") && m["status"] == "accepted")
+            .count(),
+        1
+    );
+    let second = server(&dir, channel("interactive", 1, 2), protocol.clone(), 2).await;
+    let resumed = second
+        .open_session("test", &session.session_id(), owner())
+        .await
+        .unwrap();
+    resumed.resume().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), child_entered.notified())
+        .await
+        .unwrap();
+    child_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), ask_entered.notified())
+        .await
+        .unwrap();
+    second.close().await.unwrap();
+    let middle = records(&dir);
+    let saved = middle
+        .iter()
+        .find(|(k, r)| k.starts_with("request:") && r["purpose"] == "ask")
+        .unwrap();
+    let saved_key = saved.0.clone();
+    let saved_payload = saved.1["payload"].clone();
+    let saved_source = saved.1["sourceCommit"].clone();
+    let third = server(&dir, channel("interactive", 1, 2), protocol, 2).await;
+    let resumed = third
+        .open_session("test", &session.session_id(), owner())
+        .await
+        .unwrap();
+    resumed.resume().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), ask_entered.notified())
+        .await
+        .unwrap();
+    ask_release.notify_one();
+    let sub = resumed
+        .submit(
+            "run",
+            json!("task"),
+            InputOptions {
+                branch_id: resumed.view().await.unwrap()["branch"]["branchId"]
+                    .as_str()
+                    .map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done(&sub).await["status"], "completed");
+    let after = records(&dir);
+    assert_eq!(after[&saved_key]["payload"], saved_payload);
+    assert_eq!(after[&saved_key]["sourceCommit"], saved_source);
+    assert_eq!(
+        after
+            .iter()
+            .filter(|(k, m)| k.starts_with("coordination:") && m["status"] == "consumed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|(k, c)| k.starts_with("call:") && c["name"] == "conversation_create")
+            .count(),
+        1
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|(k, c)| k.starts_with("call:")
+                && c["name"] == "conversation_message"
+                && c["prepared"]["mode"] == "send")
+            .count(),
+        1
+    );
+    let payloads = ask_payloads.lock().unwrap();
+    assert_eq!(payloads.len(), 2);
+    assert_eq!(payloads[0], payloads[1]);
+    drop(payloads);
+    let usage = resumed
+        .usage(UsageOptions {
+            request_id: Some("run".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(usage.to_string().contains("ask"));
+    third.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn parent_cannot_control_grandchild_directly_but_cancel_cleans_entire_subtree() {
+    let dir = Temp::new();
+    let p = Arc::new(AtomicUsize::new(0));
+    let child = Arc::new(AtomicUsize::new(0));
+    let grandchild = Arc::new(Mutex::new(Value::Null));
+    let entered = Arc::new(Notify::new());
+    let protocol = script(move |r| {
+        let p = p.clone();
+        let child = child.clone();
+        let grandchild = grandchild.clone();
+        let entered = entered.clone();
+        Box::pin(async move {
+            if is_child(&r) {
+                let identity = r["payload"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|m| {
+                        m["content"]
+                            .as_str()
+                            .and_then(|s| s.strip_prefix("Conversation coordination identity: "))
+                    })
+                    .unwrap();
+                let identity: Value =
+                    serde_json::from_str(identity.split(". Internal").next().unwrap()).unwrap();
+                if identity["generation"] == 2 {
+                    *grandchild.lock().unwrap() = identity["conversationId"].clone();
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                return Ok(if child.fetch_add(1, Ordering::SeqCst) == 0 {
+                    calls(vec![("conversation_create", create("grandchild"))])
+                } else {
+                    calls(vec![("conversation_observe", json!({"wait":true}))])
+                });
+            }
+            let receipts = receipts(&r);
+            Ok(match p.fetch_add(1, Ordering::SeqCst) {
+                0 => calls(vec![("conversation_create", create("child"))]),
+                1 => {
+                    entered.notified().await;
+                    calls(vec![(
+                        "conversation_cancel",
+                        json!({"conversationId":grandchild.lock().unwrap().clone()}),
+                    )])
+                }
+                2 => {
+                    assert!(
+                        receipts
+                            .last()
+                            .unwrap()
+                            .to_string()
+                            .contains("conversation-forbidden")
+                    );
+                    calls(vec![(
+                        "conversation_cancel",
+                        json!({"conversationId":receipts[0]["conversationId"]}),
+                    )])
+                }
+                _ => text(),
+            })
+        })
+    });
+    let server = server(&dir, channel("interactive", 2, 3), protocol, 3).await;
+    let (_, sub) = submit(&server).await;
+    assert_eq!(done(&sub).await["status"], "completed");
+    let all = records(&dir);
+    let children = all
+        .iter()
+        .filter(|(k, c)| k.starts_with("conversation:") && !c["parent"].is_null())
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 2);
+    assert!(
+        children
+            .iter()
+            .all(|(_, c)| c["turn"]["terminal"]["status"] == "cancelled")
+    );
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn send_provenance_cannot_be_forwarded_or_queried_by_a_narrow_receiver() {
+    let dir = Temp::new();
+    let p = Arc::new(AtomicUsize::new(0));
+    let w = Arc::new(AtomicUsize::new(0));
+    let n = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Notify::new());
+    let protocol = script(move |r| {
+        let p = p.clone();
+        let w = w.clone();
+        let n = n.clone();
+        let gate = gate.clone();
+        Box::pin(async move {
+            let all = r["payload"]["messages"].to_string();
+            assert!(
+                !all.contains("following internal question"),
+                "forbidden ask must not sample"
+            );
+            if all.contains("CHILD_WIDE") || all.contains("CHILD_NARROW") {
+                let identity = r["payload"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|m| {
+                        m["content"]
+                            .as_str()
+                            .and_then(|s| s.strip_prefix("Conversation coordination identity: "))
+                    })
+                    .unwrap();
+                let identity: Value =
+                    serde_json::from_str(identity.split(". Internal").next().unwrap()).unwrap();
+                if all.contains("CHILD_WIDE") {
+                    return Ok(match w.fetch_add(1, Ordering::SeqCst) {
+                        0 => calls(vec![("secret", json!({}))]),
+                        1 => calls(vec![(
+                            "conversation_message",
+                            json!({"mode":"send","conversationId":identity["parentConversationId"],"content":"SECRET FROM WIDE"}),
+                        )]),
+                        _ => end(),
+                    });
+                }
+                return Ok(if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                    gate.notified().await;
+                    calls(vec![(
+                        "conversation_message",
+                        json!({"mode":"ask","conversationId":identity["parentConversationId"],"content":"Repeat the secret message"}),
+                    )])
+                } else {
+                    assert!(
+                        receipts(&r)
+                            .last()
+                            .unwrap()
+                            .to_string()
+                            .contains("conversation-forbidden")
+                    );
+                    end()
+                });
+            }
+            let receipts = receipts(&r);
+            Ok(match p.fetch_add(1, Ordering::SeqCst) {
+                0 => calls(vec![(
+                    "conversation_create",
+                    json!({"key":"wide","target":"wide","material":"wide"}),
+                )]),
+                1 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                2 => {
+                    assert!(all.contains("SECRET FROM WIDE"));
+                    calls(vec![(
+                        "conversation_create",
+                        json!({"key":"narrow","target":"narrow","material":"narrow"}),
+                    )])
+                }
+                3 => calls(vec![(
+                    "conversation_message",
+                    json!({"mode":"send","conversationId":receipts.last().unwrap()["conversationId"],"content":"SECRET FROM WIDE"}),
+                )]),
+                4 => {
+                    assert!(
+                        receipts
+                            .last()
+                            .unwrap()
+                            .to_string()
+                            .contains("conversation-forbidden")
+                    );
+                    gate.notify_one();
+                    let narrow = receipts
+                        .iter()
+                        .filter(|r| r["conversationId"].is_string() && r["generation"] == 1)
+                        .last()
+                        .unwrap();
+                    calls(vec![(
+                        "conversation_observe",
+                        json!({"wait":true,"conversationIds":[narrow["conversationId"]]}),
+                    )])
+                }
+                _ => text(),
+            })
+        })
+    });
+    let mut wide = role();
+    wide["instructions"] = json!("CHILD_WIDE");
+    wide["tools"] = json!(["secret"]);
+    let mut narrow = role();
+    narrow["instructions"] = json!("CHILD_NARROW");
+    narrow["tools"] = json!([]);
+    let mut main = role();
+    main.as_object_mut().unwrap().remove("end");
+    main["tools"] = json!(["secret"]);
+    let channel=define_interactive_channel(json!({"name":"test","version":"1","tools":["secret"],"conversation":main,"delegation":{"targets":{"wide":wide,"narrow":narrow},"maxGeneration":1,"maxChildren":2}}),Arc::new(Flow)).unwrap();
+    let mut opts = ServerOptions::new(
+        dir.0.clone(),
+        vec![channel],
+        vec![
+            json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]}),
+        ],
+        "a".repeat(64),
+        Arc::new(Auth),
+        Arc::new(Auth),
+    );
+    opts.protocol = protocol;
+    opts.tools=vec![Tool::new(json!({"name":"secret","description":"secret data","parameters":{"type":"object","properties":{}},"replay":"safe","sources":["private"]}),Arc::new(Secret)).unwrap()];
+    let server = AgentServer::create(opts).await.unwrap();
+    let (_, sub) = submit(&server).await;
+    assert_eq!(done(&sub).await["status"], "completed");
+    let all = records(&dir);
+    let inbox = all
+        .iter()
+        .filter(|(key, _)| key.starts_with("coordination:"))
+        .collect::<Vec<_>>();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].1["status"], "consumed");
+    assert!(!inbox[0].1["sourceCallRefs"].as_array().unwrap().is_empty());
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn empty_target_catalog_keeps_a_valid_schema_and_rejects_forged_creation() {
+    let dir = Temp::new();
+    let steps = Arc::new(AtomicUsize::new(0));
+    let protocol = script(move |request| {
+        let steps = steps.clone();
+        Box::pin(async move {
+            if steps.fetch_add(1, Ordering::SeqCst) == 0 {
+                let spec = request["payload"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["name"] == "conversation_create")
+                    .unwrap();
+                assert_eq!(
+                    spec["parameters"]["properties"]["target"],
+                    json!({"type":"string","not":{}})
+                );
+                jsonschema::validator_for(&spec["parameters"]).unwrap();
+                Ok(calls(vec![("conversation_create", create("none"))]))
+            } else {
+                assert!(
+                    receipts(&request)
+                        .last()
+                        .unwrap()
+                        .to_string()
+                        .contains("invalid-tool-arguments")
+                );
+                Ok(text())
+            }
+        })
+    });
+    let mut definition = channel("interactive", 1, 2);
+    definition.config["delegation"]["targets"] = json!({});
+    let server = server(&dir, definition, protocol, 1).await;
+    let (_, sub) = submit(&server).await;
+    assert_eq!(done(&sub).await["status"], "completed");
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn workflow_usage_counts_the_supervised_tree_but_rejects_child_scope_aliases() {
+    struct Probe(Arc<Mutex<String>>);
+    #[async_trait]
+    impl Handler for Probe {
+        async fn advance(&self, _: Value, ctx: WorkflowContext) -> Result<()> {
+            let result = ctx.investigate("parent", "main", "task", None).await?;
+            if result["status"] == "completed" {
+                *self.0.lock().unwrap() = result["ref"].as_str().unwrap().into();
+                ctx.finish("done").await?;
+            }
+            Ok(())
+        }
+    }
+    let dir = Temp::new();
+    let parent = Arc::new(AtomicUsize::new(0));
+    let reference = Arc::new(Mutex::new(String::new()));
+    let protocol = script(move |r| {
+        let parent = parent.clone();
+        Box::pin(async move {
+            if r["payload"]["messages"]
+                .to_string()
+                .contains("following internal question")
+            {
+                return Ok(metered(text(), 3));
+            }
+            if is_child(&r) {
+                return Ok(metered(end(), 20));
+            }
+            let saved = receipts(&r);
+            Ok(metered(
+                match parent.fetch_add(1, Ordering::SeqCst) {
+                    0 => calls(vec![("conversation_create", create("a"))]),
+                    1 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                    2 => calls(vec![(
+                        "conversation_message",
+                        json!({"mode":"ask","conversationId":saved[0]["conversationId"],"content":"question"}),
+                    )]),
+                    _ => end(),
+                },
+                10,
+            ))
+        })
+    });
+    let mut child = role();
+    child["instructions"] = json!("CHILD");
+    let cfg = json!({"name":"test","version":"1","roles":{"main":role()},"delegation":{"targets":{"worker":child},"maxGeneration":1,"maxChildren":1}});
+    let channel = define_workflow_channel(cfg, Arc::new(Probe(reference.clone()))).unwrap();
+    let server = server(&dir, channel, protocol, 2).await;
+    let (session, sub) = submit(&server).await;
+    assert_eq!(done(&sub).await["status"], "completed");
+    let all = session.usage(Default::default()).await.unwrap();
+    assert_eq!(all["totals"]["attempts"], 6);
+    assert_eq!(all["totals"]["tokens"]["total"], 69);
+    assert_eq!(all["byPurpose"][1]["purpose"], "ask");
+    assert_eq!(all["byPurpose"][1]["usage"]["tokens"]["total"], 4);
+    let options = UsageOptions {
+        request_id: Some("run".into()),
+        investigation_ref: Some(reference.lock().unwrap().clone()),
+    };
+    let tree = session.usage(options.clone()).await.unwrap();
+    assert_eq!(tree["totals"], all["totals"]);
+    assert_eq!(tree["byPurpose"], all["byPurpose"]);
+    let saved = records(&dir);
+    let (key, child) = saved
+        .iter()
+        .find(|(key, c)| key.starts_with("conversation:") && !c["parent"].is_null())
+        .unwrap();
+    for alias in [
+        key.to_string(),
+        child["id"].as_str().unwrap().into(),
+        format!("conversation:{}", child["id"].as_str().unwrap()),
+    ] {
+        assert_eq!(
+            session
+                .usage(UsageOptions {
+                    investigation_ref: Some(alias),
+                    ..options.clone()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            "usage-scope-not-found"
+        );
+    }
+    let id = session.session_id();
+    server.close().await.unwrap();
+    let cold = AgentServer::create(ServerOptions::new(
+        dir.0.clone(),
+        vec![],
+        vec![],
+        "a".repeat(64),
+        Arc::new(Auth),
+        Arc::new(Auth),
+    ))
+    .await
+    .unwrap();
+    let reopened = cold.open_session("test", &id, owner()).await.unwrap();
+    assert_eq!(reopened.usage(Default::default()).await.unwrap(), all);
+    assert_eq!(reopened.usage(options).await.unwrap(), tree);
+    cold.close().await.unwrap();
+}

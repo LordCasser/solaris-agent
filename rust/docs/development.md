@@ -34,6 +34,7 @@ HTTP/BYOK 的 [`examples/server.rs`](../examples/server.rs) 使用默认 `ChatCo
 | 关闭、timer 与恢复资格 | [`audit_lifecycle.rs`](../tests/audit_lifecycle.rs)、[`recovery.rs`](../tests/recovery.rs) | 授权等待后 close/abort、loop timer 迟到、队列已取消后的恢复、冻结 request 重发、已保存结果不重新采样、未知外部结果不重放 |
 | 日志及冻结历史 | [`journal.rs`](../src/internal_tests/journal.rs)、[`audit_history.rs`](../src/internal_tests/audit_history.rs)、[`recovery.rs`](../tests/recovery.rs) | 完整历史不可改写、仅修复尾片段、批次失败不前进、工具组闭合、摘要只引用选区证据、取消后不采用迟到摘要 |
 | 不可变共享快照 | [`record_snapshots.rs`](../src/internal_tests/record_snapshots.rs)、[`journal` 单元测试](../src/journal.rs)、[`read_snapshot.rs`](../tests/read_snapshot.rs) | 长历史记录引用共享、提交后旧版本和冻结 payload 不变、校验/写入失败不发布、授权等待期间失权拒绝交付、取消后不采用新结果 |
+| conversation 委派 | [`delegation.rs`](../tests/delegation.rs)、[`delegation_contract.rs`](../examples/delegation_contract.rs) | 并行/单许可 idle、创建幂等/限深/容量、单向工具上限与嵌套 ask 来源、局部停止、send 与 end 竞争、原创建/观察/消息/冻结 ask 恢复、主历史隔离 |
 | 读取、消息和 SSE | [`read_snapshot.rs`](../tests/read_snapshot.rs)、[`audit_events.rs`](../tests/audit_events.rs)、[`http_sessions.rs`](../tests/http_sessions.rs) | 授权等待期间返回捕获快照、已提交消息不丢失、断连不取消业务、身份/材料失权关闭观察、首事件前失权仍为 JSON 错误 |
 | HTTP 与定义 | [`http.rs`](../tests/http.rs)、[`audit_http.rs`](../tests/audit_http.rs)、[`audit_definition.rs`](../tests/audit_definition.rs) | 路径编码、请求体限制、可信身份字段、generation 拒绝工具配置、错误不泄露 provider 正文或凭据 |
 | 模型 attempt 类型边界 | `attempt`、`core::attempt_record_tests` 和 [`runtime.rs`](../tests/runtime.rs) | 旧 wire fixture 重放、缺/坏必需字段、非法终态与错误字段组合、key 一致性、未知扩展保留、usage 累计覆盖且缺失保持未知 |
@@ -220,3 +221,35 @@ Session::usage 与 HTTP 使用完整物理 Records，覆盖全部分支与 loop 
 - `python3 scripts/check-model-usage-contract.py rust`：公开 SDK/HTTP runner **23/23** 通过，覆盖安全数值、原子拒绝、null/zero、缓存分母、同 wire 身份、UTF-8 排序、cold/scope/HTTP 错误和读取不改日志。
 
 对 TypeScript production 的模型目录、最终字段、facts 候选发布、范围投影与基础读取独立读审，并重跑其 15 项专项，无剩余阻断。Python 同行发现的 Rust 缺请求身份绕过已红绿修复。最终三语言共同脚本由根任务使用冻结 binaries 复跑并记账（65 组）；两项 change 由根统一按依赖归档，本地打包不是正式发布。隔离树 target 由根在共同验收后统一清理，锁与全局缓存不变。以上是受控协议、权限、文件和分发验证，没有新增真实 provider/IAM/远端 MCP 或主机断电证据。
+
+## 受监督 conversation 委派验证（2026-10-27）
+
+共同 change 为 [add-supervised-delegation](../../openspec/changes/archive/2026-10-27-add-supervised-delegation/tasks.md)，原生约束见 [native-runtime](../openspec/specs/native-runtime/spec.md)。本次沿现有 ToolCall、request、journal、Tokio 许可与提交资格增加三项生命周期工具及 ask/send；未新增公共消息服务或独立持久任务账本。
+
+`tests/delegation.rs` 的 11 项受控测试覆盖 workflow/interactive 并行子项、单模型/工具许可下父级 idle 和子项 ask/send 唤醒、限深伪造调用、容量和稳定 key、局部失败、越级控制拒绝及子树取消、运行中 send 与 end 竞争、关闭重开复用原创建/观察、两次重开保留一次消息消费和同一冻结 ask payload。来源隔离分别验证 ask 的嵌套来源、send 被获准父级消费后的来源传播，以及受限收件方不能获得转发或通过 ask 绕过出生工具上限。主消息只公开原主历史和明确标记发送方的内部消息，模型 wire 不包含内部 sender/callRef 元数据。
+
+最终命令和结果：
+
+- `cargo test --locked`：**151 项**通过，含 11 项 delegation 专测、4 项 public API 和 3 项 compile-fail doctest。
+- `cargo test --locked --features mcp`：**156 项**通过，含 5 项 public API 与可选 MCP 回归。
+- `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/check-package.py`：实际 `solaris-agent-0.1.0.crate` 解包至源码目录外，默认 consumer **4 项**、MCP consumer **5 项**通过。委派测试从 crate root 装配两种 channel，模型工具回执证明两个子项并行、限深工具隐藏和独立无工具 ask；不读取内部 journal。
+- `cargo build --locked --examples`、`cargo fmt --check`、Rust 范围 `git diff --check` 通过。`openspec validate --all --strict` **3/3** 通过，包括同工作区原有模型身份/usage change。
+
+公开 [`delegation_contract`](../examples/delegation_contract.rs) 从 stdin 接收 `{"kind":"workflow"}` 或 `{"kind":"interactive"}`。child 模型在双参与 barrier 同时进入后才放行；父级按 remaining IDs 继续事件观察直至两者完成，再执行一次 ask。stdout 只输出共同结果 JSON，供根三语言验收复用。usage 保留独立 ask purpose，并按原 submission 纳入 child 与 ask attempt。
+
+这些是受控协议、权限和真实磁盘关闭重开测试；没有新增真实 provider/IAM/远端 MCP 或主机断电证据。本地打包不构成正式发布，初始版本仍为 0.1.0。项目 target 保留到根共同验收完成后清理，锁文件与全局依赖缓存保留。
+
+
+共同验收后的最后一处 schema 边界修复：`delegation.targets={}` 保持合法配置，create 的 target 使用 `{type:"string",not:{}}`，避免空 enum 被 schema compiler 拒绝；非空目标仍使用 enum。`cargo test --locked --test delegation` 在该修复后 **12/12** 通过，包括空目标目录的 schema 编译与伪造创建拒绝。此前 151/156 全回归及 4/5 源码外消费结果不改写为此后重跑记录；本处按根协调只执行定点测试、格式及 diff 检查。
+
+根共同委派 runner 与 workflow/HTTP 联测结束后，已执行 `cargo clean --target-dir target` 清理本项目构建产物，释放约 4.4 GiB；保留 Cargo.lock 和全局 Cargo 依赖缓存。
+
+## 模型计量与受监督委派合并验收（2026-10-27）
+
+本次在 main 合并已归档委派实现，保留模型身份与计量的完整 request 必需形状、provider 前缀绑定、原归属冻结、finalFields 原子确认及 full/hot/逐批 cold 约束。委派 targets 沿现有 role 锁定和精确目录解析；ask 的模型取目标 role，归属仍是发送方 conversation 与原外部 submission，sourceCommit/sourceCallRefs/targetConversationId 随请求固定。原 native 历史验收记录保持原结果，没有重建已归档 active change。
+
+`tests/delegation.rs` 共 **13 项**。新增实际 workflow 用例证明根调查统计整个监督树及发送方 ask，同一 attempt 不重复；猜测 child 内部 key、conversationId 及其加前缀形式均不能成为调查入口。interactive 单模型/工具许可用例保存真实最终计量，验证主输入包含不同 turn 的 child 和 ask；rewind 至没有 turn 的 interactive-start 后旧分支计量仍在，后续输入独立，冷重开保持原数字。interactive 调查范围继续拒绝。Journal 对照另固定问答来源字段，full/hot/各自 cold 均拒绝重写。
+
+公开 `delegation_contract` 使用 model/parent 与 model/worker 两个 selected key、同一 same-wire；每次 stream 报告最终 input=7/output=3/cacheRead=2。runner 核对 session/input/父调查监督树、worker 的两次 child 和一次 ask、独立 ask purpose、缓存分母、空目录/实现冷读取和查询不改日志；它同时用于 crate 源码外消费。
+
+最终原目录验证：`cargo test --locked` **156 项**（46 unit、107 integration、3 compile-fail doctest）；`cargo test --locked --features mcp` **161 项**（46 unit、112 integration、3 doctest）。全部 examples 构建、fmt、Rust diff 及 current native OpenSpec strict **1/1** 通过。`CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/check-package.py` 将实际 0.1.0 crate 解包到源码目录之外，默认 consumer **4 项**、MCP consumer **5 项**通过，含上述真实委派和计量断言。共同脚本由根任务统一记录；本次没有真实 provider/IAM/远端 MCP 或主机断电实验。target 保留到根共同验收后清理，Cargo.lock、版本和全局缓存不变。

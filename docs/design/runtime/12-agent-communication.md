@@ -1,18 +1,18 @@
 # 12. 对话间通信
 
-## 12.1 范围与开关
+## 12.1 范围与配置
 
 channel 可以启用同 session 内调查 conversation 之间的 ask/send。默认关闭；开启后的范围固定为同一 channel、同一 session 内，不能因为 channel 相同就跨 session。首版不提供跨 channel、跨进程、广播或共享消息服务。
 
-通信由 channel 明确开启，默认关闭；启用后同时提供 ask/send 语义。角色选择、目标范围和当前材料权限仍受原 session 约束。配置形式由各语言实现定义。
+当前交付由 channel 的 `delegation` 配置同时提供生命周期工具和 ask/send；没有独立 communication 开关。角色选择、目标范围和当前材料权限仍受原 session 约束。公开行为以 [conversation-delegation](../../../openspec/specs/conversation-delegation/spec.md) 为准；本章提及的权限自动分类、提前压缩和 steer 仍是后续目标设计。
 
-workflow 也可配置 communication；用于调查角色及其委派对话。generation 不接受该配置；plannedInvestigation 的 planner/reporter 仍无工具。workflow 入口没有 conversationId，不能作为通信目标；通信只发生在实际创建的角色及委派对话之间。开启通信不赋予新的委派权限，不改变模型委派创建入口禁止递归委派的规定。
+workflow 调查与 interactive 主对话使用同一 delegation 配置；loop 复用 workflow。generation 不接受该配置；plannedInvestigation 的 planner/reporter 仍无工具。workflow 入口没有 conversationId，不能作为通信目标；通信只发生在实际创建的角色及委派对话之间。通信不赋予新的委派权限。有限递归由第 5.2 节的 generation 限制控制。
 
-SDK 在启用时把 conversation_message 纳入调查角色的 tools 上限及缺省 modelTools，登记一个通信工具，mode 只有 ask/send；调用来源取当前工具调用和 conversation，不接受模型自报 sender、channel 或 session。工具与普通 MCP/native 调用一样经过权限检查，通信开关不是授权凭据。角色显式收窄 modelTools 时仍须包含 conversation_message 才能发起通信。接收方须为该开关下参与调查的角色；无工具规划/报告角色不因同 session 而成为接收方。
+SDK 在配置 delegation 时自动提供 conversation_message，mode 只有 ask/send；调用来源取当前工具调用和 conversation，不接受模型自报 sender、channel 或 session。该名称由系统保留，不能手工列入普通 tools/modelTools。它仍经过当前工具授权；无工具规划/报告角色不因同 session 而成为接收方。
 
-主对话、父子及兄弟调查对话可互相通信。请求准备时提供可见目标的 conversationId、角色名和活动状态，来自现有 conversation/归属记录，不另建实例注册表或发现服务。只能访问授权范围内的目标；同 session 不自动允许读取兄弟对话全文。
+主对话、父子及兄弟调查对话可在同一有效归属树内通信。请求准备时只向创建/观测/取消暴露直接子项；ask/send 目标按当前来源权限和树归属检查。ask 可读取活动目标或已终结目标最近的闭合快照；send 只接纳到活动 turn，终态目标拒绝。目标身份来自现有 conversation/归属记录，不另建实例注册表或发现服务；同 session 不自动允许读取兄弟对话全文。
 
-初始化锁定开关与相关角色配置。新默认配置关闭只影响新 session；旧 session 继续原配置及当前授权。删除实际依赖的实现仍按第 4 章 blocked，不自动迁移。
+初始化锁定 delegation 与相关角色配置。部署变更只影响新 session；旧 session 继续原配置及当前授权。删除实际依赖的实现仍按第 4 章 blocked，不自动迁移。
 
 ## 12.2 一个入口，两种语义
 
@@ -28,13 +28,13 @@ SDK 在启用时把 conversation_message 纳入调查角色的 tools 上限及�
 | ask | 通过 sideband 的 conversation 模式，从目标完整有效上下文分支问答 | answer、sourceCommit，或明确错误 |
 | send | 持久接纳一条给目标当前 turn 的补充消息，在安全边界加入目标上下文 | messageId、accepted；不承诺已经阅读或采纳 |
 
-两种模式都要求发送方工具 invocation 有效、目标存在且具有活动 turn。新接纳时，双方均须通过第 5.5 节沿归属链的执行资格检查；目标的创建批次已被明确中断，即使 child 尚未标记取消，也不再接纳 ask/send。先查原工具调用是否已完成接纳，再检查新操作准入；恢复已完成的发送工具只读取原回执，不因目标已结束而再次发送。新请求不能以自身为目标，也不能重开已结束 child，不接收任意路径、凭证、工具配置或可执行代码。
+两种模式都要求发送方工具 invocation 有效、目标位于同一有效归属树且当前来源权限允许。ask 可用活动目标的最近闭合上下文，也可对已终结目标使用最后一个闭合快照；不要求目标当前有活动 turn。send 必须绑定活动目标 turn，终态目标返回 `target-finished`。新接纳时，双方均须通过第 5.5 节沿归属链的执行资格检查；目标的创建批次已被明确中断，即使 child 尚未标记取消，也不再接纳 send。先查原工具调用是否已完成接纳，再检查新操作准入；恢复已完成的发送工具只读取原回执，不因目标已结束而再次发送。新请求不能以自身为目标，也不能重开已结束 child，不接收任意路径、凭证、工具配置或可执行代码。
 
 content 为有长度上限的非空文本；上限和每 turn 通信次数由部署统一锁定，使用现有工具调用计数限制，另限制每个接收 turn 待消费消息数及总字节数。超过容量返回工具错误，不扩建队列。send 在模型输入中是来自其他 conversation 的 user 消息；其来源必须保留，不能冒充真实用户授权或已核实事实；第 1.7 节权限分类从持久来源区分内部对话消息与真实业务输入，不按 role=user 判断授权。
 
 ## 12.3 Ask：等待回答，不等待目标 turn
 
-ask 借鉴 Grow 的无工具上下文问答。它不把问题提交为目标的新 submission，也不要求目标正在运行的模型先停下回答。目标快照、问题、模型配置、原来源提交序号在发送方工具调用记录的检查点固定；来源读取权须满足双方当前范围，调用目标 endpoint/BYOK 也必须在双方共同授权范围内。
+ask 借鉴 Grow 的无工具上下文问答。它不把问题提交为目标的新 submission，也不要求目标正在运行的模型先停下回答。目标快照、问题、模型配置、原来源提交序号在发送方工具调用记录的检查点固定；来源读取权须满足双方当前范围，调用目标 endpoint/BYOK 也必须在双方共同授权范围内。目标已终结时使用其最近已闭合边界，不能读取未闭合工具调用或历史之后的材料。
 
 ask 通过第 11.6 节的 sideband conversation 模式执行，保留目标完整有效上下文及其指令；在分支末尾追加问题和来源说明，不能降为公开消息摘录或静默截断。来源截止于闭合边界，回答明确对应 sourceCommit，不声称知道尚未提交的调查结果。
 
@@ -42,13 +42,15 @@ ask 通过第 11.6 节的 sideband conversation 模式执行，保留目标完�
 
 sideband 的准备结果保存在原 conversation_message 工具检查点，调用经统一 sampler，使用该工具的有限 attempts、usage 与不晚于发送方 turn 的期限。cache=off，不更新目标估算校正。协调工具不占外部工具许可，不增加独立 ask 执行实体、子 conversation 或新的等待关系。
 
-因此 child 问正在等待自己的父对话，或兄弟同时互问，都不会产生 turn 相互等待：每次问答是独立的一次模型请求，不会再调用 ask/send。已接纳后目标正常结束不使快照失效，也不把目标 child 保持为活动；发送方取消则终止问答。session 取消覆盖发送方工作。
+因此 child 问正在等待自己的父对话，或兄弟同时互问，都不会产生 turn 相互等待：每次问答是独立的一次模型请求，不会再调用 ask/send。问答调用会使用一次模型采样并计入发送方原工具 invocation 的 attempt、usage、权限和期限；它不属于零成本 IDLE 观测。已接纳后目标正常结束不使闭合快照失效，也不把目标 child 保持为活动；发送方取消则终止问答。session 取消覆盖发送方工作。
 
 重启从工具检查点恢复原快照和次数；回答已保存便只处理原结果，不重新采样、改用目标最新历史或为此解析目标 BYOK。只有确需再次调用模型时才取得本次凭证，未保存的调用可能重发并重复计费。结果使用前按第 1.5 节检查冻结输入的来源权限；恢复派发前缺权保持 blocked，原期限与取消仍生效。
 
 运行中在最终工具结果提交前确认无权交付回答时，只涉及本次 ask 则使该工具失败，模型只收到服务生成的错误码和说明，不携带回答或其正文片段；候选留作受原权限限制的内部记录。整个主体或 channel 撤权仍按第 1.5、5.5 节停止相应输入。最终工具结果已提交则保留终态，后续生成发送该正文时仍检查来源，不改写旧结果或重新采样规避撤权。这里沿用工具结果处理和失败路径，不增加结果待审批状态。事实查询不能代替目标最终任务结果，父级仍按原委派路径等待并核验最终回答。
 
 ## 12.4 Send：接纳、消费与 turn 结束
+
+接纳时冻结发送方工具与已接收消息的原来源，并检查接收方出生能力及当前读取权。消费、后续模型派发和再转述继续检查这些来源；高权限材料不能通过 send 或嵌套 ask 进入低权限子项。
 
 send 投递本身不调用模型、不等待目标回复；若 conversation_message 被列入权限分类，投递前仍按第 1.7 节采样，permission 用量归发送方工具调用记录。以发送工具 callRef 作为稳定 messageId，在同一 session commit 中保存发送工具的固定 accepted 回执、模型结果及终态与目标接收记录：来源 conversation、目标 conversation、目标 turn、正文及接纳序号。目标 turn 必须在此提交视图中仍为 active。无需跨文件确认或单独消息数据库；恢复同一工具调用时直接读取原 accepted 结果。
 
@@ -62,7 +64,7 @@ send 与最终回答的竞争按第 5.1.2 节处理：先接纳消息则处理�
 
 ## 12.5 调度、场景与观察
 
-ask/send 不改变 child 创建归属。创建方仍监督原 child，兄弟通信不建立生命周期归属或通用等待边。ask 属于发送方工具批次，回答结束前该批次不闭合；send 的工具调用在持久接纳后结束，目标独立按既有调度继续。
+ask/send 不改变 child 创建归属。创建方仍监督原 child，兄弟通信不建立生命周期归属或通用等待边。ask 属于发送方工具批次，回答结束前该批次不闭合；send 的工具调用在持久接纳后结束，目标独立按既有调度继续。conversation observe(wait=true) 挂起原工具调用，仅当子项终结或内部消息到达等指定状态变化时唤醒；等待不采样、不轮询，不占模型或外部工具许可。服务只唤醒原等待，不复制 Grow 的完成后 auto-start synthetic turn；进程恢复仍由父级显式 resume。
 
 | 场景 | 开启后的用途与限制 |
 |---|---|

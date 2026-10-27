@@ -8,7 +8,12 @@ def _dependencies(key, value, kind):
         return ("conversation:" + value["conversationKey"],)
     if key.startswith("conversation:"):
         terminal = value.get("turn", {}).get("terminal")
-        return ("call:" + terminal["callRef"],) if terminal and "callRef" in terminal else ()
+        result = ("call:" + terminal["callRef"],) if terminal and "callRef" in terminal else ()
+        if value.get("parent"):
+            result += ("conversation:" + value["parent"]["key"], "call:" + value["parent"]["callRef"])
+        return result
+    if key.startswith("inbox:"):
+        return ("call:" + value["messageId"], "conversation:" + value["targetKey"], "conversation:" + value["senderKey"])
     if key.startswith("input:") and kind in ("interactive", "workflow"):
         return ("inputs@branch:" + value["branchId"],)
     if key.startswith("request:"):

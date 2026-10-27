@@ -1009,6 +1009,9 @@ fn frozen_request_scope_and_final_usage_are_immutable_in_full_hot_and_cold() {
         ("purpose", json!("summary")),
         ("owner", json!({"submissionId":"other"})),
         ("summaryFor", json!("other")),
+        ("sourceCommit", json!(42)),
+        ("sourceCallRefs", json!(["other"])),
+        ("targetConversationId", json!("other")),
     ] {
         pair.apply(
             vec![("request:meter".into(), set(&request, field, value))],
@@ -1173,6 +1176,7 @@ async fn optimized_commit_keeps_owned_guard_after_lost_receipt_until_close() {
         notices,
         signal,
         resuming: tokio::sync::Mutex::new(()),
+        child_jobs: tokio::sync::Mutex::new(HashMap::new()),
     });
     let mut notices = stored.notices.subscribe();
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();

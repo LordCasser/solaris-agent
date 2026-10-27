@@ -1,6 +1,6 @@
-import type { GenerationConfig, GenerationChannel, WorkflowConfig, WorkflowChannel, LoopConfig, LoopChannel, InteractiveConfig, InteractiveChannel, ConversationConfig, Json, Provider } from './types.js';
+import type { GenerationConfig, GenerationChannel, WorkflowConfig, WorkflowChannel, LoopConfig, LoopChannel, InteractiveConfig, InteractiveChannel, ConversationConfig, DelegationConfig, Json, Provider } from './types.js';
 import { freeze, json, keys, positive, ServiceError, validChannel } from './util.js';
-import { argumentParser } from './tools.js';
+import { argumentParser, SYSTEM_TOOLS } from './tools.js';
 
 export function defineGenerationChannel<I extends Json = string, O extends Json = Json>(config: GenerationConfig<I, O>): GenerationChannel<I, O> {
   keys(config, ['name','version','instructions','knowledge','generate','limits','parseInput','renderInput','readOutput']);
@@ -65,13 +65,22 @@ function conversationConfig(role:ConversationConfig,channelTools:readonly string
   keys(role,['model','instructions','sampling','context','tools','modelTools','end']);
   const {tools=[],modelTools=tools,end,...model}=role;
   if(end!==undefined) {try {argumentParser(end,value=>json(value) as Json);}catch {throw new ServiceError('invalid-end-schema');}}
-  if(tools.includes('end')||modelTools.includes('end'))throw new ServiceError('reserved-tool-name');toolNames(tools);toolNames(modelTools);
+  if([...tools,...modelTools].some(name=>name==='end'||SYSTEM_TOOLS.includes(name)))throw new ServiceError('reserved-tool-name');toolNames(tools);toolNames(modelTools);
   if(tools.some(t=>!channelTools.includes(t))||modelTools.some(t=>!tools.includes(t)))throw new ServiceError('tool-outside-channel');
   defineGenerationChannel({name:'role',version:'1',generate:model,readOutput:text=>text});
 }
+function delegationConfig(config:DelegationConfig|undefined,tools:readonly string[]) {
+  if(config===undefined)return;
+  keys(config,['targets','maxGeneration','maxChildren']);
+  if(!Number.isSafeInteger(config.maxGeneration)||config.maxGeneration<0)throw new ServiceError('invalid-limit');
+  positive(config.maxChildren);
+  if(!config.targets||Array.isArray(config.targets)||typeof config.targets!=='object')throw new ServiceError('invalid-delegation');
+  for(const [name,role] of Object.entries(config.targets)) {validChannel(name);conversationConfig(role,tools);if(!role.end)throw new ServiceError('missing-end-schema');}
+}
 export function defineWorkflowChannel<I extends Json = string, O extends Json = Json, C extends Json = Json>(config: WorkflowConfig<I,O,C>): WorkflowChannel<I,O,C> {
-  keys(config,['name','version','instructions','knowledge','tools','limits','parseInput','readOutput','execute']);
+  keys(config,['name','version','instructions','knowledge','tools','limits','parseInput','readOutput','execute','delegation']);
   conversationChannel(config,[...conversationLimits,'maxTransitions']);
+  delegationConfig(config.delegation,config.tools??[]);
   if(typeof config.readOutput!=='function')throw new ServiceError('invalid-channel');
   keys(config.execute,['roles','initial','advance','progress']);
   if(typeof config.execute.initial!=='function'||typeof config.execute.advance!=='function'||(config.execute.progress!==undefined&&typeof config.execute.progress!=='function'))throw new ServiceError('invalid-workflow');
@@ -84,9 +93,10 @@ export function defineWorkflowChannel<I extends Json = string, O extends Json = 
 }
 
 export function defineInteractiveChannel(config:InteractiveConfig):InteractiveChannel {
-  keys(config,['name','version','instructions','knowledge','tools','conversation','limits']);
+  keys(config,['name','version','instructions','knowledge','tools','conversation','limits','delegation']);
   conversationChannel(config,[...conversationLimits,'maxQueuedInputs']);
   conversationConfig(config.conversation,config.tools??[]);
+  delegationConfig(config.delegation,config.tools??[]);
   return freeze({...json(config),kind:'interactive'});
 }
 

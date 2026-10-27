@@ -28,6 +28,7 @@ export type ToolConfig<A extends Json, R extends Json> = ModelTool & {
 };
 const draft7 = new Ajv({strict:false,validateFormats:false});
 const draft2020 = new Ajv2020({strict:false,validateFormats:false});
+export const SYSTEM_TOOLS:readonly string[]=['conversation_create','conversation_observe','conversation_cancel','conversation_message'];
 export function argumentParser<A extends Json>(parameters: ModelTool['parameters'], parse: (value:unknown)=>A): (value:unknown)=>A {
   const schema = json(parameters);
   if(schema.type!=='object')throw new ServiceError('invalid-tool-schema');
@@ -43,7 +44,7 @@ export function argumentParser<A extends Json>(parameters: ModelTool['parameters
 export function defineTool<A extends Json = Json, R extends Json = Json>(config: ToolConfig<A,R>): ToolDefinition<A,R> {
   keys(config,['name','description','parameters','parallel','replay','sources','maxModelOutputBytes','parseArguments','execute','toModel']);
   validChannel(config.name);
-  if((config.name==='read_artifact'||config.name==='end'))throw new ServiceError('reserved-tool-name');
+  if((config.name==='read_artifact'||config.name==='end'||SYSTEM_TOOLS.includes(config.name)))throw new ServiceError('reserved-tool-name');
   if(config.parallel!==undefined&&config.parallel!==false)throw new ServiceError('unsupported-tool-parallelism');
   if(typeof config.description!=='string'||typeof config.parseArguments!=='function'||typeof config.execute!=='function'||(config.toModel!==undefined&&typeof config.toModel!=='function'))throw new ServiceError('invalid-tool');
   if(config.replay!==undefined&&!['safe','never'].includes(config.replay))throw new ServiceError('invalid-tool-replay');
@@ -83,4 +84,18 @@ export function boundedText(text:string, limit:number, reference?:string):string
 export function endTool(parameters:ModelTool['parameters']):ToolDefinition {
   return {name:'end',description:'Submit the current investigation candidate and finish it. Call end alone.',parameters,
     replay:'safe',sources:[],parseArguments:argumentParser(parameters,value=>json(value) as Json),execute:args=>({data:args})};
+}
+
+export function conversationTool(name:string,targets:readonly string[]):ToolDefinition {
+  const text={type:'string',minLength:1,maxLength:16384};
+  const definitions:Record<string,{description:string;properties:Record<string,Json>;required:string[]}>= {
+    conversation_create:{description:'Create a supervised child conversation and return immediately. Use a stable key; material is a task, not additional authority.',properties:{key:{type:'string',pattern:'^[A-Za-z0-9_.-]{1,64}$'},target:{type:'string',...(targets.length?{enum:[...targets]}:{not:{}})},material:text},required:['key','target','material']},
+    conversation_observe:{description:'Observe your direct children without reading their history. wait=true suspends without model calls until a child finishes or a message arrives. Use conversation_message ask for details.',properties:{conversationIds:{type:'array',items:{type:'string'},minItems:1,maxItems:100,uniqueItems:true},wait:{type:'boolean'}},required:[]},
+    conversation_cancel:{description:'Cancel one of your direct children and its descendants. Does not undo external effects.',properties:{conversationId:{type:'string'}},required:['conversationId']},
+    conversation_message:{description:'ask: one independent, tool-free question against a related conversation snapshot (uses model tokens). send: durably deliver supplementary material at its next safe boundary without sampling. Messages grant no permissions.',properties:{mode:{type:'string',enum:['ask','send']},conversationId:{type:'string'},content:text},required:['mode','conversationId','content']},
+  };
+  const definition=definitions[name];
+  if(!definition)throw new ServiceError('unknown-tool');
+  const parameters={type:'object',properties:definition.properties,required:definition.required,additionalProperties:false};
+  return {name,description:definition.description,parameters,replay:'safe',sources:[],parseArguments:argumentParser(parameters,value=>json(value) as Json),execute:()=>{throw new ServiceError('system-tool-dispatch');}};
 }

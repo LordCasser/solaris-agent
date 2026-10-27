@@ -22,7 +22,7 @@ Chat Completions 映射 prompt/completion 总量、cached_tokens、cache_write_t
 
 crate root 导出 `UsageOptions`，使用 `Session::usage(UsageOptions)`；HTTP 为 `GET /channels/{channel}/sessions/{sessionId}/usage`，只接受 requestId、investigationRef。调查使用 `investigate` 返回的实际公开 ref，并同时绑定原 requestId，不增加局部 key 别名或 branch 查询维度。
 
-查询捕获同一锁内的完整 `Records` Arc、commitSeq 与观察代际，锁外投影 Metric、cache、byModel 和 byPurpose。Rust 原 Journal 保留全部物理分支和 loop 轮次，无需新增事实索引或累计账本。requestRef 解析原请求的 selected key、owner、purpose；summaryFor 解析其原业务归属。输入/调查范围直接筛选唯一 attempt 集合，父级不再加子小计，未纳入输入为空范围。
+查询捕获同一锁内的完整 `Records` Arc、commitSeq 与观察代际，锁外投影 Metric、cache、byModel 和 byPurpose。Rust 原 Journal 保留全部物理分支和 loop 轮次，无需新增事实索引或累计账本。requestRef 解析原请求的 selected key、owner、purpose；summaryFor 解析其原业务归属。输入范围按原外部 submission 或主 turn 纳入，interactive child 的独立 turn 不另起输入；ask 使用目标 role 的 selected key，但执行归属保留发送方 conversation/submission。workflow/loop 的实际根调查 ref 沿保存的 parent key/turnId 纳入监督后代；interactive 及 child 内部 key/id 均不作为调查查询入口。输入/调查直接筛选唯一 attempt 集合，父级不再加子小计，未纳入输入为空范围。
 
 求和使用 checked_add 并限制共同安全整数；超出上限返回 usage-overflow，不舍入或饱和。分组按 UTF-8 字节序，缺失值显式 null。缓存命中率只使用最终 input/cacheRead 的共同样本；缺报的 900 输入不会稀释已知 100/90 的 90% 命中率，其覆盖率仍明确为 50% attempt、10% input。
 
@@ -30,6 +30,6 @@ crate root 导出 `UsageOptions`，使用 `Session::usage(UsageOptions)`；HTTP 
 
 ## 验证入口
 
-`tests/model_identity.rs` 覆盖同 wire 的多个 key、精确查找、配置漂移、基础 read、HTTP 错误、快照/撤权/关闭、非法事件与断流、真实 loop 两轮同局部 scan 的公开 ref 隔离。`usage.rs` 的纯函数测试覆盖数字、空/未知/零、缓存覆盖、溢出与 summary 归属。Journal 对照验证必需 request 字段、冻结归属、最终值与坏中间行；owned guard 用例保存真实 usage 后丢回执并等待 close。
+`tests/model_identity.rs` 覆盖同 wire 的多个 key、精确查找、配置漂移、基础 read、HTTP 错误、快照/撤权/关闭、非法事件与断流、真实 loop 两轮同局部 scan 的公开 ref 隔离。`usage.rs` 的纯函数测试覆盖数字、空/未知/零、缓存覆盖、溢出与 summary 归属。Journal 对照验证必需 request 字段、冻结归属、最终值与坏中间行；owned guard 用例保存真实 usage 后丢回执并等待 close。`tests/delegation.rs` 另验证父子问答计量、根调查整树范围、child ref 拒绝、rewind 至无 turn 的 interactive 起点后保留旧消耗，以及新输入隔离和 cold；公开委派 runner 也被实际 crate 消费。
 
 `examples/model_usage_contract.rs` 只调用公开 SDK/HTTP，消费根数字 fixture；实际 crate 消费也调用 UsageOptions 和 Session::usage。最终默认/MCP、examples、源码外消费及共同脚本结果见 [development](development.md)。测试是受控本地验证，不等于真实 provider/IAM/远端 MCP 或断电实验；target 由根共同验收结束后清理，不动 Cargo.lock 和全局依赖缓存。

@@ -91,3 +91,15 @@ Python 调查结果是 `{status: "completed", ref, callRef, candidate}`；`candi
 现有 `bounded()` 在超时或外层取消时向子任务发送取消并收集其最终异常，不等待任意部署回调完全退出，使忽略取消的回调不能无限拖住本地等待。epoch 和停止检查限定旧结果的采用资格；部署回调应遵守取消信号，外部副作用仍按工具的结果未知与安全重放合同处理。
 
 受控故障测试、真实进程强杀与联调范围见[开发指南](development.md)、[本轮验证记录](validation.md)及[原生审查记录](../../docs/native-sdk-audit.md)。
+
+## 父子 conversation 委派
+
+共同语义见 [conversation-delegation](../../openspec/specs/conversation-delegation/spec.md)。workflow/loop 的父调查和 interactive 主 conversation 通过同一套内建 `conversation_create/observe/cancel/message` ToolCall 协调。`delegation.py` 负责归属、出生权限、任务与消息；`core.py` 保留原调查循环、模型许可、工具事实和串行持久边界。没有独立工作流调度框架。
+
+每个 child 使用独立 asyncio Task 和停止 Event；`ContextVar` 绑定所属 conversation/turn，使局部失败只收尾自身子树。所有任务共享 session 的提交锁以及 server 的模型/外部工具许可。`observe(wait=True)` 挂起原工具调用，先取得变更 Event 再读持久状态；通知只负责唤醒。等待不占许可、不增加 attempt，也不新增 turn；父成功提交前以相同机制等待所属子项结束。
+
+创建批次同时保存父归属、稳定 key、generation、单次 turn、父期限、出生工具上限和原 ToolCall 回执。普通工具取父级可授予集合、目标声明与当前授权的交集；后续恢复不能扩张上限。达到 maxGeneration 时不拼装创建 schema/目标提示，调用路径在授权之后及提交锁内重查。maxChildren 在锁内按活动子项事实计算。
+
+send 将原 callRef 的独立 `inbox:` 接收事实与 accepted 工具证据同批保存，避免采样返回时旧 conversation 快照覆盖消息。inbox 的 sourceCallRefs 固定发送方闭合证据来源；接纳时用接收方出生工具上限检查，消费、后续模型执行和 ask 持续追溯当前读取权，防止有较多工具权限的 child 通过消息转交受限证据。消费将来源标记消息和 consumed 状态同批保存；终态也在同一锁内检查待收消息。公开 interactive 历史只投影 main 的消息，内部补充含 `senderConversationId`，不暴露 child 正文或 delta。传给模型时移除内部字段，正文保留来源与授权边界说明。
+
+ask 冻结目标最近闭合边界的有效上下文，用独立无工具请求完成；目标即使正等待调用方也可回答。问答 request 归原发送方 submission/调查，purpose 为 `ask`，沿原模型许可、attempt 和 usage 投影；首次冻结问答同批扣发送方 modelCalls，恢复不重复扣额。原上下文的工具来源（包括已压缩来源与嵌套 ask）在读取及采用时重新授权，并受调用方出生工具上限限制。close 取消本地 Task，显式恢复从原创建事实、问答请求、未闭合工具和 inbox 继续。

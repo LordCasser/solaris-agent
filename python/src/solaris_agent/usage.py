@@ -104,8 +104,31 @@ def _project(records, seq, request_id=None, investigation_ref=None):
     if investigation_ref is not None:
         conversation = records.get(investigation_ref)
         if (init["kind"] not in ("workflow", "loop") or not investigation_ref.startswith("conversation:") or not conversation
-                or conversation.get("ownerSubmissionId") != item["submissionId"]):
+                or conversation.get("parent") or conversation.get("ownerSubmissionId") != item["submissionId"]):
             raise ServiceError("usage-scope-not-found", 404)
+    ancestors = {}
+    tree_membership = {}
+    if conversation:
+        selected_turn = (conversation["id"], conversation["turn"]["id"])
+        for key, value in records.items():
+            if key.startswith("conversation:") and value.get("turn"):
+                identity = (value["id"], value["turn"]["id"])
+                parent = value.get("parent")
+                ancestors[identity] = (parent["conversationId"], parent["turnId"]) if parent else None
+        tree_membership[selected_turn] = True
+    def in_tree(owner):
+        current = records["conversation:" + owner["conversationKey"]]
+        identity = (current["id"], owner["turnId"])
+        path = set()
+        while identity is not None and identity not in tree_membership:
+            if identity in path or identity not in ancestors:
+                raise ServiceError("corrupt-session", 503)
+            path.add(identity)
+            identity = ancestors[identity]
+        included = tree_membership.get(identity, False)
+        for identity in path:
+            tree_membership[identity] = included
+        return included
     requests = requests_by_ref(records)
     origins = {}
     def origin(ref, visiting=None):
@@ -118,7 +141,7 @@ def _project(records, seq, request_id=None, investigation_ref=None):
         visiting.add(ref)
         model_key(request.get("model"))
         owner = request.get("owner")
-        if not isinstance(owner, dict) or not isinstance(owner.get("submissionId"), str) or request.get("purpose") not in ("answer", "summary"):
+        if not isinstance(owner, dict) or not isinstance(owner.get("submissionId"), str) or request.get("purpose") not in ("answer", "summary", "ask"):
             raise ServiceError("corrupt-session", 503)
         if request["purpose"] == "summary":
             source = origin(request.get("summaryFor"), visiting)
@@ -142,12 +165,9 @@ def _project(records, seq, request_id=None, investigation_ref=None):
         if item:
             if item.get("delivery") in ("queued", "discarded") and not item.get("turnId"):
                 continue
-            if item.get("turnId"):
-                if owner.get("turnId") != item["turnId"]:
-                    continue
-            elif owner["submissionId"] != item["submissionId"]:
+            if owner["submissionId"] != item["submissionId"] and (not item.get("turnId") or owner.get("turnId") != item["turnId"]):
                 continue
-        if conversation and (owner.get("conversationKey") != conversation["key"] or owner.get("turnId") != conversation["turn"]["id"]):
+        if conversation and (not owner.get("conversationKey") or not in_tree(owner)):
             continue
         selected.append(attempt)
         by_model.setdefault(request["model"], []).append(attempt)

@@ -9,6 +9,25 @@
 | add-interactive-channel / interactive-channel | 同上 | 已实现；回归通过 | 已实现；回归通过 |
 | add-loop-channel / loop-channel | 同上 | 已实现；回归通过 | 已实现；回归通过 |
 | add-blocking-compaction / tool-conversations 增量 | 同上 | 已实现；回归通过 | 已实现；回归通过 |
+| add-supervised-delegation / conversation-delegation | 已实现；283 项回归及 tarball 消费通过 | 已实现；384 项回归及双 wheel 消费通过 | 已实现；默认 151 / MCP 156 项及双 crate 消费通过 |
+
+## 父子 conversation 委派（2026-10-27）
+
+[共同合同](../openspec/specs/conversation-delegation/spec.md) 先于三语言实现更新。workflow 父调查、interactive 主 turn 和 loop 调查复用原 conversation/ToolCall；创建立即返回，多个 child 并行，父级使用 create/observe/cancel 与 ask/send 协调。IDLE 挂起原观测调用，通过提交通知唤醒，没有轮询采样或额外模型 attempt；ask 是计入发送方原模型额度和 submission 的无工具请求。
+
+| 实现 | 本轮验证 | 实际分发产物 |
+|---|---|---|
+| TypeScript | `npm test` 283 项，其中委派 13 项；原生 spec strict 通过 | `npm run test:package` 1 项；源码外 tarball 消费双模式委派，默认无 MCP，显式 MCP 路径通过 |
+| Python | pytest 384 项，其中委派 15 项；原生 OpenSpec 3/3 | 默认及 MCP extra 的 sdist→wheel 非 editable 消费通过，均运行双模式委派 |
+| Rust | `cargo test --locked` 151 项、MCP 156 项，其中委派 11 项；fmt 与原生 OpenSpec 3/3 | 实际 `.crate` 解包至源码外，默认 4 项、MCP 5 项消费者通过，包含双模式委派 |
+
+[check-delegation-contract.py](../scripts/check-delegation-contract.py) 对两种 channel 比较真实重叠创建、观测终态、ask 回答及次数、最深代创建工具隐藏，三语言结果一致。原生专测补充单许可等待、伪造创建拒绝、容量/稳定 key、越级控制、局部失败/取消、迟到工具结果、send/end 竞争、冻结 ask、关闭重开、原 ID 与原期限恢复、主公开流隔离和 full/hot 损坏记录拒绝。三语言共同 workflow 回归 15 组、HTTP/SSE/取消/SIGKILL 恢复 15 组结果一致。
+
+对抗审查补齐并验证：内部消息的接收目标与原 call 参数绑定；嵌套 ask 保留原工具来源；send 同时检查接收方出生能力与当前读取权，原来源随接收、消费和再次转述保留；ask 在冻结请求同批占用发送方 maxModelCalls。观察 ID 上限统一为 100，不静默截断。所有改动归入首次正式发布前的 0.1.0，未发布 registry、未递增包或 schema 版本。
+
+上述全量与包消费后，最后统一空 targets 边界：允许空映射，用合法的拒绝全部目标 schema 代替空 enum。TypeScript 委派 13 项、Python 2 项定点、Rust 委派 12 项再次通过；没有把这次定点验证记成重跑全部测试或重新打包。
+
+以上为受控本地验证及实际分发消费，没有新增真实 provider/IAM/远端 MCP 联调或主机断电证据。各语言实现细节与逐项测试见对应 docs；原历史归档计数保持不变。[本 change](../openspec/changes/archive/2026-10-27-add-supervised-delegation/tasks.md) 已归档；共同验证后清理本项目 Rust target 4.4 GiB，保留锁文件与全局缓存。
 
 每列完成须核对 SDK/HTTP、当前权限、持久接纳和原 ID 去重、冻结请求及原期限/额度恢复、取消与关闭竞争、工具结果未知及证据持久化、历史与工具配对、消息分页/SSE、预算与压缩采用。具体测试组织、示例及命令见 [TypeScript](../typescript/docs/development.md)、[Python](../python/docs/development.md)、[Rust](../rust/docs/development.md)。本表只汇总共同合同的交付状态。
 
@@ -224,3 +243,22 @@ TypeScript 既有 loop HTTP 测试有一次立即读取到 working 的瞬态失�
 整体、三语言包与九项共同 schema 保持首次正式发布前的 **0.1.0**。旧 endpoint 配置及 usageFinal 日志离线保留，切换到 providers、完整 key 和 finalFields 后使用新数据目录，不自动迁移或猜测身份。KV cache 指供应商报告的缓存 token；费用、物理显存、跨 session report 与新模型协议未进入本次交付。实际包保留在隔离树的 dist/sdk，未发布到 registry；四个分发包的 86 个运行时/构建文件与最终源码逐字节一致；归档后的规格、链接与磁盘清理结果见本节收尾。
 
 归档后 current specs **13/13** strict 通过，八份 tasks 均完成且无活动 change。Luna 只读核对归档、schema 与本地链接；292 篇 Markdown 无缺失文件目标，九项 schema 与三语言 manifest/锁文件保持 0.1.0 映射一致，`git diff --check` 通过。最终 `cargo clean` 仅清理隔离树 target，释放 **3.9 GiB**，保留锁文件、四个分发包及全局缓存；原目录的并行 target 未动。
+
+
+## main：模型用量与委派集成（2026-10-27）
+
+原目录待提交的任务文件先保存为 `ef00e789`（`codex/delegation-integration-snapshot`），main 快进合入 `b99968f`，再从共同基线 `e27bccc` 合并 delegation。保留双方原验收记录，未把并行工作中的早期 model/usage 副本覆盖到已验收实现；内部源引用、请求必需身份、provider 前缀、逐字段最终值及只读快照约束仍在。
+
+[本轮 change](../openspec/changes/archive/2026-10-27-integrate-delegation-usage/proposal.md) 明确了组合行为：ask 用目标模型、按发送方计量；输入包含原 submission 的 child turn；workflow/loop 公开根调查统计监督子树，内部 child key 或生命周期 ID 不能作为统计别名。修复 Python rewind 到初始点时父项没有 turn 导致的损坏误报。三语言分别核对后续输入、冻结旧 child、summary/ask、scope 404、撤权与冷打开；没有增加持久累计账本或新查询维度。
+
+| 实现 | 最终回归 | 分发产物消费 |
+|---|---|---|
+| TypeScript | **284/284**、类型检查 | 实际 tarball **1/1**，含默认无 MCP、显式 MCP及委派用量 |
+| Python | **387/387** | 实际 sdist→wheel 默认/MCP 均通过，含新版公开 runner |
+| Rust | 默认 **156** / MCP **161**，examples/fmt | 实际 crate 源码外默认 **4** / MCP **5** 通过 |
+
+父级用最终三语言二进制及源码独立运行 HTTP **15**、workflow **15**、timeline **4**、Journal **8**、model-usage **23**，以及新增两种模式的 delegation/usage 对照，共 **67** 项。新 runner 给每次真实调用报告 7/3/2 最终计量，核对同 wire 两个 selected key、child 两次加 ask 一次的 worker 计量、ask 用途、父树和输入总量、缓存比例、无目录冷开及文件字节不变；父 observe 调度次数由实际调用数核对，不伪设固定模型次数。
+
+原用户演示文档、图片删除、docs.zip 与 .playwright 等 **46 条路径**逐一按 SHA256/缺失状态复核保持原样，不纳入本次提交。所有包/schema 保持初始 **0.1.0**，共同 schema 合计十项。验证为受控模型/本地故障及实际包消费，不新增真实 provider/IAM/远端业务 MCP/断电证据。父子权限、IDLE 唤醒与取消/恢复的另一轮已授权独立审计由并行任务接续，独立问题不混入本次合并提交；Rust target 留给该任务复测并最终清理。
+
+本轮收尾：四个实际分发包的 **89 个**运行时/构建文件与最终源码逐字节一致；归档后 current specs **14/14** strict、十项 schema/包锁映射、本地文档链接及 diff 检查通过。新的集成 change 按实际验收归档，历史 model/usage 八份归档及 delegation 归档均保留。

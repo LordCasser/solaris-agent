@@ -12,6 +12,8 @@
 |---|---|
 | [`config`](../src/config.rs) | `Kind`、`Channel`、`Handler`、四个 `define_*_channel`；校验 provider、角色、额度；`Tool` 保存 schema validator，`ToolHandler`/`BoundTool` 承接工具实现 |
 | [`core`](../src/core.rs) | `ServerOptions`、`AgentServer`、`Session`、`Submission`、`WorkflowContext`；授权、快照、输入、worker/timer、模型及工具调度、停止与恢复集中于此 |
+| [`delegation`](../src/delegation.rs) | core 私有子模块；intrinsic conversation 工具、Tokio 子任务、冻结问答与 send 来源、父子资格及局部停止 |
+| [`usage`](../src/usage.rs) | 原 request/attempt 快照的 token、缓存、模型/用途分组与归属范围，只投影原事实 |
 | [`attempt`](../src/attempt.rs) | 私有模型 attempt 工作类型及互斥结果/错误；serde 维持原扁平 JSON、开放 usage 和未知扩展 |
 | [`journal`](../src/journal.rs) | JSONL 批次序号、重放、尾片段修复、记录校验回调与故障锁定；存储接口为同步函数 |
 | [`history`](../src/history.rs) | `Records`/`Changes`、不可变消息前缀、冻结 payload 投影、闭合压缩选区与摘要来源验证 |
@@ -105,7 +107,7 @@ Rust API 使用 `create_session`、`deadline_at` 等 snake_case；配置与输�
 
 ## 调查结果与已提交工具事实
 
-workflow/loop 的 `WorkflowContext::investigate` 使用角色的 `end` 对象 JSON Schema。SDK 将本机 `end` 注入实际模型工具定义和初始 system 消息；`tools`、`modelTools` 只配置业务工具，省略 `end` 不会移除完成义务。业务 `Tool` 和 MCP 工厂不能注册同名工具。schema、指令和额度来自已保存的 session 定义，恢复不读取新配置来解释原候选。`request` 仍用于无工具的直接请求，返回原来的 `text`；generation/interactive 不使用调查完成协议。
+workflow/loop 的 `WorkflowContext::investigate` 使用角色的 `end` 对象 JSON Schema。SDK 将本机 `end` 注入实际模型工具定义和初始 system 消息；`tools`、`modelTools` 只配置业务工具，省略 `end` 不会移除完成义务。业务 `Tool` 和 MCP 工厂不能注册同名工具。schema、指令和额度来自已保存的 session 定义，恢复不读取新配置来解释原候选。`request` 仍用于无工具的直接请求，返回原来的 `text`；generation 与 interactive 主 conversation 不使用调查完成协议；interactive 委派子项仍由 `end` 完成。
 
 调查完成返回 `{status:"completed", ref, callRef, candidate}`。`candidate` 与工具事实中的参数、证据共用 `ToolValue`：小值为 `{value: ...}`，大值为 `{ref:{callRef,field,bytes,sha256}}`。内联阈值为 `min(8192, maxModelOutputBytes)`。终态只存成功 `end` 的 `callRef`，读取时从原工具证据投影候选；不会复制候选账本。父 handler 仍须检查候选和所需工具事实，再调用 `save` 或 `finish`。
 
@@ -125,3 +127,22 @@ records 与默认提交位置在同一 session 锁内捕获，分页按终结提
 interactive/workflow 在原 `publish_commit` 中保存完整提交节点及 current `{branchId, head}`。节点仅固定主 conversation 的必要版本，安全点另外固定原输入与 workflow checkpoint/progress；所有原调用仍保留原 owner。rewind 同批冻结原分支、建立新分支/history-base、选择 current 并保存 operationId 回执，确认后失效旧 epoch/观察 generation。新分支不启动 worker，workflow 的显式新接纳跳过 parse/initial 并采用新期限和额度。
 
 主 conversation 的新 history id 共享原序列前缀，旧请求的 history id/count/compaction/notes 不变。`timeline::Sequence` 用不可变 Arc 叶块与平衡节点做范围与稀疏查询；采用状态由冻结请求或 conversation 版本固定，不由消息 root 判等。完整重放仍校验原始引用和父子收尾；D-J01 已优化热写集与无关索引更新，主 BTreeMap 首写及完整 cold 的保留成本见 [Journal 设计与验证](journal-candidate-validation.md)。API、复杂度和验证边界见 [timeline-branches](timeline-branches.md)。
+
+
+## 父子 conversation 委派
+
+共同语义见 [conversation-delegation](../../openspec/specs/conversation-delegation/spec.md)。workflow/loop 的调查与 interactive 主 conversation 可在 channel 顶层配置 `delegation: {targets, maxGeneration, maxChildren}`。targets 是带 `end` schema 的普通角色，根代数为 0；`maxChildren` 限制 session 同时未终结的子项数。未配置 delegation 时不注入系统工具。宿主不注册 `conversation_create/observe/cancel/message`，这些名字由 SDK 保留。
+
+`src/delegation.rs` 复用原记录和提交锁。create 按父 turn 与 key 定位原子项，子记录与创建回执同批保存，随后由 Tokio 任务并发驱动原调查循环。每个子项冻结目标模型、指令和权限上限；普通工具取父级实际允许且可见工具、目标配置与当前授权的交集。子项达到限深时，工具 schema 和初始指令移除 create；实际创建仍在提交锁内检查。初始 system 消息包含自身、父级 conversationId 与 generation，压缩时保留该系统上下文。
+
+任务内 `CONVERSATION_SCOPE` 为模型、普通工具及原 `checked_commit` 提供局部资格。检查沿当前父 turn 追溯祖先；子项失败和 `conversation_cancel` 关闭目标子树，父级与兄弟不会被写成输入失败。ToolContext 的 watch 接收本地子树停止，并接收全局停止传播；这是本地取消通知，不证明远端动作撤销。正常父终态等待直接子任务完成清理，祖先终结前所有后代必须收尾。运行时关闭停掉执行任务，保留原记录供显式恢复。
+
+observe 只投影状态、活动类别及计数。`wait=true` 先订阅现有 commit broadcast，再检查状态，整个等待期间不持有模型或外部工具并发许可；只有选中子项终结、内部消息或原停止/期限等条件才完成原 ToolCall。没有 synthetic turn、后台采样或定时轮询。
+
+send 先验证收件方出生工具上限及当前读取权能覆盖发送方来源，再将原来源调用引用与回执、收件事实按同一原 callRef 原子保存；接收者在没有 request/batch 的闭合边界消费一次，历史正文明确标记内部发送方。send 与成功终态共享锁次序：先接纳的消息必须在完成前处理，先终结的目标拒收。内部消息不会新建用户 input 或授予权限。主 interactive 历史公开可选 senderConversationId；模型 wire 去掉该元数据，保留正文中的来源标记。子项历史与流片段不进入主历史及 partial。
+
+内部 tool 消息保留原 callRef，模型 wire 剥离该引用；闭合历史中的 ask/send 来源沿原记录递归追溯，消费和后续实际模型派发继续检查当前读取权。
+
+ask 固定目标最近闭合有效历史、sourceCommit 和原工具调用引用，复用原 request/attempt 发起独立无工具请求。问题计入调用者模型额度，usage 的 purpose 为 ask，子项和问答都归原 submission。采用前、模型实际派发前和恢复时复查当前模型/来源权限；目标曾经 ask 获取的信息递归追溯原来源，不能以系统工具名称绕过调用者出生工具上限。已终结子项可回答固定结果，ask 不改写其历史或重新启动它。
+
+专测见 [delegation.rs](../tests/delegation.rs)；[delegation_contract](../examples/delegation_contract.rs) 只经公开 SDK 和模型工具回执验证两种 channel、并行子项及无工具问答，可供三语言共同脚本和打包消费者使用。
