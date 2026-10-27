@@ -28,7 +28,7 @@ npm start
 |---|---|
 | SOLARIS_API_TOKEN | 调用本服务的 Bearer 凭证，至少 24 字符 |
 | SOLARIS_ENDPOINT | Chat Completions API 根地址，例如包含 `/v1` 的根；协议追加 `/chat/completions` |
-| SOLARIS_MODEL | endpoint 的模型 ID |
+| SOLARIS_MODEL | provider 的模型 ID |
 | SOLARIS_CONTEXT_TOKENS | 模型上下文上限，正整数 |
 | SOLARIS_MAX_OUTPUT_TOKENS | 输出预留及模型输出上限，正整数 |
 | SOLARIS_LLM_KEY | 调用模型的 BYOK 密钥；派发时才解析 |
@@ -56,7 +56,7 @@ const channel = defineGenerationChannel({
   name: 'text',
   version: '1',
   generate: {
-    model: { endpoint: 'primary', modelId: 'configured-model' },
+    model: 'primary/configured-model',
     instructions: '根据提供的材料回答问题。',
     sampling: { maxOutputTokens: 256 },
   },
@@ -69,7 +69,7 @@ const channel = defineGenerationChannel({
 
 generation 默认输入为非空字符串。自定义 JSON 输入须同时配置 `parseInput` 和 `renderInput`；`readOutput` 返回 JSON。三个函数均为同步、无外部副作用的部署代码。接纳前完成输入解析，恢复使用已保存的解析结果；已保存模型回答但未完成校验时，可重新执行输出校验。generation 仍拒绝 tools、skills 和交互输入 mode。
 
-`createAgentServer` 接受 channel、endpoint、工具定义、数据目录、实现摘要、`authorize` 和 `resolveCredential`。`authorize` 分别处理 create/read/execute/cancel/tool/rewind，并检查传入的主体、channel、材料来源及模型范围；执行与正文读取都必须检查材料权限。返回 `unknown` 或抛错代表权限暂不可确认。取消检查不依赖材料正文读取权。BYOK 解析函数只返回当前密钥，不将密钥保存到快照。
+`createAgentServer` 接受 channel、provider、工具定义、数据目录、实现摘要、`authorize` 和 `resolveCredential`。`authorize` 分别处理 create/read/execute/cancel/tool/rewind，并检查传入的主体、channel、材料来源及模型范围；执行与正文读取都必须检查材料权限。返回 `unknown` 或抛错代表权限暂不可确认。取消检查不依赖材料正文读取权。BYOK 解析函数只返回当前密钥，不将密钥保存到快照。
 
 宿主完成认证后使用所得 principal 调用 SDK，不从业务正文取得身份：
 
@@ -101,7 +101,7 @@ const channel = defineInteractiveChannel({
   name: 'chat', version: '1',
   tools: ['case_lookup'],
   conversation: {
-    model: { endpoint: 'primary', modelId: 'configured-model' },
+    model: 'primary/configured-model',
     instructions: '只根据获准材料回答。',
     sampling: { maxOutputTokens: 512 },
     tools: ['case_lookup'],
@@ -134,7 +134,7 @@ const result = await second.wait();
 ```ts
 type Checkpoint = { phase: 'investigate' } | { phase: 'report'; conclusion: string };
 const model = {
-  model: { endpoint: 'primary', modelId: 'configured-model' },
+  model: 'primary/configured-model',
   instructions: '只根据已取得的证据回答，说明缺失信息。',
   sampling: { maxOutputTokens: 512 },
 };
@@ -255,9 +255,9 @@ session 保存在 `data/<channel>/sessions/<sessionId>/main.jsonl`。每行是�
 
 只读打开忽略但不截除末尾半行；显式恢复或取消时才检查并修复尾部。完整行损坏则报错，不跳过。写入结果不明后，该 session 停止派发并拒绝沿旧内存返回正文；关闭后重新打开，以磁盘记录判断事实。
 
-恢复先处理已有终态、停止和到期，再检查原实现、endpoint 和当前执行权限。运行中确认撤权保存失败；恢复时条件不足或权限不明保持 blocked。条件修复后，可信宿主显式调用 `session.resume()`；GET、重新登录、重复提交都不解除 blocked。恢复不重置期限、次数或原输入，不复活失败或取消的处理。
+恢复先处理已有终态、停止和到期，再检查原实现、provider 和当前执行权限。运行中确认撤权保存失败；恢复时条件不足或权限不明保持 blocked。条件修复后，可信宿主显式调用 `session.resume()`；GET、重新登录、重复提交都不解除 blocked。恢复不重置期限、次数或原输入，不复活失败或取消的处理。
 
-演示入口以编译后的服务代码及锁文件计算 `implementationHash`。自定义宿主也须覆盖所有业务函数和运行代码，不能以手写版本号代替。配置内容随 session 保存；未完成工作只能在原实现及 endpoint 仍可用时继续。已完成结果不再依赖旧模型凭证或旧业务实现，但每次读取仍检查当前权限。
+演示入口以编译后的服务代码及锁文件计算 `implementationHash`。自定义宿主也须覆盖所有业务函数和运行代码，不能以手写版本号代替。配置内容随 session 保存；未完成工作只能在原实现及 provider 仍可用时继续。已完成结果不再依赖旧模型凭证或旧业务实现，但每次读取仍检查当前权限。
 
 模型请求由 core 管理有限 attempt，协议每次只发送一次。attempt 写入完成后、实际发送前重新检查当前执行与材料权限；登记不证明已经发送。默认总期限 120 秒、单次请求最多 60 秒、最多 2 次 attempt；全局最多 4 个请求在途、64 个请求等待。原请求已登记但远端结果未知时，恢复可能重新请求并重复计费，不承诺远端恰好调用一次。
 
@@ -265,7 +265,7 @@ session 保存在 `data/<channel>/sessions/<sessionId>/main.jsonl`。每行是�
 
 conversation 请求达到硬预算或收到 provider 的 context-overflow 时，会在原请求仍有剩余 attempt 和期限的条件下尝试一次阻塞压缩。摘要仅接收最老闭合前缀、无工具，使用相同模型及期限，独立最多两次 attempt。五节摘要通过结构、来源引用、完整替换块缩短和严格预算检查后，与替代请求及剩余额度同批采用。历史输入原文由程序从原日志保留，固定内容、当前输入、最近完整交互及近期原文不丢弃；无合法范围或摘要仍超限时明确失败，不递归摘要。取消先提交不采用迟到候选，候选保存后重启不重新采样。手动与提前压缩未实现。
 
-已知 usage 更新原 attempt，重发另记 attempt；缺失字段保持未知，不填零。input/output 为总量，缓存和 reasoning 字段为其中明细，不额外加到总量。接纳、attempt 登记及终态保存原时间。运行 log 仅输出脱敏故障代码和归属；`/report` 及统计聚合未实现。
+已知 usage 更新原 attempt，重发另记 attempt；缺失字段保持未知，不填零。input/output 为总量，缓存和 reasoning 字段为其中明细，不额外加到总量。接纳、attempt 登记及终态保存原时间。运行 log 仅输出脱敏故障代码和归属；跨 session `/report` 未实现；session usage 聚合已按逐字段确认与缓存覆盖合同交付，见本页本轮记录。
 
 输入原始 JSON 上限 64 KiB，HTTP 正文上限 128 KiB，单条持久批次上限 1 MiB，模型 SSE 响应上限 512 KiB。SSE 使用有界缓冲，慢观察者断开后重新读取快照；断连不会取消工作。HTTP 每 15 秒尝试发送注释心跳，心跳与业务事件串行重新认证并检查当前读取权；前次心跳未结束时跳过本次。空闲时失权也关流，心跳不写 JSONL，连接结束清理定时器。interactive 支持正文 delta，但 SSE 没有事件 ID 或逐条补发游标，重连通过快照和固定提交边界的历史分页补齐。
 
@@ -299,7 +299,7 @@ conversation 请求达到硬预算或收到 provider 的 context-overflow 时，
 | C-02 | 两个主体隔离、当前授权、撤权失败、授权未知、读取与取消分开、列表过滤 | core 与 [HTTP 测试](../test/http.test.ts) |
 | C-03 | 原 ID 去重、并发创建、完整写入但回执丢失后找回 | core 与 [journal 测试](../test/journal.test.ts) |
 | C-04、G-03 | REST 状态码、SSE 快照、断连重连、凭证失效、GET 不执行 | HTTP 测试 |
-| C-05、C-06 | SIGKILL 后恢复、原期限和请求、缺实现或旧 endpoint、恢复检查中取消、迟到结果 | core 测试 |
+| C-05、C-06 | SIGKILL 后恢复、原期限和请求、缺实现或旧 provider、恢复检查中取消、迟到结果 | core 测试 |
 | C-08 | 累计 usage 更新、未知字段、原时间、不保存密钥、log 失败不重试 | core 与 [协议测试](../test/protocol.test.ts) |
 | G-02 | 请求封装、Bearer/X-API-Key、UTF-8 SSE、结束标志、协议错误脱敏 | 协议测试与下述 BigModel 真实联调 |
 | W-01、W-02 | 固定 workflow 的请求、调查、采用、报告；唯一输入、key 冲突、原配置和无主 conversation | [workflow.test.ts](../test/workflow.test.ts) 与 [workflow-mcp.test.ts](../test/workflow-mcp.test.ts) |
@@ -403,3 +403,21 @@ D-J01 的实际改动、反向约束边界与计数/独立墙钟命令见 [Journ
 ## 2026-10-27 D-J02 head 出生版本核对
 
 新增 [frozen-head.test.ts](../test/frozen-head.test.ts) 使用真实 Journal、压缩日志及确定性 UUID 碰撞，核对旧 head 重用在热/冷路径均拒绝，旧快照/请求、失败候选、新 head 后续提交与 rewind 保持一致。相关测试 **53/53**、完整 `npm test` **251/251**、`npm run check` 通过，运行时和 0.1.0 包版本未变。本轮不重新执行未变包的消费者测试，也不宣称已解决所有冻结引用债务；节点身份的具体证据和范围见 [timeline 说明](timeline-branches.md)。
+
+## 2026-10-27 Provider/model 与逐字段 usage 验证
+
+按依赖先完成[模型身份增量](../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md)，身份阶段 `npm test` 253/253、`npm run check` 通过；然后完成[统计增量](../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。最终受控回归 `npm test` 270/270、`npm run check`、本语言 `openspec validate --all --strict` 3/3 与 `git diff --check -- typescript` 通过。版本保持首次正式发布前 0.1.0。
+
+[model-usage.test.ts](../test/model-usage.test.ts) 的 15 项覆盖同 provider/跨 provider 同 wire、含斜线模型 key、裸名/大小写/编码错误、重复目录、所选 key 撤权、wire 映射漂移阻塞恢复；另验证临时更正、逐字段最终与重复声明、冲突整次拒绝、最终输入后断流、无值确认、未知/零、最终子项关系、安全整数及公开 503。HTTP 覆盖相同 SDK 数值、显式 null、未知 query/缺 requestId 的 400、范围 404。完整及增量候选都拒绝身份/attempt 引用缺失与旧观测删除。
+
+固定快照测试在授权 await 期间提交更晚计量，旧响应保留旧值与 commitSeq，下一次查询见新值；交付前撤权、session 关闭都拒绝旧结果。基础 read 的 sources 为空且没有 model，来源/model 读取被拒绝时仍能 openSession 取数字，view 继续拒绝正文。缺旧目录/实现/凭证仍可只读，半行尾部不截除。loop 测试统计两轮同名 `conversation:scan` 并按 requestId 隔离，缓存覆盖按共同样本计算；compaction 测试验证摘要在原输入/turn 的用途分组，父范围没有重复相加。rewind 测试保留原分支真实调用，冷重建后总量与 scope 不变。
+
+Journal 候选测试额外核对失败校验及整行写完丢回执都不发布 usage 索引；新进程冷打开恢复磁盘已提交的一次事实。现有部分写入、恢复、SIGKILL、deadline、attempt 登记期间撤权及关闭竞争仍在上述完整回归中通过。热 attempt 更新继续通过 D-J01 的局部闭包与旧 root 保持断言。
+
+`npm run test:package` 1/1 通过：在源码树之外从实际 npm tarball 安装，`--omit=dev` 后 MCP 包不存在，根 ESM、严格消费者声明、wire 映射与 Session.usage 实际执行通过；随后显式安装 MCP peer，运行本地受控 HTTP MCP 工具、end/事实、重启、rewind/continuation 和子路径类型消费。消费者和 tarball 临时目录由测试清理，没有用源码路径或 workspace 导入代替分发产物。
+
+这些是本地受控验证；本次没有真实 provider 或远端 MCP 联调，没有修改或迁移用户旧卷，也没有执行跨 session report、计费或 KV 显存测量。共同 fixture 与独立交叉审查由根验收单独记账后统一归档。
+
+根[共同计量脚本](../../scripts/check-model-usage-contract.py)的 TypeScript 分支 23/23 case 通过，runner 为 [model-usage-contract-runner.ts](../test/model-usage-contract-runner.ts)：公共 workflow/SDK/HTTP、同 wire 多 key、逐字段更新与非法事件、UTF-8 排序、去掉旧目录的冷开、范围错误和查询前后日志字节一致均按共同数据比较；跨语言最终结果与归档由根验收维护。Rust 代理独立审查了 TypeScript 的索引发布、冻结映射、逐字段校验和范围/基础权限边界，未发现阻断，并实际执行 15 项 model-usage 专项全部通过。
+
+隔离工作树复验：从干净基线仅重建本轮 provider/model 与 usage 改动，排除另一项 delegation 工作后，`npm test` 270/270、`npm run check`、实际 tarball `npm run test:package` 1/1、native OpenSpec strict 3/3、共同计量 23/23、workflow 15/15 和 timeline HTTP 四组再次通过。对抗核对确认物理 attempt 索引仍随原 Journal 批次发布，冻结请求保留原 key/wire 映射，范围与基础读取授权不依赖 delegation。

@@ -19,12 +19,12 @@ from solaris_agent.history import read_payload
 
 OWNER = {"namespace": "runtime-test", "id": "alice", "scope": "team"}
 HASH = "a" * 64
-ENDPOINT = {
+PROVIDER = {
     "id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
     "auth": {"scheme": "bearer", "credentialRef": "test-key"},
     "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 1024}],
 }
-ROLE = {"model": {"endpoint": "model", "modelId": "text"}, "instructions": "Use supplied evidence.",
+ROLE = {"model": "model/text", "instructions": "Use supplied evidence.",
         "sampling": {"maxOutputTokens": 256}}
 
 
@@ -74,11 +74,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await within(server.close())
         self._temp.cleanup()
 
-    async def open_server(self, *, channels=None, endpoints=None, protocol=None, authorize=None, tools=(), data_dir=None):
+    async def open_server(self, *, channels=None, providers=None, protocol=None, authorize=None, tools=(), data_dir=None):
         server = await within(create_agent_server(
             data_dir=data_dir or self.data_dir,
             channels=channels or [generation()],
-            endpoints=endpoints or [ENDPOINT], implementation_hash=HASH,
+            providers=providers or [PROVIDER], implementation_hash=HASH,
             authorize=authorize or (lambda _access: True),
             resolve_credential=lambda _owner, _ref: "test-secret",
             protocol=protocol or immediate(), tools=tools,
@@ -323,7 +323,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await within(session.view()))["loop"]["status"], "stopped")
 
     async def test_compaction_preserves_original_question_and_rejects_bad_candidate(self):
-        compact_endpoint = {**ENDPOINT, "models": [{"id": "text", "contextTokens": 2000, "maxOutputTokens": 256}]}
+        compact_provider = {**PROVIDER, "models": [{"id": "text", "contextTokens": 2000, "maxOutputTokens": 256}]}
         channel = define_interactive_channel(
             name="compact", version="1", conversation={**ROLE, "context": {"headroomTokens": 0, "keepRecentTokens": 300}},
             limits={"timeoutMs": 10000},
@@ -341,7 +341,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 regular_requests.append(request)
                 yield {"type": "result", "text": "answer " + "x" * 100, "stop": "stop"}
 
-        server = await self.open_server(channels=[channel], endpoints=[compact_endpoint], protocol=Protocol(stream))
+        server = await self.open_server(channels=[channel], providers=[compact_provider], protocol=Protocol(stream))
         session = await self.create(server, "compact")
         for index in range(4):
             receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id=f"q{index}", content=f"question {index}; preserve this exact text"))

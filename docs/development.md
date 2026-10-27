@@ -10,7 +10,7 @@
 
 ## 当前范围
 
-已实现 generation、固定 workflow、interactive、固定间隔 loop 和 W-05 阻塞压缩。四类 channel 共用持久接纳、当前授权、模型/工具调用、取消与恢复；interactive 另外提供正文 SSE 和消息历史。interactive/workflow 还支持 timeline 分支、rewind 与共享上下文索引，新接纳和取消显式绑定 branchId。逐项验证与历史测试结果见[实现矩阵](implementation-matrix.md)。
+已实现 generation、固定 workflow、interactive、固定间隔 loop 和 W-05 阻塞压缩。四类 channel 共用持久接纳、当前授权、模型/工具调用、取消与恢复；interactive 另外提供正文 SSE 和消息历史。interactive/workflow 还支持 timeline 分支、rewind 与共享上下文索引，新接纳和取消显式绑定 branchId。模型使用完整 provider/model key；session usage 从原 attempt 投影 token、逐字段确认与缓存覆盖。逐项验证与历史测试结果见[实现矩阵](implementation-matrix.md)。
 
 动态计划、模型委派、手动及提前压缩、ask/send、权限分类和 feedback 等仍按 [PRD](prd/delivery-plan.md) 排期。根架构文档解释这些能力的目标边界，不代表已经开放配置或接口。
 
@@ -38,9 +38,9 @@ python/.venv/bin/python rust/scripts/check-package.py
 
 TypeScript 在临时消费者安装 npm tarball，验证默认无 MCP、类型边界、generation 与 workflow/native tool、已保存结果重开及原 ID 去重。Python 在临时独立 venv 安装 wheel；Rust 解包实际 crate，由独立消费者依赖解包后的包，不依赖仓库路径。语言内部测试仍可访问实现用于故障注入，不能因此扩大公共入口。各语言开发指南记录实际验证范围。
 
-[版本检查脚本](../scripts/check-release.py)核对三语言 manifest/锁文件、README 整体与包版本映射及七项 schema 的 spec 声明；可加 `--tag v0.1.0` 核对拟用 tag，不会创建 tag 或发布。共同 schema 未改变时可继续使用原版本，不能把包版本自动当作 schema 版本。
+[版本检查脚本](../scripts/check-release.py)核对三语言 manifest/锁文件、README 整体与包版本映射及已登记 schema 的 spec 声明；可加 `--tag v0.1.0` 核对拟用 tag，不会创建 tag 或发布。共同 schema 未改变时可继续使用原版本，不能把包版本自动当作 schema 版本。
 
-[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行语言回归、规格检查、包消费及共同 HTTP/workflow/timeline 对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及许可证，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充外部发布完成。
+[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行语言回归、规格检查、包消费及共同 HTTP/workflow/timeline/Journal/model-usage 对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及许可证，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充外部发布完成。
 
 本地生成验证产物的标准命令：
 
@@ -111,3 +111,15 @@ python3 scripts/check-journal-contract.py
 ```
 
 构建要求同上，可在命令后指定语言。内部 JSONL 编码只在 fixture 中适配，不是跨语言共享格式。热写集与完整校验的逐批差分、失败候选不发布、旧快照、取消和资源所有权由各语言原生测试验证；成本测量分别见 [TypeScript](../typescript/docs/journal-candidate-validation.md)、[Python](../python/docs/journal-candidate-validation.md) 和 [Rust](../rust/docs/journal-candidate-validation.md)。
+
+## 模型身份与用量对照
+
+[check-model-usage-contract.py](../scripts/check-model-usage-contract.py) 通过公开 SDK、HTTP 和真实 JSONL 对比 23 组模型身份与数值案例；输入、输出和验收边界见 [fixture 约定](../scripts/model-usage-contract-fixture.md)。
+
+```sh
+npm --prefix typescript run build
+cargo build --manifest-path rust/Cargo.toml --locked --example model_usage_contract
+python3 scripts/check-model-usage-contract.py
+```
+
+脚本核对同 wire 的不同目录 key、授权身份、逐字段确认、未知与明确零、累计修正、非法更新原子拒绝、缓存分母/覆盖、安全整数与 UTF-8 排序；查询及无目录冷打开不能改变原文件或派发模型。HTTP/timeline 共同对照另核对重启后的未知 attempt、rewind 全分支统计及摘要归属；原生测试承担 loop、并发授权、关闭和写入故障验证。

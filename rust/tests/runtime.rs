@@ -71,7 +71,7 @@ fn principal() -> Value {
     serde_json::from_str(PRINCIPAL).unwrap()
 }
 
-fn endpoint(context_tokens: u64) -> Value {
+fn provider(context_tokens: u64) -> Value {
     json!({
         "id": "model",
         "type": "chat-completions",
@@ -83,7 +83,7 @@ fn endpoint(context_tokens: u64) -> Value {
 
 fn role() -> Value {
     json!({
-        "model": {"endpoint": "model", "modelId": "text"},
+        "model":"model/text",
         "instructions": "Use supplied evidence.",
         "sampling": {"maxOutputTokens": 256}
     })
@@ -164,7 +164,7 @@ fn options(
     let mut options = ServerOptions::new(
         data_dir,
         channels,
-        vec![endpoint(8192)],
+        vec![provider(8192)],
         HASH.repeat(64),
         authorizer,
         resolver,
@@ -348,9 +348,9 @@ async fn cumulative_usage_updates_one_attempt_without_filling_unknown_fields() {
     let temp = TempDir::new();
     let protocol = Arc::new(MockProtocol::new(|_| {
         Box::pin(futures_stream::iter(vec![
-            Ok(json!({"type":"usage","usage":{"input":2},"usageFinal":false})),
-            Ok(json!({"type":"usage","usage":{"input":5,"futureMeter":9},"usageFinal":true})),
-            Ok(json!({"type":"usage","usage":{"output":3},"usageFinal":true})),
+            Ok(json!({"type":"usage","usage":{"input":2},"finalFields":[]})),
+            Ok(json!({"type":"usage","usage":{"input":5},"finalFields":["input"]})),
+            Ok(json!({"type":"usage","usage":{"output":3},"finalFields":["output"]})),
             Ok(json!({"type":"result","text":"done","stop":"stop"})),
         ]))
     }));
@@ -393,11 +393,8 @@ async fn cumulative_usage_updates_one_attempt_without_filling_unknown_fields() {
         .collect::<std::collections::BTreeMap<_, _>>();
     assert_eq!(attempts.len(), 1);
     let (key, attempt) = attempts.into_iter().next().unwrap();
-    assert_eq!(
-        attempt["usage"],
-        json!({"input":5,"output":3,"futureMeter":9})
-    );
-    assert_eq!(attempt["usageFinal"], true);
+    assert_eq!(attempt["usage"], json!({"input":5,"output":3}));
+    assert_eq!(attempt["finalFields"], json!(["input", "output"]));
     assert_eq!(attempt["outcome"], "result");
     let versions = changes
         .iter()
@@ -407,7 +404,7 @@ async fn cumulative_usage_updates_one_attempt_without_filling_unknown_fields() {
     assert_eq!(versions.len(), 5);
     assert_eq!(versions[0]["usage"], json!({}));
     assert_eq!(versions[1]["usage"], json!({"input":2}));
-    assert_eq!(versions[2]["usageFinal"], false);
+    assert_eq!(versions[2]["finalFields"], json!(["input"]));
     assert!(versions[2]["usage"].get("output").is_none());
     assert!(
         versions
@@ -1089,8 +1086,8 @@ async fn loop_rounds_are_independent_and_stop_prevents_another_round() {
 #[tokio::test]
 async fn compaction_keeps_original_inputs_and_rejects_an_invalid_summary() {
     let temp = TempDir::new();
-    let mut compact_endpoint = endpoint(2000);
-    compact_endpoint["models"][0]["maxOutputTokens"] = json!(512);
+    let mut compact_provider = provider(2000);
+    compact_provider["models"][0]["maxOutputTokens"] = json!(512);
     let mut conversation = role();
     conversation["context"] = json!({"headroomTokens": 0, "keepRecentTokens": 300});
     let channel = define_interactive_channel(
@@ -1129,7 +1126,7 @@ async fn compaction_keeps_original_inputs_and_rejects_an_invalid_summary() {
         Arc::new(protocol),
         Arc::new(Allow),
     );
-    options.endpoints = vec![compact_endpoint];
+    options.providers = vec![compact_provider];
     let server = within(AgentServer::create(options)).await.unwrap();
     let session = create_session(&server, "compact").await;
     for index in 0..4 {

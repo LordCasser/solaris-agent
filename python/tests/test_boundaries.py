@@ -17,12 +17,12 @@ from solaris_agent import (
 
 OWNER = {"namespace": "boundary-test", "id": "owner", "scope": "team"}
 HASH = "b" * 64
-ENDPOINT = {
+PROVIDER = {
     "id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
     "auth": {"scheme": "bearer", "credentialRef": "test-key"},
     "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 1024}],
 }
-ROLE = {"model": {"endpoint": "model", "modelId": "text"}, "instructions": "Use supplied context.",
+ROLE = {"model": "model/text", "instructions": "Use supplied context.",
         "sampling": {"maxOutputTokens": 256}}
 
 
@@ -69,7 +69,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
 
     async def open_server(self, *, channels=None, protocol=None, authorize=None, tools=()):
         server = await within(create_agent_server(
-            data_dir=self.data_dir, channels=channels or [gen_channel()], endpoints=[ENDPOINT],
+            data_dir=self.data_dir, channels=channels or [gen_channel()], providers=[PROVIDER],
             implementation_hash=HASH, authorize=authorize or (lambda _access: True),
             resolve_credential=lambda _owner, _ref: "test-secret", protocol=protocol or success(), tools=tools,
         ))

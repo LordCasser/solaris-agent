@@ -250,6 +250,12 @@ def check(language, session_ids):
         assert len(provider.requests("held")) == 1
         transcript["completion"] = completed["output"]
         transcript["completion-shape"] = (sorted(completed), completed["progress"], completed["cancelRequested"])
+        _, usage = expect(port, "GET", path + "/usage", 200)
+        assert usage["totals"]["attempts"] == 1 and usage["totals"]["tokens"]["total"] == 22, usage
+        assert usage["totals"]["tokens"]["cacheRead"]["observed"] is None
+        _, scoped_usage = expect(port, "GET", path + "/usage?requestId=q", 200)
+        assert scoped_usage["totals"] == usage["totals"]
+        transcript["usage"] = usage["totals"]
         _, stopped_after_success = expect(port, "POST", path + "/cancellations", 200, {})
         transcript["success-before-cancel"] = stopped_after_success
 
@@ -259,6 +265,7 @@ def check(language, session_ids):
         reopened = terminal(path)
         assert reopened["output"] == completed["output"] and reopened["commitSeq"] == completed["commitSeq"]
         assert len(provider.requests("held")) == 1
+        assert expect(port, "GET", path + "/usage", 200)[1] == usage
 
         cancelled_path = create()
         submit(cancelled_path, "cancel")
@@ -289,6 +296,12 @@ def check(language, session_ids):
         provider.gates["recover"].set()
         recovered = terminal(recovered_path)
         assert recovered["status"] == "completed"
+        _, recovered_usage = expect(port, "GET", recovered_path + "/usage", 200)
+        assert recovered_usage["totals"]["attempts"] == 2, recovered_usage
+        assert recovered_usage["totals"]["incompleteAttempts"] == 1
+        assert recovered_usage["totals"]["tokens"]["input"]["observed"] == 20
+        assert recovered_usage["totals"]["tokens"]["total"] is None
+        transcript["recovered-usage"] = recovered_usage["totals"]
         transcript["recovery"] = recovered["output"]
         transcript["provider-call-counts"] = dict(Counter(item["messages"][-1]["content"] for item in provider.calls))
         return transcript

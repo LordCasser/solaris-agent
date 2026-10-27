@@ -7,12 +7,12 @@ import { mkdtemp,rm,readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAgentServer,createHttpServer,defineGenerationChannel } from '../src/index.js';
-import type { EndpointProtocol } from '../src/types.js';
+import type { ProviderProtocol } from '../src/types.js';
 
-async function host(t:test.TestContext,protocol:EndpointProtocol={async *stream(){yield {type:'result',text:'answer',stop:'stop'};}},authenticate?:Parameters<typeof createHttpServer>[1]) {
+async function host(t:test.TestContext,protocol:ProviderProtocol={async *stream(){yield {type:'result',text:'answer',stop:'stop'};}},authenticate?:Parameters<typeof createHttpServer>[1]) {
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-http-'));
   let readable=true,tokenValid=true;
-  const core=await createAgentServer({dataDir,implementationHash:'a'.repeat(64),channels:[defineGenerationChannel({name:'text',version:'1',knowledge:[{source:'materials',text:'private material'}],generate:{model:{endpoint:'test',modelId:'x'},instructions:'Answer',sampling:{maxOutputTokens:50}},readOutput:text=>({text})})],endpoints:[{id:'test',type:'chat-completions',baseUrl:'https://example.invalid',auth:{scheme:'bearer',credentialRef:'key'},models:[{id:'x',contextTokens:4096,maxOutputTokens:100}]}],authorize:a=>a.action!=='read'||!a.sources.includes('materials')||readable,resolveCredential:()=> 'secret',protocol});
+  const core=await createAgentServer({dataDir,implementationHash:'a'.repeat(64),channels:[defineGenerationChannel({name:'text',version:'1',knowledge:[{source:'materials',text:'private material'}],generate:{model:'test/x',instructions:'Answer',sampling:{maxOutputTokens:50}},readOutput:text=>({text})})],providers:[{id:'test',type:'chat-completions',baseUrl:'https://example.invalid',auth:{scheme:'bearer',credentialRef:'key'},models:[{id:'x',contextTokens:4096,maxOutputTokens:100}]}],authorize:a=>a.action!=='read'||!a.sources.includes('materials')||readable,resolveCredential:()=> 'secret',protocol});
   const server=createHttpServer(core,authenticate??(req=>tokenValid && ['Bearer a','Bearer b'].includes(req.headers.authorization??'')?{namespace:'test',id:req.headers.authorization!.slice(7),scope:'team'}:undefined));
   server.listen(0,'127.0.0.1');await once(server,'listening');
   const address=server.address();assert.ok(address&&typeof address==='object');const base=`http://127.0.0.1:${address.port}`;

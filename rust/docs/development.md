@@ -191,3 +191,32 @@ D-J02 仅收敛 node 的派生身份，不宣称一般冻结规则全部完备�
 D-J03 与 D-J04 最终合并验证：`cargo test --locked` **127 项**（40 unit、84 integration、3 compile-fail doctest），`cargo test --locked --features mcp` **132 项**（40 unit、89 integration、3 doctest）通过。`cargo build --locked --examples`、`cargo fmt --check`、Rust diff、归档前原生 OpenSpec strict **3/3** 和相关 10 份文档本地链接检查通过。
 
 `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/check-package.py` 从实际 `.crate` 解包至源码目录之外，默认 consumer **3 项**、MCP consumer **4 项**通过，包括公开 generation/workflow、timeline 分叉与固定旧页、关闭重开和原 ID 幂等。两个 change 已分别完成验收并由根任务统一归档，本地打包不构成正式发布；共同 40 组结果由根任务记录。共同复测后已清理 target 3.1 GiB，保留锁文件、分发包与全局 Cargo 缓存。以上是受控本地验证，没有新增真实 provider/IAM/远端 MCP 或断电证据。
+
+
+## Provider/model 目录身份（2026-10-27）
+
+[本地 change](../openspec/changes/archive/2026-10-27-use-provider-model-identity/tasks.md) 先于 usage 实施：ServerOptions.providers 替代 endpoints，角色 model 使用完整字符串，按首个斜线精确拆分。request.model 保存 selected key，payload.model 保存 wire 值；同 provider 别名或跨 provider 的相同 wire 不合并身份。授权、summary 和恢复使用原 key，恢复仍比较完整 provider 配置、工具与 implementation hash。
+
+身份阶段原 127 项迁移回归与 3 项专项通过后再进入统计。最终 `tests/model_identity.rs` 验证共享 wire 的三条 key（含斜线 model id）、精确匹配/重复/provider 斜线拒绝、授权字符串与配置漂移阻塞；所有 tests、examples 和 consumer 已迁移。持久 validator 校验 frozen role 的 provider 部分与实际 provider id 一致，不能只按 model 后缀冒认另一个目录。
+
+对抗审查还固定了无 attempt 的新 request 必需字段：requestRef/model/owner/purpose 缺失先在实际 full/hot/独立 cold 及统计上复现，修复后均拒绝。合法已准备但尚未登记 attempt 的 request 仍可返回空统计。历史手工测试数据显式补齐新字段，生产代码没有测试兼容条件、补身份或静默跳过坏 request。旧卷不隐式迁移，初始 0.1.0 与 Cargo.lock 不变。
+
+## Token 与缓存统计（2026-10-27）
+
+[本地 change](../openspec/changes/archive/2026-10-27-add-token-cache-statistics/tasks.md) 复用 Attempt.final_fields 和原 JSONL；事件按数值安全整数规范输入（1.0 同 1），按整个事件合并后验证。已确认值不改写/降级，字段缺失保持未知，五种计量之外的字段、无值确认及最终分项越界原子拒绝。Chat Completions 映射 cache_write_tokens，并仅在合法 usage object、空 choices 的帧确认实际字段；DONE/result 和业务成功不补 finalFields。
+
+Session::usage 与 HTTP 使用完整物理 Records，覆盖全部分支与 loop 轮；请求的 selected key、purpose、owner、summaryFor 决定唯一 attempt 集合。Metric/cache/byModel/byPurpose 从同一快照计算，不保存累计账本。基础 read 使用空 sources、不带 model；公开 open 返回句柄，正文方法继续独立核对来源。HTTP 正常 open 预检后，在 usage 自身入口捕 Records/seq，等待 read 期间的新计量不会混入旧响应；交付前撤权、关闭及存储失效仍拒绝。
+
+`real_loop_rounds_preserve_all_usage_and_namespace_the_same_scan_reference` 通过公开 loop/native end 实际执行两轮同局部 scan，分别选择 a/analysis 与 b/org/model：session 计 2 次/220 token，各 requestId 与其实际公开 ref 分别计 1 次/110，交叉 ref 返回 404，停止后冷读取相同。pure usage 单元覆盖 summary 继承源归属、空/未知/零、90% 命中与 10% 输入覆盖、明确零后 9%、分组排序和溢出；原生恢复/共同 timeline 另验证真实压缩请求的独立 purpose 与无重复消费。
+
+`model_identity` 的其他公开回归覆盖基础数字读取在目录/实现/材料不可用时仍成功而 view 拒绝、invalid-usage 保留旧确认、断流保留最终 input/cacheRead、HTTP 400/404/503、授权等待后的固定快照、失权及关闭。Journal owned-guard 用例包含实际 usage 批次：await 被丢弃后完整行只保存一次，close 等待原所有者，旧 Arc 不变；非法归属或 final 值中间行不能被后来原值伪修复。
+
+最终全部命令在隔离 worktree 执行，已剥离并发外部 delegation 工作，不修改原目录或其 target：
+
+- `cargo test --locked`：**142 项**，46 unit、93 integration、3 compile-fail doctest。
+- `cargo test --locked --features mcp`：**147 项**，46 unit、98 integration、3 doctest。
+- `cargo build --locked --examples`、`cargo fmt --check`、Rust diff 与归档前 OpenSpec strict **3/3** 通过。
+- `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/check-package.py`：实际 `.crate` 解包至源码目录外，默认 consumer **3 项**、MCP **4 项**通过，均调用公开 UsageOptions/Session::usage 并保留 generation/workflow、timeline、重开与幂等断言。
+- `python3 scripts/check-model-usage-contract.py rust`：公开 SDK/HTTP runner **23/23** 通过，覆盖安全数值、原子拒绝、null/zero、缓存分母、同 wire 身份、UTF-8 排序、cold/scope/HTTP 错误和读取不改日志。
+
+对 TypeScript production 的模型目录、最终字段、facts 候选发布、范围投影与基础读取独立读审，并重跑其 15 项专项，无剩余阻断。Python 同行发现的 Rust 缺请求身份绕过已红绿修复。最终三语言共同脚本由根任务使用冻结 binaries 复跑并记账（65 组）；两项 change 由根统一按依赖归档，本地打包不是正式发布。隔离树 target 由根在共同验收后统一清理，锁与全局缓存不变。以上是受控协议、权限、文件和分发验证，没有新增真实 provider/IAM/远端 MCP 或主机断电证据。

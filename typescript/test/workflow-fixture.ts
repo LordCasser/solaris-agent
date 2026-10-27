@@ -1,6 +1,6 @@
 import { defineWorkflowChannel, defineTool } from '../src/index.js';
 import { AgentRuntime } from '../src/core.js';
-import type { ServerOptions, Endpoint, EndpointProtocol, Json, WorkflowContext, ToolConfig } from '../src/index.js';
+import type { ServerOptions, Provider, ProviderProtocol, Json, WorkflowContext, ToolConfig } from '../src/index.js';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,8 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { TestContext } from 'node:test';
 
 export const owner={namespace:'test',id:'alice',scope:'team'};
-export const endpoint:Endpoint={id:'model',type:'chat-completions',baseUrl:'https://example.invalid/v1',auth:{scheme:'bearer',credentialRef:'test'},models:[{id:'text',contextTokens:16_384,maxOutputTokens:1024}]};
-export const role={model:{endpoint:'model',modelId:'text'},instructions:'Investigate only the supplied case.',sampling:{maxOutputTokens:256},end:{type:'object',properties:{text:{type:'string'}},required:['text'],additionalProperties:false}};
+export const provider:Provider={id:'model',type:'chat-completions',baseUrl:'https://example.invalid/v1',auth:{scheme:'bearer',credentialRef:'test'},models:[{id:'text',contextTokens:16_384,maxOutputTokens:1024}]};
+export const role={model:'model/text',instructions:'Investigate only the supplied case.',sampling:{maxOutputTokens:256},end:{type:'object',properties:{text:{type:'string'}},required:['text'],additionalProperties:false}};
 export type Checkpoint={phase:'investigate'|'report';conclusion:string};
 export function workflow(options:{tools?:string[];limits?:Record<string,number>;beforeAdopt?:(ctx:WorkflowContext<string,Checkpoint>)=>Promise<void>;report?:(ctx:WorkflowContext<string,Checkpoint>)=>Promise<void>}={}) {
   const tools=options.tools??['query'];
@@ -39,7 +39,7 @@ export function workflow(options:{tools?:string[];limits?:Record<string,number>;
   });
 }
 export const query=():ToolConfig<{caseId:string},Json>=>({name:'query',description:'Read case evidence.',parameters:{type:'object',properties:{caseId:{type:'string'}},required:['caseId'],additionalProperties:false},sources:['cases'],parseArguments:v=>v as {caseId:string},execute:()=>({data:{finding:'observed'}})});
-export const protocol:EndpointProtocol={async *stream(request) {
+export const protocol:ProviderProtocol={async *stream(request) {
   const p=request.payload;
   if(!p.tools?.length){yield {type:'result',text:'validated report',stop:'stop'};return;}
   if(p.messages.some(m=>m.role==='tool')){yield endResult('evidence-based conclusion');return;}
@@ -47,7 +47,7 @@ export const protocol:EndpointProtocol={async *stream(request) {
 }};
 export async function setup(t:TestContext,options:Partial<ServerOptions>={}) {
   const dataDir=options.dataDir??await mkdtemp(join(tmpdir(),'solaris-workflow-'));
-  const defaults:ServerOptions={dataDir,channels:[workflow()],endpoints:[endpoint],tools:[defineTool(query())],implementationHash:'a'.repeat(64),authorize:()=>true,resolveCredential:()=> 'test-secret',protocol,...options};
+  const defaults:ServerOptions={dataDir,channels:[workflow()],providers:[provider],tools:[defineTool(query())],implementationHash:'a'.repeat(64),authorize:()=>true,resolveCredential:()=> 'test-secret',protocol,...options};
   const servers:AgentRuntime[]=[];
   const open=async(extra:Partial<ServerOptions>={})=>{const core=await AgentRuntime.create({...defaults,...extra});servers.push(core);return core;};
   const core=await open();

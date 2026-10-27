@@ -101,6 +101,15 @@ def call_key(turn, provider):
 
 def put_record(root, key, value):
     root = put(root, key, value)
+    if key.startswith("request:") and isinstance(value, dict) and isinstance(value.get("requestRef"), str) and value["requestRef"]:
+        index = "@request:" + value["requestRef"]
+        try:
+            origin = lookup(root, index)
+        except KeyError:
+            origin = None
+        if origin is not None and origin != key:
+            raise ServiceError("corrupt-session", 503)
+        root = put(root, index, key)
     if key.startswith("input:") and value.get("turnId"):
         root = put(root, "@turn:" + value["turnId"], key)
     if key.startswith("call:"):

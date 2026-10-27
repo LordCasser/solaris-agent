@@ -120,7 +120,7 @@ impl Harness {
 }
 
 fn channel() -> solaris_agent::Channel {
-    define_generation_channel(json!({"name":"text","version":"1","knowledge":[{"source":"materials","text":"private knowledge"}],"generate":{"model":{"endpoint":"model","modelId":"text"},"instructions":"Answer from the supplied material.","sampling":{"maxOutputTokens":50}}}),Arc::new(OutputHandler)).unwrap()
+    define_generation_channel(json!({"name":"text","version":"1","knowledge":[{"source":"materials","text":"private knowledge"}],"generate":{"model":"model/text","instructions":"Answer from the supplied material.","sampling":{"maxOutputTokens":50}}}),Arc::new(OutputHandler)).unwrap()
 }
 struct OutputHandler;
 #[async_trait]

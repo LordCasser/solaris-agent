@@ -58,7 +58,7 @@ fn owner() -> Value {
     serde_json::from_str(OWNER).unwrap()
 }
 
-fn endpoint(context_tokens: u64) -> Value {
+fn provider(context_tokens: u64) -> Value {
     json!({
         "id":"model", "type":"chat-completions", "baseUrl":"https://example.invalid/v1",
         "auth":{"scheme":"bearer","credentialRef":"test-key"},
@@ -68,7 +68,7 @@ fn endpoint(context_tokens: u64) -> Value {
 
 fn role() -> Value {
     json!({
-        "model":{"endpoint":"model","modelId":"text"},
+        "model":"model/text",
         "instructions":"Use supplied history.",
         "sampling":{"maxOutputTokens":128},
         "context":{"headroomTokens":0,"keepRecentTokens":500}
@@ -113,13 +113,13 @@ impl CredentialResolver for Allow {
 async fn server(
     dir: &TempDir,
     channels: Vec<Channel>,
-    endpoint: Value,
+    provider: Value,
     protocol: Arc<dyn Protocol>,
 ) -> AgentServer {
     let mut options = ServerOptions::new(
         dir.0.clone(),
         channels,
-        vec![endpoint],
+        vec![provider],
         HASH.repeat(64),
         Arc::new(Allow),
         Arc::new(Allow),
@@ -166,7 +166,7 @@ async fn finish_invalidates_the_invocation_before_a_later_request_can_create_wor
             )])) as ModelStream
         }
     }));
-    let server = server(&dir, vec![channel], endpoint(8192), protocol).await;
+    let server = server(&dir, vec![channel], provider(8192), protocol).await;
     let session_id = Uuid::new_v4().to_string();
     let session = within(server.create_session("finish-audit", &session_id, owner()))
         .await
@@ -272,7 +272,7 @@ async fn nonretryable_and_exhausted_summary_attempts_end_with_context_budget() {
                 }
             }
         }));
-        let server = server(&dir, vec![interactive_channel()], endpoint(5000), protocol).await;
+        let server = server(&dir, vec![interactive_channel()], provider(5000), protocol).await;
         let session_id = Uuid::new_v4().to_string();
         let session = within(server.create_session("chat", &session_id, owner()))
             .await
@@ -367,7 +367,7 @@ async fn generation_uses_five_percent_default_headroom_for_32000_context_tokens(
 
     let channel = define_generation_channel(json!({
         "name":"generate","version":"1",
-        "generate":{"model":{"endpoint":"model","modelId":"text"},"instructions":instructions,"sampling":{"maxOutputTokens":128}}
+        "generate":{"model":"model/text","instructions":instructions,"sampling":{"maxOutputTokens":128}}
     }), Arc::new(GenerationHandler)).unwrap();
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -380,7 +380,7 @@ async fn generation_uses_five_percent_default_headroom_for_32000_context_tokens(
             )])) as ModelStream
         }
     }));
-    let server = server(&dir, vec![channel], endpoint(32_000), protocol).await;
+    let server = server(&dir, vec![channel], provider(32_000), protocol).await;
     let session_id = Uuid::new_v4().to_string();
     let session = within(server.create_session("generate", &session_id, owner()))
         .await

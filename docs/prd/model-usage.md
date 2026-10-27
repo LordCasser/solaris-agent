@@ -1,6 +1,6 @@
 # PRD：模型身份与用量统计
 
-状态：2026-10-27 用户确认继续只做设计和 spec，未修改运行时。以 Grow 为参考，拆成 [use-provider-model-identity](../../openspec/changes/use-provider-model-identity/proposal.md) 和 [add-token-cache-statistics](../../openspec/changes/add-token-cache-statistics/proposal.md)。统计依赖模型身份，二者均不依赖 rewind。
+状态：2026-10-27 已落实三语言实现，按两项独立 change 验收。以 Grow 为参考，拆成 [use-provider-model-identity](../../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md) 和 [add-token-cache-statistics](../../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。统计依赖模型身份，二者均不依赖 rewind。
 
 同一个模型可能通过不同 provider 调用，不同目录项也可能发送同一个 wire model。统计必须解释实际选中了哪项配置，不能把这些调用按响应中的模型字符串合并。另一方面，缓存字段缺失和命中为零是两种事实：只展示一个总百分比会掩盖数据覆盖不足。
 

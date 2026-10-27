@@ -49,7 +49,7 @@ fn principal() -> Value {
     serde_json::from_str(OWNER).unwrap()
 }
 
-fn endpoint() -> Value {
+fn provider() -> Value {
     json!({
         "id":"model", "type":"chat-completions", "baseUrl":"https://example.invalid/v1",
         "auth":{"scheme":"bearer","credentialRef":"test-key"},
@@ -60,14 +60,14 @@ fn endpoint() -> Value {
 fn generation() -> Channel {
     define_generation_channel(json!({
         "name":"generate","version":"1",
-        "generate":{"model":{"endpoint":"model","modelId":"text"},"instructions":"Generate.","sampling":{"maxOutputTokens":128}}
+        "generate":{"model":"model/text","instructions":"Generate.","sampling":{"maxOutputTokens":128}}
     }), Arc::new(EmptyHandler)).unwrap()
 }
 
 fn interactive() -> Channel {
     define_interactive_channel(json!({
         "name":"interactive","version":"1","limits":{"maxQueuedInputs":2},
-        "conversation":{"model":{"endpoint":"model","modelId":"text"},"instructions":"Answer.","sampling":{"maxOutputTokens":128}}
+        "conversation":{"model":"model/text","instructions":"Answer.","sampling":{"maxOutputTokens":128}}
     }), Arc::new(EmptyHandler)).unwrap()
 }
 
@@ -177,7 +177,7 @@ async fn a_new_resume_rechecks_after_close_invalidates_an_inflight_resume() {
     let mut options = ServerOptions::new(
         temp.0.clone(),
         vec![generation()],
-        vec![endpoint()],
+        vec![provider()],
         "a".repeat(64),
         gate.clone(),
         Arc::new(Allow),
@@ -295,7 +295,7 @@ async fn late_loop_timer_authorization_after_abort_cannot_admit_or_reschedule() 
     let mut options = ServerOptions::new(
         temp.0.clone(),
         vec![channel],
-        vec![endpoint()],
+        vec![provider()],
         "a".repeat(64),
         gate.clone(),
         Arc::new(Allow),
@@ -394,7 +394,7 @@ async fn queued_input_cancelled_during_recovery_stays_discarded_in_jsonl_commits
     let mut options = ServerOptions::new(
         temp.0.clone(),
         vec![interactive()],
-        vec![endpoint()],
+        vec![provider()],
         "a".repeat(64),
         gate.clone(),
         Arc::new(Allow),
@@ -445,7 +445,7 @@ async fn queued_input_cancelled_during_recovery_stays_discarded_in_jsonl_commits
     let mut reopened_options = ServerOptions::new(
         temp.0.clone(),
         vec![interactive()],
-        vec![endpoint()],
+        vec![provider()],
         "a".repeat(64),
         gate.clone(),
         Arc::new(Allow),

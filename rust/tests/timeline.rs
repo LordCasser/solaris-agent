@@ -171,7 +171,8 @@ fn owner() -> Value {
     json!({"namespace":"test","id":"owner","scope":"team"})
 }
 async fn make(path: PathBuf, rt: Arc<Runtime>) -> AgentServer {
-    let role = json!({"model":{"endpoint":"model","modelId":"text"},"instructions":"Contract","sampling":{"maxOutputTokens":128}});
+    let role =
+        json!({"model":"model/text","instructions":"Contract","sampling":{"maxOutputTokens":128}});
     let chat = define_interactive_channel(
         json!({"name":"chat","version":"1","conversation":role,"limits":{"timeoutMs":30000}}),
         Arc::new(Chat),

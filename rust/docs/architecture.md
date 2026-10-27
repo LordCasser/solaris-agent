@@ -10,7 +10,7 @@
 
 | 模块 | 当前职责与边界 |
 |---|---|
-| [`config`](../src/config.rs) | `Kind`、`Channel`、`Handler`、四个 `define_*_channel`；校验 endpoint、角色、额度；`Tool` 保存 schema validator，`ToolHandler`/`BoundTool` 承接工具实现 |
+| [`config`](../src/config.rs) | `Kind`、`Channel`、`Handler`、四个 `define_*_channel`；校验 provider、角色、额度；`Tool` 保存 schema validator，`ToolHandler`/`BoundTool` 承接工具实现 |
 | [`core`](../src/core.rs) | `ServerOptions`、`AgentServer`、`Session`、`Submission`、`WorkflowContext`；授权、快照、输入、worker/timer、模型及工具调度、停止与恢复集中于此 |
 | [`attempt`](../src/attempt.rs) | 私有模型 attempt 工作类型及互斥结果/错误；serde 维持原扁平 JSON、开放 usage 和未知扩展 |
 | [`journal`](../src/journal.rs) | JSONL 批次序号、重放、尾片段修复、记录校验回调与故障锁定；存储接口为同步函数 |
@@ -27,7 +27,7 @@
 
 ## trait 与所有权
 
-宿主通过 `ServerOptions` 提供数据目录、channel、endpoint、工具、实现 hash，以及 `Arc<dyn Authorizer>`、`Arc<dyn CredentialResolver>` 和 `Arc<dyn Protocol>`。`ServerOptions::new` 默认选择 `ChatCompletions`，测试可直接替换 `protocol`。`Channel` 的业务逻辑是 `Arc<dyn Handler>`；工具定义和编译后的 JSON Schema validator 随 `Tool` 共享，具体动作交给 `Arc<dyn ToolHandler>`。
+宿主通过 `ServerOptions` 提供数据目录、channel、provider、工具、实现 hash，以及 `Arc<dyn Authorizer>`、`Arc<dyn CredentialResolver>` 和 `Arc<dyn Protocol>`。`ServerOptions::new` 默认选择 `ChatCompletions`，测试可直接替换 `protocol`。`Channel` 的业务逻辑是 `Arc<dyn Handler>`；工具定义和编译后的 JSON Schema validator 随 `Tool` 共享，具体动作交给 `Arc<dyn ToolHandler>`。
 
 这些 trait 使用 `async_trait`，跨任务共享部分要求 `Send + Sync`。`Handler` 的输入解析、渲染、输出校验、初始检查点及进度投影是同步方法，`advance` 是异步方法。因而慢的同步 handler 同样会占用调用它的线程；宿主应在业务实现中明确阻塞工作边界，不能仅因外层是 async 就认为回调自动进入阻塞池。
 
@@ -81,15 +81,15 @@ session 载入时，`Journal::open_validated` 重放 `main.jsonl`，`Runtime` �
 
 较大工具证据写临时文件后 rename 为附件，再提交 ref、字节数和 SHA-256；读取重新核对长度/hash及访问资格。附件文件本身不是可读授权，也不替代 journal 中的调用、证据与回执配对。
 
-类型边界目前是混合的：`Kind` 有 serde 的 lowercase 映射；`Authorization` 是 enum；`ServerOptions`、各句柄和上下文是 struct。模型 attempt 已用私有 `Attempt` 表达必需字段，`Option<AttemptOutcome>` 区分结果未知与互斥的 `Result`、带 code/retryable/retryAt 的 `Error`；采样、重试、累计 usage 更新及摘要剩余额度实际使用该类型。它在读写单项时与原 JSON journal 转换，`Records` 仍是唯一权威账本，没有 typed cache 或第二份状态。serde 保留扁平 camelCase 字段、未知顶层扩展和 usage map；计量缺失保持未知，累计值覆盖而不相加。读取拒绝缺字段、非法终态/错误字段组合及 key 不一致，避免 optional flattened enum 吞错或扩展覆盖 typed 错误字段。实现边界见 [type-core-records](../openspec/changes/archive/2026-10-26-type-core-records/design.md)。
+类型边界目前是混合的：`Kind` 有 serde 的 lowercase 映射；`Authorization` 是 enum；`ServerOptions`、各句柄和上下文是 struct。模型 attempt 已用私有 `Attempt` 表达必需字段，`Option<AttemptOutcome>` 区分结果未知与互斥的 `Result`、带 code/retryable/retryAt 的 `Error`；采样、重试、累计 usage 更新及摘要剩余额度实际使用该类型。它在读写单项时与原 JSON journal 转换，`Records` 仍是唯一权威账本，没有 typed cache 或第二份状态。serde 保留扁平 camelCase 字段、未知顶层扩展；usage 保存五个可选安全整数与 finalFields，字段确认和数值同批合并，缺失保持未知，累计观测覆盖而不相加。读取拒绝缺字段、非法终态/错误字段组合及 key 不一致，避免 optional flattened enum 吞错或扩展覆盖 typed 错误字段。实现边界见 [type-core-records](../openspec/changes/archive/2026-10-26-type-core-records/design.md)。
 
-channel/endpoint 配置、principal、其余持久记录、payload、模型事件和公开投影仍使用 `serde_json::Value`，没有宣称整个 core 已类型化。这次加强的是损坏 attempt 的拒绝边界，合法记录和共同外部合同保持不变。
+channel/provider 配置、principal、其余持久记录、payload、模型事件和公开投影仍使用 `serde_json::Value`，没有宣称整个 core 已类型化。这次加强的是损坏 attempt 的拒绝边界，合法记录和共同外部合同保持不变。
 
 Rust API 使用 `create_session`、`deadline_at` 等 snake_case；配置与输出 JSON 保留 `maxOutputTokens`、`deadlineAt` 等共享拼写。当前大量 JSON 由 `json!` 显式构造，不存在将所有 Rust struct 自动序列化为共享合同的统一机制。应用可在 handler 边界用 serde 将业务正文转为自己的类型，再返回 JSON；不应为未来类型化预建一套平行 record 账本。
 
 ## OpenAI 协议与 MCP
 
-`Protocol::stream(Value) -> Result<ModelStream>` 是模型边界，`ModelStream` 为 `Pin<Box<dyn Stream<Item = Result<Value>> + Send>>`。当前 `ChatCompletions` 使用 reqwest 直接实现 Chat Completions HTTP/SSE，未使用 OpenAI SDK。适配器把内部 `toolCalls`/`callId` 映射到 provider 的 `tool_calls`/`tool_call_id`，按 endpoint 选择输出额度字段及认证头，处理分块 UTF-8、结束标识、工具参数增量、usage 和错误分类。
+`Protocol::stream(Value) -> Result<ModelStream>` 是模型边界，`ModelStream` 为 `Pin<Box<dyn Stream<Item = Result<Value>> + Send>>`。当前 `ChatCompletions` 使用 reqwest 直接实现 Chat Completions HTTP/SSE，未使用 OpenAI SDK。适配器把内部 `toolCalls`/`callId` 映射到 provider 的 `tool_calls`/`tool_call_id`，按 provider 选择输出额度字段及认证头，处理分块 UTF-8、结束标识、工具参数增量、usage 和错误分类。
 
 一次 `stream` 发起一次 HTTP POST。请求冻结、attempt 登记、重试次数、原期限、执行前授权以及结果采用位于 core；adapter 不另造业务重试循环。输入估值按 wire 消息与工具 JSON 的 UTF-8 字节数约每三字节一个 token 计算，是工程近似，不是 provider tokenizer。受控协议测试验证格式与失败路径，不等于任意 OpenAI 兼容 endpoint 均已真实验收。
 

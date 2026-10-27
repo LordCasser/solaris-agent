@@ -232,3 +232,34 @@ openspec validate --all --strict --no-interactive
 ```
 
 包消费日志为 `/tmp/solaris-python-dj03-dj04-package.log`、`/tmp/solaris-python-dj03-dj04-package-mcp.log`。TS/Rust owner 独立审查 Python 来源及摘要规则；Rust peer 找到的 bool/number 比较绕过已红绿修正。Python owner 只读审查 Rust 的候选保存→仅补 replacement 采用流程、common validator 全值规则及其 field deletion/cold/快照证据，未发现阻断。父级独立完成三语言 HTTP 13、workflow 15、timeline 4、Journal 8 共同场景；该结果不替代真实 provider、远端 MCP、IAM 或断电验收。运行时已冻结，四份原生 change 已由父级统一验收归档。
+
+
+## 2026-10-27：provider/model 身份
+
+基线 `e27bccc`，先完成模型身份再实现统计。`providers` 是唯一接入目录，角色与授权使用完整 key；原 request.model 固定 selected key，payload.model 固定 wireModelId（缺省目录 id）。目录名称后续斜线与 Unicode 保留，裸名与大小写不同的 key 不回退；恢复比较原完整 provider 配置。模型配置、测试、示例、消费者全部迁移，版本保持 `0.1.0`；不迁移旧卷或补造缺失身份。
+
+身份阶段原 323 项迁移验证及 11 项新增定点通过；最终交付在隔离工作树 `/Users/lordcasser/.codex/worktrees/model-identity-usage/solaris-agent` 重跑。该树由基线逐函数合入本轮改动，未纳入原共享工作区的外部 delegation 特性。新树运行时 SHA256 清单为 `/tmp/solaris-python-model-usage-isolated-hashes.json`，core 为 `9519a308affdbeef8640191d95520305daad2bdd9d51a0167b61fa82e6c852f4`。
+
+## 2026-10-27：字段确认与 session usage
+
+新增 `usage.py` 在原 attempt 上合并五字段与 finalFields，从完整物理 journal root 做只读投影；不新增累计或范围账本。确认无值、未知字段、非法数值和冲突最终值整次拒绝；临时缓存不因之后 input/output 最终确认而一并升级。协议只把 usage object + choices=[] 视作最终帧，先验证 choices；缺失或非数组 choices 的三个反例不留下临时计量。
+
+四 channel 定点覆盖真实摘要、loop 两轮同局部调查名、取消保存已确认字段、queued/discarded 零 attempt、旧快照、无目录/不可执行实现只读重开，以及来源/model 不可读但基础 read 允许的统计。原请求缺 requestRef/model/owner/purpose 的热候选、独立冷日志均拒绝；归属 JSON 类型变化不能绕过冻结。追加线程覆盖正常发布、半行和完整行丢回执，重复 CancelledError 与 close 不发布失败候选；读取不修尾或恢复执行。授权等待前捕获 root/seq，交付前再次检查基础 read 和 local close。
+
+最终命令均在上述隔离树执行；测试显式令 PYTHONPATH 指向新树 src，消费子进程清除 PYTHONPATH，实际安装由 sdist 构建的 wheel：
+
+```sh
+PYTHONPATH="$PWD/python/src" python/.venv/bin/python -m pytest -q python/tests
+# 369 passed in 8.74s（323 + 身份 11 + usage 31 + 协议 4）
+PYTHONPATH="$PWD/python/src" python/.venv/bin/python python/examples/generation.py
+# completed，受控模型输出通过
+PYTHONPATH="$PWD/python/src" python/.venv/bin/python python/scripts/check-package.py
+PYTHONPATH="$PWD/python/src" python/.venv/bin/python python/scripts/check-package.py --mcp
+# 两条 Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl
+cd python && openspec validate --all --strict --no-interactive
+# native-runtime 与两份 change：3 passed
+```
+
+日志为 `/tmp/solaris-python-model-usage-isolated-pytest.log`、`/tmp/solaris-python-model-usage-isolated-default.log`、`/tmp/solaris-python-model-usage-isolated-mcp.log`。隔离首次默认 consumer 因安装 pip 继承 PYTHONPATH 而把源树 egg-info 误认为已安装，随后源码外 import 失败；消费脚本现于安装前清除该变量，双 consumer 均确认实际安装 wheel 后通过。此前共享工作区 MCP consumer 一次 native tool 终态断言失败后重跑通过，未定位为生产缺陷；最终隔离双消费通过。
+
+TS peer 独立审查找到的缺省 usage 确认、缺 requestRef、local close 与 HTTP 授权组合问题均已修正并加入回归。Python owner 只读审查 Rust 的原 attempt 合并、范围投影、冻结字段、协议最终帧及两次基础授权；发现的 fresh request 缺身份绕过已由 Rust owner 改为无条件验证。跨语言共同脚本由父级在最终隔离树独立重跑及登记，当前 specs、归档和提交也由父级完成。这里的包、MCP 和模型均为受控消费，未执行真实 provider、远端 MCP、IAM 或断电验收。

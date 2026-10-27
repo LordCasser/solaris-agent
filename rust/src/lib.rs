@@ -26,6 +26,7 @@ mod http;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod timeline;
+mod usage;
 pub use config::{
     BoundTool, Channel, Handler, Kind, Tool, ToolContext, ToolHandler, define_generation_channel,
     define_interactive_channel, define_loop_channel, define_workflow_channel,
@@ -39,6 +40,7 @@ pub use error::{Error, Result};
 pub use http::{Authenticator, create_http_router};
 #[cfg(feature = "mcp")]
 pub use mcp::define_mcp_tool;
+pub use usage::UsageOptions;
 
 #[cfg(test)]
 mod internal_tests;

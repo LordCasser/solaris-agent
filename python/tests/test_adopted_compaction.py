@@ -3,6 +3,7 @@ from copy import deepcopy
 
 import pytest
 
+from journal_fixtures import request_record
 from solaris_agent.core import _validate
 from solaris_agent.errors import ServiceError
 from solaris_agent.history import read_payload
@@ -12,7 +13,7 @@ from test_frozen_sources import journal, nohead_records
 
 def test_adopted_nohead_summary_source_cannot_change(journal):
     records = nohead_records()
-    records["request:second-summary"] = {"payload": {"history": {"id": "h", "count": 1}}, "result": {"text": "later summary"}}
+    records["request:second-summary"] = request_record("second-summary", {"history": {"id": "h", "count": 1}}, submission="original-submission", purpose="summary", summary_for="source", result={"text": "later summary"})
     journal.commit([dict(id=key, value=value) for key, value in records.items()])
     payload = records["request:frozen"]["payload"]
     snapshot, seq, saved = journal.records.copy(), journal.seq, journal.path.read_bytes()
@@ -40,7 +41,7 @@ def test_compaction_base_cannot_change_during_or_after_adoption(journal, adopted
         span.pop("replacement")
         records.pop("request:frozen")
     records["compaction:span"] = span
-    records["request:second-summary"] = {"payload": {"history": {"id": "h", "count": 1}}, "result": {"text": "later summary"}}
+    records["request:second-summary"] = request_record("second-summary", {"history": {"id": "h", "count": 1}}, submission="original-submission", purpose="summary", summary_for="source", result={"text": "later summary"})
     journal.commit([dict(id=key, value=value) for key, value in records.items()])
     changed = {**span, "replacement": "frozen"}
     changed[field] = {"source": "changed", "summary": "second-summary", "historyId": "other", "from": False,
@@ -77,7 +78,7 @@ def test_candidate_can_adopt_once_and_repeat_same_value(journal, initial_marker)
 def test_cold_replay_rejects_summary_rebinding_even_if_a_later_line_restores_it(journal):
     import json
     records = nohead_records()
-    records["request:second-summary"] = {"payload": {"history": {"id": "h", "count": 1}}, "result": {"text": "later summary"}}
+    records["request:second-summary"] = request_record("second-summary", {"history": {"id": "h", "count": 1}}, submission="original-submission", purpose="summary", summary_for="source", result={"text": "later summary"})
     journal.commit([dict(id=key, value=value) for key, value in records.items()])
     with journal.path.open("ab") as handle:
         for offset, span in enumerate(({**records["compaction:span"], "summary": "second-summary"}, records["compaction:span"]), 1):

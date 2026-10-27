@@ -4,8 +4,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
 import { defineTool, ModelError, defineWorkflowChannel } from '../src/index.js';
-import type { EndpointProtocol, ModelPayload, WorkflowContext } from '../src/index.js';
-import { setup, workflow, owner, protocol, query, endpoint, values, deferred, until, endResult } from './workflow-fixture.js';
+import type { ProviderProtocol, ModelPayload, WorkflowContext } from '../src/index.js';
+import { setup, workflow, owner, protocol, query, provider, values, deferred, until, endResult } from './workflow-fixture.js';
 import { readHistory } from '../src/history.js';
 
 test('fixed workflow adopts a closed investigation and persists only program progress',async t=>{
@@ -29,7 +29,7 @@ test('fixed workflow adopts a closed investigation and persists only program pro
 test('a serial batch pairs disallowed names and malformed or unauthorized arguments without execution',async t=>{
   let executions=0,active=0,peak=0;const order:string[]=[];
   const tool=defineTool({...query(),execute:async args=>{active++;peak=Math.max(peak,active);order.push(args.caseId);await delay(5);executions++;active--;return {data:'evidence'};}});
-  const p:EndpointProtocol={async *stream(r,s){
+  const p:ProviderProtocol={async *stream(r,s){
     if(r.payload.tools&&!r.payload.messages.some(m=>m.role==='tool'))yield {type:'result',text:'',stop:'tools',toolCalls:[
       {id:'a',name:'missing',arguments:'{}'}, {id:'b',name:'query',arguments:'{"caseId":4}'},
       {id:'c',name:'query',arguments:'{"caseId":"denied"}'}, {id:'d',name:'query',arguments:'{"caseId":"one"}'}, {id:'e',name:'query',arguments:'{"caseId":"two"}'},
@@ -83,7 +83,7 @@ test('saved stage progress is readable without the old implementation, and gener
   const stage=deferred();
   const f=await setup(t,{channels:[workflow({report:async()=>{stage.resolve();await new Promise(()=>{});}})]});
   const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});await stage.promise;await f.core.close();
-  const restored=await f.open({channels:[],tools:[],endpoints:[],implementationHash:'b'.repeat(64)});
+  const restored=await f.open({channels:[],tools:[],providers:[],implementationHash:'b'.repeat(64)});
   const handle=await restored.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});await handle.resume();
   const input=await handle.findInput('q');assert.equal(input?.status,'blocked');assert.deepEqual(input?.progress.details,{total:2,completed:1,conclusion:'evidence-based conclusion'});
   assert.equal((await handle.abort({branchId:'main'})).status,'cancelled');
@@ -92,7 +92,7 @@ test('saved stage progress is readable without the old implementation, and gener
 test('budget and provider context overflow preserve paired history and do not resample',async t=>{
   for(const mode of ['local','provider'] as const){
     let requests=0;
-    const f=await setup(t,{endpoints:[{...endpoint,models:[{id:'text',contextTokens:mode==='local'?2100:16_384,maxOutputTokens:1024}]}],tools:[defineTool({...query(),execute:()=>({data:'x'.repeat(6000)})})],protocol:{async *stream(r,s){requests++;if(mode==='provider'&&requests===2)throw new ModelError('context-overflow');yield* protocol.stream(r,s);}}});
+    const f=await setup(t,{providers:[{...provider,models:[{id:'text',contextTokens:mode==='local'?2100:16_384,maxOutputTokens:1024}]}],tools:[defineTool({...query(),execute:()=>({data:'x'.repeat(6000)})})],protocol:{async *stream(r,s){requests++;if(mode==='provider'&&requests===2)throw new ModelError('context-overflow');yield* protocol.stream(r,s);}}});
     const session=await f.create();const result=await(await session.submit({branchId:'main',requestId:'q',content:'x'})).wait();
     assert.deepEqual(result,{status:'failed',code:'context-budget'});assert.equal(requests,mode==='local'?1:2);
     const records=await f.records(session.sessionId);assert.equal(values(records,'call:')[0].outcome,'completed');assert.equal(values(records,'conversation:')[0].turn.terminal.status,'failed');
@@ -113,7 +113,7 @@ test('tool schema wire wrappers count toward the context budget before sampling'
   const budget=Math.ceil(Buffer.byteLength(JSON.stringify({messages:payload.messages,tools:payload.tools}))/3)+1;
   let sampled=0;
   const f=await setup(t,{channels:[workflow({tools:names,limits:{headroomTokens:0}})],tools,
-    endpoints:[{...endpoint,models:[{id:'text',contextTokens:budget+payload.maxOutputTokens,maxOutputTokens:1024}]}],
+    providers:[{...provider,models:[{id:'text',contextTokens:budget+payload.maxOutputTokens,maxOutputTokens:1024}]}],
     protocol:{async *stream(){sampled++;yield endResult('conclusion');}},
   });
   const session=await f.create();

@@ -1,4 +1,4 @@
-import type { GenerationConfig, GenerationChannel, WorkflowConfig, WorkflowChannel, LoopConfig, LoopChannel, InteractiveConfig, InteractiveChannel, ConversationConfig, Json, Endpoint } from './types.js';
+import type { GenerationConfig, GenerationChannel, WorkflowConfig, WorkflowChannel, LoopConfig, LoopChannel, InteractiveConfig, InteractiveChannel, ConversationConfig, Json, Provider } from './types.js';
 import { freeze, json, keys, positive, ServiceError, validChannel } from './util.js';
 import { argumentParser } from './tools.js';
 
@@ -13,9 +13,9 @@ export function defineGenerationChannel<I extends Json = string, O extends Json 
     if(key==='headroomTokens'&&value===0)continue;
     positive(value);
   }
-  keys(config.generate.model, ['endpoint','modelId']);
+  modelParts(config.generate.model);
   keys(config.generate.sampling, ['maxOutputTokens']);
-  if (typeof config.generate.instructions !== 'string' || !config.generate.model.endpoint || !config.generate.model.modelId) throw new ServiceError('invalid-model');
+  if (typeof config.generate.instructions !== 'string') throw new ServiceError('invalid-model');
   positive(config.generate.sampling.maxOutputTokens);
   for (const item of config.knowledge ?? []) {
     keys(item, ['source','text']);
@@ -29,22 +29,22 @@ export function defineGenerationChannel<I extends Json = string, O extends Json 
   const { parseInput, renderInput, readOutput, ...data } = config;
   return freeze({ ...json(data), kind: 'generation' as const, ...(parseInput ? { parseInput } : {}), ...(renderInput ? { renderInput } : {}), readOutput });
 }
-export function validateEndpoint(endpoint: Endpoint): Endpoint {
-  keys(endpoint, ['id','type','baseUrl','auth','models','outputLimitField']);
-  validChannel(endpoint.id);
-  if (endpoint.type !== 'chat-completions') throw new ServiceError('unsupported-endpoint');
-  const url = new URL(endpoint.baseUrl);
-  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new ServiceError('invalid-endpoint-url');
-  keys(endpoint.auth, ['scheme','credentialRef']);
-  if (!['bearer','x-api-key'].includes(endpoint.auth.scheme) || !endpoint.auth.credentialRef) throw new ServiceError('invalid-auth');
-  if (endpoint.outputLimitField && !['max_tokens','max_completion_tokens'].includes(endpoint.outputLimitField)) throw new ServiceError('invalid-output-limit-field');
-  if (!endpoint.models.length || new Set(endpoint.models.map(m=>m.id)).size !== endpoint.models.length) throw new ServiceError('invalid-models');
-  for (const model of endpoint.models) {
-    keys(model, ['id','contextTokens','maxOutputTokens']);
-    if (!model.id) throw new ServiceError('invalid-model');
+export function validateProvider(provider: Provider): Provider {
+  keys(provider, ['id','type','baseUrl','auth','models','outputLimitField']);
+  if(typeof provider.id!=='string'||!provider.id||provider.id.includes('/'))throw new ServiceError('invalid-provider');
+  if (provider.type !== 'chat-completions') throw new ServiceError('unsupported-provider');
+  const url = new URL(provider.baseUrl);
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new ServiceError('invalid-provider-url');
+  keys(provider.auth, ['scheme','credentialRef']);
+  if (!['bearer','x-api-key'].includes(provider.auth.scheme) || !provider.auth.credentialRef) throw new ServiceError('invalid-auth');
+  if (provider.outputLimitField && !['max_tokens','max_completion_tokens'].includes(provider.outputLimitField)) throw new ServiceError('invalid-output-limit-field');
+  if (!provider.models.length || new Set(provider.models.map(m=>m.id)).size !== provider.models.length) throw new ServiceError('invalid-models');
+  for (const model of provider.models) {
+    keys(model, ['id','wireModelId','contextTokens','maxOutputTokens']);
+    if (typeof model.id!=='string'||!model.id||model.wireModelId!==undefined&&(typeof model.wireModelId!=='string'||!model.wireModelId)) throw new ServiceError('invalid-model');
     positive(model.contextTokens); positive(model.maxOutputTokens);
   }
-  return freeze(json(endpoint));
+  return freeze(json(provider));
 }
 
 const conversationLimits=['timeoutMs','requestTimeoutMs','maxAttempts','headroomTokens','maxModelCalls','maxToolCalls','maxToolAttempts','toolTimeoutMs'];
@@ -96,3 +96,16 @@ export function defineLoopChannel<I extends Json = string, O extends Json = Json
   const {kind,...checked}=defineWorkflowChannel(workflow);
   return freeze({...checked,kind:'loop',intervalMs});
 }
+
+export function modelParts(key:string):[string,string] {
+  if(typeof key!=='string')throw new ServiceError('invalid-model');
+  const slash=key.indexOf('/');
+  if(slash<1||slash===key.length-1)throw new ServiceError('invalid-model');
+  return [key.slice(0,slash),key.slice(slash+1)];
+}
+export function catalogModel(provider:Provider,key:string) {
+  const [providerId,id]=modelParts(key),model=provider.models.find(m=>m.id===id);
+  if(providerId!==provider.id||!model)throw new ServiceError('unknown-model');
+  return model;
+}
+export function wireModel(provider:Provider,key:string):string {const model=catalogModel(provider,key);return model.wireModelId??model.id;}

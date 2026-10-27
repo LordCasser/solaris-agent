@@ -16,6 +16,7 @@
 | [journal.ts](../src/journal.ts) | session 串行批次、重放、尾部修复、故障与关闭状态 |
 | [history.ts](../src/history.ts)、[compaction.ts](../src/compaction.ts) | 不可变历史引用、冻结 payload 投影、闭合范围选择及摘要验证 |
 | [loop.ts](../src/loop.ts) | 调度记录、每轮记录前缀与固定时间点计算；实际唤醒与生命周期仍由 core 驱动 |
+| [usage.ts](../src/usage.ts) | 逐字段计量投影、共享只读事实索引、固定快照和范围解析 |
 | [protocol.ts](../src/protocol.ts) | Chat Completions 单次 HTTP 流、wire 编码、工具 delta、usage 与预算估值 |
 | [tools.ts](../src/tools.ts)、[mcp.ts](../src/mcp.ts)、[artifacts.ts](../src/artifacts.ts) | 原生工具定义、参数 schema、官方 MCP 连接绑定、证据附件与分页 |
 | [http.ts](../src/http.ts)、[main.ts](../src/main.ts) | Node HTTP/SSE 适配；最小演示装配和退出处理 |
@@ -27,7 +28,7 @@
 
 根入口通过 `createAgentServer` 返回冻结对象，只公开 `createSession`、`openSession`、`listSessions`、`recover`、`close`。`AgentServer` 是对应的 TypeScript 接口；`AgentRuntime` 仅由源码模块导出，供仓库白盒测试使用，不在 package exports 或根入口提供。运行时的 Map、Permits、协议、options 和关闭状态不属于消费者 API。
 
-创建时 runtime 保存 `ServerOptions` 的浅拷贝并冻结该副本，避免调用方后来替换 `implementationHash`、授权/凭证回调或其他顶层选项而改变服务。channel 与 endpoint 数据继续在现有定义/验证路径内复制冻结；回调闭包本身仍由调用方持有。
+创建时 runtime 保存 `ServerOptions` 的浅拷贝并冻结该副本，避免调用方后来替换 `implementationHash`、授权/凭证回调或其他顶层选项而改变服务。channel 与 provider 数据继续在现有定义/验证路径内复制冻结；回调闭包本身仍由调用方持有。
 
 ## 结构类型与回调
 
@@ -59,7 +60,7 @@ loop 的 `setTimeout` 只是唤醒方式，调度事实保存在同一个 Journa
 
 ## 模型、MCP 与 HTTP
 
-`EndpointProtocol.stream` 是返回 `AsyncIterable<ModelEvent>` 的结构类型。当前默认 `chatCompletions` 使用 Node 内置 fetch、ReadableStream reader 和 TextDecoder 手工处理 SSE；**当前没有引入 OpenAI SDK**。2026-10-26 对 `openai@7.43.0` 的[受控评估](model-sdk-evaluation.md)决定保留现状：typed stream 丢失 DONE 与尾部完整性证据，raw Response 路线仍需现有 parser。协议层每次只发送一次，core 管理持久 attempt 与重试。预算以 wire JSON 的 UTF-8 字节数除以 3 估值，不是 tokenizer 的精确计算。测试通过注入 protocol 控制模型事件和失败时序。
+`ProviderProtocol.stream` 是返回 `AsyncIterable<ModelEvent>` 的结构类型。当前默认 `chatCompletions` 使用 Node 内置 fetch、ReadableStream reader 和 TextDecoder 手工处理 SSE；**当前没有引入 OpenAI SDK**。2026-10-26 对 `openai@7.43.0` 的[受控评估](model-sdk-evaluation.md)决定保留现状：typed stream 丢失 DONE 与尾部完整性证据，raw Response 路线仍需现有 parser。协议层每次只发送一次，core 管理持久 attempt 与重试。预算以 wire JSON 的 UTF-8 字节数除以 3 估值，不是 tokenizer 的精确计算。测试通过注入 protocol 控制模型事件和失败时序。
 
 `defineTool` 使用 Ajv 对原参数及同步 `parseArguments` 的转换结果各校验一次，返回普通 `ToolDefinition`。MCP 定义适配成同一工具接口，通过 `bind` 在实际调用前创建官方客户端、列出工具并核对所选 input schema，返回绑定的 execute/close。连接和 tools/list_changed 失效不会把旧调用转发到新连接，tools/call 不隐式重发；凭证只在本次绑定中持有。
 
@@ -90,3 +91,5 @@ ToolCall 的原收尾记录新增结构化 `factStatus`/`reason` 和成功配对
 
 
 Timeline 的历史可变记录版本由 `record-tree.ts` 的共享 AVL root 定位，Journal 的每个 head 只保留 root；消息索引位于 `history.ts`，由同批事实增量派生平衡分块序列和稀疏输入、停止说明、具体 evidence 引用。`session-records.timelinePoint/timelineIdle` 同时约束重放和运行时安全边界。D-J01 已将热提交候选改为共享 RecordTree，并按依赖验证受影响约束；旧校验计划在完整发布后释放，冷重建仍保留完整校验。具体成本见 [Journal 设计与验证](journal-candidate-validation.md)。
+
+模型目录、逐字段最终计量及 Session.usage 的实际模块和提交边界见[模型与用量](model-identity-and-usage.md)。

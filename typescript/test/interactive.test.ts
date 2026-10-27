@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { defineInteractiveChannel, defineTool, ModelError } from '../src/index.js';
 import type { InteractiveConfig, ModelPayload, WatchEvent } from '../src/index.js';
-import { setup, owner, role, endpoint, query, deferred, until, values } from './workflow-fixture.js';
+import { setup, owner, role, provider, query, deferred, until, values } from './workflow-fixture.js';
 import { readPayload } from '../src/history.js';
 
 const chat=(options:Partial<InteractiveConfig>={})=>defineInteractiveChannel({name:'investigation',version:'1',conversation:role,limits:{timeoutMs:10_000},...options});
@@ -169,7 +169,7 @@ test('retry clears failed attempt partial; only the adopted answer has a persist
 
 test('context overflow closes the turn and discards the queue instead of truncating history',async t=>{
   const start=deferred(),release=deferred();let calls=0;
-  const f=await setup(t,{channels:[chat()],endpoints:[{...endpoint,models:[{id:'text',contextTokens:2300,maxOutputTokens:1024}]}],protocol:{async *stream(){calls++;start.resolve();await release.promise;yield {type:'result',text:'x'.repeat(4000),stop:'stop'};}}});
+  const f=await setup(t,{channels:[chat()],providers:[{...provider,models:[{id:'text',contextTokens:2300,maxOutputTokens:1024}]}],protocol:{async *stream(){calls++;start.resolve();await release.promise;yield {type:'result',text:'x'.repeat(4000),stop:'stop'};}}});
   const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'first'});await start.promise;
   await s.submit({branchId:'main',requestId:'b',content:'second'});await s.submit({branchId:'main',requestId:'c',content:'third'});release.resolve();
   assert.deepEqual(await s.submission('b').wait(),{status:'failed',code:'context-budget'});

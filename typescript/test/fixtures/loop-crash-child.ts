@@ -2,7 +2,7 @@ import {writeSync,appendFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createAgentServer,defineLoopChannel,defineTool} from '../../src/index.js';
 import {Journal} from '../../src/journal.js';
-import {workflow,query,protocol,endpoint,owner} from '../workflow-fixture.js';
+import {workflow,query,protocol,provider,owner} from '../workflow-fixture.js';
 
 const [dataDir,sessionId,point]=process.argv.slice(2);
 function pause(){writeSync(1,'ready\n');process.kill(process.pid,'SIGSTOP');}
@@ -20,7 +20,7 @@ Journal.prototype.commit=async function(make) {
   return seq;
 };
 const {kind:_,...config}=workflow();
-const server=await createAgentServer({dataDir,implementationHash:'a'.repeat(64),endpoints:[endpoint],
+const server=await createAgentServer({dataDir,implementationHash:'a'.repeat(64),providers:[provider],
   channels:[defineLoopChannel({...config,intervalMs:60_000})],authorize:()=>true,resolveCredential:()=> 'test',protocol,
   tools:[defineTool({...query(),execute:()=>{appendFileSync(join(dataDir,'external-actions'),'executed\n');return {data:'evidence'};},
     toModel:result=>{if(point==='evidence')pause();return JSON.stringify(result);}})],

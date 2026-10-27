@@ -11,7 +11,7 @@ from solaris_agent.http import create_http_app
 
 
 async def main():
-    model = {"endpoint": "fixture", "modelId": "contract-model"}
+    model = "fixture/contract-model"
     role = dict(model=model, sampling={"maxOutputTokens": 128}, context={"headroomTokens": 0, "keepRecentTokens": 256})
     lookup = define_tool(name="lookup", description="Look up saved evidence.", parameters={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False}, execute=lambda *_: {"data": {"evidence": "saved"}})
 
@@ -40,7 +40,7 @@ async def main():
             "finish": {**role, "instructions": "Contract finish."}}, parse_input=parse,
             initial=lambda _: dict(stage=0, initial=str(uuid4())), progress=lambda cp: dict(stage=cp["stage"]), advance=advance, read_output=lambda text, _: json.loads(text), limits={"timeoutMs": 60000, "requestTimeoutMs": 60000})]
     core = await create_agent_server(data_dir=os.environ["SOLARIS_DATA_DIR"], channels=channels, tools=[lookup],
-        endpoints=[dict(id="fixture", type="chat-completions", baseUrl=os.environ["SOLARIS_ENDPOINT"], auth=dict(scheme="bearer", credentialRef="local"), models=[dict(id="contract-model", contextTokens=int(os.environ.get("SOLARIS_CONTEXT_TOKENS", "8192")), maxOutputTokens=128)])],
+        providers=[dict(id="fixture", type="chat-completions", baseUrl=os.environ["SOLARIS_ENDPOINT"], auth=dict(scheme="bearer", credentialRef="local"), models=[dict(id="contract-model", contextTokens=int(os.environ.get("SOLARIS_CONTEXT_TOKENS", "8192")), maxOutputTokens=128)])],
         implementation_hash="a"*64, authorize=lambda _: True, resolve_credential=lambda *_: "local-model-key-not-a-real-secret")
     await core.recover()
     app = create_http_app(core, lambda request: dict(namespace="fixture", id="owner", scope="team") if request.headers.get("Authorization") == "Bearer local-contract-token-not-a-real-secret" else None)

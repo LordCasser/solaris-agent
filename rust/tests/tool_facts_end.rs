@@ -197,7 +197,7 @@ async fn make(
     tool: Option<Tool>,
     loop_kind: bool,
 ) -> AgentServer {
-    let mut role = json!({"model":{"endpoint":"e","modelId":"m"},"instructions":"Analyze","sampling":{"maxOutputTokens":256},"modelTools":[],"tools":[]});
+    let mut role = json!({"model":"e/m","instructions":"Analyze","sampling":{"maxOutputTokens":256},"modelTools":[],"tools":[]});
     if let Some(schema) = end_schema {
         role["end"] = schema;
     }
@@ -213,11 +213,11 @@ async fn make(
     } else {
         define_workflow_channel(cfg, flow).unwrap()
     };
-    let endpoint = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":2048}]});
+    let provider = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":2048}]});
     let mut opts = ServerOptions::new(
         dir.0.clone(),
         vec![channel],
-        vec![endpoint],
+        vec![provider],
         "a".repeat(64),
         auth.clone(),
         auth,
@@ -328,7 +328,7 @@ async fn builtin_end_is_reserved_and_schema_must_be_object() {
     );
     assert_eq!(tool.err().unwrap().code, "reserved-tool-name");
     let channel = define_workflow_channel(
-        json!({"name":"bad","version":"1","roles":{"a":{"model":{"endpoint":"e","modelId":"m"},"instructions":"x","sampling":{"maxOutputTokens":1},"end":{"type":"string"}}}}),
+        json!({"name":"bad","version":"1","roles":{"a":{"model":"e/m","instructions":"x","sampling":{"maxOutputTokens":1},"end":{"type":"string"}}}}),
         Arc::new(Flow::default()),
     );
     assert_eq!(channel.err().unwrap().code, "invalid-end-schema");
@@ -1017,12 +1017,12 @@ async fn interactive_spoofed_end_remains_an_unregistered_tool() {
         json!({"type":"result","text":"ordinary interactive reply","stop":"stop"}),
     ]));
     let auth = Arc::new(Auth::default());
-    let channel=solaris_agent::define_interactive_channel(json!({"name":"interactive","version":"1","tools":["lookup"],"conversation":{"model":{"endpoint":"e","modelId":"m"},"instructions":"Talk","sampling":{"maxOutputTokens":256},"tools":["lookup"]}}),Arc::new(Flow::default())).unwrap();
-    let endpoint = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":2048}]});
+    let channel=solaris_agent::define_interactive_channel(json!({"name":"interactive","version":"1","tools":["lookup"],"conversation":{"model":"e/m","instructions":"Talk","sampling":{"maxOutputTokens":256},"tools":["lookup"]}}),Arc::new(Flow::default())).unwrap();
+    let provider = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":2048}]});
     let mut opts = ServerOptions::new(
         dir.0.clone(),
         vec![channel],
-        vec![endpoint],
+        vec![provider],
         "a".repeat(64),
         auth.clone(),
         auth,
@@ -1756,13 +1756,13 @@ async fn correction_commit_obeys_cancel_close_child_deadline_and_current_authori
 }
 
 async fn compact_server(dir: &Temp, script: Arc<Script>) -> AgentServer {
-    let channel = define_workflow_channel(json!({"name":"flow","version":"1","roles":{"analyst":{"model":{"endpoint":"e","modelId":"m"},"instructions":"Analyze","sampling":{"maxOutputTokens":256},"context":{"headroomTokens":0,"keepRecentTokens":100},"end":schema()}},"limits":{"maxModelCalls":8,"timeoutMs":60000}}), Arc::new(Flow::default())).unwrap();
-    let endpoint = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":5000,"maxOutputTokens":1024}]});
+    let channel = define_workflow_channel(json!({"name":"flow","version":"1","roles":{"analyst":{"model":"e/m","instructions":"Analyze","sampling":{"maxOutputTokens":256},"context":{"headroomTokens":0,"keepRecentTokens":100},"end":schema()}},"limits":{"maxModelCalls":8,"timeoutMs":60000}}), Arc::new(Flow::default())).unwrap();
+    let provider = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":5000,"maxOutputTokens":1024}]});
     let auth = Arc::new(Auth::default());
     let mut options = ServerOptions::new(
         dir.0.clone(),
         vec![channel],
-        vec![endpoint],
+        vec![provider],
         "a".repeat(64),
         auth.clone(),
         auth,

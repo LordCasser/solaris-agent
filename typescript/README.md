@@ -34,6 +34,10 @@ import type { McpToolConfig } from 'solaris-agent/mcp';
 
 ## SDK 边界与 0.1.0 初始版本
 
-`createAgentServer(options)` 返回冻结的宿主句柄，只含 `createSession`、`openSession`、`listSessions`、`recover` 和 `close`。根入口的 `AgentServer`、`Session`、`Submission` 是类型；服务必须通过工厂创建。运行时 Map、并发许可、配置和关闭状态属于实现细节，不可通过 SDK 句柄访问。`ServerOptions` 在创建时浅复制并冻结；之后替换调用方 options 的字段不会改变已创建服务，channel 与 endpoint 的数据定义另按既有校验和冻结流程处理。
+`createAgentServer(options)` 返回冻结的宿主句柄，只含 `createSession`、`openSession`、`listSessions`、`recover` 和 `close`。根入口的 `AgentServer`、`Session`、`Submission` 是类型；服务必须通过工厂创建。运行时 Map、并发许可、配置和关闭状态属于实现细节，不可通过 SDK 句柄访问。`ServerOptions` 在创建时浅复制并冻结；之后替换调用方 options 的字段不会改变已创建服务，channel 与 provider 的数据定义另按既有校验和冻结流程处理。
 
 这是 TypeScript SDK 0.1.0 初始版本的公共边界，不代表已有正式版本或需要用户执行兼容迁移。调用方通过 `createAgentServer(options)` 创建服务，并使用上述五个服务器操作；Session 和 Submission 由公开工厂产生。共同 HTTP 与执行语义不因此变化，也不新增 schema 或 HTTP 版本字段。
+
+## 模型身份与 session 用量
+
+通过 `ServerOptions.providers` 注册 `Provider`；generation/role 的 model 与授权 `Access.model` 使用精确 `providerId/modelId` 字符串。目录项可声明 `wireModelId`，发送名称与选择身份分别冻结。`Session.usage({requestId?,investigationRef?})` 与 HTTP usage 端点返回 token Metric、最终字段覆盖、缓存命中率及按模型/用途分组；未知值为 null。自定义 `ProviderProtocol` 使用 `finalFields` 逐字段确认 usage。示例、旧卷切换及完整边界见[模型与用量](docs/model-identity-and-usage.md)。

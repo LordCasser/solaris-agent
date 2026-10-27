@@ -9,7 +9,7 @@ from solaris_agent import create_agent_server, define_interactive_channel, defin
 
 
 PRINCIPAL = {"namespace": "events-audit", "id": "owner", "scope": "team"}
-ENDPOINT = {
+PROVIDER = {
     "id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
     "auth": {"scheme": "bearer", "credentialRef": "key"},
     "models": [{"id": "text", "contextTokens": 4096, "maxOutputTokens": 128}],
@@ -67,10 +67,10 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
             data_dir=Path(self.temp.name), implementation_hash="a" * 64,
             channels=[define_interactive_channel(
                 name="chat", version="1", tools=["query"],
-                conversation={"model": {"endpoint": "model", "modelId": "text"},
+                conversation={"model": "model/text",
                               "instructions": "Answer the user.", "sampling": {"maxOutputTokens": 64},
                               "tools": ["query"]},
-            )], endpoints=[ENDPOINT], authorize=authorize,
+            )], providers=[PROVIDER], authorize=authorize,
             resolve_credential=lambda _principal, _ref: "secret", protocol=type("Protocol", (), {"stream": staticmethod(stream)})(),
             tools=[define_tool(
                 name="query", description="Query records.",

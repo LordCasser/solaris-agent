@@ -24,7 +24,7 @@ async def serve(body, *, status=200, content_type="text/event-stream"):
 
 
 def request(base_url):
-    return {"endpoint": {"baseUrl": base_url, "auth": {"scheme": "bearer"}},
+    return {"provider": {"baseUrl": base_url, "auth": {"scheme": "bearer"}},
             "payload": {"model": "test", "messages": [{"role": "user", "content": "hello"}], "maxOutputTokens": 20},
             "secret": "secret-value"}
 
@@ -53,9 +53,9 @@ def test_parses_sse_usage_and_interleaved_tool_deltas():
             await server.wait_closed()
         assert events == [
             {"type": "delta", "text": "你"},
-            {"type": "usage", "usage": {"input": 4, "output": 2, "cacheRead": 1}, "usageFinal": True},
+            {"type": "usage", "usage": {"input": 4, "output": 2, "cacheRead": 1}, "finalFields": ["input", "output", "cacheRead"]},
             {"type": "result", "text": "你", "stop": "tools", "toolCalls": [{"id": "call-1", "name": "lookup", "arguments": '{"x":1}'}],
-             "usage": {"input": 4, "output": 2, "cacheRead": 1}, "usageFinal": True},
+             "usage": {"input": 4, "output": 2, "cacheRead": 1}, "finalFields": ["input", "output", "cacheRead"]},
         ]
     asyncio.run(scenario())
 
@@ -84,3 +84,40 @@ def test_estimates_tokens_from_chat_completions_wire_json():
             "tools": [{"type": "function", "function": {"name": "lookup", "description": "find", "parameters": {"type": "object"}}}]}
     encoded = json.dumps(wire, ensure_ascii=False, separators=(",", ":")).encode()
     assert estimate_input_tokens(payload) == (len(encoded) + 2) // 3
+
+
+def test_only_empty_choices_usage_frame_confirms_its_own_fields_and_cache_write():
+    async def scenario():
+        frames = [
+            {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 60}}},
+            {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": {"cache_write_tokens": 30}}},
+        ]
+        server, url = await serve("".join("data: "+json.dumps(frame)+"\n\n" for frame in frames)+"data: [DONE]\n\n")
+        try:
+            events = await collect(request(url))
+            usages = [event for event in events if event["type"] == "usage"]
+            assert usages[0]["finalFields"] == []
+            assert usages[1]["usage"] == dict(input=100, output=20, cacheWrite=30)
+            assert usages[1]["finalFields"] == ["input", "output", "cacheWrite"]
+            assert events[-1]["finalFields"] == ["input", "output", "cacheWrite"]
+        finally:
+            server.close(); await server.wait_closed()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("choices", [None, {}, 0])
+def test_usage_is_not_emitted_before_the_frame_choices_array_is_validated(choices):
+    async def scenario():
+        frame = dict(usage=dict(prompt_tokens=100), choices=choices)
+        server, url = await serve("data: "+json.dumps(frame)+"\n\n")
+        protocol = ChatCompletions()
+        observed = []
+        try:
+            with pytest.raises(ModelError, match="invalid-stream"):
+                async for event in protocol.stream(request(url)):
+                    observed.append(event)
+            assert observed == []
+        finally:
+            await protocol.close()
+            server.close(); await server.wait_closed()
+    asyncio.run(scenario())

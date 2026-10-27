@@ -69,6 +69,10 @@ registry 发布后，下游可按发布版本声明 `solaris-agent` 依赖；当
 
 应用创建 `Channel` 并实现 `Handler`，为 `ServerOptions` 提供 `Authorizer` 与 `CredentialResolver`，然后调用 `AgentServer::create`。需要 HTTP 时，将 `create_http_router` 提供给 Axum。应用负责选择数据目录、生成部署实现哈希、配置网络入口和管理环境变量。
 
+`ServerOptions.providers` 装配唯一 provider 目录。角色 `model` 使用完整字符串，例如 `primary/org/model`；目录项 `id` 与可选 `wireModelId` 分开，授权和统计保留 selected key，协议只发送锁定 wire 值。旧 endpoints/model 对象入口已移除；初始 0.1.0 不提供旧卷身份迁移。
+
+`Session::usage(UsageOptions)` 读取 session、输入或所属调查的 token/cache 统计，HTTP 入口为 `/channels/{channel}/sessions/{sessionId}/usage`。UsageOptions 从 crate root 导入；默认统计包含全部实际分支和 loop 轮次。缺失计量返回 null，逐字段 finalFields 不由业务成功推断。读取与配置细节见[模型身份与用量](docs/model-identity-and-usage.md)。
+
 MCP 工具按需启用：
 
 ```toml

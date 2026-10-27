@@ -123,7 +123,7 @@ async fn run() -> Result<()> {
         return Err(Error::new("invalid-configuration", 500));
     }
     let model_id = required("SOLARIS_MODEL")?;
-    let endpoint_url = required("SOLARIS_ENDPOINT")?;
+    let provider_url = required("SOLARIS_ENDPOINT")?;
     let context_tokens = positive_env("SOLARIS_CONTEXT_TOKENS")?;
     let max_output_tokens = positive_env("SOLARIS_MAX_OUTPUT_TOKENS")?;
     let data_dir =
@@ -134,17 +134,17 @@ async fn run() -> Result<()> {
             "name": "text",
             "version": "1",
             "generate": {
-                "model": {"endpoint": "primary", "modelId": model_id},
+                "model":format!("{}/{}", "primary", model_id),
                 "instructions": "只依据提供的材料，用简洁文字回答。",
                 "sampling": {"maxOutputTokens": max_output_tokens}
             }
         }),
         Arc::new(TextHandler),
     )?;
-    let endpoint = json!({
+    let provider = json!({
         "id": "primary",
         "type": "chat-completions",
-        "baseUrl": endpoint_url,
+        "baseUrl": provider_url,
         "auth": {"scheme": "bearer", "credentialRef": "primary-key"},
         "models": [{"id": model_id, "contextTokens": context_tokens, "maxOutputTokens": max_output_tokens}]
     });
@@ -152,7 +152,7 @@ async fn run() -> Result<()> {
     let core = AgentServer::create(ServerOptions::new(
         data_dir,
         vec![channel],
-        vec![endpoint],
+        vec![provider],
         hash_artifacts(&hash_paths)?,
         Arc::new(DemoAuthorizer),
         Arc::new(EnvironmentCredentials),

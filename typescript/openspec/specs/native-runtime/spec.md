@@ -18,14 +18,14 @@ SDK SHALL 通过 ESM 与生成的 TypeScript 声明提供公开入口，使用�
 
 TypeScript 根入口 SHALL 通过 `createAgentServer` 返回冻结的 `AgentServer` 句柄，其公开操作仅包括 `createSession`、`openSession`、`listSessions`、`recover` 与 `close`。运行时 Map、许可池、配置、协议及关闭状态 SHALL 保持在 SDK 实现边界内；`AgentRuntime` 可以供仓库源码级白盒测试使用，但 SHALL NOT 由 package 根入口或 package exports 暴露。`Session` 与 `Submission` SHALL 由公开工厂产生并通过类型声明描述。
 
-runtime SHALL 在装配时保存 `ServerOptions` 的浅拷贝并冻结该副本，后续修改调用者的 options 顶层字段不得改变已创建服务。channel 与 endpoint 数据继续由既有定义及校验路径复制冻结；回调函数仍由部署进程持有。
+runtime SHALL 在装配时保存 `ServerOptions` 的浅拷贝并冻结该副本，后续修改调用者的 options 顶层字段不得改变已创建服务。channel 与 provider 数据继续由既有定义及校验路径复制冻结；回调函数仍由部署进程持有。
 
 #### Scenario: 独立安装根包
 - **WHEN** 消费者只安装打包后的通用 SDK 并调用 `createAgentServer`
 - **THEN** 得到的句柄只包含五个服务操作，不暴露 sessions、options、permits 或 AgentRuntime 构造入口；严格 TypeScript 消费者不能访问这些内部成员
 
 #### Scenario: 工厂之后替换装配 options
-- **WHEN** 调用方在创建服务后替换原 options 的实现摘要、授权回调、协议或 endpoint 列表
+- **WHEN** 调用方在创建服务后替换原 options 的实现摘要、授权回调、协议或 provider 列表
 - **THEN** 已创建服务继续使用装配时保存的顶层配置，且既有 session 仍按原实现依赖和授权检查处理
 
 #### Scenario: 定义 0.1.0 初始服务句柄
@@ -187,3 +187,23 @@ TypeScript Journal SHALL 在原 Promise 队列内从已验证不可变前缀派�
 #### Scenario: 成本证据分开记录
 - **WHEN** 验证 attempt、request result 和 input terminal 等常规更新
 - **THEN** 分别记录候选与索引的访问/分配、校验闭包与正文访问、完整重建及真实文件耗时，不以消息索引计数代替整次提交成本
+
+### Requirement: 原生 provider 目录与冻结身份
+
+TypeScript SHALL 用 ServerOptions.providers 与 Provider/ProviderProtocol 结构类型装配唯一接入目录，generation/role 与 Access.model 使用字符串 key。Request.model SHALL 与原锁定配置及 wire payload 的映射一起校验，完整校验及按写集增量校验 SHALL 拒绝更改既有请求身份。
+
+共同合同见[根 change](../../../../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md)。
+
+#### Scenario: 模型目录项使用不同 wire 名
+- **WHEN** 调用方选中包含额外斜线的目录 key
+- **THEN** 授权与 Request 保留原字符串，异步协议仅接收原 Provider 和锁定 wire payload
+
+### Requirement: Promise usage 快照与派生事实索引
+
+TypeScript SHALL 使用逐字段 finalFields 和单一合并函数验证累计观测。Journal SHALL 由原提交写集派生共享的只读事实索引，随原 State 在完整写入后发布，冷重放由原 JSONL 重建；不得逐历史 head 重扫完整记录、持久累计账本或在 rewind 时丢弃真实调用。Session.usage SHALL 在 await 授权前捕获相同索引与 commitSeq，仅校验基础 session 读取及归属，不加载证据附件或恢复业务。
+
+共同合同见[根 change](../../../../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。
+
+#### Scenario: 授权等待期间提交计量或切换分支
+- **WHEN** 读取固定快照后另一次提交更新 attempt 或 rewind
+- **THEN** 旧响应仍标记原 commitSeq 并只统计其原事实，后续查询读取新边界

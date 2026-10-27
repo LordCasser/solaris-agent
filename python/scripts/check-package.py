@@ -20,12 +20,12 @@ from solaris_agent import (
     define_tool, define_workflow_channel,
 )
 
-ENDPOINT = {
+PROVIDER = {
     "id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
     "auth": {"scheme": "bearer", "credentialRef": "key"},
-    "models": [{"id": "text", "contextTokens": 4096, "maxOutputTokens": 512}],
+    "models": [{"id": "text", "wireModelId": "wire-test", "contextTokens": 4096, "maxOutputTokens": 512}],
 }
-ROLE = {"model": {"endpoint": "model", "modelId": "text"}, "instructions": "test",
+ROLE = {"model": "model/text", "instructions": "test",
         "sampling": {"maxOutputTokens": 128}}
 OWNER = {"namespace": "package-check", "id": "user", "scope": "test"}
 HASH = "a" * 64
@@ -43,7 +43,7 @@ class Protocol:
 
 async def server(directory, channel, protocol, tools=()):
     return await create_agent_server(
-        data_dir=directory, channels=[channel], endpoints=[ENDPOINT], tools=tools,
+        data_dir=directory, channels=[channel], providers=[PROVIDER], tools=tools,
         implementation_hash=HASH, authorize=lambda _access: True,
         resolve_credential=lambda _owner, _ref: "secret", protocol=protocol,
     )
@@ -56,11 +56,16 @@ async def main():
                       "sampling": {"maxOutputTokens": 64}},
             read_output=lambda text, _input: {"text": text},
         )
-        first_model = Protocol([[{"type": "result", "text": "saved", "stop": "stop"}]])
+        first_model = Protocol([[{"type": "result", "text": "saved", "stop": "stop", "usage": {"input": 100, "output": 20, "cacheRead": 90, "cacheWrite": 0, "reasoning": 5}, "finalFields": ["input", "output", "cacheRead", "cacheWrite", "reasoning"]}]])
         core = await server(directory, channel, first_model)
         session = await core.create_session(channel="generate", session_id="00000000-0000-4000-8000-000000000001", principal=OWNER)
         receipt = await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="same-request", content="first")
         assert await receipt.wait() == {"status": "completed", "output": {"text": "saved"}}
+        stats = await session.usage(request_id="same-request")
+        assert stats["totals"]["tokens"]["total"] == 120
+        assert stats["totals"]["cache"]["hitRate"] == 0.9
+        assert stats["byModel"][0]["model"] == "model/text"
+        assert first_model.requests[0]["payload"]["model"] == "wire-test"
         await core.close()
 
         second_model = Protocol([])
@@ -70,6 +75,7 @@ async def main():
         assert not duplicate.created
         assert await duplicate.wait() == {"status": "completed", "output": {"text": "saved"}}
         assert second_model.calls == 0
+        assert await session.usage(request_id="same-request") == stats
         await core.close()
 
         workflow = define_workflow_channel(
@@ -109,7 +115,7 @@ async def main():
         session = await core.create_session(channel="chat", session_id="00000000-0000-4000-8000-000000000003", principal=OWNER)
         receipt = await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="chat-request", content="run tool")
         result = await receipt.wait()
-        assert result == {"status": "completed", "output": "tool completed"}
+        assert result == {"status": "completed", "output": "tool completed"}, result
         assert tool_executions == 1
         assert model.calls == 2
         tool_messages = [message for message in model.requests[1]["payload"]["messages"] if message["role"] == "tool"]
@@ -171,6 +177,9 @@ async def main():
         session = await core.create_session(channel="staged", session_id="00000000-0000-4000-8000-000000000004", principal=OWNER)
         assert await (await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="stages", content="start")).wait() == {"status": "completed", "output": "three stages accepted"}
         assert staged_model.calls == 7 and tool_executions == 4 and len(refs) == 3
+        assert (await session.usage())["totals"]["attempts"] == 7
+        child_counts = [(await session.usage(request_id="stages", investigation_ref=ref))["totals"]["attempts"] for ref, _ in refs]
+        assert sorted(child_counts) == [2, 2, 3]
         corrected = staged_model.requests[1]["payload"]["messages"]
         assert any(m["role"] == "assistant" and m["content"] == "candidate before collecting evidence" for m in corrected)
         assert len([m for m in corrected if m["role"] == "system" and m["content"].startswith("Runtime feedback:")]) == 1
@@ -224,6 +233,7 @@ async def main():
                 session = await core.create_session(channel="remote", session_id="00000000-0000-4000-8000-000000000005", principal=OWNER)
                 assert await (await session.submit(branch_id=(await session.view()).get("branch", {}).get("branchId"), request_id="remote", content="start")).wait() == {"status": "completed", "output": "remote accepted"}
                 assert remote_model.calls == 2
+                assert (await session.usage())["totals"]["attempts"] == 2
                 await core.close()
 
 asyncio.run(main())
@@ -249,9 +259,9 @@ def main() -> None:
         venv.create(environment, with_pip=True)
         python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         requirement = f"{wheel}[mcp]" if args.mcp else str(wheel)
-        subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", requirement], check=True)
         child_env = os.environ.copy()
         child_env.pop("PYTHONPATH", None)
+        subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", requirement], env=child_env, check=True)
         if not args.mcp:
             subprocess.run(
                 [str(python), "-c", "import importlib.util; assert importlib.util.find_spec('mcp') is None; import solaris_agent"],

@@ -142,7 +142,7 @@ fn nonnegative(value: &Value) -> bool {
     safe_integer(value).is_some()
 }
 
-fn safe_integer(value: &Value) -> Option<u64> {
+pub(crate) fn safe_integer(value: &Value) -> Option<u64> {
     value
         .as_u64()
         .filter(|n| *n <= 9_007_199_254_740_991)
@@ -250,16 +250,7 @@ fn validate_role(role: &Value, channel_tools: &[Value], generation: bool) -> Res
         }
     }
     let model = role.get("model").ok_or_else(|| invalid("invalid-model"))?;
-    keys(model, &["endpoint", "modelId"], "invalid-model")?;
-    for key in ["endpoint", "modelId"] {
-        if !model
-            .get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-        {
-            return Err(invalid("invalid-model"));
-        }
-    }
+    model_parts(model)?;
     if !role.get("instructions").and_then(Value::as_str).is_some() {
         return Err(invalid("invalid-model"));
     }
@@ -503,9 +494,17 @@ pub fn define_loop_channel(config: Value, handler: Arc<dyn Handler>) -> Result<C
     build_channel(Kind::Loop, config, handler)
 }
 
-pub fn validate_endpoint(endpoint: &Value) -> Result<Value> {
+pub(crate) fn model_parts(model: &Value) -> Result<(&str, &str)> {
+    model
+        .as_str()
+        .and_then(|key| key.split_once('/'))
+        .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
+        .ok_or_else(|| invalid("invalid-model"))
+}
+
+pub fn validate_provider(provider: &Value) -> Result<Value> {
     keys(
-        endpoint,
+        provider,
         &[
             "id",
             "type",
@@ -516,12 +515,15 @@ pub fn validate_endpoint(endpoint: &Value) -> Result<Value> {
         ],
         "unsupported-configuration",
     )?;
-    identifier(string(endpoint, "id", "invalid-endpoint")?, false)?;
-    if endpoint.get("type").and_then(Value::as_str) != Some("chat-completions") {
-        return Err(invalid("unsupported-endpoint"));
+    let id = string(provider, "id", "invalid-provider")?;
+    if id.is_empty() || id.contains('/') {
+        return Err(invalid("invalid-provider"));
     }
-    let base = string(endpoint, "baseUrl", "invalid-endpoint-url")?;
-    let url = reqwest::Url::parse(base).map_err(|_| invalid("invalid-endpoint-url"))?;
+    if provider.get("type").and_then(Value::as_str) != Some("chat-completions") {
+        return Err(invalid("unsupported-provider"));
+    }
+    let base = string(provider, "baseUrl", "invalid-provider-url")?;
+    let url = reqwest::Url::parse(base).map_err(|_| invalid("invalid-provider-url"))?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || !url.username().is_empty()
@@ -529,9 +531,9 @@ pub fn validate_endpoint(endpoint: &Value) -> Result<Value> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(invalid("invalid-endpoint-url"));
+        return Err(invalid("invalid-provider-url"));
     }
-    let auth = endpoint
+    let auth = provider
         .get("auth")
         .ok_or_else(|| invalid("invalid-auth"))?;
     keys(auth, &["scheme", "credentialRef"], "invalid-auth")?;
@@ -545,13 +547,13 @@ pub fn validate_endpoint(endpoint: &Value) -> Result<Value> {
     {
         return Err(invalid("invalid-auth"));
     }
-    if endpoint
+    if provider
         .get("outputLimitField")
         .is_some_and(|v| !matches!(v.as_str(), Some("max_tokens" | "max_completion_tokens")))
     {
         return Err(invalid("invalid-output-limit-field"));
     }
-    let models = endpoint
+    let models = provider
         .get("models")
         .and_then(Value::as_array)
         .filter(|m| !m.is_empty())
@@ -560,7 +562,7 @@ pub fn validate_endpoint(endpoint: &Value) -> Result<Value> {
     for model in models {
         keys(
             model,
-            &["id", "contextTokens", "maxOutputTokens"],
+            &["id", "wireModelId", "contextTokens", "maxOutputTokens"],
             "unsupported-configuration",
         )?;
         let id = model
@@ -571,6 +573,12 @@ pub fn validate_endpoint(endpoint: &Value) -> Result<Value> {
         if !ids.insert(id) {
             return Err(invalid("invalid-models"));
         }
+        if model
+            .get("wireModelId")
+            .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+        {
+            return Err(invalid("invalid-model"));
+        }
         for key in ["contextTokens", "maxOutputTokens"] {
             positive(
                 model
@@ -580,7 +588,7 @@ pub fn validate_endpoint(endpoint: &Value) -> Result<Value> {
             )?;
         }
     }
-    Ok(endpoint.clone())
+    Ok(provider.clone())
 }
 
 #[async_trait]

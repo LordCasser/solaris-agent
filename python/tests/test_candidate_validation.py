@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import pytest
 
+from journal_fixtures import request_record, fixture_input
 from solaris_agent.candidate_validation import CandidateValidation
 from solaris_agent.core import _validate, _validate_record, _validate_timeline_record, _validate_current
 from solaris_agent.errors import ServiceError
@@ -104,9 +105,10 @@ def test_old_mutable_references_invalidate_their_readers(tmp_path, turn_id):
         "conversation:c": {"id": "h", "key": "c", "messageCount": 1, "turn": {"id": turn_id}},
         "message:h:0": {"role": "user", "content": "original", "turnId": turn_id},
         "input:q": {"requestId": "q", "submissionId": "s", "turnId": turn_id, "content": "original", "acceptedAt": 1, "deadlineAt": 2},
-        "request:summary": {"payload": {"history": {"id": "h", "count": 1}}, "result": {"text": "summary"}},
+        "request:source": request_record("source", {"history": {"id": "h", "count": 1}}, submission="s"),
+        "request:summary": request_record("summary", {"history": {"id": "h", "count": 1}}, submission="s", purpose="summary", summary_for="source", result={"text": "summary"}),
         "compaction:span": {"historyId": "h", "from": 0, "to": 1, "summary": "summary", "replacement": "next"},
-        "request:next": {"payload": {"history": {"id": "h", "count": 1, "compaction": "span"}}},
+        "request:next": request_record("next", {"history": {"id": "h", "count": 1, "compaction": "span"}}, submission="s"),
         "call:call": {"callRef": "call", "conversationKey": "c", "turnId": turn_id, "providerId": "p"},
     }
     optimized = Journal(tmp_path / "optimized.jsonl", _validate, validate_candidate=validator())
@@ -153,7 +155,7 @@ def test_append_failure_never_publishes_records_or_validation_state(tmp_path, co
     journal.repair_tail()
     init = {"kind": "generation", "sessionId": "00000000-0000-0000-0000-000000000001",
             "owner": {"namespace": "test", "id": "owner", "scope": "test"}}
-    journal.commit([{"id": "init", "value": init}])
+    journal.commit([{"id": "init", "value": init}, {"id": "input:fixture", "value": fixture_input()}])
     old = journal.records.copy()
     state = journal.validate_candidate
     before = (dict(state.covers), set(state.history_refs), dict(state.dependencies))
@@ -163,7 +165,7 @@ def test_append_failure_never_publishes_records_or_validation_state(tmp_path, co
         raise ServiceError("storage-failed", 503)
     journal._append = fail
     changes = [{"id": "message:h:0", "value": {"role": "user", "content": "new"}},
-               {"id": "request:new", "value": {"payload": {"history": {"id": "h", "count": 1}}}}]
+               {"id": "request:new", "value": request_record("new", {"history": {"id": "h", "count": 1}})}]
     try:
         with pytest.raises(ServiceError, match="storage-failed"):
             journal.commit(changes)
@@ -186,7 +188,7 @@ def test_corrupt_middle_rewrite_is_rejected_even_when_tail_restores_value(tmp_pa
             "owner": {"namespace": "test", "id": "owner", "scope": "test"}}
     journal.commit([{"id": "init", "value": init},
                     {"id": "message:h:0", "value": {"role": "user", "content": "original"}},
-                    {"id": "request:r", "value": {"payload": {"history": {"id": "h", "count": 1}}}}])
+                    {"id": "input:fixture", "value": fixture_input()}, {"id": "request:r", "value": request_record("r", {"history": {"id": "h", "count": 1}})}])
     original = journal.records["message:h:0"]
     journal.close()
     with journal.path.open("ab") as handle:
@@ -206,7 +208,7 @@ def test_legacy_request_prefix_cannot_be_reowned_by_a_later_history(tmp_path):
             journal.repair_tail()
             journal.commit([{"id": "init", "value": init},
                             {"id": "message:h:0", "value": {"role": "user", "content": "original"}},
-                            {"id": "request:r", "value": {"payload": {"history": {"id": "h", "count": 1}}}}])
+                            {"id": "input:fixture", "value": fixture_input()}, {"id": "request:r", "value": request_record("r", {"history": {"id": "h", "count": 1}})}])
         batch = [{"id": "history:new", "value": {"conversationId": "h", "entries": ["message:h:0"], "count": 1}}]
         assert outcome(journals[0], batch) == outcome(journals[1], batch) == ("corrupt-session", 503)
     finally:
@@ -228,7 +230,7 @@ def test_absent_default_compaction_key_is_a_real_request_dependency(tmp_path, se
             journal.repair_tail()
             journal.commit([{"id": "init", "value": init},
                             {"id": "message:h:0", "value": {"role": "assistant", "content": "original"}},
-                            {"id": "request:r", "value": {"payload": {"history": history}}}])
+                            {"id": "input:fixture", "value": fixture_input()}, {"id": "request:r", "value": request_record("r", {"history": history})}])
         batch = [{"id": f"compaction:{selector}", "value": {"historyId": "h", "from": 0, "to": 1, "summary": "missing"}}]
         assert outcome(journals[0], batch) == outcome(journals[1], batch) == ("corrupt-session", 503)
     finally:
@@ -245,7 +247,7 @@ def test_falsy_terminal_dependency_publishes_like_full_validator(tmp_path, termi
     try:
         for journal in journals:
             journal.repair_tail()
-            journal.commit([{"id": "init", "value": init}])
+            journal.commit([{"id": "init", "value": init}, {"id": "input:fixture", "value": fixture_input()}])
             assert journal.commit([{"id": "conversation:c", "value": {"id": "h", "key": "c", "messageCount": 0,
                    "turn": {"id": "t", "terminal": terminal}}}]) == 2
             assert journal.seq == 2 and not journal.faulted

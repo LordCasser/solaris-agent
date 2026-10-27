@@ -43,8 +43,8 @@ test('incremental validation agrees with independently materialized full records
     [{id:'conversation:main',value:{...conversation,messageCount:conversation.messageCount-1}}],
     [{id:'conversation:main',value:{...conversation,role:'missing'}}],
     [{id:'conversation:main',value:{...conversation,turn:{...conversation.turn,id:'00000000-0000-4000-8000-000000000002'}}}],
-    [{id:'attempt:orphan',value:{requestRef:'missing',number:1,recordedAt:0,usage:{},usageFinal:false}}],
-    [{id:'attempt:old-target',value:{requestRef:request.requestRef,number:8,recordedAt:0,usage:{},usageFinal:false}}],
+    [{id:'attempt:orphan',value:{requestRef:'missing',number:1,recordedAt:0,usage:{},finalFields:[]}}],
+    [{id:'attempt:old-target',value:{requestRef:request.requestRef,number:8,recordedAt:0,usage:{},finalFields:[]}}],
     [{id:`message:${conversation.id}:${conversation.messageCount}`,value:{role:'assistant',content:'orphan'}}],
     [{id:[...current.keys()].find(id=>id.startsWith('message:'))!,value:{role:'system',content:'rewrite'}}],
     [{id:'call:late',value:{callRef:'late',conversationKey:'main',turnId:conversation.turn.id,providerId:'late',name:'query',rawArguments:'{}',deadlineAt:0,attempts:0}}],
@@ -86,30 +86,29 @@ test('validated candidates stay unpublished after validation failure and a compl
   const f=await setup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',conversation:role})],protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}}),s=await f.create();
   await(await s.submit({branchId:'main',requestId:'a',content:'input'})).wait();await f.core.close();
   const file=join(f.dataDir,'investigation','sessions',s.sessionId,'main.jsonl'),journal=await Journal.open(file,validateSessionRecords);await journal.repairTail();
-  const old=journal.records,seq=journal.seq,branch=journal.branch,bytes=await readFile(file),c=old.get('conversation:main') as any;
+  const old=journal.records,seq=journal.seq,branch=journal.branch,oldUsage=journal.usageSnapshot(),bytes=await readFile(file),c=old.get('conversation:main') as any;
   await assert.rejects(journal.commit(()=>[{id:'conversation:main',value:{...c,messageCount:0}}]),/corrupt-session/);
-  assert.equal(journal.records,old);assert.equal(journal.seq,seq);assert.deepEqual(await readFile(file),bytes);
+  assert.equal(journal.records,old);assert.equal(journal.seq,seq);assert.equal(journal.usageSnapshot().facts,oldUsage.facts);assert.deepEqual(await readFile(file),bytes);
   await assert.rejects(journal.commit(records=>{(records as unknown as Map<string,unknown>).set('bad','mutation');throw new Error('callback');}),/callback/);
   assert.equal(journal.records.has('bad'),false);
   const [id,attempt]=[...old].find(([id])=>id.startsWith('attempt:'))! as [string,any];
   await journal.commit(()=>[{id,value:{...attempt,usage:{input:1}}}]);
-  const confirmed=journal.records,confirmedSeq=journal.seq,handle=(journal as unknown as {handle:FileHandle}).handle,write=handle.write.bind(handle);
+  const confirmed=journal.records,confirmedUsage=journal.usageSnapshot(),confirmedSeq=journal.seq,handle=(journal as unknown as {handle:FileHandle}).handle,write=handle.write.bind(handle);
   Object.defineProperty(handle,'write',{configurable:true,value:async(buffer:Buffer,offset:number,length:number,position:null)=>{await write(buffer,offset,length,position);throw new Error('lost receipt');}});
   await assert.rejects(journal.commit(()=>[{id,value:{...attempt,usage:{input:2}}}]),/storage-failed/);
-  assert.equal(journal.records,confirmed);assert.equal(journal.seq,confirmedSeq);assert.ok(validationPlanStats(confirmed).units>0);assert.deepEqual(old.get(id),attempt);assert.equal(branch?.branchId,journal.branch?.branchId);
+  assert.equal(journal.records,confirmed);assert.equal(journal.usageSnapshot().facts,confirmedUsage.facts);assert.equal(journal.seq,confirmedSeq);assert.ok(validationPlanStats(confirmed).units>0);assert.deepEqual(old.get(id),attempt);assert.equal(branch?.branchId,journal.branch?.branchId);
   delete (handle as unknown as {write?:unknown}).write;await journal.close();
-  const reopened=await Journal.open(file,validateSessionRecords);assert.equal(reopened.seq,confirmedSeq+1);assert.equal((reopened.records.get(id) as any).usage.input,2);await reopened.close();
+  const reopened=await Journal.open(file,validateSessionRecords);assert.equal(reopened.seq,confirmedSeq+1);assert.equal((reopened.records.get(id) as any).usage.input,2);assert.equal([...reopened.usageSnapshot().facts.attempts.values()].find(candidate=>candidate.requestRef===attempt.requestRef)?.usage.input,2);await reopened.close();
 });
 
-test('derived membership moves remove their old entry instead of retaining a counted tombstone',async t=>{
+test('attempt identity cannot move to another frozen request',async t=>{
   const f=await setup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',conversation:role})],protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}}),s=await f.create();
   for(const requestId of ['one','two'])await(await s.submit({branchId:'main',requestId,content:'input'})).wait();await f.core.close();
   const current=checkBatches(await batches(join(f.dataDir,'investigation','sessions',s.sessionId,'main.jsonl'))),attempts=[...current].filter(([id])=>id.startsWith('attempt:')) as [string,any][];
   const [firstId,first]=attempts[0],[secondId,second]=attempts[1];
   // Move one request's two-attempt sequence to the other, replacing its former result marker in the same batch.
   const changes=[{id:firstId,value:{...first,requestRef:second.requestRef,number:1}},{id:secondId,value:{...second,requestRef:first.requestRef,number:1}}];
-  const result=compare(current,changes);assert.equal(result.error,undefined);
-  const reverse=compare(result.next,[{id:firstId,value:first},{id:secondId,value:second}]);assert.equal(reverse.error,undefined);
+  assert.deepEqual(compare(current,changes).error,['corrupt-session',503]);
 });
 
 test('published heads release old validation plans and rewind rebuilds its target plan on the first write',async t=>{

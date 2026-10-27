@@ -36,7 +36,7 @@ test('finish invalidates the workflow invocation before a later request can crea
 test('nonretryable and exhausted summary attempts finish with context-budget', async t => {
   for (const [failure, expectedCalls] of [['model-auth', 1], ['transport', 2]] as const) {
     let active = false, answerCalls = 0, summaryCalls = 0;
-    const f = await compactSetup(t, { endpoints: [{ ...compactEndpoint, models: [{ id: 'text', contextTokens: 20_000, maxOutputTokens: 1024 }] }], protocol: { async *stream(request) {
+    const f = await compactSetup(t, { providers: [{ ...compactEndpoint, models: [{ id: 'text', contextTokens: 20_000, maxOutputTokens: 1024 }] }], protocol: { async *stream(request) {
       if (isSummary(request.payload)) {
         summaryCalls++;
         throw new ModelError(failure, failure === 'transport');

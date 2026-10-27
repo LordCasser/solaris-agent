@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { chatCompletions, estimateInputTokens } from '../src/protocol.js';
-import type { Endpoint, ModelEvent, ModelRequest } from '../src/types.js';
+import type { Provider, ModelEvent, ModelRequest } from '../src/types.js';
 import { ModelError } from '../src/util.js';
 
 type TestServer = { baseUrl: string; close(): Promise<void> };
@@ -24,7 +24,7 @@ async function serve(handler: (request: import('node:http').IncomingMessage, res
 }
 
 function request(baseUrl: string, options: { scheme?: 'bearer' | 'x-api-key'; field?: 'max_tokens' | 'max_completion_tokens' } = {}): ModelRequest {
-  const endpoint: Endpoint = {
+  const provider: Provider = {
     id: 'test',
     type: 'chat-completions',
     baseUrl,
@@ -33,7 +33,7 @@ function request(baseUrl: string, options: { scheme?: 'bearer' | 'x-api-key'; fi
     ...(options.field ? { outputLimitField: options.field } : {}),
   };
   return {
-    endpoint,
+    provider,
     payload: { model: 'test-model', messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 77 },
     secret: 'do-not-send-in-body',
   };
@@ -148,7 +148,7 @@ test('parses UTF-8 SSE across byte boundaries and CRLF frames, then returns comp
   const events = await collect(request(server.baseUrl));
   assert.deepEqual(events.at(-1), {
     type: 'result', text: '你', stop: 'stop',
-    usage: { input: 9, output: 3, cacheRead: 4, reasoning: 1 }, usageFinal: true,
+    usage: { input: 9, output: 3, cacheRead: 4, reasoning: 1 }, finalFields: ['input','output','cacheRead','reasoning'],
   });
   assert.deepEqual(events.filter(event => event.type === 'delta'), [{ type: 'delta', text: '你' }]);
   assert(events.some(event => event.type === 'usage' && event.usage.input === 9 && event.usage.output === 3));
@@ -311,8 +311,8 @@ test('leaves unknown usage counts absent instead of filling them with zero', asy
   t.after(server.close);
 
   const events = await collect(request(server.baseUrl));
-  assert.deepEqual(events[0], { type: 'usage', usage: { cacheRead: 2 }, usageFinal: false });
-  assert.deepEqual(events.at(-1), { type: 'result', text: '', stop: 'stop', usage: { cacheRead: 2 }, usageFinal: false });
+  assert.deepEqual(events[0], { type: 'usage', usage: { cacheRead: 2 }, finalFields: ['cacheRead'] });
+  assert.deepEqual(events.at(-1), { type: 'result', text: '', stop: 'stop', usage: { cacheRead: 2 }, finalFields: ['cacheRead'] });
 });
 
 test('maps HTTP errors without exposing provider response bodies', async t => {
@@ -337,4 +337,16 @@ test('maps HTTP errors without exposing provider response bodies', async t => {
       return true;
     });
   }
+});
+
+test('only explicit usage-only frames confirm reported fields, including cache writes',async t=>{
+  const server=await serve(async(_request,response)=>writeEvents(response,[Buffer.from([
+    'data: {"choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":60}}}\n\n',
+    'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cache_write_tokens":30}}}\n\n',
+    'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+    'data: [DONE]\n\n',
+  ].join(''))]));t.after(server.close);
+  const events=await collect(request(server.baseUrl)),usage=events.filter(event=>event.type==='usage');
+  assert.deepEqual(usage,[{type:'usage',usage:{input:100,cacheRead:60},finalFields:[]},{type:'usage',usage:{input:100,output:20,cacheWrite:30},finalFields:['input','output','cacheWrite']}]);
+  assert.deepEqual(events.at(-1),{type:'result',text:'',stop:'stop',usage:{input:100,output:20,cacheWrite:30},finalFields:['input','output','cacheWrite']});
 });

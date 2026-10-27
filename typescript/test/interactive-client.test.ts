@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { defineInteractiveChannel } from '../src/index.js';
-import type { EndpointProtocol, InputView, PartialMessage, PublicMessage, WatchEvent } from '../src/types.js';
-import { setup, endpoint, deferred } from './workflow-fixture.js';
+import type { ProviderProtocol, InputView, PartialMessage, PublicMessage, WatchEvent } from '../src/types.js';
+import { setup, provider, deferred } from './workflow-fixture.js';
 
 function interactive() {
   return defineInteractiveChannel({
     name: 'investigation', version: '1',
-    conversation: { model: { endpoint: endpoint.id, modelId: 'text' }, instructions: 'Answer from the supplied evidence.', sampling: { maxOutputTokens: 128 } },
+    conversation: { model: (provider.id + '/' + 'text'), instructions: 'Answer from the supplied evidence.', sampling: { maxOutputTokens: 128 } },
     limits: { timeoutMs: 20_000, maxModelCalls: 4, maxQueuedInputs: 4 },
   });
 }
@@ -129,7 +129,7 @@ test('deduplicates deltas by turn, request, attempt, message, and sequence; a nu
 });
 
 test('reconnect applies snapshot before fixed-boundary history and merges an unseen older message by id and position', async t => {
-  const p: EndpointProtocol = { async *stream() { yield { type: 'result', text: 'verified result', stop: 'stop' }; } };
+  const p: ProviderProtocol = { async *stream() { yield { type: 'result', text: 'verified result', stop: 'stop' }; } };
   const f = await setup(t, { channels: [interactive()], protocol: p });
   const session = await f.create();
   const submission = await session.submit({branchId:'main', requestId: 'q1', content: 'investigate this' });
@@ -162,7 +162,7 @@ test('reconnect applies snapshot before fixed-boundary history and merges an uns
 
 test('observation disconnect and queue overflow leave the turn running; reconnect can backfill completed history', async t => {
   const started = deferred(), startFlood = deferred(), floodComplete = deferred(), release = deferred();
-  const p: EndpointProtocol = { async *stream() {
+  const p: ProviderProtocol = { async *stream() {
     started.resolve();
     await startFlood.promise;
     for (let i = 0; i < 40; i++) yield { type: 'delta', text: `part-${i};` };
@@ -207,7 +207,7 @@ test('observation disconnect and queue overflow leave the turn running; reconnec
 
 test('reconnecting to a queued follow-up backfills the prior answer into its selected history exactly once', async t => {
   const q1Started = deferred(), q2Started = deferred(), releaseQ1 = deferred(), releaseQ2 = deferred();
-  const p: EndpointProtocol = { async *stream(request) {
+  const p: ProviderProtocol = { async *stream(request) {
     const lastUser = request.payload.messages.filter(message => message.role === 'user').at(-1)?.content ?? '';
     if (lastUser === 'question one') {
       q1Started.resolve();

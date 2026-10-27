@@ -70,14 +70,14 @@ async fn run(data_dir: PathBuf) -> Result<()> {
             "name": "text",
             "version": "1",
             "generate": {
-                "model": {"endpoint": "controlled", "modelId": "demo"},
+                "model":"controlled/demo",
                 "instructions": "简洁回答用户问题。",
                 "sampling": {"maxOutputTokens": 128}
             }
         }),
         Arc::new(TextHandler),
     )?;
-    let endpoint = json!({
+    let provider = json!({
         "id": "controlled",
         "type": "chat-completions",
         "baseUrl": "https://example.invalid/v1",
@@ -92,7 +92,7 @@ async fn run(data_dir: PathBuf) -> Result<()> {
     let options = ServerOptions::new(
         data_dir,
         vec![channel],
-        vec![endpoint],
+        vec![provider],
         hash_artifacts(&hash_paths)?,
         Arc::new(Allow),
         Arc::new(Allow),

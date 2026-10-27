@@ -16,10 +16,10 @@ Python SDK SHALL 以 `Channel`、`Tool` dataclass 和普通定义函数装配运
 
 ### Requirement: Python SDK 公开边界与装配隔离
 
-Python SDK SHALL 以工厂、session/submission/workflow 操作及明确适配入口提供公开调用面；`AgentServer` 的运行态、装配映射和生命周期辅助 SHALL 使用单下划线私有命名约定。server 构造 SHALL 独立复制 channel 配置、tool spec 与 endpoint JSON，工具参数校验器 SHALL 不与公开 spec 共享可变 schema。SDK 不得声称能隔离或复制宿主回调闭包；实现代码及其摘要仍由宿主负责。该边界不构成 Python 反射机制下的安全沙箱。
+Python SDK SHALL 以工厂、session/submission/workflow 操作及明确适配入口提供公开调用面；`AgentServer` 的运行态、装配映射和生命周期辅助 SHALL 使用单下划线私有命名约定。server 构造 SHALL 独立复制 channel 配置、tool spec 与 provider JSON，工具参数校验器 SHALL 不与公开 spec 共享可变 schema。SDK 不得声称能隔离或复制宿主回调闭包；实现代码及其摘要仍由宿主负责。该边界不构成 Python 反射机制下的安全沙箱。
 
 #### Scenario: 宿主修改已传入的定义对象
-- **WHEN** channel/tool/endpoint 对象已交给 server 构造，宿主随后修改原 JSON 定义
+- **WHEN** channel/tool/provider 对象已交给 server 构造，宿主随后修改原 JSON 定义
 - **THEN** 已装配实例与持久快照仍使用构造时复制的定义
 
 #### Scenario: 修改公开工具 spec 的 schema
@@ -213,3 +213,31 @@ Python SHALL 使用记录 root 内的 turn/call 引用定位冻结 payload 的�
 #### Scenario: 本批首次采用与明确缺失 head
 - **WHEN** payload 绑定尚未发布但属于本批的 candidate head，或绑定根本不存在的 head
 - **THEN** 前者用候选 root 验证后按线程确认发布，后者按损坏拒绝，不改用当前全局记录
+
+### Requirement: Python provider 目录与请求模型身份
+
+Python SHALL 以 providers 注册唯一模型接入配置，角色 model SHALL 为精确 provider/model 字符串；目录 id 与可选 wireModelId 分离，不保留旧模型选择或并行接入注册入口。原 request.model、授权 access.model SHALL 保留完整 key，payload.model SHALL 使用锁定 wire。原请求身份与角色 provider 配置 SHALL 沿原 JSONL 与恢复检查保存，不从响应或当前默认目录重解析。
+
+#### Scenario: 相同 wire 的不同目录 key
+- **WHEN** 两个 provider 或目录项配置相同 wireModelId
+- **THEN** Python 独立选择与授权各 key，发送对应 wire，持久请求仍保留原 selected key
+
+#### Scenario: 目录变化与只读重开
+- **WHEN** 原执行保存后，同 key 接入配置改变或目录不可用
+- **THEN** 恢复不改用新配置；获准的只读句柄仍可访问原身份，旧格式不补造身份
+
+### Requirement: Python attempt 逐字段确认与只读 usage
+
+Python SHALL 在原 attempt 上原子合并五字段 usage 和 finalFields；整数边界、最终依赖、重报、Metric/cache 与分组 SHALL 遵守根 usage-statistics，不新增累计账本。Session.usage SHALL 固定完整已提交 session root/commitSeq，覆盖 loop 各轮及所有物理分支，按原请求的 model/purpose/owner/summaryFor 解析范围。
+
+#### Scenario: 部分确认与非法重报
+- **WHEN** input/output 已最终确认，缓存仍临时，或事件确认缺失值/冲突最终值
+- **THEN** 合法部分保持各自状态；非法事件整次 invalid-usage，不覆盖此前计量或业务终态
+
+#### Scenario: 快照、基础读取权与关闭
+- **WHEN** 用量授权等待期间有新提交、撤权或 local close
+- **THEN** 原读取只使用捕获版本，交付前重新检查基础 owner/read 及资格，不交付失权或已关闭结果；不展开正文/附件或触发恢复
+
+#### Scenario: 范围与源码外消费
+- **WHEN** SDK/HTTP 查询整个 session、输入或实际调查 ref
+- **THEN** 返回共同字段与明确错误；父子/摘要不重复累计，默认包及 MCP consumer 均通过公开入口读取原事实

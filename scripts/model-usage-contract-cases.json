@@ -1,0 +1,828 @@
+[
+  {
+    "id": "b1f5ffeb-d137-5eec-8c88-82e3075b6ac9",
+    "steps": [],
+    "expected": {
+      "totals.attempts": 0,
+      "totals.tokens.input.observed": 0,
+      "totals.tokens.total": 0,
+      "totals.cache.nonReadInputTokens": 0,
+      "totals.cache.hitRate": null,
+      "totals.cache.attemptCoverage": null,
+      "byModel": [],
+      "byPurpose": []
+    },
+    "name": "empty"
+  },
+  {
+    "id": "5325ad22-867f-55e5-8b0b-e73529fa0974",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": []
+      }
+    ],
+    "expected": {
+      "totals.attempts": 1,
+      "totals.incompleteAttempts": 1,
+      "totals.tokens.input.observed": null,
+      "totals.tokens.cacheRead.observed": null,
+      "totals.tokens.total": null,
+      "totals.cache.attemptCoverage": 0
+    },
+    "name": "unknown"
+  },
+  {
+    "id": "3966aa1c-b8d0-5ae0-9dcf-a228cefeb44a",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0
+            },
+            "finalFields": [
+              "input",
+              "output",
+              "cacheRead"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.tokens.total": 0,
+      "totals.incompleteAttempts": 0,
+      "totals.tokens.cacheRead.reportedAttempts": 1,
+      "totals.tokens.cacheRead.finalAttempts": 1,
+      "totals.cache.hitRate": null,
+      "totals.cache.attemptCoverage": 1,
+      "totals.cache.inputCoverage": null,
+      "totals.cache.nonReadInputTokens": 0
+    },
+    "name": "zero"
+  },
+  {
+    "id": "bd3a6f00-7f2b-55f7-b51f-7e7fa0470afd",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "output": 10,
+              "cacheRead": 90
+            },
+            "finalFields": [
+              "input",
+              "output",
+              "cacheRead"
+            ]
+          }
+        ]
+      },
+      {
+        "model": "b/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 900,
+              "output": 20
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.attempts": 2,
+      "totals.tokens.total": 1030,
+      "totals.tokens.cacheRead.observed": 90,
+      "totals.tokens.cacheRead.finalAttempts": 1,
+      "totals.cache.hitRate": 0.9,
+      "totals.cache.attemptCoverage": 0.5,
+      "totals.cache.inputCoverage": 0.1,
+      "totals.cache.nonReadInputTokens": null
+    },
+    "name": "coverage-unknown"
+  },
+  {
+    "id": "cf42b462-e80b-5211-af09-b0312b92c023",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "output": 10,
+              "cacheRead": 90
+            },
+            "finalFields": [
+              "input",
+              "output",
+              "cacheRead"
+            ]
+          }
+        ]
+      },
+      {
+        "model": "b/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 900,
+              "output": 20,
+              "cacheRead": 0
+            },
+            "finalFields": [
+              "input",
+              "output",
+              "cacheRead"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.tokens.total": 1030,
+      "totals.cache.hitRate": 0.09,
+      "totals.cache.attemptCoverage": 1,
+      "totals.cache.inputCoverage": 1,
+      "totals.cache.nonReadInputTokens": 910
+    },
+    "name": "coverage-explicit-zero"
+  },
+  {
+    "id": "bf636920-26bb-5043-82bd-097d0f718e08",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "cacheRead": 60
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "output": 20
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.tokens.total": 120,
+      "totals.tokens.cacheRead.observed": 60,
+      "totals.tokens.cacheRead.finalAttempts": 0,
+      "totals.cache.eligibleAttempts": 0,
+      "totals.cache.hitRate": null,
+      "totals.cache.inputCoverage": 0,
+      "totals.cache.nonReadInputTokens": null
+    },
+    "name": "partial-final"
+  },
+  {
+    "id": "398484c0-8099-5821-93a7-d2582d251c7d",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "output": 12
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "output": 12
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "output": 10
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.tokens.output.observed": 10,
+      "totals.tokens.output.reportedAttempts": 1,
+      "totals.tokens.output.finalAttempts": 1,
+      "totals.tokens.total": 110
+    },
+    "name": "cumulative-correction"
+  },
+  {
+    "id": "88de9342-5a8c-5042-b25a-a9e131df51cf",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "output": 10
+            },
+            "finalFields": [
+              "input",
+              "input",
+              "output"
+            ]
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "output": 10
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100
+            }
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.attempts": 1,
+      "totals.tokens.input.observed": 100,
+      "totals.tokens.input.finalAttempts": 1,
+      "totals.tokens.total": 110
+    },
+    "name": "repeat-final"
+  },
+  {
+    "id": "39479230-b8e3-5e22-9fa0-6caffca006c8",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "output": 20,
+              "cacheRead": 60,
+              "cacheWrite": 30,
+              "reasoning": 5
+            },
+            "finalFields": [
+              "input",
+              "output",
+              "cacheRead",
+              "cacheWrite",
+              "reasoning"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.tokens.total": 120,
+      "totals.tokens.cacheWrite.observed": 30,
+      "totals.tokens.reasoning.observed": 5,
+      "totals.cache.hitRate": 0.6,
+      "totals.cache.nonReadInputTokens": 40
+    },
+    "name": "subdivisions"
+  },
+  {
+    "id": "75532066-7772-513b-be54-eaeaffec835a",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "cacheRead": 200
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "output": 20,
+              "cacheRead": 60
+            },
+            "finalFields": [
+              "input",
+              "output",
+              "cacheRead"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.tokens.cacheRead.observed": 60,
+      "totals.tokens.total": 120,
+      "totals.cache.hitRate": 0.6
+    },
+    "name": "temporary-subset-corrected"
+  },
+  {
+    "id": "4fe326ce-47ad-55b0-bccd-214318771b32",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "output": 10
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "output": 11,
+              "cacheWrite": 5
+            },
+            "finalFields": [
+              "output",
+              "cacheWrite"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.tokens.total": 110,
+      "totals.tokens.output.observed": 10,
+      "totals.tokens.cacheWrite.observed": null,
+      "totals.tokens.cacheWrite.finalAttempts": 0
+    },
+    "name": "invalid-final-atomic"
+  },
+  {
+    "id": "5d4977e0-4e04-5e94-bd56-1acb3b0e115c",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 100,
+              "output": 10
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "cacheRead": 200
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "cacheRead": 150,
+              "cacheWrite": 5
+            },
+            "finalFields": [
+              "cacheRead",
+              "cacheWrite"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.tokens.total": 110,
+      "totals.tokens.cacheRead.observed": 200,
+      "totals.tokens.cacheRead.finalAttempts": 0,
+      "totals.tokens.cacheWrite.observed": null,
+      "totals.cache.eligibleAttempts": 0
+    },
+    "name": "invalid-subset-atomic"
+  },
+  {
+    "id": "8f1a9f1e-2b39-5659-befa-257c154d079a",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "output": 2
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "input": -1
+            }
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.attempts": 1,
+      "totals.tokens.input.observed": null,
+      "totals.tokens.output.observed": 2,
+      "totals.tokens.output.finalAttempts": 0,
+      "totals.tokens.cacheRead.observed": null,
+      "totals.tokens.total": null
+    },
+    "name": "invalid-negative"
+  },
+  {
+    "id": "1db6b203-e798-59fe-8afa-c0b54998e25a",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "output": 2
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "input": 1.5
+            }
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.attempts": 1,
+      "totals.tokens.input.observed": null,
+      "totals.tokens.output.observed": 2,
+      "totals.tokens.output.finalAttempts": 0,
+      "totals.tokens.cacheRead.observed": null,
+      "totals.tokens.total": null
+    },
+    "name": "invalid-fraction"
+  },
+  {
+    "id": "284196dc-62c0-53c9-80f3-ae57608dd274",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "output": 2
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "input": true
+            }
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.attempts": 1,
+      "totals.tokens.input.observed": null,
+      "totals.tokens.output.observed": 2,
+      "totals.tokens.output.finalAttempts": 0,
+      "totals.tokens.cacheRead.observed": null,
+      "totals.tokens.total": null
+    },
+    "name": "invalid-boolean"
+  },
+  {
+    "id": "46f6bb91-1460-5da5-b9d7-bdd3760bd026",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "output": 2
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "input": 9007199254740992
+            }
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.attempts": 1,
+      "totals.tokens.input.observed": null,
+      "totals.tokens.output.observed": 2,
+      "totals.tokens.output.finalAttempts": 0,
+      "totals.tokens.cacheRead.observed": null,
+      "totals.tokens.total": null
+    },
+    "name": "invalid-unsafe"
+  },
+  {
+    "id": "2959e7cb-212e-5363-8a13-ca1530c12cba",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "output": 2
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "input": 10,
+              "extra": 1
+            }
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.attempts": 1,
+      "totals.tokens.input.observed": null,
+      "totals.tokens.output.observed": 2,
+      "totals.tokens.output.finalAttempts": 0,
+      "totals.tokens.cacheRead.observed": null,
+      "totals.tokens.total": null
+    },
+    "name": "invalid-unknown-field"
+  },
+  {
+    "id": "aaf95919-4035-5952-bdee-a43fca11b9f5",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "output": 2
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {},
+            "finalFields": [
+              "input"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.attempts": 1,
+      "totals.tokens.input.observed": null,
+      "totals.tokens.output.observed": 2,
+      "totals.tokens.output.finalAttempts": 0,
+      "totals.tokens.cacheRead.observed": null,
+      "totals.tokens.total": null
+    },
+    "name": "invalid-missing-confirmed-value"
+  },
+  {
+    "id": "bc383b86-e9ae-534d-ab9a-35227d67e7ec",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "output": 2
+            }
+          },
+          {
+            "type": "usage",
+            "finalFields": [
+              "input"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.attempts": 1,
+      "totals.tokens.input.observed": null,
+      "totals.tokens.output.observed": 2,
+      "totals.tokens.output.finalAttempts": 0,
+      "totals.tokens.cacheRead.observed": null,
+      "totals.tokens.total": null
+    },
+    "name": "invalid-final-without-usage"
+  },
+  {
+    "id": "159a44e0-dd75-5f83-b374-0a3022b6c083",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "output": 2
+            }
+          },
+          {
+            "type": "usage",
+            "usage": {
+              "cacheRead": 5
+            },
+            "finalFields": [
+              "cacheRead"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.attempts": 1,
+      "totals.tokens.input.observed": null,
+      "totals.tokens.output.observed": 2,
+      "totals.tokens.output.finalAttempts": 0,
+      "totals.tokens.cacheRead.observed": null,
+      "totals.tokens.total": null
+    },
+    "name": "invalid-subset-without-total"
+  },
+  {
+    "id": "a3fd8417-34d7-55b0-9a3d-288c3a1a83ec",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 1.0,
+              "output": 0.0
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.tokens.input.observed": 1,
+      "totals.tokens.total": 1,
+      "totals.incompleteAttempts": 0
+    },
+    "name": "integer-float"
+  },
+  {
+    "id": "cef7a7f2-6e6d-5052-a74e-8b8814c7e517",
+    "steps": [
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 9007199254740991,
+              "output": 0
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.tokens.total": 9007199254740991,
+      "totals.tokens.input.observed": 9007199254740991
+    },
+    "name": "safe-maximum"
+  },
+  {
+    "id": "03cd45e1-15e1-52b5-928a-02c9e98527d3",
+    "steps": [
+      {
+        "model": "p/𐀀",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 1,
+              "output": 0
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          }
+        ]
+      },
+      {
+        "model": "p/",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 1,
+              "output": 0
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          }
+        ]
+      },
+      {
+        "model": "p/team/model",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 1,
+              "output": 0
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          }
+        ]
+      },
+      {
+        "model": "a/shared",
+        "events": [
+          {
+            "type": "usage",
+            "usage": {
+              "input": 1,
+              "output": 0
+            },
+            "finalFields": [
+              "input",
+              "output"
+            ]
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "totals.attempts": 4,
+      "totals.tokens.total": 4
+    },
+    "name": "exact-model-order"
+  }
+]

@@ -11,7 +11,7 @@ from solaris_agent import (
 )
 
 
-ENDPOINT = {
+PROVIDER = {
     "id": "model",
     "type": "chat-completions",
     "baseUrl": "https://example.test/v1",
@@ -26,7 +26,7 @@ def test_server_copies_channel_and_tool_definitions_at_assembly():
             name="generate",
             version="1",
             generate={
-                "model": {"endpoint": "model", "modelId": "test"},
+                "model": "model/test",
                 "instructions": "original instructions",
                 "sampling": {"maxOutputTokens": 32},
             },
@@ -43,7 +43,7 @@ def test_server_copies_channel_and_tool_definitions_at_assembly():
             server = await create_agent_server(
                 data_dir=Path(directory),
                 channels=[channel],
-                endpoints=[ENDPOINT],
+                providers=[PROVIDER],
                 tools=[tool],
                 implementation_hash="a" * 64,
                 authorize=lambda _access: True,
@@ -61,7 +61,7 @@ def test_server_copies_channel_and_tool_definitions_at_assembly():
                 assert stored.config["generate"]["instructions"] == "original instructions"
                 assert server._tools["lookup"].spec["description"] == "Lookup"
 
-                for name in ("channels", "endpoints", "tools", "sessions", "loading", "closed", "protocol"):
+                for name in ("channels", "providers", "tools", "sessions", "loading", "closed", "protocol"):
                     assert not hasattr(server, name)
             finally:
                 await server.close()
@@ -86,7 +86,7 @@ def test_workflow_context_exposes_business_interface_but_hides_lifecycle_state()
             name="workflow",
             version="1",
             roles={"main": {
-                "model": {"endpoint": "model", "modelId": "test"},
+                "model": "model/test",
                 "instructions": "test",
                 "sampling": {"maxOutputTokens": 32},
             }},
@@ -98,7 +98,7 @@ def test_workflow_context_exposes_business_interface_but_hides_lifecycle_state()
             server = await create_agent_server(
                 data_dir=Path(directory),
                 channels=[channel],
-                endpoints=[ENDPOINT],
+                providers=[PROVIDER],
                 implementation_hash="a" * 64,
                 authorize=lambda _access: True,
                 resolve_credential=lambda _owner, _ref: "secret",

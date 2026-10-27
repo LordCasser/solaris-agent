@@ -26,8 +26,9 @@ def adopted_log(tmp_path):
             conversation = stored.records["conversation:main"]
             span = dict(historyId=conversation["id"], historyRef=conversation["historyRef"],
                         **{"from": 1, "to": 3}, summary="summary", replacement="replacement")
-            summary = dict(payload=dict(history=dict(id="summary", count=0)), result=dict(text="original summary"))
-            replacement = dict(payload=dict(model="m", maxOutputTokens=10,
+            origin = next(value for key, value in reversed(list(stored.records.items())) if key.startswith("request:"))
+            summary = dict(requestRef="summary", model=origin["model"], purpose="summary", summaryFor=origin["requestRef"], owner={key: value for key, value in origin["owner"].items() if key != "conversationKey"}, payload=dict(model="text", history=dict(id="summary", count=0)), result=dict(text="original summary"))
+            replacement = dict(requestRef="replacement", model=origin["model"], purpose="answer", owner=origin["owner"], payload=dict(model="text", maxOutputTokens=10,
                 history={**stored.model_history(conversation), "compaction": "span"}))
             async with stored.storage:
                 await stored.commit([dict(id="request:summary", value=summary), dict(id="compaction:span", value=span),

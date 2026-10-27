@@ -39,7 +39,7 @@ core 负责稳定上下文、估算完整输入和决定是否压缩；endpoint 
 
 ## 8.3 Usage 口径
 
-本节计数含义继续保留；逐字段最终确认与对外统计以 2026-10-27 [设计草案第 17 章](17-model-identity-and-usage.md)及 [add-token-cache-statistics](../../../openspec/changes/add-token-cache-statistics/proposal.md) 为准。当前运行时仍使用单一 usageFinal，新 finalFields 尚未实现。
+本节计数含义继续保留；三语言已实现逐字段 finalFields 与 session 用量投影，以[第 17 章](17-model-identity-and-usage.md)及 [add-token-cache-statistics](../../../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md) 的字段确认、未知值和缓存分母为准。
 
 | 用量项 | 口径 |
 |---|---|
@@ -50,7 +50,7 @@ core 负责稳定上下文、估算完整输入和决定是否压缩；endpoint 
 
 字段缺失表示未知，不补为零。
 
-字段必须是非负整数；未知就缺省，零只表示服务明确报告为零。不保存重复的 total；只有 input/output 都已知时才能计算总量。协议实现负责判断原始 input 是否已经包含缓存：若原始值仅为未缓存输入，则加上协议定义的缓存读写分项；若已经是完整输入则保持原值。reasoning 同理。不能把一个协议的字段相加方式套到另一个协议。
+字段必须是非负整数；未知就缺省，零只表示服务明确报告为零。不保存重复的 total；只有 input/output 都最终确认时才能计算对外完整总量。协议实现负责判断原始 input 是否已经包含缓存：若原始值仅为未缓存输入，则加上协议定义的缓存读写分项；若已经是完整输入则保持原值。reasoning 同理。不能把一个协议的字段相加方式套到另一个协议。
 
 流式 usage 作为本次 attempt 的累计快照处理：更新已报告字段，不逐事件相加；后续值可修正尚未最终确认的字段，已最终确认值仅接受相同重报。每个 attempt 在原记录中保存已知 usage 及协议确认的 finalFields，按 `(requestRef, attempt)` 计一次，不另外建设账本。模型错误、截断或业务校验失败也保存已取得的 usage；临时 input 不作为完整上下文校正依据。
 

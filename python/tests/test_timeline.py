@@ -8,13 +8,13 @@ import pytest
 from solaris_agent import ServiceError, create_agent_server, define_workflow_channel, define_tool
 from solaris_agent.history import read_history, read_payload, summary_payload, select_range
 from solaris_agent.timeline import append, entries, at, History, Records
-from test_runtime import OWNER, ENDPOINT, HASH, ROLE, Protocol, chat
+from test_runtime import OWNER, PROVIDER, HASH, ROLE, Protocol, chat
 
 
 async def open_core(directory, channels=None, stream=None, authorize=None, tools=()):
     async def default(request):
         yield dict(type="result", text="answer:" + request["payload"]["messages"][-1]["content"], stop="stop")
-    return await create_agent_server(data_dir=directory, channels=channels or [chat()], endpoints=[ENDPOINT], tools=tools,
+    return await create_agent_server(data_dir=directory, channels=channels or [chat()], providers=[PROVIDER], tools=tools,
         implementation_hash=HASH, authorize=authorize or (lambda _: True), resolve_credential=lambda *_: "secret", protocol=Protocol(stream or default))
 
 
@@ -512,14 +512,15 @@ def test_same_message_root_separates_candidate_adoption_and_old_frozen_payload(t
         original_payload = read_payload(stored.records, original)
         root = stored.records.indexes.histories[c["historyRef"]].messages
         point = (await session.safe_points())["items"][-1]
-        summary = dict(requestRef="summary", purpose="summary", payload=dict(model="m", maxOutputTokens=10, history=dict(id="summary", count=0)), result=dict(text="summary", stop="stop"))
+        origin = next(value for key, value in reversed(list(stored.records.items())) if key.startswith("request:"))
+        summary = dict(requestRef="summary", owner={key: value for key, value in origin["owner"].items() if key != "conversationKey"}, summaryFor=origin["requestRef"], model="model/text", purpose="summary", payload=dict(model="text", maxOutputTokens=10, history=dict(id="summary", count=0)), result=dict(text="summary", stop="stop"))
         span = dict(historyId=c["id"], historyRef=c["historyRef"], **{"from": 1, "to": 3}, summary="summary")
         async with stored.storage:
             await stored.commit([dict(id="request:summary", value=summary), dict(id="compaction:span", value=span)])
         assert read_payload(stored.records, original) == original_payload
         candidate_head = branch(session)["head"]
         assert not stored.records.indexes.view(candidate_head)["conversation:main"].get("compaction")
-        replacement = dict(requestRef="replacement", purpose="answer", payload=dict(model="m", maxOutputTokens=10, history={**stored.model_history(c), "compaction": "span"}))
+        replacement = dict(requestRef="replacement", owner=origin["owner"], model="model/text", purpose="answer", payload=dict(model="text", maxOutputTokens=10, history={**stored.model_history(c), "compaction": "span"}))
         async with stored.storage:
             await stored.commit([dict(id="compaction:span", value={**span, "replacement": "replacement"}), dict(id="request:replacement", value=replacement), dict(id="conversation:main", value={**c, "compaction": "span"})])
         adopted_head = branch(session)["head"]

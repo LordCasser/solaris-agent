@@ -17,8 +17,8 @@ from solaris_agent import (
 
 OWNER = {"namespace": "runtime-audit", "id": "alice", "scope": "team"}
 HASH = "a" * 64
-MODEL = {"endpoint": "model", "modelId": "text"}
-ENDPOINT = {
+MODEL = "model/text"
+PROVIDER = {
     "id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
     "auth": {"scheme": "bearer", "credentialRef": "test-key"},
     "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 1024}],
@@ -62,7 +62,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
 
     async def open_server(self, *, channels, authorize, protocol=None):
         server = await within(create_agent_server(
-            data_dir=Path(self.temp.name), channels=channels, endpoints=[ENDPOINT],
+            data_dir=Path(self.temp.name), channels=channels, providers=[PROVIDER],
             implementation_hash=HASH, authorize=authorize,
             resolve_credential=lambda _owner, _ref: "test-secret", protocol=protocol or Protocol(),
         ))

@@ -44,7 +44,7 @@ channel = define_generation_channel(
     name="text",
     version="1",
     generate={
-        "model": {"endpoint": "primary", "modelId": "configured-model"},
+        "model": "primary/configured-model",
         "instructions": "根据提供的材料回答。",
         "sampling": {"maxOutputTokens": 256},
     },
@@ -85,7 +85,7 @@ workflow / loop 的 `advance(checkpoint, context)` 调用 `context.request()` �
 
 ```python
 analyst = {
-    "model": {"endpoint": "primary", "modelId": "configured-model"},
+    "model": "primary/configured-model",
     "instructions": "调查材料并提交候选。",
     "sampling": {"maxOutputTokens": 512},
     "tools": ["lookup"],

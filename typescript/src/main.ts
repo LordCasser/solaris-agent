@@ -16,10 +16,10 @@ async function main() {
     dataDir:process.env.SOLARIS_DATA_DIR??'data',
     implementationHash:await hashArtifacts([fileURLToPath(new URL('.',import.meta.url)),fileURLToPath(new URL('../../package-lock.json',import.meta.url))]),
     channels:[defineGenerationChannel({
-      name:'text',version:'1',generate:{model:{endpoint:'primary',modelId},instructions:'Return a concise answer using only the supplied material.',sampling:{maxOutputTokens:Number(required('SOLARIS_MAX_OUTPUT_TOKENS'))}},
+      name:'text',version:'1',generate:{model:('primary/' + modelId),instructions:'Return a concise answer using only the supplied material.',sampling:{maxOutputTokens:Number(required('SOLARIS_MAX_OUTPUT_TOKENS'))}},
       readOutput(text) {if(!text.trim())throw new Error('Empty output');return {text};},
     })],
-    endpoints:[{id:'primary',type:'chat-completions',baseUrl:required('SOLARIS_ENDPOINT'),auth:{scheme:'bearer',credentialRef:'primary-key'},models:[{id:modelId,contextTokens:Number(required('SOLARIS_CONTEXT_TOKENS')),maxOutputTokens:Number(required('SOLARIS_MAX_OUTPUT_TOKENS'))}]}],
+    providers:[{id:'primary',type:'chat-completions',baseUrl:required('SOLARIS_ENDPOINT'),auth:{scheme:'bearer',credentialRef:'primary-key'},models:[{id:modelId,contextTokens:Number(required('SOLARIS_CONTEXT_TOKENS')),maxOutputTokens:Number(required('SOLARIS_MAX_OUTPUT_TOKENS'))}]}],
     authorize:access=>access.principal.namespace===principal.namespace&&access.principal.id===principal.id&&access.channel==='text',
     resolveCredential:()=>required('SOLARIS_LLM_KEY'),
     log:event=>process.stderr.write(`${JSON.stringify(event)}\n`),

@@ -136,3 +136,16 @@
 父代理另用无 head 的独立 Journal 复现 Python 两个问题，并在修复后核对同正文 alias 被一致拒绝。共同 [Journal 检查](../scripts/check-journal-contract.py) 新增两个持久反例，摘要目标和原输入都来自真实已保存事实，只伪造冻结归属；验证启动明确报错且不派发模型。原 HTTP、workflow、timeline 检查继续比较三语言公开结果。
 
 此次结论针对摘要采用及来源索引的冻结边界。完整回归、包消费、共同检查与归档证据见[实现矩阵](implementation-matrix.md)，语言机制和命令留在各自目录。
+## Provider/model 与 token/cache 复核（2026-10-27）
+
+以 `e27bccc` 为实现基线，先迁移唯一模型身份并验证原回归，再实现计量。模型配置只有 providers 一个入口：角色与执行授权使用完整 key，Request.model 固定目录身份，payload.model 保存实际 wire 名。不同 provider 或目录别名即使发送同一 wire，仍保留独立权限和统计组；相同 key 的配置内容变化仍阻止旧请求静默续行。
+
+三位 GPT-6.1 Sol agent 按语言实现并交叉审查。审查修正了缺 usage 却确认字段、未定义计量字段、布尔值及非整数、缺 requestRef 的新请求被静默忽略、provider 与完整 key 前缀不符、请求模型/归属可改、旧观测删除，以及授权等待中撤权或关闭后仍交付等路径。确认按字段集合处理，最终值只能相同重报；任何非法事件均不发布该事件的其他字段。确认总量不升级旧缓存观测，业务失败也不撤销已提交确认。
+
+统计从同一次已提交快照读取原请求和 attempt，不另建持久累计账本。TypeScript 从写集派生共享物理事实索引，跟随原 State 一起发布，避免为每个历史 head 重扫全记录；Python/Rust 读取完整物理记录，不能使用当前分支或 loop 当前轮的局部视图。父子与摘要按唯一 attempt 集合计量；rewind 继承祖先不新增消耗，冻结旧分支也不减少消耗。
+
+共同 [23 组数字/身份 fixture](../scripts/model-usage-contract-fixture.md) 比较完整公开统计、授权 key、wire 名、原输入范围、无当前目录冷打开、HTTP 错误及日志字节不变。另在真实服务的 HTTP/SIGKILL 与 timeline 过程中核对未知 attempt 保留、跨分支统计、workflow 继承及三次 provider overflow 后未知计量。独立数字断言包含 90%/9% 缓存算例、部分确认、未知/零、累计修正、整批拒绝、安全整数及 UTF-8 排序。
+
+读取权限使用当前 owner 与基础 read（空 sources、无 model）；正文交付保留原完整授权。HTTP 复用公开 open 预检查，再进入 usage 固定快照；已固定快照后的授权等待不能把新提交混入旧 seq。原生反例覆盖失权、关闭、临时与最终字段、摘要/loop 实际归属、重试、追加失败、半行、完整行丢回执和冷重建；受控模型与本地故障结果不等同真实 provider、IAM、远端业务 MCP 或断电验证。
+
+最终验收在 `codex/model-identity-usage` 隔离工作树完成。原目录被另一任务并行写入 delegation，隔离时保留该任务文件，不将其功能或未验收改动混入本次交付。具体最终命令与结果见[实现矩阵](implementation-matrix.md)和各语言开发记录。

@@ -80,7 +80,7 @@ fn principal() -> Value {
     json!({"id":"fixture","namespace":"contract","scope":"test"})
 }
 async fn make(folder: PathBuf, rt: Arc<Runtime>) -> AgentServer {
-    let mut role = json!({"model":{"endpoint":"e","modelId":"m"},"instructions":"Investigate","sampling":{"maxOutputTokens":256},"tools":["lookup"],"modelTools":rt.input.get("modelTools").cloned().unwrap_or(json!(["lookup"]))});
+    let mut role = json!({"model":"e/m","instructions":"Investigate","sampling":{"maxOutputTokens":256},"tools":["lookup"],"modelTools":rt.input.get("modelTools").cloned().unwrap_or(json!(["lookup"]))});
     if !rt.input["endSchema"].is_null() {
         role["end"] = rt.input["endSchema"].clone();
     }
@@ -90,11 +90,11 @@ async fn make(folder: PathBuf, rt: Arc<Runtime>) -> AgentServer {
     )
     .unwrap();
     let tool=Tool::new(json!({"name":"lookup","description":"Lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}}),rt.clone()).unwrap();
-    let endpoint = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]});
+    let provider = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]});
     let mut opts = ServerOptions::new(
         folder,
         vec![channel],
-        vec![endpoint],
+        vec![provider],
         "a".repeat(64),
         rt.clone(),
         rt.clone(),

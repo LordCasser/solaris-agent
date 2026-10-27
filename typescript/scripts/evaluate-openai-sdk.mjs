@@ -42,12 +42,12 @@ async function compare(name, bytes, expected, options = {}) {
   await once(server, 'listening');
   const baseURL = `http://127.0.0.1:${server.address().port}/custom/v1/`;
   const scheme = options.scheme ?? 'bearer';
-  const endpoint = {
+  const provider = {
     id: name, type: 'chat-completions', baseUrl: baseURL,
     auth: { scheme, credentialRef: 'fixture' }, models: [], outputLimitField: options.field ?? 'max_completion_tokens',
   };
   const payload = { model: 'fixture', messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 77 };
-  const body = { model: payload.model, messages: payload.messages, stream: true, stream_options: { include_usage: true }, [endpoint.outputLimitField]: 77 };
+  const body = { model: payload.model, messages: payload.messages, stream: true, stream_options: { include_usage: true }, [provider.outputLimitField]: 77 };
   // No provider or workload-identity auth: explicit key, tenant values and URL.
   // A finite SDK timeout is used only in this local experiment; core owns production deadlines.
   const key = options.key ?? 'fixture-key';
@@ -64,7 +64,7 @@ async function compare(name, bytes, expected, options = {}) {
       let error;
       try {
         const stream = implementation === 'current'
-          ? chatCompletions.stream({ endpoint, payload, secret: key }, controller.signal)
+          ? chatCompletions.stream({ provider, payload, secret: key }, controller.signal)
           : await client.chat.completions.create(body, {
             signal: controller.signal,
             headers: scheme === 'x-api-key' ? { Authorization: null, 'x-api-key': key } : {},
@@ -100,8 +100,8 @@ async function compare(name, bytes, expected, options = {}) {
 await compare('normal', good, ['ok', 'ok']);
 await compare('x-api-key-max-tokens', good, ['ok', 'ok'], { scheme: 'x-api-key', field: 'max_tokens' });
 await Promise.all([
-  compare('concurrent-endpoint-a', good, ['ok', 'ok'], { key: 'endpoint-a-key' }),
-  compare('concurrent-endpoint-b', good, ['ok', 'ok'], { scheme: 'x-api-key', key: 'endpoint-b-key' }),
+  compare('concurrent-provider-a', good, ['ok', 'ok'], { key: 'provider-a-key' }),
+  compare('concurrent-provider-b', good, ['ok', 'ok'], { scheme: 'x-api-key', key: 'provider-b-key' }),
 ]);
 await compare('UTF8-and-CRLF-byte-splits', (frame(chunk({ content: '你' })) + good).replaceAll('\n', '\r\n'), ['ok', 'ok'], { splitBytes: true });
 assert.equal(results.get('UTF8-and-CRLF-byte-splits')[1].events[0].choices[0].delta.content, '你');
@@ -145,10 +145,10 @@ assert.deepEqual(results.get('interleaved-tools-and-usage')[1].events, tools);
 assert.deepEqual(results.get('interleaved-tools-and-usage')[0].events.at(-1), {
   type: 'result', text: '', stop: 'tools', toolCalls: [
     { id: 'call-0', name: 'sum', arguments: '{"a":1}' }, { id: 'call-1', name: 'lookup', arguments: '{"b":"你"}' },
-  ], usage: { input: 9, output: 3, cacheRead: 4, reasoning: 1 }, usageFinal: true,
+  ], usage: { input: 9, output: 3, cacheRead: 4, reasoning: 1 }, finalFields:['input','output','cacheRead','reasoning'],
 });
 await compare('unknown-usage', frame({ choices: [], usage: { prompt_tokens_details: { cached_tokens: 2 } } }) + good, ['ok', 'ok']);
-assert.deepEqual(results.get('unknown-usage')[0].events[0], { type: 'usage', usage: { cacheRead: 2 }, usageFinal: false });
+assert.deepEqual(results.get('unknown-usage')[0].events[0], { type: 'usage', usage: { cacheRead: 2 }, finalFields: ['cacheRead'] });
 
 // The typed iterator erases precisely the evidence our adapter must inspect.
 for (const name of ['missing-DONE', 'data-after-DONE', 'trailing-partial-frame', 'missing-final-blank-line']) {

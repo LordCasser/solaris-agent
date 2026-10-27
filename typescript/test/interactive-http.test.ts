@@ -5,23 +5,23 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAgentServer, createHttpServer, defineInteractiveChannel } from '../src/index.js';
-import type { EndpointProtocol, Principal } from '../src/types.js';
+import type { ProviderProtocol, Principal } from '../src/types.js';
 
 const principal:Principal={namespace:'test',id:'alice',scope:'team'};
-const endpoint={id:'test',type:'chat-completions' as const,baseUrl:'https://model.invalid/v1',auth:{scheme:'bearer' as const,credentialRef:'key'},models:[{id:'text',contextTokens:8192,maxOutputTokens:1024}]};
+const provider={id:'test',type:'chat-completions' as const,baseUrl:'https://model.invalid/v1',auth:{scheme:'bearer' as const,credentialRef:'key'},models:[{id:'text',contextTokens:8192,maxOutputTokens:1024}]};
 
 function interactive() {
   return defineInteractiveChannel({
     name:'chat',version:'1',
-    conversation:{model:{endpoint:'test',modelId:'text'},instructions:'Answer briefly.',sampling:{maxOutputTokens:128}},
+    conversation:{model:'test/text',instructions:'Answer briefly.',sampling:{maxOutputTokens:128}},
     limits:{timeoutMs:20_000,maxModelCalls:4},
   });
 }
 
-async function host(t:test.TestContext,protocol:EndpointProtocol,canRead:()=>boolean=()=>true) {
+async function host(t:test.TestContext,protocol:ProviderProtocol,canRead:()=>boolean=()=>true) {
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-interactive-http-'));
   const core=await createAgentServer({
-    dataDir,implementationHash:'b'.repeat(64),channels:[interactive()],endpoints:[endpoint],
+    dataDir,implementationHash:'b'.repeat(64),channels:[interactive()],providers:[provider],
     authorize:access=>access.action!=='read'||canRead(),resolveCredential:()=> 'test-secret',protocol,
   });
   const server=createHttpServer(core,request=>request.headers.authorization==='Bearer alice'?principal:undefined);
@@ -82,7 +82,7 @@ test('turn cancellation is scoped to its target and an old-target retry leaves l
   let calls=0;
   let started!:()=>void;
   const firstStarted=new Promise<void>(resolve=>started=resolve);
-  const protocol:EndpointProtocol={async *stream(_request,signal){
+  const protocol:ProviderProtocol={async *stream(_request,signal){
     calls++;
     if(calls===1){started();await new Promise<void>((_resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));}
     yield {type:'result',text:'answer '+calls,stop:'stop'};
@@ -113,7 +113,7 @@ test('interactive SSE carries structured snapshots and deltas; message reads rec
   const deltaGate=new Promise<void>(resolve=>releaseDelta=resolve);
   const resultGate=new Promise<void>(resolve=>releaseResult=resolve);
   let readable=true;
-  const protocol:EndpointProtocol={async *stream(){await deltaGate;yield {type:'delta',text:'partial answer'};await resultGate;yield {type:'result',text:'final answer',stop:'stop'};}};
+  const protocol:ProviderProtocol={async *stream(){await deltaGate;yield {type:'delta',text:'partial answer'};await resultGate;yield {type:'result',text:'final answer',stop:'stop'};}};
   const {request}=await host(t,protocol,()=>readable);
   t.after(()=>{releaseDelta();releaseResult();});
   const path='/channels/chat/sessions/123e4567-e89b-42d3-a456-426614174002';

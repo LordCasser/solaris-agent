@@ -148,12 +148,12 @@ async fn verify_snapshot(query: Query, change: Change) {
         entered: read_entered.clone(),
         release: read_release.clone(),
     });
-    let channel=define_generation_channel(json!({"name":"text","version":"1","knowledge":[{"source":"materials","text":"private"}],"generate":{"model":{"endpoint":"model","modelId":"text"},"instructions":"Answer.","sampling":{"maxOutputTokens":64}}}),Arc::new(OutputHandler)).unwrap();
-    let endpoint = json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":4096,"maxOutputTokens":128}]});
+    let channel=define_generation_channel(json!({"name":"text","version":"1","knowledge":[{"source":"materials","text":"private"}],"generate":{"model":"model/text","instructions":"Answer.","sampling":{"maxOutputTokens":64}}}),Arc::new(OutputHandler)).unwrap();
+    let provider = json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":4096,"maxOutputTokens":128}]});
     let mut options = ServerOptions::new(
         temp.0.clone(),
         vec![channel],
-        vec![endpoint],
+        vec![provider],
         HASH.repeat(64),
         authorizer.clone(),
         authorizer.clone(),

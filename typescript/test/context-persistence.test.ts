@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { defineInteractiveChannel } from '../src/index.js';
 import type { InteractiveConfig, ModelPayload } from '../src/index.js';
-import { setup, owner, role, endpoint, deferred } from './workflow-fixture.js';
+import { setup, owner, role, provider, deferred } from './workflow-fixture.js';
 
 const chat = (options: Partial<InteractiveConfig> = {}) => defineInteractiveChannel({
   name: 'investigation', version: '1', conversation: role,
@@ -26,7 +26,7 @@ test('large multi-turn history uses immutable message records and frozen request
   const longRole = { ...role, sampling: { maxOutputTokens: 32_768 } };
   const f = await setup(t, {
     channels: [chat({ conversation: longRole })],
-    endpoints: [{ ...endpoint, models: [{ id: 'text', contextTokens: 1_000_000, maxOutputTokens: 32_768 }] }],
+    providers: [{ ...provider, models: [{ id: 'text', contextTokens: 1_000_000, maxOutputTokens: 32_768 }] }],
     protocol,
   });
   const s = await f.create();
@@ -86,7 +86,7 @@ test('close and recovery replay the frozen active prefix before including queued
   } };
   const f = await setup(t, {
     channels: [chat({ conversation: { ...role, sampling: { maxOutputTokens: 32_768 } } })],
-    endpoints: [{ ...endpoint, models: [{ id: 'text', contextTokens: 1_000_000, maxOutputTokens: 32_768 }] }],
+    providers: [{ ...provider, models: [{ id: 'text', contextTokens: 1_000_000, maxOutputTokens: 32_768 }] }],
     protocol,
   });
   const s = await f.create();

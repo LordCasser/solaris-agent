@@ -100,9 +100,7 @@ def _channel(kind: str, *, name: str, version: str, instructions: str = "", know
     for role in ([generate] if kind == "generation" else config["roles"].values()):
         _keys(role, {"model", "instructions", "sampling", "context", "tools", "modelTools", "end"})
         model = role.get("model")
-        _keys(model, {"endpoint", "modelId"})
-        if not all(isinstance(model.get(key), str) and model[key] for key in ("endpoint", "modelId")):
-            raise ServiceError("invalid-model")
+        model_key(model)
         if not isinstance(role.get("instructions"), str):
             raise ServiceError("invalid-model")
         sampling = role.get("sampling")
@@ -149,31 +147,43 @@ def define_loop_channel(**kwargs) -> Channel:
     return _channel("loop", **kwargs)
 
 
-def validate_endpoint(endpoint: dict) -> dict:
-    _keys(endpoint, {"id", "type", "baseUrl", "auth", "models", "outputLimitField"})
-    identifier(endpoint["id"])
+def model_key(value):
+    if not isinstance(value, str) or "/" not in value:
+        raise ServiceError("invalid-model")
+    provider, model = value.split("/", 1)
+    if not provider or not model:
+        raise ServiceError("invalid-model")
+    return provider, model
+
+
+def validate_provider(provider: dict) -> dict:
+    _keys(provider, {"id", "type", "baseUrl", "auth", "models", "outputLimitField"})
+    if not isinstance(provider.get("id"), str) or not provider["id"] or "/" in provider["id"]:
+        raise ServiceError("invalid-provider-id")
     try:
-        url = urlsplit(endpoint["baseUrl"])
+        url = urlsplit(provider["baseUrl"])
         url.port
     except ValueError:
-        raise ServiceError("invalid-endpoint-url") from None
-    if endpoint.get("type") != "chat-completions":
-        raise ServiceError("unsupported-endpoint")
+        raise ServiceError("invalid-provider-url") from None
+    if provider.get("type") != "chat-completions":
+        raise ServiceError("unsupported-provider")
     if (url.scheme not in ("http", "https") or not url.hostname or url.username or url.password
             or url.query or url.fragment):
-        raise ServiceError("invalid-endpoint-url")
-    _keys(endpoint["auth"], {"scheme", "credentialRef"})
-    if (endpoint["auth"]["scheme"] not in ("bearer", "x-api-key")
-            or not isinstance(endpoint["auth"]["credentialRef"], str) or not endpoint["auth"]["credentialRef"]):
+        raise ServiceError("invalid-provider-url")
+    _keys(provider["auth"], {"scheme", "credentialRef"})
+    if (provider["auth"]["scheme"] not in ("bearer", "x-api-key")
+            or not isinstance(provider["auth"]["credentialRef"], str) or not provider["auth"]["credentialRef"]):
         raise ServiceError("invalid-auth")
-    if endpoint.get("outputLimitField", "max_completion_tokens") not in ("max_tokens", "max_completion_tokens"):
+    if provider.get("outputLimitField", "max_completion_tokens") not in ("max_tokens", "max_completion_tokens"):
         raise ServiceError("invalid-output-limit-field")
-    if not endpoint["models"] or len({m["id"] for m in endpoint["models"]}) != len(endpoint["models"]):
+    if not provider["models"] or len({m["id"] for m in provider["models"]}) != len(provider["models"]):
         raise ServiceError("invalid-models")
-    for model in endpoint["models"]:
-        _keys(model, {"id", "contextTokens", "maxOutputTokens"})
+    for model in provider["models"]:
+        _keys(model, {"id", "wireModelId", "contextTokens", "maxOutputTokens"})
         if not isinstance(model.get("id"), str) or not model["id"]:
+            raise ServiceError("invalid-model")
+        if "wireModelId" in model and (not isinstance(model["wireModelId"], str) or not model["wireModelId"]):
             raise ServiceError("invalid-model")
         positive(model["contextTokens"])
         positive(model["maxOutputTokens"])
-    return clone(endpoint)
+    return clone(provider)

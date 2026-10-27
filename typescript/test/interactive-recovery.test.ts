@@ -9,14 +9,14 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { defineInteractiveChannel } from '../src/index.js';
-import type { EndpointProtocol } from '../src/types.js';
-import { setup, owner, endpoint, readRecords, values } from './workflow-fixture.js';
+import type { ProviderProtocol } from '../src/types.js';
+import { setup, owner, provider, readRecords, values } from './workflow-fixture.js';
 import { readHistory, readPayload } from '../src/history.js';
 
 function interactive() {
   return defineInteractiveChannel({
     name: 'investigation', version: '1',
-    conversation: { model: { endpoint: endpoint.id, modelId: 'text' }, instructions: 'Answer from the supplied evidence.', sampling: { maxOutputTokens: 128 } },
+    conversation: { model: (provider.id + '/' + 'text'), instructions: 'Answer from the supplied evidence.', sampling: { maxOutputTokens: 128 } },
     limits: { timeoutMs: 20_000, maxModelCalls: 4, maxQueuedInputs: 4 },
   });
 }
@@ -55,7 +55,7 @@ test('a stream crash reuses the active turn and request, drops partial text, the
   assert.equal(values(before, 'attempt:').filter((attempt: any) => attempt.requestRef === oldRequestRef).length, 1);
 
   const callsFile = join(dataDir, 'model-calls');
-  const protocol: EndpointProtocol = { async *stream(request) {
+  const protocol: ProviderProtocol = { async *stream(request) {
     await appendFile(callsFile, 'call\n');
     const userMessages = request.payload.messages.filter(message => message.role === 'user');
     const lastUser = userMessages.at(-1)?.content ?? '';
@@ -105,7 +105,7 @@ test('a crash after completion keeps the completed turn and runs only its alread
   assert.equal(oldQ2.delivery, 'queued');
 
   const callsFile = join(dataDir, 'model-calls');
-  const protocol: EndpointProtocol = { async *stream(request) {
+  const protocol: ProviderProtocol = { async *stream(request) {
     await appendFile(callsFile, 'call\n');
     const lastUser = request.payload.messages.filter(message => message.role === 'user').at(-1)?.content ?? '';
     yield { type: 'result', text: lastUser === 'first question' ? 'first answer' : 'second answer', stop: 'stop' };

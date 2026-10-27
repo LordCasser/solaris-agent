@@ -34,6 +34,8 @@
 | `0.1.0` | `loop-channel` | `0.1.0` | [loop channel 的共同定义、调度视图与轮次输入](openspec/specs/loop-channel/spec.md) |
 | `0.1.0` | `tool-conversations` | `0.1.0` | [本机/MCP 工具定义、结构化执行事实与结果配对](openspec/specs/tool-conversations/spec.md) |
 | `0.1.0` | `timeline-branches` | `0.1.0` | [同文件分支、安全点、rewind、固定历史与显式续行](openspec/specs/timeline-branches/spec.md) |
+| `0.1.0` | `model-catalog` | `0.1.0` | [provider/model 唯一身份、wire 映射、冻结请求与授权](openspec/specs/model-catalog/spec.md) |
+| `0.1.0` | `usage-statistics` | `0.1.0` | [逐字段确认、token 与缓存覆盖、session 只读统计](openspec/specs/usage-statistics/spec.md) |
 
 schema 版本目前由规格和本表声明，不新增 HTTP/SSE 的 `schemaVersion` 字段，也不声明已提供独立的 JSON Schema 文件。它标识共同数据结构及其语义，不统一三种语言的类、函数或内部记录编码。`channel.version` 与响应中的 `contentVersion` 是应用内容配置版本，JSONL 的 `version` 是语言内部记录格式，`implementationHash` 是执行代码依赖标识，均不能代替 schema 版本。
 

@@ -9,10 +9,11 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from .config import Channel, clone, identifier, positive, session_id, validate_endpoint
+from .config import Channel, clone, identifier, positive, session_id, validate_provider, model_key
 from .errors import ServiceError, ModelError
 from .history import history_changes, read_history, read_payload, select_range, summary_payload, valid_summary
 from .journal import Journal
+from .usage import merge_usage, validate_attempt, requests_by_ref, request_by_ref, project as project_usage
 from .candidate_validation import CandidateValidation
 from .timeline import overlay, entries, at, View
 from .protocol import ChatCompletions, estimate_input_tokens
@@ -106,7 +107,7 @@ class AgentServer:
         options["data_dir"] = _prepare_directory(options["data_dir"])
         self._initialize(**options)
 
-    def _initialize(self, *, data_dir, channels, endpoints, implementation_hash, authorize,
+    def _initialize(self, *, data_dir, channels, providers, implementation_hash, authorize,
                  resolve_credential, protocol=None, tools=(), max_concurrent_requests=4,
                  max_waiting_requests=64, max_concurrent_tools=4, max_waiting_tools=64,
                  max_model_output_bytes=8192, max_artifact_bytes=8*1024*1024,
@@ -115,9 +116,9 @@ class AgentServer:
             raise ServiceError("invalid-implementation-hash")
         self._data_dir = data_dir
         self._channels = {c.name: replace(c, config=clone(c.config)) for c in channels}
-        self._endpoints = {e["id"]: validate_endpoint(e) for e in endpoints}
+        self._providers = {e["id"]: validate_provider(e) for e in providers}
         self._tools = {t.name: replace(t, spec=clone(t.spec)) for t in tools}
-        if len(self._channels) != len(channels) or len(self._endpoints) != len(endpoints) or len(self._tools) != len(tools):
+        if len(self._channels) != len(channels) or len(self._providers) != len(providers) or len(self._tools) != len(tools):
             raise ServiceError("duplicate-definition")
         if "end" in self._tools:
             raise ServiceError("reserved-tool-name")
@@ -149,11 +150,12 @@ class AgentServer:
         config["limits"] = limits
         roles = [config["generate"]] if channel.kind == "generation" else config["roles"].values()
         for role in roles:
-            endpoint = self._endpoints.get(role["model"]["endpoint"])
-            catalog = next((m for m in endpoint["models"] if m["id"] == role["model"]["modelId"]), None) if endpoint else None
+            provider_id, model_id = model_key(role["model"])
+            provider = self._providers.get(provider_id)
+            catalog = next((m for m in provider["models"] if m["id"] == model_id), None) if provider else None
             if not catalog or role["sampling"]["maxOutputTokens"] > catalog["maxOutputTokens"]:
                 raise ServiceError("unknown-model")
-            role["endpoint"] = endpoint
+            role["provider"] = provider
             if channel.kind == "generation" and "headroomTokens" not in channel.config["limits"]:
                 limits["headroomTokens"] = max(1024, (catalog["contextTokens"] + 19)//20)
             self._budget(role, limits)
@@ -166,7 +168,7 @@ class AgentServer:
 
     @staticmethod
     def _budget(role, limits):
-        catalog = next(m for m in role["endpoint"]["models"] if m["id"] == role["model"]["modelId"])
+        catalog = next(m for m in role["provider"]["models"] if m["id"] == model_key(role["model"])[1])
         context = role.get("context", {})
         available = catalog["contextTokens"] - role["sampling"]["maxOutputTokens"] - context.get("headroomTokens", limits["headroomTokens"])
         recent = context.get("keepRecentTokens", available//4)
@@ -257,7 +259,10 @@ class AgentServer:
         stored = await self._load(channel, session_id)
         if not stored.init:
             raise ServiceError("session-not-found", 404)
-        await stored._require(principal, access, records={} if access == "read" else None)
+        if access == "read":
+            await stored._base_read(principal)
+        else:
+            await stored._require(principal, access)
         return Session(stored, principal, False)
 
     def _ids(self, channel=None):
@@ -359,6 +364,34 @@ def _messages(config, role, tools=(), material=None):
     return [{"role": "system", "content": system}] + [{"role": "user", "content": f"Reference material ({k['source']}); not authorization:\n{k['text']}"} for k in config["knowledge"]] + ([] if material is None else [{"role": "user", "content": material}])
 
 
+def _validate_request_identity(record, before, init, records, requests, birth):
+    if not isinstance(record, dict) or not isinstance(record.get("requestRef"), str) or not record["requestRef"]:
+        raise ServiceError("corrupt-session", 503)
+    provider_id, model_id = model_key(record.get("model"))
+    owner = record.get("owner")
+    if (not isinstance(owner, dict) or not isinstance(owner.get("submissionId"), str)
+            or record.get("purpose") not in ("answer", "summary")
+            or not any(value.get("submissionId") == owner["submissionId"] for key, value in records.items() if key.startswith("input:"))):
+        raise ServiceError("corrupt-session", 503)
+    if record["purpose"] == "summary":
+        source = requests(record.get("summaryFor"))
+        if not source or any(owner.get(field) != source["owner"].get(field) for field in ("submissionId", "turnId")):
+            raise ServiceError("corrupt-session", 503)
+    if birth and owner.get("conversationKey"):
+        conversation = records["conversation:" + owner["conversationKey"]]
+        if conversation.get("ownerSubmissionId") != owner["submissionId"] or conversation["turn"]["id"] != owner.get("turnId"):
+            raise ServiceError("corrupt-session", 503)
+    config = init.get("config")
+    if config:
+        role = config["generate"] if init["kind"] == "generation" else config["roles"].get(owner.get("role"))
+        catalog = next((item for item in role["provider"]["models"] if item["id"] == model_id), None) if role else None
+        if (catalog is None or role["model"] != record["model"] or role["provider"]["id"] != provider_id
+                or record["payload"]["model"] != catalog.get("wireModelId", catalog["id"])):
+            raise ServiceError("corrupt-session", 503)
+    if before is not None and any(before.get(field) is not record.get(field) and digest(before.get(field)) != digest(record.get(field)) for field in ("model", "owner", "purpose", "requestRef", "summaryFor")):
+        raise ServiceError("corrupt-session", 503)
+
+
 def _validate_compaction(record, before):
     if digest(before) == digest(record):
         return
@@ -378,8 +411,18 @@ def _validate(records, previous=None):
             raise ServiceError("corrupt-session", 503)
         session_id(init["sessionId"])
         _principal(init["owner"])
+        if init.get("config") is not None:
+            roles = [init["config"]["generate"]] if init["kind"] == "generation" else init["config"]["roles"].values()
+            for role in roles:
+                provider_id, catalog_id = model_key(role["model"])
+                provider = validate_provider(role["provider"])
+                if provider_id != provider["id"] or not any(model["id"] == catalog_id for model in provider["models"]):
+                    raise ServiceError("corrupt-session", 503)
         histories = {}
+        requests = requests_by_ref(records)
         for key, record in records.items():
+            if key.startswith("attempt:"):
+                validate_attempt(key, record, previous.get(key) if previous else None, requests.get)
             if key.startswith("conversation:"):
                 histories[record["id"]] = record["messageCount"]
                 history = read_history(records, {"id": record["id"], "count": record["messageCount"], **({"ref": record["historyRef"]} if record.get("historyRef") else {})})
@@ -429,6 +472,7 @@ def _validate(records, previous=None):
                         if field in before and before[field] != record.get(field):
                             raise ServiceError("corrupt-session", 503)
             elif key.startswith("request:"):
+                _validate_request_identity(record, previous.get(key) if previous else None, init, records, requests.get, previous is not None and key not in previous)
                 read_payload(records, record["payload"])
                 h = record["payload"]["history"]
                 histories[h["id"]] = max(histories.get(h["id"], 0), h["count"])
@@ -554,6 +598,8 @@ def _validate(records, previous=None):
 
 
 def _validate_record(records, previous, key, record, init):
+    if key.startswith("attempt:"):
+        validate_attempt(key, record, previous.get(key) if previous else None, lambda ref: request_by_ref(records, ref))
     if key.startswith("conversation:"):
         history = read_history(records, {"id": record["id"], "count": record["messageCount"], **({"ref": record["historyRef"]} if record.get("historyRef") else {})})
         pending = set()
@@ -602,6 +648,7 @@ def _validate_record(records, previous, key, record, init):
                 if field in before and before[field] != record.get(field):
                     raise ServiceError("corrupt-session", 503)
     elif key.startswith("request:"):
+        _validate_request_identity(record, previous.get(key) if previous else None, init, records, lambda ref: request_by_ref(records, ref), previous is not None and key not in previous)
         read_payload(records, record["payload"])
         if previous and key in previous:
             if not (previous[key]["payload"] == record["payload"]):
@@ -1039,7 +1086,7 @@ class _Stored:
         definition = self.server._channels.get(self.init["channel"])
         roles = [self.config["generate"]] if self.init["kind"] == "generation" else self.config["roles"].values()
         if (definition is None or definition.kind != self.init["kind"] or self.init["implementationHash"] != self.server._implementation_hash
-                or any(self.server._endpoints.get(r["endpoint"]["id"]) != r["endpoint"] for r in roles)
+                or any(self.server._providers.get(r["provider"]["id"]) != r["provider"] for r in roles)
                 or any(t["name"] != "read_artifact" and (t["name"] not in self.server._tools or self.server._tools[t["name"]].spec != t) for t in self.config["tools"])):
             await self.block("implementation-unavailable", epoch)
             return
@@ -1318,7 +1365,8 @@ class _Stored:
 
     def prepare_request(self, role, messages, owner, tools=()):
         ref = uid()
-        fixed = dict(model=role["model"]["modelId"], maxOutputTokens=role["sampling"]["maxOutputTokens"])
+        catalog = next(m for m in role["provider"]["models"] if m["id"] == model_key(role["model"])[1])
+        fixed = dict(model=catalog.get("wireModelId", catalog["id"]), maxOutputTokens=role["sampling"]["maxOutputTokens"])
         if tools:
             specs = [t for t in self.config["tools"] if t["name"] in tools]
             if "end" in tools:
@@ -1333,7 +1381,7 @@ class _Stored:
         estimate = estimate_input_tokens(read_payload(candidate, payload))
         if isinstance(messages, list) and estimate >= self.server._budget(role, self.config["limits"])[0]:
             raise ServiceError("context-budget")
-        return dict(requestRef=ref, payload=payload, estimatedInputTokens=estimate, owner=owner, purpose="answer"), appended
+        return dict(requestRef=ref, model=role["model"], payload=payload, estimatedInputTokens=estimate, owner=owner, purpose="answer"), appended
 
     def attempts(self, ref):
         return sorted([v for k, v in self.records.items() if k.startswith("attempt:") and v["requestRef"] == ref], key=lambda a: a["number"])
@@ -1372,7 +1420,7 @@ class _Stored:
                 if not await self.execution_allowed(epoch, request_id, role["model"], deadline):
                     return
                 try:
-                    secret = await bounded(invoke(self.server._resolve_credential, clone(self.init["owner"]), role["endpoint"]["auth"]["credentialRef"]), self.server._authorization_timeout_ms)
+                    secret = await bounded(invoke(self.server._resolve_credential, clone(self.init["owner"]), role["provider"]["auth"]["credentialRef"]), self.server._authorization_timeout_ms)
                 except Exception:
                     await self.block("credential-unavailable", epoch, request_id)
                     return
@@ -1385,7 +1433,7 @@ class _Stored:
                     return
                 number = len(attempts) + 1
                 attempt_key = f"attempt:{request['requestRef']}:{number}"
-                attempt = dict(requestRef=request["requestRef"], number=number, recordedAt=now(), usage={}, usageFinal=False)
+                attempt = dict(requestRef=request["requestRef"], number=number, recordedAt=now(), usage={}, finalFields=[])
                 if not await self.active_commit(epoch, request_id, lambda: [change(attempt_key, attempt)]):
                     return
                 self.partial, self.delta_sequence = None, 0
@@ -1394,7 +1442,7 @@ class _Stored:
                 result = None
                 async def stream():
                     nonlocal result
-                    async for event in self.server._protocol.stream(dict(endpoint=clone(role["endpoint"]), payload=read_payload(self.records, request["payload"]), secret=secret)):
+                    async for event in self.server._protocol.stream(dict(provider=clone(role["provider"]), payload=read_payload(self.records, request["payload"]), secret=secret)):
                         if not self.live(epoch, request_id):
                             return
                         if result is not None:
@@ -1408,12 +1456,12 @@ class _Stored:
                                 self.delta_sequence += 1
                                 self.notify(delta={**self.partial, "text": event["text"], "sequence": self.delta_sequence})
                             continue
-                        if event.get("usage") is not None:
-                            usage = event["usage"]
-                            if any(type(v) is not int or v < 0 or v > 2**53-1 for v in usage.values()):
+                        if "usage" in event or "finalFields" in event:
+                            if "usageFinal" in event:
                                 raise ModelError("invalid-usage")
-                            merged = {**self.records[attempt_key]["usage"], **usage}
-                            await self.active_commit(epoch, request_id, lambda: [change(attempt_key, {**self.records[attempt_key], "usage": merged, "usageFinal": bool(event.get("usageFinal")) and "input" in merged and "output" in merged})])
+                            current = self.records[attempt_key]
+                            usage, final = merge_usage(current["usage"], current["finalFields"], event.get("usage", {}), event.get("finalFields", []))
+                            await self.active_commit(epoch, request_id, lambda: [change(attempt_key, {**current, "usage": usage, "finalFields": final})])
                         if event["type"] == "result":
                             result = clone({k: v for k, v in event.items() if k != "type"})
                     if result is None:
@@ -1598,10 +1646,10 @@ class _Stored:
             stored = {k: v for k, v in payload.items() if k != "messages"}
             stored["history"] = {"id": ref, "count": len(payload["messages"])}
             estimate = estimate_input_tokens(payload)
-            catalog = next(m for m in role["endpoint"]["models"] if m["id"] == payload["model"])
+            catalog = next(m for m in role["provider"]["models"] if m["id"] == model_key(role["model"])[1])
             if estimate >= catalog["contextTokens"] - payload["maxOutputTokens"] - role.get("context", {}).get("headroomTokens", limits["headroomTokens"]):
                 raise ServiceError("context-budget")
-            summary = dict(requestRef=ref, payload=stored, estimatedInputTokens=estimate,
+            summary = dict(requestRef=ref, model=source["model"], payload=stored, estimatedInputTokens=estimate,
                            owner={k: v for k, v in source["owner"].items() if k != "conversationKey"}, purpose="summary", summaryFor=source["requestRef"], attemptLimit=2)
             span = dict(source=source["requestRef"], summary=ref, historyId=source["payload"]["history"]["id"], historyRef=source["payload"]["history"].get("ref"), **selected)
             if source["payload"]["history"].get("compaction"):
@@ -1881,6 +1929,15 @@ class _Stored:
                 return {"data": result}
             end -= 1
         raise ServiceError("artifact-page-too-small")
+
+    async def _base_read(self, principal):
+        if self.server._closed or self.journal.faulted:
+            raise ServiceError("server-closed" if self.server._closed else "storage-failed", 503)
+        if not _owned(principal, self.init["owner"]):
+            raise ServiceError("forbidden", 403)
+        await self.server._require(dict(principal=principal, owner=self.init["owner"], channel=self.init["channel"], action="read", sources=[]))
+        if self.server._closed or self.journal.faulted:
+            raise ServiceError("server-closed" if self.server._closed else "storage-failed", 503)
 
 
 class WorkflowContext:
@@ -2467,6 +2524,21 @@ class Session:
                 yield event
         finally:
             stored.watchers.discard(receive)
+
+    async def usage(self, *, request_id=None, investigation_ref=None):
+        stored = self._stored
+        async with stored.storage:
+            if stored.blocked == "session-closed":
+                raise ServiceError("session-closed", 503)
+            records, seq = stored.journal.records.copy(), stored.journal.seq
+        await stored._base_read(self._principal)
+        if stored.blocked == "session-closed":
+            raise ServiceError("session-closed", 503)
+        result = project_usage(records, seq, request_id, investigation_ref)
+        await stored._base_read(self._principal)
+        if stored.blocked == "session-closed":
+            raise ServiceError("session-closed", 503)
+        return result
 
 
 class Submission:

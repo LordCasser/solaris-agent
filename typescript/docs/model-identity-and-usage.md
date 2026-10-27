@@ -1,29 +1,27 @@
-# TypeScript：模型身份与用量设计
+# TypeScript：模型身份与用量
 
-状态：仅设计，未实现。共同设计见[第 17 章](../../docs/design/runtime/17-model-identity-and-usage.md)；[模型身份 tasks](../../openspec/changes/use-provider-model-identity/tasks.md)与[统计 tasks](../../openspec/changes/add-token-cache-statistics/tasks.md)分别记账。当前 native-runtime spec 不提前修改为已交付。
+已实现，首次正式发布前仍为 0.1.0。共同语义见[模型身份 change](../../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md)、[统计 change](../../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)与[第 17 章](../../docs/design/runtime/17-model-identity-and-usage.md)。语言增量见[模型身份](../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md)及[统计](../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。
 
 ## Provider/model
 
-`types.ts` 的模型选择改成完整目录 key。provider 承接 Endpoint 的现有接入配置；`channel.ts` 在装配时验证唯一 provider/model，并将 wireModelId 缺省值解析一次。`core.ts` 只保留一份 provider/模型索引，不保留 endpoints 别名表或动态默认回退。
+公开配置为 `ServerOptions.providers: readonly Provider[]`；`ProviderProtocol` 接收 `{provider,payload,secret}`。generation/role 的 `model`、`Access.model` 与内部冻结 `Request.model` 均为精确 `providerId/modelId` 字符串。第一个 `/` 后的完整值为目录 modelId；保留大小写及额外斜线，不 trim、URI decode 或近似匹配。`Provider.models` 的目录项保留 `id`，可选 `wireModelId`，省略时使用 id。
 
-冻结 role/generation 配置和请求记录必须区分 selected key 与 wireModelId。`session-records.ts` 的 Request 增加所选 key 的固定引用，`history.ts` 的 StoredPayload 继续保存实际 wire model，不从 payload.model 反查目录。授权使用原 key；`protocol.ts` 只负责发送锁定 wire 字段。实际 SDK 类型和接口名按结构类型惯例调整，所有示例/外部消费者同批迁移，不为旧 ModelRef 形态写兼容解析器。
+`channel.ts` 校验唯一 provider/model，并冻结配置。`core.ts` 仅持有 providers Map；`StoredPayload.model` 只保存实际 wire 名。摘要沿用原 source 的 selected key，替代请求不改原身份。恢复比较整个 Provider 与实现摘要，历史读取不查当前目录。完整和增量 validator 均校验请求身份、wire 映射及出生后不变的 owner/purpose/summaryFor。
 
-新记录校验只覆盖本次新增关系：所选 key 对应原锁定模型，wire payload 与其映射一致，旧冻结请求不得被改写。恢复沿原实现/配置比对，不只比较字符串 key。历史读取不依赖当前 provider Map 能解析该 key。
+## 逐字段确认
 
-## 数值与确认
+`Usage` 保留 input/output/cacheRead/cacheWrite/reasoning 五个可选非负安全整数。`finalFields: UsageField[]` 替换 `usageFinal`；`util.mergeUsage` 为协议事件的唯一合并规则，记录校验复用它。省略值保留，临时值可更正，最终值相同重报幂等且不降级，不同值整次拒绝。重复 finalFields 按集合处理。最终缓存分项依赖最终 input，reasoning 依赖最终 output。
 
-保留五个可选数值的 Usage，并用有限字段联合表达 finalFields。在原 attempt 候选构造函数中合并观测与确认：省略不删除，最终重报不得降级或冲突，整个事件校验后同批保存。避免在采样循环、协议和记录重放分别复制不同的合并算法；protocol 决定哪些值为最终，记录层验证声明与已保存事实相容。
-
-Chat Completions 明确识别协议最终 usage 帧，映射 cache_write_tokens，并只确认该帧实际报告的字段。不能以 input/output 碰巧存在替代最终帧判断，也不能因流后续错误清除此前已确认计量。JSON number 继续用 Number.isSafeInteger；聚合每次加法也检查精度，不能只检查单个值。
+Chat Completions 只在非空 usage 且 `choices=[]` 的明确计量块中确认本帧报告字段；普通 choices 中的 usage 只作临时观测。包括 cache_write_tokens，不因 finish_reason、DONE、业务成功或字段齐全升级确认。后续流失败不会清除已提交确认。
 
 ## 只读统计
 
-用一个内部纯投影模块计算 Metric、缓存共同样本和两个分组，输入为已捕获的 ReadonlyMap/commitSeq。Session 方法与 HTTP 适配器复用它，响应边界才序列化 null；不把 undefined 丢字段造成另两语言形态不一致。
+`Session.usage({requestId?,investigationRef?})` 与 `GET /channels/{channel}/sessions/{sessionId}/usage` 返回相同 scope/snapshot/totals/byModel/byPurpose。未知查询字段、缺少调查所需 requestId 为 `400 invalid-usage-scope`；范围缺失或不匹配为 `404 usage-scope-not-found`；任何求和超过安全整数上限为 `503 usage-overflow`。未知值显式为 null，分组按 UTF-8 字节序。具体 Metric、命中率和覆盖定义由根合同维护。
 
-范围解析基于完整 Journal 记录，loop 所有 `l:<submissionId>:` 区域各读一次；请求原 key 和 owner 决定归属，不能使用只代表活动轮的 records getter。调查必须在 requestId 所属 submission 内定位；摘要按 summaryFor 找到固定业务范围。interactive 输入按已纳入 turn 关联，不能将 queued 输入归到当前模型请求。
+Journal State 用共享 RecordTree 保存从原提交写集派生的 request/attempt/input/调查关联。它只引用原不可变事实，不存总量、不另持久化；冷打开从完整 JSONL 同一路重建，候选及索引在整行写完后一起发布。rewind 保留所有物理分支的真实 attempt；每次统计遍历事实集合一次，不扫描各 head 的历史前缀。loop 通过原记录前缀绑定每轮 submission；摘要按 summaryFor 归属，interactive 按 included turn 绑定，queued/discarded 未纳入输入为空。
 
-快照与 seq 在同一 Journal 边界取得，授权 await 后仍聚合同一快照。基础统计使用 session 所有权/读取检查，不调用会解引用 evidence、工具参数和来源的正文 read 路径；不额外读附件、不生成模型消息。读取前及交付前核对当前权限和句柄关闭资格。byModel/byPurpose 按 UTF-8 字节排序，不靠 localeCompare。
+读取在 await 授权前同时捕获索引和 commitSeq，交付前复核当前 session 所有权、基础 read（sources 为空且不携 model）和关闭/存储状态。不会遍历证据读取权、加载正文附件、解析凭证、恢复业务或修复尾部；原 JSONL 完整性校验保留。
 
-## 未来验证
+旧数据卷保留原格式；本次不补造身份或从 usageFinal 推断逐字段确认。包含旧 endpoint/ModelRef 快照或旧 attempt 格式的日志按原完整性边界拒绝，不提供双格式互读。
 
-模型 change 验证两个 key/同 wire、含斜线模型、配置漂移、撤权与摘要/重试。统计 change 验证 null/0、逐字段 final、最终修正、冲突事件原子拒绝、JSONL 半行/完整行恢复、授权等待新提交、loop 多轮同名调查和安全整数边界。还需相关回归、类型检查与实际 tarball 源码外消费，证据写 [development](development.md)。本轮未运行这些测试。
+受控验证与源码外 tarball 消费证据见[development](development.md)。真实 provider/MCP 连接不由本次受控 fixture 声称完成。

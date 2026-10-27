@@ -83,7 +83,7 @@ impl Handler for DefaultHandler {
 fn channel() -> solaris_agent::Channel {
     define_interactive_channel(
         json!({"name":"chat","version":"1","tools":["query"],"conversation":{
-            "model":{"endpoint":"model","modelId":"text"},"instructions":"Answer the user.",
+            "model":"model/text","instructions":"Answer the user.",
             "sampling":{"maxOutputTokens":64},"tools":["query"]
         }}),
         Arc::new(DefaultHandler),
@@ -114,14 +114,14 @@ async fn server(
     protocol: Arc<dyn Protocol>,
     authorizer: Arc<ReadGate>,
 ) -> AgentServer {
-    let endpoint = json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1",
+    let provider = json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1",
         "auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":4096,"maxOutputTokens":128}]});
     let authorize: Arc<dyn Authorizer> = authorizer.clone();
     let resolver: Arc<dyn CredentialResolver> = authorizer;
     let mut options = ServerOptions::new(
         path,
         vec![channel()],
-        vec![endpoint],
+        vec![provider],
         "a".repeat(64),
         authorize,
         resolver,

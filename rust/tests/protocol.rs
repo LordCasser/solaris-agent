@@ -10,7 +10,7 @@ use tokio::{
 
 fn request(url: &str) -> serde_json::Value {
     json!({
-        "endpoint": {"baseUrl": url, "auth": {"scheme": "bearer"}},
+        "provider": {"baseUrl": url, "auth": {"scheme": "bearer"}},
         "payload": {
             "model": "test-model",
             "messages": [{"role": "user", "content": "hello"}],
@@ -132,6 +132,29 @@ fn split_at(bytes: &[u8], positions: &[usize]) -> Vec<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn usage_final_fields_follow_empty_choices_and_survive_an_incomplete_stream() {
+    let body=b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100.0,\"prompt_tokens_details\":{\"cached_tokens\":90,\"cache_write_tokens\":5}}}\n\n";
+    let (url, server) = serve(200, vec![body.to_vec()]).await;
+    let mut stream = ChatCompletions.stream(request(&url)).await.unwrap();
+    let event = stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        event,
+        json!({"type":"usage","usage":{"input":100,"cacheRead":90,"cacheWrite":5},"finalFields":["cacheRead","cacheWrite","input"]})
+    );
+    assert_eq!(event["usage"]["input"].as_u64(), Some(100));
+    assert_eq!(
+        stream.next().await.unwrap().unwrap_err().code,
+        "incomplete-stream"
+    );
+    server.await.unwrap();
+    let body=b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n";
+    let (url, server) = serve(200, vec![body.to_vec()]).await;
+    let events = collect(&url).await.unwrap();
+    server.await.unwrap();
+    assert!(events.iter().all(|event| event["finalFields"] == json!([])));
+}
+
+#[tokio::test]
 async fn parses_chunked_utf8_crlf_tool_deltas_and_final_usage_with_one_post() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let body = concat!(
@@ -152,8 +175,8 @@ async fn parses_chunked_utf8_crlf_tool_deltas_and_final_usage_with_one_post() {
         assert_eq!(server.await.unwrap(), 1);
         assert_eq!(events, vec![
             json!({"type":"delta","text":"你"}),
-            json!({"type":"usage","usage":{"input":4,"output":2,"cacheRead":1},"usageFinal":true}),
-            json!({"type":"result","text":"你","stop":"tools","toolCalls":[{"id":"call-1","name":"lookup","arguments":"{\"x\":1}"}],"usage":{"input":4,"output":2,"cacheRead":1},"usageFinal":true})
+            json!({"type":"usage","usage":{"input":4,"output":2,"cacheRead":1},"finalFields":["cacheRead","input","output"]}),
+            json!({"type":"result","text":"你","stop":"tools","toolCalls":[{"id":"call-1","name":"lookup","arguments":"{\"x\":1}"}],"usage":{"input":4,"output":2,"cacheRead":1},"finalFields":["cacheRead","input","output"]})
         ]);
     })
     .await

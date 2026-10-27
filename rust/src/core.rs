@@ -1,7 +1,9 @@
 use crate::{
     Error, Result,
     attempt::{Attempt, AttemptOutcome},
-    config::{Channel, Kind, Tool, ToolContext, identifier, session_id, validate_endpoint},
+    config::{
+        Channel, Kind, Tool, ToolContext, identifier, model_parts, session_id, validate_provider,
+    },
     history::{self, Changes, Records},
     journal::Journal,
     protocol::{ChatCompletions, ModelStream, Protocol, estimate_input_tokens},
@@ -93,7 +95,7 @@ mod attempt_record_tests {
             })
         ));
         assert_eq!(attempt.into_value(), *value);
-        assert_eq!(value["usage"], json!({"input":7,"futureMeter":3}));
+        assert_eq!(value["usage"], json!({"input":7}));
         assert!(value["usage"].get("output").is_none());
         std::fs::remove_file(path).unwrap();
     }
@@ -164,7 +166,7 @@ pub trait CredentialResolver: Send + Sync {
 pub struct ServerOptions {
     pub data_dir: PathBuf,
     pub channels: Vec<Channel>,
-    pub endpoints: Vec<Value>,
+    pub providers: Vec<Value>,
     pub tools: Vec<Tool>,
     pub implementation_hash: String,
     pub authorize: Arc<dyn Authorizer>,
@@ -182,7 +184,7 @@ impl ServerOptions {
     pub fn new(
         data_dir: PathBuf,
         channels: Vec<Channel>,
-        endpoints: Vec<Value>,
+        providers: Vec<Value>,
         implementation_hash: String,
         authorize: Arc<dyn Authorizer>,
         resolve_credential: Arc<dyn CredentialResolver>,
@@ -190,7 +192,7 @@ impl ServerOptions {
         Self {
             data_dir,
             channels,
-            endpoints,
+            providers,
             tools: vec![],
             implementation_hash,
             authorize,
@@ -248,7 +250,7 @@ impl Permits {
 struct Inner {
     options: ServerOptions,
     channels: HashMap<String, Channel>,
-    endpoints: HashMap<String, Value>,
+    providers: HashMap<String, Value>,
     tools: HashMap<String, Tool>,
     sessions: tokio::sync::Mutex<HashMap<(String, String), Arc<Stored>>>,
     closed: std::sync::atomic::AtomicBool,
@@ -282,14 +284,14 @@ impl AgentServer {
         })
         .await
         .expect("storage task panicked")?;
-        let mut endpoints = HashMap::new();
-        for endpoint in &options.endpoints {
-            let checked = validate_endpoint(endpoint)?;
-            if endpoints
+        let mut providers = HashMap::new();
+        for provider in &options.providers {
+            let checked = validate_provider(provider)?;
+            if providers
                 .insert(s(&checked["id"]).to_owned(), checked)
                 .is_some()
             {
-                return Err(err("duplicate-endpoint"));
+                return Err(err("duplicate-provider"));
             }
         }
         let mut channels = HashMap::new();
@@ -318,7 +320,7 @@ impl AgentServer {
         let inner = Arc::new(Inner {
             options,
             channels,
-            endpoints,
+            providers,
             tools,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -350,14 +352,15 @@ impl AgentServer {
         config["limits"] = limits;
         if channel.kind == Kind::Generation {
             if channel.config["limits"].get("headroomTokens").is_none() {
-                let endpoint = self
+                let (provider_id, model_id) = model_parts(&config["generate"]["model"])?;
+                let provider = self
                     .0
-                    .endpoints
-                    .get(s(&config["generate"]["model"]["endpoint"]))
+                    .providers
+                    .get(provider_id)
                     .ok_or_else(|| err("unknown-model"))?;
-                let catalog = array(&endpoint["models"])
+                let catalog = array(&provider["models"])
                     .into_iter()
-                    .find(|m| m["id"] == config["generate"]["model"]["modelId"])
+                    .find(|m| m["id"] == model_id)
                     .ok_or_else(|| err("unknown-model"))?;
                 config["limits"]["headroomTokens"] =
                     json!(1024_u64.max(n(&catalog["contextTokens"]).div_ceil(20)));
@@ -392,19 +395,17 @@ impl AgentServer {
         Ok(config)
     }
     fn lock_role(&self, role: &Value, limits: &Value) -> Result<Value> {
-        let endpoint = self
+        let (provider_id, _) = model_parts(&role["model"])?;
+        let provider = self
             .0
-            .endpoints
-            .get(s(&role["model"]["endpoint"]))
+            .providers
+            .get(provider_id)
             .ok_or_else(|| err("unknown-model"))?;
-        let catalog = array(&endpoint["models"])
-            .into_iter()
-            .find(|m| m["id"] == role["model"]["modelId"])
-            .ok_or_else(|| err("unknown-model"))?;
+        let locked = set(role, "provider", provider.clone());
+        let catalog = model_catalog(&locked)?;
         if n(&role["sampling"]["maxOutputTokens"]) > n(&catalog["maxOutputTokens"]) {
             return Err(err("invalid-budget"));
         }
-        let locked = set(role, "endpoint", endpoint.clone());
         budget(&locked, limits)?;
         Ok(locked)
     }
@@ -556,15 +557,24 @@ impl AgentServer {
     ) -> Result<Session> {
         principal(&owner)?;
         let stored = self.load(channel, id).await?;
-        if stored.init().await.is_none() {
-            return Err(Error::new("session-not-found", 404));
+        let init = stored
+            .init()
+            .await
+            .ok_or_else(|| Error::new("session-not-found", 404))?;
+        if action != "read" {
+            stored.require(&owner, action, None).await?;
         }
-        stored.require(&owner, action, None).await?;
-        Ok(Session {
+        let session = Session {
             stored,
             principal: owner,
             created: false,
-        })
+        };
+        if action == "read" {
+            session
+                .authorize_read(session.basic_read_access(&init)?)
+                .await?;
+        }
+        Ok(session)
     }
     fn ids(&self, channel: Option<&str>) -> Result<Vec<(String, String)>> {
         if self.closed() {
@@ -643,11 +653,20 @@ impl AgentServer {
         result
     }
 }
-fn budget(role: &Value, limits: &Value) -> Result<(usize, usize)> {
-    let catalog = array(&role["endpoint"]["models"])
+fn model_catalog(role: &Value) -> Result<&Value> {
+    let (provider_id, model_id) = model_parts(&role["model"])?;
+    if role["provider"]["id"] != provider_id {
+        return Err(err("unknown-model"));
+    }
+    role["provider"]["models"]
+        .as_array()
         .into_iter()
-        .find(|m| m["id"] == role["model"]["modelId"])
-        .ok_or_else(|| err("unknown-model"))?;
+        .flatten()
+        .find(|m| m["id"] == model_id)
+        .ok_or_else(|| err("unknown-model"))
+}
+fn budget(role: &Value, limits: &Value) -> Result<(usize, usize)> {
+    let catalog = model_catalog(role)?;
     let head = role["context"]["headroomTokens"]
         .as_u64()
         .unwrap_or(n(&limits["headroomTokens"]));
@@ -783,19 +802,58 @@ fn validate_record_set<'a>(
     if !["generation", "workflow", "interactive", "loop"].contains(&s(&init["kind"])) {
         return Err(Error::new("corrupt-session", 503));
     }
+    if let Some(config) = init.get("config") {
+        let roles = if init["kind"] == "generation" {
+            vec![&config["generate"]]
+        } else {
+            config["roles"]
+                .as_object()
+                .ok_or_else(|| Error::new("corrupt-session", 503))?
+                .values()
+                .collect()
+        };
+        for role in roles {
+            model_catalog(role).map_err(|_| Error::new("corrupt-session", 503))?;
+        }
+    }
     for (k, v) in entries.clone() {
         #[cfg(test)]
         journal_candidate_tests::RECORD_VISITS.with(|count| count.set(count.get() + 1));
-        if k.starts_with("attempt:") && Attempt::read(v)?.key() != *k {
-            return Err(Error::new("corrupt-session", 503));
+        if k.starts_with("attempt:") {
+            let attempt = Attempt::read(v)?;
+            if attempt.key() != *k {
+                return Err(Error::new("corrupt-session", 503));
+            }
+            if let Some(old) = previous.and_then(|r| r.get(k)) {
+                attempt.validate_previous(&Attempt::read(old)?)?;
+            }
         }
         if k.starts_with("conversation:") {
             history::read_history(records, &json!({"id":v["id"],"count":v["messageCount"]}))?;
         }
         if k.starts_with("request:") {
+            crate::usage::request_identity(v)?;
+            if let Some(config) = init.get("config") {
+                let role = if init["kind"] == "generation" {
+                    &config["generate"]
+                } else {
+                    &config["roles"][s(&v["owner"]["role"])]
+                };
+                let catalog =
+                    model_catalog(role).map_err(|_| Error::new("corrupt-session", 503))?;
+                if v["model"] != role["model"]
+                    || v["payload"]["model"]
+                        != *catalog.get("wireModelId").unwrap_or(&catalog["id"])
+                {
+                    return Err(Error::new("corrupt-session", 503));
+                }
+            }
             history::read_payload(records, &v["payload"])?;
             if let Some(old) = previous.and_then(|r| r.get(k)) {
-                if old["payload"] != v["payload"]
+                if ["requestRef", "model", "purpose", "owner", "summaryFor"]
+                    .iter()
+                    .any(|field| old[*field] != v[*field])
+                    || old["payload"] != v["payload"]
                     || !old["result"].is_null() && old["result"] != v["result"]
                 {
                     return Err(Error::new("corrupt-session", 503));
@@ -1792,7 +1850,7 @@ impl Stored {
             || init["implementationHash"] != server.0.options.implementation_hash
             || roles
                 .iter()
-                .any(|r| server.0.endpoints.get(s(&r["endpoint"]["id"])) != Some(&r["endpoint"]))
+                .any(|r| server.0.providers.get(s(&r["provider"]["id"])) != Some(&r["provider"]))
             || array(&config["tools"]).iter().any(|t| {
                 t["name"] != "read_artifact"
                     && server
@@ -2497,6 +2555,35 @@ pub struct CancelOptions {
     pub turn_id: Option<String>,
 }
 impl Session {
+    fn basic_read_access(&self, init: &Value) -> Result<Value> {
+        if !owned(&self.principal, &init["owner"]) {
+            return Err(Error::new("forbidden", 403));
+        }
+        Ok(
+            json!({"principal":self.principal,"owner":init["owner"],"action":"read","channel":init["channel"],"sources":[]}),
+        )
+    }
+    pub async fn usage(&self, options: crate::UsageOptions) -> Result<Value> {
+        let (records, seq, generation) = {
+            let state = self.stored.state.lock().await;
+            (
+                state.journal.records.clone(),
+                state.journal.seq,
+                state.observer_generation,
+            )
+        };
+        let init = records
+            .get("init")
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        let access = self.basic_read_access(init)?;
+        self.authorize_read(access.clone()).await?;
+        let value = crate::usage::project(&records, seq, &options)?;
+        self.authorize_read(access).await?;
+        if self.stored.state.lock().await.observer_generation != generation {
+            return Err(Error::new("observation-ended", 503));
+        }
+        Ok(value)
+    }
     pub fn session_id(&self) -> String {
         self.stored
             .folder
@@ -4303,7 +4390,8 @@ impl Stored {
     ) -> Result<(Value, Changes)> {
         let config = self.config().await;
         let request_ref = uid();
-        let mut fixed = json!({"model":role["model"]["modelId"],"maxOutputTokens":role["sampling"]["maxOutputTokens"]});
+        let catalog = model_catalog(role)?;
+        let mut fixed = json!({"model":catalog.get("wireModelId").unwrap_or(&catalog["id"]),"maxOutputTokens":role["sampling"]["maxOutputTokens"]});
         if !tools.is_empty() {
             fixed["tools"]=json!(array(&config["tools"]).iter().filter(|t|tools.contains(&t["name"])).map(|t|json!({"name":t["name"],"description":t["description"],"parameters":t["parameters"]})).collect::<Vec<_>>());
         }
@@ -4332,7 +4420,7 @@ impl Stored {
             return Err(err("context-budget"));
         }
         Ok((
-            json!({"requestRef":request_ref,"payload":payload,"estimatedInputTokens":estimated,"owner":owner,"purpose":"answer"}),
+            json!({"requestRef":request_ref,"model":role["model"],"payload":payload,"estimatedInputTokens":estimated,"owner":owner,"purpose":"answer"}),
             changes,
         ))
     }
@@ -4361,12 +4449,15 @@ impl Stored {
         let mut key = original_key.to_owned();
         loop {
             let request = record(&self.records().await, &key)?;
+            if request["model"] != role["model"] {
+                return Err(Error::new("corrupt-session", 503));
+            }
             let deadline = n(&request["owner"]["deadlineAt"]);
             let authorization_deadline = (!request["owner"]["conversationKey"].is_null()
                 || request["purpose"] == "summary")
                 .then_some(deadline);
             if !self
-                .execution_allowed_until(epoch, id, Some(&role["model"]), authorization_deadline)
+                .execution_allowed_until(epoch, id, Some(&request["model"]), authorization_deadline)
                 .await?
             {
                 return Ok(None);
@@ -4445,7 +4536,7 @@ impl Stored {
                 Duration::from_millis(server.0.options.authorization_timeout_ms),
                 server.0.options.resolve_credential.resolve(
                     self.init().await.unwrap()["owner"].clone(),
-                    s(&role["endpoint"]["auth"]["credentialRef"]),
+                    s(&role["provider"]["auth"]["credentialRef"]),
                 ),
             )
             .await;
@@ -4490,7 +4581,7 @@ impl Stored {
                     .0
                     .options
                     .protocol
-                    .stream(json!({"endpoint":role["endpoint"],"payload":payload,"secret":secret}))
+                    .stream(json!({"provider":role["provider"],"payload":payload,"secret":secret}))
                     .await?;
                 while let Some(event) = stream.next().await {
                     let event = event?;
@@ -4532,21 +4623,10 @@ impl Stored {
                         }
                         continue;
                     }
-                    if let Some(usage) = event["usage"].as_object() {
-                        if usage
-                            .values()
-                            .any(|v| v.as_u64().is_none_or(|n| n > 9_007_199_254_740_991))
-                        {
-                            return Err(Error::model("invalid-usage", false));
-                        }
+                    if event.get("usage").is_some() || event.get("finalFields").is_some() {
                         let mut attempt =
                             Attempt::read(&record(&self.records().await, &attempt_key)?)?;
-                        for (k, v) in usage {
-                            attempt.usage.insert(k.clone(), v.clone());
-                        }
-                        attempt.usage_final = event["usageFinal"] == true
-                            && attempt.usage.get("input").is_some_and(|v| !v.is_null())
-                            && attempt.usage.get("output").is_some_and(|v| !v.is_null());
+                        attempt.merge_usage(&event)?;
                         self.active_commit(
                             epoch,
                             id,
@@ -4946,10 +5026,7 @@ impl Stored {
             remove(&mut stored, "messages");
             stored["history"] = json!({"id":ref_id,"count":array(&payload["messages"]).len()});
             let estimate = estimate_input_tokens(&payload);
-            let catalog = array(&role["endpoint"]["models"])
-                .into_iter()
-                .find(|m| m["id"] == payload["model"])
-                .ok_or_else(|| err("unknown-model"))?;
+            let catalog = model_catalog(role)?;
             let available = n(&catalog["contextTokens"]).saturating_sub(
                 n(&payload["maxOutputTokens"])
                     + role["context"]["headroomTokens"]
@@ -4961,7 +5038,7 @@ impl Stored {
             }
             let mut owner = source["owner"].clone();
             remove(&mut owner, "conversationKey");
-            let summary = json!({"requestRef":ref_id,"payload":stored,"estimatedInputTokens":estimate,"owner":owner,"purpose":"summary","summaryFor":source["requestRef"],"attemptLimit":2});
+            let summary = json!({"requestRef":ref_id,"model":source["model"],"payload":stored,"estimatedInputTokens":estimate,"owner":owner,"purpose":"summary","summaryFor":source["requestRef"],"attemptLimit":2});
             let mut span = json!({"source":source["requestRef"],"summary":ref_id,"historyId":source["payload"]["history"]["id"],"from":selected["from"],"to":selected["to"]});
             if !source["payload"]["history"]["compaction"].is_null() {
                 span["previous"] = source["payload"]["history"]["compaction"].clone();
@@ -5453,7 +5530,7 @@ mod storage_tests {
                 .blocking(|state| state.journal.repair_tail())
                 .await
                 .unwrap();
-            commit_locked(&mut state, vec![("init".into(), json!({"kind":"generation","config":{},"channel":"fast","sessionId":"11111111-1111-4111-8111-111111111111","owner":{"id":"alice","namespace":"test","scope":"team"}}))], &fast.notices).await.unwrap();
+            commit_locked(&mut state, vec![("init".into(), json!({"kind":"generation","config":{"generate":{"model":"fixture/model","provider":{"id":"fixture","models":[{"id":"model"}]}}},"channel":"fast","sessionId":"11111111-1111-4111-8111-111111111111","owner":{"id":"alice","namespace":"test","scope":"team"}}))], &fast.notices).await.unwrap();
         }
         let folder = temp
             .0

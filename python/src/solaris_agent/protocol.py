@@ -46,10 +46,12 @@ def _usage(raw: dict[str, Any]) -> dict[str, int]:
     completion_details = raw.get("completion_tokens_details")
     if isinstance(prompt_details, dict) and "cached_tokens" in prompt_details:
         value["cacheRead"] = prompt_details["cached_tokens"]
+    if isinstance(prompt_details, dict) and "cache_write_tokens" in prompt_details:
+        value["cacheWrite"] = prompt_details["cache_write_tokens"]
     if isinstance(completion_details, dict) and "reasoning_tokens" in completion_details:
         value["reasoning"] = completion_details["reasoning_tokens"]
     for key, number in list(value.items()):
-        if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(number) or number != math.floor(number) or number < 0 or number > 9007199254740991:
+        if isinstance(number, bool) or not isinstance(number, (int, float)) or number < 0 or number > 9007199254740991 or not math.isfinite(number) or number != math.floor(number):
             raise ModelError("invalid-usage")
         value[key] = int(number)
     return value
@@ -130,16 +132,16 @@ class ChatCompletions:
 
         if self._closing is not None:
             raise ModelError("protocol-closed")
-        endpoint, payload, secret = request["endpoint"], request["payload"], request["secret"]
-        url = urljoin(endpoint["baseUrl"].rstrip("/") + "/", "chat/completions")
+        provider, payload, secret = request["provider"], request["payload"], request["secret"]
+        url = urljoin(provider["baseUrl"].rstrip("/") + "/", "chat/completions")
         headers = {"content-type": "application/json", "accept": "text/event-stream"}
-        if endpoint["auth"]["scheme"] == "bearer":
+        if provider["auth"]["scheme"] == "bearer":
             headers["authorization"] = f"Bearer {secret}"
         else:
             headers["x-api-key"] = secret
         body = {"model": payload["model"], **_wire_input(payload), "stream": True,
                 "stream_options": {"include_usage": True},
-                (endpoint.get("outputLimitField") or "max_completion_tokens"): payload["maxOutputTokens"]}
+                (provider.get("outputLimitField") or "max_completion_tokens"): payload["maxOutputTokens"]}
         try:
             encoded_body = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         except (TypeError, ValueError):
@@ -173,6 +175,7 @@ class ChatCompletions:
                 saw_legacy_function_call = False
                 calls: dict[int, dict[str, str]] = {}
                 final_usage = None
+                final_fields = []
 
                 async for chunk in response.content.iter_chunked(8192):
                     total += len(chunk)
@@ -204,15 +207,15 @@ class ChatCompletions:
                             raise _invalid_stream()
                         if "error" in raw and raw["error"] is not None and raw["error"] is not False and raw["error"] != 0 and raw["error"] != "":
                             raise ModelError("model-error")
+                        choices = raw.get("choices")
+                        if not isinstance(choices, list):
+                            raise _invalid_stream()
                         if raw.get("usage") is not None:
                             if not isinstance(raw["usage"], dict):
                                 raise ModelError("invalid-usage")
                             final_usage = _usage(raw["usage"])
-                            yield {"type": "usage", "usage": final_usage,
-                                   "usageFinal": "input" in final_usage and "output" in final_usage}
-                        choices = raw.get("choices")
-                        if not isinstance(choices, list):
-                            raise _invalid_stream()
+                            final_fields = list(final_usage) if raw.get("choices") == [] else []
+                            yield {"type": "usage", "usage": final_usage, "finalFields": final_fields}
                         for choice in choices:
                             choice_index = choice.get("index") if isinstance(choice, dict) else None
                             if not isinstance(choice, dict) or isinstance(choice_index, bool) or not isinstance(choice_index, (int, float)) or choice_index != 0 or finish is not None:
@@ -254,7 +257,7 @@ class ChatCompletions:
                     result["toolCalls"] = completed
                 if final_usage is not None:
                     result["usage"] = final_usage
-                    result["usageFinal"] = "input" in final_usage and "output" in final_usage
+                    result["finalFields"] = final_fields
                 yield result
         except asyncio.CancelledError:
             raise

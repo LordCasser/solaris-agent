@@ -71,10 +71,10 @@ const options = {
   dataDir,
   implementationHash: await hashArtifacts([fileURLToPath(new URL('../dist/src', import.meta.url)), fileURLToPath(new URL('../package-lock.json', import.meta.url))]),
   channels: [defineGenerationChannel({ name: 'probe', version: '1',
-    generate: { model: { endpoint: 'bigmodel', modelId: model }, instructions: 'For this connectivity test, reply with only OK.', sampling: { maxOutputTokens: 512 } },
+    generate: { model: ('bigmodel' + '/' + model), instructions: 'For this connectivity test, reply with only OK.', sampling: { maxOutputTokens: 512 } },
     limits: { maxAttempts: 1, requestTimeoutMs: 45_000, timeoutMs: 60_000 },
     readOutput(text) { assert.equal(text.trim(), 'OK'); return { text: text.trim() }; } })],
-  endpoints: [{ id: 'bigmodel', type: 'chat-completions', baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+  providers: [{ id: 'bigmodel', type: 'chat-completions', baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
     auth: { scheme: 'bearer', credentialRef: 'live-key' }, outputLimitField: 'max_tokens',
     models: [{ id: model, contextTokens: 1_000_000, maxOutputTokens: 128_000 }] }],
   authorize: () => true, // Local fixture only; no public listener or external user input.
@@ -99,7 +99,7 @@ try {
   for await (const event of restored.watch({ requestId: 'probe' })) events.push(event.type);
   assert.deepEqual(events, ['snapshot', 'result']);
   assert.equal(calls, 1);
-  console.log(JSON.stringify({ protocol: 'p0-service', model, ok: true, calls, restored: true, events, usage: attempt.usage, usageFinal: attempt.usageFinal }));
+  console.log(JSON.stringify({ protocol: 'p0-service', model, ok: true, calls, restored: true, events, usage: attempt.usage, finalFields: attempt.finalFields }));
 } catch (error) {
   console.log(JSON.stringify({ protocol: 'p0-service', model, ok: false, error: error instanceof Error ? error.name : 'probe-error' }));
   process.exitCode = 1;

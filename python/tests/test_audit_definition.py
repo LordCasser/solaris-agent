@@ -3,7 +3,7 @@ import copy
 
 import pytest
 
-from solaris_agent.config import define_generation_channel, validate_endpoint
+from solaris_agent.config import define_generation_channel, validate_provider
 from solaris_agent.errors import ModelError, ServiceError
 from solaris_agent.protocol import ChatCompletions
 from solaris_agent.tools import define_tool
@@ -14,7 +14,7 @@ def generation(**updates):
         "name": "generate",
         "version": "1",
         "generate": {
-            "model": {"endpoint": "model", "modelId": "test"},
+            "model": "model/test",
             "instructions": "Generate",
             "sampling": {"maxOutputTokens": 20},
         },
@@ -27,7 +27,7 @@ def generation(**updates):
 def test_generation_rejects_unsupported_nested_fields_and_non_string_instructions():
     with pytest.raises(ServiceError, match="unsupported-configuration"):
         generation(generate={
-            "model": {"endpoint": "model", "modelId": "test", "temperature": 0},
+            "model": "model/test", "temperature": 0,
             "instructions": "Generate",
             "sampling": {"maxOutputTokens": 20},
         })
@@ -41,8 +41,8 @@ def test_generation_rejects_unsupported_nested_fields_and_non_string_instruction
         define_interactive_channel(name="chat", version="1", conversation={}, roles={})
 
 
-def test_endpoint_rejects_unknown_fields_at_each_public_level():
-    endpoint = {
+def test_provider_rejects_unknown_fields_at_each_public_level():
+    provider = {
         "id": "model",
         "type": "chat-completions",
         "baseUrl": "https://example.test/v1",
@@ -54,13 +54,13 @@ def test_endpoint_rejects_unknown_fields_at_each_public_level():
         lambda value: value["auth"].update(extra=True),
         lambda value: value["models"][0].update(extra=True),
     ):
-        candidate = copy.deepcopy(endpoint)
+        candidate = copy.deepcopy(provider)
         mutate(candidate)
         with pytest.raises(ServiceError, match="unsupported-configuration"):
-            validate_endpoint(candidate)
-    endpoint["baseUrl"] = "https://example.test:99999/v1"
-    with pytest.raises(ServiceError, match="invalid-endpoint-url"):
-        validate_endpoint(endpoint)
+            validate_provider(candidate)
+    provider["baseUrl"] = "https://example.test:99999/v1"
+    with pytest.raises(ServiceError, match="invalid-provider-url"):
+        validate_provider(provider)
 
 
 def test_tool_preserves_model_formatter_and_rejects_invalid_sources():
@@ -125,7 +125,7 @@ def test_protocol_preserves_empty_usage_and_rejects_empty_error_object():
         body = b'data: {"choices":[],"usage":{}}\n\ndata: {"error":[]}\n\n'
         server, url = await _serve(body)
         request = {
-            "endpoint": {"baseUrl": url, "auth": {"scheme": "bearer"}},
+            "provider": {"baseUrl": url, "auth": {"scheme": "bearer"}},
             "payload": {"model": "test", "messages": [], "maxOutputTokens": 20},
             "secret": "secret",
         }
@@ -133,7 +133,7 @@ def test_protocol_preserves_empty_usage_and_rejects_empty_error_object():
         try:
             stream = protocol.stream(request)
             usage_event = await anext(stream)
-            assert usage_event == {"type": "usage", "usage": {}, "usageFinal": False}
+            assert usage_event == {"type": "usage", "usage": {}, "finalFields": []}
             with pytest.raises(ModelError) as error:
                 await anext(stream)
             assert error.value.code == "model-error"

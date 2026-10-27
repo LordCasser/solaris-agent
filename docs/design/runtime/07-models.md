@@ -1,18 +1,18 @@
 # 7. 模型接入
 
-本章为共同目标设计。2026-10-27 新增的 [provider/model 身份](../../../openspec/changes/use-provider-model-identity/proposal.md)仍为草案：当前实现仍使用 endpoint/modelId，未来统一为下述 provider/model；不表示运行时已切换。身份与计量决策见[第 17 章](17-model-identity-and-usage.md)。
+[provider/model 身份](../../../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md)已在三语言实现。模型选择统一使用完整 providerId/modelId，wire 名独立配置；下文 endpoint 表示接入地址或协议边界。协议等其余目标仍按明确交付范围判断，当前内置 Chat Completions。身份与计量决策见[第 17 章](17-model-identity-and-usage.md)。
 
 ## 7.1 接入入口
 
-模型调用来自 generation、workflow 的直接请求、conversation 的 turn，或压缩、ask/权限分类，共用 sampler。channel 为这些调用选择已注册的 endpoint 与模型配置；协议实现只负责一次模型请求，不管理 session 或业务流程。
+模型调用来自 generation、workflow 的直接请求、conversation 的 turn，或压缩、ask/权限分类，共用 sampler。channel 通过完整 provider/model key 选择已注册配置；协议实现只负责一次模型请求，不管理 session 或业务流程。
 
 一次调用分三步：
 
 1. 调用方准备模型引用、上下文和采样设置，完成第 8 章的输入预算检查，保存请求检查点后才发起调用。
-2. sampler 检查当前授权、申请全局许可，按 endpoint 类型选择协议并解析当前 BYOK，执行一次请求。
+2. sampler 检查当前授权、申请全局许可，按 provider 的显式协议类型选择协议并解析当前 BYOK，执行一次请求。
 3. 调用方在 sampler 验证流完整结束后保存结果或有限重试；只有业务生成决定回答或创建工具，摘要、ask 及权限分类按各自合同处理。
 
-以下为 Solaris 内部接口草案；具体事件字段在实现时按文本、推理、工具参数、用量及结束原因定义，不透传供应商原始事件：
+以下说明协议边界；实际语言类型见各 SDK，尚未实现的推理及额外协议字段仍是目标设计，不透传供应商原始事件：
 
 模型引用使用唯一完整目录 key `providerId/modelId`；它与实际传输的 wireModelId 分离。协议边界接收已准备请求和取消/期限约束，交付异步事件序列；函数、trait、迭代器及回调的具体形状由语言实现决定。
 
@@ -31,17 +31,17 @@
 
 `ModelMessage` 保存 role 与有序内容块：文本块含 text；推理块含 text 及可选签名；工具调用块含 callId、name 和已解析 JSON 参数；工具结果块含 callId、内容与 isError。协议额外需要的消息 ID、加密推理内容等保存在该消息的协议专用 metadata 内，只允许实现显式声明的可持久字段，不保存 HTTP 头、密钥、完整 SDK 响应或任意调试对象。内部元数据不直接发给 SSE 客户端。
 
-`ModelRequest` 的持久部分是选中的 provider/model key、原接入配置引用、wire model、消息数组、固定工具定义、输出 token 上限、推理选项及第 8.2 节适用的缓存字段和非敏感派生依据；认证数据在发送前单独合入内存。协议实现保持内容块、历史消息及工具定义的稳定转换，不插入每次变化的上下文前缀。delta 不表示工具参数合法，最终 result 才提供完整消息；终态后的事件按协议错误处理。Usage 口径见[第 8.3 节](08-context-budget.md#83-usage-口径)，逐字段最终确认采用第 17 章 finalFields 草案，不按 result/stop 或字段齐全自动推断。无 usage 表示未知，错误和截断也保存已取得用量；可选缓存/reasoning 字段可以缺失，后续本地或业务校验失败不抹掉已确认值，也不把局部快照升级为最终值。
+`ModelRequest` 的持久部分是选中的 provider/model key、原接入配置引用、wire model、消息数组、固定工具定义、输出 token 上限、推理选项及第 8.2 节适用的缓存字段和非敏感派生依据；认证数据在发送前单独合入内存。协议实现保持内容块、历史消息及工具定义的稳定转换，不插入每次变化的上下文前缀。delta 不表示工具参数合法，最终 result 才提供完整消息；终态后的事件按协议错误处理。Usage 口径见[第 8.3 节](08-context-budget.md#83-usage-口径)，逐字段最终确认采用第 17 章 finalFields 合同，不按 result/stop 或字段齐全自动推断。无 usage 表示未知，错误和截断也保存已取得用量；可选缓存/reasoning 字段可以缺失，后续本地或业务校验失败不抹掉已确认值，也不把局部快照升级为最终值。
 
 这种职责划分参考 Pi 的模型调用链；endpoint 的协议与认证分离参考 Grow，来源见附录。
 
 ## 7.2 Provider、协议和模型
 
-目标配置使用 provider 承接现有 endpoint 的职责：指定服务地址、协议类型、BYOK 凭证引用及模型目录。provider ID 由部署命名，不使用厂商品牌作为协议分类。模型通过精确 `providerId/modelId` 选择；wireModelId 可单独配置，缺省为目录 modelId。不同时保留 endpoint/provider 两份注册表或选择入口。下文 endpoint 表示实际接入地址及协议边界，不是另一个配置身份。
+配置使用 provider 承接接入职责：指定服务地址、协议类型、BYOK 凭证引用及模型目录。provider ID 由部署命名，不使用厂商品牌作为协议分类。模型通过精确 `providerId/modelId` 选择；wireModelId 可单独配置，缺省为目录 modelId。不同时保留 endpoint/provider 两份注册表或选择入口。下文 endpoint 表示实际接入地址及协议边界，不是另一个配置身份。
 
-三种内置类型按 wire 协议区分：
+目标设计按以下三种 wire 协议区分；当前三语言内置实现为 chat-completions，另外两种尚未交付：
 
-| Endpoint 类型 | 请求路径（相对 API 根地址） |
+| 协议类型 | 请求路径（相对 API 根地址） |
 |---|---|
 | `responses` | `responses` |
 | `chat-completions` | `chat/completions` |
@@ -49,26 +49,26 @@
 
 `baseUrl` 为该服务的 API 根地址，是否包含 `/v1` 由服务实际路径决定；不能统一硬编码拼接 `/v1`。类型决定请求和流协议，不能从域名猜测。模型的 wire ID 按服务实际要求填写，不按品牌枚举。
 
-以下是 **Solaris 配置示意**，不是已经实现的 API。`credentialRef` 指向受服务管理的 BYOK secret，不是 key 本身。
+以下是共同配置职责，具体字段及支持能力以各语言公开 API 为准。`credentialRef` 指向受服务管理的 BYOK secret，不是 key 本身。
 
 | 配置内容 | 作用 |
 |---|---|
-| endpoint 标识、协议类型、API 根地址 | 固定请求发往哪个服务及如何编码 |
+| provider 标识、协议类型、API 根地址 | 固定请求发往哪个服务及如何编码 |
 | 认证方式、凭证引用 | 调用时解析 BYOK；快照只保存非敏感引用 |
 | 模型目录、上下文与输出上限、工具能力 | 发送前确定能力与预算 |
-| 模型引用 | 选择该 endpoint 中一个已登记模型，不复制凭证 |
+| 模型引用 | 以完整 key 选择该 provider 中一个已登记模型，不复制凭证 |
 
 具体装配代码与已支持协议见各语言文档。
 
-模型能力数字仅为示例，部署必须按实际服务填写；不支持的推理选项在装配时拒绝。endpoint 内容标识覆盖 type、baseUrl、非敏感认证方式与 credentialRef、模型能力、兼容选项及协议实现版本，不覆盖 key 本身。
+模型能力数字仅为示例，部署必须按实际服务填写；不支持的推理选项在装配时拒绝。provider 内容标识覆盖 type、baseUrl、非敏感认证方式与 credentialRef、模型能力、兼容选项及协议实现版本，不覆盖 key 本身。
 
 认证与协议分开：内置接入支持 API key 的 Bearer 或 XApiKey 发送方式，配置值分别为 `bearer` 和 `x-api-key`，构造 `Authorization: Bearer <key>` 或 `x-api-key: <key>`。凭证解析函数按 `(principal, credentialRef)` 返回本次 key 或明确错误；不得从请求正文取任意 secret 引用。自定义签名使用自定义类型的配置和同一凭证解析入口，签名字段由该模块校验。协议所需的其他非敏感头属于该实现，例如版本头。Solaris 全部使用 BYOK，不注册 OAuth endpoint、不提供订阅登录，也不自动切换到环境中的其他认证方式。缺少配置的 key 就报告凭证不可用。
 
-启动时校验 endpoint 配置，从类型映射表取得协议实现，并登记模型目录和凭证解析函数。请求时按 ModelRef 查找配置，验证访问范围后调用 stream。品牌名称不参与协议选择，也不隐式添加默认地址或认证回退。具体 HTTP 与流处理可以使用适合该协议的官方 SDK，不要求自行重写网络栈。
+启动时校验 provider 配置，从类型映射表取得协议实现，并登记模型目录和凭证解析函数。请求时按完整 provider/model key 精确查找配置，验证访问范围后调用 stream。品牌名称不参与协议选择，也不隐式添加默认地址或认证回退。具体 HTTP 与流处理可以使用适合该协议的官方 SDK，不要求自行重写网络栈。
 
-### 自定义第四种类型
+### 自定义协议的目标边界
 
-三种类型是内置支持范围，不是不可扩展的枚举上限。新增协议由可信部署代码提供一个类型名和 `EndpointProtocol` 实现，在同一个启动注册位置加入。类型名必须唯一，未知类型在启动时拒绝；不根据未知类型降级到某个内置协议。无需修改 channel、session 或 对话与任务调度。
+协议类型不是不可扩展的枚举上限。当前可注入协议处理器；未来增加新 wire 类型时，由可信部署代码在同一装配位置提供协议实现及明确类型。类型名必须唯一，未知类型在启动时拒绝；不根据未知类型降级到某个内置协议。无需修改 channel、session 或 对话与任务调度。
 
 只换地址、模型目录或 Bearer/XApiKey 配置仍使用已有类型。只有 wire 请求、流解析或认证签名方式不能由已有实现表达时才新增类型。自定义实现使用相同的上下文、事件和最终结果类型，支持取消与有界请求，保持既有错误及工具调用语义；需要特殊签名时由同一接入模块解析 BYOK secret，不在 session 内保存签名材料。它不引入 OAuth 登录路径。
 
@@ -78,7 +78,7 @@
 
 ## 7.3 部署配置与 Channel 拼装
 
-endpoint 配置和 BYOK 凭证由服务管理，使用前按调用者身份授权。channel 的 `ConversationConfig` 选择已注册的 `ModelRef`、推理设置和工具；子对话可以选择另一已批准模型，但不能由模型输出任意 base URL、API key 或 endpoint 配置。
+provider 配置和 BYOK 凭证由服务管理，使用前按调用者身份授权。channel 的 `ConversationConfig` 选择已注册的完整 `providerId/modelId`、推理设置和工具；子对话可以选择另一已批准模型，但不能由模型输出任意 base URL、API key 或 endpoint 配置。
 
 创建 session 前检查生成及所有已选角色配置和已启用权限分类的模型引用；workflow 的直接请求同样校验实际角色配置。引用必须存在，所用输入模态和输出预算必须满足业务需求；需要工具的 channel 必须对该 endpoint 完成工具调用验收。模型目录不是实际服务能力的证明。部署可以只配置当前启用 channel 所需模型，不要求三个示例共用一个模型。
 
@@ -94,9 +94,9 @@ endpoint 原生结构化输出列为待定，首版不提供配置或统一业�
 
 凭证轮换不要求重写历史。新的请求使用当前有效凭证，但该凭证必须仍属于原服务账户与授权范围；换成另一账户不能伪装成单纯换 key。不同凭证归属使用各自的模型配置视图与认证解析上下文，不通过共享可变配置临时替换 key。相同授权范围内可以复用；子对话只能使用所属 session 已授权的 endpoint 和凭证范围。恢复时若凭证引用失效或归属权限被撤销，保持 blocked，不回退到服务默认 key。
 
-**模型引用不能代替配置版本。** 请求恢复会按 ModelRef 查找 endpoint；同名配置若改了地址、协议或模型，可能把原上下文发往另一服务。session 因而保存非敏感 endpoint/model 配置的内容标识，恢复前必须比较。启动完成后在用目录保持不可变，不提供运行中修改注册项或自动刷新模型目录的接口。变更通过排空活动工作后重新部署完成，不自动跨 endpoint 故障转移。凭证轮换按前述规则独立处理。
+**模型引用不能代替配置版本。** 请求恢复会按完整 key 定位 provider 配置；同名配置若改了地址、协议或模型，可能把原上下文发往另一服务。session 因而保存非敏感 provider/model 配置的内容标识，恢复前必须比较。启动完成后在用目录保持不可变，不提供运行中修改注册项或自动刷新模型目录的接口。变更通过排空活动工作后重新部署完成，不自动跨 endpoint 故障转移。凭证轮换按前述规则独立处理。
 
-第 9 章的内容发布只涉及允许修改的提示词与经验，不修改本节的 endpoint/model 注册项。内部反馈分析 channel 选择独立授权的 BYOK 模型配置，其用量归属分析 session，不并入被评价的业务输入。
+第 9 章的内容发布只涉及允许修改的提示词与经验，不修改本节的 provider/model 注册项。内部反馈分析 channel 选择独立授权的 BYOK 模型配置，其用量归属分析 session，不并入被评价的业务输入。
 
 这只能固定本地配置。供应商若让同一模型别名指向新版本，本地无法恢复旧服务行为；业务需要时选择服务提供的版本化模型标识，并保留实际响应中的模型信息。恢复后再次发送模型请求可能产生第二次生成和费用，远端会话 ID、缓存键及 Solaris requestId 都不是远端恰好一次执行的保证。
 

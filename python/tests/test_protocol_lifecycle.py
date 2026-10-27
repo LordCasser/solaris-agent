@@ -30,7 +30,7 @@ async def model_server(handler):
 
 
 def request(url, secret="key", scheme="bearer"):
-    return {"endpoint": {"baseUrl": url, "auth": {"scheme": scheme}},
+    return {"provider": {"baseUrl": url, "auth": {"scheme": scheme}},
             "payload": {"model": "text", "messages": [{"role": "user", "content": "hello"}],
                         "maxOutputTokens": 20}, "secret": secret}
 
@@ -192,13 +192,13 @@ def test_core_close_stops_active_stream_before_closing_client(tmp_path):
         async with model_server(handler) as url:
             channel = define_generation_channel(
                 name="text", version="1",
-                generate={"model": {"endpoint": "model", "modelId": "text"},
+                generate={"model": "model/text",
                           "instructions": "Answer", "sampling": {"maxOutputTokens": 128}},
                 read_output=lambda text, _input: text)
-            endpoint = {"id": "model", "type": "chat-completions", "baseUrl": url,
+            provider = {"id": "model", "type": "chat-completions", "baseUrl": url,
                         "auth": {"scheme": "bearer", "credentialRef": "key"},
                         "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 128}]}
-            core = await create_agent_server(data_dir=tmp_path, channels=[channel], endpoints=[endpoint],
+            core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[provider],
                                              implementation_hash="a" * 64, authorize=lambda _: True,
                                              resolve_credential=lambda *_: "key")
             try:
@@ -228,7 +228,7 @@ def test_core_close_stops_active_stream_before_closing_client(tmp_path):
 def test_core_owns_default_protocol_but_not_injected_protocol(tmp_path):
     async def scenario():
         async def make(directory, **options):
-            return await create_agent_server(data_dir=directory, channels=[], endpoints=[],
+            return await create_agent_server(data_dir=directory, channels=[], providers=[],
                                             implementation_hash="a" * 64, authorize=lambda _: True,
                                             resolve_credential=lambda *_: "key", **options)
         core = await make(tmp_path / "default")
@@ -254,7 +254,7 @@ def test_core_owns_default_protocol_but_not_injected_protocol(tmp_path):
 @pytest.mark.parametrize("failure", ["session", "protocol", "both"])
 def test_core_cleanup_failure_still_closes_resources_and_releases_volume(tmp_path, failure):
     async def scenario():
-        core = await create_agent_server(data_dir=tmp_path, channels=[], endpoints=[],
+        core = await create_agent_server(data_dir=tmp_path, channels=[], providers=[],
                                          implementation_hash="a" * 64, authorize=lambda _: True,
                                          resolve_credential=lambda *_: "key")
         protocol = core._protocol
@@ -285,7 +285,7 @@ def test_core_cleanup_failure_still_closes_resources_and_releases_volume(tmp_pat
             assert str(results[0]) == ("protocol cleanup failed" if failure == "protocol" else "session cleanup failed")
             assert protocol._session.closed
             assert closed == ["journal"]
-        reopened = await create_agent_server(data_dir=tmp_path, channels=[], endpoints=[],
+        reopened = await create_agent_server(data_dir=tmp_path, channels=[], providers=[],
                                              implementation_hash="a" * 64, authorize=lambda _: True,
                                              resolve_credential=lambda *_: "key")
         await reopened.close()

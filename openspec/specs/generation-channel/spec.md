@@ -25,7 +25,7 @@ generation channel SHALL 每个 session 只接纳一个业务输入，不创建 
 
 ### Requirement: 服务侧 BYOK 模型配置
 
-服务 SHALL 支持本阶段明确实现的一种 BYOK 协议，通过服务配置确定 endpoint、模型和凭证；不接受业务正文指定任意模型地址，不泄露密钥。
+服务 SHALL 支持本阶段明确实现的一种 BYOK 协议，通过 provider 配置及唯一 provider/model 目录身份确定模型、接入与凭证；不接受业务正文指定任意模型地址，不泄露密钥。实际 wire model 可与目录 modelId 不同，当前执行授权与持久请求必须使用所选完整目录身份。
 
 在 attempt 持久登记完成后、实际发送前重新检查当前执行与材料权限；登记本身不是发送许可，也不证明远端收到请求。
 
@@ -35,7 +35,7 @@ generation channel SHALL 每个 session 只接纳一个业务输入，不创建 
 
 #### Scenario: 调用方伪造 endpoint
 - **WHEN** 业务输入要求改用外部地址或指定新的模型凭证
-- **THEN** 服务仍按锁定配置执行或由输入校验拒绝，不将其作为运行配置
+- **THEN** 服务仍按锁定 provider 配置执行或由输入校验拒绝，不将其作为运行配置
 
 ### Requirement: 预算与完整输出校验
 

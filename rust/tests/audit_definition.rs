@@ -40,7 +40,7 @@ async fn serve(body: Vec<u8>) -> String {
 
 fn request(url: &str) -> serde_json::Value {
     json!({
-        "endpoint": {"baseUrl": url, "auth": {"scheme": "bearer"}},
+        "provider": {"baseUrl": url, "auth": {"scheme": "bearer"}},
         "payload": {"model": "test", "messages": [], "maxOutputTokens": 20},
         "secret": "secret"
     })
@@ -53,7 +53,7 @@ fn generation_rejects_even_an_empty_tool_configuration() {
         "version": "1",
         "tools": [],
         "generate": {
-            "model": {"endpoint": "model", "modelId": "test"},
+            "model":"model/test",
             "instructions": "Generate",
             "sampling": {"maxOutputTokens": 20}
         }

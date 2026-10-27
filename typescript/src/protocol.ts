@@ -1,11 +1,13 @@
-import type { EndpointProtocol, ModelEvent, ModelPayload, ModelRequest, ModelResult, ModelToolCall, Usage } from './types.js';
+import type { ProviderProtocol, ModelEvent, ModelPayload, ModelRequest, ModelResult, ModelToolCall, Usage, UsageField } from './types.js';
 import { ModelError, usage } from './util.js';
 
 function normalized(raw: Record<string, any>): Usage {
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))throw new ModelError('invalid-usage');
   return usage({
     ...(raw.prompt_tokens !== undefined ? { input: raw.prompt_tokens } : {}),
     ...(raw.completion_tokens !== undefined ? { output: raw.completion_tokens } : {}),
     ...(raw.prompt_tokens_details?.cached_tokens !== undefined ? { cacheRead: raw.prompt_tokens_details.cached_tokens } : {}),
+    ...(raw.prompt_tokens_details?.cache_write_tokens !== undefined ? { cacheWrite: raw.prompt_tokens_details.cache_write_tokens } : {}),
     ...(raw.completion_tokens_details?.reasoning_tokens !== undefined ? { reasoning: raw.completion_tokens_details.reasoning_tokens } : {}),
   });
 }
@@ -84,16 +86,16 @@ function completeToolCalls(calls: Map<number, PartialToolCall>): ModelToolCall[]
 }
 
 // This protocol performs exactly one HTTP request; retry accounting belongs to core.
-export const chatCompletions: EndpointProtocol = {
+export const chatCompletions: ProviderProtocol = {
   async *stream(request: ModelRequest, signal: AbortSignal): AsyncGenerator<ModelEvent> {
-    const { endpoint, payload, secret } = request;
-    const url = new URL('chat/completions',endpoint.baseUrl.replace(/\/?$/,'/'));
+    const { provider, payload, secret } = request;
+    const url = new URL('chat/completions',provider.baseUrl.replace(/\/?$/,'/'));
     let response: Response;
     try {
       response = await fetch(url, { method:'POST',signal,redirect:'error', headers:{
         'content-type':'application/json',accept:'text/event-stream',
-        ...(endpoint.auth.scheme==='bearer' ? {authorization:`Bearer ${secret}`} : {'x-api-key':secret}),
-      }, body:JSON.stringify({model:payload.model,...wireInput(payload),stream:true,stream_options:{include_usage:true},[endpoint.outputLimitField ?? 'max_completion_tokens']:payload.maxOutputTokens}) });
+        ...(provider.auth.scheme==='bearer' ? {authorization:`Bearer ${secret}`} : {'x-api-key':secret}),
+      }, body:JSON.stringify({model:payload.model,...wireInput(payload),stream:true,stream_options:{include_usage:true},[provider.outputLimitField ?? 'max_completion_tokens']:payload.maxOutputTokens}) });
     } catch { signal.throwIfAborted(); throw new ModelError('transport',true); }
     if (!response.ok) {
       let code: string|undefined;
@@ -111,7 +113,7 @@ export const chatCompletions: EndpointProtocol = {
     const reader=response.body.getReader(), decoder=new TextDecoder('utf-8',{fatal:true});
     let buffer='', total=0, text='', finish: ModelResult['stop']|undefined, done=false, sawTools=false, sawLegacyFunctionCall=false;
     const toolCalls = new Map<number, PartialToolCall>();
-    let finalUsage: Usage|undefined;
+    let finalUsage: Usage|undefined,finalFields:UsageField[]=[];
     try {
       while(true) {
         const chunk=await reader.read();
@@ -131,11 +133,12 @@ export const chatCompletions: EndpointProtocol = {
           let raw: Record<string,any>;
           try { raw=JSON.parse(encoded); } catch { throw new ModelError('invalid-stream'); }
           if(raw.error)throw new ModelError('model-error');
-          if(raw.usage) {
-            finalUsage=normalized(raw.usage);
-            yield {type:'usage',usage:finalUsage,usageFinal:finalUsage.input!==undefined && finalUsage.output!==undefined};
-          }
           if(!Array.isArray(raw.choices))throw new ModelError('invalid-stream');
+          if(raw.usage!==undefined&&raw.usage!==null) {
+            finalUsage=normalized(raw.usage);
+            finalFields=raw.choices.length===0?Object.keys(finalUsage) as UsageField[]:[];
+            yield {type:'usage',usage:finalUsage,finalFields};
+          }
           for(const choice of raw.choices) {
             if(choice.index!==0 || finish)throw new ModelError('invalid-stream');
             if(choice.delta?.tool_calls !== undefined) {
@@ -165,7 +168,7 @@ export const chatCompletions: EndpointProtocol = {
         type:'result', text,
         stop: finish === 'length' ? 'length' : sawTools ? 'tools' : finish,
         ...(completedCalls.length ? { toolCalls: completedCalls } : {}),
-        ...(finalUsage?{usage:finalUsage,usageFinal:finalUsage.input!==undefined && finalUsage.output!==undefined}:{}),
+        ...(finalUsage?{usage:finalUsage,finalFields}:{}),
       };
     } catch(error) { signal.throwIfAborted(); if(error instanceof ModelError)throw error; throw new ModelError('transport',true); }
     finally { await reader.cancel().catch(()=>{}); reader.releaseLock(); }

@@ -49,11 +49,11 @@ impl Drop for TempDir {
 fn owner() -> Value {
     serde_json::from_str(OWNER).unwrap()
 }
-fn endpoint() -> Value {
+fn provider() -> Value {
     json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test-key"},"models":[{"id":"text","contextTokens":5000,"maxOutputTokens":1024}]})
 }
 fn role() -> Value {
-    json!({"model":{"endpoint":"model","modelId":"text"},"instructions":"Use the supplied record.","sampling":{"maxOutputTokens":256},"context":{"headroomTokens":0,"keepRecentTokens":500}})
+    json!({"model":"model/text","instructions":"Use the supplied record.","sampling":{"maxOutputTokens":256},"context":{"headroomTokens":0,"keepRecentTokens":500}})
 }
 fn long_answer() -> String {
     format!("{}{}", LONG_ANSWER, "x".repeat(3500))
@@ -115,7 +115,7 @@ fn options(
     let mut opts = ServerOptions::new(
         dir,
         channels,
-        vec![endpoint()],
+        vec![provider()],
         HASH.repeat(64),
         authorizer,
         Arc::new(Allow),
@@ -626,7 +626,7 @@ impl Handler for ReadOutputHandler {
 }
 
 fn generation_channel(reads: Arc<AtomicUsize>) -> solaris_agent::Channel {
-    define_generation_channel(json!({"name":"generate","version":"1","generate":{"model":{"endpoint":"model","modelId":"text"},"instructions":"Generate.","sampling":{"maxOutputTokens":128}}}), Arc::new(ReadOutputHandler { calls: reads })).unwrap()
+    define_generation_channel(json!({"name":"generate","version":"1","generate":{"model":"model/text","instructions":"Generate.","sampling":{"maxOutputTokens":128}}}), Arc::new(ReadOutputHandler { calls: reads })).unwrap()
 }
 
 async fn generation_server(
@@ -804,7 +804,7 @@ async fn interrupted_never_tool_is_not_reexecuted_after_recovery() {
     let mut opts = ServerOptions::new(
         dir.0.clone(),
         vec![never_workflow_channel()],
-        vec![endpoint()],
+        vec![provider()],
         HASH.repeat(64),
         Arc::new(Allow),
         Arc::new(Allow),
@@ -858,7 +858,7 @@ async fn interrupted_never_tool_is_not_reexecuted_after_recovery() {
     let mut opts = ServerOptions::new(
         dir.0.clone(),
         vec![never_workflow_channel()],
-        vec![endpoint()],
+        vec![provider()],
         HASH.repeat(64),
         Arc::new(Allow),
         Arc::new(Allow),

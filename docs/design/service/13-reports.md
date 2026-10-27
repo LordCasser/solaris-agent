@@ -1,8 +1,8 @@
 # 13. 用量读取与后续 Report
 
-状态：设计草案，尚未实现。2026-10-27 用户要求完善 token/KV cache 统计，并采用 provider/model 唯一模型身份。当前选定增量是 [add-token-cache-statistics](../../../openspec/changes/add-token-cache-statistics/proposal.md)，依赖 [use-provider-model-identity](../../../openspec/changes/use-provider-model-identity/proposal.md)。本轮只设计和 spec。
+状态：session 内用量统计已实现，跨 session report 继续保留设计。当前增量为 [add-token-cache-statistics](../../../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)，依赖已实现的 [use-provider-model-identity](../../../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md)。
 
-本章原来的“首版全局 `/report`、只汇总 input/output、不提供 session/requestId/model 明细”安排已被重新拆分。先完成下述 session 统计，跨 session 时间窗和业务耗时延期；旧字段表与 usageFinal 不能作为新实现依据。当前运行时仍只有逐 attempt 用量事实，没有这些统计接口。
+本章原来的“首版全局 `/report`、只汇总 input/output、不提供 session/requestId/model 明细”安排已被重新拆分。先完成下述 session 统计，跨 session 时间窗和业务耗时延期；旧字段表与 usageFinal 不能作为新实现依据。当前 session usage 只读投影原 attempt 事实，未引入跨 session 报表接口。
 
 ## 13.1 本次确定的读取范围
 
@@ -16,11 +16,11 @@ SDK 使用同一只读投影，具体方法名由语言层决定。四种 channe
 
 input/output 是完整用量，cacheRead/cacheWrite、reasoning 是分项；缺失值和明确零值不同。每个字段显示已观测总和、报告覆盖和最终确认覆盖。缓存命中率只在最终 input/cacheRead 共同样本中计算，同时返回覆盖率，不能拿未知样本的 input 稀释比率。
 
-数值、逐字段 finalFields、边界示例和 Grow 依据统一见 [17. 模型身份与用量](../runtime/17-model-identity-and-usage.md)，公开字段以[共同增量 spec](../../../openspec/changes/add-token-cache-statistics/specs/usage-statistics/spec.md)为准，本章不再复制另一套 schema。
+数值、逐字段 finalFields、边界示例和 Grow 依据统一见 [17. 模型身份与用量](../runtime/17-model-identity-and-usage.md)，公开字段以[共同增量 spec](../../../openspec/changes/archive/2026-10-27-add-token-cache-statistics/specs/usage-statistics/spec.md)为准，本章不再复制另一套 schema。
 
 ## 13.2 原事实上的只读投影
 
-统计按固定 session 快照遍历实际 requestRef/attempt，不累加流事件、不重复加入父子小计。loop 包括全部历史轮，调查局部引用须先通过 requestId 定位轮次。模型身份取原请求的 provider/model key，不看响应别名或当前目录。
+统计按固定 session 快照遍历实际 requestRef/attempt，不累加流事件、不重复加入父子小计。loop 包括全部历史轮，调查使用实际返回的 investigationRef 并通过 requestId 核对原轮次归属。模型身份取原请求的 provider/model key，不看响应别名或当前目录。
 
 查询不写日志、修复尾部、调用模型或隐式 resume。它使用当前 session 基础读取权和原归属，不为数字汇总加载正文附件；旧业务模块、凭证或当前模型目录不可执行，不妨碍获准读取完整的历史计量。授权等待期间产生的新提交留给下一次查询，快照序号与数值始终对应。
 

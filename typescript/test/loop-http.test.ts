@@ -4,8 +4,8 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { createHttpServer, defineLoopChannel, defineTool } from '../src/index.js';
-import type { EndpointProtocol, Principal, ToolConfig } from '../src/index.js';
-import { endpoint, owner, protocol as defaultProtocol, role, setup } from './workflow-fixture.js';
+import type { ProviderProtocol, Principal, ToolConfig } from '../src/index.js';
+import { provider, owner, protocol as defaultProtocol, role, setup } from './workflow-fixture.js';
 
 type SseEvent={type:string;data:any};
 
@@ -144,7 +144,7 @@ test('historical loop SSE rechecks the historical round evidence after a later r
   const oldResultAuthEntered=new Promise<void>(resolve=>oldResultAuthStarted=resolve);
   const oldResultAuth=new Promise<void>(resolve=>releaseOldResultAuth=resolve);
   let modelRound=0,currentTool='';
-  const roundProtocol:EndpointProtocol={async *stream(request){
+  const roundProtocol:ProviderProtocol={async *stream(request){
     if(request.payload.messages.some(message=>message.role==='tool')) {
       yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'end',name:'end',arguments:JSON.stringify({text:`${currentTool} result`})}]};
       return;

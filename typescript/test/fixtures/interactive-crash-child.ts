@@ -1,14 +1,14 @@
 import { appendFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { createAgentServer, defineInteractiveChannel } from '../../src/index.js';
-import type { EndpointProtocol } from '../../src/types.js';
+import type { ProviderProtocol } from '../../src/types.js';
 import { Journal } from '../../src/journal.js';
-import { endpoint, owner } from '../workflow-fixture.js';
+import { provider, owner } from '../workflow-fixture.js';
 
 const [dataDir, sessionId, point] = process.argv.slice(2) as [string, string, 'stream' | 'completed'];
 const channel = defineInteractiveChannel({
   name: 'investigation', version: '1',
-  conversation: { model: { endpoint: endpoint.id, modelId: 'text' }, instructions: 'Answer from the supplied evidence.', sampling: { maxOutputTokens: 128 } },
+  conversation: { model: (provider.id + '/' + 'text'), instructions: 'Answer from the supplied evidence.', sampling: { maxOutputTokens: 128 } },
   limits: { timeoutMs: 20_000, maxModelCalls: 4, maxQueuedInputs: 4 },
 });
 let session: Awaited<ReturnType<Awaited<ReturnType<typeof createAgentServer>>['openSession']>> | undefined;
@@ -19,7 +19,7 @@ function pause() {
   process.kill(process.pid, 'SIGSTOP');
 }
 
-const protocol: EndpointProtocol = { async *stream(request) {
+const protocol: ProviderProtocol = { async *stream(request) {
   calls++;
   appendFileSync(join(dataDir, 'model-calls'), 'call\n');
   if (calls === 1) {
@@ -47,7 +47,7 @@ if (point === 'completed') {
 }
 
 const server = await createAgentServer({
-  dataDir, implementationHash: 'c'.repeat(64), channels: [channel], endpoints: [endpoint],
+  dataDir, implementationHash: 'c'.repeat(64), channels: [channel], providers: [provider],
   authorize: () => true, resolveCredential: () => 'test-secret', protocol,
 });
 session = await server.createSession({ channel: 'investigation', sessionId, principal: owner });

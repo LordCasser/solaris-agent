@@ -33,18 +33,18 @@ assert.equal('defineMcpTool' in sdk, false);
 assert.equal(typeof sdk.chatCompletions.stream, 'function');
 assert.deepEqual(Object.keys(sdk).sort(), ['ModelError','ServiceError','chatCompletions','createAgentServer','createHttpServer','defineGenerationChannel','defineInteractiveChannel','defineLoopChannel','defineTool','defineWorkflowChannel','hashArtifacts'].sort());
 const channel = sdk.defineGenerationChannel({ name: 'text', version: '1', generate: {
-  model: { endpoint: 'local', modelId: 'test' }, instructions: 'Reply from the fixture.', sampling: { maxOutputTokens: 64 }
+  model: 'local/test', instructions: 'Reply from the fixture.', sampling: { maxOutputTokens: 64 }
 }, readOutput: text => ({ text }) });
 let modelCalls = 0;
 const options = {
   dataDir: 'data', implementationHash: 'a'.repeat(64), channels: [channel],
-  endpoints: [{ id: 'local', type: 'chat-completions', baseUrl: 'https://model.invalid/v1',
-    auth: { scheme: 'bearer', credentialRef: 'fixture' }, models: [{ id: 'test', contextTokens: 8192, maxOutputTokens: 64 }] }],
+  providers: [{ id: 'local', type: 'chat-completions', baseUrl: 'https://model.invalid/v1',
+    auth: { scheme: 'bearer', credentialRef: 'fixture' }, models: [{ id: 'test', wireModelId:'wire-test', contextTokens: 8192, maxOutputTokens: 64 }] }],
   authorize: () => true, resolveCredential: () => 'fixture-secret',
-  protocol: { async *stream() { modelCalls++; yield { type: 'result', text: 'fixture', stop: 'stop' }; } }
+  protocol: { async *stream(request) { modelCalls++; assert.equal(request.provider.id,'local'); assert.equal(request.payload.model,'wire-test'); yield { type: 'result', text: 'fixture', stop: 'stop',usage:{input:100,output:20,cacheRead:90},finalFields:['input','output','cacheRead'] }; } }
 };
 const original = { implementationHash: options.implementationHash, authorize: options.authorize,
-  resolveCredential: options.resolveCredential, protocol: options.protocol, endpoints: options.endpoints };
+  resolveCredential: options.resolveCredential, protocol: options.protocol, providers: options.providers };
 const core = await sdk.createAgentServer(options);
 assert.equal(Object.isFrozen(core), true);
 assert.deepEqual(Object.keys(core).sort(), ['createSession','openSession','listSessions','recover','close'].sort());
@@ -52,12 +52,13 @@ options.implementationHash = 'b'.repeat(64);
 options.authorize = () => false;
 options.resolveCredential = () => { throw new Error('replacement credential callback used'); };
 options.protocol = { async *stream() { throw new Error('replacement protocol used'); } };
-options.endpoints = [];
+options.providers = [];
 try {
   const http = sdk.createHttpServer(core, () => ({ namespace: 'test', id: 'owner', scope: 'test' }));
   assert.equal(typeof http.listen, 'function');
   const session = await core.createSession({ channel: 'text', sessionId: randomUUID(), principal: { namespace: 'test', id: 'owner', scope: 'test' } });
   assert.deepEqual(await (await session.submit({requestId: 'request', content: 'hello' })).wait(), { status: 'completed', output: { text: 'fixture' } });
+  const usage=await session.usage({requestId:'request'});assert.equal(usage.totals.tokens.total,120);assert.equal(usage.totals.cache.hitRate,.9);assert.equal(usage.byModel[0].model,'local/test');
 } finally { await core.close(); }
 assert.equal(modelCalls, 1);
 Object.assign(options, original);
@@ -77,16 +78,18 @@ await assert.rejects(import('solaris-agent/mcp'), error => error.code === 'ERR_M
   }));
   await writeFile(join(consumer, 'core.ts'), `
 import { createAgentServer, createHttpServer, defineGenerationChannel, chatCompletions } from 'solaris-agent';
-import type { AgentServer, ServerOptions, Session, Submission, EndpointProtocol, ToolConfig, Json, ToolFact, ToolFactValue, WorkflowInvestigation, WorkflowRequest, BranchHead, SafePoint, RewindReceipt } from 'solaris-agent';
+import type { AgentServer, ServerOptions, Session, Submission, ProviderProtocol, Provider, SessionUsage, UsageOptions, UsageField, ToolConfig, Json, ToolFact, ToolFactValue, WorkflowInvestigation, WorkflowRequest, BranchHead, SafePoint, RewindReceipt } from 'solaris-agent';
 // @ts-expect-error AgentRuntime is restricted to source-level white-box tests
 import type { AgentRuntime } from 'solaris-agent';
 export const channel = defineGenerationChannel<string, { text: string }>({ name: 'text', version: '1',
-  generate: { model: { endpoint: 'local', modelId: 'test' }, instructions: 'fixture', sampling: { maxOutputTokens: 64 } },
+  generate: { model: 'local/test', instructions: 'fixture', sampling: { maxOutputTokens: 64 } },
   readOutput: text => ({ text }) });
-export const protocol: EndpointProtocol = chatCompletions;
+export const protocol: ProviderProtocol = chatCompletions;
 export type ConsumerTypes = { options: ServerOptions; session: Session; receipt: Submission; tool: ToolConfig<Json, Json>; data: Json; fact: ToolFact; candidate: ToolFactValue; investigation: WorkflowInvestigation; request: WorkflowRequest };
 export type ServerContract = AgentServer;
 export { createAgentServer, createHttpServer };
+async function readUsage(session:Session,options:UsageOptions):Promise<SessionUsage> {return session.usage(options);}
+const countField:UsageField='cacheWrite';
 async function readFacts(session: Session) {
   const page = await session.toolFacts({requestId:'request',investigationRef:'conversation:step'});
   const fact:ToolFact = page.items[0];
@@ -122,7 +125,7 @@ let modelCalls = 0, toolCalls = 0, mutatedToolCalls = 0;
 const authorizedToolSources = [];
 const parameters = { type: 'object', properties: { needle: { type: 'string' } }, required: ['needle'], additionalProperties: false };
 const sources = ['records'];
-const role = { model: { endpoint: 'local', modelId: 'test' }, instructions: 'Use the tool result.', sampling: { maxOutputTokens: 64 } };
+const role = { model: 'local/test', instructions: 'Use the tool result.', sampling: { maxOutputTokens: 64 } };
 const end = { type:'object',properties:{text:{type:'string'}},required:['text'],additionalProperties:false };
 const channel = defineWorkflowChannel({
   name: 'workflow', version: '1', tools: ['lookup'], readOutput: text => ({ report: text }),
@@ -149,7 +152,7 @@ const tool = { name: 'lookup', description: 'Look up evidence.', parameters, rep
   parseArguments: value => value, execute: () => { toolCalls++; return { data: { found: true } }; } };
 const originalExecute = tool.execute;
 const options = { dataDir: 'workflow-data', implementationHash: 'c'.repeat(64), channels: [channel], tools: [tool],
-  endpoints: [{ id: 'local', type: 'chat-completions', baseUrl: 'https://model.invalid/v1', auth: { scheme: 'bearer', credentialRef: 'fixture' }, models: [{ id: 'test', contextTokens: 8192, maxOutputTokens: 64 }] }],
+  providers: [{ id: 'local', type: 'chat-completions', baseUrl: 'https://model.invalid/v1', auth: { scheme: 'bearer', credentialRef: 'fixture' }, models: [{ id: 'test', wireModelId:'wire-test', contextTokens: 8192, maxOutputTokens: 64 }] }],
   authorize: access => { if (access.action === 'tool') authorizedToolSources.push([...access.sources]); return true; }, resolveCredential: () => 'fixture-secret',
   protocol: { async *stream(request) { modelCalls++; if (request.payload.tools?.length && !request.payload.messages.some(message => message.role === 'tool')) {
     assert.deepEqual(request.payload.tools[0].parameters, { type: 'object', properties: { needle: { type: 'string' } }, required: ['needle'], additionalProperties: false });
@@ -227,12 +230,12 @@ const address=fixture.address();
 const tool=defineMcpTool({name:'lookup',description:'Read fixture.',parameters,mcp:{url:'http://127.0.0.1:'+address.port+'/mcp',tool:'remote_lookup'}});
 const owner={namespace:'fixture',id:'owner',scope:'team'};
 const end={type:'object',properties:{answer:{type:'string'}},required:['answer'],additionalProperties:false};
-const channel=defineWorkflowChannel({name:'mcp',version:'1',tools:['lookup'],readOutput:JSON.parse,execute:{roles:{worker:{model:{endpoint:'fixture',modelId:'test'},instructions:'Read then end.',sampling:{maxOutputTokens:128},tools:['lookup'],end}},initial:()=>null,async advance(_,ctx){
+const channel=defineWorkflowChannel({name:'mcp',version:'1',tools:['lookup'],readOutput:JSON.parse,execute:{roles:{worker:{model:'fixture/test',instructions:'Read then end.',sampling:{maxOutputTokens:128},tools:['lookup'],end}},initial:()=>null,async advance(_,ctx){
   const child=await ctx.investigate('step','worker','material');if(child.status==='working')return;
   const page=await ctx.toolFacts({investigationRef:child.ref});assert.deepEqual(page.items.map(f=>[f.name,f.outcome]),[['lookup','succeeded'],['end','succeeded']]);
   assert.equal(page.items[1].callRef,child.callRef);await ctx.finish(JSON.stringify(child.candidate.value));
 }}});
-const options={dataDir:'mcp-data',implementationHash:'d'.repeat(64),channels:[channel],tools:[tool],endpoints:[{id:'fixture',type:'chat-completions',baseUrl:'https://example.invalid/v1',auth:{scheme:'bearer',credentialRef:'fixture'},models:[{id:'test',contextTokens:8192,maxOutputTokens:128}]}],authorize:()=>true,resolveCredential:()=> 'fixture',protocol:{async *stream(r){samples++;assert.ok(r.payload.tools.some(t=>t.name==='end'));assert.match(r.payload.messages[0].content,/must call end/);yield samples===1?{type:'result',text:'',stop:'tools',toolCalls:[{id:'lookup',name:'lookup',arguments:'{"query":"fixture"}'}]}:{type:'result',text:'',stop:'tools',toolCalls:[{id:'end',name:'end',arguments:'{"answer":"done"}'}]};}}};
+const options={dataDir:'mcp-data',implementationHash:'d'.repeat(64),channels:[channel],tools:[tool],providers:[{id:'fixture',type:'chat-completions',baseUrl:'https://example.invalid/v1',auth:{scheme:'bearer',credentialRef:'fixture'},models:[{id:'test',contextTokens:8192,maxOutputTokens:128}]}],authorize:()=>true,resolveCredential:()=> 'fixture',protocol:{async *stream(r){samples++;assert.ok(r.payload.tools.some(t=>t.name==='end'));assert.match(r.payload.messages[0].content,/must call end/);yield samples===1?{type:'result',text:'',stop:'tools',toolCalls:[{id:'lookup',name:'lookup',arguments:'{"query":"fixture"}'}]}:{type:'result',text:'',stop:'tools',toolCalls:[{id:'end',name:'end',arguments:'{"answer":"done"}'}]};}}};
 let server;
 try {
   server=await createAgentServer(options);const id=randomUUID();const session=await server.createSession({channel:'mcp',sessionId:id,principal:owner});

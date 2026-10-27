@@ -9,11 +9,11 @@ import { test } from 'node:test';
 import { createAgentServer, type ServerOptions } from '../src/core.js';
 import { defineWorkflowChannel } from '../src/channel.js';
 import { defineMcpTool } from 'solaris-agent/mcp';
-import type { Endpoint, EndpointProtocol, Json, ModelRequest, ModelTool } from '../src/types.js';
+import type { Provider, ProviderProtocol, Json, ModelRequest, ModelTool } from '../src/types.js';
 
 const owner = { namespace: 'tenant', id: 'operator', scope: 'team' };
 const implementationHash = 'b'.repeat(64);
-const endpoint: Endpoint = {
+const provider: Provider = {
   id: 'local-model', type: 'chat-completions', baseUrl: 'https://model.invalid/v1',
   auth: { scheme: 'bearer', credentialRef: 'unused' },
   models: [{ id: 'fake', contextTokens: 8192, maxOutputTokens: 1024 }],
@@ -84,11 +84,11 @@ function makeWorkflow(options: {
     execute: {
       roles: {
         investigator: {
-          model: { endpoint: endpoint.id, modelId: 'fake' }, instructions: 'Investigate the question.',
+          model: (provider.id + '/' + 'fake'), instructions: 'Investigate the question.',
           end:{type:'object',properties:{text:{type:'string'}},required:['text']}, sampling: { maxOutputTokens: 256 }, tools: ['lookup'], modelTools: ['lookup'],
         },
         writer: {
-          model: { endpoint: endpoint.id, modelId: 'fake' }, instructions: 'Write from the adopted evidence.',
+          model: (provider.id + '/' + 'fake'), instructions: 'Write from the adopted evidence.',
           sampling: { maxOutputTokens: 256 },
         },
       },
@@ -112,7 +112,7 @@ function makeWorkflow(options: {
   });
 }
 
-function modelProtocol(options: { conclusion?: string; duringCall?: (request: ModelRequest) => Promise<void>; onRequest?: (request: ModelRequest) => void } = {}): EndpointProtocol {
+function modelProtocol(options: { conclusion?: string; duringCall?: (request: ModelRequest) => Promise<void>; onRequest?: (request: ModelRequest) => void } = {}): ProviderProtocol {
   let investigatorCalls = 0;
   return {
     async *stream(request, signal) {
@@ -137,7 +137,7 @@ function modelProtocol(options: { conclusion?: string; duringCall?: (request: Mo
   };
 }
 
-async function setup(t: test.TestContext, args: { schema?: ModelTool['parameters']; protocol: EndpointProtocol; workflow?: ReturnType<typeof makeWorkflow> }) {
+async function setup(t: test.TestContext, args: { schema?: ModelTool['parameters']; protocol: ProviderProtocol; workflow?: ReturnType<typeof makeWorkflow> }) {
   const mcp = await mcpFixture(args.schema);
   const dataDir = await mkdtemp(join(tmpdir(), 'solaris-workflow-mcp-'));
   const tool = defineMcpTool({
@@ -145,7 +145,7 @@ async function setup(t: test.TestContext, args: { schema?: ModelTool['parameters
     mcp: { url: mcp.url, tool: 'remote_lookup' },
   });
   const options: ServerOptions = {
-    dataDir, channels: [args.workflow ?? makeWorkflow({})], endpoints: [endpoint], implementationHash,
+    dataDir, channels: [args.workflow ?? makeWorkflow({})], providers: [provider], implementationHash,
     authorize: () => true, resolveCredential: () => 'unused', protocol: args.protocol, tools: [tool],
   };
   const core = await createAgentServer(options);

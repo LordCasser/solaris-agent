@@ -9,11 +9,11 @@ import pytest
 from solaris_agent import ServiceError, create_agent_server, define_loop_channel, define_tool, define_workflow_channel
 
 OWNER = {"namespace": "facts", "id": "owner", "scope": "test"}
-ENDPOINT = {"id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
+PROVIDER = {"id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
             "auth": {"scheme": "bearer", "credentialRef": "key"},
             "models": [{"id": "text", "contextTokens": 100000, "maxOutputTokens": 128}]}
 SCHEMA = {"type": "object", "properties": {"report": {"type": "string"}}, "required": ["report"], "additionalProperties": False}
-ROLE = {"model": {"endpoint": "model", "modelId": "text"}, "instructions": "Investigate.",
+ROLE = {"model": "model/text", "instructions": "Investigate.",
         "sampling": {"maxOutputTokens": 128}, "end": SCHEMA}
 
 
@@ -48,7 +48,7 @@ def channel(role=None, advance=None, kind="workflow"):
 
 
 async def open_core(directory, definition, model, tools=(), authorize=lambda _: True, **options):
-    return await create_agent_server(data_dir=directory, channels=[definition], endpoints=[ENDPOINT],
+    return await create_agent_server(data_dir=directory, channels=[definition], providers=[PROVIDER],
                                      implementation_hash="d"*64, authorize=authorize,
                                      resolve_credential=lambda *_: "key", protocol=model, tools=tools, **options)
 

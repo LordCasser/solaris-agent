@@ -18,12 +18,12 @@ import solaris_agent.core as core_module
 
 OWNER = {"namespace": "compaction-test", "id": "owner", "scope": "team"}
 HASH = "c" * 64
-ENDPOINT = {
+PROVIDER = {
     "id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
     "auth": {"scheme": "bearer", "credentialRef": "test-key"},
     "models": [{"id": "text", "contextTokens": 5000, "maxOutputTokens": 1024}],
 }
-ROLE = {"model": {"endpoint": "model", "modelId": "text"}, "instructions": "Use the supplied record.",
+ROLE = {"model": "model/text", "instructions": "Use the supplied record.",
         "sampling": {"maxOutputTokens": 256}, "context": {"headroomTokens": 0, "keepRecentTokens": 500}}
 LONG_ANSWER = "historical answer " + "x" * 3500
 ROLLING_ANSWER = "historical answer " + "x" * 1000
@@ -50,10 +50,10 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             await within(server.close())
         self.temp.cleanup()
 
-    async def open_server(self, *, channels=None, endpoint=None, protocol=None, tools=(), authorize=None):
+    async def open_server(self, *, channels=None, provider=None, protocol=None, tools=(), authorize=None):
         server = await within(create_agent_server(
             data_dir=self.data_dir, channels=channels or [self.chat_channel()],
-            endpoints=[endpoint or ENDPOINT], implementation_hash=HASH,
+            providers=[provider or PROVIDER], implementation_hash=HASH,
             authorize=authorize or (lambda _access: True), resolve_credential=lambda _owner, _ref: "test-secret",
             protocol=protocol or Protocol(self.simple_stream), tools=tools,
         ))
@@ -116,8 +116,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             else:
                 yield {"type": "result", "text": ROLLING_ANSWER, "stop": "stop"}
 
-        endpoint = {**ENDPOINT, "models": [{"id": "text", "contextTokens": 6000, "maxOutputTokens": 1024}]}
-        server = await self.open_server(channels=[channel], endpoint=endpoint, protocol=Protocol(stream), tools=[tool])
+        provider = {**PROVIDER, "models": [{"id": "text", "contextTokens": 6000, "maxOutputTokens": 1024}]}
+        server = await self.open_server(channels=[channel], provider=provider, protocol=Protocol(stream), tools=[tool])
         session = await self.create(server)
         for index in range(30):
             receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id=f"q{index}", content=f"question {index}; retain this exact instruction"))
@@ -173,8 +173,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             else:
                 yield {"type": "result", "text": LONG_ANSWER, "stop": "stop"}
 
-        endpoint = {**ENDPOINT, "models": [{"id": "text", "contextTokens": 5000, "maxOutputTokens": 1024}]}
-        server = await self.open_server(endpoint=endpoint, protocol=Protocol(stream))
+        provider = {**PROVIDER, "models": [{"id": "text", "contextTokens": 5000, "maxOutputTokens": 1024}]}
+        server = await self.open_server(provider=provider, protocol=Protocol(stream))
         session = await self.create(server)
         await self.seed(session, 4)
         await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="q4", content="question 4; retain this exact instruction"))
@@ -187,7 +187,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         deadline = source["owner"]["deadlineAt"]
         await within(server.close())
 
-        recovered = await self.open_server(endpoint=endpoint, protocol=Protocol(stream))
+        recovered = await self.open_server(provider=provider, protocol=Protocol(stream))
         handle = await within(recovered.open_session(channel="chat", session_id=session.session_id, principal=OWNER))
         await within(handle.resume())
         await within(handle.submission("q4").wait())
@@ -300,8 +300,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 yield {"type": "result", "text": "short", "stop": "stop"}
 
         channel = self.chat_channel(limits={"maxAttempts": 1}, role={**ROLE, "sampling": {"maxOutputTokens": 128}})
-        endpoint = {**ENDPOINT, "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 256}]}
-        server = await self.open_server(channels=[channel], endpoint=endpoint, protocol=Protocol(stream))
+        provider = {**PROVIDER, "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 256}]}
+        server = await self.open_server(channels=[channel], provider=provider, protocol=Protocol(stream))
         session = await self.create(server)
         await self.seed(session, 2)
         receipt = await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="overflow", content="question overflow"))
@@ -328,9 +328,9 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                     yield {"type": "result", "text": LONG_ANSWER, "stop": "stop"}
 
             context = 5000
-            endpoint = {**ENDPOINT, "models": [{"id": "text", "contextTokens": context, "maxOutputTokens": 1024}]}
+            provider = {**PROVIDER, "models": [{"id": "text", "contextTokens": context, "maxOutputTokens": 1024}]}
             channel = self.chat_channel(role={**ROLE, "sampling": {"maxOutputTokens": 128}})
-            server = await self.open_server(channels=[channel], endpoint=endpoint, protocol=Protocol(stream))
+            server = await self.open_server(channels=[channel], provider=provider, protocol=Protocol(stream))
             session = await self.create(server)
             await self.seed(session, 4)
             await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="trigger", content="question trigger"))

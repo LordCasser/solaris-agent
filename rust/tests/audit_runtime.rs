@@ -49,10 +49,10 @@ fn principal() -> Value {
 }
 
 fn role() -> Value {
-    json!({"model":{"endpoint":"model","modelId":"text"},"instructions":"Use supplied evidence.","sampling":{"maxOutputTokens":256}})
+    json!({"model":"model/text","instructions":"Use supplied evidence.","sampling":{"maxOutputTokens":256}})
 }
 
-fn endpoint() -> Value {
+fn provider() -> Value {
     json!({
         "id":"model", "type":"chat-completions", "baseUrl":"https://example.invalid/v1",
         "auth":{"scheme":"bearer","credentialRef":"test-key"},
@@ -109,7 +109,7 @@ fn options(
     let mut options = ServerOptions::new(
         data_dir.clone(),
         channels,
-        vec![endpoint()],
+        vec![provider()],
         "a".repeat(64),
         authorizer,
         Arc::new(Allow),
@@ -446,9 +446,7 @@ struct WorkflowRaceAuthorizer {
 #[async_trait]
 impl Authorizer for WorkflowRaceAuthorizer {
     async fn authorize(&self, access: Value) -> Authorization {
-        if access["action"] == "execute"
-            && access.get("model") == Some(&json!({"endpoint":"model","modelId":"text"}))
-        {
+        if access["action"] == "execute" && access.get("model") == Some(&json!("model/text")) {
             if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
                 self.both_ready.notify_one();
             }

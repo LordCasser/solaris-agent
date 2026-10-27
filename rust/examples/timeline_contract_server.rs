@@ -104,7 +104,7 @@ impl Handler for Chat {}
 #[tokio::main]
 async fn main() -> Result<()> {
     let host = Arc::new(Host);
-    let role = |instructions: &str| json!({"model":{"endpoint":"fixture","modelId":"contract-model"},"instructions":instructions,"sampling":{"maxOutputTokens":128},"context":{"headroomTokens":0,"keepRecentTokens":256}});
+    let role = |instructions: &str| json!({"model":"fixture/contract-model","instructions":instructions,"sampling":{"maxOutputTokens":128},"context":{"headroomTokens":0,"keepRecentTokens":256}});
     let chat = define_interactive_channel(
         json!({"name":"chat","version":"1","instructions":"Contract chat.","conversation":role("Contract chat."),"limits":{"timeoutMs":60000,"maxQueuedInputs":8}}),
         Arc::new(Chat),
@@ -116,11 +116,11 @@ async fn main() -> Result<()> {
         json!({"name":"flow","version":"1","tools":["lookup"],"roles":{"worker":worker,"finish":role("Contract finish.")},"limits":{"timeoutMs":60000}}),
         host.clone(),
     )?;
-    let endpoint = json!({"id":"fixture","type":"chat-completions","baseUrl":std::env::var("SOLARIS_ENDPOINT").unwrap(),"auth":{"scheme":"bearer","credentialRef":"fixture"},"models":[{"id":"contract-model","contextTokens":std::env::var("SOLARIS_CONTEXT_TOKENS").ok().and_then(|v|v.parse::<u64>().ok()).unwrap_or(8192),"maxOutputTokens":128}]});
+    let provider = json!({"id":"fixture","type":"chat-completions","baseUrl":std::env::var("SOLARIS_ENDPOINT").unwrap(),"auth":{"scheme":"bearer","credentialRef":"fixture"},"models":[{"id":"contract-model","contextTokens":std::env::var("SOLARIS_CONTEXT_TOKENS").ok().and_then(|v|v.parse::<u64>().ok()).unwrap_or(8192),"maxOutputTokens":128}]});
     let mut options = ServerOptions::new(
         PathBuf::from(std::env::var("SOLARIS_DATA_DIR").unwrap()),
         vec![chat, flow],
-        vec![endpoint],
+        vec![provider],
         "a".repeat(64),
         host.clone(),
         host.clone(),

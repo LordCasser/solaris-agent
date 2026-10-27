@@ -40,13 +40,13 @@ async def main():
         name="text",
         version="1",
         generate={
-            "model": {"endpoint": "primary", "modelId": model_id},
+            "model": "primary/" + model_id,
             "instructions": "Return a concise answer using only the supplied material.",
             "sampling": {"maxOutputTokens": max_output_tokens},
         },
         read_output=read_output,
     )
-    endpoint = {
+    provider = {
         "id": "primary",
         "type": "chat-completions",
         "baseUrl": required("SOLARIS_ENDPOINT"),
@@ -56,7 +56,7 @@ async def main():
     core = await create_agent_server(
         data_dir=os.environ.get("SOLARIS_DATA_DIR", "data"),
         channels=[channel],
-        endpoints=[endpoint],
+        providers=[provider],
         implementation_hash=hash_artifacts([
             PYTHON_DIR / "src",
             Path(__file__),

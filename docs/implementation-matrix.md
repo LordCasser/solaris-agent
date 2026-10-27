@@ -201,3 +201,26 @@ TypeScript 既有 loop HTTP 测试有一次立即读取到 working 的瞬态失�
 刷新 Python/Rust 分发包后，四个 SDK 归档的 **81 个**运行时/构建文件与最终源码逐字节一致；整体、三语言包及七项 schema 仍为 **0.1.0**，未向 registry 发布。共同联测后 `cargo clean` 清理项目 **3.1 GiB**，保留锁文件、分发包及全局缓存。验收为受控模型、本地故障与进程 SIGKILL，没有扩大到真实 provider/IAM/远端业务 MCP 或主机断电。两项 provider/model 与 token/cache change 继续仅保留设计。
 
 归档后 current specs 与两项保留设计共 **13/13** strict 通过。Luna 独立核对 **266 篇**文档的 **1180 个**本地文件目标，未发现缺失；四份 archive tasks 全部完成，语言层无活动 change。版本/schema 检查与差异格式检查通过。
+
+
+## Provider/model 与 token/cache 统计（2026-10-27）
+
+以 `e27bccc` 为基线，按依赖先实现 [use-provider-model-identity](../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md)，再实现 [add-token-cache-statistics](../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。根共同合同和三语言各自的两项原生 change 在最终对抗验收后归档；不是将设计任务追认为实现证据。
+
+| 实现 | 原生机制与边界 | 最终验证 |
+|---|---|---|
+| TypeScript | providers/完整字符串 model；原 request 冻结；写集派生共享物理事实索引，与 Journal State 一起发布；Promise 授权前固定快照。 | **270/270**、类型检查；实际 tarball 源码外默认/MCP 消费 **1/1** |
+| Python | 单 asyncio 所有权；完整物理 Records 快照；复用 treap 请求引用索引；线程追加完成与事件循环发布保持原边界。 | **369/369**、generation 示例；实际 sdist→wheel 源码外默认/MCP 消费均通过 |
+| Rust | 复用 Attempt 与 Records/Arc；checked_add 及安全整数；完整原请求身份校验，不忽略尚无 attempt 的损坏请求。 | 默认 **142** / MCP **147**（均含 3 doctest）、examples/fmt；实际 crate 源码外默认 **3** / MCP **4** 消费通过 |
+
+三语言统一使用 providerId/modelId 选择、授权和统计，wireModelId 只控制传输。最终值逐字段确认，累计快照按字段覆盖；无值确认、未知字段、最终冲突和非法整数整批拒绝。模型、owner、purpose 与 summaryFor 随请求冻结。缓存分项不重复加到总量，命中率同时返回实际样本和覆盖率；未知缓存与明确零保持区别。
+
+三位 GPT-6.1 Sol agent 按语言实现并交叉审查，父级独立核对协议依据、原请求归属与共同结果。补齐了缺 requestRef、新旧确认冲突、仅确认无 usage、provider 前缀不符、撤权/close 交付竞争和损坏协议帧计量差异等反例。真实 loop 两轮同名调查、摘要归属、重试与取消、丢回执、半行及冻结旧分支均有原生验证；详见[审查记录](native-sdk-audit.md#providermodel-与-tokencache-复核2026-10-27)。
+
+最终同一隔离源码下，HTTP **15**、workflow **15**、timeline **4**、Journal **8**、新模型/用量 **23** 组共同对照全部通过，共 **65 项**。新 fixture 比较完整公开 totals/byModel/byPurpose、授权 key、wire 名、原输入范围、无目录冷打开与原文件字节不变。真实 HTTP/SIGKILL 对照新增恢复后未知 attempt；timeline 另检查 rewind 保留全物理分支消耗、workflow 继承不重复记账、滚动摘要和 overflow 后未知计量。65 项属于受控模型/本地服务，不是新增真实 provider、IAM、远端业务 MCP 或断电证据。
+
+原目录在收尾时被另一任务并行写入 delegation，因此将本次交付隔离到 `codex/model-identity-usage` 工作树，剥离该功能后重新完成三语言回归、消费及共同对照。原目录的并行代码、演示文档和用户改动均未纳入本次提交。
+
+整体、三语言包与九项共同 schema 保持首次正式发布前的 **0.1.0**。旧 endpoint 配置及 usageFinal 日志离线保留，切换到 providers、完整 key 和 finalFields 后使用新数据目录，不自动迁移或猜测身份。KV cache 指供应商报告的缓存 token；费用、物理显存、跨 session report 与新模型协议未进入本次交付。实际包保留在隔离树的 dist/sdk，未发布到 registry；四个分发包的 86 个运行时/构建文件与最终源码逐字节一致；归档后的规格、链接与磁盘清理结果见本节收尾。
+
+归档后 current specs **13/13** strict 通过，八份 tasks 均完成且无活动 change。Luna 只读核对归档、schema 与本地链接；292 篇 Markdown 无缺失文件目标，九项 schema 与三语言 manifest/锁文件保持 0.1.0 映射一致，`git diff --check` 通过。最终 `cargo clean` 仅清理隔离树 target，释放 **3.9 GiB**，保留锁文件、四个分发包及全局缓存；原目录的并行 target 未动。

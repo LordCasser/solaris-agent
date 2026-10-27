@@ -32,7 +32,7 @@ export function createHttpServer(core: AgentServer, authenticate: (request: Inco
       if(parts[0]!=='channels'||parts[2]!=='sessions'||parts.length<3||parts.length>7)throw new ServiceError('not-found',404);
       const channel=parts[1],sessionId=parts[3],resource=parts[4],requestId=parts[5],events=parts[6];
       const method=request.method??'GET';
-      const allowed = !sessionId ? ['GET'] : !resource ? ['GET','PUT'] : resource==='inputs' && !requestId ? ['GET','POST'] : resource==='inputs' && requestId && (!events||events==='events') ? ['GET'] : (resource==='messages'||resource==='safe-points') && !requestId ? ['GET'] : resource==='rewinds'&&!requestId?['POST'] : resource==='cancellations' && !requestId ? ['POST'] : [];
+      const allowed = !sessionId ? ['GET'] : !resource ? ['GET','PUT'] : resource==='inputs' && !requestId ? ['GET','POST'] : resource==='inputs' && requestId && (!events||events==='events') ? ['GET'] : (resource==='messages'||resource==='safe-points'||resource==='usage') && !requestId ? ['GET'] : resource==='rewinds'&&!requestId?['POST'] : resource==='cancellations' && !requestId ? ['POST'] : [];
       if(!allowed.length)throw new ServiceError('not-found',404);
       if(!allowed.includes(method)){response.setHeader('Allow',allowed.join(', '));throw new ServiceError('method-not-allowed',405);}
       if(!sessionId) {
@@ -47,6 +47,12 @@ export function createHttpServer(core: AgentServer, authenticate: (request: Inco
       }
       const session=await core.openSession({channel,sessionId,principal,...(resource==='cancellations'?{access:'cancel' as const}:{})});
       if(!resource){send(response,200,await session.view());return;}
+      if(resource==='usage') {
+        if([...url.searchParams.keys()].some(key=>!['requestId','investigationRef'].includes(key))||['requestId','investigationRef'].some(key=>url.searchParams.getAll(key).length>1))throw new ServiceError('invalid-usage-scope');
+        if(!sameIdentity(await identity(request),principal))throw new ServiceError('forbidden',403);
+        const result=await session.usage(Object.fromEntries(url.searchParams));
+        send(response,200,result);return;
+      }
       if(resource==='cancellations') {
         const value=await body(request);keys(value,['turnId','branchId']);
         if(value.turnId!==undefined&&typeof value.turnId!=='string')throw new ServiceError('invalid-turn-id');

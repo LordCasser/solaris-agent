@@ -1,3 +1,4 @@
+import { emptyUsageFacts, indexUsage, type UsageFacts } from './usage.js';
 import { randomUUID } from 'node:crypto';
 import { timelinePoint, timelineIdle } from './session-records.js';
 import { open as openFile, mkdir, readFile } from 'node:fs/promises';
@@ -48,8 +49,8 @@ type PointLink={point:SafePoint;previous?:PointLink};
 type Branch={branchId:string;head:string;frozen:boolean;seed?:string;createdSeq:number;records:RecordTree<unknown>};
 type Rewind={operationId:string;pointId:string;expectedHead:BranchHead;branchId:string};
 type Row={version:number;seq:number;changes:Change[];head?:string;branchId?:string;parent?:string;point?:SafePoint;rewind?:Rewind};
-type State={records:ReadonlyMap<string,unknown>;version:RecordTree<unknown>;seq:number;nodes:RecordTree<Node>;branches:RecordTree<Branch>;receipts:RecordTree<RewindReceipt>;inputHeads:RecordTree<string>;current?:BranchHead};
-const empty=():State=>({records:new RecordTree(),version:new RecordTree(),seq:0,nodes:new RecordTree(),branches:new RecordTree(),receipts:new RecordTree(),inputHeads:new RecordTree()});
+type State={usage:UsageFacts;records:ReadonlyMap<string,unknown>;version:RecordTree<unknown>;seq:number;nodes:RecordTree<Node>;branches:RecordTree<Branch>;receipts:RecordTree<RewindReceipt>;inputHeads:RecordTree<string>;current?:BranchHead};
+const empty=():State=>({usage:emptyUsageFacts(),records:new RecordTree(),version:new RecordTree(),seq:0,nodes:new RecordTree(),branches:new RecordTree(),receipts:new RecordTree(),inputHeads:new RecordTree()});
 function forkRecords(records:RecordTree<unknown>):RecordTree<unknown>{
   const init=records.get('init') as {kind:string};
   return init.kind==='workflow'?new RecordTree<unknown>().set('init',init):records;
@@ -90,6 +91,7 @@ function apply(state:State,row:Row,validate?:Validate,create=false){
     const old=state.branches.get(row.branchId!);state.branches=state.branches.set(row.branchId!,{...old,branchId:row.branchId!,head,frozen:false,createdSeq:old?.createdSeq??row.seq,records:version});state.current=freeze({branchId:row.branchId!,head});
     for(const {id,value} of row.changes)if(id==='input'||id.startsWith('input:')){const input=value as {requestId?:string};if(input.requestId)state.inputHeads=state.inputHeads.set(input.requestId,head);}
   }
+  state.usage=indexUsage(state.usage,state.records,records,row.changes);
   state.records=records;state.version=version;state.seq=row.seq;
 }
 function decodeLog(bytes:Buffer,validate?:Validate){
@@ -123,6 +125,8 @@ export class Journal {
 
   get records(): ReadonlyMap<string, unknown> { return this.state.records; }
   get seq(): number { return this.state.seq; }
+  usageSnapshot(){return {facts:this.state.usage,commitSeq:this.state.seq};}
+  get isClosed(){return this.closed;}
   get branch():BranchHead|undefined{return this.state.current;}
   get branches(){return this.state.branches as ReadonlyMap<string,Branch>;}
   receipt(operationId:string){return this.state.receipts.get(operationId);}

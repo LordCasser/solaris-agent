@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { EndpointProtocol } from '../src/types.js';
+import type { ProviderProtocol } from '../src/types.js';
 import { compactSetup, isSummary, longAnswer, seed, summaryText } from './compaction-fixture.js';
 import { owner, deferred, until, values } from './workflow-fixture.js';
 
@@ -10,7 +10,7 @@ for (const lateOutcome of ['success', 'error'] as const) {
   test(`cancelled blocking compaction ignores a late ${lateOutcome} and leaves queued input discarded`, async t => {
     const started = deferred(), release = deferred();
     let summaries = 0;
-    const protocol: EndpointProtocol = { async *stream(request) {
+    const protocol: ProviderProtocol = { async *stream(request) {
       if (isSummary(request.payload)) {
         summaries++;
         if (summaries === 1) {
@@ -57,7 +57,7 @@ test('restart retries the same in-flight summary with its original request, sour
   const started = deferred(), release = deferred();
   let summaryCalls = 0;
   const payloads: unknown[] = [];
-  const protocol: EndpointProtocol = { async *stream(request) {
+  const protocol: ProviderProtocol = { async *stream(request) {
     if (isSummary(request.payload)) {
       summaryCalls++;
       payloads.push(request.payload);
@@ -96,7 +96,7 @@ test('restart retries the same in-flight summary with its original request, sour
 
 test('restart after candidate persistence adopts it without another summary call', async t => {
   let summaryCalls = 0, crashed = false;
-  const protocol: EndpointProtocol = { async *stream(request) {
+  const protocol: ProviderProtocol = { async *stream(request) {
     if (isSummary(request.payload)) summaryCalls++;
     yield { type: 'result', text: isSummary(request.payload) ? summaryText : longAnswer, stop: 'stop' };
   }};

@@ -24,6 +24,8 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 | [loop-channel](specs/loop-channel/spec.md) | `0.1.0` | 固定节拍、轮次隔离和整体停止 |
 | [tool-conversations](specs/tool-conversations/spec.md) | `0.1.0` | 本机/MCP 工具、结构化事实、证据、冻结上下文和阻塞压缩 |
 | [timeline-branches](specs/timeline-branches/spec.md) | `0.1.0` | 同文件分支、安全点、rewind、固定历史、授权与显式续行 |
+| [model-catalog](specs/model-catalog/spec.md) | `0.1.0` | 精确 provider/model 身份、唯一 provider 目录、wire 映射与请求冻结 |
+| [usage-statistics](specs/usage-statistics/spec.md) | `0.1.0` | 逐字段确认、token/cache 统计、覆盖率与只读 scope |
 | [multilanguage-sdk](specs/multilanguage-sdk/spec.md) | — | 原生 SDK、接口一致性、版本治理与共同验收；不另定义数据 schema |
 
 ## Change 放在哪一层
@@ -38,11 +40,11 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 
 ## 历史基线
 
-新增设计：[use-provider-model-identity](changes/use-provider-model-identity/proposal.md) 与 [add-token-cache-statistics](changes/add-token-cache-statistics/proposal.md)。后者依赖前者；本轮仅设计/spec，三语言实现及验收待完成，未加入已支持 schema 表，也未归档。
+已完成：[use-provider-model-identity](changes/archive/2026-10-27-use-provider-model-identity/proposal.md) 与 [add-token-cache-statistics](changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。后者依赖前者；三语言按身份→统计顺序实现，通过原生回归、65 项共同对照、对抗审查与实际包消费后归档。两项根能力及三语言各两项原生 change 均已合入当前规格，已登记九项共同 schema。
 
 已完成 [add-timeline-branch-rewind](changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md)：三语言实现、交叉审查、共同 HTTP/SSE、恢复及实际包消费通过后归档；根合同与三个原生实现规格均已合并。
 
-独立架构债务 [D-J01：optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) 已完成三语言测量、必要优化、对抗审查和共同验收后归档。候选、热校验与冷重建的成本分别记录，不把局部消息索引等同于整个提交。[D-J02](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 已修复 Python 旧节点版本重绑和 Rust 同类资源重采样。[D-J03](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) 与 [D-J04](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) 随后分别修复摘要采用和来源身份：两语言各有原生 change，TypeScript 已有约束经独立核对通过，四份 change 均已验收归档。当前语言层没有活动 change，根层两项模型身份/用量设计仍待实施。
+独立架构债务 [D-J01：optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) 已完成三语言测量、必要优化、对抗审查和共同验收后归档。候选、热校验与冷重建的成本分别记录，不把局部消息索引等同于整个提交。[D-J02](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 已修复 Python 旧节点版本重绑和 Rust 同类资源重采样。[D-J03](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) 与 [D-J04](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) 随后分别修复摘要采用和来源身份：两语言各有原生 change，TypeScript 已有约束经独立核对通过，四份 change 均已验收归档。当前根与语言层均无活动 change；模型身份与用量统计的交付证据见实现矩阵。
 
 | 顺序 | Change | 状态 |
 |---|---|---|
@@ -57,6 +59,8 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 | P1 / 完成协议 | [correct-missing-workflow-end](changes/archive/2026-10-27-correct-missing-workflow-end/proposal.md) | 三语言在原预算内纠正遗漏 end，恢复与停止对抗验证通过，已归档合并 |
 | P2 / 历史分支 | [add-timeline-branch-rewind](changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md) | 三语言分支、rewind、显式续行和上下文索引已验收归档；D-J01 单独保留 |
 | SDK / 独立债务 | [optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) | 三语言候选与校验优化、完整 oracle、共同恢复和实际包消费已验收归档 |
+| SDK / 模型身份 | [use-provider-model-identity](changes/archive/2026-10-27-use-provider-model-identity/proposal.md) | 三语言唯一 provider/model、wire 映射和冻结身份已验收归档 |
+| SDK / 用量统计 | [add-token-cache-statistics](changes/archive/2026-10-27-add-token-cache-statistics/proposal.md) | 三语言 token/cache、覆盖率、session usage 与故障边界已验收归档 |
 | SDK / 独立债务 | [preserve-frozen-node-versions](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) | Python/Rust 旧节点冻结身份已修复，三语言核对及对抗验证通过，两个原生 change 已归档 |
 | SDK / 独立债务 | [freeze-adopted-compaction-records](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) | Python/Rust 两阶段采用与摘要身份冻结已实现，三语言验证通过，两个原生 change 已归档 |
 | SDK / 独立债务 | [freeze-head-local-source-lookups](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) | Python/Rust 来源身份与版本内查找已实现，三语言验证通过，两个原生 change 已归档 |

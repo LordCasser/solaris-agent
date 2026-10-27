@@ -16,7 +16,7 @@ async def main():
         name="text",
         version="1",
         generate={
-            "model": {"endpoint": "local", "modelId": "controlled"},
+            "model": "local/controlled",
             "instructions": "Answer concisely using the supplied material.",
             "sampling": {"maxOutputTokens": 128},
         },
@@ -24,7 +24,7 @@ async def main():
         render_input=lambda value: value["prompt"],
         read_output=lambda text, _input: {"text": text},
     )
-    endpoint = {
+    provider = {
         "id": "local",
         "type": "chat-completions",
         "baseUrl": "https://example.invalid/v1",
@@ -37,7 +37,7 @@ async def main():
         server = await create_agent_server(
             data_dir=data_dir,
             channels=[channel],
-            endpoints=[endpoint],
+            providers=[provider],
             implementation_hash="0" * 64,
             authorize=lambda _access: True,
             resolve_credential=lambda _owner, _ref: "controlled-secret",

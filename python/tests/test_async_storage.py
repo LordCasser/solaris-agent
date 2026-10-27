@@ -14,9 +14,9 @@ from solaris_agent.journal import Journal
 
 
 OWNER = {"namespace": "async-storage", "id": "owner", "scope": "test"}
-ROLE = {"model": {"endpoint": "model", "modelId": "text"}, "instructions": "Answer",
+ROLE = {"model": "model/text", "instructions": "Answer",
         "sampling": {"maxOutputTokens": 64}}
-ENDPOINT = {"id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
+PROVIDER = {"id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
             "auth": {"scheme": "bearer", "credentialRef": "key"},
             "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 128}]}
 
@@ -40,7 +40,7 @@ async def server(path, *, chat=False, authorize=lambda _: True, parse_input=None
                if chat else define_generation_channel(name="text", version="1", generate=ROLE,
                                                       parse_input=parse_input,
                                                       read_output=lambda text, _: text))
-    core = await create_agent_server(data_dir=path, channels=[channel], endpoints=[ENDPOINT],
+    core = await create_agent_server(data_dir=path, channels=[channel], providers=[PROVIDER],
                                      implementation_hash="a" * 64, authorize=authorize,
                                      resolve_credential=lambda *_: "key", protocol=model)
     return core, model
@@ -370,7 +370,7 @@ def test_large_artifact_write_does_not_adopt_late_evidence_and_keeps_tool_pairin
                     yield {"type": "result", "text": "done", "stop": "stop"}
         channel = define_interactive_channel(name="text", version="1", tools=["lookup"],
                                              conversation={**ROLE, "tools": ["lookup"]})
-        core = await create_agent_server(data_dir=tmp_path, channels=[channel], tools=[tool], endpoints=[ENDPOINT],
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], tools=[tool], providers=[PROVIDER],
                                          implementation_hash="a" * 64, authorize=lambda _: True,
                                          resolve_credential=lambda *_: "key", protocol=Model())
         session, other = await create(core), await create(core)
@@ -438,7 +438,7 @@ def test_close_during_final_loop_resume_append_cannot_restore_execution(tmp_path
         channel = define_loop_channel(name="ticker", version="1", interval_ms=60000, roles={},
                                       initial=lambda value: value, advance=lambda *_: None,
                                       read_output=lambda text, _: text)
-        core = await create_agent_server(data_dir=tmp_path, channels=[channel], endpoints=[],
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[],
                                          implementation_hash="a" * 64, authorize=lambda _: True,
                                          resolve_credential=lambda *_: "key", protocol=HeldModel())
         session = await core.create_session(channel="ticker", session_id=str(uuid4()), principal=OWNER)

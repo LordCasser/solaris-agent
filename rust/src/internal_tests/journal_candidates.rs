@@ -29,7 +29,7 @@ fn history_fixture(count: usize) -> Records {
     for i in 0..16 {
         records.insert(
             format!("request:r{i}"),
-            json!({"payload":{"history":{"id":"h","count":count}}}),
+            json!({"requestRef":format!("r{i}"),"model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":count}}}),
         );
     }
     validate_records(&records, None).unwrap();
@@ -181,28 +181,28 @@ fn optimized_batches_match_independent_full_replay_and_immutable_snapshots() {
     pair.apply(
         vec![(
             "request:new".into(),
-            json!({"payload":{"history":{"id":"h","count":8}}}),
+            json!({"requestRef":"new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":8}}}),
         )],
         true,
     );
     pair.apply(
         vec![(
             "request:new".into(),
-            json!({"payload":{"history":{"id":"h","count":8}},"result":{"text":"done"}}),
+            json!({"requestRef":"new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":8}},"result":{"text":"done"}}),
         )],
         true,
     );
     pair.apply(
         vec![(
             "request:new".into(),
-            json!({"payload":{"history":{"id":"h","count":8}},"result":{"text":"changed"}}),
+            json!({"requestRef":"new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":8}},"result":{"text":"changed"}}),
         )],
         false,
     );
     pair.apply(
         vec![(
             "request:r0".into(),
-            json!({"payload":{"history":{"id":"h","count":7}}}),
+            json!({"requestRef":"r0","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":7}}}),
         )],
         false,
     );
@@ -238,7 +238,7 @@ fn optimized_batches_match_independent_full_replay_and_immutable_snapshots() {
         )],
         false,
     );
-    pair.apply(vec![("request:bad".into(), json!({"payload":{"history":{"id":"h","count":8,"notes":[{"before":9,"content":"late"}]}}}))], false);
+    pair.apply(vec![("request:bad".into(), json!({"requestRef":"bad","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":8,"notes":[{"before":9,"content":"late"}]}}}))], false);
 }
 
 #[test]
@@ -255,12 +255,12 @@ fn optimized_rechecks_old_compaction_readers_on_mutated_sources_and_aliases() {
     );
     base.insert(
         "request:summary".into(),
-        json!({"payload":{"history":{"id":"h","count":2}},"result":{"text":"summary"}}),
+        json!({"requestRef":"summary","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":{"text":"summary"}}),
     );
     base.insert("compaction:span".into(), json!({"historyId":"h","from":0,"to":2,"summary":"summary","replacement":"request:compacted"}));
     base.insert(
         "request:compacted".into(),
-        json!({"payload":{"history":{"id":"h","count":3,"compaction":"span"}}}),
+        json!({"requestRef":"compacted","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":3,"compaction":"span"}}}),
     );
     pair.apply(
         base.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -284,7 +284,7 @@ fn optimized_rechecks_old_compaction_readers_on_mutated_sources_and_aliases() {
     pair.apply(
         vec![(
             "request:summary".into(),
-            json!({"payload":{"history":{"id":"h","count":2}},"result":{"text":false}}),
+            json!({"requestRef":"summary","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":{"text":false}}),
         )],
         false,
     );
@@ -411,7 +411,7 @@ fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
         ),
         (
             "request:summary-old".into(),
-            json!({"payload":{"history":{"id":"h","count":2}},"result":{"text":"old summary"}}),
+            json!({"requestRef":"summary-old","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":{"text":"old summary"}}),
         ),
         (
             "compaction:old".into(),
@@ -419,7 +419,7 @@ fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
         ),
         (
             "request:frozen".into(),
-            json!({"payload":{"history":{"id":"h","count":3,"compaction":"old","notes":[{"before":3,"content":"old note"}]}}}),
+            json!({"requestRef":"frozen","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":3,"compaction":"old","notes":[{"before":3,"content":"old note"}]}}}),
         ),
     ];
     add_timeline(&Records::new(), &mut base, 1).unwrap();
@@ -435,9 +435,9 @@ fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
     pair.apply(vec![
         (node_key.clone(), old_node.clone()),
         ("compaction:old".into(), before["compaction:old"].clone()),
-        ("request:summary-new".into(), json!({"payload":{"history":{"id":"h","count":3}},"result":{"text":"new summary"}})),
+        ("request:summary-new".into(), json!({"requestRef":"summary-new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":3}},"result":{"text":"new summary"}})),
         ("compaction:new".into(), json!({"historyId":"h","from":0,"to":3,"summary":"summary-new","replacement":"request:new"})),
-        ("request:new".into(), json!({"payload":{"history":{"id":"h","count":3,"compaction":"new"}}})),
+        ("request:new".into(), json!({"requestRef":"new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":3,"compaction":"new"}}})),
         ("conversation:main".into(), json!({"id":"h","key":"main","messageCount":3,"compaction":"new"})),
     ], true);
     pair.apply(
@@ -522,11 +522,11 @@ fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
     let mut rolling = vec![
         (
             "request:fork-source".into(),
-            json!({"payload":{"history":{"id":"fork-history","count":4,"compaction":"old"}}}),
+            json!({"requestRef":"fork-source","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"fork-history","count":4,"compaction":"old"}}}),
         ),
         (
             "request:fork-summary".into(),
-            json!({"payload":{"history":{"id":"fork-history","count":4,"compaction":"old"}},"result":{"text":"fork summary"}}),
+            json!({"requestRef":"fork-summary","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"fork-history","count":4,"compaction":"old"}},"result":{"text":"fork summary"}}),
         ),
         (
             "compaction:fork-span".into(),
@@ -534,7 +534,7 @@ fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
         ),
         (
             "request:fork-replacement".into(),
-            json!({"payload":fork_payload}),
+            json!({"requestRef":"fork-replacement","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":fork_payload}),
         ),
         (
             "conversation:main".into(),
@@ -669,22 +669,22 @@ fn adopted_compaction_rejects_rebinding_and_field_deletion() {
     for (id, text) in [("s1", "old summary"), ("s2", "new summary")] {
         base.insert(
             format!("request:{id}"),
-            json!({"payload":{"history":{"id":"h","count":2}},"result":{"text":text}}),
+            json!({"requestRef":format!("{id}"),"model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":{"text":text}}),
         );
     }
     base.insert("compaction:previous".into(), json!({"source":"r1","historyId":"h","from":0,"to":1,"summary":"s1","replacement":"previous"}));
     base.insert(
         "request:previous".into(),
-        json!({"payload":{"history":{"id":"h","count":4,"compaction":"previous"}}}),
+        json!({"requestRef":"previous","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":4,"compaction":"previous"}}}),
     );
     base.insert(
         "request:r0".into(),
-        json!({"payload":{"history":{"id":"h","count":4,"compaction":"previous"}}}),
+        json!({"requestRef":"r0","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":4,"compaction":"previous"}}}),
     );
     let span = json!({"source":"r0","historyId":"h","from":0,"to":2,"summary":"s1","previous":"previous","replacement":"frozen"});
     base.insert("compaction:span".into(), span.clone());
     let payload = json!({"history":{"id":"h","count":4,"compaction":"span"}});
-    base.insert("request:frozen".into(), json!({"payload":payload}));
+    base.insert("request:frozen".into(), json!({"requestRef":"frozen","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":payload}));
     pair.apply(
         base.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         true,
@@ -780,7 +780,7 @@ fn pending_compaction_only_adds_replacement_and_survives_reopen() {
     let mut base = history_fixture(4);
     base.insert(
         "request:summary".into(),
-        json!({"payload":{"history":{"id":"h","count":2}}}),
+        json!({"requestRef":"summary","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}}}),
     );
     let pending = json!({"source":"r0","historyId":"h","from":0,"to":2,"summary":"summary"});
     base.insert("compaction:span".into(), pending.clone());
@@ -844,7 +844,7 @@ fn pending_compaction_only_adds_replacement_and_survives_reopen() {
     pair.apply(
         vec![
             ("compaction:span".into(), adopted.clone()),
-            ("request:frozen".into(), json!({"payload":payload})),
+            ("request:frozen".into(), json!({"requestRef":"frozen","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":payload})),
             (
                 "request:r0".into(),
                 set(&before["request:r0"], "replacedBy", json!("frozen")),
@@ -889,14 +889,14 @@ fn same_content_turn_alias_preserves_frozen_input_identity() {
     );
     base.insert(
         "request:summary".into(),
-        json!({"payload":{"history":{"id":"h","count":2}},"result":{"text":"summary"}}),
+        json!({"requestRef":"summary","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":{"text":"summary"}}),
     );
     base.insert(
         "compaction:span".into(),
         json!({"historyId":"h","from":0,"to":2,"summary":"summary","replacement":"compacted"}),
     );
     let payload = json!({"history":{"id":"h","count":3,"compaction":"span"}});
-    base.insert("request:compacted".into(), json!({"payload":payload}));
+    base.insert("request:compacted".into(), json!({"requestRef":"compacted","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":payload}));
     pair.apply(
         base.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         true,
@@ -988,6 +988,133 @@ fn same_content_turn_alias_preserves_frozen_input_identity() {
 }
 
 #[test]
+fn frozen_request_scope_and_final_usage_are_immutable_in_full_hot_and_cold() {
+    let mut pair = Pair::new();
+    let mut base = history_fixture(3);
+    let request = json!({"requestRef":"meter","model":"a/model","purpose":"answer","owner":{"submissionId":"sub"},"payload":{"history":{"id":"h","count":3}}});
+    base.insert("request:meter".into(), request.clone());
+    let mut attempt = Attempt::new("meter".into(), 1, 42);
+    attempt
+        .merge_usage(&json!({"usage":{"input":100,"output":20},"finalFields":["input","output"]}))
+        .unwrap();
+    let saved = attempt.into_value();
+    base.insert("attempt:meter:1".into(), saved.clone());
+    pair.apply(
+        base.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        true,
+    );
+    for (field, value) in [
+        ("requestRef", json!("other")),
+        ("model", json!("b/model")),
+        ("purpose", json!("summary")),
+        ("owner", json!({"submissionId":"other"})),
+        ("summaryFor", json!("other")),
+    ] {
+        pair.apply(
+            vec![("request:meter".into(), set(&request, field, value))],
+            false,
+        );
+    }
+    for (field, value) in [
+        ("usage", json!({"input":101,"output":20})),
+        ("finalFields", json!([])),
+        ("recordedAt", json!(43)),
+    ] {
+        pair.apply(
+            vec![("attempt:meter:1".into(), set(&saved, field, value))],
+            false,
+        );
+    }
+    let path = std::env::temp_dir().join(format!("solaris-usage-bad-{}.jsonl", uid()));
+    std::fs::copy(&pair.paths[0], &path).unwrap();
+    let mut raw = Journal::open(&path).unwrap();
+    raw.repair_tail().unwrap();
+    raw.commit(vec![(
+        "attempt:meter:1".into(),
+        set(&saved, "finalFields", json!([])),
+    )])
+    .unwrap();
+    raw.commit(vec![("attempt:meter:1".into(), saved)]).unwrap();
+    raw.close().unwrap();
+    assert_eq!(
+        Journal::open_validated(&path, validate_records)
+            .err()
+            .unwrap()
+            .code,
+        "corrupt-session"
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn frozen_catalog_must_keep_the_provider_component() {
+    let mut pair = Pair::new();
+    pair.apply(vec![("init".into(),json!({"kind":"generation","sessionId":"b098f3e9-09a4-4345-a655-114f6ad06b54","owner":{"id":"owner","namespace":"test","scope":"test"},"config":{"generate":{"model":"selected/model","provider":{"id":"other","models":[{"id":"model"}]}}}}))],false);
+}
+
+#[test]
+fn new_requests_cannot_omit_frozen_attribution_even_without_an_attempt() {
+    let mut pair = Pair::new();
+    let mut base = history_fixture(3);
+    base.insert(
+        "input:fixture".into(),
+        json!({"requestId":"fixture","submissionId":"fixture-submission","content":"fixture"}),
+    );
+    pair.apply(
+        base.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        true,
+    );
+    let before = std::fs::read(&pair.paths[0]).unwrap();
+    let malformed = json!({"payload":{"history":{"id":"h","count":3}}});
+    let a = pair
+        .optimized
+        .commit(vec![("request:missing".into(), malformed.clone())]);
+    let b = pair
+        .full
+        .commit(vec![("request:missing".into(), malformed.clone())]);
+    let path = std::env::temp_dir().join(format!("solaris-request-shape-{}.jsonl", uid()));
+    std::fs::write(&path, before).unwrap();
+    let mut raw = Journal::open(&path).unwrap();
+    raw.repair_tail().unwrap();
+    raw.commit(vec![("request:missing".into(), malformed)])
+        .unwrap();
+    raw.close().unwrap();
+    let cold = Journal::open_validated(&path, validate_records);
+    let projected = crate::usage::project(&raw.records, raw.seq, &crate::UsageOptions::default());
+    eprintln!(
+        "request shape full_error={} hot_error={} cold_error={} usage_error={}",
+        b.is_err(),
+        a.is_err(),
+        cold.is_err(),
+        projected.is_err()
+    );
+    std::fs::remove_file(path).unwrap();
+    assert!(a.is_err() && b.is_err() && cold.is_err() && projected.is_err());
+    let complete = json!({"requestRef":"damaged","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":3}}});
+    for field in ["requestRef", "model", "owner", "purpose"] {
+        let mut damaged = complete.clone();
+        damaged.as_object_mut().unwrap().remove(field);
+        pair.apply(vec![("request:damaged".into(), damaged)], false);
+    }
+    pair.apply(
+        vec![(
+            "request:prepared".into(),
+            set(&complete, "requestRef", json!("prepared")),
+        )],
+        true,
+    );
+    assert_eq!(
+        crate::usage::project(
+            &pair.optimized.records,
+            pair.optimized.seq,
+            &crate::UsageOptions::default()
+        )
+        .unwrap()["totals"]["attempts"],
+        0
+    );
+}
+
+#[test]
 fn cold_oracle_rejects_bad_middle_batch_even_after_later_repair() {
     let path = std::env::temp_dir().join(format!("solaris-dj01-middle-{}.jsonl", uid()));
     let mut raw = Journal::open(&path).unwrap();
@@ -1016,7 +1143,10 @@ async fn optimized_commit_keeps_owned_guard_after_lost_receipt_until_close() {
     let path = std::env::temp_dir().join(format!("solaris-dj01-owned-{}.jsonl", uid()));
     let mut journal = Journal::open_incremental(&path, validate_records, validate_changes).unwrap();
     journal.repair_tail().unwrap();
-    let base = history_fixture(3);
+    let mut base = history_fixture(3);
+    base.insert("request:meter".into(), json!({"requestRef":"meter","model":"fixture/model","purpose":"answer","owner":{"submissionId":"sub"},"payload":{"history":{"id":"h","count":3}}}));
+    let registered = Attempt::new("meter".into(), 1, 42);
+    base.insert(registered.key(), registered.into_value());
     journal
         .commit(
             base.iter()
@@ -1060,7 +1190,7 @@ async fn optimized_commit_keeps_owned_guard_after_lost_receipt_until_close() {
                     write_rx.recv().unwrap();
                     publish_commit(
                         state,
-                        vec![("state".into(), json!({"status":"saved"}))],
+                        vec![("state".into(), json!({"status":"saved"})), ("attempt:meter:1".into(), json!({"requestRef":"meter","number":1,"recordedAt":42,"usage":{"input":5,"output":3},"finalFields":["input","output"]}))],
                         &notices,
                     )
                     .unwrap();
@@ -1091,6 +1221,11 @@ async fn optimized_commit_keeps_owned_guard_after_lost_receipt_until_close() {
     let cold = Journal::open_validated(&path, validate_records).unwrap();
     assert_eq!(cold.seq, 2);
     assert_eq!(cold.records["state"]["status"], "saved");
+    assert_eq!(
+        cold.records["attempt:meter:1"]["usage"],
+        json!({"input":5,"output":3})
+    );
+    assert_eq!(before["attempt:meter:1"]["usage"], json!({}));
     return_tx.send(()).unwrap();
     close.await.unwrap();
     let mut state = stored.state.lock().await;

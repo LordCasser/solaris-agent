@@ -1,4 +1,5 @@
-import type { ConversationConfig, Endpoint, GenerationChannel, Json, ModelResult, Principal, Usage, SafePoint } from './types.js';
+import type { ConversationConfig, Provider, GenerationChannel, Json, ModelResult, Principal, Usage, UsageField, SafePoint } from './types.js';
+import { catalogModel, wireModel } from './channel.js';
 import type { Change } from './journal.js';
 import type { ToolSpec } from './tools.js';
 import type { Artifact } from './artifacts.js';
@@ -7,16 +8,16 @@ import { loopInputs, loopRecords, type LoopSchedule } from './loop.js';
 import { selectRange, summaryPayload, validSummary } from './compaction.js';
 import { indexHistory } from './history.js';
 import { prepareRecordGroups, recordCount, recordEntries, validateUnits } from './record-validation.js';
-import { digest, positive, ServiceError, usage, validChannel, validRequest, validSession } from './util.js';
+import { digest, positive, ServiceError, mergeUsage, validChannel, validRequest, validSession } from './util.js';
 
 type GenerationSnapshot = {
   name: string; version: string; instructions: string;
   knowledge: { source: string; text: string }[];
-  generate: GenerationChannel['generate']; endpoint: Endpoint;
+  generate: GenerationChannel['generate']; provider: Provider;
   limits: { timeoutMs: number; requestTimeoutMs: number; maxAttempts: number; headroomTokens: number };
 };
-export type LockedModel = ConversationConfig & { endpoint: Endpoint };
-export type WorkflowSnapshot = Omit<GenerationSnapshot,'generate'|'endpoint'|'limits'> & {
+export type LockedModel = ConversationConfig & { provider: Provider };
+export type WorkflowSnapshot = Omit<GenerationSnapshot,'generate'|'provider'|'limits'> & {
   roles: Record<string,LockedModel>; tools: ToolSpec[];
   limits: GenerationSnapshot['limits'] & { maxTransitions?: number; maxQueuedInputs?:number; maxModelCalls: number; maxToolCalls: number; maxToolAttempts: number; toolTimeoutMs: number; maxModelOutputBytes:number; maxArtifactBytes:number };
 };
@@ -33,13 +34,13 @@ export type Input = {
   terminal?: { status: 'completed'; output: Json } | { status: 'failed' | 'cancelled'|'discarded'; code: string };
   terminalAt?: number;
 };
-export type Request = { requestRef: string; payload: StoredPayload; estimatedInputTokens: number; result?: ModelResult;
+export type Request = { requestRef: string; model:string; payload: StoredPayload; estimatedInputTokens: number; result?: ModelResult;
   messageId?:string;
   purpose:'answer'|'summary';summaryFor?:string;attemptLimit?:number;compactionAttempted?:true;replaces?:string;replacedBy?:string;
   owner?: { key: string; revision: number; role: string; material: string; deadlineAt: number; conversationKey?: string; turnId?:string };
   stop?: { status: 'failed'|'cancelled'; code:string };
 };
-export type Attempt = { requestRef: string; number: number; recordedAt: number; usage: Usage; usageFinal: boolean; outcome?: 'result' | 'error'; code?: string; retryable?: boolean; retryAt?: number };
+export type Attempt = { requestRef: string; number: number; recordedAt: number; usage: Usage; finalFields: UsageField[]; outcome?: 'result' | 'error'; code?: string; retryable?: boolean; retryAt?: number };
 export type Workflow = { checkpoint: Json; progress: Json; revision: number; active?: { key: string; kind: 'request'|'conversation' }; candidate?: string };
 export type Conversation = {
   id: string; key:string; role:string; ownerSubmissionId:string; revision:number; material:string; tools:string[]; modelTools:string[];
@@ -71,7 +72,7 @@ export function savedTurn(records:ReadonlyMap<string,unknown>,id:string):Convers
   return current?.id===id?current:records.get(`turn:${id}`) as Conversation['turn']|undefined;
 }
 export function contextBudget(model:LockedModel,limits:GenerationSnapshot['limits']) {
-  const catalog=model.endpoint.models.find(m=>m.id===model.model.modelId)!;
+  const catalog=catalogModel(model.provider,model.model);
   const available=catalog.contextTokens-model.sampling.maxOutputTokens-(model.context?.headroomTokens??limits.headroomTokens);
   const recent=model.context?.keepRecentTokens??Math.floor(available*0.25);
   if(available<=0||recent<=0||recent>=available)throw new ServiceError('invalid-budget');
@@ -82,6 +83,7 @@ const fullAttempts=(records:ReadonlyMap<string,unknown>,ref?:string)=>fullEntrie
 export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>,priorRecords?:ReadonlyMap<string,unknown>) {
   if (!records.size) return;
   const init=records.get('init') as Init;
+  if(priorRecords?.has('init')&&priorRecords.get('init')!==init&&digest(priorRecords.get('init'))!==digest(init))throw new ServiceError('corrupt-session',503);
   if(init?.kind==='loop') {
     try {
       const schedule=records.get('loop') as LoopSchedule;
@@ -91,7 +93,7 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
       let count=2,previous=-Infinity;
       for(const input of inputs) {
         const scoped=new Map(loopRecords(records,input.submissionId));
-        scoped.set('init',{...init,kind:'workflow'});validateSessionRecordsFull(scoped,priorRecords?loopRecords(priorRecords,input.submissionId):undefined);count+=scoped.size-1;
+        scoped.set('init',{...init,kind:'workflow'});const beforeRecords=priorRecords?new Map(loopRecords(priorRecords,input.submissionId)):undefined;beforeRecords?.set('init',{...init,kind:'workflow'});validateSessionRecordsFull(scoped,beforeRecords);count+=scoped.size-1;
         const at=input.scheduledAt!;
         if(!Number.isSafeInteger(at)||seen.has(at)||ids.has(input.requestId)||at<previous||!Number.isSafeInteger(schedule.anchorAt)||!Number.isSafeInteger(schedule.nextAt)||schedule.nextAt!<=at||(at-schedule.anchorAt!)%init.config.intervalMs!==0)throw 0;
         seen.add(at);ids.add(input.requestId);previous=at;
@@ -117,7 +119,9 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
     if (!d.init || !['generation','workflow','interactive'].includes(d.init.kind) || !d.init.owner?.id || !d.init.owner.namespace || !d.init.owner.scope || !d.init.config || !/^[a-f0-9]{64}$/.test(d.init.implementationHash)) throw 0;
     validSession(d.init.sessionId); validChannel(d.init.channel);
     if (d.init.channel !== d.init.config.name) throw 0;
+    for(const selected of d.init.kind==='generation'?[{...d.init.config.generate,provider:d.init.config.provider}]:Object.values(d.init.config.roles))catalogModel(selected.provider,selected.model);
     if (d.input) {
+      validateInputIdentity(d.input,priorRecords?.get(inputRecordId(records)) as Input|undefined);
       validRequest(d.input.requestId); validSession(d.input.submissionId);
       if (!Number.isSafeInteger(d.input.acceptedAt) || !Number.isSafeInteger(d.input.deadlineAt) || d.input.deadlineAt < d.input.acceptedAt || (d.init.kind==='generation'&&typeof d.input.rendered !== 'string')) throw 0;
       if (d.input.stop && !['failed','cancelled'].includes(d.input.stop.status)) throw 0;
@@ -128,6 +132,7 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
       } else if (d.input.terminalAt !== undefined) throw 0;
     }
     const requests=[...(d.request?[['request',d.request] as const]:[]),...fullEntries<Request>(records,'request:')];
+    if(new Set(requests.map(([,request])=>request.requestRef)).size!==requests.length)throw 0;
     const calls=fullEntries<ToolCall>(records,'call:'),conversations=fullEntries<Conversation>(records,'conversation:');
     const histories=new Map(conversations.map(([,c])=>[c.id,c.messageCount]));
     for(const [id,request] of requests) {
@@ -136,10 +141,12 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
       if((request.purpose==='summary')!==!!request.summaryFor)throw 0;
       const prior=priorRecords?.get(id) as Request|undefined;
       if(prior&&prior!==request&&digest(prior.payload)!==digest(request.payload))throw 0;
-      if(prior&&prior!==request&&digest([prior.requestRef,prior.owner,prior.purpose,prior.summaryFor,prior.replaces,prior.attemptLimit])!==digest([request.requestRef,request.owner,request.purpose,request.summaryFor,request.replaces,request.attemptLimit]))throw 0;
+      if(prior&&prior!==request&&digest([prior.requestRef,prior.model,prior.owner,prior.purpose,prior.summaryFor,prior.replaces,prior.attemptLimit])!==digest([request.requestRef,request.model,request.owner,request.purpose,request.summaryFor,request.replaces,request.attemptLimit]))throw 0;
       if(prior?.compactionAttempted&&!request.compactionAttempted||prior?.replacedBy&&prior.replacedBy!==request.replacedBy)throw 0;
       if(prior?.result&&prior!==request&&digest(prior.result)!==digest(request.result))throw 0;
       readPayload(records,request.payload);
+      const selected=d.init.kind==='generation'?{...d.init.config.generate,provider:d.init.config.provider}:d.init.config.roles[request.owner!.role];
+      if(request.model!==selected.model||request.payload.model!==wireModel(selected.provider,selected.model))throw 0;
       const history=request.payload.history;
       if(history.ref!==request.requestRef&&!requests.some(([,source])=>source.requestRef===history.ref))throw 0;
       if(request.owner?.conversationKey) {
@@ -151,13 +158,14 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
       }
       const attempts=fullAttempts(records,request.requestRef);
       if(request.result&&!attempts.some(a=>a.outcome==='result'))throw 0;
-      for(const [index,attempt] of attempts.entries()){if(attempt.number!==index+1||!Number.isSafeInteger(attempt.recordedAt))throw 0;usage(attempt.usage);}
+      for(const [index,attempt] of attempts.entries()){if(attempt.number!==index+1||!Number.isSafeInteger(attempt.recordedAt))throw 0;}
       if(request.owner&&d.init.kind!=='generation') {
         if(!d.init.config.roles[request.owner.role]||!Number.isSafeInteger(request.owner.deadlineAt))throw 0;
         if(request.owner.conversationKey&&!records.has(`conversation:${request.owner.conversationKey}`))throw 0;
         if(d.init.kind==='interactive'&&(!request.owner.turnId||!savedTurn(records,request.owner.turnId)))throw 0;
       }
     }
+    for(const [id,attempt] of fullEntries<Attempt>(records,'attempt:'))validateAttempt(attempt,priorRecords?.get(id) as Attempt|undefined);
     if(fullEntries<Attempt>(records,'attempt:').some(([,a])=>!requests.some(([,r])=>r.requestRef===a.requestRef)))throw 0;
     if(d.init.kind==='generation') {if(d.workflow||conversations.length||calls.length||requests.length>1)throw 0;}
     else {
@@ -222,6 +230,7 @@ export function validateSessionRecordsFull(records: ReadonlyMap<string, unknown>
         ids.add(message.messageId!);previous=p;
       }
       for(const [id,input] of inputs){
+        validateInputIdentity(input,priorRecords?.get(id) as Input|undefined);
         validRequest(input.requestId);validSession(input.submissionId);
         if(id!==`input:${input.requestId}`||!Number.isSafeInteger(input.deadlineAt)||input.deadlineAt<input.acceptedAt)throw 0;
         if(input.delivery==='included'){
@@ -290,7 +299,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
     const init=records.get('init') as Init,scoped=new Map<string,unknown>([['init',{...init,kind:'workflow'}]]);
     const group=`@loop:${id}`,prefix=`l:${id}:`;
     for(const [key,value] of recordEntries(records,group))scoped.set(key.slice(prefix.length),value);
-    validateSessionRecordsFull(scoped,priorRecords?loopRecords(priorRecords,id):undefined);return;
+    const previous=priorRecords?new Map(loopRecords(priorRecords,id)):undefined;previous?.set('init',{...init,kind:'workflow'});validateSessionRecordsFull(scoped,previous);return;
   }
   if(kind==='loop'){
     const init=records.get('init') as Init & {kind:'loop'};
@@ -325,7 +334,9 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
     if (!d.init || !['generation','workflow','interactive'].includes(d.init.kind) || !d.init.owner?.id || !d.init.owner.namespace || !d.init.owner.scope || !d.init.config || !/^[a-f0-9]{64}$/.test(d.init.implementationHash)) throw 0;
     validSession(d.init.sessionId); validChannel(d.init.channel);
     if (d.init.channel !== d.init.config.name) throw 0;
+    for(const selected of d.init.kind==='generation'?[{...d.init.config.generate,provider:d.init.config.provider}]:Object.values(d.init.config.roles))catalogModel(selected.provider,selected.model);
     if (d.input) {
+      validateInputIdentity(d.input,priorRecords?.get(inputRecordId(records)) as Input|undefined);
       validRequest(d.input.requestId); validSession(d.input.submissionId);
       if (!Number.isSafeInteger(d.input.acceptedAt) || !Number.isSafeInteger(d.input.deadlineAt) || d.input.deadlineAt < d.input.acceptedAt || (d.init.kind==='generation'&&typeof d.input.rendered !== 'string')) throw 0;
       if (d.input.stop && !['failed','cancelled'].includes(d.input.stop.status)) throw 0;
@@ -344,7 +355,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
       if((request.purpose==='summary')!==!!request.summaryFor)throw 0;
       const prior=priorRecords?.get(id) as Request|undefined;
       if(prior&&prior!==request&&digest(prior.payload)!==digest(request.payload))throw 0;
-      if(prior&&prior!==request&&digest([prior.requestRef,prior.owner,prior.purpose,prior.summaryFor,prior.replaces,prior.attemptLimit])!==digest([request.requestRef,request.owner,request.purpose,request.summaryFor,request.replaces,request.attemptLimit]))throw 0;
+      if(prior&&prior!==request&&digest([prior.requestRef,prior.model,prior.owner,prior.purpose,prior.summaryFor,prior.replaces,prior.attemptLimit])!==digest([request.requestRef,request.model,request.owner,request.purpose,request.summaryFor,request.replaces,request.attemptLimit]))throw 0;
       if(prior?.compactionAttempted&&!request.compactionAttempted||prior?.replacedBy&&prior.replacedBy!==request.replacedBy)throw 0;
       if(prior?.result&&prior!==request&&digest(prior.result)!==digest(request.result))throw 0;
       if(request.payload.history.compaction)recordEntries(records,'input:');
@@ -354,7 +365,10 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
   }
   if(kind==='request'){
     const request=records.get(id) as Request;
+    if(recordCount(records,`@request:${request.requestRef}`)!==1)throw 0;
       if(!d.input||!request.requestRef||!Number.isSafeInteger(request.estimatedInputTokens))throw 0;
+      const selected=d.init.kind==='generation'?{...d.init.config.generate,provider:d.init.config.provider}:d.init.config.roles[request.owner!.role];
+      if(request.model!==selected.model||request.payload.model!==wireModel(selected.provider,selected.model))throw 0;
       const history=request.payload.history;
       if(history.ref!==request.requestRef&&!requestWithRef(records,history.ref!))throw 0;
       if(request.owner?.conversationKey) {
@@ -366,7 +380,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
       }
       const attempts=recordEntries<Attempt>(records,`@attempt:${request.requestRef}`).map(([,value])=>value).sort((a,b)=>a.number-b.number);
       if(request.result&&!attempts.some(a=>a.outcome==='result'))throw 0;
-      for(const [index,attempt] of attempts.entries()){if(attempt.number!==index+1||!Number.isSafeInteger(attempt.recordedAt))throw 0;usage(attempt.usage);}
+      for(const [index,attempt] of attempts.entries()){if(attempt.number!==index+1||!Number.isSafeInteger(attempt.recordedAt))throw 0;}
       if(request.owner&&d.init.kind!=='generation') {
         if(!d.init.config.roles[request.owner.role]||!Number.isSafeInteger(request.owner.deadlineAt))throw 0;
         if(request.owner.conversationKey&&!records.has(`conversation:${request.owner.conversationKey}`))throw 0;
@@ -376,6 +390,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
     return;
   }
   if(kind==='attempt'){
+    validateAttempt(records.get(id) as Attempt,priorRecords?.get(id) as Attempt|undefined);
     if(!requestWithRef(records,(records.get(id) as Attempt).requestRef))throw 0;return;
   }
   if(kind==='relations'){
@@ -454,6 +469,7 @@ function runValidationUnit(name:string,records:ReadonlyMap<string,unknown>,prior
         ids.add(message.messageId!);previous=p;
       }
       for(const [id,input] of inputs){
+        validateInputIdentity(input,priorRecords?.get(id) as Input|undefined);
         validRequest(input.requestId);validSession(input.submissionId);
         if(id!==`input:${input.requestId}`||!Number.isSafeInteger(input.deadlineAt)||input.deadlineAt<input.acceptedAt)throw 0;
         if(input.delivery==='included'){
@@ -542,4 +558,14 @@ export function timelinePoint(changes:readonly Change[],previous:ReadonlyMap<str
 export function timelineIdle(records:ReadonlyMap<string,unknown>):boolean {
   const d=data(records);
   return (!d.input||!!d.input.terminal)&&!entriesOf<Input>(records,'input:').some(([,input])=>!input.terminal)&&!entriesOf<Conversation>(records,'conversation:').some(([,c])=>c.turn&&!c.turn.terminal)&&!entriesOf<ToolCall>(records,'call:').some(([,call])=>!call.outcome);
+}
+
+function validateAttempt(attempt:Attempt,previous?:Attempt) {
+  if(Object.hasOwn(attempt,'usageFinal')||!Array.isArray(attempt.finalFields))throw 0;
+  mergeUsage({usage:{},finalFields:[]},attempt.usage,attempt.finalFields);
+  if(previous){if(Object.keys(previous.usage).some(field=>attempt.usage[field as keyof Usage]===undefined))throw 0;if(previous.requestRef!==attempt.requestRef||previous.number!==attempt.number||previous.recordedAt!==attempt.recordedAt||previous.finalFields.some(field=>!attempt.finalFields.includes(field)))throw 0;mergeUsage(previous,attempt.usage,attempt.finalFields);}
+}
+
+function validateInputIdentity(input:Input,previous?:Input) {
+  if(previous&&(previous.submissionId!==input.submissionId||previous.requestId!==input.requestId||previous.turnId!==undefined&&previous.turnId!==input.turnId||previous.delivery==='included'&&input.delivery!=='included'))throw 0;
 }

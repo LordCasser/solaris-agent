@@ -45,11 +45,11 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
             data_dir=Path(self.temp.name), implementation_hash="a" * 64,
             channels=[define_generation_channel(
                 name="text", version="1", knowledge=[{"source": "materials", "text": "private"}],
-                generate={"model": {"endpoint": "model", "modelId": "text"}, "instructions": "Answer.",
+                generate={"model": "model/text", "instructions": "Answer.",
                           "sampling": {"maxOutputTokens": 64}},
                 read_output=lambda text, _parsed=None: {"text": text},
             )],
-            endpoints=[{"id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
+            providers=[{"id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
                         "auth": {"scheme": "bearer", "credentialRef": "key"},
                         "models": [{"id": "text", "contextTokens": 4096, "maxOutputTokens": 128}]}],
             authorize=authorize, resolve_credential=lambda _principal, _ref: "secret", protocol=self.protocol,

@@ -1,9 +1,10 @@
+import { projectUsage, validateUsageOptions } from './usage.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { readdir, mkdir, realpath } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
-import type { Access, Authorize, Channel, Endpoint, EndpointProtocol, InputResult, InputView, Json, ModelMessage, ModelPayload, ModelRef, ModelResult, Principal, SessionView, WatchEvent, WorkflowCall, WorkflowChannel, WorkflowContext, WorkflowRequest, WorkflowInvestigation, LoopContext, PublicMessage, PartialMessage, MessagePage, ToolFact, ToolFactValue, ToolFactsQuery, ToolFactsPage, ToolFactValueQuery, ToolFactValuePage, BranchHead, SafePointPage, RewindArgs, RewindReceipt } from './types.js';
-import { bounded, digest, freeze, json, ModelError, positive, ServiceError, usage, validChannel, validRequest, validSession } from './util.js';
-import { defineGenerationChannel, defineWorkflowChannel, defineInteractiveChannel, defineLoopChannel, validateEndpoint } from './channel.js';
+import type { Access, Authorize, Channel, Provider, ProviderProtocol, InputResult, InputView, Json, ModelMessage, ModelPayload, ModelRef, ModelResult, Principal, SessionView, WatchEvent, WorkflowCall, WorkflowChannel, WorkflowContext, WorkflowRequest, WorkflowInvestigation, LoopContext, PublicMessage, PartialMessage, MessagePage, ToolFact, ToolFactValue, ToolFactsQuery, ToolFactsPage, ToolFactValueQuery, ToolFactValuePage, BranchHead, SafePointPage, RewindArgs, RewindReceipt, UsageOptions, SessionUsage } from './types.js';
+import { bounded, digest, freeze, json, ModelError, positive, ServiceError, usage, mergeUsage, validChannel, validRequest, validSession } from './util.js';
+import { defineGenerationChannel, defineWorkflowChannel, defineInteractiveChannel, defineLoopChannel, validateProvider, modelParts, catalogModel, wireModel } from './channel.js';
 import { Journal } from './journal.js';
 import { attemptsFor, contextBudget, data, entriesOf, inputRecordId, savedTurn, timelineIdle, validateSessionRecords, type Attempt, type Conversation, type Data, type Init, type Input, type LockedModel, type LoopSnapshot, type Request, type Snapshot, type ToolCall, type Workflow, type WorkflowSnapshot } from './session-records.js';
 import { loopInputs, loopRecords, loopPrefix, loopTime, type LoopSchedule } from './loop.js';
@@ -16,11 +17,11 @@ import { selectRange, summaryPayload, validSummary } from './compaction.js';
 export type ServerOptions = {
   dataDir: string;
   channels: readonly Channel[];
-  endpoints: readonly Endpoint[];
+  providers: readonly Provider[];
   implementationHash: string;
   authorize: Authorize;
   resolveCredential: (principal: Principal, reference: string, signal: AbortSignal) => Promise<string> | string;
-  protocol?: EndpointProtocol;
+  protocol?: ProviderProtocol;
   tools?: readonly ToolDefinition<any,any>[];
   maxConcurrentTools?: number;
   maxWaitingTools?: number;
@@ -83,19 +84,19 @@ class Permits {
 
 export class AgentRuntime implements AgentServer {
   readonly channels = new Map<string, Channel>();
-  readonly endpoints = new Map<string, Endpoint>();
+  readonly providers = new Map<string, Provider>();
   readonly tools = new Map<string,ToolDefinition<any,any>>();
   readonly sessions = new Map<string, Promise<StoredSession>>();
   readonly permits: Permits;
   readonly toolPermits: Permits;
-  readonly protocol: EndpointProtocol;
+  readonly protocol: ProviderProtocol;
   closed = false;
   private closing?: Promise<void>;
   private constructor(readonly options: ServerOptions, readonly dataDir: string) {
     if (!/^[a-f0-9]{64}$/.test(options.implementationHash)) throw new ServiceError('invalid-implementation-hash');
-    for (const endpoint of options.endpoints) {
-      if (this.endpoints.has(endpoint.id)) throw new ServiceError('duplicate-endpoint');
-      this.endpoints.set(endpoint.id, validateEndpoint(endpoint));
+    for (const provider of options.providers) {
+      if (this.providers.has(provider.id)) throw new ServiceError('duplicate-provider');
+      this.providers.set(provider.id, validateProvider(provider));
     }
     for(const tool of options.tools??[]) {
       if(tool.name==='read_artifact'||tool.name==='end')throw new ServiceError('reserved-tool-name');
@@ -126,22 +127,22 @@ export class AgentRuntime implements AgentServer {
     if(channel.kind!=='generation') {
       const roles:Record<string,LockedModel>={};
       for(const [name,role] of Object.entries(channel.kind!=='interactive'?channel.execute.roles??{}:{main:channel.conversation})) {
-        const endpoint=this.endpoints.get(role.model.endpoint),model=endpoint?.models.find(m=>m.id===role.model.modelId);
-        if(!endpoint||!model||role.sampling.maxOutputTokens>model.maxOutputTokens)throw new ServiceError('unknown-model');
-        roles[name]={...role,endpoint};
+        const provider=this.providers.get(modelParts(role.model)[0]),model=provider?.models.find(m=>m.id===modelParts(role.model)[1]);
+        if(!provider||!model||role.sampling.maxOutputTokens>model.maxOutputTokens)throw new ServiceError('unknown-model');
+        roles[name]={...role,provider};
       }
       const tools=(channel.tools??[]).map(name=>{const tool=this.tools.get(name);if(!tool)throw new ServiceError('unknown-tool');return toolSpec(tool);});
       const limits={timeoutMs:120_000,requestTimeoutMs:60_000,maxAttempts:2,headroomTokens:1024,...(channel.kind!=='interactive'?{maxTransitions:32}:{maxQueuedInputs:16}),maxModelCalls:12,maxToolCalls:24,maxToolAttempts:2,toolTimeoutMs:30_000,...channel.limits,maxModelOutputBytes:this.options.maxModelOutputBytes??8192,maxArtifactBytes:this.options.maxArtifactBytes??8*1024*1024};
       for(const role of Object.values(roles))contextBudget(role,limits);
       return freeze(json({name:channel.name,version:channel.version,instructions:channel.instructions??'',knowledge:channel.knowledge??[],roles,tools,limits,...(channel.kind==='loop'?{intervalMs:channel.intervalMs}:{})}));
     }
-    const endpoint = this.endpoints.get(channel.generate.model.endpoint);
-    const model = endpoint?.models.find(m => m.id === channel.generate.model.modelId);
-    if (!endpoint || !model) throw new ServiceError('unknown-model');
+    const provider = this.providers.get(modelParts(channel.generate.model)[0]);
+    const model = provider?.models.find(m => m.id === modelParts(channel.generate.model)[1]);
+    if (!provider || !model) throw new ServiceError('unknown-model');
     const limits = { timeoutMs: 120_000, requestTimeoutMs: 60_000, maxAttempts: 2, headroomTokens: Math.max(1024, Math.ceil(model.contextTokens*0.05)), ...channel.limits };
     if (channel.generate.sampling.maxOutputTokens > model.maxOutputTokens) throw new ServiceError('invalid-budget');
-    contextBudget({...channel.generate,endpoint},limits);
-    return freeze(json({ name: channel.name, version: channel.version, instructions: channel.instructions ?? '', knowledge: channel.knowledge ?? [], generate: channel.generate, endpoint, limits }));
+    contextBudget({...channel.generate,provider},limits);
+    return freeze(json({ name: channel.name, version: channel.version, instructions: channel.instructions ?? '', knowledge: channel.knowledge ?? [], generate: channel.generate, provider, limits }));
   }
   async allowed(access: Access): Promise<boolean | 'unknown'> {
     try { return await bounded(signal => this.options.authorize(freeze(json(access)), signal), this.options.authorizationTimeoutMs ?? 5000); }
@@ -207,7 +208,8 @@ export class AgentRuntime implements AgentServer {
     this.validatePrincipal(args.principal);
     const stored = await this.load(args.channel, args.sessionId);
     if (!stored.state.init) throw new ServiceError('session-not-found', 404);
-    await stored.require(args.principal,args.access??'read',undefined,new Map([['init',stored.state.init]]));
+    if(args.access==='cancel')await stored.require(args.principal,'cancel',undefined,new Map([['init',stored.state.init]]));
+    else await stored.requireBaseRead(args.principal);
     return new Session(stored, args.principal, false);
   }
   async ids(channel?: string): Promise<{ channel: string; sessionId: string }[]> {
@@ -315,6 +317,16 @@ class StoredSession {
       if(call.evidence)sources.push(...(init.config.tools.find(t=>t.name===call.name)?.sources??[]));
     }
     return { principal, owner: init.owner, channel: init.channel, action, sources: action === 'cancel' ? [] : [...new Set(sources)], ...(init.kind==='generation'?{model:init.config.generate.model}:{}) };
+  }
+  async requireBaseRead(principal:Principal,init=this.state.init) {
+    const available=()=>{
+      if(this.server.closed||this.journal.isClosed||this.blocked==='session-closed')throw new ServiceError('session-closed',503);
+      if(this.journal.faulted)throw new ServiceError('storage-failed',503);
+      if(!owned(principal,init.owner))throw new ServiceError('forbidden',403);
+    };
+    available();
+    await this.server.require({principal,owner:init.owner,channel:init.channel,action:'read',sources:[]});
+    available();
   }
   async require(principal: Principal, action: Access['action'], requestId?:string, snapshot?:ReadonlyMap<string,unknown>) {
     if (this.server.closed) throw new ServiceError('server-closed', 503);
@@ -514,9 +526,9 @@ class StoredSession {
     this.armDeadline();
     const { init } = this.state;
     const channel = this.server.channels.get(init.channel);
-    const endpoints=init.kind==='generation'?[init.config.endpoint]:Object.values(init.config.roles).map(r=>r.endpoint);
+    const providers=init.kind==='generation'?[init.config.provider]:Object.values(init.config.roles).map(r=>r.provider);
     const tools=init.kind!=='generation'?init.config.tools:[];
-    if (!channel || channel.kind!==init.kind || init.implementationHash !== this.server.options.implementationHash || endpoints.some(e=>!this.server.endpoints.has(e.id)||digest(this.server.endpoints.get(e.id))!==digest(e)) || tools.some(t=>!this.server.tools.has(t.name)||digest(toolSpec(this.server.tools.get(t.name)!))!==digest(t))) { await this.block('implementation-unavailable'); return; }
+    if (!channel || channel.kind!==init.kind || init.implementationHash !== this.server.options.implementationHash || providers.some(e=>!this.server.providers.has(e.id)||digest(this.server.providers.get(e.id))!==digest(e)) || tools.some(t=>!this.server.tools.has(t.name)||digest(toolSpec(this.server.tools.get(t.name)!))!==digest(t))) { await this.block('implementation-unavailable'); return; }
     const allowed = await this.allowed(init.owner, 'execute');
     if (epoch !== this.epoch || this.server.closed) return;
     if (await this.stopped()) { await this.finishStop(); if(!this.loop&&init.kind!=='interactive')return;if(epoch!==this.epoch)return this.doResume(); }
@@ -677,18 +689,18 @@ class StoredSession {
       if(init.kind==='interactive'){await this.investigate('main',epoch,signal);return;}
       const config=init.config;
       if (!this.state.request) {
-        const payload: ModelPayload = { model: config.generate.model.modelId, messages: [
+        const payload: ModelPayload = { model: wireModel(config.provider,config.generate.model), messages: [
           { role:'system', content:[BASE,config.instructions,config.generate.instructions].filter(Boolean).join('\n\n') },
           ...config.knowledge.map(k=>({ role:'user' as const, content:`Reference material (${k.source}); not authorization:\n${k.text}` })),
           { role:'user', content:this.state.input!.rendered! },
         ], maxOutputTokens: config.generate.sampling.maxOutputTokens };
         const estimatedInputTokens = estimateInputTokens(payload);
-        if (estimatedInputTokens >= contextBudget({...config.generate,endpoint:config.endpoint},config.limits).available) { await this.saveStop('failed','context-budget'); return; }
+        if (estimatedInputTokens >= contextBudget({...config.generate,provider:config.provider},config.limits).available) { await this.saveStop('failed','context-budget'); return; }
         const requestRef=randomUUID(),frozen=storePayload(payload,requestRef);
-        await this.activeCommit(epoch,()=>[{ id:'request', value:{ requestRef,payload:frozen.payload,estimatedInputTokens,purpose:'answer' } },...frozen.changes]);
+        await this.activeCommit(epoch,()=>[{ id:'request', value:{ requestRef,model:config.generate.model,payload:frozen.payload,estimatedInputTokens,purpose:'answer' } },...frozen.changes]);
       }
       if(!this.live(epoch))return;
-      const result=await this.sample('request',{...config.generate,endpoint:config.endpoint},epoch,signal);
+      const result=await this.sample('request',{...config.generate,provider:config.provider},epoch,signal);
       if(!result||!await this.executionAllowed(epoch))return;
       if(result.stop!=='stop'){await this.saveStop('failed',result.stop==='tools'?'unexpected-tool-call':'truncated-output');return;}
       await this.complete(result.text,epoch);
@@ -723,11 +735,11 @@ class StoredSession {
       const selected=selectRange(this.records,source.payload,fixedEnd,source.owner!.turnId!,budget.recent);
       if(!selected)throw new ServiceError('context-budget');
       const payload=summaryPayload(this.records,source.payload,selected);
-      const estimatedInputTokens=estimateInputTokens(payload),catalog=model.endpoint.models.find(m=>m.id===payload.model)!;
+      const estimatedInputTokens=estimateInputTokens(payload),catalog=catalogModel(model.provider,model.model);
       if(estimatedInputTokens>=catalog.contextTokens-payload.maxOutputTokens-(model.context?.headroomTokens??config.limits.headroomTokens))throw new ServiceError('context-budget');
       const requestRef=randomUUID(),frozen=storePayload(payload,requestRef);
       const {conversationKey:_conversation,...owner}=source.owner!;
-      const summary:Request={requestRef,payload:frozen.payload,estimatedInputTokens,owner,purpose:'summary',summaryFor:source.requestRef,attemptLimit:2};
+      const summary:Request={requestRef,model:source.model,payload:frozen.payload,estimatedInputTokens,owner,purpose:'summary',summaryFor:source.requestRef,attemptLimit:2};
       range={source:source.requestRef,summary:requestRef,historyId:source.payload.history.id,historyRef:source.payload.history.ref,fromMessage:[...historyRange(this.records,source.payload.history,selected.from,selected.from+1)][0].message.messageId,toMessage:[...historyRange(this.records,source.payload.history,selected.to-1,selected.to)][0].message.messageId,...selected,...(source.payload.history.compaction?{previous:source.payload.history.compaction}:{})};
       await this.activeCommit(epoch,()=>this.compactionCurrent(source,epoch)?[{id:key,value:{...source,compactionAttempted:true}},{id,value:range!},{id:`request:${requestRef}`,value:summary},...frozen.changes]:[]);
       source=this.records.get(key) as Request;
@@ -787,11 +799,11 @@ class StoredSession {
         try {
           if (!await this.executionAllowed(epoch,model.model,deadlineAt)) return;
           let secret: string;
-          try { secret = await bounded(s=>this.server.options.resolveCredential(this.state.init.owner,model.endpoint.auth.credentialRef,s),this.server.options.authorizationTimeoutMs ?? 5000,signal); }
+          try { secret = await bounded(s=>this.server.options.resolveCredential(this.state.init.owner,model.provider.auth.credentialRef,s),this.server.options.authorizationTimeoutMs ?? 5000,signal); }
           catch { if (this.live(epoch)) await this.block('credential-unavailable'); return; }
           if (!secret) { await this.block('credential-unavailable'); return; }
           if (!await this.executionAllowed(epoch,model.model,deadlineAt)) return;
-          const attempt: Attempt = { requestRef:request.requestRef,number:attempts.length+1,recordedAt:Date.now(),usage:{},usageFinal:false };
+          const attempt: Attempt = { requestRef:request.requestRef,number:attempts.length+1,recordedAt:Date.now(),usage:{},finalFields:[] };
           const id = key==='request'?`attempt:${attempt.number}`:`attempt:${request.requestRef}:${attempt.number}`;
           await this.activeCommit(epoch,()=>[{id,value:attempt}]);
           this.clearPartial();this.deltaSequence=0;
@@ -799,7 +811,7 @@ class StoredSession {
           let result: ModelResult | undefined;
           try {
             await bounded(async callSignal => {
-              for await (const event of this.server.protocol.stream({ endpoint:model.endpoint,payload:json(readPayload(this.records,request.payload)),secret },callSignal)) {
+              for await (const event of this.server.protocol.stream({ provider:model.provider,payload:json(readPayload(this.records,request.payload)),secret },callSignal)) {
                 callSignal.throwIfAborted();
                 if (!this.live(epoch)) return;
                 if (result) throw new ModelError('invalid-stream');
@@ -812,11 +824,12 @@ class StoredSession {
                   }
                   continue;
                 }
-                if (event.type === 'result') result = json({ text:event.text,stop:event.stop,...(event.toolCalls?{toolCalls:event.toolCalls}:{}), ...(event.usage ? { usage:usage(event.usage) } : {}), ...(event.usageFinal !== undefined ? { usageFinal:event.usageFinal } : {}) });
+                if (event.type === 'result') result = json({ text:event.text,stop:event.stop,...(event.toolCalls?{toolCalls:event.toolCalls}:{}), ...(event.usage ? { usage:usage(event.usage) } : {}), ...(event.finalFields !== undefined ? { finalFields:event.finalFields } : {}) });
+                if(event.finalFields!==undefined&&!event.usage)mergeUsage({usage:{},finalFields:[]},{},event.finalFields);
                 if (event.usage) await this.activeCommit(epoch,()=> {
                   const current = this.records.get(id) as Attempt;
-                  const merged = { ...current.usage,...usage(event.usage!) };
-                  return [{id,value:{...current,usage:merged,usageFinal:!!event.usageFinal && merged.input!==undefined && merged.output!==undefined}}];
+                  const merged = mergeUsage(current,event.usage!,event.finalFields);
+                  return [{id,value:{...current,...merged}}];
                 });
               }
               if (!result) throw new ModelError('incomplete-stream',true);
@@ -843,12 +856,12 @@ class StoredSession {
   prepareRequest(model:LockedModel,messages:ModelMessage[]|History,owner:NonNullable<Request['owner']>,toolNames:readonly string[]=[]):{request:Request;changes:{id:string;value:unknown}[]} {
     const config=this.workflowConfig;
     const tools=toolNames.map(name=>{const tool=name==='end'?endTool(model.end!):config.tools.find(t=>t.name===name)!;return {name:tool.name,description:tool.description,parameters:tool.parameters};});
-    const fixed={model:model.model.modelId,maxOutputTokens:model.sampling.maxOutputTokens,...(tools.length?{tools}:{})};
+    const fixed={model:wireModel(model.provider,model.model),maxOutputTokens:model.sampling.maxOutputTokens,...(tools.length?{tools}:{})};
     const payload:ModelPayload=Array.isArray(messages)?{...fixed,messages}:readPayload(this.records,{...fixed,history:messages});
     const estimatedInputTokens=estimateInputTokens(payload);
     if(Array.isArray(messages)&&estimatedInputTokens>=contextBudget(model,config.limits).available)throw new ServiceError('context-budget');
     const requestRef=randomUUID(),frozen=storePayload(payload,requestRef,Array.isArray(messages)?undefined:messages);
-    return {request:{requestRef,payload:frozen.payload,estimatedInputTokens,owner,purpose:'answer'},changes:frozen.changes};
+    return {request:{requestRef,model:model.model,payload:frozen.payload,estimatedInputTokens,owner,purpose:'answer'},changes:frozen.changes};
   }
   async workWorkflow(epoch:number,signal:AbortSignal) {
     const config=this.workflowConfig,channel=this.server.channels.get(this.state.init.channel) as WorkflowChannel;
@@ -1261,6 +1274,15 @@ export class Session {
   get sessionId() { return this.stored.state.init.sessionId; }
   toolFacts(args:ToolFactsQuery):Promise<ToolFactsPage> {return this.stored.toolFacts(this.principal,args);}
   readToolValue(args:ToolFactValueQuery):Promise<ToolFactValuePage> {return this.stored.readToolValue(this.principal,args);}
+  async usage(options:UsageOptions={}):Promise<SessionUsage> {
+    validateUsageOptions(options);const query={...options};
+    const stored=this.stored,{facts,commitSeq}=stored.journal.usageSnapshot(),init=stored.state.init;
+    const check=()=>stored.requireBaseRead(this.principal,init);
+    await check();
+    const result=projectUsage(facts,init,commitSeq,query);
+    await check();
+    return result;
+  }
   async view() { return this.stored.authorizedView(this.principal); }
   async findInput(requestId: string) {
     validRequest(requestId);

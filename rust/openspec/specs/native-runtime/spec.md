@@ -205,3 +205,35 @@ Rust SHALL 固定已绑定 turn 的 input.turnId、requestId 与 submissionId；
 #### Scenario: 排队输入首次纳入与终态更新
 - **WHEN** 未绑定 turn 的合法输入首次纳入 turn，或原输入保存 parsed、状态与终态且身份不变
 - **THEN** 正常提交，后续冻结读取仍保留原 requestId/submissionId
+
+### Requirement: Rust 单 provider 目录与冻结目录 key
+
+Rust SHALL 用 ServerOptions.providers 装配唯一 provider 目录，角色 model 以完整字符串表达，并按首个斜线精确查找。请求 SHALL 保存原 selected key，协议 provider/payload/secret 的 payload.model 使用锁定 wire 映射；授权 SHALL 使用原完整 key。恢复 SHALL 沿现有完整配置和 implementation 身份核对，不新增兼容目录或当前目录反向推断。
+
+#### Scenario: 共享 wire 的多个目录项
+- **WHEN** 不同 provider 或同一 provider 的多个目录项发送相同 wire 名
+- **THEN** 请求、授权和后续统计保持各自保存的完整 key，含额外斜线的 model id 不截断
+
+#### Scenario: 同 key 更改 wire 配置
+- **WHEN** 重开服务改变相同 key 的 wire 映射或 provider 配置
+- **THEN** 原请求恢复按配置不匹配阻塞，获准只读仍保留原身份，不重新选择模型
+
+### Requirement: Rust 原 Attempt 的逐字段确认与统计快照
+
+Rust SHALL 复用 Attempt 保存 final_fields，按安全整数原子合并每个计量事件；已有最终确认不得降级或改值。请求出生的 selected key、purpose、owner 与 summaryFor SHALL 保持原归属。完整/写集/cold 采用相同持久约束，不保存累计统计账本。
+
+#### Scenario: 临时缓存观测与最终总量
+- **WHEN** input/output 最终确认而旧 cacheRead 仍临时，或非法分项确认到达
+- **THEN** 原子保存合法字段，非法事件保持旧值；总量与缓存样本按根合同各自计算
+
+### Requirement: Rust 完整 Records 的基础统计读取
+
+Session::usage SHALL 固定完整物理 Records/seq，再在锁外执行当前基础 read 授权及交付复核，覆盖所有分支和 loop 轮。调查 SHALL 绑定原 requestId 与公开 ref，分组排序、null/zero、checked_add 溢出及 HTTP 错误遵守根 usage 合同。
+
+#### Scenario: 授权等待期间新计量提交
+- **WHEN** 查询已经捕获原 Arc 快照，等待授权期间当前 attempt 继续提交
+- **THEN** 本响应保持原记录与 commitSeq，下一次可见新值；失权或关闭仍拒绝交付
+
+#### Scenario: 仅模型或正文来源不可用
+- **WHEN** 当前主体基础读取权成立而旧目录、实现、凭证或正文来源不可用
+- **THEN** SDK 可打开句柄并读取数字；正文接口继续独立核对其来源，不为数字查询恢复业务

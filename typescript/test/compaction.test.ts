@@ -16,7 +16,7 @@ test('blocking compaction preserves exact inputs, recent raw history and frozen 
   const f=await compactSetup(t,{protocol:{async *stream(r){
     if(!isSummary(r.payload)&&r.payload.messages.at(-1)?.content==='question 6; keep this exact constraint'&&!overflowed){overflowed=true;throw new ModelError('context-overflow');}
     (isSummary(r.payload)?summaries:answers).push(r.payload);
-    yield {type:'result',text:isSummary(r.payload)?summaryText:longAnswer,stop:'stop',usage:{input:123,output:45},usageFinal:true};
+    yield {type:'result',text:isSummary(r.payload)?summaryText:longAnswer,stop:'stop',usage:{input:123,output:45},finalFields:['input', 'output']};
   }}});
   const s=await f.create();await seed(s,8);
   assert.ok(summaries.length>=2);
@@ -39,7 +39,13 @@ test('blocking compaction preserves exact inputs, recent raw history and frozen 
     assert.ok(!JSON.stringify(readPayload(records,source.payload)).includes('question 7; keep this exact constraint'));
     assert.equal(records.get(`request:${range.summary}`).purpose,'summary');
   }
-  assert.ok(values(records,'attempt:').filter(attempt=>compactions.some(range=>attempt.requestRef===range.summary)).every(attempt=>attempt.usage.input===123&&attempt.usageFinal));
+  assert.ok(values(records,'attempt:').filter(attempt=>compactions.some(range=>attempt.requestRef===range.summary)).every(attempt=>attempt.usage.input===123&&attempt.finalFields.includes('input')));
+  const usage=await s.usage();assert.equal(usage.byPurpose.find(row=>row.purpose==='summary')!.usage.attempts,summaries.length);
+  assert.equal(usage.totals.attempts,answers.length+summaries.length+1); // one registered provider overflow
+  assert.equal(usage.totals.tokens.input.observed,123*(answers.length+summaries.length));
+  const scopes=await Promise.all(Array.from({length:8},(_,index)=>s.usage({requestId:`q${index}`})));
+  assert.equal(scopes.reduce((total,scope)=>total+scope.totals.attempts,0),usage.totals.attempts);
+
 });
 
 test('summary errors retry only within their own two attempts and do not spend the reserved answer attempt',async t=>{
@@ -119,7 +125,7 @@ test('an oversized summary source fails before sampling and never recursively su
 test('keepRecentTokens is validated against each role input budget at assembly',async t=>{
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-budget-config-'));t.after(()=>rm(dataDir,{recursive:true,force:true}));
   for(const keepRecentTokens of [0,4744,5000]) {
-    await assert.rejects(async()=>createAgentServer({dataDir,implementationHash:'a'.repeat(64),endpoints:[compactEndpoint],channels:[defineInteractiveChannel({name:'investigation',version:'1',conversation:{...role,context:{headroomTokens:0,keepRecentTokens}}})],authorize:()=>true,resolveCredential:()=> 'test'}));
+    await assert.rejects(async()=>createAgentServer({dataDir,implementationHash:'a'.repeat(64),providers:[compactEndpoint],channels:[defineInteractiveChannel({name:'investigation',version:'1',conversation:{...role,context:{headroomTokens:0,keepRecentTokens}}})],authorize:()=>true,resolveCredential:()=> 'test'}));
   }
 });
 
@@ -128,7 +134,7 @@ test('workflow tool investigation compacts only closed call/receipt groups and r
   const task='internal investigation task; retain this exact scope';
   const channel=defineWorkflowChannel({name:'investigation',version:'1',tools:['query'],execute:{roles:{worker:{...role,tools:['query'],context:{headroomTokens:0,keepRecentTokens:500}}},initial:()=>null,async advance(_c,ctx){const r=await ctx.investigate('case','worker',task);if(r.status==='completed')await ctx.finish(('value' in r.candidate?(r.candidate.value as {text:string}).text:''));}},readOutput:t=>t});
   const sent:ModelPayload[]=[];
-  const f=await setup(t,{channels:[channel],endpoints:[compactEndpoint],tools:[defineTool({...query(),execute:()=>({data:'evidence '+ 'x'.repeat(3500)})})],protocol:{async *stream(r){
+  const f=await setup(t,{channels:[channel],providers:[compactEndpoint],tools:[defineTool({...query(),execute:()=>({data:'evidence '+ 'x'.repeat(3500)})})],protocol:{async *stream(r){
     sent.push(r.payload);
     if(isSummary(r.payload)){summaries++;yield {type:'result',text:summaryText+'\n[ref:call1]',stop:'stop'};return;}
     business++;
@@ -170,7 +176,7 @@ test('a complete replacement exactly at the input budget is rejected',async t=>{
 
 test('summary output reservation is capped at 4096 without changing the answer reservation',async t=>{
   let active=false,overflowed=false,limit=0;
-  const f=await compactSetup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',conversation:{...role,sampling:{maxOutputTokens:8192},context:{headroomTokens:0,keepRecentTokens:500}}})],endpoints:[{...compactEndpoint,models:[{id:'text',contextTokens:40000,maxOutputTokens:8192}]}],protocol:{async *stream(r){
+  const f=await compactSetup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',conversation:{...role,sampling:{maxOutputTokens:8192},context:{headroomTokens:0,keepRecentTokens:500}}})],providers:[{...compactEndpoint,models:[{id:'text',contextTokens:40000,maxOutputTokens:8192}]}],protocol:{async *stream(r){
     if(isSummary(r.payload)){limit=r.payload.maxOutputTokens;yield {type:'result',text:summaryText,stop:'stop'};return;}
     assert.equal(r.payload.maxOutputTokens,8192);
     if(active&&!overflowed){overflowed=true;throw new ModelError('context-overflow');}

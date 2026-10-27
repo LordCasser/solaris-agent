@@ -299,6 +299,10 @@ def check_interactive(language):
         assert client.call("POST", path + "/rewinds", 200, args) == receipt
         assert client.pages(path, "messages", branchId=branch_a, head=original_page["head"])[0] == original
         assert len(provider.calls) == count_before, "empty branch resumed without new input"
+        usage = client.call("GET", path + "/usage")
+        assert usage["totals"]["attempts"] == 4 and usage["totals"]["tokens"]["total"] == 128, usage
+        assert client.call("GET", path + "/usage?requestId=A3")["totals"]["tokens"]["total"] == 32
+        assert client.call("GET", path + "/usage?requestId=B4")["totals"]["tokens"]["total"] == 32
         return {"oldUsers": users(original), "newUsers": users(current), "calls": len(provider.calls),
                 "receiptKeys": sorted(receipt), "messageKeys": sorted(original_page), "safePointKeys": sorted(points["A1"])}
 
@@ -379,6 +383,8 @@ def check_workflow(language):
         assert client.call("GET", path + "/inputs/continued")["output"] == first["output"]
         assert client.call("GET", path + "/inputs/first")["output"] == first["output"]
         assert len(provider.calls) == count
+        usage = client.call("GET", path + "/usage")
+        assert usage["totals"]["attempts"] == count and usage["totals"]["tokens"]["total"] == 32 * count, usage
         return {"names": continued["output"]["names"], "text": continued["output"]["text"],
                 "calls": count, "safeKinds": sorted(point["kind"] for point in points), "continuationStable": True}
 
@@ -436,6 +442,11 @@ def check_compaction(language):
         assert client.pages(path, "messages", branchId=branch_a, head=old_page["head"])[0] == old
         assert client.pages(path, "messages", branchId=new_page["branchId"], head=new_page["head"])[0] == new_history
         assert len(provider.calls) == count
+        usage = client.call("GET", path + "/usage")
+        assert usage["totals"]["attempts"] == count, usage
+        assert usage["totals"]["incompleteAttempts"] == 3 and usage["totals"]["tokens"]["total"] is None, usage
+        assert usage["totals"]["tokens"]["input"]["finalAttempts"] == count - 3, usage
+        assert next(row for row in usage["byPurpose"] if row["purpose"] == "summary")["usage"]["attempts"] == len(provider.matching(is_summary))
         return {"rollingCompaction": True, "forkCompaction": True, "oldUsers": users(old), "newUsers": users(new_history), "reopenStable": True}
 
 

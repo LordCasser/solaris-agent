@@ -1,0 +1,161 @@
+# Token 与缓存统计增量
+
+共同 Schema：`usage-statistics@0.1.0`。依赖 model-catalog 的精确 provider/model 身份。
+
+## ADDED Requirements
+
+### Requirement: 完整 token 与可选分项
+
+归一 usage SHALL 使用五个可选非负安全整数：input 为完整输入，output 为完整输出，cacheRead/cacheWrite 为输入的读缓存/写缓存分项，reasoning 为输出内推理分项。总 token SHALL 仅计算 input+output，不再相加分项，不采用供应商含义不明的 total。字段缺失表示未知，明确报告的零才是已知零；估算、可见正文长度、缓存配置及请求耗时均不得代替实测计量。
+
+#### Scenario: 总量含缓存和 reasoning
+- **WHEN** 最终 input=100、output=20、cacheRead=60、cacheWrite=30、reasoning=5
+- **THEN** 总量为 120，缓存与 reasoning 单列，不算成 215；上下文输入仍为 100
+
+#### Scenario: 不同 wire 协议口径
+- **WHEN** 某协议的原 input 只包含未缓存部分，另一协议已经报告完整输入
+- **THEN** 适配器按已确认协议规则归一前者，后者不重复加缓存；无法确定完整值时保持未知，不凭字段相似推断
+
+#### Scenario: Chat Completions 报告缓存写入
+- **WHEN** usage.prompt_tokens_details.cache_write_tokens 有明确合法数值
+- **THEN** 映射为 cacheWrite；缺失时保持未知，不因为模型支持缓存或字段未出现而补零
+
+### Requirement: 逐字段最终确认
+
+每个 attempt SHALL 保存已观测 usage 和 finalFields，替换当前单一 usageFinal。finalFields 是五个计量字段的集合，重复名称不增加确认次数；只能标记本次事件带值且由协议确认最终的字段，不得按字段齐全、result/stop、HTTP 成功或业务完成推断。已保存的字段更新与确认信息 SHALL 同批提交；缺省 finalFields 表示本事件没有新增确认，不清除既有确认。
+
+最终 cacheRead/cacheWrite SHALL 依赖同批或既有最终 input，最终 reasoning SHALL 依赖最终 output，并各自不超过其所属总量。跨字段确认只约束最终值；临时分项可以等待较晚快照修正。不得全局假定缓存读写互斥或用相减公式补造缺失字段。
+
+#### Scenario: 最终总量未再次报告临时缓存值
+- **WHEN** 临时 usage 为 input=100/cacheRead=60，最终事件只带 input=100/output=20 并确认这两个字段
+- **THEN** 总量可最终确定为 120，cacheRead=60 保留为临时观测，不进入最终缓存命中率样本
+
+#### Scenario: 输出断流但输入已确认
+- **WHEN** 协议已明确最终确认 input/cacheRead，之后输出中断
+- **THEN** 保留其最终确认，output 按已有观测状态保存；不因业务失败抹掉输入或将缺失输出补零
+
+#### Scenario: Chat Completions 最终用量块
+- **WHEN** 流包含 choices 为空且 usage 有效的用量块，无论此前是否出现 finish_reason
+- **THEN** 适配器仅为该块实际报告的字段标记最终；仅有 finish_reason、DONE 或业务结果不确认此前临时值
+
+#### Scenario: 临时分项大于最终总量
+- **WHEN** 已保存临时 cacheRead=200，随后只确认最终 input=100
+- **THEN** 允许 input 完成而 cacheRead 仍临时；后续尝试把 200 标最终须拒绝，合法较晚值可以修正这个尚未确认的分项
+
+### Requirement: 累计快照更新与最终值幂等
+
+同一 attempt 的 usage SHALL 按字段更新累计快照，省略字段保留，不逐事件相加、不强制取最大值。已最终确认字段相同值重报 SHALL 幂等且不降级；不同值重报、无值确认、未知计量字段、负数/非整数/超精度值或不满足最终分项约束的事件 SHALL 整次拒绝为 invalid-usage，保持此前已提交事实。JSON 数字 1、1.0 与 1e0 表示同一整数，不按序列化形式区分。非法计量不允许改写已有业务终态。
+
+#### Scenario: 重复流快照与最终修正
+- **WHEN** 同一 attempt 先报告临时 output=12、再次报告 12，最终确认 output=10
+- **THEN** 该 attempt 最终只计 10，不计 34，不用 max 保留 12
+
+#### Scenario: 最终值冲突
+- **WHEN** output=10 已最终保存，随后又声称同一 attempt 的最终 output=11
+- **THEN** 拒绝冲突更新，不覆盖 10，不新增 attempt 伪装为合法计量
+
+### Requirement: 原 attempt 是唯一统计事实
+
+统计 SHALL 按 session 内 requestRef/attempt 身份各计一次，使用原请求冻结的 provider/model、purpose 和执行归属。重发建立新的 attempt；重复读取、回执丢失后重开和同一累计事件重报不新增消耗。失败、取消、截断或业务校验失败仍保留已提交计量。登记数量不证明 provider 收到或收费，缺失计量不得自动补零或触发重发。
+
+#### Scenario: 重试与重新查询
+- **WHEN** 第一次 attempt 失败并有用量，第二次成功，随后重复查询和重启
+- **THEN** 聚合两次真实登记的各自已知值，查询和恢复重放不产生第三次消耗；未报字段继续未知
+
+#### Scenario: 完整写入后响应丢失
+- **WHEN** usage 批次已保存但进程在发布或返回前退出
+- **THEN** 重开只读取原 attempt 的一次已提交值；半行未完成时按原只读边界保留此前事实，不为统计修复或执行
+
+#### Scenario: rewind 保留实际消耗
+- **WHEN** session 在已消耗的分支上 rewind 并在新分支执行，随后查询 session 总量
+- **THEN** 包含所有物理分支已登记的 attempt，祖先继承不新增消耗，旧分支冻结不减少消耗；不只统计当前分支
+
+### Requirement: 父子与轮次归属
+
+session 范围 SHALL 包含所有已登记的主处理、直接请求、调查、摘要和 loop 各轮 attempt。输入范围 SHALL 由该输入的已纳入执行关系确定；调查范围 SHALL 同时绑定外部 requestId 与 investigationRef，避免不同轮同名引用串用。摘要归属被服务请求的原输入/turn/调查，保留独立 requestRef 与 summary 用途。
+
+父范围 SHALL 直接从该范围的唯一 attempt 集合计算，不再追加子范围小计。同一 turn 关联多个输入时，输入范围可重叠，不能将这些视图相加为 session 总量。未纳入的 queued/discarded 输入 SHALL 返回空执行统计。
+
+#### Scenario: loop 两轮有同名调查
+- **WHEN** 两个轮次均使用局部调查名 scan，分别使用不同 provider/model
+- **THEN** session 总量包含两轮，指定 requestId 与实际返回的 investigationRef 只统计该轮；不得仅扫描当前活动轮、接受局部名作为别名或跨轮合并
+
+#### Scenario: 调查包含摘要
+- **WHEN** 父 workflow 包含调查的 answer attempt 及该调查的 summary attempt
+- **THEN** 父输入与调查范围各可看到对应两次调用，session 仅计这两个 attempt；purpose 分组分别归 answer 和 summary，不额外加 child 小计
+
+### Requirement: 字段覆盖与精确总量
+
+每个统计值 SHALL 包含 attempts、incompleteAttempts、tokens、cache。tokens 的 input/output/cacheRead/cacheWrite/reasoning 各为 `{observed,reportedAttempts,finalAttempts}`；observed 为所有已报告值之和，可能包含临时值。attempts>0 而某字段从未报告时 observed=null；空范围为 0。finalAttempts 只统计最终确认的该字段；未知和临时数量分别由 attempts-reportedAttempts 和 reportedAttempts-finalAttempts 得到。
+
+incompleteAttempts SHALL 统计 input 或 output 尚未最终已知的 attempt。tokens.total 仅在其为零时返回 input+output，否则 null；可选分项未知不使完整总量失效。所有数字求和 SHALL 保持非负安全整数精度；超出 9007199254740991 时返回 503 usage-overflow，不舍入、饱和或忽略部分记录。
+
+#### Scenario: 空范围与全未知范围
+- **WHEN** 范围没有 attempt，或有一个 attempt 但未报告任何计量
+- **THEN** 前者所有 observed 和 total 为 0、计数为 0；后者所有 observed 和 total 为 null、attempts=1、incompleteAttempts=1
+
+#### Scenario: 总量完整而缓存未知
+- **WHEN** 所有 attempt 的 input/output 最终已知，但没有 cacheWrite
+- **THEN** total 返回完整值、incompleteAttempts=0，cacheWrite.observed=null 且 finalAttempts=0，不伪造写缓存为零
+
+### Requirement: 缓存命中率及覆盖
+
+cache SHALL 返回 eligibleAttempts、eligibleInputTokens、hitTokens、hitRate、attemptCoverage、inputCoverage、nonReadInputTokens。样本仅包含 input/cacheRead 同时最终已知的 attempt；eligibleInputTokens 与 hitTokens 为该样本的 input/cacheRead 总和，hitRate=hitTokens/eligibleInputTokens。eligibleInputTokens=0 时 hitRate=null。
+
+attemptCoverage=eligibleAttempts/attempts，attempts=0 时为 null。inputCoverage 仅在全部 attempt 的 input 最终已知且其总和大于零时返回 eligibleInputTokens/全部 input，否则 null。比率为 0–1，不在服务端格式化百分比。nonReadInputTokens 只在全部 input/cacheRead 最终已知时返回 input-cacheRead 总和，空范围为 0，否则 null；它包含缓存写入。读写未知独立处理，cacheWrite 未知不抹掉可计算 read 比率。
+
+#### Scenario: 未知缓存不能稀释命中率
+- **WHEN** 两次最终 input 分别为 100 和 900，第一次最终 cacheRead=90，第二次未报告
+- **THEN** hitRate=0.9、attemptCoverage=0.5、inputCoverage=0.1、eligibleAttempts=1、eligibleInputTokens=100、hitTokens=90，nonReadInputTokens=null
+
+#### Scenario: 明确报告零命中
+- **WHEN** 上例第二次也最终确认 cacheRead=0
+- **THEN** hitRate=0.09，两种 coverage 均为 1，nonReadInputTokens=910；零命中仍是完整观测
+
+#### Scenario: 已知零输入
+- **WHEN** 唯一 attempt 最终 input=0/cacheRead=0
+- **THEN** eligibleAttempts=1、attemptCoverage=1，hitRate 和 inputCoverage 为 null，不用零除结果或任意默认百分比
+
+### Requirement: 固定模型与用途分组
+
+byModel 和 byPurpose SHALL 分别把同一范围的 attempt 完整且不重叠地划分；每组沿用相同统计值。模型使用冻结的完整 provider/model，禁止用 wire 响应 model 或当前目录改名；用途使用原请求保存的实际用途。每个维度的分子、分母及计数先求和再算比率，不平均各组比率，也不把两个维度相加。
+
+#### Scenario: 相同 wire model 的两项目录
+- **WHEN** a/shared 与 b/shared 分别消耗 300、150 个完整 token，响应均为 same-wire-model
+- **THEN** byModel 保留两行和各自消耗，totals=450，不出现响应别名组
+
+#### Scenario: 摘要与主请求用量
+- **WHEN** answer 与 summary 使用相同模型
+- **THEN** byModel 是一行，byPurpose 是两行，两个分组各自汇总都等于 totals；summary 不冒充额外业务输入或主 turn
+
+### Requirement: 共同 session usage 读取接口
+
+三语言 SHALL 提供同义 SDK 读取，以及 `GET /channels/{channel}/sessions/{sessionId}/usage`。可选参数为 requestId、investigationRef；investigationRef 必须同时提供 requestId。未指定时统计整个 session。不得接纳 from/to、branch、任意 groupBy 或其他未定义参数，也不为本增量实现全局 `/report`。
+
+响应 SHALL 为 `{scope,snapshot,totals,byModel,byPurpose}`：scope 含 channel、sessionId 及实际指定的 requestId/investigationRef；snapshot 为 `{commitSeq}`；totals 使用本规格的统计值；byModel 为 `{model,usage}` 数组，byPurpose 为 `{purpose,usage}` 数组，usage 与 totals 同形。只返回实际存在的组，按 key 的 UTF-8 字节序升序排列；空范围两组均为空数组。tokens 包含五个 Metric 和 total，cache 包含上述七个字段；不可知值显式为 null。
+
+#### Scenario: 四种 channel 查询同一统计形态
+- **WHEN** generation、workflow、interactive 或 loop session 已有调用，SDK 或 HTTP 查询同一范围
+- **THEN** 使用相同字段和数值口径，只由真实执行结构决定分组与计量；无调用的纯程序流程返回空范围统计
+
+#### Scenario: 查询范围错误
+- **WHEN** 未给 requestId 却给 investigationRef，或请求不存在/不属于指定输入的调查
+- **THEN** 前者返回 400 invalid-usage-scope，后者返回 404 usage-scope-not-found，不扩大到整个 session 作为兜底
+
+### Requirement: 统计读取的快照与当前授权
+
+服务 SHALL 一次固定完整 session 的已提交快照及 commitSeq，并在该快照中定位范围、请求与 attempt。读取和交付前检查当前主体归属与基础 session 读取权，基础 read 使用空 sources 且不附带 model；调查范围还须验证所属关系。HTTP 可以先通过公开 open 进行基础预检查，再在 SDK usage 入口固定快照并执行读取/交付授权；预检查不投影统计，也不构成该次查询的快照边界。该接口只投影身份、计量和关联，不展开/交付对话正文、解引用证据或额外读取附件、密钥，不要求旧业务实现或 BYOK 可运行，也不因统计而修复日志、resume 或调用模型。基础 JSONL 打开仍遵守原完整性校验，不跳过损坏行。
+
+权限拒绝 SHALL 返回 403，暂不可确认、归属/引用损坏或存储不可用 SHALL 沿既有 503；计量缺失按未知，不把损坏记录静默排除。查询中发生新提交不得混入该响应或升级它的 snapshot.commitSeq。
+
+#### Scenario: 授权等待期间计量更新
+- **WHEN** 已固定 seq=10 的快照，授权等待期间另一次提交把用量更新到 seq=11
+- **THEN** 本次所有行仍来自 seq=10 并标记 10；下一次查询可以读取 11
+
+#### Scenario: 缺少旧执行配置或正文附件
+- **WHEN** session 的统计记录完整、读取权成立，但旧实现不可运行或正文附件不可用
+- **THEN** 仍返回数字统计，不尝试恢复、加载正文或解析当前模型目录
+
+#### Scenario: 交付前撤权
+- **WHEN** 聚合完成后交付前当前 session 读取权被撤销
+- **THEN** 拒绝交付，不返回之前已计算的聚合，也不修改原业务状态

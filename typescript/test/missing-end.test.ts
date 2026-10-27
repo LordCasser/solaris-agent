@@ -98,7 +98,7 @@ for(const outcome of ['unknown','revoke','cancel','close','child-deadline'] as c
 
 test('correction history remains eligible for bounded compaction with frozen end instructions',async t=>{
   let business=0,summaries=0;const sent:ModelPayload[]=[];
-  const f=await setup(t,{channels:[investigation({compact:true})],endpoints:[compactEndpoint],protocol:{async *stream(r){
+  const f=await setup(t,{channels:[investigation({compact:true})],providers:[compactEndpoint],protocol:{async *stream(r){
     sent.push(r.payload);if(isSummary(r.payload)){summaries++;yield text(summaryText);return;}
     business++;yield business<=5?text('unsubmitted candidate '+ 'x'.repeat(3500)):endResult('done');
   }}});
@@ -116,7 +116,7 @@ test('loop investigations inherit ordinary-stop correction without adding an inp
 });
 
 test('correction history counts toward the next complete context budget without extra sampling',async t=>{
-  let samples=0;const f=await setup(t,{channels:[investigation({compact:true})],endpoints:[compactEndpoint],protocol:{async *stream(){samples++;yield text('x'.repeat(16_000));}}});
+  let samples=0;const f=await setup(t,{channels:[investigation({compact:true})],providers:[compactEndpoint],protocol:{async *stream(){samples++;yield text('x'.repeat(16_000));}}});
   const s=await f.create();assert.deepEqual(await(await s.submit({branchId:'main',requestId:'q',content:'scope'})).wait(),{status:'failed',code:'context-budget'});assert.equal(samples,1);
   const records=await f.records(s.sessionId),c=records.get('conversation:child');
   assert.equal(c.turn.modelCalls,2);assert.equal(values(records,'message:').filter(m=>m.content===feedback).length,1);assert.equal(values(records,'call:').length,0);

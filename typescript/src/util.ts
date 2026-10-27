@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Json, Usage } from './types.js';
+import type { Json, Usage, UsageField } from './types.js';
 
 export class ServiceError extends Error {
   constructor(readonly code: string, readonly status = 400) { super(code); }
@@ -44,6 +44,7 @@ export function validRequest(id: string): void {
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_.-]{1,128}$/.test(id) || id === '.' || id === '..') throw new ServiceError('invalid-request-id');
 }
 export function usage(value: Usage): Usage {
+  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(field=>!usageFields.includes(field as UsageField)))throw new ModelError('invalid-usage');
   const result: Usage = {};
   for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning'] as const) {
     const n = value[key];
@@ -53,6 +54,15 @@ export function usage(value: Usage): Usage {
     }
   }
   return result;
+}
+export const usageFields:readonly UsageField[]=['input','output','cacheRead','cacheWrite','reasoning'];
+export function mergeUsage(previous:{usage:Usage;finalFields:readonly UsageField[]},value:Usage,finalFields:readonly UsageField[]=[]):{usage:Usage;finalFields:UsageField[]} {
+  const next=usage(value);
+  if(!Array.isArray(finalFields)||finalFields.some((field:UsageField)=>!usageFields.includes(field)||next[field]===undefined))throw new ModelError('invalid-usage');
+  for(const field of previous.finalFields)if(next[field]!==undefined&&next[field]!==previous.usage[field])throw new ModelError('invalid-usage');
+  const merged={...previous.usage,...next},final=usageFields.filter(field=>previous.finalFields.includes(field)||finalFields.includes(field));
+  for(const [part,total] of [['cacheRead','input'],['cacheWrite','input'],['reasoning','output']] as const)if(final.includes(part)&&(!final.includes(total)||merged[part]!>merged[total]!))throw new ModelError('invalid-usage');
+  return {usage:merged,finalFields:final};
 }
 export function digest(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
 // A conservative artifact hash: include the service build, business modules and lockfile.

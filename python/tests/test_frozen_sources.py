@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import pytest
 
+from journal_fixtures import request_record
 from solaris_agent.core import _validate
 from solaris_agent.errors import ServiceError
 from solaris_agent.history import read_payload
@@ -19,9 +20,10 @@ def nohead_records():
         "message:h:0": {"role": "user", "content": "original", "turnId": "t"},
         "input:original": {"requestId": "original", "submissionId": "original-submission", "turnId": "t",
                            "content": "original", "acceptedAt": 1, "deadlineAt": 2},
-        "request:summary": {"payload": {"history": {"id": "h", "count": 1}}, "result": {"text": "saved summary"}},
+        "request:source": request_record("source", {"history": {"id": "h", "count": 1}}, submission="original-submission"),
+        "request:summary": request_record("summary", {"history": {"id": "h", "count": 1}}, submission="original-submission", purpose="summary", summary_for="source", result={"text": "saved summary"}),
         "compaction:span": {"historyId": "h", "from": 0, "to": 1, "summary": "summary", "replacement": "frozen"},
-        "request:frozen": {"payload": {"history": {"id": "h", "count": 1, "compaction": "span"}}},
+        "request:frozen": request_record("frozen", {"history": {"id": "h", "count": 1, "compaction": "span"}}, submission="original-submission"),
     }
 
 
@@ -231,8 +233,8 @@ def test_adoption_keeps_sources_fixed_through_repeated_cancellation_and_close(tm
         snapshot, seq = stored.records.copy(), stored.journal.seq
         projected = read_payload(snapshot, frozen)
         c = stored.records["conversation:main"]
-        candidate = dict(payload=dict(model="m", maxOutputTokens=128,
-            history={**stored.model_history(c), "compaction": "pending"}))
+        candidate = {**stored.records["request:replacement"], "requestRef": "adopted", "payload": dict(model="text", maxOutputTokens=128,
+            history={**stored.model_history(c), "compaction": "pending"})}
         changes = [dict(id="compaction:pending", value={**pending, "replacement": "adopted"}),
                    dict(id="request:adopted", value=candidate), dict(id="conversation:main", value={**c, "compaction": "pending"})]
         entered, release = threading.Event(), threading.Event()

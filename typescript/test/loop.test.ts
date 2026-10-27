@@ -198,3 +198,22 @@ test('confirmed revocation ends the round and only explicit resume permits a fut
   await until(async()=> (await s.view()).latestInput?.source==='schedule'&&(await s.view()).latestInput?.status==='completed');
   assert.equal((await first.wait()).status,'failed');await s.abort();
 });
+
+test('usage includes every loop round while requestId binds reused investigation references',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:anchor});
+  let samples=0;
+  const f=await setup(t,{channels:[loop({execute:{roles:{analyst:role},initial:()=>null,async advance(_,ctx){
+    const answer=await ctx.investigate('scan','analyst','fixed');if(answer.status==='completed')await ctx.finish('done');
+  }}})],protocol:{async *stream(){samples++;yield {type:'result',stop:'tools',text:'',toolCalls:[{id:`end-${samples}`,name:'end',arguments:'{"text":"answer"}'}],usage:{input:samples===1?100:900,output:10,...(samples===1?{cacheRead:90}:{})},finalFields:samples===1?['input','output','cacheRead']:['input','output']};}}});
+  const session=await f.create();await(await session.submit({requestId:'start',content:'fixed'})).wait();
+  await until(async()=>!(await f.core.sessions.get(`investigation/${session.sessionId}`))!.job);
+  t.mock.timers.tick(interval);await until(async()=>(await session.listInputs()).items.length===2&&(await session.view()).latestInput?.status==='completed');
+  const list=(await session.listInputs()).items,all=await session.usage();
+  assert.equal(all.totals.attempts,2);assert.equal(all.totals.tokens.total,1020);assert.equal(all.totals.cache.hitRate,.9);assert.equal(all.totals.cache.inputCoverage,.1);
+  for(const [index,input] of list.entries()) {
+    const scoped=await session.usage({requestId:input.requestId,investigationRef:'conversation:scan'});
+    assert.equal(scoped.totals.attempts,1);assert.equal(scoped.totals.tokens.input.observed,index?900:100);
+    assert.deepEqual(scoped.totals,(await session.usage({requestId:input.requestId})).totals);
+  }
+  await session.abort();
+});

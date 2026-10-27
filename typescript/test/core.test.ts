@@ -8,18 +8,18 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createAgentServer, defineGenerationChannel, ModelError } from '../src/index.js';
 import type { ServerOptions, AgentServer } from '../src/core.js';
-import type { Endpoint, EndpointProtocol, ModelEvent, ModelRequest, Principal } from '../src/types.js';
+import type { Provider, ProviderProtocol, ModelEvent, ModelRequest, Principal } from '../src/types.js';
 
 const owner:Principal={namespace:'test',id:'a',scope:'team'};
 const other:Principal={namespace:'test',id:'b',scope:'team'};
 const hash='a'.repeat(64);
-const endpoint:Endpoint={id:'primary',type:'chat-completions',baseUrl:'https://example.invalid/v1',auth:{scheme:'bearer',credentialRef:'key'},models:[{id:'text',contextTokens:8192,maxOutputTokens:1024}]};
-const makeChannel=(extra:Record<string,unknown>={})=>defineGenerationChannel({name:'text',version:'1',knowledge:[{source:'manual',text:'Fixed knowledge'}],generate:{model:{endpoint:'primary',modelId:'text'},instructions:'Original instructions',sampling:{maxOutputTokens:256}},readOutput:(text:string)=>{if(!text.trim())throw 0;return {text};},...extra});
-const success:EndpointProtocol={async *stream(){yield {type:'result',text:'answer',stop:'stop'};}};
+const provider:Provider={id:'primary',type:'chat-completions',baseUrl:'https://example.invalid/v1',auth:{scheme:'bearer',credentialRef:'key'},models:[{id:'text',contextTokens:8192,maxOutputTokens:1024}]};
+const makeChannel=(extra:Record<string,unknown>={})=>defineGenerationChannel({name:'text',version:'1',knowledge:[{source:'manual',text:'Fixed knowledge'}],generate:{model:'primary/text',instructions:'Original instructions',sampling:{maxOutputTokens:256}},readOutput:(text:string)=>{if(!text.trim())throw 0;return {text};},...extra});
+const success:ProviderProtocol={async *stream(){yield {type:'result',text:'answer',stop:'stop'};}};
 async function until(predicate:()=>boolean|Promise<boolean>) {for(let i=0;i<400;i++){if(await predicate())return;await delay(5);}throw new Error('Condition timed out');}
 async function setup(t:test.TestContext, options:Partial<ServerOptions>={}) {
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-core-'));
-  const defaults:ServerOptions={dataDir,channels:[makeChannel()],endpoints:[endpoint],implementationHash:hash,authorize:()=>true,resolveCredential:()=> 'not-a-real-secret',protocol:success,...options};
+  const defaults:ServerOptions={dataDir,channels:[makeChannel()],providers:[provider],implementationHash:hash,authorize:()=>true,resolveCredential:()=> 'not-a-real-secret',protocol:success,...options};
   const servers:AgentServer[]=[];
   async function open(overrides:Partial<ServerOptions>={}) {const server=await createAgentServer({...defaults,...overrides});servers.push(server);return server;}
   const core=await open();
@@ -31,7 +31,7 @@ function deferred() {let resolve!:()=>void;const promise=new Promise<void>(r=>re
 
 test('one durable generation; duplicate IDs and normal reads do not resample',async t=>{
   let calls=0,parses=0;
-  const {core,dataDir}=await setup(t,{channels:[makeChannel({parseInput:(value:unknown)=>{parses++;return String(value);}})],protocol:{async *stream(){calls++;yield {type:'usage',usage:{input:11,output:1}};yield {type:'usage',usage:{input:11,output:5},usageFinal:true};yield {type:'result',text:'ok',stop:'stop',usage:{input:11,output:5},usageFinal:true};}}});
+  const {core,dataDir}=await setup(t,{channels:[makeChannel({parseInput:(value:unknown)=>{parses++;return String(value);}})],protocol:{async *stream(){calls++;yield {type:'usage',usage:{input:11,output:1}};yield {type:'usage',usage:{input:11,output:5},finalFields:['input', 'output']};yield {type:'result',text:'ok',stop:'stop',usage:{input:11,output:5},finalFields:['input', 'output']};}}});
   const session=await create(core);
   const receipt=await session.submit({requestId:'q1',content:'hello'});
   assert.equal(receipt.input?.status,'accepted');
@@ -43,7 +43,7 @@ test('one durable generation; duplicate IDs and normal reads do not resample',as
   const lines=(await readFile(join(dataDir,'text','sessions',session.sessionId,'main.jsonl'),'utf8')).trim().split('\n').map(s=>JSON.parse(s));
   const attempts=lines.flatMap(row=>row.changes).filter(change=>change.id==='attempt:1');
   assert.deepEqual(attempts.at(-1).value.usage,{input:11,output:5});
-  assert.equal(attempts.at(-1).value.usageFinal,true);
+  assert.deepEqual(attempts.at(-1).value.finalFields,['input','output']);
   assert.equal(new Set(attempts.map(a=>a.value.recordedAt)).size,1);
   assert.ok(!JSON.stringify(lines).includes('not-a-real-secret'));
 });
@@ -164,7 +164,7 @@ test('missing implementation blocks execution but allows generic cancellation an
   const started=deferred();
   const {core,open}=await setup(t,{protocol:{async *stream(_request,signal){started.resolve();await new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));}}});
   const session=await create(core);await session.submit({requestId:'q',content:'x'});await started.promise;await core.close();
-  const restored=await open({channels:[],endpoints:[],implementationHash:'b'.repeat(64),resolveCredential:()=>{throw new Error('must not resolve');}});await restored.recover();
+  const restored=await open({channels:[],providers:[],implementationHash:'b'.repeat(64),resolveCredential:()=>{throw new Error('must not resolve');}});await restored.recover();
   const handle=await restored.openSession({channel:'text',sessionId:session.sessionId,principal:owner});
   assert.equal((await handle.findInput('q'))?.status,'blocked');assert.equal((await handle.abort()).status,'cancelled');await handle.resume();assert.equal((await handle.findInput('q'))?.status,'cancelled');
 });
@@ -176,14 +176,14 @@ test('deadlines keep advancing while blocked and win over later manual cancellat
   assert.deepEqual(await receipt.wait(),{status:'cancelled',code:'deadline'});execute=true;await session.abort();await session.resume();assert.equal((await session.findInput('q'))?.error?.code,'deadline');
 });
 
-test('replacing a channel endpoint blocks old work without preventing cancellation',async t=>{
+test('replacing a channel provider blocks old work without preventing cancellation',async t=>{
   const started=deferred();
   const {core,open}=await setup(t,{protocol:{async *stream(_request,signal){started.resolve();await new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));}}});
   const session=await create(core);await session.submit({requestId:'q',content:'x'});await started.promise;await core.close();
   const restored=await open({
-    endpoints:[{...endpoint,id:'replacement'}],
-    channels:[makeChannel({generate:{model:{endpoint:'replacement',modelId:'text'},instructions:'New default',sampling:{maxOutputTokens:256}}})],
-    resolveCredential:()=>{throw new Error('old work must not use the new endpoint');},
+    providers:[{...provider,id:'replacement'}],
+    channels:[makeChannel({generate:{model:'replacement/text',instructions:'New default',sampling:{maxOutputTokens:256}}})],
+    resolveCredential:()=>{throw new Error('old work must not use the new provider');},
   });
   await restored.recover();
   const handle=await restored.openSession({channel:'text',sessionId:session.sessionId,principal:owner});
@@ -213,7 +213,7 @@ test('SIGKILL after durable attempt registration resumes under a new process own
   const started=await Promise.race([once(child,'message'),once(child,'exit').then(()=>{throw new Error('child exited before checkpoint');})]);
   assert.deepEqual(started[0],{started:true});const exit=once(child,'exit');child.kill('SIGKILL');await exit;
   let calls=0;
-  const core=await createAgentServer({dataDir,channels:[makeChannel()],endpoints:[endpoint],implementationHash:hash,authorize:()=>true,resolveCredential:()=> 'test',protocol:{async *stream(){calls++;yield {type:'result',text:'recovered',stop:'stop'};}}});
+  const core=await createAgentServer({dataDir,channels:[makeChannel()],providers:[provider],implementationHash:hash,authorize:()=>true,resolveCredential:()=> 'test',protocol:{async *stream(){calls++;yield {type:'result',text:'recovered',stop:'stop'};}}});
   t.after(()=>core.close());await core.recover();
   const session=await core.openSession({channel:'text',sessionId,principal:owner});assert.equal((await session.submission('q').wait()).status,'completed');assert.equal(calls,1);
   const rows=(await readFile(join(dataDir,'text','sessions',sessionId,'main.jsonl'),'utf8')).trim().split('\n').map(s=>JSON.parse(s));
@@ -249,8 +249,8 @@ test('completed output and unknown usage remain readable without old code or cre
   await(await session.submit({requestId:'q',content:'x'})).wait();await core.close();
   const rows=(await readFile(join(dataDir,'text','sessions',session.sessionId,'main.jsonl'),'utf8')).trim().split('\n').map(s=>JSON.parse(s));
   const attempt=rows.flatMap(row=>row.changes).filter(c=>c.id==='attempt:1').at(-1).value;
-  assert.deepEqual(attempt.usage,{});assert.equal(attempt.usageFinal,false);
-  const restored=await open({channels:[],endpoints:[],implementationHash:'b'.repeat(64),resolveCredential:()=>{throw new Error('must not resolve');}});
+  assert.deepEqual(attempt.usage,{});assert.deepEqual(attempt.finalFields,[]);
+  const restored=await open({channels:[],providers:[],implementationHash:'b'.repeat(64),resolveCredential:()=>{throw new Error('must not resolve');}});
   await restored.recover();const handle=await restored.openSession({channel:'text',sessionId:session.sessionId,principal:owner});
   assert.deepEqual(await handle.submission('q').wait(),{status:'completed',output:{text:'answer'}});
 });
@@ -259,7 +259,7 @@ test('generation configuration rejects tool and later-stage capabilities',()=>{
   for(const field of ['tools','skills','communication','delegateTargets']) {
     assert.throws(()=>makeChannel({[field]:[]}),/unsupported-configuration/);
   }
-  assert.throws(()=>defineGenerationChannel({name:'bad',version:'1',generate:{model:{endpoint:'primary',modelId:'text'},instructions:'',sampling:{maxOutputTokens:20},tools:[]} as any,readOutput:text=>text}),/unsupported-configuration/);
+  assert.throws(()=>defineGenerationChannel({name:'bad',version:'1',generate:{model:'primary/text',instructions:'',sampling:{maxOutputTokens:20},tools:[]} as any,readOutput:text=>text}),/unsupported-configuration/);
 });
 
 test('closed server handles cannot cancel work owned by a reopened server',async t=>{
@@ -337,7 +337,7 @@ test('concurrent server close calls wait for the same storage shutdown',async t=
 
 test('a failed journal close does not skip other sessions and repeated close reports the failure',async t=>{
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-close-'));
-  const options:ServerOptions={dataDir,channels:[makeChannel()],endpoints:[endpoint],implementationHash:hash,authorize:()=>true,resolveCredential:()=> 'secret',protocol:success};
+  const options:ServerOptions={dataDir,channels:[makeChannel()],providers:[provider],implementationHash:hash,authorize:()=>true,resolveCredential:()=> 'secret',protocol:success};
   const core=await createAgentServer(options);
   t.after(async()=>{await core.close().catch(()=>{});await rm(dataDir,{recursive:true,force:true});});
   const first=await create(core),second=await create(core);

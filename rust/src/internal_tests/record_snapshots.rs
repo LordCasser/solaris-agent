@@ -39,7 +39,7 @@ fn long_history_snapshots_share_bodies_and_keep_old_versions_after_commit_and_re
         })
         .collect::<Vec<_>>();
     let payload = json!({"model":"frozen","history":{"id":"main","count":128}});
-    changes.push(("request:frozen".into(), json!({"payload":payload})));
+    changes.push(("request:frozen".into(), json!({"requestRef":"frozen","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":payload})));
     changes.push(("status".into(), json!({"state":"working"})));
     journal.commit(changes).unwrap();
 

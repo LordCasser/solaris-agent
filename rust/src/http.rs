@@ -66,7 +66,7 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
         (Some(_), None, _, _) => &[Method::GET, Method::PUT],
         (Some(_), Some("inputs"), None, _) => &[Method::GET, Method::POST],
         (Some(_), Some("inputs"), Some(_), None | Some("events")) => &[Method::GET],
-        (Some(_), Some("messages"), None, None) => &[Method::GET],
+        (Some(_), Some("messages" | "usage"), None, None) => &[Method::GET],
         (Some(_), Some("cancellations" | "rewinds"), None, None) => &[Method::POST],
         (Some(_), Some("safe-points"), None, None) => &[Method::GET],
         _ => &[],
@@ -124,7 +124,21 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
         return Ok(response);
     }
 
-    let session = if resource == Some("cancellations") {
+    let session = if resource == Some("usage") {
+        if query
+            .keys()
+            .any(|key| !["requestId", "investigationRef"].contains(&key.as_str()))
+            || query.contains_key("investigationRef") && !query.contains_key("requestId")
+            || query.values().any(String::is_empty)
+            || url.query().map_or(0, |q| q.split('&').count()) != query.len()
+        {
+            return Err(Error::new("invalid-usage-scope", 400));
+        }
+        state
+            .core
+            .open_session(channel, session_id, principal.clone())
+            .await?
+    } else if resource == Some("cancellations") {
         state
             .core
             .open_with_access(channel, session_id, principal.clone(), "cancel")
@@ -142,6 +156,17 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
     };
     if resource.is_none() {
         return Ok(json_response(StatusCode::OK, session.view().await?));
+    }
+    if resource == Some("usage") {
+        return Ok(json_response(
+            StatusCode::OK,
+            session
+                .usage(crate::UsageOptions {
+                    request_id: query.get("requestId").cloned(),
+                    investigation_ref: query.get("investigationRef").cloned(),
+                })
+                .await?,
+        ));
     }
 
     if resource == Some("cancellations") {

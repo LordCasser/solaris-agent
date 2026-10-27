@@ -1,13 +1,14 @@
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Principal = { namespace: string; id: string; scope: string };
-export type ModelRef = { endpoint: string; modelId: string };
+export type ModelRef = string;
+export type UsageField = 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'reasoning';
 export type Usage = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; reasoning?: number };
-export type Endpoint = {
+export type Provider = {
   id: string;
   type: 'chat-completions';
   baseUrl: string;
   auth: { scheme: 'bearer' | 'x-api-key'; credentialRef: string };
-  models: { id: string; contextTokens: number; maxOutputTokens: number }[];
+  models: { id: string; wireModelId?: string; contextTokens: number; maxOutputTokens: number }[];
   outputLimitField?: 'max_completion_tokens' | 'max_tokens';
 };
 export type GenerationConfig<I extends Json = Json, O extends Json = Json> = {
@@ -91,10 +92,10 @@ export type ModelMessage =
   | { role: 'system' | 'user'; content: string }
   | { role: 'assistant'; content: string; toolCalls?: ModelToolCall[] }
   | { role: 'tool'; content: string; callId: string };
-export type ModelResult = { text: string; stop: 'stop' | 'tools' | 'length'; toolCalls?: ModelToolCall[]; usage?: Usage; usageFinal?: boolean };
-export type ModelEvent = {type:'delta';text:string} | { type: 'usage'; usage: Usage; usageFinal?: boolean } | ({ type: 'result' } & ModelResult);
-export type ModelRequest = { endpoint: Endpoint; payload: ModelPayload; secret: string };
-export type EndpointProtocol = { stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> };
+export type ModelResult = { text: string; stop: 'stop' | 'tools' | 'length'; toolCalls?: ModelToolCall[]; usage?: Usage; finalFields?: UsageField[] };
+export type ModelEvent = {type:'delta';text:string} | { type: 'usage'; usage: Usage; finalFields?: UsageField[] } | ({ type: 'result' } & ModelResult);
+export type ModelRequest = { provider: Provider; payload: ModelPayload; secret: string };
+export type ProviderProtocol = { stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> };
 export type InputView = {
   sessionId: string; requestId: string; branchId?:string; commitSeq: number; contentVersion: string;
   status: 'accepted' | 'working' | 'blocked' | 'completed' | 'failed' | 'cancelled' | 'discarded';
@@ -126,3 +127,8 @@ export type SafePoint={pointId:string;branchId:string;commitSeq:number;kind:'int
 export type SafePointPage={items:SafePoint[];branch:BranchHead;untilCommit:number;cursor?:string};
 export type RewindArgs={operationId:string;pointId:string;expectedHead:BranchHead};
 export type RewindReceipt={operationId:string;pointId:string;from:BranchHead;branch:BranchHead;commitSeq:number};
+
+export type UsageOptions={requestId?:string;investigationRef?:string};
+export type UsageMetric={observed:number|null;reportedAttempts:number;finalAttempts:number};
+export type UsageTotals={attempts:number;incompleteAttempts:number;tokens:Record<UsageField,UsageMetric>&{total:number|null};cache:{eligibleAttempts:number;eligibleInputTokens:number;hitTokens:number;hitRate:number|null;attemptCoverage:number|null;inputCoverage:number|null;nonReadInputTokens:number|null}};
+export type SessionUsage={scope:{channel:string;sessionId:string;requestId?:string;investigationRef?:string};snapshot:{commitSeq:number};totals:UsageTotals;byModel:{model:string;usage:UsageTotals}[];byPurpose:{purpose:string;usage:UsageTotals}[]};

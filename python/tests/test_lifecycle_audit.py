@@ -8,12 +8,12 @@ from solaris_agent import create_agent_server, define_generation_channel, define
 
 OWNER = {"namespace": "lifecycle-audit", "id": "owner", "scope": "team"}
 HASH = "d" * 64
-ENDPOINT = {
+PROVIDER = {
     "id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
     "auth": {"scheme": "bearer", "credentialRef": "test-key"},
     "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 1024}],
 }
-ROLE = {"model": {"endpoint": "model", "modelId": "text"}, "instructions": "Answer.",
+ROLE = {"model": "model/text", "instructions": "Answer.",
         "sampling": {"maxOutputTokens": 128}}
 
 
@@ -47,7 +47,7 @@ def interactive():
 
 async def make_server(path, *, channels=None, protocol=None, authorize=None):
     return await create_agent_server(
-        data_dir=path, channels=channels or [generation()], endpoints=[ENDPOINT],
+        data_dir=path, channels=channels or [generation()], providers=[PROVIDER],
         implementation_hash=HASH, authorize=authorize or (lambda _access: True),
         resolve_credential=lambda _owner, _reference: "secret", protocol=protocol,
     )

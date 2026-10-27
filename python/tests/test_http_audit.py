@@ -25,11 +25,11 @@ class HttpAuditTests(unittest.IsolatedAsyncioTestCase):
             data_dir=Path(self.temp.name), implementation_hash="a" * 64,
             channels=[define_generation_channel(
                 name="text", version="1", generate={
-                    "model": {"endpoint": "test", "modelId": "x"},
+                    "model": "test/x",
                     "instructions": "Answer", "sampling": {"maxOutputTokens": 50},
                 }, read_output=lambda text, _parsed=None: {"text": text},
             )],
-            endpoints=[{"id": "test", "type": "chat-completions", "baseUrl": "https://example.invalid",
+            providers=[{"id": "test", "type": "chat-completions", "baseUrl": "https://example.invalid",
                         "auth": {"scheme": "bearer", "credentialRef": "key"},
                         "models": [{"id": "x", "contextTokens": 4096, "maxOutputTokens": 100}]}],
             authorize=authorize, resolve_credential=lambda _principal, _ref: "secret",

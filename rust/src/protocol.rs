@@ -10,7 +10,10 @@ use reqwest::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::error::{Error, Result};
+use crate::{
+    config::safe_integer,
+    error::{Error, Result},
+};
 
 pub type ModelStream = Pin<Box<dyn Stream<Item = Result<Value>> + Send>>;
 
@@ -82,25 +85,25 @@ mod tests {
 }
 
 fn normalized(raw: &Value) -> Result<Value> {
+    if !raw.is_object() {
+        return Err(model_error("invalid-usage", false));
+    }
     let mut usage = Map::new();
     for (source, target) in [
         ("prompt_tokens", "input"),
         ("completion_tokens", "output"),
         ("prompt_tokens_details.cached_tokens", "cacheRead"),
+        ("prompt_tokens_details.cache_write_tokens", "cacheWrite"),
         ("completion_tokens_details.reasoning_tokens", "reasoning"),
     ] {
         let value = source
             .split('.')
             .fold(Some(raw), |v, key| v.and_then(|item| item.get(key)));
         if let Some(value) = value {
-            let valid = value.as_u64().is_some_and(|n| n <= 9_007_199_254_740_991)
-                || value.as_f64().is_some_and(|n| {
-                    n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= 9_007_199_254_740_991.0
-                });
-            if !valid {
-                return Err(model_error("invalid-usage", false));
-            }
-            usage.insert(target.into(), value.clone());
+            usage.insert(
+                target.into(),
+                json!(safe_integer(value).ok_or_else(|| model_error("invalid-usage", false))?),
+            );
         }
     }
     Ok(Value::Object(usage))
@@ -194,8 +197,8 @@ fn parse_frame(frame: &[u8]) -> Result<Vec<String>> {
 #[async_trait]
 impl Protocol for ChatCompletions {
     async fn stream(&self, request: Value) -> Result<ModelStream> {
-        let endpoint = request
-            .get("endpoint")
+        let provider = request
+            .get("provider")
             .ok_or_else(|| Error::new("invalid-request", 400))?;
         let payload = request
             .get("payload")
@@ -204,7 +207,7 @@ impl Protocol for ChatCompletions {
             .get("secret")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::new("invalid-request", 400))?;
-        let base = endpoint
+        let base = provider
             .get("baseUrl")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::new("invalid-request", 400))?;
@@ -229,7 +232,7 @@ impl Protocol for ChatCompletions {
         }
         body.insert("stream".into(), json!(true));
         body.insert("stream_options".into(), json!({"include_usage":true}));
-        let limit_field = endpoint
+        let limit_field = provider
             .get("outputLimitField")
             .and_then(Value::as_str)
             .unwrap_or("max_completion_tokens");
@@ -245,7 +248,7 @@ impl Protocol for ChatCompletions {
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "text/event-stream")
             .json(&Value::Object(body));
-        let scheme = endpoint
+        let scheme = provider
             .pointer("/auth/scheme")
             .and_then(Value::as_str)
             .unwrap_or("bearer");
@@ -291,7 +294,7 @@ impl Protocol for ChatCompletions {
             let mut saw_tools = false;
             let mut saw_legacy = false;
             let mut tools = BTreeMap::new();
-            let mut final_usage: Option<Value> = None;
+            let mut final_usage: Option<(Value, Value)> = None;
             while let Some(chunk) = futures_util::StreamExt::next(&mut bytes).await {
                 let chunk = chunk.map_err(|_| model_error("transport", true))?;
                 total += chunk.len();
@@ -314,13 +317,13 @@ impl Protocol for ChatCompletions {
                     if encoded == "[DONE]" { done = true; continue; }
                     let raw: Value = serde_json::from_str(&encoded).map_err(|_| model_error("invalid-stream", false))?;
                     if raw.get("error").is_some_and(truthy) { Err(model_error("model-error", false))?; }
+                    let choices = raw.get("choices").and_then(Value::as_array).ok_or_else(|| model_error("invalid-stream", false))?;
                     if let Some(usage) = raw.get("usage").filter(|v| !v.is_null()) {
                         let usage = normalized(usage)?;
-                        let complete = usage.get("input").is_some() && usage.get("output").is_some();
-                        yield json!({"type":"usage","usage":usage,"usageFinal":complete});
-                        final_usage = Some(usage);
+                        let fields = if choices.is_empty() { json!(usage.as_object().unwrap().keys().collect::<Vec<_>>()) } else { json!([]) };
+                        yield json!({"type":"usage","usage":usage,"finalFields":fields});
+                        final_usage = Some((usage, fields));
                     }
-                    let choices = raw.get("choices").and_then(Value::as_array).ok_or_else(|| model_error("invalid-stream", false))?;
                     for choice in choices {
                         if choice.get("index") != Some(&json!(0)) || finish.is_some() { Err(model_error("invalid-stream", false))?; }
                         let delta = choice.get("delta").unwrap_or(&Value::Null);
@@ -356,8 +359,8 @@ impl Protocol for ChatCompletions {
             let stop = if finish == Some("length") { "length" } else if saw_tools { "tools" } else { finish.unwrap() };
             let mut result = json!({"type":"result","text":text,"stop":stop});
             if !complete_calls.is_empty() { result["toolCalls"] = json!(complete_calls); }
-            if let Some(usage) = final_usage {
-                result["usageFinal"] = json!(usage.get("input").is_some() && usage.get("output").is_some());
+            if let Some((usage, fields)) = final_usage {
+                result["finalFields"] = fields;
                 result["usage"] = usage;
             }
             yield result;

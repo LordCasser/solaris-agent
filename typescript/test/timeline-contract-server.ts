@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { createAgentServer, createHttpServer, defineInteractiveChannel, defineWorkflowChannel, defineTool } from '../src/index.js';
-import type { Json, Endpoint } from '../src/index.js';
+import type { Json, Provider } from '../src/index.js';
 
-const model={endpoint:'fixture',modelId:'contract-model'},sampling={maxOutputTokens:128};
-const endpoint:Endpoint={id:'fixture',type:'chat-completions',baseUrl:process.env.SOLARIS_ENDPOINT!,auth:{scheme:'bearer',credentialRef:'fixture'},models:[{id:'contract-model',contextTokens:Number(process.env.SOLARIS_CONTEXT_TOKENS??8192),maxOutputTokens:128}]};
+const model='fixture/contract-model',sampling={maxOutputTokens:128};
+const provider:Provider={id:'fixture',type:'chat-completions',baseUrl:process.env.SOLARIS_ENDPOINT!,auth:{scheme:'bearer',credentialRef:'fixture'},models:[{id:'contract-model',contextTokens:Number(process.env.SOLARIS_CONTEXT_TOKENS??8192),maxOutputTokens:128}]};
 const owner={namespace:'fixture',id:'owner',scope:'team'};
 const lookup=defineTool({name:'lookup',description:'Look up controlled evidence.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query'],additionalProperties:false},sources:[],parseArguments:value=>value as {query:string},execute:()=>({data:{evidence:'saved'}})});
 const chat=defineInteractiveChannel({name:'chat',version:'1',instructions:'Contract chat.',conversation:{model,sampling,instructions:'',context:{keepRecentTokens:256}},limits:{timeoutMs:60_000,maxQueuedInputs:4,headroomTokens:128,maxModelCalls:40}});
@@ -18,7 +18,7 @@ const flow=defineWorkflowChannel<Input,Json,Checkpoint>({name:'flow',version:'1'
     await ctx.finish(JSON.stringify({text:result.text,initial:checkpoint.initial,token:ctx.input.token,names:facts.items.map(fact=>fact.name)}));
   },
 }});
-const core=await createAgentServer({dataDir:process.env.SOLARIS_DATA_DIR!,channels:[chat,flow],endpoints:[endpoint],tools:[lookup],implementationHash:'a'.repeat(64),authorize:()=>true,resolveCredential:()=> 'local-model-key-not-a-real-secret'});
+const core=await createAgentServer({dataDir:process.env.SOLARIS_DATA_DIR!,channels:[chat,flow],providers:[provider],tools:[lookup],implementationHash:'a'.repeat(64),authorize:()=>true,resolveCredential:()=> 'local-model-key-not-a-real-secret'});
 await core.recover();
 const http=createHttpServer(core,request=>request.headers.authorization==='Bearer local-contract-token-not-a-real-secret'?owner:undefined);
 http.listen(Number(process.env.PORT), '127.0.0.1');

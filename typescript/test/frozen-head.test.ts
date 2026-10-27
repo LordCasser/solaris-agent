@@ -33,7 +33,7 @@ for(const [mode,validate] of [['hot',validateSessionRecords],['full',validateSes
     assert.notDeepEqual(readPayload(before,original.payload),readPayload(before,replacement.payload));
     const attempts=[...before].filter(([id])=>id.startsWith('attempt:')).map(([,attempt])=>attempt as Attempt);
     const first=attempts[0],number=1+attempts.filter(attempt=>attempt.requestRef===first.requestRef).length;
-    const added:Change={id:'attempt:after-frozen-head',value:{requestRef:first.requestRef,number,recordedAt:first.recordedAt+1,usage:{},usageFinal:false}};
+    const added:Change={id:'attempt:after-frozen-head',value:{requestRef:first.requestRef,number,recordedAt:first.recordedAt+1,usage:{},finalFields:[]}};
     const variants:Change[][]=[
       structuredClone(origin.changes),
       [added],

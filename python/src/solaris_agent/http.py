@@ -145,7 +145,7 @@ def create_http_app(core, authenticate):
             allowed = (["GET"] if not session_id else ["GET", "PUT"] if not resource else
                        ["GET", "POST"] if resource == "inputs" and not request_id else
                        ["GET"] if resource == "inputs" and request_id and (not events or events == "events") else
-                       ["GET"] if resource in ("messages", "safe-points") and not request_id else
+                       ["GET"] if resource in ("messages", "safe-points", "usage") and not request_id else
                        ["POST"] if resource == "rewinds" and not request_id else
                        ["POST"] if resource == "cancellations" and not request_id else [])
             if not allowed:
@@ -170,6 +170,14 @@ def create_http_app(core, authenticate):
                     headers["Location"] = request.path
                 return web.json_response(await session.view(), status=201 if session.created else 200, headers=headers)
 
+            if resource == "usage":
+                if set(request.query) - {"requestId", "investigationRef"} or len(set(request.query)) != len(request.query):
+                    raise ServiceError("invalid-usage-scope")
+                session = await core.open_session(channel=channel, session_id=session_id, principal=principal_value)
+                await require_identity(request, principal_value)
+                result = await session.usage(request_id=request.query.get("requestId"), investigation_ref=request.query.get("investigationRef"))
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
+
             session = await core.open_session(channel=channel, session_id=session_id, principal=principal_value,
                                               **({"access": "cancel"} if resource == "cancellations" else {}))
             if not resource:
@@ -187,6 +195,7 @@ def create_http_app(core, authenticate):
                 keys(value, ("operationId", "pointId", "expectedHead"))
                 result, created = await session._rewind(operation_id=value.get("operationId"), point_id=value.get("pointId"), expected_head=value.get("expectedHead"))
                 return web.json_response(result, status=201 if created else 200, headers={"Cache-Control": "no-store"})
+
 
             options = {}
             if resource in ("messages", "safe-points") and "branchId" in request.query:

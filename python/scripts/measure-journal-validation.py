@@ -38,9 +38,10 @@ def elapsed(fn, repetitions=5):
 def fixture(size):
     data = {"init": {"kind": "generation", "sessionId": "00000000-0000-0000-0000-000000000001",
                      "owner": {"namespace": "measure", "id": "owner", "scope": "test"}}}
+    data["input:fixture"] = dict(requestId="fixture", submissionId="fixture", acceptedAt=0, deadlineAt=1)
     for i in range(size):
         data[f"message:h:{i}"] = {"role": "assistant", "content": "x" * 32}
-        data[f"request:r{i}"] = {"payload": {"history": {"id": "h", "count": i+1}}}
+        data[f"request:r{i}"] = dict(requestRef=f"r{i}", model="fixture/model", purpose="answer", owner=dict(submissionId="fixture"), payload={"model": "model", "history": {"id": "h", "count": i+1}})
     return data
 
 

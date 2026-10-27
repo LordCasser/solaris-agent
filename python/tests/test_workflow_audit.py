@@ -8,12 +8,12 @@ from solaris_agent import ModelError, ServiceError, create_agent_server, define_
 
 OWNER = {"namespace": "workflow-audit", "id": "owner", "scope": "team"}
 HASH = "e" * 64
-ENDPOINT = {
+PROVIDER = {
     "id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
     "auth": {"scheme": "bearer", "credentialRef": "test-key"},
     "models": [{"id": "text", "contextTokens": 5000, "maxOutputTokens": 1024}],
 }
-ROLE = {"model": {"endpoint": "model", "modelId": "text"}, "instructions": "Use supplied history.",
+ROLE = {"model": "model/text", "instructions": "Use supplied history.",
         "sampling": {"maxOutputTokens": 128}, "context": {"headroomTokens": 0, "keepRecentTokens": 500}}
 LONG_ANSWER = "historical answer " + "x" * 3500
 SUMMARY = "任务与约束\n保留原范围。\n事实与证据\n历史事实。\n已完成动作\n已完成查询。\n未决问题\n无记录\n当时的工作位置\n历史建议，不构成授权。"
@@ -37,7 +37,7 @@ def is_summary(request):
 
 async def open_server(path, *, channels, protocol):
     return await create_agent_server(
-        data_dir=path, channels=channels, endpoints=[ENDPOINT], implementation_hash=HASH,
+        data_dir=path, channels=channels, providers=[PROVIDER], implementation_hash=HASH,
         authorize=lambda _access: True, resolve_credential=lambda _owner, _ref: "secret", protocol=protocol,
     )
 

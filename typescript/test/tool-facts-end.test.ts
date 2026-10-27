@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile,writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { defineWorkflowChannel,defineTool,ServiceError } from '../src/index.js';
-import type { ConversationConfig,EndpointProtocol,WorkflowContext,ToolFactValue } from '../src/index.js';
+import type { ConversationConfig,ProviderProtocol,WorkflowContext,ToolFactValue } from '../src/index.js';
 import { setup,role,owner,query,endResult,values,deferred,until } from './workflow-fixture.js';
 
 const candidateText=(v:ToolFactValue)=>'value' in v?(v.value as {text:string}).text:'';

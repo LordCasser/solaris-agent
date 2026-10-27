@@ -6,7 +6,7 @@ Python SDK 将持久状态机放在一个 `asyncio` 事件循环中，由普通 
 
 [config.py](../src/solaris_agent/config.py) 的 `Channel` 和 [tools.py](../src/solaris_agent/tools.py) 的 `Tool` 是 `frozen=True` dataclass。它们分别保存 JSON 定义和 Python callable，避免引入容器、插件注册生命周期或可序列化对象图。`frozen` 限制字段重新赋值，不会递归冻结内部字典；装配后不应再修改这些定义。
 
-`define_*_channel` 用关键字参数接收 Python 回调，把模型、材料、限制等配置复制为 JSON。server 构造时再复制 `Channel.config`、`Tool.spec` 和 endpoint JSON；之后宿主修改原定义对象不会改变已装配 server。`AgentServer` 的运行态与装配映射是单下划线私有属性，公开入口是工厂、session/submission 操作和 `close()`。`AgentServer._snapshot()` 将 endpoint、模型目录、工具定义和默认限制锁入 session；回调仍在宿主进程内，以 `implementation_hash` 标识原代码是否可用。Python 不能复制或冻结回调闭包，宿主仍负责其依赖实现和摘要。恢复不能用新默认配置替换旧快照。
+`define_*_channel` 用关键字参数接收 Python 回调，把模型、材料、限制等配置复制为 JSON。server 构造时再复制 `Channel.config`、`Tool.spec` 和 provider JSON；之后宿主修改原定义对象不会改变已装配 server。`AgentServer` 的运行态与装配映射是单下划线私有属性，公开入口是工厂、session/submission 操作和 `close()`。`AgentServer._snapshot()` 将 provider、模型目录、工具定义和默认限制锁入 session；回调仍在宿主进程内，以 `implementation_hash` 标识原代码是否可用。Python 不能复制或冻结回调闭包，宿主仍负责其依赖实现和摘要。恢复不能用新默认配置替换旧快照。
 
 | 边界 | Python 表达 |
 |---|---|
@@ -24,7 +24,7 @@ Python SDK 将持久状态机放在一个 `asyncio` 事件循环中，由普通 
 
 | 对象 | 职责 |
 |---|---|
-| `AgentServer` | 部署定义、endpoint、工具、数据卷、session 缓存及请求/工具容量 |
+| `AgentServer` | 部署定义、provider、工具、数据卷、session 缓存及请求/工具容量 |
 | `_Stored` | 一个 session 的日志投影、执行资格、worker、timer、恢复任务、临时正文和观察器 |
 | `Session` | 绑定可信 principal 的公开提交、读取、取消、恢复和观察句柄 |
 | `Submission` | 原 request ID 的接纳回执及 `wait()` |
