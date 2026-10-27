@@ -72,6 +72,8 @@ workflow / loop 的调查 role 用 `end` 保存 object JSON Schema。SDK 将它�
 
 `_Stored.tool_spec()` 按所属 role 取得锁定 end schema，仍沿同一个参数校验、当前 tool 授权、额度、执行登记、证据和配对路径。整个 batch 接纳后先检查 end 独占条件；混合或多个 end 的每个调用均保存 `not-executed/end-exclusive-batch` 回执，任何处理器都不会派发。有效 end 证据及配对成功后，调查在持久提交锁内复查自身期限后，移除 batch 并保存 `{status: "completed", callRef}` 终态；下一次 advance 直接取得原候选，不再调用模型。`_validate()` 校验此 callRef 属于同一调查、turn 和 submission，且指向非错误证据和已成功配对的 end；闭合调用不能改写。
 
+调查正常文本停止且不含工具调用时，`_Stored.investigate()` 保留完整 `request.result`，先检查当前授权与调查较早期限，再在存储锁内复查原 request/turn、epoch、停止和期限，将非空 assistant 正文、固定 system 反馈及清除 `turn.request` 同批保存。空正文不产生 assistant 历史。反馈使用模型已有的 system 消息，属于运行时完成约束，不登记外部输入或工具回执；它与其他历史一起进入完整预算及原阻塞压缩路径。恢复若只保存结果则完成原纠正批次，若已保存反馈则直接准备或复用下一冻结请求。后续循环沿原模型、工具和 deadline 限制推进，持续遗漏 end 由原预算结束，成功 end 仍立即终结调查。
+
 Python 调查结果是 `{status: "completed", ref, callRef, candidate}`；`candidate` 是 `ToolValue`，形状为 `{value: JSON}` 或 `{ref: {callRef, field, bytes, sha256}}`。`field` 为 `arguments` 或 `evidence`，end 候选使用后者。父流程通过同一 context 的 `tool_facts()` 读取工具事实，再自行 `save()` / `finish()`。这两个提交仍检查原 epoch、revision、授权和停止；调查成功本身不发布业务成功。
 
 [facts.py](../src/solaris_agent/facts.py) 只投影原 call 记录中已收尾的调用。配对提交把稳定 `commitSeq` 存回原记录，查询以该序号固定边界，没有工具账本或全历史快照。每项包含 `investigationRef`、`submissionId`、`callRef`、`name`、`outcome`、`commitSeq`，以及存在时的 `code`、已验证 `arguments`、`evidence`、`isError`。`outcome` 区分 `succeeded`、`failed`、`not-executed`、`cancelled`、`unknown`；失败原因来自结构化字段，不解析模型或错误文本。未配对的证据暂不作为公开事实，显式恢复仍沿原工具路径收尾。

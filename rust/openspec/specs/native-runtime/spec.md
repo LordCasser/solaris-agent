@@ -112,6 +112,14 @@ Rust SHALL 通过角色 `end` JSON Schema 和 crate root 的 `WorkflowContext::i
 - **WHEN** end 证据、配对或调查终态已提交，父 handler 尚未完成阶段采用
 - **THEN** 显式恢复复用原调用与 schema，不重复采样候选；取消或当前权限否定仍先行生效，权限未知维持可恢复阻塞
 
+#### Scenario: 普通文本遗漏 end 的原子纠正
+- **WHEN** workflow/loop 调查的原请求保存正常停止且无工具调用的结果
+- **THEN** 同一 session 提交锁内复核原 turn、request.result、执行资格和子期限，并原子保存非空 assistant 正文、固定 system 反馈及已消费 request 位置；不增加输入、授权或工具回执，后续沿原循环额度执行
+
+#### Scenario: 纠正提交边界恢复
+- **WHEN** 进程停在原结果已保存、纠正已提交或下一请求已冻结的位置
+- **THEN** 显式恢复复用原结果和冻结历史，反馈只写一次，原证据不重执行；取消、关闭、撤权和期限仍先行，授权等待跨过子期限时优先按 deadline 收尾，其余授权未知维持 blocked；已成功调查不因子期限后来到达而被推翻
+
 ### Requirement: 有界的公开工具事实读取
 
 Rust SHALL 从原 call 记录通过 `Session::tool_facts` 和 `read_tool_value` 公开共同 [tool-conversations](../../../../openspec/specs/tool-conversations/spec.md) 的工具事实。`ToolFactsOptions` 与 `ToolValueField` SHALL 从 crate root 导出；WorkflowContext SHALL 隐式绑定当前 request 并委托相同读取实现。结果沿现有公开读取接口采用 `serde_json::Value`，不公开 journal/history 模块。

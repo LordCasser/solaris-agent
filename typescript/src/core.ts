@@ -527,11 +527,11 @@ class StoredSession {
     if(this.loop)await this.commit(records=>{const loop=records.get('loop') as LoopSchedule;return loop.stoppedAt===undefined?[{id:'loop',value:{...loop,blocked:code}}]:[];},true);
     this.notify();
   }
-  async stopped(): Promise<boolean> {
+  async stopped(deadlineAt?:number): Promise<boolean> {
     const input = this.state.input;
     if (!input || input.terminal) return !!input?.terminal;
     if (input.stop) return true;
-    if (Date.now() >= input.deadlineAt) {
+    if (Date.now() >= Math.min(input.deadlineAt,deadlineAt??input.deadlineAt)) {
       await this.saveStop('cancelled','deadline'); return true;
     }
     return false;
@@ -638,10 +638,10 @@ class StoredSession {
     this.armDeadline();
   }
   live(epoch: number) { return epoch === this.epoch && this.ready && !this.server.closed && !this.journal.faulted && !this.state.input?.stop && !terminal(this.state.input); }
-  async executionAllowed(epoch: number, model?:ModelRef) {
-    if (!this.live(epoch) || await this.stopped()) return false;
+  async executionAllowed(epoch: number, model?:ModelRef, deadlineAt?:number) {
+    if (!this.live(epoch) || await this.stopped(deadlineAt)) return false;
     const allowed = await this.allowed(this.state.init.owner,'execute',model);
-    if (!this.live(epoch) || await this.stopped()) return false;
+    if (!this.live(epoch) || await this.stopped(deadlineAt)) return false;
     if (allowed !== true && allowed !== false) { await this.block('authorization-unavailable'); return false; }
     if (!allowed) { await this.saveStop('failed','authorization-revoked'); return false; }
     return true;
@@ -752,7 +752,7 @@ class StoredSession {
         }
         const deadlineAt=request.owner?.deadlineAt??this.state.input!.deadlineAt;
         if(Date.now()>=deadlineAt){await this.saveStop('cancelled','deadline');return;}
-        if(!await this.executionAllowed(epoch,model.model))return;
+        if(!await this.executionAllowed(epoch,model.model,deadlineAt))return;
         if(request.result)return request.result;
         const attempts=attemptsFor(this.records,request.requestRef),previous=attempts.at(-1);
         if(request.owner?.conversationKey&&request.purpose==='answer'&&(this.records.has(`compaction:${request.requestRef}`)||request.estimatedInputTokens>=contextBudget(model,config.limits).available||previous?.code==='context-overflow'&&!request.compactionAttempted)) {
@@ -770,17 +770,17 @@ class StoredSession {
         }), Math.max(1,deadlineAt-Date.now()), signal);
         const release = await this.server.permits.acquire(signal);
         try {
-          if (!await this.executionAllowed(epoch,model.model)) return;
+          if (!await this.executionAllowed(epoch,model.model,deadlineAt)) return;
           let secret: string;
           try { secret = await bounded(s=>this.server.options.resolveCredential(this.state.init.owner,model.endpoint.auth.credentialRef,s),this.server.options.authorizationTimeoutMs ?? 5000,signal); }
           catch { if (this.live(epoch)) await this.block('credential-unavailable'); return; }
           if (!secret) { await this.block('credential-unavailable'); return; }
-          if (!await this.executionAllowed(epoch,model.model)) return;
+          if (!await this.executionAllowed(epoch,model.model,deadlineAt)) return;
           const attempt: Attempt = { requestRef:request.requestRef,number:attempts.length+1,recordedAt:Date.now(),usage:{},usageFinal:false };
           const id = key==='request'?`attempt:${attempt.number}`:`attempt:${request.requestRef}:${attempt.number}`;
           await this.activeCommit(epoch,()=>[{id,value:attempt}]);
           this.clearPartial();this.deltaSequence=0;
-          if (!await this.executionAllowed(epoch,model.model)) return;
+          if (!await this.executionAllowed(epoch,model.model,deadlineAt)) return;
           let result: ModelResult | undefined;
           try {
             await bounded(async callSignal => {
@@ -942,9 +942,10 @@ class StoredSession {
   }
   async investigate(key:string,epoch:number,signal:AbortSignal) {
     const id=`conversation:${key}`,config=this.workflowConfig;
-    while(await this.executionAllowed(epoch)) {
+    while(this.live(epoch)) {
       let c=this.records.get(id) as Conversation;
       if(c.turn.terminal)return;
+      if(!await this.executionAllowed(epoch,undefined,c.turn.deadlineAt))return;
       if(Date.now()>=c.turn.deadlineAt){await this.saveStop('cancelled','deadline');return;}
       const model=config.roles[c.role];
       if(!c.turn.batch&&this.state.init.kind!=='interactive') {
@@ -975,14 +976,27 @@ class StoredSession {
         continue;
       }
       const result=await this.sample(c.turn.request,model,epoch,signal);
-      if(!result||!await this.executionAllowed(epoch,model.model))return;
+      if(!result||!await this.executionAllowed(epoch,model.model,c.turn.deadlineAt))return;
       c=this.records.get(id) as Conversation;
       if(result.stop==='length'){await this.saveStop('failed','truncated-output');return;}
       const {request:_request,...turn}=c.turn;
       const messageId=(this.records.get(c.turn.request!) as Request).messageId;
       if(result.stop==='stop') {
-        if(this.state.init.kind!=='interactive'){await this.saveStop('failed','missing-end-call');return;}
-        if(!result.text.trim()||result.toolCalls?.length){await this.saveStop('failed','invalid-output');return;}
+        if(result.toolCalls?.length){await this.saveStop('failed','invalid-output');return;}
+        if(this.state.init.kind!=='interactive') {
+          const requestId=c.turn.request!,request=this.records.get(requestId) as Request;
+          await this.activeCommit(epoch,()=>{
+            const current=this.records.get(id) as Conversation;
+            if(current.turn.id!==c.turn.id||current.turn.request!==requestId||this.records.get(requestId)!==request||request.owner?.turnId!==current.turn.id||current.turn.terminal||current.turn.batch)return [];
+            if(Date.now()>=current.turn.deadlineAt)return this.stopChanges(this.records,'cancelled','deadline');
+            return conversationChanges({...current,turn},[
+              ...(result.text.trim()?[{role:'assistant' as const,content:result.text}]:[]),
+              {role:'system',content:'Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish.'},
+            ]);
+          });
+          continue;
+        }
+        if(!result.text.trim()){await this.saveStop('failed','invalid-output');return;}
         await this.activeCommit(epoch,d=>[...conversationChanges({...c,turn:{...turn,terminal:{status:'completed',text:result.text},terminalAt:Date.now()}},[{role:'assistant',content:result.text,...(messageId?{messageId}:{})}]),
           ...(d.init.kind==='interactive'?[{id:inputRecordId(this.records),value:{...d.input!,terminal:{status:'completed',output:result.text},terminalAt:Date.now()}}]:[])]);
         if(this.state.init.kind==='interactive')this.armDeadline();

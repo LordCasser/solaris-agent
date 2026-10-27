@@ -37,10 +37,12 @@ def check_case(language, case):
         assert transcript["candidateMatchesEnd"] is True, (language, case["id"], "candidate provenance")
     assert transcript["reopenStable"] is True, (language, case["id"], "reopened facts changed")
     assert transcript["readModelCalls"] == 0, (language, case["id"], "read triggered execution")
+    assert len(transcript["correctionHistories"]) == transcript["modelCalls"], (language, case["id"], "missing request history")
     # Internal identities and commit granularity are not a cross-language format.
     return {key: transcript.get(key) for key in (
         "status", "code", "candidate", "modelCalls", "toolExecutions", "facts",
         "endDeclared", "candidateMatchesEnd", "reopenStable", "readModelCalls",
+        "correctionHistories",
     )}
 
 

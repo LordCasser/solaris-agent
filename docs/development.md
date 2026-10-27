@@ -40,7 +40,7 @@ TypeScript 在临时消费者安装 npm tarball，验证默认无 MCP、类型�
 
 [版本检查脚本](../scripts/check-release.py)核对三语言 manifest/锁文件、README 整体与包版本映射及六项 schema 的 spec 声明；可加 `--tag v0.1.0` 核对拟用 tag，不会创建 tag 或发布。共同 schema 未改变时可继续使用原版本，不能把包版本自动当作 schema 版本。
 
-[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行语言回归、规格检查、包消费及共同 HTTP 对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及许可证，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充外部发布完成。
+[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行语言回归、规格检查、包消费及共同 HTTP/workflow 对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及许可证，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充外部发布完成。
 
 本地生成验证产物的标准命令：
 
@@ -76,7 +76,7 @@ fixture 只使用临时数据卷、测试凭证和本地 HTTP；退出清理子�
 
 ## 同一 Workflow 合同的三语言检查
 
-[check-workflow-contract.py](../scripts/check-workflow-contract.py) 将[同一组受控模型响应](../scripts/workflow-contract-cases.json)分别交给三个只使用公开 SDK 的适配程序，比较 end 完成、工具事实和重开只读行为。构建 TypeScript 及 Rust 对照示例后执行：
+[check-workflow-contract.py](../scripts/check-workflow-contract.py) 将[同一组受控模型响应](../scripts/workflow-contract-cases.json)分别交给三个只使用公开 SDK 的适配程序，比较 end 完成、工具事实和重开只读行为。当前 15 个场景包含取证前后遗漏 end、连续/空正文纠正、原调用额度耗尽及畸形停止；适配器还从实际模型 payload 取得原回答与运行时反馈的顺序，不用 fixture 的期望值构造结果。构建 TypeScript 及 Rust 对照示例后执行：
 
 ```sh
 npm --prefix typescript run build
@@ -84,6 +84,6 @@ cargo build --manifest-path rust/Cargo.toml --locked --example workflow_contract
 python3 scripts/check-workflow-contract.py
 ```
 
-十组场景覆盖直接 end、本机取证后 end、明确工具错误、外部结果未知、参数纠正、混合及多个 end、纯文本停止、缺少 schema 和 end 授权拒绝。比较结果状态、结构化候选、调用来源、工具事实原因、模型/工具次数，以及关闭重开后读取原提交边界不触发执行。SDK 类型、内部标识及日志提交粒度不要求相同。
+场景还覆盖直接 end、明确工具错误、外部结果未知、参数纠正、混合及多个 end、缺少 schema 和 end 授权拒绝。比较结果状态、结构化候选、调用来源、工具事实原因、模型/工具次数，以及关闭重开后读取原提交边界不触发执行。SDK 类型、内部标识及日志提交粒度不要求相同。
 
 该对照使用受控协议；各语言测试另覆盖可选 MCP 传输、取消与撤权竞争、提交中断、分页和大值。源码目录外的实际分发包消费仍独立执行，不由这个检查替代。

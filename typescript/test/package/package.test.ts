@@ -148,7 +148,7 @@ const options = { dataDir: 'workflow-data', implementationHash: 'c'.repeat(64), 
   protocol: { async *stream(request) { modelCalls++; if (request.payload.tools?.length && !request.payload.messages.some(message => message.role === 'tool')) {
     assert.deepEqual(request.payload.tools[0].parameters, { type: 'object', properties: { needle: { type: 'string' } }, required: ['needle'], additionalProperties: false });
     yield { type: 'result', text: '', stop: 'tools', toolCalls: [{ id: 'call', name: 'lookup', arguments: '{"needle":"original"}' }] };
-  } else if(request.payload.tools?.length) {yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'end',name:'end',arguments:JSON.stringify({text:'evidence found'})}]};} else {yield {type:'result',text:'workflow report',stop:'stop'};} } } };
+  } else if(request.payload.tools?.length && modelCalls===2) {yield {type:'result',text:'evidence found; finishing',stop:'stop'};} else if(request.payload.tools?.length) {assert.deepEqual(request.payload.messages.slice(-2),[{role:'assistant',content:'evidence found; finishing'},{role:'system',content:'Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish.'}]);yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'end',name:'end',arguments:JSON.stringify({text:'evidence found'})}]};} else {yield {type:'result',text:'workflow report',stop:'stop'};} } } };
 const id = randomUUID();
 const first = await createAgentServer(options);
 tool.execute = () => { mutatedToolCalls++; return { data: { found: false } }; };
@@ -160,7 +160,7 @@ try {
   const session = await first.createSession({ channel: 'workflow', sessionId: id, principal: owner });
   assert.deepEqual(await (await session.submit({ requestId: 'same', content: 'inspect' })).wait(), { status: 'completed', output: { report: 'workflow report' } });
 } finally { await first.close(); }
-assert.equal(modelCalls, 3);
+assert.equal(modelCalls, 4);
 assert.equal(toolCalls, 1);
 assert.equal(mutatedToolCalls, 0);
 assert.ok(authorizedToolSources.length > 0);
@@ -175,7 +175,7 @@ try {
   await second.recover();
   const session = await second.openSession({ channel: 'workflow', sessionId: id, principal: owner });
   assert.deepEqual(await (await session.submit({ requestId: 'same', content: 'retry' })).wait(), { status: 'completed', output: { report: 'workflow report' } });
-  assert.equal(modelCalls, 3);
+  assert.equal(modelCalls, 4);
   assert.equal(toolCalls, 1);
   const facts = await session.toolFacts({requestId:'same',investigationRef:'conversation:evidence'});
   assert.deepEqual(facts.items.map(fact=>[fact.name,fact.outcome]),[['lookup','succeeded'],['end','succeeded']]);
@@ -183,7 +183,7 @@ try {
 } finally { await second.close(); }
 `);
   await execute(process.execPath, ['workflow.mjs'], { cwd: consumer });
-  t.diagnostic('workflow consumer: native tool executes once and saved result survives close/reopen with same-ID retry');
+  t.diagnostic('workflow consumer: ordinary stop corrects to end, native tool executes once and saved result survives close/reopen with same-ID retry');
 
   await execute('npm', ['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund',
     `@modelcontextprotocol/client@${metadata.peerDependencies['@modelcontextprotocol/client']}`], { cwd: consumer });

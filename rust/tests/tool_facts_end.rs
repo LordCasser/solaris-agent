@@ -44,6 +44,11 @@ fn calls(items: Vec<(&str, String)>) -> Value {
 #[derive(Default)]
 struct Auth {
     deny_read: AtomicBool,
+    gate_execute: AtomicBool,
+    model_checks: AtomicUsize,
+    gate_model_at: AtomicUsize,
+    deny_execute: AtomicBool,
+    unknown_execute: AtomicBool,
     deny_end: AtomicBool,
     unknown_end: AtomicBool,
     unknown_seen: tokio::sync::Notify,
@@ -55,6 +60,22 @@ struct Auth {
 #[async_trait]
 impl Authorizer for Auth {
     async fn authorize(&self, a: Value) -> Authorization {
+        if a["action"] == "execute" {
+            let gate_model = !a["model"].is_null()
+                && self.model_checks.fetch_add(1, Ordering::SeqCst) + 1
+                    == self.gate_model_at.load(Ordering::SeqCst);
+            if gate_model || self.gate_execute.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            if self.unknown_execute.load(Ordering::SeqCst) {
+                self.unknown_seen.notify_one();
+                return Authorization::Unknown;
+            }
+            if self.deny_execute.load(Ordering::SeqCst) {
+                return Authorization::Denied;
+            }
+        }
         if a["action"] == "tool" && a["tool"]["name"] == "end" {
             let check = self.end_checks.fetch_add(1, Ordering::SeqCst) + 1;
             if check == self.gate_at.load(Ordering::SeqCst) {
@@ -89,12 +110,14 @@ impl CredentialResolver for Auth {
 struct Script {
     events: Mutex<VecDeque<Value>>,
     requests: Mutex<Vec<Value>>,
+    pause_after_text: Mutex<Option<Arc<Auth>>>,
 }
 impl Script {
     fn new(events: Vec<Value>) -> Self {
         Self {
             events: Mutex::new(events.into()),
             requests: Mutex::new(vec![]),
+            pause_after_text: Mutex::new(None),
         }
     }
     fn count(&self) -> usize {
@@ -111,6 +134,11 @@ impl Protocol for Script {
             .unwrap()
             .pop_front()
             .expect("unexpected model call");
+        if event["stop"] == "stop" {
+            if let Some(auth) = self.pause_after_text.lock().unwrap().take() {
+                auth.gate_execute.store(true, Ordering::SeqCst);
+            }
+        }
         Ok(Box::pin(stream::iter(vec![Ok(event)])))
     }
 }
@@ -217,12 +245,17 @@ async fn run(server: &AgentServer) -> (solaris_agent::Session, Value) {
 
 #[tokio::test]
 async fn end_is_required_and_text_cannot_finish_an_investigation() {
-    for (schema, events, code) in [
+    for (end_schema, events, code) in [
         (None, vec![], "missing-end-schema"),
         (
             Some(schema()),
-            vec![json!({"type":"result","text":"I completed every tool","stop":"stop"})],
-            "missing-end-call",
+            vec![json!({"type":"result","text":"I completed every tool","stop":"stop"}); 8],
+            "model-call-limit",
+        ),
+        (
+            Some(schema()),
+            vec![json!({"type":"result","text":"","stop":"stop"}); 8],
+            "model-call-limit",
         ),
     ] {
         let dir = Temp::new();
@@ -232,15 +265,45 @@ async fn end_is_required_and_text_cannot_finish_an_investigation() {
             Arc::new(Flow::default()),
             script.clone(),
             Arc::new(Auth::default()),
-            schema,
+            end_schema,
             None,
             false,
         )
         .await;
-        let (_, r) = run(&server).await;
+        let (session, r) = run(&server).await;
+        let sid = session.session_id();
         assert_eq!(r["code"], code);
-        assert_eq!(script.count(), usize::from(code == "missing-end-call"));
+        assert_eq!(
+            script.count(),
+            if code == "model-call-limit" { 8 } else { 0 }
+        );
         server.close().await.unwrap();
+        if code == "model-call-limit" {
+            let path = journal_path(&dir, &sid);
+            let historical = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("model-call-limit", "missing-end-call");
+            std::fs::write(&path, historical).unwrap();
+            let replay = Arc::new(Script::new(vec![]));
+            let reopened = make(
+                &dir,
+                Arc::new(Flow::default()),
+                replay.clone(),
+                Arc::new(Auth::default()),
+                Some(schema()),
+                None,
+                false,
+            )
+            .await;
+            let session = reopened.open_session("flow", &sid, owner()).await.unwrap();
+            session.resume().await.unwrap();
+            assert_eq!(
+                session.submission("run").wait().await.unwrap(),
+                json!({"status":"failed","code":"missing-end-call"})
+            );
+            assert_eq!(replay.count(), 0);
+            reopened.close().await.unwrap();
+        }
     }
 }
 #[tokio::test]
@@ -463,7 +526,15 @@ async fn native_facts_large_values_pagination_scope_and_read_only_reopen() {
 async fn end_recovery_reuses_original_evidence_receipt_terminal_and_frozen_schema() {
     for boundary in ["evidence", "receipt", "terminal"] {
         let dir = Temp::new();
-        let flow = Arc::new(Flow::default());
+        let deadline = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 1000;
+        let flow = Arc::new(Flow {
+            child_deadline: (boundary == "terminal").then_some(deadline),
+            ..Flow::default()
+        });
         let script = Arc::new(Script::new(vec![end("original")]));
         let auth = Arc::new(Auth::default());
         let server = make(
@@ -516,6 +587,13 @@ async fn end_recovery_reuses_original_evidence_receipt_terminal_and_frozen_schem
             })
             .unwrap();
         std::fs::write(&journal, format!("{}\n", lines[..=cutoff].join("\n"))).unwrap();
+        if boundary == "terminal" {
+            let current = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(current) + 5)).await;
+        }
         let changed_schema =
             json!({"type":"object","properties":{"other":{"type":"integer"}},"required":["other"]});
         let reopened = make(
@@ -1132,6 +1210,597 @@ async fn every_end_authorization_checkpoint_pairs_denial_or_blocks_unknown() {
                 }
             }
             assert_eq!(script.count(), 1, "gate {gate}");
+            server.close().await.unwrap();
+        }
+    }
+}
+
+const END_FEEDBACK: &str = "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish.";
+fn text_result(text: &str) -> Value {
+    json!({"type":"result","text":text,"stop":"stop"})
+}
+fn journal_path(dir: &Temp, sid: &str) -> PathBuf {
+    dir.0
+        .join("flow")
+        .join("sessions")
+        .join(sid)
+        .join("main.jsonl")
+}
+fn journal_rows(path: &PathBuf) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+#[tokio::test]
+async fn text_correction_continues_before_and_after_tools_without_repeating_evidence() {
+    for loop_kind in [false, true] {
+        let dir = Temp::new();
+        let count = Arc::new(AtomicUsize::new(0));
+        let flow = Arc::new(Flow::default());
+        let script = Arc::new(Script::new(vec![
+            text_result("I should investigate"),
+            calls(vec![("lookup", json!({"query":"q"}).to_string())]),
+            text_result("The evidence is sufficient"),
+            text_result(""),
+            end("evidence reused"),
+        ]));
+        let server = make(
+            &dir,
+            flow.clone(),
+            script.clone(),
+            Arc::new(Auth::default()),
+            Some(schema()),
+            Some(native(count.clone())),
+            loop_kind,
+        )
+        .await;
+        let (session, result) = run(&server).await;
+        assert_eq!(result["status"], "completed");
+        assert_eq!(script.count(), 5);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let reference = flow.reference.lock().unwrap().clone().unwrap();
+        let facts = session
+            .tool_facts(&reference, ToolFactsOptions::new("run"))
+            .await
+            .unwrap();
+        assert_eq!(facts["items"].as_array().unwrap().len(), 2);
+        let requests = script.requests.lock().unwrap();
+        let messages = requests[4]["payload"]["messages"].as_array().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m["role"] == "system" && m["content"] == END_FEEDBACK)
+                .count(),
+            3
+        );
+        assert_eq!(messages.iter().filter(|m| m["role"] == "user").count(), 1);
+        assert!(
+            !messages.iter().any(|m| m["role"] == "assistant"
+                && m["content"] == ""
+                && m["toolCalls"].is_null())
+        );
+        assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 1);
+        drop(requests);
+        let rows = journal_rows(&journal_path(&dir, &session.session_id()));
+        let correction = rows
+            .iter()
+            .filter(|row| {
+                row["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|ch| ch["value"]["content"] == END_FEEDBACK)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(correction.len(), 3);
+        for row in correction {
+            assert!(
+                row["changes"].as_array().unwrap().iter().any(|ch| ch["id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("conversation:")
+                    && ch["value"]["turn"]["request"].is_null())
+            );
+        }
+        server.close().await.unwrap();
+    }
+}
+#[tokio::test]
+async fn normal_stop_with_tool_calls_is_invalid_and_never_corrected_or_dispatched() {
+    let dir = Temp::new();
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut invalid = calls(vec![("lookup", json!({"query":"q"}).to_string())]);
+    invalid["stop"] = json!("stop");
+    let script = Arc::new(Script::new(vec![invalid]));
+    let server = make(
+        &dir,
+        Arc::new(Flow::default()),
+        script.clone(),
+        Arc::new(Auth::default()),
+        Some(schema()),
+        Some(native(count.clone())),
+        false,
+    )
+    .await;
+    let (session, result) = run(&server).await;
+    assert_eq!(result, json!({"status":"failed","code":"invalid-output"}));
+    assert_eq!(script.count(), 1);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert!(
+        !std::fs::read_to_string(journal_path(&dir, &session.session_id()))
+            .unwrap()
+            .contains(END_FEEDBACK)
+    );
+    server.close().await.unwrap();
+}
+#[tokio::test]
+async fn correction_recovery_consumes_saved_results_once_at_all_three_boundaries() {
+    for boundary in ["result", "correction", "next-request"] {
+        let dir = Temp::new();
+        let count = Arc::new(AtomicUsize::new(0));
+        let script = Arc::new(Script::new(vec![
+            calls(vec![("lookup", json!({"query":"q"}).to_string())]),
+            text_result("Use the saved evidence"),
+            end("original"),
+        ]));
+        let server = make(
+            &dir,
+            Arc::new(Flow::default()),
+            script.clone(),
+            Arc::new(Auth::default()),
+            Some(schema()),
+            Some(native(count.clone())),
+            false,
+        )
+        .await;
+        let (session, result) = run(&server).await;
+        assert_eq!(result["status"], "completed");
+        let sid = session.session_id();
+        server.close().await.unwrap();
+        let path = journal_path(&dir, &sid);
+        let rows = journal_rows(&path);
+        let correction = rows
+            .iter()
+            .position(|row| {
+                row["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|ch| ch["value"]["content"] == END_FEEDBACK)
+            })
+            .unwrap();
+        let cutoff = match boundary {
+            "result" => correction - 1,
+            "correction" => correction,
+            _ => correction + 1,
+        };
+        std::fs::write(
+            &path,
+            rows[..=cutoff]
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let resumed_script = Arc::new(Script::new(vec![end("original")]));
+        let flow = Arc::new(Flow::default());
+        let reopened = make(
+            &dir,
+            flow,
+            resumed_script.clone(),
+            Arc::new(Auth::default()),
+            Some(schema()),
+            Some(native(count.clone())),
+            false,
+        )
+        .await;
+        let session = reopened.open_session("flow", &sid, owner()).await.unwrap();
+        assert_eq!(resumed_script.count(), 0);
+        session.resume().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), session.submission("run").wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["status"], "completed", "{boundary}: {result}");
+        assert_eq!(resumed_script.count(), 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let requests = resumed_script.requests.lock().unwrap();
+        let messages = requests[0]["payload"]["messages"].as_array().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m["content"] == END_FEEDBACK)
+                .count(),
+            1
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m["role"] == "assistant" && m["content"] == "Use the saved evidence")
+                .count(),
+            1
+        );
+        assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 1);
+        drop(requests);
+        let resumed_rows = journal_rows(&path);
+        if boundary == "next-request" {
+            let frozen = rows[cutoff]["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|ch| ch["id"].as_str().unwrap().starts_with("request:"))
+                .unwrap();
+            let recovered = resumed_rows
+                .iter()
+                .flat_map(|row| row["changes"].as_array().unwrap())
+                .filter(|ch| ch["id"] == frozen["id"])
+                .last()
+                .unwrap();
+            assert_eq!(recovered["value"]["payload"], frozen["value"]["payload"]);
+            assert_eq!(recovered["value"]["owner"], frozen["value"]["owner"]);
+            assert_eq!(
+                recovered["value"]["attemptLimit"],
+                frozen["value"]["attemptLimit"]
+            );
+        }
+        let saved = |rows: &[Value]| {
+            rows.iter()
+                .flat_map(|r| r["changes"].as_array().unwrap())
+                .filter(|ch| {
+                    ch["id"].as_str().unwrap().starts_with("request:")
+                        && ch["value"]["result"]["text"] == "Use the saved evidence"
+                })
+                .last()
+                .unwrap()["value"]
+                .clone()
+        };
+        assert_eq!(saved(&resumed_rows), saved(&rows));
+        let turn = resumed_rows
+            .iter()
+            .flat_map(|r| r["changes"].as_array().unwrap())
+            .filter(|ch| ch["id"].as_str().unwrap().starts_with("conversation:"))
+            .last()
+            .unwrap()["value"]["turn"]
+            .clone();
+        assert_eq!(turn["modelCalls"], 3);
+        assert_eq!(turn["toolCalls"], 2);
+        reopened.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn correction_commit_obeys_cancel_close_child_deadline_and_current_authorization() {
+    for mode in ["cancel", "close", "deadline", "denied", "unknown"] {
+        let dir = Temp::new();
+        let auth = Arc::new(Auth::default());
+        let script = Arc::new(Script::new(vec![
+            text_result("pending correction"),
+            end("resumed"),
+        ]));
+        *script.pause_after_text.lock().unwrap() = Some(auth.clone());
+        let deadline = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 1000;
+        let flow = Arc::new(Flow {
+            child_deadline: (mode == "deadline").then_some(deadline),
+            ..Flow::default()
+        });
+        let server = make(
+            &dir,
+            flow.clone(),
+            script.clone(),
+            auth.clone(),
+            Some(schema()),
+            None,
+            false,
+        )
+        .await;
+        let session = server
+            .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+            .await
+            .unwrap();
+        let submission = session.submit("run", json!("work")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), auth.entered.notified())
+            .await
+            .unwrap();
+        let path = journal_path(&dir, &session.session_id());
+        assert!(
+            journal_rows(&path)
+                .iter()
+                .flat_map(|r| r["changes"].as_array().unwrap())
+                .any(|ch| ch["value"]["result"]["text"] == "pending correction")
+        );
+        match mode {
+            "cancel" => {
+                session.abort(None).await.unwrap();
+            }
+            "close" => {
+                server.close().await.unwrap();
+            }
+            "deadline" => tokio::time::sleep(Duration::from_millis(1050)).await,
+            "denied" => auth.deny_execute.store(true, Ordering::SeqCst),
+            _ => auth.unknown_execute.store(true, Ordering::SeqCst),
+        }
+        auth.release.notify_one();
+        if mode == "unknown" {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if session.find_input("run").await.unwrap().unwrap()["status"] == "blocked" {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains(END_FEEDBACK)
+            );
+            auth.unknown_execute.store(false, Ordering::SeqCst);
+            session.resume().await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), submission.wait())
+                    .await
+                    .unwrap()
+                    .unwrap()["status"],
+                "completed"
+            );
+            assert_eq!(script.count(), 2);
+            assert_eq!(
+                journal_rows(&path)
+                    .iter()
+                    .flat_map(|r| r["changes"].as_array().unwrap())
+                    .filter(|ch| ch["value"]["content"] == END_FEEDBACK)
+                    .count(),
+                1
+            );
+        } else {
+            if mode != "close" {
+                let result = tokio::time::timeout(Duration::from_secs(5), submission.wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    result["code"],
+                    match mode {
+                        "cancel" => "cancelled",
+                        "deadline" => "deadline",
+                        _ => "authorization-revoked",
+                    },
+                    "{mode}: {result}"
+                );
+            }
+            assert_eq!(script.count(), 1);
+            assert!(flow.results.lock().unwrap().is_empty());
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains(END_FEEDBACK)
+            );
+        }
+        server.close().await.unwrap();
+    }
+}
+
+async fn compact_server(dir: &Temp, script: Arc<Script>) -> AgentServer {
+    let channel = define_workflow_channel(json!({"name":"flow","version":"1","roles":{"analyst":{"model":{"endpoint":"e","modelId":"m"},"instructions":"Analyze","sampling":{"maxOutputTokens":256},"context":{"headroomTokens":0,"keepRecentTokens":100},"end":schema()}},"limits":{"maxModelCalls":8,"timeoutMs":60000}}), Arc::new(Flow::default())).unwrap();
+    let endpoint = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":5000,"maxOutputTokens":1024}]});
+    let auth = Arc::new(Auth::default());
+    let mut options = ServerOptions::new(
+        dir.0.clone(),
+        vec![channel],
+        vec![endpoint],
+        "a".repeat(64),
+        auth.clone(),
+        auth,
+    );
+    options.protocol = script;
+    AgentServer::create(options).await.unwrap()
+}
+#[tokio::test]
+async fn corrected_history_can_be_compacted_without_losing_end_or_forging_accepted_input() {
+    let dir = Temp::new();
+    let summary = "任务与约束\nFind the answer.\n事实与证据\nNo tools have run.\n已完成动作\nThe model only described work.\n未决问题\nCall end with the candidate.\n当时的工作位置\nInvestigation remains active.";
+    let script = Arc::new(Script::new(vec![
+        text_result(&"a".repeat(7000)),
+        text_result(&"b".repeat(7000)),
+        text_result(summary),
+        end("after compaction"),
+    ]));
+    let server = compact_server(&dir, script.clone()).await;
+    let (session, result) = run(&server).await;
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(script.count(), 4);
+    let requests = script.requests.lock().unwrap();
+    assert!(
+        requests[2]["payload"]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Summarize only")
+    );
+    let payload = &requests[3]["payload"];
+    assert!(
+        payload["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "end" && t["parameters"] == schema())
+    );
+    assert!(
+        payload["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("calling end")
+    );
+    assert!(payload["messages"].as_array().unwrap().iter().any(|m| {
+        m["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Historical summary"))
+    }));
+    assert!(!payload["messages"].as_array().unwrap().iter().any(|m| {
+        m["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Historical accepted input"))
+    }));
+    drop(requests);
+    let rows = journal_rows(&journal_path(&dir, &session.session_id()));
+    let input_changes = rows
+        .iter()
+        .flat_map(|r| r["changes"].as_array().unwrap())
+        .filter(|ch| ch["id"] == "input:run")
+        .collect::<Vec<_>>();
+    assert!(
+        input_changes
+            .iter()
+            .all(|ch| ch["value"]["content"] == "work")
+    );
+    let turn = rows
+        .iter()
+        .flat_map(|r| r["changes"].as_array().unwrap())
+        .filter(|ch| ch["id"].as_str().unwrap().starts_with("conversation:"))
+        .last()
+        .unwrap()["value"]["turn"]
+        .clone();
+    assert_eq!(turn["modelCalls"], 3);
+    server.close().await.unwrap();
+}
+#[tokio::test]
+async fn correction_uses_original_context_budget_and_does_not_truncate_history() {
+    let dir = Temp::new();
+    let text = "x".repeat(16000);
+    let script = Arc::new(Script::new(vec![text_result(&text)]));
+    let server = compact_server(&dir, script.clone()).await;
+    let (session, result) = run(&server).await;
+    assert_eq!(result, json!({"status":"failed","code":"context-budget"}));
+    assert_eq!(script.count(), 1);
+    let rows = journal_rows(&journal_path(&dir, &session.session_id()));
+    assert!(
+        rows.iter()
+            .flat_map(|r| r["changes"].as_array().unwrap())
+            .any(|ch| ch["value"]["content"] == text)
+    );
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn child_deadline_precedes_denied_or_unknown_authorization_at_saved_result_and_correction() {
+    fn millis() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+    for boundary in ["sample", "correction"] {
+        for unknown in [false, true] {
+            let dir = Temp::new();
+            let deadline = millis() + 1500;
+            let flow = Arc::new(Flow {
+                child_deadline: Some(deadline),
+                ..Flow::default()
+            });
+            let auth = Arc::new(Auth::default());
+            let script = Arc::new(Script::new(vec![
+                text_result("deadline pending"),
+                end("not adopted after expiry"),
+            ]));
+            if boundary == "correction" {
+                *script.pause_after_text.lock().unwrap() = Some(auth.clone());
+            }
+            let initial = make(
+                &dir,
+                flow.clone(),
+                script.clone(),
+                auth.clone(),
+                Some(schema()),
+                None,
+                false,
+            )
+            .await;
+            let session = initial
+                .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+                .await
+                .unwrap();
+            let submission = session.submit("run", json!("work")).await.unwrap();
+            let sid = session.session_id();
+            let path = journal_path(&dir, &sid);
+            let (server, session, expected_calls) = if boundary == "sample" {
+                assert_eq!(submission.wait().await.unwrap()["status"], "completed");
+                initial.close().await.unwrap();
+                let rows = journal_rows(&path);
+                let cutoff = rows
+                    .iter()
+                    .position(|row| {
+                        row["changes"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|ch| ch["value"]["result"]["text"] == "deadline pending")
+                    })
+                    .unwrap();
+                std::fs::write(
+                    &path,
+                    rows[..=cutoff]
+                        .iter()
+                        .map(Value::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        + "\n",
+                )
+                .unwrap();
+                auth.gate_model_at.store(
+                    auth.model_checks.load(Ordering::SeqCst) + 1,
+                    Ordering::SeqCst,
+                );
+                let reopened = make(
+                    &dir,
+                    flow,
+                    script.clone(),
+                    auth.clone(),
+                    Some(schema()),
+                    None,
+                    false,
+                )
+                .await;
+                let session = reopened.open_session("flow", &sid, owner()).await.unwrap();
+                session.resume().await.unwrap();
+                (reopened, session, 2)
+            } else {
+                (initial, session, 1)
+            };
+            tokio::time::timeout(Duration::from_secs(5), auth.entered.notified())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(millis()) + 5)).await;
+            if unknown {
+                auth.unknown_execute.store(true, Ordering::SeqCst);
+            } else {
+                auth.deny_execute.store(true, Ordering::SeqCst);
+            }
+            auth.release.notify_one();
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), session.submission("run").wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                result,
+                json!({"status":"cancelled","code":"deadline"}),
+                "{boundary}, unknown={unknown}"
+            );
+            assert_eq!(script.count(), expected_calls);
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains(END_FEEDBACK)
+            );
             server.close().await.unwrap();
         }
     }

@@ -47,6 +47,7 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 | SDK / 多语言 | [add-multilanguage-sdks](changes/archive/2026-10-26-add-multilanguage-sdks/proposal.md) | 三种语言已实现并回归；共享规格与验收规则已合并 |
 | P1 / 应用接入 | [add-committed-tool-facts](changes/archive/2026-10-26-add-committed-tool-facts/proposal.md) | 三语言工具事实与有界只读已验收归档，规格已合并 |
 | P1 / 应用接入 | [add-workflow-end-tool](changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) | 三语言必备 end、提示、候选与恢复已验收归档，规格已合并 |
+| P1 / 完成协议 | [correct-missing-workflow-end](changes/archive/2026-10-27-correct-missing-workflow-end/proposal.md) | 三语言在原预算内纠正遗漏 end，恢复与停止对抗验证通过，已归档合并 |
 
 `changes/archive/` 保留当时的提案、实现设计和验收证据，其中早期内容使用 TypeScript API。它们是历史记录，不是现在的语言实现模板；本次不改写验收结论。当前规范以 `specs/` 和各语言 `openspec/specs/` 为准。跨语言补齐和后续修复见实现矩阵，不能把早期 TypeScript 勾选外推到其他语言。[可独立消费的核心 SDK](changes/archive/2026-10-26-prepare-consumable-core-sdk/proposal.md) 已完成三语言验收并归档，公共包边界已合入当前规格。语言层五项独立架构债务已完成评估、必要实现及验收后归档，范围与限制见[实现矩阵](../docs/implementation-matrix.md#五项架构债务处理2026-10-26)及各语言 OpenSpec 入口。
 

@@ -49,6 +49,8 @@ schema 版本目前由规格和本表声明，不新增 HTTP/SSE 的 `schemaVers
 
 workflow 调查角色需定义结束候选 schema；SDK 自动提供本机 `end` 工具及 system prompt 完成约束。有效 end 保存证据和成功回执后交付结构化候选，不额外采样结束语。父流程通过公开 SDK 读取所属调查的工具事实，再决定业务校验和阶段推进。本机业务工具不依赖 MCP；可选 MCP 适配沿用同一执行合同。无工具直接请求、generation 和 interactive 保持各自完成方式。
 
+调查正常输出文本但漏调 end 时，SDK 保存原回答并追加固定运行时反馈，在原调查、期限和模型调用额度内继续纠正。持续遗漏仍会耗尽原预算；已有工具结果不会因纠正或进程恢复而重新执行，已提交终态不会被复活。
+
 本地验证使用 npm tarball、Python wheel/sdist 与 Rust crate；[SDK 验证与打包流程](docs/development.md#sdk-包消费与发布检查)说明独立安装、版本/schema 检查和 CI 产物。实际 registry 地址、访问权限及许可证由项目发布配置确定，本地打包不构成正式发布。
 
 ## 文档与当前实现

@@ -4,7 +4,7 @@
 
 当前实现包括 generation、workflow、interactive 和 loop。workflow 由程序推进阶段，必要时创建单轮调查 conversation，在固定工具范围内调用 native/MCP，再校验结论并生成报告。四类 channel 共用 SDK、HTTP、JSONL、取消和权限检查；interactive 另提供正文 SSE 与消息历史。
 
-P0 [build-durable-generation](../../openspec/changes/archive/2026-10-23-build-durable-generation/tasks.md) 和 P1 [add-tool-workflows](../../openspec/changes/archive/2026-10-23-add-tool-workflows/tasks.md) 均已验收归档；P2 同样已验收归档，明细见 [add-interactive-channel](../../openspec/changes/archive/2026-10-23-add-interactive-channel/tasks.md)。[loop](../../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) 已实现固定间隔调度与每轮独立执行；[W-05](../../openspec/changes/archive/2026-10-26-add-blocking-compaction/proposal.md) 已实现通过无工具辅助采样进行阻塞压缩。动态计划、模型委派、手动及提前压缩、其他 sideband 用途和 feedback 尚未实施。完整目标仍见[架构文档](../../docs/design/README.md)，不能把那里列出的能力当成当前实现。
+P0 [build-durable-generation](../../openspec/changes/archive/2026-10-23-build-durable-generation/tasks.md) 和 P1 [add-tool-workflows](../../openspec/changes/archive/2026-10-23-add-tool-workflows/tasks.md) 均已验收归档；P2 同样已验收归档，明细见 [add-interactive-channel](../../openspec/changes/archive/2026-10-23-add-interactive-channel/tasks.md)。[loop](../../openspec/changes/archive/2026-10-24-add-loop-channel/proposal.md) 已实现固定间隔调度与每轮独立执行；[W-05](../../openspec/changes/archive/2026-10-26-add-blocking-compaction/proposal.md) 已实现通过无工具辅助采样进行阻塞压缩。动态计划、模型委派、手动及提前压缩、其他 sideband 用途和外部 feedback 尚未实施。完整目标仍见[架构文档](../../docs/design/README.md)，不能把那里列出的能力当成当前实现。
 
 ## 运行
 
@@ -351,3 +351,12 @@ end 的 evidence、配对回执、batch 清理、调查终态、父流程 candid
 [package.test.ts](../test/package/package.test.ts) 使用真实 `npm pack` tarball，在源码目录外的临时 consumer 安装并运行。未安装 MCP 时完成 generation、native 取证、end、事实/值读取与重启，并检查公开声明；确认没有自动安装 MCP。显式安装 optional peer 后，另启动本地 HTTP MCP fixture，经 `solaris-agent/mcp` 完成一次取证、end 候选及重开只读验证，模型调用两次、MCP 动作一次。consumer 在自身依赖目录严格编译新结果与事实类型，临时包、数据和服务均清理。
 
 跨语言相同模型脚本由根 [workflow-contract-cases.json](../../scripts/workflow-contract-cases.json) 驱动，TypeScript 适配器 [workflow-contract-runner.ts](../test/workflow-contract-runner.ts) 只使用公开 SDK。构建后在根运行 `python scripts/check-workflow-contract.py typescript`，10/10 个场景通过：直接 end、本机取证、明确工具失败、未知结果、参数纠正、混合批次、多个 end、文本停止、缺少 schema 和拒绝 end。适配器核对实际 schema/system 义务、候选 callRef、模型/工具次数、重开边界稳定与读取不采样；三语言比较由根验收记录汇总。本轮均为受控模型/native/MCP 测试，未新增真实模型 provider 或业务 MCP 联调记录。
+
+
+## 2026-10-26 缺少 end 的有限纠正
+
+[correct-missing-workflow-end](../../openspec/changes/archive/2026-10-27-correct-missing-workflow-end/proposal.md) 的 TypeScript 实现以原调查循环与 Journal active commit 继续普通文本 stop；非空正文与固定 system 反馈、原请求消费同批提交，不增加纠正计数或新输入。模型/工具预算、原期限及每个冻结请求已有 attempt 与压缩事实均沿原机制处理。已有 missing-end-call 终态保持只读，成功 end 仍直接收尾。
+
+[missing-end.test.ts](../test/missing-end.test.ts) 新增 22 个受控场景：取证前后文本纠正、复用证据、多次及空正文、最后模型名额、stop 夹工具、原结果/纠正历史/下一冻结请求三个重开边界、授权未知与撤权、取消和关闭期间的异步授权、调查提前到期、保存结果返回和采用两个授权位置的到期与拒绝/未知组合、已完成子调查到期后的父恢复、实际历史压缩、完整预算失败、loop 继承及旧终态不复活。重开测试使用真实已提交 JSONL 前缀，沿用现有故障注入方式，不将其记为新的 SIGKILL 验证。
+
+本轮 `npm test` 227/227、`npm run check` 和 `npm run test:package` 1/1 通过；包消费者增加 native 工具成功后普通文本 stop、反馈及 end 场景，确认取证只执行一次，后续直接报告请求及重开结果保持原行为。共同 runner 从实际 payload 投影纠正历史，并接受原 channel limits，供根共同 fixture 比较；`python scripts/check-workflow-contract.py typescript` 15/15 场景通过。以上为受控模型、本地文件与真实 tarball 消费验证，未新增真实 provider 或业务 MCP 联调。

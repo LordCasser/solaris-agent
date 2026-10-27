@@ -59,3 +59,16 @@
 具体回归见 [TypeScript](../typescript/test/tool-facts-end.test.ts)、[Python](../python/tests/test_tool_facts_end.py)、[Rust](../rust/tests/tool_facts_end.rs)。原 generation、interactive、直接 request 和 loop 回归继续通过；interactive 中伪造 end 不获得 workflow 完成权限。
 
 冻结实现后，TypeScript **205**、Python **160**、Rust 默认 **95**／MCP **100** 项通过，三种实际包的源码外消费者均通过。[共同 workflow 脚本](../scripts/check-workflow-contract.py) 的 **10 组**场景核对提示/schema、候选身份、事实、模型/工具次数与重开只读；[HTTP 脚本](../scripts/check-http-contract.py) 的 **13 组**稳定结果三语言一致。这是本地受控验证，没有新增真实 provider、业务 MCP、IAM、容器或主机断电验收。
+
+## 遗漏 end 纠正复核（2026-10-27）
+
+本轮沿原调查循环增加正常文本停止后的协议反馈。三位 Sol agent 分语言实现后，TypeScript 作者审查 Rust，Python 作者审查 TypeScript，父代理核对 Python 及共同停止、历史和预算边界。
+
+| 边界 | 发现与处理 | 证据 |
+|---|---|---|
+| 反馈来源与压缩 | 普通 user 历史被现有压缩解释为已接纳输入。反馈改用固定 system 消息，正文只来自 SDK 完成协议；不新增 submission 或授权记录。 | 三语言均实际触发纠正后的阻塞压缩，摘要来源包含反馈、原 end 定义和完成义务仍在；另测 context-budget 失败 |
+| 子期限与授权组合 | 只在纠正提交锁内检查子期限不足：前面的授权等待跨过子期限并返回拒绝/未知时，会先形成撤权失败或 blocked。审查在 TypeScript 实际运行中复现，Python 四组合回归修前全部失败。 | 修复后沿原请求/调查传递有效期限，在已有授权检查前后取父子较早值；拒绝和未知均按 deadline 取消，无迟到反馈。Python 另覆盖下一请求三个派发前授权位置 |
+| 已完成子调查 | 新子期限检查若先于已有 terminal 判断，会追溯取消早已成功的子调查，使父检查点无法继续。 | 三语言重开成功 child 后跨过其期限、父期限仍有效时，只读原候选并完成父流程，不重新采样 |
+| 原子推进与恢复 | 原回答、反馈和消费请求位置同批提交，不能只保存提示而重复消费结果。 | 原结果、纠正批次、下一冻结请求三边界恢复；Python 在下一冻结请求已启动时真实 SIGKILL，重开 payload 相同、反馈仅一次、成功工具不重执行 |
+
+新增定点回归见 [TypeScript](../typescript/test/missing-end.test.ts)、[Python](../python/tests/test_missing_end_correction.py)、[Rust](../rust/tests/tool_facts_end.rs)。原额度内持续遗漏按调用上限终止；空正文不伪造回答，正常 stop 夹工具按 invalid-output 拒绝。有效 end 后不再采样，旧终态不因新行为复活。最终计数、共同脚本和包消费证据见[实现矩阵](implementation-matrix.md)。

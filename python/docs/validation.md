@@ -96,3 +96,25 @@ python/.venv/bin/python scripts/check-workflow-contract.py python
 wheel 从 sdist 构建后安装到源码目录外的新 venv，移除 PYTHONPATH。默认路径明确确认未安装 MCP；公开 SDK 完成三阶段调查，每阶段先成功本机 lookup 再 end，父流程逐阶段读取事实并保存检查点，6 次模型采样、3 次该流程的工具执行；关闭重开读取三个原调查边界不增加调用。MCP extra 路径另外通过已安装 wheel 的官方 MCP 类型和受控 ClientSession 完成 lookup→end→父业务校验。该记录是受控 MCP，不是远端业务 MCP、provider、真实 IAM 或容器验收。
 
 版本保持 `0.1.0`，没有正式发布。公开调查结果由 text 改为 ToolValue 候选，宿主需添加 end schema 并改用 candidate。内部 call 新增结构化结果、commitSeq 和可选参数附件，不提供旧内部格式兼容层；部署仍须以准确 implementation_hash 标识原代码。两个根 change 的跨语言验收及归档由根任务单独记录。
+
+## 2026-10-26：调查遗漏 end 的有限纠正
+
+实现根 [correct-missing-workflow-end](../../openspec/changes/archive/2026-10-27-correct-missing-workflow-end/proposal.md) 的 Python 路径。仅 workflow / loop investigate 的 `stop=stop` 且无工具调用结果进入纠正；完整原结果不变，非空 assistant 正文、固定 system 反馈和消费原请求位置在同一 active commit 保存。提交锁内重读 request/turn 并复查资格、停止及调查较早期限，然后继续原循环。没有新输入、授权、工具回执、纠正计数器或额外额度；有效 end 仍不追加采样，direct request、interactive 和 generation 沿原行为。
+
+[test_missing_end_correction.py](../tests/test_missing_end_correction.py) 的 29 项测试覆盖未取证 text→native lookup→end、已取证 text→end 复用工具结果、workflow / loop、多次及空正文、原模型调用上限和 context-budget、stop 携带工具调用的 invalid-output、原结果/纠正批次/下一冻结请求三个持久边界恢复，以及提交前取消、关闭、明确撤权、未知授权 blocked 后显式恢复和调查较早 deadline。另有四个组合验证：已保存结果取回或纠正前授权等待中，较早 child deadline 到达且授权返回明确拒绝或未知，均先按 deadline 取消。修复前四项均失败；修复后授权检查沿原 request.owner/turn deadline 在等待前后比较父子有效期限。纠正后下一请求另覆盖许可后、凭证后和 attempt 登记后三处既有授权等待，分别返回拒绝或未知时也由原 child deadline 优先取消，六项均未派发第二次模型请求。实际阻塞压缩测试验证固定反馈进入摘要原文，不被当成新的 accepted input，压缩后的主请求保留 end schema 与 system 完成义务。
+
+另一个真实子进程在 lookup 已成功、text 已纠正、下一冻结模型请求已启动时直接 SIGKILL，没有调用 close，也未改写终态。现有 end 恢复测试另加 terminal-expired 边界，确认已成功的 child 在恢复时不会因自身期限已过而被取消；父期限仍有效时复用原候选继续保存检查点，不重新采样。重开先只读检查反馈恰好一次和未完成状态，显式 resume 后使用与强杀前相同的 payload，仅执行剩余 end，成功 lookup 不重做。该实验只证明进程终止恢复，不包含内核故障或断电保证。
+
+```sh
+cd python
+.venv/bin/python -m pytest -q tests
+# 189 passed in 6.56s
+.venv/bin/python scripts/check-package.py
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl
+.venv/bin/python scripts/check-package.py --mcp
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl (with MCP extra)
+openspec validate --all --strict --no-interactive
+# spec/native-runtime: 1 passed, 0 failed
+```
+
+包验证仍从实际 sdist 构建 wheel，安装到源码外的干净 venv 并移除 PYTHONPATH。默认无 MCP 和 MCP extra 两条路径均通过新增的 text 纠正→native lookup→end 场景；三阶段调查共 7 次模型采样、3 次调查 lookup，父流程逐阶段读取事实并持久推进，终态重开只读不增加调用。MCP 路径仍为官方类型与受控 ClientSession，不代表真实远端 MCP、provider 或 IAM 联调。版本保持 `0.1.0`，没有正式发布。

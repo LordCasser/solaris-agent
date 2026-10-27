@@ -17,6 +17,9 @@ from .protocol import ChatCompletions, estimate_input_tokens
 from .tools import Tool, bounded_text
 
 
+MISSING_END_FEEDBACK = "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish."
+
+
 def now():
     return time.time_ns() // 1_000_000
 
@@ -622,16 +625,19 @@ class _Stored:
                 await self.commit([change("loop", {**self.records["loop"], "blocked": code})])
             self.notify()
 
-    async def execution_allowed(self, epoch, request_id, model=None):
+    async def execution_allowed(self, epoch, request_id, model=None, deadline_at=None):
         if not self.live(epoch, request_id):
             return False
-        if self.input(request_id)["deadlineAt"] <= now():
+        deadline = self.input(request_id)["deadlineAt"]
+        if deadline_at is not None:
+            deadline = min(deadline, deadline_at)
+        if deadline <= now():
             await self.save_stop(request_id, "cancelled", "deadline", epoch)
             return False
         allowed = await self._allowed(self.init["owner"], "execute", self.input(request_id), model)
         if not self.live(epoch, request_id):
             return False
-        if self.input(request_id)["deadlineAt"] <= now():
+        if deadline <= now():
             await self.save_stop(request_id, "cancelled", "deadline", epoch)
             return False
         if allowed is False:
@@ -1003,7 +1009,7 @@ class _Stored:
 
     async def sample(self, key, role, request_id, epoch):
         limits = self.config["limits"]
-        while await self.execution_allowed(epoch, request_id, role["model"]):
+        while await self.execution_allowed(epoch, request_id, role["model"], self.records[key]["owner"]["deadlineAt"]):
             request = self.records[key]
             if request.get("replacedBy"):
                 key = "request:" + request["replacedBy"]
@@ -1032,7 +1038,7 @@ class _Stored:
             if previous.get("retryAt", 0) > now():
                 await asyncio.sleep(min(previous["retryAt"]-now(), max(0, deadline-now()))/1000)
             async with self.server._permits:
-                if not await self.execution_allowed(epoch, request_id, role["model"]):
+                if not await self.execution_allowed(epoch, request_id, role["model"], deadline):
                     return
                 try:
                     secret = await bounded(invoke(self.server._resolve_credential, clone(self.init["owner"]), role["endpoint"]["auth"]["credentialRef"]), self.server._authorization_timeout_ms)
@@ -1044,7 +1050,7 @@ class _Stored:
                 if not secret:
                     await self.block("credential-unavailable", epoch, request_id)
                     return
-                if not await self.execution_allowed(epoch, request_id, role["model"]):
+                if not await self.execution_allowed(epoch, request_id, role["model"], deadline):
                     return
                 number = len(attempts) + 1
                 attempt_key = f"attempt:{request['requestRef']}:{number}"
@@ -1052,7 +1058,7 @@ class _Stored:
                 if not await self.active_commit(epoch, request_id, lambda: [change(attempt_key, attempt)]):
                     return
                 self.partial, self.delta_sequence = None, 0
-                if not await self.execution_allowed(epoch, request_id, role["model"]):
+                if not await self.execution_allowed(epoch, request_id, role["model"], deadline):
                     return
                 result = None
                 async def stream():
@@ -1142,9 +1148,11 @@ class _Stored:
     async def investigate(self, conversation_key, request_id, epoch):
         key = "conversation:" + conversation_key
         limits = self.config["limits"]
-        while await self.execution_allowed(epoch, request_id):
+        while self.live(epoch, request_id):
             c = self.records[key]
             if c["turn"].get("terminal"):
+                return
+            if not await self.execution_allowed(epoch, request_id, deadline_at=c["turn"]["deadlineAt"]):
                 return
             if now() >= c["turn"]["deadlineAt"]:
                 await self.save_stop(request_id, "cancelled", "deadline", epoch)
@@ -1194,7 +1202,28 @@ class _Stored:
                     change(key, {**c, "turn": {**c["turn"], "modelCalls": c["turn"]["modelCalls"]+1, "request": request_key}})])
                 continue
             result = await self.sample(c["turn"]["request"], role, request_id, epoch)
-            if not result or not await self.execution_allowed(epoch, request_id, role["model"]):
+            if not result:
+                return
+            if self.init["kind"] in ("workflow", "loop") and result["stop"] == "stop" and not result.get("toolCalls"):
+                turn_id = c["turn"]["id"]
+                request_key = self.records[key]["turn"].get("request")
+                if not await self.execution_allowed(epoch, request_id, role["model"], c["turn"]["deadlineAt"]):
+                    return
+                async with self.storage:
+                    c = clone(self.records[key])
+                    if (not self.live(epoch, request_id) or c["turn"]["id"] != turn_id
+                            or c["turn"].get("request") != request_key or c["turn"].get("terminal")
+                            or self.records[request_key].get("result") != result):
+                        return
+                    if now() >= c["turn"]["deadlineAt"]:
+                        await self._save_stop(request_id, "cancelled", "deadline")
+                        return
+                    del c["turn"]["request"]
+                    messages = [{"role": "assistant", "content": result["text"]}] if result["text"].strip() else []
+                    messages.append({"role": "system", "content": MISSING_END_FEEDBACK})
+                    await self._active_commit(epoch, request_id, lambda: self.conversation_changes(c, messages))
+                continue
+            if not await self.execution_allowed(epoch, request_id, role["model"], c["turn"]["deadlineAt"]):
                 return
             c = clone(self.records[key])
             message_id = self.records[c["turn"]["request"]].get("messageId")
@@ -1205,8 +1234,6 @@ class _Stored:
             if message_id:
                 message["messageId"] = message_id
             if result["stop"] == "stop":
-                if self.init["kind"] in ("workflow", "loop"):
-                    raise ServiceError("missing-end-call")
                 if not result["text"].strip() or result.get("toolCalls"):
                     raise ServiceError("invalid-output")
                 c["turn"].update(terminal={"status": "completed", "text": result["text"]}, terminalAt=now())

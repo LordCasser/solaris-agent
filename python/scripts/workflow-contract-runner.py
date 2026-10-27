@@ -41,7 +41,7 @@ async def run(value):
             "sampling": {"maxOutputTokens": 128}, "tools": ["lookup"], "modelTools": value.get("modelTools", ["lookup"])}
     if value.get("endSchema") is not None:
         role["end"] = value["endSchema"]
-    definition = define_workflow_channel(name="workflow", version="1", tools=["lookup"], roles={"analyst": role}, initial=lambda _: {}, advance=advance, read_output=lambda text, _: json.loads(text))
+    definition = define_workflow_channel(name="workflow", version="1", tools=["lookup"], roles={"analyst": role}, initial=lambda _: {}, advance=advance, read_output=lambda text, _: json.loads(text), limits=value.get("limits", {}))
     endpoint = {"id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1", "auth": {"scheme": "bearer", "credentialRef": "key"}, "models": [{"id": "text", "contextTokens": 100000, "maxOutputTokens": 128}]}
     def authorize(access):
         return not (value.get("denyEnd") and access["action"] == "tool" and access.get("tool", {}).get("name") == "end")
@@ -56,6 +56,7 @@ async def run(value):
             before = model_calls
             facts = await handle.tool_facts(investigation_ref, request_id="run") if investigation_ref else None
             output = dict(status=result["status"], modelCalls=model_calls, toolExecutions=tool_executions,
+                          correctionHistories=[[{"role": m["role"], "content": m["content"]} for m in r["payload"]["messages"] if (m["role"] == "assistant" and not m.get("toolCalls") and m["content"].strip()) or (m["role"] == "system" and m["content"].startswith("Runtime feedback:"))] for r in requests],
                           facts=[{k: f.get(k) for k in ("name", "outcome", "code")} for f in facts["items"]] if facts else [],
                           endDeclared=bool(requests) and all(any(t["name"] == "end" and t["parameters"] == value["endSchema"] for t in r["payload"].get("tools", [])) and "must call end" in r["payload"]["messages"][0]["content"] for r in requests),
                           candidateMatchesEnd=bool(completed) and any(f["name"] == "end" and f["outcome"] == "succeeded" and f["callRef"] == completed["callRef"] for f in facts["items"]))

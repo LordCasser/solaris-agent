@@ -123,3 +123,19 @@ TypeScript SHALL 在异步授权前绑定原 Journal 的不可变记录视图与
 #### Scenario: 授权等待期间产生新提交
 - **WHEN** 事实页等待宿主 read 授权，调查同时保存新工具回执
 - **THEN** 该页仍采用进入读取时的记录视图与边界，后续按同一边界读取不会增加新回执；新的边界才能观察新事实
+
+### Requirement: 缺少 end 的纠正沿原子历史提交继续
+
+TypeScript SHALL 在原 `StoredSession.investigate` 循环处理 workflow/loop 调查的正常无工具 stop，保留原 request.result，并以同一次 Journal active commit 追加非空 assistant 正文及固定 system 运行时反馈、清除原 turn.request。空正文只保留在 request.result，不追加空 assistant。反馈 SHALL 使用既有 ModelMessage system 分支，不创建 input、submission、工具回执或额外运行状态；固定完成义务与 end schema 继续随原调查冻结。共同反馈文本、触发范围及预算规则见根 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)。
+
+#### Scenario: 已保存结果后阻塞或关闭
+- **WHEN** 普通文本结果已经保存，后续异步授权未知、撤权、取消、调查提前到期或 session 关闭使执行资格失效
+- **THEN** 授权前后复核原 request.owner/turn 的较早期限，同时到期与授权拒绝或未知时按 deadline 收尾；不提交迟到纠正；可恢复的授权阻塞和本地关闭经显式 resume 继续原结果，已保存停止和终态保持最终决定
+
+#### Scenario: 三个纠正提交边界重开
+- **WHEN** 在原结果保存后、纠正历史提交后或下一冻结请求保存后重开
+- **THEN** 只完成原位置的剩余工作，正文和反馈不重复，既有成功工具不重执行，原模型/工具次数、期限和请求 attempt/压缩事实保留
+
+#### Scenario: 纠正历史触发完整上下文预算
+- **WHEN** 纠正正文及反馈使下一模型请求达到完整输入预算
+- **THEN** 沿既有闭合前缀与阻塞压缩机制处理，固定 system 完成义务和 end schema 保留；无法合法压缩时按 context-budget 收尾，不为纠正重置或增加额度

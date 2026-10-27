@@ -469,7 +469,7 @@
     }
   },
   {
-    "id": "missing-end",
+    "id": "missing-end-then-correct",
     "input": {
       "endSchema": {
         "type": "object",
@@ -487,6 +487,17 @@
         {
           "text": "I am finished",
           "stop": "stop"
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
         }
       ],
       "toolResult": {
@@ -496,11 +507,32 @@
       }
     },
     "expected": {
-      "status": "failed",
-      "code": "missing-end-call",
-      "modelCalls": 1,
+      "status": "completed",
+      "candidate": {
+        "answer": "done"
+      },
+      "modelCalls": 2,
       "toolExecutions": 0,
-      "facts": []
+      "facts": [
+        {
+          "name": "end",
+          "outcome": "succeeded",
+          "code": null
+        }
+      ],
+      "correctionHistories": [
+        [],
+        [
+          {
+            "role": "assistant",
+            "content": "I am finished"
+          },
+          {
+            "role": "system",
+            "content": "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish."
+          }
+        ]
+      ]
     }
   },
   {
@@ -551,6 +583,386 @@
       "modelCalls": 0,
       "toolExecutions": 0,
       "facts": []
+    }
+  },
+  {
+    "id": "text-before-tool-then-end",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "Need to submit the report.",
+          "stop": "stop"
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "lookup-1",
+              "name": "lookup",
+              "arguments": "{\"query\":\"evidence\"}"
+            }
+          ]
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      }
+    },
+    "expected": {
+      "status": "completed",
+      "candidate": {
+        "answer": "done"
+      },
+      "modelCalls": 3,
+      "toolExecutions": 1,
+      "facts": [
+        {
+          "name": "lookup",
+          "outcome": "succeeded",
+          "code": null
+        },
+        {
+          "name": "end",
+          "outcome": "succeeded",
+          "code": null
+        }
+      ],
+      "correctionHistories": [
+        [],
+        [
+          {
+            "role": "assistant",
+            "content": "Need to submit the report."
+          },
+          {
+            "role": "system",
+            "content": "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish."
+          }
+        ],
+        [
+          {
+            "role": "assistant",
+            "content": "Need to submit the report."
+          },
+          {
+            "role": "system",
+            "content": "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish."
+          }
+        ]
+      ]
+    }
+  },
+  {
+    "id": "tool-before-text-then-end",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "lookup-1",
+              "name": "lookup",
+              "arguments": "{\"query\":\"evidence\"}"
+            }
+          ]
+        },
+        {
+          "text": "Evidence collected.",
+          "stop": "stop"
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      }
+    },
+    "expected": {
+      "status": "completed",
+      "candidate": {
+        "answer": "done"
+      },
+      "modelCalls": 3,
+      "toolExecutions": 1,
+      "facts": [
+        {
+          "name": "lookup",
+          "outcome": "succeeded",
+          "code": null
+        },
+        {
+          "name": "end",
+          "outcome": "succeeded",
+          "code": null
+        }
+      ],
+      "correctionHistories": [
+        [],
+        [],
+        [
+          {
+            "role": "assistant",
+            "content": "Evidence collected."
+          },
+          {
+            "role": "system",
+            "content": "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish."
+          }
+        ]
+      ]
+    }
+  },
+  {
+    "id": "empty-and-repeated-text-then-end",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "",
+          "stop": "stop"
+        },
+        {
+          "text": "Still finished.",
+          "stop": "stop"
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      }
+    },
+    "expected": {
+      "status": "completed",
+      "candidate": {
+        "answer": "done"
+      },
+      "modelCalls": 3,
+      "toolExecutions": 0,
+      "facts": [
+        {
+          "name": "end",
+          "outcome": "succeeded",
+          "code": null
+        }
+      ],
+      "correctionHistories": [
+        [],
+        [
+          {
+            "role": "system",
+            "content": "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish."
+          }
+        ],
+        [
+          {
+            "role": "system",
+            "content": "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish."
+          },
+          {
+            "role": "assistant",
+            "content": "Still finished."
+          },
+          {
+            "role": "system",
+            "content": "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish."
+          }
+        ]
+      ]
+    }
+  },
+  {
+    "id": "missing-end-exhausts-original-budget",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "First report.",
+          "stop": "stop"
+        },
+        {
+          "text": "Second report.",
+          "stop": "stop"
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      },
+      "limits": {
+        "maxModelCalls": 2
+      }
+    },
+    "expected": {
+      "status": "failed",
+      "code": "model-call-limit",
+      "modelCalls": 2,
+      "toolExecutions": 0,
+      "facts": [],
+      "correctionHistories": [
+        [],
+        [
+          {
+            "role": "assistant",
+            "content": "First report."
+          },
+          {
+            "role": "system",
+            "content": "Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish."
+          }
+        ]
+      ]
+    }
+  },
+  {
+    "id": "normal-stop-with-tool-is-invalid",
+    "input": {
+      "endSchema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "additionalProperties": false
+      },
+      "responses": [
+        {
+          "text": "Malformed stop",
+          "stop": "stop",
+          "toolCalls": [
+            {
+              "id": "lookup-1",
+              "name": "lookup",
+              "arguments": "{\"query\":\"evidence\"}"
+            }
+          ]
+        },
+        {
+          "text": "",
+          "stop": "tools",
+          "toolCalls": [
+            {
+              "id": "end-1",
+              "name": "end",
+              "arguments": "{\"answer\":\"done\"}"
+            }
+          ]
+        }
+      ],
+      "toolResult": {
+        "data": {
+          "loaded": true
+        }
+      }
+    },
+    "expected": {
+      "status": "failed",
+      "code": "invalid-output",
+      "modelCalls": 1,
+      "toolExecutions": 0,
+      "facts": [],
+      "correctionHistories": [
+        []
+      ]
     }
   }
 ]

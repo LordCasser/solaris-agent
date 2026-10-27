@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import json
 from unittest.mock import patch
 from uuid import uuid4
@@ -89,8 +90,8 @@ def test_end_is_frozen_visible_and_completes_without_extra_sampling(tmp_path, ki
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("mode", ["schema", "denied", "text"])
-def test_end_definition_permission_and_plain_text_fail_explicitly(tmp_path, mode):
+@pytest.mark.parametrize("mode", ["schema", "denied"])
+def test_end_definition_and_permission_fail_explicitly(tmp_path, mode):
     async def scenario():
         role = {k: v for k, v in ROLE.items() if k != "end"} if mode == "schema" else ROLE
         model = Model([{"type": "result", "text": "I called all tools successfully", "stop": "stop"}])
@@ -99,9 +100,9 @@ def test_end_definition_permission_and_plain_text_fail_explicitly(tmp_path, mode
         try:
             handle = await session(core)
             await handle.submit(request_id="run", content="task")
-            expected = "missing-end-schema" if mode == "schema" else "tool-permission-denied" if mode == "denied" else "missing-end-call"
+            expected = "missing-end-schema" if mode == "schema" else "tool-permission-denied"
             assert await finish(handle) == {"status": "failed", "code": expected}
-            assert len(model.requests) == (0 if mode in ("schema", "denied") else 1)
+            assert len(model.requests) == 0
         finally:
             await core.close()
     asyncio.run(scenario())
@@ -197,14 +198,16 @@ def test_large_values_paging_authorization_and_terminal_restart_are_read_only(tm
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("boundary", ["evidence", "receipt", "terminal", "checkpoint"])
+@pytest.mark.parametrize("boundary", ["evidence", "receipt", "terminal", "terminal-expired", "checkpoint"])
 def test_end_recovery_reuses_original_candidate_at_each_commit_boundary(tmp_path, boundary):
     async def scenario():
+        from solaris_agent.core import now
+        child_deadline = now() + 10000
         async def advance(checkpoint, context):
             if checkpoint:
                 await context.finish("accepted")
                 return
-            result = await context.investigate("analysis", "analyst", "task")
+            result = await context.investigate("analysis", "analyst", "task", deadline_at=child_deadline)
             if result["status"] == "completed":
                 assert result["candidate"] == {"value": {"report": "candidate"}}
                 await context.save({"accepted": result["callRef"]})
@@ -219,7 +222,7 @@ def test_end_recovery_reuses_original_candidate_at_each_commit_boundary(tmp_path
         async def interrupt(changes):
             seq = await original(changes)
             hit = any((e["id"].startswith("call:") and ("evidence" in e["value"] if boundary == "evidence" else "outcome" in e["value"])) if boundary in ("evidence", "receipt") else
-                      (e["id"].startswith("conversation:") and e["value"].get("turn", {}).get("terminal")) if boundary == "terminal" else
+                      (e["id"].startswith("conversation:") and e["value"].get("turn", {}).get("terminal")) if boundary in ("terminal", "terminal-expired") else
                       (e["id"].startswith("workflow:") and e["value"].get("revision") == 1) for e in changes)
             if hit and not stopped.is_set():
                 stored.ready = False
@@ -237,8 +240,9 @@ def test_end_recovery_reuses_original_candidate_at_each_commit_boundary(tmp_path
         core = await open_core(tmp_path, definition, Model([]))
         try:
             handle = await core.open_session(channel="workflow", session_id=sid, principal=OWNER)
-            await handle.resume()
-            assert (await finish(handle))["status"] == "completed"
+            with patch("solaris_agent.core.now", return_value=child_deadline) if boundary == "terminal-expired" else nullcontext():
+                await handle.resume()
+                assert (await finish(handle))["status"] == "completed"
             fact, = (await handle.tool_facts(ref_for(handle), request_id="run"))["items"]
             assert fact["callRef"] == original_call["callRef"] and fact["outcome"] == "succeeded"
             assert next(v for k, v in handle._stored.records.items() if k.startswith("call:"))["attempts"] == 1

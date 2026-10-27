@@ -74,6 +74,10 @@ Python SHALL 以 role 的 `end` JSON schema 装配本机结束工具，并使用
 - **WHEN** end 证据、配对或调查终态已经追加，父 advance 尚未保存下一检查点
 - **THEN** 原 asyncio 状态机复用这些记录继续收尾及候选交付，不重新调用模型或创建另一个候选提交
 
+#### Scenario: Python 调查正常文本停止后有限纠正
+- **WHEN** workflow 或 loop 调查的原请求保存 `stop=stop` 且没有工具调用的完整结果
+- **THEN** 在同一存储锁内复查原 request、turn、当前执行资格、停止和调查期限，将非空 assistant 正文、固定 system 反馈及消费原请求位置同批追加；原 result 保留，恢复不重复反馈、不重做成功工具，后续采样沿原额度和期限继续，反馈可进入原阻塞压缩路径
+
 ### Requirement: Python 已提交工具事实是只读投影
 
 Python SHALL 提供 `Session.tool_facts()`、`Session.read_tool_value()` 及绑定当前输入的 WorkflowContext 委托，实现根 [tool-conversations](../../../../openspec/specs/tool-conversations/spec.md) 的已提交事实合同。投影 SHALL 使用原闭合 call 的稳定 commitSeq 与 JSON 字典，不保存历史快照。参数和证据大值 SHALL 使用原 artifacts 机制，UTF-8 分片不切开字符。读取授权 SHALL 独立检查知识来源及每个工具自己的来源和验证参数，不能调用执行授权或隐式 resume。

@@ -114,3 +114,13 @@ python3 scripts/check-workflow-contract.py rust
 独立对抗复核另外补充三个定点回归：父期限尚未到达、最后 end 授权跨过子期限时仍按 deadline 取消；格式化完成后的最后配对授权被撤销时，保存明确失败配对且不出现 unclosed-tool-batch；无结果证据时保留 invalid-tool-result/tool-evidence-too-large 的结构化原因及 unknown 结果状态。
 
 end 当前工具授权的 8 个位置均有覆盖：出生检查，以及其后 7 个检查位置的 Denied/Unknown 共 14 组交错；Denied 先配对再失败，Unknown 保持未终态并沿原调用显式恢复，所有恢复仍只采样一次。
+
+## 调查遗漏 end 纠正验证（2026-10-27）
+
+共同 change `correct-missing-workflow-end` 沿原调查循环处理正常无工具文本停止：非空 assistant 正文、固定 system 反馈及消费原 request 位置在同一提交保存；空正文只保存反馈，原 result 不改写。反馈不新增接纳输入或工具回执，原模型、工具和上下文预算继续累计。`stop=stop` 携带工具调用仍按 `invalid-output` 拒绝。
+
+`tests/tool_facts_end.rs` 新增 7 项测试，覆盖 workflow/loop 调查在取证前后纠正、多次和空正文、原工具证据复用、模型与上下文额度耗尽、结果/纠正/下一冻结请求三个提交边界恢复，以及纠正后的真实阻塞压缩路径。授权等待的暂停 fixture 验证取消、关闭、较早子期限、撤权和 Unknown 后显式恢复；子期限跨过异步授权时，sample 读取原结果与纠正前两处均检查 Denied/Unknown 的四种组合，按 deadline 收尾。既有恢复测试增加子调查成功后期限到达、父流程仍采纳原候选；历史 `missing-end-call` 终态重放保持失败，不重新采样。
+
+最终 `cargo test --locked` **102 项**、`cargo test --locked --features mcp` **107 项**通过，均包含 3 项 compile-fail doctest；调查/事实文件分别为 22/23 项。`cargo build --locked --example server --example workflow_contract`、`cargo fmt --check`、Rust OpenSpec strict 与 Rust 范围 diff 检查通过。实际 `.crate` 解到源码目录之外后，公开 API 消费者默认 **2 项**、MCP **3 项**通过，覆盖取证后文本遗漏 end、接收反馈后用原工具结果完成及关闭重开幂等读取。
+
+这些是本地受控协议、权限暂停和完整提交前缀重放验证，没有新增真实模型服务、IAM 或业务 MCP 联调。共同 workflow/HTTP/SIGKILL 同轮结果由根 change 与实施矩阵记录。跨语言验收仍使用本项目 `target/` 的 examples，待根验收结束统一清理，保留锁文件与全局依赖缓存。

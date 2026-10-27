@@ -1155,11 +1155,23 @@ impl Stored {
         Ok(())
     }
     async fn execution_allowed(&self, epoch: u64, id: &str, model: Option<&Value>) -> Result<bool> {
+        self.execution_allowed_until(epoch, id, model, None).await
+    }
+    async fn execution_allowed_until(
+        &self,
+        epoch: u64,
+        id: &str,
+        model: Option<&Value>,
+        deadline: Option<u64>,
+    ) -> Result<bool> {
         if !self.live(epoch, id).await {
             return Ok(false);
         }
         let item = self.input(id).await.unwrap();
-        if n(&item["deadlineAt"]) <= now() {
+        let deadline = deadline
+            .unwrap_or(n(&item["deadlineAt"]))
+            .min(n(&item["deadlineAt"]));
+        if deadline <= now() {
             self.save_stop(id, "cancelled", "deadline", epoch).await?;
             return Ok(false);
         }
@@ -1174,7 +1186,7 @@ impl Stored {
         if !self.live(epoch, id).await {
             return Ok(false);
         }
-        if n(&item["deadlineAt"]) <= now() {
+        if deadline <= now() {
             self.save_stop(id, "cancelled", "deadline", epoch).await?;
             return Ok(false);
         }
@@ -3445,16 +3457,22 @@ impl Stored {
         let config = self.config().await;
         let limits = &config["limits"];
         let mut key = original_key.to_owned();
-        while self
-            .execution_allowed(epoch, id, Some(&role["model"]))
-            .await?
-        {
+        loop {
             let request = record(&self.records().await, &key)?;
+            let deadline = n(&request["owner"]["deadlineAt"]);
+            let authorization_deadline = (!request["owner"]["conversationKey"].is_null()
+                || request["purpose"] == "summary")
+                .then_some(deadline);
+            if !self
+                .execution_allowed_until(epoch, id, Some(&role["model"]), authorization_deadline)
+                .await?
+            {
+                return Ok(None);
+            }
             if let Some(next) = request["replacedBy"].as_str() {
                 key = format!("request:{next}");
                 continue;
             }
-            let deadline = n(&request["owner"]["deadlineAt"]);
             if now() >= deadline {
                 self.save_stop(id, "cancelled", "deadline", epoch).await?;
                 return Ok(None);
@@ -3516,7 +3534,7 @@ impl Stored {
             }
             let _permit = server.0.requests.acquire().await?;
             if !self
-                .execution_allowed(epoch, id, Some(&role["model"]))
+                .execution_allowed_until(epoch, id, Some(&role["model"]), authorization_deadline)
                 .await?
             {
                 return Ok(None);
@@ -3539,7 +3557,7 @@ impl Stored {
                 }
             };
             if !self
-                .execution_allowed(epoch, id, Some(&role["model"]))
+                .execution_allowed_until(epoch, id, Some(&role["model"]), authorization_deadline)
                 .await?
             {
                 return Ok(None);
@@ -3557,7 +3575,7 @@ impl Stored {
                 self.state.lock().await.partial = Value::Null;
             }
             if !self
-                .execution_allowed(epoch, id, Some(&role["model"]))
+                .execution_allowed_until(epoch, id, Some(&role["model"]), authorization_deadline)
                 .await?
             {
                 return Ok(None);
@@ -3684,7 +3702,6 @@ impl Stored {
                 }
             }
         }
-        Ok(None)
     }
     fn input_without_lock<'a>(&self, state: &'a Runtime, id: &str) -> Result<&'a Value> {
         state
@@ -3781,13 +3798,18 @@ impl Stored {
         let config = self.config().await;
         let limits = &config["limits"];
         let investigation = self.init().await.unwrap()["kind"] != "interactive";
-        while self.execution_allowed(epoch, id, None).await? {
+        loop {
             let mut c = record(&self.records().await, &key)?;
-            if !c["turn"]["terminal"].is_null() {
+            let deadline = c["turn"]["terminal"]
+                .is_null()
+                .then(|| n(&c["turn"]["deadlineAt"]));
+            if !self
+                .execution_allowed_until(epoch, id, None, deadline)
+                .await?
+            {
                 return Ok(());
             }
-            if now() >= n(&c["turn"]["deadlineAt"]) {
-                self.save_stop(id, "cancelled", "deadline", epoch).await?;
+            if !c["turn"]["terminal"].is_null() {
                 return Ok(());
             }
             let role = &config["roles"][s(&c["role"])];
@@ -3884,12 +3906,18 @@ impl Stored {
                 return Ok(());
             };
             if !self
-                .execution_allowed(epoch, id, Some(&role["model"]))
+                .execution_allowed_until(
+                    epoch,
+                    id,
+                    Some(&role["model"]),
+                    Some(n(&c["turn"]["deadlineAt"])),
+                )
                 .await?
             {
                 return Ok(());
             }
             c = record(&self.records().await, &key)?;
+            let original_turn = c["turn"].clone();
             let request = record(&self.records().await, s(&c["turn"]["request"]))?;
             remove(&mut c["turn"], "request");
             if result["stop"] == "length" {
@@ -3900,10 +3928,44 @@ impl Stored {
                 message["messageId"] = request["messageId"].clone();
             }
             if result["stop"] == "stop" {
-                if self.init().await.unwrap()["kind"] != "interactive" {
-                    return Err(err("missing-end-call"));
+                if !array(&result["toolCalls"]).is_empty() {
+                    return Err(err("invalid-output"));
                 }
-                if s(&result["text"]).trim().is_empty() || !array(&result["toolCalls"]).is_empty() {
+                if investigation {
+                    let mut messages = vec![];
+                    if !s(&result["text"]).trim().is_empty() {
+                        messages.push(message);
+                    }
+                    messages.push(json!({"role":"system","content":"Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish."}));
+                    let changes = conversation_changes(&c, messages)?;
+                    let committed = self
+                        .checked_commit(epoch, id, changes, |records| {
+                            let current = &records[&key];
+                            if current["turn"] != original_turn
+                                || records[s(&original_turn["request"])]["result"] != result
+                            {
+                                return Err(Error::new("stale-invocation", 503));
+                            }
+                            if now() >= n(&current["turn"]["deadlineAt"]) {
+                                return Err(err("deadline"));
+                            }
+                            Ok(())
+                        })
+                        .await;
+                    match committed {
+                        Err(error) if error.code == "deadline" => {
+                            self.save_stop(id, "cancelled", "deadline", epoch).await?;
+                            return Ok(());
+                        }
+                        result => {
+                            if !result? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if s(&result["text"]).trim().is_empty() {
                     return Err(err("invalid-output"));
                 }
                 c["turn"]["terminal"] = json!({"status":"completed","text":result["text"]});
@@ -3952,7 +4014,6 @@ impl Stored {
                 return Err(err("tool-call-limit"));
             }
         }
-        Ok(())
     }
     async fn compact(&self, key: &str, role: &Value, id: &str, epoch: u64) -> Result<()> {
         let config = self.config().await;
@@ -4028,7 +4089,12 @@ impl Stored {
             return Ok(());
         };
         if !self
-            .execution_allowed(epoch, id, Some(&role["model"]))
+            .execution_allowed_until(
+                epoch,
+                id,
+                Some(&role["model"]),
+                Some(n(&source["owner"]["deadlineAt"])),
+            )
             .await?
         {
             return Ok(());

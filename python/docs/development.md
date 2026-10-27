@@ -126,7 +126,7 @@ async def advance(checkpoint, context):
     await context.finish(value["report"])
 ```
 
-上例的 `lookup` 是宿主通过 `define_tool(..., execute=...)` 注册的本机工具；换成 `define_mcp_tool` 时事实语义不变。业务需要更严格的材料检查时，检查实际工具身份、验证参数、`isError`、调用所属调查以及业务候选。模型自述不证明工具已执行。失败、取消或外部结果未知的事实不能计作成功。普通文本结束调查会报 `missing-end-call`；无效 end 参数及非独占批次可在原预算内纠正，不会额外赠送采样。
+上例的 `lookup` 是宿主通过 `define_tool(..., execute=...)` 注册的本机工具；换成 `define_mcp_tool` 时事实语义不变。业务需要更严格的材料检查时，检查实际工具身份、验证参数、`isError`、调用所属调查以及业务候选。模型自述不证明工具已执行。失败、取消或外部结果未知的事实不能计作成功。调查以普通文本正常停止且没有工具调用时，SDK 保存原结果，追加非空 assistant 正文和固定 system 反馈，要求沿现有证据独立调用 end，然后继续原循环。反馈不是新 submission 或用户授权；模型、工具、期限及压缩额度保持原值。无效 end 参数及非独占批次同样在原预算内纠正；持续遗漏 end 最终按原模型调用上限、期限或上下文预算结束。`stop=stop` 同时携带工具调用仍报 `invalid-output`。
 
 调查完成结果只暴露候选；最终业务结果仍由 `finish()` 提交字符串并经过 channel 的 `read_output`。`request()` 不启用工具循环，仍返回 `text`。终态重启后的宿主只读操作用 `session.tool_facts(ref, request_id="原 ID", until_commit=...)` 和 `session.read_tool_value(...)`，无需 resume；引用必须由原调查返回并由宿主保存，不能用另一次调查替代。
 

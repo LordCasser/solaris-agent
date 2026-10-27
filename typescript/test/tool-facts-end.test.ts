@@ -37,9 +37,9 @@ test('missing definition, invalid schema and all reserved end registrations fail
   const s=await f.create();assert.deepEqual(await(await s.submit({requestId:'q',content:'x'})).wait(),{status:'failed',code:'missing-end-schema'});assert.equal(samples,0);
 });
 
-test('ordinary model stop is missing-end-call with no corrective sample',async t=>{
+test('repeated ordinary model stops exhaust the original model budget',async t=>{
   let samples=0;const f=await setup(t,{channels:[channel()],tools:[],protocol:{async *stream(){samples++;yield {type:'result',text:'I called everything',stop:'stop'};}}});
-  const s=await f.create();assert.deepEqual(await(await s.submit({requestId:'q',content:'x'})).wait(),{status:'failed',code:'missing-end-call'});assert.equal(samples,1);
+  const s=await f.create();assert.deepEqual(await(await s.submit({requestId:'q',content:'x'})).wait(),{status:'failed',code:'model-call-limit'});assert.equal(samples,12);
   assert.deepEqual((await s.toolFacts({requestId:'q',investigationRef:'conversation:child'})).items,[]);
 });
 

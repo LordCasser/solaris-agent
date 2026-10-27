@@ -140,7 +140,7 @@ async def main():
                     "end": {"type": "object", "properties": {"stage": {"type": "integer"}}, "required": ["stage"], "additionalProperties": False}}},
             initial=lambda _: {"stage": 0}, advance=advance_stages,
             read_output=lambda text, _: text)
-        staged_model = Protocol([
+        staged_model = Protocol([[{"type": "result", "text": "candidate before collecting evidence", "stop": "stop"}]] + [
             event for stage in range(3) for event in (
                 [{"type": "result", "text": "", "stop": "tools", "toolCalls": [{"id": f"lookup-{stage}", "name": "lookup", "arguments": "{}"}]}],
                 [{"type": "result", "text": "", "stop": "tools", "toolCalls": [{"id": f"end-{stage}", "name": "end", "arguments": '{"stage":%d}' % stage}]}],
@@ -150,7 +150,10 @@ async def main():
         core = await server(staged_dir, staged, staged_model, [tool])
         session = await core.create_session(channel="staged", session_id="00000000-0000-4000-8000-000000000004", principal=OWNER)
         assert await (await session.submit(request_id="stages", content="start")).wait() == {"status": "completed", "output": "three stages accepted"}
-        assert staged_model.calls == 6 and tool_executions == 4 and len(refs) == 3
+        assert staged_model.calls == 7 and tool_executions == 4 and len(refs) == 3
+        corrected = staged_model.requests[1]["payload"]["messages"]
+        assert any(m["role"] == "assistant" and m["content"] == "candidate before collecting evidence" for m in corrected)
+        assert len([m for m in corrected if m["role"] == "system" and m["content"].startswith("Runtime feedback:")]) == 1
         await core.close()
         no_sampling = Protocol([])
         core = await server(staged_dir, staged, no_sampling, [tool])

@@ -123,8 +123,32 @@ impl Protocol for MockProtocol {
             })
         });
         let event = if tools {
-            self.0.workflow_calls.fetch_add(1, Ordering::SeqCst);
+            let call = self.0.workflow_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 1 {
+                assert!(has_tool_result);
+                return Ok(Box::pin(stream::iter(vec![Ok(
+                    json!({"type":"result","text":"The fact was found","stop":"stop"}),
+                )])));
+            }
             if has_tool_result {
+                let messages = payload["messages"].as_array().unwrap();
+                assert_eq!(
+                    messages
+                        .iter()
+                        .filter(|message| message["role"] == "system"
+                            && message["content"]
+                                .as_str()
+                                .is_some_and(|text| text.starts_with("Runtime feedback:")))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    messages
+                        .iter()
+                        .filter(|message| message["role"] == "tool")
+                        .count(),
+                    1
+                );
                 json!({"type":"result","text":"","stop":"tools","toolCalls":[{"id":"end","name":"end","arguments":"{\"text\":\"workflow found the fact\"}"}]})
             } else {
                 json!({
@@ -314,7 +338,7 @@ async fn generation_and_tool_workflow_survive_close_reopen_and_idempotent_retrie
         json!({"status":"completed","output":"workflow found the fact"})
     );
     assert_eq!(counts.generation_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(counts.workflow_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(counts.workflow_calls.load(Ordering::SeqCst), 3);
     assert_eq!(counts.tool_calls.load(Ordering::SeqCst), 1);
     server.close().await.unwrap();
 
@@ -347,7 +371,7 @@ async fn generation_and_tool_workflow_survive_close_reopen_and_idempotent_retrie
         json!({"status":"completed","output":"workflow found the fact"})
     );
     assert_eq!(counts.generation_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(counts.workflow_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(counts.workflow_calls.load(Ordering::SeqCst), 3);
     assert_eq!(counts.tool_calls.load(Ordering::SeqCst), 1);
     reopened.close().await.unwrap();
 }

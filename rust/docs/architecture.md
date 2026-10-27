@@ -108,7 +108,7 @@ workflow/loop 的 `WorkflowContext::investigate` 使用角色的 `end` 对象 JS
 
 调查完成返回 `{status:"completed", ref, callRef, candidate}`。`candidate` 与工具事实中的参数、证据共用 `ToolValue`：小值为 `{value: ...}`，大值为 `{ref:{callRef,field,bytes,sha256}}`。内联阈值为 `min(8192, maxModelOutputBytes)`。终态只存成功 `end` 的 `callRef`，读取时从原工具证据投影候选；不会复制候选账本。父 handler 仍须检查候选和所需工具事实，再调用 `save` 或 `finish`。
 
-批次接纳后、任何派发前检查 `end` 独占条件；混合/多个 `end` 的全部调用分别配对为 `end-exclusive-batch`，没有外部执行。无效参数允许在原额度内纠正；普通文本停止为 `missing-end-call`。证据、工具配对和调查终态分别持久提交，成功后不再采样。end 当前权限否定为 `tool-permission-denied`；权限未知会阻塞，显式 `resume` 沿原输入期限继续。停止和 epoch 检查仍在原提交边界生效；调查终态提交在锁内另外复核子调查期限，最后一次异步授权跨过子期限也不能成功。
+批次接纳后、任何派发前检查 `end` 独占条件；混合/多个 `end` 的全部调用分别配对为 `end-exclusive-batch`，没有外部执行。无效参数允许在原额度内纠正。workflow/loop 调查的正常无工具文本停止会保留原 request.result，在同一 `checked_commit` 中追加非空 assistant 正文和固定 system 运行时反馈、消费 `turn.request`；空正文只追加反馈。反馈不是接纳输入，不创建 submission、授权或工具回执。原循环继续使用累计模型/工具额度和原期限；持续遗漏由 `model-call-limit`、deadline 或 `context-budget` 收尾，没有专用纠正计数器。`stop=stop` 同时携带工具调用按 `invalid-output` 拒绝。证据、工具配对和调查终态分别持久提交，成功后不再采样。end 当前权限否定为 `tool-permission-denied`；权限未知会阻塞，显式 `resume` 沿原输入期限继续。停止和 epoch 检查仍在原提交边界生效；调查终态与文本纠正提交在锁内另外复核子调查期限；纠正也核对原 turn 和 request.result，模型请求与活跃调查的授权在等待前后均使用父子较早期限，授权等待跨过子期限时，deadline 先于 Denied/Unknown 的处理；已成功调查只按父流程期限采用原候选。纠正前、纠正后及下一请求冻结后的恢复分别消费原结果或沿已冻结请求继续，不重复反馈和已完成取证。system 反馈可进入原阻塞压缩路径，不会被重建成历史已接纳输入。
 
 公开只读接口集中于 `Session::tool_facts` 和 `Session::read_tool_value`，`WorkflowContext` 委托同一实现。`ToolFactsOptions::new(request_id)` 默认每页 50 项/65536 字节；可设置 `until_commit`、`cursor`、`limit`（1..100）及 `max_bytes`（256..65536）。父 context 隐式覆盖为本次 request ID。调查引用必须属于该 submission；跨 session、调查和 submission 的调用引用不能互相替代。
 

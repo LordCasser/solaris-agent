@@ -99,3 +99,21 @@ Rust 的 [运行时](../rust/tests/runtime.rs)、[压缩与工具恢复](../rust
 整体、三语言包及共同 schema 仍为初始 **0.1.0**。已生成最新 `dist/sdk/` 产物，核对其中 TypeScript 构建文件、Python 源码及 Rust 源码与最终实现一致；本地打包不构成正式发布。验证后已清理本项目 Rust `target/`，保留 Cargo.lock、分发产物及全局依赖缓存。本轮只记录受控模型/native/MCP 与本地进程恢复，没有扩展真实联调范围。
 
 归档后，根层及语言层当前规格 **10/10** strict 校验通过；根目录 **9 项**、语言目录合计 **9 项**归档任务完成检查通过。两个新增 change 归档前均通过 strict 校验，由 OpenSpec 合并共 **9 项**新增 requirement。185 篇 Markdown 的 897 个本地文件链接检查通过，`git diff --check` 无错误，`check-release.py --tag v0.1.0` 确认三种包/锁文件和六项共同 schema 映射一致。
+
+## 遗漏 end 的有限纠正（2026-10-27）
+
+[correct-missing-workflow-end](../openspec/changes/archive/2026-10-27-correct-missing-workflow-end/proposal.md) 在原 workflow／loop 调查内纠正正常无工具文本停止。非空原文、固定 system 反馈和消费原请求位置同批保存；后续采样沿原调用额度、期限和上下文预算，有效 end 才完成。未新增通用 resume、公开 API 或配置；旧终态不复活，SDK 不重执行已完成的同一次工具调用。
+
+| 实现 | 最终回归 | 实际包消费者 |
+|---|---|---|
+| TypeScript | 全量 **227/227**，专项 **22/22**，类型检查通过 | tarball **1/1**，覆盖默认无 MCP 与可选 MCP；本机取证后文本停止、反馈、end 及重开 |
+| Python | 全量 **189 项**，专项 **29 项**；含下一冻结请求启动后真实 SIGKILL 恢复 | 从实际 sdist 构建 wheel，默认与 MCP extra 均在源码目录外安装消费通过 |
+| Rust | 默认 **102 项**／MCP **107 项**，均含 3 项 compile-fail doctest；示例构建及 fmt 通过 | 实际 crate 源码外消费默认 **2 项**／MCP **3 项**通过 |
+
+三位 Sol agent 分别实现，交叉审查与父代理复核修复了反馈被压缩误认成用户输入、授权等待跨过子期限时的停止优先级、成功 child 在父检查点恢复时被追溯取消的问题。原结果、纠正批次、下一冻结请求恢复均有测试；详见[审查记录](native-sdk-audit.md#遗漏-end-纠正复核2026-10-27)。
+
+冻结代码后同轮 [workflow 检查](../scripts/check-workflow-contract.py) **15 项**、[HTTP 检查](../scripts/check-http-contract.py) **13 项**通过。共同 workflow 比较实际下一 payload 的原文/反馈顺序、模型和工具次数、候选、工具事实及重开只读；新增持续遗漏耗尽原额度、空正文、先后取证与正常 stop 夹工具场景。HTTP 继续覆盖 SSE、取消及 SIGKILL 恢复。
+
+整体、三语言包及共同 schema 保持初始 **0.1.0**。最新四个分发归档保存于 `dist/sdk/`，其中 **71 个**运行时/构建文件与最终源码逐字节一致。本地打包未发布至 registry。联测后清理 Rust `target/`，释放 **5.0 GiB**，保留锁文件、分发包及全局依赖缓存。验证范围为受控模型/native/MCP 和本地进程恢复，没有扩大真实联调范围。
+
+OpenSpec 归档合并 **2 项新增、1 项修订 requirement**。归档后当前根层/语言层规格 **10/10** strict 校验通过，根目录 **10 项**及语言目录合计 **9 项**归档任务完成检查通过。**189 篇** Markdown 的 **926 个**本地文件链接无缺失；`git diff --check` 和 `check-release.py --tag v0.1.0` 通过，四层均无活动 change。

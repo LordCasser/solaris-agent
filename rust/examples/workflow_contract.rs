@@ -85,7 +85,7 @@ async fn make(folder: PathBuf, rt: Arc<Runtime>) -> AgentServer {
         role["end"] = rt.input["endSchema"].clone();
     }
     let channel = define_workflow_channel(
-        json!({"name":"flow","version":"1","tools":["lookup"],"roles":{"analyst":role}}),
+        json!({"name":"flow","version":"1","tools":["lookup"],"roles":{"analyst":role},"limits":rt.input.get("limits").cloned().unwrap_or(json!({}))}),
         rt.clone(),
     )
     .unwrap();
@@ -178,7 +178,34 @@ async fn main() {
         true
     };
     let fact_items=facts.as_ref().map(|f|f["items"].as_array().unwrap().iter().map(|f|json!({"name":f["name"],"outcome":f["outcome"],"code":f.get("code").unwrap_or(&Value::Null)})).collect::<Vec<_>>()).unwrap_or_default();
-    let mut output = json!({"status":result["status"],"modelCalls":rt.models.load(Ordering::SeqCst),"toolExecutions":rt.tools.load(Ordering::SeqCst),"facts":fact_items,"endDeclared":end_declared,"candidateMatchesEnd":candidate_matches,"reopenStable":stable,"readModelCalls":rt.models.load(Ordering::SeqCst)-before});
+    let correction_histories = rt
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            r["payload"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| {
+                    (m["role"] == "assistant"
+                        && m["toolCalls"]
+                            .as_array()
+                            .is_none_or(|calls| calls.is_empty())
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty()))
+                        || (m["role"] == "system"
+                            && m["content"]
+                                .as_str()
+                                .is_some_and(|text| text.starts_with("Runtime feedback:")))
+                })
+                .map(|m| json!({"role":m["role"],"content":m["content"]}))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut output = json!({"status":result["status"],"correctionHistories":correction_histories,"modelCalls":rt.models.load(Ordering::SeqCst),"toolExecutions":rt.tools.load(Ordering::SeqCst),"facts":fact_items,"endDeclared":end_declared,"candidateMatchesEnd":candidate_matches,"reopenStable":stable,"readModelCalls":rt.models.load(Ordering::SeqCst)-before});
     if result["status"] == "completed" {
         output["candidate"] = rt.candidate.lock().unwrap().clone().unwrap();
     } else {

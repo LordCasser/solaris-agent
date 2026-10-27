@@ -33,6 +33,7 @@ MVP-1 的调查 child 是程序创建的普通 conversation，不意味着已支
 | [add-blocking-compaction](../../openspec/changes/archive/2026-10-26-add-blocking-compaction/proposal.md) | P2 独立核心机制 | tool-conversations | W-05；预算触发、原文保留、工具配对、原子采用与恢复已验收归档；不包含手动或提前压缩 |
 | [add-committed-tool-facts](../../openspec/changes/archive/2026-10-26-add-committed-tool-facts/proposal.md) | P1 应用接入补齐 | tool-conversations、workflow-channel | 本机/MCP 工具的已提交事实、结构化状态及有界只读；三语言验收归档 |
 | [add-workflow-end-tool](../../openspec/changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) | P1 应用接入补齐 | workflow-channel | 必备本机 end、自动提示、结构化候选与恢复；依赖工具事实，三语言验收归档 |
+| [correct-missing-workflow-end](../../openspec/changes/archive/2026-10-27-correct-missing-workflow-end/proposal.md) | P1 完成协议补齐 | workflow-channel | 遗漏 end 时沿原预算有限纠正、原子历史与恢复；依赖 end 与工具事实，三语言验收归档 |
 
 每个 change 包含 proposal、delta specs、design、tasks。P0 实现、故障测试及限定 endpoint 的真实联调已记录并归档；P1 实现和受控场景测试已完成并归档，规格已合并至 `openspec/specs/`；P2 interactive 也已完成技术验收并归档。下游文档齐全不代表依赖已完成，OpenSpec 的制品状态也不执行跨 change 的依赖调度；实施者按本表检查。
 
