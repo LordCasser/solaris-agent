@@ -4,6 +4,15 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 pub type Changes = Vec<(String, Value)>;
 
+#[cfg(test)]
+pub(crate) mod costs {
+    use std::cell::Cell;
+    thread_local! { pub static MESSAGE_CLONES: Cell<usize> = const { Cell::new(0) }; }
+    pub fn cloned_message() {
+        MESSAGE_CLONES.with(|count| count.set(count.get() + 1));
+    }
+}
+
 pub fn read_history(records: &Records, history: &Value) -> Result<Vec<Value>> {
     let id = history["id"].as_str().ok_or_else(corrupt)?;
     let count = history["count"].as_u64().ok_or_else(corrupt)?;
@@ -17,7 +26,11 @@ pub fn read_history(records: &Records, history: &Value) -> Result<Vec<Value>> {
     Ok(sequence
         .range(0, count as usize, false)
         .into_iter()
-        .map(|(_, e)| e.value.as_ref().clone())
+        .map(|(_, e)| {
+            #[cfg(test)]
+            costs::cloned_message();
+            e.value.as_ref().clone()
+        })
         .collect())
 }
 fn corrupt() -> Error {
@@ -105,6 +118,8 @@ pub fn read_payload(records: &Records, payload: &Value) -> Result<Value> {
     Ok(fixed)
 }
 fn wire_message(message: &Value) -> Result<Value> {
+    #[cfg(test)]
+    costs::cloned_message();
     let mut message = message.clone();
     let object = message.as_object_mut().ok_or_else(corrupt)?;
     for key in ["messageId", "turnId", "position"] {

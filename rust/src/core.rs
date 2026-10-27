@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -102,7 +102,8 @@ mod attempt_record_tests {
     fn invalid_attempt_updates_are_rejected_on_commit_and_replay() {
         let path = std::env::temp_dir().join(format!("solaris-attempt-{}.jsonl", uid()));
         std::fs::write(&path, SAVED).unwrap();
-        let mut journal = Journal::open_validated(&path, validate_records).unwrap();
+        let mut journal =
+            Journal::open_incremental(&path, validate_records, validate_changes).unwrap();
         journal.repair_tail().unwrap();
         let before = journal.records.clone();
         let original = before["attempt:frozen:1"].clone();
@@ -440,10 +441,11 @@ impl AgentServer {
             .join("sessions")
             .join(id);
         let path = folder.join("main.jsonl");
-        let journal =
-            tokio::task::spawn_blocking(move || Journal::open_validated(path, validate_records))
-                .await
-                .expect("storage task panicked")?;
+        let journal = tokio::task::spawn_blocking(move || {
+            Journal::open_incremental(path, validate_records, validate_changes)
+        })
+        .await
+        .expect("storage task panicked")?;
         if self.closed() {
             return Err(Error::new("server-closed", 503));
         }
@@ -707,7 +709,69 @@ fn conversation_changes(c: &Value, mut messages: Vec<Value>) -> Result<Changes> 
     changes.extend(history::history_changes(s(&c["id"]), count, messages));
     Ok(changes)
 }
+// Only changes which can invalidate a previously validated reader need the full
+// oracle. Append-only fixed prefixes and immutable references keep old readers valid.
+fn validate_changes(
+    records: &Records,
+    previous: &Records,
+    changes: &[(String, Value)],
+) -> Result<()> {
+    let affects_old_reader = changes.iter().any(|(key, value)| {
+        let old = previous.get(key);
+        if key == "init" {
+            return old.is_some_and(|old| old != value);
+        }
+        if let Some(rest) = key.strip_prefix("message:") {
+            return rest.rsplit_once(':').is_some_and(|(id, position)| {
+                position.parse::<usize>().ok().is_some_and(|position| {
+                    previous
+                        .history(id)
+                        .is_some_and(|history| position < history.len())
+                })
+            });
+        }
+        if let Some(id) = key.strip_prefix("history-base:") {
+            return previous.history(id).is_some();
+        }
+        if key.starts_with("input:") {
+            return old.is_some_and(|old| {
+                ["submissionId", "parsed", "content"]
+                    .iter()
+                    .any(|field| old[*field] != value[*field])
+            }) || value["turnId"]
+                .as_str()
+                .and_then(|turn| previous.input_by_turn(turn))
+                .is_some_and(|input| input["content"] != value["content"]);
+        }
+        if key.starts_with("compaction:") {
+            return old.is_some_and(|old| old != value);
+        }
+        if let Some(id) = key.strip_prefix("request:") {
+            return old.is_some_and(|old| old["result"]["text"] != value["result"]["text"])
+                && previous
+                    .prefix("compaction:")
+                    .any(|(_, span)| span["summary"] == id);
+        }
+        key.starts_with("timeline-branch:")
+            && old.is_some_and(|old| old["createdSeq"] != value["createdSeq"])
+    });
+    if affects_old_reader {
+        return validate_records(records, Some(previous));
+    }
+    validate_record_set(
+        records,
+        Some(previous),
+        changes.iter().map(|(key, _)| (key, &records[key.as_str()])),
+    )
+}
 fn validate_records(records: &Records, previous: Option<&Records>) -> Result<()> {
+    validate_record_set(records, previous, records.iter())
+}
+fn validate_record_set<'a>(
+    records: &Records,
+    previous: Option<&Records>,
+    entries: impl Iterator<Item = (&'a String, &'a Value)> + Clone,
+) -> Result<()> {
     if records.is_empty() {
         return Ok(());
     }
@@ -719,20 +783,17 @@ fn validate_records(records: &Records, previous: Option<&Records>) -> Result<()>
     if !["generation", "workflow", "interactive", "loop"].contains(&s(&init["kind"])) {
         return Err(Error::new("corrupt-session", 503));
     }
-    let mut histories = BTreeMap::new();
-    for (k, v) in records.iter() {
+    for (k, v) in entries.clone() {
+        #[cfg(test)]
+        journal_candidate_tests::RECORD_VISITS.with(|count| count.set(count.get() + 1));
         if k.starts_with("attempt:") && Attempt::read(v)?.key() != *k {
             return Err(Error::new("corrupt-session", 503));
         }
         if k.starts_with("conversation:") {
-            histories.insert(s(&v["id"]).to_owned(), n(&v["messageCount"]) as usize);
             history::read_history(records, &json!({"id":v["id"],"count":v["messageCount"]}))?;
         }
         if k.starts_with("request:") {
             history::read_payload(records, &v["payload"])?;
-            let h = &v["payload"]["history"];
-            let count = histories.entry(s(&h["id"]).to_owned()).or_default();
-            *count = (*count).max(n(&h["count"]) as usize);
             if let Some(old) = previous.and_then(|r| r.get(k)) {
                 if old["payload"] != v["payload"]
                     || !old["result"].is_null() && old["result"] != v["result"]
@@ -777,7 +838,7 @@ fn validate_records(records: &Records, previous: Option<&Records>) -> Result<()>
             return Err(Error::new("corrupt-session", 503));
         }
     }
-    validate_timeline(records, previous)?;
+    validate_timeline(records, previous, entries)?;
     Ok(())
 }
 fn init_kind(records: &Records) -> &str {
@@ -807,7 +868,11 @@ fn validate_closed_history(records: &Records, c: &Value) -> Result<()> {
     }
     Ok(())
 }
-fn validate_timeline(records: &Records, previous: Option<&Records>) -> Result<()> {
+fn validate_timeline<'a>(
+    records: &Records,
+    previous: Option<&Records>,
+    entries: impl Iterator<Item = (&'a String, &'a Value)>,
+) -> Result<()> {
     if !branched(records) {
         return Ok(());
     }
@@ -820,7 +885,9 @@ fn validate_timeline(records: &Records, previous: Option<&Records>) -> Result<()
     if branch["head"] != current["head"] || branch["frozen"] != false {
         return Err(corrupt());
     }
-    for (key, value) in records.iter() {
+    for (key, value) in entries {
+        #[cfg(test)]
+        journal_candidate_tests::RECORD_VISITS.with(|count| count.set(count.get() + 1));
         if ["timeline-node:", "safe-point:", "history-base:", "rewind:"]
             .iter()
             .any(|p| key.starts_with(p))
@@ -5763,3 +5830,7 @@ impl WorkflowContext {
         Ok(value)
     }
 }
+
+#[cfg(test)]
+#[path = "internal_tests/journal_candidates.rs"]
+mod journal_candidate_tests;

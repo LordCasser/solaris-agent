@@ -58,13 +58,25 @@ impl Records {
         self.0.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> + Clone {
         self.0.iter().map(|(key, value)| (key, value.as_ref()))
+    }
+
+    pub(crate) fn prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a Value)> {
+        self.0
+            .range(prefix.to_owned()..)
+            .take_while(move |(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| (key, value.as_ref()))
     }
 
     pub fn insert(&mut self, key: String, value: Value) {
         let value = Arc::new(value);
-        Arc::make_mut(&mut self.1).insert(&key, value.clone(), &self.0);
+        if crate::timeline::Indexes::tracks(&key) {
+            Arc::make_mut(&mut self.1).insert(&key, value.clone(), &self.0);
+        }
         Arc::make_mut(&mut self.0).insert(key, value);
     }
 }
@@ -78,6 +90,7 @@ impl Index<&str> for Records {
 }
 
 pub type Validate = fn(&Records, Option<&Records>) -> Result<()>;
+type ValidateChanges = fn(&Records, &Records, &[(String, Value)]) -> Result<()>;
 
 pub struct Journal {
     pub records: Records,
@@ -87,6 +100,7 @@ pub struct Journal {
     file: Option<File>,
     closed: bool,
     validate: Option<Validate>,
+    validate_changes: Option<ValidateChanges>,
 }
 
 fn failure(code: &str, status: u16) -> Error {
@@ -177,6 +191,16 @@ impl Journal {
         Self::open_inner(path, Some(validate))
     }
 
+    pub(crate) fn open_incremental(
+        path: impl AsRef<Path>,
+        validate: Validate,
+        validate_changes: ValidateChanges,
+    ) -> Result<Self> {
+        let mut journal = Self::open_validated(path, validate)?;
+        journal.validate_changes = Some(validate_changes);
+        Ok(journal)
+    }
+
     fn open_inner(path: impl AsRef<Path>, validate: Option<Validate>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut journal = Self {
@@ -187,6 +211,7 @@ impl Journal {
             file: None,
             closed: false,
             validate,
+            validate_changes: None,
         };
         let mut bytes = Vec::new();
         match File::open(&journal.path) {
@@ -277,7 +302,9 @@ impl Journal {
         for (id, value) in &changes {
             candidate.insert(id.clone(), value.clone());
         }
-        if let Some(validate) = self.validate {
+        if let Some(validate_changes) = self.validate_changes {
+            validate_changes(&candidate, &self.records, &changes)?;
+        } else if let Some(validate) = self.validate {
             validate(&candidate, Some(&self.records))?;
         }
         let next_seq = self.seq + 1;
@@ -433,5 +460,36 @@ mod partial_write_tests {
         assert_eq!(recovered.seq, 2);
         recovered.close().unwrap();
         fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod candidate_cost_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn unrelated_write_shares_timeline_index_roots_instead_of_cloning_maps() {
+        for count in [256, 2048] {
+            let mut records = Records::new();
+            for i in 0..count {
+                records.insert(format!("timeline-node:{i}"), json!({"head":i.to_string(),"parent":if i == 0 {Value::Null} else {json!((i-1).to_string())},"commitSeq":i+1}));
+            }
+            let old = records.clone();
+            let started = Instant::now();
+            records.insert("state".into(), json!({"status":"working"}));
+            let control = started.elapsed();
+            assert!(Arc::ptr_eq(&old.1, &records.1));
+            let started = Instant::now();
+            let mut indexed = old.clone();
+            indexed.insert("input:new".into(), json!({"turnId":"new","content":"new"}));
+            let indexed_time = started.elapsed();
+            assert!(!Arc::ptr_eq(&old.1, &indexed.1));
+            assert!(!old.contains_key("state"));
+            eprintln!(
+                "D-J01 timeline roots={count} main_map_key_copies={count} unrelated_index_map_key_copies=0 indexed_map_key_copies={} shared_values={count} control={control:?} indexed={indexed_time:?}",
+                2 * count
+            );
+        }
     }
 }

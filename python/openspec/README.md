@@ -10,6 +10,8 @@
 
 [Timeline 原生实现](changes/archive/2026-10-27-implement-timeline-branches/proposal.md)已完成实现、共同验收并归档，约束合入 native-runtime；协程/线程发布、持久 treap 与分块索引的验证见[验收记录](../docs/validation.md)。
 
+[D-J01 候选与校验优化](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md)已完成共同验收并归档。审查发现的 [D-J02 同值旧节点版本绑定](changes/preserve-frozen-node-versions/proposal.md)只登记后续设计，未实施、未归档。
+
 从 `python/` 运行：
 
 ```sh

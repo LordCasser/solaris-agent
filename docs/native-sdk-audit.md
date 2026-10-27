@@ -89,3 +89,20 @@
 | 关闭与调用方取消 | Python rewind 不再隐式 resume，只读重开仍须宿主显式恢复。Rust 将 epoch/观察者/partial 的失效放入提交发布区，等待 future 被丢弃后仍与分支切换一起完成。 | Python 关闭/重开后 rewind 的授权与 ready 断言；Rust 阻塞 publication、丢弃等待者和 close 竞争 |
 
 共同脚本及原生测试的最终结果记录在[实现矩阵](implementation-matrix.md)。证据分为受控模型/native/MCP、本地故障注入和真实子进程 SIGKILL；本轮没有新增真实 provider、业务 MCP、IAM、Docker 或主机断电验收。
+
+## D-J01：候选与校验优化复核（2026-10-27）
+
+以 `5e979ff` 的 timeline 实现为基线，三位 GPT-6.1 Sol agent 分语言测量、实现，再按 TypeScript→Python、Python→Rust、Rust→TypeScript 交叉审查。父代理独立检查受影响引用和持久重建，增加共同 Journal 对照。热路径必须与原完整校验比较；不能只拿同一份热缓存生成的两个结果互相比对。
+
+| 边界 | 审查发现与处理 | 证据 |
+|---|---|---|
+| 缺失键也是依赖 | Python 无 compaction 的旧请求仍读取默认压缩键；后续新增该键时，初版热校验接受而 full 拒绝。修复为记录实际缺失键，并覆盖 falsey 压缩标识和原输入 turn 映射的后续出现。 | Python `test_candidate_validation.py` 的缺失键与 turn 映射差分 |
+| 发布后派生状态 | 同行审查复现 Python 的合法 `terminal: null` 在持久写入后提取依赖时抛异常。派生关系必须接受 full 允许的空终态，并在追加前完成写集派生准备。 | Python 真实 Journal 提交、seq/records、派生状态及冷重开检查 |
+| 集合成员变化 | TypeScript 派生分组的移出曾留下墓碑，使 count 与 entries 的含义不一致。当前用持久删除维护受影响分组；合法 attempt 移组来回验证。 | TypeScript 分组与 full 差分；Rust 作者独立核对 |
+| 反向依赖空间 | TypeScript 只计有效边会漏掉失效标记：32/64 轮分别有 424/808 条有效边，但物理存储达 1081/3145 条。改为删除失效成员及空桶后，物理边数与有效边数一致。 | 32/64 轮真实日志计数及无墓碑断言 |
+| 旧消息与来源 | Python 阻止新 history 重新占有旧请求前缀。Rust 的旧消息槽别名、摘要输入/turn 别名、旧 compaction 等变化必须进入 full 回退。 | 各语言合法与损坏批次逐批对照、独立文件重建 |
+| 持久确认与恢复 | 半行失败不能发布候选；完整行失去回执由原所有者完成或由重开恢复。中间行改写后在末行恢复原值也必须拒绝。 | 原生故障/取消/close 测试；[共同 Journal 六场景](../scripts/check-journal-contract.py) |
+
+共同 Journal 检查只证明安全点类型/来源伪造被拒绝；完整父子采用约束仍由原生 workflow 安全点测试覆盖。小写集计数、真实文件耗时和 cold 成本分别记录在语言文档；Rust 仍保留主表和相关索引首写 O(N)，三语言 cold 仍逐批完整验证。
+
+另发现 Python 基线已有的同值旧 node 重写问题：full/hot 都接受，但发布会重绑定旧 head 的版本，旧 payload 和 cold 随后失败。公开 runtime 当前不重写旧 node，复现使用内部 Journal 批次。该问题单列 [D-J02：preserve-frozen-node-versions](../python/openspec/changes/preserve-frozen-node-versions/proposal.md)，本轮仅登记，未混入 D-J01 或宣称修复。模型身份与 usage 两个 change 也保持设计状态。

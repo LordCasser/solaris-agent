@@ -40,7 +40,9 @@ Python SDK 将持久状态机放在一个 `asyncio` 事件循环中，由普通 
 
 ## 异步文件操作与日志发布
 
-[journal.py](../src/solaris_agent/journal.py) 采用标准库文件和 JSON 操作，以 `Path.open("a+b", buffering=0)` 打开无缓冲二进制文件。同步 `Journal.commit()` 仍可独立使用；运行时调用 `acommit()`：在事件循环复制记录表、验证引用不变量和编码完整批次，在线程循环写出全部字节，回到事件循环一次替换 `records` 和 `seq`。短写继续原批次，零进展或抛错进入 faulted，不发布候选记录；完整写后抛错也视为不明，重开以完整日志事实判断。`_Stored` 随后在循环通知观察器，线程不修改共享投影或观察队列。
+[journal.py](../src/solaris_agent/journal.py) 采用标准库文件和 JSON 操作，以 `Path.open("a+b", buffering=0)` 打开无缓冲二进制文件。同步 `Journal.commit()` 仍可独立使用；运行时调用 `acommit()`：在事件循环共享不可变记录 root、验证写集及受影响引用不变量和编码完整批次，在线程循环写出全部字节，回到事件循环一次替换 `records`、`seq` 并发布内存验证派生状态。短写继续原批次，零进展或抛错进入 faulted，不发布候选记录；完整写后抛错也视为不明，重开以完整日志事实判断。`_Stored` 随后在循环通知观察器，线程不修改共享投影或观察队列。
+
+候选及校验的结构、测量与剩余完整扫描见 [Journal 候选与校验](journal-candidate-validation.md)；冷重建继续逐批完整校验。
 
 `_Stored.commit()` 通过独立 Task 持有已取得所有权的追加及发布，外层等待 shield，并在反复取消时先等待该 Task 完成，再传播取消。close 立即失效执行 epoch，取消本地执行并清理观察器，等待在途文件操作和存储临界区，再关闭 Journal、释放卷。因此调用方退出不等同于业务取消，也不会让已开始的写在新 owner 接管后继续。
 

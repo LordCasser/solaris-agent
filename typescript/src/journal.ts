@@ -4,6 +4,7 @@ import { open as openFile, mkdir, readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { freeze, json, ServiceError, validRequest, validSession } from './util.js';
+import { releaseRecordValidation } from './record-validation.js';
 import { RecordTree } from './record-tree.js';
 import { indexHistory } from './history.js';
 import type { BranchHead, SafePoint, RewindReceipt } from './types.js';
@@ -40,15 +41,15 @@ function encodeChange(change: unknown): Change {
   }
 }
 
-type Validate = (records:ReadonlyMap<string,unknown>,previous?:ReadonlyMap<string,unknown>)=>void;
+type Validate = (records:ReadonlyMap<string,unknown>,previous?:ReadonlyMap<string,unknown>,changes?:readonly Change[])=>void;
 
 type Node={records:RecordTree<unknown>;parent?:string;branchId:string;seq:number;depth:number;ancestors:string[];points?:PointLink};
 type PointLink={point:SafePoint;previous?:PointLink};
 type Branch={branchId:string;head:string;frozen:boolean;seed?:string;createdSeq:number;records:RecordTree<unknown>};
 type Rewind={operationId:string;pointId:string;expectedHead:BranchHead;branchId:string};
 type Row={version:number;seq:number;changes:Change[];head?:string;branchId?:string;parent?:string;point?:SafePoint;rewind?:Rewind};
-type State={records:ReadonlyMap<string,unknown>;version:RecordTree<unknown>;seq:number;nodes:Map<string,Node>;branches:Map<string,Branch>;receipts:Map<string,RewindReceipt>;inputHeads:Map<string,string>;current?:BranchHead};
-const empty=():State=>({records:new Map(),version:new RecordTree(),seq:0,nodes:new Map(),branches:new Map(),receipts:new Map(),inputHeads:new Map()});
+type State={records:ReadonlyMap<string,unknown>;version:RecordTree<unknown>;seq:number;nodes:RecordTree<Node>;branches:RecordTree<Branch>;receipts:RecordTree<RewindReceipt>;inputHeads:RecordTree<string>;current?:BranchHead};
+const empty=():State=>({records:new RecordTree(),version:new RecordTree(),seq:0,nodes:new RecordTree(),branches:new RecordTree(),receipts:new RecordTree(),inputHeads:new RecordTree()});
 function forkRecords(records:RecordTree<unknown>):RecordTree<unknown>{
   const init=records.get('init') as {kind:string};
   return init.kind==='workflow'?new RecordTree<unknown>().set('init',init):records;
@@ -63,9 +64,9 @@ function apply(state:State,row:Row,validate?:Validate,create=false){
     if(!from||row.changes.length||!point?.points||point.points.point.pointId!==r.pointId||state.receipts.has(r.operationId)||state.branches.has(r.branchId)||from.branchId!==r.expectedHead.branchId||from.head!==r.expectedHead.head)throw corrupt();
     const records=forkRecords(point.records),branch={branchId:r.branchId,head:r.pointId,frozen:false,seed:r.pointId,createdSeq:row.seq,records};
     indexHistory(point.records,records,[]);
-    state.branches.set(from.branchId,{...state.branches.get(from.branchId)!,frozen:true});state.branches.set(r.branchId,branch);
+    state.branches=state.branches.set(from.branchId,{...state.branches.get(from.branchId)!,frozen:true});state.branches=state.branches.set(r.branchId,branch);
     state.current=freeze({branchId:r.branchId,head:r.pointId});state.records=records;state.version=records;
-    state.receipts.set(r.operationId,freeze({operationId:r.operationId,pointId:r.pointId,from,branch:state.current,commitSeq:row.seq}));
+    state.receipts=state.receipts.set(r.operationId,freeze({operationId:r.operationId,pointId:r.pointId,from,branch:state.current,commitSeq:row.seq}));
     state.seq=row.seq;return;
   }
   const init=row.changes.find(c=>c.id==='init')?.value as {kind?:string}|undefined;
@@ -73,10 +74,11 @@ function apply(state:State,row:Row,validate?:Validate,create=false){
   if(timeline){
     if(!row.head||!validId(row.head)||state.nodes.has(row.head)||!row.branchId||row.parent!==state.current?.head||state.current&&row.branchId!==state.current.branchId)throw corrupt();
   }else if(row.head||row.branchId||row.parent||row.point)throw corrupt();
-  const changed=new Set<string>(),records=new Map(state.records);let version=state.version;
-  for(const raw of row.changes){if(!raw||!validId(raw.id)||!Object.hasOwn(raw,'value')||changed.has(raw.id))throw corrupt();changed.add(raw.id);const value=create?raw.value:freeze(json(raw.value));records.set(raw.id,value);version=version.set(raw.id,value);}
+  const changed=new Set<string>(),replay=create?undefined:new Map(state.records);let version=state.version;
+  for(const raw of row.changes){if(!raw||!validId(raw.id)||!Object.hasOwn(raw,'value')||changed.has(raw.id))throw corrupt();changed.add(raw.id);const value=create?raw.value:freeze(json(raw.value));version=version.set(raw.id,value);replay?.set(raw.id,value);}
+  const records=replay??version;
   indexHistory(state.records,records,row.changes.map(change=>({id:change.id,value:records.get(change.id)})));
-  validate?.(records,state.records);
+  validate?.(records,state.records,create?row.changes:undefined);
   indexHistory(records,version,[]);
   if(timeline){
     const head=row.head!,parent=state.current?.head,previous=parent?state.nodes.get(parent)?.points:undefined;
@@ -84,9 +86,9 @@ function apply(state:State,row:Row,validate?:Validate,create=false){
     if(create&&expected)row.point={...expected,pointId:head,branchId:row.branchId!,commitSeq:row.seq};
     if(!!row.point!==!!expected||row.point&&(row.point.pointId!==head||row.point.branchId!==row.branchId||row.point.commitSeq!==row.seq||row.point.kind!==expected!.kind||row.point.requestId!==expected!.requestId))throw corrupt();
     const ancestors:string[]=[];if(parent){ancestors.push(parent);for(let i=1;;i++){const ancestor=state.nodes.get(ancestors[i-1])?.ancestors[i-1];if(!ancestor)break;ancestors.push(ancestor);}}
-    state.nodes.set(head,{records:version,parent,branchId:row.branchId!,seq:row.seq,depth:parent?state.nodes.get(parent)!.depth+1:0,ancestors,points:row.point?{point:freeze(row.point),previous}:previous});
-    const old=state.branches.get(row.branchId!);state.branches.set(row.branchId!,{...old,branchId:row.branchId!,head,frozen:false,createdSeq:old?.createdSeq??row.seq,records:version});state.current=freeze({branchId:row.branchId!,head});
-    for(const {id,value} of row.changes)if(id==='input'||id.startsWith('input:')){const input=value as {requestId?:string};if(input.requestId)state.inputHeads.set(input.requestId,head);}
+    state.nodes=state.nodes.set(head,{records:version,parent,branchId:row.branchId!,seq:row.seq,depth:parent?state.nodes.get(parent)!.depth+1:0,ancestors,points:row.point?{point:freeze(row.point),previous}:previous});
+    const old=state.branches.get(row.branchId!);state.branches=state.branches.set(row.branchId!,{...old,branchId:row.branchId!,head,frozen:false,createdSeq:old?.createdSeq??row.seq,records:version});state.current=freeze({branchId:row.branchId!,head});
+    for(const {id,value} of row.changes)if(id==='input'||id.startsWith('input:')){const input=value as {requestId?:string};if(input.requestId)state.inputHeads=state.inputHeads.set(input.requestId,head);}
   }
   state.records=records;state.version=version;state.seq=row.seq;
 }
@@ -181,7 +183,7 @@ export class Journal {
 
       let proposed: Change[];
       try {
-        const result = make(new Map(this.state.records));
+        const result = make(this.state.version);
         if (!Array.isArray(result)) throw failure('invalid-change', 400);
         proposed = result.map(encodeChange);
       } catch (error) {
@@ -200,7 +202,7 @@ export class Journal {
       const head=branchId&&!options.rewind?randomUUID():undefined;
       const row:Row={version:1,seq:nextSeq,changes:proposed,...(branchId?{branchId,...(head?{head}:{}),...(this.branch?{parent:this.branch.head}:{})}:{}),...(options.rewind?{rewind:options.rewind}:{})};
       // Prepare only newly copied index paths. Publication follows the complete write.
-      const candidate:State={...this.state,nodes:new Map(this.state.nodes),branches:new Map(this.state.branches),receipts:new Map(this.state.receipts),inputHeads:new Map(this.state.inputHeads)};
+      const candidate:State={...this.state};
       apply(candidate,row,this.validate,true);
       const bytes=Buffer.from(JSON.stringify(row)+'\n','utf8');
       if (bytes.length > MAX_RECORD_BYTES) throw failure('record-too-large', 413);
@@ -217,7 +219,9 @@ export class Journal {
         throw storageFailure();
       }
 
+      const previous=this.state.records;
       this.state=candidate;
+      releaseRecordValidation(previous);
       return nextSeq;
     });
   }

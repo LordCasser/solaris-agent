@@ -42,7 +42,7 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 
 已完成 [add-timeline-branch-rewind](changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md)：三语言实现、交叉审查、共同 HTTP/SSE、恢复及实际包消费通过后归档；根合同与三个原生实现规格均已合并。
 
-独立架构债务：[D-J01：optimize-journal-candidate-validation](changes/optimize-journal-candidate-validation/proposal.md)。保留 Journal 候选构造与完整校验的单独测量、实现和验收任务，尚未实施，不混入 timeline 索引的性能结论。
+独立架构债务 [D-J01：optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) 已完成三语言测量、必要优化、对抗审查和共同验收后归档。候选、热校验与冷重建的成本分别记录，不把局部消息索引等同于整个提交。审查新发现的 Python 同值旧节点问题单列 [D-J02](../python/openspec/changes/preserve-frozen-node-versions/proposal.md)，仅登记设计，尚未实施。
 
 | 顺序 | Change | 状态 |
 |---|---|---|
@@ -56,6 +56,7 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 | P1 / 应用接入 | [add-workflow-end-tool](changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) | 三语言必备 end、提示、候选与恢复已验收归档，规格已合并 |
 | P1 / 完成协议 | [correct-missing-workflow-end](changes/archive/2026-10-27-correct-missing-workflow-end/proposal.md) | 三语言在原预算内纠正遗漏 end，恢复与停止对抗验证通过，已归档合并 |
 | P2 / 历史分支 | [add-timeline-branch-rewind](changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md) | 三语言分支、rewind、显式续行和上下文索引已验收归档；D-J01 单独保留 |
+| SDK / 独立债务 | [optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) | 三语言候选与校验优化、完整 oracle、共同恢复和实际包消费已验收归档 |
 
 `changes/archive/` 保留当时的提案、实现设计和验收证据，其中早期内容使用 TypeScript API。它们是历史记录，不是现在的语言实现模板；本次不改写验收结论。当前规范以 `specs/` 和各语言 `openspec/specs/` 为准。跨语言补齐和后续修复见实现矩阵，不能把早期 TypeScript 勾选外推到其他语言。[可独立消费的核心 SDK](changes/archive/2026-10-26-prepare-consumable-core-sdk/proposal.md) 已完成三语言验收并归档，公共包边界已合入当前规格。语言层五项独立架构债务已完成评估、必要实现及验收后归档，范围与限制见[实现矩阵](../docs/implementation-matrix.md#五项架构债务处理2026-10-26)及各语言 OpenSpec 入口。
 

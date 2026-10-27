@@ -71,6 +71,8 @@ jobs:
         run: python scripts/check-workflow-contract.py
       - name: Cross-language timeline contract
         run: python scripts/check-timeline-contract.py
+      - name: Cross-language journal recovery contract
+        run: python scripts/check-journal-contract.py
       - name: Build distribution artifacts
         run: |
           mkdir -p dist/sdk

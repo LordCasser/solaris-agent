@@ -145,3 +145,21 @@ end 当前工具授权的 8 个位置均有覆盖：出生检查，以及其后 
 最终代码验证通过：`cargo test --locked` 115 项（含 3 项 doctest），`cargo test --locked --features mcp` 120 项；`cargo build --locked --examples`、`cargo fmt --check`、Rust 范围 `git diff --check` 均通过。本地 OpenSpec strict 为 2/2，7 份新增/相关文档的本地相对链接检查通过。实际 crate 消费命令 `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 python3 rust/scripts/check-package.py` 通过默认 3 项、MCP 4 项，均包含公开 timeline 分叉/固定旧页/重开用例；consumer 在源码目录之外从实际 `.crate` 解包依赖，临时目录由脚本清理。
 
 额外对抗审查确认 rewind 目标即使没有工具来源也需独立 `read` 授权，`rewind_requires_target_read_even_without_tool_dependencies` 验证拒绝后 current 不变。未来性能债务 D-J01 保持独立；没有实测真实 provider/IAM/远端 MCP 或主机断电。旧版本数据卷只离线保留，不用新运行时隐式迁移。
+
+## D-J01 Journal 候选与写集校验（2026-10-27）
+
+本轮原生实现见 [journal-candidate-validation](journal-candidate-validation.md) 与 [本地 change](../openspec/changes/archive/2026-10-27-optimize-journal-candidate-validation/tasks.md)。只修改 Journal 内部候选与校验；不实施模型身份/usage 的未来设计，不改变版本、公开 API、HTTP 或 JSONL。
+
+最终运行命令与结果（前四项 cwd 为 `rust/`）：
+
+- `cargo test --locked`：122 项通过，35 unit、84 integration、3 doctest。
+- `cargo test --locked --features mcp`：127 项通过，35 unit、89 integration、3 doctest。
+- `cargo build --locked --examples`、`cargo fmt --check`、`git diff --check -- .` 均通过；包含 `server`、`workflow_contract` 和 `timeline_contract_server`，交由根共同 HTTP 脚本使用。
+- `python3 scripts/check-package.py`：实际 `.crate` 打包/验证并在源码目录外解包依赖，默认 consumer 3 项、MCP consumer 4 项通过，包括公开 timeline 分叉、固定旧页和重开。消费者解析到可选 RMCP 3.8.0，SDK 锁文件验证为 3.7.0；本次未修改依赖或 Cargo.lock。
+- `cd rust && openspec validate --all --strict`：2/2，通过 native-runtime 与本地 change。
+
+`cargo test --lib journal_candidate_costs -- --nocapture` 的实际计数：256/2048 消息、16 个冻结请求，full 候选分别访问 275/2067 条记录并克隆 4352/34816 个历史消息 Value；仅 state 的热写集均为 1/0。两批 cold 仍分别访问 824/6200 条记录并克隆 13056/104448 条消息，每批 full 加最终 full。计数器仅在 cfg(test) 存在，不是全局 malloc/堆字节测量。墙钟与 IO 单列，具体样本见原生设计。
+
+七项新增测试覆盖独立 optimized/full Journal 逐批合法/损坏对照、各自文件冷重建、旧 Arc 快照、旧压缩请求的 input/turn 来源覆盖、current/branch/safe-point/history-base、坏中间行后伪修复、无关 timeline 索引共享，以及真实 optimized commit 在 owned guard 持有期间丢弃调用 future、完整行丢回执及 close 等待。既有实际半行写入、read-only writer、失败不发布、rewind 迟到提交/资格与授权竞争、冻结请求和工具配对测试同批通过。
+
+只读 TypeScript peer 审查核对 `journal.ts`、`record-tree.ts`、`record-validation.ts`、`session-records.ts`、`history.ts`、`compaction.ts` 的候选发布、依赖失效与完整 oracle；未发现可复现的新增问题。根共同 HTTP/workflow/timeline 结果由根任务记账，本地不重复执行或自行归档。`rust/target` 保留至共同联测完成，随后由根协调清理；保留 Cargo.lock，不动全局缓存。没有真实 provider/IAM/远端 MCP 或断电验收。

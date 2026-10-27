@@ -13,6 +13,7 @@ from .config import Channel, clone, identifier, positive, session_id, validate_e
 from .errors import ServiceError, ModelError
 from .history import history_changes, read_history, read_payload, select_range, summary_payload, valid_summary
 from .journal import Journal
+from .candidate_validation import CandidateValidation
 from .timeline import overlay, entries, at, View
 from .protocol import ChatCompletions, estimate_input_tokens
 from .tools import Tool, bounded_text
@@ -194,7 +195,7 @@ class AgentServer:
             if key not in self._loading:
                 async def load():
                     folder = self._data_dir / channel / "sessions" / sid
-                    journal = await asyncio.to_thread(Journal, folder / "main.jsonl", validate=_validate)
+                    journal = await asyncio.to_thread(Journal, folder / "main.jsonl", validate=_validate, validate_candidate=CandidateValidation(_validate, _validate_record, _validate_timeline_record, _validate_current))
                     stored = _Stored(self, journal, folder)
                     if stored.init and (stored.init["channel"] != channel or stored.init["sessionId"] != sid):
                         raise ServiceError("corrupt-session", 503)
@@ -535,6 +536,160 @@ def _validate(records, previous=None):
                     raise ServiceError("corrupt-session", 503)
     except (KeyError, TypeError, ValueError, ServiceError):
         raise ServiceError("corrupt-session", 503) from None
+
+
+def _validate_record(records, previous, key, record, init):
+    if key.startswith("conversation:"):
+        history = read_history(records, {"id": record["id"], "count": record["messageCount"], **({"ref": record["historyRef"]} if record.get("historyRef") else {})})
+        pending = set()
+        for message in history:
+            if message["role"] == "tool":
+                if not (message["callId"] in pending):
+                    raise ServiceError("corrupt-session", 503)
+                pending.remove(message["callId"])
+            else:
+                if not (not pending):
+                    raise ServiceError("corrupt-session", 503)
+                pending.update(c["id"] for c in message.get("toolCalls", []))
+        terminal = record.get("turn", {}).get("terminal")
+        if terminal and terminal["status"] == "completed" and init["kind"] in ("workflow", "loop") and "callRef" not in terminal:
+            raise ServiceError("corrupt-session", 503)
+        if terminal and "callRef" in terminal:
+            end = records["call:" + terminal["callRef"]]
+            if (init["kind"] not in ("workflow", "loop") or terminal["status"] != "completed"
+                    or end["name"] != "end" or end["conversationKey"] != record["key"]
+                    or end["turnId"] != record["turn"]["id"] or end["submissionId"] != record["ownerSubmissionId"]
+                    or end.get("outcome") != "completed" or end.get("factStatus") != "succeeded"
+                    or not end.get("evidence") or end["evidence"]["isError"] is not False or record["turn"].get("batch")):
+                raise ServiceError("corrupt-session", 503)
+        if terminal:
+            if not (not pending):
+                raise ServiceError("corrupt-session", 503)
+    elif key.startswith("call:"):
+        if key != "call:" + record["callRef"]:
+            raise ServiceError("corrupt-session", 503)
+        c = records["conversation:" + record["conversationKey"]]
+        if init["kind"] != "interactive" and record["turnId"] != c["turn"]["id"]:
+            raise ServiceError("corrupt-session", 503)
+        if record.get("outcome"):
+            if type(record.get("commitSeq")) is not int or record["commitSeq"] < 1 or not record.get("terminalAt") or record.get("factStatus") not in ("succeeded", "failed", "not-executed", "cancelled", "unknown"):
+                raise ServiceError("corrupt-session", 503)
+            if record["outcome"] == "completed":
+                if record["factStatus"] != "succeeded" or not record.get("evidence") or record["evidence"]["isError"] is not False or not ("prepared" in record or "preparedArtifact" in record):
+                    raise ServiceError("corrupt-session", 503)
+            elif record["factStatus"] == "succeeded":
+                raise ServiceError("corrupt-session", 503)
+        if previous and key in previous:
+            before = previous[key]
+            if before.get("outcome") and before != record:
+                raise ServiceError("corrupt-session", 503)
+            for field in ("prepared", "preparedArtifact", "evidence"):
+                if field in before and before[field] != record.get(field):
+                    raise ServiceError("corrupt-session", 503)
+    elif key.startswith("request:"):
+        read_payload(records, record["payload"])
+        if previous and key in previous:
+            if not (previous[key]["payload"] == record["payload"]):
+                raise ServiceError("corrupt-session", 503)
+            if not (not previous[key].get("result") or previous[key]["result"] == record.get("result")):
+                raise ServiceError("corrupt-session", 503)
+    elif key.startswith("input:"):
+        if not (key == "input:" + record["requestId"]):
+            raise ServiceError("corrupt-session", 503)
+        if not (record["deadlineAt"] >= record["acceptedAt"]):
+            raise ServiceError("corrupt-session", 503)
+        if init["kind"] in ("interactive", "workflow"):
+            origin = records["branch:" + record["branchId"]]
+            version = records.candidate_versions.get(origin["head"]) or records.indexes.versions.get(origin["head"])
+            node = records["node:" + record["historyHead"]]
+            if version is None or node["depth"] > version.path.count or at(version.path, node["depth"]-1) != record["historyHead"]:
+                raise ServiceError("corrupt-session", 503)
+        if previous and key in previous and previous[key].get("terminal") and previous[key] != record:
+            raise ServiceError("corrupt-session", 503)
+        if record.get("terminal"):
+            if not ("terminalAt" in record):
+                raise ServiceError("corrupt-session", 503)
+            if not (record["terminal"]["status"] == "completed" and not record.get("stop") or record.get("stop") == record["terminal"] or record["terminal"]["status"] == "discarded"):
+                raise ServiceError("corrupt-session", 503)
+    elif key.startswith("message:") and previous and key in previous:
+        if not (previous[key] == record):
+            raise ServiceError("corrupt-session", 503)
+
+
+def _validate_timeline_record(records, previous, key, node, init):
+    if key.startswith("node:"):
+        if previous is not None and key not in previous and node["seq"] != records.commit_seq:
+            raise ServiceError("corrupt-session", 503)
+        parent = records.get("node:" + (node.get("parent") or ""))
+        if node.get("parent") and (not parent or parent["seq"] >= node["seq"] or parent["depth"] + 1 != node["depth"]):
+            raise ServiceError("corrupt-session", 503)
+        if previous and key in previous and previous[key] != node:
+            raise ServiceError("corrupt-session", 503)
+    elif key.startswith("branch:"):
+        if previous is not None and key not in previous and node["createdSeq"] != records.commit_seq:
+            raise ServiceError("corrupt-session", 503)
+        if key != "branch:" + node["branchId"] or type(node["createdSeq"]) is not int or node["createdSeq"] < 1:
+            raise ServiceError("corrupt-session", 503)
+        if "node:" + node["head"] not in records or "node:" + node["baseHead"] not in records or previous and previous.get(key, {}).get("frozen") and previous[key] != node:
+            raise ServiceError("corrupt-session", 503)
+    elif key.startswith("point:"):
+        origin = records["node:" + node["head"]]
+        if node["commitSeq"] != origin["seq"] or node["branchId"] != origin["branchId"]:
+            raise ServiceError("corrupt-session", 503)
+        version = records.candidate_versions.get(node["head"]) or records.indexes.versions.get(node["head"])
+        state = View(version.root, records.indexes) if version else records
+        if node["kind"] == "interactive-start":
+            if init["kind"] != "interactive" or state["conversation:main"].get("turn"):
+                raise ServiceError("corrupt-session", 503)
+        elif node["kind"] == "interactive-turn":
+            turn = state["conversation:main"]["turn"]
+            if not turn.get("terminal") or turn.get("batch") or turn.get("request") or turn["requestId"] != node["requestId"] or not state["input:" + node["requestId"]].get("terminal"):
+                raise ServiceError("corrupt-session", 503)
+        elif node["kind"] in ("workflow-start", "workflow-checkpoint"):
+            workflow = state[node["workflowKey"]]
+            item = state["input:" + node["requestId"]]
+            if init["kind"] != "workflow" or node["workflowKey"] != "workflow:" + item["submissionId"] or item["branchId"] != node["branchId"] or workflow.get("active") or "candidate" in workflow or (workflow["revision"] == 0) != (node["kind"] == "workflow-start"):
+                raise ServiceError("corrupt-session", 503)
+            for _, child in state.prefix("conversation:"):
+                if child.get("ownerSubmissionId") == item["submissionId"] and (child.get("turn", {}).get("terminal", {}).get("status") != "completed" or child["turn"].get("request") or child["turn"].get("batch")):
+                    raise ServiceError("corrupt-session", 503)
+            for _, request in state.prefix("request:"):
+                owner = request.get("owner", {})
+                if owner.get("submissionId") == item["submissionId"] and not owner.get("conversationKey") and not request.get("result") and not request.get("replacedBy"):
+                    raise ServiceError("corrupt-session", 503)
+        else:
+            raise ServiceError("corrupt-session", 503)
+        if previous and key in previous and previous[key] != node:
+            raise ServiceError("corrupt-session", 503)
+    elif key.startswith("rewind:"):
+        if set(node) != {"operationId", "pointId", "from", "branch", "commitSeq"} or set(node["from"]) != {"branchId", "head"} or set(node["branch"]) != {"branchId", "head"} or key != "rewind:" + node["operationId"]:
+            raise ServiceError("corrupt-session", 503)
+        point = records["point:" + node["pointId"]]
+        source = records["branch:" + node["from"]["branchId"]]
+        created = records["branch:" + node["branch"]["branchId"]]
+        if source.get("frozen") is not True or source["head"] != node["from"]["head"] or created["baseHead"] != point["head"] or node["branch"]["head"] != point["head"] or type(node["commitSeq"]) is not int or node["commitSeq"] != created["createdSeq"] or node["from"]["branchId"] == node["branch"]["branchId"]:
+            raise ServiceError("corrupt-session", 503)
+        if init["kind"] == "workflow" and created.get("seed") != {key: point[key] for key in ("head", "requestId", "workflowKey")}:
+            raise ServiceError("corrupt-session", 503)
+        if previous and key in previous and previous[key] != node:
+            raise ServiceError("corrupt-session", 503)
+    elif key.startswith("history:") and previous and key in previous and previous[key] != node:
+        raise ServiceError("corrupt-session", 503)
+
+
+def _validate_current(records):
+    current = records["current"]
+    branch = records["branch:" + current["branchId"]]
+    if branch.get("frozen") or branch["head"] != current["head"] or "node:" + current["head"] not in records:
+        raise ServiceError("corrupt-session", 503)
+    current_version = records.candidate_versions.get(current["head"]) or records.indexes.versions.get(current["head"])
+    if current_version:
+        state = View(current_version.root, records.indexes)
+        for _, conversation in state.prefix("conversation:"):
+            h = dict(id=conversation["id"], ref=conversation["historyRef"], count=conversation["messageCount"])
+            read_history(state, h)
+            if conversation.get("compaction") and "compaction:" + conversation["compaction"] not in state:
+                raise ServiceError("corrupt-session", 503)
 
 
 class _Stored:

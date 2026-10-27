@@ -64,7 +64,7 @@
 
 ## 单独记录的性能债务
 
-- **D-J01：Journal 全量候选与校验成本。** 已独立拆至 [optimize-journal-candidate-validation](../../optimize-journal-candidate-validation/proposal.md)。当前记录 Map/dict/BTreeMap 的候选构造及完整不变量校验不会因历史序列索引自动消失；该债务另行测量、实现和验收。本 change 不重写这些机制，也不新增磁盘索引或启动快照。
+- **D-J01：Journal 全量候选与校验成本。** 已独立拆至 [optimize-journal-candidate-validation](../2026-10-27-optimize-journal-candidate-validation/proposal.md)。当前记录 Map/dict/BTreeMap 的候选构造及完整不变量校验不会因历史序列索引自动消失；该债务另行测量、实现和验收。本 change 不重写这些机制，也不新增磁盘索引或启动快照。
 
 ## Implementation Review — 2026-10-27
 

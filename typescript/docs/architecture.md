@@ -11,7 +11,8 @@
 | [index.ts](../src/index.ts)、[types.ts](../src/types.ts) | 公共导出、JSON 数据、判别联合、channel 与宿主回调类型 |
 | [channel.ts](../src/channel.ts) | 四类 channel 的普通函数定义、配置校验与冻结 |
 | [core.ts](../src/core.ts) | 内部 `AgentRuntime`、公开句柄接口 `AgentServer`、由工厂产生的 `Session`/`Submission`、内部 `StoredSession`；接纳、权限、派发、工作流、交互、压缩采用、取消与恢复 |
-| [session-records.ts](../src/session-records.ts) | 持久记录类型、只读投影、锁定配置预算及唯一完整性校验；不持有活动执行状态 |
+| [session-records.ts](../src/session-records.ts) | 持久记录类型、只读投影、锁定配置预算、完整及增量完整性校验；不持有活动执行状态 |
+| [record-validation.ts](../src/record-validation.ts) | 写集派生的分类记录与校验反向依赖；只绑定不可变视图，不保存活动执行事实 |
 | [journal.ts](../src/journal.ts) | session 串行批次、重放、尾部修复、故障与关闭状态 |
 | [history.ts](../src/history.ts)、[compaction.ts](../src/compaction.ts) | 不可变历史引用、冻结 payload 投影、闭合范围选择及摘要验证 |
 | [loop.ts](../src/loop.ts) | 调度记录、每轮记录前缀与固定时间点计算；实际唤醒与生命周期仍由 core 驱动 |
@@ -48,11 +49,11 @@ loop 的 `setTimeout` 只是唤醒方式，调度事实保存在同一个 Journa
 
 ## Node 文件与内存视图
 
-`Journal.open()` 用 `node:fs/promises.readFile` 重放完整 JSONL 行，构建 `Map` 视图；只读打开不创建可写 FileHandle，也不截除末尾半行。显式恢复或取消进入 `repairTail()`，以 `a+` 打开文件，必要时截除不完整尾部。完整行的 JSON、序号、UTF-8 或状态不变量损坏直接失败。
+`Journal.open()` 用 `node:fs/promises.readFile` 重放完整 JSONL 行，构建供完整校验枚举的 `Map` 与共享记录 root；只读打开不创建可写 FileHandle，也不截除末尾半行。显式恢复或取消进入 `repairTail()`，以 `a+` 打开文件，必要时截除不完整尾部。完整行的 JSON、序号、UTF-8 或状态不变量损坏直接失败。
 
-`commit(make)` 在队列内构建候选 Map、验证变更，编码一行 `{version, seq, changes}`，通过 FileHandle.write 循环处理部分写入。完整写完后才替换内存视图与提交序号；单批上限 1 MiB。写入异常使 Journal faulted，不能继续用旧内存确认事实。这里没有 `fsync` 断电保证或跨进程锁：进程内按 realpath 拒绝第二个数据卷 owner，部署必须保证同卷单进程写入。
+`commit(make)` 在队列内按写集派生 RecordTree 候选、验证变更，编码一行 `{version, seq, changes}`，通过 FileHandle.write 循环处理部分写入。完整写完后才替换内存视图与提交序号；单批上限 1 MiB。写入异常使 Journal faulted，不能继续用旧内存确认事实。这里没有 `fsync` 断电保证或跨进程锁：进程内按 realpath 拒绝第二个数据卷 owner，部署必须保证同卷单进程写入。
 
-`session-records.ts` 集中持久记录类型及其只读解释。core 将 `validateSessionRecords` 传入 Journal，重放、尾部恢复和候选提交共用该完整性校验，包括 loop 每轮、冻结请求、历史消息及工具配对约束。预算计算同时服务装配、运行与压缩重放校验，只读取锁定配置。记录模块不导入 core；提交构造、权限检查、epoch/invocation、观察和定时器仍属于 core，没有第二份执行状态。
+`session-records.ts` 集中持久记录类型及其只读解释。core 将 `validateSessionRecords` 传入 Journal，重放与尾部恢复执行完整校验，热候选按写集及反向依赖检查同一完整性规则，包括 loop 每轮、冻结请求、历史消息及工具配对约束；完整 validator 同时保留为独立物化差分的 oracle。候选、timeline 索引与验证依赖只在完整写入后发布，边界与计数见 [D-J01 验证记录](journal-candidate-validation.md)。预算计算同时服务装配、运行与压缩重放校验，只读取锁定配置。记录模块不导入 core；提交构造、权限检查、epoch/invocation、观察和定时器仍属于 core，没有第二份执行状态。
 
 消息正文位于不可变 `message:<historyId>:<index>` 记录，冻结请求保存 `history.id/count` 及停止说明位置；后续输入不能进入旧请求。`compaction.ts` 计算闭合前缀、摘要输入和验证规则，core 保存辅助请求与原子替代请求；摘要仅改变新 payload 的投影，原消息和旧请求仍保留。完整证据过大时由 `artifacts.ts` 保存不可变文件及 SHA-256 引用，不把活动连接或 SDK 对象写入日志。
 
@@ -88,4 +89,4 @@ ToolCall 的原收尾记录新增结构化 `factStatus`/`reason` 和成功配对
 事实读取在授权等待前绑定既有不可变 Map 视图及提交序号，仅投影该边界已经闭合的 call，按 `(commitSeq, callRef)` 排序。没有新增历史快照、持久索引或查询账本。每页默认 50 条、最大 100 条；完整页 JSON 默认为 64 KiB，可配置 256..65536 字节，含 cursor 与边界元数据。ToolValue 读取返回 `{text, nextOffset, done, bytes, sha256}`，UTF-8 分片为 1..65536 字节，无法容纳一个完整字符时返回 `fact-page-too-small`，不会给出无进展分页。cursor 固定 session、submission、调查和提交边界；每次分页和值读取都复查当前来源及具体工具资源读取权。HTTP 未增加事实正文端点。
 
 
-Timeline 的历史可变记录版本由 `record-tree.ts` 的共享 AVL root 定位，Journal 的每个 head 只保留 root；消息索引位于 `history.ts`，由同批事实增量派生平衡分块序列和稀疏输入、停止说明、具体 evidence 引用。`session-records.timelinePoint/timelineIdle` 同时约束重放和运行时安全边界。既有整 Map 提交候选与全量不变量校验未被改写为增量校验，仍作为 D-J01 独立债务。
+Timeline 的历史可变记录版本由 `record-tree.ts` 的共享 AVL root 定位，Journal 的每个 head 只保留 root；消息索引位于 `history.ts`，由同批事实增量派生平衡分块序列和稀疏输入、停止说明、具体 evidence 引用。`session-records.timelinePoint/timelineIdle` 同时约束重放和运行时安全边界。D-J01 已将热提交候选改为共享 RecordTree，并按依赖验证受影响约束；旧校验计划在完整发布后释放，冷重建仍保留完整校验。具体成本见 [Journal 设计与验证](journal-candidate-validation.md)。

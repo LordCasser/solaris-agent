@@ -8,6 +8,7 @@
 | [开发与验证](development.md) | 安装、SDK 接线、宿主生命周期、故障测试与验收范围 |
 | [实现验证记录](validation.md) | 本语言内部 change 的受控故障、真实强杀与实施边界 |
 | [Python OpenSpec](../openspec/README.md) | 实现约束及与共享规格的对应关系 |
+| [Journal 候选与校验](journal-candidate-validation.md) | 持久候选、受影响约束、内存依赖与 full/cold 差分测量 |
 | [Timeline 分支与索引](timeline-branches.md) | rewind、asyncio/文件线程提交、固定历史投影与原生验证 |
 | [模型身份与用量设计](model-identity-and-usage.md) | 尚未实现的 provider/model、逐字段确认和只读统计 |
 

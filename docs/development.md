@@ -101,3 +101,13 @@ python3 scripts/check-timeline-contract.py
 四组场景覆盖共享前缀与二次分叉、同 head 不同 branch 的 CAS、并发 rewind、跨 session 点拒绝、原 operationId 回执、旧分页/SSE、取消与队列收尾、workflow 父检查点及显式续行、滚动压缩后分叉再压缩，以及真实 SIGKILL 后重建。检查实际模型 payload、原输入与结果、工具事实名称和调用次数，不只比较页面消息数量。可用 `--case interactive|cancellation|workflow|compaction` 单独定位。
 
 该脚本使用本地受控模型协议与实际服务进程；压缩通过受控 provider overflow 触发现有路径。授权等待、存储故障、索引访问与分配计数仍由原生测试验证。它不代表真实 provider、业务 MCP、IAM 或主机断电验收。
+
+## Journal 优化与恢复对照
+
+[check-journal-contract.py](../scripts/check-journal-contract.py) 复用 timeline 的公开 HTTP 适配器，构建连续压缩、rewind 和新分支的真实日志，再分别注入冻结请求改写、中间消息改写后在尾部还原、伪造安全点、错误 rewind 来源及缺失原消息。每种损坏都必须在启动时返回 `corrupt-session`，且不能发起模型调用。最后追加未完成尾行，验证修复后旧分支、新分支、原回执及日志字节保持一致。
+
+```sh
+python3 scripts/check-journal-contract.py
+```
+
+构建要求同上，可在命令后指定语言。内部 JSONL 编码只在 fixture 中适配，不是跨语言共享格式。热写集与完整校验的逐批差分、失败候选不发布、旧快照、取消和资源所有权由各语言原生测试验证；成本测量分别见 [TypeScript](../typescript/docs/journal-candidate-validation.md)、[Python](../python/docs/journal-candidate-validation.md) 和 [Rust](../rust/docs/journal-candidate-validation.md)。

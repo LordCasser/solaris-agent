@@ -6,13 +6,14 @@ import math
 import os
 import re
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Callable
 
 from .errors import ServiceError
 from .timeline import Records
 
 Change = dict[str, object]
-Validate = Callable[[dict[str, object], dict[str, object] | None], None]
+Validate = Callable[[Mapping[str, object], Mapping[str, object] | None], None]
 
 MAX_RECORD_BYTES = 1024 * 1024
 _VALID_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -60,13 +61,13 @@ def _storage_failure() -> ServiceError:
     return ServiceError("storage-failed", 503)
 
 
-def _decode_log(data: bytes, validate: Validate | None) -> tuple[dict[str, object], int, int]:
+def _decode_log(data: bytes, validate: Validate | None) -> tuple[Records, int, int]:
     complete_bytes = data.rfind(b"\n") + 1
     try:
         text = data[:complete_bytes].decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         raise _corrupt() from None
-    records: dict[str, object] = Records()
+    records = Records()
     seq = 0
     if text:
         try:
@@ -107,10 +108,11 @@ def _decode_log(data: bytes, validate: Validate | None) -> tuple[dict[str, objec
 class Journal:
     """JSONL storage; the runtime serializes preparation and publication."""
 
-    def __init__(self, path: str | os.PathLike[str], validate: Validate | None = None):
+    def __init__(self, path: str | os.PathLike[str], validate: Validate | None = None, *, validate_candidate=None):
         self.path = Path(path)
         self.validate = validate
-        self.records: dict[str, object] = Records()
+        self.validate_candidate = validate_candidate
+        self.records = Records()
         self.seq = 0
         self.faulted = False
         self._handle = None
@@ -176,7 +178,7 @@ class Journal:
         prepared = self._prepare(changes)
         if prepared is None:
             return self.seq
-        candidate, next_seq, data, indexes = prepared
+        candidate, next_seq, data, indexes, publish_validation = prepared
         try:
             self._append(data)
         except ServiceError:
@@ -184,6 +186,8 @@ class Journal:
             raise
         self.records.indexes.publish(indexes)
         self.records, self.seq = candidate, next_seq
+        if publish_validation:
+            publish_validation()
         return next_seq
 
     def _prepare(self, changes):
@@ -215,7 +219,10 @@ class Journal:
         candidate.commit_seq = self.seq + 1
         indexes = self.records.indexes.prepare(candidate, proposed)
         candidate.candidate_versions = indexes[1]
-        if self.validate:
+        publish_validation = None
+        if self.validate_candidate:
+            publish_validation = self.validate_candidate.prepare(candidate, self.records, proposed)
+        elif self.validate:
             self.validate(candidate, self.records)
         next_seq = self.seq + 1
         try:
@@ -224,7 +231,7 @@ class Journal:
             raise ServiceError("invalid-json") from None
         if len(data) > MAX_RECORD_BYTES:
             raise ServiceError("record-too-large", 413)
-        return candidate, next_seq, data, indexes
+        return candidate, next_seq, data, indexes, publish_validation
 
     def _append(self, data):
         try:
@@ -242,7 +249,7 @@ class Journal:
         prepared = self._prepare(changes)
         if prepared is None:
             return self.seq
-        candidate, next_seq, data, indexes = prepared
+        candidate, next_seq, data, indexes, publish_validation = prepared
         try:
             await asyncio.to_thread(self._append, data)
         except ServiceError:
@@ -250,6 +257,8 @@ class Journal:
             raise
         self.records.indexes.publish(indexes)
         self.records, self.seq = candidate, next_seq
+        if publish_validation:
+            publish_validation()
         return next_seq
 
     def close(self) -> None:

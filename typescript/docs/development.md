@@ -391,3 +391,10 @@ interactive/workflow 提供 `safePoints({branchId?,limit?,cursor?})` 和 `rewind
 
 
 `openSession` 只完成 session 主体与锁定基础来源/model 的读取授权，具体资源在 `view`、`findInput`、`messages`、facts 等实际固定范围中重查。HTTP messages 和 rewinds 不先读取 current view；首次 rewind 的 201/同参重试的 200 来自同一 core 结果的临时传输标记，不另写回执账本或增加公共 JSON 字段。
+
+
+## 2026-10-27 Journal 候选与校验
+
+D-J01 的实际改动、反向约束边界与计数/独立墙钟命令见 [Journal 验证记录](journal-candidate-validation.md)。热候选、timeline 索引和 validation plan 共享现有 RecordTree；cold 仍逐行完整校验。原生回归 **249/249**、类型检查、真实 tarball 源码外消费者 **1/1** 与 native change/current spec strict 通过。新增逐批合法/损坏差分、旧快照、校验失败与完整行丢回执、派生分组移出/移回，原 Promise/授权/取消/迟到回调与半行恢复测试继续通过。共同 runners 由 npm build 产生，根验收和归档由父任务统一记录。
+
+64 轮/321 批/386 记录 fixture：旧 attempt 更新 3 个 unit、16 次读取、3 项分类记录、0 正文，正常 result/terminal 更新只检查实际反向闭包；完整 validator 单次仍展开约 2.86 万条记录。具体墙钟和分配不能由这些计数替代，详见专页。没有新的 provider/MCP/IAM 或断电联调结论。

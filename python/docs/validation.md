@@ -158,3 +158,30 @@ openspec validate --all --strict --no-interactive
 句柄打开仅检查 owner 和锁定 knowledge 的基础 read，不预先授权当前分支全部工具闭包。HTTP 不再使用仅 owner 的 access=None 绕行；取消仍使用独立 cancel 权。view 按当前完整范围、input/SSE/重复接纳按原输入固定范围、messages/safe-points 按捕获版本、facts 按原调查和逐调用完整参数完成具体读取授权。messages 不先调用 view 探测类型，SSE 的首事件、每次写入与心跳都重新检查原 requestId。
 
 本次改动后全量 209 项通过（7.13 秒），默认依赖与 MCP extra 的实际 sdist→wheel 源码外 consumer 均重新通过；日志 `/tmp/solaris-python-timeline-http-scope-package.log`。该 HTTP 测试仍为本地受控 provider/IAM 回调，不代表真实外部服务权限联调。
+
+## 2026-10-27：D-J01 Python Journal 候选与受影响校验
+
+本轮独立于 timeline 功能交付，设计与访问/分配/CPU 证据见 [Journal 候选与校验](journal-candidate-validation.md)，实现 change 见 [optimize-journal-candidate-validation](../openspec/changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md)。包与 JSONL 格式维持 `0.1.0` 基线，没有新增依赖、产品开关或磁盘索引。
+
+`test_candidate_validation.py` 新增 20 个参数化用例。三个实际运行 fixture 分别覆盖分支/旧回执、workflow 父子与 end 工具、阻塞压缩；每个完整批次分别进入优化 Journal 与保留原 `_validate` 的独立 Journal，再逐 key 注入损坏批次比较错误，核对旧 Records root、冻结 payload 与各自 JSONL 的 cold 重建。另有 mutable conversation→旧 call、旧 input→摘要读取者、compaction→旧 request 的反查；旧 request 前缀不能由新 history 重占；默认/falsey compaction 的缺失键新增、空 turn 的 `turn:` 映射新增；六种合法 falsey terminal 通过真实 commit、seq/faulted 和 cold 对照。同行审查找到的 `terminal:null` 发布后抽取异常已修复，派生元数据现在在追加前计算，确认后仅安装已计算状态。
+
+半行与完整行丢回执用真实文件追加后抛错，确认 records、seq 和验证派生状态均不发布，faulted 阻止原对象继续写；重开分别保留旧批次或恢复完整新批次。坏中间消息行即使被最后一行恢复也被 cold 拒绝。原 `test_async_storage.py`、`test_timeline.py` 与生命周期/权限回归同时经过新热路径，继续覆盖重复 CancelledError、abort、close 等待线程所有权及锁后复查；本轮没有调整其超时/停止/授权语义。
+
+```sh
+cd python
+.venv/bin/python -m pytest -q tests
+# 229 passed in 8.29s（原 209 + 本轮 20）
+.venv/bin/python scripts/check-package.py
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl
+.venv/bin/python scripts/check-package.py --mcp
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl (with MCP extra)
+.venv/bin/python scripts/measure-journal-validation.py
+# 256/1024 消息及等量 request：full reads 32897/524801；hot reads 2/2
+# candidate复制树节点0；单写map/sequence节点7/6、8/8；反向边256/1024，逐消息边0
+openspec validate --all --strict --no-interactive
+# native-runtime、D-J01 及独立 D-J02 doc-only change：3 passed
+```
+
+两条包验证均由实际 sdist 构建 wheel，安装源码目录外的全新 venv、清除 PYTHONPATH 后运行公开 consumer；默认导入无 MCP，MCP extra 使用官方类型与受控客户端。日志分别为 `/tmp/solaris-python-dj01-package.log`、`/tmp/solaris-python-dj01-package-mcp.log`，测量原始 JSON 为 `/tmp/solaris-python-dj01-measurements.json`。Python 局部文档不代替父级共同 HTTP/workflow/timeline 验收。当前 conversation 的完整配对与存在读取、冷重建/GIL CPU 和真实存储成本仍有明确限制；本轮无真实 provider、远端 MCP、IAM 或断电验收。
+
+TypeScript owner 完成 Python 只读对抗审查及新增 20 项复核；Python owner 对 Rust `validate_changes`/完整校验、COW 发布、history 投影和故障测试完成只读审查，未发现新增可复现阻断。本轮发现原基线同值旧 node 与 compaction 同批改写可使 full/hot 接受而发布后/cold 拒绝，已在[原生设计末尾](journal-candidate-validation.md)给出函数及精简步骤，另归 D-J02 设计登记；当前公开 runtime 不生成旧 node 写集，本轮不混入修复。D-J01 共同验收与归档仍由父级完成。

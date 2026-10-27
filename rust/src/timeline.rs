@@ -299,6 +299,18 @@ pub(crate) struct Indexes {
     pub conversations: BTreeMap<String, Arc<Value>>,
 }
 impl Indexes {
+    pub fn tracks(key: &str) -> bool {
+        [
+            "input:",
+            "call:",
+            "conversation:",
+            "message:",
+            "history-base:",
+            "timeline-node:",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+    }
     pub fn insert(&mut self, key: &str, value: Arc<Value>, records: &BTreeMap<String, Arc<Value>>) {
         if key.starts_with("input:") {
             if let Some(turn) = value["turnId"].as_str() {

@@ -57,7 +57,7 @@ session 载入时，`Journal::open_validated` 重放 `main.jsonl`，`Runtime` �
 
 `Stored::records()` 在锁内克隆 `Records` 的根 `Arc`，取得不可变版本，跨 await 继续读同一组记录。`Records` 位于 `journal`，封装 `Arc<BTreeMap<String, Arc<Value>>>` 及同边界派生的索引 Arc；获取快照为 O(1)，不复制索引或历史正文。`get`、索引及 iterator 返回 `&Value`，需要修改单项或输出业务 JSON 时才克隆该项。
 
-候选表首次 `insert` 通过 `Arc::make_mut` 复制索引键与记录引用，未改记录继续共享；替换记录获得新 Arc。因而旧快照保持原状态，候选校验失败或写入失败也不会污染已发布版本。候选索引复制仍为 O(记录数)，不是持久树的 O(变更数) 更新；模型 payload 投影与已有 validator 的历史重建成本仍然存在。共享快照消除的是每次快照及候选表克隆隐式复制全部正文的路径，没有容量承诺。实现与对抗性验证见[已归档的 share-record-snapshots](../openspec/changes/archive/2026-10-26-share-record-snapshots/design.md)。
+候选表首次 `insert` 通过 `Arc::make_mut` 复制索引键与记录引用，未改记录继续共享；替换记录获得新 Arc。因而旧快照保持原状态，候选校验失败或写入失败也不会污染已发布版本。候选索引复制仍为 O(记录数)，不是持久树的 O(变更数) 更新；模型 payload 投影成本仍然存在。热提交已按写集复用完整校验规则，旧引用可能失效时完整回退；cold 保留逐批完整校验，边界和测量见 [Journal 候选与写集校验](journal-candidate-validation.md)。共享快照消除的是每次快照及候选表克隆隐式复制全部正文的路径，没有容量承诺。实现与对抗性验证见[已归档的 share-record-snapshots](../openspec/changes/archive/2026-10-26-share-record-snapshots/design.md)。
 
 ## Tokio 并发、停止和观察
 
@@ -124,4 +124,4 @@ records 与默认提交位置在同一 session 锁内捕获，分页按终结提
 
 interactive/workflow 在原 `publish_commit` 中保存完整提交节点及 current `{branchId, head}`。节点仅固定主 conversation 的必要版本，安全点另外固定原输入与 workflow checkpoint/progress；所有原调用仍保留原 owner。rewind 同批冻结原分支、建立新分支/history-base、选择 current 并保存 operationId 回执，确认后失效旧 epoch/观察 generation。新分支不启动 worker，workflow 的显式新接纳跳过 parse/initial 并采用新期限和额度。
 
-主 conversation 的新 history id 共享原序列前缀，旧请求的 history id/count/compaction/notes 不变。`timeline::Sequence` 用不可变 Arc 叶块与平衡节点做范围与稀疏查询；采用状态由冻结请求或 conversation 版本固定，不由消息 root 判等。完整重放仍校验原始引用和父子收尾；既有 Journal 整表候选复制与完整校验成本单独属于 D-J01。API、复杂度和验证边界见 [timeline-branches](timeline-branches.md)。
+主 conversation 的新 history id 共享原序列前缀，旧请求的 history id/count/compaction/notes 不变。`timeline::Sequence` 用不可变 Arc 叶块与平衡节点做范围与稀疏查询；采用状态由冻结请求或 conversation 版本固定，不由消息 root 判等。完整重放仍校验原始引用和父子收尾；D-J01 已优化热写集与无关索引更新，主 BTreeMap 首写及完整 cold 的保留成本见 [Journal 设计与验证](journal-candidate-validation.md)。API、复杂度和验证边界见 [timeline-branches](timeline-branches.md)。

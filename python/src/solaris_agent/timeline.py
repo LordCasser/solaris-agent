@@ -1,5 +1,5 @@
 """Rebuildable immutable indexes; journal bytes remain the source of truth."""
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from hashlib import blake2b
 
@@ -209,12 +209,41 @@ class Indexes:
             raise ServiceError("corrupt-session", 503) from None
 
 
-class Records(dict):
-    def __init__(self, *args, indexes=None, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.indexes = indexes or Indexes()
+class Records(MutableMapping):
+    """Insertion ordered, persistent record roots; copies retain no parent chain."""
+    def __init__(self, source=(), *, indexes=None):
+        self.indexes = indexes or getattr(source, "indexes", None) or Indexes()
         self.candidate_versions = {}
         self.commit_seq = 0
+        if isinstance(source, Records):
+            self.root, self.order = source.root, source.order
+        else:
+            self.root = self.order = None
+            self.update(source)
+
+    def __getitem__(self, key):
+        return lookup(self.root, key)
+
+    def __contains__(self, key):
+        try:
+            lookup(self.root, key)
+            return True
+        except KeyError:
+            return False
+
+    def __setitem__(self, key, value):
+        if key not in self:
+            self.order = append(self.order, key)
+        self.root = put(self.root, key, value)
+
+    def __delitem__(self, key):
+        raise TypeError("journal records cannot be deleted")
+
+    def __iter__(self):
+        return entries(self.order)
+
+    def __len__(self):
+        return self.order.count if self.order else 0
 
     def copy(self):
         return Records(self, indexes=self.indexes)

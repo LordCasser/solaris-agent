@@ -1,0 +1,502 @@
+use super::*;
+use std::cell::Cell;
+use std::time::Instant;
+thread_local! { pub(super) static RECORD_VISITS: Cell<usize> = const { Cell::new(0) }; }
+fn reset_costs() {
+    RECORD_VISITS.with(|n| n.set(0));
+    history::costs::MESSAGE_CLONES.with(|n| n.set(0));
+}
+fn costs() -> (usize, usize) {
+    (
+        RECORD_VISITS.with(Cell::get),
+        history::costs::MESSAGE_CLONES.with(Cell::get),
+    )
+}
+
+fn history_fixture(count: usize) -> Records {
+    let mut records = Records::new();
+    records.insert("init".into(), json!({"owner":{"id":"owner","namespace":"test","scope":"test"},"sessionId":"b098f3e9-09a4-4345-a655-114f6ad06b54","kind":"generation"}));
+    for i in 0..count {
+        records.insert(
+            format!("message:h:{i}"),
+            json!({"role":"assistant","content":"x".repeat(128)}),
+        );
+    }
+    records.insert(
+        "conversation:main".into(),
+        json!({"id":"h","messageCount":count}),
+    );
+    for i in 0..16 {
+        records.insert(
+            format!("request:r{i}"),
+            json!({"payload":{"history":{"id":"h","count":count}}}),
+        );
+    }
+    validate_records(&records, None).unwrap();
+    records
+}
+
+#[test]
+fn journal_candidate_costs() {
+    for count in [256, 2048] {
+        let records = history_fixture(count);
+        let started = Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(records.clone());
+        }
+        let snapshots = started.elapsed();
+        let started = Instant::now();
+        let mut candidate = records.clone();
+        candidate.insert("state".into(), json!({"status":"working"}));
+        let candidate_time = started.elapsed();
+        let started = Instant::now();
+        reset_costs();
+        validate_records(&candidate, Some(&records)).unwrap();
+        let full = started.elapsed();
+        let full_costs = costs();
+        assert_eq!(full_costs, (count + 19, 17 * count));
+        let changes = vec![("state".into(), json!({"status":"working"}))];
+        let started = Instant::now();
+        reset_costs();
+        validate_changes(&candidate, &records, &changes).unwrap();
+        let incremental = started.elapsed();
+        assert_eq!(costs(), (1, 0));
+        eprintln!(
+            "D-J01 optimized checked_records=1 projected_message_values=0 incremental={incremental:?}"
+        );
+        eprintln!(
+            "D-J01 baseline messages={count} records={} candidate_copied_keys={} candidate_shared_values={} snapshot_1000={snapshots:?} candidate={candidate_time:?} full={full:?} projected_message_values={}",
+            records.iter().count(),
+            records.iter().count(),
+            records.iter().count(),
+            17 * count
+        );
+        let path = std::env::temp_dir().join(format!("solaris-dj01-cold-{}.jsonl", uid()));
+        let mut journal = Journal::open(&path).unwrap();
+        journal.repair_tail().unwrap();
+        let mut batch = vec![("init".into(), records["init"].clone())];
+        batch.extend((0..count).map(|i| {
+            let key = format!("message:h:{i}");
+            (key.clone(), records[&key].clone())
+        }));
+        batch.extend(
+            records
+                .iter()
+                .filter(|(key, _)| key.starts_with("request:") || key.starts_with("conversation:"))
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        journal.commit(batch).unwrap();
+        journal.commit(changes.clone()).unwrap();
+        journal.close().unwrap();
+        let started = Instant::now();
+        reset_costs();
+        let cold = Journal::open_incremental(&path, validate_records, validate_changes).unwrap();
+        let cold_time = started.elapsed();
+        assert_eq!(costs(), (3 * (count + 18) + 2, 3 * 17 * count));
+        assert_eq!(
+            cold.records.iter().collect::<Vec<_>>(),
+            candidate.iter().collect::<Vec<_>>()
+        );
+        eprintln!(
+            "D-J01 cold batches=2 full_passes=3 projected_message_values={} elapsed={cold_time:?}",
+            3 * 17 * count
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+}
+struct Pair {
+    optimized: Journal,
+    full: Journal,
+    paths: [PathBuf; 2],
+}
+impl Pair {
+    fn new() -> Self {
+        let paths = ["optimized", "full"]
+            .map(|name| std::env::temp_dir().join(format!("solaris-dj01-{name}-{}.jsonl", uid())));
+        let mut optimized =
+            Journal::open_incremental(&paths[0], validate_records, validate_changes).unwrap();
+        let mut full = Journal::open_validated(&paths[1], validate_records).unwrap();
+        optimized.repair_tail().unwrap();
+        full.repair_tail().unwrap();
+        Self {
+            optimized,
+            full,
+            paths,
+        }
+    }
+    fn apply(&mut self, changes: Changes, accepted: bool) {
+        let before = self.optimized.records.clone();
+        let original = before
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<Vec<_>>();
+        let a = self
+            .optimized
+            .commit(changes.clone())
+            .map_err(|e| (e.code, e.status));
+        let b = self.full.commit(changes).map_err(|e| (e.code, e.status));
+        assert_eq!(a, b);
+        assert_eq!(a.is_ok(), accepted);
+        assert_eq!(
+            before
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>(),
+            original
+        );
+        assert_eq!(
+            self.optimized.records.iter().collect::<Vec<_>>(),
+            self.full.records.iter().collect::<Vec<_>>()
+        );
+        // Each oracle is rebuilt from its own complete persisted batch sequence.
+        for path in &self.paths {
+            let cold = Journal::open_validated(path, validate_records).unwrap();
+            assert_eq!(cold.seq, self.optimized.seq);
+            assert_eq!(
+                cold.records.iter().collect::<Vec<_>>(),
+                self.optimized.records.iter().collect::<Vec<_>>()
+            );
+        }
+    }
+}
+impl Drop for Pair {
+    fn drop(&mut self) {
+        self.optimized.close().unwrap();
+        self.full.close().unwrap();
+        for path in &self.paths {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn optimized_batches_match_independent_full_replay_and_immutable_snapshots() {
+    let mut pair = Pair::new();
+    let base = history_fixture(8);
+    pair.apply(
+        base.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        true,
+    );
+    pair.apply(vec![("state".into(), json!({"status":"working"}))], true);
+    pair.apply(
+        vec![(
+            "request:new".into(),
+            json!({"payload":{"history":{"id":"h","count":8}}}),
+        )],
+        true,
+    );
+    pair.apply(
+        vec![(
+            "request:new".into(),
+            json!({"payload":{"history":{"id":"h","count":8}},"result":{"text":"done"}}),
+        )],
+        true,
+    );
+    pair.apply(
+        vec![(
+            "request:new".into(),
+            json!({"payload":{"history":{"id":"h","count":8}},"result":{"text":"changed"}}),
+        )],
+        false,
+    );
+    pair.apply(
+        vec![(
+            "request:r0".into(),
+            json!({"payload":{"history":{"id":"h","count":7}}}),
+        )],
+        false,
+    );
+    pair.apply(
+        vec![(
+            "message:h:0".into(),
+            json!({"role":"assistant","content":"rewrite"}),
+        )],
+        false,
+    );
+    // A new spelling of an existing position can replace an indexed old slot.
+    pair.apply(vec![("message:h:00".into(), json!(false))], false);
+
+    pair.apply(vec![("call:one".into(), json!({"outcome":null}))], true);
+    pair.apply(
+        vec![(
+            "call:one".into(),
+            json!({"outcome":"completed","evidence":{"data":"saved"}}),
+        )],
+        true,
+    );
+    pair.apply(
+        vec![(
+            "call:one".into(),
+            json!({"outcome":"completed","evidence":{"data":"rewritten"}}),
+        )],
+        false,
+    );
+    pair.apply(
+        vec![(
+            "conversation:main".into(),
+            json!({"id":"h","messageCount":9}),
+        )],
+        false,
+    );
+    pair.apply(vec![("request:bad".into(), json!({"payload":{"history":{"id":"h","count":8,"notes":[{"before":9,"content":"late"}]}}}))], false);
+}
+
+#[test]
+fn optimized_rechecks_old_compaction_readers_on_mutated_sources_and_aliases() {
+    let mut pair = Pair::new();
+    let mut base = history_fixture(3);
+    base.insert(
+        "message:h:0".into(),
+        json!({"role":"user","content":"accepted","turnId":"turn"}),
+    );
+    base.insert(
+        "input:one".into(),
+        json!({"requestId":"one","turnId":"turn","submissionId":"sub","content":"accepted"}),
+    );
+    base.insert(
+        "request:summary".into(),
+        json!({"payload":{"history":{"id":"h","count":2}},"result":{"text":"summary"}}),
+    );
+    base.insert("compaction:span".into(), json!({"historyId":"h","from":0,"to":2,"summary":"summary","replacement":"request:compacted"}));
+    base.insert(
+        "request:compacted".into(),
+        json!({"payload":{"history":{"id":"h","count":3,"compaction":"span"}}}),
+    );
+    pair.apply(
+        base.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        true,
+    );
+    pair.apply(
+        vec![(
+            "input:one".into(),
+            json!({"requestId":"one","turnId":"turn","submissionId":"sub","content":"changed"}),
+        )],
+        false,
+    );
+    pair.apply(
+        vec![(
+            "input:alias".into(),
+            json!({"requestId":"alias","turnId":"turn","submissionId":"other","content":"changed"}),
+        )],
+        false,
+    );
+    pair.apply(vec![("compaction:span".into(), json!({"historyId":"missing","from":0,"to":2,"summary":"summary","replacement":"request:compacted"}))], false);
+    pair.apply(
+        vec![(
+            "request:summary".into(),
+            json!({"payload":{"history":{"id":"h","count":2}},"result":{"text":false}}),
+        )],
+        false,
+    );
+    pair.apply(
+        vec![(
+            "message:h:3".into(),
+            json!({"role":"assistant","content":"later"}),
+        )],
+        true,
+    );
+    assert_eq!(
+        history::read_payload(
+            &pair.optimized.records,
+            &pair.optimized.records["request:compacted"]["payload"]
+        )
+        .unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn optimized_timeline_writes_check_old_safe_point_originals_and_current_branch() {
+    let mut pair = Pair::new();
+    let mut base = vec![
+        (
+            "init".into(),
+            json!({"owner":{"id":"owner","namespace":"test","scope":"test"},"sessionId":"b098f3e9-09a4-4345-a655-114f6ad06b54","kind":"interactive"}),
+        ),
+        (
+            "conversation:main".into(),
+            json!({"id":"h","key":"main","messageCount":1}),
+        ),
+        (
+            "message:h:0".into(),
+            json!({"role":"assistant","content":"start"}),
+        ),
+    ];
+    add_timeline(&Records::new(), &mut base, 1).unwrap();
+    pair.apply(base, true);
+    let input = json!({"requestId":"one","turnId":"turn","submissionId":"sub","branchId":pair.optimized.records["timeline-current"]["branchId"],"content":"original","terminal":{"status":"cancelled"}});
+    let mut turn = vec![
+        ("input:one".into(), input.clone()),
+        (
+            "conversation:main".into(),
+            json!({"id":"h","key":"main","messageCount":1,"ownerSubmissionId":"sub","turn":{"id":"turn","requestId":"one","terminal":{"status":"cancelled"}}}),
+        ),
+    ];
+    add_timeline(&pair.optimized.records, &mut turn, 2).unwrap();
+    pair.apply(turn, true);
+    pair.apply(
+        vec![("input:one".into(), set(&input, "content", json!("changed")))],
+        false,
+    );
+    let records = &pair.optimized.records;
+    let current = records["timeline-current"].clone();
+    let branch_key = format!("timeline-branch:{}", s(&current["branchId"]));
+    let node_key = format!("timeline-node:{}", s(&current["head"]));
+    let node = records[&node_key].clone();
+    pair.apply(
+        vec![(node_key, set(&node, "parent", json!("missing")))],
+        false,
+    );
+    pair.apply(
+        vec![(
+            branch_key,
+            json!({"branchId":current["branchId"],"head":"missing","createdSeq":1,"frozen":false}),
+        )],
+        false,
+    );
+    pair.apply(
+        vec![(
+            "timeline-current".into(),
+            json!({"branchId":"missing","head":current["head"]}),
+        )],
+        false,
+    );
+    let point = pair
+        .optimized
+        .records
+        .prefix("safe-point:")
+        .find(|(_, point)| point["kind"] == "interactive-start")
+        .unwrap()
+        .0
+        .clone();
+    let value = pair.optimized.records[&point].clone();
+    pair.apply(
+        vec![(point, set(&value, "kind", json!("interactive-turn")))],
+        false,
+    );
+    pair.apply(
+        vec![(
+            "history-base:bad".into(),
+            json!({"source":"h","count":2,"pointId":value["pointId"]}),
+        )],
+        false,
+    );
+}
+#[test]
+fn cold_oracle_rejects_bad_middle_batch_even_after_later_repair() {
+    let path = std::env::temp_dir().join(format!("solaris-dj01-middle-{}.jsonl", uid()));
+    let mut raw = Journal::open(&path).unwrap();
+    raw.repair_tail().unwrap();
+    let base = history_fixture(3);
+    raw.commit(
+        base.iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+    .unwrap();
+    raw.commit(vec![("message:h:0".into(), json!(false))])
+        .unwrap();
+    raw.commit(vec![("message:h:0".into(), base["message:h:0"].clone())])
+        .unwrap();
+    raw.close().unwrap();
+    let error = Journal::open_incremental(&path, validate_records, validate_changes)
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "corrupt-session");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn optimized_commit_keeps_owned_guard_after_lost_receipt_until_close() {
+    let path = std::env::temp_dir().join(format!("solaris-dj01-owned-{}.jsonl", uid()));
+    let mut journal = Journal::open_incremental(&path, validate_records, validate_changes).unwrap();
+    journal.repair_tail().unwrap();
+    let base = history_fixture(3);
+    journal
+        .commit(
+            base.iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        )
+        .unwrap();
+    let before = journal.records.clone();
+    let (notices, _) = broadcast::channel(32);
+    let (signal, _) = watch::channel(false);
+    let stored = Arc::new(Stored {
+        server: Weak::new(),
+        folder: path.parent().unwrap().to_owned(),
+        state: State::new(Runtime {
+            journal,
+            ready: true,
+            blocked: String::new(),
+            epoch: 0,
+            observer_generation: 0,
+            worker: None,
+            timer: None,
+            partial: Value::Null,
+        }),
+        notices,
+        signal,
+        resuming: tokio::sync::Mutex::new(()),
+    });
+    let mut notices = stored.notices.subscribe();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+    let (write_tx, write_rx) = std::sync::mpsc::channel();
+    let (return_tx, return_rx) = std::sync::mpsc::channel();
+    let writer = {
+        let stored = stored.clone();
+        tokio::spawn(async move {
+            let mut state = stored.state.lock().await;
+            let notices = stored.notices.clone();
+            state
+                .blocking(move |state| {
+                    entered_tx.send(()).unwrap();
+                    write_rx.recv().unwrap();
+                    publish_commit(
+                        state,
+                        vec![("state".into(), json!({"status":"saved"}))],
+                        &notices,
+                    )
+                    .unwrap();
+                    written_tx.send(()).unwrap();
+                    return_rx.recv().unwrap();
+                })
+                .await;
+        })
+    };
+    entered_rx.await.unwrap();
+    assert!(notices.try_recv().is_err());
+    writer.abort();
+    assert!(writer.await.unwrap_err().is_cancelled());
+    let close = {
+        let stored = stored.clone();
+        tokio::spawn(async move {
+            stored.close().await;
+        })
+    };
+    tokio::task::yield_now().await;
+    assert!(!close.is_finished());
+    write_tx.send(()).unwrap();
+    written_rx.await.unwrap();
+    assert!(!close.is_finished());
+    assert_eq!(notices.try_recv().unwrap()["type"], "change");
+    assert!(!before.contains_key("state"));
+    // A complete line exists while the original caller has no receipt or guard.
+    let cold = Journal::open_validated(&path, validate_records).unwrap();
+    assert_eq!(cold.seq, 2);
+    assert_eq!(cold.records["state"]["status"], "saved");
+    return_tx.send(()).unwrap();
+    close.await.unwrap();
+    let mut state = stored.state.lock().await;
+    assert!(!state.ready);
+    assert_eq!(state.epoch, 1);
+    assert_eq!(state.journal.seq, 2);
+    assert_eq!(notices.try_recv().unwrap()["type"], "closed");
+    assert!(notices.try_recv().is_err());
+    state.journal.close().unwrap();
+    std::fs::remove_file(path).unwrap();
+}

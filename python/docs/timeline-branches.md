@@ -64,6 +64,6 @@ submission = await session.submit(
 
 `safe_points` 默认当前分支，可传 branch_id、limit、cursor。`messages` 可传 branch_id、head、until_commit、limit、cursor；游标固定资源、session、分支、head 与提交上界。`abort(branch_id=..., turn_id=...)` 的精确终态 turn 重试可读取冻结分支回执。旧 request_id 优先返回原输入，不占当前分支名额。generation/loop 不要求 branch_id，也不提供 rewind。
 
-实现中的记录版本是持久 treap，消息和路径是最多 32 项叶块的平衡序列。每批只派生变化引用，旧版本不保留整份 dict 快照；原 Journal 的候选整 dict 复制及完整校验仍按 D-J01 单独处理。新格式没有旧卷迁移：保留原卷，使用新目录验证或部署，不能让本轮运行时静默改写旧日志。
+实现中的记录版本是持久 treap，消息和路径是最多 32 项叶块的平衡序列。每批只派生变化引用，旧版本不保留整份 dict 快照；候选容器与校验的后续独立改动见 [D-J01](journal-candidate-validation.md)，其完整提交成本不归入此处的局部索引承诺。新格式没有旧卷迁移：保留原卷，使用新目录验证或部署，不能让本轮运行时静默改写旧日志。
 
 句柄打开只检查可信 owner 和锁定 knowledge 的基础 read，固定历史数据由各具体读取入口继续完整授权。这样后缀工具来源失权不会阻断原 prefix 的 input/SSE/messages/head；当前 session view 和整段历史仍会拒绝包含失权来源的正文。取消有独立 cancel 权，不把读取权作为取消的前提。

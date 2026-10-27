@@ -138,4 +138,26 @@ OpenSpec 归档合并 **2 项新增、1 项修订 requirement**。归档后当�
 
 归档新增根 capability `timeline-branches`，合并根 **14 项新增、4 项修订** requirement 及三语言原生约束。当前根/语言规格 **11/11** strict 通过；加上三个 active change 共 **14/14** 通过。根 **11 项**、三语言合计 **12 项**历史归档任务检查通过；Luna 只读检查 **231 篇**文档的 **1087 条**本地文件链接无缺失。版本/schema 检查及 `git diff --check` 通过，CI 已接入 timeline 对照，未宣称远端 CI 已运行。
 
-[D-J01](../openspec/changes/optimize-journal-candidate-validation/proposal.md) 仍是独立 active change，测量、实现与验收尚未执行；本轮不优化整份候选 Map/dict/BTreeMap 或完整 Journal 校验。provider/model 身份和 token/cache 统计两个 change 仍只交付设计/spec。验收范围为受控模型/native/MCP、本地故障注入与进程 SIGKILL，没有新增真实 provider、业务 MCP、IAM、Docker 或主机断电验证。
+上轮将 [D-J01](../openspec/changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) 独立拆出，没有在 timeline change 中优化整份候选或完整 Journal 校验；后续实施见下一节。provider/model 身份和 token/cache 统计两个 change 仍只交付设计/spec。验收范围为受控模型/native/MCP、本地故障注入与进程 SIGKILL，没有新增真实 provider、业务 MCP、IAM、Docker 或主机断电验证。
+
+## D-J01：Journal 候选与校验优化（2026-10-27）
+
+先以 `148ac13` 保存模型身份/用量设计、以 `5e979ff` 提交 timeline 实现，再独立处理 D-J01。根 change 及三语言原生 change 已在对抗验证通过后归档，合并四项新增、三项修订 requirement；公开 API、HTTP/SSE、错误、授权、停止与恢复合同保持一致。
+
+| 实现 | 优化与保留成本 | 最终验证 |
+|---|---|---|
+| TypeScript | 共享 RecordTree 候选，按依赖重查受影响约束；发布后释放旧校验计划。64 轮样本的旧 attempt 更新读取 16 次、正文 0 次；有效/物理依赖边均为 808。cold 仍完整重放。 | 249/249、类型检查；源码外 tarball 1/1，含按需 MCP |
+| Python | 共享 treap/root 与有序序列；显式可变引用反查、缺失键依赖和消息归属。1024 消息/请求样本 full 读取 524801 次、无关小写集 2 次；仍验证当前及受影响历史。 | 229 项；实际 sdist→wheel 默认/MCP 源码外消费通过 |
+| Rust | 写集检查与风险字段 full 回退；无关更新不复制 timeline 索引。2048 消息样本 full 克隆 34816 次正文、小写集 0 次；主 BTreeMap 及相关索引首写仍 O(N)。 | 默认 122/MCP 127，examples/fmt；crate 源码外消费默认 3/MCP 4 |
+
+上述计数是各语言原生受控样本，规模和工作负载不同，不用于比较语言优劣。方法、热提交和 cold 墙钟分别见 [TypeScript](../typescript/docs/journal-candidate-validation.md)、[Python](../python/docs/journal-candidate-validation.md)、[Rust](../rust/docs/journal-candidate-validation.md)。它们不代表全部提交的复杂度或磁盘吞吐。
+
+三位 GPT-6.1 Sol agent 并行实现并交叉审查，父代理独立复核。修复了缺失键失效、合法空终态在发布后异常、派生分组墓碑、反向失效边积累及旧 head 留存校验计划。完整校验与独立物化/文件重建仍作为 oracle；新旧快照、半行、完整行丢回执、取消/close 与旧引用破坏均有反例，详见[审查记录](native-sdk-audit.md#d-j01候选与校验优化复核2026-10-27)。
+
+共同 HTTP **13**、workflow **15**、timeline **4**、Journal **6** 组全部通过；三语言同轮检查后，TypeScript 最后收紧计划生命周期，又独立复跑四个共同脚本。Journal 检查复用真实服务，完整损坏行在启动拒绝且不派发模型，半行修复保留两个分支及原回执。CI 已加入该脚本，未宣称远端 CI 已运行。
+
+四个最新分发包的 **81 个**运行时/构建文件与最终源码逐字节一致；整体、三语言包与七项 schema 仍为 **0.1.0**，未向 registry 发布。`cargo clean` 清理本项目 **4.7 GiB**，保留锁文件、分发包及全局缓存。
+
+Python 原有同值旧 node 重绑定冻结版本的问题单列 [D-J02](../python/openspec/changes/preserve-frozen-node-versions/proposal.md)，本轮只登记，未实施。两项 provider/model 与 token/cache change 同样保持设计状态；未扩大真实 provider、业务 MCP、IAM 或主机断电验收范围。
+
+归档后根与三语言 current specs 及保留的设计 change 共 **14/14** strict 校验通过。Luna 独立核对 **246 篇**文档的 **1096 个**本地文件链接，未发现缺失；四个 D-J01 archive tasks 无未完成项。版本/schema 检查与 `git diff --check` 通过。
