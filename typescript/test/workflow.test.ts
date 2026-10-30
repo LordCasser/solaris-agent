@@ -5,13 +5,13 @@ import { join } from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
 import { defineTool, ModelError, defineWorkflowChannel } from '../src/index.js';
 import type { ProviderProtocol, ModelPayload, WorkflowContext } from '../src/index.js';
-import { setup, workflow, owner, protocol, query, provider, values, deferred, until, endResult } from './workflow-fixture.js';
+import { setup, workflow, owner, protocol, query, provider, role, values, deferred, until, endResult } from './workflow-fixture.js';
 import { readHistory } from '../src/history.js';
 
 test('fixed workflow adopts a closed investigation and persists only program progress',async t=>{
   let executions=0;
   const tool=defineTool({...query(),execute:()=>{executions++;return {data:'evidence'};}});
-  const f=await setup(t,{tools:[tool]});const s=await f.create();
+  const f=await setup(t,{registeredTools:[tool]});const s=await f.create();
   const receipt=await s.submit({branchId:'main',requestId:'case',content:'investigate 42'});
   const observed=[];for await(const e of s.watch({requestId:'case'}))observed.push(e);
   assert.deepEqual(await receipt.wait(),{status:'completed',output:{report:'validated report'}});
@@ -26,6 +26,31 @@ test('fixed workflow adopts a closed investigation and persists only program pro
   assert.equal(values(records,'call:')[0].attempts,1);
 });
 
+test('tool failure details reach the model receipt and public ToolFact without argument leakage',async t=>{
+  const receiptsSeen:any[]=[];
+  const channel=defineWorkflowChannel<string,string,{}>({name:'investigation',version:'1',tools:[],limits:{timeoutMs:20_000},readOutput:text=>text,
+    execute:{configurations:{investigator:role},initial:()=>({}),async advance(_checkpoint,ctx){
+      const result=await ctx.investigate('step','investigator',ctx.input);
+      if(result.status==='working')return;
+      const facts=await ctx.toolFacts({investigationRef:result.ref});
+      await ctx.finish(JSON.stringify(facts.items));
+    }}});
+  const f=await setup(t,{channels:[channel],registeredTools:[defineTool(query())],protocol:{async *stream(request){
+    if(!request.payload.messages.some(message=>message.role==='tool')){yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'forged',name:'query',arguments:'{"caseId":"private-argument"}'}]};return;}
+    const receipt=JSON.parse(request.payload.messages.find(message=>message.role==='tool')!.content);receiptsSeen.push(receipt);
+    yield endResult('finished');
+  }}});
+  const session=await f.create();const result=await(await session.submit({branchId:'main',requestId:'details',content:'case'})).wait();
+  assert.equal(result.status,'completed');assert.equal(receiptsSeen.length,1);
+  const receipt=receiptsSeen[0];assert.equal(receipt.error.code,'tool-not-allowed');
+  assert.equal(receipt.error.details.constraint,'conversation-tools');assert.equal(receipt.error.details.tool,'query');
+  assert.equal(typeof receipt.error.details.conversationId,'string');assert.equal(typeof receipt.error.details.callRef,'string');
+  assert.equal(JSON.stringify(receipt.error.details).includes('private-argument'),false);
+  const facts=JSON.parse(result.output as string);const rejected=facts.find((fact:any)=>fact.name==='query');
+  assert.equal(rejected.code,'tool-not-allowed');assert.deepEqual(rejected.details,receipt.error.details);
+  assert.equal(rejected.outcome,'not-executed');
+});
+
 test('a serial batch pairs disallowed names and malformed or unauthorized arguments without execution',async t=>{
   let executions=0,active=0,peak=0;const order:string[]=[];
   const tool=defineTool({...query(),execute:async args=>{active++;peak=Math.max(peak,active);order.push(args.caseId);await delay(5);executions++;active--;return {data:'evidence'};}});
@@ -35,7 +60,7 @@ test('a serial batch pairs disallowed names and malformed or unauthorized argume
       {id:'c',name:'query',arguments:'{"caseId":"denied"}'}, {id:'d',name:'query',arguments:'{"caseId":"one"}'}, {id:'e',name:'query',arguments:'{"caseId":"two"}'},
     ]};else yield* protocol.stream(r,s);
   }};
-  const f=await setup(t,{tools:[tool],protocol:p,authorize:a=>!(a.action==='tool'&&a.tool?.arguments&&(a.tool.arguments as any).caseId==='denied')});
+  const f=await setup(t,{registeredTools:[tool],protocol:p,authorize:a=>!(a.action==='tool'&&a.tool?.arguments&&(a.tool.arguments as any).caseId==='denied')});
   const session=await f.create();assert.equal((await(await session.submit({branchId:'main',requestId:'q',content:'x'})).wait()).status,'completed');
   assert.equal(executions,2);assert.equal(peak,1);assert.deepEqual(order,['one','two']);
   const calls=values(await f.records(session.sessionId),'call:');assert.equal(calls.length,6);
@@ -44,7 +69,7 @@ test('a serial batch pairs disallowed names and malformed or unauthorized argume
 
 test('cancellation closes a non-cooperative tool; its late result cannot publish evidence or progress',async t=>{
   const started=deferred(),release=deferred();
-  const f=await setup(t,{tools:[defineTool({...query(),execute:async()=>{started.resolve();await release.promise;return {data:'late secret'};}})]});
+  const f=await setup(t,{registeredTools:[defineTool({...query(),execute:async()=>{started.resolve();await release.promise;return {data:'late secret'};}})]});
   const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});await started.promise;
   assert.equal((await s.abort({branchId:'main'})).status,'cancelled');
   const before=await f.records(s.sessionId),call=values(before,'call:')[0];
@@ -67,7 +92,7 @@ test('an answered child is not a public stage if cancellation wins before adopti
 test('unknown authorization after saved evidence blocks; restoration formats evidence without calling the tool again',async t=>{
   let authorization:boolean|'unknown'=true,calls=0;
   const tool=defineTool({...query(),execute:()=>{calls++;return {data:'saved evidence'};}});
-  const f=await setup(t,{tools:[tool],authorize:async a=>{
+  const f=await setup(t,{registeredTools:[tool],authorize:async a=>{
     if(a.action==='tool'&&a.tool?.arguments&&calls)authorization='unknown';
     return a.action==='execute'||a.action==='tool'?authorization:true;
   }});
@@ -83,7 +108,7 @@ test('saved stage progress is readable without the old implementation, and gener
   const stage=deferred();
   const f=await setup(t,{channels:[workflow({report:async()=>{stage.resolve();await new Promise(()=>{});}})]});
   const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});await stage.promise;await f.core.close();
-  const restored=await f.open({channels:[],tools:[],providers:[],implementationHash:'b'.repeat(64)});
+  const restored=await f.open({channels:[],registeredTools:[],providers:[],implementationHashes:{}});
   const handle=await restored.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});await handle.resume();
   const input=await handle.findInput('q');assert.equal(input?.status,'blocked');assert.deepEqual(input?.progress.details,{total:2,completed:1,conclusion:'evidence-based conclusion'});
   assert.equal((await handle.abort({branchId:'main'})).status,'cancelled');
@@ -92,7 +117,7 @@ test('saved stage progress is readable without the old implementation, and gener
 test('budget and provider context overflow preserve paired history and do not resample',async t=>{
   for(const mode of ['local','provider'] as const){
     let requests=0;
-    const f=await setup(t,{providers:[{...provider,models:[{id:'text',contextTokens:mode==='local'?2100:16_384,maxOutputTokens:1024}]}],tools:[defineTool({...query(),execute:()=>({data:'x'.repeat(6000)})})],protocol:{async *stream(r,s){requests++;if(mode==='provider'&&requests===2)throw new ModelError('context-overflow');yield* protocol.stream(r,s);}}});
+    const f=await setup(t,{providers:[{...provider,models:[{id:'text',contextTokens:mode==='local'?2100:16_384,maxOutputTokens:1024}]}],registeredTools:[defineTool({...query(),execute:()=>({data:'x'.repeat(6000)})})],protocol:{async *stream(r,s){requests++;if(mode==='provider'&&requests===2)throw new ModelError('context-overflow');yield* protocol.stream(r,s);}}});
     const session=await f.create();const result=await(await session.submit({branchId:'main',requestId:'q',content:'x'})).wait();
     assert.deepEqual(result,{status:'failed',code:'context-budget'});assert.equal(requests,mode==='local'?1:2);
     const records=await f.records(session.sessionId);assert.equal(values(records,'call:')[0].outcome,'completed');assert.equal(values(records,'conversation:')[0].turn.terminal.status,'failed');
@@ -103,7 +128,7 @@ test('tool schema wire wrappers count toward the context budget before sampling'
   const tools=Array.from({length:50},(_,i)=>defineTool({...query(),name:`query${i}`}));
   const names=tools.map(tool=>tool.name);
   let payload:ModelPayload|undefined;
-  const probe=await setup(t,{channels:[workflow({tools:names})],tools,protocol:{async *stream(r){
+  const probe=await setup(t,{channels:[workflow({tools:names})],registeredTools:tools,protocol:{async *stream(r){
     if(r.payload.tools)payload=r.payload;
     if(r.payload.tools?.length)yield endResult('conclusion');else yield {type:'result',text:'report',stop:'stop'};
   }}});
@@ -112,7 +137,7 @@ test('tool schema wire wrappers count toward the context budget before sampling'
   // This budget fits the internal representation but not the protocol's function wrappers.
   const budget=Math.ceil(Buffer.byteLength(JSON.stringify({messages:payload.messages,tools:payload.tools}))/3)+1;
   let sampled=0;
-  const f=await setup(t,{channels:[workflow({tools:names,limits:{headroomTokens:0}})],tools,
+  const f=await setup(t,{channels:[workflow({tools:names,limits:{headroomTokens:0}})],registeredTools:tools,
     providers:[{...provider,models:[{id:'text',contextTokens:budget+payload.maxOutputTokens,maxOutputTokens:1024}]}],
     protocol:{async *stream(){sampled++;yield endResult('conclusion');}},
   });
@@ -125,7 +150,7 @@ test('artifact reads retain resource read checks without requiring the source to
   for(const allowArtifact of [true,false]) {
     let canExecute=true,executions=0,requests=0,resourceReads=0;
     const f=await setup(t,{channels:[workflow({tools:['query','read_artifact']})],maxModelOutputBytes:256,
-      tools:[defineTool({...query(),execute:()=>{executions++;return {data:'evidence'.repeat(100)};}})],
+      registeredTools:[defineTool({...query(),execute:()=>{executions++;return {data:'evidence'.repeat(100)};}})],
       authorize:a=>{
         if(a.action==='read'&&a.tool?.name==='query'){assert.deepEqual(a.tool.arguments,{caseId:'42'});resourceReads++;}
         if(a.action==='tool'&&a.tool?.name==='query')return canExecute;
@@ -154,7 +179,7 @@ test('artifact reads retain resource read checks without requiring the source to
 test('large evidence keeps its artifact reference even with a short formatter; bounded reads check scope and UTF-8',async t=>{
   let reference='',requests=0;
   const f=await setup(t,{channels:[workflow({tools:['query','read_artifact']})],maxModelOutputBytes:256,
-    tools:[defineTool({...query(),execute:()=>({data:'中'.repeat(1000)}),toModel:()=> 'short summary'})],
+    registeredTools:[defineTool({...query(),execute:()=>({data:'中'.repeat(1000)}),toModel:()=> 'short summary'})],
     protocol:{async *stream(r,s){
       if(r.payload.tools&&++requests===2){
         const message=r.payload.messages.find(m=>m.role==='tool')!;assert.ok(Buffer.byteLength(message.content)<=256);
@@ -172,7 +197,7 @@ test('large evidence keeps its artifact reference even with a short formatter; b
 
 test('tool deadlines prevent a late permission check from marking or dispatching a call',async t=>{
   let checks=0,calls=0;const delayed=deferred(),release=deferred();
-  const f=await setup(t,{channels:[workflow({limits:{toolTimeoutMs:100}})],tools:[defineTool({...query(),execute:()=>{calls++;return {data:'x'};}})],authorize:async a=>{
+  const f=await setup(t,{channels:[workflow({limits:{toolTimeoutMs:100}})],registeredTools:[defineTool({...query(),execute:()=>{calls++;return {data:'x'};}})],authorize:async a=>{
     if(a.action==='tool'&&a.tool?.arguments&&++checks===3){delayed.resolve();await release.promise;}return true;
   }});
   const session=await f.create();const receipt=await session.submit({branchId:'main',requestId:'q',content:'x'});await delayed.promise;
@@ -182,7 +207,7 @@ test('tool deadlines prevent a late permission check from marking or dispatching
 
 test('failed result projection retains evidence and pairs an error without another action',async t=>{
   let executions=0;
-  const f=await setup(t,{tools:[defineTool({...query(),execute:()=>{executions++;return {data:'original'};},toModel:()=>{throw new Error('formatter');}})]});
+  const f=await setup(t,{registeredTools:[defineTool({...query(),execute:()=>{executions++;return {data:'original'};},toModel:()=>{throw new Error('formatter');}})]});
   const s=await f.create();await(await s.submit({branchId:'main',requestId:'q',content:'x'})).wait();
   const call=values(await f.records(s.sessionId),'call:')[0];assert.equal(call.evidence.data,'original');assert.equal(call.outcome,'failed');assert.match(call.message,/tool-result-unavailable/);assert.equal(executions,1);
 });
@@ -220,7 +245,7 @@ test('revoked evidence sources stop adoption and remain required for reading aft
 test('unassigned artifact references and corrupted artifact contents are rejected',async t=>{
   for(const mode of ['unknown','corrupt'] as const){
     const f=await setup(t,{channels:[workflow({tools:['query','read_artifact']})],maxModelOutputBytes:256,
-      tools:[defineTool({...query(),execute:()=>({data:'x'.repeat(1000)})})],protocol:{async *stream(r,s){
+      registeredTools:[defineTool({...query(),execute:()=>({data:'x'.repeat(1000)})})],protocol:{async *stream(r,s){
         const previous=r.payload.messages.filter(m=>m.role==='tool');
         if(r.payload.tools&&previous.length===1){
           let reference=/artifactRef=([a-f0-9-]+)/.exec(previous[0].content)![1];
@@ -246,7 +271,7 @@ test('JSONL with a completed call but missing paired history is rejected rather 
 
 test('tool quota stops and pairs the whole requested batch before any action',async t=>{
   let executed=0;
-  const f=await setup(t,{channels:[workflow({limits:{maxToolCalls:1}})],tools:[defineTool({...query(),execute:()=>{executed++;return {data:'x'};}})],protocol:{async *stream(){yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'a',name:'query',arguments:'{"caseId":"1"}'},{id:'b',name:'query',arguments:'{"caseId":"2"}'}]};}}});
+  const f=await setup(t,{channels:[workflow({limits:{maxToolCalls:1}})],registeredTools:[defineTool({...query(),execute:()=>{executed++;return {data:'x'};}})],protocol:{async *stream(){yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'a',name:'query',arguments:'{"caseId":"1"}'},{id:'b',name:'query',arguments:'{"caseId":"2"}'}]};}}});
   const s=await f.create();assert.deepEqual(await(await s.submit({branchId:'main',requestId:'q',content:'x'})).wait(),{status:'failed',code:'tool-call-limit'});assert.equal(executed,0);
   const records=await f.records(s.sessionId);assert.ok(values(records,'call:').every(c=>c.outcome==='failed'&&c.attempts===0));
   const conversation=values(records,'conversation:')[0];
@@ -269,7 +294,7 @@ test('retained evidence checks original resource arguments for reading without r
 
 test('read authorization returns the captured stage even if new evidence is adopted while it waits',async t=>{
   const toolStarted=deferred(),toolRelease=deferred(),readStarted=deferred(),readRelease=deferred();let waitRead=false;
-  const f=await setup(t,{tools:[defineTool({...query(),execute:async()=>{toolStarted.resolve();await toolRelease.promise;return {data:'new evidence'};}})],authorize:async a=>{
+  const f=await setup(t,{registeredTools:[defineTool({...query(),execute:async()=>{toolStarted.resolve();await toolRelease.promise;return {data:'new evidence'};}})],authorize:async a=>{
     if(a.action==='read'&&waitRead){waitRead=false;readStarted.resolve();await readRelease.promise;}return true;
   }});
   const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});await toolStarted.promise;
@@ -281,7 +306,7 @@ test('read authorization returns the captured stage even if new evidence is adop
 
 test('revoking one retained resource stops the next model request before stage adoption',async t=>{
   let readable=true,requests=0;
-  const f=await setup(t,{tools:[defineTool({...query(),execute:()=>({data:'retained'}),toModel:()=>{readable=false;return 'retained';}})],authorize:a=>!(a.action==='read'&&a.tool?.name==='query'&&!readable),protocol:{async *stream(r,s){requests++;yield* protocol.stream(r,s);}}});
+  const f=await setup(t,{registeredTools:[defineTool({...query(),execute:()=>({data:'retained'}),toModel:()=>{readable=false;return 'retained';}})],authorize:a=>!(a.action==='read'&&a.tool?.name==='query'&&!readable),protocol:{async *stream(r,s){requests++;yield* protocol.stream(r,s);}}});
   const session=await f.create();await session.submit({branchId:'main',requestId:'q',content:'x'});
   await until(async()=> (await f.records(session.sessionId)).get('input').terminal?.code==='authorization-revoked');
   assert.equal(requests,1);readable=true;assert.deepEqual((await session.findInput('q'))?.progress.details,{total:2,completed:0});

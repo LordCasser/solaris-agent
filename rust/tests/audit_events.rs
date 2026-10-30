@@ -122,12 +122,15 @@ async fn server(
         path,
         vec![channel()],
         vec![provider],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel().config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         authorize,
         resolver,
     );
     options.protocol = protocol;
-    options.tools = vec![tool()];
+    options.registered_tools = vec![tool()];
     within(AgentServer::create(options)).await.unwrap()
 }
 
@@ -196,6 +199,7 @@ async fn final_message_commit_survives_slow_read_authorization() {
         "chat",
         &Uuid::new_v4().to_string(),
         serde_json::from_str(OWNER).unwrap(),
+        None,
     ))
     .await
     .unwrap();
@@ -335,6 +339,7 @@ async fn queued_input_inclusion_publishes_its_user_message() {
         "chat",
         &Uuid::new_v4().to_string(),
         serde_json::from_str(OWNER).unwrap(),
+        None,
     ))
     .await
     .unwrap();

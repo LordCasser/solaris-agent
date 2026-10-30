@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from solaris_agent import create_agent_server, define_interactive_channel, define_tool, define_workflow_channel
 
-PROVIDER = {"id": "model", "type": "chat-completions", "baseUrl": "https://invalid.test/v1", "auth": {"scheme": "bearer", "credentialRef": "key"}, "models": [{"id": name, "wireModelId": "same-wire", "contextTokens": 100000, "maxOutputTokens": 256} for name in ("parent", "worker")]}
+PROVIDER = {"id": "model", "type": "chat-completions", "baseUrl": "https://invalid.test/v1", "auth": {"scheme": "bearer", "credentialRef": "key"}, "models": [{"id": name, "wireModelId": "same-wire", "contextTokens": 100000, "maxOutputTokens": 256} for name in ("parent", "worker", "narrow")]}
 SCHEMA = {"type": "object", "properties": {"result": {"type": "string"}}, "required": ["result"], "additionalProperties": False}
 ROLE = {"model": "model/worker", "instructions": "CHILD", "sampling": {"maxOutputTokens": 256}, "end": SCHEMA}
 
@@ -78,10 +78,10 @@ async def main(kind):
             if result["status"] == "completed":
                 investigation_ref = result["ref"]
                 await context.finish("done")
-        channel = define_workflow_channel(roles={"parent": {**ROLE, "model": "model/parent", "instructions": "PARENT"}}, initial=lambda _: {}, advance=advance, read_output=lambda text, _: text, **options)
+        channel = define_workflow_channel(configurations={"parent": {**ROLE, "model": "model/parent", "instructions": "PARENT"}}, initial=lambda _: {}, advance=advance, read_output=lambda text, _: text, **options)
     with tempfile.TemporaryDirectory() as directory:
         owner = {"namespace": "contract", "id": "owner", "scope": "test"}
-        core = await create_agent_server(data_dir=directory, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64, authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model(), max_concurrent_requests=3)
+        core = await create_agent_server(data_dir=directory, channels=[channel], providers=[PROVIDER], implementation_hashes={channel.name: "d"*64 for channel in [channel]}, authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model(), max_concurrent_requests=3)
         try:
             session = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=owner)
             receipt = await session.submit(request_id="run", content="task", branch_id=(await session.view())["branch"]["branchId"])
@@ -119,7 +119,7 @@ async def main(kind):
                 yield
         def no_credential(*_args):
             raise AssertionError("read-only usage resolved credential")
-        cold = await create_agent_server(data_dir=directory, channels=[], providers=[], implementation_hash="e"*64,
+        cold = await create_agent_server(data_dir=directory, channels=[], providers=[], implementation_hashes={channel.name: "e"*64 for channel in []},
                                          authorize=lambda _: True, resolve_credential=no_credential, protocol=Forbidden())
         try:
             reopened = await cold.open_session(channel="delegation", session_id=session.session_id, principal=owner)
@@ -136,7 +136,7 @@ async def audit(mode):
               "tools": ["query"], "end": SCHEMA}
     worker = {"model": "model/worker", "instructions": "WORKER", "sampling": {"maxOutputTokens": 256},
               "tools": ["query"], "end": SCHEMA}
-    narrow = {**worker, "instructions": "NARROW", "tools": []}
+    narrow = {**worker, "model": "model/narrow", "instructions": "NARROW", "tools": []}
     query = define_tool(name="query", description="Read private evidence.",
                         parameters={"type": "object", "properties": {"query": {"type": "string"}},
                                     "required": ["query"], "additionalProperties": False},
@@ -152,10 +152,11 @@ async def audit(mode):
             result = await context.investigate("parent", "parent", "audit")
             if result["status"] == "completed":
                 await context.finish("done")
-        channel = define_workflow_channel(roles={"parent": parent}, initial=lambda _: {}, advance=advance,
+        channel = define_workflow_channel(configurations={"parent": parent}, initial=lambda _: {}, advance=advance,
                                          read_output=lambda text, _: text, **options)
     summary = dict(status="", children=0, childModelCalls=0, narrowChildModelCalls=0, askCalls=0,
-                   observeStatuses=[], observeReasons=[], narrowCreateError="", sendAccepted=False)
+                   observeStatuses=[], observeReasons=[], narrowCreateError="", narrowCreateDetails=None,
+                   sendAccepted=False)
     root_stage = 0
     child_id = ""
     root_id = ""
@@ -201,8 +202,14 @@ async def audit(mode):
                 yield calls(call("conversation_create", {"key": "narrow", "target": "narrow",
                                                          "material": "private evidence"}))
             elif root_stage == 4:
-                tool_text = "\n".join(m["content"] for m in payload["messages"] if m["role"] == "tool")
-                summary["narrowCreateError"] = "conversation-forbidden" if "conversation-forbidden" in tool_text else ""
+                error = next((value["error"] for value in results
+                              if value.get("error", {}).get("code") == "conversation-forbidden"), {})
+                summary["narrowCreateError"] = error.get("code", "")
+                details = error.get("details", {})
+                summary["narrowCreateDetails"] = dict(
+                    constraint=details.get("constraint"), sourceTool=details.get("sourceTool"),
+                    hasSourceCallRef=isinstance(details.get("sourceCallRef"), str),
+                    hasConversationId=isinstance(details.get("conversationId"), str))
                 yield calls(call("conversation_create", {"key": "wide", "target": "worker",
                                                          "material": "private evidence"}))
             elif root_stage == 5:
@@ -228,8 +235,11 @@ async def audit(mode):
             root_stage += 1
 
     with tempfile.TemporaryDirectory() as directory:
-        core = await create_agent_server(data_dir=directory, channels=[channel], providers=[PROVIDER], tools=[query],
-                                         implementation_hash="b"*64, authorize=lambda _: True,
+        def authorize(access):
+            return not (access["action"] == "read" and access.get("model") == "model/narrow"
+                        and access.get("tool", {}).get("name") == "query")
+        core = await create_agent_server(data_dir=directory, channels=[channel], providers=[PROVIDER], registered_tools=[query],
+                                         implementation_hashes={channel.name: "b"*64 for channel in [channel]}, authorize=authorize,
                                          resolve_credential=lambda *_: "key", protocol=Model(), max_concurrent_requests=3)
         try:
             session = await core.create_session(channel="delegation", session_id=str(uuid4()),

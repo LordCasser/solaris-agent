@@ -31,7 +31,7 @@ async def run_case(case, directory):
         result = await context.request(f"step{index}", f"role{index}", "input")
         if result["status"] == "completed":
             await context.save(dict(index=index+1))
-    channel = define_workflow_channel(name="usage", version="1", roles=roles, initial=lambda _: dict(index=0), advance=advance,
+    channel = define_workflow_channel(name="usage", version="1", configurations=roles, initial=lambda _: dict(index=0), advance=advance,
         read_output=lambda text, _: text, limits=dict(maxAttempts=1, maxTransitions=max(1, len(steps)+1)))
     wire, authorized = [], set()
     class Protocol:
@@ -45,7 +45,7 @@ async def run_case(case, directory):
         if access.get("model"):
             authorized.add(access["model"])
         return True
-    core = await create_agent_server(data_dir=directory, channels=[channel], providers=list(providers.values()), implementation_hash="a"*64,
+    core = await create_agent_server(data_dir=directory, channels=[channel], providers=list(providers.values()), implementation_hashes={channel.name: "a"*64 for channel in [channel]},
         authorize=authorize, resolve_credential=lambda *_: "fixture", protocol=Protocol())
     try:
         session = await core.create_session(channel="usage", session_id=case["id"], principal=OWNER)
@@ -70,7 +70,7 @@ async def run_case(case, directory):
         async def stream(self, _request):
             raise AssertionError("read-only usage cannot execute")
             yield
-    cold = await create_agent_server(data_dir=directory, channels=[], providers=[], implementation_hash="b"*64,
+    cold = await create_agent_server(data_dir=directory, channels=[], providers=[], implementation_hashes={channel.name: "b"*64 for channel in []},
         authorize=lambda _: True, resolve_credential=lambda *_: (_ for _ in ()).throw(AssertionError()), protocol=Forbidden())
     try:
         handle = await cold.open_session(channel="usage", session_id=case["id"], principal=OWNER)

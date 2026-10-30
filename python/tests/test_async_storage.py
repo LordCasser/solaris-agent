@@ -41,7 +41,7 @@ async def server(path, *, chat=False, authorize=lambda _: True, parse_input=None
                                                       parse_input=parse_input,
                                                       read_output=lambda text, _: text))
     core = await create_agent_server(data_dir=path, channels=[channel], providers=[PROVIDER],
-                                     implementation_hash="a" * 64, authorize=authorize,
+                                     implementation_hashes={channel.name: "a" * 64 for channel in [channel]}, authorize=authorize,
                                      resolve_credential=lambda *_: "key", protocol=model)
     return core, model
 
@@ -370,17 +370,21 @@ def test_large_artifact_write_does_not_adopt_late_evidence_and_keeps_tool_pairin
                     yield {"type": "result", "text": "done", "stop": "stop"}
         channel = define_interactive_channel(name="text", version="1", tools=["lookup"],
                                              conversation={**ROLE, "tools": ["lookup"]})
-        core = await create_agent_server(data_dir=tmp_path, channels=[channel], tools=[tool], providers=[PROVIDER],
-                                         implementation_hash="a" * 64, authorize=lambda _: True,
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], registered_tools=[tool], providers=[PROVIDER],
+                                         implementation_hashes={channel.name: "a" * 64 for channel in [channel]}, authorize=lambda _: True,
                                          resolve_credential=lambda *_: "key", protocol=Model())
         session, other = await create(core), await create(core)
         stored = session._stored
         entered_file, release_file = threading.Event(), threading.Event()
         write = stored.write_artifact
+        write_count = 0
         def held_write(ref, data):
-            entered_file.set()
-            if not release_file.wait(5):
-                raise OSError("test gate was not released")
+            nonlocal write_count
+            write_count += 1
+            if write_count == 2:  # The first artifact is the canonical tool-call response.
+                entered_file.set()
+                if not release_file.wait(5):
+                    raise OSError("test gate was not released")
             write(ref, data)
         monkeypatch.setattr(stored, "write_artifact", held_write)
         receipt = await session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="active", content="retrieve")
@@ -435,11 +439,11 @@ def test_explicit_cancel_is_idempotent_and_available_after_local_close(tmp_path)
 def test_close_during_final_loop_resume_append_cannot_restore_execution(tmp_path):
     async def scenario():
         from solaris_agent import define_loop_channel
-        channel = define_loop_channel(name="ticker", version="1", interval_ms=60000, roles={},
+        channel = define_loop_channel(name="ticker", version="1", interval_ms=60000, configurations={},
                                       initial=lambda value: value, advance=lambda *_: None,
                                       read_output=lambda text, _: text)
         core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[],
-                                         implementation_hash="a" * 64, authorize=lambda _: True,
+                                         implementation_hashes={channel.name: "a" * 64 for channel in [channel]}, authorize=lambda _: True,
                                          resolve_credential=lambda *_: "key", protocol=HeldModel())
         session = await core.create_session(channel="ticker", session_id=str(uuid4()), principal=OWNER)
         await session.close()

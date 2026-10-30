@@ -45,24 +45,26 @@ export type GenerationConfig<I extends Json = Json, O extends Json = Json> = {
   readOutput: (text: string, input: I) => O;
 };
 export type GenerationChannel<I extends Json = Json, O extends Json = Json> = GenerationConfig<I, O> & { kind: 'generation' };
-export type ConversationConfig = GenerationConfig['generate'] & { tools?: readonly string[]; modelTools?: readonly string[]; end?: { [key: string]: Json } };
+export type ConversationConfig = GenerationConfig['generate'] & { tools?: readonly string[]; end?: { [key: string]: Json } };
 export type DelegationConfig = { targets:Record<string,ConversationConfig>; maxGeneration:number; maxChildren:number };
 export type ToolFactValue = { value:Json } | { ref:{callRef:string;field:'arguments'|'evidence';bytes:number;sha256:string} };
-export type ToolFact = { investigationRef:string; submissionId:string; callRef:string; name:string; arguments?:ToolFactValue;
-  outcome:'succeeded'|'failed'|'not-executed'|'cancelled'|'unknown'; code?:string; evidence?:ToolFactValue; isError?:boolean; commitSeq:number };
-export type ToolFactsQuery = { investigationRef:string; requestId:string; untilCommit?:number; cursor?:string; limit?:number; maxBytes?:number };
+export type ToolFact = { investigationRef?:string; conversationId:string; submissionId:string; callRef:string; name:string; arguments?:ToolFactValue;
+  outcome:'succeeded'|'failed'|'not-executed'|'cancelled'|'unknown'; code?:string; details?:{[key:string]:Json}; evidence?:ToolFactValue; isError?:boolean; commitSeq:number };
+export type ToolFactScope={investigationRef:string;conversationId?:never}|{conversationId:string;investigationRef?:never};
+export type ToolFactsOptions={untilCommit?:number;cursor?:string;limit?:number;maxBytes?:number};
+export type ToolFactsQuery = ToolFactScope & {requestId:string} & ToolFactsOptions;
 export type ToolFactsPage = { items:ToolFact[]; untilCommit:number; cursor?:string };
-export type ToolFactValueQuery = Omit<ToolFactsQuery,'cursor'|'limit'> & { callRef:string; field:'arguments'|'evidence'; offset:number; maxBytes:number };
+export type ToolFactValueQuery = ToolFactScope & {requestId:string;untilCommit?:number;callRef:string;field:'arguments'|'evidence';offset:number;maxBytes:number};
 export type ToolFactValuePage = { text:string; nextOffset:number; done:boolean; bytes:number; sha256:string };
 export type WorkflowRequest = {status:'working';ref:string}|{status:'completed';ref:string;text:string};
 export type WorkflowInvestigation = {status:'working';ref:string}|{status:'completed';ref:string;callRef:string;candidate:ToolFactValue};
 export type WorkflowCall = WorkflowRequest | WorkflowInvestigation;
 export type WorkflowContext<I extends Json = Json, C extends Json = Json> = {
   readonly input: I; readonly deadlineAt: number; readonly signal: AbortSignal;
-  request(key: string, role: string, material: string): Promise<WorkflowRequest>;
-  investigate(key: string, role: string, material: string, deadlineAt?: number): Promise<WorkflowInvestigation>;
-  toolFacts(args:Omit<ToolFactsQuery,'requestId'>):Promise<ToolFactsPage>;
-  readToolValue(args:Omit<ToolFactValueQuery,'requestId'>):Promise<ToolFactValuePage>;
+  request(key: string, configurationKey: string, material: string): Promise<WorkflowRequest>;
+  investigate(key: string, configurationKey: string, material: string, deadlineAt?: number): Promise<WorkflowInvestigation>;
+  toolFacts(args:ToolFactScope & ToolFactsOptions):Promise<ToolFactsPage>;
+  readToolValue(args:ToolFactScope & Omit<ToolFactsOptions,'cursor'|'limit'> & {callRef:string;field:'arguments'|'evidence';offset:number;maxBytes:number}):Promise<ToolFactValuePage>;
   save(checkpoint: C): Promise<void>;
   finish(candidate: string): Promise<void>;
 };
@@ -75,7 +77,7 @@ export type WorkflowConfig<I extends Json = Json, O extends Json = Json, C exten
   parseInput?: (content: unknown) => I;
   readOutput: (text: string, input: I) => O;
   execute: {
-    roles?: Record<string, ConversationConfig>;
+    configurations?: Record<string, ConversationConfig>;
     initial(input: I): C;
     advance(checkpoint: C, context: WorkflowContext<I,C>): Promise<void> | void;
     progress?(checkpoint: C): Json;
@@ -100,7 +102,7 @@ export type Channel = GenerationChannel<any,any> | WorkflowChannel<any,any,any> 
 export type Access = {
   principal: Principal;
   owner?: Principal;
-  action: 'create' | 'read' | 'execute' | 'cancel' | 'tool' | 'rewind' | 'configure';
+  action: 'create' | 'read' | 'execute' | 'cancel' | 'tool' | 'rewind' | 'configure' | 'delete';
   channel: string;
   sources: readonly string[];
   model?: ModelRef;
@@ -115,12 +117,13 @@ export type ModelPayload = {
 };
 export type ModelTool = { name: string; description: string; parameters: { [key: string]: Json } };
 export type ModelToolCall = { id: string; name: string; arguments: string };
+export type ContentBlock = { type: 'text' | 'reasoning'; text: string };
 export type ModelMessage =
   | { role: 'system' | 'user'; content: string }
-  | { role: 'assistant'; content: string; toolCalls?: ModelToolCall[] }
+  | { role: 'assistant'; content: string; toolCalls?: ModelToolCall[]; blocks?:ContentBlock[] }
   | { role: 'tool'; content: string; callId: string };
-export type ModelResult = { text: string; stop: 'stop' | 'tools' | 'length'; toolCalls?: ModelToolCall[]; usage?: Usage; finalFields?: UsageField[] };
-export type ModelEvent = {type:'delta';text:string} | { type: 'usage'; usage: Usage; finalFields?: UsageField[] } | ({ type: 'result' } & ModelResult);
+export type ModelResult = { text: string; blocks?:ContentBlock[]; stop: 'stop' | 'tools' | 'length'; toolCalls?: ModelToolCall[]; usage?: Usage; finalFields?: UsageField[] };
+export type ModelEvent = {type:'delta';text:string;kind?:ContentBlock['type']} | { type: 'usage'; usage: Usage; finalFields?: UsageField[] } | ({ type: 'result' } & ModelResult);
 export type ModelRequest = { provider: Provider; payload: ModelPayload; secret: string };
 export type ProviderProtocol = { stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> };
 export type InputView = {
@@ -131,17 +134,28 @@ export type InputView = {
   cancelRequested: boolean;
   progress: { phase: string; details?: Json };
   output?: Json;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; details?:{[key:string]:Json} };
 };
-export type InputResult = { status: 'completed'; output: Json } | { status: 'failed' | 'cancelled'|'discarded'; code: string };
-export type PublicMessage = {messageId:string;turnId:string;position:{commitSeq:number;index:number};role:'user'|'assistant'|'tool';content:string;senderConversationId?:string};
-export type PartialMessage = {turnId:string;requestRef:string;attempt:number;messageId:string;text:string};
+export type InputResult = { status: 'completed'; output: Json } | { status: 'failed' | 'cancelled'|'discarded'; code: string; details?:{[key:string]:Json} };
+export type PublicMessage = {messageId:string;turnId:string;position:{commitSeq:number;index:number};role:'user'|'assistant'|'tool';content:string;blocks?:ContentBlock[];senderConversationId?:string};
+export type PartialMessage = {turnId:string;requestRef:string;attempt:number;messageId:string;text:string;blocks?:ContentBlock[]};
 export type WatchEvent = { type: 'snapshot' | 'progress' | 'result'|'message'|'delta'; input: InputView;
-  partial?:PartialMessage|null; message?:PublicMessage; delta?:Omit<PartialMessage,'text'> & {text:string;sequence:number};
+  partial?:PartialMessage|null; message?:PublicMessage; delta?:Omit<PartialMessage,'text'|'blocks'> & {text:string;kind:ContentBlock['type'];blockIndex:number;sequence:number};
 };
+export type ActivityConversation={conversationId:string;parentConversationId:string|null;turnId:string|null;generation:number;status:'idle'|'working'|'blocked'|'completed'|'failed'|'cancelled';activity:'idle'|'model'|'tool'|'waiting';modelCalls:number;toolCalls:number;lastEventAt:number|null};
+export type ActivityRequest={requestRef:string;purpose:'answer'|'summary'|'ask';status:'pending'|'running'|'completed'|'failed'|'cancelled'|'unknown';conversationId:string|null};
+export type SessionPartial={requestRef:string;attempt:number;conversationId:string|null;turnId:string|null;blocks:ContentBlock[]};
+export type SessionActivity={sessionId:string;commitSeq:number;conversations:ActivityConversation[];requests:ActivityRequest[];partials?:SessionPartial[]};
+export type ToolActivityEvent={type:'tool';sessionId:string;commitSeq:number;conversationId:string;turnId:string;callRef:string;name:string;status:'not-executed'|'running'|'completed'|'failed'|'cancelled'|'unknown';startedAt:number|null;endedAt:number|null;argsDigest:string|null};
+export type SessionActivityEvent=(SessionActivity & {type:'snapshot'|'activity';partials?:SessionPartial[]})|ToolActivityEvent|{type:'delta';sessionId:string;commitSeq:number;conversationId:string|null;turnId:string|null;delta:{requestRef:string;attempt:number;kind:ContentBlock['type'];blockIndex:number;text:string;sequence:number}};
+export type SessionResponse={sessionId:string;requestRef:string;commitSeq:number;model:string;text:string;stop:ModelResult['stop'];blocks:ContentBlock[]};
+export type SessionContext={sessionId:string;requestRef:string;commitSeq:number;model:string;contextTokens:number|null;estimatedInputTokens:number|null;reservedOutputTokens:number|null;headroomTokens:number|null;remainingInputTokens:number|null};
+export type SessionWatchEvent=WatchEvent|SessionActivityEvent;
 export type MessagePage = {items:PublicMessage[];branchId?:string;head?:string;untilCommit:number;cursor?:string};
 export type SessionView = {
   sessionId: string; channel: string; kind: Channel['kind']; commitSeq: number;
+  metadata?:{[key:string]:Json};
+  implementation:{boundHash:string;availableHash:string|null;compatible:boolean};
   loop?: { status:'idle'|'waiting'|'working'|'blocked'|'stopping'|'stopped'; intervalMs:number; nextAt?:number; reason?:string };
   branch?:BranchHead;
   capabilities: { rewind:boolean; queue: boolean; steer: false; interrupt: false; textStream: boolean; manualCompact: false };

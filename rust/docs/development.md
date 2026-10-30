@@ -14,7 +14,7 @@ cargo check --locked --examples
 python3 scripts/check-package.py
 ```
 
-`scripts/check-package.py` 打包当前 crate、解到临时目录，再让独立 consumer 分别通过默认配置和 `mcp` feature 编译并执行 crate root API 测试。测试装配 generation 与 workflow/native tool，确认实际工具结果、关闭重开后读取原结果和同 ID 去重；它复用本项目 `target/` 作为 `CARGO_TARGET_DIR`，退出时清理 consumer 临时目录。
+`scripts/check-package.py` 打包当前 crate、解到临时目录，再让独立 consumer 分别通过默认配置和 `mcp` feature 编译并执行 crate root API 测试。测试装配 generation 与 workflow/native tool，确认实际工具结果、关闭重开后读取原结果和同 ID 去重；另以消费示例子进程持有真实 OS 文件锁，核对第二个独立 consumer 得到 `volume-already-open` 和无路径 details。脚本复用本项目 `target/` 作为 `CARGO_TARGET_DIR`，退出时清理 consumer 临时目录。
 
 默认 feature 为空；只需 MCP 时添加 `features = ["mcp"]`。`--all-features` 当前等同于启用这一可选能力，但具体改动优先选择对应入口，不重复全量运行已经通过且没有新疑点的测试。
 
@@ -33,10 +33,12 @@ HTTP/BYOK 的 [`examples/server.rs`](../examples/server.rs) 使用默认 `ChatCo
 | 接纳、授权、额度与停止 | [`runtime.rs`](../tests/runtime.rs)、[`audit_runtime.rs`](../tests/audit_runtime.rs)、[`audit_workflow.rs`](../tests/audit_workflow.rs) | 原 ID 重试、当前 model 授权、取消旧 turn 不停止新 worker、并发 workflow 只创建一个 active 调用、finish 后 context 失效、原预算与期限不重置 |
 | 关闭、timer 与恢复资格 | [`audit_lifecycle.rs`](../tests/audit_lifecycle.rs)、[`recovery.rs`](../tests/recovery.rs) | 授权等待后 close/abort、loop timer 迟到、队列已取消后的恢复、冻结 request 重发、已保存结果不重新采样、未知外部结果不重放 |
 | 日志及冻结历史 | [`journal.rs`](../src/internal_tests/journal.rs)、[`audit_history.rs`](../src/internal_tests/audit_history.rs)、[`recovery.rs`](../tests/recovery.rs) | 完整历史不可改写、仅修复尾片段、批次失败不前进、工具组闭合、摘要只引用选区证据、取消后不采用迟到摘要 |
+| 响应正文存储与冷还原 | [`native_codec.rs`](../src/native_codec.rs)、[`runtime.rs`](../tests/runtime.rs)、[`tool_facts_end.rs`](../tests/tool_facts_end.rs) | 500KB含JSON控制字符的输出、message/terminal/timeline snapshot引用、冷读与下一轮上下文、artifact失败不成功/不重采样、非法ref与引用/正文冲突 |
 | 不可变共享快照 | [`record_snapshots.rs`](../src/internal_tests/record_snapshots.rs)、[`journal` 单元测试](../src/journal.rs)、[`read_snapshot.rs`](../tests/read_snapshot.rs) | 长历史记录引用共享、提交后旧版本和冻结 payload 不变、校验/写入失败不发布、授权等待期间失权拒绝交付、取消后不采用新结果 |
 | conversation 委派 | [`delegation.rs`](../tests/delegation.rs)、[`delegation_contract.rs`](../examples/delegation_contract.rs) | 并行/单许可 idle、创建幂等/限深/容量、单向工具上限与嵌套 ask 来源、局部停止、send 与 end 竞争、原创建/观察/消息/冻结 ask 恢复、主历史隔离 |
 | 读取、消息和 SSE | [`read_snapshot.rs`](../tests/read_snapshot.rs)、[`audit_events.rs`](../tests/audit_events.rs)、[`http_sessions.rs`](../tests/http_sessions.rs) | 授权等待期间返回捕获快照、已提交消息不丢失、断连不取消业务、身份/材料失权关闭观察、首事件前失权仍为 JSON 错误 |
 | HTTP 与定义 | [`http.rs`](../tests/http.rs)、[`audit_http.rs`](../tests/audit_http.rs)、[`audit_definition.rs`](../tests/audit_definition.rs) | 路径编码、请求体限制、可信身份字段、generation 拒绝工具配置、错误不泄露 provider 正文或凭据 |
+| 数据卷进程所有权 | [`storage_ownership.rs`](../tests/storage_ownership.rs)、[`storage_owner_consumer.rs`](../examples/storage_owner_consumer.rs)、`scripts/check-package.py` | 双进程同卷拒绝及不改业务文件、符号链接别名、独立卷、正常关闭释放、SIGKILL 后接管并显式恢复原工作 |
 | 模型 attempt 类型边界 | `attempt`、`core::attempt_record_tests` 和 [`runtime.rs`](../tests/runtime.rs) | 旧 wire fixture 重放、缺/坏必需字段、非法终态与错误字段组合、key 一致性、未知扩展保留、usage 累计覆盖且缺失保持未知 |
 | Chat Completions | [`protocol.rs`](../tests/protocol.rs)、[`audit_definition.rs`](../tests/audit_definition.rs) | 分块 UTF-8/CRLF、结束标识不完整、重复 finish/tool ID、usage 未知、provider 错误分类、wire 字段与估值一致 |
 | MCP feature | [`mcp.rs`](../tests/mcp.rs) 与启用 feature 的完整回归 | 参数 schema、RMCP fixture、绑定连接和显式关闭；连接变化、停止与未知结果还要结合共享工具合同审查 |
@@ -262,3 +264,19 @@ Session::usage 与 HTTP 使用完整物理 Records，覆盖全部分支与 loop 
 系统协调工具和 end 使用原 turn deadline，普通外部工具仍用 `toolTimeoutMs`。`tests/delegation.rs` 的定点回归覆盖窄权限出生拒绝与来源继承、父私有历史不阻塞子项 send/end 和父观测、empty observe reason、end 经慢授权超过 `toolTimeoutMs`、子树取消后的 request stop 在恢复后保留。
 
 最终验证：默认 `cargo test` **159 项**（46 unit、110 integration、3 doctest），`cargo test --features mcp` **164 项**（46 unit、115 integration、3 doctest），委派定点 **16/16** 通过；修改的 Rust 文件 `rustfmt --check --edition 2024 src/core.rs src/delegation.rs tests/delegation.rs` 与 `git diff --check` 通过。共同 69 个场景均通过；源码外 crate consumer 默认 **4 项**、MCP **5 项**通过（由根协调验证）。本轮未清理 `target/`，由根任务统一清理。
+
+## Session metadata 与静止删除（2026-10-29）
+
+共同边界见根 `manage-session-metadata-and-deletion` change，Rust 约束见 [native-runtime](../openspec/specs/native-runtime/spec.md#requirement-rust-session-metadata-与静止删除入口)。`create_session` 以 `Option<Value>` 接收 metadata object，与首条 `init` 同批提交；重试保留首次值，省略时 view/list 不添加字段。`delete_session` 只检查归属和当前 delete 权限；active input、调用、子项或待调度 loop 返回 `session-busy`。成功删除先在 session state 锁内 rename 到 `sessions/` 之外，再失效旧 Runtime/Journal、移除 registry 并清理临时路径。一个独立生命周期 task 从授权后的收尾开始一直持有 `storage_gate`；取消调用方 future 不会跳过收尾，`AgentServer::close` 等待删除和清理结束。
+
+`tests/session_metadata_deletion.rs` 的 7 项公开 API 回归覆盖 metadata 首次值、重复 business ID、授权读、冷重开、静止关闭态删除、旧 handle 失效、忙碌 loop/模型调用、旧 delete/submit 授权跨同 ID 重建。内部 lifecycle hook 的 2 项单测确定性地暂停 rename 后的清理，验证 caller abort 不丢 registry/cache 收尾，close 等待 I/O 后释放卷 owner。`tests/http_sessions.rs` 检查 metadata HTTP 首写、无效类型 `invalid-metadata`/400、DELETE 204 空 body 与 `Cache-Control: no-store`、重建及 Allow；`tests/metadata_deletion_consumer.rs` 只通过 crate root 公共 API 验证打包接口。
+
+最终验证：`cargo test --locked` 和 `cargo test --locked --features mcp` 全套通过；`cargo fmt --check`、`cargo build --locked --examples` 通过。`CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/check-package.py` 从实际 `solaris-agent-0.1.0.crate` 解包到源码目录外，默认 consumer **10 项**、MCP consumer **11 项**通过，含 metadata view/list、delete、404 与同 ID 重建。包版本保持 0.1.0，本地打包不是正式发布。Rust `target/` 保留至根共同验收完成后统一清理；没有新增真实 provider、IAM、远端 MCP 或主机断电验收。
+
+## Conversation 同树 wait（2026-10-29）
+
+Rust 复用 `conversation_observe` 和原 commit broadcast，不新增 wait tool、等待账本或后台任务。显式 ID 按当前 input 的有效 root turn 解析，省略 ID 保留直接 child 默认值。死锁图从原 Records 派生隐式 parent→未终结 child 收尾边和仍阻塞的 observe wait 边；候选图检查与首次 dispatch（`attempts=1`、`startedAt`）在同一个 session state 锁内。等待不持有 state/外部许可，通知 lagged 后重新读取提交状态；恢复重入原 call 不增加 attempt。创建回执携带目标的原始 `{conversationIds,wait}` 对象。
+
+`core::delegation::wait_graph_tests` 固定自等、隐式 ancestor、兄弟互等、三方环、无环兄弟等待，以及 wait-any 命中终态或 caller 有消息时不产生边。`tests/conversation_wait.rs` 通过公开 SDK 创建两个 sibling，让 A 等 B、再让 B 反向等待 A；检查状态流暴露首次等待时间、反向调用通过普通 ToolCall 收到 `wait-deadlock` 和 wait-cycle details，且 create receipt 的原 wait 对象能直接作为真实工具参数。`timeline_contract_server` 增加与原 chat/flow 独立的 wait channel，根共同 runner 使用相同模型、target 和容量配置。
+
+最终验证：`cargo test --locked` 与 `cargo test --locked --features mcp` 全套通过；`cargo fmt --check`、`cargo build --locked --examples` 通过。`CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 python3 scripts/check-package.py` 将实际 `solaris-agent-0.1.0.crate` 解包到源码目录外，默认/MCP consumer 均通过；两种 feature 下新的 `conversation_wait` 源码外用例各 **1/1** 通过，包含 self snapshot 拒绝、self wait 环路拒绝、兄弟互等、回执原对象和 deadlock details。包版本保持 0.1.0，本地消费不是正式发布。共同 HTTP runner 由根任务执行；Rust `target/` 保留给根共同验收后统一清理。

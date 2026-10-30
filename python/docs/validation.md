@@ -1,5 +1,24 @@
 # Python 实现验证记录
 
+## 2026-10-30：SDK 读取生命周期与响应正文存储
+
+事实页/值读取现在在来源授权等待前后复核基础 read、owner 与原 stored session 生命周期；授权等待期间删除并同 ID 重建时，旧句柄的 inline、artifact 和空页读取均失败。`response()`/`context()` 在解析 requestRef 前先执行基础 session read；完全撤销 read 后，已知与未知引用返回相同 403，基础 read 通过后的冻结来源拒绝仍为 403、未知引用仍为 404。对抗性测试也验证 interactive child 事实使用 child 自身 turn 且返回真实 conversationId，并验证 workflow 每条事实同时保留真实 conversationId 和 investigationRef。recover 快照与并发删除测试额外确认删除目录在首次及 cold recover 后均未重建；该路径原有实现已满足条件，无需生产代码变更。
+
+```sh
+.venv/bin/python -m pytest -q tests
+# 480 passed
+.venv/bin/python scripts/check-package.py
+# Installed wheel consumer passed: solaris_agent-0.1.0
+.venv/bin/python scripts/check-package.py --mcp
+# Installed wheel consumer passed: solaris_agent-0.1.0 (with MCP extra)
+python ../scripts/check-large-response-contract.py python
+# python: large response, escaped blocks, cold reads and next payload passed
+```
+
+R02 采用 Journal codec 消重：非空 canonical response blocks 写入既有 artifact，Request 的 `resultBody` 保留稳定 ref/长度/摘要；落盘的 request、assistant history 和 interactive terminal 只保留响应引用，Records 在热态保持完整逻辑结构，冷回放先校验并 hydrate artifact 再验证历史与引用。工具调用空正文仍内联，不创建空 artifact。测试注入真实 artifact 写入 OSError，确认原 attempt 终止为 `storage-failed`、输入失败且 provider 只调用一次；另验证非法路径 ref 不触发文件读取、冲突正文与损坏/缺失 artifact 拒绝冷开。共享真实 HTTP/SSE consumer 覆盖 300 KB、500 KB、转义正文及 reasoning 顺序、冷读、下一轮 payload、历史和输出相同，所有 JSONL 行仍不超过 1 MiB。
+
+读取修复部分覆盖旧句柄授权等待期间删除及同 ID 重建，R03 child facts 与 R06 workflow identity 已纳入原生回归；R01 recovery 并发删除场景在首次与 cold recover 后都确认没有重建目录。默认与 MCP 包均由当前源码构建 sdist 和 wheel，在源码目录外新环境安装并运行公开 API consumer；版本保持 `0.1.0`。
+
 ## 2026-10-26：日志进程持久性与模型连接复用
 
 两项 Python 内部 change 分别完成并归档，不改变根功能和 HTTP 合同：
@@ -69,9 +88,9 @@ cd python && .venv/bin/python scripts/check-package.py
 
 ## 2026-10-26：已提交工具事实与调查 end
 
-实现根 [add-committed-tool-facts](../../openspec/changes/archive/2026-10-26-add-committed-tool-facts/proposal.md) 与 [add-workflow-end-tool](../../openspec/changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) 的 Python 路径。role.end 锁定 JSON schema，本机 end 沿原执行、证据、配对及停止门完成调查；公开 Session/WorkflowContext 只读事实与分片读取使用原闭合 call 的 commitSeq、验证参数及证据，不依赖私有日志消费或新增账本。原 workflow 恢复测试已改为 end 候选，原直接 request、interactive 与 generation 行为保留。
+实现根 [add-committed-tool-facts](../../openspec/changes/archive/2026-10-26-add-committed-tool-facts/proposal.md) 与 [add-workflow-end-tool](../../openspec/changes/archive/2026-10-26-add-workflow-end-tool/proposal.md) 的 Python 路径。具名 configuration 的 `end` 锁定 JSON schema，本机 end 沿原执行、证据、配对及停止门完成调查；公开 Session/WorkflowContext 只读事实与分片读取使用原闭合 call 的 commitSeq、验证参数及证据，不依赖私有日志消费或新增账本。原 workflow 恢复测试已改为 end 候选，原直接 request、interactive 与 generation 行为保留。
 
-[test_tool_facts_end.py](../tests/test_tool_facts_end.py) 的 42 项新增测试覆盖：workflow 和 loop 首次 end 无额外采样；schema/prompt 装配隔离与 modelTools 自动保留；缺少 schema、普通文本结束、非法参数、混合或多个 end 全量未执行配对及原额度纠正；本机及受控 MCP 的成功/明确错误；大参数与候选附件、完整 JSON 分片还原、固定边界分页、较小页将 inline 改为 ref、范围与游标错误；按两个工具各自来源检查当前 read 权、撤权和跨输入拒绝；证据、回执、调查终态和父检查点四个持久边界恢复；证据后取消保留证据但不成功、child 终态后父取消不发布业务结果、回执后撤销 end 权限不提交调查成功；从派发前到调查终态前七个 end 权限检查点分别注入拒绝与未知，明确拒绝保持结构化状态和配对，未知阻塞并复用原调用恢复；调查较早期限在最后 end 授权等待中到达时，提交锁内按 deadline 取消；授权未知阻塞并仅在显式 resume 后继续原 key/deadline；损坏终态与 call 关联被拒绝；阻塞压缩保留 end schema 与 system 义务。Session 终态重开只读不采样、不执行、不 resume。
+[test_tool_facts_end.py](../tests/test_tool_facts_end.py) 的 42 项新增测试覆盖：workflow 和 loop 首次 end 无额外采样；schema/prompt 装配隔离与 end 自动注入；缺少 schema、普通文本结束、非法参数、混合或多个 end 全量未执行配对及原额度纠正；本机及受控 MCP 的成功/明确错误；大参数与候选附件、完整 JSON 分片还原、固定边界分页、较小页将 inline 改为 ref、范围与游标错误；按两个工具各自来源检查当前 read 权、撤权和跨输入拒绝；证据、回执、调查终态和父检查点四个持久边界恢复；证据后取消保留证据但不成功、child 终态后父取消不发布业务结果、回执后撤销 end 权限不提交调查成功；从派发前到调查终态前七个 end 权限检查点分别注入拒绝与未知，明确拒绝保持结构化状态和配对，未知阻塞并复用原调用恢复；调查较早期限在最后 end 授权等待中到达时，提交锁内按 deadline 取消；授权未知阻塞并仅在显式 resume 后继续原 key/deadline；损坏终态与 call 关联被拒绝；阻塞压缩保留 end schema 与 system 义务。Session 终态重开只读不采样、不执行、不 resume。
 
 另一个真实子进程测试在 end 已完成、父检查点尚未保存时直接 SIGKILL，不调用 close。重开从公共 tool_facts 读取相同边界、callRef 和原候选，然后显式 resume 完成父业务结果，模型调用保持零。该实验只覆盖进程终止；没有逐提交 fsync、内核故障或断电实验。
 
@@ -95,7 +114,7 @@ python/.venv/bin/python scripts/check-workflow-contract.py python
 
 wheel 从 sdist 构建后安装到源码目录外的新 venv，移除 PYTHONPATH。默认路径明确确认未安装 MCP；公开 SDK 完成三阶段调查，每阶段先成功本机 lookup 再 end，父流程逐阶段读取事实并保存检查点，6 次模型采样、3 次该流程的工具执行；关闭重开读取三个原调查边界不增加调用。MCP extra 路径另外通过已安装 wheel 的官方 MCP 类型和受控 ClientSession 完成 lookup→end→父业务校验。该记录是受控 MCP，不是远端业务 MCP、provider、真实 IAM 或容器验收。
 
-版本保持 `0.1.0`，没有正式发布。公开调查结果由 text 改为 ToolValue 候选，宿主需添加 end schema 并改用 candidate。内部 call 新增结构化结果、commitSeq 和可选参数附件，不提供旧内部格式兼容层；部署仍须以准确 implementation_hash 标识原代码。两个根 change 的跨语言验收及归档由根任务单独记录。
+版本保持 `0.1.0`，没有正式发布。公开调查结果由 text 改为 ToolValue 候选，宿主需添加 end schema 并改用 candidate。内部 call 新增结构化结果、commitSeq 和可选参数附件，不提供旧内部格式兼容层；部署仍须以准确 implementation_hashes[channel] 标识原代码。两个根 change 的跨语言验收及归档由根任务单独记录。
 
 ## 2026-10-26：调查遗漏 end 的有限纠正
 
@@ -324,3 +343,103 @@ cd python
 ```
 
 父级 finish 等待 child terminal 提交和 child job 清理的门控回归通过；两类 package consumer 日志为 `/tmp/solaris-python-delegation-final-package.log` 与 `/tmp/solaris-python-delegation-final-package-mcp.log`。以上为本地受控模型与授权回调测试；未执行真实 provider、IAM、远端 MCP 或断电验收。
+
+## 2026-10-29：tool budget 冷恢复断言
+
+首次带 MCP extra 的源码外 wheel consumer 出现一次 `budgets.tool.coldStable=false`；同次观测中的终态仍是 `failed/tool-call-limit`，外部工具调用为零。原断言把完整 `InputView` 与恢复后的值比较，并用 protocol stream 回调次数代替持久 attempt 数。前者包含每次读取时的 session `commitSeq` 水位；后者可能漏掉已提交 attempt，因为取消可发生在 attempt 提交之后、stream 开始之前。这两个代理值都不适合作为冷恢复等价条件；这次失败没有证据指向运行时预算语义回归。
+
+fixture 现比较去掉 `commitSeq` 后的完整输入业务投影，并比较 close 前、重开后的 `usage.totals.attempts`。无 sleep 或重试。
+
+```sh
+python/.venv/bin/python python/scripts/configuration-contract-runner.py
+# budgets.tool: failed/tool-call-limit, externalCalls=0, coldStable=true
+python/.venv/bin/python python/scripts/check-package.py
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl
+python/.venv/bin/python python/scripts/check-package.py --mcp
+# Installed wheel consumer passed: solaris_agent-0.1.0-py3-none-any.whl (with MCP extra)
+```
+
+两条包路径均由实际 sdist 构建 wheel，在源码外新 venv 安装并运行 consumer。此修正仅调整 cold stability fixture 的比较口径。
+
+## 2026-10-29：结构化服务错误
+
+新增受控用例覆盖 ServiceError 的可选 details、HTTP pre-accept 错误、接纳失败在 SSE/查询/冷读中的一致投影、工具回执与事实字段、停止优先级、日志写失败，以及 stop/terminal 与已闭合 ToolCall details 被同步改写、删除或事后补写时的拒绝。workflow 与 interactive delegation audit 均从公开 ProviderProtocol 回执观察到 `material-read`、来源工具 `query` 和 sourceCallRef；窄目标未被创建。
+
+首轮全量回归发现新的 child turn 替换旧 terminal 时被误判为同一 terminal 修改。校验改为仅在 turn ID 相同的情况下保持 terminal 不变，恢复新 turn 原有生命周期；之后全量结果通过。
+
+```sh
+.venv/bin/python -m pytest -q tests
+# 429 passed
+.venv/bin/python scripts/check-package.py
+# Installed wheel consumer passed
+.venv/bin/python scripts/check-package.py --mcp
+# Installed wheel consumer passed (with MCP extra)
+```
+
+两种 consumer 都从实际 sdist 构建 wheel，在源码目录之外安装；consumer 公开导入 `ServiceError` 并读取 details。测试为本地可控模型、授权和存储故障；没有真实 provider 或远端 MCP 联调。
+
+## 2026-10-29：操作系统卷独占锁
+
+受控双进程用例验证同卷及 symlink 别名返回 `volume-already-open`/409 且不改变带半行的 Journal，独立目录可并行取得 owner；正常 close 与 SIGKILL 后均可重新取得锁并显式恢复/修复尾部。额外验证取得锁后初始化失败与 Journal close 出错仍释放 owner。锁文件在 close 后保留。
+
+```sh
+.venv/bin/python -m pytest -q tests/test_storage_ownership.py tests/test_async_storage.py
+# 25 passed
+.venv/bin/python -m pytest -q tests
+# 431 passed
+.venv/bin/python scripts/check-package.py
+# Installed wheel consumer passed; child process conflict/close-reopen verified
+.venv/bin/python scripts/check-package.py --mcp
+# Installed wheel consumer passed (with MCP extra); child process lock verified
+```
+
+两种实际 sdist→wheel consumer 都从源码目录外安装，并用独立子进程验证第二 owner 被拒绝、owner close 后可重新打开。进程锁验证在同一 macOS 主机上执行，不涉及跨主机文件系统或分布式协调；未在其他 OS 实机执行 Windows msvcrt 分支。
+
+## 2026-10-29：按 channel 实现身份与 session rebind
+
+原生测试覆盖按 channel hash 的兼容性、只读 open 不恢复、缺失 channel、目标 hash/head 冲突、interactive 安全边界、workflow unsupported、并发执行拒绝、授权等待跨 rebind 后重验新 model，以及重绑后主 conversation 工具集合更新。授权 gate 期间关闭 session 的用例确认 rebind 返回 `session-closed`，不写入 binding、不恢复 ready。工具替换用例在 B 删除旧 tool 后，以旧 input binding 重读 A 的 tool source，在新 input 使用 B 的 tool；冷开后历史读取和 usage 不重放旧工具。另有一次性拒绝 `model/new` 对旧工具 source 的 read 授权用例，确认新模型没有派发。
+
+```sh
+.venv/bin/python -m pytest -q tests
+# 441 passed
+.venv/bin/python scripts/check-package.py
+# Installed wheel consumer passed; public rebind and historical timeline flow verified
+.venv/bin/python scripts/check-package.py --mcp
+# Installed wheel consumer passed (with MCP extra)
+```
+
+两种 consumer 均从 sdist 生成 wheel，在源码外新建环境安装运行；版本维持 `0.1.0`。实现摘要改为每个已装配 channel 必填映射，旧单值参数不保留；`open_session()` 不恢复，只有显式 recover/resume 恢复执行。真实 provider 和远端 MCP 未参与本轮验证。
+
+## 2026-10-29：session activity 与工具活动投影
+
+activity 从当前 Journal/timeline view 派生，未增加活动账本；没有 activity observer 时 commit 不扫描投影。原生测试覆盖 interactive 父子 conversation、workflow 根 investigation 在主 job 下的 model/tool running 与完成、loop 只投影活动轮或最近完成轮、无轮为空、request 的 pending/running/completed、工具运行与完成的 `startedAt` 稳定性、`isError=true` 映射 failed、argsDigest 不含正文、interactive facts/value scope 与跨 conversation 拒绝、当前 read 撤权、冷开后无结果调用标记 unknown，以及 generation 直接 request 不合成 conversation。另覆盖无 turn 的冷开根 conversation 保持 idle。SSE 重连先给当前 snapshot；workflow 完成后的 `find_input(request_id).progress` 保留最终已提交进度。
+
+```sh
+.venv/bin/python -m pytest -q tests
+# 449 passed
+python scripts/check-activity-contract.py python
+# Python activity snapshot, scoped SSE, tools, progress and cold reads passed
+.venv/bin/python scripts/check-package.py
+# Installed wheel consumer passed; tool startedAt/endedAt and activity verified
+.venv/bin/python scripts/check-package.py --mcp
+# Installed wheel consumer passed (with MCP extra; tool startedAt/endedAt verified)
+```
+
+两种 consumer 均从 sdist 生成 wheel，在源码目录外安装并用公开 `Session.activity()`、`Session.watch()`、工具派发时间和 `find_input().progress` 验证。loop 与 workflow 通过本地受控模型验证；没有真实 provider 联调。
+
+## 2026-10-29：推理文本分块与响应读取
+
+Chat Completions 测试覆盖同帧 `content` 先于 `reasoning_content`、跨帧相邻同类型合并、summary/signature/encrypted 元数据不投影、以及后续 assistant wire request 只回送 reasoning blocks。运行时测试覆盖自定义协议 text-only block 归一、typed reasoning delta 与最终 body 的一致 fallback、body+reasoning 共用 1 MiB 上限和超限清理。delegation 测试并行观测两个 child 的 reasoning/text 分片，并检查 ask 请求、conversation 身份和 main partial 隔离；compaction 测试检查 summary request 的当前预览身份以及 session close 清理。HTTP 测试覆盖完整结果、未接纳 404 与当前 read 撤权；共享 reasoning 合同覆盖 retry/cancel 丢弃、历史分支 rewind、冷开读取和 direct request。
+
+```sh
+.venv/bin/python -m pytest -q tests
+# 453 passed
+python ../scripts/check-reasoning-contract.py python
+# Python: reasoning channels, attempt previews, accepted blocks and cold reads passed
+.venv/bin/python scripts/check-package.py
+# Installed wheel consumer passed; public Session.response() verified
+.venv/bin/python scripts/check-package.py --mcp
+# Installed wheel consumer passed (with MCP extra)
+```
+
+默认及 MCP consumer 均从 sdist 构建 wheel，在源码外安装并运行公开 API；版本保持 `0.1.0`。受控本地模型用于协议/SSE 验收，未连接真实 provider。

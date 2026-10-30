@@ -16,6 +16,8 @@ use crate::{
 };
 
 pub type ModelStream = Pin<Box<dyn Stream<Item = Result<Value>> + Send>>;
+pub(crate) const MAX_MODEL_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_PROTOCOL_RESPONSE_BYTES: usize = 512 * 1024;
 
 #[async_trait]
 pub trait Protocol: Send + Sync {
@@ -31,11 +33,22 @@ fn model_error(code: &str, retryable: bool) -> Error {
 
 fn wire_input(payload: &Value) -> Value {
     let messages: Vec<Value> = payload.get("messages").and_then(Value::as_array).into_iter().flatten().map(|message| {
+        let reasoning_content = message["blocks"].as_array().into_iter().flatten()
+            .filter(|block| block["type"] == "reasoning")
+            .map(|block| block["text"].as_str().unwrap_or_default())
+            .collect::<String>();
         match message.get("role").and_then(Value::as_str) {
             Some("tool") => json!({"role":"tool","tool_call_id":message.get("callId"),"content":message.get("content")}),
             Some("assistant") if message.get("toolCalls").and_then(Value::as_array).is_some_and(|calls| !calls.is_empty()) => {
                 let calls: Vec<Value> = message["toolCalls"].as_array().unwrap().iter().map(|call| json!({"id":call.get("id"),"type":"function","function":{"name":call.get("name"),"arguments":call.get("arguments")}})).collect();
-                json!({"role":"assistant","content":message.get("content"),"tool_calls":calls})
+                let mut wire = json!({"role":"assistant","content":message.get("content"),"tool_calls":calls});
+                if !reasoning_content.is_empty() { wire["reasoning_content"] = json!(reasoning_content); }
+                wire
+            }
+            Some("assistant") => {
+                let mut wire = json!({"role":"assistant","content":message.get("content")});
+                if !reasoning_content.is_empty() { wire["reasoning_content"] = json!(reasoning_content); }
+                wire
             }
             _ => json!({"role":message.get("role"),"content":message.get("content")}),
         }
@@ -54,7 +67,7 @@ pub(crate) fn estimate_input_tokens(payload: &Value) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::estimate_input_tokens;
+    use super::{estimate_input_tokens, wire_input};
     use serde_json::json;
 
     #[test]
@@ -80,6 +93,27 @@ mod tests {
         assert_eq!(
             estimate_input_tokens(&payload),
             (serde_json::to_vec(&wire).unwrap().len() + 2) / 3
+        );
+    }
+
+    #[test]
+    fn assistant_history_replays_only_typed_reasoning_as_provider_reasoning_content() {
+        let payload = json!({
+            "messages":[{
+                "role":"assistant",
+                "content":"answer",
+                "blocks":[{"type":"text","text":"answer"},{"type":"reasoning","text":"because"}],
+                "toolCalls":[{"id":"c","name":"lookup","arguments":"{}"}]
+            }]
+        });
+        assert_eq!(
+            wire_input(&payload),
+            json!({"messages":[{
+                "role":"assistant",
+                "content":"answer",
+                "tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{}"}}],
+                "reasoning_content":"because"
+            }]})
         );
     }
 }
@@ -289,6 +323,7 @@ impl Protocol for ChatCompletions {
             let mut buffer = Vec::<u8>::new();
             let mut total = 0usize;
             let mut text = String::new();
+            let mut blocks = Vec::<Value>::new();
             let mut finish: Option<&'static str> = None;
             let mut done = false;
             let mut saw_tools = false;
@@ -298,7 +333,7 @@ impl Protocol for ChatCompletions {
             while let Some(chunk) = futures_util::StreamExt::next(&mut bytes).await {
                 let chunk = chunk.map_err(|_| model_error("transport", true))?;
                 total += chunk.len();
-                if total > 512 * 1024 { Err(model_error("model-output-too-large", false))?; }
+                if total > MAX_PROTOCOL_RESPONSE_BYTES { Err(model_error("model-output-too-large", false))?; }
                 buffer.extend_from_slice(&chunk);
                 loop {
                     let end = (0..buffer.len()).find_map(|i| {
@@ -335,7 +370,17 @@ impl Protocol for ChatCompletions {
                         if let Some(content) = delta.get("content").filter(|v| !v.is_null()) {
                             let part = content.as_str().ok_or_else(|| model_error("invalid-stream", false))?;
                             text.push_str(part);
-                            if !part.is_empty() { yield json!({"type":"delta","text":part}); }
+                            if !part.is_empty() {
+                                let block_index = append_block(&mut blocks, "text", part);
+                                yield json!({"type":"delta","kind":"text","blockIndex":block_index,"text":part});
+                            }
+                        }
+                        if let Some(reasoning) = delta.get("reasoning_content").filter(|v| !v.is_null()) {
+                            let part = reasoning.as_str().ok_or_else(|| model_error("invalid-stream", false))?;
+                            if !part.is_empty() {
+                                let block_index = append_block(&mut blocks, "reasoning", part);
+                                yield json!({"type":"delta","kind":"reasoning","blockIndex":block_index,"text":part});
+                            }
                         }
                         if let Some(reason) = choice.get("finish_reason").filter(|v| !v.is_null()) {
                             finish = Some(match reason.as_str() {
@@ -357,7 +402,7 @@ impl Protocol for ChatCompletions {
                 }
             }
             let stop = if finish == Some("length") { "length" } else if saw_tools { "tools" } else { finish.unwrap() };
-            let mut result = json!({"type":"result","text":text,"stop":stop});
+            let mut result = json!({"type":"result","text":text,"stop":stop,"blocks":blocks});
             if !complete_calls.is_empty() { result["toolCalls"] = json!(complete_calls); }
             if let Some((usage, fields)) = final_usage {
                 result["finalFields"] = fields;
@@ -366,5 +411,21 @@ impl Protocol for ChatCompletions {
             yield result;
         };
         Ok(Box::pin(stream))
+    }
+}
+
+fn append_block(blocks: &mut Vec<Value>, kind: &str, text: &str) -> usize {
+    if blocks.last().is_some_and(|block| block["type"] == kind) {
+        let index = blocks.len() - 1;
+        let prior = blocks[index]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        blocks[index]["text"] = json!(format!("{prior}{text}"));
+        index
+    } else {
+        let index = blocks.len();
+        blocks.push(json!({"type":kind,"text":text}));
+        index
     }
 }

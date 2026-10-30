@@ -8,6 +8,7 @@
 - [会话配置](../openspec/specs/native-runtime/spec.md#requirement-rust-会话配置入口)：配置声明、持久默认值与每次接纳的冻结选择遵循根 [session-configuration](../../openspec/specs/session-configuration/spec.md) 合同。
 - [Journal 候选与写集校验](journal-candidate-validation.md)：D-J01 测量、旧引用完整回退、冷 oracle 和原子发布。
 - [模型身份与用量](model-identity-and-usage.md)：已实现的 provider/model、Attempt 确认与共享快照统计。
+- [数据卷所有权](architecture.md#同步文件与-json)：本机 OS 生命周期文件锁、关闭顺序与 SIGKILL 后显式恢复验证。
 - [共享快照验收归档](../openspec/changes/archive/2026-10-26-share-record-snapshots/tasks.md)：不可变记录共享、失败不发布与授权/取消竞争的本地验证。
 
 - [阻塞存储隔离验收归档](../openspec/changes/archive/2026-10-26-isolate-blocking-storage/tasks.md)：owned guard、取消/关闭顺序及真实部分写入失败验证。

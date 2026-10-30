@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from solaris_agent import create_agent_server, define_generation_channel
+from solaris_agent import ServiceError, create_agent_server, define_generation_channel
 
 
 PRINCIPAL = {"namespace": "snapshot-test", "id": "owner", "scope": "team"}
@@ -32,9 +32,15 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.read_entered = asyncio.Event()
         self.read_release = asyncio.Event()
         self.pause_next_read = False
+        self.deny_all_read = False
+        self.readable = True
         self.protocol = HeldProtocol()
 
         async def authorize(access):
+            if access["action"] == "read" and self.deny_all_read:
+                return False
+            if access["action"] == "read" and "materials" in access["sources"] and not self.readable:
+                return False
             if access["action"] == "read" and self.pause_next_read:
                 self.pause_next_read = False
                 self.read_entered.set()
@@ -42,7 +48,12 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
             return True
 
         self.core = await within(create_agent_server(
-            data_dir=Path(self.temp.name), implementation_hash="a" * 64,
+            data_dir=Path(self.temp.name), implementation_hashes={channel.name: "a" * 64 for channel in [define_generation_channel(
+                name="text", version="1", knowledge=[{"source": "materials", "text": "private"}],
+                generate={"model": "model/text", "instructions": "Answer.",
+                          "sampling": {"maxOutputTokens": 64}},
+                read_output=lambda text, _parsed=None: {"text": text},
+            )]},
             channels=[define_generation_channel(
                 name="text", version="1", knowledge=[{"source": "materials", "text": "private"}],
                 generate={"model": "model/text", "instructions": "Answer.",
@@ -105,6 +116,31 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
             lambda: self.session.list_inputs(limit=10),
             lambda value: (value["items"][0]["status"], value["items"][0]["commitSeq"], value["items"][0].get("output")),
         )
+
+    async def test_response_and_context_check_basic_read_before_request_lookup(self):
+        self.protocol.release.set()
+        receipt = await within(self.session.submit(request_id="private", content="hello"))
+        await within(receipt.wait())
+        request_ref = (await within(self.session.activity()))["requests"][0]["requestRef"]
+
+        self.readable = False
+        for method, missing_code in ((self.session.context, "request-not-found"),
+                                     (self.session.response, "response-not-found")):
+            with self.assertRaises(ServiceError) as known:
+                await within(method(request_ref))
+            with self.assertRaises(ServiceError) as unknown:
+                await within(method("random-unknown-ref"))
+            self.assertEqual((known.exception.code, known.exception.status), ("forbidden", 403))
+            self.assertEqual((unknown.exception.code, unknown.exception.status), (missing_code, 404))
+
+        self.deny_all_read = True
+        for method in (self.session.context, self.session.response):
+            errors = []
+            for ref in (request_ref, "random-unknown-ref"):
+                with self.assertRaises(ServiceError) as caught:
+                    await within(method(ref))
+                errors.append((caught.exception.code, caught.exception.status))
+            self.assertEqual(errors, [("forbidden", 403), ("forbidden", 403)])
 
 
 if __name__ == "__main__":

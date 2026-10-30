@@ -80,12 +80,13 @@ fn principal() -> Value {
     json!({"id":"fixture","namespace":"contract","scope":"test"})
 }
 async fn make(folder: PathBuf, rt: Arc<Runtime>) -> AgentServer {
-    let mut role = json!({"model":"e/m","instructions":"Investigate","sampling":{"maxOutputTokens":256},"tools":["lookup"],"modelTools":rt.input.get("modelTools").cloned().unwrap_or(json!(["lookup"]))});
+    let mut role =
+        json!({"model":"e/m","instructions":"Investigate","sampling":{"maxOutputTokens":256}});
     if !rt.input["endSchema"].is_null() {
         role["end"] = rt.input["endSchema"].clone();
     }
     let channel = define_workflow_channel(
-        json!({"name":"flow","version":"1","tools":["lookup"],"roles":{"analyst":role},"limits":rt.input.get("limits").cloned().unwrap_or(json!({}))}),
+        json!({"name":"flow","version":"1","tools":["lookup"],"configurations":{"analyst":role},"configuration":{"conversations":{"analyst":{"tools":["lookup"]}}},"limits":rt.input.get("limits").cloned().unwrap_or(json!({}))}),
         rt.clone(),
     )
     .unwrap();
@@ -93,13 +94,16 @@ async fn make(folder: PathBuf, rt: Arc<Runtime>) -> AgentServer {
     let provider = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]});
     let mut opts = ServerOptions::new(
         folder,
-        vec![channel],
+        vec![channel.clone()],
         vec![provider],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         rt.clone(),
         rt.clone(),
     );
-    opts.tools = vec![tool];
+    opts.registered_tools = vec![tool];
     opts.protocol = rt;
     AgentServer::create(opts).await.unwrap()
 }
@@ -121,9 +125,23 @@ async fn main() {
     let server = make(folder.clone(), rt.clone()).await;
     let sid = uuid::Uuid::new_v4().to_string();
     let session = server
-        .create_session("flow", &sid, principal())
+        .create_session("flow", &sid, principal(), None)
         .await
         .unwrap();
+    if let Some(tools) = rt.input.get("tools") {
+        let branch_id = session
+            .view()
+            .await
+            .ok()
+            .and_then(|v| v["branch"]["branchId"].as_str().map(String::from));
+        session
+            .configure(
+                json!({"conversations":{"analyst":{"tools":tools}}}),
+                branch_id,
+            )
+            .await
+            .unwrap();
+    }
     let result = session
         .submit(
             "run",

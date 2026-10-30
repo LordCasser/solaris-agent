@@ -158,7 +158,7 @@ async fn usage_final_fields_follow_empty_choices_and_survive_an_incomplete_strea
 async fn parses_chunked_utf8_crlf_tool_deltas_and_final_usage_with_one_post() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let body = concat!(
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你\",\"tool_calls\":[{\"index\":0,\"id\":\"call-\",\"function\":{\"name\":\"lo\",\"arguments\":\"{\\\"x\\\":\"}}]},\"finish_reason\":null}]}\r\n\r\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你\",\"reasoning_content\":\"思\",\"tool_calls\":[{\"index\":0,\"id\":\"call-\",\"function\":{\"name\":\"lo\",\"arguments\":\"{\\\"x\\\":\"}}]},\"finish_reason\":null}]}\r\n\r\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\r\n\r\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"1\",\"function\":{\"name\":\"okup\",\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\n\r\n",
             "data: [DONE]\r\n\r\n"
@@ -174,9 +174,10 @@ async fn parses_chunked_utf8_crlf_tool_deltas_and_final_usage_with_one_post() {
         let events = collect(&url).await.unwrap();
         assert_eq!(server.await.unwrap(), 1);
         assert_eq!(events, vec![
-            json!({"type":"delta","text":"你"}),
+            json!({"type":"delta","kind":"text","blockIndex":0,"text":"你"}),
+            json!({"type":"delta","kind":"reasoning","blockIndex":1,"text":"思"}),
             json!({"type":"usage","usage":{"input":4,"output":2,"cacheRead":1},"finalFields":["cacheRead","input","output"]}),
-            json!({"type":"result","text":"你","stop":"tools","toolCalls":[{"id":"call-1","name":"lookup","arguments":"{\"x\":1}"}],"usage":{"input":4,"output":2,"cacheRead":1},"finalFields":["cacheRead","input","output"]})
+            json!({"type":"result","text":"你","stop":"tools","blocks":[{"type":"text","text":"你"},{"type":"reasoning","text":"思"}],"toolCalls":[{"id":"call-1","name":"lookup","arguments":"{\"x\":1}"}],"usage":{"input":4,"output":2,"cacheRead":1},"finalFields":["cacheRead","input","output"]})
         ]);
     })
     .await

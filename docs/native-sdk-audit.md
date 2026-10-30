@@ -165,3 +165,12 @@
 | 配置形状的原子拒绝 | Python 合法输出预算与非法 limits 类型组合会在预算运算中抛 TypeError。现在先验证 limits 形状/范围，再检查静态组合，返回 invalid-configuration，不提交选择。 | 非法配置更新返回 400，默认值、采样及执行状态不变。 |
 
 原生测试分别见 [TypeScript](../typescript/test/configuration-audit.test.ts)、[配置竞态](../typescript/test/configuration.test.ts)、[Python](../python/tests/test_runtime.py)、[模型读取授权](../python/tests/test_runtime_audit.py)、[Rust 配置](../rust/tests/session_configuration.rs)、[定时与停止](../rust/tests/audit_lifecycle.rs)、[模型读取](../rust/tests/audit_runtime.rs)及[委派](../rust/tests/delegation.rs)。最终完整回归、源码外分发消费与共同检查记录在[实现矩阵](implementation-matrix.md)。本轮使用受控协议和本地关闭/恢复，没有扩大真实 provider/IAM 联调范围。
+
+
+## SDK 更新后的补充对抗审查
+
+九项更新后的初审确认了 6 项问题：Rust recover/delete 竞争留下持续 cold-recover panic；合法大正文最终提交超限；TypeScript interactive child 的工具事实范围被误拒；TypeScript/Python 删除后的旧事实读取句柄失效不完整；response 在完全撤权后的 requestRef 存在性差异；TypeScript workflow 工具事实缺少 conversationId。初审仅补证据；优先级、源码快照、最小复现、排除项统一保留于 [SDK 更新审查](reviews/sdk-updates/README.md)。
+
+后续修复分为生命周期与正文表示两组。前一组已完成三语言实现、实际包消费和62项共同对照，见 [repair-sdk-read-lifecycle](../openspec/changes/archive/2026-10-30-repair-sdk-read-lifecycle/proposal.md)。容量修复在独立 [deduplicate-model-response-storage](../openspec/changes/archive/2026-10-30-deduplicate-model-response-storage/proposal.md) 完成并归档，最终三语言原生、实际包消费和143项共同对照通过。正文物理编码消重后再冷还原校验，保留原上限；额外覆盖loop/旧turn、timeline嵌套快照、真实正文写入失败、坏路径/摘要和引用冲突。闭环状态与测试入口见审查目录，不改写初审证据和当时的验收结论。
+
+修复后的[第二轮追审](reviews/sdk-repair-followup/README.md)又确认2项P1：TS/Python恢复扫描只保留ID，删除并重建后会恢复新对象；工具arguments仍在历史与call重复编码，合法wire响应会超批次上限，三语言临界点不同。审查阶段只记录证据；后续拆为[恢复身份](../openspec/changes/archive/2026-10-30-bind-recovery-snapshot-identity/proposal.md)和[工具参数持久化](../openspec/changes/archive/2026-10-30-persist-tool-arguments-once/proposal.md)修复并归档。三语言原生、实际分发包消费及最终152项共同对照通过；增加同ID重建门闩、1.1MiB prepared快照、parse一次、参数文件失败/超限、tool batch未提交窗口与冷恢复回归。原始正文部分写入/取消/close四个探针复验通过；动态覆盖与未覆盖范围仍以追审记录为准，没有扩大为断电或真实provider证据。

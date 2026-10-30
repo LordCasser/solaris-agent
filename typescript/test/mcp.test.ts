@@ -92,6 +92,7 @@ function context(signal = new AbortController().signal, deadlineMs = 5000): Tool
   return {
     principal: { namespace: 'tenant', id: 'alice', scope: 'test' }, channel: 'workflow',
     sessionId: 'session', conversationId: 'conversation', turnId: 'turn', callRef: 'call',
+    configurationKey: 'investigator', generation: 0, parentConversationId: null,
     deadlineAt: Date.now() + deadlineMs, signal,
   };
 }

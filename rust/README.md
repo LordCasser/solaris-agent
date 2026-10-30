@@ -73,6 +73,8 @@ registry 发布后，下游可按发布版本声明 `solaris-agent` 依赖；当
 
 `Session::usage(UsageOptions)` 读取 session、输入或所属调查的 token/cache 统计，HTTP 入口为 `/channels/{channel}/sessions/{sessionId}/usage`。UsageOptions 从 crate root 导入；默认统计包含全部实际分支和 loop 轮次。缺失计量返回 null，逐字段 finalFields 不由业务成功推断。读取与配置细节见[模型身份与用量](docs/model-identity-and-usage.md)。
 
+`AgentServer::create_session(channel, session_id, owner, metadata)` 可在首次创建时原子保存可选 JSON object metadata；幂等重试保留初值。`list_sessions` 和 `Session::view` 在当前 read 授权下返回 metadata，`delete_session(channel, session_id, owner)` 只删除静止 session，忙碌时返回 `session-busy`，成功后同 ID 可显式重建。详情见 [Rust 架构说明](docs/architecture.md#一次提交如何穿过运行时)。
+
 MCP 工具按需启用：
 
 ```toml

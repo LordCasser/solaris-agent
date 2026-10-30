@@ -8,9 +8,9 @@ function pause() {
   writeSync(1,'ready\n');
   process.kill(process.pid,'SIGSTOP');
 }
-const server=await createAgentServer({dataDir,implementationHash:'a'.repeat(64),providers:[provider],
+const server=await createAgentServer({dataDir,implementationHashes:{investigation:'a'.repeat(64)},providers:[provider],
   channels:[workflow({beforeAdopt:async()=>{if(point==='adoption')pause();},report:async()=>{if(point==='stage')pause();}})],
-  tools:[defineTool({...query(),replay:replay as 'safe'|'never',
+  registeredTools:[defineTool({...query(),replay:replay as 'safe'|'never',
     execute:()=>{appendFileSync(join(dataDir,'external-actions'),'executed\n');if(point==='call')pause();return {data:'evidence'};},
     toModel:result=>{if(point==='evidence')pause();return JSON.stringify(result);},
   })],

@@ -29,6 +29,25 @@ def history_changes(history_id, start, messages):
     return [{"id": f"message:{history_id}:{start+i}", "value": m} for i, m in enumerate(messages)]
 
 
+def validate_blocks(blocks, body):
+    if not isinstance(blocks, list) or not isinstance(body, str):
+        raise ServiceError("corrupt-session", 503)
+    previous = None
+    text = []
+    for block in blocks:
+        if (not isinstance(block, dict) or set(block) != {"type", "text"}
+                or block.get("type") not in ("text", "reasoning")
+                or not isinstance(block.get("text"), str) or not block["text"]
+                or block["type"] == previous):
+            raise ServiceError("corrupt-session", 503)
+        if block["type"] == "text":
+            text.append(block["text"])
+        previous = block["type"]
+    if "".join(text) != body:
+        raise ServiceError("corrupt-session", 503)
+    return blocks
+
+
 def _accepted(records, message):
     key = records.get("@turn:" + message.get("turnId", ""))
     if isinstance(records, View):
@@ -113,7 +132,7 @@ def project_range(records, history, start=0, stop=None):
         for index, message in enumerate(read_history(records, history, left, right), left):
             if index in notes:
                 messages.append({"role": "system", "content": notes[index]})
-            messages.append({k: v for k, v in message.items() if k not in ("turnId", "messageId", "position", "senderConversationId", "internalMessageId")})
+            messages.append({k: v for k, v in message.items() if k not in ("turnId", "messageId", "position", "senderConversationId", "internalMessageId", "responseRef")})
     if stop in notes:
         messages.append({"role": "system", "content": notes[stop]})
     return messages
@@ -181,6 +200,16 @@ def summary_payload(records, payload, span):
     records = _at_head(records, payload["history"])
     history = payload["history"]
     source = project_range(records, history, span["from"], span["to"])
+    # The assistant body is already in content; retain only reasoning blocks here
+    # to avoid serializing every text block a second time inside the summary JSON.
+    for message in source:
+        blocks = message.get("blocks")
+        if message.get("role") == "assistant" and isinstance(blocks, list):
+            reasoning = [block for block in blocks if block.get("type") == "reasoning"]
+            if reasoning:
+                message["blocks"] = reasoning
+            else:
+                message.pop("blocks", None)
     # A note on the right edge belongs to the uncompressed tail.
     if history.get("notes") and any(n["before"] == span["to"] for n in history["notes"]):
         source.pop()

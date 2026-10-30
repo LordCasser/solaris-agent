@@ -11,18 +11,18 @@ const kind=input.mode??input.kind??'workflow';
 const role:ConversationConfig={model:'model/parent',instructions:'PARENT',sampling:{maxOutputTokens:256},end:{type:'object',properties:{text:{type:'string'}},required:['text'],additionalProperties:false}};
 const common={name:'delegation',version:'1',delegation:{targets:{worker:{...role,model:'model/worker',instructions:'WORKER'}},maxGeneration:1,maxChildren:2},limits:{timeoutMs:20_000,maxModelCalls:20,maxToolCalls:30}};
 let investigationRef:string|undefined;
-const channel=kind==='interactive'?defineInteractiveChannel({...common,conversation:role}):defineWorkflowChannel<string,string,{}>({...common,readOutput:text=>text,execute:{roles:{parent:role},initial:()=>({}),async advance(_c,ctx){const result=await ctx.investigate('parent','parent',ctx.input);investigationRef=result.ref;if(result.status==='completed')await ctx.finish('done');}}});
+const channel=kind==='interactive'?defineInteractiveChannel({...common,conversation:role}):defineWorkflowChannel<string,string,{}>({...common,readOutput:text=>text,execute:{configurations:{parent:role},initial:()=>({}),async advance(_c,ctx){const result=await ctx.investigate('parent','parent',ctx.input);investigationRef=result.ref;if(result.status==='completed')await ctx.finish('done');}}});
 const invoke=(name:string,args:unknown,id=name):ModelEvent=>({type:'result',text:'',stop:'tools',toolCalls:[{id,name,arguments:JSON.stringify(args)}]});
 const receipts=(p:ModelPayload):any[]=>p.messages.filter(m=>m.role==='tool').map(m=>{try{return JSON.parse(m.content);}catch{return m.content;}});
 if(input.scenario==='audit') {
   const auditRole:ConversationConfig={...role,tools:['query']};
   const worker:ConversationConfig={...role,model:'model/worker',instructions:'WORKER',tools:['query']};
-  const narrow:ConversationConfig={...worker,instructions:'NARROW',tools:[]};
+  const narrow:ConversationConfig={...worker,model:'model/narrow',instructions:'NARROW',tools:[]};
   const query=defineTool({name:'query',description:'Read private evidence.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query'],additionalProperties:false},parseArguments:value=>value as {query:string},sources:['private'],execute:()=>({data:{finding:'private evidence'}})});
   const auditCommon={name:'delegation',version:'1',tools:['query'],delegation:{targets:{narrow,worker},maxGeneration:1,maxChildren:3},limits:{timeoutMs:20_000,maxModelCalls:20,maxToolCalls:30}};
   const interactiveRole={...auditRole};delete interactiveRole.end;
-  const auditChannel=kind==='interactive'?defineInteractiveChannel({...auditCommon,conversation:interactiveRole}):defineWorkflowChannel<string,string,{}>({...auditCommon,readOutput:text=>text,execute:{roles:{parent:auditRole},initial:()=>({}),async advance(_c,ctx){const result=await ctx.investigate('parent','parent',ctx.input);if(result.status==='completed')await ctx.finish('done');}}});
-  const summary={status:'',children:0,childModelCalls:0,narrowChildModelCalls:0,askCalls:0,observeStatuses:[] as string[],observeReasons:[] as string[],narrowCreateError:'',sendAccepted:false};
+  const auditChannel=kind==='interactive'?defineInteractiveChannel({...auditCommon,conversation:interactiveRole}):defineWorkflowChannel<string,string,{}>({...auditCommon,readOutput:text=>text,execute:{configurations:{parent:auditRole},initial:()=>({}),async advance(_c,ctx){const result=await ctx.investigate('parent','parent',ctx.input);if(result.status==='completed')await ctx.finish('done');}}});
+  const summary={status:'',children:0,childModelCalls:0,narrowChildModelCalls:0,askCalls:0,observeStatuses:[] as string[],observeReasons:[] as string[],narrowCreateError:'',narrowCreateDetails:null as null|{constraint:unknown;sourceTool:unknown;hasSourceCallRef:boolean;hasConversationId:boolean},sendAccepted:false};
   let rootStage=0,childId='',rootId='';
   const auditProtocol:ProviderProtocol={async *stream({payload:p}){
     const prompt=p.messages.map(message=>message.content).join('\n');
@@ -42,14 +42,14 @@ if(input.scenario==='audit') {
     else if(rootStage===1)yield invoke('conversation_observe',{wait:true},'empty-wait');
     else if(rootStage===2)yield invoke('query',{query:'private'},'private-query');
     else if(rootStage===3)yield invoke('conversation_create',{key:'narrow',target:'narrow',material:'private evidence'},'narrow-create');
-    else if(rootStage===4){summary.narrowCreateError=prompt.includes('conversation-forbidden')?'conversation-forbidden':'';yield invoke('conversation_create',{key:'wide',target:'worker',material:'private evidence'},'wide-create');}
+    else if(rootStage===4){summary.narrowCreateError=prompt.includes('conversation-forbidden')?'conversation-forbidden':'';const denied=results.find(value=>value?.error?.code==='conversation-forbidden')?.error?.details;if(denied)summary.narrowCreateDetails={constraint:denied.constraint,sourceTool:denied.sourceTool??null,hasSourceCallRef:typeof denied.sourceCallRef==='string',hasConversationId:typeof denied.conversationId==='string'};yield invoke('conversation_create',{key:'wide',target:'worker',material:'private evidence'},'wide-create');}
     else if(rootStage===5){const created=results.filter(value=>value.conversationId);childId=created.at(-1)?.conversationId??'';summary.children=created.length;yield invoke('conversation_observe',{conversationIds:childId?[childId]:[],wait:true},'child-observe');}
     else if(rootStage===6){const observed=results.filter(value=>value.reason).at(-1);for(const item of observed?.items??[])if(item.status==='completed')summary.observeStatuses.push(item.status);if(!summary.observeStatuses.length){yield invoke('conversation_observe',{conversationIds:[childId],wait:true},'child-observe-again');rootStage--; }else yield invoke('conversation_message',{mode:'ask',conversationId:childId,content:'summarize the child'},'child-ask');}
     else if(rootStage===7)yield kind==='interactive'?{type:'result',text:'done',stop:'stop'}:invoke('end',{text:'done'},'root-end');
     rootStage++;
   }};
   const auditDir=await mkdtemp(join(tmpdir(),'solaris-delegation-audit-'));
-  const auditOptions:ServerOptions={dataDir:auditDir,channels:[auditChannel],tools:[query],providers:[{id:'model',type:'chat-completions',baseUrl:'https://invalid.example/v1',auth:{scheme:'bearer',credentialRef:'test'},models:['parent','worker'].map(id=>({id,wireModelId:id,contextTokens:32768,maxOutputTokens:1024}))}],implementationHash:'b'.repeat(64),authorize:()=>true,resolveCredential:()=> 'test',protocol:auditProtocol,maxConcurrentRequests:3,maxConcurrentTools:1};
+  const auditOptions:ServerOptions={dataDir:auditDir,channels:[auditChannel],registeredTools:[query],providers:[{id:'model',type:'chat-completions',baseUrl:'https://invalid.example/v1',auth:{scheme:'bearer',credentialRef:'test'},models:['parent','worker','narrow'].map(id=>({id,wireModelId:id,contextTokens:32768,maxOutputTokens:1024}))}],implementationHashes:{delegation:'b'.repeat(64)},authorize:access=>!(access.action==='read'&&access.model==='model/narrow'&&access.tool?.name==='query'),resolveCredential:()=> 'test',protocol:auditProtocol,maxConcurrentRequests:3,maxConcurrentTools:1};
   const auditCore=await createAgentServer(auditOptions);
   try {
     const session=await auditCore.createSession({channel:'delegation',sessionId:randomUUID(),principal:{namespace:'test',id:'parent',scope:'test'}});
@@ -77,7 +77,7 @@ const protocol:ProviderProtocol={async *stream({payload:p}){
   yield kind==='interactive'?{type:'result',text:'done',stop:'stop'}:invoke('end',{text:'done'});
 }};
 const dataDir=await mkdtemp(join(tmpdir(),'solaris-delegation-contract-'));
-const options:ServerOptions={dataDir,channels:[channel],providers:[{id:'model',type:'chat-completions',baseUrl:'https://invalid.example/v1',auth:{scheme:'bearer',credentialRef:'test'},models:['parent','worker'].map(id=>({id,wireModelId:'same-wire',contextTokens:32768,maxOutputTokens:1024}))}],implementationHash:'a'.repeat(64),authorize:()=>true,resolveCredential:()=> 'test',protocol,maxConcurrentRequests:3,maxConcurrentTools:1};
+const options:ServerOptions={dataDir,channels:[channel],providers:[{id:'model',type:'chat-completions',baseUrl:'https://invalid.example/v1',auth:{scheme:'bearer',credentialRef:'test'},models:['parent','worker'].map(id=>({id,wireModelId:'same-wire',contextTokens:32768,maxOutputTokens:1024}))}],implementationHashes:{delegation:'a'.repeat(64)},authorize:()=>true,resolveCredential:()=> 'test',protocol,maxConcurrentRequests:3,maxConcurrentTools:1};
 const core=await createAgentServer(options);let cold:Awaited<ReturnType<typeof createAgentServer>>|undefined;
 try {
   const session=await core.createSession({channel:'delegation',sessionId:randomUUID(),principal:{namespace:'test',id:'parent',scope:'test'}});

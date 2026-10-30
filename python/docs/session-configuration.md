@@ -1,6 +1,6 @@
 # Session configuration
 
-The Python SDK follows the shared [session-configuration contract](../../openspec/specs/session-configuration/spec.md). A channel may declare selectable conversation settings, limits, delegation bounds, and a knowledge directory with `configuration=`. The declaration only exposes the listed choices; it does not let callers set arbitrary channel fields or tool implementations.
+The Python SDK follows the shared [session-configuration contract](../../openspec/specs/session-configuration/spec.md). A channel may declare selectable conversation settings, limits, delegation bounds, and a knowledge directory with `configuration=`. The declaration only exposes the listed choices; it does not let callers set arbitrary channel fields or tool implementations. For workflow and loop channels, named execution data is supplied with `configurations=`. A configuration that omits `tools` inherits the channel tool cap when a conversation is created; an explicit list intersects that cap. A submitted configuration can narrow the effective list. Direct `request()` stays tool-free.
 
 Read the public options and current explicit selections:
 

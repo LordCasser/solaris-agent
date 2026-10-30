@@ -61,7 +61,7 @@ test('a stream crash reuses the active turn and request, drops partial text, the
     const lastUser = userMessages.at(-1)?.content ?? '';
     yield { type: 'result', text: lastUser === 'first question' ? 'first answer' : 'second answer', stop: 'stop' };
   } };
-  const f = await setup(t, { dataDir, implementationHash: 'c'.repeat(64), channels: [interactive()], protocol });
+  const f = await setup(t, { dataDir, implementationHashes:{investigation:'c'.repeat(64)}, channels: [interactive()], protocol });
   const session = await f.core.openSession({ channel: 'investigation', sessionId, principal: owner });
   await session.resume();
   assert.deepEqual(await session.submission('q1').wait(), { status: 'completed', output: 'first answer' });
@@ -110,7 +110,7 @@ test('a crash after completion keeps the completed turn and runs only its alread
     const lastUser = request.payload.messages.filter(message => message.role === 'user').at(-1)?.content ?? '';
     yield { type: 'result', text: lastUser === 'first question' ? 'first answer' : 'second answer', stop: 'stop' };
   } };
-  const f = await setup(t, { dataDir, implementationHash: 'c'.repeat(64), channels: [interactive()], protocol });
+  const f = await setup(t, { dataDir, implementationHashes:{investigation:'c'.repeat(64)}, channels: [interactive()], protocol });
   const session = await f.core.openSession({ channel: 'investigation', sessionId, principal: owner });
   await session.resume();
   assert.deepEqual(await session.submission('q1').wait(), { status: 'completed', output: 'first answer' });

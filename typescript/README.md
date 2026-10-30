@@ -26,7 +26,7 @@ import type { McpToolConfig } from 'solaris-agent/mcp';
 
 从仓库根目录执行时，先 `cd typescript`。`npm start` 启动最小 `text` channel；业务应用自行提供 channel、认证授权与工具。
 
-workflow、interactive 及复用 workflow 的 loop 可配置 `delegation: { targets, maxGeneration, maxChildren }`。targets 的每个 conversation 配置必须有 end schema。父级使用内建 create/observe/cancel 管理并行 child，通过 `conversation_message` 的 ask/send 问询和补充材料；`observe(wait=true)` 等待期间不调用模型。API 示例与验证见[开发指南](docs/development.md)，权限和恢复语义见[共同合同](../openspec/specs/conversation-delegation/spec.md)。
+workflow、interactive 及复用 workflow 的 loop 可配置 `delegation: { targets, maxGeneration, maxChildren }`。targets 的每个 conversation 配置必须有 end schema。模型使用内建 create/observe/cancel 管理并行 child，通过 `conversation_message` 的 ask/send 问询和补充材料；observe 可按同树 conversation ID 等待，运行时会拒绝等待环，等待期间不调用模型。API 示例与验证见[开发指南](docs/development.md)，权限和恢复语义见[共同合同](../openspec/specs/conversation-delegation/spec.md)。
 
 - [架构细节](docs/architecture.md)：真实模块、结构类型与回调、Promise 调度、取消、Node 存储及依赖边界。
 - [开发与验证](docs/development.md)：BYOK 环境变量、SDK 装配、HTTP、Docker、故障验证入口及历史联调记录。
@@ -36,9 +36,9 @@ workflow、interactive 及复用 workflow 的 loop 可配置 `delegation: { targ
 
 ## SDK 边界与 0.1.0 初始版本
 
-`createAgentServer(options)` 返回冻结的宿主句柄，只含 `createSession`、`openSession`、`listSessions`、`recover` 和 `close`。根入口的 `AgentServer`、`Session`、`Submission` 是类型；服务必须通过工厂创建。运行时 Map、并发许可、配置和关闭状态属于实现细节，不可通过 SDK 句柄访问。`ServerOptions` 在创建时浅复制并冻结；之后替换调用方 options 的字段不会改变已创建服务，channel 与 provider 的数据定义另按既有校验和冻结流程处理。
+`createAgentServer(options)` 返回冻结的宿主句柄，只含 `createSession`、`openSession`、`listSessions`、`deleteSession`、`recover` 和 `close`。创建可带 JSON object metadata；获准的 session view/list 会返回首次保存的值，重试不会覆盖。`deleteSession` 只删除当前获准且没有未完成工作的 session。根入口的 `AgentServer`、`Session`、`Submission` 是类型；服务必须通过工厂创建。运行时 Map、并发许可、配置和关闭状态属于实现细节，不可通过 SDK 句柄访问。`ServerOptions` 在创建时浅复制并冻结；之后替换调用方 options 的字段不会改变已创建服务，channel 与 provider 的数据定义另按既有校验和冻结流程处理。
 
-这是 TypeScript SDK 0.1.0 初始版本的公共边界，不代表已有正式版本或需要用户执行兼容迁移。调用方通过 `createAgentServer(options)` 创建服务，并使用上述五个服务器操作；Session 和 Submission 由公开工厂产生。共同 HTTP 与执行语义不因此变化，也不新增 schema 或 HTTP 版本字段。
+这是 TypeScript SDK 0.1.0 初始版本的公共边界，不代表已有正式版本或需要用户执行兼容迁移。调用方通过 `createAgentServer(options)` 创建服务，并使用上述六个服务器操作；Session 和 Submission 由公开工厂产生。共同 HTTP 与执行语义不因此变化，也不新增 schema 或 HTTP 版本字段。
 
 ## 模型身份与 session 用量
 

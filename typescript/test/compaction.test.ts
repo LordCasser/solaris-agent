@@ -125,16 +125,16 @@ test('an oversized summary source fails before sampling and never recursively su
 test('keepRecentTokens is validated against each role input budget at assembly',async t=>{
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-budget-config-'));t.after(()=>rm(dataDir,{recursive:true,force:true}));
   for(const keepRecentTokens of [0,4744,5000]) {
-    await assert.rejects(async()=>createAgentServer({dataDir,implementationHash:'a'.repeat(64),providers:[compactEndpoint],channels:[defineInteractiveChannel({name:'investigation',version:'1',conversation:{...role,context:{headroomTokens:0,keepRecentTokens}}})],authorize:()=>true,resolveCredential:()=> 'test'}));
+    await assert.rejects(async()=>createAgentServer({dataDir,implementationHashes:{investigation:'a'.repeat(64)},providers:[compactEndpoint],channels:[defineInteractiveChannel({name:'investigation',version:'1',conversation:{...role,context:{headroomTokens:0,keepRecentTokens}}})],authorize:()=>true,resolveCredential:()=> 'test'}));
   }
 });
 
 test('workflow tool investigation compacts only closed call/receipt groups and retains its internal initial task',async t=>{
   let business=0,summaries=0;
   const task='internal investigation task; retain this exact scope';
-  const channel=defineWorkflowChannel({name:'investigation',version:'1',tools:['query'],execute:{roles:{worker:{...role,tools:['query'],context:{headroomTokens:0,keepRecentTokens:500}}},initial:()=>null,async advance(_c,ctx){const r=await ctx.investigate('case','worker',task);if(r.status==='completed')await ctx.finish(('value' in r.candidate?(r.candidate.value as {text:string}).text:''));}},readOutput:t=>t});
+  const channel=defineWorkflowChannel({name:'investigation',version:'1',tools:['query'],execute:{configurations:{worker:{...role,tools:['query'],context:{headroomTokens:0,keepRecentTokens:500}}},initial:()=>null,async advance(_c,ctx){const r=await ctx.investigate('case','worker',task);if(r.status==='completed')await ctx.finish(('value' in r.candidate?(r.candidate.value as {text:string}).text:''));}},readOutput:t=>t});
   const sent:ModelPayload[]=[];
-  const f=await setup(t,{channels:[channel],providers:[compactEndpoint],tools:[defineTool({...query(),execute:()=>({data:'evidence '+ 'x'.repeat(3500)})})],protocol:{async *stream(r){
+  const f=await setup(t,{channels:[channel],providers:[compactEndpoint],registeredTools:[defineTool({...query(),execute:()=>({data:'evidence '+ 'x'.repeat(3500)})})],protocol:{async *stream(r){
     sent.push(r.payload);
     if(isSummary(r.payload)){summaries++;yield {type:'result',text:summaryText+'\n[ref:call1]',stop:'stop'};return;}
     business++;

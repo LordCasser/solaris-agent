@@ -15,7 +15,7 @@ const list=(value:unknown):string[]=>{if(!Array.isArray(value)||value.some(v=>ty
 const subset=(value:unknown,allowed:readonly string[])=>{const items=list(value);if(items.some(v=>!allowed.includes(v)))invalid();return items;};
 const range=(value:unknown,ceiling:number,floor=1)=>{only(value,['min','max']);const r=value as ConfigurationRange;if(!Number.isSafeInteger(r.min)||!Number.isSafeInteger(r.max)||r.min<floor||r.max<r.min||r.max>ceiling)invalid();};
 const number=(value:unknown,r:ConfigurationRange)=>{if(!Number.isSafeInteger(value)||(value as number)<r.min||(value as number)>r.max)invalid();};
-const roles=(base:Snapshot):Record<string,LockedModel>=>'roles' in base?base.roles:{generate:{...base.generate,provider:base.provider}};
+const configurations=(base:Snapshot):Record<string,LockedModel>=>'configurations' in base?base.configurations:{generate:{...base.generate,provider:base.provider}};
 
 function skills(directory:string):Record<string,string> {
   if(typeof directory!=='string'||!directory)invalid();
@@ -38,7 +38,7 @@ function skills(directory:string):Record<string,string> {
 export function lockConfiguration(declaration:ChannelConfiguration,kind:Channel['kind'],base:Snapshot,providers:ReadonlyMap<string,Provider>,readSkills=true):LockedConfiguration {
   only(declaration,['conversations','limits','delegation','knowledge']);
   const result:LockedConfiguration={...json(declaration),providers:{}} as LockedConfiguration;
-  const available=roles(base);
+  const available=configurations(base);
   if(declaration.conversations!==undefined)for(const [selector,options] of Object.entries(object(declaration.conversations))) {
     const role=Object.hasOwn(available,selector)?available[selector]:undefined;if(!role)invalid();
     only(options,['instructions','model','maxOutputTokens','tools']);
@@ -51,7 +51,7 @@ export function lockConfiguration(declaration:ChannelConfiguration,kind:Channel[
       for(const key of models){const provider=providers.get(modelParts(key)[0]);if(!provider)invalid();catalogModel(provider,key);result.providers[key]=provider;}
     }
     if(options.maxOutputTokens!==undefined)range(options.maxOutputTokens,Number.MAX_SAFE_INTEGER);
-    if(options.tools!==undefined){if(kind==='generation')invalid();subset(options.tools,role.tools??[]);}
+    if(options.tools!==undefined){if(kind==='generation')invalid();subset(options.tools,role.tools??('tools' in base?base.tools.map(tool=>tool.name):[]));}
   }
   if(declaration.limits!==undefined) {
     only(declaration.limits,kind==='generation'?['timeoutMs']:kind==='interactive'?['timeoutMs','maxModelCalls','maxToolCalls']:['timeoutMs','maxModelCalls','maxToolCalls','maxTransitions']);
@@ -87,7 +87,7 @@ export function applyConfiguration(base:Snapshot,values:ConfigurationValues={}):
   const policy=base.configuration;
   only(values,Object.keys(policy??{}).filter(key=>key!=='providers'));
   if(!policy){if(Object.keys(values).length)invalid();return base;}
-  const result=json(base),available=roles(result);
+  const result=json(base),available=configurations(result);
   if(values.conversations!==undefined)for(const [selector,selection] of Object.entries(object(values.conversations))) {
     if(!policy.conversations||!Object.hasOwn(policy.conversations,selector))invalid();
     const options=policy.conversations![selector],role=available[selector];
@@ -98,7 +98,7 @@ export function applyConfiguration(base:Snapshot,values:ConfigurationValues={}):
     }
     if(selection.model!==undefined){if(!options.model!.includes(selection.model))invalid();role.model=selection.model;role.provider=policy.providers[selection.model];}
     if(selection.maxOutputTokens!==undefined){number(selection.maxOutputTokens,options.maxOutputTokens!);role.sampling.maxOutputTokens=selection.maxOutputTokens;}
-    if(selection.tools!==undefined){role.tools=subset(selection.tools,options.tools!);role.modelTools=(role.modelTools??available[selector].tools??[]).filter(name=>role.tools!.includes(name));}
+    if(selection.tools!==undefined){role.tools=subset(selection.tools,options.tools!);}
   }
   if('generate' in result){const {provider,...generate}=available.generate;result.generate=generate;result.provider=provider;}
   if(values.limits!==undefined){only(values.limits,Object.keys(policy.limits??{}));for(const [key,value] of Object.entries(values.limits)){number(value,(policy.limits as any)[key]);if(key!=='maxModelCalls'&&key!=='maxToolCalls')(result.limits as any)[key]=value;}}

@@ -46,13 +46,38 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 
 已完成 [harden-conversation-delegation](changes/archive/2026-10-27-harden-conversation-delegation/proposal.md)：三语言统一来源授权、冻结 ask、IDLE 收尾与取消恢复，69 组共同对照和实际包消费通过。
 
+## SDK 更新实施顺序（2026-10-29）
+
+以下为已明确的 SDK_REQUIREMENTS 及本轮设计更新。公共变化均在根维护；先完成一项的三语言实现、对抗验收和实际分发消费，再推进下一项。文档完成不代表实现完成，未交付能力不登记到上面的 schema 映射。
+
+| 顺序 | Change | 当前状态 |
+|---|---|---|
+| 1 | [simplify-conversation-tool-authority](changes/archive/2026-10-29-simplify-conversation-tool-authority/proposal.md) | 已验收归档：72 组共同对照及三语言分发消费 |
+| 2 | [add-structured-service-errors](changes/archive/2026-10-29-add-structured-service-errors/proposal.md) | 已验收归档：结构化详情、72 组共同对照及分发消费 |
+| 3 | [enforce-storage-ownership](changes/archive/2026-10-29-enforce-storage-ownership/proposal.md) | 已验收归档：跨进程独占、7 项共同进程验收及分发消费 |
+| 4 | [add-session-rebind](changes/archive/2026-10-29-add-session-rebind/proposal.md) | 已验收归档：按 channel 绑定、显式 rebind、89 组共同对照及分发消费 |
+| 5 | [expose-session-activity](changes/archive/2026-10-29-expose-session-activity/proposal.md) | 已验收归档：活动/工具 SSE、97 组共同对照及分发消费 |
+| 6 | [stream-reasoning-content](changes/archive/2026-10-29-stream-reasoning-content/proposal.md) | 已验收归档：typed reasoning/响应持久化、107 组共同对照及分发消费 |
+| 7 | [expose-context-budget](changes/archive/2026-10-29-expose-context-budget/proposal.md) | 已验收归档：冻结请求预算、累计 116 组共同对照及分发消费 |
+| 8 | [manage-session-metadata-and-deletion](changes/archive/2026-10-29-manage-session-metadata-and-deletion/proposal.md) | 已验收归档：元数据、静止删除、127 组共同对照及分发消费 |
+
+首项包含已确认的权限/交互模型；其余 change 的实际依赖和退出条件在各 proposal/tasks 中记录。会话打开和进度等既有能力先明确合同与接入，不以新入口重复保存状态。
+
+本轮新增 [extend-conversation-wait](changes/archive/2026-10-29-extend-conversation-wait/proposal.md)：扩展同树 conversation 互等，串行检查显式等待与隐式父子收尾环；三语言已验收归档，新增 9 情景及 30 项相关共同回归、实际分发消费通过。
+
+## 补充审查修复（2026-10-30）
+
+[repair-sdk-read-lifecycle](changes/archive/2026-10-30-repair-sdk-read-lifecycle/proposal.md) 已修复 R01/R03/R04/R05/R06，三语言原生、分发消费和62项相关共同对照通过。R02 的 [deduplicate-model-response-storage](changes/archive/2026-10-30-deduplicate-model-response-storage/proposal.md) 已完成响应存储消重、三语言原生及实际包消费，最终143项共同对照通过；审查反例与当前闭环状态见[补充审查记录](../docs/reviews/sdk-updates/README.md)。
+
+修复后[第二轮追审](../docs/reviews/sdk-repair-followup/README.md)确认的2项P1也已独立验收归档：[bind-recovery-snapshot-identity](changes/archive/2026-10-30-bind-recovery-snapshot-identity/proposal.md)固定恢复扫描原对象身份，[persist-tool-arguments-once](changes/archive/2026-10-30-persist-tool-arguments-once/proposal.md)消去工具参数重复持久化并固定parsed快照。三语言原生、实际分发消费和最终152项共同对照通过；旧归档和审查保留当时证据，不把新反例追认为此前已经覆盖。
+
 ## 历史基线
 
 已完成：[use-provider-model-identity](changes/archive/2026-10-27-use-provider-model-identity/proposal.md) 与 [add-token-cache-statistics](changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。后者依赖前者；三语言按身份→统计顺序实现，通过原生回归、65 项共同对照、对抗审查与实际包消费后归档。两项根能力及三语言各两项原生 change 均已合入当前规格，当时登记九项共同 schema；与 delegation 合并后，当前表合计十项。
 
 已完成 [add-timeline-branch-rewind](changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md)：三语言实现、交叉审查、共同 HTTP/SSE、恢复及实际包消费通过后归档；根合同与三个原生实现规格均已合并。
 
-独立架构债务 [D-J01：optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) 已完成三语言测量、必要优化、对抗审查和共同验收后归档。候选、热校验与冷重建的成本分别记录，不把局部消息索引等同于整个提交。[D-J02](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 已修复 Python 旧节点版本重绑和 Rust 同类资源重采样。[D-J03](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) 与 [D-J04](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) 随后分别修复摘要采用和来源身份：两语言各有原生 change，TypeScript 已有约束经独立核对通过，四份 change 均已验收归档。当前根与语言层均无活动 change；模型身份与用量统计的交付证据见实现矩阵。
+独立架构债务 [D-J01：optimize-journal-candidate-validation](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md) 已完成三语言测量、必要优化、对抗审查和共同验收后归档。候选、热校验与冷重建的成本分别记录，不把局部消息索引等同于整个提交。[D-J02](../python/openspec/changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md) 已修复 Python 旧节点版本重绑和 Rust 同类资源重采样。[D-J03](../rust/openspec/changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md) 与 [D-J04](../python/openspec/changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md) 随后分别修复摘要采用和来源身份：两语言各有原生 change，TypeScript 已有约束经独立核对通过，四份 change 均已验收归档。当前 SDK 更新的活动 change 见下表；模型身份与用量统计的交付证据见实现矩阵。
 
 | 顺序 | Change | 状态 |
 |---|---|---|

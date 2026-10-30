@@ -1,5 +1,89 @@
 # 跨语言实施与验收
 
+## SDK 更新补充审查：6 项问题待修复
+
+后续对抗审查确认了 **3 项 P1、3 项 P2**，详见 [审查与复现](reviews/sdk-updates/README.md)。此前的测试通过和归档不覆盖这些新反例：Rust 删除/恢复竞争会遗留空 Journal 并使后续恢复持续 panic；合法大正文持久表示超限；interactive child 工具事实读取被误拒；删除后旧事实句柄仍可读；撤权后的 response 存在性差异；TypeScript workflow 工具事实缺少 conversationId。本轮生产代码未修改，以下历史通过记录不代表这 6 项已经解决。
+
+
+## 同树 conversation 等待（2026-10-29）
+
+[extend-conversation-wait](../openspec/changes/archive/2026-10-29-extend-conversation-wait/proposal.md) 已完成三语言。复用 observe 的显式 ID 同树状态/等待入口，省略仍为直接 child，cancel 控制范围不扩大。依赖从原 ToolCall 的首次派发和 parent 必须收尾 child 的关系派生；串行检查后才挂起，闭环为 wait-deadlock 普通工具回执，不创建边账本或等待任务。消息/终态解除依赖，通知注册后重查，原调用显式恢复且不重复 attempt。创建回执附原 ID 的 wait 参数，最深层也有独立工作结束后等待原依赖的指引。
+
+TypeScript 全量 370 项与随后 self snapshot 定向/最终 tarball 消费、Python 全量 473 项及默认/MCP 的 sdist→wheel、Rust 默认/MCP 全套与实际 crate 源码外消费均通过。新[共同检查](../scripts/check-conversation-wait-contract.py) 9 情景三语言一致，覆盖兄弟、两方/三方环、自等、祖先隐式环、消息、跨根、取消范围及 SIGKILL/只读启动/显式恢复；调用计数和创建回执由实际公开协议检验。相关 delegation 4、workflow 15、configuration 3、activity 8 共 30 项复验通过；其余既有共同场景保持历史验收记录，不宣称本轮重跑。
+
+真实证据为本机受控 HTTP/进程及真实分发产物消费。Grow 研究记录与源码说明放在归档设计，不复制其 wait-all、独立 task 和 synthetic-turn 合同；没有新做 Solaris 真实模型遵循率或生产 IAM/provider 验证。新检查已接入 CI，未宣称远端 CI 运行。包和既有 schema 保持 0.1.0，Rust target 在共同验收后清理。
+
+
+## Session 元数据与静止删除（2026-10-29）
+
+[manage-session-metadata-and-deletion](../openspec/changes/archive/2026-10-29-manage-session-metadata-and-deletion/proposal.md) 已完成三语言，本轮八项 SDK 更新全部交付。metadata 随首次初始化原子保存，同 ID 重试保留原值，view/list 返回授权副本；普通业务 ID 没有唯一性语义。server 删除入口与接纳/生命周期串行化，忙碌明确拒绝，不隐式取消；接受后 rename 到 sessions 集合外，再清理该对象文件。旧句柄永久失效，同 ID 可显式重建。
+
+TypeScript 全量 369 项、Python 470 项、Rust 默认/MCP 全套及三语言源码外 tarball/wheel/crate 消费通过。Rust 最后的 DELETE no-store 头修正经过 HTTP 专测、examples 和分发消费复验。原生覆盖迟到授权跨同 ID 重建、loop、清理失败不可复活、关闭等 I/O；修正 Rust 调用方取消导致删除收尾丢失、Python 等锁期间关闭导致迟到 I/O 的竞争。
+
+共同检查全部复验：workflow 15、delegation 4、configuration 3、model/usage 23、HTTP 15、Journal 8、timeline 4、storage ownership 7、rebind 10、activity 8、reasoning 10、context 9、session management 11，合计 **127 项**三语言一致。全部脚本已接入 CI，未宣称远端 CI 已运行。受控 I/O、真实本机 HTTP/进程/SIGKILL 和分发包消费不外推为生产 provider/IAM 或主机断电证据。包和既有 schema 保持 0.1.0，Rust target 在验收结束后清理。
+
+
+## 冻结请求上下文预算（2026-10-29）
+
+[expose-context-budget](../openspec/changes/archive/2026-10-29-expose-context-budget/proposal.md) 已完成三语言。按 requestRef 读取原模型窗口、已保存的输入估值、冻结输出预留、原 headroom 与剩余空间；未完成结果也可查询，rebind/rewind 后保留原预算。估值与 provider usage 分开，不使用 session 累计 token，不执行模型/压缩/写入。
+
+TypeScript 361、Python 457、Rust 默认/MCP 全套及三语言源码外分发消费通过；新增 context 9 项三语言一致，reasoning 10 项和 rebind 10 项复验通过，累计共同场景 116 项。补齐撤权后未知 requestRef 的基础 read 检查；Rust 测试按模型身份选请求，消除多请求 turn 中按排序误取旧 ref。合法 provider 仍须配置窗口，null 投影不放宽请求接纳。新增的存储独占、绑定、活动、reasoning 和 context 共同检查已接入 CI，未宣称远端 CI 已运行。本机受控 provider/进程证据不扩大为生产联调或断电保证；版本保持 0.1.0。
+
+
+## Reasoning 内容通道（2026-10-29）
+
+[stream-reasoning-content](../openspec/changes/archive/2026-10-29-stream-reasoning-content/proposal.md) 已完成三语言。Chat Completions reasoning_content 贯通 typed blocks、隔离 attempt 预览、原响应持久接纳、主 input 与 session/conversation SSE、历史和 response 读取；wire续接保留真实 reasoning。业务 output 保持原语义，未接纳内容不会被重连确认为历史。
+
+最终 TypeScript 358、Python 455、Rust 默认/MCP 全套及三语言源码外分发消费通过；reasoning 10 组加旧 97 组合计 107 组全部三语言一致。额外原生覆盖 scope/兄弟内容隔离、并行请求、同 commitSeq 清空预览、输出边界、撤权、写入失败恢复及不可变块。SDK 三语言 partial/delta 字段已对齐；逐 token 不复制完整 SSE 前缀。aiohttp/Axum 示例先关闭 core 再排空无限 SSE，避免停机死等。全部为本机受控协议/进程证据，生产 BYOK/IAM/断电未验证；不宣称其他 provider 协议支持。
+
+
+## Session 活动与工具事件（2026-10-29）
+
+[expose-session-activity](../openspec/changes/archive/2026-10-29-expose-session-activity/proposal.md) 已完成三语言。原 Journal 派生活动、请求与工具状态；session/conversation 观察和 interactive 工具值读取已交付。当前分支与 loop 活动/最近轮不混入废弃工作；工具摘要不泄露值，真实首次派发时间同批保存，当前调用资格退出后不能继续显示 running。
+
+TypeScript 347、Python 449、Rust 默认/MCP 全套及三语言源码外分发消费通过；新增 activity 8 组，加旧 89 组共同对照合计 97 组全部通过。原生覆盖父子、workflow 根、loop、工具错误/未知、撤权、冷读、70 工具长历史重连，以及开始时间与游标不可跨范围。SSE 观察器的 socket/response 双关闭修为有序收尾，测试线程异常仍使主测试失败。没有生产 provider/IAM/断电验收，不据此宣称外部服务已联调。
+
+
+## 显式会话绑定（2026-10-29）
+
+[add-session-rebind](../openspec/changes/archive/2026-10-29-add-session-rebind/proposal.md) 已完成三语言。全局 implementationHashes 按 channel 注册；create/open/recover 分工明确，缺失 open 不建空会话。interactive 在初始或 turn 收尾边界可通过 configure 授权显式 rebind，追加新快照，只影响未来输入；旧历史、模型请求、工具来源与用量沿原绑定，rewind 也继承截点绑定。workflow/checkpoint 迁移不在首版范围。
+
+TypeScript 339、Python 441、Rust 默认/MCP 全套、源码外 tarball/wheel/crate 默认及 MCP 消费通过。共同 rebind 10 项、原有 72 组、存储独占 7 项均三语言一致（89 组）。原生补齐旧工具移除/新工具加入、原工具来源对新模型的 read 授权、授权等待跨绑定、关闭竞争、冷读及显式恢复。检查了相同已提交结果和请求不重算、Journal 原子批次与修尾；不把本机受控进程/provider 证据外推为生产联调或断电验证。TypeScript 全量 fixture 的 hash map 覆盖错误已修正，新增原输入索引访问保持常数。
+
+
+## 存储卷进程独占（2026-10-29）
+
+[enforce-storage-ownership](../openspec/changes/archive/2026-10-29-enforce-storage-ownership/proposal.md) 已完成三语言。OS 锁覆盖 server/卷生命周期，在任何 Journal 打开、写入、修尾前获取；初始化失败及正常/异常退出释放，关闭先等待受控 I/O，失败清理不跳过其他资源。锁文件保留，第二 owner 返回 volume-already-open/409 与 storage-owner 详情，不按 PID/超时猜测锁失效。
+
+TypeScript 333 项、Python 431 项、Rust 默认/MCP 全套及三语言源码外 tarball、wheel、crate 消费通过。新增[进程对照](../scripts/check-storage-ownership-contract.py)7项结果一致；HTTP 15、Journal 8、configuration 3、delegation 4、timeline 4 组相关共同验收通过。根和三语言 OpenSpec strict、Rust fmt、diff check 通过。首轮共同检查发现 TS CLI 隐去了所有启动错误码，现只输出可信 ServiceError.code，保留其他错误的固定消息；进程对照复验通过。
+
+没有新增默认第三方依赖：Node 内置 SQLite 仅持有独占事务，无业务表；Python 使用 OS 文件锁；Rust 使用标准 File 锁并声明最低 1.89。实测主机为 macOS/POSIX，Python Windows msvcrt 分支尚无 Windows 实机证据。锁不扩展为多 worker 调度、跨语言数据卷互开或分布式保证，也不提高原有断电持久性承诺。首次正式发布前仍为 0.1.0；Rust 编译残留已按验收边界清理。
+
+
+## 结构化服务错误（2026-10-29）
+
+[add-structured-service-errors](../openspec/changes/archive/2026-10-29-add-structured-service-errors/proposal.md) 已完成三语言。可选 JSON object details 随原服务错误、停态/终态和 ToolCall 保存，贯通 SDK、HTTP、SSE、工具事实和冷读；源读取、目标/代数/容量及 conversation 工具范围可给出有限定位信息。无 details 的旧错误形态保持；诊断不包含工具参数/结果、credential 或私有路径。
+
+TypeScript 330 项、Python 429 项、Rust 默认/MCP 全套通过；三语言实际分发包源码外消费通过。72 组共同对照及来源读取诊断的字段一致性通过；根及三语言 OpenSpec strict 通过。新详情的 JSON object 类型、同身份不可改/删/后补、取消/首停止优先和写失败均做对抗验证；没有为让错误可达而移除 target enum。Rust target 在本轮验收后清理。
+
+版本和既有 schema 仍为首次发布前 0.1.0；没有发布 registry。证据为受控 provider、本地 MCP 和进程恢复，不扩展为外部 IAM 或断电保证。
+
+
+## Conversation 工具授权收敛（2026-10-29）
+
+[simplify-conversation-tool-authority](../openspec/changes/archive/2026-10-29-simplify-conversation-tool-authority/proposal.md) 已完成三语言：全局用户 Tools/MCP 注册明确为 registeredTools；channel 工具上限与 conversation 选择求交，省略只在 conversation 创建时继承，直接 request 保持无工具。移除公开 role/modelTools，具名配置和持久选择分别使用 configurations/configurationKey。child 能力按目标、channel、输入和当前授权获得；材料来源继续真实传播并逐次 read 授权，不要求能够执行来源工具。系统工具、出生上限、控制归属、原期限、冻结请求和停止/收尾继续受原合同约束。
+
+| 实现 | 验证 | 分发消费 |
+|---|---|---|
+| TypeScript | 325 项原生测试；异构父子、显式 read 拒绝后父继续执行及恢复对抗 | tarball 源码外消费及显式 MCP |
+| Python | 419 项原生测试；异构工具、来源拒绝及恢复 | 默认与 MCP extra 的非 editable wheel 源码外消费 |
+| Rust | 默认与 MCP 全套；新增工具选择和来源授权对抗 | crate 源码外默认/MCP 消费 |
+
+三语言共同 workflow 15、delegation 4、configuration 3、model/usage 23、HTTP/SSE/取消/SIGKILL 15、Journal 8、timeline 4，共 72 组通过。根及三语言 OpenSpec strict 通过。共同对照修复了 TS 目标来源 read 拒绝误终止父流程，并纠正配置 fixture 用协议派发数代替持久 attempt、用动态 commitSeq 判断业务状态不变的计量口径。原生回归、对应包消费及共同对照均复验；没有通过重试墙掩盖失败。
+
+仍属首次正式发布前 0.1.0；本项是明确的 API/内部记录破坏性更新，旧装配需改为 registeredTools/configurations 并删除 modelTools；不提供旧内部日志自动迁移。没有新增已交付 schema 名称或发布 registry。证据范围为受控 provider、本地 MCP 和进程恢复，未扩大真实 IAM/provider 或断电验证。后续七项 SDK change 仍在独立排队。
+
+
 基线为 `9253eaf`（W-05），目录迁移提交为 `3731b8a`，原生 SDK 实现提交为 `7a9d851`。历史归档任务保留原记录；新增语言按共享 spec 验收，初始化 package/crate 或编译通过不代表整个 change 完成。
 
 | Change / 共享合同 | TypeScript | Python | Rust |
@@ -312,3 +396,41 @@ TypeScript 既有 loop HTTP 测试有一次立即读取到 working 的瞬态失�
 根共同对照 **69** 组全部通过：HTTP/SSE/取消/SIGKILL **15**、workflow **15**、timeline **4**、Journal 恢复/损坏 **8**、model/usage **23**、delegation **4**。新增的 workflow/interactive audit runner 通过公开 SDK 证明空观测的 snapshot/completed、窄创建明确拒绝且无子采样、宽子项 send 接纳和独立 ask；原两个并行委派/用量场景继续通过。语言内部记录形状未要求相同。
 
 审计 change 已归档；根与三语言 current specs、初始 0.1.0 的十项 schema/包锁映射及差异检查通过。本轮为受控协议与故障测试、真实本地包消费，没有新增真实 provider/IAM/远端业务 MCP 联调。最后清理本项目 Rust target，保留 Cargo.lock 与全局缓存；用户演示文档、图片删除、docs.zip 和 .playwright-mcp 等无关改动未纳入提交。
+
+
+## SDK 补充审查修复（2026-10-30）
+
+[repair-sdk-read-lifecycle](../openspec/changes/archive/2026-10-30-repair-sdk-read-lifecycle/proposal.md) 修复恢复/删除竞争、interactive child 事实 scope、删除后旧事实句柄、请求基础授权顺序，以及workflow事实身份。TypeScript **375/375** 与类型检查、Python **476/476**、Rust 默认/MCP全量与examples/fmt通过；实际 npm tarball、sdist→wheel默认/MCP、crate默认/MCP源码外消费通过。
+
+根 HTTP **15**、workflow **15**、delegation **4**、session-management **11**、context **9**、activity **8**，共 **62** 项三语言对照通过。删除/授权等待/同ID重建、空页/inline/artifact、child自身turn与新输入隔离、二次coldrecover均有正常原生回归。R05仅在基础read完全拒绝时统一存在性响应；基础read允许后的原请求来源授权仍保留403/503和未知404。
+
+R02的独立[响应持久表示change](../openspec/changes/archive/2026-10-30-deduplicate-model-response-storage/proposal.md)随后完成。canonical blocks保存为不可变artifact，Journal在物理编码/冷还原边界消去响应、历史、终态及已知snapshot副本；内存完整结构、原请求身份、public DTO与所有上限保持。TypeScript补齐loop前缀及旧turn快照，Rust补齐timeline-node/safe-point嵌套副本；未知业务readOutput变换不以模型字符串代换。缺失/损坏body及冲突引用拒绝，本地body写失败保存storage-failed attempt和失败终态，无网络重试伪装或额外模型采样。
+
+| 实现 | 最终原生回归 | 源码外实际分发消费 |
+|---|---|---|
+| TypeScript | **380/380**、类型检查 | npm tarball **1/1**，默认无MCP及显式MCP |
+| Python | **480/480** | 实际sdist→wheel默认/MCP均通过 |
+| Rust | 默认 **217**／MCP **222**、examples/fmt | 实际crate默认/MCP均通过 |
+
+根最终HTTP **15**、workflow **15**、timeline **4**、Journal **8**、model/usage **23**、delegation **4**、configuration **3**、storage-ownership **7**、rebind **10**、activity **8**、reasoning **10**、context **9**、session-management **11**、conversation-wait **9**、large-response **7**，共 **143** 项三语言对照通过。最后TypeScript将旧turn对应input改为直接定位后，完整原生/包消费/大正文，以及HTTP/workflow/timeline/Journal单语言另行复验通过。新增大正文fixture通过真实本机HTTP/SSE核对300KB、500KB、转义/交错reasoning、原response/output/messages、冷读、冻结head与下一轮wire；物理Journal不保留完整ASCII正文且每批不超过1MiB。
+
+四个归档共 **105** 个运行时与类型源码文件逐字节匹配最终源码（npm 44、sdist 19、wheel 19、crate 23）。整体、三语言包和11项schema仍为首次正式发布前 **0.1.0**。共同验收后cargo clean清理本项目target **6.8GiB**，保留Cargo.lock、dist/sdk与全局缓存。修复前源码快照和反例保留在[审查目录](reviews/sdk-updates/README.md)，没有重写历史证据。验证为受控provider、本地故障、SIGKILL与实际包消费，未扩大为真实provider/IAM/远端业务MCP或断电证据。
+
+
+### 修复后追审补记
+
+[第二轮追审](reviews/sdk-repair-followup/README.md)确认了2项P1：TypeScript/Python旧recover会恢复同ID重建的新对象；工具arguments未随正文编码消重，合法工具响应仍会超Journal合批上限，三语言临界点不同。追审阶段保留公开API反例、当时源码摘要与输出，没有修改实现，也不改写上面的历史通过记录。
+
+随后分别完成[bind-recovery-snapshot-identity](../openspec/changes/archive/2026-10-30-bind-recovery-snapshot-identity/proposal.md)和[persist-tool-arguments-once](../openspec/changes/archive/2026-10-30-persist-tool-arguments-once/proposal.md)。恢复扫描固定已初始化的原对象；删除与同ID重建不会将旧recover绑定到新会话，明确新resume仍可继续。创建、冷加载、删除与扫描在结构边界内协作，授权等待和任务关闭在边界外执行。
+
+canonical响应artifact扩展为有序blocks及原toolCalls，纯工具响应也保存；assistant和call从原responseRef/provider ID还原参数，不重复写入批次。prepared是独立的解析快照，大值复用artifact及事实分片，不在恢复时重parse；超既有maxArtifactBytes统一返回tool-arguments-too-large/not-executed，写文件失败为storage-failed/not-executed。原始调用、parsed快照及引用不可改写，缺失来源或冲突的内联内容拒绝。Journal 1MiB与默认wire 512KiB上限均保持。
+
+| 实现 | 本轮最终原生验证 | 实际分发消费 |
+|---|---|---|
+| TypeScript | **387/387**、类型检查 | npm tarball默认及显式MCP通过 |
+| Python | **487/487** | sdist→wheel默认/MCP串行通过 |
+| Rust | 默认/MCP全量、examples/fmt通过 | 实际crate解包默认/MCP通过，含恢复身份与工具参数公开回归 |
+
+最终16组 **152** 项三语言共同对照通过：此前143项全部复验，再加工具参数 **9** 项。新增真实HTTP/SSE夹具验证48KB输入、200/490/520KB参数、转义与多调用、原始参数空白和provider ID、冷读、冻结payload、工具回执后SIGKILL；所有Journal行仍不超过1MiB。原生另覆盖1.1MiB解析结果、parse一次、prepared文件失败/超限及tool result已保存但batch未提交的窗口。正文部分result/final行、取消和close四个探针在最终TS dist上复验通过。
+
+dist/sdk四个归档的 **105** 个源码文件逐字节匹配最终工作区（npm44、sdist19、wheel19、crate23，含包内Rust测试模块）。版本和11项共同schema仍为 **0.1.0**。验收后cargo clean清理本项目target **8.3GiB**，保留Cargo.lock、分发产物与全局缓存。两项P1已闭环，原始审查manifest与输出保持历史证据；验证范围仍为受控provider、本地IO故障、SIGKILL与实际包消费。

@@ -33,12 +33,8 @@ test('immutable branches retain original inputs, fixed pages and frozen payloads
   assert.deepEqual((await s.findInput('a3'))!.historyHead,old.historyHead);
   await(await s.submit({branchId:fork.branch.branchId,requestId:'b4',content:'B4'})).wait();await quiet(s);
   assert.deepEqual(payloads[2].messages.filter(m=>m.role!=='system').map(m=>m.content),['A3','answer:A3','B4']);
-  const rawRows=(await readFile(join(f.dataDir,'investigation','sessions',s.sessionId,'main.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  const rawNodes=new Map(rawRows.filter(row=>row.head).map(row=>[row.head,row]));
-  const chain:any[]=[];for(let head=(await s.view()).branch!.head;head;head=rawNodes.get(head)?.parent)chain.push(rawNodes.get(head));
-  const oracle=new Map<string,any>();for(const row of chain.reverse())for(const change of row.changes)oracle.set(change.id,change.value);
-  const main=oracle.get('conversation:main'),expected=Array.from({length:main.messageCount},(_,i)=>oracle.get(`message:${main.id}:${i}`)).filter(message=>message.position).map(message=>message.content);
-  assert.deepEqual((await s.messages()).items.map(message=>message.content),expected);
+  const expected=['A3','answer:A3','B4','answer:B4'];
+  assert.deepEqual((await s.messages({branchId:fork.branch.branchId})).items.map(message=>message.content),expected);
   const bHead=(await s.view()).branch!,second=await s.rewind({operationId:'fork-c',pointId:start.pointId,expectedHead:bHead});
   assert.deepEqual(await s.rewind({operationId:'fork-b',pointId:point.pointId,expectedHead:fork.from}),fork);
   assert.deepEqual((await s.view()).branch,second.branch);
@@ -160,7 +156,7 @@ test('forking inside an older summary range excludes its later adoption and roll
 test('summary source uses original gaps and the exact callRef even when sibling turns reuse provider IDs',async t=>{
   const {summaryPayload}=await import('../src/compaction.js');
   const {defineTool}=await import('../src/index.js');const {query}=await import('./workflow-fixture.js');
-  const f=await setup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...role,tools:['query']}})],tools:[defineTool(query())],protocol:{async *stream(r){
+  const f=await setup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...role,tools:['query']}})],registeredTools:[defineTool(query())],protocol:{async *stream(r){
     if(r.payload.messages.at(-1)?.role==='user')yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'shared-provider-id',name:'query',arguments:JSON.stringify({caseId:r.payload.messages.at(-1)!.content})}]};
     else yield {type:'result',text:'done',stop:'stop'};
   }}}),s=await f.create();
@@ -196,7 +192,7 @@ test('empty fork depth and non-message commits do not change fixed page access o
 test('cancelled non-cooperative tool callback cannot publish into either branch after rewind',async t=>{
   const {defineTool}=await import('../src/index.js');const {query}=await import('./workflow-fixture.js');
   const entered=deferred(),release=deferred();
-  const f=await setup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...role,tools:['query']}})],tools:[defineTool({...query(),execute:async()=>{entered.resolve();await release.promise;return {data:{late:true}};}})],protocol:{async *stream(r){if(r.payload.messages.at(-1)?.content==='A')yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'old',name:'query',arguments:'{"caseId":"A"}'}]};else yield {type:'result',stop:'stop',text:'B answer'};}}}),s=await f.create();
+  const f=await setup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...role,tools:['query']}})],registeredTools:[defineTool({...query(),execute:async()=>{entered.resolve();await release.promise;return {data:{late:true}};}})],protocol:{async *stream(r){if(r.payload.messages.at(-1)?.content==='A')yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'old',name:'query',arguments:'{"caseId":"A"}'}]};else yield {type:'result',stop:'stop',text:'B answer'};}}}),s=await f.create();
   const point=(await s.safePoints()).items[0];await s.submit({branchId:'main',requestId:'a',content:'A'});await entered.promise;
   await s.abort({branchId:'main'});await quiet(s);
   const old=(s as any).stored.journal.branchSnapshot('main').records,fork=await s.rewind({operationId:'late',pointId:point.pointId,expectedHead:(await s.view()).branch!});
@@ -208,7 +204,7 @@ test('cancelled non-cooperative tool callback cannot publish into either branch 
 
 test('old input, SSE and duplicate admission authorize their frozen input head rather than a later suffix',async t=>{
   const {defineTool}=await import('../src/index.js');const {query}=await import('./workflow-fixture.js');let readable=true;
-  const f=await setup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...role,tools:['query']}})],tools:[defineTool(query())],authorize:access=>readable||(access.action==='rewind'?!access.sources.includes('cases'):access.action!=='read'||(access.tool?.arguments as any)?.caseId!=='secret'),protocol:{async *stream(r){if(r.payload.messages.at(-1)?.content==='A4')yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'secret',name:'query',arguments:'{"caseId":"secret"}'}]};else yield {type:'result',stop:'stop',text:'answer'};}}}),s=await f.create();
+  const f=await setup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...role,tools:['query']}})],registeredTools:[defineTool(query())],authorize:access=>readable||(access.action==='rewind'?!access.sources.includes('cases'):access.action!=='read'||(access.tool?.arguments as any)?.caseId!=='secret'),protocol:{async *stream(r){if(r.payload.messages.at(-1)?.content==='A4')yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'secret',name:'query',arguments:'{"caseId":"secret"}'}]};else yield {type:'result',stop:'stop',text:'answer'};}}}),s=await f.create();
   await(await s.submit({branchId:'main',requestId:'a3',content:'A3'})).wait();await quiet(s);const prefix=(await s.findInput('a3'))!,point=(await s.safePoints()).items.at(-1)!;
   await(await s.submit({branchId:'main',requestId:'a4',content:'A4'})).wait();await quiet(s);const head=(await s.view()).branch!;readable=false;
   assert.equal((await s.findInput('a3'))!.status,'completed');await assert.rejects(s.findInput('a4'),/forbidden/);
@@ -232,7 +228,7 @@ test('cold rewind batches reject missing fields and mismatched outer scope',asyn
 
 test('real HTTP opens a base-authorized handle then reads old input, SSE, head, duplicate and rewind by the selected scope',async t=>{
   const {createHttpServer,defineTool}=await import('../src/index.js');const {query}=await import('./workflow-fixture.js');let readable=true;
-  const f=await setup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...role,tools:['query']}})],tools:[defineTool(query())],authorize:access=>readable||(access.action==='rewind'?!access.sources.includes('cases'):access.action!=='read'||(access.tool?.arguments as any)?.caseId!=='secret'),protocol:{async *stream(r){if(r.payload.messages.at(-1)?.content==='secret')yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'secret',name:'query',arguments:'{"caseId":"secret"}'}]};else yield {type:'result',stop:'stop',text:'answer'};}}}),s=await f.create();
+  const f=await setup(t,{channels:[defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...role,tools:['query']}})],registeredTools:[defineTool(query())],authorize:access=>readable||(access.action==='rewind'?!access.sources.includes('cases'):access.action!=='read'||(access.tool?.arguments as any)?.caseId!=='secret'),protocol:{async *stream(r){if(r.payload.messages.at(-1)?.content==='secret')yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'secret',name:'query',arguments:'{"caseId":"secret"}'}]};else yield {type:'result',stop:'stop',text:'answer'};}}}),s=await f.create();
   await(await s.submit({branchId:'main',requestId:'prefix',content:'allowed'})).wait();await quiet(s);const prefix=(await s.findInput('prefix'))!,point=(await s.safePoints()).items.at(-1)!;
   await(await s.submit({branchId:'main',requestId:'suffix',content:'secret'})).wait();await quiet(s);const expectedHead=(await s.view()).branch!;
   const http=createHttpServer(f.core,()=>owner);http.listen(0,'127.0.0.1');await once(http,'listening');t.after(async()=>{http.closeAllConnections();await new Promise<void>(resolve=>http.close(()=>resolve()));});

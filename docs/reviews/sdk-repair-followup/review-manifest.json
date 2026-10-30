@@ -1,0 +1,25 @@
+{
+  "capturedAt": "2026-10-30T01:15:21.281165+00:00",
+  "gitHead": "ca397ac3360e546fa4509d28e2d3d269cbe0c6c0",
+  "scope": "2026-10-30两项修复后的未提交工作区；生产实现只读审查",
+  "sha256": {
+    "typescript/src/core.ts": "659798ae097a7bf96964c3c2f3b789f9028898cbcdea96ad7a24a0051c182fb1",
+    "typescript/src/journal.ts": "4bd5a980eaceda56dd185adab5f07a06fe6a78edfa85a56d82d556b54f5ef052",
+    "typescript/src/response-codec.ts": "55782f5a73518299660af83a39d59d66dc665b034c7067349f0de394ae5e41ca",
+    "typescript/dist/src/core.js": "9a13cec421599f126e8bc1073c7dd9791be005f954fcdc5f758091d7c7816834",
+    "typescript/dist/src/journal.js": "c65b4e088d323f80bdddbd099aeb67ae770107eecea17921b301543adcb590b1",
+    "typescript/dist/src/response-codec.js": "721402145ec21ee9e5456e1facbe0387774fd632934c6009e1c8baaf72128658",
+    "python/src/solaris_agent/core.py": "ca32670061a20ec11add832fe5c10ef81e8a023a8db84ef6c7c17f87e32f71b5",
+    "python/src/solaris_agent/journal.py": "99d969106dc723ba35d7de8f2e4b5bb97d546641130a7ce000820c434b7c8c50",
+    "python/src/solaris_agent/response_storage.py": "69667b266af06a0dce11a51fc016f9b97b38cd2cd9f240b0094d97520a31e122",
+    "rust/src/core.rs": "1b37f19a7077bdc3525b8e357e2e08a9fb3e79c979591718839ae6ad66ec6e44",
+    "rust/src/journal.rs": "ec590b101fa8f3b9389705898de0ee9966867e77127eb0ef6db482c3a5f1623b",
+    "rust/src/native_codec.rs": "8d2cd38ff5ded41a6bd440167272e9f8adef504b29c3fb6af264d24f39b1fa98"
+  },
+  "method": {
+    "typescript": "公开SDK和默认本机HTTP/SSE；正文故障在临时dist复制中注入门闩/部分写，原dist未改",
+    "python": "公开SDK、custom Protocol与authorize callback gate；另执行18项现有定向回归",
+    "rust": "源码目录外public API consumer，path dependency指向当前rust源码，另执行5项现有定向测试；不是新一轮crate分发消费"
+  },
+  "rustTargetsCleaned": true
+}

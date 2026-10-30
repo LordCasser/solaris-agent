@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import type { Json, Usage, UsageField } from './types.js';
 
 export class ServiceError extends Error {
-  constructor(readonly code: string, readonly status = 400) { super(code); }
+  declare readonly details?: { [key: string]: Json };
+  constructor(readonly code: string, readonly status = 400, details?: { [key: string]: Json }) { super(code); if(details!==undefined)this.details=details; }
 }
 export class ModelError extends Error {
   constructor(readonly code: string, readonly retryable = false, readonly retryAfterMs = 0) { super(code); }

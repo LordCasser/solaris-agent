@@ -37,7 +37,7 @@ def is_summary(request):
 
 async def open_server(path, *, channels, protocol):
     return await create_agent_server(
-        data_dir=path, channels=channels, providers=[PROVIDER], implementation_hash=HASH,
+        data_dir=path, channels=channels, providers=[PROVIDER], implementation_hashes={channel.name: HASH for channel in channels},
         authorize=lambda _access: True, resolve_credential=lambda _owner, _ref: "secret", protocol=protocol,
     )
 
@@ -55,7 +55,7 @@ def test_finish_makes_workflow_context_stale_before_later_request_can_create_rec
                     stale_codes.append(error.code)
 
             channel = define_workflow_channel(
-                name="finish-audit", version="1", roles={"writer": ROLE}, initial=lambda _input: {},
+                name="finish-audit", version="1", configurations={"writer": ROLE}, initial=lambda _input: {},
                 advance=advance, read_output=lambda text, _input: text,
             )
 

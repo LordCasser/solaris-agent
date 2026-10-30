@@ -10,7 +10,7 @@
 | [Python OpenSpec](../openspec/README.md) | 实现约束及与共享规格的对应关系 |
 | [Journal 候选与校验](journal-candidate-validation.md) | 持久候选、受影响约束、内存依赖与 full/cold 差分测量 |
 | [Timeline 分支与索引](timeline-branches.md) | rewind、asyncio/文件线程提交、固定历史投影与原生验证 |
-| [模型身份与用量](model-identity-and-usage.md) | providers、精确 model key、finalFields 与只读 session usage |
+| [模型身份与用量](model-identity-and-usage.md) | providers、精确 model key、finalFields、只读 session usage 与单次 request 上下文预算 |
 | [Session 配置](session-configuration.md) | channel 声明、会话默认选择、权限和输入接纳边界 |
 
 文档描述当前源码。设计取舍与待处理事项单独标明，不把建议架构记成已实现能力。

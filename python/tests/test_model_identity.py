@@ -29,7 +29,7 @@ def test_selected_keys_are_exact_distinct_and_sent_as_locked_wire_values(tmp_pat
         providers = [provider("a", [dict(id="analysis", wireModelId="same-wire", contextTokens=8192, maxOutputTokens=128),
             dict(id="org/Model", contextTokens=8192, maxOutputTokens=128)]), provider("b")]
         core = await create_agent_server(data_dir=tmp_path, channels=[definition("c"+str(i), key) for i, key in enumerate(keys)], providers=providers,
-            implementation_hash=HASH, authorize=lambda value: access.append(value) or True, resolve_credential=lambda *_: "key", protocol=Protocol(stream))
+            implementation_hashes={channel.name: HASH for channel in [definition("c"+str(i), key) for i, key in enumerate(keys)]}, authorize=lambda value: access.append(value) or True, resolve_credential=lambda *_: "key", protocol=Protocol(stream))
         try:
             for i, key in enumerate(keys):
                 session = await core.create_session(channel="c"+str(i), session_id=str(uuid4()), principal=OWNER)
@@ -53,7 +53,7 @@ def test_model_keys_do_not_fall_back_or_normalize(tmp_path, key):
     async def scenario():
         with pytest.raises(ServiceError):
             core = await create_agent_server(data_dir=tmp_path, channels=[definition("c", key)], providers=[provider("a")],
-                implementation_hash=HASH, authorize=lambda _: True, resolve_credential=lambda *_: "key")
+                implementation_hashes={channel.name: HASH for channel in [definition("c", key)]}, authorize=lambda _: True, resolve_credential=lambda *_: "key")
             await core.close()
     asyncio.run(scenario())
 
@@ -62,7 +62,7 @@ def test_model_keys_do_not_fall_back_or_normalize(tmp_path, key):
 def test_duplicate_or_invalid_provider_catalog_is_rejected(tmp_path, providers):
     async def scenario():
         with pytest.raises(ServiceError):
-            await create_agent_server(data_dir=tmp_path, channels=[], providers=providers, implementation_hash=HASH, authorize=lambda _: True, resolve_credential=lambda *_: "key")
+            await create_agent_server(data_dir=tmp_path, channels=[], providers=providers, implementation_hashes={channel.name: HASH for channel in []}, authorize=lambda _: True, resolve_credential=lambda *_: "key")
     asyncio.run(scenario())
 
 
@@ -75,7 +75,7 @@ def test_pending_request_keeps_original_model_and_blocks_configuration_drift(tmp
             yield
         async def open(providers, protocol):
             return await create_agent_server(data_dir=tmp_path, channels=[definition("c", "a/analysis")], providers=providers,
-                implementation_hash=HASH, authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=protocol)
+                implementation_hashes={channel.name: HASH for channel in [definition("c", "a/analysis")]}, authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=protocol)
         core = await open([provider("a")], Protocol(stream))
         session = await core.create_session(channel="c", session_id=str(uuid4()), principal=OWNER)
         await session.submit(request_id="q", content="input")

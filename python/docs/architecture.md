@@ -6,7 +6,9 @@ Python SDK 将持久状态机放在一个 `asyncio` 事件循环中，由普通 
 
 [config.py](../src/solaris_agent/config.py) 的 `Channel` 和 [tools.py](../src/solaris_agent/tools.py) 的 `Tool` 是 `frozen=True` dataclass。它们分别保存 JSON 定义和 Python callable，避免引入容器、插件注册生命周期或可序列化对象图。`frozen` 限制字段重新赋值，不会递归冻结内部字典；装配后不应再修改这些定义。
 
-`define_*_channel` 用关键字参数接收 Python 回调，把模型、材料、限制等配置复制为 JSON。server 构造时再复制 `Channel.config`、`Tool.spec` 和 provider JSON；之后宿主修改原定义对象不会改变已装配 server。`AgentServer` 的运行态与装配映射是单下划线私有属性，公开入口是工厂、session/submission 操作和 `close()`。`AgentServer._snapshot()` 将 provider、模型目录、工具定义和默认限制锁入 session；回调仍在宿主进程内，以 `implementation_hash` 标识原代码是否可用。Python 不能复制或冻结回调闭包，宿主仍负责其依赖实现和摘要。恢复不能用新默认配置替换旧快照。
+`define_*_channel` 用关键字参数接收 Python 回调，把模型、材料、限制等配置复制为 JSON。server 构造时再复制 `Channel.config`、`Tool.spec` 和 provider JSON；之后宿主修改原定义对象不会改变已装配 server。`AgentServer` 的运行态与装配映射是单下划线私有属性，公开入口是工厂、session/submission 操作和 `close()`。`AgentServer._snapshot()` 将 provider、模型目录、工具定义和默认限制锁入 session；宿主用 `implementation_hashes` 按 channel 提供回调及依赖代码的摘要。初始 hash 和配置保留在 `init`，显式 rebind 在时间线追加绑定快照；已接纳 input 仍引用原绑定。Python 不能复制或冻结回调闭包，宿主仍负责其依赖实现和摘要。
+
+`create_session()` 负责幂等首次创建；`open_session()` 只打开已存在 Journal，不创建、不修尾或恢复。只有宿主调用 `core.recover()` 或 `session.resume()` 才恢复执行。实现 hash 不匹配时仍可读取旧快照；interactive 仅可在无活动工作且确认当前分支头后通过 `Session.rebind()` 接受当前 channel hash。HTTP 对应 `POST .../rebind`。绑定变化不重写历史、冻结请求或旧 input；rewind 到旧时间线快照也恢复该处绑定。
 
 | 边界 | Python 表达 |
 |---|---|
@@ -36,7 +38,7 @@ Python SDK 将持久状态机放在一个 `asyncio` 事件循环中，由普通 
 
 四类 channel 只在实际推进处区分：generation 完成一次无工具采样及输出校验；workflow 反复进入宿主 advance，使用稳定 key 的 request/investigate；interactive 使用主 conversation 和持久 FIFO 输入；loop 复用 workflow 推进，并保存固定节拍及独立轮次输入。压缩选择、冻结历史投影和摘要验证在 [history.py](../src/solaris_agent/history.py)，压缩请求的生命周期仍由 `_Stored` 管理。
 
-关闭使用任务取消、Event 和 epoch 失效，不等于业务取消。`AgentServer.close()` 通过共享关闭 Task 和 `asyncio.shield` 等待同一清理结果，先取消并清理 session 执行任务和 Journal，再关闭自建默认协议的 HTTP 客户端，最后释放进程内卷占用。单项清理出错也继续清理其余资源，保留第一个失败；注入协议由宿主管理，不自动关闭。阻塞回调会拖住事件循环，不能因为有异步 deadline 就认为它能被抢占。
+关闭使用任务取消、Event 和 epoch 失效，不等于业务取消。`AgentServer.close()` 通过共享关闭 Task 和 `asyncio.shield` 等待同一清理结果，先取消并清理 session 执行任务和 Journal，再关闭自建默认协议的 HTTP 客户端，最后释放 OS 卷锁和进程内卷登记。单项清理出错也继续清理其余资源，保留第一个失败；注入协议由宿主管理，不自动关闭。阻塞回调会拖住事件循环，不能因为有异步 deadline 就认为它能被抢占。
 
 ## 异步文件操作与日志发布
 
@@ -46,19 +48,33 @@ Python SDK 将持久状态机放在一个 `asyncio` 事件循环中，由普通 
 
 `_Stored.commit()` 通过独立 Task 持有已取得所有权的追加及发布，外层等待 shield，并在反复取消时先等待该 Task 完成，再传播取消。close 立即失效执行 epoch，取消本地执行并清理观察器，等待在途文件操作和存储临界区，再关闭 Journal、释放卷。因此调用方退出不等同于业务取消，也不会让已开始的写在新 owner 接管后继续。
 
+`create_agent_server()` 将规范化目录创建交给线程，在任何 session Journal 打开前用 `.solaris-agent.lock` 取得非阻塞 OS 独占锁；POSIX 使用 `fcntl.flock`，Windows 使用 `msvcrt.locking`。真实路径规范化和进程内 `_volumes` 登记仍保留，后者只负责同进程快速拒绝。锁文件在 close 后保留，避免 unlink 造成 inode 竞争；另一个进程不能取得 owner 时返回 `volume-already-open`/409。锁只覆盖同一主机 OS 文件锁语义，不承诺跨主机文件系统协调。
+
 首次打开以共享加载 Task 合并，Journal 回放在线程构造独立对象后在循环安装；修复线程只返回文件 handle 和快照。目录扫描及附件写读也使用 `asyncio.to_thread`，附件完成后仍须检查原 epoch 和工具权限才可保存日志引用。异步工厂在线程 resolve/mkdir，运行态构造和进程内卷登记仍在事件循环；直接同步构造 `AgentServer` 保留同步目录准备。JSON 克隆、提交校验和编码仍会占用循环，线程回放也可能受 Python GIL 影响，不能据此宣称硬实时隔离。
 
 目录为 `<data_dir>/<channel>/sessions/<sessionId>/main.jsonl`；大证据在同 session 的 `artifacts/` 下，以临时文件写入后 rename，日志保存引用、长度和摘要。history 是不可变追加记录，请求保存前缀引用，避免每轮将全部历史复制进新的 request payload。JSON 克隆和候选记录表复制仍有成本，不能据此声称内存开销恒定。
 
+Session metadata 是首次 `init` 记录中的可选 JSON object，由 create 的同一 Journal 批次保存；视图只返回深拷贝。server 的 `_storage_gate` 先于每个 `(channel, sessionId)` 生命周期锁取得，协调目录扫描、冷加载、首次 init、删除 rename 和 close。recover 在 gate 内完成扫描并保存原 `_Stored` 对象快照，然后释放 gate 才等待授权或恢复执行；删除和同 ID 重建不会让旧扫描按 ID 绑定新对象。首次 init 的授权也在 gate 外，提交时重新取得 gate 与 key 锁。删除先在原 session 锁下拒绝非终态输入、在途任务/回调、子 conversation、pending I/O 和等待中的 loop 调度，再标记旧对象失效并将目录原子移出 `sessions/` 到 channel 目录下的清理路径；旧 Journal 随后关闭，路径清理由本次 delete 的受控线程 I/O 完成。失败的清理路径不被 `_ids()`、open 或 recover 识别。server close 先阻止新操作，再等待 gate 中受控结构性 I/O 和删除清理，最后关闭 session 并释放 volume lock。
+
 只读 `Journal` 加载忽略末尾半行但不改磁盘；`repair_tail()` 在显式可写恢复时截去半行。完整批次损坏不能跳过。写入异常后 `faulted` 阻止继续提交，重新打开以完整日志事实恢复；旧内存不能确认成功。
 
-确认成功前，完整批次已交给操作系统，不依赖 Python 缓冲在 close 时刷出。[真实 SIGKILL 测试](../tests/test_process_durability.py)覆盖接纳和结果确认后未 close 即强杀，重新打开保留原输入和已完成结果。当前没有逐提交 `fsync()`，该证据不扩大为内核故障或断电落盘保证。进程内 `_volumes` 拒绝第二个 owner，跨进程独占依赖部署保证。
+确认成功前，完整批次已交给操作系统，不依赖 Python 缓冲在 close 时刷出。[真实 SIGKILL 测试](../tests/test_process_durability.py)覆盖接纳和结果确认后未 close 即强杀，重新打开保留原输入和已完成结果。当前没有逐提交 `fsync()`，该证据不扩大为内核故障或断电落盘保证。OS 文件锁在 SIGKILL 后由系统回收，后续 owner 仍须显式恢复。
 
 ## HTTP、模型与工具适配
 
 [http.py](../src/solaris_agent/http.py) 的 `create_http_app(core, authenticate)` 返回 `aiohttp.web.Application`，同一 SDK 承担所有资源行为。它不是 ASGI 应用，当前没有 FastAPI、Starlette 或 Uvicorn 集成。认证属于 HTTP 宿主回调，授权属于 core；HTTP 本文和路径解析、状态码、SSE 心跳及断连清理由适配器管理。
 
-`Session.watch()` 是异步生成器，使用容量 32 的 `asyncio.Queue` 保存提交时的事件快照，每次交付重新检查读取权，慢观察者结束后可按共同合同重连。HTTP 在首事件和权限检查完成后才发 SSE headers，心跳重新认证及检查读取权；连接结束时关闭生成器，释放观察器。取消本地 `wait()` 或观察任务不调用业务 `abort()`。
+`Session.watch()` 不给 `request_id` 时观察 session，允许单独用 `conversation_id` 收窄；提供 `request_id` 时保持输入观察，两个 scope 互斥。session 观察以容量 32 的 `asyncio.Queue` 保存 Journal 提交派生的 `snapshot` / `activity` 和工具摘要事件，不维护 activity ledger；无观察者时提交路径不扫描 activity。每次交付重新检查读取权，慢观察者关闭后可重连并取得当前快照。HTTP 提供 `/activity` 与 `/events`，在 SSE 首事件前检查权限，心跳重新认证及检查读取权；连接结束时关闭生成器，释放观察器。loop activity 只投影当前活动轮；等待下一轮时保留最近完成轮，尚无任何轮时返回空列表。模型 request 状态使用 `pending/running/completed/failed/cancelled/unknown`；压缩替换 request 跟随实际替代 request 的 attempt/owner 状态。工具摘要只含原身份、状态、持久时间和 `SHA-256(rawArguments UTF-8)`，不交付参数或结果值。`startedAt` 在首次派发意图时与 attempt 一起持久化，安全重试沿用首次时间；旧记录或未派发调用没有该事实时为 `null`。`endedAt` 使用终止时间；工具返回 `isError=true` 时摘要状态为 `failed`。取消本地 `wait()` 或观察任务不调用业务 `abort()`。
+
+Chat Completions 的 `content` 和 `reasoning_content` 转成按到达顺序排列的 `text` / `reasoning` blocks；同一帧同时提供两者时先追加正文，再追加推理。相邻同类 block 合并，`text` 和消息 `content` 只包含正文。`reasoning`、summary、signature、encrypted 等其他字段不解释。已接纳结果和 assistant 历史保存 blocks，后续请求将 reasoning blocks 拼回 `assistant.reasoning_content`。协议 delta 形成请求 attempt 范围的内存预览，输入/session SSE 携带类型、block 索引和分片文本；重试、终止或关闭会清除预览，Journal 不保存 token 级日志。正文与推理共用每次响应 1 MiB 上限。
+
+`Session.response(request_ref)` 与 HTTP `/responses/:requestRef` 只读取已经接纳的完整响应，返回请求原模型、正文、stop 与 blocks；未提交响应返回 `response-not-found`。读取按原始 input、binding 和冻结 source history 重新检查当前 read 权限，不恢复模型或工具执行。历史 requestRef 可在 rewind 后从原 request/input 关系读取。
+
+响应正文仍通过原 requestRef 和既有 artifacts 机制保存。canonical response artifact 保存有序 `blocks`，有 provider toolCalls 时也保存原调用及原始 arguments；纯工具响应即使没有正文也保存。Request 的 `resultBody` 只记录引用、长度和 SHA-256，Journal 编码从 request result、assistant message 的 `content`/`blocks`/`toolCalls` 和 ToolCall 的 `rawArguments` 中省去重复副本。assistant message 和每个 call 都沿原 `responseRef` 还原，call 同时保留 provider call ID；校验逐项比较 request、assistant、conversation、turn、submission、name 与参数，不能用同 turn 的另一 request 或同值参数替代。逻辑 `Records` 在 hot 验证前保持完整结构，cold replay 校验 artifact 并还原原结构后再执行既有验证。普通 stop 响应不合成空 `toolCalls`，不改变下一次模型 payload。原始参数完成同步 `parse_arguments` 后固定在同 call 的 `prepared` 或 `preparedArtifact`，冷恢复直接使用该快照；大值复用 artifacts 并由事实分片读取。参数文件写失败沿 `storage-failed` 保存 `not-executed`，不伪装成参数错误或工具结果。正文 artifact 丢失或不匹配按 corrupt-session 处理；孤立文件不表示模型结果已提交。Journal 的 1 MiB 单批上限与模型输出上限保持不变。
+
+`Session.context(request_ref)` 与 HTTP `/context?requestRef=...` 从同一冻结 request/input 关系派生预算，读取保存的 estimate 与 payload 输出预留，并用该 input 的原 binding 解析模型窗口和 headroom。它不重算历史 prompt，不依赖 response 是否完成，也不读取累计 usage；未知 ref 与无效 HTTP query 分别返回 `request-not-found` 和 `invalid-context-scope`。
+
+`response()` 与 `context()` 在解析 ref 前先检查当前 session 的基础 read、owner 和句柄生命周期，再按原 input 与冻结 source history 检查请求材料。基础 read 被完全撤销时，已知和未知 ref 均返回同一授权拒绝；基础 read 通过后，未知 ref 仍为 404，原请求材料拒绝仍为 403。查询不恢复执行，也不借用后来请求的历史授权。
 
 [protocol.py](../src/solaris_agent/protocol.py) 的 `ChatCompletions` 在第一次派发时创建 `aiohttp.ClientSession`，后续请求复用实例内连接池。`TCPConnector(limit=0)` 不另外引入 aiohttp 的默认 100 连接总上限，派发容量由 core 现有 `Permits` 管理。headers 和 BYOK secret 逐请求提供，不设置共享认证；`DummyCookieJar` 禁用 cookie 存储，避免模型服务用 Set-Cookie 将认证状态带入另一主体的请求。每次 stream 只发一次 POST，并在响应异步上下文内解析增量 UTF-8、SSE、工具片段、结束原因和 usage。成功、错误和取消均退出响应上下文，释放连接。
 
@@ -70,17 +86,19 @@ Python SDK 将持久状态机放在一个 `asyncio` 事件循环中，由普通 
 
 ## 调查候选与已提交工具事实
 
-workflow / loop 的调查 role 用 `end` 保存 object JSON Schema。SDK 将它随 session 配置锁定，在创建调查时加入本机 `end` 定义和 system 完成约束，并自动将它加入 `modelTools`。该定义仅进入 `investigate()`；无工具 `request()` 仍返回 `text`。普通工具和 MCP 映射均不能注册保留名 `end`。配置缺失在调查派发前报 `missing-end-schema`，非法 schema 报 `invalid-end-schema`。
+workflow / loop 的具名 configuration 用 `end` 保存 object JSON Schema。SDK 将它随 session 配置锁定，在创建调查时加入本机 `end` 定义和 system 完成约束。该定义仅进入 `investigate()`；直接 `request()` 仍无工具并返回文本。普通工具和 MCP 映射均不能注册保留名 `end`。配置缺失在调查派发前报 `missing-end-schema`，非法 schema 报 `invalid-end-schema`。
 
-`_Stored.tool_spec()` 按所属 role 取得锁定 end schema，仍沿同一个参数校验、当前 tool 授权、额度、执行登记、证据和配对路径。整个 batch 接纳后先检查 end 独占条件；混合或多个 end 的每个调用均保存 `not-executed/end-exclusive-batch` 回执，任何处理器都不会派发。有效 end 证据及配对成功后，调查在持久提交锁内复查自身期限后，移除 batch 并保存 `{status: "completed", callRef}` 终态；下一次 advance 直接取得原候选，不再调用模型。`_validate()` 校验此 callRef 属于同一调查、turn 和 submission，且指向非错误证据和已成功配对的 end；闭合调用不能改写。
+`_Stored.tool_spec()` 按 `configurationKey` 取得锁定 end schema，仍沿同一个参数校验、当前 tool 授权、额度、执行登记、证据和配对路径。整个 batch 接纳后先检查 end 独占条件；混合或多个 end 的每个调用均保存 `not-executed/end-exclusive-batch` 回执，任何处理器都不会派发。有效 end 证据及配对成功后，调查在持久提交锁内复查自身期限后，移除 batch 并保存 `{status: "completed", callRef}` 终态；下一次 advance 直接取得原候选，不再调用模型。`_validate()` 校验此 callRef 属于同一调查、turn 和 submission，且指向非错误证据和已成功配对的 end；闭合调用不能改写。
 
 调查正常文本停止且不含工具调用时，`_Stored.investigate()` 保留完整 `request.result`，先检查当前授权与调查较早期限，再在存储锁内复查原 request/turn、epoch、停止和期限，将非空 assistant 正文、固定 system 反馈及清除 `turn.request` 同批保存。空正文不产生 assistant 历史。反馈使用模型已有的 system 消息，属于运行时完成约束，不登记外部输入或工具回执；它与其他历史一起进入完整预算及原阻塞压缩路径。恢复若只保存结果则完成原纠正批次，若已保存反馈则直接准备或复用下一冻结请求。后续循环沿原模型、工具和 deadline 限制推进，持续遗漏 end 由原预算结束，成功 end 仍立即终结调查。
 
 Python 调查结果是 `{status: "completed", ref, callRef, candidate}`；`candidate` 是 `ToolValue`，形状为 `{value: JSON}` 或 `{ref: {callRef, field, bytes, sha256}}`。`field` 为 `arguments` 或 `evidence`，end 候选使用后者。父流程通过同一 context 的 `tool_facts()` 读取工具事实，再自行 `save()` / `finish()`。这两个提交仍检查原 epoch、revision、授权和停止；调查成功本身不发布业务成功。
 
-[facts.py](../src/solaris_agent/facts.py) 只投影原 call 记录中已收尾的调用。配对提交把稳定 `commitSeq` 存回原记录，查询以该序号固定边界，没有工具账本或全历史快照。每项包含 `investigationRef`、`submissionId`、`callRef`、`name`、`outcome`、`commitSeq`，以及存在时的 `code`、已验证 `arguments`、`evidence`、`isError`。`outcome` 区分 `succeeded`、`failed`、`not-executed`、`cancelled`、`unknown`；失败原因来自结构化字段，不解析模型或错误文本。未配对的证据暂不作为公开事实，显式恢复仍沿原工具路径收尾。
+[facts.py](../src/solaris_agent/facts.py) 只投影原 call 记录中已收尾的调用。配对提交把稳定 `commitSeq` 存回原记录，查询以该序号固定边界，没有工具账本或全历史快照。workflow/loop 每项包含 `investigationRef` 与真实 `conversationId`；interactive 使用 `conversationId` 且不伪造 investigation ID，并都包含 `submissionId`、`callRef`、`name`、`outcome`、`commitSeq`，以及存在时的 `code`、已验证 `arguments`、`evidence`、`isError`。`outcome` 区分 `succeeded`、`failed`、`not-executed`、`cancelled`、`unknown`；失败原因来自结构化字段，不解析模型或错误文本。未配对的证据暂不作为公开事实，显式恢复仍沿原工具路径收尾。
 
-公开只读入口为 `Session.tool_facts(investigation_ref, request_id=..., until_commit=None, limit=50, max_bytes=65536, cursor=None)` 和 `Session.read_tool_value(investigation_ref, call_ref, field, request_id=..., until_commit=None, offset=0, max_bytes=8192)`。`WorkflowContext` 提供相同方法并自动绑定当前 request ID。调查引用必须属于该 session 的相应 submission；分页游标绑定 session、request、调查、原边界及最后 callRef。读取独立于 ready、模型、工具和 resume，终态重开也可读取。
+公开只读入口为 `Session.tool_facts(request_id=..., investigation_ref=...)` 和 `Session.read_tool_value(request_id=..., investigation_ref=..., call_ref=..., field=...)`；interactive 互斥地使用 `conversation_id` 替代 `investigation_ref`。`WorkflowContext` 提供相同调查方法并自动绑定当前 request ID。引用必须属于该 session 的原 input、turn 和 conversation；游标固定同一身份、输入、绑定、提交边界及最后 callRef。读取独立于 ready、模型、工具和 resume，终态重开也可读取。
+
+事实页和值读取在来源授权等待前后复用 session 基础 read 检查，并在返回前再次确认原 stored 对象仍可用。删除期间及删除后的旧句柄即使保留内存记录也不能返回空页、inline 值或 artifact 内容；同 ID 新建的 session 使用独立 stored 对象。
 
 事实页默认最多 50 项，允许 1–100 项；紧凑 UTF-8 JSON 完整页受 256–65536 字节限制。inline 上限为 `min(8192, maxModelOutputBytes)`，较小页会将 inline 值改为引用后再检查页预算，无法容纳元数据报 `fact-page-too-small`。大参数使用原 artifacts 存储，end 的大候选复用其参数附件作为证据；结果附件仍保留长度与 SHA-256。分段读取返回 `{text, nextOffset, done, bytes, sha256}`，text 是原 JSON 的 UTF-8 片段，可拼接后解码，单片最多 65536 字节且不切开字符。每次读取先检查知识来源，再逐调用检查该工具自己的 sources 与完整验证参数；附件 I/O 后再次检查，不因同 session、旧 ref 或原执行权限绕过当前 read 权。
 
@@ -96,10 +114,16 @@ Python 调查结果是 `{status: "completed", ref, callRef, candidate}`；`candi
 
 共同语义见 [conversation-delegation](../../openspec/specs/conversation-delegation/spec.md)。workflow/loop 的父调查和 interactive 主 conversation 通过同一套内建 `conversation_create/observe/cancel/message` ToolCall 协调。`delegation.py` 负责归属、出生权限、任务与消息；`core.py` 保留原调查循环、模型许可、工具事实和串行持久边界。没有独立工作流调度框架。
 
-每个 child 使用独立 asyncio Task 和停止 Event；`ContextVar` 绑定所属 conversation/turn，使局部失败只收尾自身子树。所有任务共享 session 的提交锁以及 server 的模型/外部工具许可。`observe(wait=True)` 挂起原工具调用，先取得变更 Event 再读持久状态；通知只负责唤醒。等待不占许可、不增加 attempt，也不新增 turn；父成功提交前以相同机制等待所属子项结束。
+每个 child 使用独立 asyncio Task 和停止 Event；`ContextVar` 绑定所属 conversation/turn，使局部失败只收尾自身子树。所有任务共享 session 的提交锁以及 server 的模型/外部工具许可。`observe(wait=True)` 挂起原工具调用，通知只负责唤醒，等待不占模型或外部工具许可，也不新增 turn。首次确实挂起时在原 ToolCall 记录一个 attempt；唤醒和显式恢复不重复计数。父成功提交前以相同机制等待所属子项结束。
+
+显式 observe 目标使用当前 session/input 和有效根归属核对，可包含兄弟或同树后代；省略 ID 仍是直属 children，cancel 继续限制在直属 child。`delegation.py` 在 `storage` 锁内从活动父子关系及当前 turn batch 中已派发、未完成的 `conversation_observe(wait=true)` call 派生依赖图。提交第一次阻塞等待与图检查在同一边界，若候选目标可沿图到达 caller（含自身）即返回带 `wait-cycle` 详情的普通 `wait-deadlock` 工具失败。等待边只来自原 ToolCall 的 attempts/evidence/outcome/prepared 和 batch，不维护边账本；消息、终态或工具完成使它自然消失。只有确实要挂起时才写 attempts=1 和首次 `startedAt`，恢复原调用不重复计数。等待释放 session lock、模型许可和外部工具许可，变更 Event 唤醒后再读记录并复核当前授权。
 
 创建批次同时保存父归属、稳定 key、generation、单次 turn、父期限、出生工具上限和原 ToolCall 回执。普通工具取父级可授予集合、目标声明与当前授权的交集；后续恢复不能扩张上限。达到 maxGeneration 时不拼装创建 schema/目标提示，调用路径在授权之后及提交锁内重查。maxChildren 在锁内按活动子项事实计算。
 
-send 将原 callRef 的独立 `inbox:` 接收事实与 accepted 工具证据同批保存，避免采样返回时旧 conversation 快照覆盖消息。inbox 的 sourceCallRefs 固定发送方闭合证据来源；接纳时用接收方出生工具上限检查，消费、后续模型执行和 ask 持续追溯当前读取权，防止有较多工具权限的 child 通过消息转交受限证据。消费将来源标记消息和 consumed 状态同批保存；终态也在同一锁内检查待收消息。公开 interactive 历史只投影 main 的消息，内部补充含 `senderConversationId`，不暴露 child 正文或 delta。传给模型时移除内部字段，正文保留来源与授权边界说明。
+send 将原 callRef 的独立 `inbox:` 接收事实与 accepted 工具证据同批保存，避免采样返回时旧 conversation 快照覆盖消息。inbox 的 sourceCallRefs 固定发送方闭合证据来源；接纳、消费和 ask 保留来源真实归属及当前 read 授权检查，来源工具名不要求位于接收方执行工具中。child 工具按其 channel 上限、目标配置、输入选择和当前授权独立计算。消费将来源标记消息和 consumed 状态同批保存；终态也在同一锁内检查待收消息。公开 interactive 历史只投影 main 的消息，内部补充含 `senderConversationId`，不暴露 child 正文或 delta。传给模型时移除内部字段，正文保留来源与授权边界说明。
 
 ask 冻结目标最近闭合边界的有效上下文，用独立无工具请求完成；目标即使正等待调用方也可回答。问答 request 归原发送方 submission/调查，purpose 为 `ask`，沿原模型许可、attempt 和 usage 投影；首次冻结问答同批扣发送方 modelCalls，恢复不重复扣额。原上下文的工具来源（包括已压缩来源与嵌套 ask）在读取及采用时重新授权，并受调用方出生工具上限限制。close 取消本地 Task，显式恢复从原创建事实、问答请求、未闭合工具和 inbox 继续。
+
+## 服务错误投影
+
+`ServiceError.details` 是已有错误和结果通路上的可选 JSON object，不另建诊断记录。HTTP pre-accept 错误、持久输入 stop/terminal、SSE `result.error`、`find_input()` 与冷重开投影同一 details；无字段时保留既有结构。工具级错误 details 与原 call 同批提交，并由 `tool_facts()` 从该 call 投影；模型回执仅在有 details 时改为结构化 JSON。授权拒绝处只构造有限且安全的约束信息，资源拒绝不暴露其他主体资源是否存在。

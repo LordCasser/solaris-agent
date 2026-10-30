@@ -82,10 +82,10 @@ function makeWorkflow(options: {
     name: 'research', version: '1', tools: ['lookup'],
     limits: { timeoutMs: 5000, requestTimeoutMs: 2000, toolTimeoutMs: 2000, headroomTokens: 0 },
     execute: {
-      roles: {
+      configurations: {
         investigator: {
           model: (provider.id + '/' + 'fake'), instructions: 'Investigate the question.',
-          end:{type:'object',properties:{text:{type:'string'}},required:['text']}, sampling: { maxOutputTokens: 256 }, tools: ['lookup'], modelTools: ['lookup'],
+          end:{type:'object',properties:{text:{type:'string'}},required:['text']}, sampling: { maxOutputTokens: 256 }, tools: ['lookup'],
         },
         writer: {
           model: (provider.id + '/' + 'fake'), instructions: 'Write from the adopted evidence.',
@@ -145,8 +145,8 @@ async function setup(t: test.TestContext, args: { schema?: ModelTool['parameters
     mcp: { url: mcp.url, tool: 'remote_lookup' },
   });
   const options: ServerOptions = {
-    dataDir, channels: [args.workflow ?? makeWorkflow({})], providers: [provider], implementationHash,
-    authorize: () => true, resolveCredential: () => 'unused', protocol: args.protocol, tools: [tool],
+    dataDir, channels: [args.workflow ?? makeWorkflow({})], providers: [provider], implementationHashes:{research:implementationHash},
+    authorize: () => true, resolveCredential: () => 'unused', protocol: args.protocol, registeredTools: [tool],
   };
   const core = await createAgentServer(options);
   t.after(async () => { await core.close(); await mcp.close(); await rm(dataDir, { recursive: true, force: true }); });

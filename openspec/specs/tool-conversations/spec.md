@@ -164,3 +164,135 @@ Conversation 主请求 SHALL 按完整输入估值、输出预留和安全余量
 #### Scenario: 证据已保存但调用尚未成功收尾
 - **WHEN** 结果证据已经提交，而配对回执未提交或最终按取消收尾
 - **THEN** 读取能够区分已有证据与调用成功，不能将该记录计作成功配对的工具事实
+
+### Requirement: 全局注册与分层工具选择
+SDK SHALL 提供全局用户 Tools/MCP 工具注册入口，公共配置称 registeredTools；各语言可采用惯用拼写。channel.tools SHALL 是该 channel 的用户工具上限，缺省为空。conversation.tools 省略 SHALL 继承 channel 全部用户工具，显式空集合 SHALL 禁用全部用户工具，显式列表 SHALL 与 channel 上限求交。全局注册本身不授予某个 conversation 调用权。未注册工具 SHALL 在装配时拒绝。MCP 继续按需安装并复用同一工具授权和证据执行路径。
+
+最终工具 SHALL 是有效用户工具和 SDK 按场景注入的系统工具。系统保留名不接受用户注册；end 与生命周期工具仍受原完成协议、target、代数和控制归属约束。公开 conversation 配置 SHALL 不再接纳 modelTools；实际请求仍冻结当时提供的 schema，模型伪造未提供工具不得执行。
+
+#### Scenario: 默认继承与显式空集合
+- **WHEN** channel 允许 A/B，conversation 分别省略 tools 或声明 tools=[]
+- **THEN** 前者可使用 A/B，后者无用户工具；适用的系统工具仍按原条件注入
+
+#### Scenario: conversation 选择超过 channel
+- **WHEN** 全局注册 A/B/C，channel 允许 A/B，conversation 选择 B/C
+- **THEN** 有效用户工具仅 B，C 不进入请求也不得执行
+
+#### Scenario: 无工具单次请求
+- **WHEN** generation 或 workflow 直接 request 使用模型
+- **THEN** 不因 channel 或其他 conversation 注册了工具而取得工具或创建 conversation
+
+### Requirement: 配置选择与工具执行上下文
+workflow SHALL 用 configurations 表达具名普通生成/调查配置，不定义独立 role 运行身份；持久执行选择 SHALL 可由 configurationKey 定位。工具执行上下文 SHALL 包含 configurationKey、generation、parentConversationId（根为 null），以及已有 session/conversation/turn/call 标识；这些信息不替代当前授权。
+
+#### Scenario: 根与 child 执行同一注册工具
+- **WHEN** 工具分别在根和 child 中执行
+- **THEN** 上下文反映各自真实配置和归属，wrapper 不需依赖 role 字符串辨认执行位置
+
+### Requirement: 活动中的工具调用摘要
+
+活动投影 SHALL 从原工具调用及回执事实派生工具状态，至少能表达 `not-executed`、`running`、`completed`、`failed`、`cancelled` 与 `unknown`。摘要可返回 callRef、工具名、状态、已提交时间及参数摘要，但 SHALL NOT 将工具参数或结果值内嵌在活动/SSE 事件中。完整工具值 SHALL 仅通过既有 `read_tool_value` 路径交付并逐次检查当前授权。
+
+#### Scenario: 工具未实际派发
+- **WHEN** 调用已被拒绝或配对为未执行，且没有外部执行证据
+- **THEN** 活动显示 `not-executed`，不能误报 running、completed 或 unknown
+
+#### Scenario: 外部执行结果不确定
+- **WHEN** 工具可能已执行，但中断前没有保存结果证据
+- **THEN** 活动显示 `unknown`，不得猜测为确定成功或确定未执行
+
+#### Scenario: 工具执行中及完成
+- **WHEN** 派发已持久记录，随后工具结果与配对回执已提交
+- **THEN** 活动按已提交事实依次呈现 running 和 completed，摘要不包含参数/结果值
+
+#### Scenario: 调用方读取完整工具值
+- **WHEN** 调用方通过 `read_tool_value` 请求相应参数或结果且当前权限成立
+- **THEN** 服务只返回被授权读取的值；失权时拒绝读取，即使活动摘要已可见
+
+### Requirement: Interactive 工具事实按真实会话读取
+
+既有工具事实与值读取 SHALL 支持 interactive 的 `{requestId,conversationId}` scope，workflow 保留 `{requestId,investigationRef}`；两个选择互斥。事实 SHALL 包含真实 conversationId，workflow 保留真实 investigationRef，interactive 不伪造调查身份。原 input/turn、conversation、callRef 与提交截点共同固定读取范围；游标不得跨 scope。权限 SHALL 从原输入绑定解析材料及工具来源，并检查当前 read 权限，不要求旧工具仍注册为可执行工具。
+
+#### Scenario: 读取旧 turn 的工具事实
+- **WHEN** 同一主 conversation 已进入新 turn 或已 rebind，调用方按旧 requestId 与 conversationId 查询
+- **THEN** 返回旧 turn 的原工具事实，不混入新 turn、新绑定或其他 child 的调用
+
+#### Scenario: 使用另一 scope 的 callRef 或游标
+- **WHEN** 调用方把其他 input/conversation 的 callRef 或游标提交到当前工具值读取
+- **THEN** 服务拒绝跨范围读取，不交付该工具参数或结果
+
+### Requirement: 单次请求预算快照
+
+服务 SHALL 允许按 requestRef 只读获得该冻结请求所用模型的 `contextTokens`（窗口）、`estimatedInputTokens`、`reservedOutputTokens`、`headroomTokens` 及 `remainingInputTokens`。输入值 SHALL 从该 request 的实际模型身份、序列化 payload、工具定义及既有预算估算规则派生，而非 session 累计 usage。响应 SHALL 为 `{sessionId,requestRef,commitSeq,model,contextTokens,estimatedInputTokens,reservedOutputTokens,headroomTokens,remainingInputTokens}`，未知数值为 null。`remainingInputTokens` SHALL 为已知预算差额与零的较大值；无冻结请求时不得借用其他请求的数值。`estimatedInputTokens` SHALL 明确为估值。HTTP SHALL 提供 `GET /channels/:channel/sessions/:sessionId/context?requestRef=...`。窗口未知时 SHALL 返回未知，不得猜测默认值。该读取 SHALL 不采样模型、不压缩、不写账本且不改变工作状态。
+
+#### Scenario: 冻结请求具有已知预算
+- **WHEN** 调用方查询一个已冻结且 model 窗口已配置的 request
+- **THEN** 服务按该 request 的具体模型和 payload 返回窗口、估值、输出预留、headroom 和剩余输入预算
+
+#### Scenario: 实际 usage 与估值不同
+- **WHEN** provider 最终报告的 prompt usage 与预算估值不相等
+- **THEN** context budget 仍表示冻结 request 的估算值，provider usage 仍由原用量合同表达，两者不互相覆盖
+
+#### Scenario: 模型窗口未知
+- **WHEN** request 使用的模型没有已配置的 context window
+- **THEN** 服务将窗口及依赖它的余量表达为未知，不借用其他 model 或硬编码默认值
+
+#### Scenario: 同 session 存在不同冻结请求
+- **WHEN** session 有历史 request、retry 或摘要后新 request
+- **THEN** 每个 requestRef 查询仅返回该 request 自己的模型与 payload 预算，不使用后续输入或替代请求覆盖旧视图
+
+#### Scenario: 只读查询
+- **WHEN** 调用方查询预算视图
+- **THEN** 服务不发送模型请求、不触发压缩、不追加 Journal 记录，也不修改 frozen payload 或 usage
+
+### Requirement: 工具事实范围和真实身份
+
+interactive 事实读取 SHALL 支持正常完成的主 conversation 和原输入所属 child；child 使用自身 turn 和真实父子归属，不要求其 turnId 与主输入相等。所有返回事实 SHALL 含真实 conversationId；workflow 另含 investigationRef，query scope 仍互斥。跨原输入/turn、未获准目标和跨 scope cursor SHALL 拒绝。
+
+#### Scenario: 已完成 child 查询
+- **WHEN** interactive child 正常完成且原调用方具备当前读取权
+- **THEN** 原 requestId/conversationId 可读取 child 的工具事实及值，并保留自身 turn/call 范围
+
+#### Scenario: workflow 事实关联活动
+- **WHEN** 查询获准 workflow investigation 的工具事实
+- **THEN** 每项同时含真实 conversationId 和 investigationRef，可与工具事件关联
+
+### Requirement: 事实句柄永久失效
+
+删除后旧句柄 SHALL 不能交付工具事实、inline 值、artifact 值或空页。读取 SHALL 在异步授权等待前后及交付前复核旧对象可用性，不能从同 ID 新对象取得数据。server/session close 的原观察失效合同 SHALL 同样适用。
+
+#### Scenario: 删除完成后读取旧证据
+- **WHEN** 删除空闲 session 完成后通过原 Session 查询工具事实或值
+- **THEN** 返回句柄不可用错误，不返回保留在内存中的证据
+
+#### Scenario: 授权等待期间删除并重建
+- **WHEN** 旧读取在授权等待期间跨过删除及同 ID 显式重建
+- **THEN** 旧读取失败，新 session 的数据不受影响
+
+### Requirement: 工具参数唯一持久事实
+
+模型toolCalls及其原始arguments SHALL 作为原请求的一份不可变事实保存；消息、执行调用、计数和终态更新 SHALL 引用原事实，不因参数重复造成合法响应的record-too-large。恢复 SHALL 保留原provider调用身份、原callRef及工具配对。解析后的执行参数 SHALL 固定为独立快照，不因重启、实现变化或参数同值而重新parse或换来源。
+
+#### Scenario: 大参数与最大范围内的输入合批
+- **WHEN** 48,000字节输入收到合法单工具响应，参数blob分别为200,000、490,000和520,000字节，完整默认SSE低于512KiB且无更早停止
+- **THEN** 三语言均完成，原工具只执行一次、模型共两次，原事实及值分片正确，所有Journal批次仍不超过1MiB
+
+#### Scenario: 转义和多工具调用
+- **WHEN** 原协议限制内的响应包含需要JSON转义的参数或多个provider调用
+- **THEN** 历史、工具执行、事实读取与冷恢复保留每个原调用及参数，不交叉配对或因重复编码超限
+
+#### Scenario: 原结果已提交但工具批次未提交
+- **WHEN** 模型工具结果已持久保存，后续工具批次部分写入便中断
+- **THEN** 冷恢复采用原模型结果建立原工具批次，不重采样，不从孤立文件补成成功，不重复外部工具
+
+#### Scenario: 已解析参数后关闭并恢复
+- **WHEN** 执行参数快照已保存，派发前关闭，随后显式恢复
+- **THEN** 使用原参数和原callRef，不重跑parseArguments，当前授权和原安全重放规则仍适用
+
+#### Scenario: 参数文件写入失败
+- **WHEN** 参数内容文件写入失败且Journal仍可用、没有更早停止
+- **THEN** 记录真实storage-failed和未执行事实，不伪装参数校验错误、模型网络重试或工具已执行；Journal自身追加不明仍停止派发并等待明确恢复
+
+#### Scenario: parse扩展后的参数超过存储上限
+- **WHEN** 合法原始参数经parseArguments转换后，序列化执行参数超过既有maxArtifactBytes
+- **THEN** 三语言均记录tool-arguments-too-large和未执行事实，不写入超限参数文件，也不派发工具

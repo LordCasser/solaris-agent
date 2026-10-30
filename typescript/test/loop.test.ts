@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {join} from 'node:path';
 import {setImmediate} from 'node:timers/promises';
 import {defineLoopChannel, defineTool, ModelError} from '../src/index.js';
 import type {LoopConfig, Json} from '../src/index.js';
@@ -20,7 +22,7 @@ const inputs=(records:Map<string,any>)=>[...records].filter(([k])=>/^l:[^:]+:inp
 test('fixed cadence isolates inputs, keys, model contexts and usage; repeated resume does not skip a tick',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:anchor});
   const contexts:Json[]=[];
-  const f=await setup(t,{channels:[loop({execute:{roles:{analyst:role},initial:()=>null,async advance(_,ctx){
+  const f=await setup(t,{channels:[loop({execute:{configurations:{analyst:role},initial:()=>null,async advance(_,ctx){
     const answer=await ctx.request('report','analyst',`${ctx.input} at ${ctx.scheduledAt}`);
     if(answer.status==='completed')await ctx.finish(answer.text);
   }}})],protocol:{async *stream(r){contexts.push(r.payload as unknown as Json);yield {type:'result',stop:'stop',text:'answer',usage:{input:5,output:2}};}}});
@@ -40,6 +42,22 @@ test('fixed cadence isolates inputs, keys, model contexts and usage; repeated re
   assert.equal([...records.keys()].filter(k=>k.includes(':attempt:')).length,2);
   assert.equal((await session.submit({requestId:list[1].requestId,content:'ignored'})).created,false);
   await session.abort();
+});
+
+test('loop-prefixed large model response survives cold replay without exceeding a journal row',async t=>{
+  const text='\\\n汉'.repeat(120_000);
+  const configured=loop({intervalMs:100_000,execute:{configurations:{analyst:role},initial:()=>null,async advance(_,ctx){const result=await ctx.request('large','analyst','large response');if(result.status==='completed')await ctx.finish('saved');}}});
+  const f=await setup(t,{channels:[configured],protocol:{async *stream(){yield {type:'result',text:'visible',blocks:[{type:'reasoning',text},{type:'text',text:'visible'}],stop:'stop'};}}});
+  const s=await f.create(),accepted=await s.submit({requestId:'large',content:'task'});
+  assert.equal((await accepted.wait()).status,'completed');
+  const ref=(await s.activity()).requests[0].requestRef;
+  assert.equal((await s.response(ref)).text,'visible');
+  const rows=(await readFile(join(f.dataDir,'investigation','sessions',s.sessionId,'main.jsonl'),'utf8')).trim().split('\n');
+  assert.ok(rows.every(line=>Buffer.byteLength(line+'\n')<=1024*1024));
+  await f.core.close();const core=await f.open({channels:[configured]});await core.recover();
+  const reopened=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
+  assert.equal((await reopened.response(ref)).text,'visible');
+  await core.close();
 });
 
 test('long work never overlaps, skips busy ticks and continues on the original grid',async t=>{
@@ -81,7 +99,7 @@ test('cancel wins against a trigger waiting for authorization and cannot be undo
 
 test('cancel after admission stops the active child and rejects late completion',async t=>{
   let entered=false;const gate=deferred();
-  const f=await setup(t,{channels:[loop({intervalMs:100_000,execute:{roles:{analyst:role},initial:()=>null,async advance(_,ctx){
+  const f=await setup(t,{channels:[loop({intervalMs:100_000,execute:{configurations:{analyst:role},initial:()=>null,async advance(_,ctx){
     const result=await ctx.investigate('child','analyst','fixed');if(result.status==='completed')await ctx.finish('value' in result.candidate?(result.candidate.value as {text:string}).text:'');
   }}})],protocol:{async *stream(){entered=true;await gate.promise;yield {type:'result',stop:'stop',text:'late'};}}});
   const s=await f.create();const receipt=await s.submit({requestId:'start',content:'fixed'});await until(()=>entered);
@@ -95,7 +113,7 @@ test('cancel after admission stops the active child and rejects late completion'
 test('ordinary failed rounds continue but authorization blocks future dispatch until explicit resume',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:anchor});
   let allowed:boolean|'unknown'=true,requests=0;
-  const f=await setup(t,{channels:[loop({execute:{roles:{analyst:role},initial:()=>null,async advance(_,ctx){const r=await ctx.request('r','analyst','fixed');if(r.status==='completed')await ctx.finish(r.text);}}})],
+  const f=await setup(t,{channels:[loop({execute:{configurations:{analyst:role},initial:()=>null,async advance(_,ctx){const r=await ctx.request('r','analyst','fixed');if(r.status==='completed')await ctx.finish(r.text);}}})],
     authorize:a=>a.action==='execute'?allowed:true,protocol:{async *stream(){requests++;if(requests===1)throw new ModelError('bad-model');yield {type:'result',stop:'stop',text:'ok'};}}});
   const s=await f.create();assert.equal((await (await s.submit({requestId:'start',content:'fixed'})).wait()).status,'failed');
   await until(async()=>!(await f.core.sessions.get(`investigation/${s.sessionId}`))!.job);
@@ -111,7 +129,7 @@ test('revocation and an active deadline preserve the schedule block; ended input
   t.mock.timers.enable({apis:['Date','setTimeout'],now:anchor});
   let allow:boolean|'unknown'=true,started=false;
   const gate=deferred();
-  const f=await setup(t,{channels:[loop({limits:{timeoutMs:500,requestTimeoutMs:400},execute:{roles:{analyst:role},initial:()=>null,async advance(_,ctx){const r=await ctx.request('r','analyst','fixed');if(r.status==='completed')await ctx.finish(r.text);}}})],
+  const f=await setup(t,{channels:[loop({limits:{timeoutMs:500,requestTimeoutMs:400},execute:{configurations:{analyst:role},initial:()=>null,async advance(_,ctx){const r=await ctx.request('r','analyst','fixed');if(r.status==='completed')await ctx.finish(r.text);}}})],
     authorize:a=>a.action==='execute'?allow:true,protocol:{async *stream(){started=true;await gate.promise;yield {type:'result',stop:'stop',text:'ok'};}}});
   const s=await f.create();const first=await s.submit({requestId:'start',content:'fixed'});await until(()=>started);
   allow='unknown';gate.resolve();await until(async()=> (await s.view()).loop?.status==='blocked');
@@ -133,9 +151,9 @@ test('later initialization errors block without partial input; first failure doe
 
 test('current and historical rounds authorize their own retained evidence',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:anchor});let denied='';
-  const f=await setup(t,{channels:[loop({tools:['query'],execute:{roles:{analyst:{...role,tools:['query']}},initial:()=>null,async advance(_,ctx){
+  const f=await setup(t,{channels:[loop({tools:['query'],execute:{configurations:{analyst:{...role,tools:['query']}},initial:()=>null,async advance(_,ctx){
     const r=await ctx.investigate('child','analyst',String(ctx.scheduledAt));if(r.status==='completed')await ctx.finish(('value' in r.candidate?(r.candidate.value as {text:string}).text:''));
-  }}})],tools:[defineTool(query())],authorize:a=>!(a.action==='read'&&a.tool?.arguments&& (a.tool.arguments as {caseId:string}).caseId===denied),protocol:{async *stream(r){
+  }}})],registeredTools:[defineTool(query())],authorize:a=>!(a.action==='read'&&a.tool?.arguments&& (a.tool.arguments as {caseId:string}).caseId===denied),protocol:{async *stream(r){
     if(r.payload.messages.some(m=>m.role==='tool')){yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'end',name:'end',arguments:'{"text":"done"}'}]};return;}
     const material=r.payload.messages.at(-1)!.content;
     yield {type:'result',stop:'tools',text:'',toolCalls:[{id:'x',name:'query',arguments:JSON.stringify({caseId:material})}]};
@@ -189,7 +207,7 @@ test('scheduled admission already writing is cancelled in the same journal befor
 test('confirmed revocation ends the round and only explicit resume permits a future round',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:anchor});
   const gate=deferred();let allow=true,started=false;
-  const f=await setup(t,{channels:[loop({execute:{roles:{analyst:role},initial:()=>null,async advance(_,ctx){const r=await ctx.request('r','analyst','fixed');if(r.status==='completed')await ctx.finish(r.text);}}})],
+  const f=await setup(t,{channels:[loop({execute:{configurations:{analyst:role},initial:()=>null,async advance(_,ctx){const r=await ctx.request('r','analyst','fixed');if(r.status==='completed')await ctx.finish(r.text);}}})],
     authorize:a=>a.action!=='execute'||allow,protocol:{async *stream(){started=true;await gate.promise;yield {type:'result',stop:'stop',text:'ok'};}}});
   const s=await f.create(),first=await s.submit({requestId:'start',content:'fixed'});await until(()=>started);allow=false;gate.resolve();
   assert.deepEqual(await first.wait(),{status:'failed',code:'authorization-revoked'});assert.equal((await s.view()).loop?.status,'blocked');
@@ -202,7 +220,7 @@ test('confirmed revocation ends the round and only explicit resume permits a fut
 test('usage includes every loop round while requestId binds reused investigation references',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:anchor});
   let samples=0;
-  const f=await setup(t,{channels:[loop({execute:{roles:{analyst:role},initial:()=>null,async advance(_,ctx){
+  const f=await setup(t,{channels:[loop({execute:{configurations:{analyst:role},initial:()=>null,async advance(_,ctx){
     const answer=await ctx.investigate('scan','analyst','fixed');if(answer.status==='completed')await ctx.finish('done');
   }}})],protocol:{async *stream(){samples++;yield {type:'result',stop:'tools',text:'',toolCalls:[{id:`end-${samples}`,name:'end',arguments:'{"text":"answer"}'}],usage:{input:samples===1?100:900,output:10,...(samples===1?{cacheRead:90}:{})},finalFields:samples===1?['input','output','cacheRead']:['input','output']};}}});
   const session=await f.create();await(await session.submit({requestId:'start',content:'fixed'})).wait();

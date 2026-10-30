@@ -80,10 +80,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         server = await within(create_agent_server(
             data_dir=data_dir or self.data_dir,
             channels=channels or [generation()],
-            providers=providers or [PROVIDER], implementation_hash=HASH,
+            providers=providers or [PROVIDER], implementation_hashes={channel.name: HASH for channel in channels or [generation()]},
             authorize=authorize or (lambda _access: True),
             resolve_credential=lambda _owner, _ref: "test-secret",
-            protocol=protocol or immediate(), tools=tools,
+            protocol=protocol or immediate(), registered_tools=tools,
         ))
         self.servers.append(server)
         return server
@@ -93,6 +93,42 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def finish(self, receipt):
         return await within(receipt.wait())
+
+    async def test_reasoning_and_body_share_the_visible_output_limit(self):
+        async def stream(_request):
+            yield {"type": "delta", "kind": "text", "text": "t" * (600 * 1024)}
+            yield {"type": "delta", "kind": "reasoning", "text": "r" * (500 * 1024)}
+            yield {"type": "result", "text": "t" * (600 * 1024), "stop": "stop"}
+
+        server = await self.open_server(channels=[chat()], protocol=Protocol(stream))
+        session = await self.create(server, "chat")
+        receipt = await session.submit(branch_id=session._stored.records["current"]["branchId"],
+                                       request_id="limited", content="hello")
+        result = await self.finish(receipt)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(session._stored.input("limited")["terminal"]["code"], "output-too-large")
+        self.assertEqual(session._stored.partials, {})
+        self.assertFalse(session._stored.records["request:" + next(
+            request["requestRef"] for key, request in session._stored.records.items()
+            if key.startswith("request:") and request.get("owner", {}).get("submissionId") == session._stored.input("limited")["submissionId"]
+        )].get("result"))
+
+    async def test_custom_protocol_reasoning_delta_falls_back_to_accumulated_blocks(self):
+        async def stream(_request):
+            yield {"type": "delta", "kind": "reasoning", "text": "check source"}
+            yield {"type": "delta", "kind": "text", "text": "answer"}
+            yield {"type": "result", "text": "answer", "stop": "stop"}
+
+        server = await self.open_server(channels=[chat()], protocol=Protocol(stream))
+        session = await self.create(server, "chat")
+        receipt = await session.submit(branch_id=session._stored.records["current"]["branchId"],
+                                       request_id="typed", content="hello")
+        self.assertEqual((await self.finish(receipt))["status"], "completed")
+        request_ref = (await session.activity())["requests"][0]["requestRef"]
+        expected = [{"type": "reasoning", "text": "check source"}, {"type": "text", "text": "answer"}]
+        self.assertEqual((await session.response(request_ref))["blocks"], expected)
+        message = next(item for item in (await session.messages())["items"] if item["role"] == "assistant")
+        self.assertEqual(message["blocks"], expected)
 
     async def test_generation_idempotency_conflict_and_output_validation(self):
         calls = 0
@@ -544,7 +580,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 await context.finish("done")
 
         channel = define_workflow_channel(
-            name="flow", version="1", roles={}, initial=lambda _value: {"stage": 0}, advance=advance,
+            name="flow", version="1", configurations={}, initial=lambda _value: {"stage": 0}, advance=advance,
             read_output=lambda text, _value: {"text": text},
             configuration={"knowledge": {"directory": str(root)}},
         )
@@ -728,7 +764,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 await context.finish(result["text"])
 
         channel = define_workflow_channel(
-            name="flow", version="1", roles={"task": {**ROLE, "model": "model/text"}},
+            name="flow", version="1", configurations={"task": {**ROLE, "model": "model/text"}},
             initial=lambda _value: {}, advance=advance, read_output=lambda text, _value: {"text": text},
             configuration={"conversations": {"task": {"model": ["model/text", "model/new"]}}},
         )
@@ -844,7 +880,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         workflow = define_workflow_channel(
             name="workflow", version="1", tools=["lookup"],
-            roles={"analyst": {**ROLE, "tools": ["lookup"], "end": {"type": "object", "properties": {"report": {"type": "string"}}, "required": ["report"]}}, "reporter": ROLE},
+            configurations={"analyst": {**ROLE, "tools": ["lookup"], "end": {"type": "object", "properties": {"report": {"type": "string"}}, "required": ["report"]}}, "reporter": ROLE},
             initial=lambda _value: {"phase": 0}, progress=lambda cp: {"phase": cp["phase"]},
             parse_input=lambda value: value,
             advance=advance, read_output=lambda text, _input: {"report": text},
@@ -935,7 +971,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await context.finish("done")
 
         loop = define_loop_channel(name="ticker", version="1", interval_ms=interval,
-                                   roles={}, initial=lambda value: value, advance=advance,
+                                   configurations={}, initial=lambda value: value, advance=advance,
                                    read_output=lambda text, _value: {"text": text})
         server = await self.open_server(channels=[loop])
         session = await self.create(server, "ticker")

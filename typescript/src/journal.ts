@@ -8,6 +8,8 @@ import { freeze, json, ServiceError, validRequest, validSession } from './util.j
 import { releaseRecordValidation } from './record-validation.js';
 import { RecordTree } from './record-tree.js';
 import { indexHistory } from './history.js';
+import { readArtifact } from './artifacts.js';
+import { encodeResponseChanges, hydrateResponseChange } from './response-codec.js';
 import type { BranchHead, SafePoint, RewindReceipt } from './types.js';
 
 export type Change = { id: string; value: unknown };
@@ -97,9 +99,18 @@ function apply(state:State,row:Row,validate?:Validate,create=false){
   state.usage=indexUsage(state.usage,state.records,records,row.changes);
   state.records=records;state.version=version;state.seq=row.seq;
 }
-function decodeLog(bytes:Buffer,validate?:Validate){
+async function decodeLog(bytes:Buffer,directory:string,validate?:Validate){
   const completeBytes=bytes.lastIndexOf(0x0a)+1,state=empty();
-  try{const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,completeBytes));if(text)for(const line of text.slice(0,-1).split('\n'))apply(state,JSON.parse(line),validate);validate?.(state.records);}
+  try{
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,completeBytes));
+    if(text)for(const line of text.slice(0,-1).split('\n')){
+      const row=JSON.parse(line) as Row;
+      const changes=[];
+      for(const change of row.changes)changes.push({...change,value:await hydrateResponseChange(directory,change.id,change.value,state.records,readArtifact)});
+      apply(state,{...row,changes},validate);
+    }
+    validate?.(state.records);
+  }
   catch{throw corrupt();}
   return {...state,completeBytes};
 }
@@ -110,6 +121,7 @@ export class Journal {
   private tail: Promise<void> = Promise.resolve();
   private isFaulted = false;
   private closed = false;
+  private sealed = false;
 
   private constructor(private readonly file: string, private readonly validate?: Validate) {}
 
@@ -121,7 +133,7 @@ export class Journal {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return journal;
       throw storageFailure();
     }
-    const loaded = decodeLog(bytes, validate);
+    const loaded = await decodeLog(bytes,dirname(file), validate);
     journal.state=loaded;
     return journal;
   }
@@ -130,6 +142,7 @@ export class Journal {
   get seq(): number { return this.state.seq; }
   usageSnapshot(){return {facts:this.state.usage,commitSeq:this.state.seq};}
   get isClosed(){return this.closed;}
+  seal():void{this.sealed=true;}
   get branch():BranchHead|undefined{return this.state.current;}
   get branches(){return this.state.branches as ReadonlyMap<string,Branch>;}
   receipt(operationId:string){return this.state.receipts.get(operationId);}
@@ -157,7 +170,7 @@ export class Journal {
 
   async repairTail(): Promise<void> {
     return this.enqueue(async () => {
-      if (this.closed) throw failure('session-closed', 503);
+      if (this.closed||this.sealed) throw failure('session-closed', 503);
       if (this.isFaulted) throw storageFailure();
       if (this.handle) return;
       try {
@@ -165,7 +178,7 @@ export class Journal {
         const handle = await openFile(this.file, 'a+');
         this.handle = handle;
         const bytes = await readFile(this.file);
-        const loaded = decodeLog(bytes, this.validate);
+        const loaded = await decodeLog(bytes,dirname(this.file), this.validate);
         if (loaded.completeBytes !== bytes.length) await handle.truncate(loaded.completeBytes);
         this.state=loaded;
       } catch (error) {
@@ -184,7 +197,7 @@ export class Journal {
 
   async commit(make: (records: ReadonlyMap<string, unknown>) => Change[], options:{rewind?:Rewind}={}): Promise<number> {
     return this.enqueue(async () => {
-      if (this.closed) throw failure('session-closed', 503);
+      if (this.closed||this.sealed) throw failure('session-closed', 503);
       if (this.isFaulted) throw storageFailure();
       if (!this.handle) throw failure('session-paused', 503);
 
@@ -211,7 +224,8 @@ export class Journal {
       // Prepare only newly copied index paths. Publication follows the complete write.
       const candidate:State={...this.state};
       apply(candidate,row,this.validate,true);
-      const bytes=Buffer.from(JSON.stringify(row)+'\n','utf8');
+      const persisted={...row,changes:encodeResponseChanges(row.changes,this.state.records)};
+      const bytes=Buffer.from(JSON.stringify(persisted)+'\n','utf8');
       if (bytes.length > MAX_RECORD_BYTES) throw failure('record-too-large', 413);
 
       try {

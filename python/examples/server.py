@@ -57,12 +57,12 @@ async def main():
         data_dir=os.environ.get("SOLARIS_DATA_DIR", "data"),
         channels=[channel],
         providers=[provider],
-        implementation_hash=hash_artifacts([
+        implementation_hashes={"text": hash_artifacts([
             PYTHON_DIR / "src",
             Path(__file__),
             PYTHON_DIR / "pyproject.toml",
             PYTHON_DIR / "uv.lock",
-        ]),
+        ])},
         authorize=lambda access: (
             access["principal"].get("namespace") == PRINCIPAL["namespace"]
             and access["principal"].get("id") == PRINCIPAL["id"]
@@ -82,7 +82,9 @@ async def main():
             return PRINCIPAL
         return None
 
-    runner = web.AppRunner(create_http_app(core, authenticate))
+    app = create_http_app(core, authenticate)
+    app.on_shutdown.append(lambda _: core.close())
+    runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, os.environ.get("HOST", "0.0.0.0"), int(os.environ.get("PORT", "3000")))
     try:

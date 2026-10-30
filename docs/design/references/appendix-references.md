@@ -38,7 +38,7 @@
 - [S8 · ToolTask](https://github.com/earendil-works/pi/blob/9a3ca68bda4db67efc506ec114bffe64635e8569/packages/durable/src/harness/tool.ts)：107–198 行是正常执行与恢复；恢复要求已存和当前 replay 均为 safe，跳过 beforeTool 后调用执行函数；385–424 行说明 execute 异常进入 failed 路径。
 - [T3 · 工具测试](https://github.com/earendil-works/pi/blob/9a3ca68bda4db67efc506ec114bffe64635e8569/packages/durable/test/harness-tools.test.ts)：包含参数处理、所选扩展 hook、工具异常和取消时的持久输出行为；它不是 Solaris 授权正确性的测试。
 
-对应决定：借鉴工具包装机制；业务权限、必需包装覆盖和恢复后的撤权检查由 Solaris 负责。Solaris 只保留 tools 上限与 modelTools 子集，不采用 callers 和同名字段变义。
+对应决定：借鉴工具包装机制；业务权限、必需包装覆盖和恢复后的撤权检查由 Solaris 负责。Solaris 使用全局 registeredTools 注册、channel.tools 上限及 conversation.tools 选择，单一有效工具集合同时约束 schema 与执行，不提供独立 modelTools。子项能力不与父方执行集合求交，材料来源另按 read 权限检查；不采用 callers 和同名字段变义。
 
 ### A.2.4 子对话与固定流程
 

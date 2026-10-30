@@ -8,9 +8,9 @@ channel 可以启用同 session 内调查 conversation 之间的 ask/send。默�
 
 workflow 调查与 interactive 主对话使用同一 delegation 配置；loop 复用 workflow。generation 不接受该配置；plannedInvestigation 的 planner/reporter 仍无工具。workflow 入口没有 conversationId，不能作为通信目标；通信只发生在实际创建的角色及委派对话之间。通信不赋予新的委派权限。有限递归由第 5.2 节的 generation 限制控制。
 
-SDK 在配置 delegation 时自动提供 conversation_message，mode 只有 ask/send；调用来源取当前工具调用和 conversation，不接受模型自报 sender、channel 或 session。该名称由系统保留，不能手工列入普通 tools/modelTools。它仍经过当前工具授权；无工具规划/报告角色不因同 session 而成为接收方。
+SDK 在配置 delegation 时自动提供 conversation_message，mode 只有 ask/send；调用来源取当前工具调用和 conversation，不接受模型自报 sender、channel 或 session。该名称由系统保留，不能手工列入普通 tools。它仍经过当前工具授权；无工具规划/报告角色不因同 session 而成为接收方。
 
-主对话、父子及兄弟调查对话可在同一有效归属树内通信。请求准备时只向创建/观测/取消暴露直接子项；ask/send 目标按当前来源权限和树归属检查。ask 可读取活动目标或已终结目标最近的闭合快照；send 只接纳到活动 turn，终态目标拒绝。目标身份来自现有 conversation/归属记录，不另建实例注册表或发现服务；同 session 不自动允许读取兄弟对话全文。
+主对话、父子及兄弟调查对话可在同一有效归属树内通信。创建和取消绑定直接子项；observe 的显式 ID 可以选择同输入、同一有效归属树的其他 conversation，省略时仍选择当前 turn 的直接 child。ask/send 目标按当前来源权限和树归属检查。ask 可读取活动目标或已终结目标最近的闭合快照；send 只接纳到活动 turn，终态目标拒绝。目标身份来自现有 conversation/归属记录，不另建实例注册表或发现服务；同 session 不自动允许读取兄弟对话全文。
 
 初始化锁定 delegation 的宿主上限、候选模板与相关角色配置。部署变更只影响新 session；宿主可按 [session-configuration](../../../openspec/specs/session-configuration/spec.md) 开放有限默认选择，输入接纳后父子树共同沿用该输入冻结的配置和当前授权。删除实际依赖的实现仍按第 4 章 blocked，不自动迁移。
 
@@ -64,7 +64,13 @@ send 与最终回答的竞争按第 5.1.2 节处理：先接纳消息则处理�
 
 ## 12.5 调度、场景与观察
 
-ask/send 不改变 child 创建归属。创建方仍监督原 child，兄弟通信不建立生命周期归属或通用等待边。ask 属于发送方工具批次，回答结束前该批次不闭合；send 的工具调用在持久接纳后结束，目标独立按既有调度继续。conversation observe(wait=true) 挂起原工具调用，仅当子项终结或内部消息到达等指定状态变化时唤醒；等待不采样、不轮询，不占模型或外部工具许可。服务只唤醒原等待，不复制 Grow 的完成后 auto-start synthetic turn；进程恢复仍由父级显式 resume。
+ask/send 不改变 child 创建归属。创建方仍监督原 child，兄弟通信不建立生命周期归属或通用等待边。ask 属于发送方工具批次，回答结束前该批次不闭合；send 的工具调用在持久接纳后结束，目标独立按既有调度继续。conversation observe(wait=true) 挂起原工具调用，仅当指定目标终结或调用方收到内部消息等指定状态变化时唤醒；等待不采样、不轮询，不占模型或外部工具许可。服务只唤醒原等待，不复制 Grow 的完成后 auto-start synthetic turn；进程恢复仍由父级显式 resume。
+
+显式等待复用 `conversation_observe({conversationIds:[id],wait:true})`；多个 ID 是 wait-any，仅等待下一步实际依赖。创建回执给出原 ID 的 wait 参数，固定指引在 observe 可用时说明：独立工作结束后使用该入口等待，不另建 sleep/task 占位或通过反复快照、模型请求轮询。即使最大代数隐藏 create，等待指引仍存在。返回的 completed 表示至少一个目标终结，失败/取消看 items.status；message 只表示等待被消息唤醒，不表示目标完成。正文仍经原 ask/来源授权取得。
+
+等待接纳与原 session 提交串行化。依赖图由活动 parent 到未终结 child 的收尾依赖，以及原未完成 observe(wait=true) 调用派生；候选目标若能沿依赖返回 caller，就返回 wait-deadlock 普通工具错误。子项等待祖先会与隐式收尾依赖成环；兄弟的相互等待也只接纳先到的一方。多目标集合中任何候选边都须无环，即使其余目标能独立完成。图节点绑定具体 turn，消息/终态/取消等解除阻塞后不保留陈旧边，不建立通用等待任务或持久边账本。
+
+首次挂起在原 ToolCall 保存 dispatch；恢复不增加 attempt 或子项。监听注册后重查条件，终态先持久提交再通知，唤醒后重新读事实；无关通知不能结束等待。等待不持锁或许可，仍沿 caller 原期限、取消和当前授权。宿主关闭清本地监听，显式恢复重建原调用；等待不启动其他 owner 的目标工作。
 
 | 场景 | 开启后的用途与限制 |
 |---|---|
@@ -77,7 +83,8 @@ ask/send 不改变 child 创建归属。创建方仍监督原 child，兄弟通�
 ## 12.6 验收
 
 - 开关关闭、generation 配置通信、跨 session/跨 channel、不可见目标或目标创建批次已被中断：拒绝新接纳，不创建记录或模型调用；不等取消逐个写到 child。
-- 父等待 child、child ask 父；兄弟互 ask；模型并发为 1：不形成主 turn 等待环，调用有界。
+- 父等待 child、child ask 父；兄弟互 ask/observe；模型并发为 1 时目标仍可推进。自等、祖先 join 环、两方/三方同时互等明确拒绝闭环，普通工具错误不停止目标。
+- 等待登记与目标终态并发、消息先到、完成先到、无关通知和关闭重开：只按原已提交事实返回，保留原 ToolCall/ID/期限，不轮询或创建新工作。
 - send 与最终回答并发：按提交顺序决定处理新消息或拒绝；不漏掉已接纳消息，也不重开已完成 child。
 - send 接纳后、工具响应前重启：返回原结果，不重复投递；消费提交后重启不重复追加历史。
 - ask 请求后重启：复用快照、期限和计数，已保存回答不重发；权限撤销阻止后续调用和结果读取。

@@ -47,6 +47,8 @@ AUDIT_EXPECTED = {
     "observeStatuses": ["completed"],
     "observeReasons": ["snapshot", "completed"],
     "narrowCreateError": "conversation-forbidden",
+    "narrowCreateDetails": {"constraint": "material-read", "sourceTool": "query",
+                            "hasSourceCallRef": True, "hasConversationId": True},
     "sendAccepted": True,
 }
 for mode in ("workflow", "interactive"):

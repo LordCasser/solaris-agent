@@ -201,7 +201,7 @@ pub(crate) fn validate_values(declaration: &Value, values: &Value, channel: &Val
     }
     if let Some(selected) = values.get("conversations").and_then(Value::as_object) {
         for (selector, selection) in selected {
-            let role = if let Some(role) = channel["roles"].get(selector) {
+            let role = if let Some(role) = channel["configurations"].get(selector) {
                 role
             } else if selector == "generate" && channel["generate"].is_object() {
                 &channel["generate"]
@@ -308,7 +308,7 @@ pub(crate) fn validate_declaration(declaration: &Value, channel: &Value, kind: &
             } else if let Some(target) = selector.strip_prefix("delegate:") {
                 channel["delegation"]["targets"].get(target).is_some()
             } else {
-                channel["roles"].get(selector).is_some()
+                channel["configurations"].get(selector).is_some()
                     || (kind == "interactive" && selector == "main")
             };
             if !valid_selector {
@@ -452,7 +452,7 @@ pub(crate) fn validate_effective(
 ) -> Result<()> {
     if let Some(conversations) = declaration.get("conversations").and_then(Value::as_object) {
         for (selector, options) in conversations {
-            let role = if let Some(role) = config["roles"].get(selector) {
+            let role = if let Some(role) = config["configurations"].get(selector) {
                 role
             } else if selector == "generate" && config["generate"].is_object() {
                 &config["generate"]
@@ -462,10 +462,16 @@ pub(crate) fn validate_effective(
                 return Err(invalid());
             };
             if let Some(tools) = options.get("tools").and_then(Value::as_array) {
+                let allowed = role
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_else(|| config["tools"].as_array().cloned().unwrap_or_default());
                 if !tools.iter().all(|tool| {
-                    role["tools"]
-                        .as_array()
-                        .is_some_and(|allowed| allowed.contains(tool))
+                    allowed.contains(tool)
+                        && config["tools"]
+                            .as_array()
+                            .is_some_and(|cap| cap.contains(tool))
                 }) {
                     return Err(invalid());
                 }
@@ -586,7 +592,7 @@ mod tests {
             "knowledge":{"ids":["a/review"]}
         });
         let channel = json!({
-            "roles":{"main":{"model":"p/m","sampling":{"maxOutputTokens":20},"context":{"headroomTokens":0}}},
+            "configurations":{"main":{"model":"p/m","sampling":{"maxOutputTokens":20},"context":{"headroomTokens":0}}},
             "limits":{"headroomTokens":0},
             "sessionConfigurationProviders":[{"id":"p","models":[{"id":"m","maxOutputTokens":20,"contextTokens":128}]}]
         });
@@ -615,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn declaration_uses_real_role_names_and_checks_host_caps() {
+    fn declaration_uses_real_configuration_names_and_checks_host_caps() {
         let role = json!({
             "model":"p/m",
             "sampling":{"maxOutputTokens":16},
@@ -628,7 +634,8 @@ mod tests {
             "delegation":{"targets":["worker"]}
         });
         let workflow = json!({
-            "roles":{"generate":role},
+            "tools":["read"],
+            "configurations":{"generate":role},
             "limits":{"maxModelCalls":4,"maxToolCalls":4},
             "delegation":{"targets":{"worker":{}}}
         });

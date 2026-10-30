@@ -199,7 +199,7 @@ def test_core_close_stops_active_stream_before_closing_client(tmp_path):
                         "auth": {"scheme": "bearer", "credentialRef": "key"},
                         "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 128}]}
             core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[provider],
-                                             implementation_hash="a" * 64, authorize=lambda _: True,
+                                             implementation_hashes={channel.name: "a" * 64 for channel in [channel]}, authorize=lambda _: True,
                                              resolve_credential=lambda *_: "key")
             try:
                 session = await core.create_session(channel="text", session_id="11111111-1111-4111-8111-111111111111",
@@ -229,7 +229,7 @@ def test_core_owns_default_protocol_but_not_injected_protocol(tmp_path):
     async def scenario():
         async def make(directory, **options):
             return await create_agent_server(data_dir=directory, channels=[], providers=[],
-                                            implementation_hash="a" * 64, authorize=lambda _: True,
+                                            implementation_hashes={channel.name: "a" * 64 for channel in []}, authorize=lambda _: True,
                                             resolve_credential=lambda *_: "key", **options)
         core = await make(tmp_path / "default")
         protocol = core._protocol
@@ -255,7 +255,7 @@ def test_core_owns_default_protocol_but_not_injected_protocol(tmp_path):
 def test_core_cleanup_failure_still_closes_resources_and_releases_volume(tmp_path, failure):
     async def scenario():
         core = await create_agent_server(data_dir=tmp_path, channels=[], providers=[],
-                                         implementation_hash="a" * 64, authorize=lambda _: True,
+                                         implementation_hashes={channel.name: "a" * 64 for channel in []}, authorize=lambda _: True,
                                          resolve_credential=lambda *_: "key")
         protocol = core._protocol
         closed = []
@@ -286,7 +286,7 @@ def test_core_cleanup_failure_still_closes_resources_and_releases_volume(tmp_pat
             assert protocol._session.closed
             assert closed == ["journal"]
         reopened = await create_agent_server(data_dir=tmp_path, channels=[], providers=[],
-                                             implementation_hash="a" * 64, authorize=lambda _: True,
+                                             implementation_hashes={channel.name: "a" * 64 for channel in []}, authorize=lambda _: True,
                                              resolve_credential=lambda *_: "key")
         await reopened.close()
     asyncio.run(scenario())

@@ -6,6 +6,35 @@
 
 ## Requirements
 
+### Requirement: Typed model-content blocks and durable responses
+
+TypeScript SHALL preserve Chat Completions `reasoning_content` as typed `reasoning` blocks alongside plain `text` blocks, coalescing adjacent blocks of the same kind while retaining provider order. `ModelResult.text` and ordinary message content SHALL contain visible text only. The protocol adapter SHALL send saved assistant reasoning back as `reasoning_content` on continuation; summaries, signatures, and opaque provider fields SHALL remain outside displayed blocks. Per-attempt preview SHALL be in-memory and scoped by requestRef and attempt, count combined UTF-8 bytes against the existing model-content cap, and be removed after retry, failure, cancellation, or close. Accepted response blocks and tool calls SHALL be saved atomically with the original request result and assistant history. The in-memory Records model SHALL retain complete logical results, messages, raw tool arguments and parsed arguments. At the Journal physical codec boundary, canonical ordered blocks and any tool calls SHALL be stored once in an artifact referenced by the original request; this includes tool-only responses with empty blocks. Linked assistant history SHALL omit duplicate blocks and tool calls and hydrate them from its original response. ToolCall SHALL retain its originating response reference and provider call ID while physical rows omit duplicate raw arguments; cold hydration and validators SHALL match the exact original call by response, conversation, turn, provider ID, name and arguments. Large parsed arguments SHALL be saved as artifacts above the existing 8 KiB inline threshold, bounded by the frozen `maxArtifactBytes`; values beyond that bound SHALL close the call as `tool-arguments-too-large`/`not-executed` without writing an artifact or executing the tool. These references SHALL hydrate only from already committed source records during cold replay. Physical rows containing both a reference and inline body, invalid ownership/pairing, or unavailable/corrupt referenced content SHALL be rejected as corrupt storage. Artifact write failures SHALL be `storage-failed` and SHALL not be represented as invalid arguments or transport errors. Unreferenced generation/workflow business output SHALL remain independently stored.
+
+`Session.response(requestRef)` and `GET /channels/:channel/sessions/:sessionId/responses/:requestRef` SHALL project only a complete saved result and check the original input's current read authorization. Missing or incomplete responses SHALL return `response-not-found`/404. Response reads SHALL use frozen Journal records without invoking providers, tools, callbacks, or recovery. Session activity observation SHALL expose typed deltas with original request/attempt and conversation/turn identity, including `null` conversation identity for direct requests; activity snapshots may include current in-memory partials. No durable token/event ledger is added.
+
+#### Scenario: Stream and read a reasoning response from the package
+- **WHEN** a consumer installs the SDK tarball, runs a Chat Completions generation, and reads the resulting requestRef
+- **THEN** response blocks retain provider type/order, response `text` remains body-only, and the conversation need not exist
+
+#### Scenario: Failed attempt preview and cold accepted response
+- **WHEN** one attempt emits reasoning then fails, a later attempt completes, and the service is reopened
+- **THEN** the failed preview is not adopted, the full accepted blocks remain readable from the original Journal, and no model call is repeated
+
+#### Scenario: Session watcher observes concurrent content
+- **WHEN** parallel conversation requests emit interleaved content deltas
+- **THEN** each event carries its original requestRef, attempt, block index, conversation and turn; deltas are never combined across requests
+
+### Requirement: Frozen request context budget projection
+TypeScript SHALL expose `Session.context(requestRef)` and `GET /channels/:channel/sessions/:sessionId/context?requestRef=...` as read-only projections of one frozen request. The projection SHALL use its original input/binding, saved input estimate, selected provider/model window, frozen payload output reservation and configured headroom; it SHALL NOT use cumulative provider usage or re-estimate historical payloads. Unknown budget values SHALL be `null`, and remaining input SHALL be `max(0, window - estimate - reservation - headroom)` only when all components are known. The read SHALL authorize against the original request input and captured records without sampling, compaction, skill loading, callbacks or Journal writes. Scope failures SHALL be `invalid-context-scope`/400 and requests absent from the session SHALL be `request-not-found`/404.
+
+#### Scenario: Read the frozen budget before a request completes
+- **WHEN** a consumer queries context after the request is frozen but while its provider call is pending
+- **THEN** the SDK returns that request's model and budget without changing commit sequence or waiting for its result
+
+#### Scenario: Historical request survives rebind
+- **WHEN** a session is rebound and a later input uses a different model and output reservation
+- **THEN** each requestRef returns the model, binding and frozen budget belonging to that request, including the old request after cold reopen
+
 ### Requirement: 原生会话配置与冻结前缀
 
 TypeScript SHALL 按[会话配置共同合同](../../../../openspec/specs/session-configuration/spec.md)以结构类型暴露宿主声明和 Session 操作。默认选择与输入选择 SHALL 沿原 Journal 提交，装配只验证声明和 provider，技能目录由 Node 文件 API 在新 session 初始化时读取并冻结，既有 session 恢复不依赖原目录。配置前缀 SHALL 是冻结 payload 的投影，不覆盖不可变消息；请求恢复校验沿其原 input 获取模型与预算。
@@ -13,6 +42,18 @@ TypeScript SHALL 按[会话配置共同合同](../../../../openspec/specs/sessio
 #### Scenario: tarball 消费者切换默认配置
 - **WHEN** 消费者在源码外安装实际 tarball 后更新默认模型并接纳新输入
 - **THEN** 已接纳的排队输入保持旧模型，新输入使用新选择；重新打开保持原选择与已保存用量，无需内部模块入口
+
+### Requirement: Journal 派生的 session activity 与 tool events
+
+TypeScript SHALL 从当前 Journal 分支记录派生 `Session.activity()` 与 session 级 `Session.watch()` 投影，不新增持久活动账本。`Session.watch({requestId})` 保持原输入观察；省略 requestId 时先发送完整 snapshot，再对已提交活动发送完整 activity 投影，可按 conversationId 收窄，但两个 scope 不得组合。HTTP SHALL 通过 `GET /activity` 与 `GET /events` 暴露同一投影。活动输出 SHALL 不含角色标签或工具参数/结果；工具摘要按原始 arguments UTF-8 字节生成 SHA-256，并以现存记录时间或 null 表达时间。首次派发的 startedAt SHALL 与 attempt 在同一 Journal 批次保存，后续重试保留首值；旧记录缺值时不得回填。运行状态必须由当前进程、当前 epoch 的调用所有权派生；重启后无结果的已派发调用为 unknown。conversation lastEventAt 包括关联 input acceptedAt/terminalAt；loop activity 仅投影 active 或最近完成的单轮。interactive 工具事实使用 requestId+conversationId，workflow 使用 requestId+investigationRef，且值读取绑定固定 input 与 conversation，并重新执行当前 read 授权。
+
+#### Scenario: 断开后读取当前活动
+- **WHEN** 消费者断开 session 观察后查询 activity，或服务从 Journal 冷重建
+- **THEN** 返回当前分支已提交的 conversation/request/tool 投影，保留原 commitSeq 和真实归属；不恢复、取消或重新执行业务工作
+
+#### Scenario: 受控读取交互式工具事实
+- **WHEN** 调用方使用同一 requestId 与 conversationId 查询工具事实和有界值，随后读取权被撤销
+- **THEN** 事实使用固定 input、conversation 和提交边界，参数/证据仅沿原 callRef 受控读取；撤权后的读取被拒绝，活动摘要本身不泄露值
 
 ### Requirement: 原生受监督 conversation 调度
 
@@ -40,13 +81,13 @@ SDK SHALL 通过 ESM 与生成的 TypeScript 声明提供公开入口，使用�
 
 ### Requirement: 稳定的 SDK 服务句柄
 
-TypeScript 根入口 SHALL 通过 `createAgentServer` 返回冻结的 `AgentServer` 句柄，其公开操作仅包括 `createSession`、`openSession`、`listSessions`、`recover` 与 `close`。运行时 Map、许可池、配置、协议及关闭状态 SHALL 保持在 SDK 实现边界内；`AgentRuntime` 可以供仓库源码级白盒测试使用，但 SHALL NOT 由 package 根入口或 package exports 暴露。`Session` 与 `Submission` SHALL 由公开工厂产生并通过类型声明描述。
+TypeScript 根入口 SHALL 通过 `createAgentServer` 返回冻结的 `AgentServer` 句柄，其公开操作仅包括 `createSession`、`openSession`、`listSessions`、`deleteSession`、`recover` 与 `close`。运行时 Map、许可池、配置、协议及关闭状态 SHALL 保持在 SDK 实现边界内；`AgentRuntime` 可以供仓库源码级白盒测试使用，但 SHALL NOT 由 package 根入口或 package exports 暴露。`Session` 与 `Submission` SHALL 由公开工厂产生并通过类型声明描述。
 
 runtime SHALL 在装配时保存 `ServerOptions` 的浅拷贝并冻结该副本，后续修改调用者的 options 顶层字段不得改变已创建服务。channel 与 provider 数据继续由既有定义及校验路径复制冻结；回调函数仍由部署进程持有。
 
 #### Scenario: 独立安装根包
 - **WHEN** 消费者只安装打包后的通用 SDK 并调用 `createAgentServer`
-- **THEN** 得到的句柄只包含五个服务操作，不暴露 sessions、options、permits 或 AgentRuntime 构造入口；严格 TypeScript 消费者不能访问这些内部成员
+- **THEN** 得到的句柄只包含六个服务操作，不暴露 sessions、options、permits 或 AgentRuntime 构造入口；严格 TypeScript 消费者不能访问这些内部成员
 
 #### Scenario: 工厂之后替换装配 options
 - **WHEN** 调用方在创建服务后替换原 options 的实现摘要、授权回调、协议或 provider 列表
@@ -54,7 +95,23 @@ runtime SHALL 在装配时保存 `ServerOptions` 的浅拷贝并冻结该副本�
 
 #### Scenario: 定义 0.1.0 初始服务句柄
 - **WHEN** TypeScript SDK 确定首次正式打包版本的公共边界
-- **THEN** 根入口只提供 `createAgentServer` 工厂及五个公开服务操作，不将实现类和值对象作为稳定入口；该边界不声明已有发布或兼容迁移
+- **THEN** 根入口只提供 `createAgentServer` 工厂及六个公开服务操作，不将实现类和值对象作为稳定入口；该边界不声明已有发布或兼容迁移
+
+### Requirement: Session metadata 与静止删除
+
+TypeScript SHALL 将可选 JSON object metadata 与首次 init 同批保存；幂等 create 保留首次值，view/list 仅在授权后返回副本，省略 metadata 时投影继续省略。`AgentServer.deleteSession` SHALL 只要求 init 归属及当前 `action: 'delete'` 授权，不依赖旧实现或历史材料读取。它 SHALL 仅在 Journal 串行边界确认无活动调用、未终结输入、子工作或活动 loop 调度后原子移出 `sessions` 可见目录并清理；忙碌拒绝不得停止工作。删除期间旧 handle 永久失效，同 ID 的后续 create SHALL 创建新对象；旧授权或提交不能作用于新对象。Server close SHALL 等待已开始的删除清理后释放卷锁。
+
+#### Scenario: 元数据幂等及授权读取
+- **WHEN** 首次 create 保存 metadata，随后以不同 metadata 重试，并用获准 view/list 读取
+- **THEN** 返回首次值的独立 JSON 副本；未授权读取不返回 metadata，省略值的 session 不合成空对象
+
+#### Scenario: 删除和旧对象并发
+- **WHEN** 空闲 session 删除完成后，同 ID 显式创建新 session，旧删除授权或输入授权才返回
+- **THEN** 旧操作不能删除或写入新 session
+
+#### Scenario: 活动 session 删除
+- **WHEN** session 有在途调用、排队输入、未终结持久输入、子工作或等待中的 loop 调度
+- **THEN** delete 返回 `session-busy`/409，不取消、不丢弃工作；未启动或已收尾停止的 loop 可以删除
 
 ### Requirement: Promise 调度与合作取消
 
@@ -231,3 +288,55 @@ TypeScript SHALL 使用逐字段 finalFields 和单一合并函数验证累计�
 #### Scenario: 授权等待期间提交计量或切换分支
 - **WHEN** 读取固定快照后另一次提交更新 attempt 或 rewind
 - **THEN** 旧响应仍标记原 commitSeq 并只统计其原事实，后续查询读取新边界
+
+### Requirement: 结构化服务错误传播
+TypeScript SHALL 以公开 `ServiceError(code, status, details?)` 表达服务错误。`details` SHALL 是有限 JSON object；错误没有公开定位事实时 SHALL 省略该字段。HTTP 错误体、SSE 终态、`Submission.wait()` 结果及 `findInput()` 历史投影 SHALL 保持同一 code/details。已接纳失败的 details SHALL 与首个 stop 一起持久化，恢复读取不得重新推导或覆盖它。工具错误 SHALL 将同一 details 保存在原 ToolCall 事实和 `toolFacts()` 投影中；存在 details 时模型回执为结构化 JSON 错误对象，不新增日志。
+
+SDK SHALL 只构造既定约束所需的定位字段，不暴露工具参数或结果、凭证、私有路径及未授权资源是否存在。一般异常 message SHALL NOT 被用作 details。
+
+#### Scenario: 接纳后的结构化失败与冷读取
+- **WHEN** SDK 接纳输入后以带 details 的 `ServiceError` 结束，并在服务恢复后从历史读取
+- **THEN** `Submission.wait()`、SSE result 和 `findInput()` error 返回相同的 code/details，且无 details 的错误继续省略该字段
+
+#### Scenario: 工具拒绝保留原调用事实
+- **WHEN** 工具创建因材料读取拒绝或会话工具范围拒绝而失败
+- **THEN** 原调用回执与 ToolFact 保留结构化 details；父执行继续处理后续调用，且回执不含工具参数、结果正文或异常 message
+
+### Requirement: Node 数据卷 OS 独占锁
+TypeScript SHALL 在 `createAgentServer` 访问任何 Journal 前，为 realpath 后的数据卷持有基于 `node:sqlite` 的 `BEGIN EXCLUSIVE` OS 锁，并保持至所有 session 与 Journal 关闭后。锁文件仅用于 SQLite 文件锁，不存储业务记录，关闭时不得 unlink。进程内卷集合 SHALL 保留作快速冲突检测；SQLite busy/locked 错误 SHALL 通过错误码识别并映射为 `volume-already-open` 409 和 `{constraint:'storage-owner'}`。其他 SQLite 错误 SHALL 映射为不含底层 message 或路径的 `storage-failed` 503，不得误报卷占用；卷目录创建与 realpath 的原有错误语义保持不变。
+
+#### Scenario: 同卷进程冲突和符号链接别名
+- **WHEN** 一个进程已创建服务，另一个进程用同一路径或其符号链接别名创建服务
+- **THEN** 后者在 Journal 打开、尾部修复或恢复前得到 `volume-already-open`，且既有日志字节不变
+
+#### Scenario: 正常关闭、构造失败和进程终止
+- **WHEN** Runtime 正常关闭、构造阶段失败或 OS 终止 owner 进程
+- **THEN** 锁在所有 session/Journal 清理后释放，后续 Runtime 可显式恢复原 JSONL；持久 SQLite 锁文件保留以避免 inode 替换竞态
+
+### Requirement: Recover 固定 session 对象快照
+TypeScript SHALL 以单个结构性 storage gate 协调 recover 的目录扫描/冷加载、session 首次初始化和删除注销。gate 内只进行目录及 Journal 结构性 I/O，不等待授权、模型或业务回调；recover 在离开 gate 前固定已初始化的 `StoredSession` 对象，之后只恢复快照中的对象。删除永久使旧对象失效；recover 不得按 ID 重新加载替换对象。锁顺序固定为结构 gate 后 per-key 生命周期队列；close 禁止新操作后 SHALL 等待已进入的结构性 I/O 收尾，再关闭 session/Journal 并释放卷锁。
+
+#### Scenario: 授权期间删除并同 ID 重建
+- **WHEN** recover 已固定对象快照并阻塞在 A 的 execute 授权，B 被删除并以相同 ID 重建、接纳输入后 close
+- **THEN** 放行授权后，旧 recover 不调用新 B 的模型、不改变新 B 的 Journal；新 B 仍可通过后续显式 resume 完成原输入
+
+#### Scenario: 扫描 I/O 与 close 竞争
+- **WHEN** recover 的目录扫描仍在进行时调用 close
+- **THEN** close 等待扫描 I/O 收尾后释放卷所有权，扫描不会在关闭后加载/注册 session 或恢复执行
+
+### Requirement: 按 channel 实现身份与显式 session 重绑定
+TypeScript SHALL 通过 `ServerOptions.implementationHashes[channel]` 固定 channel 实现身份；session 初始 `init` 不得被重写。`createSession` 对既有同 ID 幂等返回，`openSession` 缺失时 SHALL 返回 `session-not-found`/404 且不得创建 Journal；查询/open 不调度，只有宿主显式 `recover()` 恢复可恢复工作。Session view SHALL 包含 `implementation:{boundHash,availableHash,compatible}`；兼容性只比较该 channel hash 及已冻结 provider/tool 定义的可用性，不调用 channel 回调或读取凭证、skills、MCP。
+
+SDK SHALL 在 Session 暴露 `rebind({expectedHead,implementationHash})`，HTTP SHALL 暴露 `POST /channels/:channel/sessions/:sessionId/rebind`。该操作需要当前 configure 授权；仅 interactive 初始或 turn 已收尾且无在途/排队输入、未完成子项、工具事实、loop 调度和辅助提交时，可追加新的 `binding:<id>` 快照并切换 `bindingHead`。hash 不等于当前 channel hash 时返回 `implementation-conflict`/409；缺少当前 channel 返回 `implementation-unavailable`/503；kind 不支持返回 `unsupported-capability`；head 过期返回 `stale-branch`/409；有未完成工作返回 `session-busy`/409。重绑定不恢复、不取消、不改历史，只影响未来输入，并按新 channel 配置重新授权主 conversation 工具。旧 input/request/source/usage 与其工具事实和材料来源 SHALL 从原 binding 解析；rewind 继承目标截点 binding。首版不迁移 generation、workflow 或 loop。
+
+#### Scenario: 兼容性查看不运行 channel 装配
+- **WHEN** 已创建 session 后 skills 目录不可读或已移除，调用方查询 session view
+- **THEN** view 仅报告冻结 hash 与当前已装配 provider/tool 定义的可用性，不读 skills、不调用业务回调或解析凭证
+
+#### Scenario: rebind 与输入接纳竞争
+- **WHEN** 输入在重绑定检查前已接纳，或已授权等待的输入在 rebind 后才提交
+- **THEN** 前者令 rebind 返回 `session-busy`；后者必须按新的 binding 重新准备/授权，不能以旧默认选择接纳
+
+#### Scenario: 冷读取旧绑定的历史事实
+- **WHEN** session 重绑定后旧 channel 实现移除旧 model/tool/target，并追加新输入；随后关闭并重新打开 session
+- **THEN** 新请求使用新 binding，旧历史/usage/tool facts 按各自 input binding 读取，冻结请求保持原 payload，冷校验不要求新配置解释旧 request 或 child

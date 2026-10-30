@@ -31,14 +31,19 @@ export function selectRange(records:ReadonlyMap<string,unknown>,payload:StoredPa
   if(pending.size)throw new ServiceError('unclosed-tool-batch');
   for(const to of cuts.reverse()) {
     if(to<=from||to>recent||to>limit||previous&&to<=previous.to)continue;
-    const tail={model:payload.model,maxOutputTokens:payload.maxOutputTokens,messages:[...historyRange(records,history,to,history.count)].map(({message:{messageId:_id,turnId:_turn,position:_position,callRefs:_refs,senderConversationId:_sender,...message}})=>message)};
+    const tail={model:payload.model,maxOutputTokens:payload.maxOutputTokens,messages:projectHistory(records,history,to,history.count)};
     if(estimateInputTokens(tail)>=keepRecent)return {from,to};
   }
 }
 
 export function summaryPayload(records:ReadonlyMap<string,unknown>,payload:StoredPayload,range:Pick<Compaction,'from'|'to'>):ModelPayload {
   const history=payload.history;
-  const messages=projectHistory(records,history,range.from,range.to,false);
+  const messages=projectHistory(records,history,range.from,range.to,false).map(message=>{
+    if(message.role!=='assistant'||!message.blocks)return message;
+    const reasoning=message.blocks.filter(block=>block.type==='reasoning');
+    const {blocks:_blocks,...body}=message;
+    return reasoning.length?{...body,blocks:reasoning}:body;
+  });
   const previous=history.compaction?records.get(`compaction:${history.compaction}`) as Compaction:undefined;
   const start=previous?.to??range.from,source=[...historyRange(records,history,start,range.to)].map(entry=>entry.message);
   const selected=[...historyRange(records,history,range.from,start,true),...historyRange(records,history,start,range.to)];
@@ -58,7 +63,8 @@ export function summaryPayload(records:ReadonlyMap<string,unknown>,payload:Store
   }
   for(const entry of entries)if(entry.turnId){const input=historyInput(records,entry.turnId);if(input){references.add(input.requestId);references.add(input.submissionId);}}
 
-  return {model:payload.model,maxOutputTokens:Math.min(payload.maxOutputTokens,4096),messages:[{role:'system',content:SUMMARY_INSTRUCTIONS},{role:'user',content:`Historical source only; entries ${range.from}..${range.to} of ${history.id}:\n${JSON.stringify({references:[...references],messages})}`} ]};
+  const serialized=messages.map(message=>message.role==='assistant'?{role:message.role,content:message.content,...('blocks' in message&&message.blocks?{blocks:message.blocks}:{}),...(message.toolCalls?{toolCalls:message.toolCalls}:{})}:message.role==='tool'?{role:message.role,content:message.content,callId:message.callId}:{role:message.role,content:message.content});
+  return {model:payload.model,maxOutputTokens:Math.min(payload.maxOutputTokens,4096),messages:[{role:'system',content:SUMMARY_INSTRUCTIONS},{role:'user',content:`Historical source only; entries ${range.from}..${range.to} of ${history.id}:\n${JSON.stringify({references:[...references],messages:serialized})}`} ]};
 }
 
 export function validSummary(result:ModelResult,source:ModelPayload):boolean {

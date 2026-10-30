@@ -15,4 +15,5 @@ export type {
   Access, Authorize, ModelPayload, ModelTool, ModelToolCall, ModelMessage, ModelResult,
   ModelEvent, ModelRequest, ProviderProtocol, InputView, InputResult, PublicMessage,
   PartialMessage, WatchEvent, MessagePage, SessionView, BranchHead, SafePoint, SafePointPage, RewindArgs, RewindReceipt,
+  ContentBlock, SessionPartial, SessionResponse, SessionContext, ActivityConversation, ActivityRequest, SessionActivity, ToolActivityEvent, SessionActivityEvent, SessionWatchEvent,
 } from './types.js';

@@ -27,7 +27,7 @@
 
 | 整体版本 | 共同 schema | Schema 版本 | 覆盖范围与合同 |
 |---|---|---|---|
-| `0.1.0` | `session-service` | `0.1.0` | [session、输入、查询与观察的共同数据及语义](openspec/specs/session-service/spec.md) |
+| `0.1.0` | `session-service` | `0.1.0` | [session、输入、观察与结构化错误的共同数据及语义](openspec/specs/session-service/spec.md) |
 | `0.1.0` | `session-configuration` | `0.1.0` | [有限配置选项、skills 目录选择、输入冻结与共享执行预算](openspec/specs/session-configuration/spec.md) |
 | `0.1.0` | `generation-channel` | `0.1.0` | [generation channel 的共同定义、输入输出约束](openspec/specs/generation-channel/spec.md) |
 | `0.1.0` | `workflow-channel` | `0.1.0` | [workflow 定义、必备 end、工具事实读取、检查点与进度](openspec/specs/workflow-channel/spec.md) |
@@ -55,7 +55,9 @@ channel 可通过 `configuration` 声明公开选择：特定 conversation 的�
 
 初始版本的公共入口：TypeScript 通过 `createAgentServer` 创建服务，`AgentServer`、`Session`、`Submission` 为类型入口；Python 运行态属性使用私有约定；Rust 从 crate 根导入支持的类型和函数，`journal`、`history` 等内部模块不公开。具体安装和装配示例见 [TypeScript](typescript/README.md)、[Python](python/README.md)、[Rust](rust/README.md)。
 
-workflow 调查角色需定义结束候选 schema；SDK 自动提供本机 `end` 工具及 system prompt 完成约束。有效 end 保存证据和成功回执后交付结构化候选，不额外采样结束语。父流程通过公开 SDK 读取所属调查的工具事实，再决定业务校验和阶段推进。本机业务工具不依赖 MCP；可选 MCP 适配沿用同一执行合同。无工具直接请求、generation 和 interactive 保持各自完成方式。
+用户 native/MCP 工具通过全局 `registeredTools`（Python/Rust 采用惯用拼写）注册；`channel.tools` 定义上限，创建 conversation 时 `tools` 省略继承上限、显式空集合禁用用户工具、显式列表取交集。系统工具按场景注入。workflow 的具名普通配置使用 `configurations`，不再提供独立 role 或 `modelTools`；旧装配需更新 API。已确定的后续 SDK 更新和验收进度见 [OpenSpec 实施顺序](openspec/README.md#sdk-更新实施顺序2026-10-29)。
+
+workflow 调查配置需定义结束候选 schema；SDK 自动提供本机 `end` 工具及 system prompt 完成约束。有效 end 保存证据和成功回执后交付结构化候选，不额外采样结束语。父流程通过公开 SDK 读取所属调查的工具事实，再决定业务校验和阶段推进。本机业务工具不依赖 MCP；可选 MCP 适配沿用同一执行合同。无工具直接请求、generation 和 interactive 保持各自完成方式。
 
 调查正常输出文本但漏调 end 时，SDK 保存原回答并追加固定运行时反馈，在原调查、期限和模型调用额度内继续纠正。持续遗漏仍会耗尽原预算；已有工具结果不会因纠正或进程恢复而重新执行，已提交终态不会被复活。
 

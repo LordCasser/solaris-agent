@@ -80,8 +80,26 @@ jobs:
         run: python scripts/check-model-usage-contract.py
       - name: Cross-language delegation and usage contract
         run: python scripts/check-delegation-contract.py
+      - name: Cross-language conversation wait contract
+        run: python scripts/check-conversation-wait-contract.py
       - name: Cross-language session configuration contract
         run: python scripts/check-configuration-contract.py
+      - name: Cross-language storage ownership contract
+        run: python scripts/check-storage-ownership-contract.py
+      - name: Cross-language session rebind contract
+        run: python scripts/check-rebind-contract.py
+      - name: Cross-language session activity contract
+        run: python scripts/check-activity-contract.py
+      - name: Cross-language reasoning contract
+        run: python scripts/check-reasoning-contract.py
+      - name: Cross-language large response contract
+        run: python scripts/check-large-response-contract.py
+      - name: Cross-language tool argument contract
+        run: python scripts/check-tool-arguments-contract.py
+      - name: Cross-language context budget contract
+        run: python scripts/check-context-contract.py
+      - name: Cross-language session management contract
+        run: python scripts/check-session-management-contract.py
       - name: Build distribution artifacts
         run: |
           mkdir -p dist/sdk

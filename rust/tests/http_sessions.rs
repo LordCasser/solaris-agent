@@ -135,6 +135,107 @@ impl Handler for OutputHandler {
     }
 }
 
+#[tokio::test]
+async fn http_session_metadata_is_atomic_and_delete_is_empty_and_reusable() {
+    let harness = harness(None).await;
+    let client = reqwest::Client::new();
+    let path = format!(
+        "{}/channels/text/sessions/55555555-5555-4555-8555-555555555555",
+        harness.base
+    );
+    let created = client
+        .put(&path)
+        .bearer_auth("token")
+        .json(&json!({"metadata":{"businessId":"same","label":"first"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    assert_eq!(
+        created.json::<Value>().await.unwrap()["metadata"]["label"],
+        "first"
+    );
+
+    let retried = client
+        .put(&path)
+        .bearer_auth("token")
+        .json(&json!({"metadata":{"businessId":"other","label":"second"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retried.status(), 200);
+    assert_eq!(
+        retried.json::<Value>().await.unwrap()["metadata"]["label"],
+        "first"
+    );
+
+    let invalid = client
+        .put(&path)
+        .bearer_auth("token")
+        .json(&json!({"metadata":null}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(
+        invalid.json::<Value>().await.unwrap()["error"]["code"],
+        "invalid-metadata"
+    );
+
+    harness
+        .controls
+        .configure_only
+        .store(true, Ordering::SeqCst);
+    let deleted = client
+        .delete(&path)
+        .bearer_auth("token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 204);
+    assert_eq!(
+        deleted.headers()[reqwest::header::CACHE_CONTROL],
+        "no-store"
+    );
+    assert!(deleted.bytes().await.unwrap().is_empty());
+    harness
+        .controls
+        .configure_only
+        .store(false, Ordering::SeqCst);
+    let missing = client.get(&path).bearer_auth("token").send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+    assert_eq!(
+        missing.json::<Value>().await.unwrap()["error"]["code"],
+        "session-not-found"
+    );
+
+    let recreated = client
+        .put(&path)
+        .bearer_auth("token")
+        .json(&json!({"metadata":{"businessId":"same","label":"new"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recreated.status(), 201);
+    assert_eq!(
+        recreated.json::<Value>().await.unwrap()["metadata"]["label"],
+        "new"
+    );
+
+    let wrong_method = client
+        .patch(&path)
+        .bearer_auth("token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_method.status(), 405);
+    assert_eq!(
+        wrong_method.headers()[reqwest::header::ALLOW],
+        "GET, PUT, DELETE"
+    );
+    harness.close().await;
+}
+
 async fn harness(held: Option<(Arc<Notify>, Arc<Notify>, Arc<AtomicUsize>)>) -> Harness {
     let controls = Arc::new(Controls::new());
     let policy = Arc::new(Policy(controls.clone()));
@@ -145,7 +246,10 @@ async fn harness(held: Option<(Arc<Notify>, Arc<Notify>, Arc<AtomicUsize>)>) -> 
         vec![
             json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":4096,"maxOutputTokens":100} ]}),
         ],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel().config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         policy.clone(),
         policy,
     );
@@ -181,6 +285,15 @@ impl Protocol for ImmediateProtocol {
         Ok(Box::pin(futures_util::stream::iter(vec![Ok(
             json!({"type":"result","text":PRIVATE,"stop":"stop"}),
         )])) as ModelStream)
+    }
+}
+
+struct DetailedFailure;
+#[async_trait]
+impl Protocol for DetailedFailure {
+    async fn stream(&self, _request: Value) -> Result<ModelStream> {
+        Err(solaris_agent::Error::new("fixture-rejected", 502)
+            .with_details(json!({"constraint":"fixture","callRef":"call-a"})))
     }
 }
 
@@ -283,6 +396,35 @@ async fn session_routes_return_created_accepted_duplicate_ok_and_location() {
         within(handle.submission("q").wait()).await.unwrap()["status"],
         "completed"
     );
+    let request_ref = handle.activity(None).await.unwrap()["requests"][0]["requestRef"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let context = c
+        .get(format!("{path}/context?requestRef={request_ref}"))
+        .bearer_auth("token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(context.status(), 200);
+    let context = context.json::<Value>().await.unwrap();
+    assert_eq!(context["sessionId"], sid);
+    assert_eq!(context["requestRef"], request_ref);
+    assert_eq!(context["contextTokens"], 4096);
+    assert_eq!(context["reservedOutputTokens"], 50);
+    for invalid in [
+        format!("{path}/context"),
+        format!("{path}/context?requestRef="),
+        format!("{path}/context?requestRef={request_ref}&requestRef={request_ref}"),
+        format!("{path}/context?requestRef={request_ref}&extra=x"),
+    ] {
+        let response = c.get(invalid).bearer_auth("token").send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "invalid-context-scope"
+        );
+    }
     h.close().await;
 }
 
@@ -495,4 +637,112 @@ async fn identity_change_before_first_sse_event_returns_json_forbidden_without_b
         json!({"status":"completed","output":{"text":PRIVATE}})
     );
     h.close().await;
+}
+
+#[tokio::test]
+async fn accepted_error_details_match_sdk_sse_http_and_cold_input_read() {
+    let controls = Arc::new(Controls::new());
+    let policy = Arc::new(Policy(controls.clone()));
+    let data_dir = std::env::temp_dir().join(format!("solaris-http-details-{}", Uuid::new_v4()));
+    let mut options = ServerOptions::new(
+        data_dir.clone(),
+        vec![channel()],
+        vec![
+            json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":4096,"maxOutputTokens":100}]}),
+        ],
+        std::collections::HashMap::from([(
+            channel().config["name"].as_str().unwrap().to_owned(),
+            "b".repeat(64),
+        )]),
+        policy.clone(),
+        policy,
+    );
+    options.protocol = Arc::new(DetailedFailure);
+    let core = within(AgentServer::create(options)).await.unwrap();
+    let router = create_http_router(core.clone(), Arc::new(Auth(controls)));
+    let listener = within(TcpListener::bind("127.0.0.1:0")).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = serve(listener, router).await;
+    });
+    let base = format!("http://{addr}");
+    let client = client();
+    let sid = Uuid::new_v4().to_string();
+    let path = route(&base, &sid);
+    assert_eq!(make_session(&client, &base, &sid).await.status(), 201);
+    assert_eq!(submit(&client, &path).await.status(), 202);
+
+    let mut events = client
+        .get(format!("{path}/inputs/q/events"))
+        .bearer_auth("token")
+        .send()
+        .await
+        .unwrap();
+    let event_bytes = wait_event(&mut events, "event: result").await;
+    let event_data = event_bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            line.strip_prefix(b"data: ")
+                .and_then(|line| serde_json::from_slice::<Value>(line).ok())
+        })
+        .find(|event| event["type"] == "result")
+        .unwrap();
+
+    let expected = json!({"code":"fixture-rejected","message":"fixture-rejected","details":{"constraint":"fixture","callRef":"call-a"}});
+    assert_eq!(event_data["input"]["error"], expected);
+
+    let http_input = client
+        .get(format!("{path}/inputs/q"))
+        .bearer_auth("token")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(http_input["error"], expected);
+    let session = within(core.open_session("text", &sid, serde_json::from_str(OWNER).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(
+        within(session.submission("q").wait()).await.unwrap(),
+        json!({"status":"failed","code":"fixture-rejected","details":{"constraint":"fixture","callRef":"call-a"}})
+    );
+    within(session.abort(solaris_agent::CancelOptions::default()))
+        .await
+        .unwrap();
+    assert_eq!(
+        within(session.find_input("q")).await.unwrap().unwrap()["error"],
+        expected
+    );
+
+    task.abort();
+    let _ = task.await;
+    within(core.close()).await.unwrap();
+
+    let policy = Arc::new(Policy(Arc::new(Controls::new())));
+    let mut options = ServerOptions::new(
+        data_dir.clone(),
+        vec![channel()],
+        vec![
+            json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":4096,"maxOutputTokens":100}]}),
+        ],
+        std::collections::HashMap::from([(
+            channel().config["name"].as_str().unwrap().to_owned(),
+            "b".repeat(64),
+        )]),
+        policy.clone(),
+        policy,
+    );
+    options.protocol = Arc::new(DetailedFailure);
+    let reopened = within(AgentServer::create(options)).await.unwrap();
+    let cold = within(reopened.open_session("text", &sid, serde_json::from_str(OWNER).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(
+        within(cold.find_input("q")).await.unwrap().unwrap()["error"],
+        expected
+    );
+    within(reopened.close()).await.unwrap();
+    let _ = std::fs::remove_dir_all(data_dir);
 }

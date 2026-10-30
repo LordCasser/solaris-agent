@@ -69,7 +69,7 @@ const principal = { namespace: 'live-test', id: 'fixture', scope: 'fixture' };
 let calls = 0, core;
 const options = {
   dataDir,
-  implementationHash: await hashArtifacts([fileURLToPath(new URL('../dist/src', import.meta.url)), fileURLToPath(new URL('../package-lock.json', import.meta.url))]),
+  implementationHashes: { probe: await hashArtifacts([fileURLToPath(new URL('../dist/src', import.meta.url)), fileURLToPath(new URL('../package-lock.json', import.meta.url))]) },
   channels: [defineGenerationChannel({ name: 'probe', version: '1',
     generate: { model: ('bigmodel' + '/' + model), instructions: 'For this connectivity test, reply with only OK.', sampling: { maxOutputTokens: 512 } },
     limits: { maxAttempts: 1, requestTimeoutMs: 45_000, timeoutMs: 60_000 },

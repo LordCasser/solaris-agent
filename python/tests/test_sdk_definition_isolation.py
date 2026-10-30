@@ -44,13 +44,13 @@ def test_server_copies_channel_and_tool_definitions_at_assembly():
                 data_dir=Path(directory),
                 channels=[channel],
                 providers=[PROVIDER],
-                tools=[tool],
-                implementation_hash="a" * 64,
+                registered_tools=[tool],
+                implementation_hashes={channel.name: "a" * 64 for channel in [channel]},
                 authorize=lambda _access: True,
                 resolve_credential=lambda _owner, _ref: "secret",
             )
             try:
-                channel.config["generate"]["instructions"] = "changed after assembly"
+                channel.config["configurations"]["generate"]["instructions"] = "changed after assembly"
                 tool.spec["description"] = "changed after assembly"
 
                 session = await server.create_session(
@@ -58,8 +58,8 @@ def test_server_copies_channel_and_tool_definitions_at_assembly():
                     principal={"namespace": "test", "id": "user", "scope": "test"},
                 )
                 stored = server._sessions[("generate", session.session_id)]
-                assert stored.config["generate"]["instructions"] == "original instructions"
-                assert server._tools["lookup"].spec["description"] == "Lookup"
+                assert stored.config["configurations"]["generate"]["instructions"] == "original instructions"
+                assert server._registered_tools["lookup"].spec["description"] == "Lookup"
 
                 for name in ("channels", "providers", "tools", "sessions", "loading", "closed", "protocol"):
                     assert not hasattr(server, name)
@@ -85,7 +85,7 @@ def test_workflow_context_exposes_business_interface_but_hides_lifecycle_state()
         channel = define_workflow_channel(
             name="workflow",
             version="1",
-            roles={"main": {
+            configurations={"main": {
                 "model": "model/test",
                 "instructions": "test",
                 "sampling": {"maxOutputTokens": 32},
@@ -99,7 +99,7 @@ def test_workflow_context_exposes_business_interface_but_hides_lifecycle_state()
                 data_dir=Path(directory),
                 channels=[channel],
                 providers=[PROVIDER],
-                implementation_hash="a" * 64,
+                implementation_hashes={channel.name: "a" * 64 for channel in [channel]},
                 authorize=lambda _access: True,
                 resolve_credential=lambda _owner, _ref: "secret",
             )

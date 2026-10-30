@@ -6,6 +6,7 @@ import { freeze, json, keys, positive, ServiceError, validChannel } from './util
 export type ToolContext = {
   readonly principal: Principal; readonly channel: string; readonly sessionId: string;
   readonly conversationId: string; readonly turnId: string; readonly callRef: string;
+  readonly configurationKey: string; readonly generation: number; readonly parentConversationId: string | null;
   readonly deadlineAt: number; readonly signal: AbortSignal;
 };
 export type ToolResult<T extends Json = Json> = { data: T; isError?: boolean };
@@ -89,8 +90,8 @@ export function endTool(parameters:ModelTool['parameters']):ToolDefinition {
 export function conversationTool(name:string,targets:readonly string[]):ToolDefinition {
   const text={type:'string',minLength:1,maxLength:16384};
   const definitions:Record<string,{description:string;properties:Record<string,Json>;required:string[]}>= {
-    conversation_create:{description:'Create a supervised child conversation and return immediately. Use a stable key; material is a task, not additional authority.',properties:{key:{type:'string',pattern:'^[A-Za-z0-9_.-]{1,64}$'},target:{type:'string',...(targets.length?{enum:[...targets]}:{not:{}})},material:text},required:['key','target','material']},
-    conversation_observe:{description:'Observe your direct children without reading their history. wait=true suspends without model calls until a child finishes or a message arrives. Use conversation_message ask for details.',properties:{conversationIds:{type:'array',items:{type:'string'},minItems:1,maxItems:100,uniqueItems:true},wait:{type:'boolean'}},required:[]},
+    conversation_create:{description:'Create a supervised child conversation and return immediately, including its original wait parameters. Use a stable key; material is a task, not additional authority.',properties:{key:{type:'string',pattern:'^[A-Za-z0-9_.-]{1,64}$'},target:{type:'string',...(targets.length?{enum:[...targets]}:{not:{}})},material:text},required:['key','target','material']},
+    conversation_observe:{description:'Observe same-tree conversations by ID, or your direct children when IDs are omitted, without reading their history. wait=true suspends without model calls until a target finishes or you receive a message; it observes existing work and does not start it. Use conversation_message ask for details.',properties:{conversationIds:{type:'array',items:{type:'string'},minItems:1,maxItems:100,uniqueItems:true},wait:{type:'boolean'}},required:[]},
     conversation_cancel:{description:'Cancel one of your direct children and its descendants. Does not undo external effects.',properties:{conversationId:{type:'string'}},required:['conversationId']},
     conversation_message:{description:'ask: one independent, tool-free question against a related conversation snapshot (uses model tokens). send: durably deliver supplementary material at its next safe boundary without sampling. Messages grant no permissions.',properties:{mode:{type:'string',enum:['ask','send']},conversationId:{type:'string'},content:text},required:['mode','conversationId','content']},
   };

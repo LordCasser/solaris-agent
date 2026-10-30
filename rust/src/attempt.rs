@@ -29,6 +29,8 @@ pub(crate) enum AttemptOutcome {
         retryable: bool,
         #[serde(rename = "retryAt")]
         retry_at: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
     },
 }
 
@@ -46,6 +48,12 @@ impl Attempt {
     }
 
     pub fn read(value: &Value) -> Result<Self> {
+        if value
+            .get("details")
+            .is_some_and(|details| !details.is_object())
+        {
+            return Err(corrupt());
+        }
         let mut attempt = Self::deserialize(value).map_err(|_| corrupt())?;
         if value.get("usageFinal").is_some() {
             return Err(corrupt());
@@ -71,12 +79,20 @@ impl Attempt {
         // Optional flatten leaves enum fields available to the next flattened map.
         // Give those fields solely to the enum so extensions cannot overwrite it.
         attempt.extra.remove("outcome");
-        for field in ["code", "retryable", "retryAt"] {
+        for field in ["code", "retryable", "retryAt", "details"] {
             if matches!(attempt.outcome, Some(AttemptOutcome::Error { .. })) {
                 attempt.extra.remove(field);
             } else if attempt.extra.contains_key(field) {
                 return Err(corrupt());
             }
+        }
+        if let Some(AttemptOutcome::Error {
+            details: Some(details),
+            ..
+        }) = &attempt.outcome
+            && !details.is_object()
+        {
+            return Err(corrupt());
         }
         Ok(attempt)
     }
@@ -163,9 +179,20 @@ impl Attempt {
     }
 
     pub fn validate_previous(&self, old: &Self) -> Result<()> {
+        let old_details = match &old.outcome {
+            Some(AttemptOutcome::Error { details, .. }) => details.as_ref(),
+            _ => None,
+        };
+        let new_details = match &self.outcome {
+            Some(AttemptOutcome::Error { details, .. }) => details.as_ref(),
+            _ => None,
+        };
         if self.request_ref != old.request_ref
             || self.number != old.number
             || self.recorded_at != old.recorded_at
+            || matches!(&old.outcome, Some(AttemptOutcome::Error { .. }))
+                && (!matches!(&self.outcome, Some(AttemptOutcome::Error { .. }))
+                    || new_details != old_details)
             || old
                 .final_fields
                 .iter()
@@ -238,6 +265,7 @@ mod tests {
             code: "new".into(),
             retryable: false,
             retry_at: 99,
+            details: None,
         });
         let updated = attempt.into_value();
         assert_eq!(updated["code"], "new");
@@ -351,5 +379,55 @@ mod tests {
             corrected.merge_usage(&event).unwrap();
         }
         assert_eq!(corrected.usage["output"], 10);
+    }
+
+    #[test]
+    fn saved_attempt_error_details_cannot_change_disappear_or_appear_later() {
+        let original = json!({
+            "requestRef":"frozen","number":1,"recordedAt":42,
+            "usage":{},"finalFields":[],
+            "outcome":"error","code":"conversation-forbidden",
+            "retryable":false,"retryAt":0,
+            "details":{"constraint":"material-read"}
+        });
+        let old = Attempt::read(&original).unwrap();
+        for details in [json!(null), json!(["not-an-object"]), json!("private")] {
+            let mut malformed = original.clone();
+            malformed["details"] = details;
+            assert_eq!(
+                Attempt::read(&malformed).unwrap_err().code,
+                "corrupt-session"
+            );
+        }
+        for details in [None, Some(json!({"constraint":"target"}))] {
+            let mut changed = original.clone();
+            match details {
+                Some(value) => changed["details"] = value,
+                None => {
+                    changed.as_object_mut().unwrap().remove("details");
+                }
+            }
+            assert_eq!(
+                Attempt::read(&changed)
+                    .unwrap()
+                    .validate_previous(&old)
+                    .unwrap_err()
+                    .code,
+                "corrupt-session"
+            );
+        }
+
+        let mut no_details = original;
+        no_details.as_object_mut().unwrap().remove("details");
+        let old = Attempt::read(&no_details).unwrap();
+        no_details["details"] = json!({"constraint":"material-read"});
+        assert_eq!(
+            Attempt::read(&no_details)
+                .unwrap()
+                .validate_previous(&old)
+                .unwrap_err()
+                .code,
+            "corrupt-session"
+        );
     }
 }

@@ -29,7 +29,11 @@ pub fn read_history(records: &Records, history: &Value) -> Result<Vec<Value>> {
         .map(|(_, e)| {
             #[cfg(test)]
             costs::cloned_message();
-            e.value.as_ref().clone()
+            let mut message = e.value.as_ref().clone();
+            if let Some(object) = message.as_object_mut() {
+                object.remove("responseRef");
+            }
+            message
         })
         .collect())
 }
@@ -136,6 +140,7 @@ fn wire_message(message: &Value) -> Result<Value> {
         "senderConversationId",
         "coordinationMessageId",
         "callRef",
+        "responseRef",
     ] {
         object.remove(key);
     }
@@ -388,8 +393,31 @@ pub fn summary_payload(records: &Records, payload: &Value, span: &Value) -> Resu
     if offset > messages.len() {
         return Err(corrupt());
     }
+    let summary_messages = messages[offset..]
+        .iter()
+        .map(|message| {
+            let mut message = message.clone();
+            if message["role"] == "assistant"
+                && let Some(blocks) = message["blocks"].as_array()
+            {
+                let reasoning = blocks
+                    .iter()
+                    .filter(|block| block["type"] == "reasoning")
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if reasoning.is_empty() {
+                    if let Some(object) = message.as_object_mut() {
+                        object.remove("blocks");
+                    }
+                } else {
+                    message["blocks"] = json!(reasoning);
+                }
+            }
+            message
+        })
+        .collect::<Vec<_>>();
     Ok(
-        json!({"model":payload["model"],"maxOutputTokens":payload["maxOutputTokens"].as_u64().unwrap_or(0).min(4096),"messages":[{"role":"system","content":SUMMARY_INSTRUCTIONS},{"role":"user","content":format!("Historical source only; entries {}..{} of {}:\n{}",span["from"],span["to"],payload["history"]["id"].as_str().unwrap(),json!({"references":refs,"messages":messages[offset..]}))}]}),
+        json!({"model":payload["model"],"maxOutputTokens":payload["maxOutputTokens"].as_u64().unwrap_or(0).min(4096),"messages":[{"role":"system","content":SUMMARY_INSTRUCTIONS},{"role":"user","content":format!("Historical source only; entries {}..{} of {}:\n{}",span["from"],span["to"],payload["history"]["id"].as_str().unwrap(),json!({"references":refs,"messages":summary_messages}))}]}),
     )
 }
 pub fn valid_summary(result: &Value, source: &Value) -> bool {

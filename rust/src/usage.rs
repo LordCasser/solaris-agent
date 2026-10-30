@@ -52,7 +52,7 @@ fn original_owner<'a>(
             .ok_or_else(corrupt)?;
         if source["purpose"] != "answer"
             || source["model"] != request["model"]
-            || ["submissionId", "turnId", "role", "deadlineAt"]
+            || ["submissionId", "turnId", "configurationKey", "deadlineAt"]
                 .iter()
                 .any(|field| source["owner"][*field] != request["owner"][*field])
         {
@@ -415,7 +415,7 @@ mod tests {
                 &mut data,
                 id,
                 model,
-                json!({"submissionId":sub,"conversationKey":format!("{sub}:scan"),"turnId":format!("turn-{sub}"),"role":"worker","deadlineAt":10}),
+                json!({"submissionId":sub,"conversationKey":format!("{sub}:scan"),"turnId":format!("turn-{sub}"),"configurationKey":"worker","deadlineAt":10}),
                 "answer",
                 None,
                 json!({"input":100,"output":20}),
@@ -426,7 +426,7 @@ mod tests {
             &mut data,
             "summary",
             "a/shared",
-            json!({"submissionId":"sub-one","turnId":"turn-sub-one","role":"worker","deadlineAt":10}),
+            json!({"submissionId":"sub-one","turnId":"turn-sub-one","configurationKey":"worker","deadlineAt":10}),
             "summary",
             Some("one"),
             json!({"input":10,"output":5}),

@@ -43,7 +43,7 @@ async fn server() -> (String, AgentServer, PathBuf, tokio::task::JoinHandle<()>)
         data_dir.clone(),
         Vec::<Channel>::new(),
         vec![],
-        "a".repeat(64),
+        std::collections::HashMap::new(),
         authorizer.clone(),
         authorizer,
     );
@@ -115,7 +115,7 @@ async fn authenticator_output_must_have_a_complete_identity() {
         data_dir.clone(),
         Vec::<Channel>::new(),
         vec![],
-        "a".repeat(64),
+        std::collections::HashMap::new(),
         authorizer.clone(),
         authorizer,
     ))

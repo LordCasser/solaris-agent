@@ -105,15 +105,22 @@ fn options(path: &PathBuf, host: Arc<Host>, cold: bool) -> ServerOptions {
     }
     let providers=catalog.into_iter().map(|(id,models)|json!({"id":id,"type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"fixture"},"models":models.into_iter().map(|id|json!({"id":id,"wireModelId":"same-wire","contextTokens":8192,"maxOutputTokens":256})).collect::<Vec<_>>()})).collect();
     let channel = define_workflow_channel(
-        json!({"name":"usage","version":"1","roles":roles,"limits":{"maxTransitions":64}}),
+        json!({"name":"usage","version":"1","configurations":roles,"limits":{"maxTransitions":64}}),
         host.clone(),
     )
     .unwrap();
     let mut options = ServerOptions::new(
         path.clone(),
-        if cold { vec![] } else { vec![channel] },
+        if cold { vec![] } else { vec![channel.clone()] },
         if cold { vec![] } else { providers },
-        "a".repeat(64),
+        if cold {
+            std::collections::HashMap::new()
+        } else {
+            std::collections::HashMap::from([(
+                channel.config["name"].as_str().unwrap().to_owned(),
+                "a".repeat(64),
+            )])
+        },
         host.clone(),
         host.clone(),
     );
@@ -150,7 +157,7 @@ async fn main() {
             .await
             .unwrap();
         let session = server
-            .create_session("usage", id, principal())
+            .create_session("usage", id, principal(), None)
             .await
             .unwrap();
         let branch_id = session.view().await.unwrap()["branch"]["branchId"]

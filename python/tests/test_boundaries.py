@@ -70,8 +70,8 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def open_server(self, *, channels=None, protocol=None, authorize=None, tools=()):
         server = await within(create_agent_server(
             data_dir=self.data_dir, channels=channels or [gen_channel()], providers=[PROVIDER],
-            implementation_hash=HASH, authorize=authorize or (lambda _access: True),
-            resolve_credential=lambda _owner, _ref: "test-secret", protocol=protocol or success(), tools=tools,
+            implementation_hashes={channel.name: HASH for channel in channels or [gen_channel()]}, authorize=authorize or (lambda _access: True),
+            resolve_credential=lambda _owner, _ref: "test-secret", protocol=protocol or success(), registered_tools=tools,
         ))
         self.servers.append(server)
         return server

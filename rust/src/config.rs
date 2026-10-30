@@ -230,7 +230,7 @@ fn normalized_base(mut config: Value) -> Result<Value> {
     Ok(config)
 }
 
-fn validate_role(role: &Value, channel_tools: &[Value], generation: bool) -> Result<()> {
+fn validate_role(role: &Value, _channel_tools: &[Value], generation: bool) -> Result<()> {
     keys(
         role,
         &[
@@ -239,7 +239,6 @@ fn validate_role(role: &Value, channel_tools: &[Value], generation: bool) -> Res
             "sampling",
             "context",
             "tools",
-            "modelTools",
             "end",
         ],
         "unsupported-configuration",
@@ -288,14 +287,7 @@ fn validate_role(role: &Value, channel_tools: &[Value], generation: bool) -> Res
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_else(|| vec![]);
-    let visible = role
-        .get("modelTools")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_else(|| selected.clone());
-    if role.get("tools").is_some_and(|v| !v.is_array())
-        || role.get("modelTools").is_some_and(|v| !v.is_array())
-    {
+    if role.get("tools").is_some_and(|v| !v.is_array()) {
         return Err(invalid("invalid-tools"));
     }
     let validate_names = |names: &[Value]| -> Result<()> {
@@ -310,11 +302,7 @@ fn validate_role(role: &Value, channel_tools: &[Value], generation: bool) -> Res
         Ok(())
     };
     validate_names(&selected)?;
-    validate_names(&visible)?;
-    if (generation && (!selected.is_empty() || !visible.is_empty()))
-        || visible.iter().any(|v| !selected.contains(v))
-        || selected.iter().any(|v| !channel_tools.contains(v))
-    {
+    if generation && !selected.is_empty() {
         return Err(invalid("tool-outside-channel"));
     }
     Ok(())
@@ -408,13 +396,13 @@ fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<
                     "tools",
                     "limits",
                     "conversation",
-                    "roles",
+                    "configurations",
                     "delegation",
                     "configuration",
                 ],
                 "unsupported-configuration",
             )?;
-            if config.get("roles").is_some() {
+            if config.get("configurations").is_some() {
                 return Err(invalid("invalid-channel"));
             }
             let role = config
@@ -426,7 +414,7 @@ fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<
             config
                 .as_object_mut()
                 .unwrap()
-                .insert("roles".into(), json!({"main":role}));
+                .insert("configurations".into(), json!({"main":role}));
         }
         Kind::Workflow | Kind::Loop => {
             let is_loop = kind == Kind::Loop;
@@ -437,7 +425,7 @@ fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<
                 "knowledge",
                 "tools",
                 "limits",
-                "roles",
+                "configurations",
                 "execute",
                 "delegation",
                 "configuration",
@@ -453,30 +441,30 @@ fn build_channel(kind: Kind, input: Value, handler: Arc<dyn Handler>) -> Result<
                     .ok_or_else(|| invalid("invalid-limit"))?;
                 positive(interval)?;
             }
-            let nested_roles = if let Some(execute) = config.get("execute") {
-                keys(execute, &["roles"], "unsupported-configuration")?;
-                execute.get("roles").cloned()
+            let nested_configurations = if let Some(execute) = config.get("execute") {
+                keys(execute, &["configurations"], "unsupported-configuration")?;
+                execute.get("configurations").cloned()
             } else {
                 None
             };
-            if config.get("roles").is_some() && nested_roles.is_some() {
+            if config.get("configurations").is_some() && nested_configurations.is_some() {
                 return Err(invalid("invalid-channel"));
             }
             if config.get("execute").is_some() {
                 config.as_object_mut().unwrap().remove("execute");
             }
-            let roles = nested_roles
-                .or_else(|| config.get("roles").cloned())
+            let configurations = nested_configurations
+                .or_else(|| config.get("configurations").cloned())
                 .unwrap_or_else(|| json!({}));
-            let roles = object(&roles, "invalid-workflow")?;
-            for (name, role) in roles {
+            let configurations = object(&configurations, "invalid-workflow")?;
+            for (name, role) in configurations {
                 identifier(name, false)?;
                 validate_role(role, &channel_tools, false)?;
             }
-            config
-                .as_object_mut()
-                .unwrap()
-                .insert("roles".into(), Value::Object(roles.clone()));
+            config.as_object_mut().unwrap().insert(
+                "configurations".into(),
+                Value::Object(configurations.clone()),
+            );
         }
     }
     if let Some(delegation) = config.get("delegation") {
@@ -654,6 +642,9 @@ pub struct ToolContext {
     pub channel: String,
     pub session_id: String,
     pub conversation_id: String,
+    pub configuration_key: String,
+    pub generation: u64,
+    pub parent_conversation_id: Option<String>,
     pub turn_id: String,
     pub call_ref: String,
     pub deadline_at: u64,

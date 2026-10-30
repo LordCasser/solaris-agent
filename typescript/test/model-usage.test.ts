@@ -19,7 +19,8 @@ const generation=(model='gateway/org/Model')=>defineGenerationChannel({name:'usa
 const successful:ProviderProtocol={async *stream(){yield {type:'result',text:'ok',stop:'stop',usage:{input:100,output:20,cacheRead:90,cacheWrite:5,reasoning:3},finalFields:['input','output','cacheRead','cacheWrite','reasoning']};}};
 async function fixture(t:test.TestContext,options:Partial<ServerOptions>={}) {
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-usage-'));
-  const base:ServerOptions={dataDir,implementationHash:'e'.repeat(64),channels:[generation()],providers:[provider],authorize:()=>true,resolveCredential:()=> 'secret',protocol:successful,...options};
+  const channels=options.channels??[generation()];
+  const base:ServerOptions={dataDir,implementationHashes:options.implementationHashes??Object.fromEntries(channels.map(channel=>[channel.name,'e'.repeat(64)])),channels,providers:[provider],authorize:()=>true,resolveCredential:()=> 'secret',protocol:successful,...options};
   const servers:Awaited<ReturnType<typeof createAgentServer>>[]=[];
   const open=async(overrides:Partial<ServerOptions>={})=>{const server=await createAgentServer({...base,...overrides});servers.push(server);return server;};
   const server=await open();t.after(async()=>{for(const server of servers)await server.close();await rm(dataDir,{recursive:true,force:true});});
@@ -31,7 +32,7 @@ const gate=()=>{let resolve!:()=>void;return {promise:new Promise<void>(r=>{reso
 
 test('provider/model strings select exact catalog identities independently of shared wire names',async t=>{
   const seen:string[]=[],access:string[]=[],other={...provider,id:'other'};
-  const workflow=defineWorkflowChannel({name:'usage',version:'1',readOutput:text=>text,execute:{roles:{a:role(),b:role('gateway/alias'),c:role('other/org/Model')},initial:():number=>0,async advance(index,ctx){
+  const workflow=defineWorkflowChannel({name:'usage',version:'1',readOutput:text=>text,execute:{configurations:{a:role(),b:role('gateway/alias'),c:role('other/org/Model')},initial:():number=>0,async advance(index,ctx){
     const name=['a','b','c'][index],answer=await ctx.request(name,name,'question');if(answer.status!=='completed')return;
     if(index<2)await ctx.save(index+1);else await ctx.finish('done');
   }}});
@@ -94,7 +95,7 @@ test('usage scopes and HTTP reject unsupported parameters and keep explicit null
 
 test('read statistics survive missing catalog and implementation without touching credentials or evidence authorization',async t=>{
   const f=await fixture(t);await(await f.session.submit({requestId:'one',content:'question'})).wait();const original=await f.session.usage();await f.server.close();
-  let checks=0;const restored=await f.open({channels:[],providers:[],implementationHash:'f'.repeat(64),authorize:access=>{checks++;assert.equal(access.tool,undefined);return true;},resolveCredential:()=>{throw new Error('credential read');},protocol:{async *stream(){throw new Error('resumed');}}});
+  let checks=0;const restored=await f.open({channels:[],providers:[],implementationHashes:{},authorize:access=>{checks++;assert.equal(access.tool,undefined);return true;},resolveCredential:()=>{throw new Error('credential read');},protocol:{async *stream(){throw new Error('resumed');}}});
   const session=await restored.openSession({channel:'usage',sessionId:f.session.sessionId,principal});assert.deepEqual(await session.usage(),original);assert.ok(checks>=3);
   const file=join(f.dataDir,'usage','sessions',session.sessionId,'main.jsonl');await restored.close();await appendFile(file,'{"version":1');
   const readOnly=await f.open({channels:[],providers:[]});const handle=await readOnly.openSession({channel:'usage',sessionId:session.sessionId,principal});assert.deepEqual(await handle.usage(),original);assert.ok((await readFile(file,'utf8')).endsWith('{"version":1'));

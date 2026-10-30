@@ -102,7 +102,8 @@ def request(port, method, path, body=None, token=API_TOKEN):
         connection.request(method, path, None if body is None else json.dumps(body), headers)
         response = connection.getresponse()
         data = response.read()
-        result = data.decode() if "text/event-stream" in response.getheader("Content-Type", "") else json.loads(data)
+        result = (data.decode() if "text/event-stream" in response.getheader("Content-Type", "")
+                  else json.loads(data) if data else None)
         return response.status, dict(response.getheaders()), result
     finally:
         connection.close()
@@ -223,8 +224,8 @@ def check(language, session_ids):
                                      ("POST", "/rewinds", {"operationId": "unsupported", "pointId": "point", "expectedHead": {"branchId": "branch", "head": "head"}})):
             _, unsupported = expect(port, method, path + suffix, 400, body)
             assert unsupported["error"]["code"] == "unsupported-capability", unsupported
-        headers, method = expect(port, "DELETE", path, 405)
-        assert next(v for k, v in headers.items() if k.lower() == "allow") == "GET, PUT"
+        headers, method = expect(port, "PATCH", path, 405)
+        assert next(v for k, v in headers.items() if k.lower() == "allow") == "GET, PUT, DELETE"
         transcript["method"] = method
         _, invalid = expect(port, "POST", path + "/inputs", 400, {"requestId": "q", "content": "held", "mode": "followUp"})
         transcript["generation-mode"] = invalid

@@ -42,15 +42,15 @@ def channel(role=None, advance=None, kind="workflow"):
             assert facts["items"][-1]["callRef"] == result["callRef"]
             await context.finish("accepted")
     factory = define_loop_channel if kind == "loop" else define_workflow_channel
-    return factory(name="workflow", version="1", roles={"analyst": role or ROLE},
+    return factory(name="workflow", version="1", configurations={"analyst": role or ROLE},
                    tools=(role or ROLE).get("tools", []), initial=lambda _: {}, advance=advance or complete,
                    read_output=lambda text, _: text, **({"interval_ms": 60000} if kind == "loop" else {}))
 
 
 async def open_core(directory, definition, model, tools=(), authorize=lambda _: True, **options):
     return await create_agent_server(data_dir=directory, channels=[definition], providers=[PROVIDER],
-                                     implementation_hash="d"*64, authorize=authorize,
-                                     resolve_credential=lambda *_: "key", protocol=model, tools=tools, **options)
+                                     implementation_hashes={channel.name: "d"*64 for channel in [definition]}, authorize=authorize,
+                                     resolve_credential=lambda *_: "key", protocol=model, registered_tools=tools, **options)
 
 
 async def session(core):
@@ -68,12 +68,12 @@ async def finish(handle):
 @pytest.mark.parametrize("kind", ["workflow", "loop"])
 def test_end_is_frozen_visible_and_completes_without_extra_sampling(tmp_path, kind):
     async def scenario():
-        role = {**ROLE, "tools": [], "modelTools": []}
+        role = {**ROLE, "tools": []}
         definition = channel(role, kind=kind)
         model = Model([response(call())])
         core = await open_core(tmp_path, definition, model)
         try:
-            definition.config["roles"]["analyst"]["end"] = {"type": "object", "required": ["changed"]}
+            definition.config["configurations"]["analyst"]["end"] = {"type": "object", "required": ["changed"]}
             handle = await session(core)
             await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"), request_id="run", content="task")
             assert await finish(handle) == {"status": "completed", "output": "accepted"}
@@ -85,7 +85,65 @@ def test_end_is_frozen_visible_and_completes_without_extra_sampling(tmp_path, ki
             fact, = (await handle.tool_facts(ref_for(handle), request_id="run"))["items"]
             assert fact["outcome"] == "succeeded" and fact["arguments"] == {"value": {"report": "candidate"}}
             assert fact["evidence"] == fact["arguments"]
+            assert fact["conversationId"] == handle._stored.records[ref_for(handle)]["id"]
+            assert fact["investigationRef"] == ref_for(handle)
         finally:
+            await core.close()
+    asyncio.run(scenario())
+
+
+def test_fact_reads_recheck_lifecycle_after_authorization_and_before_delivery(tmp_path):
+    async def scenario():
+        session_id = str(uuid4())
+        pause_reads = False
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def authorize(access):
+            if (pause_reads and access["action"] == "read"
+                    and access.get("tool", {}).get("name") == "lookup"):
+                entered.set()
+                await release.wait()
+                return False
+            return True
+
+        lookup = define_tool(name="lookup", description="Lookup", parameters={"type": "object"},
+                             execute=lambda *_: {"data": "evidence-" + "x" * 512})
+        role = {**ROLE, "tools": ["lookup"]}
+        model = Model([response(call("lookup", {}, "lookup-call")), response(call())])
+        core = await open_core(tmp_path, channel(role), model, [lookup], authorize,
+                               max_model_output_bytes=128)
+        try:
+            handle = await core.create_session(channel="workflow", session_id=session_id, principal=OWNER)
+            await handle.submit(branch_id=handle._stored.records.get("current", {}).get("branchId"),
+                                request_id="run", content="task")
+            assert await finish(handle) == {"status": "completed", "output": "accepted"}
+            ref = ref_for(handle)
+            facts = (await handle.tool_facts(ref, request_id="run"))["items"]
+            lookup_fact = next(item for item in facts if item["name"] == "lookup")
+            assert "ref" in lookup_fact["evidence"]
+            assert "value" in lookup_fact["arguments"]
+
+            pause_reads = True
+            reading = asyncio.create_task(handle.read_tool_value(
+                ref, lookup_fact["callRef"], "evidence", request_id="run"))
+            await asyncio.wait_for(entered.wait(), 3)
+            await core.delete_session(channel="workflow", session_id=session_id, principal=OWNER)
+            fresh = await core.create_session(channel="workflow", session_id=session_id, principal=OWNER)
+            release.set()
+            with pytest.raises(ServiceError, match="session-closed"):
+                await reading
+
+            for read in (
+                lambda: handle.tool_facts(ref, request_id="run", until_commit=1),
+                lambda: handle.read_tool_value(ref, lookup_fact["callRef"], "arguments", request_id="run"),
+                lambda: handle.read_tool_value(ref, lookup_fact["callRef"], "evidence", request_id="run"),
+            ):
+                with pytest.raises(ServiceError, match="session-closed"):
+                    await read()
+            assert fresh._stored is not handle._stored
+            assert not fresh._stored.records.get("call:" + lookup_fact["callRef"])
+        finally:
+            release.set()
             await core.close()
     asyncio.run(scenario())
 

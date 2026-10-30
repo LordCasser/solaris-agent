@@ -38,7 +38,7 @@ async function skills(t:test.TestContext) {
 }
 
 test('configuration declaration projects selectors and exact skill IDs without private values',async t=>{
-  const directory=await skills(t),f=await setup(t,{channels:[interactive(directory)],providers:[provider],tools:[defineTool(query())]});
+  const directory=await skills(t),f=await setup(t,{channels:[interactive(directory)],providers:[provider],registeredTools:[defineTool(query())]});
   const session=await f.create(),view=await session.configuration();
   assert.deepEqual(view.values,{});
   assert.deepEqual(view.options.knowledge,['engineering/review','product/review']);
@@ -56,21 +56,21 @@ test('configuration declaration projects selectors and exact skill IDs without p
 
 test('skill directory rejects root files, skips symlinks, and requires declared IDs to exist',async t=>{
   const directory=await skills(t);await writeFile(join(directory,'SKILL.md'),'root skill');
-  const invalidRoot=await setup(t,{channels:[interactive(directory)],providers:[provider],tools:[defineTool(query())]});
+  const invalidRoot=await setup(t,{channels:[interactive(directory)],providers:[provider],registeredTools:[defineTool(query())]});
   await assert.rejects(invalidRoot.create(),/invalid-configuration/);
   await rm(join(directory,'SKILL.md'));
   await mkdir(join(directory,'linked'),{recursive:true});
   await symlink(join(directory,'engineering','review','SKILL.md'),join(directory,'linked','SKILL.md'));
-  const f=await setup(t,{channels:[interactive(directory)],providers:[provider],tools:[defineTool(query())]});
+  const f=await setup(t,{channels:[interactive(directory)],providers:[provider],registeredTools:[defineTool(query())]});
   const session=await f.create();assert.deepEqual((await session.configuration()).options.knowledge,['engineering/review','product/review']);
-  const missing=await setup(t,{channels:[interactive(directory,{configuration:{...configuration(directory),knowledge:{directory,ids:['missing/review']}}})],providers:[provider],tools:[defineTool(query())]});
+  const missing=await setup(t,{channels:[interactive(directory,{configuration:{...configuration(directory),knowledge:{directory,ids:['missing/review']}}})],providers:[provider],registeredTools:[defineTool(query())]});
   await assert.rejects(missing.create(),/invalid-configuration/);
 });
 
 test('new sessions snapshot current skill files and existing sessions reopen after the directory is deleted',async t=>{
   const directory=await skills(t),dataDir=await mkdtemp(join(tmpdir(),'solaris-config-skill-snapshot-'));
   const payloads:any[]=[];
-  const f=await setup(t,{dataDir,channels:[interactive(directory)],providers:[provider],tools:[defineTool(query())],protocol:{async *stream(request){payloads.push(request.payload);yield {type:'result',text:'answer',stop:'stop'};}}});
+  const f=await setup(t,{dataDir,channels:[interactive(directory)],providers:[provider],registeredTools:[defineTool(query())],protocol:{async *stream(request){payloads.push(request.payload);yield {type:'result',text:'answer',stop:'stop'};}}});
   t.after(()=>rm(directory,{recursive:true,force:true}));
   await writeFile(join(directory,'engineering','review','SKILL.md'),'latest skill body');
   const session=await f.create();
@@ -97,7 +97,7 @@ test('new sessions snapshot current skill files and existing sessions reopen aft
 test('configuration GET requires read while PUT requires only configure permission',async t=>{
   const directory=await skills(t);let canConfigure=false,canRead=true;
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-configuration-auth-'));
-  const core=await createAgentServer({dataDir,implementationHash:'c'.repeat(64),channels:[interactive(directory)],providers:[provider],tools:[defineTool(query())],authorize:a=>(a.action!=='configure'||canConfigure)&&(a.action!=='read'||canRead),resolveCredential:()=> 'secret',protocol:{async *stream(){yield {type:'result',text:'ok',stop:'stop'};}}});
+  const core=await createAgentServer({dataDir,implementationHashes:{investigation:'c'.repeat(64)},channels:[interactive(directory)],providers:[provider],registeredTools:[defineTool(query())],authorize:a=>(a.action!=='configure'||canConfigure)&&(a.action!=='read'||canRead),resolveCredential:()=> 'secret',protocol:{async *stream(){yield {type:'result',text:'ok',stop:'stop'};}}});
   const server=createHttpServer(core,request=>request.headers.authorization==='Bearer alice'?principal:undefined);
   server.listen(0,'127.0.0.1');await once(server,'listening');
   const address=server.address();assert.ok(address&&typeof address==='object');
@@ -183,7 +183,7 @@ test('a late duplicate returns the accepted input after execute permission is re
 test('queued inputs keep their accepted model, instruction, budget, and skill selection',async t=>{
   const directory=await skills(t),firstStarted=deferred(),releaseFirst=deferred();
   const payloads:any[]=[];
-  const f=await setup(t,{channels:[interactive(directory)],providers:[provider],tools:[defineTool(query())],protocol:{async *stream(request){payloads.push(request.payload);if(payloads.length===1){firstStarted.resolve();await releaseFirst.promise;}yield {type:'result',text:'answer',stop:'stop'};}}});
+  const f=await setup(t,{channels:[interactive(directory)],providers:[provider],registeredTools:[defineTool(query())],protocol:{async *stream(request){payloads.push(request.payload);if(payloads.length===1){firstStarted.resolve();await releaseFirst.promise;}yield {type:'result',text:'answer',stop:'stop'};}}});
   const session=await f.create();
   const a=await session.submit({branchId:'main',requestId:'a',content:'first'});await firstStarted.promise;
   const b=await session.submit({branchId:'main',requestId:'b',content:'queued'});
@@ -201,7 +201,7 @@ test('queued inputs keep their accepted model, instruction, budget, and skill se
 
 test('skill authorization follows selected and retained sources across turns',async t=>{
   const directory=await skills(t);let skillReadable=false,calls=0;const checked:string[][]=[];
-  const f=await setup(t,{channels:[interactive(directory)],providers:[provider],tools:[defineTool(query())],
+  const f=await setup(t,{channels:[interactive(directory)],providers:[provider],registeredTools:[defineTool(query())],
     authorize:access=>{checked.push([...access.sources]);return !access.sources.includes('skill:product/review')||skillReadable;},
     protocol:{async *stream(){calls++;yield {type:'result',text:'derived answer',stop:'stop'};}}});
   const session=await f.create();
@@ -236,7 +236,7 @@ test('cold recovery retries the frozen request after defaults and the skill file
   const channel=interactive(directory);
   const oldProtocol:ProviderProtocol={async *stream(request,signal){payloads.push(request.payload);initialStarted();await Promise.race([gate,new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}))]);if(signal.aborted)return;yield {type:'result',text:'ok',stop:'stop'};}};
   const newProtocol:ProviderProtocol={async *stream(request){payloads.push(request.payload);yield {type:'result',text:'ok',stop:'stop'};}};
-  const f=await setup(t,{dataDir,channels:[channel],providers:[provider],tools:[defineTool(query())],protocol:oldProtocol});
+  const f=await setup(t,{dataDir,channels:[channel],providers:[provider],registeredTools:[defineTool(query())],protocol:oldProtocol});
   let core=f.core;
   t.after(async()=>{firstGate();await f.core.close();if(core!==f.core)await core.close();await rm(dataDir,{recursive:true,force:true});});
   const session=await core.createSession({channel:'investigation',sessionId,principal:owner});
@@ -306,7 +306,7 @@ test('cold validation keeps a completed child under its birth configuration afte
     if(names.includes('conversation_create')&&!request.payload.messages.some(message=>message.role==='tool')){yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'create',name:'conversation_create',arguments:JSON.stringify({key:'child',target:'research',material:'child task'})}]};return;}
     yield {type:'result',text:'parent result',stop:'stop'};
   }};
-  const f=await setup(t,{channels:[channel],tools:[defineTool(query())],protocol});
+  const f=await setup(t,{channels:[channel],registeredTools:[defineTool(query())],protocol});
   const session=await f.create();
   const first=await session.submit({branchId:'main',requestId:'birth-config',content:'start child'});
   assert.equal((await first.wait()).status,'completed');
@@ -466,7 +466,7 @@ test('shared tool quota prevents child query after the parent consumes the sole 
     if(child){yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'ask',name:'conversation_message',arguments:JSON.stringify({mode:'ask',conversationId:child.conversationId,content:'answer'})}]};return;}
     yield {type:'result',text:'done',stop:'stop'};
   }};
-  const f=await setup(t,{channels:[channel],tools:[defineTool({...query(),execute:()=>{executed++;return {data:'ok'};}})],protocol});
+  const f=await setup(t,{channels:[channel],registeredTools:[defineTool({...query(),execute:()=>{executed++;return {data:'ok'};}})],protocol});
   const session=await f.create();await session.configure({branchId:'main',values:{limits:{maxToolCalls:1}}});
   const receipt=await session.submit({branchId:'main',requestId:'tool-budget',content:'create and run child query'});
   assert.deepEqual(await receipt.wait(),{status:'failed',code:'tool-call-limit'});
@@ -490,8 +490,8 @@ test('tool selection and generation limits only narrow the execution conversatio
     configuration:{conversations:{investigator:{model:['model/text'],maxOutputTokens:{min:16,max:512},tools:['query']}},delegation:{maxGeneration:{min:0,max:2},maxChildren:{min:1,max:4},targets:['research']}},
     delegation:{targets:{research:{...role,tools:['query']}},maxGeneration:2,maxChildren:4},
     limits:{timeoutMs:20_000,toolTimeoutMs:10_000},readOutput:(text:string)=>({text}),
-    execute:{roles:{investigator:{...role,tools:['query']}},initial:()=>({done:false}),progress:()=>({total:1,completed:0}),async advance(state:any,ctx:any){const result=await ctx.investigate('child','investigator',ctx.input);if(result.status==='completed')await ctx.finish('done');}},
-  } as any)],providers:[provider],tools:[defineTool(query())],protocol:{async *stream(request){if(request.payload.tools?.some((tool:any)=>tool.name==='conversation_create'))yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'create-child',name:'conversation_create',arguments:JSON.stringify({key:'child',target:'research',material:'child task'})}]};else yield {type:'result',text:'ok',stop:'stop'};}}});
+    execute:{configurations:{investigator:{...role,tools:['query']}},initial:()=>({done:false}),progress:()=>({total:1,completed:0}),async advance(state:any,ctx:any){const result=await ctx.investigate('child','investigator',ctx.input);if(result.status==='completed')await ctx.finish('done');}},
+  } as any)],providers:[provider],registeredTools:[defineTool(query())],protocol:{async *stream(request){if(request.payload.tools?.some((tool:any)=>tool.name==='conversation_create'))yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'create-child',name:'conversation_create',arguments:JSON.stringify({key:'child',target:'research',material:'child task'})}]};else yield {type:'result',text:'ok',stop:'stop'};}}});
   const session=await f.create();
   await assert.rejects(session.configure({values:{conversations:{investigator:{tools:['conversation_create']}}}}),/invalid-configuration/);
   await session.configure({branchId:'main',values:{delegation:{maxGeneration:0},conversations:{investigator:{tools:[]}}}});
@@ -503,9 +503,7 @@ test('tool selection and generation limits only narrow the execution conversatio
   const conversations=[...records].filter(([key])=>key.startsWith('conversation:')).map(([,value])=>value);
   assert.equal(conversations.length,1);
   assert.ok(!conversations[0].tools.includes('query'));
-  assert.ok(!conversations[0].modelTools.includes('query'));
   assert.ok(!conversations[0].tools.includes('conversation_create'));
-  assert.ok(!conversations[0].modelTools.includes('conversation_create'));
   assert.ok(conversations[0].tools.includes('end'));
   assert.ok(conversations[0].tools.includes('conversation_observe'));
 });
@@ -513,7 +511,7 @@ test('tool selection and generation limits only narrow the execution conversatio
 test('later configuration cannot restore a tool denied when the interactive session was born',async t=>{
   const seen:string[][]=[];let queryAllowed=false,executed=0;
   const channel=interactive(await skills(t),{conversation:{...role,tools:['query']}});
-  const f=await setup(t,{channels:[channel],providers:[provider],tools:[defineTool({...query(),execute:()=>{executed++;return {data:'unexpected'};}})],
+  const f=await setup(t,{channels:[channel],providers:[provider],registeredTools:[defineTool({...query(),execute:()=>{executed++;return {data:'unexpected'};}})],
     authorize:access=>access.action!=='tool'||access.tool?.name!=='query'||queryAllowed,
     protocol:{async *stream(request){
       const names=request.payload.tools?.map(tool=>tool.name)??[];seen.push(names);
@@ -535,7 +533,7 @@ test('later configuration cannot restore a tool denied when the interactive sess
 
 test('empty configuration replacement restores tools from the session defaults',async t=>{
   const directory=await skills(t),seen:string[][]=[];let executed=0;
-  const f=await setup(t,{channels:[interactive(directory)],providers:[provider],tools:[defineTool({...query(),execute:()=>{executed++;return {data:'restored'};}})],protocol:{async *stream(request){
+  const f=await setup(t,{channels:[interactive(directory)],providers:[provider],registeredTools:[defineTool({...query(),execute:()=>{executed++;return {data:'restored'};}})],protocol:{async *stream(request){
     const names=request.payload.tools?.map(tool=>tool.name)??[];seen.push(names);
     const messages=request.payload.messages,latest=messages.at(-1)?.content??'';
     if(latest==='restored phase'&&!messages.some(message=>message.role==='tool')) {
@@ -554,7 +552,7 @@ test('empty configuration replacement restores tools from the session defaults',
 });
 
 test('rewind restores the configuration at its safe point',async t=>{
-  const directory=await skills(t),f=await setup(t,{channels:[interactive(directory)],providers:[provider],tools:[defineTool(query())],protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}});
+  const directory=await skills(t),f=await setup(t,{channels:[interactive(directory)],providers:[provider],registeredTools:[defineTool(query())],protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}});
   const session=await f.create(),a=await session.submit({branchId:'main',requestId:'a',content:'first'});await a.wait();
   const point=(await session.safePoints({branchId:'main'})).items.at(-1)!;
   await session.configure({branchId:'main',values:{conversations:{main:{instructions:'strict',model:'model/alt'}}}});

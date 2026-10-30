@@ -89,6 +89,25 @@ impl Authorizer for GateAuthorizer {
     }
 }
 
+struct RecoveryGate {
+    enabled: Arc<AtomicBool>,
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
+}
+#[async_trait]
+impl Authorizer for RecoveryGate {
+    async fn authorize(&self, access: Value) -> Authorization {
+        if self.enabled.load(Ordering::SeqCst)
+            && access["action"] == "execute"
+            && access["principal"]["id"] == "owner"
+        {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        Authorization::Allowed
+    }
+}
+
 struct MockProtocol {
     respond: Arc<dyn Fn(Value) -> ModelStream + Send + Sync>,
 }
@@ -114,9 +133,17 @@ fn options(
 ) -> ServerOptions {
     let mut opts = ServerOptions::new(
         dir,
-        channels,
+        channels.clone(),
         vec![provider()],
-        HASH.repeat(64),
+        channels
+            .iter()
+            .map(|channel| {
+                (
+                    channel.config["name"].as_str().unwrap().to_owned(),
+                    HASH.repeat(64),
+                )
+            })
+            .collect(),
         authorizer,
         Arc::new(Allow),
     );
@@ -148,8 +175,131 @@ async fn open_server(
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn recovery_snapshot_skips_deleted_session_without_recreating_its_journal() {
+    let dir = TempDir::new();
+    let started = Arc::new(Notify::new());
+    let first_protocol = MockProtocol::new({
+        let started = started.clone();
+        move |_| {
+            let started = started.clone();
+            Box::pin(stream! {
+                started.notify_one();
+                std::future::pending::<()>().await;
+                yield Ok(json!({"type":"result","text":"done","stop":"stop"}));
+            }) as ModelStream
+        }
+    });
+    let enabled = Arc::new(AtomicBool::new(false));
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let auth: Arc<dyn Authorizer> = Arc::new(RecoveryGate {
+        enabled: enabled.clone(),
+        reached: reached.clone(),
+        release: release.clone(),
+    });
+    let server = open_server(&dir, Arc::new(first_protocol), auth.clone()).await;
+    let id_a = "11111111-1111-4111-8111-111111111111";
+    let id_b = "22222222-2222-4222-8222-222222222222";
+    let id_c = "33333333-3333-4333-8333-333333333333";
+    let session_a = within(server.create_session("chat", id_a, owner(), None))
+        .await
+        .unwrap();
+    server
+        .create_session("chat", id_b, owner(), None)
+        .await
+        .unwrap();
+    server
+        .create_session("chat", id_c, owner(), None)
+        .await
+        .unwrap();
+    let branch_id = session_a.view().await.unwrap()["branch"]["branchId"]
+        .as_str()
+        .map(str::to_owned);
+    within(session_a.submit(
+        "pending",
+        json!("continue"),
+        solaris_agent::InputOptions {
+            branch_id,
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    within(started.notified()).await;
+    within(server.close()).await.unwrap();
+
+    let orphan = dir
+        .0
+        .join("chat")
+        .join("sessions")
+        .join("44444444-4444-4444-8444-444444444444");
+    std::fs::create_dir_all(&orphan).unwrap();
+    enabled.store(true, Ordering::SeqCst);
+    let recovered = open_server(
+        &dir,
+        Arc::new(MockProtocol::new(|_| {
+            Box::pin(futures_stream::iter(vec![Ok(
+                json!({"type":"result","text":"done","stop":"stop"}),
+            )]))
+        })),
+        auth,
+    )
+    .await;
+    let recovering = {
+        let recovered = recovered.clone();
+        tokio::spawn(async move { recovered.recover().await })
+    };
+    within(reached.notified()).await;
+    within(recovered.delete_session("chat", id_b, owner()))
+        .await
+        .unwrap();
+    enabled.store(false, Ordering::SeqCst);
+    let recreated =
+        within(recovered.create_session("chat", id_b, owner(), Some(json!({"version":"new"}))))
+            .await
+            .unwrap();
+    let recreated_journal = dir
+        .0
+        .join("chat")
+        .join("sessions")
+        .join(id_b)
+        .join("main.jsonl");
+    let recreated_before = std::fs::read(&recreated_journal).unwrap();
+    within(recovered.delete_session("chat", id_c, owner()))
+        .await
+        .unwrap();
+    enabled.store(true, Ordering::SeqCst);
+    release.notify_one();
+    within(recovering).await.unwrap().unwrap();
+    assert_eq!(
+        recreated.view().await.unwrap()["metadata"]["version"],
+        "new"
+    );
+    assert_eq!(std::fs::read(&recreated_journal).unwrap(), recreated_before);
+    let deleted_journal = dir.0.join("chat").join("sessions").join(id_c);
+    assert!(!deleted_journal.exists());
+    assert!(!orphan.join("main.jsonl").exists());
+    within(recovered.close()).await.unwrap();
+
+    enabled.store(false, Ordering::SeqCst);
+    let cold = open_server(
+        &dir,
+        Arc::new(MockProtocol::new(|_| {
+            Box::pin(futures_stream::iter(Vec::<Result<Value>>::new()))
+        })),
+        Arc::new(Allow),
+    )
+    .await;
+    within(cold.recover()).await.unwrap();
+    assert!(!deleted_journal.exists());
+    assert!(!orphan.join("main.jsonl").exists());
+    within(cold.close()).await.unwrap();
+}
+
 async fn create_session(server: &AgentServer) -> solaris_agent::Session {
-    within(server.create_session("chat", &Uuid::new_v4().to_string(), owner()))
+    within(server.create_session("chat", &Uuid::new_v4().to_string(), owner(), None))
         .await
         .unwrap()
 }
@@ -198,6 +348,24 @@ fn records(rows: &[Value]) -> std::collections::BTreeMap<String, Value> {
         }
     }
     records
+}
+fn response_text(dir: &TempDir, channel: &str, sid: &str, request: &Value) -> String {
+    let body = &request["resultBody"];
+    let path = dir
+        .0
+        .join(channel)
+        .join("sessions")
+        .join(sid)
+        .join("artifacts")
+        .join(format!("{}.json", body["ref"].as_str().unwrap()));
+    let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    value["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .map(|block| block["text"].as_str().unwrap())
+        .collect()
 }
 fn summary_text(payload: &Value) -> bool {
     payload["messages"][0]["content"]
@@ -490,7 +658,8 @@ async fn saved_summary_result_is_adopted_after_recovery_without_a_second_sample(
         .1
         .clone();
     let summary = before[&format!("request:{}", span["summary"].as_str().unwrap())].clone();
-    assert_eq!(summary["result"]["text"], SUMMARY);
+    assert!(summary["result"]["text"].is_null());
+    assert_eq!(response_text(&dir, "chat", &sid, &summary), SUMMARY);
     assert!(span["replacement"].is_null());
     within(server.close()).await.unwrap();
 
@@ -580,10 +749,9 @@ async fn cancellation_after_a_saved_summary_result_does_not_adopt_it() {
         .unwrap()
         .1
         .clone();
-    assert_eq!(
-        before[&format!("request:{}", span["summary"].as_str().unwrap())]["result"]["text"],
-        SUMMARY
-    );
+    let summary = &before[&format!("request:{}", span["summary"].as_str().unwrap())];
+    assert!(summary["result"]["text"].is_null());
+    assert_eq!(response_text(&dir, "chat", &sid, summary), SUMMARY);
     let aborted = within(
         session.abort(solaris_agent::CancelOptions {
             branch_id: session
@@ -674,7 +842,7 @@ async fn saved_generation_result_recovers_without_resampling_before_read_output(
     )
     .await;
     let sid = Uuid::new_v4().to_string();
-    let session = within(server.create_session("generate", &sid, owner()))
+    let session = within(server.create_session("generate", &sid, owner(), None))
         .await
         .unwrap();
     let receipt = within(
@@ -779,7 +947,7 @@ fn never_workflow_channel() -> solaris_agent::Channel {
     analyst["end"] =
         json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]});
     define_workflow_channel(
-        json!({"name":"workflow","version":"1","tools":["lookup"],"roles":{"analyst":analyst}}),
+        json!({"name":"workflow","version":"1","tools":["lookup"],"configurations":{"analyst":analyst}}),
         Arc::new(NeverWorkflow),
     )
     .unwrap()
@@ -805,15 +973,21 @@ async fn interrupted_never_tool_is_not_reexecuted_after_recovery() {
         dir.0.clone(),
         vec![never_workflow_channel()],
         vec![provider()],
-        HASH.repeat(64),
+        std::collections::HashMap::from([(
+            never_workflow_channel().config["name"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            HASH.repeat(64),
+        )]),
         Arc::new(Allow),
         Arc::new(Allow),
     );
-    opts.tools = vec![tool.clone()];
+    opts.registered_tools = vec![tool.clone()];
     opts.protocol = Arc::new(protocol);
     let server = within(AgentServer::create(opts)).await.unwrap();
     let sid = Uuid::new_v4().to_string();
-    let session = within(server.create_session("workflow", &sid, owner()))
+    let session = within(server.create_session("workflow", &sid, owner(), None))
         .await
         .unwrap();
     within(
@@ -859,11 +1033,17 @@ async fn interrupted_never_tool_is_not_reexecuted_after_recovery() {
         dir.0.clone(),
         vec![never_workflow_channel()],
         vec![provider()],
-        HASH.repeat(64),
+        std::collections::HashMap::from([(
+            never_workflow_channel().config["name"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            HASH.repeat(64),
+        )]),
         Arc::new(Allow),
         Arc::new(Allow),
     );
-    opts.tools = vec![tool];
+    opts.registered_tools = vec![tool];
     opts.protocol = Arc::new(recovered_protocol);
     let recovered = within(AgentServer::create(opts)).await.unwrap();
     let handle = within(recovered.open_session("workflow", &sid, owner()))

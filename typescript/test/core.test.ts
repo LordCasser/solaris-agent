@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, appendFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, appendFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createAgentServer, defineGenerationChannel, ModelError } from '../src/index.js';
+import { createAgentServer, defineGenerationChannel, ModelError, ServiceError } from '../src/index.js';
 import type { ServerOptions, AgentServer } from '../src/core.js';
 import type { Provider, ProviderProtocol, ModelEvent, ModelRequest, Principal } from '../src/types.js';
 
@@ -19,9 +19,10 @@ const success:ProviderProtocol={async *stream(){yield {type:'result',text:'answe
 async function until(predicate:()=>boolean|Promise<boolean>) {for(let i=0;i<400;i++){if(await predicate())return;await delay(5);}throw new Error('Condition timed out');}
 async function setup(t:test.TestContext, options:Partial<ServerOptions>={}) {
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-core-'));
-  const defaults:ServerOptions={dataDir,channels:[makeChannel()],providers:[provider],implementationHash:hash,authorize:()=>true,resolveCredential:()=> 'not-a-real-secret',protocol:success,...options};
+  const channels=options.channels??[makeChannel()];
+  const defaults:ServerOptions={dataDir,channels,providers:[provider],implementationHashes:options.implementationHashes??Object.fromEntries(channels.map(channel=>[channel.name,hash])),authorize:()=>true,resolveCredential:()=> 'not-a-real-secret',protocol:success,...options};
   const servers:AgentServer[]=[];
-  async function open(overrides:Partial<ServerOptions>={}) {const server=await createAgentServer({...defaults,...overrides});servers.push(server);return server;}
+  async function open(overrides:Partial<ServerOptions>={}) {const merged={...defaults,...overrides};merged.implementationHashes=overrides.implementationHashes??Object.fromEntries(merged.channels.map(channel=>[channel.name,hash]));const server=await createAgentServer(merged);servers.push(server);return server;}
   const core=await open();
   t.after(async()=>{for(const server of servers)await server.close();await rm(dataDir,{recursive:true,force:true});});
   return {core,dataDir,open};
@@ -46,6 +47,21 @@ test('one durable generation; duplicate IDs and normal reads do not resample',as
   assert.deepEqual(attempts.at(-1).value.finalFields,['input','output']);
   assert.equal(new Set(attempts.map(a=>a.value.recordedAt)).size,1);
   assert.ok(!JSON.stringify(lines).includes('not-a-real-secret'));
+});
+
+test('response and context check basic read before locating a request reference',async t=>{
+  let denyAll=false,denyMaterial=false;
+  const {core}=await setup(t,{authorize:access=>access.action!=='read'||!(denyAll||denyMaterial&&access.sources.includes('manual'))});
+  const session=await create(core);await(await session.submit({requestId:'reference-order',content:'hello'})).wait();
+  const known=(await session.activity()).requests[0]!.requestRef,unknown=randomUUID();
+  denyMaterial=true;
+  for(const ref of [known,unknown])for(const method of ['response','context'] as const) {
+    if(ref===known)await assert.rejects(session[method](ref),error=>(error as ServiceError).code==='forbidden');
+    else await assert.rejects(session[method](ref),error=>(error as ServiceError).code==='response-not-found'||(error as ServiceError).code==='request-not-found');
+  }
+  denyAll=true;
+  for(const ref of [known,unknown])for(const method of ['response','context'] as const)
+    await assert.rejects(session[method](ref),error=>(error as ServiceError).code==='forbidden');
 });
 
 test('two identities cannot share a session; concurrent create preserves owner',async t=>{
@@ -93,6 +109,23 @@ test('full context budget rejects before sampling',async t=>{
   const session=await create(core);
   assert.deepEqual(await(await session.submit({requestId:'q',content:'长'.repeat(9000)})).wait(),{status:'failed',code:'context-budget'});
   assert.equal(calls,0);
+});
+
+test('structured ServiceError details persist to result, history, watch, and cold reads',async t=>{
+  const details={constraint:'material-read',conversationId:'c-1'};
+  const channel=makeChannel({readOutput:()=>{throw new ServiceError('conversation-forbidden',403,details);}});
+  const {core,open}=await setup(t,{channels:[channel]});const session=await create(core);
+  const receipt=await session.submit({requestId:'structured',content:'x'});
+  assert.deepEqual(await receipt.wait(),{status:'failed',code:'conversation-forbidden',details});
+  assert.deepEqual((await session.findInput('structured'))?.error,{code:'conversation-forbidden',message:'conversation-forbidden',details});
+  const events=[];for await(const event of session.watch({requestId:'structured'}))events.push(event);
+  assert.deepEqual(events.at(-1)?.input.error,{code:'conversation-forbidden',message:'conversation-forbidden',details});
+  const terminalCommit=(await session.findInput('structured'))!.commitSeq;
+  assert.equal((await session.abort()).status,'failed');
+  assert.equal((await session.findInput('structured'))!.commitSeq,terminalCommit);
+  await core.close();const recovered=await open();const cold=await recovered.openSession({channel:'text',sessionId:session.sessionId,principal:owner});
+  assert.deepEqual((await cold.findInput('structured'))?.error,{code:'conversation-forbidden',message:'conversation-forbidden',details});
+  assert.deepEqual(await cold.submission('structured').wait(),{status:'failed',code:'conversation-forbidden',details});
 });
 
 test('finite retries use frozen payload and separate attempts',async t=>{
@@ -164,7 +197,7 @@ test('missing implementation blocks execution but allows generic cancellation an
   const started=deferred();
   const {core,open}=await setup(t,{protocol:{async *stream(_request,signal){started.resolve();await new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));}}});
   const session=await create(core);await session.submit({requestId:'q',content:'x'});await started.promise;await core.close();
-  const restored=await open({channels:[],providers:[],implementationHash:'b'.repeat(64),resolveCredential:()=>{throw new Error('must not resolve');}});await restored.recover();
+  const restored=await open({channels:[],providers:[],implementationHashes:{},resolveCredential:()=>{throw new Error('must not resolve');}});await restored.recover();
   const handle=await restored.openSession({channel:'text',sessionId:session.sessionId,principal:owner});
   assert.equal((await handle.findInput('q'))?.status,'blocked');assert.equal((await handle.abort()).status,'cancelled');await handle.resume();assert.equal((await handle.findInput('q'))?.status,'cancelled');
 });
@@ -193,8 +226,17 @@ test('replacing a channel provider blocks old work without preventing cancellati
 
 test('two servers cannot own one volume; logging failure never retries a request',async t=>{
   let calls=0;const {core,open}=await setup(t,{log:()=>{throw new Error('log offline');},protocol:{async *stream(){calls++;yield {type:'result',text:'ok',stop:'stop'};}}});
-  await assert.rejects(open(),/volume-already-open/);
+  await assert.rejects(open(),error=>error instanceof ServiceError&&error.code==='volume-already-open'&&error.status===409&&error.details?.constraint==='storage-owner');
   const session=await create(core);await(await session.submit({requestId:'q',content:'x'})).wait();assert.equal(calls,1);
+});
+
+test('constructor validation failure releases the OS volume owner',async t=>{
+  const dataDir=await mkdtemp(join(tmpdir(),'solaris-owner-constructor-'));
+  const options:ServerOptions={dataDir,channels:[makeChannel()],providers:[provider],implementationHashes:{text:hash},authorize:()=>true,resolveCredential:()=> 'fixture'};
+  t.after(async()=>{await rm(dataDir,{recursive:true,force:true});});
+  await assert.rejects(createAgentServer({...options,implementationHashes:{text:'invalid'}}),/invalid-implementation-hash/);
+  const core=await createAgentServer(options);t.after(()=>core.close());await core.close();
+  const reopened=await createAgentServer(options);t.after(()=>reopened.close());
 });
 
 test('read-only open never repairs an incomplete tail; explicit recovery does',async t=>{
@@ -211,9 +253,13 @@ test('SIGKILL after durable attempt registration resumes under a new process own
   const child=fork(new URL('./fixtures/crash-child.js',import.meta.url),[dataDir,sessionId],{stdio:['ignore','ignore','pipe','ipc']});
   t.after(async()=>{if(child.exitCode===null && child.signalCode===null)child.kill('SIGKILL');await rm(dataDir,{recursive:true,force:true});});
   const started=await Promise.race([once(child,'message'),once(child,'exit').then(()=>{throw new Error('child exited before checkpoint');})]);
-  assert.deepEqual(started[0],{started:true});const exit=once(child,'exit');child.kill('SIGKILL');await exit;
+  assert.deepEqual(started[0],{started:true});
+  const contender=fork(new URL('./fixtures/storage-owner-child.js',import.meta.url),['try',dataDir],{stdio:['ignore','ignore','pipe','ipc']});
+  const contenderExit=once(contender,'exit'),[denied]=await once(contender,'message');
+  assert.deepEqual(denied,{status:'error',code:'volume-already-open',statusCode:409,details:{constraint:'storage-owner'}});await contenderExit;
+  const exit=once(child,'exit');child.kill('SIGKILL');await exit;
   let calls=0;
-  const core=await createAgentServer({dataDir,channels:[makeChannel()],providers:[provider],implementationHash:hash,authorize:()=>true,resolveCredential:()=> 'test',protocol:{async *stream(){calls++;yield {type:'result',text:'recovered',stop:'stop'};}}});
+  const core=await createAgentServer({dataDir,channels:[makeChannel()],providers:[provider],implementationHashes:{text:hash},authorize:()=>true,resolveCredential:()=> 'test',protocol:{async *stream(){calls++;yield {type:'result',text:'recovered',stop:'stop'};}}});
   t.after(()=>core.close());await core.recover();
   const session=await core.openSession({channel:'text',sessionId,principal:owner});assert.equal((await session.submission('q').wait()).status,'completed');assert.equal(calls,1);
   const rows=(await readFile(join(dataDir,'text','sessions',sessionId,'main.jsonl'),'utf8')).trim().split('\n').map(s=>JSON.parse(s));
@@ -235,6 +281,31 @@ test('write outcome unknown stops dispatch and reads until a fresh open resolves
   await restored.recover();assert.equal((await reread.submission('q').wait()).status,'completed');
 });
 
+test('reasoning blocks commit atomically with the result and recover without resampling after lost write acknowledgement',async t=>{
+  let calls=0;
+  const {core,open}=await setup(t,{protocol:{async *stream(){calls++;yield {type:'delta',kind:'reasoning',text:'plan'};yield {type:'delta',kind:'text',text:'answer'};yield {type:'result',text:'answer',blocks:[{type:'reasoning',text:'plan'},{type:'text',text:'answer'}],stop:'stop'};}}});
+  const session=await create(core),journal=(session as any).stored.journal,handle=journal.handle,original=handle.write.bind(handle);let failed=false;
+  handle.write=async(...args:any[])=>{const result=await original(...args);const bytes=args[0] as Buffer;if(!failed&&bytes.toString().includes('"resultBody"')){failed=true;throw new Error('lost acknowledgement after full response record');}return result;};
+  const submission=await session.submit({requestId:'reasoning-write',content:'question'});
+  await assert.rejects(submission.wait(),/storage-failed/);assert.equal(failed,true);assert.equal(calls,1);
+  await core.close();const restored=await open();await restored.recover();
+  const reopened=await restored.openSession({channel:'text',sessionId:session.sessionId,principal:owner});
+  const ref=(await reopened.activity()).requests[0].requestRef,response=await reopened.response(ref);
+  assert.equal(response.text,'answer');assert.deepEqual(response.blocks,[{type:'reasoning',text:'plan'},{type:'text',text:'answer'}]);assert.equal(calls,1);
+});
+
+test('response artifact failure blocks storage without disguising it as a model retry',async t=>{
+  let calls=0;
+  const {core,dataDir}=await setup(t,{protocol:{async *stream(){calls++;yield {type:'result',text:'answer',blocks:[{type:'reasoning',text:'plan'},{type:'text',text:'answer'}],stop:'stop'};}}});
+  const session=await create(core);
+  await writeFile(join(dataDir,'text','sessions',session.sessionId,'artifacts'),'not a directory');
+  const receipt=await session.submit({requestId:'artifact-failure',content:'question'});
+  assert.deepEqual(await receipt.wait(),{status:'failed',code:'storage-failed'});
+  assert.equal(calls,1);
+  assert.equal((await session.findInput('artifact-failure'))?.status,'failed');
+  await core.close();
+});
+
 test('cancel during a recovery authorization check prevents late resume success',async t=>{
   let waiting=false,calls=0;const check=deferred(),entered=deferred(),started=deferred();
   const {core}=await setup(t,{authorize:async a=>{if(waiting&&a.action==='execute'){entered.resolve();await check.promise;}return true;},protocol:{async *stream(_request,signal){calls++;started.resolve();await new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));}}});
@@ -250,7 +321,7 @@ test('completed output and unknown usage remain readable without old code or cre
   const rows=(await readFile(join(dataDir,'text','sessions',session.sessionId,'main.jsonl'),'utf8')).trim().split('\n').map(s=>JSON.parse(s));
   const attempt=rows.flatMap(row=>row.changes).filter(c=>c.id==='attempt:1').at(-1).value;
   assert.deepEqual(attempt.usage,{});assert.deepEqual(attempt.finalFields,[]);
-  const restored=await open({channels:[],providers:[],implementationHash:'b'.repeat(64),resolveCredential:()=>{throw new Error('must not resolve');}});
+  const restored=await open({channels:[],providers:[],implementationHashes:{},resolveCredential:()=>{throw new Error('must not resolve');}});
   await restored.recover();const handle=await restored.openSession({channel:'text',sessionId:session.sessionId,principal:owner});
   assert.deepEqual(await handle.submission('q').wait(),{status:'completed',output:{text:'answer'}});
 });
@@ -290,7 +361,8 @@ test('close while resume waits for the journal cannot re-enable execution',async
 
 test('failure persisting stop cleanup is contained and resumes from the saved stop',async t=>{
   const started=deferred(),release=deferred();
-  const {core,open}=await setup(t,{protocol:{async *stream(){started.resolve();await release.promise;yield {type:'result',text:'',stop:'length'};}}});
+  const details={constraint:'material-read',conversationId:'c-2'};
+  const {core,open}=await setup(t,{channels:[makeChannel({readOutput:()=>{throw new ServiceError('conversation-forbidden',403,details);}})],protocol:{async *stream(){started.resolve();await release.promise;yield {type:'result',text:'answer',stop:'stop'};}}});
   const session=await create(core);await session.submit({requestId:'q',content:'x'});await started.promise;
   const stored=(session as any).stored,handle=stored.journal.handle,write=handle.write.bind(handle);
   handle.write=async(buffer:Buffer,...args:any[])=>{
@@ -303,7 +375,7 @@ test('failure persisting stop cleanup is contained and resumes from the saved st
   await assert.rejects(session.view(),/storage-failed/);
   await core.close();const restored=await open();await restored.recover();
   const current=await restored.openSession({channel:'text',sessionId:session.sessionId,principal:owner});
-  assert.deepEqual(await current.submission('q').wait(),{status:'failed',code:'truncated-output'});
+  assert.deepEqual(await current.submission('q').wait(),{status:'failed',code:'conversation-forbidden',details});
 });
 
 test('permission revoked while an attempt is written prevents network dispatch',async t=>{
@@ -337,7 +409,7 @@ test('concurrent server close calls wait for the same storage shutdown',async t=
 
 test('a failed journal close does not skip other sessions and repeated close reports the failure',async t=>{
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-close-'));
-  const options:ServerOptions={dataDir,channels:[makeChannel()],providers:[provider],implementationHash:hash,authorize:()=>true,resolveCredential:()=> 'secret',protocol:success};
+  const options:ServerOptions={dataDir,channels:[makeChannel()],providers:[provider],implementationHashes:{text:hash},authorize:()=>true,resolveCredential:()=> 'secret',protocol:success};
   const core=await createAgentServer(options);
   t.after(async()=>{await core.close().catch(()=>{});await rm(dataDir,{recursive:true,force:true});});
   const first=await create(core),second=await create(core);

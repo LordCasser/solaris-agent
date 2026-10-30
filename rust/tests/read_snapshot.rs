@@ -152,9 +152,12 @@ async fn verify_snapshot(query: Query, change: Change) {
     let provider = json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":4096,"maxOutputTokens":128}]});
     let mut options = ServerOptions::new(
         temp.0.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![provider],
-        HASH.repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            HASH.repeat(64),
+        )]),
         authorizer.clone(),
         authorizer.clone(),
     );
@@ -165,7 +168,7 @@ async fn verify_snapshot(query: Query, change: Change) {
     let server = within(AgentServer::create(options)).await.unwrap();
     let session_id = Uuid::new_v4().to_string();
     let principal = serde_json::from_str(OWNER).unwrap();
-    let session = within(server.create_session("text", &session_id, principal))
+    let session = within(server.create_session("text", &session_id, principal, None))
         .await
         .unwrap();
     let receipt = within(

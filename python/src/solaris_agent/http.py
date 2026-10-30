@@ -128,6 +128,50 @@ def create_http_app(core, authenticate):
                 await asyncio.gather(*pending, return_exceptions=True)
             await events.aclose()
 
+    async def activity_sse(request, response, session, principal_value, conversation_id):
+        events = session.watch(conversation_id=conversation_id).__aiter__()
+        response_started = False
+
+        async def write(value):
+            nonlocal response_started
+            await require_identity(request, principal_value)
+            await session.activity(conversation_id=conversation_id)
+            if not response_started:
+                await response.prepare(request)
+                response_started = True
+            await response.write(value.encode())
+
+        event_task = None
+        heartbeat_task = None
+        try:
+            first = await anext(events)
+            await write(f"event: {first['type']}\ndata: {json.dumps(first, separators=(',', ':'))}\n\n")
+            event_task = asyncio.create_task(anext(events))
+            heartbeat_task = asyncio.create_task(asyncio.sleep(15))
+            while True:
+                done, _ = await asyncio.wait((event_task, heartbeat_task), return_when=asyncio.FIRST_COMPLETED)
+                if event_task in done:
+                    try:
+                        event = event_task.result()
+                    except StopAsyncIteration:
+                        break
+                    await write(f"event: {event['type']}\ndata: {json.dumps(event, separators=(',', ':'))}\n\n")
+                    event_task = asyncio.create_task(anext(events))
+                    if heartbeat_task in done:
+                        heartbeat_task = asyncio.create_task(asyncio.sleep(15))
+                else:
+                    await write(": keep-alive\n\n")
+                    heartbeat_task = asyncio.create_task(asyncio.sleep(15))
+            await response.write_eof()
+        finally:
+            for task in (event_task, heartbeat_task):
+                if task and not task.done():
+                    task.cancel()
+            pending = [task for task in (event_task, heartbeat_task) if task]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            await events.aclose()
+
     async def handle(request):
         stream_response = None
         try:
@@ -142,8 +186,13 @@ def create_http_app(core, authenticate):
             events = parts[6] if len(parts) > 6 else None
             method = request.method
 
-            allowed = (["GET"] if not session_id else ["GET", "PUT"] if not resource else
+            allowed = (["GET"] if not session_id else ["GET", "PUT", "DELETE"] if not resource else
                        ["GET", "PUT"] if resource == "configuration" and not request_id else
+                       ["POST"] if resource == "rebind" and not request_id else
+                       ["GET"] if resource == "context" and not request_id else
+                       ["GET"] if resource == "activity" and not request_id else
+                       ["GET"] if resource == "events" and not request_id else
+                       ["GET"] if resource == "responses" and request_id and not events else
                        ["GET", "POST"] if resource == "inputs" and not request_id else
                        ["GET"] if resource == "inputs" and request_id and (not events or events == "events") else
                        ["GET"] if resource in ("messages", "safe-points", "usage") and not request_id else
@@ -163,6 +212,12 @@ def create_http_app(core, authenticate):
                     options["cursor"] = request.query["cursor"]
                 return web.json_response(await core.list_sessions(channel=channel, principal=principal_value, **options), headers={"Cache-Control": "no-store"})
 
+            if method == "DELETE" and not resource:
+                if request.query:
+                    raise ServiceError("invalid-input")
+                await core.delete_session(channel=channel, session_id=session_id, principal=principal_value)
+                return web.Response(status=204, headers={"Cache-Control": "no-store"})
+
             if resource == "configuration":
                 if request.query:
                     raise ServiceError("invalid-configuration")
@@ -178,9 +233,23 @@ def create_http_app(core, authenticate):
                 return web.json_response(await session.configure(values=value["values"], branch_id=value.get("branchId")),
                                          headers={"Cache-Control": "no-store"})
 
+            if resource == "rebind":
+                if request.query:
+                    raise ServiceError("invalid-rebind")
+                session = await core.open_session(channel=channel, session_id=session_id, principal=principal_value,
+                                                  access="configure")
+                value = await body(request)
+                if set(value) != {"expectedHead", "implementationHash"}:
+                    raise ServiceError("invalid-rebind")
+                return web.json_response(await session.rebind(expected_head=value["expectedHead"],
+                                                              implementation_hash=value["implementationHash"]),
+                                         headers={"Cache-Control": "no-store"})
+
             if method == "PUT":
-                keys(await body(request), ())
-                session = await core.create_session(channel=channel, session_id=session_id, principal=principal_value)
+                value = await body(request)
+                keys(value, ("metadata",))
+                session = await core.create_session(channel=channel, session_id=session_id,
+                                                    principal=principal_value, **value)
                 headers = {"Cache-Control": "no-store"}
                 if session.created:
                     headers["Location"] = request.path
@@ -193,6 +262,19 @@ def create_http_app(core, authenticate):
                 await require_identity(request, principal_value)
                 result = await session.usage(request_id=request.query.get("requestId"), investigation_ref=request.query.get("investigationRef"))
                 return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+            if resource in ("activity", "events"):
+                if set(request.query) - {"conversationId"} or len(set(request.query)) != len(request.query):
+                    raise ServiceError("invalid-activity-scope")
+                conversation_id = request.query.get("conversationId")
+                session = await core.open_session(channel=channel, session_id=session_id, principal=principal_value)
+                if resource == "activity":
+                    return web.json_response(await session.activity(conversation_id=conversation_id),
+                                             headers={"Cache-Control": "no-store"})
+                stream_response = web.StreamResponse(headers={"Content-Type": "text/event-stream; charset=utf-8",
+                                                               "Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+                await activity_sse(request, stream_response, session, principal_value, conversation_id)
+                return stream_response
 
             session = await core.open_session(channel=channel, session_id=session_id, principal=principal_value,
                                               **({"access": "cancel"} if resource == "cancellations" else {}))
@@ -211,6 +293,21 @@ def create_http_app(core, authenticate):
                 keys(value, ("operationId", "pointId", "expectedHead"))
                 result, created = await session._rewind(operation_id=value.get("operationId"), point_id=value.get("pointId"), expected_head=value.get("expectedHead"))
                 return web.json_response(result, status=201 if created else 200, headers={"Cache-Control": "no-store"})
+
+            if resource == "responses":
+                if request.query:
+                    raise ServiceError("invalid-response")
+                result = await session.response(request_id)
+                await require_identity(request, principal_value)
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+            if resource == "context":
+                refs = request.query.getall("requestRef", [])
+                if set(request.query) != {"requestRef"} or len(refs) != 1 or not refs[0]:
+                    raise ServiceError("invalid-context-scope")
+                result = await session.context(refs[0])
+                await require_identity(request, principal_value)
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
 
 
             options = {}
@@ -265,7 +362,10 @@ def create_http_app(core, authenticate):
             if stream_response and stream_response.prepared:
                 stream_response.force_close()
                 return stream_response
-            return web.json_response({"error": {"code": error.code, "message": error.code}}, status=error.status,
+            value = {"code": error.code, "message": error.code}
+            if error.details is not None:
+                value["details"] = error.details
+            return web.json_response({"error": value}, status=error.status,
                                      headers={"Cache-Control": "no-store"})
         except (ConnectionResetError, asyncio.IncompleteReadError):
             raise

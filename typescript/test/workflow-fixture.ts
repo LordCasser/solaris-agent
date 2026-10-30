@@ -1,7 +1,9 @@
 import { defineWorkflowChannel, defineTool } from '../src/index.js';
 import { AgentRuntime } from '../src/core.js';
+import { Journal } from '../src/journal.js';
+import { validateSessionRecords } from '../src/session-records.js';
 import type { ServerOptions, Provider, ProviderProtocol, Json, WorkflowContext, ToolConfig } from '../src/index.js';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -18,7 +20,7 @@ export function workflow(options:{tools?:string[];limits?:Record<string,number>;
     name:'investigation',version:'1',instructions:'Keep conclusions tied to evidence.',tools,
     limits:{timeoutMs:20_000,toolTimeoutMs:10_000,...options.limits},
     readOutput:text=>{if(!text.trim())throw new Error('empty');return {report:text};},
-    execute:{roles:{investigator:{...role,tools},reporter:role},
+    execute:{configurations:{investigator:{...role,tools},reporter:role},
       initial:()=>({phase:'investigate',conclusion:''}),
       progress:c=>({total:2,completed:c.phase==='report'?1:0,...(c.phase==='report'?{conclusion:c.conclusion}:{})}),
       async advance(c,ctx) {
@@ -47,9 +49,10 @@ export const protocol:ProviderProtocol={async *stream(request) {
 }};
 export async function setup(t:TestContext,options:Partial<ServerOptions>={}) {
   const dataDir=options.dataDir??await mkdtemp(join(tmpdir(),'solaris-workflow-'));
-  const defaults:ServerOptions={dataDir,channels:[workflow()],providers:[provider],tools:[defineTool(query())],implementationHash:'a'.repeat(64),authorize:()=>true,resolveCredential:()=> 'test-secret',protocol,...options};
+  const channels=options.channels??[workflow()];
+  const defaults:ServerOptions={dataDir,channels,providers:[provider],registeredTools:[defineTool(query())],implementationHashes:options.implementationHashes??Object.fromEntries(channels.map(channel=>[channel.name,'a'.repeat(64)])),authorize:()=>true,resolveCredential:()=> 'test-secret',protocol,...options};
   const servers:AgentRuntime[]=[];
-  const open=async(extra:Partial<ServerOptions>={})=>{const core=await AgentRuntime.create({...defaults,...extra});servers.push(core);return core;};
+  const open=async(extra:Partial<ServerOptions>={})=>{const merged={...defaults,...extra};merged.implementationHashes=extra.implementationHashes??defaults.implementationHashes??Object.fromEntries(merged.channels.map(channel=>[channel.name,'a'.repeat(64)]));const core=await AgentRuntime.create(merged);servers.push(core);return core;};
   const core=await open();
   t.after(async()=>{for(const server of servers)await server.close();await rm(dataDir,{recursive:true,force:true});});
   const create=()=>core.createSession({channel:'investigation',sessionId:randomUUID(),principal:owner});
@@ -57,10 +60,8 @@ export async function setup(t:TestContext,options:Partial<ServerOptions>={}) {
   return {core,open,create,dataDir,records};
 }
 export async function readRecords(dataDir:string,id:string):Promise<Map<string,any>> {
-  const text=await readFile(join(dataDir,'investigation','sessions',id,'main.jsonl'),'utf8');
-  const records=new Map<string,any>();
-  for(const line of text.trim().split('\n'))for(const change of JSON.parse(line).changes)records.set(change.id,change.value);
-  return records;
+  const journal=await Journal.open(join(dataDir,'investigation','sessions',id,'main.jsonl'),validateSessionRecords);
+  const records=new Map(journal.records);await journal.close();return records;
 }
 export const values=(records:Map<string,any>,prefix:string)=>[...records].filter(([key])=>key.startsWith(prefix)).map(([,value])=>value);
 export function deferred(){let resolve!:(value?:void)=>void;const promise=new Promise<void>(r=>resolve=r);return {promise,resolve};}

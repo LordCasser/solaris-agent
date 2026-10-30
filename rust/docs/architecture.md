@@ -29,14 +29,14 @@
 
 ## trait 与所有权
 
-宿主通过 `ServerOptions` 提供数据目录、channel、provider、工具、实现 hash，以及 `Arc<dyn Authorizer>`、`Arc<dyn CredentialResolver>` 和 `Arc<dyn Protocol>`。`ServerOptions::new` 默认选择 `ChatCompletions`，测试可直接替换 `protocol`。`Channel` 的业务逻辑是 `Arc<dyn Handler>`；工具定义和编译后的 JSON Schema validator 随 `Tool` 共享，具体动作交给 `Arc<dyn ToolHandler>`。
+宿主通过 `ServerOptions` 提供数据目录、channel、provider、工具、按 channel 命名的 `implementation_hashes`，以及 `Arc<dyn Authorizer>`、`Arc<dyn CredentialResolver>` 和 `Arc<dyn Protocol>`。`ServerOptions::new` 默认选择 `ChatCompletions`，测试可直接替换 `protocol`。`Channel` 的业务逻辑是 `Arc<dyn Handler>`；工具定义和编译后的 JSON Schema validator 随 `Tool` 共享，具体动作交给 `Arc<dyn ToolHandler>`。
 
 这些 trait 使用 `async_trait`，跨任务共享部分要求 `Send + Sync`。`Handler` 的输入解析、渲染、输出校验、初始检查点及进度投影是同步方法，`advance` 是异步方法。因而慢的同步 handler 同样会占用调用它的线程；宿主应在业务实现中明确阻塞工作边界，不能仅因外层是 async 就认为回调自动进入阻塞池。
 
 所有权沿服务到 session 单向持有：
 
 ```text
-AgentServer -> Arc<Inner>
+AgentServer -> Arc<Inner> -> VolumeOwner(File lock)
 Inner.sessions -> Arc<Stored>
 Session -> Arc<Stored> + principal
 Stored -> Weak<Inner> + State(Arc<Tokio Mutex<Runtime>>)
@@ -49,9 +49,19 @@ Runtime -> Journal + worker/timer JoinHandle + ready/epoch/观察状态
 
 ## 一次提交如何穿过运行时
 
-创建服务先校验装配、固定 channel 快照并登记数据目录。同进程内的 `VOLUMES` registry 防止重复打开同一规范化目录；它不是跨进程文件锁。部署必须遵守单进程持有自己的数据卷，不能把 registry 推导为多进程写入协调。
+创建服务先创建并 canonicalize 数据目录，校验装配并固定 channel 快照，再通过标准库 `File::try_lock` 取得 `.solaris-agent.lock` 的非阻塞独占锁。锁文件保留在卷内，不保存 owner 文本，也不 unlink；OS fd 所有权覆盖服务生命周期。同进程 `VOLUMES` 集合保留为快速重复检查，跨进程拒绝由 OS 锁完成，返回 `volume-already-open`/409 与 `{constraint:"storage-owner"}`，不暴露路径。其他锁文件 I/O 错误仍为 `storage-failed`。实现只承诺本机 OS 文件锁，不提供 NFS 或跨主机分布式协调。
 
-session 载入时，`Journal::open_validated` 重放 `main.jsonl`，`Runtime` 初始为 `recovery-required`。读取使用已保存的投影，不自动开 worker。新的 session 可由创建入口启用，已保存工作则通过 `Session::resume` 或宿主显式 `AgentServer::recover` 恢复。
+`Inner.storage_gate` 让 session Journal 打开、恢复/列表目录扫描与服务关闭按次序收尾。recover 在读门内完成目录快照及对应 `Stored` 加载，然后释放读门再逐个恢复；授权等待期间的删除会使快照里的旧 `Stored` 失效，恢复跳过它，不按旧 ID 重新载入同 ID 新对象。`resume` 在对象状态锁内先确认未删除且已有 `init`，再修复 Journal 尾部；未初始化孤立目录不会被修尾或创建空 Journal。关闭先拒绝新操作，等受控存储打开完成，逐个停止 session 并关闭所有 Journal，即使某个 Journal 关闭失败也继续清理；最后 drop owner fd 并移除进程内登记。服务句柄直接 drop 时，RAII 也会回收 fd 和登记。文件锁初始化失败会回滚 `VOLUMES`，锁竞争进程不会打开或修复业务 Journal。Rust `File::try_lock` 的最低工具链声明为 1.89。
+
+`tests/recovery_snapshot_consumer.rs` 固定恢复快照后的同 ID 删除重建时序：A 的 execute 授权门闩期间创建并关闭新 B，旧 recover 不得重新派发 B；冷开后的显式 `Session::resume` 才继续 B 的原输入。`scripts/check-package.py` 将此公开 API 回归放入 `.crate` 解包后的默认与 MCP consumer 测试。
+
+模型 response artifact 保存 canonical `blocks` 与原始 `toolCalls`；request 保留 `requestRef`/`resultBody`，assistant history 和 call 用 `responseRef` 绑定原 request，物理行省略重复正文与调用参数，恢复时由 codec 唯一还原。工具 call 保存 provider ID，`rawArguments` 从精确配对的原 response 还原；配对同时校验 provider、工具名、conversation、turn 和 submission。schema 解析后的 `prepared` 是一次性快照：超过内联阈值时沿用 artifact，恢复直接载入，不再解析；无论内联或 artifact，序列化尺寸都受 `maxArtifactBytes` 限制。持久化失败以 `storage-failed`/`not-executed` 结束，尺寸超限为 `tool-arguments-too-large`/`not-executed`。`tests/tool_argument_storage.rs` 覆盖冷恢复、分片读取、解析只执行一次、artifact I/O 失败及大小边界；包检查把该公开 API 回归加入真实 `.crate` consumer。
+
+session 载入时，在服务已持有卷 owner 后 `Journal::open_validated` 重放 `main.jsonl`，`Runtime` 初始为 `recovery-required`。读取使用已保存的投影，不自动开 worker。新的 session 可由创建入口启用，已保存工作则通过 `Session::resume` 或宿主显式 `AgentServer::recover` 恢复；owner 正常关闭或进程异常退出后，新 owner 必须显式按此恢复合同继续工作。
+
+`AgentServer::create_session(channel, id, owner, metadata)` 将可选 object metadata 与 `init` 在同一 Journal 批次保存；相同 ID 重试返回首次 metadata，省略值时 view/list 不增加 `metadata` 字段。`list_sessions` 与 `Session::view` 继续走当前 read 授权，不恢复或调度 session。`delete_session` 只需归属和当前 delete 授权，不读取历史材料或检查旧实现；任何未终结 input、在途 worker/timer、活动 child 或等待下一轮的 loop 都以 `session-busy` 拒绝。静止删除在 session 锁内原子 rename 到 channel 下 `sessions/` 之外，关闭旧 Journal 并使旧观察失效，再从 registry 移除并清理临时目录。rename 后清理失败不会使其重新被枚举。整个删除 task 持有 `storage_gate` 到清理完成，因此 `AgentServer::close` 等待后才释放卷 owner；旧 session 句柄失效，同 ID 显式 create 会得到新 `Stored`。
+
+每个 session 在 init 中保存创建时 channel 的 hash 与冻结配置。安全边界通过 `Session::rebind(RebindOptions)` 显式接受当前 channel 实现：只支持 idle interactive，追加新 binding 快照并更新 `session-binding` 指针。新接纳 input 固定当时 binding；未带 `bindingId` 的旧 input 归属 `initial`。历史 request、材料与工具来源按 owner input 的 binding 解释，child 按创建它的 submission input 解释；rewind 按安全点恢复 binding 和配置默认值。视图的 `implementation` 状态按 channel 报告 bound/available hash 与静态依赖兼容性；该检查不重新扫描 skills 或调用运行时 credentials、MCP 和宿主 callback。
 
 提交输入先做当前权限和输入处理，再在 `Stored.state` 的 Tokio owned guard 内复核执行资格、requestId 和队列/调度状态，接纳记录与相关初始事实同批提交。锁内没有异步授权或网络等待。`commit_locked` 还为 interactive 消息分配稳定位置，提交成功后捕获该次通知的视图与消息，避免观察者授权等待时被后续状态覆盖。
 
@@ -73,6 +83,8 @@ session 载入时，`Journal::open_validated` 重放 `main.jsonl`，`Runtime` �
 
 观察使用 `broadcast` 通知，容量当前为 32；每次交付重新检查读取权限，关闭通过 `observer_generation` 使已有观察资格失效。慢观察者落后于缓冲后结束为 `slow-observer`，通过查询和重新订阅取得保存状态。interactive partial/delta 为运行中视图，消息与终态来自已提交事实。HTTP SSE 使用同一 `Session::watch`，并在事件和 15 秒 keep-alive 前重新认证主体与读取权限；连接断开只丢弃观察流。
 
+Chat Completions 的 text/reasoning partial 以 `requestRef+attempt` 分开保存在进程内；session activity snapshot 可带当前 `partials`，session SSE 对每段内容发带 `kind`、`blockIndex`、`sequence` 及 conversation/turn identity 的 delta。retry、失败、取消和 close 清除对应 preview，不记入 journal。完整响应的 canonical blocks 存在 session `artifacts/`，request 记录保存带长度和 SHA-256 的正文引用；内存 Records 和 SDK 投影仍保留完整 `result.text`/`blocks`。`native_codec` 在 Journal 编码时省略可由 request 重建的 text、blocks、assistant message、interactive turn/input terminal 正文及 timeline/safe-point 中固定形状的相同副本；冷重放先按引用校验并 hydrate，再运行原完整记录 validator。空工具响应无需正文文件。`Session::response(request_ref)` 和 HTTP `/responses/:requestRef` 按原 input binding/source 与当前 read 权限读取已接纳结果，rewind 后仍可查旧分支请求。`Session::context(request_ref)` 与 HTTP `/context?requestRef=...` 可在 request 冻结后读取同一原 input/binding 下的模型窗口、保存的估值、payload 输出预留和 headroom；它不要求 result 已产生、不调用模型或重算历史，未知预算项保持 null。assistant history 的正文 `content` 保持 text-only，`blocks` 保留类型，Chat Completions 下一次请求将 reasoning 内容合并回 `reasoning_content`。
+
 ## 同步文件与 JSON
 
 `Journal` 直接使用 `std::fs::File`、`Read`、`Write` 和 `Seek`。打开会读完整文件并重放完整 JSONL 行，尾部不完整片段在只读打开时忽略，在显式 `repair_tail` 时截断。`commit` 先校验候选记录、编码批次，再写 JSON 和换行；只有写入成功才更新内存 records/seq。写入失败会 fault session，之后不能继续沿旧内存派发。
@@ -83,7 +95,7 @@ session 载入时，`Journal::open_validated` 重放 `main.jsonl`，`Runtime` �
 
 较大工具证据写临时文件后 rename 为附件，再提交 ref、字节数和 SHA-256；读取重新核对长度/hash及访问资格。附件文件本身不是可读授权，也不替代 journal 中的调用、证据与回执配对。
 
-类型边界目前是混合的：`Kind` 有 serde 的 lowercase 映射；`Authorization` 是 enum；`ServerOptions`、各句柄和上下文是 struct。模型 attempt 已用私有 `Attempt` 表达必需字段，`Option<AttemptOutcome>` 区分结果未知与互斥的 `Result`、带 code/retryable/retryAt 的 `Error`；采样、重试、累计 usage 更新及摘要剩余额度实际使用该类型。它在读写单项时与原 JSON journal 转换，`Records` 仍是唯一权威账本，没有 typed cache 或第二份状态。serde 保留扁平 camelCase 字段、未知顶层扩展；usage 保存五个可选安全整数与 finalFields，字段确认和数值同批合并，缺失保持未知，累计观测覆盖而不相加。读取拒绝缺字段、非法终态/错误字段组合及 key 不一致，避免 optional flattened enum 吞错或扩展覆盖 typed 错误字段。实现边界见 [type-core-records](../openspec/changes/archive/2026-10-26-type-core-records/design.md)。
+类型边界目前是混合的：`Kind` 有 serde 的 lowercase 映射；`Authorization` 是 enum；`ServerOptions`、各句柄和上下文是 struct。模型 attempt 已用私有 `Attempt` 表达必需字段，`Option<AttemptOutcome>` 区分结果未知与互斥的 `Result`、带 code/retryable/retryAt 和可选 details 的 `Error`；采样、重试、累计 usage 更新及摘要剩余额度实际使用该类型。公开 `Error` 可选携带结构化 `details`，由受控 SDK 错误点构造；input stop/terminal 和失败 ToolCall 沿原 Journal 事实保存，HTTP、watch result、wait 与 ToolFact 复用相同投影，不建错误账本。它在读写单项时与原 JSON journal 转换，`Records` 仍是唯一权威账本，没有 typed cache 或第二份状态。serde 保留扁平 camelCase 字段、未知顶层扩展；usage 保存五个可选安全整数与 finalFields，字段确认和数值同批合并，缺失保持未知，累计观测覆盖而不相加。读取拒绝缺字段、非法终态/错误字段组合及 key 不一致，避免 optional flattened enum 吞错或扩展覆盖 typed 错误字段。实现边界见 [type-core-records](../openspec/changes/archive/2026-10-26-type-core-records/design.md)。
 
 channel/provider 配置、principal、其余持久记录、payload、模型事件和公开投影仍使用 `serde_json::Value`，没有宣称整个 core 已类型化。这次加强的是损坏 attempt 的拒绝边界，合法记录和共同外部合同保持不变。
 
@@ -92,6 +104,8 @@ Rust API 使用 `create_session`、`deadline_at` 等 snake_case；配置与输�
 ## OpenAI 协议与 MCP
 
 `Protocol::stream(Value) -> Result<ModelStream>` 是模型边界，`ModelStream` 为 `Pin<Box<dyn Stream<Item = Result<Value>> + Send>>`。当前 `ChatCompletions` 使用 reqwest 直接实现 Chat Completions HTTP/SSE，未使用 OpenAI SDK。适配器把内部 `toolCalls`/`callId` 映射到 provider 的 `tool_calls`/`tool_call_id`，按 provider 选择输出额度字段及认证头，处理分块 UTF-8、结束标识、工具参数增量、usage 和错误分类。
+
+Chat Completions adapter 仅识别 `delta.content` 与真实的 `delta.reasoning_content`：同帧先处理正文再处理 reasoning，跨帧保留接收顺序，相邻同类内容并入同一 block。摘要、签名和 opaque 字段不作为文本。没有 blocks 的自定义 Protocol result 被表示为一个 text block，绝不推断 reasoning。core 对一个模型结果中全部 text/reasoning blocks 合计限制为 1 MiB；Chat Completions adapter 另限制 SSE wire 响应为 512 KiB。工具传入模型的 `maxModelOutputBytes` 仍只限制工具正文，不是模型输出上限。request 的 `text` 与 assistant `content` 只含普通正文。
 
 一次 `stream` 发起一次 HTTP POST。请求冻结、attempt 登记、重试次数、原期限、执行前授权以及结果采用位于 core；adapter 不另造业务重试循环。输入估值按 wire 消息与工具 JSON 的 UTF-8 字节数约每三字节一个 token 计算，是工程近似，不是 provider tokenizer。受控协议测试验证格式与失败路径，不等于任意 OpenAI 兼容 endpoint 均已真实验收。
 
@@ -107,7 +121,7 @@ Rust API 使用 `create_session`、`deadline_at` 等 snake_case；配置与输�
 
 ## 调查结果与已提交工具事实
 
-workflow/loop 的 `WorkflowContext::investigate` 使用角色的 `end` 对象 JSON Schema。SDK 将本机 `end` 注入实际模型工具定义和初始 system 消息；`tools`、`modelTools` 只配置业务工具，省略 `end` 不会移除完成义务。业务 `Tool` 和 MCP 工厂不能注册同名工具。schema、指令和额度来自已保存的 session 定义，恢复不读取新配置来解释原候选。`request` 仍用于无工具的直接请求，返回原来的 `text`；generation 与 interactive 主 conversation 不使用调查完成协议；interactive 委派子项仍由 `end` 完成。
+workflow/loop 用 `configurations` 保存具名普通配置，`WorkflowContext::investigate` 使用所选配置的 `end` JSON Schema。`ServerOptions::registered_tools` 注册全局用户工具；channel 的 `tools` 是用户工具上限，配置省略 `tools` 时调查 conversation 继承该上限，显式列表与上限求交。SDK 将本机 `end` 注入实际模型工具定义和初始 system 消息；调查配置仍须提供 `end` schema。业务 `Tool` 和 MCP 工厂不能注册系统保留名。模型请求冻结当时实际提供的工具 schema，恢复不读取新注册表来解释原候选。`WorkflowContext::request` 仍用于无工具的直接请求，返回原来的 `text`；generation 与 interactive 主 conversation 不使用调查完成协议；interactive 委派子项仍由 `end` 完成。工具上下文提供 `configuration_key`、`generation` 和 `parent_conversation_id`。
 
 调查完成返回 `{status:"completed", ref, callRef, candidate}`。`candidate` 与工具事实中的参数、证据共用 `ToolValue`：小值为 `{value: ...}`，大值为 `{ref:{callRef,field,bytes,sha256}}`。内联阈值为 `min(8192, maxModelOutputBytes)`。终态只存成功 `end` 的 `callRef`，读取时从原工具证据投影候选；不会复制候选账本。父 handler 仍须检查候选和所需工具事实，再调用 `save` 或 `finish`。
 
@@ -115,11 +129,13 @@ workflow/loop 的 `WorkflowContext::investigate` 使用角色的 `end` 对象 JS
 
 公开只读接口集中于 `Session::tool_facts` 和 `Session::read_tool_value`，`WorkflowContext` 委托同一实现。`ToolFactsOptions::new(request_id)` 默认每页 50 项/65536 字节；可设置 `until_commit`、`cursor`、`limit`（1..100）及 `max_bytes`（256..65536）。父 context 隐式覆盖为本次 request ID。调查引用必须属于该 submission；跨 session、调查和 submission 的调用引用不能互相替代。
 
-事实从原 call 记录投影，仅交付已配对的调用，包含 `investigationRef`、`submissionId`、`callRef`、`name`、`outcome` 和 `commitSeq`，以及存在时的 `arguments`、`code`、`evidence`、`isError`。`arguments` 只在原 schema 验证成功后出现；`outcome` 区分 `succeeded`、`failed`、`not-executed`、`cancelled`、`unknown`，不解析格式化消息。外部适配器将无结果证据的未知异常映射为 `external-outcome-unknown`，Rust `Error` 中已有的结构化原因保持原 code；显式 `isError` 结果保留证据并记为 `tool-returned-error`。证据存在不代表已成功配对。
+事实从原 call 记录投影，仅交付已配对的调用，包含 `investigationRef`、`submissionId`、`callRef`、`name`、`outcome` 和 `commitSeq`，以及存在时的 `arguments`、`code`、`details`、`evidence`、`isError`。`arguments` 只在原 schema 验证成功后出现；`outcome` 区分 `succeeded`、`failed`、`not-executed`、`cancelled`、`unknown`，不解析格式化消息。外部适配器将无结果证据的未知异常映射为 `external-outcome-unknown`，Rust `Error` 中已有的结构化原因保持原 code；显式 `isError` 结果保留证据并记为 `tool-returned-error`。证据存在不代表已成功配对。
 
 records 与默认提交位置在同一 session 锁内捕获，分页按终结提交位置和调用引用排序。cursor 绑定 session、调查、request 和固定提交位置；整个 JSON page 受字节限制，必要时将内联值改为引用，最小引用也放不下则返回 `fact-page-too-small`。不创建历史全量快照或第二份持久索引。
 
 `read_tool_value(investigation_ref, request_id, call_ref, ToolValueField::{Arguments,Evidence}, offset, max_bytes, until_commit)` 分片读取原 JSON UTF-8 字节，`max_bytes` 为 1..65536，返回 `{text,nextOffset,done,bytes,sha256}`。传递 page 的提交边界可阻止读取较新的调用；每片可按 `nextOffset` 继续还原完整 JSON。引用不是权限：page 与每个值读取复查所属主体、知识/工具来源及实际 `{name,arguments}` 的当前 read 授权。终态重启后也可读取，不触发执行授权、模型、工具或隐式恢复。附件沿原长度/hash 校验与阻塞文件隔离路径读取。
+
+`Session::activity(conversation_id)` 从同一 Journal 快照派生当前 conversations 与 requests；`watch_scope(request_id, conversation_id)` 选择原 input watch 或 session activity watch，两个 scope 不能同时提供。session 观察发首个 snapshot，之后对提交的活动投影发 activity；工具记录变化另发只含身份、状态、时间和 SHA-256 原参数摘要的 tool 事件，不携带参数或结果。没有已保存时间时投影 null。Timeline session 只显示当前分支输入关联的 conversation。工具事实可用 `ToolFactsOptions::conversation` 选择 interactive conversation，值由 `read_conversation_tool_value` 读取；workflow 仍用 investigation 引用。两类读取均固定 request、turn 和 commit 边界并复查原 binding 来源的当前 read 授权。完成后的 workflow 进度仍通过 `find_input(request_id).progress` 读取。
 
 
 ## Timeline 与安全点
@@ -131,18 +147,18 @@ interactive/workflow 在原 `publish_commit` 中保存完整提交节点及 curr
 
 ## 父子 conversation 委派
 
-共同语义见 [conversation-delegation](../../openspec/specs/conversation-delegation/spec.md)。workflow/loop 的调查与 interactive 主 conversation 可在 channel 顶层配置 `delegation: {targets, maxGeneration, maxChildren}`。targets 是带 `end` schema 的普通角色，根代数为 0；`maxChildren` 限制 session 同时未终结的子项数。未配置 delegation 时不注入系统工具。宿主不注册 `conversation_create/observe/cancel/message`，这些名字由 SDK 保留。
+共同语义见 [conversation-delegation](../../openspec/specs/conversation-delegation/spec.md)。workflow/loop 的调查与 interactive 主 conversation 可在 channel 顶层配置 `delegation: {targets, maxGeneration, maxChildren}`。targets 是带 `end` schema 的具名配置，根代数为 0；`maxChildren` 限制 session 同时未终结的子项数。未配置 delegation 时不注入系统工具。宿主不注册 `conversation_create/observe/cancel/message`，这些名字由 SDK 保留。
 
-`src/delegation.rs` 复用原记录和提交锁。create 按父 turn 与 key 定位原子项，子记录与创建回执同批保存，随后由 Tokio 任务并发驱动原调查循环。每个子项冻结目标模型、指令和权限上限；普通工具取父级实际允许且可见工具、目标配置与当前授权的交集。子项达到限深时，工具 schema 和初始指令移除 create；实际创建仍在提交锁内检查。初始 system 消息包含自身、父级 conversationId 与 generation，压缩时保留该系统上下文。
+`src/delegation.rs` 复用原记录和提交锁。create 按父 turn 与 key 定位原子项，子记录与创建回执同批保存，随后由 Tokio 任务并发驱动原调查循环。每个子项冻结目标模型、指令和出生工具上限；用户工具按 channel 上限、目标配置、原输入选择和当前授权计算，不与父 conversation 当前工具列表求交。子项达到限深时，工具 schema 和初始指令移除 create；实际创建仍在提交锁内检查。初始 system 消息包含自身、父级 conversationId 与 generation，压缩时保留该系统上下文。
 
 任务内 `CONVERSATION_SCOPE` 为模型、普通工具及原 `checked_commit` 提供局部资格。检查沿当前父 turn 追溯祖先；子项失败和 `conversation_cancel` 关闭目标子树，父级与兄弟不会被写成输入失败。ToolContext 的 watch 接收本地子树停止，并接收全局停止传播；这是本地取消通知，不证明远端动作撤销。正常父终态等待直接子任务完成清理，祖先终结前所有后代必须收尾。运行时关闭停掉执行任务，保留原记录供显式恢复。
 
-observe 只投影状态、活动类别及计数。`wait=true` 先订阅现有 commit broadcast，再检查状态，整个等待期间不持有模型或外部工具并发许可；只有选中子项终结、内部消息或原停止/期限等条件才完成原 ToolCall。没有 synthetic turn、后台采样或定时轮询。
+observe 只投影状态、活动类别及计数。省略 `conversationIds` 仍选择直接子项；显式 ID 可选择同一 input 和当前有效根树中的其他 conversation，cancel 仍只接受直接子项。`wait=true` 先订阅现有 commit broadcast，再在原 state 锁内检查候选依赖环并保存首次派发；等待期间释放锁和模型/外部工具并发许可。依赖图从活动父级到未终结子项的收尾边、以及原 ToolCall 中仍阻塞的等待边派生。若目标可达 caller，回 `wait-deadlock` 和 `wait-cycle` 定位信息，不停止目标。消息优先唤醒，其次任一目标终结；通知丢失时重读 Journal 快照。创建回执含原 ID 的可调用 wait 对象，完成后仍只返回状态摘要。没有 synthetic turn、后台采样或定时轮询。
 
-send 先验证收件方出生工具上限及当前读取权能覆盖发送方来源，再将原来源调用引用与回执、收件事实按同一原 callRef 原子保存；接收者在没有 request/batch 的闭合边界消费一次，历史正文明确标记内部发送方。send 与成功终态共享锁次序：先接纳的消息必须在完成前处理，先终结的目标拒收。内部消息不会新建用户 input 或授予权限。主 interactive 历史公开可选 senderConversationId；模型 wire 去掉该元数据，保留正文中的来源标记。子项历史与流片段不进入主历史及 partial。
+send 按接收方模型和当前 read 授权验证发送方来源，再将原来源调用引用与回执、收件事实按同一原 callRef 原子保存；读取某工具产生的材料不要求接收方也能执行该工具。接收者在没有 request/batch 的闭合边界消费一次，历史正文明确标记内部发送方。send 与成功终态共享锁次序：先接纳的消息必须在完成前处理，先终结的目标拒收。内部消息不会新建用户 input 或授予权限。主 interactive 历史公开可选 senderConversationId；模型 wire 去掉该元数据，保留正文中的来源标记。子项历史与流片段不进入主历史及 partial。
 
 内部 tool 消息保留原 callRef，模型 wire 剥离该引用；闭合历史中的 ask/send 来源沿原记录递归追溯，消费和后续实际模型派发继续检查当前读取权。
 
-ask 固定目标最近闭合有效历史、sourceCommit 和原工具调用引用，复用原 request/attempt 发起独立无工具请求。问题计入调用者模型额度，usage 的 purpose 为 ask，子项和问答都归原 submission。采用前、模型实际派发前和恢复时复查当前模型/来源权限；目标曾经 ask 获取的信息递归追溯原来源，不能以系统工具名称绕过调用者出生工具上限。已终结子项可回答固定结果，ask 不改写其历史或重新启动它。
+ask 固定目标最近闭合有效历史、sourceCommit 和原工具调用引用，复用原 request/attempt 发起独立无工具请求。问题计入调用者模型额度，usage 的 purpose 为 ask，子项和问答都归原 submission。采用前、模型实际派发前和恢复时复查当前模型与来源 read 权限；目标曾经 ask 获取的信息递归追溯原来源，不要求来源工具名属于接收方可执行工具集。已终结子项可回答固定结果，ask 不改写其历史或重新启动它。
 
 专测见 [delegation.rs](../tests/delegation.rs)；[delegation_contract](../examples/delegation_contract.rs) 只经公开 SDK 和模型工具回执验证两种 channel、并行子项及无工具问答，可供三语言共同脚本和打包消费者使用。

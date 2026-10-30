@@ -63,7 +63,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
     async def open_server(self, *, channels, authorize, protocol=None):
         server = await within(create_agent_server(
             data_dir=Path(self.temp.name), channels=channels, providers=[PROVIDER],
-            implementation_hash=HASH, authorize=authorize,
+            implementation_hashes={channel.name: HASH for channel in channels}, authorize=authorize,
             resolve_credential=lambda _owner, _ref: "test-secret", protocol=protocol or Protocol(),
         ))
         self.servers.append(server)
@@ -90,7 +90,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
         async def advance(_checkpoint, context):
             await context.finish("done")
 
-        loop = define_loop_channel(name="ticker", version="1", interval_ms=500, roles={},
+        loop = define_loop_channel(name="ticker", version="1", interval_ms=500, configurations={},
                                    initial=lambda value: value, advance=advance,
                                    read_output=lambda text, _value: {"text": text})
         server = await self.open_server(channels=[loop], authorize=authorize)
@@ -129,7 +129,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
         loop = define_loop_channel(name="ticker", version="1", interval_ms=60_000,
-                                   limits={"timeoutMs": 180}, roles={},
+                                   limits={"timeoutMs": 180}, configurations={},
                                    initial=lambda value: value, advance=advance,
                                    read_output=lambda text, _value: {"text": text})
         server = await self.open_server(channels=[loop], authorize=authorize)
@@ -213,7 +213,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
             advanced.set()
 
         workflow = define_workflow_channel(
-            name="workflow", version="1", roles={"writer": ROLE}, parse_input=lambda value: value,
+            name="workflow", version="1", configurations={"writer": ROLE}, parse_input=lambda value: value,
             initial=lambda _value: {},
             advance=advance, read_output=lambda text, _input: {"text": text},
         )
@@ -239,7 +239,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
 
         loop = define_loop_channel(
             name="ticker", version="1", interval_ms=60_000, limits={"timeoutMs": 250},
-            roles={"writer": ROLE}, initial=lambda value: value, advance=advance,
+            configurations={"writer": ROLE}, initial=lambda value: value, advance=advance,
             read_output=lambda text, _value: {"text": text},
         )
         server = await self.open_server(
@@ -290,7 +290,7 @@ class RuntimeAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0], 1)
 
     async def test_max_safe_loop_interval_rejects_first_input_without_persisting_schedule(self):
-        loop = define_loop_channel(name="ticker", version="1", interval_ms=2**53 - 1, roles={},
+        loop = define_loop_channel(name="ticker", version="1", interval_ms=2**53 - 1, configurations={},
                                    initial=lambda value: value, advance=lambda *_args: None,
                                    read_output=lambda text, _value: {"text": text})
         server = await self.open_server(channels=[loop], authorize=lambda _access: True)

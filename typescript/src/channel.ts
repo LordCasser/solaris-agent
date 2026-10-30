@@ -61,13 +61,12 @@ function conversationChannel(config:Pick<InteractiveConfig,'name'|'version'|'ins
   keys(config.limits??{},limitNames);
   for(const [key,value] of Object.entries(config.limits??{})) {if(key==='headroomTokens'&&value===0)continue;positive(value);}
 }
-function conversationConfig(role:ConversationConfig,channelTools:readonly string[]) {
-  keys(role,['model','instructions','sampling','context','tools','modelTools','end']);
-  const {tools=[],modelTools=tools,end,...model}=role;
+function conversationConfig(role:ConversationConfig) {
+  keys(role,['model','instructions','sampling','context','tools','end']);
+  const {tools=[],end,...model}=role;
   if(end!==undefined) {try {argumentParser(end,value=>json(value) as Json);}catch {throw new ServiceError('invalid-end-schema');}}
-  if([...tools,...modelTools].some(name=>name==='end'||SYSTEM_TOOLS.includes(name)))throw new ServiceError('reserved-tool-name');toolNames(tools);toolNames(modelTools);
-  if(tools.some(t=>!channelTools.includes(t))||modelTools.some(t=>!tools.includes(t)))throw new ServiceError('tool-outside-channel');
-  defineGenerationChannel({name:'role',version:'1',generate:model,readOutput:text=>text});
+  if(tools.some(name=>name==='end'||SYSTEM_TOOLS.includes(name)))throw new ServiceError('reserved-tool-name');toolNames(tools);
+  defineGenerationChannel({name:'conversation',version:'1',generate:model,readOutput:text=>text});
 }
 function delegationConfig(config:DelegationConfig|undefined,tools:readonly string[]) {
   if(config===undefined)return;
@@ -75,27 +74,27 @@ function delegationConfig(config:DelegationConfig|undefined,tools:readonly strin
   if(!Number.isSafeInteger(config.maxGeneration)||config.maxGeneration<0)throw new ServiceError('invalid-limit');
   positive(config.maxChildren);
   if(!config.targets||Array.isArray(config.targets)||typeof config.targets!=='object')throw new ServiceError('invalid-delegation');
-  for(const [name,role] of Object.entries(config.targets)) {validChannel(name);conversationConfig(role,tools);if(!role.end)throw new ServiceError('missing-end-schema');}
+  for(const [name,role] of Object.entries(config.targets)) {validChannel(name);conversationConfig(role);if(!role.end)throw new ServiceError('missing-end-schema');}
 }
 export function defineWorkflowChannel<I extends Json = string, O extends Json = Json, C extends Json = Json>(config: WorkflowConfig<I,O,C>): WorkflowChannel<I,O,C> {
   keys(config,['name','version','instructions','knowledge','configuration','tools','limits','parseInput','readOutput','execute','delegation']);
   conversationChannel(config,[...conversationLimits,'maxTransitions']);
   delegationConfig(config.delegation,config.tools??[]);
   if(typeof config.readOutput!=='function')throw new ServiceError('invalid-channel');
-  keys(config.execute,['roles','initial','advance','progress']);
+  keys(config.execute,['configurations','initial','advance','progress']);
   if(typeof config.execute.initial!=='function'||typeof config.execute.advance!=='function'||(config.execute.progress!==undefined&&typeof config.execute.progress!=='function'))throw new ServiceError('invalid-workflow');
-  for(const [name,role] of Object.entries(config.execute.roles??{})) {
-    validChannel(name);conversationConfig(role,config.tools??[]);
+  for(const [name,role] of Object.entries(config.execute.configurations??{})) {
+    validChannel(name);conversationConfig(role);
   }
   const {parseInput,readOutput,execute,...data}=config;
   return freeze({...json(data),kind:'workflow' as const,...(parseInput?{parseInput}:{}),readOutput,
-    execute:{roles:freeze(json(execute.roles??{})),initial:execute.initial,advance:execute.advance,...(execute.progress?{progress:execute.progress}:{})}});
+    execute:{configurations:freeze(json(execute.configurations??{})),initial:execute.initial,advance:execute.advance,...(execute.progress?{progress:execute.progress}:{})}});
 }
 
 export function defineInteractiveChannel(config:InteractiveConfig):InteractiveChannel {
   keys(config,['name','version','instructions','knowledge','configuration','tools','conversation','limits','delegation']);
   conversationChannel(config,[...conversationLimits,'maxQueuedInputs']);
-  conversationConfig(config.conversation,config.tools??[]);
+  conversationConfig(config.conversation);
   delegationConfig(config.delegation,config.tools??[]);
   return freeze({...json(config),kind:'interactive'});
 }

@@ -1,3 +1,4 @@
+use serde_json::Value;
 use std::{fmt, io};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6,6 +7,7 @@ pub struct Error {
     pub status: u16,
     pub retryable: bool,
     pub retry_after_ms: u64,
+    pub details: Option<Value>,
 }
 
 impl Error {
@@ -15,6 +17,7 @@ impl Error {
             status,
             retryable: false,
             retry_after_ms: 0,
+            details: None,
         }
     }
 
@@ -24,7 +27,13 @@ impl Error {
             status: if retryable { 503 } else { 502 },
             retryable,
             retry_after_ms: 0,
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 }
 

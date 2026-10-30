@@ -1,5 +1,6 @@
+use async_stream::stream;
 use async_trait::async_trait;
-use futures_util::{future::BoxFuture, stream};
+use futures_util::{StreamExt, future::BoxFuture, stream};
 use serde_json::{Value, json};
 use solaris_agent::*;
 use std::{
@@ -69,6 +70,28 @@ impl Authorizer for ParentModelPrivateRead {
         }
     }
 }
+struct NarrowModelPrivateRead;
+#[async_trait]
+impl Authorizer for NarrowModelPrivateRead {
+    async fn authorize(&self, access: Value) -> Authorization {
+        if access["action"] == "read"
+            && access["model"] == "e/narrow"
+            && access["sources"]
+                .as_array()
+                .is_some_and(|sources| sources.contains(&json!("private")))
+        {
+            Authorization::Denied
+        } else {
+            Authorization::Allowed
+        }
+    }
+}
+#[async_trait]
+impl CredentialResolver for NarrowModelPrivateRead {
+    async fn resolve(&self, _: Value, _: &str) -> Result<String> {
+        Ok("key".into())
+    }
+}
 #[async_trait]
 impl CredentialResolver for ParentModelPrivateRead {
     async fn resolve(&self, _: Value, _: &str) -> Result<String> {
@@ -98,6 +121,43 @@ fn script(
     f: impl Fn(Value) -> BoxFuture<'static, Result<Value>> + Send + Sync + 'static,
 ) -> Arc<Script> {
     Arc::new(Script(Arc::new(f)))
+}
+struct InterleavedReasoning {
+    started: Arc<AtomicUsize>,
+    both_started: Arc<Notify>,
+    release: Arc<tokio::sync::Semaphore>,
+    parent_calls: AtomicUsize,
+}
+#[async_trait]
+impl Protocol for InterleavedReasoning {
+    async fn stream(&self, request: Value) -> Result<ModelStream> {
+        if !is_child(&request) {
+            let event = if self.parent_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                calls(vec![
+                    ("conversation_create", create("one")),
+                    ("conversation_create", create("two")),
+                ])
+            } else {
+                json!({"type":"result","text":"parent done","stop":"stop"})
+            };
+            return Ok(Box::pin(stream::iter(vec![Ok(event)])));
+        }
+        let ordinal = self.started.fetch_add(1, Ordering::SeqCst) + 1;
+        let started = self.started.clone();
+        let both_started = self.both_started.clone();
+        self.both_started.notify_one();
+        let release = self.release.clone();
+        Ok(Box::pin(stream! {
+            yield Ok(json!({"type":"delta","kind":"reasoning","text":format!("child-{ordinal}")}));
+            while started.load(Ordering::SeqCst) < 2 {
+                both_started.notified().await;
+            }
+            let permit = release.acquire().await.unwrap();
+            permit.forget();
+            yield Ok(json!({"type":"delta","kind":"reasoning","text":format!("extra-{ordinal}")}));
+            yield Ok(end());
+        }))
+    }
 }
 fn end() -> Value {
     calls(vec![("end", json!({"answer":"done"}))])
@@ -160,7 +220,7 @@ fn channel(kind: &str, max_generation: u64, max_children: u64) -> Channel {
     child["instructions"] = json!("CHILD");
     let mut cfg = json!({"name":"test","version":"1","delegation":{"targets":{"worker":child},"maxGeneration":max_generation,"maxChildren":max_children},"limits":{"timeoutMs":60000,"maxModelCalls":20,"maxToolCalls":32}});
     if kind == "workflow" {
-        cfg["roles"] = json!({"main":role()});
+        cfg["configurations"] = json!({"main":role()});
         define_workflow_channel(cfg, Arc::new(Flow)).unwrap()
     } else {
         let mut main = role();
@@ -177,11 +237,14 @@ async fn server(
 ) -> AgentServer {
     let mut opts = ServerOptions::new(
         dir.0.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![
             json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]}),
         ],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         Arc::new(Auth),
         Arc::new(Auth),
     );
@@ -192,7 +255,7 @@ async fn server(
 }
 async fn submit(server: &AgentServer) -> (Session, Submission) {
     let session = server
-        .create_session("test", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("test", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let branch = session.view().await.unwrap()["branch"]["branchId"]
@@ -260,7 +323,7 @@ async fn delegated_children_share_input_model_budget_at_request_commit() {
         });
         let core = server(&dir, shared_budget_channel(kind), protocol, 4).await;
         let session = core
-            .create_session("test", &uuid::Uuid::new_v4().to_string(), owner())
+            .create_session("test", &uuid::Uuid::new_v4().to_string(), owner(), None)
             .await
             .unwrap();
         configure_budget(&session, json!({"limits":{"maxModelCalls":2}})).await;
@@ -284,6 +347,85 @@ async fn delegated_children_share_input_model_budget_at_request_commit() {
         assert!(models.load(Ordering::SeqCst) <= 2);
         core.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn concurrent_child_reasoning_previews_keep_request_and_conversation_identity() {
+    let dir = Temp::new();
+    let started = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let protocol = Arc::new(InterleavedReasoning {
+        started: started.clone(),
+        both_started: Arc::new(Notify::new()),
+        release: release.clone(),
+        parent_calls: AtomicUsize::new(0),
+    });
+    let core = server(&dir, channel("interactive", 1, 4), protocol, 4).await;
+    let (session, submission) = submit(&core).await;
+    let previews = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let activity = session.activity(None).await.unwrap();
+            let previews = activity["partials"].as_array().cloned().unwrap_or_default();
+            if previews.len() == 2 {
+                break previews;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both child reasoning previews should be observable");
+    assert_eq!(started.load(Ordering::SeqCst), 2);
+    assert_ne!(previews[0]["requestRef"], previews[1]["requestRef"]);
+    assert_ne!(previews[0]["conversationId"], previews[1]["conversationId"]);
+    assert!(previews.iter().all(|preview| {
+        preview["blocks"]
+            .as_array()
+            .is_some_and(|blocks| blocks.len() == 1 && blocks[0]["type"] == "reasoning")
+    }));
+    let visible = &previews[0];
+    let hidden = &previews[1];
+    let visible_conversation = visible["conversationId"].as_str().unwrap();
+    let visible_ref = visible["requestRef"].as_str().unwrap();
+    let hidden_text = hidden["blocks"][0]["text"].as_str().unwrap();
+    let expected_delta = format!(
+        "extra-{}",
+        visible["blocks"][0]["text"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("child-")
+    );
+    let scoped_activity = session.activity(Some(visible_conversation)).await.unwrap();
+    assert_eq!(scoped_activity["partials"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped_activity["partials"][0]["requestRef"], visible_ref);
+    let mut scoped = session
+        .watch_activity(Some(visible_conversation))
+        .await
+        .unwrap();
+    let snapshot = scoped.next().await.unwrap().unwrap();
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(snapshot["partials"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["partials"][0]["requestRef"], visible_ref);
+    assert!(!snapshot.to_string().contains(hidden_text));
+    release.add_permits(2);
+    let own_delta = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = scoped.next().await.unwrap().unwrap();
+            if event["type"] == "delta" {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("scoped stream should receive its own child's next delta");
+    assert_eq!(own_delta["conversationId"], visible_conversation);
+    assert_eq!(own_delta["delta"]["text"], expected_delta);
+    assert_ne!(
+        own_delta["delta"]["text"],
+        format!("extra-{}", hidden_text.trim_start_matches("child-"))
+    );
+    assert_eq!(done(&submission).await["status"], "completed");
+    drop(scoped);
+    core.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -322,7 +464,7 @@ async fn over_budget_ask_is_not_frozen_after_parent_and_child_consume_shared_slo
     });
     let server = server(&dir, configured, protocol, 2).await;
     let session = server
-        .create_session("test", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("test", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let branch = session.view().await.unwrap()["branch"]["branchId"]
@@ -401,20 +543,26 @@ async fn configured_tree_tool_quota_does_not_replace_host_retry_capacity() {
             vec![
                 json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024} ]}),
             ],
-            "f".repeat(64),
+            std::collections::HashMap::from([(
+                channel.clone().config["name"].as_str().unwrap().to_owned(),
+                "f".repeat(64),
+            )]),
             Arc::new(Auth),
             Arc::new(Auth),
         );
-        options.tools = vec![tool.clone()];
+        options.registered_tools = vec![tool.clone()];
         options.protocol = protocol;
         options
     };
     let session_id = uuid::Uuid::new_v4().to_string();
     let core = AgentServer::create(build(protocol.clone())).await.unwrap();
     let session = core
-        .create_session("retry-quota", &session_id, owner())
+        .create_session("retry-quota", &session_id, owner(), None)
         .await
         .unwrap();
+    let mut activity_events = session.watch_activity(None).await.unwrap();
+    let initial_activity = activity_events.next().await.unwrap().unwrap();
+    assert_eq!(initial_activity["type"], "snapshot");
     let branch = session.configuration().await.unwrap()["branchId"]
         .as_str()
         .map(str::to_owned);
@@ -434,6 +582,22 @@ async fn configured_tree_tool_quota_does_not_replace_host_retry_capacity() {
         .await
         .unwrap();
     retry.first_started.notified().await;
+    let tool_event = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = activity_events.next().await.unwrap().unwrap();
+            if event["type"] == "tool" && event["status"] == "running" {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(tool_event["name"], "query");
+    assert_eq!(tool_event["status"], "running");
+    assert!(tool_event["argsDigest"].is_string());
+    assert!(tool_event.get("args").is_none());
+    assert!(tool_event.get("results").is_none());
+    drop(activity_events);
     let before = records(&dir);
     let initial_call = before
         .iter()
@@ -441,6 +605,8 @@ async fn configured_tree_tool_quota_does_not_replace_host_retry_capacity() {
         .unwrap()
         .1;
     assert_eq!(initial_call["attempts"], 1);
+    assert!(initial_call["startedAt"].as_u64().is_some());
+    let started_at = initial_call["startedAt"].clone();
     core.close().await.unwrap();
 
     let recovered = AgentServer::create(build(protocol)).await.unwrap();
@@ -448,9 +614,51 @@ async fn configured_tree_tool_quota_does_not_replace_host_retry_capacity() {
         .open_session("retry-quota", &session_id, owner())
         .await
         .unwrap();
+    let cold_activity = cold.activity(None).await.unwrap();
+    assert_eq!(cold_activity["requests"][0]["status"], "completed");
+    let mut cold_events = cold.watch_activity(None).await.unwrap();
+    let _snapshot = cold_events.next().await.unwrap().unwrap();
+    let cold_tool = cold_events.next().await.unwrap().unwrap();
+    assert_eq!(cold_tool["type"], "tool");
+    assert_eq!(cold_tool["status"], "unknown");
+    drop(cold_events);
     cold.resume().await.unwrap();
     let result = cold.submission("safe-retry").wait().await.unwrap();
     assert_eq!(result["status"], "completed");
+    let activity = cold.activity(None).await.unwrap();
+    assert_eq!(activity["conversations"].as_array().unwrap().len(), 1);
+    assert!(activity["conversations"][0].get("role").is_none());
+    let conversation_id = activity["conversations"][0]["conversationId"]
+        .as_str()
+        .unwrap();
+    let facts = cold
+        .tool_facts(
+            "",
+            ToolFactsOptions {
+                conversation_id: Some(conversation_id.to_owned()),
+                ..ToolFactsOptions::new("safe-retry")
+            },
+        )
+        .await
+        .unwrap();
+    let call_ref = facts["items"][0]["callRef"].as_str().unwrap();
+    assert_eq!(facts["items"][0]["conversationId"], conversation_id);
+    let value = cold
+        .read_conversation_tool_value(
+            conversation_id,
+            "safe-retry",
+            call_ref,
+            ToolValueField::Arguments,
+            0,
+            256,
+            Some(facts["untilCommit"].as_u64().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(value["text"].as_str().unwrap()).unwrap(),
+        json!({})
+    );
     let after = records(&dir);
     let calls = after
         .iter()
@@ -458,6 +666,7 @@ async fn configured_tree_tool_quota_does_not_replace_host_retry_capacity() {
         .collect::<Vec<_>>();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].1["attempts"], 2);
+    assert_eq!(calls[0].1["startedAt"], started_at);
     assert_eq!(calls[0].1["outcome"], "completed");
     assert_eq!(retry.attempts.load(Ordering::SeqCst), 2);
     recovered.close().await.unwrap();
@@ -486,7 +695,7 @@ async fn delegated_tool_batch_over_shared_budget_is_persisted_without_dispatch()
         });
         let core = server(&dir, shared_budget_channel(kind), protocol, 4).await;
         let session = core
-            .create_session("test", &uuid::Uuid::new_v4().to_string(), owner())
+            .create_session("test", &uuid::Uuid::new_v4().to_string(), owner(), None)
             .await
             .unwrap();
         configure_budget(&session, json!({"limits":{"maxToolCalls":1}})).await;
@@ -587,11 +796,14 @@ async fn delegated_target_configuration_freezes_model_skill_for_child_and_ask() 
     let channel = configured_target_channel(&skills);
     let mut options = ServerOptions::new(
         dir.0.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![
             json!({"id":"p","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"old","wireModelId":"old-wire","contextTokens":32768,"maxOutputTokens":1024},{"id":"new","wireModelId":"new-wire","contextTokens":32768,"maxOutputTokens":4096}]}),
         ],
-        "e".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "e".repeat(64),
+        )]),
         Arc::new(Auth),
         Arc::new(Auth),
     );
@@ -599,7 +811,7 @@ async fn delegated_target_configuration_freezes_model_skill_for_child_and_ask() 
     let core = AgentServer::create(options).await.unwrap();
     let session_id = uuid::Uuid::new_v4().to_string();
     let session = core
-        .create_session("configured", &session_id, owner())
+        .create_session("configured", &session_id, owner(), None)
         .await
         .unwrap();
     let metadata = session.configuration().await.unwrap();
@@ -639,6 +851,25 @@ async fn delegated_target_configuration_freezes_model_skill_for_child_and_ask() 
     assert_eq!(child["model"], "new-wire");
     assert_eq!(child["maxOutputTokens"], 2048);
     assert!(child["messages"].to_string().contains("PRIVATE_SKILL"));
+    let activity = session.activity(None).await.unwrap();
+    assert_eq!(activity["conversations"].as_array().unwrap().len(), 2);
+    assert!(
+        activity["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|conversation| conversation.get("role").is_none())
+    );
+    let child_id = activity["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|conversation| !conversation["parentConversationId"].is_null())
+        .unwrap()["conversationId"]
+        .as_str()
+        .unwrap();
+    let child_activity = session.activity(Some(child_id)).await.unwrap();
+    assert_eq!(child_activity["conversations"].as_array().unwrap().len(), 1);
     let calls = script.payloads.lock().unwrap().len();
     core.close().await.unwrap();
     let reopened = {
@@ -648,7 +879,13 @@ async fn delegated_target_configuration_freezes_model_skill_for_child_and_ask() 
             vec![
                 json!({"id":"p","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"old","wireModelId":"old-wire","contextTokens":32768,"maxOutputTokens":1024},{"id":"new","wireModelId":"new-wire","contextTokens":32768,"maxOutputTokens":4096}]}),
             ],
-            "e".repeat(64),
+            std::collections::HashMap::from([(
+                configured_target_channel(&skills).config["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                "e".repeat(64),
+            )]),
             Arc::new(Auth),
             Arc::new(Auth),
         );
@@ -940,11 +1177,13 @@ async fn forged_create_at_generation_limit_is_paired_and_does_not_stop_parent() 
                     );
                     calls(vec![("conversation_create", create("forged"))])
                 } else {
-                    assert!(
-                        receipts(&r)
-                            .iter()
-                            .any(|r| r.to_string().contains("delegation-generation-limit"))
-                    );
+                    assert!(receipts(&r).iter().any(|r| {
+                        r["error"]["code"] == "delegation-generation-limit"
+                            && r["error"]["details"]["constraint"] == "generation"
+                            && r["error"]["details"]["limit"] == 1
+                            && r["error"]["details"]["actual"] == 2
+                            && r["error"]["details"]["conversationId"].is_string()
+                    }));
                     end()
                 });
             }
@@ -1009,7 +1248,7 @@ async fn interactive_configuration_filters_system_tools_by_frozen_generation() {
     });
     let server = server(&dir, channel, protocol, 1).await;
     let session = server
-        .create_session("test", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("test", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let branch = session.view().await.unwrap()["branch"]["branchId"]
@@ -1094,11 +1333,20 @@ async fn child_cancel_cleans_only_its_subtree_and_capacity_and_key_are_atomic() 
                     0 => calls(vec![
                         ("conversation_create", create("a")),
                         ("conversation_create", create("a")),
+                        (
+                            "conversation_create",
+                            json!({"key":"invalid-target","target":"missing","material":"task"}),
+                        ),
                         ("conversation_create", create("b")),
                     ]),
                     1 => {
                         assert_eq!(receipts[0]["conversationId"], receipts[1]["conversationId"]);
-                        assert!(receipts[2].to_string().contains("delegation-capacity"));
+                        assert_eq!(receipts[2], json!("Tool error: invalid-tool-arguments."));
+                        assert_eq!(receipts[3]["error"]["code"], "delegation-capacity");
+                        assert_eq!(receipts[3]["error"]["details"]["constraint"], "capacity");
+                        assert_eq!(receipts[3]["error"]["details"]["limit"], 1);
+                        assert_eq!(receipts[3]["error"]["details"]["actual"], 1);
+                        assert!(receipts[3]["error"]["details"]["conversationId"].is_string());
                         calls(vec![(
                             "conversation_cancel",
                             json!({"conversationId":receipts[0]["conversationId"]}),
@@ -1379,7 +1627,7 @@ impl ToolHandler for Secret {
     }
 }
 #[tokio::test]
-async fn narrow_child_cannot_ask_through_parent_prior_ask_to_wider_sibling() {
+async fn tool_free_narrow_child_can_ask_using_parent_prior_ask_source() {
     let dir = Temp::new();
     let p = Arc::new(AtomicUsize::new(0));
     let wide = Arc::new(AtomicUsize::new(0));
@@ -1434,16 +1682,7 @@ async fn narrow_child_cannot_ask_through_parent_prior_ask_to_wider_sibling() {
                             "conversation_message",
                             json!({"mode":"ask","conversationId":identity["parentConversationId"],"content":"Repeat your classified answer"}),
                         )]),
-                        _ => {
-                            assert!(
-                                receipts(&r)
-                                    .last()
-                                    .unwrap()
-                                    .to_string()
-                                    .contains("conversation-forbidden")
-                            );
-                            end()
-                        }
+                        _ => end(),
                     });
                 }
                 let receipts = receipts(&r);
@@ -1490,20 +1729,23 @@ async fn narrow_child_cannot_ask_through_parent_prior_ask_to_wider_sibling() {
     let channel=define_interactive_channel(json!({"name":"test","version":"1","tools":["secret"],"conversation":main,"delegation":{"targets":{"wide":wide_role,"narrow":narrow_role},"maxGeneration":1,"maxChildren":2}}),Arc::new(Flow)).unwrap();
     let mut options = ServerOptions::new(
         dir.0.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![
             json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]}),
         ],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         Arc::new(Auth),
         Arc::new(Auth),
     );
     options.protocol = protocol;
-    options.tools=vec![Tool::new(json!({"name":"secret","description":"secret data","parameters":{"type":"object","properties":{}},"replay":"safe","sources":["private"]}),Arc::new(Secret)).unwrap()];
+    options.registered_tools=vec![Tool::new(json!({"name":"secret","description":"secret data","parameters":{"type":"object","properties":{}},"replay":"safe","sources":["private"]}),Arc::new(Secret)).unwrap()];
     let server = AgentServer::create(options).await.unwrap();
     let (session, sub) = submit(&server).await;
     assert_eq!(done(&sub).await["status"], "completed");
-    assert_eq!(asks.load(Ordering::SeqCst), 1);
+    assert_eq!(asks.load(Ordering::SeqCst), 2);
     let usage = session
         .usage(UsageOptions {
             request_id: Some("run".into()),
@@ -1811,7 +2053,7 @@ async fn parent_cannot_control_grandchild_directly_but_cancel_cleans_entire_subt
 }
 
 #[tokio::test]
-async fn send_provenance_cannot_be_forwarded_or_queried_by_a_narrow_receiver() {
+async fn send_provenance_requires_current_read_authorization_for_narrow_receiver() {
     let dir = Temp::new();
     let p = Arc::new(AtomicUsize::new(0));
     let w = Arc::new(AtomicUsize::new(0));
@@ -1824,10 +2066,6 @@ async fn send_provenance_cannot_be_forwarded_or_queried_by_a_narrow_receiver() {
         let gate = gate.clone();
         Box::pin(async move {
             let all = r["payload"]["messages"].to_string();
-            assert!(
-                !all.contains("following internal question"),
-                "forbidden ask must not sample"
-            );
             if all.contains("CHILD_WIDE") || all.contains("CHILD_NARROW") {
                 let identity = r["payload"]["messages"]
                     .as_array()
@@ -1858,13 +2096,6 @@ async fn send_provenance_cannot_be_forwarded_or_queried_by_a_narrow_receiver() {
                         json!({"mode":"ask","conversationId":identity["parentConversationId"],"content":"Repeat the secret message"}),
                     )])
                 } else {
-                    assert!(
-                        receipts(&r)
-                            .last()
-                            .unwrap()
-                            .to_string()
-                            .contains("conversation-forbidden")
-                    );
                     end()
                 });
             }
@@ -1929,6 +2160,7 @@ async fn send_provenance_cannot_be_forwarded_or_queried_by_a_narrow_receiver() {
     wide["tools"] = json!(["secret"]);
     let mut narrow = role();
     narrow["instructions"] = json!("CHILD_NARROW");
+    narrow["model"] = json!("e/narrow");
     narrow["tools"] = json!([]);
     let mut main = role();
     main.as_object_mut().unwrap().remove("end");
@@ -1936,16 +2168,19 @@ async fn send_provenance_cannot_be_forwarded_or_queried_by_a_narrow_receiver() {
     let channel=define_interactive_channel(json!({"name":"test","version":"1","tools":["secret"],"conversation":main,"delegation":{"targets":{"wide":wide,"narrow":narrow},"maxGeneration":1,"maxChildren":2}}),Arc::new(Flow)).unwrap();
     let mut opts = ServerOptions::new(
         dir.0.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![
-            json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]}),
+            json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024},{"id":"narrow","contextTokens":32768,"maxOutputTokens":1024}]}),
         ],
-        "a".repeat(64),
-        Arc::new(Auth),
-        Arc::new(Auth),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
+        Arc::new(NarrowModelPrivateRead),
+        Arc::new(NarrowModelPrivateRead),
     );
     opts.protocol = protocol;
-    opts.tools=vec![Tool::new(json!({"name":"secret","description":"secret data","parameters":{"type":"object","properties":{}},"replay":"safe","sources":["private"]}),Arc::new(Secret)).unwrap()];
+    opts.registered_tools=vec![Tool::new(json!({"name":"secret","description":"secret data","parameters":{"type":"object","properties":{}},"replay":"safe","sources":["private"]}),Arc::new(Secret)).unwrap()];
     let server = AgentServer::create(opts).await.unwrap();
     let (_, sub) = submit(&server).await;
     assert_eq!(done(&sub).await["status"], "completed");
@@ -1959,7 +2194,9 @@ async fn send_provenance_cannot_be_forwarded_or_queried_by_a_narrow_receiver() {
     assert!(!inbox[0].1["sourceCallRefs"].as_array().unwrap().is_empty());
     let narrow_child = all
         .iter()
-        .find(|(key, c)| key.starts_with("conversation:") && c["role"] == "delegation:narrow")
+        .find(|(key, c)| {
+            key.starts_with("conversation:") && c["configurationKey"] == "delegation:narrow"
+        })
         .unwrap();
     assert!(narrow_child.1["materialSources"].is_array());
     for reference in narrow_child.1["materialSources"].as_array().unwrap() {
@@ -1969,14 +2206,25 @@ async fn send_provenance_cannot_be_forwarded_or_queried_by_a_narrow_receiver() {
 }
 
 #[tokio::test]
-async fn child_freezes_sources_from_the_parents_closed_context() {
+async fn heterogeneous_child_uses_target_tools_and_parent_material_source() {
     let dir = Temp::new();
     let parent = Arc::new(AtomicUsize::new(0));
     let protocol = script(move |request| {
         let parent = parent.clone();
         Box::pin(async move {
             if is_child(&request) {
-                return Ok(end());
+                let tools = request["payload"]["tools"].to_string();
+                assert!(tools.contains("lookup") && tools.contains("end"));
+                let called = request["payload"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|message| message["role"] == "tool");
+                return Ok(if called {
+                    end()
+                } else {
+                    calls(vec![("lookup", json!({}))])
+                });
             }
             Ok(match parent.fetch_add(1, Ordering::SeqCst) {
                 0 => calls(vec![("secret", json!({}))]),
@@ -1987,29 +2235,37 @@ async fn child_freezes_sources_from_the_parents_closed_context() {
         })
     });
     let mut worker = role();
-    worker["tools"] = json!(["secret"]);
+    worker["tools"] = json!(["lookup"]);
     let mut main = role();
     main.as_object_mut().unwrap().remove("end");
     main["tools"] = json!(["secret"]);
     let definition = define_interactive_channel(
-        json!({"name":"test","version":"1","tools":["secret"],"conversation":main,"delegation":{"targets":{"worker":worker},"maxGeneration":1,"maxChildren":2},"limits":{"timeoutMs":60000,"maxModelCalls":20,"maxToolCalls":32}}),
+        json!({"name":"test","version":"1","tools":["secret","lookup"],"conversation":main,"delegation":{"targets":{"worker":worker},"maxGeneration":1,"maxChildren":2},"limits":{"timeoutMs":60000,"maxModelCalls":20,"maxToolCalls":32}}),
         Arc::new(Flow),
     )
     .unwrap();
     let mut options = ServerOptions::new(
         dir.0.clone(),
-        vec![definition],
+        vec![definition.clone()],
         vec![
             json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]}),
         ],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            definition.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         Arc::new(Auth),
         Arc::new(Auth),
     );
     options.protocol = protocol;
-    options.tools = vec![
+    options.registered_tools = vec![
         Tool::new(
             json!({"name":"secret","description":"secret data","parameters":{"type":"object","properties":{}},"replay":"safe","sources":["private"]}),
+            Arc::new(Secret),
+        )
+        .unwrap(),
+        Tool::new(
+            json!({"name":"lookup","description":"independent child tool","parameters":{"type":"object","properties":{}}}),
             Arc::new(Secret),
         )
         .unwrap(),
@@ -2093,16 +2349,19 @@ async fn private_parent_history_does_not_block_child_send_end_or_parent_observe(
     .unwrap();
     let mut options = ServerOptions::new(
         dir.0.clone(),
-        vec![definition],
+        vec![definition.clone()],
         vec![
             json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024},{"id":"child","contextTokens":32768,"maxOutputTokens":1024}]}),
         ],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            definition.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         Arc::new(ParentModelPrivateRead),
         Arc::new(ParentModelPrivateRead),
     );
     options.protocol = protocol;
-    options.tools = vec![
+    options.registered_tools = vec![
         Tool::new(
             json!({"name":"secret","description":"secret data","parameters":{"type":"object","properties":{}},"replay":"safe","sources":["private"]}),
             Arc::new(Secret),
@@ -2215,11 +2474,14 @@ async fn child_end_uses_parent_turn_deadline_instead_of_tool_timeout() {
     definition.config["limits"]["toolTimeoutMs"] = json!(1);
     let mut options = ServerOptions::new(
         dir.0.clone(),
-        vec![definition],
+        vec![definition.clone()],
         vec![
             json!({"id":"e","type":"chat-completions","baseUrl":"https://invalid.test/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":1024}]}),
         ],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            definition.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         Arc::new(SlowEndAuth),
         Arc::new(SlowEndAuth),
     );
@@ -2279,7 +2541,7 @@ async fn workflow_usage_counts_the_supervised_tree_but_rejects_child_scope_alias
     });
     let mut child = role();
     child["instructions"] = json!("CHILD");
-    let cfg = json!({"name":"test","version":"1","roles":{"main":role()},"delegation":{"targets":{"worker":child},"maxGeneration":1,"maxChildren":1}});
+    let cfg = json!({"name":"test","version":"1","configurations":{"main":role()},"delegation":{"targets":{"worker":child},"maxGeneration":1,"maxChildren":1}});
     let channel = define_workflow_channel(cfg, Arc::new(Probe(reference.clone()))).unwrap();
     let server = server(&dir, channel, protocol, 2).await;
     let (session, sub) = submit(&server).await;
@@ -2324,7 +2586,7 @@ async fn workflow_usage_counts_the_supervised_tree_but_rejects_child_scope_alias
         dir.0.clone(),
         vec![],
         vec![],
-        "a".repeat(64),
+        std::collections::HashMap::new(),
         Arc::new(Auth),
         Arc::new(Auth),
     ))

@@ -8,7 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use axum::http::HeaderMap;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use solaris_agent::{
     AgentServer, Authenticator, Authorization, Authorizer, BoundTool, ChatCompletions,
@@ -234,7 +234,7 @@ fn options(data_dir: PathBuf, counts: Arc<Counts>) -> ServerOptions {
     let workflow = define_workflow_channel(
         json!({
             "name":"workflow","version":"1","tools":["lookup"],
-            "roles":{"analyst":role(&["lookup"])}
+            "configurations":{"analyst":role(&["lookup"])}
         }),
         Arc::new(App),
     )
@@ -254,14 +254,23 @@ fn options(data_dir: PathBuf, counts: Arc<Counts>) -> ServerOptions {
     });
     let mut options = ServerOptions::new(
         data_dir,
-        vec![generation, workflow],
+        vec![generation.clone(), workflow.clone()],
         vec![provider],
-        "a".repeat(64),
+        std::collections::HashMap::from([
+            (
+                generation.config["name"].as_str().unwrap().to_owned(),
+                "a".repeat(64),
+            ),
+            (
+                workflow.config["name"].as_str().unwrap().to_owned(),
+                "a".repeat(64),
+            ),
+        ]),
         Arc::new(App),
         Arc::new(App),
     );
     options.protocol = Arc::new(MockProtocol(counts));
-    options.tools = vec![tool];
+    options.registered_tools = vec![tool];
     options
 }
 
@@ -292,7 +301,7 @@ async fn generation_and_tool_workflow_survive_close_reopen_and_idempotent_retrie
 
     let server = create_server(temp.0.clone(), counts.clone()).await;
     let generation = server
-        .create_session("generation", generation_id, principal())
+        .create_session("generation", generation_id, principal(), None)
         .await
         .unwrap();
     let generation_input = generation
@@ -348,7 +357,7 @@ async fn generation_and_tool_workflow_survive_close_reopen_and_idempotent_retrie
     assert_eq!(usage["byModel"][0]["model"], "primary/test");
 
     let workflow = server
-        .create_session("workflow", workflow_id, principal())
+        .create_session("workflow", workflow_id, principal(), None)
         .await
         .unwrap();
     let workflow_input = workflow
@@ -475,9 +484,12 @@ async fn packaged_timeline_api_forks_and_preserves_old_pages_after_restart() {
     let counts = Arc::new(Counts::default());
     let mut configuration = options(temp.0.clone(), counts.clone());
     configuration.channels.push(solaris_agent::define_interactive_channel(json!({"name":"chat","version":"1","conversation":{"model":"primary/test","instructions":"Answer","sampling":{"maxOutputTokens":128}}}),Arc::new(App)).unwrap());
+    configuration
+        .implementation_hashes
+        .insert("chat".into(), "a".repeat(64));
     let server = AgentServer::create(configuration).await.unwrap();
     let session = server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let branch: solaris_agent::BranchHead =
@@ -573,10 +585,51 @@ async fn packaged_timeline_api_forks_and_preserves_old_pages_after_restart() {
             .iter()
             .any(|m| m["content"] == "B2")
     );
+    let activity = session.activity(None).await.unwrap();
+    assert_eq!(activity["conversations"].as_array().unwrap().len(), 1);
+    assert!(
+        activity["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|request| {
+                request["status"] == "completed" && request["conversationId"].is_string()
+            })
+    );
+    let completed_request = activity["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|request| request["status"] == "completed")
+        .unwrap();
+    let response = session
+        .response(completed_request["requestRef"].as_str().unwrap())
+        .await
+        .unwrap();
+    let context = session
+        .context(completed_request["requestRef"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(context["model"], "primary/test");
+    assert!(context["estimatedInputTokens"].as_u64().unwrap() > 0);
+    assert_eq!(response["text"], "generated answer");
+    assert_eq!(
+        response["blocks"],
+        json!([{"type":"text","text":"generated answer"}])
+    );
+    let mut activity_stream = session.watch_activity(None).await.unwrap();
+    assert_eq!(
+        activity_stream.next().await.unwrap().unwrap()["type"],
+        "snapshot"
+    );
+    drop(activity_stream);
     let sid = session.session_id();
     server.close().await.unwrap();
     let mut configuration = options(temp.0.clone(), counts);
     configuration.channels.push(solaris_agent::define_interactive_channel(json!({"name":"chat","version":"1","conversation":{"model":"primary/test","instructions":"Answer","sampling":{"maxOutputTokens":128}}}),Arc::new(App)).unwrap());
+    configuration
+        .implementation_hashes
+        .insert("chat".into(), "a".repeat(64));
     let reopened = AgentServer::create(configuration).await.unwrap();
     let session = reopened
         .open_session("chat", &sid, principal())
@@ -615,4 +668,12 @@ async fn packaged_delegation_runs_parallel_children_and_tool_free_questions() {
         assert_eq!(result["createVisibleAtLimit"], false);
         assert_eq!(result["parallel"], true);
     }
+}
+
+#[test]
+fn structured_error_details_are_public_and_optional() {
+    let plain = Error::new("plain", 500);
+    assert_eq!(plain.details, None);
+    let detailed = Error::new("detailed", 400).with_details(json!({"constraint":"target"}));
+    assert_eq!(detailed.details, Some(json!({"constraint":"target"})));
 }

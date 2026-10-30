@@ -147,14 +147,14 @@ test('parses UTF-8 SSE across byte boundaries and CRLF frames, then returns comp
 
   const events = await collect(request(server.baseUrl));
   assert.deepEqual(events.at(-1), {
-    type: 'result', text: '你', stop: 'stop',
+    type: 'result', text: '你', blocks:[{type:'text',text:'你'}], stop: 'stop',
     usage: { input: 9, output: 3, cacheRead: 4, reasoning: 1 }, finalFields: ['input','output','cacheRead','reasoning'],
   });
-  assert.deepEqual(events.filter(event => event.type === 'delta'), [{ type: 'delta', text: '你' }]);
+  assert.deepEqual(events.filter(event => event.type === 'delta'), [{ type: 'delta',kind:'text', text: '你' }]);
   assert(events.some(event => event.type === 'usage' && event.usage.input === 9 && event.usage.output === 3));
 });
 
-test('streams only assistant content fragments as deltas and keeps the full result text', async t => {
+test('streams typed assistant content fragments and ignores unsupported summary fields', async t => {
   const server = await serve(async (_req, res) => {
     writeEvents(res, [Buffer.from([
       'data: {"choices":[{"index":0,"delta":{"reasoning_content":"private","content":"Hello","tool_calls":[{"index":0,"id":"call-1","function":{"name":"lookup","arguments":"{\\"key\\":"}}]},"finish_reason":null}]}\n\n',
@@ -167,9 +167,9 @@ test('streams only assistant content fragments as deltas and keeps the full resu
 
   const events = await collect(request(server.baseUrl));
   assert.deepEqual(events, [
-    { type: 'delta', text: 'Hello' },
-    { type: 'delta', text: ' world' },
-    { type: 'result', text: 'Hello world', stop: 'tools', toolCalls: [{ id: 'call-1', name: 'lookup', arguments: '{"key":"x"}' }] },
+    { type: 'delta',kind:'text', text: 'Hello' },{type:'delta',kind:'reasoning',text:'private'},
+    { type: 'delta',kind:'text', text: ' world' },
+    { type: 'result', text: 'Hello world',blocks:[{type:'text',text:'Hello'},{type:'reasoning',text:'private'},{type:'text',text:' world'}], stop: 'tools', toolCalls: [{ id: 'call-1', name: 'lookup', arguments: '{"key":"x"}' }] },
   ]);
 });
 
@@ -183,7 +183,7 @@ test('maps length finish reason to length and complete tool call deltas to tools
   t.after(lengthServer.close);
 
   const lengthEvents = await collect(request(lengthServer.baseUrl));
-  assert.deepEqual(lengthEvents.filter(event => event.type === 'delta'), [{ type: 'delta', text: 'partial' }]);
+  assert.deepEqual(lengthEvents.filter(event => event.type === 'delta'), [{ type: 'delta',kind:'text', text: 'partial' }]);
   const lengthResult = lengthEvents.at(-1);
   assert.equal(lengthResult?.type, 'result');
   if (lengthResult?.type === 'result') assert.equal(lengthResult.stop, 'length');
@@ -202,6 +202,36 @@ test('maps length finish reason to length and complete tool call deltas to tools
     assert.equal(toolResult.stop, 'tools');
     assert.deepEqual(toolResult.toolCalls, [{ id: 'call-1', name: 'lookup', arguments: '{}' }]);
   }
+});
+
+test('preserves Chat Completions text and reasoning blocks in arrival order and sends reasoning on continuation',async t=>{
+  let body='';
+  const server=await serve(async(req,res)=>{for await(const chunk of req)body+=chunk.toString();writeEvents(res,[Buffer.from([
+    'data: {"choices":[{"index":0,"delta":{"reasoning_content":"think-1","content":"answer-1"},"finish_reason":null}]}\n\n',
+    'data: {"choices":[{"index":0,"delta":{"reasoning_content":"-2","content":"-2"},"finish_reason":"stop"}]}\n\n',
+    'data: [DONE]\n\n',
+  ].join(''))]);});t.after(server.close);
+  const payload={model:'test-model',maxOutputTokens:64,messages:[{role:'assistant' as const,content:'answer-1-2',blocks:[{type:'text' as const,text:'answer-1-2'},{type:'reasoning' as const,text:'think-1-2'}]}]};
+  const events=await collect({...request(server.baseUrl),payload});
+  assert.deepEqual(events,[
+    {type:'delta',kind:'text',text:'answer-1'},{type:'delta',kind:'reasoning',text:'think-1'},
+    {type:'delta',kind:'text',text:'-2'},{type:'delta',kind:'reasoning',text:'-2'},
+    {type:'result',text:'answer-1-2',stop:'stop',blocks:[{type:'text',text:'answer-1'},{type:'reasoning',text:'think-1'},{type:'text',text:'-2'},{type:'reasoning',text:'-2'}]},
+  ]);
+  const sent=JSON.parse(body);assert.equal(sent.messages[0].content,'answer-1-2');assert.equal(sent.messages[0].reasoning_content,'think-1-2');
+  assert.equal('blocks' in sent.messages[0],false);
+});
+
+test('coalesces adjacent same-kind provider fragments without crossing a content-kind boundary',async t=>{
+  const server=await serve(async(_req,res)=>writeEvents(res,[Buffer.from([
+    'data: {"choices":[{"index":0,"delta":{"content":"A"},"finish_reason":null}]}\n\n',
+    'data: {"choices":[{"index":0,"delta":{"content":"B"},"finish_reason":null}]}\n\n',
+    'data: {"choices":[{"index":0,"delta":{"reasoning_content":"R"},"finish_reason":null}]}\n\n',
+    'data: {"choices":[{"index":0,"delta":{"reasoning_content":"S"},"finish_reason":"stop"}]}\n\n',
+    'data: [DONE]\n\n',
+  ].join(''))]));t.after(server.close);
+  const events=await collect(request(server.baseUrl));
+  assert.deepEqual(events.slice(-1)[0],{type:'result',text:'AB',stop:'stop',blocks:[{type:'text',text:'AB'},{type:'reasoning',text:'RS'}]});
 });
 
 test('joins interleaved tool call id, name, and arguments fragments before the result', async t => {

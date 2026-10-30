@@ -53,9 +53,9 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def open_server(self, *, channels=None, provider=None, protocol=None, tools=(), authorize=None):
         server = await within(create_agent_server(
             data_dir=self.data_dir, channels=channels or [self.chat_channel()],
-            providers=[provider or PROVIDER], implementation_hash=HASH,
+            providers=[provider or PROVIDER], implementation_hashes={channel.name: HASH for channel in channels or [self.chat_channel()]},
             authorize=authorize or (lambda _access: True), resolve_credential=lambda _owner, _ref: "test-secret",
-            protocol=protocol or Protocol(self.simple_stream), tools=tools,
+            protocol=protocol or Protocol(self.simple_stream), registered_tools=tools,
         ))
         self.servers.append(server)
         return server
@@ -131,6 +131,14 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(span.get("replacement") for span in spans))
         self.assertTrue(all(records[f"request:{span['source']}"].get("replacedBy") == span["replacement"] for span in spans))
         self.assertGreaterEqual(len(summaries), 2)
+        for span in spans:
+            for request_ref in (span["summary"], span["replacement"]):
+                request = records["request:" + request_ref]
+                context = await within(session.context(request_ref))
+                self.assertEqual(context["model"], request["model"])
+                self.assertEqual(context["estimatedInputTokens"], request["estimatedInputTokens"])
+                self.assertEqual(context["reservedOutputTokens"], request["payload"]["maxOutputTokens"])
+                self.assertEqual(context["headroomTokens"], 0)
 
         latest = answer_requests[-1]["messages"]
         joined = "\n".join(message["content"] for message in latest)
@@ -168,6 +176,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 payloads.append(request["payload"])
                 if summary_calls == 1:
                     started.set()
+                    yield {"type": "delta", "kind": "reasoning", "text": "temporary summary reasoning"}
                     await asyncio.Event().wait()
                 yield {"type": "result", "text": SUMMARY, "stop": "stop"}
             else:
@@ -180,12 +189,17 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         await within(session.submit(branch_id=session._stored.records.get("current", {}).get("branchId"), request_id="q4", content="question 4; retain this exact instruction"))
         await within(started.wait())
         stored = session._stored
+        summary_preview = next(iter(stored.partials.values()))
+        self.assertEqual(summary_preview["blocks"], [{"type": "reasoning", "text": "temporary summary reasoning"}])
+        self.assertIsNotNone(summary_preview["conversationId"])
+        self.assertIsNotNone(summary_preview["turnId"])
         before = stored.records.copy()
         span = next(value for key, value in before.items() if key.startswith("compaction:"))
         source = before[f"request:{span['source']}"]
         summary = before[f"request:{span['summary']}"]
         deadline = source["owner"]["deadlineAt"]
         await within(server.close())
+        self.assertEqual(stored.partials, {})
 
         recovered = await self.open_server(provider=provider, protocol=Protocol(stream))
         handle = await within(recovered.open_session(channel="chat", session_id=session.session_id, principal=OWNER))
@@ -197,6 +211,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(attempts), 2)
         self.assertEqual(records[f"request:{span['source']}"]["owner"]["deadlineAt"], deadline)
         self.assertEqual(records[f"request:{span['summary']}"]["owner"]["deadlineAt"], deadline)
+        self.assertEqual(records[f"request:{span['summary']}"]["result"]["blocks"],
+                         [{"type": "text", "text": SUMMARY}])
         self.assertEqual(payloads[0], payloads[1])
         self.assertEqual(len(self.values(records, "compaction:")), 1)
 
@@ -489,7 +505,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         return define_workflow_channel(
             name=name, version="1", tools=["lookup"],
-            roles={"analyst": {**ROLE, "tools": ["lookup"], "end": {"type": "object", "properties": {"report": {"type": "string"}}, "required": ["report"]}}},
+            configurations={"analyst": {**ROLE, "tools": ["lookup"], "end": {"type": "object", "properties": {"report": {"type": "string"}}, "required": ["report"]}}},
             initial=lambda _value: {}, parse_input=lambda value: value,
             advance=advance, read_output=lambda text, _input: {"report": text},
         )

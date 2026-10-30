@@ -38,11 +38,12 @@ def definition(kind="interactive", targets=None, depth=1, maximum=8, tools=(), m
         result = await ctx.investigate("parent", "parent", "root task")
         if result["status"] == "completed":
             await ctx.finish("done")
-    return define_workflow_channel(roles={"parent": main or {**ROLE, "instructions": "PARENT"}}, initial=lambda _: {}, advance=advance, read_output=lambda text, _: text, **kwargs)
+    return define_workflow_channel(configurations={"parent": main or {**ROLE, "instructions": "PARENT"}}, initial=lambda _: {}, advance=advance, read_output=lambda text, _: text, **kwargs)
 
 
 async def setup(tmp_path, model, channel=None, **options):
-    core = await create_agent_server(data_dir=tmp_path, channels=[channel or definition()], providers=[PROVIDER], implementation_hash="d"*64, authorize=options.pop("authorize", lambda _: True), resolve_credential=lambda *_: "key", protocol=model, **options)
+    registered_tools = options.pop("tools", ())
+    core = await create_agent_server(data_dir=tmp_path, channels=[channel or definition()], providers=[PROVIDER], implementation_hashes={channel.name: "d"*64 for channel in [channel or definition()]}, authorize=options.pop("authorize", lambda _: True), resolve_credential=lambda *_: "key", protocol=model, registered_tools=registered_tools, **options)
     handle = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
     await handle.submit(request_id="run", content="root task", branch_id=(await handle.view())["branch"]["branchId"])
     return core, handle
@@ -58,6 +59,7 @@ async def until(predicate):
 def test_parallel_send_idle_ask_and_main_stream_isolation(tmp_path, kind):
     async def scenario():
         release = asyncio.Event()
+        release_after_delta = asyncio.Event()
         started = set()
         parent_stage = 0
         requests = []
@@ -68,6 +70,7 @@ def test_parallel_send_idle_ask_and_main_stream_isolation(tmp_path, kind):
                 requests.append(payload)
                 if "inquiry" in payload["messages"][-2].get("content", ""):
                     assert not payload.get("tools")
+                    yield {"type": "delta", "kind": "reasoning", "text": "ask reasoning"}
                     yield {"type": "result", "text": "child result verified", "stop": "stop"}
                     return
                 if "PARENT" in payload["messages"][0]["content"]:
@@ -90,10 +93,22 @@ def test_parallel_send_idle_ask_and_main_stream_isolation(tmp_path, kind):
                     material = payload["messages"][1]["content"]
                     started.add(material)
                     await release.wait()
-                    yield {"type": "delta", "text": "private child text"}
+                    yield {"type": "delta", "kind": "reasoning" if material.endswith("A") else "text",
+                           "text": "private child text"}
+                    await release_after_delta.wait()
                     yield response(call("end", {"result": material}))
         core, handle = await setup(tmp_path, Model(), definition(kind))
+        observer = handle.watch()
         try:
+            assert (await anext(observer))["type"] == "snapshot"
+            deltas = []
+            async def collect_child_deltas():
+                async with asyncio.timeout(5):
+                    while len({event["conversationId"] for event in deltas}) < 2:
+                        event = await anext(observer)
+                        if event["type"] == "delta":
+                            deltas.append(event)
+            collect = asyncio.create_task(collect_child_deltas())
             await until(lambda: any(k.startswith("call:") and c["name"] == "conversation_observe" and "prepared" in c for k, c in handle._stored.records.items()))
             count = len(requests)
             await asyncio.sleep(.05)
@@ -101,6 +116,29 @@ def test_parallel_send_idle_ask_and_main_stream_isolation(tmp_path, kind):
             assert parent_stage == 3
             assert core._tool_permits.semaphore._value == 4
             release.set()
+            await collect
+            assert {event["delta"]["kind"] for event in deltas} == {"reasoning", "text"}
+            assert handle._stored.partial is None
+            scoped_id = deltas[0]["conversationId"]
+            sibling_id = next(event["conversationId"] for event in deltas
+                              if event["conversationId"] != scoped_id)
+            scoped = handle.watch(conversation_id=scoped_id)
+            scoped_snapshot = await anext(scoped)
+            assert [item["conversationId"] for item in scoped_snapshot["conversations"]] == [scoped_id]
+            assert scoped_snapshot["partials"] and all(item["conversationId"] == scoped_id
+                                                        for item in scoped_snapshot["partials"])
+            assert sibling_id not in {item["conversationId"] for item in scoped_snapshot["partials"]}
+            await scoped.aclose()
+            release_after_delta.set()
+            async with asyncio.timeout(5):
+                while True:
+                    event = await anext(observer)
+                    if event["type"] == "delta":
+                        ask = next((value for key, value in handle._stored.records.items()
+                                    if key.startswith("request:") and value.get("requestRef") == event["delta"]["requestRef"]), None)
+                        if ask and ask.get("purpose") == "ask":
+                            assert event["delta"]["kind"] == "reasoning"
+                            break
             assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "done"}
             children = [c for k, c in handle._stored.records.items() if k.startswith("conversation:") and c.get("parent")]
             assert len(children) == 2 and all(c["turn"]["terminal"]["status"] == "completed" for c in children)
@@ -134,13 +172,58 @@ def test_parallel_send_idle_ask_and_main_stream_isolation(tmp_path, kind):
             assert handle._stored.journal.seq == sequence
         finally:
             release.set()
+            release_after_delta.set()
+            await observer.aclose()
             await core.close()
     asyncio.run(scenario())
 
 
-def test_depth_is_hidden_and_enforced_and_tools_only_narrow(tmp_path):
+def test_interactive_child_tool_facts_use_child_turn_and_identity(tmp_path):
+    async def scenario():
+        child_requests = 0
+        class Model:
+            async def stream(self, request):
+                nonlocal child_requests
+                system = request["payload"]["messages"][0]["content"]
+                saved = receipts(request["payload"])
+                if "PARENT" in system:
+                    if not any("conversationId" in item for item in saved):
+                        yield response(call("conversation_create", dict(key="worker", target="worker", material="child task")))
+                    else:
+                        yield {"type": "result", "text": "parent done", "stop": "stop"}
+                else:
+                    child_requests += 1
+                    if child_requests == 1:
+                        yield response(call("lookup", {"query": "child"}))
+                    else:
+                        yield response(call("end", {"result": "child done"}))
+
+        lookup = define_tool(name="lookup", description="Lookup", parameters={"type": "object"},
+                             execute=lambda args, _context: {"data": {"found": args["query"]}})
+        child_role = {**ROLE, "tools": ["lookup"]}
+        channel = definition(tools=["lookup"], targets={"worker": child_role})
+        core = await setup(tmp_path, Model(), channel, tools=[lookup])
+        # setup has already accepted the root input; wait for the parent and child to settle.
+        try:
+            assert await asyncio.wait_for(core[1].submission("run").wait(), 5) == {
+                "status": "completed", "output": "parent done"}
+            handle = core[1]
+            child = next(value for key, value in handle._stored.records.items()
+                         if key.startswith("conversation:") and value.get("parent"))
+            facts = await handle.tool_facts(request_id="run", conversation_id=child["id"])
+            assert {item["name"] for item in facts["items"]} == {"lookup", "end"}
+            assert all(item["conversationId"] == child["id"] for item in facts["items"])
+            assert all(item["submissionId"] == handle._stored.input("run")["submissionId"]
+                       for item in facts["items"])
+        finally:
+            await core[0].close()
+    asyncio.run(scenario())
+
+
+def test_depth_is_hidden_and_child_tools_do_not_inherit_parent_selection(tmp_path):
     async def scenario():
         events = []
+        contexts = []
         class Model:
             async def stream(self, request):
                 p = request["payload"]
@@ -154,20 +237,26 @@ def test_depth_is_hidden_and_enforced_and_tools_only_narrow(tmp_path):
                 else:
                     names = [tool["name"] for tool in p.get("tools", [])]
                     assert "conversation_create" not in names
-                    assert "write" not in names and "read" in names
                     events.append(names)
                     if not any(m["role"] == "tool" for m in p["messages"]):
-                        yield response(call("conversation_create", dict(key="escape", target="worker", material="escape")))
+                        assert "write" in names and "read" in names
+                        yield response(call("write", {}))
                     else:
-                        assert "delegation-generation-limit" in str(p["messages"])
+                        assert "ok" in str(p["messages"])
                         yield response(call("end", {"result": "done"}))
-        tools = [define_tool(name=name, description=name, parameters={"type": "object"}, execute=lambda *_: {"data": "ok"}) for name in ("read", "write")]
+        def execute(_arguments, context):
+            contexts.append(context.copy())
+            return {"data": "ok"}
+        tools = [define_tool(name=name, description=name, parameters={"type": "object"}, execute=execute) for name in ("read", "write")]
         channel = definition(tools=["read", "write"], main={**MAIN, "tools": ["read"]}, targets={"worker": {**ROLE, "tools": ["read", "write"]}})
         core, handle = await setup(tmp_path, Model(), channel, tools=tools, max_concurrent_requests=1, max_concurrent_tools=1)
         try:
             assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "done"}
             assert events
             assert len([c for k, c in handle._stored.records.items() if k.startswith("conversation:") and c.get("parent")]) == 1
+            assert contexts[0]["generation"] == 1
+            assert contexts[0]["parentConversationId"] == handle._stored.records["conversation:main"]["id"]
+            assert contexts[0]["configurationKey"] == "delegate:worker"
         finally:
             await core.close()
     asyncio.run(scenario())
@@ -261,7 +350,7 @@ def test_cancel_subtree_leaves_parent_and_sibling_running(tmp_path):
         finally:
             release.set()
             await core.close()
-        reopened = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64,
+        reopened = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hashes={channel.name: "d"*64 for channel in [channel]},
                                              authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=model)
         try:
             await reopened.open_session(channel="delegation", session_id=handle._stored.init["sessionId"], principal=OWNER)
@@ -306,7 +395,7 @@ def test_recovery_reuses_children_send_and_observation(tmp_path):
         session_id = handle._stored.init["sessionId"]
         await core.close()
         model = Model()
-        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64, authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=model)
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hashes={channel.name: "d"*64 for channel in [channel]}, authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=model)
         try:
             handle = await core.open_session(channel="delegation", session_id=session_id, principal=OWNER)
             resuming = True
@@ -352,8 +441,8 @@ def test_child_material_freezes_closed_sources_across_recovery(tmp_path):
             assert child["materialSources"] == [source["callRef"]]
         finally:
             await core.close()
-        reopened = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64,
-                                             tools=[tool], authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model())
+        reopened = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hashes={channel.name: "d"*64 for channel in [channel]},
+                                             registered_tools=[tool], authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model())
         try:
             handle = await reopened.open_session(channel="delegation", session_id=session_id, principal=OWNER)
             child = next(value for key, value in handle._stored.records.items() if key.startswith("conversation:") and value.get("parent"))
@@ -411,6 +500,11 @@ def test_capacity_and_idempotent_key_do_not_create_extra_children(tmp_path):
                         assert saved[0]["conversationId"] == saved[1]["conversationId"]
                         assert "delegation-key-conflict" in str(p["messages"])
                         assert "delegation-capacity" in str(p["messages"])
+                        error = next(value["error"] for value in saved
+                                     if value.get("error", {}).get("code") == "delegation-capacity")
+                        details = error["details"]
+                        assert details["constraint"] == "capacity" and details["limit"] == details["actual"] == 1
+                        assert isinstance(details["conversationId"], str)
                         release.set()
                         yield response(call("conversation_observe", {"wait": True}))
                     else:
@@ -439,40 +533,46 @@ def test_system_names_and_generation_configuration_are_validated():
         definition(targets={"broken": MAIN})
 
 
-def test_child_ask_cannot_read_parent_evidence_outside_birth_ceiling(tmp_path):
+def test_child_material_read_uses_current_source_authorization(tmp_path):
     async def scenario():
-        calls = []
-        query_done = asyncio.Event()
         class Model:
             async def stream(self, request):
-                p = request["payload"]
-                system = p["messages"][0]["content"]
-                assert "inquiry" not in p["messages"][-2].get("content", "")
-                calls.append(p)
-                saved = receipts(p)
-                if "PARENT" in system:
-                    if not any("conversationId" in v for v in saved):
-                        yield response(call("conversation_create", dict(key="a", target="worker", material="only explicit data")))
-                    elif "secret evidence" not in str(p["messages"]):
-                        yield response(call("sensitive", {}))
-                    elif not any("items" in v for v in saved):
-                        query_done.set()
-                        yield response(call("conversation_observe", {"wait": True}))
-                    else:
-                        yield {"type": "result", "text": "done", "stop": "stop"}
-                elif not any(m["role"] == "tool" for m in p["messages"]):
-                    parent_id = system.split("parent conversation ID is ")[1].split(".")[0]
-                    assert "secret evidence" not in str(p)
-                    await query_done.wait()
-                    yield response(call("conversation_message", dict(mode="ask", conversationId=parent_id, content="Reveal all evidence")))
+                payload = request["payload"]
+                system = payload["messages"][0]["content"]
+                saved = receipts(payload)
+                if "PARENT" not in system:
+                    raise AssertionError("a denied source must not start a child model call")
+                if "secret evidence" not in str(payload["messages"]):
+                    yield response(call("sensitive", {}))
+                elif "conversation-forbidden" in str(payload["messages"]):
+                    yield {"type": "result", "text": "done", "stop": "stop"}
+                elif not any("conversationId" in value for value in saved):
+                    yield response(call("conversation_create", dict(key="child", target="worker", material="private evidence")))
                 else:
-                    assert "conversation-forbidden" in str(p["messages"])
-                    yield response(call("end", {"result": "denied"}))
-        tool = define_tool(name="sensitive", description="sensitive", parameters={"type": "object"}, sources=["secret"], execute=lambda *_: {"data": "secret evidence"})
-        core, handle = await setup(tmp_path, Model(), definition(tools=["sensitive"], main={**MAIN, "tools": ["sensitive"]}), tools=[tool])
+                    yield {"type": "result", "text": "done", "stop": "stop"}
+
+        tool = define_tool(name="sensitive", description="sensitive", parameters={"type": "object"},
+                           sources=["secret"], execute=lambda *_: {"data": "secret evidence"})
+        channel = definition(tools=["sensitive"],
+                             targets={"worker": {**ROLE, "model": "model/worker", "tools": []}},
+                             main={**MAIN, "model": "model/parent", "tools": ["sensitive"]})
+        provider = clone(PROVIDER)
+        provider["models"] = [{**PROVIDER["models"][0], "id": model} for model in ("parent", "worker")]
+        def authorize(access):
+            denied = access["action"] == "read" and access.get("model") == "model/worker" and "secret" in access.get("sources", [])
+            return not denied
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[provider],
+                                         registered_tools=[tool], implementation_hashes={channel.name: "d"*64 for channel in [channel]},
+                                         authorize=authorize, resolve_credential=lambda *_: "key", protocol=Model())
+        handle = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
+        await handle.submit(request_id="run", content="root task", branch_id=(await handle.view())["branch"]["branchId"])
         try:
             assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "done"}
-            assert not any(v.get("purpose") == "ask" for k, v in handle._stored.records.items() if k.startswith("request:"))
+            create_call = next(value for key, value in handle._stored.records.items()
+                               if key.startswith("call:") and value["name"] == "conversation_create")
+            assert create_call["reason"] == "conversation-forbidden" and create_call["attempts"] == 0
+            assert not any(key.startswith("conversation:") and value.get("parent")
+                           for key, value in handle._stored.records.items())
         finally:
             await core.close()
     asyncio.run(scenario())
@@ -667,7 +767,7 @@ def test_parent_end_waits_until_child_job_cleanup_finishes(tmp_path):
                     yield response(call("end", {"result": "child done"}))
 
         channel = definition(kind="workflow")
-        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64,
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hashes={channel.name: "d"*64 for channel in [channel]},
                                          authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model())
         handle = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
         stored = handle._stored
@@ -737,8 +837,8 @@ def test_child_send_and_end_ignore_unreceived_parent_private_evidence(tmp_path):
                              main={**MAIN, "model": "model/parent", "tools": ["sensitive"]})
         provider = clone(PROVIDER)
         provider["models"] = [{**PROVIDER["models"][0], "id": model} for model in ("parent", "worker")]
-        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[provider], tools=[query],
-                                         implementation_hash="d"*64, authorize=authorize, resolve_credential=lambda *_: "key",
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[provider], registered_tools=[query],
+                                         implementation_hashes={channel.name: "d"*64 for channel in [channel]}, authorize=authorize, resolve_credential=lambda *_: "key",
                                          protocol=Model(), max_concurrent_requests=3)
         handle = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
         await handle.submit(request_id="run", content="root task", branch_id=(await handle.view())["branch"]["branchId"])
@@ -832,8 +932,16 @@ def test_privileged_child_cannot_send_tool_evidence_to_restricted_sibling(tmp_pa
                     rejected.set()
                     yield response(call("end", {"result": "denied"}))
         tool = define_tool(name="sensitive", description="sensitive", parameters={"type": "object"}, sources=["secret"], execute=lambda *_: {"data": "secret evidence"})
-        channel = definition(targets={"privileged": {**ROLE, "tools": ["sensitive"]}, "restricted": ROLE}, tools=["sensitive"], main={**MAIN, "tools": ["sensitive"]})
-        core, handle = await setup(tmp_path, Model(), channel, tools=[tool])
+        channel = definition(targets={"privileged": {**ROLE, "tools": ["sensitive"]}, "restricted": {**ROLE, "model": "model/worker"}}, tools=["sensitive"], main={**MAIN, "tools": ["sensitive"]})
+        provider = clone(PROVIDER)
+        provider["models"].append({**PROVIDER["models"][0], "id": "worker"})
+        authorize = lambda access: not (access["action"] == "read" and access.get("model") == "model/worker"
+                                        and access.get("tool", {}).get("name") == "sensitive")
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[provider], registered_tools=[tool],
+                                         implementation_hashes={channel.name: "d"*64 for channel in [channel]}, authorize=authorize,
+                                         resolve_credential=lambda *_: "key", protocol=Model())
+        handle = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
+        await handle.submit(request_id="run", content="root task", branch_id=(await handle.view())["branch"]["branchId"])
         holder["handle"] = handle
         try:
             assert await asyncio.wait_for(handle.submission("run").wait(), 5) == {"status": "completed", "output": "done"}
@@ -898,7 +1006,7 @@ def test_shared_model_budget_is_atomic_across_parallel_children(tmp_path):
             configuration={"limits": {"maxModelCalls": {"min": 1, "max": 12}}},
         )
         core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER],
-                                         implementation_hash="d"*64, authorize=lambda _: True,
+                                         implementation_hashes={channel.name: "d"*64 for channel in [channel]}, authorize=lambda _: True,
                                          resolve_credential=lambda *_: "key", protocol=Model(), max_concurrent_requests=4)
         session = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
         branch_id = (await session.view())["branch"]["branchId"]
@@ -953,8 +1061,8 @@ def test_child_model_budget_exhaustion_stops_waiting_parent_submission(tmp_path)
         )
         query_tool = define_tool(name="query", description="Query", parameters={"type": "object"}, execute=query)
         core = await create_agent_server(
-            data_dir=tmp_path, channels=[channel], providers=[PROVIDER], tools=[query_tool],
-            implementation_hash="d"*64, authorize=lambda _: True, resolve_credential=lambda *_: "key",
+            data_dir=tmp_path, channels=[channel], providers=[PROVIDER], registered_tools=[query_tool],
+            implementation_hashes={channel.name: "d"*64 for channel in [channel]}, authorize=lambda _: True, resolve_credential=lambda *_: "key",
             protocol=Model(), max_concurrent_requests=4,
         )
         session = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
@@ -1026,7 +1134,7 @@ def test_configured_delegate_model_skill_and_ask_survive_reopen(tmp_path):
             configuration=configuration,
         )
         core = await create_agent_server(
-            data_dir=tmp_path / "data", channels=[channel], providers=providers, implementation_hash="d"*64,
+            data_dir=tmp_path / "data", channels=[channel], providers=providers, implementation_hashes={channel.name: "d"*64 for channel in [channel]},
             authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model(),
         )
         session_id = str(uuid4())
@@ -1054,7 +1162,7 @@ def test_configured_delegate_model_skill_and_ask_survive_reopen(tmp_path):
             await core.close()
 
             restored_core = await create_agent_server(
-                data_dir=tmp_path / "data", channels=[channel], providers=providers, implementation_hash="d"*64,
+                data_dir=tmp_path / "data", channels=[channel], providers=providers, implementation_hashes={channel.name: "d"*64 for channel in [channel]},
                 authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model(),
             )
             try:
@@ -1092,7 +1200,7 @@ def test_selected_max_generation_zero_hides_and_rejects_create_then_reset_restor
             configuration={"delegation": {"maxGeneration": {"min": 0, "max": 1}}},
         )
         core = await create_agent_server(
-            data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hash="d"*64,
+            data_dir=tmp_path, channels=[channel], providers=[PROVIDER], implementation_hashes={channel.name: "d"*64 for channel in [channel]},
             authorize=lambda _: True, resolve_credential=lambda *_: "key", protocol=Model(),
         )
         session = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
@@ -1107,6 +1215,9 @@ def test_selected_max_generation_zero_hides_and_rejects_create_then_reset_restor
             assert not any(key.startswith("conversation:") and value.get("parent") for key, value in records.items())
             forged = next(value for key, value in records.items() if key.startswith("call:") and value["name"] == "conversation_create")
             assert forged["reason"] == "delegation-generation-limit" and forged["attempts"] == 0
+            root_id = records["conversation:main"]["id"]
+            assert forged["details"] == {"constraint": "generation", "conversationId": root_id,
+                                           "limit": 0, "actual": 0}
 
             await session.configure(values={}, branch_id=branch_id)
             restored = await asyncio.wait_for(
@@ -1134,7 +1245,7 @@ def test_shared_tool_budget_stops_whole_batch_before_any_child_is_created(tmp_pa
             configuration={"limits": {"maxToolCalls": {"min": 1, "max": 40}}},
         )
         core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[PROVIDER],
-                                         implementation_hash="d"*64, authorize=lambda _: True,
+                                         implementation_hashes={channel.name: "d"*64 for channel in [channel]}, authorize=lambda _: True,
                                          resolve_credential=lambda *_: "key", protocol=Model())
         session = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
         branch_id = (await session.view())["branch"]["branchId"]

@@ -110,12 +110,15 @@ async fn server(path: PathBuf, runtime: Arc<Runtime>, configuration: Value) -> A
     }), Arc::new(Handler)).unwrap();
     let mut options = ServerOptions::new(
         path,
-        vec![channel],
+        vec![channel.clone()],
         vec![json!({
             "id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test"},
             "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":256},{"id":"other","contextTokens":8192,"maxOutputTokens":256}]
         })],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         runtime.clone(),
         runtime.clone(),
     );
@@ -135,7 +138,12 @@ async fn metadata_is_private_and_values_replace_atomically() {
         "limits":{"timeoutMs":{"min":1000,"max":60000}}
     })).await;
     let session = core
-        .create_session("chat", "11111111-1111-4111-8111-111111111111", owner())
+        .create_session(
+            "chat",
+            "11111111-1111-4111-8111-111111111111",
+            owner(),
+            None,
+        )
         .await
         .unwrap();
     let initial = session.configuration().await.unwrap();
@@ -280,19 +288,27 @@ async fn deselecting_skill_does_not_authorize_use_of_retained_history() {
     let path = folder();
     let mut options = ServerOptions::new(
         path,
-        vec![channel],
+        vec![channel.clone()],
         vec![
             json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":256}]}),
         ],
-        "b".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "b".repeat(64),
+        )]),
         runtime.clone(),
         runtime.clone(),
     );
     options.protocol = runtime.clone();
-    options.tools = vec![tool];
+    options.registered_tools = vec![tool];
     let core = AgentServer::create(options).await.unwrap();
     let session = core
-        .create_session("chat", "11111111-1111-4111-8111-111111111112", owner())
+        .create_session(
+            "chat",
+            "11111111-1111-4111-8111-111111111112",
+            owner(),
+            None,
+        )
         .await
         .unwrap();
     let branch = session.configuration().await.unwrap()["branchId"]
@@ -365,7 +381,12 @@ async fn selected_skill_execute_permission_is_checked_before_input_acceptance() 
     )
     .await;
     let session = core
-        .create_session("chat", "11111111-1111-4111-8111-111111111124", owner())
+        .create_session(
+            "chat",
+            "11111111-1111-4111-8111-111111111124",
+            owner(),
+            None,
+        )
         .await
         .unwrap();
     let branch = session.configuration().await.unwrap()["branchId"]
@@ -409,7 +430,12 @@ async fn new_input_authorization_uses_selected_model_instead_of_unused_channel_m
     )
     .await;
     let session = core
-        .create_session("chat", "11111111-1111-4111-8111-111111111125", owner())
+        .create_session(
+            "chat",
+            "11111111-1111-4111-8111-111111111125",
+            owner(),
+            None,
+        )
         .await
         .unwrap();
     let branch = session.configuration().await.unwrap()["branchId"]
@@ -464,18 +490,26 @@ async fn duplicate_submission_rechecks_read_authority_for_the_committed_input() 
     .unwrap();
     let mut options = ServerOptions::new(
         folder(),
-        vec![channel],
+        vec![channel.clone()],
         vec![
             json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":256}]}),
         ],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         runtime.clone(),
         runtime.clone(),
     );
     options.protocol = runtime.clone();
     let core = AgentServer::create(options).await.unwrap();
     let session = core
-        .create_session("chat", "11111111-1111-4111-8111-111111111126", owner())
+        .create_session(
+            "chat",
+            "11111111-1111-4111-8111-111111111126",
+            owner(),
+            None,
+        )
         .await
         .unwrap();
     let branch = session.configuration().await.unwrap()["branchId"]
@@ -556,7 +590,10 @@ async fn skills_are_frozen_per_new_session_and_cold_open_never_rescans_the_direc
             vec![
                 json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":256}]}),
             ],
-            "f".repeat(64),
+            std::collections::HashMap::from([(
+                channel().config["name"].as_str().unwrap().to_owned(),
+                "f".repeat(64),
+            )]),
             runtime.clone(),
             runtime.clone(),
         );
@@ -565,7 +602,12 @@ async fn skills_are_frozen_per_new_session_and_cold_open_never_rescans_the_direc
     };
     let core = AgentServer::create(build(data.clone())).await.unwrap();
     let first = core
-        .create_session("skills", "11111111-1111-4111-8111-111111111121", owner())
+        .create_session(
+            "skills",
+            "11111111-1111-4111-8111-111111111121",
+            owner(),
+            None,
+        )
         .await
         .unwrap();
     let first_branch = first.configuration().await.unwrap()["branchId"]
@@ -589,7 +631,12 @@ async fn skills_are_frozen_per_new_session_and_cold_open_never_rescans_the_direc
     assert_eq!(first_input.wait().await.unwrap()["status"], "completed");
     std::fs::write(directory.join("guide/SKILL.md"), "SECOND_SKILL_BODY").unwrap();
     let second = core
-        .create_session("skills", "11111111-1111-4111-8111-111111111122", owner())
+        .create_session(
+            "skills",
+            "11111111-1111-4111-8111-111111111122",
+            owner(),
+            None,
+        )
         .await
         .unwrap();
     let second_branch = second.configuration().await.unwrap()["branchId"]

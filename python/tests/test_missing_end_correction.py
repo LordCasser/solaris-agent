@@ -47,7 +47,8 @@ def test_plain_stop_continues_native_investigation_and_reuses_evidence(tmp_path,
             c = handle._stored.records[ref_for(handle)]
             assert c["turn"]["modelCalls"] == 3 and c["turn"]["toolCalls"] == 2
             results = [v["result"] for k, v in handle._stored.records.items() if k.startswith("request:") and v.get("result", {}).get("stop") == "stop"]
-            assert results == [{"text": text()["text"], "stop": "stop"}]
+            assert results == [{"text": text()["text"], "stop": "stop",
+                                "blocks": [{"type": "text", "text": text()["text"]}]}]
             facts = (await handle.tool_facts(ref_for(handle), request_id="run"))["items"]
             assert [f["name"] for f in facts] == ["lookup", "end"]
         finally:

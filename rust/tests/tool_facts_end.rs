@@ -145,6 +145,7 @@ impl Protocol for Script {
 #[derive(Default)]
 struct Flow {
     results: Mutex<Vec<Value>>,
+    facts: Mutex<Vec<Value>>,
     reference: Mutex<Option<String>>,
     child_deadline: Option<u64>,
 }
@@ -171,6 +172,7 @@ impl Handler for Flow {
                     .iter()
                     .any(|f| f["callRef"] == r["callRef"] && f["outcome"] == "succeeded")
             );
+            self.facts.lock().unwrap().push(facts);
             self.results.lock().unwrap().push(r);
             ctx.finish("accepted by parent").await?;
         }
@@ -197,15 +199,15 @@ async fn make(
     tool: Option<Tool>,
     loop_kind: bool,
 ) -> AgentServer {
-    let mut role = json!({"model":"e/m","instructions":"Analyze","sampling":{"maxOutputTokens":256},"modelTools":[],"tools":[]});
+    let mut role =
+        json!({"model":"e/m","instructions":"Analyze","sampling":{"maxOutputTokens":256}});
     if let Some(schema) = end_schema {
         role["end"] = schema;
     }
-    let mut cfg = json!({"name":"flow","version":"1","roles":{"analyst":role},"tools":[],"limits":{"maxModelCalls":8,"timeoutMs":60000}});
+    let mut cfg = json!({"name":"flow","version":"1","configurations":{"analyst":role},"tools":[],"limits":{"maxModelCalls":8,"timeoutMs":60000}});
     if tool.is_some() {
         cfg["tools"] = json!(["lookup"]);
-        cfg["roles"]["analyst"]["tools"] = json!(["lookup"]);
-        cfg["roles"]["analyst"]["modelTools"] = json!(["lookup"]);
+        cfg["configurations"]["analyst"]["tools"] = json!(["lookup"]);
     }
     let channel = if loop_kind {
         cfg["intervalMs"] = json!(60000);
@@ -216,9 +218,12 @@ async fn make(
     let provider = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":2048}]});
     let mut opts = ServerOptions::new(
         dir.0.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![provider],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         auth.clone(),
         auth,
     );
@@ -226,13 +231,13 @@ async fn make(
     opts.max_model_output_bytes = 512;
     opts.max_artifact_bytes = 65536;
     if let Some(tool) = tool {
-        opts.tools = vec![tool];
+        opts.registered_tools = vec![tool];
     }
     AgentServer::create(opts).await.unwrap()
 }
 async fn run(server: &AgentServer) -> (solaris_agent::Session, Value) {
     let s = server
-        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let r = s
@@ -328,7 +333,7 @@ async fn builtin_end_is_reserved_and_schema_must_be_object() {
     );
     assert_eq!(tool.err().unwrap().code, "reserved-tool-name");
     let channel = define_workflow_channel(
-        json!({"name":"bad","version":"1","roles":{"a":{"model":"e/m","instructions":"x","sampling":{"maxOutputTokens":1},"end":{"type":"string"}}}}),
+        json!({"name":"bad","version":"1","configurations":{"a":{"model":"e/m","instructions":"x","sampling":{"maxOutputTokens":1},"end":{"type":"string"}}}}),
         Arc::new(Flow::default()),
     );
     assert_eq!(channel.err().unwrap().code, "invalid-end-schema");
@@ -707,7 +712,7 @@ async fn loop_round_uses_the_same_end_contract() {
     )
     .await;
     let s = server
-        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let r = s
@@ -767,7 +772,7 @@ async fn stop_and_end_revocation_after_evidence_preserve_evidence_without_succes
         )
         .await;
         let s = server
-            .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+            .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner(), None)
             .await
             .unwrap();
         let submission = s
@@ -916,7 +921,7 @@ async fn unknown_end_authorization_blocks_until_explicit_resume_with_original_in
     )
     .await;
     let s = server
-        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let first = s
@@ -1021,17 +1026,25 @@ async fn interactive_spoofed_end_remains_an_unregistered_tool() {
     let provider = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":32768,"maxOutputTokens":2048}]});
     let mut opts = ServerOptions::new(
         dir.0.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![provider],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         auth.clone(),
         auth,
     );
-    opts.tools = vec![native(count.clone())];
+    opts.registered_tools = vec![native(count.clone())];
     opts.protocol = script.clone();
     let server = AgentServer::create(opts).await.unwrap();
     let s = server
-        .create_session("interactive", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session(
+            "interactive",
+            &uuid::Uuid::new_v4().to_string(),
+            owner(),
+            None,
+        )
         .await
         .unwrap();
     let r = s
@@ -1072,6 +1085,58 @@ async fn interactive_spoofed_end_remains_an_unregistered_tool() {
 }
 
 #[tokio::test]
+async fn tool_not_allowed_details_are_returned_to_model_and_tool_facts() {
+    let dir = Temp::new();
+    let flow = Arc::new(Flow::default());
+    let script = Arc::new(Script::new(vec![
+        calls(vec![("ghost", "{}".into())]),
+        end("accepted"),
+    ]));
+    let server = make(
+        &dir,
+        flow.clone(),
+        script.clone(),
+        Arc::new(Auth::default()),
+        Some(schema()),
+        Some(native(Arc::new(AtomicUsize::new(0)))),
+        false,
+    )
+    .await;
+    let (_, result) = run(&server).await;
+    assert_eq!(result["status"], "completed");
+
+    let requests = script.requests.lock().unwrap();
+    let error_receipt = requests[1]["payload"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .map(|message| serde_json::from_str::<Value>(message["content"].as_str().unwrap()).unwrap())
+        .unwrap();
+    assert_eq!(error_receipt["error"]["code"], "tool-not-allowed");
+    assert_eq!(error_receipt["error"]["message"], "tool-not-allowed");
+    assert_eq!(
+        error_receipt["error"]["details"]["constraint"],
+        "conversation-tools"
+    );
+    assert_eq!(error_receipt["error"]["details"]["tool"], "ghost");
+    assert!(error_receipt["error"]["details"]["conversationId"].is_string());
+    assert!(error_receipt["error"]["details"]["callRef"].is_string());
+    drop(requests);
+
+    let facts = flow.facts.lock().unwrap();
+    let rejected = facts[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["code"] == "tool-not-allowed")
+        .unwrap();
+    assert_eq!(rejected["details"]["constraint"], "conversation-tools");
+    assert_eq!(rejected["details"]["tool"], "ghost");
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn child_deadline_wins_when_final_end_authorization_returns_late() {
     fn millis() -> u64 {
         std::time::SystemTime::now()
@@ -1099,7 +1164,7 @@ async fn child_deadline_wins_when_final_end_authorization_returns_late() {
     )
     .await;
     let s = server
-        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let submission = s
@@ -1155,7 +1220,7 @@ async fn denial_at_the_final_pairing_check_pairs_end_before_failing_parent() {
     )
     .await;
     let s = server
-        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let submission = s
@@ -1277,7 +1342,7 @@ async fn every_end_authorization_checkpoint_pairs_denial_or_blocks_unknown() {
             )
             .await;
             let s = server
-                .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+                .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner(), None)
                 .await
                 .unwrap();
             let submission = s
@@ -1372,6 +1437,22 @@ fn journal_rows(path: &PathBuf) -> Vec<Value> {
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+fn persisted_response_text(path: &PathBuf, request: &Value) -> String {
+    let descriptor = &request["resultBody"];
+    let body_path = path
+        .parent()
+        .unwrap()
+        .join("artifacts")
+        .join(format!("{}.json", descriptor["ref"].as_str().unwrap()));
+    let body: Value = serde_json::from_slice(&std::fs::read(body_path).unwrap()).unwrap();
+    body["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .map(|block| block["text"].as_str().unwrap())
         .collect()
 }
 #[tokio::test]
@@ -1593,7 +1674,8 @@ async fn correction_recovery_consumes_saved_results_once_at_all_three_boundaries
                 .flat_map(|r| r["changes"].as_array().unwrap())
                 .filter(|ch| {
                     ch["id"].as_str().unwrap().starts_with("request:")
-                        && ch["value"]["result"]["text"] == "Use the saved evidence"
+                        && ch["value"]["resultBody"]["ref"].is_string()
+                        && persisted_response_text(&path, &ch["value"]) == "Use the saved evidence"
                 })
                 .last()
                 .unwrap()["value"]
@@ -1643,7 +1725,7 @@ async fn correction_commit_obeys_cancel_close_child_deadline_and_current_authori
         )
         .await;
         let session = server
-            .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+            .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner(), None)
             .await
             .unwrap();
         let submission = session
@@ -1669,7 +1751,11 @@ async fn correction_commit_obeys_cancel_close_child_deadline_and_current_authori
             journal_rows(&path)
                 .iter()
                 .flat_map(|r| r["changes"].as_array().unwrap())
-                .any(|ch| ch["value"]["result"]["text"] == "pending correction")
+                .any(|ch| {
+                    ch["id"].as_str().unwrap().starts_with("request:")
+                        && ch["value"]["resultBody"]["ref"].is_string()
+                        && persisted_response_text(&path, &ch["value"]) == "pending correction"
+                })
         );
         match mode {
             "cancel" => {
@@ -1756,14 +1842,17 @@ async fn correction_commit_obeys_cancel_close_child_deadline_and_current_authori
 }
 
 async fn compact_server(dir: &Temp, script: Arc<Script>) -> AgentServer {
-    let channel = define_workflow_channel(json!({"name":"flow","version":"1","roles":{"analyst":{"model":"e/m","instructions":"Analyze","sampling":{"maxOutputTokens":256},"context":{"headroomTokens":0,"keepRecentTokens":100},"end":schema()}},"limits":{"maxModelCalls":8,"timeoutMs":60000}}), Arc::new(Flow::default())).unwrap();
+    let channel = define_workflow_channel(json!({"name":"flow","version":"1","configurations":{"analyst":{"model":"e/m","instructions":"Analyze","sampling":{"maxOutputTokens":256},"context":{"headroomTokens":0,"keepRecentTokens":100},"end":schema()}},"limits":{"maxModelCalls":8,"timeoutMs":60000}}), Arc::new(Flow::default())).unwrap();
     let provider = json!({"id":"e","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"m","contextTokens":5000,"maxOutputTokens":1024}]});
     let auth = Arc::new(Auth::default());
     let mut options = ServerOptions::new(
         dir.0.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![provider],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         auth.clone(),
         auth,
     );
@@ -1846,11 +1935,16 @@ async fn correction_uses_original_context_budget_and_does_not_truncate_history()
     let (session, result) = run(&server).await;
     assert_eq!(result, json!({"status":"failed","code":"context-budget"}));
     assert_eq!(script.count(), 1);
-    let rows = journal_rows(&journal_path(&dir, &session.session_id()));
+    let path = journal_path(&dir, &session.session_id());
+    let rows = journal_rows(&path);
     assert!(
         rows.iter()
             .flat_map(|r| r["changes"].as_array().unwrap())
-            .any(|ch| ch["value"]["content"] == text)
+            .any(|ch| {
+                ch["id"].as_str().unwrap().starts_with("request:")
+                    && ch["value"]["resultBody"]["ref"].is_string()
+                    && persisted_response_text(&path, &ch["value"]) == text
+            })
     );
     server.close().await.unwrap();
 }
@@ -1890,7 +1984,7 @@ async fn child_deadline_precedes_denied_or_unknown_authorization_at_saved_result
             )
             .await;
             let session = initial
-                .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+                .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner(), None)
                 .await
                 .unwrap();
             let submission = session
@@ -1917,11 +2011,12 @@ async fn child_deadline_precedes_denied_or_unknown_authorization_at_saved_result
                 let cutoff = rows
                     .iter()
                     .position(|row| {
-                        row["changes"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|ch| ch["value"]["result"]["text"] == "deadline pending")
+                        row["changes"].as_array().unwrap().iter().any(|ch| {
+                            ch["id"].as_str().unwrap().starts_with("request:")
+                                && ch["value"]["resultBody"]["ref"].is_string()
+                                && persisted_response_text(&path, &ch["value"])
+                                    == "deadline pending"
+                        })
                     })
                     .unwrap();
                 std::fs::write(

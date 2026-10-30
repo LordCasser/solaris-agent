@@ -38,7 +38,7 @@ def test_generation_rejects_unsupported_nested_fields_and_non_string_instruction
     with pytest.raises(ServiceError, match="unsupported-configuration"):
         from solaris_agent.config import define_interactive_channel
 
-        define_interactive_channel(name="chat", version="1", conversation={}, roles={})
+        define_interactive_channel(name="chat", version="1", conversation={}, configurations={})
 
 
 def test_provider_rejects_unknown_fields_at_each_public_level():

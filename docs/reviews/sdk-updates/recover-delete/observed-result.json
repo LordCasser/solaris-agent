@@ -1,0 +1,11 @@
+{
+  "first_recover": "panic: Option::unwrap() on None at rust/src/core.rs:2832",
+  "deleted_session_journal": {
+    "exists_after_first_recover": true,
+    "length_bytes": 0,
+    "path": "<temporary-root>/text/sessions/22222222-2222-4222-8222-222222222222/main.jsonl"
+  },
+  "close_after_first_panic": "ok",
+  "second_cold_recover": "panic: Option::unwrap() on None at rust/src/core.rs:2832",
+  "journal_exists_after_second_recover": true
+}

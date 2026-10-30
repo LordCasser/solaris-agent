@@ -210,7 +210,7 @@ pub async fn run(kind: &str) -> Result<Value> {
         config["conversation"] = main;
         define_interactive_channel(config, script.clone())?
     } else {
-        config["roles"] = json!({"main":role});
+        config["configurations"] = json!({"main":role});
         define_workflow_channel(config, script.clone())?
     };
     let dir = std::env::temp_dir().join(format!(
@@ -219,11 +219,14 @@ pub async fn run(kind: &str) -> Result<Value> {
     ));
     let mut opts = ServerOptions::new(
         dir.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![
             json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"parent","wireModelId":"same-wire","contextTokens":32768,"maxOutputTokens":1024},{"id":"worker","wireModelId":"same-wire","contextTokens":32768,"maxOutputTokens":1024}]}),
         ],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         script.clone(),
         script.clone(),
     );
@@ -233,7 +236,7 @@ pub async fn run(kind: &str) -> Result<Value> {
     let session_id = uuid::Uuid::new_v4().to_string();
     let owner = json!({"namespace":"contract","id":"owner","scope":"team"});
     let session = server
-        .create_session("delegation", &session_id, owner.clone())
+        .create_session("delegation", &session_id, owner.clone(), None)
         .await?;
     let view = session.view().await?;
     let receipt = session
@@ -307,7 +310,7 @@ pub async fn run(kind: &str) -> Result<Value> {
         dir.clone(),
         vec![],
         vec![],
-        "a".repeat(64),
+        std::collections::HashMap::new(),
         script.clone(),
         Arc::new(NoExecution),
     );
@@ -365,12 +368,20 @@ struct AuditScript {
     reasons: Mutex<Vec<Value>>,
     statuses: Mutex<Vec<Value>>,
     narrow_error: Mutex<String>,
+    narrow_details: Mutex<Value>,
     send_accepted: AtomicBool,
 }
 #[async_trait]
 impl Authorizer for AuditScript {
-    async fn authorize(&self, _: Value) -> Authorization {
-        Authorization::Allowed
+    async fn authorize(&self, access: Value) -> Authorization {
+        if access["action"] == "read"
+            && access["model"] == "model/narrow"
+            && access["tool"]["name"] == "query"
+        {
+            Authorization::Denied
+        } else {
+            Authorization::Allowed
+        }
     }
 }
 #[async_trait]
@@ -483,8 +494,18 @@ impl Protocol for AuditScript {
                 json!({"key":"narrow","target":"narrow","material":"private evidence"}),
             )]),
             4 => {
-                if prompt.contains("conversation-forbidden") {
+                if let Some(error) = results
+                    .iter()
+                    .find(|value| value["error"]["code"] == "conversation-forbidden")
+                {
                     *self.narrow_error.lock().unwrap() = "conversation-forbidden".into();
+                    let details = &error["error"]["details"];
+                    *self.narrow_details.lock().unwrap() = json!({
+                        "constraint":details["constraint"],
+                        "sourceTool":details.get("sourceTool").cloned().unwrap_or(Value::Null),
+                        "hasSourceCallRef":details["sourceCallRef"].is_string(),
+                        "hasConversationId":details["conversationId"].is_string(),
+                    });
                 }
                 calls(vec![(
                     "conversation_create",
@@ -554,6 +575,7 @@ async fn run_audit(mode: &str) -> Result<Value> {
     let worker = json!({"model":"model/worker","instructions":"WORKER","sampling":{"maxOutputTokens":256},"tools":["query"],"end":end});
     let mut narrow = worker.clone();
     narrow["instructions"] = json!("NARROW");
+    narrow["model"] = json!("model/narrow");
     narrow["tools"] = json!([]);
     let script = Arc::new(AuditScript {
         mode: mode.into(),
@@ -567,6 +589,7 @@ async fn run_audit(mode: &str) -> Result<Value> {
         reasons: Mutex::new(vec![]),
         statuses: Mutex::new(vec![]),
         narrow_error: Mutex::new(String::new()),
+        narrow_details: Mutex::new(Value::Null),
         send_accepted: AtomicBool::new(false),
     });
     let mut config = json!({"name":"delegation","version":"1","tools":["query"],"delegation":{"targets":{"narrow":narrow,"worker":worker},"maxGeneration":1,"maxChildren":3},"limits":{"timeoutMs":20000,"maxModelCalls":20,"maxToolCalls":30}});
@@ -576,7 +599,7 @@ async fn run_audit(mode: &str) -> Result<Value> {
         config["conversation"] = conversation;
         define_interactive_channel(config, script.clone())?
     } else {
-        config["roles"] = json!({"parent":parent});
+        config["configurations"] = json!({"parent":parent});
         define_workflow_channel(config, script.clone())?
     };
     let tool = Tool::new(
@@ -587,22 +610,25 @@ async fn run_audit(mode: &str) -> Result<Value> {
         std::env::temp_dir().join(format!("solaris-delegation-audit-{}", uuid::Uuid::new_v4()));
     let mut opts = ServerOptions::new(
         dir.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![
-            json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"parent","wireModelId":"parent","contextTokens":32768,"maxOutputTokens":1024},{"id":"worker","wireModelId":"worker","contextTokens":32768,"maxOutputTokens":1024}]}),
+            json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"parent","wireModelId":"parent","contextTokens":32768,"maxOutputTokens":1024},{"id":"worker","wireModelId":"worker","contextTokens":32768,"maxOutputTokens":1024},{"id":"narrow","wireModelId":"narrow","contextTokens":32768,"maxOutputTokens":1024}]}),
         ],
-        "b".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "b".repeat(64),
+        )]),
         script.clone(),
         script.clone(),
     );
-    opts.tools = vec![tool];
+    opts.registered_tools = vec![tool];
     opts.protocol = script.clone();
     opts.max_concurrent_requests = 3;
     let server = AgentServer::create(opts).await?;
     let session_id = uuid::Uuid::new_v4().to_string();
     let owner = json!({"namespace":"contract","id":"owner","scope":"team"});
     let session = server
-        .create_session("delegation", &session_id, owner)
+        .create_session("delegation", &session_id, owner, None)
         .await?;
     let view = session.view().await?;
     *script.root_id.lock().unwrap() = view["conversationId"].as_str().unwrap_or_default().into();
@@ -627,6 +653,7 @@ async fn run_audit(mode: &str) -> Result<Value> {
         "childModelCalls":script.child_model_calls.load(Ordering::SeqCst), "narrowChildModelCalls":script.narrow_child_model_calls.load(Ordering::SeqCst),
         "askCalls":script.ask_calls.load(Ordering::SeqCst), "observeStatuses":statuses, "observeReasons":reasons,
         "narrowCreateError":script.narrow_error.lock().unwrap().clone(),
+        "narrowCreateDetails":script.narrow_details.lock().unwrap().clone(),
         "sendAccepted":script.send_accepted.load(Ordering::SeqCst)
     });
     server.close().await?;

@@ -10,6 +10,7 @@ from solaris_agent.core import _validate, _validate_record, _validate_timeline_r
 from solaris_agent.errors import ServiceError
 from solaris_agent.history import read_payload
 from solaris_agent.journal import Journal
+from solaris_agent.response_storage import decode_change, is_encoded_change
 from solaris_agent.timeline import Records
 from test_timeline import (test_branches_keep_old_payload_pages_receipts_and_rebuild as branches_fixture,
     test_workflow_parent_safe_point_and_fresh_continuation_inherits_facts as workflow_fixture)
@@ -65,6 +66,10 @@ def mutations(key, value):
 def test_each_legal_and_damaged_batch_matches_independent_full_journal(tmp_path, fixture):
     source = tmp_path / "source"
     fixture(source)
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir()
+    for artifact in source.rglob("artifacts/*.json"):
+        (artifact_dir / artifact.name).write_bytes(artifact.read_bytes())
     checked = 0
     for index, log in enumerate(source.rglob("main.jsonl")):
         optimized = Journal(tmp_path / f"optimized-{index}.jsonl", _validate, validate_candidate=validator())
@@ -72,10 +77,20 @@ def test_each_legal_and_damaged_batch_matches_independent_full_journal(tmp_path,
         optimized.repair_tail()
         full.repair_tail()
         snapshots = []
+        source_state = Records()
         try:
             for row in map(json.loads, log.read_text().splitlines()):
                 snapshots.append((optimized.records.copy(), dict(optimized.records)))
-                assert optimized.commit(row["changes"]) == full.commit(row["changes"])
+                candidate = source_state.copy()
+                changes = []
+                for raw in row["changes"]:
+                    item = dict(raw)
+                    if is_encoded_change(item["id"], item["value"]):
+                        item["value"] = decode_change(log.parent, item["id"], item["value"], candidate)
+                    changes.append(item)
+                    candidate[item["id"]] = item["value"]
+                assert optimized.commit(changes) == full.commit(changes)
+                source_state = candidate
                 assert dict(optimized.records) == dict(full.records)
                 for key, value in full.records.items():
                     for changes in mutations(key, value):
@@ -98,18 +113,37 @@ def test_each_legal_and_damaged_batch_matches_independent_full_journal(tmp_path,
 
 @pytest.mark.parametrize("turn_id", ["t", ""])
 def test_old_mutable_references_invalidate_their_readers(tmp_path, turn_id):
+    import hashlib
+    from solaris_agent.response_storage import response_content_bytes
+
     init = {"kind": "loop", "sessionId": "00000000-0000-0000-0000-000000000001",
             "owner": {"namespace": "test", "id": "owner", "scope": "test"}}
+    tool_calls = [dict(id="p", name="lookup", arguments="{}")]
+    tool_result = dict(text="", blocks=[], stop="tools", toolCalls=tool_calls)
+    body = response_content_bytes(tool_result)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "00000000-0000-0000-0000-000000000002.json").write_bytes(body)
+    tool_request = request_record("tool", {"history": {"id": "h", "count": 2}}, submission="s",
+                                  result=tool_result)
+    tool_request["owner"].update(conversationKey="c", turnId=turn_id)
+    tool_request["resultBody"] = dict(ref="00000000-0000-0000-0000-000000000002",
+                                     bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
     records = {
         "init": init,
-        "conversation:c": {"id": "h", "key": "c", "messageCount": 1, "turn": {"id": turn_id}},
-        "message:h:0": {"role": "user", "content": "original", "turnId": turn_id},
+        "conversation:c": {"id": "h", "key": "c", "messageCount": 2,
+                            "ownerSubmissionId": "s", "turn": {"id": turn_id}},
         "input:q": {"requestId": "q", "submissionId": "s", "turnId": turn_id, "content": "original", "acceptedAt": 1, "deadlineAt": 2},
-        "request:source": request_record("source", {"history": {"id": "h", "count": 1}}, submission="s"),
-        "request:summary": request_record("summary", {"history": {"id": "h", "count": 1}}, submission="s", purpose="summary", summary_for="source", result={"text": "summary"}),
+        "request:source": request_record("source", {"history": {"id": "h", "count": 2}}, submission="s"),
+        "request:tool": tool_request,
+        "message:h:0": {"role": "user", "content": "original", "turnId": turn_id},
+        "message:h:1": {"role": "assistant", "content": "", "blocks": [], "turnId": turn_id,
+                         "responseRef": "tool", "toolCalls": tool_calls},
+        "request:summary": request_record("summary", {"history": {"id": "h", "count": 2}}, submission="s", purpose="summary", summary_for="source", result={"text": "summary"}),
         "compaction:span": {"historyId": "h", "from": 0, "to": 1, "summary": "summary", "replacement": "next"},
-        "request:next": request_record("next", {"history": {"id": "h", "count": 1, "compaction": "span"}}, submission="s"),
-        "call:call": {"callRef": "call", "conversationKey": "c", "turnId": turn_id, "providerId": "p"},
+        "request:next": request_record("next", {"history": {"id": "h", "count": 2, "compaction": "span"}}, submission="s"),
+        "call:call": {"callRef": "call", "conversationKey": "c", "turnId": turn_id,
+                      "submissionId": "s", "responseRef": "tool", "providerId": "p", "name": "lookup",
+                      "rawArguments": "{}", "attempts": 0},
     }
     optimized = Journal(tmp_path / "optimized.jsonl", _validate, validate_candidate=validator())
     full = Journal(tmp_path / "full.jsonl", _validate)

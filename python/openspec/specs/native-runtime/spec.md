@@ -68,7 +68,7 @@ Python MCP SHALL 通过可选 extra 与独立 `define_mcp_tool` 入口装配，�
 
 ### Requirement: Python 调查候选沿原记录交付
 
-Python SHALL 以 role 的 `end` JSON schema 装配本机结束工具，并使用原 asyncio 工具执行和持久化提交路径实现根 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md) 的调查完成合同。`WorkflowContext.investigate()` SHALL 以字典返回调查 ref、成功 end callRef 和 ToolValue 候选；无工具 request 保留文本结果。候选不得另建账本。重放校验 SHALL 验证终态引用的 call 属于相同调查、turn 和 submission，并有非错误证据及成功配对。
+Python SHALL 以 configuration 的 `end` JSON schema 装配本机结束工具，并使用原 asyncio 工具执行和持久化提交路径实现根 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md) 的调查完成合同。`WorkflowContext.investigate()` SHALL 以字典返回调查 ref、成功 end callRef 和 ToolValue 候选；无工具 request 保留文本结果。候选不得另建账本。重放校验 SHALL 验证终态引用的 call 属于相同调查、turn 和 submission，并有非错误证据及成功配对。
 
 #### Scenario: Python 恢复至原调查结束边界
 - **WHEN** end 证据、配对或调查终态已经追加，父 advance 尚未保存下一检查点
@@ -85,6 +85,14 @@ Python SHALL 提供 `Session.tool_facts()`、`Session.read_tool_value()` 及绑�
 #### Scenario: 终态 session 只读打开
 - **WHEN** 宿主持有调查 ref 和原 request ID，在重启后读取固定边界的事实或值片段
 - **THEN** 公共方法按当前 read 权返回有界字典，模型与工具调用次数不变；跨 submission 引用被拒绝
+
+### Requirement: Python toolCalls 与原始参数共享响应 artifact
+
+Python SHALL 将有序 response blocks 及存在时的原 provider toolCalls 编码到同一 `resultBody` artifact。Journal 的 request result、assistant history 和 call 记录 SHALL 分别省略可由原 `responseRef`、provider call ID 还原的重复 blocks/toolCalls/arguments；logical Records 仍在内存中保持完整。assistant `responseRef` 和 call 的 `responseRef` SHALL 指向含该调用的原 request，按 conversation、turn、submission、name、provider ID 与原始 arguments 校验配对，不能依据当前 main turn 或同值参数替代。普通 stop 响应不增加空 toolCalls。冷重放 SHALL 在完整候选校验前还原逻辑结构；已有 `prepared`/`preparedArtifact` 时恢复直接复用，不能再次调用 `parse_arguments`。大解析参数复用既有 artifacts 和事实分片；准备参数文件的 I/O 失败 SHALL 保存 `storage-failed` 与 `not-executed`，不派发工具。
+
+#### Scenario: 纯工具响应和已解析参数冷恢复
+- **WHEN** assistant 响应没有正文但含 toolCalls，原始参数先被解析并保存为大值 artifact，之后服务关闭
+- **THEN** 日志只保留响应及参数 artifact 引用，冷恢复还原原 provider 调用并沿用已解析参数，不重采样已完成响应或重新解析参数
 
 ### Requirement: 日志确认不依赖进程退出刷缓冲
 
@@ -244,7 +252,7 @@ Python SHALL 在原 attempt 上原子合并五字段 usage 和 finalFields；整
 
 ### Requirement: Python 父子 conversation 使用原持久执行边界
 
-Python SHALL 实现根 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md) 合同，使用 `ContextVar` 绑定一次调查的 conversation/turn，不以 session 全局可变 current 指针区分并发子项。每个活动 child 由独立 `asyncio.Task` 推进，持久身份、出生权限和创建回执仍由原 Journal 批次保存；临时 Task/Event 不承担恢复事实。父调查和 interactive 主 turn SHALL 复用同一执行循环、系统 ToolCall、请求 attempt 和原 submission 的 usage。
+Python SHALL 实现根 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md) 合同，使用 `ContextVar` 绑定一次调查的 conversation/turn，不以 session 全局可变 current 指针区分并发子项。每个活动 child 由独立 `asyncio.Task` 推进，持久身份、出生权限和创建回执仍由原 Journal 批次保存；临时 Task/Event 不承担恢复事实。父调查和 interactive 主 turn SHALL 复用同一执行循环、系统 ToolCall、请求 attempt 和原 submission 的 usage。用户工具按 channel 上限、目标 configuration、输入选择与当前授权计算，不继承父 conversation 的当前工具集合。来源引用保留闭合调用归属、稳定快照和当前 read 授权检查；来源工具名不作为接收方工具授权条件。工具执行上下文提供 `generation`、`parentConversationId` 与 `configurationKey`，不暴露独立 role selector。
 
 #### Scenario: 单许可 IDLE 与局部停止
 - **WHEN** 父调查等待子项且模型/外部工具容量均为一，或某 child 失败/取消
@@ -262,3 +270,136 @@ Python SHALL 实现根 [conversation-delegation](../../../../openspec/specs/conv
 #### Scenario: 委派计量与历史父身份
 - **WHEN** 子项拥有独立 turn，发送方 ask 使用另一目标角色，或主 turn 在后续输入及 rewind 中变化
 - **THEN** 输入按原 submission 或主 turn 关联真实 attempt，公共根调查包含持久监督后代；ask 采用目标 selected key 并归发送方，摘要沿 summaryFor 归属，旧父关系不由当前活动 turn 重新推断；child 内部 key 不开放 usage scope
+
+### Requirement: Python 服务错误细节沿既有结果通路持久化
+
+Python SHALL 在公开 `ServiceError` 上提供可选 JSON object `details`，并在 HTTP 错误响应、接纳后 SSE `result.error`、SDK `find_input()` 与冷读中按同一字段投影。缺省 `details` 时 SHALL 保持既有错误结构。接纳后的执行错误 SHALL 使用原 stop/terminal 记录；first stop 与取消优先级不得改变，写入失败不得发布候选错误细节。
+
+工具调用错误包含 `details` 时，Python SHALL 将其保存在原 ToolCall 及 `tool_facts()` 的对应事实，并以 JSON `{error:{code,message,details}}` 回传模型；没有 details 时 SHALL 保留旧文本回执。SDK 只在有限拒绝点构造安全字段，不复制工具参数、结果、异常文本或内部路径。跨主体资源拒绝不得泄露目标存在性。
+
+#### Scenario: 错误通过 HTTP 与冷读返回
+- **WHEN** 已接纳的 workflow 输入失败并保存了 details，客户端经 SSE、历史读取或冷重开读取该输入
+- **THEN** 每条路径都返回同一 code、message 与 details；没有 details 的既有错误不新增空字段
+
+#### Scenario: 首次停止和日志写失败
+- **WHEN** 一个已有取消 stop 后又发生带 details 的迟到异常，或错误 stop 的日志追加失败
+- **THEN** 原 stop 保持不变；失败的候选 details 不进入内存投影或冷读日志
+
+#### Scenario: 工具拒绝的安全回执
+- **WHEN** 当前 conversation 无权执行某用户工具，或执行回调返回带 details 的 ServiceError
+- **THEN** 原调用事实可读取结构化 details，模型收到 JSON 回执；回执和投影不包含工具 arguments、result 或异常原文
+
+### Requirement: Python 可写数据卷由 OS 生命周期锁独占
+
+Python SHALL 在打开 session Journal、创建或恢复 session、或修复 Journal 尾部前，先对规范化 `data_dir` 取得非阻塞 OS 独占锁，并持有至全部 session/Journals 与自建运行资源关闭。POSIX SHALL 使用标准文件锁，Windows SHALL 使用标准对应锁。进程内 `_volumes` 集合只作为同进程登记，不能替代 OS 锁。锁文件 SHALL 在释放后保留，不得 unlink。冲突 SHALL 返回 `volume-already-open`/409，可包含 `{constraint:"storage-owner"}`；其他文件系统错误不得伪装为卷冲突。close SHALL 在其他资源清理错误时仍尝试释放锁。
+
+该锁只提供同一主机 OS 文件锁语义，不保证分布式或跨主机文件系统一致性。
+
+#### Scenario: 别名路径竞争与独立卷
+- **WHEN** 另一个进程以 symlink 别名打开已有 owner 的卷，或以独立目录打开另一卷
+- **THEN** 别名请求非阻塞失败且不读取、修复或修改 Journal；独立卷可以同时取得 owner
+
+#### Scenario: 关闭、启动失败与异常退出
+- **WHEN** owner 正常 close、构造在取得锁后失败，或持锁进程被 SIGKILL
+- **THEN** 已关闭或失败的 owner 释放锁，SIGKILL 由操作系统释放锁；锁文件仍保留，后续 owner 可显式打开并沿原恢复合同恢复
+
+### Requirement: Python session 按 channel 绑定实现并显式 rebind
+
+Python 工厂 SHALL 接收 `implementation_hashes` 映射，且映射 key 与已装配 channel 名称一致。初始 `init` 与旧 input/request 保持不可变；interactive rebind SHALL 在时间线中追加含 channel 配置与 hash 的 binding 快照及指针，后续 input 固定 binding ID，旧 input 缺省解析到 initial。rebind SHALL 按新绑定重新授权 main conversation 的用户工具集合，并与 binding/default configuration 指针一起更新当前会话未来可执行工具名；既有 tool call、input 和 child 出生授权保持原值。执行请求、工具事实及材料授权 SHALL 按其所属 input 的绑定解析。实现兼容性 SHALL 比较该 session channel 的 hash/kind 和原绑定依赖的 provider/tool spec 可用性，不加载回调、skills 或凭证。
+
+`create_session()` SHALL 幂等首次创建，`open_session()` SHALL 仅打开已有对象且不隐式恢复或修尾；只有宿主显式调用 recover/resume 才能恢复工作。HTTP SHALL 暴露 configure 授权的 `POST /channels/{channel}/sessions/{sessionId}/rebind`。rebind SHALL 要求 `{expectedHead,implementationHash}`、当前 hash 与分支头匹配，并在提交边界确认无活动输入/调用、待提交文件操作、回调、子任务及排队工作。首版只支持 interactive 初始或 turn 收尾边界，其他 kind 返回 `unsupported-capability`；rebind 不创建输入、不恢复、不重放、不改旧事实。配置与输入在授权等待后 SHALL 复核 binding ID；rewind 通过其时间线截点继承原 binding/defaults。
+
+#### Scenario: 打开不自动恢复，显式接受新 channel 实现
+- **WHEN** 已有 interactive session 的 channel hash 改变，宿主重新打开、查看并以原 branch head 显式 rebind
+- **THEN** open/view 不派发工作；兼容性先返回 false，rebind 追加新 binding 后返回 true，旧 input/request 和历史保持原值
+
+#### Scenario: 绑定切换并发与恢复
+- **WHEN** rebind 与输入/配置授权竞争，或 rebind 时存在执行中、排队或未完成 I/O；随后服务再次冷打开
+- **THEN** 在途工作返回 `session-busy`；授权后提交者重读 binding 并重新校验；冷打开不隐式恢复，宿主显式 recover 后按已持久 binding 继续
+
+#### Scenario: channel 缺失和不支持的状态迁移
+- **WHEN** 旧 session 的 channel 当前未装配，或目标 channel kind 不支持迁移
+- **THEN** 历史仍可按当前 read 授权查看、availableHash 为 null 或兼容性为 false；rebind 返回 `implementation-unavailable` 或 `unsupported-capability`，不改旧快照
+
+### Requirement: Python session 活动从 Journal 派生
+
+Python SHALL 以 `Session.activity(conversation_id=None)`、session scope 的 `Session.watch(conversation_id=None)` 和现有 input scope `Session.watch(request_id=...)` 实现根 [session-service](../../../../openspec/specs/session-service/spec.md) 合同。两个观察 scope SHALL 互斥。HTTP SHALL 提供 session `/activity` 与 `/events`；SSE snapshot/activity 事件携带 `{sessionId,commitSeq,conversations,requests}`，工具事件只携带原身份、状态、已保存时间及 `SHA-256(rawArguments UTF-8)`，不交付参数/结果正文。loop activity SHALL 只投影当前活动轮；等待下一轮时保留最近完成轮，尚无轮次时返回空列表。模型 request 状态 SHALL 为 `pending/running/completed/failed/cancelled/unknown`，压缩替换 request 按实际 ref 的 owner/attempt 投影。用户工具 SHALL 在首次 dispatch intent 与 attempt 同批写入 `startedAt`，后续 attempt 保留首值，旧记录不得倒填；工具终止时用 `terminalAt` 投影 `endedAt`。`evidence.isError=true` SHALL 投影为 `failed`。所有数据 SHALL 从同一已提交 Journal/timeline view 派生；无观察者时提交路径不得扫描投影，活动观察者的每次交付仍检查当前 read 权。无原始时间 SHALL 返回 null，不能读取时钟合成时间。
+
+#### Scenario: 当前活动及预览按观察范围投影
+- **WHEN** 客户端读取 session/activity 或订阅 session/conversation scope 的 events，且存在未完成的 reasoning 预览
+- **THEN** activity 与 SSE 只附加当前 scope 的 partials；每项仅含 requestRef、attempt、conversationId、turnId、blocks，空集合省略；撤权后不得交付捕获的快照
+
+Python SHALL 支持 interactive `tool_facts/read_tool_value` 的 `{requestId,conversationId}` scope 与 workflow/loop 的 `{requestId,investigationRef}` scope，二者互斥；interactive ToolFact SHALL 含真实 `conversationId` 而省略 `investigationRef`，workflow/loop 保留 `investigationRef` 并补真实 `conversationId`。分页游标 SHALL 固定原 input、turn、绑定、scope 和 commit 边界；值读取按 input 原绑定的工具来源逐次检查当前 read 权。`Session.find_input(request_id).progress` SHALL 保留最后已提交 progress，包括终态输入。
+
+#### Scenario: 活动观察冷重开与撤权
+- **WHEN** session 从已提交 Journal 冷打开，或观察期间当前读取权被撤销
+- **THEN** 冷读重建相同快照，可能已执行但没有结果的工具显示 `unknown`，零派发工具显示 `not-executed`；失权关闭观察或拒绝读取，不恢复执行
+
+### Requirement: 推理文本按类型流出并随响应保存
+
+Python SHALL 实现根 [session-service](../../../../openspec/specs/session-service/spec.md) 合同。默认 Chat Completions 适配器 SHALL 将 `delta.content` 与 `delta.reasoning_content` 转成有序 `text` / `reasoning` blocks；同帧正文先于推理，相邻同类 block 合并。消息 `content` 与响应 `text` SHALL 只含正文；其他 provider 字段（包括 summary、signature、encrypted）不得猜测为文本。文本型自定义 protocol 的 `text` SHALL 成为 text block。持久 assistant history 与已接纳 request result SHALL 保存 blocks，后续 assistant 消息 SHALL 将 reasoning block 拼入 wire `reasoning_content`。
+
+尚未接纳的内容 SHALL 仅作为按 requestRef/attempt 隔离的易失预览流出，不创建 token 日志记录。输入和 session/conversation SSE SHALL 提供类型化 delta；snapshot/activity 可包含对应范围的当前 `partials`。正文与推理共同受每响应 1 MiB 限制。重试、失败、取消、停止及关闭 SHALL 清空相关预览。只有 Journal 中已接纳的完整 request result 可由 `Session.response(request_ref)` 或 HTTP `/responses/:requestRef` 读取；资源 SHALL 返回 sessionId、requestRef、commitSeq、原模型、正文、stop 和 blocks，未接纳时返回 `response-not-found`。响应读取 SHALL 依据原 input/binding/source history 并重检当前 read 权限，不触发 provider、恢复或工具执行；rewind 后 SHALL 仍按原 request 关系读取历史结果。
+
+#### Scenario: 混合正文和推理流
+
+- **WHEN** provider 分片交错发送正文与 reasoning_content，或单帧同时包含二者
+- **THEN** 客户端按分片顺序收到 typed delta，最终 assistant 历史保留 blocks，正文投影不包含推理，后续请求回送 reasoning_content
+
+#### Scenario: 仅正文的自定义协议
+
+- **WHEN** 自定义 protocol 仅返回普通文本
+- **THEN** 接纳的 response 与 assistant history 仅有 text blocks，不合成推理
+
+#### Scenario: 预览终止与历史读取
+
+- **WHEN** 一次 attempt 失败、请求被取消或 session 关闭，或调用方读取已接纳/历史 requestRef
+- **THEN** 预览被丢弃；只有已接纳完整结果可读取，且读取按原 input/binding/source 检查当前 read 权限，不执行模型请求
+
+### Requirement: Python 预算查询投影原冻结 request
+
+Python SHALL 暴露 `Session.context(request_ref)` 与 HTTP `/context?requestRef=...`。查询按 requestRef 定位已冻结请求，使用该 request 所属 input 的原 binding、configurationKey、selected model 与持久的 `estimatedInputTokens`；输出预留来自该 request 冻结 payload，headroom 来自其原 configuration 与 input limits。不得重序列化或重估旧 payload，不得使用当前模型目录、当前 binding 或累计 provider usage 替代原事实。DTO SHALL 严格包含 `{sessionId,requestRef,commitSeq,model,contextTokens,estimatedInputTokens,reservedOutputTokens,headroomTokens,remainingInputTokens}`；剩余值为四项已知时的 `max(0, contextTokens-estimatedInputTokens-reservedOutputTokens-headroomTokens)`，任一项未知时为 null。未完成但已冻结的 request 可读取；queued 且尚无 requestRef 的 input 不生成预算。查询 SHALL 使用原 request/input/source 的当前 read 授权，不调用模型、工具、skills、MCP 或 compaction，不写 Journal。
+
+#### Scenario: 活动、历史与替代 request 各读原预算
+- **WHEN** 查询一个运行中的已冻结 request、rebind 前的旧 input、rewind 后的历史 request，或 compaction 的 summary/replacement request
+- **THEN** 各 ref 返回其原 model、冻结输出预留、input 估值及绑定 headroom，不依赖是否已有 result，也不混用不同 request 的估值
+
+#### Scenario: 未知 ref、非法 scope 与撤权
+- **WHEN** requestRef 不存在、HTTP query 缺失/重复/空值，或读取期间当前 read 权被拒绝
+- **THEN** 分别返回 `request-not-found`/404、`invalid-context-scope`/400 或权限错误，不泄露受限 request 的预算
+
+### Requirement: Python session metadata 与静止删除沿生命周期边界
+
+Python SHALL 允许 `create_session(..., metadata=...)` 接收 JSON object，并在首次 `init` 同批记录中原子保存；省略时视图省略 `metadata`，获准的 `Session.view()` 与 `AgentServer.list_sessions()` SHALL 返回深拷贝。相同 channel/sessionId 的重试不覆盖首次 metadata。`AgentServer.delete_session()` SHALL 先检查主体归属与当前 `delete` 授权，不依赖历史输入读取权或当前实现兼容性；只允许没有非终态 input、排队输入、在途 job/callback/子项、待提交 I/O 或等待中 loop 调度的 session。拒绝 SHALL 返回 `session-busy`/409 且不改变工作。
+
+打开、创建和删除 SHALL 先取得 server 结构性 `_storage_gate`，再取得每个 session key 的生命周期锁；不得在持有 session 存储锁时反向申请 gate。recover SHALL 在 gate 内完成 ID 扫描及原 `_Stored` 对象加载并固定对象快照，在 gate 外执行授权和恢复。创建的授权 SHALL 在 gate 外等待，提交首次 init 时重新取得 gate 与 key 锁。获准删除时，旧 `_Stored` 先阻止迟到读取/提交，再将 session 目录原子移出 `sessions/` 至同 channel 下的临时清理目录并关闭原 Journal，最后清理该目录。旧 Session 句柄及旧授权回调不能影响同 ID 的新对象；清理失败或中断后临时目录不属于有效 session。观察者不构成活动工作，删除通知使其退出。`AgentServer.close()` SHALL 阻止新结构操作并等待 gate 中的扫描、加载、初始化和删除 I/O 收尾，最后释放 volume lock；冷加载在关闭开始后 SHALL 不得注册新对象；`_thread_io` SHALL 通过 `_finish_io` 等待取消期间已启动的文件操作。
+
+#### Scenario: 同 ID 重试与授权视图
+- **WHEN** 首次创建保存 metadata M1，重试提供 M2，或两个 session 使用相同业务 ID
+- **THEN** 重试返回 M1，业务 ID 不自动去重；获准 view/list 返回已保存副本，未授权主体无法读取 metadata
+
+#### Scenario: 忙碌、停止和 loop 调度
+- **WHEN** session 有在途/排队/冷恢复输入、未收尾 child，或 loop 正等待下一轮；或 loop 已停止且所有工作收尾
+- **THEN** 前述忙碌 session 返回 `session-busy` 且不停止工作；静止 session 可删除，包含尚未启动和已停止 loop
+
+#### Scenario: 旧授权跨删除与同 ID 重建
+- **WHEN** 删除授权或输入授权挂起，期间旧 session 被删除并以相同 ID 显式重建
+- **THEN** 旧删除不得删除新对象，旧输入不得写入新 Journal；旧句柄报告 `session-closed`
+
+#### Scenario: 移出后清理失败与 close 竞争
+- **WHEN** 目录 rename 成功后清理失败，或 server 在受控删除 I/O 期间关闭
+- **THEN** list/open/recover 不复活旧 session；close 等待删除 I/O 后才释放卷锁
+
+### Requirement: Python 同树 conversation 等待从原 ToolCall 派生无环依赖
+
+Python SHALL 按根 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md) 的原生语义扩展 `conversation_observe`。显式目标 SHALL 属于当前 session、input 和有效归属树；省略目标仍选直属 child，取消仍只控制直属 child。caller 自身只可作为 `wait=true` 环候选，`wait=false` 自观测保持 `conversation-forbidden`。目标摘要不包含历史或正文。创建回执 SHALL 返回 `{wait:{conversationIds:[conversationId],wait:true}}`，observe 描述 SHALL 对所有具备该工具的 conversation 指引使用原 ID 等待，不创建 sleep/task 占位或快照轮询。
+
+Python SHALL 在 `_Stored.storage` 和 active commit 串行边界内从原 conversation/turn 及持久 ToolCall 推导依赖图：未终结 child 使活动 parent 指向 child；活动 `turn.batch` 中首次派发、无 evidence/outcome、全部目标未终结且 caller 无 pending message 的 `conversation_observe(wait=true)` call 指向其目标。目标沿图到达 caller（含 caller 自身）时 SHALL 返回 `wait-deadlock`，details 为 `{constraint:"wait-cycle",conversationId,targetConversationId}`；不得停止目标。仅实际进入等待时 SHALL 在原 call 上提交第一次 `attempts=1` 和 `startedAt`，不建新等待/边记录；恢复 SHALL 重用首次派发事实并重新派生/检查环。消息、终态、失败或取消 SHALL 解除原等待边。wait-any、消息优先、原 deadline、当前工具授权、显式 resume 与模型/工具许可语义保持原值；等待 SHALL 释放 Journal lock 与模型/工具许可。
+
+#### Scenario: 并发互等与隐式 join
+- **WHEN** 同树兄弟并发互等、形成多级等待环、caller 等待自身或祖先，或某个 wait 已有 message/终态
+- **THEN** 串行接纳至多一侧，形成环的候选作为普通工具失败返回 `wait-deadlock` 和 cycle 详情；已有 message/终态按原即时回执返回，不保留陈旧等待边
+
+#### Scenario: 首次阻塞、唤醒与显式恢复
+- **WHEN** wait 在单模型/单工具许可下真正挂起，收到内部消息/目标终态后发现当前权限已撤销，或服务关闭后由宿主显式 resume
+- **THEN** 原 call 仅首次挂起记录一次 attempts/startedAt；唤醒后按持久状态重查并复核当前权限；恢复不重复 attempt、不创建新模型请求/等待任务，目标可继续取得许可

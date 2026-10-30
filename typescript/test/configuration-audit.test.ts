@@ -14,7 +14,7 @@ for(const cancelled of [false,true])test(cancelled?'business cancellation remain
     conversation:{...role,tools:['query']},limits:{timeoutMs:20_000,maxToolCalls:8,maxToolAttempts:2},
     configuration:{limits:{maxToolCalls:{min:1,max:8}}},
   });
-  const f=await setup(t,{channels:[channel],tools:[tool],protocol:{async *stream(request){
+  const f=await setup(t,{channels:[channel],registeredTools:[tool],protocol:{async *stream(request){
     if(!request.payload.messages.some(message=>message.role==='tool'))yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'query-once',name:'query',arguments:'{"caseId":"42"}'}]};
     else yield {type:'result',text:'done',stop:'stop'};
   }}});

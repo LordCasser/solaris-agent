@@ -67,11 +67,14 @@ async fn create(path: PathBuf, runtime: Arc<Runtime>, directory: &str) -> AgentS
     }), Arc::new(Input)).unwrap();
     let mut options = ServerOptions::new(
         path,
-        vec![channel],
+        vec![channel.clone()],
         vec![
             json!({"id":"p","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test"},"models":[{"id":"old","wireModelId":"old","contextTokens":32000,"maxOutputTokens":8000},{"id":"new","wireModelId":"new","contextTokens":32000,"maxOutputTokens":8000}]}),
         ],
-        "c".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "c".repeat(64),
+        )]),
         runtime.clone(),
         runtime.clone(),
     );
@@ -125,6 +128,14 @@ impl ToolHandler for BudgetQuery {
         Ok(json!({"data":"unexpected"}))
     }
 }
+fn usage_attempts(usage: &Value) -> u64 {
+    usage["totals"]["attempts"].as_u64().unwrap_or(0)
+}
+fn stable_input(input: &Value) -> Value {
+    let mut input = input.clone();
+    input.as_object_mut().unwrap().remove("commitSeq");
+    input
+}
 fn budget_channel(mode: &'static str) -> solaris_agent::Channel {
     let end = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false});
     let mut parent =
@@ -155,16 +166,19 @@ async fn budget_server(
     let channel = budget_channel(mode);
     let mut options = ServerOptions::new(
         path,
-        vec![channel],
+        vec![channel.clone()],
         vec![
             json!({"id":"p","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test"},"models":[{"id":"old","wireModelId":"old","contextTokens":32000,"maxOutputTokens":8000}]}),
         ],
-        "d".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "d".repeat(64),
+        )]),
         runtime.clone(),
         runtime.clone(),
     );
     if mode == "tool" {
-        options.tools = vec![Tool::new(json!({"name":"query","description":"query","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}}), Arc::new(BudgetQuery(runtime.clone()))).unwrap()];
+        options.registered_tools = vec![Tool::new(json!({"name":"query","description":"query","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}}), Arc::new(BudgetQuery(runtime.clone()))).unwrap()];
     }
     options.protocol = runtime;
     AgentServer::create(options).await.unwrap()
@@ -180,7 +194,7 @@ async fn run_budget(mode: &'static str) -> Value {
     let request_id = format!("{mode}-budget");
     let core = budget_server(data.clone(), runtime.clone(), mode).await;
     let session = core
-        .create_session("budget", &session_id, owner())
+        .create_session("budget", &session_id, owner(), None)
         .await
         .unwrap();
     let state = session.configuration().await.unwrap();
@@ -216,10 +230,11 @@ async fn run_budget(mode: &'static str) -> Value {
     } else {
         "tool-call-limit"
     };
-    let within_limit = mode != "model" || runtime.calls.load(Ordering::SeqCst) <= 2;
     let usage_before_reopen = session.usage(Default::default()).await.unwrap();
+    let attempts_before_reopen = usage_attempts(&usage_before_reopen);
+    let input_before_reopen = session.find_input(&request_id).await.unwrap().unwrap();
+    let within_limit = mode != "model" || attempts_before_reopen <= 2;
     core.close().await.unwrap();
-    let calls_before_reopen = runtime.calls.load(Ordering::SeqCst);
     let external_before_reopen = runtime.external_calls.load(Ordering::SeqCst);
     let reopened = budget_server(data.clone(), runtime.clone(), mode).await;
     let cold = reopened
@@ -230,10 +245,10 @@ async fn run_budget(mode: &'static str) -> Value {
     let usage = cold.usage(Default::default()).await.unwrap();
     let cold_stable = input["status"] == result["status"]
         && input["error"]["code"] == expected_code
-        && runtime.calls.load(Ordering::SeqCst) == calls_before_reopen
-        && runtime.external_calls.load(Ordering::SeqCst) == external_before_reopen
+        && usage_attempts(&usage) == attempts_before_reopen
+        && stable_input(&input) == stable_input(&input_before_reopen)
         && (mode != "tool" || runtime.external_calls.load(Ordering::SeqCst) == 0)
-        && usage == usage_before_reopen;
+        && external_before_reopen == runtime.external_calls.load(Ordering::SeqCst);
     reopened.close().await.unwrap();
     let _ = fs::remove_dir_all(data);
     if mode == "model" {
@@ -303,11 +318,14 @@ async fn admission_race_server(
     }), Arc::new(Input)).unwrap();
     let mut options = ServerOptions::new(
         path,
-        vec![channel],
+        vec![channel.clone()],
         vec![
             json!({"id":"p","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test"},"models":[{"id":"old","wireModelId":"old","contextTokens":32000,"maxOutputTokens":8000},{"id":"new","wireModelId":"new","contextTokens":32000,"maxOutputTokens":8000}]}),
         ],
-        "c".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "c".repeat(64),
+        )]),
         runtime.clone(),
         runtime.clone(),
     );
@@ -328,7 +346,7 @@ async fn run_admission_race(directory: &str) -> Value {
     });
     let core = admission_race_server(data.clone(), runtime.clone(), directory).await;
     let session = core
-        .create_session("chat", &session_id, owner())
+        .create_session("chat", &session_id, owner(), None)
         .await
         .unwrap();
     session.resume().await.unwrap();
@@ -377,6 +395,9 @@ async fn run_admission_race(directory: &str) -> Value {
         && payloads.len() == 1
         && projected(&payloads[0])
             == json!({"model":"new","output":2000,"review":true,"skill":true});
+    let usage_before_reopen = session.usage(Default::default()).await.unwrap();
+    let attempts_before_reopen = usage_attempts(&usage_before_reopen);
+    let input_before_reopen = session.find_input("admission-race").await.unwrap().unwrap();
     core.close().await.unwrap();
 
     let reopened = admission_race_server(data.clone(), runtime.clone(), directory).await;
@@ -386,9 +407,11 @@ async fn run_admission_race(directory: &str) -> Value {
         .unwrap();
     let selected = cold.configuration().await.unwrap()["values"].clone();
     let input = cold.find_input("admission-race").await.unwrap().unwrap();
+    let usage = cold.usage(Default::default()).await.unwrap();
     let cold_stable = input["status"] == "completed"
         && selected["conversations"]["main"]["model"] == "p/new"
-        && runtime.protocol_calls.load(Ordering::SeqCst) == 1;
+        && usage_attempts(&usage) == attempts_before_reopen
+        && stable_input(&input) == stable_input(&input_before_reopen);
     reopened.close().await.unwrap();
     let _ = fs::remove_dir_all(data);
     json!({"deniedBeforeAcceptance":denied_before_acceptance,"latestSelection":latest_selection,"coldStable":cold_stable})
@@ -441,7 +464,7 @@ async fn main() {
     let core = create(data.clone(), runtime.clone(), directory.to_str().unwrap()).await;
     let session_id = id();
     let session = core
-        .create_session("chat", &session_id, owner())
+        .create_session("chat", &session_id, owner(), None)
         .await
         .unwrap();
     let initial = session.configuration().await.unwrap();
@@ -482,6 +505,12 @@ async fn main() {
         && payloads[0]["model"] == "old"
         && payloads[1]["model"] == "old"
         && payloads[2]["model"] == "new";
+    let usage_before_reopen = session.usage(Default::default()).await.unwrap();
+    let attempts_before_reopen = usage_attempts(&usage_before_reopen);
+    let mut terminal_before_reopen = Vec::new();
+    for request_id in ["request-a", "request-b", "request-c"] {
+        terminal_before_reopen.push(session.find_input(request_id).await.unwrap().unwrap());
+    }
     core.close().await.unwrap();
     let reopened = create(data.clone(), runtime.clone(), directory.to_str().unwrap()).await;
     let cold = reopened
@@ -494,7 +523,20 @@ async fn main() {
         .as_u64()
         .or_else(|| usage["attempts"].as_u64())
         .unwrap_or(0);
-    let cold_stable = selected["conversations"]["main"]["model"] == "p/new" && attempts == 3;
+    let mut terminal_after_reopen = Vec::new();
+    for request_id in ["request-a", "request-b", "request-c"] {
+        terminal_after_reopen.push(cold.find_input(request_id).await.unwrap().unwrap());
+    }
+    let cold_stable = selected["conversations"]["main"]["model"] == "p/new"
+        && attempts == attempts_before_reopen
+        && terminal_before_reopen
+            .iter()
+            .map(stable_input)
+            .collect::<Vec<_>>()
+            == terminal_after_reopen
+                .iter()
+                .map(stable_input)
+                .collect::<Vec<_>>();
     reopened.close().await.unwrap();
     let admission_race = run_admission_race(directory.to_str().unwrap()).await;
     let budgets = json!({"model":run_budget("model").await,"tool":run_budget("tool").await});

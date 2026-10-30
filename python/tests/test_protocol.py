@@ -52,11 +52,50 @@ def test_parses_sse_usage_and_interleaved_tool_deltas():
             server.close()
             await server.wait_closed()
         assert events == [
-            {"type": "delta", "text": "你"},
+            {"type": "delta", "kind": "text", "blockIndex": 0, "text": "你"},
             {"type": "usage", "usage": {"input": 4, "output": 2, "cacheRead": 1}, "finalFields": ["input", "output", "cacheRead"]},
-            {"type": "result", "text": "你", "stop": "tools", "toolCalls": [{"id": "call-1", "name": "lookup", "arguments": '{"x":1}'}],
+            {"type": "result", "text": "你", "blocks": [{"type": "text", "text": "你"}], "stop": "tools", "toolCalls": [{"id": "call-1", "name": "lookup", "arguments": '{"x":1}'}],
              "usage": {"input": 4, "output": 2, "cacheRead": 1}, "finalFields": ["input", "output", "cacheRead"]},
         ]
+    asyncio.run(scenario())
+
+
+def test_reasoning_content_is_typed_ordered_and_only_assistant_history_resends_it():
+    async def scenario():
+        frames = [
+            {"choices": [{"index": 0, "delta": {"content": "answer ", "reasoning_content": "think ",
+                                                        "reasoning": "ignored", "summary": "ignored",
+                                                        "signature": "opaque", "encrypted": "opaque"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"reasoning_content": "again"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"content": "done"}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 2}},
+        ]
+        server, url = await serve("".join("data: " + json.dumps(frame) + "\n\n" for frame in frames) + "data: [DONE]\n\n")
+        try:
+            events = await collect(request(url))
+            assert [event for event in events if event["type"] == "delta"] == [
+                {"type": "delta", "kind": "text", "blockIndex": 0, "text": "answer "},
+                {"type": "delta", "kind": "reasoning", "blockIndex": 1, "text": "think "},
+                {"type": "delta", "kind": "reasoning", "blockIndex": 1, "text": "again"},
+                {"type": "delta", "kind": "text", "blockIndex": 2, "text": "done"},
+            ]
+            result = events[-1]
+            assert result["text"] == "answer done"
+            assert result["blocks"] == [
+                {"type": "text", "text": "answer "},
+                {"type": "reasoning", "text": "think again"},
+                {"type": "text", "text": "done"},
+            ]
+        finally:
+            server.close(); await server.wait_closed()
+
+        from solaris_agent.protocol import _wire_input
+        wire = _wire_input({"messages": [
+            {"role": "assistant", "content": "answer done", "blocks": result["blocks"]},
+            {"role": "user", "content": "next"},
+        ]})
+        assert wire["messages"][0] == {"role": "assistant", "content": "answer done", "reasoning_content": "think again"}
+        assert "reasoning_content" not in wire["messages"][1]
     asyncio.run(scenario())
 
 def test_rejects_malformed_sse_json_and_incomplete_tool_call():

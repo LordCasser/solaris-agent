@@ -43,7 +43,7 @@ async fn server() -> (String, AgentServer, PathBuf, tokio::task::JoinHandle<()>)
         data_dir.clone(),
         Vec::<Channel>::new(),
         vec![],
-        "a".repeat(64),
+        std::collections::HashMap::new(),
         authorizer.clone(),
         authorizer,
     );
@@ -104,7 +104,7 @@ async fn method_allow_header_and_json_body_limit_follow_the_session_routes() {
         .await
         .unwrap();
     assert_eq!(method.status(), 405);
-    assert_eq!(method.headers().get("allow").unwrap(), "GET, PUT");
+    assert_eq!(method.headers().get("allow").unwrap(), "GET, PUT, DELETE");
     assert_eq!(
         method.json::<Value>().await.unwrap(),
         json!({"error":{"code":"method-not-allowed","message":"method-not-allowed"}})

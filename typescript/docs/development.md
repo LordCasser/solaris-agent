@@ -1,6 +1,6 @@
 # TypeScript 开发与验证
 
-本文记录 Node.js / TypeScript 的装配接口、部署步骤及原有验证证据。共同功能与 HTTP 合同见根目录 [OpenSpec](../../openspec/README.md)，三语言宏观架构见[根设计文档](../../docs/design/README.md)，本实现的模块与异步机制见[架构细节](architecture.md)。历史测试数量与联调观测按原日期保留；本轮新验证单独列出，不改写历史归属。
+本文记录 Node.js / TypeScript 的当前装配接口、部署步骤及验证证据。共同功能与 HTTP 合同见根目录 [OpenSpec](../../openspec/README.md)，三语言宏观架构见[根设计文档](../../docs/design/README.md)，本实现的模块与异步机制见[架构细节](architecture.md)。带日期的验收记录保留当时的测试数量、API 名称与联调观测；其中已删除的旧字段仅作历史描述，不是当前用法。
 
 当前实现包括 generation、workflow、interactive 和 loop。workflow 由程序推进阶段，必要时创建单轮调查 conversation，在固定工具范围内调用 native/MCP，再校验结论并生成报告。四类 channel 共用 SDK、HTTP、JSONL、取消和权限检查；interactive 另提供正文 SSE 与消息历史。
 
@@ -8,7 +8,7 @@ P0 [build-durable-generation](../../openspec/changes/archive/2026-10-23-build-du
 
 ## 父子 conversation 委派
 
-workflow、interactive 以及复用 workflow 的 loop 使用同一 `DelegationConfig`；generation 不提供工具。配置中的 target 是已有 `ConversationConfig`，必须提供 object 根节点的 end schema，例如：
+workflow、interactive 以及复用 workflow 的 loop 使用同一 `DelegationConfig`；generation 不提供工具。工具定义先通过 `registeredTools` 注册，channel 的 `tools` 再列出允许此 channel 使用的用户工具。配置中的 target 是已有 `ConversationConfig`，必须提供 object 根节点的 end schema，例如：
 
 ```ts
 delegation: {
@@ -31,11 +31,31 @@ delegation: {
 }
 ```
 
-channel 与父 conversation 都须允许 target 需要的普通工具；子项的有效权限取交集，后续授权放宽不会提高出生上限。根为第 0 代，达到 maxGeneration 后创建工具从实际 schema 和提示中移除；运行时仍拒绝伪造创建。maxChildren 限制整个 session 的活动子项。
+工具定义通过 server options 的 `registeredTools` 注册；`channel.tools` 声明此 channel 可用的用户工具上限。target 的 `tools` 省略时继承 channel 上限，显式列表只选择其中与 channel 上限相交的工具，`[]` 表示不给 child 用户工具。child 根据自己的 target 配置与当前授权确定执行工具，不继承父 conversation 的工具选择。传入 child 的证据另按当前 `read` 授权检查；读材料权限不授予工具执行权。后续授权放宽不会提高 child 的出生上限。根为第 0 代，达到 maxGeneration 后创建工具从实际 schema 和提示中移除；运行时仍拒绝伪造创建。maxChildren 限制整个 session 的活动子项。
 
-父模型调用 `conversation_create({key,target,material})` 后可继续创建、协调；`conversation_observe({conversationIds,wait:true})` 挂起当前 ToolCall，等任一目标终结或父级收到消息。观察返回活动概要，不含正文。用 `conversation_message({mode:'ask',conversationId,content})` 问询目标闭合上下文，包括已完成 child；用 `mode:'send'` 向活动目标补材料。ask 占发送方模型额度；send 与等待不采样。`conversation_cancel({conversationId})` 只停止直属 child 的子树。消息与问答保留原工具来源，不能扩大接收方权限。
+模型调用 `conversation_create({key,target,material})` 后可继续创建、协调；创建回执包含可直接复用的 `wait:{conversationIds:[conversationId],wait:true}`。`conversation_observe({conversationIds,wait:true})` 可等待同一输入/有效归属树内的显式目标；省略 IDs 仍等待直属 child。等待挂起当前 ToolCall，等任一目标终结或 caller 收到消息，不负责启动目标工作。运行时在提交边界拒绝等待环，等待期间不占模型或外部工具许可。观察返回活动概要，不含正文。用 `conversation_message({mode:'ask',conversationId,content})` 问询目标闭合上下文，包括已完成 child；用 `mode:'send'` 向活动目标补材料。ask 占发送方模型额度；send 与等待不采样。`conversation_cancel({conversationId})` 只停止直属 child 的子树。消息与问答保留原工具来源，不能扩大接收方权限。
 
 受控验证位于 [delegation.test.ts](../test/delegation.test.ts)：双模式并行、单模型/工具许可下 IDLE、消息与结束竞争、代数双检查、子树取消、局部失败、恢复、嵌套 ask/send 来源和 ask 额度。公共入口共享场景见 [delegation-contract-runner.ts](../test/delegation-contract-runner.ts)，实际 tarball 消费在源码目录外复跑双模式。具体测试数量和三语言结果见[根实现矩阵](../../docs/implementation-matrix.md)。
+
+## 结构化服务错误
+
+`ServiceError` 的 `code` 和 `status` 保持错误身份及 HTTP 状态；可选第三个参数 `details` 是 JSON object，表示该错误已确定且可公开的定位事实：
+
+```ts
+throw new ServiceError('conversation-forbidden', 403, {
+  constraint: 'material-read',
+  conversationId,
+  sourceTool: 'search',
+  sourceCallRef,
+});
+```
+
+没有 details 的错误继续省略该字段。HTTP 错误体在有 details 时透传该 JSON object。已接纳输入的 details 随首个 stop 记录，并由 `Submission.wait()`、`findInput()` 和 SSE result 使用同一结构返回；恢复读取不重新计算。工具拒绝的 details 保存在原工具调用及 `toolFacts()` 中，有 details 时工具回执为 `{error:{code,message,details}}` JSON。错误 details 仅使用明确的约束定位字段，不能放入工具参数/结果、凭证、私有路径或异常 message。
+
+## 数据卷所有权
+
+`createAgentServer` 在任何 Journal 打开或尾部修复前，以 Node 自带 `node:sqlite` 在 realpath 后的数据目录取得 OS 级独占锁。该锁从 Runtime 构造成功起一直持有到所有 session 和 Journal 关闭。锁数据库文件仅承载 SQLite 的文件锁状态，不含业务表；正常 close 后保留该文件，避免删除后产生 inode 替换竞态。第二个进程打开同卷（包括目录符号链接别名）会收到 `ServiceError('volume-already-open', 409, {constraint:'storage-owner'})`，不会等待或触碰 session 日志。进程被 OS 终止后文件锁自动释放，恢复仍须由新 Runtime 显式执行。该机制只协调本机 SQLite 文件锁，不提供 NFS 等分布式文件系统上的跨机锁。
+非 busy/locked 的 SQLite 操作错误通过 `ServiceError('storage-failed', 503)` 报告，不暴露 SQLite message 或卷路径；数据卷目录创建和路径解析沿用文件系统错误语义。
 
 ## 运行
 
@@ -100,7 +120,7 @@ const channel = defineGenerationChannel({
 
 generation 默认输入为非空字符串。自定义 JSON 输入须同时配置 `parseInput` 和 `renderInput`；`readOutput` 返回 JSON。三个函数均为同步、无外部副作用的部署代码。接纳前完成输入解析，恢复使用已保存的解析结果；已保存模型回答但未完成校验时，可重新执行输出校验。generation 仍拒绝 tools、skills 和交互输入 mode。
 
-`createAgentServer` 接受 channel、provider、工具定义、数据目录、实现摘要、`authorize` 和 `resolveCredential`。`authorize` 分别处理 create/read/execute/cancel/tool/rewind，并检查传入的主体、channel、材料来源及模型范围；执行与正文读取都必须检查材料权限。返回 `unknown` 或抛错代表权限暂不可确认。取消检查不依赖材料正文读取权。BYOK 解析函数只返回当前密钥，不将密钥保存到快照。
+`createAgentServer` 接受 channel、provider、全局用户工具定义 `registeredTools`、数据目录、实现摘要、`authorize` 和 `resolveCredential`。注册工具不会自动授予 channel 或 conversation 调用权。`authorize` 分别处理 create/read/execute/cancel/tool/rewind，并检查传入的主体、channel、材料来源及模型范围；执行与正文读取都必须检查材料权限。返回 `unknown` 或抛错代表权限暂不可确认。取消检查不依赖材料正文读取权。BYOK 解析函数只返回当前密钥，不将密钥保存到快照。
 
 宿主完成认证后使用所得 principal 调用 SDK，不从业务正文取得身份：
 
@@ -136,7 +156,6 @@ const channel = defineInteractiveChannel({
     instructions: '只根据获准材料回答。',
     sampling: { maxOutputTokens: 512 },
     tools: ['case_lookup'],
-    modelTools: ['case_lookup'],
   },
   limits: { maxQueuedInputs: 16 },
 });
@@ -148,11 +167,23 @@ const second = await chat.submit({ branchId, requestId: 'q2', content: '再检�
 const result = await second.wait();
 ```
 
-`tools` 是 channel 的工具上限，`conversation.tools` 选择主对话可调用的工具，`modelTools` 可进一步限制模型可见项。公开消息只说明工具响应已保存，不包含工具参数或证据正文；已保存证据仍按 session 的来源权限整体检查。interactive 的每个输入视图包括 `delivery`、服务计算的 `deadlineAt` 和绑定后的 `turnId`；queued 尚未绑定 turn。每个输入和 turn 均沿用原期限，入队、刷新或重连不会延长它。
+server 的 `registeredTools` 保存用户工具定义，`channel.tools` 是该 channel 的用户工具上限。`conversation.tools` 省略时继承 channel 上限，显式列表与上限求交，`[]` 不启用用户工具；最终普通工具列表同时决定模型 schema 和执行检查。系统工具由 SDK 按 channel、target 和 generation 场景注入，不能由 conversation 配置扩权。公开消息只说明工具响应已保存，不包含工具参数或证据正文；已保存证据仍按 session 的来源权限整体检查。interactive 的每个输入视图包括 `delivery`、服务计算的 `deadlineAt` 和绑定后的 `turnId`；queued 尚未绑定 turn。每个输入和 turn 均沿用原期限，入队、刷新或重连不会延长它。
 
 刷新后用原 `sessionId` 打开 session，并用 `requestId` 查输入或恢复观察。服务启动时由可信宿主调用 `core.recover()`；实现或权限暂不可用时，修复后由宿主显式调用 `session.resume()`。HTTP 查询和重新登录只读取状态，不恢复执行。`session.abort({branchId,turnId})` 作用于指定 interactive turn；旧 turn 已终结时重试返回原状态，不会停止后续 turn。
 
 `session.watch({requestId, signal})` 对 interactive 返回包含 `type`、`input` 的事件。snapshot 明确带 `partial`：当前临时正文或 `null`；`delta` 是临时片段，`message` 是已提交正文，`result` 是输入处理终态。输入视图和正文分别合并：输入按 `requestId`、对话按 `turnId`，持久消息按 `messageId` 与 `position`。消息写入后会清空对应 partial；断连或进程重启后只以新 snapshot 的 partial 为准，不把旧临时正文恢复成消息。HTTP SSE 的 `data` 对四类 channel 都发送与 SDK 相同的事件对象；共同字段为 `type`、`input`，interactive 按事件附带 `partial`、`delta` 或 `message`。
+
+`session.activity({conversationId?})` 返回当前分支的只读活动投影；conversation scope 只收窄 conversation 和归属请求。`session.watch({signal})` 观察 session 活动并先发 `snapshot`，提交后发 `activity`；`session.watch({conversationId, signal})` 可缩小范围，不能与 requestId 同时使用。HTTP 对应 `GET .../activity` 和 `GET .../events`，也支持可选 `conversationId`。快照含 `sessionId`、原 Journal `commitSeq`、`conversations` 和 `requests`，不包含角色标签。无 conversation 的 generation request 会以 `conversationId: null` 表示。工具增量只包含调用身份、状态、首次派发时间、结束时间和原始参数字符串的 SHA-256 摘要，不包含参数或结果正文。首次工具派发时间与 attempt 一起提交，重试沿用该值；旧记录没有时间时保持 `null`，不从当前读取时刻推测。已提交但缺少结果的旧调用在冷打开后是 `unknown`，而不是仍在运行。conversation 的 `lastEventAt` 包括关联输入接纳/终结与请求或工具的已有事件时间。Loop 只投影活动轮，空闲时投影最近完成轮，不累计历轮活动。交互式工具事实通过 `{requestId, conversationId}` 读取，workflow 仍通过 `{requestId, investigationRef}`；值读取沿同一 scope、callRef 和固定 input 边界，并在每次读取时检查当前 read 权限。
+
+Chat Completions adapter 会把真实 `reasoning_content` 与普通正文变成按接收顺序排列的 `{type:'reasoning'|'text', text}` blocks；相邻同类型片段合并。`ModelResult.text` 和业务输出只包含正文。后续模型请求会把历史 assistant reasoning blocks 作为 `reasoning_content` 发送；摘要、签名或 opaque provider 字段不被当作正文或 reasoning。自定义 protocol 若只提供普通 text，可得到 text block，不会合成 reasoning。
+
+每个实际 requestRef/attempt 的临时内容可通过输入 `watch` 的 partial/delta 和 session `watch` 的 typed delta 观察。session delta 带 `requestRef`、`attempt`、`kind`、`blockIndex`、`sequence` 及原 conversation/turn；直接请求使用 null conversation/turn。preview 只存在内存，retry、失败、取消及 close 后清除；正文与 reasoning 共用既有模型输出字节限制。完整响应只在原 request result 接纳提交时持久化。`session.response(requestRef)` 与 `GET .../responses/:requestRef` 返回完整 blocks；请求尚未保存完整结果返回 `response-not-found`/404。读取按原 input 绑定检查当前 read 授权，不调用 provider、工具、业务回调或恢复流程。
+
+`session.context(requestRef)` 与 `GET .../context?requestRef=...` 返回该冻结请求的 `{sessionId, requestRef, commitSeq, model, contextTokens, estimatedInputTokens, reservedOutputTokens, headroomTokens, remainingInputTokens}`。请求冻结后即可读取，不需要等完整 response；未冻结或未知的 requestRef 返回 `request-not-found`/404，HTTP query 缺失、空值、重复或多余参数返回 `invalid-context-scope`/400。预算沿该 request 的原 input/binding 读取已保存估值、实际模型窗口、冻结 payload 的输出预留及模型/channel headroom；余量为 `max(0, 窗口 - 估值 - 输出预留 - headroom)`，任一组成未知时为 `null`。它是启发式预算估值，不是 provider usage；读取只检查当前 read 权限，不重新估算、不累计历史 usage、不调用模型或压缩，也不写入 Journal。
+
+`createSession({channel,sessionId,principal,metadata?})` 可在首次 init 中原子保存 JSON object metadata。view 和获准 list 返回保存值的 JSON 副本；同 ID 幂等重试不覆盖初值，省略时不返回 `metadata` 字段。metadata 内业务 ID 只是普通值，不建立唯一约束。HTTP `PUT /channels/:channel/sessions/:sessionId` 接受同一可选字段；非 object 返回 `invalid-metadata`/400。
+
+`AgentServer.deleteSession({channel,sessionId,principal})` 与 `DELETE /channels/:channel/sessions/:sessionId` 删除 session，HTTP 成功返回空 `204`，缺失返回 `session-not-found`/404。删除按 init owner 和当前 `action: 'delete'` 授权；不要求旧业务实现或历史材料可读。只有无模型/工具调用、无未终结 input/队列、无 child 或待提交工作才可删除。未启动 loop 与停止并完成收尾的 loop 可删除；等待下一轮的 loop 仍返回 `session-busy`/409。观察者不阻止删除，删除后旧 handle 返回 `session-closed`，同 ID 创建得到新 session。目录先 rename 到 channel 下 `sessions/` 外，再清理；清理失败或中断不让 list/open/recover 复活旧对象。Server close 等待删除 I/O 完成后再释放卷锁。
 
 历史通过 `session.messages({branchId, head, untilCommit, limit, cursor})` 或 `GET .../messages?untilCommit=...&limit=...&cursor=...` 分页读取。第一页省略 `untilCommit` 时采用当前完整提交边界；返回的 cursor 固定该边界和位置，后续页继续使用同一 `untilCommit`。重连或切换正文观察时，先接收新 snapshot，以其 `input.branchId`、`input.historyHead` 和 `input.commitSeq` 固定分支、head 和 untilCommit 补齐历史；按 message ID 合并并按原 position 排序。`commitSeq` 表示状态读取边界，不代表此前消息已经全部收到。
 
@@ -176,7 +207,7 @@ const channel = defineWorkflowChannel<string, string, Checkpoint>({
     return text;
   },
   execute: {
-    roles: { investigator: { ...model, tools: ['case_lookup'], end: {
+    configurations: { investigator: { ...model, tools: ['case_lookup'], end: {
       type: 'object', properties: { conclusion: { type: 'string' } },
       required: ['conclusion'], additionalProperties: false,
     } }, reporter: model },
@@ -203,7 +234,7 @@ const channel = defineWorkflowChannel<string, string, Checkpoint>({
 });
 ```
 
-只有 investigate 创建 conversation，并与唯一 included 输入、turn 同批保存。request 是无工具请求，不创建主 conversation，也不接受带 tools/modelTools 的角色。workflow 可配置 `parseInput` 返回业务 JSON，材料由 advance 显式传给 request/investigate，不使用 generation 的 renderInput。
+只有 investigate 创建 conversation，并与唯一 included 输入、turn 同批保存。`request` 是直接无工具请求，不创建 conversation，也不使用 conversation 的 `tools` 选择；`execute.configurations` 保存具名普通配置。workflow 可配置 `parseInput` 返回业务 JSON，材料由 advance 显式传给 request/investigate，不使用 generation 的 renderInput。
 
 两种调用进行中都返回 `{status: 'working', ref}`；request 完成返回 `{status: 'completed', ref, text}`，investigate 完成返回 `{status: 'completed', ref, callRef, candidate}`。调查必须配置角色的 `end` schema；SDK 自动追加 system 完成义务并装配同名本机工具，模型必须独立调用它。candidate 的 inline 值或引用来自原工具 evidence，父流程自行校验业务条件。上例只读取第一页；多次取证的业务应按 cursor 继续读取以覆盖全部事实。working 表示本次 advance 应退出；运行时处理调用后重新进入原检查点。ref 供内部追溯，不是新增公开资源或读取凭证。key 最长 64 字符，允许字母、数字、下划线、连字符和点；同一 key 不能跨请求/调查、阶段、角色、材料或有效期限复用。冲突报 workflow-key-conflict，不悄悄创建新工作。调查可传入较早的绝对 deadlineAt，不能延长原 submission 期限；应从已保存检查点取得这个值，不在每次进入时重新计算。
 
@@ -221,7 +252,7 @@ const periodicReview = defineLoopChannel<string, string, null>({
   limits: { timeoutMs: 120_000 },
   readOutput: text => text,
   execute: {
-    roles: { analyst: model },
+    configurations: { analyst: model },
     initial: () => null,
     async advance(_, ctx) {
       const answer = await ctx.request('review', 'analyst',
@@ -264,11 +295,11 @@ const lookup = defineMcpTool({
 });
 ```
 
-这里的 safe 以该工具确为可重复的只读查询为前提。缺省 replay 为 never；safe 仅允许中断后结果未知的原调用再次执行，不开启普通错误自动重试。native 上下文提供 principal、channel、sessionId、conversationId、turnId、callRef、deadlineAt、signal。若依据是远端幂等写入，由工具作者从稳定 callRef 派生幂等键，不能在每次调用中重新生成。MCP 不自动注入幂等参数；无法证明重复安全的远端工具保持 never。
+这里的 safe 以该工具确为可重复的只读查询为前提。缺省 replay 为 never；safe 仅允许中断后结果未知的原调用再次执行，不开启普通错误自动重试。native 上下文提供 principal、channel、sessionId、conversationId、turnId、callRef、configurationKey、generation、parentConversationId、deadlineAt 和 signal。若依据是远端幂等写入，由工具作者从稳定 callRef 派生幂等键，不能在每次调用中重新生成。MCP 不自动注入幂等参数；无法证明重复安全的远端工具保持 never。
 
 P1 使用 Streamable HTTP，每次实际调用前建立连接并核对远端工具名和 input schema，schema 对象键顺序不影响比较。连接关闭或 tools/list_changed 使本次绑定失效；重建连接也必须重新核对。实际 tools/call 单发，不隐式重连重发、不协商 OAuth、不跟随重定向，不接管远端后台任务。只接收文本块和 structuredContent，非文本内容报工具错误。凭证按当前主体临时解析，快照只保存 credentialRef。
 
-channel.tools 是上限，角色 tools 是子集，modelTools 可再收紧模型可见范围。调查创建时用 `action: 'tool', tool: {name}` 检查初始可用性；未给 arguments 表示能力检查，不表示允许任何资源。实际执行使用已校验完整参数再次授权，权限未知时阻塞。工具的 sources 声明须覆盖其可能返回的来源，资源级限制由 authorize 检查 arguments。
+`registeredTools` 注册可复用的工具实现；`channel.tools` 定义单个 channel 的用户工具上限；conversation 配置通过 `tools` 选择有效集合，省略继承上限、显式列表求交、空列表关闭用户工具。模型 schema 与执行入口使用同一有效集合。系统工具按场景注入，不由用户配置授予。调查创建时用 `action: 'tool', tool: {name}` 检查初始可用性；未给 arguments 表示能力检查，不表示允许任何资源。实际执行使用已校验完整参数再次授权，权限未知时阻塞。工具的 sources 声明须覆盖其可能返回的来源，资源级限制由 authorize 检查 arguments。
 
 证据保存后，继续执行、采用结果和读取 session 均使用 `action: 'read', tool: {name, arguments}` 复查原调用对应的资源；读取历史不要求继续持有该工具的执行权。generation、workflow 和 interactive 把其已保存材料纳入 session 检查，即使证据尚未被业务采用；loop 则按每轮独立检查，调度元数据读取不授予历次结果的读取权。权限恢复不复活已经失败的输入。view/findInput/列表返回鉴权前捕获的快照，防止异步鉴权期间新增证据后，带出未检查的新结果；随后读取可取得更新的 commitSeq。
 
@@ -288,7 +319,9 @@ session 保存在 `data/<channel>/sessions/<sessionId>/main.jsonl`。每行是�
 
 恢复先处理已有终态、停止和到期，再检查原实现、provider 和当前执行权限。运行中确认撤权保存失败；恢复时条件不足或权限不明保持 blocked。条件修复后，可信宿主显式调用 `session.resume()`；GET、重新登录、重复提交都不解除 blocked。恢复不重置期限、次数或原输入，不复活失败或取消的处理。
 
-演示入口以编译后的服务代码及锁文件计算 `implementationHash`。自定义宿主也须覆盖所有业务函数和运行代码，不能以手写版本号代替。配置内容随 session 保存；未完成工作只能在原实现及 provider 仍可用时继续。已完成结果不再依赖旧模型凭证或旧业务实现，但每次读取仍检查当前权限。
+演示入口以编译后的服务代码及锁文件计算 `implementationHashes.text`。自定义宿主按 channel 提供实现标识，并覆盖该 channel 的业务函数、共享运行代码和依赖产物；无关 channel 的变化不影响本 session。配置内容随 session 保存；未完成工作只能在原实现及 provider 仍可用时继续。已完成结果不再依赖旧模型凭证或旧业务实现，但每次读取仍检查当前权限。
+
+`createSession` 对同 channel/sessionId 幂等；`openSession` 只打开既有 session，缺失时返回 `session-not-found`/404，不创建 Journal。创建/open 不替宿主恢复未完成工作，服务启动仍需显式 `recover()`。interactive session 可通过 `session.rebind({expectedHead, implementationHash})` 在初始或已收尾 turn 的安全点接受当前 channel 实现。重绑定需要当前 configure 授权，expectedHead 不匹配返回 409；有活动输入、排队输入、子任务或未终结调用时返回 `session-busy`/409。新 binding 会重置未来输入的默认配置并重新计算主 conversation 工具授权范围；旧输入、冻结 request、历史工具事实保持原 binding，读取仍按当前 read 授权。首版不迁移 workflow、generation 或 loop，也不借重绑定隐式恢复工作。Session view 的 `implementation` 字段报告绑定 hash、当前 channel hash 和 provider/tool 依赖可用性。
 
 模型请求由 core 管理有限 attempt，协议每次只发送一次。attempt 写入完成后、实际发送前重新检查当前执行与材料权限；登记不证明已经发送。默认总期限 120 秒、单次请求最多 60 秒、最多 2 次 attempt；全局最多 4 个请求在途、64 个请求等待。原请求已登记但远端结果未知时，恢复可能重新请求并重复计费，不承诺远端恰好调用一次。
 
@@ -301,6 +334,8 @@ conversation 请求达到硬预算或收到 provider 的 context-overflow 时，
 输入原始 JSON 上限 64 KiB，HTTP 正文上限 128 KiB，单条持久批次上限 1 MiB，模型 SSE 响应上限 512 KiB。SSE 使用有界缓冲，慢观察者断开后重新读取快照；断连不会取消工作。HTTP 每 15 秒尝试发送注释心跳，心跳与业务事件串行重新认证并检查当前读取权；前次心跳未结束时跳过本次。空闲时失权也关流，心跳不写 JSONL，连接结束清理定时器。interactive 支持正文 delta，但 SSE 没有事件 ID 或逐条补发游标，重连通过快照和固定提交边界的历史分页补齐。
 
 ## 验证入口与证据边界
+
+本节之后的带日期条目按当时接口记录验收，不代表当前用法。它们可能提及后来移除的 `roles` 或 `modelTools`；当前接口使用 `execute.configurations`、`configurationKey` 和单一有效 `tools` 集合。
 
 `npm test` 先编译，再由 Node 内置 test runner 运行 `dist/test/*.test.js`；`npm run check` 只做类型检查。测试使用本地 fixture、临时真实文件与受控 HTTP，不需要真实模型凭证。修改共享行为时同时更新根 change 的三语言任务；仅 TypeScript 内部结构变更在本层记录影响和验证，不要求其他语言采用相同模块或日志编码。
 

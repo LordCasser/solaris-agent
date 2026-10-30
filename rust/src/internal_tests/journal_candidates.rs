@@ -36,6 +36,10 @@ fn history_fixture(count: usize) -> Records {
     records
 }
 
+fn text_result(text: &str) -> Value {
+    json!({"text":text,"blocks":[{"type":"text","text":text}]})
+}
+
 #[test]
 fn journal_candidate_costs() {
     for count in [256, 2048] {
@@ -188,14 +192,14 @@ fn optimized_batches_match_independent_full_replay_and_immutable_snapshots() {
     pair.apply(
         vec![(
             "request:new".into(),
-            json!({"requestRef":"new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":8}},"result":{"text":"done"}}),
+            json!({"requestRef":"new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":8}},"result":text_result("done")}),
         )],
         true,
     );
     pair.apply(
         vec![(
             "request:new".into(),
-            json!({"requestRef":"new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":8}},"result":{"text":"changed"}}),
+            json!({"requestRef":"new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":8}},"result":text_result("changed")}),
         )],
         false,
     );
@@ -216,20 +220,13 @@ fn optimized_batches_match_independent_full_replay_and_immutable_snapshots() {
     // A new spelling of an existing position can replace an indexed old slot.
     pair.apply(vec![("message:h:00".into(), json!(false))], false);
 
-    pair.apply(vec![("call:one".into(), json!({"outcome":null}))], true);
     pair.apply(
-        vec![(
-            "call:one".into(),
-            json!({"outcome":"completed","evidence":{"data":"saved"}}),
-        )],
+        vec![("state:tool".into(), json!({"status":"accepted"}))],
         true,
     );
     pair.apply(
-        vec![(
-            "call:one".into(),
-            json!({"outcome":"completed","evidence":{"data":"rewritten"}}),
-        )],
-        false,
+        vec![("state:tool".into(), json!({"status":"completed"}))],
+        true,
     );
     pair.apply(
         vec![(
@@ -255,7 +252,7 @@ fn optimized_rechecks_old_compaction_readers_on_mutated_sources_and_aliases() {
     );
     base.insert(
         "request:summary".into(),
-        json!({"requestRef":"summary","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":{"text":"summary"}}),
+        json!({"requestRef":"summary","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":text_result("summary")}),
     );
     base.insert("compaction:span".into(), json!({"historyId":"h","from":0,"to":2,"summary":"summary","replacement":"request:compacted"}));
     base.insert(
@@ -411,7 +408,7 @@ fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
         ),
         (
             "request:summary-old".into(),
-            json!({"requestRef":"summary-old","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":{"text":"old summary"}}),
+            json!({"requestRef":"summary-old","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":text_result("old summary")}),
         ),
         (
             "compaction:old".into(),
@@ -435,7 +432,7 @@ fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
     pair.apply(vec![
         (node_key.clone(), old_node.clone()),
         ("compaction:old".into(), before["compaction:old"].clone()),
-        ("request:summary-new".into(), json!({"requestRef":"summary-new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":3}},"result":{"text":"new summary"}})),
+        ("request:summary-new".into(), json!({"requestRef":"summary-new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":3}},"result":text_result("new summary")})),
         ("compaction:new".into(), json!({"historyId":"h","from":0,"to":3,"summary":"summary-new","replacement":"request:new"})),
         ("request:new".into(), json!({"requestRef":"new","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":3,"compaction":"new"}}})),
         ("conversation:main".into(), json!({"id":"h","key":"main","messageCount":3,"compaction":"new"})),
@@ -462,7 +459,7 @@ fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
                 set(
                     &before["request:summary-old"],
                     "result",
-                    json!({"text":"rewritten"}),
+                    text_result("rewritten"),
                 ),
             ),
         ],
@@ -526,7 +523,7 @@ fn repeated_nodes_preserve_frozen_payloads_across_later_facts_and_rewind() {
         ),
         (
             "request:fork-summary".into(),
-            json!({"requestRef":"fork-summary","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"fork-history","count":4,"compaction":"old"}},"result":{"text":"fork summary"}}),
+            json!({"requestRef":"fork-summary","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"fork-history","count":4,"compaction":"old"}},"result":text_result("fork summary")}),
         ),
         (
             "compaction:fork-span".into(),
@@ -584,51 +581,77 @@ fn repeated_node_keeps_original_resource_arguments() {
             json!({"owner":{"id":"owner","namespace":"test","scope":"test"},"sessionId":"b098f3e9-09a4-4345-a655-114f6ad06b54","kind":"interactive"}),
         ),
         (
+            "input:request".into(),
+            json!({"requestId":"request","submissionId":"submission","turnId":"turn","branchId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","acceptedAt":1,"deadlineAt":2}),
+        ),
+        (
             "conversation:main".into(),
-            json!({"id":"h","key":"main","messageCount":1}),
+            json!({"id":"h","key":"main","messageCount":0}),
+        ),
+    ];
+    base.extend([
+        (
+            "timeline-current".into(),
+            json!({"branchId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","head":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}),
+        ),
+        (
+            "timeline-branch:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            json!({"branchId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","head":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","frozen":false,"createdSeq":1}),
+        ),
+        (
+            "timeline-node:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(),
+            json!({"head":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","parent":null,"branchId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","commitSeq":1,"conversation":{"id":"h","key":"main","messageCount":0},"configuration":{},"bindingId":"initial","authRefs":[]}),
+        ),
+    ]);
+    pair.apply(base, true);
+    let mut accepted = vec![
+        (
+            "request:response".into(),
+            json!({"requestRef":"response","model":"fixture/model","purpose":"answer","owner":{"conversationKey":"main","turnId":"turn","submissionId":"submission"},"payload":{"history":{"id":"h","count":0}},"result":{"text":"","blocks":[],"toolCalls":[{"id":"provider","name":"lookup","arguments":"{\\\"query\\\":\\\"original\\\"}"}]}}),
+        ),
+        (
+            "conversation:main".into(),
+            json!({"id":"h","key":"main","messageCount":1,"ownerSubmissionId":"submission","turn":{"id":"turn","requestId":"request","batch":["one"],"toolCalls":1}}),
         ),
         (
             "message:h:0".into(),
-            json!({"role":"assistant","content":"start"}),
+            json!({"role":"assistant","content":"","blocks":[],"turnId":"turn","responseRef":"response","toolCalls":[{"id":"provider","name":"lookup","arguments":"{\\\"query\\\":\\\"original\\\"}"}],"callRefs":["one"]}),
         ),
         (
             "call:one".into(),
-            json!({"name":"lookup","prepared":{"query":"original"},"evidence":{"data":"saved"}}),
+            json!({"callRef":"one","responseRef":"response","conversationKey":"main","turnId":"turn","submissionId":"submission","providerId":"provider","name":"lookup","rawArguments":"{\\\"query\\\":\\\"original\\\"}","prepared":{"query":"original"},"evidence":{"data":"saved"}}),
         ),
     ];
-    add_timeline(&Records::new(), &mut base, 1).unwrap();
-    pair.apply(base, true);
+    add_timeline(&pair.optimized.records, &mut accepted, 2).unwrap();
+    let mut candidate = pair.optimized.records.clone();
+    for (key, value) in &accepted {
+        candidate.insert(key.clone(), value.clone());
+    }
+    validate_changes(&candidate, &pair.optimized.records, &accepted).unwrap();
+    validate_records(&candidate, Some(&pair.optimized.records)).unwrap();
+    pair.apply(accepted.clone(), true);
+    let valid = candidate;
+    validate_records(&valid, None).unwrap();
+    validate_response_reference(&valid, "response", "main", "turn", "submission").unwrap();
+    validate_call_response(&valid, &valid["call:one"]).unwrap();
+    let mut missing_source = valid.clone();
+    let mut call = missing_source["call:one"].clone();
+    call.as_object_mut().unwrap().remove("responseRef");
+    missing_source.insert("call:one".into(), call);
+    assert_eq!(
+        validate_records(&missing_source, None).unwrap_err().code,
+        "corrupt-session"
+    );
     let before = pair.optimized.records.clone();
     let head = s(&before["timeline-current"]["head"]);
-    let key = format!("timeline-node:{head}");
     let mut changed_call = before["call:one"].clone();
     changed_call["prepared"]["query"] = json!("changed");
-    pair.apply(
-        vec![
-            ("call:one".into(), changed_call.clone()),
-            (key.clone(), before[&key].clone()),
-        ],
-        true,
-    );
-    changed_call["prepared"]["query"] = json!("reversed");
-    pair.apply(
-        vec![
-            (key.clone(), before[&key].clone()),
-            ("call:one".into(), changed_call.clone()),
-        ],
-        true,
-    );
-    pair.apply(
-        vec![
-            (key.clone(), set(&before[&key], "parent", json!(head))),
-            (
-                "call:one".into(),
-                set(&changed_call, "prepared", json!({"query":"rejected"})),
-            ),
-        ],
-        false,
-    );
+    pair.apply(vec![("call:one".into(), changed_call)], false);
     let mut descendant = vec![("state".into(), json!({"status":"working"}))];
+    let mut descendant_call = before["call:one"].clone();
+    descendant_call["attempts"] = json!(1);
+    descendant_call["startedAt"] = json!(1);
+    descendant.push(("call:one".into(), descendant_call));
     add_timeline(
         &pair.optimized.records,
         &mut descendant,
@@ -646,8 +669,8 @@ fn repeated_node_keeps_original_resource_arguments() {
         );
     }
     assert_eq!(
-        pair.optimized.records["call:one"]["prepared"],
-        json!({"query":"reversed"})
+        pair.optimized.records["call:one"]["prepared"]["query"],
+        "original"
     );
     for path in &pair.paths {
         let cold = Journal::open_validated(path, validate_records).unwrap();
@@ -669,7 +692,7 @@ fn adopted_compaction_rejects_rebinding_and_field_deletion() {
     for (id, text) in [("s1", "old summary"), ("s2", "new summary")] {
         base.insert(
             format!("request:{id}"),
-            json!({"requestRef":format!("{id}"),"model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":{"text":text}}),
+            json!({"requestRef":format!("{id}"),"model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":text_result(text)}),
         );
     }
     base.insert("compaction:previous".into(), json!({"source":"r1","historyId":"h","from":0,"to":1,"summary":"s1","replacement":"previous"}));
@@ -825,7 +848,7 @@ fn pending_compaction_only_adds_replacement_and_survives_reopen() {
             set(
                 &before["request:summary"],
                 "result",
-                json!({"text":"saved summary"}),
+                text_result("saved summary"),
             ),
         )],
         true,
@@ -889,7 +912,7 @@ fn same_content_turn_alias_preserves_frozen_input_identity() {
     );
     base.insert(
         "request:summary".into(),
-        json!({"requestRef":"summary","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":{"text":"summary"}}),
+        json!({"requestRef":"summary","model":"fixture/model","purpose":"answer","owner":{"submissionId":"fixture-submission"},"payload":{"history":{"id":"h","count":2}},"result":text_result("summary")}),
     );
     base.insert(
         "compaction:span".into(),
@@ -1167,16 +1190,20 @@ async fn optimized_commit_keeps_owned_guard_after_lost_receipt_until_close() {
             journal,
             ready: true,
             blocked: String::new(),
+            deleted: false,
             epoch: 0,
             observer_generation: 0,
             worker: None,
             timer: None,
             partial: Value::Null,
+            previews: std::collections::HashMap::new(),
         }),
         notices,
         signal,
         resuming: tokio::sync::Mutex::new(()),
         child_jobs: tokio::sync::Mutex::new(HashMap::new()),
+        active_calls: Arc::new(Mutex::new(HashSet::new())),
+        active_requests: Arc::new(Mutex::new(HashSet::new())),
     });
     let mut notices = stored.notices.subscribe();
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -1240,4 +1267,136 @@ async fn optimized_commit_keeps_owned_guard_after_lost_receipt_until_close() {
     assert!(notices.try_recv().is_err());
     state.journal.close().unwrap();
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn saved_input_error_details_are_immutable_and_cannot_be_added_later() {
+    let mut pair = Pair::new();
+    let base = history_fixture(0);
+    pair.apply(
+        base.iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        true,
+    );
+    let details = json!({"constraint":"material-read","conversationId":"conversation-a"});
+    let input = json!({
+        "requestId":"one",
+        "submissionId":"sub",
+        "acceptedAt":1,
+        "deadlineAt":10,
+        "stop":{"status":"failed","code":"conversation-forbidden","details":details},
+        "terminal":{"status":"failed","code":"conversation-forbidden","details":details}
+    });
+    pair.apply(vec![("input:one".into(), input.clone())], true);
+    let mut invalid_shape_pair = Pair::new();
+    invalid_shape_pair.apply(
+        base.iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        true,
+    );
+    let mut invalid_shape = input.clone();
+    invalid_shape["stop"]["details"] = json!(null);
+    invalid_shape["terminal"]["details"] = json!(["invalid"]);
+    invalid_shape_pair.apply(vec![("input:one".into(), invalid_shape)], false);
+
+    let mut changed_both = input.clone();
+    changed_both["stop"]["details"]["sourceTool"] = json!("query");
+    changed_both["terminal"]["details"]["sourceTool"] = json!("query");
+    pair.apply(vec![("input:one".into(), changed_both)], false);
+
+    let mut removed_both = input.clone();
+    removed_both["stop"]
+        .as_object_mut()
+        .unwrap()
+        .remove("details");
+    removed_both["terminal"]
+        .as_object_mut()
+        .unwrap()
+        .remove("details");
+    pair.apply(vec![("input:one".into(), removed_both)], false);
+
+    let mut no_details = input;
+    no_details["stop"]
+        .as_object_mut()
+        .unwrap()
+        .remove("details");
+    no_details["terminal"]
+        .as_object_mut()
+        .unwrap()
+        .remove("details");
+    let mut empty_pair = Pair::new();
+    empty_pair.apply(
+        base.iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        true,
+    );
+    empty_pair.apply(vec![("input:one".into(), no_details.clone())], true);
+    no_details["stop"]["details"] = details.clone();
+    no_details["terminal"]["details"] = details;
+    empty_pair.apply(vec![("input:one".into(), no_details)], false);
+
+    let mut request_pair = Pair::new();
+    request_pair.apply(
+        base.iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        true,
+    );
+    let request = request_pair.optimized.records["request:r0"].clone();
+    let mut invalid_request_pair = Pair::new();
+    invalid_request_pair.apply(
+        base.iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        true,
+    );
+    invalid_request_pair.apply(
+        vec![(
+            "request:r0".into(),
+            set(
+                &request,
+                "stop",
+                json!({"status":"failed","code":"conversation-forbidden","details":null}),
+            ),
+        )],
+        false,
+    );
+    let stopped = set(
+        &request,
+        "stop",
+        json!({"status":"failed","code":"conversation-forbidden","details":{"constraint":"material-read"}}),
+    );
+    request_pair.apply(vec![("request:r0".into(), stopped.clone())], true);
+    let changed = set(
+        &stopped,
+        "stop",
+        json!({"status":"failed","code":"conversation-forbidden","details":{"constraint":"target"}}),
+    );
+    request_pair.apply(vec![("request:r0".into(), changed)], false);
+    let mut no_details = stopped;
+    no_details["stop"]
+        .as_object_mut()
+        .unwrap()
+        .remove("details");
+    request_pair.apply(vec![("request:r0".into(), no_details)], false);
+
+    let mut request_pair = Pair::new();
+    request_pair.apply(
+        base.iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        true,
+    );
+    let request = request_pair.optimized.records["request:r0"].clone();
+    let mut no_details = set(
+        &request,
+        "stop",
+        json!({"status":"failed","code":"conversation-forbidden"}),
+    );
+    request_pair.apply(vec![("request:r0".into(), no_details.clone())], true);
+    no_details["stop"]["details"] = json!({"constraint":"material-read"});
+    request_pair.apply(vec![("request:r0".into(), no_details)], false);
 }

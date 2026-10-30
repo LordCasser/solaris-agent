@@ -47,7 +47,7 @@ if (point === 'completed') {
 }
 
 const server = await createAgentServer({
-  dataDir, implementationHash: 'c'.repeat(64), channels: [channel], providers: [provider],
+  dataDir, implementationHashes:{investigation:'c'.repeat(64)}, channels: [channel], providers: [provider],
   authorize: () => true, resolveCredential: () => 'test-secret', protocol,
 });
 session = await server.createSession({ channel: 'investigation', sessionId, principal: owner });

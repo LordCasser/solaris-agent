@@ -1,0 +1,212 @@
+{
+  "typescriptToolArguments200k": [
+    {
+      "argBytes": 200000,
+      "inputBytes": 48000,
+      "wireBytes": 200268,
+      "modelCalls": 2,
+      "toolCalls": 1,
+      "result": {
+        "status": "completed",
+        "output": "done"
+      },
+      "requests": [
+        {
+          "requestRef": "30943a7c-0fe5-467b-a324-d15a751d6423",
+          "purpose": "answer",
+          "status": "completed",
+          "conversationId": "9a563143-0181-46e8-8301-2ee0133ac865"
+        },
+        {
+          "requestRef": "911521f8-0ee0-4052-b104-b307acf2684a",
+          "purpose": "answer",
+          "status": "completed",
+          "conversationId": "9a563143-0181-46e8-8301-2ee0133ac865"
+        }
+      ]
+    }
+  ],
+  "typescriptToolArguments490k": [
+    {
+      "argBytes": 490000,
+      "inputBytes": 48000,
+      "wireBytes": 490268,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "result": {
+        "status": "failed",
+        "code": "record-too-large"
+      },
+      "requests": [
+        {
+          "requestRef": "e58b0014-ce63-4f18-b1b9-d80d822a0cf6",
+          "purpose": "answer",
+          "status": "completed",
+          "conversationId": "77a5f1b1-9ec0-485c-baf6-92df6680c488"
+        }
+      ]
+    }
+  ],
+  "pythonToolArguments": [
+    {
+      "argument_bytes": 200000,
+      "public_outcome": {
+        "status": "completed",
+        "output": "done"
+      },
+      "model_calls": 2,
+      "tool_executions": 1,
+      "tool_execution_lengths": [
+        200000
+      ],
+      "attempts": [
+        [
+          "result",
+          null,
+          null
+        ],
+        [
+          "result",
+          null,
+          null
+        ]
+      ]
+    },
+    {
+      "argument_bytes": 490000,
+      "public_outcome": {
+        "status": "completed",
+        "output": "done"
+      },
+      "model_calls": 2,
+      "tool_executions": 1,
+      "tool_execution_lengths": [
+        490000
+      ],
+      "attempts": [
+        [
+          "result",
+          null,
+          null
+        ],
+        [
+          "result",
+          null,
+          null
+        ]
+      ]
+    },
+    {
+      "argument_bytes": 520000,
+      "public_outcome": {
+        "status": "failed",
+        "code": "record-too-large"
+      },
+      "model_calls": 1,
+      "tool_executions": 0,
+      "tool_execution_lengths": [],
+      "attempts": [
+        [
+          "result",
+          null,
+          null
+        ]
+      ]
+    }
+  ],
+  "pythonRecoverRecreate": [
+    {
+      "snapshot_order": [
+        "A",
+        "B"
+      ],
+      "model_calls": 2,
+      "fresh_B_result": {
+        "status": "completed",
+        "output": "new B resumed by stale recover"
+      },
+      "old_B_handle_is_new_B": false
+    }
+  ],
+  "typescriptRecoverRecreate": [
+    {
+      "resumedNew": true,
+      "modelCalls": 2,
+      "newInput": {
+        "status": "completed",
+        "output": "new B resumed by old recover"
+      },
+      "beforeBytes": 2099,
+      "afterBytes": 3315,
+      "journalUnchanged": false
+    }
+  ],
+  "typescriptBodyFaults": [
+    {
+      "case": "partial-result",
+      "committedResult": false,
+      "blobsBeforeRecovery": 1,
+      "modelCalls": 2,
+      "status": "completed",
+      "outputBytes": 300008
+    },
+    {
+      "case": "partial-final",
+      "committedResult": true,
+      "blobsBeforeRecovery": 1,
+      "modelCalls": 1,
+      "status": "completed",
+      "outputBytes": 300008
+    },
+    {
+      "case": "cancel-during-body-io",
+      "modelCalls": 1,
+      "status": "cancelled",
+      "uncommittedBodyIgnored": true
+    },
+    {
+      "case": "close-during-body-io",
+      "modelCalls": 2,
+      "status": "completed",
+      "uncommittedBodyIgnored": true
+    }
+  ],
+  "rustToolArguments": [
+    {
+      "argBytes": 200000,
+      "inputBytes": 48000,
+      "modelCalls": 2,
+      "result": {
+        "output": "done",
+        "status": "completed"
+      },
+      "toolCalls": 1
+    },
+    {
+      "argBytes": 490000,
+      "inputBytes": 48000,
+      "modelCalls": 1,
+      "result": {
+        "code": "record-too-large",
+        "status": "failed"
+      },
+      "toolCalls": 0
+    }
+  ],
+  "rustRecoverRecreate": [
+    {
+      "journalUnchanged": true,
+      "newInputCommitted": true,
+      "newJournalBytesAfter": 9337,
+      "newJournalBytesBefore": 9337,
+      "protocolCalls": 1,
+      "unexpectedRedispatch": false
+    }
+  ],
+  "selectedNativeChecks": {
+    "typescriptBlobWriteFailure": 1,
+    "pythonLifecycleAndIO": 18,
+    "rustBodyRecoveryAndDeletion": 5,
+    "typescriptLostWriteAcknowledgement": 1
+  }
+}

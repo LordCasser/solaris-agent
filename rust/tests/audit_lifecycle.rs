@@ -206,7 +206,10 @@ async fn a_new_resume_rechecks_after_close_invalidates_an_inflight_resume() {
         temp.0.clone(),
         vec![generation()],
         vec![provider()],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            generation().config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         gate.clone(),
         Arc::new(Allow),
     );
@@ -217,7 +220,7 @@ async fn a_new_resume_rechecks_after_close_invalidates_an_inflight_resume() {
     }));
     let server = within(AgentServer::create(options)).await.unwrap();
     let session_id = Uuid::new_v4().to_string();
-    let session = within(server.create_session("generate", &session_id, principal()))
+    let session = within(server.create_session("generate", &session_id, principal(), None))
         .await
         .unwrap();
     within(session.close()).await;
@@ -312,7 +315,7 @@ async fn late_loop_timer_authorization_after_abort_cannot_admit_or_reschedule() 
     });
     let rounds = Arc::new(AtomicUsize::new(0));
     let channel = define_loop_channel(
-        json!({"name":"ticker","version":"1","intervalMs":25,"roles":{}}),
+        json!({"name":"ticker","version":"1","intervalMs":25,"configurations":{}}),
         Arc::new(LoopHandler {
             rounds: rounds.clone(),
         }),
@@ -322,16 +325,19 @@ async fn late_loop_timer_authorization_after_abort_cannot_admit_or_reschedule() 
         MockProtocol::new(|_| Box::pin(futures_stream::iter(Vec::<Result<Value>>::new())));
     let mut options = ServerOptions::new(
         temp.0.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![provider()],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         gate.clone(),
         Arc::new(Allow),
     );
     options.protocol = Arc::new(protocol);
     let server = within(AgentServer::create(options)).await.unwrap();
     let session_id = Uuid::new_v4().to_string();
-    let session = within(server.create_session("ticker", &session_id, principal()))
+    let session = within(server.create_session("ticker", &session_id, principal(), None))
         .await
         .unwrap();
     let first = within(
@@ -395,7 +401,7 @@ async fn loop_round_reauthorizes_the_latest_configuration_before_admission() {
     let channel = define_loop_channel(
         json!({
             "name":"ticker","version":"1","intervalMs":250,
-            "roles":{"main":{"model":"model/text","instructions":"tick","sampling":{"maxOutputTokens":128}}},
+            "configurations":{"main":{"model":"model/text","instructions":"tick","sampling":{"maxOutputTokens":128}}},
             "configuration":{"conversations":{"main":{"model":["model/text","model/other"]}}}
         }),
         Arc::new(LoopHandler {
@@ -410,19 +416,23 @@ async fn loop_round_reauthorizes_the_latest_configuration_before_admission() {
     });
     let mut options = ServerOptions::new(
         temp.0.clone(),
-        vec![channel],
+        vec![channel.clone()],
         vec![
             json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test-key"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":1024},{"id":"other","contextTokens":8192,"maxOutputTokens":1024}]}),
         ],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         gate.clone(),
         Arc::new(Allow),
     );
     options.protocol = Arc::new(protocol);
     let server = within(AgentServer::create(options)).await.unwrap();
-    let session = within(server.create_session("ticker", &Uuid::new_v4().to_string(), principal()))
-        .await
-        .unwrap();
+    let session =
+        within(server.create_session("ticker", &Uuid::new_v4().to_string(), principal(), None))
+            .await
+            .unwrap();
     within(session.resume()).await.unwrap();
     let branch_id = session.configuration().await.unwrap()["branchId"]
         .as_str()
@@ -510,14 +520,17 @@ async fn queued_input_cancelled_during_recovery_stays_discarded_in_jsonl_commits
         temp.0.clone(),
         vec![interactive()],
         vec![provider()],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            interactive().config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         gate.clone(),
         Arc::new(Allow),
     );
     options.protocol = first_protocol;
     let server = within(AgentServer::create(options)).await.unwrap();
     let session_id = Uuid::new_v4().to_string();
-    let session = within(server.create_session("interactive", &session_id, principal()))
+    let session = within(server.create_session("interactive", &session_id, principal(), None))
         .await
         .unwrap();
     within(
@@ -561,7 +574,10 @@ async fn queued_input_cancelled_during_recovery_stays_discarded_in_jsonl_commits
         temp.0.clone(),
         vec![interactive()],
         vec![provider()],
-        "a".repeat(64),
+        std::collections::HashMap::from([(
+            interactive().config["name"].as_str().unwrap().to_owned(),
+            "a".repeat(64),
+        )]),
         gate.clone(),
         Arc::new(Allow),
     );

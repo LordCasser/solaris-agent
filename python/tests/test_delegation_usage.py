@@ -49,7 +49,7 @@ def test_delegation_usage_keeps_selected_identity_birth_scope_and_cold_facts(tmp
                         yield response(call("conversation_message", dict(mode="ask", conversationId=saved[0]["conversationId"], content="Summary")))
                     else:
                         yield response(call("end", {"result": "done"})) if kind == "workflow" else dict(type="result", text="done", stop="stop")
-        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[provider], implementation_hash="d"*64,
+        core = await create_agent_server(data_dir=tmp_path, channels=[channel], providers=[provider], implementation_hashes={channel.name: "d"*64 for channel in [channel]},
                                          authorize=authorize, resolve_credential=lambda *_: "key", protocol=Model())
         handle = await core.create_session(channel="delegation", session_id=str(uuid4()), principal=OWNER)
         try:
@@ -124,7 +124,7 @@ def test_delegation_usage_keeps_selected_identity_birth_scope_and_cold_facts(tmp
             final_bytes = stored.journal.path.read_bytes()
         finally:
             await core.close()
-        cold = await create_agent_server(data_dir=tmp_path, channels=[], providers=[], implementation_hash="e"*64,
+        cold = await create_agent_server(data_dir=tmp_path, channels=[], providers=[], implementation_hashes={channel.name: "e"*64 for channel in []},
                                          authorize=lambda _: True, resolve_credential=lambda *_: (_ for _ in ()).throw(AssertionError()))
         try:
             handle = await cold.open_session(channel="delegation", session_id=handle.session_id, principal=OWNER)

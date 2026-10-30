@@ -1,0 +1,42 @@
+{
+  "gitHead": "ca397ac3360e546fa4509d28e2d3d269cbe0c6c0",
+  "scope": "当前未提交工作区；生产源码只读审查",
+  "sourceSha256": {
+    "typescript/src/core.ts": "db37567c9f4f14b9f863e04e18f18a0b3de28b65a54b2514df15f5f770123f95",
+    "typescript/src/journal.ts": "19aa6e404d9c3da3ed8d4d0603820c5d6aaf132aa1176ab04a13f5bea78bf524",
+    "python/src/solaris_agent/core.py": "8f321182b0e9a8b92bdc50c3149d5dd4dc6e033ee7bf86f606ff43ada64ecfe7",
+    "python/src/solaris_agent/facts.py": "9fe1aeaa995a321d25668b5eeca18574125d4bf5dfa69ddd75e203fd0fa922fc",
+    "python/src/solaris_agent/journal.py": "5db47c1d757add14ae8808e8b6c765e64622247dcd7ca4a07eb5f4655aa14288",
+    "rust/src/core.rs": "90172f0b3a7c623591e99ca7a2831b12183c662c87d1e2768ef1f102da245763",
+    "rust/src/delegation.rs": "fd3ec60e3376dba17052239c8b068c35a58a0e0a3db181f2b6894db3ea2bc1c1",
+    "rust/src/journal.rs": "f1cbc1947a5734351641f22190c9572907ee419255d92fbf2a1f1aea4f62959e",
+    "typescript/src/types.ts": "9980b6afe867e034ee2b034a677f95931abb23f5565f250425b7f362d611edf9"
+  },
+  "reproductions": {
+    "rustRecoverDelete": "公开 API consumer，path dependency 当前源码；不是发布包消费验收",
+    "largeResponseTS": "默认 Chat Completions 协议 + 本机 HTTP SSE provider；wire=300158 bytes",
+    "largeResponsePython": "公开 Protocol fixture；300000 bytes 正文",
+    "childToolFacts": "公开 TypeScript SDK，child 正常完成、有2条工具事实却403",
+    "deletedToolFacts": "TypeScript/Python公开SDK，delete完成后旧句柄仍读inline evidence",
+    "requestRefOracle": "TypeScript/Python：完全撤销read后response已知403/未知404；仅来源read被拒时context也有差异",
+    "workflowFactIdentity": "TypeScript公开workflow调查query/end正常完成后，toolFacts每项无conversationId"
+  },
+  "productionChanges": false,
+  "findingCounts": {
+    "P1": 3,
+    "P2": 3
+  },
+  "reproductionSha256": {
+    "child-tool-facts.mjs": "998f8b0b74fee787b6c2ba1038258ef8127f4bc9d7bb3f376b2ab31024a69d50",
+    "deleted-tool-facts.mjs": "e730504ab0c86ad1c92d5c1399b0b3e2ea6c3819ba2547b40ef7b4ec12e8e876",
+    "deleted_tool_facts.py": "7c2f4c42a75286a159fbcfa7f369bd43437c48570df96d19f1a6bb2909285d51",
+    "frozen-fact-values.mjs": "52a3b27e9951b59824d47b11d2ceeb592378fa9d1837395c416e4e40e3b547d5",
+    "large-response.mjs": "a2a710203cebcac907d410fa4912db8f04c6f1b21be1e5eaaf3daf0b31232dfd",
+    "large_response.py": "6e565c915b3fc8c159dd35c21aad3f09638a8cee57142cb63cb7958cbec1e926",
+    "recover-delete/Cargo.toml": "d61dfcf6ae79a9cf0167e9d6ae34c86e1594f812e3284f563cb22a47b77f22da",
+    "recover-delete/src/main.rs": "abbaaf6717a2bd7e0679cdb2989ea901328aa9e5a11d82a9eda9d69ca546ec3b",
+    "request-ref-oracle.mjs": "f4d226f13002348794bd2ef246001774ffa31e1cfc548d2641638a9ccbd30dc7",
+    "request_ref_oracle.py": "1e9cb9ecb46e1babc362bf62363ef84fb295dad181cd3c0dab296c0627305768",
+    "workflow-fact-identity.mjs": "aac7e1270a50fcccb723531e98950afd6b28cb7babaa1b3e60f5dccc7d514ca2"
+  }
+}

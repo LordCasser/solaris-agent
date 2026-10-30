@@ -39,7 +39,7 @@ generation 直接处理一次生成，workflow 保存自己的流程检查点，
 
 ## 一次生成发送哪些内容
 
-core 从固定配置和已提交记录准备请求。基础行为规则约束来源和结果表述；channel.instructions 规定共同业务范围；ConversationConfig.instructions 规定当前职责和输出。conversation 创建时完成工具选择与入口收紧，固定实际 modelTools 的名称、描述、schema、顺序及提醒，后续请求 不重新筛选。
+core 从固定配置和已提交记录准备请求。基础行为规则约束来源和结果表述；channel.instructions 规定共同业务范围；ConversationConfig.instructions 规定当前职责和输出。conversation 创建时完成工具选择与入口收紧，固定实际有效工具的名称、描述、schema、顺序及提醒，后续请求 不重新筛选。
 
 固定知识放在输入前，动态经验和证据按出现顺序追加。新输入或阶段通常选择一次参考材料，沿原生成准备检查点保存并登记其上下文位置；后续请求 继续引用，必要的新增或失效说明加入尾部。材料不冒充用户输入或授权，旧依据不自动变成当前结论。程序仍检查权限、期限、阶段推进和输出，固定工具或缓存命中均不能替代执行检查。
 

@@ -22,7 +22,12 @@ class HttpAuditTests(unittest.IsolatedAsyncioTestCase):
             return True
 
         self.core = await create_agent_server(
-            data_dir=Path(self.temp.name), implementation_hash="a" * 64,
+            data_dir=Path(self.temp.name), implementation_hashes={channel.name: "a" * 64 for channel in [define_generation_channel(
+                name="text", version="1", generate={
+                    "model": "test/x",
+                    "instructions": "Answer", "sampling": {"maxOutputTokens": 50},
+                }, read_output=lambda text, _parsed=None: {"text": text},
+            )]},
             channels=[define_generation_channel(
                 name="text", version="1", generate={
                     "model": "test/x",

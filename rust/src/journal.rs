@@ -136,7 +136,11 @@ fn valid_json(value: &Value) -> bool {
     }
 }
 
-fn decode(bytes: &[u8], validate: Option<Validate>) -> Result<(Records, u64, usize)> {
+fn decode(
+    bytes: &[u8],
+    validate: Option<Validate>,
+    journal_path: &Path,
+) -> Result<(Records, u64, usize)> {
     let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
     let text = std::str::from_utf8(&bytes[..complete]).map_err(|_| corrupt())?;
     let mut records = Records::new();
@@ -166,7 +170,10 @@ fn decode(bytes: &[u8], validate: Option<Validate>) -> Result<(Records, u64, usi
                 if !valid_id(id) || !seen.insert(id.to_owned()) || !valid_json(value) {
                     return Err(corrupt());
                 }
-                candidate.insert(id.to_owned(), value.clone());
+                let folder = journal_path.parent().unwrap_or_else(|| Path::new("."));
+                let value =
+                    crate::native_codec::decode_value(folder, &candidate, id, value.clone())?;
+                candidate.insert(id.to_owned(), value);
             }
             if let Some(validate) = validate {
                 validate(&candidate, Some(&records)).map_err(|_| corrupt())?;
@@ -222,7 +229,7 @@ impl Journal {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(journal),
             Err(_) => return Err(storage_failure()),
         }
-        let (records, seq, _) = decode(&bytes, journal.validate)?;
+        let (records, seq, _) = decode(&bytes, journal.validate, &journal.path)?;
         journal.records = records;
         journal.seq = seq;
         Ok(journal)
@@ -256,7 +263,7 @@ impl Journal {
                 .map_err(|_| storage_failure())?;
             file.read_to_end(&mut bytes)
                 .map_err(|_| storage_failure())?;
-            let (records, seq, complete) = decode(&bytes, self.validate)?;
+            let (records, seq, complete) = decode(&bytes, self.validate, &self.path)?;
             if complete != bytes.len() {
                 file.set_len(complete as u64)
                     .map_err(|_| storage_failure())?;
@@ -308,7 +315,7 @@ impl Journal {
             validate(&candidate, Some(&self.records))?;
         }
         let next_seq = self.seq + 1;
-        let encoded = serde_json::to_vec(&json!({"version":1,"seq":next_seq,"changes":changes.iter().map(|(id,value)| json!({"id":id,"value":value})).collect::<Vec<_>>() }))
+        let encoded = serde_json::to_vec(&json!({"version":1,"seq":next_seq,"changes":changes.iter().map(|(id,value)| json!({"id":id,"value":crate::native_codec::encode_value(id, value)})).collect::<Vec<_>>() }))
             .map_err(|_| failure("invalid-json", 400))?;
         if encoded.len() + 1 > MAX_RECORD_BYTES {
             return Err(failure("record-too-large", 413));
@@ -482,7 +489,13 @@ mod partial_write_tests {
         });
         journal.file = Some(File::from(OwnedFd::from(writer)));
         let error = journal
-            .commit(vec![("partial".into(), json!("x".repeat(900_000)))])
+            .commit(vec![
+                ("partial".into(), json!("x".repeat(900_000))),
+                (
+                    "failure-details".into(),
+                    json!({"details":{"constraint":"material-read","conversationId":"conversation-a"}}),
+                ),
+            ])
             .unwrap_err();
         receiver.join().unwrap();
         assert_eq!(error.code, "storage-failed");
@@ -490,12 +503,14 @@ mod partial_write_tests {
         assert_eq!(journal.seq, 1);
         assert!(Arc::ptr_eq(&before.0, &journal.records.0));
         assert!(!journal.records.contains_key("partial"));
+        assert!(!journal.records.contains_key("failure-details"));
         assert!(fs::metadata(&path).unwrap().len() > complete_len);
         let _ = journal.close();
         let mut recovered = Journal::open(&path).unwrap();
         assert_eq!(recovered.seq, 1);
         assert_eq!(recovered.records["saved"], 1);
         assert!(!recovered.records.contains_key("partial"));
+        assert!(!recovered.records.contains_key("failure-details"));
         recovered.repair_tail().unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), complete_len);
         recovered.commit(vec![("after".into(), json!(2))]).unwrap();

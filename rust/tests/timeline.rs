@@ -184,19 +184,32 @@ async fn make(path: PathBuf, rt: Arc<Runtime>) -> AgentServer {
     let mut worker = role.clone();
     worker["tools"] = json!(["lookup"]);
     worker["end"] = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false});
-    let flow=define_workflow_channel(json!({"name":"flow","version":"1","tools":["lookup"],"roles":{"worker":worker,"finish":role},"limits":{"timeoutMs":30000}}),rt.clone()).unwrap();
+    let flow=define_workflow_channel(json!({"name":"flow","version":"1","tools":["lookup"],"configurations":{"worker":worker,"finish":role},"limits":{"timeoutMs":30000}}),rt.clone()).unwrap();
     let mut options = ServerOptions::new(
         path,
-        vec![chat, flow, toolchat],
+        vec![chat.clone(), flow.clone(), toolchat.clone()],
         vec![
             json!({"id":"model","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"test"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":128}]}),
         ],
-        "a".repeat(64),
+        std::collections::HashMap::from([
+            (
+                chat.config["name"].as_str().unwrap().to_owned(),
+                "a".repeat(64),
+            ),
+            (
+                flow.config["name"].as_str().unwrap().to_owned(),
+                "a".repeat(64),
+            ),
+            (
+                toolchat.config["name"].as_str().unwrap().to_owned(),
+                "a".repeat(64),
+            ),
+        ]),
         rt.clone(),
         rt.clone(),
     );
     options.protocol = rt.clone();
-    options.tools=vec![Tool::new(json!({"name":"lookup","description":"Lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}}),rt).unwrap()];
+    options.registered_tools=vec![Tool::new(json!({"name":"lookup","description":"Lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}}),rt).unwrap()];
     AgentServer::create(options).await.unwrap()
 }
 fn folder() -> PathBuf {
@@ -241,7 +254,7 @@ async fn immutable_forks_receipts_fixed_pages_and_restart() {
     let rt = Runtime::new();
     let server = make(path.clone(), rt.clone()).await;
     let session = server
-        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -389,7 +402,7 @@ async fn workflow_checkpoint_continues_without_parse_initial_or_child_reexecutio
     let rt = Runtime::new();
     let server = make(path.clone(), rt.clone()).await;
     let session = server
-        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("flow", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let a = branch(&session).await;
@@ -490,11 +503,11 @@ async fn cold_replay_rejects_forged_active_point_and_foreign_point_is_not_found(
     let rt = Runtime::new();
     let server = make(path.clone(), rt.clone()).await;
     let session = server
-        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let other = server
-        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let foreign = other
@@ -572,7 +585,7 @@ async fn source_authorization_excludes_sibling_suffix_but_retains_shared_tools()
     let rt = Runtime::new();
     let server = make(path.clone(), rt.clone()).await;
     let session = server
-        .create_session("toolchat", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("toolchat", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -723,7 +736,7 @@ async fn cancellation_authorized_before_switch_cannot_stop_new_branch() {
     let rt = Runtime::new();
     let server = make(path.clone(), rt.clone()).await;
     let session = server
-        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     submit(&session, "done", "first")
@@ -776,7 +789,7 @@ async fn cold_replay_rejects_a_receipt_with_missing_operation_parameters() {
     let rt = Runtime::new();
     let server = make(path.clone(), rt.clone()).await;
     let session = server
-        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let point = session
@@ -841,7 +854,7 @@ async fn rewind_requires_target_read_even_without_tool_dependencies() {
     let rt = Runtime::new();
     let server = make(path.clone(), rt.clone()).await;
     let session = server
-        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner())
+        .create_session("chat", &uuid::Uuid::new_v4().to_string(), owner(), None)
         .await
         .unwrap();
     let before = branch(&session).await;

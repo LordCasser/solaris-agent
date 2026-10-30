@@ -1,4 +1,4 @@
-import type { ProviderProtocol, ModelEvent, ModelPayload, ModelRequest, ModelResult, ModelToolCall, Usage, UsageField } from './types.js';
+import type { ProviderProtocol, ModelEvent, ModelPayload, ModelRequest, ModelResult, ModelToolCall, Usage, UsageField, ContentBlock } from './types.js';
 import { ModelError, usage } from './util.js';
 
 function normalized(raw: Record<string, any>): Usage {
@@ -26,10 +26,12 @@ function wireInput(payload: ModelPayload) {
     if (message.role === 'tool') return { role: 'tool', tool_call_id: message.callId, content: message.content };
     if (message.role === 'assistant' && message.toolCalls?.length) return {
       role: 'assistant', content: message.content,
+      ...(message.blocks?.some(block=>block.type==='reasoning')?{reasoning_content:message.blocks.filter(block=>block.type==='reasoning').map(block=>block.text).join('')}:{ }),
       tool_calls: message.toolCalls.map(call => ({
         id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments },
       })),
     };
+    if(message.role==='assistant'&&message.blocks?.some(block=>block.type==='reasoning'))return {role:'assistant',content:message.content,reasoning_content:message.blocks.filter(block=>block.type==='reasoning').map(block=>block.text).join('')};
     return { role: message.role, content: message.content };
   });
   const tools=payload.tools?.map(tool => ({
@@ -111,7 +113,8 @@ export const chatCompletions: ProviderProtocol = {
     }
     if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) throw new ModelError('invalid-stream');
     const reader=response.body.getReader(), decoder=new TextDecoder('utf-8',{fatal:true});
-    let buffer='', total=0, text='', finish: ModelResult['stop']|undefined, done=false, sawTools=false, sawLegacyFunctionCall=false;
+    let buffer='', total=0, text='', blocks:ContentBlock[]=[], finish: ModelResult['stop']|undefined, done=false, sawTools=false, sawLegacyFunctionCall=false;
+    const appendContent=(kind:ContentBlock['type'],value:string)=>{if(!value)return;const last=blocks.at(-1);if(last?.type===kind)last.text+=value;else blocks.push({type:kind,text:value});};
     const toolCalls = new Map<number, PartialToolCall>();
     let finalUsage: Usage|undefined,finalFields:UsageField[]=[];
     try {
@@ -153,7 +156,13 @@ export const chatCompletions: ProviderProtocol = {
             if(choice.delta?.content!==undefined && choice.delta.content!==null) {
               if(typeof choice.delta.content!=='string')throw new ModelError('invalid-stream');
               text+=choice.delta.content;
-              if(choice.delta.content)yield {type:'delta',text:choice.delta.content};
+              appendContent('text',choice.delta.content);
+              if(choice.delta.content)yield {type:'delta',kind:'text',text:choice.delta.content};
+            }
+            if(choice.delta?.reasoning_content!==undefined&&choice.delta.reasoning_content!==null){
+              if(typeof choice.delta.reasoning_content!=='string')throw new ModelError('invalid-stream');
+              appendContent('reasoning',choice.delta.reasoning_content);
+              if(choice.delta.reasoning_content)yield {type:'delta',kind:'reasoning',text:choice.delta.reasoning_content};
             }
             if(choice.finish_reason!==null && choice.finish_reason!==undefined) {
               if(!['stop','tool_calls','function_call','length'].includes(choice.finish_reason))throw new ModelError('unsupported-finish-reason');
@@ -165,7 +174,7 @@ export const chatCompletions: ProviderProtocol = {
       if(!done || !finish || buffer.trim())throw new ModelError('incomplete-stream',true);
       const completedCalls = finish === 'length' || sawLegacyFunctionCall ? [] : completeToolCalls(toolCalls);
       yield {
-        type:'result', text,
+        type:'result', text, ...(blocks.length?{blocks}:{}),
         stop: finish === 'length' ? 'length' : sawTools ? 'tools' : finish,
         ...(completedCalls.length ? { toolCalls: completedCalls } : {}),
         ...(finalUsage?{usage:finalUsage,finalFields}:{}),

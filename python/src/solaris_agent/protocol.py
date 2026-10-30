@@ -16,15 +16,18 @@ def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
     messages = []
     for message in payload["messages"]:
         role = message["role"]
+        reasoning = "".join(block["text"] for block in message.get("blocks", [])
+                            if block.get("type") == "reasoning")
+        reasoning_field = {"reasoning_content": reasoning} if role == "assistant" and reasoning else {}
         if role == "tool":
             messages.append({"role": "tool", "tool_call_id": message["callId"], "content": message["content"]})
         elif role == "assistant" and message.get("toolCalls"):
             messages.append({
-                "role": "assistant", "content": message["content"],
+                "role": "assistant", "content": message["content"], **reasoning_field,
                 "tool_calls": [{"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": call["arguments"]}} for call in message["toolCalls"]],
             })
         else:
-            messages.append({"role": role, "content": message["content"]})
+            messages.append({"role": role, "content": message["content"], **reasoning_field})
     result: dict[str, Any] = {"messages": messages}
     if payload.get("tools") is not None:
         result["tools"] = [{"type": "function", "function": {"name": tool["name"], "description": tool["description"], "parameters": tool["parameters"]}} for tool in payload["tools"]]
@@ -169,6 +172,7 @@ class ChatCompletions:
                 buffer = ""
                 total = 0
                 text = ""
+                blocks = []
                 finish = None
                 done = False
                 saw_tools = False
@@ -237,7 +241,23 @@ class ChatCompletions:
                                     raise _invalid_stream()
                                 text += content
                                 if content:
-                                    yield {"type": "delta", "text": content}
+                                    block_index = len(blocks)-1 if blocks and blocks[-1]["type"] == "text" else len(blocks)
+                                    if block_index == len(blocks):
+                                        blocks.append({"type": "text", "text": content})
+                                    else:
+                                        blocks[block_index]["text"] += content
+                                    yield {"type": "delta", "kind": "text", "blockIndex": block_index, "text": content}
+                            reasoning = delta.get("reasoning_content")
+                            if reasoning is not None:
+                                if not isinstance(reasoning, str):
+                                    raise _invalid_stream()
+                                if reasoning:
+                                    block_index = len(blocks)-1 if blocks and blocks[-1]["type"] == "reasoning" else len(blocks)
+                                    if block_index == len(blocks):
+                                        blocks.append({"type": "reasoning", "text": reasoning})
+                                    else:
+                                        blocks[block_index]["text"] += reasoning
+                                    yield {"type": "delta", "kind": "reasoning", "blockIndex": block_index, "text": reasoning}
                             reason = choice.get("finish_reason")
                             if reason is not None:
                                 if reason not in ("stop", "tool_calls", "function_call", "length"):
@@ -251,7 +271,7 @@ class ChatCompletions:
                 if not done or not finish or buffer.strip():
                     raise ModelError("incomplete-stream", True)
                 completed = [] if finish == "length" or saw_legacy_function_call else _complete_tool_calls(calls)
-                result = {"type": "result", "text": text,
+                result = {"type": "result", "text": text, "blocks": blocks,
                           "stop": "length" if finish == "length" else "tools" if saw_tools else finish}
                 if completed:
                     result["toolCalls"] = completed

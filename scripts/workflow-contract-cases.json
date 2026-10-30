@@ -32,7 +32,7 @@
           "loaded": true
         }
       },
-      "modelTools": []
+      "tools": []
     },
     "expected": {
       "status": "completed",

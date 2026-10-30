@@ -72,7 +72,7 @@ async def server_for(data_dir, skills_root, protocol):
         data_dir=data_dir,
         channels=[channel(skills_root)],
         providers=[PROVIDER],
-        implementation_hash=IMPLEMENTATION_HASH,
+        implementation_hashes={channel.name: IMPLEMENTATION_HASH for channel in [channel(skills_root)]},
         authorize=lambda _access: True,
         resolve_credential=lambda _owner, _reference: "fixture-secret",
         protocol=protocol,
@@ -142,7 +142,7 @@ async def run_budget_cases(temp):
     model_channel = budget_channel(model_skills, model_calls=8)
     model_server = await create_agent_server(
         data_dir=model_dir, channels=[model_channel], providers=[PROVIDER],
-        implementation_hash=IMPLEMENTATION_HASH, authorize=lambda _access: True,
+        implementation_hashes={channel.name: IMPLEMENTATION_HASH for channel in [model_channel]}, authorize=lambda _access: True,
         resolve_credential=lambda _owner, _reference: "fixture-secret", protocol=ModelBudgetProtocol(),
         max_concurrent_requests=4,
     )
@@ -156,7 +156,7 @@ async def run_budget_cases(temp):
     await model_server.close()
     model_server = await create_agent_server(
         data_dir=model_dir, channels=[model_channel], providers=[PROVIDER],
-        implementation_hash=IMPLEMENTATION_HASH, authorize=lambda _access: True,
+        implementation_hashes={channel.name: IMPLEMENTATION_HASH for channel in [model_channel]}, authorize=lambda _access: True,
         resolve_credential=lambda _owner, _reference: "fixture-secret", protocol=ModelBudgetProtocol(),
         max_concurrent_requests=4,
     )
@@ -180,11 +180,8 @@ async def run_budget_cases(temp):
         return {"data": "should not execute"}
 
     query_tool = define_tool(name="query", description="Query external data", parameters={"type": "object"}, execute=query)
-    tool_calls = []
-
     class ToolBudgetProtocol:
         async def stream(self, request):
-            tool_calls.append(request["payload"])
             system = request["payload"]["messages"][0]["content"]
             if "PARENT" in system:
                 yield response(tool_call("conversation_create", {"key": "child", "target": "worker", "material": "work"}, "create-child"))
@@ -195,8 +192,8 @@ async def run_budget_cases(temp):
 
     tool_channel = budget_channel(tool_skills, tool_calls=8, tools=["query"])
     tool_server = await create_agent_server(
-        data_dir=tool_dir, channels=[tool_channel], providers=[PROVIDER], tools=[query_tool],
-        implementation_hash=IMPLEMENTATION_HASH, authorize=lambda _access: True,
+        data_dir=tool_dir, channels=[tool_channel], providers=[PROVIDER], registered_tools=[query_tool],
+        implementation_hashes={channel.name: IMPLEMENTATION_HASH for channel in [tool_channel]}, authorize=lambda _access: True,
         resolve_credential=lambda _owner, _reference: "fixture-secret", protocol=ToolBudgetProtocol(),
     )
     tool_session_id = str(uuid4())
@@ -204,17 +201,21 @@ async def run_budget_cases(temp):
     tool_branch = (await tool_session.view())["branch"]["branchId"]
     await tool_session.configure(values={"limits": {"maxToolCalls": 1}}, branch_id=tool_branch)
     tool_result = await (await tool_session.submit(branch_id=tool_branch, request_id="tool-budget", content="run")).wait()
-    tool_status = await tool_session.find_input("tool-budget")
-    tool_attempts = len(tool_calls)
+    tool_status = {key: value for key, value in (await tool_session.find_input("tool-budget")).items()
+                   if key != "commitSeq"}
+    tool_attempts = (await tool_session.usage(request_id="tool-budget"))["totals"]["attempts"]
     await tool_server.close()
     tool_server = await create_agent_server(
-        data_dir=tool_dir, channels=[tool_channel], providers=[PROVIDER], tools=[query_tool],
-        implementation_hash=IMPLEMENTATION_HASH, authorize=lambda _access: True,
+        data_dir=tool_dir, channels=[tool_channel], providers=[PROVIDER], registered_tools=[query_tool],
+        implementation_hashes={channel.name: IMPLEMENTATION_HASH for channel in [tool_channel]}, authorize=lambda _access: True,
         resolve_credential=lambda _owner, _reference: "fixture-secret", protocol=ToolBudgetProtocol(),
     )
     restored_tool = await tool_server.open_session(channel="budget", session_id=tool_session_id, principal=PRINCIPAL)
-    restored_tool_status = await restored_tool.find_input("tool-budget")
+    restored_tool_status = {key: value for key, value in (await restored_tool.find_input("tool-budget")).items()
+                            if key != "commitSeq"}
     restored_tool_usage = await restored_tool.usage(request_id="tool-budget")
+    # commitSeq is a current journal watermark, and stream invocations may lag
+    # a persisted attempt if a concurrent budget stop wins before stream starts.
     tool_cold_stable = (tool_status == restored_tool_status and tool_result["status"] == "failed"
                         and tool_result["code"] == "tool-call-limit" and external_calls == 0
                         and restored_tool_usage["totals"]["attempts"] == tool_attempts)
@@ -252,7 +253,7 @@ async def run_admission_race(temp, skills_root):
     race_channel = channel(skills_root)
     race_server = await create_agent_server(
         data_dir=data_dir, channels=[race_channel], providers=[PROVIDER],
-        implementation_hash=IMPLEMENTATION_HASH, authorize=authorize,
+        implementation_hashes={channel.name: IMPLEMENTATION_HASH for channel in [race_channel]}, authorize=authorize,
         resolve_credential=lambda _owner, _reference: "fixture-secret", protocol=RaceProtocol(),
     )
     session_id = str(uuid4())
@@ -285,7 +286,7 @@ async def run_admission_race(temp, skills_root):
 
     restored_server = await create_agent_server(
         data_dir=data_dir, channels=[race_channel], providers=[PROVIDER],
-        implementation_hash=IMPLEMENTATION_HASH, authorize=lambda _access: True,
+        implementation_hashes={channel.name: IMPLEMENTATION_HASH for channel in [race_channel]}, authorize=lambda _access: True,
         resolve_credential=lambda _owner, _reference: "fixture-secret", protocol=RaceProtocol(),
     )
     restored = await restored_server.open_session(channel="chat", session_id=session_id, principal=PRINCIPAL)

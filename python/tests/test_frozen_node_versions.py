@@ -33,7 +33,8 @@ def adopted_log(tmp_path):
             async with stored.storage:
                 await stored.commit([dict(id="request:summary", value=summary), dict(id="compaction:span", value=span),
                     dict(id="request:replacement", value=replacement), dict(id="conversation:main", value={**conversation, "compaction": "span"})])
-            return stored.journal.path.read_bytes(), deepcopy(stored.records["request:replacement"]["payload"]), span
+            artifacts = [(path.name, path.read_bytes()) for path in (stored.folder / "artifacts").glob("*.json")]
+            return stored.journal.path.read_bytes(), deepcopy(stored.records["request:replacement"]["payload"]), span, artifacts
         finally:
             await core.close()
     return asyncio.run(build())
@@ -43,12 +44,20 @@ def adopted_log(tmp_path):
 def journal(tmp_path, adopted_log, request):
     path = tmp_path / "main.jsonl"
     path.write_bytes(adopted_log[0])
+    _copy_artifacts(path, adopted_log[3])
     journal = Journal(path, _validate, validate_candidate=validator() if request.param else None)
     journal.repair_tail()
     try:
         yield journal
     finally:
         journal.close()
+
+
+def _copy_artifacts(path, artifacts):
+    artifact_dir = path.parent / "artifacts"
+    artifact_dir.mkdir(exist_ok=True)
+    for name, data in artifacts:
+        (artifact_dir / name).write_bytes(data)
 
 
 def repeated_batch(journal, payload, span, extra):
@@ -63,7 +72,7 @@ def repeated_batch(journal, payload, span, extra):
 
 @pytest.mark.parametrize("extra", ["none", "control", "valid-span", "invalid-span"])
 def test_existing_head_is_rejected_before_any_snapshot_or_log_publication(journal, adopted_log, extra):
-    _, payload, span = adopted_log
+    _, payload, span, _ = adopted_log
     head = payload["history"]["head"]
     version = journal.records.indexes.versions[head]
     snapshot = journal.records.copy()
@@ -83,7 +92,7 @@ def test_existing_head_is_rejected_before_any_snapshot_or_log_publication(journa
 
 
 def test_changed_existing_node_is_also_rejected_without_append(journal, adopted_log):
-    _, payload, span = adopted_log
+    _, payload, span, _ = adopted_log
     changes = repeated_batch(journal, payload, span, "control")
     changes[0]["value"]["depth"] += 1
     root, saved, seq = journal.records.root, journal.path.read_bytes(), journal.seq
@@ -95,9 +104,10 @@ def test_changed_existing_node_is_also_rejected_without_append(journal, adopted_
 
 @pytest.mark.parametrize("extra", ["none", "control", "valid-span", "invalid-span"])
 def test_independent_cold_replay_rejects_same_head_even_with_a_later_complete_tail(tmp_path, adopted_log, extra):
-    data, payload, span = adopted_log
+    data, payload, span, artifacts = adopted_log
     path = tmp_path / "forged.jsonl"
     path.write_bytes(data)
+    _copy_artifacts(path, artifacts)
     source = Journal(path, _validate)
     changes = repeated_batch(source, payload, span, extra)
     rows = [dict(version=1, seq=source.seq+1, changes=changes),
@@ -126,7 +136,7 @@ def next_batch(journal):
 
 @pytest.mark.parametrize("failure", [None, "partial", "complete"], ids=["success", "partial-write", "complete-write-lost-receipt"])
 def test_new_head_preserves_old_birth_root_and_only_publishes_confirmed_versions(journal, adopted_log, failure):
-    _, payload, _ = adopted_log
+    _, payload, _, _ = adopted_log
     head = payload["history"]["head"]
     old_version = journal.records.indexes.versions[head]
     snapshot, original_seq = journal.records.copy(), journal.seq
@@ -167,7 +177,7 @@ def test_new_head_preserves_old_birth_root_and_only_publishes_confirmed_versions
 
 
 def test_bad_sibling_record_cannot_publish_a_new_candidate_version(journal, adopted_log):
-    _, payload, _ = adopted_log
+    _, payload, _, _ = adopted_log
     changes = next_batch(journal)
     item = deepcopy(journal.records["input:a"])
     item["deadlineAt"] = item["acceptedAt"]-1

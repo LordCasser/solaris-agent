@@ -38,21 +38,25 @@ async def run(value):
 
     tool = define_tool(name="lookup", description="lookup", parameters={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False}, execute=execute)
     role = {"model": "model/text", "instructions": "Investigate.",
-            "sampling": {"maxOutputTokens": 128}, "tools": ["lookup"], "modelTools": value.get("modelTools", ["lookup"])}
+            "sampling": {"maxOutputTokens": 128}, "tools": ["lookup"]}
     if value.get("endSchema") is not None:
         role["end"] = value["endSchema"]
-    definition = define_workflow_channel(name="workflow", version="1", tools=["lookup"], roles={"analyst": role}, initial=lambda _: {}, advance=advance, read_output=lambda text, _: json.loads(text), limits=value.get("limits", {}))
+    declaration = {"conversations": {"analyst": {"tools": ["lookup"]}}} if "tools" in value else None
+    definition = define_workflow_channel(name="workflow", version="1", tools=["lookup"], configurations={"analyst": role}, initial=lambda _: {}, advance=advance, read_output=lambda text, _: json.loads(text), limits=value.get("limits", {}), configuration=declaration)
     provider = {"id": "model", "type": "chat-completions", "baseUrl": "https://example.invalid/v1", "auth": {"scheme": "bearer", "credentialRef": "key"}, "models": [{"id": "text", "contextTokens": 100000, "maxOutputTokens": 128}]}
     def authorize(access):
         return not (value.get("denyEnd") and access["action"] == "tool" and access.get("tool", {}).get("name") == "end")
     async def open_core(directory):
-        return await create_agent_server(data_dir=directory, channels=[definition], providers=[provider], tools=[tool], implementation_hash="f"*64, authorize=authorize, resolve_credential=lambda *_: "key", protocol=Model())
+        return await create_agent_server(data_dir=directory, channels=[definition], providers=[provider], registered_tools=[tool], implementation_hashes={channel.name: "f"*64 for channel in [definition]}, authorize=authorize, resolve_credential=lambda *_: "key", protocol=Model())
     with tempfile.TemporaryDirectory(prefix="solaris-workflow-contract-") as directory:
         core = await open_core(directory)
         handle = await core.create_session(channel="workflow", session_id=str(uuid4()), principal=owner)
+        branch_id = (await handle.view()).get("branch", {}).get("branchId")
+        if "tools" in value:
+            await handle.configure(values={"conversations": {"analyst": {"tools": value["tools"]}}}, branch_id=branch_id)
         sid = handle.session_id
         try:
-            result = await (await handle.submit(branch_id=(await handle.view()).get("branch", {}).get("branchId"), request_id="run", content="task")).wait()
+            result = await (await handle.submit(branch_id=branch_id, request_id="run", content="task")).wait()
             before = model_calls
             facts = await handle.tool_facts(investigation_ref, request_id="run") if investigation_ref else None
             output = dict(status=result["status"], modelCalls=model_calls, toolExecutions=tool_executions,

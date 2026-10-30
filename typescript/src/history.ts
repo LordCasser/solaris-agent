@@ -5,7 +5,7 @@ import { ServiceError, validSession } from './util.js';
 import type { ToolCall } from './session-records.js';
 import { RecordTree } from './record-tree.js';
 
-export type StoredMessage = ModelMessage & {messageId?:string;turnId?:string;callRefs?:string[];position?:PublicMessage['position'];senderConversationId?:string};
+export type StoredMessage = ModelMessage & {messageId?:string;turnId?:string;callRefs?:string[];position?:PublicMessage['position'];senderConversationId?:string;responseRef?:string};
 export type History = {id:string;count:number;ref?:string;notes?:{before:number;content:string}[];compaction?:string;prefix?:{count:number;messages:ModelMessage[]}};
 export type StoredPayload = Omit<ModelPayload,'messages'> & {history:History};
 export type Compaction = {source:string;summary:string;historyId:string;historyRef?:string;fromMessage?:string;toMessage?:string;from:number;to:number;previous?:string;replacement?:string};
@@ -120,7 +120,7 @@ export function projectHistory(records:ReadonlyMap<string,unknown>,history:Histo
   const compact=history.compaction?records.get(`compaction:${history.compaction}`) as Compaction|undefined:undefined;
   if(history.compaction&&(!compact?.replacement||compact.historyId!==history.id||compact.from<0||compact.to>history.count||compact.to<=compact.from))throw new ServiceError('corrupt-session',503);
   historyRange(records,history,from,to);
-  const emit=(begin:number,end:number)=>{for(const {index:position,message:stored} of historyRange(records,history,begin,end)){const content=notes.get(position);if(content!==undefined)messages.push({role:'system',content});const {messageId:_id,turnId:_turn,position:_position,callRefs:_refs,senderConversationId:_sender,...message}=stored;messages.push(message);}};
+  const emit=(begin:number,end:number)=>{for(const {index:position,message:stored} of historyRange(records,history,begin,end)){const content=notes.get(position);if(content!==undefined)messages.push({role:'system',content});const {messageId:_id,turnId:_turn,position:_position,callRefs:_refs,senderConversationId:_sender,responseRef:_responseRef,...message}=stored;messages.push(message);}};
   if(compact&&compact.to>from&&compact.from<to){
     if(compact.from<from||compact.to>to)throw new ServiceError('corrupt-session',503);
     emit(from,compact.from);messages.push(...summaryMessages(records,compact));emit(compact.to,to);

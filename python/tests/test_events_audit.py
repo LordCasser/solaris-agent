@@ -64,7 +64,12 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
             return {"ok": True}
 
         self.core = await within(create_agent_server(
-            data_dir=Path(self.temp.name), implementation_hash="a" * 64,
+            data_dir=Path(self.temp.name), implementation_hashes={channel.name: "a" * 64 for channel in [define_interactive_channel(
+                name="chat", version="1", tools=["query"],
+                conversation={"model": "model/text",
+                              "instructions": "Answer the user.", "sampling": {"maxOutputTokens": 64},
+                              "tools": ["query"]},
+            )]},
             channels=[define_interactive_channel(
                 name="chat", version="1", tools=["query"],
                 conversation={"model": "model/text",
@@ -72,7 +77,7 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
                               "tools": ["query"]},
             )], providers=[PROVIDER], authorize=authorize,
             resolve_credential=lambda _principal, _ref: "secret", protocol=type("Protocol", (), {"stream": staticmethod(stream)})(),
-            tools=[define_tool(
+            registered_tools=[define_tool(
                 name="query", description="Query records.",
                 parameters={"type": "object", "properties": {"token": {"type": "string"}}, "required": ["token"]},
                 execute=execute, replay="safe", sources=["records"],

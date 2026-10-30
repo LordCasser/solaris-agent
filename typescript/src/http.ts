@@ -32,7 +32,7 @@ export function createHttpServer(core: AgentServer, authenticate: (request: Inco
       if(parts[0]!=='channels'||parts[2]!=='sessions'||parts.length<3||parts.length>7)throw new ServiceError('not-found',404);
       const channel=parts[1],sessionId=parts[3],resource=parts[4],requestId=parts[5],events=parts[6];
       const method=request.method??'GET';
-      const allowed = !sessionId ? ['GET'] : !resource ? ['GET','PUT'] : resource==='inputs' && !requestId ? ['GET','POST'] : resource==='inputs' && requestId && (!events||events==='events') ? ['GET'] : (resource==='messages'||resource==='safe-points'||resource==='usage') && !requestId ? ['GET'] : resource==='configuration'&&!requestId?['GET','PUT'] : resource==='rewinds'&&!requestId?['POST'] : resource==='cancellations' && !requestId ? ['POST'] : [];
+      const allowed = !sessionId ? ['GET'] : !resource ? ['GET','PUT','DELETE'] : resource==='inputs' && !requestId ? ['GET','POST'] : resource==='inputs' && requestId && (!events||events==='events') ? ['GET'] : resource==='responses'&&requestId&&!events?['GET'] : resource==='context'&&!requestId?['GET'] : (resource==='messages'||resource==='safe-points'||resource==='usage'||resource==='activity'||resource==='events') && !requestId ? ['GET'] : resource==='configuration'&&!requestId?['GET','PUT'] : resource==='rewinds'&&!requestId?['POST'] : resource==='rebind'&&!requestId?['POST'] : resource==='cancellations' && !requestId ? ['POST'] : [];
       if(!allowed.length)throw new ServiceError('not-found',404);
       if(!allowed.includes(method)){response.setHeader('Allow',allowed.join(', '));throw new ServiceError('method-not-allowed',405);}
       if(!sessionId) {
@@ -40,12 +40,16 @@ export function createHttpServer(core: AgentServer, authenticate: (request: Inco
         send(response,200,await core.listSessions({channel,principal,...(limit!==undefined?{limit}:{}),...(url.searchParams.has('cursor')?{cursor:url.searchParams.get('cursor')!}:{})}));return;
       }
       if(method==='PUT'&&!resource) {
-        keys(await body(request),[]);
-        const session=await core.createSession({channel,sessionId,principal});
+        const value=await body(request);keys(value,['metadata']);
+        if(Object.hasOwn(value,'metadata')&&(!value.metadata||typeof value.metadata!=='object'||Array.isArray(value.metadata)))throw new ServiceError('invalid-metadata');
+        const session=await core.createSession({channel,sessionId,principal,...(Object.hasOwn(value,'metadata')?{metadata:value.metadata as {[key:string]:Json}}:{})});
         if(session.created)response.setHeader('Location',url.pathname);
         send(response,session.created?201:200,await session.view());return;
       }
-      const session=await core.openSession({channel,sessionId,principal,...(resource==='cancellations'?{access:'cancel' as const}:resource==='configuration'&&method==='PUT'?{access:'configure' as const}:{})});
+      if(method==='DELETE'&&!resource) {
+        await core.deleteSession({channel,sessionId,principal});response.writeHead(204,{'cache-control':'no-store'}).end();return;
+      }
+      const session=await core.openSession({channel,sessionId,principal,...(resource==='cancellations'?{access:'cancel' as const}:resource==='configuration'&&method==='PUT'||resource==='rebind'?{access:'configure' as const}:{})});
       if(!resource){send(response,200,await session.view());return;}
       if(resource==='configuration') {
         if(url.searchParams.size)throw new ServiceError('invalid-configuration');
@@ -54,11 +58,52 @@ export function createHttpServer(core: AgentServer, authenticate: (request: Inco
         if(Object.keys(value).some(key=>!['values','branchId'].includes(key))||!Object.hasOwn(value,'values'))throw new ServiceError('invalid-configuration');
         send(response,200,await session.configure(value as {values:import('./types.js').ConfigurationValues;branchId?:string}));return;
       }
+      if(resource==='rebind') {
+        if(url.searchParams.size)throw new ServiceError('invalid-rebind');
+        const value=await body(request);keys(value,['expectedHead','implementationHash']);const expected=object(value.expectedHead);keys(expected,['branchId','head']);
+        if(typeof expected.branchId!=='string'||typeof expected.head!=='string'||typeof value.implementationHash!=='string')throw new ServiceError('invalid-rebind');
+        send(response,200,await session.rebind({expectedHead:{branchId:expected.branchId,head:expected.head},implementationHash:value.implementationHash}));return;
+      }
       if(resource==='usage') {
         if([...url.searchParams.keys()].some(key=>!['requestId','investigationRef'].includes(key))||['requestId','investigationRef'].some(key=>url.searchParams.getAll(key).length>1))throw new ServiceError('invalid-usage-scope');
         if(!sameIdentity(await identity(request),principal))throw new ServiceError('forbidden',403);
         const result=await session.usage(Object.fromEntries(url.searchParams));
         send(response,200,result);return;
+      }
+      if(resource==='activity') {
+        if([...url.searchParams.keys()].some(key=>key!=='conversationId')||url.searchParams.getAll('conversationId').length>1)throw new ServiceError('invalid-activity-scope');
+        send(response,200,await session.activity(url.searchParams.has('conversationId')?{conversationId:url.searchParams.get('conversationId')!}:{}));return;
+      }
+      if(resource==='responses'&&requestId) {
+        if(url.searchParams.size)throw new ServiceError('invalid-response-scope');
+        send(response,200,await session.response(requestId));return;
+      }
+      if(resource==='context') {
+        if([...url.searchParams.keys()].some(key=>key!=='requestRef')||url.searchParams.getAll('requestRef').length!==1||!url.searchParams.get('requestRef'))throw new ServiceError('invalid-context-scope');
+        send(response,200,await session.context(url.searchParams.get('requestRef')!));return;
+      }
+      if(resource==='events') {
+        if([...url.searchParams.keys()].some(key=>key!=='conversationId')||url.searchParams.getAll('conversationId').length>1)throw new ServiceError('invalid-activity-scope');
+        const conversationId=url.searchParams.get('conversationId')??undefined;
+        // Authenticate the complete initial projection before committing SSE headers.
+        await session.activity(conversationId===undefined?{}:{conversationId});
+        const controller=new AbortController(),close=()=>controller.abort(new ServiceError('observation-closed',503));
+        response.once('close',close);let writing=Promise.resolve(),heartbeatPending=false;
+        const write=(event:import('./types.js').SessionActivityEvent)=>{
+          const next=writing.then(async()=>{
+            const current=await identity(request,controller.signal);if(!sameIdentity(current,principal))throw new ServiceError('forbidden',403);
+            await session.activity(conversationId===undefined?{}:{conversationId});controller.signal.throwIfAborted();
+            if(!response.headersSent)response.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-store','x-accel-buffering':'no'});
+            if(!response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`))await bounded(signal=>once(response,'drain',{signal}),5000,controller.signal);
+          });writing=next.catch(()=>{close();});return next;
+        };
+        const heartbeat=setInterval(()=>{
+          if(!response.headersSent||response.writableEnded||controller.signal.aborted||heartbeatPending)return;
+          heartbeatPending=true;void writing.then(async()=>{const current=await identity(request,controller.signal);if(!sameIdentity(current,principal))throw new ServiceError('forbidden',403);await session.activity(conversationId===undefined?{}:{conversationId});controller.signal.throwIfAborted();if(!response.write(': keep-alive\n\n'))await bounded(signal=>once(response,'drain',{signal}),5000,controller.signal);}).catch(()=>{if(!response.writableEnded)response.destroy();}).finally(()=>{heartbeatPending=false;});
+        },15_000);
+        try {for await(const event of session.watch({...(conversationId===undefined?{}:{conversationId}),signal:controller.signal}))await write(event);response.end();}
+        finally {clearInterval(heartbeat);controller.abort();response.off('close',close);}
+        return;
       }
       if(resource==='cancellations') {
         const value=await body(request);keys(value,['turnId','branchId']);
@@ -124,7 +169,7 @@ export function createHttpServer(core: AgentServer, authenticate: (request: Inco
     })().catch(error=>{
       if(response.headersSent){response.destroy();return;}
       const safe=error instanceof ServiceError?error:new ServiceError('internal-error',500);
-      if(!response.destroyed)send(response,safe.status,{error:{code:safe.code,message:safe.code}});
+      if(!response.destroyed)send(response,safe.status,{error:{code:safe.code,message:safe.code,...(safe.details?{details:safe.details}:{})}});
     });
   });
 }

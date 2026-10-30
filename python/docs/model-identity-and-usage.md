@@ -8,7 +8,7 @@
 providers = [{"id": "gateway", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
               "auth": {"scheme": "bearer", "credentialRef": "key"},
               "models": [{"id": "org/analysis", "wireModelId": "wire-name", "contextTokens": 8192, "maxOutputTokens": 512}]}]
-role = {"model": "gateway/org/analysis", "instructions": "Answer.", "sampling": {"maxOutputTokens": 128}}
+configuration = {"model": "gateway/org/analysis", "instructions": "Answer.", "sampling": {"maxOutputTokens": 128}}
 # create_agent_server(..., providers=providers)
 ```
 
@@ -30,6 +30,10 @@ result = await session.usage(request_id="input", investigation_ref=child["ref"])
 返回 `{scope,snapshot,totals,byModel,byPurpose}`，Metric/cache 的 null/零/覆盖率直接沿根合同。查询在 lock 内只捕获完整 root/seq，之后两次基础 owner/read 授权，sources=[] 且无 model；不借正文授权，不要求旧业务可运行。HTTP `/usage` 复用公开 open_session 基础预检与同一方法，未知参数或缺调查 requestId 为 400，范围不存在为 404，计量求和溢出为 503。查询不读附件、不修尾、不 resume。
 
 当前完整表保留所有物理分支及 loop 各轮；输入/调查/摘要从原 request owner/summaryFor 定位，不按当前对话别名猜。临时 requestRef 表只用于一次投影，热提交通过已有 treap 的 `@request` 引用定位，不存计量或 scope 副本。相关失败、包消费及受控范围见 [validation](validation.md)。原模型配置和 usageFinal 日志离线保留，不默认迁移或推断缺失身份/确认。
+
+## 单次 request 上下文预算
+
+`await session.context(request_ref)` 与 HTTP `GET /channels/:channel/sessions/:sid/context?requestRef=...` 查询某个已冻结 request 的预算，不要求模型结果已完成。返回 `contextTokens`、保存的 `estimatedInputTokens`、冻结 payload 的 `reservedOutputTokens`、该 request 原 binding 的 `headroomTokens`，以及 `max(0, contextTokens - estimatedInputTokens - reservedOutputTokens - headroomTokens)`。任何计算项未知时 `remainingInputTokens` 为 `null`。estimate 是冻结 wire JSON 的 UTF-8 字节数除以 3 向上取整得到的预算估值，不是 provider usage；查询不调用模型、不压缩、不写 Journal。旧 branch、rebind 前的 request、summary 和 replacement request 均按各自 requestRef/input/binding 读取。未知 ref 返回 `request-not-found`，HTTP 缺失、重复或空 `requestRef` 返回 `invalid-context-scope`。
 
 
 ## 父子 conversation 计量

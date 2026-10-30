@@ -90,7 +90,7 @@ def test_grouping_uses_selected_model_and_purpose_and_checks_overflow():
 
 async def server(directory, stream, authorize=lambda _: True, *, channels=None, providers=None):
     channel = define_generation_channel(name="gen", version="1", generate={**ROLE, "sampling": {"maxOutputTokens": 32}}, read_output=lambda text, _: text)
-    return await create_agent_server(data_dir=directory, channels=channels or [channel], providers=providers or [PROVIDER], implementation_hash=HASH,
+    return await create_agent_server(data_dir=directory, channels=channels or [channel], providers=providers or [PROVIDER], implementation_hashes={channel.name: HASH for channel in channels or [channel]},
                                      authorize=authorize, resolve_credential=lambda *_: "key", protocol=Protocol(stream))
 
 
@@ -113,7 +113,7 @@ def test_session_usage_preserves_partial_confirmation_and_reopens_without_catalo
         assert value["totals"]["tokens"]["cacheRead"] == dict(observed=60, reportedAttempts=1, finalAttempts=0)
         assert value["totals"]["cache"]["eligibleAttempts"] == 0
         await core.close()
-        core = await create_agent_server(data_dir=tmp_path, channels=[], providers=[], implementation_hash="b"*64,
+        core = await create_agent_server(data_dir=tmp_path, channels=[], providers=[], implementation_hashes={channel.name: "b"*64 for channel in []},
             authorize=lambda access: access["sources"] == [] and "model" not in access, resolve_credential=lambda *_: (_ for _ in ()).throw(AssertionError()))
         try:
             reopened = await core.open_session(channel="gen", session_id=session.session_id, principal=OWNER)
@@ -216,7 +216,7 @@ def test_actual_summary_is_counted_once_in_parent_and_investigation(tmp_path):
     compact(tmp_path)
     async def scenario():
         path = next(tmp_path.rglob("main.jsonl"))
-        core = await create_agent_server(data_dir=tmp_path, channels=[], providers=[], implementation_hash="b"*64,
+        core = await create_agent_server(data_dir=tmp_path, channels=[], providers=[], implementation_hashes={channel.name: "b"*64 for channel in []},
             authorize=lambda _: True, resolve_credential=lambda *_: (_ for _ in ()).throw(AssertionError()))
         try:
             session = await core.open_session(channel="workflow", session_id=path.parent.name, principal={"namespace": "facts", "id": "owner", "scope": "test"})
@@ -247,7 +247,7 @@ def test_loop_keeps_all_rounds_and_investigation_names_are_scoped(tmp_path):
                 if checkpoint["round"] == 1:
                     finished.set()
         role = {**ROLE, "end": {"type": "object", "properties": {"report": {"type": "string"}}, "required": ["report"]}}
-        channel = define_loop_channel(name="loop", version="1", interval_ms=100, roles=dict(a=role, b={**role, "model": "model/other"}),
+        channel = define_loop_channel(name="loop", version="1", interval_ms=100, configurations=dict(a=role, b={**role, "model": "model/other"}),
             initial=initial, advance=advance, read_output=lambda text, _: text)
         p = deepcopy(PROVIDER)
         p["models"].append({**p["models"][0], "id": "other", "wireModelId": "text"})
@@ -366,7 +366,7 @@ def test_usage_update_owns_thread_until_publication_or_fault_even_after_cancel_a
         assert project(old, seq)["totals"]["tokens"]["total"] is None
         assert stored.journal.seq == seq + (failure is None)
         data = stored.journal.path.read_bytes()
-        reopened = await create_agent_server(data_dir=tmp_path, channels=[], providers=[], implementation_hash="b"*64,
+        reopened = await create_agent_server(data_dir=tmp_path, channels=[], providers=[], implementation_hashes={channel.name: "b"*64 for channel in []},
             authorize=lambda _: True, resolve_credential=lambda *_: (_ for _ in ()).throw(AssertionError()))
         try:
             handle = await reopened.open_session(channel="gen", session_id=session.session_id, principal=OWNER)
@@ -414,7 +414,7 @@ def test_request_owner_json_type_is_fixed_with_its_birth_scope(tmp_path):
             result = await context.request("step", "main", "input")
             if result["status"] == "completed":
                 await context.finish("done")
-        channel = define_workflow_channel(name="flow", version="1", roles=dict(main=ROLE), initial=lambda _: {}, advance=advance, read_output=lambda text, _: text)
+        channel = define_workflow_channel(name="flow", version="1", configurations=dict(main=ROLE), initial=lambda _: {}, advance=advance, read_output=lambda text, _: text)
         core = await server(tmp_path, stream, channels=[channel])
         try:
             session = await core.create_session(channel="flow", session_id=str(uuid4()), principal=OWNER)

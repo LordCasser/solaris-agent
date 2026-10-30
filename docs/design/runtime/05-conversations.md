@@ -61,11 +61,11 @@ interrupt 是用户明确的程序控制动作，例如前端把第二次 Enter 
 
 ## 5.2 委派创建与恢复
 
-委派创建普通 conversation，提交固定材料后立即返回身份；父级只可 observe/cancel 同一 turn 创建的直接 child，读取事实或等待 child 收尾后校验结果。生命周期只有 create/observe/cancel 三个原语，不建 Agent/Subagent 类型或独立后台任务。信息问答与材料补充复用 ask/send。生命周期归属与访问授权分别保存。
+委派创建普通 conversation，提交固定材料后立即返回身份；cancel 只作用于同一 turn 创建的直接 child；observe 可读取同输入有效归属树内其他 conversation 的状态或等待其终结，省略目标仍为直接 child。等待按第 12.5 节检查显式依赖与父子收尾环。生命周期只有 create/observe/cancel 三个原语，不建 Agent/Subagent 类型或独立后台任务。信息问答与材料补充复用 ask/send。生命周期归属与访问授权分别保存。
 
 | 创建入口 | child 保存的固定归属 | 配置来源 |
 |---|---|---|
-| workflow 调查 | 外部 submissionId 与流程内稳定 key | session 锁定的 execute.roles |
+| workflow 调查 | 外部 submissionId 与流程内稳定 key | session 锁定的 execute.configurations |
 | 模型委派 | 发起 turnId、工具 callRef 与调用内稳定 key | session 锁定的 delegation.targets |
 
 归属只从已有工作指向新 conversation，创建后不可改父级。首版 child、唯一初始 submission 和初始 turn 在同一 commit 保存：输入直接 included，追加消息并固定材料、配置、出生权限上限和截止时间；实际模型请求随后派发。不开放“先创建空 child、以后提交”的 SDK 接口，因此不需要未开始 child 的独立关闭协议。child 只执行这个初始 turn；原稳定键重试找回它，不重置输入或重新申请名额。
@@ -78,11 +78,11 @@ child 初始输入一经创建便不可再追加 submission；获准的同树 co
 
 ## 5.3 材料与权限
 
-child 使用锁定的配置和明确交付的材料，不复制父对话全文，不自动继承父方所选经验。创建时权限上限取创建方可委派范围、目标配置与当前授权的交集；恢复或重新授权不扩大出生上限。权限、原材料的读取权、模型/BYOK、工具和 child 数量分别检查。
+child 使用锁定的配置和明确交付的材料，不复制父对话全文，不自动继承父方所选经验。创建时用户工具上限取 channel 范围、目标配置、原输入选择与当前授权的交集，与父 conversation 自己的工具选择分开；恢复或重新授权不扩大出生上限。权限、原材料的读取权、模型/BYOK、工具和 child 数量分别检查。
 
 工具分类从该工具请求冻结时已纳入 turn 的真实外部输入追溯意图；后续排队输入和尚未纳入的 steer 不授权旧动作。委派沿 callRef 及发起 turn 的固定输入边界追溯，workflow 沿原外部 submission 追溯。委派说明、send、摘要和工具输出保留来源，不成为用户授权。
 
-模型创建回执只返回子项身份；活动概要通过 observe 获取，结论通过 ask 问询，补充材料通过 send 交付。workflow 父调查结果由流程代码校验后写检查点。目标业务的 evidenceIds 必须指向存在、已交付且当前可读的来源；生命周期归属不授予全文读取权。原始大材料留在不可变附件，父级取得有限结论及明确引用，不新增证据库。
+模型创建回执返回子项身份和原 ID 的 observe wait 参数；活动概要通过 observe 获取，结论通过 ask 问询，补充材料通过 send 交付。workflow 父调查结果由流程代码校验后写检查点。目标业务的 evidenceIds 必须指向存在、已交付且当前可读的来源；生命周期归属不授予全文读取权。原始大材料留在不可变附件，父级取得有限结论及明确引用，不新增证据库。
 
 委派权限在恢复和结果交付前仍检查。运行中无法继续监督 child 时，委派调用失败并取消 child，收尾后返回错误工具结果；恢复检查暂不能确认权限则 blocked。整个主体或 channel 的授权失效按第 5.5 节停止对应业务，不由模型错误处理继续绕过。
 

@@ -91,9 +91,12 @@ async fn run(data_dir: PathBuf) -> Result<()> {
     ];
     let options = ServerOptions::new(
         data_dir,
-        vec![channel],
+        vec![channel.clone()],
         vec![provider],
-        hash_artifacts(&hash_paths)?,
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            hash_artifacts(&hash_paths)?,
+        )]),
         Arc::new(Allow),
         Arc::new(Allow),
     );
@@ -102,7 +105,7 @@ async fn run(data_dir: PathBuf) -> Result<()> {
     let server = AgentServer::create(options).await?;
     let run_result = async {
         let session = server
-            .create_session("text", &Uuid::new_v4().to_string(), owner)
+            .create_session("text", &Uuid::new_v4().to_string(), owner, None)
             .await?;
         let submission = session
             .submit(

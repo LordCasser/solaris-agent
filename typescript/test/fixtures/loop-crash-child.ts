@@ -20,9 +20,9 @@ Journal.prototype.commit=async function(make) {
   return seq;
 };
 const {kind:_,...config}=workflow();
-const server=await createAgentServer({dataDir,implementationHash:'a'.repeat(64),providers:[provider],
+const server=await createAgentServer({dataDir,implementationHashes:{investigation:'a'.repeat(64)},providers:[provider],
   channels:[defineLoopChannel({...config,intervalMs:60_000})],authorize:()=>true,resolveCredential:()=> 'test',protocol,
-  tools:[defineTool({...query(),execute:()=>{appendFileSync(join(dataDir,'external-actions'),'executed\n');return {data:'evidence'};},
+  registeredTools:[defineTool({...query(),execute:()=>{appendFileSync(join(dataDir,'external-actions'),'executed\n');return {data:'evidence'};},
     toModel:result=>{if(point==='evidence')pause();return JSON.stringify(result);}})],
 });
 const session=await server.createSession({channel:'investigation',sessionId,principal:owner});

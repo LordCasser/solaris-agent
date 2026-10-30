@@ -37,7 +37,7 @@ channel SHALL 可选声明 `configuration`。未声明的字段不可通过 API 
 }
 ```
 
-所有字段均可省略。conversation 选择器为 generation 的 `generate`、interactive 的 `main`、workflow/loop 的 `execute.roles` 名称，以及已声明委派模板的 `delegate:<target>`；它绑定确定的配置位置，不创建 agent 实体，不改变其他 conversation 的指令或模型。`instructions` 为非空命名预设，`label` 可省略并以 ID 为显示名；API 只接受预设 ID，不接受原始指令正文。`model` 是非空精确模型 ID 列表。整数范围包含两端，不接受布尔、浮点或不安全整数。工具列表只含该位置原先允许的普通工具；选择进一步收紧 `tools` 和 `modelTools`，持续主 conversation 保留初始化时的普通工具能力上限，不能移除必需的 end 协议或取得系统工具权限。系统创建工具的提示暴露与实际调用均按所属输入的委派代数限制检查。
+所有字段均可省略。conversation 选择器为 generation 的 `generate`、interactive 的 `main`、workflow/loop 的 `execute.configurations` 名称，以及已声明委派模板的 `delegate:<target>`；它绑定确定的配置位置，不创建 agent 实体，不改变其他 conversation 的指令或模型。`instructions` 为非空命名预设，`label` 可省略并以 ID 为显示名；API 只接受预设 ID，不接受原始指令正文。`model` 是非空精确模型 ID 列表。整数范围包含两端，不接受布尔、浮点或不安全整数。工具列表只含该位置原先允许的普通工具；选择进一步收紧 `tools`，持续主 conversation 保留初始化时的普通工具能力上限，不能移除必需的 end 协议或取得系统工具权限。系统创建工具的提示暴露与实际调用均按所属输入的委派代数限制检查。
 
 `limits` 只开放上述每输入预算；generation 只支持 `timeoutMs`，interactive 不支持 `maxTransitions`。范围最大值不能超过 channel 的有效宿主上限。`maxOutputTokens` 同时受所选模型上限与上下文预算约束。委派范围不得超过宿主上限，目标只能是已声明目标的子集；没有 delegation 的 channel 不可声明对应选项。全局并发、队列、重试、凭据、provider 连接、工具实现、回调、结束 schema 和 loop 间隔保持宿主私有。
 
@@ -116,3 +116,10 @@ interactive 的历史消息和原冻结请求 SHALL 保持不可变；后续输�
 #### Scenario: 子项权限和代数不能跨输入放宽
 - **WHEN** 输入产生子 conversation 后，调用方提高后续默认委派限制或工具选择
 - **THEN** 已有父子树保持原输入限制和子项出生权限上限；创建 prompt 与实际提交均使用原限制，不能获得兄弟、父级或新默认值的额外权限
+
+### Requirement: 配置选择基于有效工具交集
+configuration.conversations 中 workflow selector SHALL 对应 configurations 的具名配置，interactive 的 main、generation 的 generate 及 delegate:<target> 保持原名称。工具选项 SHALL 从 session 快照与 conversation 选择求交后的有效用户工具中选择（省略选择时为 channel 上限）；输入持久接纳时固定，排队、重试、委派及恢复沿用该选择。配置不开放 role、modelTools 或系统工具权限。
+
+#### Scenario: 省略工具声明后收紧
+- **WHEN** conversation 未声明 tools、channel 允许 A/B，宿主开放 A/B 选项且输入选择 B
+- **THEN** 该输入及其归属执行按 B 收紧；后续默认值变化不改变原输入

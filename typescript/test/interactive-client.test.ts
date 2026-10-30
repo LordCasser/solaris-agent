@@ -88,7 +88,7 @@ test('switching the selected input keeps partials scoped and ignores callbacks f
   client.changeAccount('alice');
   const oldConnection = client.capture();
   const q1 = inputView('q1', 'turn-1'), q2 = inputView('q2', 'turn-2');
-  const first = { turnId: 'turn-1', requestRef: 'request-1', attempt: 1, messageId: 'message-1', text: 'first', sequence: 1 };
+  const first = { turnId: 'turn-1', requestRef: 'request-1', attempt: 1, messageId: 'message-1', text: 'first', kind:'text' as const, blockIndex:0, sequence: 1 };
   oldConnection({ type: 'delta', input: q1, delta: first });
   client.select('q1');
   assert.equal(client.visiblePartial()?.text, 'first');
@@ -119,7 +119,7 @@ test('deduplicates deltas by turn, request, attempt, message, and sequence; a nu
   const input = inputView('q1', 'turn-1');
   client.apply({ type: 'snapshot', input, partial: null });
   client.select('q1');
-  const delta = { turnId: 'turn-1', requestRef: 'request-1', attempt: 1, messageId: 'message-1', text: 'A', sequence: 1 };
+  const delta = { turnId: 'turn-1', requestRef: 'request-1', attempt: 1, messageId: 'message-1', text: 'A', kind:'text' as const, blockIndex:0, sequence: 1 };
   client.apply({ type: 'delta', input, delta });
   client.apply({ type: 'delta', input, delta });
   client.apply({ type: 'delta', input, delta: { ...delta, text: 'B', sequence: 2 } });

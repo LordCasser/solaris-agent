@@ -2,6 +2,7 @@
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use solaris_agent::{
     AgentServer, Authenticator, Authorization, Authorizer, CredentialResolver, Error, Handler,
     Result, ServerOptions, Tool, ToolContext, ToolFactsOptions, ToolHandler, WorkflowContext,
@@ -34,7 +35,12 @@ impl Authenticator for Host {
 }
 #[async_trait]
 impl ToolHandler for Host {
-    async fn execute(&self, _: Value, _: ToolContext) -> Result<Value> {
+    async fn execute(&self, args: Value, _: ToolContext) -> Result<Value> {
+        if let Some(blob) = args["blob"].as_str() {
+            return Ok(
+                json!({"data":{"bytes":blob.len(),"sha256":format!("{:x}",Sha256::digest(blob.as_bytes())),"slot":args["slot"].as_str().unwrap_or("")}}),
+            );
+        }
         Ok(json!({"data":{"evidence":"saved"}}))
     }
 }
@@ -104,41 +110,77 @@ impl Handler for Chat {}
 #[tokio::main]
 async fn main() -> Result<()> {
     let host = Arc::new(Host);
-    let role = |instructions: &str| json!({"model":"fixture/contract-model","instructions":instructions,"sampling":{"maxOutputTokens":128},"context":{"headroomTokens":0,"keepRecentTokens":256}});
+    let output_tokens = std::env::var("SOLARIS_MAX_OUTPUT_TOKENS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(128);
+    let role = |instructions: &str| json!({"model":"fixture/contract-model","instructions":instructions,"sampling":{"maxOutputTokens":output_tokens},"context":{"headroomTokens":0,"keepRecentTokens":256}});
     let chat = define_interactive_channel(
         json!({"name":"chat","version":"1","instructions":"Contract chat.","conversation":role("Contract chat."),"limits":{"timeoutMs":60000,"maxQueuedInputs":8}}),
+        Arc::new(Chat),
+    )?;
+    let tools = define_interactive_channel(
+        json!({"name":"tools","version":"1","instructions":"Contract large tools.","tools":["large"],"conversation":{"model":"fixture/contract-model","instructions":"Contract large tools.","sampling":{"maxOutputTokens":output_tokens},"tools":["large"]},"limits":{"timeoutMs":60000}}),
         Arc::new(Chat),
     )?;
     let mut worker = role("Contract investigation.");
     worker["tools"] = json!(["lookup"]);
     worker["end"] = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false});
     let flow = define_workflow_channel(
-        json!({"name":"flow","version":"1","tools":["lookup"],"roles":{"worker":worker,"finish":role("Contract finish.")},"limits":{"timeoutMs":60000}}),
+        json!({"name":"flow","version":"1","tools":["lookup"],"configurations":{"worker":worker,"finish":role("Contract finish.")},"limits":{"timeoutMs":60000}}),
         host.clone(),
     )?;
-    let provider = json!({"id":"fixture","type":"chat-completions","baseUrl":std::env::var("SOLARIS_ENDPOINT").unwrap(),"auth":{"scheme":"bearer","credentialRef":"fixture"},"models":[{"id":"contract-model","contextTokens":std::env::var("SOLARIS_CONTEXT_TOKENS").ok().and_then(|v|v.parse::<u64>().ok()).unwrap_or(8192),"maxOutputTokens":128}]});
+    let wait_role = |instructions: &str| json!({"model":"fixture/contract-model","instructions":instructions,"sampling":{"maxOutputTokens":output_tokens},"tools":[]});
+    let wait_main = wait_role("WAIT_MAIN");
+    let mut wait_worker = wait_role("WAIT_WORKER");
+    wait_worker["end"] = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false});
+    let wait = define_interactive_channel(
+        json!({"name":"wait","version":"1","instructions":"Contract wait.","conversation":wait_main,"delegation":{"targets":{"worker":wait_worker},"maxGeneration":2,"maxChildren":4},"limits":{"timeoutMs":60000,"headroomTokens":128,"maxModelCalls":40,"maxToolCalls":60}}),
+        Arc::new(Chat),
+    )?;
+    let provider = json!({"id":"fixture","type":"chat-completions","baseUrl":std::env::var("SOLARIS_ENDPOINT").unwrap(),"auth":{"scheme":"bearer","credentialRef":"fixture"},"models":[{"id":"contract-model","contextTokens":std::env::var("SOLARIS_CONTEXT_TOKENS").ok().and_then(|v|v.parse::<u64>().ok()).unwrap_or(8192),"maxOutputTokens":output_tokens}]});
+    let chat_hash =
+        std::env::var("SOLARIS_CHAT_IMPLEMENTATION_HASH").unwrap_or_else(|_| "a".repeat(64));
+    let flow_hash =
+        std::env::var("SOLARIS_FLOW_IMPLEMENTATION_HASH").unwrap_or_else(|_| "a".repeat(64));
+    let implementation_hashes = std::collections::HashMap::from([
+        ("chat".to_owned(), chat_hash),
+        ("flow".to_owned(), flow_hash),
+        ("tools".to_owned(), "a".repeat(64)),
+        ("wait".to_owned(), "a".repeat(64)),
+    ]);
     let mut options = ServerOptions::new(
         PathBuf::from(std::env::var("SOLARIS_DATA_DIR").unwrap()),
-        vec![chat, flow],
+        vec![chat, flow, tools, wait],
         vec![provider],
-        "a".repeat(64),
+        implementation_hashes,
         host.clone(),
         host.clone(),
     );
-    options.tools = vec![Tool::new(
-        json!({"name":"lookup","description":"Lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}}),
-        host.clone(),
-    )?];
+    options.registered_tools = vec![
+        Tool::new(
+            json!({"name":"lookup","description":"Lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}}),
+            host.clone(),
+        )?,
+        Tool::new(
+            json!({"name":"large","description":"Return a digest for a large argument.","parameters":{"type":"object","properties":{"blob":{"type":"string"},"slot":{"type":"string"}},"required":["blob"],"additionalProperties":false}}),
+            host.clone(),
+        )?,
+    ];
     let core = AgentServer::create(options).await?;
-    core.recover().await?;
+    if std::env::var("SOLARIS_RECOVER").as_deref() != Ok("0") {
+        core.recover().await?;
+    }
     let router = create_http_router(core.clone(), host);
     let listener =
         tokio::net::TcpListener::bind(format!("127.0.0.1:{}", std::env::var("PORT").unwrap()))
             .await?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown_core = core.clone();
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             tokio::select! {_=tokio::signal::ctrl_c()=>{},_=terminate.recv()=>{}}
+            let _ = shutdown_core.close().await;
         })
         .await?;
     core.close().await

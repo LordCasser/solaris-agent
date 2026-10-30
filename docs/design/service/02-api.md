@@ -40,9 +40,10 @@ wait 返回 `{status: completed, output, turnId?}` 或 `{status: failed | cancel
 
 | 方法与路径 | 请求与行为 | 成功响应 | 实施阶段 |
 |---|---|---|---|
-| PUT /channels/:channel/sessions/:session | 正文 {}，以调用方指定 UUID 创建；已有不覆盖 | 首次 201，重复 200 | P0 |
+| PUT /channels/:channel/sessions/:session | 可选 metadata object，以调用方指定 UUID 创建；已有不覆盖 | 首次 201，重复 200 | P0 |
 | GET /channels/:channel/sessions | 当前主体的 session，limit/cursor 分页 | 200 | P0 |
-| GET /channels/:channel/sessions/:session | 状态及已实现能力，按类型扩展活动视图 | 200 | P0 起 |
+| GET /channels/:channel/sessions/:session | 状态、已保存 metadata 与已实现能力 | 200 | P0 起 |
+| DELETE /channels/:channel/sessions/:session | 当前 delete 授权，仅删除静止 session | 204，无正文 | SDK 运维 |
 | POST /channels/:channel/sessions/:session/inputs | requestId、content；交互增加 mode、targetTurnId | 首次 202，重复 200 | P0；followUp P2，steer P3 |
 | GET /channels/:channel/sessions/:session/inputs | 按接纳顺序查询业务输入；loop 增量还包含后续定时输入 | 200 | P0；loop 为 P2 |
 | GET /channels/:channel/sessions/:session/inputs/:requestId | 输入投递及关联处理结果 | 200 | P0 |
@@ -56,7 +57,7 @@ wait 返回 `{status: completed, output, turnId?}` 或 `{status: failed | cancel
 
 GET 只读，不触发 resume、模型或业务函数。查询条件在 URL 参数，写入正文使用 JSON；认证信息不放 URL。业务 JSON/SSE 设置 Cache-Control: no-store。首次创建或接纳返回对应 GET 的 Location；interruptions/cancellations 只是对已有输入/处理的控制要求，状态从原 input/session 查询，不增加控制操作列表或通用 operations 账本。取消不使用 DELETE，不删除历史；保留删除见第 4.6 节。
 
-session PUT 正文固定 {}，状态、配置和归属由服务决定。首次创建锁定配置、内容和实现依赖；重试先找原初始化，不重新选版本。无初始化记录的目录不算 session，不由 GET/openSession 补全。只接受限定格式 UUID，不能拼接任意路径。
+session PUT 正文可为 {} 或 {metadata: JSON object}，状态、配置和归属由服务决定。metadata 随初始化同批持久化；同 ID 重试只返回首次保存的值，不覆盖。省略 metadata 时视图不增加该字段，metadata 中的业务 ID 没有唯一性语义。获准 list/view 返回保存值，不触发恢复。首次创建锁定配置、内容和实现依赖；重试先找原初始化，不重新选版本。无初始化记录的目录不算 session，不由 GET/openSession 补全。只接受限定格式 UUID，不能拼接任意路径。
 
 SDK 的 mode/targetTurnId 与 HTTP 同义；deadlineAt 只由服务计算，不接受外部任意延长。新输入返回接纳边界的 accepted 视图；即使回复前工作已推进，也不混入另一提交边界的字段。重复 requestId 返回原输入当前视图，不重新 parseInput、不使用重试正文、不重新排队。GET 已失败的业务仍返回 200，由 status/error 表达业务结果。
 
@@ -73,7 +74,7 @@ SDK 的 mode/targetTurnId 与 HTTP 同义；deadlineAt 只由服务计算，不�
 
 capabilities 明确返回 queue、steer、interrupt、textStream、manualCompact，按 kind 和锁定配置计算；generation/workflow/loop 均为 false，interactive 的 textStream 为 true。session 视图含 commitSeq、kind、锁定 capabilities、active、cancelRequested、activeTurnId?、latestInput?、context?、compaction?、auxiliary?。loop 另返回第 3.5 节的调度投影，输入视图增加可信 source 与 scheduledAt。latestInput 不代替输入列表，activeTurnId 不从最近一条消息猜测。输入投递、业务进度与正文读取权限分别处理。
 
-错误返回 `{error:{code,message}}`，不附凭证/原始供应商响应。401 未认证，403 无权，404 未知，400 报文或配置能力不符，413 过大，415 非 JSON，409 类型输入名额已用、目标 turn 失效或状态冲突，429 容量不足，503 blocked/关闭中或当前授权无法确认；405 提供 Allow。列表为空返回空 items。
+错误返回 `{error:{code,message,details?}}`，可选 details 为有限 JSON object，用于定位来源工具、目标或限制等；不附参数/结果正文、凭证、原始供应商响应或私有路径。401 未认证，403 无权，404 未知，400 报文或配置能力不符，413 过大，415 非 JSON，409 类型输入名额已用、目标 turn 失效或状态冲突，429 容量不足，503 blocked/关闭中或当前授权无法确认；405 提供 Allow。列表为空返回空 items。
 
 先认证、检查基础报文和归属，再查稳定 ID。重复输入/压缩/反馈只按当前读取权取得原记录，不受新输入容量、blocked 或默认配置变化影响；新记录才检查执行等操作权限。取消要求始终检查取消权；中断重复须具备控制权并可读取目标输入。交付前再查读取权和来源；提交后撤权或断连不回滚事实。客户端不能凭超时或错误断定未接纳，应以原 ID 查询。输出无权时拒绝整项，不能裁剪后冒充完整回答。
 
@@ -162,3 +163,24 @@ interrupt 继续原 turn；cancellations 结束处理，不能混为一个模式
 HTTP 服务每 15 秒尝试发送注释心跳。业务事件和心跳沿同一连接串行重新认证，再检查当前读取与材料权限，不能沿用异步认证等待前的检查；空闲期间发现凭证失效、身份变化或读取权不足也关流，不修改业务状态或 JSONL。前次心跳未结束时跳过本次，连接结束清理定时器和观察；等待认证或写出有时限，断连使迟到认证结果失效。
 
 部署关闭代理缓冲，代理空闲时限须给心跳间隔及认证耗时留出余量。心跳不持久化、不调用模型，也不保证永不断连；重连和认证续期仍按上述规则处理。
+
+## 结构化错误详情
+
+服务错误保留 code/message，可附带 JSON object details。details 从原错误事实投影，SDK、HTTP、SSE result.error、输入查询和冷读使用相同含义；没有额外详情时省略字段。SDK 只构造有限定位字段，说明来源读取、目标、代数、容量或 conversation 工具约束，不返回工具参数、结果、credential 或私有路径。有详情的工具错误回执为 `{error:{code,message,details}}`，工具事实可含同一 details。第一停止原因及其详情保存后不可覆盖。
+
+会话生命周期的调用规则是：首次使用 create（同 ID 幂等），读取和续聊前 open（不存在返回 session-not-found，不补建），宿主显式 recover/resume 继续旧工作。实现身份按 channel 提供 implementationHashes；旧会话视图的 implementation 包含 boundHash、availableHash、compatible，当前 channel 缺失时 availableHash 为 null。查询兼容性只检查冻结依赖，不重新读取 skills、凭据或执行装配。
+
+`POST /channels/:channel/sessions/:sessionId/rebind` 接受 `{expectedHead:{branchId,head},implementationHash}`，使用当前 configure 权限。首版只支持空闲 interactive；generation、workflow 和 loop 返回 unsupported-capability。目标 hash 与当前部署不符返回 implementation-conflict/409，分支头过期返回 stale-branch/409，已有在途、排队或待收尾工作返回 session-busy/409。成功只追加未来输入的绑定并重置其默认选择，不改初始记录、旧请求、消息或工具事实，也不调度旧工作。rewind 继承截点绑定，旧实现不可用时仍须再次显式 rebind。
+
+`GET /channels/:channel/sessions/:sessionId/activity` 返回原 Journal 的 `{sessionId,commitSeq,conversations,requests}` 活动快照，`GET .../events` 观察 session；可用 conversationId 查询参数收窄范围。首个 snapshot 与后续 activity 使用相同投影，工具变更以 tool 事件提供 callRef、状态、原始参数 SHA-256 和已保存时间，不内嵌参数/结果。初始工具状态逐项交付，实时队列只缓冲后续增量；重连不触发执行。没有 conversation 的直接模型请求明确使用 null，不生成占位会话。
+
+工具完整值仍由 tool_facts/read_tool_value 受控读取：interactive 用 requestId+conversationId，workflow 用 requestId+investigationRef；事实都含真实 conversationId，只有 workflow 还带 investigationRef。读取固定原 input/turn、绑定与 callRef，当前权限逐次检查。稳定进度路径是 `find_input(request_id).progress`（各语言惯用拼写），HTTP 是 `GET .../inputs/:requestId` 的 progress；完成后仍返回最终已提交值。没有业务投影时 details 可省略或为 null，phase 仍反映状态。
+
+Chat Completions 的实际 reasoning_content 现以 `{type:"reasoning",text}` 与普通 text blocks 分别流出，按真实顺序保存；没有该字段不产生 reasoning。interactive 主 input 流保留原 partial/message 语义，session/conversation 流覆盖所有真实请求，以原 requestRef、attempt 和可空 conversationId/turnId 区分并发内容。SSE delta 只交付本片段；重连 snapshot/activity 的 partials 替换当前临时预览，完整响应接纳、retry、取消或关闭后清空，不维护 token 日志。
+
+`GET .../responses/:requestRef` 读取已接纳模型响应的 `{sessionId,requestRef,commitSeq,model,text,stop,blocks}`；未接纳返回 response-not-found/404。读取按原 input、分支和绑定授权，rebind/rewind 后仍能读取获准的旧响应，不调用 provider 或工具。业务 output 仍只含原正文/解析结果；正文流能力字段 textStream 描述既有 interactive input 流，不能用来判断全 kind 的模型预览或 provider reasoning 是否存在。宿主停机应先关闭 core/观察，再等待 HTTP handler 排空，避免无限 SSE 阻止优雅退出。
+
+`GET .../context?requestRef=...` 返回冻结请求的 `{sessionId,requestRef,commitSeq,model,contextTokens,estimatedInputTokens,reservedOutputTokens,headroomTokens,remainingInputTokens}`。请求冻结后即可读取，不要求结果完成；未知数值为 null。余量为 `max(0,窗口-输入估值-输出预留-headroom)`，任一项未知则余量未知。估值使用该请求保存的估算输入，包含实际消息及工具 schema，不是 provider 实际 usage 或 session 累计 token。读取按原 input、模型、绑定和来源授权，rebind/rewind 后仍使用原预算；不调用 tokenizer/provider、不压缩、不写 Journal。query 只接受单个非空 requestRef，非法范围返回 invalid-context-scope/400，请求不存在为 request-not-found/404。
+
+
+`DELETE .../sessions/:session` 检查当前 delete 权限，仅删除静止会话；有未终结输入、排队项、在途调用、活动子项/loop 调度或待提交 I/O 时返回 session-busy/409，工作不变。成功先原子移出可见集合，再清理该对象的文件；清理失败报告存储错误，但 open/list/recover 不会复活它。已停止且收尾完成的 loop 可删除，等待下一轮的 loop 仍忙。删除无需旧实现或 provider 在线，亦不读取历史正文。原句柄永久失效；同 ID 的后续显式 create 创建新对象。未知对象为 session-not-found/404，成功为无正文 204。

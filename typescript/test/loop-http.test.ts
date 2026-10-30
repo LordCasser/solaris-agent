@@ -33,7 +33,7 @@ function loop(onInitial:()=>void=()=>{},onAdvance:(scheduledAt:number)=>void=()=
     limits:{timeoutMs:20_000,maxTransitions:4},
     readOutput:text=>({answer:text}),
     execute:{
-      roles:{},
+      configurations:{},
       initial:()=>{onInitial();return {ready:true};},
       progress:checkpoint=>({ready:checkpoint.ready}),
       async advance(_checkpoint,ctx){onAdvance(ctx.scheduledAt);await ctx.finish('loop result');},
@@ -169,7 +169,7 @@ test('historical loop SSE rechecks the historical round evidence after a later r
     limits:{timeoutMs:60_000,maxTransitions:4},
     readOutput:text=>({answer:text}),
     execute:{
-      roles:{investigator:{...role,tools:toolNames}},
+      configurations:{investigator:{...role,tools:toolNames}},
       initial:()=>({ready:true}),
       progress:()=>({ready:true}),
       async advance(_checkpoint,ctx){
@@ -179,7 +179,7 @@ test('historical loop SSE rechecks the historical round evidence after a later r
     },
   });
   const {core}=await setup(t,{
-    channels:[channel],tools,protocol:roundProtocol,
+    channels:[channel],registeredTools:tools,protocol:roundProtocol,
     authorize:access=>access.action!=='read'||!access.sources.includes('old-round-material')||oldReadable,
   });
   let eventAuthCalls=0;

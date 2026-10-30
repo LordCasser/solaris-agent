@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { defineInteractiveChannel, defineTool, ModelError } from '../src/index.js';
@@ -11,10 +11,10 @@ import { readPayload } from '../src/history.js';
 const chat=(options:Partial<InteractiveConfig>={})=>defineInteractiveChannel({name:'investigation',version:'1',conversation:role,limits:{timeoutMs:10_000},...options});
 const path=(dir:string,id:string)=>join(dir,'investigation','sessions',id,'main.jsonl');
 
-test('interactive rejects unavailable controls, workflow-only limits and tools outside the channel',()=>{
+test('interactive rejects unavailable controls and workflow-only limits while channel tools cap selections',()=>{
   assert.throws(()=>chat({input:{interrupt:true}} as any),/unsupported-configuration/);
   assert.throws(()=>chat({limits:{maxTransitions:4} as any}),/unsupported-configuration/);
-  assert.throws(()=>chat({conversation:{...role,tools:['query']}}),/tool-outside-channel/);
+  assert.doesNotThrow(()=>chat({conversation:{...role,tools:['query']}}));
 });
 
 test('empty main has no turn; concurrent inputs remain FIFO in one conversation and keep locked context after reopening',async t=>{
@@ -65,7 +65,7 @@ test('fixed history pages exclude later turns and recheck current read permissio
 test('tools share the current turn, publish message before partial clear and preserve paired model history',async t=>{
   const start=deferred(),release=deferred(),toolStart=deferred(),toolRelease=deferred();let calls=0;
   const sent:ModelPayload[]=[];
-  const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],tools:[defineTool({...query(),execute:async()=>{toolStart.resolve();await toolRelease.promise;return {data:'private evidence'};}})],protocol:{async *stream(r){
+  const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],registeredTools:[defineTool({...query(),execute:async()=>{toolStart.resolve();await toolRelease.promise;return {data:'private evidence'};}})],protocol:{async *stream(r){
     sent.push(r.payload);if(++calls===1){start.resolve();await release.promise;yield {type:'delta',text:'Investigating.'};yield {type:'result',text:'Investigating.',stop:'tools',toolCalls:[{id:'call1',name:'query',arguments:'{"caseId":"42"}'}]};}
     else yield {type:'result',text:'done',stop:'stop'};
   }}});
@@ -86,7 +86,7 @@ test('tools share the current turn, publish message before partial clear and pre
 
 test('cancel and queued discard are one commit; stopped tool receipts and stop reason survive restart without reviving the old goal',async t=>{
   const start=deferred(),release=deferred();let calls=0;const payloads:ModelPayload[]=[];
-  const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],tools:[defineTool({...query(),execute:async()=>{start.resolve();await release.promise;return {data:'late evidence'};}})],protocol:{async *stream(r){payloads.push(r.payload);if(++calls===1)yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'c',name:'query',arguments:'{"caseId":"42"}'}]};else yield {type:'result',text:'new answer',stop:'stop'};}}});
+  const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],registeredTools:[defineTool({...query(),execute:async()=>{start.resolve();await release.promise;return {data:'late evidence'};}})],protocol:{async *stream(r){payloads.push(r.payload);if(++calls===1)yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'c',name:'query',arguments:'{"caseId":"42"}'}]};else yield {type:'result',text:'new answer',stop:'stop'};}}});
   const s=await f.create();const a=await s.submit({branchId:'main',requestId:'a',content:'old goal'});await start.promise;
   const b=await s.submit({branchId:'main',requestId:'b',content:'discard me'});const turnId=(await s.findInput('a'))!.turnId!;
   const before=await f.records(s.sessionId),request=values(before,'request:')[0];
@@ -148,7 +148,7 @@ test('recovery finishes an expired turn and its queue before allowing a genuinel
 });
 
 test('a restarted completed session blocks on unreadable historic evidence and permits new input only after authorization returns',async t=>{
-  let modelCalls=0,toolCalls=0,readAllowed=true;const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],tools:[defineTool({...query(),execute:()=>{toolCalls++;return {data:'protected'};}})],authorize:a=>a.action==='read'&&a.tool?readAllowed:true,protocol:{async *stream(){if(++modelCalls===1)yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'x',name:'query',arguments:'{"caseId":"42"}'}]};else yield {type:'result',text:'done',stop:'stop'};}}});
+  let modelCalls=0,toolCalls=0,readAllowed=true;const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],registeredTools:[defineTool({...query(),execute:()=>{toolCalls++;return {data:'protected'};}})],authorize:a=>a.action==='read'&&a.tool?readAllowed:true,protocol:{async *stream(){if(++modelCalls===1)yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'x',name:'query',arguments:'{"caseId":"42"}'}]};else yield {type:'result',text:'done',stop:'stop'};}}});
   const s=await f.create();await(await s.submit({branchId:'main',requestId:'a',content:'investigate'})).wait();await f.core.close();readAllowed=false;
   const core=await f.open();await core.recover();const h=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner,access:'cancel'});
   await assert.rejects(h.messages(),/forbidden/);await assert.rejects(h.submit({branchId:'main',requestId:'b',content:'continue'}),/forbidden/);
@@ -210,4 +210,46 @@ test('recovery rejects missing public message positions instead of silently losi
   const message=rows.at(-1).changes.find((c:any)=>c.id.startsWith('message:')).value;delete message.position;
   await writeFile(path(f.dataDir,s.sessionId),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
   const core=await f.open();await assert.rejects(core.recover(),/corrupt-session/);
+});
+
+test('near-limit escaped response is stored once and restored into response, history and the next payload',async t=>{
+  const text='\u0001'.repeat(900_000),payloads:ModelPayload[]=[];
+  const largeProvider={...provider,models:[{...provider.models[0],contextTokens:4_000_000}]};
+  const f=await setup(t,{channels:[chat()],providers:[largeProvider],protocol:{async *stream(request){payloads.push(request.payload);yield {type:'result',text,blocks:[{type:'text',text}],stop:'stop'};}}});
+  const s=await f.create(),first=await s.submit({branchId:'main',requestId:'near-limit',content:'question'});
+  assert.equal((await first.wait()).status,'completed');
+  const activity=await s.activity(),ref=activity.requests[0].requestRef;
+  assert.equal((await s.response(ref)).text,text);
+  assert.equal((await s.messages()).items.find(message=>message.role==='assistant')?.content,text);
+  const rows=(await readFile(path(f.dataDir,s.sessionId),'utf8')).trim().split('\n');
+  assert.ok(rows.every(line=>Buffer.byteLength(line+'\n')<=1024*1024));
+  await f.core.close();
+  const core=await f.open({channels:[chat()],providers:[largeProvider]});await core.recover();
+  const reopened=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
+  assert.equal((await reopened.response(ref)).text,text);
+  const next=await reopened.submit({branchId:'main',requestId:'next-after-near-limit',content:'follow'});
+  assert.equal((await next.wait()).status,'completed');
+  assert.equal(payloads.length,2);assert.equal(payloads[1].messages.find(message=>message.role==='assistant')?.content,text);
+  await core.close();
+});
+
+test('cold replay rejects a response reference that also carries inline body fields',async t=>{
+  const f=await setup(t,{channels:[chat()],protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}});
+  const s=await f.create();await(await s.submit({branchId:'main',requestId:'conflict',content:'question'})).wait();await f.core.close();
+  const file=path(f.dataDir,s.sessionId),rows=(await readFile(file,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  const saved=rows.flatMap((row:any)=>row.changes).find((change:any)=>change.id.startsWith('message:')&&change.value.role==='assistant');
+  assert.ok(saved.value.responseRef);assert.equal(Object.hasOwn(saved.value,'content'),false);
+  saved.value.content='conflicting body';
+  await writeFile(file,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+  const core=await f.open({channels:[chat()]});await assert.rejects(core.recover(),/corrupt-session/);
+});
+
+test('cold replay treats a missing canonical response artifact as journal corruption',async t=>{
+  const f=await setup(t,{channels:[chat()],protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}});
+  const s=await f.create();await(await s.submit({branchId:'main',requestId:'missing-body',content:'question'})).wait();await f.core.close();
+  const file=path(f.dataDir,s.sessionId),rows=(await readFile(file,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  const request=rows.flatMap((row:any)=>row.changes).find((change:any)=>change.id.startsWith('request:')&&change.value.resultBody)?.value;
+  assert.ok(request?.resultBody?.ref);
+  await rm(join(f.dataDir,'investigation','sessions',s.sessionId,'artifacts',`${request.resultBody.ref}.json`));
+  const core=await f.open({channels:[chat()]});await assert.rejects(core.recover(),/corrupt-session/);
 });

@@ -1,0 +1,39 @@
+    Finished `test` profile [unoptimized] target(s) in 0.21s
+     Running tests/runtime.rs (/tmp/solaris-agent-audit-target/debug/deps/runtime-f3ed73fc2418d424)
+
+running 1 test
+test response_artifact_write_failure_is_terminal_and_does_not_resample ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.04s
+
+    Finished `test` profile [unoptimized] target(s) in 0.07s
+     Running tests/recovery.rs (/tmp/solaris-agent-audit-target/debug/deps/recovery-39aa110d308cf490)
+
+running 1 test
+test recovery_snapshot_skips_deleted_session_without_recreating_its_journal ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.08s
+
+    Finished `test` profile [unoptimized] target(s) in 0.07s
+     Running tests/recovery.rs (/tmp/solaris-agent-audit-target/debug/deps/recovery-39aa110d308cf490)
+
+running 1 test
+test saved_generation_result_recovers_without_resampling_before_read_output ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.02s
+
+    Finished `test` profile [unoptimized] target(s) in 0.07s
+     Running tests/recovery.rs (/tmp/solaris-agent-audit-target/debug/deps/recovery-39aa110d308cf490)
+
+running 1 test
+test saved_summary_result_is_adopted_after_recovery_without_a_second_sample ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.07s
+
+    Finished `test` profile [unoptimized] target(s) in 0.07s
+     Running tests/runtime.rs (/tmp/solaris-agent-audit-target/debug/deps/runtime-f3ed73fc2418d424)
+
+running 1 test
+test large_response_is_stored_once_and_hydrated_for_history_and_restart ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.13s

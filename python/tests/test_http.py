@@ -18,6 +18,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.readable = True
         self.configure_allowed = True
+        self.delete_allowed = True
         self.current_id = "a"
 
         async def stream(_request):
@@ -26,10 +27,23 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         async def authorize(access):
             if access["action"] == "configure":
                 return self.configure_allowed
+            if access["action"] == "delete":
+                return self.delete_allowed
             return access["action"] != "read" or "materials" not in access["sources"] or self.readable
 
         self.core = await create_agent_server(
-            data_dir=Path(self.temp.name), implementation_hash="a" * 64,
+            data_dir=Path(self.temp.name), implementation_hashes={channel.name: "a" * 64 for channel in [define_generation_channel(
+                name="text", version="1", knowledge=[{"source": "materials", "text": "private"}],
+                generate={"model": "test/x", "instructions": "Answer",
+                          "sampling": {"maxOutputTokens": 50}}, read_output=lambda text, _parsed=None: {"text": text},
+                configuration={"conversations": {"generate": {
+                    "instructions": {"review": {"label": "Review", "value": "PRIVATE_REVIEW"}},
+                }}}), define_interactive_channel(
+                name="chat", version="1", conversation={"model": "test/x", "instructions": "Chat",
+                                                           "sampling": {"maxOutputTokens": 50}},
+                configuration={"conversations": {"main": {
+                    "instructions": {"review": {"label": "Review", "value": "PRIVATE_REVIEW"}},
+                }}})]},
             channels=[define_generation_channel(
                 name="text", version="1", knowledge=[{"source": "materials", "text": "private"}],
                 generate={"model": "test/x", "instructions": "Answer",
@@ -89,7 +103,38 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await (await self.request(path + "/inputs?limit=1")).json())["items"][0]["requestId"], "q")
         self.assertEqual((await (await self.request("/channels/text/sessions")).json())["items"][0]["sessionId"], session_id)
         self.assertEqual((await self.request(path + "/inputs/missing")).status, 404)
-        self.assertEqual((await self.request(path, "DELETE")).status, 405)
+        unsupported = await self.request(path, "PATCH")
+        self.assertEqual(unsupported.status, 405)
+        self.assertEqual(unsupported.headers["Allow"], "GET, PUT, DELETE")
+
+    async def test_http_metadata_create_retry_list_and_delete(self):
+        session_id = "123e4567-e89b-12d3-a456-426614174001"
+        path = f"/channels/text/sessions/{session_id}"
+        first = await self.request(path, "PUT", {"metadata": {"businessId": "shared", "label": "一"}})
+        self.assertEqual(first.status, 201)
+        self.assertEqual((await first.json())["metadata"], {"businessId": "shared", "label": "一"})
+        retry = await self.request(path, "PUT", {"metadata": {"businessId": "different", "label": "二"}})
+        self.assertEqual(retry.status, 200)
+        self.assertEqual((await retry.json())["metadata"], {"businessId": "shared", "label": "一"})
+        page = await (await self.request("/channels/text/sessions")).json()
+        listed, = [item for item in page["items"] if item["sessionId"] == session_id]
+        self.assertEqual(listed["metadata"], {"businessId": "shared", "label": "一"})
+
+        self.delete_allowed = False
+        denied = await self.request(path, "DELETE")
+        self.assertEqual(denied.status, 403)
+        self.delete_allowed = True
+        deleted = await self.request(path, "DELETE")
+        self.assertEqual(deleted.status, 204)
+        self.assertEqual(await deleted.read(), b"")
+        missing = await self.request(path)
+        self.assertEqual(missing.status, 404)
+        missing_delete = await self.request(path, "DELETE")
+        self.assertEqual(missing_delete.status, 404)
+        for value in (None, [], "scalar", 7):
+            invalid = await self.request(path, "PUT", {"metadata": value})
+            self.assertEqual(invalid.status, 400)
+            self.assertEqual((await invalid.json())["error"]["code"], "invalid-metadata")
 
     async def test_configuration_http_get_put_and_permission(self):
         _, path = await self.make_session()
@@ -165,6 +210,44 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         session = await self.core.open_session(channel="text", session_id=session_id, principal=PRINCIPAL)
         result = await asyncio.wait_for(session.submission("q").wait(), 2)
         self.assertEqual(result["status"], "completed", session._stored.input("q"))
+
+    async def test_response_resource_reads_only_accepted_result_and_rechecks_read_access(self):
+        _, path = await self.make_session()
+        await self.request(path + "/inputs", "POST", {"requestId": "q", "content": "hello"})
+        session = await self.core.open_session(channel="text", session_id=path.split("/")[4], principal=PRINCIPAL)
+        await asyncio.wait_for(session.submission("q").wait(), 2)
+        ref = (await session.activity())["requests"][0]["requestRef"]
+        response = await self.request(path + "/responses/unknown")
+        self.assertEqual(response.status, 404)
+        self.assertEqual((await response.json())["error"]["code"], "response-not-found")
+        response = await self.request(path + "/responses/" + ref)
+        self.assertEqual(response.status, 200)
+        value = await response.json()
+        self.assertEqual(value["text"], "answer")
+        self.assertEqual(value["blocks"], [{"type": "text", "text": "answer"}])
+        context_url = path + "/context?requestRef=" + ref
+        context_response = await self.request(context_url)
+        self.assertEqual(context_response.status, 200)
+        context = await context_response.json()
+        self.assertEqual(set(context), {"sessionId", "requestRef", "commitSeq", "model", "contextTokens",
+                                        "estimatedInputTokens", "reservedOutputTokens", "headroomTokens",
+                                        "remainingInputTokens"})
+        self.assertEqual((context["model"], context["contextTokens"], context["reservedOutputTokens"]),
+                         ("test/x", 4096, 50))
+        invalid_context = await self.request(path + "/context")
+        self.assertEqual(invalid_context.status, 400)
+        self.assertEqual((await invalid_context.json())["error"]["code"], "invalid-context-scope")
+        duplicate_context = await self.request(path + "/context?requestRef=" + ref + "&requestRef=" + ref)
+        self.assertEqual(duplicate_context.status, 400)
+        self.assertEqual((await duplicate_context.json())["error"]["code"], "invalid-context-scope")
+        unknown_context = await self.request(path + "/context?requestRef=unknown")
+        self.assertEqual(unknown_context.status, 404)
+        self.assertEqual((await unknown_context.json())["error"]["code"], "request-not-found")
+        self.readable = False
+        denied = await self.request(path + "/responses/" + ref)
+        self.assertEqual(denied.status, 403)
+        denied_context = await self.request(context_url)
+        self.assertEqual(denied_context.status, 403)
 
     async def _assert_revocation_closes_stream(self, *, identity=False):
         entered, release = asyncio.Event(), asyncio.Event()

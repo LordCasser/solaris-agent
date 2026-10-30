@@ -14,8 +14,8 @@ from test_runtime import OWNER, PROVIDER, HASH, ROLE, Protocol, chat
 async def open_core(directory, channels=None, stream=None, authorize=None, tools=()):
     async def default(request):
         yield dict(type="result", text="answer:" + request["payload"]["messages"][-1]["content"], stop="stop")
-    return await create_agent_server(data_dir=directory, channels=channels or [chat()], providers=[PROVIDER], tools=tools,
-        implementation_hash=HASH, authorize=authorize or (lambda _: True), resolve_credential=lambda *_: "secret", protocol=Protocol(stream or default))
+    return await create_agent_server(data_dir=directory, channels=channels or [chat()], providers=[PROVIDER], registered_tools=tools,
+        implementation_hashes={channel.name: HASH for channel in channels or [chat()]}, authorize=authorize or (lambda _: True), resolve_credential=lambda *_: "secret", protocol=Protocol(stream or default))
 
 
 def branch(session):
@@ -125,7 +125,7 @@ def test_workflow_parent_safe_point_and_fresh_continuation_inherits_facts(tmp_pa
             initials.append(value)
             return dict(stage=0, initial=str(uuid4()))
         worker = {**ROLE, "end": {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}}
-        definition = define_workflow_channel(name="flow", version="1", roles=dict(worker=worker, finish=ROLE), parse_input=parse, initial=initial, advance=advance, read_output=lambda text, _: json.loads(text))
+        definition = define_workflow_channel(name="flow", version="1", configurations=dict(worker=worker, finish=ROLE), parse_input=parse, initial=initial, advance=advance, read_output=lambda text, _: json.loads(text))
         async def model(request):
             model_calls.append(request)
             if request["payload"].get("tools"):
@@ -425,7 +425,7 @@ def test_forged_safe_points_into_active_turn_or_unadopted_child_fail_cold_replay
                     seen.set()
                     await asyncio.Event().wait()
             worker = {**ROLE, "end": {"type": "object"}}
-            channels = [define_workflow_channel(name="flow", version="1", roles=dict(worker=worker), initial=lambda _: {}, advance=advance, read_output=lambda text, _: text)]
+            channels = [define_workflow_channel(name="flow", version="1", configurations=dict(worker=worker), initial=lambda _: {}, advance=advance, read_output=lambda text, _: text)]
             name = "flow"
             async def model(_):
                 yield dict(type="result", text="", stop="tools", toolCalls=[dict(id="end", name="end", arguments="{}")])
@@ -455,12 +455,24 @@ def test_forged_safe_points_into_active_turn_or_unadopted_child_fail_cold_replay
 
 
 def path_oracle(path, head):
+    from solaris_agent.response_storage import decode_change, is_encoded_change
+
     rows = {}
+    state = Records()
     for line in path.read_text().splitlines():
         row = json.loads(line)
-        for entry in row["changes"]:
+        changes = []
+        candidate = state.copy()
+        for raw in row["changes"]:
+            entry = dict(raw)
+            if is_encoded_change(entry["id"], entry["value"]):
+                entry["value"] = decode_change(path.parent, entry["id"], entry["value"], candidate)
+            changes.append(entry)
+            candidate[entry["id"]] = entry["value"]
+        state = candidate
+        for entry in changes:
             if entry["id"].startswith("node:"):
-                rows[entry["id"][5:]] = (entry["value"]["parent"], row["changes"])
+                rows[entry["id"][5:]] = (entry["value"]["parent"], changes)
     chain = []
     while head:
         parent, changes = rows[head]

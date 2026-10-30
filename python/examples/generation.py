@@ -38,7 +38,7 @@ async def main():
             data_dir=data_dir,
             channels=[channel],
             providers=[provider],
-            implementation_hash="0" * 64,
+            implementation_hashes={"text": "0" * 64},
             authorize=lambda _access: True,
             resolve_credential=lambda _owner, _ref: "controlled-secret",
             protocol=ControlledModel(),

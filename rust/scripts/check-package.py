@@ -76,7 +76,13 @@ def main() -> None:
         (consumer / "examples").mkdir()
         shutil.copyfile(RUST_DIR / "examples" / "delegation_contract.rs", consumer / "examples" / "delegation_contract.rs")
         shutil.copyfile(RUST_DIR / "examples" / "configuration_contract.rs", consumer / "examples" / "configuration_contract.rs")
+        shutil.copyfile(RUST_DIR / "examples" / "storage_owner_consumer.rs", consumer / "examples" / "storage_owner_consumer.rs")
         shutil.copyfile(RUST_DIR / "tests" / "public_api.rs", consumer / "tests" / "public_api.rs")
+        shutil.copyfile(RUST_DIR / "tests" / "metadata_deletion_consumer.rs", consumer / "tests" / "metadata_deletion_consumer.rs")
+        shutil.copyfile(RUST_DIR / "tests" / "conversation_wait.rs", consumer / "tests" / "conversation_wait.rs")
+        shutil.copyfile(RUST_DIR / "tests" / "session_rebind.rs", consumer / "tests" / "session_rebind.rs")
+        shutil.copyfile(RUST_DIR / "tests" / "recovery_snapshot_consumer.rs", consumer / "tests" / "recovery_snapshot_consumer.rs")
+        shutil.copyfile(RUST_DIR / "tests" / "tool_argument_storage.rs", consumer / "tests" / "tool_argument_storage.rs")
         manifest = consumer / "Cargo.toml"
         manifest.write_text(
             "\n".join(
@@ -105,10 +111,48 @@ def main() -> None:
             encoding="utf-8",
         )
         run(
-            ["cargo", "test", "--manifest-path", str(manifest), "--test", "public_api"],
+            ["cargo", "test", "--manifest-path", str(manifest), "--tests"],
             cwd=consumer,
             env=env,
         )
+        run(
+            ["cargo", "build", "--manifest-path", str(manifest), "--example", "storage_owner_consumer"],
+            cwd=consumer,
+            env=env,
+        )
+        owner_binary = TARGET_DIR / "debug" / "examples" / "storage_owner_consumer"
+        volume = temp_dir / "consumer-owned-volume"
+        volume.mkdir()
+        sentinel = volume / "sentinel"
+        sentinel.write_bytes(b"unchanged")
+        owner = subprocess.Popen(
+            [str(owner_binary), str(volume)],
+            cwd=consumer,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert owner.stdout is not None
+        ready = owner.stdout.readline()
+        assert ready.strip() == "OWNER_READY", ready
+        contender = subprocess.run(
+            [str(owner_binary), str(volume)],
+            cwd=consumer,
+            env=env,
+            input="",
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "OWNER_ERROR:volume-already-open:{\"constraint\":\"storage-owner\"}" in contender.stdout
+        assert sentinel.read_bytes() == b"unchanged"
+        assert owner.stdin is not None
+        owner.stdin.write("close\n")
+        owner.stdin.flush()
+        assert owner.stdout.readline().strip() == "OWNER_CLOSED"
+        assert owner.wait() == 0
         output = run(
             ["cargo", "run", "--manifest-path", str(manifest), "--example", "configuration_contract"],
             cwd=consumer,
@@ -126,8 +170,7 @@ def main() -> None:
                 "test",
                 "--manifest-path",
                 str(manifest),
-                "--test",
-                "public_api",
+                "--tests",
                 "--features",
                 "mcp",
             ],

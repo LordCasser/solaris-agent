@@ -7,18 +7,122 @@ import {defineInteractiveChannel,defineTool} from '../src/index.js';
 import {setup,role,query,deferred,values} from './workflow-fixture.js';
 const invoke=(name:string,args:unknown):ModelEvent=>({type:'result',text:'',stop:'tools',toolCalls:[{id:name,name,arguments:JSON.stringify(args)}]});
 const receipts=(p:ModelPayload):any[]=>p.messages.filter(m=>m.role==='tool').map(m=>{try{return JSON.parse(m.content);}catch{return m.content;}});
-const channel=(childTools:string[])=>defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...role,instructions:'PARENT',tools:['query']},delegation:{targets:{child:{...role,instructions:'CHILD',tools:childTools}},maxGeneration:1,maxChildren:2},limits:{timeoutMs:5000,maxModelCalls:15,maxToolCalls:20}});
-test('creation materials cannot drop source restrictions',async t=>{
- let received=false;
- const f=await setup(t,{channels:[channel([])],protocol:{async *stream({payload:p}){
+const channel=(childTools:string[],childModel='model/text')=>defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...role,instructions:'PARENT',tools:['query']},delegation:{targets:{child:{...role,model:childModel,instructions:'CHILD',tools:childTools}},maxGeneration:1,maxChildren:2},limits:{timeoutMs:5000,maxModelCalls:15,maxToolCalls:20}});
+test('child material requires current source read authorization, independent of its execution tools',async t=>{
+ let received=false,readDenied=false;
+ const f=await setup(t,{channels:[channel([],'model/denied')],providers:[{...provider,models:[...provider.models,{id:'denied',contextTokens:16_384,maxOutputTokens:1024}]}],authorize:a=>{
+  if(a.action==='read'&&a.model==='model/denied'&&a.tool?.name==='query'){readDenied=true;return false;}
+  return true;
+ },protocol:{async *stream({payload:p}){
   const results=receipts(p);
   if(p.messages[0].content.includes('CHILD')){received=p.messages.some(m=>m.content.includes('secret-from-query'));yield invoke('end',{text:'done'});return;}
   if(!results.length){yield invoke('query',{caseId:'private'});return;}
   if(results.length===1){yield invoke('conversation_create',{key:'child',target:'child',material:'secret-from-query'});return;}
   yield {type:'result',text:'finished',stop:'stop'};
- }},tools:[defineTool({...query(),execute:()=>({data:'secret-from-query'})})]});
+ }},registeredTools:[defineTool({...query(),execute:()=>({data:'secret-from-query'})})]});
  const s=await f.create();await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait();
- assert.equal(received,false,'restricted child received query-derived material without source ceiling');
+ assert.equal(readDenied,true,'child material was checked against current source read authorization');
+ const creation=values(await f.records(s.sessionId),'call:').find(call=>call.name==='conversation_create');
+ assert.equal(creation.reason,'conversation-forbidden','denied source read prevents child creation');
+ assert.equal(creation.details.constraint,'material-read');assert.equal(creation.details.sourceTool,'query');
+ assert.equal(typeof creation.details.sourceCallRef,'string');assert.equal(typeof creation.details.conversationId,'string');
+ assert.equal(creation.factStatus,'not-executed');
+ assert.equal(received,false,'the child never received source material after read was denied');
+ assert.equal(values(await f.records(s.sessionId),'conversation:').filter(value=>value.parent).length,0);
+});
+test('a target source-read denial fails only that creation and the parent can create an allowed sibling',async t=>{
+ let deniedRead=false;
+ const configured=defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...role,instructions:'PARENT',tools:['query']},
+  delegation:{targets:{denied:{...role,model:'model/denied',instructions:'DENIED',tools:['query']},worker:{...role,instructions:'WORKER CHILD',tools:[]}},maxGeneration:1,maxChildren:2},limits:{timeoutMs:10_000,maxModelCalls:12,maxToolCalls:16}});
+ const f=await setup(t,{channels:[configured],registeredTools:[defineTool({...query(),execute:()=>({data:{finding:'secret-from-query'}})})],providers:[{...provider,models:[...provider.models,{id:'denied',contextTokens:16_384,maxOutputTokens:1024}]}],authorize:a=>{
+  if(a.action==='read'&&a.model==='model/denied'&&a.tool?.name==='query'){deniedRead=true;return false;}
+  return true;
+ },protocol:{async *stream({payload:p}){
+  const results=receipts(p);
+  if(p.messages[0].content.includes('WORKER CHILD')){yield invoke('end',{text:'sibling completed'});return;}
+  if(!results.some(value=>value.finding==='secret-from-query')){yield invoke('query',{caseId:'private'});return;}
+  if(!results.some(value=>value?.error?.code==='conversation-forbidden')){yield invoke('conversation_create',{key:'denied-child',target:'denied',material:'private evidence'});return;}
+  if(!results.some(value=>value.conversationId)){yield invoke('conversation_create',{key:'allowed-child',target:'worker',material:'private evidence'});return;}
+  if(!results.some(value=>value.items?.some((item:any)=>item.status==='completed'))){
+   const child=results.find(value=>value.conversationId)!;
+   yield invoke('conversation_observe',{conversationIds:[child.conversationId],wait:true});return;
+  }
+  yield {type:'result',text:'parent continued',stop:'stop'};
+ }}});
+ const session=await f.create();
+ const receipt=await session.submit({branchId:'main',requestId:'target-read-denied',content:'root'});
+ const result=await receipt.wait();
+ assert.equal(result.status,'completed',JSON.stringify({result,calls:values(await f.records(session.sessionId),'call:'),children:values(await f.records(session.sessionId),'conversation:').filter(value=>value.parent)}));
+ assert.equal(deniedRead,true,'the denied target was checked against source read authorization');
+ const records=await f.records(session.sessionId),calls=values(records,'call:'),denied=calls.find(call=>call.name==='conversation_create'&&call.prepared?.target==='denied');
+ assert.equal(denied.reason,'conversation-forbidden');
+ assert.equal(denied.details.constraint,'material-read');assert.equal(denied.details.sourceTool,'query');
+ assert.equal(typeof denied.details.sourceCallRef,'string');assert.equal(typeof denied.details.conversationId,'string');
+ assert.equal(denied.factStatus,'not-executed');
+ const children=values(records,'conversation:').filter(value=>value.parent);
+ assert.equal(children.length,1);
+ assert.equal(children[0].configurationKey,'delegate:worker');
+ assert.equal(children[0].turn.terminal.status,'completed');
+ validateSessionRecordsFull(records);
+});
+test('heterogeneous child reads parent evidence without inheriting its execution tool',async t=>{
+ const toolContexts:{name:string;configurationKey:string;generation:number;parentConversationId:string|null}[]=[];
+ let sourceRead=false;
+ const source=defineTool({...query(),name:'tool-a',sources:['source-a'],execute:(_args,ctx)=>{toolContexts.push({name:'tool-a',configurationKey:ctx.configurationKey,generation:ctx.generation,parentConversationId:ctx.parentConversationId});return {data:'evidence from A'};}});
+ const childTool=defineTool({...query(),name:'tool-b',sources:['source-b'],execute:(_args,ctx)=>{toolContexts.push({name:'tool-b',configurationKey:ctx.configurationKey,generation:ctx.generation,parentConversationId:ctx.parentConversationId});return {data:'evidence from B'};}});
+ const configured=defineInteractiveChannel({name:'investigation',version:'1',tools:['tool-a','tool-b'],conversation:{...role,instructions:'PARENT'},
+  delegation:{targets:{worker:{...role,model:'model/child',instructions:'CHILD',tools:['tool-b']}},maxGeneration:1,maxChildren:1},limits:{timeoutMs:10_000,maxModelCalls:12,maxToolCalls:16}});
+ const f=await setup(t,{channels:[configured],registeredTools:[source,childTool],providers:[{...provider,models:[...provider.models,{id:'child',contextTokens:16_384,maxOutputTokens:1024}]}],authorize:a=>{
+  if(a.action==='read'&&a.model==='model/child'&&a.tool?.name==='tool-a'){sourceRead=true;return true;}
+  return true;
+ },protocol:{async *stream({payload:p}){
+  const results=receipts(p);
+  if(p.messages[0].content.includes('CHILD')){
+   assert.ok(p.tools?.some(tool=>tool.name==='tool-b'),'child may execute its configured tool');
+   assert.ok(!p.tools?.some(tool=>tool.name==='tool-a'),'parent source tool is not child execution authority');
+   if(!results.length){yield invoke('tool-b',{caseId:'child'});return;}
+   yield invoke('end',{text:'child completed'});return;
+  }
+  if(!results.length){yield invoke('tool-a',{caseId:'parent'});return;}
+  if(!results.some(value=>value.conversationId)){yield invoke('conversation_create',{key:'child',target:'worker',material:'analyze parent evidence'});return;}
+  if(!results.some(value=>value.items?.some((item:any)=>item.status==='completed'))){
+   const child=results.find(value=>value.conversationId)!;
+   yield invoke('conversation_observe',{conversationIds:[child.conversationId],wait:true});return;
+  }
+  yield {type:'result',text:'finished',stop:'stop'};
+ }}});
+ const session=await f.create();const rootConversationId=(await session.view()).conversationId;
+ assert.equal((await(await session.submit({branchId:'main',requestId:'heterogeneous-tools',content:'investigate'})).wait()).status,'completed');
+ assert.equal(sourceRead,true,'child creation checked read permission for its retained source');
+ assert.deepEqual(toolContexts,[
+  {name:'tool-a',configurationKey:'main',generation:0,parentConversationId:null},
+  {name:'tool-b',configurationKey:'delegate:worker',generation:1,parentConversationId:rootConversationId},
+ ]);
+});
+
+test('interactive child tool facts use their own turn and retain the originating input scope',async t=>{
+ const configured=defineInteractiveChannel({name:'investigation',version:'1',tools:[],conversation:{...role,instructions:'PARENT'},
+  delegation:{targets:{child:{...role,instructions:'CHILD',tools:['query']}},maxGeneration:1,maxChildren:1},limits:{timeoutMs:10_000,maxModelCalls:12,maxToolCalls:16}});
+ const f=await setup(t,{channels:[configured],registeredTools:[defineTool(query())],protocol:{async *stream({payload:p}){
+  const results=receipts(p);
+  if(p.messages[0].content.includes('CHILD')){if(!results.length)yield invoke('query',{caseId:'child'});else yield invoke('end',{text:'child done'});return;}
+  if(!results.some(value=>value.conversationId)){yield invoke('conversation_create',{key:'child',target:'child',material:'work'});return;}
+  if(!results.some(value=>value.items?.some((item:any)=>item.status==='completed'))){const child=results.find(value=>value.conversationId)!;yield invoke('conversation_observe',{conversationIds:[child.conversationId],wait:true});return;}
+  yield {type:'result',text:'parent done',stop:'stop'};
+ }}});
+ const session=await f.create();
+ assert.equal((await(await session.submit({branchId:'main',requestId:'child-facts',content:'root'})).wait()).status,'completed');
+ const child=session.activity().then(value=>value.conversations.find(conversation=>conversation.parentConversationId)!);
+ const childConversation=await child;
+ const page=await session.toolFacts({requestId:'child-facts',conversationId:childConversation.conversationId});
+ assert.deepEqual(page.items.map(fact=>fact.name),['query','end']);
+ assert.ok(page.items.every(fact=>fact.conversationId===childConversation.conversationId));
+ assert.ok(page.items.every(fact=>fact.investigationRef===undefined));
+ const endFact=page.items.find(fact=>fact.name==='end')!;
+ assert.deepEqual(JSON.parse((await session.readToolValue({requestId:'child-facts',conversationId:childConversation.conversationId,callRef:endFact.callRef,field:'evidence',offset:0,maxBytes:256})).text),{text:'child done'});
+ assert.equal((await(await session.submit({branchId:'main',requestId:'next-input',content:'next'})).wait()).status,'completed');
+ await assert.rejects(session.toolFacts({requestId:'next-input',conversationId:childConversation.conversationId}),/investigation-forbidden/);
+ await assert.rejects(session.toolFacts({requestId:'unknown-input',conversationId:childConversation.conversationId}),/investigation-forbidden/);
 });
 test('send rechecks tool authorization after source authorization awaits',async t=>{
  let armed=false,revoked=false;const release=deferred();
@@ -101,7 +205,7 @@ test('child birth ceiling survives close and broader authorization on recovery',
    samples++;assert.equal(p.tools?.some(t=>t.name==='query'),false);
    if(!broadened){started.resolve();await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));return;}
    if(!results.length){yield invoke('query',{caseId:'forged'});return;}
-   assert.match(String(results[0]),/tool-not-allowed/);yield invoke('end',{text:'child'});return;
+   assert.equal(results[0]?.error?.code,'tool-not-allowed');assert.equal(results[0]?.error?.details?.constraint,'conversation-tools');yield invoke('end',{text:'child'});return;
   }
   if(!results.length){yield invoke('conversation_create',{key:'child',target:'child',material:'work'});return;}
   if(results.length===1){yield invoke('conversation_observe',{wait:true});return;}
@@ -114,7 +218,7 @@ test('child birth ceiling survives close and broader authorization on recovery',
  const reopened=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
  assert.equal((await reopened.submission('r').wait()).status,'completed');
  const after=values(await f.records(s.sessionId),'conversation:').find(c=>c.parent);
- assert.deepEqual([after.id,after.tools,after.modelTools,after.turn.deadlineAt],[before.id,before.tools,before.modelTools,before.turn.deadlineAt]);
+ assert.deepEqual([after.id,after.tools,after.turn.deadlineAt],[before.id,before.tools,before.turn.deadlineAt]);
  assert.equal(samples,3);validateSessionRecordsFull(await f.records(s.sessionId));
 });
 
@@ -161,7 +265,7 @@ test('real sibling and previous-submission identities do not grant lifecycle con
   if(p.messages[0].content.includes('CHILD')){
    const self=/Conversation identity: ([^ .]+)/.exec(p.messages[0].content)![1];
    if(!results.length){await identities.promise;const other=childIds.find(id=>id!==self)!;yield {type:'result',text:'',stop:'tools',toolCalls:['conversation_observe','conversation_cancel'].map(name=>({id:name,name,arguments:JSON.stringify(name==='conversation_observe'?{conversationIds:[other]}:{conversationId:other})}))};return;}
-   assert.equal(results.length,2);for(const result of results)assert.match(String(result),/conversation-forbidden/);
+   assert.equal(results.length,2);assert.equal(results[0]?.reason,'snapshot');assert.equal(results[0]?.items?.[0]?.conversationId,childIds.find(id=>id!==self));assert.match(String(results[1]),/conversation-forbidden/);
    yield invoke('end',{text:'child'});return;
   }
   if(next){

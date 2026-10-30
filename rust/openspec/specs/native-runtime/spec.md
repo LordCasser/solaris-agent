@@ -98,7 +98,7 @@ Rust SHALL 通过 `Session::configuration()` 和 `Session::configure(values, bra
 
 ### Requirement: 模型 attempt 的单一工作类型
 
-Rust 运行时 SHALL 以具名 struct 表达模型 attempt 的必需字段，以 enum 表达结果与带完整错误字段的失败，未终结 SHALL 保留结果未知。采样、重试、usage 更新和摘要额度读取 SHALL 使用该工作类型，在通用 JSON journal 边界转换，不保留平行 typed cache 或第二账本。serde SHALL 保留现有扁平字段、未知扩展及计量缺失语义；开放业务正文仍可使用 JSON。
+Rust 运行时 SHALL 以具名 struct 表达模型 attempt 的必需字段，以 enum 表达结果与带完整错误字段（可选 details）的失败，未终结 SHALL 保留结果未知。采样、重试、usage 更新和摘要额度读取 SHALL 使用该工作类型，在通用 JSON journal 边界转换，不保留平行 typed cache 或第二账本。serde SHALL 保留现有扁平字段、未知扩展及计量缺失语义；开放业务正文仍可使用 JSON。
 
 #### Scenario: 已保存 attempt 重放
 - **WHEN** 运行时读取既有合法 JSONL 的登记、部分 usage 或终态 attempt
@@ -114,7 +114,7 @@ Rust 运行时 SHALL 以具名 struct 表达模型 attempt 的必需字段，以
 
 ### Requirement: 调查的本机结束工具与引用候选
 
-Rust SHALL 通过角色 `end` JSON Schema 和 crate root 的 `WorkflowContext::investigate` 实现共同 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md) 的调查完成合同。内建工具 SHALL 进入原执行、参数校验、证据、配对及恢复路径；实际模型工具和 system 完成义务随 session 定义冻结。调查终态 SHALL 只关联原成功 callRef，公开候选通过同一证据投影，父 handler 通过原 `save`/`finish` 资格边界采用。
+Rust SHALL 通过具名配置的 `end` JSON Schema 和 crate root 的 `WorkflowContext::investigate` 实现共同 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md) 的调查完成合同。内建工具 SHALL 进入原执行、参数校验、证据、配对及恢复路径；实际模型工具和 system 完成义务随 session 定义冻结。调查终态 SHALL 只关联原成功 callRef，公开候选通过同一证据投影，父 handler 通过原 `save`/`finish` 资格边界采用。
 
 #### Scenario: 证据后中断再恢复
 - **WHEN** end 证据、配对或调查终态已提交，父 handler 尚未完成阶段采用
@@ -173,6 +173,22 @@ Rust Journal SHALL 在已完整验证的前缀上按写集应用原逐记录规�
 #### Scenario: 写入所有者的 future 被丢弃
 - **WHEN** 阻塞提交已取得 owned guard，调用方 future 被丢弃且 close 等待
 - **THEN** 提交继续按原顺序完成至多一次发布，close 等待 guard 释放；完整行丢回执后冷重建得到同一结果，失败仍不发布候选
+
+### Requirement: Rust Journal 响应正文编码可逆
+
+Rust SHALL 在 Journal 层把逻辑 Records 与物理 JSONL 编码分开。模型响应正文以 session artifact 保存 canonical blocks，request 仅保留带长度和 SHA-256 的 descriptor；纯工具空正文保持内联且不新建 artifact。Journal 编码 SHALL 仅对明确定义的 request result、assistant history message、interactive conversation/input terminal，以及 `timeline-node.conversation`、`safe-point.conversation/input` 形状省略正文，不做任意递归替换。冷重放 SHALL 先验证 descriptor 路径、完整性和 responseRef 指向，再补齐逻辑正文并执行现有逐批完整 validator。responseRef 必须归属于精确原 request/turn/input/conversation；引用和内联正文并存、引用缺失、越权归属或 artifact 缺失/损坏均按 corrupt-session 拒绝。公共 history/model payload 投影 SHALL 移除内部 responseRef。
+
+#### Scenario: 近单批上限响应与冷重放
+- **WHEN** 符合模型输出字节与 wire 限制的大响应同时进入 request、assistant history、interactive terminal 和 timeline snapshots
+- **THEN** 物理批次只存一次 canonical blocks 与正文引用，冷读恢复原文，公开响应/历史/后续请求保持一致
+
+#### Scenario: 响应 artifact 写入失败
+- **WHEN** 模型响应已返回但正文 artifact 无法写入，Journal 仍可保存尝试状态
+- **THEN** 不提交成功结果，写入非重试的 storage-failed 结果，resume 不再次采样
+
+#### Scenario: 恶意或互相矛盾的磁盘引用
+- **WHEN** response artifact ref 不符合 session 文件名约束，或物理行同时包含 responseRef 与正文副本
+- **THEN** 不读取任意路径或静默覆盖正文，冷打开返回 corrupt-session
 
 ### Requirement: Rust 节点派生路径与资源身份固定
 
@@ -236,7 +252,7 @@ Rust SHALL 复用 Attempt 保存 final_fields，按安全整数原子合并每�
 
 ### Requirement: Rust 完整 Records 的基础统计读取
 
-Session::usage SHALL 固定完整物理 Records/seq，再在锁外执行当前基础 read 授权及交付复核，覆盖所有分支和 loop 轮。调查 SHALL 绑定原 requestId 与 workflow/loop 的实际根调查 ref；投影沿冻结 parent key/turnId 纳入监督后代，不暴露 child 别名或 interactive 调查入口。ask SHALL 使用目标 role 的 selected key、发送方原 conversation/submission 归属，interactive 输入范围包含所属 child。分组排序、null/zero、checked_add 溢出及 HTTP 错误遵守根 usage 合同。
+Session::usage SHALL 固定完整物理 Records/seq，再在锁外执行当前基础 read 授权及交付复核，覆盖所有分支和 loop 轮。调查 SHALL 绑定原 requestId 与 workflow/loop 的实际根调查 ref；投影沿冻结 parent key/turnId 纳入监督后代，不暴露 child 别名或 interactive 调查入口。ask SHALL 使用目标 configurationKey、发送方原 conversation/submission 归属，interactive 输入范围包含所属 child。分组排序、null/zero、checked_add 溢出及 HTTP 错误遵守根 usage 合同。
 
 #### Scenario: 授权等待期间新计量提交
 - **WHEN** 查询已经捕获原 Arc 快照，等待授权期间当前 attempt 继续提交
@@ -251,11 +267,32 @@ Session::usage SHALL 固定完整物理 Records/seq，再在锁外执行当前�
 
 Rust SHALL 以同一 session 的 conversation、ToolCall、request 和 journal 实现根 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)，由 Tokio 子任务执行子 conversation。子任务的提交资格 SHALL 通过 task-local conversation 身份、原 session epoch、所属 submission、父 turn 与祖先终态共同复核；本地 watch 取消只作用于目标子树，不能把子项失败写成整个输入停止。父级完成 SHALL 等待子任务清理。
 
+#### Scenario: 父级完成等待子任务清理
+- **WHEN** 父 conversation 结束当前 turn 时，其 child task 正在执行，或 child 的外部调用结果迟到
+- **THEN** 父级等待子任务完成清理；原 session epoch、submission、父 turn 和祖先状态阻止迟到结果提交，局部取消不会终止其他 conversation
+
+### Requirement: Rust conversation 工具选择与配置身份
+
+`ServerOptions::registered_tools` SHALL 是全局用户工具注册入口，MCP adapter SHALL 继续将工具转换为同一 `Tool` 注册形式。channel `tools` SHALL 保持工具名称上限；configuration.tools 省略时 conversation 继承 channel 上限，显式列表与上限求交，空列表禁用用户工具。直接 `WorkflowContext::request` SHALL 始终不提供工具。
+
+conversation、冻结 request owner 和 `ToolContext` SHALL 使用 `configurationKey` 标识具名配置；ToolContext SHALL 同时暴露 `generation`、`parent_conversation_id`。子项用户工具 SHALL 由 channel 上限、target 配置、原输入选择和当前授权确定，不与父 conversation 当前工具列表求交。材料来源 SHALL 使用原 callRef 和参数复核当前 read 授权，不要求来源工具名位于接收方 conversation 的可执行工具集合。
+
 `conversation_create`、`conversation_observe`、`conversation_cancel` 与 `conversation_message` SHALL 作为 SDK intrinsic ToolCall 进入原配对、当前授权与恢复路径，不借用宿主 ToolHandler 或外部工具许可。`observe(wait=true)` SHALL 先订阅 commit 通知再读状态；挂起的是原调用 future，不登记模型 attempt、新 turn 或轮询请求。
+
+Rust `observe` 的显式 `conversationIds` SHALL 只接受同一 owner submission 和同一当前有效根 conversation turn 下的目标；省略时仍选择直接 child。cancel 继续限制为直接 child。等待环 SHALL 从原 Records 派生：活动 parent 到未终结 child 的隐式收尾边，以及已派发、仍阻塞且处于活动 batch 的 observe wait 边。候选目标可达 caller 时返回普通 ToolCall 失败 `wait-deadlock`/400，details 为 `{constraint:"wait-cycle",conversationId,targetConversationId}`，不停止目标。只有实际挂起时才在图检查的同一 state 临界区为原 call 首次提交 `attempts=1` 与 `startedAt`；恢复不重复增加。任一目标终结或 caller 收到消息后不保留等待边；通知 lagged 时重新读取提交快照。create receipt SHALL 带 `{wait:{conversationIds:[conversationId],wait:true}}`，并由可用 observe 的 conversation 得到原 ID 等待指引。
+
+#### Scenario: 配置选择、出生工具上限与来源授权
+- **WHEN** interactive conversation 的配置省略 `tools`，输入选择一个配置工具，父 conversation 创建一个具有不同 target 工具配置的 child，并将父级材料发送给 child
+- **THEN** conversation 只获得 channel 上限与输入选择的交集；child 的工具按 target 配置、同一输入选择和当前授权独立计算，不受父级当前工具列表限制；材料按原 callRef 与参数复核当前 read 权限，即使来源工具名不在 child 工具列表中也可提供
+- **AND** 直接 `WorkflowContext::request` 的冻结请求不携带工具；`ToolContext` 标识配置、generation 和 parent conversation
 
 #### Scenario: 等待父级与正在运行的子项通信
 - **WHEN** 模型和外部工具并发名额均为 1，父级挂起 observe，子项通过 ask/send 协调
 - **THEN** 等待不占并发名额，ask 使用独立冻结无工具请求，send 的原回执与收件事实同提交保存；接收者只在闭合边界消费，主消息投影保留 senderConversationId，模型消息保留正文来源标记
+
+#### Scenario: 同树显式等待和等待环
+- **WHEN** conversation 显式等待同树兄弟或 ancestor，已有活动等待路径可从目标回到 caller
+- **THEN** 正常 sibling wait 可挂起并由消息/终态唤醒；成环候选返回 wait-deadlock 和 wait-cycle 详情，不创建第二个等待实体、不停止目标；自等与隐式 parent-child 收尾边同样参与检测
 
 #### Scenario: 子任务中断与当前权限复核
 - **WHEN** 子任务被取消、父级停止、运行时关闭或收到迟到外部结果
@@ -264,3 +301,123 @@ Rust SHALL 以同一 session 的 conversation、ToolCall、request 和 journal �
 #### Scenario: 限深与投影隔离
 - **WHEN** 子项达到 channel 的 maxGeneration 或模型伪造更深的 create 调用
 - **THEN** 工具 schema 与提示不暴露 create，实际派发仍独立拒绝；子项模型流及历史不写入 interactive 主消息或 partial，usage 通过原 submission 汇总，并将 ask 请求保留为独立 purpose
+
+### Requirement: Rust 结构化服务错误沿原事实传播
+
+Rust `Error` SHALL 提供可选 `details: Option<Value>` 与 `with_details` builder；SDK 构造的 details SHALL 为对象，只含公开约束和定位字段。HTTP 错误响应、`Session::watch`/SSE 最终 input.error、`Submission::wait` 与 `Session::find_input` SHALL 投影相同 code、message 和可选 details。已接纳错误 details SHALL 写入原 input stop/terminal，工具错误 SHALL 写入原 ToolCall 并通过 ToolFact 顶层 details 和模型错误回执投影；不增加独立账本。已提交的 input stop/terminal、request stop 与已终结 attempt/ToolCall 上的 details SHALL 随原事实不可变：已有 details 不得修改或删除，原本没有 details 时不得在后续提交补加。
+
+#### Scenario: 可选 details 的已接纳错误冷读
+- **WHEN** 模型调用在 input 已接纳后返回带 details 的错误，并关闭后重新打开 session
+- **THEN** SDK wait、SSE result input、HTTP input 查询与冷读均保留相同 code、message、details；无 details 的错误仍省略该字段
+
+#### Scenario: 子项材料读取拒绝局部失败
+- **WHEN** target 模型当前 read 权限拒绝某一来源工具
+- **THEN** 原 conversation_create ToolCall 记录 conversation-forbidden 及 material-read details，模型错误回执和 ToolFact 保留该 details，child 不创建且父级可继续执行
+
+#### Scenario: 取消和失败写入竞争
+- **WHEN** 已提交取消后迟到的带 details 错误返回，或包含 details 的 stop 批次写入失败
+- **THEN** 既有 stop/terminal 不被覆盖；写入失败不发布 details，冷重放只恢复成功提交的事实
+
+#### Scenario: 已提交错误细节不可改写
+- **WHEN** 后续 journal 批次修改或删除已保存 input、request、attempt 或闭合 ToolCall 的 details，或为原本无 details 的终态补加 details
+- **THEN** 提交和冷重放拒绝该记录为 corrupt-session
+
+### Requirement: Rust 数据卷操作系统级独占所有权
+
+`AgentServer::create` SHALL canonicalize 数据目录并在任何可写 Journal 打开、创建或修尾前，以标准库文件锁取得覆盖服务生命周期的非阻塞独占 owner。锁 SHALL 留在独立的卷锁文件上且不 unlink；OS 锁竞争 SHALL 返回 `volume-already-open`/409 和 `{constraint:"storage-owner"}`，其他锁文件 I/O 错误保留 `storage-failed`。同进程 `VOLUMES` 集合可作为快速拒绝检查，但不能替代 OS 锁。服务关闭 SHALL 拒绝新存储打开、等待已开始的受控 Journal 操作结束、关闭全部 session Journal 后释放 owner；即使某 Journal close 出错也继续清理。该合同仅针对本机 OS 文件锁，不承诺跨主机或分布式一致性。
+
+#### Scenario: 多进程卷竞争与别名
+- **WHEN** 一个进程持有数据卷 owner，另一个进程通过相同或规范化后相同的符号链接路径尝试创建服务
+- **THEN** 后者在打开或修复业务 Journal 前得到稳定冲突错误，卷内已有业务文件保持不变；独立目录仍可并行取得 owner
+
+#### Scenario: 正常关闭与进程终止
+- **WHEN** owner 正常关闭，或持锁进程被操作系统终止
+- **THEN** 所有受控 Journal 收尾后或 OS 回收 fd 后，下一服务可取得锁并经显式 Session resume 或 AgentServer recover 恢复原事实
+
+### Requirement: Rust recover 保留枚举时的对象身份
+
+`AgentServer::recover` SHALL 在 `storage_gate` 读锁内完成目录快照及对应 `Stored` 对象加载，再释放该锁执行恢复和授权。每个 `Stored` SHALL 在修复 Journal 尾部前、持有其状态锁时确认未删除且已有有效 `init`；缺少 init 的孤立目录跳过，不创建 Journal。快照对象在授权等待期间被删除后 SHALL 跳过；不得按原 ID 重新加载同 ID 新建的对象。完整记录损坏和真实存储错误继续返回错误。
+
+#### Scenario: 恢复授权期间删除并重建
+- **WHEN** recover 已加载多个 session，首个 session 的执行授权等待期间，后续 session 被删除并以相同 ID 重建
+- **THEN** recover 跳过旧 Stored，新对象保持未受旧恢复写入；已删除目录没有被重建，后续 cold recover 正常完成
+
+#### Scenario: 未初始化目录
+- **WHEN** 恢复快照包含没有 `init` 的 session 目录
+- **THEN** 不修尾、不创建空 Journal、不调度该目录，其他 session 继续恢复
+
+### Requirement: Rust session metadata 与静止删除入口
+
+Rust SHALL 通过 `AgentServer::create_session(channel, id, owner, metadata: Option<Value>)` 以 crate-native 参数承载可选 metadata；首次 `init` 和 metadata 必须同一 Journal 提交。`Session::view` 与 `AgentServer::list_sessions` 从 init 投影 metadata。服务 SHALL 通过 `AgentServer::delete_session(channel, id, owner)` 承接共享 session-service 删除边界。获准且静止的 session 删除 SHALL 在同一个 lifecycle task 中持有 `storage_gate`；session guard SHALL 将工作检查、rename、旧 Runtime/Journal 失效及 cache 淘汰串行化，task 随后清理 rename 路径。调用方 future 取消不得中止已接受操作，服务 close 必须等 task 结束后才释放卷 owner。旧 Runtime 的 `deleted` 身份与普通 `Session::close` 区分，避免拒绝删除已关闭但仍存在的静止 session。
+
+#### Scenario: 创建重试与冷读取
+- **WHEN** session 首次创建提交了 metadata，随后以另一 metadata 重试并冷重开
+- **THEN** 只有首次持久值通过授权 view/list 返回，省略时不生成字段，重复业务 ID 不影响 session 身份
+
+#### Scenario: 删除任务与服务关闭
+- **WHEN** session 已 rename 且临时目录清理尚未结束，调用方 future 被取消并发起服务 close
+- **THEN** 删除继续持有 `storage_gate` 完成 registry 淘汰和清理，close 等待受控 I/O；显式同 ID create 只能在旧删除释放 gate 后创建新 Stored
+
+#### Scenario: 迟到授权的旧对象操作
+- **WHEN** delete 或 submit 的授权等待跨过旧 session 删除与同 ID 重建
+- **THEN** delete 按当前 registry 中的 Arc 身份拒绝淘汰新对象，submit 在旧 Runtime 的执行资格检查失败，不能向新 Journal 写入
+
+### Requirement: Rust session 按 channel 绑定实现并显式 rebind
+
+Rust `ServerOptions` SHALL 以 `implementation_hashes` 按 channel 名称提供实现标识。创建时冻结对应 channel 的初始配置和 hash；后续 input 固定 `bindingId`，旧 input 缺少该字段时解析为 `initial`。rebind 追加绑定快照并更新当前 binding 指针，不改写 init、旧 input、冻结 request 或来源事实。历史配置按 input binding 读取，child 配置按其 `ownerSubmissionId` 对应 input binding 读取；安全点保存 binding，rewind 恢复该 binding 和默认配置。HTTP 路由由共享 session-service 规格定义，Rust `Session::rebind(RebindOptions)` 使用同一提交边界。视图兼容性检查只使用当前静态 channel、provider、tool 注册，不重新读取 skills 或调用凭据、MCP 与宿主 callback。
+
+#### Scenario: 输入授权等待期间 rebind
+- **WHEN** input 正在等待旧 binding 的执行授权，且 rebind 先提交
+- **THEN** input 重新按当前 binding 检查执行权限，并在提交时固定新的 `bindingId`；新配置授权失败时不接纳 input
+
+#### Scenario: 历史 input 与 rewind 跨越 rebind
+- **WHEN** session 已 rebind 后读取旧 input，或 rewind 到旧 binding 的安全点
+- **THEN** 历史 input 按原 binding 读取，rewind 恢复安全点所保存的 binding；冷打开重放得到同一绑定关系
+
+#### Scenario: rebind 的能力和忙碌边界
+- **WHEN** generation、workflow 或 loop 请求 rebind，或 interactive 存在在途/排队工作
+- **THEN** 前者返回 `unsupported-capability`，后者返回 `session-busy`；不会改写或迁移现有工作
+
+### Requirement: Rust session 活动从原 Journal 派生
+
+Rust SHALL 通过 `Session::activity` 和 `Session::watch_scope` 从同一已提交 Journal 快照投影 session/conversation 活动；观察 SHALL 复用已有通知与读取授权，不保存第二份活动账本。session 观察首发 snapshot，再对提交发 activity；conversation scope 只收窄投影，request 与 conversation scope 互斥。工具变更 SHALL 产生不含参数和结果的摘要事件，包含 sessionId、commitSeq、conversationId、turnId、callRef、工具名、状态、可用时间及 SHA-256 原始参数摘要；缺失持久时间或原始参数时投影 null。当前 timeline branch 外的输入和会话不出现在活动投影。工具 facts/read SHALL 支持 interactive 的 requestId+conversationId，并保留 workflow 的 requestId+investigationRef；工具值仍按 input 原 binding 和当前 read 授权交付。稳定 workflow 进度继续通过 `find_input(request_id).progress` 读取。
+
+#### Scenario: conversation 父子活动与工具摘要
+- **WHEN** interactive session 有真实父子 conversation 和已登记工具调用
+- **THEN** 活动投影保留父子 ID 及当前状态但不公开内部 role；工具事件包含身份与参数摘要，不含参数、结果或私有执行数据
+
+#### Scenario: 运行中调用与冷开未知结果
+- **WHEN** 当前进程仍持有工具调用执行资格，或 session 冷打开后原调用无已提交结果
+- **THEN** 前者显示 running，后者显示 unknown；未派发调用显示 not-executed，不能将冷进程的调用继续报告为运行中
+
+#### Scenario: interactive 历史工具值读取
+- **WHEN** 调用方以原 requestId 和 conversationId 读取工具事实或参数/结果值
+- **THEN** 选择固定原 input、turn 和提交位置，复查原 binding 的当前 read 权限；撤权拒绝读取，观察和读取都不恢复或重新执行工作
+
+### Requirement: Rust Chat Completions 保留 reasoning blocks
+
+Rust `ChatCompletions` SHALL 只将真实 `reasoning_content` 与普通 `content` 映射为有序 `text`/`reasoning` blocks；同一 delta 按 text 后 reasoning 的顺序处理，相邻同类型块合并。自定义 text-only `Protocol` 以 text block 表达，不能合成 reasoning。`request.result`、assistant history、input partial 与公开 history SHALL 保留 blocks，而业务 `text`/`content` 只含普通正文；Chat Completions 历史回送 SHALL 将 reasoning blocks 合并回 `assistant.reasoning_content`。preview SHALL 按 requestRef/attempt 仅保存在内存，在失败、重试、取消或 close 后清除；session activity snapshot 可含当前 `partials`，session SSE delta 需携带 session/conversation/turn 身份、requestRef、attempt、kind、blockIndex、sequence，direct request 使用 null conversation/turn。`Session::response` 和 HTTP `GET /channels/:channel/sessions/:sessionId/responses/:requestRef` SHALL 投影原已接纳 `request.result`，冷读与 history 使用同一 blocks；读取使用原 input binding/source 和当前 read 权限，不受 current branch 投影限制。core 对所有输出 text/reasoning blocks 合计限制为 1 MiB；Chat Completions wire 响应另有 512 KiB 上限。工具传入模型的 `maxModelOutputBytes` 不限制模型输出。失败接纳不公开部分 history。
+
+#### Scenario: Chat Completions 混合 reasoning 内容
+- **WHEN** Chat Completions delta 同时带 `content` 与 `reasoning_content`，或跨 frame 交错到达
+- **THEN** adapter 按实际顺序输出有类型 blocks，相邻同类型片段合并，`text` 只含正文，并只回送已保存的 reasoning block
+
+#### Scenario: attempt 预览失败或重试
+- **WHEN** attempt 已发出 text/reasoning delta 后失败、重试、取消或 session close
+- **THEN** 对应 requestRef/attempt 的 ephemeral partial 被清除，不拼入新 attempt、accepted response 或历史
+
+#### Scenario: 按 requestRef 冷读 response
+- **WHEN** 完整结果已接纳，调用方在恢复后或 rewind 后读取原 requestRef
+- **THEN** API 返回原 model/text/stop/blocks 和读时 commitSeq，经原 input binding/source 的当前 read 权限校验，不调用旧模型实现
+
+### Requirement: Rust 暴露冻结 request 的 context 预算
+
+Rust SHALL 通过 `Session::context(request_ref)` 和 HTTP `GET /channels/:channel/sessions/:sessionId/context?requestRef=...` 读取已冻结请求的 `{sessionId, requestRef, commitSeq, model, contextTokens, estimatedInputTokens, reservedOutputTokens, headroomTokens, remainingInputTokens}`。投影 SHALL 使用 request 保存的 input 估值、payload 输出预留、原 input binding 的模型窗口和 headroom；未配置值为 null，任一预算项未知时余量为 null，否则余量为各预算项相减并截断到零。读取 SHALL 使用 response 相同的 request/input/branch 定位及当前 read/source 授权，不要求 result 已产生，不调用模型、MCP、skills、compaction，不累计 usage，也不写 Journal。HTTP query 必须恰有一个非空 `requestRef`，否则返回 `invalid-context-scope`/400；未知请求返回 `request-not-found`/404。
+
+#### Scenario: 冻结后且模型仍运行时读取预算
+- **WHEN** request 已提交但尚无完整 result，调用方读取其 requestRef
+- **THEN** 返回原冻结请求预算；读取不等待模型完成，也不改变 request 或 session 状态
+
+#### Scenario: 旧分支请求与授权
+- **WHEN** request 所属 input 在 rebind 或 rewind 前冻结，且调用方仍获准读取原 input/source
+- **THEN** 返回原 request 的绑定模型和保存估值；当前授权拒绝时不返回预算内容

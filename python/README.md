@@ -30,7 +30,7 @@ Python SDK 的方法使用 `snake_case`。持久化模型配置和 HTTP 请求�
 
 `Channel` / `Tool` 使用 dataclass 保存 JSON 定义和部署回调；SDK 返回 `Session` / `Submission` 对象，`watch()` 是异步生成器。HTTP 入口为 `solaris_agent.http.create_http_app`，返回 `aiohttp.web.Application`。可选 MCP 入口为 `solaris_agent.mcp.define_mcp_tool`。完整接线见[开发指南](docs/development.md)。
 
-公开 SDK 由定义函数、`AgentServer` 工厂及 session/submission/workflow 调用组成。server 的运行态和装配映射使用下划线前缀作为内部实现；构造时会复制 `Channel.config`、`Tool.spec` 和 endpoint JSON，之后改动宿主持有的定义对象不会改变已装配实例。Python 无法冻结回调闭包，宿主负责不在装配后替换其依赖实现，并据此提供 `implementation_hash`。
+公开 SDK 由定义函数、`AgentServer` 工厂及 session/submission/workflow 调用组成。server 的运行态和装配映射使用下划线前缀作为内部实现；构造时会复制 `Channel.config`、`Tool.spec` 和 endpoint JSON，之后改动宿主持有的定义对象不会改变已装配实例。Python 无法冻结回调闭包，宿主负责不在装配后替换其依赖实现，并通过 `implementation_hashes` 为每个已装配 channel 提供实现摘要。
 
 用 wheel 在干净虚拟环境检查独立安装及 consumer 调用：
 

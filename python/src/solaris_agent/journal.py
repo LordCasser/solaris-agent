@@ -61,7 +61,7 @@ def _storage_failure() -> ServiceError:
     return ServiceError("storage-failed", 503)
 
 
-def _decode_log(data: bytes, validate: Validate | None) -> tuple[Records, int, int]:
+def _decode_log(data: bytes, validate: Validate | None, decode_change=None) -> tuple[Records, int, int]:
     complete_bytes = data.rfind(b"\n") + 1
     try:
         text = data[:complete_bytes].decode("utf-8", errors="strict")
@@ -83,13 +83,18 @@ def _decode_log(data: bytes, validate: Validate | None) -> tuple[Records, int, i
                     raise ValueError()
                 changed: set[str] = set()
                 candidate = records.copy()
+                changes = []
                 for raw in row["changes"]:
                     if not isinstance(raw, dict) or not _valid_id(raw.get("id")) or "value" not in raw or raw["id"] in changed:
                         raise ValueError()
                     changed.add(raw["id"])
-                    candidate[raw["id"]] = _json_value(raw["value"])
+                    value = _json_value(raw["value"])
+                    if decode_change:
+                        value = decode_change(raw["id"], value, candidate)
+                    candidate[raw["id"]] = value
+                    changes.append({"id": raw["id"], "value": value})
                 candidate.commit_seq = int(row_seq)
-                prepared_indexes = records.indexes.prepare(candidate, row["changes"])
+                prepared_indexes = records.indexes.prepare(candidate, changes)
                 candidate.candidate_versions = prepared_indexes[1]
                 if validate:
                     validate(candidate, records)
@@ -108,10 +113,18 @@ def _decode_log(data: bytes, validate: Validate | None) -> tuple[Records, int, i
 class Journal:
     """JSONL storage; the runtime serializes preparation and publication."""
 
-    def __init__(self, path: str | os.PathLike[str], validate: Validate | None = None, *, validate_candidate=None):
+    def __init__(self, path: str | os.PathLike[str], validate: Validate | None = None, *, validate_candidate=None,
+                 encode_changes=None, decode_change=None):
         self.path = Path(path)
         self.validate = validate
         self.validate_candidate = validate_candidate
+        if (validate is not None and getattr(validate, "__module__", None) == "solaris_agent.core"
+                and getattr(validate, "__name__", None) == "_validate"):
+            from .response_storage import decode_change as decode_response_change, encode_changes as encode_response_changes
+            encode_changes = encode_changes or encode_response_changes
+            decode_change = decode_change or (lambda key, value, records: decode_response_change(self.path.parent, key, value, records))
+        self.encode_changes = encode_changes
+        self.decode_change = decode_change
         self.records = Records()
         self.seq = 0
         self.faulted = False
@@ -123,7 +136,7 @@ class Journal:
             return
         except OSError:
             raise _storage_failure() from None
-        self.records, self.seq, _ = _decode_log(data, validate)
+        self.records, self.seq, _ = _decode_log(data, validate, decode_change)
 
     def repair_tail(self) -> None:
         if self._closed:
@@ -146,7 +159,7 @@ class Journal:
             handle = self.path.open("a+b", buffering=0)
             handle.seek(0)
             data = handle.read()
-            records, seq, complete_bytes = _decode_log(data, self.validate)
+            records, seq, complete_bytes = _decode_log(data, self.validate, self.decode_change)
             if complete_bytes != len(data):
                 handle.truncate(complete_bytes)
                 handle.flush()
@@ -226,7 +239,8 @@ class Journal:
             self.validate(candidate, self.records)
         next_seq = self.seq + 1
         try:
-            data = (json.dumps({"version": 1, "seq": next_seq, "changes": proposed}, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
+            encoded_changes = self.encode_changes(proposed, candidate) if self.encode_changes else proposed
+            data = (json.dumps({"version": 1, "seq": next_seq, "changes": encoded_changes}, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
         except (TypeError, ValueError, UnicodeEncodeError):
             raise ServiceError("invalid-json") from None
         if len(data) > MAX_RECORD_BYTES:

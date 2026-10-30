@@ -23,7 +23,7 @@ for(const point of ['call','evidence','adoption','stage'] as const)for(const rep
     await Promise.race([ready,new Promise<never>((_,reject)=>{const timer=setTimeout(()=>reject(new Error('Child did not reach checkpoint')),5000);timer.unref();})]);
     const exited=once(child,'exit');child.kill('SIGKILL');await exited;
     const before=await readRecords(dataDir,sessionId);const oldCall=values(before,'call:')[0],oldChild=values(before,'conversation:')[0];
-    const f=await setup(t,{dataDir,tools:[defineTool({...query(),replay,
+    const f=await setup(t,{dataDir,registeredTools:[defineTool({...query(),replay,
       execute:async()=>{await appendFile(join(dataDir,'external-actions'),'executed\n');return {data:'evidence'};},toModel:r=>JSON.stringify(r),
     })]});
     const session=await f.core.openSession({channel:'investigation',sessionId,principal:owner});

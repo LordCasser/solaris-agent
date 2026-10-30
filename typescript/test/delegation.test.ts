@@ -15,7 +15,7 @@ function channel(kind:'workflow'|'interactive',options:{maxGeneration?:number;ma
   const delegation={targets:{worker:options.worker??worker},maxGeneration:options.maxGeneration??1,maxChildren:options.maxChildren??4};
   const common={name:'investigation',version:'1',delegation,tools:options.tools??[],limits:{timeoutMs:10_000,maxModelCalls:options.maxModelCalls??20,maxToolCalls:30,toolTimeoutMs:5000}};
   if(kind==='interactive')return defineInteractiveChannel({...common,conversation:options.parent??parent});
-  return defineWorkflowChannel<string,string,{}>({...common,readOutput:text=>text,execute:{roles:{parent:options.parent??parent},initial:()=>({}),async advance(_c,ctx){const result=await ctx.investigate('parent','parent',ctx.input);if(result.status==='completed')await ctx.finish(JSON.stringify(result.candidate));}}});
+  return defineWorkflowChannel<string,string,{}>({...common,readOutput:text=>text,execute:{configurations:{parent:options.parent??parent},initial:()=>({}),async advance(_c,ctx){const result=await ctx.investigate('parent','parent',ctx.input);if(result.status==='completed')await ctx.finish(JSON.stringify(result.candidate));}}});
 }
 const isWorker=(p:ModelPayload)=>p.messages[0].content.includes('WORKER');
 const receipts=(p:ModelPayload)=>p.messages.filter(m=>m.role==='tool').map(m=>{try{return JSON.parse(m.content);}catch{return m.content;}});
@@ -89,9 +89,9 @@ for(const kind of ['workflow','interactive'] as const)test(`${kind}: parallel ch
   assert.deepEqual(await numericHandle.usage(),beforeCold);readable=false;await assert.rejects(numericHandle.usage(),/forbidden/);
 });
 
-test('generation boundary is hidden and enforced; child tools cannot exceed parent and one permit never deadlocks',async t=>{
+test('generation boundary hides further delegation while each child uses its configured tools; one permit never deadlocks',async t=>{
   const seen:ModelPayload[]=[];let forbidden=0;
-  const f=await setup(t,{channels:[channel('workflow',{tools:['query'],worker:{...worker,tools:['query']}})],maxConcurrentRequests:1,maxConcurrentTools:1,tools:[defineTool({...query(),execute:()=>{forbidden++;return {data:'bad'};}})],protocol:{async *stream(r){
+  const f=await setup(t,{channels:[channel('workflow',{tools:['query'],worker:{...worker,tools:['query']}})],maxConcurrentRequests:1,maxConcurrentTools:1,registeredTools:[defineTool({...query(),execute:()=>{forbidden++;return {data:'bad'};}})],protocol:{async *stream(r){
     const p=r.payload;seen.push(p);const results=receipts(p);
     if(isWorker(p)){
       assert.ok(!p.tools?.some(t=>['query','conversation_create'].includes(t.name)));
@@ -120,6 +120,35 @@ test('child cancellation is local',async t=>{
   assert.equal(childStarted,true);validateSessionRecordsFull(records);
 });
 
+test('same-tree observe accepts an ID, rejects snapshot self, exposes reusable wait parameters, and detects an implicit ancestor cycle',async t=>{
+ let childId='',parentId='',cycleCode='',cycleDetails:unknown,childGuidance=false,snapshotSelfDenied=false;
+ const childReady=deferred();
+ const f=await setup(t,{channels:[channel('interactive',{maxGeneration:2})],maxConcurrentRequests:2,protocol:{async *stream(r){
+  const p=r.payload,results=receipts(p);
+  if(isWorker(p)) {
+   childGuidance=p.messages[0].content.includes('use conversation_observe with wait=true');
+   if(!results.length){await childReady.promise;parentId=/Parent conversation: ([^. ]+)/.exec(p.messages[0].content)?.[1]??'';yield invoke('conversation_observe',{conversationIds:[parentId],wait:true});return;}
+   const failure=results.find(value=>value?.error?.code==='wait-deadlock')?.error;
+   const selfDenied=results.some(value=>String(value).includes('conversation-forbidden'));
+   if(failure&&!selfDenied){cycleCode=failure.code;cycleDetails=failure.details;yield invoke('conversation_observe',{conversationIds:[childId]});return;}
+   if(failure){snapshotSelfDenied=selfDenied;yield end('cycle rejected');return;}
+   yield end('unexpected');return;
+  }
+  if(!results.length){yield invoke('conversation_create',{key:'child',target:'worker',material:'work'});return;}
+  const created=results.find(value=>value.conversationId);
+  if(created&&!results.some(value=>value.items)) {childId=created.conversationId;childReady.resolve();assert.deepEqual(created.wait,{conversationIds:[childId],wait:true});yield invoke('conversation_observe',created.wait);return;}
+  const failed=results.find(value=>value?.error?.code);
+  if(failed)throw new Error(JSON.stringify(failed));
+  yield {type:'result',text:'finished',stop:'stop'};
+ }}});
+ const s=await f.create(),result=await(await s.submit({branchId:'main',requestId:'same-tree-wait',content:'root'})).wait();
+ const finalCalls=values(await f.records(s.sessionId),'call:');assert.equal(result.status,'completed');assert.ok(childId,JSON.stringify({result,calls:finalCalls}));assert.ok(parentId);assert.equal(childGuidance,true);assert.equal(snapshotSelfDenied,true,JSON.stringify(finalCalls.filter(call=>call.name==='conversation_observe')));
+ assert.equal(cycleCode,'wait-deadlock');assert.deepEqual(cycleDetails,{constraint:'wait-cycle',conversationId:childId,targetConversationId:parentId});
+ const records=await f.records(s.sessionId),observer=values(records,'call:').find(call=>call.name==='conversation_observe'&&call.conversationKey!=='main'&&call.prepared?.wait);
+ assert.equal(observer.attempts,0,'rejected wait was not durably dispatched as a blocking edge');
+ assert.equal(observer.details.constraint,'wait-cycle');validateSessionRecordsFull(records);
+});
+
 test('finite recursive delegation and upward communication cannot grant lifecycle control',async t=>{
   let parentId='',siblingId='';
   const f=await setup(t,{channels:[channel('interactive',{maxGeneration:2,maxChildren:6})],maxConcurrentRequests:1,maxConcurrentTools:1,protocol:{async *stream(r){
@@ -128,8 +157,8 @@ test('finite recursive delegation and upward communication cannot grant lifecycl
       const level=Number(/Generation: (\d+)/.exec(p.messages[0].content)?.[1]);
       if(level===2){assert.ok(!p.tools?.some(t=>t.name==='conversation_create'));yield end('leaf');return;}
       if(!results.length){yield invoke('conversation_cancel',{conversationId:parentId});return;}
-      if(results.length===1){assert.match(String(results[0]),/conversation-forbidden/);yield invoke('conversation_observe',{conversationIds:[siblingId]});return;}
-      if(results.length===2){assert.match(String(results[1]),/conversation-forbidden/);yield invoke('conversation_create',{key:'leaf',target:'worker',material:'leaf'});return;}
+      if(results.length===1){assert.match(String(results[0]),/conversation-forbidden/);yield invoke('conversation_observe',{conversationIds:[parentId]});return;}
+      if(results.length===2){assert.equal(results[1]?.reason,'snapshot');assert.ok(results[1]?.items?.some((item:any)=>item.conversationId===parentId));yield invoke('conversation_create',{key:'leaf',target:'worker',material:'leaf'});return;}
       if(!results.some(value=>value.items)){yield invoke('conversation_observe',{wait:true});return;}
       yield end('child');return;
     }
@@ -150,8 +179,8 @@ test('finite recursive delegation and upward communication cannot grant lifecycl
   }
 });
 
-test('nested ask and send cannot widen a restricted child capability',async t=>{
-  let parentId='',bridgeId='',askCalls=0;const bridgeAnswered=deferred(),sendRejected=deferred(),parentRead=deferred();
+test('nested ask and send require current source read authorization independently of tool execution',async t=>{
+  let parentId='',bridgeId='',askCalls=0;const bridgeAnswered=deferred(),sendAccepted=deferred(),parentRead=deferred();
   const configured=defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...parent,tools:['query']},
     delegation:{targets:{bridge:{...worker,instructions:'BRIDGE',tools:['query']},restricted:{...worker,instructions:'RESTRICTED',tools:[]}},maxGeneration:1,maxChildren:2},
     limits:{timeoutMs:10000,maxModelCalls:20,maxToolCalls:30}});
@@ -163,20 +192,24 @@ test('nested ask and send cannot widen a restricted child capability',async t=>{
       bridgeAnswered.resolve();yield end('bridge finished');return;
     }
     if(system.includes('RESTRICTED')) {
+      assert.ok(!p.tools?.some(tool=>tool.name==='query'),'read access to parent material does not add query execution authority');
       if(!results.length){await bridgeAnswered.promise;yield invoke('conversation_message',{mode:'ask',conversationId:bridgeId,content:'summarize what you learned'});return;}
-      assert.match(JSON.stringify(results),/conversation-forbidden/);await sendRejected.promise;
-      assert.equal(p.messages.some(m=>m.content.includes('Internal conversation message')),false);yield end('restricted');return;
+      if(!p.messages.some(m=>m.content.includes('Internal conversation message'))){await sendAccepted.promise;yield {type:'result',text:'ready to finish',stop:'stop'};return;}
+      yield end('restricted');return;
     }
     if(!results.length){yield {type:'result',text:'',stop:'tools',toolCalls:['bridge','restricted'].map(key=>({id:key,name:'conversation_create',arguments:JSON.stringify({key,target:key,material:'coordinate'})}))};return;}
     const children=results.filter(value=>value.conversationId);bridgeId=children[0].conversationId;
     if(results.length===2){yield invoke('query',{caseId:'private'});return;}
     parentRead.resolve();await bridgeAnswered.promise;
-    if(!results.some(value=>typeof value==='string'&&value.includes('conversation-forbidden'))){yield invoke('conversation_message',{mode:'send',conversationId:children[1].conversationId,content:'private query summary'});return;}
-    sendRejected.resolve();
+    if(!results.some(value=>value.accepted===true)){yield invoke('conversation_message',{mode:'send',conversationId:children[1].conversationId,content:'private query summary'});return;}
+    sendAccepted.resolve();
+    const observation=results.findLast(value=>Array.isArray(value.items));
+    if(!observation||observation.items.some((item:{status:string})=>item.status!=='completed')){yield invoke('conversation_observe',{wait:true});return;}
     yield {type:'result',text:'complete',stop:'stop'};
   }}});
   const s=await f.create();parentId=(await s.view()).conversationId!;
-  assert.equal((await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait()).status,'completed');assert.equal(askCalls,1);
+  const result=await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait();
+  assert.equal(result.status,'completed');assert.equal(askCalls,2);
   validateSessionRecordsFull(await f.records(s.sessionId));
 });
 
@@ -216,11 +249,12 @@ test('close and explicit recovery restore child identity and original idle wait'
   const f=await setup(t,{channels:[channel('interactive')],protocol});
   const s=await f.create();await s.submit({branchId:'main',requestId:'r',content:'root'});
   await until(async()=>values(await f.records(s.sessionId),'call:').some(call=>call.name==='conversation_observe'&&call.prepared&&!call.outcome));
-  const original=values(await f.records(s.sessionId),'conversation:').find(c=>c.parent).id;
+  const before=await f.records(s.sessionId),original=values(before,'conversation:').find(c=>c.parent).id,waitCall=values(before,'call:').find(call=>call.name==='conversation_observe')!;
+  assert.equal(waitCall.attempts,1);assert.equal(typeof waitCall.startedAt,'number');
   await f.core.close();paused=false;
   const core=await f.open();await core.recover();const reopened=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
   assert.equal((await reopened.submission('r').wait()).status,'completed');
-  const records=await f.records(s.sessionId);assert.deepEqual(values(records,'conversation:').filter(c=>c.parent).map(c=>c.id),[original]);assert.equal(childAttempts,2);validateSessionRecordsFull(records);
+  const records=await f.records(s.sessionId);assert.deepEqual(values(records,'conversation:').filter(c=>c.parent).map(c=>c.id),[original]);assert.equal(childAttempts,2);const restored=values(records,'call:').find(call=>call.callRef===waitCall.callRef)!;assert.equal(restored.attempts,1);assert.equal(restored.startedAt,waitCall.startedAt);validateSessionRecordsFull(records);
   // A new main input must not adopt or control the previous turn's child.
   const next=await reopened.submit({branchId:'main',requestId:'next',content:'new root'});assert.equal((await next.wait()).status,'completed');
 });
@@ -249,7 +283,7 @@ test('a failing child preserves the sibling and parent execution',async t=>{
 
 test('cancelled non-cooperative child tool cannot publish late evidence',async t=>{
   const started=deferred(),release=deferred();
-  const f=await setup(t,{channels:[channel('interactive',{tools:['query'],parent:{...parent,tools:['query']},worker:{...worker,tools:['query']}})],tools:[defineTool({...query(),execute:async()=>{started.resolve();await release.promise;return {data:'LATE EVIDENCE'};}})],protocol:{async *stream(r){
+  const f=await setup(t,{channels:[channel('interactive',{tools:['query'],parent:{...parent,tools:['query']},worker:{...worker,tools:['query']}})],registeredTools:[defineTool({...query(),execute:async()=>{started.resolve();await release.promise;return {data:'LATE EVIDENCE'};}})],protocol:{async *stream(r){
     const p=r.payload,results=receipts(p);
     if(isWorker(p)){if(!results.length){yield invoke('query',{caseId:'child'});return;}yield end('late');return;}
     if(!results.length){yield invoke('conversation_create',{key:'a',target:'worker',material:'a'});return;}
@@ -266,7 +300,7 @@ test('active child capacity is checked at creation and released after cancellati
     const p=r.payload,results=receipts(p);
     if(isWorker(p)){await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));yield end('late');return;}
     if(!results.length){yield {type:'result',text:'',stop:'tools',toolCalls:['a','b'].map(key=>({id:key,name:'conversation_create',arguments:JSON.stringify({key,target:'worker',material:key})}))};return;}
-    assert.match(String(results[1]),/delegation-capacity/);
+    assert.equal(results[1]?.error?.code,'delegation-capacity');assert.equal(results[1]?.error?.details?.constraint,'capacity');
     if(!results.some(value=>value.status==='cancelled')){yield invoke('conversation_cancel',{conversationId:results[0].conversationId});return;}
     yield {type:'result',text:'bounded',stop:'stop'};
   }}});

@@ -11,20 +11,20 @@ const principal={namespace:'fixture',id:'owner',scope:'all'};
 const cases=[];
 for(const fixture of input.cases) {
   const directory=await mkdtemp(join(tmpdir(),'solaris-model-usage-contract-'));
-  const providers=new Map<string,Provider>(),roles:Record<string,{model:string;instructions:string;sampling:{maxOutputTokens:number}}>={};
+  const providers=new Map<string,Provider>(),configurations:Record<string,{model:string;instructions:string;sampling:{maxOutputTokens:number}}>={};
   fixture.steps.forEach((step,index)=>{
     const separator=step.model.indexOf('/'),providerId=step.model.slice(0,separator),modelId=step.model.slice(separator+1);
     const provider=providers.get(providerId)??{id:providerId,type:'chat-completions',baseUrl:'https://fixture.invalid/v1',auth:{scheme:'bearer',credentialRef:'fixture'},models:[]};
     if(!provider.models.some(model=>model.id===modelId))provider.models.push({id:modelId,wireModelId:'same-wire',contextTokens:8192,maxOutputTokens:256});
-    providers.set(providerId,provider);roles[`role${index}`]={model:step.model,instructions:'Answer.',sampling:{maxOutputTokens:128}};
+    providers.set(providerId,provider);configurations[`role${index}`]={model:step.model,instructions:'Answer.',sampling:{maxOutputTokens:128}};
   });
-  const channel=defineWorkflowChannel<string,string,number>({name:'usage',version:'1',readOutput:text=>text,execute:{roles,initial:()=>0,async advance(index,ctx){
+  const channel=defineWorkflowChannel<string,string,number>({name:'usage',version:'1',readOutput:text=>text,execute:{configurations,initial:()=>0,async advance(index,ctx){
     if(index===fixture.steps.length){await ctx.finish('done');return;}
     const answer=await ctx.request(`step${index}`,`role${index}`,ctx.input);
     if(answer.status==='completed')await ctx.save(index+1);
   }}});
   const wireModels:string[]=[],authorizedModels=new Set<string>();let sends=0;
-  const options={dataDir:directory,implementationHash:'a'.repeat(64),channels:[channel],providers:[...providers.values()],authorize:(access:{model?:string})=>{if(access.model)authorizedModels.add(access.model);return true;},resolveCredential:()=> 'fixture',protocol:{async *stream(request:{payload:{model:string}}){
+  const options={dataDir:directory,implementationHashes:{usage:'a'.repeat(64)},channels:[channel],providers:[...providers.values()],authorize:(access:{model?:string})=>{if(access.model)authorizedModels.add(access.model);return true;},resolveCredential:()=> 'fixture',protocol:{async *stream(request:{payload:{model:string}}){
     wireModels.push(request.payload.model);const step=fixture.steps[sends++];
     if(!step)throw new Error('unexpected protocol call');
     for(const event of step.events)yield event;

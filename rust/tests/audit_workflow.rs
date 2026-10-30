@@ -118,9 +118,17 @@ async fn server(
 ) -> AgentServer {
     let mut options = ServerOptions::new(
         dir.0.clone(),
-        channels,
+        channels.clone(),
         vec![provider],
-        HASH.repeat(64),
+        channels
+            .iter()
+            .map(|channel| {
+                (
+                    channel.config["name"].as_str().unwrap().to_owned(),
+                    HASH.repeat(64),
+                )
+            })
+            .collect(),
         Arc::new(Allow),
         Arc::new(Allow),
     );
@@ -150,7 +158,7 @@ async fn finish_invalidates_the_invocation_before_a_later_request_can_create_wor
     let dir = TempDir::new();
     let stale_code = Arc::new(Mutex::new(None));
     let channel = define_workflow_channel(
-        json!({"name":"finish-audit","version":"1","execute":{"roles":{"writer":role()}}}),
+        json!({"name":"finish-audit","version":"1","execute":{"configurations":{"writer":role()}}}),
         Arc::new(FinishThenRequest {
             stale_code: stale_code.clone(),
         }),
@@ -168,7 +176,7 @@ async fn finish_invalidates_the_invocation_before_a_later_request_can_create_wor
     }));
     let server = server(&dir, vec![channel], provider(8192), protocol).await;
     let session_id = Uuid::new_v4().to_string();
-    let session = within(server.create_session("finish-audit", &session_id, owner()))
+    let session = within(server.create_session("finish-audit", &session_id, owner(), None))
         .await
         .unwrap();
     let receipt = within(
@@ -274,7 +282,7 @@ async fn nonretryable_and_exhausted_summary_attempts_end_with_context_budget() {
         }));
         let server = server(&dir, vec![interactive_channel()], provider(5000), protocol).await;
         let session_id = Uuid::new_v4().to_string();
-        let session = within(server.create_session("chat", &session_id, owner()))
+        let session = within(server.create_session("chat", &session_id, owner(), None))
             .await
             .unwrap();
         for index in 0..2 {
@@ -382,7 +390,7 @@ async fn generation_uses_five_percent_default_headroom_for_32000_context_tokens(
     }));
     let server = server(&dir, vec![channel], provider(32_000), protocol).await;
     let session_id = Uuid::new_v4().to_string();
-    let session = within(server.create_session("generate", &session_id, owner()))
+    let session = within(server.create_session("generate", &session_id, owner(), None))
         .await
         .unwrap();
     let receipt = within(

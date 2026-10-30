@@ -48,7 +48,7 @@ def interactive():
 async def make_server(path, *, channels=None, protocol=None, authorize=None):
     return await create_agent_server(
         data_dir=path, channels=channels or [generation()], providers=[PROVIDER],
-        implementation_hash=HASH, authorize=authorize or (lambda _access: True),
+        implementation_hashes={channel.name: HASH for channel in channels or [generation()]}, authorize=authorize or (lambda _access: True),
         resolve_credential=lambda _owner, _reference: "secret", protocol=protocol,
     )
 
@@ -131,7 +131,7 @@ def test_late_loop_timer_authorization_after_abort_cannot_admit_or_reschedule():
                 await context.finish("done")
 
             channel = define_loop_channel(
-                name="ticker", version="1", interval_ms=25, roles={},
+                name="ticker", version="1", interval_ms=25, configurations={},
                 initial=lambda value: value, advance=advance, read_output=lambda text, _value: text,
             )
             server = await within(make_server(Path(directory), channels=[channel], authorize=authorize))

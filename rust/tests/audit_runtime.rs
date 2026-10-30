@@ -108,9 +108,17 @@ fn options(
 ) -> ServerOptions {
     let mut options = ServerOptions::new(
         data_dir.clone(),
-        channels,
+        channels.clone(),
         vec![provider()],
-        "a".repeat(64),
+        channels
+            .iter()
+            .map(|channel| {
+                (
+                    channel.config["name"].as_str().unwrap().to_owned(),
+                    "a".repeat(64),
+                )
+            })
+            .collect(),
         authorizer,
         Arc::new(Allow),
     );
@@ -145,7 +153,7 @@ async fn create_server_with_protocol(
 
 async fn create_session(server: &AgentServer, channel: &str) -> solaris_agent::Session {
     let id = Uuid::new_v4().to_string();
-    within(server.create_session(channel, &id, principal()))
+    within(server.create_session(channel, &id, principal(), None))
         .await
         .unwrap()
 }
@@ -199,7 +207,7 @@ async fn ready_waiting_loop_resume_keeps_its_scheduled_next_at() {
         release_timer: Semaphore::new(0),
     });
     let channel = define_loop_channel(
-        json!({"name":"ticker","version":"1","intervalMs":500,"roles":{}}),
+        json!({"name":"ticker","version":"1","intervalMs":500,"configurations":{}}),
         Arc::new(LoopFinish {}),
     )
     .unwrap();
@@ -290,7 +298,7 @@ async fn unknown_execution_auth_preserves_loop_block_after_original_deadline_cle
         advances: AtomicUsize::new(0),
     });
     let channel = define_loop_channel(
-        json!({"name":"ticker","version":"1","intervalMs":60000,"roles":{},"limits":{"timeoutMs":220}}),
+        json!({"name":"ticker","version":"1","intervalMs":60000,"configurations":{},"limits":{"timeoutMs":220}}),
         handler.clone(),
     ).unwrap();
     let server = create_server(&temp.0, vec![channel], Arc::new(ModeAuthorizer(mode))).await;
@@ -499,7 +507,7 @@ async fn simultaneous_workflow_requests_create_only_one_active_call() {
     let outcomes = Arc::new(Mutex::new(None));
     let finished = Arc::new(Notify::new());
     let channel = define_workflow_channel(
-        json!({"name":"workflow","version":"1","roles":{"writer":role()}}),
+        json!({"name":"workflow","version":"1","configurations":{"writer":role()}}),
         Arc::new(WorkflowRaceHandler {
             outcomes: outcomes.clone(),
             finished: finished.clone(),
@@ -620,7 +628,7 @@ async fn expired_loop_input_finishes_once_and_restores_future_schedule() {
     let started = Arc::new(Notify::new());
     let original_calls = Arc::new(AtomicUsize::new(0));
     let loop_channel = define_loop_channel(
-        json!({"name":"ticker","version":"1","intervalMs":60000,"roles":{"writer":role()},"limits":{"timeoutMs":250}}),
+        json!({"name":"ticker","version":"1","intervalMs":60000,"configurations":{"writer":role()},"limits":{"timeoutMs":250}}),
         Arc::new(LoopRecoveryHandler),
     ).unwrap();
     let server = create_server_with_protocol(
@@ -932,7 +940,7 @@ async fn cancelling_a_completed_old_turn_does_not_drop_the_current_stream() {
 async fn maximum_safe_loop_interval_rejects_first_input_without_a_schedule() {
     let temp = TempDir::new();
     let channel = define_loop_channel(
-        json!({"name":"ticker","version":"1","intervalMs":9_007_199_254_740_991_u64,"roles":{}}),
+        json!({"name":"ticker","version":"1","intervalMs":9_007_199_254_740_991_u64,"configurations":{}}),
         Arc::new(LoopFinish {}),
     )
     .unwrap();

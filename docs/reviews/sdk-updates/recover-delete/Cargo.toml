@@ -1,0 +1,12 @@
+[package]
+name = "solaris-recover-delete-repro"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+solaris-agent = { path = "../../../../rust" }
+async-trait = "0.1"
+futures-util = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }

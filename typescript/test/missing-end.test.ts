@@ -11,7 +11,7 @@ import { compactEndpoint, isSummary, summaryText } from './compaction-fixture.js
 const feedback='Runtime feedback: The investigation is not complete because end was not called. Continue using the existing evidence and call end alone with arguments matching its schema when ready. Do not repeat completed tool calls merely to finish.';
 function investigation(options:{limits?:Record<string,number>;deadlineAt?:number;compact?:boolean;loop?:boolean}={}):Channel {
   const config={name:'investigation',version:'1',tools:['query'],limits:{timeoutMs:20_000,...options.limits},readOutput:(text:string)=>text,
-    execute:{roles:{worker:{...role,tools:['query'],...(options.compact?{context:{headroomTokens:0,keepRecentTokens:500}}:{})}},initial:()=>null,async advance(_:unknown,ctx:any){
+    execute:{configurations:{worker:{...role,tools:['query'],...(options.compact?{context:{headroomTokens:0,keepRecentTokens:500}}:{})}},initial:()=>null,async advance(_:unknown,ctx:any){
       const result=await ctx.investigate('child','worker',ctx.input,options.deadlineAt);
       if(result.status==='completed')await ctx.finish(result.candidate.value.text);
     }}};
@@ -23,10 +23,10 @@ const text=(body='candidate')=>({type:'result' as const,text:body,stop:'stop' as
 for(const beforeTool of [true,false])test(`plain stop ${beforeTool?'before':'after'} native handoff continues with existing evidence and end`,async t=>{
   let samples=0,executions=0;const sent:ModelPayload[]=[];
   const responses=beforeTool?[text(),lookup,endResult('done')]:[lookup,text(),endResult('done')];
-  const f=await setup(t,{channels:[investigation()],tools:[defineTool({...query(),execute:()=>{executions++;return {data:'saved evidence'};}})],protocol:{async *stream(r){sent.push(r.payload);yield responses[samples++];}}});
+  const f=await setup(t,{channels:[investigation()],registeredTools:[defineTool({...query(),execute:()=>{executions++;return {data:'saved evidence'};}})],protocol:{async *stream(r){sent.push(r.payload);yield responses[samples++];}}});
   const s=await f.create();assert.deepEqual(await(await s.submit({branchId:'main',requestId:'q',content:'scope'})).wait(),{status:'completed',output:'done'});
   assert.equal(samples,3);assert.equal(executions,1);
-  const corrected=sent[beforeTool?1:2];assert.deepEqual(corrected.messages.slice(-2),[{role:'assistant',content:'candidate'},{role:'system',content:feedback}]);
+  const corrected=sent[beforeTool?1:2];assert.deepEqual(corrected.messages.slice(-2),[{role:'assistant',content:'candidate',blocks:[{type:'text',text:'candidate'}]},{role:'system',content:feedback}]);
   assert.equal(corrected.messages.filter(m=>m.role==='user').length,1);
   const records=await f.records(s.sessionId),c=records.get('conversation:child');
   assert.equal(c.turn.modelCalls,3);assert.equal(c.turn.toolCalls,2);assert.equal(c.ownerSubmissionId,records.get('input').submissionId);
@@ -61,10 +61,10 @@ test('stop carrying tool calls is invalid output and creates neither correction 
 
 for(const boundary of ['result','correction','request'] as const)test(`recovery at ${boundary} preserves the old result, correction and successful tool once`,async t=>{
   let samples=0,executions=0;
-  const f=await setup(t,{channels:[investigation()],tools:[defineTool({...query(),execute:()=>{executions++;return {data:'saved'};}})],protocol:{async *stream(){yield [lookup,text('saved candidate'),endResult('done')][samples++];}}});
+  const f=await setup(t,{channels:[investigation()],registeredTools:[defineTool({...query(),execute:()=>{executions++;return {data:'saved'};}})],protocol:{async *stream(){yield [lookup,text('saved candidate'),endResult('done')][samples++];}}});
   const s=await f.create();await(await s.submit({branchId:'main',requestId:'q',content:'scope'})).wait();await f.core.close();
   const file=join(f.dataDir,'investigation','sessions',s.sessionId,'main.jsonl'),lines=(await readFile(file,'utf8')).trim().split('\n');
-  const point=lines.findIndex(line=>JSON.parse(line).changes.some((change:any)=>boundary==='result'?change.id.startsWith('request:')&&change.value.result?.text==='saved candidate':boundary==='correction'?change.id.startsWith('message:')&&change.value.content===feedback:change.id==='conversation:child'&&change.value.turn.modelCalls===3&&change.value.turn.request));
+  const point=lines.findIndex(line=>JSON.parse(line).changes.some((change:any)=>boundary==='result'?change.id.startsWith('request:')&&change.value.resultBody&&change.value.purpose==='answer'&&change.value.result?.stop==='stop':boundary==='correction'?change.id.startsWith('message:')&&change.value.content===feedback:change.id==='conversation:child'&&change.value.turn.modelCalls===3&&change.value.turn.request));
   assert.ok(point>=0);const row=JSON.parse(lines[point]);
   if(boundary==='correction')assert.ok(row.changes.some((c:any)=>c.id==='conversation:child'&&!c.value.turn.request&&!c.value.turn.terminal));
   await writeFile(file,lines.slice(0,point+1).join('\n')+'\n');

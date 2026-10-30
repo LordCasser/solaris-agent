@@ -21,7 +21,7 @@ function interactive() {
 async function host(t:test.TestContext,protocol:ProviderProtocol,canRead:()=>boolean=()=>true) {
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-interactive-http-'));
   const core=await createAgentServer({
-    dataDir,implementationHash:'b'.repeat(64),channels:[interactive()],providers:[provider],
+    dataDir,implementationHashes:{chat:'b'.repeat(64)},channels:[interactive()],providers:[provider],
     authorize:access=>access.action!=='read'||canRead(),resolveCredential:()=> 'test-secret',protocol,
   });
   const server=createHttpServer(core,request=>request.headers.authorization==='Bearer alice'?principal:undefined);

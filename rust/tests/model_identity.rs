@@ -130,7 +130,7 @@ impl Handler for LoopUsage {
     }
 }
 fn options(path: &PathBuf, rt: Arc<Runtime>) -> ServerOptions {
-    let channels = [("a", "a/analysis"), ("alias", "a/alias"), ("b", "b/org/model")].into_iter().map(|(name, model)| {
+    let channels: Vec<_> = [("a", "a/analysis"), ("alias", "a/alias"), ("b", "b/org/model")].into_iter().map(|(name, model)| {
         define_generation_channel(json!({"name":name,"version":"1","generate":{"model":model,"instructions":"Generate","sampling":{"maxOutputTokens":64}}}), rt.clone()).unwrap()
     }).collect();
     let models = |ids: &[&str]| {
@@ -139,9 +139,17 @@ fn options(path: &PathBuf, rt: Arc<Runtime>) -> ServerOptions {
     let providers = [("a", models(&["analysis", "alias"])), ("b", models(&["org/model"]))].into_iter().map(|(id, models)| json!({"id":id,"type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":models})).collect();
     let mut options = ServerOptions::new(
         path.clone(),
-        channels,
+        channels.clone(),
         providers,
-        "a".repeat(64),
+        channels
+            .iter()
+            .map(|channel| {
+                (
+                    channel.config["name"].as_str().unwrap().to_owned(),
+                    "a".repeat(64),
+                )
+            })
+            .collect(),
         rt.clone(),
         rt.clone(),
     );
@@ -162,7 +170,10 @@ async fn selected_keys_remain_distinct_when_wire_models_match() {
         ("b", "b/org/model"),
     ] {
         let id = uuid::Uuid::new_v4().to_string();
-        let session = server.create_session(channel, &id, owner()).await.unwrap();
+        let session = server
+            .create_session(channel, &id, owner(), None)
+            .await
+            .unwrap();
         let submission = session
             .submit("q", json!("input"), InputOptions::default())
             .await
@@ -268,7 +279,10 @@ async fn changing_wire_mapping_blocks_recovery_of_the_frozen_request() {
         .await
         .unwrap();
     let id = uuid::Uuid::new_v4().to_string();
-    let session = server.create_session("a", &id, owner()).await.unwrap();
+    let session = server
+        .create_session("a", &id, owner(), None)
+        .await
+        .unwrap();
     session
         .submit("q", json!("input"), InputOptions::default())
         .await
@@ -297,7 +311,10 @@ async fn base_usage_read_survives_missing_execution_configuration_and_http_scope
         .await
         .unwrap();
     let id = uuid::Uuid::new_v4().to_string();
-    let session = server.create_session("a", &id, owner()).await.unwrap();
+    let session = server
+        .create_session("a", &id, owner(), None)
+        .await
+        .unwrap();
     session
         .submit("q", json!("input"), InputOptions::default())
         .await
@@ -310,7 +327,7 @@ async fn base_usage_read_survives_missing_execution_configuration_and_http_scope
     let mut config = options(&path, rt.clone());
     config.channels.clear();
     config.providers.clear();
-    config.implementation_hash = "b".repeat(64);
+    config.implementation_hashes.clear();
     rt.deny_dependencies.store(true, Ordering::SeqCst);
     let server = AgentServer::create(config).await.unwrap();
     let session = server.open_session("a", &id, owner()).await.unwrap();
@@ -377,7 +394,10 @@ async fn usage_snapshot_is_fixed_before_authorization_and_rechecked_before_deliv
         .await
         .unwrap();
     let id = uuid::Uuid::new_v4().to_string();
-    let session = server.create_session("a", &id, owner()).await.unwrap();
+    let session = server
+        .create_session("a", &id, owner(), None)
+        .await
+        .unwrap();
     let input = session
         .submit("q", json!("input"), InputOptions::default())
         .await
@@ -446,7 +466,10 @@ async fn rejected_usage_events_and_stream_failures_keep_committed_confirmation()
         ]));
         let server = AgentServer::create(config).await.unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        let session = server.create_session("a", &id, owner()).await.unwrap();
+        let session = server
+            .create_session("a", &id, owner(), None)
+            .await
+            .unwrap();
         let result = session
             .submit("q", json!("input"), InputOptions::default())
             .await
@@ -472,6 +495,7 @@ async fn rejected_usage_events_and_stream_failures_keep_committed_confirmation()
         let mut config = options(&path, Arc::new(Runtime::default()));
         config.channels.clear();
         config.providers.clear();
+        config.implementation_hashes.clear();
         let reopened = AgentServer::create(config).await.unwrap();
         let session = reopened.open_session("a", &id, owner()).await.unwrap();
         assert_eq!(session.usage(UsageOptions::default()).await.unwrap(), usage);
@@ -490,7 +514,10 @@ async fn aggregate_overflow_is_an_http_503_without_changing_attempt_facts() {
     )]));
     let server = AgentServer::create(config).await.unwrap();
     let id = uuid::Uuid::new_v4().to_string();
-    let session = server.create_session("a", &id, owner()).await.unwrap();
+    let session = server
+        .create_session("a", &id, owner(), None)
+        .await
+        .unwrap();
     assert_eq!(
         session
             .submit("q", json!("input"), InputOptions::default())
@@ -533,14 +560,16 @@ async fn real_loop_rounds_preserve_all_usage_and_namespace_the_same_scan_referen
     let flow = Arc::new(LoopUsage::default());
     let mut config = options(&path, rt);
     let role = |model: &str| json!({"model":model,"instructions":"Investigate","sampling":{"maxOutputTokens":128},"end":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}});
-    config.channels=vec![define_loop_channel(json!({"name":"meter-loop","version":"1","intervalMs":20,"roles":{"first":role("a/analysis"),"second":role("b/org/model")}}),flow.clone()).unwrap()];
+    config.channels=vec![define_loop_channel(json!({"name":"meter-loop","version":"1","intervalMs":20,"configurations":{"first":role("a/analysis"),"second":role("b/org/model")}}),flow.clone()).unwrap()];
+    config.implementation_hashes =
+        std::collections::HashMap::from([("meter-loop".to_owned(), "a".repeat(64))]);
     config.protocol = Arc::new(Script(vec![Ok(
         json!({"type":"result","text":"","stop":"tools","toolCalls":[{"id":"end","name":"end","arguments":"{\"answer\":\"done\"}"}],"usage":{"input":100,"output":10,"cacheRead":90},"finalFields":["input","output","cacheRead"]}),
     )]));
     let server = AgentServer::create(config).await.unwrap();
     let id = uuid::Uuid::new_v4().to_string();
     let session = server
-        .create_session("meter-loop", &id, owner())
+        .create_session("meter-loop", &id, owner(), None)
         .await
         .unwrap();
     let first = session
@@ -606,6 +635,7 @@ async fn real_loop_rounds_preserve_all_usage_and_namespace_the_same_scan_referen
     let mut config = options(&path, Arc::new(Runtime::default()));
     config.channels.clear();
     config.providers.clear();
+    config.implementation_hashes.clear();
     let cold = AgentServer::create(config).await.unwrap();
     let session = cold.open_session("meter-loop", &id, owner()).await.unwrap();
     assert_eq!(session.usage(UsageOptions::default()).await.unwrap(), usage);

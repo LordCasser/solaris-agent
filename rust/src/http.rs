@@ -14,8 +14,8 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::{
     core::{
-        AgentServer, CancelOptions, HistoryOptions, InputOptions, RewindOptions, SafePointsOptions,
-        Session,
+        AgentServer, CancelOptions, HistoryOptions, InputOptions, RebindOptions, RewindOptions,
+        SafePointsOptions, Session,
     },
     error::{Error, Result},
 };
@@ -63,11 +63,14 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
     let method = request.method();
     let allowed: &[Method] = match (session_id, resource, request_id, events) {
         (None, _, _, _) => &[Method::GET],
-        (Some(_), None, _, _) => &[Method::GET, Method::PUT],
+        (Some(_), None, _, _) => &[Method::GET, Method::PUT, Method::DELETE],
         (Some(_), Some("inputs"), None, _) => &[Method::GET, Method::POST],
         (Some(_), Some("inputs"), Some(_), None | Some("events")) => &[Method::GET],
-        (Some(_), Some("messages" | "usage"), None, None) => &[Method::GET],
+        (Some(_), Some("responses"), Some(_), None) => &[Method::GET],
+        (Some(_), Some("messages" | "usage" | "context"), None, None) => &[Method::GET],
+        (Some(_), Some("activity" | "events"), None, None) => &[Method::GET],
         (Some(_), Some("configuration"), None, None) => &[Method::GET, Method::PUT],
+        (Some(_), Some("rebind"), None, None) => &[Method::POST],
         (Some(_), Some("cancellations" | "rewinds"), None, None) => &[Method::POST],
         (Some(_), Some("safe-points"), None, None) => &[Method::GET],
         _ => &[],
@@ -89,8 +92,31 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
     }
 
     let query = url.query().map(parse_query).unwrap_or_default();
+    if matches!(resource, Some("activity" | "events"))
+        && (query.keys().any(|key| key != "conversationId")
+            || query.values().any(String::is_empty)
+            || url.query().map_or(0, |q| q.split('&').count()) != query.len())
+    {
+        return Err(Error::new("invalid-activity-scope", 400));
+    }
     if resource == Some("configuration") && !query.is_empty() {
         return Err(Error::new("invalid-configuration", 400));
+    }
+    if resource == Some("responses") && !query.is_empty() {
+        return Err(Error::new("invalid-request", 400));
+    }
+    if resource == Some("context")
+        && (query.keys().any(|key| key != "requestRef")
+            || query.values().any(String::is_empty)
+            || !query.contains_key("requestRef")
+            || url.query().map_or(0, |q| q.split('&').count()) != query.len())
+    {
+        return Err(Error::new("invalid-context-scope", 400));
+    }
+    if resource == Some("rebind")
+        && (!query.is_empty() || url.query().map_or(0, |q| q.split('&').count()) != query.len())
+    {
+        return Err(Error::new("invalid-rebind", 400));
     }
     let Some(session_id) = session_id else {
         let limit = query
@@ -107,10 +133,15 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
 
     if method == Method::PUT && resource.is_none() {
         let value = read_object(request).await?;
-        require_keys(&value, &[])?;
+        require_keys(&value, &["metadata"])?;
+        let metadata = match value.get("metadata") {
+            None => None,
+            Some(metadata) if metadata.is_object() => Some(metadata.clone()),
+            Some(_) => return Err(Error::new("invalid-metadata", 400)),
+        };
         let session = state
             .core
-            .create_session(channel, session_id, principal)
+            .create_session(channel, session_id, principal, metadata)
             .await?;
         let status = if session.created {
             StatusCode::CREATED
@@ -127,8 +158,21 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
         }
         return Ok(response);
     }
+    if method == Method::DELETE && resource.is_none() {
+        state
+            .core
+            .delete_session(channel, session_id, principal)
+            .await?;
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(response);
+    }
 
-    let session = if resource == Some("configuration") && method == Method::PUT {
+    let session = if (resource == Some("configuration") && method == Method::PUT)
+        || (resource == Some("rebind") && method == Method::POST)
+    {
         state
             .core
             .open_with_access(channel, session_id, principal.clone(), "configure")
@@ -143,6 +187,11 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
         {
             return Err(Error::new("invalid-usage-scope", 400));
         }
+        state
+            .core
+            .open_session(channel, session_id, principal.clone())
+            .await?
+    } else if resource == Some("context") {
         state
             .core
             .open_session(channel, session_id, principal.clone())
@@ -166,6 +215,24 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
     if resource.is_none() {
         return Ok(json_response(StatusCode::OK, session.view().await?));
     }
+    if resource == Some("activity") {
+        return Ok(json_response(
+            StatusCode::OK,
+            session
+                .activity(query.get("conversationId").map(String::as_str))
+                .await?,
+        ));
+    }
+    if resource == Some("events") {
+        return sse_activity_response(
+            state,
+            session,
+            headers,
+            principal,
+            query.get("conversationId").cloned(),
+        )
+        .await;
+    }
     if resource == Some("usage") {
         return Ok(json_response(
             StatusCode::OK,
@@ -175,6 +242,25 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
                     investigation_ref: query.get("investigationRef").cloned(),
                 })
                 .await?,
+        ));
+    }
+    if resource == Some("context") {
+        return Ok(json_response(
+            StatusCode::OK,
+            session
+                .context(
+                    query
+                        .get("requestRef")
+                        .map(String::as_str)
+                        .unwrap_or_default(),
+                )
+                .await?,
+        ));
+    }
+    if resource == Some("responses") {
+        return Ok(json_response(
+            StatusCode::OK,
+            session.response(request_id.unwrap_or_default()).await?,
         ));
     }
 
@@ -199,6 +285,20 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
         return Ok(json_response(
             StatusCode::OK,
             session.configure(values, branch_id).await?,
+        ));
+    }
+
+    if resource == Some("rebind") {
+        let value = read_object(request)
+            .await
+            .map_err(|_| Error::new("invalid-rebind", 400))?;
+        require_keys(&value, &["expectedHead", "implementationHash"])
+            .map_err(|_| Error::new("invalid-rebind", 400))?;
+        let options: RebindOptions = serde_json::from_value(Value::Object(value))
+            .map_err(|_| Error::new("invalid-rebind", 400))?;
+        return Ok(json_response(
+            StatusCode::OK,
+            session.rebind(options).await?,
         ));
     }
 
@@ -362,6 +462,80 @@ async fn route(state: AppState, request: Request<Body>) -> Result<Response> {
     sse_response(state, session, headers, principal, request_id.to_owned()).await
 }
 
+async fn sse_activity_response(
+    state: AppState,
+    session: Session,
+    headers: HeaderMap,
+    principal: Value,
+    conversation_id: Option<String>,
+) -> Result<Response> {
+    let mut events = session.watch_activity(conversation_id.as_deref()).await?;
+    let first = events
+        .next()
+        .await
+        .transpose()?
+        .ok_or_else(|| Error::new("observation-ended", 503))?;
+    authorize_activity_event(
+        &state,
+        &session,
+        &headers,
+        &principal,
+        conversation_id.as_deref(),
+    )
+    .await?;
+    let first = encode_event(&first)?;
+    let mut ticks = interval_at(
+        Instant::now() + Duration::from_secs(15),
+        Duration::from_secs(15),
+    );
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let stream: Pin<Box<dyn futures_util::Stream<Item = Result<Bytes>> + Send>> = Box::pin(
+        async_stream::try_stream! {
+            yield first;
+            loop {
+                let next = tokio::select! { event = events.next() => Some(event), _ = ticks.tick() => None };
+                match next {
+                    Some(None) => break,
+                    Some(Some(Err(error))) => Err(error)?,
+                    Some(Some(Ok(value))) => {
+                        authorize_activity_event(&state,&session,&headers,&principal,conversation_id.as_deref()).await?;
+                        yield encode_event(&value)?;
+                    }
+                    None => {
+                        authorize_activity_event(&state,&session,&headers,&principal,conversation_id.as_deref()).await?;
+                        yield Bytes::from_static(b": keep-alive\n\n");
+                    }
+                }
+            }
+        },
+    );
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok(response)
+}
+
+async fn authorize_activity_event(
+    state: &AppState,
+    session: &Session,
+    headers: &HeaderMap,
+    principal: &Value,
+    conversation_id: Option<&str>,
+) -> Result<()> {
+    require_same_identity(state, headers.clone(), principal).await?;
+    session.activity(conversation_id).await?;
+    Ok(())
+}
+
 async fn identity(state: &AppState, headers: HeaderMap) -> Result<Value> {
     let principal = tokio::time::timeout(
         Duration::from_secs(5),
@@ -520,9 +694,13 @@ fn json_response(status: StatusCode, value: Value) -> Response {
 
 fn error_response(error: Error) -> Response {
     let code = error.code;
+    let mut body = json!({"error":{"code":code.clone(),"message":code}});
+    if let Some(details) = error.details {
+        body["error"]["details"] = details;
+    }
     json_response(
         StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-        json!({"error":{"code":code.clone(),"message":code}}),
+        body,
     )
 }
 
@@ -631,4 +809,28 @@ fn query_u64(value: &str) -> u64 {
         .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= 9_007_199_254_740_991.0)
         .map(|n| n as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn http_error_details_are_optional_structured_fields() {
+        let plain = error_response(Error::new("forbidden", 403));
+        let plain = to_bytes(plain.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&plain).unwrap(),
+            json!({"error":{"code":"forbidden","message":"forbidden"}})
+        );
+
+        let details = json!({"constraint":"material-read","conversationId":"conversation-a"});
+        let detailed =
+            error_response(Error::new("conversation-forbidden", 403).with_details(details.clone()));
+        let detailed = to_bytes(detailed.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&detailed).unwrap(),
+            json!({"error":{"code":"conversation-forbidden","message":"conversation-forbidden","details":details}})
+        );
+    }
 }

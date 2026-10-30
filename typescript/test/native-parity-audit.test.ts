@@ -12,7 +12,7 @@ test('finish invalidates the workflow invocation before a later request can crea
   const channel = defineWorkflowChannel({
     name: 'investigation', version: '1', readOutput: text => text,
     execute: {
-      roles: { writer: role }, initial: () => null,
+      configurations: { writer: role }, initial: () => null,
       async advance(_checkpoint: null, context: WorkflowContext) {
         await context.finish('finished candidate');
         try { await context.request('late-request', 'writer', 'must not be dispatched'); }
@@ -72,4 +72,20 @@ test('summary payload keeps the selected history range aligned when earlier note
   assert.deepEqual(material.messages.map((message: { content: string }) => message.content), ['selected message']);
   assert.equal(material.messages.some((message: { content: string }) => message.content === 'older message'), false);
   assert.equal(summary.messages[1].content.includes('historical note before selected range'), false);
+});
+
+test('summary source retains reasoning blocks without duplicating body text',()=>{
+  const id=randomUUID();
+  const records=new Map<string,unknown>([
+    ['init',{owner:{id:'owner'},kind:'interactive'}],[`conversation:main`,{id,key:'main'}],
+    [`message:${id}:0`,{role:'user',content:'question'}],
+    [`message:${id}:1`,{role:'assistant',content:'body answer',blocks:[{type:'text',text:'body answer'},{type:'reasoning',text:'provider reasoning'}]}],
+  ]);
+  const summary=summaryPayload(records,{model:'text',maxOutputTokens:128,history:{id,count:2}},{from:0,to:2});
+  const material=JSON.parse(summary.messages[1].content.split('\n',2)[1]);
+  const assistant=material.messages.find((message:{role:string})=>message.role==='assistant');
+  assert.equal(assistant.content,'body answer');
+  assert.deepEqual(assistant.blocks,[{type:'reasoning',text:'provider reasoning'}]);
+  assert.equal(JSON.stringify(assistant).includes('body answer'),true);
+  assert.deepEqual(assistant.blocks.filter((block:{type:string})=>block.type==='text'),[]);
 });

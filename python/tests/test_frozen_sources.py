@@ -10,7 +10,7 @@ from solaris_agent.errors import ServiceError
 from solaris_agent.history import read_payload
 from solaris_agent.journal import Journal
 from test_candidate_validation import validator
-from test_frozen_node_versions import adopted_log
+from test_frozen_node_versions import _copy_artifacts, adopted_log
 
 
 def nohead_records():
@@ -53,9 +53,10 @@ def test_nohead_alias_cannot_rebind_frozen_request_identity(journal, content):
 
 
 def test_fixed_head_alias_cannot_rebind_old_payload(tmp_path, adopted_log):
-    data, payload, _ = adopted_log
+    data, payload, _, artifacts = adopted_log
     path = tmp_path / "fixed.jsonl"
     path.write_bytes(data)
+    _copy_artifacts(path, artifacts)
     journal = Journal(path, _validate, validate_candidate=validator())
     journal.repair_tail()
     try:
@@ -70,17 +71,32 @@ def test_fixed_head_alias_cannot_rebind_old_payload(tmp_path, adopted_log):
 
 
 def test_summary_call_provenance_uses_selected_version_and_old_record_root(journal):
+    import hashlib
     from solaris_agent.history import summary_payload
+    from solaris_agent.response_storage import response_content_bytes
     records = nohead_records()
     records.pop("compaction:span")
     records.pop("request:frozen")
-    records["conversation:c"] = dict(id="h", key="c", messageCount=4, turn=dict(id="t"))
+    records["conversation:c"] = dict(id="h", key="c", messageCount=4,
+                                     ownerSubmissionId="original-submission", turn=dict(id="t"))
     records["request:summary"]["payload"]["history"]["count"] = 4
-    records["message:h:1"] = dict(role="assistant", content="", turnId="t", toolCalls=[dict(id="provider")])
+    calls = [dict(id="provider", name="lookup", arguments="{}")]
+    response = records["request:source"]
+    response["owner"] = {**response["owner"], "conversationKey": "c", "turnId": "t"}
+    records["request:summary"]["owner"]["turnId"] = "t"
+    response["result"] = dict(text="", blocks=[], stop="tools", toolCalls=calls)
+    body = response_content_bytes(response["result"])
+    (journal.path.parent / "artifacts").mkdir(exist_ok=True)
+    (journal.path.parent / "artifacts" / "00000000-0000-0000-0000-000000000003.json").write_bytes(body)
+    response["resultBody"] = dict(ref="00000000-0000-0000-0000-000000000003",
+                                  bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+    records["message:h:1"] = dict(role="assistant", content="", blocks=[], turnId="t",
+                                  responseRef="source", toolCalls=calls)
     records["message:h:2"] = dict(role="tool", content="evidence", turnId="t", callId="provider")
     records["message:h:3"] = dict(role="assistant", content="done", turnId="t")
     original = dict(callRef="original", conversationKey="c", turnId="t", providerId="provider", name="lookup",
-                    submissionId="original-submission", evidence=dict(artifact=dict(ref="original-artifact")))
+                    responseRef="source", rawArguments="{}", submissionId="original-submission",
+                    evidence=dict(artifact=dict(ref="original-artifact")))
     records["call:original"] = original
     records["node:source"] = dict(parent=None)
     journal.commit([dict(id=key, value=value) for key, value in records.items()])
@@ -194,9 +210,10 @@ def test_fixed_view_missing_its_original_input_cannot_borrow_global_turn_index(j
 
 @pytest.mark.parametrize("sibling", [False, True], ids=["same-branch", "sibling-branch"])
 def test_fixed_head_alias_cannot_claim_a_turn_from_another_input_or_branch(tmp_path, adopted_log, sibling):
-    data, payload, _ = adopted_log
+    data, payload, _, artifacts = adopted_log
     path = tmp_path / "branch.jsonl"
     path.write_bytes(data)
+    _copy_artifacts(path, artifacts)
     journal = Journal(path, _validate, validate_candidate=validator())
     journal.repair_tail()
     try:
@@ -222,7 +239,7 @@ def test_adoption_keeps_sources_fixed_through_repeated_cancellation_and_close(tm
     from test_timeline import open_core
     from test_runtime import OWNER
     async def scenario():
-        _, frozen, old_span = adopted_log
+        _, frozen, old_span, _ = adopted_log
         core = await open_core(tmp_path / "source")
         session = await core.open_session(channel="chat", session_id="00000000-0000-0000-0000-000000000001", principal=OWNER)
         await session.resume()

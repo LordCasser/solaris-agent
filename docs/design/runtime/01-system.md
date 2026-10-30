@@ -23,7 +23,7 @@ generation 在 session 内直接处理唯一 submission；workflow 保存自己�
 
 conversation 是上下文范围，turn 是它当前这轮处理，submission 是进入它的输入。三者不能互相代替：中途输入可以纳入同一 turn，后续排队输入启动下一 turn；generation/workflow/loop 则不必有 turn。loop 的每轮 submission 关联自己的 workflow 检查点，不自动复用上一轮 conversation 或历史。具体关系见第 5.1 节及[固定间隔 loop 架构](../service/03-channels.md#35-固定间隔-loop)。
 
-委派创建的仍是普通 conversation，“子”只说明本次创建归属。workflow child 归流程的 submission 与稳定角色键，loop 中归本轮 submission；模型委派 child 归发起 turn 的工具 callRef。生命周期归属负责监督和停止，业务结果由创建方核验，访问材料另查权限。配置共享不共享上下文或授权。
+委派创建的仍是普通 conversation，“子”只说明本次创建归属。workflow child 归流程的 submission 与稳定配置键，loop 中归本轮 submission；模型委派 child 归发起 turn 的工具 callRef。生命周期归属负责监督和停止，业务结果由创建方核验，访问材料另查权限。配置共享不共享上下文或授权。
 
 ## 1.3 依赖方向
 
@@ -93,9 +93,9 @@ hook 用于既定执行位置，例如补充动态参考材料、规范化工具
 
 告警 workflow 和 NL2SQL 不暂停等待人工审批。遇到需要额外授权的操作，返回明确错误或业务允许的“不足以判断”，不进入无人处理的等待状态。交互式审批不属于首版必需能力。
 
-workflow 入口受 session 的身份、初始化时保存的 channel 权限上限及当前授权约束，不以缺少 conversation 为由跳过执行检查。角色的授权范围来自该入口上限、已锁定角色配置与调用者当前授权的交集，不从前一规划/调查角色的工具列表继承；角色中的委派再受该角色可委派范围限制。创建 child 时保存当时生效的可委派范围与角色权限上限；后续执行取这份上限与当前授权的交集。父级自身已受限制的可委派范围不能在下一层重新按整个 channel 计算。权限恢复或扩大也不提高已有 child 的出生上限；它与父模型的 modelTools 选择无关。
+workflow 入口受 session 身份、初始化时冻结的 channel 工具上限及当前授权约束。全局 registeredTools 注册用户 native/MCP 工具；channel.tools 选择本 channel 上限；创建 conversation 时将目标 tools 与该上限求交，省略目标 tools 继承 channel，显式空集合不启用用户工具。目标配置由已声明入口选择，子项工具不与父 conversation 自己的执行工具求交。创建时保存出生上限；后续授权扩大、重启或新默认值均不能提高既有 child 的上限。材料来源另按当前 read 权限检查。
 
-对话配置中的 `tools` 是该对话可调用工具的上限，`modelTools` 是暴露给模型的子集；委派工具和普通工具使用相同的实际授权检查。workflow 通过锁定角色配置选择工具，各角色分别检查自己的上限，不借用前一角色的模型可见列表；入口本身不执行工具，见第 3.1 节。两个集合分别承担工具上限与模型可见性，不另设 callable 或 callers 配置层。
+conversation 的有效工具同时用于实际请求 schema 和执行检查，不提供独立 modelTools。系统 end 与委派工具按完成协议、target、代数和归属注入；tools=[] 不移除必需系统工具。workflow 的 configurations 只是具名普通配置；直接 request 无工具，investigate 才创建 conversation 并应用默认继承。配置选择以 configurationKey 记录，不定义独立 role 运行身份。
 
 首版不增加权限变更订阅服务。每次模型请求、工具执行、子对话创建、workflow 入口推进与结果采用及对外读取前重新检查当前授权；已经发出的调用不承诺即时撤回，允许在原有有限超时内收尾，远端副作用无法撤销。单个工具权限失效时返回授权错误结果并结束其子工作；整个主体或 channel 访问资格失效时，禁止新的调用，将对应 turn 或单次处理以授权失败结束并取消所属工作，未纳入输入按第 5.1.1 节撤销。恢复尚未派发时发现授权缺失则保持 blocked，供运维修复或显式取消；运行中已经确定的授权失败不靠重新授权自动重做。与取消、超时竞争及已提交失败的收尾顺序统一见第 5.5 节；恢复授权受阻不能盖过已有停止事实。无访问权限的调用方始终不能读取或订阅原结果。
 

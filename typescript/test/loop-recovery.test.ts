@@ -27,7 +27,7 @@ for(const point of ['admission-before','admission-after','evidence','terminal-be
   const before=await readRecords(dataDir,sessionId),old=round(before);
   if(point==='admission-before')assert.equal(before.get('loop').first,undefined);
   else assert.equal(!!before.get('loop').active,point!=='terminal-after');
-  const f=await setup(t,{dataDir,channels:[loop()],tools:[defineTool({...query(),
+  const f=await setup(t,{dataDir,channels:[loop()],registeredTools:[defineTool({...query(),
     execute:async()=>{await appendFile(join(dataDir,'external-actions'),'executed\n');return {data:'evidence'};},toModel:r=>JSON.stringify(r),
   })]});
   const session=await f.core.openSession({channel:'investigation',sessionId,principal:owner});
@@ -80,7 +80,7 @@ test('expired active round is closed on restart without a model call or a fresh 
 
 test('missing implementation can be cancelled; late recovery authorization never revives cancellation',async t=>{
   const f=await setup(t,{channels:[loop()]});const s=await f.create();await (await s.submit({requestId:'start',content:'case 42'})).wait();await f.core.close();
-  const wrong=await f.open({implementationHash:'b'.repeat(64)}),blocked=await wrong.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
+  const wrong=await f.open({implementationHashes:{investigation:'b'.repeat(64)}}),blocked=await wrong.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
   await blocked.resume();assert.equal((await blocked.view()).loop?.reason,'implementation-unavailable');await wrong.close();
   const gate=deferred();let entered=false;
   const core=await f.open({authorize:async a=>{if(a.action==='execute'){entered=true;await gate.promise;}return true;}});

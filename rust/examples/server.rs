@@ -151,9 +151,12 @@ async fn run() -> Result<()> {
     let hash_paths = [std::env::current_exe()?];
     let core = AgentServer::create(ServerOptions::new(
         data_dir,
-        vec![channel],
+        vec![channel.clone()],
         vec![provider],
-        hash_artifacts(&hash_paths)?,
+        std::collections::HashMap::from([(
+            channel.config["name"].as_str().unwrap().to_owned(),
+            hash_artifacts(&hash_paths)?,
+        )]),
         Arc::new(DemoAuthorizer),
         Arc::new(EnvironmentCredentials),
     ))
@@ -173,8 +176,12 @@ async fn run() -> Result<()> {
                 principal,
             }),
         );
+        let shutdown_core = core.clone();
         axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                let _ = shutdown_core.close().await;
+            })
             .await
             .map_err(|_| Error::new("http-server-failed", 500))?;
         Ok::<(), Error>(())
