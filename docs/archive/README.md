@@ -13,4 +13,4 @@
 - [前期需求梳理](project-drafts/requirements-discovery.md)
 - [初步架构分析](project-drafts/architecture-initial.md)
 
-这两份保留早期候选与讨论问题，并已加范围澄清。用户已明确 Solaris 需求/方案尚未厘清，因此它们不作为当前PRD、推荐组织或实施计划。当前工作以客观外部项目调研为主。
+这两份保留早期候选与讨论问题，并已加范围澄清。它们记录当时尚未厘清的候选，不作为当前PRD或实施计划。当前SDK已进入三语言实现与验收，入口见[文档导航](../README.md)与[当前验收矩阵](../implementation-matrix.md)。

@@ -49,10 +49,18 @@ struct Gate {
     enabled: Arc<AtomicBool>,
     reached: Arc<Notify>,
     release: Arc<Notify>,
+    count_window: Arc<AtomicBool>,
+    owner_b_execute_checks: Arc<AtomicUsize>,
 }
 #[async_trait]
 impl Authorizer for Gate {
     async fn authorize(&self, access: Value) -> Authorization {
+        if self.count_window.load(Ordering::SeqCst)
+            && access["action"] == "execute"
+            && access["principal"]["id"] == "owner-b"
+        {
+            self.owner_b_execute_checks.fetch_add(1, Ordering::SeqCst);
+        }
         if self.enabled.load(Ordering::SeqCst)
             && access["action"] == "execute"
             && access["principal"]["id"] == "owner-a"
@@ -131,10 +139,14 @@ async fn old_recover_skips_same_id_recreated_after_its_snapshot() {
     let enabled = Arc::new(AtomicBool::new(false));
     let reached = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
+    let count_window = Arc::new(AtomicBool::new(false));
+    let owner_b_execute_checks = Arc::new(AtomicUsize::new(0));
     let gate = Arc::new(Gate {
         enabled: enabled.clone(),
         reached: reached.clone(),
         release: release.clone(),
+        count_window: count_window.clone(),
+        owner_b_execute_checks: owner_b_execute_checks.clone(),
     });
     let server = open_server(&dir, Arc::new(initial_protocol), gate.clone()).await;
     let id_a = "11111111-1111-4111-8111-111111111111";
@@ -214,16 +226,21 @@ async fn old_recover_skips_same_id_recreated_after_its_snapshot() {
     assert_eq!(b_calls.load(Ordering::SeqCst), 1);
     recreated.close().await;
 
+    count_window.store(true, Ordering::SeqCst);
     enabled.store(false, Ordering::SeqCst);
     release.notify_one();
     within(recovering).await.unwrap().unwrap();
     assert_eq!(b_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(owner_b_execute_checks.load(Ordering::SeqCst), 0);
+    count_window.store(false, Ordering::SeqCst);
     within(recovering_server.close()).await.unwrap();
 
     let cold_gate = Arc::new(Gate {
         enabled: Arc::new(AtomicBool::new(false)),
         reached: Arc::new(Notify::new()),
         release: Arc::new(Notify::new()),
+        count_window: Arc::new(AtomicBool::new(false)),
+        owner_b_execute_checks: Arc::new(AtomicUsize::new(0)),
     });
     let cold = open_server(
         &dir,

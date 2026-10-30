@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
-from solaris_agent import (ServiceError, create_agent_server, define_interactive_channel,
-                           define_loop_channel)
+from solaris_agent import (ServiceError, create_agent_server, define_generation_channel,
+                           define_interactive_channel, define_loop_channel)
 
 OWNER = {"namespace": "session-management", "id": "owner", "scope": "test"}
 OTHER = {"namespace": "session-management", "id": "other", "scope": "test"}
@@ -345,6 +345,90 @@ async def test_recover_snapshot_racing_delete_skips_removed_directory(tmp_path):
         assert await reopened.list_sessions(channel="chat", principal=OWNER) == {"items": []}
     finally:
         await reopened.close()
+
+
+@run_async
+async def test_recover_snapshot_does_not_resume_same_id_replacement_after_close(tmp_path):
+    channel = define_generation_channel(
+        name="generate", version="1",
+        generate={"model": ROLE["model"], "instructions": "Generate", "sampling": {"maxOutputTokens": 128}},
+        parse_input=lambda value: value,
+        render_input=lambda value: value["prompt"],
+        read_output=lambda text, _value: text,
+    )
+    owner_a = {**OWNER, "id": "A"}
+    owner_b = {**OWNER, "id": "B"}
+    authorization_waiting, release_authorization = asyncio.Event(), asyncio.Event()
+    armed = False
+    observe_recreated_execute = False
+    recreated_execute_checks = []
+
+    async def authorize(access):
+        if armed and access["action"] == "execute" and access["owner"]["id"] == "A":
+            authorization_waiting.set()
+            await release_authorization.wait()
+        if (observe_recreated_execute and access["action"] == "execute"
+                and access["owner"]["id"] == "B"):
+            recreated_execute_checks.append(access)
+        return True
+
+    class GatedProtocol:
+        def __init__(self):
+            self.calls = 0
+            self.first_started, self.second_started = asyncio.Event(), asyncio.Event()
+            self.release_first = asyncio.Event()
+
+        async def stream(self, _request):
+            self.calls += 1
+            if self.calls == 1:
+                self.first_started.set()
+                await self.release_first.wait()
+            else:
+                self.second_started.set()
+            yield {"type": "result", "text": "explicitly resumed", "stop": "stop"}
+
+    protocol = GatedProtocol()
+    core = await open_server(tmp_path, channels=[channel], protocol=protocol, authorize=authorize)
+    # UUID order makes A the first object recover() resumes.
+    sid_a, sid_b = "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"
+    old_b = fresh_b = None
+    recovery = None
+    try:
+        await core.create_session(channel="generate", session_id=sid_a, principal=owner_a)
+        old_b = await core.create_session(channel="generate", session_id=sid_b, principal=owner_b)
+        armed = True
+        recovery = asyncio.create_task(core.recover())
+        await asyncio.wait_for(authorization_waiting.wait(), 2)
+
+        await core.delete_session(channel="generate", session_id=sid_b, principal=owner_b)
+        fresh_b = await core.create_session(channel="generate", session_id=sid_b, principal=owner_b)
+        await fresh_b.submit(request_id="fresh-work", content={"prompt": "new B work"})
+        await asyncio.wait_for(protocol.first_started.wait(), 2)
+        await fresh_b.close()
+        observe_recreated_execute = True
+        journal_path = fresh_b._stored.journal.path
+        frozen_journal = journal_path.read_bytes()
+
+        release_authorization.set()
+        await asyncio.wait_for(recovery, 2)
+        assert recreated_execute_checks == []
+        observe_recreated_execute = False
+        assert protocol.calls == 1
+        assert journal_path.read_bytes() == frozen_journal
+        assert fresh_b._stored.input("fresh-work").get("terminal") is None
+        assert old_b._stored is not fresh_b._stored
+
+        await fresh_b.resume()
+        await asyncio.wait_for(protocol.second_started.wait(), 2)
+        result = await asyncio.wait_for(fresh_b.submission("fresh-work").wait(), 2)
+        assert result == {"status": "completed", "output": "explicitly resumed"}
+        assert protocol.calls == 2
+    finally:
+        release_authorization.set()
+        protocol.release_first.set()
+        if recovery and not recovery.done():
+            await asyncio.gather(recovery, return_exceptions=True)
+        await core.close()
 
 
 @run_async

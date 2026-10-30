@@ -54,7 +54,7 @@ channel = define_generation_channel(
 
 按业务要求在 `read_output(text, parsed)` 中校验结果；示例的返回仅展示接线。默认输入为非空字符串，自定义 JSON 输入通过 `parse_input` 接纳，generation 再用 `render_input` 转成模型文本。同步回调不做外部 I/O。
 
-`await create_agent_server(...)` 接收 `data_dir`、`channels`、`providers`、按 channel 命名的 `implementation_hashes`、`authorize`、`resolve_credential`，可注入 `protocol` 和 `registered_tools`。全局单个 `implementation_hash` 参数已移除；实现 hash 映射须覆盖当前装配的每个 channel。此 0.1.0 初始版本内的参数变化是明确的破坏性更新，不提供旧参数兼容入口。`registered_tools` 是 server 可用的用户工具表；MCP 工具仍由可选适配器转换成普通 Tool 后注册。channel 的 `tools` 是该 channel 的工具名上限；interactive `conversation` 或 workflow/loop `configurations` 中省略 `tools` 时，在创建 conversation 时继承 channel 上限，显式列表与 channel 求交。配置输入的 `tools` 只能进一步收紧。直接 `request()` 不创建 conversation，也不携带工具。宿主认证后生成包含 `namespace`、`id`、`scope` 的 principal，再传入 SDK。`authorize(access)` 返回 `True`、`False` 或 `"unknown"`；异常和无法确定的检查按授权未知处理。凭证函数 `resolve_credential(owner, ref)` 在调用时提供当前密钥，不将密钥放入 endpoint JSON。
+`await create_agent_server(...)` 接收 `data_dir`、`channels`、`providers`、按 channel 命名的 `implementation_hashes`、`authorize`、`resolve_credential`，可注入 `protocol` 和 `registered_tools`。全局单个 `implementation_hash` 参数已移除；实现 hash 映射须覆盖当前装配的每个 channel。此 0.1.0 初始版本内的参数变化是明确的破坏性更新，不提供旧参数兼容入口。`registered_tools` 是 server 可用的用户工具表；MCP 工具由可选适配器转换成普通 Tool 后注册。`channel.tools` 定义该 channel 的工具上限，省略时为空集合；配置中的 `tools` 只能从此上限及已注册工具中选择。interactive `conversation` 或 workflow/loop `configurations` 省略 `tools` 时继承 channel 上限，显式列表（包括 `[]`）则取交集；配置输入的 `tools` 只能进一步收紧。直接 `request()` 不创建 conversation，也不携带工具。宿主认证后生成包含 `namespace`、`id`、`scope` 的 principal，再传入 SDK。`authorize(access)` 返回 `True`、`False` 或 `"unknown"`；异常和无法确定的检查按授权未知处理。凭证函数 `resolve_credential(owner, ref)` 在调用时提供当前密钥，不将密钥放入 endpoint JSON。
 
 完成装配后，普通调用形态如下：
 
@@ -87,7 +87,7 @@ Chat Completions 的 `reasoning_content` 会作为 `reasoning` block 流出；�
 
 `data_dir` 是一个服务进程独占的可写卷。SDK 规范化目录后，在打开任何 session Journal 前持有 `.solaris-agent.lock` 生命周期锁；本机另一进程已持有时，`create_agent_server()` 返回 `ServiceError("volume-already-open", 409)`，details 为 `{"constraint": "storage-owner"}`。正常关闭完成后释放锁；进程强退时由操作系统回收，锁文件保留。该文件锁不提供跨主机/NFS 分布式协调。
 
-`create_session()` 是幂等创建，重试相同 ID 返回已存在的原 session。`open_session()` 只读打开已存在 session，不隐式新建 Journal、修复尾部或恢复；不存在时为 `session-not-found`。宿主在启动后显式调用 `await core.recover()`，按原记录恢复。缺少旧实现或授权未知时保留 blocked；条件修复后用 `await session.resume()` 显式恢复，GET 和重新观察不接管执行。
+`create_session()` 首次持久化初始化后返回新 session；相同 ID 重试返回已有对象，不覆盖 metadata 或自动恢复执行。`open_session()` 按指定权限打开已存在 session，不隐式新建 Journal、修复尾部或恢复；不存在时为 `session-not-found`。宿主在启动后显式调用 `await core.recover()`，按扫描时固定的原对象恢复；它不会把已删除旧对象的 ID 重新绑定到同 ID 新对象。缺少旧实现或授权未知时保留 blocked；条件修复后用 `await session.resume()` 显式恢复，GET 和重新观察不接管执行。
 
 首次创建可以传普通业务 metadata：`await core.create_session(channel="chat", session_id=sid, principal=principal, metadata={"businessId": "case-17"})`。它是 JSON object，和 session 初始化同批保存；相同 ID 的重试仍返回首次值。省略 metadata 时，`session.view()` 和 `core.list_sessions(...)` 不含该字段；提供时，两种视图都返回副本。业务 ID 不作唯一键。HTTP 在 `PUT /channels/:channel/sessions/:sessionId` 的 JSON body 中接受 `metadata`，session collection GET 会列出获准读取的公开视图。
 
@@ -185,7 +185,7 @@ docker run --rm --env-file .env -p 127.0.0.1:3000:3000 \
   --mount type=volume,src=solaris-python-data,dst=/app/data solaris-agent-python
 ```
 
-[Dockerfile](../Dockerfile) 使用 Python 3.13 slim、非 root 用户，只安装默认包，启动 server 示例；构建过程不运行 pytest。一个可写数据卷只分配给一个进程，当前没有跨进程锁，也不承诺与其他语言共用卷。无缓冲日志和断电保证的区别见[架构](architecture.md#异步文件操作与日志发布)。
+[Dockerfile](../Dockerfile) 使用 Python 3.13 slim、非 root 用户，只安装默认包，启动 server 示例；构建过程不运行 pytest。一个可写数据卷只分配给一个进程；SDK 用 `.solaris-agent.lock` OS 锁阻止同一主机的另一个 Python server 同时取得该卷。锁不提供跨主机/NFS 分布式协调，也不承诺与其他语言共用卷。无缓冲日志和断电保证的区别见[架构](architecture.md#异步文件操作与日志发布)。
 
 ## 失败路径验证
 
@@ -202,6 +202,7 @@ docker run --rm --env-file .env -p 127.0.0.1:3000:3000 \
 | 挂起授权、epoch、过期恢复、loop 节拍及并发 workflow 调用 | [test_runtime_audit.py](../tests/test_runtime_audit.py)、[test_lifecycle_audit.py](../tests/test_lifecycle_audit.py)、[test_workflow_audit.py](../tests/test_workflow_audit.py) |
 | 读取快照、提交消息及慢读取授权 | [test_read_snapshot.py](../tests/test_read_snapshot.py)、[test_events_audit.py](../tests/test_events_audit.py) |
 | 冻结历史、闭合工具前缀、摘要在途/候选恢复与迟到取消 | [test_history_audit.py](../tests/test_history_audit.py)、[test_compaction_recovery.py](../tests/test_compaction_recovery.py) |
+| session metadata、删除、旧句柄及 recover 固定原对象快照；同 ID 重建后旧 recover 不得越过新对象 close | [test_session_metadata_delete.py](../tests/test_session_metadata_delete.py) |
 | HTTP 状态、SSE 认证、断连、路径及请求解析 | [test_http.py](../tests/test_http.py)、[test_http_audit.py](../tests/test_http_audit.py) |
 | 模型 SSE 与 usage；可选 MCP schema、连接和凭证 | [test_protocol.py](../tests/test_protocol.py)、[test_mcp.py](../tests/test_mcp.py) |
 | end 结构化候选、工具事实、分页及独立当前读取权；四个提交边界和真实 SIGKILL 恢复；本机/受控 MCP | [test_tool_facts_end.py](../tests/test_tool_facts_end.py) |

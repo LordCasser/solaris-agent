@@ -12,6 +12,10 @@
 
 同ID重建的正常门闩回归分别见[TS](../../../typescript/test/session-management.test.ts)、[Python](../../../python/tests/test_session_metadata_delete.py)、[Rust](../../../rust/tests/recovery_snapshot_consumer.rs)。大解析参数、parse一次、分片读取、prepared写失败、超maxArtifactBytes和已保存tool result后批次未提交的恢复分别见[TS](../../../typescript/test/tool-facts-end.test.ts)、[Python](../../../python/tests/test_tool_arguments_storage.py)、[Rust](../../../rust/tests/tool_argument_storage.rs)。Rust也覆盖缺失原响应引用拒绝、prepared不可改写和真实Journal冷重放；正文四个故障探针在最终TS dist上复验通过。以下保留追审时的原始观察，原manifest、输出和反例脚本不重写。
 
+### 对验收描述的补充核对
+
+在随后全面文档核对时确认：Python已有F01实现，但当时测试文件没有完整A/B授权门闩、同ID重建、新对象close、旧recover放行的专用断言。现补入`test_recover_snapshot_does_not_resume_same_id_replacement_after_close`，先核对新对象close后没有execute授权重入、旧recover不改新Journal/调用数，再显式resume完成；临时使用旧ID-only算法的负控被新断言拒绝，Python全量488项通过。Rust也补齐初审R03/R04/R05直接反例及R06双身份断言，默认/MCP全量通过。当前8项状态与本轮78项共同复验见[矩阵顶部](../../implementation-matrix.md)，不把旧回归描述当作当时已有这些断言的证明。
+
 ## F01 · P1：旧 recover 会恢复同 ID 的新对象
 
 [TypeScript recover](../../../typescript/src/core.ts:315) 和 [Python recover](../../../python/src/solaris_agent/core.py:393) 先枚举ID，随后逐个按ID加载并resume。它们没有固定扫描时的对象身份。A的恢复等待授权时，B可以被删除并以相同ID重建；轮到B时，load返回的是新对象，旧recover因此跨过新对象后来的close，再次派发其输入。

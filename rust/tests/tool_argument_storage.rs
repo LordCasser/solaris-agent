@@ -47,6 +47,9 @@ struct Gate {
     enabled: AtomicBool,
     reached: Notify,
     release: Notify,
+    pause_read: AtomicBool,
+    read_entered: Notify,
+    read_release: Notify,
     pause_after_result: AtomicBool,
     result_saved: Notify,
     result_ready: Option<Arc<AtomicBool>>,
@@ -54,6 +57,13 @@ struct Gate {
 #[async_trait]
 impl Authorizer for Gate {
     async fn authorize(&self, access: Value) -> Authorization {
+        if access["action"] == "read"
+            && access["tool"]["name"] == "large"
+            && self.pause_read.load(Ordering::SeqCst)
+        {
+            self.read_entered.notify_one();
+            self.read_release.notified().await;
+        }
         if self.pause_after_result.load(Ordering::SeqCst)
             && self
                 .result_ready
@@ -203,6 +213,9 @@ fn gate(enabled: bool) -> Arc<Gate> {
         enabled: AtomicBool::new(enabled),
         reached: Notify::new(),
         release: Notify::new(),
+        pause_read: AtomicBool::new(false),
+        read_entered: Notify::new(),
+        read_release: Notify::new(),
         pause_after_result: AtomicBool::new(false),
         result_saved: Notify::new(),
         result_ready: None,
@@ -341,6 +354,84 @@ async fn prepared_artifact_survives_cold_resume_without_reparsing_and_is_read_in
     );
     assert_eq!(arguments["slot"], "fixture");
     within(resumed.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn deleted_handle_cannot_read_tool_facts_or_values_after_read_authorization_wait() {
+    let dir = TempDir::new();
+    let auth = gate(false);
+    let tool = tool();
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let tool_messages = Arc::new(Mutex::new(Vec::new()));
+    let server = within(AgentServer::create(options(
+        dir.0.clone(),
+        auth.clone(),
+        protocol(model_calls, tool_messages),
+        tool,
+    )))
+    .await
+    .unwrap();
+    let id = "66666666-6666-4666-8666-666666666666";
+    let old = start_input(&server, id).await;
+    assert_eq!(
+        within(old.submission("large-input").wait()).await.unwrap()["status"],
+        "completed"
+    );
+    let conversation_id = main_conversation_id(&old).await;
+    let facts = old
+        .tool_facts(
+            "",
+            ToolFactsOptions::new("large-input").conversation(&conversation_id),
+        )
+        .await
+        .unwrap();
+    let call_ref = facts["items"][0]["callRef"].as_str().unwrap().to_owned();
+
+    auth.pause_read.store(true, Ordering::SeqCst);
+    let pending = {
+        let old = old.clone();
+        let conversation_id = conversation_id.clone();
+        tokio::spawn(async move {
+            old.tool_facts(
+                "",
+                ToolFactsOptions::new("large-input").conversation(&conversation_id),
+            )
+            .await
+        })
+    };
+    within(auth.read_entered.notified()).await;
+    within(server.delete_session("tools", id, owner()))
+        .await
+        .unwrap();
+    let replacement = within(server.create_session("tools", id, owner(), None))
+        .await
+        .unwrap();
+    auth.pause_read.store(false, Ordering::SeqCst);
+    auth.read_release.notify_one();
+    assert_eq!(pending.await.unwrap().unwrap_err().code, "session-closed");
+    for field in [ToolValueField::Arguments, ToolValueField::Evidence] {
+        let error = old
+            .read_conversation_tool_value(
+                &conversation_id,
+                "large-input",
+                &call_ref,
+                field,
+                0,
+                1024,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!((error.code.as_str(), error.status), ("session-closed", 503));
+    }
+    assert_eq!(
+        replacement.list_inputs(10, None).await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    within(server.close()).await.unwrap();
 }
 
 #[tokio::test]
@@ -485,6 +576,9 @@ async fn saved_tool_result_recovers_before_tool_batch_commit_without_resampling(
         enabled: AtomicBool::new(false),
         reached: Notify::new(),
         release: Notify::new(),
+        pause_read: AtomicBool::new(false),
+        read_entered: Notify::new(),
+        read_release: Notify::new(),
         pause_after_result: AtomicBool::new(true),
         result_saved: Notify::new(),
         result_ready: Some(result_ready.clone()),

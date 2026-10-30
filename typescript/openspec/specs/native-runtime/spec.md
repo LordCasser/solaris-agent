@@ -113,6 +113,22 @@ TypeScript SHALL 将可选 JSON object metadata 与首次 init 同批保存；�
 - **WHEN** session 有在途调用、排队输入、未终结持久输入、子工作或等待中的 loop 调度
 - **THEN** delete 返回 `session-busy`/409，不取消、不丢弃工作；未启动或已收尾停止的 loop 可以删除
 
+### Requirement: Tool registration 与 conversation configuration
+
+TypeScript SHALL 用 `ServerOptions.registeredTools` 装配用户工具，用 channel `tools` 表达名称上限；conversation 创建时省略工具选择继承上限，显式选择与上限求交。workflow/loop SHALL 使用 `execute.configurations` 具名配置，调用通过 `configurationKey` 选取；interactive 主对话使用 `conversation`。用户工具执行每次检查当前工具授权和材料来源。child 工具由目标/channel/输入及当前授权决定，不继承父级工具范围。`end` 与协调工具由 SDK 按场景管理，不占用用户注册名。
+
+#### Scenario: 显式选择超出 channel 工具上限
+- **WHEN** conversation 选择包含未被 channel 暴露的注册工具
+- **THEN** 模型请求只包含两者交集，且未选工具不会因已全局注册而执行
+
+#### Scenario: workflow 选择具名 conversation 配置
+- **WHEN** workflow 使用 `ctx.request` 或 `ctx.investigate` 并传入 configurationKey
+- **THEN** 请求使用该配置的模型、预算和工具选择；direct request 不继承调查工具
+
+#### Scenario: child 使用目标自己的工具范围
+- **WHEN** child target 有不同工具选择并读取父级传来的材料
+- **THEN** child 按目标配置与当前授权执行，读材料另按来源 read 权限检查，不要求有执行来源工具的权限
+
 ### Requirement: Promise 调度与合作取消
 
 运行时 SHALL 用 Promise 管理异步调用，使用 AbortSignal 传递本地取消与期限。session 写入 SHALL 由串行 Promise 队列协调；模型和工具的进程内许可 SHALL 与持久 attempt、执行标记及期限分别管理。异步完成后 SHALL 核对有效 invocation，不能以 Promise 已完成代替持久采用。
@@ -314,7 +330,11 @@ TypeScript SHALL 在 `createAgentServer` 访问任何 Journal 前，为 realpath
 - **THEN** 锁在所有 session/Journal 清理后释放，后续 Runtime 可显式恢复原 JSONL；持久 SQLite 锁文件保留以避免 inode 替换竞态
 
 ### Requirement: Recover 固定 session 对象快照
-TypeScript SHALL 以单个结构性 storage gate 协调 recover 的目录扫描/冷加载、session 首次初始化和删除注销。gate 内只进行目录及 Journal 结构性 I/O，不等待授权、模型或业务回调；recover 在离开 gate 前固定已初始化的 `StoredSession` 对象，之后只恢复快照中的对象。删除永久使旧对象失效；recover 不得按 ID 重新加载替换对象。锁顺序固定为结构 gate 后 per-key 生命周期队列；close 禁止新操作后 SHALL 等待已进入的结构性 I/O 收尾，再关闭 session/Journal 并释放卷锁。
+TypeScript SHALL 以单个结构性 storage gate 协调 recover 的目录扫描/冷加载、session 首次初始化和删除注销。`createSession` 对既有同 ID 对象幂等返回且不覆盖首次 metadata；`openSession` 仅打开已初始化 session，缺失时返回 `session-not-found`/404，不能创建 Journal 或恢复工作。gate 内只进行目录及 Journal 结构性 I/O，不等待授权、模型或业务回调；recover 在离开 gate 前固定已初始化的 `StoredSession` 对象，之后只恢复快照中的对象。删除永久使旧对象失效；recover 不得按 ID 重新加载替换对象。锁顺序固定为结构 gate 后 per-key 生命周期队列；close 禁止新操作后 SHALL 等待已进入的结构性 I/O 收尾，再关闭 session/Journal 并释放卷锁。
+
+#### Scenario: 冷 open 与显式恢复
+- **WHEN** 打开含未完成工作的 session，但宿主尚未调用 recover 或 session.resume
+- **THEN** 查询不恢复或执行工作；宿主显式调用恢复入口后才按原 StoredSession 与冻结请求继续
 
 #### Scenario: 授权期间删除并同 ID 重建
 - **WHEN** recover 已固定对象快照并阻塞在 A 的 execute 授权，B 被删除并以相同 ID 重建、接纳输入后 close

@@ -2,7 +2,7 @@
 
 本目录维护 Node.js 原生实现的细节。功能与 HTTP 合同见[根共同规格](../../openspec/README.md)，三语言的职责和依赖方向见[根设计文档](../../docs/design/README.md)。
 
-- [架构细节](architecture.md)：真实模块、结构类型与回调、Promise/AbortSignal、Node 存储及当前依赖债务。
+- [架构细节](architecture.md)：真实模块、结构类型与回调、Promise/AbortSignal、Node 存储、卷锁与当前依赖债务。
 - [开发与验证](development.md)：SDK 装配、BYOK、HTTP、Docker、对抗性验证入口及原有历史证据。
 - [TypeScript 实现规格](../openspec/README.md)：本语言原生运行时的约束与变更归属。
 - [Timeline 分支与索引](timeline-branches.md)：rewind、Promise 提交边界、固定历史投影与原生验证。

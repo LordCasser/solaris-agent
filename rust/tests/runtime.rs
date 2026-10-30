@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -127,6 +127,26 @@ impl Authorizer for Allow {
 
 #[async_trait]
 impl CredentialResolver for Allow {
+    async fn resolve(&self, _principal: Value, _reference: &str) -> Result<String> {
+        Ok("test-secret".into())
+    }
+}
+
+struct MutableReadAuthorizer(AtomicBool);
+
+#[async_trait]
+impl Authorizer for MutableReadAuthorizer {
+    async fn authorize(&self, access: Value) -> Authorization {
+        if access["action"] == "read" && self.0.load(Ordering::SeqCst) {
+            Authorization::Denied
+        } else {
+            Authorization::Allowed
+        }
+    }
+}
+
+#[async_trait]
+impl CredentialResolver for MutableReadAuthorizer {
     async fn resolve(&self, _principal: Value, _reference: &str) -> Result<String> {
         Ok("test-secret".into())
     }
@@ -427,6 +447,47 @@ async fn context_reads_frozen_budget_while_request_is_running() {
         within(session.context("")).await.unwrap_err().code,
         "invalid-context-scope"
     );
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn request_reads_hide_known_and_unknown_refs_when_basic_read_is_denied() {
+    let temp = TempDir::new();
+    let auth = Arc::new(MutableReadAuthorizer(AtomicBool::new(false)));
+    let server = create_server(
+        &temp.0,
+        vec![generation_channel(false)],
+        immediate("answer"),
+        auth.clone(),
+    )
+    .await;
+    let session = create_session(&server, "generate").await;
+    let receipt = session
+        .submit(
+            "read-order",
+            json!({"prompt":"answer"}),
+            solaris_agent::InputOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(within(receipt.wait()).await.unwrap()["status"], "completed");
+    let known = within(session.activity(None)).await.unwrap()["requests"][0]["requestRef"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    auth.0.store(true, Ordering::SeqCst);
+    for request_ref in [known.as_str(), "missing-request-ref"] {
+        let response_error = within(session.response(request_ref)).await.unwrap_err();
+        assert_eq!(
+            (response_error.code.as_str(), response_error.status),
+            ("forbidden", 403)
+        );
+        let context_error = within(session.context(request_ref)).await.unwrap_err();
+        assert_eq!(
+            (context_error.code.as_str(), context_error.status),
+            ("forbidden", 403)
+        );
+    }
     server.close().await.unwrap();
 }
 

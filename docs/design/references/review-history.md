@@ -1,6 +1,6 @@
 # 架构审查记录
 
-本页保留设计演变及被替代的方案，不作为现行接口定义。来源事实见[参考附录](appendix-references.md)。
+本页保留设计演变及被替代的方案，不作为现行接口定义。表中的“当前决定”表示各轮当时的决定；task、role/modelTools、delegateTargets、无条件禁止递归等旧方案已被后续设计替代。现行工具、生命周期和能力范围见[架构入口](../README.md)及[当前验收矩阵](../../implementation-matrix.md)。来源事实见[参考附录](appendix-references.md)。
 
 ## A.5 审查修正记录
 

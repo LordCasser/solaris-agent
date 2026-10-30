@@ -69,7 +69,11 @@ registry 发布后，下游可按发布版本声明 `solaris-agent` 依赖；当
 
 应用创建 `Channel` 并实现 `Handler`，为 `ServerOptions` 提供 `Authorizer` 与 `CredentialResolver`，然后调用 `AgentServer::create`。需要 HTTP 时，将 `create_http_router` 提供给 Axum。应用负责选择数据目录、生成部署实现哈希、配置网络入口和管理环境变量。
 
-`ServerOptions.providers` 装配唯一 provider 目录。角色 `model` 使用完整字符串，例如 `primary/org/model`；目录项 `id` 与可选 `wireModelId` 分开，授权和统计保留 selected key，协议只发送锁定 wire 值。旧 endpoints/model 对象入口已移除；初始 0.1.0 不提供旧卷身份迁移。
+`ServerOptions.providers` 装配唯一 provider 目录。channel conversation 或 workflow/loop configuration 的 `model` 使用完整字符串，例如 `primary/org/model`；目录项 `id` 与可选 `wireModelId` 分开，授权和统计保留 selected key，协议只发送锁定 wire 值。旧 endpoints/model 对象入口已移除；初始 0.1.0 不提供旧卷身份迁移。
+
+channel 的 `tools` 声明用户工具上限。interactive `conversation.tools` 省略时继承 channel 上限，显式 `[]` 表示不提供用户工具，显式列表与 channel 上限求交；workflow/loop 的具名 `configurations` 使用同样的继承和求交规则。SDK 不提供 `modelTools`、`load_skill`、`preloadSkills` 或通用 hooks API。技能目录由 `configuration.knowledge.directory` 声明，`Session::configure` 的 `values.knowledge` 选择 ID；新 session 冻结声明目录内容，所选 `SKILL.md` 作为带 `skill:<id>` 来源的参考材料，不授予工具或委派权限；恢复不重读目录，也不自动跟随技能文件链接。见[配置规范](../openspec/specs/session-configuration/spec.md)。
+
+Chat Completions 将 `content` 与 `reasoning_content` 映射为有序 `text`/`reasoning` blocks；每块只保留 `type` 和 `text`，不保存 provider signature 或 opaque reasoning 字段。自定义 `Protocol` 的普通文本结果仍表示为 text block。workflow/loop 的 `progress` 由 handler 的 checkpoint 投影并通过 `find_input` 读取；这不等同于持续生成事件或通用 hook。
 
 `Session::usage(UsageOptions)` 读取 session、输入或所属调查的 token/cache 统计，HTTP 入口为 `/channels/{channel}/sessions/{sessionId}/usage`。UsageOptions 从 crate root 导入；默认统计包含全部实际分支和 loop 轮次。缺失计量返回 null，逐字段 finalFields 不由业务成功推断。读取与配置细节见[模型身份与用量](docs/model-identity-and-usage.md)。
 

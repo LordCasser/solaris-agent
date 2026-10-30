@@ -55,13 +55,17 @@ channel 可通过 `configuration` 声明公开选择：特定 conversation 的�
 
 初始版本的公共入口：TypeScript 通过 `createAgentServer` 创建服务，`AgentServer`、`Session`、`Submission` 为类型入口；Python 运行态属性使用私有约定；Rust 从 crate 根导入支持的类型和函数，`journal`、`history` 等内部模块不公开。具体安装和装配示例见 [TypeScript](typescript/README.md)、[Python](python/README.md)、[Rust](rust/README.md)。
 
-用户 native/MCP 工具通过全局 `registeredTools`（Python/Rust 采用惯用拼写）注册；`channel.tools` 定义上限，创建 conversation 时 `tools` 省略继承上限、显式空集合禁用用户工具、显式列表取交集。系统工具按场景注入。workflow 的具名普通配置使用 `configurations`，不再提供独立 role 或 `modelTools`；旧装配需更新 API。已确定的后续 SDK 更新和验收进度见 [OpenSpec 实施顺序](openspec/README.md#sdk-更新实施顺序2026-10-29)。
+用户 native/MCP 工具通过全局 `registeredTools`（Python/Rust 采用惯用拼写）注册；`channel.tools` 定义上限，创建 conversation 时 `tools` 省略继承上限、显式空集合禁用用户工具、显式列表取交集。系统工具按场景注入。workflow 的具名普通配置使用 `configurations`，不再提供独立 role 或 `modelTools`；旧装配需更新 API。当前 SDK 能力、审查闭环和验收进度见 [OpenSpec 实施顺序](openspec/README.md#sdk-更新实施顺序2026-10-29)。
 
 workflow 调查配置需定义结束候选 schema；SDK 自动提供本机 `end` 工具及 system prompt 完成约束。有效 end 保存证据和成功回执后交付结构化候选，不额外采样结束语。父流程通过公开 SDK 读取所属调查的工具事实，再决定业务校验和阶段推进。本机业务工具不依赖 MCP；可选 MCP 适配沿用同一执行合同。无工具直接请求、generation 和 interactive 保持各自完成方式。
 
 调查正常输出文本但漏调 end 时，SDK 保存原回答并追加固定运行时反馈，在原调查、期限和模型调用额度内继续纠正。持续遗漏仍会耗尽原预算；已有工具结果不会因纠正或进程恢复而重新执行，已提交终态不会被复活。
 
 interactive/workflow 支持从已提交安全点 rewind：同一 session 文件保留冻结的原分支，新分支共享截点历史。切换只准备状态；interactive 接纳新输入，workflow 显式提交 continuation。新接纳和取消须带 branchId；旧输入、历史页和 SSE 保持原边界。上下文压缩不剪断提交链，分块共享索引避免热读时展开完整历史。现有内部日志不作自动迁移，旧数据卷离线保留。
+
+当前生命周期采用 create/open 分工、宿主显式 recover/resume；interactive 在安全边界显式 rebind，支持 metadata/list/delete 和数据卷单 owner 锁。公开读取包括输入 progress、activity/tool/reasoning SSE、response/context 与 session usage。工具参数与大正文按原请求引用持久化，解析参数保留独立快照；所有已确认 SDK 审查问题的当前状态见[验收矩阵](docs/implementation-matrix.md)。
+
+steer/interrupt、手动或提前压缩、权限模型分类、并行工具批次、load_skill/preloadSkills、额外内置协议、通用 hook、跨 session report 和 feedback 尚未交付。目标设计不构成可用配置或路由；当前接口见[服务 API](docs/design/service/02-api.md)。
 
 本地验证使用 npm tarball、Python wheel/sdist 与 Rust crate；[SDK 验证与打包流程](docs/development.md#sdk-包消费与发布检查)说明独立安装、版本/schema 检查和 CI 产物。实际 registry 地址、访问权限及许可证由项目发布配置确定，本地打包不构成正式发布。
 

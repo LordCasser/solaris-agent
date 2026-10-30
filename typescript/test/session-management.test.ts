@@ -153,9 +153,9 @@ test('close drains a recover directory scan before releasing volume ownership',a
 test('recover keeps its loaded object snapshot across authorization while replacement waits for explicit resume',async t=>{
   const dataDir=await mkdtemp(join(tmpdir(),'solaris-recover-recreate-')),
     a={namespace:'test',id:'A',scope:'team'},b={namespace:'test',id:'B',scope:'team'},servers:AgentServer[]=[];
-  let armed=false,modelCalls=0,enterAuthorization!:()=>void,releaseAuthorization!:()=>void,enterModel!:()=>void;
+  let armed=false,closedWindow=false,ownerBExecuteCalls=0,modelCalls=0,enterAuthorization!:()=>void,releaseAuthorization!:()=>void,enterModel!:()=>void;
   const authorizationStarted=new Promise<void>(resolve=>enterAuthorization=resolve),authorizationGate=new Promise<void>(resolve=>releaseAuthorization=resolve),modelStarted=new Promise<void>(resolve=>enterModel=resolve);
-  const authorize:ServerOptions['authorize']=async access=>{if(armed&&access.action==='execute'&&access.owner?.id==='A'){enterAuthorization();await authorizationGate;}return true;};
+  const authorize:ServerOptions['authorize']=async access=>{if(closedWindow&&access.action==='execute'&&access.owner?.id==='B')ownerBExecuteCalls++;if(armed&&access.action==='execute'&&access.owner?.id==='A'){enterAuthorization();await authorizationGate;}return true;};
   const modelProtocol:ProviderProtocol={async *stream(_request,signal){modelCalls++;if(modelCalls===1){enterModel();await new Promise<never>((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));}yield {type:'result',text:'explicitly resumed',stop:'stop'};}};
   const core=await createAgentServer({...options(dataDir,authorize,modelProtocol),authorizationTimeoutMs:30_000});servers.push(core);
   t.after(async()=>{releaseAuthorization();for(const server of servers)await server.close();await rm(dataDir,{recursive:true,force:true});});
@@ -167,7 +167,7 @@ test('recover keeps its loaded object snapshot across authorization while replac
   const replacement=await core.createSession({channel:'text',sessionId:sessionB,principal:b});
   await replacement.submit({requestId:'replacement-input',content:'continue after explicit resume'});await modelStarted;
   await replacement.close();const journal=join(dataDir,'text/sessions',sessionB,'main.jsonl'),before=await fs.promises.readFile(journal);
-  releaseAuthorization();await recovering;const after=await fs.promises.readFile(journal);
+  closedWindow=true;releaseAuthorization();await recovering;assert.equal(ownerBExecuteCalls,0,'recovery must not authorize replacement execution before explicit resume');const after=await fs.promises.readFile(journal);
   assert.equal(modelCalls,1);assert.deepEqual(after,before,'the old recovery snapshot must not write the replacement Journal');
   await replacement.resume();assert.deepEqual(await replacement.submission('replacement-input').wait(),{status:'completed',output:{text:'explicitly resumed'}});assert.equal(modelCalls,2);
 });

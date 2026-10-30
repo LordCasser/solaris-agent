@@ -1,5 +1,7 @@
 # PRD：工具调查与 workflow
 
+当前状态：W-01至W-05、W-07受监督委派及W-08中的ask/send已完成；W-06内置动态计划组合、W-08的工具批次并行/提前压缩/权限分类仍待排期。实现与测试范围见[当前矩阵](../implementation-matrix.md)。
+
 ## 实施范围
 
 P1 先使用业务代码写明的有限阶段，验证“一次调查、保存结论、生成报告”的闭环。workflow 不创建主 conversation，程序控制整体推进，调查 conversation 在工具权限和预算内完成局部取证。动态生成和修订计划属于 W-06 的 P2 增量，不把固定阶段演示标成完整告警研判产品。
@@ -39,6 +41,6 @@ P1 工具批次先串行执行，每次模型调用仍检查完整预算，超�
 
 ## 动态计划与委派分开验收
 
-动态计划可以先使用单调查对话，不依赖模型委派；委派也可以用于固定 workflow 或 interactive。两项各自作为一个后续 OpenSpec change，不捆绑为新的“多 agent 框架”。动态计划验收提交顺序和有限修订；委派验收权限、容量、收尾和结果归属。
+动态计划可以先使用单调查对话，不依赖模型委派；委派也可以用于固定 workflow 或 interactive。受监督委派已有独立归档，动态计划组合继续按单独change交付，不捆绑为新的“多 agent 框架”。动态计划验收提交顺序和有限修订；委派验收权限、容量、收尾和结果归属。
 
 实现依据：[channel 与计划](../design/service/03-channels.md)、[对话与委派](../design/runtime/05-conversations.md)、[工具执行](../design/runtime/01-system.md)、[压缩](../design/runtime/08-context-budget.md)。

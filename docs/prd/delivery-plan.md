@@ -8,7 +8,7 @@
 |---|---|---|
 | P0 | 可持久执行的单次生成服务，MVP-0 | 已验收并归档，规格已合并 |
 | P1 | 工具调查与固定程序 workflow，MVP-1 | 已完成技术验收并归档，规格已合并 |
-| P2 | 交互 MVP，以及 loop、动态计划、委派和覆盖面扩展 | 交互 MVP 已验收归档；loop 已实现，技术验证见[开发记录](../development.md)；其余按特性选取 |
+| P2 | 交互 MVP，以及 loop、动态计划、委派和覆盖面扩展 | 交互、loop、阻塞压缩、受监督委派和同树等待已交付；动态计划组合仍待排期 |
 | P3 | 效率和交互增强 | 有目标合同，按需要选取；不阻塞前三个 MVP |
 | P4 | 未确认的业务合同、feedback 与业务改进闭环 | 暂缓，须用户确认细节；优先级最低，不自动开工 |
 
@@ -20,7 +20,7 @@
 | MVP-1 | 无人中途输入的固定调查流程，通过允许的 MCP/native 工具取证，逐阶段反馈并输出报告 | W-01 至 W-04 | MVP-0；工具检查点、串行批次、调查 child、预算失败及流程恢复通过；公开进度不透传内部正文流，fixture 报告不代表业务定型 |
 | MVP-2 | 同一 session 连续对话，忙时排队，流式显示并在刷新后补齐历史 | I-01、I-02 | MVP-1 的对话与工具；后续请求沿用获准历史、队列、取消、SSE/历史合并与账号隔离通过；无输入不续轮，不以压缩或共享回答为前提 |
 
-MVP-1 的调查 child 是程序创建的普通 conversation；模型委派由后续 add-supervised-delegation 单独交付，不追认到 MVP-1。MVP-2 不含 steer/interrupt，仍可显式取消当前 turn；其能力声明必须反映实际实现。
+MVP-1 的调查 child 是程序创建的普通 conversation；模型委派后来由 add-supervised-delegation 独立交付，仍保留它与原MVP-1的验收边界。MVP-2 不含 steer/interrupt，仍可显式取消当前 turn；其能力声明必须反映实际实现。
 
 ## OpenSpec 拆分
 
@@ -44,23 +44,23 @@ P0、P1 和 P2 交互 MVP 已完成审查修复和场景验收，三个 change �
 
 ## 后续按特性选择
 
-模型身份与用量按 [M-01 至 U-05](model-usage.md) 拆成 [use-provider-model-identity](../../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md)、[add-token-cache-statistics](../../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。本轮只完成设计/spec；统计先覆盖 session/输入/调查，C-10 的跨 session 时间窗及平均耗时仍延期，不能将旧 report 全章当成本增量范围。
+受监督委派及W-08中的ask/send已交付；同树等待、防环、配置选择、工具授权简化、卷锁、rebind、活动/reasoning/context读取和metadata/delete等后续SDK更新也已完成。当前逐项状态与审查闭环见[实现矩阵](../implementation-matrix.md)，根[OpenSpec目录](../../openspec/README.md)链接各自归档。以下表格只保留尚未交付的候选，不重开已完成能力。
 
-2026-10-27 [R-01 至 R-06：timeline rewind](timeline-rewind.md) 已完成三语言实现、失败恢复验证及归档，见 [add-timeline-branch-rewind](../../openspec/changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md)。交付范围为 interactive/workflow，不扩大本表的其他特性。D-J01 的 Journal 候选与校验成本仍单独处理。
+模型身份与用量按 [M-01 至 U-05](model-usage.md) 拆成 [use-provider-model-identity](../../openspec/changes/archive/2026-10-27-use-provider-model-identity/proposal.md)、[add-token-cache-statistics](../../openspec/changes/archive/2026-10-27-add-token-cache-statistics/proposal.md)。两项均已完成三语言实现与验收；统计覆盖session/输入/调查及model/purpose，C-10的跨session时间窗与平均耗时仍未实现。
+
+2026-10-27 [R-01 至 R-06：timeline rewind](timeline-rewind.md) 已完成三语言实现、失败恢复验证及归档，见 [add-timeline-branch-rewind](../../openspec/changes/archive/2026-10-27-add-timeline-branch-rewind/proposal.md)。交付范围为 interactive/workflow，不扩大本表的其他特性。Journal候选与校验成本优化已有各语言验收，具体证据保留在实现矩阵和语言开发记录。
 
 这些条目不是新的 MVP，也不与第三个 MVP 捆绑。相同优先级按实际需要选择；没有依赖关系的不强制按表序实施。候选 change 名仅用于排期，尚不创建空的规格目录。
 
 | 需求 | 优先级 | 候选 change | 前置条件与最小范围 |
 |---|---|---|---|
 | W-06 动态调查计划 | P2 | add-dynamic-investigation-plans | P1；用 fixture 验证规划、阶段 ID、有限修订、进度与恢复；不依赖委派、压缩或 interactive；真实告警规则仍待 D-02 |
-| W-07 受监督委派 | P2 | add-supervised-delegation | P1；锁定 targets、出生权限、maxGeneration/maxChildren、父级收尾；有界递归。IDLE 观测挂起原 ToolCall，不自动启动模型轮次 |
 | C-09 endpoint 覆盖 | P2 | extend-byok-protocols | P0；补齐另两种协议及自定义第四种协议验收，不增加 OAuth |
 | C-10 基础 report | P2 | add-usage-reports | P0 已保存的 usage/时间/归属；token 总量和按 channel 平均耗时，查询重新鉴权 |
 | C-11 skill | P2 | add-explicit-skills | P1；固定快照、preloadSkills 与 load_skill、来源检查；不执行脚本 |
 | I-03 插入与明确打断 | P3 | add-steering-and-interruption | P2 交互；输入归属、同 turn 继续、候选竞争与工具/child 收尾 |
 | I-04 手动压缩 | P3 | add-manual-compaction | P2 交互及 W-05；空闲互斥、同 ID 查询，不增加通用操作调度 |
 | I-04/W-08 提前压缩 | P3 | add-background-compaction | W-05；候选、等待者变化、原子采用和 child 清理；交互 channel 启用还依赖 MVP-2 |
-| W-08 ask/send | P3 | add-supervised-delegation | 复用既有通信语义；ask 使用模型额度，send 在安全边界投递；问答不替代 IDLE 生命周期观测 |
 | W-08 权限自动分类 | P3 | add-permission-classification | P1 确定性权限与来源；只在上限内辅助判断，不创建授权系统 |
 | W-08 工具批次并行 | P3 | add-parallel-tool-batches | P1 串行结果检查点及有限收尾；可信 parallel 声明，全局许可及失败隔离 |
 | C-12 缓存与估算校正 | P3 | tune-context-cache | P0/P1 稳定上下文与 usage；收益实测，缓存不影响权限和恢复 |

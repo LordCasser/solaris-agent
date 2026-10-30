@@ -1,8 +1,8 @@
 # SDK 更新补充对抗审查
 
-后续[修复追审](../sdk-repair-followup/README.md)另确认2项P1：TS/Python旧recover恢复同ID新对象，以及三语言大工具参数仍因重复持久化失败。以下保留初审及第一轮修复的当时记录，最新缺口见追审。
+当前R01–R06及后续F01–F02均已修复；逐项实现和直接测试入口见[矩阵顶部](../../implementation-matrix.md)。追审两项也已有[修复与复核记录](../sdk-repair-followup/README.md)。以下保留初审及第一轮验收的当时观察，不作为当前未解决清单。
 
-审查对象为九项 SDK 更新后的当前未提交工作区。确认 **6 项缺陷：3 项 P1、3 项 P2**，均有可运行复现。初始审查没有修改生产实现；以下保留当时的反例与观察。修复进度另列，历史验收记录仍只证明其当时覆盖的场景。
+初审对象为九项SDK更新后、当时尚未提交的工作区。确认 **6 项缺陷：3 项 P1、3 项 P2**，均有可运行复现。初始审查没有修改生产实现；以下保留当时的反例与观察。修复进度另列，历史验收记录仍只证明其当时覆盖的场景。
 
 源码快照见 [review-manifest.json](review-manifest.json)。Atlas 的已有索引行号与当前文件不一致，本审查以实际源码、公开 SDK 调用及执行结果为准，没有重建全仓索引。复现使用临时数据目录和受控 provider，不读取真实凭据。Rust 使用源码目录外的 public API consumer、path dependency 指向当前源码；它不是新一轮分发包验收。
 
@@ -17,6 +17,8 @@ R02 的 [deduplicate-model-response-storage](../../../openspec/changes/archive/2
 最终原生回归：TypeScript **380/380**、Python **480/480**、Rust默认 **217**／MCP **222**，类型/示例/格式检查及实际tarball、sdist→wheel默认/MCP、crate默认/MCP源码外消费通过。根 **143** 项共同对照全部通过（原136项加大正文7项），包括真实本机SSE的300KB、500KB、转义与reasoning、冷读、冻结历史及下一轮payload；Journal的1MiB单批上限和原输出限制未提高或降低。四个分发归档的105个运行时/类型源码文件与最终源码一致，版本仍为0.1.0；Rust target已清理6.8GiB。
 
 正常回归入口见 [TypeScript事实](../../../typescript/test/tool-facts-end.test.ts)、[正文与冷读](../../../typescript/test/interactive.test.ts)、[Python请求读取](../../../python/tests/test_read_snapshot.py)、[正文存储](../../../python/tests/test_response_storage.py)、[Rust恢复/删除](../../../rust/tests/session_metadata_deletion.rs)、[正文与失败](../../../rust/tests/runtime.rs)和[三语言大正文对照](../../../scripts/check-large-response-contract.py)。源码快照、观察结果与原复现脚本保留为修复前证据；脚本打印的是当前运行时结果，不替代正常测试断言。
+
+本轮再次按当前代码复核，补齐Python F01门闩与Rust R03/R04/R05直接读取及R06身份断言；此前关于“正常回归覆盖”的表述不充分，补测记录见[矩阵](../../implementation-matrix.md)。这项更正不改写下面的初审反例或原manifest。
 
 ## R01 · P1：Rust 删除与恢复并发后留下持续的启动故障
 
@@ -69,7 +71,7 @@ TypeScript 的 [response](../../../typescript/src/core.ts:1903) 在授权前 loc
 ## 未计入确认缺陷
 
 - **事实 value 可修改持久状态：未复现。** TypeScript 的返回值引用了记录，但 Journal 对嵌套值做深冻结。修改嵌套数组失败，热读和冷重开均保持原值。证据：[frozen-fact-values.mjs](frozen-fact-values.mjs)。
-- **混合阻塞 batch：条件性设计盲区。** 三语言按顺序 await 同一工具 batch；若 observe(wait=true) 排在其目标继续执行所需的 send 之前，后者无法先执行。已有反例依赖自定义 Protocol 的外部消息依赖，尚不足以认定为原生等待图漏掉的 runtime 环。后续应明确这种 batch 的约束/模型指引；本轮不把它标为已确认死锁。
+- **混合阻塞 batch：条件性设计盲区。** 三语言按顺序 await 同一工具 batch；若 observe(wait=true) 排在其目标继续执行所需的 send 之前，后者无法先执行。已有反例依赖自定义 Protocol 的外部消息依赖，尚不足以认定为原生等待图漏掉的 runtime 环。当前串行批次的约束与先完成消息/动作再等待的指引，已在[执行边界](../../design/runtime/05-conversations.md#54-并发与额度)和[同树等待](../../design/runtime/12-agent-communication.md#125-调度场景与观察)写明；运行时不推断外部业务依赖，本条保留为模型编排边界，不列为已确认的等待图环缺陷。
 
 ## 复现入口
 

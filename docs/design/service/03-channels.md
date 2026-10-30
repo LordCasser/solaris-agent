@@ -1,93 +1,62 @@
 # 3. Channel 定义
 
-本章描述完整目标及拼装示例，实施顺序见 [MVP 计划](../../prd/delivery-plan.md)。四类 channel 均已有实施子集，当前支持范围见开发记录。示例业务字段、报告枚举、工具名、阶段上限和 SQL 方言仍需真实需求确认，不能当作已冻结业务合同。
+3.1 说明当前三语言 SDK 的装配边界；3.2 的动态调查组合和后续增强是明确标注的目标设计。当前公共行为以[根规格](../../../openspec/README.md)和各语言公开入口为准，业务字段、阶段名称和 SQL 方言由应用定义。
 
 ## 3.1 四类 channel 与 SDK 入口
 
-channel 分为 `generation`、`workflow`、`interactive`、`loop`。类型决定输入接纳、执行方式及公开反馈；调用者是用户还是系统不决定类型。四类共享存储、权限、模型与工具调用边界，不强迫它们具有相同执行结构。业务选择依据见 [PRD 场景对照](../../prd/README.md#四个使用场景)：一次转换用 generation，程序负责整项调查用 workflow，持续接纳人的问题和干预用 interactive，固定间隔重复有限流程用 loop。同一种类型可以装配多个 channel。
+| 类型 | 当前执行结构 | 输入与结果 |
+|---|---|---|
+| generation | 直接模型请求及输出校验，不创建 conversation/turn，不运行工具 | 一个 session 接纳一个外部业务输入；只公开校验后的结果 |
+| workflow | 程序通过已保存 checkpoint 推进，按需直接请求或创建调查 conversation | 初始输入一次；rewind 后用新的 requestId 显式 continuation，进度与结果来自已提交事实 |
+| interactive | 持续主 conversation，每项 followUp 独立开启 turn，忙时有界排队 | 当前分支历史、正文/reasoning 流、工具活动与每轮结果 |
+| loop | 同一 session 保存固定间隔调度，每轮执行独立 workflow | 首次外部输入启动，后续由运行时接纳；轮次不重叠、不补跑、不自动继承前轮历史 |
 
-| 约束 | generation：单次生成 | workflow：业务流程 | interactive：交互式 | loop：固定间隔 |
-|---|---|---|---|---|
-| 外部输入 | 一个 session 只接纳一个不同 requestId | 一个 session 只接纳一个不同 requestId | 同一 session 多轮输入 | 一个外部输入启动；后续由服务定时接纳 |
-| 执行 | 一次成功生成，随后校验输出 | 程序控制流程边界，可由模型规划和调查 | 根据对话选择工具并生成回答 | 按固定时间点串行执行有限 workflow |
-| 工具与委派 | 禁止 | 按流程和对话权限开放 | 按对话权限开放 | 沿用每轮 workflow 的权限；未实施的能力不随 loop 提前开放 |
-| 后续输入 | 拒绝，包括失败后 | 拒绝，包括失败后 | followUp 排队，可选 steer 和明确 interrupt | 拒绝外部补充；改目标使用新 session |
-| 上下文 | 固定材料和本次输入；超预算失败 | 各调查保持局部历史；W-05 实现后支持阻塞压缩 | 主对话跨 turn 保留历史；W-05 实现后压缩，手动压缩另行开启 | 每轮独立，历史归档需显式读取 |
-| 公开反馈 | 状态和校验后的结果 | 计划、阶段进度和最终结果 | 消息流、工具、委派、压缩和 turn 结果 | 下次时间、当前轮阶段、历次结果；无整体完成百分比 |
+四类都使用持久接纳、当前授权、原期限和显式恢复。generation 不因全局注册工具而获得工具循环；workflow 不创建占位主 conversation，程序规划与报告可使用无工具直接请求。
 
-网络错误的有界重试不算新的业务生成；generation 不自动修复格式或进行反思。workflow 不要求步骤全部预先写死，但状态转换、权限和预算必须由程序约束。interactive 的一轮回答结束不关闭 session。
+### 普通配置与工具选择
 
-### 定义接口
+公开装配以 TypeScript 拼写说明，Python/Rust 使用各自惯用名称：
 
-channel 定义保存类型、名称、版本、模型/具名配置选择、限制以及输入输出处理。SDK 用本语言的类型和构造方式表达，不由根文档规定统一函数签名或继承结构。对话配置固定模型、角色指令、材料范围、可调用工具，以及输出预算。conversation 的有效工具同时用于模型 schema 和执行检查，不提供独立 modelTools。
-
-| 类型 | 装配职责 |
+| 位置 | 当前含义 |
 |---|---|
-| generation | 单次无工具模型配置、输入转换和输出校验 |
-| workflow | 初始检查点、阶段推进、角色选择与最终输出校验 |
-| interactive | 主对话配置、输入排队策略及每轮结果校验 |
-| loop | 有限 workflow、固定间隔与每轮限制 |
+| server.registeredTools | 注册用户 native/MCP 工具的定义与执行函数；注册不等于授权 |
+| channel.tools | channel 的用户工具上限；省略为无用户工具 |
+| conversation.tools | 省略继承 channel 上限，显式空集合禁用用户工具，显式列表取交集 |
+| workflow/loop execute.configurations | 程序按 configurationKey 选择的具名普通模型配置 |
+| interactive.conversation | 主 conversation 的普通配置 |
+| delegation.targets | 模型可创建的具名子 conversation 配置，与 execute.configurations 的选择范围分开 |
 
-输入转换、模型材料准备和输出校验是不同边界。已接纳输入与已完成输出保存转换结果，恢复不重新解释它们；业务转换应确定、无外部副作用，不执行外部 I/O；调用形式由语言实现决定。具体 SDK 类型、字段映射和示例由各语言文档维护。下文沿用配置概念名，未来能力仍按对应 change 交付。
+同一有效用户工具集合用于模型 schema 和实际执行，没有独立 role 实例或 modelTools 权限层。子项与 channel 上限求交，不与父 conversation 自己选用的工具求交；材料读取另外核对原来源及当前 read 权限。内置 end 和 conversation_* 按调查、归属与代数注入；read_artifact 须在 channel.tools 中显式启用，不由用户注册覆盖。
 
-generation 使用 generate 配置，字段限 model、instructions、skills、preloadSkills、sampling；直接保存请求及结果，不创建 conversation/turn。SDK 禁止 tools、mcp、delegation、communication 和提前压缩，不要求业务填写空工具数组。无工具单次请求仍经过同一上下文组装、预算和 sampler。
+普通 ConversationConfig 当前包含 model、instructions、sampling、context、可选 tools 和调查 end schema。固定知识通过 channel.knowledge 提供；允许宿主公开选择时使用 channel.configuration，技能目录材料通过 configuration.knowledge 选择并冻结。当前没有 channel.skills、preloadSkills、load_skill、communication 或 permissionClassification 配置；这些目标不能作为可复制的装配 API。
 
-interactive 使用 conversation 配置；`input` 可选，缺省 `{queue: true, steer: false, interrupt: false}`。queue 控制忙时能否接纳 followUp；steer 控制绑定活动 turn 的安全边界插入；interrupt 控制第 2.3 节的明确中断 API。interrupt 与 steer 不相互隐含授权；开启 interrupt 时 queue/steer 至少启用一个，否则装配报错。queue=false 时可对已接纳且未使用的 steer 输入执行 interrupt。前端读取锁定 capabilities，不通过文本语义推测模式。manualCompact 缺省 false；自动预算检查无重复开关。
+### 当前流程接口
 
-workflow 的 execute 是本流程的普通检查点处理配置，不登记通用执行类型。它可声明角色配置，但不要求主 conversation；规划或报告用一次受控模型请求，调查按需创建 conversation。当前以 delegation 配置同时提供创建、观测、取消和 ask/send，不另设 communication 开关；权限分类仍属后续目标。长调查可选提前压缩，单次规划/报告不配置。
+workflow/loop 的 execute 提供 initial(input)、advance(checkpoint, context) 和可选 progress(checkpoint)。initial、parseInput 及已经提交的解析结果不会在恢复时重复执行；advance 从已保存 checkpoint 重新进入，不恢复进程调用栈。
 
-loop 沿用 workflow 的 execute、角色、工具及每轮限制，额外配置见第 3.5 节。下文 workflow 的流程、委派和权限分类合同也约束 loop 的单轮执行，但不扩大本轮实施范围：loop 初始增量只采用已实现的固定流程与工具能力。
-
-interactive/workflow 还可配置 permissionClassification，缺省 false，与 communication 独立。对象形式只指定已授权的分类模型与需额外审查的工具名称；generation 不接受此配置。
-
-权限分类配置只选择分类模型及需额外检查的工具；模型引用和工具名都来自部署已经登记且获授权的范围。
-
-tools 是需分类的范围，不是新增授权清单；名称解析到实际注册工具身份后保存；名称不存在、列表为空或模型不可用时拒绝装配。此配置统一作用于主对话、workflow 工具执行及允许的子对话，角色不能自行关闭。未列出的工具仍按原确定性权限执行。分类策略为 core 的固定版本代码，不开放模型自定义规则或通过反馈发布修改。配置、模型引用和实现依赖随 session 锁定，详细执行合同见第 1.7 节。
-
-对话配置始终使用 ConversationConfig。下面两个映射只限定由谁选择配置，不定义新类型或注册实体：
-
-| 配置位置 | 选择者与范围 |
+| context 操作 | 作用 |
 |---|---|
-| 流程角色映射 | workflow 程序选择普通模型配置；单次请求拒绝工具字段，调查创建 conversation；纯程序流程可为空 |
-| 模型委派目标映射 | interactive/workflow 的模型通过 conversation_create 按 delegation.targets 中的目标名选择 |
+| request(key, configurationKey, material) | 创建或读取一次无工具模型请求 |
+| investigate(key, configurationKey, material, deadlineAt?) | 创建或读取有独立历史的单 turn 调查 |
+| toolFacts / readToolValue | 按真实 conversation/调查引用只读访问已提交工具事实与大值分片 |
+| save(checkpoint) | 当前请求/调查已收尾且结果已处理后保存下一位置 |
+| finish(candidate) | 保存候选，经 readOutput 校验后提交业务结果 |
 
-目标设计中的 plannedInvestigation 流程组合将 planner、investigator、reporter 的配置放入 execute.configurations，调用方不用重复声明。两个映射可以引用同一个普通配置对象，初始化使用同一装配函数冻结内容，但不合并可选名单：出现在 configurations 中不意味着模型可委派，出现在 delegation.targets 中也不意味着流程可作为角色创建。同名键分别在各自映射内解析，不使用全局名称兜底。执行中只选择 session 快照，未声明、仅藏在闭包或临时构造的配置不能用于模型请求或创建对话；恢复不依赖旧进程内对象身份。
+稳定 key 固定调用类型、配置、材料及期限；同 key 冲突明确拒绝，重试读取原记录。调查必须定义 end schema，由 SDK 注入 end 工具；有效 end 保存候选和配对回执后完成调查。普通正文 stop 漏掉 end 时在原调查和原预算内纠正，不额外采样结束语。模型工具错误、外部结果未知、解析或输出校验失败都不能包装成已完成证据。
 
-模型只提交稳定 key、目标名和任务材料，不能提交配置。发起方须配置 delegation 并通过当前授权。共享配置不共享上下文、出生权限或生命周期；具体创建限制仍按第 5 章的创建入口执行。
+工具批次当前串行执行，不接受 parallel:true。不同 conversation 的模型/工具可以并发，并受全局许可、原输入共享额度、每个 turn 的限制和原期限约束。工具副作用与 Journal 无法原子提交；safe/never 决定未知结果是否允许重放，不承诺远端恰好一次。
 
-同一配置在不同创建入口下可以有不同的能力限制。委派入口创建 conversation 时收紧 tools，按代数决定是否提供创建工具，再固定有效工具定义、提醒和权限上限。interactive 主 conversation 与 workflow 直接创建的调查为第 0 代；child 代数加一，受锁定的 maxGeneration 限制。达到上限时不暴露创建能力，并在创建提交处再次检查。后续请求与恢复不重新过滤，不恢复创建工具。原配置不变；角色配置、委派目标和代数/名额限制均随 session 锁定。
+### 委派、等待与交互
 
-语言实现用本语言类型系统表达四类配置的差异，并在装配边界检查外部数据。不引入重复场景开关或插件展开层。
+delegation 固定 targets、maxGeneration、maxChildren，按场景注入 conversation_create、conversation_observe、conversation_cancel、conversation_message。create 立即返回身份与原 ID 的等待参数；observe(wait:true) 等待同输入、同归属树内目标的状态变化，多个 ID 为 wait-any；自等和显式/隐式等待环拒绝为 wait-deadlock。cancel 只允许当前 turn 的直接 child；ask 使用目标闭合快照做一次无工具问答，send 持久接纳内部补充消息。关闭保留检查点，宿主显式恢复原调用，不新建等待 task 或 synthetic turn。
 
-SDK 装配边界负责配置校验，HTTP 适配层投影共同路由和公开视图。workflow 的 execute 只需 initial(input)、advance(checkpoint, ctx) 和可选纯 progress(checkpoint)，实现标识随 channel 代码保存，不另配任务名称、注册表或生命周期类。initial 是同步纯函数，结果与外部 submission 同批保存；advance 从已保存位置处理一个业务阶段，不尝试恢复进程内协程或调用栈。
+interactive 当前只支持 followUp 队列，上限为 maxQueuedInputs；steer、interrupt 和手动压缩均未交付，capabilities 对应返回 false，不能声明 input 开关启用它们。不同外部输入不合并为一个 turn；内部 send 在安全边界消费，不能冒充用户输入或授权。
 
-ctx 只开放绑定当前流程的具体操作：`request(key, role, material)` 创建或读取一次无工具模型请求；`investigate(key, role, material, deadlineAt?)` 同批创建调查 conversation、唯一输入和初始 turn；`save(nextCheckpoint)` 保存下一位置；`finish(candidate)` 保存候选，交给运行时校验并结束。workflow 流程仍串行推进，检查点至多引用一个未处理的直接请求或调查 child；不能在前项未收尾、结果未处理时创建另一项。已创建的父调查可用内建 conversation 工具并行创建多个有界子调查。
+### 冻结与接入
 
-请求/调查操作区分进行中与已完成，并携带原记录引用；未完成时 advance 退出，运行时在结果提交后再进入原检查点。ref 是原记录的追溯引用，不增加公开资源或读取权限。恢复检查同一记录，不等待已消失的异步句柄。key 在本流程内稳定，首次使用固定材料；同 key 改变调用类型、阶段、角色、材料或有效期限报 workflow-key-conflict。P1 key 最长 64 字符，允许字母、数字、下划线、连字符和点。这里是具体流程与 core 的调用接线，不开放通用 spawn、任意等待依赖或动态执行代码。
+session 创建时保存配置、工具定义、provider/model 与 implementationHash；新输入固定其绑定及允许的默认选择。查询不自动 resume。implementation 不可用时阻止业务执行，已保存结果仍按当前 read 权限读取；interactive 仅在安全边界通过显式 rebind 接受新实现，旧请求、来源和用量保留原绑定，workflow checkpoint 不自动迁移。
 
-request 使用原 workflow submission 的身份、期限、锁定配置和受控 sampler；不需要伪造 conversationId。investigate 的 child 归属原 submission/key，创建与初始输入/turn 同批保存，不留下等待“将来输入”的空 child；可指定更早的绝对期限，不能超过父 submission 期限，P1 调查到期会停止整个流程。save/finish 均复核检查点、权限、期限和当前 advance 调用；save 只有在当前直接请求或 child 收尾、程序取得并处理所需结果后才可推进，不能跳过在途调用或用旧回调覆盖新状态。纯程序阶段可直接 save；首版 workflow 不在这些操作外直接调用裸模型/MCP 客户端。
-
-workflow 调查的成功入口是 SDK 提供的本机 `end` 工具。每个调查定义结束候选的参数 schema，SDK 自动把同一份定义提供给模型，并在 system prompt 中声明完成时必须单独调用 end。模型正常停止且没有工具调用时，原正文保留为历史，SDK 追加固定完成协议反馈，在原调查和剩余额度内继续；普通正文不能成为成功候选，连续遗漏按原调用额度、上下文预算或期限失败。反馈不新增用户输入或授权，不替业务构造交接工具调用。无工具直接请求及纯程序流程沿用自己的完成方式；loop 的单轮调查继承 end 合同。
-
-end 验证参数、保存候选证据及成功配对回执，待批次收尾后提交调查终态，不再要求模型生成结束语。终态关联原 callRef，候选复用该调用证据；父流程仍须校验业务内容及必要工具事实，再决定 save/finish。混合 end 与其他工具或同批多个 end 时，在任何工具派发前为所有调用保存未执行错误回执，让模型在原额度内纠正，不选择任意一个候选。
-
-父流程可通过公开 SDK 按调查引用读取已提交工具事实；独立 session 读取还绑定原 requestId，避免在 loop 中串用另一轮调查。结果包含稳定调用身份、工具身份、已验证参数、结果状态及受限证据。事实来自已闭合调用，不依据模型自述；本机处理器和 MCP 适配共用相同语义。读取按提交边界分页，参数或证据过大时返回引用并分段读取；每次读取核对当前来源权限，不触发调查、工具或隐式恢复，不增加 HTTP 资源。
-
-这些接口的语言类型和用法见 [TypeScript](../../../typescript/docs/architecture.md)、[Python](../../../python/docs/architecture.md)、[Rust](../../../rust/docs/architecture.md)。方法材料是否满足要求、分析质量是否足够、是否重试以及如何保存报告仍由宿主决定。
-
-progress 仅读已有检查点，在业务提交时同批保存公开投影；P1 通过通用输入视图的 progress.details 交付，沿用 session/input HTTP 路由。SDK 示例和当前限制见[各语言开发指南](../../development.md)。plannedInvestigation 是第 3.2 节尚未交付的流程组合设计，内置计划和阶段处理，不增加阶段 DSL 或第二个调度器。
-
-finish 在当前流程调用内用锁定 readOutput 校验固定候选与原输入，再核验必要证据引用。当前角色结果未处理，或直接请求、child 及其辅助工作尚未收尾时声明成功是实现错误，走失败收尾；不先写 success 等所属工作结束。校验通过后按第 5.5 节检查停止、权限及提交资格，原子保存 output、terminalAt 与成功结果。校验失败同样先服从已存在的停止决定。候选已保存但完成提交前崩溃可重做纯校验，不请求新报告；完成后只读原 output。无需独立结束工作或通用回调协议。
-
-### 装配与版本
-
-启动时通过普通模块显式登记工具与 endpoint 协议，并为 channel 的各 hook 位置提供有序数组；各类定义内名称冲突即报错。channel 直接提供生成、主对话、流程角色及委派目标的普通配置，不安装有独立生命周期的 Agent 实例。首次创建解析 channel 和受控部署内容，再按实际已实现能力解析角色、hook、skill/MCP 与权限上限，交给 session 创建入口；未实施能力不预建注册或读取步骤。内容发布能力启用后才从获准版本取得内容，不作为基础装配的前提。初始化保存 kind、解析后的配置、内容及执行代码依赖；已有初始化记录的创建重试和恢复使用原快照；进程启动仍须加载实现，恢复按第 4.5 节核对并绑定，不重新选择配置或展开默认内容。kind 不允许通过内容发布或后续输入改变。
-
-skills 和 mcp 是 channel 的可用范围，角色配置从中选择；skills 不等于自动加载正文，preloadSkills 与 load_skill 见第 15.2 节；全局 registeredTools 注册用户 Tools/MCP，channel.tools 是上限，conversation.tools 省略继承上限、显式列表求交，模型取得有效工具；系统工具按场景注入。模块不能为 generation 注入工具或委派。session 初始化锁定生成、所有角色及委派目标的配置、内容和工具定义；conversation 创建时完成入口收紧与初始可见性检查，再固定名称、描述、schema、顺序及提醒。后续权限检查不重建列表，恢复不加载同名新版本。动态材料按第 15.1 节沿原准备检查点追加，无单独配置开关。
-
-SDK 函数保存在部署代码中，不序列化闭包。workflow 的 execute、进度投影函数及 planner、investigator、reporter 也进入依赖检查。缺失或不匹配时旧 session 保持 blocked；已提交结果仍可授权读取。不因可选分析 channel 不可用而停止其他 channel。具体版本与 BYOK 规则见第 4、7 章。
-
-feedback 配置属于 channel 服务模块，见第 9 章。内容读取不加载 feedback 模块；经批准的提示词和经验只改变已允许的文本位置，不改变 kind、阶段控制、权限或校验函数。
+进度通过 find_input(requestId).progress 读取完成前后已保存的投影；latestInput 只表示最近一项，不作为稳定索引。activity/watch 提供原 conversation、请求、工具及内容 delta，不把内部 Journal 当公共 API。完整 HTTP 入口见[第 2 章](02-api.md)，原生配置及可执行示例见[TypeScript](../../../typescript/README.md)、[Python](../../../python/README.md)、[Rust](../../../rust/README.md)。
 
 ## 3.2 告警研判：动态计划 workflow
 

@@ -167,6 +167,10 @@
 原生测试分别见 [TypeScript](../typescript/test/configuration-audit.test.ts)、[配置竞态](../typescript/test/configuration.test.ts)、[Python](../python/tests/test_runtime.py)、[模型读取授权](../python/tests/test_runtime_audit.py)、[Rust 配置](../rust/tests/session_configuration.rs)、[定时与停止](../rust/tests/audit_lifecycle.rs)、[模型读取](../rust/tests/audit_runtime.rs)及[委派](../rust/tests/delegation.rs)。最终完整回归、源码外分发消费与共同检查记录在[实现矩阵](implementation-matrix.md)。本轮使用受控协议和本地关闭/恢复，没有扩大真实 provider/IAM 联调范围。
 
 
+## 当前审查闭环入口
+
+初审R01–R06与追审F01–F02的实现均已修复，当前逐项状态、源码/测试入口和复核范围统一见[实施矩阵顶部](implementation-matrix.md)。本轮补齐Python恢复身份门闩及Rust事实读取/授权/身份的直接断言；历史记录中笼统的覆盖描述已在当前状态处更正。以下保留每轮当时的发现与验收结果。
+
 ## SDK 更新后的补充对抗审查
 
 九项更新后的初审确认了 6 项问题：Rust recover/delete 竞争留下持续 cold-recover panic；合法大正文最终提交超限；TypeScript interactive child 的工具事实范围被误拒；TypeScript/Python 删除后的旧事实读取句柄失效不完整；response 在完全撤权后的 requestRef 存在性差异；TypeScript workflow 工具事实缺少 conversationId。初审仅补证据；优先级、源码快照、最小复现、排除项统一保留于 [SDK 更新审查](reviews/sdk-updates/README.md)。

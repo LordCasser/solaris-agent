@@ -1,9 +1,29 @@
 # 跨语言实施与验收
 
-## SDK 更新补充审查：6 项问题待修复
+## 当前审查状态（2026-10-30）
 
-后续对抗审查确认了 **3 项 P1、3 项 P2**，详见 [审查与复现](reviews/sdk-updates/README.md)。此前的测试通过和归档不覆盖这些新反例：Rust 删除/恢复竞争会遗留空 Journal 并使后续恢复持续 panic；合法大正文持久表示超限；interactive child 工具事实读取被误拒；删除后旧事实句柄仍可读；撤权后的 response 存在性差异；TypeScript workflow 工具事实缺少 conversationId。本轮生产代码未修改，以下历史通过记录不代表这 6 项已经解决。
+已确认的初审 **R01–R06** 和追审 **F01–F02** 共 **8项缺陷均已修复**，运行实现包含在 `1f261f3`。原先顶部“6项待修复／本轮生产代码未修改”是初审快照，修复后漏更新，已撤下；下文按日期保留历史实施记录，当前状态以本表为准。
 
+| 编号 | 缺陷与当前修复 | 直接回归入口 |
+|---|---|---|
+| R01 · P1 | Rust恢复/删除竞争：扫描固定原初始化对象，删除后不重建空Journal，不进入未初始化resume；二次冷恢复正常 | [Rust删除/恢复](../rust/tests/session_metadata_deletion.rs)、[原对象身份](../rust/tests/recovery_snapshot_consumer.rs) |
+| R02 · P1 | 大正文：canonical响应由原请求引用，历史/终态/快照不重复正文；1MiB Journal上限和原wire上限保持 | [TS正文](../typescript/test/interactive.test.ts)、[Python存储](../python/tests/test_response_storage.py)、[Rust正文](../rust/tests/runtime.rs)、[三语言HTTP/SSE](../scripts/check-large-response-contract.py) |
+| R03 · P1 | interactive child事实：按child自己的turn读取，并核对其原输入和有效树归属 | [TS](../typescript/test/delegation-audit.test.ts)、[Python](../python/tests/test_delegation.py)、[Rust](../rust/tests/delegation.rs) |
+| R04 · P2 | 删除旧句柄：facts与参数/证据读取在授权前后复核生命周期；同ID重建不恢复旧句柄资格 | [TS](../typescript/test/tool-facts-end.test.ts)、[Python](../python/tests/test_tool_facts_end.py)、[Rust](../rust/tests/tool_argument_storage.rs) |
+| R05 · P2 | response/context：先基础read与生命周期，再定位ref；完全撤权时known/unknown均拒绝，原来源授权继续独立检查 | [TS](../typescript/test/core.test.ts)、[Python](../python/tests/test_read_snapshot.py)、[Rust](../rust/tests/runtime.rs) |
+| R06 · P2 | workflow事实：每项携带真实conversationId，并保留investigationRef；查询scope互斥不影响结果身份 | [TS](../typescript/test/tool-facts-end.test.ts)、[Python](../python/tests/test_tool_facts_end.py)、[Rust](../rust/tests/tool_facts_end.rs) |
+| F01 · P1 | 旧recover不接管同ID新对象：原对象快照与新对象close/resume资格分离，授权等待不持结构门 | [TS](../typescript/test/session-management.test.ts)、[Python](../python/tests/test_session_metadata_delete.py)、[Rust](../rust/tests/recovery_snapshot_consumer.rs) |
+| F02 · P1 | 大工具参数：原toolCalls/arguments唯一持久来源，call绑定原响应，prepared独立冻结；超限/写失败为未执行事实，冷恢复不重parse | [TS](../typescript/test/tool-facts-end.test.ts)、[Python](../python/tests/test_tool_arguments_storage.py)、[Rust](../rust/tests/tool_argument_storage.rs)、[三语言HTTP/SSE](../scripts/check-tool-arguments-contract.py) |
+
+实现归档：[生命周期与事实读取](../openspec/changes/archive/2026-10-30-repair-sdk-read-lifecycle/proposal.md)、[正文表示](../openspec/changes/archive/2026-10-30-deduplicate-model-response-storage/proposal.md)、[恢复身份](../openspec/changes/archive/2026-10-30-bind-recovery-snapshot-identity/proposal.md)、[工具参数](../openspec/changes/archive/2026-10-30-persist-tool-arguments-once/proposal.md)。原始反例、manifest及观察结果保留于[初审](reviews/sdk-updates/README.md)和[追审](reviews/sdk-repair-followup/README.md)，不将修复后结果写回原始证据。
+
+### 本轮文档与回归复核
+
+复核发现验收描述曾把部分“已有实现”扩大成“存在直接反例回归”：Python缺少F01完整同ID重建/close门闩；Rust缺少R03/R04/R05的直接API断言及R06的双身份断言。本轮补齐这些测试，未发现新的生产实现缺陷。F01三语言测试还在新对象close到显式resume之间检查execute授权次数；Python负控临时换回旧ID-only恢复算法时，新断言确定失败，避免模型job尚未调度造成漏检。
+
+TypeScript针对性 **166** 项通过；Python新增F01后全量 **488** 项通过；Rust补齐反例后默认/MCP全量、fmt通过。本轮重跑HTTP15、workflow15、delegation4、session-management11、context9、activity8、large-response7、tool-arguments9，共 **78** 项三语言共同对照通过。此前完整 **152** 项及实际分发包消费是上一轮完整验收记录，不声明本轮重跑全套包消费者。
+
+当前API和装配说明分别见[服务接口](design/service/02-api.md)、[Channel](design/service/03-channels.md)和三语言README。动态计划组合、steer/interrupt、手动/提前压缩、并行工具批次、权限模型分类、按需skill工具、通用hook、跨session report与feedback仍未交付；研究、目标设计和历史记录均须保留其状态标记。
 
 ## 同树 conversation 等待（2026-10-29）
 

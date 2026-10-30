@@ -76,6 +76,8 @@ Chat Completions 的 `content` 和 `reasoning_content` 转成按到达顺序排�
 
 `response()` 与 `context()` 在解析 ref 前先检查当前 session 的基础 read、owner 和句柄生命周期，再按原 input 与冻结 source history 检查请求材料。基础 read 被完全撤销时，已知和未知 ref 均返回同一授权拒绝；基础 read 通过后，未知 ref 仍为 404，原请求材料拒绝仍为 403。查询不恢复执行，也不借用后来请求的历史授权。
 
+workflow / loop 的 `progress(checkpoint)` 是同步投影函数；`find_input(request_id)` 暴露最近一次已提交进度，终态输入也保留该值。`WorkflowContext.request()` / `investigate()` 返回 `working` 时，`advance()` 结束本次调用而不提交新检查点；运行时等待原调用结果后重新进入同一检查点，宿主读取完成结果后再 `save()` 或 `finish()`。`Submission.wait()` 通过原输入观察等待终态；取消该等待或 SSE 观察只释放观察者，不调用业务 `abort()`。
+
 [protocol.py](../src/solaris_agent/protocol.py) 的 `ChatCompletions` 在第一次派发时创建 `aiohttp.ClientSession`，后续请求复用实例内连接池。`TCPConnector(limit=0)` 不另外引入 aiohttp 的默认 100 连接总上限，派发容量由 core 现有 `Permits` 管理。headers 和 BYOK secret 逐请求提供，不设置共享认证；`DummyCookieJar` 禁用 cookie 存储，避免模型服务用 Set-Cookie 将认证状态带入另一主体的请求。每次 stream 只发一次 POST，并在响应异步上下文内解析增量 UTF-8、SSE、工具片段、结束原因和 usage。成功、错误和取消均退出响应上下文，释放连接。
 
 默认协议由创建它的 `AgentServer` 关闭；注入的协议、直接使用的 `ChatCompletions` 都由宿主管理，宿主先停止并清理 stream 消费，再 `await protocol.close()`。协议 close 通过共享 Task 幂等关闭客户端，关闭后不会惰性重开；关闭客户端负责释放池，不保证抢占任意消费者任务。当前实现 OpenAI 兼容 wire protocol，没有依赖或使用官方 OpenAI SDK。请求 attempt、原期限、重发额度与结果采用归 core。输入 token 估值按转换后 JSON 的 UTF-8 字节数除以 3 向上取整，是启发式值。

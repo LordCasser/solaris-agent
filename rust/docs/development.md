@@ -2,6 +2,14 @@
 
 从 [Rust 原生规范](../openspec/specs/native-runtime/spec.md)和[架构](architecture.md)确认涉及的模块，再读对应[根共享 spec](../../openspec/specs/)。共享功能变化先在根 change 中定义，tasks 分别列出三种语言的实现和失败/恢复验证；纯 Rust 内部结构调整留在本地。设计中的未来能力不自动进入当前范围。
 
+## 当前 SDK 边界与事实读取回归（2026-10-30）
+
+当前配置语义见 [README](../README.md) 和 [架构说明](architecture.md)：`channel.tools` 是用户工具上限，interactive `conversation.tools` 省略时继承、显式空数组关闭、显式列表与上限求交；workflow/loop 的具名 `configurations` 遵循同样规则。技能由 `knowledge.directory` 声明，通过 `Session::configure` 的 `values.knowledge` 选择，并在新 session 创建时冻结；没有 `roles`、`modelTools`、`load_skill`、`preloadSkills` 或通用 hooks API。reasoning block 只保留 `type`/`text`。workflow/loop 进度可由 `find_input(request_id).progress` 读取。
+
+2026-10-30 定点回归补齐初审/追审记录中的 Rust 事实读取边界：`interactive_child_tool_facts_and_values_are_readable` 验证 child 自身 turn 的 facts 和参数读取；`deleted_handle_cannot_read_tool_facts_or_values_after_read_authorization_wait` 在 read 授权等待期间删除并同 ID 重建，旧 facts/value 句柄均拒绝；`request_reads_hide_known_and_unknown_refs_when_basic_read_is_denied` 验证 response/context 对已知和未知 ref 均先返回 403；`workflow_runs_investigation_tools_then_a_separate_report_request` 明确断言真实 `conversationId` 与 `investigationRef`。恢复空 Journal/删除和恢复同 ID 身份分别见 `recovery_snapshot_skips_deleted_session_without_recreating_its_journal` 与 `old_recover_skips_same_id_recreated_after_its_snapshot`。上述是 Rust 原生回归，不替代根任务的共同 HTTP 对照。
+
+这些当前回归与下面按日期保留的历史验收记录用途不同；旧记录只陈述当时执行过的范围和结果，不作为当前完整测试数量或新边界已覆盖的证据。默认及 `mcp` 全套仍以 `cargo test --locked` 与 `cargo test --locked --features mcp` 为准。
+
 ## 构建与装配
 
 以下命令均在 `rust/` 执行，需要支持 edition 2024 的 Rust 工具链。`Cargo.lock` 固定解析结果，使用 `--locked` 防止验证顺带改变依赖。

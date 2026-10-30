@@ -61,7 +61,11 @@ session 载入时，在服务已持有卷 owner 后 `Journal::open_validated` �
 
 `AgentServer::create_session(channel, id, owner, metadata)` 将可选 object metadata 与 `init` 在同一 Journal 批次保存；相同 ID 重试返回首次 metadata，省略值时 view/list 不增加 `metadata` 字段。`list_sessions` 与 `Session::view` 继续走当前 read 授权，不恢复或调度 session。`delete_session` 只需归属和当前 delete 授权，不读取历史材料或检查旧实现；任何未终结 input、在途 worker/timer、活动 child 或等待下一轮的 loop 都以 `session-busy` 拒绝。静止删除在 session 锁内原子 rename 到 channel 下 `sessions/` 之外，关闭旧 Journal 并使旧观察失效，再从 registry 移除并清理临时目录。rename 后清理失败不会使其重新被枚举。整个删除 task 持有 `storage_gate` 到清理完成，因此 `AgentServer::close` 等待后才释放卷 owner；旧 session 句柄失效，同 ID 显式 create 会得到新 `Stored`。
 
+恢复先在 `storage_gate` 读边界载入目录快照中的原 `Stored` 对象，再逐个恢复。每个对象在修尾前于自身状态锁内确认未删除且包含有效 `init`；孤立空目录不会建 Journal。授权等待期间被删除的对象会跳过，恢复不会按旧 ID 重新载入同 ID 新 session。其他实际 Journal 损坏和存储错误仍返回错误。相应竞态回归见 [`recovery.rs`](../tests/recovery.rs) 与 [`recovery_snapshot_consumer.rs`](../tests/recovery_snapshot_consumer.rs)。
+
 每个 session 在 init 中保存创建时 channel 的 hash 与冻结配置。安全边界通过 `Session::rebind(RebindOptions)` 显式接受当前 channel 实现：只支持 idle interactive，追加新 binding 快照并更新 `session-binding` 指针。新接纳 input 固定当时 binding；未带 `bindingId` 的旧 input 归属 `initial`。历史 request、材料与工具来源按 owner input 的 binding 解释，child 按创建它的 submission input 解释；rewind 按安全点恢复 binding 和配置默认值。视图的 `implementation` 状态按 channel 报告 bound/available hash 与静态依赖兼容性；该检查不重新扫描 skills 或调用运行时 credentials、MCP 和宿主 callback。
+
+模型/工具选择通过 `Session::configuration()` 与 `configure(values, branch_id)` 更新。`channel.tools` 是用户工具上限：interactive `conversation.tools` 省略时继承上限，显式空数组关闭用户工具，显式名称列表与上限求交；workflow/loop 的具名 `configurations` 遵循相同规则。配置没有 `roles` 或 `modelTools` 别名。知识目录通过 `configuration.knowledge.directory` 声明，session 创建时冻结其内容；input 可选择的技能以 `skill:<id>` 成为参考材料，并进入该 input 的来源授权，不自动追读链接、工具权限或委派权限。没有 `load_skill`、`preloadSkills` 或通用 hooks 的运行时接口。具体 JSON 与替换语义见[共同 session-configuration 合同](../../openspec/specs/session-configuration/spec.md)及[Rust native-runtime 约束](../openspec/specs/native-runtime/spec.md)。
 
 提交输入先做当前权限和输入处理，再在 `Stored.state` 的 Tokio owned guard 内复核执行资格、requestId 和队列/调度状态，接纳记录与相关初始事实同批提交。锁内没有异步授权或网络等待。`commit_locked` 还为 interactive 消息分配稳定位置，提交成功后捕获该次通知的视图与消息，避免观察者授权等待时被后续状态覆盖。
 
@@ -135,7 +139,7 @@ records 与默认提交位置在同一 session 锁内捕获，分页按终结提
 
 `read_tool_value(investigation_ref, request_id, call_ref, ToolValueField::{Arguments,Evidence}, offset, max_bytes, until_commit)` 分片读取原 JSON UTF-8 字节，`max_bytes` 为 1..65536，返回 `{text,nextOffset,done,bytes,sha256}`。传递 page 的提交边界可阻止读取较新的调用；每片可按 `nextOffset` 继续还原完整 JSON。引用不是权限：page 与每个值读取复查所属主体、知识/工具来源及实际 `{name,arguments}` 的当前 read 授权。终态重启后也可读取，不触发执行授权、模型、工具或隐式恢复。附件沿原长度/hash 校验与阻塞文件隔离路径读取。
 
-`Session::activity(conversation_id)` 从同一 Journal 快照派生当前 conversations 与 requests；`watch_scope(request_id, conversation_id)` 选择原 input watch 或 session activity watch，两个 scope 不能同时提供。session 观察发首个 snapshot，之后对提交的活动投影发 activity；工具记录变化另发只含身份、状态、时间和 SHA-256 原参数摘要的 tool 事件，不携带参数或结果。没有已保存时间时投影 null。Timeline session 只显示当前分支输入关联的 conversation。工具事实可用 `ToolFactsOptions::conversation` 选择 interactive conversation，值由 `read_conversation_tool_value` 读取；workflow 仍用 investigation 引用。两类读取均固定 request、turn 和 commit 边界并复查原 binding 来源的当前 read 授权。完成后的 workflow 进度仍通过 `find_input(request_id).progress` 读取。
+`Session::activity(conversation_id)` 从同一 Journal 快照派生当前 conversations 与 requests；`watch_scope(request_id, conversation_id)` 选择原 input watch 或 session activity watch，两个 scope 不能同时提供。session 观察发首个 snapshot，之后对提交的活动投影发 activity；工具记录变化另发只含身份、状态、时间和 SHA-256 原参数摘要的 tool 事件，不携带参数或结果。没有已保存时间时投影 null。Timeline session 只显示当前分支输入关联的 conversation。工具事实可用 `ToolFactsOptions::conversation` 读取 interactive 主 conversation 或其原输入所属 child；child 事实按 child 自身 turn 和 submission 归属，不要求 turnId 与主输入相同。workflow/loop 使用 `requestId+investigationRef`。所有事实都含原 conversation 的真实 `conversationId`，workflow/loop 另外含 `investigationRef`；参数和证据通过 `read_conversation_tool_value` 或 `read_tool_value` 分片读取。两类读取均固定 request、turn 和 commit 边界并复查原 binding 来源的当前 read 授权，授权等待后再次验证 session 仍有效。删除完成后旧句柄不可读取事实或值；response/context 在定位 ref 前先检查基础 session read 授权，因此基础读取被拒时已知与未知 ref 均返回 403。完成后的 workflow 进度仍通过 `find_input(request_id).progress` 读取。
 
 
 ## Timeline 与安全点

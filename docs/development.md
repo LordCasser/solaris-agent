@@ -10,15 +10,19 @@
 
 ## 当前范围
 
-已实现 generation、固定 workflow、interactive、固定间隔 loop 和 W-05 阻塞压缩。四类 channel 共用持久接纳、当前授权、模型/工具调用、取消与恢复；interactive 另外提供正文 SSE 和消息历史。interactive/workflow 还支持 timeline 分支、rewind 与共享上下文索引，新接纳和取消显式绑定 branchId。模型使用完整 provider/model key；session usage 从原 attempt 投影 token、逐字段确认与缓存覆盖。逐项验证与历史测试结果见[实现矩阵](implementation-matrix.md)。
+四类 channel、固定 workflow/native/MCP 工具、阻塞压缩、interactive 多轮与 timeline rewind 均已在三语言实现。受监督委派、同树等待/防环、ask/send、有限配置选择和原输入共享额度已交付。用户工具通过全局 registeredTools 注册，channel.tools 省略为空上限，conversation.tools 省略继承 channel；workflow 使用 configurations，不再有独立 role/modelTools。
 
-动态计划、模型委派、手动及提前压缩、ask/send、权限分类和 feedback 等仍按 [PRD](prd/delivery-plan.md) 排期。根架构文档解释这些能力的目标边界，不代表已经开放配置或接口。
+生命周期包含 create/open 分工、显式 recover/resume、interactive 安全边界 rebind、metadata/list/delete和卷锁。公开只读能力包括原输入 progress、messages、activity/tool/reasoning SSE、response/context 和 session usage。已确认审查缺陷及逐项证据见[矩阵顶部](implementation-matrix.md)，历史通过记录保留原验收范围。
+
+尚未交付的能力包括动态调查组合、steer/interrupt、手动/提前压缩、权限模型分类、工具批次并行、load_skill/preloadSkills、通用hook、额外内置模型协议、跨session report和feedback。没有字段或路由就不能按目标设计填写配置；业务/生产IAM等确认项见[PRD](prd/delivery-plan.md)。
 
 ## 共同部署边界
 
-一个可写数据卷只交给一个服务进程；部署负责跨进程写入归属。HTTP 连接和观察者的断开不取消业务，宿主关闭保留检查点，重新启动由宿主显式恢复。公开查询不触发执行。
+可写卷由一个 server 生命周期持有 OS 级独占锁，打开任何 Journal 前获取；第二进程明确拒绝，不能使用多个 worker 同时写同卷。具体锁实现、运行时要求和平台验证见语言文档；三语言不承诺互开同一数据卷，也不提供分布式调度。
 
-模型与工具由可信部署代码装配，BYOK 在调用时解析，不进入 session 或日志。示例服务中的单一演示身份不能代替多用户 IAM；真实身份映射仍需应用接入。各语言的数据编码和磁盘布局是实现细节，目前不承诺跨语言互开数据卷。
+HTTP 连接、观察或等待退出不取消业务；关闭保留检查点，宿主显式恢复。recover 固定原对象快照，不接管同ID重建的新对象；GET/open不创建缺失会话或启动执行。忙碌删除拒绝，接受后旧对象的句柄永久失效。
+
+模型、工具与认证由可信部署代码装配。BYOK在调用时解析，不保存secret；示例身份不是生产IAM。当前源码、故障测试、本机HTTP/SIGKILL、真实包消费与外部联调分别记录，不从本机通过推导断电零丢失或生产服务可用性。
 
 ## SDK 包消费与发布检查
 
@@ -40,7 +44,7 @@ TypeScript 在临时消费者安装 npm tarball，验证默认无 MCP、类型�
 
 [版本检查脚本](../scripts/check-release.py)核对三语言 manifest/锁文件、README 整体与包版本映射及已登记 schema 的 spec 声明；可加 `--tag v0.1.0` 核对拟用 tag，不会创建 tag 或发布。共同 schema 未改变时可继续使用原版本，不能把包版本自动当作 schema 版本。
 
-[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行语言回归、规格检查、包消费及共同 HTTP/workflow/timeline/Journal/model-usage 对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及许可证，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充外部发布完成。
+[CI](../.github/workflows/sdk.yml)在 push、PR 或手动触发时运行语言回归、规格检查、包消费及共同 HTTP、workflow、timeline、Journal、模型用量、委派、等待、配置、卷锁、rebind、activity、reasoning、context、metadata/delete、大正文及工具参数对照；成功后生成 npm tarball、wheel/sdist 和 crate 验证产物。CI 只上传构建 artifact，不向 registry 发布。正式发布前需要明确目标 registry、包名权限及许可证，发布不可变版本后再在 README 记录对应 tag 与合同；不以本地验证冒充外部发布完成。
 
 本地生成验证产物的标准命令：
 
@@ -138,3 +142,9 @@ python3 scripts/check-configuration-contract.py
 ```
 
 [fixture 约定](../scripts/configuration-contract-fixture.md) 固定共同输出；各语言的 tarball、wheel、crate 消费检查也在源码目录外运行该公开 SDK 适配程序。默认及可选 MCP 依赖分别验证，受控协议结果不代表真实 provider 联调。
+
+## SDK 更新的共同回归
+
+现有CI还执行 storage-ownership、rebind、activity、reasoning、context、session-management、conversation-wait、large-response 和 tool-arguments 对照，均由根 scripts/check-*-contract.py 驱动各语言公开宿主。新增宿主工具只用于受控夹具，不是产品默认工具。全部16组为152项结果，历史完整验收和本轮针对性复核分别记录于实现矩阵，不将文档检查记作运行测试。
+
+大正文和大参数用真实本机SSE核对原wire上限、冻结payload、cold read与恢复；Journal单批仍限1MiB。工具值通过公开facts/value权限与分片读取，不让应用读取私有日志字段作为API。Rust验证后保留需要的crate，再cargo clean；锁文件、分发产物和全局依赖缓存保留。

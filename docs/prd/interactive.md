@@ -1,5 +1,7 @@
 # PRD：交互式调查
 
+当前支持followUp队列、取消、多轮历史、timeline、工具活动与真实reasoning流，以及可选受监督委派和同树等待。steer、interrupt、手动/提前压缩未开放，capabilities相应为false。本文后续交互目标不代表已有API。
+
 ## 范围
 
 本 PRD 规定持续对话所需的 API 与 SDK；完整聊天产品、页面样式和快捷键不属于服务骨架的交付范围。

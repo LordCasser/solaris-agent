@@ -165,13 +165,12 @@ impl Handler for Flow {
             let facts = ctx
                 .tool_facts(r["ref"].as_str().unwrap(), ToolFactsOptions::new(""))
                 .await?;
-            assert!(
-                facts["items"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|f| f["callRef"] == r["callRef"] && f["outcome"] == "succeeded")
-            );
+            assert!(facts["items"].as_array().unwrap().iter().any(|f| {
+                f["callRef"] == r["callRef"]
+                    && f["outcome"] == "succeeded"
+                    && f["conversationId"].is_string()
+                    && f["investigationRef"] == r["ref"]
+            }));
             self.facts.lock().unwrap().push(facts);
             self.results.lock().unwrap().push(r);
             ctx.finish("accepted by parent").await?;

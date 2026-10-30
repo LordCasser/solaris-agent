@@ -58,7 +58,9 @@ loop 的 `setTimeout` 只是唤醒方式，调度事实保存在同一个 Journa
 
 `Journal.open()` 用 `node:fs/promises.readFile` 重放完整 JSONL 行，构建供完整校验枚举的 `Map` 与共享记录 root；只读打开不创建可写 FileHandle，也不截除末尾半行。显式恢复或取消进入 `repairTail()`，以 `a+` 打开文件，必要时截除不完整尾部。完整行的 JSON、序号、UTF-8 或状态不变量损坏直接失败。
 
-`commit(make)` 在队列内按写集派生 RecordTree 候选、验证变更，编码一行 `{version, seq, changes}`，通过 FileHandle.write 循环处理部分写入。完整写完后才替换内存视图与提交序号；单批上限 1 MiB。写入异常使 Journal faulted，不能继续用旧内存确认事实。这里没有 `fsync` 断电保证或跨进程锁：进程内按 realpath 拒绝第二个数据卷 owner，部署必须保证同卷单进程写入。
+`createAgentServer()` 在接触 Journal 前通过 `volume-lock.ts` 对 realpath 后的数据卷取得 `node:sqlite` `BEGIN EXCLUSIVE` 锁；同进程和其他进程的第二个 owner 都得到 `volume-already-open`。锁文件 `.solaris-agent-owner.sqlite` 仅承载 SQLite 文件锁，close 在关闭所有 session/Journal 及删除清理后释放锁，不删除锁文件。
+
+`commit(make)` 在队列内按写集派生 RecordTree 候选、验证变更，编码一行 `{version, seq, changes}`，通过 FileHandle.write 循环处理部分写入。完整写完后才替换内存视图与提交序号；单批上限 1 MiB。写入异常使 Journal faulted，不能继续用旧内存确认事实。Journal 写入没有 `fsync` 断电保证；卷锁提供单 owner 约束，不提供分布式调度或跨语言互开能力。
 
 `session-records.ts` 集中持久记录类型及其只读解释。core 将 `validateSessionRecords` 传入 Journal，重放与尾部恢复执行完整校验，热候选按写集及反向依赖检查同一完整性规则，包括 loop 每轮、冻结请求、历史消息及工具配对约束；完整 validator 同时保留为独立物化差分的 oracle。候选、timeline 索引与验证依赖只在完整写入后发布，边界与计数见 [D-J01 验证记录](journal-candidate-validation.md)。预算计算同时服务装配、运行与压缩重放校验，只读取锁定配置。记录模块不导入 core；提交构造、权限检查、epoch/invocation、观察和定时器仍属于 core，没有第二份执行状态。
 

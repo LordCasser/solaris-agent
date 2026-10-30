@@ -132,11 +132,21 @@ Rust SHALL 通过具名配置的 `end` JSON Schema 和 crate root 的 `WorkflowC
 
 Rust SHALL 从原 call 记录通过 `Session::tool_facts` 和 `read_tool_value` 公开共同 [tool-conversations](../../../../openspec/specs/tool-conversations/spec.md) 的工具事实。`ToolFactsOptions` 与 `ToolValueField` SHALL 从 crate root 导出；WorkflowContext SHALL 隐式绑定当前 request 并委托相同读取实现。结果沿现有公开读取接口采用 `serde_json::Value`，不公开 journal/history 模块。
 
+interactive 查询 SHALL 支持原输入所属 child，以 child 自身 conversation、turn 和 submission 归属筛选，不要求 child turnId 与主输入 turnId 相同。所有 facts item SHALL 带来源记录的真实 `conversationId`；workflow/loop item SHALL 另外带 `investigationRef`。facts/value 交付 SHALL 在授权等待后再次检查 session 未删除或关闭，旧句柄不得读取已删除 session 的事实。
+
 records 与默认提交序号 SHALL 在同一异步状态锁内捕获，分页 SHALL 仅包含边界内已配对的调用，按终结提交位置/调用身份稳定排序。整个 page 的 JSON UTF-8 字节和项数 SHALL 有界，参数与证据超过内联/页预算时 SHALL 返回原值引用，分片读取 SHALL 绑定调查、submission、调用、字段与可选固定提交位置。每次交付 SHALL 复查当前来源和实际工具参数的 read 权限，不调用执行资格检查、模型、工具或 resume，也不维护第二账本。
 
 #### Scenario: 终态重启只读大值
 - **WHEN** 外部 crate 重开终态 session 并持有原调查和大值引用
 - **THEN** 当前获准读取者可分页还原原 JSON 和 hash；失权或越调查引用被拒绝，读取不会创建模型或工具工作
+
+#### Scenario: interactive child facts 使用 child 自身范围
+- **WHEN** 原输入所属 child 已完成工具调用，调用方以 requestId 和 conversationId 查询事实或读取参数/证据
+- **THEN** 正常返回 child 的事实，item 带 child 的真实 conversationId；跨输入、turn 或无关 child 仍拒绝
+
+#### Scenario: 删除后授权等待返回的旧事实句柄
+- **WHEN** facts/value 读取在当前 read 授权期间暂停，session 被删除并以同 ID 重建
+- **THEN** 旧读取不得返回旧值或新对象内容；旧句柄继续拒绝，重建对象保持自己的 Journal 状态
 
 ### Requirement: 不可变 timeline 与 Rust 控制参数
 
@@ -396,7 +406,7 @@ Rust SHALL 通过 `Session::activity` 和 `Session::watch_scope` 从同一已提
 
 ### Requirement: Rust Chat Completions 保留 reasoning blocks
 
-Rust `ChatCompletions` SHALL 只将真实 `reasoning_content` 与普通 `content` 映射为有序 `text`/`reasoning` blocks；同一 delta 按 text 后 reasoning 的顺序处理，相邻同类型块合并。自定义 text-only `Protocol` 以 text block 表达，不能合成 reasoning。`request.result`、assistant history、input partial 与公开 history SHALL 保留 blocks，而业务 `text`/`content` 只含普通正文；Chat Completions 历史回送 SHALL 将 reasoning blocks 合并回 `assistant.reasoning_content`。preview SHALL 按 requestRef/attempt 仅保存在内存，在失败、重试、取消或 close 后清除；session activity snapshot 可含当前 `partials`，session SSE delta 需携带 session/conversation/turn 身份、requestRef、attempt、kind、blockIndex、sequence，direct request 使用 null conversation/turn。`Session::response` 和 HTTP `GET /channels/:channel/sessions/:sessionId/responses/:requestRef` SHALL 投影原已接纳 `request.result`，冷读与 history 使用同一 blocks；读取使用原 input binding/source 和当前 read 权限，不受 current branch 投影限制。core 对所有输出 text/reasoning blocks 合计限制为 1 MiB；Chat Completions wire 响应另有 512 KiB 上限。工具传入模型的 `maxModelOutputBytes` 不限制模型输出。失败接纳不公开部分 history。
+Rust `ChatCompletions` SHALL 只将真实 `reasoning_content` 与普通 `content` 映射为有序 `text`/`reasoning` blocks；同一 delta 按 text 后 reasoning 的顺序处理，相邻同类型块合并。自定义 text-only `Protocol` 以 text block 表达，不能合成 reasoning。`request.result`、assistant history、input partial 与公开 history SHALL 保留 blocks，而业务 `text`/`content` 只含普通正文；Chat Completions 历史回送 SHALL 将 reasoning blocks 合并回 `assistant.reasoning_content`。当前每个 block 只保留 `type` 和 `text`，不保存 provider signature 或 opaque 字段。preview SHALL 按 requestRef/attempt 仅保存在内存，在失败、重试、取消或 close 后清除；session activity snapshot 可含当前 `partials`，session SSE delta 需携带 session/conversation/turn 身份、requestRef、attempt、kind、blockIndex、sequence，direct request 使用 null conversation/turn。`Session::response` 和 HTTP `GET /channels/:channel/sessions/:sessionId/responses/:requestRef` SHALL 投影原已接纳 `request.result`，冷读与 history 使用同一 blocks；读取使用原 input binding/source 和当前 read 权限，不受 current branch 投影限制。requestRef 定位前 SHALL 先通过基础 session read 授权；基础 read 被拒时，已知和未知 requestRef 的 response/context 都拒绝为 403，不暴露其存在性。core 对所有输出 text/reasoning blocks 合计限制为 1 MiB；Chat Completions wire 响应另有 512 KiB 上限。工具传入模型的 `maxModelOutputBytes` 不限制模型输出。失败接纳不公开部分 history。
 
 #### Scenario: Chat Completions 混合 reasoning 内容
 - **WHEN** Chat Completions delta 同时带 `content` 与 `reasoning_content`，或跨 frame 交错到达

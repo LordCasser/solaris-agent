@@ -19,6 +19,17 @@ R02 采用 Journal codec 消重：非空 canonical response blocks 写入既有 
 
 读取修复部分覆盖旧句柄授权等待期间删除及同 ID 重建，R03 child facts 与 R06 workflow identity 已纳入原生回归；R01 recovery 并发删除场景在首次与 cold recover 后都确认没有重建目录。默认与 MCP 包均由当前源码构建 sdist 和 wheel，在源码目录外新环境安装并运行公开 API consumer；版本保持 `0.1.0`。
 
+追审补充：新增 `test_recover_snapshot_does_not_resume_same_id_replacement_after_close`，以 A/B execute 授权门闩和模型启动事件固定顺序：旧 recover 在 A 等待期间删除旧 B、同 ID 创建并接纳新 B，等待模型启动后 close；放行 A 后比较新 B Journal 字节及调用数，再显式 resume 并完成原输入。该测试覆盖旧 recover 不跨越新对象 close 的身份边界，补充上文仅覆盖删除目录不重建的恢复/删除竞争记录。
+
+```sh
+.venv/bin/python -m pytest -q tests/test_session_metadata_delete.py -k recover_snapshot_does_not_resume_same_id_replacement_after_close
+# 1 passed, 14 deselected
+.venv/bin/python -m pytest -q tests/test_session_metadata_delete.py
+# 15 passed
+.venv/bin/python -m pytest -q tests
+# 488 passed
+```
+
 ## 2026-10-26：日志进程持久性与模型连接复用
 
 两项 Python 内部 change 分别完成并归档，不改变根功能和 HTTP 合同：

@@ -26,6 +26,14 @@ Python SDK SHALL 以工厂、session/submission/workflow 操作及明确适配�
 - **WHEN** 宿主修改 `Tool.spec` 中的参数 schema
 - **THEN** 已创建工具的参数 validator 保持其独立 schema，不随公开 spec 的嵌套可变对象变化
 
+### Requirement: 注册工具受 channel 与 conversation 上限约束
+
+Python `AgentServer` SHALL 通过 `registered_tools` 接收普通 `Tool` 定义；按需的 MCP 适配器 SHALL 将远端工具转换为同一普通工具定义后注册，不成为默认依赖。`Channel.tools` SHALL 限定该 channel 可供 conversation 使用的用户工具；省略该字段表示空工具上限，被注册但不在 channel 上限内的工具不可由该 channel 执行。interactive `conversation.tools` 和 workflow/loop 各 configuration 的 `tools` 省略时 SHALL 使用 channel 上限，显式列表（包括空列表）SHALL 与 channel 上限相交。运行时 configuration 选择 SHALL 只能进一步收紧该 conversation 的有效工具；授权拒绝的工具不会进入可执行集合。generation 与直接 workflow `request()` 不提供工具循环。
+
+#### Scenario: 注册表与各层工具选择
+- **WHEN** server 注册了额外工具，channel 限制工具上限，conversation/configuration 或输入选择继续收紧工具集合
+- **THEN** 未在 channel 上限内的注册工具不可用；未显式收紧的层沿用上一层集合，显式选择不扩展上一层权限
+
 ### Requirement: 单事件循环拥有执行状态
 
 同一 `AgentServer` 及其句柄 SHALL 由一个 `asyncio` 事件循环使用。session 持久状态变更 SHALL 通过本 session 的 `asyncio.Lock` 串行取得所有权，在锁内复查执行资格和当前记录再构造批次；文件操作在线程完成，records/seq、faulted 与观察器仍由事件循环发布。授权、模型、工具和部署回调的外部等待不得持存储锁；存储 `await` 返回后改变 ready、调度或派发前 SHALL 再检查原 epoch 与关闭状态。运行时以 `Task`、`Event`、epoch 和 workflow revision 管理执行与失效，以 `Semaphore` 限制请求及工具容量。
@@ -36,7 +44,7 @@ Python SDK SHALL 以工厂、session/submission/workflow 操作及明确适配�
 
 ### Requirement: 日志单写者提交是发布边界
 
-Python Journal SHALL 在事件循环校验并编码候选 JSONL 批次，由存储所有者在线程追加完整字节，再回到事件循环一次发布内存记录表和序号；线程不得修改公开记录投影或观察队列。回放与修复在线程构造独立快照，再由事件循环安装。读打开保留末尾半行，显式可写恢复才修复尾部；写入不明进入 faulted，不能继续依赖旧内存派发。该边界不宣称具备未实现的逐提交 `fsync`、跨进程写入锁或消除 GIL/同步校验的 CPU 成本。
+Python Journal SHALL 在事件循环校验并编码候选 JSONL 批次，由存储所有者在线程追加完整字节，再回到事件循环一次发布内存记录表和序号；线程不得修改公开记录投影或观察队列。回放与修复在线程构造独立快照，再由事件循环安装。读打开保留末尾半行，显式可写恢复才修复尾部；写入不明进入 faulted，不能继续依赖旧内存派发。Journal 单写者发布边界本身不协调多个 Journal 实例；`AgentServer` 通过独立的数据卷 OS 生命周期锁阻止同一主机内另一个 server 进程同时打开该卷。该设计不宣称具备逐提交 `fsync`、跨主机分布式锁或消除 GIL/同步校验 CPU 成本。
 
 #### Scenario: 批次追加抛错
 - **WHEN** Journal 写入失败或只完成部分追加
@@ -44,7 +52,7 @@ Python Journal SHALL 在事件循环校验并编码候选 JSONL 批次，由存�
 
 ### Requirement: callable 与异步生命周期配合
 
-输入解析、输入渲染、输出校验、workflow initial/progress 及工具参数解析 SHALL 是同步且无外部副作用的部署函数。需要等待的授权、凭证解析、工具执行和 workflow advance SHALL 通过运行时已有的可等待调用路径接入；宿主 SHALL 避免在事件循环内执行阻塞的外部 I/O。关闭与恢复 SHALL 使用现有任务、停止信号和失效检查完成，不依赖重新登录或读取触发执行。
+输入解析、输入渲染、输出校验、workflow initial/progress 及工具参数解析 SHALL 是同步且无外部副作用的部署函数。需要等待的授权、凭证解析、工具执行和 workflow advance SHALL 通过运行时已有的可等待调用路径接入；宿主 SHALL 避免在事件循环内执行阻塞的外部 I/O。`WorkflowContext.request()` / `investigate()` SHALL 返回字典；返回 `status="working"` 后宿主的 `advance()` 结束当前调用，不提交新检查点，运行时等待原请求/调查并在完成后重新进入同一检查点。`progress(checkpoint)` SHALL 只构造已提交 checkpoint 的公开进度投影，`Session.find_input()` 在终态输入中也保留最后一次已提交 progress。`Submission.wait()` SHALL 观察原 input 终态；取消等待或关闭 SSE 观察只结束观察，不触发业务 abort。关闭与恢复 SHALL 使用现有任务、停止信号和失效检查完成，不依赖重新登录或读取触发执行。
 
 #### Scenario: workflow 已完成本次阶段提交
 - **WHEN** advance 已调用 save 或 finish，随后仍尝试通过旧 context 创建调用
@@ -385,6 +393,10 @@ Python SHALL 允许 `create_session(..., metadata=...)` 接收 JSON object，并
 #### Scenario: 旧授权跨删除与同 ID 重建
 - **WHEN** 删除授权或输入授权挂起，期间旧 session 被删除并以相同 ID 显式重建
 - **THEN** 旧删除不得删除新对象，旧输入不得写入新 Journal；旧句柄报告 `session-closed`
+
+#### Scenario: recover 固定对象快照
+- **WHEN** recover 已固定 A/B 对象并停在 A 的 execute 授权；旧 B 被删除，同 ID 新 B 接纳输入、开始模型调用后 close；随后放行 A
+- **THEN** 旧 recover 不得再次派发新 B 或改动其 Journal；宿主显式对新 B 调用 resume 后，原输入可以完成
 
 #### Scenario: 移出后清理失败与 close 竞争
 - **WHEN** 目录 rename 成功后清理失败，或 server 在受控删除 I/O 期间关闭

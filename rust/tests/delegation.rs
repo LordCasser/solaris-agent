@@ -2206,6 +2206,69 @@ async fn send_provenance_requires_current_read_authorization_for_narrow_receiver
 }
 
 #[tokio::test]
+async fn interactive_child_tool_facts_and_values_are_readable() {
+    let dir = Temp::new();
+    let parent_calls = Arc::new(AtomicUsize::new(0));
+    let protocol = script({
+        let parent_calls = parent_calls.clone();
+        move |request| {
+            let parent_calls = parent_calls.clone();
+            Box::pin(async move {
+                if is_child(&request) {
+                    return Ok(end());
+                }
+                Ok(match parent_calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => calls(vec![("conversation_create", create("read-child"))]),
+                    1 => calls(vec![("conversation_observe", json!({"wait":true}))]),
+                    _ => text(),
+                })
+            })
+        }
+    });
+    let server = server(&dir, channel("interactive", 1, 2), protocol, 2).await;
+    let (session, submission) = submit(&server).await;
+    assert_eq!(done(&submission).await["status"], "completed");
+    let activity = session.activity(None).await.unwrap();
+    let child_id = activity["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|conversation| !conversation["parentConversationId"].is_null())
+        .unwrap()["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let facts = session
+        .tool_facts("", ToolFactsOptions::new("run").conversation(&child_id))
+        .await
+        .unwrap();
+    let end_fact = facts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|fact| fact["name"] == "end")
+        .unwrap();
+    assert_eq!(end_fact["conversationId"], child_id);
+    let arguments = session
+        .read_conversation_tool_value(
+            &child_id,
+            "run",
+            end_fact["callRef"].as_str().unwrap(),
+            ToolValueField::Arguments,
+            0,
+            1024,
+            facts["untilCommit"].as_u64(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(arguments["text"].as_str().unwrap()).unwrap(),
+        json!({"answer":"done"})
+    );
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn heterogeneous_child_uses_target_tools_and_parent_material_source() {
     let dir = Temp::new();
     let parent = Arc::new(AtomicUsize::new(0));

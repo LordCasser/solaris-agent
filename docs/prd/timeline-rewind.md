@@ -15,4 +15,4 @@
 
 首个实现范围为 interactive 与 workflow。generation 没有需要沿用的对话或流程检查点；loop 同时涉及调度和长期停止状态，另立增量评估，本 change 明确拒绝其 rewind。不建立通用 resume、后台 agent、分支合并或文件撤销。
 
-本能力沿用 C-02/C-03 的持久接纳与幂等、C-06 的停止、C-08 的实际用量，扩展 I-01/I-02 的历史与观察以及 W-02 至 W-05 的事实、检查点和摘要。它不代表 W-07 委派或 W-08 并行/后台机制已经实现。具体架构见 [timeline 分支](../design/runtime/16-timeline-branches.md)。
+本能力沿用 C-02/C-03 的持久接纳与幂等、C-06 的停止、C-08 的实际用量，扩展 I-01/I-02 的历史与观察以及 W-02 至 W-05 的事实、检查点和摘要。W-07受监督委派和W-08的ask/send后来已独立交付；工具批次并行/后台机制仍未实现，timeline本身不授予这些能力。具体架构见 [timeline 分支](../design/runtime/16-timeline-branches.md)。

@@ -67,6 +67,8 @@ OpenSpec 分两层。根 `specs/` 规定三种语言都必须满足的功能、�
 
 ## 补充审查修复（2026-10-30）
 
+当前已确认8项缺陷的逐项闭环、正常反例断言和本轮文档复核范围见[矩阵顶部](../docs/implementation-matrix.md)。归档tasks记录当时验收；后续发现的专项断言缺口以补充测试及当前状态更正，不重写当时结果。
+
 [repair-sdk-read-lifecycle](changes/archive/2026-10-30-repair-sdk-read-lifecycle/proposal.md) 已修复 R01/R03/R04/R05/R06，三语言原生、分发消费和62项相关共同对照通过。R02 的 [deduplicate-model-response-storage](changes/archive/2026-10-30-deduplicate-model-response-storage/proposal.md) 已完成响应存储消重、三语言原生及实际包消费，最终143项共同对照通过；审查反例与当前闭环状态见[补充审查记录](../docs/reviews/sdk-updates/README.md)。
 
 修复后[第二轮追审](../docs/reviews/sdk-repair-followup/README.md)确认的2项P1也已独立验收归档：[bind-recovery-snapshot-identity](changes/archive/2026-10-30-bind-recovery-snapshot-identity/proposal.md)固定恢复扫描原对象身份，[persist-tool-arguments-once](changes/archive/2026-10-30-persist-tool-arguments-once/proposal.md)消去工具参数重复持久化并固定parsed快照。三语言原生、实际分发消费和最终152项共同对照通过；旧归档和审查保留当时证据，不把新反例追认为此前已经覆盖。

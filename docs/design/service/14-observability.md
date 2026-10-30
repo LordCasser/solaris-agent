@@ -1,14 +1,14 @@
 # 14. 执行记录
 
-本章只规定 transcript 与关键代码节点的 log。统计查询单独见[第 13 章](13-reports.md)；页面进度仍用第 2 章的状态与 SSE，不另设可观测性运行时。
+当前公开读取由 session activity/events、tool facts、reasoning blocks、usage、context budget 和 response 资源组成；统计查询见[第 13 章](13-reports.md)。当前没有完整 transcript 导出 API。运行日志由宿主接线；TypeScript/Python提供可选log回调，Rust当前没有相同的ServerOptions字段。SDK不默认写stdout，也不保证所有执行字段。
 
 ## 14.1 Transcript：已提交的执行事实
 
-transcript 用于还原原始输入、模型请求和结果、工具、子对话、计划、压缩、授权检查及失败记录；也显示原准备记录中的动态材料、来源、适用依据和上下文位置。准备材料不表示模型已读取或工作已完成。输入投递、纳入 turn 的边界及明确中断事实也在其中，不能从对话文本猜测控制行为。数据来自第 4 章 JSONL 与附件，不另存轨迹文件。
+完整 transcript 是未来的诊断读取视图，不是当前公开 API。当前 API 按原 requestRef、conversation、callRef 提供受权限检查的有限事实快照：activity/events 展示调用活动，tool facts 读取工具参数/证据，reasoning 与 response 读取已提交响应块，usage/context 读取预算及计量。它们不组合成完整的原始输入、模型请求、计划、压缩、授权与失败轨迹，也不提供全文导出。
 
-本项目用 transcript 指现有执行记录的读取视图，trajectory 表达同一份工作轨迹，不再定义两套对象。完整 transcript 不等于前端公开 messages，也不等于模型的有效上下文。工具证据、模型投影与公开展示的关系见第 1.9 节，截断标记不能在轨迹读取时丢失。模型没有返回的内部推理不要求补采；逐 token 历史不在首版范围内。反馈分析按第 9 章读取这份轨迹，不能从运行日志或统计值反推事实。
+未来若提供完整 transcript，trajectory 可继续表示同一份工作轨迹，不另建第二套事实对象。完整 transcript 仍不等于公开 messages 或模型有效上下文。工具证据、模型投影与公开展示的关系见第 1.9 节；模型没有返回的内部推理不补采，逐 token 历史不在当前范围。feedback 分析也尚未交付。
 
-首版通过服务内部已有 session/entry 读取函数组装 transcript，不新增公开全文或导出 API。读取完整内部轨迹须具有诊断或分析用途的明确授权，并检查 session 及所选子对话、材料和附件的当前读取范围；owner 能读取公开 messages，不等于可下载全部内部记录。只允许部分材料时明确标注材料不全，不能声称完整。导出不复制 LLM 凭证，来源与授权缺失时不借服务管理员身份补读。
+未来完整轨迹读取须具有诊断用途授权，并检查 session、子对话、材料和附件的当前读取范围；owner 能读取公开 messages 不等于可以读取全部内部记录。只允许部分材料时须标注不完整，不借管理员身份补读。当前实现仅提供上述逐类公开读取资源，不存在 transcript reader/export API。
 
 读取沿用[第 4.3 节](../runtime/04-storage.md#43-提交格式与写入顺序)的只读边界。固定来源提交序号后再准备材料，交付前按第 1.5 节复核正文及来源范围；无权读取或授权无法确认的整项正文不交付，局部视图按前述规则标记不全。附件缺失或损坏不以 log 补齐。
 
@@ -16,11 +16,11 @@ transcript 用于还原原始输入、模型请求和结果、工具、子对话
 
 ## 14.2 Log：关键节点的运行问题
 
-使用标准输出写 JSON 日志，在启动、恢复阻塞、调用失败、取消收尾和持久化失败等关键代码边界记录；由部署收集和轮转，不要求默认安装日志客户端。成功调用的详细过程已有 transcript，不重复输出一份完整轨迹。
+TypeScript/Python的可选log回调只交付有限固定字段，如code、channel和sessionId；具体触发点及原生选项以语言文档为准。Rust宿主可记录公开调用返回的错误，不能据此声称core提供同名日志hook。没有默认stdout sink、全节点事件总线或可靠日志补发协议。
 
-运行日志使用 channel/sessionId/submissionId/requestId/conversationId/turnId/requestRef/callRef/attempt 中已有的标识关联；generation 与 workflow 直接请求没有 conversationId/turnId，日志省略该字段，不生成占位 ID；一次异常在负责处理它的边界记录，避免每层重复记录完整错误。日志字段由服务明确选取：时间、事件名、已有标识、规范化错误码及必要的固定说明；不直接序列化 exception、SDK 响应或任意 error.message，避免其中夹带正文或凭证。不输出正文、工具参数、密钥、分类 reason 或供应商原始响应。
+宿主负责日志输出、轮转及访问控制。需要诊断关联时使用实际公开的已有身份，不为没有conversation/turn的generation请求伪造ID，也不直接序列化exception、供应商响应、密钥、参数或正文。公开activity、错误details和facts属于各自授权资源，写入运维日志前仍须明确目的与范围。
 
-日志不参与恢复或 token 汇总；日志输出失败不改变已提交业务，JSONL 写入失败仍按第 4.3 节停止 session。运行日志仅供受控运维访问，session 读取权限不赋予日志系统访问权；日志系统的访问与保留由部署控制，session 撤权或删除不自动撤回已经输出的日志，仍须按部署策略处理。接纳前被拒的请求尚无 session 事实，只记录脱敏错误码及已有可信标识，不为日志伪造 session 或业务输入；持久化失败也不能声称 transcript 已保存。首版不要求遥测 SDK、链路追踪服务或时序数据库。
+日志不参与恢复或 token 汇总；可选log回调处理失败不改变已提交业务，JSONL 写入失败仍按第 4.3 节停止 session。session 读取权限不自动赋予宿主日志系统访问权；日志系统的访问与保留由宿主控制。接纳前被拒的请求尚无 session 事实，不应伪造 session 或业务输入。当前不要求遥测 SDK、链路追踪服务或时序数据库。
 
 ## 14.3 验收
 
@@ -34,4 +34,4 @@ transcript 用于还原原始输入、模型请求和结果、工具、子对话
 | 接纳前拒绝、磁盘写入失败、远端结果未知 | log 用于诊断，不伪造已提交轨迹或业务成功 |
 | 日志输出失败、无日志采集服务 | 不影响已提交业务；JSONL 写入失败仍停止 session |
 
-首版不增加公开 transcript 导出 API、日志查询 API 或链路追踪平台。验收仍待实现。
+当前未实现完整 transcript/export、日志查询 API 或链路追踪平台。逐类公开读取的验收以 session-service 与 tool-conversations 规格为准；未来完整轨迹能力须单独定义授权与投影范围。
