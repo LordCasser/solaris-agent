@@ -1,0 +1,128 @@
+/** Tool arguments: the validated snapshot and its single persisted copy.
+
+    Per call the chain is fixed: parse+schema first, then the declared `parse`
+    conversion, then the same schema over its result — execution only ever sees
+    a schema-conforming, independent snapshot, and the snapshot is what the
+    authorization decision and the dispatch both receive.
+
+    Oversized arguments (serialized >64KB) never enter a journal batch more
+    than once: their only full copy is the content-addressed artifact beside
+    the journal, and every record — assistant message, call record, prepared
+    snapshot — carries the `argumentsRef`/`preparedRef` marker instead, the
+    same artifact mechanism tool evidence uses and `read_artifact` reads back. */
+import type { ToolDefinition } from '../../definitions/tool.js';
+import { ServiceError } from '../../errors/serviceError.js';
+import { clone, isJsonObject } from '../../util/json.js';
+import { digestOf, refFor, serialize, writeArtifact } from './evidence.js';
+import type { Schema } from './schema.js';
+import { schemaError } from './schema.js';
+
+/** Arguments at or below this serialized size stay inline in every record. */
+export const ARGUMENTS_INLINE_BYTES = 64 * 1024;
+
+/** The pre-dispatch bound: larger arguments are refused, never dispatched. */
+export const ARGUMENTS_MAX_BYTES = 1024 * 1024;
+
+/** The exact key set of one persisted reference marker. */
+const RAW_KEYS = ['argumentsRef', 'bytes'];
+const PREPARED_KEYS = ['preparedRef', 'bytes'];
+
+/** Parse and validate one call's raw arguments into an independent snapshot. */
+export function prepare(definition: ToolDefinition, rawArguments: string): unknown {
+  const value: unknown = JSON.parse(rawArguments);
+  const before = schemaError(definition.parameters as Schema, value, 'arguments');
+  if (before !== null) throw new Error(before);
+  if (definition.parse === undefined) return clone(value);
+  const prepared = definition.parse(clone(value));
+  const after = schemaError(definition.parameters as Schema, prepared, 'arguments');
+  if (after !== null) throw new Error(after);
+  return clone(prepared);
+}
+
+/** Whether one raw argument string exceeds the pre-dispatch bound. */
+export function oversizedRaw(rawArguments: string): boolean {
+  return Buffer.byteLength(rawArguments, 'utf8') > ARGUMENTS_MAX_BYTES;
+}
+
+/** Whether one prepared snapshot exceeds the same pre-dispatch bound. */
+export function oversizedPrepared(prepared: unknown): boolean {
+  return Buffer.byteLength(serialize(prepared), 'utf8') > ARGUMENTS_MAX_BYTES;
+}
+
+/** The persisted form of one raw string: itself, or its reference marker.
+
+    Used where the artifact already exists (an attempt record), so nothing is
+    written here; `referenceArguments` is the persisting form. */
+export function argumentsMarker(rawArguments: string): string {
+  const text = serialize(rawArguments);
+  if (Buffer.byteLength(text, 'utf8') <= ARGUMENTS_INLINE_BYTES) return rawArguments;
+  return markerText('argumentsRef', digestOf(text), Buffer.byteLength(text, 'utf8'));
+}
+
+/** Persist one raw argument string inline, or as an artifact plus its marker. */
+export function referenceArguments(rawArguments: string, artifactsDir: string): string {
+  const text = serialize(rawArguments);
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes <= ARGUMENTS_INLINE_BYTES) return rawArguments;
+  const artifactRef = digestOf(text);
+  writeArtifact(artifactsDir, artifactRef, text);
+  return markerText('argumentsRef', artifactRef, bytes);
+}
+
+/** Persist one prepared snapshot inline, or as an artifact plus its marker. */
+export function referencePrepared(prepared: unknown, artifactsDir: string): unknown {
+  const text = serialize(prepared);
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes <= ARGUMENTS_INLINE_BYTES) return prepared;
+  const artifactRef = digestOf(text);
+  writeArtifact(artifactsDir, artifactRef, text);
+  return { preparedRef: artifactRef, bytes };
+}
+
+/** One canonical marker text: the reference plus the payload size. */
+function markerText(key: string, artifactRef: string, bytes: number): string {
+  return JSON.stringify({ [key]: artifactRef, bytes });
+}
+
+/** Every artifact reference one committed call may expose for reading.
+
+    Arguments, prepared snapshots and evidence are the three places a call
+    stores content by reference; an inline value's address is its digest, so a
+    projection artifact materialized later resolves to the same call. A marker
+    only counts when it *is* the reference form the runtime wrote — ordinary
+    arguments that merely carry an `argumentsRef` key do not make their target
+    readable. */
+export function ownedRefs(record: unknown): string[] {
+  if (!isJsonObject(record)) return [];
+  const refs: string[] = [];
+  const raw = record.rawArguments;
+  if (typeof raw === 'string') pushRef(refs, markerRef(raw, RAW_KEYS));
+  if (isJsonObject(record.prepared)) pushRef(refs, markerRef(record.prepared, PREPARED_KEYS));
+  const evidence = record.evidence;
+  if (isJsonObject(evidence)) {
+    if (typeof evidence.artifactRef === 'string') pushRef(refs, evidence.artifactRef);
+    if ('value' in evidence) pushRef(refs, refFor(evidence.value));
+  }
+  return refs;
+}
+
+/** The content address of one persisted marker, when it is that exact shape. */
+function markerRef(value: unknown, keys: readonly string[]): string | null {
+  let parsed: unknown = value;
+  if (typeof value === 'string') {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  if (!isJsonObject(parsed)) return null;
+  const fields = Object.keys(parsed);
+  if (fields.length !== keys.length || fields.some(key => !keys.includes(key))) return null;
+  const ref = parsed[keys[0]];
+  return typeof ref === 'string' ? ref : null;
+}
+
+function pushRef(refs: string[], ref: string | null): void {
+  if (ref !== null && !refs.includes(ref)) refs.push(ref);
+}

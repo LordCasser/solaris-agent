@@ -1,0 +1,315 @@
+# Tasks
+
+按 proposal 特性队列推进;每项含三语言子项,Python 先行。
+
+## S2 登记项收敛批（2026-11-04，用户授权先收敛一批再进入 S3）
+
+本节记录当前状态；下方 S0/S1/S2 条目保留当时的验收证据，不能用历史全绿代替本批验收。
+
+- [x] 队首到期：Python/Rust 在晋升入口直接 discarded/deadline，不建 turn/消息、不派发；完成等待方并继续 FIFO。两侧各 3 项过期前缀/全过期/blocked 不越位回归通过，原接纳时间与期限保持。依据 runtime/05 §5.1.1，同步根 interactive-channel 合同；TS 已有对应行为。
+- [x] TS E3 调查与真实写失败回归：合法镜像链没有可恢复失败点、同步宿主回调或 await，Promise continuation 不同步反抛。**无需改生产排序**；新增真实 `record-too-large` 拒绝测试，验证零新事实/零死句柄、旧 turn 仍可完成。此前把 Python 注入结果推广为三语言缺陷的判断过强；Python 已做排序变更保留，未来镜像链引入真实可失败操作时重评。
+- [x] S2 验收缺口：三语言各新增一项 turnId+preserve+逆字典序双输入 FIFO 回归，及一项真实 Journal 超限拒绝零事实/零死句柄回归。Python 重复 `_attempt_history` 删除前一份。覆盖补齐不虚构旧实现应红。
+- [x] loop 取消设计收口：`magpie/gpt-6.1-sol` 与 `qwen/deepseek-v4.1-flash` 独立调查。会话级停止回执与轮次结果分开，停止未来触发归 schedule；不为从未 submit 的 session 伪造 input/first/anchorAt。等待间隔取消本已支持，旧登记“空闲均拒绝”更正为“未首次提交时拒绝”。`scope=current-turn` 保留未来调度，根 spec 与 service/03 的旧表述已同步。已启动回执、未启动停止、缺执行实现的控制面载入分别为后续独立实施项；本批不宣称已实现。
+- [x] Rust loop 停止/定时接纳事务竞争：`admit` 在最终锁内复查 closing/调度/固定点，组批、追加、镜像与任务登记不解锁；取消在该锁内选择当前轮并提交停止；block/recover/close 使用同一边界，旧回调不能覆盖停止或漏过当前轮。3 项真实 API、多线程、有界屏障回归通过；未新增状态或改变回执。
+- [x] steer/send 合同边界澄清：外部 steer 不绑定目标 turn；内部 send 已绑定 turn。两者终态后处置不同，原条款不构成相互矛盾；根 conversation-delegation 已补适用范围，本批不加运行时能力。
+- [x] 阶段异构 review：`neorouter/claude-opus-4-8` 检查 Rust 锁边界，`qwen/qwen3.8-flash` 检查共同合同增量，`opencode/deepseek-v4.1-flash` 检查 Python/TS 实现与回归。父代逐项复核后接受；无阻塞代码发现。Python 总览遗漏期限限定已补；“消息页与 safe-points 形状冲突”经条款适用范围反证撤回，既有 L-2 分页差异仍独立登记。
+
+**本批验收证据**：父代运行 Python 全量 **425 passed / 257 subtests**；Node v26 下 TypeScript `npm test` **366 passed**；Rust coder 最终 `cargo check --all-targets && cargo test` **392 passed**（含 FIFO，不含随后新增的写拒绝测试），父代随后将 4 个本批 target 一起运行 **8/8 passed**，含新增写拒绝项。Rust 当前合计 393 项可用，不声称父代重跑全量。根 `openspec validate --specs` **12/12**。期限恢复回归以真实接纳日志前缀/关闭重开建模，本批未新增 SIGKILL；竞态用例不声称穷尽 Mutex 调度。
+
+**保留独立项**：TS 容量与消息分页 L-2、loop 专用回执/未首次提交停止/缺执行实现控制面载入、D-a session 拆分；Rust 冷重放 active 镜像与新 submit 的开放 turn 判定观察待独立确认，不扩本批。统一投递职责的根层说明/链接随 S3 衔接，steer 运行时仍待 S5。下方历史“仍未闭合”表反映上一轮状态，当前以本节为准。
+
+本轮边界：不新增配置/输入校验特性、不为假想失败增加恢复层、不把私有日志字段差异当作公共 API 分歧；session 文件拆分 D-a 与 TS 容量分别保留独立任务。模型池及逐轮自检要求见 dispatch-discipline.md。
+
+## S0 契约对齐与欠账修复批(2026-11-04 用户批准立项;依据 design-async-boundaries.md 两轮三方裁决)
+
+裁决背景:用户提供 docs/research/deepseek-harness/{turns,async_react}.md 两份调研,经三轮异构模型独立判断(deepseek-flash/claude-opus-4-8/qwen3.8-max)+用户裁决收敛;记录见 design-async-boundaries.md。术语纪律:turn/step 标准词。**用户已裁**:steer 无绑定(turn 已终结→退化 next-turn);step=派生判定不建持久记录;TS 提交粒度按 replay 分档;新并行一律实测门控;session 拆分触发器制。
+
+- [x] S0-E2 TS 混合批崩溃→corrupt-session 修复 ✅(2026-11-04 交付并 review 接受:真 SIGKILL 复现红→绿(corrupt-session 503 与诊断形态一致);方向 a=提前 flush 同批写入全体声明调用的 running 派发标记+两处配套(admittedWait 只认真接纳挂起、closeInterruptedBatch 收束等待挂起期间的兄弟调用);§5.5 三态诚实映射(failed+result-unknown,保守过度已披露);批级原子对照项保持;330/330(基线327+3)+主代隔离复验 3/3;变异自检双转红;文档4文件超限已说明(跨两模块+新增fixture,合理))
+- [x] S0-E3-TS 冻结请求补 purpose/owner ✅(2026-11-04 交付并 review 接受:**PV 两轴重定向已就地应用**——origin(执行类)+purpose(answer/ask)+owner;6/6 构造点(interactive 轮/调查轮/直接 request/child/ask/generation)与 6 持久化点一一对应无遗漏;usageView 增 byOrigin/byPurpose 两维(Python 现单维,随 PV-Python 对齐);335/335 主代独立复验(330 实测基线+E2 的 3+E3 的 5);变异 5/5+1 等价变异识别正确;断言变更 1 处=钉住被消除的缺口,正当;summary 值域未落地如实报告=TS 无采样点,F10-2 缺口非本项遗漏)
+- [x] S0-E3-Rust 同上 Rust 侧 ✅(2026-11-04 交付并 review 接受:**PV 两轴重定向就地应用**;attribution 单点实现+Carrier 枚举使采样位置成类型事实(直接采样不能凭空合成 conversationKey);355/0=基线351+4;定向 3/3 主代独立复验;/tmp 副本变异 5/5;未决如实上报=根 spec 旧名待 PV 合同批、Python ask 违约待 PV-Python、读侧属 F11-1)
+- [x] S0-E5a Rust "最新 pending attempt"选取序 ✅(2026-11-04 交付并 review 接受:journal `order` 首插序索引(重放序=文件序,upsert 覆盖不改位,O(1) 增量,消费方零迭代序依赖已核查)+stop.rs latest_pending_attempt;与 Python/TS 逐位同语义;4 表驱动含字典序反例+冷重放等价;359/0 主代独立复验=355(E3 后)+4;**事故闭环**:误写 stop.rs→冻结→A13-R1 转录逐字恢复→resume 在恢复件上完成,处置链完整)
+- [x] S0-E5b Rust open_work_of 补活输入守卫 ✅(2026-11-04 交付并 review 接受:LIVE_INPUTS(accepted/queued/blocked)+live_dispatch 全局判定,与 Python _live_dispatch/_LIVE_INPUTS 逐行对应、TS 同口径;孤儿反例在 safe_points 查询面与 rewind 命令面双测且均冷重开后断言;362/0 主代独立复验=359+3;守卫摘除双向验证;遗留如实登记=tests/README 陈计数待小任务、native-runtime spec:244 忙时词表待措辞补齐)
+- [x] S0-TS-DC TS 五份派发副本收敛单 helper ✅(2026-11-04 交付并 review 接受:core/execution/dispatch.ts dispatchAttempt+四显式策略开关(recordsUnsent/keepsCause/deadlineFirst/settlesUnknown);真实差异表全保留;request.ts 不并入(重抛控制流+同批提交模型不兼容,与 Python 形态一致);三次绿测快照 335/335 零断言改动;合并终态 339/339;**发现既有缺口**:generation keepsCause=false 丢观测(TS 为缺口方,Python 传 error)——登记待裁;budget 外观察=根 README F5 授权先 parse 描述失实,单列)
+- [x] S0-D1 TS 按 replay 分档补 running ✅(2026-11-04 交付并 review 接受:unsafe(缺省)派发前逐调用 markDispatch(带 prepared)+alreadyRunning 守卫保 E2 混合批形态;safe 保持批级原子;无委派会话重开收束缺口被发现并补接线(stageRunningClosures);活动停止不收束 plain 调用按 §5.5;7 处断言同步均溯源自被废除的批原子固化;339/339 主代独立复验;并行段批升级留 S6)
+- [x] S0-D2/D3 turn 键与消息归属字段统一 + S0-PV purpose 词表修订(**合同文本已定稿 2026-11-04**:PV=usage-statistics:26-28 改两轴 Requirement(origin+purpose/answer|summary|ask+owner,:92 原文在新轴下自然成立);D2 经核 **05-conversations §5.1.1 已定义目标语义**(同批建 turn/延迟创建/queued 未绑定 turnId),属代码对齐违约非合同变更——键形为语言内部编码按 AGENTS 允许各异,语义统一即可;steer 无绑定+取消退化例外已写入 05-conversations(操作表+队列段)/interactive-channel(停止条款)/session-service(取消参数段)。**代码对齐待派**:D2-TS(键+词表+消息 turnId)、D2-Py/Rust(去预建 turn/终态单所有者)、D3 随 D2)
+  - 注意:PV-Python 代码对齐 ✅(2026-11-04 交付并 review 接受:两轴终稿落地+ask/summary 两违约修复(变异双红)+usage 三维分组(byModel/byOrigin/byPurpose 对齐 TS)+snapshot.origin→owner 改名(消同名异物);396/257 主代独立复验=393+3;断言同步逐处理由;遗留=语言 spec:59 与根 usage-statistics:162 响应形状句待合同批,已登记)
+  - D2-Python ✅(2026-11-04 交付并 review 接受:turn 纳入时建(new_turn 只产 running,started_turn 删)/终态唯一在 turn(close_turn/block_turn/stopped_turn;input 只留投递态)/排队无 turn、discard 不建 turn/restore turn 键=值校验+queued 允许无 turnId/resume_queue 由 running|blocked turn 占位;16 文件+5 新测试+5 断言同步(逐处溯源自裁决);401/257 主代独立复验=396+5。**遗留登记**:①input 启动态仍叫 accepted(合同词 included)——术语收敛另立项;②过期队首仍建 turn 失败为 deadline(合同要求直接 discarded 不建 turn)——与 §5.1.1 的偏差待裁;③restore 后未 recover 即 submit 可开新 turn(改动前既有,留档))
+  - D2-TS ✅(2026-11-04 交付并 review 接受:turn 键 turn:<turnId>+键=值冷重放校验;消息补 turnId(写点对照 Python 逐点对齐,系统前缀不带);turns.get 排查清单全量改经 turnId 定位;input 补 turnId(included 时);suspendedCall 过滤键对齐 Python;6 新测试覆盖必修①-⑥+变异双杀(键回退 4 红/去 turnId 2 红);345/345 主代独立复验=339+6;断言同步 5 文件逐处理由;文档 6 文件越界按 AGENTS 先例说明保留;旧卷不可读=0.x 无迁移合规)
+  - D2-Rust ✅(2026-11-04 交付并 review 接受:与 Python 形态逐点对齐(new_turn 恒 running/started_turn 删/忙时仅 queued input/提升批建 turn+绑定/close_turn 面向 turn+守卫开放 turn/terminal_changes+stage_terminal_cascade 删与 Python 同形/stopped_turn 新增);open_work_of 对照 Python branches 新形态;368/0 主代独立复验=362+6;断言同步 6 处逐处理由;0.x 无迁移合规。**S0 整批至此全部闭环(2026-11-04):12 项+E2 前置+事故恢复,基线 Python 401/257·TS 345·Rust 368 全绿**)
+- [ ] S0-D4 records/ 收口为记录形状唯一出处(对齐 arch_example/records/*;随 D2/D3 同批)
+
+## S1 turn 级取消 + whenIdle(2026-11-04 立项;合同已由主代落稿,见下)
+
+**设计裁决(主代,2026-11-04)**:
+1. **turn 级取消不是新语义,是目标解析器**。停止批(stage_cancel)不变——停止决定点明 turnId 对应的 requestId、cancelled 终态写 turn、未配对调用闭合、child 级联、排队处置全复用;`Session.cancel(turnId=...)` 只是让目标解析从「活动输入」改为「turnId→turn→requestId→核对该 turn 当前开放」。三条根 spec 已立:interactive-channel:42(按 turnId 取消=同一停止批)、session-service(停稳判定与等待入口)。turnId 不存在/不属于主 conversation→nothing-to-cancel 409(与现有「无开放 turn 不是取消目标」同码,不新增校验面);已终结目标→原样返回终态(既有 _settled_cancel 语义,幂等回执由终态本身提供)。
+2. **whenIdle 复用 open_work 判据(裁决原文)**,不加第二状态所有者:三语言的 branches.open_work(session)/read.rs open_work_of/TS openWork 是同一判据的两个消费者(查询+rewind),whenIdle 是第三个。空即返回;否则取当前活动 Submission 列表 await join(stop_wait) 后重数,循环。**不建持久 idle 事实、不建 waiters 清单第二所有者**——现有 _waiters(委派 wait graph)/notify 异步机制全部复用。blocked 检查点按其现有任务结算等待(等待 blocked 复活是 resume 的职责,不是 whenIdle 的);孤儿 pending attempt(活输入守卫已排除)不算未停稳。签名语言惯例:Python `session.when_idle()`、TS `session.whenIdle()`、Rust `Session::when_idle()`。
+3. **S0.5 session 拆分判定为未触发**:触发器逐项核对——并行未获批(S0.9 未立项)、python session.py 854 行/rust handle.rs 881/TS 937 均未达 900 线、单批组装函数无超百行、无第二状态所有者(whenIdle 明确不建)。S1 新行为落新位置:turn 级取消参数落 session.py `cancel()` 签名(+~30 行),when_idle 落 branches.py/独立小函数(~40 行),符合 D-a 裁决「新行为一律落新文件、session.py 只自然增长」的意图——cancel 本身已有,加参数是自然增长。
+4. 派发顺序:S1-Python(领跑定形态)→ S1-TS/S1-Rust(参照 Python;两任务写入面互不相交可并行)。S2(取消三参数+事务化打断)保持 S1 之后,修 cancel 后不 pump 的 bug 属 S2 不并入本批。
+
+- [x] S1-Python ✅(2026-11-04 交付并 review 接受:`cancel(turn_id=None)` 只换目标解析——`_turn_target` 按「`_inputs` 记录绑定的 turnId」解析(复用 `_status` 既有主 conversation 判据,child/调查 turn 的 requestId 是父输入故天然不匹配),停止批/收尾路径零改动;未知/非主对话/非 interactive 统一 `nothing-to-cancel` 409,已终结目标经 `_settled_cancel` 只读返回原终态。`when_idle` 落新文件 `session/idle.py`(58 行):`branches.open_work` 第三消费者(判据与 rewind/safe-points 同源,含 closing),归零返回,否则 join attached 未 done 的 Submission(`stop_wait` 作 bound 注入避免循环导入)后重数;第二出口=仍有未收尾事实但无活动任务(blocked 检查点/closing/孤儿 pending attempt,属 recover 职责)即返回,不重数到死循环。session.py 只加 `_turn_target`+三行转发+cancel 参数,854→921 行内自然增长。6 新测试(test_s1.py,含真实委派 child turnId 反例经 RouterProtocol 现取);**主代独立复验 407/257**=401+6;变异 4 项(绕停止批/摘终止条件/不等任务/不核主对话归属)全红。主代追加对抗核验:generation session `cancel(turn_id=...)`→nothing-to-cancel、close 后 when_idle 走 closing 出口不挂起、swallow-cancel 窗口任务存活性经三步 trace 确认(挂死型由 stop_wait 上界兜底,cancel() 已等过界)。文档 4 文件(session README 两处+python README+tests README)越限按 AGENTS 先例说明(新文件介绍+状态行,合理)。**review 例外追认**:非主 conversation turnId 的拒绝码用既有 nothing-to-cancel 而非新码——符合「不新增校验面」纪律,合同条目同码)
+- [x] S1-TS ✅(2026-11-04 交付并 review 接受:形态对齐 Python——`session.cancel(turnId?)` 只做目标分流,interactive 交 `InteractiveSession.cancel(turnId)`(拆 `openTurn`/`turnTarget`/`closedView`/`stop` 四个小函数,原停止批逐字搬入;`turnTarget` 按输入记录绑定的 turnId 解析),其他 kind 传 turnId 过同一次 cancel 授权后 nothing-to-cancel 409;已终结目标 `closedView` 只读回 `turnView` 原终态。`whenIdle()` 落新文件 `session/idle.ts`(56 行,`openWork` 第三消费者,`Submission.settling()` 最小查询方法,bound 由 session 注入);主代复验 351/351=tsc 干净+npm test。变异 3 项全红(②摘第二出口=挂死形态如实报告——删出口后 `await Promise.all([])` 纯微任务循环连测试定时器都得不到执行,coder 拒绝为可测性加生产让出,正确)。test/README 由主代补 s1.test.ts 行。**既有跨语言分歧登记(非本项引入)**:TS interactive 停止批**不写 `stop` 记录**(cancelled turn 终态即该 kind 的持久停止事实;`stop` 记录仅 generation/workflow/loop 路径写),Python/Rust 写 `stop`+turn 终态;`stopAddresses` 的"旧 stop 记录不点名 requestId"读侧兼容在 TS 只对非 interactive 生效。已入分歧登记,归 S2(取消三参数+事务化打断)处置——它必然重开停止批,顺带收敛)
+- [x] S1-Rust ✅(2026-11-04 交付并 review 接受:**入口签名裁决追认**——`cancel_turn(turn)` 独立方法而非 `cancel(Option)`:两入口目标解析方式不同(会话级按活动项挑/turn 级只认点名),分开后解析零分支、提交段强制共用新抽的 `stop_target(record)`(`cancel()` 尾部同改,零行为变化)。`turn_target` 落 coord.rs 与 `cancel_target` 并排,归属判据=有输入绑定(真实反例:委派 child turn 与主 turn **共享 requestId**,按 turn 表解析会误停父输入,测试③钉死)。`when_idle` 落 stop.rs(不另建 idle.rs:判据/句柄/第二出口事实全部由停止路径定义,独立文件只剩一层转发——落点差异与 Python/TS 的 idle.py/idle.ts 是模块组织惯例差异,语义同构,追认)。**join 语义核实结论**:Rust `Submission::join` 无界,cancel/close 同为无界 join——取消实时性由 `dispatch` 的 `tokio::select!` + `submission.cancelled()` 分支保证,故 when_idle 与 cancel/close 同族直接 join,不照抄 Python/TS 的 stop_wait 上界(那是它们无 select 的替代手段;重复会让"等过界返回"与"真停稳"不可区分)。每轮 `yield_now()` 让出(变异②暴露的真实缺陷修正:纯计算循环占住 worker 使 timeout 失效)。`is_driving()` 最小查询。主代复验 374 全绿=cargo check --all-targets 无警告+全量。变异 3 项全红+M4(closing 计入口径)变异存活如实登记(AgentServer::close 按值消费+begin_close 私有,公开面无法分开观察"关闭已开始/已结束",等价形态已覆盖)。测试⑥的"不返回"断言用 spawn+sleep+is_finished 而非 timeout 包裹(timeout 前不轮询 future 的 tokio 语义,挂死会变测试挂死而非断言失败——正确修正)
+## S2 取消三参数 + 事务化打断(F8.5b;合同早已立于根 spec,本批落实现)
+
+**主代设计裁决(2026-11-04,依据 session-service:142/:152、interactive-channel:40、loop-channel 停止条款)**:
+
+1. **拆成三个可独立验收的行为,不打包**:S2-a 取消的 `scope`/`queue` 参数;S2-b 事务化「打断并发送」组合入口;S2-c(仅 TS)interactive 停止批补 `stop` 记录(与 Py/Rust 收敛)。a 与 b 都改停止批,**必须串行**(不同语言内按 a→b 派,跨语言可并行)。
+2. **`queue=preserve` 必须写入持久事实,否则恢复会退化为丢弃**。停止批不再 stage discards;**`stop` 记录在 preserve 时增可选字段 `queue:"preserve"`**(缺省=discard,旧记录天然按 discard 读)。恢复路径(`interactive.close_turn`/recovery 收尾)必须读同一字段决定是否丢弃队列——否则崩溃在 stop 批之后、pump 之前时,`result-unknown`/`stopped_turn` 收尾会把保留队列整批丢掉,preserve 在重启后失效。这是本批唯一的记录形状变化;三语言同字段名(语义合同,键形内部编码允许各异)。
+3. **`scope` 只对 loop 有差别**:`session` 含未来触发(loop 的 `stop_changes` 入批),`current-turn` 保留调度(只收当前轮,`loop_stop` 不入批)。**缺省按 kind 保持现行语义**:loop = `session`(loop-channel:194 明令 cancel 覆盖未来触发),其余 kind = `current-turn`(两者对无调度 kind 等价)。非 loop 显式传 `session` 不得变成"拒绝新输入"这类新语义——只表示没有更多可停的东西。未知取值用既有 `invalid-input` 拒绝(公开 API 的枚举面,非新增校验特性;不新增错误码)。
+4. **cancel 后必须 pump**(本轮顺带修的潜在缺陷):`queue=preserve` 会留下队列而 `cancel` 今天在 `_active=None` 后直接返回,队首永远不会启动。**pump 位置固定在 `record_stop_unknown` 之后**——`_pending_attempt`/`record_stop_unknown` 取"全局最新 pending attempt",若在 stop-unknown 记账前就 pump,新 turn 登记的 pending 会被误标 stop-unknown。顺序:提交停止批 → finish/cancel 句柄 → 有界 join → stop-unknown 记账 → pump。discard 路径 pump 是空操作(队列已空)。
+4b. **等待中的 loop + `scope=current-turn` = `nothing-to-cancel` 409**(主代补裁,2026-11-04):没有当前轮可停、也不该停未来触发,与 interactive「没有开放 turn」同码同语义;不得退化成"停了调度"或"空操作成功"。`scope=session` 保持现有 `_stop_idle_loop`(只写调度 stop 并返回最近一轮视图)。
+4c. **preserve 不豁免被点名 turn**:`cancel(turn_id=..., queue="preserve")` 的 preserve 只保留**其它**排队输入;被点名 turn 自己绑定的输入已是被取消目标。
+4d. **不为跨 900 行做拆分**(主代补裁):session 文件拆分是独立的、行为保持的任务(design §裁决 5 D-a),排在 S2 之后;S2 只做参数化 + pump + 恢复读字段。
+5. **事务化打断并发送 = 一个批次,不是两个提交**:`interrupt_and_send(request_id, content, ...)` 把「新输入接纳(queued)」与「停止批」组装进**同一批**再 append 一次,原子性由单批落盘直接给出,无需回滚。丢弃级联必须**排除新输入的 requestId**(`stage_discards` 已有 exclude 形参);否则默认 `queue=discard` 会在同一批里把刚接纳的指令丢掉。幂等键=新输入的 requestId:已存在则原样返回其 Submission,不再停第二个 turn。提交后按 §4 顺序收尾并 pump,使新输入成为下一轮。
+6. **TS 停止批补 `stop` 记录(S2-c)**:TS interactive 只写 cancelled turn 终态,Py/Rust 写 `stop`+终态。今天两者因单批原子而等价,但 S2-a 引入 preserve 后,`stop` 记录是 preserve 意图的唯一载体——TS 必须补上才能表达。**实际执行:并入 S2-a-TS**(拆开会导致 S2-a-TS 无法持久化 queue,coder 判断正确已追认)。
+
+- [x] S2-a-Python ✅(2026-11-04 交付并 review 接受:`cancel(turn_id=None, *, scope=None, queue=None)`;规范化集中到纯函数 `cancel_choices`(未知取值→既有 `invalid-input`,不新增码);`queue="preserve"` 写入 `stop` 记录(仅 preserve 写,旧记录天然按 discard 读,零迁移),恢复路径 `close_turn` 经 `_stop_preserves_queue` 读同一字段——**纯业务失败仍按缺省丢弃**(`by_stop is None` 才丢);pump 落在 `record_stop_unknown()` 之后且无分支,coder 实测纠正了我给的失败机制(不是"标错对象"而是"漏标":新 turn 先登记 attempt 会让 `_pending_attempt` 的单键扫描答"无待收尾"),docstring 已按实测改写;`stage_discards(..., keep=())` 形参就位(S2-b 直接用);等待中 loop + `current-turn` → `nothing-to-cancel` 409 按补裁实现。**主代独立复验 413/257**=407+6,6 项测试逐条过。变异 8 项全红(preserve 仍丢/去 pump/恢复不读字段/recover 不 pump/等待 loop 忽略 scope/loop 缺省改错/提前 pump/workflow 忽略 scope),其中"loop 缺省改错"由**既有** test_loop.py 转红=缺省语义有存量保护。**主代对抗追加 4 项探针**:未知枚举两向 invalid-input、generation 双 scope 等价且 queue 字段照写、`cancel(turn_id, queue=preserve)` 的 r2 正常晋升完成、preserved 过期队首仍以 deadline 收尾不挂起。**登记(非本项引入,可达性升高)**:Python `resume_queue` 晋升前不查期限(TS `startNext` 查),故过期队首会建 turn 再 failed/deadline——即 D2 遗留②,preserve 使其更常触发;合同 §5.1.1 要求"过期项直接 discarded 不创建 turn",裁决仍待定,本批不擅自改)
+- [x] S2-b-Python ✅(2026-11-04 交付并 review 接受:`interrupt_and_send(*, request_id, content, turn_id=None, scope=None, queue=None)`;**一次 append** 合并"接纳批+停止批",原子性由 Journal 每批整行的既有语义直接给出(无需回滚);重组为 `_stage_stop`(只组装不提交)+`_apply_stop`(提交+镜像),`cancel` 复用同两段零行为变化;`stage_cancel`/`stage_discards` 增 `keep`/`pending` 透传——`pending` 让级联看见本批新接纳记录(此时还不在投影里),`keep` 再排除它,coder 把二者的依赖关系写进 docstring 并如实报告"单去 pending 是等价变异"(`keep` 的变异可杀);空闲退化走 `submit` 现成路径且不写无目标的 stop(否则 `stopped_turn` 会反拒新输入自己的结果)。**主代独立复验 417/257**=413+4。变异 8 项:7 红 + 1 等价(上述,论证成立)。**主代对抗追加 3 项**:busy generation 退化后 `input-limit` 409 且零写入零 stop;合并批真实写失败(`record-too-large` 1.2MB)时 stop 与 input 均未落盘、旧 turn 仍 running=原子性实证;`cancel` 经重构后行为不变(全量既有 413 项)。**裁两处提请**:①`self.check("cancel")` 保持在幂等短路之前——被拒绝的停止不得静默降级为纯接纳;空闲形态多要一次 cancel 授权是**正确方向**(控制入口按控制动作授权),且与 §4c"preserve 不豁免被点名 turn"同族;若将来合同要求空闲路径与 submit 完全等价,再移一行。②容量判据按"本批效果"——`discard` 时整队同批丢弃,新输入是唯一占位者,用旧队列长度拒绝会在"队满但正要清空"时误报;`preserve` 时按留下后的队列判。两点均写入 README 说明)
+- [x] S2-c-TS:interactive 停止批补 `stop` 记录 — **已并入 S2-a-TS 完成**(见上)
+- [x] S2-a-TS ✅(2026-11-04 交付并 review 接受:**S2-c 已并入本项**——不补 `stop` 记录就无法持久化 queue,故一次做完:`stop(turn, queue)` 现在写 `{status, requestId, requestedAt, queue?}` + cancelled turn 终态 +(discard 时)丢弃 + 委派收尾,一次 `commit`;`stopPreservesQueue(requestId)` 是**唯一读取入口且要求点名本输入**(比 Python 的 `_stop_preserves_queue` 更严——旧无 requestId 的形状不得据以保留,方向正确);`cancel(turnId?, options={})` + `cancelChoices` 纯函数(未知枚举→既有 `invalid-input`);`cancelSingle(scope)` 按 scope 取 `stopChanges()`/`terminalChanges(stopped)`;`recover()` 读已保存决定并收尾后推进;新增 `resumeQueue()`(**过期队首在此丢弃并发布 waiter**,与 Python 的既有偏差相反——TS 侧本来就对);推进在 `join`→`recordStopUnknown` 之后,变异⑨证实该顺序可观察。**主代独立复验 357/357**(走真实 `npm test` 门禁,非私有 outDir 替代)。变异 9/9 全杀,无等价变异。**主代对抗探针**:preserve 后 `stop.queue==='preserve'`、`input:r2` 由 queued→included→completed、被停 attempt 未污染新轮。**登记**:`discardQueued` 未加 keep 形参(coder 判定本项无调用方,加了是死参数;S2-b-TS 引入 pending 时一并加——接受);`typescript/test/README.md` 补 s2.test.ts 一行(主代);`typescript/openspec/specs/native-runtime/spec.md:157` 措辞待批内同步)
+- [x] S2-a-Rust ✅(2026-11-04 交付并 review 接受:`CancelOptions{scope,queue}` + `CancelScope`/`QueueChoice` 枚举 + `resolve_cancel` 纯函数,`Default` = 现行语义;**未知取值由类型表达,不需要运行期校验**——与 Py/TS 的 `invalid-input` 是同一约束的更强形态,追认;`PRESERVE` 字面值 + `stop_preserves_queue(stop)` 是写侧/读侧同一份依据;`coord.rs` 的豁免以 `by_stop.is_some() && stop_preserves_queue(...)` 为条件(纯业务失败即使日志残留 preserve 决定也照旧丢弃,由场景③反方向断言钉住);`stop_target` 的 `pump()` 在 `record_stop_unknown()` 之后并注释了首插序理由;`workflow::stage_cancel` 按 scope 分流;`handle.rs` 的 `recover()` 收尾后补 pump(与 Py 同落点);既有 8 个测试文件 27 处调用点补 `CancelOptions::default()`、`batch.rs` 2 处单测夹具补 `QueueChoice::Discard`——**零断言修改**。**主代独立复验 380**(=374+6,22 个 target 全 ok,0 failed)。变异 5/5 全杀,无等价变异;其中变异②首轮表现为"场景①挂死",coder 把两处队首等待改为 `timeout(2s)` 使失败成为断言而非挂死(silent-death 纪律的正确应用)。**登记**:Rust 的"provider 吞掉取消仍交迟到结果"不可达(`dispatch` 的 `tokio::select!` 直接丢流),故场景①断言改为"停止批+终态+不被丢弃+提升跑完"、场景②断言写账——三语言的可观察差异属执行模型差异,已写入 README 与 tests 文件头)
+- **S2-a 三语言闭环(2026-11-04):Py 413/257 · TS 357 · Rust 380,主代独立复验全绿;S2-b 三语言实现待续**
+- [x] S2-b-TS ✅(2026-11-04 交付并 review 接受:停止批拆三段 `stageStop`(只组装)/`commitStop`(一次 commit + 镜像,**无 await**)/`settleStop`(取消→有界 join→`recordStopUnknown`→最后 `resumeQueue`),`cancel` 复用同三段零行为变化;`Session.interruptAndSend(requestId, content, options & {turnId?})` 顺序 = `check('cancel')`→幂等短路→`validateInput`→`cancelChoices`→kind 分流;合并提交落 `InteractiveSession`(与既有 `submit`/`cancel` 的委派形状一致,避免开 6 个新公共方法——追认);`discardQueued` 增 `keep`/`pending`。**主代独立复验 361/361**(真实 `npm test`)。变异 10 项:8 红 + 2 **等价**(单去 `pending`、两者都不传——TS 的级联遍历已提交队列,新输入不在投影里,故"排除本输入"实际由**单批 + Journal 同批重复 id 守卫**兜住;候选=已提交+本批显式传入,`pending` 是让 `keep` 成为真实约束的前提)。⑥/⑧ 两个变异确认 `check` 必须在幂等短路之前。**主代对抗探针**:单批含 stop+input:x+r2 丢弃、`input:x` 状态序列 `queued→included`(从未 discarded)、最终 completed。**登记(真实缺口,非本项遗漏)**:TS **根本没有 `maxQueuedInputs`/`queue-full`**(L 系列已登记),故验收第 2 项后半改用"非法 queue 枚举 + cancel 授权被拒"两种提交前拒绝覆盖同组断言——补它要新增公开 limit + 新错误码,与本批"不加新错误码"冲突,coder 判断正确已追认)
+- [x] S2-b-Rust ✅(2026-11-04 交付并 review 接受:`commit_stop` 拆为自由函数 `stage_stop`(锁内组装,不 append)+ `apply_stop`(append+镜像+发布),两条入口共用 `abandon`(提交→finish/cancel→join→`record_stop_unknown`→`pump`);`interrupt_and_send(request_id, content, options, turn)` 的目标解析、退化判定、组批、落盘**全在同一把锁内且中间无 await**——比 Python/TS 更自然的原子性来源(Journal append 本就在锁内)。**比另两语言更严谨的一处设计(追认)**:`admission(..., active)` 的槽位判据提为**显式参数**,`submit` 自己按 `state.active.is_none()` 算、`interrupt_and_send` 恒传 `false`,理由=运行期镜像冷重放不重建,让 `admission` 再推一遍会让同一事实在两处得到不同答案;`has_open_turn` 用 `OPEN_TURNS`(含 blocked),故 blocked 目标产出"忙"而非"空闲退化"。**主代独立复验 384**(=380+4,两次独立跑均 0 failed)。变异 7 项:6 红 + 1 等价(交换批内接纳/停止顺序——一批是一 JSONL 行、镜像按 id 分派,顺序不改投影);②③④ 初版曾因测试无界 `wait()` 表现为挂死,已全部改 `tokio::time::timeout`(silent-death 纪律的正确应用)。**主代核实**:`block_turn` 不清 `state.active`、`apply_one` 不重derive,任务书里的 blocked 疑点不成立,已提前回传避免 coder 走偏)
+- **S2 三语言闭环(2026-11-04):Py 417/257 · TS 361 · Rust 384,主代独立复验全绿**
+
+### S2 异构 review 面板(2026-11-04,用户指令:每阶段排多模型 review)
+
+三路并行:claude-opus-4-8(架构 lens)/ qwen3.8-flash(合同符合性 lens)/ deepseek-v4.1-flash(对抗性运行时实验 lens)。
+
+**已由主代独立反证确认的发现:**
+
+- 🔴 **C2(阻塞,合同违反 + 真实可达):过期保留队首被晋升并建 turn**,违 `05-conversations §5.1.1`「过期项直接 discarded,不创建 turn」。
+  - **Python 确证**:构造"stop 批已落盘(preserve)+ r2 仍 queued 且已过期"的磁盘状态 → 重启 `recover()` → r2 变 `accepted` 并带 `turnId`,即**创建了 turn**。路径完全走公开 API(取消 → 崩溃 → 超过期限 → 重启恢复)。
+  - **Rust**:`queue_head`(`coord.rs:254`)直接返回首条 `queued`、`promote`(`:225`)无期限检查,对 `deadline|expired|expire` **零命中**——代码事实与 Python 同构。但**公开 API 无法构造"运行轮不过期、排队项过期"**(期限来自 channel、对所有输入相同,后到者的期限总更晚),故该路径在 Rust 侧是否可达取决于"崩溃后恢复"这一形态(与 Python 同)。**opus 主张"Rust 也违反、台账只登记 Python 是漏记"——登记成立**,但需一并修。
+  - **TS 正确**:`startNext`(`interactive.ts:104`)先 `if (expired(input.deadlineAt))` 丢弃并继续扫描。
+  - **可达性因 S2 升高**:`queue=preserve` 让队列停留更久,跨越期限的概率显著上升。
+- 🟡 **C3(非阻塞,跨语言分叉):`cancel` 的枚举校验与授权次序不一致**。Python/Rust 先 `check("cancel")` 再规范化;TS 先 `cancelChoices` 再在下游 `check`。故"无取消权 + 非法枚举"时 Py/Rust 返回授权错误、TS 返回 `invalid-input`。合同未规定次序;**倾向授权先行**(不处理未授权请求),但需先确认是否有既有测试固化 TS 次序。
+- 🟡 **C4(非阻塞,跨语言分叉,疑似 S2 前既有):TS `cancelSingle` 在 `join` 后缺 `recordStopUnknown()`**。Py/Rust 对所有 kind 在 wait 上界后显式写 `stop-unknown`;TS 单输入 kind 仅依赖 generation 驱动的协作钩子(`generation.ts:89`),若 provider 忽略协作取消且 `join` 超界,可能永久留 `pending` attempt——影响 `whenIdle` 的孤儿判定。
+
+待另两路评审返回后统一裁决(是否本批修、拆成几个修复任务)。
+
+### S2 review 裁决与分离(2026-11-04,主代逐条反证后)
+
+**A. 本批必须修(已派)**
+
+- **R1 = E1(c) 恢复丢弃保留队列**(deepseek 实测 + 主代真 SIGKILL 复现):`queue=preserve` → 崩溃在"队首已晋升、未派发" → `recover()` 把该轮判 `failed/result-unknown` 并**按缺省丢弃仍排队的输入**。违「不得因为重启或收尾路径重新按缺省值丢弃已被要求保留的输入」。根因:`close_turn` 的豁免要求 `stopped_turn(current)` 命中,即 stop 必须点名**被收尾的那个** turn;而 preserve 停下的是 r1、被收尾的是 r2。修法=**只在崩溃中断收尾路径**读"仍有效的 preserve 决定",纯业务失败照旧丢弃。三语言同构,Python 领跑。
+- **R2 = E3 镜像失败后重放写第二份 stop**(deepseek 实测 + 主代复现):`append` 成功、镜像阶段抛异常 → Submission 尚未登记 → 同键重试**再写一条 stop 批**(2 条)。违「同幂等键重放只返回原句柄」。Rust 已正确(锁内 append→登记无可失败点),Py/TS 待修。
+- **R3 = TS `cancelSingle` 缺 `recordStopUnknown`:裁定为「无需修复」(主代先判"要修",被 drive 结构反驳后撤回)**
+  - opus 指出 TS 单输入 kind 的 `join` 超界后不写账,Py/Rust 所有 kind 都写。我据此派了修复。
+  - **coder 用实测反驳**:`core/model/attempt.ts` 的 `runAttempt` 用 `Promise.race([consume(...), aborted(controller)])`,`cancel()` 一 abort 就抛 `AttemptAborted('cancelled')`,驱动在 ~5ms 内结算 → `join` 返回 true → `policy.cancel` 钩子已写 `stop-unknown`(探针日志 `join -> true in 5 ms`,attempt 为 `['pending','stop-unknown']`)。
+  - **主代复核**(按"对齐保证、不按代码形状对齐"的判据,与 Rust 那次同一逻辑):`core/execution/workflow/run.ts:18-26` 的 `bounded()` 把宿主 `advance` 的 promise 与 abort race,注释明写"host callback may park on its own await; the stop bound ends that wait";`readOutput`(`workflow/context.ts:110/219`)与 `initial`(`workflow.ts:45-47`、`loop.ts:95`)**都是同步调用**,无 await。故 TS 三 kind 的每条 await 都在 race 内,`join` 必有界返回。
+  - **结论:加超界兜底是多余防护**,已删。保留新增的 generation 用例(它验证既有协作钩子的真实行为),但注明它证明的是钩子而非兜底。
+  - **审计价值**:这是"跨语言对齐"最容易犯的错——看到 Py/Rust 有某行、TS 没有就判缺失,而实际是两边的**驱动模型不同**(Rust 靠 `tokio::select!`,TS 靠每点 race,Python 无 race 故真需要上界)。后续跨语言 diff 必须先问"这个保证由哪一层提供"。
+- **R4 = 验收缺口**:`turnId + queue=preserve` 组合无入库测试;`append` 写失败原子性无仓库测试;"按原接纳顺序晋升"无断言;`test_s2.py` 的 `_attempt_history` 在 224/235 行**逐字重复**(后定义覆盖前者)。
+- **R5 = E1(c) 在 TS/Rust 的对应修复**(qwen 的 U1 发现,主代核实):TS `recover` 的 `stopPreservesQueue(requestId)` 与 Rust `coord.rs` 的 `by_stop.is_some() && ...` 同形,都要求 stop 点名**正在收尾的**输入;E1(c) 形态(stop 点名 r1、收尾 r2)下两者都会丢弃保留队列。**TS 现有测试 `s2.test.ts:451-454` 把 `discarded/result-unknown` 钉成了期望值——那是错误行为,须连测试一起改。** Python 已由 R1 修正;TS/Rust 待派。
+- **R6 = AGENTS.md 门禁命令缺陷**(qwen 实测,主代复现):`cd typescript && npm test` 在默认 PATH(Node **v22.12.0**)下 **59 pass / 32 fail**,原因是 `src/storage/lock.ts` 用 `node:sqlite`(Node 24+ 内置),而 `package.json` 的 `"test": "npm run build && node --test dist/test/*.test.js"` 不带 flag。必须 `PATH=/opt/homebrew/bin:$PATH`(Node **v26.12.1**)才全绿。**这是文档缺陷**:AGENTS.md 写的验收入口在本机默认环境是红的,会被误读为代码回归。待修 AGENTS.md 或 package.json。
+
+**B. 判定"不用改"(已反证,不得加防护)**
+
+- **preserve 读侧点名差异**(opus/qwen 的 C3):TS `stopPreservesQueue` 要求点名本输入,Py/Rust 只看字段。
+  - 我**先判"不可达、不加防护"**——理由是只有点名了输入的停止决定才可能写 `queue` 字段。
+  - **该判断被 qwen 证伪(2026-11-04)**:不可达只在 `close_turn` 的**正常终态**路径成立;在**崩溃恢复**路径上,stop 点名 r1 而正在收尾的是 r2 的 turn,`stopAddresses(r2)` 为 false → TS 丢弃保留队列。而 Python 的 R1 修复(`interrupted` 豁免)恰恰在这一路径保留。**两语言行为相反**。
+  - **结论:这不是"加防护",而是 E1(c) 修复在 TS/Rust 的对应物。** 已转为待修项(见 R5)。教训:判断"不可达"必须先枚举**所有**调用路径,不能只看主路径。
+- `keep`/`pending` 的等价变异、Rust 枚举替代运行期校验、`interrupt_and_send` 的 `queued` 位置:均已裁定。
+- C11(loop `scope=current-turn` 保留调度与"取消后不复活"是否冲突):**不冲突**——该句主语是 session 级取消。合同文本缺限定语,属文档补充,不是代码缺陷。
+
+### S2 review 修复闭环(2026-11-04)
+
+| 项 | 语言 | 结果 | 复验 |
+|---|---|---|---|
+| **R1** E1(c) 恢复不得丢弃保留队列 | Python | ✅ `_keeps_queue(session, by_stop, interrupted)` 三分支；`fail_input(..., interrupted=True)` 仅 `recover()` 传 | 主代 418 |
+| **R5** 同上（TS） | TS | ✅ `FinalizeSource='judged'\|'interrupted'`，`stopPreservesQueue(requestId, source)`；**并改掉把错误行为钉成期望值的断言**（原 shape three 断言 `discarded` → 改为 `completed`），另拆出一条"judged 失败仍丢弃"的正方向 | 主代 364 |
+| **R5** 同上（Rust） | Rust | ✅ `Finalize::{Judged, Interrupted}` + `keeps_queue(stop, by_stop, finalize)`；`close_turn` 3 个直接调用点 + 3 个经 `fail_input` 的上游全部核对，仅 `handle::recover` 传 `Interrupted` | 主代 385 |
+| **R2** E3 幂等：append 后立即登记句柄 | Python | ✅ 拆 `_mirror_stop`（纯镜像）；append → 登记 → 镜像。**明确否决"查 journal.records"方案**：与 restore 判据不完全同，会让同进程与跨进程重放行为分叉 | 主代 420 |
+| **R4** 业务失败 vs preserve 的覆盖缺口 | Python | ✅ 走**真实执行链**（provider 抛 `ModelError`）而非白盒直调；精确变异"只把 `return True`"此前存活，现转红 | 主代 420 |
+| **R3** TS 单输入 kind 的 stop-unknown | TS | ✅ **判定无需修复后撤回**（详见上节） | 主代 362 |
+| **R6** AGENTS.md 门禁命令缺陷 | 文档 | ✅ 补 Node ≥24 说明与 `PATH` 前缀；实测默认 Node v22 下 32 项 `ERR_UNKNOWN_BUILTIN_MODULE` 假失败 | 主代复现 |
+
+**三语言终态**：Python **420/257** · TS **364** · Rust **385**，全部主代独立复验绿。
+
+**本轮的两次自我纠正（记入方法论）**：
+1. **"按代码形状对齐"被"按保证对齐"推翻**（R3）：看到 Py/Rust 有某行、TS 没有就判缺失，而实际是驱动模型不同。后续跨语言 diff 必须先问"这个保证由哪一层提供"。
+2. **"不可达"判断被证伪**（preserve 点名差异）：我只枚举了 `close_turn` 的正常终态路径，漏了崩溃恢复路径，导致一度把 E1(c) 的 TS/Rust 副本判为"不需修"。**判断不可达必须枚举所有调用路径**。
+
+**仍未闭合（已登记，非本批）**：过期队首建 turn（Py/Rust，§5.1.1）、TS 无 `maxQueuedInputs`、loop 取消回执形状缺 `cancelRequested`、空闲/未首次提交时取消 loop、steer 与 delegation:136 的合同冲突、`turnId+queue` 组合测试（T2）、`append` 写失败原子性测试（T3）、"按序晋升"断言（T1）、session 文件超 900 行（D-a 触发器已命中，`interrupt_and_send` 落错位置）。
+
+| 项 | 事实 | 处置 |
+|---|---|---|
+| 过期队首建 turn | Py/Rust 晋升前无期限判断(TS 有);违 §5.1.1。**既有违约,preserve 升高可达性** | 独立任务;qwen 指出这在三语言验收里构成"已知未收敛仍交付",须显式登记 |
+| TS 无 `maxQueuedInputs`/`queue-full` | L 系列已登记 | 保持冻结(补它需新增公开 limit + 新错误码) |
+| loop 取消返回 `{sessionId,status:"stopped",cancelRequested:true}` | 三语言一致不返回该形状;现有测试反而钉住了不符形状 | 独立合同-实现对齐项 |
+| 空闲/未首次提交时取消 loop | 三语言都拒绝;合同明写"包括空闲及尚未首次提交时" | 独立行为项 |
+| steer 退化条款 | 与 `conversation-delegation:136`(未消费消息不流入下一主输入)**方向冲突**;steer 未交付故无代码路径 | 根合同内部冲突,待 S5 立项时一并裁定 |
+| **session 文件超 900 行** | Py `session.py` **1058**、TS `session.ts` **1040**,S2 各 +166/+85;`interrupt_and_send` 是**新行为**却落在既有文件,偏离我自己的 D-a 裁决("新行为一律落新文件") | **主代承认偏移**;D-a 拆分是独立的行为保持任务,stop 家族 320 行可整族迁出(Py 应回落至 ~738 行)。排在 S3 之后或与并行实测同批 |
+- **S1 三语言闭环(2026-11-04):基线升至 Python 407/257 · TS 351 · Rust 374,主代独立复验全绿;新基线为 S2 起点**
+
+- 后续顺序(已批):S0.5 session 拆分(触发器制:并行获批时先行/900 行/百行函数/第二状态所有者)→S1 turn 级取消+whenIdle→S2 取消三参数+事务化打断(修 cancel 后不 pump)→S3 时间线接线+分支读路径→S4 records/closure 派生判据+压缩覆盖调查/loop→S0.9 并行原型实测(阈值 1.5×/1.2×)→S5 steer/inject(三轮讨论定落地)→S6/S7 按实测→S8 后台委派;D-b 循环收编 S4 后按三判据
+
+- [ ] F1 generation 最小闭环 — ✅三语言(2026-11-02):Python 7p/TS 9p/✅Rust(116p;design-f5 自查全勾;截断边界更精确) 21p;均自验绿,Rust 交叉 review 派发中
+- [ ] F2 持久化与恢复 — ✅三语言:Python 12p/TS 14p/Rust 29p;Rust 锁=std try_lock(合同级优于任务书方案,采纳)
+- [ ] F3 错误与停止 — ✅三语言:Python 20p/TS 35p/Rust 39p;F4 补:Python 38p✅/TS 42p✅/Rust 87p✅
+- [ ] F4 interactive — ✅Python(38p;取消级联 discarded 按 spec;与 P0 并行合流干净)/ ✅TypeScript(35p;同语义独立实现)/ Rust
+- [ ] F5 工具 — ✅Python(66p;实现完整,汇报步死亡经主代验收:16 工具测试+README 详尽)/ ✅TypeScript(52/52;design-f5 自查表逐条;单批原子/attempt 按 requestRef 两处声明偏离)/ Rust
+- [ ] F6 workflow — ✅Python(80p;checkpoint+requests 缓存)/ ✅TypeScript(94p 全套,21 项 workflow;checkpoint+requests 缓存+隔离 conversation 调查;单批原子使被打断调查不留部分 call 记录)/ ✅Rust(131p;17 场景=Python 14 对齐+3 补强)
+- [x] F7 委派 — ✅三语言:Python 91p/TS 112p(F7b 补 workflow 接线;恢复不续等调查记 L)/Rust 160p
+- [ ] F8 loop — ✅Python(133p;假时钟 14 场景;变异全杀;顺带修 workflow/loop 空 session 重开 corrupt)/ TS / ✅Rust(215p=90 单元+125 集成;`tests/loop.rs` 十七场景=Python 十四对齐+同批持久性/定时接纳授权/执行中 blocked 三条补强,假时钟经 crate 根 `Clock`/`use_clock` 注入;14 项变异杀 13,存活项是 terminal 批的 `stoppedAt` 早退守卫——停止批同批已清 active,该分支按构造不可达的等价变异;next_after 严格晚于收尾、成功/失败/blocked 三路推进调度、轮命名空间、close 撤唤醒、恢复跳过已到点、迟到取最近点、提前到达不接纳、execute 复查、受阻不重试均必红;偏离:Rust `LoopChannel` 暂不声明 `delegation`,见下条 F7b-Rust)
+- [ ] F7b-Rust 同构补强(后续单独任务):workflow/loop 调查作为委派父方的级联闭合与恢复收养,并为 `WorkflowChannel`/`LoopChannel` 增加 `delegation` 声明。现状:Rust 委派只挂在 `InteractiveChannel.delegation`,`WorkflowChannel` 无该字段,`session/workflow.rs` 的闭合不做 child 级联;Python/TS 已先行接线。根因是 F7 的 Rust 遗留,不是 loop 调度的限制。
+- [ ] F9 timeline(合同 design-f9-timeline.md)
+  - [x] F9-1 Python 记录层 ✅(records/timeline.py;165p=141+24;17 守卫变异全杀;归属裁决=seq 集合非窗口,含 A4 反例)
+  - [ ] F9-1 TS 记录层 ✅(见上 F11 节)
+- [x] F9-1 Rust 记录层 ✅(**我误判死亡**:实现在 records/timeline/ 子模块 1149 行 38 文件内测试,15:47-16:10 落盘;我按模块文件 grep 函数名得 0 误判并重派;重派实例拒覆盖、仅 3 处文档校正、280p+12 变异 /tmp 副本验证;A4 反例在 index.rs:198)
+  - 裁决:记录层测试留**文件内**(records 是私有模块,crate 根公开面固定;独立集成测试需公开 records=改公开面契约,另议;既有惯例 checkpoint/loop 同)
+
+  - [x] F9-2 Python ✅(**架构 agent 核验后接受,无人报告**):branches.py 351 行(safe_points/rewind/open_work/has_open_work/_commit/_replayed);3 公开码+capabilities.rewind 按 kind;单批提交/幂等回执/忙时七源/blocked≠收尾;384p+250 subtests
+    - review 记录:原则逐条通过(一个行为/无校验特性/无过度防御/复用记录层/KISS/文档同步);**主代一度误判 _current 无 timeline 情形**,核对测试 782 行后撤回(分支不存在先命中 invalid-branch-id,正确)
+  - [x] F9-2a Rust ✅(Session::safe_points 只读查询;OpenWork 七计数取数函数供 F9-2b 复用;19/19 变异;343p;**item=记录形状裁决已入 design 七之三**)
+  - [x] F9-2b Rust rewind ✅(branch.rs 190 行+5 项;349p;6/6 变异;**review 接受 2026-11-03**:复用 open_work_of/records 层、createdSeq=本提交、整对比较、锁内单快照资格复核、无夹带校验;轻微差登记 A18)
+  - [x] F9-2 TS ✅(session/timeline.ts 384 行+6 项;tsc 干净;324/324;**review 接受 2026-11-03**:检查顺序 kind→操作id→head形状→授权→重放→current→point→busy,同步提交边界,孤儿 attempt 规则与 Python 同构;既有断言变更仅 interactive.test.ts view+capabilities,design-f9 §六裁决在前)
+    - **createdSeq 跨语言修正(2026-11-03 主代直接改,三语言闭环)**:TS records/timeline.ts `checkedBase` 删除 `createdSeq > head.seq` 错误夹逼(只留 `base.seq <= createdSeq`;根合同「B 的 head 仍为 A3」——分叉提交 seq 6 晚于所继承 head seq 3 合法且必然,注释参照 rust checked.rs:183);TS session fork 的 createdSeq 由截点 node seq 改为回执 `commitSeq`(对齐 Python `_commit`/Rust);测试同步(records 删 'created late' 变体、commands 两断言改 receipt.commitSeq);TS+Python 语言 spec 旧条款"`createdSeq` 落在 baseHead 与 head 之间"同步改写;两处 README 措辞同步;tsc+324/324 复验
+  - [ ] F9-3 读路径过滤+continuation 三语言(design-f9 §四;**核实项**:Rust `open_work_of` 只数 `input:` 记录不数 `state.active`,已接纳未落 turn 的活动输入可能漏判忙源,本项落地时核实)
+    - **⏸ 全链冻结(2026-11-03 用户指令)**:用户将给出三层控制架构(Execution `cancel()/whenIdle()` → Delivery `followup()/steer()/inject()` → History `Durable Inbox + Session Event Log + deriveMessages()`),含 turn/step 划分与异步并发推理/工具执行——F9-3a/b/c、F10-2c(step 闭合)、F8.5b(取消三参数/事务化打断,属 Execution Layer)、F10-2 TS/Rust(依赖 History 读路径)全部**停止派发,待完整设计到达后按其重定边界**。已派出的 F9-3a Python 在读题期杀停(仅孤儿 helper 落盘,已清除,390 绿复验);F9-3b-0 journal origins 在动手前杀停(journal.py 零改动)。design-f9 §七之四 归属机制裁决保留为候选输入,新设计若改 History 层(deriveMessages)则按新设计重推
+    - **设计到达时的评估清单**(对照已交付面,逐项可证伪):①`deriveMessages()` 与既有 `message:<cid>:<index>` 物理消息记录的关系——派生视图覆盖还是替换存储形态;若替换,重放/压缩(`closed_range` 消费物理列表)/F9-2 rewind 的"A4 不进入 B"判据如何重表;②turn/step 划分与今天已交付的 turn 记录(`turn:<requestId>` 状态机)及上午 step-closure 裁决的关系——取代、确认还是分层;③Durable Inbox 与已交付 inbox:`<messageId>` 投递记录、F8.5a-P 五段投递(定位→授权→接纳→唤醒→claim)的合并或叠加;④`cancel()/whenIdle()` 与既有 stop 三态(stop-wait/stop-unknown/cancelled)与 `Session.closing` 的映射;⑤异步并发推理/工具执行对单批原子提交边界(F9-2 rewind 的同步无 await 串行边界依赖它)的冲击;⑥followup/steer/inject 三入口与 queue/steer 既有缺口(已知限制里的 steer/interrupt 未实现)的对应
+  - [ ] 补公开码 invalid-branch-id/invalid-head/stale-branch(util/codes)
+- [ ] F10 压缩(合同:08-context-budget §8.5;两层拆分 F10-1 规则/F10-2 触发提交)
+  - [x] F10-1 Python ✅(compaction.py 316 行 23 纯函数;198p=165+33 断言零改;14/14 变异杀;§8.5 承担三分表:选区/校验/记录=本层,重估下降/标记同批/两次尝试=F10-2,替换块投影=F9-3)
+  - [x] F10-1 TS ✅(重派交付:compaction.ts 399 行纯函数;32 项;15/15 变异;与 Python 逐函数对齐;§8.5 承担/未承担清单清晰)
+  - [x] F10-1 Rust ✅三派交付(compaction.rs 665 实现+34 文件内测试;315p=281+34;24 变异 23 杀+1 等价(BTreeSet 序)如实;/tmp 副本协议;estimate_input_tokens 首调用方=A9 半解)
+    - 例外登记:模块 538 代码行>400(纯函数层/单函数<50/先例 checked.rs 539/拆子目录未授权)——纪律首个登记例外
+    - [ ] A17 摘要章节识别三语言分歧(Rust 整行匹配更严,# 与标题分行即拒;Py/TS 正则跨行;方向拒而非纳,保守可接受;统一口径归对齐批)
+- [ ] 事故记录 ✅已定位(他 agent):变异摘除环检测守卫→依赖测试无限循环(97G/104.8G);超时被误读为重跑;中断跳过恢复污染后续。纪律已加「变异测试协议」:隔离副本变异、摘终止类守卫必带 timeout+ulimit、超时=停止信号
+  - [x] F10-2a Python 触发与提交 ✅(core/execution/compaction.py 217 行+6 项;390p;**review 接受 2026-11-03**:复用 F10-1 全部规则函数、无新增校验面/公开码、`_start`(标记+range+摘要请求)与 `_adopt`(adopted+replacement)两个同批提交、采纳前 `input_settled` 复查;接线=round.py:35 单点,README 已如实记录边界)
+    - **已裁决(2026-11-03 用户)**:非"调查分段/checkpoint 边界/接受不压缩"三选一;裁决=workflow/loop 底层与 interactive 共用同一套 turn(episode)/step(模型轮)边界概念,压缩一致。事实链:调查对话单集存活(隔离是 workflow 既有特性)、loop 轮按轮隔离,interactive 主对话跨集累积故可压缩;三 kind 的 turn/step 底层本同构,缺的是 **step 闭合**——episode 内已完成模型轮在后续轮派发时即视为已闭合,可与已终结 turn 同等进入 `closed_range` 覆盖,三 kind 同一规则、无 kind 特判
+  - [ ] F10-2c step 闭合统一(⏸ 冻结,随 F9-3 链待用户三层控制架构;若 History 层重设计则按新设计重推)
+    - 登记:H=0 与保留尾部 B/4 为常量(可配置属 definitions/ 装配层变更);`context-overflow`(服务端返回)走既有模型错误路径,未接压缩链
+  - [ ] F10-2 恢复续做(中断摘要的续采样;Python 先行,等调查闭合边界裁决)
+  - [ ] F10-2 TS/Rust 触发与提交(等各自 execution/session 面空闲)
+- [ ] A13 attempt 持久 finalFields(**三语言同缺**,spec usage-statistics:28 明文"每个 attempt SHALL 保存已观测 usage 和 finalFields";wire 层三语言都产出 finalFields,投影层 Python/TS 都读它,但无写入方)
+  - [x] A13-Python ✅(273p;_observe 折叠 usage 按字段覆盖+finalFields 并集;非空才写;同批天然;7 变异杀;spec 逐句对照)
+- [ ] **A13-P1 裁决修正(实现推翻原裁决,2026-11-03)**:attempt 键合同 = `attempt:<requestRef>:<number>`(spec usage-statistics:62/64-67 重试聚合要求;journal records[id] 后写覆盖使 `attempt:<ref>` 在重试时静默少计,比现状更危险;A13-P1 实例正确停手并还原,273p 基线保持)。number 现三语言硬编码 1(重试循环未实现)=前向合同。
+  - 写侧单点:python session.record_attempt / ts session/interactive.ts / rust session/handle.rs——键由 (reference, attempt.number) 构造,调用方不改。
+  - 读侧:ref=键去前缀后按最后一个 ':' 切;键 number 与 value number 不符→corrupt;UUID/ref 不含 ':'(python util/ids.py)拆分安全,ref 形态变化需再议。
+  - [x] A13-Python 写侧 ✅(2026-11-03 交付并 review 接受:393/255 主代独立复验=基线 390+3;唯一构造点 `session.attempt_key(ref, attempt)`,record_attempt/commit_sample 两写点切换、同批不拆;读点全量排查零受影响(snapshot.parse_attempt_key 键身份读侧**已存在**,usage/activity 经其索引,_pending_attempt/branches._source 前缀相容,restore 不索引 attempt);零断言变更(仅失实 docstring 修正);判别力 3/3。**至此 A13 写侧三语言闭环**(TS=A13-TS1+TS2,Rust=A13-R1,Python=本项);读侧 TS 全有、Python=snapshot 已有、Rust=F11-1 时按合同)
+    - **前置约束登记(重试循环实施时必办,本项观察)**:compaction `_sample` 以同一 `summary_ref`+硬编码 number 1 重试两次 → journal 同 id 多行互相覆盖(pending,failed,pending,failed)。重试循环引入时 number 必须递增(每次尝试换 number 或换 ref),否则按 number 聚合的 usage 语义不成立
+  - [ ] A13-P1-Python 剩余:request 键身份——`request:<ref>` 键已含身份,但 snapshot 现按 `value.requestRef` 索引而 build_request 不写该字段 → 真实链路 corrupt(仅手工夹具自洽);补写该字段或改按键索引;A13-P2(读取边界)已由 snapshot.parse_attempt_key 覆盖
+  - [x] A13-TS1 ✅(records/attempt.ts 唯一构造点+parseAttemptKey+混键裁决(新键优先/旧 pending 取代/双终态分歧 corrupt);interactive.ts 写新键;usage/activity 适配;251p;恢复路径核对通过)
+  - [x] A13-TS2 ✅(2026-11-03 交付并 review 接受:session.ts 三处+workflow.ts commitSample 切 `attemptKey(ref, number)`,同批不拆;`recordAttempt` 入参类型收紧为 `AttemptRecord`(唯一调用方本就传该类型,非校验特性);3 新测试+delegation 测试补键断言;判别力自测 4 红其余绿;tsc 干净+327/327(基线 324);授权的断言变更条款未动用;records README/attempt.ts 头注释的过时兼容表述已由主代同步)
+  - [x] A13-R1 ✅(2026-11-03 交付并 review 接受:351/351 主代独立复验=基线 349+2;**范围偏离已追认**——任务书只点名 handle.rs,coder rg 排查出第二写点 `stop.rs::record_attempt`(interactive/generation/调查/委派全部 attempt 写入的单点),两处同批切换,理由正确=单改会裂旧 pending+新 succeeded 正是本门禁防的形态;读点 2 处(record_stop_unknown 前缀扫描原样回写、open_work_of 前缀计数)零改动相容并经 reopen→safe_points/rewind-busy 端到端验证;3 处合成夹具键字面量按裁决换新形状,零断言失败;2 新测试(键形态+恢复身份);F11-1 未交付故读侧合同不实现,边界如实登记)
+  - [ ] A16 冻结 request 记录写入 purpose(usage._groups 按 purpose 分组而真实 request 无该字段→corrupt;purpose 取值表:interactive-turn/investigation/generation/loop-round/child-<kind>;写面 core/model/request.py+各执行调用点;spec 逐字段确认的 scope 依赖)
+  - [ ] A14(三语言;TS 侧 ✅ foldUsage 事件级 invalid-usage:261p;仅约束最终值,临时分量超限合法;两道检查不重复已测;Python/Rust 单点待派)
+  - [x] A15-Python ✅(290p;_carry 异常携观测快照+failed_attempt(cause) 同规则折叠;三执行调用点实参延伸;spec:62 口径=observed 含失败 attempt,surface 无需适配;7/7 变异+1 不可达变异如实标注)
+    - 口径修正(接受 coder 的 spec 核对):失败**不新增确认但保留事件已确认字段**(spec:38-39 与 TS 一致),非空才写键——我原判"失败不写 finalFields"会丢协议确认,已纠正
+  - [ ] A15-P2 两条遗留路径(delegation ask 与 stop-unknown/cancelled 仍丢计量;需各自 owner 释放后接线:F8.5a-1 续派交付后 delegation/message.py;session.record_stop_unknown 需 session 空闲)
+  - [x] A15-TS ✅(279p;observed 提升到 runAttempt+terminal WeakMap 键定;8 处实参接线(授权);spec 口径与 Python 同修正;5/5 变异;surface 无需适配)
+  - [x] A15-TS2 ✅(**派遣前提被实现纠正**:accept 顺序是两语言共同规则,真分叉在 runTools 无工具面分支(TS 记 failed vs Py/Rust 记 succeeded+turn failed);已修并实测三语言对照;315p;3/3 变异)
+  - **三语言不变量(入册)**:attempt 终态=该次调用的协议/结构有效性(core/model 构造表达);业务接受判断(完成合同/toolCalls 可派发性)属 turn 层,不改写 attempt 终态。结构校验失败→failed/invalid-stream;截断/无 toolCalls/无工具面→succeeded attempt+turn failed。后续实现与 review 以此为判据
+  - [ ] A15-TS3/P2 同源遗留:recordStopUnknown 派生收尾不带计量(pending 从不带 usage)+ generation/workflow 直接请求取消停 pending 无终态——两语言同族,需 session 释放后各一单点
+  - [ ] A15 失败/取消/截断 attempt 保留已观测计量(spec:62;failed_attempt 现无 usage/finalFields;三语言同)
+  - [x] A13-P2 裁决:records 层**不建** attempt 校验器(无调用方=死代码,YAGNI);读取边界已足:surface/usage._final 对非 list/非 str/无观测名一律 corrupt-session,5 坏形状测试钉住;写入侧形态由 wire 归一保证。restore 接线待 records 出现 attempt 形状模块时再议
+  - [x] A13-TS ✅(251p=220+11+他路20;observe 折叠 usage 事件+Set 确认;succeededAttempt 写 finalFields;7 调用点全覆盖无需改调用方;4/4 变异;一处断言变更=修正固化旧错误行为的测试,认可)
+  - [ ] A13-Rust:同(等 Rust 空位:records/ 与 core/model 均被在途占用风险)
+- [ ] A10-0 根 spec 补句:事实读取归属=同 submission 树(含委派后代)内可读、跨 submission 拒绝
+- [ ] F11 surface 观察(F11-1 投影纯函数 / F11-2 watch+session 公开方法接线)
+  - [x] F11-1 Python ✅(surface/{activity,facts,usage}.py 纯函数;240p)
+  - [x] F11-1b Python ✅(views.history_page/message_page 共享 _bounds;260p;9/9 变异杀;分页差异登记 L-2)
+  - [x] F11-1 TS ✅(surface/{activity,facts,usage}.ts 872 行;220p=194+26;5/5 变异;字段对照表:缺 purpose/owner 与 finalFields→A13/记录层缺口已裁决)
+  - [x] 语言层 spec 重建-Python ✅(24R/47S,openspec validate --strict 过;31 旧条款逐条判断表(迁1/改写22/删8/新增2);A2 条款在;config.yaml 精简版已恢复(旧架构描述不回抄))
+- [ ] F11 surface 观察 — 三语言
+- [ ] F12 权限完整化 — 三语言
+## P0 修复批(Python F1+F2 review 实测复现;TS/Rust F2 同构风险,各自在途特性后接)
+
+- [x] Python P0(GO):✅(38p 含 7 回归;变异验证;owner 入持久 record)①卷锁绑定 close 语义+closed 后 create 拒绝 ②journal 写失败置 faulted 拒后续 append ③尾行缺 \n 先尝试完整解析,成功补 \n 保留(已提交终态不得丢失重跑)④registry key=(channel,sessionId)+principal 归属核对。附回归四条。
+- [x] TS P0 ✅(42/42;四项全修;判别力 7/7)
+- [x] Rust P0 ✅(53p;3 项修复+1 项所有权免疫;owner 契约实打印比对)
+- [ ] P1 批(随 F5 前):recover 谎报成功/回放形状校验(KeyError→corrupt-session)/attempt 先登记后发送/internal-error 落盘/close 兜底 finally/cancel 无界等待/预算检查/invalid-limits 码
+
+## Python P0 第二批(F5/F6 review;F7 在途,写入面避开 session/ 与 delegation)
+
+- [ ] P0-A 轮内停止优先:迟到模型结果越过已存停止仍派发工具(interactive._after_result)/迟到 end 覆盖 cancelled 调查(workflow.investigation)/迟到 end 留永久悬空 toolCalls 污染后续 wire——三处统一前置 settled 复查+迟到路径走 closure 收尾;补 swallow_cancel 工具侧断言(变异缺口:删守卫 0 红)
+- [ ] P0-B 授权-执行一致:授权看 rawArguments、执行用 parse 后值(值级策略绕过;对归档实现的回归)→ 授权改用 prepared(python_old 形态)
+- [ ] P0-C 参数唯一持久(违反 spec 200-520KB 场景):超大 rawArguments 在 assistant 消息/call 记录去重(>64KB 走 artifact 引用,唯一一份);执行后 record-too-large 炸掉为不可接受
+- [x] P1 第二批(F8 前)✅(Python,2026-11-03,`tests/test_p1b.py` 19 项回归+17/17 变异杀死;全量 119 passed):read_artifact 单次授权(unknown→blocked 不误译为 failed)+sources 取产生该证据的工具+资源侧只认本 conversation 自有引用/证据读取带 sources/不可前进分片按字符边界对齐或明确报错/save-finish 复查停止期限授权/request 崩溃窗口(attempt 与稳定 key 缓存同批)/workflow 事实读取归属绑定本 submission 树/内联放大补可读 artifactRef/end 补 evidence+interactive end 经 `read_output` 校验/error.message(含委派回执)/workflow 预算 `limits.maxModelCalls`|`maxToolCalls`→failed/model-limit|tool-limit
+
+## TS P0/P1 修复批(review F2-F4;F5 交付后立即派,一个任务合并)
+
+- [x] P0-1 卷锁崩溃回收:改用 typescript_old 已验证形态(node:sqlite BEGIN EXCLUSIVE 锁文件;engines>=24 内置)——O_EXCL 方案违反根 spec"OS 回收进程锁",review 实测 SIGKILL 后锁死 ✅(子进程 SIGKILL 实测回归 `test/p0-regressions.test.ts`;同进程 owners 集合拒绝重复取得)
+- [x] P0-2 interactive drive 兜底:对齐 generation(内存兜底+落盘语义,消除 unhandledRejection 进程退出) ✅(turn 驱动壳先落盘再内存兜底,`test/p1-fixes.test.ts` storage-failed 回归)
+- [x] P0-3 套件红与文档计数(F5 交付时接管:全绿+README 计数修正+导出面 6 个) ✅(73 项全绿;导出面恰 6 个;storage/session/server/definitions/test/README 与 typescript/README 已同步)
+- [x] P1-1~8:stop.requestId+恢复收尾/回放形状校验(含 id-mismatch TypeError)/attempt 先登记(P1-3,含 stop-unknown)/internal-error 落盘/interactive 先 append 后登记 Submission/maxOutputTokens min/maxToolCalls 声明拒绝(fd 泄漏= P1-8 _close_quietly 等价) ✅(`test/p1-fixes.test.ts` 20 项 + 既有套件断言更新;P1-6 min 为既有行为补回归;P1-7 TS 已消费限额,仅补 generation 侧 invalid-limits 拒绝;附带修复 Journal.append 回填 records 对齐 python)
+- [ ] L 系列登记:分页形状(消息 items/cursor、turnId、错误码)进 A 批统一;view 状态词汇(running vs accepted);queue-full/maxQueuedInputs;blocked resume;双写窗口(共享 spec 缺口,三语言同)——Python 侧落后:分页 limit 上限、cursor 边界
+
+## Rust P0/P1 修复批 ✅(178p;5 P0+P1+B1/B4 全修;变异 M1/M2 复验红;探针 12/15 转红;剩 workflow tool_facts 授权带 sources 归 A 对齐批)
+
+- [ ] R-P0:①授权看 raw→改 prepared(Python P0-B 形态)②调查 commit_candidate 加 status 守卫③停止窗口 batch:per-call 执行前 settled 复查+open_running 幂等守卫(已非 running 不写)+stranded closures 补救+end 终态不丢弃④child commit_completed 加 working 守卫⑤参数唯一持久(64KB ref 化+派发前 1MiB 预检,对齐 Python P0-C)
+- [ ] R-P1 八项:read_artifact sources/归属绑定/字符边界分片/save-finish 复查/request 同批/内联放大 artifactRef/end evidence/error.message;B1 workflow limits;B4 attempt 先登记;B2/B3 登记(ToolContext 字段/replay 消费,归 F12)
+- [ ] 变异存活补负控:M1 publish_terminal 守卫/M2 commit 守卫(迟到结果路径测试)
+- [x] Python 第三轮 ✅(141p;8 变异全杀;补抓 conversation_create 冷重放 corrupt 洞):授权窗口内 per-call settled 复查(_after_result 进 batch 前不解授权窗口;execute 前复查)+child complete working 守卫+调查授权窗口同族——等 TS review 结果合并派
+- [ ] 附带:Rust README 执行链顺序描述同步(P0-1 修复时)
+
+## TS P0/P1 第二批(F5-F7 review;P0-1 裁决:保持单批原子,提前退出路径先提交已产生 changes 再 settle)
+
+- [ ] TS-P0-1:batch.ts runOne/endBatch 的 null(blocked)与提前退出分支先 chain.commit(draft.changes) 再 settle——批内已执行调用的 call 记录/回执/assistant 消息不得丢失;修正 test/tools.test.ts:219 反向固化断言;补变异负控(M3 停止约束判别测试)
+- [x] TS-P1-6 ✅(workflow 事实读取归属绑定 ownTurn+sources;3 项新测试+反例证明;核验通过)
+- [ ] TS-P1 其余五项:①授权传 prepared(非 raw 字符串)②parse 产物二次 schema 校验③参数唯一持久(>64KB 引用化;200/490/520KB 三场景必须完成——spec 明文)④parse 放大上限(派发前 tool-arguments-too-large 拒绝)⑤read_artifact 归属绑定+sources⑥workflow 事实读取归属绑定+sources+有界
+- [ ] TS 落后项:end 补 evidence/interactive readOutput/内联放大 artifactRef/request 同批/save-finish 期限复查/workflow limits(maxModelCalls/maxToolCalls)/investigation maxToolCalls/read_artifact schema 与实现对齐/不可前进分片
+- [ ] TS M3 负控:stopSignal 永不 resolve 应有测试判别(工具执行受停止约束)
+
+## Rust 补:委派创建路径停止复查(Python 第三轮交接发现)
+
+- [ ] Rust delegation::run_tool / child::create 缺 input_settled 复查(其 drive 循环有,创建路径无):停止后 conversation_create 仍派发→留 working child+驱动任务→冷重放 adopt_children 失败→corrupt-session 永久不可重开。Python 已在 tool/batch.rs owner 侧修(delegation 路由复查),Rust 同族待补(rust/src/core/conversation/delegation/tools.rs 或 batch.rs 派发前)。
+- [ ] 探针技巧传递:authorize 同步回调无法阻塞→用"park 且吞取消的 host execute"等价构造停止窗口(Python 第三轮实证;TS/Rust review 复用)。
+
+## TS 细粒度债务队列(每项一个 subagent;review F5-F7 拆出)
+
+- [x] TS-2 workflow 事实读取归属+sources(context.ts ownTurn;3 测试+反例证明;核验通过)
+- [x] TS-8 end 补 evidence(**核验发现已由被终止的大任务落地**:batch.ts completeEnd 调 storeEvidence,超限 artifact;end.ts 无需改;3 测试+负向对照)
+- [x] TS-6 分片字符边界(已实现:evidence.ts 双向 0xc0/0x80 回退)
+- [x] TS-9 内联放大补 artifactRef(已实现:projection.ts materialize)
+- [x] TS-10 request attempt 与缓存同批(已实现:port.commitSample)
+- [x] TS-12 workflow limits(已实现:INVESTIGATION_LIMITS + round.ts model-limit)
+- [x] TS-13 interactive readOutput(已实现:INPUT_KEYS 含 readOutput)
+- [x] TS-1 ✅(核验:授权传 prepared 对象 284/481 行、parse 二次 schema、oversizedPrepared 派发前拒;本次补派发前 settled 复查+负向对照;**TS 全量收敛 154/154**)
+- [x] TS-11 save/finish 复查(**核验:admissible() 三项已就位,与 Python _admissible/Rust admissible 三语言同形**;本任务贡献=6 项回归+负向对照 1pass/5fail+文档;context.ts 字节未改)
+- [ ] TS-3 参数 >64KB 引用化核验(argumentsRef 已在 arguments.ts;需核验+补 200/490/520KB 三场景测试)
+- [x] TS-5 ✅(核验:scopeOf 返回 null→dispatch 不发授权,归属核对确在授权前;3 新测试;TS 全量 183/183)
+- [x] F9-1 TS 记录层 ✅(records/timeline.ts 348 行;26 项含 A4 反例;22 守卫变异全杀;183/183;seqs 集合判据注释明确优于 Python 版)
+- [ ] **裁决 A12(授权问询顺序,三语言不一致)**:read_artifact 不可寻址 ref 时——TS 与 TS-2/workflow 事实读取一致(先归属→不发授权问询→artifact-not-found);Python/Rust 的 read_artifact 是先授权→资源侧拒绝(多一次宿主问询)。**注意 Python 自身两条路径就不一致**(_owned_call 先归属,read_artifact 先授权)。裁决:TS 顺序更优(不给宿主探测存在性的机会),**F12 权限批统一 Python/Rust 向 TS 对齐**;因属宿主可见面(授权问询次数),统一时在 session-service 或 tool-conversations 补一句"不可寻址引用不发起授权问询"。当前三语言各自自洽、测试全绿,不阻塞功能。
+- [x] ~~TS-14 深度防御~~ **砍掉(2026-11-03 用户指令:禁止自我幻想的攻击面)**:spec 的伪造场景全指模型伪造调用;session-service:224 卷单进程独占 + 01-system"进程内模块属可信部署代码"——写入自己 journal 需先持有卷锁=已在信任边界内。TS-2 的读取面归属校验(spec tool-conversations:42 明文)已足够。
+- [ ] A11 TS ownTurn 依赖"workflow 调查不写 turn: 记录"的偏离;三语言 turn 归属表达统一(对齐批)
+
+> 盘点结论(2026-11-03):被终止的"TS P0/P1 第二批"大任务在 kill 前已落地 TS-3/6/8/9/10/12/13 七项(batch.ts 574 行、arguments.ts argumentsRef、projection.ts materialize、workflowChannel INVESTIGATION_LIMITS、interactiveChannel readOutput)。**教训**:大任务虽违规,但其已落地产出可用;终止后必须盘点真实状态再派发,否则会重复劳动。本次盘点用精确 grep(函数名/常量名)而非粗粒度词。
+
+## 冻结清单(1.0 后打磨,2026-11-03 用户二次纠偏;不派不发)
+
+- A8 残留:点段/重复斜杠组合分叉、host 位 <>^| 与 U+00A8 等分叉、NaN 序列化(TS/Rust 静默 null vs Python 拒;冻结 payload 不可达,宿主 toModel 面真可达但非阻塞)
+- A17 摘要章节识别三语言口径(Rust 整行更严;保守方向,不阻塞)
+- L 剩余:队列满语义、blocked resume、双写窗口
+- A11 turn 归属表达统一(TS ownTurn 依赖调查不写 turn 记录;A10-1 交付后复核)
+- Rust read_artifact sources(A10-2):workflow/child 面恒空——**复核**:是否阻塞 F11 facts?若阻塞则解冻
+
+## 跨语言对齐债务(review 裁决,随 F12 或专门对齐批处理)
+
+- [ ] A18 rewind 面轻微差(F9-2b/TS F9-2 review,2026-11-03):Rust `operationId` 只拒空(`invalid-input`)vs Py/TS 正则(`invalid-request-id`);Rust 回执不持久化 `expectedHead`(replay 以 `from` 整对等价比较——首次成功时两者恒等,语义等价)。公开错误码差一处+内部记录形状差一处,低影响不阻塞,对齐批统一
+
+- [x] A1 ✅(TS redirect:'manual',3xx→invalid-request 不可重试,与 Py/Rust 逐条一致;6 新测试+判别力;194/194;其余分类核对:仅两处不可达分叉报告未修(NaN 序列化、baseUrl 裸 TypeError 逃出)→并入 A8)
+- [ ] A2(时间戳声明)→ **依赖语言层 spec 重建**:重写中三语言 openspec/ 被整体删除(git D 状态)尚未重建,A2 那句话随重建写入(见下条)
+- [ ] A3(观察) lone surrogate:TS 落盘 \\uDXXX 转义 vs Python invalid-json;A4 clone NaN 静默 null;A5 protocol 流健壮性 4 处(delta 原始类型/null 元素/错误体首 chunk/空 blocks)——F4+ 消费者出现时对齐
+- [ ] A7(Rust review) 宿主回调 panic 的跨语言差:code 一律 internal-error(Python 为 invalid-output/invalid-credential)且 panic 终态持久化(Python 仅内存)——裁决方向:panic 落盘与否三语言对齐,F12 批
+- [ ] A8(Rust review) 装配校验差:浮点限额(Rust 接受 8192.0/Python 拒)、baseUrl 校验器(urlsplit vs url::Url)、wire 浮点 index——并入 A5 同批对齐
+- [x] A10-Rust ✅(273 绿;先归属后授权;declared_sources 按全部可派发工具面;4 变异全杀;interactive 侧无同缺口已核实)
+- [ ] A10-3 Python **已验证待解禁**(重派实例在 session.py 占用处正确停手;diff 9 行+3 测试已在 /tmp 红→绿验证 263p;F8.5a-1 交付后三步应用,无新决策)
+  - 裁决(sources 解析口径,纠正任务书错误):三语言为**首个匹配**(channel 工具→命名配置→委派目标),**非并集**;`conversation_sources`(artifact 读取面)的并集是另一套约定,勿混。后续实现者照此,不得加并集。
+  - 文档落点:session/README.md:11(已超前声明"含委派配置工具",落地后措辞压实);core/tool/README 不动。
+  - 复现证据:修复前父级 read 授权 `sources: []`,修复后 `["private"]`。
+- [ ] A10-2 Rust:read_artifact 在 workflow/loop 调查与 child 对话 sources 恒 [](conversation_sources 遍历 session.tools() 而流程面为空)→ 改用 declared_sources 并集(core/tool/batch.rs;排队)
+- [ ] A10-1 TS:ownTurn 拒委派 child 的 call(裁决:同 submission 树内可读)→ F12/对齐批改 context.ts ownTurn 扩展 investigations+delegation 树
+- [ ] A10-0 根 spec 补一句:事实读取归属=同 submission 树(含其委派后代)内可读、跨 submission 拒绝(tool-conversations 或 session-service)
+- [ ] A9(Rust review) estimate_input_tokens dead_code reason 过时(F2 落地仍无调用方)——F10 接线或移除
+- [ ] A6(观察) 测试缺口对称补:readOutput 第二参、prompts 资产缺失、execute 拒绝路径终态断言、TS replacer 直测
+
+## 语言层合同重建(2026-11-03 发现:重写删除了三语言 openspec/,AGENTS.md 要求每语言定义实现约束)
+
+- [ ] 三语言 openspec/ 重建:python/typescript/rust 各建 openspec/specs/native-runtime/spec.md,从**旧树(git show HEAD:python/openspec/specs/native-runtime/spec.md 等)**迁移仍然成立的实现约束条款,按新树结构改写;删除已过时条款(如 HTTP 交付、旧 core.py 路径);写入 A2 时间戳 Requirement。迁移逐条判断"仍成立/已过时/需改写",不留僵尸条款。
+- [ ] 三语言 openspec/changes/ 目录重建(空,供后续语言级 change)
+
+- [ ] 收尾:根 README 版本表/实现矩阵更新;`*_old` 处置(保留参考或删除,届时定);分发包外消费验证;归档

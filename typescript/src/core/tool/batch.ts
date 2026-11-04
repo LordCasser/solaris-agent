@@ -1,0 +1,682 @@
+/** Tool batch execution: end-exclusive validation, serial dispatch, paired receipts.
+
+    Per call the chain is fixed: parse+schema first (over the raw value and
+    again over the `parse` result), then an evidence read resolves its
+    reference against this conversation's own material, then authorization sees
+    exactly that prepared value, then the saved stop is re-read once more before
+    dispatch, and only then execution runs that same value — what was authorized
+    is what runs, a parse failure or an unaddressable reference stays before
+    authorization, and a stop that landed while an earlier call awaited leaves
+    this call unexecuted.
+
+    Where the batch's facts commit follows the replay tier of the tool. A batch
+    of `replay: "safe"` tools holds the atomic commit: its assistant
+    declaration, every call record and every receipt land in one journal
+    batch, and a crash before that leaves nothing behind — recovery may run
+    the whole batch again. A call whose tool declares `replay: "unsafe"` (the
+    default: its external effect must not quietly repeat) persists a running
+    dispatch marker ahead of its own dispatch; that commit also carries the
+    assistant declaration and every fact the batch already produced, because a
+    durable declaration cannot leave a call with no record at all. A crash
+    inside an unsafe dispatch then reopens as "dispatched, outcome
+    unconfirmed" and closes through recovery as `failed`/`result-unknown` —
+    05-conversations §5.5 — instead of reading the external action as one that
+    never happened.
+
+    An early exit — an undecided
+    authorization or the turn's stop signal — commits what the batch already
+    produced *before* it settles, because external actions already happened and
+    the persistence layer must not read as if they never did.
+
+    A batch holding a coordination call cannot wait for that boundary: the call
+    may suspend on a wait, so the declaration commits ahead of dispatch together
+    with a running marker for every call the batch names. A crash in between then
+    replays as declared-but-unconfirmed and closes through recovery, never as a
+    declaration whose calls have no record at all. */
+import type { ToolAccess, ToolContext, ToolDefinition } from '../../definitions/tool.js';
+import { COORDINATION_TOOL_NAMES } from '../../definitions/tool.js';
+import { ServiceError } from '../../errors/serviceError.js';
+import type { ModelToolCall } from '../../llm/types.js';
+import type { Change } from '../../storage/journal.js';
+import { isJsonObject } from '../../util/json.js';
+import { now } from '../../util/time.js';
+import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
+import { messageChange } from '../conversation/conversation.js';
+import { COORDINATION_TOOLS } from '../conversation/delegation/specs.js';
+import type { TurnOutcome } from '../conversation/turn.js';
+import { oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
+import { MAX_READ_BYTES, readArtifact, storeEvidence } from './evidence.js';
+import type { ArtifactPage } from './evidence.js';
+import { boundedText, errorContent, projectedContent } from './projection.js';
+import { assistantToolCallsMessage, callChange, callsAlreadyClosed, newCallRef, toolReceiptMessage } from './records.js';
+import type { CallEvidence, CallRecord } from './records.js';
+
+/** Everything the batch runner needs from the owning turn and its session. */
+export type ToolChain = {
+  readonly definitions: ReadonlyMap<string, ToolDefinition>;
+  readonly registry: ReadonlyMap<string, ToolDefinition>;
+  readonly maxToolCalls?: number;
+  readonly artifactsDir: string;
+  readonly records: ReadonlyMap<string, unknown>;
+  readonly turnId: string;
+  readonly requestId: string;
+  /** The owning conversation id; absent means the main conversation. */
+  readonly conversationId?: string;
+  /** The supervised-conversation port of a delegation-enabled channel. */
+  coordination?: CoordinationChain;
+  /** Gate one completion candidate; false keeps the loop running. */
+  readyToFinish?: () => Promise<boolean>;
+  /** Validate one end candidate; absent keeps the tool's own object check. */
+  endValidate?(prepared: unknown): unknown;
+  /** This conversation's own committed history. */
+  messages(): readonly ConversationMessage[];
+  /** Decide one dispatch or evidence read on the facts it actually carries. */
+  authorize(action: ToolAction): boolean | null;
+  commit(changes: readonly Change[]): void;
+  settle(outcome: TurnOutcome): void;
+};
+
+/** The authorization fact of one tool action: what runs, and its material scope.
+
+    `tool.arguments` is the prepared value the dispatch actually uses, so the
+    host decides on what will run rather than on the model's raw string. */
+export type ToolAction = {
+  action: 'execute' | 'read';
+  tool: { name: string; arguments: unknown };
+  sources: readonly string[];
+};
+
+/** One coordination system call, run inside its owning conversation. */
+export type CoordinationChain = {
+  run(entry: ToolCallEntry): Promise<CoordinationOutcome>;
+};
+
+/** What one coordination handler hands back to the tool batch.
+
+    `staged` entries — a created child, an accepted inbox message — commit
+    atomically with the call record and its receipt; `start` runs once that
+    batch is durable (the child drive). */
+export type CoordinationOutcome = {
+  value: unknown;
+  prepared: unknown;
+  staged: readonly Change[];
+  start?: () => void;
+};
+
+/** The driving decision after one batch: end the turn, or request the model again. */
+export type BatchOutcome = { done: boolean; used: number };
+
+/** What one call of the batch decided for the rest of it. */
+type CallFlow = 'next' | 'blocked' | 'stopped';
+
+type Batch = { draft: Draft; entries: ToolCallEntry[] };
+type Draft = { changes: Change[]; index: number };
+type ExecutionResult = { value: unknown } | { failure: unknown };
+type ExecutionOutcome = { stopped: true } | ExecutionResult;
+
+/** The material scope one dispatch authorizes against. */
+type Scope = { action: 'execute' | 'read'; sources: readonly string[] };
+
+/** The receipt text of one refused oversized-argument call. */
+const TOO_LARGE = 'arguments exceed the persisted bound';
+
+/** The stop signal abandoned this call; its external outcome is unconfirmed. */
+const ABANDONED = new Error('stopped before the outcome was confirmed');
+
+/** Failures that belong to the whole input or the storage itself; they
+    propagate past the per-call receipt boundary instead of becoming one. */
+const PASSTHROUGH: readonly string[] = [
+  'deadline',
+  'authorization-unavailable',
+  'corrupt-session',
+  'storage-failed',
+  'session-closed',
+  'invalid-change',
+  'invalid-json',
+  'record-too-large',
+  'cancelled',
+];
+
+/** Execute one model tool-call batch serially, in the model's order. */
+export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], used: number): Promise<BatchOutcome> {
+  const total = used + calls.length;
+  if (chain.maxToolCalls !== undefined && total > chain.maxToolCalls) {
+    chain.settle({ status: 'failed', code: 'tool-limit' });
+    return { done: true, used };
+  }
+  const batch = begin(chain, calls);
+  if (calls.length > 1 && calls.some(call => call.name === 'end')) {
+    for (const entry of batch.entries) refuse(chain, batch.draft, entry, 'invalid-batch', 'end must be called alone');
+    flush(chain, batch.draft);
+    return { done: false, used: total };
+  }
+  if (batch.entries.length === 1 && batch.entries[0].name === 'end') return await endBatch(chain, batch, total);
+  // A coordination call may suspend the batch, so its model declaration
+  // persists before the first call runs: an interrupted wait stays paired.
+  if (chain.coordination !== undefined && calls.some(call => COORDINATION_TOOL_NAMES.includes(call.name))) {
+    declareRunning(chain, batch);
+    flush(chain, batch.draft);
+  }
+  for (const [at, entry] of batch.entries.entries()) {
+    const flow = await runOne(chain, signal, batch.draft, entry);
+    if (flow !== 'next') return exitEarly(chain, batch, at, flow, total);
+  }
+  flush(chain, batch.draft);
+  return { done: false, used: total };
+}
+
+/** Commit one batch's produced facts, unless another batch already closed them.
+
+    A stop or cancel batch may close this batch's calls while it is in flight;
+    such a call keeps the state that batch gave it, so a late commit skips
+    instead of rewriting or duplicating its record and receipt. Under the
+    single-batch-atomic declaration this is the only race window, and skipping
+    it keeps the history pairable instead of corrupting the message indices. */
+function flush(chain: ToolChain, draft: Draft): void {
+  if (draft.changes.length === 0) return;
+  if (!callsAlreadyClosed(chain.records, draft.changes)) chain.commit(draft.changes);
+  draft.changes = [];
+}
+
+/** Pair one early exit's open calls, commit the produced facts, then settle.
+
+    The already-executed calls of this batch happened externally, so their
+    records and receipts commit before the settling terminal instead of being
+    dropped with the draft; a stop needs no settle, the stop side owns it. */
+function exitEarly(chain: ToolChain, batch: Batch, at: number, flow: 'blocked' | 'stopped', used: number): BatchOutcome {
+  closeRemaining(chain, batch.draft, batch.entries, at, flow);
+  flush(chain, batch.draft);
+  if (flow === 'blocked') chain.settle({ status: 'blocked', code: 'authorization-unavailable' });
+  return { done: true, used };
+}
+
+/** Pair every call this early exit never reached.
+
+    The exiting call already paired itself — a blocked one as not-executed
+    (it never dispatched), a stopped one either as not-executed (the saved stop
+    landed before its dispatch) or as failed (its outcome is unknown).
+    But the declared assistant message names the whole batch, so each call
+    after it still needs a receipt to keep the history pairable. */
+function closeRemaining(chain: ToolChain, draft: Draft, entries: readonly ToolCallEntry[], at: number, flow: 'blocked' | 'stopped'): void {
+  const code = flow === 'stopped' ? 'cancelled' : 'authorization-unavailable';
+  const message = flow === 'stopped' ? 'the batch was stopped before this call ran' : 'execution undecided';
+  for (const entry of entries.slice(at + 1)) refuse(chain, draft, entry, code, message);
+}
+
+/** One started batch: the persisted assistant declaration and its stable call refs. */
+function begin(chain: ToolChain, calls: readonly ModelToolCall[]): Batch {
+  const entries = calls.map(call => ({ callRef: newCallRef(), id: call.id, name: call.name, arguments: call.arguments }));
+  const message = assistantToolCallsMessage(chain.messages().length, declared(chain, entries), now(), chain.requestId, chain.turnId);
+  return { draft: { changes: [messageChange(message, chain.conversationId)], index: message.index + 1 }, entries };
+}
+
+/** Mark every call of a batch that commits its declaration ahead of dispatch.
+
+    A batch holding a coordination call persists its declaration before the
+    first call runs, so each declared call is marked in that same commit: a
+    crash before the batch's own flush then replays as "declared, dispatch
+    unconfirmed" and closes through the recovery path as `result-unknown`,
+    instead of leaving a declaration whose calls have no record at all. Replay
+    reads that recordless shape as damage, because no receipt can ever pair it.
+
+    The marker carries no prepared snapshot: parse has not run yet. That is the
+    same state a refusal before parse persists, and it is what separates this
+    marker from an admitted coordination wait — `admitCall` persists the parsed
+    wait, and only such an admission is resumed after a restart. */
+function declareRunning(chain: ToolChain, batch: Batch): void {
+  for (const entry of batch.entries) {
+    batch.draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running' } as CallRecord));
+  }
+}
+
+/** Persist one replay-unsafe call's running dispatch marker ahead of its dispatch.
+
+    This is the per-call sibling of `declareRunning`: where that routine marks
+    every declared call of a batch that may suspend inside a coordination
+    wait, this one marks exactly the one call whose dispatch is about to
+    leave, and only when its own replay tier says the external effect must not
+    become a silent repeat. The snapshot is present because parse already ran
+    — the same state a stop after dispatch persists — so the record recovery
+    closes keeps the fact of what was about to run, and the journal still
+    pairs every declared call with a record. */
+function markDispatch(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown): void {
+  draft.changes.push(callChange({ ...callBase(chain, entry, prepared), status: 'running' } as CallRecord));
+}
+
+/** Whether a committed record already holds this call's running marker.
+
+    A coordination batch pre-marked every declared call in its declaration
+    commit; that mark is not the dispatch moment, and dispatch does not
+    rewrite it. */
+function alreadyRunning(chain: ToolChain, callRef: string): boolean {
+  const committed = chain.records.get(`call:${callRef}`);
+  return isJsonObject(committed) && committed.status === 'running';
+}
+
+/** The persisted declaration: oversized arguments become their artifact marker. */
+function declared(chain: ToolChain, entries: readonly ToolCallEntry[]): ToolCallEntry[] {
+  return entries.map(entry => ({ ...entry, arguments: referenceArguments(entry.arguments, chain.artifactsDir) }));
+}
+
+/** Run one call of the batch: definition, argument budget, then dispatch. */
+async function runOne(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry): Promise<CallFlow> {
+  if (oversizedRaw(entry.arguments)) {
+    refuse(chain, draft, entry, 'tool-arguments-too-large', TOO_LARGE);
+    return 'next';
+  }
+  const definition = chain.definitions.get(entry.name);
+  if (definition === undefined) {
+    // A reserved coordination name routes even when hidden from the tool
+    // list: the declaration bounds, not the model's offering, decide.
+    if (chain.coordination !== undefined && COORDINATION_TOOL_NAMES.includes(entry.name)) {
+      return await coordination(chain, draft, entry);
+    }
+    refuse(chain, draft, entry, 'unknown-tool', 'not an enabled tool of this channel');
+    return 'next';
+  }
+  if (definition.system === 'conversation') {
+    if (chain.coordination === undefined) throw new ServiceError('internal-error', 500);
+    return await coordination(chain, draft, entry);
+  }
+  return await dispatch(chain, signal, draft, entry, definition);
+}
+
+/** Run one coordination call; its staged facts commit with its receipt.
+
+    A coordination call authorizes its raw arguments: its reserved schema has
+    no `parse` conversion, so the raw string is the value that runs. */
+async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry): Promise<CallFlow> {
+  const port = chain.coordination as CoordinationChain;
+  const definition = COORDINATION_TOOLS.get(entry.name);
+  if (definition === undefined) throw new ServiceError('internal-error', 500);
+  const decision = chain.authorize({ action: 'execute', tool: { name: entry.name, arguments: entry.arguments }, sources: definition.sources });
+  if (decision === false) {
+    refuse(chain, draft, entry, 'forbidden', 'execution denied');
+    commitCoordination(chain, draft);
+    return 'next';
+  }
+  if (decision === null) {
+    // The whole turn blocks; the undecided call still pairs as not-executed.
+    refuse(chain, draft, entry, 'authorization-unavailable', 'execution undecided');
+    return 'blocked';
+  }
+  let outcome: CoordinationOutcome;
+  try {
+    outcome = await port.run(entry);
+  } catch (error) {
+    if (!(error instanceof ServiceError) || PASSTHROUGH.includes(error.code)) {
+      // Commit what already happened; the failing turn closes its own calls.
+      commitCoordination(chain, draft);
+      throw error;
+    }
+    failCall(chain, draft, entry, callBase(chain, entry, null), 'tool-error', error);
+    commitCoordination(chain, draft);
+    return 'next';
+  }
+  draft.changes.push(...outcome.staged);
+  complete(chain, draft, entry, definition, outcome.prepared, { value: outcome.value });
+  commitCoordination(chain, draft);
+  if (outcome.start !== undefined) outcome.start();
+  return 'next';
+}
+
+/** Commit one coordination call's staged facts, receipt and terminal. */
+function commitCoordination(chain: ToolChain, draft: Draft): void {
+  if (draft.changes.length > 0) chain.commit(draft.changes);
+  draft.changes = [];
+}
+
+/** Prepare one call's arguments, authorize that value, then execute it.
+
+    The chain is parse+schema (raw and parse result) → the prepared-size bound
+    → an evidence read's reference resolved against this conversation's own
+    material (not addressable → artifact-not-found, no authorization asked) →
+    authorization on the prepared value → a stop re-read before dispatch →
+    execution of that same value. The re-read matters because the stop of an
+    earlier call's await window lands *between* calls: this call was never
+    dispatched, so it closes not-executed instead of starting an external
+    action the saved stop already forbids. */
+async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition): Promise<CallFlow> {
+  let prepared: unknown;
+  try {
+    prepared = prepare(definition, entry.arguments);
+  } catch (error) {
+    refuse(chain, draft, entry, 'invalid-arguments', messageOf(error));
+    return 'next';
+  }
+  if (oversizedPrepared(prepared)) {
+    refuse(chain, draft, entry, 'tool-arguments-too-large', TOO_LARGE);
+    return 'next';
+  }
+  const scope = scopeOf(chain, draft, definition, prepared);
+  if (scope === null) {
+    // An artifact no call of this conversation wrote is not addressable here:
+    // the refusal comes before the authorization question, so a known reference
+    // stays a reference the host is never asked to judge.
+    const unaddressable = new ServiceError('artifact-not-found', 503);
+    failCall(chain, draft, entry, callBase(chain, entry, prepared), 'artifact-not-found', unaddressable);
+    return 'next';
+  }
+  const decision = chain.authorize({ action: scope.action, tool: { name: definition.name, arguments: prepared }, sources: scope.sources });
+  if (decision === false) {
+    refuse(chain, draft, entry, 'forbidden', 'execution denied', prepared);
+    return 'next';
+  }
+  if (decision === null) {
+    // The whole turn blocks; the undecided call still pairs as not-executed.
+    refuse(chain, draft, entry, 'authorization-unavailable', 'execution undecided', prepared);
+    return 'blocked';
+  }
+  if (signal.aborted) {
+    refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran', prepared);
+    return 'stopped';
+  }
+  // A replay-unsafe call marks itself running before the dispatch leaves its
+  // own process: the mark commits the batch draft, so the declaration rides
+  // along and the crash shape is a call whose outcome is unconfirmed, never a
+  // declaration whose calls have no record. A call already marked by its
+  // batch's declaration (the coordination family) is left as declared.
+  if (definition.replay === 'unsafe' && !alreadyRunning(chain, entry.callRef)) {
+    markDispatch(chain, draft, entry, prepared);
+    flush(chain, draft);
+  }
+  const outcome = await executeCall(chain, signal, definition, entry, prepared);
+  if ('stopped' in outcome) {
+    closeStopped(chain, draft, entry, prepared);
+    return 'stopped';
+  }
+  complete(chain, draft, entry, definition, prepared, outcome);
+  return 'next';
+}
+
+/** The material scope of one dispatch: an evidence read follows its material.
+
+    A read is resolved against the conversation's own artifact set before the
+    authorization: null means the reference is not addressable here, so the
+    host is never asked about a resource this conversation never produced. */
+function scopeOf(chain: ToolChain, draft: Draft, definition: ToolDefinition, prepared: unknown): Scope | null {
+  if (definition.system !== 'read-artifact') return { action: 'execute', sources: definition.sources };
+  const owned = ownedArtifacts(chain, draft);
+  if (!owned.has(readReference(prepared))) return null;
+  return { action: 'read', sources: conversationSources(chain, owned) };
+}
+
+/** The artifact reference of one read_artifact call its schema already bounded. */
+function readReference(prepared: unknown): string {
+  return (prepared as { artifactRef: string }).artifactRef;
+}
+
+/** This conversation's own artifact references, mapped to their producing tool.
+
+    A read is bounded by what the conversation itself produced: its committed
+    call records — plus the ones this batch already staged — are the only
+    source of artifact references, so another conversation's reference, or one
+    no call ever wrote, never resolves. */
+function ownedArtifacts(chain: ToolChain, draft: Draft): Map<string, string> {
+  const owned = new Map<string, string>();
+  for (const call of declaredCalls(chain, draft)) {
+    for (const ref of ownedRefs(staged(chain, draft, call.callRef))) owned.set(ref, call.name);
+  }
+  return owned;
+}
+
+/** Every tool call this conversation declares.
+
+    A batch commits its declaration atomically, so the calls this batch staged
+    itself count as declared: an evidence read may address an artifact a call
+    of the same batch produced. */
+function declaredCalls(chain: ToolChain, draft: Draft): ToolCallEntry[] {
+  const calls = chain.messages().flatMap(message => message.toolCalls ?? []);
+  for (const change of draft.changes) {
+    const value = change.value;
+    if (isJsonObject(value) && Array.isArray(value.toolCalls)) calls.push(...(value.toolCalls as ToolCallEntry[]));
+  }
+  return calls;
+}
+
+/** One call's latest record: the batch's staged value, else the committed one. */
+function staged(chain: ToolChain, draft: Draft, callRef: string): unknown {
+  for (const change of [...draft.changes].reverse()) {
+    if (change.id === `call:${callRef}`) return change.value;
+  }
+  return chain.records.get(`call:${callRef}`);
+}
+
+/** The declared material sources behind one conversation's own evidence.
+
+    The grant follows the material rather than the name of the reader, so an
+    evidence read carries the sources its producing tool declared. */
+function conversationSources(chain: ToolChain, owned: ReadonlyMap<string, string>): string[] {
+  const names = new Set(owned.values());
+  const sources: string[] = [];
+  for (const definition of chain.definitions.values()) {
+    if (!names.has(definition.name)) continue;
+    for (const source of definition.sources) if (!sources.includes(source)) sources.push(source);
+  }
+  return sources;
+}
+
+/** Await one execution, bounded by the turn's cooperative stop signal. */
+async function executeCall(chain: ToolChain, signal: AbortSignal, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown): Promise<ExecutionOutcome> {
+  try {
+    const work = executionWork(chain, definition, entry, prepared);
+    const stopped = await Promise.race([settledExecution(work), stopSignal(signal)]);
+    return stopped === 'stopped' ? { stopped: true } : stopped;
+  } catch (failure) {
+    return { failure };
+  }
+}
+
+/** The pending work of one call: a system tool runs internally, others call the host. */
+function executionWork(chain: ToolChain, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown): Promise<unknown> {
+  const context: ToolContext = { callRef: entry.callRef, name: entry.name, requestId: chain.requestId, turnId: chain.turnId };
+  if (definition.system === 'read-artifact') return Promise.resolve(readArtifactCall(chain, prepared));
+  if (definition.system !== undefined) throw new ServiceError('internal-error', 500);
+  return Promise.resolve(definition.execute(prepared, context));
+}
+
+/** Resolve the work to a value or a failure; never reject. */
+async function settledExecution(work: Promise<unknown>): Promise<ExecutionResult> {
+  try {
+    return { value: await work };
+  } catch (failure) {
+    return { failure };
+  }
+}
+
+/** A promise that resolves when the turn's stop signal fires. */
+function stopSignal(signal: AbortSignal): Promise<'stopped'> {
+  if (signal.aborted) return Promise.resolve('stopped');
+  const { promise, resolve } = Promise.withResolvers<'stopped'>();
+  signal.addEventListener('abort', () => resolve('stopped'), { once: true });
+  return promise;
+}
+
+/** The internal body of one read_artifact call.
+
+    The batch already resolved the reference against this conversation's own
+    material and authorized this read once on its prepared arguments; what
+    remains is the one bounded page of that resolved target. */
+function readArtifactCall(chain: ToolChain, prepared: unknown): ArtifactPage {
+  const read = prepared as { artifactRef: string; offset: number; limit: number };
+  if (!Number.isSafeInteger(read.offset) || read.offset < 0) throw new ServiceError('invalid-arguments');
+  if (!Number.isSafeInteger(read.limit) || read.limit < 1 || read.limit > MAX_READ_BYTES) {
+    throw new ServiceError('invalid-arguments');
+  }
+  return readArtifact(chain.artifactsDir, read.artifactRef, read.offset, read.limit);
+}
+
+/** Store one finished call: evidence first, then the bounded projection. */
+function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, prepared: unknown, outcome: ExecutionResult): void {
+  const base = callBase(chain, entry, prepared);
+  if ('failure' in outcome) {
+    failCall(chain, draft, entry, base, 'tool-error', outcome.failure);
+    return;
+  }
+  let evidence: CallEvidence;
+  try {
+    evidence = storeEvidence(outcome.value, chain.artifactsDir);
+  } catch (error) {
+    failCall(chain, draft, entry, base, 'invalid-evidence', error);
+    return;
+  }
+  try {
+    const content = projectedContent(definition, evidence, outcome.value, chain.artifactsDir);
+    appendTerminal(chain, draft, entry, { ...base, status: 'succeeded', evidence }, content, false);
+  } catch (error) {
+    failCall(chain, draft, entry, { ...base, evidence }, 'invalid-projection', error);
+  }
+}
+
+/** Append one failed call, keeping any evidence already stored. */
+function failCall(chain: ToolChain, draft: Draft, entry: ToolCallEntry, base: Record<string, unknown>, code: string, failure: unknown): void {
+  const finalCode = failure instanceof ServiceError ? failure.code : code;
+  const message = messageOf(failure);
+  const error: Record<string, unknown> = { code: finalCode, message };
+  if (failure instanceof ServiceError && failure.details !== undefined) error.details = failure.details;
+  const record = { ...base, status: 'failed', error } as CallRecord;
+  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, errorContent(finalCode, message), true));
+}
+
+/** Close the call the stop signal abandoned, so the history stays pairable.
+
+    The call was dispatched, so its external outcome is unknown rather than
+    absent: it closes as failed with `result-unknown`, the conservative cause
+    for an action that started but never confirmed a result. Its prepared
+    snapshot persists, because parsing already produced that fact before the
+    dispatch. */
+function closeStopped(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown): void {
+  failCall(chain, draft, entry, callBase(chain, entry, prepared), 'result-unknown', ABANDONED);
+}
+
+/** One standalone end call: validate its arguments, then hand the candidate to the owner. */
+async function endBatch(chain: ToolChain, batch: Batch, used: number): Promise<BatchOutcome> {
+  const entry = batch.entries[0];
+  const draft = batch.draft;
+  const definition = chain.definitions.get('end');
+  if (definition === undefined) throw new ServiceError('internal-error', 500);
+  if (oversizedRaw(entry.arguments)) {
+    refuse(chain, draft, entry, 'tool-arguments-too-large', TOO_LARGE);
+    return closedEnd(chain, draft, used);
+  }
+  let prepared: unknown;
+  try {
+    prepared = prepare(definition, entry.arguments);
+  } catch (error) {
+    failCall(chain, draft, entry, callBase(chain, entry, null), 'invalid-arguments', error);
+    return closedEnd(chain, draft, used);
+  }
+  const candidate = endCandidate(chain, draft, entry, prepared);
+  if (candidate === null) return closedEnd(chain, draft, used);
+  if (oversizedPrepared(prepared)) {
+    refuse(chain, draft, entry, 'tool-arguments-too-large', TOO_LARGE);
+    return closedEnd(chain, draft, used);
+  }
+  const decision = chain.authorize({ action: 'execute', tool: { name: definition.name, arguments: prepared }, sources: definition.sources });
+  if (decision === null) {
+    // The whole turn blocks; the undecided end call still pairs as not-executed.
+    refuse(chain, draft, entry, 'authorization-unavailable', 'execution undecided', prepared);
+    return exitEarly(chain, batch, 0, 'blocked', used);
+  }
+  if (decision === false) {
+    refuse(chain, draft, entry, 'forbidden', 'execution denied', prepared);
+    return closedEnd(chain, draft, used);
+  }
+  return await completeEnd(chain, batch, prepared, candidate, used);
+}
+
+/** Run the owner's declared end check; null already staged the failed receipt.
+
+    Without a declared check the locked schema already bounded the arguments,
+    so the prepared value itself is the completion candidate. */
+function endCandidate(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown): unknown | null {
+  const validate = chain.endValidate;
+  if (validate === undefined) return prepared;
+  try {
+    return validate(prepared);
+  } catch (error) {
+    const code = error instanceof ServiceError ? error.code : 'invalid-output';
+    failCall(chain, draft, entry, callBase(chain, entry, prepared), code, error);
+    return null;
+  }
+}
+
+/** Commit one end call that did not complete and keep the loop running.
+
+    The receipt is already paired, so the model can correct the candidate
+    inside its original budget instead of leaving the history unpairable. */
+function closedEnd(chain: ToolChain, draft: Draft, used: number): BatchOutcome {
+  chain.commit(draft.changes);
+  draft.changes = [];
+  return { done: false, used };
+}
+
+/** Save one authorized end candidate and complete the turn through its owner. */
+async function completeEnd(chain: ToolChain, batch: Batch, prepared: unknown, candidate: unknown, used: number): Promise<BatchOutcome> {
+  const entry = batch.entries[0];
+  const draft = batch.draft;
+  let evidence: CallEvidence;
+  try {
+    evidence = storeEvidence(candidate, chain.artifactsDir);
+  } catch (error) {
+    failCall(chain, draft, entry, callBase(chain, entry, prepared), 'invalid-evidence', error);
+    return closedEnd(chain, draft, used);
+  }
+  // The validated candidate is the call's evidence, so a workflow fact read
+  // finds the same structured value it would for any other tool result.
+  const record = { ...callBase(chain, entry, prepared), status: 'succeeded', evidence };
+  appendTerminal(chain, draft, entry, record, boundedText(JSON.stringify(candidate)), false);
+  chain.commit(draft.changes);
+  draft.changes = [];
+  if (chain.readyToFinish !== undefined && !(await chain.readyToFinish())) {
+    // An accepted message defers the candidate: the receipt stays paired
+    // and the next model round, not the completion, judges it.
+    return { done: false, used };
+  }
+  chain.settle({ status: 'completed', output: candidate });
+  return { done: true, used };
+}
+
+/** The shared identity fields of one call record.
+
+    The raw string and the prepared snapshot each persist inline, or as the
+    marker of the content-addressed artifact holding their only full copy. */
+function callBase(chain: ToolChain, entry: ToolCallEntry, prepared: unknown): Record<string, unknown> {
+  return {
+    callRef: entry.callRef,
+    name: entry.name,
+    rawArguments: referenceArguments(entry.arguments, chain.artifactsDir),
+    prepared: prepared === null ? null : referencePrepared(prepared, chain.artifactsDir),
+    turnId: chain.turnId,
+    requestId: chain.requestId,
+  };
+}
+
+/** Append one refused (never dispatched) call and its error receipt.
+
+    `prepared` is the parse snapshot when the refusal happened after parsing —
+    a denial, an undecided authorization, or an oversized prepared value — so
+    the record keeps the fact that was already produced; a refusal before parse
+    (an unknown tool, invalid-batch, invalid-arguments, oversized raw) has none. */
+function refuse(chain: ToolChain, draft: Draft, entry: ToolCallEntry, code: string, message: string, prepared: unknown = null): void {
+  const record = { ...callBase(chain, entry, prepared), status: 'not-executed', error: { code, message } } as CallRecord;
+  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, errorContent(code, message), true));
+}
+
+/** Append one terminal call record and its paired receipt to the batch. */
+function appendTerminal(chain: ToolChain, draft: Draft, entry: ToolCallEntry, record: Record<string, unknown>, content: string, isError: boolean): void {
+  draft.changes.push(callChange(record as CallRecord), receiptChange(chain, draft, entry, content, isError));
+}
+
+/** Build one receipt message change and advance the physical index. */
+function receiptChange(chain: ToolChain, draft: Draft, entry: ToolCallEntry, content: string, isError: boolean): Change {
+  const message = toolReceiptMessage(draft.index, entry.callRef, entry.name, content, isError, now(), chain.requestId, chain.turnId);
+  draft.index += 1;
+  return messageChange(message, chain.conversationId);
+}
+
+/** A stable bounded message for any thrown value. */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+

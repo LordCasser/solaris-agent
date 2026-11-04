@@ -1,0 +1,68 @@
+/** What the workflow strategies need from the session that owns the input.
+
+    core never imports session: the owning session satisfies this structural
+    port at the call site. Every write goes through the same commit boundary
+    the rest of the SDK uses, so a cold replay rebuilds the same state. */
+import type { ToolAccess, ToolDefinition } from '../../../definitions/tool.js';
+import type { WorkflowBinding, WorkflowChannel } from '../../../definitions/workflowChannel.js';
+import type { LoopChannel } from '../../../definitions/loopChannel.js';
+import type { ProviderProtocol } from '../../../llm/types.js';
+import type { DelegationState } from '../../conversation/delegation/state.js';
+import type { WorkflowRecord } from '../../../records/checkpoint.js';
+import type { Change } from '../../../storage/journal.js';
+import type { AttemptRecord } from '../../model/attempt.js';
+import type { FrozenRequest } from '../../model/request.js';
+import type { CallRecord } from '../../tool/records.js';
+import type { Investigation } from './investigation.js';
+
+/** A channel whose work runs as workflow rounds: a workflow or one loop round. */
+export type RoundChannel = WorkflowChannel | LoopChannel;
+
+export type WorkflowPort = {
+  /** The admitted input this phase works for. */
+  readonly requestId: string;
+  readonly channel: RoundChannel;
+  /** The session's delegation tree when the channel declared one; null otherwise. */
+  readonly delegation: DelegationState | null;
+  readonly protocol: ProviderProtocol;
+  /** The server-level tool registry of the session. */
+  readonly tools: ReadonlyMap<string, ToolDefinition>;
+  /** The journal path of the session; artifact references resolve under it. */
+  readonly journalPath: string;
+  /** The committed records of the session, replayed from its journal. */
+  readonly records: ReadonlyMap<string, unknown>;
+  /** Cooperative cancellation of the admitted input. */
+  readonly signal: AbortSignal;
+  /** The latest committed checkpoint; the anchor recovery resumes from. */
+  record(): WorkflowRecord;
+  /** Append one batch and mirror it into the live projections. */
+  append(changes: readonly Change[]): void;
+  /** Resolve one configuration name to its frozen runtime binding. */
+  binding(name: unknown): WorkflowBinding;
+  /** The live carrier of one still-active investigation, if any. */
+  carrier(key: string): Investigation | undefined;
+  /** Register one live investigation carrier. */
+  registerInvestigation(carrier: Investigation): void;
+  /** Drop the live carrier of one investigation that reached its terminal. */
+  dropInvestigation(key: string): void;
+  /** A fresh turn id for a program-created investigation. */
+  newTurnId(): string;
+  /** One committed tool call, resolved by its callRef. */
+  call(callRef: unknown): CallRecord | undefined;
+  /** Report whether the admitted input already reached a terminal or checkpoint state. */
+  settled(): boolean;
+  /** The absolute deadline this input persisted at admission; a plain workflow has none. */
+  deadline(): string | undefined;
+  check(action: 'read' | 'execute'): void;
+  toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null;
+  /** Require an allowing decision for one committed call's fact read. */
+  checkTool(action: 'read' | 'execute', tool: ToolAccess): void;
+  secretFor(binding: WorkflowBinding): string;
+  recordAttempt(requestRef: string, attempt: AttemptRecord): boolean;
+  /** Commit a direct request's attempt result and its stable-key cache as one fact. */
+  commitSample(requestRef: string, attempt: AttemptRecord, record: WorkflowRecord): void;
+  persistRequest(ref: string, record: FrozenRequest): void;
+  complete(output: unknown): void;
+  fail(code: string): void;
+  block(code: string): void;
+};

@@ -5,13 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "solaris-agent"
 version = "0.1.0"
-description = "Durable cloud agent SDK"
-requires-python = ">=3.11"
-dependencies = ["aiohttp>=3.10,<4", "jsonschema>=4.23,<5"]
+description = "Solaris Agent SDK - Python language package (generation minimal loop)"
+requires-python = ">=3.12"
+dependencies = []
 
 [project.optional-dependencies]
-mcp = ["mcp>=2,<3"]
-test = ["pytest>=8,<10"]
+dev = ["pytest"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"solaris_agent.core.prompts" = ["**/*.md"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

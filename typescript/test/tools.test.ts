@@ -1,0 +1,450 @@
+/** F5 tool layer: declaration, registry, execution chain, evidence, receipts, end. */
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+
+import { createAgentServer, defineInteractiveChannel, defineTool, ServiceError } from '../src/index.js';
+import type { ToolDefinition } from '../src/definitions/tool.js';
+import type { Access } from '../src/session/session.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { Session } from '../src/session/session.js';
+import { makeToolsServer, PROVIDER, PRINCIPAL, ScriptedProtocol } from './fakes.js';
+
+type JournalLine = { version: number; seq: number; changes: { id: string; value: Record<string, unknown> }[] };
+
+type Harness = { server: AgentServer; dataDir: string; session: Session };
+
+const ECHO_SCHEMA = { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] };
+
+/** The standard test tool; `calls` records every dispatch. */
+function echoTool(calls: unknown[][] = []): ToolDefinition {
+  return defineTool({
+    name: 'echo',
+    description: 'Echo the query back.',
+    parameters: ECHO_SCHEMA,
+    execute: args => {
+      calls.push([args]);
+      return { echoed: (args as { query: string }).query };
+    },
+  });
+}
+
+/** Register the shared cleanup: close every server opened by a test, then drop its volume. */
+function cleanup(t: TestContext, dataDir: string): AgentServer[] {
+  const servers: AgentServer[] = [];
+  t.after(async () => {
+    for (const server of servers) await server.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  return servers;
+}
+
+function start(t: TestContext, protocol: ScriptedProtocol, assembly: { tools?: readonly ToolDefinition[]; authorize?: (access: Access) => boolean | null | undefined; limits?: { timeoutMs?: number; maxToolCalls?: number }; channelTools?: readonly string[] } = {}): Harness {
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-tools-'));
+  const servers = cleanup(t, dataDir);
+  const server = makeToolsServer(dataDir, protocol, assembly);
+  servers.push(server);
+  const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
+  return { server, dataDir, session };
+}
+
+function journalLines(dataDir: string, session: Session): JournalLine[] {
+  const text = readFileSync(join(dataDir, 'chat', `${session.sessionId}.jsonl`), 'utf8');
+  return text.trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine);
+}
+
+function values(lines: JournalLine[], id: string): Record<string, unknown>[] {
+  return lines.flatMap(line => line.changes).filter(change => change.id === id).map(change => change.value);
+}
+
+function entries(lines: JournalLine[], prefix: string): { id: string; value: Record<string, unknown> }[] {
+  return lines.flatMap(line => line.changes).filter(change => change.id.startsWith(prefix));
+}
+
+/** The latest record value of one turn, addressed by its own turn id.
+
+    A turn is keyed `turn:<turnId>`; the input it opened names that id, so a
+    lookup by requestId resolves through the input record. */
+function turnOf(lines: JournalLine[], requestId: string): Record<string, unknown> {
+  const input = values(lines, `input:${requestId}`).at(-1);
+  assert.ok(input !== undefined, `input ${requestId} must be committed`);
+  const turnId = input.turnId;
+  assert.equal(typeof turnId, 'string', `input ${requestId} must be bound to a turn`);
+  const turn = values(lines, `turn:${turnId as string}`).at(-1);
+  assert.ok(turn !== undefined, `turn ${turnId as string} must be committed`);
+  return turn;
+}
+
+/** The latest value per record id, in first-commit order.
+
+    An unsafe tool commits a running dispatch row ahead of its dispatch and
+    the terminal replaces it later, so reading rows directly would double
+    the calls; the facts a row count used to pin are the per-id latest. */
+function latest(lines: JournalLine[], prefix: string): Map<string, Record<string, unknown>> {
+  const latest = new Map<string, Record<string, unknown>>();
+  for (const change of lines.flatMap(line => line.changes)) {
+    if (change.id.startsWith(prefix)) latest.set(change.id, change.value);
+  }
+  return latest;
+}
+
+function call(toolCall: { id: string; name: string; arguments: string }): { id: string; name: string; arguments: string } {
+  return toolCall;
+}
+
+test('declarations reject reserved names, duplicates and unknown channel tools', () => {
+  for (const name of ['end', 'read_artifact']) {
+    assert.throws(() => defineTool({ name, description: 'x', parameters: { type: 'object' }, execute: () => 1 }), (error: unknown) => {
+      assert.ok(error instanceof ServiceError);
+      assert.equal(error.code, 'reserved-tool-name');
+      return true;
+    });
+  }
+  assert.throws(() => defineTool({ name: 'bad name', description: 'x', parameters: { type: 'object' }, execute: () => 1 }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool');
+    return true;
+  });
+  const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'x', tools: ['nope'] });
+  assert.throws(() => createAgentServer({
+    dataDir: '.',
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [echoTool()],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+  }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-channel');
+    return true;
+  });
+  assert.throws(() => createAgentServer({
+    dataDir: '.',
+    channels: [defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'x', tools: ['echo'] })],
+    providers: [PROVIDER],
+    registeredTools: [echoTool(), echoTool()],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+  }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'invalid-tool-name');
+    return true;
+  });
+});
+
+test('a tool-enabled channel freezes the tool schema into every model request', async t => {
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call({ id: 'c1', name: 'echo', arguments: '{"query":"hi"}' })] },
+    { text: 'final' },
+  ]);
+  const { dataDir, session } = start(t, protocol, { tools: [echoTool()] });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'final' });
+  const tools = protocol.requests[0].payload.tools;
+  assert.deepEqual(tools?.map(tool => tool.name), ['echo', 'end', 'read_artifact']);
+  assert.deepEqual(tools?.[0].parameters, ECHO_SCHEMA);
+  assert.deepEqual(protocol.requests[1].payload.tools?.map(tool => tool.name), ['echo', 'end', 'read_artifact']);
+  const lines = journalLines(dataDir, session);
+  const requests = entries(lines, 'request:').map(change => change.value);
+  assert.deepEqual((requests[0].tools as { name: string }[]).map(tool => tool.name), ['echo', 'end', 'read_artifact']);
+});
+
+test('a successful call pairs its receipt and the next request carries it', async t => {
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call({ id: 'c1', name: 'echo', arguments: '{"query":"hi"}' })] },
+    { text: 'final' },
+  ]);
+  const { dataDir, session } = start(t, protocol, { tools: [echoTool()] });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'final' });
+  const lines = journalLines(dataDir, session);
+  const calls = [...latest(lines, 'call:').values()];
+  assert.equal(calls.length, 1, 'one declared echo call records one fact pair');
+  assert.equal(calls[0].name, 'echo');
+  assert.equal(calls[0].rawArguments, '{"query":"hi"}');
+  assert.deepEqual(calls[0].prepared, { query: 'hi' });
+  assert.equal(calls[0].status, 'succeeded');
+  assert.deepEqual(calls[0].evidence, { value: { echoed: 'hi' } });
+  assert.equal(typeof calls[0].callRef, 'string');
+  assert.equal(calls[0].requestId, 'r1');
+  const tail = protocol.requests[1].payload.messages.slice(-2);
+  assert.deepEqual(tail[0], { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"query":"hi"}' }] });
+  assert.deepEqual(tail[1], { role: 'tool', content: '{"echoed":"hi"}', callId: 'c1' });
+  const surface = session.messages().items;
+  assert.deepEqual(surface.map(item => [item.role, item.content]), [
+    ['user', 'hello'],
+    ['assistant', ''],
+    ['tool', '{"echoed":"hi"}'],
+    ['assistant', 'final'],
+  ]);
+  assert.equal(surface[2].name, 'echo');
+  assert.equal(surface[2].isError, false);
+});
+
+test('a restart replays tool history and the next turn carries the receipts', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-tools-'));
+  const servers = cleanup(t, dataDir);
+  const first = new ScriptedProtocol([
+    { toolCalls: [call({ id: 'c1', name: 'echo', arguments: '{"query":"hi"}' })] },
+    { text: 'first' },
+  ]);
+  const server = makeToolsServer(dataDir, first, { tools: [echoTool()] });
+  servers.push(server);
+  const sessionId = randomUUID();
+  const session = server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'first' });
+  await server.close();
+  const second = new ScriptedProtocol([{ text: 'second' }]);
+  const reopened = makeToolsServer(dataDir, second, { tools: [echoTool()] });
+  servers.push(reopened);
+  const restored = reopened.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+  assert.deepEqual(restored.messages().items.map(item => item.role), ['user', 'assistant', 'tool', 'assistant']);
+  assert.deepEqual(await (await restored.submit('r2', 'again')).wait(), { status: 'completed', output: 'second' });
+  assert.deepEqual(second.requests[0].payload.messages.map(message => message.role), [
+    'system', 'user', 'assistant', 'tool', 'assistant', 'user',
+  ]);
+  assert.deepEqual(second.requests[0].payload.messages[3], { role: 'tool', content: '{"echoed":"hi"}', callId: 'c1' });
+});
+
+test('a denied tool call is not executed and reports forbidden', async t => {
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call({ id: 'c1', name: 'echo', arguments: '{"query":"hi"}' })] },
+    { text: 'gave up' },
+  ]);
+  const dispatches: unknown[][] = [];
+  const { dataDir, session } = start(t, protocol, {
+    tools: [echoTool(dispatches)],
+    authorize: access => (access.tool?.name === 'echo' ? false : true),
+  });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'gave up' });
+  assert.deepEqual(dispatches, []);
+  const record = entries(journalLines(dataDir, session), 'call:').map(change => change.value)[0];
+  assert.equal(record.status, 'not-executed');
+  assert.deepEqual(record.error, { code: 'forbidden', message: 'execution denied' });
+  const receipt = session.messages().items.find(item => item.role === 'tool');
+  assert.equal(receipt?.isError, true);
+  assert.ok(receipt?.content.includes('forbidden'));
+});
+
+test('an undecidable tool authorization blocks the whole turn', async t => {
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call({ id: 'c1', name: 'echo', arguments: '{"query":"hi"}' })] },
+  ]);
+  const dispatches: unknown[][] = [];
+  const { dataDir, session } = start(t, protocol, {
+    tools: [echoTool(dispatches)],
+    authorize: access => (access.tool?.name === 'echo' ? undefined : true),
+  });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'blocked', code: 'authorization-unavailable' });
+  assert.deepEqual(dispatches, []);
+  assert.equal(session.view().status, 'blocked');
+  const lines = journalLines(dataDir, session);
+  assert.equal(turnOf(lines, 'r1').status, 'blocked');
+  // The undecided call pairs as not-executed and keeps its parsed snapshot, so
+  // the history stays pairable and the authorization fact is recorded — a block
+  // is not a disappearance of what the model requested.
+  const [record] = entries(lines, 'call:').map(change => change.value);
+  assert.equal(record.status, 'not-executed');
+  assert.deepEqual(record.error, { code: 'authorization-unavailable', message: 'execution undecided' });
+  assert.deepEqual(record.prepared, { query: 'hi' });
+  const receipt = session.messages().items.find(item => item.role === 'tool');
+  assert.equal(receipt?.callRef, record.callRef);
+  assert.equal(receipt?.isError, true);
+});
+
+test('P0-1: an earlier executed call of a blocked batch keeps its record', async t => {
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [
+      call({ id: 'c1', name: 'echo', arguments: '{"query":"first"}' }),
+      call({ id: 'c2', name: 'later', arguments: '{"query":"second"}' }),
+    ] },
+  ]);
+  const dispatches: unknown[][] = [];
+  const { dataDir, session } = start(t, protocol, {
+    tools: [echoTool(dispatches), defineTool({
+      name: 'later',
+      description: 'A second tool.',
+      parameters: ECHO_SCHEMA,
+      execute: args => {
+        dispatches.push([args]);
+        return { echoed: (args as { query: string }).query };
+      },
+    })],
+    channelTools: ['echo', 'later'],
+    // The first call is authorized; the second is undecidable.
+    authorize: access => (access.tool?.name === 'later' ? undefined : true),
+  });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'blocked', code: 'authorization-unavailable' });
+  // Only the first call ran; the second never dispatched.
+  assert.deepEqual(dispatches, [[{ query: 'first' }]]);
+  const lines = journalLines(dataDir, session);
+  assert.equal(turnOf(lines, 'r1').status, 'blocked');
+  // The executed call is not lost with the blocked batch: its record and
+  // receipt persist, and the undecided one pairs as not-executed.
+  const calls = [...latest(lines, 'call:').values()];
+  assert.deepEqual(calls.map(record => [record.name, record.status]), [
+    ['echo', 'succeeded'],
+    ['later', 'not-executed'],
+  ]);
+  assert.deepEqual(calls[0].evidence, { value: { echoed: 'first' } });
+  assert.deepEqual((calls[1].error as Record<string, unknown>).code, 'authorization-unavailable');
+  assert.deepEqual(session.messages().items.map(item => item.role), ['user', 'assistant', 'tool', 'tool']);
+});
+
+test('P0-1/M3: a stop during a tool execution closes the call and never delivers its result', async t => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const late: unknown[] = [];
+  const slowTool = defineTool({
+    name: 'slow',
+    description: 'A tool that runs until the turn stops.',
+    parameters: ECHO_SCHEMA,
+    execute: async () => {
+      entered.resolve();
+      await release.promise;
+      late.push('result');
+      return { echoed: 'late' };
+    },
+  });
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call({ id: 'c1', name: 'slow', arguments: '{"query":"hang"}' })] },
+  ]);
+  const { dataDir, session } = start(t, protocol, { tools: [slowTool], channelTools: ['slow'] });
+  const submission = await session.submit('r1', 'hello');
+  await entered.promise;
+  const cancelling = session.cancel();
+  await Promise.race([cancelling, delay(2_000)]);
+  // Let the host callback run to completion after the stop: the tool still
+  // finishes, but its result is never delivered as a success.
+  release.resolve();
+  await delay(50);
+  assert.deepEqual(await submission.wait(), { status: 'cancelled' });
+  const lines = journalLines(dataDir, session);
+  assert.equal(turnOf(lines, 'r1').status, 'cancelled');
+  // M3 negative control: removing the stop race would let the late value settle
+  // the call as succeeded and the turn as completed, so this must stay failed.
+  const calls = [...latest(lines, 'call:').values()];
+  assert.deepEqual(calls.map(record => [record.name, record.status, (record.error as { code?: string } | undefined)?.code]), [
+    ['slow', 'failed', 'result-unknown'],
+  ]);
+  assert.equal(calls[0].evidence, undefined);
+  // The callback did run to completion, so this is a discarded result and not
+  // an action that never happened.
+  assert.deepEqual(late, ['result']);
+  assert.equal(session.view().status, 'cancelled');
+  assert.deepEqual(session.messages().items.map(item => item.role), ['user', 'assistant', 'tool']);
+});
+
+test('end is exclusive: a mixed batch is refused, a lone end completes the turn', async t => {
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [
+      call({ id: 'c1', name: 'echo', arguments: '{"query":"hi"}' }),
+      call({ id: 'c2', name: 'end', arguments: '{"summary":"done"}' }),
+    ] },
+    { toolCalls: [call({ id: 'c3', name: 'end', arguments: '{"summary":"done"}' })] },
+  ]);
+  const dispatches: unknown[][] = [];
+  const { dataDir, session } = start(t, protocol, { tools: [echoTool(dispatches)] });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: { summary: 'done' } });
+  assert.deepEqual(dispatches, []);
+  const calls = entries(journalLines(dataDir, session), 'call:').map(change => change.value);
+  assert.deepEqual(calls.map(record => [record.name, record.status, (record.error as { code?: string } | undefined)?.code]), [
+    ['echo', 'not-executed', 'invalid-batch'],
+    ['end', 'not-executed', 'invalid-batch'],
+    ['end', 'succeeded', undefined],
+  ]);
+  const turn = turnOf(journalLines(dataDir, session), 'r1');
+  assert.deepEqual(turn.output, { summary: 'done' });
+  const surface = session.messages().items;
+  assert.deepEqual(surface.map(item => item.role), ['user', 'assistant', 'tool', 'tool', 'assistant', 'tool']);
+  // Every public message names the turn whose processing produced it, so the
+  // page answers "which turn does this belong to" without a second lookup.
+  assert.deepEqual(surface.at(-1), { index: 6, role: 'tool', content: '{"summary":"done"}', createdAt: surface.at(-1)?.createdAt, requestId: 'r1', turnId: turn.turnId, name: 'end', callRef: calls[2].callRef, isError: false });
+});
+
+test('oversize evidence becomes an artifact the model pages with read_artifact', async t => {
+  const big = 'x'.repeat(9000);
+  const bigValue = { data: big, for: 'hi' };
+  const artifactRef = createHash('sha256').update(JSON.stringify(bigValue), 'utf8').digest('hex');
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call({ id: 'c1', name: 'big', arguments: '{"query":"hi"}' })] },
+    { toolCalls: [call({ id: 'c2', name: 'read_artifact', arguments: JSON.stringify({ artifactRef, offset: 0, limit: 32 }) })] },
+    { text: 'read it' },
+  ]);
+  const bigTool = defineTool({
+    name: 'big',
+    description: 'Return a large value.',
+    parameters: ECHO_SCHEMA,
+    execute: args => ({ data: big, for: (args as { query: string }).query }),
+  });
+  const accesses: Access[] = [];
+  const { dataDir, session } = start(t, protocol, {
+    tools: [bigTool],
+    channelTools: ['big'],
+    authorize: access => {
+      accesses.push(access);
+      return true;
+    },
+  });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'read it' });
+  const artifact = join(dataDir, 'chat', session.sessionId, 'artifacts', `${artifactRef}.json`);
+  assert.equal(existsSync(artifact), true);
+  assert.equal(readFileSync(artifact, 'utf8'), JSON.stringify(bigValue));
+  const calls = [...latest(journalLines(dataDir, session), 'call:').values()];
+  assert.deepEqual(calls[0].evidence, { artifactRef, bytes: Buffer.byteLength(JSON.stringify(bigValue), 'utf8') });
+  assert.equal(calls[0].status, 'succeeded');
+  const firstReceipt = session.messages().items.find(item => item.role === 'tool' && item.name === 'big');
+  assert.ok(firstReceipt !== undefined);
+  assert.ok(firstReceipt.content.includes(`[artifact:${artifactRef}]`));
+  assert.ok(firstReceipt.content.includes('[truncated]'));
+  assert.ok(firstReceipt.content.length < 8192 + 64);
+  const readReceipt = session.messages().items.find(item => item.name === 'read_artifact');
+  assert.ok(readReceipt !== undefined);
+  assert.ok(readReceipt.content.includes('xxxx'));
+  assert.ok(readReceipt.content.includes('"nextOffset":32'));
+  assert.ok(readReceipt.content.includes('"done":false'));
+  const read = accesses.find(access => access.action === 'read');
+  assert.deepEqual(read?.tool?.name, 'read_artifact');
+  // sources 是 access 的兄弟字段:证据读取带产出工具声明的来源(big 未声明 → [])
+  assert.deepEqual(read?.sources, []);
+});
+
+test('exceeding maxToolCalls fails the turn before any dispatch', async t => {
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [
+      call({ id: 'c1', name: 'echo', arguments: '{"query":"a"}' }),
+      call({ id: 'c2', name: 'echo', arguments: '{"query":"b"}' }),
+    ] },
+  ]);
+  const dispatches: unknown[][] = [];
+  const { dataDir, session } = start(t, protocol, { tools: [echoTool(dispatches)], limits: { maxToolCalls: 1 } });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'failed', code: 'tool-limit' });
+  assert.deepEqual(dispatches, []);
+  assert.equal(protocol.calls, 1);
+  const lines = journalLines(dataDir, session);
+  assert.equal(turnOf(lines, 'r1').code, 'tool-limit');
+  assert.deepEqual(entries(lines, 'call:'), []);
+});
+
+test('invalid tool arguments are not executed and the error returns to the model', async t => {
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call({ id: 'c1', name: 'echo', arguments: '{}' })] },
+    { text: 'corrected' },
+  ]);
+  const dispatches: unknown[][] = [];
+  const { dataDir, session } = start(t, protocol, { tools: [echoTool(dispatches)] });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'corrected' });
+  assert.deepEqual(dispatches, []);
+  const record = entries(journalLines(dataDir, session), 'call:').map(change => change.value)[0];
+  assert.equal(record.rawArguments, '{}');
+  assert.equal(record.status, 'not-executed');
+  assert.deepEqual(record.error, { code: 'invalid-arguments', message: 'arguments.query: required' });
+  const receipt = session.messages().items.find(item => item.role === 'tool');
+  assert.equal(receipt?.isError, true);
+  const carried = protocol.requests[1].payload.messages.at(-1);
+  assert.deepEqual(carried, { role: 'tool', content: receipt?.content, callId: 'c1' });
+});

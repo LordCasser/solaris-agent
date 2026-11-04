@@ -1,0 +1,30 @@
+# errors:错误合同
+
+**用途**:区分 SDK 内部可处理的服务错误与对调用方稳定的公开错误投影(code/status/details),以及模型协议失败的分类(ModelError),并集中登记全部公开 code。
+
+**架构位置与职责边界**:执行组件决定失败原因和是否可恢复,session 在原输入事实中保存需要恢复的失败;错误模块不拥有 attempt、ToolCall、授权状态或重试逻辑。职责详情见 [arch_example/errors](../../../../arch_example/errors/README.md)。
+
+**当前功能**:`ServiceError`(code/status/details)与 `ModelError`(code/retryable/retry_after_ms)已可用;`ServiceError` 未显式给 status 时按 [util 错误码表](../util/codes.py)取值(未登记 code 回落 400)。授权三态:宿主回调返回 `True` 放行、`False` 抛 `forbidden`/403、其余(含 `None`,即当前无法确认)抛 `authorization-unavailable`/503;执行时授权不明不判失败,而由 session 落 blocked 检查点。公开错误的持久失败投影、`details` 约束内容校验未实现。
+
+**服务错误码**(与 `util/codes.py` 一致,括号为 status)
+
+- 声明与装配(400):`invalid-callbacks`、`invalid-channel`、`invalid-channel-id`、`invalid-model`、`invalid-models`、`invalid-provider`、`invalid-provider-id`、`invalid-provider-url`、`invalid-auth`、`invalid-sampling`、`invalid-limits`、`invalid-instructions`、`invalid-read-output`、`invalid-output`、`invalid-output-limit-field`、`invalid-tool`、`reserved-tool-name`、`unsupported-provider`、`unknown-provider`、`invalid-delegation`(F7:delegation 声明形状/边界/target 配置缺 end)
+- 输入与输出(400):`invalid-input`、`invalid-request-id`、`invalid-session-id`、`invalid-change`、`invalid-json`、`truncated-output`、`unexpected-tool-call`、`unsupported-capability`
+- workflow(F6,400):`invalid-workflow-call`(稳定 key 形状非法、配置名未知、句柄在其 advance 之外或输入已收束后使用、按 callRef 读取不存在的事实)、`missing-end-schema`(无 end schema 的配置被用于调查,模型调用前拒绝)
+- 委派(F7):`conversation-forbidden`(403,跨 session/跨归属树/未知 ID 的观察、通信与非直接 child 的取消,或材料 read 授权被拒)、`observation-too-large`(400,省略 ids 时直接 children 超过 100)、`wait-deadlock`(400,等待环,details=`{constraint:"wait-cycle",conversationId,targetConversationId}`)、`target-finished`(409,send 的目标已终结)、`delegation-target-not-allowed`(400,未声明的创建目标)、`delegation-generation-limit`(409,代数越界)、`delegation-capacity`(409,session 未收尾 child 达 maxChildren)、`delegation-key-conflict`(409,同 turn 同稳定 key 更换 target/material)
+- 授权与停止:`forbidden`(403)、`authorization-unavailable`(503)、`nothing-to-cancel`(409)
+- 状态与并发:`input-limit`(409)、`queue-full`(429)、`session-closed`(503)、`server-closed`(503)、`volume-already-open`(409,`details={constraint:"storage-owner"}`)
+- 存储:`corrupt-session`(503)、`storage-failed`(503)、`invalid-credential`(503)、`record-too-large`(413)
+- 路由:`unknown-channel`(404)
+
+**终态原因 code**(持久化在 input 记录上,不作为 ServiceError 抛出):`deadline`(期限到达,failed)、`internal-error`(驱动任务未预期异常,含 `Exception` 之外的主机回调失败,failed)、`context-budget`(冻结请求的输入估算加输出预留超出目录模型 `contextTokens`,派发前失败;会话轮次会先尝试一次阻塞压缩(F10-2a),仍超限或本轮压缩已用尽才失败;余量与估算校正未实现)、`stop-unknown`(取消/关闭在期限内等不到被放弃 attempt 的结算,该 attempt 以 failed/stop-unknown 记录,input 仍保留原停止决定或可恢复检查点)、`tool-limit`(turn 内工具调用数将超出 channel `limits.maxToolCalls`,turn failed)、`workflow-no-progress`(F6:一次 advance 调用返回时既未保存阶段也未完成,输入 failed,防无限循环)、`model-limit`/`tool-limit`(workflow channel 声明 `limits.maxModelCalls`/`maxToolCalls` 时,单个调查的模型轮或工具调用数超出声明上限,输入 failed;`tool-limit` 同时是 interactive turn 内 `limits.maxToolCalls` 越限的原因)、`result-unknown`(恢复收尾:被打断的 input 或 workflow 调查以其收束);interactive 的 discarded 终态(排队输入随主 turn 失败/取消被同批丢弃)携带原原因 code(取消级联为 `cancelled`,失败级联沿用主 turn 的失败 code)。另有模型错误码 `model-auth`、`rate-limit`、`transport`、`invalid-request`、`invalid-stream`、`incomplete-stream`、`model-error`、`invalid-usage`、`context-overflow`、`model-output-too-large`、`unsupported-finish-reason`、`protocol-closed` 经 `ModelError` 归类后同样落为 failed 终态。其中 `invalid-usage` 是 `llm` 适配层对单个 usage 事件的形状归一拒绝(负数/非整数/超精度/未知字段);`core/surface/usage.py` 对**已落盘**损坏记录的整次读取判为 `corrupt-session`(损坏兜底)。
+
+**工具 call 原因 code**(持久化在 call 记录 `error` 的 `code` 上,回执文本与之同句——`error` 同时携带 `message`(design-f5 形状),不作为 ServiceError 抛出;F5):`invalid-batch`(end 与其他调用同批,整批 not-executed)、`forbidden`(逐次派发授权被拒,not-executed 零外部调用)、`tool-not-allowed`(名字不在冻结工具面内,not-executed)、`tool-arguments-too-large`(原文 UTF-8 >1MiB 或 parse 扩展后序列化 >1MiB,not-executed 不派发、不写超限参数文件,P0-C)、`invalid-arguments`(JSON 解析/schema 校验/parse 转换失败或 read_artifact 越界参数,F7 另含委派工具参数的未声明字段/非法 key/超长 material/content/非法 ids,failed 不派发)、`tool-failed`(宿主 execute 抛出非 ServiceError 异常)、`invalid-tool-result`(返回值非 JSON)、`invalid-tool-projection`(toModel 失败或返回非文本)、`artifact-not-found`(artifactRef 未知或内容寻址不符)、`storage-failed`(artifact 写入失败);F7 委派工具的 `conversation-forbidden`/`observation-too-large`/`wait-deadlock`/`target-finished`/`delegation-*` 同样以单工具 failed 回执落地(失败 details 进入 call 记录与回执文本),deadline/授权不明/存储错误沿原执行链传播;异常收束(`cancelled`/`result-unknown`/失败 code)用于闭合 running 调用(failed)与未启动调用(not-executed)。
+
+**文件**
+
+- `__init__.py`:包入口,再导出两类错误。
+- `service_error.py`:公开服务错误;status 缺省取自 util 错误码表。
+- `model_error.py`:模型协议错误分类(拷自 python_old `errors.py`)。
+
+**共同合同**:[根 openspec](../../../../openspec/) · [session-service](../../../../openspec/specs/session-service/spec.md)(结构化服务错误、有限取消与关闭)

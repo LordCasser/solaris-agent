@@ -1,0 +1,1 @@
+//! 职责见 arch_example 对应 md;行为合同见根 openspec。

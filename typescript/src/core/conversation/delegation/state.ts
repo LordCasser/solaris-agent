@@ -1,0 +1,320 @@
+/** Session-side delegation state: the conversation index and its snapshots.
+
+    One session that declares delegation owns a tree of conversations: the
+    interactive main conversation plus every created child. This module is
+    the shared memory of that tree — the index, the bounded summaries, the
+    same-tree resolution and the suspended-wait position — while the driving
+    loops live in the sibling modules. */
+import type { ToolAccess, ToolDefinition } from '../../../definitions/tool.js';
+import type { Provider } from '../../../definitions/provider.js';
+import type { Delegation } from '../../../definitions/delegation.js';
+import type { WorkflowBinding, WorkflowChannel } from '../../../definitions/workflowChannel.js';
+import type { InteractiveChannel } from '../../../definitions/interactiveChannel.js';
+import type { LoopChannel } from '../../../definitions/loopChannel.js';
+import { ServiceError } from '../../../errors/serviceError.js';
+import type { ProviderProtocol } from '../../../llm/types.js';
+import type { ProviderModel } from '../../../definitions/provider.js';
+import type { Sampling } from '../../../definitions/configOptions.js';
+import type { AttemptRecord } from '../../model/attempt.js';
+import type { CallRecord } from '../../tool/records.js';
+import type { Change } from '../../../storage/journal.js';
+import type { ConversationMessage } from '../conversation.js';
+import { parseMessage } from '../conversation.js';
+import { isJsonObject } from '../../../util/json.js';
+import type { Child } from './child.js';
+
+/** Journal id prefix of one child conversation record. */
+export const CHILD_PREFIX = 'conversation:child:';
+
+/** Journal id prefix of one internal inbox message; the callRef is stable. */
+export const INBOX_PREFIX = 'inbox:';
+
+export type ConversationStatus = 'working' | 'completed' | 'failed' | 'cancelled';
+
+/** The model facts one entry samples with; the target configuration decides. */
+export type ConversationSource = {
+  configuration: { model: string; sampling: Sampling };
+  model: ProviderModel;
+  provider: Provider;
+};
+
+/** One conversation of the session tree, as the coordination tools see it. */
+export type ConversationEntry = {
+  key: string;
+  conversationId: string;
+  generation: number;
+  status: ConversationStatus;
+  turnId: string | null;
+  requestId: string | null;
+  source: ConversationSource;
+  history(): readonly ConversationMessage[];
+  child?: Child;
+};
+
+/** The conversation a coordination call runs in. */
+export type Caller = {
+  readonly conversationId: string;
+  readonly journalKey: string;
+  readonly generation: number;
+  readonly turnId: string;
+  readonly requestId: string;
+  readonly deadlineAt: string | undefined;
+  /** The message-id scope; undefined keeps the main conversation's plain ids. */
+  readonly scope: string | undefined;
+  history(): readonly ConversationMessage[];
+  /** Whether this conversation still accepts new committed facts. */
+  live(): boolean;
+};
+
+/** The live adapter of the main conversation; the interactive session binds it. */
+export type MainAdapter = {
+  status(): ConversationStatus;
+  turnId(): string | null;
+  requestId(): string | null;
+  history(): readonly ConversationMessage[];
+  source(): ConversationSource;
+};
+
+/** What the delegation subsystem needs from its owning session. */
+export type DelegationPort = {
+  readonly channel: InteractiveChannel | WorkflowChannel | LoopChannel;
+  readonly protocol: ProviderProtocol;
+  readonly registry: ReadonlyMap<string, ToolDefinition>;
+  readonly journalPath: string;
+  readonly records: ReadonlyMap<string, unknown>;
+  /** The interactive main conversation; a workflow session has none. */
+  readonly main: MainAdapter | null;
+  /** The workflow investigations of this session, as tree entries. */
+  investigations?(): readonly ConversationEntry[];
+  check(action: 'read' | 'execute'): void;
+  toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null;
+  secretFor(provider: Provider): string;
+  signalFor(requestId: string): AbortSignal;
+  deadlineFor(requestId: string): string | undefined;
+  inputSettled(requestId: string): boolean;
+  recordAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean;
+};
+
+/** One accepted internal message; `messageId` is the sending callRef. */
+export type InboxRecord = {
+  messageId: string;
+  senderConversationId: string;
+  targetKey: string;
+  targetTurn: string;
+  content: string;
+  delivery: 'pending' | 'consumed' | 'discarded';
+};
+
+export function childKey(parentTurnId: string, delegationKey: string): string {
+  return `${CHILD_PREFIX}${parentTurnId}:${delegationKey}`;
+}
+
+export function inboxKey(messageId: string): string {
+  return `${INBOX_PREFIX}${messageId}`;
+}
+
+/** The live state of one session's delegation tree. */
+export class DelegationState {
+  readonly maxGeneration: number;
+  readonly maxChildren: number;
+  readonly targets: ReadonlyMap<string, WorkflowBinding>;
+  readonly children = new Map<string, Child>();
+  readonly inbox = new Map<string, InboxRecord>();
+  /** Registered wakeups; a notification only wakes, facts decide. */
+  readonly waiters: (() => void)[] = [];
+  /** Set once the session begins closing: drives stop without writing. */
+  closing = false;
+  private boundary: ((changes: readonly Change[]) => void) | null = null;
+
+  constructor(readonly port: DelegationPort, declaration: Delegation, targets: ReadonlyMap<string, WorkflowBinding>) {
+    this.maxGeneration = declaration.maxGeneration;
+    this.maxChildren = declaration.maxChildren;
+    this.targets = targets;
+  }
+
+  /** Bind the session's single commit boundary once the session state exists. */
+  bindBoundary(commit: (changes: readonly Change[]) => void): void {
+    this.boundary = commit;
+  }
+
+  /** Begin the session close: wake every waiter, stop writing, keep facts. */
+  beginClose(): void {
+    this.closing = true;
+    for (const wake of [...this.waiters]) wake();
+  }
+
+  /** Append one batch through the owning session's commit boundary. */
+  commit(changes: readonly Change[]): void {
+    if (changes.length === 0) return;
+    const boundary = this.boundary;
+    if (boundary === null) throw new ServiceError('internal-error', 500);
+    boundary(changes);
+  }
+
+  /** Route one committed batch into the live carriers of the tree. */
+  adopt(changes: readonly Change[]): void {
+    for (const change of changes) this.adoptChange(change.id, change.value);
+  }
+
+  private adoptChange(id: string, value: unknown): void {
+    if (id.startsWith(CHILD_PREFIX)) {
+      const child = this.children.get(id);
+      if (child !== undefined) child.adoptRecord(value);
+      return;
+    }
+    if (id.startsWith(INBOX_PREFIX)) {
+      this.inbox.set(id.slice(INBOX_PREFIX.length), value as InboxRecord);
+      return;
+    }
+    if (id.startsWith('message:')) this.adoptTreeMessage(id, value);
+  }
+
+  /** Adopt one child-history message routed by its conversation id scope. */
+  private adoptTreeMessage(id: string, value: unknown): void {
+    const child = childOfMessage(this, id);
+    if (child !== undefined) child.adoptMessage(parseMessage(value));
+  }
+
+  /** The entry of the conversation one id addresses, when it exists. */
+  find(conversationId: string): ConversationEntry | undefined {
+    return entryById(conversations(this), conversationId);
+  }
+
+  /** The entry of one caller's own conversation. */
+  entryOf(caller: Caller): ConversationEntry {
+    const entry = this.find(caller.conversationId);
+    if (entry === undefined) throw new ServiceError('corrupt-session', 503);
+    return entry;
+  }
+}
+
+/** Index every conversation of the session tree by its journal record key.
+
+    An interactive session roots the tree at its main conversation; a
+    workflow session roots each tree at one investigation, which its
+    children address as their parent. */
+export function conversations(state: DelegationState): Map<string, ConversationEntry> {
+  const index = new Map<string, ConversationEntry>();
+  const main = state.port.main;
+  if (main !== null) {
+    index.set('conversation', {
+      key: 'conversation',
+      conversationId: 'main',
+      generation: 0,
+      status: main.status(),
+      turnId: main.turnId(),
+      requestId: main.requestId(),
+      source: main.source(),
+      history: () => main.history(),
+    });
+  }
+  for (const entry of state.port.investigations?.() ?? []) index.set(entry.key, entry);
+  for (const child of state.children.values()) index.set(child.record.key, child.entry());
+  return index;
+}
+
+/** The index entry carrying one conversation id. */
+export function entryById(index: ReadonlyMap<string, ConversationEntry>, conversationId: string): ConversationEntry | undefined {
+  for (const entry of index.values()) {
+    if (entry.conversationId === conversationId) return entry;
+  }
+  return undefined;
+}
+
+/** The root conversation key of one entry, following parent links. */
+function rootKey(state: DelegationState, entry: ConversationEntry): string {
+  let current = entry;
+  while (current.child !== undefined) {
+    const parentKey = current.child.record.parent.conversationKey;
+    const parent = state.children.get(parentKey);
+    if (parent === undefined) return parentKey;
+    current = parent.entry();
+  }
+  return current.key;
+}
+
+/** Resolve one observable target inside the caller's own conversation tree. */
+export function requireSameTree(state: DelegationState, caller: Caller, conversationId: string, allowSelf: boolean): ConversationEntry {
+  const index = conversations(state);
+  const callerEntry = entryById(index, caller.conversationId);
+  const target = entryById(index, conversationId);
+  if (callerEntry === undefined || target === undefined) throw new ServiceError('conversation-forbidden', 403);
+  if (target.conversationId === caller.conversationId && !allowSelf) throw new ServiceError('conversation-forbidden', 403);
+  if (target.conversationId !== caller.conversationId && rootKey(state, target) !== rootKey(state, callerEntry)) {
+    throw new ServiceError('conversation-forbidden', 403);
+  }
+  return target;
+}
+
+/** The child carriers created by one conversation turn. */
+export function childrenOf(state: DelegationState, turnId: string): Child[] {
+  return [...state.children.values()].filter(child => child.record.parent.turnId === turnId);
+}
+
+/** The child carrier whose message namespace one journal id belongs to. */
+function childOfMessage(state: DelegationState, id: string): Child | undefined {
+  for (const child of state.children.values()) {
+    if (id.startsWith(`message:${child.record.conversationId}:`)) return child;
+  }
+  return undefined;
+}
+
+/** The bounded activity snapshot of one conversation; never its history. */
+export function summary(entry: ConversationEntry): Record<string, unknown> {
+  const messages = entry.history();
+  return {
+    conversationId: entry.conversationId,
+    generation: entry.generation,
+    status: entry.status,
+    activity: activity(entry.status, messages),
+    modelCalls: messages.filter(message => message.role === 'assistant').length,
+    toolCalls: messages.filter(message => message.role === 'tool').length,
+  };
+}
+
+/** What a working conversation is doing right now: tool, model, or terminal. */
+function activity(status: ConversationStatus, messages: readonly ConversationMessage[]): string {
+  if (status !== 'working') return status;
+  const receipts = new Set(messages.filter(message => message.role === 'tool').map(message => message.callRef));
+  for (const message of [...messages].reverse()) {
+    if (message.role !== 'assistant' || message.toolCalls === undefined) continue;
+    const open = message.toolCalls.some(call => !receipts.has(call.callRef));
+    return open ? 'tool' : 'model';
+  }
+  return 'model';
+}
+
+/** One committed call record, resolved by its callRef. */
+export function callRecord(state: DelegationState, callRef: string): CallRecord | undefined {
+  const value = state.port.records.get(`call:${callRef}`);
+  return isJsonObject(value) ? (value as CallRecord) : undefined;
+}
+
+/** The trailing admitted observe(wait) call of one conversation, if any.
+
+    Only a suspended wait keeps a `running` coordination call: every other
+    call commits its receipt inside its own batch, so the newest assistant
+    tool-call message of the turn is the wait position. The messages of one
+    turn are addressed by its `turnId`, not by the input that opened it: a
+    turn may carry several inputs, and only the turn identity is shared. A
+    `running` record without a prepared snapshot is not such a wait — the
+    batch declaration of a mixed batch marks its calls before parse runs — so
+    only a persisted admission resumes; the marker is closed by recovery. */
+export function suspendedCall(state: DelegationState, caller: Caller): CallRecord | undefined {
+  for (const message of [...caller.history()].reverse()) {
+    if (message.turnId !== undefined && message.turnId !== caller.turnId) continue;
+    if (message.role !== 'assistant' || message.toolCalls === undefined) continue;
+    for (const call of message.toolCalls) {
+      if (call.name !== 'conversation_observe') continue;
+      const record = callRecord(state, call.callRef);
+      if (record !== undefined && admittedWait(record)) return record;
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+/** Whether one running call record is an admitted wait rather than a dispatch marker. */
+function admittedWait(record: CallRecord): boolean {
+  return record.status === 'running' && record.prepared !== null && record.prepared !== undefined;
+}

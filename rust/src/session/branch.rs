@@ -1,0 +1,191 @@
+//! rewind 命令:从安全点建立并选中新分支,冻结原当前分支。
+//!
+//! 这是命令层而不是查询层:safePoints 只回答"哪些点可以分叉",rewind 在**一次
+//! 持久提交**里冻结原分支、写下新分支起点、更新 current 并留下回执,提交确认后
+//! 才返回。它**只准备起点**——不接纳输入、不派发模型或工具、不复活 input
+//! (根 timeline 合同「分支准备与执行接纳分离」)。
+//!
+//! 资格复核先于写入:回执幂等与 `expectedHead` 在当前快照上核对,忙时判据复用
+//! [read](super::read) 的 [`open_work_of`]——查询与命令必须按同一组计数回答
+//! "现在有没有未闭合的工作",否则列表给出点而命令把它拒掉。`blocked` 与关闭都
+//! 不是业务收尾。
+//!
+//! 记录形状与纯规则归 [records/timeline](../../records/timeline/README.md),本文件
+//! 只做"读快照 → 复核资格 → 组一批 → 提交",不另造状态机、不持有 current 副本。
+
+use serde_json::{Value, json};
+
+use super::Session;
+use super::SessionKind;
+use super::read::open_work_of;
+use super::state::change;
+use crate::errors::{Error, Result};
+use crate::records::timeline;
+
+/// 一次 rewind 回执在日志里的变更 id 前缀;`operationId` 因此是 session 内唯一的
+/// 幂等键,重放从已提交事实读回原回执,不需要第二份幂等表。
+const REWIND_PREFIX: &str = "rewind:";
+
+impl Session {
+    /// 从安全点 `point_id` 建立并选中新分支,冻结原当前分支。
+    ///
+    /// `expected_branch`/`expected_head` 是调用方保存的当前分支快照:两者必须与
+    /// 已提交的 `current` 整体相等才允许切换。只比 head 不够——从 A3 建出的空 B
+    /// 仍以 A3 为 head,旧 `{branchId: A, head: A3}` 必须失效(spec「新旧分支暂时
+    /// 共享同一个 head」)。不匹配是 `stale-branch` 409。
+    ///
+    /// 幂等:同一 `operation_id` 与同一 `point_id`+`expectedHead` 返回**原回执**
+    /// (`created=false`),不再切换、不回退新分支的 head、不切走之后的 current;
+    /// 同一 ID 换参数是 `rewind-id-conflict` 409。回执表示那次提交的结果,而不是
+    /// 此刻的 current。
+    ///
+    /// 忙时拒绝 `rewind-busy` 409,不隐式取消或等待:在途模型/工具调用、排队输入、
+    /// 未终结输入(含 `blocked` 检查点)、未收尾 child、待提交辅助工作、活动 loop
+    /// 调度、关闭已开始。调用方先走原取消与查询入口完成收尾再重试。
+    ///
+    /// 只写这一批时间线记录:冻结原分支、新分支(`head` 与 `baseHead` 都是截点
+    /// node,`createdSeq` 是本提交)、`current` 与回执。不写 node、不重构对话、
+    /// 不派发。未知点 `rewind-point-not-found` 404;generation/loop 按 kind 拒绝
+    /// `unsupported-capability` 400(它们没有四类安全点)。
+    pub fn rewind(
+        &self,
+        operation_id: &str,
+        point_id: &str,
+        expected_branch: &str,
+        expected_head: &str,
+    ) -> Result<Value> {
+        let kind = SessionKind::of(self.channel());
+        if !matches!(kind, SessionKind::Interactive | SessionKind::Workflow) {
+            return Err(Error::new("unsupported-capability", 400));
+        }
+        // 幂等键必须是可点名的:空 operationId 会让所有重试共用同一条记录。
+        if operation_id.is_empty() {
+            return Err(Error::new("invalid-input", 400));
+        }
+        self.check("rewind")?;
+
+        let mut state = self.lock();
+        let index = timeline::checked_timeline(state.journal.records())?;
+        if let Some(stored) = state
+            .journal
+            .records()
+            .get(&format!("{REWIND_PREFIX}{operation_id}"))
+        {
+            return replay(stored, point_id, expected_branch, expected_head);
+        }
+        let (point, frozen, current) =
+            qualify(&state, &index, point_id, expected_branch, expected_head, self.closing())?;
+        let commit_seq = state.journal.seq() + 1;
+        let branch = timeline::new_branch(
+            &crate::util::new_ref(),
+            &point.node_id,
+            &point.node_id,
+            commit_seq,
+        )?;
+        let receipt = receipt(operation_id, point_id, &current, &branch, commit_seq);
+        let changes = switch(frozen, &branch, operation_id, &receipt);
+        state.journal.append(&changes)?;
+        state.apply(&changes);
+        Ok(created(receipt))
+    }
+}
+
+/// 切换前的资格复核:目标点存在、`expectedHead` 与已提交 current 整体相等、当前无未闭合工作。
+///
+/// 一次锁内的同一份快照,所以分支解析、收尾判定与将要写下的 `current` 说的是同一
+/// 时刻的同一份事实。忙时拒绝而不隐式取消或等待——调用方先走原取消与查询入口收尾。
+fn qualify<'a>(
+    state: &super::state::SessionState,
+    index: &'a timeline::TimelineIndex,
+    point_id: &str,
+    expected_branch: &str,
+    expected_head: &str,
+    closing: bool,
+) -> Result<(&'a timeline::Point, &'a timeline::Branch, timeline::Current)> {
+    let Some(point) = index.points.get(point_id) else {
+        return Err(Error::new("rewind-point-not-found", 404));
+    };
+    // 整个 `{branchId, head}` 一起比:空分支与祖先同 head 时只看 head 会漏检。
+    let Some(current) = index.current.as_ref() else {
+        return Err(Error::new("stale-branch", 409));
+    };
+    if current.branch_id != expected_branch || current.head != expected_head {
+        return Err(Error::new("stale-branch", 409));
+    }
+    if open_work_of(state, closing).has_open_work() {
+        return Err(Error::new("rewind-busy", 409));
+    }
+    let Some(frozen) = index.branches.get(&current.branch_id) else {
+        return Err(Error::new("corrupt-session", 503));
+    };
+    Ok((
+        point,
+        frozen,
+        timeline::new_current(&current.branch_id, &current.head),
+    ))
+}
+
+/// 一次切换要提交的那一批:冻结原分支、新分支起点、`current`、回执。
+///
+/// 四条记录同批追加,因此重放不可能看到"分支已建而 current 仍指旧分支"或半冻结。
+/// 不写 node:新分支继承截点,路径由 `baseHead` 与 node 链表达。
+fn switch(
+    frozen: &timeline::Branch,
+    branch: &timeline::Branch,
+    operation_id: &str,
+    receipt: &Value,
+) -> Vec<Value> {
+    vec![
+        change(
+            format!("{}{}", timeline::BRANCH_PREFIX, frozen.branch_id),
+            timeline::branch_record(&timeline::freeze(frozen)),
+        ),
+        change(
+            format!("{}{}", timeline::BRANCH_PREFIX, branch.branch_id),
+            timeline::branch_record(branch),
+        ),
+        change(
+            timeline::CURRENT_KEY.to_owned(),
+            timeline::current_record(&timeline::new_current(&branch.branch_id, &branch.head)),
+        ),
+        change(format!("{REWIND_PREFIX}{operation_id}"), receipt.clone()),
+    ]
+}
+
+/// 一次切换的回执;`from` 是原分支,`branch` 是新建的那条。
+fn receipt(
+    operation_id: &str,
+    point_id: &str,
+    current: &timeline::Current,
+    branch: &timeline::Branch,
+    commit_seq: u64,
+) -> Value {
+    json!({
+        "operationId": operation_id,
+        "pointId": point_id,
+        "from": {"branchId": current.branch_id, "head": current.head},
+        "branch": {"branchId": branch.branch_id, "head": branch.head},
+        "commitSeq": commit_seq,
+    })
+}
+
+/// 同键重放:参数一致返回原回执,换参数是冲突。
+///
+/// 不看此刻的 current:回执表示原提交,重试时 B 可能已推进或已切到 C。
+fn replay(stored: &Value, point_id: &str, expected_branch: &str, expected_head: &str) -> Result<Value> {
+    let bound = stored["pointId"].as_str() == Some(point_id)
+        && stored["from"]["branchId"].as_str() == Some(expected_branch)
+        && stored["from"]["head"].as_str() == Some(expected_head);
+    if !bound {
+        return Err(Error::new("rewind-id-conflict", 409));
+    }
+    let mut receipt = stored.clone();
+    receipt["created"] = json!(false);
+    Ok(receipt)
+}
+
+/// 首次成功的回执:`created` 是交付标志,不落盘(持久事实里没有它)。
+fn created(mut receipt: Value) -> Value {
+    receipt["created"] = json!(true);
+    receipt
+}

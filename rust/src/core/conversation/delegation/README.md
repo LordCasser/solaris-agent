@@ -1,0 +1,51 @@
+# delegation：受监督委派与同树通信（F7）
+
+**用途**：让 interactive 主 conversation 与 workflow 的隔离调查（以及复用同一工具链的 child）通过四个内建系统工具创建并监督 child conversation——`conversation_create`/`conversation_observe`/`conversation_cancel`/`conversation_message`、有界递归（`maxGeneration`）与并发上限（`maxChildren`）、持久阻塞等待与等待环检测、ask 闭合快照问答与 send 材料投递、父级成功提交前的子项 join。
+
+**架构位置与职责边界**：本目录是 [core/conversation](../README.md) 的关系层——多个 conversation 之间的父子、等待与消息关系。子对话的记录/消息/turn 复用 [main.rs](../main.rs) 的既有机制；工具批次、回执与证据复用 [core/tool](../../tool/README.md) 全链路；child 的模型轮次复用 [core/execution](../../execution/interactive.rs) 的请求冻结与派发。提交边界、恢复与级联收束归 [session](../../../session/README.md)（`SessionState` 的 `children`/`inbox` 投影、驱动任务登记与唤醒信号）；声明校验归 [definitions/delegation.rs](../../../definitions/delegation.rs)，装配绑定归 session 的 `DelegationBinding`。共同合同是根 [conversation-delegation spec](../../../../../openspec/specs/conversation-delegation/spec.md)（schema `conversation-delegation@0.1.0`）。
+
+## 委派树的根
+
+委派树按 session kind 取根（[`state::conversations`](state.rs)）：
+
+- **interactive**：主 conversation 是唯一根，第 0 代。
+- **workflow / loop**：没有主 conversation；**每条调查各自是一棵树的根**，第 0 代。调查条目以检查点为权威状态（`active` → `working`，因取消收尾的显示 `cancelled`），对话记录取自日志，因此已收尾的调查仍在索引里——重放时 working child 的父级必须找得到。
+
+调查的 child 以调查的记录 id 为父级，`generation` 为 1，稳定 key 锚在**调查自己的 turn** 上；child 因此能按同一套同树规则观察/问询父调查（`observe` 的显式 id、`message` 的 ask/send）。调查作为父级的执行接线在 [core/execution/workflow](../../execution/workflow/README.md)。
+
+## 当前功能
+
+- **声明与注入**：channel 以 `delegation` 声明目标配置与边界（[`define_delegation`](../../../definitions/delegation.rs)，形状错误 → `invalid-delegation`）；四个系统工具名与 `end`/`read_artifact` 同为保留名，[`define_tool`](../../../definitions/tool.rs) 注册拒绝（`reserved-tool-name`）。声明了委派的 channel（interactive 或 workflow），其主 conversation / 调查与各代 child 的请求工具面注入四个系统工具；深度达到 `maxGeneration` 的对话不再暴露 `create`，伪造调用得到 failed/`delegation-generation-limit` 回执。
+- **conversation_create**（[`child.rs`](child.rs)）：同 turn 稳定 key 幂等找回同一 child（更换 target/material → failed/`delegation-key-conflict`）；代数越界 → `delegation-generation-limit`，session 内未收尾 child 数达上限 → `delegation-capacity`，未声明目标 → `delegation-target-not-allowed`。child 的 turn、记录（`conversation:child:<创建turn>:<key>`）、系统前缀（围栏 + target 指令 + end 义务 + 自身/父级身份行）与开口材料消息同创建回执**同一批次原子提交**；随后 spawn 独立驱动任务跑完整工具链，完成只能来自按 target `end` schema 校验的 standalone `end`，普通文本把原正文与遗漏 end 反馈同批入史后继续。`end` 候选只有当 child 记录仍是 `working` 时才提交——停止或取消已收尾的 child 保持自己的状态，迟到的 end 不改写、不发布候选；每次模型派发前先登记 pending attempt（终态在同一日志 id 下补全）。嵌套创建按**执行方 turn** 归属：child 驱动循环把原输入记录改写为自己的 `turnId` 作为执行者事实（requestId 保持原输入），因此 grandchild 的稳定 key、parent 链与"本 turn 的直接 child"判定都锚在创建它的 conversation 上。
+- **conversation_observe**（[`observe.rs`](observe.rs)）：省略 `conversationIds` 观察当前 turn 的直接 child（>100 → `observation-too-large`）；显式 ids 1..100 不重复，按同 session、同输入、同归属树解析（跨树/未知/不允许自引用 → `conversation-forbidden` 403）。`wait` 缺省/false 从已提交事实返回有界摘要（身份、代数、状态、activity、modelCalls、toolCalls），reason=`snapshot`。`wait:true` 挂起前按序检查：caller 有未消费消息 → reason=`message`；任一目标已终结（含无目标）→ reason=`completed`；否则把原调用持久接纳为 running，做等待环检测（成环 → failed/`wait-deadlock`，details=`{constraint:"wait-cycle", conversationId, targetConversationId}`，会话继续），然后注册唤醒并挂起——不发起模型请求、不建独立等待任务；任一目标终结即唤醒，回执**重读提交事实**而不是缓存挂起时刻的快照。期限沿用原输入 `deadlineAt`，到期 failed/`deadline`。
+- **等待与唤醒**（[`wait_graph.rs`](wait_graph.rs)）：依赖边由已提交事实派生——未终结 child 的隐式父⇒子 join 边、各对话已接纳未解除的 observe(wait) 显式边（[`state.rs`](state.rs) 的 `suspended_wait` 按"本 turn 最后一条带 toolCalls 的 assistant 消息里仍 running 的 observe"定位）；候选目标沿图可达调用方（含自身）即拒绝。唤醒是纯通知：`Session` 上的 `tokio::sync::watch` 计数（每次终态提交 `notify_waiters`），等待点醒来重读事实；等待受原输入期限约束（有界或依赖环检测拒绝，不无界悬空）。
+- **conversation_message**（[`message.rs`](message.rs)）：`ask` 以目标最近闭合边界（全部 toolCalls 已配对）的冻结历史 + 固定问答指令 + 问题构成一次**无工具请求**，用目标配置的采样身份发起（attempt 归发送方输入计量、沿发送方期限），回答 `{answer}` 沿原调用回执返回；上下文超预算 → failed/`context-budget`；不修改目标历史。`send` 以原 callRef 为稳定消息身份，把收件事实（`inbox:<callRef>`，`delivery: pending`）随回执同批提交，不调用模型；目标已终结 → failed/`target-finished`。目标在每轮模型请求前按接纳顺序消费 pending 消息（`before_round` → `consume`）：以标记发送方的内部 user 消息入史（不构成新授权），delivery 同批改 `consumed`；对话收束时未消费消息显式落 `discarded`。ask/send/create 均复核当前 read 授权（失败 → `conversation-forbidden`，授权不明沿原链 blocked）。
+- **conversation_cancel**（[`child.rs`](child.rs)）：只作用于本 turn 的直接 child（否则 `conversation-forbidden` 403）；级联把该 child 及全部后代按最深在前闭合——未配对调用闭合、turn 关闭、记录落 `cancelled`、pending 收件落 `discarded`，同批提交后唤醒等待方并协作取消（cancel 信号 + abort）各驱动任务；已终结目标原样返回其状态。本地停止不撤销外部副作用。
+- **父级 join 与完成竞争**（[`wait_graph.rs`](wait_graph.rs)）：成功提交前先消费已接纳消息（有则继续下一轮由模型重判，end 候选可被推迟：回执先配对入史、循环继续），再等待本 turn 全部 child 终态；join 期间新到的消息同样触发重判。interactive 主 turn 与 workflow 调查共用这套闸门；workflow 输入没有自己的执行期限，调查的等待只受 session 关闭与等待图约束。
+- **恢复**（[`child.rs`](child.rs) 的 `adopt_children`/`resume_after_restart` 与 session `recover`）：重放重建全部 child 投影（working child 的父对话必须未终结，否则 `corrupt-session`）；interactive 挂起在已接纳 observe 等待上的子树**续等**——恢复已接纳的 running 调用并重新挂起，不重跑已完成轮次；其余中断点以 `result-unknown` 收束并级联后代。workflow 侧（[session/workflow.rs](../../../session/workflow.rs)）与 TS 一致：被打断的调查整体以 `result-unknown` 收尾并在同批级联它的 child 子树，`advance` 随后从检查点重建调查（新 turn，不复用旧 child），不续等挂起的等待。
+
+**记录形状**：child 记录（`conversation:child:<创建turn>:<key>`）在主 conversation 记录之上增加 `target`/`generation`/`delegationKey`/`material`/`parent:{conversationKey,conversationId,turnId}`/`status`（working|completed|failed|cancelled，completed 另携 `candidate`）；收件记录 `inbox:<callRef>`：`{messageId, senderConversationId, targetKey, targetTurn, content, delivery}`。
+
+**与 Python 侧的偏离**（0.1.0 最小闭环）：等待边派生遇到畸形已接纳等待事实（rawArguments 非 JSON、ids 非字符串）时跳过该边而不是 `corrupt-session`——接纳路径已校验这些形状，实际流程不可达；驱动任务的停止是协作取消信号加 `abort`（Python 为 `task.cancel()`）；send 不唤醒 observe 等待者、maxChildren 按 session 内全部未收尾 child 计数——与 Python 侧共同的最小闭环偏离，见 [Python 侧 README](../../../../../python/src/solaris_agent/core/conversation/delegation/README.md)。
+
+**workflow 调查作为父级时与 TS/Python 的对齐与偏离**：与 TS 一致——调查是第 0 代根、协调工具按代数注入、`end` 前 join、取消/恢复同批级联子树、恢复以 `result-unknown` 收束后重建调查。与 Python 的偏离：Python 在恢复时**续等**挂起在已接纳 observe 等待上的调查（`stage_closures(skip=keep)` + `resume_after_restart`），Rust 与 TS 一致地不续等——被打断的调查整体以 `result-unknown` 收尾并从检查点重建。原因：workflow 输入没有自己的执行期限，续等会让一个挂起的调查在无人观察时无界等待；重建则把"未完成的调查"交回 `advance` 重跑，语义更保守。此外 Rust 在 `close()` 时立起 `closing` 闸门（TS 有同名机制，Python 用 `_closing` 标志），避免关闭留下"父已收尾而 child 仍 working"的不可恢复形态。
+
+## 文件
+
+| 文件 | 当前功能 |
+|---|---|
+| [`../delegation.rs`](../delegation.rs) | 目录入口：子模块声明与 crate 内重导出（`run_tool`、`specs_for`、`before_round`、`ready_to_finish`、级联/恢复入口）。 |
+| [`specs.rs`](specs.rs) | 四个系统工具的锁定 schema、固定指引文案与按代数裁剪的工具面（深度达标即隐藏 create）；保留名判定。 |
+| [`state.rs`](state.rs) | 会话侧索引的有界视图：委派树的根（interactive 的主 conversation 或流程 kind 的各条调查）与全部 child 的统一 `Entry`、调查条目状态折算（`shown_status`）、`target_of`（条目 → 消息目标）、同树目标解析（`require_same_tree`）、直接 child 查找、有界活动摘要（`summary`）、挂起等待定位（`suspended_wait`）、日志 id 构造；含 key 形状单元测试。 |
+| [`child.rs`](child.rs) | child 的创建与幂等找回（稳定 key/冲突/代数/容量）、驱动循环（每轮 before_round → pending attempt 登记 → 采样 → 工具批；执行者事实按本 child turn 改写）、working 守卫下的 `end` 完成提交、失败/取消闭合、子树级联（`close_subtree`/`stage_cascade`/`stage_turn_closures`）、驱动任务 spawn/cancel/join、恢复（`resume_after_restart`/`adopt_children`）；含 key/material 形状与创建回执单元测试。 |
+| [`observe.rs`](observe.rs) | `conversation_observe`：目标解析（显式 ids/直接 child 与容量上限）、快照/挂起/环检测分派、挂起-复核循环（watch 订阅先于首次事实检查）、恢复续等（`resume`）与各循环轮前钩子（`before_round`：续等挂起调用 + 消费消息）。 |
+| [`message.rs`](message.rs) | `conversation_message`：闭合边界快照（`closed_history`）、采样身份解析（主对话按 channel 级、child 按目标配置、调查按它锁定的命名配置）、ask 无工具采样链（含上下文预算估算）、send 收件接纳、消息消费（`consume`）与收束丢弃（`discard_pending`）、材料 read 授权复核；含预算估算单元测试。 |
+| [`wait_graph.rs`](wait_graph.rs) | 等待依赖：唤醒通知（`notify`/`subscribe`/`wait`，期限有界）、父级 join（`join_children`）与完成前置（`ready_to_finish`）、依赖边派生（隐式 join 边 + 显式 observe 边）与环检测（`deadlock_target`）。 |
+| [`receipts.rs`](receipts.rs) | 系统调用回执配对：succeed/fail/reject 与推迟批提交（`commit_deferred`），staged 变更与配对消息同批落盘，非 running 调用不被迟到结果改写；含日志 id 单元测试。 |
+| [`tools.rs`](tools.rs) | `run_tool` 派发入口：授权（execute 三态）→ `conversation_create` 在授权返回后、创建 child 前复查输入是否已收束（已收束 → 该调用闭合为 not-executed 携收束原因，不创建 child、不派发驱动任务）→ 参数校验（含未声明字段拒绝）→ 四个保留名分派；deadline/授权不明/存储错误沿原执行链传播，其余降级为单工具 failed 回执，停止信号生效时不做收尾写入。 |
+
+端到端验收见 [`../../../../tests/delegation.rs`](../../../../tests/delegation.rs)(十一场景,对齐 `python/tests/test_delegation.py`)与 [`../../../../tests/workflow_delegation.rs`](../../../../tests/workflow_delegation.rs)(workflow 调查作为第 0 代父级,七场景)。
+
+**共同合同**：[根 openspec](../../../../../openspec/) · [conversation-delegation](../../../../../openspec/specs/conversation-delegation/spec.md)
+
+[上一级](../README.md)

@@ -1,0 +1,436 @@
+//! 工具回执:调用终态与 tool 消息同批配对提交。
+//!
+//! 一个批次提交进它的目标对话(主 conversation、隔离调查或委派 child):调用
+//! 记录是 session 级事实,消息只进入所属对话,因此调查历史不会混入公开消息面。
+//! 超大参数(序列化 >64KB)只在内容寻址 artifact 里存一份全文:assistant 消息、
+//! call 记录与快照都携带 `argumentsRef`/`preparedRef` 标记(与工具证据同一
+//! 机制,可经 read_artifact 读回);序列化 >1MiB 的参数在派发前拒绝,外部动作
+//! 不先于持久预算发生。
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::core::conversation::append_messages;
+use crate::session::{Session, SessionState, Target, change};
+
+/// 参数原文内联上限:超过则引用化,全文唯一存放处是 artifact。
+pub(crate) const ARGUMENTS_INLINE_LIMIT: usize = 64 * 1024;
+/// 派发前的参数字节上限:超过即拒绝(`tool-arguments-too-large`),不执行。
+pub(crate) const ARGUMENTS_MAX_BYTES: usize = 1024 * 1024;
+
+/// call 记录在日志里的变更 id。
+pub(crate) fn call_id(call: &Value) -> String {
+    format!("call:{}", call["callRef"].as_str().unwrap_or_default())
+}
+
+/// 回执 tool 消息的错误文本。
+pub(crate) fn error_text(code: &str) -> String {
+    format!("Tool error: {code}.")
+}
+
+/// 一个调用的持久 error 对象:code 是调用方分支的稳定词表,message 是可读细节。
+pub(crate) fn failure(code: &str) -> Value {
+    json!({"code": code, "message": error_text(code)})
+}
+
+/// 一个 artifact 负载的引用标记;`key` 是它的引用字段名。
+fn marker(data: &[u8], key: &str) -> Value {
+    let digest = format!("{:x}", Sha256::digest(data));
+    json!({key: digest, "bytes": data.len()})
+}
+
+fn serialize_raw(raw: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!(raw)).unwrap_or_default()
+}
+
+/// 把一个原始参数字符串持久化:内联,或写成 artifact 后引用。
+///
+/// 标记是字符串形态(它替代的就是一个原始参数字符串)。
+pub(crate) fn reference_arguments(raw: &str, directory: &Path) -> crate::errors::Result<Value> {
+    let data = serialize_raw(raw);
+    if data.len() <= ARGUMENTS_INLINE_LIMIT {
+        return Ok(json!(raw));
+    }
+    let reference = format!("{:x}", Sha256::digest(&data));
+    super::evidence::write_artifact(directory, &reference, &data)?;
+    Ok(json!(
+        serde_json::to_string(&marker(&data, "argumentsRef")).unwrap_or_default()
+    ))
+}
+
+/// 把一个 prepared 快照持久化:内联,或写成 artifact 后引用。
+pub(crate) fn reference_prepared(value: &Value, directory: &Path) -> crate::errors::Result<Value> {
+    let data = super::evidence::serialize(value);
+    if data.len() <= ARGUMENTS_INLINE_LIMIT {
+        return Ok(value.clone());
+    }
+    let reference = format!("{:x}", Sha256::digest(&data));
+    super::evidence::write_artifact(directory, &reference, &data)?;
+    Ok(marker(&data, "preparedRef"))
+}
+
+/// 承载模型原始 toolCalls 的 assistant 历史条目。
+pub(crate) fn assistant_value(calls: &[Value]) -> Value {
+    json!({
+        "role": "assistant",
+        "content": "",
+        "toolCalls": calls.iter().map(|call| json!({
+            "callRef": call["callRef"],
+            "id": call["id"],
+            "name": call["name"],
+            "arguments": call["arguments"],
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// 一条配对回执 tool 消息;`callId` 是 provider 侧配对 id。
+pub(crate) fn tool_value(call: &Value, content: &str, is_error: bool) -> Value {
+    json!({
+        "role": "tool",
+        "callRef": call["callRef"],
+        "callId": call["id"],
+        "name": call["name"],
+        "content": content,
+        "isError": is_error,
+    })
+}
+
+/// 基础 call 记录:模型原始事实,尚未解释;超大原文引用化。
+pub(crate) fn new_call(
+    call: &Value,
+    record: &Value,
+    turn: &str,
+    directory: &Path,
+) -> crate::errors::Result<Value> {
+    Ok(json!({
+        "callRef": call["callRef"],
+        "name": call["name"],
+        "rawArguments": reference_arguments(call["arguments"].as_str().unwrap_or_default(), directory)?,
+        "prepared": Value::Null,
+        "status": "running",
+        "turnId": turn,
+        "requestId": record["requestId"],
+    }))
+}
+
+/// 批次或授权层拒绝的 call 记录(未派发)。
+pub(crate) fn rejected(
+    call: &Value,
+    record: &Value,
+    turn: &str,
+    code: &str,
+    directory: &Path,
+) -> crate::errors::Result<Value> {
+    let mut value = new_call(call, record, turn, directory)?;
+    value["status"] = json!("not-executed");
+    value["error"] = failure(code);
+    Ok(value)
+}
+
+/// 在解释参数前先把模型原始事实与 prepared 快照持久为 running 调用。
+///
+/// 已被停止、失败或恢复批闭合的调用保持原状态:不再改写回 running。
+pub(crate) fn open_running(
+    session: &Session,
+    call: &Value,
+    record: &Value,
+    turn: &str,
+    prepared: Option<&Value>,
+) -> crate::errors::Result<()> {
+    let mut state = session.lock();
+    if state
+        .calls
+        .get(call["callRef"].as_str().unwrap_or_default())
+        .is_some_and(|existing| existing["status"] != "running")
+    {
+        return Ok(());
+    }
+    let directory = crate::core::artifacts_dir(state.journal.path());
+    let mut base = new_call(call, record, turn, &directory)?;
+    if let Some(prepared) = prepared {
+        base["prepared"] = reference_prepared(prepared, &directory)?;
+    }
+    let changes = vec![change(call_id(call), base)];
+    state.journal.append(&changes)?;
+    state.apply(&changes);
+    Ok(())
+}
+
+/// 在解释任何调用之前,先把模型的 toolCalls 事实入史。
+///
+/// 中断的批次因此仍能看到模型实际请求了什么;超大原文入史时引用化,全文
+/// 唯一存放处是 artifact。
+pub(crate) fn commit_assistant(
+    session: &Session,
+    target: Target<'_>,
+    turn_id: &str,
+    calls: &[Value],
+) -> crate::errors::Result<()> {
+    let mut state = session.lock();
+    let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
+    let directory = crate::core::artifacts_dir(state.journal.path());
+    let mut referenced = Vec::with_capacity(calls.len());
+    for call in calls {
+        let mut entry = call.clone();
+        entry["arguments"] =
+            reference_arguments(call["arguments"].as_str().unwrap_or_default(), &directory)?;
+        referenced.push(entry);
+    }
+    let mut changes = Vec::new();
+    append_messages(
+        &mut changes,
+        &target.record_id(),
+        &conversation,
+        vec![assistant_value(&referenced)],
+        turn_id,
+    );
+    state.journal.append(&changes)?;
+    state.apply(&changes);
+    Ok(())
+}
+
+/// 在同一批里提交一个调用终态与它的配对 tool 消息。
+///
+/// 已被停止、失败或恢复批次闭合的调用保持原状态:迟到结果不重写、不
+/// 重复配对。
+pub(crate) fn commit(
+    session: &Session,
+    target: Target<'_>,
+    terminal: Value,
+    message: Value,
+    turn_id: &str,
+) -> crate::errors::Result<()> {
+    let call_ref = terminal["callRef"].as_str().unwrap_or_default().to_owned();
+    let mut state = session.lock();
+    if state
+        .calls
+        .get(&call_ref)
+        .is_some_and(|existing| existing["status"] != "running")
+    {
+        return Ok(());
+    }
+    let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
+    let mut changes = vec![change(format!("call:{call_ref}"), terminal)];
+    append_messages(
+        &mut changes,
+        &target.record_id(),
+        &conversation,
+        vec![message],
+        turn_id,
+    );
+    state.journal.append(&changes)?;
+    state.apply(&changes);
+    Ok(())
+}
+
+/// 已收尾输入携带的收束原因:它自己的 code,否则它的状态,再否则 cancelled。
+pub(crate) fn settled_close_code(state: &SessionState, request_id: &str) -> String {
+    state
+        .input(request_id)
+        .and_then(|record| {
+            record["code"]
+                .as_str()
+                .or_else(|| record["status"].as_str())
+        })
+        .unwrap_or("cancelled")
+        .to_owned()
+}
+
+/// 收尾一次迟到的模型结果:结果本身丢弃,批次已提交进历史的调用按收束
+/// 原因闭合,配对不变式在迟到到达后仍然成立。
+pub(crate) fn close_late_result(
+    session: &Session,
+    target: Target<'_>,
+    turn: &str,
+    request_id: &str,
+) -> crate::errors::Result<()> {
+    let mut state = session.lock();
+    let mut changes = Vec::new();
+    let mut messages = Vec::new();
+    let code = settled_close_code(&state, request_id);
+    stage_open_closures(
+        &state,
+        target,
+        &mut changes,
+        &mut messages,
+        turn,
+        request_id,
+        &code,
+    );
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
+    append_messages(
+        &mut changes,
+        &target.record_id(),
+        &conversation,
+        messages,
+        turn,
+    );
+    state.journal.append(&changes)?;
+    state.apply(&changes);
+    Ok(())
+}
+
+/// 扫清并提交已收束 turn 下残留的未配对调用;没有残留时不写。
+///
+/// 回执消息各带自己的 turnId,因此按物理下标手工推进计数,一条 conversation
+/// 记录变更承载终值。
+pub(crate) fn close_stranded_closures(
+    session: &Session,
+    target: Target<'_>,
+) -> crate::errors::Result<()> {
+    let mut state = session.lock();
+    let mut changes = Vec::new();
+    let mut messages = Vec::new();
+    stage_stranded_closures(&state, target, &mut changes, &mut messages);
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let conversation_id = state
+        .conversation_of(target)
+        .and_then(|conversation| conversation["conversationId"].as_str().map(str::to_owned))
+        .ok_or_else(corrupt)?;
+    let mut bumped = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
+    for message in messages {
+        let index = bumped["messageCount"].as_u64().unwrap_or_default() as usize;
+        changes.push(change(
+            crate::core::conversation::message_id(&conversation_id, index),
+            message,
+        ));
+        bumped["messageCount"] = json!(index as u64 + 1);
+    }
+    changes.push(change(target.record_id(), bumped));
+    state.journal.append(&changes)?;
+    state.apply(&changes);
+    Ok(())
+}
+
+/// 闭合一个 turn 尚未配对的调用,保证历史始终可配对。
+///
+/// 未派发的调用按 `not-executed` 闭合;已派发仍 `running` 的调用按
+/// `failed` + 收束原因闭合——外部结果未确认,不猜测。失败、停止与恢复
+/// 批次都经过这里。call 记录变更进 `changes`,回执消息值进 `messages`,
+/// 由调用方成组入史。
+pub(crate) fn stage_open_closures(
+    state: &SessionState,
+    target: Target<'_>,
+    changes: &mut Vec<Value>,
+    messages: &mut Vec<Value>,
+    turn_id: &str,
+    request_id: &str,
+    code: &str,
+) {
+    let directory = crate::core::artifacts_dir(state.journal.path());
+    for message in state.messages_of(target) {
+        if message["turnId"] != turn_id || message["role"] != "assistant" {
+            continue;
+        }
+        for call in message["toolCalls"].as_array().into_iter().flatten() {
+            stage_closure(
+                state, target, call, turn_id, request_id, code, &directory, changes, messages,
+            );
+        }
+    }
+}
+
+/// 闭合已收束 turn 下仍未配对的调用。
+///
+/// 停止批与批次提交之间的残留形态——调用在停止决定落盘之后才被提交为
+/// running——在下一次复用或恢复对话前由此扫清;收束原因是所属 turn 的状态。
+pub(crate) fn stage_stranded_closures(
+    state: &SessionState,
+    target: Target<'_>,
+    changes: &mut Vec<Value>,
+    messages: &mut Vec<Value>,
+) {
+    let directory = crate::core::artifacts_dir(state.journal.path());
+    for message in state.messages_of(target) {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        let calls = message["toolCalls"].as_array().into_iter().flatten();
+        for call in calls.cloned().collect::<Vec<_>>() {
+            let turn = message["turnId"].as_str().unwrap_or_default().to_owned();
+            let Some(record) = state.turns.get(&turn) else {
+                continue;
+            };
+            let status = record["status"].as_str().unwrap_or_default();
+            // 仍开放的 turn(running/blocked)不扫清:它的批次还在推进。
+            if crate::session::OPEN_TURNS.contains(&status) {
+                continue;
+            }
+            let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
+            stage_closure(
+                state,
+                target,
+                &call,
+                &turn,
+                &request_id,
+                status,
+                &directory,
+                changes,
+                messages,
+            );
+        }
+    }
+}
+
+/// 一个未配对调用的闭合变更与回执;已配对或已终结的调用原样跳过。
+fn stage_closure(
+    state: &SessionState,
+    target: Target<'_>,
+    call: &Value,
+    turn_id: &str,
+    request_id: &str,
+    code: &str,
+    directory: &Path,
+    changes: &mut Vec<Value>,
+    messages: &mut Vec<Value>,
+) {
+    let reference = call["callRef"].as_str().unwrap_or_default();
+    if receipted(state, target, reference) {
+        return;
+    }
+    let value = match state.calls.get(reference) {
+        Some(existing) if existing["status"] == "running" => {
+            let mut closed = existing.clone();
+            closed["status"] = json!("failed");
+            closed["error"] = failure(code);
+            closed
+        }
+        Some(_) => return,
+        None => {
+            let record = json!({"requestId": request_id});
+            match rejected(call, &record, turn_id, code, directory) {
+                Ok(value) => value,
+                Err(_) => return,
+            }
+        }
+    };
+    changes.push(change(format!("call:{reference}"), value));
+    let receipt_message = tool_value(call, &error_text(code), true);
+    // 回执消息自带 turnId:成组追加会覆盖同一值,扫清路径因此也能带自己的 turn。
+    messages.push(change_turn(receipt_message, turn_id));
+}
+
+/// 给一条回执消息盖上它自己的 turnId。
+fn change_turn(mut message: Value, turn_id: &str) -> Value {
+    message["turnId"] = json!(turn_id);
+    message
+}
+
+/// 一个调用是否已有配对回执消息在历史里。
+fn receipted(state: &SessionState, target: Target<'_>, call_ref: &str) -> bool {
+    state
+        .messages_of(target)
+        .iter()
+        .any(|message| message["role"] == "tool" && message["callRef"] == call_ref)
+}
+
+fn corrupt() -> crate::errors::Error {
+    crate::errors::Error::new("corrupt-session", 503)
+}

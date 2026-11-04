@@ -1,0 +1,13 @@
+//! 职责见 arch_example 对应 md;行为合同见根 openspec。
+//!
+//! checkpoint 已承接 workflow/loop 检查点记录的形状、revision helper 与重放
+//! 校验;loop 已承接调度记录的固定时点算术;timeline 已承接分支记录的形状、
+//! 构造与派生索引;其余文件仍是空占位。
+
+mod binding;
+pub(crate) mod checkpoint;
+pub(crate) mod r#loop;
+mod queue;
+mod schedule;
+pub(crate) mod timeline;
+mod turn;

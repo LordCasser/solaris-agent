@@ -1,0 +1,21 @@
+# util：共享叶子函数
+
+util 收不需要知道 session、records、ToolCall 或当前权限的无业务小函数:JSON 值的独立副本、UTF-8 完整字符边界、按调用方期限与取消信号结束的本地等待。
+
+## 架构位置与职责边界
+
+本目录是横切叶子而不是所有权层:调用方提供具体值和预算,这里只返回副本、字节边界或本地等待结果。凡需决定授权、提交、重试、状态归属或恢复资格的逻辑都留在拥有该状态的组件,不以工具函数形式搬入;进入此处的条目应先回答"为什么没有所有者",因此保持最小、增长即警报。
+
+扩展阅读:[arch_example/util/README.md](../../../arch_example/util/README.md);共同合同:[tool-conversations](../../../openspec/specs/tool-conversations/spec.md)。
+
+## 当前能力
+
+F1–F3 实际用到的叶子已实现:JSON 值深拷贝、JSON 对象形状判断与声明键校验(`onlyKeys`,错误码由调用方提供)、UUID 引用生成与小写 UUID 形状判断、UTC ISO-8601 时间戳(`Date.toISOString`,带 `Z` 后缀;与 Python `+00:00` 形式同属 ISO-8601,不要求逐字节一致)、epoch 毫秒与时点互相换算、按毫秒推算的绝对期限与剩余毫秒/到期判断。F8 起时间叶子多了一层**可注入时钟**:`Clock` 接口只有 `now()` 与 `callLater(ms, cb)` 两个方法,`now`/`deadlineAfter`/`millisecondsUntil`/`expired`/`callLater` 全部读同一个已安装时钟,`useClock(clock)` 安装并返回被替换的时钟(测试用可控时钟驱动 loop 的时间点与唤醒;进程内默认时钟是墙钟加 `setTimeout`)。剩余毫秒与到期判断都按 epoch 毫秒差算,不依赖两处独立取时的相等。未实现:有界等待原语(`core/model/attempt.ts` 自行用 `AbortSignal` + 定时器表达,未抽到此处)、UTF-8 字节边界(当前无使用者)。
+
+## 文件
+
+- `json.ts`:`clone` JSON 值深拷贝;`isJsonObject` 排除 null/数组的对象窄化;`onlyKeys` 拒绝声明中的未知键。
+- `ids.ts`:`newRef` 生成小写 UUID 记录引用;`isUuid` 判断小写 UUID 字符串。
+- `time.ts`:`Clock`/`Timer` 类型与 `clock()`/`useClock()`(可注入时钟);`now()` 返回当前 UTC 时间的 ISO-8601 字符串;`epochMs(iso)`/`isoAt(ms)` 时点与 epoch 毫秒互转;`deadlineAfter(ms)` 给出该毫秒数之后的绝对时刻;`millisecondsUntil(iso)` 返回剩余毫秒数;`expired(iso)` 判断期限是否已到(缺省期限为未到);`callLater(ms, cb)` 在安装的时钟上装上一次性唤醒。
+
+上一级:[TypeScript README](../../README.md)

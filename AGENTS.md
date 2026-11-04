@@ -3,7 +3,6 @@
 - `main` 维护可复用的云端 agent SDK；领域应用、业务客户端和前端由应用自行装配。
 - 业务项目只依赖公开包入口，通过版本依赖更新核心；分支/worktree 用于开发隔离，不作为下游同步 SDK 的分发方式。内部状态、日志和投影不作为公共 API，包消费验证须在源码目录之外使用实际分发产物。
 - 原生实现位于一级 `typescript/`、`rust/`、`python/`。根 `openspec/` 只定义共同功能、公开接口和可观察执行语义；各语言 `openspec/` 定义实现约束，通过链接引用共同合同，不复制行为规格。
-- 根 `docs/` 维护共同架构、产品范围、跨语言验收与研究依据；语言 API、模块目录、并发与资源管理、依赖和开发部署细节放在对应语言 `docs/`。不要求三种语言采用相同目录树、类型或内部记录编码。
 - 先读根共享 spec、对应语言 spec/docs 和实现，再改代码。语言设计遵循本语言惯例，不照译另一语言的结构；设计中的未来能力不等于当前交付。
 - 共同功能 change 在根目录维护，tasks 逐语言链接实现与失败/恢复验证；三种语言均完成后才可宣称跨语言完成并归档。只改变一种语言内部结构且不改变共同语义的 change 放该语言目录；一旦改变公开行为，先更新根合同并安排三语言验收。
 - 新行为在三种语言同步落地。语言 API 遵循各自惯例；公开 HTTP 资源、字段和可观察的执行语义保持一致。
@@ -16,4 +15,18 @@
 - 对抗性验证持久接纳、幂等、当前授权、停止优先级、冻结请求、工具配对和显式恢复。受控测试与真实联调分别记录。
 - 确定性、简单子任务使用 Luna 子代理。Rust 验证结束及时清理本项目 `target/`，保留锁文件，不清理全局依赖缓存。
 
-验证入口：`cd typescript && npm test`；`cd python && .venv/bin/python -m pytest -q tests`；`cd rust && cargo test`（可选 MCP 用 `--features mcp`）。
+## 文档分层与同步
+
+项目文档分为三层，各层记录自身职责，通过链接关联，避免重复维护同一事实：
+
+1. **根层**：根 `README.md` 维护项目特性树及文档入口；根 `docs/` 维护整体架构、产品范围、跨语言验收与研究依据；根 `openspec/` 维护共同合同，`openspec/changes/` 记录架构级变更及共同功能、公开行为变更的动机、设计与验收。
+2. **语言分包层**：`typescript/`、`rust/`、`python/` 的 `README.md` 与 `docs/` 维护本语言的实现架构、API、模块关系、并发与资源管理、依赖和开发部署细节；各自的 `openspec/changes/` 记录该语言内部的变更，涉及共同合同的部分链接根 change。不要求三种语言采用相同目录树、类型或内部记录编码。
+3. **代码模块目录层**：每个承载代码的模块目录，包括最小叶子目录，必须有随代码维护的 `README.md`，说明模块用途、在整体架构中的位置与职责边界、当前具备的功能，并按文件简洁介绍本目录中每个代码文件的功能。子模块通过链接关联其 README，具体实现说明就近维护。
+
+- 修改代码时，必须在同一变更中同步更新受影响的文档，尤其是代码所在模块目录的 `README.md`；新增、删除、移动代码文件或调整职责时，同步更新文件介绍、模块关系和相关链接。
+- 功能、架构或公开行为发生变化时，同步更新对应层级的特性树、架构说明、spec 与 change；涉及多个层级时逐层保持一致。change 记录变更过程，README 和架构文档描述当前实际状态，不能仅追加 change 而保留过时说明。
+- 完成变更前检查文档与代码是否一致；受影响模块缺少 README 或文件介绍时，应随本次变更补齐。文档同步是代码变更的完成条件。
+
+验证入口：`cd typescript && PATH=/opt/homebrew/bin:$PATH npm test`；`cd python && .venv/bin/python -m pytest -q tests`；`cd rust && cargo test`（可选 MCP 用 `--features mcp`）。
+
+TypeScript 测试必须用 Node.js >= 24（`package.json` 的 `engines` 已声明）：`src/storage/lock.ts` 依赖 `node:sqlite`，而在 Node 22 下 `npm test` 会以 `ERR_UNKNOWN_BUILTIN_MODULE` 让 32 项失败，看起来像代码回归。本机默认 PATH 是 Node 22，因此命令前必须带 `PATH=/opt/homebrew/bin:$PATH`（详见 [typescript/README.md](typescript/README.md)）。

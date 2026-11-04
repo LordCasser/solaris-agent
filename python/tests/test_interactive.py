@@ -1,0 +1,412 @@
+"""Interactive channel tests: history, followUp queue, messages, stop cascades."""
+
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from uuid import uuid4
+
+from solaris_agent import ModelError, ServiceError, define_interactive_channel
+from solaris_agent.core.surface import activity
+
+from .fakes import (FakeProtocol, PRINCIPAL, make_interactive_server, make_server)
+
+
+class GatedProtocol:
+    """Protocol double holding each call until released, yielding queued texts."""
+
+    def __init__(self, texts):
+        self.calls = 0
+        self.requests = []
+        self._texts = list(texts)
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def stream(self, request):
+        self.calls += 1
+        self.requests.append(request)
+        return self._stream()
+
+    async def _stream(self):
+        self.started.set()
+        await self.release.wait()
+        yield {"type": "result", "text": self._texts.pop(0), "stop": "stop"}
+
+
+class InteractiveTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._temp = tempfile.TemporaryDirectory(prefix="solaris-interactive-")
+        self.data_dir = Path(self._temp.name)
+        self.server = None
+
+    async def asyncTearDown(self):
+        if self.server is not None:
+            await self.server.close()
+        self._temp.cleanup()
+
+    def _server(self, protocol, **assembly):
+        self.server = make_interactive_server(self.data_dir, protocol, **assembly)
+        return self.server
+
+    def _create(self, protocol, **assembly):
+        server = self._server(protocol, **assembly)
+        return server.create_session(channel="chat", session_id=str(uuid4()),
+                                     principal=PRINCIPAL)
+
+    def _changes(self, session):
+        path = self.data_dir / "chat" / (session.session_id + ".jsonl")
+        self.assertTrue(path.exists())
+        return [change for line in path.read_text(encoding="utf-8").splitlines()
+                for change in json.loads(line)["changes"]]
+
+    def _batches(self, session):
+        """The committed journal rows of one session, each as its change list."""
+        path = self.data_dir / "chat" / (session.session_id + ".jsonl")
+        return [json.loads(line)["changes"]
+                for line in path.read_text(encoding="utf-8").splitlines()]
+
+    @staticmethod
+    def _values(changes, identifier):
+        return [change["value"] for change in changes if change["id"] == identifier]
+
+    @staticmethod
+    def _turns(changes, request_id):
+        return [change["value"] for change in changes
+                if change["id"].startswith("turn:")
+                and change["value"]["requestId"] == request_id]
+
+    async def test_two_rounds_keep_history_in_the_request_payload(self):
+        protocol = FakeProtocol(texts=["reply-1", "reply-2"])
+        session = self._create(protocol)
+        first = await session.submit(request_id="r1", content="question-1")
+        self.assertEqual(await first.wait(), {"status": "completed", "output": "reply-1"})
+        second = await session.submit(request_id="r2", content="question-2")
+        self.assertEqual(await second.wait(), {"status": "completed", "output": "reply-2"})
+        self.assertEqual(protocol.calls, 2)
+        payload = protocol.requests[1]["payload"]["messages"]
+        self.assertEqual([message["role"] for message in payload],
+                         ["system", "user", "assistant", "user"])
+        self.assertEqual([message["content"] for message in payload[1:]],
+                         ["question-1", "reply-1", "question-2"])
+        self.assertEqual(sum("Chat briefly." in message["content"]
+                             for message in payload), 1)
+        view = session.view()
+        self.assertEqual((view["kind"], view["status"]), ("interactive", "completed"))
+
+    async def test_creation_writes_the_conversation_prefix_in_the_first_batch(self):
+        session = self._create(FakeProtocol())
+        path = self.data_dir / "chat" / (session.session_id + ".jsonl")
+        records = [json.loads(line)
+                   for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([record["seq"] for record in records], [1])
+        ids = [change["id"] for change in records[0]["changes"]]
+        self.assertEqual(ids[0], "session")
+        self.assertEqual(len([key for key in ids if key.startswith("message:")]), 1)
+        prefix = records[0]["changes"][2]["value"]
+        self.assertEqual((prefix["index"], prefix["role"]), (0, "system"))
+        self.assertIn("<baseline_conduct>", prefix["content"])
+
+    async def test_followup_queues_and_runs_in_fifo_order(self):
+        protocol = GatedProtocol(["reply-1", "reply-2"])
+        session = self._create(protocol)
+        first = await session.submit(request_id="r1", content="question-1")
+        await asyncio.wait_for(protocol.started.wait(), 1)
+        second = await session.submit(request_id="r2", content="question-2")
+        mid = self._values(self._changes(session), "input:r2")
+        self.assertEqual([value["status"] for value in mid], ["queued"])
+        self.assertEqual(protocol.calls, 1)
+        protocol.release.set()
+        self.assertEqual(await first.wait(), {"status": "completed", "output": "reply-1"})
+        self.assertEqual(await second.wait(), {"status": "completed", "output": "reply-2"})
+        changes = self._changes(session)
+        # 终态归 turn:排队输入只留投递态,完成结果写在它启动时新建的 turn 上。
+        self.assertEqual([value["status"] for value in self._values(changes, "input:r2")],
+                         ["queued", "accepted"])
+        self.assertEqual(self._turns(changes, "r2")[-1]["status"], "completed")
+        ended = self._turns(changes, "r1")[-1]["endedAt"]
+        started = self._turns(changes, "r2")[-1]["startedAt"]
+        self.assertLessEqual(ended, started)
+        page = session.messages()
+        self.assertEqual([message["content"] for message in page["messages"]],
+                         ["question-1", "reply-1", "question-2", "reply-2"])
+        payload = protocol.requests[1]["payload"]["messages"]
+        self.assertEqual([message["role"] for message in payload],
+                         ["system", "user", "assistant", "user"])
+
+    async def test_a_queued_input_has_no_turn_and_discarding_it_creates_none(self):
+        """D2-1: queueing is a delivery state; only inclusion opens a turn."""
+        protocol = GatedProtocol(["hold"])
+        session = self._create(protocol)
+        first = await session.submit(request_id="r1", content="question-1")
+        await asyncio.wait_for(protocol.started.wait(), 1)
+        second = await session.submit(request_id="r2", content="question-2")
+        changes = self._changes(session)
+        queued = self._values(changes, "input:r2")[-1]
+        self.assertEqual(queued["status"], "queued")
+        self.assertNotIn("turnId", queued)
+        self.assertEqual(self._turns(changes, "r2"), [])
+        self.assertEqual(await session.cancel(), {"status": "cancelled"})
+        await first.wait()
+        self.assertEqual(await second.wait(), {"status": "discarded",
+                                               "code": "cancelled"})
+        changes = self._changes(session)
+        self.assertEqual(self._values(changes, "input:r2")[-1]["status"], "discarded")
+        self.assertEqual(self._turns(changes, "r2"), [],
+                         "丢弃未纳入的输入不产生 turn")
+
+    async def test_the_start_batch_creates_the_turn_and_binds_its_input(self):
+        """D2-2: the turn, the input binding and its message commit together."""
+        protocol = GatedProtocol(["reply-1", "reply-2"])
+        session = self._create(protocol)
+        first = await session.submit(request_id="r1", content="question-1")
+        await asyncio.wait_for(protocol.started.wait(), 1)
+        second = await session.submit(request_id="r2", content="question-2")
+        protocol.release.set()
+        await first.wait()
+        await second.wait()
+        start = next(changes for changes in self._batches(session)
+                     if any(change["id"] == "input:r2"
+                            and change["value"]["status"] == "accepted"
+                            for change in changes))
+        turn = next(change["value"] for change in start
+                    if change["id"].startswith("turn:"))
+        bound = next(change["value"] for change in start
+                     if change["id"] == "input:r2")
+        message = next(change["value"] for change in start
+                       if change["id"].startswith("message:"))
+        self.assertEqual(turn["status"], "running")
+        self.assertEqual(bound["turnId"], turn["turnId"])
+        self.assertEqual((message["role"], message["turnId"], message["content"]),
+                         ("user", turn["turnId"], "question-2"))
+
+    async def test_the_turn_owns_the_terminal_and_the_input_only_delivers(self):
+        """D2-3: no outcome is copied onto the input; the turn states it."""
+        session = self._create(FakeProtocol(text="answer-1"))
+        done = await session.submit(request_id="r1", content="question-1")
+        self.assertEqual(await done.wait(),
+                         {"status": "completed", "output": "answer-1"})
+        changes = self._changes(session)
+        self.assertEqual([value["status"] for value in self._values(changes, "input:r1")],
+                         ["accepted"])
+        self.assertFalse({"output", "code"} & set(self._values(changes, "input:r1")[-1]))
+        turn = self._turns(changes, "r1")[-1]
+        self.assertEqual((turn["status"], turn["output"]), ("completed", "answer-1"))
+        await self.server.close()
+        self.server = None
+        failed = self._create(FakeProtocol(error=ModelError("model-auth")))
+        done = await failed.submit(request_id="r1", content="question-1")
+        self.assertEqual(await done.wait(),
+                         {"status": "failed", "code": "model-auth"})
+        changes = self._changes(failed)
+        self.assertEqual({value["status"] for value in self._values(changes, "input:r1")},
+                         {"accepted"})
+        self.assertNotIn("code", self._values(changes, "input:r1")[-1])
+        turn = self._turns(changes, "r1")[-1]
+        self.assertEqual((turn["status"], turn["code"]), ("failed", "model-auth"))
+
+    async def test_wait_after_cancel_reads_the_turn_even_after_reopen(self):
+        """D2-4: the cancelled outcome lives on the turn, live and replayed."""
+        protocol = GatedProtocol(["ignored"])
+        session = self._create(protocol)
+        first = await session.submit(request_id="r1", content="question-1")
+        await asyncio.wait_for(protocol.started.wait(), 1)
+        self.assertEqual(await session.cancel(), {"status": "cancelled"})
+        self.assertEqual(await first.wait(), {"status": "cancelled"})
+        changes = self._changes(session)
+        self.assertEqual([value["status"] for value in self._values(changes, "input:r1")],
+                         ["accepted"])
+        self.assertEqual(self._turns(changes, "r1")[-1]["status"], "cancelled")
+        listing = activity.session_activity(dict(session.journal.records), 1)["requests"]
+        self.assertEqual([item["status"] for item in listing], ["cancelled"],
+                         "活动读取按 turn 判定 stop 状态")
+        await self.server.close()
+        self.server = None
+        reopened = self._server(FakeProtocol())
+        restored = reopened.create_session(channel="chat",
+                                           session_id=session.session_id,
+                                           principal=PRINCIPAL)
+        self.assertEqual(restored.view()["status"], "cancelled")
+        again = await restored.submit(request_id="r1", content="question-1")
+        self.assertEqual(await again.wait(), {"status": "cancelled"})
+        self.assertFalse(restored.recover())
+
+    async def test_a_reopened_open_turn_can_still_be_cancelled_in_order(self):
+        """D2-5: a replayed queue has no turn and follows admission order."""
+        protocol = GatedProtocol(["hold"])
+        session = self._create(protocol)
+        await session.submit(request_id="r1", content="question-1")
+        await asyncio.wait_for(protocol.started.wait(), 1)
+        await session.submit(request_id="r2", content="question-2")
+        await self.server.close()
+        self.server = None
+        reopened = self._server(FakeProtocol(text="fresh"))
+        restored = reopened.create_session(channel="chat",
+                                           session_id=session.session_id,
+                                           principal=PRINCIPAL)
+        self.assertEqual(restored.view()["status"], "running")
+        self.assertEqual(restored.journal.records["input:r2"]["status"], "queued")
+        self.assertNotIn("turnId", restored.journal.records["input:r2"])
+        self.assertEqual(await restored.cancel(), {"status": "cancelled"})
+        second = await restored.submit(request_id="r2", content="question-2")
+        self.assertEqual(await second.wait(), {"status": "discarded",
+                                               "code": "cancelled"})
+        third = await restored.submit(request_id="r3", content="question-3")
+        self.assertEqual(await third.wait(), {"status": "completed",
+                                              "output": "fresh"})
+
+    async def test_messages_pagination_and_physical_identity(self):
+        protocol = FakeProtocol(texts=["reply-1", "reply-2"])
+        session = self._create(protocol)
+        await (await session.submit(request_id="r1", content="question-1")).wait()
+        await (await session.submit(request_id="r2", content="question-2")).wait()
+        first_page = session.messages(limit=2)
+        self.assertEqual([message["index"] for message in first_page["messages"]],
+                         [1, 2])
+        self.assertEqual(first_page["nextCursor"], 3)
+        self.assertTrue(all(message["role"] in ("user", "assistant")
+                            for message in first_page["messages"]))
+        second_page = session.messages(cursor=first_page["nextCursor"])
+        self.assertEqual([message["index"] for message in second_page["messages"]],
+                         [3, 4])
+        self.assertIsNone(second_page["nextCursor"])
+        first_turn = first_page["messages"][0]["turnId"]
+        self.assertEqual([message["turnId"] for message in second_page["messages"]],
+                         [second_page["messages"][0]["turnId"],
+                          second_page["messages"][0]["turnId"]])
+        self.assertNotEqual(second_page["messages"][0]["turnId"], first_turn)
+        self.assertEqual(session.messages(cursor=5),
+                         {"messages": [], "nextCursor": None})
+        with self.assertRaises(ServiceError) as raised:
+            session.messages(cursor=-1)
+        self.assertEqual(raised.exception.code, "invalid-input")
+
+    async def test_cancel_closes_the_turn_and_discards_queued_inputs(self):
+        protocol = GatedProtocol(["after-cancel"])
+        session = self._create(protocol)
+        first = await session.submit(request_id="r1", content="question-1")
+        await asyncio.wait_for(protocol.started.wait(), 1)
+        second = await session.submit(request_id="r2", content="question-2")
+        self.assertEqual(await session.cancel(), {"status": "cancelled"})
+        self.assertEqual(await first.wait(), {"status": "cancelled"})
+        self.assertEqual(await second.wait(), {"status": "discarded",
+                                               "code": "cancelled"})
+        self.assertEqual(protocol.calls, 1)
+        changes = self._changes(session)
+        self.assertEqual([value["status"] for value in self._values(changes, "stop")],
+                         ["cancelled"])
+        self.assertEqual(self._values(changes, "input:r2")[-1]["status"], "discarded")
+        # 未被纳入的排队输入没有 turn,丢弃只写投递态与原因。
+        self.assertEqual(self._turns(changes, "r2"), [])
+        self.assertEqual([message["role"] for message in
+                          session.messages()["messages"]], ["user"])
+        self.assertEqual(session.view()["status"], "cancelled")
+        protocol.release.set()
+        third = await session.submit(request_id="r3", content="question-3")
+        self.assertEqual(await third.wait(), {"status": "completed",
+                                              "output": "after-cancel"})
+        payload = protocol.requests[1]["payload"]["messages"]
+        self.assertEqual([message["content"] for message in payload[1:]],
+                         ["question-1", "question-3"])
+
+    async def test_turn_failure_discards_queued_inputs_with_the_same_cause(self):
+        protocol = FakeProtocol(error=ModelError("model-auth"))
+        session = self._create(protocol)
+        first = await session.submit(request_id="r1", content="question-1")
+        second = await session.submit(request_id="r2", content="question-2")
+        self.assertEqual(await first.wait(), {"status": "failed", "code": "model-auth"})
+        self.assertEqual(await second.wait(), {"status": "discarded",
+                                               "code": "model-auth"})
+        self.assertEqual(protocol.calls, 1)
+        attempts = [change for change in self._changes(session)
+                    if change["id"].startswith("attempt:")]
+        self.assertEqual([change["value"]["status"] for change in attempts],
+                         ["pending", "failed"])
+        self.assertEqual(attempts[-1]["value"]["error"]["code"], "model-auth")
+
+    async def test_blocked_head_keeps_the_queue_and_cancel_cascades(self):
+        protocol = FakeProtocol()
+
+        def authorize(access):
+            return True if access["action"] != "execute" else None
+
+        session = self._create(protocol, authorize=authorize)
+        first = await session.submit(request_id="r1", content="question-1")
+        self.assertEqual(await first.wait(),
+                         {"status": "blocked", "code": "authorization-unavailable"})
+        second = await session.submit(request_id="r2", content="question-2")
+        self.assertEqual(session.view()["status"], "blocked")
+        self.assertEqual(await session.cancel(), {"status": "cancelled"})
+        self.assertEqual(await second.wait(), {"status": "discarded",
+                                               "code": "cancelled"})
+        self.assertEqual(protocol.calls, 0)
+
+    async def test_queue_capacity_is_bounded_when_declared(self):
+        protocol = GatedProtocol(["reply-1"])
+        session = self._create(protocol, limits={"maxQueuedInputs": 1})
+        await session.submit(request_id="r1", content="question-1")
+        await asyncio.wait_for(protocol.started.wait(), 1)
+        await session.submit(request_id="r2", content="question-2")
+        with self.assertRaises(ServiceError) as raised:
+            await session.submit(request_id="r3", content="question-3")
+        self.assertEqual((raised.exception.code, raised.exception.status),
+                         ("queue-full", 429))
+
+    async def test_restart_discards_the_queue_with_the_interrupted_turn(self):
+        protocol = GatedProtocol(["hold"])
+        session = self._create(protocol)
+        await session.submit(request_id="r1", content="question-1")
+        await asyncio.wait_for(protocol.started.wait(), 1)
+        await session.submit(request_id="r2", content="question-2")
+        await self.server.close()
+        self.server = None
+        second_protocol = FakeProtocol(text="fresh")
+        reopened = self._server(second_protocol)
+        restored = reopened.create_session(channel="chat",
+                                           session_id=session.session_id,
+                                           principal=PRINCIPAL)
+        # 重开后未收尾 turn 仍以 running 报告,终态由 turn 持有。
+        self.assertEqual(restored.view()["status"], "running")
+        self.assertEqual(restored.recover(), True)
+        second = await restored.submit(request_id="r2", content="question-2")
+        self.assertEqual(await second.wait(), {"status": "discarded",
+                                               "code": "result-unknown"})
+        changes = self._changes(restored)
+        turn_id = restored.journal.records["input:r1"]["turnId"]
+        terminal = self._values(changes, "turn:" + turn_id)[-1]
+        self.assertEqual((terminal["status"], terminal["code"]),
+                         ("failed", "result-unknown"))
+        self.assertEqual([message["role"] for message in
+                          restored.messages()["messages"]], ["user"])
+        third = await restored.submit(request_id="r3", content="question-3")
+        self.assertEqual(await third.wait(), {"status": "completed", "output": "fresh"})
+        payload = second_protocol.requests[0]["payload"]["messages"]
+        self.assertEqual([message["content"] for message in payload[1:]],
+                         ["question-1", "question-3"])
+
+    async def test_generation_sessions_reject_message_reads(self):
+        self.server = make_server(self.data_dir, FakeProtocol())
+        session = self.server.create_session(channel="gen", session_id=str(uuid4()),
+                                             principal=PRINCIPAL)
+        with self.assertRaises(ServiceError) as raised:
+            session.messages()
+        self.assertEqual(raised.exception.code, "unsupported-capability")
+
+    def test_interactive_channel_declaration_validation(self):
+        with self.assertRaises(ServiceError) as raised:
+            define_interactive_channel(name="bad name", version="1",
+                                       model="prov/text", instructions="x")
+        self.assertEqual(raised.exception.code, "invalid-channel-id")
+        with self.assertRaises(ServiceError) as raised:
+            define_interactive_channel(name="chat", version="1", model="prov/text",
+                                       instructions="x", limits={"maxQueuedInputs": 0})
+        self.assertEqual(raised.exception.code, "invalid-limits")
+        channel = define_interactive_channel(name="chat", version="1",
+                                             model="prov/text", instructions="x",
+                                             limits={"timeoutMs": 5, "maxQueuedInputs": 2})
+        self.assertEqual((channel.kind, channel.limits),
+                         ("interactive", {"timeoutMs": 5, "maxQueuedInputs": 2}))
+
+
+if __name__ == "__main__":
+    unittest.main()

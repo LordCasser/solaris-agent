@@ -1,0 +1,212 @@
+//! conversation_observe:有界快照与原调用的持久阻塞等待。
+
+use serde_json::{Value, json};
+
+use super::state::{self, Entry};
+use super::{message, receipts, wait_graph};
+use crate::core::tool::{arguments as tool_arguments, receipt};
+use crate::errors::{Error, Result};
+use crate::session::{Session, Submission, Target};
+
+/// 一次阻塞等待的结局。
+enum Outcome {
+    /// 至少一个目标已终结;回执读取提交事实。
+    Completed,
+    /// 停止信号生效:不写回执,由停止批闭合未配对调用。
+    Stopped,
+}
+
+/// 解析观测目标:显式 ids 或调用方的直接 child。
+fn resolve_targets(
+    session: &Session,
+    caller: &Entry,
+    turn_id: &str,
+    prepared: &Value,
+) -> Result<Vec<Entry>> {
+    match prepared["conversationIds"].as_array() {
+        None => {
+            let children = state::children_of(session, turn_id);
+            if children.len() > state::MAX_TARGETS {
+                return Err(Error::new("observation-too-large", 400));
+            }
+            children.iter().map(|key| entry_of(session, key)).collect()
+        }
+        Some(ids) => {
+            let valid = (1..=state::MAX_TARGETS).contains(&ids.len())
+                && ids.iter().all(|identity| identity.is_string())
+                && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len();
+            if !valid {
+                return Err(Error::new("invalid-arguments", 400));
+            }
+            ids.iter()
+                .map(|identity| {
+                    state::require_same_tree(
+                        session,
+                        &caller.key,
+                        identity.as_str().unwrap_or_default(),
+                        true,
+                    )
+                })
+                .collect()
+        }
+    }
+}
+
+/// 一次 conversation_observe 调用;停止信号生效时回执为 None。
+///
+/// wait=false 从已提交事实返回快照;wait=true 在任一目标终结前持久挂起原
+/// ToolCall:接纳即把调用落为 running,唤醒后重读事实,不靠内存 future。
+pub(crate) async fn run(
+    session: &Session,
+    submission: &Submission,
+    record: &Value,
+    target: Target<'_>,
+    call: &Value,
+    turn: &str,
+    prepared: &Value,
+) -> Result<Option<Value>> {
+    let caller = caller_entry(session, target)?;
+    let entries = resolve_targets(session, &caller, turn, prepared)?;
+    if !prepared["wait"].as_bool().unwrap_or(false) {
+        return Ok(Some(receipt_value(session, &entries, "snapshot")));
+    }
+    if !message::pending_for(session, target, turn).is_empty() {
+        return Ok(Some(receipt_value(session, &entries, "message")));
+    }
+    if entries.is_empty() || entries.iter().any(|entry| !state::working(entry)) {
+        return Ok(Some(receipt_value(session, &entries, "completed")));
+    }
+    receipt::open_running(session, call, record, turn, None)?;
+    if let Some(cycle) = wait_graph::deadlock_target(session, &caller, &entries) {
+        return Err(Error::new("wait-deadlock", 400).with_details(json!({
+            "constraint": "wait-cycle",
+            "conversationId": caller.conversation_id,
+            "targetConversationId": cycle.conversation_id,
+        })));
+    }
+    let deadline = record["deadlineAt"].as_str();
+    match await_targets(session, submission, &entries, deadline).await? {
+        Outcome::Completed => Ok(Some(receipt_value(session, &entries, "completed"))),
+        Outcome::Stopped => Ok(None),
+    }
+}
+
+/// 每轮模型请求前:先恢复挂起的等待,再消费已接纳的内部消息。
+pub(crate) async fn before_round(
+    session: &Session,
+    submission: &Submission,
+    record: &Value,
+    target: Target<'_>,
+    turn: &str,
+) -> Result<()> {
+    if let Some(call_record) = state::suspended_wait(session, target, turn) {
+        resume(session, submission, record, target, turn, &call_record).await?;
+    }
+    message::consume(session, target, turn)?;
+    Ok(())
+}
+
+/// 恢复中断前已接纳的等待:接纳时已过环检测,这里只重读事实并补回执。
+async fn resume(
+    session: &Session,
+    submission: &Submission,
+    record: &Value,
+    target: Target<'_>,
+    turn: &str,
+    call_record: &Value,
+) -> Result<()> {
+    let spec = super::specs::spec_of("conversation_observe").expect("locked spec");
+    let raw = call_record["rawArguments"].as_str().unwrap_or_default();
+    let prepared = tool_arguments::prepare(raw, &spec["parameters"], None)?;
+    let caller = caller_entry(session, target)?;
+    let entries = resolve_targets(session, &caller, turn, &prepared)?;
+    let deadline = record["deadlineAt"].as_str();
+    let outcome = await_targets(session, submission, &entries, deadline).await?;
+    if matches!(outcome, Outcome::Stopped) {
+        return Ok(());
+    }
+    let call = original_call(session, target, call_record)?;
+    receipts::succeed(
+        session,
+        target,
+        record,
+        &call,
+        turn,
+        &prepared,
+        &receipt_value(session, &entries, "completed"),
+        &[],
+    )?;
+    Ok(())
+}
+
+/// 挂起等待的目标复核循环:任一目标终结即返回。
+async fn await_targets(
+    session: &Session,
+    submission: &Submission,
+    entries: &[Entry],
+    deadline: Option<&str>,
+) -> Result<Outcome> {
+    let ids: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.conversation_id.clone())
+        .collect();
+    let mut wake = wait_graph::subscribe(session);
+    loop {
+        if ids.iter().any(|identity| settled(session, identity)) {
+            return Ok(Outcome::Completed);
+        }
+        match wait_graph::wait(&mut wake, submission, deadline).await? {
+            wait_graph::Wake::Notified => continue,
+            wait_graph::Wake::Stopped => return Ok(Outcome::Stopped),
+        }
+    }
+}
+
+/// 一个 conversationId 当前是否已离开 working。
+fn settled(session: &Session, conversation_id: &str) -> bool {
+    let entries = state::conversations(session);
+    state::find(&entries, conversation_id).is_none_or(|entry| !state::working(entry))
+}
+
+/// 有界摘要回执:等待结果读取提交事实,不是等待时刻的缓存。
+fn receipt_value(session: &Session, entries: &[Entry], reason: &str) -> Value {
+    let index = state::conversations(session);
+    let items: Vec<Value> = entries
+        .iter()
+        .map(|entry| match state::find(&index, &entry.conversation_id) {
+            Some(current) => state::summary(session, current),
+            None => state::summary(session, entry),
+        })
+        .collect();
+    json!({"items": items, "reason": reason})
+}
+
+/// 调用方自己的索引条目。
+fn caller_entry(session: &Session, target: Target<'_>) -> Result<Entry> {
+    let key = target.record_id();
+    state::conversations(session)
+        .into_iter()
+        .find(|entry| entry.key == key)
+        .ok_or_else(|| Error::new("corrupt-session", 503))
+}
+
+/// 按记录 id 取一条索引条目。
+fn entry_of(session: &Session, key: &str) -> Result<Entry> {
+    state::conversations(session)
+        .into_iter()
+        .find(|entry| entry.key == key)
+        .ok_or_else(|| Error::new("corrupt-session", 503))
+}
+
+/// 从历史找回已接纳调用的原始模型事实(id 用于配对回执)。
+fn original_call(session: &Session, target: Target<'_>, call_record: &Value) -> Result<Value> {
+    let call_ref = call_record["callRef"].as_str().unwrap_or_default();
+    for message in session.history_of(target) {
+        for call in message["toolCalls"].as_array().into_iter().flatten() {
+            if call["callRef"].as_str() == Some(call_ref) {
+                return Ok(call.clone());
+            }
+        }
+    }
+    Err(Error::new("corrupt-session", 503))
+}

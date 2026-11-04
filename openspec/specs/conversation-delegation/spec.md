@@ -127,13 +127,13 @@ ask 请求 SHALL 保留 `purpose=ask`，归发送方 conversation 及原外部 s
 
 ### Requirement: Send 的接纳与消费
 
-send SHALL 以原 callRef 作为稳定消息身份，同一提交保存 accepted 回执和绑定目标 turn 的接收事实；不调用模型、不等待回复。目标在模型/工具批次闭合后按接纳顺序消费，消息 entry 与消费状态同批保存。内部材料 SHALL 标明发送方与来源，不冒充外部用户授权，不修改已冻结请求或创建新 submission/turn。
+send SHALL 经统一投递层登记（与 interactive 的 followUp 共用同一机制：定位目标 turn、按材料来源授权、持久接纳、唤醒决定、安全边界消费并同批标记已消费），target 为当前 turn 的下一 step 边界且不唤醒执行。send SHALL 以原 callRef 作为稳定消息身份，同一提交保存 accepted 回执和绑定目标 turn 的接收事实；不调用模型、不等待回复。目标在模型/工具批次闭合后按接纳顺序消费，消息 entry 与消费状态同批保存。内部材料 SHALL 标明发送方与来源，不冒充外部用户授权，不修改已冻结请求或创建新 submission/turn。
 
 send SHALL 冻结发送方已接触的工具及转述来源，并在接纳时检查接收方对原材料的当前读取权限；消费及后续模型派发仍须按这些来源检查当前授权。后续 ask/send SHALL 继续传递原来源，不得借内部消息将高权限材料送入低权限 child 或洗掉来源。
 
 消费只覆盖本次已检查权限的消息快照；授权等待期间新接纳的消息留到下一次消费，不得搭便车进入历史。
 
-最终提交与 send SHALL 在同一串行边界竞争：先接纳消息则处理消息后继续判断；先提交终态则 send 返回 `target-finished`。取消/失败时未消费消息保持明确未处理，不流入下一主输入；恢复不重复投递或消费。
+最终提交与 send SHALL 在同一串行边界竞争：先接纳消息则处理消息后继续判断；先提交终态则 send 返回 `target-finished`。取消/失败时未消费消息保持明确未处理，不流入下一主输入；恢复不重复投递或消费。此处的消息是绑定目标 turn 的内部 send；interactive 的外部 steer 不绑定目标 turn，其未 claim 投递按 interactive-channel 的例外退化为 next-turn 输入。两者可复用投递机制，但不共用终态后的处置规则。
 
 #### Scenario: 在模型请求执行中补充材料
 - **WHEN** 父级向仍在采样的 child send

@@ -1,0 +1,141 @@
+/** Evidence persistence: inline values under the byte bound, artifact files above it. */
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ServiceError } from '../../errors/serviceError.js';
+import { clone } from '../../util/json.js';
+import type { CallEvidence } from './records.js';
+
+/** Evidence at or below this serialized size stays inline in the call record. */
+export const INLINE_EVIDENCE_BYTES = 8192;
+
+/** The artifact file name shape: its own content digest. */
+export const ARTIFACT_REF = /^[0-9a-f]{64}$/;
+
+/** One bounded read never returns more than this many bytes. */
+export const MAX_READ_BYTES = 8192;
+
+/** One bounded artifact page handed back to the model. */
+export type ArtifactPage = { artifactRef: string; text: string; nextOffset: number; done: boolean };
+
+function notFound(): ServiceError {
+  return new ServiceError('artifact-not-found', 503);
+}
+
+function invalidArguments(): ServiceError {
+  return new ServiceError('invalid-arguments');
+}
+
+/** Serialize one tool value; a value JSON cannot hold is an invalid result. */
+export function serialize(value: unknown): string {
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    throw new ServiceError('invalid-tool-result');
+  }
+  if (text === undefined) throw new ServiceError('invalid-tool-result');
+  return text;
+}
+
+/** The content address of one serialized payload. */
+export function digestOf(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/** The content address one value has as an artifact. */
+export function refFor(value: unknown): string {
+  return digestOf(serialize(value));
+}
+
+/** The artifacts directory of one session, derived from its journal path. */
+export function artifactsDirOf(journalPath: string): string {
+  const sessionDir = journalPath.slice(0, -'.jsonl'.length);
+  return join(sessionDir, 'artifacts');
+}
+
+/** Persist one artifact file under its content address; idempotent. */
+export function writeArtifact(artifactsDir: string, artifactRef: string, text: string): void {
+  const path = join(artifactsDir, `${artifactRef}.json`);
+  try {
+    mkdirSync(artifactsDir, { recursive: true });
+    if (!existsSync(path)) writeFileSync(path, text, 'utf8');
+  } catch {
+    throw new ServiceError('storage-failed', 503);
+  }
+}
+
+/** Store one tool result: inline when small, else an immutable artifact file. */
+export function storeEvidence(value: unknown, artifactsDir: string): CallEvidence {
+  const text = serialize(value);
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes <= INLINE_EVIDENCE_BYTES) return { value };
+  const artifactRef = digestOf(text);
+  writeArtifact(artifactsDir, artifactRef, text);
+  return { artifactRef, bytes };
+}
+
+/** Persist one inline value as an artifact so a truncation marker can name it. */
+export function materialize(value: unknown, artifactsDir: string): string {
+  const text = serialize(value);
+  const artifactRef = digestOf(text);
+  writeArtifact(artifactsDir, artifactRef, text);
+  return artifactRef;
+}
+
+/** Read one artifact's bytes back, verifying its content address. */
+function artifactBytes(artifactsDir: string, artifactRef: string): Buffer {
+  if (!ARTIFACT_REF.test(artifactRef)) throw notFound();
+  let data: Buffer;
+  try {
+    data = readFileSync(join(artifactsDir, `${artifactRef}.json`));
+  } catch {
+    throw notFound();
+  }
+  if (createHash('sha256').update(data).digest('hex') !== artifactRef) throw notFound();
+  return data;
+}
+
+/** One bounded artifact read, always aligned to whole UTF-8 characters. */
+export function readArtifact(artifactsDir: string, artifactRef: string, offset: number, limit: number): ArtifactPage {
+  const data = artifactBytes(artifactsDir, artifactRef);
+  const start = alignStart(data, offset);
+  const end = alignEnd(data, start, limit);
+  return { artifactRef, text: sliceText(data, start, end), nextOffset: end, done: end >= data.length };
+}
+
+/** Align a requested offset forward to the next whole character.
+
+    A byte inside a multi-byte character is a caller mistake about the offset
+    it got; the next character that actually begins there is the only reading
+    that makes progress, since a page cannot start mid-character. An offset
+    past the end has no such position. */
+function alignStart(data: Buffer, offset: number): number {
+  if (offset > data.length) throw invalidArguments();
+  let start = offset;
+  while (start < data.length && (data[start] & 0xc0) === 0x80) start += 1;
+  return start;
+}
+
+/** The end byte of one slice, shrunk back to a whole character. */
+function alignEnd(data: Buffer, start: number, limit: number): number {
+  let end = Math.min(data.length, start + limit);
+  while (end > start && end < data.length && (data[end] & 0xc0) === 0x80) end -= 1;
+  return end;
+}
+
+/** Decode one slice; a slice that cannot hold a whole character is an error.
+
+    A successful page that cannot advance is forbidden: when the remaining
+    budget does not fit one complete character the read fails instead of
+    returning empty text at the same offset. */
+function sliceText(data: Buffer, start: number, end: number): string {
+  if (end === start && start < data.length) throw invalidArguments();
+  return new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(start, end));
+}
+
+/** Read one committed call's full evidence value back, inline or from its artifact. */
+export function evidenceValue(artifactsDir: string, evidence: CallEvidence): unknown {
+  if ('value' in evidence) return clone(evidence.value);
+  return JSON.parse(artifactBytes(artifactsDir, evidence.artifactRef).toString('utf8')) as unknown;
+}

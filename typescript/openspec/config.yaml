@@ -4,19 +4,16 @@ context: |
   Language: Chinese
   All artifacts must be written in Chinese.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
-  本目录限定 TypeScript/Node.js 原生实现；功能与公开 HTTP 合同由 ../../openspec/specs 维护。
-  Node.js 24+，ESM，NodeNext 严格类型检查；运行时用 Promise、AbortSignal、Node fs/http。
-  当前实际模块与债务见 ../docs/architecture.md，装配和验证见 ../docs/development.md。
-  共同功能或可观察语义改变须先修改根共同 change，并逐语言实现与验证；本语言内部 change 可在本层维护。
-  本层不复制共同合同或历史验收任务，SDK 命名、内部模块与日志编码不要求其他语言照搬。
-  文档陈述须以当前源码为准，不把根目标设计视为已交付事实。core 已分离持久记录解释与活动执行，Journal 和 StoredSession 保持原状态所有权；官方模型 SDK 评估已归档，结论为保留当前 fetch/SSE；MCP 采用 optional peer 与独立子路径。
+  本目录只维护 TypeScript/Node.js 原生实现约束；功能、公开接口和可观察执行语义引用 ../../openspec/specs/，不复制行为条款。
+  实现位于 ../src/（ESM，包入口 src/index.ts），架构与开发说明位于 ../README.md 与 ../src/README.md；本语言没有独立 docs/ 目录。
+  运行时事实：Node 24+ 单事件循环，Promise 与 AbortController/AbortSignal 表达取消与期限，Journal 用 node:fs 同步句柄落盘，卷独占锁用 node:sqlite BEGIN EXCLUSIVE，包无第三方运行时依赖。
+  实现约束的当前事实以 specs/native-runtime/spec.md 为准（每条带模块落点）；旧架构描述（顶层 core.ts/http.ts、包内 HTTP/SSE 交付、MCP optional peer 子路径、RecordTree/AVL 共享索引与写集候选校验、rebind/metadata/list/delete、StoredSession epoch/invocation 与单颗 storage gate）已随重写失效，不得回抄。
 
 rules:
   specs:
-    - 只规定 TypeScript 实现约束；引用根共同规格，不复制 HTTP 字段和生命周期场景。
-    - 用 Promise、结构类型与回调、Node 标准库说明原生机制，不照搬其他语言目录或对象模型。
+    - 描述 TypeScript 原生实现约束与失败边界，引用根共享规格，不复制公开行为合同。
+    - 每条 SHALL 写出 ../src 内真实模块落点；找不到落点的条款按已过时删除，不为未实现能力预留约束。
   design:
-    - 对照 ../docs/architecture.md 和实际源码，区分当前机制、未来能力及待办债务。
+    - 先对照 TypeScript 源码与 test/，说明 Node 内置模块、标准运行时与可注入协议的职责及取舍。
   tasks:
-    - 共同变更在根 change 维护逐语言实现及失败恢复验证；本语言内部变更在本层记录对应验证。
-    - 格式校验不能代替运行时验收。
+    - 功能变更在根 change 中逐语言记录实现和失败/恢复验证；局部完成不得宣称跨语言完成。

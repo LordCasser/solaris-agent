@@ -1,0 +1,206 @@
+"""Session-side delegation state: the conversation index and its snapshots."""
+
+from ....errors import ServiceError
+from ..main import RECORD_KEY, read_messages
+from . import specs
+
+CHILD_PREFIX = "conversation:child:"
+INBOX_PREFIX = "inbox:"
+WORKING = "working"
+
+
+def child_key(turn_id: str, delegation_key: str) -> str:
+    """The journal id of one child conversation: parent turn plus stable key."""
+    return CHILD_PREFIX + turn_id + ":" + delegation_key
+
+
+def inbox_key(message_id: str) -> str:
+    """The journal id of one internal inbox message; the callRef is stable."""
+    return INBOX_PREFIX + message_id
+
+
+def specs_for(session, generation=0):
+    """The delegation system tool specs offered to one conversation."""
+    if session.delegation is None:
+        return None
+    return specs.offer(session.delegation["maxGeneration"], generation)
+
+
+def conversations(session) -> dict:
+    """Index every conversation of the session by its journal record key."""
+    index = {}
+    if session.interactive:
+        index[RECORD_KEY] = _main_entry(session)
+    if session.kind in ("workflow", "loop") and session._workflow is not None:
+        for key, entry in session._workflow["investigations"].items():
+            index[entry["conversationKey"]] = \
+                _investigation_entry(session, key, entry)
+    for carrier in session._children.values():
+        index[carrier.key] = _child_entry(carrier)
+    return index
+
+
+def _main_entry(session) -> dict:
+    status, turn_id = _main_status(session)
+    return {"key": RECORD_KEY,
+            "conversationId": session.conversation["conversationId"],
+            "generation": 0, "status": status, "turn_id": turn_id,
+            "messages": session._messages,
+            "carrier": session if session._active is not None else None,
+            "source": session.channel, "entry": session.model_entry,
+            "provider": session.provider, "parent": None}
+
+
+def _main_status(session) -> tuple:
+    """The main conversation's status and the turn it is bound to.
+
+    Only a turn an input is bound to belongs to the main conversation; a
+    blocked turn is still working (it holds the slot) and the latest closed
+    main turn states the outcome once the conversation is idle.
+    """
+    latest = None
+    for record in session._inputs.values():
+        turn = session._turns.get(record.get("turnId"))
+        if turn is None:
+            continue
+        if turn["status"] in ("running", "blocked"):
+            return WORKING, turn["turnId"]
+        latest = turn
+    if latest is not None:
+        return latest["status"], latest["turnId"]
+    return WORKING, None
+
+
+def _investigation_entry(session, key, entry) -> dict:
+    record_key = entry["conversationKey"]
+    conversation = session.journal.records.get(record_key)
+    if not isinstance(conversation, dict):
+        raise ServiceError("corrupt-session", 503)
+    carrier = session._investigations.get(record_key)
+    status = entry["status"]
+    if status == WORKING or status == "active":
+        shown = WORKING
+    elif status == "failed" and entry.get("code") == "cancelled":
+        shown = "cancelled"
+    else:
+        shown = status
+    configuration, model_entry, provider, _tools = \
+        session.configuration(conversation["configuration"])
+    messages = carrier.history() if carrier is not None \
+        else read_messages(session.journal.records, conversation)
+    return {"key": record_key,
+            "conversationId": conversation["conversationId"],
+            "generation": 0, "status": shown,
+            "turn_id": conversation.get("turnId"), "messages": messages,
+            "carrier": carrier, "source": configuration, "entry": model_entry,
+            "provider": provider, "parent": None}
+
+
+def _child_entry(carrier) -> dict:
+    record = carrier.conversation
+    return {"key": record["key"], "conversationId": record["conversationId"],
+            "generation": record["generation"],
+            "status": record.get("status", WORKING),
+            "turn_id": record["turnId"], "messages": carrier._messages,
+            "carrier": carrier, "source": carrier.configuration,
+            "entry": carrier.entry, "provider": carrier.provider,
+            "parent": record["parent"]["conversationKey"]}
+
+
+def find(session, conversation_id):
+    """The conversation entry carrying one conversationId, when it exists."""
+    for entry in conversations(session).values():
+        if entry["conversationId"] == conversation_id:
+            return entry
+    return None
+
+
+def entry_of(session, carrier):
+    """The index entry of one carrier's own conversation."""
+    return find(session, carrier.conversation["conversationId"])
+
+
+def children_of(session, turn_id) -> list:
+    """The child carriers created by one conversation turn."""
+    return [carrier for carrier in session._children.values()
+            if carrier.conversation["parent"]["turnId"] == turn_id]
+
+
+def working(entry) -> bool:
+    """Whether one index entry still describes unfinished work."""
+    return entry["status"] == WORKING
+
+
+def _by_id(index, conversation_id):
+    for entry in index.values():
+        if entry["conversationId"] == conversation_id:
+            return entry
+    return None
+
+
+def _root_key(index, entry) -> str:
+    """The root conversation key of one entry, following parent links."""
+    while entry["parent"] is not None:
+        entry = index.get(entry["parent"])
+        if entry is None:
+            raise ServiceError("corrupt-session", 503)
+    return entry["key"]
+
+
+def require_same_tree(session, carrier, conversation_id, allow_self=True):
+    """Resolve one observable target inside the caller's own conversation tree."""
+    index = conversations(session)
+    caller = _by_id(index, carrier.conversation["conversationId"])
+    target = _by_id(index, conversation_id)
+    if target is None or (target is caller and not allow_self):
+        raise ServiceError("conversation-forbidden")
+    if target is not caller \
+            and _root_key(index, target) != _root_key(index, caller):
+        raise ServiceError("conversation-forbidden")
+    return target
+
+
+def summary(entry) -> dict:
+    """The bounded activity snapshot of one conversation; never its history."""
+    messages = entry["messages"]
+    return {"conversationId": entry["conversationId"],
+            "generation": entry["generation"], "status": entry["status"],
+            "activity": _activity(entry),
+            "modelCalls": sum(1 for m in messages if m.get("role") == "assistant"),
+            "toolCalls": sum(1 for m in messages if m.get("role") == "tool")}
+
+
+def _activity(entry) -> str:
+    """What the conversation is doing right now: tool, model, or terminal."""
+    if entry["status"] != WORKING:
+        return entry["status"]
+    for message in reversed(entry["messages"]):
+        if message.get("role") != "assistant" or not message.get("toolCalls"):
+            continue
+        receipts = {m.get("callRef") for m in entry["messages"]
+                    if m.get("role") == "tool"}
+        if any(call["callRef"] not in receipts for call in message["toolCalls"]):
+            return "tool"
+        break
+    return "model"
+
+
+def suspended_wait(session, carrier, turn_id):
+    """The trailing admitted observe(wait) call of one conversation, if any.
+
+    A coordination call only stays `running` while its wait is suspended:
+    every other coordination call commits its receipt in one batch, so the
+    last tool-batch message holding a running observe is the wait position.
+    """
+    for message in reversed(carrier.history()):
+        if message.get("turnId") != turn_id or message.get("role") != "assistant":
+            continue
+        if not message.get("toolCalls"):
+            continue
+        for call in message["toolCalls"]:
+            record = session._calls.get(call["callRef"])
+            if call["name"] == "conversation_observe" \
+                    and record is not None and record.get("status") == "running":
+                return record
+        return None
+    return None

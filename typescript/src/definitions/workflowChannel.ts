@@ -1,0 +1,192 @@
+/** Public workflow channel declaration: named configurations plus program callbacks. */
+import type { WorkflowContext } from '../core/execution/workflow/context.js';
+import { ServiceError } from '../errors/serviceError.js';
+import { isJsonObject, onlyKeys } from '../util/json.js';
+import { CHANNEL_NAME, readLimits, readSampling } from './configOptions.js';
+import type { Limits, Sampling } from './configOptions.js';
+import { parseDelegation } from './delegation.js';
+import type { Delegation, DelegationInput } from './delegation.js';
+import { splitModel } from './provider.js';
+import type { Provider, ProviderModel } from './provider.js';
+import { TOOL_NAME } from './tool.js';
+import type { ToolDefinition } from './tool.js';
+
+const INPUT_KEYS = ['name', 'version', 'execute', 'initial', 'advance', 'readOutput', 'delegation', 'limits'];
+const EXECUTE_KEYS = ['configurations'];
+const CONFIGURATION_KEYS = ['model', 'instructions', 'sampling', 'tools', 'end'];
+
+/** The declared investigation budgets of one workflow: model rounds and tool calls.
+
+    The correction loop that feeds a missing `end` back to the model, and a
+    loop where `end` is never authorized, both stay bounded only if a ceiling
+    exists; a workflow declaring none stays unbounded. A deadline belongs to a
+    loop round, so this channel kind rejects it. */
+const INVESTIGATION_LIMITS: readonly string[] = ['maxModelCalls', 'maxToolCalls'];
+
+/** One frozen named configuration: what a direct request or an investigation samples. */
+export type WorkflowConfiguration = {
+  name: string;
+  model: string;
+  instructions: string;
+  sampling: Sampling;
+  /** The declared user-tool upper bound; names resolve against the server registry. */
+  tools: readonly string[];
+  /** The investigation completion schema; a configuration without it cannot investigate. */
+  end?: Record<string, unknown>;
+};
+
+/** The checkpoint one `advance` invocation reads: parsed state plus committed progress.
+
+    `saved` holds the sequentially keyed phase results, `investigations` and
+    `requests` the stable-key entries, and `revision` counts committed changes.
+    A loop round also reads its ordinal and its trusted schedule. */
+export type WorkflowProgress = {
+  state: unknown;
+  saved: Record<string, unknown>;
+  investigations: Record<string, unknown>;
+  requests: Record<string, unknown>;
+  revision: number;
+  round?: number;
+  schedule?: { source: string; scheduledAt: string; deadlineAt?: string };
+};
+
+export type WorkflowAdvance = (progress: WorkflowProgress, context: WorkflowContext) => void | Promise<void>;
+
+/** Parse the admitted business input into the workflow state; must return JSON. */
+export type WorkflowInitial = (content: string) => unknown;
+
+/** Validate the finished output against the parsed state before the input completes. */
+export type WorkflowReadOutput = (output: unknown, state: unknown) => unknown;
+
+/** One configuration resolved to its runtime binding by the server. */
+export type WorkflowBinding = {
+  configuration: WorkflowConfiguration;
+  provider: Provider;
+  model: ProviderModel;
+  tools: readonly ToolDefinition[];
+};
+
+export type WorkflowChannel = {
+  kind: 'workflow';
+  name: string;
+  version: string;
+  execute: { configurations: Readonly<Record<string, WorkflowConfiguration>> };
+  initial: WorkflowInitial;
+  advance: WorkflowAdvance;
+  /** The declared investigation budgets; an undeclared one stays unbounded. */
+  limits: Limits;
+  readOutput?: WorkflowReadOutput;
+  /** The supervised delegation declaration; absent keeps F6 semantics. */
+  delegation?: Delegation;
+};
+
+export type WorkflowChannelInput = {
+  name: string;
+  version: string;
+  execute: { configurations: Readonly<Record<string, WorkflowConfigurationInput>> };
+  initial: WorkflowInitial;
+  advance: WorkflowAdvance;
+  readOutput?: WorkflowReadOutput;
+  delegation?: DelegationInput;
+  limits?: Limits;
+};
+
+/** One host-authored configuration: the sampling and tool defaults are omitted. */
+export type WorkflowConfigurationInput = {
+  model: string;
+  instructions: string;
+  sampling?: Sampling;
+  tools?: readonly string[];
+  end?: Record<string, unknown>;
+};
+
+/** Read the declared user-tool names of one configuration; unique and well shaped. */
+function readTools(value: unknown): readonly string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !TOOL_NAME.test(item))) {
+    throw new ServiceError('invalid-channel');
+  }
+  if (new Set(value).size !== value.length) throw new ServiceError('invalid-channel');
+  return value as readonly string[];
+}
+
+/** Read the investigation completion schema: an object root, or absent. */
+function readEnd(value: unknown): Record<string, unknown> | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value) || value.type !== 'object') throw new ServiceError('invalid-channel');
+  return value;
+}
+
+/** Validate and freeze one conversation configuration declaration.
+
+    A delegation target uses the same shape, so the reader is shared: a
+    model, instructions, an optional sampling and tool bound, and an
+    optional completion schema. */
+export function readConversationConfiguration(name: string, value: unknown): WorkflowConfiguration {
+  if (!isJsonObject(value)) throw new ServiceError('invalid-channel');
+  onlyKeys(value, CONFIGURATION_KEYS, 'invalid-channel');
+  if (typeof value.model !== 'string') throw new ServiceError('invalid-model');
+  splitModel(value.model);
+  if (typeof value.instructions !== 'string') throw new ServiceError('invalid-instructions');
+  const configuration: WorkflowConfiguration = {
+    name,
+    model: value.model,
+    instructions: value.instructions,
+    sampling: readSampling(value.sampling),
+    tools: readTools(value.tools),
+  };
+  const end = readEnd(value.end);
+  if (end !== undefined) configuration.end = end;
+  return configuration;
+}
+
+function readConfiguration(name: string, value: unknown): WorkflowConfiguration {
+  return readConversationConfiguration(name, value);
+}
+
+/** Freeze the declared execute block; at least one configuration is required.
+
+    A loop channel declares the same block, so the reader is shared: a loop
+    round drives investigations and direct requests through it unchanged. */
+export function readExecute(value: unknown): { configurations: Readonly<Record<string, WorkflowConfiguration>> } {
+  if (!isJsonObject(value)) throw new ServiceError('invalid-channel');
+  onlyKeys(value, EXECUTE_KEYS, 'invalid-channel');
+  const declared = value.configurations;
+  if (!isJsonObject(declared) || Object.keys(declared).length === 0) throw new ServiceError('invalid-channel');
+  const configurations: Record<string, WorkflowConfiguration> = {};
+  for (const [name, configuration] of Object.entries(declared)) {
+    if (!CHANNEL_NAME.test(name)) throw new ServiceError('invalid-channel');
+    configurations[name] = readConfiguration(name, configuration);
+  }
+  return { configurations };
+}
+
+/** Validate and freeze one workflow channel declaration.
+
+    `initial` parses the admitted input into the workflow state, `advance`
+    drives one phase per invocation through its WorkflowContext handle, the
+    optional `readOutput` validates the finished output against the state
+    before the input completes, `limits` optionally bounds each investigation's
+    model rounds and tool calls, and the optional `delegation` declares the
+    supervised child targets of the channel's investigations. */
+export function defineWorkflowChannel(input: WorkflowChannelInput): WorkflowChannel {
+  const raw = input as unknown;
+  if (!isJsonObject(raw)) throw new ServiceError('invalid-channel');
+  onlyKeys(raw, INPUT_KEYS, 'invalid-channel');
+  if (typeof raw.name !== 'string' || !CHANNEL_NAME.test(raw.name)) throw new ServiceError('invalid-channel-id');
+  if (typeof raw.version !== 'string' || !raw.version) throw new ServiceError('invalid-channel');
+  if (typeof raw.initial !== 'function' || typeof raw.advance !== 'function') throw new ServiceError('invalid-channel');
+  if (raw.readOutput !== undefined && typeof raw.readOutput !== 'function') throw new ServiceError('invalid-read-output');
+  const channel: WorkflowChannel = {
+    kind: 'workflow',
+    name: raw.name,
+    version: raw.version,
+    execute: readExecute(raw.execute),
+    initial: raw.initial as WorkflowInitial,
+    advance: raw.advance as WorkflowAdvance,
+    limits: readLimits(raw.limits, INVESTIGATION_LIMITS),
+  };
+  if (raw.readOutput !== undefined) channel.readOutput = raw.readOutput as WorkflowReadOutput;
+  if (raw.delegation !== undefined) channel.delegation = parseDelegation(raw.delegation);
+  return channel;
+}

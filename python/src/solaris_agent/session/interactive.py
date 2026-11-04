@@ -1,0 +1,375 @@
+"""Session-side coordination of interactive turns.
+
+Admission staging, queue promotion, and the terminal batches that carry the
+assistant message plus the failure/stop discard cascades. Module functions
+take the owning `Session`, which stays the single state owner over its
+journal projections.
+"""
+
+from ..core.conversation import (RECORD_KEY, append_messages, closed_turn, inbox,
+                                 new_turn)
+from ..core.conversation import delegation
+from ..core.surface import submission_view
+from ..core.tool import receipt
+from ..errors import ServiceError
+from ..records import checkpoint
+from ..util.time import deadline_after, expired, now
+from .status import OPEN_TURNS
+
+WORKFLOW_KEY = checkpoint.WORKFLOW_KEY
+
+
+def require_queue_capacity(session) -> None:
+    """Reject a new followUp when a declared queue capacity is full."""
+    capacity = session.channel.limits.get("maxQueuedInputs")
+    if capacity is None:
+        return
+    queued = [record for record in session._inputs.values()
+              if record["status"] == "queued"]
+    if len(queued) >= capacity:
+        raise ServiceError("queue-full")
+
+
+def _accepted(session, request_id, content, active, turn_id) -> dict:
+    """Build the accepted record; a declared timeout starts its deadline here."""
+    record = {"requestId": request_id, "content": content,
+              "status": "accepted" if active else "queued", "acceptedAt": now()}
+    if turn_id is not None:
+        record["turnId"] = turn_id
+    timeout = session.channel.limits.get("timeoutMs")
+    if timeout is not None:
+        record["deadlineAt"] = deadline_after(timeout)
+    return record
+
+
+def deliver_input(session, request_id, content) -> dict:
+    """Admit one human input through the shared delivery mechanism.
+
+    The target is the conversation's next turn: an idle one starts the input
+    at once, a busy one queues it behind the active turn. A declared queue
+    capacity is checked while locating, and admission adds no authorization
+    checkpoint of its own — create ran at `create_session` and execute runs
+    before every round, so a blocked head keeps its queue where it stands.
+    A generation session shares this staging; it simply never opens a turn.
+    """
+    def locate():
+        if session.interactive:
+            require_queue_capacity(session)
+        return session._active is None
+
+    def accept(active):
+        return stage_admission(session, request_id, content, active)
+
+    return inbox.deliver(inbox.NEXT_TURN, locate=locate, accept=accept)
+
+
+def stage_admission(session, request_id, content, active) -> tuple[list, dict]:
+    """Stage one admission batch: the input delivery record, turn, message.
+
+    An idle conversation starts the input at once: its turn, the input bound
+    to it, and its user message are one batch. A busy one only admits it as
+    queued — no turn exists until the input is actually included.
+    """
+    batch = []
+    turn_id = None
+    if session.interactive and active:
+        turn_id, turn = new_turn(request_id)
+        batch.append({"id": "turn:" + turn_id, "value": turn})
+    record = _accepted(session, request_id, content, active, turn_id)
+    batch.insert(0, {"id": "input:" + request_id, "value": record})
+    if session.interactive and active:
+        stage_message(session, batch, "user", content, turn_id)
+    return batch, record
+
+
+def stage_message(session, batch, role, content, turn_id) -> None:
+    """Stage one message append plus the conversation count bump."""
+    append_messages(batch, session.conversation,
+                    [{"role": role, "content": content, "turnId": turn_id}])
+
+
+def _route_conversation(session, change_id, value) -> None:
+    """Route one conversation record to the conversation owning it."""
+    if change_id == RECORD_KEY:
+        session.conversation = value
+        return
+    if change_id.startswith(delegation.state.CHILD_PREFIX):
+        carrier = session._children.get(change_id)
+        if carrier is None:
+            raise ServiceError("corrupt-session", 503)
+        carrier.conversation = value
+        return
+    carrier = session._investigations.get(change_id)
+    if carrier is None:
+        raise ServiceError("corrupt-session", 503)
+    carrier.conversation = value
+
+
+def _route_message(session, change_id, value) -> None:
+    """Route one committed message to its conversation's physical list."""
+    conversation_id = change_id.split(":")[1]
+    messages = None
+    if session.conversation is not None \
+            and session.conversation.get("conversationId") == conversation_id:
+        messages = session._messages
+    if messages is None:
+        carrier = _conversation_carrier(session, conversation_id)
+        messages = carrier._messages if carrier is not None else None
+    if messages is None:
+        raise ServiceError("corrupt-session", 503)
+    messages.append(value)
+
+
+def _conversation_carrier(session, conversation_id):
+    """The investigation or child carrier owning one conversationId."""
+    for carrier in session._investigations.values():
+        if carrier.conversation.get("conversationId") == conversation_id:
+            return carrier
+    for carrier in session._children.values():
+        if carrier.conversation.get("conversationId") == conversation_id:
+            return carrier
+    return None
+
+
+def apply_changes(session, batch) -> None:
+    """Mirror one committed batch into the in-memory projections."""
+    for change in batch:
+        value = change["value"]
+        if change["id"].startswith("input:"):
+            session._inputs[value["requestId"]] = value
+        elif change["id"].startswith("turn:"):
+            session._turns[value["turnId"]] = value
+        elif change["id"] == RECORD_KEY:
+            session.conversation = value
+        elif change["id"].startswith("message:"):
+            _route_message(session, change["id"], value)
+        elif change["id"].startswith("call:"):
+            session._calls[value["callRef"]] = value
+        elif change["id"].startswith("conversation:"):
+            _route_conversation(session, change["id"], value)
+        elif change["id"].startswith(delegation.state.INBOX_PREFIX):
+            session._inbox[change["id"][len(delegation.state.INBOX_PREFIX):]] = value
+        elif change["id"] == WORKFLOW_KEY:
+            session._workflow = value
+
+
+def stage_discards(session, batch, code, keep=(), pending=()) -> list[dict]:
+    """Stage queued-input discards into a terminal batch, keeping their cause.
+
+    A queued input has no turn, so dropping it closes no turn record: the
+    delivery fact is the whole record and its cause is the terminal result.
+
+    The cascade judges the queue the commit leaves behind, not the one it
+    replaces, so its candidates are the committed queued inputs plus `pending`
+    — the inputs the same commit admits as queued, which the projections do
+    not carry yet. `keep` names the candidate ids this cascade must not drop:
+    a caller that admits an input together with the decision still owns that
+    input's position, so the discard may only cover the inputs admitted before
+    it. Both are passed in by the caller that knows what it is admitting,
+    instead of each one re-deriving the set.
+    """
+    staged = []
+    for record in list(session._inputs.values()) + list(pending):
+        if record["status"] != "queued" or record["requestId"] in keep:
+            continue
+        dropped = {**record, "status": "discarded", "code": code,
+                   "discardedAt": now()}
+        batch.append({"id": "input:" + record["requestId"], "value": dropped})
+        staged.append({"requestId": record["requestId"], "record": dropped})
+    return staged
+
+
+def _stop_preserves_queue(session) -> bool:
+    """Whether the saved stop decision asked this session to keep its queue.
+
+    The choice travels with the decision, so a finalize caused by that
+    decision reads it instead of re-applying the default: a record without
+    the field — every record written before the parameter existed — is
+    `discard`, which is also what a business failure keeps doing.
+    """
+    stop = session._stop
+    return isinstance(stop, dict) and stop.get("queue") == "preserve"
+
+
+def _keeps_queue(session, by_stop, interrupted) -> bool:
+    """Whether this terminal must leave the queued inputs where they stand.
+
+    A terminal arriving under the decision that names it follows that
+    decision's choice. A crash finalize also reads the decision still in
+    force even when it named another input: nobody judged this turn failed,
+    the outcome was simply lost, so the queue it left behind is the queue the
+    same decision asked to keep. A committed business failure is different —
+    it is a verdict of its own and keeps dropping the queue by default,
+    because nothing asked to keep it.
+    """
+    if not _stop_preserves_queue(session):
+        return False
+    return by_stop is not None or interrupted
+
+
+def close_turn(session, submission, turn, status, *, output=None, code=None,
+               assistant_text=None, extra=None, interrupted=False) -> None:
+    """Commit one turn terminal with its message and queue effects in a batch.
+
+    The turn owns the terminal; its bound input keeps only the delivery state
+    that included it. A failed or cancelled turn closes its unreceipted tool
+    calls, keeping the history pairable for the next request; a completed one
+    leaves the queue for the promotion that follows. A terminal that arrives
+    under a saved stop decision finishes as cancelled at that decision's time
+    and follows its queue choice: `preserve` keeps the queued inputs for the
+    promotion that follows the finalize, `discard` (and any business failure
+    without a decision) drops them with the cause. `interrupted` marks the
+    finalize of a turn whose outcome a crash lost — recovery is the only
+    caller that sets it, and only that shape reads a decision naming another
+    input (see `_keeps_queue`).
+    """
+    current = session._turns.get(turn["turnId"])
+    if current is None or current["status"] != "running":
+        return
+    by_stop = session.stopped_turn(current)
+    terminal = by_stop or closed_turn(current, status, output=output, code=code)
+    batch = [{"id": "turn:" + terminal["turnId"], "value": terminal}]
+    if extra:
+        batch.extend(extra)
+    staged = []
+    if terminal["status"] in ("failed", "cancelled"):
+        cause = terminal.get("code", terminal["status"])
+        if not _keeps_queue(session, by_stop, interrupted):
+            staged = stage_discards(session, batch, cause)
+        receipt.stage_open_closures(session, batch, terminal["turnId"],
+                                    terminal["requestId"], cause)
+        delegation.child.stage_turn_closures(session, batch, terminal["turnId"],
+                                             cause)
+    if assistant_text is not None:
+        stage_message(session, batch, "assistant", assistant_text,
+                      terminal["turnId"])
+    session.journal.append(batch)
+    apply_changes(session, batch)
+    for item in staged:
+        session._submissions[item["requestId"]].finish(
+            submission_view(item["record"]))
+    session._active = None
+    delegation.wait_graph.notify(session)
+    if terminal["status"] in ("failed", "cancelled"):
+        delegation.child.cancel_tasks(session, terminal["turnId"])
+    submission.finish(submission_view(terminal))
+
+
+def block_turn(session, submission, record, code) -> None:
+    """Persist the blocked checkpoint on the turn; blocked is not a failure.
+
+    The turn keeps the conversation's single open slot, so the queue stays
+    where it stands until the host cancels the session; an explicit resume of
+    a blocked turn is not implemented.
+    """
+    turn = session._turns.get(record.get("turnId"))
+    if turn is None or turn["status"] != "running":
+        return
+    blocked = {**turn, "status": "blocked", "code": code, "blockedAt": now()}
+    batch = [{"id": "turn:" + blocked["turnId"], "value": blocked}]
+    session.journal.append(batch)
+    apply_changes(session, batch)
+    submission.finish(submission_view(blocked))
+
+
+def stage_cancel(session, record, queue="discard", keep=(),
+                 pending=()) -> tuple[list, dict, list]:
+    """Stage the stop decision, the cancelled outcome, and queue disposal.
+
+    The stop decision names the request it stopped, so a restart can finish
+    that turn as cancelled without reaching later inputs admitted after the
+    stop. The turn owns that cancelled outcome when the request is included in
+    one; a generation input has no turn and keeps its own record as the
+    terminal. `queue` is the caller's resolved choice: `preserve` leaves the
+    queued inputs where they stand and writes the intent into the decision
+    itself, so recovery disposes of them by the same choice instead of
+    re-applying the default.
+
+    `keep` and `pending` describe the queue this decision leaves behind: the
+    ids it must not drop, and the same-commit admissions the projections do
+    not carry yet. Both are passed through, so the caller that knows what it
+    is admitting owns the exclusion.
+    """
+    stopped_at = now()
+    stop = {"status": "cancelled", "requestId": record["requestId"],
+            "requestedAt": stopped_at}
+    # 只有 preserve 才写字段:缺省(discard)不写,旧记录因此天然按 discard
+    # 读,无需迁移。没有队列的 kind 也照写——它记录的是调用方的选择,
+    # 而"保留零个排队输入"恒成立。
+    if queue == "preserve":
+        stop["queue"] = "preserve"
+    batch = [{"id": "stop", "value": stop}]
+    if not session.interactive:
+        stopped = {**record, "status": "cancelled", "cancelledAt": stopped_at}
+        batch.append({"id": "input:" + record["requestId"], "value": stopped})
+        return batch, stopped, []
+    turn = session._turns.get(record.get("turnId"))
+    if turn is None or turn["status"] not in OPEN_TURNS:
+        raise ServiceError("nothing-to-cancel")
+    stopped = {**turn, "status": "cancelled", "endedAt": stopped_at}
+    batch.append({"id": "turn:" + turn["turnId"], "value": stopped})
+    staged = [] if queue == "preserve" else stage_discards(session, batch,
+                                                          "cancelled", keep,
+                                                          pending)
+    receipt.stage_open_closures(session, batch, turn["turnId"],
+                                record["requestId"], "cancelled")
+    delegation.child.stage_turn_closures(session, batch, turn["turnId"],
+                                         "cancelled")
+    return batch, stopped, staged
+
+
+def pump(session) -> None:
+    """Start the next queued input when the main conversation became idle."""
+    if session.interactive and session._active is None:
+        resume_queue(session)
+
+
+def resume_queue(session) -> bool:
+    """Start the first unexpired queued input when no work holds the conversation.
+
+    Closed turns do not hold the slot even when their input remains accepted.
+    An expired queued input is terminal delivery state without a turn; settle
+    it here and keep scanning in FIFO order. Running and blocked turns still
+    hold the queue at their original position.
+    """
+    for record in session._inputs.values():
+        if record["status"] == "queued":
+            if expired(record.get("deadlineAt")):
+                discarded = {**record, "status": "discarded", "code": "deadline",
+                             "discardedAt": now()}
+                batch = [{"id": "input:" + record["requestId"],
+                          "value": discarded}]
+                session.journal.append(batch)
+                apply_changes(session, batch)
+                session._submissions[record["requestId"]].finish(
+                    submission_view(discarded))
+                continue
+            promote(session, record)
+            return True
+        turn = session._turns.get(record.get("turnId"))
+        if turn is not None and turn["status"] in OPEN_TURNS:
+            return False
+    return False
+
+
+def promote(session, record) -> None:
+    """Start the queued head: open its turn, claim it, append its message.
+
+    The queued input keeps its original admission deadline; promotion never
+    extends or restarts it. Its claim boundary is the turn start, so the new
+    turn, the input revision that binds it, and the user message it releases
+    land as one batch.
+    """
+    started = {**record, "status": "accepted"}
+    turn_id, turn = new_turn(record["requestId"])
+    started["turnId"] = turn_id
+    batch = []
+    marks = [{"id": "input:" + record["requestId"], "value": started},
+             {"id": "turn:" + turn_id, "value": turn}]
+    entries = [{"role": "user", "content": record["content"],
+                "turnId": turn_id}]
+    inbox.claim(batch, session.conversation, marks, entries)
+    session.journal.append(batch)
+    apply_changes(session, batch)
+    submission = session._submissions[record["requestId"]]
+    session._drive(submission, started)

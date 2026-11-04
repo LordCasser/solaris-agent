@@ -1,255 +1,261 @@
-import test from 'node:test';
+/** Interactive channel tests: main-conversation history, FIFO queue, message pages, stop semantics. */
 import assert from 'node:assert/strict';
-import { readFile, writeFile, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
-import { defineInteractiveChannel, defineTool, ModelError } from '../src/index.js';
-import type { InteractiveConfig, ModelPayload, WatchEvent } from '../src/index.js';
-import { setup, owner, role, provider, query, deferred, until, values } from './workflow-fixture.js';
-import { readPayload } from '../src/history.js';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
 
-const chat=(options:Partial<InteractiveConfig>={})=>defineInteractiveChannel({name:'investigation',version:'1',conversation:role,limits:{timeoutMs:10_000},...options});
-const path=(dir:string,id:string)=>join(dir,'investigation','sessions',id,'main.jsonl');
+import { defineInteractiveChannel, ModelError, ServiceError } from '../src/index.js';
+import type { ProviderProtocol } from '../src/llm/types.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { Session } from '../src/session/session.js';
+import { lastContent, makeInteractiveServer, makeServer, PendingProtocol, PRINCIPAL, ScriptProtocol } from './fakes.js';
 
-test('interactive rejects unavailable controls and workflow-only limits while channel tools cap selections',()=>{
-  assert.throws(()=>chat({input:{interrupt:true}} as any),/unsupported-configuration/);
-  assert.throws(()=>chat({limits:{maxTransitions:4} as any}),/unsupported-configuration/);
-  assert.doesNotThrow(()=>chat({conversation:{...role,tools:['query']}}));
+type JournalLine = { version: number; seq: number; changes: { id: string; value: Record<string, unknown> }[] };
+
+type Harness = { server: AgentServer; dataDir: string; session: Session };
+
+/** Register the shared cleanup: close every server opened by a test, then drop its volume. */
+function cleanup(t: TestContext, dataDir: string): AgentServer[] {
+  const servers: AgentServer[] = [];
+  t.after(async () => {
+    for (const server of servers) await server.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  return servers;
+}
+
+function start(t: TestContext, protocol: ProviderProtocol): Harness {
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-interactive-'));
+  const servers = cleanup(t, dataDir);
+  const server = makeInteractiveServer(dataDir, protocol);
+  servers.push(server);
+  const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
+  return { server, dataDir, session };
+}
+
+function journalLines(dataDir: string, session: Session): JournalLine[] {
+  const text = readFileSync(join(dataDir, 'chat', `${session.sessionId}.jsonl`), 'utf8');
+  return text.trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine);
+}
+
+function values(lines: JournalLine[], id: string): Record<string, unknown>[] {
+  return lines.flatMap(line => line.changes).filter(change => change.id === id).map(change => change.value);
+}
+
+function entries(lines: JournalLine[], prefix: string): { id: string; value: Record<string, unknown> }[] {
+  return lines.flatMap(line => line.changes).filter(change => change.id.startsWith(prefix));
+}
+
+/** The latest record value of one turn, addressed by its own turn id.
+
+    A turn is keyed `turn:<turnId>`, and the input that opened it names that id:
+    the input's own id is not a turn key, so a lookup by requestId has to go
+    through the input record the turn opened. */
+function turnOf(lines: JournalLine[], requestId: string): Record<string, unknown> {
+  const input = values(lines, `input:${requestId}`).at(-1);
+  assert.ok(input !== undefined, `input ${requestId} must be committed`);
+  const turnId = input.turnId;
+  assert.equal(typeof turnId, 'string', `input ${requestId} must be bound to a turn`);
+  const turn = values(lines, `turn:${turnId as string}`).at(-1);
+  assert.ok(turn !== undefined, `turn ${turnId as string} must be committed`);
+  return turn;
+}
+
+function isCode(error: unknown, code: string): boolean {
+  assert.ok(error instanceof ServiceError);
+  assert.equal(error.code, code);
+  return true;
+}
+
+test('a second turn reuses the committed main-conversation history', async t => {
+  const protocol = new ScriptProtocol({ answer: content => `answer:${content}` });
+  const { dataDir, session } = start(t, protocol);
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'answer:hello' });
+  assert.deepEqual(await (await session.submit('r2', 'again')).wait(), { status: 'completed', output: 'answer:again' });
+  assert.deepEqual(session.view(), {
+    sessionId: session.sessionId,
+    channel: 'chat',
+    kind: 'interactive',
+    status: 'completed',
+    createdAt: session.createdAt,
+    capabilities: { rewind: true },
+  });
+  const history = protocol.requests[1].payload.messages;
+  assert.deepEqual(history.map(message => message.role), ['system', 'user', 'assistant', 'user']);
+  assert.deepEqual(history.slice(1).map(message => message.content), ['hello', 'answer:hello', 'again']);
+  assert.ok(history[0].content.startsWith('<material_isolation>'));
+  assert.ok(history[0].content.includes('Answer each question.'));
+  const lines = journalLines(dataDir, session);
+  assert.deepEqual(lines[0].changes.map(change => change.id), ['session', 'conversation', 'message:0']);
+  assert.equal(lines[0].changes[0].value.kind, 'interactive');
+  assert.deepEqual(entries(lines, 'message:').map(change => change.id), [
+    'message:0',
+    'message:1',
+    'message:2',
+    'message:3',
+    'message:4',
+  ]);
+  const turn = turnOf(lines, 'r1');
+  assert.equal(turn.status, 'completed');
+  assert.equal(turn.output, 'answer:hello');
+  assert.equal(typeof turn.turnId, 'string');
+  assert.deepEqual(entries(lines, 'request:').map(change => (change.value.messages as unknown[]).length), [2, 4]);
 });
 
-test('empty main has no turn; concurrent inputs remain FIFO in one conversation and keep locked context after reopening',async t=>{
-  const started=deferred(),release=deferred();const payloads:ModelPayload[]=[];
-  const f=await setup(t,{channels:[chat({instructions:'locked instructions'})],protocol:{async *stream(r){payloads.push(r.payload);if(payloads.length===1){started.resolve();await release.promise;}yield {type:'result',text:`answer ${payloads.length}`,stop:'stop'};}}});
-  const s=await f.create(),initial=await s.view();
-  assert.ok(initial.conversationId);assert.equal(initial.activeTurnId,undefined);assert.deepEqual((await s.messages()).items,[]);
-  assert.equal(values(await f.records(s.sessionId),'conversation:')[0].turn,undefined);
-  const a=await s.submit({branchId:'main',requestId:'a',content:'first'});await started.promise;
-  const [b,c]=await Promise.all([s.submit({branchId:'main',requestId:'b',content:'second'}),s.submit({branchId:'main',requestId:'c',content:'third'})]);
-  assert.equal(b.input?.delivery,'queued');assert.equal(b.input?.turnId,undefined);
-  assert.equal(c.input?.delivery,'queued');release.resolve();
-  for(const receipt of [a,b,c])assert.equal((await receipt.wait()).status,'completed');
-  assert.deepEqual(payloads[2].messages.filter(m=>m.role!=='system').map(m=>m.content),['first','answer 1','second','answer 2','third']);
-  const before=await s.view();assert.equal(before.conversationId,initial.conversationId);assert.equal(before.active,false);
-  await delay(10);assert.equal(payloads.length,3);
-  await f.core.close();
-  const core=await f.open({channels:[chat({version:'2',instructions:'new instructions'})]});await core.recover();
-  const reopened=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
-  const next=await reopened.submit({branchId:'main',requestId:'d',content:'fourth'});assert.equal((await next.wait()).status,'completed');
-  assert.match(payloads[3].messages[0].content,/locked instructions/);assert.doesNotMatch(payloads[3].messages[0].content,/new instructions/);
-  assert.equal(payloads[3].messages.filter(m=>m.role==='assistant').length,3);
-  assert.equal((await reopened.view()).conversationId,initial.conversationId);
-  assert.equal((await reopened.listInputs()).items.length,4);
-  assert.equal(new Set((await reopened.messages()).items.map(m=>m.messageId)).size,8);
+test('inputs arriving during a turn queue FIFO and start automatically after it', async t => {
+  const protocol = new ScriptProtocol({ holdFirst: true, answer: content => `answer:${content}` });
+  const { dataDir, session } = start(t, protocol);
+  const first = await session.submit('r1', 'first');
+  await protocol.started.promise;
+  const second = await session.submit('r2', 'second');
+  const third = await session.submit('r3', 'third');
+  assert.equal(protocol.requests.length, 1);
+  assert.equal(session.view().status, 'running');
+  const queued = journalLines(dataDir, session);
+  assert.equal((values(queued, 'input:r2').at(-1) as Record<string, unknown>).status, 'queued');
+  assert.equal((values(queued, 'input:r3').at(-1) as Record<string, unknown>).status, 'queued');
+  protocol.release();
+  assert.deepEqual(await first.wait(), { status: 'completed', output: 'answer:first' });
+  assert.deepEqual(await third.wait(), { status: 'completed', output: 'answer:third' });
+  assert.deepEqual(await second.wait(), { status: 'completed', output: 'answer:second' });
+  assert.deepEqual(protocol.requests.map(request => lastContent(request)), ['first', 'second', 'third']);
+  assert.deepEqual(protocol.requests.map(request => request.payload.messages.length), [2, 4, 6]);
+  assert.equal(session.view().status, 'completed');
 });
 
-test('an accepted receipt remains its original snapshot if close overtakes its return',async t=>{
-  let calls=0;const f=await setup(t,{channels:[chat()],protocol:{async *stream(){calls++;yield {type:'result',text:'answer',stop:'stop'};}}});
-  const s=await f.create(),stored=(s as any).stored,commit=stored.commit.bind(stored);let closed=false;
-  stored.commit=async(make:any)=>{const seq=await commit(make);if(!closed&&stored.state.input){closed=true;await s.close();}return seq;};
-  const accepted=await s.submit({branchId:'main',requestId:'a',content:'question'});
-  assert.equal(accepted.input?.status,'accepted');assert.equal(accepted.input?.delivery,'included');assert.equal(calls,0);assert.equal(stored.deadline,undefined);
-  await s.resume();assert.equal((await accepted.wait()).status,'completed');assert.equal(calls,1);
+test('messages paginate by physical index and never return the private prefix', async t => {
+  const protocol = new ScriptProtocol({ answer: content => `answer:${content}` });
+  const { session } = start(t, protocol);
+  await (await session.submit('r1', 'hello')).wait();
+  await (await session.submit('r2', 'again')).wait();
+  const all = session.messages();
+  assert.deepEqual(all.items.map(item => [item.index, item.role, item.content]), [
+    [1, 'user', 'hello'],
+    [2, 'assistant', 'answer:hello'],
+    [3, 'user', 'again'],
+    [4, 'assistant', 'answer:again'],
+  ]);
+  assert.equal(all.cursor, undefined);
+  assert.deepEqual(all.items.map(item => item.requestId), ['r1', 'r1', 'r2', 'r2']);
+  const head = session.messages({ limit: 3 });
+  assert.deepEqual(head.items.map(item => item.index), [1, 2, 3]);
+  assert.equal(head.cursor, 4);
+  const tail = session.messages({ limit: 3, cursor: 4 });
+  assert.deepEqual(tail.items.map(item => item.index), [4]);
+  assert.equal(tail.cursor, undefined);
+  assert.throws(() => session.messages({ limit: 0 }), (error: unknown) => isCode(error, 'invalid-limit'));
+  assert.throws(() => session.messages({ cursor: 0 }), (error: unknown) => isCode(error, 'invalid-cursor'));
+  assert.throws(() => session.messages({ cursor: 9 }), (error: unknown) => isCode(error, 'invalid-cursor'));
 });
 
-test('fixed history pages exclude later turns and recheck current read permission',async t=>{
-  let readable=true;const f=await setup(t,{channels:[chat()],authorize:a=>a.action!=='read'||readable,protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}});
-  const s=await f.create();await(await s.submit({branchId:'main',requestId:'a',content:'first'})).wait();
-  const page=await s.messages({limit:1});assert.ok(page.cursor);
-  await(await s.submit({branchId:'main',requestId:'b',content:'second'})).wait();
-  const next=await s.messages({cursor:page.cursor,limit:1});assert.equal(next.untilCommit,page.untilCommit);assert.equal(next.cursor,undefined);assert.equal(next.items[0].content,'answer');
-  assert.equal((await s.messages()).items.length,4);
-  await assert.rejects(s.messages({cursor:page.cursor,untilCommit:page.untilCommit+1}),/invalid-cursor/);
-  readable=false;await assert.rejects(s.messages({cursor:page.cursor}),/forbidden/);
+test('cancel stops the active turn and discards the queued inputs in one batch', async t => {
+  const protocol = new PendingProtocol({ swallowCancel: true });
+  const { dataDir, session } = start(t, protocol);
+  const first = await session.submit('r1', 'hello');
+  await protocol.started.promise;
+  const second = await session.submit('r2', 'again');
+  assert.deepEqual(await session.cancel(), { status: 'cancelled' });
+  assert.deepEqual(await first.wait(), { status: 'cancelled' });
+  assert.deepEqual(await second.wait(), { status: 'discarded', code: 'cancelled' });
+  assert.equal(protocol.calls, 1);
+  assert.equal(session.view().status, 'cancelled');
+  const lines = journalLines(dataDir, session);
+  assert.equal(turnOf(lines, 'r1').status, 'cancelled');
+  assert.equal((values(lines, 'input:r2').at(-1) as Record<string, unknown>).status, 'discarded');
+  // The attempt was registered as pending before dispatch; the abandoned
+  // stream that ignored cancellation ends as stop-unknown.
+  const attempts = entries(lines, 'attempt:');
+  assert.deepEqual(attempts.map(change => change.value.status), ['pending', 'failed']);
+  assert.deepEqual(attempts.at(-1)?.value.error, { code: 'stop-unknown' });
+  protocol.release();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.deepEqual(await first.wait(), { status: 'cancelled' });
+  assert.equal(turnOf(journalLines(dataDir, session), 'r1').status, 'cancelled');
+  const third = await session.submit('r3', 'next');
+  assert.deepEqual(await third.wait(), { status: 'completed', output: 'late' });
+  assert.deepEqual(session.messages().items.map(item => item.content), ['hello', 'next', 'late']);
 });
 
-test('tools share the current turn, publish message before partial clear and preserve paired model history',async t=>{
-  const start=deferred(),release=deferred(),toolStart=deferred(),toolRelease=deferred();let calls=0;
-  const sent:ModelPayload[]=[];
-  const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],registeredTools:[defineTool({...query(),execute:async()=>{toolStart.resolve();await toolRelease.promise;return {data:'private evidence'};}})],protocol:{async *stream(r){
-    sent.push(r.payload);if(++calls===1){start.resolve();await release.promise;yield {type:'delta',text:'Investigating.'};yield {type:'result',text:'Investigating.',stop:'tools',toolCalls:[{id:'call1',name:'query',arguments:'{"caseId":"42"}'}]};}
-    else yield {type:'result',text:'done',stop:'stop'};
-  }}});
-  const s=await f.create();const receipt=await s.submit({branchId:'main',requestId:'a',content:'investigate'});await start.promise;
-  const events:WatchEvent[]=[];const observation=(async()=>{for await(const event of s.watch({requestId:'a'}))events.push(event);})();
-  await until(()=>events.length>0);release.resolve();await toolStart.promise;
-  await until(()=>events.some(e=>e.type==='message'));
-  const index=events.findIndex(e=>e.message?.content==='Investigating.');assert.ok(index>0);
-  assert.equal(events[index+1].partial,null);assert.equal(events[index+1].input.status,'working');
-  assert.equal(events.some(e=>e.type==='result'),false);toolRelease.resolve();await observation;
-  assert.equal((await receipt.wait()).status,'completed');
-  assert.equal(events.find(e=>e.type==='delta')?.delta?.messageId,events[index].message?.messageId);
-  await(await s.submit({branchId:'main',requestId:'b',content:'continue'})).wait();
-  assert.equal(sent[2].messages.filter(m=>m.role==='tool')[0].content,'private evidence');
-  assert.equal((await s.messages()).items.some(m=>m.content.includes('private evidence')),false);
-  assert.equal(JSON.stringify(sent[2]).includes('messageId'),false);
+test('a failed turn discards the queued inputs instead of starting them', async t => {
+  const protocol = new ScriptProtocol({ holdFirst: true, fail: new ModelError('model-auth') });
+  const { dataDir, session } = start(t, protocol);
+  const first = await session.submit('r1', 'hello');
+  await protocol.started.promise;
+  const second = await session.submit('r2', 'again');
+  protocol.release();
+  assert.deepEqual(await first.wait(), { status: 'failed', code: 'model-auth' });
+  assert.deepEqual(await second.wait(), { status: 'discarded', code: 'model-auth' });
+  assert.equal(protocol.requests.length, 1);
+  assert.equal(session.view().status, 'failed');
+  const lines = journalLines(dataDir, session);
+  assert.equal(turnOf(lines, 'r1').status, 'failed');
+  const attempts = entries(lines, 'attempt:');
+  assert.deepEqual(attempts.map(change => change.value.status), ['pending', 'failed']);
+  assert.deepEqual(attempts.at(-1)?.value.error, { code: 'model-auth' });
+  assert.equal((values(lines, 'input:r2').at(-1) as Record<string, unknown>).reason, 'model-auth');
 });
 
-test('cancel and queued discard are one commit; stopped tool receipts and stop reason survive restart without reviving the old goal',async t=>{
-  const start=deferred(),release=deferred();let calls=0;const payloads:ModelPayload[]=[];
-  const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],registeredTools:[defineTool({...query(),execute:async()=>{start.resolve();await release.promise;return {data:'late evidence'};}})],protocol:{async *stream(r){payloads.push(r.payload);if(++calls===1)yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'c',name:'query',arguments:'{"caseId":"42"}'}]};else yield {type:'result',text:'new answer',stop:'stop'};}}});
-  const s=await f.create();const a=await s.submit({branchId:'main',requestId:'a',content:'old goal'});await start.promise;
-  const b=await s.submit({branchId:'main',requestId:'b',content:'discard me'});const turnId=(await s.findInput('a'))!.turnId!;
-  const before=await f.records(s.sessionId),request=values(before,'request:')[0];
-  const frozen=readPayload(before,request.payload);
-  assert.equal((await s.abort({branchId:'main',turnId})).status,'cancelled');
-  assert.deepEqual(await b.wait(),{status:'discarded',code:'cancelled'});assert.equal((await a.wait()).status,'cancelled');
-  const log=(await readFile(path(f.dataDir,s.sessionId),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  const stop=log.find(row=>row.changes.some((c:any)=>c.id==='input:a'&&c.value.stop));
-  assert.ok(stop.changes.some((c:any)=>c.id==='input:b'&&c.value.delivery==='discarded'));
-  const cleanup=log.find(row=>row.changes.some((c:any)=>c.id.startsWith('message:')&&c.value.role==='tool'));
-  assert.ok(cleanup.changes.some((c:any)=>c.id.startsWith('call:')&&c.value.outcome==='cancelled'));
-  assert.ok(cleanup.changes.some((c:any)=>c.id==='conversation:main'&&c.value.turn.terminal?.status==='cancelled'));
-  assert.ok(cleanup.changes.some((c:any)=>c.id==='input:a'&&c.value.terminal?.status==='cancelled'));
-  release.resolve();await f.core.close();const core=await f.open();await core.recover();
-  const h=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
-  assert.equal((await(await h.submit({branchId:'main',requestId:'c',content:'new goal'})).wait()).status,'completed');
-  const history=payloads.at(-1)!.messages;
-  assert.ok(history.some(m=>m.role==='tool'&&m.content.includes('outcome unknown')));
-  assert.ok(history.some(m=>m.role==='system'&&m.content.includes('unfinished goal is not a pending instruction')));
-  assert.equal(history.some(m=>m.content.includes('discard me')||m.content.includes('late evidence')),false);
-  assert.equal((await h.abort({branchId:'main',turnId})).status,'cancelled');assert.equal(calls,2);
-  assert.deepEqual(readPayload(await f.records(s.sessionId),request.payload),frozen);
+test('restart keeps the conversation history for the next turn', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-interactive-'));
+  const servers = cleanup(t, dataDir);
+  const sessionId = randomUUID();
+  const first = new ScriptProtocol({ answer: content => `answer:${content}` });
+  const server = makeInteractiveServer(dataDir, first);
+  servers.push(server);
+  const session = server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'answer:hello' });
+  await server.close();
+  const second = new ScriptProtocol({ answer: content => `answer:${content}` });
+  const reopened = makeInteractiveServer(dataDir, second);
+  servers.push(reopened);
+  const restored = reopened.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+  assert.equal(restored.view().status, 'completed');
+  assert.deepEqual(restored.messages().items.map(item => item.content), ['hello', 'answer:hello']);
+  assert.deepEqual(await (await restored.submit('r2', 'again')).wait(), { status: 'completed', output: 'answer:again' });
+  const history = second.requests[0].payload.messages;
+  assert.deepEqual(history.map(message => message.role), ['system', 'user', 'assistant', 'user']);
+  assert.deepEqual(history.slice(1).map(message => message.content), ['hello', 'answer:hello', 'again']);
+  assert.equal(first.requests.length, 1);
 });
 
-test('target cancellation cannot reach a newer turn if completion wins while cancellation waits to commit',async t=>{
-  const first=deferred(),second=deferred(),cancelEntered=deferred(),allowCancel=deferred();let calls=0;
-  const f=await setup(t,{channels:[chat()],protocol:{async *stream(){if(++calls===1)await first.promise;else await second.promise;yield {type:'result',text:'ok',stop:'stop'};}}});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'first'});await until(()=>calls===1);
-  const turnId=(await s.findInput('a'))!.turnId!;await s.submit({branchId:'main',requestId:'b',content:'next'});
-  const stored=(s as any).stored,repair=stored.journal.repairTail.bind(stored.journal);
-  stored.journal.repairTail=async()=>{cancelEntered.resolve();await allowCancel.promise;await repair();};
-  const cancelling=s.abort({branchId:'main',turnId});await cancelEntered.promise;first.resolve();await until(()=>calls===2);
-  allowCancel.resolve();assert.equal((await cancelling).status,'completed');assert.equal((await s.findInput('b'))!.status,'working');
-  second.resolve();assert.equal((await s.submission('b').wait()).status,'completed');
+test('recover finalizes the restored turn and discards its queued inputs', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-interactive-'));
+  const servers = cleanup(t, dataDir);
+  const sessionId = randomUUID();
+  const first = new PendingProtocol();
+  const server = makeInteractiveServer(dataDir, first);
+  servers.push(server);
+  const session = server.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+  await session.submit('r1', 'hello');
+  await first.started.promise;
+  await session.submit('r2', 'again');
+  await server.close();
+  const second = new ScriptProtocol();
+  const reopened = makeInteractiveServer(dataDir, second);
+  servers.push(reopened);
+  const restored = reopened.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
+  assert.equal(restored.view().status, 'running');
+  const interrupted = await restored.submit('r1', 'hello');
+  const queued = await restored.submit('r2', 'again');
+  assert.equal(restored.recover(), true);
+  assert.deepEqual(await interrupted.wait(), { status: 'failed', code: 'result-unknown' });
+  assert.deepEqual(await queued.wait(), { status: 'discarded', code: 'result-unknown' });
+  assert.equal(second.requests.length, 0);
+  assert.equal(restored.recover(), false);
+  assert.equal(restored.view().status, 'failed');
 });
 
-test('session cancellation returns the stopped input even when a new input is accepted before its reply',async t=>{
-  const closed=deferred(),reply=deferred(),second=deferred();let calls=0;
-  const f=await setup(t,{channels:[chat()],protocol:{async *stream(){if(++calls===1)await new Promise(()=>{});else await second.promise;yield {type:'result',text:'new answer',stop:'stop'};}}});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'old'});await until(()=>calls===1);
-  const stored=(s as any).stored,finish=stored.finishStop.bind(stored);let held=false;
-  stored.finishStop=async()=>{await finish();if(!held){held=true;closed.resolve();await reply.promise;}};
-  const cancel=s.abort({branchId:'main'});await closed.promise;
-  await s.submit({branchId:'main',requestId:'b',content:'new'});reply.resolve();
-  assert.equal((await cancel).status,'cancelled');await until(()=>calls===2);
-  assert.equal((await s.findInput('b'))?.status,'working');second.resolve();await s.submission('b').wait();
-});
-
-test('recovery finishes an expired turn and its queue before allowing a genuinely new input',async t=>{
-  const start=deferred();let calls=0;
-  const f=await setup(t,{channels:[chat({limits:{timeoutMs:60}})],protocol:{async *stream(){calls++;start.resolve();await new Promise(()=>{});}}});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'old'});await start.promise;
-  await s.submit({branchId:'main',requestId:'b',content:'queued'});await f.core.close();await delay(65);
-  const core=await f.open({protocol:{async *stream(){calls++;yield {type:'result',text:'fresh',stop:'stop'};}}});await core.recover();
-  const h=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
-  assert.deepEqual(await h.submission('a').wait(),{status:'cancelled',code:'deadline'});
-  assert.deepEqual(await h.submission('b').wait(),{status:'discarded',code:'deadline'});
-  assert.equal((await(await h.submit({branchId:'main',requestId:'c',content:'new'})).wait()).status,'completed');assert.equal(calls,2);
-});
-
-test('a restarted completed session blocks on unreadable historic evidence and permits new input only after authorization returns',async t=>{
-  let modelCalls=0,toolCalls=0,readAllowed=true;const f=await setup(t,{channels:[chat({tools:['query'],conversation:{...role,tools:['query']}})],registeredTools:[defineTool({...query(),execute:()=>{toolCalls++;return {data:'protected'};}})],authorize:a=>a.action==='read'&&a.tool?readAllowed:true,protocol:{async *stream(){if(++modelCalls===1)yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'x',name:'query',arguments:'{"caseId":"42"}'}]};else yield {type:'result',text:'done',stop:'stop'};}}});
-  const s=await f.create();await(await s.submit({branchId:'main',requestId:'a',content:'investigate'})).wait();await f.core.close();readAllowed=false;
-  const core=await f.open();await core.recover();const h=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner,access:'cancel'});
-  await assert.rejects(h.messages(),/forbidden/);await assert.rejects(h.submit({branchId:'main',requestId:'b',content:'continue'}),/forbidden/);
-  assert.equal(modelCalls,2);assert.equal(toolCalls,1);
-  readAllowed=true;await h.resume();await(await h.submit({branchId:'main',requestId:'b',content:'continue'})).wait();assert.equal(modelCalls,3);assert.equal(toolCalls,1);
-});
-
-test('retry clears failed attempt partial; only the adopted answer has a persistent message',async t=>{
-  const start=deferred(),release=deferred();let calls=0;const events:WatchEvent[]=[];
-  const f=await setup(t,{channels:[chat()],protocol:{async *stream(){if(++calls===1){start.resolve();await release.promise;yield {type:'delta',text:'old draft'};throw new ModelError('temporary',true);}yield {type:'delta',text:'new answer'};yield {type:'result',text:'new answer',stop:'stop'};}}});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'question'});await start.promise;
-  const observing=(async()=>{for await(const e of s.watch({requestId:'a'}))events.push(e);})();await until(()=>events.length>0);release.resolve();await observing;
-  const old=events.findIndex(e=>e.delta?.text==='old draft'),next=events.findIndex(e=>e.delta?.text==='new answer');
-  assert.ok(events.slice(old+1,next).some(e=>e.type==='snapshot'&&e.partial===null));
-  assert.equal(events[next].delta!.attempt,2);assert.equal(events[next].delta!.sequence,1);
-  assert.deepEqual((await s.messages()).items.map(m=>m.content),['question','new answer']);
-});
-
-test('context overflow closes the turn and discards the queue instead of truncating history',async t=>{
-  const start=deferred(),release=deferred();let calls=0;
-  const f=await setup(t,{channels:[chat()],providers:[{...provider,models:[{id:'text',contextTokens:2300,maxOutputTokens:1024}]}],protocol:{async *stream(){calls++;start.resolve();await release.promise;yield {type:'result',text:'x'.repeat(4000),stop:'stop'};}}});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'first'});await start.promise;
-  await s.submit({branchId:'main',requestId:'b',content:'second'});await s.submit({branchId:'main',requestId:'c',content:'third'});release.resolve();
-  assert.deepEqual(await s.submission('b').wait(),{status:'failed',code:'context-budget'});
-  assert.deepEqual(await s.submission('c').wait(),{status:'discarded',code:'context-budget'});
-  assert.equal(calls,1);assert.equal((await s.messages()).items.length,3);
-});
-
-test('queue capacity and input modes are explicit; input text does not invoke cancellation',async t=>{
-  const release=deferred();const f=await setup(t,{channels:[chat({limits:{timeoutMs:10_000,maxQueuedInputs:1}})],protocol:{async *stream(){await release.promise;yield {type:'result',text:'ok',stop:'stop'};}}});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'停止'});const queued=await s.submit({branchId:'main',requestId:'b',content:'next'});
-  await assert.rejects(s.submit({branchId:'main',requestId:'c',content:'overflow'}),/queue-full/);
-  await assert.rejects(s.submit({branchId:'main',requestId:'c',content:'interrupt',mode:'interrupt' as any}),/unsupported-input-mode/);
-  assert.equal((await s.submit({branchId:'main',requestId:'b',content:'different'})).created,false);
-  assert.equal((await s.findInput('b'))?.deadlineAt,queued.input?.deadlineAt);assert.equal((await s.findInput('a'))?.cancelRequested,false);
-  release.resolve();await s.submission('b').wait();
-});
-
-test('recovery discards only an expired queued item, preserving the next queued deadline',async t=>{
-  const start=deferred();const f=await setup(t,{channels:[chat()],protocol:{async *stream(){start.resolve();await new Promise(()=>{});}}});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'a',content:'first'});await start.promise;
-  const b=await s.submit({branchId:'main',requestId:'b',content:'expired'}),c=await s.submit({branchId:'main',requestId:'c',content:'valid'});await f.core.close();
-  // Keep the saved queue order but simulate one caller's original deadline already elapsed.
-  const rows=(await readFile(path(f.dataDir,s.sessionId),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  for(const row of rows)for(const change of row.changes)if(change.id==='input:b'){change.value.acceptedAt=Date.now()-2000;change.value.deadlineAt=Date.now()-1000;}
-  await writeFile(path(f.dataDir,s.sessionId),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
-  const core=await f.open({protocol:{async *stream(){yield {type:'result',text:'ok',stop:'stop'};}}});await core.recover();
-  const h=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
-  assert.deepEqual(await h.submission('b').wait(),{status:'discarded',code:'deadline'});
-  assert.equal((await h.submission('c').wait()).status,'completed');
-  assert.equal((await h.findInput('c'))?.deadlineAt,c.input?.deadlineAt);assert.notEqual((await h.findInput('b'))?.deadlineAt,b.input?.deadlineAt);
-  assert.equal((await h.messages()).items.some(m=>m.content==='expired'),false);
-});
-
-test('recovery rejects missing public message positions instead of silently losing saved history',async t=>{
-  const f=await setup(t,{channels:[chat()],protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}});
-  const s=await f.create();await(await s.submit({branchId:'main',requestId:'a',content:'question'})).wait();await f.core.close();
-  const rows=(await readFile(path(f.dataDir,s.sessionId),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  const message=rows.at(-1).changes.find((c:any)=>c.id.startsWith('message:')).value;delete message.position;
-  await writeFile(path(f.dataDir,s.sessionId),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
-  const core=await f.open();await assert.rejects(core.recover(),/corrupt-session/);
-});
-
-test('near-limit escaped response is stored once and restored into response, history and the next payload',async t=>{
-  const text='\u0001'.repeat(900_000),payloads:ModelPayload[]=[];
-  const largeProvider={...provider,models:[{...provider.models[0],contextTokens:4_000_000}]};
-  const f=await setup(t,{channels:[chat()],providers:[largeProvider],protocol:{async *stream(request){payloads.push(request.payload);yield {type:'result',text,blocks:[{type:'text',text}],stop:'stop'};}}});
-  const s=await f.create(),first=await s.submit({branchId:'main',requestId:'near-limit',content:'question'});
-  assert.equal((await first.wait()).status,'completed');
-  const activity=await s.activity(),ref=activity.requests[0].requestRef;
-  assert.equal((await s.response(ref)).text,text);
-  assert.equal((await s.messages()).items.find(message=>message.role==='assistant')?.content,text);
-  const rows=(await readFile(path(f.dataDir,s.sessionId),'utf8')).trim().split('\n');
-  assert.ok(rows.every(line=>Buffer.byteLength(line+'\n')<=1024*1024));
-  await f.core.close();
-  const core=await f.open({channels:[chat()],providers:[largeProvider]});await core.recover();
-  const reopened=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
-  assert.equal((await reopened.response(ref)).text,text);
-  const next=await reopened.submit({branchId:'main',requestId:'next-after-near-limit',content:'follow'});
-  assert.equal((await next.wait()).status,'completed');
-  assert.equal(payloads.length,2);assert.equal(payloads[1].messages.find(message=>message.role==='assistant')?.content,text);
-  await core.close();
-});
-
-test('cold replay rejects a response reference that also carries inline body fields',async t=>{
-  const f=await setup(t,{channels:[chat()],protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}});
-  const s=await f.create();await(await s.submit({branchId:'main',requestId:'conflict',content:'question'})).wait();await f.core.close();
-  const file=path(f.dataDir,s.sessionId),rows=(await readFile(file,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  const saved=rows.flatMap((row:any)=>row.changes).find((change:any)=>change.id.startsWith('message:')&&change.value.role==='assistant');
-  assert.ok(saved.value.responseRef);assert.equal(Object.hasOwn(saved.value,'content'),false);
-  saved.value.content='conflicting body';
-  await writeFile(file,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
-  const core=await f.open({channels:[chat()]});await assert.rejects(core.recover(),/corrupt-session/);
-});
-
-test('cold replay treats a missing canonical response artifact as journal corruption',async t=>{
-  const f=await setup(t,{channels:[chat()],protocol:{async *stream(){yield {type:'result',text:'answer',stop:'stop'};}}});
-  const s=await f.create();await(await s.submit({branchId:'main',requestId:'missing-body',content:'question'})).wait();await f.core.close();
-  const file=path(f.dataDir,s.sessionId),rows=(await readFile(file,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  const request=rows.flatMap((row:any)=>row.changes).find((change:any)=>change.id.startsWith('request:')&&change.value.resultBody)?.value;
-  assert.ok(request?.resultBody?.ref);
-  await rm(join(f.dataDir,'investigation','sessions',s.sessionId,'artifacts',`${request.resultBody.ref}.json`));
-  const core=await f.open({channels:[chat()]});await assert.rejects(core.recover(),/corrupt-session/);
+test('interactive channel validates its tools declaration and non-interactive history reads', async t => {
+  const declaration = { name: 'chat', version: '1', model: 'prov/text', instructions: 'Answer.', tools: 'echo' } as unknown as Parameters<typeof defineInteractiveChannel>[0];
+  assert.throws(() => defineInteractiveChannel(declaration), (error: unknown) => isCode(error, 'invalid-channel'));
+  assert.deepEqual(defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Answer.', tools: [] }).tools, []);
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-interactive-'));
+  const servers = cleanup(t, dataDir);
+  const server = makeServer(dataDir, new ScriptProtocol());
+  servers.push(server);
+  const generation = server.createSession({ channel: 'gen', sessionId: randomUUID(), principal: PRINCIPAL });
+  assert.throws(() => generation.messages(), (error: unknown) => isCode(error, 'unsupported-capability'));
 });

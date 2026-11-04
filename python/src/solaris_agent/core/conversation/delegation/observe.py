@@ -1,0 +1,100 @@
+"""conversation_observe: bounded snapshots and the persistent blocking wait."""
+
+from ....errors import ServiceError
+from ...tool import arguments, receipt
+from . import message, receipts, state, wait_graph
+from .specs import OBSERVE_SPEC
+
+MAX_TARGETS = 100
+
+
+def resolve_targets(session, carrier, turn_id, prepared) -> list:
+    """Resolve the explicit ids, or the caller's direct children, as entries."""
+    ids = prepared.get("conversationIds")
+    if ids is None:
+        children = state.children_of(session, turn_id)
+        if len(children) > MAX_TARGETS:
+            raise ServiceError("observation-too-large")
+        return [state.entry_of(session, item) for item in children]
+    _valid_ids(ids)
+    return [state.require_same_tree(session, carrier, identity) for identity in ids]
+
+
+def _valid_ids(ids) -> None:
+    if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_TARGETS \
+            or any(not isinstance(identity, str) for identity in ids) \
+            or len(set(ids)) != len(ids):
+        raise ServiceError("invalid-arguments")
+
+
+async def run(session, carrier, record, call, prepared, staged) -> dict:
+    """Snapshot the targets, or suspend the call until one of them settles."""
+    entries = resolve_targets(session, carrier, record["turnId"], prepared)
+    if not prepared.get("wait"):
+        return {"items": _summaries(session, entries), "reason": "snapshot"}
+    if message.pending_for(session, carrier, record["turnId"]):
+        return {"items": _summaries(session, entries), "reason": "message"}
+    if not entries or any(not state.working(entry) for entry in entries):
+        return {"items": _summaries(session, entries), "reason": "completed"}
+    receipt.open_running(carrier, call, record)
+    cycle = wait_graph.deadlock_target(session, state.entry_of(session, carrier),
+                                       entries)
+    if cycle is not None:
+        raise ServiceError("wait-deadlock",
+                           details={"constraint": "wait-cycle",
+                                    "conversationId":
+                                        carrier.conversation["conversationId"],
+                                    "targetConversationId":
+                                        cycle["conversationId"]})
+    reason = await _await_targets(session, entries, record)
+    return {"items": _summaries(session, entries), "reason": reason}
+
+
+async def _await_targets(session, entries, record) -> str:
+    """Wait until any target settles; the wakeup registers before the check."""
+    ids = [entry["conversationId"] for entry in entries]
+    while True:
+        if any(not state.working(state.find(session, identity)) for identity in ids):
+            return "completed"
+        try:
+            await wait_graph.watch(session, record.get("deadlineAt"))
+        except TimeoutError:
+            raise ServiceError("deadline") from None
+
+
+def _summaries(session, entries) -> list:
+    """Fresh activity snapshots; the wait result reads committed facts."""
+    return [state.summary(state.find(session, entry["conversationId"]))
+            for entry in entries]
+
+
+async def before_round(session, carrier, turn_id, record) -> None:
+    """Resume a suspended wait, then consume accepted internal messages."""
+    suspended = state.suspended_wait(session, carrier, turn_id)
+    if suspended is not None:
+        await resume(session, carrier, turn_id, record, suspended)
+    message.consume(session, carrier, turn_id)
+
+
+async def resume(session, carrier, turn_id, record, call_record) -> None:
+    """Re-enter one wait admitted before an interruption and receipt it.
+
+    Admission already validated the wait against the same graph, so the
+    resumed wait only re-reads facts; a stale edge never rejects it.
+    """
+    prepared = arguments.prepare(call_record["rawArguments"],
+                                 OBSERVE_SPEC["parameters"])
+    entries = resolve_targets(session, carrier, turn_id, prepared)
+    reason = await _await_targets(session, entries, record)
+    value = {"items": _summaries(session, entries), "reason": reason}
+    receipts.succeed(carrier, record, _call_entry(carrier, call_record["callRef"]),
+                     prepared, value)
+
+
+def _call_entry(carrier, call_ref) -> dict:
+    """The original model call fact of one admitted coordination call."""
+    for item in carrier.history():
+        for call in item.get("toolCalls", ()):
+            if call["callRef"] == call_ref:
+                return call
+    raise ServiceError("corrupt-session", 503)

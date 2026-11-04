@@ -1,19 +1,32 @@
 # Python 实现规格
 
-本目录回答共享行为在 Python 中如何实现。跨语言功能、公开 HTTP 资源与字段、幂等、授权、停止、冻结请求及恢复语义由[根 OpenSpec](../../openspec/specs/)规定；不在这里复制一套行为合同。
+本目录回答共享行为在 Python 中**怎样实现**:存储引擎与提交顺序、协程与生命周期边界、错误映射、依赖与打包边界、记录解释层与模块落点。共同功能、公开 HTTP 资源与字段、幂等、授权、停止、冻结请求及恢复语义由[根 OpenSpec](../../openspec/specs/)规定;语言层通过链接引用根合同,不复制一套行为规格,也不得借本地约束改变外部语义(冲突时以根行为为准并修正本层)。
 
-当前只有一个实现能力：[native-runtime](specs/native-runtime/spec.md)。它规定 Python 数据与回调边界、事件循环所有权、日志提交、异步观察和适配器装配。设计原因见[架构](../docs/architecture.md)，运行与验证见[开发指南](../docs/development.md)。
+| 层次 | 保存什么 | 不在此层决定什么 |
+|---|---|---|
+| 根 [`openspec/`](../../openspec/) | 三语言共同功能、公开 HTTP/SSE 合同与可观察执行语义 | SDK 方法拼写、类与模块结构、并发原语、依赖、内部日志编码 |
+| 本目录 | Python 的实现约束、失败边界与模块落点 | 另定义一套公开行为或验收结论 |
 
-日志进程持久性、模型 HTTP 客户端复用和[存储移出事件循环](changes/archive/2026-10-26-move-storage-off-event-loop/proposal.md)均已完成并归档，证据见[验证记录](../docs/validation.md)。当前文件操作在线程执行，session 存储锁串行检查、写入与事件循环发布；共同 HTTP/SSE/SIGKILL 检查的 13 组结果保持一致，范围见[根实施矩阵](../../docs/implementation-matrix.md)。
+## 当前内容
 
-修改公开行为时先修改根 change，并逐语言安排实现与失败/恢复验收；Python 特有实现约束在此维护。语言局部规格校验通过不表示三语言完成，也不改变历史归档验收记录。
+- [native-runtime](specs/native-runtime/spec.md):唯一实现能力规格,覆盖定义与回调分离、公开导出面与装配期克隆、工具注册与上限、目录身份与冻结请求、单事件循环与同步提交、Journal 提交/发布边界与落盘确认、POSIX 卷锁、关闭顺序、宿主 callable 边界、模型协议与 Chat Completions 连接归属、正文与推理分离、session 绑定与显式恢复、调查候选、工具事实、参数唯一持久、timeline 记录与派生索引、压缩记录、委派载体、同树等待环、错误映射、时间戳(A2)与打包依赖边界。
+- `changes/`:语言层 change 存放位置,当前为空。
 
-[Timeline 原生实现](changes/archive/2026-10-27-implement-timeline-branches/proposal.md)已完成实现、共同验收并归档，约束合入 native-runtime；协程/线程发布、持久 treap 与分块索引的验证见[验收记录](../docs/validation.md)。
+`specs/` 描述当前实际状态,每条约束都以 `python/src/solaris_agent/` 中现有模块为落点;实现变化时同步更新对应条款,不保留过时叙述。`changes/` 只记录**只改变 Python 内部结构或依赖、不改变共同语义**的变更;一旦涉及公开字段、恢复、停止或授权语义,先在根 `openspec/changes/` 立项,再在此登记链接实现与失败/恢复验证。
 
-[D-J01 候选与校验优化](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md)已完成共同验收并归档。[D-J02 同值旧节点版本绑定](changes/archive/2026-10-27-preserve-frozen-node-versions/proposal.md)已修复、完成三语言核对与对抗验证后归档；原生约束已合入 native-runtime。[D-J03 摘要采用冻结](changes/archive/2026-10-27-freeze-adopted-compaction-records/proposal.md)和 [D-J04 固定 head 来源查找](changes/archive/2026-10-27-freeze-head-local-source-lookups/proposal.md)也已分别实现，通过 full/hot/cold、源码外包消费及三语言核对后归档。当前没有 Python 活动 change。
+## 范围边界
 
-从 `python/` 运行：
+重写后的包是进程内 SDK:HTTP/SSE 交付、认证、SSE 观察与部署归使用方,`python/` 无 http/skill/adapters 目录,本目录不为它们规定实现约束。根合同已规定而当前尚未实现的能力(MCP 工具、usage 逐字段确认与查询、watch/activity、session metadata 与删除、channel rebind、rewind 与安全点命令、压缩触发与提交)没有 Python 实现落点,因此不在语言层规格登记;缺口与逐语言状态见[实现矩阵](../../docs/implementation-matrix.md)与根 [OpenSpec 入口](../../openspec/README.md),语言层规格通过不代表共同能力已交付。
+
+模块职责、文件清单与开发细节见[语言包 README](../README.md)和[源码入口](../src/solaris_agent/README.md);行为依据见[多语言 SDK 边界](../../openspec/specs/multilanguage-sdk/spec.md)与[会话服务](../../openspec/specs/session-service/spec.md)。
+
+## 校验
+
+结构校验在语言层独立执行,不导入复制的根规格:
 
 ```sh
+cd python
 openspec validate --all --strict --no-interactive
 ```
+
+文档校验只检查规格结构;运行时验证使用各语言开发入口(`cd python && .venv/bin/python -m pytest -q tests`)。语言局部通过不表示三语言完成,也不改写历史归档的验收结论。

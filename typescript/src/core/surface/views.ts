@@ -1,0 +1,161 @@
+/** Read-only projections of committed session, submission, turn and message facts. */
+import type { ConversationMessage } from '../conversation/conversation.js';
+import { isPrefix } from '../conversation/conversation.js';
+import type { TurnRecord } from '../conversation/turn.js';
+import { ServiceError } from '../../errors/serviceError.js';
+import { isJsonObject } from '../../util/json.js';
+
+/** Terminal projection of one input: cancelled, blocked and discarded stay distinct. */
+export type SubmissionResult =
+  | { status: 'completed'; output: unknown }
+  | { status: 'failed'; code: string }
+  | { status: 'cancelled' }
+  | { status: 'blocked'; code: string }
+  | { status: 'discarded'; code: string };
+
+/** The terminal fields each status requires beyond its identity. */
+const REQUIRED_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  completed: ['output'],
+  failed: ['code'],
+  cancelled: [],
+  blocked: ['code'],
+  discarded: ['code'],
+};
+
+/** The session-level operations a caller may ask for, by channel kind.
+
+    Only the on/off facts that follow from the kind appear here, never from
+    current state: a session that never forked still declares `rewind` (design-f9
+    §六), and `loop` stays off because a round is scheduled rather than chosen. */
+export type SessionCapabilities = { rewind: boolean };
+
+/** The channel kinds that can fork at all: only these declare the four point kinds. */
+export const REWIND_KINDS: readonly string[] = ['interactive', 'workflow'];
+
+export type SessionView = {
+  sessionId: string;
+  channel: string;
+  kind: string;
+  status: string;
+  createdAt: string;
+  capabilities: SessionCapabilities;
+  loop?: unknown;
+};
+
+/** The schedule facts one loop session projects into its summary.
+
+    Only the persisted schedule appears here: the round count, the next fixed
+    point and whether the schedule is stopped or blocked. Round content never
+    does, so reading the schedule is not reading a round's material. */
+export type LoopSection = {
+  status: string;
+  active: string | null;
+  rounds: number;
+  anchorAt: string;
+  intervalMs: number;
+  nextAt: string;
+  stoppedAt?: string;
+  blocked?: string;
+};
+
+/** One public conversation message; `index` is its physical identity.
+
+    `turnId` is the turn whose processing produced the message, so every page
+    entry says which turn it belongs to (session-service §messages). Tool
+    receipts surface their bounded content plus the tool name, callRef and
+    error flag; the stored evidence value itself never appears here. */
+export type MessageView = {
+  index: number;
+  role: 'user' | 'assistant' | 'tool';
+  content: string;
+  createdAt: string;
+  requestId?: string;
+  turnId?: string;
+  name?: string;
+  callRef?: string;
+  isError?: boolean;
+};
+
+/** One bounded page; `cursor` is the physical index where the next page begins. */
+export type MessagePage = { items: MessageView[]; cursor?: number };
+
+/** Project one input record into the Submission.wait() result.
+
+    `completed` carries the business output, `cancelled` a saved stop decision,
+    `failed`/`blocked`/`discarded` their stable code. Blocked stays distinct from
+    failed: unknown authorization is a checkpoint, not a failure. Discarded means
+    the input was never included in a turn and therefore has no answer.
+
+    This is the single read of a replayed terminal record, so a record without
+    its required fields (status, output, code) is a corrupt session and never a
+    bare lookup error. */
+export function submissionView(record: unknown): SubmissionResult {
+  if (!isJsonObject(record)) throw new ServiceError('corrupt-session', 503);
+  const required = REQUIRED_FIELDS[record.status as string];
+  if (required === undefined) throw new ServiceError('corrupt-session', 503);
+  for (const field of required) {
+    if (!(field in record)) throw new ServiceError('corrupt-session', 503);
+  }
+  if (required.includes('code') && typeof record.code !== 'string') throw new ServiceError('corrupt-session', 503);
+  if (record.status === 'completed') return { status: 'completed', output: record.output };
+  if (record.status === 'cancelled') return { status: 'cancelled' };
+  return { status: record.status as 'failed' | 'blocked' | 'discarded', code: record.code as string };
+}
+
+/** Project the minimal Session.view() summary.
+
+    `capabilities` is present for every kind, so the declaration does not depend
+    on how far a session has got. `loop` is the caller's schedule projection; it
+    is attached only when the session has one, so other channel kinds keep their
+    exact shape. */
+export function sessionView(sessionId: string, channel: string, kind: string, status: string, createdAt: string, loop?: LoopSection | null): SessionView {
+  const view: SessionView = {
+    sessionId,
+    channel,
+    kind,
+    status,
+    createdAt,
+    capabilities: { rewind: REWIND_KINDS.includes(kind) },
+  };
+  if (loop !== undefined && loop !== null) view.loop = loop;
+  return view;
+}
+
+/** Project one settled turn; a running turn has no result yet. */
+export function turnView(turn: TurnRecord): SubmissionResult | null {
+  if (turn.status === 'running') return null;
+  if (turn.status === 'completed') return { status: 'completed', output: turn.output };
+  if (turn.status === 'cancelled') return { status: 'cancelled' };
+  return { status: turn.status, code: turn.code ?? 'internal-error' };
+}
+
+/** Project one persisted message; the private initialization prefix has no public view. */
+export function messageView(message: ConversationMessage): MessageView | null {
+  if (isPrefix(message) || message.role === 'system') return null;
+  const view: MessageView = {
+    index: message.index,
+    role: message.role,
+    content: message.content,
+    createdAt: message.createdAt,
+  };
+  if (message.requestId !== undefined) view.requestId = message.requestId;
+  if (message.turnId !== undefined) view.turnId = message.turnId;
+  if (message.role === 'tool') {
+    view.name = message.name ?? '';
+    view.callRef = message.callRef ?? '';
+    view.isError = message.isError ?? false;
+  }
+  return view;
+}
+
+/** Project the bounded page of public messages that starts at the physical index `cursor`. */
+export function messagePage(messages: readonly ConversationMessage[], limit: number, cursor: number): MessagePage {
+  const visible: MessageView[] = [];
+  for (const message of messages) {
+    const view = messageView(message);
+    if (view !== null && view.index >= cursor) visible.push(view);
+  }
+  const items = visible.slice(0, limit);
+  if (visible.length <= limit) return { items };
+  return { items, cursor: items[items.length - 1].index + 1 };
+}

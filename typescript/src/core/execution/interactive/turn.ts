@@ -1,0 +1,145 @@
+/** Interactive turn execution: whole-history assembly, bounded attempts, tool batches. */
+import type { Provider, ProviderModel } from '../../../definitions/provider.js';
+import type { InteractiveChannel } from '../../../definitions/interactiveChannel.js';
+import { ServiceError } from '../../../errors/serviceError.js';
+import type { ModelResult, ModelTool, ProviderProtocol } from '../../../llm/types.js';
+import { buildInteractiveMessages } from '../../context/messages.js';
+import type { HistoryMessage } from '../../context/messages.js';
+import { CONVERSATION_KEY } from '../../conversation/conversation.js';
+import { runToolBatch } from '../../tool/batch.js';
+import type { BatchOutcome, ToolChain } from '../../tool/batch.js';
+import { buildRequest, requestAttribution } from '../../model/request.js';
+import type { AttemptRecord } from '../../model/attempt.js';
+import type { FrozenRequest } from '../../model/request.js';
+import type { TurnOutcome } from '../../conversation/turn.js';
+import { dispatchAttempt } from '../dispatch.js';
+
+/** The commit boundary one turn needs from its session. */
+export type TurnContext = {
+  readonly channel: InteractiveChannel;
+  readonly model: ProviderModel;
+  readonly provider: Provider;
+  readonly protocol: ProviderProtocol;
+  readonly history: readonly HistoryMessage[];
+  readonly tools: readonly ModelTool[];
+  readonly toolChain: ToolChain | null;
+  /** The admitted input this turn drives; it owns every sampling of the turn. */
+  readonly requestId: string;
+  readonly turnId: string;
+  readonly deadlineAt: string | undefined;
+  /** Delegation hook: resume suspended waits and consume messages, per round. */
+  beforeRound?: () => Promise<void>;
+  /** Delegation hook: false defers one completion candidate to the next round. */
+  readyToFinish?: () => Promise<boolean>;
+  executeDecision(): boolean | null;
+  resolveSecret(): string;
+  recordAttempt(requestRef: string, attempt: AttemptRecord): boolean;
+  stopUnknown(): void;
+  persistRequest(ref: string, record: FrozenRequest): void;
+  settle(outcome: TurnOutcome): void;
+};
+
+/** Enforce the completion contract and read the turn's answer text. */
+function validatedOutput(result: ModelResult): string {
+  if (result.stop === 'length') throw new ServiceError('truncated-output');
+  if (result.stop !== 'stop' || (result.toolCalls?.length ?? 0) > 0) throw new ServiceError('unexpected-tool-call');
+  return result.text;
+}
+
+/** Freeze and persist the whole-history request; its reference identifies the attempt.
+
+    Every round of a turn is the main answer of its admitted input, sampled in
+    the main conversation under the turn this input started. */
+function freeze(context: TurnContext): { requestRef: string; record: FrozenRequest } {
+  const messages = buildInteractiveMessages(context.history);
+  const attribution = requestAttribution('interactive', 'answer', context.requestId, { key: CONVERSATION_KEY, turnId: context.turnId });
+  const frozen = buildRequest(context.channel, context.model, messages, attribution, context.tools.length > 0 ? context.tools : undefined);
+  context.persistRequest(frozen.ref, frozen.record);
+  return { requestRef: frozen.ref, record: frozen.record };
+}
+
+/** Decide dispatch: deny fails the turn, unknown blocks it, allow proceeds. */
+function authorize(context: TurnContext): boolean {
+  const decision = context.executeDecision();
+  if (decision === true) return true;
+  if (decision === false) context.settle({ status: 'failed', code: 'forbidden' });
+  else context.settle({ status: 'blocked', code: 'authorization-unavailable' });
+  return false;
+}
+
+/** Settle the completion of one received answer, or defer it once.
+
+    A delegated conversation first consumes accepted messages and joins its
+    children: when that gate returns false the answer text is dropped and
+    the next model round — with the messages in history — judges again. */
+async function accept(context: TurnContext, result: ModelResult): Promise<boolean> {
+  let output: string;
+  try {
+    output = validatedOutput(result);
+  } catch (error) {
+    const code = error instanceof ServiceError ? error.code : 'internal-error';
+    context.settle({ status: 'failed', code });
+    return true;
+  }
+  if (context.readyToFinish !== undefined && !(await context.readyToFinish())) return false;
+  context.settle({ status: 'completed', output, answer: output });
+  return true;
+}
+
+/** Send the frozen request once; null means the turn already settled. */
+async function send(context: TurnContext, signal: AbortSignal, frozen: { requestRef: string; record: FrozenRequest }): Promise<ModelResult | null> {
+  return await dispatchAttempt({
+    request: frozen.record,
+    protocol: context.protocol,
+    provider: context.provider,
+    deadlineAt: context.deadlineAt,
+    signal,
+    secret: () => context.resolveSecret(),
+    record: attempt => context.recordAttempt(frozen.requestRef, attempt),
+  }, {
+    // The turn authorized once, before its first round, and keeps its own
+    // terminal for a refusal that never reached a call.
+    recordsUnsent: false,
+    keepsCause: true,
+    deadlineFirst: true,
+    // An error outside the error contract escapes to the session's drive shell.
+    settlesUnknown: false,
+    fail: code => {
+      if (code === 'authorization-unavailable') context.settle({ status: 'blocked', code });
+      else context.settle({ status: 'failed', code });
+    },
+    cancel: () => context.stopUnknown(),
+  });
+}
+
+/** Run one received tool-call batch through the tool chain. */
+async function runTools(context: TurnContext, signal: AbortSignal, result: ModelResult, used: number): Promise<BatchOutcome | null> {
+  const chain = context.toolChain;
+  const calls = result.toolCalls ?? [];
+  if (chain === null) {
+    // The send produced a protocol-valid result, so that attempt succeeded and
+    // keeps its observation; refusing to dispatch is this turn's own decision.
+    context.settle({ status: 'failed', code: 'unexpected-tool-call' });
+    return null;
+  }
+  return await runToolBatch(chain, signal, calls, used);
+}
+
+/** Drive one started turn of the main conversation to its persisted outcome. */
+export async function runTurn(context: TurnContext, signal: AbortSignal): Promise<void> {
+  if (!authorize(context)) return;
+  let used = 0;
+  while (true) {
+    if (context.beforeRound !== undefined) await context.beforeRound();
+    const frozen = freeze(context);
+    const result = await send(context, signal, frozen);
+    if (result === null) return;
+    if ((result.toolCalls?.length ?? 0) === 0) {
+      if (await accept(context, result)) return;
+      continue;
+    }
+    const outcome = await runTools(context, signal, result, used);
+    if (outcome === null || outcome.done) return;
+    used = outcome.used;
+  }
+}

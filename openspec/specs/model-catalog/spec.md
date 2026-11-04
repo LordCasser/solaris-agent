@@ -31,6 +31,16 @@ provider SHALL 承担已注册接入的协议、地址、BYOK 凭证引用和模
 - **WHEN** 部署注册自命名 provider 并显式配置受支持协议与地址
 - **THEN** 按该配置派发，不根据名称猜厂商、添加路径或启用认证回退
 
+### Requirement: baseUrl 声明期基本有效性
+
+> 来源:收缩(2026-11-03 用户裁定:内部服务配置面无攻击面,字符级取值集不作共同合同)。
+
+服务 SHALL 在声明期拒绝非字符串、不可解析或协议非 http/https 的 baseUrl,以 `invalid-provider-url` 结构化拒绝,不把地址解析失败漏到运行期成为裸异常。字符级取值细节(空白、零宽、转义、authority 形态等)由各语言实现自行决定,不属于共同契约,也不作为跨语言验收项。
+
+#### Scenario: 不可解析的地址在装配期被拒
+- **WHEN** provider 声明的 baseUrl 无法解析为 http(s) 地址
+- **THEN** 装配以 `invalid-provider-url` 拒绝,不创建数据目录、不发起网络行为
+
 ### Requirement: 目录身份与 wire model 分离
 
 目录项 SHALL 可声明 wireModelId，省略时使用目录 modelId。实际传输 SHALL 使用锁定 wireModelId；模型选择、当前授权和统计 SHALL 使用选中的完整 provider/model key。响应中的模型名或别名 MUST NOT 覆盖该身份。

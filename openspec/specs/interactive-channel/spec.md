@@ -9,11 +9,13 @@
 
 ### Requirement: 连续对话与有界队列
 
-interactive SHALL 使用一个持续主 conversation，历史沿当前分支投影；在空闲时开始下一条有效输入，忙时将 followUp 排队，每次只启动队首一项，不自动合并队列或延长原期限。新输入 SHALL 绑定当前 branchId，后续 turn 使用该输入接纳时锁定的配置及该分支的已提交历史（受限默认选择见 [session-configuration](../session-configuration/spec.md)），并重新检查材料发送权限；不得只展示历史却将每轮作为无历史的单次生成。没有有效输入时不自行启动业务 turn。rewind 后不继承原队列或截点之后的输入。
+interactive SHALL 使用一个持续主 conversation，历史沿当前分支投影；在空闲时开始下一条有效输入，忙时将 followUp 排队，每次只启动队首一项，不自动合并队列或延长原期限。followUp SHALL 经统一投递层登记为 next-turn 目标并唤醒执行（与 conversation-delegation 的 send 共用同一投递机制：定位、授权、持久接纳、唤醒与已消费标记），其排队处置遵循取消的组合参数（session-service「取消的组合语义分解为三个独立参数」）。新输入 SHALL 绑定当前 branchId，后续 turn 使用该输入接纳时锁定的配置及该分支的已提交历史（受限默认选择见 [session-configuration](../session-configuration/spec.md)），并重新检查材料发送权限；不得只展示历史却将每轮作为无历史的单次生成。没有有效输入时不自行启动业务 turn。rewind 后不继承原队列或截点之后的输入。
 
 主 conversation 可按 [conversation-delegation](../conversation-delegation/spec.md) 委派并行子项；该能力不改变主输入 FIFO。子项正文及 delta 不进入主公开流；进入主历史的内部 send 消息 SHALL 带 `senderConversationId` 和来源说明，不冒充外部用户输入。当前主 turn 完成前必须收尾其子项，旧 turn 的 child 不成为下一输入的可控对象。
 
 历史 SHALL 从该分支可达的已纳入输入、已提交对话消息及材料投影，包含工具调用及配对回执；不得把 transcript 中的候选回答、原始证据检查点或 attempt 记录直接当作对话消息。公开历史可按读取权限排除整项正文，不代表模型上下文也可删去无权材料继续执行；后者按共享授权与恢复合同处理。
+
+启动队首前 SHALL 按接纳时保存的绝对期限判断其是否仍有效；已过期的 queued 输入直接保存为 `discarded`，原因为 `deadline`，不创建 turn、不追加其用户消息、不派发模型。随后继续按接纳顺序检查下一项；该规则同样适用于停止收尾后的推进与显式恢复，不延长原期限。
 
 #### Scenario: 工作中收到第二条输入
 - **WHEN** 当前 turn 正在执行且队列能力开启、容量允许，followUp 绑定当前分支
@@ -22,6 +24,10 @@ interactive SHALL 使用一个持续主 conversation，历史沿当前分支投�
 #### Scenario: 重启后在原对话继续提问
 - **WHEN** 前一 turn 已保存回答并收尾，服务重启后接纳后续输入，原实现、当前材料权限及预算均满足
 - **THEN** 新 turn 仍属于原主 conversation 的当前分支，实际模型请求按路径顺序包含前轮输入、持久回答及工具历史；未纳入输入和旧 partial 不进入上下文，不重做前轮调用
+
+#### Scenario: 停止后恢复时队首已过期
+- **WHEN** 取消保留了排队输入，服务在晋升前中断，显式恢复时队首已超过原接纳期限
+- **THEN** 该输入直接 discarded/deadline，未获得 turn 或用户消息；等待方取得该结果，后续仍有效的输入按原顺序启动
 
 #### Scenario: 回答结束后没有后续输入
 - **WHEN** 当前 turn 成功收尾且没有有效排队输入
@@ -37,9 +43,19 @@ interactive SHALL 使用一个持续主 conversation，历史沿当前分支投�
 
 ### Requirement: 停止与未纳入输入
 
-主 turn 保存失败或取消决定时，服务 SHALL 同批丢弃未纳入的后续输入；被丢弃输入没有回答，不自动复活为下一次调查。
+主 turn 保存失败或取消决定时，服务 SHALL 同批丢弃未纳入的后续 followUp 输入（受取消 `queue` 参数管辖）；被丢弃输入没有回答，不自动复活为下一次调查。未被 claim 的 steer 投递（next-step）例外：SHALL 在同批退化为下一 turn 的 queued 输入（接纳期限不重算），不丢弃、不送入已中止的计算。
 
 调用方 SHALL 能以确切的主 turnId 请求取消；服务每次检查当前取消权，有限收尾后返回目标状态。相同目标已终结时只返回原结果，不扩大到之后的 turn；不带 turnId 的整个 session 取消仍沿用原控制合同，不自动重试。
+
+按 turnId 取消 SHALL 采用与按目标输入取消完全相同的停止批：停止决定点明被停 turn 的输入，`cancel` 终态写在 turn 上，未配对工具调用同批闭合，该 turn 创建的全部委派 child 级联取消，本批同时按取消的 `queue` 参数处置排队输入。目标 turnId 不存在或不属于本 session 的主 conversation SHALL 按非法取消目标拒绝；目标已终结时只读返回原终态。
+
+#### Scenario: 指定 turn 的取消走停止批
+- **WHEN** 主 conversation 有活动 turn，调用方以其 turnId 请求取消
+- **THEN** 停止决定、该 turn 的 cancelled 终态、其未配对调用的停止回执、其委派 child 的级联取消与排队输入处置（受 `queue` 参数管辖）在同一个提交边界完成；迟到结果只能做有限收尾
+
+#### Scenario: 排队输入对指定 turn 取消的处置
+- **WHEN** 以 turnId 取消一个其后仍有排队输入的 turn
+- **THEN** 排队输入按取消的 `queue` 参数处置，与不带 turnId 的取消同一规则
 
 #### Scenario: 原 turn 取消后恢复授权并重启
 - **WHEN** 后续 queued 输入已随停止被标为 discarded

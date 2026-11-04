@@ -23,11 +23,19 @@
 - **WHEN** usage.prompt_tokens_details.cache_write_tokens 有明确合法数值
 - **THEN** 映射为 cacheWrite；缺失时保持未知，不因为模型支持缓存或字段未出现而补零
 
+### Requirement: 冻结请求携带执行归属
+
+冻结的模型请求记录 SHALL 携带两个正交的归属字段与一个所有权字段：`origin`（取值 `interactive-turn`、`investigation`、`generation`、`loop-round`、`child-<kind>` 之一，表明本次采样由哪类执行发起）；`purpose`（取值 `answer`、`summary`、`ask` 之一，表明采样角色：主回答采样为 `answer`，预算触发的阻塞摘要为 `summary`，委派问答为 `ask`）；`owner`（发起该请求的输入 requestId；委派后代 conversation 的请求 owner 为其 child 的创建输入链上最近的业务输入）。`origin` 与 `purpose` 不得合并为单一字段。统计按 scope 聚合与活动视图的执行关联 SHALL 以这三个字段为依据，不得以会话全量代替范围。
+
+#### Scenario: 按 input 范围聚合用量
+- **WHEN** 读取方以某 requestId 为范围查询用量，该输入发起过多次采样且其委派 child 也发起过采样
+- **THEN** 结果只包含 owner 为该输入的记录；child 自身份发起的采样按 child 的 owner 链归属，不并入父输入除非归属链如此声明
+
 ### Requirement: 逐字段最终确认
 
 每个 attempt SHALL 保存已观测 usage 和 finalFields，替换当前单一 usageFinal。finalFields 是五个计量字段的集合，重复名称不增加确认次数；只能标记本次事件带值且由协议确认最终的字段，不得按字段齐全、result/stop、HTTP 成功或业务完成推断。已保存的字段更新与确认信息 SHALL 同批提交；缺省 finalFields 表示本事件没有新增确认，不清除既有确认。
 
-最终 cacheRead/cacheWrite SHALL 依赖同批或既有最终 input，最终 reasoning SHALL 依赖最终 output，并各自不超过其所属总量。跨字段确认只约束最终值；临时分项可以等待较晚快照修正。不得全局假定缓存读写互斥或用相减公式补造缺失字段。
+跨字段确认只约束最终值；临时分项可以等待较晚快照修正。不得用相减公式补造缺失字段。
 
 #### Scenario: 最终总量未再次报告临时缓存值
 - **WHEN** 临时 usage 为 input=100/cacheRead=60，最终事件只带 input=100/output=20 并确认这两个字段
@@ -43,19 +51,15 @@
 
 #### Scenario: 临时分项大于最终总量
 - **WHEN** 已保存临时 cacheRead=200，随后只确认最终 input=100
-- **THEN** 允许 input 完成而 cacheRead 仍临时；后续尝试把 200 标最终须拒绝，合法较晚值可以修正这个尚未确认的分项
+- **THEN** 允许 input 完成而 cacheRead 仍临时；合法较晚值可以修正这个尚未确认的分项
 
-### Requirement: 累计快照更新与最终值幂等
+### Requirement: 累计快照更新
 
-同一 attempt 的 usage SHALL 按字段更新累计快照，省略字段保留，不逐事件相加、不强制取最大值。已最终确认字段相同值重报 SHALL 幂等且不降级；不同值重报、无值确认、未知计量字段、负数/非整数/超精度值或不满足最终分项约束的事件 SHALL 整次拒绝为 invalid-usage，保持此前已提交事实。JSON 数字 1、1.0 与 1e0 表示同一整数，不按序列化形式区分。非法计量不允许改写已有业务终态。
+同一 attempt 的 usage SHALL 按字段更新累计快照，省略字段保留，不逐事件相加、不强制取最大值。JSON 数字 1、1.0 与 1e0 表示同一整数，不按序列化形式区分。非法计量不允许改写已有业务终态。
 
 #### Scenario: 重复流快照与最终修正
 - **WHEN** 同一 attempt 先报告临时 output=12、再次报告 12，最终确认 output=10
 - **THEN** 该 attempt 最终只计 10，不计 34，不用 max 保留 12
-
-#### Scenario: 最终值冲突
-- **WHEN** output=10 已最终保存，随后又声称同一 attempt 的最终 output=11
-- **THEN** 拒绝冲突更新，不覆盖 10，不新增 attempt 伪装为合法计量
 
 ### Requirement: 原 attempt 是唯一统计事实
 

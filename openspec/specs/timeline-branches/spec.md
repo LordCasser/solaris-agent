@@ -61,7 +61,7 @@
 
 ### Requirement: 分支准备与执行接纳分离
 
-rewind SHALL 只准备分支，不创建活动模型请求或复活输入。interactive SHALL 通过显式新输入创建新 turn；workflow SHALL 通过显式续行接纳创建新 submission，固定引用目标点的原输入、已解析值和 checkpoint/progress，不重新调用 initial 或重新解析原业务正文。新分支不继承旧队列、截点之后的候选或活动调用。
+rewind SHALL 只准备分支，不创建活动模型请求或复活输入。interactive SHALL 通过显式新输入创建新 turn；workflow SHALL 通过显式续行接纳创建新 submission，固定引用目标点的原输入、已解析值和 checkpoint/progress，不重新调用 initial 或重新解析原业务正文。续行接纳 SHALL 经统一投递层登记（target 为已选中新分支的 next-turn 并唤醒执行，与 followUp 同机制），投递定位以 rewind 回执的分支与 head 为依据；不存在绕过投递层直接写入新分支历史的接纳路径。新分支不继承旧队列、截点之后的候选或活动调用。
 
 #### Scenario: 切换后仅查询或 resume
 - **WHEN** 新分支尚未接纳任何输入，调用方查询、重连、重试 rewind 或调用原 session.resume

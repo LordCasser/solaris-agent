@@ -1,0 +1,145 @@
+//! 委派系统工具的派发入口:授权、参数校验与四个保留名的路由。
+//!
+//! 与普通用户工具同一"证据—投影—配对"链:调用终态与配对回执同批提交,
+//! 失败回执不终止对话。以下失败属于整个输入或存储本身,沿原执行链传播,
+//! 不降级为单工具回执:deadline、authorization-unavailable、corrupt-session、
+//! storage-failed、session-closed。
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::{child, message, observe, receipts, specs};
+use crate::core::tool::{Flow, arguments, dispatch};
+use crate::errors::{Error, Result};
+use crate::session::{Session, Submission, Target};
+
+/// 这些 code 属于输入或存储本身:上抛而不是写失败回执。
+const PASSTHROUGH: [&str; 5] = [
+    "deadline",
+    "authorization-unavailable",
+    "corrupt-session",
+    "storage-failed",
+    "session-closed",
+];
+
+/// 一次系统调用的执行结果。
+enum Handled {
+    /// 回执值、随回执同批提交的变更、落盘后要启动的 child 驱动任务。
+    Value(Value, Vec<Value>, Option<String>),
+    /// 停止信号在等待中生效:不写回执,由停止批闭合未配对调用。
+    Stopped,
+}
+
+/// 执行一个委派系统调用;`Flow::Stopped` 表示停止信号已生效,不做收尾写入。
+pub(crate) async fn run_tool(
+    session: &Arc<Session>,
+    submission: &Submission,
+    record: &Value,
+    target: Target<'_>,
+    turn: &str,
+    call: &Value,
+) -> Result<Flow> {
+    let name = call["name"].as_str().unwrap_or_default();
+    let Some(spec) = specs::spec_of(name) else {
+        return Err(Error::new("tool-not-allowed", 400));
+    };
+    let tool = json!({"name": name, "arguments": call["arguments"]});
+    match dispatch::authorize(session, "execute", tool, &[]) {
+        Ok(()) => {}
+        Err(error) if error.code == "forbidden" => {
+            receipts::reject(session, target, record, call, turn, "forbidden")?;
+            return Ok(Flow::Continue);
+        }
+        Err(error) => return Err(error),
+    }
+    let prepared = match arguments::prepare(
+        call["arguments"].as_str().unwrap_or_default(),
+        &spec["parameters"],
+        None,
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            receipts::fail(session, target, record, call, turn, &error)?;
+            return Ok(Flow::Continue);
+        }
+    };
+    if let Err(error) = declared_only(&prepared, &spec["parameters"]) {
+        receipts::fail(session, target, record, call, turn, &error)?;
+        return Ok(Flow::Continue);
+    }
+    let handled = match handle(session, submission, record, target, turn, call, &prepared).await {
+        Ok(handled) => handled,
+        Err(error) if PASSTHROUGH.contains(&error.code.as_str()) => return Err(error),
+        Err(error) => {
+            receipts::fail(session, target, record, call, turn, &error)?;
+            return Ok(Flow::Continue);
+        }
+    };
+    let Handled::Value(value, staged, spawn) = handled else {
+        return Ok(Flow::Stopped);
+    };
+    receipts::succeed(
+        session, target, record, call, turn, &prepared, &value, &staged,
+    )?;
+    if let Some(key) = spawn {
+        child::spawn(session, record, &key);
+    }
+    Ok(Flow::Continue)
+}
+
+/// 四个保留名的实际执行。
+async fn handle(
+    session: &Arc<Session>,
+    submission: &Submission,
+    record: &Value,
+    target: Target<'_>,
+    turn: &str,
+    call: &Value,
+    prepared: &Value,
+) -> Result<Handled> {
+    match call["name"].as_str().unwrap_or_default() {
+        "conversation_create" => {
+            let created = child::create(session, record, target, prepared)?;
+            let spawn =
+                (session.lock().child(&created.key).is_none()).then_some(created.key.clone());
+            Ok(Handled::Value(created.value, created.staged, spawn))
+        }
+        "conversation_observe" => {
+            let value =
+                observe::run(session, submission, record, target, call, turn, prepared).await?;
+            Ok(match value {
+                Some(value) => Handled::Value(value, Vec::new(), None),
+                None => Handled::Stopped,
+            })
+        }
+        "conversation_cancel" => Ok(Handled::Value(
+            child::cancel(session, record, prepared)?,
+            Vec::new(),
+            None,
+        )),
+        _ => {
+            let (value, staged) =
+                message::run(session, submission, record, target, call, prepared).await?;
+            Ok(match value {
+                Some(value) => Handled::Value(value, staged, None),
+                None => Handled::Stopped,
+            })
+        }
+    }
+}
+
+/// 工具参数禁止未声明字段。
+fn declared_only(prepared: &Value, parameters: &Value) -> Result<()> {
+    let Some(fields) = prepared.as_object() else {
+        return Ok(());
+    };
+    let declared = parameters["properties"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    if fields.keys().any(|key| !declared.contains_key(key)) {
+        return Err(Error::new("invalid-arguments", 400));
+    }
+    Ok(())
+}

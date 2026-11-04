@@ -17,7 +17,7 @@
 
 ## 当前状态入口
 
-当前代码与文档的对应关系、8项已确认审查缺陷及直接回归入口见[实施与验收矩阵](implementation-matrix.md)。已实现API见[服务接口](design/service/02-api.md)，可复制的装配代码见各语言README与examples。架构中的未来设计必须明确标注，不能代替公开类型或已实现路由；research、sources、archive和历史审查保留当时证据。
+当前代码与文档的对应关系、历史审查闭环及 2026-11-02 首批 P1 整改的待验证状态见[实施与验收矩阵](implementation-matrix.md)。已实现API见[服务接口](design/service/02-api.md)，可复制的装配代码见各语言README与examples。架构中的未来设计必须明确标注，不能代替公开类型或已实现路由；research、sources、archive和历史审查保留当时证据。
 
 ## 从这里开始
 
@@ -29,6 +29,7 @@
 | MVP 顺序、特性优先级和 OpenSpec 对应 | [实施计划](prd/delivery-plan.md) |
 | feedback、业务 schema 和 IAM 等暂缓事项 | [待确认清单](prd/deferred-decisions.md) |
 | 当前项目的架构主线、channel、上下文、存储、对话委派和四个场景 | [Solaris Agent 架构设计](design/README.md) |
+| 用一册纵向滚动的网页演示讲清需求、内核机制与一次请求的完整链路 | [架构演示（HTML）](presentation/solaris-agent-core-deck.html) |
 | 统一反馈、分析及审批发布的候选设计，P4 暂缓 | [Feedback 与改进发布](design/service/09-feedback.md) |
 | 从真实输入开始，连续跟到模型、工具、后续循环和最终输出 | [端到端执行路径](comparisons/input-to-completion.md) |
 | 在理解主线后，比较压缩、权限、通信等具体机制 | [运行机制对照](comparisons/runtime-mechanisms.md) |
@@ -47,6 +48,7 @@
 docs/
 ├── prd/            产品需求、MVP 顺序、特性优先级与待确认项
 ├── design/         共同架构；系统边界、状态归属、接口语义及失败/恢复原则
+├── presentation/   面向汇报的网页演示，内容取自 design 与 OpenSpec，不构成新合同
 ├── research/       按被研究项目归档；实现事实、历史问题与取舍
 ├── comparisons/    跨项目对照；真实接口、模块树、可借鉴亮点
 ├── sources/        原始讨论摘录、来源与固定版本清单

@@ -1,0 +1,201 @@
+"""Session-side coordination of workflow inputs.
+
+Admission staging with the first checkpoint, investigation closures for
+failure/stop/recovery batches, the workflow cancel batch, restore adoption,
+and the checkpoint-anchored recovery. Module functions take the owning
+`Session`, mirroring `session/interactive.py`.
+"""
+
+import inspect
+
+from ..core.conversation import closed_turn
+from ..core.conversation import delegation
+from ..core.execution.workflow import investigation
+from ..core.surface import submission_view
+from ..core.tool import receipt
+from ..errors import ServiceError
+from ..records import checkpoint
+from ..util.json_copy import clone
+from ..util.time import now
+from .status import SETTLED
+
+
+def _takes_argument(callback) -> bool:
+    """Whether the host callback accepts at least one positional argument."""
+    try:
+        return len(inspect.signature(callback).parameters) > 0
+    except (TypeError, ValueError):
+        return True
+
+
+def parse_initial(channel, content):
+    """Run the host initial callback; its parsed value becomes the state.
+
+    The returned state must be a JSON value: it is cloned here so a host
+    value the journal could never persist rejects the input at admission.
+    """
+    try:
+        parsed = channel.initial(content) if _takes_argument(channel.initial) \
+            else channel.initial()
+        if inspect.isawaitable(parsed):
+            raise ServiceError("invalid-channel")
+        return clone(parsed)
+    except ServiceError:
+        raise
+    except Exception:
+        raise ServiceError("invalid-input") from None
+
+
+def stage_admission(session, request_id, content) -> tuple[list, dict]:
+    """Stage the workflow admission: the accepted input and its checkpoint."""
+    record = {"requestId": request_id, "content": content, "status": "accepted",
+              "acceptedAt": now()}
+    workflow = checkpoint.initial_record(parse_initial(session.channel, content))
+    batch = [{"id": "input:" + request_id, "value": record},
+             {"id": checkpoint.WORKFLOW_KEY, "value": workflow}]
+    return batch, record
+
+
+def stage_closures(session, batch, request_id, code, skip=()) -> None:
+    """Close active investigations and their children with one cause.
+
+    `skip` names the investigations that keep their committed position (a
+    recovery that resumes a suspended wait); their children stay untouched
+    here and follow the resume decision instead.
+    """
+    entries = session._workflow.get("investigations", {})
+    closed = {}
+    for key, entry in entries.items():
+        if entry.get("status") != "active" or key in skip:
+            continue
+        carrier = session._investigations.get(entry.get("conversationKey"))
+        if carrier is None:
+            raise ServiceError("corrupt-session", 503)
+        receipt.stage_open_closures(carrier, batch, carrier.turn_id, request_id, code)
+        batch.append({"id": "turn:" + carrier.turn_id,
+                      "value": closed_turn(session._turns[carrier.turn_id], "failed")})
+        delegation.child.stage_turn_closures(session, batch, carrier.turn_id, code)
+        closed[key] = {**entry, "status": "failed", "code": code}
+    if closed:
+        batch.append({"id": checkpoint.WORKFLOW_KEY,
+                      "value": checkpoint.with_investigations(session._workflow,
+                                                              closed)})
+
+
+def close_input(session, submission, terminal) -> None:
+    """Commit one workflow input terminal with its investigation closures."""
+    current = session._inputs.get(terminal["requestId"])
+    if current is not None and current["status"] in SETTLED:
+        return
+    terminal = session.stopped_terminal(terminal) or terminal
+    batch = [{"id": "input:" + terminal["requestId"], "value": terminal}]
+    stage_closures(session, batch, terminal["requestId"],
+                   terminal.get("code", terminal["status"]))
+    batch.extend(session.loop_terminal(terminal))
+    session.journal.append(batch)
+    session.apply_batch(batch)
+    delegation.wait_graph.notify(session)
+    delegation.child.cancel_tasks(session)
+    submission.finish(submission_view(terminal))
+
+
+def stage_cancel(session, record, scope="current-turn") -> tuple[list, dict]:
+    """Stage the stop decision and the cancelled workflow input terminal.
+
+    The two scopes differ only where a future trigger exists, and only a loop
+    has one: `session` carries the schedule stop in the same batch, so the
+    round ends and every future fixed point ends with it; `current-turn` stops
+    just this round and carries the round's own schedule revision instead, so
+    the next fixed point still fires. A workflow input has no future trigger,
+    so both values stage the same batch there.
+    """
+    stopped = {**record, "status": "cancelled", "cancelledAt": now()}
+    stop = {"status": "cancelled", "requestId": record["requestId"],
+            "requestedAt": stopped["cancelledAt"]}
+    batch = [{"id": "stop", "value": stop},
+             {"id": "input:" + record["requestId"], "value": stopped}]
+    stage_closures(session, batch, record["requestId"], "cancelled")
+    if scope == "session":
+        batch.extend(session.loop_stop())
+    else:
+        batch.extend(session.loop_terminal(stopped))
+    return batch, stopped
+
+
+def adopt(session, value) -> None:
+    """Adopt the replayed workflow record and rebuild its live investigations.
+
+    A session that was created and never admitted anything has no checkpoint
+    yet: it keeps none, and the first admission writes the first revision. A
+    record that is present but malformed stays session corruption.
+    """
+    if value is None:
+        session._workflow = None
+        return
+    workflow = checkpoint.checked_workflow(value)
+    session._workflow = workflow
+    for key, entry in workflow["investigations"].items():
+        conversation = session.journal.records.get(entry["conversationKey"])
+        _adopt_entry(session, key, entry, conversation)
+
+
+def _adopt_entry(session, key, entry, conversation) -> None:
+    """Rebuild the carrier of one still-active replayed investigation."""
+    if entry["status"] != "active":
+        return
+    if not isinstance(conversation, dict):
+        raise ServiceError("corrupt-session", 503)
+    if conversation.get("turnId") not in session._turns:
+        raise ServiceError("corrupt-session", 503)
+    name = conversation.get("configuration")
+    if not isinstance(name, str):
+        raise ServiceError("corrupt-session", 503)
+    configuration, model_entry, provider, tools = session.configuration(name)
+    session._investigations[entry["conversationKey"]] = investigation.restore(
+        session, key, entry["conversationKey"], conversation, configuration,
+        model_entry, provider, tools)
+
+
+def recover(session) -> bool:
+    """Close interrupted work, then resume advance from the last checkpoint.
+
+    An investigation interrupted while suspended in one observe wait keeps
+    its committed position: advance re-drives it through the same carrier
+    and the wait continues from the original ToolCall. Anything interrupted
+    mid-flight closes as `result-unknown` (its children cascade); the
+    workflow input itself does not fail — its checkpoint stays the recovery
+    anchor. A saved stop decision keeps precedence and finishes the input as
+    cancelled instead.
+    """
+    if session._recovering is None:
+        return False
+    submission, record = session._recovering
+    session._recovering = None
+    stopped = session.stopped_terminal(record)
+    if stopped is not None:
+        close_input(session, submission, stopped)
+        return True
+    _resume_or_close(session, record["requestId"])
+    session._drive(submission, record)
+    return True
+
+
+def _resume_or_close(session, request_id) -> None:
+    """Keep suspended investigations; close everything else interrupted."""
+    keep = set()
+    for key, entry in session._workflow["investigations"].items():
+        carrier = session._investigations.get(entry.get("conversationKey"))
+        if entry.get("status") == "active" and carrier is not None \
+                and delegation.state.suspended_wait(session, carrier,
+                                                    carrier.turn_id) is not None:
+            keep.add(key)
+    batch = []
+    stage_closures(session, batch, request_id, "result-unknown", skip=keep)
+    if batch:
+        session.journal.append(batch)
+        session.apply_batch(batch)
+        delegation.wait_graph.notify(session)
+    for key in keep:
+        carrier = session._investigations[
+            session._workflow["investigations"][key]["conversationKey"]]
+        delegation.child.resume_after_restart(session, carrier.turn_id)

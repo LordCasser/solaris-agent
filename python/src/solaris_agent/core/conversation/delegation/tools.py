@@ -1,0 +1,50 @@
+"""Delegation system tools: argument checks, authorization, and dispatch."""
+
+from ....errors import ServiceError
+from ...tool import arguments, dispatch
+from . import cancel_child, child, message, observe, receipts
+from .specs import ALL
+
+# 这些失败属于整个输入或存储本身,沿原执行链传播,不降级为单工具回执。
+_PASSTHROUGH = ("deadline", "authorization-unavailable", "corrupt-session",
+                "storage-failed", "session-closed", "invalid-change",
+                "invalid-json", "record-too-large")
+
+
+async def run_tool(carrier, record, call) -> None:
+    """Authorize, validate, and execute one coordination system call."""
+    spec = ALL[call["name"]]
+    try:
+        dispatch.authorize(carrier, "execute",
+                           {"name": call["name"], "arguments": call["arguments"]},
+                           [])
+    except ServiceError as error:
+        if error.code == "forbidden":
+            receipts.reject(carrier, record, call, "forbidden")
+            return
+        raise
+    session = carrier.session if hasattr(carrier, "session") else carrier
+    staged = []
+    try:
+        prepared = arguments.prepare(call["arguments"], spec["parameters"])
+        if set(prepared) - set(spec["parameters"].get("properties", {})):
+            raise ServiceError("invalid-arguments")
+        value = await _dispatch(session, carrier, record, call, prepared, staged)
+    except ServiceError as error:
+        if error.code in _PASSTHROUGH:
+            raise
+        receipts.fail(carrier, record, call, error)
+        return
+    receipts.succeed(carrier, record, call, prepared, value, staged)
+
+
+async def _dispatch(session, carrier, record, call, prepared, staged):
+    """Route one prepared coordination call to its handler."""
+    name = call["name"]
+    if name == "conversation_create":
+        return child.create(session, carrier, record, call, prepared, staged)
+    if name == "conversation_observe":
+        return await observe.run(session, carrier, record, call, prepared, staged)
+    if name == "conversation_cancel":
+        return await cancel_child.run(session, carrier, record, call, prepared)
+    return await message.run(session, carrier, record, call, prepared, staged)

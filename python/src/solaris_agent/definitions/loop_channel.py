@@ -1,0 +1,69 @@
+"""Public loop channel definition: fixed-interval rounds over workflow configs."""
+
+from ..errors import ServiceError
+from .delegation import parse_delegation
+from .generation_channel import _NAME, _positive
+from .workflow_channel import _execute
+
+__all__ = ["LoopChannel", "define_loop_channel"]
+
+_ROUND_LIMITS = {"timeoutMs", "maxModelCalls", "maxToolCalls"}
+
+
+class LoopChannel:
+    """Deployment declaration of one fixed-interval loop channel.
+
+    A loop session admits one fixed external input and then runs one
+    workflow round per point of `intervalMs` counted from that admission.
+    `initial` parses the fixed input into each round's state, `advance` drives
+    one round through the workflow context, and the optional `read_output`
+    checks a round's output. Rounds share nothing but the input: each one owns
+    its submission, its checkpoint, and its conversation tree.
+    """
+
+    def __init__(self, name, version, interval_ms, execute, initial, advance,
+                 read_output, delegation, limits):
+        self.kind = "loop"
+        self.name = name
+        self.version = version
+        self.interval_ms = interval_ms
+        self.execute = execute
+        self.initial = initial
+        self.advance = advance
+        self.read_output = read_output
+        self.delegation = delegation
+        self.limits = limits
+
+
+def _round_limits(limits) -> dict:
+    """Freeze the declared round budgets.
+
+    `timeoutMs` bounds one round from its admission; `maxModelCalls` and
+    `maxToolCalls` bound one round's investigations. Queueing, interruption,
+    or manual compaction declarations belong to other channels and are
+    rejected here instead of silently ignored.
+    """
+    if limits is None:
+        return {}
+    if not isinstance(limits, dict) or set(limits) - _ROUND_LIMITS:
+        raise ServiceError("invalid-limits")
+    for value in limits.values():
+        _positive(value, "invalid-limits")
+    return dict(limits)
+
+
+def define_loop_channel(*, name, version, interval_ms, execute, initial, advance,
+                        read_output=None, delegation=None, limits=None) -> LoopChannel:
+    """Validate and freeze one fixed-interval loop channel declaration."""
+    if not isinstance(name, str) or _NAME.fullmatch(name) is None:
+        raise ServiceError("invalid-channel-id")
+    if not isinstance(version, str) or not version:
+        raise ServiceError("invalid-channel")
+    _positive(interval_ms, "invalid-channel")
+    if not callable(initial) or not callable(advance):
+        raise ServiceError("invalid-channel")
+    if read_output is not None and not callable(read_output):
+        raise ServiceError("invalid-read-output")
+    frozen = None if delegation is None else parse_delegation(delegation)
+    return LoopChannel(name, version, interval_ms, _execute(execute), initial,
+                       advance, read_output, frozen, _round_limits(limits))

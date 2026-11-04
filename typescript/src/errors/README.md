@@ -1,0 +1,30 @@
+# errors：错误合同
+
+errors 区分 SDK 内部可处理的服务错误与对调用方稳定的公开错误投影。执行组件决定失败原因和是否可恢复;[session](../session/README.md) 在原调用/输入事实中保存需要恢复的失败,公开句柄再按本模块定义的稳定类别与字段交付。
+
+## 架构位置与职责边界
+
+本模块只承载错误类别与稳定 code/message/details 的边界,不拥有 attempt、ToolCall、授权状态或重试逻辑,也不负责 HTTP 状态码与 SSE 编码——这些由使用方的包装层实现。同一个失败在不同入口(等待、读取、恢复投影)必须保留同一稳定 code 与 details,且不泄漏工具参数正文或凭证;可恢复的失败与明确拒绝不能被折叠成相同的成功或重试结果。
+
+扩展阅读:[arch_example/errors/README.md](../../../arch_example/errors/README.md);共同合同:[session-service](../../../openspec/specs/session-service/spec.md)。
+
+## 当前能力
+
+两类错误已实现并对外导出:`ServiceError`(稳定 code + HTTP 中立 status,缺省 400;可选 `details` JSON object 定位字段,F2 卷锁用它携带 `{"constraint":"storage-owner"}`)与 `ModelError`(code/retryable/retryAfterMs,重试裁决在 core/model)。授权决策三态由 [session](../session/README.md) 的 `authorityDecision` 判定:`false` → `forbidden`/403,非布尔(含 `undefined`/`null`)→ `authorization-unavailable`/503;执行时授权不明不判失败,而由 session 落 blocked 检查点。公开错误投影的独立形态未实现——details 目前仅由错误构造方直接携带。
+
+**错误码状态提示**
+
+- 授权与停止:`forbidden`(403)、`authorization-unavailable`(503)、`nothing-to-cancel`(409)
+- 状态与并发:`input-limit`(409)、`session-closed`(503)、`volume-already-open`(409,`details={constraint:'storage-owner'}`)
+- 分支操作(F9-2;TS 没有独立的 code 注册表,status 由抛出处的 `ServiceError` 携带,与既有 `invalid-limit`/`invalid-cursor` 同形态):`rewind-busy`(409,忙时拒绝且不隐式取消)、`rewind-id-conflict`(409,同 operationId 不同参)、`stale-branch`(409,`expectedHead` 整对已不匹配)、`rewind-point-not-found`(404)、`invalid-branch-id`/`invalid-head`(400)——加上既有的 `unsupported-capability`(400,按 channel kind)与 `invalid-request-id`(400,坏 operationId)
+- 存储:`corrupt-session`(503)、`storage-failed`(503)、`invalid-credential`(503)、`record-too-large`(413)
+- 声明与装配(400):`invalid-*` 系列(含 F3 新增的 `invalid-limits`)、`unknown-provider`、`unknown-channel`(404)
+
+**终态原因 code**(持久化在 input 记录上,不作为 ServiceError 抛出):`deadline`(期限到达,failed)、`internal-error`(驱动任务未预期异常,failed);模型错误码经 `ModelError` 归类后同样落为 failed 终态。`cancelled` 与 `blocked` 是 input 记录状态,不是错误码。
+
+## 文件
+
+- `serviceError.ts`:`ServiceError`,稳定 code 与 HTTP 中立状态提示。
+- `modelError.ts`:`ModelError`,模型协议失败分类,重试提示由 core/model 裁决。
+
+上一级:[TypeScript README](../../README.md)

@@ -45,6 +45,18 @@
 - **WHEN** 结果超过配置的模型正文上限
 - **THEN** 模型取得有界结果及获准引用，后续全文或分段读取重新检查范围和权限
 
+### Requirement: 工具事实读取的归属范围
+
+按 callRef 读取已提交工具事实（facts、完整值、附件）SHALL 先核对归属：该调用及其所属 turn 必须属于发起读取的同一 submission 树，包含该 submission 经监督委派产生的后代 conversation；不满足时以不可寻址拒绝，且 SHALL NOT 发起授权问询。跨 submission 的调用即使存在于同一 session 也不构成读取授权。授权描述 SHALL 携带产出工具主体与其声明的材料来源。
+
+#### Scenario: 读取本树后代 child 的事实
+- **WHEN** 父 submission 的调查或主 turn 读取其委派 child 用配置工具产出的已提交调用
+- **THEN** 归属成立（child 的 turn 携带父输入身份），读取进入授权；授权描述含产出工具名与其声明来源
+
+#### Scenario: 伪造或他人的 callRef 不可寻址
+- **WHEN** 读取方提供一个 requestId 或 turn 归属不属本树的 callRef（含日志中真实存在的他人记录）
+- **THEN** 以不可寻址错误拒绝，宿主授权回调不被问询，返回值与存在性均不泄露
+
 ### Requirement: 完整上下文预算
 
 服务 SHALL 在每次模型调用前对固定内容、历史、工具定义和输出预留检查完整预算。conversation 主请求超预算时仅可采用下文规定的 W-05 阻塞压缩；无合法压缩机会、压缩失败或仍超预算时 SHALL 按 context-budget 收尾，不删除约束或截断历史。generation 和 workflow 的无 conversation 直接请求不进入该压缩路径。恢复不得重置原额度和期限。

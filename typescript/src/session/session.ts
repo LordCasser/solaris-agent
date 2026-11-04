@@ -1,0 +1,1057 @@
+/** Session: persistent admission, stop decisions, recovery, and the input lifecycle. */
+import { sessionView, submissionView } from '../core/surface/views.js';
+import type { MessagePage, SessionView, SubmissionResult } from '../core/surface/views.js';
+import type { ToolAccess, ToolDefinition } from '../definitions/tool.js';
+import type { Channel } from '../definitions/channel.js';
+import type { LoopChannel } from '../definitions/loopChannel.js';
+import type { WorkflowBinding, WorkflowChannel } from '../definitions/workflowChannel.js';
+import type { Provider, ProviderModel } from '../definitions/provider.js';
+import { ServiceError } from '../errors/serviceError.js';
+import type { ProviderProtocol } from '../llm/types.js';
+import { stoppedUnknownAttempt } from '../core/model/attempt.js';
+import type { AttemptRecord } from '../core/model/attempt.js';
+import { conversationInit } from '../core/conversation/conversation.js';
+import { attemptKey } from '../records/attempt.js';
+import { LOOP_KEY } from '../records/loop.js';
+import { WORKFLOW_KEY } from '../records/checkpoint.js';
+import type { WorkflowRecord } from '../records/checkpoint.js';
+import type { CallRecord } from '../core/tool/records.js';
+import { DelegationState } from '../core/conversation/delegation/state.js';
+import type { ConversationStatus, DelegationPort } from '../core/conversation/delegation/state.js';
+import { adoptChildren } from '../core/conversation/delegation/child.js';
+import { notify } from '../core/conversation/delegation/waitGraph.js';
+import type { DelegationBinding } from '../definitions/delegation.js';
+import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
+import { isJsonObject } from '../util/json.js';
+import type { Change, Journal } from '../storage/journal.js';
+import { deadlineAfter, millisecondsUntil, now } from '../util/time.js';
+import { resolveSecret } from './credential.js';
+import { runGeneration } from './generation.js';
+import { runWorkflow } from '../core/execution/workflow/run.js';
+import { runLoop } from '../core/execution/loop/run.js';
+import { validateInput } from './input.js';
+import { InteractiveSession } from './interactive.js';
+import { whenIdle } from './idle.js';
+import { LoopSession } from './loop.js';
+import { SETTLED, TERMINAL } from './status.js';
+import { stageAdmission as stageWorkflowAdmission, WorkflowSession } from './workflow.js';
+import { Submission } from './submission.js';
+import { rewind as rewindBranch, safePoints as safePointPage } from './timeline.js';
+import type { RewindReceipt, RewindRequest, SafePointPage } from './timeline.js';
+
+export type Action = 'create' | 'execute' | 'read' | 'cancel' | 'rewind';
+
+export type { ToolAccess };
+
+export type Access = {
+  action: Action;
+  channel: string;
+  sessionId: string;
+  principal: unknown;
+  tool?: ToolAccess;
+  sources?: readonly string[];
+};
+
+export type Authorize = (access: Access) => boolean | null | undefined;
+
+export type ResolveCredential = (principal: unknown, credentialRef: string) => string;
+
+const INPUT_STATUSES: readonly string[] = ['accepted', 'completed', 'failed', 'cancelled', 'blocked'];
+
+/** Fixed grace added to a stopped input's own deadline while waiting for its driver.
+
+    A provider or host callback may ignore cooperative cancellation, so
+    cancel/close wait only this long; tests shrink the holder instead of
+    waiting the production grace. */
+const STOP_WAIT = { ms: 60_000 };
+
+/** Bound on waiting for stopped driving work: its deadline plus one grace. */
+export function stopWaitMs(deadlineAt: string | undefined): number {
+  const remaining = deadlineAt === undefined ? 0 : Math.max(0, millisecondsUntil(deadlineAt));
+  return remaining + STOP_WAIT.ms;
+}
+
+/** A saved stop decision; the first persisted one is the reason that wins.
+
+    `requestId` names the input the decision stopped; a record written before
+    decisions named their input carries none and addresses every unfinished
+    input of the session. `queue` records what the caller asked to happen to
+    the inputs still waiting when the decision was saved: only `preserve` is
+    written, so every record without the field — including every one written
+    before the parameter existed — already reads as the default `discard`. */
+export type StopRecord = { status: 'cancelled'; requestId?: string; requestedAt: string; queue?: 'preserve' };
+
+/** The two orthogonal parameters of one stop decision. */
+export type CancelScope = 'current-turn' | 'session';
+export type QueueChoice = 'discard' | 'preserve';
+export type CancelOptions = { scope?: CancelScope; queue?: QueueChoice };
+
+/** What produced a turn's terminal, which bounds how far the saved decision reaches.
+
+    `judged` is the terminal the turn reached on its own — a failure, a
+    deadline, a cancellation decided while it ran. `interrupted` is the
+    finalize a crash forced, which lost whatever the turn would have judged;
+    recovery is its only caller. */
+export type FinalizeSource = 'judged' | 'interrupted';
+
+const CANCEL_SCOPES: readonly string[] = ['current-turn', 'session'];
+const CANCEL_QUEUES: readonly string[] = ['discard', 'preserve'];
+
+/** Resolve one cancel's two orthogonal parameters against their defaults.
+
+    `scope` is observable only where a schedule exists: `session` also ends a
+    loop's future triggers, `current-turn` only finishes the round it named.
+    No other kind has a future trigger to end, so the default is per kind —
+    the session-wide cancel keeps covering a loop's schedule while every other
+    kind keeps the only reading it ever had. `queue` decides what happens to
+    the inputs still waiting; `discard` is the shape every stop record written
+    before the parameter existed already carries by omitting the field.
+
+    Both are public enums, so an unknown value is the existing `invalid-input`
+    refusal rather than a new code. */
+export function cancelChoices(kind: Channel['kind'], options: CancelOptions = {}): { scope: CancelScope; queue: QueueChoice } {
+  const { scope, queue } = options;
+  if (scope !== undefined && !CANCEL_SCOPES.includes(scope)) throw new ServiceError('invalid-input');
+  if (queue !== undefined && !CANCEL_QUEUES.includes(queue)) throw new ServiceError('invalid-input');
+  return { scope: scope ?? (kind === 'loop' ? 'session' : 'current-turn'), queue: queue ?? 'discard' };
+}
+
+/** The trusted schedule facts of one loop round, persisted on its input.
+
+    They are written by the service, never by a submitter: `source` says the
+    round was admitted by a schedule point, `scheduledAt` names that point,
+    and `round` is the ordinal the round's conversations are scoped to. */
+export type RoundOrigin = { scheduledAt: string; source: string; round: number };
+
+export type AcceptedInput = {
+  requestId: string;
+  content: string;
+  status: 'accepted';
+  acceptedAt: string;
+  deadlineAt?: string;
+} & Partial<RoundOrigin>;
+
+export type TerminalInput =
+  | { requestId: string; content: string; status: 'completed'; output: unknown; acceptedAt: string; completedAt: string; deadlineAt?: string }
+  | { requestId: string; content: string; status: 'failed'; code: string; acceptedAt: string; failedAt: string; deadlineAt?: string }
+  | { requestId: string; content: string; status: 'cancelled'; acceptedAt: string; cancelledAt: string; deadlineAt?: string }
+  | { requestId: string; content: string; status: 'blocked'; code: string; acceptedAt: string; blockedAt: string; deadlineAt?: string };
+
+export type InputRecord = (AcceptedInput | TerminalInput) & Partial<RoundOrigin>;
+
+export type SessionOptions = {
+  sessionId: string;
+  channel: Channel;
+  provider: Provider;
+  model: ProviderModel;
+  journal: Journal;
+  protocol: ProviderProtocol;
+  tools: ReadonlyMap<string, ToolDefinition>;
+  /** The resolved runtime binding of each workflow configuration, by name. */
+  configurations?: ReadonlyMap<string, WorkflowBinding>;
+  /** The resolved runtime binding of an interactive channel's delegation. */
+  delegation?: DelegationBinding;
+  authorize: Authorize;
+  resolveCredential: ResolveCredential;
+  principal: unknown;
+  createdAt: string;
+};
+
+export type RestoreOptions = Omit<SessionOptions, 'createdAt'>;
+
+/** Pass one action decision to the host callback.
+
+    `true` allows, `false` denies (forbidden), and any other value means the
+    current decision is unavailable: execution blocks instead of failing. */
+export function authorityDecision(authorize: Authorize, access: Access): boolean | null {
+  const allowed = authorize(access);
+  if (allowed === true) return true;
+  if (allowed === false) return false;
+  return null;
+}
+
+/** Require an allowing decision; denial and unavailability are distinct failures. */
+export function requireAuthority(authorize: Authorize, access: Access): void {
+  const decision = authorityDecision(authorize, access);
+  if (decision === true) return;
+  if (decision === false) throw new ServiceError('forbidden', 403);
+  throw new ServiceError('authorization-unavailable', 503);
+}
+
+/** The turn record currently addressing the main conversation. */
+function mainTurn(interactive: InteractiveSession): import('../core/conversation/turn.js').TurnRecord | null {
+  return interactive.currentTurn();
+}
+
+/** The supervision status of the main conversation. */
+function mainStatus(interactive: InteractiveSession): ConversationStatus {
+  if (interactive.active !== null) return 'working';
+  const last = interactive.currentTurn();
+  if (last === null || last.status === 'blocked') return 'working';
+  if (last.status === 'completed') return 'completed';
+  if (last.status === 'cancelled') return 'cancelled';
+  return 'failed';
+}
+
+/** Adopt one replayed stop decision; a malformed one is session corruption.
+
+    The replay keeps the record as written, `queue` included: the choice is a
+    fact of the decision, and only the deciding side ever wrote it. */
+function adoptedStop(value: unknown): StopRecord | null {
+  if (value === undefined) return null;
+  if (!isJsonObject(value) || typeof value.status !== 'string') throw new ServiceError('corrupt-session', 503);
+  if (value.requestId !== undefined && typeof value.requestId !== 'string') throw new ServiceError('corrupt-session', 503);
+  return value as StopRecord;
+}
+
+/** Check one replay shape of the loop round fields; absent keeps a plain input. */
+function validOrigin(record: Record<string, unknown>): boolean {
+  if (record.source === undefined && record.scheduledAt === undefined && record.round === undefined) return true;
+  if (typeof record.source !== 'string' || typeof record.scheduledAt !== 'string') return false;
+  return Number.isSafeInteger(record.round) && (record.round as number) >= 1;
+}
+
+/** Check the replay shape of one input record against its journal key.
+
+    Only the fields the session reads back are required: the identity, the
+    status vocabulary and the admitted content a recovery reuses. Settled
+    terminals additionally need their output or code, which `submissionView`
+    checks. */
+function validInputRecord(record: unknown, requestId: string): boolean {
+  if (!isJsonObject(record) || record.requestId !== requestId) return false;
+  if (typeof record.content !== 'string') return false;
+  if (!INPUT_STATUSES.includes(record.status as string)) return false;
+  if (!validOrigin(record)) return false;
+  if (record.status === 'completed') return 'output' in record;
+  if (record.status === 'failed' || record.status === 'blocked') return typeof record.code === 'string';
+  return true;
+}
+
+/** The newest attempt record while it still has no observed outcome. */
+function pendingAttemptOf(records: ReadonlyMap<string, unknown>): { id: string; value: AttemptRecord } | null {
+  for (const id of [...records.keys()].reverse()) {
+    if (!id.startsWith('attempt:')) continue;
+    const value = records.get(id);
+    if (isJsonObject(value) && value.status === 'pending') return { id, value: value as AttemptRecord };
+    return null;
+  }
+  return null;
+}
+
+/** The cause one workflow terminal gives its interrupted investigations. */
+function closureCode(terminal: TerminalInput): string {
+  if (terminal.status === 'failed' || terminal.status === 'blocked') return terminal.code;
+  return terminal.status;
+}
+
+/** The loop round facts of one input record, so a terminal keeps its origin. */
+function keepOrigin(record: InputRecord): Partial<RoundOrigin> {
+  const origin: Partial<RoundOrigin> = {};
+  if (record.scheduledAt !== undefined) origin.scheduledAt = record.scheduledAt;
+  if (record.source !== undefined) origin.source = record.source;
+  if (record.round !== undefined) origin.round = record.round;
+  return origin;
+}
+
+/** Whether one channel kind runs its work through the workflow strategy. */
+function pathWorkflow(channel: Channel): boolean {
+  return channel.kind === 'workflow' || channel.kind === 'loop';
+}
+
+/** Write coordination for one session: its inputs, its open work and its journal. */
+export class Session {
+  readonly sessionId: string;
+  readonly channel: Channel;
+  readonly provider: Provider;
+  readonly model: ProviderModel;
+  readonly journal: Journal;
+  readonly protocol: ProviderProtocol;
+  readonly tools: ReadonlyMap<string, ToolDefinition>;
+  /** Every configured conversation of this session, by configuration name. */
+  readonly configurations: ReadonlyMap<string, WorkflowBinding>;
+  readonly authorize: Authorize;
+  readonly resolveCredential: ResolveCredential;
+  readonly principal: unknown;
+  readonly createdAt: string;
+  readonly submissions = new Map<string, Submission>();
+  /** The interactive state; null for every other channel kind. */
+  readonly interactive: InteractiveSession | null;
+  /** The workflow state of a workflow session or of one loop round's work. */
+  readonly workflow: WorkflowSession | null;
+  /** The schedule state of a loop session; null for every other channel kind. */
+  readonly loop: LoopSession | null;
+  /** Delegation state; only a channel that declared one owns it. */
+  readonly delegation: DelegationState | null;
+  /** Every admitted input record, by request id; a loop admits one per round. */
+  readonly inputs = new Map<string, InputRecord>();
+  inputRecord: InputRecord | null = null;
+  /** Set once the session begins closing: a started close is not a fork boundary. */
+  closing = false;
+  private stop: StopRecord | null = null;
+  private recovering: Submission | null = null;
+
+  constructor(options: SessionOptions) {
+    this.sessionId = options.sessionId;
+    this.channel = options.channel;
+    this.provider = options.provider;
+    this.model = options.model;
+    this.journal = options.journal;
+    this.protocol = options.protocol;
+    this.tools = options.tools;
+    this.configurations = options.configurations ?? new Map();
+    this.authorize = options.authorize;
+    this.resolveCredential = options.resolveCredential;
+    this.principal = options.principal;
+    this.createdAt = options.createdAt;
+    const channel = options.channel;
+    this.delegation = this.buildDelegation(channel, options.delegation);
+    this.interactive = channel.kind === 'interactive' ? new InteractiveSession(this, channel) : null;
+    this.loop = channel.kind === 'loop' ? new LoopSession(this, channel) : null;
+    this.workflow = pathWorkflow(channel) ? new WorkflowSession(this, channel as WorkflowChannel, options.configurations ?? new Map()) : null;
+  }
+
+  /** Build the delegation state of a channel that declared one. */
+  private buildDelegation(channel: Channel, binding: DelegationBinding | undefined): DelegationState | null {
+    if (channel.kind === 'generation' || binding === undefined || channel.delegation === undefined) return null;
+    return new DelegationState(this.delegationPort(channel), channel.delegation, binding.targets);
+  }
+
+  /** The structural port the delegation subsystem drives this session through.
+
+      An interactive session binds its main conversation; a workflow session
+      has none and serves its investigations as tree entries instead. */
+  private delegationPort(channel: InteractiveChannel | WorkflowChannel | LoopChannel): DelegationPort {
+    const session = this;
+    const interactive = (): InteractiveSession => {
+      const state = session.interactive;
+      if (state === null) throw new ServiceError('corrupt-session', 503);
+      return state;
+    };
+    return {
+      channel,
+      protocol: this.protocol,
+      registry: this.tools,
+      journalPath: this.journal.path,
+      records: this.journal.records,
+      main: channel.kind === 'interactive' ? {
+        status: () => mainStatus(interactive()),
+        turnId: () => mainTurn(interactive())?.turnId ?? null,
+        requestId: () => mainTurn(interactive())?.requestId ?? null,
+        history: () => interactive().history,
+        source: () => ({ configuration: channel, model: session.model, provider: session.provider }),
+      } : null,
+      investigations: () => session.workflow?.delegationEntries() ?? [],
+      check: action => this.check(action),
+      toolDecision: (action, tool, sources) => this.toolDecision(action, tool, sources),
+      secretFor: provider => this.secretFor(provider),
+      signalFor: requestId => this.submissions.get(requestId)?.signal ?? new AbortController().signal,
+      deadlineFor: requestId => this.deadlineOf(requestId),
+      inputSettled: requestId => this.inputSettled(requestId),
+      recordAttempt: (requestId, requestRef, attempt) => this.recordDelegationAttempt(requestId, requestRef, attempt),
+    };
+  }
+
+  /** Create one session: the initialization batch commits before the object is used. */
+  static create(options: RestoreOptions): Session {
+    const createdAt = now();
+    const channel = options.channel;
+    const init: Change[] = [{
+      id: 'session',
+      value: { sessionId: options.sessionId, channel: channel.name, kind: channel.kind, owner: options.principal, createdAt },
+    }];
+    if (channel.kind === 'interactive') init.push(...conversationInit(channel.instructions, createdAt));
+    const session = new Session({ ...options, createdAt });
+    session.journal.append(init);
+    session.interactive?.adoptBatch(init);
+    return session;
+  }
+
+  /** Reopen one session from its replayed journal records. */
+  static restore(options: RestoreOptions): Session {
+    const created = options.journal.records.get('session');
+    if (!isJsonObject(created) || typeof created.createdAt !== 'string') {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    const channel = options.channel;
+    const session = new Session({ ...options, createdAt: created.createdAt });
+    session.stop = adoptedStop(options.journal.records.get('stop'));
+    if (channel.kind === 'interactive') {
+      session.interactiveState().reopen();
+      if (session.delegation !== null) adoptChildren(session.delegation);
+      return session;
+    }
+    if (pathWorkflow(channel)) session.restoreWorkflowState(options);
+    else session.adoptInputs(options);
+    return session;
+  }
+
+  /** Rebuild the checkpoint, its live investigations and every admitted input.
+
+      A loop session also adopts its schedule: the timer is derived from it,
+      never from the order records happened to replay in. */
+  private restoreWorkflowState(options: RestoreOptions): void {
+    this.workflowState().restore(options.journal.records.get(WORKFLOW_KEY));
+    this.adoptInputs(options);
+    this.loop?.restore(options.journal.records.get(LOOP_KEY));
+    if (this.delegation !== null) adoptChildren(this.delegation);
+  }
+
+  /** Adopt every replayed input record under its own journal key. */
+  private adoptInputs(options: RestoreOptions): void {
+    for (const [key, record] of options.journal.records) {
+      if (key.startsWith('input:')) this.adoptInput(key.slice('input:'.length), record);
+    }
+  }
+
+  /** Adopt one replayed input; settled records publish, others await recover().
+
+      A loop session keeps every round addressable, so an interrupted round is
+      recovered from its own record instead of the latest one standing in for
+      it. At most one round can still hold a schedule, so the first unfinished
+      input is the one recovery resumes. */
+  private adoptInput(requestId: string, record: unknown): void {
+    if (!validInputRecord(record, requestId)) throw new ServiceError('corrupt-session', 503);
+    const adopted = record as InputRecord;
+    this.inputs.set(requestId, adopted);
+    this.inputRecord = adopted;
+    const submission = new Submission(requestId);
+    if (SETTLED.includes(adopted.status)) submission.finish(submissionView(adopted));
+    else if (this.recovering === null) this.recovering = submission;
+    this.submissions.set(requestId, submission);
+  }
+
+  /** Check one action against the host authorization callback. */
+  check(action: Action): void {
+    requireAuthority(this.authorize, {
+      action,
+      channel: this.channel.name,
+      sessionId: this.sessionId,
+      principal: this.principal,
+    });
+  }
+
+  /** Check the execute action without deciding it: false denies, null is unknown. */
+  executeDecision(): boolean | null {
+    return authorityDecision(this.authorize, {
+      action: 'execute',
+      channel: this.channel.name,
+      sessionId: this.sessionId,
+      principal: this.principal,
+    });
+  }
+
+  /** Decide one tool action on the facts that action actually carries.
+
+      `tool.arguments` is what the action uses — a dispatch's prepared
+      snapshot, an evidence read's own prepared arguments — and `sources` is
+      the declared material scope behind it, so the host decides per resource
+      rather than per action name. */
+  toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null {
+    return authorityDecision(this.authorize, {
+      action,
+      channel: this.channel.name,
+      sessionId: this.sessionId,
+      principal: this.principal,
+      tool,
+      sources,
+    });
+  }
+
+  /** Require an allowing decision for one tool action; denial and unknown differ. */
+  checkTool(action: 'read' | 'execute', tool: ToolAccess): void {
+    const decision = this.toolDecision(action, tool, this.sourcesOf(tool.name));
+    if (decision === true) return;
+    if (decision === false) throw new ServiceError('forbidden', 403);
+    throw new ServiceError('authorization-unavailable', 503);
+  }
+
+  /** The declared material sources of one tool name, across the session surface.
+
+      A fact read may address a call an investigation or a delegated child made
+      with a configured tool the main channel never declared, so the name
+      resolves against every conversation tool this session can dispatch. */
+  sourcesOf(name: string): readonly string[] {
+    const declared = this.tools.get(name);
+    if (declared !== undefined) return declared.sources;
+    for (const binding of this.conversationBindings()) {
+      const configured = binding.tools.find(tool => tool.name === name);
+      if (configured !== undefined) return configured.sources;
+    }
+    return [];
+  }
+
+  /** Every resolved conversation binding of this session, in declaration order. */
+  private conversationBindings(): WorkflowBinding[] {
+    return [...this.configurations.values(), ...(this.delegation?.targets.values() ?? [])];
+  }
+
+  /** Return the absolute deadline persisted at submit, if the channel set one. */
+  deadlineAt(): string | undefined {
+    return this.inputRecord?.deadlineAt;
+  }
+
+  /** Accept one business input; identical request ids are idempotent.
+
+      A loop session owns exactly one fixed external input: its first submit
+      commits the input, the first checkpoint and the schedule as one fact and
+      runs the first round at once. Every later round is admitted by the
+      service at its own fixed point, never by another external submit. */
+  async submit(requestId: string, content: string): Promise<Submission> {
+    const interactive = this.interactive;
+    if (interactive !== null) return interactive.submit(requestId, content);
+    const existing = this.submissions.get(requestId);
+    if (existing !== undefined) return existing;
+    if (this.submissions.size > 0) throw new ServiceError('input-limit', 409);
+    validateInput(requestId, content);
+    const loop = this.loop;
+    if (loop !== null) return loop.submit(requestId, content);
+    const { changes, record } = this.stageAdmission(requestId, content);
+    this.admitChanges(changes, record);
+    const submission = this.registerSubmission(requestId);
+    submission.attach(this.driveBinding(this.bindingFor(), submission, record, content, changes));
+    return submission;
+  }
+
+  /** Commit one admission batch, then mirror it into the input projections. */
+  admitChanges(changes: readonly Change[], record: InputRecord): void {
+    this.journal.append(changes);
+    this.inputRecord = record;
+    this.inputs.set(record.requestId, record);
+  }
+
+  /** Register the handle of one just-admitted input. */
+  registerSubmission(requestId: string): Submission {
+    const submission = new Submission(requestId);
+    this.submissions.set(requestId, submission);
+    return submission;
+  }
+
+  /** Drive one admitted loop round through the workflow strategy. */
+  launchWorkflowRound(submission: Submission, record: InputRecord, changes: readonly Change[]): void {
+    submission.attach(this.driveBinding(this.channel, submission, record, record.content, changes));
+  }
+
+  /** The declared channel resolved into its runtime binding, once per admitted input. */
+  private bindingFor(): Channel {
+    const channel = this.channel;
+    if (channel.kind === 'workflow') return channel;
+    if (channel.kind !== 'generation') throw new ServiceError('invalid-channel');
+    return channel;
+  }
+
+  /** Stage the admission batch of one channel kind; its record stays the input record.
+
+      A loop admits its first round through its own schedule staging, so only a
+      plain workflow reaches this reader. */
+  private stageAdmission(requestId: string, content: string): { changes: Change[]; record: InputRecord } {
+    const workflow = this.workflow;
+    if (workflow !== null) return stageWorkflowAdmission(workflow.channel, requestId, content);
+    const record = this.acceptedInput(requestId, content);
+    return { changes: [{ id: `input:${requestId}`, value: record }], record };
+  }
+
+  /** Build the accepted record; a declared timeout starts its deadline here. */
+  private acceptedInput(requestId: string, content: string): AcceptedInput {
+    const record: AcceptedInput = { requestId, content, status: 'accepted', acceptedAt: now() };
+    const timeout = this.channel.limits.timeoutMs;
+    if (timeout !== undefined) record.deadlineAt = deadlineAfter(timeout);
+    return record;
+  }
+
+  /** Return the minimal read-only session summary.
+
+      A loop session also projects its schedule: the round count, the next
+      fixed point, and whether the schedule is stopped or blocked. The
+      projection never carries round content. */
+  view(): SessionView {
+    this.check('read');
+    const interactive = this.interactive;
+    if (interactive !== null) {
+      return sessionView(this.sessionId, this.channel.name, this.channel.kind, interactive.status(), this.createdAt);
+    }
+    const status = this.inputRecord === null ? 'open' : this.inputRecord.status;
+    return sessionView(this.sessionId, this.channel.name, this.channel.kind, status, this.createdAt, this.loop?.view());
+  }
+
+  /** Return one bounded page of interactive history; other kinds keep no public history. */
+  messages(options: { limit?: number; cursor?: number } = {}): MessagePage {
+    this.check('read');
+    const interactive = this.interactive;
+    if (interactive === null) throw new ServiceError('unsupported-capability');
+    return interactive.messages(options);
+  }
+
+  /** List the points where this session may safely fork, on one branch path.
+
+      A read: it authorizes, takes one snapshot of the committed timeline and
+      the runtime counts, and answers from them without writing anything. The
+      branch defaults to `current`; a frozen branch stays readable by name.
+      Only `interactive` and `workflow` can fork, so other kinds refuse by kind
+      before anything is read (design-f9 §六). */
+  safePoints(options: { branch?: string; cursor?: number; limit?: number } = {}): SafePointPage {
+    return safePointPage(this, options);
+  }
+
+  /** Fork a new branch at one safe point and select it, in one commit.
+
+      The command compares the caller's `{branchId, head}` snapshot with the
+      current marker, refuses while any work is still open, then freezes the old
+      branch, starts the new one at the point's node, selects it and keeps the
+      receipt in a single batch. It only prepares a starting point: no input is
+      admitted, nothing is dispatched, and no old execution revives (design-f9
+      §二). Repeating the same operation id with the same arguments returns the
+      original receipt instead of switching twice. */
+  rewind(request: RewindRequest): RewindReceipt {
+    return rewindBranch(this, request);
+  }
+
+  /** Persist the completed terminal record and publish the result. */
+  completeInput(submission: Submission, record: InputRecord, output: unknown): void {
+    this.finishInput(submission, { ...record, status: 'completed', output, completedAt: now() });
+  }
+
+  /** Persist the failed terminal record and publish the failure. */
+  failInput(submission: Submission, record: InputRecord, code: string): void {
+    this.finishInput(submission, { ...record, status: 'failed', code, failedAt: now() });
+  }
+
+  /** Persist the blocked checkpoint; blocked stays distinct from failed. */
+  blockInput(submission: Submission, record: InputRecord, code: string): void {
+    this.finishInput(submission, { ...record, status: 'blocked', code, blockedAt: now() });
+  }
+
+  /** Persist one attempt record unless its input already settled.
+
+      An attempt is registered as `pending` before dispatch and replaced by its
+      terminal record under the same journal id, so a crash during the call
+      leaves a real fact instead of an invisible invocation. Returns whether
+      the record was written; a settled input rejects both the registration
+      and its completion. */
+  recordAttempt(requestRef: string, attempt: AttemptRecord): boolean {
+    const status = this.inputRecord?.status;
+    if (status !== undefined && SETTLED.includes(status)) return false;
+    this.journal.append([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
+    return true;
+  }
+
+  /** Record that an abandoned attempt never confirmed its stop.
+
+      `cancel()`/`close()` stop waiting once their bound expires, so the model
+      call that ignored cancellation must not stay `pending` forever: the input
+      keeps its saved decision (or recoverable checkpoint), and only the
+      attempt's outcome is recorded as unknown. */
+  recordStopUnknown(): void {
+    const pending = pendingAttemptOf(this.journal.records);
+    if (pending === null) return;
+    this.journal.append([{ id: pending.id, value: stoppedUnknownAttempt(pending.value) }]);
+  }
+
+  /** Remember one just-persisted stop decision. */
+  adoptStop(stop: StopRecord): void {
+    this.stop = stop;
+  }
+
+  /** Whether one finalize keeps the queued inputs because the saved decision asked to.
+
+      `queue` travels with the decision, so the finalize it causes reads that
+      choice instead of re-applying the default. How far the choice reaches is
+      what `source` settles: a `judged` terminal is a verdict of its own, and
+      only the decision naming this very input covers it — a live path that
+      judged a failure must not let a decision about another input keep a queue
+      it never covered. An `interrupted` finalize judged nothing (a crash lost
+      the outcome), so the decision still in force is the only surviving
+      instruction about the queue and covers it even when it named another
+      input. That is why the naming requirement cannot simply be dropped: it
+      would give every judged failure the crash reading. A record without the
+      field — every one written before the parameter existed — asked nothing
+      and reads as `discard`. */
+  stopPreservesQueue(requestId: string, source: FinalizeSource): boolean {
+    const stop = this.stop;
+    if (stop === null || stop.queue !== 'preserve') return false;
+    return source === 'interrupted' || this.stopAddresses(requestId);
+  }
+
+  /** Report whether the saved stop decision addresses one input. */
+  stopAddresses(requestId: string): boolean {
+    const stop = this.stop;
+    return stop !== null && (stop.requestId === undefined || stop.requestId === requestId);
+  }
+
+  /** The saved stop decision as one input's terminal, when it addresses it.
+
+      A stop record written before decisions named their input has no
+      `requestId`; it then addresses every unfinished input of the session,
+      the only recoverable reading of that older shape. */
+  private stoppedTerminal(record: InputRecord): TerminalInput | null {
+    const stop = this.stop;
+    if (stop === null || record.status === 'cancelled') return null;
+    if (!this.stopAddresses(record.requestId)) return null;
+    const terminal: TerminalInput = {
+      requestId: record.requestId,
+      content: record.content,
+      status: 'cancelled',
+      acceptedAt: record.acceptedAt,
+      cancelledAt: stop.requestedAt || now(),
+      ...(record.deadlineAt === undefined ? {} : { deadlineAt: record.deadlineAt }),
+    };
+    return { ...keepOrigin(record), ...terminal };
+  }
+
+  /** Report whether this session's input already reached a terminal or checkpoint state. */
+  private settled(requestId?: string): boolean {
+    const target = requestId ?? this.inputRecord?.requestId;
+    return target !== undefined && this.inputSettled(target);
+  }
+
+  /** Save the stop decision, end the attempt, and return the terminal view.
+
+      The stop decision, the cancelled terminal and the schedule revision the
+      scope asks for commit in one batch, so a late model result or failure can
+      only run its bounded finalize and cannot overwrite them. Cancellation is
+      cooperative: the driving work is aborted and awaited. A terminal result
+      that committed first is returned unchanged and never rolled back.
+
+      A `turnId` only changes target resolution and only an interactive session
+      has turns: the named turn's own stop batch replaces the session-wide
+      target, and any other kind of session rejects the id as
+      `nothing-to-cancel` after the same cancel authorization check.
+
+      `scope` and `queue` parameterize that one batch instead of opening a
+      second stop path: `scope` decides whether a schedule's future triggers
+      end with the round, `queue` what happens to the waiting inputs. Both are
+      resolved once here, so each target kind receives the reading it can act
+      on and nowhere re-applies a default. Resolution precedes the target
+      path's own `cancel` authorization check; nothing is written before that
+      check, and only an unknown enum value is refused ahead of it. */
+  async cancel(turnId?: string, options: CancelOptions = {}): Promise<SubmissionResult> {
+    const { scope, queue } = cancelChoices(this.channel.kind, options);
+    const interactive = this.interactive;
+    if (interactive !== null) return interactive.cancel(turnId, queue);
+    if (turnId === undefined) return this.cancelSingle(scope);
+    this.check('cancel');
+    throw new ServiceError('nothing-to-cancel', 409);
+  }
+
+  /** Admit one input and save the stop decision that interrupts the open turn.
+
+      The two facts are one `journal.append`, so no state in which the turn was
+      stopped and the instruction never entered exists to roll back; the
+      interactive state assembles and commits them together. `requestId` is the
+      idempotency key of the admission, exactly as in `submit`: a replay
+      returns the original handle and stops nothing else, because a second
+      decision would address whichever turn happens to be open by then.
+
+      Authorization comes first, before the replay short-circuit and before the
+      idle fallback: this is a control operation, and a denied stop must never
+      be silently downgraded into a plain admission. The input is then
+      validated and the decision's two parameters resolved once, so every kind
+      reads the same choice and an unknown enum value is the existing
+      `invalid-input` refusal. A kind that has no open turn — a generation,
+      workflow or loop session, or an idle conversation — degrades to `submit`,
+      which keeps its own `input-limit`/queueing semantics and writes no
+      decision naming nothing. */
+  async interruptAndSend(requestId: string, content: string, options: CancelOptions & { turnId?: string } = {}): Promise<Submission> {
+    this.check('cancel');
+    const existing = this.submissions.get(requestId);
+    if (existing !== undefined) return existing;
+    validateInput(requestId, content);
+    const { queue } = cancelChoices(this.channel.kind, options);
+    const interactive = this.interactive;
+    if (interactive === null) return this.submit(requestId, content);
+    return interactive.interruptAndSend(requestId, content, options.turnId, queue);
+  }
+
+  /** Return once no committed fact is still open and no driver is still running.
+
+      The wait reads the same busy criterion `safePoints` and `rewind` use
+      (`openWork`) instead of keeping a second state owner, and it writes
+      nothing: no journal record, no dispatch, no recovery, no waiter list. See
+      `.idle.whenIdle` for the two shapes that end the wait. */
+  async whenIdle(): Promise<void> {
+    await whenIdle(this, requestId => stopWaitMs(this.deadlineOf(requestId)));
+  }
+
+  /** Cancel one single-input session: a generation, a workflow or a loop round.
+
+      Only the loop has a choice behind `scope`: `session` ends its future
+      triggers in the same batch, `current-turn` releases the round through its
+      own terminal revision and leaves the schedule armed. */
+  private async cancelSingle(scope: CancelScope): Promise<SubmissionResult> {
+    this.check('cancel');
+    const loop = this.loop;
+    const waiting = loop === null ? null : loop.waitingStop(scope);
+    if (waiting !== null) return waiting;
+    const record = this.cancelTarget();
+    if (record === null) throw new ServiceError('nothing-to-cancel', 409);
+    if (TERMINAL.includes(record.status)) return submissionView(record as TerminalInput);
+    const cancelledAt = now();
+    const stopped: TerminalInput = { ...record, status: 'cancelled', cancelledAt };
+    const stop: StopRecord = { status: 'cancelled', requestId: record.requestId, requestedAt: cancelledAt };
+    const closures = this.workflow?.closureChanges('cancelled') ?? [];
+    const schedule = scope === 'session' ? this.loop?.stopChanges() ?? [] : this.loop?.terminalChanges(stopped) ?? [];
+    const changes: Change[] = [
+      { id: 'stop', value: stop },
+      { id: `input:${record.requestId}`, value: stopped },
+      ...closures,
+      ...schedule,
+    ];
+    this.journal.append(changes);
+    this.adoptStop(stop);
+    this.inputRecord = stopped;
+    this.inputs.set(stopped.requestId, stopped);
+    this.workflow?.adoptClosures(closures);
+    this.loop?.adoptSchedule(changes);
+    if (this.delegation !== null) notify(this.delegation);
+    const submission = this.submissions.get(record.requestId) as Submission;
+    submission.finish(submissionView(stopped));
+    submission.cancel();
+    await submission.join(stopWaitMs(record.deadlineAt));
+    return submissionView(stopped);
+  }
+
+  /** The input a session-wide cancel addresses.
+
+      A loop session addresses the round that still holds its schedule (none
+      when it is merely waiting); the others take their one input. */
+  private cancelTarget(): InputRecord | null {
+    const loop = this.loop;
+    if (loop !== null) return loop.unfinished();
+    return this.inputRecord;
+  }
+
+  /** Finalize one interrupted input; a workflow resumes from its checkpoint.
+
+      A generation attempt cannot still be running after a restart, so the
+      accepted-but-unfinished input is closed with `result-unknown`. A workflow
+      keeps its checkpoint as the recovery anchor: its interrupted
+      investigations close as `result-unknown` and advance resumes from the last
+      committed revision. A blocked checkpoint is kept as it is. A loop session
+      replaces workflow recovery: it resumes the interrupted round, else
+      re-derives its next fixed point and re-arms the one timer. */
+  recover(): boolean {
+    const interactive = this.interactive;
+    if (interactive !== null) return interactive.recover();
+    const loop = this.loop;
+    if (loop !== null) return loop.recover();
+    const workflow = this.workflow;
+    if (workflow !== null) return this.recoverWorkflow(workflow);
+    const submission = this.recovering;
+    if (submission === null) return false;
+    this.recovering = null;
+    this.failInput(submission, this.inputRecord as InputRecord, 'result-unknown');
+    return true;
+  }
+
+  /** Resume the interrupted round of a loop session, if there is one.
+
+      The round keeps its own submission, checkpoint, deadline and budget, so
+      recovery re-drives it instead of re-admitting the same point; a saved
+      stop decision still finishes it as cancelled. */
+  resumeInterruptedRound(): boolean {
+    const workflow = this.workflow;
+    if (workflow === null) return false;
+    return this.recoverWorkflow(workflow);
+  }
+
+  /** Close interrupted investigations, then resume advance from the checkpoint.
+
+      The resumed record is the recovering input's own record, not the latest
+      one: a loop keeps earlier rounds addressable, and recovery must continue
+      the round that was interrupted rather than a later admission. */
+  private recoverWorkflow(workflow: WorkflowSession): boolean {
+    const submission = this.recovering;
+    const record = submission === null ? null : this.inputs.get(submission.requestId) ?? null;
+    if (submission === null || record === null) return false;
+    this.recovering = null;
+    const stopped = this.stoppedTerminal(record);
+    if (stopped !== null) {
+      // The saved stop decision reopened this session, so the investigation
+      // closures it finishes belong to the recovery family (§5.5).
+      this.finishInput(submission, stopped, true);
+      return true;
+    }
+    // The interruption closure commits alone: the input itself keeps its
+    // checkpoint, and advance resumes from the last committed revision.
+    const closures = workflow.closureChanges('result-unknown', true);
+    if (closures.length > 0) {
+      this.journal.append(closures);
+      workflow.adoptClosures(closures);
+      if (this.delegation !== null) notify(this.delegation);
+    }
+    workflow.bind(submission, record, this.journal.records.get(WORKFLOW_KEY));
+    submission.attach(this.resumeWorkflow(workflow, submission, record));
+    return true;
+  }
+
+  /** Resume the workflow driver; a failure still reaches a persisted terminal.
+
+      A close() abort keeps the checkpoint instead: close() releases the waiter
+      in memory with `stop-unknown`, and a business cancel already persisted its
+      own terminal. */
+  private async resumeWorkflow(workflow: WorkflowSession, submission: Submission, record: InputRecord): Promise<void> {
+    try {
+      await runWorkflow(workflow);
+    } catch (error) {
+      if (submission.signal.aborted && !this.settled(record.requestId)) return;
+      this.finalize(submission, record, error instanceof ServiceError ? error.code : 'internal-error');
+    }
+  }
+
+  /** Return the deadline one admitted input persisted at submit, if any. */
+  private deadlineOf(requestId: string): string | undefined {
+    const input = this.interactive?.inputs.get(requestId);
+    if (input !== undefined) return input.deadlineAt;
+    return this.inputs.get(requestId)?.deadlineAt;
+  }
+
+  /** Cancel in-flight work, wait for it within a bound, then close the journal.
+
+      Closing keeps the recoverable checkpoint: it is not a business cancel
+      and never writes a stop decision or a terminal record. A provider or
+      host callback that ignores cooperative cancellation cannot keep the
+      server open forever: the wait is bounded, and a waiter whose input
+      never reached a projection is released with `stop-unknown` — the same
+      code the abandoned attempt recorded — while the journal still closes.
+      The loop timer is dropped first, and once more before the journal
+      closes: a round settling during the wait may have armed a new one. */
+  async close(): Promise<void> {
+    this.closing = true;
+    try {
+      // Wake the delegation tree first: its drives stop without writing, so
+      // the recoverable checkpoints stay exactly as committed.
+      this.loop?.cancelTimer();
+      this.delegation?.beginClose();
+      for (const submission of this.submissions.values()) submission.cancel();
+      for (const [requestId, submission] of this.submissions) {
+        await submission.join(stopWaitMs(this.deadlineOf(requestId)));
+        if (!submission.published()) submission.finish({ status: 'failed', code: 'stop-unknown' });
+      }
+    } finally {
+      this.loop?.cancelTimer();
+      this.journal.close();
+    }
+  }
+
+  /** Append the terminal record, adopt it and publish the projection.
+
+      A workflow terminal also closes its still-active investigations in the
+      same batch, so no phase conclusion survives a stopped flow. A loop round
+      carries its schedule revision in that batch too, so a finished round and
+      its next fixed point are one fact. A recovery finish (`recoverInput`)
+      belongs to the reopened session: only then may the plain investigations'
+      unpaired dispatch markers close. */
+  private finishInput(submission: Submission, terminal: TerminalInput, recoverInput = false): void {
+    if (this.inputSettled(terminal.requestId)) return;
+    const stopped = this.stoppedTerminal(terminal) ?? terminal;
+    const closures = this.workflow?.closureChanges(stopped.status === 'cancelled' ? 'cancelled' : closureCode(stopped), recoverInput) ?? [];
+    const schedule = this.loop?.terminalChanges(stopped) ?? [];
+    this.journal.append([{ id: `input:${stopped.requestId}`, value: stopped }, ...closures, ...schedule]);
+    this.inputRecord = stopped;
+    this.inputs.set(stopped.requestId, stopped);
+    this.workflow?.adoptClosures(closures);
+    this.loop?.adoptSchedule(schedule);
+    if (this.delegation !== null) notify(this.delegation);
+    submission.finish(submissionView(stopped));
+  }
+
+  /** Return the interactive state; only interactive sessions carry one. */
+  private interactiveState(): InteractiveSession {
+    const interactive = this.interactive;
+    if (interactive === null) throw new ServiceError('invalid-channel');
+    return interactive;
+  }
+
+  /** Return the workflow state; only workflow sessions carry one. */
+  private workflowState(): WorkflowSession {
+    const workflow = this.workflow;
+    if (workflow === null) throw new ServiceError('invalid-channel');
+    return workflow;
+  }
+
+  /** Commit one batch that changes no input record, then mirror its records. */
+  commitBatch(changes: readonly Change[]): void {
+    if (changes.length === 0) return;
+    this.journal.append(changes);
+    this.loop?.adoptSchedule(changes);
+  }
+
+  /** Append one workflow batch through the session's commit boundary. */
+  appendWorkflow(changes: readonly Change[]): void {
+    this.journal.append(changes);
+  }
+
+  /** Report whether one input already reached a terminal or checkpoint state. */
+  inputSettled(requestId: string): boolean {
+    const record = this.inputs.get(requestId);
+    return record !== undefined && SETTLED.includes(record.status);
+  }
+
+  /** One committed tool call record, resolved by its callRef. */
+  callRecord(callRef: unknown): CallRecord | undefined {
+    if (typeof callRef !== 'string') return undefined;
+    const value = this.journal.records.get(`call:${callRef}`);
+    return isJsonObject(value) ? (value as CallRecord) : undefined;
+  }
+
+  /** Ask the host for one provider's credential for this session principal. */
+  secretFor(provider: Provider): string {
+    return resolveSecret({ provider, principal: this.principal, resolveCredential: this.resolveCredential });
+  }
+
+  /** Persist one attempt of a workflow phase unless its input already settled. */
+  recordWorkflowAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean {
+    if (this.inputSettled(requestId)) return false;
+    this.journal.append([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
+    return true;
+  }
+
+  /** Persist one attempt of a delegated conversation unless its input settled. */
+  recordDelegationAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean {
+    if (this.inputSettled(requestId)) return false;
+    this.journal.append([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
+    return true;
+  }
+
+  /** Persist the workflow checkpoint of one admitted input. */
+  commitWorkflow(record: WorkflowRecord): void {
+    this.journal.append([{ id: WORKFLOW_KEY, value: record }]);
+  }
+
+  /** Guard the driving task so wait() always resolves to a settled view.
+
+      A close() abort is not a business failure: the input keeps its recoverable
+      checkpoint, so no terminal is persisted and close() publishes the
+      stop-unknown projection in memory instead. */
+  private async driveBinding(channel: Channel, submission: Submission, record: InputRecord, content: string, changes: readonly Change[]): Promise<void> {
+    try {
+      if (pathWorkflow(channel)) {
+        const workflow = this.workflowState();
+        workflow.bind(submission, record, this.journal.records.get(WORKFLOW_KEY));
+        workflow.adopt(changes);
+        // A loop round is an ordinary workflow input; only its name differs.
+        if (channel.kind === 'loop') await runLoop(workflow);
+        else await runWorkflow(workflow);
+        return;
+      }
+      if (channel.kind !== 'generation') throw new ServiceError('invalid-channel');
+      await runGeneration(this, channel, submission, record, content);
+    } catch (error) {
+      if (submission.signal.aborted && !this.settled(record.requestId)) return;
+      this.finalize(submission, record, error instanceof ServiceError ? error.code : 'internal-error');
+    }
+  }
+
+  /** Persist the failure terminal; a failed write still publishes in memory.
+
+      An unexpected exception — including a host callback error outside
+      `Error` — becomes the input's persisted terminal, so a crash never
+      leaves a waiter hanging on a result that cannot arrive. When the
+      terminal write itself fails, the same code publishes in memory only. */
+  private finalize(submission: Submission, record: InputRecord, code: string): void {
+    try {
+      this.failInput(submission, record, code);
+    } catch {
+      submission.finish({ status: 'failed', code });
+    }
+  }
+}

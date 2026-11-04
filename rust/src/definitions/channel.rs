@@ -1,0 +1,410 @@
+//! 四类 channel 声明的统一值:装配与服务按 kind 分派输入语义。
+
+use super::generation_channel::{GenerationChannel, ReadOutput, define_generation_channel};
+use super::interactive_channel::{InteractiveChannel, define_interactive_channel};
+use super::loop_channel::LoopChannel;
+use super::workflow_channel::{WorkflowChannel, define_workflow_channel};
+use crate::errors::Result;
+
+/// 一份已冻结的 channel 声明。
+///
+/// 四种 kind 共享 name/version;差别在输入语义:generation 只接纳一条输入,
+/// interactive 持一条主 conversation 并排队 followUp,workflow 由宿主程序按
+/// 检查点推进并带自己的命名采样配置,loop 在固定时点上重复推进同一条流程声明。
+/// `Workflow` 与 `Loop` 同属"检查点驱动的流程 kind"([`Channel::is_flow`]):
+/// 一轮 loop 就是一条普通 workflow 输入,所以装配与执行链按同一批访问器读它们
+/// 的命名配置与三个回调;间隔与轮次归属只在 session 侧的调度里。
+#[derive(Clone, Debug)]
+pub enum Channel {
+    Generation(GenerationChannel),
+    Interactive(InteractiveChannel),
+    Workflow(WorkflowChannel),
+    Loop(LoopChannel),
+}
+
+impl Channel {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Generation(channel) => &channel.name,
+            Self::Interactive(channel) => &channel.name,
+            Self::Workflow(channel) => &channel.name,
+            Self::Loop(channel) => &channel.name,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Generation(channel) => channel.kind(),
+            Self::Interactive(channel) => channel.kind(),
+            Self::Workflow(channel) => channel.kind(),
+            Self::Loop(channel) => channel.kind(),
+        }
+    }
+
+    /// interactive 持主 conversation 并按 turn 推进。
+    pub fn is_interactive(&self) -> bool {
+        matches!(self, Self::Interactive(_))
+    }
+
+    /// workflow 由宿主程序按检查点推进,采样身份在各命名配置里。
+    pub fn is_workflow(&self) -> bool {
+        matches!(self, Self::Workflow(_))
+    }
+
+    /// loop 在固定时点上重复推进流程轮次。
+    pub fn is_loop(&self) -> bool {
+        matches!(self, Self::Loop(_))
+    }
+
+    /// 检查点驱动的两种 kind:输入带自己的检查点与隔离调查,不持主 conversation。
+    pub fn is_flow(&self) -> bool {
+        matches!(self, Self::Workflow(_) | Self::Loop(_))
+    }
+
+    /// workflow 声明;其他 kind 没有。
+    pub fn workflow(&self) -> Option<&WorkflowChannel> {
+        match self {
+            Self::Workflow(channel) => Some(channel),
+            _ => None,
+        }
+    }
+
+    /// loop 声明;其他 kind 没有。`interval_ms` 与单轮期限由 session 侧调度消费。
+    pub fn loop_channel(&self) -> Option<&LoopChannel> {
+        match self {
+            Self::Loop(channel) => Some(channel),
+            _ => None,
+        }
+    }
+
+    /// 执行链与装配需要的流程声明:workflow 用自己的,loop 投影出同形的一个。
+    ///
+    /// 一轮 loop 就是一条普通 workflow 输入——命名配置、调查限额与三个回调的
+    /// 形状完全一致,所以执行链只读这一种类型。间隔与单轮期限是调度事实,不在这
+    /// 份投影里。只在装配与每轮驱动起点各克隆一次(浅拷贝 Arc 与 Vec)。
+    pub fn flow(&self) -> Option<WorkflowChannel> {
+        match self {
+            Self::Workflow(channel) => Some(channel.clone()),
+            Self::Loop(channel) => Some(channel.as_workflow()),
+            _ => None,
+        }
+    }
+
+    /// channel 声明的委派目标;generation 与 loop 没有。
+    ///
+    /// interactive 挂在主 conversation 上,workflow 挂在它的调查上,两者同形,
+    /// 因此装配与访问按这一个入口读(见各 kind 的 `delegation` 字段)。
+    pub fn delegation(&self) -> Option<&super::delegation::Delegation> {
+        match self {
+            Self::Interactive(channel) => channel.delegation.as_ref(),
+            Self::Workflow(channel) => channel.delegation(),
+            Self::Generation(_) | Self::Loop(_) => None,
+        }
+    }
+
+    /// channel 级采样模型键;流程 kind 的模型在各命名配置里,因此没有。
+    pub fn model(&self) -> Option<&str> {
+        match self {
+            Self::Generation(channel) => Some(&channel.model),
+            Self::Interactive(channel) => Some(&channel.model),
+            Self::Workflow(_) | Self::Loop(_) => None,
+        }
+    }
+
+    /// channel 级声明指令;流程 kind 没有(每条调查的前缀自带配置指令)。
+    pub fn instructions(&self) -> &str {
+        match self {
+            Self::Generation(channel) => &channel.instructions,
+            Self::Interactive(channel) => &channel.instructions,
+            Self::Workflow(_) | Self::Loop(_) => "",
+        }
+    }
+
+    pub fn max_output_tokens(&self) -> Option<u64> {
+        match self {
+            Self::Generation(channel) => channel.max_output_tokens,
+            Self::Interactive(channel) => channel.max_output_tokens,
+            Self::Workflow(_) | Self::Loop(_) => None,
+        }
+    }
+
+    /// 期限上限(毫秒)。generation/interactive 从每条输入接纳起算,loop 从
+    /// **每一轮**接纳起算;workflow 没有 channel 级期限。
+    pub fn timeout_ms(&self) -> Option<u64> {
+        match self {
+            Self::Generation(channel) => channel.timeout_ms,
+            Self::Interactive(channel) => channel.timeout_ms,
+            Self::Loop(channel) => channel.timeout_ms,
+            Self::Workflow(_) => None,
+        }
+    }
+
+    /// followUp 队列容量;只有 interactive 可声明。
+    pub fn max_queued_inputs(&self) -> Option<u64> {
+        match self {
+            Self::Generation(_) | Self::Workflow(_) | Self::Loop(_) => None,
+            Self::Interactive(channel) => channel.max_queued_inputs,
+        }
+    }
+
+    /// 一个 turn(或一条调查)的工具调用上限;interactive 与流程 kind 可声明。
+    pub fn max_tool_calls(&self) -> Option<u64> {
+        match self {
+            Self::Generation(_) => None,
+            Self::Interactive(channel) => channel.max_tool_calls,
+            Self::Workflow(channel) => channel.max_tool_calls,
+            Self::Loop(channel) => channel.max_tool_calls,
+        }
+    }
+
+    /// 一条调查的模型轮次上限;流程 kind 可声明。
+    pub fn max_model_calls(&self) -> Option<u64> {
+        match self {
+            Self::Generation(_) | Self::Interactive(_) => None,
+            Self::Workflow(channel) => channel.max_model_calls,
+            Self::Loop(channel) => channel.max_model_calls,
+        }
+    }
+
+    /// 本 channel 声明的 channel 级用户工具名;缺省(或非 interactive)为空。
+    ///
+    /// 流程 kind 的工具在各命名配置里,装配时逐个解析,因此这里为空。
+    pub fn tool_names(&self) -> &[String] {
+        match self {
+            Self::Generation(_) | Self::Workflow(_) | Self::Loop(_) => &[],
+            Self::Interactive(channel) => channel.tools.as_deref().unwrap_or(&[]),
+        }
+    }
+
+    /// generation 的输出校验回调;流程 kind 的校验在 [`Channel::validate_output`]。
+    pub fn read_output(&self) -> Option<&ReadOutput> {
+        match self {
+            Self::Generation(channel) => channel.read_output.as_ref(),
+            Self::Interactive(_) | Self::Workflow(_) | Self::Loop(_) => None,
+        }
+    }
+}
+
+impl From<GenerationChannel> for Channel {
+    fn from(channel: GenerationChannel) -> Self {
+        Self::Generation(channel)
+    }
+}
+
+impl From<InteractiveChannel> for Channel {
+    fn from(channel: InteractiveChannel) -> Self {
+        Self::Interactive(channel)
+    }
+}
+
+impl From<WorkflowChannel> for Channel {
+    fn from(channel: WorkflowChannel) -> Self {
+        Self::Workflow(channel)
+    }
+}
+
+impl From<LoopChannel> for Channel {
+    fn from(channel: LoopChannel) -> Self {
+        Self::Loop(channel)
+    }
+}
+
+/// 按 kind 校验并冻结一份声明;装配路径用它把未校验的声明变成绑定。
+pub(crate) fn define_channel(channel: Channel) -> Result<Channel> {
+    match channel {
+        Channel::Generation(declared) => {
+            define_generation_channel(declared).map(Channel::Generation)
+        }
+        Channel::Interactive(declared) => {
+            define_interactive_channel(declared).map(Channel::Interactive)
+        }
+        Channel::Workflow(declared) => define_workflow_channel(declared).map(Channel::Workflow),
+        Channel::Loop(declared) => {
+            super::loop_channel::define_loop_channel(declared).map(Channel::Loop)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::{Channel, define_channel};
+    use crate::definitions::generation_channel::GenerationChannel;
+    use crate::definitions::interactive_channel::InteractiveChannel;
+    use crate::definitions::loop_channel::LoopChannel;
+    use crate::definitions::workflow_channel::{WorkflowChannel, WorkflowConfiguration};
+
+    fn generation() -> Channel {
+        Channel::Generation(GenerationChannel {
+            name: "gen".into(),
+            version: "1".into(),
+            model: "prov/text".into(),
+            instructions: "answer".into(),
+            ..Default::default()
+        })
+    }
+
+    fn interactive() -> Channel {
+        Channel::Interactive(InteractiveChannel {
+            name: "chat".into(),
+            version: "1".into(),
+            model: "prov/text".into(),
+            instructions: "chat".into(),
+            max_queued_inputs: Some(2),
+            ..Default::default()
+        })
+    }
+
+    fn configuration(name: &str) -> WorkflowConfiguration {
+        WorkflowConfiguration {
+            name: name.into(),
+            model: "prov/text".into(),
+            instructions: "Probe.".into(),
+            end: Some(json!({"type": "object"})),
+            ..Default::default()
+        }
+    }
+
+    fn workflow() -> Channel {
+        Channel::Workflow(WorkflowChannel {
+            name: "flow".into(),
+            version: "1".into(),
+            configurations: vec![configuration("probe")],
+            max_model_calls: None,
+            max_tool_calls: None,
+            initial: Arc::new(|content: &str| Ok(json!(content))),
+            advance: Arc::new(|_state, _context| Box::pin(async { Ok(()) })),
+            read_output: None,
+            delegation: None,
+        })
+    }
+
+    fn looped() -> Channel {
+        Channel::Loop(LoopChannel {
+            name: "tick".into(),
+            version: "1".into(),
+            interval_ms: 60_000,
+            configurations: vec![configuration("probe")],
+            timeout_ms: Some(120_000),
+            max_model_calls: Some(3),
+            max_tool_calls: None,
+            initial: Arc::new(|content: &str| Ok(json!(content))),
+            advance: Arc::new(|_state, _context| Box::pin(async { Ok(()) })),
+            read_output: Some(Arc::new(
+                |output: &Value, _state: &Value| Ok(output.clone()),
+            )),
+        })
+    }
+
+    use serde_json::Value;
+
+    #[test]
+    fn kinds_expose_their_own_declaration_fields() {
+        let generation = generation();
+        assert_eq!(
+            (generation.kind(), generation.is_interactive()),
+            ("generation", false)
+        );
+        assert_eq!(generation.max_queued_inputs(), None);
+        assert!(!generation.is_flow());
+        assert!(generation.flow().is_none());
+        let interactive = interactive();
+        assert_eq!(
+            (interactive.kind(), interactive.is_interactive()),
+            ("interactive", true)
+        );
+        assert_eq!(interactive.max_queued_inputs(), Some(2));
+        assert!(interactive.read_output().is_none());
+        let workflow = workflow();
+        assert_eq!(
+            (workflow.kind(), workflow.is_workflow()),
+            ("workflow", true)
+        );
+        assert!(!workflow.is_interactive() && !workflow.is_loop());
+        assert!(workflow.is_flow());
+        assert_eq!((workflow.model(), workflow.timeout_ms()), (None, None));
+        assert_eq!(workflow.tool_names(), &[] as &[String]);
+        assert!(workflow.workflow().is_some() && workflow.loop_channel().is_none());
+        assert!(workflow.read_output().is_none());
+        assert!(workflow.flow().is_some());
+    }
+
+    /// loop 与 workflow 走同一批流程访问器,间隔与单轮期限只在声明里多出来。
+    #[test]
+    fn a_loop_channel_reads_like_a_flow_and_keeps_its_interval() {
+        let looped = looped();
+        assert_eq!(looped.kind(), "loop");
+        assert!(looped.is_flow() && looped.is_loop());
+        assert!(!looped.is_interactive() && !looped.is_workflow());
+        assert_eq!(
+            (
+                looped.model(),
+                looped.instructions(),
+                looped.max_output_tokens()
+            ),
+            (None, "", None)
+        );
+        assert_eq!(
+            (
+                looped.timeout_ms(),
+                looped.max_model_calls(),
+                looped.max_tool_calls()
+            ),
+            (Some(120_000), Some(3), None)
+        );
+        assert_eq!(looped.max_queued_inputs(), None);
+        assert_eq!(looped.tool_names(), &[] as &[String]);
+        assert!(looped.delegation().is_none());
+        assert!(looped.workflow().is_none());
+        assert_eq!(looped.loop_channel().unwrap().interval_ms, 60_000);
+        // 投影带着同样的配置、限额与 read_output,不冒充 generation 的输出校验。
+        let flow = looped.flow().unwrap();
+        assert_eq!(
+            (
+                flow.kind(),
+                flow.name.as_str(),
+                flow.max_model_calls,
+                flow.max_tool_calls
+            ),
+            ("workflow", "tick", Some(3), None)
+        );
+        assert_eq!(flow.configurations.len(), 1);
+        assert!(flow.read_output.is_some());
+        assert!(looped.read_output().is_none());
+    }
+
+    #[test]
+    fn assembly_validation_dispatches_on_kind() {
+        let mut invalid = interactive();
+        if let Channel::Interactive(channel) = &mut invalid {
+            channel.max_queued_inputs = Some(0);
+        }
+        assert_eq!(
+            define_channel(invalid).err().map(|error| error.code),
+            Some("invalid-limits".to_owned())
+        );
+        let mut invalid = workflow();
+        if let Channel::Workflow(channel) = &mut invalid {
+            channel.configurations.clear();
+        }
+        assert_eq!(
+            define_channel(invalid).err().map(|error| error.code),
+            Some("invalid-channel".to_owned())
+        );
+        let mut invalid = looped();
+        if let Channel::Loop(channel) = &mut invalid {
+            channel.interval_ms = 0;
+        }
+        assert_eq!(
+            define_channel(invalid).err().map(|error| error.code),
+            Some("invalid-channel".to_owned())
+        );
+        assert!(define_channel(generation()).is_ok());
+        assert!(define_channel(interactive()).is_ok());
+        assert!(define_channel(workflow()).is_ok());
+        assert!(define_channel(looped()).is_ok());
+    }
+}

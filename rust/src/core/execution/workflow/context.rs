@@ -1,0 +1,358 @@
+//! WorkflowContext:宿主 `advance` 驱动的公开句柄。
+//!
+//! 一个句柄只属于它那一次 `advance` 调用:上下文关闭或输入已收尾后,任何
+//! 方法都以 `invalid-workflow-call` 拒绝。稳定 key 在整个 workflow 内寻址
+//! 直接请求与调查:已完成的条目按 key 找回而不是重新创建,未终态的调查被
+//! 复用。阶段进度与最终结果只经 [`WorkflowContext::save`] 与
+//! [`WorkflowContext::finish`] 提交。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::Value;
+
+use super::investigation::{self, Driven, Investigation};
+use crate::core::context::build_generation_messages;
+use crate::core::execution::{Carrier, Dispatch, attribution, dispatch, prepare, stop_text};
+use crate::core::model::{
+    Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt,
+};
+use crate::errors::{Error, Result};
+use crate::records::checkpoint;
+use crate::session::{ResolvedConfiguration, Session, Submission, deadline_of};
+use crate::util::{clone, expired};
+
+/// 一次 `advance` 调用面对的受限上下文。
+#[derive(Clone)]
+pub struct WorkflowContext {
+    session: Arc<Session>,
+    submission: Arc<Submission>,
+    record: Value,
+    closed: Arc<AtomicBool>,
+    changed: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl WorkflowContext {
+    pub(crate) fn new(
+        session: &Arc<Session>,
+        submission: &Arc<Submission>,
+        record: &Value,
+    ) -> Self {
+        Self {
+            session: Arc::clone(session),
+            submission: Arc::clone(submission),
+            record: clone(record),
+            closed: Arc::new(AtomicBool::new(false)),
+            changed: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 一次调用结束:之后这个句柄不再可用。
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// 本次调用是否提交了进度。
+    pub(crate) fn changed(&self) -> bool {
+        self.changed.load(Ordering::SeqCst)
+    }
+
+    /// 停止信号(取消或关闭)是否已在本次调用中生效:生效后不做收尾写入。
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// 一次直接的无工具采样;正文按稳定 key 缓存进检查点。
+    ///
+    /// 同一 key 的已完成请求直接返回原正文,不再采样。
+    pub async fn request(
+        &self,
+        key: &str,
+        configuration: &str,
+        material: Option<&str>,
+    ) -> Result<String> {
+        self.check()?;
+        stable_key(key)?;
+        let resolved = self.session.workflow_configuration(configuration)?;
+        if let Some(text) = self.session.cached_request(key) {
+            return Ok(text);
+        }
+        self.sample(key, &resolved, material.unwrap_or_default())
+            .await
+    }
+
+    /// 创建或复用稳定 key 命名的隔离调查,返回它的完成候选。
+    pub async fn investigate(
+        &self,
+        key: &str,
+        configuration: &str,
+        material: Option<&str>,
+    ) -> Result<Value> {
+        self.check()?;
+        stable_key(key)?;
+        let resolved = self.session.workflow_configuration(configuration)?;
+        if let Some(candidate) = self.session.completed_investigation(key) {
+            return Ok(candidate);
+        }
+        let carrier = self.carrier(key, resolved, material.unwrap_or_default())?;
+        match investigation::drive(&self.session, &self.submission, &self.record, &carrier).await {
+            Ok(Driven::Candidate(candidate)) => Ok(candidate),
+            Ok(Driven::Stopped) => {
+                self.stopped.store(true, Ordering::SeqCst);
+                Err(invalid())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 把一次阶段结果保存为下一个检查点 revision。
+    ///
+    /// 提交前复查停止、期限与执行授权:宿主停止、期限已过或撤权之后,本地
+    /// 成功不能再推进流程。
+    pub fn save(&self, value: Value) -> Result<()> {
+        self.admissible()?;
+        self.session
+            .commit_checkpoint(|workflow| checkpoint::with_saved(workflow, value))?;
+        self.changed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// 用流程状态校验最终输出,然后完成本 workflow 输入。
+    ///
+    /// 提交前复查与 [`WorkflowContext::save`] 相同:撤权之后的最终提交同样
+    /// 不发生。授权不明的 code 经驱动器映射为 blocked 而不是失败。
+    pub fn finish(&self, output: Value) -> Result<()> {
+        self.admissible()?;
+        let final_output = match self
+            .session
+            .flow()
+            .and_then(|channel| channel.read_output.clone())
+        {
+            Some(read_output) => {
+                let workflow = self
+                    .session
+                    .checkpoint()
+                    .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                read_output(&output, &clone(&workflow["state"]))?
+            }
+            None => output,
+        };
+        self.session
+            .complete_input(&self.submission, &self.request_id(), final_output)?;
+        self.changed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// 提交前的复查:句柄有效、期限未到、当前执行授权仍有效。
+    fn admissible(&self) -> Result<()> {
+        self.check()?;
+        if expired(deadline_of(&self.record).as_deref()) {
+            return Err(Error::deadline());
+        }
+        self.session.check("execute")
+    }
+
+    /// 按 callRef 投影一条已提交的调查工具调用。
+    ///
+    /// 读取先绑定本 submission 的工作树(`owned_call`),再向宿主发起一次带产出
+    /// 工具与其声明来源的 read 授权(`authorize_read`)。
+    pub fn tool_facts(&self, call_ref: &str) -> Result<Value> {
+        self.check()?;
+        let call = self.owned_call(call_ref)?;
+        self.authorize_read(&call)?;
+        let mut facts = serde_json::json!({
+            "callRef": call["callRef"],
+            "name": call["name"],
+            "status": call["status"],
+            "prepared": clone(&call["prepared"]),
+        });
+        if call.get("error").is_some_and(|error| !error.is_null()) {
+            facts["error"] = clone(&call["error"]);
+        }
+        Ok(facts)
+    }
+
+    /// 按 callRef 读回一条已提交调用的完整证据值(内联或 artifact)。
+    ///
+    /// 归属核对与证据形状先于授权:不属于本树或缺少证据的 callRef 都是
+    /// `invalid-workflow-call`,宿主不会被问到一个它无从裁决的读取。
+    pub fn read_tool_value(&self, call_ref: &str) -> Result<Value> {
+        self.check()?;
+        let call = self.owned_call(call_ref)?;
+        let evidence = call.get("evidence").ok_or_else(invalid)?;
+        self.authorize_read(&call)?;
+        crate::core::tool::evidence_value(evidence, &self.session.artifacts_dir())
+    }
+
+    /// 本 submission 工作树内的一条已提交调用;其他一律不可寻址。
+    ///
+    /// 判据与 Python `_owned_call` 同形:调用记录与它所属的 turn 记录都必须
+    /// 点名本输入的 requestId。归属核对发生在授权问询之前,因此别的输入或
+    /// 别的 session 的 callRef —— 无论形状多真、参数与证据是什么 —— 既不回
+    /// 内容也不产生一次授权问题,探测不到"存在但无权"。一条调查的委派 child
+    /// 在本输入下创建它的 turn(child turn 携带父输入的 requestId),所以父流程
+    /// 读到的是自己那棵树的调用,不是别人输入里的记录。
+    fn owned_call(&self, call_ref: &str) -> Result<Value> {
+        let request_id = self.request_id();
+        let call = self.session.call(call_ref).ok_or_else(invalid)?;
+        if call["requestId"].as_str() != Some(request_id.as_str()) {
+            return Err(invalid());
+        }
+        let turn = self
+            .session
+            .turn(call["turnId"].as_str().unwrap_or_default())
+            .ok_or_else(invalid)?;
+        if turn["requestId"].as_str() != Some(request_id.as_str()) {
+            return Err(invalid());
+        }
+        Ok(call)
+    }
+
+    /// 一次事实读取的授权描述:产出工具本身与它声明的材料来源。
+    ///
+    /// 复用派发授权那一个入口([`crate::core::tool::dispatch::authorize`]),
+    /// 因此宿主看到的是与逐次派发同形的 `tool`+`sources`:主体是该调用自己的
+    /// `name` 与已持久化的 prepared 快照,来源按本 session 的**全部可派发工具面**
+    /// 解析(调查与 child 用的配置工具可能不在主 channel 的声明里)。拒绝是
+    /// `forbidden` 403,当前无法确认是 `authorization-unavailable` 503。
+    fn authorize_read(&self, call: &Value) -> Result<()> {
+        let name = call["name"].as_str().unwrap_or_default();
+        let tool = serde_json::json!({"name": call["name"], "arguments": clone(&call["prepared"])});
+        crate::core::tool::dispatch::authorize(
+            &self.session,
+            "read",
+            tool,
+            &self.session.declared_sources(name),
+        )
+    }
+
+    /// 拒绝句柄关闭后或输入已收尾后的使用。
+    fn check(&self) -> Result<()> {
+        if self.closed.load(Ordering::SeqCst) || self.session.input_settled(&self.request_id()) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn request_id(&self) -> String {
+        self.record["requestId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// 复用活动调查,否则按配置创建一条新的。
+    fn carrier(
+        &self,
+        key: &str,
+        resolved: ResolvedConfiguration,
+        material: &str,
+    ) -> Result<Investigation> {
+        match investigation::restore(&self.session, key, resolved.clone())? {
+            Some(carrier) => Ok(carrier),
+            None => investigation::create(&self.session, &self.record, key, resolved, material),
+        }
+    }
+
+    /// 一次直接请求的采样与缓存提交。
+    ///
+    /// attempt 沿 generation 链登记:派发前先记 `pending`,终态在同一个日志
+    /// id 下补全;成功 attempt 与稳定 key 缓存同批提交,崩溃不能留下"日志已
+    /// 回答、下一阶段又重采样"的状态。
+    async fn sample(
+        &self,
+        key: &str,
+        resolved: &ResolvedConfiguration,
+        material: &str,
+    ) -> Result<String> {
+        let messages = build_generation_messages(&resolved.configuration.instructions, material);
+        let sampling = resolved.sampling();
+        let deadline = deadline_of(&self.record);
+        // 直接请求不属于任何 conversation:归属只记业务输入。
+        let attribution = attribution(
+            &self.session,
+            Carrier::Direct,
+            &self.request_id(),
+            Purpose::Answer,
+        );
+        let (reference, request, secret) = prepare(
+            &self.session,
+            sampling,
+            &messages,
+            &[],
+            attribution,
+            deadline.as_deref(),
+        )?;
+        let pending = pending_attempt();
+        if !self
+            .session
+            .record_attempt(&self.request_id(), &reference, &pending)?
+        {
+            self.stopped.store(true, Ordering::SeqCst);
+            return Err(invalid());
+        }
+        let started = started_at(&pending);
+        match dispatch(
+            &self.session,
+            sampling,
+            &self.submission,
+            &request,
+            &secret,
+            deadline.as_deref(),
+        )
+        .await
+        {
+            Ok(Dispatch::Cancelled) => {
+                self.stopped.store(true, Ordering::SeqCst);
+                Err(invalid())
+            }
+            Ok(Dispatch::Result(result)) => {
+                let text = stop_text(&result)?;
+                let workflow = self
+                    .session
+                    .checkpoint()
+                    .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                self.session.commit_sample(
+                    &self.request_id(),
+                    &reference,
+                    succeeded_attempt(&result, started.as_deref()),
+                    checkpoint::with_request(&workflow, key, &text),
+                )?;
+                Ok(text)
+            }
+            Err(error) => {
+                self.session.record_attempt(
+                    &self.request_id(),
+                    &reference,
+                    &failed_attempt(&error.code, started.as_deref()),
+                )?;
+                Err(error)
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for WorkflowContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowContext")
+            .field("requestId", &self.record["requestId"])
+            .field("closed", &self.closed.load(Ordering::SeqCst))
+            .field("changed", &self.changed.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+/// 稳定 key 形状检查;它直接构成日志记录 id 的后半段。
+fn stable_key(key: &str) -> Result<()> {
+    if checkpoint::valid_key(key) {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+pub(crate) fn invalid() -> Error {
+    Error::new("invalid-workflow-call", 409)
+}

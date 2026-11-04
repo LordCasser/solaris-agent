@@ -1,0 +1,230 @@
+//! 等待依赖:唤醒、join、完成就绪与等待环检测。
+//!
+//! 活动等待从原未完成 ToolCall 的派发事实和当前 turn 派生,不新增持久依赖
+//! 账本;边是"谁在等谁":父 join 未收尾 child 是隐式边,已接纳的
+//! observe(wait) 是显式边。候选目标沿现有依赖可达调用方(含自身)即成环,
+//! 返回 `wait-deadlock`,不挂起也不停止目标。
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+use tokio::sync::watch;
+
+use super::{message, state};
+use crate::core::conversation::delegation::state::Entry;
+use crate::errors::{Error, Result};
+use crate::session::{Session, Submission, Target};
+
+/// 一次等待的结果:被唤醒后重读事实,或停止信号已生效。
+pub(crate) enum Wake {
+    Notified,
+    Stopped,
+}
+
+/// 唤醒全部等待方;事实由各等待点醒来后重读。
+pub(crate) fn notify(session: &Session) {
+    session.notify_waiters();
+}
+
+/// 订阅等待唤醒;一次阻塞等待的整个事实复核循环共用一个订阅。
+///
+/// 订阅必须先于第一次事实检查:唤醒信号是单调计数,任何在其后发生的终态
+/// 提交都会让 `changed()` 立即返回,完成与登记的竞争因此不丢失结果。
+pub(crate) fn subscribe(session: &Session) -> watch::Receiver<u64> {
+    session.wake_watch()
+}
+
+/// 等待下一次唤醒;期限到期按 `deadline` 失败,停止信号立即返回。
+///
+/// 唤醒只是通知:返回后调用方重新读取已提交事实。等待不占模型或外部
+/// 工具许可,也不创建独立等待任务。
+pub(crate) async fn wait(
+    wake: &mut watch::Receiver<u64>,
+    submission: &Submission,
+    deadline: Option<&str>,
+) -> Result<Wake> {
+    let notified = wake.changed();
+    tokio::pin!(notified);
+    tokio::select! {
+        changed = &mut notified => {
+            if changed.is_err() {
+                return Ok(Wake::Stopped);
+            }
+            Ok(Wake::Notified)
+        }
+        () = submission.cancelled() => Ok(Wake::Stopped),
+        _ = expire(deadline) => Err(Error::deadline()),
+    }
+}
+
+/// 期限计时;没有期限时永不到期。
+async fn expire(deadline: Option<&str>) {
+    match deadline {
+        Some(deadline) => {
+            let _ = tokio::time::sleep(crate::util::remaining(deadline)).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// 等待一个 turn 创建的全部 child 收尾;每次唤醒后重读事实。
+pub(crate) async fn join_children(
+    session: &Session,
+    submission: &Submission,
+    turn_id: &str,
+    deadline: Option<&str>,
+) -> Result<()> {
+    let mut wake = subscribe(session);
+    loop {
+        if !state::children_of(session, turn_id)
+            .iter()
+            .any(|key| working_child(session, key))
+        {
+            return Ok(());
+        }
+        match wait(&mut wake, submission, deadline).await? {
+            Wake::Notified => continue,
+            // 停止批已按取消闭合 child;完成路径交给已收尾守卫空转。
+            Wake::Stopped => return Ok(()),
+        }
+    }
+}
+
+/// 成功提交前的就绪检查:先消费已接纳消息,再 join 全部 child。
+///
+/// join 期间新接纳的消息留给下一轮判定:消息消费返回 true 时调用方继续
+/// 循环,完成由下一个模型轮次裁定。
+pub(crate) async fn ready_to_finish(
+    session: &Session,
+    submission: &Submission,
+    record: &Value,
+    target: Target<'_>,
+    turn_id: &str,
+) -> Result<bool> {
+    if message::consume(session, target, turn_id)? {
+        return Ok(false);
+    }
+    let deadline = record["deadlineAt"].as_str();
+    join_children(session, submission, turn_id, deadline).await?;
+    Ok(!message::consume(session, target, turn_id)?)
+}
+
+/// 当前依赖边:父 join 未收尾 child(隐式)+ 已接纳阻塞等待(显式)。
+fn edges(session: &Session) -> HashMap<String, Vec<String>> {
+    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+    let index = state::conversations(session);
+    for entry in &index {
+        let Some(parent_key) = entry.parent.as_deref() else {
+            continue;
+        };
+        let Some(parent) = index.iter().find(|item| item.key == parent_key) else {
+            continue;
+        };
+        if state::working(entry) && state::working(parent) {
+            edges
+                .entry(parent.key.clone())
+                .or_default()
+                .push(entry.key.clone());
+        }
+    }
+    for entry in &index {
+        wait_edges(session, &index, &mut edges, entry);
+    }
+    edges
+}
+
+/// 一条对话的显式等待边:它挂起的 observe(wait) 所指向的未终结目标。
+fn wait_edges(
+    session: &Session,
+    index: &[Entry],
+    edges: &mut HashMap<String, Vec<String>>,
+    entry: &Entry,
+) {
+    let Some(turn_id) = entry.turn_id.as_deref() else {
+        return;
+    };
+    let target = state::target_of(entry);
+    let Some(call) = state::suspended_wait(session, target, turn_id) else {
+        return;
+    };
+    let Ok(arguments) =
+        serde_json::from_str::<Value>(call["rawArguments"].as_str().unwrap_or_default())
+    else {
+        return;
+    };
+    let mut ids: Vec<String> = Vec::new();
+    match arguments["conversationIds"].as_array() {
+        Some(explicit) => {
+            for identity in explicit {
+                if let Some(text) = identity.as_str() {
+                    ids.push(text.to_owned());
+                }
+            }
+        }
+        // 省略 ids:等自己的全部直接 child。
+        None => {
+            for key in state::children_of(session, turn_id) {
+                if let Some(child) = session.lock().child(&key) {
+                    ids.push(
+                        child.conversation["conversationId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+    }
+    for identity in ids {
+        if let Some(target_entry) = state::find(index, &identity)
+            && state::working(target_entry)
+        {
+            edges
+                .entry(entry.key.clone())
+                .or_default()
+                .push(target_entry.key.clone());
+        }
+    }
+}
+
+/// 第一个沿现有依赖可达调用方的候选目标;没有则为 None。
+pub(crate) fn deadlock_target(
+    session: &Session,
+    caller: &Entry,
+    targets: &[Entry],
+) -> Option<Entry> {
+    let graph = edges(session);
+    for target in targets {
+        if reaches(&graph, &target.key, &caller.key) {
+            return Some(target.clone());
+        }
+    }
+    None
+}
+
+/// 依赖图上 start 是否可达 goal。
+fn reaches(edges: &HashMap<String, Vec<String>>, start: &str, goal: &str) -> bool {
+    let mut pending = vec![start.to_owned()];
+    let mut seen = Vec::new();
+    while let Some(node) = pending.pop() {
+        if node == goal {
+            return true;
+        }
+        if seen.contains(&node) {
+            continue;
+        }
+        seen.push(node.clone());
+        if let Some(next) = edges.get(&node) {
+            pending.extend(next.iter().cloned());
+        }
+    }
+    false
+}
+
+/// 一个 child 是否仍未收尾。
+fn working_child(session: &Session, key: &str) -> bool {
+    session
+        .lock()
+        .child(key)
+        .is_some_and(|child| child.conversation["status"] == "working")
+}

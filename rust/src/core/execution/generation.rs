@@ -1,0 +1,93 @@
+//! generation 执行策略:围栏基线 + 单次采样 + 输出校验。
+//!
+//! 不创建 conversation/turn:一次提交就是一次独立采样,终态交回 session。
+
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use super::{
+    Carrier, Dispatch, attribution, channel_sampling, dispatch, expiry_first, prepare, stop_text,
+};
+use crate::core::context::build_generation_messages;
+use crate::core::model::{
+    Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt,
+};
+use crate::errors::Result;
+use crate::session::{Session, Submission, deadline_of};
+
+/// 把一条已接纳 generation 输入推进到已持久化终态。
+///
+/// 无论成功、失败还是意外 panic,等待方都必须拿到终态:终态收尾由
+/// session 驱动器的护栏负责,这里只上报原因。
+pub(crate) async fn run_generation(
+    session: &Arc<Session>,
+    submission: &Submission,
+    record: &Value,
+) -> Result<()> {
+    let content = record["content"].as_str().unwrap_or_default();
+    let deadline = deadline_of(record);
+    let messages = build_generation_messages(session.channel().instructions(), content);
+    let bounded = |error| expiry_first(deadline.as_deref(), error);
+    let sampling = channel_sampling(session)?;
+    // generation 输入没有 turn 也没有 conversation:归属只记业务输入。
+    let attribution = attribution(
+        session,
+        Carrier::Direct,
+        &submission.request_id,
+        Purpose::Answer,
+    );
+    let (reference, request, secret) = prepare(
+        session,
+        sampling,
+        &messages,
+        &[],
+        attribution,
+        deadline.as_deref(),
+    )?;
+    // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
+    let pending = pending_attempt();
+    if !session.record_attempt(&submission.request_id, &reference, &pending)? {
+        return Ok(());
+    }
+    let started = started_at(&pending);
+    match dispatch(
+        session,
+        sampling,
+        submission,
+        &request,
+        &secret,
+        deadline.as_deref(),
+    )
+    .await
+    {
+        Ok(Dispatch::Cancelled) => Ok(()),
+        Ok(Dispatch::Result(result)) => {
+            session.record_attempt(
+                &submission.request_id,
+                &reference,
+                &succeeded_attempt(&result, started.as_deref()),
+            )?;
+            let output = validated_output(session, &result, content).map_err(bounded)?;
+            session.complete_input(submission, &submission.request_id, output)
+        }
+        Err(error) => {
+            let error = bounded(error);
+            session.record_attempt(
+                &submission.request_id,
+                &reference,
+                &failed_attempt(&error.code, started.as_deref()),
+            )?;
+            Err(error)
+        }
+    }
+}
+
+/// 施加完成合同与声明的输出校验;失败按原 code 上抛。
+fn validated_output(session: &Session, result: &Value, content: &str) -> Result<Value> {
+    let text = stop_text(result)?;
+    let Some(read_output) = session.channel().read_output() else {
+        return Ok(Value::String(text.to_owned()));
+    };
+    read_output(&text, &Value::String(content.to_owned()))
+}

@@ -1,0 +1,45 @@
+/** Coordination dispatch: validate one call, then route it to its handler.
+
+    Failures of the tool contract become one failed receipt through the
+    shared batch flow (the caller of `runCoordination` throws onward); only
+    facts that belong to the whole input — a deadline, an undecided
+    authorization, a failing journal — propagate past this boundary. */
+import { ServiceError } from '../../../errors/serviceError.js';
+import type { Change } from '../../../storage/journal.js';
+import type { ToolCallEntry } from '../conversation.js';
+import { COORDINATION_TOOLS, prepareArguments } from './specs.js';
+import type { Caller, DelegationState } from './state.js';
+import { createChild } from './child.js';
+import { runObserve } from './observe.js';
+import { runCancel } from './cancel.js';
+import { runMessage } from './message.js';
+
+/** What one coordination handler hands back to the tool batch. */
+export type CoordinationOutcome = {
+  value: unknown;
+  prepared: unknown;
+  staged: Change[];
+  /** Runs once the receipt batch is durable (the child drive start). */
+  start?: () => void;
+};
+
+/** Prepare and run one coordination system call inside its caller. */
+export async function runCoordination(state: DelegationState, caller: Caller, entry: ToolCallEntry): Promise<CoordinationOutcome> {
+  const spec = COORDINATION_TOOLS.get(entry.name);
+  if (spec === undefined) throw new ServiceError('internal-error', 500);
+  const prepared = prepareArguments(spec, entry.arguments);
+  if (entry.name === 'conversation_create') {
+    const created = createChild(state, caller, prepared);
+    return { value: created.value, prepared, staged: created.staged, ...(created.start === undefined ? {} : { start: created.start }) };
+  }
+  if (entry.name === 'conversation_observe') {
+    return { value: await runObserve(state, caller, entry, prepared), prepared, staged: [] };
+  }
+  if (entry.name === 'conversation_cancel') {
+    return { value: await runCancel(state, caller, prepared), prepared, staged: [] };
+  }
+  // A send stages its inbox fact: it commits with the accepted receipt.
+  const staged: Change[] = [];
+  const value = await runMessage(state, caller, entry, prepared, staged);
+  return { value, prepared, staged };
+}

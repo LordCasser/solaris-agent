@@ -1,20 +1,32 @@
 # TypeScript 实现规格
 
-根目录 [OpenSpec](../../openspec/) 是功能、接口及可观察行为的共同合同。本目录只规定 TypeScript/Node.js 如何承接这些合同，不能用语言实现细节扩大或收窄共同语义。
+本目录回答共享行为在 TypeScript/Node.js 中**怎样实现**:存储引擎与提交顺序、事件循环与生命周期边界、模型协议适配、错误映射、依赖与打包边界、记录解释层与模块落点。共同功能、公开 HTTP 资源与字段、幂等、授权、停止、冻结请求及恢复语义由[根 OpenSpec](../../openspec/specs/)规定;语言层通过链接引用根合同,不复制一套行为规格,也不得借本地约束改变外部语义(冲突时以根行为为准并修正本层)。
 
-- [native-runtime](specs/native-runtime/spec.md)：ESM 与结构类型、Promise/AbortSignal、Node 文件提交、协议与工具边界。
-- [架构细节](../docs/architecture.md)：真实模块、当前采用机制和待办债务。
-- [开发与验证](../docs/development.md)：装配、执行命令及已有验证证据。
+| 层次 | 保存什么 | 不在此层决定什么 |
+|---|---|---|
+| 根 [`openspec/`](../../openspec/) | 三语言共同功能、公开 HTTP/SSE 合同与可观察执行语义 | SDK 方法拼写、类与模块结构、并发原语、依赖、内部日志编码 |
+| 本目录 | TypeScript 的实现约束、失败边界与模块落点 | 另定义一套公开行为或验收结论 |
 
-改变共同功能或可观察语义时先修改根共同 change/spec，再补本目录受到影响的实现约束与语言文档；三语言任务和验收记录仍在根 change 及[实现矩阵](../../docs/implementation-matrix.md)维护。只涉及 TypeScript 内部结构、SDK 拼写或日志编码的 change 可在本层独立维护，不要求其他语言采用相同模块或编码；本层不得改变共同语义。这里不复制根 change 的 tasks，也不改写历史验收勾选。
+## 当前内容
 
-在 `typescript/` 中运行 `openspec validate --specs --strict` 校验本层规格。格式校验不代表运行时测试或跨语言验收通过。
+- [native-runtime](specs/native-runtime/spec.md):唯一实现能力规格,覆盖声明与回调分离、包根导出面与服务句柄、宿主回调的同步/Promise 边界、工具注册与上限、目录身份与冻结请求、单事件循环与同步提交、Journal 批次落盘与 fsync 确认、node:sqlite 卷独占锁、关闭顺序、session 绑定与显式恢复、委派载体与同树等待、调查候选与 end 纠正、工具事实归属、参数与证据唯一副本、协议正文/推理分离、模型协议适配与 Chat Completions 发送分类、attempt 计量与混键裁决、surface 纯投影、timeline 记录与派生索引、压缩纯规则、提示词资产分发、错误映射、时间戳(A2)与打包依赖边界。
+- `changes/`:语言层 change 存放位置,当前为空。
 
-本语言的独立变更：
+`specs/` 描述当前实际状态,每条约束都以 `typescript/src/` 中现有模块为落点;实现变化时同步更新对应条款,不保留过时叙述。`changes/` 只记录**只改变 TypeScript 内部结构或依赖、不改变共同语义**的变更;一旦涉及公开字段、恢复、停止或授权语义,先在根 `openspec/changes/` 立项,再在此登记链接实现与失败/恢复验证。
 
-- [可选 MCP 子路径](changes/archive/2026-10-26-make-mcp-optional/proposal.md)已实现并归档，[验证证据](changes/archive/2026-10-26-make-mcp-optional/design.md#2026-10-26-执行证据)包含真实打包消费与运行时回归。
-- [官方模型 SDK 评估](changes/archive/2026-10-26-evaluate-official-model-sdk/proposal.md)已完成并归档，结论是保留当前 fetch/SSE；33 组受控对照和独立交叉审查通过，替换前的单次发送保真约束已进入当前规格。
-- [core 职责拆分](changes/archive/2026-10-26-separate-core-runtime-concerns/proposal.md)已实现并归档，唯一持久记录校验与活动执行状态分离；本地回归、打包消费者、独立源码审查与共同 HTTP/SSE、SIGKILL 验证通过，共同验收见[根实现矩阵](../../docs/implementation-matrix.md)。
+## 范围边界
 
-- [Timeline 原生实现](changes/archive/2026-10-27-implement-timeline-branches/proposal.md)已实现、共同验收并归档，约束已合入 native-runtime；受控回归和实际 tarball 消费见语言开发记录。
-- [D-J01 候选与校验优化](changes/archive/2026-10-27-optimize-journal-candidate-validation/proposal.md)已实现、对抗审查并完成共同验收后归档；原生成本与计划生命周期见语言 Journal 文档。
+重写后的包是进程内 SDK:HTTP/SSE 交付、认证、观察流与部署归使用方,`typescript/` 无 http/skill/adapters 目录,也没有 MCP 子路径或 optional peer 依赖,本目录不为它们规定实现约束。根合同已规定而当前尚未实现的能力(configuration 选择器与 skills、context 预算查询、session metadata 与删除、channel rebind 与实现身份 hash、rewind/safePoints/continuation 与分支读路径、watch/activity/usage 的 session 接线、冻结请求的执行归属 `purpose`/`owner`、压缩触发与采用提交)没有 TypeScript 实现落点,因此不在语言层规格登记;缺口与逐语言状态见[实现矩阵](../../docs/implementation-matrix.md)与根 [OpenSpec 入口](../../openspec/README.md),语言层规格通过不代表共同能力已交付。
+
+模块职责、文件清单与开发细节见[语言包 README](../README.md)和[源码入口](../src/README.md);行为依据见[多语言 SDK 边界](../../openspec/specs/multilanguage-sdk/spec.md)与[会话服务](../../openspec/specs/session-service/spec.md)。
+
+## 校验
+
+结构校验在语言层独立执行,不导入复制的根规格:
+
+```sh
+cd typescript
+openspec validate --specs --strict --no-interactive
+```
+
+文档校验只检查规格结构;运行时验证使用语言开发入口(`cd typescript && npm test`,Node 24+)。语言局部通过不表示三语言完成,也不改写历史归档的验收结论。

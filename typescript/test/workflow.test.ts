@@ -1,313 +1,1132 @@
-import test from 'node:test';
+/** F6 workflow channel: checkpoints, investigations, direct requests, recovery. */
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readFile, writeFile } from 'node:fs/promises';
-import { defineTool, ModelError, defineWorkflowChannel } from '../src/index.js';
-import type { ProviderProtocol, ModelPayload, WorkflowContext } from '../src/index.js';
-import { setup, workflow, owner, protocol, query, provider, role, values, deferred, until, endResult } from './workflow-fixture.js';
-import { readHistory } from '../src/history.js';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
-test('fixed workflow adopts a closed investigation and persists only program progress',async t=>{
-  let executions=0;
-  const tool=defineTool({...query(),execute:()=>{executions++;return {data:'evidence'};}});
-  const f=await setup(t,{registeredTools:[tool]});const s=await f.create();
-  const receipt=await s.submit({branchId:'main',requestId:'case',content:'investigate 42'});
-  const observed=[];for await(const e of s.watch({requestId:'case'}))observed.push(e);
-  assert.deepEqual(await receipt.wait(),{status:'completed',output:{report:'validated report'}});
-  assert.equal(executions,1);assert.equal(JSON.stringify(observed).includes('private investigation text'),false);
-  assert.deepEqual((await s.findInput('case'))?.progress.details,{total:2,completed:1,conclusion:'evidence-based conclusion'});
-  await assert.rejects(s.submit({branchId:'main',requestId:'second',content:'new'}),/input-limit/);
-  assert.equal((await s.submit({branchId:'main',requestId:'case',content:'changed'})).created,false);
-  const records=await f.records(s.sessionId);const [c]=values(records,'conversation:');
-  assert.equal(values(records,'conversation:').length,1);assert.equal(c.input.turnId,c.turn.id);assert.equal(c.turn.terminal.status,'completed');
-  assert.equal(readHistory(records,{id:c.id,count:c.messageCount}).filter(m=>m.role==='tool').length,2);
-  assert.equal(values(records,'request:').length,3);
-  assert.equal(values(records,'call:')[0].attempts,1);
-});
+import { createAgentServer, defineTool, defineWorkflowChannel, ServiceError, WorkflowContext } from '../src/index.js';
+import type { DelegationInput } from '../src/definitions/delegation.js';
+import type { WorkflowChannel, WorkflowChannelInput, WorkflowProgress } from '../src/definitions/workflowChannel.js';
+import type { ToolDefinition } from '../src/definitions/tool.js';
+import type { ModelEvent, ModelRequest, ModelToolCall, ProviderProtocol } from '../src/llm/types.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { Session } from '../src/session/session.js';
+import { PROVIDER, PRINCIPAL, ScriptedProtocol } from './fakes.js';
+import type { ToolStep } from './fakes.js';
 
-test('tool failure details reach the model receipt and public ToolFact without argument leakage',async t=>{
-  const receiptsSeen:any[]=[];
-  const channel=defineWorkflowChannel<string,string,{}>({name:'investigation',version:'1',tools:[],limits:{timeoutMs:20_000},readOutput:text=>text,
-    execute:{configurations:{investigator:role},initial:()=>({}),async advance(_checkpoint,ctx){
-      const result=await ctx.investigate('step','investigator',ctx.input);
-      if(result.status==='working')return;
-      const facts=await ctx.toolFacts({investigationRef:result.ref});
-      await ctx.finish(JSON.stringify(facts.items));
-    }}});
-  const f=await setup(t,{channels:[channel],registeredTools:[defineTool(query())],protocol:{async *stream(request){
-    if(!request.payload.messages.some(message=>message.role==='tool')){yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'forged',name:'query',arguments:'{"caseId":"private-argument"}'}]};return;}
-    const receipt=JSON.parse(request.payload.messages.find(message=>message.role==='tool')!.content);receiptsSeen.push(receipt);
-    yield endResult('finished');
-  }}});
-  const session=await f.create();const result=await(await session.submit({branchId:'main',requestId:'details',content:'case'})).wait();
-  assert.equal(result.status,'completed');assert.equal(receiptsSeen.length,1);
-  const receipt=receiptsSeen[0];assert.equal(receipt.error.code,'tool-not-allowed');
-  assert.equal(receipt.error.details.constraint,'conversation-tools');assert.equal(receipt.error.details.tool,'query');
-  assert.equal(typeof receipt.error.details.conversationId,'string');assert.equal(typeof receipt.error.details.callRef,'string');
-  assert.equal(JSON.stringify(receipt.error.details).includes('private-argument'),false);
-  const facts=JSON.parse(result.output as string);const rejected=facts.find((fact:any)=>fact.name==='query');
-  assert.equal(rejected.code,'tool-not-allowed');assert.deepEqual(rejected.details,receipt.error.details);
-  assert.equal(rejected.outcome,'not-executed');
-});
+type JournalLine = { version: number; seq: number; changes: { id: string; value: Record<string, unknown> }[] };
 
-test('a serial batch pairs disallowed names and malformed or unauthorized arguments without execution',async t=>{
-  let executions=0,active=0,peak=0;const order:string[]=[];
-  const tool=defineTool({...query(),execute:async args=>{active++;peak=Math.max(peak,active);order.push(args.caseId);await delay(5);executions++;active--;return {data:'evidence'};}});
-  const p:ProviderProtocol={async *stream(r,s){
-    if(r.payload.tools&&!r.payload.messages.some(m=>m.role==='tool'))yield {type:'result',text:'',stop:'tools',toolCalls:[
-      {id:'a',name:'missing',arguments:'{}'}, {id:'b',name:'query',arguments:'{"caseId":4}'},
-      {id:'c',name:'query',arguments:'{"caseId":"denied"}'}, {id:'d',name:'query',arguments:'{"caseId":"one"}'}, {id:'e',name:'query',arguments:'{"caseId":"two"}'},
-    ]};else yield* protocol.stream(r,s);
-  }};
-  const f=await setup(t,{registeredTools:[tool],protocol:p,authorize:a=>!(a.action==='tool'&&a.tool?.arguments&&(a.tool.arguments as any).caseId==='denied')});
-  const session=await f.create();assert.equal((await(await session.submit({branchId:'main',requestId:'q',content:'x'})).wait()).status,'completed');
-  assert.equal(executions,2);assert.equal(peak,1);assert.deepEqual(order,['one','two']);
-  const calls=values(await f.records(session.sessionId),'call:');assert.equal(calls.length,6);
-  assert.deepEqual(calls.map(c=>c.outcome),['failed','failed','failed','completed','completed','completed']);assert.ok(calls.every(c=>c.message));
-});
+type Recorded = Record<string, unknown>;
 
-test('cancellation closes a non-cooperative tool; its late result cannot publish evidence or progress',async t=>{
-  const started=deferred(),release=deferred();
-  const f=await setup(t,{registeredTools:[defineTool({...query(),execute:async()=>{started.resolve();await release.promise;return {data:'late secret'};}})]});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});await started.promise;
-  assert.equal((await s.abort({branchId:'main'})).status,'cancelled');
-  const before=await f.records(s.sessionId),call=values(before,'call:')[0];
-  assert.equal(call.outcome,'cancelled');assert.match(call.message,/outcome unknown/);
-  release.resolve();await delay(20);assert.deepEqual(await f.records(s.sessionId),before);
-  assert.deepEqual((await s.findInput('q'))?.progress.details,{total:2,completed:0});
-  assert.equal(values(before,'conversation:')[0].turn.terminal.status,'cancelled');
-});
+type Harness = { server: AgentServer; dataDir: string; session: Session };
 
-test('an answered child is not a public stage if cancellation wins before adoption; stale context stays unusable',async t=>{
-  const answered=deferred(),release=deferred();let stale:WorkflowContext<any,any>|undefined;
-  const f=await setup(t,{channels:[workflow({beforeAdopt:async ctx=>{stale=ctx;answered.resolve();await release.promise;}})]});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});await answered.promise;
-  await s.abort({branchId:'main'});release.resolve();await delay(5);
-  await assert.rejects(stale!.save({phase:'report',conclusion:'late'}),/stale-invocation/);
-  assert.deepEqual((await s.findInput('q'))?.progress.details,{total:2,completed:0});
-  assert.equal(values(await f.records(s.sessionId),'conversation:')[0].turn.terminal.status,'completed');
-});
+const END_SCHEMA = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
+const FETCH_SCHEMA = { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] };
 
-test('unknown authorization after saved evidence blocks; restoration formats evidence without calling the tool again',async t=>{
-  let authorization:boolean|'unknown'=true,calls=0;
-  const tool=defineTool({...query(),execute:()=>{calls++;return {data:'saved evidence'};}});
-  const f=await setup(t,{registeredTools:[tool],authorize:async a=>{
-    if(a.action==='tool'&&a.tool?.arguments&&calls)authorization='unknown';
-    return a.action==='execute'||a.action==='tool'?authorization:true;
-  }});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});
-  await until(async()=> (await s.findInput('q'))?.status==='blocked');
-  const before=values(await f.records(s.sessionId),'call:')[0];assert.equal(before.evidence.data,'saved evidence');assert.equal(before.outcome,undefined);
-  await f.core.close();
-  const restored=await f.open({authorize:()=>true});const handle=await restored.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
-  await handle.resume();assert.equal((await handle.submission('q').wait()).status,'completed');assert.equal(calls,1);
-});
+/** Offsets of every key a phase saw, for asserting the checkpoint progression. */
+function call(name: string, args: string): ModelToolCall {
+  return { id: `c_${name}_${args}`, name, arguments: args };
+}
 
-test('saved stage progress is readable without the old implementation, and generic cancellation closes it',async t=>{
-  const stage=deferred();
-  const f=await setup(t,{channels:[workflow({report:async()=>{stage.resolve();await new Promise(()=>{});}})]});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});await stage.promise;await f.core.close();
-  const restored=await f.open({channels:[],registeredTools:[],providers:[],implementationHashes:{}});
-  const handle=await restored.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});await handle.resume();
-  const input=await handle.findInput('q');assert.equal(input?.status,'blocked');assert.deepEqual(input?.progress.details,{total:2,completed:1,conclusion:'evidence-based conclusion'});
-  assert.equal((await handle.abort({branchId:'main'})).status,'cancelled');
-});
-
-test('budget and provider context overflow preserve paired history and do not resample',async t=>{
-  for(const mode of ['local','provider'] as const){
-    let requests=0;
-    const f=await setup(t,{providers:[{...provider,models:[{id:'text',contextTokens:mode==='local'?2100:16_384,maxOutputTokens:1024}]}],registeredTools:[defineTool({...query(),execute:()=>({data:'x'.repeat(6000)})})],protocol:{async *stream(r,s){requests++;if(mode==='provider'&&requests===2)throw new ModelError('context-overflow');yield* protocol.stream(r,s);}}});
-    const session=await f.create();const result=await(await session.submit({branchId:'main',requestId:'q',content:'x'})).wait();
-    assert.deepEqual(result,{status:'failed',code:'context-budget'});assert.equal(requests,mode==='local'?1:2);
-    const records=await f.records(session.sessionId);assert.equal(values(records,'call:')[0].outcome,'completed');assert.equal(values(records,'conversation:')[0].turn.terminal.status,'failed');
-  }
-});
-
-test('tool schema wire wrappers count toward the context budget before sampling',async t=>{
-  const tools=Array.from({length:50},(_,i)=>defineTool({...query(),name:`query${i}`}));
-  const names=tools.map(tool=>tool.name);
-  let payload:ModelPayload|undefined;
-  const probe=await setup(t,{channels:[workflow({tools:names})],registeredTools:tools,protocol:{async *stream(r){
-    if(r.payload.tools)payload=r.payload;
-    if(r.payload.tools?.length)yield endResult('conclusion');else yield {type:'result',text:'report',stop:'stop'};
-  }}});
-  const first=await probe.create();assert.equal((await(await first.submit({branchId:'main',requestId:'q',content:'x'})).wait()).status,'completed');
-  assert.ok(payload);
-  // This budget fits the internal representation but not the protocol's function wrappers.
-  const budget=Math.ceil(Buffer.byteLength(JSON.stringify({messages:payload.messages,tools:payload.tools}))/3)+1;
-  let sampled=0;
-  const f=await setup(t,{channels:[workflow({tools:names,limits:{headroomTokens:0}})],registeredTools:tools,
-    providers:[{...provider,models:[{id:'text',contextTokens:budget+payload.maxOutputTokens,maxOutputTokens:1024}]}],
-    protocol:{async *stream(){sampled++;yield endResult('conclusion');}},
+/** The standard fetch tool: records each dispatch and returns fixed data. */
+function fetchTool(executed: unknown[][] = []): ToolDefinition {
+  return defineTool({
+    name: 'fetch',
+    description: 'Fetch material.',
+    parameters: FETCH_SCHEMA,
+    execute: args => {
+      executed.push([args]);
+      return { data: 'D' };
+    },
   });
-  const session=await f.create();
-  assert.deepEqual(await(await session.submit({branchId:'main',requestId:'q',content:'x'})).wait(),{status:'failed',code:'context-budget'});
-  assert.equal(sampled,0);
+}
+
+function cleanup(t: TestContext, dataDir: string): AgentServer[] {
+  const servers: AgentServer[] = [];
+  t.after(async () => {
+    for (const server of servers) await server.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  return servers;
+}
+
+/** Build the standard two-configuration workflow channel. */
+function workflowChannel(assembly: Partial<WorkflowChannelInput> = {}): WorkflowChannel {
+  return defineWorkflowChannel({
+    name: 'flow',
+    version: '1',
+    execute: { configurations: {
+      probe: { model: 'prov/text', instructions: 'Probe.', tools: ['fetch'], end: END_SCHEMA },
+      ask: { model: 'prov/text', instructions: 'Ask.' },
+    } },
+    initial: content => JSON.parse(content) as unknown,
+    advance: () => undefined,
+    ...assembly,
+  });
+}
+
+function start(t: TestContext, protocol: ProviderProtocol, assembly: { channel?: WorkflowChannel; tools?: readonly ToolDefinition[]; authorize?: () => boolean } = {}): Harness {
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-workflow-'));
+  const servers = cleanup(t, dataDir);
+  const server = createAgentServer({
+    dataDir,
+    channels: [assembly.channel ?? workflowChannel()],
+    providers: [PROVIDER],
+    registeredTools: assembly.tools ?? [fetchTool()],
+    authorize: assembly.authorize ?? (() => true),
+    resolveCredential: () => 'secret',
+    protocol,
+  });
+  servers.push(server);
+  const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
+  return { server, dataDir, session };
+}
+
+function reopen(t: TestContext, dataDir: string, servers: AgentServer[], protocol: ProviderProtocol, sessionId: string, tools: readonly ToolDefinition[] = []): AgentServer {
+  const server = createAgentServer({
+    dataDir,
+    channels: [workflowChannel()],
+    providers: [PROVIDER],
+    registeredTools: tools,
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol,
+  });
+  servers.push(server);
+  return server;
+}
+
+function journalLines(dataDir: string, session: Session): JournalLine[] {
+  const text = readFileSync(join(dataDir, 'flow', `${session.sessionId}.jsonl`), 'utf8');
+  return text.trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine);
+}
+
+function values(lines: JournalLine[], id: string): Record<string, unknown>[] {
+  return lines.flatMap(line => line.changes).filter(change => change.id === id).map(change => change.value);
+}
+
+function entries(lines: JournalLine[], prefix: string): { id: string; value: Record<string, unknown> }[] {
+  return lines.flatMap(line => line.changes).filter(change => change.id.startsWith(prefix));
+}
+
+function isCode(error: unknown, code: string): boolean {
+  assert.ok(error instanceof ServiceError);
+  assert.equal(error.code, code);
+  return true;
+}
+
+test('two phases each save a checkpoint revision and finish validates the output', async t => {
+  const seen: Record<string, unknown>[] = [];
+  const channel = workflowChannel({
+    advance: (progress: WorkflowProgress, ctx) => {
+      seen.push(JSON.parse(JSON.stringify(progress.saved)) as Record<string, unknown>);
+      if (progress.saved['2'] === undefined) ctx.save({ phase: Object.keys(progress.saved).length + 1 });
+      else ctx.finish({ done: true });
+    },
+    readOutput: (output, state) => ({ output, question: (state as { question: string }).question }),
+  });
+  const { dataDir, session } = start(t, new ScriptedProtocol([]), { channel });
+  const submission = await session.submit('r1', '{"question":"q"}');
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: { output: { done: true }, question: 'q' } });
+  assert.deepEqual(seen, [{}, { 1: { phase: 1 } }, { 1: { phase: 1 }, 2: { phase: 2 } }]);
+  const revisions = values(journalLines(dataDir, session), 'workflow');
+  assert.equal(revisions.length, 3);
+  assert.deepEqual(revisions[0].state, { question: 'q' });
+  assert.deepEqual(revisions.at(-1)?.saved, { 1: { phase: 1 }, 2: { phase: 2 } });
+  assert.deepEqual(revisions.map(revision => revision.revision), [0, 1, 2]);
+  assert.equal(session.view().kind, 'workflow');
+  assert.equal(session.view().status, 'completed');
 });
 
-test('artifact reads retain resource read checks without requiring the source tool execution permission',async t=>{
-  for(const allowArtifact of [true,false]) {
-    let canExecute=true,executions=0,requests=0,resourceReads=0;
-    const f=await setup(t,{channels:[workflow({tools:['query','read_artifact']})],maxModelOutputBytes:256,
-      registeredTools:[defineTool({...query(),execute:()=>{executions++;return {data:'evidence'.repeat(100)};}})],
-      authorize:a=>{
-        if(a.action==='read'&&a.tool?.name==='query'){assert.deepEqual(a.tool.arguments,{caseId:'42'});resourceReads++;}
-        if(a.action==='tool'&&a.tool?.name==='query')return canExecute;
-        if(a.action==='tool'&&a.tool?.name==='read_artifact')return canExecute||allowArtifact;
-        return true;
-      },
-      protocol:{async *stream(r,s){
-        if(r.payload.tools&&++requests===2) {
-          canExecute=false;
-          const receipt=r.payload.messages.find(m=>m.role==='tool')!;
-          const artifactRef=/artifactRef=([a-f0-9-]+)/.exec(receipt.content)![1];
-          yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'page',name:'read_artifact',arguments:JSON.stringify({artifactRef,offset:0,maxBytes:120})}]};return;
-        }
-        yield* protocol.stream(r,s);
-      }},
-    });
-    const session=await f.create();assert.equal((await(await session.submit({branchId:'main',requestId:'q',content:'x'})).wait()).status,'completed');
-    const calls=values(await f.records(session.sessionId),'call:');
-    assert.equal(executions,1);assert.equal(calls[0].attempts,1);assert.ok(resourceReads>0);
-    assert.equal(calls[1].outcome,allowArtifact?'completed':'failed');
-    if(allowArtifact)assert.match(JSON.parse(calls[1].message).text,/evidence/);
-    else assert.match(calls[1].message,/tool-permission-denied/);
-  }
+test('investigate runs the full tool chain to a validated end candidate', async t => {
+  const executed: unknown[][] = [];
+  const callRefs: string[] = [];
+  const candidates: unknown[] = [];
+  const tool = defineTool({
+    name: 'fetch',
+    description: 'Fetch material.',
+    parameters: FETCH_SCHEMA,
+    execute: (args, context) => {
+      executed.push([args]);
+      callRefs.push(context.callRef);
+      return { data: 'D' };
+    },
+  });
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      const candidate = await ctx.investigate('lookup', 'probe', 'find the answer');
+      candidates.push(candidate);
+      const facts = ctx.toolFacts(callRefs[0]);
+      assert.equal(facts.name, 'fetch');
+      assert.equal(facts.status, 'succeeded');
+      assert.deepEqual(facts.prepared, { q: 'x' });
+      assert.deepEqual(ctx.readToolValue(callRefs[0]), { data: 'D' });
+      ctx.finish(candidate);
+    },
+  });
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call('fetch', '{"q":"x"}')] },
+    { toolCalls: [call('end', '{"answer":"found"}')] },
+  ]);
+  const { dataDir, session } = start(t, protocol, { channel, tools: [tool] });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'found' } });
+  assert.deepEqual(candidates, [{ answer: 'found' }]);
+  const conversations = values(journalLines(dataDir, session), 'conversation:investigation:lookup');
+  assert.equal(conversations[0].configuration, 'probe');
+  const opening = protocol.requests[0].payload.messages;
+  assert.deepEqual(opening.map(message => message.role), ['system', 'user']);
+  assert.ok(opening[0].content.includes('must call end'));
+  assert.equal(opening[1].content, 'find the answer');
+  assert.deepEqual(protocol.requests[0].payload.tools?.map(spec => spec.name), ['fetch', 'end', 'read_artifact']);
+  const endSpec = protocol.requests[0].payload.tools?.find(spec => spec.name === 'end');
+  assert.deepEqual(endSpec?.parameters, END_SCHEMA);
+  assert.deepEqual(executed, [[{ q: 'x' }]]);
+  // D1 分档:unsafe 工具在其主派发前先落一条 running 标记行,终态行随后
+  // 同 id 覆盖;断言读 call:<id> 的最新值(插入序即首次提交序)。
+  const calls = [...latest(journalLines(dataDir, session), 'call:').values()];
+  assert.deepEqual(calls.map(record => [record.name, record.status]), [['fetch', 'succeeded'], ['end', 'succeeded']]);
+  const final = values(journalLines(dataDir, session), 'workflow').at(-1) as Record<string, unknown>;
+  assert.deepEqual(final.investigations, {
+    lookup: { conversationKey: 'conversation:investigation:lookup', status: 'completed', candidate: { answer: 'found' } },
+  });
+  assert.throws(() => session.messages(), (error: unknown) => isCode(error, 'unsupported-capability'));
 });
 
-test('large evidence keeps its artifact reference even with a short formatter; bounded reads check scope and UTF-8',async t=>{
-  let reference='',requests=0;
-  const f=await setup(t,{channels:[workflow({tools:['query','read_artifact']})],maxModelOutputBytes:256,
-    registeredTools:[defineTool({...query(),execute:()=>({data:'中'.repeat(1000)}),toModel:()=> 'short summary'})],
-    protocol:{async *stream(r,s){
-      if(r.payload.tools&&++requests===2){
-        const message=r.payload.messages.find(m=>m.role==='tool')!;assert.ok(Buffer.byteLength(message.content)<=256);
-        reference=/artifactRef=([a-f0-9-]+)/.exec(message.content)![1];
-        yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'page',name:'read_artifact',arguments:JSON.stringify({artifactRef:reference,offset:0,maxBytes:120})}]};return;
+test('a stable key reuses the same investigation instead of re-creating it', async t => {
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      const first = await ctx.investigate('k', 'probe', 'material');
+      const second = await ctx.investigate('k', 'probe', 'different material');
+      assert.deepEqual(first, second);
+      ctx.finish(first);
+    },
+  });
+  const protocol = new ScriptedProtocol([{ toolCalls: [call('end', '{"answer":"same"}')] }]);
+  const { dataDir, session } = start(t, protocol, { channel, tools: [fetchTool()] });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'same' } });
+  assert.equal(protocol.calls, 1);
+  const ids = new Set(entries(journalLines(dataDir, session), 'conversation:investigation:').map(change => change.id));
+  assert.deepEqual(ids, new Set(['conversation:investigation:k']));
+  const final = values(journalLines(dataDir, session), 'workflow').at(-1) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(final.investigations as Record<string, unknown>), ['k']);
+});
+
+test('a direct request samples once without tools and caches its text', async t => {
+  const texts: string[] = [];
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      const text = await ctx.request('q1', 'ask', 'material');
+      texts.push(text);
+      assert.equal(await ctx.request('q1', 'ask', 'material'), text);
+      ctx.finish(text);
+    },
+  });
+  const protocol = new ScriptedProtocol([{ text: 'direct' }]);
+  const { dataDir, session } = start(t, protocol, { channel });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'completed', output: 'direct' });
+  assert.deepEqual(texts, ['direct']);
+  assert.equal(protocol.calls, 1);
+  const payload = protocol.requests[0].payload;
+  assert.equal(payload.tools, undefined);
+  assert.deepEqual(payload.messages.map(message => message.role), ['system', 'user']);
+  assert.equal(payload.messages[1].content, 'material');
+  const final = values(journalLines(dataDir, session), 'workflow').at(-1) as Record<string, unknown>;
+  assert.deepEqual(final.requests, { q1: { status: 'completed', text: 'direct' } });
+});
+
+test('a rejected finish output fails the input and keeps the saved phases', async t => {
+  const channel = workflowChannel({
+    advance: (progress: WorkflowProgress, ctx) => {
+      ctx.save({ phase: 1 });
+      ctx.finish({ answer: 'nope' });
+    },
+    readOutput: () => {
+      throw new Error('bad candidate');
+    },
+  });
+  const { dataDir, session } = start(t, new ScriptedProtocol([]), { channel });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'failed', code: 'invalid-output' });
+  const final = values(journalLines(dataDir, session), 'workflow').at(-1) as Record<string, unknown>;
+  assert.deepEqual(final.saved, { 1: { phase: 1 } });
+});
+
+test('recovery closes interrupted investigations and resumes advance from the checkpoint', async t => {
+  const blocker = Promise.withResolvers<void>();
+  const firstDispatch = Promise.withResolvers<void>();
+  const seen: Record<string, unknown>[] = [];
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      seen.push(JSON.parse(JSON.stringify(progress.saved)) as Record<string, unknown>);
+      const candidate = await ctx.investigate('k', 'probe', 'material');
+      ctx.finish(candidate);
+    },
+  });
+  let executed = 0;
+  const tool = defineTool({
+    name: 'fetch',
+    description: 'Fetch material.',
+    parameters: FETCH_SCHEMA,
+    execute: async () => {
+      executed += 1;
+      if (executed > 1) return { data: 'D' };
+      firstDispatch.resolve();
+      await blocker.promise;
+      return { data: 'D' };
+    },
+  });
+  const first = new ScriptedProtocol([{ toolCalls: [call('fetch', '{"q":"x"}')] }]);
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-workflow-'));
+  const servers = cleanup(t, dataDir);
+  const server = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [tool],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: first,
+  });
+  servers.push(server);
+  const sessionId = randomUUID();
+  const session = server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
+  await session.submit('r1', '{}');
+  await firstDispatch.promise;
+  await server.close();
+  const second = new ScriptedProtocol([
+    { toolCalls: [call('fetch', '{"q":"x"}')] },
+    { toolCalls: [call('end', '{"answer":"late"}')] },
+  ]);
+  const reopened = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [tool],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: second,
+  });
+  servers.push(reopened);
+  const restored = reopened.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
+  assert.equal(restored.view().status, 'accepted');
+  assert.equal(restored.recover(), true);
+  const resumed = await restored.submit('r1', '{}');
+  assert.deepEqual(await resumed.wait(), { status: 'completed', output: { answer: 'late' } });
+  assert.deepEqual(seen, [{}, {}]);
+  // P0-1:被打断的 fetch 已派发(execute 已运行),其外部结果不可确认,先落
+  // failed/result-unknown 记录再收尾,不表现为"从未发生";恢复把该调查以
+  // result-unknown 收尾并重建,新的 fetch 成功后才交付候选。D1 分档:被每次
+  // unsafe 派发的 running 标记行先于终态行落盘,断言读每条 record id 的最新值。
+  const calls = [...latest(journalLines(dataDir, restored), 'call:').values()].filter(record => record.name === 'fetch');
+  assert.deepEqual(calls.map(record => record.status), ['failed', 'succeeded']);
+  assert.deepEqual((calls[0].error as Record<string, unknown>).code, 'result-unknown');
+  const revisions = values(journalLines(dataDir, restored), 'workflow');
+  assert.deepEqual((revisions.find(revision => isFailedInvestigation(revision))?.investigations as Record<string, Record<string, unknown>>).k, {
+    conversationKey: 'conversation:investigation:k',
+    status: 'failed',
+    code: 'result-unknown',
+  });
+  const investigation = (revisions.at(-1)?.investigations as Record<string, Record<string, unknown>>).k;
+  assert.equal(investigation.status, 'completed');
+  assert.deepEqual(investigation.candidate, { answer: 'late' });
+});
+
+/** Whether one checkpoint revision records an interrupted investigation. */
+function isFailedInvestigation(revision: Record<string, unknown>): boolean {
+  const investigations = revision.investigations as Record<string, Record<string, unknown>> | undefined;
+  return investigations?.k?.status === 'failed';
+}
+
+test('recovery resumes from the last saved phase without re-running it', async t => {
+  const gate = Promise.withResolvers<void>();
+  const saved = Promise.withResolvers<void>();
+  const seen: Record<string, unknown>[] = [];
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      seen.push(JSON.parse(JSON.stringify(progress.saved)) as Record<string, unknown>);
+      if (progress.saved['1'] === undefined) {
+        ctx.save({ phase: 1 });
+        saved.resolve();
+        await gate.promise;
       }
-      yield* protocol.stream(r,s);
-    }},
+      ctx.finish({ resumed: true });
+    },
   });
-  const session=await f.create();assert.equal((await(await session.submit({branchId:'main',requestId:'q',content:'x'})).wait()).status,'completed');
-  const calls=values(await f.records(session.sessionId),'call:');assert.equal(calls[1].outcome,'completed');
-  assert.ok(Buffer.byteLength(calls[1].message)<=256);assert.equal(calls[1].message.includes('�'),false);
-  assert.equal((await readFile(join(f.dataDir,'investigation','sessions',session.sessionId,'artifacts',`${reference}.json`),'utf8')).length,1002);
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-workflow-'));
+  const servers = cleanup(t, dataDir);
+  const server = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [fetchTool()],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: new ScriptedProtocol([]),
+  });
+  servers.push(server);
+  const sessionId = randomUUID();
+  const session = server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
+  const submission = await session.submit('r1', '{}');
+  await saved.promise;
+  await server.close();
+  const reopened = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [fetchTool()],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: new ScriptedProtocol([]),
+  });
+  servers.push(reopened);
+  const restored = reopened.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
+  assert.equal(restored.view().status, 'accepted');
+  assert.equal(restored.recover(), true);
+  const resumed = await restored.submit('r1', '{}');
+  assert.deepEqual(await resumed.wait(), { status: 'completed', output: { resumed: true } });
+  assert.deepEqual(await submission.wait(), { status: 'failed', code: 'stop-unknown' });
+  assert.deepEqual(seen, [{}, { 1: { phase: 1 } }]);
 });
 
-test('tool deadlines prevent a late permission check from marking or dispatching a call',async t=>{
-  let checks=0,calls=0;const delayed=deferred(),release=deferred();
-  const f=await setup(t,{channels:[workflow({limits:{toolTimeoutMs:100}})],registeredTools:[defineTool({...query(),execute:()=>{calls++;return {data:'x'};}})],authorize:async a=>{
-    if(a.action==='tool'&&a.tool?.arguments&&++checks===3){delayed.resolve();await release.promise;}return true;
-  }});
-  const session=await f.create();const receipt=await session.submit({branchId:'main',requestId:'q',content:'x'});await delayed.promise;
-  assert.equal((await receipt.wait()).status,'completed');release.resolve();await delay(30);
-  const call=values(await f.records(session.sessionId),'call:')[0];assert.equal(calls,0);assert.equal(call.attempts,0);assert.equal(call.outcome,'failed');
+test('an advance error fails the input and keeps the saved phases', async t => {
+  const channel = workflowChannel({
+    advance: (progress: WorkflowProgress, ctx) => {
+      ctx.save({ phase: 1 });
+      throw new Error('host bug');
+    },
+  });
+  const { dataDir, session } = start(t, new ScriptedProtocol([]), { channel });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'failed', code: 'internal-error' });
+  const final = values(journalLines(dataDir, session), 'workflow').at(-1) as Record<string, unknown>;
+  assert.deepEqual(final.saved, { 1: { phase: 1 } });
 });
 
-test('failed result projection retains evidence and pairs an error without another action',async t=>{
-  let executions=0;
-  const f=await setup(t,{registeredTools:[defineTool({...query(),execute:()=>{executions++;return {data:'original'};},toModel:()=>{throw new Error('formatter');}})]});
-  const s=await f.create();await(await s.submit({branchId:'main',requestId:'q',content:'x'})).wait();
-  const call=values(await f.records(s.sessionId),'call:')[0];assert.equal(call.evidence.data,'original');assert.equal(call.outcome,'failed');assert.match(call.message,/tool-result-unavailable/);assert.equal(executions,1);
+test('an advance that persists nothing fails instead of looping forever', async t => {
+  const { session } = start(t, new ScriptedProtocol([]), { channel: workflowChannel({ advance: () => undefined }) });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'failed', code: 'workflow-no-progress' });
 });
 
-test('workflow keys cannot silently change role or material after restart',async t=>{
-  const waiting=deferred();
-  const f=await setup(t,{protocol:{async *stream(){waiting.resolve();await new Promise(()=>{});}}});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});await waiting.promise;await f.core.close();
-  const channel=workflow();const changed=defineWorkflowChannel({...(({kind,...rest})=>rest)(channel),execute:{...channel.execute,advance:async(_c,ctx)=>{await ctx.investigate('evidence.1','investigator','different');}}});
-  const restored=await f.open({channels:[changed],protocol});const h=await restored.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});await h.resume();
-  assert.deepEqual(await h.submission('q').wait(),{status:'failed',code:'workflow-key-conflict'});
+test('investigating without an end schema is rejected at the model call boundary', async t => {
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      await ctx.investigate('k', 'ask', 'material');
+    },
+  });
+  const { session } = start(t, new ScriptedProtocol([]), { channel });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'failed', code: 'missing-end-schema' });
 });
 
-test('cancellation before the first child request dispatch closes the atomic input and turn without sampling',async t=>{
-  const resolving=deferred();let requests=0;
-  const f=await setup(t,{resolveCredential:async()=>{resolving.resolve();return new Promise(()=>{});},protocol:{async *stream(r,s){requests++;yield* protocol.stream(r,s);}}});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});await resolving.promise;
-  assert.equal((await s.abort({branchId:'main'})).status,'cancelled');assert.equal(requests,0);
-  const records=await f.records(s.sessionId),[child]=values(records,'conversation:');
-  assert.equal(child.input.delivery,'included');assert.equal(child.input.turnId,child.turn.id);assert.equal(child.turn.terminal.status,'cancelled');
-  assert.equal(values(records,'attempt:').length,0);
+test('a plain text stop feeds the completion feedback back until end arrives', async t => {
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      ctx.finish(await ctx.investigate('k', 'probe', 'material'));
+    },
+  });
+  const protocol = new ScriptedProtocol([{ text: 'not done yet' }, { toolCalls: [call('end', '{"answer":"ok"}')] }]);
+  const { dataDir, session } = start(t, protocol, { channel, tools: [fetchTool()] });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'ok' } });
+  assert.equal(protocol.calls, 2);
+  const second = protocol.requests[1].payload.messages;
+  assert.deepEqual(second.map(message => message.role), ['system', 'user', 'assistant', 'user']);
+  assert.equal(second[2].content, 'not done yet');
+  assert.ok(second[3].content.includes('end was not called'));
 });
 
-test('revoked evidence sources stop adoption and remain required for reading after completion or restore',async t=>{
-  let permitted=true;
-  const reached=deferred(),release=deferred();
-  const f=await setup(t,{channels:[workflow({beforeAdopt:async()=>{reached.resolve();await release.promise;}})],authorize:a=>a.action==='cancel'||!a.sources.includes('cases')||permitted});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});await reached.promise;permitted=false;release.resolve();
-  await until(async()=> (await f.records(s.sessionId)).get('input').terminal?.code==='authorization-revoked');
-  await assert.rejects(s.findInput('q'),/forbidden/);assert.equal((await s.abort({branchId:'main'})).status,'failed');
-  permitted=true;await s.resume();assert.deepEqual(await s.submission('q').wait(),{status:'failed',code:'authorization-revoked'});
-  assert.deepEqual((await s.findInput('q'))?.progress.details,{total:2,completed:0});
+test('a mixed end batch is refused, then a lone end completes the investigation', async t => {
+  const executed: unknown[][] = [];
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      ctx.finish(await ctx.investigate('k', 'probe', 'material'));
+    },
+  });
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [call('fetch', '{"q":"x"}'), call('end', '{"answer":"early"}')] },
+    { toolCalls: [call('end', '{"answer":"late"}')] },
+  ]);
+  const { dataDir, session } = start(t, protocol, { channel, tools: [fetchTool(executed)] });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'late' } });
+  assert.deepEqual(executed, []);
+  const calls = entries(journalLines(dataDir, session), 'call:').map(change => change.value);
+  assert.deepEqual(calls.map(record => [record.name, record.status, (record.error as { code?: string } | undefined)?.code]), [
+    ['fetch', 'not-executed', 'invalid-batch'],
+    ['end', 'not-executed', 'invalid-batch'],
+    ['end', 'succeeded', undefined],
+  ]);
 });
 
-test('unassigned artifact references and corrupted artifact contents are rejected',async t=>{
-  for(const mode of ['unknown','corrupt'] as const){
-    const f=await setup(t,{channels:[workflow({tools:['query','read_artifact']})],maxModelOutputBytes:256,
-      registeredTools:[defineTool({...query(),execute:()=>({data:'x'.repeat(1000)})})],protocol:{async *stream(r,s){
-        const previous=r.payload.messages.filter(m=>m.role==='tool');
-        if(r.payload.tools&&previous.length===1){
-          let reference=/artifactRef=([a-f0-9-]+)/.exec(previous[0].content)![1];
-          if(mode==='unknown')reference='00000000-0000-4000-8000-000000000000';
-          else await writeFile(join(f.dataDir,'investigation','sessions',session.sessionId,'artifacts',`${reference}.json`),'changed');
-          yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'page',name:'read_artifact',arguments:JSON.stringify({artifactRef:reference,offset:0,maxBytes:100})}]};return;
-        }yield* protocol.stream(r,s);
-      }},
-    });
-    const session=await f.create();await(await session.submit({branchId:'main',requestId:'q',content:'x'})).wait();
-    const call=values(await f.records(session.sessionId),'call:')[1];assert.equal(call.outcome,'failed');assert.match(call.message,mode==='unknown'?/artifact-forbidden/:/artifact-corrupt/);
+test('workflow declarations and the public surface are validated', () => {
+  const advance = (): void => undefined;
+  assert.throws(() => defineWorkflowChannel({ name: 'flow', version: '1', execute: { configurations: {} }, initial: content => content, advance }), (error: unknown) => isCode(error, 'invalid-channel'));
+  assert.throws(() => defineWorkflowChannel({
+    name: 'flow',
+    version: '1',
+    execute: { configurations: { probe: { model: 'prov/text', instructions: 'x', end: { type: 'string' } } } },
+    initial: content => content,
+    advance,
+  }), (error: unknown) => isCode(error, 'invalid-channel'));
+  assert.throws(() => defineWorkflowChannel({
+    name: 'flow',
+    version: '1',
+    execute: { configurations: { ask: { model: 'prov/text', instructions: 'x' } } },
+    initial: content => content,
+    advance: 'nope' as unknown as () => void,
+  }), (error: unknown) => isCode(error, 'invalid-channel'));
+  assert.throws(() => defineWorkflowChannel({
+    name: 'flow',
+    version: '1',
+    execute: { configurations: { ask: { model: 'prov/text', instructions: 'x' } } },
+    initial: content => content,
+    advance,
+    readOutput: 'nope' as unknown as () => unknown,
+  }), (error: unknown) => isCode(error, 'invalid-read-output'));
+  assert.throws(() => defineWorkflowChannel({
+    name: 'bad name',
+    version: '1',
+    execute: { configurations: { ask: { model: 'prov/text', instructions: 'x' } } },
+    initial: content => content,
+    advance,
+  }), (error: unknown) => isCode(error, 'invalid-channel-id'));
+  const channel = workflowChannel();
+  assert.equal(channel.kind, 'workflow');
+  assert.deepEqual(Object.keys(channel.execute.configurations).sort(), ['ask', 'probe']);
+  assert.deepEqual(channel.execute.configurations.probe.tools, ['fetch']);
+  assert.equal(channel.execute.configurations.ask.end, undefined);
+  assert.equal(typeof WorkflowContext, 'function');
+});
+
+test('an unknown configuration name or tool is rejected before any model call', async t => {
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      await ctx.request('q', 'missing');
+    },
+  });
+  const { session } = start(t, new ScriptedProtocol([]), { channel });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'failed', code: 'invalid-workflow-call' });
+  const withUnknown = workflowChannel({
+    execute: { configurations: { ask: { model: 'prov/text', instructions: 'x', tools: ['nope'] } } },
+  });
+  assert.throws(() => createAgentServer({
+    dataDir: '.',
+    channels: [withUnknown],
+    providers: [PROVIDER],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+  }), (error: unknown) => isCode(error, 'invalid-channel'));
+});
+
+test('a stale context handle cannot persist a later phase', async t => {
+  const handles: WorkflowContext[] = [];
+  const channel = workflowChannel({
+    advance: (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      handles.push(ctx);
+      if (progress.saved['1'] === undefined) ctx.save({ phase: 1 });
+      else ctx.finish({ done: true });
+    },
+  });
+  const { session } = start(t, new ScriptedProtocol([]), { channel });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'completed', output: { done: true } });
+  assert.equal(handles.length, 2);
+  assert.throws(() => handles[0].save({ phase: 'stale' }), (error: unknown) => isCode(error, 'invalid-workflow-call'));
+  assert.throws(() => handles[0].finish({ done: false }), (error: unknown) => isCode(error, 'invalid-workflow-call'));
+});
+
+test('tool facts and values are bounded to committed calls of this workflow', async t => {
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      const candidate = await ctx.investigate('k', 'probe', 'material');
+      assert.throws(() => ctx.toolFacts('not-a-call'), (error: unknown) => isCode(error, 'invalid-workflow-call'));
+      assert.throws(() => ctx.readToolValue('not-a-call'), (error: unknown) => isCode(error, 'invalid-workflow-call'));
+      ctx.finish(candidate);
+    },
+  });
+  const protocol = new ScriptedProtocol([{ toolCalls: [call('end', '{"answer":"ok"}')] }]);
+  const { session } = start(t, protocol, { channel, tools: [fetchTool()] });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'ok' } });
+});
+
+test('an undecidable authorization during an investigation keeps the input blocked', async t => {
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      ctx.finish(await ctx.investigate('k', 'probe', 'material'));
+    },
+  });
+  const protocol = new ScriptedProtocol([{ toolCalls: [call('end', '{"answer":"ok"}')] }]);
+  let blocked = false;
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-workflow-'));
+  const servers = cleanup(t, dataDir);
+  const server = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [fetchTool()],
+    authorize: () => {
+      if (blocked) return undefined;
+      return true;
+    },
+    resolveCredential: () => 'secret',
+    protocol,
+  });
+  servers.push(server);
+  const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
+  blocked = true;
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'blocked', code: 'authorization-unavailable' });
+  blocked = false;
+  assert.equal(session.view().status, 'blocked');
+});
+test('a cancel during an investigation keeps the checkpoint and never publishes the phase', async t => {
+  const dispatched = Promise.withResolvers<void>();
+  const blocker = Promise.withResolvers<void>();
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      ctx.finish(await ctx.investigate('k', 'probe', 'material'));
+    },
+  });
+  const tool = defineTool({
+    name: 'fetch',
+    description: 'Fetch material.',
+    parameters: FETCH_SCHEMA,
+    execute: async () => {
+      dispatched.resolve();
+      await blocker.promise;
+      return { data: 'D' };
+    },
+  });
+  const protocol = new ScriptedProtocol([{ toolCalls: [call('fetch', '{"q":"x"}')] }]);
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-workflow-'));
+  const servers = cleanup(t, dataDir);
+  const server = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [tool],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol,
+  });
+  servers.push(server);
+  const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
+  const submission = await session.submit('r1', '{}');
+  await dispatched.promise;
+  assert.deepEqual(await session.cancel(), { status: 'cancelled' });
+  assert.deepEqual(await submission.wait(), { status: 'cancelled' });
+  // 取消后没有任何阶段结论被交付:saved 仍为空,调查收尾为 cancelled。
+  const lines = journalLines(dataDir, session);
+  const revisions = values(lines, 'workflow');
+  assert.deepEqual(revisions.map(revision => revision.revision), [0, 1, 2]);
+  assert.deepEqual(revisions.map(revision => revision.saved), [{}, {}, {}]);
+  assert.deepEqual((revisions.at(-1)?.investigations as Record<string, Record<string, unknown>>).k, {
+    conversationKey: 'conversation:investigation:k',
+    status: 'failed',
+    code: 'cancelled',
+  });
+  assert.deepEqual((values(lines, 'input:r1').at(-1) as Record<string, unknown>).status, 'cancelled');
+  // 停止决定、cancelled 终态与调查收尾在同一批次提交(spec:取消与完成竞争)。
+  const cancelBatch = lines.find(line => line.changes.some(change => change.id === 'stop')) as JournalLine;
+  assert.deepEqual(cancelBatch.changes.map(change => change.id), ['stop', 'input:r1', 'workflow']);
+  // P0-1:批内已派发的调用其外部动作已发生,记录与回执在停止后仍落盘
+  // (echo 已成功、被打断的 fetch 以 result-unknown 收尾),不表现为"从未发生"。
+  // D1 分档:unsafe 派发的 running 标记行先落,断言读 record id 的最新值。
+  const calls = [...latest(lines, 'call:').values()];
+  assert.deepEqual(calls.map(record => [record.name, record.status]), [['fetch', 'failed']]);
+  assert.deepEqual((calls[0].error as Record<string, unknown>).code, 'result-unknown');
+});
+
+test('a second request id on the same branch is refused while the first is unfinished', async t => {
+  const gate = Promise.withResolvers<void>();
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      if (progress.saved['1'] === undefined) {
+        ctx.save({ phase: 1 });
+        await gate.promise;
+      }
+      ctx.finish({ done: true });
+    },
+  });
+  const { session } = start(t, new ScriptedProtocol([]), { channel });
+  const first = await session.submit('r1', '{}');
+  await assert.rejects(session.submit('r2', '{}'), (error: unknown) => isCode(error, 'input-limit'));
+  gate.resolve();
+  assert.deepEqual(await first.wait(), { status: 'completed', output: { done: true } });
+});
+
+test('a replayed investigation with a broken record is corrupt, never a bare error', async t => {
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      ctx.finish(await ctx.investigate('k', 'probe', 'material'));
+    },
+  });
+  const protocol = new ScriptedProtocol([{ toolCalls: [call('end', '{"answer":"ok"}')] }]);
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-workflow-'));
+  const servers = cleanup(t, dataDir);
+  const server = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [fetchTool()],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol,
+  });
+  servers.push(server);
+  const sessionId = randomUUID();
+  const session = server.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
+  await session.submit('r1', '{}');
+  await server.close();
+  // 把已提交的调查 conversation 记录改成缺 turnId 的坏形状
+  const path = join(dataDir, 'flow', `${sessionId}.jsonl`);
+  const lines = readFileSync(path, 'utf8').trimEnd().split('\n');
+  const broken = lines.map(line => {
+    const row = JSON.parse(line) as JournalLine;
+    for (const change of row.changes) {
+      if (change.id === 'conversation:investigation:k') {
+        change.value = { ...change.value, turnId: undefined } as unknown as Record<string, unknown>;
+      }
+    }
+    return JSON.stringify(row);
+  });
+  writeFileSync(path, `${broken.join('\n')}\n`, 'utf8');
+  const reopened = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [fetchTool()],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: new ScriptedProtocol([]),
+  });
+  servers.push(reopened);
+  assert.throws(() => reopened.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL }), (error: unknown) => isCode(error, 'corrupt-session'));
+});
+
+test('a blocked investigation closes in the same batch as the blocked terminal', async t => {
+  const channel = workflowChannel({
+    advance: async (progress: WorkflowProgress, ctx: WorkflowContext) => {
+      ctx.finish(await ctx.investigate('k', 'probe', 'material'));
+    },
+  });
+  const protocol = new ScriptedProtocol([{ toolCalls: [call('fetch', '{"q":"x"}')] }]);
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-workflow-'));
+  const servers = cleanup(t, dataDir);
+  const server = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [fetchTool()],
+    authorize: access => (access.tool?.name === 'fetch' ? undefined : true),
+    resolveCredential: () => 'secret',
+    protocol,
+  });
+  servers.push(server);
+  const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'blocked', code: 'authorization-unavailable' });
+  const lines = journalLines(dataDir, session);
+  const blocked = lines.find(line => line.changes.some(change => change.id === 'input:r1' && change.value.status === 'blocked')) as JournalLine;
+  // blocked 终态与调查收尾同批提交,不留悬空的 active 调查。
+  assert.deepEqual(blocked.changes.map(change => change.id), ['input:r1', 'workflow']);
+  const final = values(lines, 'workflow').at(-1) as Record<string, unknown>;
+  assert.deepEqual((final.investigations as Record<string, Record<string, unknown>>).k, {
+    conversationKey: 'conversation:investigation:k',
+    status: 'failed',
+    code: 'authorization-unavailable',
+  });
+});
+
+/** F7:调查作为委派父级(基准 python/tests/test_delegation.py 的 workflow 语义)。
+
+    每个 scenario 用按系统前缀标记路由的协议替身同时驱动调查与 child,
+    再读 journal 断言已提交事实。 */
+
+const SCOUT_MARKER = 'Scout broadly.';
+const DIG_MARKER = 'Dig narrowly.';
+const PARENT_ID = /your parent conversation ID is ([^.;\s]+)/;
+
+const F7_DELEGATION: DelegationInput = {
+  maxGeneration: 1,
+  maxChildren: 2,
+  targets: { dig: { model: 'prov/text', instructions: DIG_MARKER, end: END_SCHEMA } },
+};
+
+/** One tool-call result event; each call is a (name, raw-arguments) pair. */
+function toolEvent(...calls: [string, string][]): ModelEvent {
+  return {
+    type: 'result',
+    text: '',
+    stop: 'tools',
+    toolCalls: calls.map(([name, args], at) => ({ id: `c_${at}`, name, arguments: args })),
+  };
+}
+
+function createCall(key: string, target = 'dig', material = 'find it'): ModelEvent {
+  return toolEvent(['conversation_create', JSON.stringify({ key, target, material })]);
+}
+
+/** The parent conversation id one child prefix declares. */
+function parentIdOf(request: ModelRequest): string {
+  const id = PARENT_ID.exec(request.payload.messages[0]?.content ?? '')?.[1];
+  assert.ok(id !== undefined, 'the child prefix must name its parent');
+  return id;
+}
+
+/** One immediate result stream. */
+async function *one(event: ModelEvent): AsyncGenerator<ModelEvent> {
+  yield event;
+}
+
+/** One result stream parked until its gate opens. */
+async function *after(gate: Promise<unknown>, event: ModelEvent): AsyncGenerator<ModelEvent> {
+  await gate;
+  yield event;
+}
+
+/** One conversation's scripted lane; every dispatch consumes the next step. */
+class Lane {
+  private readonly steps: ((request: ModelRequest) => AsyncIterable<ModelEvent>)[];
+  constructor(...steps: ((request: ModelRequest) => AsyncIterable<ModelEvent>)[]) {
+    this.steps = steps;
   }
+  play = (request: ModelRequest): AsyncIterable<ModelEvent> => {
+    const step = this.steps.shift();
+    assert.ok(step !== undefined, 'unexpected model request on a spent lane');
+    return step(request);
+  };
+}
+
+/** Protocol double routing each stream to a lane by its system-prefix marker. */
+class Routed implements ProviderProtocol {
+  readonly requests: ModelRequest[] = [];
+  constructor(private readonly lanes: ReadonlyMap<string, Lane>) {}
+  stream(request: ModelRequest, _signal: AbortSignal): AsyncIterable<ModelEvent> {
+    this.requests.push(request);
+    const marker = request.payload.messages[0]?.content ?? '';
+    for (const [key, lane] of this.lanes) {
+      if (marker.includes(key)) return lane.play(request);
+    }
+    throw new Error(`unknown conversation lane: ${marker.slice(0, 40)}`);
+  }
+}
+
+/** The standard delegating workflow channel: one investigation configuration. */
+function delegatingChannel(advance: (progress: WorkflowProgress, ctx: WorkflowContext) => Promise<void>): WorkflowChannel {
+  return defineWorkflowChannel({
+    name: 'flow',
+    version: '1',
+    execute: { configurations: { scout: { model: 'prov/text', instructions: SCOUT_MARKER, end: END_SCHEMA } } },
+    initial: content => JSON.parse(content) as unknown,
+    advance,
+    delegation: F7_DELEGATION,
+  });
+}
+
+function scoutAdvance(): (progress: WorkflowProgress, ctx: WorkflowContext) => Promise<void> {
+  return async (_progress, ctx) => {
+    ctx.finish(await ctx.investigate('k', 'scout', 'material'));
+  };
+}
+
+/** The latest record values under one journal id prefix. */
+function latest(lines: JournalLine[], prefix: string): Map<string, Recorded> {
+  const latest = new Map<string, Recorded>();
+  for (const change of lines.flatMap(row => row.changes)) {
+    if (change.id.startsWith(prefix)) latest.set(change.id, change.value as Recorded);
+  }
+  return latest;
+}
+
+/** The messages of one scoped conversation, newest commits last. */
+function scopedMessages(lines: JournalLine[], conversationId: string): Recorded[] {
+  return lines.flatMap(row => row.changes)
+    .filter(change => change.id.startsWith(`message:${conversationId}:`))
+    .map(change => change.value as Recorded);
+}
+
+/** The journal seq of the row committing one record's given status. */
+function seqOf(lines: JournalLine[], id: string, status: string): number {
+  for (const row of lines) {
+    if (row.changes.some(change => change.id === id && change.value.status === status)) return row.seq;
+  }
+  throw new Error(`no ${status} commit for ${id}`);
+}
+
+/** Poll one committed-state condition; a timeout is a failure, never a hang. */
+async function until(check: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('condition not reached in time');
+    await delay(5);
+  }
+}
+
+test('an investigation creates a child and waits on it with the shared tools', async t => {
+  const gate = Promise.withResolvers<void>();
+  const investigation = new Lane(
+    () => one(createCall('c')),
+    () => one(toolEvent(['conversation_observe', '{"wait": true}'])),
+    () => one(toolEvent(['end', '{"answer": "found"}'])),
+  );
+  const child = new Lane(() => after(gate.promise, toolEvent(['end', '{"answer": "dug"}'])));
+  const protocol = new Routed(new Map([[SCOUT_MARKER, investigation], [DIG_MARKER, child]]));
+  const { dataDir, session } = start(t, protocol, { channel: delegatingChannel(scoutAdvance()) });
+  const submission = await session.submit('r1', '{}');
+  await until(() => [...latest(journalLines(dataDir, session), 'call:').values()]
+    .some(call => call.name === 'conversation_observe' && call.status === 'running'));
+  gate.resolve();
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: { answer: 'found' } });
+  const lines = journalLines(dataDir, session);
+  // 调查是第 0 代父级:请求注入四个协调工具,child 记录父级指向调查 conversation。
+  const tools = protocol.requests.find(request => request.payload.messages[0].content.includes(SCOUT_MARKER))
+    ?.payload.tools?.map(spec => spec.name);
+  assert.deepEqual(tools, ['end', 'read_artifact', 'conversation_create', 'conversation_observe', 'conversation_cancel', 'conversation_message']);
+  const investigationId = (latest(lines, 'conversation:investigation:').get('conversation:investigation:k') as Recorded).conversationId as string;
+  const childRecords = [...latest(lines, 'conversation:child:').entries()];
+  const [childKey] = childRecords[0];
+  const record = childRecords[0][1] as Recorded;
+  assert.equal(record.generation, 1);
+  assert.equal(record.status, 'completed');
+  assert.deepEqual(record.candidate, { answer: 'dug' });
+  assert.equal((record.parent as Recorded).conversationKey, 'conversation:investigation:k');
+  assert.ok(childKey.startsWith(`conversation:child:${(record.parent as Recorded).turnId}:c`));
+  // 挂起的 observe 在 child 收尾后被唤醒,回执为 completed 原因的有界摘要。
+  const observed = [...scopedMessages(lines, investigationId)]
+    .filter(message => message.role === 'tool' && message.name === 'conversation_observe').at(-1) as Recorded;
+  const receipt = JSON.parse(observed.content as string) as Recorded;
+  assert.equal(receipt.reason, 'completed');
+  assert.deepEqual((receipt.items as Recorded[])[0], {
+    conversationId: record.conversationId,
+    generation: 1,
+    status: 'completed',
+    activity: 'completed',
+    modelCalls: 1,
+    toolCalls: 1,
+  });
+  // 第 1 代的 child 不再暴露 create,但保留 observe/cancel/message。
+  const childTools = protocol.requests.find(request => request.payload.messages[0].content.includes(DIG_MARKER))
+    ?.payload.tools?.map(spec => spec.name);
+  assert.deepEqual(childTools, ['end', 'read_artifact', 'conversation_observe', 'conversation_cancel', 'conversation_message']);
 });
 
-test('JSONL with a completed call but missing paired history is rejected rather than sent to the model',async t=>{
-  const f=await setup(t);const s=await f.create();await(await s.submit({branchId:'main',requestId:'q',content:'x'})).wait();await f.core.close();
-  const path=join(f.dataDir,'investigation','sessions',s.sessionId,'main.jsonl');
-  const rows=(await readFile(path,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-  for(const row of rows)row.changes=row.changes.filter((change:any)=>!(change.id.startsWith('message:')&&change.value.role==='tool'));
-  await writeFile(path,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
-  const restored=await f.open();await assert.rejects(restored.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner}),/corrupt-session/);
+test('an investigation completion waits for its created children', async t => {
+  const gate = Promise.withResolvers<void>();
+  const investigation = new Lane(
+    () => one(createCall('c')),
+    () => one(toolEvent(['end', '{"answer": "found"}'])),
+  );
+  const child = new Lane(() => after(gate.promise, toolEvent(['end', '{"answer": "dug"}'])));
+  const protocol = new Routed(new Map([[SCOUT_MARKER, investigation], [DIG_MARKER, child]]));
+  const { dataDir, session } = start(t, protocol, { channel: delegatingChannel(scoutAdvance()) });
+  const submission = await session.submit('r1', '{}');
+  await until(() => latest(journalLines(dataDir, session), 'conversation:child:').size === 1);
+  // end 候选不得先于 child 收尾提交:join 在完成闸门处挂起原候选。
+  const early = await Promise.race([submission.wait().then(() => 'settled'), delay(150).then(() => 'waiting')]);
+  assert.equal(early, 'waiting');
+  gate.resolve();
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: { answer: 'found' } });
+  const lines = journalLines(dataDir, session);
+  const [childKey] = [...latest(lines, 'conversation:child:').keys()];
+  assert.ok(seqOf(lines, childKey, 'completed') < seqOf(lines, 'input:r1', 'completed'));
 });
 
-test('tool quota stops and pairs the whole requested batch before any action',async t=>{
-  let executed=0;
-  const f=await setup(t,{channels:[workflow({limits:{maxToolCalls:1}})],registeredTools:[defineTool({...query(),execute:()=>{executed++;return {data:'x'};}})],protocol:{async *stream(){yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'a',name:'query',arguments:'{"caseId":"1"}'},{id:'b',name:'query',arguments:'{"caseId":"2"}'}]};}}});
-  const s=await f.create();assert.deepEqual(await(await s.submit({branchId:'main',requestId:'q',content:'x'})).wait(),{status:'failed',code:'tool-call-limit'});assert.equal(executed,0);
-  const records=await f.records(s.sessionId);assert.ok(values(records,'call:').every(c=>c.outcome==='failed'&&c.attempts===0));
-  const conversation=values(records,'conversation:')[0];
-  assert.equal(readHistory(records,{id:conversation.id,count:conversation.messageCount}).filter(m=>m.role==='tool').length,2);
+test('a child created by an investigation observes its parent conversation', async t => {
+  const investigation = new Lane(
+    () => one(createCall('c')),
+    () => one(toolEvent(['end', '{"answer": "found"}'])),
+  );
+  const child = new Lane(
+    request => one(toolEvent(['conversation_observe', JSON.stringify({ conversationIds: [parentIdOf(request)] })])),
+    () => one(toolEvent(['end', '{"answer": "dug"}'])),
+  );
+  const protocol = new Routed(new Map([[SCOUT_MARKER, investigation], [DIG_MARKER, child]]));
+  const { dataDir, session } = start(t, protocol, { channel: delegatingChannel(scoutAdvance()) });
+  assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'found' } });
+  const lines = journalLines(dataDir, session);
+  const investigationId = (latest(lines, 'conversation:investigation:').get('conversation:investigation:k') as Recorded).conversationId as string;
+  const childEntries = [...latest(lines, 'conversation:child:').entries()];
+  const [childKey] = childEntries[0];
+  const record = childEntries[0][1] as Recorded;
+  void childKey;
+  // child 以显式 id 观察同树的父级调查:第 0 代、仍在推进的有界摘要。
+  assert.equal((record.parent as Recorded).conversationId, investigationId);
+  const observed = [...scopedMessages(lines, record.conversationId as string)]
+    .filter(message => message.role === 'tool' && message.name === 'conversation_observe').at(-1) as Recorded;
+  const receipt = JSON.parse(observed.content as string) as Recorded;
+  assert.equal(receipt.reason, 'snapshot');
+  const [item] = receipt.items as Recorded[];
+  assert.equal(item.conversationId, investigationId);
+  assert.equal(item.generation, 0);
+  assert.equal(item.status, 'working');
+  void childKey;
 });
 
-test('retained evidence checks original resource arguments for reading without requiring tool execution permission',async t=>{
-  let canRead=true,canExecute=true;
-  const f=await setup(t,{authorize:a=>{
-    if(a.action==='tool')return canExecute;
-    if(a.action==='read'&&a.tool?.name==='query'&&(a.tool.arguments as any)?.caseId==='42')return canRead;
-    return true;
-  }});
-  const s=await f.create();await(await s.submit({branchId:'main',requestId:'q',content:'x'})).wait();
-  canExecute=false;assert.equal((await s.findInput('q'))?.status,'completed');
-  canRead=false;await assert.rejects(s.view(),/forbidden/);await assert.rejects(s.findInput('q'),/forbidden/);
-  assert.equal((await f.core.listSessions({channel:'investigation',principal:owner})).items.length,0);
-  await f.core.close();const restored=await f.open();const handle=await restored.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});await assert.rejects(handle.view(),/forbidden/);await assert.rejects(handle.findInput('q'),/forbidden/);
+test('a workflow cancel cascades over the investigation child subtree', async t => {
+  const gate = Promise.withResolvers<void>();
+  const investigation = new Lane(
+    () => one(createCall('c')),
+    () => after(gate.promise, toolEvent(['end', '{"answer": "never"}'])),
+  );
+  const child = new Lane(() => after(gate.promise, toolEvent(['end', '{"answer": "never"}'])));
+  const protocol = new Routed(new Map([[SCOUT_MARKER, investigation], [DIG_MARKER, child]]));
+  const { dataDir, session } = start(t, protocol, { channel: delegatingChannel(scoutAdvance()) });
+  const submission = await session.submit('r1', '{}');
+  await until(() => latest(journalLines(dataDir, session), 'conversation:child:').size === 1);
+  assert.deepEqual(await session.cancel(), { status: 'cancelled' });
+  assert.deepEqual(await submission.wait(), { status: 'cancelled' });
+  gate.resolve();
+  const lines = journalLines(dataDir, session);
+  // 取消批次原子携带停止决定、cancelled 终态、child 子树级联与调查收尾。
+  const cancelBatch = lines.find(row => row.changes.some(change => change.id === 'stop')) as JournalLine;
+  const [childKey] = [...latest(lines, 'conversation:child:').keys()];
+  assert.deepEqual(cancelBatch.changes.map(change => change.id), ['stop', 'input:r1', childKey, 'workflow']);
+  const record = latest(lines, 'conversation:child:').get(childKey) as Recorded;
+  assert.deepEqual([record.status, record.code], ['cancelled', 'cancelled']);
+  const final = values(lines, 'workflow').at(-1) as Record<string, unknown>;
+  assert.deepEqual(final.investigations, {
+    k: { conversationKey: 'conversation:investigation:k', status: 'failed', code: 'cancelled' },
+  });
 });
 
-test('read authorization returns the captured stage even if new evidence is adopted while it waits',async t=>{
-  const toolStarted=deferred(),toolRelease=deferred(),readStarted=deferred(),readRelease=deferred();let waitRead=false;
-  const f=await setup(t,{registeredTools:[defineTool({...query(),execute:async()=>{toolStarted.resolve();await toolRelease.promise;return {data:'new evidence'};}})],authorize:async a=>{
-    if(a.action==='read'&&waitRead){waitRead=false;readStarted.resolve();await readRelease.promise;}return true;
-  }});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'q',content:'x'});await toolStarted.promise;
-  waitRead=true;const pending=s.view();await readStarted.promise;toolRelease.resolve();
-  await until(async()=> (await f.records(s.sessionId)).get('input').terminal?.status==='completed');readRelease.resolve();
-  const observed=await pending;assert.equal(observed.latestInput?.output,undefined);assert.deepEqual(observed.latestInput?.progress.details,{total:2,completed:0});
-  assert.equal((await s.view()).latestInput?.status,'completed');
+test('recovery closes the interrupted investigation and its delegation subtree', async t => {
+  const gate = Promise.withResolvers<void>();
+  const channel = delegatingChannel(scoutAdvance());
+  const investigation = new Lane(
+    () => one(createCall('c')),
+    () => after(gate.promise, toolEvent(['end', '{"answer": "never"}'])),
+  );
+  const child = new Lane(() => after(gate.promise, toolEvent(['end', '{"answer": "never"}'])));
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-workflow-'));
+  const servers = cleanup(t, dataDir);
+  const first = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [fetchTool()],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: new Routed(new Map([[SCOUT_MARKER, investigation], [DIG_MARKER, child]])),
+  });
+  servers.push(first);
+  const sessionId = randomUUID();
+  const session = first.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
+  await session.submit('r1', '{}');
+  await until(() => latest(journalLines(dataDir, session), 'conversation:child:').size === 1);
+  await first.close();
+  const resumed = new Routed(new Map([[SCOUT_MARKER, new Lane(() => one(toolEvent(['end', '{"answer": "late"}'])))]]));
+  const reopened = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [fetchTool()],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: resumed,
+  });
+  servers.push(reopened);
+  const restored = reopened.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
+  assert.equal(restored.recover(), true);
+  assert.deepEqual(await (await restored.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'late' } });
+  const lines = journalLines(dataDir, restored);
+  // 打断的调查以 result-unknown 收尾,其 child 子树随同一批次级联收束。
+  const [oldChildKey, oldChild] = [...latest(lines, 'conversation:child:').entries()][0];
+  assert.deepEqual([(oldChild as Recorded).status, (oldChild as Recorded).code], ['cancelled', 'result-unknown']);
+  const interrupted = values(lines, 'workflow').find(revision =>
+    ((revision.investigations as Record<string, Record<string, unknown>>).k as Recorded | undefined)?.code === 'result-unknown') as Record<string, unknown>;
+  assert.ok(interrupted !== undefined);
+  const final = values(lines, 'workflow').at(-1) as Record<string, unknown>;
+  assert.deepEqual(final.investigations, {
+    k: { conversationKey: 'conversation:investigation:k', status: 'completed', candidate: { answer: 'late' } },
+  });
+  // 重建的调查不复用旧 child:新 turn 没有未收尾子项,完成不再被 join 阻塞。
+  assert.ok(seqOf(lines, oldChildKey, 'cancelled') < seqOf(lines, 'input:r1', 'completed'));
 });
 
-test('revoking one retained resource stops the next model request before stage adoption',async t=>{
-  let readable=true,requests=0;
-  const f=await setup(t,{registeredTools:[defineTool({...query(),execute:()=>({data:'retained'}),toModel:()=>{readable=false;return 'retained';}})],authorize:a=>!(a.action==='read'&&a.tool?.name==='query'&&!readable),protocol:{async *stream(r,s){requests++;yield* protocol.stream(r,s);}}});
-  const session=await f.create();await session.submit({branchId:'main',requestId:'q',content:'x'});
-  await until(async()=> (await f.records(session.sessionId)).get('input').terminal?.code==='authorization-revoked');
-  assert.equal(requests,1);readable=true;assert.deepEqual((await session.findInput('q'))?.progress.details,{total:2,completed:0});
+test('recovery pairs an admitted investigation wait and closes its subtree', async t => {
+  const gate = Promise.withResolvers<void>();
+  const channel = delegatingChannel(scoutAdvance());
+  const investigation = new Lane(
+    () => one(createCall('c')),
+    () => one(toolEvent(['conversation_observe', '{"wait": true}'])),
+  );
+  const child = new Lane(() => after(gate.promise, toolEvent(['end', '{"answer": "never"}'])));
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-workflow-'));
+  const servers = cleanup(t, dataDir);
+  const first = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [fetchTool()],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: new Routed(new Map([[SCOUT_MARKER, investigation], [DIG_MARKER, child]])),
+  });
+  servers.push(first);
+  const sessionId = randomUUID();
+  const session = first.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
+  await session.submit('r1', '{}');
+  await until(() => [...latest(journalLines(dataDir, session), 'call:').values()]
+    .some(call => call.name === 'conversation_observe' && call.status === 'running'));
+  await first.close();
+  const resumed = new Routed(new Map([[SCOUT_MARKER, new Lane(() => one(toolEvent(['end', '{"answer": "late"}'])))]]));
+  const reopened = createAgentServer({
+    dataDir,
+    channels: [channel],
+    providers: [PROVIDER],
+    registeredTools: [fetchTool()],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: resumed,
+  });
+  servers.push(reopened);
+  // 挂起等待的调查带未配对的协调调用重放:重建必须容忍已接纳的等待。
+  const restored = reopened.createSession({ channel: 'flow', sessionId, principal: PRINCIPAL });
+  assert.equal(restored.view().status, 'accepted');
+  assert.equal(restored.recover(), true);
+  assert.deepEqual(await (await restored.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'late' } });
+  const lines = journalLines(dataDir, restored);
+  const observe = [...latest(lines, 'call:').values()].find(call => call.name === 'conversation_observe') as Recorded;
+  assert.deepEqual([observe.status, (observe.error as Recorded).code], ['failed', 'result-unknown']);
+  const [, childRecord] = [...latest(lines, 'conversation:child:').entries()][0];
+  assert.deepEqual([(childRecord as Recorded).status, (childRecord as Recorded).code], ['cancelled', 'result-unknown']);
+  const final = values(lines, 'workflow').at(-1) as Record<string, unknown>;
+  assert.deepEqual(final.investigations, {
+    k: { conversationKey: 'conversation:investigation:k', status: 'completed', candidate: { answer: 'late' } },
+  });
+});
+
+test('workflow delegation declarations share the interactive validation', () => {
+  const advance = (): void => undefined;
+  const initial = (content: string): unknown => content;
+  const execute = { configurations: { scout: { model: 'prov/text', instructions: 'x' } } };
+  const delegated = defineWorkflowChannel({ name: 'flow', version: '1', execute, initial, advance, delegation: F7_DELEGATION });
+  assert.equal(delegated.delegation?.maxGeneration, 1);
+  assert.equal(delegated.delegation?.maxChildren, 2);
+  assert.ok(delegated.delegation?.targets.dig.end !== undefined);
+  assert.equal(defineWorkflowChannel({ name: 'flow', version: '1', execute, initial, advance }).delegation, undefined);
+  const bad: unknown[] = [
+    { maxGeneration: 1, targets: {} },
+    { maxGeneration: 1, maxChildren: 0, targets: {} },
+    { maxGeneration: 1, maxChildren: 1, targets: { dig: { model: 'prov/text', instructions: 'x' } } },
+  ];
+  for (const delegation of bad) {
+    assert.throws(
+      () => defineWorkflowChannel({ name: 'flow', version: '1', execute, initial, advance, delegation: delegation as DelegationInput }),
+      (error: unknown) => error instanceof ServiceError && error.code === 'invalid-delegation',
+    );
+  }
+  // 装配同样解析声明:未注册的 target 工具名拒绝整个 channel。
+  const unknownTool = defineWorkflowChannel({
+    name: 'flow',
+    version: '1',
+    execute,
+    initial,
+    advance,
+    delegation: { maxGeneration: 1, maxChildren: 1, targets: { dig: { model: 'prov/text', instructions: 'x', end: END_SCHEMA, tools: ['nope'] } } },
+  });
+  assert.throws(() => createAgentServer({
+    dataDir: '.',
+    channels: [unknownTool],
+    providers: [PROVIDER],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+  }), (error: unknown) => isCode(error, 'invalid-channel'));
 });

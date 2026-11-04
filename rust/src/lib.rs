@@ -1,49 +1,39 @@
-//! Durable cloud agent SDK. Configuration follows the shared OpenSpec contracts.
+//! Solaris Agent native Rust SDK.
 //!
-//! The crate root is the supported public API. Runtime modules such as the journal and
-//! history projection remain private implementation details.
-//!
-//! ```compile_fail
-//! use solaris_agent::journal::Journal;
-//! ```
-//! ```compile_fail
-//! use solaris_agent::history::read_payload;
-//! ```
-//! ```compile_fail
-//! use solaris_agent::attempt::Attempt;
-//! ```
-mod artifacts;
-mod attempt;
-mod error;
-pub use artifacts::hash_artifacts;
-mod journal;
-mod protocol;
-pub use protocol::{ChatCompletions, ModelStream, Protocol};
-mod config;
-mod core;
-mod history;
-mod http;
-#[cfg(feature = "mcp")]
-mod mcp;
-mod native_codec;
-mod session_configuration;
-mod timeline;
-mod usage;
-mod volume;
-pub use config::{
-    BoundTool, Channel, Handler, Kind, Tool, ToolContext, ToolHandler, define_generation_channel,
-    define_interactive_channel, define_loop_channel, define_workflow_channel,
-};
-pub use core::{
-    AgentServer, Authorization, Authorizer, BranchHead, CancelOptions, CredentialResolver,
-    HistoryOptions, InputOptions, RebindOptions, RewindOptions, SafePointsOptions, ServerOptions,
-    Session, Submission, ToolFactsOptions, ToolValueField, WorkflowContext,
-};
-pub use error::{Error, Result};
-pub use http::{Authenticator, create_http_router};
-#[cfg(feature = "mcp")]
-pub use mcp::define_mcp_tool;
-pub use usage::UsageOptions;
+//! 进程内 agent SDK:使用方声明 channel 与 provider,SDK 管理 session、接纳
+//! 输入并产出校验后的结果。对外 HTTP/认证/SSE 归使用方。
+//! 模块职责见 [src/README.md](README.md) 与各模块目录 README;共同行为合同
+//! 见根 `openspec/`。
 
-#[cfg(test)]
-mod internal_tests;
+mod core;
+mod definitions;
+mod errors;
+mod llm;
+mod records;
+mod server;
+mod session;
+mod storage;
+mod util;
+
+// 公开导出面只有三类:服务入口(及其签名需要的类型)、channel/工具工厂、
+// 错误。Protocol/ModelStream 是服务入口的可注入协议参数;Session/Submission
+// 是入口的返回类型;Decision 是宿主授权回调的裁决;ReadOutput 是 channel
+// 声明的输出校验字段类型;Channel 是四种 channel 声明的统一值;
+// Parse/Execute/ToModel/Replay 是 define_tool 签名需要的回调与枚举。
+// Clock/use_clock 是持久时间戳、期限判断与 loop 唤醒共用的时间来源注入点:
+// 宿主可换上自己的时钟,测试据此确定地验证固定节拍,而不必等真实时间流过。
+pub use core::execution::WorkflowContext;
+pub use definitions::{
+    Advance, Channel, Delegation, Execute, GenerationChannel, Initial, InteractiveChannel,
+    LoopChannel, Parse, ReadOutput, Replay, ToModel, ToolDefinition, ValidateOutput,
+    WorkflowChannel, WorkflowConfiguration, define_delegation, define_generation_channel,
+    define_interactive_channel, define_loop_channel, define_tool, define_workflow_channel,
+};
+pub use errors::Error;
+pub use llm::{ModelStream, Protocol};
+pub use server::{AgentServer, ServerOptions};
+pub use session::{
+    Authorize, CancelOptions, CancelScope, Decision, QueueChoice, ResolveCredential, Session,
+    Submission,
+};
+pub use util::time::{Clock, use_clock};

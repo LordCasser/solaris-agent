@@ -1,0 +1,349 @@
+/** Session-side coordination of a workflow input: checkpoint, investigations, port.
+
+    The state owns the latest committed checkpoint and the live carriers of
+    still-active investigations, and it *is* the structural port the workflow
+    strategies drive: every write goes through the session's commit boundary,
+    so a cold replay rebuilds the same state. Recovery closes interrupted
+    investigations as `result-unknown` and keeps the checkpoint as its anchor.
+    A channel that declared delegation binds this state as the delegation
+    tree's commit boundary: investigations create children through it, and
+    every input terminal cascades the closure over their subtrees. */
+import type { WorkflowBinding } from '../definitions/workflowChannel.js';
+import type { ToolAccess, ToolDefinition } from '../definitions/tool.js';
+import { ServiceError } from '../errors/serviceError.js';
+import {
+  INVESTIGATION_PREFIX,
+  WORKFLOW_KEY,
+  checkedRecord,
+  initialRecord,
+  scopedKey,
+  scopeOf,
+  withInvestigations,
+} from '../records/checkpoint.js';
+import type { InvestigationEntry, WorkflowRecord } from '../records/checkpoint.js';
+import type { Change } from '../storage/journal.js';
+import { attemptKey } from '../records/attempt.js';
+import { clone, isJsonObject } from '../util/json.js';
+import { now } from '../util/time.js';
+import { newRef } from '../util/ids.js';
+import type { AttemptRecord } from '../core/model/attempt.js';
+import type { FrozenRequest } from '../core/model/request.js';
+import type { CallRecord } from '../core/tool/records.js';
+import type { RoundChannel, WorkflowPort } from '../core/execution/workflow/port.js';
+import type { Investigation } from '../core/execution/workflow/investigation.js';
+import { loadMessages, parseConversation, restoreInvestigation } from '../core/execution/workflow/investigation.js';
+import type { ConversationEntry, ConversationSource, ConversationStatus, DelegationState } from '../core/conversation/delegation/state.js';
+import { stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
+import { stageTurnClosures } from '../core/conversation/delegation/child.js';
+import type { InputRecord, Session } from './session.js';
+import type { Submission } from './submission.js';
+
+/** Run the host initial callback; its parsed value becomes the workflow state.
+
+    A loop channel calls this once per round, so a round's state is always a
+    fresh parse of the fixed input instead of a saved earlier round's state. */
+export function parseInitial(channel: RoundChannel, content: string): unknown {
+  try {
+    return clone(channel.initial(content));
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    throw new ServiceError('invalid-input');
+  }
+}
+
+/** Stage the workflow admission: the accepted input record and its first checkpoint. */
+export function stageAdmission(channel: RoundChannel, requestId: string, content: string): { changes: Change[]; record: InputRecord } {
+  const record: InputRecord = { requestId, content, status: 'accepted', acceptedAt: now() };
+  const checkpoint = initialRecord(parseInitial(channel, content));
+  return {
+    changes: [{ id: `input:${requestId}`, value: record }, { id: WORKFLOW_KEY, value: checkpoint }],
+    record,
+  };
+}
+
+/** The delegation-tree status of one checkpoint investigation entry.
+
+    A failed entry keeps its cause code, so only a cancelled closure shows
+    as `cancelled`; an active entry still describes unfinished work. */
+function shownStatus(entry: InvestigationEntry): ConversationStatus {
+  if (entry.status === 'active') return 'working';
+  if (entry.status === 'failed' && entry.code === 'cancelled') return 'cancelled';
+  return entry.status;
+}
+
+/** The workflow state of one session: its checkpoint, carriers and commit port. */
+export class WorkflowSession implements WorkflowPort {
+  requestId = '';
+  private checkpoint: WorkflowRecord | null = null;
+  private readonly carriers = new Map<string, Investigation>();
+  private submission: Submission | null = null;
+
+  constructor(readonly session: Session, readonly channel: RoundChannel, readonly configurations: ReadonlyMap<string, WorkflowBinding>) {
+    // A delegating channel drives its children through this same boundary.
+    this.session.delegation?.bindBoundary(changes => this.append(changes));
+  }
+
+  /** The session's delegation tree; null keeps the F6 semantics. */
+  get delegation(): DelegationState | null {
+    return this.session.delegation;
+  }
+
+  get protocol() {
+    return this.session.protocol;
+  }
+
+  get tools(): ReadonlyMap<string, ToolDefinition> {
+    return this.session.tools;
+  }
+
+  get journalPath(): string {
+    return this.session.journal.path;
+  }
+
+  get records(): ReadonlyMap<string, unknown> {
+    return this.session.journal.records;
+  }
+
+  get signal(): AbortSignal {
+    return this.submission?.signal ?? new AbortController().signal;
+  }
+
+  /** The latest committed checkpoint of the bound input. */
+  record(): WorkflowRecord {
+    if (this.checkpoint === null) throw new ServiceError('corrupt-session', 503);
+    return this.checkpoint;
+  }
+
+  /** Bind one admitted input and its just-committed checkpoint to this state. */
+  bind(submission: Submission, record: InputRecord, value: unknown): void {
+    this.submission = submission;
+    this.requestId = record.requestId;
+    this.checkpoint = checkedRecord(value);
+  }
+
+  /** Rebuild the checkpoint and the carriers of still-active investigations.
+
+      A session created and never admitted keeps no checkpoint; the first
+      admission writes revision 0. A present but malformed record stays
+      session corruption. */
+  restore(value: unknown): void {
+    this.checkpoint = value === undefined ? null : checkedRecord(value);
+    if (this.checkpoint === null) return;
+    for (const [key, entry] of Object.entries(this.checkpoint.investigations)) {
+      if (entry.status === 'active') this.carriers.set(key, this.reviveCarrier(key, entry));
+    }
+  }
+
+  /** Rebuild one still-active investigation carrier from its replayed records. */
+  private reviveCarrier(key: string, entry: InvestigationEntry): Investigation {
+    const value = this.records.get(entry.conversationKey);
+    parseConversation(entry.conversationKey, value);
+    const name = (value as { configuration: string }).configuration;
+    return restoreInvestigation(this, this.binding(name), key, value);
+  }
+
+  /** Adopt one committed batch: the checkpoint, its investigations and the delegation tree. */
+  adopt(changes: readonly Change[]): void {
+    const tree: Change[] = [];
+    for (const change of changes) {
+      if (!this.adoptOwned(change.id, change.value)) tree.push(change);
+    }
+    if (tree.length > 0) this.session.delegation?.adopt(tree);
+  }
+
+  /** Adopt one workflow-owned change; false leaves it to the delegation tree. */
+  private adoptOwned(id: string, value: unknown): boolean {
+    if (id === WORKFLOW_KEY) {
+      this.checkpoint = checkedRecord(value);
+      return true;
+    }
+    // A live carrier's conversation record is adopted when the carrier is
+    // created or rebuilt; only its history messages follow it here.
+    if (id.startsWith(INVESTIGATION_PREFIX)) return true;
+    const carrier = this.carrierOf(id);
+    if (carrier === undefined) return false;
+    carrier.adopt(id, value);
+    return true;
+  }
+
+  /** The live carrier owning one committed message record id, if any. */
+  private carrierOf(id: string): Investigation | undefined {
+    for (const carrier of this.carriers.values()) {
+      if (id.startsWith(`message:${carrier.conversation.conversationId}:`)) return carrier;
+    }
+    return undefined;
+  }
+
+  /** Stage the closure of every still-active investigation as one checkpoint change.
+
+    The caller merges it into its own batch, so an input terminal and the
+    investigations it stops always commit together. A delegating channel
+    also pairs each investigation's open calls and cancels the whole child
+    subtree of its turn in the same batch. Only the reopened session closes
+    the plain investigations' unpaired dispatch markers: a live stop must
+    not, the tool batch closes its own dispatched calls after it. */
+  closureChanges(code: string, recover = false): Change[] {
+    const current = this.checkpoint;
+    if (current === null) return [];
+    const delegation = this.session.delegation;
+    const changes: Change[] = [];
+    const entries: Record<string, InvestigationEntry> = {};
+    for (const [key, entry] of Object.entries(current.investigations)) {
+      if (entry.status !== 'active') continue;
+      const carrier = this.carriers.get(key);
+      if (carrier === undefined) throw new ServiceError('corrupt-session', 503);
+      if (delegation !== null) {
+        stageOpenClosures(changes, delegation, carrier.messages, { requestId: this.requestId, turnId: carrier.conversation.turnId, scope: carrier.conversation.conversationId }, code);
+        stageTurnClosures(delegation, changes, carrier.conversation.turnId, code);
+      } else if (recover) {
+        stageRunningClosures(changes, carrier.messages, this.records, { requestId: this.requestId, turnId: carrier.conversation.turnId, scope: carrier.conversation.conversationId }, carrier.messages.length, code);
+      }
+      entries[key] = { ...entry, status: 'failed', code };
+    }
+    if (Object.keys(entries).length === 0) return [];
+    changes.push({ id: WORKFLOW_KEY, value: withInvestigations(current, entries) });
+    return changes;
+  }
+
+  /** Adopt a batch that closed this workflow's investigations; drops their carriers. */
+  adoptClosures(changes: readonly Change[]): void {
+    if (changes.length === 0) return;
+    this.adopt(changes);
+    for (const [key, entry] of Object.entries(this.record().investigations)) {
+      if (entry.status !== 'active') this.carriers.delete(key);
+    }
+  }
+
+  /** Resolve one configuration name to its frozen runtime binding. */
+  binding(name: unknown): WorkflowBinding {
+    const binding = typeof name === 'string' ? this.configurations.get(name) : undefined;
+    if (binding === undefined) throw new ServiceError('invalid-workflow-call');
+    return binding;
+  }
+
+  /** The investigation conversations of this session, as delegation tree entries.
+
+    An investigation is a generation-0 root of its own tree: the children it
+    creates address it as their parent, and a caller inside it resolves
+    targets through the same index an interactive main conversation uses. */
+  delegationEntries(): ConversationEntry[] {
+    if (this.session.delegation === null) return [];
+    const entries: ConversationEntry[] = [];
+    for (const entry of Object.values(this.record().investigations)) {
+      const value = this.records.get(entry.conversationKey);
+      if (!isJsonObject(value)) throw new ServiceError('corrupt-session', 503);
+      const conversation = parseConversation(entry.conversationKey, value);
+      const carrier = this.carriers.get(scopedKey(conversation.key, scopeOf(this.record())));
+      entries.push({
+        key: conversation.key,
+        conversationId: conversation.conversationId,
+        generation: 0,
+        status: shownStatus(entry),
+        turnId: conversation.turnId,
+        requestId: this.session.inputRecord?.requestId ?? this.requestId,
+        source: this.sourceOf(conversation.configuration),
+        history: () => carrier === undefined ? loadMessages(this.records, conversation) : carrier.messages,
+      });
+    }
+    return entries;
+  }
+
+  /** The model facts of one investigation's locked configuration. */
+  private sourceOf(name: string): ConversationSource {
+    const binding = this.binding(name);
+    return { configuration: binding.configuration, model: binding.model, provider: binding.provider };
+  }
+
+  /** A fresh turn id for a program-created investigation. */
+  newTurnId(): string {
+    return newRef();
+  }
+
+  carrier(key: string): Investigation | undefined {
+    return this.carriers.get(key);
+  }
+
+  registerInvestigation(carrier: Investigation): void {
+    this.carriers.set(carrier.key, carrier);
+  }
+
+  dropInvestigation(key: string): void {
+    this.carriers.delete(key);
+  }
+
+  /** One committed tool call record, resolved by its callRef. */
+  call(callRef: unknown): CallRecord | undefined {
+    return this.session.callRecord(callRef);
+  }
+
+  /** Report whether the bound input already reached a terminal or checkpoint state. */
+  settled(): boolean {
+    return this.session.inputSettled(this.requestId);
+  }
+
+  /** The absolute deadline the bound input persisted at admission, if any. */
+  deadline(): string | undefined {
+    return this.session.inputs.get(this.requestId)?.deadlineAt;
+  }
+
+  check(action: 'read' | 'execute'): void {
+    this.session.check(action);
+  }
+
+  toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null {
+    return this.session.toolDecision(action, tool, sources);
+  }
+
+  checkTool(action: 'read' | 'execute', tool: ToolAccess): void {
+    this.session.checkTool(action, tool);
+  }
+
+  secretFor(binding: WorkflowBinding): string {
+    return this.session.secretFor(binding.provider);
+  }
+
+  recordAttempt(requestRef: string, attempt: AttemptRecord): boolean {
+    return this.session.recordWorkflowAttempt(this.requestId, requestRef, attempt);
+  }
+
+  /** Commit a direct request's succeeded attempt and its cache as one fact.
+
+      The stable-key cache and the attempt that produced it are one fact: a
+      crash between them would let the next phase re-sample a request the
+      journal already shows as answered, so both land in one batch. A settled
+      input rejects the write, exactly like the separate attempt registration. */
+  commitSample(requestRef: string, attempt: AttemptRecord, record: WorkflowRecord): void {
+    if (this.settled()) return;
+    this.append([{ id: attemptKey(requestRef, attempt.number), value: attempt }, { id: WORKFLOW_KEY, value: record }]);
+  }
+
+  persistRequest(ref: string, record: FrozenRequest): void {
+    this.session.appendWorkflow([{ id: `request:${ref}`, value: record }]);
+  }
+
+  /** Append one batch and adopt it, so the live state matches the journal. */
+  append(changes: readonly Change[]): void {
+    this.session.appendWorkflow(changes);
+    this.adopt(changes);
+  }
+
+  complete(output: unknown): void {
+    if (this.submission === null) return;
+    this.session.completeInput(this.submission, this.boundRecord(), output);
+  }
+
+  fail(code: string): void {
+    if (this.submission === null) return;
+    this.session.failInput(this.submission, this.boundRecord(), code);
+  }
+
+  block(code: string): void {
+    if (this.submission === null) return;
+    this.session.blockInput(this.submission, this.boundRecord(), code);
+  }
+
+  /** The accepted record of the bound input, as its terminal commits require. */
+  private boundRecord(): InputRecord {
+    return this.session.inputRecord ?? { requestId: this.requestId, content: '', status: 'accepted', acceptedAt: now() };
+  }
+}

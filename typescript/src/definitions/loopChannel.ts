@@ -1,0 +1,95 @@
+/** Public loop channel declaration: fixed-interval rounds over workflow configs.
+
+    A loop session admits one fixed external input and then runs one workflow
+    round per point of `intervalMs` counted from that admission. `initial`
+    parses the fixed input into every round's state, `advance` drives one
+    round through the workflow context, and the optional `readOutput` checks a
+    round's output. Rounds share nothing but the input: each one owns its
+    submission, its checkpoint and its conversation tree. */
+import { ServiceError } from '../errors/serviceError.js';
+import { isJsonObject, onlyKeys } from '../util/json.js';
+import { CHANNEL_NAME, readLimits } from './configOptions.js';
+import type { Limits } from './configOptions.js';
+import { parseDelegation } from './delegation.js';
+import type { Delegation, DelegationInput } from './delegation.js';
+import { readExecute } from './workflowChannel.js';
+import type {
+  WorkflowAdvance,
+  WorkflowConfiguration,
+  WorkflowConfigurationInput,
+  WorkflowInitial,
+  WorkflowReadOutput,
+} from './workflowChannel.js';
+
+const INPUT_KEYS = ['name', 'version', 'intervalMs', 'execute', 'initial', 'advance', 'readOutput', 'delegation', 'limits'];
+
+/** The declared limits of one round: its deadline and its investigation budgets.
+
+    Queueing, interruption or manual compaction declarations belong to other
+    channels and are rejected here instead of silently ignored. */
+const ROUND_LIMITS: readonly string[] = ['timeoutMs', 'maxModelCalls', 'maxToolCalls'];
+
+/** One loop channel: the same execute block a workflow declares, plus the interval. */
+export type LoopChannel = {
+  kind: 'loop';
+  name: string;
+  version: string;
+  /** The fixed interval between points, in milliseconds; a positive safe integer. */
+  intervalMs: number;
+  execute: { configurations: Readonly<Record<string, WorkflowConfiguration>> };
+  initial: WorkflowInitial;
+  advance: WorkflowAdvance;
+  /** The per-round execution limits; a round's deadline starts at its admission. */
+  limits: Limits;
+  readOutput?: WorkflowReadOutput;
+  delegation?: Delegation;
+};
+
+export type LoopChannelInput = {
+  name: string;
+  version: string;
+  intervalMs: number;
+  execute: { configurations: Readonly<Record<string, WorkflowConfigurationInput>> };
+  initial: WorkflowInitial;
+  advance: WorkflowAdvance;
+  readOutput?: WorkflowReadOutput;
+  delegation?: DelegationInput;
+  limits?: Limits;
+};
+
+/** Require one declared interval: a positive safe integer, or invalid-channel. */
+function readInterval(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new ServiceError('invalid-channel');
+  return value;
+}
+
+/** Validate and freeze one loop channel declaration.
+
+    `intervalMs` is the fixed point spacing, `initial` re-parses the fixed
+    input into each round's state, `advance` drives one round per invocation
+    through its WorkflowContext, `readOutput` validates the finished output
+    before the round completes, and `delegation` declares the supervised child
+    targets of the round's investigations. */
+export function defineLoopChannel(input: LoopChannelInput): LoopChannel {
+  const raw = input as unknown;
+  if (!isJsonObject(raw)) throw new ServiceError('invalid-channel');
+  onlyKeys(raw, INPUT_KEYS, 'invalid-channel');
+  if (typeof raw.name !== 'string' || !CHANNEL_NAME.test(raw.name)) throw new ServiceError('invalid-channel-id');
+  if (typeof raw.version !== 'string' || !raw.version) throw new ServiceError('invalid-channel');
+  const intervalMs = readInterval(raw.intervalMs);
+  if (typeof raw.initial !== 'function' || typeof raw.advance !== 'function') throw new ServiceError('invalid-channel');
+  if (raw.readOutput !== undefined && typeof raw.readOutput !== 'function') throw new ServiceError('invalid-read-output');
+  const channel: LoopChannel = {
+    kind: 'loop',
+    name: raw.name,
+    version: raw.version,
+    intervalMs,
+    execute: readExecute(raw.execute),
+    initial: raw.initial as WorkflowInitial,
+    advance: raw.advance as WorkflowAdvance,
+    limits: readLimits(raw.limits, ROUND_LIMITS),
+  };
+  if (raw.readOutput !== undefined) channel.readOutput = raw.readOutput as WorkflowReadOutput;
+  if (raw.delegation !== undefined) channel.delegation = parseDelegation(raw.delegation);
+  return channel;
+}

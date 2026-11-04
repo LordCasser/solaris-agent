@@ -1,0 +1,79 @@
+/** Driving one admitted workflow input: the advance loop to its terminal.
+
+    Each `advance` invocation reads the latest committed checkpoint and drives
+    one phase through a fresh WorkflowContext; phases persist through `save`,
+    the terminal through `finish`. An advance that persists nothing cannot loop
+    forever: the input fails with `workflow-no-progress`. A saved stop decision
+    or a hosting close ends the loop without writing anything — the decision
+    already won, and a close keeps the checkpoint recoverable. A declared
+    deadline (a loop round's own) bounds the whole round: once it passed, no
+    further phase starts and the round closes with `deadline`. */
+import { ServiceError } from '../../../errors/serviceError.js';
+import { expired } from '../../../util/time.js';
+import { WorkflowContext } from './context.js';
+import type { WorkflowPort } from './port.js';
+
+/** Wait for one promise, but end the wait when the input is stopped. */
+async function bounded(work: Promise<void>, signal: AbortSignal): Promise<'done' | 'stopped'> {
+  const stopped = Promise.withResolvers<'stopped'>();
+  const relay = (): void => stopped.resolve('stopped');
+  signal.addEventListener('abort', relay, { once: true });
+  try {
+    return await Promise.race([work.then(() => 'done' as const), stopped.promise]);
+  } finally {
+    signal.removeEventListener('abort', relay);
+  }
+}
+
+/** Invoke the host advance once; a rejection and a thrown error are the same failure. */
+async function invoke(port: WorkflowPort, context: WorkflowContext): Promise<void> {
+  // The host gets an independent copy: progress is committed facts, so a host
+  // that mutates its argument cannot rewrite the live checkpoint.
+  const outcome = port.channel.advance(structuredClone(port.record()), context);
+  const work = Promise.resolve(outcome);
+  // A host callback may park on its own await; the stop bound ends that wait.
+  work.catch(() => undefined);
+  if ((await bounded(work, port.signal)) === 'stopped') throw new ServiceError('cancelled');
+}
+
+/** Close one failed phase; an unknown authorization stays a blocked checkpoint. */
+function failWith(port: WorkflowPort, error: unknown): void {
+  const code = error instanceof ServiceError ? error.code : 'internal-error';
+  if (code === 'authorization-unavailable') port.block(code);
+  else port.fail(code);
+}
+
+/** Report whether the admitted input's own deadline already passed. */
+function outOfTime(port: WorkflowPort): boolean {
+  return expired(port.deadline());
+}
+
+/** Run one advance invocation; true means another phase may start. */
+async function phase(port: WorkflowPort): Promise<boolean> {
+  if (outOfTime(port)) {
+    port.fail('deadline');
+    return false;
+  }
+  const context = new WorkflowContext(port);
+  try {
+    await invoke(port, context);
+  } catch (error) {
+    if (!port.signal.aborted) failWith(port, error);
+    return false;
+  } finally {
+    context.close();
+  }
+  if (port.settled()) return false;
+  if (!context.changed) {
+    port.fail('workflow-no-progress');
+    return false;
+  }
+  return true;
+}
+
+/** Drive one accepted workflow input from its checkpoint to a terminal. */
+export async function runWorkflow(port: WorkflowPort): Promise<void> {
+  while (!port.settled() && !port.signal.aborted) {
+    if (!(await phase(port))) return;
+  }
+}

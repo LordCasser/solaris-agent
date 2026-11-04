@@ -1,309 +1,566 @@
-import test from 'node:test';
+/** F7 delegation: create/observe wait, deadlock, ask, send, bounds, join, cancel, recovery.
+
+    Baseline: python/tests/test_delegation.py. Each scenario drives the public
+    surface (`submit`/`wait`/`messages`/`recover`/`close`) through a routed
+    protocol double, then reads the committed journal for the record facts. */
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { defineInteractiveChannel, defineWorkflowChannel, defineTool, ModelError } from '../src/index.js';
-import type { ModelEvent, ModelPayload, ConversationConfig, ServerOptions } from '../src/index.js';
-import { setup, owner, provider, role, deferred, until, values, query } from './workflow-fixture.js';
-import { validateSessionRecordsFull } from '../src/session-records.js';
-import { conversationTool } from '../src/tools.js';
 
-const invoke=(name:string,args:unknown,id=name):ModelEvent=>({type:'result',text:'',stop:'tools',toolCalls:[{id,name,arguments:JSON.stringify(args)}]});
-const end=(text:string)=>invoke('end',{text});
-const worker:ConversationConfig={...role,instructions:'WORKER'};
-const parent:ConversationConfig={...role,instructions:'PARENT'};
-function channel(kind:'workflow'|'interactive',options:{maxGeneration?:number;maxChildren?:number;maxModelCalls?:number;tools?:string[];worker?:ConversationConfig;parent?:ConversationConfig}={}) {
-  const delegation={targets:{worker:options.worker??worker},maxGeneration:options.maxGeneration??1,maxChildren:options.maxChildren??4};
-  const common={name:'investigation',version:'1',delegation,tools:options.tools??[],limits:{timeoutMs:10_000,maxModelCalls:options.maxModelCalls??20,maxToolCalls:30,toolTimeoutMs:5000}};
-  if(kind==='interactive')return defineInteractiveChannel({...common,conversation:options.parent??parent});
-  return defineWorkflowChannel<string,string,{}>({...common,readOutput:text=>text,execute:{configurations:{parent:options.parent??parent},initial:()=>({}),async advance(_c,ctx){const result=await ctx.investigate('parent','parent',ctx.input);if(result.status==='completed')await ctx.finish(JSON.stringify(result.candidate));}}});
+import { createAgentServer, defineInteractiveChannel, defineTool, ServiceError } from '../src/index.js';
+import type { DelegationInput } from '../src/definitions/delegation.js';
+import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
+import type { AgentServer } from '../src/server/agentServer.js';
+import type { Session } from '../src/session/session.js';
+import { PROVIDER, PRINCIPAL } from './fakes.js';
+
+const CHANNEL = 'chat';
+/** The main conversation's stable id inside the session's conversation tree. */
+const MAIN_ID = 'main';
+const PARENT_MARKER = 'Chat briefly.';
+const CHILD_MARKER = 'Probe deeply.';
+const END_SCHEMA = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
+const DELEGATION: DelegationInput = {
+  maxGeneration: 2,
+  maxChildren: 4,
+  targets: { probe: { model: 'prov/text', instructions: CHILD_MARKER, end: END_SCHEMA } },
+};
+const PARENT_ID = /your parent conversation ID is ([^.;\s]+)/;
+
+type JournalLine = { version: number; seq: number; changes: { id: string; value: Record<string, unknown> }[] };
+type Recorded = Record<string, unknown>;
+
+/** One plain completion result event. */
+function textResult(text: string): ModelEvent {
+  return { type: 'result', text, stop: 'stop' };
 }
-const isWorker=(p:ModelPayload)=>p.messages[0].content.includes('WORKER');
-const receipts=(p:ModelPayload)=>p.messages.filter(m=>m.role==='tool').map(m=>{try{return JSON.parse(m.content);}catch{return m.content;}});
 
-test('ask uses the sender model-call budget before any sideband sampling',async t=>{
-  let asks=0;
-  const f=await setup(t,{channels:[channel('interactive',{maxModelCalls:2})],protocol:{async *stream(r){
-    const p=r.payload,results=receipts(p);
-    if(!p.tools?.length){asks++;yield {type:'result',text:'unexpected',stop:'stop'};return;}
-    if(isWorker(p)){yield end('child');return;}
-    if(!results.length){yield invoke('conversation_create',{key:'a',target:'worker',material:'child'});return;}
-    yield invoke('conversation_message',{mode:'ask',conversationId:results[0].conversationId,content:'summarize'});
-  }}});
-  const s=await f.create(),result=await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait();
-  assert.equal(result.status,'failed');assert.equal(asks,0);
-  const records=await f.records(s.sessionId),call=values(records,'call:').find(call=>call.name==='conversation_message');
-  assert.equal(call.reason,'model-call-limit');assert.equal(call.factStatus,'not-executed');
-});
+/** One tool-call result event; each call is a (name, raw-arguments) pair. */
+function toolResult(...calls: [string, string][]): ModelEvent {
+  return {
+    type: 'result',
+    text: '',
+    stop: 'tools',
+    toolCalls: calls.map(([name, args], index) => ({ id: `call_${index}`, name, arguments: args })),
+  };
+}
 
-for(const kind of ['workflow','interactive'] as const)test(`${kind}: parallel children, free idle observation, send at safe boundary and frozen ask`,async t=>{
-  const release=deferred();let childCalls=0,parentCalls=0,asks=0;const sent:ModelPayload[]=[];
-  const f=await setup(t,{channels:[channel(kind,{worker:{...worker,model:'model/worker'}})],providers:[{...provider,models:[...provider.models.map(m=>({...m,wireModelId:'same-wire'})),{...provider.models[0],id:'worker',wireModelId:'same-wire'}]}],maxConcurrentRequests:3,maxConcurrentTools:1,protocol:{async *stream(r,signal){
-    const p=r.payload;sent.push(p);assert.equal(p.model,'same-wire');
-    yield {type:'usage',usage:{input:10,output:2,cacheRead:5},finalFields:['input','output','cacheRead']};
-    if(!p.tools?.length){asks++;assert.match(p.messages.at(-1)!.content,/summarize/);yield {type:'result',text:'verified child result',stop:'stop'};return;}
-    if(isWorker(p)){
-      childCalls++;assert.ok(!p.tools.some(t=>t.name==='conversation_create'));
-      if(!p.messages.some(m=>m.role==='tool'))await Promise.race([release.promise,new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}))]);
-      yield {type:'delta',text:'PRIVATE CHILD DELTA'};yield end(p.messages.some(m=>m.content.includes('new evidence'))?'revised child':'original child');return;
-    }
-    parentCalls++;
-    const results=receipts(p),ids=results.filter(value=>value&&typeof value==='object'&&'conversationId' in value).map(value=>value.conversationId);
-    if(!results.length){yield {type:'result',text:'',stop:'tools',toolCalls:[{id:'a',name:'conversation_create',arguments:JSON.stringify({key:'a',target:'worker',material:'A'})},{id:'b',name:'conversation_create',arguments:JSON.stringify({key:'b',target:'worker',material:'B'})}]};return;}
-    if(!results.some(value=>value.accepted)){yield invoke('conversation_message',{mode:'send',conversationId:ids[1],content:'new evidence'});return;}
-    if(!results.some(value=>value.items)){yield invoke('conversation_observe',{conversationIds:ids,wait:true});return;}
-    if(!results.some(value=>value.answer)){yield invoke('conversation_message',{mode:'ask',conversationId:ids[0],content:'summarize the result'});return;}
-    yield kind==='interactive'?{type:'result',text:'parent finished',stop:'stop'}:end('parent finished');
-  }}});
-  const s=await f.create(),receipt=await s.submit({branchId:'main',requestId:'first',content:'coordinate'});
-  await until(async()=>childCalls===2&&values(await f.records(s.sessionId),'call:').some(call=>call.name==='conversation_observe'&&call.prepared&&!call.outcome));
-  const calls=sent.length;await delay(35);assert.equal(sent.length,calls);assert.equal(parentCalls,3);
-  release.resolve();assert.equal((await receipt.wait()).status,'completed');assert.equal(asks,1);assert.equal(childCalls,3);
-  const records=await f.records(s.sessionId),children=values(records,'conversation:').filter(c=>c.parent);
-  assert.equal(children.length,2);assert.equal(children.every(c=>c.turn.terminal.status==='completed'),true);
-  assert.equal(values(records,'inbox:').every(m=>m.consumed),true);assert.equal(values(records,'call:').some(call=>call.reason==='pending-parent-message'),true);
-  validateSessionRecordsFull(records);
-  const inbox=[...records].find(([id])=>id.startsWith('inbox:'))!;
-  const wrongChild=children.find(child=>child.key!==inbox[1].targetKey)!;
-  assert.throws(()=>validateSessionRecordsFull(new Map([...records,[inbox[0],{...inbox[1],targetKey:wrongChild.key,targetTurnId:wrongChild.turn.id}]])),/corrupt-session/);
-  const usage=await s.usage({requestId:'first'});assert.equal(usage.totals.attempts,sent.length);assert.equal(usage.byPurpose.find(row=>row.purpose==='ask')?.usage.attempts,1);
-  assert.deepEqual(usage.byModel.map(row=>row.model),['model/text','model/worker']);
-  assert.equal(usage.totals.tokens.total,sent.length*12);assert.equal(usage.totals.cache.hitRate,.5);
-  const all=await s.usage();assert.deepEqual(all.totals,usage.totals);
-  if(kind==='workflow') {
-    assert.deepEqual((await s.usage({requestId:'first',investigationRef:'conversation:parent'})).totals,usage.totals);
-    for(const ref of [`conversation:${children[0].key}`,children[0].id])await assert.rejects(s.usage({requestId:'first',investigationRef:ref}),error=>error instanceof Error&&'status' in error&&error.status===404);
+/** One conversation_create call with its stable key, target and material. */
+function createCall(key: string, target = 'probe', material = 'find it'): ModelEvent {
+  return toolResult(['conversation_create', JSON.stringify({ key, target, material })]);
+}
+
+function safeParse(text: string): Recorded | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === 'object' && value !== null ? (value as Recorded) : undefined;
+  } catch {
+    return undefined;
   }
-  if(kind==='interactive')assert.equal(JSON.stringify(await s.messages()).includes('PRIVATE CHILD'),false);
-  await f.core.close();const reopened=await f.open();await reopened.recover();
-  const handle=await reopened.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
-  assert.equal((await handle.submission('first').wait()).status,'completed');
-  assert.deepEqual(await handle.usage(),all);
-  const point=(await handle.safePoints()).items[0],fork=await handle.rewind({operationId:'usage-fork',pointId:point.pointId,expectedHead:(await handle.view()).branch!});
-  assert.deepEqual((await handle.usage()).totals,all.totals);await handle.resume();
-  assert.equal((await(await handle.submit({branchId:fork.branch.branchId,requestId:'fork',...(kind==='workflow'?{continuation:true}:{content:'coordinate'})})).wait()).status,'completed');
-  assert.equal((await handle.usage()).totals.attempts,sent.length);
-  assert.deepEqual((await handle.usage({requestId:'first'})).totals,usage.totals);
-  const beforeCold=await handle.usage();await reopened.close();
-  let readable=true;const numeric=await f.open({channels:[],providers:[],authorize:a=>readable&&a.action==='read'&&a.sources.length===0&&a.model===undefined,resolveCredential:()=>{throw new Error('usage resolved credential');}});
-  const numericHandle=await numeric.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
-  assert.deepEqual(await numericHandle.usage(),beforeCold);readable=false;await assert.rejects(numericHandle.usage(),/forbidden/);
-});
+}
 
-test('generation boundary hides further delegation while each child uses its configured tools; one permit never deadlocks',async t=>{
-  const seen:ModelPayload[]=[];let forbidden=0;
-  const f=await setup(t,{channels:[channel('workflow',{tools:['query'],worker:{...worker,tools:['query']}})],maxConcurrentRequests:1,maxConcurrentTools:1,registeredTools:[defineTool({...query(),execute:()=>{forbidden++;return {data:'bad'};}})],protocol:{async *stream(r){
-    const p=r.payload;seen.push(p);const results=receipts(p);
-    if(isWorker(p)){
-      assert.ok(!p.tools?.some(t=>['query','conversation_create'].includes(t.name)));
-      if(!results.length){yield invoke('conversation_create',{key:'escape',target:'worker',material:'escape'});return;}
-      assert.match(JSON.stringify(results),/delegation-generation-limit/);yield end('restricted');return;
-    }
-    if(!results.length){yield invoke('conversation_create',{key:'one',target:'worker',material:'one'});return;}
-    if(!results.some(value=>value.items)){yield invoke('conversation_observe',{wait:true});return;}
-    yield end('done');
-  }}});
-  const s=await f.create();assert.equal((await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait()).status,'completed');
-  assert.equal(forbidden,0);assert.equal(values(await f.records(s.sessionId),'conversation:').filter(c=>c.parent).length,1);
-});
-
-test('child cancellation is local',async t=>{
-  let childStarted=false;const f=await setup(t,{channels:[channel('interactive')],protocol:{async *stream(r,signal){
-    const p=r.payload,results=receipts(p);
-    if(isWorker(p)) {childStarted=true;await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));yield end('late');return;}
-    if(!results.length){yield invoke('conversation_create',{key:'cancel',target:'worker',material:'wait'});return;}
-    if(!results.some(value=>value.status==='cancelled')){yield invoke('conversation_cancel',{conversationId:results[0].conversationId});return;}
-    yield {type:'result',text:'parent survived',stop:'stop'};
-  }}});
-  const s=await f.create();assert.equal((await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait()).status,'completed');
-  const records=await f.records(s.sessionId);assert.equal(values(records,'conversation:').find(c=>c.parent).turn.terminal.status,'cancelled');
-  assert.equal((records.get('conversation:main') as any).turn.terminal.text,'parent survived');
-  assert.equal(childStarted,true);validateSessionRecordsFull(records);
-});
-
-test('same-tree observe accepts an ID, rejects snapshot self, exposes reusable wait parameters, and detects an implicit ancestor cycle',async t=>{
- let childId='',parentId='',cycleCode='',cycleDetails:unknown,childGuidance=false,snapshotSelfDenied=false;
- const childReady=deferred();
- const f=await setup(t,{channels:[channel('interactive',{maxGeneration:2})],maxConcurrentRequests:2,protocol:{async *stream(r){
-  const p=r.payload,results=receipts(p);
-  if(isWorker(p)) {
-   childGuidance=p.messages[0].content.includes('use conversation_observe with wait=true');
-   if(!results.length){await childReady.promise;parentId=/Parent conversation: ([^. ]+)/.exec(p.messages[0].content)?.[1]??'';yield invoke('conversation_observe',{conversationIds:[parentId],wait:true});return;}
-   const failure=results.find(value=>value?.error?.code==='wait-deadlock')?.error;
-   const selfDenied=results.some(value=>String(value).includes('conversation-forbidden'));
-   if(failure&&!selfDenied){cycleCode=failure.code;cycleDetails=failure.details;yield invoke('conversation_observe',{conversationIds:[childId]});return;}
-   if(failure){snapshotSelfDenied=selfDenied;yield end('cycle rejected');return;}
-   yield end('unexpected');return;
+/** The newest child id from the caller's own committed create receipts. */
+function lastCreatedId(request: ModelRequest): string {
+  let found: string | undefined;
+  for (const message of request.payload.messages) {
+    if (message.role !== 'tool') continue;
+    const parsed = safeParse(message.content);
+    if (parsed !== undefined && typeof parsed.conversationId === 'string') found = parsed.conversationId;
   }
-  if(!results.length){yield invoke('conversation_create',{key:'child',target:'worker',material:'work'});return;}
-  const created=results.find(value=>value.conversationId);
-  if(created&&!results.some(value=>value.items)) {childId=created.conversationId;childReady.resolve();assert.deepEqual(created.wait,{conversationIds:[childId],wait:true});yield invoke('conversation_observe',created.wait);return;}
-  const failed=results.find(value=>value?.error?.code);
-  if(failed)throw new Error(JSON.stringify(failed));
-  yield {type:'result',text:'finished',stop:'stop'};
- }}});
- const s=await f.create(),result=await(await s.submit({branchId:'main',requestId:'same-tree-wait',content:'root'})).wait();
- const finalCalls=values(await f.records(s.sessionId),'call:');assert.equal(result.status,'completed');assert.ok(childId,JSON.stringify({result,calls:finalCalls}));assert.ok(parentId);assert.equal(childGuidance,true);assert.equal(snapshotSelfDenied,true,JSON.stringify(finalCalls.filter(call=>call.name==='conversation_observe')));
- assert.equal(cycleCode,'wait-deadlock');assert.deepEqual(cycleDetails,{constraint:'wait-cycle',conversationId:childId,targetConversationId:parentId});
- const records=await f.records(s.sessionId),observer=values(records,'call:').find(call=>call.name==='conversation_observe'&&call.conversationKey!=='main'&&call.prepared?.wait);
- assert.equal(observer.attempts,0,'rejected wait was not durably dispatched as a blocking edge');
- assert.equal(observer.details.constraint,'wait-cycle');validateSessionRecordsFull(records);
-});
+  assert.ok(found !== undefined, 'no create receipt in the caller history');
+  return found;
+}
 
-test('finite recursive delegation and upward communication cannot grant lifecycle control',async t=>{
-  let parentId='',siblingId='';
-  const f=await setup(t,{channels:[channel('interactive',{maxGeneration:2,maxChildren:6})],maxConcurrentRequests:1,maxConcurrentTools:1,protocol:{async *stream(r){
-    const p=r.payload,results=receipts(p);
-    if(isWorker(p)) {
-      const level=Number(/Generation: (\d+)/.exec(p.messages[0].content)?.[1]);
-      if(level===2){assert.ok(!p.tools?.some(t=>t.name==='conversation_create'));yield end('leaf');return;}
-      if(!results.length){yield invoke('conversation_cancel',{conversationId:parentId});return;}
-      if(results.length===1){assert.match(String(results[0]),/conversation-forbidden/);yield invoke('conversation_observe',{conversationIds:[parentId]});return;}
-      if(results.length===2){assert.equal(results[1]?.reason,'snapshot');assert.ok(results[1]?.items?.some((item:any)=>item.conversationId===parentId));yield invoke('conversation_create',{key:'leaf',target:'worker',material:'leaf'});return;}
-      if(!results.some(value=>value.items)){yield invoke('conversation_observe',{wait:true});return;}
-      yield end('child');return;
-    }
-    if(!results.length){yield invoke('conversation_create',{key:'a',target:'worker',material:'a'});return;}
-    siblingId=results[0].conversationId;
-    if(!results.some(value=>value.items)){yield invoke('conversation_observe',{wait:true});return;}
-    yield {type:'result',text:'finished',stop:'stop'};
-  }}});
-  const s=await f.create();parentId=(await s.view()).conversationId!;
-  assert.equal((await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait()).status,'completed');
-  const records=await f.records(s.sessionId);assert.deepEqual(values(records,'conversation:').filter(c=>c.parent).map(c=>c.generation).sort(),[1,2]);
-  validateSessionRecordsFull(records);
-  for(const change of ['generation','tools','parent','deadline','identity']) {
-    const forged=new Map(records),entry=[...records].find(([key,c])=>key.startsWith('conversation:')&&c.generation===2)!;const c=structuredClone(entry[1]);
-    if(change==='generation')c.generation=1;if(change==='tools')c.tools.push('outside');if(change==='parent')c.parent.key='missing';
-    if(change==='deadline')c.turn.deadlineAt--;if(change==='identity')c.id='00000000-0000-4000-8000-000000000000';
-    forged.set(entry[0],c);assert.throws(()=>validateSessionRecordsFull(forged),/corrupt-session/);
+/** A scripted observe(wait) call on the caller's own parent conversation. */
+function observeParent(): (request: ModelRequest) => ModelEvent {
+  return request => {
+    const match = PARENT_ID.exec(request.payload.messages[0].content);
+    assert.ok(match !== null, 'the child prefix must name its parent');
+    return toolResult(['conversation_observe', JSON.stringify({ conversationIds: [match[1]], wait: true })]);
+  };
+}
+
+/** A scripted ask/send call on the newest created child. */
+function messageCall(mode: 'ask' | 'send', content: string): (request: ModelRequest) => ModelEvent {
+  return request => toolResult(['conversation_message', JSON.stringify({ mode, conversationId: lastCreatedId(request), content })]);
+}
+
+/** A scripted cancel call on the newest created child. */
+function cancelChild(): (request: ModelRequest) => ModelEvent {
+  return request => toolResult(['conversation_cancel', JSON.stringify({ conversationId: lastCreatedId(request) })]);
+}
+
+/** One lane step: an optional gate before the yielded result. */
+type Step = { gate?: Promise<void>; result: ModelEvent | ((request: ModelRequest) => ModelEvent) };
+
+/** One conversation's scripted stream lane; every step is consumed in order. */
+class Lane {
+  streams = 0;
+  private readonly steps: Step[];
+
+  constructor(steps: readonly (ModelEvent | ((request: ModelRequest) => ModelEvent) | Step)[]) {
+    this.steps = steps.map(step => ('result' in step ? (step as Step) : { result: step as ModelEvent }));
   }
-});
 
-test('nested ask and send require current source read authorization independently of tool execution',async t=>{
-  let parentId='',bridgeId='',askCalls=0;const bridgeAnswered=deferred(),sendAccepted=deferred(),parentRead=deferred();
-  const configured=defineInteractiveChannel({name:'investigation',version:'1',tools:['query'],conversation:{...parent,tools:['query']},
-    delegation:{targets:{bridge:{...worker,instructions:'BRIDGE',tools:['query']},restricted:{...worker,instructions:'RESTRICTED',tools:[]}},maxGeneration:1,maxChildren:2},
-    limits:{timeoutMs:10000,maxModelCalls:20,maxToolCalls:30}});
-  const f=await setup(t,{channels:[configured],protocol:{async *stream(r){
-    const p=r.payload,results=receipts(p),system=p.messages[0].content;
-    if(!p.tools?.length){askCalls++;yield {type:'result',text:'private query summary',stop:'stop'};return;}
-    if(system.includes('BRIDGE')) {
-      if(!results.length){await parentRead.promise;yield invoke('conversation_message',{mode:'ask',conversationId:parentId,content:'summarize query'});return;}
-      bridgeAnswered.resolve();yield end('bridge finished');return;
+  stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
+    this.streams += 1;
+    const step = this.steps.shift();
+    assert.ok(step !== undefined, 'unexpected model request on a spent lane');
+    return play(step, request);
+  }
+}
+
+/** Yield one lane step after its gate, resolving a thunk result against the request. */
+async function *play(step: Step, request: ModelRequest): AsyncGenerator<ModelEvent> {
+  if (step.gate !== undefined) await step.gate;
+  yield typeof step.result === 'function' ? step.result(request) : step.result;
+}
+
+/** One immediate result stream. */
+async function *now(event: ModelEvent): AsyncGenerator<ModelEvent> {
+  yield event;
+}
+
+/** One result stream parked until its gate opens. */
+async function *later(gate: Promise<void>, event: ModelEvent): AsyncGenerator<ModelEvent> {
+  await gate;
+  yield event;
+}
+
+/** Protocol double routing each stream to a lane by its system-prefix marker. */
+class Router implements ProviderProtocol {
+  calls = 0;
+  readonly requests: ModelRequest[] = [];
+
+  constructor(private readonly lanes: ReadonlyMap<string, ProviderProtocol>) {}
+
+  stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> {
+    this.calls += 1;
+    this.requests.push(request);
+    const marker = request.payload.messages[0]?.content ?? '';
+    for (const [key, lane] of this.lanes) {
+      if (marker.includes(key)) return lane.stream(request, signal);
     }
-    if(system.includes('RESTRICTED')) {
-      assert.ok(!p.tools?.some(tool=>tool.name==='query'),'read access to parent material does not add query execution authority');
-      if(!results.length){await bridgeAnswered.promise;yield invoke('conversation_message',{mode:'ask',conversationId:bridgeId,content:'summarize what you learned'});return;}
-      if(!p.messages.some(m=>m.content.includes('Internal conversation message'))){await sendAccepted.promise;yield {type:'result',text:'ready to finish',stop:'stop'};return;}
-      yield end('restricted');return;
+    throw new Error(`unknown conversation lane: ${marker.slice(0, 40)}`);
+  }
+}
+
+/** One test's data directory plus every server it opened. */
+class Workspace {
+  readonly dataDir: string;
+  readonly servers: AgentServer[] = [];
+
+  constructor(t: TestContext) {
+    this.dataDir = mkdtempSync(join(tmpdir(), 'solaris-delegation-'));
+    t.after(async () => {
+      for (const server of this.servers) await server.close();
+      rmSync(this.dataDir, { recursive: true, force: true });
+    });
+  }
+
+  /** Assemble one server over the delegation channel and open its session. */
+  open(protocol: ProviderProtocol, sessionId: string, delegation: DelegationInput = DELEGATION): { server: AgentServer; session: Session } {
+    const server = this.server(protocol, delegation);
+    const session = server.createSession({ channel: CHANNEL, sessionId, principal: PRINCIPAL });
+    return { server, session };
+  }
+
+  /** Assemble one server over the delegation channel without opening a session. */
+  server(protocol: ProviderProtocol, delegation: DelegationInput = DELEGATION): AgentServer {
+    const channel = defineInteractiveChannel({
+      name: CHANNEL,
+      version: '1',
+      model: 'prov/text',
+      instructions: PARENT_MARKER,
+      sampling: { maxOutputTokens: 256 },
+      delegation,
+    });
+    const server = createAgentServer({
+      dataDir: this.dataDir,
+      channels: [channel],
+      providers: [PROVIDER],
+      authorize: () => true,
+      resolveCredential: () => 'secret',
+      protocol,
+    });
+    this.servers.push(server);
+    return server;
+  }
+
+  /** The committed journal rows of one session. */
+  journal(session: Session): JournalLine[] {
+    const text = readFileSync(join(this.dataDir, CHANNEL, `${session.sessionId}.jsonl`), 'utf8');
+    return text.trimEnd().split('\n').map(line => JSON.parse(line) as JournalLine);
+  }
+
+  /** The latest record values under one journal id prefix. */
+  records(session: Session, prefix: string): Map<string, Recorded> {
+    const latest = new Map<string, Recorded>();
+    for (const row of this.journal(session)) {
+      for (const change of row.changes) {
+        if (change.id.startsWith(prefix)) latest.set(change.id, change.value);
+      }
     }
-    if(!results.length){yield {type:'result',text:'',stop:'tools',toolCalls:['bridge','restricted'].map(key=>({id:key,name:'conversation_create',arguments:JSON.stringify({key,target:key,material:'coordinate'})}))};return;}
-    const children=results.filter(value=>value.conversationId);bridgeId=children[0].conversationId;
-    if(results.length===2){yield invoke('query',{caseId:'private'});return;}
-    parentRead.resolve();await bridgeAnswered.promise;
-    if(!results.some(value=>value.accepted===true)){yield invoke('conversation_message',{mode:'send',conversationId:children[1].conversationId,content:'private query summary'});return;}
-    sendAccepted.resolve();
-    const observation=results.findLast(value=>Array.isArray(value.items));
-    if(!observation||observation.items.some((item:{status:string})=>item.status!=='completed')){yield invoke('conversation_observe',{wait:true});return;}
-    yield {type:'result',text:'complete',stop:'stop'};
-  }}});
-  const s=await f.create();parentId=(await s.view()).conversationId!;
-  const result=await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait();
-  assert.equal(result.status,'completed');assert.equal(askCalls,2);
-  validateSessionRecordsFull(await f.records(s.sessionId));
-});
+    return latest;
+  }
 
-for(const kind of ['workflow','interactive'] as const)test(`${kind}: child ask of an idle parent is independent and send wakes the pending observation`,async t=>{
-  let parentId='',answered=false,sampled=0;
-  const f=await setup(t,{channels:[channel(kind)],maxConcurrentRequests:1,maxConcurrentTools:1,protocol:{async *stream(r,signal){
-    const p=r.payload,results=receipts(p);sampled++;yield {type:'usage',usage:{input:10,output:2},finalFields:['input','output']};
-    if(!p.tools?.length){answered=true;yield {type:'result',text:'continue safely',stop:'stop'};return;}
-    if(isWorker(p)) {
-      if(!results.length){yield invoke('conversation_message',{mode:'ask',conversationId:parentId,content:'clarify scope'});return;}
-      if(results.length===1){yield invoke('conversation_message',{mode:'send',conversationId:parentId,content:'need parent coordination'});return;}
-      yield end('child complete');return;
+  /** The journal seq of the row committing one record's given status. */
+  seqOf(session: Session, id: string, status: string): number {
+    for (const row of this.journal(session)) {
+      for (const change of row.changes) {
+        if (change.id === id && change.value.status === status) return row.seq;
+      }
     }
-    if(!results.length){parentId=/Conversation identity: ([^ .]+)/.exec(p.messages[0].content)?.[1]??parentId;yield invoke('conversation_create',{key:'a',target:'worker',material:'child'});return;}
-    if(!results.some(value=>value.reason==='message')){yield invoke('conversation_observe',{wait:true});return;}
-    assert.ok(p.messages.some(m=>m.content.includes('need parent coordination')));
-    yield kind==='interactive'?{type:'result',text:'coordinated',stop:'stop'}:end('coordinated');
-  }}});
-  const s=await f.create();parentId=(await s.view()).conversationId!;
-  assert.equal((await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait()).status,'completed');assert.equal(answered,true);
-  const usage=await s.usage({requestId:'r'});assert.equal(usage.totals.attempts,sampled);assert.equal(usage.totals.tokens.total,sampled*12);assert.equal(usage.byPurpose.find(row=>row.purpose==='ask')?.usage.attempts,1);
-  assert.deepEqual(usage.totals,(await s.usage()).totals);
-  if(kind==='workflow')assert.deepEqual((await s.usage({requestId:'r',investigationRef:'conversation:parent'})).totals,usage.totals);
-  else assert.ok((await s.messages()).items.some(m=>m.senderConversationId&&m.content.includes('need parent coordination')));
-  validateSessionRecordsFull(await f.records(s.sessionId));
+    throw new Error(`no ${status} commit for ${id}`);
+  }
+
+  /** The parsed tool receipts of the main conversation, newest last. */
+  receipts(session: Session): Recorded[] {
+    return session.messages({ limit: 200 }).items
+      .filter(item => item.role === 'tool')
+      .map(item => safeParse(item.content))
+      .filter((value): value is Recorded => value !== undefined);
+  }
+
+  /** One committed tool receipt of the main conversation, by tool name. */
+  receipt(session: Session, name: string): Recorded {
+    const item = session.messages({ limit: 200 }).items
+      .find(message => message.role === 'tool' && message.name === name && safeParse(message.content) !== undefined);
+    assert.ok(item !== undefined, `no ${name} receipt`);
+    return safeParse(item.content) as Recorded;
+  }
+}
+
+/** Poll one committed-state condition; a timeout is a failure, never a hang. */
+async function until(check: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('condition not reached in time');
+    await delay(5);
+  }
+}
+
+/** The child records of one session, by their journal key. */
+function children(space: Workspace, session: Session): Map<string, Recorded> {
+  return space.records(session, 'conversation:child:');
+}
+
+/** The newest created child id of one session's committed create receipts. */
+function createdId(space: Workspace, session: Session): string {
+  return space.receipt(session, 'conversation_create').conversationId as string;
+}
+
+test('observe wait returns when the child completes', async t => {
+  const space = new Workspace(t);
+  const parent = new Lane([createCall('a'), toolResult(['conversation_observe', '{"wait": true}']), textResult('done')]);
+  const child = new Lane([toolResult(['end', '{"answer": "found"}'])]);
+  const protocol = new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
+  const { session } = space.open(protocol, crypto.randomUUID());
+  assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'completed', output: 'done' });
+  // 创建回执:身份、代数、wait 参数;观察回执:有界摘要与 completed 原因
+  const created = space.receipt(session, 'conversation_create');
+  assert.equal(created.generation, 1);
+  assert.equal(created.status, 'working');
+  assert.deepEqual(created.wait, { conversationIds: [created.conversationId], wait: true });
+  const observed = space.receipt(session, 'conversation_observe');
+  assert.equal(observed.reason, 'completed');
+  const [item] = observed.items as Recorded[];
+  assert.equal(item.conversationId, created.conversationId);
+  assert.equal(item.status, 'completed');
+  assert.equal(item.generation, 1);
+  // 子对话完成于 end 候选;子记录与创建批同 journal 原子提交
+  const records = children(space, session);
+  assert.deepEqual([...records.keys()], [`conversation:child:${parentTurnId(space, session)}:a`]);
+  const [key] = [...records.keys()];
+  const record = records.get(key) as Recorded;
+  assert.equal(record.status, 'completed');
+  assert.deepEqual(record.candidate, { answer: 'found' });
+  const createRow = space.journal(session)
+    .find(row => row.changes.some(change => change.id === key)) as JournalLine;
+  const ids = createRow.changes.map(change => change.id);
+  assert.ok(ids.includes(`message:${record.conversationId}:0`));
+  assert.ok(ids.includes(`message:${record.conversationId}:1`));
+  assert.ok(ids.some(id => id.startsWith('call:')));
+  assert.ok(ids.some(id => /^message:\d+$/.test(id)));
+  // 子对话的 attempt 与主对话同键身份:`attempt:<requestRef>:<number>`,终态替换同一条
+  const childRequest = [...space.records(session, 'request:').entries()]
+    .find(([, value]) => ((value.messages ?? []) as { content: string }[])[0]?.content.includes(CHILD_MARKER));
+  assert.ok(childRequest !== undefined, 'the child request must be frozen in the journal');
+  const childRef = childRequest[0].slice('request:'.length);
+  const changes = space.journal(session).flatMap(row => row.changes);
+  assert.deepEqual(changes.filter(change => change.id === `attempt:${childRef}`), []);
+  const childAttempts = changes.filter(change => change.id === `attempt:${childRef}:1`);
+  assert.deepEqual(childAttempts.map(change => change.value.status), ['pending', 'succeeded']);
+  assert.deepEqual(childAttempts.map(change => change.value.number), [1, 1]);
+  // 主对话请求注入四个委派系统工具
+  assert.deepEqual(protocol.requests[0].payload.tools?.map(tool => tool.name), [
+    'end', 'read_artifact', 'conversation_create', 'conversation_observe', 'conversation_cancel', 'conversation_message',
+  ]);
 });
 
-test('close and explicit recovery restore child identity and original idle wait',async t=>{
-  const release=deferred();let paused=true,childAttempts=0;
-  const protocol:NonNullable<ServerOptions['protocol']>={async *stream(r,signal){
-    const p=r.payload,results=receipts(p);
-    if(isWorker(p)){childAttempts++;if(paused)await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));yield end('saved child');return;}
-    if(!results.length){yield invoke('conversation_create',{key:'original',target:'worker',material:'child'});return;}
-    if(!results.some(value=>value.items)){yield invoke('conversation_observe',{wait:true});return;}
-    yield {type:'result',text:'resumed',stop:'stop'};
-  }};
-  const f=await setup(t,{channels:[channel('interactive')],protocol});
-  const s=await f.create();await s.submit({branchId:'main',requestId:'r',content:'root'});
-  await until(async()=>values(await f.records(s.sessionId),'call:').some(call=>call.name==='conversation_observe'&&call.prepared&&!call.outcome));
-  const before=await f.records(s.sessionId),original=values(before,'conversation:').find(c=>c.parent).id,waitCall=values(before,'call:').find(call=>call.name==='conversation_observe')!;
-  assert.equal(waitCall.attempts,1);assert.equal(typeof waitCall.startedAt,'number');
-  await f.core.close();paused=false;
-  const core=await f.open();await core.recover();const reopened=await core.openSession({channel:'investigation',sessionId:s.sessionId,principal:owner});
-  assert.equal((await reopened.submission('r').wait()).status,'completed');
-  const records=await f.records(s.sessionId);assert.deepEqual(values(records,'conversation:').filter(c=>c.parent).map(c=>c.id),[original]);assert.equal(childAttempts,2);const restored=values(records,'call:').find(call=>call.callRef===waitCall.callRef)!;assert.equal(restored.attempts,1);assert.equal(restored.startedAt,waitCall.startedAt);validateSessionRecordsFull(records);
-  // A new main input must not adopt or control the previous turn's child.
-  const next=await reopened.submit({branchId:'main',requestId:'next',content:'new root'});assert.equal((await next.wait()).status,'completed');
+/** The parent turn id that names the children of the r1 turn. */
+function parentTurnId(space: Workspace, session: Session): string {
+  const turn = [...space.records(session, 'turn:').values()].find(value => value.requestId === 'r1');
+  assert.ok(turn !== undefined);
+  return turn.turnId as string;
+}
+
+/** The journal id of the r1 turn: `turn:<turnId>`, the turn's own identity. */
+function turnKey(space: Workspace, session: Session): string {
+  return `turn:${parentTurnId(space, session)}`;
+}
+
+test('mutual wait reports wait-deadlock without crashing', async t => {
+  const space = new Workspace(t);
+  const parent = new Lane([createCall('a'), toolResult(['conversation_observe', '{"wait": true}']), textResult('done')]);
+  const child = new Lane([observeParent(), toolResult(['end', '{"answer": "ok"}'])]);
+  const protocol = new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
+  const { session } = space.open(protocol, crypto.randomUUID());
+  assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'completed', output: 'done' });
+  // 隐式父子依赖先于显式等待成立,故闭环的一方固定是子项
+  const blocked = [...space.records(session, 'call:').values()]
+    .find(call => call.name === 'conversation_observe' && call.status === 'failed');
+  assert.ok(blocked !== undefined);
+  const error = blocked.error as Recorded;
+  assert.equal(error.code, 'wait-deadlock');
+  assert.deepEqual(error.details, {
+    constraint: 'wait-cycle',
+    conversationId: createdId(space, session),
+    targetConversationId: MAIN_ID,
+  });
+  assert.deepEqual([...children(space, session).values()].map(record => record.status), ['completed']);
 });
 
-test('system names are reserved and channel recursion limits are validated',()=>{
-  const empty=conversationTool('conversation_create',[]);
-  assert.throws(()=>empty.parseArguments({key:'a',target:'missing',material:'child'}));
-  assert.throws(()=>channel('workflow',{maxGeneration:-1}),/invalid-limit/);
-  assert.throws(()=>channel('workflow',{maxChildren:0}),/invalid-limit|invalid-configuration/);
-  for(const name of ['conversation_create','conversation_observe','conversation_cancel','conversation_message'])assert.throws(()=>defineTool({...query(),name}),/reserved-tool-name/);
+test('ask answers from the target closed snapshot', async t => {
+  const space = new Workspace(t);
+  const parent = new Lane([
+    createCall('a', 'probe', 'source material'),
+    toolResult(['conversation_observe', '{"wait": true}']),
+    messageCall('ask', 'what did you find'),
+    textResult('done'),
+  ]);
+  const child = new Lane([toolResult(['end', '{"answer": "nested"}']), textResult('the answer is nested')]);
+  const protocol = new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
+  const { session } = space.open(protocol, crypto.randomUUID());
+  assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'completed', output: 'done' });
+  assert.deepEqual(space.receipt(session, 'conversation_message'), { answer: 'the answer is nested' });
+  // ask 请求:目标闭合快照 + 固定指令 + 问题,无工具定义
+  const ask = protocol.requests.find(request =>
+    request.payload.messages.some(message => message.content.includes('Answer this inquiry')));
+  assert.ok(ask !== undefined);
+  assert.equal(ask.payload.tools, undefined);
+  const { messages } = ask.payload;
+  assert.deepEqual(messages.map(message => message.role), ['system', 'user', 'assistant', 'tool', 'system', 'user']);
+  assert.equal(messages[1].content, 'source material');
+  assert.equal(messages.at(-1)?.content, 'what did you find');
 });
 
-test('a failing child preserves the sibling and parent execution',async t=>{
-  const seen=new Map<string,string>();const f=await setup(t,{channels:[channel('workflow')],protocol:{async *stream(r){
-    const p=r.payload,results=receipts(p);
-    if(isWorker(p)){if(p.messages.some(m=>m.content==='failure'))throw new ModelError('child-model-failed');yield end('sibling success');return;}
-    if(!results.length){yield {type:'result',text:'',stop:'tools',toolCalls:['failure','success'].map(key=>({id:key,name:'conversation_create',arguments:JSON.stringify({key,target:'worker',material:key})}))};return;}
-    for(const result of results)for(const item of result.items??[])seen.set(item.conversationId,item.status);
-    const pending=results.filter(value=>value.conversationId&&!['completed','failed'].includes(seen.get(value.conversationId)??'')).map(value=>value.conversationId);
-    if(pending.length){yield invoke('conversation_observe',{conversationIds:pending,wait:true});return;}
-    yield end('parent adopted partial success');
-  }}});
-  const s=await f.create();assert.equal((await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait()).status,'completed');
-  assert.deepEqual([...seen.values()].sort(),['completed','failed']);validateSessionRecordsFull(await f.records(s.sessionId));
+test('send material is consumed at the next boundary', async t => {
+  const space = new Workspace(t);
+  const accepted = Promise.withResolvers<void>();
+  const parent = new Lane([
+    createCall('a'),
+    messageCall('send', 'focus on the second host'),
+    textResult('done'),
+  ]);
+  // 子项的首轮结果等接纳落盘后才产出:补充材料必须由目标在下一个安全边界消费
+  const child = new Lane([
+    { gate: accepted.promise, result: toolResult(['end', '{"answer": "ok"}']) },
+    toolResult(['end', '{"answer": "ok"}']),
+  ]);
+  const protocol = new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
+  const { session } = space.open(protocol, crypto.randomUUID());
+  const submission = await session.submit('r1', 'go');
+  await until(() => space.records(session, 'inbox:').size === 1);
+  accepted.resolve();
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: 'done' });
+  const sent = space.receipt(session, 'conversation_message');
+  assert.equal(sent.accepted, true);
+  assert.deepEqual([...space.records(session, 'inbox:').values()].map(message => message.delivery), ['consumed']);
+  // 子对话下一请求按接纳顺序携带内部消息,位置紧接该轮已闭合的批次
+  const carrying = protocol.requests.filter(request =>
+    request.payload.messages.some(message => message.content.includes('Internal message from conversation')));
+  assert.ok(carrying.length > 0);
+  const { messages } = carrying[0].payload;
+  const internal = messages.at(-1);
+  assert.ok(internal !== undefined);
+  assert.equal(internal.role, 'user');
+  assert.ok(internal.content.includes('Internal message from conversation'));
+  assert.ok(internal.content.includes('focus on the second host'));
+  assert.equal(messages.at(-2)?.role, 'tool');
 });
 
-test('cancelled non-cooperative child tool cannot publish late evidence',async t=>{
-  const started=deferred(),release=deferred();
-  const f=await setup(t,{channels:[channel('interactive',{tools:['query'],parent:{...parent,tools:['query']},worker:{...worker,tools:['query']}})],registeredTools:[defineTool({...query(),execute:async()=>{started.resolve();await release.promise;return {data:'LATE EVIDENCE'};}})],protocol:{async *stream(r){
-    const p=r.payload,results=receipts(p);
-    if(isWorker(p)){if(!results.length){yield invoke('query',{caseId:'child'});return;}yield end('late');return;}
-    if(!results.length){yield invoke('conversation_create',{key:'a',target:'worker',material:'a'});return;}
-    if(!results.some(value=>value.status==='cancelled')){await started.promise;yield invoke('conversation_cancel',{conversationId:results[0].conversationId});return;}
-    yield {type:'result',text:'parent alive',stop:'stop'};
-  }}});
-  const s=await f.create();assert.equal((await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait()).status,'completed');
-  const before=await f.records(s.sessionId),call=values(before,'call:').find(call=>call.name==='query');assert.equal(call.outcome,'cancelled');assert.equal(call.evidence,undefined);
-  release.resolve();await delay(25);assert.deepEqual(await f.records(s.sessionId),before);
+test('generation limit hides and rejects deep creation', async t => {
+  const space = new Workspace(t);
+  const parent = new Lane([createCall('a'), textResult('done')]);
+  const child = new Lane([toolResult(['conversation_create', '{"key": "g", "target": "probe"}']), toolResult(['end', '{"answer": "deep"}'])]);
+  const protocol = new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
+  const { session } = space.open(protocol, crypto.randomUUID(), { ...DELEGATION, maxGeneration: 1 });
+  assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'completed', output: 'done' });
+  // 第 1 代请求的工具面不暴露 create;伪造调用得到拒绝回执而非子对话
+  const childRequest = protocol.requests.find(request => request.payload.messages[0].content.includes(CHILD_MARKER));
+  assert.ok(childRequest !== undefined);
+  const names = childRequest.payload.tools?.map(tool => tool.name) ?? [];
+  assert.equal(names.includes('conversation_create'), false);
+  const deep = [...space.records(session, 'call:').values()]
+    .find(call => call.name === 'conversation_create' && (call.error as Recorded | undefined)?.code === 'delegation-generation-limit');
+  assert.ok(deep !== undefined);
+  assert.equal(deep.status, 'failed');
+  assert.equal(children(space, session).size, 1);
 });
 
-test('active child capacity is checked at creation and released after cancellation',async t=>{
-  const f=await setup(t,{channels:[channel('interactive',{maxChildren:1})],protocol:{async *stream(r,signal){
-    const p=r.payload,results=receipts(p);
-    if(isWorker(p)){await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));yield end('late');return;}
-    if(!results.length){yield {type:'result',text:'',stop:'tools',toolCalls:['a','b'].map(key=>({id:key,name:'conversation_create',arguments:JSON.stringify({key,target:'worker',material:key})}))};return;}
-    assert.equal(results[1]?.error?.code,'delegation-capacity');assert.equal(results[1]?.error?.details?.constraint,'capacity');
-    if(!results.some(value=>value.status==='cancelled')){yield invoke('conversation_cancel',{conversationId:results[0].conversationId});return;}
-    yield {type:'result',text:'bounded',stop:'stop'};
-  }}});
-  const s=await f.create();assert.equal((await(await s.submit({branchId:'main',requestId:'r',content:'root'})).wait()).status,'completed');
-  assert.equal(values(await f.records(s.sessionId),'conversation:').filter(c=>c.parent).length,1);
+test('capacity limit rejects beyond max_children', async t => {
+  const space = new Workspace(t);
+  const parent = new Lane([
+    toolResult(
+      ['conversation_create', '{"key": "a", "target": "probe", "material": "one"}'],
+      ['conversation_create', '{"key": "b", "target": "probe", "material": "two"}'],
+    ),
+    textResult('done'),
+  ]);
+  const child = new Lane([toolResult(['end', '{"answer": "ok"}'])]);
+  const protocol = new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
+  const { session } = space.open(protocol, crypto.randomUUID(), { ...DELEGATION, maxChildren: 1 });
+  assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'completed', output: 'done' });
+  const rejected = [...space.records(session, 'call:').values()]
+    .find(call => (call.error as Recorded | undefined)?.code === 'delegation-capacity');
+  assert.ok(rejected !== undefined);
+  assert.equal(rejected.status, 'failed');
+  assert.equal(children(space, session).size, 1);
+});
+
+test('parent completion waits for the children', async t => {
+  const space = new Workspace(t);
+  const gate = Promise.withResolvers<void>();
+  const parent = new Lane([createCall('a'), textResult('done')]);
+  const child = new Lane([{ gate: gate.promise, result: toolResult(['end', '{"answer": "slow"}']) }]);
+  const protocol = new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
+  const { session } = space.open(protocol, crypto.randomUUID());
+  const submission = await session.submit('r1', 'go');
+  // 子项被门控时,完成候选不得提前提交
+  const early = await Promise.race([submission.wait().then(() => 'settled'), delay(150).then(() => 'waiting')]);
+  assert.equal(early, 'waiting');
+  gate.resolve();
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: 'done' });
+  const records = children(space, session);
+  const [key] = [...records.keys()];
+  assert.ok(space.seqOf(session, key, 'completed') < space.seqOf(session, turnKey(space, session), 'completed'));
+});
+
+test('cancel stops the child subtree', async t => {
+  const space = new Workspace(t);
+  const cancelGate = Promise.withResolvers<void>();
+  const deepGate = Promise.withResolvers<void>();
+  const parent = new Lane([createCall('c'), { gate: cancelGate.promise, result: cancelChild() }, textResult('done')]);
+  const child = new Lane([
+    toolResult(['conversation_create', '{"key": "g", "target": "probe"}']),
+    { gate: deepGate.promise, result: textResult('never') },
+    { gate: deepGate.promise, result: textResult('never') },
+  ]);
+  const protocol = new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
+  const { session } = space.open(protocol, crypto.randomUUID());
+  const submission = await session.submit('r1', 'go');
+  // 孙级已在采样中,取消对其整棵子树生效
+  await until(() => children(space, session).size === 2 && child.streams >= 3);
+  cancelGate.resolve();
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: 'done' });
+  const cancelled = space.receipt(session, 'conversation_cancel');
+  assert.equal(cancelled.status, 'cancelled');
+  assert.deepEqual([...children(space, session).values()].map(record => record.status).sort(), ['cancelled', 'cancelled']);
+  assert.deepEqual([...space.records(session, 'turn:').values()].map(turn => turn.status), ['completed']);
+});
+
+test('recovery resumes the admitted wait', async t => {
+  const space = new Workspace(t);
+  const sessionId = crypto.randomUUID();
+  const deepGate = Promise.withResolvers<void>();
+  const parent = new Lane([createCall('c'), toolResult(['conversation_observe', '{"wait": true}'])]);
+  // 孙级与子级共用同一 target 前缀(同 lane):按前缀里的父 id 分辨两者,
+  // 使脚本不依赖两次派发在事件循环里的先后;孙级崩溃前的采样被门控在途中
+  const nested: ProviderProtocol = {
+    stream(request: ModelRequest): AsyncIterable<ModelEvent> {
+      const parentId = PARENT_ID.exec(request.payload.messages[0]?.content ?? '')?.[1];
+      if (parentId !== MAIN_ID) return later(deepGate.promise, toolResult(['end', '{"answer": "never"}']));
+      if (!request.payload.messages.some(message => message.role === 'tool')) {
+        return now(toolResult(['conversation_create', '{"key": "g", "target": "probe"}']));
+      }
+      return now(toolResult(['conversation_observe', JSON.stringify({ conversationIds: [lastCreatedId(request)], wait: true })]));
+    },
+  };
+  const first = space.open(new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, nested]])), sessionId);
+  await first.session.submit('r1', 'go');
+  // 中断:父级与子级都挂在已接纳的 observe 等待上,孙级在采样中
+  await until(() => [...space.records(first.session, 'call:').values()]
+    .filter(call => call.name === 'conversation_observe' && call.status === 'running').length === 2);
+  const before = [...children(space, first.session).keys()];
+  assert.equal(before.length, 2);
+  await first.server.close();
+  const resumedParent = new Lane([textResult('resumed')]);
+  const resumedChild = new Lane([toolResult(['end', '{"answer": "late"}'])]);
+  const reopened = space.open(new Router(new Map([[PARENT_MARKER, resumedParent], [CHILD_MARKER, resumedChild]])), sessionId);
+  assert.equal(reopened.session.recover(), true);
+  const replayed = await reopened.session.submit('r1', 'go');
+  assert.deepEqual(await replayed.wait(), { status: 'completed', output: 'resumed' });
+  // 稳定身份:同一批子对话被续用,孙级以 result-unknown 收尾,子级完成
+  const after = children(space, reopened.session);
+  assert.deepEqual([...after.keys()], before);
+  assert.deepEqual([...after.values()]
+    .map(record => [record.status, record.code, record.candidate])
+    .sort(), [['completed', undefined, { answer: 'late' }], ['failed', 'result-unknown', undefined]]);
+  const waits = [...space.records(reopened.session, 'call:').values()].filter(call => call.name === 'conversation_observe');
+  assert.deepEqual([...new Set(waits.map(call => call.status))], ['succeeded']);
+  const observed = space.receipts(reopened.session).find(value => value.reason === 'completed');
+  assert.ok(observed !== undefined);
+  assert.equal((observed.items as Recorded[])[0].status, 'completed');
+});
+
+test('same key create finds the same child or reports conflict', async t => {
+  const space = new Workspace(t);
+  const parent = new Lane([
+    createCall('a'),
+    createCall('a', 'probe', 'different'),
+    createCall('a'),
+    textResult('done'),
+  ]);
+  const child = new Lane([toolResult(['end', '{"answer": "ok"}'])]);
+  const protocol = new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
+  const { session } = space.open(protocol, crypto.randomUUID());
+  assert.deepEqual(await (await session.submit('r1', 'go')).wait(), { status: 'completed', output: 'done' });
+  // 同 turn 同 key:重试找回同一子项,更换材料报冲突,不重复创建
+  const creates = space.receipts(session).filter(value => typeof value.conversationId === 'string');
+  assert.equal(new Set(creates.map(value => value.conversationId)).size, 1);
+  const conflict = [...space.records(session, 'call:').values()]
+    .find(call => (call.error as Recorded | undefined)?.code === 'delegation-key-conflict');
+  assert.ok(conflict !== undefined);
+  assert.equal(conflict.status, 'failed');
+  assert.equal(children(space, session).size, 1);
+});
+
+test('declaration validation and reserved tool names', () => {
+  assert.throws(
+    () => defineTool({ name: 'conversation_create', description: 'x', parameters: { type: 'object' }, execute: () => null }),
+    (error: unknown) => error instanceof ServiceError && error.code === 'reserved-tool-name',
+  );
+  const bad: unknown[] = [
+    { maxGeneration: 1, targets: {} },
+    { maxGeneration: 1, maxChildren: 0, targets: {} },
+    { maxGeneration: '1', maxChildren: 1, targets: {} },
+    { maxGeneration: 1, maxChildren: 1, targets: { probe: { model: 'prov/text', instructions: 'x' } } },
+  ];
+  for (const delegation of bad) {
+    assert.throws(
+      () => defineInteractiveChannel({
+        name: CHANNEL,
+        version: '1',
+        model: 'prov/text',
+        instructions: 'x',
+        delegation: delegation as DelegationInput,
+      }),
+      (error: unknown) => error instanceof ServiceError && error.code === 'invalid-delegation',
+    );
+  }
 });

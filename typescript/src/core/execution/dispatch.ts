@@ -1,0 +1,146 @@
+/** One frozen request's attempt: registration before the call, its terminal after.
+
+    Every execution policy dispatches model requests the same way: the attempt is
+    registered as `pending` before the call, so a crash leaves a persisted fact
+    instead of an invisible invocation; the call runs under the owning input's
+    cancel signal and absolute deadline; and a received result replaces that
+    record with `succeeded`. Requests stay with their caller — each policy
+    assembles its own messages, attribution and tool schema — while this module
+    owns the attempt lifecycle every policy shares.
+
+    What still differs is the status machine a failed dispatch belongs to, so the
+    caller passes its own terminal and the rules that decide what a failure
+    records. Those rules are facts of the policy, not of this module: a session
+    input that authorized before its round records nothing for a refusal, while a
+    round that checks its own authority treats one as a failed attempt. */
+import type { Provider } from '../../definitions/provider.js';
+import { ModelError } from '../../errors/modelError.js';
+import { ServiceError } from '../../errors/serviceError.js';
+import type { ModelResult, ProviderProtocol } from '../../llm/types.js';
+import { expired } from '../../util/time.js';
+import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, stoppedUnknownAttempt, succeededAttempt } from '../model/attempt.js';
+import type { AttemptRecord } from '../model/attempt.js';
+import type { FrozenRequest } from '../model/request.js';
+
+/** Where one dispatch sends, and what state it registers its attempt against. */
+export type AttemptDispatch = {
+  /** The frozen payload; every attempt of one request reuses it unchanged. */
+  readonly request: FrozenRequest;
+  /** The protocol and provider this request goes over. */
+  readonly protocol: ProviderProtocol;
+  readonly provider: Provider;
+  /** The absolute deadline of the owning input; `undefined` when its policy sets none. */
+  readonly deadlineAt: string | undefined;
+  /** Cooperative cancellation of the owning input. */
+  readonly signal: AbortSignal;
+  /** The credential this dispatch sends with; resolved inside the dispatch's bounds. */
+  readonly secret: () => string;
+  /** Persist one attempt record; false means the owning input already settled. */
+  readonly record: (attempt: AttemptRecord) => boolean;
+  /** Authorize this dispatch; a policy that authorizes per turn passes none. */
+  readonly check?: () => void;
+};
+
+/** How one execution policy closes the facts and the terminal of a failed dispatch. */
+export type FailurePolicy = {
+  /** Whether a failure raised before the call still commits a failed attempt. */
+  readonly recordsUnsent: boolean;
+  /** Whether a failed record keeps the dispatch error — it carries what the send observed. */
+  readonly keepsCause: boolean;
+  /** Whether the input's own deadline outranks both the call and the reported error. */
+  readonly deadlineFirst: boolean;
+  /** Whether an error the dispatch cannot classify settles as `internal-error` instead of escaping. */
+  readonly settlesUnknown: boolean;
+  /** Write the policy's own terminal for a dispatch that ends without a result. */
+  readonly fail: (code: string) => void;
+  /** Close the attempt a stop decision abandoned before it confirmed its stop. */
+  readonly cancel: (startedAt: string | undefined, error: unknown) => void;
+};
+
+/** The attempt record of a dispatch that a stop decision abandoned.
+
+    The abandoned attempt never confirmed its stop, but what its stream already
+    reported stays spend; the policy's own sink decides where that record lands. */
+export function cancelledAttempt(startedAt: string | undefined, error: unknown): AttemptRecord {
+  return stoppedUnknownAttempt(failedAttempt('stop-unknown', startedAt, error));
+}
+
+/** The failed record of one dispatch; only a policy that keeps the cause carries the observation. */
+function failedRecord(policy: FailurePolicy, code: string, startedAt: string | undefined, error: unknown): AttemptRecord {
+  return failedAttempt(code, startedAt, policy.keepsCause ? error : undefined);
+}
+
+/** Record one failed dispatch, then write the policy's terminal.
+
+    A deadline bound reports `deadline` whatever error it surfaced as, and so does
+    any failure that a policy's own expired deadline outranks. An error outside
+    the error contract escapes unless the policy settles it. A cancelled attempt
+    closes through the policy instead and writes no terminal here: its saved stop
+    — or the recoverable checkpoint of a close — already decided. */
+function failed(dispatch: AttemptDispatch, policy: FailurePolicy, error: unknown, startedAt: string | undefined): void {
+  if (error instanceof AttemptAborted) {
+    if (error.reason === 'cancelled') {
+      policy.cancel(startedAt, error);
+      return;
+    }
+    dispatch.record(failedRecord(policy, 'deadline', startedAt, error));
+    policy.fail('deadline');
+    return;
+  }
+  if (policy.deadlineFirst && expired(dispatch.deadlineAt)) {
+    dispatch.record(failedRecord(policy, 'deadline', startedAt, error));
+    policy.fail('deadline');
+    return;
+  }
+  if (error instanceof ModelError) {
+    dispatch.record(failedRecord(policy, error.code, startedAt, error));
+    policy.fail(error.code);
+    return;
+  }
+  if (error instanceof ServiceError) {
+    if (policy.recordsUnsent) dispatch.record(failedRecord(policy, error.code, startedAt, error));
+    policy.fail(error.code);
+    return;
+  }
+  if (policy.settlesUnknown) {
+    dispatch.record(failedRecord(policy, 'internal-error', startedAt, error));
+    policy.fail('internal-error');
+    return;
+  }
+  throw error;
+}
+
+/** Send one frozen request once and commit the attempt it produced.
+
+    Null means this dispatch closed without a result: the policy's own terminal
+    was written, or the owning input had already settled and the attempt was
+    refused. A received result is committed as `succeeded` before it returns, so
+    a result that a policy refuses for its own reasons (a completion contract, an
+    undispatchable tool batch) still keeps the attempt of the call that produced
+    it. */
+export async function dispatchAttempt(dispatch: AttemptDispatch, policy: FailurePolicy): Promise<ModelResult | null> {
+  let startedAt: string | undefined;
+  try {
+    dispatch.check?.();
+    const secret = dispatch.secret();
+    if (policy.deadlineFirst && expired(dispatch.deadlineAt)) {
+      // No model call was made, so no attempt is recorded.
+      policy.fail('deadline');
+      return null;
+    }
+    // The pending record persists before dispatch, so a crash during the call
+    // leaves a real fact instead of an invisible invocation.
+    const pending = pendingAttempt();
+    if (!dispatch.record(pending)) return null;
+    startedAt = pending.startedAt;
+    const result = await runAttempt(dispatch.protocol, dispatch.provider, dispatch.request, secret, {
+      signal: dispatch.signal,
+      deadlineAt: dispatch.deadlineAt,
+    });
+    dispatch.record(succeededAttempt(result, startedAt));
+    return result;
+  } catch (error) {
+    failed(dispatch, policy, error, startedAt);
+    return null;
+  }
+}

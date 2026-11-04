@@ -1,0 +1,47 @@
+# definitions：公开装配声明
+
+`definitions/` 是使用方能装配什么的声明层：channel/工具工厂与 provider/model 目录身份。这里只做构造期校验与冻结，不依赖执行器。
+
+## 架构位置与职责边界
+
+职责参照 [arch_example/definitions](../../../arch_example/definitions/README.md)。纯声明层：文件 I/O、模型请求、凭证解析和 session 状态归各自所有者；执行在 [core](../core/README.md) 与 [session](../session/README.md)。
+
+本目录的父模块声明在 crate 根相邻的 [../definitions.rs](../definitions.rs)，本目录不含 `mod.rs`。
+
+## 当前功能
+
+F1 的 generation、F4 的 interactive、F6 的 workflow 与 F8 的 loop 四种 channel 与 provider 声明校验，F5 的宿主工具声明，加 F7 的委派声明：
+
+- [`Channel`](channel.rs) 是四类已冻结声明的统一值（`Generation`/`Interactive`/`Workflow`/`Loop`）。`Session`、`ServerOptions`、请求冻结与执行策略都按它取 `name`/`kind`/`model`/`instructions`/`max_output_tokens`/`timeout_ms`/`max_queued_inputs`/`max_tool_calls`/`max_model_calls`/`tool_names`/`read_output`/`workflow`/`loop_channel`/`delegation`，装配路径用 `define_channel` 按 kind 再校验一次。`From<GenerationChannel>`/`From<InteractiveChannel>`/`From<WorkflowChannel>`/`From<LoopChannel>` 让调用方用 `.into()` 交给 `ServerOptions`。`model()` 返回 `Option`：流程 kind 没有 channel 级模型，采样身份在各命名配置里；`instructions()` 对流程 kind 为空串（每条调查的前缀自带配置指令）。`is_flow()` 归并"检查点驱动的流程 kind"，`flow()` 交回执行链需要的那份声明（workflow 用自己的，loop 由 `LoopChannel::as_workflow` 投影出同形的一个，不带间隔与期限，也不带委派），`timeout_ms()` 对 loop 是**单轮**期限。`delegation()` 是 interactive 与 workflow 共用的委派声明入口（两种 kind 同形；generation 与 loop 恒为 `None`）。
+- `define_generation_channel(channel)`：无工具单次 channel。name 形状（字母数字起始、允许 `-`/`_`、≤64）、version 非空、model 为 `provider/model`、`max_output_tokens` 为正（`invalid-sampling`）、`timeout_ms` 为正且不超过安全整数（`invalid-limits`）。generation 结构上无法声明工具。
+- `define_interactive_channel(channel)`（F4/F5）：主 conversation。校验同上，并额外接受 `max_queued_inputs`（followUp 队列容量）、`max_tool_calls`（一个 turn 的工具调用上限；声明时必须是正的安全整数，否则 `invalid-limits`）与 `tools`（本 channel 的用户工具名上限，装配时与 server 级注册求交；非空、唯一、各自是合法工具名，空列表是无效声明——缺省 `None` 即无工具，否则 `invalid-channel`）。
+- `define_tool(tool)`（F5）：冻结一份宿主工具声明。name 形状同 channel 名（`invalid-tool`）、保留名 `end`/`read_artifact` 与四个 `conversation_*` 委派系统工具名（F7）拒绝注册（`reserved-tool-name`，伪装系统工具在装配前失败）、description 非空、`parameters` 为 `type:"object"` 的 JSON schema、`sources` 唯一非空、`replay` 为 `Safe`/`Unsafe`（缺省 `Unsafe`）。回调类型：`Parse`（已校验参数 → 执行快照，失败即 `invalid-arguments`）、`Execute`（收纯事实 ToolContext 的 Value，返回装箱 future，产出证据值或带 code 的失败）、`ToModel`（证据副本 → 模型可见文本，失败即 `invalid-tool-projection`）；回调只留在内存，永不持久化。
+- `define_workflow_channel(channel)`（F6/F7b）：程序驱动的流程声明。校验 name 形状、version 非空、至少一个命名配置、配置名唯一且合法、每个配置的 `provider/model`、`sampling.maxOutputTokens`（`invalid-sampling`）、`tools`（非空、唯一、合法工具名）、`end`（候选 schema 必须是 `type:"object"`，否则 `invalid-channel`）与调查限额 `max_model_calls`/`max_tool_calls`（正的安全整数，否则 `invalid-limits`；缺省不限）。可选 `delegation` 字段声明本 channel 的委派目标与递归上限：**复用** `define_delegation` 那一份规则（不在此复制目标形状规则），因此上限错误与 interactive 同码 `invalid-delegation`，未注册的目标工具名在装配时同 interactive 以 `invalid-channel` 拒绝；装配出的绑定交给 session，调查因此成为委派树的第 0 代父级；缺省（`None`）与未声明时行为完全不变。回调类型：`Initial`（正文 → 流程状态，失败即 `invalid-input`）、`Advance`（检查点副本 + `WorkflowContext` → 装箱 future）、`ValidateOutput`（输出 + 状态 → 交付结果）。回调签名引用公开句柄 `WorkflowContext`，因此本模块依赖 [core/execution](../core/execution/workflow/README.md) 的句柄类型而不依赖其执行路径。
+- `define_loop_channel(channel)`（F8）：固定间隔的流程声明，沿用 workflow 的命名配置与回调类型（`Initial`/`Advance`/`ValidateOutput`）。校验 name 形状、version 非空、`interval_ms` 为正的安全整数（否则 `invalid-channel`）、命名配置批量复用 `define_workflow_channel` 的冻结规则（见上），以及轮限额 `timeout_ms`/`max_model_calls`/`max_tool_calls`（正的安全整数或省略，否则 `invalid-limits`）。排队、插入、打断、手动压缩这类别的 channel 的声明在此不可表达，因此不会被静默忽略。运行语义见 [session/loop.rs](../session/loop.rs) 与 [core/execution/loop](../core/execution/loop/README.md)。
+- `validate_provider(value)`：校验宿主 provider JSON（id/type/baseUrl/auth/models/outputLimitField，含 wireModelId、正整数限额、模型 id 去重）并返回独立副本。
+- `http_url(value)`（`provider.rs` 内，`invalid-provider-url` 400）：baseUrl 的取值集按根合同[「baseUrl 的可观察取值集合」](../../../openspec/specs/model-catalog/spec.md)收敛。**拒绝**：非字符串；不可解析；协议不是 `http`/`https`；userinfo、query 或 fragment（**含空的**，`https://h/v1?`、`http://@h/`）；缺 authority（`http:/example`、`http:///example`、`//h/v1`）；端口越界或非数字；U+0000–U+0020 与空格；RFC 3986 不允许的字符或转义——反斜杠、U+007F、U+0080–U+009F、NBSP、零宽 U+200B–U+200E 与 U+FEFF、非法百分号转义（`%` 后非两位十六进制）。**接受**：IDN 地址（host 位置非 ASCII 保持可接受，不按正向允许集收敛），以及语义上完整的两位十六进制转义（`%20`/`%AF` 不被解码或重编码）。**判定落在原始串上**：`url` crate 是修复型解析器——它会把 `http:/example` 的第一段路径提升成 host、把 `http://@h/` 的空 userinfo 读成不存在、把 `\` 读成分隔符、把 DEL/C1/NBSP 百分号编码、把 host 位置的 U+200B–U+200E 与 U+FEFF 直接丢弃，而协议层用原始串组合地址（[`llm/chat_completions.rs`](../llm/chat_completions.rs) 补 `/` 后再解析并 join）。因此原始串看不出的部分（端口、IPv6 字面量、解析器拒绝的 host）才交给解析判定，其余一律先按原始串判。合法值原样保留，不做规范化改写。验证见 [`tests/provider_baseurl.rs`](../../tests/provider_baseurl.rs)。
+- `split_model(model)`：拆出目录身份的两部分。
+- `define_delegation(declaration)`（F7）：校验并冻结委派声明（[interactive_channel](interactive_channel.rs) 与 [workflow_channel](workflow_channel.rs) 的 `delegation` 字段共用它）——`max_generation` 为非负安全整数、`max_children` 为正（缺省 0 即无效声明）、目标名合法唯一并复用 workflow 命名配置的冻结规则，且每个目标必须声明 `end` schema（child 完成只能来自有效 end 候选）；形状/边界错误 → `invalid-delegation`。targets 可为空（不存在合法创建目标）。运行语义见 [core/conversation/delegation](../core/conversation/delegation/README.md)。
+
+跨语言对齐（workflow 委派的声明与运行语义）：`WorkflowChannel` 可**声明**委派并通过与 interactive 同一套校验与装配，装配出的绑定**交给** session，因此调查是委派树的第 0 代父级——工具面注入 `conversation_*` 协调工具（按 `maxGeneration` 裁剪）、child 归属调查、`end` 候选在 child 收尾后才提交、取消与恢复收束整棵子树。声明与装配验证见 [`tests/workflow_delegation_decl.rs`](../../tests/workflow_delegation_decl.rs)，运行语义验证见 [`tests/workflow_delegation.rs`](../../tests/workflow_delegation.rs)；执行接线在 [core/execution/workflow](../core/execution/workflow/README.md) 与 [core/conversation/delegation](../core/conversation/delegation/README.md)。`LoopChannel` 仍不声明 `delegation`：它的每一轮都由服务自己接纳，本轮调查的父级与 workflow 同形，但轮与轮之间的委派树生命周期尚未定义，所以这个公开面仍未交付，`LoopChannel::as_workflow()` 的投影填 `None` 与之一致。
+
+未实现：配置选项、Conversation 配置。
+
+## 文件
+
+| 文件 | 当前功能 |
+|---|---|
+| [`channel.rs`](channel.rs) | `Channel` 枚举与访问器、`is_interactive`/`is_workflow`/`is_loop`/`is_flow`/`workflow`/`loop_channel`/`flow`/`delegation`（interactive 与 workflow 共用的委派声明入口）、`From` 转换、`define_channel` 按 kind 分派校验（含自检）。 |
+| [`generation_channel.rs`](generation_channel.rs) | `GenerationChannel` 声明值（`Clone`/`Default` + 手写 `Debug`，含输出上限与执行期限 `timeout_ms`）、`ReadOutput` 输出校验回调类型、`define_generation_channel` 校验工厂与 `kind()`；`valid_name` 供两种 channel 共用。 |
+| [`interactive_channel.rs`](interactive_channel.rs) | `InteractiveChannel` 声明值（`Clone`/`Debug`，含 `timeout_ms`、`max_queued_inputs`、`max_tool_calls` 与 `tools`）、`define_interactive_channel` 校验工厂与 `kind()`（含自检）。 |
+| [`tool.rs`](tool.rs) | `ToolDefinition` 声明值（`Clone` + 手写 `Debug`）、`Parse`/`Execute`/`ToModel` 回调类型、`Replay` 枚举、`RESERVED_TOOL_NAMES` 与 `define_tool` 校验工厂（含自检）。 |
+| [`loop_channel.rs`](loop_channel.rs) | `LoopChannel` 声明值（手写 `Debug`，含 `interval_ms` 与单轮限额）、`define_loop_channel` 校验工厂、`configuration(name)`/`interval()` 与 `as_workflow()` 流程投影（F8，含自检）。 |
+| [`workflow_channel.rs`](workflow_channel.rs) | `WorkflowChannel`/`WorkflowConfiguration` 声明值（手写 `Debug`，含可选 `delegation` 声明）、`Initial`/`Advance`/`ValidateOutput` 回调类型、`define_workflow_channel` 校验工厂（委派声明转给 `define_delegation`）、`configuration(name)` 与 `delegation()` 查找；`freeze_configurations`/`valid_limit`/`frozen` 供 loop 与委派复用（含自检）。 |
+| [`delegation.rs`](delegation.rs) | `Delegation` 声明值（`max_generation`/`max_children`/`targets`）与 `define_delegation` 校验工厂、`target(name)` 查找（F7，含自检）。 |
+| [`provider.rs`](provider.rs) | `split_model`、`validate_provider` 与 baseUrl 取值集校验 `http_url`（含 `illegal_character`/`illegal_percent_escape`/`raw_authority` 三条原始串判定），以及限额与 usage 共用的 `safe_integer` 安全整数解读。 |
+
+## 共同合同
+
+- [根 openspec](../../../openspec/) · [model-catalog](../../../openspec/specs/model-catalog/spec.md) · [generation-channel](../../../openspec/specs/generation-channel/spec.md) · [interactive-channel](../../../openspec/specs/interactive-channel/spec.md) · [workflow-channel](../../../openspec/specs/workflow-channel/spec.md) · [loop-channel](../../../openspec/specs/loop-channel/spec.md) · [conversation-delegation](../../../openspec/specs/conversation-delegation/spec.md)
+
+[上一级](../README.md)

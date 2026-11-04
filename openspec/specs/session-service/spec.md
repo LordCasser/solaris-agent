@@ -125,6 +125,54 @@ session 创建 SHALL 先保存初始化，再返回成功；同 channel、同 se
 - **WHEN** 多个调用同时关闭 core，且其中一个 session 的清理失败
 - **THEN** 所有关闭调用等待同一次完整清理并得到同一失败结果；其余 session 和 Journal 仍须关闭，再释放卷占用。旧句柄不能查询、重复提交、观察、恢复或取消新服务持有的工作；session.close 也丢弃已有观察尚未交付的终态缓冲
 
+### Requirement: 停稳判定与等待入口
+
+服务 SHALL 提供一个停稳等待入口（`whenIdle`）：当前已提交事实里没有任何未收尾工作时它立即返回，否则它等待这些工作各自的驱动任务结算后再返回。停稳 SHALL 只由已提交事实判定，与 rewind/safe-points 的忙时判据同源：未终结 turn（含 blocked 检查点）、排队输入、无 turn 的活输入、在途工具调用、被活工作拥有的 pending attempt、未收尾 child、未消费 inbox 投递、持有调度的 loop 轮次；已开始且未完成的关闭也算未停稳。没有活动提交任务、只剩孤儿 pending attempt（本地收尾已保存）的 session SHALL 视为停稳——等待入口不因被放弃的迟到调用而挂起。该入口不写任何记录、不触发模型、工具或恢复；对阻塞于授权的 blocked 检查点，它 SHALL 按其已收尾守卫等待对应任务结算后返回（等待 blocked 复活不是它的职责）。
+
+#### Scenario: 空闲 session 立即返回
+- **WHEN** 一个 session 已无任何未收尾工作，调用方请求停稳
+- **THEN** 等待入口立即返回；日志无任何新增记录
+
+#### Scenario: 取消后等待停稳
+- **WHEN** 一条取消已持久提交，其收尾仍在进行，调用方请求停稳
+- **THEN** 等待先观察到收尾批已提交、驱动任务结算后返回；迟到的模型结果不能使已返回的停稳失效
+
+### Requirement: 取消的组合语义分解为三个独立参数
+
+取消 SHALL 由三个正交参数表达，不得合并为单一开关：`scope`（`current-turn` 只停当前轮、`session` 含未来触发，loop 的调度停止属后者）；`queue`（`preserve` 保留排队输入待后续 turn、`discard` 同批丢弃全部排队输入）；新输入的位置 SHALL 由投递层决定而不由取消决定。缺省组合 SHALL 保持现行语义（停止当前轮并同批丢弃排队输入），显式参数才可表达保留与插队。`queue` 参数管辖的是 next-turn 排队输入；未被 claim 的 steer 投递（next-step）在 turn 取消的终态批中 SHALL 退化为下一 turn 的排队输入，不适用丢弃。停止决定一旦提交不可回退，取消参数不得隐含"取消失败可重试回滚"。
+
+`queue` 的选择 SHALL 随停止决定一同持久化：恢复或迟到收尾按该选择处置排队输入，不得因为重启或收尾路径重新按缺省值丢弃已被要求保留的输入。取消收尾后队列若仍有排队输入，服务 SHALL 按原接纳顺序继续启动队首，不把保留的输入留在无人推进的状态。
+
+#### Scenario: 保留排队只停当前轮
+- **WHEN** 以 `scope=current-turn, queue=preserve` 取消一个有排队输入的 session
+- **THEN** 当前轮停止收尾，排队输入保持 queued 且其接纳期限不变，后续 turn 启动时按序晋升；session 不因本次取消进入不可恢复状态
+
+#### Scenario: 新输入不因取消而丢失位置语义
+- **WHEN** 取消与新提交并发，新提交在取消提交之前被接纳
+- **THEN** 新提交按其 target 与 queue 参数获得确定位置（当前 turn、排队或丢弃），取消不追溯改变已接纳输入的位置
+
+### Requirement: 事务化打断并发送
+
+服务 SHALL 提供组合入口，在同一次提交边界内完成"接纳新输入 + 持久停止决定"：先验证并持久接纳新输入（含幂等键），再发出停止决定；任一步失败则整体不生效，不留下"已取消但新指令未进入"的中间态。同幂等键重放 SHALL 返回原结果。该入口不改变停止优先顺序，也不绕过取消的组合参数。
+
+接纳与停止 SHALL 落在同一批持久事实里（一次追加），而不是两次先后提交：这样部分生效在物理上不可表达，调用方无需依赖回滚。该批的排队丢弃 SHALL 排除本次新接纳的输入本身；新输入按 next-turn 目标登记并在旧 turn 收尾后启动。同幂等键重放只返回原句柄，不再次停止另一 turn。
+
+#### Scenario: 打断并发送的原子性
+- **WHEN** 调用方以同一幂等键请求打断并发送，而新输入在验证阶段失败
+- **THEN** 停止决定不生效，session 保持原执行状态；重放同一键不产生部分效果
+
+#### Scenario: 打断后新输入成为下一轮
+- **WHEN** 打断并发送成功，原 turn 正在收敛
+- **THEN** 新输入以 next-turn 目标登记并唤醒，旧 turn 的收敛不受新输入影响；旧 turn 的已提交事实保留
+
+### Requirement: 消息分页的公开形状
+
+消息分页结果 SHALL 使用统一公开形状:`{messages: [...], nextCursor: <整数或 null>}`,其中 `nextCursor` 恒在、无更多页时为 null;页内消息按物理提交顺序,每条至少含物理下标 `index` 与所属 `turnId`。游标语义为下一页起点的物理下标;越界游标 SHALL 返回空页而非错误。语言实现不得以省略键、别名键或字符串游标表达同一事实。
+
+#### Scenario: 末页与续读
+- **WHEN** 读取方以缺省游标读取不足一页的历史,再以返回的 nextCursor 续读
+- **THEN** 两次结果不重叠且并集等于完整可见历史;末页 nextCursor 为 null
+
 ### Requirement: 可追溯执行与用量
 
 服务 SHALL 保存解释接纳、模型调用、结果和终止原因所需记录以及已知 usage。acceptedAt、terminalAt、attempt.recordedAt 与相应事实同批保存，恢复不重置；累计 usage 更新原 attempt，重发另记 attempt，缺失字段保留未知。usage 的逐字段最终确认与数字同批保存，遵循 usage-statistics 的完整总量、缓存分项和确认合同；模型身份与执行归属从原冻结请求取得，不维护另一套持久累计账本。运行日志只记录必要脱敏故障信息，不作为恢复或计费事实。
@@ -147,7 +195,7 @@ session 创建 SHALL 先保存初始化，再返回成功；同 channel、同 se
 
 ### Requirement: loop 取消覆盖未来触发
 
-loop 的 SDK 取消入口或 HTTP cancellations SHALL 在同一 session 提交边界持久停止未来触发并停止当前尚未结束轮，包括空闲及尚未首次提交时。已完成轮保留原结果。有限收尾后返回 `{sessionId, status: "stopped", cancelRequested: true}`，不附带业务正文；取消后不能通过 resume、输入重试或新输入重新启用该 session。
+loop 的 SDK 会话级取消入口（`scope=session`，也是 loop 的缺省）或 HTTP cancellations SHALL 在同一 session 提交边界持久停止未来触发并停止当前尚未结束轮，包括空闲及尚未首次提交时。已完成轮保留原结果。有限收尾后返回 `{sessionId, status: "stopped", cancelRequested: true}`，不附带业务正文；会话级取消后不能通过 resume、输入重试或新输入重新启用该 session。显式 `scope=current-turn` 只停止未结束的当前轮并返回该轮结果，不停止未来触发；没有当前轮时按无取消目标拒绝。会话级停止回执不替代各轮 `Submission` 的业务结果。
 
 #### Scenario: 取消与定时接纳竞争
 - **WHEN** 定时器准备接纳下一轮，同时收到明确取消

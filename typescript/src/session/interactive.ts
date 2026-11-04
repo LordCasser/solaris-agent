@@ -1,0 +1,729 @@
+/** Interactive sessions: main conversation admission, FIFO queue and turn commits. */
+import { loadMessages, parseMessage, PREFIX_INDEX } from '../core/conversation/conversation.js';
+import type { ConversationMessage } from '../core/conversation/conversation.js';
+import { loadTurns, open, parseTurn, terminalTurn, turnChange } from '../core/conversation/turn.js';
+import type { TurnOutcome, TurnRecord } from '../core/conversation/turn.js';
+import { messagePage, turnView } from '../core/surface/views.js';
+import type { MessagePage, SubmissionResult } from '../core/surface/views.js';
+import { artifactsDirOf } from '../core/tool/evidence.js';
+import { runTurn } from '../core/execution/interactive/turn.js';
+import type { TurnContext } from '../core/execution/interactive/turn.js';
+import { effectiveTools, modelTools } from '../core/tool/registry.js';
+import { loadCalls } from '../core/tool/records.js';
+import type { ToolChain } from '../core/tool/batch.js';
+import type { ToolDefinition } from '../definitions/tool.js';
+import type { ModelTool } from '../llm/types.js';
+import type { EndReadOutput, InteractiveChannel } from '../definitions/interactiveChannel.js';
+import { ServiceError } from '../errors/serviceError.js';
+import type { AttemptRecord } from '../core/model/attempt.js';
+import { attemptKey } from '../records/attempt.js';
+import type { Change } from '../storage/journal.js';
+import { newRef } from '../util/ids.js';
+import { isJsonObject } from '../util/json.js';
+import { deadlineAfter, expired, now } from '../util/time.js';
+import { resolveSecret } from './credential.js';
+import { validateInput } from './input.js';
+import type { Caller, DelegationState } from '../core/conversation/delegation/state.js';
+import { suspendedCall } from '../core/conversation/delegation/state.js';
+import { stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
+import { resumeAfterRestart, stageTurnClosures } from '../core/conversation/delegation/child.js';
+import { beforeRound as delegationBeforeRound } from '../core/conversation/delegation/observe.js';
+import { readyToFinish as delegationReadyToFinish, notify } from '../core/conversation/delegation/waitGraph.js';
+import { runCoordination } from '../core/conversation/delegation/tools.js';
+import { offer } from '../core/conversation/delegation/specs.js';
+import type { QueueChoice, Session, StopRecord } from './session.js';
+import { stopWaitMs } from './session.js';
+import { Submission } from './submission.js';
+
+const DEFAULT_PAGE = 50;
+const MAX_PAGE = 200;
+
+/** Delivery state of one accepted input; the turn record owns what happened to it.
+
+    `turnId` is set when the input leaves the queue and its turn starts: a
+    queued input is not bound to a turn yet, and the turn record — not this
+    record — owns the processing status. */
+export type InteractiveInput = {
+  requestId: string;
+  content: string;
+  status: 'queued' | 'included' | 'discarded';
+  acceptedAt: string;
+  turnId?: string;
+  deadlineAt?: string;
+  includedAt?: string;
+  discardedAt?: string;
+  reason?: string;
+};
+
+/** One batch under construction: its changes and the next free physical message index. */
+type Draft = { changes: Change[]; nextIndex: number };
+
+function corrupt(): ServiceError {
+  return new ServiceError('corrupt-session', 503);
+}
+
+/** Parse one replayed input record; the record id must carry its own request id. */
+function parseInput(requestId: string, value: unknown): InteractiveInput {
+  if (!isJsonObject(value) || value.requestId !== requestId) throw corrupt();
+  if (typeof value.content !== 'string' || typeof value.acceptedAt !== 'string') throw corrupt();
+  const status = value.status;
+  if (status !== 'queued' && status !== 'included' && status !== 'discarded') throw corrupt();
+  return value as InteractiveInput;
+}
+
+function inputChange(input: InteractiveInput): Change {
+  return { id: `input:${input.requestId}`, value: input };
+}
+
+/** Build the discarded record: the input was never included and has no answer. */
+function discardChange(input: InteractiveInput, code: string): Change {
+  return inputChange({ ...input, status: 'discarded', discardedAt: now(), reason: code });
+}
+
+/** Append one physical message to the batch and advance its index. */
+function addMessage(draft: Draft, role: 'user' | 'assistant', content: string, requestId: string, turnId: string, createdAt: string): void {
+  const message: ConversationMessage = { index: draft.nextIndex, role, content, createdAt, requestId, turnId };
+  draft.nextIndex += 1;
+  draft.changes.push({ id: `message:${message.index}`, value: message });
+}
+
+/** Append one turn's creation, its input inclusion and its physical input message. */
+function startTurn(draft: Draft, input: InteractiveInput): void {
+  const startedAt = now();
+  const turn: TurnRecord = { turnId: newRef(), requestId: input.requestId, status: 'running', startedAt };
+  draft.changes.push(turnChange(turn));
+  draft.changes.push(inputChange({ ...input, status: 'included', turnId: turn.turnId, includedAt: startedAt }));
+  addMessage(draft, 'user', input.content, input.requestId, turn.turnId, startedAt);
+}
+
+/** Append the next startable queued input; expired heads are discarded without a turn. */
+function startNext(state: InteractiveSession, draft: Draft): boolean {
+  for (const requestId of state.queue) {
+    const input = state.inputs.get(requestId);
+    if (input === undefined || input.status !== 'queued') continue;
+    if (expired(input.deadlineAt)) {
+      draft.changes.push(discardChange(input, 'deadline'));
+      continue;
+    }
+    startTurn(draft, input);
+    return true;
+  }
+  return false;
+}
+
+/** Append the discard of every queued input, with the reason that ended the open turn.
+
+    The cascade judges the queue the commit leaves behind, not the one it
+    replaces: its candidates are the committed queued inputs plus `pending` —
+    the inputs the same commit admits as queued, which the projections do not
+    carry yet — minus `keep`, the ids the caller still owns. `keep` is what
+    makes the exclusion real: without it a same-commit admission would be
+    dropped by the very decision that asked for it. */
+function discardQueued(state: InteractiveSession, changes: Change[], code: string, keep: readonly string[] = [], pending: readonly InteractiveInput[] = []): void {
+  const queued: InteractiveInput[] = [];
+  for (const requestId of state.queue) {
+    const input = state.inputs.get(requestId);
+    if (input !== undefined) queued.push(input);
+  }
+  for (const input of [...queued, ...pending]) {
+    if (keep.includes(input.requestId)) continue;
+    changes.push(discardChange(input, code));
+  }
+}
+
+/** Run the channel's declared end check; a host error is a stable invalid-output. */
+function validateEnd(readOutput: EndReadOutput, prepared: unknown, content: string): unknown {
+  try {
+    return readOutput(prepared, content);
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    throw new ServiceError('invalid-output');
+  }
+}
+
+/**
+ * Interactive session state: the main conversation's history, its input queue
+ * and the one turn slot. Every mutation goes through a journal batch first and
+ * is adopted from that batch afterwards, so cold replay and live execution
+ * rebuild the same memory.
+ */
+export class InteractiveSession {
+  readonly history: ConversationMessage[] = [];
+  readonly inputs = new Map<string, InteractiveInput>();
+  /** Every turn record, keyed by its own turn id. */
+  readonly turns = new Map<string, TurnRecord>();
+  readonly queue: string[] = [];
+  /** The input whose turn holds the conversation's single open turn slot. */
+  active: string | null = null;
+  /** A restored running turn, by turn id; only an explicit recover() finalizes it. */
+  private unfinished: string | null = null;
+
+  constructor(readonly session: Session, readonly channel: InteractiveChannel) {
+    const delegation = session.delegation;
+    if (channel.tools.length > 0 || delegation !== null) {
+      const effective = effectiveTools(channel.tools, session.tools);
+      // The main conversation is generation 0: it keeps create while depth allows.
+      if (delegation !== null) for (const tool of offer(delegation.maxGeneration, 0)) effective.set(tool.name, tool);
+      this.definitions = effective;
+      this.tools = modelTools(effective);
+    }
+    delegation?.bindBoundary(changes => this.commit(changes));
+  }
+
+  /** The model-visible schema list; empty keeps the F4 no-tool contract. */
+  readonly tools: readonly ModelTool[] = [];
+  /** The effective tool set of a tool-enabled conversation; null when disabled. */
+  private readonly definitions: ReadonlyMap<string, ToolDefinition> | null = null;
+
+  /** Rebuild this state from the replayed records; a restored running turn awaits recover(). */
+  reopen(): void {
+    this.history.push(...loadMessages(this.session.journal.records));
+    if (this.history.length === 0) throw corrupt();
+    loadCalls(this.session.journal.records);
+    for (const turn of loadTurns(this.session.journal.records).values()) this.adoptTurn(turn);
+    for (const [key, value] of this.session.journal.records) {
+      if (key.startsWith('input:')) this.adoptInput(parseInput(key.slice('input:'.length), value));
+    }
+    const openTurn = this.active === null ? undefined : this.turnOf(this.active);
+    if (openTurn !== undefined && openTurn.status === 'running') this.unfinished = openTurn.turnId;
+    for (const requestId of this.inputs.keys()) this.session.submissions.set(requestId, new Submission(requestId));
+    this.publish();
+  }
+
+  /** Adopt one batch that was appended for this session. */
+  adoptBatch(changes: readonly Change[]): void {
+    for (const change of changes) this.adopt(change.id, change.value);
+  }
+
+  /** Accept one input; identical request ids return the original handle.
+
+      The admission batch commits before the Submission is registered, so a
+      rejected write leaves no dead handle behind and a retry re-runs
+      admission instead of returning an answer that can never arrive. */
+  async submit(requestId: string, content: string): Promise<Submission> {
+    const existing = this.session.submissions.get(requestId);
+    if (existing !== undefined) return existing;
+    validateInput(requestId, content);
+    const accepted = this.accepted(requestId, content);
+    const draft: Draft = { changes: [], nextIndex: this.history.length };
+    // A busy conversation, or an older queued input taking the slot, queues this one.
+    if (this.active !== null || startNext(this, draft)) draft.changes.push(inputChange(accepted));
+    else startTurn(draft, accepted);
+    this.commit(draft.changes);
+    const submission = new Submission(requestId);
+    this.session.submissions.set(requestId, submission);
+    this.publish();
+    this.launch();
+    return submission;
+  }
+
+  /** Cancel the open turn, or the turn the caller named; both share the same stop batch.
+
+      A named turn only changes how the target is resolved: it must be the turn
+      one input record of this conversation is bound to, which is the
+      main-conversation membership criterion the read paths already use. An
+      unknown id is the same `nothing-to-cancel` a session-wide cancel raises,
+      and a named turn that already closed reports its original outcome
+      read-only, so a lost cancel reply can be retried without reaching a later
+      turn. `queue` is the caller's already-resolved disposal choice, so this
+      entry never re-applies a default of its own. */
+  async cancel(turnId: string | undefined, queue: QueueChoice): Promise<SubmissionResult> {
+    this.session.check('cancel');
+    if (turnId === undefined) return this.stop(this.openTurn(), queue);
+    const turn = this.turnTarget(turnId);
+    if (open(turn)) return this.stop(turn, queue);
+    return this.closedView(turn);
+  }
+
+  /** The turn holding the conversation's single open slot; none is nothing-to-cancel. */
+  private openTurn(): TurnRecord {
+    const turn = this.openTurnOrNull();
+    if (turn === null) throw new ServiceError('nothing-to-cancel', 409);
+    return turn;
+  }
+
+  /** The open turn, or null when the conversation is idle. */
+  private openTurnOrNull(): TurnRecord | null {
+    const requestId = this.active;
+    const turn = requestId === null ? undefined : this.turnOf(requestId);
+    return turn !== undefined && open(turn) ? turn : null;
+  }
+
+  /** Resolve one named turn through the input record bound to it.
+
+      Input records belong to this conversation alone: a child or investigation
+      turn is addressed by its own conversation record and never enters this
+      table, so requiring a bound input is what keeps a named cancel inside the
+      main conversation. A turn id no input names is `nothing-to-cancel`. */
+  private turnTarget(turnId: string): TurnRecord {
+    const bound = [...this.inputs.values()].some(input => input.turnId === turnId);
+    const turn = bound ? this.turns.get(turnId) : undefined;
+    if (turn === undefined) throw new ServiceError('nothing-to-cancel', 409);
+    return turn;
+  }
+
+  /** The projection of a closed turn: the outcome a lost cancel reply replays.
+
+      Only a running turn projects null, and a closed turn is never running. */
+  private closedView(turn: TurnRecord): SubmissionResult {
+    return turnView(turn) as SubmissionResult;
+  }
+
+  /** Stop one open turn: commit its batch, settle the driver, promote the head.
+
+      The decision, the cancelled turn and the queue consequence are one
+      commit (`stageStop` + `commitStop`), so a crash cannot leave a stop that
+      dropped a queue it asked to keep. `settleStop` then waits for the
+      abandoned driver within a bound and starts the next head last. */
+  private async stop(turn: TurnRecord, queue: QueueChoice): Promise<SubmissionResult> {
+    const { changes, stop } = this.stageStop(turn, queue);
+    this.commitStop(changes, stop);
+    await this.settleStop(turn);
+    return { status: 'cancelled' };
+  }
+
+  /** Admit one input and save the stop decision that interrupts the open turn.
+
+      The admission and the decision are one `journal.append`, not two. A batch
+      is one JSONL line, so "the turn was stopped but the instruction never
+      entered" is a state the log cannot hold: the atomicity is the commit's,
+      which is why nothing here needs to roll back, while a caller that
+      committed twice would have to undo its first write on failure.
+
+      `turnId` and `queue` are the caller's already-resolved parameters, exactly
+      as `cancel` reads them, and the input is already authorized and validated
+      by the entry. An idle conversation — no target, or the named turn already
+      closed — has nothing to interrupt, so the call degrades to a plain
+      admission through `submit`. It writes no stop record: a decision with
+      nothing to stop would claim a stop that never happened and make the
+      late-result guards reject the new input's own result.
+
+      The discard cascade runs over the queue this commit leaves behind and is
+      told to keep this very admission: the instruction is admitted for the next
+      turn, so only the inputs queued before the decision may be dropped. The
+      new input is then started by the promotion that closes the stop, which is
+      why where it lands stays the delivery layer's decision. */
+  async interruptAndSend(requestId: string, content: string, turnId: string | undefined, queue: QueueChoice): Promise<Submission> {
+    const target = turnId === undefined ? this.openTurnOrNull() : this.turnTarget(turnId);
+    if (target === null || !open(target)) return this.submit(requestId, content);
+    const admitted = this.accepted(requestId, content);
+    const { changes, stop } = this.stageStop(target, queue, [requestId], [admitted]);
+    // One append, not two: assembling has no `await`, so no other commit can
+    // slip between the admission and the decision it travels with.
+    this.commitStop([inputChange(admitted), ...changes], stop);
+    const submission = new Submission(requestId);
+    this.session.submissions.set(requestId, submission);
+    await this.settleStop(target);
+    return submission;
+  }
+
+  /** Assemble one open turn's stop batch without committing it.
+
+      Assembling and committing are separate so a caller that must put other
+      facts in the same commit (`interruptAndSend` merges an admission) can
+      append once instead of twice. `keep` and `pending` describe the queue the
+      commit leaves behind — the ids it must not drop, and the same-commit
+      admissions the projections do not carry yet — and only reach the discard
+      cascade: a preserved queue is never inspected. */
+  private stageStop(turn: TurnRecord, queue: QueueChoice, keep: readonly string[] = [], pending: readonly InteractiveInput[] = []): { changes: Change[]; stop: StopRecord } {
+    const stoppedAt = now();
+    const stop: StopRecord = {
+      status: 'cancelled',
+      requestId: turn.requestId,
+      requestedAt: stoppedAt,
+      ...(queue === 'preserve' ? { queue } : {}),
+    };
+    const changes: Change[] = [{ id: 'stop', value: stop }, turnChange(terminalTurn(turn, { status: 'cancelled' }, stoppedAt))];
+    if (queue === 'discard') discardQueued(this, changes, 'cancelled', keep, pending);
+    this.stageClosures(changes, turn, 'cancelled');
+    return { changes, stop };
+  }
+
+  /** Commit one assembled stop batch, then mirror its consequences.
+
+      The batch is the only durable half: adopting the decision for the
+      late-result guards, releasing the reopened turn slot, waking the
+      delegation tree and publishing the discarded waiters all mirror facts
+      already on disk. This takes no `await`, so a caller that merged an
+      admission into the batch cannot have another commit interleave between
+      assembling and appending it. */
+  private commitStop(changes: readonly Change[], stop: StopRecord): void {
+    this.commit(changes);
+    this.session.adoptStop(stop);
+    this.unfinished = null;
+    if (this.session.delegation !== null) notify(this.session.delegation);
+    this.publish();
+  }
+
+  /** Wait for a stopped turn's driver, then promote the next head.
+
+      The wait is bounded, so a provider that ignores cancellation cannot block
+      the caller: its attempt is recorded as stop-unknown instead. Promotion
+      stays the last step — that write-off reads the single newest attempt
+      record, so a head that registered its own attempt first would hide the
+      abandoned one. */
+  private async settleStop(turn: TurnRecord): Promise<void> {
+    const submission = this.session.submissions.get(turn.requestId);
+    if (submission !== undefined) {
+      submission.cancel();
+      if (!(await submission.join(stopWaitMs(this.inputs.get(turn.requestId)?.deadlineAt)))) {
+        // An abandoned dispatch writes its own attempt off as the abort
+        // reaches it; this covers a driver parked outside one.
+        this.session.recordStopUnknown();
+      }
+    }
+    this.resumeQueue();
+  }
+
+  /** Finalize a restored unfinished turn; a suspended wait resumes instead.
+
+      The turn interrupted inside one admitted observe(wait) re-enters that
+      wait from its committed ToolCall; any other interruption point closes as
+      result-unknown. Its queue consequence is the `interrupted` reading of the
+      saved stop decision: a crash that lost this turn's outcome judged
+      nothing, so the decision still in force — even one that named another
+      input — keeps its `preserve` choice, and a crash between the decision and
+      the head's promotion never turns `preserve` back into the default
+      discard. No decision at all still discards: nothing asked to keep that
+      queue. The head starts after either shape, so a preserved queue is never
+      left unpromoted. */
+  recover(): boolean {
+    const turnId = this.unfinished;
+    this.unfinished = null;
+    if (turnId === null) return this.resumeQueue();
+    const turn = this.turns.get(turnId);
+    if (turn === undefined || turn.status !== 'running') return false;
+    const requestId = turn.requestId;
+    const delegation = this.session.delegation;
+    if (delegation !== null && suspendedCall(delegation, this.mainCaller(turn)) !== undefined) {
+      resumeAfterRestart(delegation, turn.turnId);
+      this.publish();
+      this.launch();
+      return true;
+    }
+    const failed = terminalTurn(turn, { status: 'failed', code: 'result-unknown' }, now());
+    const draft: Draft = { changes: [turnChange(failed)], nextIndex: this.history.length };
+    if (!this.session.stopPreservesQueue(requestId, 'interrupted')) discardQueued(this, draft.changes, 'result-unknown');
+    // Only the reopened session closes what a crash left unpaired. A live
+    // stop must not: the tool batch closes its own dispatched calls after
+    // the stop decision, per the committed order (05-conversations §5.5).
+    if (delegation === null) {
+      stageRunningClosures(draft.changes, this.history, this.session.journal.records, { requestId, turnId: turn.turnId }, this.history.length, 'result-unknown', 'the interrupted turn never confirmed this call');
+    }
+    this.stageClosures(draft.changes, turn, 'result-unknown');
+    this.commit(draft.changes);
+    if (delegation !== null) notify(delegation);
+    this.publish();
+    this.resumeQueue();
+    return true;
+  }
+
+  /** Start the queued head once no open turn holds the conversation's slot.
+
+      A closed turn no longer holds the single open slot even though its input
+      keeps the delivery state that included it, so the head may start: its
+      turn, the input revision binding it and its user message commit as one
+      batch, then `launch()` drives it. An expired head is discarded on the way
+      instead of blocking the queue — that batch holds nothing but the discard,
+      so it still commits and publishes: the input it drops was answered
+      `discarded`, never left waiting on a turn nobody will start. */
+  private resumeQueue(): boolean {
+    if (this.active !== null) return false;
+    const draft: Draft = { changes: [], nextIndex: this.history.length };
+    const started = startNext(this, draft);
+    if (draft.changes.length === 0) return false;
+    this.commit(draft.changes);
+    this.publish();
+    if (started) this.launch();
+    return started;
+  }
+
+  /** Return one bounded page of public history, starting at a physical index. */
+  messages(options: { limit?: number; cursor?: number } = {}): MessagePage {
+    const limit = options.limit ?? DEFAULT_PAGE;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PAGE) throw new ServiceError('invalid-limit');
+    const cursor = options.cursor ?? PREFIX_INDEX + 1;
+    if (!Number.isSafeInteger(cursor) || cursor <= PREFIX_INDEX || cursor > this.history.length) {
+      throw new ServiceError('invalid-cursor');
+    }
+    return messagePage(this.history, limit, cursor);
+  }
+
+  /** Project the session status: the open turn, else the queue, else the last turn. */
+  status(): string {
+    const turn = this.active === null ? undefined : this.turnOf(this.active);
+    if (turn !== undefined) return turn.status;
+    if (this.queue.length > 0) return 'queued';
+    const settled = [...this.turns.values()].at(-1);
+    return settled === undefined ? 'open' : settled.status;
+  }
+
+  /** Build the admission record; a declared timeout starts its deadline here. */
+  private accepted(requestId: string, content: string): InteractiveInput {
+    const record: InteractiveInput = { requestId, content, status: 'queued', acceptedAt: now() };
+    const timeout = this.channel.limits.timeoutMs;
+    if (timeout !== undefined) record.deadlineAt = deadlineAfter(timeout);
+    return record;
+  }
+
+  /** Append one batch, then adopt it: the journal stays the only source of truth. */
+  private commit(changes: readonly Change[]): void {
+    this.session.journal.append(changes);
+    this.adoptBatch(changes);
+    this.session.delegation?.adopt(changes);
+  }
+
+  /** Apply one persisted change to the rebuildable state, ignoring unrelated records. */
+  private adopt(id: string, value: unknown): void {
+    // Only the plain physical ids belong to the main conversation: scoped
+    // ids address an isolated conversation of the session's tree.
+    if (/^message:\d+$/.test(id)) this.adoptMessage(parseMessage(value));
+    else if (id.startsWith('input:')) this.adoptInput(parseInput(id.slice('input:'.length), value));
+    else if (id.startsWith('turn:')) this.adoptTurn(parseTurn(value));
+  }
+
+  private adoptMessage(message: ConversationMessage): void {
+    if (message.index !== this.history.length) throw corrupt();
+    this.history.push(message);
+  }
+
+  private adoptInput(input: InteractiveInput): void {
+    this.inputs.set(input.requestId, input);
+    if (input.status === 'queued') this.queue.push(input.requestId);
+    else this.dequeue(input.requestId);
+  }
+
+  private adoptTurn(turn: TurnRecord): void {
+    this.turns.set(turn.turnId, turn);
+    if (open(turn)) this.active = turn.requestId;
+    else if (this.active === turn.requestId) this.active = null;
+  }
+
+  /** The turn one input is bound to; a queued input is bound to none yet. */
+  private turnOf(requestId: string): TurnRecord | undefined {
+    const turnId = this.inputs.get(requestId)?.turnId;
+    return turnId === undefined ? undefined : this.turns.get(turnId);
+  }
+
+  /** The turn currently addressing the main conversation.
+
+      The open turn of the active input when there is one, otherwise the last
+      committed turn: a session that finished keeps publishing the outcome of
+      the work it last did. */
+  currentTurn(): TurnRecord | null {
+    if (this.active !== null) return this.turnOf(this.active) ?? null;
+    return [...this.turns.values()].at(-1) ?? null;
+  }
+
+  private dequeue(requestId: string): void {
+    const at = this.queue.indexOf(requestId);
+    if (at >= 0) this.queue.splice(at, 1);
+  }
+
+  /** Publish every settled projection to its handle; pending inputs stay unanswered. */
+  private publish(): void {
+    for (const [requestId, submission] of this.session.submissions) {
+      const view = this.result(requestId);
+      if (view !== null) submission.finish(view);
+    }
+  }
+
+  /** Project one input's settled result; null while it is still queued or running. */
+  private result(requestId: string): SubmissionResult | null {
+    const turn = this.turnOf(requestId);
+    if (turn !== undefined) return turnView(turn);
+    const input = this.inputs.get(requestId);
+    if (input === undefined || input.status !== 'discarded') return null;
+    return { status: 'discarded', code: input.reason ?? 'discarded' };
+  }
+
+  /** Start the driving promise of the open turn once its start batch is persisted. */
+  private launch(): void {
+    if (this.unfinished !== null) return;
+    const requestId = this.active;
+    if (requestId === null) return;
+    const turn = this.turnOf(requestId);
+    const submission = this.session.submissions.get(requestId);
+    if (turn === undefined || turn.status !== 'running' || submission === undefined) return;
+    if (submission.attached()) return;
+    submission.attach(this.drive(submission, requestId));
+  }
+
+  /** Drive one started turn to its persisted outcome. */
+  private async drive(submission: Submission, requestId: string): Promise<void> {
+    try {
+      await runTurn(this.context(requestId), submission.signal);
+    } catch (error) {
+      const code = error instanceof ServiceError ? error.code : 'internal-error';
+      try {
+        this.settle(requestId, { status: 'failed', code });
+      } catch {
+        // The terminal write failed: publish the same code in memory only, so
+        // the waiter is released instead of the task rejecting unhandled.
+        submission.finish({ status: 'failed', code });
+      }
+    }
+  }
+
+  /** Bind one turn to the commit boundary the driver needs. */
+  private context(requestId: string): TurnContext {
+    const session = this.session;
+    const input = this.inputs.get(requestId);
+    const turn = this.turnOf(requestId);
+    const delegation = session.delegation;
+    const context: TurnContext = {
+      channel: this.channel,
+      model: session.model,
+      provider: session.provider,
+      protocol: session.protocol,
+      history: this.history,
+      tools: this.tools,
+      toolChain: this.toolChain(requestId, turn),
+      requestId,
+      turnId: turn?.turnId ?? '',
+      deadlineAt: input?.deadlineAt,
+      executeDecision: () => session.executeDecision(),
+      resolveSecret: () => resolveSecret(session),
+      recordAttempt: (requestRef, attempt) => this.recordAttempt(requestId, requestRef, attempt),
+      stopUnknown: () => session.recordStopUnknown(),
+      persistRequest: (ref, record) => session.journal.append([{ id: `request:${ref}`, value: record }]),
+      settle: outcome => this.settle(requestId, outcome),
+    };
+    if (delegation !== null && turn !== undefined) {
+      const caller = () => this.mainCaller(turn);
+      context.beforeRound = async () => {
+        try {
+          await delegationBeforeRound(delegation, caller());
+        } catch (error) {
+          // A close abort ends the wait without writing; the bounded stop
+          // path of the turn finishes it.
+          if (delegation.closing) return;
+          throw error;
+        }
+      };
+      context.readyToFinish = () => delegationReadyToFinish(delegation, caller());
+    }
+    return context;
+  }
+
+  /** Build the tool chain of one turn; null keeps the no-tool contract. */
+  private toolChain(requestId: string, turn: TurnRecord | undefined): ToolChain | null {
+    const definitions = this.definitions;
+    if (definitions === null) return null;
+    const session = this.session;
+    const delegation = session.delegation;
+    const chain: ToolChain = {
+      definitions,
+      registry: session.tools,
+      maxToolCalls: this.channel.limits.maxToolCalls,
+      artifactsDir: artifactsDirOf(session.journal.path),
+      records: session.journal.records,
+      turnId: turn?.turnId ?? '',
+      requestId,
+      messages: () => this.history,
+      endValidate: this.endValidate(requestId),
+      authorize: action => session.toolDecision(action.action, action.tool, action.sources),
+      commit: changes => this.appendBatchFacts(requestId, changes),
+      settle: outcome => this.settle(requestId, outcome),
+    };
+    if (delegation !== null && turn !== undefined) {
+      const caller = () => this.mainCaller(turn);
+      chain.coordination = { run: entry => runCoordination(delegation, caller(), entry) };
+      chain.readyToFinish = () => delegationReadyToFinish(delegation, caller());
+    }
+    return chain;
+  }
+
+  /** The channel's declared end check, bound to the input it validates.
+
+      An interactive conversation has no separate final-output contract, so its
+      declared `readOutput` is also what checks an `end` candidate, and it
+      receives the admitted content exactly as a plain completion does. Without
+      one the locked object schema is the whole check. */
+  private endValidate(requestId: string): ((prepared: unknown) => unknown) | undefined {
+    const readOutput = this.channel.readOutput;
+    if (readOutput === undefined) return undefined;
+    const content = this.inputs.get(requestId)?.content ?? '';
+    return prepared => validateEnd(readOutput, prepared, content);
+  }
+
+  /** The coordination caller view of the main conversation inside one turn. */
+  private mainCaller(turn: TurnRecord): Caller {
+    const delegation = this.session.delegation;
+    const requestId = turn.requestId;
+    return {
+      conversationId: 'main',
+      journalKey: 'conversation',
+      generation: 0,
+      turnId: turn.turnId,
+      requestId,
+      deadlineAt: this.inputs.get(requestId)?.deadlineAt,
+      scope: undefined,
+      history: () => this.history,
+      live: () => this.turns.get(turn.turnId)?.status === 'running' && !(delegation?.closing ?? false),
+    };
+  }
+
+  /** Commit one tool batch's produced facts, even after its turn settled.
+
+      A call this batch already dispatched happened externally, so its record
+      and receipt must persist instead of reading as if it never did: the stop
+      decision settles the turn's status, not the durability of the facts the
+      turn produced. Attempts and terminals keep their own guards, so only
+      batch facts — the declaration, the call records and their paired
+      receipts — may land late. A session close stops every write instead: it
+      is not a business stop and keeps the checkpoint exactly as committed. */
+  private appendBatchFacts(requestId: string, changes: readonly Change[]): void {
+    if (this.session.delegation?.closing ?? false) return;
+    if (this.turnOf(requestId) === undefined) return;
+    this.commit(changes);
+  }
+
+  /** Persist one attempt unless the turn already settled; a saved stop wins.
+
+      The pending record commits before dispatch; a turn that stopped meanwhile
+      reports false so the caller never sends the model call. */
+  private recordAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean {
+    if (this.session.delegation?.closing ?? false) return false;
+    const turn = this.turnOf(requestId);
+    if (turn === undefined || turn.status !== 'running') return false;
+    this.commit([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
+    return true;
+  }
+
+  /** Commit one outcome with its message and its queue consequence in one batch.
+
+      This is the turn ending on its own — a business failure, a completion or
+      a blocked checkpoint — so its queue consequence is the `judged` reading of
+      the saved decision: only a decision naming this very input covers it, and
+      a turn still running cannot be the one a committed decision stopped. A
+      stop decision already committed its own cancelled terminal and queue
+      choice, and a turn that settled is never rewritten here. */
+  private settle(requestId: string, outcome: TurnOutcome): void {
+    if (this.session.delegation?.closing ?? false) return;
+    const turn = this.turnOf(requestId);
+    if (turn === undefined || turn.status !== 'running') return;
+    const finishedAt = now();
+    const draft: Draft = { changes: [], nextIndex: this.history.length };
+    if (outcome.status === 'completed' && outcome.answer !== undefined) addMessage(draft, 'assistant', outcome.answer, requestId, turn.turnId, finishedAt);
+    draft.changes.push(turnChange(terminalTurn(turn, outcome, finishedAt)));
+    if (outcome.status === 'completed') startNext(this, draft);
+    else if (outcome.status !== 'blocked') {
+      const code = outcome.status === 'cancelled' ? 'cancelled' : outcome.code;
+      if (!this.session.stopPreservesQueue(requestId, 'judged')) discardQueued(this, draft.changes, code);
+      this.stageClosures(draft.changes, turn, code);
+    }
+    this.commit(draft.changes);
+    if (this.session.delegation !== null) notify(this.session.delegation);
+    this.publish();
+    this.launch();
+  }
+
+  /** Stage the open-call pairings and child closures of one ending turn. */
+  private stageClosures(changes: Change[], turn: TurnRecord, code: string): void {
+    const delegation = this.session.delegation;
+    if (delegation === null) return;
+    stageOpenClosures(changes, delegation, this.history, { requestId: turn.requestId, turnId: turn.turnId }, code);
+    stageTurnClosures(delegation, changes, turn.turnId, code);
+  }
+}

@@ -1,0 +1,146 @@
+/** Receipt writes shared by the coordination wait resume and closures.
+
+    The normal tool batch pairs a coordination call's receipt itself; these
+    helpers cover the paths it cannot: the resumed wait (its batch died with
+    the process), the closure of a conversation that still holds an
+    unreceipted call, and the plain session's own replayed history, whose
+    unpaired dispatch markers close by the same rule without a delegation port. */
+import type { Change } from '../../../storage/journal.js';
+import { ServiceError } from '../../../errors/serviceError.js';
+import { now } from '../../../util/time.js';
+import type { ConversationMessage, ToolCallEntry } from '../conversation.js';
+import { messageChange } from '../conversation.js';
+import { artifactsDirOf, storeEvidence } from '../../tool/evidence.js';
+import type { CallEvidence } from '../../tool/records.js';
+import { toolReceiptMessage } from '../../tool/records.js';
+import { errorContent, projectedContent } from '../../tool/projection.js';
+import { COORDINATION_TOOLS } from './specs.js';
+import type { Caller, DelegationState } from './state.js';
+
+/** The identity fields of one coordination call record. */
+function base(caller: Caller, entry: ToolCallEntry, prepared: unknown, status: string): Record<string, unknown> {
+  return {
+    callRef: entry.callRef,
+    name: entry.name,
+    rawArguments: entry.arguments,
+    prepared,
+    status,
+    turnId: caller.turnId,
+    requestId: caller.requestId,
+  };
+}
+
+/** Persist one call as admitted: its wait may suspend after this batch. */
+export function admitCall(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: unknown): void {
+  state.commit([{ id: `call:${entry.callRef}`, value: base(caller, entry, prepared, 'running') }]);
+}
+
+/** Commit one resumed wait's answer with its evidence and paired receipt. */
+export function completeCall(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: unknown, value: unknown): void {
+  const artifactsDir = artifactsDirOf(state.port.journalPath);
+  const evidence: CallEvidence = storeEvidence(value, artifactsDir);
+  const spec = COORDINATION_TOOLS.get(entry.name);
+  if (spec === undefined) throw new ServiceError('internal-error', 500);
+  const content = projectedContent(spec, evidence, value, artifactsDir);
+  const receipt = toolReceiptMessage(caller.history().length, entry.callRef, entry.name, content, false, now(), caller.requestId, caller.turnId);
+  const changes: Change[] = [
+    { id: `call:${entry.callRef}`, value: { ...base(caller, entry, prepared, 'running'), status: 'succeeded', evidence } },
+    messageChange(receipt, caller.scope),
+  ];
+  state.commit(changes);
+}
+
+/** What one closure batch keeps open, and the reason its receipts carry. */
+export type ClosureScope = {
+  /** Call refs that stay open: the admitted wait the caller resumes. */
+  keep?: ReadonlySet<string>;
+  /** The bounded reason recorded on each closure; the default is a closed conversation. */
+  message?: string;
+};
+
+/** The closing conversation's identity: the input and turn the closures belong to.
+
+    A closure receipt is written by the turn that ends the conversation, so it
+    carries that turn — the same identity Python's `stage_open_closures` takes.
+    `scope` is the conversation's message-id scope, absent for the main one. */
+type ClosureCaller = { requestId: string; turnId: string; scope?: string };
+
+/** Stage the closure of every unreceipted call of one closing conversation.
+
+    The shared closing rule runs on the conversation's own replayed history:
+    each declared call without a receipt — and which no kept wait holds open —
+    closes as failed with the given code and its paired bounded error receipt,
+    so a crash behind the open dispatch never leaves the history unpairable.
+    The resumed wait of an interrupted batch keeps its record open, because
+    the caller is about to write its own result for that same callRef. */
+export function stageOpenClosures(batch: Change[], state: DelegationState, history: readonly ConversationMessage[], caller: ClosureCaller, code: string, scope: ClosureScope = {}): void {
+  closeUnreceipted(batch, state.port.records, history, caller, historyLength(state, caller.scope), code, scope.keep ?? new Set<string>(), scope.message ?? 'conversation closed');
+}
+
+/** Close the unpaired running calls of one conversation outside the delegation tree.
+
+    A plain session has no port to close with, so the session's own replayed
+    history and journal records carry the same rule: every dispatch marker a
+    crash left without a receipt closes as failed with the given code and its
+    paired receipt, and the history stays pairable. */
+export function stageRunningClosures(batch: Change[], history: readonly ConversationMessage[], records: ReadonlyMap<string, unknown>, caller: ClosureCaller, committedLength: number, code: string, reason = 'conversation closed'): void {
+  closeUnreceipted(batch, records, history, caller, committedLength, code, new Set<string>(), reason);
+}
+
+/** The committed length of one conversation's history inside the tree. */
+function historyLength(state: DelegationState, scope: string | undefined): number {
+  if (scope === undefined) {
+    const main = state.port.main;
+    if (main === null) throw new ServiceError('corrupt-session', 503);
+    return main.history().length;
+  }
+  const child = [...state.children.values()].find(item => item.record.conversationId === scope);
+  if (child !== undefined) return child.messages.length;
+  const investigation = state.port.investigations?.().find(item => item.conversationId === scope);
+  return investigation === undefined ? 0 : investigation.history().length;
+}
+
+/** The one closure scan: every unreceipted call closes failed with its receipt.
+
+    Receipts append at the conversation's own tail — the committed length plus
+    the messages this batch already staged for the same conversation — so each
+    new receipt advances one index past the previous one. */
+function closeUnreceipted(batch: Change[], records: ReadonlyMap<string, unknown>, history: readonly ConversationMessage[], caller: ClosureCaller, committedLength: number, code: string, kept: ReadonlySet<string>, reason: string): void {
+  const receipts = new Set(history.filter(item => item.role === 'tool').map(item => item.callRef));
+  const prefix = caller.scope === undefined ? 'message:' : `message:${caller.scope}:`;
+  let index = committedLength + batch.filter(change => change.id.startsWith(prefix)).length;
+  for (const message of history) {
+    if (message.role !== 'assistant' || message.toolCalls === undefined) continue;
+    for (const call of message.toolCalls) {
+      if (receipts.has(call.callRef) || kept.has(call.callRef)) continue;
+      batch.push(
+        { id: `call:${call.callRef}`, value: { ...openBase(records, call, caller), status: 'failed', error: { code } } },
+        messageChange(toolReceiptMessage(index, call.callRef, call.name, errorContent(code, reason), true, now(), caller.requestId, caller.turnId), caller.scope),
+      );
+      index += 1;
+    }
+  }
+}
+
+/** Close the calls an interrupted batch left beside its admitted wait.
+
+    Only a process that died while a wait was suspended leaves a running
+    admitted call, and that wait's batch died with it. The calls declared
+    beside it may have been dispatched without persisting any evidence, so
+    each closes as failed with `result-unknown`; the resumed wait keeps its own
+    record for the result the caller is about to write. */
+export function closeInterruptedBatch(state: DelegationState, caller: Caller, suspended: string): void {
+  const batch: Change[] = [];
+  stageOpenClosures(batch, state, caller.history(), caller, 'result-unknown', {
+    keep: new Set([suspended]),
+    message: 'the interrupted batch never confirmed this call',
+  });
+  state.commit(batch);
+}
+
+/** The identity of one open call, read back from its persisted record. */
+function openBase(records: ReadonlyMap<string, unknown>, call: ToolCallEntry, caller: { requestId: string }): Record<string, unknown> {
+  const record = records.get(`call:${call.callRef}`);
+  const known = record !== undefined && typeof record === 'object' ? record as Record<string, unknown> : {};
+  return { callRef: call.callRef, name: call.name, rawArguments: call.arguments, prepared: known.prepared ?? null, turnId: known.turnId ?? '', requestId: caller.requestId };
+}

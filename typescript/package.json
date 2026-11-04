@@ -6,41 +6,18 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "import": "./dist/src/index.js"
-    },
-    "./mcp": {
-      "types": "./dist/src/mcp.d.ts",
-      "import": "./dist/src/mcp.js"
     }
   },
-  "types": "./dist/src/index.d.ts",
-  "files": [
-    "dist/src"
-  ],
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/*.test.js",
-    "start": "node dist/src/main.js",
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').cpSync('src/core/prompts','dist/src/core/prompts',{recursive:true})\"",
     "check": "tsc --noEmit",
-    "prepack": "npm run build",
-    "test:package": "npm run build && node --test dist/test/package/*.test.js"
+    "test": "npm run build && node --test dist/test/*.test.js"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "2.3.1",
     "@types/node": "24.19.2",
-    "typescript": "7.0.2"
-  },
-  "dependencies": {
-    "ajv": "8.20.0"
-  },
-  "peerDependencies": {
-    "@modelcontextprotocol/client": "2.3.1"
-  },
-  "peerDependenciesMeta": {
-    "@modelcontextprotocol/client": {
-      "optional": true
-    }
+    "typescript": "^5"
   }
 }

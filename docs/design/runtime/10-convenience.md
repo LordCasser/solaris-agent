@@ -46,7 +46,7 @@
 
 提前摘要属于 conversation 的辅助维护，不是业务结果；外部输入完成不必等待它。workflow 调查或委派 child 的唯一 turn 提交终态时，同批标记取消其未结束压缩；调度器完成有限收尾后才视为该 child 工作终结，不能为已经结束的阶段继续压缩。主 conversation 的提前摘要可以在输入结束后的空闲边界采用，但仍受创建时的期限约束。
 
-提前摘要保存 sourceTurnId，沿该 turn 已纳入的输入及 child 创建归属追溯来源，不任取其中一条 requestId 代表全部用户要求。源 turn 失败或取消时同批停止摘要，源 turn 正常完成可留下主 conversation 的辅助摘要；后续 turn 失败不追溯取消之前的摘要，但 session.abort 始终覆盖全部。close 中止本地请求并留下检查点。正常结束的输入与其辅助工作分别记录状态，GET input 的 completed 不表示 session 再无辅助工作。phase=apply 时重启复用已保存候选；summarize 中断时在原额度、原快照内重发，可能重复计费；恢复先处理已保存的取消、过期和已结束 child 的清理，再考虑恢复 summarize/apply；不能先重发后发现 owner 已结束。超时或当前权限不足按既有失败/blocked 合同处理。等待者恢复先查同一压缩记录，不能另建摘要。
+提前摘要保存 sourceTurnId，沿该 turn 已纳入的输入及 child 创建归属追溯来源，不任取其中一条 requestId 代表全部用户要求。源 turn 失败或取消时同批停止摘要，源 turn 正常完成可留下主 conversation 的辅助摘要；后续 turn 失败不追溯取消之前的摘要，但 session.cancel 始终覆盖全部。close 中止本地请求并留下检查点。正常结束的输入与其辅助工作分别记录状态，GET input 的 completed 不表示 session 再无辅助工作。phase=apply 时重启复用已保存候选；summarize 中断时在原额度、原快照内重发，可能重复计费；恢复先处理已保存的取消、过期和已结束 child 的清理，再考虑恢复 summarize/apply；不能先重发后发现 owner 已结束。超时或当前权限不足按既有失败/blocked 合同处理。等待者恢复先查同一压缩记录，不能另建摘要。
 
 背景失败且尚无生成等待时，只记录压缩错误，前台在预算允许时继续。本 turn 不再提前重试；以后真正触及硬阈值且该请求准备位置尚未压缩时，才允许已有阻塞路径尝试一次。磁盘错误始终停止 session。UI 区分 generating、ready、applied、failed/cancelled；摘要算完不显示“上下文已压缩”。压缩后的 token 数标注估值和对应时刻。
 

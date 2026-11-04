@@ -38,7 +38,7 @@ loop 已实现；节拍、独立上下文、空闲取消及重启竞争的 TypeS
 | 同一 ConversationConfig 用于主对话、workflow 角色和委派目标 | 共用装配函数，分别保存生效限制；不共享上下文或权限，不依赖对象身份恢复 |
 | 配置只在 execute.configurations，或其与委派目标存在同名键 | 委派不能选择未声明的 target；具名配置与目标按各自入口解析，不合并名单或按全局名字兜底 |
 | workflow/generation 初始化及重启 | root() 返回 undefined，不补建主 conversation；前者恢复流程检查点，后者恢复原请求/结果 |
-| workflow 尚未创建角色便取消，或等待角色时取消 | session.abort 覆盖入口及所有后代，收尾后才提交入口终态；没有模型调用时 token 为零 |
+| workflow 尚未创建角色便取消，或等待角色时取消 | session.cancel 覆盖入口及所有后代，收尾后才提交入口终态；没有模型调用时 token 为零 |
 | 四类 channel 的身份、凭证及能力投影 | 均保存稳定 owner 并检查当前授权；generation/workflow/loop 不开放 followUp、textStream 或 manualCompact |
 | workflow 未创建角色、角色已回答或等待下一阶段时撤权 | 入口推进与结果采用仍检查当前授权，不能因没有模型请求而绕过；恢复受阻与运行失败按原规则区分 |
 | 普通 workflow 的角色只藏在闭包，或运行中传入新配置 | 装配只快照 execute.configurations 声明的具名配置；创建拒绝未声明配置，不新增配置注册层 |

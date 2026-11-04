@@ -1,0 +1,281 @@
+//! 公开 workflow channel 声明:命名采样配置加宿主程序回调。
+//!
+//! 回调签名引用公开句柄 [`WorkflowContext`],因此本模块依赖
+//! [core/execution](../core/execution/workflow/README.md) 的句柄类型而不依赖
+//! 其执行路径:校验与冻结仍只发生在装配期。
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use serde_json::Value;
+
+use super::delegation::{Delegation, define_delegation};
+use super::generation_channel::valid_name;
+use super::interactive_channel::valid_tool_name;
+use super::provider::{SAFE_INTEGER, split_model};
+use crate::core::execution::WorkflowContext;
+use crate::errors::{Error, Result};
+
+/// `initial` 回调:把已接纳正文解析成流程状态;失败即 `invalid-input`。
+pub type Initial = Arc<dyn Fn(&str) -> Result<Value> + Send + Sync>;
+/// `advance` 回调:收当前检查点副本与本次调用的上下文,推进一个阶段。
+///
+/// 阶段进度只经上下文的 `save`/`finish` 提交;返回值不携带业务结果。
+pub type Advance =
+    Arc<dyn Fn(Value, WorkflowContext) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+/// `read_output` 回调:用流程状态校验最终输出,返回交付给调用方的结果。
+pub type ValidateOutput = Arc<dyn Fn(&Value, &Value) -> Result<Value> + Send + Sync>;
+
+/// 一个冻结的命名采样配置。
+///
+/// `model`/`max_output_tokens` 与 channel 一样进入请求冻结;声明了 `end` 的
+/// 配置才能承载调查,调查的工具循环提供 `tools` 加注入的系统工具。
+#[derive(Clone, Debug, Default)]
+pub struct WorkflowConfiguration {
+    pub name: String,
+    /// `provider/model` 目录身份。
+    pub model: String,
+    pub instructions: String,
+    /// `sampling.maxOutputTokens`;缺省取目录模型上限。
+    pub max_output_tokens: Option<u64>,
+    /// 本配置的用户工具名;空表示没有用户工具。
+    pub tools: Vec<String>,
+    /// 调查结束候选的参数 schema;缺失的调查无法按合同完成。
+    pub end: Option<Value>,
+}
+
+/// 一个程序驱动的 workflow channel 声明。
+///
+/// `max_model_calls` 约束一条调查的模型轮次、`max_tool_calls` 约束它的工具
+/// 调用(各自缺省不限):缺失 `end` 的纠正循环与 `end` 始终不被允许的循环,
+/// 只有声明了上限才会被截断。F6 不声明 queueing 等其他执行限额。
+/// `delegation` 声明受监督 child 目标与递归上限(缺省不声明),规则与 interactive
+/// 共用同一份 `define_delegation`。声明后调查是该树第 0 代父级(协调工具注入、
+/// 创建/等待/join/级联与恢复收束),见 [README](README.md)。
+#[derive(Clone)]
+pub struct WorkflowChannel {
+    pub name: String,
+    pub version: String,
+    /// 命名配置:装配时逐个解析 provider、模型条目与用户工具。
+    pub configurations: Vec<WorkflowConfiguration>,
+    /// 一条调查的模型轮次上限;缺省不限。
+    pub max_model_calls: Option<u64>,
+    /// 一条调查的工具调用上限;缺省不限。
+    pub max_tool_calls: Option<u64>,
+    pub initial: Initial,
+    pub advance: Advance,
+    pub read_output: Option<ValidateOutput>,
+    /// 委派声明;与 interactive 的 `delegation` 同形、同一套校验规则。
+    pub delegation: Option<Delegation>,
+}
+
+impl WorkflowChannel {
+    pub fn kind(&self) -> &'static str {
+        "workflow"
+    }
+
+    /// 按名字取一个命名配置。
+    pub fn configuration(&self, name: &str) -> Option<&WorkflowConfiguration> {
+        self.configurations
+            .iter()
+            .find(|configuration| configuration.name == name)
+    }
+
+    /// 本 channel 的委派声明;未声明为 `None`。
+    pub fn delegation(&self) -> Option<&Delegation> {
+        self.delegation.as_ref()
+    }
+}
+
+impl std::fmt::Debug for WorkflowChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowChannel")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("configurations", &self.configurations)
+            .field("delegation", &self.delegation)
+            .field("read_output", &self.read_output.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// 校验并冻结一份 workflow channel 声明。
+pub fn define_workflow_channel(channel: WorkflowChannel) -> Result<WorkflowChannel> {
+    if !valid_name(&channel.name) {
+        return Err(Error::new("invalid-channel-id", 400));
+    }
+    if channel.version.is_empty() || channel.configurations.is_empty() {
+        return Err(invalid());
+    }
+    if !valid_limit(channel.max_model_calls) || !valid_limit(channel.max_tool_calls) {
+        return Err(Error::new("invalid-limits", 400));
+    }
+    // 委派声明先于命名配置冻结:基准实现本身不规定两者的先后(TS 先读配置、
+    // Python 先解析委派),这里取一份固定次序,只影响"同时有两处错误"时
+    // 报出的 code。规则复用 interactive 用的那一份 `define_delegation`,
+    // 不在此复制目标形状规则。
+    if let Some(declared) = channel.delegation.clone() {
+        define_delegation(declared)?;
+    }
+    freeze_configurations(&channel.configurations)?;
+    Ok(channel)
+}
+
+/// 冻结一批命名采样配置:名字合法且唯一,每个配置按目录与 schema 校验。
+///
+/// loop channel 沿用同一批配置形状(见 [loop_channel](loop_channel.rs)),
+/// 因此这条规则只有这一处。
+pub(crate) fn freeze_configurations(configurations: &[WorkflowConfiguration]) -> Result<()> {
+    if configurations.is_empty() {
+        return Err(invalid());
+    }
+    let mut names = HashSet::new();
+    for configuration in configurations {
+        if !valid_name(&configuration.name) || !names.insert(configuration.name.as_str()) {
+            return Err(invalid());
+        }
+        frozen(configuration)?;
+    }
+    Ok(())
+}
+
+/// 声明过的限额必须是正的安全整数;缺省不限。
+pub(crate) fn valid_limit(limit: Option<u64>) -> bool {
+    limit.is_none_or(|value| (1..=SAFE_INTEGER).contains(&value))
+}
+
+/// 冻结一个命名配置:目录身份、采样上限、工具名单与结束候选 schema。
+///
+/// 委派目标配置(definitions/delegation.rs)复用同一套规则,因此对兄弟模块
+/// 可见。
+pub(super) fn frozen(configuration: &WorkflowConfiguration) -> Result<()> {
+    split_model(&configuration.model)?;
+    if configuration
+        .max_output_tokens
+        .is_some_and(|limit| limit == 0 || limit > SAFE_INTEGER)
+    {
+        return Err(Error::new("invalid-sampling", 400));
+    }
+    let unique =
+        configuration.tools.iter().collect::<HashSet<_>>().len() == configuration.tools.len();
+    if !unique
+        || configuration
+            .tools
+            .iter()
+            .any(|name| !valid_tool_name(name))
+    {
+        return Err(invalid());
+    }
+    match &configuration.end {
+        Some(end) if !end.is_object() || end["type"] != "object" => Err(invalid()),
+        _ => Ok(()),
+    }
+}
+
+fn invalid() -> Error {
+    Error::new("invalid-channel", 400)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::{Initial, WorkflowChannel, WorkflowConfiguration, define_workflow_channel};
+
+    fn advance() -> super::Advance {
+        Arc::new(|_state, _context| Box::pin(async { Ok(()) }))
+    }
+
+    fn initial() -> Initial {
+        Arc::new(|content: &str| Ok(json!({"content": content})))
+    }
+
+    fn configuration(name: &str) -> WorkflowConfiguration {
+        WorkflowConfiguration {
+            name: name.into(),
+            model: "prov/text".into(),
+            instructions: "Probe.".into(),
+            ..Default::default()
+        }
+    }
+
+    fn channel(configurations: Vec<WorkflowConfiguration>) -> WorkflowChannel {
+        WorkflowChannel {
+            name: "flow".into(),
+            version: "1".into(),
+            configurations,
+            max_model_calls: None,
+            max_tool_calls: None,
+            initial: initial(),
+            advance: advance(),
+            read_output: None,
+            delegation: None,
+        }
+    }
+
+    fn error(declared: WorkflowChannel) -> String {
+        define_workflow_channel(declared).unwrap_err().code
+    }
+
+    #[test]
+    fn rejects_malformed_declarations() {
+        let mut bad_name = channel(vec![configuration("probe")]);
+        bad_name.name = "-flow".into();
+        assert_eq!(error(bad_name), "invalid-channel-id");
+        let mut empty_version = channel(vec![configuration("probe")]);
+        empty_version.version = String::new();
+        assert_eq!(error(empty_version), "invalid-channel");
+        assert_eq!(error(channel(Vec::new())), "invalid-channel");
+        assert_eq!(
+            error(channel(vec![configuration("bad name")])),
+            "invalid-channel"
+        );
+        assert_eq!(
+            error(channel(vec![
+                configuration("probe"),
+                configuration("probe")
+            ])),
+            "invalid-channel"
+        );
+        let mut bad_model = configuration("probe");
+        bad_model.model = "prov".into();
+        assert_eq!(error(channel(vec![bad_model])), "invalid-model");
+        let mut zero_sampling = configuration("probe");
+        zero_sampling.max_output_tokens = Some(0);
+        assert_eq!(error(channel(vec![zero_sampling])), "invalid-sampling");
+        let mut string_end = configuration("probe");
+        string_end.end = Some(json!({"type": "string"}));
+        assert_eq!(error(channel(vec![string_end])), "invalid-channel");
+        let mut duplicated_tools = configuration("probe");
+        duplicated_tools.tools = vec!["fetch".into(), "fetch".into()];
+        assert_eq!(error(channel(vec![duplicated_tools])), "invalid-channel");
+        let mut zero_model = channel(vec![configuration("probe")]);
+        zero_model.max_model_calls = Some(0);
+        assert_eq!(error(zero_model), "invalid-limits");
+        let mut zero_tools = channel(vec![configuration("probe")]);
+        zero_tools.max_tool_calls = Some(0);
+        assert_eq!(error(zero_tools), "invalid-limits");
+    }
+
+    #[test]
+    fn accepts_a_complete_declaration() {
+        let mut probe = configuration("probe");
+        probe.max_output_tokens = Some(64);
+        probe.tools = vec!["fetch".into()];
+        probe.end = Some(json!({"type": "object"}));
+        let defined = define_workflow_channel(channel(vec![probe, configuration("ask")])).unwrap();
+        assert_eq!(defined.kind(), "workflow");
+        assert_eq!(
+            defined.configuration("probe").unwrap().max_output_tokens,
+            Some(64)
+        );
+        assert_eq!(
+            defined.configuration("ask").unwrap().tools,
+            Vec::<String>::new()
+        );
+        assert!(defined.configuration("nope").is_none());
+    }
+}

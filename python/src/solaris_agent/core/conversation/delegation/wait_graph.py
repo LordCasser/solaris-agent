@@ -1,0 +1,123 @@
+"""Wait dependencies: cycle detection, wakeups, joins, and finish readiness."""
+
+import asyncio
+import json
+
+from ....errors import ServiceError
+from ....util.time import seconds_until
+from . import message, state
+
+
+def notify(session) -> None:
+    """Wake every registered waiter; each removes itself and re-checks facts."""
+    for event in list(session._waiters):
+        event.set()
+
+
+async def bounded(awaitable, deadline_at) -> None:
+    """Await one wakeup, bounded by an optional persisted deadline."""
+    if deadline_at is None:
+        await awaitable
+        return
+    await asyncio.wait_for(awaitable, seconds_until(deadline_at))
+
+
+async def watch(session, deadline_at) -> None:
+    """Register a wakeup, then let the caller re-check the committed facts."""
+    event = asyncio.Event()
+    session._waiters.append(event)
+    try:
+        await bounded(event.wait(), deadline_at)
+    finally:
+        session._waiters.remove(event)
+
+
+async def join_children(session, turn_id, record) -> None:
+    """Wait until every child created by one turn reached a terminal state."""
+    while True:
+        working = [carrier for carrier in state.children_of(session, turn_id)
+                   if carrier.conversation.get("status") == state.WORKING]
+        if not working:
+            return
+        try:
+            await watch(session, record.get("deadlineAt"))
+        except TimeoutError:
+            raise ServiceError("deadline") from None
+
+
+async def ready_to_finish(session, carrier, turn_id, record) -> bool:
+    """Process accepted messages and finished children before a success commit.
+
+    A message accepted before the commit is consumed first and the caller
+    keeps looping: the next model round, not the completion, judges it.
+    Children join before the commit, and a message arriving during the join
+    restarts the round the same way.
+    """
+    if message.consume(session, carrier, turn_id):
+        return False
+    await join_children(session, turn_id, record)
+    return not message.consume(session, carrier, turn_id)
+
+
+def _edges(session) -> dict:
+    """Current dependency edges: parent joins plus admitted blocking waits."""
+    index = state.conversations(session)
+    edges = {}
+    for child in session._children.values():
+        record = child.conversation
+        if record.get("status") != state.WORKING:
+            continue
+        parent = index.get(record["parent"]["conversationKey"])
+        if parent is not None and state.working(parent):
+            edges.setdefault(parent["key"], set()).add(record["key"])
+    for entry in index.values():
+        _wait_edges(session, index, edges, entry)
+    return edges
+
+
+def _wait_edges(session, index, edges, entry) -> None:
+    """The edges of one conversation's admitted observe(wait) suspension."""
+    carrier = entry["carrier"]
+    if carrier is None or not state.working(entry) or entry["turn_id"] is None:
+        return
+    call = state.suspended_wait(session, carrier, entry["turn_id"])
+    if call is None:
+        return
+    try:
+        args = json.loads(call["rawArguments"])
+    except ValueError:
+        raise ServiceError("corrupt-session", 503) from None
+    ids = args.get("conversationIds")
+    if ids is None:
+        ids = [carrier.conversation["conversationId"]
+               for carrier in state.children_of(session, entry["turn_id"])]
+    for identity in ids:
+        if not isinstance(identity, str):
+            raise ServiceError("corrupt-session", 503)
+        target = state.find(session, identity)
+        if target is not None and state.working(target):
+            edges.setdefault(entry["key"], set()).add(target["key"])
+
+
+def deadlock_target(session, caller_entry, targets):
+    """The first candidate target that reaches the caller in the wait graph."""
+    edges = _edges(session)
+    for target in targets:
+        if _reaches(edges, target["key"], caller_entry["key"]):
+            return target
+    return None
+
+
+def _reaches(edges, start, goal) -> bool:
+    """Whether the dependency graph walks from start to goal."""
+    pending = [start]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if node == goal:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        pending.extend(edges.get(node, ()))
+    return False

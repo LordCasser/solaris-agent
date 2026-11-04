@@ -1,0 +1,13 @@
+//! 模型请求生命周期:冻结的逻辑请求与单次尝试。
+//!
+//! 重试与许可池未实现;一次提交只发一次,失败即终态。已声明的期限约束
+//! 单次尝试的等待:到期即停止消费并以 `deadline` 结算(见 attempt)。
+
+mod attempt;
+mod request;
+
+pub(crate) use attempt::{
+    failed_attempt, pending_attempt, run_attempt, started_at, stopped_unknown_attempt,
+    succeeded_attempt,
+};
+pub(crate) use request::{Attribution, Purpose, Sampling, build_request};

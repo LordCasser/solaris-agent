@@ -1,0 +1,49 @@
+# records：已提交事实的解释层
+
+records 是持久记录的语义规则族:归属与绑定解析、校验、timeline 结构与分支事实、各 channel 的记录形状。它解释"这些字节意味着什么",字节本身归 [storage](../storage/README.md)。
+
+## 架构位置与职责边界
+
+本层冷重放可重建、不持运行态,依赖方向只从本层流向消费方:[core/context](../core/context/README.md) 与 [core/surface](../core/surface/README.md) 读它派生视图,[session](../session/README.md) 在提交边界调用它的校验。它不定义物理索引与不可变编码,也不执行 rewind 等 session 命令;运行态、worker 与授权状态都不在此。
+
+扩展阅读:[arch_example/records/README.md](../../../arch_example/records/README.md);共同合同:[timeline-branches](../../../openspec/specs/timeline-branches/spec.md)。
+
+## 当前能力
+
+F6 起承载第一份跨模块记录语义:**workflow 检查点记录**([checkpoint.ts](checkpoint.ts));F8 增加 **loop 调度记录**([loop.ts](loop.ts));F9-1 增加 **timeline 分支记录与派生索引**([timeline.ts](timeline.ts));A13-TS1 增加 **attempt 键身份**([attempt.ts](attempt.ts))。
+
+- **检查点形状**:`workflow` 记录 `{state, saved, investigations, requests, revision}`,其中 `saved[顺序键]` 是阶段结果、`investigations[key]` 是 `{conversationKey, status: active|completed|failed, candidate?|code?}`、`requests[key]` 是 `{status:'completed', text}`、`revision` 每次提交递增。同一 journal id 覆盖式追加,冷重放取最新值(anchoring 恢复)。loop 轮记录额外携带 `round`(轮序,正整数)与 `schedule`(`{source, scheduledAt, deadlineAt?}`,由服务写入的可信调度事实),普通 workflow 两者都没有。
+- **调查记录键的 scope**:`investigationKey(key, scope)` 给调查 conversation 记录 id 加轮序前缀——普通 workflow 为 `conversation:investigation:<key>`,loop 第 n 轮为 `conversation:investigation:r<n>:<key>`,`scopeOf(record)` 从检查点得出 scope、`scopedKey` 反向取出 stable key;检查点 `investigations` 的 map 键仍是 stable key,轮间因此不互相覆盖也能各自找回。
+- **调度形状**:`loop` 记录 `{anchorAt, intervalMs, nextAt, active, rounds, first, stoppedAt?, blocked?}`。`active` 是仍持有调度的轮 requestId(无则 null),`rounds` 已接纳轮数,`first` 首次外部轮的 requestId,`stoppedAt` 停止瞬时,`blocked` 阻塞原因码。
+- **固定时点算术**(`loop.ts`):`point(anchor, interval, index)` 给出锚点加整数倍间隔,`passedPoint` 取某瞬时之前(含)最近时点(迟到唤醒),`nextAfter` 取**严格晚于**某瞬时的第一个时点(被跳过的点不再返回),`later` 只允许 `nextAt` 前移,`requestId(instant)` 为保留前缀加时点毫秒。`firstRecord`/`admitted`/`settled`/`stopped`/`blocked` 是各调度的下一修订;`settled` 用收尾瞬时算下一时点,`stopped` 在其上记 `stoppedAt` 并冻结 `nextAt`。
+- **助手**:`initialRecord(state, round?, schedule?)`(revision 0)、`withSaved`/`withInvestigation`/`withInvestigations`/`withRequest`(每次返回下一个 revision)、`validKey`(稳定 key 形状,`invalid-workflow-call`)。
+- **重放校验**:`checkedRecord` 校验对象形状、三个 map、`revision` 为非负安全整数、每个调查条目状态词表与 `completed` 必带 `candidate`、每个缓存请求为 `completed`+文本,并校验 `round`(正整数)与 `schedule`(`scheduledAt`/`source` 字符串,`deadlineAt` 可选字符串);`checkedLoop` 校验调度记录各字段类型与 `intervalMs`/`rounds` 为正整数。偏差一律 `corrupt-session` 503。
+
+### Timeline 记录与派生索引(`timeline.ts`,F9-1)
+
+**只做记录层**:记录形状、构造器、冷重放校验与派生索引。safePoints/rewind/continuation 三个操作本身、以及读路径的过滤调用方都不在此(归 F9-2/F9-3);F9-2 只在本层**新增**了分叉边界判定 `safePoint`/`hasOpenWork` 与计数形状 `OpenWork`——纯函数,接调用方在同一份快照上取好的计数,本层不读 session。
+
+- **四种记录**:`node:<nodeId>` `{nodeId, parent, seq, depth}`(出生即固定,不再追加);`branch:<branchId>` `{branchId, head, baseHead, createdSeq, frozen?}`;`point:<pointId>` `{pointId, nodeId, kind}`(kind 为 `interactive-start`/`interactive-turn`/`workflow-start`/`workflow-checkpoint`);`current` `{branchId, head}`(切换即重写这一条)。
+- **构造即守不变量**:`newNode` 要求 `parent.seq < seq` 并按 `parent.depth + 1` 定深度(根 depth = 1),越界 `invalid-change`;`newBranch` 求 `createdSeq` 为正整数;`withHead` 对 `frozen` 分支抛 `invalid-change`(冻结才是 rewind 不可逆的保证);`freeze`/`newPoint`/`newCurrent`/`pointKind(channel, first)` 各返回一条新记录,不持状态、不做 I/O、不 async。
+- **跨记录不变量在重放校验里**:id 之间的引用(`branch.head`/`baseHead`/`point.nodeId` 指向存在的 node、`baseHead` 在本分支路径上、`current` 指向未冻结分支且等于其 `head`)需要同时看见其余记录,故由 `checkedTimeline` 承担,构造器只守单条记录能判定的部分。
+- **`checkedTimeline(records)`**:接受 journal 的 `ReadonlyMap<string, unknown>`(其他 id 前缀的行原样忽略),校验四种形状的字段集合(未知字段即损坏)、journal key 与记录 id 一致、正整数、词表,再校验全部跨记录关系。有 node/branch/point 却没有 `current` 也是损坏——否则默认读会退化成"全部可见"。偏差一律 `corrupt-session` 503。索引持读入批次的副本,后续批次不改变已建索引。
+- **`chain(index, head)`**:根在前的祖先链,`parent` 断开或有环都报 `corrupt-session`。
+- **`visible(index, branchId?, head?)`**:返回 `{branchId, head, nodes, seqs, baseSeq, untilSeq}`,**归属判据是 `seqs`——祖先链各 node 的 seq 集合**,不是连续窗口。A1..A4 从 A3 分叉出 B 再产生 B4 时,B 的 `seqs` 是 `{1,2,3,5,6}` 而窗口是 `[1,6]`:窗口会把 A4(seq 4)包进来,集合不会,spec 要求"A4 不进入 B 的模型上下文或业务进度"。`baseSeq`/`untilSeq` 只是粗界(可用于快速预过滤),**单独使用会错**;F9-3 起所有读路径必须测 `seqs`。无分支记录的 session 返回线性默认(`branchId`/`head`/`seqs` 皆 null、不过滤任何提交),**不虚构 `main`**;未知分支或落在该分支路径外的 head 返回 null,由读路径报自己的公开错误。
+
+### Attempt 键身份(`attempt.ts`,A13-TS1)
+
+- **键形状**:`attempt:<requestRef>:<number>`——request 引用与 attempt 序数共同构成身份。journal 的 `records` 按 id 后写覆盖,重试若仍用 `attempt:<ref>` 会静默覆盖第一条 attempt(静默少计),因此序数必须进键。`attemptKey(requestRef, number)` 是唯一构造点;`parseAttemptKey(id)` 从**最后一个** `:` 分离引用与序数(引用本身含 `:` 仍能分离),空引用、非规范正整数序数或非法形态返回 null,由读取边界报 corrupt-session。
+- **旧键兼容**:`attempt:<requestRef>`(无后缀)仍可读——序数只从记录 `number` 取、不做键一致性校验。它只覆盖 0.1.0 已持久旧卷;全部写方(session 三处与 workflow 的 `commitSample`)已切换后缀键(见 [session](../session/README.md)),新写方一律用后缀形态。
+- **混键身份裁决**:同一 `(requestRef, number)` 同时出现旧键与新键(代码版本切换时恰有在途 attempt)时,新键为准;旧 pending 视为被取代、不计入聚合;两条终态且值不同 → corrupt-session,不静默择一。`uniqueAttemptForms` 是 usage/activity 共用的唯一裁决入口,同一身份只计一次。
+- 本模块只拥有**键身份**,不校验 attempt 记录字段:记录形状与构造仍在 [core/model](../core/model/README.md) 并携带 `usage`/`finalFields`(A13),重放侧只按 `status==='pending'` 读它(收尾弃流),计量事实的形状判据仍由 [core/surface/usage.ts](../core/surface/README.md) 的读取边界 `checkedAttempt` 承担(越界确认 corrupt-session 503)。
+
+其余记录形状仍就近维护:[core/conversation](../core/conversation/README.md) 承担 interactive conversation/turn/消息(含工具调用与回执),调查 conversation 记录由 [core/execution/workflow](../core/execution/workflow/README.md) 定义,queue/input 记录由 [session](../session/README.md) 承担,compaction 记录(闭合选区+摘要+引用,含重放校验 `checkedCompactions`)由 [core/context/compaction.ts](../core/context/compaction.ts) 定义(F10-1)。
+
+## 文件
+
+- `attempt.ts`:attempt 的 journal 键身份——`ATTEMPT_PREFIX`、`AttemptKey`/`IdentifiedAttempt` 类型、唯一构造点 `attemptKey(requestRef, number)`、不抛错的 `parseAttemptKey(id)`(最后一个 `:` 分离;旧无后缀键的序数为 null),以及 usage/activity 共用的混键裁决 `uniqueAttemptForms`(新键优先、被取代的 pending 不计、终态分歧 corrupt-session)。不校验记录字段。
+- `checkpoint.ts`:workflow 检查点与 loop 轮次检查点的 journal 键、形状(`WorkflowRecord`/`RoundSchedule`/`InvestigationEntry`/`RequestEntry`)、revision 助手、调查记录 scope(`INVESTIGATION_PREFIX`/`investigationKey`/`scopeOf`/`scopedKey`)、稳定 key 校验与重放校验(`checkedRecord`)。
+- `loop.ts`:loop 调度记录的 journal 键(`LOOP_KEY`)、保留前缀(`REQUEST_PREFIX`)、形状(`LoopRecord`)、固定时点算术(`point`/`passedPoint`/`nextAfter`/`later`/`requestId`)、调度修订助手(`firstRecord`/`admitted`/`settled`/`stopped`/`blocked`)与重放校验(`checkedLoop`)。
+- `timeline.ts`:timeline 分支记录的 journal 键(`NODE_PREFIX`/`BRANCH_PREFIX`/`POINT_PREFIX`/`CURRENT_KEY`)、形状(`TimelineNode`/`TimelineBranch`/`TimelinePoint`/`CurrentMarker`/`PointKind`)、构造器与修订助手(`newNode`/`newBranch`/`withHead`/`freeze`/`newPoint`/`newCurrent`/`pointKind`)、派生索引类型(`TimelineIndex`/`VisibleRange`)、重放校验(`checkedTimeline`)、派生索引(`chain`/`visible`)与分叉边界纯判定(`OpenWork`/`hasOpenWork`/`safePoint`)。
+
+上一级:[TypeScript README](../../README.md)

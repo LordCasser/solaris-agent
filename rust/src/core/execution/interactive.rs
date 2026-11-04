@@ -1,0 +1,193 @@
+//! interactive turn 推进:历史组装、模型轮次与工具批次的循环。
+//!
+//! 一个 turn 就是一条已接纳输入:每轮先恢复挂起的委派等待并消费内部
+//! 消息,再把冻结的物理历史(0 号前缀恰好一次,随后按顺序全部已提交消息)
+//! 与当时的有效工具 schema 冻结成一个请求。纯文本完成即收束 turn;工具批
+//! 按模型顺序串行执行、回执配对入史后继续下一轮;单独成批的 `end` 以其
+//! 校验后的参数作为 turn output 完成。完成提交前先消费已接纳消息并 join
+//! 本 turn 的全部委派 child。循环起点先扫清已收束 turn 下残留的未配对
+//! 调用;输入已收尾后到达的模型结果被丢弃,其批次已提交进历史的调用按
+//! 收束原因闭合。
+
+use std::sync::Arc;
+
+use futures_util::FutureExt;
+use serde_json::Value;
+
+use super::{
+    Carrier, Dispatch, attribution, channel_sampling, dispatch, expiry_first, prepare, stop_text,
+};
+use crate::core::context::build_interactive_messages;
+use crate::core::conversation::delegation;
+use crate::core::model::{
+    Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt,
+};
+use crate::core::tool::{
+    self, Batch, Flow, adopted_calls, default_parameters, request_specs, run_batch,
+};
+use crate::errors::Result;
+use crate::session::{Finalize, Session, Submission, Target, deadline_of};
+
+/// 把一个已接纳的 interactive turn 推进到已持久化终态。
+pub(crate) async fn run_turn(
+    session: &Arc<Session>,
+    submission: &Arc<Submission>,
+    record: &Value,
+) -> Result<()> {
+    let deadline = deadline_of(record);
+    let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
+    let system = delegation::specs_for(session, 0);
+    let specs = request_specs(session.tools(), None, &system);
+    let end = default_parameters();
+    let complete = {
+        let session = Arc::clone(session);
+        let submission = Arc::clone(submission);
+        let record = record.clone();
+        let turn = turn.clone();
+        move |output: Value, changes: Vec<Value>, messages: Vec<Value>| {
+            let session = Arc::clone(&session);
+            let submission = Arc::clone(&submission);
+            let record = record.clone();
+            let turn = turn.clone();
+            async move {
+                if !delegation::ready_to_finish(&session, &submission, &record, Target::Main, &turn)
+                    .await?
+                {
+                    delegation::commit_deferred(
+                        &session,
+                        Target::Main,
+                        &turn,
+                        &changes,
+                        &messages,
+                    )?;
+                    return Ok(true);
+                }
+                session.complete_turn_with(&submission, &record, output, &changes, &messages)?;
+                Ok(false)
+            }
+            .boxed()
+        }
+    };
+    let batch = Batch {
+        target: Target::Main,
+        turn: &turn,
+        tools: session.tools(),
+        end: &end,
+        complete: &complete,
+    };
+    // 上一个 turn 的残留形态先扫清:已收束 turn 下的未配对调用在复用对话前闭合。
+    tool::close_stranded_closures(session, Target::Main)?;
+    while !session.input_settled(&submission.request_id) {
+        delegation::before_round(session, submission, record, Target::Main, &turn).await?;
+        if session.input_settled(&submission.request_id) {
+            return Ok(());
+        }
+        match round(
+            session,
+            submission,
+            record,
+            &specs,
+            &batch,
+            deadline.as_deref(),
+        )
+        .await?
+        {
+            Flow::Continue => continue,
+            _ => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+/// 驱动一轮模型请求;turn 在本轮收束时返回非 `Continue`。
+async fn round(
+    session: &Arc<Session>,
+    submission: &Arc<Submission>,
+    record: &Value,
+    specs: &[Value],
+    batch: &Batch<'_>,
+    deadline: Option<&str>,
+) -> Result<Flow> {
+    let history = build_interactive_messages(&session.history());
+    let bounded = |error| expiry_first(deadline, error);
+    let sampling = channel_sampling(session)?;
+    let attribution = attribution(
+        session,
+        Carrier::Conversation(Target::Main, record["turnId"].as_str()),
+        &submission.request_id,
+        Purpose::Answer,
+    );
+    let (reference, request, secret) =
+        prepare(session, sampling, &history, specs, attribution, deadline)?;
+    // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
+    let pending = pending_attempt();
+    if !session.record_attempt(&submission.request_id, &reference, &pending)? {
+        return Ok(Flow::Stopped);
+    }
+    let started = started_at(&pending);
+    match dispatch(session, sampling, submission, &request, &secret, deadline).await {
+        Ok(Dispatch::Cancelled) => Ok(Flow::Stopped),
+        Ok(Dispatch::Result(result)) => {
+            session.record_attempt(
+                &submission.request_id,
+                &reference,
+                &succeeded_attempt(&result, started.as_deref()),
+            )?;
+            after_result(session, submission, record, specs, batch, &result, deadline).await
+        }
+        Err(error) => {
+            let error = bounded(error);
+            session.record_attempt(
+                &submission.request_id,
+                &reference,
+                &failed_attempt(&error.code, started.as_deref()),
+            )?;
+            Err(error)
+        }
+    }
+}
+
+/// 处理一次 result:纯文本完成收束;工具批先采纳再串行执行。
+///
+/// 输入已收尾后到达的结果被丢弃:已保存的决定已经赢了,不派发任何东西,
+/// 该批次已提交进历史的调用按收束原因闭合,配对不变式在迟到后仍成立。
+async fn after_result(
+    session: &Arc<Session>,
+    submission: &Arc<Submission>,
+    record: &Value,
+    specs: &[Value],
+    batch: &Batch<'_>,
+    result: &Value,
+    deadline: Option<&str>,
+) -> Result<Flow> {
+    let bounded = |error| expiry_first(deadline, error);
+    let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
+    if session.input_settled(&submission.request_id) {
+        tool::close_late_result(session, Target::Main, &turn, &submission.request_id)?;
+        return Ok(Flow::Settled);
+    }
+    let has_calls = result["toolCalls"]
+        .as_array()
+        .is_some_and(|calls| !calls.is_empty());
+    if !has_calls {
+        let text = stop_text(result).map_err(bounded)?;
+        if !delegation::ready_to_finish(session, submission, record, Target::Main, &turn).await? {
+            return Ok(Flow::Continue);
+        }
+        session.complete_turn(submission, &submission.request_id, &text)?;
+        return Ok(Flow::Settled);
+    }
+    if specs.is_empty() {
+        // 未声明工具却是工具批:这是执行链自己的判定,不是崩溃丢掉的结局,
+        // 所以排队输入照旧按缺省丢弃。
+        session.fail_input(
+            submission,
+            &submission.request_id,
+            "unexpected-tool-call",
+            Finalize::Judged,
+        )?;
+        return Ok(Flow::Settled);
+    }
+    let calls = adopted_calls(result).map_err(bounded)?;
+    run_batch(session, submission, record, batch, &calls).await
+}

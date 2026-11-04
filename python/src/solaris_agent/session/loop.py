@@ -1,0 +1,257 @@
+"""Session-side coordination of loop rounds: admission, schedule, and stop.
+
+A loop session owns exactly one fixed external input; every later round is
+admitted by the service at a fixed point and runs as its own workflow input.
+Module functions take the owning `Session`, mirroring `session/workflow.py`:
+the schedule record lives in `records/loop.py`, the round's work in
+`core/execution/loop`, and this module keeps the two in one commit.
+"""
+
+from ..errors import ServiceError
+from ..records import checkpoint
+from ..records import loop as loop_records
+from ..util.time import call_later, deadline_after, expired, now, seconds_until
+from . import workflow
+from .status import FINISHED
+from .submission import Submission
+
+
+def stage_first(session, request_id, content) -> tuple[list, dict]:
+    """Stage the first external round: its input, checkpoint, and schedule.
+
+    The admission anchor, the first round's point, and the parsed state are
+    one committed fact, so a lost receipt replays the same round instead of
+    starting a second schedule. The reserved `loop-` prefix names
+    service-generated rounds and cannot be claimed by an external submit.
+    """
+    if request_id.startswith(loop_records.REQUEST_PREFIX):
+        raise ServiceError("invalid-request-id")
+    at = now()
+    state = workflow.parse_initial(session.channel, content)
+    record = _round_record(session, request_id, content, at, at, "external", 1)
+    batch = [{"id": "input:" + request_id, "value": record},
+             {"id": checkpoint.WORKFLOW_KEY,
+              "value": _round_checkpoint(state, record)},
+             {"id": loop_records.LOOP_KEY,
+              "value": loop_records.first_record(at, session.channel.interval_ms,
+                                                 request_id)}]
+    return batch, record
+
+
+def stage_round(session, at: str) -> tuple[Submission, dict]:
+    """Admit one scheduled round over the fixed input and a fresh checkpoint.
+
+    The round re-parses the admitted content, so its state starts empty: no
+    saved phase, cached request, or investigation of an earlier round is
+    reachable from it, and its conversations are recorded under its own round
+    scope.
+    """
+    record = session._loop
+    content = session._inputs[record["first"]]["content"]
+    round_number = record["rounds"] + 1
+    session.check("execute")
+    state = workflow.parse_initial(session.channel, content)
+    request_id = loop_records.request_id(at)
+    admitted = _round_record(session, request_id, content, at, now(), "schedule",
+                             round_number)
+    batch = [{"id": "input:" + request_id, "value": admitted},
+             {"id": checkpoint.WORKFLOW_KEY,
+              "value": _round_checkpoint(state, admitted)},
+             {"id": loop_records.LOOP_KEY,
+              "value": loop_records.admitted(record, request_id, at)}]
+    session.journal.append(batch)
+    session.apply_batch(batch)
+    submission = Submission(request_id)
+    session._submissions[request_id] = submission
+    return submission, admitted
+
+
+def _round_checkpoint(state, record) -> dict:
+    """One round's first checkpoint: fresh progress plus its trusted schedule."""
+    schedule = {"source": record["source"], "scheduledAt": record["scheduledAt"]}
+    if record.get("deadlineAt") is not None:
+        schedule["deadlineAt"] = record["deadlineAt"]
+    return checkpoint.initial_record(state, record["round"], schedule)
+
+
+def _round_record(session, request_id, content, scheduled, accepted, source,
+                  round_number) -> dict:
+    """One round's accepted input record with its trusted schedule facts."""
+    record = {"requestId": request_id, "content": content, "status": "accepted",
+              "acceptedAt": accepted, "scheduledAt": scheduled, "source": source,
+              "round": round_number}
+    timeout = session.channel.limits.get("timeoutMs")
+    if timeout is not None:
+        record["deadlineAt"] = deadline_after(timeout)
+    return record
+
+
+def terminal_changes(session, terminal) -> list:
+    """The schedule revision that belongs in one round's terminal batch.
+
+    A finished round clears the active marker and moves the next point past
+    the instant it ended; a blocked round keeps its checkpoint and stops the
+    schedule until a host decision. Anything else is not this round's fact.
+    """
+    record = session._loop
+    if record is None or record.get("active") != terminal["requestId"]:
+        return []
+    if record.get("stoppedAt") is not None:
+        return []
+    if terminal["status"] == "blocked":
+        return [_change(loop_records.blocked(record, terminal["code"]))]
+    if terminal["status"] in FINISHED:
+        return [_change(loop_records.settled(record, now()))]
+    return []
+
+
+def stop_changes(session) -> list:
+    """The schedule revision that ends future triggers exactly once."""
+    record = session._loop
+    if record is None or record.get("stoppedAt") is not None:
+        return []
+    return [_change(loop_records.stopped(record, now()))]
+
+
+def _change(value) -> dict:
+    """One journal change of the loop schedule record."""
+    return {"id": loop_records.LOOP_KEY, "value": value}
+
+
+def adopt(session, value) -> None:
+    """Adopt the replayed loop record; a malformed one is session corruption."""
+    session._loop = None if value is None else loop_records.checked_loop(value)
+
+
+def apply(session, value) -> None:
+    """Mirror one committed schedule and re-derive the one in-process timer.
+
+    The schedule is the timer's only source of truth: a running, stopped, or
+    blocked schedule admits no timer, a waiting one arms exactly the next
+    point.
+    """
+    session._loop = value
+    rearm(session)
+
+
+def record_holds_no_wait(value) -> bool:
+    """Whether one schedule state admits no timer: running, stopped, or blocked."""
+    return bool(value.get("stoppedAt") or value.get("blocked")
+                or value.get("active") is not None)
+
+
+def unfinished(session) -> dict | None:
+    """The round that still holds the schedule, if any."""
+    for record in session._inputs.values():
+        if record["status"] not in FINISHED:
+            return record
+    return None
+
+
+def view(session) -> dict | None:
+    """Project the persisted schedule: its state, entry count, and next point."""
+    record = session._loop
+    if record is None:
+        return None
+    section = {"status": schedule_status(record), "active": record.get("active"),
+               "rounds": record["rounds"], "anchorAt": record["anchorAt"],
+               "intervalMs": record["intervalMs"], "nextAt": record.get("nextAt")}
+    if record.get("stoppedAt") is not None:
+        section["stoppedAt"] = record["stoppedAt"]
+    if record.get("blocked") is not None:
+        section["blocked"] = record["blocked"]
+    return section
+
+
+def schedule_status(record) -> str:
+    """The schedule state: stopped, blocked, running, or waiting for a point."""
+    if record.get("stoppedAt") is not None:
+        return "stopped"
+    if record.get("blocked") is not None:
+        return "blocked"
+    return "running" if record.get("active") is not None else "waiting"
+
+
+def cancel_timer(session) -> None:
+    """Drop the armed timer; an already fired one has released itself."""
+    timer, session._loop_timer = session._loop_timer, None
+    if timer is not None:
+        timer.cancel()
+
+
+def rearm(session) -> None:
+    """Derive the one in-process timer from the persisted schedule."""
+    cancel_timer(session)
+    record = session._loop
+    if session.kind != "loop" or record is None or record.get("nextAt") is None:
+        return
+    if record_holds_no_wait(record):
+        return
+    session._loop_timer = call_later(seconds_until(record["nextAt"]),
+                                     lambda: fire(session))
+
+
+def fire(session) -> None:
+    """Timer callback: admit the most recent due point, or save the blocker.
+
+    A wake that crossed several points takes only the latest one, and a wake
+    that arrives early re-arms instead of admitting. A failed admission saves
+    the reason and ends the schedule instead of retrying in the callback.
+    """
+    session._loop_timer = None
+    try:
+        _due_round(session)
+    except ServiceError as error:
+        block(session, error.code)
+
+
+def _due_round(session) -> None:
+    """Admit one round for the point that is due and start driving it."""
+    record = session._loop
+    if record is None or record_holds_no_wait(record):
+        return
+    if not expired(record["nextAt"]):
+        rearm(session)
+        return
+    at = loop_records.passed_point(record["anchorAt"], record["intervalMs"], now())
+    at = loop_records.later(record["nextAt"], at)
+    submission, admitted = stage_round(session, at)
+    session._drive(submission, admitted)
+
+
+def block(session, code: str) -> None:
+    """Persist the scheduling stop reason; a timer never retries by itself."""
+    record = session._loop
+    if record is None or record.get("blocked") == code or record.get("stoppedAt"):
+        return
+    _commit(session, loop_records.blocked(record, code))
+
+
+def _commit(session, value) -> None:
+    """Commit one schedule revision and mirror it, timer included."""
+    change = _change(value)
+    session.journal.append([change])
+    session.apply_batch([change])
+
+
+def recover(session) -> bool:
+    """Resume the interrupted round, else re-derive the next point and re-arm."""
+    if workflow.recover(session):
+        return True
+    record = session._loop
+    if record is None:
+        return False
+    return _resume_wait(session, record)
+
+
+def _resume_wait(session, record) -> bool:
+    """Skip every point that passed while offline; only a future one is kept."""
+    if record_holds_no_wait(record):
+        rearm(session)
+        return False
+    awaited = loop_records.settled(record, now())
+    if awaited.get("nextAt") == record.get("nextAt"):
+        rearm(session)
+        return False
+    _commit(session, awaited)
+    return True

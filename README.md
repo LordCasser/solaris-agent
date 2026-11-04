@@ -75,9 +75,11 @@ steer/interrupt、手动或提前压缩、权限模型分类、并行工具批�
 
 | 实现 | 原生实现规格 | 架构与开发细节 |
 |---|---|---|
-| TypeScript | [typescript/openspec](typescript/openspec/README.md) | [typescript/docs](typescript/docs/README.md) |
-| Rust | [rust/openspec](rust/openspec/README.md) | [rust/docs](rust/docs/README.md) |
-| Python | [python/openspec](python/openspec/README.md) | [python/docs](python/docs/README.md) |
+| TypeScript | (重写中,见 rewrite-native-sdks) | [typescript/README.md](typescript/README.md) |
+| Rust | (重写中,见 rewrite-native-sdks) | [rust/README.md](rust/README.md) |
+| Python | (重写中,见 rewrite-native-sdks) | [python/README.md](python/README.md) |
+
+> 2026-11-02 起三语言按 [rewrite-native-sdks](openspec/changes/rewrite-native-sdks/proposal.md) 从核心逐特性重写;旧实现存档于 `typescript_old/`、`rust_old/`、`python_old/`(只读参考)。各语言 docs/openspec 随重写进度重建;当前语言层文档以各 README 为准。
 
 三种语言已补齐共享规格，逐项状态与验证证据见[实现矩阵](docs/implementation-matrix.md)。TypeScript 基线 `9253eaf` 已包含持久生成、workflow、interactive、loop 和 W-05 阻塞压缩，迁移后 179 项测试通过。P0 的 BigModel 真实 BYOK 联调仅在 TypeScript 验证过；受控测试不代表其他语言已完成真实 provider 联调。
 

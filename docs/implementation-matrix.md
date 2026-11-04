@@ -1,5 +1,19 @@
 # 跨语言实施与验收
 
+## 重写批 S 系列（2026-11-04）
+
+[rewrite-native-sdks](../openspec/changes/rewrite-native-sdks/tasks.md) S0 契约对齐与欠账修复批 12 项、S1 turn 级取消与停稳等待、S2 `scope`/`queue` 与事务化打断并发送均已交付。S2 的 preserve 决定跨重启生效，含队首晋升后中断的恢复路径。随后登记项收敛批已完成：Python/Rust 过期队首直接 `discarded/deadline` 且不建 turn；Rust 定时接纳与取消/关闭使用同一最终提交锁；三语言补点名取消后的双输入 FIFO、原期限及真实 Journal 超限拒绝回归。**TS E3 经审计未发现合法路径可达故障，生产排序保持原状**；先前把镜像抛错注入推广为三语言缺陷的判断已撤回。
+
+本批经 **claude-opus-4-8 / qwen3.8-flash / deepseek-v4.1-flash** 分别独立检查 Rust、共同合同、Python/TS，父代复核后接受。Python 总览遗漏的期限限定已补，无阻塞代码发现。验证：父代 Python 全量 **425 passed / 257 subtests**、TypeScript `npm test` **366 passed**；Rust coder 全量检查 **392 passed**，随后新增一项纯测试，父代合跑本批四个 target **8/8 passed**（当前测试合计 393，不宣称父代重跑全量）；根 spec **12/12**。TypeScript 需 Node ≥24（见 [AGENTS.md](../AGENTS.md)）。
+
+仍未交付：loop 专用停止回执、未首次提交时持久停止及缺执行实现的控制面载入；TS 容量/消息分页差异、D-a session 拆分、S5 steer 运行时。steer 与内部 send 的适用范围已澄清，二者不构成合同冲突。S3 时间线业务接线与分支读取仍待实施，范围和后续队列见 change tasks。
+
+## SDK P1 整改实现 待验证（2026-11-02）
+
+[repair-sdk-ownership-boundaries](../openspec/changes/repair-sdk-ownership-boundaries/proposal.md) 已写入三语言协议停止事实、rebind 前缀及原输入归属修复，收拢现有配置/记录/history 模块；Python/TS 收窄全局加载锁，Python 另修共享 resume 登记与 MCP 初始化取消。TS/Python 补保留回答的原绑定材料来源，Rust 同类路径经源码核对保持。
+
+用户要求本轮暂不测试。已做源码对抗复核、Python/Rust 语法解析、TS noEmit 类型检查及静态差异检查，未执行测试、探针、共同合同或分发消费，**不登记为已验收、不归档**。既有协议测试有 stop/legacy 的旧行为断言待调整；验证矩阵见 change tasks。Rust BoundTool 跨 timeout/abort 的关闭所有权及其他 P2 仍未修复。
+
 ## 当前审查状态（2026-10-30）
 
 已确认的初审 **R01–R06** 和追审 **F01–F02** 共 **8项缺陷均已修复**，运行实现包含在 `1f261f3`。原先顶部“6项待修复／本轮生产代码未修改”是初审快照，修复后漏更新，已撤下；下文按日期保留历史实施记录，当前状态以本表为准。
