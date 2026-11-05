@@ -2,6 +2,33 @@
 
 按 proposal 特性队列推进;每项含三语言子项,Python 先行。
 
+## S3 实施（2026-11-04，用户授权提交检查点后继续）
+
+检查点：`6e0387c`。当前设计见 [S3 接线裁决](design-s3-integration.md)，替代 F9-3 旧 origins 候选与旧冻结条目；本次用户指令已解除实施冻结。按模块负责的独立行为串行集成，同项三语言同步验收。**S3 实现、真实入口集成、源码外分发消费与三模型独立 review 均已完成；本节是当前验收记录，下方历史任务保留当时状态。**
+
+- [x] 物理固定版本快照：Journal 按 seq 集合和 until 上界重建每 id 的范围内最后版本；冷重放/尾修/写拒绝/值所有权验证。Python 4 项新测试父代复验通过，TS 4 项加恢复 5 项在补齐正常 build 的 prompts 资源后 9/9，Rust storage 定向 11/11；接口已供 session 消费，阶段集成与独立 review 证据见下。
+- [x] 业务提交接线：三语言 interactive/workflow 每个业务批同批 node/head，根与完整收尾/save 边界发 point；rewind 控制批不造业务节点，保留原组批。Python 新5项及253项相关定向通过；Rust 新5项、153项其余集成与27项单元通过，all-targets check通过；TS 新5项+既有42项定向及类型检查通过，父代补齐本语言规格/测试文档且校验1/1。其后已完成阶段集成与独立 review，证据见下。
+- [x] 分支历史与模型上下文：全局物理下标只增，分支按祖先集合过滤；消息页使用绑定 session/branch/head/until 的不透明 nextCursor，三语言公开形状统一。
+  - TS 主链及原协调回执闭包已验收：原122项定向、修复后45项通过；Python 最终闭包72项/14子断言通过，裸参数校验顺序修正后6项通过并验收；Rust observe 原计数前缀只导入已配对回执，修正后 History6项、delegation11项、workflow_delegation7项通过。safePoints：Python39项/67子断言、Rust3项新测加17项既有测试、TS9项运行均已验收。TS 材料执行接线最终12项由父代独立运行通过，补充工具与恢复24项通过，含首次 unsafe flush 时同批声明缺失记录的实际修复；History 配对校验保持严格。上述为定向证据，阶段总验收见下。
+- [x] 分支输入与 workflow 续行：新输入提交边界检查 current，旧 ID 先幂等；新 submission 继承选中 checkpoint 不重 initial，独立 scope/期限/预算，恢复不驱动祖先。
+  - Python 普通接纳61项/2子断言、显式续行6项新测及相关回归最终63项/2子断言已验收，含真实 Journal 拒绝、授权重入竞争及两类额度冷恢复；未给现不接受 timeout 配置的 WorkflowChannel 增加期限配置。后续父代实际复现 initial 同步重入使根分支接纳两个输入，已在普通接纳 owner 的最终 append 前补捕获 branch、同 ID 与单输入名额复核；2项新增回归及相关27项/7子断言通过。父代随后在 continuation 的真实 read 回调同步接纳同一 B requestId，内层已完成而外层错误返回 input-limit；已在续行 staging 后、最终名额复核前重查同 ID 并按当前 read 返回原句柄，旧红修绿，14项/4子断言通过。Rust 普通接纳3项与旧 ID 锁外读取授权1项及相关回归已验收；共享 delivery staging/claim 及冷开 inbox 收养通过原41项及新增冷消费回归，显式续行6项、History6项与材料闭包1项由父代独立合跑13项通过；原 facts API 的三项回归已将自身精确授权窗口与新增 History/旧 ID read 分开，3项及续行6项通过。TS 普通分支接纳3项及相关71项已验收，共享投递与冷消费合跑31项通过；父代实际复现 ordinary workflow initial 重入接纳同一 requestId 后外层返回 input-limit，普通接纳已在 staging 后、最终 branch/名额复核前重查同 ID 并按当前 read 返回原句柄，新增1项原红修绿，原接纳两项及续行6项通过。显式续行6项及相关66项通过，去重复恢复绑定后受影响冷恢复8项复验通过，接纳额外 execute 门已按三语言一致性审查移除。
+- [x] 事实读取与当前授权：继承前缀可读、兄弟分支不可读，每页/每次交付复核原来源；不新增尚未接线的通用 surface 或 HTTP。已采用调查候选的缓存返回也须复核原 conversation 的当前来源权限；Rust 已接入，Python 已修复父代真实复现的交付撤权缺口，新1项/2子断言与相关33项/2子断言通过，TS 也已在续行交付路径接入并通过材料当前授权回归。接纳续行时的允许不能代替随后 advance 内缓存命中交付时的当前读取检查。
+  - 执行前的证据读取资格单独接线：Rust 已用所选 snapshot 实际 callRefs 认领原产出，按原读取操作及 producer prepared 两项 read 授权，新3项/History6项/tools16项/f5材料2项通过；Python 新3项与相关回归合跑50项/7子断言已验收，TS 三项新测及 History/原归属共12项父代独立复验通过，unsafe 多调用声明补齐后工具/恢复24项通过。B 猜 A4 ref 必须零证据读取，不得以事后拒交付冒充隔离。History 沿实际来源闭包复核原产出；Rust 完整历史、ask 冻结前缀及 observe 已消费回执本来带上先前 producer，新增1项真实静态撤权/Unknown 回归及 History6项通过，未添加重复授权层。固定 History 另暴露旧扫尾回执缺物理 index，已在原 owner 最小修正，F5整组19项通过。
+- [x] 控制与当前分支视图：取消及组合打断捕获目标 branch，授权后在最终提交段复查，精确旧 turn 的原回执可按归属重试；rewind 复核目标点的来源读取权；session view 从 current 和本分支输入派生 branch/active/status，空新分支为 open 且不展示祖先结果。Python 分支取消3项及相关33项/2子断言、组合打断3项及相关29项/5子断言已验收；Rust 分支取消3项及相关24项、组合打断3项及相关21项已验收，TS 分支取消3项及相关36项已验收，组合打断3项及相关25项通过。三语言 rewind 目标授权均已接线：Rust 新3项、History6项与续行6项由父代独立合跑15项；Python 同组15项通过；TS 加 timeline 命令共21项通过，父代 review 发现的调用参数别名变异缺口已在回调前捕获本地 command 修复，原3项内两时点反例回归及21项复验通过。当前分支视图：Python 新2项及相关42项通过，删除新产生的旧全分支状态死路径后相关16项通过；Rust 新2项加取消/续行由父代合跑11项通过，TS 新2项及类型检查通过，包含真实空 fork、冷读取/恢复不派发、续行业务 active 及新 fork 的 blocked active；旧全局 interactive.status 死路径已删除。原 interactive 整体 view 比较同步补 branch/active。父代真实 TS 重现的 safe 工具收尾期间切换缺口已修复：openWork 计入既有 Submission.settling，新1项原红修绿及相关16项通过；安全点查询仍列旧点，没有新增持久运行标志。
+- [x] 里程碑与异构 review：真实 A4 排除/冻结 A 读取/旧快照/幂等/continuation 冷恢复；Opus/Qwen/DeepSeek 独立检查并由父代逐项复核接受。
+  - 测试夹具适配已完成：TS initial 同步重入改为真实不同 ID 单输入名额竞争，保留 settling 忙态，相关11项通过；S2 两处 crash prefix 补完整合法 timeline/root/原输入 branch，原业务断言不变，相关18项无排除通过；delegation facts 三项以精确 API 窗口计数，相关12项通过。Rust 首个 rewind 改用真实 A1/A2/A3 安全点并保全初始化共享前缀、冻结 A 与冷重开；忙时查询精确列已提交点、活输入仍拒 rewind，两个 target 11项通过；旧 ID 的回调 view 改核对真实空 B，blocked 合成输入补实际 current branch 归属，17项安全点测试通过。Python timeline_commands 的14项旧夹具根链排除初始化 conversation/checkpoint，现已沿真实根继续、workflow 使用真实 submit/save/finish，46项/67子断言通过。
+  - 父代 review 的 TS rewind 实际反例已修复：目标 read 回调修改 caller-owned request.pointId 后，旧实现授权 A3 却提交 A4（只询问 prefix 来源）。现在在宿主回调前固定本次 operationId/pointId/expectedHead，全流程绑定同一目标；操作授权及资源 read 两时点回归均通过，21项复验通过。
+  - 阶段集成当前证据：父代 Python 全量 **469 passed / 273 subtests**；Rust 六处旧断言/夹具修正后，父代 `cargo test --no-fail-fast` **437 passed**。Python wheel 与 Rust 实际 `.crate` 在源码外通过公开 continuation、空分支 view、旧 ID 与冷重开消费。TS 第一次全量的唯一失败来自旧 prepared 授权夹具同时拒 execute/read；将策略准确限定为 execute 拒绝后，原零派发/快照断言保留，相关11项和父代 `npm test` **411/411** 通过。tarball 的源码外公开消费也已通过。根 spec **12/12** 与三个语言 spec 各 **1/1** 通过；Python view 与 TS History 缺失的 Scenario 块已按真实用例补齐。Opus/TS 与共享边界、Qwen/Rust、DeepSeek/Python 的独立审查均已由父代核验接受，S3 阶段完成。受控测试与本机分发消费不扩展为生产 provider/IAM 联调或断电证据。
+
+### S3 独立 review 与裁决（已闭环）
+
+- DeepSeek/Python：指定 S3 模块独立运行 **32 passed / 16 subtests**，范围内接受。发现不可哈希的 request_id（list/dict）在幂等 dict.get 前触发原生 TypeError；父代对照 `6e0387c` 确认 submit/interrupt 在 S2 已有同序。该新输入类型校验缺口独立登记，后续统一覆盖普通接纳、控制与 continuation，不在 S3 增加零散校验分支；有效字符串旧 ID 的当前 read 优先规则保持。
+- Qwen/Rust：最终结论为范围内接受，无阻塞；未独立运行测试的限制明确保留。首轮候选由父代逐项核对并由 reviewer 实读撤回：admission 实际使用 workflow-start，调查冻结请求实际经 attribution 写 submissionId/conversationKey，均有现有真实用例覆盖；不按误读另改生产。capabilities.rewind 条款位于 HTTP GET session 适配表，本轮 SDK view 合同只扩 branch/active，generation/loop 形状保持。实际确认的重复是消息与安全点的 hex/JSON 游标字节编解码，现已收敛到 History owner，保持两类绑定及 token 形状；定向26项、父代最终 Rust 全量437项与重新打包的源码外 crate 消费均通过。原 preparedRef 物化分处不同读取边界且未发现形状或授权漂移，不为假想变化增加通用材料层。
+- Opus/TypeScript 与共享边界：前三次尝试因 529/502 服务错误未交付，均已取消并释放，不计作审查通过。本次独立任务完整实读固定 History/物理快照与 rewind、workflow 续行/缓存/额度、分支取消/组合打断、artifact 执行前归属与两段 read、当前分支视图五组接口，范围内接受，无阻塞发现。父代复读关键提交与授权边界后接受；review 未运行测试、未独立展开 records/inbox/evidence 依赖的限制保留，这些依赖已有逐项验收及父代阶段全量/真实入口证据。
+- 文档收尾：Rust 已使用 snapshot 入口的陈旧 dead_code 属性已移除并通过 all-targets 检查；TS 规格首页、surface 的冻结请求归属说明及 session README 的 artifact 接线旧句已按实际源码修正。87个变动源码文件涉及31个目录，模块 README 存在性检查通过。
+
+本轮验证另发现 TS 既有输入 ID 上界不一致：入口允许 128 字符，但 Journal 将 `input:` 前缀计入 128 字符总长，实际 123–128 字符会以 `invalid-change` 拒写。续行用可落盘的 122 字符验证独立 UUID scope；该共同接纳/存储边界问题单独登记，未降低公开入口声明，也未在 S3 增加兼容路径。
+
 ## S2 登记项收敛批（2026-11-04，用户授权先收敛一批再进入 S3）
 
 本节记录当前状态；下方 S0/S1/S2 条目保留当时的验收证据，不能用历史全绿代替本批验收。

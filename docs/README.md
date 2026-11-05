@@ -2,14 +2,13 @@
 
 根目录保存三种语言共用的产品需求、宏观架构、跨语言验收、外部调研和原始讨论。[PRD](prd/README.md) 定义范围与优先级，[根 OpenSpec](../openspec/README.md) 定义共同功能与接口，[架构设计](design/README.md) 解释系统边界和取舍。语言 API、源码结构、并发与资源管理、依赖、安装和部署放在语言目录。research 与 comparisons 不自动成为产品需求，也不构成采用外部代码或依赖的承诺。
 
-## 两层文档
+## 三层文档
 
 | 层次 | 入口与责任 |
 |---|---|
-| 根 `docs/` | 共同对象、执行与持久化边界、HTTP/SSE、权限、恢复、能力范围及验收状态 |
-| [typescript/docs](../typescript/docs/README.md) | TypeScript 类型与回调、Node 异步和文件机制、实际模块、开发与部署 |
-| [rust/docs](../rust/docs/README.md) | Rust trait 与所有权、Tokio 任务、crate/feature、开发与部署 |
-| [python/docs](../python/docs/README.md) | Python 配置与 callable、asyncio 生命周期、package/extras、开发与部署 |
+| 根 `docs/` 与 `openspec/` | 共同对象、执行与持久化边界、目标服务合同、范围和跨语言验收状态 |
+| [TypeScript](../typescript/README.md)、[Rust](../rust/README.md)、[Python](../python/README.md) | 本语言公开 SDK、依赖、资源管理、开发入口和当前限制 |
+| 各源码模块的 `README.md` | 模块职责、依赖方向、当前功能与逐文件说明，通过上层源码导航进入 |
 
 共同架构不要求三种语言有相同的类、目录树或内部 JSON 编码。语言层说明当前实现怎样满足共同边界，架构债务单独记录；不能把一种语言的惯例当作另外两种语言的实现模板。
 
@@ -17,7 +16,7 @@
 
 ## 当前状态入口
 
-当前代码与文档的对应关系、历史审查闭环及 2026-11-02 首批 P1 整改的待验证状态见[实施与验收矩阵](implementation-matrix.md)。已实现API见[服务接口](design/service/02-api.md)，可复制的装配代码见各语言README与examples。架构中的未来设计必须明确标注，不能代替公开类型或已实现路由；research、sources、archive和历史审查保留当时证据。
+当前原生重写的代码与文档对应关系、历史审查闭环和 S 系列验收见[实施与验收矩阵](implementation-matrix.md)。可用 SDK API 以各语言 README 和公开入口为准；[服务接口](design/service/02-api.md)描述应用适配层的共同目标，不能视为重写包已经提供 HTTP 路由。research、sources、archive 和历史审查保留当时证据；重写前的语言 `docs/` 与 examples 不再作为当前入口。
 
 ## 从这里开始
 

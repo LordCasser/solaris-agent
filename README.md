@@ -4,9 +4,9 @@
 
 | 目录 | 内容 |
 |---|---|
-| [typescript/](typescript/) | TypeScript SDK、测试和 Docker 部署入口 |
-| [rust/](rust/) | Rust crate、异步运行时与 HTTP 接口 |
-| [python/](python/) | Python package、异步运行时与 HTTP 接口 |
+| [typescript/](typescript/) | TypeScript 原生 SDK、模块说明与测试 |
+| [rust/](rust/) | Rust crate、模块说明与异步运行时 |
+| [python/](python/) | Python package、模块说明与异步运行时 |
 | [openspec/](openspec/) | 三语言共同的功能、HTTP 接口与执行语义 |
 | [docs/](docs/) | 共同架构、产品范围、跨语言验收与研究依据 |
 
@@ -49,39 +49,39 @@ schema 版本目前由规格和本表声明，不新增 HTTP/SSE 的 `schemaVers
 
 业务项目独立管理 channel、提示词、输入输出校验、工具、IAM 和部署，通过所选语言的公开包入口装配核心。SDK 负责持久接纳、调度、上下文、观察、停止与恢复。业务项目不复制 runtime 源码，也不依赖内部日志、队列或记录类型；核心更新通过更新包版本、锁文件及重新部署采用。
 
-workflow 与 interactive 共用父子 conversation 委派，loop 继承 workflow 能力。channel 配置 `delegation.targets`、`maxGeneration` 和 `maxChildren`；父级使用 create/observe/cancel 管理多个并行子项，以 ask/send 问询或补充材料。`observe(wait=true)` 挂起原工具调用，等待期间不采样、不占模型或外部工具许可。权限只能沿父子关系收紧，创建代数在工具装配和实际提交两处检查。
+workflow 与 interactive 共用父子 conversation 委派；loop 的委派支持范围见各语言 README。channel 配置 `delegation.targets`、`maxGeneration` 和 `maxChildren`；父级使用 create/observe/cancel 管理并行子项，以 ask/send 问询或补充材料。`observe(wait=true)` 挂起原工具调用，等待期间不采样。子项代数、工具面和停止级联由 SDK 管理。
 
-channel 可通过 `configuration` 声明公开选择：特定 conversation 的指令预设、模型、输出预算和工具，以及输入预算、委派限制与 skills。GET/PUT session 的 `/configuration` 资源只返回声明选项和选择值；输入接纳后固定配置，排队、委派和恢复均沿用原选择。开放的模型／工具调用预算由该输入及全部子项共享。`knowledge` 选择器使用宿主 skills 根目录下的相对目录 ID，如 `software-engineer/archtecture`；宿主路径、指令及技能正文不公开。接口与失败规则见[共同合同](openspec/specs/session-configuration/spec.md)。
+[有限配置与 skills 共同合同](openspec/specs/session-configuration/spec.md)描述公开选择与冻结规则。该目标合同中的 HTTP `/configuration`、skills 选择和原输入树共享预算不能据此视为重写原生包已提供；当前声明与额度以语言公开 API 为准。
 
 初始版本的公共入口：TypeScript 通过 `createAgentServer` 创建服务，`AgentServer`、`Session`、`Submission` 为类型入口；Python 运行态属性使用私有约定；Rust 从 crate 根导入支持的类型和函数，`journal`、`history` 等内部模块不公开。具体安装和装配示例见 [TypeScript](typescript/README.md)、[Python](python/README.md)、[Rust](rust/README.md)。
 
-用户 native/MCP 工具通过全局 `registeredTools`（Python/Rust 采用惯用拼写）注册；`channel.tools` 定义上限，创建 conversation 时 `tools` 省略继承上限、显式空集合禁用用户工具、显式列表取交集。系统工具按场景注入。workflow 的具名普通配置使用 `configurations`，不再提供独立 role 或 `modelTools`；旧装配需更新 API。当前 SDK 能力、审查闭环和验收进度见 [OpenSpec 实施顺序](openspec/README.md#sdk-更新实施顺序2026-10-29)。
+用户工具通过全局 `registeredTools`（Python/Rust 采用惯用拼写）注册；各 channel 或 workflow 配置声明自己使用的工具名单，系统工具按场景注入。workflow 的具名配置使用 `configurations`，不提供独立 role 或 `modelTools`。MCP 适配与按 conversation 动态选择属于共同目标中的独立能力，不由当前注册表推断已实现；当前 SDK 状态见[实施与验收矩阵](docs/implementation-matrix.md)。
 
 workflow 调查配置需定义结束候选 schema；SDK 自动提供本机 `end` 工具及 system prompt 完成约束。有效 end 保存证据和成功回执后交付结构化候选，不额外采样结束语。父流程通过公开 SDK 读取所属调查的工具事实，再决定业务校验和阶段推进。本机业务工具不依赖 MCP；可选 MCP 适配沿用同一执行合同。无工具直接请求、generation 和 interactive 保持各自完成方式。
 
 调查正常输出文本但漏调 end 时，SDK 保存原回答并追加固定运行时反馈，在原调查、期限和模型调用额度内继续纠正。持续遗漏仍会耗尽原预算；已有工具结果不会因纠正或进程恢复而重新执行，已提交终态不会被复活。
 
-interactive/workflow 支持从已提交安全点 rewind：同一 session 文件保留冻结的原分支，新分支共享截点历史。切换只准备状态；interactive 接纳新输入，workflow 显式提交 continuation。新接纳和取消须带 branchId；旧输入、历史页和 SSE 保持原边界。上下文压缩不剪断提交链，分块共享索引避免热读时展开完整历史。现有内部日志不作自动迁移，旧数据卷离线保留。
+interactive/workflow 的 timeline 在同一 session 文件保留冻结分支，新分支共享安全截点历史；rewind 只准备状态，interactive 随后接纳新输入，workflow 走显式 continuation。SDK 的新接纳和取消可显式指定 branchId，省略时捕获 current 并在最终提交前复核；旧 requestId 返回原输入，消息页使用固定 branch/head/物理上界的不透明游标。S3 已完成三语言的当前分支视图、控制与目标材料授权，整体复验、分发消费及 Opus/Qwen/DeepSeek 独立审查均已通过，证据与覆盖边界见[验收矩阵](docs/implementation-matrix.md)。Python 已有压缩执行链；Rust/TypeScript 的压缩执行仍是独立缺口。现有内部日志不作自动迁移，旧数据卷离线保留。
 
-当前生命周期采用 create/open 分工、宿主显式 recover/resume；interactive 在安全边界显式 rebind，支持 metadata/list/delete 和数据卷单 owner 锁。公开读取包括输入 progress、activity/tool/reasoning SSE、response/context 与 session usage。工具参数与大正文按原请求引用持久化，解析参数保留独立快照；所有已确认 SDK 审查问题的当前状态见[验收矩阵](docs/implementation-matrix.md)。
+当前原生生命周期包括创建或惰性冷开、显式 recover、持久停止、会话关闭和数据卷独占锁。公开消息读取与 workflow 定点工具事实读取已接线；activity/facts/usage 的纯投影、观察流与 HTTP 适配须按各语言实现状态区分，不能将目标服务 API 当作 SDK 已交付入口。工具参数与大证据使用不可变附件引用，授权复核使用原 prepared 快照；验收状态见[矩阵](docs/implementation-matrix.md)。
 
-steer/interrupt、手动或提前压缩、权限模型分类、并行工具批次、load_skill/preloadSkills、额外内置协议、通用 hook、跨 session report 和 feedback 尚未交付。目标设计不构成可用配置或路由；当前接口见[服务 API](docs/design/service/02-api.md)。
+steer、手动或提前压缩、权限模型分类、并行工具批次、load_skill/preloadSkills、额外内置协议、通用 hook、跨 session report 和 feedback 尚未交付；事务化 interruptAndSend 已在 S2 实现，S3 为其补充分支绑定。[服务 API](docs/design/service/02-api.md)记录应用适配层的共同目标。
 
 本地验证使用 npm tarball、Python wheel/sdist 与 Rust crate；[SDK 验证与打包流程](docs/development.md#sdk-包消费与发布检查)说明独立安装、版本/schema 检查和 CI 产物。实际 registry 地址、访问权限及许可证由项目发布配置确定，本地打包不构成正式发布。
 
 ## 文档与当前实现
 
-文档分两层：根目录解释“对外提供什么、哪些行为必须一致”；语言目录解释“怎样用本语言实现”。各语言的类型、模块划分、并发、资源释放和依赖选择可以不同，不能改变共同合同。
+文档分三层：根目录维护共同合同、架构和验收状态；语言包维护本语言公开 API、依赖与资源管理；源码模块的 README 就近说明职责、边界与逐文件用途。类型、模块划分、并发和资源释放可以不同，共同可观察语义保持一致。
 
 | 实现 | 原生实现规格 | 架构与开发细节 |
 |---|---|---|
-| TypeScript | (重写中,见 rewrite-native-sdks) | [typescript/README.md](typescript/README.md) |
-| Rust | (重写中,见 rewrite-native-sdks) | [rust/README.md](rust/README.md) |
-| Python | (重写中,见 rewrite-native-sdks) | [python/README.md](python/README.md) |
+| TypeScript | [native-runtime](typescript/openspec/specs/native-runtime/spec.md) | [typescript/README.md](typescript/README.md) |
+| Rust | [native-runtime](rust/openspec/specs/native-runtime/spec.md) | [rust/README.md](rust/README.md) |
+| Python | [native-runtime](python/openspec/specs/native-runtime/spec.md) | [python/README.md](python/README.md) |
 
 > 2026-11-02 起三语言按 [rewrite-native-sdks](openspec/changes/rewrite-native-sdks/proposal.md) 从核心逐特性重写;旧实现存档于 `typescript_old/`、`rust_old/`、`python_old/`(只读参考)。各语言 docs/openspec 随重写进度重建;当前语言层文档以各 README 为准。
 
-三种语言已补齐共享规格，逐项状态与验证证据见[实现矩阵](docs/implementation-matrix.md)。TypeScript 基线 `9253eaf` 已包含持久生成、workflow、interactive、loop 和 W-05 阻塞压缩，迁移后 179 项测试通过。P0 的 BigModel 真实 BYOK 联调仅在 TypeScript 验证过；受控测试不代表其他语言已完成真实 provider 联调。
+当前重写按逐项合同推进，状态与证据见[实现矩阵](docs/implementation-matrix.md)。重写前的 TypeScript 基线 `9253eaf` 曾通过持久生成、workflow、interactive、loop 与 W-05 压缩共 179 项测试；这是旧实现的验收记录。BigModel 真实 BYOK 联调也只留有 TypeScript 历史证据，不能代替当前三语言的实际 provider 联调。
 
 先读 [产品需求 PRD](docs/prd/README.md) 和 [MVP 实施计划](docs/prd/delivery-plan.md)：当前三个 MVP 覆盖持久单次生成、工具 workflow 和交互对话；固定间隔 loop 作为后续独立特性已实现，不新增第四个 MVP。各阶段按 [OpenSpec](openspec/README.md) 组织提案、规格、设计与任务。[本地开发与验证](docs/development.md) 说明当前入口、配置、测试和未验收项。
 

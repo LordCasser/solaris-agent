@@ -1,30 +1,48 @@
 # 开发与验收入口
 
-三种 SDK 独立构建和部署，共同实现根 [OpenSpec](../openspec/README.md)。选择一种语言后，按其原生实现规格和开发指南装配服务；不要求安装另外两种语言的运行时。
+三种原生 SDK 独立构建，共同实现根 [OpenSpec](../openspec/README.md)。宿主应用装配 channel、模型、工具、授权与凭证回调；HTTP/SSE、业务客户端与部署由应用负责。当前实现入口和模块说明如下：
 
-| 语言 | 实现设计 | 安装、运行、测试与部署 |
+| 语言 | 实现约束 | API、模块与验证入口 |
 |---|---|---|
-| TypeScript | [原生规格](../typescript/openspec/README.md) · [架构](../typescript/docs/architecture.md) | [开发指南](../typescript/docs/development.md) |
-| Rust | [原生规格](../rust/openspec/README.md) · [架构](../rust/docs/architecture.md) | [开发指南](../rust/docs/development.md) |
-| Python | [原生规格](../python/openspec/README.md) · [架构](../python/docs/architecture.md) | [开发指南](../python/docs/development.md) |
+| TypeScript | [原生规格](../typescript/openspec/specs/native-runtime/spec.md) | [包 README](../typescript/README.md) · [源码模块](../typescript/src/README.md) |
+| Rust | [原生规格](../rust/openspec/specs/native-runtime/spec.md) | [包 README](../rust/README.md) · [源码模块](../rust/src/README.md) |
+| Python | [原生规格](../python/openspec/specs/native-runtime/spec.md) | [包 README](../python/README.md) · [源码模块](../python/src/README.md) |
 
-## 当前范围
+## 当前范围与验证
 
-四类 channel、固定 workflow/native/MCP 工具、阻塞压缩、interactive 多轮与 timeline rewind 均已在三语言实现。受监督委派、同树等待/防环、ask/send、有限配置选择和原输入共享额度已交付。用户工具通过全局 registeredTools 注册，channel.tools 省略为空上限，conversation.tools 省略继承 channel；workflow 使用 configurations，不再有独立 role/modelTools。
+重写后的原生包提供 generation、interactive、workflow、loop，以及工具会话、受监督委派和持久恢复。S3 把业务提交、安全点、固定分支历史、显式 workflow continuation 和分支控制接入现有执行链；完成状态与本轮证据以[矩阵顶部](implementation-matrix.md)和 [S3 tasks](../openspec/changes/rewrite-native-sdks/tasks.md)为准。根设计包含目标能力，不能据此假设当前包已提供相应字段或路由。Rust/TypeScript 的压缩执行、HTTP 适配、steer 和观察流等未交付项须分别查语言 README。
 
-生命周期包含 create/open 分工、显式 recover/resume、interactive 安全边界 rebind、metadata/list/delete和卷锁。公开只读能力包括原输入 progress、messages、activity/tool/reasoning SSE、response/context 和 session usage。已确认审查缺陷及逐项证据见[矩阵顶部](implementation-matrix.md)，历史通过记录保留原验收范围。
+从仓库根运行当前原生验证入口：
 
-尚未交付的能力包括动态调查组合、steer/interrupt、手动/提前压缩、权限模型分类、工具批次并行、load_skill/preloadSkills、通用hook、额外内置模型协议、跨session report和feedback。没有字段或路由就不能按目标设计填写配置；业务/生产IAM等确认项见[PRD](prd/delivery-plan.md)。
+```sh
+(cd typescript && npm test)
+(cd python && .venv/bin/python -m pytest -q tests)
+(cd rust && cargo test)
+openspec validate --specs
+```
 
-## 共同部署边界
+TypeScript 需要 Node >=24；本机旧 Node 在 PATH 前方时须显式选择合格运行时。Rust 的本项目 `target/` 按本次用户要求保留，不能以历史清理配方覆盖当前指令。
 
-可写卷由一个 server 生命周期持有 OS 级独占锁，打开任何 Journal 前获取；第二进程明确拒绝，不能使用多个 worker 同时写同卷。具体锁实现、运行时要求和平台验证见语言文档；三语言不承诺互开同一数据卷，也不提供分布式调度。
-
-HTTP 连接、观察或等待退出不取消业务；关闭保留检查点，宿主显式恢复。recover 固定原对象快照，不接管同ID重建的新对象；GET/open不创建缺失会话或启动执行。忙碌删除拒绝，接受后旧对象的句柄永久失效。
-
-模型、工具与认证由可信部署代码装配。BYOK在调用时解析，不保存secret；示例身份不是生产IAM。当前源码、故障测试、本机HTTP/SIGKILL、真实包消费与外部联调分别记录，不从本机通过推导断电零丢失或生产服务可用性。
+数据卷由一个 server 生命周期独占。读取、等待和观察不等于业务取消，恢复由宿主显式触发；新分支的准备与输入接纳分开。各语言内部 JSONL、记录类型和投影不是公共 API，不能让业务消费者通过读取它们实现分支状态。
 
 ## SDK 包消费与发布检查
+
+包消费必须在源码目录之外安装实际 tarball、wheel 或解包后的 crate，再通过公开入口装配。S3 的消费检查覆盖保存检查点、rewind 到空分支、原 requestId 幂等、显式 continuation 和冷重开结果；源码测试与该检查分开记录。以下命令只生成本地产物，不发布 registry，也不递增首次正式发布前的 `0.1.0`：
+
+```sh
+npm --prefix typescript run build
+npm pack ./typescript --pack-destination /tmp
+python/.venv/bin/python -m build python --wheel --outdir /tmp
+cargo package --manifest-path rust/Cargo.toml --locked --allow-dirty --no-verify
+```
+
+`--no-verify` 只跳过 Cargo 自带的包校验；它不能替代独立消费者编译与运行。TypeScript 消费者须安装 tarball，Python 使用独立 venv 安装 wheel，Rust 消费者只依赖从 `.crate` 解包出的目录。验证完成后保留锁文件；正式发布的版本、schema 与授权规则见[根 README](../README.md#版本与兼容性)。
+
+## 旧实现验证配方（历史）
+
+下面保留重写前的 HTTP 宿主、可选 MCP、共同对照脚本和打包 CI 配方，便于定位当时的证据与目标验收。它们依赖的语言 `scripts/`、`docs/`、examples、HTTP 入口和 npm 子命令已随原生重写移入旧实现或尚待重新接入，**不能作为当前三个原生包的可执行验证入口或已交付清单**。当前命令使用上面的原生入口；历史结果使用矩阵相应批次，不追认本轮已经执行。
+
+### 历史包消费与发布检查
 
 业务项目通过公开包入口装配 SDK，自己的 channel、工具和授权代码随应用维护。下游不依赖源码相对路径或继承 runtime；正式发布后升级依赖和锁文件、验证业务，再重新部署。一个数据卷仍只交给一个进程，旧工作按实现摘要及原恢复条件处理，更新包不自动迁移执行中的工作。
 

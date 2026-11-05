@@ -6,7 +6,13 @@
 
 本批经 **claude-opus-4-8 / qwen3.8-flash / deepseek-v4.1-flash** 分别独立检查 Rust、共同合同、Python/TS，父代复核后接受。Python 总览遗漏的期限限定已补，无阻塞代码发现。验证：父代 Python 全量 **425 passed / 257 subtests**、TypeScript `npm test` **366 passed**；Rust coder 全量检查 **392 passed**，随后新增一项纯测试，父代合跑本批四个 target **8/8 passed**（当前测试合计 393，不宣称父代重跑全量）；根 spec **12/12**。TypeScript 需 Node ≥24（见 [AGENTS.md](../AGENTS.md)）。
 
-仍未交付：loop 专用停止回执、未首次提交时持久停止及缺执行实现的控制面载入；TS 容量/消息分页差异、D-a session 拆分、S5 steer 运行时。steer 与内部 send 的适用范围已澄清，二者不构成合同冲突。S3 时间线业务接线与分支读取仍待实施，范围和后续队列见 change tasks。
+仍未交付：loop 专用停止回执、未首次提交时持久停止及缺执行实现的控制面载入；TS 容量、D-a session 拆分、S5 steer 运行时。steer 与内部 send 的适用范围已澄清，二者不构成合同冲突。
+
+S2 检查点已提交为 `6e0387c`。**S3 已完成三语言实现与阶段验收**，当前裁决见 [接线设计](../openspec/changes/rewrite-native-sdks/design-s3-integration.md)：三语言物理版本快照、真实业务同批 node/head 与合格 point、分支消息及模型上下文的主链、安全点固定分页均已有定向验收。消息公开游标改为固定 session/branch/head/until 的不透明字符串，首次正式发布仍为 0.1.0。
+
+Python 显式续行及相关63项/2子断言、材料执行隔离及相关50项/7子断言、分支取消33项/2子断言、组合打断29项/5子断言已验收；缓存候选当前授权33项/2子断言、普通接纳重入27项/7子断言通过。Rust 续行、History 与材料闭包由父代合跑13项通过，组合打断及相关21项通过，rewind 目标授权与 History/续行由父代独立合跑15项通过。TS 普通接纳71项、共享投递31项、显式续行及相关66项、取消及相关36项通过；材料隔离与 History/原归属由父代合跑12项，工具/恢复24项通过，本地收尾隔离16项通过。详细定向证据保留在 [S3 tasks](../openspec/changes/rewrite-native-sdks/tasks.md)。
+
+三语言组合打断、当前分支摘要、rewind 目标材料授权及同 ID 授权重入均已接入并完成定向验收；timeline 与冷恢复夹具已按真实根链、原 branch 归属和忙时历史查询语义适配。父代阶段全量：Python **469 passed / 273 subtests**、TypeScript **411 passed**、Rust **437 passed**。三种实际分发产物（wheel、npm tarball、crate）均在源码目录之外通过公开 continuation、空新分支视图、旧 ID 与冷重开消费；根 spec **12/12**，三个语言 spec 各 **1/1**。DeepSeek/Python、Qwen/Rust、Opus/TypeScript 与共享边界的独立结论均由父代核验接受，**S3 跨语言验收完成**。Rust 重复游标 codec 已收敛并完成全量和重新打包消费；TS 两处文档仍将已接线能力写成缺口的旧说明已纠正。Opus 前三次因 529/502 未交付的尝试不计作通过，本次以实际完整结果接受。独立审查的静态覆盖限制和另行登记的既有输入校验问题见 S3 tasks。以上证据为本机受控测试与分发消费，不代表生产 provider/IAM 或断电验证。Rust/TS 的 F10-2 压缩执行链仍是既有独立缺口。
 
 ## SDK P1 整改实现 待验证（2026-11-02）
 
