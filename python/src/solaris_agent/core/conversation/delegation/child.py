@@ -54,13 +54,18 @@ class Child:
         self.authorize = session.authorize
         self.resolve_credential = session.resolve_credential
         self._calls = session._calls
+        self.append = session.append
         self.apply_batch = session.apply_batch
         self.check = session.check
         self.record_attempt = session.record_attempt
 
+    def _history_context(self):
+        """The current path's authorized projection of this child identity."""
+        return self.session._history_context(self.key)
+
     def history(self) -> list:
-        """The committed physical message list of this conversation."""
-        return self._messages
+        """The model history of this child on the selected path."""
+        return self._history_context().messages
 
 
 def prefix_text(configuration, child_id, parent_id, generation) -> str:
@@ -175,7 +180,7 @@ async def drive(session, carrier) -> None:
     async def complete(output, extra):
         if not await wait_graph.ready_to_finish(session, carrier, carrier.turn_id,
                                                 record):
-            carrier.journal.append(extra)
+            carrier.append(extra)
             carrier.apply_batch(extra)
             return True
         close(session, carrier, "completed", candidate=output, extra=extra)
@@ -209,7 +214,7 @@ def _remember_plain(carrier, result) -> None:
     append_messages(batch, carrier.conversation, [
         {"role": "assistant", "content": text, "turnId": carrier.turn_id},
         {"role": "user", "content": tool_end.FEEDBACK, "turnId": carrier.turn_id}])
-    carrier.journal.append(batch)
+    carrier.append(batch)
     carrier.apply_batch(batch)
 
 
@@ -231,7 +236,7 @@ def close(session, carrier, status, code=None, candidate=None, extra=()) -> None
     if status in ("failed", "cancelled"):
         _stage_closure(session, batch, carrier, status, code or status)
     _terminal(batch, session, carrier, status, code, candidate)
-    session.journal.append(batch)
+    session.append(batch)
     session.apply_batch(batch)
     wait_graph.notify(session)
 
@@ -256,7 +261,7 @@ def _commit_late_receipt(session, carrier, extra) -> None:
     existing = session._calls.get(call_id[len("call:"):])
     if existing is not None and existing.get("status") != "running":
         return
-    session.journal.append(staged)
+    session.append(staged)
     session.apply_batch(staged)
 
 
@@ -264,7 +269,7 @@ def close_subtree(session, carrier, status, code) -> None:
     """Commit the terminal closure of one child and all its descendants."""
     batch = []
     stage_cascade(session, batch, carrier, status, code)
-    session.journal.append(batch)
+    session.append(batch)
     session.apply_batch(batch)
     wait_graph.notify(session)
 

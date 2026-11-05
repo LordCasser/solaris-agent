@@ -71,6 +71,7 @@ class _Carrier:
         self.conversation = {"conversationId": "c1"}
         self._messages = messages
         self.journal = _Journal()
+        self.append = self.journal.append
 
     def history(self):
         return self._messages
@@ -148,7 +149,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(label):
                 carrier = _Carrier(_Session(), heavy)
                 result = await compaction.compact_before_dispatch(
-                    carrier, None, entry, {}, ("ref-1", request), None)
+                    carrier, None, entry, {}, ("ref-1", request), None, None)
                 self.assertEqual(result, ("ref-1", request))
                 self.assertEqual(carrier.journal.batches, [])
 
@@ -166,9 +167,13 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         batch = [line["changes"] for line in self._lines(session)
                  if any(change["id"] == "compaction:" + source
                         for change in line["changes"])][0]
+        current = next(change["value"] for change in batch
+                       if change["id"] == "current")
         self.assertEqual({change["id"] for change in batch},
                          {"request:" + source, "compaction:" + source,
-                          "request:" + summary_ref})
+                          "request:" + summary_ref, "current",
+                          "node:" + current["head"],
+                          "branch:" + current["branchId"]})
         marker = [change["value"] for change in changes
                   if change["id"] == "request:" + source][-1]
         self.assertTrue(marker["compactionAttempted"])

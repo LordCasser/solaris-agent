@@ -4,7 +4,9 @@
 
 **架构位置与职责边界**:本包是 [core/conversation](../README.md) 的关系层——多个 conversation 之间的父子、等待与消息关系;子对话的记录/消息/turn 复用 [core/conversation/main](../main.py) 的既有机制,工具批次/回执/证据复用 [core/tool](../../tool/README.md) 全链路,冻结模型轮次复用 [core/execution/round](../../execution/README.md)。session(`session/session.py` 与 `session/interactive.py`/`workflow.py`/`loop.py`)拥有提交边界、恢复与级联收束;声明解析归 [definitions/delegation](../../../definitions/README.md),装配绑定归 [server](../../../server/README.md)。loop 轮次的调查与主 turn 走同一套关系层:轮内可创建/观测/通信/取消失派 child,轮间无等待关系(F8)。职责详情见 [arch_example/core/conversation/delegation](../../../../../../arch_example/core/conversation/delegation/README.md)。
 
-**当前功能**(F7):
+**当前功能**(F7、S3):
+
+委派的创建/收束、ask 请求、系统回执和 inbox 消费批通过 carrier 的 `append` 进入 root session 唯一业务写入口;`Child.append` 显式委托 `Session.append`,`apply_batch` 继续在落盘后执行。原批次不拆分,interactive/workflow 的每批同批获得 timeline node,委派辅助批不发布 point。读取时 `state.conversations` 通过 Session 的 `_history_snapshot`/`_history_messages` 显式端口复用同次 History snapshot,core 不反向导入 session。仅为所选路径上的 conversation 建 entry,状态/消息取该版本;物理 carrier 保留全日志高水位。未继承的兄弟 child ID 返回 `conversation-forbidden`,不自动跳到原冻结分支。Child 模型 History 与 ask 目标闭合边界按各自 conversation 独立读取并复核 prepared 来源。父历史的 create 只依赖创建回执;observe 只展开原计数前缀里已配对的工具回执;ask 按原串行调用窗口找到冻结请求,再还原其提交位置的源版本,不依赖 child 后来的材料。显式冻结分支公开历史校验这些实际依赖,不返回 child 正文。
 
 - **声明与注入**:channel 以 `delegation={"maxGeneration": ≥0, "maxChildren": ≥1, "targets": {name: {model, instructions, sampling?, tools?, end}}}` 声明(每个 target 即一个普通 conversation 配置,必须提供 `end` schema;形状错误 → invalid-delegation);装配时逐 target 解析 provider/model/工具名单。声明了 delegation 的 channel,其主 turn、调查与子对话的请求工具面注入四个系统工具(深度达到 maxGeneration 的对话不暴露 create,伪造调用得到 failed/`delegation-generation-limit` 回执);四个工具名与 `end`/`read_artifact` 同为保留名,`define_tool` 注册拒绝。
 - **conversation_create**(`child.create`):参数 `{key, target, material?}`(key 1..64 ASCII 字母/数字/下划线/点/连字符,material ≤16384);同 turn 同稳定 key 幂等找回同一 child(更换 target/material → failed/`delegation-key-conflict`);目标未声明 → `delegation-target-not-allowed`,代数越界 → `delegation-generation-limit`,session 内未收尾 child 数达 maxChildren → `delegation-capacity`。child 是隔离 conversation:turn 记录、conversation 记录(`conversation:child:<父turnId>:<key>`,携带 parent 链/generation/target/material/status)、系统前缀(围栏+target 指令+end 义务+自身与父级 conversationId)、开口材料消息,与创建回执(`{conversationId, generation, status, wait:{conversationIds,wait:true}}`)**同一批次原子提交**;child 随即作为独立 asyncio 任务驱动(`child.drive`,复用 round+run_batch,完成只能来自按 target end schema 校验的 standalone end,普通文本按遗漏 end 反馈纠正),使用父输入期限,不延长任何额度。
@@ -24,10 +26,10 @@
 
 - `__init__.py`:包入口,再导出 `SYSTEM_TOOLS`/`run_tool`。
 - `specs.py`:四个系统工具的 schema、固定指引文案与按代数裁剪的 `offer`(深度达标即隐藏 create)。
-- `state.py`:session 侧状态——全对话索引(主/当前轮调查/child 统一 entry:身份、代数、状态、绑定 turn、历史、模型绑定、父链);调查按检查点条目自带的 conversation 记录键索引,故 loop 各轮的调查不会互相顶替)、同树目标解析(`require_same_tree`)、直接 children 查找、有界活动摘要(`summary`)、挂起等待定位(`suspended_wait`)、journal 键构造与 `specs_for`。
+- `state.py`:session 侧状态——所选路径的对话索引(主/当前轮调查/child 统一 entry:原身份、该快照状态与消息、模型绑定、父链、固定 snapshot),复用 History 解析与物理校验;调查按检查点条目自带的 conversation 键索引。同树目标解析拒绝路径外 ID;内部挂起定位只看物理 `_messages` 中原 turn 的 callRef,不触发材料授权。另提供直接 children 查找、有界活动摘要、journal 键与 `specs_for`。
 - `wait_graph.py`:等待依赖——唤醒通知(`notify`)/有界等待(`watch`)、父级 join(`join_children`)与完成前置(`ready_to_finish`)、依赖边派生与环检测(`deadlock_target`,含隐式 join 边与显式 observe 边)。
-- `message.py`:`conversation_message` 语义——闭合边界快照(`closed_history`)、ask 无工具采样链、send 收件接纳(经统一投递层的 next-step 段)、消息消费(`consume`,经共享 `inbox.claim`)与收束丢弃(`discard_pending`)、材料 read 授权复核。
-- `observe.py`:`conversation_observe` 语义——目标解析(显式 ids/直接 children 与容量上限)、快照/挂起/环检测分派、`_await_targets` 注册后复查循环、恢复续等(`resume`)与各循环轮前钩子(`before_round`:续等挂起调用 + 消费消息)。
+- `message.py`:`conversation_message` 语义——闭合边界快照(`closed_history`)、ask 复用目标固定 snapshot 的已授权模型投影后无工具采样、send 收件接纳(经统一投递层的 next-step 段)、消息消费(`consume`,经共享 `inbox.claim`)与收束丢弃(`discard_pending`)、材料 read 授权复核。
+- `observe.py`:`conversation_observe` 语义——目标解析(显式 ids/直接 children 与容量上限)、快照/挂起/环检测分派、`_await_targets` 注册后复查循环、恢复续等(`resume`,配对 owner 使用原目标 `turn_id`,避免把 child 回执写成父 turn)、各循环轮前钩子。恢复调用定位只查物理消息事实,材料授权留给 History/round。
 - `child.py`:child 载体(`Child`,镜像工具链所需属性+监督事实)、`create` 原子创建与幂等找回、`drive` 驱动循环(含 join/消息重判/授权映射)、`close`/`close_subtree`/`stage_cascade` 终态与级联收束(迟到终态的 working 守卫与迟到回执配对)、驱动任务取消、`resume_after_restart`/`adopt_children` 恢复。
 - `cancel_child.py`:`conversation_cancel` 处理——直接 child 定位、级联停止与回执。
 - `receipts.py`:系统工具回执配对的共享 staging(succeed/fail/reject,失败携带 details)。

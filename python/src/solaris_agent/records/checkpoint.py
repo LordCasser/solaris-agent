@@ -29,16 +29,48 @@ def valid_key(key) -> None:
 def investigation_key(key: str, scope: str = "") -> str:
     """The journal id of one investigation's conversation record.
 
-    A loop round passes its own scope so equal stable keys of different
-    rounds address different conversations instead of overwriting one record.
+    A loop round or explicit continuation passes its own scope so equal
+    stable keys of different executions do not overwrite one conversation.
     """
     return INVESTIGATION_PREFIX + (scope + ":" if scope else "") + key
 
 
 def scope_of(workflow: dict) -> str:
-    """The journal-id scope of one round; a plain workflow has none."""
+    """Prefer a continuation's opaque scope, then a loop round's namespace."""
+    scope = workflow.get("scope")
+    if scope is not None:
+        return scope
     round_number = workflow.get("round")
     return "" if round_number is None else "r" + str(round_number)
+
+
+def investigation_turns(records, conversation_key, turn_id) -> set[str]:
+    """The turns of one continuation's scoped logical investigation.
+
+    Recovery may replace its carrier and turn. Original frozen answer requests
+    retain both the admitted submission and scoped conversation key, so prior
+    attempts/calls still consume this investigation's budget without importing
+    ancestor submissions, other stable keys, child, ask or summary work.
+    """
+    turns = {turn_id}
+    if (not isinstance(conversation_key, str)
+            or not conversation_key.startswith(INVESTIGATION_PREFIX)):
+        return turns
+    request_id = records.get("turn:" + turn_id, {}).get("requestId")
+    record = records.get("input:" + str(request_id), {})
+    if "continuation" not in record:
+        return turns
+    for key, request in records.items():
+        if not key.startswith("request:") or not isinstance(request, dict):
+            continue
+        owner = request.get("owner", {})
+        if (request.get("origin") == "investigation"
+                and request.get("purpose") == "answer"
+                and owner.get("submissionId") == request_id
+                and owner.get("conversationKey") == conversation_key
+                and isinstance(owner.get("turnId"), str)):
+            turns.add(owner["turnId"])
+    return turns
 
 
 def initial_record(state, round_number=None, schedule=None) -> dict:
@@ -102,6 +134,11 @@ def checked_workflow(value) -> dict:
         if (not isinstance(cached, dict) or cached.get("status") != "completed"
                 or not isinstance(cached.get("text"), str)):
             raise _corrupt()
+    scope = value.get("scope")
+    if scope is not None and (not isinstance(scope, str)
+                              or len(scope) != 36
+                              or _STABLE_KEY.fullmatch(scope) is None):
+        raise _corrupt()
     round_number = value.get("round")
     if round_number is not None and (type(round_number) is not int or round_number < 1):
         raise _corrupt()

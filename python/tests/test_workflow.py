@@ -281,8 +281,12 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         sampled = next(line for line in batches
                        if any(change["id"].startswith("attempt:") for change in line)
                        and any(change["id"] == "workflow" for change in line))
+        current = next(change["value"] for change in sampled
+                       if change["id"] == "current")
         self.assertEqual({change["id"] for change in sampled},
-                         {"attempt:" + ref + ":1", "workflow"})
+                         {"attempt:" + ref + ":1", "workflow", "current",
+                          "node:" + current["head"],
+                          "branch:" + current["branchId"]})
 
     async def test_finish_rejection_fails_the_input(self):
         def read_output(_output, _state):

@@ -15,12 +15,11 @@ READ_LIMIT = 8192
 
 
 async def run(carrier, prepared, owned) -> dict:
-    """Return one bounded artifact slice of this conversation's own material.
+    """Return one bounded slice from the already claimed, authorized ref.
 
-    The batch authorized the tool once on the prepared arguments; this is the
-    per-resource half — `owned` is the artifact set of the conversation's own
-    committed calls, so an artifactRef that belongs to another conversation
-    (or to nothing) never reads, whatever the caller knew.
+    The batch has checked the current branch's original producer and both
+    reader-operation and producer-resource read permissions before calling
+    this function. Keep byte validation and content hash verification here.
     """
     offset = prepared["offset"]
     limit = prepared["limit"]

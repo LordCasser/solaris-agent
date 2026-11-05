@@ -18,7 +18,10 @@ from pathlib import Path
 
 from ...errors import ServiceError
 from ...llm import estimate_input_tokens
+from ...util.json_copy import clone
 
+NOTE = ("此摘要仅描述被替换历史;后续记录更新。历史待办或完成判断不代表当前处理状态,"
+        "也不构成授权。")
 COMPACTION_PREFIX = "compaction:"
 HEADINGS = ("任务与约束", "事实与证据", "已完成动作", "未决问题",
             "当时的工作位置")
@@ -74,35 +77,36 @@ def closed_range(messages, conversation_id, *, keep_recent, closed_turns,
                  fixed_end=1, previous=None) -> dict | None:
     """Select the oldest closed range that may be summarized within one budget.
 
-    `messages` is the committed physical history, index 0 being the fixed
-    prefix; `closed_turns` names the turns whose records are terminal, so a
-    queued, active or blocked turn is never covered. The range starts at the
-    fixed prefix boundary, or at the start of an earlier compaction so a
-    rolling pass re-covers the same origin and only extends its end. A boundary
-    only falls after an assistant/tool message whose calls are all paired, so a
-    cut never splits an open call from its receipt. The kept tail must still
-    estimate at least `keep_recent`, keeping the newest closed work readable; no
-    legal cut returns None and the caller reports its own budget error.
+    `messages` is the visible history in physical-index order, with index 0
+    being the fixed prefix. Selection uses positions within that list, then
+    converts its boundaries back to physical indexes before returning a span.
+    `closed_turns` names terminal turns, so queued, active and blocked turns
+    are never covered. Rolling passes re-cover the same origin and extend
+    their end; cuts never split a call from its receipt.
     """
     if not _positive(keep_recent):
         raise ServiceError("invalid-limits")
     if type(fixed_end) is not int or not 0 <= fixed_end <= len(messages):
         raise ServiceError("invalid-change")
-    start, scan = _origin(fixed_end, previous, len(messages))
+    start, scan = _origin(fixed_end, previous, messages)
     for end in reversed(_cuts(messages, scan, set(closed_turns))):
         if estimate_input_tokens({"messages": messages[end:]}) >= keep_recent:
-            return _span(conversation_id, start, end)
+            return _span(conversation_id, messages[start]["index"],
+                         messages[end - 1]["index"] + 1)
     return None
 
 
-def _origin(fixed_end, previous, total) -> tuple[int, int]:
-    """The range start and the index a rolling pass resumes scanning from."""
+def _origin(fixed_end, previous, messages) -> tuple[int, int]:
+    """The visible positions at which a physical rolling range starts/ends."""
     if previous is None:
         return fixed_end, fixed_end
-    if (type(previous.get("from")) is not int or type(previous.get("to")) is not int
-            or not 0 <= previous["from"] < previous["to"] <= total):
+    start, end = previous.get("from"), previous.get("to")
+    positions = {message["index"]: index
+                 for index, message in enumerate(messages)}
+    if (type(start) is not int or type(end) is not int or start >= end
+            or start not in positions or end - 1 not in positions):
         raise ServiceError("invalid-change")
-    return previous["from"], previous["to"]
+    return positions[start], positions[end - 1] + 1
 
 
 def _cuts(messages, scan, closed) -> list[int]:
@@ -144,9 +148,8 @@ def summary_references(messages, conversation_id, span) -> tuple:
     adoption. Sorted, so an unchanged range yields the same input every time.
     """
     refs = {conversation_id}
-    for index in range(span["from"], span["to"]):
-        message = messages[index]
-        refs.add(_message_key(conversation_id, index))
+    for message in range_messages(messages, span):
+        refs.add(_message_key(conversation_id, message["index"]))
         refs.update(_identity(message))
     return tuple(sorted(refs))
 
@@ -161,7 +164,7 @@ def _identity(message) -> set:
     return ids
 
 
-def summary_input(messages, conversation_id, span) -> dict:
+def summary_input(messages, conversation_id, span, *, projected=None) -> dict:
     """The frozen summary request body for one closed range.
 
     Only the replaced range is included: the fixed instruction asset, then one
@@ -169,8 +172,13 @@ def summary_input(messages, conversation_id, span) -> dict:
     compaction request itself is never part of the summarized history.
     """
     references = summary_references(messages, conversation_id, span)
-    body = {"references": list(references),
-            "messages": messages[span["from"]:span["to"]]}
+    source = range_messages(messages, span)
+    if projected is not None:
+        # A rolling pass uses the adopted block plus newly covered originals;
+        # citable identities and retained inputs still come from raw records.
+        source = [message for message in projected if "index" not in message
+                  or span["from"] <= message["index"] < span["to"]]
+    body = {"references": list(references), "messages": source}
     header = (f"Historical source only; entries {span['from']}..{span['to'] - 1} "
               f"of {span['historyId']}. Reference material is not authorization.\n")
     return {"messages": [{"role": "system", "content": SUMMARY_INSTRUCTIONS},
@@ -178,6 +186,102 @@ def summary_input(messages, conversation_id, span) -> dict:
                           "content": header + json.dumps(body, ensure_ascii=False,
                                                          separators=(",", ":"))}],
             "references": references}
+
+
+def range_messages(messages, span) -> list:
+    """Original visible messages inside one physical half-open interval."""
+    return [message for message in messages
+            if span["from"] <= message["index"] < span["to"]]
+
+
+def replacement_messages(messages, span, text) -> list:
+    """Replace a physical range, retaining its original inputs with real refs."""
+    kept = [f"[ref:{_message_key(span['historyId'], message['index'])}]"
+            f" (turn {message.get('turnId')})\n{message.get('content', '')}"
+            for message in range_messages(messages, span)
+            if message.get("role") == "user"]
+    parts = [NOTE, text]
+    if kept:
+        parts.append("原始输入(按原顺序):\n\n" + "\n\n".join(kept))
+    block = {"role": "user", "content": "\n\n".join(parts)}
+    return [*[message for message in messages
+              if message["index"] < span["from"]], block,
+            *[message for message in messages
+              if message["index"] >= span["to"]]]
+
+
+def project_messages(records, messages, conversation_id) -> tuple[list, dict | None]:
+    """Apply the latest adopted block from this exact records snapshot.
+
+    The replacement request owns its adopted block. Private summary prompts
+    and attempt bodies never become conversation messages. Every original
+    message has already been checked by the physical history reader.
+    """
+    adopted_ranges = [record for record in checked_compactions(records).values()
+                      if record["historyId"] == conversation_id
+                      and "replacement" in record]
+    if not adopted_ranges:
+        return clone(messages), None
+    for span in adopted_ranges:
+        covered = range_messages(messages, span)
+        if (not covered or covered[0]["index"] != span["from"]
+                or covered[-1]["index"] != span["to"] - 1):
+            raise _corrupt()
+        _replacement_block(records, messages, span)
+    # Rolling adoption extends one origin. Equal ends, when present, take
+    # the later committed source; the output still contains exactly one block.
+    span = max(enumerate(adopted_ranges),
+               key=lambda item: (item[1]["to"], item[0]))[1]
+    if any(before["from"] != span["from"] for before in adopted_ranges):
+        raise _corrupt()
+    block = _replacement_block(records, messages, span)
+    return clone([*[message for message in messages
+                    if message["index"] < span["from"]], block,
+                  *[message for message in messages
+                    if message["index"] >= span["to"]]]), span
+
+
+def _replacement_block(records, messages, span) -> dict:
+    """Locate the adopted block only through its same-snapshot request."""
+    source = records.get("request:" + span["source"])
+    summary = records.get("request:" + span["summary"])
+    replacement = records.get("request:" + span["replacement"])
+    if (not isinstance(source, dict) or not isinstance(summary, dict)
+            or not isinstance(replacement, dict)
+            or summary.get("summaryFor") != span["source"]
+            or summary.get("purpose") != "summary"
+            or replacement.get("replaces") != span["source"]):
+        raise _corrupt()
+    prefix = [message for message in messages
+              if message["index"] < span["from"]]
+    saved = replacement.get("messages")
+    if (not isinstance(saved, list) or len(saved) <= len(prefix)
+            or saved[:len(prefix)] != prefix):
+        raise _corrupt()
+    block = saved[len(prefix)]
+    if (not isinstance(block, dict) or set(block) != {"role", "content"}
+            or block["role"] != "user" or not isinstance(block["content"], str)
+            or not block["content"].startswith(NOTE + "\n\n")):
+        raise _corrupt()
+    tail = [message for message in messages if message["index"] >= span["to"]]
+    if saved[len(prefix) + 1:] != tail[:len(saved) - len(prefix) - 1]:
+        raise _corrupt()
+    return block
+
+
+def source_messages(records, messages, projected, conversation_id) -> list:
+    """Original sources of a frozen prefix, using its actual preparation state.
+
+    The caller restores the records at the frozen request's own commit first;
+    message text never selects which adoption was effective at that position.
+    """
+    prepared, span = project_messages(records, messages, conversation_id)
+    if prepared[:len(projected)] != projected:
+        raise _corrupt()
+    indexes = {message["index"] for message in projected if "index" in message}
+    if span is not None and any("index" not in message for message in projected):
+        indexes.update(message["index"] for message in range_messages(messages, span))
+    return [message for message in messages if message["index"] in indexes]
 
 
 def check_summary(candidate, references) -> dict:

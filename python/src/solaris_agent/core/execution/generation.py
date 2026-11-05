@@ -110,7 +110,7 @@ async def run_generation(session, submission, record) -> None:
         request_ref, request = build_request(session.channel, session.model_entry,
                                              messages, origin=origin,
                                              purpose="answer", owner=owner)
-        session.journal.append([{"id": "request:" + request_ref, "value": request}])
+        session.append([{"id": "request:" + request_ref, "value": request}])
         session.check("execute")
         secret = resolve_secret(session.provider, session)
         if expired(record.get("deadlineAt")):

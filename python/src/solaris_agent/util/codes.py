@@ -23,6 +23,7 @@ ERROR_STATUS = {
     "invalid-channel": 400,
     "invalid-channel-id": 400,
     "invalid-credential": 503,
+    "invalid-cursor": 400,
     "invalid-delegation": 400,
     "invalid-head": 400,
     "invalid-input": 400,

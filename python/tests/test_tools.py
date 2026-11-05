@@ -181,12 +181,19 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         session, _protocol, view = await self._run(
             [tool_result(("echo", '{"word": "hi"}')), text_result("done")],
             tool_decision=False)
-        self.assertEqual(view, {"status": "completed", "output": "done"})
+        # The callback also denies current source reads. The failed call's
+        # prepared resource remains in history, so the next model cannot read it.
+        self.assertEqual(view, {"status": "failed", "code": "forbidden"})
         self.assertEqual(self.executed, [])
         terminal = self._calls(session, "echo")[-1]
         self.assertEqual((terminal["status"], terminal["error"]["code"]),
                          ("not-executed", "forbidden"))
-        receipt = self._tool_messages(session)[0]
+        with self.assertRaises(ServiceError) as raised:
+            session.messages()
+        self.assertEqual(raised.exception.code, "forbidden")
+        receipt = next(change["value"] for change in self._changes(session)
+                       if change["id"].startswith("message:")
+                       and change["value"].get("role") == "tool")
         self.assertEqual((receipt["isError"], receipt["content"]),
                          (True, "Tool error: forbidden."))
         tool_accesses = [access for access in self.accesses if "tool" in access]
@@ -281,8 +288,18 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
                          {"artifactRef": reference, "text": '{"bl',
                           "nextOffset": 4, "done": False})
         read_accesses = [access for access in self.accesses
-                         if access["action"] == "read"]
+                         if access["action"] == "read"
+                         and access.get("tool", {}).get("name") == "read_artifact"]
+        self.assertTrue(read_accesses)
         self.assertEqual(read_accesses[0]["tool"]["name"], "read_artifact")
+        producer_reads = [access for access in self.accesses
+                          if access["action"] == "read"
+                          and access.get("tool", {}).get("name") == "echo"]
+        self.assertTrue(producer_reads)
+        self.assertEqual(producer_reads[-1]["tool"]["arguments"], {"word": "hi"})
+        self.assertIn((["notes"], ["notes"]),
+                      [(read["sources"], producer["sources"])
+                       for read in read_accesses for producer in producer_reads])
 
     async def test_tool_budget_exceeded_fails_the_turn(self):
         session, _protocol, view = await self._run(

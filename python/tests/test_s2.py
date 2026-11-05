@@ -20,6 +20,7 @@ from uuid import uuid4
 from solaris_agent import (ServiceError, create_agent_server,
                            define_loop_channel)
 from solaris_agent.session import session as session_module
+from solaris_agent.session.commit import decorate_timeline
 from solaris_agent.util import time as time_util
 
 from .fakes import (FakeProtocol, PRINCIPAL, PROVIDER,
@@ -350,13 +351,7 @@ class PreservedQueueTests(_Case):
              {"id": "conversation:main",
               "value": {**conversation, "messageCount": 3}}],
         ]
-        path = self.data_dir / "chat" / (session_id + ".jsonl")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(
-            json.dumps({"version": 1, "seq": seq, "changes": changes},
-                       ensure_ascii=False) + "\n"
-            for seq, changes in enumerate(batches, 1)), encoding="utf-8")
-        return path
+        return self._write_timeline_prefix(session_id, batches)
 
     def _write_prefix(self, session_id, *, turn_status) -> Path:
         """Write the journal prefix a crash after the stop batch leaves behind.
@@ -387,12 +382,22 @@ class PreservedQueueTests(_Case):
             [{"id": "stop", "value": {"status": "cancelled", "requestId": "r1",
                                       "requestedAt": at, "queue": "preserve"}}],
         ]
+        return self._write_timeline_prefix(session_id, batches)
+
+    def _write_timeline_prefix(self, session_id, batches) -> Path:
+        """Keep each crash window, using the current same-batch root format."""
+        batches = [batches[0] + batches[1], *batches[2:]]
+        records, rows = {}, []
+        for seq, batch in enumerate(batches, 1):
+            changes = decorate_timeline(
+                "interactive", records, seq, batch,
+                "interactive-start" if seq == 1 else None)
+            records.update({change["id"]: change["value"] for change in changes})
+            rows.append(json.dumps({"version": 1, "seq": seq, "changes": changes},
+                                   ensure_ascii=False) + "\n")
         path = self.data_dir / "chat" / (session_id + ".jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(
-            json.dumps({"version": 1, "seq": seq, "changes": changes},
-                       ensure_ascii=False) + "\n"
-            for seq, changes in enumerate(batches, 1)), encoding="utf-8")
+        path.write_text("".join(rows), encoding="utf-8")
         return path
 
 

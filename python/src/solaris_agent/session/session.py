@@ -1,14 +1,13 @@
 """Session: persistent admission, the followUp queue, and stop decisions."""
 
 import asyncio
-import re
 
 from ..core.conversation import RECORD_KEY, read_messages
 from ..core.conversation.delegation import child as delegation_child
 from ..core.conversation.delegation import state as delegation_state
 from ..core.execution import run_generation, run_loop, run_turn, run_workflow
 from ..core.model import stopped_unknown_attempt
-from ..core.surface import message_page, session_view, submission_view
+from ..core.surface import session_view, submission_view
 from ..core.tool import end as system_end
 from ..core.tool import receipt as tool_receipt
 from ..errors import ServiceError
@@ -16,11 +15,13 @@ from ..records import checkpoint
 from ..records import loop as loop_records
 from ..util.json_copy import clone
 from ..util.time import now, seconds_until
-from . import branches, idle, interactive, loop as loop_session, workflow
+from . import (admission, branch_control, branch_view, branches, continuation, history,
+               idle, interactive, loop as loop_session, workflow)
+from .admission import _validate
+from .commit import decorate_timeline
 from .status import FINISHED, OPEN_TURNS, SETTLED, TERMINAL
 from .submission import Submission
 
-_REQUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 ATTEMPT_PREFIX = "attempt:"
 _INPUT_STATUSES = ("accepted", "queued", "blocked", "completed", "failed",
                    "cancelled", "discarded")
@@ -114,15 +115,6 @@ def end_validator(channel, content):
     def validate(output):
         return check(output, clone(content))
     return validate
-
-
-def _validate(request_id, content) -> None:
-    if not isinstance(request_id, str) or request_id in (".", ".."):
-        raise ServiceError("invalid-request-id")
-    if _REQUEST_ID.fullmatch(request_id) is None:
-        raise ServiceError("invalid-request-id")
-    if not isinstance(content, str) or not content:
-        raise ServiceError("invalid-input")
 
 
 def cancel_choices(kind, scope, queue) -> tuple[str, str]:
@@ -278,6 +270,17 @@ class Session:
             raise ServiceError("corrupt-session")
         self._calls[ref] = record
 
+    def append(self, changes, *, point_kind=None) -> int:
+        """Append one decorated business batch; callers mirror after success.
+
+        Keeping the existing mirror and publication steps at their callsites
+        preserves handle registration and the stop/terminal batch boundaries.
+        The journal alone owns the committed head, including on write failure.
+        """
+        batch = decorate_timeline(self.kind, self.journal.records,
+                                  self.journal.seq + 1, changes, point_kind)
+        return self.journal.append(batch)
+
     def apply_batch(self, batch) -> None:
         """Mirror one committed batch into the in-memory projections."""
         interactive.apply_changes(self, batch)
@@ -294,9 +297,9 @@ class Session:
         return loop_session.stop_changes(self)
 
     def commit_workflow(self, changed) -> None:
-        """Commit one workflow checkpoint revision and mirror it in memory."""
+        """Commit an explicit save and request its qualified checkpoint point."""
         batch = [{"id": checkpoint.WORKFLOW_KEY, "value": changed}]
-        self.journal.append(batch)
+        self.append(batch, point_kind="workflow-checkpoint")
         self.apply_batch(batch)
 
     def commit_sample(self, request_id, reference, attempt, workflow) -> None:
@@ -310,7 +313,7 @@ class Session:
             return
         batch = [{"id": attempt_key(reference, attempt), "value": attempt},
                  {"id": checkpoint.WORKFLOW_KEY, "value": workflow}]
-        self.journal.append(batch)
+        self.append(batch)
         self.apply_batch(batch)
 
     def configuration(self, name) -> tuple:
@@ -358,6 +361,10 @@ class Session:
 
     def _awaits_recovery(self, record) -> bool:
         """Whether one input's work was interrupted and needs explicit recovery."""
+        if self.kind == "workflow":
+            current = self.journal.records.get("current")
+            if current is None or record.get("branchId") != current["branchId"]:
+                return False
         turn = self._turns.get(record.get("turnId"))
         if turn is not None:
             return turn["status"] == "running"
@@ -404,6 +411,9 @@ class Session:
         found = list(self.tools)
         for _config, _entry, _provider, tools in self.configurations.values():
             found.extend(tools)
+        if self.delegation is not None:
+            for _config, _entry, _provider, tools in self.delegation["targets"].values():
+                found.extend(tools)
         return found
 
     def end_validate(self, record):
@@ -416,41 +426,37 @@ class Session:
         records = list(self._inputs.values())
         return records[-1] if records else None
 
+    def _history_snapshot(self, *, branch_id=None, head=None):
+        """The fixed path used by internal conversation and fact readers."""
+        return history.snapshot(self, branch_id, head)
+
+    def _history_messages(self, view, conversation_key):
+        """Validated original messages for a conversation in a fixed snapshot."""
+        return history.conversation_messages(self, view, conversation_key)
+
+    def _history_context(self, conversation_key=RECORD_KEY, *, view=None,
+                         through_index=None):
+        """Prepare one authorized branch projection without changing allocation."""
+        return history.context(self, conversation_key, view=view,
+                               through_index=through_index)
+
     def history(self) -> list[dict]:
-        """Return the committed physical message list of the main conversation."""
-        return self._messages
+        """The current branch's actual model messages, including adopted summary."""
+        return self._history_context().messages
 
-    async def submit(self, *, request_id, content) -> Submission:
-        """Accept one business input; identical request ids are idempotent.
+    async def submit(self, *, request_id, content, branch_id=None) -> Submission:
+        """Admit on current or an explicit branch; old ids read the original.
 
-        An idle conversation starts the input immediately and appends its user
-        message; a busy one persists the input as queued behind the active
-        turn, keeping the queued input's own admission deadline. An interactive
-        input goes through the shared delivery mechanism as a next-turn
-        delivery; the other channel kinds keep their own admission batches.
+        Branch validation and persistence share the synchronous commit segment
+        in `admission.submit`, including queued input registration.
         """
-        existing = self._submissions.get(request_id)
-        if existing is not None:
-            return existing
-        if not self.interactive and self._submissions:
-            raise ServiceError("input-limit")
-        _validate(request_id, content)
-        wakeup = True
-        if self.kind == "loop":
-            batch, record = loop_session.stage_first(self, request_id, content)
-        elif self.kind == "workflow":
-            batch, record = workflow.stage_admission(self, request_id, content)
-        else:
-            delivered = interactive.deliver_input(self, request_id, content)
-            batch, record = delivered["batch"], delivered["record"]
-            wakeup = delivered["wakeup"]
-        self.journal.append(batch)
-        self.apply_batch(batch)
-        submission = Submission(request_id)
-        self._submissions[request_id] = submission
-        if wakeup and record["status"] == "accepted":
-            self._drive(submission, record)
-        return submission
+        return admission.submit(self, request_id=request_id, content=content,
+                                branch_id=branch_id)
+
+    async def continue_workflow(self, *, request_id, branch_id) -> Submission:
+        """Continue a selected rewind branch from its inherited checkpoint."""
+        return continuation.continue_workflow(
+            self, request_id=request_id, branch_id=branch_id)
 
     def _drive(self, submission, record) -> None:
         """Start the driving task for one immediately running input."""
@@ -555,8 +561,8 @@ class Session:
         """
         if self.input_settled(request_id):
             return False
-        self.journal.append([{"id": attempt_key(reference, attempt),
-                              "value": attempt}])
+        self.append([{"id": attempt_key(reference, attempt),
+                      "value": attempt}])
         return True
 
     def stopped_terminal(self, record) -> dict | None:
@@ -616,7 +622,7 @@ class Session:
         if pending is None:
             return
         key, attempt = pending
-        self.journal.append([{"id": key, "value": stopped_unknown_attempt(attempt)}])
+        self.append([{"id": key, "value": stopped_unknown_attempt(attempt)}])
 
     def _publish(self, submission, changed) -> None:
         """Commit one input record unless a terminal already won.
@@ -632,19 +638,39 @@ class Session:
         changed = self.stopped_terminal(changed) or changed
         batch = [{"id": "input:" + changed["requestId"], "value": changed}]
         batch.extend(self.loop_terminal(changed))
-        self.journal.append(batch)
+        self.append(batch)
         self.apply_batch(batch)
         submission.finish(submission_view(changed))
 
-    def _cancel_target(self) -> dict | None:
+    def _cancel_target(self, branch_id=None) -> dict | None:
         """The input a session-wide cancel addresses.
 
         A loop session addresses the round that still holds its schedule (none
-        when it is merely waiting); the others take the active input, the
-        restored input whose turn is still open, else the latest input.
+        when it is merely waiting); others take the active input or latest
+        input. Timeline sessions restrict this lookup to the captured branch,
+        so an empty rewind branch cannot target an ancestor input.
         """
         if self.kind == "loop":
             return loop_session.unfinished(self)
+        if branch_id is not None:
+            records = [record for record in self._inputs.values()
+                       if record.get("branchId") == branch_id]
+            if not records:
+                return None
+            if self._active is not None:
+                active = self._inputs[self._active]
+                if active.get("branchId") == branch_id:
+                    return active
+            if self.interactive:
+                for record in records:
+                    turn = self._turns.get(record.get("turnId"))
+                    if turn is not None and turn["status"] in OPEN_TURNS:
+                        return record
+                for record in reversed(records):
+                    if record.get("turnId") is not None:
+                        return record
+                return None
+            return records[-1]
         if self._active is not None:
             return self._inputs[self._active]
         if self.interactive:
@@ -672,7 +698,7 @@ class Session:
             raise ServiceError("nothing-to-cancel")
         batch = self.loop_stop()
         if batch:
-            self.journal.append(batch)
+            self.append(batch)
             self.apply_batch(batch)
         return submission_view(record)
 
@@ -711,8 +737,9 @@ class Session:
             return submission_view(record)
         return None
 
-    async def cancel(self, turn_id=None, *, scope=None, queue=None) -> dict:
-        """Save the stop decision, end the target input, and return its view.
+    async def cancel(self, turn_id=None, *, scope=None, queue=None,
+                     branch_id=None) -> dict:
+        """Stop the captured branch target, or read a matching settled turn.
 
         The stop decision, the cancelled terminal, and — for interactive — the
         disposal of the queued inputs commit in one batch, so a late model
@@ -722,6 +749,12 @@ class Session:
         task is then awaited within a bound; a provider that ignores
         cancellation leaves its attempt recorded as stop-unknown instead of
         blocking the caller forever.
+
+        `branch_id` is captured before the host cancel authorization callback.
+        Interactive/workflow session-wide target lookup is restricted to that
+        branch. A precisely named turn must belong to it; a matching settled
+        turn returns its original receipt even after current moved. Open targets
+        are checked again at the stop batch's append boundary.
 
         `turn_id` only changes target resolution: the named main turn's input
         replaces the session-wide target, and the stop batch behind it is the
@@ -735,12 +768,15 @@ class Session:
         second stop path: the decision keeps naming the input it stopped, and
         the queue choice is written into it so recovery reads the same intent.
         """
+        target_branch = branch_control.capture_cancel_branch(self, branch_id)
         self.check("cancel")
         scope, queue = cancel_choices(self.kind, scope, queue)
         if turn_id is None:
-            record = self._cancel_target()
+            branch_control.require_current_branch(self, target_branch)
+            record = self._cancel_target(target_branch)
         else:
             record = self._turn_target(turn_id)
+            branch_control.require_input_branch(record, target_branch)
         if self.kind == "loop" and record is None:
             return self._stop_idle_loop(scope)
         if record is None:
@@ -748,12 +784,15 @@ class Session:
         settled = self._settled_cancel(record)
         if settled is not None:
             return settled
-        stopped = self._commit_stop(record, scope, queue)
+        branch_control.require_current_branch(self, target_branch)
+        stopped = self._commit_stop(record, scope, queue,
+                                   branch_id=target_branch)
         await self._settle_stop(record, stopped)
         return self.result_view(stopped)
 
     async def interrupt_and_send(self, *, request_id, content, turn_id=None,
-                                 scope=None, queue=None) -> Submission:
+                                 scope=None, queue=None,
+                                 branch_id=None) -> Submission:
         """Admit one input and save the stop decision in a single commit.
 
         The new input's admission and the decision to stop the turn it takes
@@ -764,9 +803,11 @@ class Session:
         would have to undo the first on failure.
 
         `request_id` is the idempotency key, exactly as in `submit`: a replay
-        returns the original handle and stops nothing else. The first call
-        already saved its decision, and a second stop would address whichever
-        turn happens to be open now.
+        checks current cancel and read authority, returns the original handle,
+        and stops nothing else, regardless of new branch/content/turn values.
+        A new id captures its explicit branch or original current before host
+        cancel authorization, then rechecks current after authorization and
+        both staging steps. The queued input stays bound to that branch.
 
         An idle conversation has no open turn to interrupt, so the call
         degrades to a plain admission — the same code path as `submit`. It
@@ -774,33 +815,49 @@ class Session:
         stop that never happened and make the late-result guards reject the new
         input's own result.
 
-        `turn_id`, `scope` and `queue` mean what `cancel` gives them, resolved
-        through the same `_turn_target`/`_cancel_target`/`cancel_choices` and
-        staged by the same `stage_cancel`. The new input is registered for the
-        next turn and started by the promotion that follows the stop's bounded
-        settle, so where it lands is the delivery layer's decision. The entry
+        `turn_id`, `scope` and `queue` share `cancel`'s target resolution and
+        choices through `_turn_target`/`_cancel_target`/`cancel_choices`, with
+        the same `stage_cancel` for an open turn. A matching settled turn
+        instead takes the plain-admission path above. The new input is
+        registered for the next turn and started by the promotion that
+        follows the stop's bounded settle, so where it lands is the delivery
+        layer's decision. The entry
         authorizes as a control operation before the replay short-circuit: a
         denied stop is never silently downgraded into an admission.
         """
+        # Capture only new requests: an old id takes precedence over invalid
+        # new parameters, while cancel authorization still runs on every call.
+        existing = self._submissions.get(request_id)
+        target_branch = (branch_control.capture_cancel_branch(self, branch_id)
+                         if existing is None else None)
         self.check("cancel")
         existing = self._submissions.get(request_id)
         if existing is not None:
+            self.check("read")
             return existing
         _validate(request_id, content)
         scope, queue = cancel_choices(self.kind, scope, queue)
-        record = (self._cancel_target() if turn_id is None
-                  else self._turn_target(turn_id))
+        if turn_id is None:
+            branch_control.require_current_branch(self, target_branch)
+            record = self._cancel_target(target_branch)
+        else:
+            record = self._turn_target(turn_id)
+            branch_control.require_input_branch(record, target_branch)
+            branch_control.require_current_branch(self, target_branch)
         if not self._has_open_turn(record):
             # 无开放 turn 可打断:退化为纯接纳,走 submit 的现成路径。单输入
             # kind 永远走到这里(它们没有 turn),忙碌时由 submit 自己以
             # input-limit 拒绝,且此前什么都没提交。
-            return await self.submit(request_id=request_id, content=content)
+            return await self.submit(request_id=request_id, content=content,
+                                     branch_id=target_branch)
         if queue == "preserve":
             # 容量按本批留下的队列判:discard 时整队同批丢弃,新输入就是唯一
             # 占位者,拿旧队列去拒会在"队列已满但正是要清空"时误报。
             interactive.require_queue_capacity(self)
         admission, admitted = interactive.stage_admission(self, request_id,
                                                          content, False)
+        if target_branch is not None:
+            admitted["branchId"] = target_branch
         stop_batch, stopped, staged = self._stage_stop(record, scope, queue,
                                                        (request_id,), (admitted,))
         # 一次 append,不是两次:Journal 每批整行落盘或整行失败,所以"已停但新
@@ -808,7 +865,8 @@ class Session:
         # 看到本批新接纳的输入(它此时还不在投影里),`keep` 再把该 id 排除,
         # 于是级联覆盖的只是决定之前排队的输入。
         batch = admission + stop_batch
-        self.journal.append(batch)
+        branch_control.require_current_branch(self, target_branch)
+        self.append(batch, point_kind="interactive-turn")
         # 句柄登记必须夹在"落盘"与"镜像"之间:晚于 append 才保住 `submit` 的
         # "被拒写的批次不登记死句柄",早于 `_mirror_stop` 才让"批已落盘、镜像
         # 未完成"这个窗口里的同键重试命中幂等短路。Python 没有 Rust 那种"锁内
@@ -850,14 +908,16 @@ class Session:
             return batch, stopped, []
         return interactive.stage_cancel(self, record, queue, keep, pending)
 
-    def _commit_stop(self, record, scope, queue) -> dict:
-        """Commit the one stop batch for this decision and return its terminal.
+    def _commit_stop(self, record, scope, queue, *, branch_id=None) -> dict:
+        """Commit one stop batch and recheck a branch target at its boundary.
 
         Committing is a plain block with no `await`, so the decision and
         everything it disposes of land as one commit: nothing can be admitted
-        or settle between the decision and its consequences.
+        or settle between the decision and its consequences. `cancel` checks
+        its captured branch after staging and immediately before this append.
         """
         batch, stopped, staged = self._stage_stop(record, scope, queue)
+        branch_control.require_current_branch(self, branch_id)
         self._apply_stop(batch, staged)
         return stopped
 
@@ -870,7 +930,8 @@ class Session:
         slot — is a mirror of facts that are already on disk, so a failure in
         any of them cannot leave the log disagreeing with itself.
         """
-        self.journal.append(batch)
+        point_kind = "interactive-turn" if self.interactive else None
+        self.append(batch, point_kind=point_kind)
         self._mirror_stop(batch, staged)
 
     def _mirror_stop(self, batch, staged) -> None:
@@ -1004,12 +1065,12 @@ class Session:
             loop_session.cancel_timer(self)
             self.journal.close()
 
-    def messages(self, *, cursor=0, limit=50) -> dict:
-        """Read one page of public main-conversation messages by physical index."""
-        if not self.interactive:
-            raise ServiceError("unsupported-capability")
-        self.check("read")
-        return message_page(self._messages, cursor, limit)
+    def messages(self, *, branch_id=None, head=None, cursor=None, limit=50,
+                 until_commit=None) -> dict:
+        """Read original messages from one fixed branch/head/commit snapshot."""
+        return history.messages(self, branch_id=branch_id, head=head,
+                                cursor=cursor, limit=limit,
+                                until_commit=until_commit)
 
     def safe_points(self, *, branch=None, cursor=None, limit=None) -> dict:
         """List the points where this session may safely fork, on one branch path.
@@ -1037,44 +1098,33 @@ class Session:
                                expected_head=expected_head)
 
     def view(self) -> dict:
-        """Return the minimal read-only session summary.
+        """Return the committed status and minimal current session summary.
 
-        The status is the committed projection of this session's work: for an
-        interactive conversation the open turn, then a pending queue, then the
-        latest turn terminal; other kinds report their input's state. A loop
-        session also projects its schedule: the running/settled round count,
-        the next fixed point, and whether the schedule is stopped or blocked.
-        The projection never carries round content.
+        Interactive/workflow add a branch-local status, branch identity, and
+        active flag derived from their committed inputs/turns. Generation keeps
+        its original fields; loop also projects its schedule, whose `active`
+        field describes the schedule rather than branch activity. This view
+        never carries round content or local task-settling state.
         """
         self.check("read")
         section = loop_session.view(self) if self.kind == "loop" else None
-        return session_view(self.session_id, self.channel.name, self.channel.kind,
-                            self._status(), self.created_at, section)
-
-    def _status(self) -> str:
-        """The status a view projects: the open turn, queue, or latest terminal.
-
-        Only turns an input is bound to belong to the main conversation; a
-        child or investigation turn is not the session's own state.
-        """
-        if not self.interactive:
+        projection = None
+        if self.kind in branch_view.KINDS:
+            projection = branch_view.project(
+                self.kind, self.journal.records.get("current"),
+                self._inputs, self._turns)
+            status = projection.pop("status")
+        else:
             record = self._view_record()
-            return record["status"] if record is not None else "open"
-        latest = None
-        for record in self._inputs.values():
-            turn = self._turns.get(record.get("turnId"))
-            if turn is None:
-                continue
-            if turn["status"] in OPEN_TURNS:
-                return turn["status"]
-            latest = turn
-        if any(record["status"] == "queued" for record in self._inputs.values()):
-            return "queued"
-        return latest["status"] if latest is not None else "open"
+            status = record["status"] if record is not None else "open"
+        view = session_view(self.session_id, self.channel.name, self.channel.kind,
+                            status, self.created_at, section)
+        if projection is not None:
+            view.update(projection)
+        return view
 
     def _view_record(self) -> dict | None:
-        """Pick the input describing activity: the unfinished head, else the
-        latest non-discarded record (discarded queue entries are cascades)."""
+        """Pick the unfinished input, else the latest non-discarded input."""
         records = list(self._inputs.values())
         for record in records:
             if record["status"] not in FINISHED:

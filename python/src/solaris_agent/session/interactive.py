@@ -34,6 +34,8 @@ def _accepted(session, request_id, content, active, turn_id) -> dict:
     """Build the accepted record; a declared timeout starts its deadline here."""
     record = {"requestId": request_id, "content": content,
               "status": "accepted" if active else "queued", "acceptedAt": now()}
+    if session.interactive:
+        record["branchId"] = session.journal.records["current"]["branchId"]
     if turn_id is not None:
         record["turnId"] = turn_id
     timeout = session.channel.limits.get("timeoutMs")
@@ -243,7 +245,7 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
     if assistant_text is not None:
         stage_message(session, batch, "assistant", assistant_text,
                       terminal["turnId"])
-    session.journal.append(batch)
+    session.append(batch, point_kind="interactive-turn")
     apply_changes(session, batch)
     for item in staged:
         session._submissions[item["requestId"]].finish(
@@ -267,7 +269,7 @@ def block_turn(session, submission, record, code) -> None:
         return
     blocked = {**turn, "status": "blocked", "code": code, "blockedAt": now()}
     batch = [{"id": "turn:" + blocked["turnId"], "value": blocked}]
-    session.journal.append(batch)
+    session.append(batch)
     apply_changes(session, batch)
     submission.finish(submission_view(blocked))
 
@@ -339,7 +341,7 @@ def resume_queue(session) -> bool:
                              "discardedAt": now()}
                 batch = [{"id": "input:" + record["requestId"],
                           "value": discarded}]
-                session.journal.append(batch)
+                session.append(batch)
                 apply_changes(session, batch)
                 session._submissions[record["requestId"]].finish(
                     submission_view(discarded))
@@ -369,7 +371,7 @@ def promote(session, record) -> None:
     entries = [{"role": "user", "content": record["content"],
                 "turnId": turn_id}]
     inbox.claim(batch, session.conversation, marks, entries)
-    session.journal.append(batch)
+    session.append(batch)
     apply_changes(session, batch)
     submission = session._submissions[record["requestId"]]
     session._drive(submission, started)

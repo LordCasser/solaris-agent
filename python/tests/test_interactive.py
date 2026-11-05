@@ -258,12 +258,13 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
     async def test_messages_pagination_and_physical_identity(self):
         protocol = FakeProtocol(texts=["reply-1", "reply-2"])
         session = self._create(protocol)
+        initial_head = session.journal.records["current"]["head"]
         await (await session.submit(request_id="r1", content="question-1")).wait()
         await (await session.submit(request_id="r2", content="question-2")).wait()
         first_page = session.messages(limit=2)
         self.assertEqual([message["index"] for message in first_page["messages"]],
                          [1, 2])
-        self.assertEqual(first_page["nextCursor"], 3)
+        self.assertIsInstance(first_page["nextCursor"], str)
         self.assertTrue(all(message["role"] in ("user", "assistant")
                             for message in first_page["messages"]))
         second_page = session.messages(cursor=first_page["nextCursor"])
@@ -275,11 +276,13 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
                          [second_page["messages"][0]["turnId"],
                           second_page["messages"][0]["turnId"]])
         self.assertNotEqual(second_page["messages"][0]["turnId"], first_turn)
-        self.assertEqual(session.messages(cursor=5),
-                         {"messages": [], "nextCursor": None})
+        self.assertEqual(session.messages(head=initial_head), {
+            "messages": [], "nextCursor": None,
+            "branchId": first_page["branchId"], "head": initial_head,
+            "untilCommit": first_page["untilCommit"]})
         with self.assertRaises(ServiceError) as raised:
             session.messages(cursor=-1)
-        self.assertEqual(raised.exception.code, "invalid-input")
+        self.assertEqual(raised.exception.code, "invalid-cursor")
 
     async def test_cancel_closes_the_turn_and_discards_queued_inputs(self):
         protocol = GatedProtocol(["after-cancel"])

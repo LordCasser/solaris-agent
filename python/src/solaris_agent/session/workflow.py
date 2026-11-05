@@ -50,6 +50,8 @@ def stage_admission(session, request_id, content) -> tuple[list, dict]:
     """Stage the workflow admission: the accepted input and its checkpoint."""
     record = {"requestId": request_id, "content": content, "status": "accepted",
               "acceptedAt": now()}
+    if session.kind == "workflow":
+        record["branchId"] = session.journal.records["current"]["branchId"]
     workflow = checkpoint.initial_record(parse_initial(session.channel, content))
     batch = [{"id": "input:" + request_id, "value": record},
              {"id": checkpoint.WORKFLOW_KEY, "value": workflow}]
@@ -92,7 +94,7 @@ def close_input(session, submission, terminal) -> None:
     stage_closures(session, batch, terminal["requestId"],
                    terminal.get("code", terminal["status"]))
     batch.extend(session.loop_terminal(terminal))
-    session.journal.append(batch)
+    session.append(batch)
     session.apply_batch(batch)
     delegation.wait_graph.notify(session)
     delegation.child.cancel_tasks(session)
@@ -192,7 +194,7 @@ def _resume_or_close(session, request_id) -> None:
     batch = []
     stage_closures(session, batch, request_id, "result-unknown", skip=keep)
     if batch:
-        session.journal.append(batch)
+        session.append(batch)
         session.apply_batch(batch)
         delegation.wait_graph.notify(session)
     for key in keep:

@@ -39,7 +39,7 @@ async def _after_result(session, submission, record, specs, result) -> bool:
     async def complete(output, extra):
         if not await delegation.wait_graph.ready_to_finish(
                 session, session, record["turnId"], record):
-            session.journal.append(extra)
+            session.append(extra)
             session.apply_batch(extra)
             return True
         session.complete_turn(submission, record, output, extra=extra)
@@ -67,7 +67,7 @@ def _sweep_stranded(session) -> None:
     batch = []
     receipt.stage_stranded_closures(session, session._turns, batch)
     if batch:
-        session.journal.append(batch)
+        session.append(batch)
         session.apply_batch(batch)
 
 

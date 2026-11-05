@@ -87,13 +87,14 @@ async def resume(session, carrier, turn_id, record, call_record) -> None:
     entries = resolve_targets(session, carrier, turn_id, prepared)
     reason = await _await_targets(session, entries, record)
     value = {"items": _summaries(session, entries), "reason": reason}
-    receipts.succeed(carrier, record, _call_entry(carrier, call_record["callRef"]),
+    owner = {"turnId": turn_id, "requestId": record["requestId"]}
+    receipts.succeed(carrier, owner, _call_entry(carrier, call_record["callRef"]),
                      prepared, value)
 
 
 def _call_entry(carrier, call_ref) -> dict:
     """The original model call fact of one admitted coordination call."""
-    for item in carrier.history():
+    for item in carrier._messages:
         for call in item.get("toolCalls", ()):
             if call["callRef"] == call_ref:
                 return call

@@ -16,7 +16,7 @@ def succeed(carrier, record, call, prepared, value, staged=()) -> None:
                 "evidence": evidence_record}
     batch = [*staged, {"id": "call:" + call["callRef"], "value": terminal}]
     _pair(batch, carrier, record, call, content, False)
-    carrier.journal.append(batch)
+    carrier.append(batch)
     carrier.apply_batch(batch)
 
 
@@ -32,7 +32,7 @@ def fail(carrier, record, call, error) -> None:
     if error.details is not None:
         text += " " + json.dumps(error.details, ensure_ascii=False)
     _pair(batch, carrier, record, call, text, True)
-    carrier.journal.append(batch)
+    carrier.append(batch)
     carrier.apply_batch(batch)
 
 

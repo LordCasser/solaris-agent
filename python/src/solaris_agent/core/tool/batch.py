@@ -14,7 +14,10 @@ the same value: what was authorized is what runs, and a parse failure stays
 before authorization (未派发).
 """
 
+import json
+
 from ...errors import ServiceError
+from ...records import checkpoint
 from ...util.ids import new_ref
 from . import (arguments, dispatch, end, evidence, model_projection, read_artifact,
                receipt)
@@ -25,7 +28,9 @@ def _over_limit(carrier, turn_id, calls) -> bool:
     limit = carrier.channel.limits.get("maxToolCalls")
     if limit is None:
         return False
-    used = sum(1 for call in carrier._calls.values() if call.get("turnId") == turn_id)
+    turns = checkpoint.investigation_turns(
+        carrier.journal.records, carrier.conversation.get("key"), turn_id)
+    used = sum(1 for call in carrier._calls.values() if call.get("turnId") in turns)
     return used + len(calls) > limit
 
 
@@ -104,12 +109,13 @@ def _dispatch_allowed(carrier, record, call) -> bool:
     return False
 
 
-def _authorize_or_reject(carrier, record, call, action, sources, prepared) -> bool:
-    """Authorize one dispatch on the prepared value; a denial keeps it not-executed."""
+def _authorize_or_reject(carrier, record, call, action, sources, prepared,
+                         *, tool_name=None) -> bool:
+    """Authorize one prepared tool action; a denial keeps it not-executed."""
     try:
         dispatch.authorize(carrier, action,
-                           {"name": call["name"], "arguments": prepared},
-                           sources)
+                           {"name": call["name"] if tool_name is None else tool_name,
+                            "arguments": prepared}, sources)
     except ServiceError as error:
         if error.code == "forbidden":
             _reject(carrier, record, call, "forbidden")
@@ -121,35 +127,58 @@ def _authorize_or_reject(carrier, record, call, action, sources, prepared) -> bo
 
 
 def conversation_refs(carrier) -> dict:
-    """This conversation's own artifact references, mapped to their call.
+    """Original calls owning refs in this path's selected conversation.
 
-    A read is bounded by what the conversation itself produced: its committed
-    call records are the only source of artifact references, so another
-    conversation's reference — or one no call ever wrote — never resolves.
+    The raw History ports validate sparse branch messages against the physical
+    log. The call record must come from that same snapshot and be named by an
+    actual assistant/tool message. In message order the first producer wins
+    if two calls expose the same content address. The carrier's physical
+    `_messages` remains the append allocator, never the ownership view.
     """
-    turn_ids = {message.get("turnId") for message in carrier._messages}
+    session = _session_of(carrier)
+    view = session._history_snapshot()
+    messages = session._history_messages(view, carrier.conversation["key"])
     owned = {}
-    for ref, record in carrier._calls.items():
-        if record.get("turnId") not in turn_ids:
+    seen = set()
+    for message in messages:
+        if message["role"] == "assistant":
+            calls = message.get("toolCalls", ())
+        elif message["role"] == "tool":
+            calls = (message,)
+        else:
             continue
-        for artifact_ref in evidence.owned_refs(record):
-            owned[artifact_ref] = ref
+        for item in calls:
+            ref = item["callRef"]
+            if ref in seen:
+                continue
+            call = view.records.get("call:" + ref)
+            if call is None and message["role"] == "assistant":
+                # A declared call can be awaiting its first call record.
+                continue
+            if (not isinstance(call, dict) or call.get("callRef") != ref
+                    or call.get("turnId") != message.get("turnId")
+                    or call.get("name") != item.get("name")):
+                raise ServiceError("corrupt-session", 503)
+            seen.add(ref)
+            for artifact_ref in evidence.owned_refs(call):
+                owned.setdefault(artifact_ref, call)
     return owned
 
 
-def conversation_sources(carrier, owned) -> list:
-    """The declared material sources behind one conversation's own evidence.
+def producer_prepared(carrier, producer):
+    """Materialize the original resource only after the reader is allowed.
 
-    design-f5 authorizes an evidence read with the same `sources` its
-    producing tool declared, so the grant follows the material rather than
-    the name of the reader.
+    A preparedRef can itself be the requested artifact. Reading its bytes
+    before the operation grant would expose material even on a reader denial.
     """
-    names = {carrier._calls[ref]["name"] for ref in owned.values()}
-    sources = []
-    for tool in carrier.tools:
-        if tool.name in names:
-            sources.extend(item for item in tool.sources if item not in sources)
-    return sources
+    value = producer.get("prepared")
+    if isinstance(value, dict) and set(value) == {"preparedRef", "bytes"}:
+        try:
+            return json.loads(evidence.read(evidence.artifacts_dir(carrier),
+                                            value["preparedRef"]))
+        except (ValueError, UnicodeDecodeError):
+            raise ServiceError("corrupt-session", 503) from None
+    return value
 
 
 async def _run_user_call(carrier, record, call, definition) -> None:
@@ -182,13 +211,12 @@ async def _run_user_call(carrier, record, call, definition) -> None:
 
 
 async def _run_read_artifact(carrier, record, call) -> None:
-    """One system read_artifact call: one read authorization, bounded slice.
+    """Read only owned branch evidence after operation and resource grants.
 
-    The call authorizes exactly once (action `read`, tool = its own prepared
-    arguments) with the sources of every tool this conversation has already
-    used — the evidence being read came from them. The read itself then
-    resolves the reference against this conversation's own calls, so the
-    grant and the resource are checked once each, never twice for one call.
+    Ownership uses the selected original messages and call records, then the
+    reader operation is authorized with its own prepared arguments and only
+    that producer's sources. Only after it allows may a referenced producer
+    snapshot be materialized for the second, original-resource authorization.
     """
     try:
         prepared = arguments.prepare(call["arguments"],
@@ -201,8 +229,20 @@ async def _run_read_artifact(carrier, record, call) -> None:
         return
     receipt.open_running(carrier, call, record, prepared)
     owned = conversation_refs(carrier)
-    if not _authorize_or_reject(carrier, record, call, "read",
-                                conversation_sources(carrier, owned), prepared):
+    producer = owned.get(prepared["artifactRef"])
+    if producer is None:
+        _fail(carrier, record, call, "artifact-not-found")
+        return
+    sources = _session_of(carrier).sources_for(producer)
+    if not _authorize_or_reject(carrier, record, call, "read", sources, prepared):
+        return
+    try:
+        original_prepared = producer_prepared(carrier, producer)
+    except ServiceError as error:
+        _fail(carrier, record, call, error.code)
+        return
+    if not _authorize_or_reject(carrier, record, call, "read", sources,
+                                original_prepared, tool_name=producer["name"]):
         return
     if not _dispatch_allowed(carrier, record, call):
         return

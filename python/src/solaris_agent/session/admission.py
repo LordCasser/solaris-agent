@@ -1,0 +1,89 @@
+"""Ordinary input admission in the session's synchronous commit boundary."""
+
+import re
+
+from ..errors import ServiceError
+from ..records import timeline
+from . import branch_control, interactive, loop as loop_session, workflow
+from .submission import Submission
+
+_REQUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def _validate(request_id, content) -> None:
+    if not isinstance(request_id, str) or request_id in (".", ".."):
+        raise ServiceError("invalid-request-id")
+    if _REQUEST_ID.fullmatch(request_id) is None:
+        raise ServiceError("invalid-request-id")
+    if not isinstance(content, str) or not content:
+        raise ServiceError("invalid-input")
+
+
+def _check_branch(session, branch_id):
+    """Bind this commit to current, allowing workflow initial only at birth."""
+    if session.kind not in ("interactive", "workflow"):
+        if branch_id is not None:
+            raise ServiceError("unsupported-capability")
+        return None
+    if branch_id is not None and (
+            not isinstance(branch_id, str) or not branch_id):
+        raise ServiceError("invalid-branch-id")
+    index = timeline.checked_timeline(session.journal.records)
+    current = index["current"]
+    if current is None:
+        raise ServiceError("corrupt-session", 503)
+    target_branch = current["branchId"]
+    if branch_id is not None and branch_id != target_branch:
+        raise ServiceError("stale-branch", 409)
+    if session.kind == "workflow":
+        branch = index["branches"][target_branch]
+        base = index["nodes"][branch["baseHead"]]
+        if base["parent"] is not None or branch["createdSeq"] != base["seq"]:
+            raise ServiceError("invalid-input")
+    return target_branch
+
+
+def submit(session, *, request_id, content, branch_id=None) -> Submission:
+    """Validate, stage, append, mirror and register without yielding control.
+
+    Session-wide idempotency reads the original submission before inspecting
+    new-input parameters. No timeline is required by generation or loop.
+    """
+    existing = session._submissions.get(request_id)
+    if existing is not None:
+        session.check("read")
+        return existing
+    target_branch = _check_branch(session, branch_id)
+    if not session.interactive and session._submissions:
+        raise ServiceError("input-limit")
+    _validate(request_id, content)
+    wakeup = True
+    if session.kind == "loop":
+        batch, record = loop_session.stage_first(session, request_id, content)
+    elif session.kind == "workflow":
+        batch, record = workflow.stage_admission(session, request_id, content)
+    else:
+        delivered = interactive.deliver_input(session, request_id, content)
+        batch, record = delivered["batch"], delivered["record"]
+        wakeup = delivered["wakeup"]
+    if target_branch is not None:
+        record["branchId"] = target_branch
+
+    # A host staging callback may synchronously submit this same ID. Preserve
+    # the ordinary old-ID rule and return that already committed submission.
+    existing = session._submissions.get(request_id)
+    if existing is not None:
+        session.check("read")
+        return existing
+    branch_control.require_current_branch(session, target_branch)
+    if session.kind == "workflow" and session._submissions:
+        raise ServiceError("input-limit")
+
+    point_kind = "workflow-start" if session.kind == "workflow" else None
+    session.append(batch, point_kind=point_kind)
+    session.apply_batch(batch)
+    submission = Submission(request_id)
+    session._submissions[request_id] = submission
+    if wakeup and record["status"] == "accepted":
+        session._drive(submission, record)
+    return submission

@@ -8,6 +8,7 @@ from ..definitions import split_model, validate_provider
 from ..errors import ServiceError
 from ..llm import ChatCompletions
 from ..session import Session, require_authority
+from ..session.commit import decorate_timeline
 from ..storage import Journal, VolumeLock
 from ..util.ids import is_uuid
 from ..util.time import now
@@ -208,9 +209,12 @@ class AgentServer:
                                                "kind": definition.kind,
                                                "owner": principal,
                                                "createdAt": created_at}}]
+        point_kind = None
         if definition.kind == "interactive":
             changes.extend(init_changes(definition.instructions))
-        journal.append(changes)
+            point_kind = "interactive-start"
+        journal.append(decorate_timeline(definition.kind, journal.records,
+                                         journal.seq + 1, changes, point_kind))
         return Session(session_id=session_id, channel=definition, provider=provider,
                        model_entry=entry, journal=journal, protocol=self._protocol,
                        authorize=self._authorize, resolve_credential=self._resolve_credential,

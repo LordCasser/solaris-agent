@@ -127,7 +127,7 @@ def open_running(carrier, call, record, prepared=None) -> None:
         base["prepared"] = reference_prepared(
             prepared, evidence.artifacts_dir(carrier))
     change = {"id": "call:" + call["callRef"], "value": base}
-    carrier.journal.append([change])
+    carrier.append([change])
     carrier.apply_batch([change])
 
 
@@ -143,7 +143,7 @@ def commit_assistant(carrier, turn_id, calls) -> None:
                   for call in calls]
     batch = []
     append_messages(batch, carrier.conversation, [assistant_value(turn_id, referenced)])
-    carrier.journal.append(batch)
+    carrier.append(batch)
     carrier.apply_batch(batch)
 
 
@@ -158,7 +158,7 @@ def commit(carrier, terminal, tool_message) -> None:
         return
     batch = [{"id": "call:" + terminal["callRef"], "value": terminal}]
     append_messages(batch, carrier.conversation, [tool_message])
-    carrier.journal.append(batch)
+    carrier.append(batch)
     carrier.apply_batch(batch)
 
 
@@ -249,5 +249,5 @@ def close_late_result(carrier, turn_id, request_id, code) -> None:
     batch = []
     stage_open_closures(carrier, batch, turn_id, request_id, code)
     if batch:
-        carrier.journal.append(batch)
+        carrier.append(batch)
         carrier.apply_batch(batch)

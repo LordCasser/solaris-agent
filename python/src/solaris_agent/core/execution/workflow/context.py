@@ -51,6 +51,7 @@ class WorkflowContext:
         session.configuration(configuration)
         existing = session._workflow["investigations"].get(key)
         if existing is not None and existing.get("status") == "completed":
+            session._history_context(existing["conversationKey"])
             return existing["candidate"]
         carrier = None
         if existing is not None:
@@ -102,9 +103,9 @@ class WorkflowContext:
     def tool_facts(self, call_ref) -> dict:
         """Project one committed investigation tool call by its callRef.
 
-        The read is bound to this submission's own tree: a callRef belonging
-        to another investigation — or to another input of this session — is
-        not addressable here, whatever the caller knew.
+        The call must belong to this submission's tree or the fixed prefix
+        explicitly inherited by its continuation. Sibling facts stay outside
+        that boundary, whatever callRef the caller knew.
         """
         self._check()
         call = self._owned_call(call_ref)
@@ -127,19 +128,35 @@ class WorkflowContext:
         return clone(investigation.evidence_value(self._session, call["evidence"]))
 
     def _owned_call(self, call_ref) -> dict:
-        """One call of this submission's tree; anything else is not addressable."""
-        call = self._session._calls.get(call_ref)
-        if call is None or call.get("requestId") != self._record["requestId"]:
-            raise ServiceError("invalid-workflow-call")
-        turn = self._session._turns.get(call.get("turnId"))
-        if turn is None or turn.get("requestId") != self._record["requestId"]:
-            raise ServiceError("invalid-workflow-call")
-        return call
+        """Read this submission's tree or its explicitly inherited fixed prefix."""
+        session = self._session
+        request_id = self._record["requestId"]
+        call = session._calls.get(call_ref)
+        if call is not None and call.get("requestId") == request_id:
+            turn = session._turns.get(call.get("turnId"))
+            if turn is not None and turn.get("requestId") == request_id:
+                return call
+        inherited = self._record.get("continuation")
+        if inherited is not None:
+            view = session._history_snapshot(
+                branch_id=self._record["branchId"], head=inherited["head"])
+            call = view.records.get("call:" + str(call_ref))
+            if isinstance(call, dict) and call.get("callRef") == call_ref:
+                turn = view.records.get("turn:" + str(call.get("turnId")))
+                if (isinstance(turn, dict)
+                        and turn.get("requestId") == call.get("requestId")
+                        and isinstance(call.get("requestId"), str)):
+                    return call
+        raise ServiceError("invalid-workflow-call")
 
     def _facts_tool(self, call) -> dict:
         """The authorization subject of one fact read: the producing tool."""
-        return {"name": call["name"],
-                "arguments": clone(call.get("prepared"))}
+        prepared = call.get("prepared")
+        if isinstance(prepared, dict) and set(prepared) == {"preparedRef", "bytes"}:
+            prepared = investigation.evidence_value(
+                self._session, {"artifactRef": prepared["preparedRef"],
+                                "bytes": prepared["bytes"]})
+        return {"name": call["name"], "arguments": clone(prepared)}
 
 
 async def _sample(session, record, key, config, entry, provider, material) -> str:
@@ -159,7 +176,7 @@ async def _sample(session, record, key, config, entry, provider, material) -> st
         request_ref, request = build_request(config, entry, messages,
                                              origin=origin, purpose="answer",
                                              owner=owner)
-        session.journal.append([{"id": "request:" + request_ref, "value": request}])
+        session.append([{"id": "request:" + request_ref, "value": request}])
         session.check("execute")
         secret = resolve_secret(provider, session)
         attempt = register_attempt(session, record, request_ref)

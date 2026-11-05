@@ -1,16 +1,15 @@
-"""Session-side branch operations: the safe-point query and the rewind command.
+"""Session-side branch operations: safe-point reads and rewind commands.
 
-The two share one judgement — does this snapshot still leave work open? — and
-differ in what they do with it: `safe_points` reports the points one fixed
-snapshot offers, `rewind` prepares a new branch at one of them in a single
-persistent batch. Neither admits an input, dispatches a model or tool call, or
-revives an old execution (design-f9 §二): rewind only prepares a starting
-point, and the continuation that lands on it is a separate action.
+`safe_points` lists points already committed to one fixed path snapshot, while
+`rewind` checks current open work before preparing a new branch at one of them.
+Neither admits an input, dispatches a model or tool call, or revives an old
+execution (design-f9 §二).
 
 Branch membership is the seq set of an ancestor chain (design-f9 §三之二):
-`records.timeline.visible` returns that chain here, and the read paths that
-filter by it arrive with F9-3. A frozen branch stays readable, so both
-operations resolve a branch by name instead of following `current` silently.
+`records.timeline.visible` returns that chain here, and `history.snapshot`
+restores its exact physical record versions. A frozen branch stays readable,
+so both operations resolve a branch by name instead of following `current`
+silently.
 
 `rewind` is deliberately synchronous: the whole check-then-append block runs
 without an await, so no stop decision, no new input and no terminal of an
@@ -19,15 +18,20 @@ serial commit boundary, which is why the switch cannot half-happen and why two
 operations on the same `expectedHead` cannot both win.
 """
 
+import base64
+import binascii
+import json
 import re
 
+from ..core.conversation import RECORD_KEY
 from ..core.conversation.delegation import state as delegation_state
 from ..core.surface import views
 from ..errors import ServiceError
 from ..records import loop as loop_records
-from ..records import timeline
+from ..records import checkpoint, timeline
 from ..util.ids import new_ref
 from ..util.json_copy import clone
+from . import history
 from .status import FINISHED
 
 INPUT_PREFIX = "input:"
@@ -51,6 +55,9 @@ _HEAD_FIELDS = {"branchId", "head"}
 #: operationId 同时是回执记录的日志键片段,故长度按日志 id 规则收紧
 #: (`rewind:` 前缀 7 字符 + 120 = 127,不超过日志层 128 的上限)。
 _OPERATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$")
+_SAFE_POINTS_CURSOR_FIELDS = {"kind", "sessionId", "channel", "branchId", "head",
+                              "untilCommit", "nextPosition"}
+_SAFE_POINTS_CURSOR_TEXT = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _corrupt() -> ServiceError:
@@ -143,36 +150,104 @@ def _source(key, record, live):
     return None
 
 
-def safe_points(session, *, branch=None, cursor=None, limit=None) -> dict:
-    """List the safe fork points of one branch path, from one fixed snapshot.
+def safe_points(session, *, branch=None, cursor: str | None = None, limit=None) -> dict:
+    """List committed points on one fixed, authorized branch snapshot.
 
-    The branch (defaulting to `current`), the point records and the runtime
-    counts all come from the same read, and the answer runs along the path
-    from the root, so repeating the query repeats the page. Anything open
-    withholds every point: a busy timeline has no boundary a fold may cut
-    through, and this is the same judgement `rewind` rejects with.
+    A point remains listed when work starts later: its commit already recorded
+    the closure that made it safe. The current open-work check belongs to
+    `rewind`, which refuses a switch while that work is unsettled.
 
-    Read-only: it writes nothing, recovers nothing, dispatches nothing. An
-    unknown branch is the read's own `invalid-branch-id` and never damage; a
-    damaged timeline is `corrupt-session` and never an empty page.
+    Each page resolves the same branch, head and physical upper bound from its
+    opaque cursor. Reads authorize every page and neither write nor recover.
     """
     if not supports(session.channel.kind):
         raise ServiceError("unsupported-capability")
     session.check("read")
-    start = views.DEFAULT_CURSOR if cursor is None else cursor
     size = views.DEFAULT_LIMIT if limit is None else limit
-    views.bounds(start, size)
+    views.bounds(0, size)
+
+    binding = None
+    if cursor is None:
+        branch_id = _branch_name(branch)
+        head = until_commit = None
+        start = 0
+    else:
+        binding = _decode_safe_points_cursor(session, cursor)
+        if (branch is not None
+                and (not isinstance(branch, str) or not branch
+                     or branch != binding["branchId"])):
+            raise ServiceError("invalid-cursor")
+        branch_id, head = binding["branchId"], binding["head"]
+        until_commit = binding["untilCommit"]
+        start = binding["nextPosition"]
+
+    try:
+        snapshot = history.snapshot(session, branch_id, head, until_commit)
+    except ServiceError as error:
+        if binding is not None and error.code in (
+                "invalid-branch-id", "invalid-head", "invalid-input"):
+            raise ServiceError("invalid-cursor") from None
+        raise
+    if (binding is not None
+            and (snapshot.branch_id != binding["branchId"]
+                 or snapshot.head != binding["head"]
+                 or snapshot.until_commit != binding["untilCommit"])):
+        raise ServiceError("invalid-cursor")
+
     index = timeline.checked_timeline(session.journal.records)
-    range_ = timeline.visible(index, _branch_name(branch), None)
+    range_ = timeline.visible(index, snapshot.branch_id, snapshot.head)
     if range_ is None:
+        if binding is not None:
+            raise ServiceError("invalid-cursor")
         raise ServiceError("invalid-branch-id")
-    items = _items(index, range_, open_work(session))
+    items = _items(index, range_, snapshot.records)
     page = items[start:start + size]
-    read = start + len(page)
+    next_position = start + len(page)
+    next_cursor = (None if next_position >= len(items) else
+                   _encode_safe_points_cursor({
+                       "kind": "safe-points", "sessionId": session.session_id,
+                       "channel": session.channel.name,
+                       "branchId": snapshot.branch_id, "head": snapshot.head,
+                       "untilCommit": snapshot.until_commit,
+                       "nextPosition": next_position}))
     return {"items": page,
             "branch": _branch_of(range_),
-            "untilCommit": session.journal.seq,
-            "cursor": read if read < len(items) else None}
+            "untilCommit": snapshot.until_commit,
+            "cursor": next_cursor}
+
+
+def _encode_safe_points_cursor(binding) -> str:
+    """Encode one process-independent safe-point page binding."""
+    data = json.dumps(binding, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _decode_safe_points_cursor(session, cursor) -> dict:
+    """Decode a safe-point cursor and check its session and query identity."""
+    if (not isinstance(cursor, str)
+            or _SAFE_POINTS_CURSOR_TEXT.fullmatch(cursor) is None):
+        raise ServiceError("invalid-cursor")
+    try:
+        data = base64.b64decode(cursor + "=" * (-len(cursor) % 4),
+                                altchars=b"-_", validate=True)
+        binding = json.loads(data)
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        raise ServiceError("invalid-cursor") from None
+    if not isinstance(binding, dict) or set(binding) != _SAFE_POINTS_CURSOR_FIELDS:
+        raise ServiceError("invalid-cursor")
+    branch_id, head = binding["branchId"], binding["head"]
+    if (binding["kind"] != "safe-points"
+            or binding["sessionId"] != session.session_id
+            or binding["channel"] != session.channel.name
+            or (branch_id is None) != (head is None)
+            or any(not isinstance(value, str) or not value
+                   for value in (branch_id, head) if value is not None)
+            or type(binding["untilCommit"]) is not int
+            or binding["untilCommit"] < 1
+            or type(binding["nextPosition"]) is not int
+            or binding["nextPosition"] < 0):
+        raise ServiceError("invalid-cursor")
+    return binding
 
 
 def _branch_name(branch):
@@ -191,40 +266,29 @@ def _branch_of(range_) -> dict | None:
     return {"branchId": range_["branchId"], "head": range_["head"]}
 
 
-def _items(index, range_, counts) -> list:
-    """The points on one path, root first, each withheld while work is open.
+def _items(index, range_, records) -> list:
+    """Return stored points from the fixed snapshot in root-first path order.
 
-    `records.timeline.safe_point` owns the judgement; its four inputs cover the
-    contract's source list as one mapping. An unsettled or `blocked` input, an
-    active loop round and a started close fold into its `settled` flag (none of
-    them reached a terminal state), running calls and pending model attempts
-    into `unpaired_calls`, queued followUps into `queued_inputs`, and working
-    children plus unconsumed inbox callbacks into `open_children` — its
-    docstring already calls that slot "children or parent callbacks that have
-    not settled". A point is the stored record itself, so the page states the
-    same identity the business commit wrote.
+    `checked_timeline` owns point shape and relationship validation. Points are
+    immutable committed facts, so each point version in the selected snapshot
+    must match that validated record. Current open work does not re-evaluate
+    the point's historical qualification.
     """
+    stored = {}
+    for key, value in records.items():
+        if not key.startswith(timeline.POINT_PREFIX):
+            continue
+        point_id = key[len(timeline.POINT_PREFIX):]
+        point = index["points"].get(point_id)
+        if point is None or point != value:
+            raise _corrupt()
+        stored[point_id] = point
+
     position = {node_id: place for place, node_id in enumerate(range_["nodes"])}
-    points = [point for point in index["points"].values() if point["nodeId"] in position]
+    points = [point for point in stored.values()
+              if point["nodeId"] in position]
     points.sort(key=lambda point: (position[point["nodeId"]], point["pointId"]))
-    settled = not _unsettled(counts)
-    items = []
-    for point in points:
-        kept = timeline.safe_point(point["pointId"], point["nodeId"], point["kind"],
-                                   settled=settled,
-                                   unpaired_calls=counts["unpaired_calls"],
-                                   queued_inputs=counts["queued_inputs"],
-                                   open_children=(counts["open_children"]
-                                                  + counts["pending_auxiliary"]))
-        if kept is not None:
-            items.append(clone(kept))
-    return items
-
-
-def _unsettled(counts) -> bool:
-    """Whether the snapshot never reached a closed state."""
-    return bool(counts["unsettled_inputs"] or counts["scheduled_rounds"]
-                or counts["closing"])
+    return [clone(point) for point in points]
 
 
 def rewind(session, *, operation_id, point_id, expected_head) -> dict:
@@ -245,12 +309,54 @@ def rewind(session, *, operation_id, point_id, expected_head) -> dict:
     index = timeline.checked_timeline(session.journal.records)
     stored = session.journal.records.get(RECEIPT_PREFIX + operation_id)
     if stored is not None:
+        _replayed(stored, operation_id, point_id, branch_id, head)
+    else:
+        _current(index, branch_id, head)
+    point = _point(index, point_id)
+    if stored is None and has_open_work(open_work(session)):
+        raise ServiceError("rewind-busy")
+    target = _rewind_target(session, index, point)
+    _authorize_rewind_target(session, target)
+
+    # Host authorization may synchronously re-enter and commit another rewind
+    # or claim this operation id. Only these freshly checked facts may commit.
+    index = timeline.checked_timeline(session.journal.records)
+    stored = session.journal.records.get(RECEIPT_PREFIX + operation_id)
+    if stored is not None:
         return _replayed(stored, operation_id, point_id, branch_id, head)
     current = _current(index, branch_id, head)
     point = _point(index, point_id)
     if has_open_work(open_work(session)):
         raise ServiceError("rewind-busy")
     return _commit(session, index, current, point, operation_id, branch_id, head)
+
+
+def _rewind_target(session, index, point):
+    """Capture the point on a committed branch whose real path contains it."""
+    node_id = point["nodeId"]
+    current_id = index["current"]["branchId"]
+    branch_ids = [current_id, *(branch_id for branch_id in index["branches"]
+                                if branch_id != current_id)]
+    for branch_id in branch_ids:
+        branch = index["branches"][branch_id]
+        if node_id in timeline.chain(index, branch["head"]):
+            return history.snapshot(session, branch_id, node_id)
+    raise _corrupt()
+
+
+def _authorize_rewind_target(session, target) -> None:
+    """Use History's original prepared/source closure at the captured point."""
+    if session.channel.kind == "interactive":
+        messages = history.conversation_messages(session, target)
+        history.authorize(session, target, RECORD_KEY, messages)
+        return
+    workflow = checkpoint.checked_workflow(
+        target.records.get(checkpoint.WORKFLOW_KEY))
+    session.check("read")
+    for entry in workflow["investigations"].values():
+        key = entry["conversationKey"]
+        messages = history.conversation_messages(session, target, key)
+        history.authorize(session, target, key, messages)
 
 
 def _operation(operation_id) -> None:

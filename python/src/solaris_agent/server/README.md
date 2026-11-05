@@ -8,6 +8,8 @@
 
 **文件**
 
+S3 初建批复用 [session/commit.py](../session/commit.py) 的 timeline 装饰函数:interactive 的 session、conversation、前缀、root/branch/current 与 `interactive-start` 一次追加;workflow 初建批同样建立 root/branch/current,但首个 `workflow-start` 随首次 initial checkpoint 接纳而写入。初始化成功后才构造/登记 Session,不先写基础记录再补一批 timeline;generation/loop 不建 timeline。Journal 不安装业务 hook 或 branch 状态。
+
 - `__init__.py`:包入口,再导出 create_agent_server/AgentServer。
 - `agent_server.py`:装配校验与 `AgentServer`(卷锁持有、内存 session registry、create_session 冷加载、recover、async close)。
 

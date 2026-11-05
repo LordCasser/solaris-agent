@@ -59,7 +59,7 @@ def stage_round(session, at: str) -> tuple[Submission, dict]:
               "value": _round_checkpoint(state, admitted)},
              {"id": loop_records.LOOP_KEY,
               "value": loop_records.admitted(record, request_id, at)}]
-    session.journal.append(batch)
+    session.append(batch)
     session.apply_batch(batch)
     submission = Submission(request_id)
     session._submissions[request_id] = submission
@@ -230,7 +230,7 @@ def block(session, code: str) -> None:
 def _commit(session, value) -> None:
     """Commit one schedule revision and mirror it, timer included."""
     change = _change(value)
-    session.journal.append([change])
+    session.append([change])
     session.apply_batch([change])
 
 

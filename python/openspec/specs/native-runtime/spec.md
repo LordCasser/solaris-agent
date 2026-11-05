@@ -6,7 +6,7 @@
 
 本规格按语言分层引用:[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)(原生边界与版本)、[session-service](../../../../openspec/specs/session-service/spec.md)(接纳、恢复、卷独占)、[session-configuration](../../../../openspec/specs/session-configuration/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md)、[model-catalog](../../../../openspec/specs/model-catalog/spec.md)、[usage-statistics](../../../../openspec/specs/usage-statistics/spec.md) 与 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)。
 
-实现位于 `python/src/solaris_agent/`(src 布局,包根 `solaris_agent`)。本规格的每条约束都以该树中现有模块为落点并可在其中核对。重写后从零生长的包只实现了进程内 SDK:HTTP/SSE 交付、认证与部署归使用方,`python/` 不含 http/skill/adapters 目录。根合同已规定而当前未实现的能力(MCP 工具、usage 逐字段确认与查询、watch/activity、session metadata 与删除、channel rebind、rewind 与安全点命令、压缩触发与提交)没有 Python 实现约束落点,因此不在本规格登记;它们的缺口由根合同与[实现矩阵](../../../../docs/implementation-matrix.md)记录,不因本文件存在而被视为已交付。
+实现位于 `python/src/solaris_agent/`(src 布局,包根 `solaris_agent`)。本规格的每条约束都以该树中现有模块为落点并可在其中核对。重写后从零生长的包只实现了进程内 SDK:HTTP/SSE 交付、认证与部署归使用方,`python/` 不含 http/skill/adapters 目录。根合同已规定而当前未实现的能力(MCP 工具、usage 逐字段确认与查询、watch/activity、session metadata 与删除、channel rebind、压缩触发与提交)没有 Python 实现约束落点,因此不在本规格登记;它们的缺口由根合同与[实现矩阵](../../../../docs/implementation-matrix.md)记录,不因本文件存在而被视为已交付。
 
 ## Requirements
 
@@ -79,6 +79,104 @@ Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`�
 #### Scenario: 并发任务同时提交
 - **WHEN** 同一 session 的两个任务在同一轮事件循环内各自提交批次
 - **THEN** 每个批次整体出现在 `Journal.records` 与内存投影中,任何读者都不会看到半批事实
+
+### Requirement: 普通输入在同步提交段绑定分支
+
+来源:[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 的身份与执行接纳合同、[S3 SDK 接纳接口](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#sdk-读取与接纳接口)。
+
+`Session.submit(*, request_id, content, branch_id=None)` SHALL 转发至 `session/admission.py` 的同步接纳函数;requestId 的全 session 幂等查找 SHALL 先于新输入参数校验,命中时仅在当前 `read` 权成立后返回原 Submission。分支检查、staging、append、apply 与句柄登记 SHALL 沿用同一无 `await` 片段,不引入 `asyncio.Lock`、epoch 或回滚。interactive/workflow 的 staging SHALL 从该片段的 current 保存输入 `branchId`,包括 queued;原记录克隆保留它,消息不重复保存分支标记。workflow 初建分支 SHALL 通过实际 timeline metadata 识别:`baseHead` 对应无 parent 的 root,且 branch 的 `createdSeq` 等于该 root 的 `seq`;普通 content 不在 rewind 分支重新解析 initial。generation/loop 缺省接纳 SHALL 在检查 timeline 之前沿用原 staging,显式 branch 沿共同不支持语义拒绝。continuation 不由普通 content 实现。
+
+#### Scenario: 在新分支重试旧输入
+- **WHEN** session 从 A rewind 到 B,调用方以 A 的原 requestId 和非法新 content、显式旧 branch 重试
+- **THEN** 当前 read 权成立时返回 A 的原 Submission 与结果,不追加记录、不占 B 的输入名额;拒绝或无法确认 read 时沿原授权三态返回错误
+
+#### Scenario: workflow fork 不再调用 initial
+- **WHEN** workflow 初始输入已在真实 root 接纳,随后从持久点 rewind 并用新 requestId 提交普通 content
+- **THEN** 在 `parse_initial` 之前以共同错误语义拒绝,原解析计数、记录与句柄登记均不改变
+
+### Requirement: cancel 的停止目标绑定原 branch
+
+来源:[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 与 [S3 控制接线](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)。
+
+`Session.cancel(turn_id=None, *, scope=None, queue=None, branch_id=None)` SHALL 只为 interactive/workflow 提供 branch 绑定。操作开始时,实现 SHALL 捕获显式 `branch_id` 或原 `current.branchId`,并在调用宿主 cancel 授权前完成捕获;给定空值或非字符串 branch SHALL 返回 `invalid-branch-id`,generation/loop 的有效显式 branch SHALL 返回 `unsupported-capability`,省略 branch 时沿用原行为。会话级目标 SHALL 只在捕获 branch 自己的 inputs 中选择,不得把祖先分支终态当成当前空分支的取消对象。
+
+精确 `turn_id` SHALL 仍只通过主 `_inputs` 中的 `turnId` 寻址,child/investigation turn 不可寻址;目标 input 的原 `branchId` 必须等于捕获 branch,否则沿用 `nothing-to-cancel`。匹配的已终态目标 SHALL 在当前 cancel 权成立后只读返回原回执,即使 branch 已冻结,不得写记录。未点名或仍开放的精确目标 SHALL 在授权之后以及停止批最终 append 边界复核捕获 branch 仍是 current;若已切换 SHALL 报 `stale-branch`,不得转向新 branch。检查、停止批装配与既有 append SHALL 保持同步无 await 的提交边界;取消选择、停止优先、有界 join、stop-unknown 记账与队列推进保持原语义。组合打断的接纳与幂等定序见下方独立约束。
+
+#### Scenario: 授权重入切换并接纳新 branch
+- **WHEN** cancel 捕获 A,其宿主授权回调 rewind 到 B 并在 B 接纳输入,随后授权通过
+- **THEN** 外层 cancel 返回 `stale-branch`,不写 stop 或终态,B 的输入与执行保持不受影响
+
+#### Scenario: 冻结 branch 上读取精确终态
+- **WHEN** A 的主 turn 已终态,随后 rewind 到 B,调用者在当前 cancel 权成立时以原 turnId 和 branch A 重试
+- **THEN** 返回 A 的原终态回执且 journal 不增长;branch B 或 child turn 不匹配时返回 `nothing-to-cancel`
+
+#### Scenario: 空 workflow 分支与非 timeline kind
+- **WHEN** workflow rewind 到尚无自身 input 的空 B 后执行 session-wide cancel,或 generation/loop 显式提供 branch
+- **THEN** workflow 报 `nothing-to-cancel` 且不触碰祖先;generation/loop 对显式 branch 报 `unsupported-capability`,省略时继续既有取消语义
+
+### Requirement: interrupt_and_send 将新接纳绑定原 branch
+
+来源:[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 与 [S3 控制接线](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)。
+
+`Session.interrupt_and_send(*, request_id, content, turn_id=None, scope=None, queue=None, branch_id=None)` SHALL 保留当前 cancel 授权,授权后重新按全 session requestId 查找原 Submission;命中时 SHALL 经当前 read 授权后返回同一句柄,不校验本次 branch/content/turn/scope/queue、不再次停止、不追加记录。拒绝或无法确认任一权限 SHALL 沿原三态返回错误。为让新 ID 在宿主 cancel 授权前固定目标,实现 SHALL 在授权前仅以幂等表判断是否需要捕获 branch;已有 ID 不得先调用会拒绝非法 branch 的捕获函数,授权回调重入接纳同一 ID 后亦须按旧 ID 返回。
+
+新 ID SHALL 通过 `session/branch_control.py` 捕获 interactive/workflow 的显式 branch 或原 current,授权后复核仍为 current。精确 turn SHALL 仍仅通过主 input 绑定解析,并以 `require_input_branch` 核对原 branch;不匹配沿原 `nothing-to-cancel` 拒绝。没有开放目标或匹配目标已终态时 SHALL 退化到原 `submit(branch_id=捕获目标)` 纯接纳,不返回旧 turn 回执、不写 stop;workflow fork 的普通 content 仍沿 admission 返回 `invalid-input`,generation/loop 默认降级不变,有效显式 branch 沿 `unsupported-capability` 拒绝,旧 ID 保持上述读取优先。
+
+开放目标 SHALL 沿原 validate、cancel_choices、preserve 容量检查、stage_admission 与 stage_stop 路径装配;新 input SHALL 保存捕获 branchId,并继续通过 keep/pending 排除同批 discard。两批 staging 完成后、最终 append 前 SHALL 再以 `require_current_branch` 复核捕获目标,阻止宿主授权或时钟回调重入切换后的过时提交。接纳与停止 SHALL 保持一次 append;Submission 登记 SHALL 继续夹在 append 与 mirror 之间,`settle_stop` 的有界 join、stop-unknown、最后 pump 次序保持不变,不新增锁、epoch 或停止状态。
+
+#### Scenario: 开放目标的组合批与原 branch
+- **WHEN** A 的主 turn 开放且已有 queued 输入,调用方对 A 执行新 ID 的 interrupt_and_send
+- **THEN** 新 input、stop、被停止 turn 的终态及原 queue 处置在同一 JSONL 行,新 input 保留 A 的 branchId 且不被同批 discard,随后按原收尾次序正常推进
+
+#### Scenario: 新 branch 上重试旧 ID
+- **WHEN** 已从 A rewind 到 B 且 B 活跃,调用方以 A 的旧 ID 与非法 branch/content/turn 重试
+- **THEN** 当前 cancel/read 均通过时返回 A 的同一 Submission,任一拒绝/不明则拒绝交付,所有情况均无新增停止批且 B 不受影响
+
+#### Scenario: 授权重入切换后的新接纳
+- **WHEN** 新 ID 捕获 A,宿主 cancel 授权回调 rewind 到 B 并接纳 B 后返回
+- **THEN** 外层返回 stale-branch 且不追加接纳或停止,B 保持活跃;显式旧 branch 同样不能转向 B
+
+### Requirement: 显式 workflow 续行复用原提交与恢复边界
+
+来源:[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md) 与 [S3 续行设计](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)。
+
+`async Session.continue_workflow(*, request_id, branch_id)` SHALL 委托 `session/continuation.py` 的同步提交段,旧 requestId SHALL 先经当前 read 返回原 Submission。新 ID SHALL 仅用于 workflow;定位 SHALL 经 `core/conversation/inbox.deliver(NEXT_TURN)` 核对 current、真实 rewind receipt、branch.createdSeq、point 与 baseHead,且本 branch 无已接纳 input、head 仍等 baseHead。祖先集合 SHALL 由 `session/history.snapshot(branch_id, head=baseHead)` 给出;原输入 SHALL 以全物理 journal 首插序在快照键中取最后一项,不得用兄弟全卷最新 input 替代。staging SHALL 克隆原 checkpoint 的 state/saved/requests/investigations,保留旧条目与 conversationKey,并用 `util.ids.new_ref()` 保存 36 字符 scope。`records/checkpoint.scope_of` SHALL 优先显式 scope 再取 loop round;形状检查 SHALL 校验 scope 的长度与稳定标识字符。新 input SHALL 保留原 content、branchId 与 `continuation:{requestId,head}`;执行 SHALL 从 checkpoint 调 advance,不 initial 或重解析正文。
+
+已采用调查 SHALL 沿同快照 History 以原 producer prepared/sources 复核当前 read;授权回调重入后 SHALL 在最终 append 前复查 branch/head/input slot。input 与 checkpoint SHALL 经既有 `Session.append` 同批附 node/head,append 成功后 apply、登记 Submission、按 wakeup 驱动,不增加 Lock、epoch 或 rollback。`Session._awaits_recovery` SHALL 只为 current branch 已接纳的 workflow input 登记恢复;未接纳的新分支 recover/query SHALL 不启动祖先。冷恢复 SHALL 沿同一 scope/acceptedAt 与原 attempt/call 事实保留额度;`records/checkpoint.investigation_turns` SHALL 仅解释同 submission、同 scoped conversationKey 的 answer 请求归属,供 investigation 模型 guard 与 `core/tool/batch._over_limit` 聚合同稳定调查的历次恢复 turn,排除祖先、其他稳定键、ask 和 summary。当前 WorkflowChannel 只声明 maxModelCalls/maxToolCalls;本项 SHALL NOT 增加 timeoutMs、deadline 或 maxTransitions 配置。
+
+#### Scenario: 从 A3 显式续行并冷恢复
+- **WHEN** A 在 A3 保存进度后推进 A4 结束,宿主 rewind A3 建 B 并以新 requestId 显式接纳,随后关闭并重开
+- **THEN** B 从 A3 的原 state/saved 与已采用缓存推进,原 A 终态和身份不变;空 B 不恢复祖先,接纳后的 B 仅恢复自身,scope/acceptedAt 与同调查的已用模型/工具额度不重置
+
+### Requirement: interactive/workflow view 派生当前分支摘要
+
+来源:[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md)「当前分支的会话摘要」。
+
+`session/session.py` 的 `Session.view()` SHALL 在既有一次 `read` 授权之后,对 interactive/workflow 调用 [session/branch_view.py](../../../src/solaris_agent/session/branch_view.py),输入仅为已提交 `Journal.records.current` 与 session 已镜像的 `_inputs`/`_turns`。该 helper SHALL 保持输入字典的首次插入序,按原 `branchId` 精确筛选,不读取 History 祖先链,并复用既有 status 优先级。派生值仅作为该次 view 的输出,不重读或写入 Journal、不恢复或驱动执行;`session_view` 通用 surface 无需扩展。generation/loop 继续走原 status 投影,loop schedule `active` 留在其既有内层字段。
+
+#### Scenario: 空 fork 与原输入结果分别读取
+- **WHEN** 已完成 A 的 workflow 或 interactive session rewind 到一个没有本地 input 的 B,随后调用 `view()`
+- **THEN** `branch_view` 从实际 current 与 `_inputs`/`_turns` 得到 B 的 open/active=false,返回独立 branch 副本;原 A 的 Submission 仍交付原终态,查询不追加、不恢复或驱动
+
+#### Scenario: blocked 业务与本地收尾分开
+- **WHEN** current branch 自己的输入或主 turn blocked,或已 cancelled 但本地任务仍在结算
+- **THEN** 前者 view 的 active=true,后者按原业务终态 active=false;本地收尾仍由 `when_idle` 与 rewind 忙态判据解释,不形成第二份持久状态
+
+### Requirement: rewind 固定目标读取授权与最终提交复查
+
+来源:[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 与 [S3 rewind 目标授权接线](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#rewind-目标授权接线)。
+
+`session/branches.py` 的 `rewind` SHALL 保留当前独立 rewind 授权,从完整 `checked_timeline` 定位 point,并在真实祖先链包含 `point.nodeId` 的已提交分支捕获 History snapshot;current 可达时 SHALL 优先使用 current,否则 SHALL 使用包含目标的实际分支链。快照 SHALL 固定 `head=point.nodeId`、祖先 seq 集合与本次物理上界,不得以当前 latest 正文替代目标。interactive SHALL 将该快照主 conversation 的 `conversation_messages` 交给 `history.authorize`;workflow SHALL 仅从该快照读取真实 checkpoint,按调查条目原 conversationKey 逐个调用同一 History 闭包,零调查仍 SHALL 检查 session read。原 preparedRef 的物化与 sources 解释 SHALL 复用 History 所有者,不得扫描全卷 call/source、改写继承身份或虚构 initial point。
+
+宿主同步授权可重入,返回后实现 SHALL 在原同步提交段重新 `checked_timeline`,先重查 operationId:同参已完成 SHALL 返回原回执,异参 SHALL 冲突;新操作 SHALL 再比较完整 expected branch/head、point 与当前 open work,才调用原 `_commit` 一次 append/apply 四记录。原 operationId 同参重试 SHALL 也在原 point 的当前 read/source 权成立后交付,不得因后来 current 改变而再次切换。拒绝与无法确认授权 SHALL 零追加、不接纳 input、不派发模型或工具,不取消、恢复或等待;safe_points 分页、旧点资格与 open_work 计数 SHALL 保持原语义。
+
+#### Scenario: 目标前缀与冻结兄弟来源
+- **WHEN** A3 的真实 preparedRef/source 仍可读,A4 或其他分支材料已撤权,请求 rewind A3 或重试其原同参 operationId
+- **THEN** 仅复核 A3 原 History 闭包并成功;A3 deny/unknown 则新操作与原回执均拒绝,日志字节、head、输入及模型调用数不变
+
+#### Scenario: read 回调内另一操作先完成
+- **WHEN** 固定目标后的 read 回调同步读取 view、提交另一个 rewind 或抢先完成同 operationId
+- **THEN** 外层按最终已提交事实返回 stale-branch、同参原回执或异参冲突,不得用授权前 index/current 覆盖新 branch/head
 
 ### Requirement: Journal 是单写者提交与内存发布边界
 
@@ -224,7 +322,7 @@ Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`�
 
 > 来源:旧 native-runtime「Python 已提交工具事实是只读投影」;改写(新树只在 `WorkflowContext` 暴露,interactive 事实查询与 `Session.tool_facts` 未实现)。
 
-`WorkflowContext.tool_facts(callRef)` 与 `read_tool_value(callRef)` SHALL 从已提交 call 记录投影 `{callRef, name, status, prepared, error}` 与证据原值,不保存历史快照、不修改记录、不触发恢复。两者 SHALL 先按本 submission 归属核对(call 及其 turn 的 `requestId` 必须等于本次输入):跨 submission、跨调查或跨输入 SHALL 以 `invalid-workflow-call` 拒绝且不发起授权。归属成立后 SHALL 以 `session/session.py` 的 `check_tool("read", tool)` 发一次带该工具声明 `sources` 的授权。大值 SHALL 继续走 `core/tool/evidence.py` 的 artifact 机制,不在事实投影里展开。
+`WorkflowContext.tool_facts(callRef)` 与 `read_tool_value(callRef)` SHALL 从已提交 call 记录投影 `{callRef, name, status, prepared, error}` 与证据原值,不保存历史快照、不修改记录、不触发恢复。两者 SHALL 先核对本 submission 树(call 及其 turn 的 `requestId` 等于本次输入),或通过 session 的 `_history_snapshot(branch_id, head=continuation.head)` 核对显式继承固定前缀中的原 call+turn。前缀保留原 requestId/turn/callRef,未进入该前缀的兄弟事实 SHALL 以 `invalid-workflow-call` 拒绝且不发起授权。归属成立后 SHALL 以 `session/session.py` 的 `check_tool("read", tool)` 发一次带原 producer `prepared` 与该工具声明 `sources` 的授权;引用化 prepared 参数 SHALL 经原 evidence 读取还原用于授权,事实投影仍保留有界引用。大值 SHALL 继续走 `core/tool/evidence.py` 的 artifact 机制,不在事实投影里展开。
 
 #### Scenario: 重启后读取原事实与证据
 - **WHEN** 宿主持有本输入的 callRef,在重启后读取事实或值片段
@@ -250,9 +348,9 @@ rawArguments 序列化后超过 64 KiB 时,`core/tool/receipt.py` SHALL 把 assi
 
 ### Requirement: timeline 记录形状与可重建派生索引
 
-> 来源:旧 native-runtime「Python timeline 版本与原子分叉」与「Python 可重建结构共享索引」;改写(仅记录层 F9-1 已实现,rewind、safePoints 查询与分支读路径未实现)。
+> 来源:旧 native-runtime「Python timeline 版本与原子分叉」与「Python 可重建结构共享索引」;记录层 F9-1 提供下述形状与索引,session 的 S3 固定 History、safe_points 与 rewind 在上方对应约束接线。
 
-`records/timeline.py` SHALL 定义 `node`/`branch`/`point`/`current` 四类记录的 journal 键、形状与修订 helper(`new_node`、`new_branch`、`with_head`、`freeze`、`new_point`、`new_current`)。`new_node` SHALL 要求 `parent.seq < seq` 并按 parent depth 推 depth(根为 1);`with_head` SHALL 拒绝为 frozen 分支移动 head;`new_point` SHALL 只接受词表内的 kind。`checked_timeline` SHALL 在冷重放校验这些形状与关系:node 的 parent 存在、seq 递增、depth 连续;branch 的 head/baseHead 存在、`createdSeq` 不早于 baseHead 的提交(与 head 的 seq 无大小关系:分叉提交可晚于所继承 head 的提交)、baseHead 在 head 的祖先链上;point 的 node 存在;current 指向未冻结分支且与其 head 一致。任何偏离 SHALL 以 `corrupt-session`/503 拒绝,成功时派生 `chain`(祖先链)与 `visible`(分支 head 的节点链与物理提交窗口)索引。索引 SHALL 无持久形态,由已提交记录重建且重建值相等;无 timeline 记录的线性 session SHALL 得到空索引并取线性默认(无 branchId、无上界),不虚构 main 分支。safePoints 查询、rewind 命令、continuation 接纳与分支读路径改造不在本规格登记。
+`records/timeline.py` SHALL 定义 `node`/`branch`/`point`/`current` 四类记录的 journal 键、形状与修订 helper(`new_node`、`new_branch`、`with_head`、`freeze`、`new_point`、`new_current`)。`new_node` SHALL 要求 `parent.seq < seq` 并按 parent depth 推 depth(根为 1);`with_head` SHALL 拒绝为 frozen 分支移动 head;`new_point` SHALL 只接受词表内的 kind。`checked_timeline` SHALL 在冷重放校验这些形状与关系:node 的 parent 存在、seq 递增、depth 连续;branch 的 head/baseHead 存在、`createdSeq` 不早于 baseHead 的提交(与 head 的 seq 无大小关系:分叉提交可晚于所继承 head 的提交)、baseHead 在 head 的祖先链上;point 的 node 存在;current 指向未冻结分支且与其 head 一致。任何偏离 SHALL 以 `corrupt-session`/503 拒绝,成功时派生 `chain`(祖先链)与 `visible`(分支 head 的节点链与物理提交窗口)索引。索引 SHALL 无持久形态,由已提交记录重建且重建值相等;无 timeline 记录的线性 session SHALL 得到空索引并取线性默认(无 branchId、无上界),不虚构 main 分支。记录层的 safePoints 查询、rewind 命令、分支读路径与显式 continuation 由 `session/` 协调,续行落点见上方专门约束。
 
 #### Scenario: 冷重放关系不成立
 - **WHEN** 记录中 node 的 parent 缺失、`parent.seq` 不小于自身 seq、depth 不连续,或 point 指向不存在的 node

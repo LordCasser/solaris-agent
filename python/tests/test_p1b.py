@@ -1,7 +1,7 @@
 """P1 second-batch regressions: the nine F5/F6 review findings.
 
 每一节对应 review 的一项:
-1. read_artifact 批级单次授权,unknown → blocked(不误译为 failed);
+1. read_artifact 双资格授权,unknown → blocked(不误译为 failed);
 2. 证据读取带 sources,workflow 事实读取带 tool+sources 且归属绑定本 submission 树;
 3. read_artifact 不可前进分片对齐字符边界;
 4. workflow save/finish 复查停止/期限/授权;
@@ -162,13 +162,18 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
         evidence._write_artifact(directory, reference, data)
         return reference
 
-    # ---- 1: read_artifact 单次授权,unknown → blocked -------------------------
+    # ---- 1: read_artifact 双资格授权,unknown → blocked -------------------------
 
-    async def test_read_artifact_authorizes_once_and_unknown_blocks(self):
-        tool = self._scripted_tool()
+    async def test_read_artifact_checks_reader_then_original_producer(self):
+        tool = self._scripted_tool(sources=["notes"])
+        dispatch_reads = []
 
         def allow(access):
             self.accesses.append(access)
+            if (access["action"] == "read"
+                    and access.get("tool", {}).get("name") == "read_artifact"
+                    and self._calls(session, "read_artifact")[-1]["status"] == "running"):
+                dispatch_reads.append(access)
             return True
 
         reference, _data = await self._artifact({"blob": "x" * 9000})
@@ -180,17 +185,27 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
         session = await self._interactive(protocol, [tool], authorize=allow)
         self.assertEqual(await (await session.submit(request_id="r1", content="q"))
                          .wait(), {"status": "completed", "output": "done"})
-        # 一次读只授权一次(此前批级 + 内层各授权一次)
-        self.assertEqual(len(self._read_accesses()), 1)
-        # 授权看到的是该调用自己的 prepared 值
-        self.assertEqual(self._read_accesses()[0]["tool"]["arguments"],
+        # The reader operation and its original producer each authorize once
+        # while the reader call is running. History reads are separate.
+        self.assertEqual(len(dispatch_reads), 1)
+        self.assertEqual(dispatch_reads[0]["tool"]["arguments"],
                          self._calls(session, "read_artifact")[-1]["prepared"])
+        producer_reads = [access for access in self.accesses
+                          if access["action"] == "read"
+                          and access.get("tool", {}).get("name") == "echo"
+                          and access["tool"]["arguments"] == {"word": "hi"}]
+        self.assertTrue(producer_reads)
+        self.assertTrue(any(access["sources"] == ["notes"]
+                            for access in producer_reads))
 
     async def test_read_artifact_unknown_authorization_blocks_the_turn(self):
         tool = self._scripted_tool()
 
         def unknown(access):
-            return None if access["action"] == "read" else True
+            if (access["action"] == "read"
+                    and access.get("tool", {}).get("name") == "read_artifact"):
+                return None
+            return True
 
         reference, _data = await self._artifact({"blob": "x" * 9000})
         read_arguments = json.dumps({"artifactRef": reference, "offset": 0,
@@ -208,9 +223,12 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((terminal["status"], terminal["error"]["code"]),
                          ("not-executed", "authorization-unavailable"))
         # 该调用已配对闭合,历史不悬空
-        refs = {message["callRef"] for message in session.history()
+        refs = {message["callRef"] for message in session._messages
                 if message["role"] == "tool"}
         self.assertIn(terminal["callRef"], refs)
+        with self.assertRaises(ServiceError) as raised:
+            session.history()
+        self.assertEqual(raised.exception.code, "authorization-unavailable")
 
     # ---- 2: 证据读取带 sources;workflow 事实读取带 tool+sources 且归属绑定 -----
 
@@ -237,9 +255,14 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_evidence_read_carries_the_producing_tools_sources(self):
         tool = self._scripted_tool(sources=["notes"])
+        dispatch_reads = []
 
         def authorize(access):
             self.accesses.append(access)
+            if (access["action"] == "read"
+                    and access.get("tool", {}).get("name") == "read_artifact"
+                    and self._calls(session, "read_artifact")[-1]["status"] == "running"):
+                dispatch_reads.append(access)
             return True
 
         reference, _data = await self._artifact({"blob": "x" * 9000})
@@ -251,7 +274,7 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
         session = await self._interactive(protocol, [tool], authorize=authorize)
         self.assertEqual(await (await session.submit(request_id="r1", content="q"))
                          .wait(), {"status": "completed", "output": "done"})
-        read = self._read_accesses()[0]
+        read = dispatch_reads[0]
         # design-f5:证据后续读取 action='read' 同 sources
         self.assertEqual(read["sources"], ["notes"])
         self.assertEqual(read["tool"]["name"], "read_artifact")

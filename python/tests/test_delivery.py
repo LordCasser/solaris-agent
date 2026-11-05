@@ -285,7 +285,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                     "turnId": turn}]
         self.assertTrue(inbox_module.claim(batch, carrier.conversation, marks,
                                            entries))
-        session.journal.append(batch)
+        session.append(batch)
         session.apply_batch(batch)
         # 只标记本次已核对的消息;期间到达的新消息留给下一次消费
         self.assertEqual([item["delivery"]

@@ -21,20 +21,22 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
     request_ref = None
     attempt = None
     try:
-        messages = build_interactive_messages(carrier.history())
+        history = carrier._history_context()
+        messages = build_interactive_messages(history.messages)
         origin, owner = request_attribution(carrier.channel.kind, record,
                                             carrier.conversation)
         request_ref, request = build_request(source, entry, messages, specs,
                                              origin=origin, purpose="answer",
                                              owner=owner)
-        carrier.journal.append([{"id": "request:" + request_ref, "value": request}])
+        carrier.append([{"id": "request:" + request_ref, "value": request}])
         carrier.check("execute")
         secret = resolve_secret(carrier.provider, carrier)
         if expired(record.get("deadlineAt")):
             fail("deadline")
             return False
         request_ref, request = await compact_before_dispatch(
-            carrier, source, entry, record, (request_ref, request), secret)
+            carrier, source, entry, record, (request_ref, request), secret,
+            history)
         if exceeds_context(request, entry):
             fail("context-budget")
             return False

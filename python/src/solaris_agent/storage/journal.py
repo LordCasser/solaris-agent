@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 from ..errors import ServiceError
@@ -23,6 +24,15 @@ def _valid_change(change) -> None:
         raise ServiceError("invalid-change")
     if _VALID_ID.fullmatch(identifier) is None:
         raise ServiceError("invalid-change")
+
+
+def _version_changes(changes: list[dict]) -> tuple[tuple[str, str], ...]:
+    """Keep private JSON text for each committed id/value version."""
+    return tuple(
+        (change["id"], json.dumps(
+            change["value"], ensure_ascii=False, separators=(",", ":")))
+        for change in changes
+    )
 
 
 def _decode(line: str, expected_seq: int) -> dict:
@@ -57,6 +67,7 @@ class Journal:
         self.path = Path(path)
         self.seq = 0
         self.records = {}
+        self._versions: dict[str, list[tuple[int, str]]] = {}
         self._handle = None
         self._faulted = False
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -87,9 +98,17 @@ class Journal:
             raise _corrupt() from None
         for line in text[:-1].split("\n"):
             row = _decode(line, self.seq + 1)
+            versions = _version_changes(row["changes"])
             for change in row["changes"]:
                 self.records[change["id"]] = change["value"]
+            self._remember_versions(row["seq"], versions)
             self.seq += 1
+
+    def _remember_versions(
+            self, seq: int, versions: tuple[tuple[str, str], ...]) -> None:
+        """Publish one committed batch's immutable values to the index."""
+        for identifier, value_json in versions:
+            self._versions.setdefault(identifier, []).append((seq, value_json))
 
     def _truncate(self, size: int) -> None:
         """Tail repair: rewrite the file without the torn last line."""
@@ -143,9 +162,11 @@ class Journal:
         ids = [change["id"] for change in changes]
         if len(set(ids)) != len(ids):
             raise ServiceError("invalid-change")
-        line = {"version": 1, "seq": self.seq + 1, "changes": changes}
+        seq = self.seq + 1
+        line = {"version": 1, "seq": seq, "changes": changes}
         try:
             text = json.dumps(line, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+            indexed_changes = _version_changes(json.loads(text)["changes"])
         except (TypeError, ValueError, UnicodeDecodeError):
             raise ServiceError("invalid-json") from None
         if len(text.encode("utf-8")) > MAX_RECORD_BYTES:
@@ -157,10 +178,28 @@ class Journal:
         except OSError:
             self._faulted = True
             raise ServiceError("storage-failed", 503) from None
+        self._remember_versions(seq, indexed_changes)
         for change in changes:
             self.records[change["id"]] = change["value"]
-        self.seq += 1
-        return self.seq
+        self.seq = seq
+        return seq
+
+    def snapshot(
+            self, *, seqs: Iterable[int] | None = None,
+            until_seq: int | None = None) -> dict[str, object]:
+        """Return the last value per id within a fixed committed sequence set."""
+        upper = self.seq if until_seq is None else until_seq
+        selected = None if seqs is None else set(seqs)
+        if selected == set():
+            return {}
+        result = {}
+        for identifier, versions in self._versions.items():
+            for seq, value_json in reversed(versions):
+                if seq > upper or (selected is not None and seq not in selected):
+                    continue
+                result[identifier] = json.loads(value_json)
+                break
+        return result
 
     def close(self) -> None:
         """Close the append handle; later appends are rejected."""

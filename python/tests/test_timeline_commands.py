@@ -71,16 +71,22 @@ def _append(session, changes) -> int:
 
 def grow(session, branch_id="b1", steps=4, prefix="n", kind="interactive-turn",
          base_node=None):
-    """Append `steps` business commits, one node plus one point per commit.
+    """Append `steps` business commits under an existing path root.
 
-    This is the shape a business commit writes: a node born in that batch, the
-    point that batch closed, and the branch record re-appended under the same
-    journal id with the new head. `seq` therefore matches the physical batch
-    number, which is what the replay check and the seq-set rule read. Point
-    ids follow their node (`pn1`), so two branches never collide.
+    Interactive sessions already committed a root node, its main conversation,
+    and an `interactive-start` point. The synthetic alias branch forks from
+    that root so History retains those initialization facts while each added
+    node still matches its physical commit seq.
     """
+    branches = _branch_ids(session)
+    existing = branch_id in branches
+    current_record = timeline.checked_timeline(session.journal.records)["current"]
+    if not existing and base_node is None and current_record is not None:
+        base_node = current_record["head"]
+    if existing and base_node is None:
+        base_node = _branch(session, branch_id)["head"]
     head = base_node
-    depth = 1 if base_node is None else _node(session, base_node)["depth"] + 1
+    depth = 1 if head is None else _node(session, head)["depth"] + 1
     for step in range(1, steps + 1):
         node_id = prefix + str(step)
         seq = session.journal.seq + 1
@@ -91,10 +97,16 @@ def grow(session, branch_id="b1", steps=4, prefix="n", kind="interactive-turn",
             batch.append(branch(branch_id, node_id, base["baseHead"],
                                 base["createdSeq"]))
         else:
-            batch.append(branch(branch_id, node_id, node_id, seq))
+            base_head = node_id if head is None else head
+            batch.append(branch(branch_id, node_id, base_head, seq))
+            if current_record is not None and current_record["branchId"] != branch_id:
+                original = _branch(session, current_record["branchId"])
+                batch.append({"id": "branch:" + current_record["branchId"],
+                              "value": timeline.freeze(original)})
         batch.append(current(branch_id, node_id))
         _append(session, batch)
         head, depth = node_id, depth + 1
+        current_record = None
     return head
 
 
@@ -137,16 +149,32 @@ def linear(session) -> None:
     grow(session, branch_id="b1", steps=4)
 
 
-def workflow_timeline(session) -> None:
-    """The workflow vocabulary: two start points then one checkpoint."""
-    grow(session, branch_id="f1", steps=2, prefix="w", kind="workflow-start")
-    grow(session, branch_id="f1", steps=1, prefix="x", kind="workflow-checkpoint",
-         base_node="w2")
+async def workflow_timeline(session) -> dict:
+    """Create the workflow start and checkpoint through the real API."""
+    submission = await session.submit(request_id="workflow", content="{}")
+    return await submission.wait()
 
 
 def _ids(page) -> list:
     """The point ids of one page, in the order the page publishes them."""
     return [item["pointId"] for item in page["items"]]
+
+
+def _start_point_id(session) -> str:
+    """The committed interactive root point preserved by the alias branch."""
+    return next(value["pointId"] for key, value in session.journal.records.items()
+                if key.startswith("point:") and value["kind"] == "interactive-start")
+
+
+def _interactive_ids(session, *point_ids) -> list:
+    """Expected point order, including the real initialization boundary."""
+    return [_start_point_id(session), *point_ids]
+
+
+def _root_node_id(session) -> str:
+    """The real or synthetic path root used by the current timeline fixture."""
+    return next(value["nodeId"] for key, value in session.journal.records.items()
+                if key.startswith("node:") and value["parent"] is None)
 
 
 class TimelineCommandTestCase(unittest.IsolatedAsyncioTestCase):
@@ -164,6 +192,12 @@ class TimelineCommandTestCase(unittest.IsolatedAsyncioTestCase):
         self._temp.cleanup()
 
     def _server(self, authorize=None, protocol=None):
+        def advance_workflow(state, ctx):
+            if not state["saved"]:
+                ctx.save({"phase": 1})
+            else:
+                ctx.finish({"done": True})
+
         self.server = create_agent_server(
             data_dir=self.data_dir,
             channels=[
@@ -177,7 +211,7 @@ class TimelineCommandTestCase(unittest.IsolatedAsyncioTestCase):
                         "model": "prov/text", "instructions": "Probe.",
                         "end": END_SCHEMA}}},
                     initial=lambda content: json.loads(content),
-                    advance=lambda checkpoint, ctx: None),
+                    advance=advance_workflow),
                 define_loop_channel(name="tick", version="1", interval_ms=3600000,
                                     execute={"configurations": {"probe": {
                                         "model": "prov/text", "instructions": "Probe.",
@@ -222,11 +256,14 @@ class TimelineCommandTestCase(unittest.IsolatedAsyncioTestCase):
 class SafePointQueryTests(TimelineCommandTestCase):
     """safePoints is a read: a fixed snapshot of one branch path."""
 
-    async def test_a_session_without_a_timeline_lists_no_points(self):
+    async def test_a_new_interactive_session_lists_its_committed_start(self):
         session = self._create()
         before = len(self._lines(session))
         page = session.safe_points()
-        self.assertEqual((page["items"], page["branch"], page["cursor"]), ([], None, None))
+        self.assertEqual([item["kind"] for item in page["items"]],
+                         ["interactive-start"])
+        self.assertEqual(page["branch"], session.journal.records["current"])
+        self.assertIsNone(page["cursor"])
         self.assertEqual(page["untilCommit"], session.journal.seq)
         self.assertEqual(len(self._lines(session)), before, "查询不写日志")
         self.assertEqual(self.protocol.calls, 0, "查询不派发模型")
@@ -239,7 +276,8 @@ class SafePointQueryTests(TimelineCommandTestCase):
         before = self._lines(session)
         first = session.safe_points()
         second = session.safe_points()
-        self.assertEqual(_ids(first), ["pn1", "pn2", "pn3", "pn4"], "根在前的路径顺序")
+        self.assertEqual(_ids(first), _interactive_ids(
+            session, "pn1", "pn2", "pn3", "pn4"), "根在前的路径顺序")
         self.assertEqual(first, second, "固定快照:重复查询结果相同")
         self.assertEqual(first["branch"], {"branchId": "b1", "head": "n4"})
         self.assertEqual(first["untilCommit"], session.journal.seq)
@@ -253,10 +291,12 @@ class SafePointQueryTests(TimelineCommandTestCase):
         split(session, "b2", at="n3")
         grow(session, branch_id="b2", steps=1, prefix="m", base_node="n3")
         page = session.safe_points()
-        self.assertEqual(_ids(page), ["pn1", "pn2", "pn3", "pm1"], "B 的链不含 n4")
+        self.assertEqual(_ids(page), _interactive_ids(
+            session, "pn1", "pn2", "pn3", "pm1"), "B 的链不含 n4")
         self.assertEqual(page["branch"], {"branchId": "b2", "head": "m1"})
         frozen = session.safe_points(branch="b1")
-        self.assertEqual(_ids(frozen), ["pn1", "pn2", "pn3", "pn4"],
+        self.assertEqual(_ids(frozen), _interactive_ids(
+            session, "pn1", "pn2", "pn3", "pn4"),
                          "冻结分支只读但仍可列点")
         self.assertEqual(frozen["branch"], {"branchId": "b1", "head": "n4"})
 
@@ -281,22 +321,24 @@ class SafePointQueryTests(TimelineCommandTestCase):
         session = self._create()
         linear(session)
         first = session.safe_points(limit=2)
-        self.assertEqual((_ids(first), first["cursor"]), (["pn1", "pn2"], 2))
-        second = session.safe_points(cursor=2, limit=2)
-        self.assertEqual((_ids(second), second["cursor"]), (["pn3", "pn4"], None))
-        tail = session.safe_points(cursor=3)
-        self.assertEqual((_ids(tail), tail["cursor"]), (["pn4"], None))
-        empty = session.safe_points(cursor=4)
-        self.assertEqual((_ids(empty), empty["cursor"]), ([], None), "末尾之后是空页")
-        self.assertEqual(len(session.safe_points(limit=200)["items"]), 4)
-        self.assertEqual(len(session.safe_points()["items"]), 4, "缺省页大小 50")
+        self.assertEqual(_ids(first), _interactive_ids(session, "pn1"))
+        self.assertIsInstance(first["cursor"], str, "分页游标不透明")
+        second = session.safe_points(cursor=first["cursor"], limit=2)
+        self.assertEqual(_ids(second), ["pn2", "pn3"])
+        self.assertIsInstance(second["cursor"], str, "第二页仍有下一页")
+        third = session.safe_points(cursor=second["cursor"], limit=2)
+        self.assertEqual((_ids(third), third["cursor"]), (["pn4"], None))
+        repeated = session.safe_points(cursor=first["cursor"], limit=2)
+        self.assertEqual(repeated, second, "续页固定同一快照与位置")
+        self.assertEqual(len(session.safe_points(limit=200)["items"]), 5)
+        self.assertEqual(len(session.safe_points()["items"]), 5, "缺省页大小 50")
         for limit in (0, 201, 1.0, "2", True):
             with self.subTest(limit=limit):
                 await self._assert_code("invalid-input", 400,
                                         session.safe_points, limit=limit)
         for cursor in (-1, 1.0, "2", True):
             with self.subTest(cursor=cursor):
-                await self._assert_code("invalid-input", 400,
+                await self._assert_code("invalid-cursor", 400,
                                         session.safe_points, cursor=cursor)
 
     async def test_the_query_passes_read_authorization(self):
@@ -312,6 +354,22 @@ class SafePointQueryTests(TimelineCommandTestCase):
         self.assertEqual([access["action"] for access in seen], ["create", "read"])
         self.assertEqual(seen[-1]["sessionId"], session.session_id)
         self.assertEqual(seen[-1]["principal"], PRINCIPAL)
+
+    async def test_runtime_only_closing_state_does_not_hide_points_or_reread_history(self):
+        session = self._create()
+        linear(session)
+        saved_points = _ids(session.safe_points())
+        session._closing = True
+        try:
+            self.assertTrue(branches.open_work(session)["closing"])
+            with mock.patch.object(branches.history, "snapshot",
+                                   wraps=branches.history.snapshot) as snapshot:
+                page = session.safe_points()
+            self.assertEqual(_ids(page), saved_points,
+                             "runtime-only closing state 不改变已持久点")
+            snapshot.assert_called_once_with(session, None, None, None)
+        finally:
+            session._closing = False
 
     async def test_generation_and_loop_do_not_support_branching(self):
         seen = []
@@ -402,7 +460,8 @@ class RewindCommandTests(TimelineCommandTestCase):
         self.assertEqual(self.protocol.calls, 0, "不派发模型")
         self.assertEqual(session._submissions, {}, "没有接纳任何输入")
         self.assertIsNone(session.input_record)
-        self.assertEqual(_ids(session.safe_points()), ["pn1", "pn2"],
+        self.assertEqual(_ids(session.safe_points()), _interactive_ids(
+            session, "pn1", "pn2"),
                          "新分支只有自己路径上的点")
 
     async def test_the_same_operation_replays_its_receipt(self):
@@ -448,6 +507,7 @@ class RewindCommandTests(TimelineCommandTestCase):
 
     async def test_two_operations_on_one_head_let_only_one_win(self):
         session = self._forked()
+        original_branches = _branch_ids(session)
         calls = [{"operation_id": "op" + str(index), "point_id": "pn3",
                   "expected_head": {"branchId": "b1", "head": "n4"}}
                  for index in (1, 2)]
@@ -461,13 +521,13 @@ class RewindCommandTests(TimelineCommandTestCase):
                  for result in results]
         self.assertEqual(sorted(codes), ["ok", "stale-branch"], "至多一个成功")
         records = session.journal.records
-        new_branches = [key for key in records
-                        if key.startswith("branch:") and key != "branch:b1"]
+        new_branches = _branch_ids(session) - original_branches
         self.assertEqual(len(new_branches), 1, "只建一个分支")
         self.assertEqual(len([key for key in records if key.startswith("rewind:")]), 1)
 
     async def test_a_concurrent_retry_of_one_operation_commits_once(self):
         session = self._forked()
+        original_branches = _branch_ids(session)
         call = {"operation_id": "op1", "point_id": "pn3",
                 "expected_head": {"branchId": "b1", "head": "n4"}}
 
@@ -482,14 +542,14 @@ class RewindCommandTests(TimelineCommandTestCase):
         records = session.journal.records
         self.assertEqual(len([key for key in records if key.startswith("rewind:")]), 1,
                          "幂等键持久:并发至多一个提交")
-        self.assertEqual(len([key for key in records
-                              if key.startswith("branch:") and key != "branch:b1"]), 1)
+        self.assertEqual(len(_branch_ids(session) - original_branches), 1)
 
     async def test_a_frozen_branch_stays_readable_and_can_fork_again(self):
         session = self._forked()
         second = session.rewind(operation_id="op1", point_id="pn3",
                                 expected_head={"branchId": "b1", "head": "n4"})
-        self.assertEqual(_ids(session.safe_points(branch="b1")), ["pn1", "pn2", "pn3", "pn4"],
+        self.assertEqual(_ids(session.safe_points(branch="b1")), _interactive_ids(
+            session, "pn1", "pn2", "pn3", "pn4"),
                          "冻结分支仍可列点")
         third = session.rewind(operation_id="op2", point_id="pn2",
                               expected_head=second["branch"])
@@ -509,28 +569,36 @@ class RewindCommandTests(TimelineCommandTestCase):
         index = timeline.checked_timeline(session.journal.records)
         range_ = timeline.visible(index, new_id)
         seqs = {_node(session, node_id)["seq"] for node_id in range_["nodes"]}
-        self.assertEqual(range_["nodes"], ("n1", "n2", "n3", "b1"))
+        self.assertEqual(range_["nodes"], (_root_node_id(session), "n1", "n2", "n3", "b1"))
         self.assertNotIn("n4", range_["nodes"], "B 的链不含 A4")
         a4 = _node(session, "n4")["seq"]
         self.assertTrue(range_["baseSeq"] <= a4 <= range_["untilSeq"],
                         "连续窗口会把 A4 夹进来")
         self.assertNotIn(a4, seqs, "seq 集合排除 A4")
-        self.assertEqual(_ids(session.safe_points()), ["pn1", "pn2", "pn3", "pb1"],
+        self.assertEqual(_ids(session.safe_points()), _interactive_ids(
+            session, "pn1", "pn2", "pn3", "pb1"),
                          "A4 的点不在 B 的路径上")
         self.assertEqual(_ids(session.safe_points(branch="b1")),
-                         ["pn1", "pn2", "pn3", "pn4"], "A 的原路径仍完整可读")
+                         _interactive_ids(session, "pn1", "pn2", "pn3", "pn4"),
+                         "A 的原路径仍完整可读")
 
     async def test_a_workflow_branch_uses_the_workflow_vocabulary(self):
         session = self._create(channel="flow")
-        workflow_timeline(session)
-        self.assertEqual(_ids(session.safe_points()), ["pw1", "pw2", "px1"])
-        kinds = [item["kind"] for item in session.safe_points()["items"]]
-        self.assertEqual(kinds, ["workflow-start", "workflow-start",
-                                 "workflow-checkpoint"])
-        receipt = session.rewind(operation_id="op1", point_id="px1",
-                                 expected_head={"branchId": "f1", "head": "x1"})
-        self.assertEqual(receipt["branch"]["head"], "x1")
-        self.assertEqual(session.journal.records["branch:f1"]["frozen"], True)
+        self.assertEqual(await workflow_timeline(session),
+                         {"status": "completed", "output": {"done": True}})
+        page = session.safe_points()
+        self.assertEqual(len(page["items"]), 2)
+        kinds = [item["kind"] for item in page["items"]]
+        self.assertEqual(kinds, ["workflow-start", "workflow-checkpoint"])
+        checkpoint = page["items"][-1]
+        receipt = session.rewind(operation_id="op1", point_id=checkpoint["pointId"],
+                                 expected_head=page["branch"])
+        self.assertEqual((receipt["operationId"], receipt["pointId"]),
+                         ("op1", checkpoint["pointId"]))
+        self.assertEqual(receipt["from"], page["branch"])
+        self.assertEqual(receipt["branch"]["head"], checkpoint["nodeId"])
+        self.assertTrue(session.journal.records[
+            "branch:" + page["branch"]["branchId"]]["frozen"])
 
 
 # ----------------------------------------------------------- 忙时与收尾判定
@@ -576,8 +644,9 @@ class OpenWorkTests(TimelineCommandTestCase):
                           for key, value in records.items()])
         return session
 
-    def _head(self):
-        return {"branchId": "b1", "head": "n4"}
+    def _head(self, session):
+        """The committed head, including admission/request/attempt batches."""
+        return dict(session.journal.records["current"])
 
     async def test_each_open_source_refuses_the_switch(self):
         for name, records, _expected in self.SOURCES:
@@ -586,10 +655,11 @@ class OpenWorkTests(TimelineCommandTestCase):
                 committed = self._lines(session)
                 await self._assert_code("rewind-busy", 409, session.rewind,
                                         operation_id="op1", point_id="pn3",
-                                        expected_head=self._head())
+                                        expected_head=self._head(session))
                 self.assertEqual(self._lines(session), committed, "忙时不写任何事实")
-                self.assertEqual(session.safe_points()["items"], [],
-                                 "忙时不给出点")
+                self.assertEqual(_ids(session.safe_points()),
+                                 _interactive_ids(session, "pn1", "pn2", "pn3", "pn4"),
+                                 "当前忙不隐藏已持久化的点")
                 self.assertEqual(session.safe_points()["branch"],
                                  {"branchId": "b1", "head": "n4"},
                                  "分支快照成立")
@@ -627,7 +697,7 @@ class OpenWorkTests(TimelineCommandTestCase):
         session = self._busy({"attempt:a1": {"status": "pending"}})
         self.assertEqual(branches.open_work(session)["unpaired_calls"], 0)
         receipt = session.rewind(operation_id="op1", point_id="pn4",
-                                 expected_head=self._head())
+                                 expected_head=self._head(session))
         self.assertTrue(receipt["created"])
 
     async def test_closed_facts_do_not_keep_the_timeline_busy(self):
@@ -644,9 +714,10 @@ class OpenWorkTests(TimelineCommandTestCase):
                      "rounds": 2, "first": "loop-1", "active": None,
                      "nextAt": "2026-01-01T02:00:00+00:00"},
         })
-        self.assertEqual(_ids(session.safe_points()), ["pn1", "pn2", "pn3", "pn4"])
+        self.assertEqual(_ids(session.safe_points()), _interactive_ids(
+            session, "pn1", "pn2", "pn3", "pn4"))
         receipt = session.rewind(operation_id="op1", point_id="pn4",
-                                 expected_head=self._head())
+                                 expected_head=self._head(session))
         self.assertTrue(receipt["created"])
 
     async def test_a_blocked_checkpoint_is_not_closure(self):
@@ -654,51 +725,60 @@ class OpenWorkTests(TimelineCommandTestCase):
             return None if access["action"] == "execute" else True
 
         session = self._create(authorize=authorize)
-        linear(session)
+        saved_points = _ids(session.safe_points())
+        saved_point_id = saved_points[-1]
         submission = await session.submit(request_id="r1", content="hi")
         self.assertEqual(await submission.wait(),
                          {"status": "blocked", "code": "authorization-unavailable"})
         self.assertEqual(session.view()["status"], "blocked", "查询仍可用")
-        self.assertEqual(session.safe_points()["items"], [], "blocked 不是收尾")
+        self.assertEqual(_ids(session.safe_points()), saved_points,
+                         "blocked 不隐藏已持久点，也不新增安全点")
         await self._assert_code("rewind-busy", 409, session.rewind,
-                                operation_id="op1", point_id="pn4",
-                                expected_head=self._head())
+                                operation_id="op1", point_id=saved_point_id,
+                                expected_head=self._head(session))
 
     async def test_real_in_flight_work_refuses_the_switch_until_it_settles(self):
         pending = PendingProtocol()
         server = self._server(protocol=pending)
         session = server.create_session(channel="chat", session_id=str(uuid4()),
                                        principal=PRINCIPAL)
-        linear(session)
+        saved_points = _ids(session.safe_points())
         await session.submit(request_id="r1", content="hi")
         await asyncio.wait_for(pending.started.wait(), 1)
+        committed = self._lines(session)
         await self._assert_code("rewind-busy", 409, session.rewind,
-                                operation_id="op1", point_id="pn4",
-                                expected_head=self._head())
-        self.assertEqual(session.safe_points()["items"], [])
+                                operation_id="op1", point_id=saved_points[-1],
+                                expected_head=self._head(session))
+        self.assertEqual(self._lines(session), committed, "忙时拒绝不写日志")
+        self.assertEqual(_ids(session.safe_points()), saved_points,
+                         "在途轮仍列旧点且不新增安全点")
         await session.cancel()
         # 取消终态归 turn;input 只保留它被纳入时的投递态。
         turn_key = "turn:" + session.journal.records["input:r1"]["turnId"]
         self.assertEqual(session.journal.records[turn_key]["status"], "cancelled")
-        receipt = session.rewind(operation_id="op1", point_id="pn4",
-                                 expected_head=self._head())
+        receipt = session.rewind(operation_id="op1", point_id=saved_points[-1],
+                                 expected_head=self._head(session))
         self.assertTrue(receipt["created"], "收尾后可重新请求")
 
-    async def test_a_closing_session_lists_no_points(self):
+    async def test_a_closing_session_keeps_its_persisted_points(self):
         pending = PendingProtocol()
         server = self._server(protocol=pending)
         session = server.create_session(channel="chat", session_id=str(uuid4()),
                                        principal=PRINCIPAL)
-        linear(session)
+        saved_points = _ids(session.safe_points())
         await session.submit(request_id="r1", content="hi")
         await asyncio.wait_for(pending.started.wait(), 1)
+        saved_points = _ids(session.safe_points())
         until = session.safe_points()["untilCommit"]
         closing = asyncio.create_task(session.close())
         await asyncio.sleep(0.01)
-        self.assertEqual(session.safe_points()["items"], [], "关闭不是收尾")
+        self.assertEqual(_ids(session.safe_points()), saved_points,
+                         "关闭期间保留已持久点")
+        committed = self._lines(session)
         await self._assert_code("rewind-busy", 409, session.rewind,
-                                operation_id="op1", point_id="pn4",
-                                expected_head=self._head())
+                                operation_id="op1", point_id=saved_points[-1],
+                                expected_head=self._head(session))
+        self.assertEqual(self._lines(session), committed, "忙时拒绝不写日志")
         self.assertEqual(session.safe_points()["untilCommit"], until,
                          "关闭不新增提交")
         pending.release.set()
@@ -716,9 +796,12 @@ class OpenWorkTests(TimelineCommandTestCase):
         session = self._server().create_session(channel="chat",
                                                session_id=str(uuid4()),
                                                principal=PRINCIPAL)
-        linear(session)
         await (await session.submit(request_id="r1", content="hi")).wait()
-        self.assertEqual(_ids(session.safe_points()), ["pn1", "pn2", "pn3", "pn4"])
+        page = session.safe_points()
+        self.assertEqual(len(page["items"]), 2)
+        self.assertEqual(page["items"][0]["kind"], "interactive-start")
+        self.assertEqual(page["items"][-1]["kind"], "interactive-turn")
+        self.assertEqual(page["items"][-1]["nodeId"], page["branch"]["head"])
         self.assertEqual(branches.open_work(session)["closing"], False)
         release = asyncio.Event()
 
@@ -730,11 +813,12 @@ class OpenWorkTests(TimelineCommandTestCase):
             closing = asyncio.create_task(session.close())
             await asyncio.sleep(0.01)
             self.assertEqual(branches.open_work(session)["closing"], True)
-            self.assertEqual(session.safe_points()["items"], [],
-                             "只有关闭这一条,也足以不给出点")
+            self.assertEqual(_ids(session.safe_points()), _ids(page),
+                             "单独 closing 不隐藏已有点或新增安全点")
             await self._assert_code("rewind-busy", 409, session.rewind,
-                                    operation_id="op1", point_id="pn4",
-                                    expected_head=self._head())
+                                    operation_id="op1",
+                                    point_id=page["items"][-1]["pointId"],
+                                    expected_head=self._head(session))
             release.set()
             await asyncio.wait_for(closing, 5)
         self.server = None
@@ -851,8 +935,15 @@ class RewindInterruptionTests(TimelineCommandTestCase):
     """A failed write publishes nothing; a complete one replays its receipt."""
 
     def _session(self):
+        """Continue the real creation root, so reopening keeps its conversation.
+
+        The created root batch owns the main conversation; a chain that starts
+        at a detached node would lose it in the fixed branch snapshot and a
+        reopen would report the session as damaged.
+        """
         session = self._create()
-        linear(session)
+        root = session.journal.records["current"]["head"]
+        grow(session, branch_id="b1", steps=4, base_node=root)
         return session
 
     async def test_a_failed_write_publishes_no_switch(self):

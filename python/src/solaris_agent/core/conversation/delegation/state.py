@@ -1,7 +1,7 @@
 """Session-side delegation state: the conversation index and its snapshots."""
 
 from ....errors import ServiceError
-from ..main import RECORD_KEY, read_messages
+from ..main import RECORD_KEY
 from . import specs
 
 CHILD_PREFIX = "conversation:child:"
@@ -27,40 +27,53 @@ def specs_for(session, generation=0):
 
 
 def conversations(session) -> dict:
-    """Index every conversation of the session by its journal record key."""
+    """Index only conversations reachable from one fixed selected path.
+
+    The carriers retain full physical state for allocation. Entries expose the
+    selected historical version instead, so an old child id cannot address a
+    sibling branch's material or borrow its latest status.
+    """
+    view = session._history_snapshot()
     index = {}
     if session.interactive:
-        index[RECORD_KEY] = _main_entry(session)
-    if session.kind in ("workflow", "loop") and session._workflow is not None:
-        for key, entry in session._workflow["investigations"].items():
-            index[entry["conversationKey"]] = \
-                _investigation_entry(session, key, entry)
-    for carrier in session._children.values():
-        index[carrier.key] = _child_entry(carrier)
+        index[RECORD_KEY] = _main_entry(session, view)
+    workflow = view.records.get("workflow")
+    if session.kind in ("workflow", "loop") and workflow is not None:
+        for key, entry in workflow["investigations"].items():
+            index[entry["conversationKey"]] = _investigation_entry(
+                session, key, entry, view)
+    for key, record in view.records.items():
+        if key.startswith(CHILD_PREFIX):
+            carrier = session._children.get(key)
+            if carrier is None:
+                raise ServiceError("corrupt-session", 503)
+            index[key] = _child_entry(carrier, record)
+    for key, entry in index.items():
+        entry["messages"] = session._history_messages(view, key)
+        entry["snapshot"] = view
     return index
 
 
-def _main_entry(session) -> dict:
-    status, turn_id = _main_status(session)
+def _main_entry(session, view) -> dict:
+    status, turn_id = _main_status(view.records)
+    conversation = view.records.get(RECORD_KEY)
+    if not isinstance(conversation, dict):
+        raise ServiceError("corrupt-session", 503)
     return {"key": RECORD_KEY,
-            "conversationId": session.conversation["conversationId"],
+            "conversationId": conversation["conversationId"],
             "generation": 0, "status": status, "turn_id": turn_id,
-            "messages": session._messages,
             "carrier": session if session._active is not None else None,
             "source": session.channel, "entry": session.model_entry,
             "provider": session.provider, "parent": None}
 
 
-def _main_status(session) -> tuple:
-    """The main conversation's status and the turn it is bound to.
-
-    Only a turn an input is bound to belongs to the main conversation; a
-    blocked turn is still working (it holds the slot) and the latest closed
-    main turn states the outcome once the conversation is idle.
-    """
+def _main_status(records) -> tuple:
+    """The selected snapshot's main status; child turns never own it."""
     latest = None
-    for record in session._inputs.values():
-        turn = session._turns.get(record.get("turnId"))
+    for key, record in records.items():
+        if not key.startswith("input:"):
+            continue
+        turn = records.get("turn:" + record.get("turnId", ""))
         if turn is None:
             continue
         if turn["status"] in ("running", "blocked"):
@@ -71,14 +84,14 @@ def _main_status(session) -> tuple:
     return WORKING, None
 
 
-def _investigation_entry(session, key, entry) -> dict:
+def _investigation_entry(session, key, entry, view) -> dict:
     record_key = entry["conversationKey"]
-    conversation = session.journal.records.get(record_key)
+    conversation = view.records.get(record_key)
     if not isinstance(conversation, dict):
         raise ServiceError("corrupt-session", 503)
     carrier = session._investigations.get(record_key)
     status = entry["status"]
-    if status == WORKING or status == "active":
+    if status in (WORKING, "active"):
         shown = WORKING
     elif status == "failed" and entry.get("code") == "cancelled":
         shown = "cancelled"
@@ -86,22 +99,19 @@ def _investigation_entry(session, key, entry) -> dict:
         shown = status
     configuration, model_entry, provider, _tools = \
         session.configuration(conversation["configuration"])
-    messages = carrier.history() if carrier is not None \
-        else read_messages(session.journal.records, conversation)
     return {"key": record_key,
             "conversationId": conversation["conversationId"],
             "generation": 0, "status": shown,
-            "turn_id": conversation.get("turnId"), "messages": messages,
+            "turn_id": conversation.get("turnId"),
             "carrier": carrier, "source": configuration, "entry": model_entry,
             "provider": provider, "parent": None}
 
 
-def _child_entry(carrier) -> dict:
-    record = carrier.conversation
+def _child_entry(carrier, record) -> dict:
     return {"key": record["key"], "conversationId": record["conversationId"],
             "generation": record["generation"],
             "status": record.get("status", WORKING),
-            "turn_id": record["turnId"], "messages": carrier._messages,
+            "turn_id": record["turnId"],
             "carrier": carrier, "source": carrier.configuration,
             "entry": carrier.entry, "provider": carrier.provider,
             "parent": record["parent"]["conversationKey"]}
@@ -192,7 +202,7 @@ def suspended_wait(session, carrier, turn_id):
     every other coordination call commits its receipt in one batch, so the
     last tool-batch message holding a running observe is the wait position.
     """
-    for message in reversed(carrier.history()):
+    for message in reversed(carrier._messages):
         if message.get("turnId") != turn_id or message.get("role") != "assistant":
             continue
         if not message.get("toolCalls"):

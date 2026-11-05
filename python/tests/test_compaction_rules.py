@@ -32,7 +32,7 @@ def _messages() -> list:
     Turns t1 and t2 are terminal; t3 is the current input whose assistant
     message declares `p2` and has no receipt yet, so a cut must stop before it.
     """
-    return [
+    return [dict(message, index=index) for index, message in enumerate([
         {"role": "system", "content": "prefix", "index": 0},
         {"role": "user", "content": "first task", "turnId": "t1", "index": 1},
         _assistant("t1"),
@@ -41,7 +41,7 @@ def _messages() -> list:
         _tool("t2", "p1", "r1"),
         {"role": "user", "content": "current input", "turnId": "t3", "index": 6},
         _assistant("t3", calls=[("p2", "r2")]),
-    ]
+    ])]
 
 
 SETTLED = {"t1", "t2"}
@@ -51,7 +51,8 @@ def _range(**overrides):
     """The design's closed range over `_messages`, scanned with a small tail."""
     arguments = {"keep_recent": 1, "closed_turns": SETTLED}
     arguments.update(overrides)
-    messages = arguments.pop("messages", _messages())
+    messages = [dict(message, index=index) for index, message in
+                enumerate(arguments.pop("messages", _messages()))]
     conversation = arguments.pop("conversation_id", CONVERSATION)
     return compaction.closed_range(messages, conversation, **arguments)
 

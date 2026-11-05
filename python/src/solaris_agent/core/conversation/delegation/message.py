@@ -43,7 +43,7 @@ def consume(session, carrier, turn_id) -> bool:
     batch = []
     if not inbox.claim(batch, carrier.conversation, marks, entries):
         return False
-    carrier.journal.append(batch)
+    carrier.append(batch)
     carrier.apply_batch(batch)
     return True
 
@@ -124,7 +124,10 @@ async def _ask(session, carrier, record, prepared) -> dict:
     target = state.require_same_tree(session, carrier,
                                      prepared["conversationId"], allow_self=False)
     require_material_read(carrier)
-    messages = [*closed_history(target),
+    closed = closed_history(target)
+    history = session._history_context(target["key"], view=target["snapshot"],
+                                       through_index=closed[-1]["index"])
+    messages = [*history.messages,
                 {"role": "system", "content": ASK_INSTRUCTION},
                 {"role": "user", "content": prepared["content"]}]
     origin, owner = request_attribution(carrier.channel.kind, record,
@@ -132,7 +135,7 @@ async def _ask(session, carrier, record, prepared) -> dict:
     request_ref, request = build_request(target["source"], target["entry"],
                                          messages, origin=origin,
                                          purpose="ask", owner=owner)
-    carrier.journal.append([{"id": "request:" + request_ref, "value": request}])
+    carrier.append([{"id": "request:" + request_ref, "value": request}])
     carrier.check("execute")
     secret = resolve_secret(target["provider"], carrier)
     if exceeds_context(request, target["entry"]):

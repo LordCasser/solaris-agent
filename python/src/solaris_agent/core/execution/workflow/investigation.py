@@ -49,13 +49,18 @@ class Investigation:
         self.authorize = session.authorize
         self.resolve_credential = session.resolve_credential
         self._calls = session._calls
+        self.append = session.append
         self.apply_batch = session.apply_batch
         self.check = session.check
         self.record_attempt = session.record_attempt
 
+    def _history_context(self):
+        """The current path's authorized projection of this conversation."""
+        return self.session._history_context(self.record_key)
+
     def history(self) -> list:
-        """The committed physical message list of this conversation."""
-        return self._messages
+        """The model history of this isolated conversation on the selected path."""
+        return self._history_context().messages
 
 
 def prefix_text(configuration) -> str:
@@ -89,7 +94,7 @@ def create(session, record, key, name, material) -> Investigation:
     carrier = Investigation(session, key, record_key, configuration, entry, provider,
                             tools, turn_id, conversation, [])
     session._investigations[record_key] = carrier
-    session.journal.append(batch)
+    session.append(batch)
     session.apply_batch(batch)
     return carrier
 
@@ -117,7 +122,7 @@ def commit_candidate(session, carrier, candidate, extra) -> bool:
     workflow = checkpoint.with_investigation(session._workflow, carrier.key, entry)
     batch = [*extra, {"id": "turn:" + carrier.turn_id, "value": turn},
              {"id": checkpoint.WORKFLOW_KEY, "value": workflow}]
-    session.journal.append(batch)
+    session.append(batch)
     session.apply_batch(batch)
     delegation.wait_graph.notify(session)
     return True
@@ -130,7 +135,7 @@ def remember_plain_text(carrier, result) -> None:
     append_messages(batch, carrier.conversation, [
         {"role": "assistant", "content": text, "turnId": carrier.turn_id},
         {"role": "user", "content": tool_end.FEEDBACK, "turnId": carrier.turn_id}])
-    carrier.journal.append(batch)
+    carrier.append(batch)
     carrier.apply_batch(batch)
 
 
@@ -159,7 +164,7 @@ async def drive(session, submission, record, carrier) -> dict:
             return discard_late()
         if not await delegation.wait_graph.ready_to_finish(
                 session, carrier, carrier.turn_id, record):
-            carrier.journal.append(extra)
+            carrier.append(extra)
             carrier.apply_batch(extra)
             return True
         if not commit_candidate(session, carrier, output, extra):
@@ -194,17 +199,32 @@ async def drive(session, submission, record, carrier) -> dict:
 def take_model_call(carrier) -> None:
     """Charge one model round against a declared `maxModelCalls` ceiling.
 
-    The count is this investigation's own committed assistant messages, so it
-    is the same before and after a restart instead of resetting with an
-    in-memory counter. A workflow declaring no ceiling stays unbounded; a
-    declared one ends the investigation rather than letting the missing-`end`
-    correction cycle, or a loop where `end` is never authorized, run forever.
+    Ordinary investigations count committed assistant messages. A continued
+    investigation counts its original answer attempts across replacement
+    recovery turns, including dispatched attempts whose outcome was lost.
+    An undeclared ceiling stays unbounded; a declared one ends the missing-end
+    correction loop when this logical investigation has spent its allowance.
     """
     ceiling = carrier.channel.limits.get("maxModelCalls")
     if ceiling is None:
         return
-    if sum(1 for message in carrier.history()
-           if message.get("role") == "assistant") >= ceiling:
+    record = carrier.session._inputs.get(
+        carrier.session._turns[carrier.turn_id]["requestId"], {})
+    if "continuation" in record:
+        records = carrier.journal.records
+        turns = checkpoint.investigation_turns(
+            records, carrier.record_key, carrier.turn_id)
+        requests = {key[len("request:"):] for key, request in records.items()
+                    if key.startswith("request:")
+                    and request.get("origin") == "investigation"
+                    and request.get("purpose") == "answer"
+                    and request.get("owner", {}).get("turnId") in turns}
+        used = sum(1 for key in records if key.startswith("attempt:")
+                   and key[len("attempt:"):].rsplit(":", 1)[0] in requests)
+    else:
+        used = sum(1 for message in carrier._messages
+                   if message.get("role") == "assistant")
+    if used >= ceiling:
         raise ServiceError("model-limit")
 
 
