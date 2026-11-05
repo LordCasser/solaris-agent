@@ -86,6 +86,9 @@ export type DelegationPort = {
   readonly main: MainAdapter | null;
   /** The workflow investigations of this session, as tree entries. */
   investigations?(): readonly ConversationEntry[];
+  /** Fixed-path history consumption; live carriers still own execution and indices. */
+  historyConversations(entries: ReadonlyMap<string, ConversationEntry>): ReadonlyMap<string, ConversationEntry>;
+  readHistory(conversationKey: string): readonly ConversationMessage[];
   check(action: 'read' | 'execute'): void;
   toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null;
   secretFor(provider: Provider): string;
@@ -235,7 +238,7 @@ function rootKey(state: DelegationState, entry: ConversationEntry): string {
 
 /** Resolve one observable target inside the caller's own conversation tree. */
 export function requireSameTree(state: DelegationState, caller: Caller, conversationId: string, allowSelf: boolean): ConversationEntry {
-  const index = conversations(state);
+  const index = state.port.historyConversations(conversations(state));
   const callerEntry = entryById(index, caller.conversationId);
   const target = entryById(index, conversationId);
   if (callerEntry === undefined || target === undefined) throw new ServiceError('conversation-forbidden', 403);

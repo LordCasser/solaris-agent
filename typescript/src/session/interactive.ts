@@ -1,10 +1,11 @@
 /** Interactive sessions: main conversation admission, FIFO queue and turn commits. */
-import { loadMessages, parseMessage, PREFIX_INDEX } from '../core/conversation/conversation.js';
+import { CONVERSATION_KEY, loadMessages, parseMessage } from '../core/conversation/conversation.js';
 import type { ConversationMessage } from '../core/conversation/conversation.js';
+import { deliver } from '../core/conversation/inbox.js';
 import { loadTurns, open, parseTurn, terminalTurn, turnChange } from '../core/conversation/turn.js';
 import type { TurnOutcome, TurnRecord } from '../core/conversation/turn.js';
-import { messagePage, turnView } from '../core/surface/views.js';
-import type { MessagePage, SubmissionResult } from '../core/surface/views.js';
+import { turnView } from '../core/surface/views.js';
+import type { SubmissionResult } from '../core/surface/views.js';
 import { artifactsDirOf } from '../core/tool/evidence.js';
 import { runTurn } from '../core/execution/interactive/turn.js';
 import type { TurnContext } from '../core/execution/interactive/turn.js';
@@ -18,11 +19,14 @@ import { ServiceError } from '../errors/serviceError.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { attemptKey } from '../records/attempt.js';
 import type { Change } from '../storage/journal.js';
+import type { PointKind } from '../records/timeline.js';
 import { newRef } from '../util/ids.js';
 import { isJsonObject } from '../util/json.js';
 import { deadlineAfter, expired, now } from '../util/time.js';
 import { resolveSecret } from './credential.js';
 import { validateInput } from './input.js';
+import { assertAdmissionBranch, currentBranch } from './branchAdmission.js';
+import { requireCurrentBranch } from './branchControl.js';
 import type { Caller, DelegationState } from '../core/conversation/delegation/state.js';
 import { suspendedCall } from '../core/conversation/delegation/state.js';
 import { stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
@@ -34,9 +38,8 @@ import { offer } from '../core/conversation/delegation/specs.js';
 import type { QueueChoice, Session, StopRecord } from './session.js';
 import { stopWaitMs } from './session.js';
 import { Submission } from './submission.js';
-
-const DEFAULT_PAGE = 50;
-const MAX_PAGE = 200;
+import { captureHistory, checkedMessages, messages, readHistory } from './history.js';
+import type { MessagePage, MessageQuery } from './history.js';
 
 /** Delivery state of one accepted input; the turn record owns what happened to it.
 
@@ -46,6 +49,8 @@ const MAX_PAGE = 200;
 export type InteractiveInput = {
   requestId: string;
   content: string;
+  /** Fixed at acceptance, including while queued and after promotion. */
+  branchId: string;
   status: 'queued' | 'included' | 'discarded';
   acceptedAt: string;
   turnId?: string;
@@ -66,6 +71,7 @@ function corrupt(): ServiceError {
 function parseInput(requestId: string, value: unknown): InteractiveInput {
   if (!isJsonObject(value) || value.requestId !== requestId) throw corrupt();
   if (typeof value.content !== 'string' || typeof value.acceptedAt !== 'string') throw corrupt();
+  if (value.branchId !== undefined && (typeof value.branchId !== 'string' || value.branchId === '')) throw corrupt();
   const status = value.status;
   if (status !== 'queued' && status !== 'included' && status !== 'discarded') throw corrupt();
   return value as InteractiveInput;
@@ -200,20 +206,30 @@ export class InteractiveSession {
       The admission batch commits before the Submission is registered, so a
       rejected write leaves no dead handle behind and a retry re-runs
       admission instead of returning an answer that can never arrive. */
-  async submit(requestId: string, content: string): Promise<Submission> {
+  async submit(requestId: string, content: string, branchId?: string): Promise<Submission> {
     const existing = this.session.submissions.get(requestId);
-    if (existing !== undefined) return existing;
-    validateInput(requestId, content);
-    const accepted = this.accepted(requestId, content);
-    const draft: Draft = { changes: [], nextIndex: this.history.length };
-    // A busy conversation, or an older queued input taking the slot, queues this one.
-    if (this.active !== null || startNext(this, draft)) draft.changes.push(inputChange(accepted));
-    else startTurn(draft, accepted);
-    this.commit(draft.changes);
+    if (existing !== undefined) {
+      this.session.check('read');
+      return existing;
+    }
+    const delivery = deliver('next-turn', () => {
+      validateInput(requestId, content);
+      return this.accepted(requestId, content, branchId);
+    }, () => {
+      // Admission adds no authorization; the original driver checks execution.
+    }, accepted => {
+      const draft: Draft = { changes: [], nextIndex: this.history.length };
+      // A busy conversation, or an older queued input taking the slot, queues this one.
+      if (this.active !== null || startNext(this, draft)) draft.changes.push(inputChange(accepted));
+      else startTurn(draft, accepted);
+      return { changes: draft.changes, record: accepted };
+    });
+    assertAdmissionBranch('interactive', this.session.journal.records, delivery.record.branchId);
+    this.commit(delivery.changes);
     const submission = new Submission(requestId);
     this.session.submissions.set(requestId, submission);
     this.publish();
-    this.launch();
+    if (delivery.wakeup) this.launch();
     return submission;
   }
 
@@ -224,14 +240,18 @@ export class InteractiveSession {
       main-conversation membership criterion the read paths already use. An
       unknown id is the same `nothing-to-cancel` a session-wide cancel raises,
       and a named turn that already closed reports its original outcome
-      read-only, so a lost cancel reply can be retried without reaching a later
-      turn. `queue` is the caller's already-resolved disposal choice, so this
-      entry never re-applies a default of its own. */
-  async cancel(turnId: string | undefined, queue: QueueChoice): Promise<SubmissionResult> {
+      read-only when its original input branch matches the captured target,
+      even after that branch freezes. A mutable target must still be current
+      when the stop batch commits. `queue` is the caller's already-resolved
+      disposal choice, so this entry never re-applies a default of its own. */
+  async cancel(turnId: string | undefined, queue: QueueChoice, branchId = currentBranch(this.session.journal.records)): Promise<SubmissionResult> {
     this.session.check('cancel');
-    if (turnId === undefined) return this.stop(this.openTurn(), queue);
-    const turn = this.turnTarget(turnId);
-    if (open(turn)) return this.stop(turn, queue);
+    if (turnId === undefined) {
+      requireCurrentBranch(this.session.journal.records, branchId);
+      return this.stop(this.turnTarget(this.openTurn().turnId, branchId), queue, branchId);
+    }
+    const turn = this.turnTarget(turnId, branchId);
+    if (open(turn)) return this.stop(turn, queue, branchId);
     return this.closedView(turn);
   }
 
@@ -254,9 +274,10 @@ export class InteractiveSession {
       Input records belong to this conversation alone: a child or investigation
       turn is addressed by its own conversation record and never enters this
       table, so requiring a bound input is what keeps a named cancel inside the
-      main conversation. A turn id no input names is `nothing-to-cancel`. */
-  private turnTarget(turnId: string): TurnRecord {
-    const bound = [...this.inputs.values()].some(input => input.turnId === turnId);
+      main conversation. A turn id no input names, or whose original branch
+      differs from the target, is `nothing-to-cancel`. */
+  private turnTarget(turnId: string, branchId?: string): TurnRecord {
+    const bound = [...this.inputs.values()].some(input => input.turnId === turnId && (branchId === undefined || input.branchId === branchId));
     const turn = bound ? this.turns.get(turnId) : undefined;
     if (turn === undefined) throw new ServiceError('nothing-to-cancel', 409);
     return turn;
@@ -275,9 +296,9 @@ export class InteractiveSession {
       commit (`stageStop` + `commitStop`), so a crash cannot leave a stop that
       dropped a queue it asked to keep. `settleStop` then waits for the
       abandoned driver within a bound and starts the next head last. */
-  private async stop(turn: TurnRecord, queue: QueueChoice): Promise<SubmissionResult> {
+  private async stop(turn: TurnRecord, queue: QueueChoice, branchId: string): Promise<SubmissionResult> {
     const { changes, stop } = this.stageStop(turn, queue);
-    this.commitStop(changes, stop);
+    this.commitStop(changes, stop, branchId);
     await this.settleStop(turn);
     return { status: 'cancelled' };
   }
@@ -290,27 +311,32 @@ export class InteractiveSession {
       which is why nothing here needs to roll back, while a caller that
       committed twice would have to undo its first write on failure.
 
-      `turnId` and `queue` are the caller's already-resolved parameters, exactly
-      as `cancel` reads them, and the input is already authorized and validated
-      by the entry. An idle conversation — no target, or the named turn already
-      closed — has nothing to interrupt, so the call degrades to a plain
-      admission through `submit`. It writes no stop record: a decision with
-      nothing to stop would claim a stop that never happened and make the
-      late-result guards reject the new input's own result.
+      `turnId`, `queue` and the captured branch are the caller's resolved
+      parameters; the input is already authorized and validated by the entry.
+      Only this branch's open main turn is a default target. An idle
+      conversation, including a named closed turn, uses plain admission with
+      that same branch; a new input never uses cancel's frozen-receipt exception.
+      No stop record is written when there is nothing to interrupt.
 
       The discard cascade runs over the queue this commit leaves behind and is
       told to keep this very admission: the instruction is admitted for the next
       turn, so only the inputs queued before the decision may be dropped. The
       new input is then started by the promotion that closes the stop, which is
       why where it lands stays the delivery layer's decision. */
-  async interruptAndSend(requestId: string, content: string, turnId: string | undefined, queue: QueueChoice): Promise<Submission> {
-    const target = turnId === undefined ? this.openTurnOrNull() : this.turnTarget(turnId);
-    if (target === null || !open(target)) return this.submit(requestId, content);
-    const admitted = this.accepted(requestId, content);
+  async interruptAndSend(requestId: string, content: string, turnId: string | undefined, queue: QueueChoice, branchId: string): Promise<Submission> {
+    const target = turnId === undefined ? this.openTurnOrNull() : this.turnTarget(turnId, branchId);
+    if (target === null || !open(target) || this.inputs.get(target.requestId)?.branchId !== branchId) {
+      return this.submit(requestId, content, branchId);
+    }
+    const admitted = this.accepted(requestId, content, branchId);
     const { changes, stop } = this.stageStop(target, queue, [requestId], [admitted]);
-    // One append, not two: assembling has no `await`, so no other commit can
-    // slip between the admission and the decision it travels with.
-    this.commitStop([inputChange(admitted), ...changes], stop);
+    // Timestamp and host callbacks may synchronously reenter during staging.
+    const existing = this.session.submissions.get(requestId);
+    if (existing !== undefined) {
+      this.session.check('read');
+      return existing;
+    }
+    this.commitStop([inputChange(admitted), ...changes], stop, branchId);
     const submission = new Submission(requestId);
     this.session.submissions.set(requestId, submission);
     await this.settleStop(target);
@@ -344,11 +370,12 @@ export class InteractiveSession {
       The batch is the only durable half: adopting the decision for the
       late-result guards, releasing the reopened turn slot, waking the
       delegation tree and publishing the discarded waiters all mirror facts
-      already on disk. This takes no `await`, so a caller that merged an
-      admission into the batch cannot have another commit interleave between
-      assembling and appending it. */
-  private commitStop(changes: readonly Change[], stop: StopRecord): void {
-    this.commit(changes);
+      already on disk. Staging may invoke a synchronous timestamp callback,
+      so both cancellation and combined interruption recheck their captured
+      branch here, after every staged fact and immediately before append. */
+  private commitStop(changes: readonly Change[], stop: StopRecord, expectedBranch?: string): void {
+    requireCurrentBranch(this.session.journal.records, expectedBranch);
+    this.commit(changes, 'interactive-turn');
     this.session.adoptStop(stop);
     this.unfinished = null;
     if (this.session.delegation !== null) notify(this.session.delegation);
@@ -411,7 +438,7 @@ export class InteractiveSession {
       stageRunningClosures(draft.changes, this.history, this.session.journal.records, { requestId, turnId: turn.turnId }, this.history.length, 'result-unknown', 'the interrupted turn never confirmed this call');
     }
     this.stageClosures(draft.changes, turn, 'result-unknown');
-    this.commit(draft.changes);
+    this.commit(draft.changes, 'interactive-turn');
     if (delegation !== null) notify(delegation);
     this.publish();
     this.resumeQueue();
@@ -438,37 +465,22 @@ export class InteractiveSession {
     return started;
   }
 
-  /** Return one bounded page of public history, starting at a physical index. */
-  messages(options: { limit?: number; cursor?: number } = {}): MessagePage {
-    const limit = options.limit ?? DEFAULT_PAGE;
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PAGE) throw new ServiceError('invalid-limit');
-    const cursor = options.cursor ?? PREFIX_INDEX + 1;
-    if (!Number.isSafeInteger(cursor) || cursor <= PREFIX_INDEX || cursor > this.history.length) {
-      throw new ServiceError('invalid-cursor');
-    }
-    return messagePage(this.history, limit, cursor);
-  }
-
-  /** Project the session status: the open turn, else the queue, else the last turn. */
-  status(): string {
-    const turn = this.active === null ? undefined : this.turnOf(this.active);
-    if (turn !== undefined) return turn.status;
-    if (this.queue.length > 0) return 'queued';
-    const settled = [...this.turns.values()].at(-1);
-    return settled === undefined ? 'open' : settled.status;
+  /** Return one fixed branch page; the physical history still owns append indices. */
+  messages(options: MessageQuery = {}): MessagePage {
+    return messages(this.session, options);
   }
 
   /** Build the admission record; a declared timeout starts its deadline here. */
-  private accepted(requestId: string, content: string): InteractiveInput {
-    const record: InteractiveInput = { requestId, content, status: 'queued', acceptedAt: now() };
+  private accepted(requestId: string, content: string, branchId = currentBranch(this.session.journal.records)): InteractiveInput {
+    const record: InteractiveInput = { requestId, content, branchId, status: 'queued', acceptedAt: now() };
     const timeout = this.channel.limits.timeoutMs;
     if (timeout !== undefined) record.deadlineAt = deadlineAfter(timeout);
     return record;
   }
 
   /** Append one batch, then adopt it: the journal stays the only source of truth. */
-  private commit(changes: readonly Change[]): void {
-    this.session.journal.append(changes);
+  private commit(changes: readonly Change[], pointKind?: PointKind): void {
+    this.session.appendBusiness(changes, pointKind);
     this.adoptBatch(changes);
     this.session.delegation?.adopt(changes);
   }
@@ -556,11 +568,11 @@ export class InteractiveSession {
     } catch (error) {
       const code = error instanceof ServiceError ? error.code : 'internal-error';
       try {
-        this.settle(requestId, { status: 'failed', code });
+        this.settle(requestId, code === 'authorization-unavailable' ? { status: 'blocked', code } : { status: 'failed', code });
       } catch {
         // The terminal write failed: publish the same code in memory only, so
         // the waiter is released instead of the task rejecting unhandled.
-        submission.finish({ status: 'failed', code });
+        submission.finish(code === 'authorization-unavailable' ? { status: 'blocked', code } : { status: 'failed', code });
       }
     }
   }
@@ -576,7 +588,7 @@ export class InteractiveSession {
       model: session.model,
       provider: session.provider,
       protocol: session.protocol,
-      history: this.history,
+      get history() { return readHistory(session, captureHistory(session)); },
       tools: this.tools,
       toolChain: this.toolChain(requestId, turn),
       requestId,
@@ -586,7 +598,7 @@ export class InteractiveSession {
       resolveSecret: () => resolveSecret(session),
       recordAttempt: (requestRef, attempt) => this.recordAttempt(requestId, requestRef, attempt),
       stopUnknown: () => session.recordStopUnknown(),
-      persistRequest: (ref, record) => session.journal.append([{ id: `request:${ref}`, value: record }]),
+      persistRequest: (ref, record) => this.commit([{ id: `request:${ref}`, value: record }]),
       settle: outcome => this.settle(requestId, outcome),
     };
     if (delegation !== null && turn !== undefined) {
@@ -621,6 +633,7 @@ export class InteractiveSession {
       turnId: turn?.turnId ?? '',
       requestId,
       messages: () => this.history,
+      artifactMessages: () => checkedMessages(session, captureHistory(session), CONVERSATION_KEY),
       endValidate: this.endValidate(requestId),
       authorize: action => session.toolDecision(action.action, action.tool, action.sources),
       commit: changes => this.appendBatchFacts(requestId, changes),
@@ -713,7 +726,7 @@ export class InteractiveSession {
       if (!this.session.stopPreservesQueue(requestId, 'judged')) discardQueued(this, draft.changes, code);
       this.stageClosures(draft.changes, turn, code);
     }
-    this.commit(draft.changes);
+    this.commit(draft.changes, outcome.status === 'blocked' ? undefined : 'interactive-turn');
     if (this.session.delegation !== null) notify(this.session.delegation);
     this.publish();
     this.launch();

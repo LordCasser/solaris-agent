@@ -6,6 +6,7 @@
     recovery resumes from it. A loop round uses the same record shape and adds
     its ordinal plus the trusted schedule facts the round may read. */
 import { ServiceError } from '../errors/serviceError.js';
+import { isUuid } from '../util/ids.js';
 import { clone, isJsonObject } from '../util/json.js';
 
 /** Journal id of the one workflow record of a session. */
@@ -39,6 +40,8 @@ export type WorkflowRecord = {
   investigations: Record<string, InvestigationEntry>;
   requests: Record<string, RequestEntry>;
   revision: number;
+  /** A continuation's independent investigation namespace; inherited entries keep theirs. */
+  scope?: string;
   /** The ordinal of one loop round; a plain workflow has none. */
   round?: number;
   /** The trusted schedule of one loop round; a plain workflow has none. */
@@ -71,9 +74,9 @@ export function initialRecord(state: unknown, round?: number, schedule?: RoundSc
   return record;
 }
 
-/** The journal-id scope of one record: a loop round keeps its own namespace. */
+/** The namespace of new investigations: explicit continuation scope precedes loop round. */
 export function scopeOf(record: WorkflowRecord): string {
-  return record.round === undefined ? '' : `r${record.round}`;
+  return record.scope ?? (record.round === undefined ? '' : `r${record.round}`);
 }
 
 /** The journal id of one investigation conversation, scoped to its round. */
@@ -127,6 +130,7 @@ export function checkedRecord(value: unknown): WorkflowRecord {
   if (!('state' in value)) throw corrupt();
   if (!isJsonObject(value.saved) || !isJsonObject(value.investigations) || !isJsonObject(value.requests)) throw corrupt();
   if (!Number.isSafeInteger(value.revision) || (value.revision as number) < 0) throw corrupt();
+  if (value.scope !== undefined && !isUuid(value.scope)) throw corrupt();
   for (const entry of Object.values(value.investigations)) checkedEntry(entry);
   for (const entry of Object.values(value.requests)) checkedRequest(entry);
   checkedRound(value);

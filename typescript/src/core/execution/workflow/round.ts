@@ -7,6 +7,7 @@
     Failures map to the workflow's own terminal policy, so an investigation
     never decides the admitted input's status by itself. */
 import { ServiceError } from '../../../errors/serviceError.js';
+import { parseAttemptKey } from '../../../records/attempt.js';
 import type { ModelResult } from '../../../llm/types.js';
 import { expired } from '../../../util/time.js';
 import { isJsonObject } from '../../../util/json.js';
@@ -73,30 +74,45 @@ function rememberPlainText(port: WorkflowPort, carrier: Investigation, text: str
   ]);
 }
 
-/** Charge one model round against a declared `maxModelCalls` ceiling.
-
-    The count is this investigation's own committed assistant messages, so it
-    reads the same before and after a restart instead of resetting with an
-    in-memory counter. A channel that declares no ceiling stays unbounded; a
-    declared one ends the round instead of letting a missing-`end` correction
-    cycle, or a loop where `end` is never authorized, run forever. */
-function chargeModelCall(port: WorkflowPort, carrier: Investigation): void {
-  const ceiling = port.channel.limits.maxModelCalls;
-  if (ceiling === undefined) return;
-  if (carrier.messages.filter(message => message.role === 'assistant').length >= ceiling) {
-    throw new ServiceError('model-limit');
+/** Continuation answer attempts keep their budget across rebuilt turns of one scoped key. */
+function answerRequests(port: WorkflowPort, carrier: Investigation): Map<string, string> {
+  const requests = new Map<string, string>();
+  for (const [id, value] of port.records) {
+    if (!id.startsWith('request:') || !isJsonObject(value) || value.origin !== 'investigation' || value.purpose !== 'answer') continue;
+    const owner = value.owner;
+    if (!isJsonObject(owner) || owner.submissionId !== port.requestId || owner.conversationKey !== carrier.conversation.key || typeof owner.turnId !== 'string') continue;
+    requests.set(id.slice('request:'.length), owner.turnId);
   }
+  return requests;
 }
 
-/** How many tool calls this investigation's own turn already committed.
+/** Charge committed attempts, including pending/stop-unknown, for a continuation only. */
+function modelCalls(port: WorkflowPort, carrier: Investigation): number {
+  if (port.record().scope === undefined) return carrier.messages.filter(message => message.role === 'assistant').length;
+  const requests = answerRequests(port, carrier);
+  let used = 0;
+  for (const id of port.records.keys()) {
+    const attempt = parseAttemptKey(id);
+    if (attempt !== null && requests.has(attempt.requestRef)) used += 1;
+  }
+  return used;
+}
 
-    The count is read from committed call records, so it survives a restart
-    instead of resetting with an in-memory batch counter. */
+/** Refuse before freezing a request once this investigation used its accepted ceiling. */
+function chargeModelCall(port: WorkflowPort, carrier: Investigation): void {
+  const ceiling = port.channel.limits.maxModelCalls;
+  if (ceiling !== undefined && modelCalls(port, carrier) >= ceiling) throw new ServiceError('model-limit');
+}
+
+/** Count a continuation's original turns of this key; ordinary root/loop keep their turn rule. */
 function committedCalls(port: WorkflowPort, carrier: Investigation): number {
+  const turns = port.record().scope === undefined
+    ? new Set([carrier.conversation.turnId])
+    : new Set(answerRequests(port, carrier).values());
   let used = 0;
   for (const [id, value] of port.records) {
-    if (!id.startsWith('call:')) continue;
-    if (isJsonObject(value) && value.turnId === carrier.conversation.turnId) used += 1;
+    if (!id.startsWith('call:') || !isJsonObject(value)) continue;
+    if (turns.has(value.turnId as string) && (port.record().scope === undefined || value.requestId === port.requestId)) used += 1;
   }
   return used;
 }

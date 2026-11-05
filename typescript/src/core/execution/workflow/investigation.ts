@@ -169,6 +169,9 @@ export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (out
     requestId: port.requestId,
     conversationId: carrier.conversation.conversationId,
     messages: () => carrier.messages,
+    // One investigation carrier is its own physical history with no fork, so
+    // artifact ownership resolves against that same committed history.
+    artifactMessages: () => carrier.messages,
     authorize: action => port.toolDecision(action.action, action.tool, action.sources),
     // A call this batch already dispatched happened externally, so its record
     // and receipt persist even after the input settled: the stop decision

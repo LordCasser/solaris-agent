@@ -1,6 +1,7 @@
 /** Session: persistent admission, stop decisions, recovery, and the input lifecycle. */
+import { branchSessionView } from './branchView.js';
 import { sessionView, submissionView } from '../core/surface/views.js';
-import type { MessagePage, SessionView, SubmissionResult } from '../core/surface/views.js';
+import type { SessionView, SubmissionResult } from '../core/surface/views.js';
 import type { ToolAccess, ToolDefinition } from '../definitions/tool.js';
 import type { Channel } from '../definitions/channel.js';
 import type { LoopChannel } from '../definitions/loopChannel.js';
@@ -29,7 +30,10 @@ import { resolveSecret } from './credential.js';
 import { runGeneration } from './generation.js';
 import { runWorkflow } from '../core/execution/workflow/run.js';
 import { runLoop } from '../core/execution/loop/run.js';
+import { continueWorkflow } from './continuation.js';
 import { validateInput } from './input.js';
+import { assertAdmissionBranch, branchForSubmit } from './branchAdmission.js';
+import { captureControlBranch, requireCurrentBranch } from './branchControl.js';
 import { InteractiveSession } from './interactive.js';
 import { whenIdle } from './idle.js';
 import { LoopSession } from './loop.js';
@@ -37,7 +41,12 @@ import { SETTLED, TERMINAL } from './status.js';
 import { stageAdmission as stageWorkflowAdmission, WorkflowSession } from './workflow.js';
 import { Submission } from './submission.js';
 import { rewind as rewindBranch, safePoints as safePointPage } from './timeline.js';
-import type { RewindReceipt, RewindRequest, SafePointPage } from './timeline.js';
+import type { RewindReceipt, RewindRequest, SafePointPage, SafePointQuery } from './timeline.js';
+import { checkedTimeline, visible } from '../records/timeline.js';
+import type { PointKind } from '../records/timeline.js';
+import { decorateTimeline } from './timelineCommit.js';
+import { captureHistory, historyConversations, readHistory } from './history.js';
+import type { MessagePage, MessageQuery } from './history.js';
 
 export type Action = 'create' | 'execute' | 'read' | 'cancel' | 'rewind';
 
@@ -81,10 +90,10 @@ export function stopWaitMs(deadlineAt: string | undefined): number {
     before the parameter existed — already reads as the default `discard`. */
 export type StopRecord = { status: 'cancelled'; requestId?: string; requestedAt: string; queue?: 'preserve' };
 
-/** The two orthogonal parameters of one stop decision. */
+/** Scope and queue choice, with an optional target for branching kinds. */
 export type CancelScope = 'current-turn' | 'session';
 export type QueueChoice = 'discard' | 'preserve';
-export type CancelOptions = { scope?: CancelScope; queue?: QueueChoice };
+export type CancelOptions = { scope?: CancelScope; queue?: QueueChoice; branchId?: string };
 
 /** What produced a turn's terminal, which bounds how far the saved decision reaches.
 
@@ -123,19 +132,26 @@ export function cancelChoices(kind: Channel['kind'], options: CancelOptions = {}
     and `round` is the ordinal the round's conversations are scoped to. */
 export type RoundOrigin = { scheduledAt: string; source: string; round: number };
 
+export type WorkflowContinuation = { requestId: string; head: string };
+
 export type AcceptedInput = {
   requestId: string;
   content: string;
   status: 'accepted';
   acceptedAt: string;
   deadlineAt?: string;
+  /** The source input and fixed inherited head of an explicit continuation. */
+  continuation?: WorkflowContinuation;
+  /** The branch fixed by workflow admission; absent on generation/loop. */
+  branchId?: string;
 } & Partial<RoundOrigin>;
 
-export type TerminalInput =
+export type TerminalInput = (
   | { requestId: string; content: string; status: 'completed'; output: unknown; acceptedAt: string; completedAt: string; deadlineAt?: string }
   | { requestId: string; content: string; status: 'failed'; code: string; acceptedAt: string; failedAt: string; deadlineAt?: string }
   | { requestId: string; content: string; status: 'cancelled'; acceptedAt: string; cancelledAt: string; deadlineAt?: string }
-  | { requestId: string; content: string; status: 'blocked'; code: string; acceptedAt: string; blockedAt: string; deadlineAt?: string };
+  | { requestId: string; content: string; status: 'blocked'; code: string; acceptedAt: string; blockedAt: string; deadlineAt?: string }
+) & { branchId?: string; continuation?: WorkflowContinuation };
 
 export type InputRecord = (AcceptedInput | TerminalInput) & Partial<RoundOrigin>;
 
@@ -220,6 +236,11 @@ function validOrigin(record: Record<string, unknown>): boolean {
 function validInputRecord(record: unknown, requestId: string): boolean {
   if (!isJsonObject(record) || record.requestId !== requestId) return false;
   if (typeof record.content !== 'string') return false;
+  if (record.branchId !== undefined && (typeof record.branchId !== 'string' || record.branchId === '')) return false;
+  if (record.continuation !== undefined && (!isJsonObject(record.continuation)
+    || typeof record.continuation.requestId !== 'string' || record.continuation.requestId === ''
+    || typeof record.continuation.head !== 'string' || record.continuation.head === ''
+    || typeof record.branchId !== 'string')) return false;
   if (!INPUT_STATUSES.includes(record.status as string)) return false;
   if (!validOrigin(record)) return false;
   if (record.status === 'completed') return 'output' in record;
@@ -244,9 +265,11 @@ function closureCode(terminal: TerminalInput): string {
   return terminal.status;
 }
 
-/** The loop round facts of one input record, so a terminal keeps its origin. */
-function keepOrigin(record: InputRecord): Partial<RoundOrigin> {
-  const origin: Partial<RoundOrigin> = {};
+/** Keep the admission's branch and loop round facts on a replacement terminal. */
+function keepOrigin(record: InputRecord): Partial<RoundOrigin> & { branchId?: string; continuation?: WorkflowContinuation } {
+  const origin: Partial<RoundOrigin> & { branchId?: string; continuation?: WorkflowContinuation } = {};
+  if (record.branchId !== undefined) origin.branchId = record.branchId;
+  if (record.continuation !== undefined) origin.continuation = record.continuation;
   if (record.scheduledAt !== undefined) origin.scheduledAt = record.scheduledAt;
   if (record.source !== undefined) origin.source = record.source;
   if (record.round !== undefined) origin.round = record.round;
@@ -341,6 +364,8 @@ export class Session {
         source: () => ({ configuration: channel, model: session.model, provider: session.provider }),
       } : null,
       investigations: () => session.workflow?.delegationEntries() ?? [],
+      historyConversations: entries => historyConversations(session, entries),
+      readHistory: key => readHistory(session, captureHistory(session), key),
       check: action => this.check(action),
       toolDecision: (action, tool, sources) => this.toolDecision(action, tool, sources),
       secretFor: provider => this.secretFor(provider),
@@ -361,7 +386,7 @@ export class Session {
     }];
     if (channel.kind === 'interactive') init.push(...conversationInit(channel.instructions, createdAt));
     const session = new Session({ ...options, createdAt });
-    session.journal.append(init);
+    session.appendBusiness(init, channel.kind === 'interactive' ? 'interactive-start' : undefined);
     session.interactive?.adoptBatch(init);
     return session;
   }
@@ -390,7 +415,8 @@ export class Session {
       A loop session also adopts its schedule: the timer is derived from it,
       never from the order records happened to replay in. */
   private restoreWorkflowState(options: RestoreOptions): void {
-    this.workflowState().restore(options.journal.records.get(WORKFLOW_KEY));
+    const records = this.channel.kind === 'workflow' ? captureHistory(this).records : options.journal.records;
+    this.workflowState().restore(records.get(WORKFLOW_KEY));
     this.adoptInputs(options);
     this.loop?.restore(options.journal.records.get(LOOP_KEY));
     if (this.delegation !== null) adoptChildren(this.delegation);
@@ -408,15 +434,17 @@ export class Session {
       A loop session keeps every round addressable, so an interrupted round is
       recovered from its own record instead of the latest one standing in for
       it. At most one round can still hold a schedule, so the first unfinished
-      input is the one recovery resumes. */
+      input is the one recovery resumes. A workflow only selects inputs
+      admitted by its current branch; inherited accepted ancestors stay idle. */
   private adoptInput(requestId: string, record: unknown): void {
     if (!validInputRecord(record, requestId)) throw new ServiceError('corrupt-session', 503);
     const adopted = record as InputRecord;
     this.inputs.set(requestId, adopted);
-    this.inputRecord = adopted;
+    const currentInput = this.channel.kind !== 'workflow' || adopted.branchId === checkedTimeline(this.journal.records).current?.branchId;
+    if (currentInput) this.inputRecord = adopted;
     const submission = new Submission(requestId);
     if (SETTLED.includes(adopted.status)) submission.finish(submissionView(adopted));
-    else if (this.recovering === null) this.recovering = submission;
+    else if (currentInput && this.recovering === null) this.recovering = submission;
     this.submissions.set(requestId, submission);
   }
 
@@ -496,25 +524,41 @@ export class Session {
       commits the input, the first checkpoint and the schedule as one fact and
       runs the first round at once. Every later round is admitted by the
       service at its own fixed point, never by another external submit. */
-  async submit(requestId: string, content: string): Promise<Submission> {
-    const interactive = this.interactive;
-    if (interactive !== null) return interactive.submit(requestId, content);
+  async submit(requestId: string, content: string, options: { branchId?: string } = {}): Promise<Submission> {
     const existing = this.submissions.get(requestId);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      this.check('read');
+      return existing;
+    }
+    const branchId = branchForSubmit(this.channel.kind, this.journal.records, options);
+    const interactive = this.interactive;
+    if (interactive !== null) return interactive.submit(requestId, content, branchId);
     if (this.submissions.size > 0) throw new ServiceError('input-limit', 409);
     validateInput(requestId, content);
     const loop = this.loop;
     if (loop !== null) return loop.submit(requestId, content);
     const { changes, record } = this.stageAdmission(requestId, content);
-    this.admitChanges(changes, record);
+    const reentrant = this.submissions.get(requestId);
+    if (reentrant !== undefined) {
+      this.check('read');
+      return reentrant;
+    }
+    if (branchId !== undefined) record.branchId = branchId;
+    assertAdmissionBranch(this.channel.kind, this.journal.records, branchId);
+    this.admitChanges(changes, record, this.channel.kind === 'workflow' ? 'workflow-start' : undefined);
     const submission = this.registerSubmission(requestId);
     submission.attach(this.driveBinding(this.bindingFor(), submission, record, content, changes));
     return submission;
   }
 
+  /** Continue one selected rewind branch from its fixed workflow checkpoint. */
+  async continueWorkflow(requestId: string, options: { branchId: string }): Promise<Submission> {
+    return continueWorkflow(this, requestId, options);
+  }
+
   /** Commit one admission batch, then mirror it into the input projections. */
-  admitChanges(changes: readonly Change[], record: InputRecord): void {
-    this.journal.append(changes);
+  admitChanges(changes: readonly Change[], record: InputRecord, pointKind?: PointKind): void {
+    this.appendBusiness(changes, pointKind);
     this.inputRecord = record;
     this.inputs.set(record.requestId, record);
   }
@@ -526,7 +570,7 @@ export class Session {
     return submission;
   }
 
-  /** Drive one admitted loop round through the workflow strategy. */
+  /** Drive one admitted continuation or loop round through the original workflow strategy. */
   launchWorkflowRound(submission: Submission, record: InputRecord, changes: readonly Change[]): void {
     submission.attach(this.driveBinding(this.channel, submission, record, record.content, changes));
   }
@@ -558,37 +602,52 @@ export class Session {
     return record;
   }
 
-  /** Return the minimal read-only session summary.
+  /** Return the current channel summary without advancing or restoring execution.
 
-      A loop session also projects its schedule: the round count, the next
-      fixed point, and whether the schedule is stopped or blocked. The
-      projection never carries round content. */
+      Interactive/workflow summaries derive status, branch and activity from
+      the current branch's own inputs and main turns. The generation/loop view
+      keeps its existing input status and optional schedule projection. */
   view(): SessionView {
     this.check('read');
-    const interactive = this.interactive;
-    if (interactive !== null) {
-      return sessionView(this.sessionId, this.channel.name, this.channel.kind, interactive.status(), this.createdAt);
+    const kind = this.channel.kind;
+    if (kind === 'interactive' || kind === 'workflow') {
+      const timeline = checkedTimeline(this.journal.records);
+      const current = timeline.current;
+      let records: ReadonlyMap<string, unknown> = new Map();
+      if (current !== null) {
+        const path = visible(timeline, current.branchId);
+        if (path === null) throw new ServiceError('corrupt-session', 503);
+        records = this.journal.snapshot({ ...(path.seqs === null ? {} : { seqs: path.seqs }), untilSeq: this.journal.seq });
+      }
+      const branch = current === null ? null : { branchId: current.branchId, head: current.head };
+      const summary = branchSessionView(records, kind, branch);
+      const view = sessionView(this.sessionId, this.channel.name, kind, summary.status, this.createdAt);
+      view.branch = summary.branch;
+      view.active = summary.active;
+      return view;
     }
     const status = this.inputRecord === null ? 'open' : this.inputRecord.status;
-    return sessionView(this.sessionId, this.channel.name, this.channel.kind, status, this.createdAt, this.loop?.view());
+    return sessionView(this.sessionId, this.channel.name, kind, status, this.createdAt, this.loop?.view());
   }
 
   /** Return one bounded page of interactive history; other kinds keep no public history. */
-  messages(options: { limit?: number; cursor?: number } = {}): MessagePage {
-    this.check('read');
+  messages(options: MessageQuery = {}): MessagePage {
     const interactive = this.interactive;
-    if (interactive === null) throw new ServiceError('unsupported-capability');
+    if (interactive === null) {
+      this.check('read');
+      throw new ServiceError('unsupported-capability');
+    }
     return interactive.messages(options);
   }
 
-  /** List the points where this session may safely fork, on one branch path.
+  /** List persisted fork points from one fixed branch snapshot.
 
-      A read: it authorizes, takes one snapshot of the committed timeline and
-      the runtime counts, and answers from them without writing anything. The
-      branch defaults to `current`; a frozen branch stays readable by name.
-      Only `interactive` and `workflow` can fork, so other kinds refuse by kind
-      before anything is read (design-f9 §六). */
-  safePoints(options: { branch?: string; cursor?: number; limit?: number } = {}): SafePointPage {
+      Each page captures its branch, head, physical upper bound and point
+      records before checking current read authorization. A later busy turn or
+      close does not erase an already committed point; `rewind` still refuses
+      while current work is open. The string cursor binds the snapshot and the
+      next point ordinal. */
+  safePoints(options: SafePointQuery = {}): SafePointPage {
     return safePointPage(this, options);
   }
 
@@ -643,7 +702,7 @@ export class Session {
   recordStopUnknown(): void {
     const pending = pendingAttemptOf(this.journal.records);
     if (pending === null) return;
-    this.journal.append([{ id: pending.id, value: stoppedUnknownAttempt(pending.value) }]);
+    this.appendBusiness([{ id: pending.id, value: stoppedUnknownAttempt(pending.value) }]);
   }
 
   /** Remember one just-persisted stop decision. */
@@ -722,12 +781,16 @@ export class Session {
       resolved once here, so each target kind receives the reading it can act
       on and nowhere re-applies a default. Resolution precedes the target
       path's own `cancel` authorization check; nothing is written before that
-      check, and only an unknown enum value is refused ahead of it. */
+      check. Interactive/workflow capture their explicit branch or current
+      before authorization, then recheck it at the original stop append. A
+      closed exact turn may return its original receipt on a frozen branch;
+      every mutable target stays bound to the captured current branch. */
   async cancel(turnId?: string, options: CancelOptions = {}): Promise<SubmissionResult> {
     const { scope, queue } = cancelChoices(this.channel.kind, options);
+    const branchId = captureControlBranch(this.channel.kind, this.journal.records, options);
     const interactive = this.interactive;
-    if (interactive !== null) return interactive.cancel(turnId, queue);
-    if (turnId === undefined) return this.cancelSingle(scope);
+    if (interactive !== null) return interactive.cancel(turnId, queue, branchId);
+    if (turnId === undefined) return this.cancelSingle(scope, branchId);
     this.check('cancel');
     throw new ServiceError('nothing-to-cancel', 409);
   }
@@ -741,24 +804,29 @@ export class Session {
       returns the original handle and stops nothing else, because a second
       decision would address whichever turn happens to be open by then.
 
-      Authorization comes first, before the replay short-circuit and before the
-      idle fallback: this is a control operation, and a denied stop must never
-      be silently downgraded into a plain admission. The input is then
-      validated and the decision's two parameters resolved once, so every kind
-      reads the same choice and an unknown enum value is the existing
-      `invalid-input` refusal. A kind that has no open turn — a generation,
-      workflow or loop session, or an idle conversation — degrades to `submit`,
-      which keeps its own `input-limit`/queueing semantics and writes no
-      decision naming nothing. */
+      New IDs capture their branch before cancel authorization. Every replay,
+      including one admitted by a synchronous authorization callback, requires
+      current cancel and read authority, then returns the original handle
+      without inspecting this call's content, target or choices. New inputs are
+      validated and the decision's two parameters resolved in their original
+      order; the captured target must still be current. A generation, workflow
+      or loop session, or an idle conversation, uses plain submit with that
+      captured target and keeps its original admission rules. */
   async interruptAndSend(requestId: string, content: string, options: CancelOptions & { turnId?: string } = {}): Promise<Submission> {
+    const branchId = this.submissions.has(requestId) ? undefined : captureControlBranch(this.channel.kind, this.journal.records, options);
     this.check('cancel');
     const existing = this.submissions.get(requestId);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      this.check('read');
+      return existing;
+    }
     validateInput(requestId, content);
     const { queue } = cancelChoices(this.channel.kind, options);
+    requireCurrentBranch(this.journal.records, branchId);
     const interactive = this.interactive;
-    if (interactive === null) return this.submit(requestId, content);
-    return interactive.interruptAndSend(requestId, content, options.turnId, queue);
+    if (interactive === null) return this.submit(requestId, content, { branchId });
+    // A new interactive ID always captured a nonempty branch above.
+    return interactive.interruptAndSend(requestId, content, options.turnId, queue, branchId!);
   }
 
   /** Return once no committed fact is still open and no driver is still running.
@@ -776,12 +844,13 @@ export class Session {
       Only the loop has a choice behind `scope`: `session` ends its future
       triggers in the same batch, `current-turn` releases the round through its
       own terminal revision and leaves the schedule armed. */
-  private async cancelSingle(scope: CancelScope): Promise<SubmissionResult> {
+  private async cancelSingle(scope: CancelScope, branchId?: string): Promise<SubmissionResult> {
     this.check('cancel');
+    requireCurrentBranch(this.journal.records, branchId);
     const loop = this.loop;
     const waiting = loop === null ? null : loop.waitingStop(scope);
     if (waiting !== null) return waiting;
-    const record = this.cancelTarget();
+    const record = this.cancelTarget(branchId);
     if (record === null) throw new ServiceError('nothing-to-cancel', 409);
     if (TERMINAL.includes(record.status)) return submissionView(record as TerminalInput);
     const cancelledAt = now();
@@ -795,7 +864,8 @@ export class Session {
       ...closures,
       ...schedule,
     ];
-    this.journal.append(changes);
+    requireCurrentBranch(this.journal.records, branchId);
+    this.appendBusiness(changes);
     this.adoptStop(stop);
     this.inputRecord = stopped;
     this.inputs.set(stopped.requestId, stopped);
@@ -812,10 +882,12 @@ export class Session {
   /** The input a session-wide cancel addresses.
 
       A loop session addresses the round that still holds its schedule (none
-      when it is merely waiting); the others take their one input. */
-  private cancelTarget(): InputRecord | null {
+      when it is merely waiting); a workflow selects its captured branch's
+      own input, and generation keeps its single input. */
+  private cancelTarget(branchId?: string): InputRecord | null {
     const loop = this.loop;
     if (loop !== null) return loop.unfinished();
+    if (branchId !== undefined) return [...this.inputs.values()].filter(input => input.branchId === branchId).at(-1) ?? null;
     return this.inputRecord;
   }
 
@@ -863,6 +935,7 @@ export class Session {
     const record = submission === null ? null : this.inputs.get(submission.requestId) ?? null;
     if (submission === null || record === null) return false;
     this.recovering = null;
+    workflow.bind(submission, record, this.journal.records.get(WORKFLOW_KEY));
     const stopped = this.stoppedTerminal(record);
     if (stopped !== null) {
       // The saved stop decision reopened this session, so the investigation
@@ -874,11 +947,10 @@ export class Session {
     // checkpoint, and advance resumes from the last committed revision.
     const closures = workflow.closureChanges('result-unknown', true);
     if (closures.length > 0) {
-      this.journal.append(closures);
+      this.appendBusiness(closures);
       workflow.adoptClosures(closures);
       if (this.delegation !== null) notify(this.delegation);
     }
-    workflow.bind(submission, record, this.journal.records.get(WORKFLOW_KEY));
     submission.attach(this.resumeWorkflow(workflow, submission, record));
     return true;
   }
@@ -945,7 +1017,7 @@ export class Session {
     const stopped = this.stoppedTerminal(terminal) ?? terminal;
     const closures = this.workflow?.closureChanges(stopped.status === 'cancelled' ? 'cancelled' : closureCode(stopped), recoverInput) ?? [];
     const schedule = this.loop?.terminalChanges(stopped) ?? [];
-    this.journal.append([{ id: `input:${stopped.requestId}`, value: stopped }, ...closures, ...schedule]);
+    this.appendBusiness([{ id: `input:${stopped.requestId}`, value: stopped }, ...closures, ...schedule]);
     this.inputRecord = stopped;
     this.inputs.set(stopped.requestId, stopped);
     this.workflow?.adoptClosures(closures);
@@ -968,6 +1040,17 @@ export class Session {
     return workflow;
   }
 
+  /** Append one business batch with its timeline facts, without mirroring it.
+
+      The journal publishes the business records and their node atomically. A
+      failed append therefore leaves both the records and current head where
+      they were; callers keep their existing adopt/register/publish order after
+      this method returns. */
+  appendBusiness(changes: readonly Change[], pointKind?: PointKind): void {
+    const batch = decorateTimeline(this.channel.kind, this.journal.records, this.journal.seq + 1, changes, pointKind);
+    this.journal.append(batch);
+  }
+
   /** Commit one batch that changes no input record, then mirror its records. */
   commitBatch(changes: readonly Change[]): void {
     if (changes.length === 0) return;
@@ -977,7 +1060,7 @@ export class Session {
 
   /** Append one workflow batch through the session's commit boundary. */
   appendWorkflow(changes: readonly Change[]): void {
-    this.journal.append(changes);
+    this.appendBusiness(changes);
   }
 
   /** Report whether one input already reached a terminal or checkpoint state. */
@@ -1001,20 +1084,20 @@ export class Session {
   /** Persist one attempt of a workflow phase unless its input already settled. */
   recordWorkflowAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean {
     if (this.inputSettled(requestId)) return false;
-    this.journal.append([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
+    this.appendBusiness([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
     return true;
   }
 
   /** Persist one attempt of a delegated conversation unless its input settled. */
   recordDelegationAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean {
     if (this.inputSettled(requestId)) return false;
-    this.journal.append([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
+    this.appendBusiness([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
     return true;
   }
 
-  /** Persist the workflow checkpoint of one admitted input. */
+  /** Persist an explicit workflow save and request its qualified point. */
   commitWorkflow(record: WorkflowRecord): void {
-    this.journal.append([{ id: WORKFLOW_KEY, value: record }]);
+    this.appendBusiness([{ id: WORKFLOW_KEY, value: record }], 'workflow-checkpoint');
   }
 
   /** Guard the driving task so wait() always resolves to a settled view.

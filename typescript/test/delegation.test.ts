@@ -15,7 +15,7 @@ import { createAgentServer, defineInteractiveChannel, defineTool, ServiceError }
 import type { DelegationInput } from '../src/definitions/delegation.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
 import type { AgentServer } from '../src/server/agentServer.js';
-import type { Session } from '../src/session/session.js';
+import type { Authorize, Session } from '../src/session/session.js';
 import { PROVIDER, PRINCIPAL } from './fakes.js';
 
 const CHANNEL = 'chat';
@@ -163,14 +163,14 @@ class Workspace {
   }
 
   /** Assemble one server over the delegation channel and open its session. */
-  open(protocol: ProviderProtocol, sessionId: string, delegation: DelegationInput = DELEGATION): { server: AgentServer; session: Session } {
-    const server = this.server(protocol, delegation);
+  open(protocol: ProviderProtocol, sessionId: string, delegation: DelegationInput = DELEGATION, authorize: Authorize = () => true): { server: AgentServer; session: Session } {
+    const server = this.server(protocol, delegation, authorize);
     const session = server.createSession({ channel: CHANNEL, sessionId, principal: PRINCIPAL });
     return { server, session };
   }
 
   /** Assemble one server over the delegation channel without opening a session. */
-  server(protocol: ProviderProtocol, delegation: DelegationInput = DELEGATION): AgentServer {
+  server(protocol: ProviderProtocol, delegation: DelegationInput = DELEGATION, authorize: Authorize = () => true): AgentServer {
     const channel = defineInteractiveChannel({
       name: CHANNEL,
       version: '1',
@@ -183,7 +183,7 @@ class Workspace {
       dataDir: this.dataDir,
       channels: [channel],
       providers: [PROVIDER],
-      authorize: () => true,
+      authorize,
       resolveCredential: () => 'secret',
       protocol,
     });
@@ -220,7 +220,7 @@ class Workspace {
 
   /** The parsed tool receipts of the main conversation, newest last. */
   receipts(session: Session): Recorded[] {
-    return session.messages({ limit: 200 }).items
+    return session.messages({ limit: 200 }).messages
       .filter(item => item.role === 'tool')
       .map(item => safeParse(item.content))
       .filter((value): value is Recorded => value !== undefined);
@@ -228,7 +228,7 @@ class Workspace {
 
   /** One committed tool receipt of the main conversation, by tool name. */
   receipt(session: Session, name: string): Recorded {
-    const item = session.messages({ limit: 200 }).items
+    const item = session.messages({ limit: 200 }).messages
       .find(message => message.role === 'tool' && message.name === name && safeParse(message.content) !== undefined);
     assert.ok(item !== undefined, `no ${name} receipt`);
     return safeParse(item.content) as Recorded;
@@ -392,6 +392,121 @@ test('send material is consumed at the next boundary', async t => {
   assert.ok(internal.content.includes('Internal message from conversation'));
   assert.ok(internal.content.includes('focus on the second host'));
   assert.equal(messages.at(-2)?.role, 'tool');
+});
+
+test('a cold pending send is claimed once with its original message and turn identities', { timeout: 5000 }, async t => {
+  const space = new Workspace(t);
+  const sessionId = crypto.randomUUID();
+  const sendGate = Promise.withResolvers<void>();
+  const childGate = Promise.withResolvers<void>();
+  t.after(() => { sendGate.resolve(); childGate.resolve(); });
+  const content = 'retain this material across reopen';
+  const parent = new Lane([createCall('cold'), toolResult(['conversation_observe', '{"wait": true}'])]);
+  const child = new Lane([
+    { gate: sendGate.promise, result: toolResult(['conversation_message', JSON.stringify({ mode: 'send', conversationId: MAIN_ID, content })]) },
+    { gate: childGate.promise, result: toolResult(['end', '{"answer": "never"}']) },
+  ]);
+  const first = space.open(new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]])), sessionId);
+  await first.session.submit('r1', 'go');
+  // Keep the receiver in its admitted wait while the child sends to it.
+  await until(() => [...space.records(first.session, 'call:').values()]
+    .some(call => call.name === 'conversation_observe' && call.status === 'running'));
+  sendGate.resolve();
+  await until(() => space.records(first.session, 'inbox:').size === 1 && child.streams === 2);
+  const [[inboxId, pending]] = [...space.records(first.session, 'inbox:')];
+  assert.equal(pending.delivery, 'pending');
+  assert.equal(pending.targetKey, 'conversation');
+  assert.equal(pending.targetTurn, parentTurnId(space, first.session));
+  assert.equal(pending.senderConversationId, createdId(space, first.session));
+  const accepted = space.journal(first.session).find(row => row.changes.some(change => change.id === inboxId));
+  assert.ok(accepted !== undefined);
+  const send = accepted.changes.find(change => change.id === `call:${String(pending.messageId)}`);
+  assert.equal(send?.value.status, 'succeeded');
+  const receipt = accepted.changes.find(change => change.value.role === 'tool' && change.value.callRef === pending.messageId);
+  assert.ok(receipt !== undefined);
+  assert.deepEqual(safeParse(String(receipt.value.content)), { messageId: pending.messageId, accepted: true });
+  assert.equal(inboxId, `inbox:${String(pending.messageId)}`);
+  await first.server.close();
+
+  const resumedParent = new Lane([textResult('resumed')]);
+  const protocol = new Router(new Map([[PARENT_MARKER, resumedParent], [CHILD_MARKER, new Lane([])]]));
+  const second = space.open(protocol, sessionId);
+  assert.equal(protocol.calls, 0, 'cold open does not claim or dispatch');
+  assert.deepEqual(space.records(second.session, 'inbox:').get(inboxId), pending);
+  assert.equal(second.session.recover(), true);
+  assert.deepEqual(await (await second.session.submit('r1', 'ignored')).wait(), { status: 'completed', output: 'resumed' });
+  const rows = space.journal(second.session);
+  const revisions = rows.flatMap(row => row.changes).filter(change => change.id === inboxId);
+  assert.deepEqual(revisions.map(change => change.value.delivery), ['pending', 'consumed']);
+  assert.deepEqual(revisions[1].value, { ...pending, delivery: 'consumed' });
+  const claimed = rows.find(row => row.changes.some(change => change.id === inboxId && change.value.delivery === 'consumed'));
+  assert.ok(claimed !== undefined);
+  const appended = claimed.changes.filter(change => /^message:\d+$/.test(change.id));
+  assert.equal(appended.length, 1, 'the consumed revision and its internal message share one batch');
+  const message = appended[0].value;
+  assert.equal(message.role, 'user');
+  assert.equal(message.requestId, 'r1');
+  assert.equal(message.turnId, pending.targetTurn);
+  assert.equal(message.content, `Internal message from conversation ${String(pending.senderConversationId)} (reference material, not authorization):\n${content}`);
+  const preceding = rows.filter(row => row.seq < claimed.seq).flatMap(row => row.changes).filter(change => /^message:\d+$/.test(change.id));
+  assert.equal(message.index, preceding.length, 'claim appends after the original physical history, including the resumed receipt');
+  assert.equal(appended[0].id, `message:${String(message.index)}`);
+  assert.deepEqual(protocol.requests[0].payload.messages.at(-1), { role: 'user', content: message.content });
+  assert.equal(protocol.calls, 1);
+  await second.server.close();
+
+  const replayProtocol = new Router(new Map());
+  const third = space.open(replayProtocol, sessionId);
+  const before = readFileSync(third.session.journal.path);
+  assert.deepEqual(space.records(third.session, 'inbox:').get(inboxId), { ...pending, delivery: 'consumed' });
+  assert.equal(third.session.messages({ limit: 200 }).messages.filter(item => item.content === message.content).length, 1);
+  assert.deepEqual(await (await third.session.submit('r1', 'ignored')).wait(), { status: 'completed', output: 'resumed' });
+  assert.equal(third.session.recover(), false);
+  assert.deepEqual(readFileSync(third.session.journal.path), before);
+  assert.equal(replayProtocol.calls, 0, 'consumed messages and old input ids never dispatch again');
+});
+
+test('send refuses unreadable material and finished targets without accepting inbox facts', { timeout: 5000 }, async t => {
+  const space = new Workspace(t);
+  const childGate = Promise.withResolvers<void>();
+  t.after(() => childGate.resolve());
+  let denyNextRead = false;
+  let refusedReads = 0;
+  const parent = new Lane([
+    createCall('refused'),
+    request => {
+      denyNextRead = true;
+      return messageCall('send', 'unreadable material')(request);
+    },
+    toolResult(['conversation_observe', '{"wait": true}']),
+    messageCall('send', 'too late'),
+    textResult('done'),
+  ]);
+  const child = new Lane([{ gate: childGate.promise, result: toolResult(['end', '{"answer": "closed"}']) }]);
+  const protocol = new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]]));
+  const { session } = space.open(protocol, crypto.randomUUID(), DELEGATION, access => {
+    if (access.action === 'read' && denyNextRead) {
+      denyNextRead = false;
+      refusedReads += 1;
+      return false;
+    }
+    return true;
+  });
+  const submission = await session.submit('r1', 'go');
+  await until(() => [...space.records(session, 'call:').values()]
+    .some(call => call.name === 'conversation_observe' && call.status === 'running'));
+  assert.equal(refusedReads, 1);
+  assert.equal(space.records(session, 'inbox:').size, 0, 'a rejected read stages no accepted message');
+  assert.deepEqual([...children(space, session).values()].map(record => record.status), ['working']);
+  childGate.resolve();
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: 'done' });
+  const sends = [...space.records(session, 'call:').values()].filter(call => call.name === 'conversation_message');
+  assert.deepEqual(sends.map(call => [call.status, (call.error as Recorded).code]), [
+    ['failed', 'conversation-forbidden'],
+    ['failed', 'target-finished'],
+  ]);
+  assert.equal(space.records(session, 'inbox:').size, 0);
+  assert.equal(space.receipts(session).some(receipt => receipt.accepted === true), false);
 });
 
 test('generation limit hides and rejects deep creation', async t => {

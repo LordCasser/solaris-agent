@@ -17,13 +17,13 @@ core 不反向导入 session：本模块经 [`WorkflowPort`](port.ts) 这个结�
 **调查期（每个 `advance` 一次）**：[`WorkflowContext`](context.ts) 是宿主面对的公开句柄（经包根导出），只在其自身 invocation 内有效——`close()` 之后或输入已收尾时调用一律 `invalid-workflow-call`，因此保存旧句柄再在后续阶段 `finish` 无法采用过期结论：
 
 - `ctx.request(key, configuration, material?)`：一次无工具直接采样（`tools` 不进入请求），文本按稳定 key 缓存进检查点 `requests`，同 key 再调用直接返回原文本、不再采样。
-- `ctx.investigate(key, configuration, material?)`：按稳定 key 创建或复用隔离调查。已 `completed` 的 key 直接返回已提交候选；仍 `active` 的复用原 carrier（不重建 conversation、不重采样）；配置缺 `end` schema → `missing-end-schema`（模型调用前拒绝）。
+- `ctx.investigate(key, configuration, material?)`：按稳定 key 创建或复用隔离调查。已 `completed` 的 key 在原 conversation 的固定 History 来源闭包通过当前 read 授权后返回已提交候选,不重采样或重写身份；仍 `active` 的复用原 carrier（不重建 conversation、不重采样）；配置缺 `end` schema → `missing-end-schema`（模型调用前拒绝）。
 - `ctx.save(value)` / `ctx.finish(output)`：**提交前复查三项**（`admissible`）——输入已收尾或句柄已关闭 → `invalid-workflow-call`；本轮期限已过 → `deadline`；当前 `execute` 授权 → 拒绝为 `forbidden`，**授权不明不判失败**，抛 `authorization-unavailable` 由驱动落 `blocked` 检查点。期限与授权都在提交的那一刻重新问询，不沿用阶段开始时的结论。
 - `ctx.save(value)`：复查通过后把本次阶段结果作为检查点下一 revision 的 `saved[顺序键]`。
 - `ctx.finish(output)`：复查通过后先跑声明的 `readOutput(output, state)` 校验（宿主异常 → `invalid-output`，ServiceError 原样透出），再提交 completed 终态。
-- `ctx.toolFacts(callRef)` / `ctx.readToolValue(callRef)`：按 callRef 读取本流程已提交的工具事实（`{callRef, name, status, prepared, error?}`）与完整证据值。读取**归属绑定**到本次输入的整棵树：call 记录的 requestId 必须指向本输入，其所属 turn 还须落在**本 submission 的委派树内** —— 本输入提交的调查 conversation，或经已提交的 `parent.conversationKey` 链上溯到这些调查的委派后代（child 的 call 携带 child 自己的 turn，链上每一跳的 requestId 也必须是本输入）。链断、成环或链根不在本输入时一律 `invalid-workflow-call`；未知或他人的 callRef 同样如此，且此时**不发起任何授权问询**，其 prepared 与证据值不返回。通过归属校验后按 `read` 动作问询授权：access 携带产出工具的 `tool:{name, arguments: prepared}` 与其**声明的 sources**（按 session 全部可派发工具面解析，因此 child 用仅 target 声明的配置工具产出的事实在父句柄上同样带出来源；宿主按来源裁决，而不是只看动作名）；`false` → `forbidden`，不明 → `authorization-unavailable`。
+- `ctx.toolFacts(callRef)` / `ctx.readToolValue(callRef)`：按 callRef 读取已提交事实（`{callRef, name, status, prepared, error?}`）与完整证据。`WorkflowPort.call` 由 session 定位本 submission 调查/委派树的原 call 与 turn,或 continuation.head 固定快照内明确继承的原 call/turn；core 不导入 session History。树的 child 归属沿原 `parent.conversationKey` 链核对原 requestId,链断、成环、兄弟 A4 或未知引用一律 `invalid-workflow-call`,且零授权问询。地址成立后先物化原 preparedRef 参数快照,再以原工具 name、prepared 实际资源与声明 sources 问询当前 read；facts 返回原参数副本,完整 value 只在通过后读取证据正文。false → `forbidden`,不明 → `authorization-unavailable`。
 
-**调查的工具循环**（[round.ts](round.ts)）：冻结调查自身的历史 + 锁定工具 schema（用户工具 + `read_artifact` + 锁定 end；channel 声明 `delegation` 时另注入四个协调系统工具，见下）→ 派发前登记 `pending` attempt → 一次 attempt → 无 toolCalls 时保留正文并追加运行时完成协议反馈（不是用户输入、不是回执）→ 有 toolCalls 时交 [tool/batch](../../tool/README.md) 串行执行。调查的 system 前缀由 SDK 自动组装：guard 围栏 + 配置指令 + end 完成义务，宿主不手写控制提示。只有有效 end 调用才交付候选；end 独占批次、混合批整批 `invalid-batch` 沿用 F5 合同。
+**调查的工具循环**（[round.ts](round.ts)）：冻结调查自身的历史 + 锁定工具 schema（用户工具 + `read_artifact` + 锁定 end；channel 声明 `delegation` 时另注入四个协调系统工具，见下）→ 派发前登记 `pending` attempt → 一次 attempt → 无 toolCalls 时保留正文并追加运行时完成协议反馈（不是用户输入、不是回执）→ 有 toolCalls 时交 [tool/batch](../../tool/README.md) 串行执行。调查的 system 前缀由 SDK 自动组装：guard 围栏 + 配置指令 + end 完成义务，宿主不手写控制提示。只有有效 end 调用才交付候选；end 独占批次、混合批整批 `invalid-batch` 沿用 F5 合同。调查的 `read_artifact` 归属以该 investigation 自身的提交历史和当前批次已产生的事实为准。
 
 **调查作为委派父级**（F7，channel 声明 `delegation` 时）：调查是同 session 委派树的第 0 代根——[`chainOf`](investigation.ts) 给工具链注入 `coordination`（四个保留协调工具经 [delegation/tools](../../conversation/delegation/README.md) 派发，staged 事实与回执同批提交）与 `readyToFinish`（成功提交前先消费已接纳消息并 join 本调查 turn 的全部 child），每轮开始前经 `resumeCoordination` 续行挂起的 observe 等待并消费内部消息；chain 的提交边界在输入已收尾后拒绝追加，使与终态批次竞争的迟到等待续行不写任何事实。child 的创建、观察、取消级联、ask/send 与 interactive 完全共用同一机制（[core/conversation/delegation](../../conversation/delegation/README.md)）；调查 conversation 本身也在树索引里（[`WorkflowSession.delegationEntries`](../../../session/README.md)），其 child 以它为父级、可按同树规则观察/问询它。
 
@@ -33,24 +33,25 @@ core 不反向导入 session：本模块经 [`WorkflowPort`](port.ts) 这个结�
 
 **恢复**（[session/workflow.ts](../../../session/README.md)）：检查点是恢复锚。`recover()` 把被打断的 `active` 调查同批收尾为 `failed/result-unknown`（委派 child 子树随同一批次级联收束，已接纳的调查等待由收尾批次配对），**不**让输入失败；随后 `advance` 从最后已提交 revision 续行（宿主按同一稳定 key 重新 `investigate`/`request` 找回既有结果，不重跑已完成的调查）。已保存停止决定优先，指向的输入收尾为 cancelled。
 
-**检查点记录**（[records/checkpoint.ts](../../../records/checkpoint.ts)）：`workflow` 记录 `{state, saved, investigations{key→{conversationKey, status, candidate?|code?}}, requests{key→{status, text}}, revision}`；每次提交 revision 递增，同一 journal id 覆盖，冷重放取最新。`saved` 的键为顺序序号（`"1"`, `"2"`, …）。
+**显式分支续行**：[session/continuation.ts](../../../session/continuation.ts) 在已选 rewind branch 上接纳 `continueWorkflow(requestId,{branchId})`,从固定 checkpoint 直接调用本模块的 advance,不 initial、不重新解析正文、不发布新的 workflow-start。checkpoint 的 UUID `scope` 为新调查提供独立 namespace,继承 requests 与 investigation conversationKey/turn/call/request 身份保持。空 B 冷恢复零派发；B 已接纳后只恢复 B,保留接纳时间和 scope。continuation 调查的 `maxModelCalls` 按同输入、同 scoped conversationKey 的 answer attempts 累计（含 pending/stop-unknown）,`maxToolCalls` 按这些原 turn 的 call 记录累计,调查重建 turn 不归零；祖先、其他 key、ask、child、summary 不扣这份预算。普通 root/loop 保持原计数。
+
+**检查点记录**（[records/checkpoint.ts](../../../records/checkpoint.ts)）：`workflow` 记录 `{state, saved, investigations{key→{conversationKey, status, candidate?|code?}}, requests{key→{status, text}}, revision, scope?}`；每次提交 revision 递增，同一 journal id 覆盖，冷重放取所选分支版本。`saved` 的键为顺序序号（`"1"`, `"2"`, …）；continuation 克隆原 revision,scope 只改变新调查的键。
 
 ## 已知偏离（相对共同合同全量语义）
 
 - 工具批次沿用 F5 的**单批原子提交**：call 记录无 `running` 中间态，被打断的调查不留部分 call 记录（已接纳的委派 observe 等待除外，其 call 记录先持久为 `running`）；恢复以 `result-unknown` 收尾并把新调查的 call 记为新事实（Python 保留 `running→failed` 两段，见其 `test_workflow.py`）。
 - 恢复**不续等**调查上已接纳的委派等待：被打断的调查连同其委派子树以 `result-unknown`/`cancelled` 收尾后重建重跑；Python 保留原调查位置并续等（见其 `recover` 的 keep 集）。
-- 调查期与工具执行本身不检查期限：普通 workflow channel 不声明 channel 级 `limits`，阶段运行到程序 `finish` 或宿主停止为止；只有 loop 轮会因 `timeoutMs` 到期（阶段提交前、调查轮前复查）以 `deadline` 收尾。
+- 普通 workflow 只接受 `maxModelCalls`/`maxToolCalls` 两项调查额度,没有 timeoutMs 或额外 transition 配置；只有 loop 轮会因 `timeoutMs` 到期（阶段提交前、调查轮前复查）以 `deadline` 收尾。
 - `ctx.finish` 之后不再检查 `readOutput` 之外的业务条件；父流程采纳、进度投影与观察面（F11）尚不存在。
-- 分支续行（rewind 后显式接纳新 submission、继承安全点调查引用）随 F9 timeline 落地，当前每个分支只接纳一次输入，不同 requestId 返回 `input-limit`。
 - 未实现：进度投影（程序确定的总阶段数）、end 候选的压缩后恢复、跨进程恢复、`ctx` 的并发调用约束。
 
 ## 文件
 
-- `context.ts` — `WorkflowContext`（公开句柄：`request`/`investigate`/`save`/`finish`/`toolFacts`/`readToolValue`，句柄有效期与 `changed` 标记；`check` 管句柄有效性，`admissible` 在两个提交点额外复查期限与当前 execute 授权）、`ToolFacts`，以及事实读取的归属绑定（`ownedCall`/`ownTurn`：call 的 requestId 与其 turn 都必须归本 submission 的树——`ownInvestigationTurn` 认本输入提交的调查 turn，`childTurn`+`delegatedFromHere` 沿已提交的 `parent.conversationKey` 链认这些调查的委派后代，`parentKeyOf` 读链上一条父引用）；`drive` 循环里每轮先经委派轮前钩子续行挂起等待，完成候选在已收尾输入上被丢弃。
-- `port.ts` — `WorkflowPort`：策略需要的全部提交能力（检查点、batch 追加、配置 binding、carrier 注册、call 查询、attempt、request 持久化、终态、授权、凭证、`deadline()`（本轮期限，普通 workflow 恒为 undefined），以及声明时的 `DelegationState`）；`RoundChannel` 是「以 workflow 轮次运行」的两种 channel（workflow 与 loop）。
+- `context.ts` — `WorkflowContext`（公开句柄：`request`/`investigate`/`save`/`finish`/`toolFacts`/`readToolValue`，句柄有效期与 `changed` 标记；`check` 管句柄有效性，`admissible` 在两个提交点额外复查期限与当前 execute 授权）、`ToolFacts`；事实归属委托 port.call,原 preparedRef 在资源授权前物化,已完成调查缓存交付委托 port.readInvestigation；`drive` 每轮先经委派钩子续行挂起等待,已收尾输入不再采用候选。
+- `port.ts` — `WorkflowPort`：策略需要的全部提交能力（检查点、batch 追加、配置 binding、carrier 注册、attempt、request 持久化、终态、授权、凭证、`deadline()`（本轮期限，普通 workflow 恒为 undefined），以及声明时的 `DelegationState`）；`call` 由 session 选择本树/继承固定前缀,`readInvestigation` 复核已采用候选的原 History 当前授权；`RoundChannel` 是 workflow 与 loop 两种轮次 channel。
 - `investigation.ts` — 调查 conversation 记录形状与重放校验（`investigationKey`/`messageKey`/`parseConversation`/`loadMessages`，重放容忍已接纳的协调等待）、锁定工具集（声明 delegation 时注入协调工具）、创建批次（含 `active` 检查点登记）、`Investigation` carrier、`coordinationCaller`/`resumeCoordination`（调查的协调 caller 与轮前钩子）、`chainOf`（ToolChain 绑定到调查自己的 conversation 与历史，带提交闸门与委派派发/join）。
 - `request.ts` — 无工具直接采样（`sampleDirect`）与完成合同 `stopText`。
-- `round.ts` — 一次调查模型轮：冻结历史、`maxModelCalls` 计数（按已提交 assistant 消息）、attempt 登记与派发、纯文本停止的运行时反馈、工具批次推进（`maxToolCalls` 按该调查 turn 已提交的 call 记录计）。
+- `round.ts` — 一次调查模型轮：冻结历史、attempt 登记与派发、纯文本停止的运行时反馈、工具批次推进。普通 root/loop 的 model/tool 计数沿原 assistant 消息/当前 turn；continuation 的 `answerRequests` 按本输入与同 scoped conversationKey 汇总历史 answer turn,model 计实际 attempt（含 pending/stop-unknown）,tool 计这些 turn 的已提交 calls,重建调查不刷新额度。
 - `run.ts` — `runWorkflow`：推进循环、停止有界等待、失败到终态的映射、`workflow-no-progress`；声明了期限的输入在每阶段之前与每次调查轮之前复查，过期即以 `deadline` 收尾。
 
 上一级：[execution](../README.md) · [TypeScript README](../../../../README.md) · 共同合同：[workflow-channel](../../../../../openspec/specs/workflow-channel/spec.md)、[tool-conversations](../../../../../openspec/specs/tool-conversations/spec.md)

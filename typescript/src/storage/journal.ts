@@ -1,4 +1,4 @@
-/** Append-only JSONL journal: cold replay, tail repair, fsynced batches. */
+/** Append-only JSONL journal: cold replay, tail repair, fsynced batches, and physical snapshots. */
 import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { ServiceError } from '../errors/serviceError.js';
@@ -52,13 +52,15 @@ function decodeRow(line: string, expectedSeq: number): JournalRow {
 
     Single process, single writer. `records` is the state rebuilt from the log
     at open time and kept current by every committed append, so readers see
-    one record per id with its latest committed value. Once a write or fsync
+    one record per id with its latest committed value. A private serialized-line
+    index retains physical versions for bounded snapshots. Once a write or fsync
     fails the journal is faulted: every later append is rejected with
     `storage-failed`, never retried or continued. */
 export class Journal {
   readonly path: string;
   seq = 0;
   readonly records = new Map<string, unknown>();
+  private readonly batches: string[] = [];
   private handle: number | null = null;
   private faulted = false;
 
@@ -92,9 +94,10 @@ export class Journal {
     } catch {
       throw corrupt();
     }
-    for (const row of text.slice(0, -1).split('\n')) {
-      const parsed = decodeRow(row, this.seq + 1);
+    for (const line of text.slice(0, -1).split('\n')) {
+      const parsed = decodeRow(line, this.seq + 1);
       for (const change of parsed.changes) this.records.set(change.id, change.value);
+      this.batches.push(line);
       this.seq += 1;
     }
   }
@@ -153,6 +156,18 @@ export class Journal {
     while (offset < buffer.length) offset += writeSync(handle, buffer, offset);
   }
 
+  /** Rebuild an isolated view from selected physical commit versions. */
+  snapshot(options: { seqs?: ReadonlySet<number>; untilSeq?: number } = {}): Map<string, unknown> {
+    const snapshot = new Map<string, unknown>();
+    const untilSeq = options.untilSeq ?? this.seq;
+    for (let seq = 1; seq <= this.seq && seq <= untilSeq; seq += 1) {
+      if (options.seqs !== undefined && !options.seqs.has(seq)) continue;
+      const row = JSON.parse(this.batches[seq - 1]) as JournalRow;
+      for (const change of row.changes) snapshot.set(change.id, change.value);
+    }
+    return snapshot;
+  }
+
   /** Validate one batch and append it as a single fsynced JSONL line. */
   append(changes: readonly Change[]): number {
     if (this.handle === null) throw new ServiceError('session-closed', 503);
@@ -174,6 +189,7 @@ export class Journal {
       throw new ServiceError('invalid-json');
     }
     if (Buffer.byteLength(text, 'utf8') > MAX_RECORD_BYTES) throw new ServiceError('record-too-large', 413);
+    const line = text.slice(0, -1);
     try {
       this.writeAll(this.handle, Buffer.from(text, 'utf8'));
       fsyncSync(this.handle);
@@ -182,6 +198,7 @@ export class Journal {
       throw storageFailure();
     }
     for (const change of changes) this.records.set(change.id, change.value);
+    this.batches.push(line);
     this.seq += 1;
     return this.seq;
   }

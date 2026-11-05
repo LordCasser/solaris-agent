@@ -174,7 +174,7 @@ test('a successful call pairs its receipt and the next request carries it', asyn
   const tail = protocol.requests[1].payload.messages.slice(-2);
   assert.deepEqual(tail[0], { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"query":"hi"}' }] });
   assert.deepEqual(tail[1], { role: 'tool', content: '{"echoed":"hi"}', callId: 'c1' });
-  const surface = session.messages().items;
+  const surface = session.messages().messages;
   assert.deepEqual(surface.map(item => [item.role, item.content]), [
     ['user', 'hello'],
     ['assistant', ''],
@@ -202,7 +202,7 @@ test('a restart replays tool history and the next turn carries the receipts', as
   const reopened = makeToolsServer(dataDir, second, { tools: [echoTool()] });
   servers.push(reopened);
   const restored = reopened.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
-  assert.deepEqual(restored.messages().items.map(item => item.role), ['user', 'assistant', 'tool', 'assistant']);
+  assert.deepEqual(restored.messages().messages.map(item => item.role), ['user', 'assistant', 'tool', 'assistant']);
   assert.deepEqual(await (await restored.submit('r2', 'again')).wait(), { status: 'completed', output: 'second' });
   assert.deepEqual(second.requests[0].payload.messages.map(message => message.role), [
     'system', 'user', 'assistant', 'tool', 'assistant', 'user',
@@ -218,14 +218,14 @@ test('a denied tool call is not executed and reports forbidden', async t => {
   const dispatches: unknown[][] = [];
   const { dataDir, session } = start(t, protocol, {
     tools: [echoTool(dispatches)],
-    authorize: access => (access.tool?.name === 'echo' ? false : true),
+    authorize: access => (access.action === 'execute' && access.tool?.name === 'echo' ? false : true),
   });
   assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'gave up' });
   assert.deepEqual(dispatches, []);
   const record = entries(journalLines(dataDir, session), 'call:').map(change => change.value)[0];
   assert.equal(record.status, 'not-executed');
   assert.deepEqual(record.error, { code: 'forbidden', message: 'execution denied' });
-  const receipt = session.messages().items.find(item => item.role === 'tool');
+  const receipt = session.messages().messages.find(item => item.role === 'tool');
   assert.equal(receipt?.isError, true);
   assert.ok(receipt?.content.includes('forbidden'));
 });
@@ -237,7 +237,7 @@ test('an undecidable tool authorization blocks the whole turn', async t => {
   const dispatches: unknown[][] = [];
   const { dataDir, session } = start(t, protocol, {
     tools: [echoTool(dispatches)],
-    authorize: access => (access.tool?.name === 'echo' ? undefined : true),
+    authorize: access => (access.action === 'execute' && access.tool?.name === 'echo' ? undefined : true),
   });
   assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'blocked', code: 'authorization-unavailable' });
   assert.deepEqual(dispatches, []);
@@ -251,7 +251,7 @@ test('an undecidable tool authorization blocks the whole turn', async t => {
   assert.equal(record.status, 'not-executed');
   assert.deepEqual(record.error, { code: 'authorization-unavailable', message: 'execution undecided' });
   assert.deepEqual(record.prepared, { query: 'hi' });
-  const receipt = session.messages().items.find(item => item.role === 'tool');
+  const receipt = session.messages().messages.find(item => item.role === 'tool');
   assert.equal(receipt?.callRef, record.callRef);
   assert.equal(receipt?.isError, true);
 });
@@ -276,7 +276,7 @@ test('P0-1: an earlier executed call of a blocked batch keeps its record', async
     })],
     channelTools: ['echo', 'later'],
     // The first call is authorized; the second is undecidable.
-    authorize: access => (access.tool?.name === 'later' ? undefined : true),
+    authorize: access => (access.action === 'execute' && access.tool?.name === 'later' ? undefined : true),
   });
   assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'blocked', code: 'authorization-unavailable' });
   // Only the first call ran; the second never dispatched.
@@ -292,7 +292,7 @@ test('P0-1: an earlier executed call of a blocked batch keeps its record', async
   ]);
   assert.deepEqual(calls[0].evidence, { value: { echoed: 'first' } });
   assert.deepEqual((calls[1].error as Record<string, unknown>).code, 'authorization-unavailable');
-  assert.deepEqual(session.messages().items.map(item => item.role), ['user', 'assistant', 'tool', 'tool']);
+  assert.deepEqual(session.messages().messages.map(item => item.role), ['user', 'assistant', 'tool', 'tool']);
 });
 
 test('P0-1/M3: a stop during a tool execution closes the call and never delivers its result', async t => {
@@ -336,7 +336,7 @@ test('P0-1/M3: a stop during a tool execution closes the call and never delivers
   // an action that never happened.
   assert.deepEqual(late, ['result']);
   assert.equal(session.view().status, 'cancelled');
-  assert.deepEqual(session.messages().items.map(item => item.role), ['user', 'assistant', 'tool']);
+  assert.deepEqual(session.messages().messages.map(item => item.role), ['user', 'assistant', 'tool']);
 });
 
 test('end is exclusive: a mixed batch is refused, a lone end completes the turn', async t => {
@@ -359,7 +359,7 @@ test('end is exclusive: a mixed batch is refused, a lone end completes the turn'
   ]);
   const turn = turnOf(journalLines(dataDir, session), 'r1');
   assert.deepEqual(turn.output, { summary: 'done' });
-  const surface = session.messages().items;
+  const surface = session.messages().messages;
   assert.deepEqual(surface.map(item => item.role), ['user', 'assistant', 'tool', 'tool', 'assistant', 'tool']);
   // Every public message names the turn whose processing produced it, so the
   // page answers "which turn does this belong to" without a second lookup.
@@ -397,17 +397,17 @@ test('oversize evidence becomes an artifact the model pages with read_artifact',
   const calls = [...latest(journalLines(dataDir, session), 'call:').values()];
   assert.deepEqual(calls[0].evidence, { artifactRef, bytes: Buffer.byteLength(JSON.stringify(bigValue), 'utf8') });
   assert.equal(calls[0].status, 'succeeded');
-  const firstReceipt = session.messages().items.find(item => item.role === 'tool' && item.name === 'big');
+  const firstReceipt = session.messages().messages.find(item => item.role === 'tool' && item.name === 'big');
   assert.ok(firstReceipt !== undefined);
   assert.ok(firstReceipt.content.includes(`[artifact:${artifactRef}]`));
   assert.ok(firstReceipt.content.includes('[truncated]'));
   assert.ok(firstReceipt.content.length < 8192 + 64);
-  const readReceipt = session.messages().items.find(item => item.name === 'read_artifact');
+  const readReceipt = session.messages().messages.find(item => item.name === 'read_artifact');
   assert.ok(readReceipt !== undefined);
   assert.ok(readReceipt.content.includes('xxxx'));
   assert.ok(readReceipt.content.includes('"nextOffset":32'));
   assert.ok(readReceipt.content.includes('"done":false'));
-  const read = accesses.find(access => access.action === 'read');
+  const read = accesses.find(access => access.action === 'read' && access.tool?.name === 'read_artifact');
   assert.deepEqual(read?.tool?.name, 'read_artifact');
   // sources 是 access 的兄弟字段:证据读取带产出工具声明的来源(big 未声明 → [])
   assert.deepEqual(read?.sources, []);
@@ -443,7 +443,7 @@ test('invalid tool arguments are not executed and the error returns to the model
   assert.equal(record.rawArguments, '{}');
   assert.equal(record.status, 'not-executed');
   assert.deepEqual(record.error, { code: 'invalid-arguments', message: 'arguments.query: required' });
-  const receipt = session.messages().items.find(item => item.role === 'tool');
+  const receipt = session.messages().messages.find(item => item.role === 'tool');
   assert.equal(receipt?.isError, true);
   const carried = protocol.requests[1].payload.messages.at(-1);
   assert.deepEqual(carried, { role: 'tool', content: receipt?.content, callId: 'c1' });

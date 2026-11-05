@@ -2,12 +2,15 @@
 
     Per call the chain is fixed: parse+schema first (over the raw value and
     again over the `parse` result), then an evidence read resolves its
-    reference against this conversation's own material, then authorization sees
-    exactly that prepared value, then the saved stop is re-read once more before
-    dispatch, and only then execution runs that same value — what was authorized
-    is what runs, a parse failure or an unaddressable reference stays before
-    authorization, and a stop that landed while an earlier call awaited leaves
-    this call unexecuted.
+    reference against the current path's own material. Ordinary execution is
+    authorized with the prepared value it will run; an evidence read is
+    authorized twice over the producer's sources — first the read_artifact
+    operation with the reader's own read arguments, then the producing call's
+    original prepared value — so the operation policy and the specific material
+    are each re-decided without presenting the guessed reference as a resource.
+    The saved stop is then re-read before dispatch. A parse failure or an
+    unaddressable reference stays before authorization, and a stop that landed
+    while an earlier call awaited leaves this call unexecuted.
 
     Where the batch's facts commit follows the replay tier of the tool. A batch
     of `replay: "safe"` tools holds the atomic commit: its assistant
@@ -45,7 +48,7 @@ import { messageChange } from '../conversation/conversation.js';
 import { COORDINATION_TOOLS } from '../conversation/delegation/specs.js';
 import type { TurnOutcome } from '../conversation/turn.js';
 import { oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
-import { MAX_READ_BYTES, readArtifact, storeEvidence } from './evidence.js';
+import { MAX_READ_BYTES, evidenceValue, readArtifact, storeEvidence } from './evidence.js';
 import type { ArtifactPage } from './evidence.js';
 import { boundedText, errorContent, projectedContent } from './projection.js';
 import { assistantToolCallsMessage, callChange, callsAlreadyClosed, newCallRef, toolReceiptMessage } from './records.js';
@@ -68,18 +71,24 @@ export type ToolChain = {
   readyToFinish?: () => Promise<boolean>;
   /** Validate one end candidate; absent keeps the tool's own object check. */
   endValidate?(prepared: unknown): unknown;
-  /** This conversation's own committed history. */
+  /** This conversation's physical committed history for append allocation. */
   messages(): readonly ConversationMessage[];
+  /** The current path's committed history for artifact ownership only. */
+  artifactMessages(): readonly ConversationMessage[];
   /** Decide one dispatch or evidence read on the facts it actually carries. */
   authorize(action: ToolAction): boolean | null;
   commit(changes: readonly Change[]): void;
   settle(outcome: TurnOutcome): void;
 };
 
-/** The authorization fact of one tool action: what runs, and its material scope.
+/** The authorization fact of one tool action: what is used, and its material scope.
 
-    `tool.arguments` is the prepared value the dispatch actually uses, so the
-    host decides on what will run rather than on the model's raw string. */
+    Execute actions carry the prepared value they will run. A read is asked as
+    two actions over the producing call's sources: the read_artifact operation
+    keeps the reader's own read arguments, and the producer resource carries
+    that call's original prepared value — so the operation policy and the
+    specific material are each re-decided without presenting the reader's
+    guessed reference as a producing resource. */
 export type ToolAction = {
   action: 'execute' | 'read';
   tool: { name: string; arguments: unknown };
@@ -114,8 +123,8 @@ type Draft = { changes: Change[]; index: number };
 type ExecutionResult = { value: unknown } | { failure: unknown };
 type ExecutionOutcome = { stopped: true } | ExecutionResult;
 
-/** The material scope one dispatch authorizes against. */
-type Scope = { action: 'execute' | 'read'; sources: readonly string[] };
+/** The complete authorization action one dispatch presents to its owner. */
+type Scope = ToolAction;
 
 /** The receipt text of one refused oversized-argument call. */
 const TOO_LARGE = 'arguments exceed the persisted bound';
@@ -158,7 +167,7 @@ export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls:
     flush(chain, batch.draft);
   }
   for (const [at, entry] of batch.entries.entries()) {
-    const flow = await runOne(chain, signal, batch.draft, entry);
+    const flow = await runOne(chain, signal, batch.draft, entry, batch.entries);
     if (flow !== 'next') return exitEarly(chain, batch, at, flow, total);
   }
   flush(chain, batch.draft);
@@ -243,14 +252,35 @@ function markDispatch(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prep
   draft.changes.push(callChange({ ...callBase(chain, entry, prepared), status: 'running' } as CallRecord));
 }
 
-/** Whether a committed record already holds this call's running marker.
+/** Whether one call already has its parsed, pre-dispatch running marker.
 
-    A coordination batch pre-marked every declared call in its declaration
-    commit; that mark is not the dispatch moment, and dispatch does not
-    rewrite it. */
+    A declaration marker has `prepared: null`; when an ordinary tool reaches
+    dispatch, it replaces that marker with the real prepared snapshot. */
 function alreadyRunning(chain: ToolChain, callRef: string): boolean {
   const committed = chain.records.get(`call:${callRef}`);
-  return isJsonObject(committed) && committed.status === 'running';
+  return isJsonObject(committed) && committed.status === 'running' && committed.prepared !== null;
+}
+
+/** Keep every declared sibling pairable at a replay-unsafe dispatch flush.
+
+    The dispatching call already has its real prepared snapshot. Siblings with
+    no fact yet receive only the pre-parse running shape; staged successes or
+    refusals remain untouched, and restart closes unfinished unsafe calls
+    through the existing result-unknown path. */
+function declareUnrecorded(chain: ToolChain, draft: Draft, entries: readonly ToolCallEntry[]): void {
+  const recorded = new Set<string>();
+  for (const key of chain.records.keys()) {
+    if (key.startsWith('call:')) recorded.add(key);
+  }
+  for (const change of draft.changes) {
+    if (change.id.startsWith('call:')) recorded.add(change.id);
+  }
+  for (const entry of entries) {
+    const id = `call:${entry.callRef}`;
+    if (recorded.has(id)) continue;
+    draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running' } as CallRecord));
+    recorded.add(id);
+  }
 }
 
 /** The persisted declaration: oversized arguments become their artifact marker. */
@@ -259,7 +289,7 @@ function declared(chain: ToolChain, entries: readonly ToolCallEntry[]): ToolCall
 }
 
 /** Run one call of the batch: definition, argument budget, then dispatch. */
-async function runOne(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry): Promise<CallFlow> {
+async function runOne(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry, entries: readonly ToolCallEntry[]): Promise<CallFlow> {
   if (oversizedRaw(entry.arguments)) {
     refuse(chain, draft, entry, 'tool-arguments-too-large', TOO_LARGE);
     return 'next';
@@ -278,7 +308,7 @@ async function runOne(chain: ToolChain, signal: AbortSignal, draft: Draft, entry
     if (chain.coordination === undefined) throw new ServiceError('internal-error', 500);
     return await coordination(chain, draft, entry);
   }
-  return await dispatch(chain, signal, draft, entry, definition);
+  return await dispatch(chain, signal, draft, entry, definition, entries);
 }
 
 /** Run one coordination call; its staged facts commit with its receipt.
@@ -331,12 +361,14 @@ function commitCoordination(chain: ToolChain, draft: Draft): void {
     The chain is parse+schema (raw and parse result) → the prepared-size bound
     → an evidence read's reference resolved against this conversation's own
     material (not addressable → artifact-not-found, no authorization asked) →
-    authorization on the prepared value → a stop re-read before dispatch →
+    authorization on the value(s) relevant to that action (the execution's own
+    prepared value, or an evidence read's read_artifact operation then its
+    producer snapshot) → a stop re-read before dispatch →
     execution of that same value. The re-read matters because the stop of an
     earlier call's await window lands *between* calls: this call was never
     dispatched, so it closes not-executed instead of starting an external
     action the saved stop already forbids. */
-async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition): Promise<CallFlow> {
+async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, entries: readonly ToolCallEntry[]): Promise<CallFlow> {
   let prepared: unknown;
   try {
     prepared = prepare(definition, entry.arguments);
@@ -348,8 +380,8 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
     refuse(chain, draft, entry, 'tool-arguments-too-large', TOO_LARGE);
     return 'next';
   }
-  const scope = scopeOf(chain, draft, definition, prepared);
-  if (scope === null) {
+  const scopes = scopeOf(chain, draft, definition, prepared);
+  if (scopes === null) {
     // An artifact no call of this conversation wrote is not addressable here:
     // the refusal comes before the authorization question, so a known reference
     // stays a reference the host is never asked to judge.
@@ -357,15 +389,23 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
     failCall(chain, draft, entry, callBase(chain, entry, prepared), 'artifact-not-found', unaddressable);
     return 'next';
   }
-  const decision = chain.authorize({ action: scope.action, tool: { name: definition.name, arguments: prepared }, sources: scope.sources });
-  if (decision === false) {
-    refuse(chain, draft, entry, 'forbidden', 'execution denied', prepared);
-    return 'next';
-  }
-  if (decision === null) {
-    // The whole turn blocks; the undecided call still pairs as not-executed.
-    refuse(chain, draft, entry, 'authorization-unavailable', 'execution undecided', prepared);
-    return 'blocked';
+  // Execute asks one question; an evidence read asks the read_artifact
+  // operation and then the producer resource. Each scope is resolved just
+  // before it is asked, so the producer snapshot — which may read a prepared
+  // artifact's bytes — is materialized only once the operation is allowed: an
+  // operation denial reads nothing. Either denial refuses this call before any
+  // evidence I/O, and either undecided answer blocks the turn.
+  for (const toScope of scopes) {
+    const decision = chain.authorize(toScope());
+    if (decision === false) {
+      refuse(chain, draft, entry, 'forbidden', 'execution denied', prepared);
+      return 'next';
+    }
+    if (decision === null) {
+      // The whole turn blocks; the undecided call still pairs as not-executed.
+      refuse(chain, draft, entry, 'authorization-unavailable', 'execution undecided', prepared);
+      return 'blocked';
+    }
   }
   if (signal.aborted) {
     refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran', prepared);
@@ -378,6 +418,7 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   // batch's declaration (the coordination family) is left as declared.
   if (definition.replay === 'unsafe' && !alreadyRunning(chain, entry.callRef)) {
     markDispatch(chain, draft, entry, prepared);
+    declareUnrecorded(chain, draft, entries);
     flush(chain, draft);
   }
   const outcome = await executeCall(chain, signal, definition, entry, prepared);
@@ -389,16 +430,29 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   return 'next';
 }
 
-/** The material scope of one dispatch: an evidence read follows its material.
+/** The deferred authorization actions of one dispatch: an evidence read follows its producer.
 
-    A read is resolved against the conversation's own artifact set before the
-    authorization: null means the reference is not addressable here, so the
-    host is never asked about a resource this conversation never produced. */
-function scopeOf(chain: ToolChain, draft: Draft, definition: ToolDefinition, prepared: unknown): Scope | null {
-  if (definition.system !== 'read-artifact') return { action: 'execute', sources: definition.sources };
-  const owned = ownedArtifacts(chain, draft);
-  if (!owned.has(readReference(prepared))) return null;
-  return { action: 'read', sources: conversationSources(chain, owned) };
+    A read is resolved against the current path's own artifact set before the
+    authorization. It yields two host questions over the producing call's
+    sources, each built only when it is about to be asked: the read_artifact
+    operation keeps the reader's own read arguments, so the host's original "no
+    read_artifact" policy still applies, and the producer resource carries that
+    call's original prepared value, so the specific material is re-decided. The
+    producer thunk is the one that may read a prepared artifact's bytes, so it
+    stays deferred until the operation question is allowed — an operation denial
+    reads nothing. null means the reference is not addressable here, so neither
+    authorization nor evidence I/O can happen. */
+function scopeOf(chain: ToolChain, draft: Draft, definition: ToolDefinition, prepared: unknown): readonly (() => Scope)[] | null {
+  if (definition.system !== 'read-artifact') {
+    return [() => ({ action: 'execute', tool: { name: definition.name, arguments: prepared }, sources: definition.sources })];
+  }
+  const owner = ownedArtifacts(chain, draft).get(readReference(prepared));
+  if (owner === undefined) return null;
+  const sources = chain.definitions.get(owner.name)?.sources ?? [];
+  return [
+    () => ({ action: 'read', tool: { name: definition.name, arguments: prepared }, sources }),
+    () => ({ action: 'read', tool: { name: owner.name, arguments: ownerPrepared(chain, owner.record) }, sources }),
+  ];
 }
 
 /** The artifact reference of one read_artifact call its schema already bounded. */
@@ -406,27 +460,46 @@ function readReference(prepared: unknown): string {
   return (prepared as { artifactRef: string }).artifactRef;
 }
 
-/** This conversation's own artifact references, mapped to their producing tool.
+type ArtifactOwner = { name: string; record: unknown };
 
-    A read is bounded by what the conversation itself produced: its committed
-    call records — plus the ones this batch already staged — are the only
-    source of artifact references, so another conversation's reference, or one
-    no call ever wrote, never resolves. */
-function ownedArtifacts(chain: ToolChain, draft: Draft): Map<string, string> {
-  const owned = new Map<string, string>();
+/** This path's own artifact references, mapped to their producing call.
+
+    The fixed-path committed declarations come from `artifactMessages`; this
+    batch's draft is overlaid so a later call may read an earlier call's output
+    before the atomic batch commits. Physical records remain the source of the
+    selected call's latest value and of all persistence/race checks. */
+function ownedArtifacts(chain: ToolChain, draft: Draft): Map<string, ArtifactOwner> {
+  const owned = new Map<string, ArtifactOwner>();
   for (const call of declaredCalls(chain, draft)) {
-    for (const ref of ownedRefs(staged(chain, draft, call.callRef))) owned.set(ref, call.name);
+    const record = staged(chain, draft, call.callRef);
+    for (const ref of ownedRefs(record)) {
+      if (!owned.has(ref)) owned.set(ref, { name: call.name, record });
+    }
   }
   return owned;
 }
 
-/** Every tool call this conversation declares.
+/** Restore the producing call's prepared snapshot for the current read check. */
+function ownerPrepared(chain: ToolChain, record: unknown): unknown {
+  if (!isJsonObject(record)) throw new ServiceError('corrupt-session', 503);
+  const prepared = record.prepared;
+  if (!isJsonObject(prepared) || Object.keys(prepared).length !== 2 || !('preparedRef' in prepared) || !('bytes' in prepared)) {
+    return prepared;
+  }
+  if (typeof prepared.preparedRef !== 'string' || typeof prepared.bytes !== 'number'
+    || !Number.isSafeInteger(prepared.bytes) || prepared.bytes < 0) {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  return evidenceValue(chain.artifactsDir, { artifactRef: prepared.preparedRef, bytes: prepared.bytes });
+}
+
+/** Every tool call the current path declares.
 
     A batch commits its declaration atomically, so the calls this batch staged
     itself count as declared: an evidence read may address an artifact a call
     of the same batch produced. */
 function declaredCalls(chain: ToolChain, draft: Draft): ToolCallEntry[] {
-  const calls = chain.messages().flatMap(message => message.toolCalls ?? []);
+  const calls = chain.artifactMessages().flatMap(message => message.toolCalls ?? []);
   for (const change of draft.changes) {
     const value = change.value;
     if (isJsonObject(value) && Array.isArray(value.toolCalls)) calls.push(...(value.toolCalls as ToolCallEntry[]));
@@ -434,26 +507,12 @@ function declaredCalls(chain: ToolChain, draft: Draft): ToolCallEntry[] {
   return calls;
 }
 
-/** One call's latest record: the batch's staged value, else the committed one. */
+/** One selected call's latest record: the batch's staged value, else physical state. */
 function staged(chain: ToolChain, draft: Draft, callRef: string): unknown {
   for (const change of [...draft.changes].reverse()) {
     if (change.id === `call:${callRef}`) return change.value;
   }
   return chain.records.get(`call:${callRef}`);
-}
-
-/** The declared material sources behind one conversation's own evidence.
-
-    The grant follows the material rather than the name of the reader, so an
-    evidence read carries the sources its producing tool declared. */
-function conversationSources(chain: ToolChain, owned: ReadonlyMap<string, string>): string[] {
-  const names = new Set(owned.values());
-  const sources: string[] = [];
-  for (const definition of chain.definitions.values()) {
-    if (!names.has(definition.name)) continue;
-    for (const source of definition.sources) if (!sources.includes(source)) sources.push(source);
-  }
-  return sources;
 }
 
 /** Await one execution, bounded by the turn's cooperative stop signal. */
@@ -494,9 +553,9 @@ function stopSignal(signal: AbortSignal): Promise<'stopped'> {
 
 /** The internal body of one read_artifact call.
 
-    The batch already resolved the reference against this conversation's own
-    material and authorized this read once on its prepared arguments; what
-    remains is the one bounded page of that resolved target. */
+    The batch already resolved the reference against the current path's own
+    material and authorized both the read_artifact operation and the producing
+    call; what remains is the one bounded page of that resolved target. */
 function readArtifactCall(chain: ToolChain, prepared: unknown): ArtifactPage {
   const read = prepared as { artifactRef: string; offset: number; limit: number };
   if (!Number.isSafeInteger(read.offset) || read.offset < 0) throw new ServiceError('invalid-arguments');

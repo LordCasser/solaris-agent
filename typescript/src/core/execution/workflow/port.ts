@@ -8,7 +8,7 @@ import type { WorkflowBinding, WorkflowChannel } from '../../../definitions/work
 import type { LoopChannel } from '../../../definitions/loopChannel.js';
 import type { ProviderProtocol } from '../../../llm/types.js';
 import type { DelegationState } from '../../conversation/delegation/state.js';
-import type { WorkflowRecord } from '../../../records/checkpoint.js';
+import type { InvestigationEntry, WorkflowRecord } from '../../../records/checkpoint.js';
 import type { Change } from '../../../storage/journal.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import type { FrozenRequest } from '../../model/request.js';
@@ -35,8 +35,10 @@ export type WorkflowPort = {
   readonly signal: AbortSignal;
   /** The latest committed checkpoint; the anchor recovery resumes from. */
   record(): WorkflowRecord;
-  /** Append one batch and mirror it into the live projections. */
+  /** Append one auxiliary batch and mirror it into the live projections. */
   append(changes: readonly Change[]): void;
+  /** Commit an explicit phase save at its qualified checkpoint boundary. */
+  save(record: WorkflowRecord): void;
   /** Resolve one configuration name to its frozen runtime binding. */
   binding(name: unknown): WorkflowBinding;
   /** The live carrier of one still-active investigation, if any. */
@@ -47,8 +49,10 @@ export type WorkflowPort = {
   dropInvestigation(key: string): void;
   /** A fresh turn id for a program-created investigation. */
   newTurnId(): string;
-  /** One committed tool call, resolved by its callRef. */
+  /** One call owned by this submission's tree or explicitly inherited fixed prefix. */
   call(callRef: unknown): CallRecord | undefined;
+  /** Recheck current read authority over a cached candidate's original history closure. */
+  readInvestigation(entry: InvestigationEntry): void;
   /** Report whether the admitted input already reached a terminal or checkpoint state. */
   settled(): boolean;
   /** The absolute deadline this input persisted at admission; a plain workflow has none. */

@@ -236,7 +236,7 @@ function stopChild(state: DelegationState, child: Child, error: unknown): void {
     delegated descendant never becomes a separate business input. */
 async function runRound(state: DelegationState, child: Child): Promise<boolean> {
   const attribution = requestAttribution(state.port.channel.kind, 'answer', child.record.requestId, child.record);
-  const frozen = buildRequest(child.binding.configuration, child.binding.model, buildInteractiveMessages(child.messages), attribution, child.modelTools);
+  const frozen = buildRequest(child.binding.configuration, child.binding.model, buildInteractiveMessages(state.port.readHistory(child.record.key)), attribution, child.modelTools);
   state.commit([{ id: `request:${frozen.ref}`, value: frozen.record }]);
   const result = await send(state, child, { requestRef: frozen.ref, record: frozen.record });
   if (result === null) return false;
@@ -299,6 +299,9 @@ function childChain(state: DelegationState, child: Child): ToolChain {
     requestId: child.record.requestId,
     conversationId: child.record.conversationId,
     messages: () => child.messages,
+    // A child owns one physical conversation and never borrows a parent fork,
+    // so its artifact ownership path is that same committed history.
+    artifactMessages: () => child.messages,
     authorize: action => state.port.toolDecision(action.action, action.tool, action.sources),
     commit: changes => {
       if (child.record.status === 'working' && !state.closing) state.commit(changes);

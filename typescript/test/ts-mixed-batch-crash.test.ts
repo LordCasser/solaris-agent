@@ -220,7 +220,7 @@ test('a mixed batch killed inside its ordinary call reopens as a recoverable clo
     assert.equal(record?.status, 'failed', `declared call ${String(at)} closes as failed`);
     assert.deepEqual((record?.error as Recorded).code, 'result-unknown', 'an unconfirmed dispatch is result-unknown, never a silent absence');
   }
-  const receipts = session.messages({ limit: 20 }).items.filter(item => item.role === 'tool');
+  const receipts = session.messages({ limit: 20 }).messages.filter(item => item.role === 'tool');
   assert.equal(receipts.length, 2, 'every declared call carries exactly one receipt');
   assert.equal(protocol.calls, 0, 'recovery re-dispatches nothing');
   assert.equal(session.view().status, 'failed');

@@ -113,6 +113,15 @@ function entries(lines: JournalLine[], prefix: string): { id: string; value: Rec
   return lines.flatMap(line => line.changes).filter(change => change.id.startsWith(prefix));
 }
 
+/** Assert the complete ordered key set of one node-only business commit. */
+function assertTimelineBatch(line: JournalLine, businessIds: readonly string[]): void {
+  const ids = line.changes.map(change => change.id);
+  const node = ids.find(id => id.startsWith('node:'));
+  const branch = ids.find(id => id.startsWith('branch:'));
+  assert.ok(node !== undefined && branch !== undefined);
+  assert.deepEqual(ids, [...businessIds, node, branch, 'current']);
+}
+
 function isCode(error: unknown, code: string): boolean {
   assert.ok(error instanceof ServiceError);
   assert.equal(error.code, code);
@@ -625,7 +634,7 @@ test('a cancel during an investigation keeps the checkpoint and never publishes 
   assert.deepEqual((values(lines, 'input:r1').at(-1) as Record<string, unknown>).status, 'cancelled');
   // 停止决定、cancelled 终态与调查收尾在同一批次提交(spec:取消与完成竞争)。
   const cancelBatch = lines.find(line => line.changes.some(change => change.id === 'stop')) as JournalLine;
-  assert.deepEqual(cancelBatch.changes.map(change => change.id), ['stop', 'input:r1', 'workflow']);
+  assertTimelineBatch(cancelBatch, ['stop', 'input:r1', 'workflow']);
   // P0-1:批内已派发的调用其外部动作已发生,记录与回执在停止后仍落盘
   // (echo 已成功、被打断的 fetch 以 result-unknown 收尾),不表现为"从未发生"。
   // D1 分档:unsafe 派发的 running 标记行先落,断言读 record id 的最新值。
@@ -725,7 +734,7 @@ test('a blocked investigation closes in the same batch as the blocked terminal',
   const lines = journalLines(dataDir, session);
   const blocked = lines.find(line => line.changes.some(change => change.id === 'input:r1' && change.value.status === 'blocked')) as JournalLine;
   // blocked 终态与调查收尾同批提交,不留悬空的 active 调查。
-  assert.deepEqual(blocked.changes.map(change => change.id), ['input:r1', 'workflow']);
+  assertTimelineBatch(blocked, ['input:r1', 'workflow']);
   const final = values(lines, 'workflow').at(-1) as Record<string, unknown>;
   assert.deepEqual((final.investigations as Record<string, Record<string, unknown>>).k, {
     conversationKey: 'conversation:investigation:k',
@@ -977,7 +986,7 @@ test('a workflow cancel cascades over the investigation child subtree', async t 
   // 取消批次原子携带停止决定、cancelled 终态、child 子树级联与调查收尾。
   const cancelBatch = lines.find(row => row.changes.some(change => change.id === 'stop')) as JournalLine;
   const [childKey] = [...latest(lines, 'conversation:child:').keys()];
-  assert.deepEqual(cancelBatch.changes.map(change => change.id), ['stop', 'input:r1', childKey, 'workflow']);
+  assertTimelineBatch(cancelBatch, ['stop', 'input:r1', childKey, 'workflow']);
   const record = latest(lines, 'conversation:child:').get(childKey) as Recorded;
   assert.deepEqual([record.status, record.code], ['cancelled', 'cancelled']);
   const final = values(lines, 'workflow').at(-1) as Record<string, unknown>;

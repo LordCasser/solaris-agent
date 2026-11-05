@@ -325,6 +325,32 @@ function openPrefix(t: TestContext, sessionId: string, prefix: string, protocol:
   return { session: server.createSession({ channel: CHANNEL, sessionId, principal: PRINCIPAL }), dataDir };
 }
 
+/** Encode these crash-only business batches with the SDK's timeline shape.
+
+    Every batch owns one node at its physical seq, including the initial
+    conversation and message:0. With no rewind/control batches in these
+    prefixes, the parent chain includes every batch and depth equals seq. */
+function crashTimeline(batches: Change[][], branchId: string): string {
+  const root = randomUUID();
+  let parent: string | null = null;
+  return batches.map((changes, index) => {
+    const seq = index + 1;
+    const nodeId = index === 0 ? root : randomUUID();
+    const decorated: Change[] = [
+      ...changes,
+      { id: `node:${nodeId}`, value: { nodeId, parent, seq, depth: seq } },
+      { id: `branch:${branchId}`, value: { branchId, head: nodeId, baseHead: root, createdSeq: 1 } },
+      { id: 'current', value: { branchId, head: nodeId } },
+    ];
+    if (index === 0) {
+      const pointId = randomUUID();
+      decorated.push({ id: `point:${pointId}`, value: { pointId, nodeId, kind: 'interactive-start' } });
+    }
+    parent = nodeId;
+    return `${JSON.stringify({ version: 1, seq, changes: decorated })}\n`;
+  }).join('');
+}
+
 /** The journal prefix a crash right after the stop batch leaves behind.
 
     The stop decision asks to preserve the queue, the queued input has no turn
@@ -336,7 +362,8 @@ function openPrefix(t: TestContext, sessionId: string, prefix: string, protocol:
     the one this finalize closes; `expiredAt` gives the queued input a deadline
     that already passed. */
 function crashPrefix(sessionId: string, crash: { turn?: 'running' | 'cancelled'; target?: string; expiredAt?: string } = {}): string {
-  const queued: Recorded = { requestId: 'r2', content: 'q2', status: 'queued', acceptedAt: AT };
+  const branchId = randomUUID();
+  const queued: Recorded = { requestId: 'r2', content: 'q2', branchId, status: 'queued', acceptedAt: AT };
   if (crash.expiredAt !== undefined) queued.deadlineAt = crash.expiredAt;
   const batches: Change[][] = [
     [
@@ -345,7 +372,7 @@ function crashPrefix(sessionId: string, crash: { turn?: 'running' | 'cancelled';
       { id: 'message:0', value: { index: 0, role: 'system', content: 'Answer each question.', createdAt: AT } },
     ],
     [
-      { id: 'input:r1', value: { requestId: 'r1', content: 'q1', status: 'included', acceptedAt: AT, turnId: 't1' } },
+      { id: 'input:r1', value: { requestId: 'r1', content: 'q1', branchId, status: 'included', acceptedAt: AT, turnId: 't1', includedAt: AT } },
       { id: 'turn:t1', value: { turnId: 't1', requestId: 'r1', status: 'running', startedAt: AT } },
       { id: 'message:1', value: { index: 1, role: 'user', content: 'q1', createdAt: AT, requestId: 'r1', turnId: 't1' } },
     ],
@@ -355,7 +382,7 @@ function crashPrefix(sessionId: string, crash: { turn?: 'running' | 'cancelled';
       ...(crash.turn === 'cancelled' ? [{ id: 'turn:t1', value: { turnId: 't1', requestId: 'r1', status: 'cancelled', startedAt: AT, finishedAt: AT } }] : []),
     ],
   ];
-  return batches.map((changes, index) => `${JSON.stringify({ version: 1, seq: index + 1, changes })}\n`).join('');
+  return crashTimeline(batches, branchId);
 }
 
 /** The journal prefix a crash right after the stop promoted the queue head leaves.
@@ -366,6 +393,7 @@ function crashPrefix(sessionId: string, crash: { turn?: 'running' | 'cancelled';
     behind it. The crash lands before that turn was dispatched, so no attempt
     record exists for it and only `recover()` can close it. */
 function crashAfterPromotionPrefix(sessionId: string): string {
+  const branchId = randomUUID();
   const batches: Change[][] = [
     [
       { id: 'session', value: { sessionId, channel: CHANNEL, kind: 'interactive', owner: PRINCIPAL, createdAt: AT } },
@@ -373,25 +401,25 @@ function crashAfterPromotionPrefix(sessionId: string): string {
       { id: 'message:0', value: { index: 0, role: 'system', content: 'Answer each question.', createdAt: AT } },
     ],
     [
-      { id: 'input:r1', value: { requestId: 'r1', content: 'q1', status: 'included', acceptedAt: AT, turnId: 't1' } },
+      { id: 'input:r1', value: { requestId: 'r1', content: 'q1', branchId, status: 'included', acceptedAt: AT, turnId: 't1', includedAt: AT } },
       { id: 'turn:t1', value: { turnId: 't1', requestId: 'r1', status: 'running', startedAt: AT } },
       { id: 'message:1', value: { index: 1, role: 'user', content: 'q1', createdAt: AT, requestId: 'r1', turnId: 't1' } },
     ],
     [
-      { id: 'input:r2', value: { requestId: 'r2', content: 'q2', status: 'queued', acceptedAt: AT } },
-      { id: 'input:r3', value: { requestId: 'r3', content: 'q3', status: 'queued', acceptedAt: AT } },
+      { id: 'input:r2', value: { requestId: 'r2', content: 'q2', branchId, status: 'queued', acceptedAt: AT } },
+      { id: 'input:r3', value: { requestId: 'r3', content: 'q3', branchId, status: 'queued', acceptedAt: AT } },
     ],
     [
       { id: 'stop', value: { status: 'cancelled', requestId: 'r1', requestedAt: AT, queue: 'preserve' } },
       { id: 'turn:t1', value: { turnId: 't1', requestId: 'r1', status: 'cancelled', startedAt: AT, finishedAt: AT } },
     ],
     [
-      { id: 'input:r2', value: { requestId: 'r2', content: 'q2', status: 'included', acceptedAt: AT, turnId: 't2' } },
+      { id: 'input:r2', value: { requestId: 'r2', content: 'q2', branchId, status: 'included', acceptedAt: AT, turnId: 't2', includedAt: AT } },
       { id: 'turn:t2', value: { turnId: 't2', requestId: 'r2', status: 'running', startedAt: AT } },
       { id: 'message:2', value: { index: 2, role: 'user', content: 'q2', createdAt: AT, requestId: 'r2', turnId: 't2' } },
     ],
   ];
-  return batches.map((changes, index) => `${JSON.stringify({ version: 1, seq: index + 1, changes })}\n`).join('');
+  return crashTimeline(batches, branchId);
 }
 
 type Loop = { server: AgentServer; session: Session; dataDir: string; clock: FakeClock };

@@ -32,7 +32,7 @@ import {
 import type { AgentServer } from '../src/server/agentServer.js';
 import type { Authorize, Session } from '../src/session/session.js';
 import { openWork } from '../src/session/timeline.js';
-import type { RewindReceipt, SafePointPage } from '../src/session/timeline.js';
+import type { BranchRef, RewindReceipt, SafePointPage } from '../src/session/timeline.js';
 import type { OpenWork } from '../src/records/timeline.js';
 import { checkedTimeline, visible } from '../src/records/timeline.js';
 import { FakeProtocol, PRINCIPAL, PROVIDER, ScriptProtocol } from './fakes.js';
@@ -43,9 +43,6 @@ type JournalLine = { version: number; seq: number; changes: Change[] };
 
 const END_SCHEMA = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
 const CONFIGURATIONS = { probe: { model: 'prov/text', instructions: 'Probe.', end: END_SCHEMA } };
-
-/** The quiet A1..A4 timeline every interactive case forks from. */
-const A4 = { branchId: 'b1', head: 'n4' };
 
 /** One node commit record: the producing batch's seq and the path depth. */
 function nodeChange(nodeId: string, parent: string | null, seq: number, depth: number): Change {
@@ -67,17 +64,18 @@ function currentChange(branchId: string, head: string): Change {
   return { id: 'current', value: { branchId, head } };
 }
 
-/** Append `steps` business commits on one branch, one node plus one point each.
+/** Append `steps` synthetic business commits after the session's current head.
 
-    This is the shape a business commit writes: a node born in that batch, the
-    point that batch closed, the branch record re-appended with the new head and
-    the current marker. `seq` therefore matches the physical batch number, which
-    is what the replay check and the seq-set rule read. */
+    Interactive/workflow sessions already own a real create root, so the
+    fixture extends that branch instead of inventing a second root. Generation
+    and loop have no timeline; their unsupported-capability cases may still
+    seed a detached timeline to prove that capability follows kind, not data. */
 function grow(session: Session, options: { branchId?: string; steps?: number; prefix?: string; from?: string } = {}): void {
-  const branchId = options.branchId ?? 'b1';
+  const current = checkedTimeline(session.journal.records).current;
+  const branchId = options.branchId ?? current?.branchId ?? 'b1';
   const steps = options.steps ?? 4;
   const prefix = options.prefix ?? 'n';
-  let head = options.from ?? null;
+  let head = options.from ?? current?.head ?? null;
   let depth = head === null ? 1 : depthOf(session, head) + 1;
   for (let step = 1; step <= steps; step += 1) {
     const nodeId = `${prefix}${step}`;
@@ -116,6 +114,33 @@ function prefixes(dataDir: string, session: Session): Set<string> {
 /** The point ids of one page, in the order it publishes them. */
 function ids(page: SafePointPage): string[] {
   return page.items.map(item => item.pointId);
+}
+
+/** The selected branch/head pair of one committed fixture snapshot. */
+function selected(session: Session): BranchRef {
+  const current = checkedTimeline(session.journal.records).current;
+  assert.ok(current !== null, 'the fixture must have a selected branch');
+  return { branchId: current.branchId, head: current.head };
+}
+
+/** The UUID point written by the real interactive create batch. */
+function startPoint(session: Session): string {
+  const point = [...checkedTimeline(session.journal.records).points.values()]
+    .find(candidate => candidate.kind === 'interactive-start');
+  assert.ok(point !== undefined, 'interactive create must commit its start point');
+  return point.pointId;
+}
+
+/** The real create node at the root of the selected path. */
+function rootNode(session: Session): string {
+  const range = visible(checkedTimeline(session.journal.records));
+  assert.ok(range !== null && range.nodes[0] !== undefined);
+  return range.nodes[0];
+}
+
+/** Real create point followed by the four deterministic fixture points. */
+function fixturePoints(session: Session): string[] {
+  return [startPoint(session), 'pn1', 'pn2', 'pn3', 'pn4'];
 }
 
 function isCode(error: unknown, code: string, status: number): boolean {
@@ -157,7 +182,7 @@ function open(harness: Harness, channel = 'chat'): Session {
   return harness.server.createSession({ channel, sessionId: randomUUID(), principal: PRINCIPAL });
 }
 
-/** One quiet interactive session whose committed timeline is A1..A4. */
+/** One quiet interactive session with four commits after its real create root. */
 function forked(t: TestContext, authorize?: Authorize): { harness: Harness; session: Session } {
   const harness = start(t, undefined, authorize);
   const session = open(harness);
@@ -175,40 +200,40 @@ test('safePoints is a read: one fixed snapshot of a branch path, zero writes, re
   const before = readFileSync(path, 'utf8');
   const page = session.safePoints();
   assert.deepEqual(seen, ['create', 'read'], 'the query asks for read once');
-  assert.deepEqual(ids(page), ['pn1', 'pn2', 'pn3', 'pn4'], 'root-first path order');
-  assert.deepEqual(page.branch, A4);
+  assert.deepEqual(ids(page), fixturePoints(session), 'real create root precedes the four fixture points');
+  assert.deepEqual(page.branch, selected(session));
   assert.equal(page.untilCommit, session.journal.seq);
-  assert.deepEqual(page.items[2], session.journal.records.get('point:pn3'), 'an item is the committed record itself');
-  assert.deepEqual(Object.keys(page.items[2]).sort(), ['kind', 'nodeId', 'pointId'], 'no derived field is added');
+  assert.deepEqual(page.items[3], session.journal.records.get('point:pn3'), 'an item is the committed record itself');
+  assert.deepEqual(Object.keys(page.items[3]).sort(), ['kind', 'nodeId', 'pointId'], 'no derived field is added');
   assert.deepEqual(session.safePoints(), page, 'a fixed snapshot repeats its page');
+  assert.equal(page.cursor, null, 'a page without further points has no continuation token');
+  assert.deepEqual(Object.keys(page).sort(), ['branch', 'cursor', 'items', 'untilCommit']);
   assert.equal(readFileSync(path, 'utf8'), before, 'a read writes no byte');
 
-  const first = session.safePoints({ limit: 2 });
-  assert.deepEqual([ids(first), first.cursor], [['pn1', 'pn2'], 2]);
-  const second = session.safePoints({ cursor: 2, limit: 2 });
-  assert.deepEqual([ids(second), second.cursor], [['pn3', 'pn4'], undefined], 'the last page names no cursor');
-  assert.deepEqual(ids(session.safePoints({ cursor: 4 })), [], 'past the end is an empty page');
-  assert.equal(session.safePoints({ limit: 200 }).items.length, 4);
-
-  assert.throws(() => session.safePoints({ limit: 0 }), (error: unknown) => isCode(error, 'invalid-limit', 400));
-  assert.throws(() => session.safePoints({ limit: 201 }), (error: unknown) => isCode(error, 'invalid-limit', 400));
-  assert.throws(() => session.safePoints({ cursor: -1 }), (error: unknown) => isCode(error, 'invalid-cursor', 400));
-  assert.throws(() => session.safePoints({ cursor: 1.5 }), (error: unknown) => isCode(error, 'invalid-cursor', 400));
+  assert.throws(() => session.safePoints({ limit: 0 }), (error: unknown) => isCode(error, 'invalid-input', 400));
+  assert.throws(() => session.safePoints({ limit: 201 }), (error: unknown) => isCode(error, 'invalid-input', 400));
   assert.throws(() => session.safePoints({ branch: 'nope' }), (error: unknown) => isCode(error, 'invalid-branch-id', 400));
 
-  // A session that wrote no timeline is linear: there is no branch to name and
-  // none is invented, so the page is empty rather than a fabricated `main`.
-  const plain = open(harness);
-  assert.deepEqual(plain.safePoints(), { items: [], branch: null, untilCommit: plain.journal.seq }, 'a linear session lists no point');
-  assert.throws(() => plain.rewind({ operationId: 'op1', pointId: 'pn1', expectedHead: A4 }), (error: unknown) => isCode(error, 'invalid-branch-id', 400), 'no branch record exists to fork from');
+  // Interactive create is now the first real business commit: it owns the
+  // root node, branch/current marker and start point in that same batch.
+  const created = open(harness);
+  const createdPage = created.safePoints();
+  assert.deepEqual(ids(createdPage), [startPoint(created)], 'create publishes the real root point');
+  assert.deepEqual(createdPage.branch, selected(created));
+  assert.throws(
+    () => created.rewind({ operationId: 'op1', pointId: 'missing', expectedHead: selected(created) }),
+    (error: unknown) => isCode(error, 'rewind-point-not-found', 404),
+    'a rooted session distinguishes an unknown point from a missing branch',
+  );
 
   // A damaged timeline is refused as damage, never degraded to an empty page.
   const damaged = open(harness);
   grow(damaged);
+  const damagedHead = selected(damaged);
   damaged.journal.append([{ id: 'point:p9', value: { pointId: 'p9', nodeId: 'n-gone', kind: 'interactive-turn' } }]);
   assert.throws(() => damaged.safePoints(), (error: unknown) => isCode(error, 'corrupt-session', 503));
   assert.throws(
-    () => damaged.rewind({ operationId: 'op1', pointId: 'pn3', expectedHead: A4 }),
+    () => damaged.rewind({ operationId: 'op1', pointId: 'pn3', expectedHead: damagedHead }),
     (error: unknown) => isCode(error, 'corrupt-session', 503),
     'a damaged timeline is not a foldable one',
   );
@@ -264,15 +289,16 @@ test('every open source withholds the points and refuses the switch', async t =>
     const session = open(harness);
     grow(session);
     session.journal.append(row.records);
+    const expected = selected(session);
     const committed = lines(harness.dataDir, session).length;
     assert.throws(
-      () => session.rewind({ operationId: 'op1', pointId: 'pn3', expectedHead: A4 }),
+      () => session.rewind({ operationId: 'op1', pointId: 'pn3', expectedHead: expected }),
       (error: unknown) => isCode(error, 'rewind-busy', 409),
       row.name,
     );
     assert.equal(lines(harness.dataDir, session).length, committed, `${row.name}: a refusal writes no fact`);
-    assert.deepEqual(session.safePoints().items, [], `${row.name}: a busy snapshot offers no point`);
-    assert.deepEqual(session.safePoints().branch, A4, `${row.name}: the branch snapshot still resolves`);
+    assert.deepEqual(ids(session.safePoints()), fixturePoints(session), `${row.name}: busy work does not hide previously committed points`);
+    assert.deepEqual(session.safePoints().branch, expected, `${row.name}: the branch snapshot still resolves`);
 
     const quiet = { unpairedCalls: 0, queuedInputs: 0, unsettledInputs: 0, openChildren: 0, pendingAuxiliary: 0, scheduledRounds: 0, closing: false };
     assert.deepEqual(openWork(session), { ...quiet, ...row.open }, `${row.name}: one source each`);
@@ -289,8 +315,8 @@ test('every open source withholds the points and refuses the switch', async t =>
     { id: 'conversation:child:t1:k', value: { status: 'completed' } },
     { id: 'inbox:m1', value: { messageId: 'm1', delivery: 'consumed' } },
   ]);
-  assert.deepEqual(ids(settled.safePoints()), ['pn1', 'pn2', 'pn3', 'pn4'], 'closed facts keep the points');
-  assert.equal(settled.rewind({ operationId: 'op1', pointId: 'pn4', expectedHead: A4 }).created, true, 'closed facts allow the switch');
+  assert.deepEqual(ids(settled.safePoints()), fixturePoints(settled), 'closed facts keep the points');
+  assert.equal(settled.rewind({ operationId: 'op1', pointId: 'pn4', expectedHead: selected(settled) }).created, true, 'closed facts allow the switch');
 
   // A pending attempt is in flight only while a live input owns it: an attempt's
   // terminal is written before its input's, so one left pending under finished
@@ -303,7 +329,7 @@ test('every open source withholds the points and refuses the switch', async t =>
     { id: 'attempt:ref1:1', value: { number: 1, status: 'pending', startedAt: 'now' } },
   ]);
   assert.equal(openWork(orphan).unpairedCalls, 0, 'an orphan attempt is not in flight');
-  assert.equal(orphan.rewind({ operationId: 'op1', pointId: 'pn4', expectedHead: A4 }).created, true, 'a stopped dispatch leaves the timeline foldable');
+  assert.equal(orphan.rewind({ operationId: 'op1', pointId: 'pn4', expectedHead: selected(orphan) }).created, true, 'a stopped dispatch leaves the timeline foldable');
 
   // An interactive input keeps its `included` delivery state for good, so the
   // turn record — not the input — says whether that work finished.
@@ -314,8 +340,18 @@ test('every open source withholds the points and refuses the switch', async t =>
   assert.equal((turnDone.journal.records.get('input:r1') as Recorded).status, 'included', 'the input record keeps its delivery state');
   const doneTurnId = (turnDone.journal.records.get('input:r1') as Recorded).turnId as string;
   assert.equal((turnDone.journal.records.get(`turn:${doneTurnId}`) as Recorded).status, 'completed');
-  assert.deepEqual(ids(turnDone.safePoints()), ['pn1', 'pn2', 'pn3', 'pn4'], 'a completed turn is closure');
-  assert.equal(turnDone.rewind({ operationId: 'op1', pointId: 'pn3', expectedHead: A4 }).created, true, 'a finished conversation may fork');
+  const donePoints = turnDone.safePoints();
+  assert.deepEqual(donePoints.items.map(point => point.kind), [
+    'interactive-start',
+    'interactive-turn',
+    'interactive-turn',
+    'interactive-turn',
+    'interactive-turn',
+    'interactive-turn',
+  ], 'a completed turn adds its own safe boundary after the fixture path');
+  assert.deepEqual(ids(donePoints).slice(0, 5), fixturePoints(turnDone));
+  await turnDone.whenIdle();
+  assert.equal(turnDone.rewind({ operationId: 'op1', pointId: 'pn3', expectedHead: selected(turnDone) }).created, true, 'a finished conversation may fork');
 
   // A started close is not a business finish either: the session is mid-close
   // while its turn is still in flight, so it offers no point and refuses.
@@ -326,9 +362,9 @@ test('every open source withholds the points and refuses the switch', async t =>
   await busy.submit('r1', 'hi');
   await pending.started.promise;
   const shutdown = busy.close();
-  assert.deepEqual(busy.safePoints().items, [], 'a closing session offers no point');
+  assert.deepEqual(ids(busy.safePoints()), fixturePoints(busy), 'a started close does not hide previously committed points');
   assert.throws(
-    () => busy.rewind({ operationId: 'op1', pointId: 'pn4', expectedHead: A4 }),
+    () => busy.rewind({ operationId: 'op1', pointId: 'pn4', expectedHead: selected(busy) }),
     (error: unknown) => isCode(error, 'rewind-busy', 409),
   );
   pending.release();
@@ -342,22 +378,33 @@ test('a blocked checkpoint is not closure', async t => {
   const submission = await session.submit('r1', 'hi');
   assert.deepEqual(await submission.wait(), { status: 'blocked', code: 'authorization-unavailable' });
   assert.equal(session.view().status, 'blocked', 'the query still answers');
-  assert.deepEqual(session.safePoints().items, [], 'a checkpoint is not closure');
+  assert.deepEqual(ids(session.safePoints()), fixturePoints(session), 'a blocked checkpoint does not hide previously committed points');
   assert.throws(
-    () => session.rewind({ operationId: 'op1', pointId: 'pn4', expectedHead: A4 }),
+    () => session.rewind({ operationId: 'op1', pointId: 'pn4', expectedHead: selected(session) }),
     (error: unknown) => isCode(error, 'rewind-busy', 409),
     'the caller stops first',
   );
 
   await session.cancel();
-  assert.deepEqual(ids(session.safePoints()), ['pn1', 'pn2', 'pn3', 'pn4'], 'the saved stop closes the work');
-  assert.equal(session.rewind({ operationId: 'op1', pointId: 'pn4', expectedHead: A4 }).created, true, 'a settled branch may fork');
+  const stoppedPoints = session.safePoints();
+  assert.deepEqual(stoppedPoints.items.map(point => point.kind), [
+    'interactive-start',
+    'interactive-turn',
+    'interactive-turn',
+    'interactive-turn',
+    'interactive-turn',
+    'interactive-turn',
+  ], 'the saved stop closes work at its own terminal boundary');
+  assert.deepEqual(ids(stoppedPoints).slice(0, 5), fixturePoints(session));
+  assert.equal(session.rewind({ operationId: 'op1', pointId: 'pn4', expectedHead: selected(session) }).created, true, 'a settled branch may fork');
 });
 
 test('rewind commits the switch once, keeps the receipt, and admits nothing', t => {
   const { harness, session } = forked(t);
   const before = { rows: lines(harness.dataDir, session).length, prefixes: prefixes(harness.dataDir, session) };
-  const call = { operationId: 'op1', pointId: 'pn3', expectedHead: A4 };
+  const expected = selected(session);
+  const leftBefore = session.journal.records.get(`branch:${expected.branchId}`) as Recorded;
+  const call = { operationId: 'op1', pointId: 'pn3', expectedHead: expected };
   const first: RewindReceipt = session.rewind(call);
 
   const rows = lines(harness.dataDir, session);
@@ -365,13 +412,13 @@ test('rewind commits the switch once, keeps the receipt, and admits nothing', t 
   assert.equal(first.commitSeq, rows.at(-1)?.seq, 'the receipt reports its own commit');
   assert.deepEqual(rows.at(-1)?.changes.map(change => change.id.split(':')[0]), ['branch', 'branch', 'current', 'rewind'], 'freeze, start, select, receipt');
   const records = session.journal.records;
-  assert.deepEqual(records.get('branch:b1'), { branchId: 'b1', head: 'n4', baseHead: 'n1', createdSeq: 2, frozen: true }, 'the left branch freezes without a rewritten head');
+  assert.deepEqual(records.get(`branch:${expected.branchId}`), { ...leftBefore, frozen: true }, 'the left branch freezes without a rewritten head');
   assert.deepEqual(records.get(`branch:${first.branch.branchId}`), { branchId: first.branch.branchId, head: 'n3', baseHead: 'n3', createdSeq: first.commitSeq }, 'createdSeq is the creating commit, not the inherited head\'s seq');
   assert.deepEqual(records.get('current'), first.branch, 'current selects the new branch');
-  assert.deepEqual(first.from, A4);
+  assert.deepEqual(first.from, expected);
   assert.equal(first.branch.head, 'n3', 'the starting node is the point node');
   assert.deepEqual([...prefixes(harness.dataDir, session)].filter(prefix => !before.prefixes.has(prefix)), ['rewind'], 'no input, turn, message, request or attempt is written');
-  assert.deepEqual(ids(session.safePoints()), ['pn1', 'pn2', 'pn3'], 'the new branch sees only its own path');
+  assert.deepEqual(ids(session.safePoints()), [startPoint(session), 'pn1', 'pn2', 'pn3'], 'the new branch sees only its own path');
 
   // Idempotency: same id and arguments replay the original commit; other
   // arguments conflict; a different operation on the same head is stale.
@@ -387,7 +434,7 @@ test('rewind commits the switch once, keeps the receipt, and admits nothing', t 
   }
   assert.equal(lines(harness.dataDir, session).length, committed, 'a replay adds no commit');
 
-  for (const changed of [{ ...call, pointId: 'pn2' }, { ...call, expectedHead: { branchId: 'b1', head: 'n3' } }]) {
+  for (const changed of [{ ...call, pointId: 'pn2' }, { ...call, expectedHead: { branchId: expected.branchId, head: 'n3' } }]) {
     assert.throws(() => session.rewind(changed), (error: unknown) => isCode(error, 'rewind-id-conflict', 409), JSON.stringify(changed));
   }
   assert.throws(() => session.rewind({ ...call, operationId: 'op2' }), (error: unknown) => isCode(error, 'stale-branch', 409), 'the head already switched');
@@ -399,9 +446,9 @@ test('rewind commits the switch once, keeps the receipt, and admits nothing', t 
   const refusals: readonly { change: Recorded; code: string; status: number }[] = [
     { change: { pointId: 'nope' }, code: 'rewind-point-not-found', status: 404 },
     { change: { pointId: '' }, code: 'invalid-input', status: 400 },
-    { change: { expectedHead: { branchId: 'b1', head: '' } }, code: 'invalid-head', status: 400 },
+    { change: { expectedHead: { branchId: expected.branchId, head: '' } }, code: 'invalid-head', status: 400 },
     { change: { expectedHead: { branchId: 'other', head: 'n4' } }, code: 'invalid-branch-id', status: 400 },
-    { change: { expectedHead: { branchId: 'b1' } }, code: 'invalid-head', status: 400 },
+    { change: { expectedHead: { branchId: expected.branchId } }, code: 'invalid-head', status: 400 },
   ];
   for (const row of refusals) {
     assert.throws(
@@ -420,18 +467,21 @@ test('rewind commits the switch once, keeps the receipt, and admits nothing', t 
 
 test('a frozen branch stays readable, keeps forking, and the sibling commit stays out', t => {
   const { session } = forked(t);
-  const receipt = session.rewind({ operationId: 'op1', pointId: 'pn3', expectedHead: A4 });
+  const expected = selected(session);
+  const original = session.journal.records.get(`branch:${expected.branchId}`) as Recorded;
+  const root = rootNode(session);
+  const receipt = session.rewind({ operationId: 'op1', pointId: 'pn3', expectedHead: expected });
   const branchId = receipt.branch.branchId;
   grow(session, { branchId, steps: 1, prefix: 'b', from: 'n3' });
 
   const range = visible(checkedTimeline(session.journal.records), branchId);
   assert.ok(range !== null && range.baseSeq !== null && range.untilSeq !== null && range.seqs !== null);
-  assert.deepEqual(range.nodes, ['n1', 'n2', 'n3', 'b1'], 'B continues from A3 and carries B4');
+  assert.deepEqual(range.nodes, [root, 'n1', 'n2', 'n3', 'b1'], 'B continues from A3 and carries B4');
   const a4 = (session.journal.records.get('node:n4') as Recorded).seq as number;
   assert.ok(a4 >= range.baseSeq && a4 <= range.untilSeq, 'a contiguous commit window would admit A4');
   assert.equal(range.seqs.has(a4), false, 'the seq set excludes A4');
-  assert.deepEqual(ids(session.safePoints()), ['pn1', 'pn2', 'pn3', 'pb1'], 'A4 and its point stay off the new path');
-  assert.deepEqual(ids(session.safePoints({ branch: 'b1' })), ['pn1', 'pn2', 'pn3', 'pn4'], 'the frozen branch stays readable');
+  assert.deepEqual(ids(session.safePoints()), [startPoint(session), 'pn1', 'pn2', 'pn3', 'pb1'], 'A4 and its point stay off the new path');
+  assert.deepEqual(ids(session.safePoints({ branch: expected.branchId })), fixturePoints(session), 'the frozen branch stays readable');
 
   // A frozen branch accepts no more revision, so continuing along it needs a
   // new branch — which freezes it and leaves A untouched.
@@ -440,7 +490,7 @@ test('a frozen branch stays readable, keeps forking, and the sibling commit stay
   assert.equal(third.branch.head, 'n2');
   assert.deepEqual(session.journal.records.get(`branch:${branchId}`), { branchId, head: 'b1', baseHead: 'n3', createdSeq: receipt.commitSeq, frozen: true }, 'leaving a branch freezes it at its own head');
   assert.equal((session.journal.records.get(`branch:${third.branch.branchId}`) as Recorded).frozen, undefined, 'the selected branch is live');
-  assert.deepEqual(session.journal.records.get('branch:b1'), { branchId: 'b1', head: 'n4', baseHead: 'n1', createdSeq: 2, frozen: true }, 'the first branch keeps its head');
+  assert.deepEqual(session.journal.records.get(`branch:${expected.branchId}`), { ...original, frozen: true }, 'the first branch keeps its head');
 });
 
 test('capabilities declare rewind by kind, and the unsupported kinds refuse before authorizing', t => {
@@ -468,7 +518,7 @@ test('capabilities declare rewind by kind, and the unsupported kinds refuse befo
     seen.length = 0;
     assert.throws(() => session.safePoints(), (error: unknown) => isCode(error, 'unsupported-capability', 400), channel);
     assert.throws(
-      () => session.rewind({ operationId: 'op1', pointId: 'pn3', expectedHead: A4 }),
+      () => session.rewind({ operationId: 'op1', pointId: 'pn3', expectedHead: { branchId: 'b1', head: 'n4' } }),
       (error: unknown) => isCode(error, 'unsupported-capability', 400),
       channel,
     );

@@ -82,6 +82,8 @@ test('a second turn reuses the committed main-conversation history', async t => 
     status: 'completed',
     createdAt: session.createdAt,
     capabilities: { rewind: true },
+    branch: session.safePoints().branch,
+    active: false,
   });
   const history = protocol.requests[1].payload.messages;
   assert.deepEqual(history.map(message => message.role), ['system', 'user', 'assistant', 'user']);
@@ -89,7 +91,12 @@ test('a second turn reuses the committed main-conversation history', async t => 
   assert.ok(history[0].content.startsWith('<material_isolation>'));
   assert.ok(history[0].content.includes('Answer each question.'));
   const lines = journalLines(dataDir, session);
-  assert.deepEqual(lines[0].changes.map(change => change.id), ['session', 'conversation', 'message:0']);
+  const initialIds = lines[0].changes.map(change => change.id);
+  const rootNode = initialIds.find(id => id.startsWith('node:'));
+  const rootBranch = initialIds.find(id => id.startsWith('branch:'));
+  const rootPoint = initialIds.find(id => id.startsWith('point:'));
+  assert.ok(rootNode !== undefined && rootBranch !== undefined && rootPoint !== undefined);
+  assert.deepEqual(initialIds, ['session', 'conversation', 'message:0', rootNode, rootBranch, 'current', rootPoint]);
   assert.equal(lines[0].changes[0].value.kind, 'interactive');
   assert.deepEqual(entries(lines, 'message:').map(change => change.id), [
     'message:0',
@@ -132,23 +139,23 @@ test('messages paginate by physical index and never return the private prefix', 
   await (await session.submit('r1', 'hello')).wait();
   await (await session.submit('r2', 'again')).wait();
   const all = session.messages();
-  assert.deepEqual(all.items.map(item => [item.index, item.role, item.content]), [
+  assert.deepEqual(all.messages.map(item => [item.index, item.role, item.content]), [
     [1, 'user', 'hello'],
     [2, 'assistant', 'answer:hello'],
     [3, 'user', 'again'],
     [4, 'assistant', 'answer:again'],
   ]);
-  assert.equal(all.cursor, undefined);
-  assert.deepEqual(all.items.map(item => item.requestId), ['r1', 'r1', 'r2', 'r2']);
+  assert.equal(all.nextCursor, null);
+  assert.deepEqual(all.messages.map(item => item.requestId), ['r1', 'r1', 'r2', 'r2']);
   const head = session.messages({ limit: 3 });
-  assert.deepEqual(head.items.map(item => item.index), [1, 2, 3]);
-  assert.equal(head.cursor, 4);
-  const tail = session.messages({ limit: 3, cursor: 4 });
-  assert.deepEqual(tail.items.map(item => item.index), [4]);
-  assert.equal(tail.cursor, undefined);
-  assert.throws(() => session.messages({ limit: 0 }), (error: unknown) => isCode(error, 'invalid-limit'));
-  assert.throws(() => session.messages({ cursor: 0 }), (error: unknown) => isCode(error, 'invalid-cursor'));
-  assert.throws(() => session.messages({ cursor: 9 }), (error: unknown) => isCode(error, 'invalid-cursor'));
+  assert.deepEqual(head.messages.map(item => item.index), [1, 2, 3]);
+  assert.equal(typeof head.nextCursor, 'string');
+  const tail = session.messages({ limit: 3, cursor: head.nextCursor ?? '' });
+  assert.deepEqual(tail.messages.map(item => item.index), [4]);
+  assert.equal(tail.nextCursor, null);
+  assert.throws(() => session.messages({ limit: 0 }), (error: unknown) => isCode(error, 'invalid-input'));
+  assert.throws(() => session.messages({ cursor: '' }), (error: unknown) => isCode(error, 'invalid-cursor'));
+  assert.throws(() => session.messages({ cursor: '9' }), (error: unknown) => isCode(error, 'invalid-cursor'));
 });
 
 test('cancel stops the active turn and discards the queued inputs in one batch', async t => {
@@ -176,7 +183,7 @@ test('cancel stops the active turn and discards the queued inputs in one batch',
   assert.equal(turnOf(journalLines(dataDir, session), 'r1').status, 'cancelled');
   const third = await session.submit('r3', 'next');
   assert.deepEqual(await third.wait(), { status: 'completed', output: 'late' });
-  assert.deepEqual(session.messages().items.map(item => item.content), ['hello', 'next', 'late']);
+  assert.deepEqual(session.messages().messages.map(item => item.content), ['hello', 'next', 'late']);
 });
 
 test('a failed turn discards the queued inputs instead of starting them', async t => {
@@ -213,7 +220,7 @@ test('restart keeps the conversation history for the next turn', async t => {
   servers.push(reopened);
   const restored = reopened.createSession({ channel: 'chat', sessionId, principal: PRINCIPAL });
   assert.equal(restored.view().status, 'completed');
-  assert.deepEqual(restored.messages().items.map(item => item.content), ['hello', 'answer:hello']);
+  assert.deepEqual(restored.messages().messages.map(item => item.content), ['hello', 'answer:hello']);
   assert.deepEqual(await (await restored.submit('r2', 'again')).wait(), { status: 'completed', output: 'answer:again' });
   const history = second.requests[0].payload.messages;
   assert.deepEqual(history.map(message => message.role), ['system', 'user', 'assistant', 'user']);

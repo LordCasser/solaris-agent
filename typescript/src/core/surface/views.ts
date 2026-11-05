@@ -39,6 +39,10 @@ export type SessionView = {
   status: string;
   createdAt: string;
   capabilities: SessionCapabilities;
+  /** Present only for interactive/workflow summaries, from the committed current marker. */
+  branch?: { branchId: string; head: string } | null;
+  /** Present only for interactive/workflow summaries; derived from current-branch work. */
+  active?: boolean;
   loop?: unknown;
 };
 

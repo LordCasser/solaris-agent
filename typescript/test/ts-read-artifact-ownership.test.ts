@@ -100,10 +100,16 @@ test("another conversation's artifact reference is refused without asking the ho
     { toolCalls: [readCall()] },
     { text: 'refused' },
   ]);
-  const harness = start(t, protocol, { tools: [bigTool()] });
+  let reader: Session | undefined;
+  const dispatchReads: Access[] = [];
+  const harness = start(t, protocol, { tools: [bigTool()], authorize: access => {
+    if (reader !== undefined && access.action === 'read' && access.tool?.name === 'read_artifact'
+      && ![...reader.journal.records.values()].some(value => (value as { name?: string }).name === 'read_artifact')) dispatchReads.push(access);
+    return true;
+  } });
   const producer = open(harness);
   assert.deepEqual(await (await producer.submit('r1', 'hello')).wait(), { status: 'completed', output: 'stored' });
-  const reader = open(harness);
+  reader = open(harness);
   // The same artifact bytes are placed in the reader's own directory: the file
   // exists and its digest matches, so ownership is the only thing left to judge.
   mkdirSync(artifactsOf(harness, reader), { recursive: true });
@@ -114,12 +120,12 @@ test("another conversation's artifact reference is refused without asking the ho
   assert.equal(record.name, 'read_artifact');
   assert.equal(record.status, 'failed');
   assert.equal((record.error as { code?: string }).code, 'artifact-not-found');
-  const receipt = reader.messages().items.find(item => item.name === 'read_artifact');
+  const receipt = reader.messages().messages.find(item => item.name === 'read_artifact');
   assert.equal(receipt?.isError, true);
   assert.equal(receipt?.content.includes('xxxx'), false);
-  // Only tool questions count here: the surface read of the conversation's own
-  // messages is a different authorization, and this call must raise neither.
-  assert.deepEqual(harness.accesses.filter(access => access.action === 'read' && access.tool !== undefined), []);
+  // Capture only dispatch questions: later history delivery separately checks
+  // the failed call's original prepared arguments under current read rights.
+  assert.deepEqual(dispatchReads, []);
 });
 
 test("a reference this conversation produced reads back with its producing tool's sources", async t => {
@@ -133,11 +139,11 @@ test("a reference this conversation produced reads back with its producing tool'
   assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'read it' });
   const records = recordsOf(harness, session);
   assert.deepEqual(records.map(record => [record.name, record.status]), [['big', 'succeeded'], ['read_artifact', 'succeeded']]);
-  const receipt = session.messages().items.find(item => item.name === 'read_artifact');
+  const receipt = session.messages().messages.find(item => item.name === 'read_artifact');
   assert.equal(receipt?.isError, false);
   assert.ok(receipt?.content.includes('xxxx'));
   assert.ok(receipt?.content.includes('"nextOffset":32'));
-  const read = harness.accesses.find(access => access.action === 'read');
+  const read = harness.accesses.find(access => access.action === 'read' && access.tool?.name === 'read_artifact');
   assert.deepEqual(read?.tool, { name: 'read_artifact', arguments: { artifactRef: REF, offset: 0, limit: 32 } });
   assert.deepEqual(read?.sources, DECLARED_SOURCES);
 });
@@ -148,14 +154,17 @@ test('a denied read authorization refuses the call without reading the artifact'
     { toolCalls: [readCall()] },
     { text: 'denied' },
   ]);
-  const harness = start(t, protocol, { tools: [bigTool()], authorize: access => !(access.action === 'read' && access.tool !== undefined) });
+  const harness = start(t, protocol, { tools: [bigTool()], authorize: access => !(access.action === 'read' && access.tool?.name === 'read_artifact') });
   const session = open(harness);
-  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'denied' });
+  assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'failed', code: 'forbidden' });
   const read = recordsOf(harness, session)[1];
   assert.equal(read.name, 'read_artifact');
   assert.equal(read.status, 'not-executed');
   assert.equal((read.error as { code?: string }).code, 'forbidden');
-  const receipt = session.messages().items.find(item => item.name === 'read_artifact');
+  assert.equal(read.evidence, undefined);
+  assert.throws(() => session.messages(), { code: 'forbidden' });
+  // Inspect the committed fact only in the test: public delivery remains denied.
+  const receipt = session.interactive?.history.find(item => item.name === 'read_artifact');
   assert.equal(receipt?.isError, true);
   assert.equal(receipt?.content.includes('xxxx'), false);
 });

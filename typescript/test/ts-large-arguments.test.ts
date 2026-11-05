@@ -290,7 +290,7 @@ test('d) a value parse amplifies over 1MiB is refused before dispatch', async t 
   assert.deepEqual(containing(scenario.dataDir, inflated.slice(0, 4096)), [], 'the oversized value was never written');
   assert.deepEqual(filesUnder(scenario.dataDir).filter(file => file.bytes > MIB), []);
 
-  const receipt = scenario.session.messages().items.find(item => item.role === 'tool');
+  const receipt = scenario.session.messages().messages.find(item => item.role === 'tool');
   assert.equal(receipt?.isError, true);
   assert.match(receipt?.content ?? '', /tool-arguments-too-large/);
 

@@ -24,12 +24,15 @@ F4 已实现 interactive 主 conversation 的记录与投影,F5 扩展了工具�
 
 F7 由子模块 [delegation](delegation/README.md) 提供:子项记录 `conversation:child:<父turnId>:<key>`、inbox 记录 `inbox:<callRef>`、四个保留协调工具(create/observe/cancel/message)的 schema 与派发、等待环检测与显式恢复。子项消息沿用同一 `message:<conversationId>:<index>` 命名空间,主对话的 `messages()` 投影只读纯物理 id,因此子项正文与 delta 不进入主对话公开流。
 
+**同步投递 staging**:[inbox.ts](inbox.ts) 的 `deliver` 供普通 interactive `submit`(next-turn)与 delegation `send`(next-step)共用,按 locate → 既有 authorize → stage 返回原批次、原接纳记录与 `wakeup = next-turn`,错误原样传播。`claim` 只合并调用方已确定 pending 集的消费修订与原物理消息;空集不产生 change。最终提交、幂等、branch、队列、句柄登记和执行仍归原调用方,不新增状态或授权问询。
+
 未实现:branch/head 与 rewind 索引、压缩替换区间、正文 delta/partial 投影(F9/F11)。
 
 ## 文件
 
 - `conversation.ts`:`ConversationMessage`(含 `ToolCallEntry`/tool 回执字段)/`ConversationRecord` 形状、`CONVERSATION_ID`/`PREFIX_INDEX`、`conversationInit`(初始化批次:conversation + 私有前缀)、`messageChange(scope?)`、`isPrefix`、`parseMessage`/`loadMessages`(形状、位置连续与 call/回执配对校验)、`checkPairing`。
 - `turn.ts`:`TurnRecord`/`TurnStatus`/`TurnOutcome` 形状、`open`(是否占用 turn 槽)、`turnChange`、`parseTurn`/`loadTurns`。
+- `inbox.ts`:`TargetKind`/`Delivery`、同步 `deliver` 定位/既有授权/staging 与 target wakeup 决定、纯 `claim` 消费修订和消息组批;不写 Journal、不持状态。
 - `delegation/`:受监督父子对话——[子模块 README](delegation/README.md) 逐文件说明创建、观察/等待、ask/send、取消、等待图与恢复。
 
 上一级:[core](../README.md) · [TypeScript README](../../../README.md)

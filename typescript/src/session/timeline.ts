@@ -8,31 +8,35 @@
     prepares a starting point, and the continuation that lands on it is a
     separate action.
 
-    `rewind` is synchronous on purpose: the whole check-then-append block runs
-    without an await, so no stop decision, no new input and no terminal of an
-    in-flight call can interleave with it. That single block *is* the session's
-    serial commit boundary, which is why the switch cannot half-happen and why
-    two operations on the same `expectedHead` cannot both win.
+    `rewind` is synchronous on purpose. Host authorization callbacks may still
+    reenter the session, so it fixes target History before asking and rebuilds
+    the timeline after they return. The final check-then-append block has no
+    callback or await: that block is the session's serial commit boundary,
+    which is why the switch cannot half-happen and why two operations on the
+    same `expectedHead` cannot both win.
 
     Branch membership is the seq set of an ancestor chain (design-f9 §三之二):
     `records/timeline` returns that chain, and the read paths that filter by it
     arrive with F9-3. A frozen branch stays readable, so both operations resolve
     a branch by name instead of following `current` silently. */
+import { CONVERSATION_KEY } from '../core/conversation/conversation.js';
 import { REWIND_KINDS } from '../core/surface/views.js';
 import { ServiceError } from '../errors/serviceError.js';
+import { checkedRecord, WORKFLOW_KEY } from '../records/checkpoint.js';
 import { LOOP_KEY } from '../records/loop.js';
 import {
   BRANCH_PREFIX,
   CURRENT_KEY,
+  chain,
   checkedTimeline,
   freeze,
   hasOpenWork,
   newBranch,
   newCurrent,
-  safePoint,
-  visible,
 } from '../records/timeline.js';
-import type { CurrentMarker, OpenWork, TimelineIndex, TimelinePoint, VisibleRange } from '../records/timeline.js';
+import type { CurrentMarker, OpenWork, TimelineIndex, TimelinePoint } from '../records/timeline.js';
+import { captureHistory, decodeHistoryCursor, encodeHistoryCursor, readHistory } from './history.js';
+import type { HistoryCursor, HistoryOptions, HistorySnapshot } from './history.js';
 import { newRef } from '../util/ids.js';
 import { isJsonObject } from '../util/json.js';
 import type { Session } from './session.js';
@@ -61,12 +65,15 @@ export type SafePoint = TimelinePoint;
 /** One branch reference as a receipt and a page state it. */
 export type BranchRef = { branchId: string; head: string };
 
-/** One page of the fixed snapshot; `cursor` continues after the page. */
+/** Options for a page over one fixed branch snapshot. */
+export type SafePointQuery = { branch?: string; cursor?: string; limit?: number };
+
+/** One page of the fixed snapshot; `cursor` is an opaque continuation token. */
 export type SafePointPage = {
   items: SafePoint[];
   branch: BranchRef | null;
   untilCommit: number;
-  cursor?: number;
+  cursor: string | null;
 };
 
 /** What one rewind asks for: its idempotency key, the point and the snapshot it expects. */
@@ -101,18 +108,14 @@ function requireBranching(kind: string): void {
   if (!REWIND_KINDS.includes(kind)) throw new ServiceError('unsupported-capability');
 }
 
-/** Refuse a page no fixed snapshot could honour; the message page does the same. */
-function requirePage(cursor: number, limit: number): void {
-  if (!Number.isSafeInteger(cursor) || cursor < 0) throw new ServiceError('invalid-cursor');
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) throw new ServiceError('invalid-limit');
-}
+/** Count persisted open work plus a submission driver still settling.
 
-/** Count what one committed snapshot still leaves open, source by source.
-
-    The counts read the journal's committed records — the same facts a cold
-    replay rebuilds — so a live query and a restarted one answer identically.
-    `blocked` is a checkpoint and a started close is not closure either, so
-    neither lets a fork cut here. */
+    Persisted records describe the business work a cold replay can see; an
+    attached local driver may still commit its final facts after a terminal is
+    saved, so the live fork/idle boundary counts that existing runtime work too.
+    `blocked` and a started close remain open. Safe-point pages still resolve
+    their persisted snapshot independently and keep previously committed points
+    visible while this live work settles. */
 export function openWork(session: Session): OpenWork {
   const work: OpenWork = {
     unpairedCalls: 0,
@@ -126,6 +129,9 @@ export function openWork(session: Session): OpenWork {
   const turns = turnStatuses(session.journal.records);
   for (const [id, value] of session.journal.records) {
     if (isJsonObject(value)) counted(work, id, value, turns);
+  }
+  for (const submission of session.submissions.values()) {
+    if (submission.settling()) work.pendingAuxiliary += 1;
   }
   if (work.queuedInputs + work.unsettledInputs > 0) work.unpairedCalls += pendingAttempts(session.journal.records);
   return work;
@@ -191,58 +197,86 @@ function pendingAttempts(records: ReadonlyMap<string, unknown>): number {
   return pending;
 }
 
-/** List the safe fork points of one branch path, from one fixed snapshot.
+/** List persisted fork points from one fixed branch snapshot, root first.
 
-    The branch (defaulting to `current`), the point records and the runtime
-    counts all come from the same read, so the page is what `rewind` would act
-    on. Anything open withholds every point: a busy timeline has no boundary a
-    fork may cut through, and it is the same judgement `rewind` refuses with.
-
-    Read-only: it writes nothing, recovers nothing, dispatches nothing. An
-    unknown branch is the read's own `invalid-branch-id`, never damage; a
-    damaged timeline is `corrupt-session`, never an empty page. */
-export function safePoints(session: Session, options: { branch?: string; cursor?: number; limit?: number } = {}): SafePointPage {
+    A point's eligibility was decided by the business commit that wrote it.
+    Later inputs, calls, blocked work or closing do not hide that old point;
+    `rewind` separately checks current work before switching. Each page captures
+    its own bounded history before asking for current read authorization. */
+export function safePoints(session: Session, options: SafePointQuery = {}): SafePointPage {
   requireBranching(session.channel.kind);
+  if (!isJsonObject(options)) throw new ServiceError('invalid-input');
+  const limit = options.limit === undefined ? DEFAULT_LIMIT : options.limit;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) throw new ServiceError('invalid-input');
+  const query = options as SafePointQuery;
+  const { snapshot, nextPosition } = safePointSnapshot(session, query);
   session.check('read');
-  const cursor = options.cursor ?? 0;
-  const limit = options.limit ?? DEFAULT_LIMIT;
-  requirePage(cursor, limit);
-  const index = checkedTimeline(session.journal.records);
-  const range = visible(index, options.branch, undefined);
-  if (range === null) throw new ServiceError('invalid-branch-id');
-  const points = publishable(index, range, openWork(session));
-  return pageOf(points, range, session.journal.seq, cursor, limit);
+
+  const points = pointsInSnapshot(snapshot);
+  const items = points.slice(nextPosition, nextPosition + limit);
+  const afterPage = nextPosition + items.length;
+  const cursor = afterPage < points.length ? encodeHistoryCursor({
+    channel: session.channel.name,
+    sessionId: session.sessionId,
+    kind: 'safe-points',
+    conversationId: null,
+    branchId: snapshot.branchId,
+    head: snapshot.head,
+    untilCommit: snapshot.untilCommit,
+    nextPosition: afterPage,
+  }) : null;
+  const branch = snapshot.branchId === null || snapshot.head === null
+    ? null
+    : { branchId: snapshot.branchId, head: snapshot.head };
+  return { items, branch, untilCommit: snapshot.untilCommit, cursor };
 }
 
-/** One bounded page of the ordered points, with the branch the snapshot named. */
-function pageOf(points: readonly SafePoint[], range: VisibleRange, untilCommit: number, cursor: number, limit: number): SafePointPage {
-  const items = points.slice(cursor, cursor + limit);
-  const page: SafePointPage = { items, branch: branchOf(range), untilCommit };
-  if (cursor + items.length < points.length) page.cursor = cursor + items.length;
-  return page;
+/** Resolve a continuation before looking up any explicit conflicting branch. */
+function safePointSnapshot(session: Session, options: SafePointQuery): { snapshot: HistorySnapshot; nextPosition: number } {
+  if (options.branch !== undefined && (typeof options.branch !== 'string' || options.branch.length === 0)) {
+    throw new ServiceError('invalid-branch-id');
+  }
+  if (options.cursor === undefined) {
+    const historyOptions: HistoryOptions = options.branch === undefined ? {} : { branchId: options.branch };
+    return { snapshot: captureHistory(session, historyOptions), nextPosition: 0 };
+  }
+
+  const cursor: HistoryCursor = decodeHistoryCursor(options.cursor);
+  if (cursor.channel !== session.channel.name || cursor.sessionId !== session.sessionId
+    || cursor.kind !== 'safe-points' || cursor.conversationId !== null) throw new ServiceError('invalid-cursor');
+  if (options.branch !== undefined && options.branch !== cursor.branchId) throw new ServiceError('invalid-cursor');
+
+  let snapshot: HistorySnapshot;
+  try {
+    snapshot = captureHistory(session, {
+      ...(cursor.branchId === null ? {} : { branchId: cursor.branchId }),
+      ...(cursor.head === null ? {} : { head: cursor.head }),
+      untilCommit: cursor.untilCommit,
+    });
+  } catch (error) {
+    if (error instanceof ServiceError && ['invalid-branch-id', 'invalid-head', 'invalid-input'].includes(error.code)) {
+      throw new ServiceError('invalid-cursor');
+    }
+    throw error;
+  }
+  if (snapshot.branchId !== cursor.branchId || snapshot.head !== cursor.head) throw new ServiceError('invalid-cursor');
+  return { snapshot, nextPosition: cursor.nextPosition };
 }
 
-/** The query's branch as published; a session without a branch names none. */
-function branchOf(range: VisibleRange): BranchRef | null {
-  if (range.branchId === null || range.head === null) return null;
-  return { branchId: range.branchId, head: range.head };
-}
-
-/** The points on one path, root first, each withheld while work is open. */
-function publishable(index: TimelineIndex, range: VisibleRange, work: OpenWork): SafePoint[] {
-  const position = new Map(range.nodes.map((nodeId, place) => [nodeId, place]));
-  const placed: { place: number; point: TimelinePoint }[] = [];
+/** The points whose node commits are in the captured ancestor seq set. */
+function pointsInSnapshot(snapshot: HistorySnapshot): SafePoint[] {
+  const index = checkedTimeline(snapshot.records);
+  const nodes = [...index.nodes.values()]
+    .filter(node => snapshot.seqs === null || snapshot.seqs.has(node.seq))
+    .sort((left, right) => left.seq - right.seq);
+  const positions = new Map(nodes.map((node, position) => [node.nodeId, position]));
+  const placed: { position: number; point: SafePoint }[] = [];
   for (const point of index.points.values()) {
-    const place = position.get(point.nodeId);
-    if (place !== undefined) placed.push({ place, point });
+    const position = positions.get(point.nodeId);
+    if (position !== undefined) placed.push({ position, point });
   }
-  placed.sort((left, right) => left.place - right.place || compareIds(left.point.pointId, right.point.pointId));
-  const points: SafePoint[] = [];
-  for (const { point } of placed) {
-    const safe = safePoint(point, work);
-    if (safe !== null) points.push(safe);
-  }
-  return points;
+  placed.sort((left, right) => left.position - right.position || compareIds(left.point.pointId, right.point.pointId));
+  return placed.map(entry => entry.point);
 }
 
 /** Code-unit order, which the journal's ASCII ids make the byte order. */
@@ -260,16 +294,45 @@ function compareIds(left: string, right: string): number {
     branch keeps every message, call fact, terminal and usage record it had. */
 export function rewind(session: Session, request: RewindRequest): RewindReceipt {
   requireBranching(session.channel.kind);
-  requireOperation(request.operationId);
+  const operationId = request.operationId;
+  requireOperation(operationId);
   const expected = expectedHead(request.expectedHead);
+  const command: RewindRequest = { operationId, pointId: request.pointId, expectedHead: expected };
   session.check('rewind');
   const index = checkedTimeline(session.journal.records);
-  const stored = session.journal.records.get(RECEIPT_PREFIX + request.operationId);
-  if (stored !== undefined) return replay(stored, request, expected);
-  const current = requireCurrent(index, expected);
-  const point = requirePoint(index, request.pointId);
+  const stored = session.journal.records.get(RECEIPT_PREFIX + command.operationId);
+  if (stored !== undefined) replay(stored, command, expected);
+  else requireCurrent(index, expected);
+  const point = requirePoint(index, command.pointId);
+  if (stored === undefined && hasOpenWork(openWork(session))) throw new ServiceError('rewind-busy', 409);
+  readRewindTarget(session, index, point);
+
+  // Synchronous host read callbacks may admit work or finish another rewind.
+  // Only these refreshed facts may decide the final control commit or replay.
+  const latest = checkedTimeline(session.journal.records);
+  const committed = session.journal.records.get(RECEIPT_PREFIX + command.operationId);
+  if (committed !== undefined) return replay(committed, command, expected);
+  const current = requireCurrent(latest, expected);
   if (hasOpenWork(openWork(session))) throw new ServiceError('rewind-busy', 409);
-  return fork(session, index, current, point, request, expected);
+  return fork(session, latest, current, requirePoint(latest, command.pointId), command, expected);
+}
+
+/** Authorize the point's fixed History, including only its original sources. */
+function readRewindTarget(session: Session, index: TimelineIndex, point: TimelinePoint): void {
+  let branch = index.current === null ? undefined : index.branches.get(index.current.branchId);
+  if (branch === undefined || !chain(index, branch.head).includes(point.nodeId)) {
+    branch = [...index.branches.values()].find(candidate => chain(index, candidate.head).includes(point.nodeId));
+  }
+  if (branch === undefined) throw corrupt();
+  const snapshot = captureHistory(session, { branchId: branch.branchId, head: point.nodeId, untilCommit: session.journal.seq });
+  if (session.channel.kind === 'interactive') {
+    readHistory(session, snapshot, CONVERSATION_KEY);
+    return;
+  }
+  const checkpoint = checkedRecord(snapshot.records.get(WORKFLOW_KEY));
+  const investigations = Object.values(checkpoint.investigations);
+  if (investigations.length === 0) session.check('read');
+  for (const entry of investigations) readHistory(session, snapshot, entry.conversationKey);
 }
 
 /** Check one operation id: it names a durable receipt, like a request id. */

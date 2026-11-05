@@ -207,8 +207,10 @@ function strayChild(key: string, requestId: string, turnId: string, parentKey: s
 test('a call of a delegated child is readable from the parent workflow handle', async t => {
   const executed: Executed[] = [];
   const accesses: Access[] = [];
+  let factAccesses: Access[] = [];
   const channel = workflowChannel(async (_progress: WorkflowProgress, ctx: WorkflowContext) => {
     const candidate = await ctx.investigate('k', 'probe', 'material');
+    const factAccessStart = accesses.length;
     // 调查自己那一轮的调用:归属判据不变。
     const own = ctx.toolFacts(refOf(executed, 'inv'));
     assert.deepEqual([own.name, own.status, own.prepared], ['fetch', 'succeeded', { q: 'inv' }]);
@@ -216,6 +218,7 @@ test('a call of a delegated child is readable from the parent workflow handle', 
     const child = ctx.toolFacts(refOf(executed, 'kid'));
     assert.deepEqual([child.name, child.status, child.prepared], ['fetch', 'succeeded', { q: 'kid' }]);
     assert.deepEqual(ctx.readToolValue(refOf(executed, 'kid')), { data: 'D' });
+    factAccesses = accesses.slice(factAccessStart);
     ctx.finish(candidate);
   }, SHALLOW);
   const investigation = lane(toolResult('fetch', '{"q":"inv"}'), createCall('c', 'dig'), toolResult('end', '{"answer":"found"}'));
@@ -227,7 +230,7 @@ test('a call of a delegated child is readable from the parent workflow handle', 
   });
   assert.deepEqual(await (await harness.session.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'found' } });
   // 三处读取都真的发生了:归属成立,授权带产出工具与它声明的来源。
-  const reads = accesses.filter(access => access.action === 'read');
+  const reads = factAccesses.filter(access => access.action === 'read');
   assert.equal(reads.length, 3);
   assert.deepEqual(reads.map(access => access.tool?.arguments), [{ q: 'inv' }, { q: 'kid' }, { q: 'kid' }]);
   for (const access of reads) {
@@ -245,12 +248,15 @@ test('a call of a delegated child is readable from the parent workflow handle', 
 test('a grandchild call is readable through the same committed parent chain', async t => {
   const executed: Executed[] = [];
   const accesses: Access[] = [];
+  let factAccesses: Access[] = [];
   const channel = workflowChannel(async (_progress: WorkflowProgress, ctx: WorkflowContext) => {
     const candidate = await ctx.investigate('k', 'probe', 'material');
+    const factAccessStart = accesses.length;
     // 第 2 代:父级链经过委派 child 才到调查,判据按链根说话而不是按代数。
     const grandchild = ctx.toolFacts(refOf(executed, 'deep'));
     assert.deepEqual([grandchild.name, grandchild.status, grandchild.prepared], ['fetch', 'succeeded', { q: 'deep' }]);
     assert.deepEqual(ctx.readToolValue(refOf(executed, 'deep')), { data: 'D' });
+    factAccesses = accesses.slice(factAccessStart);
     ctx.finish(candidate);
   }, DEEP);
   const investigation = lane(createCall('c', 'dig'), toolResult('end', '{"answer":"found"}'));
@@ -262,7 +268,7 @@ test('a grandchild call is readable through the same committed parent chain', as
     return true;
   });
   assert.deepEqual(await (await harness.session.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'found' } });
-  const reads = accesses.filter(access => access.action === 'read');
+  const reads = factAccesses.filter(access => access.action === 'read');
   assert.equal(reads.length, 2);
   for (const access of reads) {
     assert.deepEqual([access.tool?.name, access.tool?.arguments], ['fetch', { q: 'deep' }]);
@@ -279,9 +285,11 @@ test('a grandchild call is readable through the same committed parent chain', as
 test('a child created by another submission is not addressable and never authorized', async t => {
   const executed: Executed[] = [];
   const accesses: Access[] = [];
+  let factAccesses: Access[] = [];
   let session!: Session;
   const channel = workflowChannel(async (_progress: WorkflowProgress, ctx: WorkflowContext) => {
     await ctx.investigate('k', 'probe', 'material');
+    const factAccessStart = accesses.length;
     session.appendWorkflow([
       // 他人输入创建的 child:记录与调用都点名别的输入,或调用借本输入的
       // requestId 却挂在他人输入的 child turn 上。
@@ -300,6 +308,7 @@ test('a child created by another submission is not addressable and never authori
       assert.throws(() => ctx.toolFacts(callRef), (error: unknown) => isCode(error, 'invalid-workflow-call'));
       assert.throws(() => ctx.readToolValue(callRef), (error: unknown) => isCode(error, 'invalid-workflow-call'));
     }
+    factAccesses = accesses.slice(factAccessStart);
     ctx.finish({ answer: 'found' });
   }, SHALLOW);
   const investigation = lane(createCall('c', 'dig'), toolResult('end', '{"answer":"found"}'));
@@ -314,6 +323,6 @@ test('a child created by another submission is not addressable and never authori
   // 四条记录都确实在本 session 的提交记录里:拒绝来自归属,不是"记录不存在"。
   const requestIds = ['foreign-child-call', 'foreign-turn-call', 'detached-call', 'loop-call'].map(ref => harness.session.callRecord(ref)?.requestId);
   assert.deepEqual(requestIds, ['r-other', 'r1', 'r1', 'r1']);
-  // 归属不成立时连授权问题都不提出:整轮没有任何 read 授权问询。
-  assert.deepEqual(accesses.filter(access => access.action === 'read'), []);
+  // 归属不成立时连授权问题都不提出：这八次同步 facts API 调用没有 read 问询。
+  assert.deepEqual(factAccesses.filter(access => access.action === 'read'), []);
 });

@@ -23,7 +23,7 @@ export function resolveTargets(state: DelegationState, caller: Caller, prepared:
   if (ids === undefined) {
     const children = childrenOf(state, caller.turnId);
     if (children.length > MAX_TARGETS) throw new ServiceError('observation-too-large');
-    return children.map(child => child.entry());
+    return children.map(child => requireSameTree(state, caller, child.record.conversationId, true));
   }
   if (!Array.isArray(ids) || ids.length < 1 || ids.length > MAX_TARGETS) throw new ServiceError('invalid-arguments');
   if (ids.some(id => typeof id !== 'string') || new Set(ids).size !== ids.length) throw new ServiceError('invalid-arguments');
@@ -48,7 +48,7 @@ export async function runObserve(state: DelegationState, caller: Caller, entry: 
     });
   }
   await awaitTargets(state, targets, caller);
-  return observeValue(state, targets);
+  return observeValue(state, targets, caller);
 }
 
 /** Wait until any target settles; the wakeup registers before each check. */
@@ -61,12 +61,8 @@ async function awaitTargets(state: DelegationState, targets: readonly Conversati
 }
 
 /** The wait's return value reads the freshest committed summaries. */
-function observeValue(state: DelegationState, targets: readonly ConversationEntry[]): Record<string, unknown> {
-  const items = targets.map(target => {
-    const fresh = state.find(target.conversationId);
-    if (fresh === undefined) throw new ServiceError('corrupt-session', 503);
-    return summary(fresh);
-  });
+function observeValue(state: DelegationState, targets: readonly ConversationEntry[], caller: Caller): Record<string, unknown> {
+  const items = targets.map(target => summary(requireSameTree(state, caller, target.conversationId, true)));
   return { items, reason: 'completed' };
 }
 
@@ -85,7 +81,7 @@ export async function resumeWait(state: DelegationState, caller: Caller, call: C
     throw error;
   }
   if (state.closing || !caller.live()) return;
-  completeCall(state, caller, declaredCall(caller, call.callRef), prepared, observeValue(state, targets));
+  completeCall(state, caller, declaredCall(caller, call.callRef), prepared, observeValue(state, targets, caller));
 }
 
 /** The original model call fact of one admitted coordination call. */

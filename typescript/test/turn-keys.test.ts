@@ -93,7 +93,7 @@ test('a turn record is keyed by its own turn id and replays that way cold', asyn
   t.after(() => reopened.close());
   const restored = reopened.createSession({ channel: 'chat', sessionId: session.sessionId, principal: PRINCIPAL });
   assert.equal(restored.view().status, 'completed');
-  assert.deepEqual(restored.messages().items.map(item => item.turnId), [turnId, turnId]);
+  assert.deepEqual(restored.messages().messages.map(item => item.turnId), [turnId, turnId]);
 });
 
 test('two turns of one conversation never collide on a key', async t => {
@@ -129,20 +129,20 @@ test('every public message page entry carries its index and its turn id', async 
   const page = session.messages();
   // session-service §messages: each entry carries a physical index and the
   // turn it belongs to, so a reader never has to infer ownership.
-  assert.deepEqual(page.items.map(item => [item.index, item.role, item.turnId]), [
+  assert.deepEqual(page.messages.map(item => [item.index, item.role, item.turnId]), [
     [1, 'user', first],
     [2, 'assistant', first],
     [3, 'user', second],
     [4, 'assistant', second],
   ]);
-  for (const item of page.items) {
+  for (const item of page.messages) {
     assert.equal(typeof item.index, 'number');
     assert.equal(typeof item.turnId, 'string');
   }
   // The private initialization prefix predates every turn, so it names none —
   // and it stays out of the public page either way.
   assert.deepEqual(values(lines, 'message:0').map(message => message.turnId), [undefined]);
-  assert.equal(page.items.some(item => item.index === 0), false);
+  assert.equal(page.messages.some(item => item.index === 0), false);
 });
 
 test('a cancelled turn settles once, on the turn record only', async t => {

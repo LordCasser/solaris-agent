@@ -168,7 +168,9 @@ test('c) a parse result over the persisted bound is refused before dispatch', as
 
 test('d) a denied authorization keeps the prepared call unexecuted', async t => {
   const { tool, executed } = wordTool(shout);
-  const { session, dataDir } = start(t, [{ toolCalls: [{ id: 'c1', name: 'word', arguments: '{"word":"hi"}' }] }, { text: 'gave up' }], [tool], access => (access.tool?.name === 'word' ? false : true), ['word']);
+  const { session, dataDir } = start(t, [{ toolCalls: [{ id: 'c1', name: 'word', arguments: '{"word":"hi"}' }] }, { text: 'gave up' }], [tool], access => {
+    return !(access.action === 'execute' && access.tool?.name === 'word');
+  }, ['word']);
   assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'gave up' });
   assert.deepEqual(executed, []);
   const [record] = callRecords(dataDir, session);

@@ -11,7 +11,6 @@ import { WORKFLOW_KEY, validKey, withInvestigation, withSaved } from '../../../r
 import type { InvestigationEntry } from '../../../records/checkpoint.js';
 import { clone, isJsonObject } from '../../../util/json.js';
 import { expired } from '../../../util/time.js';
-import { CHILD_PREFIX } from '../../conversation/delegation/state.js';
 import type { TurnOutcome } from '../../conversation/turn.js';
 import { artifactsDirOf, evidenceValue } from '../../tool/evidence.js';
 import type { CallRecord } from '../../tool/records.js';
@@ -30,11 +29,16 @@ export type ToolFacts = {
   error?: CallRecord['error'];
 };
 
-/** The journal key of one child record's parent conversation, when it declares one. */
-function parentKeyOf(record: Record<string, unknown>): string | undefined {
-  const parent = record.parent;
-  if (!isJsonObject(parent) || typeof parent.conversationKey !== 'string') return undefined;
-  return parent.conversationKey;
+/** Resolve the producer's persisted prepared snapshot before asking about its resource. */
+function preparedValue(port: WorkflowPort, call: CallRecord): unknown {
+  const value = call.prepared;
+  if (isJsonObject(value) && Object.keys(value).length === 2 && 'preparedRef' in value && 'bytes' in value) {
+    if (typeof value.preparedRef !== 'string' || !Number.isSafeInteger(value.bytes) || (value.bytes as number) < 0) {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    return evidenceValue(artifactsDirOf(port.journalPath), { artifactRef: value.preparedRef, bytes: value.bytes as number });
+  }
+  return value;
 }
 
 /** Closed after its own advance returns; a later call is a stale handle. */
@@ -90,7 +94,10 @@ export class WorkflowContext {
     this.check();
     validKey(key);
     const entry = this.port.record().investigations[key];
-    if (entry !== undefined && entry.status === 'completed') return clone(entry.candidate);
+    if (entry !== undefined && entry.status === 'completed') {
+      this.port.readInvestigation(entry);
+      return clone(entry.candidate);
+    }
     const binding = this.port.binding(configuration);
     return await this.drive(this.reuseOrOpen(key, binding, material));
   }
@@ -99,7 +106,7 @@ export class WorkflowContext {
   save(value: unknown): void {
     this.admissible();
     const record = withSaved(this.port.record(), value);
-    this.port.append([{ id: WORKFLOW_KEY, value: record }]);
+    this.port.save(record);
     this.changed = true;
   }
 
@@ -112,18 +119,17 @@ export class WorkflowContext {
     this.changed = true;
   }
 
-  /** Project one committed investigation tool call by its callRef.
+  /** Project one committed tool call of this submission or its inherited fixed prefix.
 
-      The read is bound to this submission's own tree: a callRef belonging to
-      another investigation — or to another input of this session — is not
-      addressable here, whatever the caller knew. The authorization carries the
-      producing tool and its declared material scope, so the host decides per
-      resource rather than on a bare action name. */
+      The session port locates the original call and its owning turn before
+      any authorization. The producing tool and original prepared resource
+      carry the same sources as an ordinary committed fact read. */
   toolFacts(callRef: unknown): ToolFacts {
     this.check();
     const call = this.ownedCall(callRef);
-    this.port.checkTool('read', { name: call.name, arguments: call.prepared });
-    const facts: ToolFacts = { callRef: call.callRef, name: call.name, status: call.status, prepared: clone(call.prepared) };
+    const prepared = preparedValue(this.port, call);
+    this.port.checkTool('read', { name: call.name, arguments: prepared });
+    const facts: ToolFacts = { callRef: call.callRef, name: call.name, status: call.status, prepared: clone(prepared) };
     if (call.error !== undefined) facts.error = clone(call.error);
     return facts;
   }
@@ -133,84 +139,15 @@ export class WorkflowContext {
     this.check();
     const call = this.ownedCall(callRef);
     if (call.evidence === undefined) throw new ServiceError('invalid-workflow-call');
-    this.port.checkTool('read', { name: call.name, arguments: call.prepared });
+    this.port.checkTool('read', { name: call.name, arguments: preparedValue(this.port, call) });
     return evidenceValue(artifactsDirOf(this.port.journalPath), call.evidence);
   }
 
-  /** One call of this submission's tree; anything else is not addressable.
-
-      Both the call and the turn that produced it must belong to this input's
-      tree — the investigations it committed plus the conversations it
-      supervised through delegation. A record naming another input of the
-      session — however well-formed and whatever callRef the caller knows — is
-      refused before any authorization question is raised, and its prepared
-      arguments and evidence stay unreadable. */
+  /** Session owns current and inherited tree selection; unknown calls raise zero auth. */
   private ownedCall(callRef: unknown): CallRecord {
     const call = this.port.call(callRef);
-    if (call === undefined || call.requestId !== this.port.requestId) throw new ServiceError('invalid-workflow-call');
-    if (!this.ownTurn(call.turnId)) throw new ServiceError('invalid-workflow-call');
+    if (call === undefined) throw new ServiceError('invalid-workflow-call');
     return call;
-  }
-
-  /** Whether one turn belongs to this submission's tree.
-
-      Two shapes carry the identity: an investigation this input committed, and
-      a delegated child — whose calls name the child's own turn, not the
-      investigation's — reachable from one of them through the committed parent
-      links. Supervision is what makes the child's facts readable here; a turn
-      whose chain roots anywhere else belongs to somebody else's tree. */
-  private ownTurn(turnId: string): boolean {
-    if (this.ownInvestigationTurn(turnId)) return true;
-    const child = this.childTurn(turnId);
-    return child !== undefined && this.delegatedFromHere(child);
-  }
-
-  /** Whether one turn is an investigation this submission itself committed. */
-  private ownInvestigationTurn(turnId: string): boolean {
-    for (const entry of Object.values(this.port.record().investigations)) {
-      const conversation = this.port.records.get(entry.conversationKey);
-      if (isJsonObject(conversation) && conversation.turnId === turnId) return true;
-    }
-    return false;
-  }
-
-  /** The committed child record of one turn, when this session has one. */
-  private childTurn(turnId: string): Record<string, unknown> | undefined {
-    for (const [key, value] of this.port.records) {
-      if (key.startsWith(CHILD_PREFIX) && isJsonObject(value) && value.turnId === turnId) return value;
-    }
-    return undefined;
-  }
-
-  /** Whether one child record hangs off an investigation of this submission.
-
-      Every conversation of one tree carries the creating input's requestId, so
-      a link naming another input already breaks ownership. The walk follows
-      `parent.conversationKey` up through committed child records to the
-      investigation that roots the tree: a broken or cyclic chain, or a root
-      this input never committed, is not addressable. */
-  private delegatedFromHere(record: Record<string, unknown>): boolean {
-    const visited = new Set<string>();
-    let current: Record<string, unknown> | undefined = record;
-    while (current !== undefined) {
-      if (current.requestId !== this.port.requestId) return false;
-      const key = parentKeyOf(current);
-      if (key === undefined) return false;
-      if (!key.startsWith(CHILD_PREFIX)) return this.ownInvestigation(key);
-      if (visited.has(key)) return false;
-      visited.add(key);
-      const parent = this.port.records.get(key);
-      current = isJsonObject(parent) ? parent : undefined;
-    }
-    return false;
-  }
-
-  /** Whether one conversation key is an investigation of this input. */
-  private ownInvestigation(key: string): boolean {
-    for (const entry of Object.values(this.port.record().investigations)) {
-      if (entry.conversationKey === key) return true;
-    }
-    return false;
   }
 
   /** Apply the declared output validator; a host error is a stable invalid-output. */

@@ -11,6 +11,7 @@ import type { Change } from '../../../storage/journal.js';
 import { now } from '../../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation.js';
 import { messageChange } from '../conversation.js';
+import { claim, deliver } from '../inbox.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import type { FrozenRequest } from '../../model/request.js';
 import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../model/attempt.js';
@@ -39,11 +40,13 @@ export function consume(state: DelegationState, caller: Caller): boolean {
   const inbox = pendingFor(state, caller);
   if (inbox.length === 0) return false;
   const base = caller.history().length;
-  const batch: Change[] = inbox.map(message => ({ id: inboxKey(message.messageId), value: { ...message, delivery: 'consumed' } }));
-  inbox.forEach((message, at) => {
-    const appended: ConversationMessage = { index: base + at, role: 'user', content: internalText(message), createdAt: now(), requestId: caller.requestId, turnId: caller.turnId };
-    batch.push(messageChange(appended, caller.scope));
-  });
+  const batch = claim(
+    inbox.map(message => ({ id: inboxKey(message.messageId), value: { ...message, delivery: 'consumed' } })),
+    inbox.map((message, at) => {
+      const appended: ConversationMessage = { index: base + at, role: 'user', content: internalText(message), createdAt: now(), requestId: caller.requestId, turnId: caller.turnId };
+      return messageChange(appended, caller.scope);
+    }),
+  );
   state.commit(batch);
   return true;
 }
@@ -95,19 +98,23 @@ export async function runMessage(state: DelegationState, caller: Caller, entry: 
 
 /** Accept one internal message for the target's next safe boundary. */
 function send(state: DelegationState, caller: Caller, entry: ToolCallEntry, conversationId: string, content: string, staged: Change[]): { messageId: string; accepted: boolean } {
-  const target = requireSameTree(state, caller, conversationId, false);
-  if (target.status !== 'working' || target.turnId === null) throw new ServiceError('target-finished');
-  requireMaterialRead(state);
-  const record: InboxRecord = {
-    messageId: entry.callRef,
-    senderConversationId: caller.conversationId,
-    targetKey: target.key,
-    targetTurn: target.turnId,
-    content,
-    delivery: 'pending',
-  };
-  staged.push({ id: inboxKey(entry.callRef), value: record });
-  return { messageId: entry.callRef, accepted: true };
+  const delivery = deliver('next-step', () => {
+    const target = requireSameTree(state, caller, conversationId, false);
+    if (target.status !== 'working' || target.turnId === null) throw new ServiceError('target-finished');
+    return { key: target.key, turnId: target.turnId };
+  }, () => requireMaterialRead(state), target => {
+    const record: InboxRecord = {
+      messageId: entry.callRef,
+      senderConversationId: caller.conversationId,
+      targetKey: target.key,
+      targetTurn: target.turnId,
+      content,
+      delivery: 'pending',
+    };
+    return { changes: [{ id: inboxKey(entry.callRef), value: record }], record };
+  });
+  staged.push(...delivery.changes);
+  return { messageId: delivery.record.messageId, accepted: true };
 }
 
 /** One tool-free sample over the target's frozen closed snapshot.

@@ -16,8 +16,6 @@ import {
   WORKFLOW_KEY,
   checkedRecord,
   initialRecord,
-  scopedKey,
-  scopeOf,
   withInvestigations,
 } from '../records/checkpoint.js';
 import type { InvestigationEntry, WorkflowRecord } from '../records/checkpoint.js';
@@ -35,6 +33,8 @@ import { loadMessages, parseConversation, restoreInvestigation } from '../core/e
 import type { ConversationEntry, ConversationSource, ConversationStatus, DelegationState } from '../core/conversation/delegation/state.js';
 import { stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
 import { stageTurnClosures } from '../core/conversation/delegation/child.js';
+import { CHILD_PREFIX } from '../core/conversation/delegation/state.js';
+import { captureHistory, readHistory } from './history.js';
 import type { InputRecord, Session } from './session.js';
 import type { Submission } from './submission.js';
 
@@ -69,6 +69,31 @@ function shownStatus(entry: InvestigationEntry): ConversationStatus {
   if (entry.status === 'active') return 'working';
   if (entry.status === 'failed' && entry.code === 'cancelled') return 'cancelled';
   return entry.status;
+}
+
+/** A fact's turn must root in this checkpoint, following only its original input's tree. */
+function ownsCall(records: ReadonlyMap<string, unknown>, checkpoint: WorkflowRecord, call: CallRecord, requestId: string): boolean {
+  if (call.requestId !== requestId) return false;
+  const roots = new Set(Object.values(checkpoint.investigations).map(entry => entry.conversationKey));
+  for (const key of roots) {
+    const conversation = records.get(key);
+    if (isJsonObject(conversation) && conversation.turnId === call.turnId) return true;
+  }
+  let child: Record<string, unknown> | undefined;
+  for (const [key, value] of records) {
+    if (key.startsWith(CHILD_PREFIX) && isJsonObject(value) && value.turnId === call.turnId) { child = value; break; }
+  }
+  const visited = new Set<string>();
+  while (child !== undefined) {
+    if (child.requestId !== requestId || !isJsonObject(child.parent) || typeof child.parent.conversationKey !== 'string') return false;
+    const key = child.parent.conversationKey;
+    if (!key.startsWith(CHILD_PREFIX)) return roots.has(key);
+    if (visited.has(key)) return false;
+    visited.add(key);
+    const parent = records.get(key);
+    child = isJsonObject(parent) ? parent : undefined;
+  }
+  return false;
 }
 
 /** The workflow state of one session: its checkpoint, carriers and commit port. */
@@ -229,20 +254,21 @@ export class WorkflowSession implements WorkflowPort {
   delegationEntries(): ConversationEntry[] {
     if (this.session.delegation === null) return [];
     const entries: ConversationEntry[] = [];
-    for (const entry of Object.values(this.record().investigations)) {
+    for (const [key, entry] of Object.entries(this.record().investigations)) {
       const value = this.records.get(entry.conversationKey);
       if (!isJsonObject(value)) throw new ServiceError('corrupt-session', 503);
       const conversation = parseConversation(entry.conversationKey, value);
-      const carrier = this.carriers.get(scopedKey(conversation.key, scopeOf(this.record())));
+      const carrier = this.carriers.get(key);
+      const history = carrier === undefined ? loadMessages(this.records, conversation) : carrier.messages;
       entries.push({
         key: conversation.key,
         conversationId: conversation.conversationId,
         generation: 0,
         status: shownStatus(entry),
         turnId: conversation.turnId,
-        requestId: this.session.inputRecord?.requestId ?? this.requestId,
+        requestId: history.find(message => message.requestId !== undefined)?.requestId ?? this.requestId,
         source: this.sourceOf(conversation.configuration),
-        history: () => carrier === undefined ? loadMessages(this.records, conversation) : carrier.messages,
+        history: () => history,
       });
     }
     return entries;
@@ -271,9 +297,31 @@ export class WorkflowSession implements WorkflowPort {
     this.carriers.delete(key);
   }
 
-  /** One committed tool call record, resolved by its callRef. */
+  /** Locate only this submission's tree or its explicitly inherited fixed prefix. */
   call(callRef: unknown): CallRecord | undefined {
-    return this.session.callRecord(callRef);
+    const call = this.session.callRecord(callRef);
+    if (call === undefined) return undefined;
+    if (ownsCall(this.records, this.record(), call, this.requestId)) return call;
+    const input = this.session.inputs.get(this.requestId);
+    if (input?.continuation === undefined || input.branchId === undefined) return undefined;
+    const snapshot = captureHistory(this.session, { branchId: input.branchId, head: input.continuation.head });
+    const inherited = snapshot.records.get(`call:${call.callRef}`);
+    if (!isJsonObject(inherited)) return undefined;
+    const original = inherited as CallRecord;
+    return ownsCall(snapshot.records, checkedRecord(snapshot.records.get(WORKFLOW_KEY)), original, original.requestId) ? original : undefined;
+  }
+
+  /** A cached candidate is a fresh delivery over its original conversation closure. */
+  readInvestigation(entry: InvestigationEntry): void {
+    const input = this.session.inputs.get(this.requestId);
+    if (input?.continuation !== undefined && input.branchId !== undefined) {
+      const inherited = captureHistory(this.session, { branchId: input.branchId, head: input.continuation.head });
+      if (inherited.records.has(entry.conversationKey)) {
+        readHistory(this.session, inherited, entry.conversationKey);
+        return;
+      }
+    }
+    readHistory(this.session, captureHistory(this.session), entry.conversationKey);
   }
 
   /** Report whether the bound input already reached a terminal or checkpoint state. */
@@ -321,9 +369,16 @@ export class WorkflowSession implements WorkflowPort {
     this.session.appendWorkflow([{ id: `request:${ref}`, value: record }]);
   }
 
-  /** Append one batch and adopt it, so the live state matches the journal. */
+  /** Append one auxiliary batch and adopt it into the live state. */
   append(changes: readonly Change[]): void {
     this.session.appendWorkflow(changes);
+    this.adopt(changes);
+  }
+
+  /** Commit one explicit phase save and request its qualified checkpoint point. */
+  save(record: WorkflowRecord): void {
+    const changes: Change[] = [{ id: WORKFLOW_KEY, value: record }];
+    this.session.commitWorkflow(record);
     this.adopt(changes);
   }
 
