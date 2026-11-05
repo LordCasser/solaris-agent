@@ -59,6 +59,41 @@ pub(crate) fn admission(
     content: &str,
     active: bool,
 ) -> Result<Admission> {
+    let branch_id = if state.interactive() {
+        let index = crate::records::timeline::checked_timeline(state.journal.records())?;
+        Some(
+            index
+                .current
+                .as_ref()
+                .map(|current| current.branch_id.clone())
+                .ok_or_else(corrupt)?,
+        )
+    } else {
+        None
+    };
+    admission_with_branch(state, channel, request_id, content, branch_id.as_deref(), active)
+}
+
+/// 组装绑定到已由 session 提交边界确认的分支的 interactive 输入批。
+pub(crate) fn admission_on_branch(
+    state: &SessionState,
+    channel: &Channel,
+    request_id: &str,
+    content: &str,
+    branch_id: &str,
+    active: bool,
+) -> Result<Admission> {
+    admission_with_branch(state, channel, request_id, content, Some(branch_id), active)
+}
+
+fn admission_with_branch(
+    state: &SessionState,
+    channel: &Channel,
+    request_id: &str,
+    content: &str,
+    branch_id: Option<&str>,
+    active: bool,
+) -> Result<Admission> {
     let deadline = channel.timeout_ms().map(deadline_after);
     let mut record = json!({
         "requestId": request_id,
@@ -67,6 +102,9 @@ pub(crate) fn admission(
         "acceptedAt": now(),
         "admittedSeq": state.order.len() as u64 + 1,
     });
+    if state.interactive() {
+        record["branchId"] = json!(branch_id.ok_or_else(corrupt)?);
+    }
     if let Some(deadline) = deadline.as_deref() {
         record["deadlineAt"] = json!(deadline);
     }
@@ -243,7 +281,7 @@ fn corrupt() -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{admission, require_capacity, stage_cancel};
+    use super::{admission_on_branch, require_capacity, stage_cancel};
     use crate::definitions::{Channel, InteractiveChannel, define_interactive_channel};
     use crate::session::QueueChoice;
     use crate::session::SessionKind;
@@ -280,7 +318,7 @@ mod tests {
     fn an_idle_conversation_admits_the_input_with_its_user_message() {
         let directory = tempfile::tempdir().unwrap();
         let state = state(directory.path());
-        let admitted = admission(&state, &channel(None), "r1", "hello", true).unwrap();
+        let admitted = admission_on_branch(&state, &channel(None), "r1", "hello", "b1", true).unwrap();
         assert_eq!(admitted.record["status"], "accepted");
         let ids: Vec<&str> = admitted
             .changes
@@ -304,7 +342,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut state = state(directory.path());
         state.active = Some("r1".into());
-        let admitted = admission(&state, &channel(None), "r2", "again", false).unwrap();
+        let admitted = admission_on_branch(&state, &channel(None), "r2", "again", "b1", false).unwrap();
         assert_eq!(admitted.record["status"], "queued");
         assert!(
             admitted.record.get("turnId").is_none(),

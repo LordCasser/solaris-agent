@@ -14,9 +14,7 @@ use serde_json::Value;
 use super::investigation::{self, Driven, Investigation};
 use crate::core::context::build_generation_messages;
 use crate::core::execution::{Carrier, Dispatch, attribution, dispatch, prepare, stop_text};
-use crate::core::model::{
-    Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt,
-};
+use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::errors::{Error, Result};
 use crate::records::checkpoint;
 use crate::session::{ResolvedConfiguration, Session, Submission, deadline_of};
@@ -94,6 +92,7 @@ impl WorkflowContext {
         stable_key(key)?;
         let resolved = self.session.workflow_configuration(configuration)?;
         if let Some(candidate) = self.session.completed_investigation(key) {
+            self.session.authorize_investigation(key)?;
             return Ok(candidate);
         }
         let carrier = self.carrier(key, resolved, material.unwrap_or_default())?;
@@ -156,8 +155,8 @@ impl WorkflowContext {
 
     /// 按 callRef 投影一条已提交的调查工具调用。
     ///
-    /// 读取先绑定本 submission 的工作树(`owned_call`),再向宿主发起一次带产出
-    /// 工具与其声明来源的 read 授权(`authorize_read`)。
+    /// 读取先绑定本 submission 工作树或明确继承的固定前缀(`owned_call`)，再向
+    /// 宿主发起带原产出工具、prepared 参数与声明来源的 read 授权。
     pub fn tool_facts(&self, call_ref: &str) -> Result<Value> {
         self.check()?;
         let call = self.owned_call(call_ref)?;
@@ -186,28 +185,13 @@ impl WorkflowContext {
         crate::core::tool::evidence_value(evidence, &self.session.artifacts_dir())
     }
 
-    /// 本 submission 工作树内的一条已提交调用;其他一律不可寻址。
+    /// 当前输入工作树或 continuation 固定祖先前缀内的一条已提交调用。
     ///
-    /// 判据与 Python `_owned_call` 同形:调用记录与它所属的 turn 记录都必须
-    /// 点名本输入的 requestId。归属核对发生在授权问询之前,因此别的输入或
-    /// 别的 session 的 callRef —— 无论形状多真、参数与证据是什么 —— 既不回
-    /// 内容也不产生一次授权问题,探测不到"存在但无权"。一条调查的委派 child
-    /// 在本输入下创建它的 turn(child turn 携带父输入的 requestId),所以父流程
-    /// 读到的是自己那棵树的调用,不是别人输入里的记录。
+    /// session 端口核对原 call 与 turn 的输入身份，继承事实另取固定 head 的
+    /// 历史版本。归属先于授权，兄弟分支的引用统一 invalid-workflow-call。
+    /// 原 submission、turn 与 callRef 保持原身份，不转移到续行输入名下。
     fn owned_call(&self, call_ref: &str) -> Result<Value> {
-        let request_id = self.request_id();
-        let call = self.session.call(call_ref).ok_or_else(invalid)?;
-        if call["requestId"].as_str() != Some(request_id.as_str()) {
-            return Err(invalid());
-        }
-        let turn = self
-            .session
-            .turn(call["turnId"].as_str().unwrap_or_default())
-            .ok_or_else(invalid)?;
-        if turn["requestId"].as_str() != Some(request_id.as_str()) {
-            return Err(invalid());
-        }
-        Ok(call)
+        self.session.workflow_call(&self.record, call_ref)
     }
 
     /// 一次事实读取的授权描述:产出工具本身与它声明的材料来源。
@@ -219,7 +203,18 @@ impl WorkflowContext {
     /// `forbidden` 403,当前无法确认是 `authorization-unavailable` 503。
     fn authorize_read(&self, call: &Value) -> Result<()> {
         let name = call["name"].as_str().unwrap_or_default();
-        let tool = serde_json::json!({"name": call["name"], "arguments": clone(&call["prepared"])});
+        let prepared = &call["prepared"];
+        let prepared = if prepared.as_object().is_some_and(|fields| {
+            fields.len() == 2 && fields.contains_key("preparedRef") && fields.contains_key("bytes")
+        }) {
+            let reference = prepared["preparedRef"].as_str().ok_or_else(invalid)?;
+            let bytes =
+                crate::core::tool::evidence::read(&self.session.artifacts_dir(), reference)?;
+            serde_json::from_slice(&bytes).map_err(|_| Error::new("corrupt-session", 503))?
+        } else {
+            clone(prepared)
+        };
+        let tool = serde_json::json!({"name": call["name"], "arguments": prepared});
         crate::core::tool::dispatch::authorize(
             &self.session,
             "read",

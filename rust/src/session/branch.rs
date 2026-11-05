@@ -5,22 +5,23 @@
 //! 才返回。它**只准备起点**——不接纳输入、不派发模型或工具、不复活 input
 //! (根 timeline 合同「分支准备与执行接纳分离」)。
 //!
-//! 资格复核先于写入:回执幂等与 `expectedHead` 在当前快照上核对,忙时判据复用
-//! [read](super::read) 的 [`open_work_of`]——查询与命令必须按同一组计数回答
-//! "现在有没有未闭合的工作",否则列表给出点而命令把它拒掉。`blocked` 与关闭都
-//! 不是业务收尾。
+//! 先锁内固定目标 point 的 History,锁外复核当前 read 与原工具资源权限;同参回执重试
+//! 也走目标授权。随后重取提交锁复核回执幂等、完整 `expectedHead` 与忙态;忙时判据
+//! 复用 [read](super::read) 的 [`open_work_of`],只在没有未闭合工作时允许分叉。
+//! safePoints 读取已提交点,不按当前忙态隐藏历史;列出一个点不代表 rewind 此刻可成功。
+//! `blocked` 与关闭都不是业务收尾。
 //!
 //! 记录形状与纯规则归 [records/timeline](../../records/timeline/README.md),本文件
 //! 只做"读快照 → 复核资格 → 组一批 → 提交",不另造状态机、不持有 current 副本。
 
 use serde_json::{Value, json};
 
-use super::Session;
-use super::SessionKind;
+use super::history::{HistorySnapshot, MessageQuery};
+use super::{Session, SessionKind, SessionState, Target};
 use super::read::open_work_of;
 use super::state::change;
 use crate::errors::{Error, Result};
-use crate::records::timeline;
+use crate::records::{checkpoint, timeline};
 
 /// 一次 rewind 回执在日志里的变更 id 前缀;`operationId` 因此是 session 内唯一的
 /// 幂等键,重放从已提交事实读回原回执,不需要第二份幂等表。
@@ -64,6 +65,35 @@ impl Session {
         }
         self.check("rewind")?;
 
+        let snapshot = {
+            let state = self.lock();
+            let index = timeline::checked_timeline(state.journal.records())?;
+            if let Some(stored) = state.journal.records().get(&format!("{REWIND_PREFIX}{operation_id}")) {
+                // 换参可先拒绝;同参仍须按原目标点复核当前读取权后才能交付回执。
+                replay(stored, point_id, expected_branch, expected_head)?;
+            }
+            let point = index.points.get(point_id)
+                .ok_or_else(|| Error::new("rewind-point-not-found", 404))?;
+            capture_target(&state, &index, point)?
+        };
+        if matches!(kind, SessionKind::Interactive) {
+            let messages = snapshot.messages(Target::Main)?;
+            snapshot.authorize(self, Target::Main, &messages)?;
+        } else {
+            let workflow = checkpoint::checked(snapshot.records.get(checkpoint::WORKFLOW_KEY)
+                .ok_or_else(|| Error::new("corrupt-session", 503))?)?;
+            // workflow-start 可以没有调查,但目标读取权仍是必需条件。
+            self.check("read")?;
+            for entry in workflow["investigations"].as_object().into_iter().flat_map(|entries| entries.values()) {
+                let key = entry["conversationKey"].as_str()
+                    .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                let target = Target::Investigation(key);
+                let messages = snapshot.messages(target)?;
+                snapshot.authorize(self, target, &messages)?;
+            }
+        }
+
+        // 宿主回调可重入读取、rewind 或接纳;捕获时的索引不能用于最终提交。
         let mut state = self.lock();
         let index = timeline::checked_timeline(state.journal.records())?;
         if let Some(stored) = state
@@ -88,6 +118,26 @@ impl Session {
         state.apply(&changes);
         Ok(created(receipt))
     }
+}
+
+/// 只用真实祖先链选择可承载目标 node 的已提交分支,不以物理 seq 窗口推断归属。
+fn capture_target(
+    state: &SessionState,
+    index: &timeline::TimelineIndex,
+    point: &timeline::Point,
+) -> Result<HistorySnapshot> {
+    let preferred = index.current.as_ref().map(|current| &current.branch_id);
+    for branch in preferred.into_iter().chain(index.branches.keys().filter(|id| Some(*id) != preferred)) {
+        if timeline::visible(index, Some(branch), Some(&point.node_id))?.is_some() {
+            return HistorySnapshot::capture(state, &MessageQuery {
+                branch_id: Some(branch.clone()),
+                head: Some(point.node_id.clone()),
+                until_commit: Some(state.journal.seq()),
+                ..Default::default()
+            });
+        }
+    }
+    Err(Error::new("corrupt-session", 503))
 }
 
 /// 切换前的资格复核:目标点存在、`expectedHead` 与已提交 current 整体相等、当前无未闭合工作。

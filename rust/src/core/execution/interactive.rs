@@ -108,7 +108,7 @@ async fn round(
     batch: &Batch<'_>,
     deadline: Option<&str>,
 ) -> Result<Flow> {
-    let history = build_interactive_messages(&session.history());
+    let history = build_interactive_messages(&session.history()?);
     let bounded = |error| expiry_first(deadline, error);
     let sampling = channel_sampling(session)?;
     let attribution = attribution(

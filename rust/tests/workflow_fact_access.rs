@@ -1,8 +1,8 @@
 //! workflow 事实读取的归属绑定与来源授权(A10)。
 //!
 //! 三条验收对齐 Python `tests/test_p1b.py` 与 TS `test/ts-fact-ownership.test.ts`:
-//! ①别的输入(或被伪造成本输入的 turn)的 call 记录不可寻址,且拒绝时连一次
-//! 授权问询都不发起;②本调查产出的调用可读,read 授权带产出工具的 `name`+
+//! ①别的输入(或被伪造成本输入的 turn)的 call 记录不可寻址,调用 facts API 本身不发 read
+//! 授权问询;冷重放旧 ID 的合法 read 单独观察;②本调查产出的调用可读,read 授权带产出工具的 `name`+
 //! `arguments`(prepared)与该工具**声明的** `sources`;③宿主拒绝该 read 时
 //! 值是 `forbidden`,事实与证据都不返回。
 //!
@@ -282,7 +282,7 @@ fn stage_foreign_records(data_dir: &Path, session_id: &str) {
     );
 }
 
-/// ①归属不符 → `invalid-workflow-call`,且一次授权问询都不发起。
+/// ①归属不符 → `invalid-workflow-call`,且 tool_facts/read_tool_value 本身不发 read 问询。
 #[tokio::test]
 async fn a_call_of_another_input_is_not_addressable_and_never_authorized() {
     let data_dir = TempDir::new();
@@ -331,13 +331,20 @@ async fn a_call_of_another_input_is_not_addressable_and_never_authorized() {
     // 第二阶段:重开、恢复、从检查点续行,尝试读那两条记录。
     let resumed_advance: Advance = {
         let codes = Arc::clone(&codes);
+        let accesses = Arc::clone(&accesses);
         Arc::new(move |_state: Value, ctx: WorkflowContext| {
             let codes = Arc::clone(&codes);
+            let accesses = Arc::clone(&accesses);
             Box::pin(async move {
                 for reference in ["foreign-call", "forged-call"] {
+                    let access_start = accesses.lock().unwrap().len();
+                    let facts = error_of(ctx.tool_facts(reference));
+                    let value = error_of(ctx.read_tool_value(reference));
+                    let api_accesses = accesses.lock().unwrap()[access_start..].to_vec();
                     codes.lock().unwrap().push(json!({
-                        "facts": error_of(ctx.tool_facts(reference)),
-                        "value": error_of(ctx.read_tool_value(reference)),
+                        "facts": facts,
+                        "value": value,
+                        "apiAccesses": api_accesses,
                     }));
                 }
                 ctx.finish(json!({"answer": "ok"}))?;
@@ -407,9 +414,26 @@ async fn a_call_of_another_input_is_not_addressable_and_never_authorized() {
         total > 0,
         "宿主回调确实被调用过(至少 create 授权):零 read 不是回调没跑过的假象"
     );
+    // 冷重放后提交旧 requestId 有自己的合法 read;只对 facts API 调用窗口断言零 read。
+    let mut api_reads = Vec::new();
+    for entry in &seen {
+        api_reads.extend(
+            entry["apiAccesses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|access| access["action"] == "read")
+                .cloned(),
+        );
+    }
+    assert_eq!(
+        reads.len(),
+        1,
+        "旧 requestId 的合法 read 与 facts API 问询分开观察"
+    );
     assert!(
-        reads.is_empty(),
-        "归属不符时不发起授权问询:整轮没有 read 授权,探测不到存在性"
+        api_reads.is_empty(),
+        "归属不符时 tool_facts/read_tool_value 本身不发起 read 授权问询"
     );
     assert!(
         !raw.contains("SECRET") && !raw.contains("LEAKED"),
@@ -454,18 +478,34 @@ async fn an_own_call_reads_with_the_producing_tool_and_its_declared_sources() {
     let advance: Advance = {
         let projection = Arc::clone(&projection);
         let call_refs = Arc::clone(&call_refs);
+        let accesses = Arc::clone(&accesses);
         Arc::new(move |_state: Value, ctx: WorkflowContext| {
             let projection = Arc::clone(&projection);
             let call_refs = Arc::clone(&call_refs);
+            let accesses = Arc::clone(&accesses);
             Box::pin(async move {
                 let candidate = ctx.investigate("lookup", "probe", Some("find it")).await?;
                 let reference = call_refs.lock().unwrap()[0].clone();
+                let (fact_access_start, history_reads) = {
+                    let accesses = accesses.lock().unwrap();
+                    (
+                        accesses.len(),
+                        accesses
+                            .iter()
+                            .filter(|access| access["action"] == "read")
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    )
+                };
                 let facts = ctx.tool_facts(&reference)?;
                 let value = ctx.read_tool_value(&reference)?;
-                projection
-                    .lock()
-                    .unwrap()
-                    .push(json!({"facts": facts, "value": value}));
+                let fact_accesses = accesses.lock().unwrap()[fact_access_start..].to_vec();
+                projection.lock().unwrap().push(json!({
+                    "facts": facts,
+                    "value": value,
+                    "historyReads": history_reads,
+                    "factAccesses": fact_accesses,
+                }));
                 ctx.finish(candidate)?;
                 Ok(())
             })
@@ -494,14 +534,21 @@ async fn an_own_call_reads_with_the_producing_tool_and_its_declared_sources() {
         json!({"status": "completed", "output": {"answer": "found"}})
     );
 
-    let read: Vec<Value> = accesses
-        .lock()
+    let seen = projection.lock().unwrap()[0].clone();
+    let history_reads = seen["historyReads"].as_array().unwrap();
+    assert_eq!(
+        history_reads.len(),
+        3,
+        "调查 History 的合法 read 问询单独观察"
+    );
+    let read: Vec<Value> = seen["factAccesses"]
+        .as_array()
         .unwrap()
         .iter()
         .filter(|access| access["action"] == "read")
         .cloned()
         .collect();
-    assert_eq!(read.len(), 2, "一次事实读取与一次证据读取各发起一次授权");
+    assert_eq!(read.len(), 2, "事实读取与证据读取各发起一次授权");
     for access in &read {
         assert_eq!(access["tool"]["name"], "fetch", "授权描述带产出工具的名字");
         assert_eq!(
@@ -518,7 +565,6 @@ async fn an_own_call_reads_with_the_producing_tool_and_its_declared_sources() {
         assert_eq!(access["sessionId"], session.session_id());
         assert_eq!(access["principal"], principal());
     }
-    let seen = projection.lock().unwrap()[0].clone();
     assert_eq!(
         seen["facts"],
         json!({"callRef": seen["facts"]["callRef"], "name": "fetch", "status": "succeeded", "prepared": {"q": "x"}}),
@@ -534,6 +580,9 @@ async fn a_denied_read_keeps_the_fact_and_evidence_unreadable() {
     let data_dir = TempDir::new();
     let call_refs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let outcome: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let deny_fact_reads = Arc::new(AtomicBool::new(false));
+    let denied_fact_reads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let history_reads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
 
     let execute: Execute = {
         let call_refs = Arc::clone(&call_refs);
@@ -563,29 +612,45 @@ async fn a_denied_read_keeps_the_fact_and_evidence_unreadable() {
     let advance: Advance = {
         let outcome = Arc::clone(&outcome);
         let call_refs = Arc::clone(&call_refs);
+        let deny_fact_reads = Arc::clone(&deny_fact_reads);
         Arc::new(move |_state: Value, ctx: WorkflowContext| {
             let outcome = Arc::clone(&outcome);
             let call_refs = Arc::clone(&call_refs);
+            let deny_fact_reads = Arc::clone(&deny_fact_reads);
             Box::pin(async move {
                 let candidate = ctx.investigate("lookup", "probe", Some("find it")).await?;
                 let reference = call_refs.lock().unwrap()[0].clone();
+                deny_fact_reads.store(true, Ordering::SeqCst);
+                let facts = error_of(ctx.tool_facts(&reference));
+                let value = error_of(ctx.read_tool_value(&reference));
+                deny_fact_reads.store(false, Ordering::SeqCst);
                 outcome.lock().unwrap().push(json!({
-                    "facts": error_of(ctx.tool_facts(&reference)),
-                    "value": error_of(ctx.read_tool_value(&reference)),
+                    "facts": facts,
+                    "value": value,
                 }));
                 ctx.finish(candidate)?;
                 Ok(())
             })
         })
     };
-    // 只拒 read(含派发的 read_artifact),其余照常放行:于是本轮 read 只可能是事实读取。
-    let authorize: Authorize = Arc::new(|access: &Value| {
-        if access["action"] == "read" {
-            Decision::Deny
-        } else {
-            Decision::Allow
-        }
-    });
+    // History 仍默认放行;只在这两个事实 API 的同步调用窗口拒绝 read。
+    let authorize: Authorize = {
+        let deny_fact_reads = Arc::clone(&deny_fact_reads);
+        let denied_fact_reads = Arc::clone(&denied_fact_reads);
+        let history_reads = Arc::clone(&history_reads);
+        Arc::new(move |access: &Value| {
+            if access["action"] != "read" {
+                return Decision::Allow;
+            }
+            if deny_fact_reads.load(Ordering::SeqCst) {
+                denied_fact_reads.lock().unwrap().push(access.clone());
+                Decision::Deny
+            } else {
+                history_reads.lock().unwrap().push(access.clone());
+                Decision::Allow
+            }
+        })
+    };
     let protocol = ScriptProtocol::new(&[
         tool_result(&[("fetch", r#"{"q":"x"}"#)]),
         tool_result(&[("end", r#"{"answer":"found"}"#)]),
@@ -615,6 +680,25 @@ async fn a_denied_read_keeps_the_fact_and_evidence_unreadable() {
         json!({"facts": "forbidden", "value": "forbidden"}),
         "宿主拒 read 时两个入口都是 forbidden"
     );
+    {
+        let history_reads = history_reads.lock().unwrap();
+        assert_eq!(history_reads.len(), 3, "History 的合法 read 在撤权阶段外正常放行");
+        let denied_fact_reads = denied_fact_reads.lock().unwrap();
+        assert_eq!(denied_fact_reads.len(), 2, "两个 facts API 各自询问一次被拒的 read");
+        for access in denied_fact_reads.iter() {
+            assert_eq!(access["tool"]["name"], "fetch", "拒绝问询仍指向产出工具");
+            assert_eq!(
+                access["tool"]["arguments"],
+                json!({"q": "x"}),
+                "拒绝问询仍携带原 prepared 快照"
+            );
+            assert_eq!(
+                access["sources"],
+                json!(["artifact:report"]),
+                "拒绝问询仍携带工具声明的 sources"
+            );
+        }
+    }
     server.close().await;
 }
 

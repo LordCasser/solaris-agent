@@ -13,10 +13,10 @@ use tokio::sync::watch;
 
 use super::SessionKind;
 use super::driver::drive;
-use super::interactive::{admission, require_capacity};
 use super::r#loop as loop_session;
 use super::state::{
-    Finalize, INPUT_PREFIX, SessionState, Target, change, input_id, stopped_terminal,
+    Finalize, INBOX_PREFIX, INPUT_PREFIX, SessionState, Target, change, input_id, stopped_terminal,
+    turn_id,
 };
 use super::submission::Submission;
 use super::workflow;
@@ -175,7 +175,8 @@ impl Session {
     /// 没有有效初始化记录说明这份日志不属于任何 session,按损坏拒绝;
     /// 已保存的停止决定一并收养,重启后仍按停止优先守卫收尾。流程 kind 收养它
     /// 的检查点,loop 另收养它的调度记录——收养不装定时器,唤醒只在宿主显式
-    /// `recover` 或下一次提交之后派生。
+    /// `recover` 或下一次提交之后派生。收件箱只按 journal 当前 `inbox:` 值重建内存投影，
+    /// 不在恢复时追加记录或驱动材料消费。
     pub(crate) fn restore(parts: SessionParts) -> Result<Self> {
         let created_at = parts
             .journal
@@ -191,6 +192,7 @@ impl Session {
         let session = Self::new(parts, created_at)?;
         session.adopt_stop()?;
         session.adopt_inputs()?;
+        session.adopt_inbox();
         if session.channel.is_flow() {
             workflow::adopt(&session)?;
         }
@@ -272,6 +274,16 @@ impl Session {
             }
             state.calls.insert(call_ref, record);
         }
+        let current_workflow_branch = if state.kind == SessionKind::Workflow {
+            Some(
+                crate::records::timeline::checked_timeline(state.journal.records())?
+                    .current
+                    .ok_or_else(|| Error::new("corrupt-session", 503))?
+                    .branch_id,
+            )
+        } else {
+            None
+        };
         for (request_id, record) in adopted {
             if !valid_record(&record, &request_id) {
                 return Err(Error::new("corrupt-session", 503));
@@ -293,7 +305,12 @@ impl Session {
             let submission = Arc::new(Submission::new(request_id.clone()));
             if let Some(view) = state.settled_view(&record) {
                 submission.finish(view);
-            } else if state.recovering.is_none() && state.awaits_recovery(&record) {
+            } else if state.recovering.is_none()
+                && state.awaits_recovery(&record)
+                && current_workflow_branch
+                    .as_deref()
+                    .is_none_or(|branch| record["branchId"] == branch)
+            {
                 state.recovering = Some(Arc::clone(&submission));
             }
             state.order.push(request_id.clone());
@@ -311,6 +328,19 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// 把日志当前保存的收件箱记录原样收养进运行期投影，不提交或消费材料。
+    fn adopt_inbox(&self) {
+        let mut state = self.lock();
+        let changes: Vec<Value> = state
+            .journal
+            .records()
+            .iter()
+            .filter(|(id, _)| id.starts_with(INBOX_PREFIX))
+            .map(|(id, record)| change(id.clone(), record.clone()))
+            .collect();
+        state.apply(&changes);
     }
 
     /// 主 conversation 记录与它的物理消息历史:interactive 首建即写入。
@@ -332,97 +362,79 @@ impl Session {
 
     /// 接纳一个业务输入;同 requestId 返回原句柄。
     ///
-    /// generation、workflow 与 loop 只接纳**一条**外部输入,后续新 ID 返回
-    /// `input-limit`;loop 之后的每一轮都由服务在固定时点上自己接纳,外部提交
-    /// 不得声称保留前缀 `loop-`。interactive 空闲时立即开始本输入,忙时把它
+    /// generation、loop 每 session 只接纳一条外部输入，workflow 每分支一条：
+    /// 初始分支用普通正文，rewind 分支用显式 continuation；loop 后续定时轮
+    /// 由服务自己接纳，外部提交不得声称保留前缀 `loop-`。interactive 空闲时
+    /// 立即开始本输入,忙时把它
     /// 持久接纳为 queued 并绑定当前分支,队列容量已满时返回 `queue-full`。
     /// 检查、持久化与登记在同一次锁内完成;流程 kind 的 `initial` 因此是不重入
     /// session 的纯解析回调。
     pub fn submit(self: &Arc<Self>, request_id: &str, content: &str) -> Result<Arc<Submission>> {
-        let mut state = self.lock();
-        if let Some(existing) = state.submissions.get(request_id) {
-            return Ok(existing.clone());
-        }
-        if state.kind != SessionKind::Interactive && !state.order.is_empty() {
-            return Err(Error::new("input-limit", 409));
-        }
-        validate_input(request_id, content)?;
-        if state.kind == SessionKind::Interactive {
-            require_capacity(&state, &self.channel)?;
-        }
-        let (changes, record) = match state.kind {
-            SessionKind::Loop => {
-                loop_session::stage_first(&state, &self.channel, request_id, content)?
-            }
-            SessionKind::Workflow => {
-                workflow::admission(&state, &self.channel, request_id, content)?
-            }
-            _ => {
-                // 槽位判据由接纳方给出:空闲即纳入并启动,忙时排队。非 interactive
-                // 从不登记活动项,因此恒为"现在就纳入"。
-                let active = state.active.is_none();
-                let admitted = admission(&state, &self.channel, request_id, content, active)?;
-                (admitted.changes, admitted.record)
-            }
-        };
-        state.journal.append(&changes)?;
-        state.apply(&changes);
-        let submission = Arc::new(Submission::new(request_id.to_owned()));
-        state
-            .submissions
-            .insert(request_id.to_owned(), Arc::clone(&submission));
-        let starting = record["status"] == "accepted";
-        if starting {
-            state.active = Some(request_id.to_owned());
-        }
-        drop(state);
-        if starting {
-            start(self, &submission, request_id);
-        }
-        Ok(submission)
+        super::admission::submit(self, request_id, content, None)
+    }
+
+    /// 将普通输入接纳到调用方显式指定的当前分支。
+    ///
+    /// 同一 requestId 已接纳时仍返回原 Submission；新输入的分支比较和持久接纳
+    /// 在同一提交锁内完成。generation 与 loop 不支持此入口。
+    pub fn submit_on_branch(
+        self: &Arc<Self>,
+        request_id: &str,
+        content: &str,
+        branch_id: &str,
+    ) -> Result<Arc<Submission>> {
+        super::admission::submit(self, request_id, content, Some(branch_id))
+    }
+
+    /// 从已选中的 rewind 分支原检查点显式续行，不重新解析原正文。
+    ///
+    /// 同 requestId 按全 session 幂等返回原句柄；新 ID 仅支持 workflow，且
+    /// 每个 rewind 分支只接纳一次。继承事实的当前 read 授权在提交锁外复核。
+    pub fn continue_workflow(
+        self: &Arc<Self>,
+        request_id: &str,
+        branch_id: &str,
+    ) -> Result<Arc<Submission>> {
+        super::continuation::continue_workflow(self, request_id, branch_id)
     }
 
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
 
-    /// 最小只读摘要:kind 标明 channel 类型,status 取当前活动状态。
-    ///
-    /// interactive 的状态由开放 turn → 队列 → 最近的 turn 终态推导;其他
-    /// kind 报第一条未结束输入的状态,否则最近的非级联终态。loop session
-    /// 另投影它的调度:状态、是否仍有未收尾的轮、轮数、锚点、间隔与下一
-    /// 时点。投影只流出调度事实,不流出任何一轮的正文。
+    /// 最小只读摘要。interactive/workflow 按已提交 current branch 及其输入派生
+    /// status/active；generation 沿输入记录派生 status，loop 另投影调度段。
+    /// 不流出正文，读取不写日志、不派发或恢复工作。
     pub fn view(&self) -> Result<Value> {
         self.check("read")?;
         let state = self.lock();
-        let status = state.view_status();
+        let branch_view = super::branch_view::view(&state)?;
+        let status = branch_view
+            .as_ref()
+            .and_then(|summary| summary["status"].as_str())
+            .or_else(|| state.view_status());
         let schedule = loop_view(state.schedule.as_ref());
-        Ok(session_view(
+        let mut view = session_view(
             &self.session_id,
             self.channel.name(),
             self.channel.kind(),
             status,
             &self.created_at,
             schedule,
-        ))
+        );
+        if let Some(summary) = branch_view {
+            view["branch"] = summary["branch"].clone();
+            view["active"] = summary["active"].clone();
+        }
+        Ok(view)
     }
 
-    /// 读取一页公开的主 conversation 消息;非 interactive 拒绝。
+    /// 读取固定分支的一页主 conversation 消息,每页按当前权限复核原来源。
     ///
-    /// 分页按物理下标推进:0 号 system 前缀是私有事实,不返回;`cursor` 是
-    /// 起始下标(缺省从第一条公开消息起),`limit` 缺省 50,`nextCursor` 只在
-    /// 还有更多公开消息时给出。
-    pub fn messages(&self, cursor: Option<u64>, limit: Option<u64>) -> Result<Value> {
-        if !self.channel.is_interactive() {
-            return Err(Error::new("unsupported-capability", 400));
-        }
-        self.check("read")?;
-        let messages = self.lock().messages.clone();
-        crate::core::surface::message_page(
-            &messages,
-            cursor.unwrap_or_default(),
-            limit.unwrap_or(crate::core::surface::DEFAULT_LIMIT),
-        )
+    /// 返回 messages、字符串 nextCursor 或 null、branchId、head 与 untilCommit。
+    /// 0 号 system 前缀不公开;游标始终固定首次读取的版本,不跟随 current。
+    pub fn messages(&self, query: super::MessageQuery) -> Result<Value> {
+        super::history::messages(self, query)
     }
 
     /// 显式恢复:收尾重启前未完成的输入,再按需启动队列头部。
@@ -556,7 +568,7 @@ impl Session {
         let record = stopped_terminal(state.stop.as_ref(), &record).unwrap_or(record);
         let mut changes = vec![change(input_id(request_id), record.clone())];
         changes.extend(super::r#loop::terminal_changes(&state, &record));
-        state.journal.append(&changes)?;
+        state.append(&changes)?;
         state.apply(&changes);
         submission.finish(submission_view(&record, None));
         Ok(())
@@ -609,9 +621,14 @@ impl Session {
         self.wake.subscribe()
     }
 
-    /// 任意目标对话的已提交物理消息(主 conversation、调查或委派 child)。
-    pub(crate) fn history_of(&self, target: Target<'_>) -> Vec<Value> {
-        self.lock().messages_of(target).to_vec()
+    /// 所选当前路径的目标对话历史:版本捕获后在锁外复核当前读取权。
+    pub(crate) fn history_of(&self, target: Target<'_>) -> Result<Vec<Value>> {
+        super::history::history(self, target)
+    }
+
+    /// 当前路径目标对话实际引用到的已提交调用(只读派生,不授权)。
+    pub(crate) fn artifact_calls(&self, target: Target<'_>) -> Result<Vec<Value>> {
+        super::history::artifact_calls(self, target)
     }
 
     /// 委派 child 的协作取消句柄(驱动与等待点共用)。
@@ -628,9 +645,9 @@ impl Session {
         }
     }
 
-    /// 已提交的主 conversation 物理消息列表(含 0 号前缀)。
-    pub(crate) fn history(&self) -> Vec<Value> {
-        self.lock().messages.clone()
+    /// 固定当前路径的主 conversation 消息(含 0 号前缀)。
+    pub(crate) fn history(&self) -> Result<Vec<Value>> {
+        self.history_of(Target::Main)
     }
 
     /// 本 channel 的有效用户工具;系统工具按场景注入,不在此列。
@@ -696,12 +713,104 @@ impl Session {
             .to_owned()
     }
 
-    /// 一条隔离调查的已提交物理消息列表。
-    pub(crate) fn investigation_history(&self, key: &str) -> Vec<Value> {
-        self.lock()
-            .investigation(key)
-            .map(|record| record.messages.clone())
-            .unwrap_or_default()
+    /// 固定当前路径的一条隔离调查历史。
+    pub(crate) fn investigation_history(&self, key: &str) -> Result<Vec<Value>> {
+        self.history_of(Target::Investigation(key))
+    }
+
+    /// 采用缓存调查候选之前，按当前路径与原 conversation 身份复核来源读取权。
+    pub(crate) fn authorize_investigation(&self, key: &str) -> Result<()> {
+        let record = {
+            let state = self.lock();
+            let entry = state
+                .checkpoint
+                .as_ref()
+                .and_then(|workflow| checkpoint::entry(workflow, key))
+                .ok_or_else(|| Error::new("invalid-workflow-call", 409))?;
+            entry["conversationKey"]
+                .as_str()
+                .ok_or_else(|| Error::new("corrupt-session", 503))?
+                .to_owned()
+        };
+        self.investigation_history(&record).map(|_| ())
+    }
+
+    /// 当前输入树或 continuation 固定祖先前缀中的原调用；定位不触发授权。
+    pub(crate) fn workflow_call(&self, record: &Value, call_ref: &str) -> Result<Value> {
+        let invalid = || Error::new("invalid-workflow-call", 409);
+        let request_id = record["requestId"].as_str().ok_or_else(invalid)?;
+        if let Some(call) = self.call(call_ref) {
+            if call["requestId"] == request_id
+                && self
+                    .turn(call["turnId"].as_str().unwrap_or_default())
+                    .is_some_and(|turn| turn["requestId"] == request_id)
+            {
+                return Ok(call);
+            }
+        }
+        let head = record["continuation"]["head"]
+            .as_str()
+            .ok_or_else(invalid)?;
+        let branch = record["branchId"].as_str().ok_or_else(invalid)?;
+        let state = self.lock();
+        let snapshot = super::history::HistorySnapshot::capture(
+            &state,
+            &super::MessageQuery {
+                branch_id: Some(branch.to_owned()),
+                head: Some(head.to_owned()),
+                ..Default::default()
+            },
+        )?;
+        let call = snapshot
+            .records
+            .get(&format!("call:{call_ref}"))
+            .ok_or_else(invalid)?;
+        let turn = snapshot
+            .records
+            .get(&turn_id(call["turnId"].as_str().ok_or_else(invalid)?))
+            .ok_or_else(invalid)?;
+        if call["requestId"].as_str().is_none() || turn["requestId"] != call["requestId"] {
+            return Err(invalid());
+        }
+        Ok(call.clone())
+    }
+
+    /// 同一输入、同一 scoped 稳定调查历次 turn 的实际 answer attempt 与工具消耗。
+    ///
+    /// owner 来自原冻结 request，关闭前的 pending/stop-unknown 同样计数；ask、
+    /// 其他稳定 key、祖先 submission 和 child 请求都不进入此调查的预算。
+    pub(crate) fn investigation_usage(&self, request_id: &str, key: &str) -> (u64, u64) {
+        let state = self.lock();
+        let records = state.journal.records();
+        let mut models = 0;
+        let mut turns = std::collections::BTreeSet::new();
+        for (id, request) in records {
+            let Some(reference) = id.strip_prefix("request:") else {
+                continue;
+            };
+            if request["purpose"] != "answer"
+                || request["owner"]["submissionId"] != request_id
+                || request["owner"]["conversationKey"] != key
+            {
+                continue;
+            }
+            if let Some(turn) = request["owner"]["turnId"].as_str() {
+                turns.insert(turn);
+            }
+            let prefix = format!("attempt:{reference}:");
+            models += records.keys().filter(|id| id.starts_with(&prefix)).count() as u64;
+        }
+        let tools = state
+            .calls
+            .values()
+            .filter(|call| {
+                call["requestId"] == request_id
+                    && call["turnId"]
+                        .as_str()
+                        .is_some_and(|turn| turns.contains(turn))
+            })
+            .count() as u64;
+        (models, tools)
     }
 
     /// 本 session 驱动流程用的声明(见字段说明);非流程 kind 没有。
@@ -723,9 +832,9 @@ impl Session {
             .find(|resolved| resolved.configuration.name == name)
     }
 
-    /// 当前检查点所属的轮命名空间:loop 轮是 `r<轮序>`,普通 workflow 为空。
+    /// 当前检查点的调查命名空间:续行 UUID scope 优先，其次是 loop 的 r<轮序>。
     ///
-    /// 一条调查的对话记录 id 由它拼成,因此不同轮的同名稳定 key 是两条对话。
+    /// 新调查据此分配身份，继承条目的 conversationKey 保留原值。
     pub(crate) fn round_scope(&self) -> String {
         let state = self.lock();
         state
@@ -740,7 +849,7 @@ impl Session {
         self.lock().checkpoint.clone()
     }
 
-    /// 提交一个检查点 revision:读最后一份、应用变换、同批追加。
+    /// 显式 save 的检查点 revision:同批候选 workflow-checkpoint,finish 不走此入口。
     pub(crate) fn commit_checkpoint(&self, revise: impl FnOnce(&Value) -> Value) -> Result<Value> {
         let mut state = self.lock();
         let workflow = state
@@ -749,7 +858,7 @@ impl Session {
             .ok_or_else(|| Error::new("corrupt-session", 503))?;
         let revised = revise(&workflow);
         let changes = [change(checkpoint::WORKFLOW_KEY.to_owned(), revised.clone())];
-        state.journal.append(&changes)?;
+        state.append_with_point(&changes, Some("workflow-checkpoint"))?;
         state.apply(&changes);
         Ok(revised)
     }
@@ -778,7 +887,7 @@ impl Session {
             ),
             change(checkpoint::WORKFLOW_KEY.to_owned(), workflow),
         ];
-        state.journal.append(&changes)?;
+        state.append(&changes)?;
         state.apply(&changes);
         Ok(())
     }
@@ -834,7 +943,7 @@ impl Session {
     }
 
     pub(crate) fn append(&self, changes: &[Value]) -> Result<u64> {
-        self.lock().journal.append(changes)
+        self.lock().append(changes)
     }
 
     pub(crate) fn record(&self, request_id: &str) -> Option<Value> {

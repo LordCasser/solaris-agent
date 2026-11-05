@@ -179,6 +179,13 @@ impl AgentServer {
         if binding.channel.is_interactive() {
             changes.extend(init_changes(binding.channel.instructions()));
         }
+        let changes = crate::session::timeline_commit::decorate(
+            crate::session::SessionKind::of(&binding.channel),
+            journal.records(),
+            journal.seq() + 1,
+            &changes,
+            None,
+        )?;
         journal.append(&changes)?;
         Session::new(
             self.parts(binding, session_id, principal, journal),

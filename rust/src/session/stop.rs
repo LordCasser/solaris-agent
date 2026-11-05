@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::SessionKind;
 use super::handle::{Session, validate_input};
 use super::interactive::{
-    Discarded, admission, cancel_target, publish_discards, require_capacity, stage_cancel,
-    turn_target,
+    Discarded, admission, admission_on_branch, cancel_target, publish_discards, require_capacity,
+    stage_cancel, turn_target,
 };
 use super::r#loop as loop_session;
 use super::read::open_work_of;
@@ -23,17 +23,21 @@ use super::submission::Submission;
 use super::workflow;
 use crate::core::surface::submission_view;
 use crate::errors::{Error, Result};
+use crate::records::timeline;
 use crate::storage::Journal;
 use crate::util::now;
 
-/// 取消的两个正交参数:`scope` 决定停不停未来触发,`queue` 决定排队输入的处置。
+/// 取消目标分支与两个正交选择:`scope` 决定停不停未来触发,`queue` 决定排队输入的处置。
 ///
-/// 两个字段都可以省略,由 [`resolve_cancel`] 按 kind 补上缺省;因此
-/// `CancelOptions::default()` 就是"停当前轮并同批丢弃排队输入"这一现行语义。
-/// 参数取值是枚举,未知取值在类型上不可表达——Python/TS 侧的 `invalid-input`
-/// 在这里由类型代替,不需要一处运行期校验。
+/// 取消与组合打断对 interactive/workflow 省略 `branch_id` 时在宿主取消
+/// 授权之前捕获 current；组合打断命中旧 requestId 时只做当前 cancel/read 检查。
+/// `scope`/`queue` 可省略,由 [`resolve_cancel`] 按 kind 补上缺省。
+/// 两项选择取枚举值,未知取值在类型上不可表达。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CancelOptions {
+pub struct CancelOptions<'a> {
+    /// interactive/workflow 的目标分支;显式空值为 `invalid-branch-id`,
+    /// generation/loop 显式指定时为 `unsupported-capability`。
+    pub branch_id: Option<&'a str>,
     /// 停不停未来触发;省略时 loop 取 [`CancelScope::Session`],其余取
     /// [`CancelScope::CurrentTurn`]。
     pub scope: Option<CancelScope>,
@@ -65,7 +69,7 @@ pub enum QueueChoice {
 /// 出现之前写下的每条停止记录都以省略该字段表达它,因此缺省值不需要迁移。
 pub(crate) fn resolve_cancel(
     kind: SessionKind,
-    options: CancelOptions,
+    options: CancelOptions<'_>,
 ) -> (CancelScope, QueueChoice) {
     let scope = options.scope.unwrap_or(if kind == SessionKind::Loop {
         CancelScope::Session
@@ -84,19 +88,49 @@ impl Session {
     /// 的 turn 读,不波及之后的 turn。驱动任务随后被等待并结算:被放弃的
     /// attempt 记为 `stop-unknown`,已保存的决定不会被随后的收尾改写。
     ///
-    /// `options` 的两个参数参数化这一批,而不是开出第二条停止路径:决定仍然
+    /// `branch_id` 在授权前捕获目标,最终停止提交锁内再核对 current。
+    /// `scope`/`queue` 参数化这一批,而不是开出第二条停止路径:决定仍然
     /// 点名它停掉的输入,队列选择写进决定本身,于是重启后的收尾读到同一个意图。
-    pub async fn cancel(self: &Arc<Self>, options: CancelOptions) -> Result<Value> {
+    pub async fn cancel(self: &Arc<Self>, options: CancelOptions<'_>) -> Result<Value> {
+        let branch = self.capture_cancel_branch(options.branch_id)?;
         self.check("cancel")?;
         let (scope, queue) = resolve_cancel(self.kind(), options);
         if self.channel().is_loop() {
             return self.cancel_loop(scope, queue).await;
         }
-        let record = cancel_target(&self.lock());
+        let record = {
+            let state = self.lock();
+            require_cancel_branch(&state, branch.as_deref())?;
+            match branch.as_deref() {
+                Some(branch) => branch_cancel_target(&state, branch),
+                None => cancel_target(&state),
+            }
+        };
         let Some(record) = record else {
             return Err(Error::new("nothing-to-cancel", 409));
         };
-        self.stop_target(record, scope, queue).await
+        self.stop_target(record, scope, queue, branch.as_deref())
+            .await
+    }
+
+    /// 只捕获目标,不在授权前判 stale:精确已终结 turn 可以重试冻结分支的原回执。
+    fn capture_cancel_branch(&self, requested: Option<&str>) -> Result<Option<String>> {
+        // generation/loop 不捕获分支,也不在原 cancel 授权前新增状态锁竞争。
+        if matches!(
+            SessionKind::of(self.channel()),
+            SessionKind::Generation | SessionKind::Loop
+        ) {
+            return if requested.is_some() {
+                Err(Error::new("unsupported-capability", 400))
+            } else {
+                Ok(None)
+            };
+        }
+        if requested.is_some_and(str::is_empty) {
+            return Err(Error::new("invalid-branch-id", 400));
+        }
+        let state = self.lock();
+        Ok(Some(requested.unwrap_or(cancel_branch(&state)?).to_owned()))
     }
 
     /// loop 的目标解析与调度停止必须和定时接纳竞争同一次提交锁。
@@ -141,22 +175,27 @@ impl Session {
     pub async fn cancel_turn(
         self: &Arc<Self>,
         turn: &str,
-        options: CancelOptions,
+        options: CancelOptions<'_>,
     ) -> Result<Value> {
+        let branch = self.capture_cancel_branch(options.branch_id)?;
         self.check("cancel")?;
         let (scope, queue) = resolve_cancel(self.kind(), options);
         let record = {
             let state = self.lock();
-            if state.interactive() {
-                turn_target(&state, turn)
-            } else {
-                None
+            let record = state
+                .interactive()
+                .then(|| turn_target(&state, turn))
+                .flatten()
+                .filter(|record| record["branchId"].as_str() == branch.as_deref())
+                .ok_or_else(|| Error::new("nothing-to-cancel", 409))?;
+            // 精确终态仅要求原输入归属匹配与当前 cancel 权,不要求分支仍 current。
+            if let Some(view) = Self::settled_cancel(&state, &record)? {
+                return Ok(view);
             }
+            record
         };
-        let Some(record) = record else {
-            return Err(Error::new("nothing-to-cancel", 409));
-        };
-        self.stop_target(record, scope, queue).await
+        self.stop_target(record, scope, queue, branch.as_deref())
+            .await
     }
 
     /// 停止一个已解析出的目标:已收尾只读,否则提交停止批并等驱动任务结算。
@@ -169,11 +208,16 @@ impl Session {
         record: Value,
         scope: CancelScope,
         queue: QueueChoice,
+        expected_branch: Option<&str>,
     ) -> Result<Value> {
-        if let Some(view) = self.settled_cancel(&record)? {
-            return Ok(view);
+        {
+            let state = self.lock();
+            require_cancel_branch(&state, expected_branch)?;
+            if let Some(view) = Self::settled_cancel(&state, &record)? {
+                return Ok(view);
+            }
         }
-        let (view, submission) = self.commit_stop(&record, scope, queue)?;
+        let (view, submission) = self.commit_stop(&record, scope, queue, expected_branch)?;
         self.abandon(submission, view.clone()).await?;
         Ok(view)
     }
@@ -199,9 +243,8 @@ impl Session {
     /// interactive 的目标绑定了 turn:turn 仍开放(running/blocked)时走停止
     /// 批,turn 已收尾时返回那个终态;排队投递没有 turn,没有可取消的工作。
     /// 其他 kind 的输入就是自己的处理记录,按它的终态词汇原样返回。
-    fn settled_cancel(&self, record: &Value) -> Result<Option<Value>> {
-        if self.channel().is_interactive() {
-            let state = self.lock();
+    fn settled_cancel(state: &SessionState, record: &Value) -> Result<Option<Value>> {
+        if state.interactive() {
             let turn = record["turnId"]
                 .as_str()
                 .and_then(|turn| state.turns.get(turn));
@@ -231,9 +274,12 @@ impl Session {
         record: &Value,
         scope: CancelScope,
         queue: QueueChoice,
+        expected_branch: Option<&str>,
     ) -> Result<(Value, Arc<Submission>)> {
         let (view, submission) = {
             let mut state = self.lock();
+            // 目标解析之后仍可有其他线程 rewind;必须与组批和落盘持同一把锁。
+            require_cancel_branch(&state, expected_branch)?;
             let (changes, stopped, discarded) =
                 stage_stop(&state, record, scope, queue, None, &[])?;
             let submission = apply_stop(&mut state, &changes, &discarded)?;
@@ -251,49 +297,70 @@ impl Session {
     /// ——失败原子性属于提交本身,这也是这里不需要回滚的原因;只有分两次提交的
     /// 调用方才必须在第二次失败时撤销第一次。
     ///
-    /// `request_id` 是幂等键,与 [`Session::submit`] 同义:重放返回原句柄,并且
-    /// **不再停别的 turn**。首次调用已经保存过自己的决定,第二次停止会打到此刻
-    /// 恰好开放的那一个。
+    /// `request_id` 是幂等键,与 [`Session::submit`] 同义:重放在当前 cancel 与
+    /// read 权成立时返回原句柄,不再校验本次 branch/content/turn/kind,也不再停
+    /// 别的 turn。cancel 授权可重入接纳同 ID,因此授权后在最终锁内重新查表。
     ///
-    /// 空闲的会话没有开放 turn 可打断,于是退化为纯接纳——与 `submit` 同一条
-    /// 代码路径。它不写停止记录:没有目标可停的决定会声称一次从未发生的停止,
-    /// 并让迟到结果守卫反过来拒掉新输入自己的结果。
+    /// 新 ID 在 cancel 授权前捕获显式分支或 current,最终提交锁内复核它仍是
+    /// current。空闲或精确 turn 已终结时退化为纯接纳,锁外经
+    /// [`Session::submit_on_branch`] 保持捕获目标,不写停止记录;不同于
+    /// [`Session::cancel_turn`],新输入不能借冻结分支的终态回执绕过 current。
+    /// generation/loop 不支持显式 branch,默认形式仍退化为原 submit。
     ///
-    /// `turn` 与 `options` 的含义同 [`Session::cancel`],经同样的
-    /// [`turn_target`]/[`cancel_target`]/[`resolve_cancel`] 解析、由同一个
-    /// [`stage_stop`] 组装,所以未知 `turn` 仍是 `nothing-to-cancel` 409,且此时
-    /// 什么都没提交。新输入按 next-turn 目标登记,由停止收尾之后的提升启动;它
-    /// 落在哪里是投递层的决定。授权排在幂等短路**之前**:被拒绝的停止不得静默
-    /// 降级为一次纯接纳。
+    /// `turn` 只解析目标分支自己的主输入绑定,归属不符或未知为
+    /// `nothing-to-cancel` 409;省略时只选捕获分支自己接纳的输入。
+    /// `scope`/`queue` 经 [`resolve_cancel`] 解析,由原 [`stage_stop`] 组装。
+    /// 新输入按 next-turn 登记,在停止收尾后提升。cancel 授权保留在幂等返回
+    /// 之前,拒绝时不得静默降级为纯接纳;旧句柄的 read 检查始终在状态锁外。
     pub async fn interrupt_and_send(
         self: &Arc<Self>,
         request_id: &str,
         content: &str,
-        options: CancelOptions,
+        options: CancelOptions<'_>,
         turn: Option<&str>,
     ) -> Result<Arc<Submission>> {
+        // 旧 ID 不重做本次参数的分支/kind 校验;新 ID 才在 cancel 授权前捕获目标。
+        let existing = { self.lock().submissions.contains_key(request_id) };
+        let branch = if existing {
+            None
+        } else {
+            self.capture_cancel_branch(options.branch_id)?
+        };
         self.check("cancel")?;
-        if let Some(existing) = self.lock().submissions.get(request_id) {
-            return Ok(Arc::clone(existing));
-        }
-        validate_input(request_id, content)?;
         let (scope, queue) = resolve_cancel(self.kind(), options);
         let (submission, stopped, view) = {
-            // 目标解析、退化判定、组批与落盘都在同一把锁内、中间没有 `await`:
-            // 这是本入口原子性的直接来源——落盘的两半不可能被任何并发的接纳或
-            // 收尾插进去。
+            // 授权可重入并接纳同 ID,因此在最终锁内先重新查幂等表。交付旧句柄前
+            // 放锁检查当前 read;任何宿主回调都不持有 SessionState guard。
             let mut state = self.lock();
+            if let Some(existing) = state.submissions.get(request_id).cloned() {
+                drop(state);
+                self.check("read")?;
+                return Ok(existing);
+            }
+            validate_input(request_id, content)?;
+            require_cancel_branch(&state, branch.as_deref())?;
+            // 目标解析、退化判定、组批与落盘都在同一把锁内、中间没有 await。
             let record = match turn {
-                Some(turn) if state.interactive() => turn_target(&state, turn),
+                Some(turn) if state.interactive() => Some(
+                    turn_target(&state, turn)
+                        .filter(|record| record["branchId"].as_str() == branch.as_deref())
+                        .ok_or_else(|| Error::new("nothing-to-cancel", 409))?,
+                ),
                 Some(_) => None,
-                None => cancel_target(&state),
+                None => match branch.as_deref() {
+                    Some(branch) => branch_cancel_target(&state, branch),
+                    None => cancel_target(&state),
+                },
             };
             let open = has_open_turn(&state, record.as_ref());
-            // 退化在锁外走 `submit`:它自己会做授权、幂等与登记,不该被这里重复
-            // 一遍,更不该在已持锁时进去。此时什么都没提交。
+            // 无开放目标时走原接纳边界,显式带上已捕获分支,不能在授权重入后
+            // 重新捕获 current。精确已终结 turn 也接纳新输入,不是 cancel 的返旧回执。
             if !open {
                 drop(state);
-                return self.submit(request_id, content);
+                return match branch.as_deref() {
+                    Some(branch) => self.submit_on_branch(request_id, content, branch),
+                    None => self.submit(request_id, content),
+                };
             }
             let stopped = record.expect("an open turn implies a resolved target");
             // 容量按本批**留下**的队列判:`preserve` 时新输入排在原队尾,按原队列
@@ -305,7 +372,12 @@ impl Session {
             // 忙时已有开放 turn,新输入按 next-turn 目标排队,因此 `active` 恒为
             // false:槽位判据属于本入口,不由 `admission` 再从 `state.active` 推
             // 一遍(运行期镜像在冷重放后为空,两处推导会得到不同答案)。
-            let admitted = admission(&state, self.channel(), request_id, content, false)?;
+            let admitted = match branch.as_deref() {
+                Some(branch) => {
+                    admission_on_branch(&state, self.channel(), request_id, content, branch, false)?
+                }
+                None => admission(&state, self.channel(), request_id, content, false)?,
+            };
             let (stop_changes, stopped_terminal, discarded) = stage_stop(
                 &state,
                 &stopped,
@@ -350,7 +422,7 @@ impl Session {
         }
         let changes = loop_session::stop_changes(state);
         if !changes.is_empty() {
-            state.journal.append(&changes)?;
+            state.append(&changes)?;
             state.apply(&changes);
         }
         Ok(submission_view(&record, None))
@@ -398,7 +470,7 @@ impl Session {
         blocked["code"] = json!(code);
         blocked["blockedAt"] = json!(now());
         let changes = [change(turn_id(&turn), blocked.clone())];
-        state.journal.append(&changes)?;
+        state.append(&changes)?;
         state.apply(&changes);
         submission.finish(submission_view(&record, Some(&blocked)));
         Ok(())
@@ -422,7 +494,6 @@ impl Session {
             return Ok(false);
         }
         state
-            .journal
             .append(&[change(
                 format!("attempt:{reference}:{}", attempt["number"]),
                 attempt.clone(),
@@ -542,6 +613,58 @@ impl Session {
     }
 }
 
+/// 已提交 current 是分支身份的唯一来源,不另保存取消状态。
+fn cancel_branch(state: &SessionState) -> Result<&str> {
+    state
+        .journal
+        .records()
+        .get(timeline::CURRENT_KEY)
+        .and_then(|current| current["branchId"].as_str())
+        .ok_or_else(|| Error::new("corrupt-session", 503))
+}
+
+fn require_cancel_branch(state: &SessionState, expected: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected {
+        if cancel_branch(state)? != expected {
+            return Err(Error::new("stale-branch", 409));
+        }
+    }
+    Ok(())
+}
+
+/// 只选目标分支自己接纳的输入;新空分支不借祖先终态充当取消回执。
+fn branch_cancel_target(state: &SessionState, branch: &str) -> Option<Value> {
+    if let Some(record) = state
+        .active
+        .as_deref()
+        .and_then(|request_id| state.input(request_id))
+        .filter(|record| record["branchId"] == branch)
+    {
+        return Some(record.clone());
+    }
+    let inputs = state
+        .order
+        .iter()
+        .filter_map(|request_id| state.input(request_id))
+        .filter(|record| record["branchId"] == branch);
+    if state.interactive() {
+        inputs
+            .clone()
+            .find(|record| {
+                record["turnId"]
+                    .as_str()
+                    .and_then(|turn| state.turns.get(turn))
+                    .is_some_and(|turn| {
+                        OPEN_TURNS.contains(&turn["status"].as_str().unwrap_or_default())
+                    })
+            })
+            .or_else(|| inputs.rev().find(|record| record["turnId"].is_string()))
+            .cloned()
+    } else {
+        inputs.last().cloned()
+    }
+}
+
 /// 在已持有锁的状态里组装一次停止批,不提交。
 ///
 /// `keep` 与 `pending` 描述这次提交**留下**的队列:它不得丢弃的 id,以及同一批
@@ -582,7 +705,8 @@ fn apply_stop(
         .and_then(|change| change["value"]["requestId"].as_str())
         .unwrap_or_default()
         .to_owned();
-    state.journal.append(changes)?;
+    let point_kind = state.interactive().then_some("interactive-turn");
+    state.append_with_point(changes, point_kind)?;
     state.apply(changes);
     for change in changes {
         if change["id"] == "stop" {

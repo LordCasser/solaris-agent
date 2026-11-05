@@ -36,7 +36,7 @@ P0 持久不变量批：卷所有权即生存期（`close(self)` 按值消费服
 |---|---|
 | [`lib.rs`](lib.rs) | crate 根：`mod` 树声明与公开导出面。 |
 | [`server.rs`](server.rs) | 连接 `agent_server`、`options`、`logger`；导出 `AgentServer`/`ServerOptions`。见 [server/README.md](server/README.md)。 |
-| [`session.rs`](session.rs) | 连接 `handle`、`state`、`interactive`、`r#loop`、`workflow`、`stop`、`driver`、`submission`、`read`；声明 `SessionKind`（四种 channel kind 的分派值）；导出 `Session`/`Submission` 与宿主回调类型（含 `Decision` 三态裁决），`SessionParts`/`ResolvedConfiguration`/`SessionState`/`Target`/`require_authority`/`change`/`deadline_of`/`turn_id` 为 crate 内可见。见 [session/README.md](session/README.md)。 |
+| [`session.rs`](session.rs) | 连接 `handle`、`state`、`admission`、`continuation`、`interactive`、`r#loop`、`workflow`、`stop`、`driver`、`submission`、`read`、`history`；声明 `SessionKind`（四种 channel kind 的分派值）；导出 `Session`/`Submission` 与宿主回调类型（含 `Decision` 三态裁决），`SessionParts`/`ResolvedConfiguration`/`SessionState`/`Target`/`require_authority`/`change`/`deadline_of`/`turn_id` 为 crate 内可见。见 [session/README.md](session/README.md)。 |
 | [`records.rs`](records.rs) | 模块声明：连接 binding、checkpoint（F6 workflow/loop 检查点记录）、`r#loop`（F8 loop 调度记录）、queue、schedule、timeline、turn；职责见 [records/README.md](records/README.md)。 |
 | [`core.rs`](core.rs) | 连接 context、conversation、execution、model、surface、tool（均 `pub(crate)` 可见）；导出工具证据目录定位。公开句柄 `WorkflowContext` 由 `core::execution` 定义、经 [`lib.rs`](lib.rs) 再导出。见 [core/README.md](core/README.md)。 |
 | [`storage.rs`](storage.rs) | 连接 `journal`、`lock`；导出 `Journal`/`VolumeLock`。见 [storage/README.md](storage/README.md)。 |

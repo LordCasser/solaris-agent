@@ -364,32 +364,69 @@ async fn settle(session: &Arc<Session>, request_id: &str) -> Arc<Submission> {
 /// 一次提交内冻结原分支、写下新分支起点、更新 current 并留下回执;只准备起点。
 #[tokio::test]
 async fn a_rewind_freezes_the_old_branch_and_selects_a_new_one() {
+    use std::time::Duration;
+
     let data_dir = TempDir::new();
     let session_id = Uuid::new_v4().to_string();
     let protocol = ScriptProtocol::new();
+    protocol.results.lock().unwrap().extend(
+        ["A2", "A3"].map(|answer| json!({"type": "result", "text": answer, "stop": "stop"})),
+    );
     let server = assemble(data_dir.path(), chat_channel(), Arc::clone(&protocol), allow_all());
     let session = server.create_session("chat", &session_id, principal()).await.unwrap();
-    settle(&session, "r1").await;
-    append_batch(data_dir.path(), "chat", &session_id, &linear_timeline());
+    let initial = session.safe_points(None, None, None).unwrap();
+    assert_eq!(initial["items"].as_array().unwrap().len(), 1);
+    assert_eq!(initial["items"][0]["kind"], "interactive-start");
+
+    // 安全点由真实提交产生:初始化、A1、A2、A3 各保留自己的物理提交版本。
+    let mut previous = initial["items"].as_array().unwrap().clone();
+    let mut pages = Vec::new();
+    for (index, request_id) in ["a1", "a2", "a3"].into_iter().enumerate() {
+        let submission = tokio::time::timeout(Duration::from_secs(5), settle(&session, request_id)).await.unwrap();
+        assert_eq!(submission.wait().await["status"], "completed", "{request_id} 必须真实完成");
+        let page = session.safe_points(None, None, None).unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), index + 2, "每轮新增一个安全点");
+        assert_eq!(&items[..previous.len()], previous.as_slice(), "保留初始化和共享前缀");
+        assert_eq!(items.last().unwrap()["kind"], "interactive-turn");
+        assert_eq!(items.last().unwrap()["nodeId"], page["branch"]["head"]);
+        assert_eq!(page["branch"]["branchId"], initial["branch"]["branchId"]);
+        previous = items.clone();
+        pages.push(page);
+    }
+    assert_eq!(protocol.calls(), 3, "A1/A2/A3 各调用模型一次");
+    let selected = pages[1]["items"].as_array().unwrap().last().unwrap();
+    let point_id = selected["pointId"].as_str().unwrap();
+    let point_node = selected["nodeId"].as_str().unwrap();
+    let old_branch = &pages[2]["branch"];
+    let old_branch_id = old_branch["branchId"].as_str().unwrap();
+    let old_head = old_branch["head"].as_str().unwrap();
     drop(session);
     drop(server);
 
     let (server, session) = reopen(data_dir.path(), chat_channel(), "chat", &session_id, allow_all(), Arc::clone(&protocol)).await;
+    assert_eq!(session.safe_points(None, None, None).unwrap(), pages[2], "冷开保留真实 A 的安全点");
     let before = commit_count(data_dir.path(), "chat", &session_id);
+    let inputs_before: Vec<Value> = journal_changes(data_dir.path(), "chat", &session_id)
+        .into_iter()
+        .filter(|entry| entry["id"].as_str().unwrap().starts_with("input:"))
+        .collect();
     let sampled = protocol.calls();
-    let receipt = session.rewind("op-1", "p2", "b1", "n3").unwrap();
+    let receipt = session.rewind("op-1", point_id, old_branch_id, old_head).unwrap();
 
-    // 回执逐字段:原 head、新分支(起点=截点 n2)、本次提交序号。
+    // 回执逐字段:原 head、新分支(起点 = A2 截点)、本次提交序号。
     assert_eq!(receipt["operationId"], "op-1");
-    assert_eq!(receipt["pointId"], "p2");
-    assert_eq!(receipt["from"], json!({"branchId": "b1", "head": "n3"}));
-    assert_eq!(receipt["branch"]["head"], "n2", "起点 = 截点 node");
+    assert_eq!(receipt["pointId"], point_id);
+    assert_eq!(receipt["from"], *old_branch);
+    assert_eq!(receipt["branch"]["head"], point_node, "起点 = 截点 node");
     assert_eq!(receipt["created"], true);
     let branch_id = receipt["branch"]["branchId"].as_str().unwrap().to_owned();
+    assert!(!branch_id.is_empty());
+    assert_ne!(branch_id, old_branch_id, "新分支有独立身份");
     assert_eq!(receipt["commitSeq"], json!(before + 1), "回执记的是本次提交");
     assert_eq!(commit_count(data_dir.path(), "chat", &session_id), before + 1, "整次切换只有一批");
 
-    // 同一批里:原分支冻结点、新分支起点、current、回执。
+    // 同一批恰四条控制事实:原分支冻结点、新分支起点、current、回执。
     let recorded = journal_changes(data_dir.path(), "chat", &session_id);
     let last_batch: Vec<Value> = journal_text(data_dir.path(), "chat", &session_id)
         .lines()
@@ -397,23 +434,47 @@ async fn a_rewind_freezes_the_old_branch_and_selects_a_new_one() {
         .last()
         .and_then(|row| row["changes"].as_array().cloned())
         .unwrap();
-    let ids: Vec<&str> = last_batch.iter().filter_map(|entry| entry["id"].as_str()).collect();
-    assert_eq!(ids, vec!["branch:b1", &format!("branch:{branch_id}"), "current", "rewind:op-1"]);
+    assert_eq!(last_batch.len(), 4, "不夹带业务 node、point 或 input");
+    let ids: Vec<&str> = last_batch.iter().map(|entry| entry["id"].as_str().unwrap()).collect();
+    let old_branch_key = format!("branch:{old_branch_id}");
+    let new_branch_key = format!("branch:{branch_id}");
+    assert_eq!(ids, vec![old_branch_key.as_str(), new_branch_key.as_str(), "current", "rewind:op-1"]);
     assert_eq!(last_batch[0]["value"]["frozen"], true, "原分支被冻结");
+    assert_eq!(last_batch[0]["value"]["head"], old_head, "冻结不回退 A3");
     assert_eq!(last_batch[1]["value"]["createdSeq"], json!(before + 1), "createdSeq = 创建提交");
-    assert_eq!(last_batch[1]["value"]["baseHead"], "n2");
-    assert_eq!(last_batch[2]["value"], json!({"branchId": branch_id, "head": "n2"}), "current 指向新分支");
+    assert_eq!(last_batch[1]["value"]["head"], point_node);
+    assert_eq!(last_batch[1]["value"]["baseHead"], point_node);
+    assert_eq!(last_batch[2]["value"], receipt["branch"], "current 指向新分支");
+    let mut stored_receipt = receipt.clone();
+    stored_receipt.as_object_mut().unwrap().remove("created");
+    assert_eq!(last_batch[3]["value"], stored_receipt);
 
     // 只准备起点:不采样、不接纳输入、不复活旧的。
     assert_eq!(protocol.calls(), sampled, "rewind 不派发模型调用");
     let page = session.safe_points(None, None, None).unwrap();
-    assert_eq!(page["branch"], json!({"branchId": branch_id, "head": "n2"}), "读取跟随新 current");
-    assert_eq!(
-        page["items"].as_array().unwrap().iter().map(|item| item["pointId"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["p1", "p2"],
-        "新分支的路径止于截点,不含截点之后的 p3"
-    );
-    assert_eq!(recorded.iter().filter(|entry| entry["id"] == "input:r2").count(), 0, "没有新输入被接纳");
+    assert_eq!(page["branch"], json!({"branchId": branch_id, "head": point_node}), "读取跟随新 current");
+    assert_eq!(page["items"], pages[1]["items"], "B 保留初始化、A1、A2,不含 A3");
+    assert_eq!(page["items"].as_array().unwrap().len(), 3, "不能把共享前缀降成单点");
+    let frozen_page = session.safe_points(Some(old_branch_id), None, None).unwrap();
+    assert_eq!(frozen_page["branch"], *old_branch);
+    assert_eq!(frozen_page["items"], pages[2]["items"], "冻结 A 仍保留全部原点");
+    let inputs_after: Vec<Value> = recorded.into_iter()
+        .filter(|entry| entry["id"].as_str().unwrap().starts_with("input:"))
+        .collect();
+    assert_eq!(inputs_after, inputs_before, "所有 input 事实不变,没有接纳或复活输入");
+    let committed = journal_text(data_dir.path(), "chat", &session_id);
+    drop(session);
+    drop(server);
+
+    let (server, session) = reopen(data_dir.path(), chat_channel(), "chat", &session_id, allow_all(), Arc::clone(&protocol)).await;
+    assert_eq!(session.safe_points(None, None, None).unwrap(), page, "冷开后 B 的点和 current 一致");
+    assert_eq!(session.safe_points(Some(old_branch_id), None, None).unwrap(), frozen_page, "冷开后冻结 A 一致");
+    let replay = session.rewind("op-1", point_id, old_branch_id, old_head).unwrap();
+    let mut expected_replay = receipt;
+    expected_replay["created"] = json!(false);
+    assert_eq!(replay, expected_replay, "冷开后同参返回原回执");
+    assert_eq!(journal_text(data_dir.path(), "chat", &session_id), committed, "冷开、读取与回执重试零写入");
+    assert_eq!(protocol.calls(), sampled, "冷开和重试也不派发模型");
     drop(session);
     drop(server);
 }
@@ -512,9 +573,10 @@ async fn each_open_source_of_work_rejects_the_rewind() {
 /// pending attempt 只在仍有活输入拥有它时算在途:孤儿事实不挡分叉。
 ///
 /// 两行对照共用同一份日志骨架(依次重开,冷重放后判据必须与实时追加一致):活输入
-/// 拥有 pending 时忙;把那条输入收尾、只留 pending attempt——被停止或崩溃打断的派发
-/// 的孤儿事实,本地收尾已保存——不再忙,点重新可见,rewind 成功。计孤儿会让被取消
-/// 过的 session 永久不可分叉,合同明令禁止(调用方先停止,之后仍可分叉)。
+/// 拥有 pending 时 rewind 仍忙,但 safePoints 精确列出已提交点;把那条输入收尾、只留
+/// pending attempt——被停止或崩溃打断的派发的孤儿事实,本地收尾已保存——不再忙,点仍
+/// 可见且 rewind 成功。计孤儿会让被取消过的 session 永久不可分叉,合同明令禁止
+/// (调用方先停止,之后仍可分叉)。
 #[tokio::test]
 async fn an_orphan_pending_attempt_leaves_the_timeline_foldable() {
     let orphan = || {
@@ -527,20 +589,38 @@ async fn an_orphan_pending_attempt_leaves_the_timeline_foldable() {
         ("已终结输入下的孤儿 pending attempt", orphan(), false),
     ];
     for (name, extra, busy) in cases {
-        let (data_dir, _protocol, _session_id, server, session) = seeded(
+        let (data_dir, protocol, session_id, server, session) = seeded(
             "chat",
             chat_channel(),
             vec![settled_input(), linear_timeline(), extra],
         )
         .await;
         if busy {
-            let error = session.rewind("op-1", "p2", "b1", "n3").unwrap_err();
-            assert_eq!((error.code.as_str(), error.status), ("rewind-busy", 409), "{name}");
+            let page = session.safe_points(None, None, None).unwrap();
             assert_eq!(
-                session.safe_points(None, None, None).unwrap()["items"].as_array().unwrap().len(),
-                0,
-                "{name}:忙时不给出点"
+                page["items"],
+                json!([
+                    {"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"},
+                    {"pointId": "p2", "nodeId": "n2", "kind": "interactive-turn"},
+                    {"pointId": "p3", "nodeId": "n3", "kind": "interactive-turn"}
+                ]),
+                "{name}:busy 只阻 rewind，不隐藏任何已提交合法点"
             );
+            let point_count = page["items"].as_array().unwrap().len();
+            let branch_id = page["branch"]["branchId"].as_str().unwrap();
+            let head = page["branch"]["head"].as_str().unwrap();
+            let target_point = page["items"][1]["pointId"].as_str().unwrap();
+            let path = journal_path(data_dir.path(), "chat", &session_id);
+            let bytes_before_rewind = std::fs::read(&path).unwrap();
+            let calls_before_rewind = protocol.calls();
+
+            let error = session.rewind("op-1", target_point, branch_id, head).unwrap_err();
+            assert_eq!((error.code.as_str(), error.status), ("rewind-busy", 409), "{name}");
+            let after_page = session.safe_points(None, None, None).unwrap();
+            assert_eq!(after_page, page, "{name}:拒绝 rewind 后查询快照与 current 不变");
+            assert_eq!(after_page["items"].as_array().unwrap().len(), point_count, "{name}:原点数保留");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes_before_rewind, "{name}:忙态查询与 rewind 零写入");
+            assert_eq!(protocol.calls(), calls_before_rewind, "{name}:不派发模型");
         } else {
             assert_eq!(
                 session.safe_points(None, None, None).unwrap()["items"]
@@ -611,8 +691,10 @@ async fn an_interrupted_write_never_publishes_half_a_switch() {
         .filter(|entry| entry["id"] == "current")
         .map(|entry| entry["value"].clone())
         .collect();
-    assert_eq!(markers.len(), 2, "原标记 + 切换后那条");
-    assert_eq!(markers[1], json!({"branchId": branch_id, "head": "n2"}));
+    assert_eq!(markers.len(), 3, "自动 root + 夹具原标记 + 切换后那条");
+    assert_eq!(markers[0], json!({"branchId": "b1", "head": "n1"}));
+    assert_eq!(markers[1], json!({"branchId": "b1", "head": "n3"}));
+    assert_eq!(markers[2], json!({"branchId": branch_id, "head": "n2"}));
     drop(session);
     drop(server);
     drop(data_dir);

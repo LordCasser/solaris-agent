@@ -342,7 +342,7 @@ fn seq_of(data_dir: &Path, session_id: &str, record_id: &str, status: &str) -> u
 
 /// 主对话某系统工具的首个回执。
 fn receipt(session: &Session, name: &str) -> Value {
-    let page = session.messages(None, Some(200)).unwrap();
+    let page = session.messages(solaris_agent::MessageQuery { limit: Some(200), ..Default::default() }).unwrap();
     let found = page["messages"]
         .as_array()
         .unwrap()
@@ -711,6 +711,152 @@ async fn send_material_is_consumed_at_the_next_boundary() {
         "{content}"
     );
     assert!(content.contains("focus on the second host"), "{content}");
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_pending_send_is_consumed_once_after_cold_reopen() {
+    let directory = TempDir::new();
+    let session_id = Uuid::new_v4().to_string();
+    let send_gate = Arc::new(Latch::default());
+    let sent = Arc::new(Latch::default());
+    let material = "material accepted before cold reopen";
+    let router = Router::new(vec![
+        (
+            PARENT_MARKER,
+            Lane::new(vec![
+                plain(create_call("c", "probe", "find it")),
+                plain(tool_result(&[("conversation_observe", r#"{"wait": true}"#)])),
+            ]),
+        ),
+        (
+            CHILD_MARKER,
+            Lane::new(vec![
+                Item {
+                    gate: Some(Arc::clone(&send_gate)),
+                    started: None,
+                    result: built(move |request| {
+                        let prefix = request["payload"]["messages"][0]["content"]
+                            .as_str()
+                            .unwrap();
+                        let at = prefix.find("parent conversation ID is ").unwrap()
+                            + "parent conversation ID is ".len();
+                        tool_result(&[(
+                            "conversation_message",
+                            &json!({
+                                "mode": "send",
+                                "conversationId": &prefix[at..at + 36],
+                                "content": material,
+                            })
+                            .to_string(),
+                        )])
+                    }),
+                },
+                gated(
+                    Arc::new(Latch::default()),
+                    Some(Arc::clone(&sent)),
+                    tool_result(&[("end", r#"{"answer": "never"}"#)]),
+                ),
+            ]),
+        ),
+    ]);
+    let server = assemble(directory.path(), router, delegation(2, 4));
+    let session = server
+        .create_session("chat", &session_id, principal())
+        .await
+        .unwrap();
+    let _submission = session.submit("r1", "go").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !latest_records(directory.path(), &session_id, "call:")
+            .iter()
+            .any(|(_, call)| {
+                call["name"] == "conversation_observe" && call["status"] == "running"
+            })
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("parent admitted its wait before the send");
+    send_gate.open();
+    tokio::time::timeout(Duration::from_secs(3), sent.wait())
+        .await
+        .expect("send receipt committed before the next child sample");
+    let inbox = latest_records(directory.path(), &session_id, "inbox:");
+    assert_eq!(inbox.len(), 1);
+    let (inbox_id, message) = &inbox[0];
+    assert_eq!(message["delivery"], "pending");
+    let call_ref = message["messageId"].as_str().unwrap();
+    let rows = journal_rows(directory.path(), &session_id);
+    let accepted = &rows
+        .iter()
+        .find(|(_, changes)| changes.iter().any(|change| change["id"] == *inbox_id))
+        .unwrap()
+        .1;
+    assert!(accepted.iter().any(|change| {
+        change["id"] == format!("call:{call_ref}")
+            && change["value"]["status"] == "succeeded"
+    }));
+    assert!(accepted.iter().any(|change| {
+        change["value"]["role"] == "tool" && change["value"]["callRef"] == call_ref
+    }));
+    server.close().await;
+    assert_eq!(
+        latest_records(directory.path(), &session_id, "inbox:")[0].1["delivery"],
+        "pending"
+    );
+
+    let resumed = Router::new(vec![
+        (PARENT_MARKER, Lane::new(vec![plain(text_result("resumed"))])),
+        (CHILD_MARKER, Lane::new(Vec::new())),
+    ]);
+    let server = assemble(directory.path(), resumed.clone(), delegation(2, 4));
+    let reopened = server
+        .create_session("chat", &session_id, principal())
+        .await
+        .unwrap();
+    assert!(resumed.requests().is_empty(), "cold open does not drive work");
+    assert!(reopened.recover().unwrap());
+    assert_eq!(
+        reopened.submit("r1", "go").unwrap().wait().await,
+        json!({"status": "completed", "output": "resumed"})
+    );
+    let requests = resumed.lane(PARENT_MARKER).requests();
+    let delivered: Vec<&Value> = requests[0]["payload"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| {
+            message["role"] == "user"
+                && message["content"].as_str().is_some_and(|text| text.contains(material))
+        })
+        .collect();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "resumed requests: {requests:?}; inbox: {:?}",
+        latest_records(directory.path(), &session_id, "inbox:")
+    );
+    assert!(delivered[0]["content"].as_str().unwrap().contains("not authorization"));
+    let rows = journal_rows(directory.path(), &session_id);
+    let claimed: Vec<&Vec<Value>> = rows
+        .iter()
+        .filter(|(_, changes)| {
+            changes.iter().any(|change| {
+                change["id"] == *inbox_id && change["value"]["delivery"] == "consumed"
+            })
+        })
+        .map(|(_, changes)| changes)
+        .collect();
+    assert_eq!(claimed.len(), 1, "the pending set is consumed once");
+    assert!(claimed[0].iter().any(|change| {
+        change["value"]["role"] == "user"
+            && change["value"]["content"].as_str().is_some_and(|text| text.contains(material))
+    }), "the entry and consumed mark share the original append");
+    assert_eq!(
+        latest_records(directory.path(), &session_id, "inbox:")[0].1["delivery"],
+        "consumed"
+    );
     server.close().await;
 }
 
@@ -1116,7 +1262,7 @@ async fn recovery_resumes_the_admitted_wait() {
     let observed: Vec<Value> = [reopened]
         .iter()
         .flat_map(|session| {
-            session.messages(None, Some(200)).unwrap()["messages"]
+            session.messages(solaris_agent::MessageQuery { limit: Some(200), ..Default::default() }).unwrap()["messages"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1170,7 +1316,7 @@ async fn same_key_create_finds_the_same_child_or_reports_conflict() {
 
     // 同 turn 同 key:重试找回同一子项,更换材料报冲突,不重复创建。
     // 失败回执的正文不是 JSON(错误文案),按 Python 同样跳过非对象内容。
-    let creates: Vec<Value> = session.messages(None, Some(200)).unwrap()["messages"]
+    let creates: Vec<Value> = session.messages(solaris_agent::MessageQuery { limit: Some(200), ..Default::default() }).unwrap()["messages"]
         .as_array()
         .unwrap()
         .iter()

@@ -13,6 +13,7 @@
 F2 冷重放与卷锁，加 P0 批的三项持久不变量：
 
 - 每批 append 一行 `{"version":1,"seq":n,"changes":[{"id","value"},...]}`；序号由 Journal 自增，`write_all` + `sync_all` 成功后才递增并更新 `records`/`order`（与冷重放得到同一投影）。
+- 已提交批次另维护同一份不可变物理版本索引（内存中的 seq → 批内 `(id, value)` 克隆，不落第二份文件、不做数据库或兼容迁移）：`snapshot(seqs, until_seq)` 按批次顺序对选中 seq 且不晚于上界的 changes 做 upsert，返回每个 id 在该范围内最后一次写入的独立 JSON 值。`seqs = None` 表示全部、空集合表示空快照，`until_seq = None` 表示当前 `seq`；`null` 与其它值同样参与覆盖，不表示删除。索引只在 append 写入并落盘成功、或冷重放（含完整尾修）确认批次后发布；write/fsync 失败与 `record-too-large` 拒绝不向当前索引发布版本（fsync 失败仍可能已在文件中留下完整行，由下次冷重放按日志事实裁决）。
 - 变更 id 形状校验（字母数字起始，允许 `-`/`_`/`.`/`:`，≤128）与批内 id 去重；非 JSON 值拒绝（`invalid-json`），单行超 1MiB 拒绝（`record-too-large` 413，工具证据与原始参数因此计入单批上限、超限内容走 artifact 文件只留引用），读写失败转 `storage-failed` 503。
 - `Journal::path()` 暴露日志文件路径：session 由它派生自己的 `<sessionId>.artifacts/` 工具证据目录（F5）；storage 本身不管理 artifact 生命周期。
 - **faulted 不变量**：一次 `write_all`/`sync_all` 失败即把日志置为 faulted，之后每次 `append` 都以 `storage-failed` 503 拒绝，不重试、不继续追加；坏写不递增 `seq`、不提交记录，因此不会出现"部分写入被后续批次接上"的日志。
@@ -21,13 +22,13 @@ F2 冷重放与卷锁，加 P0 批的三项持久不变量：
 - 尾行分级修复：没有换行结尾的尾字节先按**下一批的完整判据**解析（JSON 解析 + `version`/`seq`/`changes` 形状校验）。成立说明写入已完成、只缺终止符，于是补 `\n` 并落盘、按原批次重放保留（已提交终态不会被丢弃或重跑）；否则是撕裂写入，按最后一个完整行截断重写。完整区域内任何坏行（中间坏行、`seq` 不连续、形状不符、UTF-8 解码失败）拒绝为 `corrupt-session` 503 且不修改文件。
 - `VolumeLock::acquire` 以 `std::fs::File::try_lock` 独占 `<dataDir>/.solaris-agent.lock`：被其他进程持有时拒绝 `volume-already-open` 409（details `{"constraint":"storage-owner"}`），`close` 释放所有权。锁属于打开的文件描述，显式 `close`、服务被 drop 或进程异常退出都释放；锁文件保留，不按 PID 或超时猜测失效。F1 的 `session-exists` 拒绝重开行为已被冷重放恢复取代。
 
-未实现：并发写序列化（attempt 重试归 core/model）、索引（F9）、压缩记录（F10）。
+未实现：并发写序列化（attempt 重试归 core/model）、按分支 seq 集合调用快照的 session 读路径（S3）、压缩记录（F10）。
 
 ## 文件
 
 | 文件 | 当前功能 |
 |---|---|
-| [`journal.rs`](journal.rs) | `Journal`：冷重放与 `records`/`order`/`seq` 重建、损坏分级、尾行完整判据修复（补 `\n` 保留或截断）、`append`（校验、faulted 守卫、序号、单行序列化、`write_all`+`sync_all`、`upsert` 首插位保置覆盖）、`close`、`path`/`order` 访问器，以及变更 id 形状规则（`order` 承载首插键序，为「最新追加记录」读取方提供接纳时间序，与 BTreeMap 字典序无关）；`Sink` trait 是追加写入边界，仅用于注入写入失败验证 faulted。 |
+| [`journal.rs`](journal.rs) | `Journal`：冷重放与 `records`/`order`/`seq` 重建、损坏分级、尾行完整判据修复（补 `\n` 保留或截断）、`append`（校验、faulted 守卫、序号、单行序列化、`write_all`+`sync_all`、`upsert` 首插位保置覆盖）、已提交批次的内存版本索引与 `snapshot`（按 seq 集合 + until 上界还原每 id 最后物理版本，返回独立克隆）、`close`、`path`/`order` 访问器，以及变更 id 形状规则（`order` 承载首插键序，为「最新追加记录」读取方提供接纳时间序，与 BTreeMap 字典序无关）；`Sink` trait 是追加写入边界，仅用于注入写入失败验证 faulted。 |
 | [`lock.rs`](lock.rs) | `VolumeLock`：数据卷单 owner 生命周期锁（锁文件 + `File::try_lock`；所有权即生存期，`close` 显式释放，drop 亦释放）。 |
 
 ## 共同合同

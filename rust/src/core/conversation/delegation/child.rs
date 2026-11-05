@@ -247,7 +247,7 @@ pub(crate) async fn drive(session: &Arc<Session>, record: &Value, key: &str) -> 
         let generation = generation_of(session, key);
         let system = specs::specs_for(session, generation);
         let offered = request_specs(&resolved.tools, Some(&end), &system);
-        let history = build_interactive_messages(&session.history_of(Target::Child(key)));
+        let history = build_interactive_messages(&session.history_of(Target::Child(key))?);
         let sampling = resolved.sampling();
         // child 的采样沿创建链归发起它的业务输入,执行类记为后代自身份。
         let attribution = attribution(
@@ -399,7 +399,7 @@ fn commit_completed(
     conversation["status"] = json!("completed");
     conversation["candidate"] = candidate;
     batch.push(change(key.to_owned(), conversation));
-    state.journal.append(&batch)?;
+    state.append(&batch)?;
     state.apply(&batch);
     Ok(())
 }
@@ -447,7 +447,7 @@ fn remember_plain(session: &Session, key: &str, result: &Value) -> Result<()> {
         ],
         &turn,
     );
-    state.journal.append(&changes)?;
+    state.append(&changes)?;
     state.apply(&changes);
     Ok(())
 }
@@ -490,7 +490,7 @@ pub(crate) fn close(
         code,
         candidate,
     );
-    state.journal.append(&batch)?;
+    state.append(&batch)?;
     state.apply(&batch);
     Ok(())
 }
@@ -500,7 +500,7 @@ pub(crate) fn close_subtree(session: &Session, key: &str, status: &str, code: &s
     let mut state = session.lock();
     let mut batch = Vec::new();
     stage_cascade(&state, &mut batch, key, status, code);
-    state.journal.append(&batch)?;
+    state.append(&batch)?;
     state.apply(&batch);
     Ok(())
 }

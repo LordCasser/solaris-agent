@@ -18,11 +18,12 @@
 
 ## 当前功能
 
-已实现 generation 基线与 interactive 直线投影（F1/F4，F5 补工具配对字段）：
+已实现 generation 基线与固定分支 conversation 投影（F1/F4，F5 补工具配对字段，S3 接入固定历史）：
 
 - `init_message(instructions)`：持久前缀文本——L0 无工具围栏文本（见 [prompts](prompts/README.md)）拼接声明指令；空指令时就是裸围栏。interactive 首建把它写成 0 号物理消息。
 - `load_fence()`：返回该围栏文本。
 - `build_generation_messages(instructions, content)`：产出 `[system, user]`，system 即 `init_message`。
+- `project_history(records, conversation)`：从 session 固定的每 id 版本中取目标对话消息，按真实物理 index 排序；所选分支可有兄弟提交造成的下标间隙，完整物理连续性仍由 `conversation::read_messages` 在全日志校验。主 conversation、child 与调查的实际模型请求都使用这份投影，History 在锁外沿真实引用复核原 prepared 工具资源的当前 read 权限；私有辅助 prompt 不因同处 timeline 自动成为主消息。
 - `build_interactive_messages(history)`：把已提交的物理历史投影成 payload。历史物理上以 0 号前缀开头，因此 payload 保留它**恰好一次**、再按顺序追加已提交的 turn 消息；只投影模型可见字段，不透出 `index`/`turnId`。assistant 消息的 `toolCalls` 与 tool 回执的 `callRef`/`callId`/`name`/`isError` 随历史进入下一请求，模型才能把工具结果与它的调用配对（F5）。消息正文不改写，turn 只追加。
 
 F10-1 起还实现压缩的**规则层**（[compaction.rs](compaction.rs)）：纯函数、无 I/O、不 async，触发与提交在 F10-2。
@@ -35,7 +36,7 @@ F10-1 起还实现压缩的**规则层**（[compaction.rs](compaction.rs)）：�
 
 本层不承担：触发压缩、调用摘要模型、提交采用与恢复中断的摘要阶段（F10-2），以及把采用记录投影成替换块的读路径（F9-3）。它不删除原消息、不改写前驱提交（timeline-branches 明文）。
 
-未实现：材料引用、分支投影、assembly 分层组装、压缩的触发与采用提交。
+未实现：通用材料引用、assembly 分层组装、压缩的触发与采用提交。
 
 压缩规则层的 34 项测试按本目录惯例留文件内 `#[cfg(test)] mod tests`：`context` 是私有模块，crate 根公开面固定三类，`tests/*.rs` 作为独立 crate 只看得见 `pub` 项（同 `records/timeline`、`checkpoint.rs`）。运行 `cargo test --lib core::context::compaction`。
 
@@ -43,7 +44,7 @@ F10-1 起还实现压缩的**规则层**（[compaction.rs](compaction.rs)）：�
 
 | 文件 | 当前功能 |
 |---|---|
-| [`messages.rs`](messages.rs) | `init_message` 前缀组装、`load_fence` 围栏读取、generation 消息组装与 interactive 直线投影（含前缀只出现一次、空指令裸围栏、工具配对字段投影的自检）。 |
+| [`messages.rs`](messages.rs) | `project_history` 从固定版本提取目标对话的稀疏物理消息；`init_message` 前缀组装、`load_fence` 围栏读取、generation 消息组装与 conversation 消息投影（含前缀只出现一次、空指令裸围栏、工具配对字段投影的自检）。 |
 | [`assembly.rs`](assembly.rs) | 空占位；上下文组装逻辑，分层 L0→L3 的拼接与占位填充。参见 [arch_example/core/context/assembly](../../../../arch_example/core/context/assembly/README.md)。 |
 | [`compaction.rs`](compaction.rs) | 压缩规则层（F10-1）：`input_budget`/`fits`、`closed_range` 选区（只含已终结 turn、不切开放调用、保留尾部预算、滚动续接）、`summary_references`/`summary_input`、`check_summary` 采用校验、记录形状与 `checked_compactions` 重放校验；34 项文件内测试。参见 [arch_example/core/context/compaction](../../../../arch_example/core/context/compaction/README.md)。 |
 | [`prompts.rs`](prompts.rs) | 模块声明：连接 compaction、foundation（crate 内可见）、sections；职责见 [prompts/README.md](prompts/README.md)。 |

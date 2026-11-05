@@ -3,6 +3,34 @@
 use serde_json::{Value, json};
 
 use super::prompts::foundation;
+use crate::errors::{Error, Result};
+
+/// 从固定版本中只取目标对话消息,保留物理 index;兄弟分支产生的间隙合法。
+/// 完整日志的连续性仍由 conversation::read_messages 校验。
+pub(crate) fn project_history(
+    records: &std::collections::BTreeMap<String, Value>,
+    conversation: &Value,
+) -> Result<Vec<Value>> {
+    let corrupt = || Error::new("corrupt-session", 503);
+    let identity = conversation["conversationId"].as_str().ok_or_else(corrupt)?;
+    let count = conversation["messageCount"].as_u64()
+        .filter(|count| *count > 0).ok_or_else(corrupt)?;
+    let prefix = format!("message:{identity}:");
+    let mut messages = Vec::new();
+    for (key, message) in records.range(prefix.clone()..) {
+        let Some(index) = key.strip_prefix(&prefix) else { break; };
+        let index: u64 = index.parse().map_err(|_| corrupt())?;
+        if message["index"].as_u64() != Some(index) || index >= count {
+            return Err(corrupt());
+        }
+        messages.push(message.clone());
+    }
+    messages.sort_by_key(|message| message["index"].as_u64());
+    if messages.first().is_none_or(|message| message["index"] != 0) {
+        return Err(corrupt());
+    }
+    Ok(messages)
+}
 
 /// 返回无工具 L0 围栏文本。
 pub(crate) fn load_fence() -> &'static str {

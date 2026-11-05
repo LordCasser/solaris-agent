@@ -107,7 +107,7 @@ pub(crate) fn commit_deferred(
         messages.to_vec(),
         turn,
     );
-    state.journal.append(&batch)?;
+    state.append(&batch)?;
     state.apply(&batch);
     Ok(())
 }
@@ -142,7 +142,7 @@ fn commit(
         vec![message],
         &turn,
     );
-    state.journal.append(&batch)?;
+    state.append(&batch)?;
     state.apply(&batch);
     Ok(())
 }

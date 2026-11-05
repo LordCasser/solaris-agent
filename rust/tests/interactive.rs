@@ -533,7 +533,7 @@ async fn followup_queues_and_runs_in_fifo_order() {
         .to_owned();
     assert!(ended <= started, "前一 turn 收尾后才开始队首");
 
-    let page = session.messages(None, None).unwrap();
+    let page = session.messages(Default::default()).unwrap();
     assert_eq!(
         contents(&page),
         ["question-1", "reply-1", "question-2", "reply-2"]
@@ -776,9 +776,11 @@ async fn messages_pagination_and_physical_identity() {
     submit(&session, "r1", "question-1").await.wait().await;
     submit(&session, "r2", "question-2").await.wait().await;
 
-    let first_page = session.messages(None, Some(2)).unwrap();
+    let first_page = session.messages(solaris_agent::MessageQuery {
+        limit: Some(2), ..Default::default()
+    }).unwrap();
     assert_eq!(indices(&first_page), [1, 2]);
-    assert_eq!(first_page["nextCursor"], 3);
+    assert!(first_page["nextCursor"].is_string());
     assert!(
         first_page["messages"]
             .as_array()
@@ -787,7 +789,9 @@ async fn messages_pagination_and_physical_identity() {
             .all(|message| matches!(message["role"].as_str(), Some("user" | "assistant")))
     );
 
-    let second_page = session.messages(Some(3), None).unwrap();
+    let second_page = session.messages(solaris_agent::MessageQuery {
+        cursor: first_page["nextCursor"].as_str().map(str::to_owned), ..Default::default()
+    }).unwrap();
     assert_eq!(indices(&second_page), [3, 4]);
     assert_eq!(second_page["nextCursor"], Value::Null);
     let first_turn = first_page["messages"][0]["turnId"]
@@ -803,10 +807,11 @@ async fn messages_pagination_and_physical_identity() {
     assert_eq!(second_turns[0], second_turns[1]);
     assert_ne!(second_turns[0], first_turn.as_str());
 
-    let empty = session.messages(Some(5), None).unwrap();
-    assert_eq!(empty, json!({"messages": [], "nextCursor": null}));
+    assert_eq!(second_page["branchId"], first_page["branchId"]);
+    assert_eq!(second_page["head"], first_page["head"]);
+    assert_eq!(second_page["untilCommit"], first_page["untilCommit"]);
     assert_eq!(
-        session.messages(Some(0), Some(0)).unwrap_err().code,
+        session.messages(solaris_agent::MessageQuery { limit: Some(0), ..Default::default() }).unwrap_err().code,
         "invalid-input"
     );
     server.close().await;
@@ -842,7 +847,7 @@ async fn cancel_closes_the_turn_and_discards_queued_inputs() {
         turns(&changes, "r2").is_empty(),
         "丢弃排队输入不产生 turn"
     );
-    let page = session.messages(None, None).unwrap();
+    let page = session.messages(Default::default()).unwrap();
     assert_eq!(
         roles(&page["messages"].as_array().cloned().unwrap_or_default()),
         ["user"]
@@ -972,7 +977,7 @@ async fn restart_keeps_the_committed_history_for_the_next_turn() {
     let restored = reopen(&reopened, &session_id).await;
     assert_eq!(restored.view().unwrap()["status"], "completed");
     assert_eq!(
-        contents(&restored.messages(None, None).unwrap()),
+        contents(&restored.messages(Default::default()).unwrap()),
         ["hello", "reply-1"]
     );
     assert_eq!(first.calls(), 1, "已提交的轮次不重跑");
@@ -1022,7 +1027,7 @@ async fn restart_discards_the_queue_with_the_interrupted_turn() {
     );
     assert_eq!(
         roles(
-            &restored.messages(None, None).unwrap()["messages"]
+            &restored.messages(Default::default()).unwrap()["messages"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default()
@@ -1164,7 +1169,7 @@ async fn generation_sessions_reject_message_reads() {
         .await
         .unwrap();
     assert_eq!(
-        session.messages(None, None).unwrap_err().code,
+        session.messages(Default::default()).unwrap_err().code,
         "unsupported-capability"
     );
     server.close().await;

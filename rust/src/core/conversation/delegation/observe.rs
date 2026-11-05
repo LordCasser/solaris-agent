@@ -68,13 +68,13 @@ pub(crate) async fn run(
     let caller = caller_entry(session, target)?;
     let entries = resolve_targets(session, &caller, turn, prepared)?;
     if !prepared["wait"].as_bool().unwrap_or(false) {
-        return Ok(Some(receipt_value(session, &entries, "snapshot")));
+        return Ok(Some(receipt_value(session, &entries, "snapshot")?));
     }
     if !message::pending_for(session, target, turn).is_empty() {
-        return Ok(Some(receipt_value(session, &entries, "message")));
+        return Ok(Some(receipt_value(session, &entries, "message")?));
     }
     if entries.is_empty() || entries.iter().any(|entry| !state::working(entry)) {
-        return Ok(Some(receipt_value(session, &entries, "completed")));
+        return Ok(Some(receipt_value(session, &entries, "completed")?));
     }
     receipt::open_running(session, call, record, turn, None)?;
     if let Some(cycle) = wait_graph::deadlock_target(session, &caller, &entries) {
@@ -86,7 +86,7 @@ pub(crate) async fn run(
     }
     let deadline = record["deadlineAt"].as_str();
     match await_targets(session, submission, &entries, deadline).await? {
-        Outcome::Completed => Ok(Some(receipt_value(session, &entries, "completed"))),
+        Outcome::Completed => Ok(Some(receipt_value(session, &entries, "completed")?)),
         Outcome::Stopped => Ok(None),
     }
 }
@@ -133,7 +133,7 @@ async fn resume(
         &call,
         turn,
         &prepared,
-        &receipt_value(session, &entries, "completed"),
+        &receipt_value(session, &entries, "completed")?,
         &[],
     )?;
     Ok(())
@@ -169,7 +169,7 @@ fn settled(session: &Session, conversation_id: &str) -> bool {
 }
 
 /// 有界摘要回执:等待结果读取提交事实,不是等待时刻的缓存。
-fn receipt_value(session: &Session, entries: &[Entry], reason: &str) -> Value {
+fn receipt_value(session: &Session, entries: &[Entry], reason: &str) -> Result<Value> {
     let index = state::conversations(session);
     let items: Vec<Value> = entries
         .iter()
@@ -177,8 +177,8 @@ fn receipt_value(session: &Session, entries: &[Entry], reason: &str) -> Value {
             Some(current) => state::summary(session, current),
             None => state::summary(session, entry),
         })
-        .collect();
-    json!({"items": items, "reason": reason})
+        .collect::<Result<_>>()?;
+    Ok(json!({"items": items, "reason": reason}))
 }
 
 /// 调用方自己的索引条目。
@@ -201,7 +201,7 @@ fn entry_of(session: &Session, key: &str) -> Result<Entry> {
 /// 从历史找回已接纳调用的原始模型事实(id 用于配对回执)。
 fn original_call(session: &Session, target: Target<'_>, call_record: &Value) -> Result<Value> {
     let call_ref = call_record["callRef"].as_str().unwrap_or_default();
-    for message in session.history_of(target) {
+    for message in session.history_of(target)? {
         for call in message["toolCalls"].as_array().into_iter().flatten() {
             if call["callRef"].as_str() == Some(call_ref) {
                 return Ok(call.clone());

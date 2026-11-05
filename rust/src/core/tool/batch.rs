@@ -10,7 +10,7 @@
 //! 以 `tool-arguments-too-large` 拒绝;授权通过后再复查一次停止决定,已落盘的
 //! 停止让调用按收束原因闭合,不再执行。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -63,7 +63,7 @@ pub(crate) async fn run_batch(
     batch: &Batch<'_>,
     calls: &[Value],
 ) -> Result<Flow> {
-    if over_limit(session, batch.turn, calls.len()) {
+    if over_limit(session, record, batch, calls.len()) {
         return Err(Error::new("tool-limit", 400));
     }
     receipt::commit_assistant(session, batch.target, batch.turn, calls)?;
@@ -94,16 +94,24 @@ pub(crate) async fn run_batch(
     Ok(Flow::Continue)
 }
 
-/// 本批是否将超出 turn 声明的 maxToolCalls:在提交任何新事实前判定。
-fn over_limit(session: &Session, turn_id: &str, incoming: usize) -> bool {
+/// 本批是否超出 maxToolCalls:调查按同输入同 scoped 稳定 key 的历次 turn 计数。
+/// 其他对话维持原 turn 额度；判定发生在提交任何本批事实前。
+fn over_limit(session: &Session, record: &Value, batch: &Batch<'_>, incoming: usize) -> bool {
     let Some(limit) = session.channel().max_tool_calls() else {
         return false;
     };
-    let used = session
-        .calls()
-        .iter()
-        .filter(|call| call["turnId"] == turn_id)
-        .count() as u64;
+    let used = match batch.target {
+        Target::Investigation(key) => {
+            session
+                .investigation_usage(record["requestId"].as_str().unwrap_or_default(), key)
+                .1
+        }
+        _ => session
+            .calls()
+            .iter()
+            .filter(|call| call["turnId"] == batch.turn)
+            .count() as u64,
+    };
     used + incoming as u64 > limit
 }
 
@@ -182,11 +190,12 @@ fn authorize_or_reject(
     record: &Value,
     batch: &Batch<'_>,
     call: &Value,
+    name: &str,
     action: &str,
     sources: &[String],
     prepared: &Value,
 ) -> Result<bool> {
-    let tool = json!({"name": call["name"], "arguments": prepared});
+    let tool = json!({"name": name, "arguments": prepared});
     match dispatch::authorize(session, action, tool, sources) {
         Ok(()) => Ok(true),
         Err(error) if error.code == "forbidden" => {
@@ -286,6 +295,7 @@ async fn run_user_call(
         record,
         batch,
         call,
+        call["name"].as_str().unwrap_or_default(),
         "execute",
         &definition.sources,
         &prepared,
@@ -312,66 +322,51 @@ async fn run_user_call(
     Ok(Flow::Continue)
 }
 
-/// 本对话自己产出的 artifact 引用,映射到产出它们的调用。
+/// 当前路径本对话可见调用写下的 artifact 引用,映射到最早写下的调用。
 ///
-/// 读取有界于本对话自己产出的材料:已提交调用记录是引用的唯一来源,另一条
-/// 对话的引用——或没有任何调用写过的引用——永不解析。
-pub(crate) fn conversation_refs(session: &Session, target: Target<'_>) -> HashMap<String, String> {
-    let state = session.lock();
-    let turn_ids: HashSet<&str> = state
-        .messages_of(target)
-        .iter()
-        .filter_map(|message| message["turnId"].as_str())
-        .collect();
+/// 引用只来自所选路径消息实际引用到的调用记录;兄弟分支或物理调用表里的
+/// 引用不参与认领。
+fn artifact_claims(calls: &[Value]) -> HashMap<String, String> {
     let mut owned = HashMap::new();
-    for (reference, record) in &state.calls {
-        let Some(turn) = record["turnId"].as_str() else {
+    for record in calls {
+        let Some(reference) = record["callRef"].as_str() else {
             continue;
         };
-        if !turn_ids.contains(turn) {
-            continue;
-        }
         for artifact_ref in evidence::owned_refs(record) {
-            owned.insert(artifact_ref, reference.clone());
+            owned
+                .entry(artifact_ref)
+                .or_insert_with(|| reference.to_owned());
         }
     }
     owned
 }
 
-/// 本对话已用工具声明的材料来源:读取授权跟随材料而不是读取者的名字。
-pub(crate) fn conversation_sources(
-    session: &Session,
-    owned: &HashMap<String, String>,
-) -> Vec<String> {
-    let names: HashSet<String> = {
-        let state = session.lock();
-        owned
-            .values()
-            .filter_map(|reference| {
-                state
-                    .calls
-                    .get(reference)
-                    .and_then(|call| call["name"].as_str().map(str::to_owned))
-            })
-            .collect()
-    };
-    let mut sources = Vec::new();
-    for tool in session.tools() {
-        if names.contains(&tool.name) {
-            for source in &tool.sources {
-                if !sources.contains(source) {
-                    sources.push(source.clone());
-                }
-            }
-        }
+/// 一个产出调用的原 prepared 参数;快照引用化时读回原值。
+///
+/// 没有 prepared 的调用没有可复核的资源,按不可寻址处理。
+fn producer_prepared(session: &Session, call: &Value) -> Result<Value> {
+    let missing = || Error::new("artifact-not-found", 503);
+    let prepared = call
+        .get("prepared")
+        .filter(|value| value.is_object())
+        .ok_or_else(missing)?;
+    let referenced = prepared.as_object().is_some_and(|fields| {
+        fields.len() == 2 && fields.contains_key("preparedRef") && fields.contains_key("bytes")
+    });
+    if !referenced {
+        return Ok(prepared.clone());
     }
-    sources
+    let reference = prepared["preparedRef"].as_str().ok_or_else(missing)?;
+    let data = evidence::read(&session.artifacts_dir(), reference)?;
+    serde_json::from_slice(&data).map_err(|_| Error::new("corrupt-session", 503))
 }
 
-/// 一次系统 read_artifact 调用:一次 read 授权,有界读取。
+/// 一次系统 read_artifact 调用:定位原产出,两项 read 授权,有界读取。
 ///
-/// 授权带本对话已用工具声明的 sources;读取本身把引用解析限制在本对话
-/// 自己调用的产出内,授权与资源各查一次,不为一次调用查两次。
+/// 先在当前路径该对话实际引用的调用里定位请求引用的原产出;找不到即
+/// `artifact-not-found`,不发起授权也不读取证据。找到时先以原读取参数授权
+/// `read_artifact` 操作,再以产出调用的原 prepared 参数授权该具体材料;两项
+/// 只带产出工具声明的 sources。任一拒绝或不明原地收束,随后复查停止。
 fn run_read_artifact(
     session: &Arc<Session>,
     submission: &Submission,
@@ -396,15 +391,52 @@ fn run_read_artifact(
         return Ok(Flow::Continue);
     }
     receipt::open_running(session, call, record, batch.turn, Some(&prepared))?;
-    let owned = conversation_refs(session, batch.target);
+    let calls = session.artifact_calls(batch.target)?;
+    let owned = artifact_claims(&calls);
+    let reference = prepared["artifactRef"].as_str().unwrap_or_default();
+    let producer = owned.get(reference).and_then(|call_ref| {
+        calls
+            .iter()
+            .find(|record| record["callRef"].as_str() == Some(call_ref.as_str()))
+    });
+    let Some(producer) = producer else {
+        fail(session, record, batch, call, "artifact-not-found", None)?;
+        return Ok(Flow::Continue);
+    };
+    if !producer["prepared"].is_object() {
+        fail(session, record, batch, call, "artifact-not-found", None)?;
+        return Ok(Flow::Continue);
+    }
+    let name = producer["name"].as_str().unwrap_or_default();
+    let sources = session.declared_sources(name);
     if !authorize_or_reject(
         session,
         record,
         batch,
         call,
+        "read_artifact",
         "read",
-        &conversation_sources(session, &owned),
+        &sources,
         &prepared,
+    )? {
+        return Ok(Flow::Continue);
+    }
+    let producer_prepared = match producer_prepared(session, producer) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            fail(session, record, batch, call, &error.code, None)?;
+            return Ok(Flow::Continue);
+        }
+    };
+    if !authorize_or_reject(
+        session,
+        record,
+        batch,
+        call,
+        name,
+        "read",
+        &sources,
+        &producer_prepared,
     )? {
         return Ok(Flow::Continue);
     }
@@ -451,7 +483,16 @@ async fn run_end(
         return Ok(Flow::Continue);
     }
     receipt::open_running(session, call, record, batch.turn, Some(&prepared))?;
-    if !authorize_or_reject(session, record, batch, call, "execute", &[], &prepared)? {
+    if !authorize_or_reject(
+        session,
+        record,
+        batch,
+        call,
+        "end",
+        "execute",
+        &[],
+        &prepared,
+    )? {
         return Ok(Flow::Continue);
     }
     if !dispatch_allowed(session, submission, record, batch, call)? {

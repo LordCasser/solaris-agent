@@ -3,24 +3,30 @@
 //! session 不拥有模型协议、工具实现或网络连接;授权与远端调用在提交锁外
 //! 等待。已实现 generation 的 create/submit/wait/view、interactive 的主
 //! conversation 与 followUp 队列、工具调用记录收养(F5)、workflow 的检查点
-//! 输入与隔离调查协调、loop 的固定节拍调度与每轮接纳(F8)、冷重放恢复
+//! 输入与显式 rewind 续行、隔离调查协调、loop 的固定节拍调度与每轮接纳(F8)、冷重放恢复
 //! (`restore`)、显式收尾(`recover`)、停止与取消(`cancel`)、期限、blocked
 //! 检查点与关闭收尾。
 
 use crate::definitions::Channel;
 
 mod branch;
+mod branch_view;
+mod admission;
+mod continuation;
 mod driver;
 mod handle;
+pub(crate) mod history;
 mod interactive;
 mod r#loop;
 mod read;
 mod state;
 mod stop;
 mod submission;
+pub(crate) mod timeline_commit;
 mod workflow;
 
 pub use handle::{Authorize, Decision, ResolveCredential, Session};
+pub use history::MessageQuery;
 pub(crate) use handle::{DelegationBinding, ResolvedConfiguration, SessionParts};
 pub use stop::{CancelOptions, CancelScope, QueueChoice};
 pub(crate) use state::TERMINAL;

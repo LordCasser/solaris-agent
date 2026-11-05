@@ -20,7 +20,7 @@ F1 的服务入口、F2 的卷所有权与恢复入口、P0 批的归属与 regi
 - `AgentServer::create(options)` 校验 provider 声明与 channel→provider/model 目录绑定、创建数据目录，并以 [VolumeLock](../storage/README.md) 取得卷所有权：卷已被其他进程持有时以 `volume-already-open` 409（details `{"constraint":"storage-owner"}`）拒绝，且不读、不写、不修复该卷的 Journal。
 - `AgentServer::create_session(channel, session_id, principal)` 先做 create 动作授权；registry 以 `(channel, sessionId)` 为键（同 ID 的不同 channel 是两个 session，各自有独立日志）。命中 registry 时先按持久记录核对归属再返回原对象；否则打开 `data_dir/<channel>/<sessionId>.jsonl`——日志为空（`seq == 0`）则把 `owner`（调用主体）随 session 初始化记录一起持久化后新建，已有日志则先核对持久记录的 channel 与归属，再经 `Session::restore` 冷重放恢复（已收尾输入返回原结果不重跑，未收尾输入等待恢复）。
 - 归属核对：持久化记录的 `channel` 与请求不符时是 `corrupt-session` 503（日志放错了位置）；记录的 `owner` 以 `{namespace, id}` 界定一个主体，与请求主体不一致时是 `forbidden` 403，且不泄露该 session 是否存在；记录没有 `owner` 时不声明身份，仍可重开。
-- 新建 interactive session 时，初始化批次除 `session` 记录外同时写入主 conversation 记录与它的 0 号前缀消息（围栏加声明指令），因此第一条输入被接纳时历史已经完整（F4）。workflow session 的检查点随第一条输入接纳同批写入，因此空 session 重开时没有可收养的检查点（不是损坏）。
+- 新建 interactive session 时，初始化批次除 `session` 记录外同时写入主 conversation 记录与它的 0 号前缀消息（围栏加声明指令），因此第一条输入被接纳时历史已经完整（F4）。interactive/workflow 的首批在 physical append 前调用 session 的纯 `timeline_commit::decorate`，同批建立 root、branch/current；interactive 另有 interactive-start，workflow 创建批无 point。workflow session 的检查点和 workflow-start 随第一条 initial 输入接纳同批写入，因此空 session 重开时没有可收养的检查点（不是损坏）。
 - `AgentServer::recover()` 为宿主显式恢复入口：快照 registry 后逐个 session 收尾未终态输入（`result-unknown`），重复调用幂等；存储失败原样上抛，不静默当作已收尾。
 - `AgentServer::close()` 为 async 且**按值消费**服务：先逐个 session 取消并等待在途执行结算（F3），再关闭全部 Journal，最后显式释放卷所有权：关闭不是业务取消，不写停止裁决或终态记录；之后另一进程可取得该卷并按其日志恢复。因为没有可复用的已关闭句柄，"closed 后拒绝 create_session" 由类型系统保证而非运行期标志；结算途中 panic 时服务被 drop 会带走 Journal 与锁句柄，卷同样被释放。
 

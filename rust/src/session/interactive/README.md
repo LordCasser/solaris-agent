@@ -1,6 +1,6 @@
 # session/interactive：interactive 的批次组装与队列协调
 
-`interactive/` 承载 interactive channel 在 session 侧的全部协调：把一次接纳、一次 turn 终态或一次停止组装成一批变更，并在主 conversation 空闲时按 FIFO 推进队列（过期队首直接丢弃，再提升第一个有效项）。
+`interactive/` 承载 interactive channel 在 session 侧的全部协调：把一次接纳、一次 turn 终态或一次停止组装成一批变更，并在主 conversation 空闲时按 FIFO 推进队列（过期队首直接丢弃，再提升第一个有效项）。每条输入在第一次接纳时固定当时的 branchId，排队期间及晋升后都保留该归属。
 
 ## 架构位置与职责边界
 
@@ -9,7 +9,7 @@
 关键边界：
 
 - 本模块决定"写什么"和"何时写"，不执行模型调用。执行策略在 [core/execution/interactive](../../core/execution/interactive.rs)。
-- 一次接纳、一次终态、一次停止各自是**一批**：同一批里 input 记录、turn 记录、消息与 conversation 计数一起提交，且同一变更 id 只出现一次（journal 会拒重复 id）。
+- 一次接纳、一次终态、一次停止各自是**一批**：同一批里 input 记录、turn 记录、消息与 conversation 计数一起提交，且同一变更 id 只出现一次（journal 会拒重复 id）。实际提交委托 `SessionState::append` 同批补 timeline node/head；`close_turn` 显式请求 interactive-turn，完整候选仍有队列、开放 turn、未配对调用、pending attempt、child 或收件时不发点。close 与 pump 保留原来的两个物理批，查询仍按当前忙时判据拒绝分叉。
 - 队列不复制：FIFO 顺序就是接纳顺序，冷重放按持久化的 `admittedSeq` 重建。
 - 停止决定点名输入，所以重启后不波及停止之后才接纳的输入。
 
@@ -17,7 +17,7 @@
 
 ## 当前功能
 
-- **接纳**（`batch::admission`）：空闲时把输入纳入为 `accepted`，并在同一批创建它的 `running` turn、绑定（`turnId`）与用户消息 + 计数递增；忙时只接纳为 `queued`——排队是投递状态，没有 turn，也不触碰历史。"现在就纳入"这一判断由**调用方**给出 `active`，不由本函数从 `state.active` 再推一遍：`state.active` 只是运行期镜像，冷重放不重建它，两处推导会让同一份事实换答案。输入记录带自己的接纳时刻 `acceptedAt` 与期限 `deadlineAt`，排队的输入在提升时不重算期限；期限只留在输入上。
+- **接纳**（`batch::admission_on_branch`）：session 的 [`../admission.rs`](../admission.rs) 在最终提交锁内先按 requestId 幂等查找，再验证显式 branch 与 current，或捕获 current；接纳批把这一个 branchId 写进 input。空闲时把输入纳入为 `accepted`，并在同一批创建它的 `running` turn、绑定（`turnId`）与用户消息 + 计数递增；忙时只接纳为 `queued`——排队是投递状态，没有 turn，也不触碰历史。`active` 仍由调用方给出，不由本函数从 `state.active` 再推一遍：`state.active` 只是运行期镜像，冷重放不重建它，两处推导会让同一份事实换答案。输入记录另带自己的接纳时刻 `acceptedAt` 与期限 `deadlineAt`，排队的输入在提升时不重算期限，且 clone 原记录保留 branchId。
 - **队列容量**（`batch::require_capacity`）：声明 `max_queued_inputs` 且排队数已达上限时 `queue-full` 429；未声明不限。
 - **丢弃**（`batch::stage_discards`）：把每条 queued 输入按原原因改成 `discarded`（code 留在输入上）；排队的输入没有 turn，丢弃不产生 turn 记录。级联判的是这次提交**留下**的队列：候选是已提交的排队输入加 `pending`（同一批才接纳、投影里还没有的记录），`keep` 点名本批不得丢弃的 id——一个批次里同一个变更 id 只能出现一次。`pending` 与 `keep` 都由知道自己在接纳什么的调用方传入（打断并发送传本批新接纳的输入），而不是让级联去猜迭代来源的时序。
 - **停止批**（`batch::stage_cancel`）：`stop` 记录（含 `requestId`，`queue=preserve` 时另带 `"queue": "preserve"`）+ 被点名 turn 的 cancelled 终态（终态唯一在 turn）+ 排队处置 + 该 turn 未配对工具调用的闭合回执（F5，经 [core/tool receipt](../../core/tool/README.md) 的 `stage_open_closures`）+ 本 turn 全部 working 委派 child 的级联取消闭合（F7，最深在前）。`queue` 是调用方已解析的选择：`Preserve` 跳过整个丢弃级联并把意图写进决定（缺省 `Discard` 不写字段，旧记录天然按它读）；`Discard` 时 `keep`/`pending` 原样转发给 `stage_discards`——取消两者都不传，只有把接纳并进同一批的打断并发送会传。目标必须绑在一条仍开放（`running`/`blocked`）的 turn 上；没有开放 turn 的排队投递不是取消目标（`nothing-to-cancel` 409）。
@@ -30,8 +30,8 @@
 
 | 文件 | 当前功能 |
 |---|---|
-| [`../interactive.rs`](../interactive.rs) | 父模块声明：`mod batch; mod coord;` 与对外可见的重导出（`Discarded`/`admission`/`publish_discards`/`require_capacity`/`stage_cancel`/`cancel_target`/`turn_target`）。 |
-| [`batch.rs`](batch.rs) | 批次组装：`Admission`/`Discarded` 类型、`PRESERVE`（停止决定里保留队列的唯一字面值，定义在 [`../state.rs`](../state.rs)）、`require_capacity`、`admission`（`active` 由调用方给出）、`stage_message`、`stage_discards`（`keep`/`pending` 描述本批留下的队列）、`stage_cancel`、`publish_discards`（含接纳/容量/停止批的单元测试）。 |
+| [`../interactive.rs`](../interactive.rs) | 父模块声明：`mod batch; mod coord;` 与对外可见的重导出（`Discarded`/`admission`/`admission_on_branch`/`publish_discards`/`require_capacity`/`stage_cancel`/`cancel_target`/`turn_target`）。 |
+| [`batch.rs`](batch.rs) | 批次组装：`Admission`/`Discarded` 类型、`PRESERVE`（停止决定里保留队列的唯一字面值，定义在 [`../state.rs`](../state.rs)）、`require_capacity`、`admission`（`active` 由调用方给出；`admission` 为既有 generation/interrupt 接纳捕获 branch 默认值，`admission_on_branch` 接收统一 admission 模块已验证的目标）、`stage_message`、`stage_discards`（`keep`/`pending` 描述本批留下的队列）、`stage_cancel`、`publish_discards`（含接纳/容量/停止批的单元测试）。 |
 | [`coord.rs`](coord.rs) | `impl Session` 的 interactive 部分：`close_turn`（终态唯一在 turn，含 end `extra` 与闭合回执成组入史；失败/取消的队列处置按 [`keeps_queue`](../state.rs)，是否读决定里的 `queue` 由 `finalize` 与 `stopped_turn` 命中共同判定；`finalize` 由调用方给出，只有 `recover()` 传 `Finalize::Interrupted`）、`fail_turn`、`complete_turn`、`complete_turn_with`、`pump`（同批丢弃过期队首并晋升第一个有效项，append 后才发布/启动）、`stage_promotion`（纳入批建 turn）、`queue_head`（返回有效队首与它之前的过期前缀；更早的开放 turn 挡住时 `head` 为空，它之后的排队项不当场处置）、`cancel_target`（会话级目标）、`turn_target`（turn 级目标，按输入绑定核归属；含队首遮挡的单元测试）。 |
 
 ## 共同合同

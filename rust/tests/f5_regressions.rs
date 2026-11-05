@@ -630,20 +630,33 @@ async fn stranded_running_call_under_a_closed_turn_is_swept_before_reuse() {
     let path = journal_path(data_dir.path(), "chat", &session_id);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let owner = principal();
+    // 当前创建形状:session、主前缀与 root 同批;故障前缀的每个后续批也有 node/head。
     let lines = [
-        json!({"version": 1, "seq": 1, "changes": [{"id": "session", "value": {
-            "sessionId": session_id, "channel": "chat", "kind": "interactive",
-            "createdAt": "2026-01-01T00:00:00Z", "owner": owner}}]}),
-        json!({"version": 1, "seq": 2, "changes": [
-            {"id": "conversation:main", "value": {"conversationId": "c1", "messageCount": 3}},
+        json!({"version": 1, "seq": 1, "changes": [
+            {"id": "session", "value": {"sessionId": session_id, "channel": "chat", "kind": "interactive",
+                "createdAt": "2026-01-01T00:00:00Z", "owner": owner}},
+            {"id": "conversation:main", "value": {"conversationId": "c1", "messageCount": 1}},
             {"id": "message:c1:0", "value": {"index": 0, "role": "system", "content": "prefix"}},
-            {"id": "message:c1:1", "value": {"index": 1, "role": "user", "content": "old", "turnId": "t1"}}]}),
+            {"id": "node:n1", "value": {"nodeId": "n1", "parent": null, "seq": 1, "depth": 1}},
+            {"id": "branch:b1", "value": {"branchId": "b1", "head": "n1", "baseHead": "n1", "createdSeq": 1}},
+            {"id": "current", "value": {"branchId": "b1", "head": "n1"}},
+            {"id": "point:p1", "value": {"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"}}]}),
+        json!({"version": 1, "seq": 2, "changes": [
+            {"id": "conversation:main", "value": {"conversationId": "c1", "messageCount": 2}},
+            {"id": "message:c1:1", "value": {"index": 1, "role": "user", "content": "old", "turnId": "t1"}},
+            {"id": "node:n2", "value": {"nodeId": "n2", "parent": "n1", "seq": 2, "depth": 2}},
+            {"id": "branch:b1", "value": {"branchId": "b1", "head": "n2", "baseHead": "n1", "createdSeq": 1}},
+            {"id": "current", "value": {"branchId": "b1", "head": "n2"}}]}),
         json!({"version": 1, "seq": 3, "changes": [
             {"id": "turn:t1", "value": {"turnId": "t1", "requestId": "r1", "status": "cancelled", "endedAt": "2026-01-01T00:00:05Z"}},
             {"id": "input:r1", "value": {"requestId": "r1", "content": "old", "status": "cancelled", "turnId": "t1", "admittedSeq": 1}},
             {"id": "call:x1", "value": {"callRef": "x1", "name": "probe", "rawArguments": "{}", "prepared": null, "status": "running", "turnId": "t1", "requestId": "r1"}},
             {"id": "message:c1:2", "value": {"index": 2, "role": "assistant", "content": "", "turnId": "t1",
-                "toolCalls": [{"callRef": "x1", "id": "call_0", "name": "probe", "arguments": "{}"}]}}]}),
+                "toolCalls": [{"callRef": "x1", "id": "call_0", "name": "probe", "arguments": "{}"}]}},
+            {"id": "conversation:main", "value": {"conversationId": "c1", "messageCount": 3}},
+            {"id": "node:n3", "value": {"nodeId": "n3", "parent": "n2", "seq": 3, "depth": 3}},
+            {"id": "branch:b1", "value": {"branchId": "b1", "head": "n3", "baseHead": "n1", "createdSeq": 1}},
+            {"id": "current", "value": {"branchId": "b1", "head": "n3"}}]}),
     ];
     let text = lines
         .iter()
@@ -678,10 +691,12 @@ async fn stranded_running_call_under_a_closed_turn_is_swept_before_reuse() {
         terminal["error"]["code"], "cancelled",
         "收束原因取自已收束 turn 的状态"
     );
+    let receipts = receipts_for(data_dir.path(), "chat", &session_id, "x1");
+    assert_eq!(receipts.len(), 1, "回执同批配对");
     assert_eq!(
-        receipts_for(data_dir.path(), "chat", &session_id, "x1").len(),
-        1,
-        "回执同批配对"
+        receipts[0]["index"],
+        json!(4),
+        "回执 index 与物理消息位置一致"
     );
     server.close().await;
 }
@@ -1146,13 +1161,14 @@ async fn read_artifact_authorizes_with_producer_sources_and_fails_on_unreadable_
         json!({"status": "completed", "output": "read done"})
     );
 
-    let read_access = accesses
-        .lock()
-        .unwrap()
+    let accesses = accesses.lock().unwrap().clone();
+    let index = accesses
         .iter()
-        .find(|access| access["action"] == "read")
-        .cloned()
+        .position(|access| {
+            access["action"] == "read" && access["tool"]["name"] == "read_artifact"
+        })
         .expect("read_artifact 以 read 授权");
+    let read_access = &accesses[index];
     assert!(
         read_access["tool"]["arguments"].is_object(),
         "读取授权同样拿到 prepared 对象"
@@ -1162,6 +1178,11 @@ async fn read_artifact_authorizes_with_producer_sources_and_fails_on_unreadable_
         json!(["notes"]),
         "来源跟随产出工具声明"
     );
+    // 紧随操作问询的是产出工具原 prepared 的资源问询,两项同 sources。
+    let producer = &accesses[index + 1];
+    assert_eq!(producer["tool"]["name"], "probe");
+    assert_eq!(producer["tool"]["arguments"], json!({}));
+    assert_eq!(producer["sources"], json!(["notes"]));
     let reads: Vec<Value> = final_call_records(data_dir.path(), "chat", &session_id)
         .into_iter()
         .filter(|call| call["name"] == "read_artifact")

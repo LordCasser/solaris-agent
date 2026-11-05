@@ -1,5 +1,6 @@
-//! 主 conversation 的持久形状与 turn 记录;委派关系见 [delegation](delegation.rs)。
+//! 主 conversation 的持久形状、turn 记录与共享投递 staging。
 pub(crate) mod delegation;
+pub(crate) mod inbox;
 mod main;
 
 pub(crate) use main::{

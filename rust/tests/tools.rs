@@ -274,7 +274,7 @@ fn call_records(data_dir: &Path, session: &Session, name: &str) -> Vec<Value> {
 }
 
 fn tool_messages(session: &Session) -> Vec<Value> {
-    session.messages(None, None).unwrap()["messages"]
+    session.messages(Default::default()).unwrap()["messages"]
         .as_array()
         .cloned()
         .unwrap_or_default()
@@ -444,8 +444,8 @@ async fn success_chain_from_call_record_to_next_payload() {
         .unwrap();
     assert_eq!(restored.view().unwrap()["status"], "completed");
     assert_eq!(
-        restored.messages(None, None).unwrap(),
-        session.messages(None, None).unwrap()
+        restored.messages(Default::default()).unwrap(),
+        session.messages(Default::default()).unwrap()
     );
     reopened.close().await;
 }
@@ -551,7 +551,7 @@ async fn unknown_authorization_blocks_the_whole_turn() {
     );
 
     // 模型的 toolCalls 事实已入史;回执已在阻塞批配对,取消不重复改写。
-    let page = session.messages(None, None).unwrap();
+    let page = session.messages(Default::default()).unwrap();
     assert_eq!(
         payload_messages(&page["messages"].as_array().cloned().unwrap_or_default()),
         ["user", "assistant", "tool"]
@@ -570,7 +570,7 @@ async fn unknown_authorization_blocks_the_whole_turn() {
         ),
         (Some("not-executed"), Some("authorization-unavailable"))
     );
-    let page = session.messages(None, None).unwrap();
+    let page = session.messages(Default::default()).unwrap();
     assert_eq!(
         payload_messages(&page["messages"].as_array().cloned().unwrap_or_default()),
         ["user", "assistant", "tool"]
@@ -658,7 +658,7 @@ async fn standalone_end_completes_the_turn_with_its_arguments() {
     let receipt = &tool_messages(&session)[0];
     assert_eq!(receipt["isError"], false);
     assert_eq!(receipt["name"], "end");
-    let page = session.messages(None, None).unwrap();
+    let page = session.messages(Default::default()).unwrap();
     assert_eq!(
         payload_messages(&page["messages"].as_array().cloned().unwrap_or_default()),
         ["user", "assistant", "tool"]
@@ -729,14 +729,26 @@ async fn oversized_evidence_becomes_a_readable_artifact() {
         read_terminal["evidence"]["value"],
         json!({"artifactRef": reference, "text": "{\"bl", "nextOffset": 4, "done": false})
     );
-    let read_accesses: Vec<Value> = accesses
-        .lock()
-        .unwrap()
+    let accesses = accesses.lock().unwrap().clone();
+    let index = accesses
         .iter()
-        .filter(|access| access["action"] == "read")
+        .position(|access| {
+            access["action"] == "read" && access["tool"]["name"] == "read_artifact"
+        })
+        .expect("read_artifact 操作问询");
+    let read_accesses: Vec<Value> = accesses
+        .iter()
+        .filter(|access| {
+            access["action"] == "read" && access["tool"]["name"] == "read_artifact"
+        })
         .cloned()
         .collect();
+    assert!(!read_accesses.is_empty());
     assert_eq!(read_accesses[0]["tool"]["name"], "read_artifact");
+    let producer = &accesses[index + 1];
+    assert_eq!(producer["tool"]["name"], "echo");
+    assert_eq!(producer["tool"]["arguments"], json!({"word": "hi"}));
+    assert_eq!(producer["sources"], json!(["notes"]));
     fixture.server.close().await;
 }
 
@@ -1023,7 +1035,7 @@ async fn restart_mid_batch_recovers_with_paired_receipts() {
         second.wait().await,
         json!({"status": "completed", "output": "fresh"})
     );
-    let page = restored.messages(None, None).unwrap();
+    let page = restored.messages(Default::default()).unwrap();
     assert_eq!(
         payload_messages(&page["messages"].as_array().cloned().unwrap_or_default()),
         ["user", "assistant", "tool", "user", "assistant"]

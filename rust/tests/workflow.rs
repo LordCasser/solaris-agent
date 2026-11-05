@@ -489,7 +489,7 @@ async fn investigate_runs_the_full_tool_chain_to_end() {
     );
     // 调查对话不属于公开消息面。
     assert_eq!(
-        session.messages(None, None).unwrap_err().code,
+        session.messages(Default::default()).unwrap_err().code,
         "unsupported-capability"
     );
 }

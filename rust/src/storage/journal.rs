@@ -1,6 +1,6 @@
 //! 追加式 JSONL 日志:打开即冷重放,损坏分级,每批落盘后序号递增。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -32,14 +32,18 @@ impl Sink for File {
 /// 单进程单写者。`records` 是当前记录状态:打开时由日志重建,之后每次成功
 /// 提交都在其上增量更新,因此冷重放与实时追加得到同一投影。`order` 与之
 /// 平行,按提交迹维护 id 的首插顺序(即文件序):BTreeMap 只保留字典序,
-/// 需要"最新追加记录"语义的读取方从这里取接纳时间序。一次写入或落盘
-/// 失败后日志即 faulted:之后每次 append 都以 `storage-failed` 拒绝,不重试、
+/// 需要"最新追加记录"语义的读取方从这里取接纳时间序。`batches` 另存每个
+/// 已提交批次的物理版本,供按 seq 集合还原历史快照。一次写入或落盘失败后
+/// 日志即 faulted:之后每次 append 都以 `storage-failed` 拒绝,不重试、
 /// 不继续追加,也不占用序号。
 pub struct Journal {
     path: PathBuf,
     seq: u64,
     records: BTreeMap<String, Value>,
     order: Vec<String>,
+    /// 已提交批次的物理版本:下标 `seq - 1`,值是批内 changes 的独立克隆。
+    /// 与 `records` 的当前投影分开,只由成功提交或重放的批次追加。
+    batches: Vec<Vec<(String, Value)>>,
     handle: Option<Box<dyn Sink>>,
     faulted: bool,
 }
@@ -58,6 +62,7 @@ impl Journal {
             seq: 0,
             records: BTreeMap::new(),
             order: Vec::new(),
+            batches: Vec::new(),
             handle: None,
             faulted: false,
         };
@@ -89,6 +94,34 @@ impl Journal {
         &self.order
     }
 
+    /// 按已提交 seq 集合与 until 上界还原每 id 在范围内最后一次物理写入。
+    ///
+    /// `seqs` 为 `None` 表示全部已提交批次,空集合返回空快照;`until_seq`
+    /// 为 `None` 表示当前 `seq`。两个条件取交集,按批次顺序 upsert,因此
+    /// `null` 与其它 JSON 值一样参与覆盖,不表示删除。返回值是独立克隆,
+    /// 修改快照或之后的 `records` 变化都不会改写历史版本。
+    pub(crate) fn snapshot(
+        &self,
+        seqs: Option<&BTreeSet<u64>>,
+        until_seq: Option<u64>,
+    ) -> BTreeMap<String, Value> {
+        let until = until_seq.unwrap_or(self.seq);
+        let mut latest = BTreeMap::new();
+        for (index, changes) in self.batches.iter().enumerate() {
+            let seq = index as u64 + 1;
+            if seq > until {
+                break;
+            }
+            if seqs.is_some_and(|seqs| !seqs.contains(&seq)) {
+                continue;
+            }
+            for (id, value) in changes {
+                latest.insert(id.clone(), value.clone());
+            }
+        }
+        latest
+    }
+
     /// 重放完整行,再修复或丢弃一段没有换行结尾的尾字节。
     fn load(&mut self) -> Result<()> {
         let data = match fs::read(&self.path) {
@@ -118,11 +151,18 @@ impl Journal {
         let text = std::str::from_utf8(data).map_err(|_| corrupt_session())?;
         for line in text[..text.len() - 1].split('\n') {
             let row = decode(line, self.seq + 1)?;
-            for change in row["changes"].as_array().into_iter().flatten() {
-                let id = change["id"].as_str().unwrap_or_default();
-                self.upsert(id, change["value"].clone());
-            }
-            self.seq += 1;
+            let batch = row["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|change| {
+                    (
+                        change["id"].as_str().unwrap_or_default().to_owned(),
+                        change["value"].clone(),
+                    )
+                })
+                .collect();
+            self.publish(batch);
         }
         Ok(())
     }
@@ -183,11 +223,16 @@ impl Journal {
             self.faulted = true;
             return Err(storage_failed());
         }
-        for change in changes {
-            let id = change["id"].as_str().unwrap_or_default();
-            self.upsert(id, change["value"].clone());
-        }
-        self.seq += 1;
+        let batch = changes
+            .iter()
+            .map(|change| {
+                (
+                    change["id"].as_str().unwrap_or_default().to_owned(),
+                    change["value"].clone(),
+                )
+            })
+            .collect();
+        self.publish(batch);
         Ok(self.seq)
     }
 
@@ -197,6 +242,15 @@ impl Journal {
             self.order.push(id.to_owned());
         }
         self.records.insert(id.to_owned(), value);
+    }
+
+    /// 发布一个已落盘批次:更新当前投影,追加不可变版本索引并递增序号。
+    fn publish(&mut self, changes: Vec<(String, Value)>) {
+        for (id, value) in &changes {
+            self.upsert(id, value.clone());
+        }
+        self.batches.push(changes);
+        self.seq += 1;
     }
 
     /// 关闭追加句柄;之后追加返回 `session-closed`。
@@ -290,11 +344,12 @@ fn storage_failed() -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::path::Path;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use super::{Journal, Sink, decode, valid_id};
+    use super::{Journal, MAX_RECORD_BYTES, Sink, decode, valid_id};
 
     /// 前若干次写入失败的句柄替身:模拟一次真实的存储故障。
     ///
@@ -367,6 +422,7 @@ mod tests {
         let mut journal = journal(directory.path());
         let init = json!({"id": "session", "value": {"createdAt": "t0"}});
         assert_eq!(journal.append(&[init]).unwrap(), 1);
+        let before = journal.snapshot(None, None);
         let size_before = std::fs::metadata(directory.path().join("session.jsonl"))
             .unwrap()
             .len();
@@ -384,6 +440,11 @@ mod tests {
         assert!(
             journal.records().get("input:r1").is_none(),
             "a failed write commits no record"
+        );
+        assert_eq!(
+            journal.snapshot(None, None),
+            before,
+            "a failed write publishes no version"
         );
 
         // 替身此后会成功,所以只有 faulted 不变量能拒绝这次追加。
@@ -464,5 +525,160 @@ mod tests {
             std::fs::read_to_string(directory.path().join("session.jsonl")).unwrap(),
             complete
         );
+    }
+
+    #[test]
+    fn snapshot_follows_the_seq_set_instead_of_a_contiguous_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut journal = journal(directory.path());
+        journal
+            .append(&[json!({"id": "shared", "value": {"version": "A1"}})])
+            .unwrap();
+        journal
+            .append(&[
+                json!({"id": "shared", "value": {"version": "A2"}}),
+                json!({"id": "nullable", "value": null}),
+            ])
+            .unwrap();
+        journal
+            .append(&[json!({"id": "shared", "value": {"version": "A3"}})])
+            .unwrap();
+        journal
+            .append(&[
+                json!({"id": "shared", "value": {"version": "A4"}}),
+                json!({"id": "a4-only", "value": true}),
+            ])
+            .unwrap();
+        journal
+            .append(&[
+                json!({"id": "shared", "value": {"version": "B4"}}),
+                json!({"id": "b4-only", "value": true}),
+            ])
+            .unwrap();
+
+        let branch = BTreeSet::from([1, 2, 3, 5]);
+        let snapshot = journal.snapshot(Some(&branch), None);
+        assert_eq!(snapshot["shared"]["version"], "B4");
+        assert!(snapshot.get("nullable").is_some_and(Value::is_null));
+        assert_eq!(snapshot["b4-only"], true);
+        assert!(!snapshot.contains_key("a4-only"));
+
+        let bounded = journal.snapshot(Some(&branch), Some(4));
+        assert_eq!(bounded["shared"]["version"], "A3");
+        assert!(!bounded.contains_key("a4-only"));
+        assert!(!bounded.contains_key("b4-only"));
+
+        assert!(journal.snapshot(Some(&BTreeSet::new()), None).is_empty());
+        assert_eq!(journal.snapshot(None, None), journal.records().clone());
+    }
+
+    #[test]
+    fn live_and_cold_replay_publish_the_same_repaired_versions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let mut live = Journal::open(&path).unwrap();
+        live.append(&[json!({"id": "shared", "value": {"version": 1}})])
+            .unwrap();
+        live.append(&[
+            json!({"id": "shared", "value": {"version": 2}}),
+            json!({"id": "tail", "value": true}),
+        ])
+        .unwrap();
+        let selected = live.snapshot(Some(&BTreeSet::from([1, 2])), Some(2));
+        let latest = live.snapshot(None, None);
+        live.close();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        let cold = Journal::open(&path).unwrap();
+        assert_eq!(cold.seq(), 2, "a content-complete tail is committed");
+        assert_eq!(
+            cold.snapshot(Some(&BTreeSet::from([1, 2])), Some(2)),
+            selected
+        );
+        assert_eq!(cold.snapshot(None, None), latest);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(cold);
+
+        let complete = std::fs::read(&path).unwrap();
+        let torn = [complete.as_slice(), b"{\"version\":1"].concat();
+        std::fs::write(&path, torn).unwrap();
+        let reopened = Journal::open(&path).unwrap();
+        assert_eq!(reopened.seq(), 2, "a torn tail is never committed");
+        assert_eq!(reopened.snapshot(None, None), latest);
+        assert_eq!(std::fs::read(&path).unwrap(), complete);
+    }
+
+    #[test]
+    fn record_too_large_publishes_no_version_or_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let mut journal = Journal::open(&path).unwrap();
+        journal
+            .append(&[json!({"id": "accepted", "value": true})])
+            .unwrap();
+        let before = journal.snapshot(None, None);
+        let bytes = std::fs::read(&path).unwrap();
+
+        let oversized = "x".repeat(MAX_RECORD_BYTES);
+        assert_eq!(
+            journal
+                .append(&[json!({"id": "oversized", "value": oversized})])
+                .err()
+                .map(|error| error.code),
+            Some("record-too-large".into())
+        );
+        assert_eq!(journal.seq(), 1);
+        assert!(!journal.records().contains_key("oversized"));
+        assert_eq!(journal.snapshot(None, None), before);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "size rejection precedes the write"
+        );
+    }
+
+    #[test]
+    fn snapshots_are_independent_clones_of_committed_versions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut journal = journal(directory.path());
+        let mut input = json!({"nested": {"count": 1}, "items": [{"count": 1}]});
+        journal
+            .append(&[json!({"id": "value", "value": input.clone()})])
+            .unwrap();
+        let expected = input.clone();
+        let first = journal.snapshot(Some(&BTreeSet::from([1])), None);
+
+        input["nested"]["count"] = json!(2);
+        input["items"][0]["count"] = json!(2);
+        assert_eq!(journal.records()["value"], expected);
+        assert_eq!(first["value"], expected);
+
+        let mut returned = journal.snapshot(None, None);
+        returned.get_mut("value").unwrap()["nested"]["count"] = json!(9);
+        assert_eq!(first["value"], expected);
+        assert_eq!(journal.snapshot(None, None)["value"], expected);
+
+        journal
+            .append(&[json!({"id": "value", "value": {"nested": {"count": 3}}})])
+            .unwrap();
+        assert_eq!(first["value"], expected);
+        assert_eq!(
+            journal.snapshot(Some(&BTreeSet::from([1])), None)["value"],
+            expected
+        );
+        assert_eq!(journal.records()["value"]["nested"]["count"], 3);
+        assert_eq!(
+            journal.snapshot(Some(&BTreeSet::from([2])), None)["value"]["nested"]["count"],
+            3
+        );
+
+        journal.records.get_mut("value").unwrap()["nested"]["count"] = json!(4);
+        assert_eq!(
+            journal.snapshot(Some(&BTreeSet::from([1])), None)["value"],
+            expected
+        );
+        assert_eq!(journal.snapshot(None, None)["value"]["nested"]["count"], 3);
     }
 }

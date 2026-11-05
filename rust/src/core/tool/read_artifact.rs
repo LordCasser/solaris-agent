@@ -1,8 +1,9 @@
 //! 系统 read_artifact 工具:按 artifactRef 的授权有界读取。
 //!
-//! 批次层已按本对话已用工具的 sources 完成 read 授权(见 batch.rs);这里的
-//! 每资源半段把引用解析限制在本对话自己调用的产出内——知道附件标识或属于
-//! 同一 session 不构成读取授权。
+//! 批次层先从当前路径目标对话的实际调用定位原产出,再分别以原读取参数和
+//! 产出工具的原 prepared 参数完成 read 授权(见 batch.rs);这里的每资源
+//! 半段把引用解析限制在同一份当前路径产出集合内——知道附件标识或属于同一
+//! session 不构成读取授权。
 
 use std::collections::HashMap;
 
@@ -34,7 +35,7 @@ pub(crate) fn spec() -> Value {
 
 /// 执行一次有界读取:归属核对、按 sha256 复核内容后切出可前进的片段。
 ///
-/// `owned` 是本对话自己调用的产出集合;不属于自己的引用按不存在处理。
+/// `owned` 是当前路径本对话自己调用的产出集合;不属于自己的引用按不存在处理。
 pub(crate) fn run(
     session: &Session,
     prepared: &Value,

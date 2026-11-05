@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use super::state;
 use crate::core::context::build_interactive_messages;
+use crate::core::conversation::inbox::{self, TargetKind};
 use crate::core::execution::{Carrier, Dispatch, attribution, dispatch, stop_text};
 use crate::core::model::{
     Purpose, Sampling, build_request, failed_attempt, pending_attempt, started_at, succeeded_attempt,
@@ -61,7 +62,7 @@ pub(crate) fn consume(session: &Session, target: Target<'_>, turn_id: &str) -> R
         .conversation_of(target)
         .cloned()
         .ok_or_else(|| Error::new("corrupt-session", 503))?;
-    let mut changes: Vec<Value> = pending
+    let marks: Vec<Value> = pending
         .iter()
         .map(|message| {
             let mut consumed = message.clone();
@@ -76,16 +77,18 @@ pub(crate) fn consume(session: &Session, target: Target<'_>, turn_id: &str) -> R
         .iter()
         .map(|message| json!({"role": "user", "content": internal_text(message)}))
         .collect();
-    crate::core::conversation::append_messages(
+    let mut changes = Vec::new();
+    let claimed = inbox::claim(
         &mut changes,
         &target.record_id(),
         &conversation,
+        marks,
         entries,
         turn_id,
     );
-    state.journal.append(&changes)?;
+    state.append(&changes)?;
     state.apply(&changes);
-    Ok(true)
+    Ok(claimed)
 }
 
 /// 闭合一条对话时显式丢弃它的待消费消息;已消费的事实保持不变。
@@ -105,8 +108,8 @@ pub(crate) fn discard_pending(state: &SessionState, changes: &mut Vec<Value>, ta
 }
 
 /// 目标最近已闭合边界内的有效历史:未配对的工具调用之后的条目不进入。
-pub(crate) fn closed_history(session: &Session, entry: &state::Entry) -> Vec<Value> {
-    let messages = session.history_of(state::target_of(entry));
+pub(crate) fn closed_history(session: &Session, entry: &state::Entry) -> Result<Vec<Value>> {
+    let messages = session.history_of(state::target_of(entry))?;
     let mut open: Vec<&str> = Vec::new();
     let mut closed = 0;
     for (index, message) in messages.iter().enumerate() {
@@ -124,7 +127,7 @@ pub(crate) fn closed_history(session: &Session, entry: &state::Entry) -> Vec<Val
             closed = index + 1;
         }
     }
-    messages[..closed].to_vec()
+    Ok(messages[..closed].to_vec())
 }
 
 /// 交付材料保留交付时读取授权:当前 read 授权失败即明确拒绝。
@@ -164,25 +167,37 @@ fn send(
     call: &Value,
     prepared: &Value,
 ) -> Result<(Value, Vec<Value>)> {
-    let caller = caller_entry(session, target)?;
-    let conversation_id = prepared["conversationId"].as_str().unwrap_or_default();
-    let entry = state::require_same_tree(session, &caller.key, conversation_id, false)?;
-    if !state::working(&entry) || entry.turn_id.is_none() {
-        return Err(Error::new("target-finished", 409));
-    }
-    require_material_read(session)?;
-    let call_ref = call["callRef"].as_str().unwrap_or_default().to_owned();
-    let inbox = json!({
-        "messageId": call_ref,
-        "senderConversationId": caller.conversation_id,
-        "targetKey": entry.key,
-        "targetTurn": entry.turn_id,
-        "content": prepared["content"],
-        "delivery": "pending",
-        "admittedSeq": session.lock().journal.seq() + 1,
-    });
-    let staged = vec![change(state::inbox_key(&call_ref), inbox)];
-    Ok((json!({"messageId": call_ref, "accepted": true}), staged))
+    let delivery = inbox::deliver(
+        TargetKind::NextStep,
+        || {
+            let caller = caller_entry(session, target)?;
+            let conversation_id = prepared["conversationId"].as_str().unwrap_or_default();
+            let entry = state::require_same_tree(session, &caller.key, conversation_id, false)?;
+            if !state::working(&entry) || entry.turn_id.is_none() {
+                return Err(Error::new("target-finished", 409));
+            }
+            Ok((caller, entry))
+        },
+        || require_material_read(session),
+        |(caller, entry)| {
+            let call_ref = call["callRef"].as_str().unwrap_or_default().to_owned();
+            let record = json!({
+                "messageId": call_ref,
+                "senderConversationId": caller.conversation_id,
+                "targetKey": entry.key,
+                "targetTurn": entry.turn_id,
+                "content": prepared["content"],
+                "delivery": "pending",
+                "admittedSeq": session.lock().journal.seq() + 1,
+            });
+            let changes = vec![change(state::inbox_key(&call_ref), record.clone())];
+            Ok((changes, record))
+        },
+    )?;
+    Ok((
+        json!({"messageId": delivery.record["messageId"], "accepted": true}),
+        delivery.changes,
+    ))
 }
 
 /// ask:目标闭合快照 + 固定指令 + 问题的一次无工具采样。
@@ -199,8 +214,7 @@ async fn ask(
     let caller = caller_entry(session, target)?;
     let conversation_id = prepared["conversationId"].as_str().unwrap_or_default();
     let entry = state::require_same_tree(session, &caller.key, conversation_id, false)?;
-    require_material_read(session)?;
-    let mut messages = build_interactive_messages(&closed_history(session, &entry));
+    let mut messages = build_interactive_messages(&closed_history(session, &entry)?);
     messages.push(json!({"role": "system", "content": ASK_INSTRUCTION}));
     messages.push(json!({"role": "user", "content": prepared["content"]}));
     let sampling = sampling_of(session, &entry)?;

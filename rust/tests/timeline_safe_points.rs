@@ -2,9 +2,10 @@
 //!
 //! 场景:无时间线记录不虚构分支、固定快照按路径顺序列出点、四类 kind 各出现一次
 //! (interactive 两种 + workflow 两种)、分叉后缺省只列当前分支路径上的点(冻结分支
-//! 显式点名仍可列)、未知分支/坏记录各自的公开错误、有界分页与参数边界、七种未闭合
-//! 工作各排除一条、已收尾事实不挡路、关闭中不给出点、generation/loop 按 kind 拒绝
-//! 且不发起授权问询、`read` 授权在句柄层逐次发起、查询零副作用。
+//! 显式点名仍可列)、未知分支/坏记录各自的公开错误、有界分页与 opaque 游标、七种
+//! 未闭合工作只令 rewind 拒绝而不再隐藏已提交的点(忙时批次也不产生新点)、关闭中
+//! 仍可查旧点、generation/loop 按 kind 拒绝且不发起授权问询、`read` 授权逐次发起、
+//! 查询零副作用。
 //!
 //! 时间线记录由测试按 [records/timeline](../src/records/timeline/README.md) 的合同
 //! 追加成一个提交批次:F9-2a 只交付查询层,写下 node/branch/point/current 的那次持久
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 use solaris_agent::{
     Advance, AgentServer, Authorize, Channel, Decision, Delegation, Error, GenerationChannel,
     Initial, InteractiveChannel, LoopChannel, ModelStream, Protocol, Replay, ResolveCredential,
-    ServerOptions, Session, Submission, ToolDefinition, WorkflowChannel, WorkflowConfiguration,
+    ServerOptions, Session, ToolDefinition, WorkflowChannel, WorkflowConfiguration,
     WorkflowContext, define_delegation, define_generation_channel, define_interactive_channel,
     define_loop_channel, define_tool, define_workflow_channel,
 };
@@ -418,15 +419,16 @@ fn forked_timeline() -> Vec<Value> {
     ]
 }
 
-/// workflow 的两种 kind 各一个点。
+/// workflow 的两种 kind 各一个点:从 create 的 root n1 继续,各自的 point 与 node 同批。
 fn flow_timeline() -> Vec<Value> {
     vec![
         node("n1", None, 1, 1),
         node("n2", Some("n1"), 2, 2),
-        branch("b1", "n2", "n1", 1, false),
-        current("b1", "n2"),
-        point("p1", "n1", "workflow-start"),
-        point("p2", "n2", "workflow-checkpoint"),
+        node("n3", Some("n2"), 3, 3),
+        branch("b1", "n3", "n1", 1, false),
+        current("b1", "n3"),
+        point("p1", "n2", "workflow-start"),
+        point("p2", "n3", "workflow-checkpoint"),
     ]
 }
 
@@ -459,6 +461,74 @@ fn append_batch(data_dir: &Path, channel: &str, session_id: &str, changes: &[Val
         .unwrap();
     handle.write_all(format!("{line}\n").as_bytes()).unwrap();
     handle.sync_all().unwrap();
+}
+
+/// 把一份时间线夹具按真实提交形状追加:create 批已有 root(n1/p1/b1/current),这里
+/// 从它继续——每个 node 与它自己的 point 各占一批,node 的 `seq` 写成该批的真实物理
+/// 序号;branch/current 等其余记录附在最后一个只改写记录的批次,新分支的
+/// `createdSeq` 取那一批(S3 的固定快照按祖先 node 的 seq 集合取版本,因此承载 point
+/// 的批次必须真的在这些 seq 里,不能像旧夹具那样把整条链塞进一批却保留虚构序号)。
+fn append_timeline(data_dir: &Path, channel: &str, session_id: &str, changes: &[Value]) {
+    let mut batches: Vec<Vec<Value>> = Vec::new();
+    let mut owners: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut trailing: Vec<Value> = Vec::new();
+    for change in changes {
+        let id = change["id"].as_str().unwrap_or_default();
+        if let Some(node_id) = id.strip_prefix("node:") {
+            // create 批已提交 root node 与它的 point:从那里继续,不重复写。
+            if node_id == "n1" {
+                continue;
+            }
+            batches.push(vec![change.clone()]);
+            owners.insert(node_id.to_owned(), batches.len() - 1);
+        } else if id.starts_with("point:") {
+            let node = change["value"]["nodeId"].as_str().unwrap_or_default();
+            if node == "n1" {
+                continue;
+            }
+            match owners.get(node).copied() {
+                Some(index) => batches[index].push(change.clone()),
+                None => batches.push(vec![change.clone()]),
+            }
+        } else {
+            trailing.push(change.clone());
+        }
+    }
+    for batch in batches {
+        let seq = last_commit(data_dir, channel, session_id) + 1;
+        let batch: Vec<Value> = batch
+            .into_iter()
+            .map(|mut change| {
+                // 只有 node 携带"这一批的物理序号";point 记录保持三字段形状。
+                if change["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("node:"))
+                {
+                    change["value"]["seq"] = json!(seq);
+                }
+                change
+            })
+            .collect();
+        append_batch(data_dir, channel, session_id, &batch);
+    }
+    if !trailing.is_empty() {
+        let seq = last_commit(data_dir, channel, session_id) + 1;
+        let batch: Vec<Value> = trailing
+            .into_iter()
+            .map(|mut change| {
+                // b1 由 create 批建立,这些只是它的 head revision;新分支就是在承载它
+                // 的这一批出生。
+                if change["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("branch:") && id != "branch:b1")
+                {
+                    change["value"]["createdSeq"] = json!(seq);
+                }
+                change
+            })
+            .collect();
+        append_batch(data_dir, channel, session_id, &batch);
+    }
 }
 
 /// 一次查询的 fixture:新建服务、按原身份冷加载,服务由调用方持有到用例结束。
@@ -511,6 +581,24 @@ fn last_commit(data_dir: &Path, channel: &str, session_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// 游标是不透明 hex JSON:测试按同一编码改字段,以验证绑定、耗尽与损坏语义。
+fn token_value(token: &str) -> Value {
+    let bytes: Vec<u8> = token
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn token(value: &Value) -> String {
+    serde_json::to_vec(value)
+        .unwrap()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// 查询返回的 pointId 列表(按返回顺序)。
 fn ids(page: &Value) -> Vec<String> {
     page["items"]
@@ -521,18 +609,11 @@ fn ids(page: &Value) -> Vec<String> {
         .collect()
 }
 
-/// 提交并等待一条输入收尾(证明"业务已收尾"这条路真的走通了一次)。
-async fn settle(session: &Arc<Session>, request_id: &str) -> Arc<Submission> {
-    let submission = session.submit(request_id, "hi").unwrap();
-    submission.wait().await;
-    submission
-}
-
 // ---------------------------------------------------------------- 场景
 
-/// 没写过时间线记录的 session 早于分支:不给出点,也不虚构一条分支。
+/// 创建批已有真实 root 与 interactive-start,读取本身不生成任何记录。
 #[tokio::test]
-async fn a_session_without_a_timeline_lists_no_points() {
+async fn a_new_session_lists_its_committed_root_point() {
     let data_dir = TempDir::new();
     let session_id = Uuid::new_v4().to_string();
     let protocol = ScriptProtocol::new();
@@ -548,8 +629,9 @@ async fn a_session_without_a_timeline_lists_no_points() {
         .unwrap();
 
     let page = session.safe_points(None, None, None).unwrap();
-    assert_eq!(page["items"].as_array().unwrap().len(), 0);
-    assert!(page["branch"].is_null(), "没有分支可点名");
+    assert_eq!(page["items"], json!([{"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"}]));
+    assert_eq!(page["branch"], json!({"branchId": "b1", "head": "n1"}), "创建批已建立分支");
+    assert_eq!(page["untilCommit"], 1);
     assert!(page["cursor"].is_null());
     assert_eq!(protocol.calls(), 0, "读路径不采样");
     drop(session);
@@ -572,8 +654,7 @@ async fn a_quiet_timeline_lists_the_points_on_its_path() {
         .create_session("chat", &session_id, principal())
         .await
         .unwrap();
-    settle(&session, "r1").await;
-    append_batch(data_dir.path(), "chat", &session_id, &linear_timeline());
+    append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
     let before = journal_text(data_dir.path(), "chat", &session_id);
     drop(session);
     drop(server);
@@ -618,8 +699,8 @@ async fn a_quiet_timeline_lists_the_points_on_its_path() {
     );
     assert_eq!(
         protocol.calls(),
-        1,
-        "查询没有追加模型调用(只有前面那一次业务提交)"
+        0,
+        "只读查询没有发起模型调用"
     );
     drop(session);
     drop(server);
@@ -641,7 +722,7 @@ async fn repeated_queries_are_identical_and_write_nothing() {
         .create_session("chat", &session_id, principal())
         .await
         .unwrap();
-    append_batch(data_dir.path(), "chat", &session_id, &linear_timeline());
+    append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
     let before = journal_text(data_dir.path(), "chat", &session_id);
     drop(session);
     drop(server);
@@ -679,7 +760,7 @@ async fn all_four_kinds_are_reported() {
         .create_session("chat", &chat_id, principal())
         .await
         .unwrap();
-    append_batch(data_dir.path(), "chat", &chat_id, &linear_timeline());
+    append_timeline(data_dir.path(), "chat", &chat_id, &linear_timeline());
     drop(session);
     drop(server);
     let (server, session) = reopen(
@@ -716,7 +797,7 @@ async fn all_four_kinds_are_reported() {
         .create_session("flow", &flow_id, principal())
         .await
         .unwrap();
-    append_batch(data_dir.path(), "flow", &flow_id, &flow_timeline());
+    append_timeline(data_dir.path(), "flow", &flow_id, &flow_timeline());
     drop(session);
     drop(server);
     let (server, session) = reopen(
@@ -756,7 +837,7 @@ async fn a_query_covers_one_branch_path_at_a_time() {
         .create_session("chat", &session_id, principal())
         .await
         .unwrap();
-    append_batch(data_dir.path(), "chat", &session_id, &forked_timeline());
+    append_timeline(data_dir.path(), "chat", &session_id, &forked_timeline());
     drop(session);
     drop(server);
 
@@ -796,7 +877,7 @@ async fn an_unknown_branch_is_rejected() {
         .create_session("chat", &session_id, principal())
         .await
         .unwrap();
-    append_batch(data_dir.path(), "chat", &session_id, &linear_timeline());
+    append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
     drop(session);
     drop(server);
 
@@ -837,7 +918,7 @@ async fn a_damaged_timeline_is_damage_not_an_empty_page() {
     let mut broken = linear_timeline();
     broken.retain(|entry| entry["id"] != "point:p3");
     broken.push(point("p3", "n-gone", "interactive-turn"));
-    append_batch(data_dir.path(), "chat", &session_id, &broken);
+    append_timeline(data_dir.path(), "chat", &session_id, &broken);
     drop(session);
     drop(server);
 
@@ -859,7 +940,8 @@ async fn a_damaged_timeline_is_damage_not_an_empty_page() {
     drop(server);
 }
 
-/// 有界列表:缺省 50、1..=200、cursor 向后推进,越界 cursor 与坏 limit 各有码。
+/// 有界列表:缺省 50、1..=200、cursor 向后推进,位置达到或超过点数都按耗尽给空页,
+/// 坏 limit 另有码。
 #[tokio::test]
 async fn the_page_is_bounded_and_cursor_forward_only() {
     let data_dir = TempDir::new();
@@ -875,7 +957,7 @@ async fn the_page_is_bounded_and_cursor_forward_only() {
         .create_session("chat", &session_id, principal())
         .await
         .unwrap();
-    append_batch(data_dir.path(), "chat", &session_id, &linear_timeline());
+    append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
     drop(session);
     drop(server);
 
@@ -890,21 +972,30 @@ async fn the_page_is_bounded_and_cursor_forward_only() {
     .await;
     let first = session.safe_points(None, None, Some(2)).unwrap();
     assert_eq!(ids(&first), ["p1", "p2"]);
-    assert_eq!(first["cursor"], json!(2), "还有更多时给出下一页起点");
-    let second = session.safe_points(None, Some(2), Some(2)).unwrap();
+    let cursor = first["cursor"]
+        .as_str()
+        .expect("还有更多时给出不透明游标")
+        .to_owned();
+    let bound = token_value(&cursor);
+    assert_eq!(bound["kind"], "safe-points", "游标绑定读取种类");
+    let second = session.safe_points(None, Some(&cursor), Some(2)).unwrap();
     assert_eq!(ids(&second), ["p3"]);
     assert!(second["cursor"].is_null(), "读完不再给游标");
-    assert_eq!(
-        session.safe_points(None, Some(3), None).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0
-    );
-    assert_eq!(
-        session.safe_points(None, Some(9), None).unwrap_err().code,
-        "invalid-cursor"
-    );
+    // 位置恰好等于点数以及超过点数(都按耗尽处理)是空页;坏游标只有格式/绑定/种类问题。
+    let mut exhausted = bound.clone();
+    exhausted["nextPosition"] = json!(3);
+    let empty = session
+        .safe_points(None, Some(&token(&exhausted)), None)
+        .unwrap();
+    assert_eq!(empty["items"], json!([]));
+    assert!(empty["cursor"].is_null());
+    let mut beyond = bound.clone();
+    beyond["nextPosition"] = json!(9);
+    let empty = session
+        .safe_points(None, Some(&token(&beyond)), None)
+        .unwrap();
+    assert_eq!(empty["items"], json!([]), "超过点数按耗尽返回空页");
+    assert!(empty["cursor"].is_null());
     for limit in [Some(0), Some(201)] {
         assert_eq!(
             session.safe_points(None, None, limit).unwrap_err().code,
@@ -931,12 +1022,14 @@ async fn the_page_is_bounded_and_cursor_forward_only() {
     drop(server);
 }
 
-/// 七种未闭合工作各自排除全部点:每条来源单独与"没有它"的同一份日志对照。
+/// 七种未闭合工作各自让 rewind 忙而不再隐藏已提交的点:每条来源单独与"没有它"的
+/// 同一份日志对照。
 ///
 /// 每个用例自带基线批次与忙时批次:基线在冷重放后必须列出预期的点,追加那一条
-/// 事实后一个都不给。这样任何一种计数被摘掉时,对应那一行必红(变异可杀)。
+/// 事实后点照旧列出、但不产生新点,同一快照上的 rewind 必须是 `rewind-busy`。
+/// 这样任何一种计数被摘掉时,对应那一行必红(变异可杀)。
 #[tokio::test]
-async fn each_open_source_of_work_excludes_every_point() {
+async fn each_open_source_of_work_keeps_points_and_busy_rewind() {
     let settled = || input("r1", "completed", "t1", 1);
     let cases: Vec<(&str, bool, Vec<Value>, Vec<Value>)> = vec![
         (
@@ -997,7 +1090,7 @@ async fn each_open_source_of_work_excludes_every_point() {
             batch.extend(extra_quiet);
             batch
         };
-        append_batch(data_dir.path(), "chat", &session_id, &quiet);
+        append_timeline(data_dir.path(), "chat", &session_id, &quiet);
         drop(session);
         drop(server);
 
@@ -1031,18 +1124,43 @@ async fn each_open_source_of_work_excludes_every_point() {
         .await;
         let page = session.safe_points(None, None, None).unwrap();
         assert_eq!(
-            page["items"].as_array().unwrap().len(),
-            0,
-            "{name}:忙时不给出点"
+            ids(&page),
+            ["p1", "p2", "p3"],
+            "{name}:已提交的点不因后来的忙态隐藏"
         );
         assert!(!page["branch"].is_null(), "{name}:忙时的分支快照仍成立");
         assert_eq!(
-            session.safe_points(Some("b1"), None, None).unwrap()["items"]
-                .as_array()
-                .unwrap()
-                .len(),
-            0,
-            "{name}:换分支也不绕过忙时判据"
+            ids(&session.safe_points(Some("b1"), None, None).unwrap()),
+            ["p1", "p2", "p3"],
+            "{name}:换分支同样只列已提交的点"
+        );
+        assert!(
+            !busy
+                .iter()
+                .any(|change| change["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("point:"))),
+            "{name}:忙时批次不产生新点"
+        );
+        let branch = page["branch"].clone();
+        let journal = journal_text(data_dir.path(), "chat", &session_id);
+        let error = session
+            .rewind(
+                &Uuid::new_v4().to_string(),
+                "p3",
+                branch["branchId"].as_str().unwrap(),
+                branch["head"].as_str().unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.status),
+            ("rewind-busy", 409),
+            "{name}:分叉仍按当前忙态拒绝"
+        );
+        assert_eq!(
+            journal_text(data_dir.path(), "chat", &session_id),
+            journal,
+            "{name}:查询与被拒的分叉都零写入"
         );
         drop(session);
         drop(server);
@@ -1065,7 +1183,7 @@ async fn a_settled_child_is_no_longer_open_work() {
         .create_session("chat", &session_id, principal())
         .await
         .unwrap();
-    append_batch(data_dir.path(), "chat", &session_id, &linear_timeline());
+    append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
     append_batch(data_dir.path(), "chat", &session_id, &open_child());
     drop(session);
     drop(server);
@@ -1079,13 +1197,25 @@ async fn a_settled_child_is_no_longer_open_work() {
         Arc::clone(&protocol),
     )
     .await;
+    let page = session.safe_points(None, None, None).unwrap();
     assert_eq!(
-        session.safe_points(None, None, None).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0,
-        "child 仍 working 时不给出点"
+        ids(&page),
+        ["p1", "p2", "p3"],
+        "child 仍 working 时已提交的点照列"
+    );
+    let branch = page["branch"].clone();
+    let error = session
+        .rewind(
+            &Uuid::new_v4().to_string(),
+            "p3",
+            branch["branchId"].as_str().unwrap(),
+            branch["head"].as_str().unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("rewind-busy", 409),
+        "分叉仍按当前忙态拒绝"
     );
     drop(session);
     drop(server);
@@ -1127,7 +1257,7 @@ async fn closed_facts_do_not_keep_the_timeline_busy() {
         .unwrap();
     let mut quiet = linear_timeline();
     quiet.extend(input("r1", "completed", "t1", 1));
-    append_batch(data_dir.path(), "chat", &session_id, &quiet);
+    append_timeline(data_dir.path(), "chat", &session_id, &quiet);
     drop(session);
     drop(server);
 
@@ -1197,7 +1327,7 @@ async fn an_orphan_pending_attempt_does_not_keep_the_timeline_busy() {
         let mut batch = linear_timeline();
         batch.extend(input("r1", "completed", "t1", 1));
         batch.extend(extra);
-        append_batch(data_dir.path(), "chat", &session_id, &batch);
+        append_timeline(data_dir.path(), "chat", &session_id, &batch);
         drop(session);
         drop(server);
 
@@ -1210,16 +1340,34 @@ async fn an_orphan_pending_attempt_does_not_keep_the_timeline_busy() {
             Arc::clone(&protocol),
         )
         .await;
-        let listed = ids(&session.safe_points(None, None, None).unwrap());
-        if busy {
-            assert_eq!(listed, Vec::<&str>::new(), "{name}:忙时不给出点");
+        let page = session.safe_points(None, None, None).unwrap();
+        assert_eq!(ids(&page), ["p1", "p2", "p3"], "{name}:已提交的点照列");
+        let branch = page["branch"].clone();
+        let outcome = session.rewind(
+            &Uuid::new_v4().to_string(),
+            "p3",
+            branch["branchId"].as_str().unwrap(),
+            branch["head"].as_str().unwrap(),
+        );
+        let expected_branch = if busy {
+            let error = outcome.unwrap_err();
+            assert_eq!(
+                (error.code.as_str(), error.status),
+                ("rewind-busy", 409),
+                "{name}:活输入拥有的 pending 仍挡住分叉"
+            );
+            branch
         } else {
-            assert_eq!(listed, ["p1", "p2", "p3"], "{name}:孤儿事实不挡点");
-        }
+            let receipt = outcome.unwrap();
+            json!({
+                "branchId": receipt["branch"]["branchId"],
+                "head": receipt["branch"]["head"]
+            })
+        };
         assert_eq!(
             session.safe_points(None, None, None).unwrap()["branch"],
-            json!({"branchId": "b1", "head": "n3"}),
-            "{name}:分支快照仍成立"
+            expected_branch,
+            "{name}:查询反映原分支或成功 rewind 的新分支"
         );
         drop(session);
         drop(server);
@@ -1242,16 +1390,20 @@ async fn a_blocked_checkpoint_is_not_closure() {
         .create_session("chat", &session_id, principal())
         .await
         .unwrap();
-    append_batch(data_dir.path(), "chat", &session_id, &linear_timeline());
+    let timeline = linear_timeline();
+    let current_branch_id = timeline
+        .iter()
+        .find(|record| record["id"] == "current")
+        .and_then(|record| record["value"]["branchId"].as_str())
+        .unwrap()
+        .to_owned();
+    append_timeline(data_dir.path(), "chat", &session_id, &timeline);
     drop(session);
     drop(server);
 
-    append_batch(
-        data_dir.path(),
-        "chat",
-        &session_id,
-        &input("r7", "blocked", "t7", 1),
-    );
+    let mut blocked_input = input("r7", "blocked", "t7", 1);
+    blocked_input[0]["value"]["branchId"] = json!(current_branch_id.as_str());
+    append_batch(data_dir.path(), "chat", &session_id, &blocked_input);
     let (server, session) = reopen(
         data_dir.path(),
         chat_channel(),
@@ -1261,22 +1413,46 @@ async fn a_blocked_checkpoint_is_not_closure() {
         Arc::clone(&protocol),
     )
     .await;
+    let journal = journal_text(data_dir.path(), "chat", &session_id);
+    let page = session.safe_points(None, None, None).unwrap();
     assert_eq!(
-        session.safe_points(None, None, None).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0,
-        "blocked 不是收尾"
+        ids(&page),
+        ["p1", "p2", "p3"],
+        "blocked 不抹去已提交的点"
     );
-    assert_eq!(session.view().unwrap()["status"], "blocked", "查询仍可用");
+    let branch = page["branch"].clone();
+    let error = session
+        .rewind(
+            &Uuid::new_v4().to_string(),
+            "p3",
+            branch["branchId"].as_str().unwrap(),
+            branch["head"].as_str().unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("rewind-busy", 409),
+        "blocked 仍不是可分叉的边界"
+    );
+    let view = session.view().unwrap();
+    assert_eq!(view["status"], "blocked", "查询仍可用");
+    assert_eq!(view["active"], true, "blocked 输入仍活动");
+    assert_eq!(
+        view["branch"]["branchId"], current_branch_id,
+        "view 仍投影当前分支"
+    );
+    assert_eq!(
+        journal_text(data_dir.path(), "chat", &session_id),
+        journal,
+        "safePoints、被拒 rewind 与 view 查询零写入"
+    );
     drop(session);
     drop(server);
 }
 
-/// 关闭已开始后不给出点:关闭不是业务收尾,所以它也不是可分叉的边界。
+/// 关闭已开始仍列出已提交的点:关闭不是业务收尾,抹掉历史点同样不是它的职责。
 #[tokio::test]
-async fn a_closing_session_lists_no_points() {
+async fn a_closing_session_keeps_its_committed_points() {
     let data_dir = TempDir::new();
     let session_id = Uuid::new_v4().to_string();
     let protocol = ScriptProtocol::new();
@@ -1292,7 +1468,7 @@ async fn a_closing_session_lists_no_points() {
         .unwrap();
     let mut quiet = linear_timeline();
     quiet.extend(input("r1", "completed", "t1", 1));
-    append_batch(data_dir.path(), "chat", &session_id, &quiet);
+    append_timeline(data_dir.path(), "chat", &session_id, &quiet);
     drop(session);
     drop(server);
 
@@ -1313,7 +1489,11 @@ async fn a_closing_session_lists_no_points() {
     let until = session.safe_points(None, None, None).unwrap()["untilCommit"].clone();
     server.close().await;
     let page = session.safe_points(None, None, None).unwrap();
-    assert_eq!(page["items"].as_array().unwrap().len(), 0, "关闭中不给出点");
+    assert_eq!(
+        ids(&page),
+        ["p1", "p2", "p3"],
+        "关闭中已提交的点仍可查"
+    );
     assert_eq!(
         page["untilCommit"], until,
         "关闭不新增提交,快照上界仍是那一次"
@@ -1338,7 +1518,7 @@ async fn generation_and_loop_are_not_supported() {
             .create_session(name, &session_id, principal())
             .await
             .unwrap();
-        append_batch(data_dir.path(), name, &session_id, &linear_timeline());
+        append_timeline(data_dir.path(), name, &session_id, &linear_timeline());
         drop(session);
         drop(server);
 
@@ -1388,7 +1568,7 @@ async fn the_query_runs_under_the_current_read_authority() {
             .create_session("chat", &session_id, principal())
             .await
             .unwrap();
-        append_batch(data_dir.path(), "chat", &session_id, &linear_timeline());
+        append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
         let before = journal_text(data_dir.path(), "chat", &session_id);
         drop(session);
         drop(server);
@@ -1442,7 +1622,7 @@ async fn a_query_never_switches_branch_or_resumes_work() {
         .create_session("chat", &session_id, principal())
         .await
         .unwrap();
-    append_batch(data_dir.path(), "chat", &session_id, &forked_timeline());
+    append_timeline(data_dir.path(), "chat", &session_id, &forked_timeline());
     let before = journal_text(data_dir.path(), "chat", &session_id);
     drop(session);
     drop(server);
@@ -1482,8 +1662,8 @@ async fn a_query_never_switches_branch_or_resumes_work() {
         .collect();
     assert_eq!(
         markers,
-        vec![json!({"branchId": "b2", "head": "n4"})],
-        "current 只有一条且未被改写"
+        vec![json!({"branchId": "b1", "head": "n1"}), json!({"branchId": "b2", "head": "n4"})],
+        "自动 root 与夹具 current 各一条,查询未改写"
     );
     assert_eq!(protocol.calls(), 0, "查询不派发任何执行");
     drop(session);

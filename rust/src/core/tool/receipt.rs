@@ -153,7 +153,7 @@ pub(crate) fn open_running(
         base["prepared"] = reference_prepared(prepared, &directory)?;
     }
     let changes = vec![change(call_id(call), base)];
-    state.journal.append(&changes)?;
+    state.append(&changes)?;
     state.apply(&changes);
     Ok(())
 }
@@ -186,7 +186,7 @@ pub(crate) fn commit_assistant(
         vec![assistant_value(&referenced)],
         turn_id,
     );
-    state.journal.append(&changes)?;
+    state.append(&changes)?;
     state.apply(&changes);
     Ok(())
 }
@@ -220,7 +220,7 @@ pub(crate) fn commit(
         vec![message],
         turn_id,
     );
-    state.journal.append(&changes)?;
+    state.append(&changes)?;
     state.apply(&changes);
     Ok(())
 }
@@ -270,7 +270,7 @@ pub(crate) fn close_late_result(
         messages,
         turn,
     );
-    state.journal.append(&changes)?;
+    state.append(&changes)?;
     state.apply(&changes);
     Ok(())
 }
@@ -295,8 +295,9 @@ pub(crate) fn close_stranded_closures(
         .and_then(|conversation| conversation["conversationId"].as_str().map(str::to_owned))
         .ok_or_else(corrupt)?;
     let mut bumped = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
-    for message in messages {
+    for mut message in messages {
         let index = bumped["messageCount"].as_u64().unwrap_or_default() as usize;
+        message["index"] = json!(index);
         changes.push(change(
             crate::core::conversation::message_id(&conversation_id, index),
             message,
@@ -304,7 +305,7 @@ pub(crate) fn close_stranded_closures(
         bumped["messageCount"] = json!(index as u64 + 1);
     }
     changes.push(change(target.record_id(), bumped));
-    state.journal.append(&changes)?;
+    state.append(&changes)?;
     state.apply(&changes);
     Ok(())
 }

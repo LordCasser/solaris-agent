@@ -4,10 +4,9 @@
 //! 重新追加它,冷重放因此读到最后一次提交的 revision。进度(`saved`)、调查
 //! 与直接请求缓存都只经这里提交,不在别处保存第二份。
 //!
-//! 一条 loop 轮沿用同一个记录形状,另外带自己的轮序 `round` 与可信调度
-//! `schedule`:`advance` 因此能读本轮的 `scheduledAt`,而 `scope_of` 把本轮的
-//! 对话记录 id 限定在自己的命名空间里——不同轮的同名稳定 key 寻址不同对话,
-//! 轮与轮之间不共享调查、请求缓存或历史。
+//! 一条 loop 轮沿用同一形状，带自己的 round/schedule；显式 continuation 另带
+//! UUID scope。scope_of 优先显式 scope 再读 loop round，只给新调查分配命名空间，
+//! 已继承条目的 conversationKey 保持原身份。
 
 use serde_json::{Map, Value, json};
 
@@ -34,7 +33,7 @@ pub(crate) fn valid_key(key: &str) -> bool {
 
 /// 一条调查的 conversation 记录 id,限定在给定轮命名空间里。
 ///
-/// 普通 workflow 没有轮,传空 scope,记录 id 就是 `conversation:investigation:<key>`。
+/// 初始 workflow 使用空 scope；loop 用轮序，显式续行用 UUID scope。
 pub(crate) fn investigation_key(key: &str, scope: &str) -> String {
     if scope.is_empty() {
         return format!("{INVESTIGATION_PREFIX}{key}");
@@ -42,8 +41,11 @@ pub(crate) fn investigation_key(key: &str, scope: &str) -> String {
     format!("{INVESTIGATION_PREFIX}{scope}:{key}")
 }
 
-/// 一份检查点所属的轮命名空间:loop 轮按轮序,普通 workflow 没有。
+/// 一份检查点的调查命名空间:显式 continuation scope 优先，其次是 loop 轮序。
 pub(crate) fn scope_of(workflow: &Value) -> String {
+    if let Some(scope) = workflow["scope"].as_str() {
+        return scope.to_owned();
+    }
     match workflow["round"].as_i64() {
         Some(round) => format!("r{round}"),
         None => String::new(),
@@ -137,6 +139,14 @@ pub(crate) fn checked(workflow: &Value) -> Result<Value> {
         .flat_map(Map::values)
     {
         if cached["status"] != "completed" || !cached["text"].is_string() {
+            return Err(corrupt());
+        }
+    }
+    if let Some(scope) = workflow.get("scope") {
+        if scope
+            .as_str()
+            .is_none_or(|scope| scope.len() != 36 || uuid::Uuid::parse_str(scope).is_err())
+        {
             return Err(corrupt());
         }
     }
@@ -238,6 +248,17 @@ mod tests {
         assert_eq!(record["round"], 2);
         assert_eq!(record["schedule"], schedule);
         assert_eq!(scope_of(&record), "r2");
+        let mut continued = record.clone();
+        let scope = crate::util::new_ref();
+        continued["scope"] = json!(scope);
+        assert_eq!(
+            scope_of(&continued),
+            scope,
+            "显式续行 scope 优先于 loop round"
+        );
+        assert!(checked(&continued).is_ok());
+        continued["scope"] = json!("");
+        assert!(checked(&continued).is_err());
         assert_eq!(
             investigation_key("k", "r2"),
             "conversation:investigation:r2:k"

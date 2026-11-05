@@ -109,7 +109,7 @@ impl Session {
                 turn,
             );
         }
-        state.journal.append(&changes)?;
+        state.append_with_point(&changes, Some("interactive-turn"))?;
         state.apply(&changes);
         publish_discards(&state, &discarded);
         state.active = None;
@@ -246,7 +246,7 @@ impl Session {
             if let Some(request_id) = &head {
                 stage_promotion(&state, &mut changes, request_id)?;
             }
-            state.journal.append(&changes)?;
+            state.append(&changes)?;
             state.apply(&changes);
             publish_discards(&state, &discarded);
             if let Some(request_id) = &head {

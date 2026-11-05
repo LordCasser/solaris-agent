@@ -383,6 +383,7 @@ async fn preserve_keeps_queued_inputs_and_a_late_result_cannot_win() {
     let options = CancelOptions {
         scope: Some(CancelScope::CurrentTurn),
         queue: Some(QueueChoice::Preserve),
+        ..Default::default()
     };
     assert_eq!(
         session.cancel(options).await.unwrap(),
@@ -690,16 +691,30 @@ fn write_crash_after_promotion(data_dir: &Path, session_id: &str) {
     write_batches(data_dir, session_id, &batches);
 }
 
-/// 把若干变更批按日志行格式写入 `<data_dir>/<channel>/<sessionId>.jsonl`。
+/// 写入当前 S3 形状的崩溃前缀:创建时 session/前缀/root 同批,以后每业务批带 node/head。
 fn write_batches(data_dir: &Path, session_id: &str, batches: &[Vec<Value>]) {
     let path = data_dir.join("chat").join(format!("{session_id}.jsonl"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let text: String = batches
-        .iter()
+    let mut creation = batches[0].clone();
+    creation.extend_from_slice(&batches[1]);
+    let text: String = std::iter::once(&creation)
+        .chain(batches[2..].iter())
         .enumerate()
-        .map(|(index, changes)| {
+        .map(|(index, business)| {
+            let seq = index + 1;
+            let node = format!("n{seq}");
+            let parent = (index > 0).then(|| format!("n{index}"));
+            let mut changes = business.clone();
+            changes.extend([
+                json!({"id": format!("node:{node}"), "value": {"nodeId": node, "parent": parent, "seq": seq, "depth": seq}}),
+                json!({"id": "branch:b1", "value": {"branchId": "b1", "head": node, "baseHead": "n1", "createdSeq": 1}}),
+                json!({"id": "current", "value": {"branchId": "b1", "head": node}}),
+            ]);
+            if index == 0 {
+                changes.push(json!({"id": "point:p1", "value": {"pointId": "p1", "nodeId": node, "kind": "interactive-start"}}));
+            }
             serde_json::to_string(&json!({
-                "version": 1, "seq": index as u64 + 1, "changes": changes,
+                "version": 1, "seq": seq, "changes": changes,
             }))
             .unwrap()
                 + "\n"

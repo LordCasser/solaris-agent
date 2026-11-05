@@ -5,9 +5,8 @@
 //! 执行工具批,`end` 的候选才是完成。普通文本停止不构成成功:原正文与运行时
 //! 反馈同批入史后沿原调查继续,消耗原模型调用预算。
 //!
-//! 调查按**它自己的对话记录 id** 寻址。一条 loop 轮的记录 id 带本轮的轮命名
-//! 空间(`conversation:investigation:r<轮序>:<稳定key>`),所以不同轮的同名稳定
-//! key 是两条互不相干的对话,轮与轮之间不继承历史、缓存或候选。
+//! 调查按自己的 conversation 记录 id 寻址；显式续行的新调查使用 UUID scope，
+//! loop 轮使用 r<轮序>。继承条目保持祖先 conversationKey，轮间不共享缓存。
 
 use std::sync::Arc;
 
@@ -120,7 +119,7 @@ pub(crate) fn create(
             checkpoint::with_investigation(&workflow, key, entry),
         ),
     ];
-    state.journal.append(&changes)?;
+    state.append(&changes)?;
     state.apply(&changes);
     Ok(Investigation {
         key: key.to_owned(),
@@ -180,9 +179,9 @@ pub(crate) fn restore(
     }))
 }
 
-/// 本轮调查对话的记录 id:检查点带轮序时记在本轮的命名空间里。
+/// 本调查的记录 id:显式 continuation scope 优先，其次使用 loop 轮序。
 ///
-/// 普通 workflow 输入没有轮序,scope 为空,记录 id 沿用不带 scope 的形状。
+/// 新调查按当前 scope 创建；继承条目的 conversationKey 仍指向祖先原身份。
 pub(crate) fn investigation_record(session: &Session, key: &str) -> String {
     checkpoint::investigation_key(key, &session.round_scope())
 }
@@ -228,7 +227,7 @@ pub(crate) async fn drive(
                 return Ok(Driven::Stopped);
             }
         }
-        take_model_call(session, carrier)?;
+        take_model_call(session, record, carrier)?;
         match round(
             session,
             submission,
@@ -340,18 +339,17 @@ fn owner_record(record: &Value, turn: &str) -> Value {
     json!({"turnId": turn, "requestId": record["requestId"]})
 }
 
-/// 按已提交 assistant 消息数核对一条调查的模型轮次上限。
+/// 同一输入、同一 scoped 稳定调查历次 turn 的 answer attempt 消耗。
 ///
-/// 计数来自本调查自己的已提交历史,因此重启前后一致,不随内存计数器清零。
-fn take_model_call(session: &Session, carrier: &Investigation) -> Result<()> {
+/// 关闭前已派发但未收到正文的 attempt 也消耗额度，重建 conversation 不刷新。
+fn take_model_call(session: &Session, record: &Value, carrier: &Investigation) -> Result<()> {
     let Some(ceiling) = session.channel().max_model_calls() else {
         return Ok(());
     };
-    let rounds = session
-        .investigation_history(&carrier.record)
-        .iter()
-        .filter(|message| message["role"] == "assistant")
-        .count() as u64;
+    let (rounds, _) = session.investigation_usage(
+        record["requestId"].as_str().unwrap_or_default(),
+        &carrier.record,
+    );
     if rounds >= ceiling {
         return Err(Error::new("model-limit", 400));
     }
@@ -368,7 +366,7 @@ async fn round(
     batch: &Batch<'_>,
     deadline: Option<&str>,
 ) -> Result<Flow> {
-    let history = build_interactive_messages(&session.investigation_history(&carrier.record));
+    let history = build_interactive_messages(&session.investigation_history(&carrier.record)?);
     let sampling = carrier.sampling();
     let attribution = attribution(
         session,
@@ -441,7 +439,7 @@ fn remember_plain_text(session: &Session, carrier: &Investigation, result: &Valu
         ],
         &carrier.turn,
     );
-    state.journal.append(&changes)?;
+    state.append(&changes)?;
     state.apply(&changes);
     Ok(())
 }
@@ -488,13 +486,16 @@ pub(crate) fn commit_candidate(
         turn,
     );
     if let Some(value) = state.turns.get(turn) {
-        batch.push(change(turn_id(turn), closed_turn(value, "completed", None, None)));
+        batch.push(change(
+            turn_id(turn),
+            closed_turn(value, "completed", None, None),
+        ));
     }
     batch.push(change(
         checkpoint::WORKFLOW_KEY.to_owned(),
         checkpoint::with_investigation(&workflow, key, entry),
     ));
-    state.journal.append(&batch)?;
+    state.append(&batch)?;
     state.apply(&batch);
     Ok(())
 }

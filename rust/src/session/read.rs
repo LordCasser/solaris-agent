@@ -1,18 +1,23 @@
 //! 只读查询:在 `read` 授权范围内把已提交事实投影成视图,不写任何事实。
 //!
-//! safePoints 是查询层而不是命令层:它从已提交的时间线记录派生"哪些 node 现在
-//! 可安全分叉",一次锁内取到固定快照(记录投影 + 物理提交序号),因此分支解析与
-//! 运行态计数说的是同一时刻的同一份事实。宿主回调(授权)一律在锁外发起;判定本身
-//! 是 [records/timeline](../records/timeline/README.md) 的纯函数,不读 session。
+//! safePoints 是查询层而不是命令层:它列的是**已持久提交**的 point 记录——安全点
+//! 资格由产生它的那次提交固定,后来的运行忙态只让 rewind 拒绝,不抹去已提交的点。
+//! 一次调用仍是一个固定快照:它复用 [history](history.rs) 的
+//! [`HistorySnapshot::capture`] 解析分支/head/物理上界,并只从该快照的 records 里取
+//! 祖先 seq 集合上的 point;续页用绑定同一 session/channel/读取种类/分支/head/上界
+//! 的不透明游标,因此 current 之后怎么变都不影响原页。宿主回调(授权)一律在锁外
+//! 发起;记录形状由 [records/timeline](../records/timeline/README.md) 提供,不读
+//! session。
 //!
-//! [`open_work_of`] 是 F9-2b 的 rewind 命令做忙时拒绝的同一组计数:查询与命令必须
-//! 按同一判据回答"现在有没有未闭合的工作",否则列表会给出点而命令把它拒掉。
+//! [`open_work_of`] 是 rewind 命令(与 `when_idle`)的忙时判据:命令仍须按它拒绝
+//! 在途工作下的分叉,但查询不再用它重算历史点的资格。
 
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
 use super::Session;
+use super::history::{decode_cursor_value, encode_cursor_value, HistorySnapshot, MessageQuery};
 use super::state::{
     CALL_PREFIX, CHILD_PREFIX, FINISHED, INBOX_PREFIX, INPUT_PREFIX, OPEN_TURNS, SessionState,
     TURN_PREFIX,
@@ -25,6 +30,11 @@ use crate::records::timeline;
 
 /// 模型 attempt 记录在日志里的变更 id 前缀(与 [session/stop](stop.rs) 的登记同形)。
 const ATTEMPT_PREFIX: &str = "attempt:";
+/// 时间线 node 与 point 记录在日志里的变更 id 前缀(形状见 records/timeline)。
+const NODE_PREFIX: &str = "node:";
+const POINT_PREFIX: &str = "point:";
+/// 游标里记录的读取种类:signature 不签名,但第二页只能回到同一个读取入口。
+const CURSOR_KIND: &str = "safe-points";
 /// 有界列表的页大小上限(根 timeline 合同的有界列表规则:默认 50,范围 1–200)。
 const MAX_PAGE: u64 = 200;
 /// 无 turn 输入仍可能拥有在途派发的状态:`blocked` 是可恢复检查点(宿主仍可
@@ -33,13 +43,17 @@ const MAX_PAGE: u64 = 200;
 const LIVE_INPUTS: [&str; 3] = ["accepted", "queued", "blocked"];
 
 impl Session {
-    /// 列出可安全分叉的点:给定分支(缺省当前分支)可见路径上、当前没有未闭合工作的 point。
+    /// 列出已提交的安全点:给定分支(缺省原子捕获 current)路径上的全部持久 point。
     ///
-    /// 一次调用是一个固定快照:分支解析、点记录与运行态计数都取自同一次锁内的投影,
-    /// 分页按路径的根在前顺序推进(同一 node 上的点按 pointId 有序),因此同一页重复
-    /// 读得到相同内容。任何未闭合工作(在途模型或工具调用、排队输入、未终结输入、
-    /// 未收尾 child、待消费的辅助工作、活动 loop 轮次、关闭已开始)都不给出点:
-    /// `blocked` 与连接关闭都不是业务已收尾。
+    /// 一次调用是一个固定快照:分支与 head 解析、物理上界和 point 记录都取自同一次
+    /// 锁内的 [`HistorySnapshot::capture`],分页按祖先 seq 的根在前顺序推进(同一 node
+    /// 上的点按 pointId 有序)。点来自 records 里已持久化的 `point:` 记录,不按当前
+    /// open work 重算资格:提交之后才出现的在途工作只让 rewind 拒绝,不隐藏已提交的
+    /// 点,`blocked` 与关闭同样不抹去它们。
+    ///
+    /// `cursor` 是上一页返回的不透明字符串,绑定 session、channel、读取种类
+    /// (`safe-points`)、分支、head、物理上界与下一页位置;带游标时不再跟随 current,
+    /// 显式分支与绑定矛盾、跨 session/种类或格式损坏都是 `invalid-cursor` 400。
     ///
     /// 只读:不追加日志、不恢复、不取消、不切换分支;查询、重连或观察断开都不构成
     /// 收尾。时间线记录本身损坏按 `corrupt-session` 503 拒绝,不降级成空列表。
@@ -49,7 +63,7 @@ impl Session {
     pub fn safe_points(
         &self,
         branch: Option<&str>,
-        cursor: Option<u64>,
+        cursor: Option<&str>,
         limit: Option<u64>,
     ) -> Result<Value> {
         if !supports_branching(self.channel()) {
@@ -61,74 +75,159 @@ impl Session {
         if !(1..=MAX_PAGE).contains(&limit) {
             return Err(Error::new("invalid-input", 400));
         }
+        let cursor = cursor.map(|token| decode_cursor(self, token)).transpose()?;
+        // 显式参数与已绑定的分支矛盾:先报冲突,不去用另一条分支解析。
+        if let (Some(bound), Some(branch)) = (&cursor, branch) {
+            if Some(branch) != bound.branch_id.as_deref() {
+                return Err(invalid_cursor());
+            }
+        }
+        let query = match &cursor {
+            Some(bound) => MessageQuery {
+                branch_id: bound.branch_id.clone(),
+                head: bound.head.clone(),
+                until_commit: Some(bound.until_commit),
+                ..Default::default()
+            },
+            None => MessageQuery {
+                branch_id: branch.map(str::to_owned),
+                ..Default::default()
+            },
+        };
 
         let state = self.lock();
-        let index = timeline::checked_timeline(state.journal.records())?;
-        let range = match timeline::visible(&index, branch, None) {
-            Ok(Some(range)) => range,
-            // 未知分支与"没有分支可解析"都由读层报自己的公开错误,不当作损坏。
-            Ok(None) => return Err(Error::new("invalid-branch-id", 400)),
-            // 能走到这里说明校验过的关系之外还有断链:那是写入方违反自己的合同。
-            Err(error) => return Err(error),
-        };
-        let until_commit = state.journal.seq();
-        let open = open_work_of(&state, self.closing());
+        let snapshot = HistorySnapshot::capture(&state, &query)
+            .map_err(|error| match (&cursor, error.status) {
+                // 绑定值来自游标:它们不成立就是游标坏了,不是调用方参数问题。
+                (Some(_), 400) => invalid_cursor(),
+                _ => error,
+            })?;
+        let points = points_on_path(&snapshot.records)?;
         drop(state);
 
-        // 固定快照上的纯判定,然后在锁外分页。
-        let points = points_on_path(&index, &range, &open);
-        let cursor = cursor.unwrap_or_default();
-        if cursor > points.len() as u64 {
-            return Err(Error::new("invalid-cursor", 400));
+        let position = cursor.as_ref().map_or(0, |bound| bound.next_position);
+        if let Some(bound) = &cursor {
+            if bound.branch_id != snapshot.branch_id
+                || bound.head != snapshot.head
+                || bound.until_commit != snapshot.until_commit
+            {
+                return Err(invalid_cursor());
+            }
         }
+        let start = usize::try_from(position)
+            .unwrap_or(points.len())
+            .min(points.len());
         let items: Vec<Value> = points
             .iter()
-            .skip(cursor as usize)
+            .skip(start)
             .take(limit as usize)
             .cloned()
             .collect();
-        let next_cursor = match cursor + items.len() as u64 {
-            read_so_far if read_so_far < points.len() as u64 => json!(read_so_far),
-            _ => Value::Null,
+        let read_so_far = position + items.len() as u64;
+        let next_cursor = match read_so_far < points.len() as u64 {
+            true => json!(encode_cursor(self, &snapshot, read_so_far)),
+            false => Value::Null,
         };
-        let branch_view = match (&range.branch_id, &range.head) {
+        let branch_view = match (&snapshot.branch_id, &snapshot.head) {
             (Some(branch_id), Some(node_id)) => json!({"branchId": branch_id, "head": node_id}),
             _ => Value::Null,
         };
         Ok(
-            json!({"items": items, "branch": branch_view, "untilCommit": until_commit, "cursor": next_cursor}),
+            json!({"items": items, "branch": branch_view, "untilCommit": snapshot.until_commit, "cursor": next_cursor}),
         )
     }
 }
 
-/// 路径上此刻可安全分叉的点:按根在前的路径顺序,同一 node 上的点按 pointId 有序。
+/// 快照里已持久的 point:按所属 node 的祖先 seq 排序,同一 node 上按 pointId 有序。
 ///
-/// 点位按所属 node 归组一次(O(points)),因此整趟只是对点集与路径各一次线性遍历,
-/// 不沿链或点集反复扫描;每个 node 交给 [`timeline::safe_point`] 判一次,判据全在
-/// 传入的那份 `open` 上,这里不读 session。
-fn points_on_path(
-    index: &timeline::TimelineIndex,
-    range: &timeline::VisibleRange,
-    open: &timeline::OpenWork,
-) -> Vec<Value> {
-    let mut by_node: BTreeMap<&str, Vec<&timeline::Point>> = BTreeMap::new();
-    for point in index.points.values() {
-        by_node
-            .entry(point.node_id.as_str())
-            .or_default()
-            .push(point);
-    }
-    let mut points = Vec::new();
-    for node_id in &range.nodes {
-        for candidate in by_node.get(node_id.as_str()).into_iter().flatten() {
-            if let Some(safe) =
-                timeline::safe_point(&candidate.point_id, node_id, &candidate.kind, open)
-            {
-                points.push(timeline::point_record(&safe));
-            }
+/// 快照 records 已按祖先 seq 集合与物理上界取到每个 id 的唯一版本,所以这里读到的
+/// 就是"当时提交的决定"——不读 session、不重新判定忙闲。point 点名的 node 不在同一
+/// 快照里意味着写入方违反了自己的合同(点在分支路径之外出生),按损坏拒绝而不是
+/// 静默丢点。记录形状仍由 [records/timeline](../records/timeline/README.md) 给出。
+fn points_on_path(records: &BTreeMap<String, Value>) -> Result<Vec<Value>> {
+    let mut seqs: BTreeMap<&str, u64> = BTreeMap::new();
+    for (id, record) in records {
+        if id.starts_with(NODE_PREFIX) {
+            let node_id = record["nodeId"].as_str().ok_or_else(corrupt)?;
+            seqs.insert(node_id, record["seq"].as_u64().ok_or_else(corrupt)?);
         }
     }
-    points
+    let mut points: Vec<(u64, String, Value)> = Vec::new();
+    for (id, record) in records {
+        if !id.starts_with(POINT_PREFIX) {
+            continue;
+        }
+        let point = timeline::new_point(
+            record["pointId"].as_str().ok_or_else(corrupt)?,
+            record["nodeId"].as_str().ok_or_else(corrupt)?,
+            record["kind"].as_str().ok_or_else(corrupt)?,
+        )
+        .map_err(|_| corrupt())?;
+        let seq = *seqs.get(point.node_id.as_str()).ok_or_else(corrupt)?;
+        points.push((seq, point.point_id.clone(), timeline::point_record(&point)));
+    }
+    points.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    Ok(points.into_iter().map(|(_, _, record)| record).collect())
+}
+
+/// 分页游标:上一页返回的不透明字符串里绑定的那组固定边界。
+///
+/// 不签名、不引依赖(与消息游标同一族的 hex JSON 编码),但每一项都在续页重新核对:
+/// session/channel/读取种类决定它是否属于这次读取,分支/head/上界固定快照,位置是
+/// 点列表的 ordinal。`branchId`/`head` 同时缺席就是写时间线之前的线性默认。
+struct Cursor {
+    branch_id: Option<String>,
+    head: Option<String>,
+    until_commit: u64,
+    next_position: u64,
+}
+
+fn encode_cursor(session: &Session, snapshot: &HistorySnapshot, next_position: u64) -> String {
+    let value = json!({
+        "channel": session.channel().name(),
+        "sessionId": session.session_id(),
+        "kind": CURSOR_KIND,
+        "branchId": snapshot.branch_id,
+        "head": snapshot.head,
+        "untilCommit": snapshot.until_commit,
+        "nextPosition": next_position,
+    });
+    encode_cursor_value(&value)
+}
+
+fn decode_cursor(session: &Session, token: &str) -> Result<Cursor> {
+    let value = decode_cursor_value(token).ok_or_else(invalid_cursor)?;
+    if value.as_object().is_none_or(|fields| fields.len() != 7)
+        || value["channel"] != session.channel().name()
+        || value["sessionId"] != session.session_id()
+        || value["kind"] != CURSOR_KIND
+    {
+        return Err(invalid_cursor());
+    }
+    let optional = |key: &str| match &value[key] {
+        Value::Null => Ok(None),
+        Value::String(text) if !text.is_empty() => Ok(Some(text.clone())),
+        _ => Err(invalid_cursor()),
+    };
+    let branch_id = optional("branchId")?;
+    let head = optional("head")?;
+    if branch_id.is_some() != head.is_some() {
+        return Err(invalid_cursor());
+    }
+    Ok(Cursor {
+        branch_id,
+        head,
+        until_commit: value["untilCommit"].as_u64().ok_or_else(invalid_cursor)?,
+        next_position: value["nextPosition"].as_u64().ok_or_else(invalid_cursor)?,
+    })
+}
+
+fn invalid_cursor() -> Error {
+    Error::new("invalid-cursor", 400)
+}
+
+fn corrupt() -> Error {
+    Error::new("corrupt-session", 503)
 }
 
 /// 该 kind 是否有分叉能力:只有 interactive 与 workflow 声明了四类 point kind。
@@ -139,7 +238,7 @@ fn supports_branching(channel: &Channel) -> bool {
     channel.is_interactive() || channel.is_workflow()
 }
 
-/// 一次固定快照上的运行态计数:safePoints 的排除条件与 rewind 的忙时判据共用。
+/// 一次固定快照上的运行态计数:rewind(与 `when_idle`)的忙时判据。
 ///
 /// 逐项取自已提交记录的当前值(`turn:`/`input:`/`call:`/`attempt:`/
 /// `conversation:child:`/`inbox:`/`loop`),因此冷重放与实时追加得到同一组数:

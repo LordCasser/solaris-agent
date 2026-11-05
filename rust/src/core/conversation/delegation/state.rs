@@ -216,6 +216,8 @@ pub(crate) fn require_same_tree(
         .find(|entry| entry.key == caller_key)
         .ok_or_else(forbidden)?;
     let target = find(&entries, conversation_id).ok_or_else(forbidden)?;
+    crate::session::history::require_target(session, &caller.key)?;
+    crate::session::history::require_target(session, &target.key)?;
     if caller.key == target.key {
         if allow_self {
             return Ok(target.clone());
@@ -229,17 +231,17 @@ pub(crate) fn require_same_tree(
 }
 
 /// 一条对话的有界活动摘要;不返回历史或调查正文。
-pub(crate) fn summary(session: &Session, entry: &Entry) -> Value {
+pub(crate) fn summary(session: &Session, entry: &Entry) -> Result<Value> {
     let target = target_of(entry);
-    let messages = session.history_of(target);
-    json!({
+    let messages = session.history_of(target)?;
+    Ok(json!({
         "conversationId": entry.conversation_id,
         "generation": entry.generation,
         "status": entry.status,
         "activity": activity(entry, &messages),
         "modelCalls": messages.iter().filter(|message| message["role"] == "assistant").count(),
         "toolCalls": messages.iter().filter(|message| message["role"] == "tool").count(),
-    })
+    }))
 }
 
 /// 对话此刻在做什么:工具批、模型采样或已终态。

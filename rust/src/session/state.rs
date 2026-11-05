@@ -142,6 +142,27 @@ impl SessionState {
         }
     }
 
+    /// 提交业务批:在同一锁内补齐 timeline 后只做物理追加,不隐式 apply。
+    pub(crate) fn append(&mut self, changes: &[Value]) -> crate::errors::Result<u64> {
+        self.append_with_point(changes, None)
+    }
+
+    /// point 意图只由首个 workflow 接纳、显式 save 或主 turn 终态边界给出。
+    pub(crate) fn append_with_point(
+        &mut self,
+        changes: &[Value],
+        point_kind: Option<&str>,
+    ) -> crate::errors::Result<u64> {
+        let decorated = super::timeline_commit::decorate(
+            self.kind,
+            self.journal.records(),
+            self.journal.seq() + 1,
+            changes,
+            point_kind,
+        )?;
+        self.journal.append(&decorated)
+    }
+
     /// 本 session 持一条主 conversation(interactive)。
     pub(crate) fn interactive(&self) -> bool {
         self.kind == SessionKind::Interactive
@@ -339,7 +360,8 @@ impl SessionState {
         {
             return true;
         }
-        self.input(request_id).is_some_and(|record| self.settled_view(record).is_some())
+        self.input(request_id)
+            .is_some_and(|record| self.settled_view(record).is_some())
     }
 
     /// 一条输入的已收尾结果,工作仍开放时是 None。
@@ -348,7 +370,10 @@ impl SessionState {
     /// 没有 turn 的输入按自己的状态词汇收尾(generation/workflow/loop 的
     /// 终态与被丢弃的排队投递)。
     pub(crate) fn settled_view(&self, record: &Value) -> Option<Value> {
-        if let Some(turn) = record["turnId"].as_str().and_then(|turn| self.turns.get(turn)) {
+        if let Some(turn) = record["turnId"]
+            .as_str()
+            .and_then(|turn| self.turns.get(turn))
+        {
             if turn["status"] == "running" {
                 return None;
             }
@@ -363,42 +388,20 @@ impl SessionState {
     /// 是 generation/loop/workflow 已接纳但未收尾的那一条(interactive 的
     /// 排队投递没有工作可恢复,等它自己的提升)。
     pub(crate) fn awaits_recovery(&self, record: &Value) -> bool {
-        match record["turnId"].as_str().and_then(|turn| self.turns.get(turn)) {
+        match record["turnId"]
+            .as_str()
+            .and_then(|turn| self.turns.get(turn))
+        {
             Some(turn) => turn["status"] == "running",
             None => !self.interactive() && record["status"] == "accepted",
         }
     }
 
-    /// `view()` 的状态:interactive 由开放 turn → 队列 → 最近的 turn 终态
-    /// 推导;其他 kind 报第一条未结束输入的状态,否则最近的非级联终态。
-    ///
-    /// 只有绑定到输入的 turn 属于主 conversation:调查与 child 的 turn 不是
-    /// session 自己的状态。排队投递没有 turn,所以队列状态单列。
+    /// generation/loop 的 session view 状态;interactive/workflow 由 branch_view
+    /// 按 committed current 分支派生,不在这里合并跨分支状态。
     pub(crate) fn view_status(&self) -> Option<&str> {
-        if !self.interactive() {
-            return self.view_record().and_then(|record| record["status"].as_str());
-        }
-        let mut latest: Option<&Value> = None;
-        for request_id in &self.order {
-            let record = &self.inputs[request_id];
-            let Some(turn) = record["turnId"].as_str().and_then(|turn| self.turns.get(turn))
-            else {
-                continue;
-            };
-            let status = turn["status"].as_str().unwrap_or_default();
-            if OPEN_TURNS.contains(&status) {
-                return Some(status);
-            }
-            latest = Some(turn);
-        }
-        if self
-            .order
-            .iter()
-            .any(|request_id| self.inputs[request_id]["status"] == "queued")
-        {
-            return Some("queued");
-        }
-        latest.and_then(|turn| turn["status"].as_str())
+        self.view_record()
+            .and_then(|record| record["status"].as_str())
     }
 
     /// 非 interactive 的视图输入:第一个未结束的输入,否则最近的非级联终态。
@@ -755,26 +758,24 @@ mod tests {
         assert!(state.settled_for("r3"), "终态归 turn,输入随之收尾");
     }
 
-    /// interactive 的视图状态由开放 turn → 队列 → 最近 turn 终态推导;
-    /// 排队投递没有 turn,队列状态单列。
+    /// 非 branch-kind 的状态由首个未终结输入、或最近非级联终态决定。
     #[test]
-    fn the_view_status_reads_the_open_turn_then_the_queue_then_the_latest_turn() {
+    fn non_branch_view_status_uses_the_current_input_then_latest_terminal() {
         let directory = tempfile::tempdir().unwrap();
-        let mut state = state(SessionKind::Interactive, directory.path());
+        let mut state = state(SessionKind::Generation, directory.path());
         state.apply(&[
-            json!({"id": "turn:t1", "value": {"turnId": "t1", "requestId": "r1",
-                   "status": "running", "startedAt": "2026-01-01T00:00:00.000Z"}}),
-            json!({"id": "input:r1", "value": {"requestId": "r1", "status": "accepted", "turnId": "t1"}}),
+            json!({"id": "input:r1", "value": {"requestId": "r1", "status": "accepted"}}),
             json!({"id": "input:r2", "value": {"requestId": "r2", "status": "queued"}}),
         ]);
-        assert_eq!(state.view_status(), Some("running"));
-        state.apply(&[json!({"id": "turn:t1", "value": {"turnId": "t1", "requestId": "r1",
-                        "status": "completed", "output": "answer",
-                        "startedAt": "2026-01-01T00:00:00.000Z", "endedAt": "2026-01-01T00:00:01.000Z"}})]);
-        assert_eq!(state.view_status(), Some("queued"), "队列还没有排到");
-        state.apply(&[json!({"id": "input:r2", "value": {"requestId": "r2",
-                        "status": "discarded", "code": "cancelled"}})]);
-        assert_eq!(state.view_status(), Some("completed"), "最后归到最近的 turn 终态");
+        assert_eq!(state.view_status(), Some("accepted"));
+        state.apply(&[
+            json!({"id": "input:r1", "value": {"requestId": "r1", "status": "completed"}}),
+        ]);
+        assert_eq!(state.view_status(), Some("queued"));
+        state.apply(&[
+            json!({"id": "input:r2", "value": {"requestId": "r2", "status": "discarded"}}),
+        ]);
+        assert_eq!(state.view_status(), Some("completed"));
     }
 
     #[test]

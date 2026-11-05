@@ -33,18 +33,20 @@ pub(crate) fn admission(
     channel: &Channel,
     request_id: &str,
     content: &str,
+    branch_id: &str,
 ) -> Result<(Vec<Value>, Value)> {
     let workflow = channel
         .flow()
         .ok_or_else(|| Error::new("invalid-channel", 500))?;
     let parsed = (workflow.initial)(content).map_err(|_| Error::new("invalid-input", 400))?;
-    let record = json!({
+    let mut record = json!({
         "requestId": request_id,
         "content": content,
         "status": "accepted",
         "acceptedAt": now(),
         "admittedSeq": state.order.len() as u64 + 1,
     });
+    record["branchId"] = json!(branch_id);
     let changes = vec![
         change(input_id(request_id), record.clone()),
         change(
@@ -176,7 +178,7 @@ pub(crate) fn close_investigations(session: &Session, request_id: &str, code: &s
     if changes.is_empty() {
         return Ok(());
     }
-    state.journal.append(&changes)?;
+    state.append(&changes)?;
     state.apply(&changes);
     drop(state);
     // 级联收束的子项不能再继续推进:唤醒等待方并协作取消各驱动任务。
@@ -298,7 +300,7 @@ fn publish(
     stage_closures(&state, &mut changes, request_id, &code)?;
     // 一条 loop 轮在终态同一批里推进它留下的调度。
     changes.extend(crate::session::r#loop::terminal_changes(&state, &terminal));
-    state.journal.append(&changes)?;
+    state.append(&changes)?;
     state.apply(&changes);
     submission.finish(submission_view(&terminal, None));
     Ok(())

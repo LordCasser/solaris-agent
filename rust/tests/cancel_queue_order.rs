@@ -207,7 +207,7 @@ async fn cancel_turn_preserves_queued_fifo_and_original_deadlines() {
     assert!(second_original["acceptedAt"].is_string());
     assert!(second_original["deadlineAt"].is_string());
 
-    let turn_id = session.messages(None, None).unwrap()["messages"]
+    let turn_id = session.messages(Default::default()).unwrap()["messages"]
         .as_array()
         .unwrap()
         .iter()
