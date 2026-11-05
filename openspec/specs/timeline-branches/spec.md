@@ -87,9 +87,25 @@ requestId SHALL 在整个 session 内去重，原输入的查询、重复提交�
 - **WHEN** 原 submission 已过期并收尾，调用方从其合法历史点建立分支并显式接纳新 requestId
 - **THEN** 新执行按新接纳时刻计算有限期限与预算，原过期状态、调用计数和已知 usage 保留
 
+### Requirement: 当前分支的会话摘要
+
+interactive/workflow 的会话摘要 SHALL 返回 `branch` 与布尔 `active`：已有已提交 current 时，`branch` 为真实 `{branchId,head}`；尚未首次接纳且未创建 timeline/current 时为 null，不因读取而创建占位分支。`status` 与 `active` SHALL 只从该分支自己接纳的输入及其主 turn 派生，不把继承前缀的输入或终态当作新分支的执行结果。没有本分支输入时 SHALL 返回 `status:open`、`active:false`；本分支存在排队、已接纳且未终结的输入，或 running/blocked 的主 turn 时，`active` SHALL 为 true，全部终结后为 false。摘要读取不接纳、恢复或推进执行，不持久保存另一份 branch/status/active 状态。generation/loop 的既有摘要保持原形状。
+
+#### Scenario: 空新分支读取摘要
+- **WHEN** A 已完成，调用方从 A 的安全点建立 B，但 B 尚未接纳新输入
+- **THEN** 摘要返回 B 的 branch/head、open 与 active:false，A 的原 Submission 仍返回原终态
+
+#### Scenario: 业务终态已提交但本地驱动仍在收尾
+- **WHEN** 取消已保存本分支终态，原工具回调尚未完成本地收尾
+- **THEN** 摘要的 active 为 false；rewind 继续按开放工作与本地收尾判据拒绝，调用方可沿原 whenIdle 等待停稳
+
 ### Requirement: 路径固定的读取与来源授权
 
 历史、工具事实、材料和程序状态 SHALL 按所选分支的可达事实闭包读取，固定分支、逻辑 head 及物理提交上界。继承引用不改变原调查、submission、turn 或 callRef 的归属，不使未继承的兄弟分支事实可用。读取与执行 SHALL 重新检查当前权限及该闭包必需来源，不能使用整文件来源集合替代分支范围，也不能遗漏共享前缀。
+
+rewind SHALL 在当前操作权之外，复核目标 point 固定历史的 read 与原产出资源读取权；interactive 使用目标主 conversation，workflow 使用目标 checkpoint 已采用调查的原历史闭包。操作不得把当前 head 的较晚来源混入目标授权。相同 operationId 的原回执重试也 SHALL 复核该目标当前读取权；授权后在最终提交边界重新核对幂等记录、完整 expectedHead 及开放工作，不能用授权前的 current 覆盖回调期间已提交的结果。
+
+`read_artifact` SHALL 在读取证据字节前确认引用由所选路径、目标 conversation 的实际调用拥有。对可寻址引用，先以原读取参数进行 `read_artifact` 操作读取授权，再以原产出工具的 prepared 参数复核该具体材料的读取权；两项均只携带该产出的声明来源。操作授权不能被产出工具授权替换，产出工具授权也不能被系统工具的空来源替代。操作授权拒绝或不明时不得读取证据；通过后，仅可为构造资源授权解开既有 prepared 参数快照，不向模型交付该快照。产出资源授权拒绝或不明时不读取证据结果正文、不交付请求切片，沿用原拒绝或 blocked 语义；不因共享文件里存在引用而取得兄弟分支材料。
 
 #### Scenario: 兄弟分支包含已撤权材料
 - **WHEN** 只有 A3 之后的 A4 依赖已失权材料，B 在 A3 分叉且不依赖该材料

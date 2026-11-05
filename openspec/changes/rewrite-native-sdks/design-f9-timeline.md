@@ -1,5 +1,7 @@
 # F9 timeline 分支(三语言合同)
 
+> S3 实施时以 [当前接线裁决](design-s3-integration.md) 为准。本文 §七之四的 latest origins / turn 终结批归属是历史候选，已被“保留物理批版本、每个业务批建 node、按祖先 seq 集合还原”取代，不能再据此实施。原节点/分支记录与根共同合同继续有效。
+
 参照 design-f5-tools.md 的成功经验:先锁记录形状与语义,三语言再各自实现,避免各自发明。**本文件是合同,不是实现指南。**
 
 依据:openspec/specs/timeline-branches/spec.md(权威)、docs/design/runtime/16-timeline-branches.md。

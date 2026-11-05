@@ -47,7 +47,7 @@
 
 ### Requirement: 工具事实读取的归属范围
 
-按 callRef 读取已提交工具事实（facts、完整值、附件）SHALL 先核对归属：该调用及其所属 turn 必须属于发起读取的同一 submission 树，包含该 submission 经监督委派产生的后代 conversation；不满足时以不可寻址拒绝，且 SHALL NOT 发起授权问询。跨 submission 的调用即使存在于同一 session 也不构成读取授权。授权描述 SHALL 携带产出工具主体与其声明的材料来源。
+按 callRef 读取已提交工具事实（facts、完整值、附件）SHALL 先核对归属：该调用及其所属 turn 必须属于发起读取的同一 submission 树，包含该 submission 经监督委派产生的后代 conversation；或属于 [timeline 分支](../timeline-branches/spec.md) 明确继承的固定前缀。继承读取保持原调用、turn 与 submission 身份，不使截点之后的兄弟事实可用。不满足时以不可寻址拒绝，且 SHALL NOT 发起授权问询。除此之外，跨 submission 的调用即使存在于同一 session 也不构成读取授权。授权描述 SHALL 携带产出工具主体、原 prepared 参数与其声明的材料来源。
 
 #### Scenario: 读取本树后代 child 的事实
 - **WHEN** 父 submission 的调查或主 turn 读取其委派 child 用配置工具产出的已提交调用

@@ -167,7 +167,7 @@ session 创建 SHALL 先保存初始化，再返回成功；同 channel、同 se
 
 ### Requirement: 消息分页的公开形状
 
-消息分页结果 SHALL 使用统一公开形状:`{messages: [...], nextCursor: <整数或 null>}`,其中 `nextCursor` 恒在、无更多页时为 null;页内消息按物理提交顺序,每条至少含物理下标 `index` 与所属 `turnId`。游标语义为下一页起点的物理下标;越界游标 SHALL 返回空页而非错误。语言实现不得以省略键、别名键或字符串游标表达同一事实。
+消息分页结果 SHALL 使用统一公开形状:`{messages: [...], nextCursor: <不透明字符串或 null>}`,其中 `nextCursor` 恒在、无更多页时为 null;页内消息按物理提交顺序,每条至少含物理下标 `index` 与所属 `turnId`。游标绑定 session、branchId、逻辑 head、物理提交上界及下一物理下标；续读仍使用原快照，不跟随当前分支或新追加。无更多可见消息时返回空页；显式分支/head 与游标绑定冲突、跨 session 复用或游标损坏 SHALL 返回 `invalid-cursor`。语言实现不得以省略键或别名键表达同一事实。纯消息投影函数可继续使用整数下标，公开会话读取由 History 层封装为固定快照游标。
 
 #### Scenario: 末页与续读
 - **WHEN** 读取方以缺省游标读取不足一页的历史,再以返回的 nextCursor 续读
