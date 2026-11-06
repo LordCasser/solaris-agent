@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use super::state::{self, Entry};
 use super::{message, receipts, wait_graph};
+use crate::core::execution::qualification::Qualification;
 use crate::core::tool::{arguments as tool_arguments, receipt};
 use crate::errors::{Error, Result};
 use crate::session::{Session, Submission, Target};
@@ -64,6 +65,7 @@ pub(crate) async fn run(
     call: &Value,
     turn: &str,
     prepared: &Value,
+    qualification: Option<&dyn Qualification>,
 ) -> Result<Option<Value>> {
     let caller = caller_entry(session, target)?;
     let entries = resolve_targets(session, &caller, turn, prepared)?;
@@ -91,7 +93,7 @@ pub(crate) async fn run(
         return Err(Error::deadline());
     }
     // 只有实际挂起才持久接纳原调用；prepared 保留等待意图供冷恢复识别。
-    receipt::open_running(session, call, record, turn, Some(prepared))?;
+    receipt::open_running(session, call, record, turn, Some(prepared), qualification)?;
     match await_targets(session, submission, &entries, deadline).await? {
         Outcome::Completed => Ok(Some(receipt_value(session, &entries, "completed")?)),
         Outcome::Stopped => Ok(None),
@@ -105,11 +107,21 @@ pub(crate) async fn before_round(
     record: &Value,
     target: Target<'_>,
     turn: &str,
+    qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
     if let Some(call_record) = state::suspended_wait(session, target, turn) {
-        resume(session, submission, record, target, turn, &call_record).await?;
+        resume(
+            session,
+            submission,
+            record,
+            target,
+            turn,
+            &call_record,
+            qualification,
+        )
+        .await?;
     }
-    message::consume(session, target, turn)?;
+    message::consume_qualified(session, target, turn, qualification)?;
     Ok(())
 }
 
@@ -121,6 +133,7 @@ async fn resume(
     target: Target<'_>,
     turn: &str,
     call_record: &Value,
+    qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
     let prepared = if call_record["prepared"].is_object() {
         call_record["prepared"].clone()
@@ -147,6 +160,7 @@ async fn resume(
         &prepared,
         &receipt_value(session, &entries, "completed")?,
         &[],
+        qualification,
     )?;
     receipt::close_unstarted_siblings(
         session,

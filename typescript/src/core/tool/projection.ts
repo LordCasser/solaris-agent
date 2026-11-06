@@ -46,8 +46,9 @@ export function boundedText(text: string): string {
     Inline evidence whose projection outgrew the bound materializes that same
     value as an artifact first, so the truncation marker carries a reference
     the model can actually read back instead of a dead marker. */
-export function projectedContent(tool: ToolDefinition, evidence: CallEvidence, value: unknown, artifactsDir: string): string {
+export function projectedContent(tool: ToolDefinition, evidence: CallEvidence, value: unknown, artifactsDir: string, qualify?: () => void): string {
   const base = baseText(tool, value);
+  qualify?.();
   const line = 'artifactRef' in evidence ? artifactLine(evidence) : inlineLine(value, base, artifactsDir);
   const bytes = Buffer.from(base, 'utf8');
   if (bytes.length + Buffer.byteLength(line, 'utf8') <= MODEL_OUTPUT_BYTES) return `${base}${line}`;

@@ -12,7 +12,6 @@ import { ServiceError } from '../../../errors/serviceError.js';
 import type { ModelTool } from '../../../llm/types.js';
 import type { InvestigationEntry } from '../../../records/checkpoint.js';
 import { INVESTIGATION_PREFIX as CHECKPOINT_PREFIX, WORKFLOW_KEY, investigationKey, scopeOf, withInvestigation } from '../../../records/checkpoint.js';
-import type { WorkflowRecord } from '../../../records/checkpoint.js';
 import type { Change } from '../../../storage/journal.js';
 import { newRef } from '../../../util/ids.js';
 import { isJsonObject } from '../../../util/json.js';
@@ -23,7 +22,8 @@ import { admittedCalls, checkPairing, parseMessage } from '../../conversation/co
 import type { TurnOutcome } from '../../conversation/turn.js';
 import type { Caller, DelegationState } from '../../conversation/delegation/state.js';
 import { beforeRound as resumeDelegation } from '../../conversation/delegation/observe.js';
-import { readyToFinish } from '../../conversation/delegation/waitGraph.js';
+import { joinChildren } from '../../conversation/delegation/waitGraph.js';
+import { pendingFor } from '../../conversation/delegation/message.js';
 import { runCoordination } from '../../conversation/delegation/tools.js';
 import { offer } from '../../conversation/delegation/specs.js';
 import type { ToolChain } from '../../tool/batch.js';
@@ -147,6 +147,10 @@ export function coordinationCaller(state: DelegationState, port: WorkflowPort, c
     scope: carrier.conversation.conversationId,
     history: () => carrier.messages,
     live: () => !port.settled() && !state.closing,
+    signal: port.signal,
+    qualify: () => port.qualify(),
+    cleanupTool: (batch, owner) => port.cleanupTool(batch, owner),
+    recordCleanupAttempt: (ref, attempt) => port.recordCleanupAttempt(port.requestId, ref, attempt),
   };
 }
 
@@ -158,7 +162,7 @@ export async function resumeCoordination(port: WorkflowPort, carrier: Investigat
 }
 
 /** The tool chain of one investigation: its own conversation, turn and history. */
-export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (outcome: TurnOutcome) => void): ToolChain {
+export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (outcome: TurnOutcome, extra?: readonly Change[]) => boolean | void): ToolChain {
   const chain: ToolChain = {
     definitions: carrier.definitions,
     registry: port.tools,
@@ -166,6 +170,8 @@ export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (out
     maxConcurrentTools: port.channel.limits.maxConcurrentTools,
     deadlineAt: port.deadline(),
     dispatchOpen: () => !port.settled() && !port.signal.aborted && !(port.delegation?.closing ?? false),
+    qualify: () => port.qualify(),
+    cleanup: batch => port.cleanupTool(batch, { conversationId: carrier.conversation.conversationId, turnId: carrier.conversation.turnId, messages: carrier.messages, adopt: (id, value) => carrier.adopt(id, value) }),
     artifactsDir: artifactsDirOf(port.journalPath),
     records: port.records,
     turnId: carrier.conversation.turnId,
@@ -176,36 +182,44 @@ export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (out
     // artifact ownership resolves against that same committed history.
     artifactMessages: () => carrier.messages,
     authorize: action => port.toolDecision(action.action, action.tool, action.sources),
-    // A call this batch already dispatched happened externally, so its record
-    // and receipt persist even after the input settled: the stop decision
-    // settles the investigation, not the durability of what it produced. A
-    // session close stops every write instead — it keeps the checkpoint as
-    // committed and reopens for an explicit recovery.
-    commit: changes => {
-      if ((port.delegation?.closing ?? false) || (port.signal.aborted && !port.settled())) return;
-      port.append(changes);
-    },
+    // Business facts require the original invocation. A rejected/closed batch
+    // must not report success to coordination and start an uncommitted child;
+    // its dedicated cleanup sink pairs already-admitted external facts instead.
+    commit: changes => port.append(changes),
     settle,
+    completeEnd: async (candidate, extra) => {
+      const state = port.delegation;
+      if (state !== null) {
+        const caller = coordinationCaller(state, port, carrier);
+        // Do not consume material against history that omits the staged end.
+        // The candidate owner pairs it first when a new message defers success.
+        if (pendingFor(state, caller).length === 0) await joinChildren(state, caller);
+      }
+      port.qualify();
+      return settle({ status: 'completed', output: candidate }, extra);
+    },
   };
   const state = port.delegation;
   if (state !== null) {
     const caller = coordinationCaller(state, port, carrier);
     chain.coordination = { run: entry => runCoordination(state, caller, entry) };
-    chain.readyToFinish = () => readyToFinish(state, caller);
   }
   return chain;
 }
 
 /** The creation batch of one investigation: its active checkpoint entry and its opening messages. */
-function creationChanges(checkpoint: WorkflowRecord, key: string, binding: WorkflowBinding, conversation: InvestigationConversation, material: string, requestId: string): Change[] {
+function creationChanges(port: WorkflowPort, key: string, binding: WorkflowBinding, conversation: InvestigationConversation, material: string): Change[] {
   const system = prefixText(binding.configuration.instructions);
   const entry: InvestigationEntry = { conversationKey: conversation.key, status: 'active' };
-  return [
+  // Timestamp callbacks can open a sibling. Read the checkpoint only after
+  // both opening messages have been staged, so its entry survives this batch.
+  const changes: Change[] = [
     { id: conversation.key, value: conversation },
-    appendChange(conversation, 0, { role: 'system', content: system }, requestId),
-    appendChange(conversation, 1, { role: 'user', content: material }, requestId, conversation.turnId),
-    { id: WORKFLOW_KEY, value: withInvestigation(checkpoint, key, entry) },
+    appendChange(conversation, 0, { role: 'system', content: system }, port.requestId),
+    appendChange(conversation, 1, { role: 'user', content: material }, port.requestId, conversation.turnId),
   ];
+  changes.push({ id: WORKFLOW_KEY, value: withInvestigation(port.record(), key, entry) });
+  return changes;
 }
 
 /** Build one fresh investigation carrier together with its creation batch.
@@ -221,7 +235,7 @@ export function openInvestigation(port: WorkflowPort, binding: WorkflowBinding, 
     configuration: binding.configuration.name,
   };
   const carrier = new Investigation(key, binding, conversation, [], lockedTools(port, binding));
-  return { carrier, changes: creationChanges(port.record(), key, binding, conversation, material, port.requestId) };
+  return { carrier, changes: creationChanges(port, key, binding, conversation, material) };
 }
 
 /** Rebuild one investigation carrier from its replayed conversation record. */

@@ -621,7 +621,11 @@ class OpenWorkTests(TimelineCommandTestCase):
          {"unpaired_calls": 1}),
         ("在途模型调用",
          {"input:r7": {"requestId": "r7", "status": "accepted", "content": "hi"},
-          "attempt:a1": {"status": "pending"}},
+          "request:r7": {"requestRef": "r7", "origin": "interactive-turn",
+                         "purpose": "answer", "model": "prov/text",
+                         "owner": {"submissionId": "r7"}},
+          "attempt:r7:1": {"requestRef": "r7", "number": 1,
+                            "status": "pending"}},
          {"unsettled_inputs": 1, "unpaired_calls": 1}),
         ("未收尾 child",
          {"conversation:child:t1:k": {"status": "working"}},
@@ -694,7 +698,14 @@ class OpenWorkTests(TimelineCommandTestCase):
         is already saved. It must not keep the timeline busy forever: the
         contract has the caller stop first and rewind afterwards.
         """
-        session = self._busy({"attempt:a1": {"status": "pending"}})
+        session = self._busy({
+            "input:r1": {"requestId": "r1", "status": "completed", "content": "hi"},
+            "request:r1": {"requestRef": "r1", "origin": "interactive-turn",
+                           "purpose": "answer", "model": "prov/text",
+                           "owner": {"submissionId": "r1"}},
+            "attempt:r1:1": {"requestRef": "r1", "number": 1,
+                              "status": "pending"},
+        })
         self.assertEqual(branches.open_work(session)["unpaired_calls"], 0)
         receipt = session.rewind(operation_id="op1", point_id="pn4",
                                  expected_head=self._head(session))
@@ -706,8 +717,12 @@ class OpenWorkTests(TimelineCommandTestCase):
             "input:r2": {"requestId": "r2", "status": "discarded", "code": "failed",
                          "content": "hi"},
             "input:r3": {"requestId": "r3", "status": "cancelled", "content": "hi"},
+            "request:r3": {"requestRef": "r3", "origin": "interactive-turn",
+                           "purpose": "answer", "model": "prov/text",
+                           "owner": {"submissionId": "r3"}},
             "call:x1": {"callRef": "x1", "status": "succeeded", "turnId": "t1"},
-            "attempt:a1": {"status": "failed"},
+            "attempt:r3:1": {"requestRef": "r3", "number": 1,
+                              "status": "failed"},
             "conversation:child:t1:k": {"status": "completed"},
             "inbox:m1": {"delivery": "consumed", "messageId": "m1"},
             "loop": {"anchorAt": "2026-01-01T00:00:00+00:00", "intervalMs": 3600000,
@@ -770,6 +785,16 @@ class OpenWorkTests(TimelineCommandTestCase):
         await asyncio.wait_for(pending.started.wait(), 1)
         saved_points = _ids(session.safe_points())
         until = session.safe_points()["untilCommit"]
+        [attempt_key] = [key for key in session.journal.records
+                         if key.startswith("attempt:")]
+        original_attempt = dict(session.journal.records[attempt_key])
+        input_before = dict(session.journal.records["input:r1"])
+        turn_key = "turn:" + input_before["turnId"]
+        turn_before = dict(session.journal.records[turn_key])
+        points_before = {key for key in session.journal.records
+                         if key.startswith("point:")}
+        calls_before = pending.calls
+        before_close = self._lines(session)
         closing = asyncio.create_task(session.close())
         await asyncio.sleep(0.01)
         self.assertEqual(_ids(session.safe_points()), saved_points,
@@ -779,11 +804,47 @@ class OpenWorkTests(TimelineCommandTestCase):
                                 operation_id="op1", point_id=saved_points[-1],
                                 expected_head=self._head(session))
         self.assertEqual(self._lines(session), committed, "忙时拒绝不写日志")
-        self.assertEqual(session.safe_points()["untilCommit"], until,
-                         "关闭不新增提交")
         pending.release.set()
         await asyncio.wait_for(closing, 5)
         self.server = None
+        closed = self._lines(session)
+        self.assertEqual(len(closed), len(before_close) + 1,
+                         "关闭产生一次原 attempt 结算提交")
+        closing_row = closed[-1]
+        self.assertEqual(closing_row["seq"], until + 1)
+        changes = closing_row["changes"]
+        by_prefix = {}
+        for change in changes:
+            by_prefix.setdefault(change["id"].split(":", 1)[0], []).append(change)
+        self.assertEqual({prefix: len(rows) for prefix, rows in by_prefix.items()},
+                         {"attempt": 1, "node": 1, "branch": 1, "current": 1})
+        [attempt_change] = by_prefix["attempt"]
+        self.assertEqual(attempt_change["id"], attempt_key)
+        settled_attempt = attempt_change["value"]
+        self.assertEqual(settled_attempt,
+                         {**original_attempt, "status": "failed",
+                          "error": {"code": "stop-unknown"},
+                          "finishedAt": settled_attempt["finishedAt"]})
+        for field in ("requestRef", "number", "startedAt", "usage", "finalFields"):
+            if field in original_attempt:
+                self.assertEqual(settled_attempt.get(field), original_attempt[field])
+        [node_change] = by_prefix["node"]
+        [branch_change] = by_prefix["branch"]
+        [current_change] = by_prefix["current"]
+        self.assertEqual(node_change["value"]["seq"], closing_row["seq"])
+        self.assertEqual(branch_change["value"]["head"], node_change["value"]["nodeId"])
+        self.assertEqual(branch_change["value"]["createdSeq"], 1)
+        self.assertEqual(current_change["value"]["head"], node_change["value"]["nodeId"])
+        self.assertEqual(current_change["value"]["branchId"],
+                         branch_change["value"]["branchId"])
+        self.assertEqual({key for key in session.journal.records
+                          if key.startswith("point:")}, points_before,
+                         "关闭结算不新增安全点")
+        self.assertEqual(session.journal.records["input:r1"], input_before)
+        self.assertEqual(session.journal.records[turn_key], turn_before)
+        self.assertEqual(pending.calls, calls_before, "关闭结算不重新派发")
+        self.assertEqual(_ids(session.safe_points()), saved_points)
+        self.assertEqual(session.safe_points()["untilCommit"], until + 1)
 
     async def test_closing_alone_withholds_the_points(self):
         """Close is not a fold boundary even when every business fact is closed.

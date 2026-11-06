@@ -486,8 +486,42 @@ async fn workflow_points_require_initial_or_explicit_save_after_auxiliary_work_s
         tokio::spawn(async move { ctx.investigate("k", "probe", None).await })
     };
     investigation_gate.started().await;
-    ctx.save(json!({"phase": "investigation-pending"})).unwrap();
-    assert_eq!(points(&rows(directory.path(), "flow", &id)).len(), 2);
+    let journal_path = directory.path().join("flow").join(format!("{id}.jsonl"));
+    let rows_before_pending_save = rows(directory.path(), "flow", &id);
+    let bytes_before_pending_save = std::fs::read(&journal_path).unwrap();
+    let page_before_pending_save = session.safe_points(None, None, None).unwrap();
+    let points_before_pending_save: Vec<_> = points(&rows_before_pending_save)
+        .into_iter()
+        .cloned()
+        .collect();
+    let records_before_pending_save = records(&rows_before_pending_save);
+    let checkpoint_before_pending_save = records_before_pending_save["workflow"].clone();
+    let current_before_pending_save = records_before_pending_save["current"].clone();
+    let branch_id_before_pending_save = current_before_pending_save["branchId"].as_str().unwrap();
+    let branch_before_pending_save = records_before_pending_save
+        [&format!("branch:{branch_id_before_pending_save}")]
+        .clone();
+    let pending_save_error = ctx.save(json!({"phase": "investigation-pending"})).unwrap_err();
+    assert_eq!(pending_save_error.code, "invalid-workflow-call");
+    assert_eq!(pending_save_error.status, 409);
+    assert_eq!(rows(directory.path(), "flow", &id), rows_before_pending_save);
+    assert_eq!(std::fs::read(&journal_path).unwrap(), bytes_before_pending_save);
+    assert_eq!(session.safe_points(None, None, None).unwrap(), page_before_pending_save);
+    let rows_after_pending_save = rows(directory.path(), "flow", &id);
+    let records_after_pending_save = records(&rows_after_pending_save);
+    assert_eq!(
+        records_after_pending_save["workflow"],
+        checkpoint_before_pending_save
+    );
+    assert_eq!(
+        points(&rows_after_pending_save),
+        points_before_pending_save.iter().collect::<Vec<_>>()
+    );
+    assert_eq!(records_after_pending_save["current"], current_before_pending_save);
+    assert_eq!(
+        records_after_pending_save[&format!("branch:{branch_id_before_pending_save}")],
+        branch_before_pending_save
+    );
     investigation_gate.release.notify_one();
     let candidate = tokio::time::timeout(WAIT, investigation)
         .await

@@ -14,6 +14,7 @@ import type { AttemptRecord } from '../../model/attempt.js';
 import type { FrozenRequest } from '../../model/request.js';
 import type { CallRecord } from '../../tool/records.js';
 import type { Investigation } from './investigation.js';
+import type { ToolCleanup, ToolCleanupOwner } from '../../tool/batch.js';
 import type { ContextHistory } from '../compaction.js';
 
 /** A channel whose work runs as workflow rounds: a workflow or one loop round. */
@@ -34,6 +35,13 @@ export type WorkflowPort = {
   readonly records: ReadonlyMap<string, unknown>;
   /** Cooperative cancellation of the admitted input. */
   readonly signal: AbortSignal;
+  /** Pure current input/session eligibility, separate from authorization. */
+  qualify(): void;
+  /** Existing Session stopping bound for the original input. */
+  stopWait(): number;
+  /** Close only this original batch's admitted positions after revocation. */
+  cleanupTool(batch: ToolCleanup, owner: ToolCleanupOwner): void;
+  recordCleanupAttempt(requestId: string, ref: string, attempt: AttemptRecord): boolean;
   /** Fixed original history and its adopted model projection, captured once. */
   readContext(conversationKey: string): ContextHistory;
   appendContext(changes: readonly Change[]): boolean;
@@ -42,8 +50,8 @@ export type WorkflowPort = {
   record(): WorkflowRecord;
   /** Append one auxiliary batch and mirror it into the live projections. */
   append(changes: readonly Change[]): void;
-  /** Commit an explicit phase save at its qualified checkpoint boundary. */
-  save(record: WorkflowRecord): void;
+  /** Qualify at the final append, then derive the save from the latest checkpoint. */
+  save(revise: (latest: WorkflowRecord) => WorkflowRecord, qualify: () => void): void;
   /** Resolve one configuration name to its frozen runtime binding. */
   binding(name: unknown): WorkflowBinding;
   /** The live carrier of one still-active investigation, if any. */
@@ -71,7 +79,7 @@ export type WorkflowPort = {
   /** Commit a direct request's attempt result and its stable-key cache as one fact. */
   commitSample(requestRef: string, attempt: AttemptRecord, record: WorkflowRecord): void;
   persistRequest(ref: string, record: FrozenRequest): void;
-  complete(output: unknown): void;
+  complete(output: unknown, qualify: () => void): void;
   fail(code: string): void;
   block(code: string): void;
 };

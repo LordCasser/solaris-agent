@@ -8,7 +8,7 @@ from ..core.conversation.delegation import child as delegation_child
 from ..core.conversation.delegation import state as delegation_state
 from ..core.execution import run_generation, run_loop, run_turn, run_workflow
 from ..core.model import stopped_unknown_attempt
-from ..core.surface import session_view, submission_view
+from ..core.surface import session_view, snapshot, submission_view
 from ..core.tool import end as system_end
 from ..core.tool import receipt as tool_receipt
 from ..errors import ServiceError
@@ -303,8 +303,14 @@ class Session:
         """The loop schedule revision that ends future triggers."""
         return loop_session.stop_changes(self)
 
-    def commit_workflow(self, changed) -> None:
-        """Commit an explicit save and request its qualified checkpoint point."""
+    def commit_workflow(self, revise, *, qualify) -> None:
+        """Qualify a save, then derive it from the latest committed checkpoint.
+
+        The Context's internal builder captures only an already cloned JSON
+        value, so deriving it after qualification cannot reenter host code.
+        """
+        qualify()
+        changed = revise(self._workflow)
         batch = [{"id": checkpoint.WORKFLOW_KEY, "value": changed}]
         self.append(batch, point_kind="workflow-checkpoint")
         self.apply_batch(batch)
@@ -502,10 +508,19 @@ class Session:
             if isinstance(error, (KeyboardInterrupt, SystemExit)):
                 raise
 
-    def complete_input(self, submission, record, output) -> None:
-        """Persist the completed terminal record and publish the result."""
+    def workflow_child_tasks(self, record) -> list:
+        """Existing descendant tasks owned by this original workflow input."""
+        return [child.task for child in self._children.values()
+                if child.request_id == record["requestId"] and child.task is not None]
+
+    def workflow_stop_wait(self, record) -> float:
+        """Give the invocation driver the original bounded stop policy."""
+        return stop_wait(record)
+
+    def complete_input(self, submission, record, output, *, qualify=None) -> None:
+        """Stage success, then qualify after the terminal and schedule clocks."""
         self._publish(submission, {**record, "status": "completed", "output": output,
-                                   "completedAt": now()})
+                                   "completedAt": now()}, qualify=qualify)
 
     def claim_steer(self, record, *, extra=None) -> bool:
         """Claim pending input, pairing a deferred end before its new messages."""
@@ -630,32 +645,41 @@ class Session:
         return {**turn, "status": "cancelled",
                 "endedAt": stop.get("requestedAt") or now()}
 
-    def _pending_attempt(self) -> tuple[str, dict] | None:
-        """The latest attempt record while it still has no observed outcome."""
-        for key in reversed(self.journal.records):
-            if not key.startswith(ATTEMPT_PREFIX):
+    def _pending_attempts(self, request_id=None) -> list[tuple[str, dict]]:
+        """Pending authoritative attempts owned by one input or this session."""
+        records = self.journal.records
+        requests = snapshot.requests(records)
+        pending = []
+        for reference, attempts in snapshot.attempts(records).items():
+            request = requests.get(reference)
+            if request is None:
+                raise snapshot.corrupt()
+            owner = snapshot.owner(requests, request)
+            if request_id is not None and owner["submissionId"] != request_id:
                 continue
-            value = self.journal.records[key]
-            if isinstance(value, dict) and value.get("status") == "pending":
-                return key, value
-            return None
-        return None
+            for attempt in attempts:
+                if attempt.get("status") != "pending":
+                    continue
+                number = attempt["number"]
+                suffixed_key = attempt_key(reference, attempt)
+                key = (suffixed_key if suffixed_key in records
+                       else ATTEMPT_PREFIX + reference)
+                pending.append((key, attempt))
+        return pending
 
-    def record_stop_unknown(self) -> None:
-        """Record that an abandoned attempt never confirmed its stop.
+    def record_stop_unknown(self, request_id=None) -> None:
+        """Batch-settle pending attempts belonging to a stopped input.
 
-        `cancel()` / `close()` stop waiting once their bound expires, so the
-        model call that ignored cancellation must not stay `pending` forever:
-        the input keeps its saved decision (or recoverable checkpoint), and
-        only the attempt's outcome is recorded as unknown.
+        With no input id, settle every pending request owned by this session,
+        as used by close. Request attribution comes from each frozen request;
+        no execution class or neighboring input is inferred.
         """
-        pending = self._pending_attempt()
-        if pending is None:
-            return
-        key, attempt = pending
-        self.append([{"id": key, "value": stopped_unknown_attempt(attempt)}])
+        changes = [{"id": key, "value": stopped_unknown_attempt(attempt)}
+                   for key, attempt in self._pending_attempts(request_id)]
+        if changes:
+            self.append(changes)
 
-    def _publish(self, submission, changed) -> None:
+    def _publish(self, submission, changed, *, qualify=None) -> None:
         """Commit one input record unless a terminal already won.
 
         A saved stop decision addresses its own input, so an input left
@@ -665,10 +689,14 @@ class Session:
         """
         current = self._inputs.get(changed["requestId"])
         if current is not None and current["status"] in SETTLED:
+            if qualify is not None:
+                qualify()
             return
         changed = self.stopped_terminal(changed) or changed
         batch = [{"id": "input:" + changed["requestId"], "value": changed}]
         batch.extend(self.loop_terminal(changed))
+        if qualify is not None:
+            qualify()
         self.append(batch)
         self.apply_batch(batch)
         submission.finish(submission_view(changed))
@@ -688,16 +716,11 @@ class Session:
             scope=scope, queue=queue, branch_id=branch_id)
 
     async def _settle_stop(self, record, stopped) -> None:
-        """Wait for the abandoned driving task, then promote the preserved head.
+        """Wait for the abandoned driver, then promote the preserved head.
 
-        The wait is bounded, so a provider that ignores cancellation cannot
-        block the caller: its attempt is recorded as stop-unknown instead.
-        Promotion comes last and unguarded — with `queue=discard` the queue is
-        already empty, so it is a no-op. Its order is load-bearing: the
-        stop-unknown decision looks at the single latest attempt key, so a
-        promoted head that registered its own attempt first would make that
-        scan answer "nothing abandoned" and leave the stopped attempt pending
-        forever.
+        If the bounded wait expires, settle every pending request frozen for
+        the canonical input in one journal batch. Promotion comes last so a
+        newly started turn's requests cannot enter that settlement.
         """
         if self.interactive:
             record = steer.canonical_record(self, record)
@@ -706,7 +729,7 @@ class Session:
         submission.finish(self.result_view(stopped))
         submission.cancel()
         if not await submission.join(stop_wait(self.effective_record(record))):
-            self.record_stop_unknown()
+            self.record_stop_unknown(record["requestId"])
         interactive.pump(self)
 
     async def when_idle(self) -> None:
@@ -796,8 +819,8 @@ class Session:
             for request_id, submission in self._submissions.items():
                 if await submission.join(stop_wait(self._inputs.get(request_id) or {})):
                     continue
-                self.record_stop_unknown()
                 submission.finish({"status": "failed", "code": "stop-unknown"})
+            self.record_stop_unknown()
         finally:
             # 收尾期间结算的轮次可能又装上新定时器:关日志前再撤一次。
             loop_session.cancel_timer(self)

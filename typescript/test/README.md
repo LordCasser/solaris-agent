@@ -4,6 +4,13 @@ node:test 测试目录。策略:每特性一个最小测试文件(F1 → generat
 
 ## 文件
 
+- `parallel-investigations.test.ts` — S7 同 key 在途唯一、workflow/loop K2/K4 重叠与逆序完成、独立身份与兄弟候选保留、创建/候选真实 Journal 拒写、时钟与缓存来源授权重入。
+- `investigation-end-atomic.test.ts` — S7 调查 standalone end 的事实、回执与候选同批；真实整批拒写零采用，取消/关闭/原期限优先，委派 join 前及等待中材料到达后先配齐 end 再消费，消息下标连续。
+- `parallel-attempt-stop.test.ts` — S7 原 input 全部 pending attempt 结算；公开双调查 cancel/close 后身份与 stop-unknown 保留，迟到零覆盖、冷开旧 ID 只读；owner/summary/settled 隔离及真实 Journal 汇总行上限拒写零部分结算。
+- `investigation-recovery-budget.test.ts` — S7 root/loop 与 continuation 按原 input/scoped key 累计真实 attempts 和各 answer turn 的 calls；pending、stop-unknown、mixed-key 身份去重，close/cold/显式 recover 不刷新额度，兄弟候选复用且消耗互不串入。
+- `workflow-invocation.test.ts` — S7 原 invocation 的 abort／有限回收、实际数量2/4并发、旧phase迟到与宿主回调重入；safe原批首次声明及停止配对、原argumentsRef／preparedRef快照保留与真实整批拒写、summary／ask／child与孙级等待退出、创建回执时钟撤销零幽灵载体及冷开零执行。
+- `workflow-phase-gate.test.ts` — S7 save/finish 在调查在途时拒绝；授权、输出校验、JSON clone 与最终时钟回调后于 append 复查资格，从最新 checkpoint 派生 saved，拒写不设 changed、不采用业务成功。
+
 - `generation.test.ts` — F1 generation 最小闭环 8 项:完成态输出与 JSONL(逐行 parse、seq 连续、request/attempt 记录;P1-3 起 attempt 为 pending→succeeded 两条且 startedAt 贯穿)、声明期拒绝工具配置、requestId 幂等(协议只调用一次)、ModelError 失败与 failed attempt 记录(pending→failed)、第二输入 input-limit 409、sessionId 幂等、截断/工具调用失败路径、readOutput 缺省原文与 invalid-output/ServiceError 透传。临时数据目录用 `mkdtempSync` 并在 `t.after` 清理。
 - `recovery.test.ts` — F2 持久化与恢复 5 项(对齐 python/tests/test_recovery.py):已完成 input 重启后同 ID 返回原结果不重跑、未终态 input 经 recover 以 result-unknown 失败落盘且幂等、残缺尾行重开时截断修复、中间坏行 corrupt-session 503 且不改文件、双 server 同卷 volume-already-open 409(storage-owner 约束)。F3 后 `server.close()` 为 async,测试统一 `await`。
 - `cancel.test.ts` — F3 错误与停止 13 项(对齐 python/tests/test_cancel.py):在途 attempt 被 cancel 且吞掉取消的迟到结果不覆盖 cancelled(stop 记录含 requestId;弃流 attempt 落 pending→stop-unknown,迟到结果不得补成 succeeded)、模型结果先提交时 cancel 返回 completed、`limits.timeoutMs` 等待到期落 failed/deadline(含 failed attempt 原因与 deadlineAt)、派发前到期不派发模型、authorize 不明→blocked(`wait()` 返回 blocked)与明确拒绝→failed/forbidden 的区分、blocked 仍可取消、close 有界等待且只留可恢复检查点(attempt 落 stop-unknown、waiter 以 failed/stop-unknown 释放、无 stop 记录);另加固:无输入时 cancel 返回 nothing-to-cancel 409、忽略 abort 的 provider 不能拖住 cancel(stop-unknown 落盘)、已保存停止决定不被后续授权恢复覆盖、已取消 input 重启后保持 cancelled 且不重跑、`limits.timeoutMs` 非正整数拒绝(invalid-limits)。

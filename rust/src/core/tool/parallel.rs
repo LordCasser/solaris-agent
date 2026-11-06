@@ -33,7 +33,7 @@ pub(super) async fn run(
         .unwrap_or(usize::MAX);
     let mut offset = 0;
     while offset < calls.len() {
-        if !dispatch_allowed(session, submission, record)? {
+        if !dispatch_allowed(session, submission, record, batch)? {
             return Ok(batch::Flow::Stopped);
         }
         if barrier(&calls[offset]) {
@@ -87,12 +87,12 @@ async fn run_group(
 ) -> Result<batch::Flow> {
     let mut prepared = Vec::with_capacity(calls.len());
     for call in calls {
-        if !dispatch_allowed(session, submission, record)? {
+        if !dispatch_allowed(session, submission, record, batch)? {
             return Ok(batch::Flow::Stopped);
         }
         let entry = prepare(session, batch, call);
         // 授权/parse 回调可能同步取消输入；已保存的停止决定优先。
-        if !dispatch_allowed(session, submission, record)? {
+        if !dispatch_allowed(session, submission, record, batch)? {
             return Ok(batch::Flow::Stopped);
         }
         match entry? {
@@ -152,6 +152,7 @@ async fn run_group(
         &submission.request_id,
         record["deadlineAt"].as_str(),
         &ready,
+        batch.qualification.as_deref(),
     )? {
         return Ok(batch::Flow::Stopped);
     }
@@ -161,7 +162,7 @@ async fn run_group(
         let Prepared::Ready(definition, value) = entry else {
             return Ok(None);
         };
-        if !dispatch_allowed(session, submission, record)? {
+        if !dispatch_allowed(session, submission, record, batch)? {
             return Ok(None);
         }
         let context =
@@ -170,15 +171,16 @@ async fn run_group(
     });
     let outcomes: Vec<Result<Option<Result<Value>>>> = tokio::select! {
         biased;
+        () = crate::core::execution::qualification::cancelled(batch.qualification.as_deref()) => return Ok(batch::Flow::Stopped),
         () = submission.cancelled() => return Ok(batch::Flow::Stopped),
         _ = expire(record["deadlineAt"].as_str()) => return Err(Error::deadline()),
         outcomes = join_all(waits) => outcomes,
     };
-    if !dispatch_allowed(session, submission, record)? {
+    if !dispatch_allowed(session, submission, record, batch)? {
         return Ok(batch::Flow::Stopped);
     }
     for ((call, entry), outcome) in calls.iter().zip(&prepared).zip(outcomes) {
-        if !dispatch_allowed(session, submission, record)? {
+        if !dispatch_allowed(session, submission, record, batch)? {
             return Ok(batch::Flow::Stopped);
         }
         match entry {
@@ -220,6 +222,7 @@ fn prepare(session: &Session, batch: &batch::Batch<'_>, call: &Value) -> Result<
     if batch::over_stored_limit(&value) {
         return Ok(Prepared::Rejected("tool-arguments-too-large".into(), None));
     }
+    crate::core::execution::qualification::check(session, batch.qualification.as_deref())?;
     let tool = json!({"name": name, "arguments": value});
     match dispatch::authorize(session, "execute", tool, &definition.sources) {
         Ok(()) => Ok(Prepared::Ready(Arc::clone(definition), value)),
@@ -230,7 +233,13 @@ fn prepare(session: &Session, batch: &batch::Batch<'_>, call: &Value) -> Result<
 }
 
 /// 沿用输入的原期限；不创建组级期限或第二停止所有者。
-fn dispatch_allowed(session: &Session, submission: &Submission, record: &Value) -> Result<bool> {
+fn dispatch_allowed(
+    session: &Session,
+    submission: &Submission,
+    record: &Value,
+    batch: &batch::Batch<'_>,
+) -> Result<bool> {
+    crate::core::execution::qualification::check(session, batch.qualification.as_deref())?;
     if session.closing() || session.input_settled(&submission.request_id) {
         return Ok(false);
     }

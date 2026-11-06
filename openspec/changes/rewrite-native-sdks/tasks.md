@@ -2,6 +2,24 @@
 
 按 proposal 特性队列推进;每项含三语言子项,Python 先行。
 
+## S7 同阶段并行调查（2026-11-06，已验收）
+
+S5 已独立提交 `68c71e6`。本阶段把宿主原生组合不同 key 的 investigate 正式纳入合同，不新增launch、调度器或调查并发配置；具体所有者与内部约定见[设计](design-s7-investigations.md)。首次正式发布前包/schema仍0.1.0。
+
+- [x] 单 key 在途唯一与多 key 外部等待重叠：Context原invocation登记/释放，候选从最新checkpoint合并自身key，真实拒写零幽灵carrier。Python 8项+4subtests、TS7项、Rust8项及各自相邻回归通过，父代已核实际diff。
+- [x] TypeScript调查完成原子批：原共享end先配对再settle的路径已将待提交facts交原调查完成者，与候选同批；9项新场景及共享主/child/end/steer定向通过（总68），父代已验收。
+- [x] 全收尾阶段门：save/finish在调查在途时拒绝，最后宿主回调后重查；Rust与登记使用统一gate→SessionState锁序。Python 57项/35subtests及generation7项、TS93项（新37项）、Rust68项通过；save最终资格后从latest纯派生，TS成功收尾的调查失败条目合并保留回调内saved，真实拒写零采用。
+- [x] invocation结束撤销：正常提前返回、异常、停止、close与期限先关闭原资格，再由原driver有限收尾；直接sample、调查、summary、工具及创建链child／孙级消费原不可替换资格，冷恢复不带旧token。Python188项／74子例、TS192项、Rust165项相邻回归通过；后续局部修正含入最终全量。
+- [x] 多pending停止记账：按原input及requestRef/attempt身份结算全部在途项，不被更新的已完成兄弟遮蔽，不误标其他turn或loop轮。三语言真实双调查cancel/close、冷开、Journal拒写及相邻回归通过；Py80项+8subtests、TS27项、Rust3模块+2入口+35相邻，父代已验收。Py/TS沿既有权威混键规则保留身份。
+- [x] 恢复额度：原submissionId+scoped key的answer attempts及其turn工具调用累计，root/loop/continuation不刷新；Python16项+10subtests、TS26项、Rust13项定向已过并验收。Rust原共享选择解析身份，错误沿Result传播，工具计原answer turns与current turn并集。
+- [x] Rust原attempt身份复核修正：独立静态审查与父代核对发现停止选择漏掉legacy键，原预算prefix又漏计或串计相近request ref；停止／额度现共用select_attempts，suffixed始终优先、冲突terminal报corrupt-session，原key／计量保持。6项停止模块+30项相邻入口及13项额度回归通过，父代验收。
+- [x] 独立审查及修复：Luna静态核三语言原资格、提交与child链，先前独立审查发现Rust旧attempt遗漏并由父代复核；TS safe撤销清理重复内联大参数已改为派发前固定原argumentsRef／preparedRef，72项定向通过，原审查者复核关闭。父代发现Python child在拒写前登记会留下ghost并掩盖原错误，改为append成功后登记／完整镜像／启动，40项／14子例通过，另一Luna限定复核无阻断。审查均未独立执行全量或外推全库。
+- [x] 三语言最终全量：Python **648 passed／573 subtests**，TypeScript **647 passed**，Rust **583 passed（228单元+355集成）**。Python timeline合成attempt补冻结请求身份，close只允许原attempt结算及时间线head一批；TS两项故障Journal旧close成功预期改为传播storage-failed并检查资源释放；Rust timeline调查在途save旧成功预期改为409及完整零提交。原direct request对照与后续安全点保持。Rust过期summary仅最终资格失败时保原pending由Session结算，不覆盖关闭前已提交成功。根12项spec、三语言各1项native spec、change及diff检查通过，62个受影响代码文件均有模块README条目。
+- [x] 实际0.1.0 wheel、tarball、crate在 `/tmp/solaris-s7-consumers.oliE1wXz/` 源码外仅经公开包入口消费：alpha／beta外部等待重叠、beta先交付，重复alpha与调查在途save／finish拒绝，最终按原调用顺序交付两个候选；每语言热执行2次模型、cold旧ID0次。101个Python运行源码／提示资产、172个TS编译JS／声明／提示资产、107个Rust源码文件与冻结候选逐字匹配，SHA-256见 `artifact-audit.json`；使用的最终产物在 `artifacts/{python-final,typescript-final,rust-final}/`，早期候选不作为完成证据。
+- [x] 文档、共同合同与语言约束已同步，S7独立提交保存，不纳入演示文档或用户临时构建目录。受控protocol与真实Journal／本地分发验证不代表外部模型或MCP联调；未registry发布或版本递增。
+
+最终wheel SHA-256 `233ef879d15e693078ac66aa2080f0a98d24adaab279edc8f588043ff4a2a99e`，tarball `c2d47e9aaefd44768c61daf98162ac0e08e69d2315f733957cac04f9023e7b37`，crate `1c36e507d58199a7936a9df9bf3b9bd926589544a5143e2f923740e7d11a22bc`。最终全量日志对应任务 `01a1af51-65d8-7783-aacf-685981ab778e`（Python）、`01a1af4c-61fd-7113-936f-a066de78f17e`（TS）、`01a1af4b-276b-79c0-bdb8-2f74e2d38fdf`（Rust）；源码外消费为 `01a1af52-5492-77e1-9d5c-56f4e9150479`。Rust专用target在验证后清理，工作区既有target、锁文件与全局缓存保留。
+
 ## S5 steer/inject（2026-11-06，已验收）
 
 用户要求完成S5/S7并每阶段提交。S5落实已裁定的无目标turn steer：输入接纳、主step纳入、终态退化三个独立行为逐项实现，合同与所有者见[设计](design-s5-steer.md)。inject是内部纳入动作，不新增公开同义API。三语言需完成真实入口、停止/恢复与拒写、最终全量、实际分发消费和独立审查后提交。

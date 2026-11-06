@@ -27,6 +27,8 @@ import { runToolBatch } from '../../tool/batch.js';
 import { countTurnCalls } from '../../tool/records.js';
 import type { ToolChain } from '../../tool/batch.js';
 import { cancelledAttempt, dispatchAttempt } from '../../execution/dispatch.js';
+import type { ToolCleanup } from '../../tool/batch.js';
+import type { AttemptRecord } from '../../model/attempt.js';
 import { END_FEEDBACK, END_OBLIGATION } from '../../tool/end.js';
 import { effectiveTools, lockedEndTool, modelTools } from '../../tool/registry.js';
 import { artifactsDirOf } from '../../tool/evidence.js';
@@ -77,12 +79,24 @@ export class Child {
   /** The detached driving promise; never rejected, always parked or done. */
   drive: Promise<void> | null = null;
 
-  constructor(private readonly state: DelegationState, record: ChildRecord, readonly binding: WorkflowBinding) {
+  constructor(private readonly state: DelegationState, record: ChildRecord, readonly binding: WorkflowBinding, private readonly lifecycle?: Pick<Caller, 'signal' | 'qualify' | 'cleanupTool' | 'recordCleanupAttempt'>) {
     this.record = record;
     const base = effectiveTools(binding.configuration.tools, state.port.registry, lockedEndTool(binding.configuration.end as Record<string, unknown>));
     for (const tool of offer(state.maxGeneration, record.generation)) base.set(tool.name, tool);
     this.definitions = base;
     this.modelTools = modelTools(base);
+  }
+
+  get signal(): AbortSignal { return this.lifecycle?.signal ?? this.state.port.signalFor(this.record.requestId); }
+  qualify(): void { this.lifecycle?.qualify?.(); }
+  get invocationBound(): boolean { return this.lifecycle !== undefined; }
+  cleanup(batch: ToolCleanup): void {
+    this.lifecycle?.cleanupTool?.(batch, { conversationId: this.record.conversationId, turnId: this.record.turnId, messages: this.messages, adopt: (_id, value) => this.adoptMessage(parseMessage(value)) });
+  }
+  recordAttempt(ref: string, attempt: AttemptRecord): boolean {
+    if (this.signal.aborted && attempt.status === 'failed') return this.lifecycle?.recordCleanupAttempt?.(ref, attempt) ?? this.state.port.recordAttempt(this.record.requestId, ref, attempt);
+    this.qualify();
+    return this.state.port.recordAttempt(this.record.requestId, ref, attempt);
   }
 
   /** The index entry of this child inside the session's conversation tree. */
@@ -111,7 +125,8 @@ export class Child {
       deadlineAt: this.state.port.deadlineFor(this.record.requestId),
       scope: this.record.conversationId,
       history: () => this.messages,
-      live: () => this.record.status === 'working' && !this.state.closing,
+      live: () => this.record.status === 'working' && !this.state.closing && !this.signal.aborted,
+      ...(this.lifecycle ?? {}),
     };
   }
 
@@ -184,15 +199,24 @@ export function createChild(state: DelegationState, caller: Caller, prepared: Re
     requestId: caller.requestId,
     parent: { conversationKey: caller.journalKey, conversationId: caller.conversationId, turnId: caller.turnId },
   };
-  const child = new Child(state, record, binding);
-  state.children.set(key, child);
+  const child = new Child(state, record, binding, caller.qualify === undefined ? undefined : { signal: caller.signal, qualify: caller.qualify, cleanupTool: caller.cleanupTool, recordCleanupAttempt: caller.recordCleanupAttempt });
   const startedAt = now();
+  caller.qualify?.();
+  if (caller.qualify === undefined) state.children.set(key, child);
   const staged: Change[] = [
     messageChange({ index: 0, role: 'system', content: prefixText(binding.configuration.instructions, conversationId, caller.conversationId, record.generation), createdAt: startedAt, requestId: caller.requestId }, conversationId),
     messageChange({ index: 1, role: 'user', content: material, createdAt: startedAt, requestId: caller.requestId, turnId: record.turnId }, conversationId),
     { id: key, value: record },
   ];
-  return { value: receipt(record), staged, start: () => startDrive(state, child) };
+  return { value: receipt(record), staged, start: () => {
+    if (caller.qualify !== undefined) {
+      // The original append already succeeded. Finish pure mirroring before
+      // starting the driver; no host callback or eligibility check intervenes.
+      child.messages.push(...loadChildMessages(state, record));
+      state.children.set(key, child);
+    }
+    startDrive(state, child);
+  } };
 }
 
 /** Resolve one target under the frozen bounds and the session capacity. */
@@ -214,7 +238,9 @@ function startDrive(state: DelegationState, child: Child): void {
 async function driveChild(state: DelegationState, child: Child): Promise<void> {
   try {
     while (child.record.status === 'working' && !state.closing && !state.port.inputSettled(child.record.requestId)) {
+      child.qualify();
       await beforeRound(state, child.caller());
+      child.qualify();
       if (child.record.status !== 'working' || state.closing) return;
       if (!(await runRound(state, child))) return;
     }
@@ -225,7 +251,7 @@ async function driveChild(state: DelegationState, child: Child): Promise<void> {
 
 /** Close one child on an escaped failure; a stopped child keeps its terminal. */
 function stopChild(state: DelegationState, child: Child, error: unknown): void {
-  if (child.record.status !== 'working' || state.closing) return;
+  if (child.record.status !== 'working' || state.closing || (child.invocationBound && child.signal.aborted)) return;
   const code = error instanceof ServiceError ? error.code : error instanceof ModelError ? error.code : 'internal-error';
   closeChild(state, child, 'failed', code);
 }
@@ -237,15 +263,19 @@ function stopChild(state: DelegationState, child: Child, error: unknown): void {
     delegated descendant never becomes a separate business input. */
 async function runRound(state: DelegationState, child: Child): Promise<boolean> {
   const attribution = requestAttribution(state.port.channel.kind, 'answer', child.record.requestId, child.record);
-  const frozen = buildRequest(child.binding.configuration, child.binding.model, buildInteractiveMessages(state.port.readHistory(child.record.key)), attribution, child.modelTools);
+  const history = state.port.readHistory(child.record.key);
+  child.qualify();
+  const frozen = buildRequest(child.binding.configuration, child.binding.model, buildInteractiveMessages(history), attribution, child.modelTools);
+  child.qualify();
   state.commit([{ id: `request:${frozen.ref}`, value: frozen.record }]);
   const result = await send(state, child, { requestRef: frozen.ref, record: frozen.record });
   if (result === null) return false;
+  child.qualify();
   if ((result.toolCalls?.length ?? 0) === 0) {
     rememberPlainText(state, child, result.text);
     return true;
   }
-  const outcome = await runToolBatch(childChain(state, child), state.port.signalFor(child.record.requestId), result.toolCalls ?? [], countTurnCalls(state.port.records, child.record.turnId));
+  const outcome = await runToolBatch(childChain(state, child), child.signal, result.toolCalls ?? [], countTurnCalls(state.port.records, child.record.turnId));
   return !outcome.done;
 }
 
@@ -261,10 +291,10 @@ async function send(state: DelegationState, child: Child, frozen: { requestRef: 
     protocol: state.port.protocol,
     provider: child.binding.provider,
     deadlineAt: state.port.deadlineFor(child.record.requestId),
-    signal: state.port.signalFor(child.record.requestId),
-    secret: () => state.port.secretFor(child.binding.provider),
-    record: attempt => state.port.recordAttempt(child.record.requestId, frozen.requestRef, attempt),
-    check: () => state.port.check('execute'),
+    signal: child.signal,
+    secret: () => { const secret = state.port.secretFor(child.binding.provider); child.qualify(); return secret; },
+    record: attempt => child.recordAttempt(frozen.requestRef, attempt),
+    check: () => { state.port.check('execute'); child.qualify(); },
   }, {
     recordsUnsent: true,
     keepsCause: true,
@@ -273,7 +303,7 @@ async function send(state: DelegationState, child: Child, frozen: { requestRef: 
     fail: code => {
       if (child.record.status === 'working' && !state.closing) closeChild(state, child, 'failed', code);
     },
-    cancel: (startedAt, error) => state.port.recordAttempt(child.record.requestId, frozen.requestRef, cancelledAttempt(startedAt, error)),
+    cancel: (startedAt, error) => child.recordAttempt(frozen.requestRef, cancelledAttempt(startedAt, error)),
   });
 }
 
@@ -285,6 +315,7 @@ function rememberPlainText(state: DelegationState, child: Child, text: string): 
     messageChange({ index: base, role: 'assistant', content: text, createdAt, requestId: child.record.requestId, turnId: child.record.turnId }, child.record.conversationId),
     messageChange({ index: base + 1, role: 'user', content: END_FEEDBACK, createdAt, requestId: child.record.requestId, turnId: child.record.turnId }, child.record.conversationId),
   ];
+  child.qualify();
   state.commit(staged);
 }
 
@@ -296,7 +327,8 @@ function childChain(state: DelegationState, child: Child): ToolChain {
     maxToolCalls: state.port.channel.limits.maxToolCalls,
     maxConcurrentTools: state.port.channel.limits.maxConcurrentTools,
     deadlineAt: state.port.deadlineFor(child.record.requestId),
-    dispatchOpen: () => child.record.status === 'working' && !state.closing && !state.port.inputSettled(child.record.requestId),
+    dispatchOpen: () => child.record.status === 'working' && !state.closing && !state.port.inputSettled(child.record.requestId) && !child.signal.aborted,
+    ...(child.invocationBound ? { qualify: () => child.qualify(), cleanup: (batch: ToolCleanup) => child.cleanup(batch) } : {}),
     artifactsDir: artifactsDirOf(state.port.journalPath),
     records: state.port.records,
     turnId: child.record.turnId,
@@ -306,9 +338,13 @@ function childChain(state: DelegationState, child: Child): ToolChain {
     // A child owns one physical conversation and never borrows a parent fork,
     // so its artifact ownership path is that same committed history.
     artifactMessages: () => child.messages,
-    authorize: action => state.port.toolDecision(action.action, action.tool, action.sources),
+    authorize: action => { const decision = state.port.toolDecision(action.action, action.tool, action.sources); child.qualify(); return decision; },
     commit: changes => {
-      if (child.record.status === 'working' && !state.closing) state.commit(changes);
+      if (child.invocationBound) {
+        child.qualify();
+        if (child.record.status !== 'working' || state.closing) throw new ServiceError('cancelled');
+        state.commit(changes);
+      } else if (child.record.status === 'working' && !state.closing) state.commit(changes);
     },
     settle: outcome => settleChild(state, child, outcome),
     coordination: { run: entry => runCoordination(state, child.caller(), entry) },
@@ -320,6 +356,7 @@ function childChain(state: DelegationState, child: Child): ToolChain {
 function settleChild(state: DelegationState, child: Child, outcome: TurnOutcome): void {
   if (child.record.status !== 'working' || state.closing) return;
   if (outcome.status === 'completed') {
+    child.qualify();
     closeChild(state, child, 'completed', undefined, outcome.output);
     return;
   }

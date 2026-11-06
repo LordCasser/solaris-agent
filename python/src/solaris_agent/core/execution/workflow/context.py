@@ -1,13 +1,17 @@
 """WorkflowContext: the public host handle of one advance invocation."""
 
+import asyncio
+
 from ....errors import ModelError, ServiceError
 from ....records import checkpoint
 from ....util.json_copy import clone
 from ....util.time import expired
 from ...context import build_generation_messages
-from ...model import build_request, run_attempt, succeeded_attempt
-from ..generation import (failed_attempt, register_attempt, request_attribution,
+from ...model import (build_request, pending_attempt, run_attempt,
+                      succeeded_attempt)
+from ..generation import (failed_attempt, request_attribution,
                           resolve_secret, started_at, stop_text)
+from ..qualification import consume_task
 from . import investigation
 
 
@@ -26,6 +30,53 @@ class WorkflowContext:
         self._record = record
         self._closed = False
         self._changed = False
+        self._active_investigations = set()
+        self._tasks = {}
+        self._revoked = asyncio.get_running_loop().create_future()
+
+    def revoke(self, code=None) -> None:
+        """Close eligibility before cancellation or any failure callbacks."""
+        self._closed = True
+        if not self._revoked.done():
+            self._revoked.set_result(code)
+
+    def _track(self):
+        """Remember the host's existing task, including nested calls in it."""
+        task = asyncio.current_task()
+        if task not in self._tasks:
+            task.add_done_callback(consume_task)
+        self._tasks[task] = self._tasks.get(task, 0) + 1
+        return task
+
+    def _release(self, task) -> None:
+        count = self._tasks[task] - 1
+        if count:
+            self._tasks[task] = count
+        else:
+            del self._tasks[task]
+
+    def _execution_check(self) -> None:
+        """The captured invocation must still own every new action/commit."""
+        deadline_expired = expired(self._record.get("deadlineAt"))
+        session = self._session
+        request_id = self._record["requestId"]
+        stop = session._stop
+        if (self._closed or session._closing or session.input_settled(request_id)
+                or (stop is not None
+                    and stop.get("requestId") in (None, request_id))):
+            self.revoke()
+            raise asyncio.CancelledError
+        if deadline_expired:
+            self.revoke("deadline")
+            raise ServiceError("deadline")
+        if session.kind == "workflow":
+            branch = session.journal.records.get("current")
+            if branch is None or branch["branchId"] != self._record.get("branchId"):
+                self.revoke()
+                raise asyncio.CancelledError
+        elif session.kind == "loop" and session._loop.get("active") != request_id:
+            self.revoke()
+            raise asyncio.CancelledError
 
     def _check(self) -> None:
         """Reject use outside a live advance of a still-runnable input."""
@@ -36,37 +87,56 @@ class WorkflowContext:
         """One direct no-tool sample; its text is cached under the stable key."""
         self._check()
         checkpoint.valid_key(key)
-        config, entry, provider, _tools = self._session.configuration(configuration)
-        cached = self._session._workflow["requests"].get(key)
-        if cached is not None and cached.get("status") == "completed":
-            return cached["text"]
-        return await _sample(self._session, self._record, key, config, entry,
-                             provider, material)
+        task = self._track()
+        try:
+            config, entry, provider, _tools = self._session.configuration(configuration)
+            cached = self._session._workflow["requests"].get(key)
+            if cached is not None and cached.get("status") == "completed":
+                return cached["text"]
+            return await _sample(self, key, config, entry, provider, material)
+        finally:
+            self._release(task)
 
     async def investigate(self, key, configuration, material=None):
-        """Create or reuse the isolated investigation named by the stable key."""
+        """Drive one stable key; reject a second driver in this invocation."""
         self._check()
         checkpoint.valid_key(key)
-        session = self._session
-        session.configuration(configuration)
-        existing = session._workflow["investigations"].get(key)
-        if existing is not None and existing.get("status") == "completed":
-            session._history_context(existing["conversationKey"])
-            return existing["candidate"]
-        carrier = None
-        if existing is not None:
-            carrier = session._investigations.get(existing.get("conversationKey"))
-        if existing is None or existing.get("status") != "active" or carrier is None:
-            carrier = investigation.create(session, self._record, key, configuration,
-                                           material)
-        return await investigation.drive(session, self._submission, self._record,
-                                          carrier)
+        if key in self._active_investigations:
+            raise ServiceError("invalid-workflow-call")
+        self._active_investigations.add(key)
+        task = self._track()
+        try:
+            session = self._session
+            session.configuration(configuration)
+            existing = session._workflow["investigations"].get(key)
+            if existing is not None and existing.get("status") == "completed":
+                session._history_context(existing["conversationKey"])
+                self._execution_check()
+                return existing["candidate"]
+            carrier = None
+            if existing is not None:
+                carrier = session._investigations.get(existing.get("conversationKey"))
+            if (existing is None or existing.get("status") != "active"
+                    or carrier is None):
+                carrier = investigation.create(
+                    session, self._record, key, configuration, material,
+                    qualify=self._execution_check)
+            run = investigation.InvestigationRun(carrier, self._execution_check)
+            return await investigation.drive(
+                session, self._submission, self._record, run, self.revoke)
+        finally:
+            self._active_investigations.remove(key)
+            self._release(task)
 
     def save(self, value) -> None:
         """Persist one phase result as the next checkpoint revision."""
         self._admissible()
-        workflow = checkpoint.with_saved(self._session._workflow, value)
-        self._session.commit_workflow(workflow)
+        # Cloning may enter host code on a JSON container subclass. Finish
+        # it before deriving this revision from the latest checkpoint.
+        value = clone(value)
+        self._session.commit_workflow(
+            lambda workflow: checkpoint.with_saved(workflow, value),
+            qualify=self._qualify)
         self._changed = True
 
     def finish(self, output) -> None:
@@ -82,8 +152,39 @@ class WorkflowContext:
                 raise
             except Exception:
                 raise ServiceError("invalid-output") from None
-        self._session.complete_input(self._submission, self._record, final)
+        try:
+            final = clone(final)
+        except (TypeError, ValueError, UnicodeDecodeError):
+            raise ServiceError("invalid-json") from None
+        self._session.complete_input(self._submission, self._record, final,
+                                     qualify=self._qualify)
         self._changed = True
+
+    def _qualify(self) -> None:
+        """Check this invocation immediately before append, without authority.
+
+        Read the clock first: it may reenter host code too. All remaining
+        checks read current state synchronously, after every host callback.
+        """
+        deadline_expired = expired(self._record.get("deadlineAt"))
+        self._check()
+        session = self._session
+        request_id = self._record["requestId"]
+        current = session._inputs.get(request_id)
+        stop = session._stop
+        if (self._active_investigations or session._closing
+                or current is None or current["status"] != "accepted"
+                or (stop is not None
+                    and stop.get("requestId") in (None, request_id))):
+            raise ServiceError("invalid-workflow-call")
+        if session.kind == "workflow":
+            branch = session.journal.records.get("current")
+            if branch is None or branch["branchId"] != self._record.get("branchId"):
+                raise ServiceError("invalid-workflow-call")
+        elif session.kind == "loop" and session._loop.get("active") != request_id:
+            raise ServiceError("invalid-workflow-call")
+        if deadline_expired:
+            raise ServiceError("deadline")
 
     def _admissible(self) -> None:
         """Re-check stop, deadline, and authorization before any commit.
@@ -96,6 +197,8 @@ class WorkflowContext:
         authorization to `blocked` rather than to a failed flow.
         """
         self._check()
+        if self._active_investigations:
+            raise ServiceError("invalid-workflow-call")
         if expired(self._record.get("deadlineAt")):
             raise ServiceError("deadline")
         self._session.check("execute")
@@ -159,41 +262,42 @@ class WorkflowContext:
         return {"name": call["name"], "arguments": clone(prepared)}
 
 
-async def _sample(session, record, key, config, entry, provider, material) -> str:
-    """Run one direct no-tool sample and cache its text under the stable key.
-
-    Attempt bookkeeping follows the generation chain: the attempt registers
-    as pending before dispatch and completes under the same journal id; a
-    failure raises so the driver maps the workflow input's terminal. The
-    successful attempt and the stable-key cache commit in one batch, so a
-    crash can never leave an answered request that the next phase re-samples.
-    """
+async def _sample(context, key, config, entry, provider, material) -> str:
+    """Sample within the captured invocation; late text cannot revise a phase."""
+    session, record = context._session, context._record
     request_ref = None
     attempt = None
     try:
-        messages = build_generation_messages(config.instructions, material or "")
+        messages = build_generation_messages(config.instructions, clone(material or ""))
         origin, owner = request_attribution(session.kind, record)
         request_ref, request = build_request(config, entry, messages,
                                              origin=origin, purpose="answer",
                                              owner=owner)
+        context._execution_check()
         session.append([{"id": "request:" + request_ref, "value": request}])
         session.check("execute")
+        context._execution_check()
         secret = resolve_secret(provider, session)
-        attempt = register_attempt(session, record, request_ref)
-        if attempt is None:
+        context._execution_check()
+        attempt = pending_attempt()
+        context._execution_check()
+        if not session.record_attempt(record["requestId"], request_ref, attempt):
             raise ServiceError("invalid-workflow-call")
-        result = await run_attempt(session.protocol, provider, request, secret)
+        result = await run_attempt(session.protocol, provider, request, secret,
+                                   record.get("deadlineAt"),
+                                   qualify=context._execution_check)
+        context._execution_check()
         text = stop_text(result)
-    except TimeoutError as error:
-        session.record_attempt(record["requestId"], request_ref,
-                               failed_attempt("deadline", started_at(attempt), error))
-        raise ServiceError("deadline") from None
-    except ModelError as error:
+    except (TimeoutError, ModelError) as error:
+        terminal = failed_attempt("deadline" if isinstance(error, TimeoutError)
+                                  else error.code, started_at(attempt), error)
+        context._execution_check()
         if request_ref is not None:
-            session.record_attempt(record["requestId"], request_ref,
-                                   failed_attempt(error.code, started_at(attempt), error))
-        raise ServiceError(error.code) from None
-    session.commit_sample(record["requestId"], request_ref,
-                          succeeded_attempt(result, started_at(attempt)),
+            session.record_attempt(record["requestId"], request_ref, terminal)
+        raise ServiceError("deadline" if isinstance(error, TimeoutError)
+                           else error.code) from None
+    terminal = succeeded_attempt(result, started_at(attempt))
+    context._execution_check()
+    session.commit_sample(record["requestId"], request_ref, terminal,
                           checkpoint.with_request(session._workflow, key, text))
     return text

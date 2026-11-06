@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::{arguments, dispatch, evidence, projection, read_artifact, receipt};
+use crate::core::execution::qualification::{self, Qualification};
 use crate::definitions::ToolDefinition;
 use crate::errors::{Error, Result};
 use crate::session::{Session, Submission, Target};
@@ -48,6 +49,7 @@ pub(crate) struct Batch<'a> {
     pub end: &'a Value,
     /// end 成功后的终态提交。
     pub complete: &'a Complete<'a>,
+    pub qualification: Option<Arc<dyn Qualification>>,
 }
 
 /// 执行一批模型 toolCalls。
@@ -63,14 +65,27 @@ pub(crate) async fn run_batch(
     batch: &Batch<'_>,
     calls: &[Value],
 ) -> Result<Flow> {
-    if over_limit(session, record, batch, calls.len()) {
+    if over_limit(session, record, batch, calls.len())? {
         return Err(Error::new("tool-limit", 400));
     }
     let parallel = session.channel().max_concurrent_tools().unwrap_or(1) > 1;
     if parallel {
-        receipt::commit_parallel_assistant(session, batch.target, batch.turn, record, calls)?;
+        receipt::commit_parallel_assistant(
+            session,
+            batch.target,
+            batch.turn,
+            record,
+            calls,
+            batch.qualification.as_deref(),
+        )?;
     } else {
-        receipt::commit_assistant(session, batch.target, batch.turn, calls)?;
+        receipt::commit_assistant(
+            session,
+            batch.target,
+            batch.turn,
+            calls,
+            batch.qualification.as_deref(),
+        )?;
     }
     if calls.iter().any(|call| call["name"] == "end") {
         if calls.len() > 1 {
@@ -104,14 +119,23 @@ pub(crate) async fn run_batch(
 
 /// 本批是否超出 maxToolCalls:调查按同输入同 scoped 稳定 key 的历次 turn 计数。
 /// 其他对话维持原 turn 额度；判定发生在提交任何本批事实前。
-fn over_limit(session: &Session, record: &Value, batch: &Batch<'_>, incoming: usize) -> bool {
+fn over_limit(
+    session: &Session,
+    record: &Value,
+    batch: &Batch<'_>,
+    incoming: usize,
+) -> Result<bool> {
     let Some(limit) = session.channel().max_tool_calls() else {
-        return false;
+        return Ok(false);
     };
     let used = match batch.target {
         Target::Investigation(key) => {
             session
-                .investigation_usage(record["requestId"].as_str().unwrap_or_default(), key)
+                .investigation_usage(
+                    record["requestId"].as_str().unwrap_or_default(),
+                    key,
+                    batch.turn,
+                )?
                 .1
         }
         _ => session
@@ -120,7 +144,7 @@ fn over_limit(session: &Session, record: &Value, batch: &Batch<'_>, incoming: us
             .filter(|call| call["turnId"] == batch.turn)
             .count() as u64,
     };
-    used + incoming as u64 > limit
+    Ok(used + incoming as u64 > limit)
 }
 
 /// 采纳模型的 toolCalls:逐条分配新的 callRef 并校验 provider 事实形状。
@@ -175,13 +199,21 @@ pub(super) fn reject_prepared(
     code: &str,
     prepared: Option<&Value>,
 ) -> Result<()> {
+    qualification::check(session, batch.qualification.as_deref())?;
     let directory = session.artifacts_dir();
     let mut terminal = receipt::rejected(call, record, batch.turn, code, &directory)?;
     if let Some(prepared) = prepared {
         terminal["prepared"] = receipt::reference_prepared(prepared, &directory)?;
     }
     let message = receipt::tool_value(call, &receipt::error_text(code), true);
-    receipt::commit(session, batch.target, terminal, message, batch.turn)
+    receipt::commit(
+        session,
+        batch.target,
+        terminal,
+        message,
+        batch.turn,
+        batch.qualification.as_deref(),
+    )
 }
 
 /// 提交一个已处理但没有可用结果的调用失败终态。
@@ -193,6 +225,7 @@ pub(super) fn fail(
     code: &str,
     evidence_record: Option<Value>,
 ) -> Result<()> {
+    qualification::check(session, batch.qualification.as_deref())?;
     let directory = session.artifacts_dir();
     let mut terminal = match session.call(call["callRef"].as_str().unwrap_or_default()) {
         Some(existing) => existing,
@@ -204,7 +237,14 @@ pub(super) fn fail(
         terminal["evidence"] = evidence_record;
     }
     let message = receipt::tool_value(call, &receipt::error_text(code), true);
-    receipt::commit(session, batch.target, terminal, message, batch.turn)
+    receipt::commit(
+        session,
+        batch.target,
+        terminal,
+        message,
+        batch.turn,
+        batch.qualification.as_deref(),
+    )
 }
 
 /// 授权一次派发:宿主看到的是 prepared 值;拒绝保持未派发,授权不明原样上抛。
@@ -219,7 +259,9 @@ fn authorize_or_reject(
     prepared: &Value,
 ) -> Result<bool> {
     let tool = json!({"name": name, "arguments": prepared});
-    match dispatch::authorize(session, action, tool, sources) {
+    let authorized = dispatch::authorize(session, action, tool, sources);
+    qualification::check(session, batch.qualification.as_deref())?;
+    match authorized {
         Ok(()) => Ok(true),
         Err(error) if error.code == "forbidden" => {
             reject(session, record, batch, call, "forbidden")?;
@@ -241,6 +283,7 @@ fn dispatch_allowed(
     batch: &Batch<'_>,
     call: &Value,
 ) -> Result<bool> {
+    qualification::check(session, batch.qualification.as_deref())?;
     if !session.input_settled(&submission.request_id) {
         return Ok(true);
     }
@@ -273,6 +316,7 @@ pub(super) async fn run_one(
             batch.target,
             batch.turn,
             call,
+            batch.qualification.clone(),
         )
         .await;
     }
@@ -312,7 +356,14 @@ async fn run_user_call(
         reject(session, record, batch, call, "tool-arguments-too-large")?;
         return Ok(Flow::Continue);
     }
-    receipt::open_running(session, call, record, batch.turn, Some(&prepared))?;
+    receipt::open_running(
+        session,
+        call,
+        record,
+        batch.turn,
+        Some(&prepared),
+        batch.qualification.as_deref(),
+    )?;
     if !authorize_or_reject(
         session,
         record,
@@ -331,9 +382,12 @@ async fn run_user_call(
     let context =
         dispatch::tool_context(session, batch.target, batch.turn, record, call, &prepared);
     let outcome = tokio::select! {
-        outcome = (definition.execute)(context) => outcome,
+        biased;
+        () = qualification::cancelled(batch.qualification.as_deref()) => return Ok(Flow::Stopped),
         () = submission.cancelled() => return Ok(Flow::Stopped),
+        outcome = (definition.execute)(context) => outcome,
     };
+    qualification::check(session, batch.qualification.as_deref())?;
     let value = match outcome {
         Ok(value) => value,
         Err(error) => {
@@ -413,7 +467,14 @@ fn run_read_artifact(
         reject(session, record, batch, call, "tool-arguments-too-large")?;
         return Ok(Flow::Continue);
     }
-    receipt::open_running(session, call, record, batch.turn, Some(&prepared))?;
+    receipt::open_running(
+        session,
+        call,
+        record,
+        batch.turn,
+        Some(&prepared),
+        batch.qualification.as_deref(),
+    )?;
     let calls = session.artifact_calls(batch.target)?;
     let owned = artifact_claims(&calls);
     let reference = prepared["artifactRef"].as_str().unwrap_or_default();
@@ -505,7 +566,14 @@ async fn run_end(
         reject(session, record, batch, call, "tool-arguments-too-large")?;
         return Ok(Flow::Continue);
     }
-    receipt::open_running(session, call, record, batch.turn, Some(&prepared))?;
+    receipt::open_running(
+        session,
+        call,
+        record,
+        batch.turn,
+        Some(&prepared),
+        batch.qualification.as_deref(),
+    )?;
     if !authorize_or_reject(
         session,
         record,
@@ -521,7 +589,14 @@ async fn run_end(
     if !dispatch_allowed(session, submission, record, batch, call)? {
         return Ok(Flow::Continue);
     }
-    let (changes, messages) = super::end::stage(session, record, batch.turn, call, &prepared)?;
+    let (changes, messages) = super::end::stage(
+        session,
+        record,
+        batch.turn,
+        call,
+        &prepared,
+        batch.qualification.as_deref(),
+    )?;
     let proceeds = (batch.complete)(output, changes, messages).await?;
     Ok(if proceeds {
         Flow::Continue
@@ -541,12 +616,18 @@ pub(super) fn settle(
     definition: Option<&Arc<ToolDefinition>>,
     value: Value,
 ) -> Result<()> {
+    qualification::check(session, batch.qualification.as_deref())?;
     let directory = session.artifacts_dir();
-    let evidence_record = match evidence::shape(&value, &directory) {
-        Ok(evidence_record) => evidence_record,
-        Err(error) => return fail(session, record, batch, call, &error.code, None),
-    };
-    let content = match projection::project(
+    let evidence_record =
+        match qualification::qualified(session, batch.qualification.as_deref(), |_| {
+            evidence::shape(&value, &directory)
+        }) {
+            Ok(evidence_record) => evidence_record,
+            Err(error) => return fail(session, record, batch, call, &error.code, None),
+        };
+    let content = match projection::project_qualified(
+        session,
+        batch.qualification.as_deref(),
         &evidence_record,
         definition.map(|tool| tool.as_ref()),
         &directory,
@@ -570,5 +651,12 @@ pub(super) fn settle(
     terminal["status"] = json!("succeeded");
     terminal["evidence"] = evidence_record;
     let message = receipt::tool_value(call, &content, false);
-    receipt::commit(session, batch.target, terminal, message, batch.turn)
+    receipt::commit(
+        session,
+        batch.target,
+        terminal,
+        message,
+        batch.turn,
+        batch.qualification.as_deref(),
+    )
 }

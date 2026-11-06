@@ -32,16 +32,18 @@ function base(caller: Caller, entry: ToolCallEntry, prepared: unknown, status: s
 
 /** Persist one call as admitted: its wait may suspend after this batch. */
 export function admitCall(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: unknown): void {
+  caller.qualify?.();
   state.commit([{ id: `call:${entry.callRef}`, value: base(caller, entry, prepared, 'running') }]);
 }
 
 /** Commit one resumed wait's answer with its evidence and paired receipt. */
 export function completeCall(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: unknown, value: unknown): void {
+  caller.qualify?.();
   const artifactsDir = artifactsDirOf(state.port.journalPath);
   const evidence: CallEvidence = storeEvidence(value, artifactsDir);
   const spec = COORDINATION_TOOLS.get(entry.name);
   if (spec === undefined) throw new ServiceError('internal-error', 500);
-  const content = projectedContent(spec, evidence, value, artifactsDir);
+  const content = projectedContent(spec, evidence, value, artifactsDir, caller.qualify);
   const receipt = toolReceiptMessage(caller.history().length, entry.callRef, entry.name, content, false, now(), caller.requestId, caller.turnId);
   const changes: Change[] = [
     { id: `call:${entry.callRef}`, value: { ...base(caller, entry, prepared, 'running'), status: 'succeeded', evidence } },
@@ -57,6 +59,7 @@ export function completeCall(state: DelegationState, caller: Caller, entry: Tool
       message: 'the interrupted batch never dispatched this call',
     });
   }
+  caller.qualify?.();
   state.commit(changes);
 }
 

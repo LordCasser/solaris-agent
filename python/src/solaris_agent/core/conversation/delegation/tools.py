@@ -45,7 +45,11 @@ async def run_tool(carrier, record, call) -> None:
             raise
         receipts.fail(carrier, record, call, error)
         return
-    receipts.succeed(carrier, record, call, prepared, value, staged)
+    adopt = None
+    if isinstance(value, child.PendingChild):
+        adopt = value.adopt
+        value = value.receipt
+    receipts.succeed(carrier, record, call, prepared, value, staged, adopt=adopt)
 
 
 async def _dispatch(session, carrier, record, call, prepared, staged):

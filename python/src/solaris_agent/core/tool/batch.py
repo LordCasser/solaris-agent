@@ -72,13 +72,21 @@ def _fail(carrier, record, call, code, evidence_record=None) -> None:
 def _settle(carrier, record, call, definition, value) -> None:
     """Shape the evidence, project the model view, and pair the receipt."""
     directory = evidence.artifacts_dir(carrier)
+    dispatch.check_execution(carrier)
     try:
+        # Serialize host containers before the final eligibility check so
+        # their callbacks cannot cause an artifact write after revocation.
+        value = json.loads(evidence.serialize(value))
+        dispatch.check_execution(carrier)
         evidence_record = evidence.shape(value, directory)
     except ServiceError as error:
         _fail(carrier, record, call, error.code)
         return
     try:
-        content = model_projection.project(evidence_record, definition, directory)
+        content = model_projection.project(
+            evidence_record, definition, directory,
+            qualify=getattr(carrier, "qualify", None))
+        dispatch.check_execution(carrier)
     except ServiceError as error:
         _fail(carrier, record, call, error.code, evidence_record)
         return
@@ -104,6 +112,7 @@ def _dispatch_allowed(carrier, record, call) -> bool:
     already-settled input leaves the call closed with its settling cause —
     never rewritten, never given a second receipt.
     """
+    dispatch.check_execution(carrier)
     session = _session_of(carrier)
     if not session.input_settled(record["requestId"]):
         return True
@@ -191,6 +200,7 @@ async def _run_user_call(carrier, record, call, definition) -> None:
     except ServiceError as error:
         _fail(carrier, record, call, error.code)
         return
+    dispatch.check_execution(carrier)
     if _over_stored_limit(prepared):
         _reject(carrier, record, call, "tool-arguments-too-large")
         return
@@ -202,7 +212,9 @@ async def _run_user_call(carrier, record, call, definition) -> None:
         return
     try:
         context = dispatch.tool_context(carrier, record, call, prepared)
-        value = await dispatch.execute(definition, context)
+        dispatch.check_execution(carrier)
+        value = await dispatch.execute(
+            definition, context, qualify=getattr(carrier, "qualify", None))
     except ServiceError as error:
         _fail(carrier, record, call, error.code)
         return
@@ -226,6 +238,7 @@ async def _run_read_artifact(carrier, record, call) -> None:
     except ServiceError as error:
         _fail(carrier, record, call, error.code)
         return
+    dispatch.check_execution(carrier)
     if _over_stored_limit(prepared):
         _reject(carrier, record, call, "tool-arguments-too-large")
         return
@@ -280,6 +293,7 @@ async def _run_end(carrier, record, call, complete) -> bool:
     except ServiceError as error:
         _fail(carrier, record, call, error.code)
         return True
+    dispatch.check_execution(carrier)
     if _over_stored_limit(prepared):
         _reject(carrier, record, call, "tool-arguments-too-large")
         return True
@@ -328,7 +342,9 @@ def _parallel_active(carrier, record) -> bool:
         raise asyncio.CancelledError
     if session.input_settled(record["requestId"]):
         return False
-    if expired(_parallel_deadline(carrier, record)):
+    deadline_expired = expired(_parallel_deadline(carrier, record))
+    dispatch.check_execution(carrier)
+    if deadline_expired:
         raise ServiceError("deadline")
     return True
 
@@ -355,6 +371,7 @@ def _group_plan(carrier, record, calls):
         except ServiceError as error:
             outcomes[ref] = ("failed", error.code, None)
             continue
+        dispatch.check_execution(carrier)
         if _over_stored_limit(prepared):
             outcomes[ref] = ("not-executed", "tool-arguments-too-large", None)
             continue
@@ -403,6 +420,12 @@ async def _run_parallel_group(carrier, record, calls, remainder) -> bool:
             context = dispatch.tool_context(carrier, record, call, prepared)
             try:
                 value = definition.execute(context)
+                try:
+                    dispatch.check_execution(carrier)
+                except BaseException:
+                    if inspect.iscoroutine(value):
+                        value.close()
+                    raise
                 if inspect.isawaitable(value):
                     task = asyncio.create_task(_await_host_result(value))
                     task.add_done_callback(_consume_task)
@@ -492,6 +515,7 @@ async def run_batch(carrier, record, calls, complete) -> bool:
     on abnormal termination using their saved dispatch facts.
     """
     turn_id = record["turnId"]
+    dispatch.check_execution(carrier)
     if _over_limit(carrier, turn_id, calls):
         raise ServiceError("tool-limit")
     parallel = carrier.channel.limits.get("maxConcurrentTools", 1) > 1

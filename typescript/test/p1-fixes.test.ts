@@ -170,7 +170,7 @@ test('P1-4: an unexpected crash still persists the internal-error terminal', asy
   await server.close();
 });
 
-test('P0-2: an interactive turn whose terminal write fails still releases the waiter', async t => {
+test('P0-2: an interactive turn whose terminal write fails still releases the waiter and closes resources', async t => {
   const dataDir = tempDir(t);
   const protocol = new ScriptProtocol({ holdFirst: true, answer: () => 'fine' });
   const server = makeInteractiveServer(dataDir, protocol);
@@ -185,7 +185,24 @@ test('P0-2: an interactive turn whose terminal write fails still releases the wa
   };
   protocol.release();
   assert.deepEqual(await submission.wait(), { status: 'failed', code: 'storage-failed' });
-  await server.close();
+  await assert.rejects(server.close(), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'storage-failed');
+    return true;
+  });
+  assert.throws(() => session.journal.append([{ id: 'attempt:x', value: {} }]), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'session-closed');
+    return true;
+  });
+  assert.equal(protocol.requests.length, 1);
+  assert.throws(() => server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'server-closed');
+    return true;
+  });
+  const reopened = makeInteractiveServer(dataDir, new ScriptProtocol());
+  await reopened.close();
 });
 
 test('P1-5: a rejected admission leaves no registered submission handle', async t => {
@@ -205,7 +222,25 @@ test('P1-5: a rejected admission leaves no registered submission handle', async 
     return true;
   });
   assert.equal(session.submissions.has('r2'), false);
-  await server.close();
+  await assert.rejects(server.close(), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'storage-failed');
+    return true;
+  });
+  assert.equal(session.submissions.has('r2'), false);
+  assert.throws(() => session.journal.append([{ id: 'attempt:x', value: {} }]), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'session-closed');
+    return true;
+  });
+  assert.equal(protocol.requests.length, 1);
+  assert.throws(() => server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL }), (error: unknown) => {
+    assert.ok(error instanceof ServiceError);
+    assert.equal(error.code, 'server-closed');
+    return true;
+  });
+  const reopened = makeInteractiveServer(dataDir, new ScriptProtocol());
+  await reopened.close();
 });
 
 test('P1-5: close still closes the journal when settling fails', async t => {

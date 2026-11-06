@@ -13,7 +13,7 @@
 
 workflow SHALL 每个分支只接纳一次外部输入，由程序决定阶段推进；仅调查需要时创建 conversation，不创建主 conversation，不接纳中途用户输入。初始分支接纳业务正文；通过 timeline-branches 建立的新分支只允许显式接纳引用原输入与安全点的续行，使用全新 requestId 和 submission。requestId 仍在整个 session 内去重。
 
-程序直接创建的调查可作为父 conversation，使用 [conversation-delegation](../conversation-delegation/spec.md) 的创建、观测、取消及 ask/send 协调多个并行子项。workflow 的单个活动调查及程序检查点不变；父调查只有在后代收尾并完成候选校验后才可交付流程。
+程序直接创建的调查可作为父 conversation，使用 [conversation-delegation](../conversation-delegation/spec.md) 的创建、观测、取消及 ask/send 协调多个并行子项。同一次 advance 可由宿主显式组合不同稳定 key 的调查等待；各 key 独立推进，检查点仍由原 Session 串行提交。父调查只有在后代收尾并完成候选校验后才可交付流程。
 
 #### Scenario: 工作流执行中追加输入
 - **WHEN** 调用方对已接纳业务输入的同一分支提交不同的新 requestId
@@ -30,6 +30,32 @@ workflow SHALL 每个分支只接纳一次外部输入，由程序决定阶段�
 #### Scenario: 调查已完成但阶段结论未保存便重启
 - **WHEN** 恢复至原阶段，调查回答和收尾事实已保存
 - **THEN** 服务读取原结果完成阶段校验，不再次创建调查或取证
+
+### Requirement: 同一 advance 显式组合不同调查
+
+宿主 MAY 在一次 advance 中通过原生异步组合同时等待不同稳定 key 的 investigate。服务 SHALL 保留每项独立的 conversation、turn、冻结请求、工具及额度身份，并在原 Session 提交边界读取最新检查点、仅合并本 key 修订，不丢失已提交的兄弟候选。此能力不新增调查调度器、launch 句柄或并发配置，也不以工具批并发上限限制调查数量。同一 invocation 内同 key 的在途驱动 SHALL 唯一，重复调用在第二次外部动作前以 invalid-workflow-call 拒绝；原调用完成后仍可按 key 读取已提交候选并复查来源权限。
+
+save/finish SHALL 在存在本 invocation 在途调查时以 invalid-workflow-call 拒绝，零阶段或成功提交；所有宿主授权和输出回调后，真实提交片段 SHALL 再次复查当前 invocation、在途集合、停止与原期限。advance 返回仍有在途调查 SHALL 沿原失败路径收尾为 invalid-workflow-call，不能因较早 changed 而进入下一 phase。正常返回、异常、取消、关闭与期限结束本 invocation 的推进资格；未结束工作由原 driver 撤销并有限收尾，迟到结果不得派发下一动作、提交候选或覆盖后续 phase。原停止与显式恢复 SHALL 处理全部在途调查及 pending attempt，已完成项保留复用，原 scoped 额度及期限不重置。loop 单轮沿用同一消费者。
+
+#### Scenario: 不同 key 逆序完成
+- **WHEN** 宿主同时等待 K2 与 K4，K4 先完成而 K2 后完成
+- **THEN** 两条调查的外部等待可重叠，候选各按原 key 和 turn 保存，后提交者保留先提交者的检查点项；宿主全部等待后才能保存阶段或完成
+
+#### Scenario: 同 key 第二次在途调用
+- **WHEN** 一条调查尚在等待模型或工具，宿主再次调用同 key investigate
+- **THEN** 第二次返回 invalid-workflow-call，不创建另一条 turn 或第二个采样/工具驱动；第一条的已提交事实不受改写
+
+#### Scenario: 校验回调中开始调查
+- **WHEN** save/finish 的授权或 read_output 回调启动了本 invocation 的调查
+- **THEN** 最终同步提交门重新发现该在途工作，拒绝阶段或成功提交，原检查点与输入成功状态不被部分写入
+
+#### Scenario: 提前返回与迟到兄弟
+- **WHEN** advance 在调查仍在途时返回或抛错，后者吞掉取消后才交出局部结果
+- **THEN** 原 invocation 已失去推进资格，父输入按既定失败或停止原因收尾；迟到结果不提交新候选、阶段或外部派发，冷开零执行、显式恢复沿原事实处理
+
+#### Scenario: 调查持有子项时执行授权不明
+- **WHEN** 本 invocation 的调查已创建仍在等待的 child，随后执行资格变为 authorization-unavailable
+- **THEN** 父输入保持 blocked 检查点及原子项持久事实，本 invocation 及其后代的本地等待有限退出；迟到结果不追加请求、反馈、证据或候选，冷开零执行，显式恢复不复用旧进程资格
 
 ### Requirement: 进度来自已提交事实
 

@@ -14,10 +14,13 @@ use futures_util::FutureExt;
 use serde_json::{Value, json};
 
 use super::context::invalid;
+use super::invocation::Invocation;
 use crate::core::context::{build_interactive_messages, init_message};
 use crate::core::conversation::{append_messages, closed_turn, delegation, message_id, new_turn};
+use crate::core::execution::qualification::{self, Qualification};
 use crate::core::execution::{
-    Carrier, Dispatch, attribution, compact_before_dispatch, dispatch, prepare, stop_text,
+    Carrier, Dispatch, attribution, compact_before_dispatch, dispatch_qualified as dispatch,
+    prepare_qualified as prepare, stop_text,
 };
 use crate::core::model::{
     Purpose, Sampling, failed_attempt, pending_attempt, started_at, succeeded_attempt,
@@ -88,6 +91,7 @@ pub(crate) fn create(
     key: &str,
     resolved: ResolvedConfiguration,
     material: &str,
+    invocation: &Invocation,
 ) -> Result<Investigation> {
     if resolved.configuration.end.is_none() {
         return Err(Error::new("missing-end-schema", 400));
@@ -103,26 +107,28 @@ pub(crate) fn create(
         "configuration": resolved.configuration.name,
     });
     let entry = json!({"conversationKey": record_key, "status": "active"});
-    let mut state = session.lock();
-    let workflow = state.checkpoint.clone().ok_or_else(corrupt)?;
-    let changes = vec![
-        change(turn_id(&turn), turn_value),
-        change(record_key.clone(), conversation),
-        change(
-            message_id(&conversation_id, 0),
-            json!({"index": 0, "role": "system", "content": prefix(&resolved.configuration)}),
-        ),
-        change(
-            message_id(&conversation_id, 1),
-            json!({"index": 1, "role": "user", "content": material, "turnId": turn}),
-        ),
-        change(
-            checkpoint::WORKFLOW_KEY.to_owned(),
-            checkpoint::with_investigation(&workflow, key, entry),
-        ),
-    ];
-    state.append(&changes)?;
-    state.apply(&changes);
+    qualification::qualified(session, Some(invocation), |state| {
+        let workflow = state.checkpoint.clone().ok_or_else(corrupt)?;
+        let changes = vec![
+            change(turn_id(&turn), turn_value),
+            change(record_key.clone(), conversation),
+            change(
+                message_id(&conversation_id, 0),
+                json!({"index": 0, "role": "system", "content": prefix(&resolved.configuration)}),
+            ),
+            change(
+                message_id(&conversation_id, 1),
+                json!({"index": 1, "role": "user", "content": material, "turnId": turn}),
+            ),
+            change(
+                checkpoint::WORKFLOW_KEY.to_owned(),
+                checkpoint::with_investigation(&workflow, key, entry),
+            ),
+        ];
+        state.append(&changes)?;
+        state.apply(&changes);
+        Ok(())
+    })?;
     Ok(Investigation {
         key: key.to_owned(),
         record: record_key,
@@ -202,6 +208,7 @@ pub(crate) async fn drive(
     submission: &Arc<Submission>,
     record: &Value,
     carrier: &Investigation,
+    invocation: Arc<Invocation>,
 ) -> Result<Driven> {
     let end = carrier.end()?;
     let system = delegation::specs_for(session, 0);
@@ -209,7 +216,13 @@ pub(crate) async fn drive(
     let owner = owner_record(record, &carrier.turn);
     let target = carrier.target();
     // 协调钩子只在 channel 声明了委派时启用:未声明时调查循环与 F6 逐项相同。
-    let settlement = Settlement::new(session, submission, carrier, record);
+    let settlement = Settlement::new(
+        session,
+        submission,
+        carrier,
+        record,
+        Arc::clone(&invocation),
+    );
     let coordinating = settlement.coordinating;
     let complete = move |output: Value, changes: Vec<Value>, messages: Vec<Value>| {
         settlement.clone().commit(output, changes, messages).boxed()
@@ -220,27 +233,31 @@ pub(crate) async fn drive(
         tools: &carrier.tools,
         end,
         complete: &complete,
+        qualification: Some(Arc::clone(&invocation) as Arc<dyn Qualification>),
     };
     let deadline = deadline_of(record);
     while !session.input_settled(&submission.request_id) {
         if coordinating {
-            delegation::before_round(session, submission, &owner, target, &carrier.turn).await?;
+            delegation::before_round(
+                session,
+                submission,
+                &owner,
+                target,
+                &carrier.turn,
+                Some(invocation.as_ref()),
+            )
+            .await?;
             if session.input_settled(&submission.request_id) {
                 return Ok(Driven::Stopped);
             }
         }
         take_model_call(session, record, carrier)?;
-        match round(
-            session,
-            submission,
-            &owner,
-            carrier,
-            &specs,
-            &batch,
-            deadline.as_deref(),
-        )
-        .await?
-        {
+        let flow = tokio::select! {
+            biased;
+            () = invocation.cancelled() => return Ok(Driven::Stopped),
+            result = round(session, submission, &owner, carrier, &specs, &batch, deadline.as_deref()) => result?,
+        };
+        match flow {
             Flow::Continue => continue,
             Flow::Stopped => return Ok(Driven::Stopped),
             Flow::Settled => break,
@@ -265,6 +282,7 @@ struct Settlement {
     turn: String,
     request_id: String,
     owner: Value,
+    invocation: Arc<Invocation>,
     coordinating: bool,
 }
 
@@ -274,6 +292,7 @@ impl Settlement {
         submission: &Arc<Submission>,
         carrier: &Investigation,
         record: &Value,
+        invocation: Arc<Invocation>,
     ) -> Self {
         Self {
             session: Arc::clone(session),
@@ -283,6 +302,7 @@ impl Settlement {
             turn: carrier.turn.clone(),
             request_id: submission.request_id.clone(),
             owner: owner_record(record, &carrier.turn),
+            invocation,
             coordinating: session.delegation().is_some(),
         }
     }
@@ -310,10 +330,18 @@ impl Settlement {
                 &self.owner,
                 target,
                 &self.turn,
+                Some(self.invocation.as_ref()),
             )
             .await?
         {
-            delegation::commit_deferred(&self.session, target, &self.turn, &changes, &messages)?;
+            delegation::commit_deferred(
+                &self.session,
+                target,
+                &self.turn,
+                &changes,
+                &messages,
+                Some(self.invocation.as_ref()),
+            )?;
             return Ok(true);
         }
         commit_candidate(
@@ -324,6 +352,7 @@ impl Settlement {
             output,
             &changes,
             &messages,
+            self.invocation.as_ref(),
         )?;
         if self.coordinating {
             delegation::notify(&self.session);
@@ -351,7 +380,8 @@ fn take_model_call(session: &Session, record: &Value, carrier: &Investigation) -
     let (rounds, _) = session.investigation_usage(
         record["requestId"].as_str().unwrap_or_default(),
         &carrier.record,
-    );
+        &carrier.turn,
+    )?;
     if rounds >= ceiling {
         return Err(Error::new("model-limit", 400));
     }
@@ -377,7 +407,15 @@ async fn round(
         &submission.request_id,
         Purpose::Answer,
     );
-    let frozen = prepare(session, sampling, &messages, specs, attribution, deadline)?;
+    let frozen = prepare(
+        session,
+        sampling,
+        &messages,
+        specs,
+        attribution,
+        deadline,
+        batch.qualification.as_deref(),
+    )?;
     let Some((reference, request, secret)) = compact_before_dispatch(
         session,
         submission,
@@ -386,6 +424,7 @@ async fn round(
         &history,
         frozen,
         deadline,
+        batch.qualification.as_deref(),
     )
     .await?
     else {
@@ -393,11 +432,27 @@ async fn round(
     };
     // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
     let pending = pending_attempt();
-    if !session.record_attempt(&submission.request_id, &reference, &pending)? {
+    if !qualification::record_attempt(
+        session,
+        batch.qualification.as_deref(),
+        &submission.request_id,
+        &reference,
+        &pending,
+    )? {
         return Ok(Flow::Stopped);
     }
     let started = started_at(&pending);
-    match dispatch(session, sampling, submission, &request, &secret, deadline).await {
+    match dispatch(
+        session,
+        sampling,
+        submission,
+        &request,
+        &secret,
+        deadline,
+        batch.qualification.as_deref(),
+    )
+    .await
+    {
         Ok(Dispatch::Cancelled) => Ok(Flow::Stopped),
         Ok(Dispatch::Result(result)) => {
             // 已收尾后到达的结果被丢弃:已保存的决定已经赢了。
@@ -410,7 +465,9 @@ async fn round(
                 )?;
                 return Ok(Flow::Stopped);
             }
-            session.record_attempt(
+            qualification::record_attempt(
+                session,
+                batch.qualification.as_deref(),
                 &submission.request_id,
                 &reference,
                 &succeeded_attempt(&result, started.as_deref()),
@@ -419,13 +476,15 @@ async fn round(
                 .as_array()
                 .is_none_or(|calls| calls.is_empty())
             {
-                remember_plain_text(session, carrier, &result)?;
+                remember_plain_text(session, carrier, &result, batch.qualification.as_deref())?;
                 return Ok(Flow::Continue);
             }
             run_batch(session, submission, record, batch, &adopted_calls(&result)?).await
         }
         Err(error) => {
-            session.record_attempt(
+            qualification::record_attempt(
+                session,
+                batch.qualification.as_deref(),
                 &submission.request_id,
                 &reference,
                 &failed_attempt(&error.code, started.as_deref()),
@@ -436,27 +495,33 @@ async fn round(
 }
 
 /// 保存一次普通文本停顿,再把缺失 end 的完成协议反馈注入同一调查。
-fn remember_plain_text(session: &Session, carrier: &Investigation, result: &Value) -> Result<()> {
+fn remember_plain_text(
+    session: &Session,
+    carrier: &Investigation,
+    result: &Value,
+    qualification: Option<&dyn Qualification>,
+) -> Result<()> {
     let text = stop_text(result)?;
-    let mut state = session.lock();
-    let conversation = state
-        .conversation_of(carrier.target())
-        .cloned()
-        .ok_or_else(corrupt)?;
-    let mut changes = Vec::new();
-    append_messages(
-        &mut changes,
-        &carrier.record,
-        &conversation,
-        vec![
-            json!({"role": "assistant", "content": text}),
-            json!({"role": "user", "content": tool::FEEDBACK}),
-        ],
-        &carrier.turn,
-    );
-    state.append(&changes)?;
-    state.apply(&changes);
-    Ok(())
+    qualification::qualified(session, qualification, |state| {
+        let conversation = state
+            .conversation_of(carrier.target())
+            .cloned()
+            .ok_or_else(corrupt)?;
+        let mut changes = Vec::new();
+        append_messages(
+            &mut changes,
+            &carrier.record,
+            &conversation,
+            vec![
+                json!({"role": "assistant", "content": text}),
+                json!({"role": "user", "content": tool::FEEDBACK}),
+            ],
+            &carrier.turn,
+        );
+        state.append(&changes)?;
+        state.apply(&changes);
+        Ok(())
+    })
 }
 
 /// 提交完成候选、它的 `end` 回执、turn 关闭与检查点条目。
@@ -471,48 +536,46 @@ pub(crate) fn commit_candidate(
     candidate: Value,
     changes: &[Value],
     messages: &[Value],
+    invocation: &Invocation,
 ) -> Result<()> {
-    let mut state = session.lock();
-    // 关闭已开始:检查点保持原样,候选不提交(关闭不是业务取消)。
-    if session.closing() {
-        return Ok(());
-    }
-    let active = state
-        .checkpoint
-        .as_ref()
-        .and_then(|workflow| checkpoint::entry(workflow, key))
-        .is_some_and(|entry| entry["status"] == "active");
-    if !active {
-        return Ok(());
-    }
-    let entry =
-        json!({"conversationKey": record_key, "status": "completed", "candidate": candidate});
-    let workflow = state.checkpoint.clone().ok_or_else(corrupt)?;
-    let conversation = state
-        .conversation_of(Target::Investigation(record_key))
-        .cloned()
-        .ok_or_else(corrupt)?;
-    let mut batch = changes.to_vec();
-    append_messages(
-        &mut batch,
-        record_key,
-        &conversation,
-        messages.to_vec(),
-        turn,
-    );
-    if let Some(value) = state.turns.get(turn) {
+    // closed_turn reads the host clock before either submission lock is taken.
+    let previous = session.turn(turn).ok_or_else(corrupt)?;
+    let closed = closed_turn(&previous, "completed", None, None);
+    qualification::qualified(session, Some(invocation), |state| {
+        let active = state
+            .checkpoint
+            .as_ref()
+            .and_then(|workflow| checkpoint::entry(workflow, key))
+            .is_some_and(|entry| {
+                entry["status"] == "active" && entry["conversationKey"] == record_key
+            });
+        if !active || state.turns.get(turn) != Some(&previous) {
+            return Err(invalid());
+        }
+        let entry =
+            json!({"conversationKey": record_key, "status": "completed", "candidate": candidate});
+        let workflow = state.checkpoint.clone().ok_or_else(corrupt)?;
+        let conversation = state
+            .conversation_of(Target::Investigation(record_key))
+            .cloned()
+            .ok_or_else(corrupt)?;
+        let mut batch = changes.to_vec();
+        append_messages(
+            &mut batch,
+            record_key,
+            &conversation,
+            messages.to_vec(),
+            turn,
+        );
+        batch.push(change(turn_id(turn), closed));
         batch.push(change(
-            turn_id(turn),
-            closed_turn(value, "completed", None, None),
+            checkpoint::WORKFLOW_KEY.to_owned(),
+            checkpoint::with_investigation(&workflow, key, entry),
         ));
-    }
-    batch.push(change(
-        checkpoint::WORKFLOW_KEY.to_owned(),
-        checkpoint::with_investigation(&workflow, key, entry),
-    ));
-    state.append(&batch)?;
-    state.apply(&batch);
-    Ok(())
+        state.append(&batch)?;
+        state.apply(&batch);
+        Ok(())
+    })
 }
 
 /// 系统前缀:围栏、配置指令与自动声明的完成义务。

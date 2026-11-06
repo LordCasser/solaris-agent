@@ -9,14 +9,18 @@ import type { WorkflowBinding, WorkflowReadOutput } from '../../../definitions/w
 import { ServiceError } from '../../../errors/serviceError.js';
 import { WORKFLOW_KEY, validKey, withInvestigation, withSaved } from '../../../records/checkpoint.js';
 import type { InvestigationEntry } from '../../../records/checkpoint.js';
+import type { Change } from '../../../storage/journal.js';
 import { clone, isJsonObject } from '../../../util/json.js';
-import { expired } from '../../../util/time.js';
+import { callLater, expired, millisecondsUntil } from '../../../util/time.js';
+import type { Timer } from '../../../util/time.js';
 import type { TurnOutcome } from '../../conversation/turn.js';
 import { artifactsDirOf, evidenceValue } from '../../tool/evidence.js';
 import type { CallRecord } from '../../tool/records.js';
-import { chainOf, completedEntry, openInvestigation, resumeCoordination } from './investigation.js';
+import { chainOf, completedEntry, coordinationCaller, openInvestigation, resumeCoordination } from './investigation.js';
+import { consume, pendingFor } from '../../conversation/delegation/message.js';
 import type { Investigation } from './investigation.js';
 import type { WorkflowPort } from './port.js';
+import { invocationPort } from './invocation.js';
 import { sampleDirect } from './request.js';
 import { runRound } from './round.js';
 
@@ -44,14 +48,61 @@ function preparedValue(port: WorkflowPort, call: CallRecord): unknown {
 /** Closed after its own advance returns; a later call is a stale handle. */
 export class WorkflowContext {
   private closed = false;
+  /** Invocation-local driving eligibility only; committed facts stay on the port. */
+  private readonly active = new Set<string>();
+  private readonly requestId: string;
+  private readonly port: WorkflowPort;
+  private readonly controller = new AbortController();
+  private readonly work = new Set<Promise<unknown>>();
+  private readonly inputSignal: AbortSignal;
+  private readonly relay: () => void;
+  private timer: Timer | undefined;
+  private closingActive: readonly string[] | undefined;
   /** Whether this invocation already persisted a phase result or the terminal. */
   changed = false;
 
-  constructor(private readonly port: WorkflowPort) {}
+  constructor(private readonly source: WorkflowPort) {
+    this.requestId = source.requestId;
+    this.inputSignal = source.signal;
+    this.port = invocationPort(source, this.controller.signal, () => this.check(), reason => this.close(reason));
+    this.relay = () => this.close('cancelled');
+    this.inputSignal.addEventListener('abort', this.relay, { once: true });
+    if (this.inputSignal.aborted) this.close('cancelled');
+    const deadline = source.deadline();
+    if (deadline !== undefined && !this.closed) {
+      const remaining = Math.max(0, millisecondsUntil(deadline));
+      if (!this.closed) {
+        const timer = callLater(remaining, () => this.close('deadline'));
+        if (this.closed) timer.cancel(); else this.timer = timer;
+      }
+    }
+  }
+
+  get signal(): AbortSignal { return this.controller.signal; }
+
+  /** Track rejections immediately, including host-detached public calls. */
+  private track<T>(promise: Promise<T>): Promise<T> {
+    this.work.add(promise);
+    void promise.then(() => this.work.delete(promise), () => this.work.delete(promise));
+    return promise;
+  }
+
+  /** Wait only for this invocation's original work, under the Session stop bound. */
+  async drain(): Promise<void> {
+    const work: Promise<unknown>[] = [...this.work];
+    for (const child of this.source.delegation?.children.values() ?? []) {
+      if (child.signal === this.signal && child.drive !== null) work.push(child.drive);
+    }
+    if (work.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([Promise.allSettled(work), new Promise<void>(resolve => { timer = setTimeout(resolve, this.source.stopWait()); })]);
+    } finally { clearTimeout(timer); }
+  }
 
   /** Reject use outside a live advance of a still-runnable input. */
   private check(): void {
-    if (this.closed || this.port.settled()) throw new ServiceError('invalid-workflow-call');
+    if (this.closed || this.controller.signal.aborted || this.source.requestId !== this.requestId || this.source.settled()) throw new ServiceError(this.controller.signal.reason === 'deadline' ? 'deadline' : 'invalid-workflow-call');
   }
 
   /** Reject a commit that would cross the round's own deadline or authority.
@@ -65,48 +116,80 @@ export class WorkflowContext {
       result and no final output may commit after it passed. */
   private admissible(): void {
     this.check();
+    if (this.active.size > 0) throw new ServiceError('invalid-workflow-call');
     if (expired(this.port.deadline())) throw new ServiceError('deadline');
     this.port.check('execute');
   }
 
+  /** Final invocation gate, called after all staging callbacks at the append. */
+  private qualifyPhase(): void {
+    const pastDeadline = expired(this.port.deadline());
+    // The deadline clock is a host callback too; read live eligibility after it.
+    this.check();
+    if (this.port.signal.aborted) throw new ServiceError('invalid-workflow-call');
+    if (pastDeadline) throw new ServiceError('deadline');
+    if (this.active.size > 0) throw new ServiceError('invalid-workflow-call');
+  }
+
   /** Close the handle once its own advance invocation returned. */
-  close(): void {
+  close(reason = 'invalid-workflow-call'): readonly string[] {
+    if (this.closingActive !== undefined) return this.closingActive;
+    this.closingActive = [...this.active];
     this.closed = true;
+    this.timer?.cancel();
+    this.inputSignal.removeEventListener('abort', this.relay);
+    this.controller.abort(reason);
+    return this.closingActive;
   }
 
   /** One direct no-tool sample; its text is cached under the stable key.
 
       The configuration name is resolved before the cache shortcut: a wrong
       name is invalid even when this key already has a saved answer. */
-  async request(key: string, configuration: string, material?: string): Promise<string> {
+  request(key: string, configuration: string, material?: string): Promise<string> {
+    return this.track(this.requestOnce(key, configuration, material));
+  }
+
+  private async requestOnce(key: string, configuration: string, material?: string): Promise<string> {
     this.check();
     validKey(key);
     this.port.binding(configuration);
     const cached = this.port.record().requests[key];
     if (cached !== undefined) return cached.text;
     const text = await sampleDirect(this.port, key, configuration, material);
+    this.check();
     this.changed = true;
     return text;
   }
 
   /** Create or reuse the isolated investigation addressed by the stable key. */
-  async investigate(key: string, configuration: string, material?: string): Promise<unknown> {
+  investigate(key: string, configuration: string, material?: string): Promise<unknown> {
+    return this.track(this.investigateKey(key, configuration, material));
+  }
+
+  private async investigateKey(key: string, configuration: string, material?: string): Promise<unknown> {
     this.check();
     validKey(key);
-    const entry = this.port.record().investigations[key];
-    if (entry !== undefined && entry.status === 'completed') {
-      this.port.readInvestigation(entry);
-      return clone(entry.candidate);
+    if (this.active.has(key)) throw new ServiceError('invalid-workflow-call');
+    this.active.add(key);
+    try {
+      const entry = this.port.record().investigations[key];
+      if (entry !== undefined && entry.status === 'completed') {
+        this.port.readInvestigation(entry);
+        return clone(entry.candidate);
+      }
+      const binding = this.port.binding(configuration);
+      return await this.drive(this.reuseOrOpen(key, binding, material));
+    } finally {
+      this.active.delete(key);
     }
-    const binding = this.port.binding(configuration);
-    return await this.drive(this.reuseOrOpen(key, binding, material));
   }
 
   /** Persist one phase result as the next checkpoint revision. */
   save(value: unknown): void {
     this.admissible();
-    const record = withSaved(this.port.record(), value);
-    this.port.save(record);
+    const prepared = clone(value);
+    this.port.save(latest => withSaved(latest, prepared), () => this.qualifyPhase());
     this.changed = true;
   }
 
@@ -114,8 +197,8 @@ export class WorkflowContext {
   finish(output: unknown): void {
     this.admissible();
     const readOutput: WorkflowReadOutput | undefined = this.port.channel.readOutput;
-    const final = readOutput === undefined ? output : this.validate(readOutput, output);
-    this.port.complete(final);
+    const final = clone(readOutput === undefined ? output : this.validate(readOutput, output));
+    this.port.complete(final, () => this.qualifyPhase());
     this.changed = true;
   }
 
@@ -165,8 +248,9 @@ export class WorkflowContext {
     const live = this.port.carrier(key);
     if (live !== undefined) return live;
     const { carrier, changes } = openInvestigation(this.port, binding, key, material ?? '');
-    this.port.registerInvestigation(carrier);
+    this.check();
     this.port.append(changes);
+    this.port.registerInvestigation(carrier);
     return carrier;
   }
 
@@ -176,7 +260,7 @@ export class WorkflowContext {
       accepted messages before every round, like an interactive main turn. */
   private async drive(carrier: Investigation): Promise<unknown> {
     const outcome: { candidate?: unknown } = {};
-    const settle = (settled: TurnOutcome): void => this.settle(carrier, settled, outcome);
+    const settle = (settled: TurnOutcome, extra?: readonly Change[]): boolean | void => this.settle(carrier, settled, outcome, extra);
     const chain = chainOf(this.port, carrier, settle);
     while (!this.port.settled() && outcome.candidate === undefined) {
       await resumeCoordination(this.port, carrier);
@@ -190,21 +274,42 @@ export class WorkflowContext {
 
       A saved stop already closed this investigation: its committed entry
       wins, and a candidate that raced the terminal is dropped. */
-  private settle(carrier: Investigation, settled: TurnOutcome, outcome: { candidate?: unknown }): void {
+  private settle(carrier: Investigation, settled: TurnOutcome, outcome: { candidate?: unknown }, extra: readonly Change[] = []): boolean | void {
     if (settled.status === 'completed') {
       if (this.port.settled()) return;
-      this.commitCandidate(carrier, settled.output, outcome);
-      return;
+      return this.commitCandidate(carrier, settled.output, outcome, extra);
     }
     if (settled.status === 'blocked') this.port.block(settled.code);
     else if (settled.status === 'failed') this.port.fail(settled.code);
   }
 
   /** Register the candidate in the checkpoint and drop its live carrier. */
-  private commitCandidate(carrier: Investigation, candidate: unknown, outcome: { candidate?: unknown }): void {
+  private commitCandidate(carrier: Investigation, candidate: unknown, outcome: { candidate?: unknown }, extra: readonly Change[]): boolean {
     const entry: InvestigationEntry = completedEntry(carrier, clone(candidate));
-    this.port.append([{ id: WORKFLOW_KEY, value: withInvestigation(this.port.record(), carrier.key, entry) }]);
+    // The deadline clock can reenter the host. Check live ownership only after
+    // it returns, immediately before choosing the material or candidate batch.
+    if (expired(this.port.deadline())) throw new ServiceError('deadline');
+    this.check();
+    if (this.port.signal.aborted || (this.port.delegation?.closing ?? false)) throw new ServiceError('cancelled');
+    const current = this.port.record();
+    const active = current.investigations[carrier.key];
+    if (!this.active.has(carrier.key) || this.port.carrier(carrier.key) !== carrier || active?.status !== 'active' || active.conversationKey !== carrier.conversation.key) {
+      throw new ServiceError('invalid-workflow-call');
+    }
+    const state = this.port.delegation;
+    if (state !== null) {
+      const caller = coordinationCaller(state, this.port, carrier);
+      if (pendingFor(state, caller).length > 0) {
+        // Material defers this candidate, but the admitted end must be paired
+        // before consume allocates the following physical message positions.
+        this.port.append(extra);
+        consume(state, caller);
+        return false;
+      }
+    }
+    this.port.append([...extra, { id: WORKFLOW_KEY, value: withInvestigation(current, carrier.key, entry) }]);
     this.port.dropInvestigation(carrier.key);
     outcome.candidate = candidate;
+    return true;
   }
 }

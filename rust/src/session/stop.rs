@@ -225,14 +225,13 @@ impl Session {
     /// 有限收尾一条被停的输入:发布终态、协作取消、等驱动任务结算,再写账与提升。
     ///
     /// 取消与打断并发送共用它,所以两条入口在批量提交之后的行为只可能相同。
-    /// 顺序负载:写账取的是 journal 首插序里最新的一条 attempt,先启动队首会让
-    /// 新 turn 自己的 attempt 顶到最前面,被停的那条从此没有任何人收尾,永远留在
-    /// pending。`queue=discard` 仍可能留下 fallback steer，收尾后总是尝试原 FIFO。
+    /// 写账按 canonical input 的冻结 request 归属结算全部 pending，再沿原 FIFO
+    /// 推进；新 turn 的 attempt 不属于本次结算。`queue=discard` 仍可能留下 fallback steer。
     async fn abandon(self: &Arc<Self>, submission: Arc<Submission>, view: Value) -> Result<()> {
         submission.finish(view);
         submission.cancel();
         submission.join().await;
-        self.record_stop_unknown();
+        self.record_stop_unknown(Some(&submission.request_id))?;
         self.pump()?;
         Ok(())
     }
@@ -497,24 +496,20 @@ impl Session {
             .map(|_| true)
     }
 
-    /// 把被放弃的 pending attempt 的结果记为未知;输入事实不受影响。
+    /// 将当前记录中符合归属的 pending attempts 一次性记为未知;输入事实不受影响。
     ///
-    /// cancel/close 在等待上限后停止等待:被放弃的模型调用不能永远 pending,
-    /// 输入保持它已保存的决定(或可恢复检查点),只有 attempt 的结果记为未知。
-    pub(crate) fn record_stop_unknown(&self) {
-        // BTreeMap 只有字典序,而 attempt 键的字典序与接纳时间序无关;多个
-        // pending attempt 共存时按字典序会选错对象。
-        let pending = {
-            let state = self.lock();
-            latest_pending_attempt(&state.journal)
-        };
-        let Some((id, attempt)) = pending else {
-            return;
-        };
-        let _ = self.append(&[change(
-            id,
-            crate::core::model::stopped_unknown_attempt(&attempt),
-        )]);
+    /// `Some(request_id)` 用于 abandon,只选择 `request:<ref>.owner.submissionId`
+    /// 与该输入相同的 pending attempt;`None` 用于 close,选择全 session。选择、
+    /// 单批 append 与镜像采用都在同一 SessionState 锁内。append 失败时不 apply
+    /// 候选,也不部分结算。
+    pub(crate) fn record_stop_unknown(&self, request_id: Option<&str>) -> Result<()> {
+        let mut state = self.lock();
+        let changes = stop_unknown_changes(&state.journal, request_id)?;
+        if !changes.is_empty() {
+            state.append(&changes)?;
+            state.apply(&changes);
+        }
+        Ok(())
     }
 
     /// 等待本 session 停稳:没有未收尾的已提交事实时才返回。
@@ -603,7 +598,7 @@ impl Session {
             submission.join().await;
         }
         crate::core::conversation::delegation::join_tasks(self).await;
-        self.record_stop_unknown();
+        let _ = self.record_stop_unknown(None);
         self.lock().cancel_timer();
         self.lock().journal.close();
     }
@@ -714,7 +709,10 @@ fn apply_stop(
     }
     publish_discards(state, discarded);
     if state.interactive() {
-        if let Some(turn) = state.input(&request_id).and_then(|input| input["turnId"].as_str()) {
+        if let Some(turn) = state
+            .input(&request_id)
+            .and_then(|input| input["turnId"].as_str())
+        {
             super::steer::publish_turn(state, turn);
         }
     }
@@ -739,23 +737,98 @@ fn has_open_turn(state: &SessionState, record: Option<&Value>) -> bool {
         .is_some_and(|turn| OPEN_TURNS.contains(&turn["status"].as_str().unwrap_or_default()))
 }
 
-/// journal 首插序中的最新 attempt 记录,仅当它仍是 pending。
-/// attempt 键的字典序与接纳时间序无关;"最新"以 journal 维护的首插序为准
-/// (重放序即文件序,键覆盖不改位),与 Python dict / TS Map 的插入序语义
-/// 一致。逆序第一条 attempt 若已结算即没有 pending——不回溯更早的 attempt,
-/// 已结算输入的迟到结果不会借此复活。
-fn latest_pending_attempt(journal: &Journal) -> Option<(String, Value)> {
+/// A logical attempt selected from either its legacy or suffixed journal key.
+/// `value` borrows the current Journal projection; selection never copies the log.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SelectedAttempt<'a> {
+    pub(super) id: &'a str,
+    pub(super) request_reference: &'a str,
+    pub(super) number: u64,
+    pub(super) value: &'a Value,
+    suffixed: bool,
+}
+
+/// Select the authoritative persisted form for every `(request reference, number)`.
+/// The suffixed form always wins; disagreeing terminal forms are corrupt.
+pub(super) fn select_attempts(journal: &Journal) -> Result<Vec<SelectedAttempt<'_>>> {
     let records = journal.records();
-    for id in journal.order().iter().rev() {
-        if !id.starts_with("attempt:") {
+    let mut selected: Vec<SelectedAttempt<'_>> = Vec::new();
+    for id in journal.order() {
+        let Some(key) = id.strip_prefix("attempt:") else {
             continue;
+        };
+        let Some(value) = records.get(id) else {
+            continue;
+        };
+        let (reference, number, suffixed) = match key.rsplit_once(':') {
+            Some((reference, suffix)) if suffix.parse::<u64>().is_ok() => {
+                let number = suffix.parse::<u64>().expect("parsed suffix");
+                if value["number"].as_u64() != Some(number) {
+                    return Err(Error::new("corrupt-session", 503));
+                }
+                (reference, number, true)
+            }
+            _ => {
+                let Some(number) = value["number"].as_u64() else {
+                    return Err(Error::new("corrupt-session", 503));
+                };
+                (key, number, false)
+            }
+        };
+        if let Some(prior) = selected
+            .iter_mut()
+            .find(|prior| prior.request_reference == reference && prior.number == number)
+        {
+            if prior.suffixed == suffixed {
+                return Err(Error::new("corrupt-session", 503));
+            }
+            let prior_terminal = prior.value["status"] != "pending";
+            let next_terminal = value["status"] != "pending";
+            if prior_terminal && next_terminal && prior.value != value {
+                return Err(Error::new("corrupt-session", 503));
+            }
+            let choose_next = suffixed;
+            if choose_next {
+                *prior = SelectedAttempt {
+                    id,
+                    request_reference: reference,
+                    number,
+                    value,
+                    suffixed,
+                };
+            }
+        } else {
+            selected.push(SelectedAttempt {
+                id,
+                request_reference: reference,
+                number,
+                value,
+                suffixed,
+            });
         }
-        return records
-            .get(id)
-            .filter(|value| value["status"] == "pending")
-            .map(|value| (id.clone(), value.clone()));
     }
-    None
+    Ok(selected)
+}
+
+/// From the authoritative attempt forms, collect pending records owned by the stopped input.
+/// The caller holds SessionState's lock across selection, append, and mirror adoption.
+fn stop_unknown_changes(journal: &Journal, request_id: Option<&str>) -> Result<Vec<Value>> {
+    let records = journal.records();
+    select_attempts(journal)?
+        .into_iter()
+        .filter(|attempt| attempt.value["status"] == "pending")
+        .filter(|attempt| {
+            let request = records.get(&format!("request:{}", attempt.request_reference));
+            let owner = request.and_then(|record| record["owner"]["submissionId"].as_str());
+            request_id.is_none_or(|request_id| owner == Some(request_id))
+        })
+        .map(|attempt| {
+            Ok(change(
+                attempt.id.to_owned(),
+                crate::core::model::stopped_unknown_attempt(attempt.value),
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -765,13 +838,14 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::tempdir;
 
-    use super::{Journal, latest_pending_attempt};
+    use super::{Journal, stop_unknown_changes};
 
-    fn attempt(status: &str) -> Value {
-        json!({"status": status})
+    fn legacy_attempt(reference: &str, status: &str, number: u64) -> Value {
+        let mut record = attempt(reference, status, number);
+        record["id"] = json!(format!("attempt:{reference}"));
+        record
     }
 
-    /// 逐批追加生成 journal:每批一次提交,文件序即插入序。
     fn seeded(path: &Path, batches: &[Value]) -> Journal {
         let mut journal = Journal::open(path).unwrap();
         for batch in batches {
@@ -780,91 +854,212 @@ mod tests {
         journal
     }
 
-    /// 字典序与接纳序相反的反例:先接纳字典序最大的 reference,再接纳较小
-    /// 的。"最新 pending"是最后一条插入的,不是字典序最大的一条;尾部的
-    /// 非 attempt 记录被跳过。若仍按 BTreeMap 逆字典序选取,这里会选中
-    /// `attempt:9d1f22aa:1`。
+    fn request(reference: &str, owner: &str) -> Value {
+        request_with_purpose(reference, owner, "answer")
+    }
+
+    fn request_with_purpose(reference: &str, owner: &str, purpose: &str) -> Value {
+        json!({"id": format!("request:{reference}"), "value": {
+            "purpose": purpose,
+            "owner": {"submissionId": owner}
+        }})
+    }
+
+    fn attempt(reference: &str, status: &str, number: u64) -> Value {
+        json!({"id": format!("attempt:{reference}:{number}"), "value": {
+            "number": number,
+            "status": status,
+            "startedAt": "2026-01-01T00:00:00Z",
+            "usage": {"inputTokens": 4},
+            "finalFields": {"preserve": true}
+        }})
+    }
+
     #[test]
-    fn latest_pending_attempt_follows_journal_order_not_lexicographic_order() {
+    fn legacy_pending_attempt_is_closed_under_its_original_key() {
+        let directory = tempdir().unwrap();
+        let journal = seeded(
+            &directory.path().join("session.jsonl"),
+            &[
+                request("legacy-ref", "input-a"),
+                legacy_attempt("legacy-ref", "pending", 3),
+            ],
+        );
+
+        let selected = super::select_attempts(&journal).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "attempt:legacy-ref");
+        assert_eq!(selected[0].request_reference, "legacy-ref");
+        assert_eq!(selected[0].number, 3);
+        let changes = stop_unknown_changes(&journal, Some("input-a")).unwrap();
+        assert_eq!(changes[0]["id"], "attempt:legacy-ref");
+        assert_eq!(changes[0]["value"]["status"], "failed");
+    }
+
+    #[test]
+    fn suffixed_form_arbitrates_each_logical_attempt_and_preserves_distinct_numbers() {
+        let directory = tempdir().unwrap();
+        let journal = seeded(
+            &directory.path().join("session.jsonl"),
+            &[
+                request("new-terminal", "input-a"),
+                legacy_attempt("new-terminal", "pending", 1),
+                attempt("new-terminal", "succeeded", 1),
+                request("new-pending", "input-a"),
+                legacy_attempt("new-pending", "succeeded", 1),
+                attempt("new-pending", "pending", 1),
+                request("same-terminal", "input-a"),
+                legacy_attempt("same-terminal", "failed", 1),
+                attempt("same-terminal", "failed", 1),
+                request("many", "input-a"),
+                legacy_attempt("many", "pending", 1),
+                attempt("many", "pending", 2),
+                request("other", "input-b"),
+                legacy_attempt("other", "pending", 1),
+                request_with_purpose("summary-job", "input-a", "summary"),
+                attempt("summary-job", "pending", 1),
+                json!({"id": "summary:input-a", "value": {"status": "pending", "number": 1}}),
+            ],
+        );
+
+        let selected = super::select_attempts(&journal).unwrap();
+        assert_eq!(selected.len(), 7);
+        for reference in ["new-terminal", "new-pending", "same-terminal"] {
+            let chosen = selected
+                .iter()
+                .find(|attempt| attempt.request_reference == reference)
+                .unwrap();
+            assert_eq!(chosen.id, format!("attempt:{reference}:1"));
+        }
+        assert!(selected.iter().any(|attempt| {
+            attempt.request_reference == "many"
+                && attempt.number == 1
+                && attempt.id == "attempt:many"
+        }));
+        assert!(selected.iter().any(|attempt| {
+            attempt.request_reference == "many"
+                && attempt.number == 2
+                && attempt.id == "attempt:many:2"
+        }));
+        let changes = stop_unknown_changes(&journal, Some("input-a")).unwrap();
+        let ids: Vec<_> = changes
+            .iter()
+            .map(|change| change["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "attempt:new-pending:1",
+                "attempt:many",
+                "attempt:many:2",
+                "attempt:summary-job:1",
+            ]
+        );
+        assert!(!ids.contains(&"attempt:new-terminal"));
+        assert!(!ids.contains(&"attempt:same-terminal"));
+    }
+
+    #[test]
+    fn conflicting_terminal_forms_and_mismatched_suffix_are_corrupt() {
+        let directory = tempdir().unwrap();
+        let journal = seeded(
+            &directory.path().join("session.jsonl"),
+            &[
+                legacy_attempt("conflict", "succeeded", 1),
+                attempt("conflict", "failed", 1),
+            ],
+        );
+        assert_eq!(
+            super::select_attempts(&journal).unwrap_err().code,
+            "corrupt-session"
+        );
+
+        let other = seeded(
+            &directory.path().join("other.jsonl"),
+            &[json!({"id": "attempt:bad:2", "value": {"number": 1, "status": "pending"}})],
+        );
+        assert_eq!(
+            super::select_attempts(&other).unwrap_err().code,
+            "corrupt-session"
+        );
+    }
+
+    #[test]
+    fn stop_settles_every_pending_attempt_owned_by_the_input() {
+        let directory = tempdir().unwrap();
+        let journal = seeded(
+            &directory.path().join("session.jsonl"),
+            &[
+                request("first", "input-a"),
+                attempt("first", "pending", 1),
+                request("second", "input-a"),
+                attempt("second", "pending", 1),
+                request("settled", "input-a"),
+                attempt("settled", "succeeded", 1),
+                request("other", "input-b"),
+                attempt("other", "pending", 1),
+            ],
+        );
+
+        let changes = stop_unknown_changes(&journal, Some("input-a")).unwrap();
+        let ids: Vec<_> = changes
+            .iter()
+            .map(|change| change["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["attempt:first:1", "attempt:second:1"]);
+        for change in changes {
+            let value = &change["value"];
+            assert_eq!(value["status"], "failed");
+            assert_eq!(value["error"]["code"], "stop-unknown");
+            assert_eq!(value["number"], 1);
+            assert_eq!(value["startedAt"], "2026-01-01T00:00:00Z");
+            assert_eq!(value["usage"]["inputTokens"], 4);
+            assert_eq!(value["finalFields"]["preserve"], true);
+        }
+    }
+
+    #[test]
+    fn session_close_selects_all_pending_owners_and_does_not_backtrack_over_settled() {
+        let directory = tempdir().unwrap();
+        let journal = seeded(
+            &directory.path().join("session.jsonl"),
+            &[
+                request("earlier", "input-a"),
+                attempt("earlier", "pending", 1),
+                request("later", "input-b"),
+                attempt("later", "succeeded", 1),
+            ],
+        );
+
+        let changes = stop_unknown_changes(&journal, None).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["id"], "attempt:earlier:1");
+    }
+
+    #[test]
+    fn journal_append_rejection_adopts_no_stop_unknown_changes() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let journal = seeded(
-            &path,
-            &[
-                json!({"id": "attempt:9d1f22aa:1", "value": attempt("pending")}),
-                json!({"id": "attempt:5c2b11bb:1", "value": attempt("pending")}),
-                json!({"id": "attempt:3a4c00cc:1", "value": attempt("pending")}),
-                json!({"id": "input:9d1f22aa", "value": json!({"status": "accepted"})}),
-            ],
-        );
+        let mut journal = Journal::open(path).unwrap();
+        let oversized = json!({
+            "id": "attempt:large:1",
+            "value": {
+                "number": 1,
+                "status": "pending",
+                "startedAt": "x",
+                "payload": "x".repeat(1_048_400)
+            }
+        });
+        journal.append(&[oversized]).unwrap();
+        journal.append(&[request("large", "input-a")]).unwrap();
+        let before = journal.records().clone();
+        let changes = stop_unknown_changes(&journal, Some("input-a")).unwrap();
 
-        let (id, value) = latest_pending_attempt(&journal).unwrap();
-        assert_eq!(id, "attempt:3a4c00cc:1");
-        assert_eq!(value["status"], "pending");
-
-        // 冷重放按文件序重建同一接纳序:实时追加与冷重放给出同一选取。
-        let replayed = Journal::open(&path).unwrap();
-        assert_eq!(replayed.order(), journal.order());
+        assert_eq!(changes.len(), 1);
         assert_eq!(
-            latest_pending_attempt(&replayed).unwrap().0,
-            "attempt:3a4c00cc:1"
+            journal.append(&changes).unwrap_err().code,
+            "record-too-large"
         );
-    }
-
-    /// 最新 attempt 已结算即无 pending,不回溯更早的:更早的 pending 不该被
-    /// 记成未知。字典序恰好还会先选中仍 pending 的 z,任何"任选一条
-    /// pending"的实现都会在此出错。
-    #[test]
-    fn a_settled_newest_attempt_leaves_no_pending_without_backtracking() {
-        let directory = tempdir().unwrap();
-        let journal = seeded(
-            &directory.path().join("session.jsonl"),
-            &[
-                json!({"id": "attempt:9d1f22aa:1", "value": attempt("pending")}),
-                json!({"id": "attempt:3a4c00cc:1", "value": attempt("completed")}),
-            ],
-        );
-
-        assert!(latest_pending_attempt(&journal).is_none());
-    }
-
-    /// 同一 reference 的序号按接纳顺序共存:选取走 journal 序,落在最后
-    /// 接纳的序号上。
-    #[test]
-    fn the_newest_attempt_of_one_reference_wins_across_its_numbers() {
-        let directory = tempdir().unwrap();
-        let journal = seeded(
-            &directory.path().join("session.jsonl"),
-            &[
-                json!({"id": "attempt:5c2b11bb:1", "value": attempt("pending")}),
-                json!({"id": "attempt:5c2b11bb:2", "value": attempt("pending")}),
-                json!({"id": "attempt:5c2b11bb:3", "value": attempt("pending")}),
-            ],
-        );
-
-        assert_eq!(
-            latest_pending_attempt(&journal).unwrap().0,
-            "attempt:5c2b11bb:3"
-        );
-    }
-
-    /// 覆写不改首插位:终态补全 `:1` 之后它仍排在 `:2` 之前,所以最新
-    /// pending 是 `:2`。若按"最后写过"取序,已结算的 `:1` 会被错当最新,
-    /// 停止收尾就会漏写未知结果。
-    #[test]
-    fn overwriting_a_key_keeps_its_first_journal_position() {
-        let directory = tempdir().unwrap();
-        let journal = seeded(
-            &directory.path().join("session.jsonl"),
-            &[
-                json!({"id": "attempt:5c2b11bb:1", "value": attempt("pending")}),
-                json!({"id": "attempt:5c2b11bb:2", "value": attempt("pending")}),
-                json!({"id": "attempt:5c2b11bb:1", "value": attempt("completed")}),
-            ],
-        );
-
-        let (id, value) = latest_pending_attempt(&journal).unwrap();
-        assert_eq!(id, "attempt:5c2b11bb:2");
-        assert_eq!(value["status"], "pending");
+        assert_eq!(journal.records(), &before);
     }
 }

@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::core::conversation::append_messages;
+use crate::core::execution::qualification::{self, Qualification};
 use crate::core::tool::{evidence, projection, receipt};
 use crate::errors::{Error, Result};
 use crate::session::{Session, Target, change};
@@ -20,9 +21,12 @@ pub(crate) fn succeed(
     prepared: &Value,
     value: &Value,
     staged: &[Value],
+    qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
     let directory = session.artifacts_dir();
-    let evidence_record = evidence::shape(value, &directory)?;
+    let evidence_record = qualification::qualified(session, qualification, |_| {
+        evidence::shape(value, &directory)
+    })?;
     let content = projection::project(&evidence_record, None, &directory)?;
     let mut terminal = match session.call(call["callRef"].as_str().unwrap_or_default()) {
         Some(existing) => existing,
@@ -32,7 +36,15 @@ pub(crate) fn succeed(
     terminal["prepared"] = prepared.clone();
     terminal["evidence"] = evidence_record;
     let message = receipt::tool_value(call, &content, false);
-    commit(session, target, call, terminal, message, staged)
+    commit(
+        session,
+        target,
+        call,
+        terminal,
+        message,
+        staged,
+        qualification,
+    )
 }
 
 /// 提交一次失败的协调调用:对话在回执后继续。
@@ -43,6 +55,7 @@ pub(crate) fn fail(
     call: &Value,
     turn: &str,
     error: &Error,
+    qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
     let directory = session.artifacts_dir();
     let mut failure = receipt::failure(&error.code);
@@ -68,6 +81,7 @@ pub(crate) fn fail(
         terminal,
         receipt::tool_value(call, &text, true),
         &[],
+        qualification,
     )
 }
 
@@ -79,11 +93,12 @@ pub(crate) fn reject(
     call: &Value,
     turn: &str,
     code: &str,
+    qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
     let directory = session.artifacts_dir();
     let terminal = receipt::rejected(call, record, turn, code, &directory)?;
     let message = receipt::tool_value(call, &receipt::error_text(code), true);
-    commit(session, target, call, terminal, message, &[])
+    commit(session, target, call, terminal, message, &[], qualification)
 }
 
 /// end 完成被推迟时,先把 end 回执与终态变更成批入史,循环继续。
@@ -93,23 +108,25 @@ pub(crate) fn commit_deferred(
     turn: &str,
     changes: &[Value],
     messages: &[Value],
+    qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
-    let mut state = session.lock();
-    let conversation = state
-        .conversation_of(target)
-        .cloned()
-        .ok_or_else(|| Error::new("corrupt-session", 503))?;
-    let mut batch = changes.to_vec();
-    append_messages(
-        &mut batch,
-        &target.record_id(),
-        &conversation,
-        messages.to_vec(),
-        turn,
-    );
-    state.append(&batch)?;
-    state.apply(&batch);
-    Ok(())
+    qualification::qualified(session, qualification, |state| {
+        let conversation = state
+            .conversation_of(target)
+            .cloned()
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        let mut batch = changes.to_vec();
+        append_messages(
+            &mut batch,
+            &target.record_id(),
+            &conversation,
+            messages.to_vec(),
+            turn,
+        );
+        state.append(&batch)?;
+        state.apply(&batch);
+        Ok(())
+    })
 }
 
 /// 带守卫的整批提交:调用已非 running 时不再改写它。
@@ -120,31 +137,33 @@ fn commit(
     terminal: Value,
     message: Value,
     staged: &[Value],
+    qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
     let corrupt = || Error::new("corrupt-session", 503);
     let call_ref = call["callRef"].as_str().unwrap_or_default().to_owned();
     let turn = terminal["turnId"].as_str().unwrap_or_default().to_owned();
-    let mut state = session.lock();
-    if state
-        .calls
-        .get(&call_ref)
-        .is_some_and(|existing| existing["status"] != "running")
-    {
-        return Ok(());
-    }
-    let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
-    let mut batch = staged.to_vec();
-    batch.push(change(format!("call:{call_ref}"), terminal));
-    append_messages(
-        &mut batch,
-        &target.record_id(),
-        &conversation,
-        vec![message],
-        &turn,
-    );
-    state.append(&batch)?;
-    state.apply(&batch);
-    Ok(())
+    qualification::qualified(session, qualification, |state| {
+        if state
+            .calls
+            .get(&call_ref)
+            .is_some_and(|existing| existing["status"] != "running")
+        {
+            return Ok(());
+        }
+        let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
+        let mut batch = staged.to_vec();
+        batch.push(change(format!("call:{call_ref}"), terminal));
+        append_messages(
+            &mut batch,
+            &target.record_id(),
+            &conversation,
+            vec![message],
+            &turn,
+        );
+        state.append(&batch)?;
+        state.apply(&batch);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

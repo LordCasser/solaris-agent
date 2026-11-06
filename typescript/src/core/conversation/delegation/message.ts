@@ -38,6 +38,7 @@ export function pendingFor(state: DelegationState, caller: Caller): InboxRecord[
 
 /** Append the accepted messages as internal user entries in order. */
 export function consume(state: DelegationState, caller: Caller): boolean {
+  caller.qualify?.();
   const inbox = pendingFor(state, caller);
   if (inbox.length === 0) return false;
   const base = caller.history().length;
@@ -48,6 +49,7 @@ export function consume(state: DelegationState, caller: Caller): boolean {
       return messageChange(appended, caller.scope);
     }),
   );
+  caller.qualify?.();
   state.commit(batch);
   return true;
 }
@@ -114,6 +116,7 @@ function send(state: DelegationState, caller: Caller, entry: ToolCallEntry, conv
     };
     return { changes: [{ id: inboxKey(entry.callRef), value: record }], record };
   });
+  caller.qualify?.();
   staged.push(...delivery.changes);
   return { messageId: delivery.record.messageId, accepted: true };
 }
@@ -143,26 +146,32 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
   });
   const frozen = buildRequest(target.source.configuration, target.source.model, messages, attribution);
   frozen.record.historyUntilCommit = prepared.untilCommit;
+  caller.qualify?.();
   state.commit([{ id: `request:${frozen.ref}`, value: frozen.record }]);
   state.port.check('execute');
   const secret = state.port.secretFor(target.source.provider);
   if (exceedsContext(frozen.record, target.source.model)) throw new ServiceError('context-budget');
   const pending = pendingAttempt();
+  caller.qualify?.();
   if (!state.port.recordAttempt(caller.requestId, frozen.ref, pending)) throw new ServiceError('cancelled');
   let result: ModelResult;
   try {
     result = await runAttempt(state.port.protocol, target.source.provider, frozen.record, secret, {
-      signal: state.port.signalFor(caller.requestId),
+      signal: caller.signal ?? state.port.signalFor(caller.requestId),
       deadlineAt: caller.deadlineAt,
     });
   } catch (error) {
     const code = attemptFailure(error);
-    state.port.recordAttempt(caller.requestId, frozen.ref, failedAttempt(code, pending.startedAt, error));
+    const terminal = failedAttempt(code, pending.startedAt, error);
+    if (caller.signal?.aborted && caller.recordCleanupAttempt !== undefined) caller.recordCleanupAttempt(frozen.ref, terminal);
+    else state.port.recordAttempt(caller.requestId, frozen.ref, terminal);
     if (error instanceof ServiceError) throw error;
     if (error instanceof ModelError) throw new ServiceError(error.code);
     throw new ServiceError(code);
   }
-  state.port.recordAttempt(caller.requestId, frozen.ref, succeededAttempt(result, pending.startedAt));
+  const terminal = succeededAttempt(result, pending.startedAt);
+  caller.qualify?.();
+  state.port.recordAttempt(caller.requestId, frozen.ref, terminal);
   return { answer: answerText(result) };
 }
 

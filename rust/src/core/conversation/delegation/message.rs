@@ -5,9 +5,11 @@ use serde_json::{Value, json};
 use super::state;
 use crate::core::context::build_interactive_messages;
 use crate::core::conversation::inbox::{self, TargetKind};
-use crate::core::execution::{Carrier, Dispatch, attribution, dispatch, stop_text};
+use crate::core::execution::qualification::{self, Qualification};
+use crate::core::execution::{Carrier, Dispatch, attribution, stop_text};
 use crate::core::model::{
-    Purpose, Sampling, build_request, failed_attempt, pending_attempt, started_at, succeeded_attempt,
+    Purpose, Sampling, build_request, failed_attempt, pending_attempt, started_at,
+    succeeded_attempt,
 };
 use crate::errors::{Error, Result};
 use crate::session::{Session, SessionState, Submission, Target, change};
@@ -52,43 +54,49 @@ pub(crate) fn pending_for(session: &Session, target: Target<'_>, turn_id: &str) 
 /// 按接纳顺序把待消费消息作为内部 user 条目入史,同批标记已消费。
 ///
 /// 返回是否消费了消息:调用方据此决定是否继续循环而不是提交完成。
-pub(crate) fn consume(session: &Session, target: Target<'_>, turn_id: &str) -> Result<bool> {
+pub(crate) fn consume_qualified(
+    session: &Session,
+    target: Target<'_>,
+    turn_id: &str,
+    qualification: Option<&dyn Qualification>,
+) -> Result<bool> {
     let pending = pending_for(session, target, turn_id);
     if pending.is_empty() {
         return Ok(false);
     }
-    let mut state = session.lock();
-    let conversation = state
-        .conversation_of(target)
-        .cloned()
-        .ok_or_else(|| Error::new("corrupt-session", 503))?;
-    let marks: Vec<Value> = pending
-        .iter()
-        .map(|message| {
-            let mut consumed = message.clone();
-            consumed["delivery"] = json!("consumed");
-            change(
-                state::inbox_key(message["messageId"].as_str().unwrap_or_default()),
-                consumed,
-            )
-        })
-        .collect();
-    let entries: Vec<Value> = pending
-        .iter()
-        .map(|message| json!({"role": "user", "content": internal_text(message)}))
-        .collect();
-    let mut changes = Vec::new();
-    let claimed = inbox::claim(
-        &mut changes,
-        &target.record_id(),
-        &conversation,
-        marks,
-        entries,
-        turn_id,
-    );
-    state.append(&changes)?;
-    state.apply(&changes);
-    Ok(claimed)
+    qualification::qualified(session, qualification, |state| {
+        let conversation = state
+            .conversation_of(target)
+            .cloned()
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        let marks: Vec<Value> = pending
+            .iter()
+            .map(|message| {
+                let mut consumed = message.clone();
+                consumed["delivery"] = json!("consumed");
+                change(
+                    state::inbox_key(message["messageId"].as_str().unwrap_or_default()),
+                    consumed,
+                )
+            })
+            .collect();
+        let entries: Vec<Value> = pending
+            .iter()
+            .map(|message| json!({"role": "user", "content": internal_text(message)}))
+            .collect();
+        let mut changes = Vec::new();
+        let claimed = inbox::claim(
+            &mut changes,
+            &target.record_id(),
+            &conversation,
+            marks,
+            entries,
+            turn_id,
+        );
+        state.append(&changes)?;
+        state.apply(&changes);
+        Ok(claimed)
+    })
 }
 
 /// 闭合一条对话时显式丢弃它的待消费消息;已消费的事实保持不变。
@@ -147,6 +155,7 @@ pub(crate) async fn run(
     target: Target<'_>,
     call: &Value,
     prepared: &Value,
+    qualification: Option<&dyn Qualification>,
 ) -> Result<(Option<Value>, Vec<Value>)> {
     let content = prepared["content"].as_str().unwrap_or_default();
     if content.is_empty() || content.chars().count() > CONTENT_LIMIT {
@@ -156,7 +165,7 @@ pub(crate) async fn run(
         let outcome = send(session, target, call, prepared)?;
         return Ok((Some(outcome.0), outcome.1));
     }
-    let answer = ask(session, submission, record, target, prepared).await?;
+    let answer = ask(session, submission, record, target, prepared, qualification).await?;
     Ok((answer, Vec::new()))
 }
 
@@ -210,12 +219,15 @@ async fn ask(
     record: &Value,
     target: Target<'_>,
     prepared: &Value,
+    qualification: Option<&dyn Qualification>,
 ) -> Result<Option<Value>> {
     let caller = caller_entry(session, target)?;
     let conversation_id = prepared["conversationId"].as_str().unwrap_or_default();
     let entry = state::require_same_tree(session, &caller.key, conversation_id, false)?;
     let closed = closed_history(session, &entry)?;
-    let through_index = closed.last().and_then(|message| message["index"].as_u64())
+    let through_index = closed
+        .last()
+        .and_then(|message| message["index"].as_u64())
         .ok_or_else(|| Error::new("corrupt-session", 503))?;
     let history = session.history_context_through(state::target_of(&entry), through_index)?;
     let mut messages = build_interactive_messages(&history.messages);
@@ -234,23 +246,39 @@ async fn ask(
     );
     let (reference, mut request) = build_request(sampling, &messages, &[], attribution);
     request["historyUntilCommit"] = json!(history.until_commit);
-    session.append(&[change(format!("request:{reference}"), request.clone())])?;
+    qualification::qualified(session, qualification, |state| {
+        state.append(&[change(format!("request:{reference}"), request.clone())])?;
+        Ok(())
+    })?;
     session.check("execute")?;
+    qualification::check(session, qualification)?;
     let secret = session.resolve_secret_for(sampling.provider)?;
+    qualification::check(session, qualification)?;
     if exceeds_context(&request, sampling.entry) {
         return Err(Error::new("context-budget", 400));
     }
     // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
     let pending = pending_attempt();
-    if !session.record_attempt(request_id, &reference, &pending)? {
+    if !qualification::record_attempt(session, qualification, request_id, &reference, &pending)? {
         return Ok(None);
     }
     let started = started_at(&pending);
-    let outcome = dispatch(session, sampling, submission, &request, &secret, deadline).await;
+    let outcome = crate::core::execution::dispatch_qualified(
+        session,
+        sampling,
+        submission,
+        &request,
+        &secret,
+        deadline,
+        qualification,
+    )
+    .await;
     match outcome {
         Ok(Dispatch::Cancelled) => Ok(None),
         Ok(Dispatch::Result(result)) => {
-            session.record_attempt(
+            qualification::record_attempt(
+                session,
+                qualification,
                 request_id,
                 &reference,
                 &succeeded_attempt(&result, started.as_deref()),
@@ -259,7 +287,9 @@ async fn ask(
             Ok(Some(json!({"answer": text})))
         }
         Err(error) => {
-            session.record_attempt(
+            qualification::record_attempt(
+                session,
+                qualification,
                 request_id,
                 &reference,
                 &failed_attempt(&error.code, started.as_deref()),

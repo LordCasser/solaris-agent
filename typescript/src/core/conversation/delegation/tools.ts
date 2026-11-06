@@ -25,6 +25,7 @@ export type CoordinationOutcome = {
 
 /** Prepare and run one coordination system call inside its caller. */
 export async function runCoordination(state: DelegationState, caller: Caller, entry: ToolCallEntry): Promise<CoordinationOutcome> {
+  caller.qualify?.();
   const spec = COORDINATION_TOOLS.get(entry.name);
   if (spec === undefined) throw new ServiceError('internal-error', 500);
   const prepared = prepareArguments(spec, entry.arguments);

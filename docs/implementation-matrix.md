@@ -1,5 +1,13 @@
 # 跨语言实施与验收
 
+## S7 同阶段并行调查（2026-11-06，已验收）
+
+S5 已提交 `68c71e6`。S7 将宿主原生异步组合不同稳定 key 的调查纳入[共同合同与设计](../openspec/changes/rewrite-native-sdks/design-s7-investigations.md)：各项独立对话、turn、冻结请求和额度，Session 从最新 checkpoint 按 key 串行合并。Context 保证同 key 在途唯一及最终阶段门，退出先撤销原 invocation，再有限回收；直接请求、摘要、工具与创建链后代不能借后续阶段恢复旧资格。全部原 pending attempt 按冻结 owner 与权威身份结算，root／loop／continuation 恢复不刷新额度。
+
+最终全量为 **Python648项／573子例、TypeScript647项、Rust583项（228单元+355集成）**。实际wheel、tarball、crate源码外消费均通过双调查重叠、逆序完成、重复key及提前阶段提交拒绝、cold零派发；101个Python、172个TS运行／声明／提示资产与107个Rust源码文件逐字匹配冻结候选。根12项spec、三语言各1项spec、change及diff检查通过。
+
+独立Luna静态审查与父代复核关闭了Rust混键停止／额度解释、TS撤销批大参数引用及Python child提交前登记缺口；修正均经定向和最终全量，并限定复核范围，不声称全库独立运行验证。证据、产物hash、首轮失败及测试预期同步依据见[tasks](../openspec/changes/rewrite-native-sdks/tasks.md)。包与schema仍0.1.0，未正式发布，受控协议与本地分发消费不替代外部provider／MCP联调。
+
 ## S5 steer/inject（2026-11-06，已验收）
 
 外部steer沿原submit接纳为未绑定next-step，在完整工具批后及最终候选提交前纳入原turn，共享结果、原额度及只收紧的期限；未claim项在失败/取消同批退回next-turn，不随普通followUp的discard丢弃。Session仍是唯一Journal、状态和驱动所有者。[合同与模块责任](../openspec/changes/rewrite-native-sdks/design-s5-steer.md)及[逐项证据](../openspec/changes/rewrite-native-sdks/tasks.md)已同步。
@@ -12,11 +20,11 @@ interactive、workflow、loop 的宿主 `limits.maxConcurrentTools`（Rust `max_
 
 最终全量为 **Python554项／512子例、TypeScript518项、Rust521项（223单元+298集成）**。实际wheel/tarball/crate均在源码外通过公开入口验证五工具N2、固定分组、倒序完成仍原序回执和cold零重派发；归档运行文件逐字匹配最终候选，hash与日志见[当前tasks](../openspec/changes/rewrite-native-sdks/tasks.md)。根12项spec、三语言各1项spec、change和diff空白检查通过；整体、包及schema仍0.1.0，未正式发布。
 
-独立审查揭示并关闭三类恢复组合缺口：原wait之后false尾项漏配对/乱序，Rust及Python snapshot observe误续等，以及TS原有恢复/child额度重置。均有真实入口红→绿与原审查者限定复核；后续全量与产物已重建，首轮551/515/519仅保留历史证据。本轮使用受控protocol与真实Journal，未宣称外部模型/MCP联调；release脚本缺失python/uv.lock的环境边界另记tasks。**S5/S7保持未实施**，S0.9原型仍是独立研究结果。
+独立审查揭示并关闭三类恢复组合缺口：原wait之后false尾项漏配对/乱序，Rust及Python snapshot observe误续等，以及TS原有恢复/child额度重置。均有真实入口红→绿与原审查者限定复核；后续全量与产物已重建，首轮551/515/519仅保留历史证据。本轮使用受控protocol与真实Journal，未宣称外部模型/MCP联调；release脚本缺失python/uv.lock的环境边界另记tasks。S6 验收时 S5/S7 尚未实施；当前进度见上方阶段记录，S0.9 原型仍是独立研究结果。
 
 ## S0.9 并行收益实测（2026-11-05，已验收）
 
-当前仅做Python可丢弃原型，不改三语言SDK的公开合同或执行实现。W48次多调查顺序/宿主gather对照、T66次串行/隔离工具批并发对照已实跑，父代核原始数据及Journal，114次冷开重放均无新增model/fetch；单并发、放大延迟、T倒序完成回执及两条在途取消控制已覆盖。Qwen独立核源码隔离、原始数据、统计、回执和文稿，无阻断，父代复核接受；审查未独立复跑矩阵。性能数据、首次失败输出与后续边界见[实测记录](../openspec/changes/rewrite-native-sdks/design-s09-performance.md)。S0.9验收时S6/S7尚未实施；随后用户选择先完成S6，当前状态见上节，S5/S7仍未实施。
+当前仅做Python可丢弃原型，不改三语言SDK的公开合同或执行实现。W48次多调查顺序/宿主gather对照、T66次串行/隔离工具批并发对照已实跑，父代核原始数据及Journal，114次冷开重放均无新增model/fetch；单并发、放大延迟、T倒序完成回执及两条在途取消控制已覆盖。Qwen独立核源码隔离、原始数据、统计、回执和文稿，无阻断，父代复核接受；审查未独立复跑矩阵。性能数据、首次失败输出与后续边界见[实测记录](../openspec/changes/rewrite-native-sdks/design-s09-performance.md)。S0.9验收时S5/S6/S7尚未实施；随后先完成S6，再继续S5/S7，当前交付与验收见上方阶段记录。
 
 ## S4 闭合 step 与阻塞压缩（2026-11-05，已验收）
 

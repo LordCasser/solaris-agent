@@ -8,6 +8,8 @@
 
 **S5 steer（已验收）**：`await session.submit(request_id=..., content=..., mode="steer", branch_id=None)` 与缺省 followUp 共用接纳所有者。主 turn 正在运行或 blocked 时，steer 先持久为未绑定 next-step；空闲时沿普通 next-turn 启动。完整工具批配对后及最终候选提交前，全部有效 steer 按接纳序一次进入原 turn，共享结果、原工具额度及只收紧的期限；候选被推迟后继续原驱动。未纳入项在失败/取消批中退回 next-turn，普通 followUp 继续服从 queue 选择；FIFO、原期限和冷开只读保持。接纳、claim、终态处置及恢复的实现和当前验证范围见[session](src/solaris_agent/session/README.md)与[阶段台账](../openspec/changes/rewrite-native-sdks/tasks.md)。
 
+**S7 并行调查**：宿主在同一 `advance` 用 `asyncio.gather` 等待不同稳定 key 的 `ctx.investigate`，各项保持独立 conversation、turn、冻结请求与额度，候选从最新检查点合并自身 key。同 key 在途调用拒绝，`save`/`finish` 等本次调查全部返回后再提交，最终回调后复核资格。退出先撤销原 Context，再有限取消本次调用和原 input 后代；模型实际 stream、投影物化及结果采用都消费原资格，迟到工作不能进入下一阶段。调查 child 在创建批提交成功后才登记、完整镜像并启动。停止按原 input 结算全部 pending attempts；root、loop 和 continuation 恢复按原 input/scoped key 延续真实 answer attempts 与各 turn 的工具消耗。当前跨语言阶段证据见[台账](../openspec/changes/rewrite-native-sdks/tasks.md)，实现见[workflow](src/solaris_agent/core/execution/workflow/README.md)。
+
 **S6 普通工具批**：interactive、workflow、loop 可用宿主 `limits={"maxConcurrentTools": 2}` 显式启用有界分组，缺省1保持原串行。上限随原 session 固定，child 沿 channel 读取；普通组只重叠外部等待，系统调用保持串行边界，prepared 与派发事实先持久，回执按模型原序保存。已接纳 observe 恢复后先补原等待回执，再闭合后方未派发项，配齐原批才进入下一模型。实现与停止/恢复边界见 [tool 模块](src/solaris_agent/core/tool/README.md)，阶段验收见[根矩阵](../docs/implementation-matrix.md)。
 
 **S4 闭合 step 压缩**：records 从同一固定快照派生已闭合的 assistant/工具轮，context 按实际物理 index 选前缀；interactive 主轮、workflow 与 loop 调查可在 turn 尚未结束时摘要较早轮次。start 标记/范围/summary 请求及 adoption/replacement 分别同批提交，模型输入采用摘要，公开历史和旧请求保留原文。ask 保存准备提交上界，后续滚动采用及冷开均按原版本复核原 prepared 来源。当前 H=0、近期原文预算 B/4；手动压缩、配置化保留预算、endpoint 超限重试及中断摘要恢复续做仍未提供。运行门与阶段证据见[execution](src/solaris_agent/core/execution/README.md)及[根矩阵](../docs/implementation-matrix.md)。

@@ -9,10 +9,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::context::WorkflowContext;
+use super::context::{WorkflowContext, invalid};
+use super::invocation::{CloseGuard, ClosingAdvance};
 use crate::errors::{Error, Result};
+use crate::session::deadline_of;
 use crate::session::{Session, Submission};
 use crate::util::clone;
+use crate::util::{expired, remaining};
 
 /// 驱动一条已接纳 workflow 输入,直到终态或停止。
 pub(crate) async fn run_workflow(
@@ -29,12 +32,35 @@ pub(crate) async fn run_workflow(
             return Err(Error::new("corrupt-session", 503));
         };
         let context = WorkflowContext::new(session, submission, record);
-        let outcome = (channel.advance)(clone(&workflow), context.clone()).await;
-        context.close();
-        if context.stopped() {
+        let _close = CloseGuard(Arc::clone(&context.invocation));
+        // Construct only after the guard exists: advance can panic synchronously.
+        let mut advance = ClosingAdvance {
+            future: (channel.advance)(clone(&workflow), context.clone()),
+            invocation: Arc::clone(&context.invocation),
+        };
+        let deadline = deadline_of(record);
+        let outcome = tokio::select! {
+            biased;
+            () = submission.cancelled() => None,
+            () = expire(deadline.as_deref()) => Some(Err(Error::deadline())),
+            outcome = &mut advance => Some(outcome),
+        };
+        let active = context.close();
+        crate::core::conversation::delegation::quiesce_input(session, &submission.request_id).await;
+        session.record_stop_unknown(Some(&submission.request_id))?;
+        let Some(outcome) = outcome else {
+            return Ok(());
+        };
+        if context.stopped() || session.closing() {
             return Ok(());
         }
+        if expired(deadline.as_deref()) {
+            return Err(Error::deadline());
+        }
         outcome?;
+        if active {
+            return Err(invalid());
+        }
         if session.input_settled(&submission.request_id) {
             return Ok(());
         }
@@ -43,4 +69,11 @@ pub(crate) async fn run_workflow(
         }
     }
     Ok(())
+}
+
+async fn expire(deadline: Option<&'_ str>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep(remaining(deadline)).await,
+        None => std::future::pending::<()>().await,
+    }
 }

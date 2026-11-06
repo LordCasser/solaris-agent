@@ -44,13 +44,15 @@ workflow/loop 的 execute 提供 initial(input)、advance(checkpoint, context) �
 
 稳定 key 固定调用类型、配置、材料及期限；同 key 冲突明确拒绝，重试读取原记录。调查必须定义 end schema，由 SDK 注入 end 工具；有效 end 保存候选和配对回执后完成调查。普通正文 stop 漏掉 end 时在原调查和原预算内纠正，不额外采样结束语。模型工具错误、外部结果未知、解析或输出校验失败都不能包装成已完成证据。
 
+同一 advance 通过宿主原生异步组合等待不同稳定 key 调查的 S7 合同与实施状态见[并行调查设计](../../../openspec/changes/rewrite-native-sdks/design-s7-investigations.md)。各调查保留独立 conversation、turn 和额度，Session 从最新 checkpoint 按 key 串行合并；save/finish 只在本次调查全部返回后提交，最后宿主回调后仍须复查资格，不新增 launch 或调查并发配置。
+
 工具批次缺省串行；S6 的宿主声明 `limits.maxConcurrentTools` 允许同一 conversation 的连续普通工具有界分组并行，原序回执全配对后才推进下一组，系统调用保持串行边界，不接受输入侧 parallel:true。上限随原 session 固定，child 沿所属 channel 读取，generation 不支持；三语言实施与验收状态见[工具批并行设计](../../../openspec/changes/rewrite-native-sdks/design-s6-tools.md)。不同 conversation 的模型/工具可以并发，原工具额度、当前授权及原期限继续生效。工具副作用与 Journal 无法原子提交；replay 声明不推导并行安全性，也不承诺远端恰好一次。
 
 ### 委派、等待与交互
 
 delegation 固定 targets、maxGeneration、maxChildren，按场景注入 conversation_create、conversation_observe、conversation_cancel、conversation_message。create 立即返回身份与原 ID 的等待参数；observe(wait:true) 等待同输入、同归属树内目标的状态变化，多个 ID 为 wait-any；自等和显式/隐式等待环拒绝为 wait-deadlock。cancel 只允许当前 turn 的直接 child；ask 使用目标闭合快照做一次无工具问答，send 持久接纳内部补充消息。关闭保留检查点，宿主显式恢复原调用，不新建等待 task 或 synthetic turn。
 
-interactive 的 followUp 队列通过可选正安全整数 maxQueuedInputs 约束容量，省略不限。SDK 已提供事务化 interruptAndSend，按 queue 参数判断同批留下的排队输入，满容量 preserve 拒绝且不停止原 turn，discard 可同批释放旧队列并接纳新输入；steer 和手动压缩仍未交付。HTTP capabilities 由应用适配层按实际 SDK 能力装配，不能声明 input 开关启用尚未实现的能力。不同外部输入不自动合并为一个 turn；内部 send 在安全边界消费，不能冒充用户输入或授权。
+interactive 的 followUp 队列通过可选正安全整数 maxQueuedInputs 约束容量，省略不限。SDK 已提供事务化 interruptAndSend，按 queue 参数判断同批留下的排队输入，满容量 preserve 拒绝且不停止原 turn，discard 可同批释放旧队列并接纳新输入。S5 已交付 steer：原 submit 接纳，主 step 纳入同一 turn，共享结果与原额度，未纳入项在终态批回到 next-turn；手动压缩仍未交付。HTTP capabilities 由应用适配层按实际 SDK 能力装配，不能声明 input 开关启用尚未实现的能力。不同外部输入不自动合并为一个 turn；内部 send 在安全边界消费，不能冒充用户输入或授权。
 
 ### 冻结与接入
 

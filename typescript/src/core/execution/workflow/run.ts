@@ -15,6 +15,7 @@ import type { WorkflowPort } from './port.js';
 
 /** Wait for one promise, but end the wait when the input is stopped. */
 async function bounded(work: Promise<void>, signal: AbortSignal): Promise<'done' | 'stopped'> {
+  if (signal.aborted) return 'stopped';
   const stopped = Promise.withResolvers<'stopped'>();
   const relay = (): void => stopped.resolve('stopped');
   signal.addEventListener('abort', relay, { once: true });
@@ -27,13 +28,14 @@ async function bounded(work: Promise<void>, signal: AbortSignal): Promise<'done'
 
 /** Invoke the host advance once; a rejection and a thrown error are the same failure. */
 async function invoke(port: WorkflowPort, context: WorkflowContext): Promise<void> {
+  if (context.signal.aborted) throw new ServiceError(typeof context.signal.reason === 'string' ? context.signal.reason : 'cancelled');
   // The host gets an independent copy: progress is committed facts, so a host
   // that mutates its argument cannot rewrite the live checkpoint.
   const outcome = port.channel.advance(structuredClone(port.record()), context);
   const work = Promise.resolve(outcome);
   // A host callback may park on its own await; the stop bound ends that wait.
   work.catch(() => undefined);
-  if ((await bounded(work, port.signal)) === 'stopped') throw new ServiceError('cancelled');
+  if ((await bounded(work, context.signal)) === 'stopped') throw new ServiceError(typeof context.signal.reason === 'string' ? context.signal.reason : 'cancelled');
 }
 
 /** Close one failed phase; an unknown authorization stays a blocked checkpoint. */
@@ -58,12 +60,18 @@ async function phase(port: WorkflowPort): Promise<boolean> {
   try {
     await invoke(port, context);
   } catch (error) {
-    if (!port.signal.aborted) failWith(port, error);
-    return false;
-  } finally {
     context.close();
+    await context.drain();
+    if (!port.signal.aborted && !port.settled()) failWith(port, error);
+    return false;
   }
-  if (port.settled()) return false;
+  const active = context.close();
+  await context.drain();
+  if (port.settled() || port.signal.aborted) return false;
+  if (active.length > 0) {
+    port.fail('invalid-workflow-call');
+    return false;
+  }
   if (!context.changed) {
     port.fail('workflow-no-progress');
     return false;

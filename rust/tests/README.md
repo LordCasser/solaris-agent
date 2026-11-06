@@ -8,6 +8,12 @@
 
 **文件**
 
+- `parallel_investigations.rs`：S7 workflow/loop 的 K2/K4 外部等待重叠、逆序完成与兄弟候选保留；同 key 在途拒绝、完成缓存、future drop 释放，创建与候选真实 Journal 拒写。guard panic 释放另由 context 文件内测试验证。
+- `parallel_attempt_stop.rs`：S7 双调查同时等待时取消与关闭结算全部原 pending attempt，冷开读取保持；归属隔离、字段保留、settled 不遮蔽与真实 Journal 拒写由 stop 文件内测试覆盖。
+- `workflow_invocation.rs`：S7 提前返回、Err／panic／drop、cancel／close／原期限撤销，宿主阻塞回调后零迟到事实、旧 direct sample、Clock 同 key 重入、独立 provider 迟到，以及 child／孙级 Unknown 有限退出和冷开零派发。
+- `investigation_recovery_budget.rs`：S7 root／loop 的真实关闭、冷开及显式恢复；pending／stop-unknown 持续计费，旧 answer turn 工具调用与 invalid-arguments 调用计费，剩余额度和 completed sibling 缓存保持。权威 legacy／suffix 身份、prefix 相近 reference、范围隔离和冲突由 handle 文件内真实 Journal 测试覆盖。
+- `workflow_phase_gate.rs`：S7 调查未全返回时 save/finish 零提交及零初门授权；跨线程授权/输出/最终时钟重入、原期限、缓存读取在途、直接 request 原用法、真实拒写 changed 不设置、loop 成功同批与 rearm panic 的已提交结果。
+
 - `steer_terminal.rs`：S5 未 claim 终态 fallback 的七项真实 Session 验收：cancel discard/preserve 混合 FIFO；业务失败与 blocked 显式取消；close/cold 只还原、recover 同批 fallback 且恰好一次、原期限过期无消息；真实 Journal 1 MiB 拒绝停止/组合接纳时零部分事实；interrupt 的存活 steer + 新输入候选容量拒绝及同 ID 可重试；有界多线程 cancel 授权窗口接纳 steer 后的最终停止/容量复查；discard 达容量时保留 steer 并按原序先于新输入推进。定向命令：`cd rust && CARGO_TARGET_DIR=/tmp/solaris-s5-rust-target cargo test --test steer_terminal --test steer_admission --test steer_consumption --test queue_expiry --test interrupt_admission --test s2`。
 - `steer_consumption.rs`：S5 主 step 消费九项真实 Session 场景——held 原答案与 steer 共用原 turn/结果且冻结请求不改；standalone end 的原回执先于多个 steer 用户消息，原 turn 工具额度不重置；固定并行工具批配齐后按接纳序一次 claim；已 claim 输入共享 blocked/cancel、冷开不重复消息或派发；child 仍 working 时主完成门被 pending 唤醒并继续原模型，最终仍等待 child；hot/cold 已接纳 observe 不因 steer 通知解除，显式 recover 先补原 callRef 与未派发兄弟回执，再只 claim 尚未绑定的输入，已 claim 成员不重复消息且共享原 turn 结果；过期 pending 无消息丢弃、已 claim 期限只收紧且原 input 不改；停止优先不 claim 到旧 turn，后续按 fallback 进入新 turn；真实 Journal 1 MiB 拒绝合并 claim 时旧 turn 零部分绑定/消息（后续大输入仍受原 context 预算限制）。定向验收：`cd rust && CARGO_TARGET_DIR=/tmp/solaris-s5-rust-target cargo test --test steer_consumption --test steer_admission`。完整终态 fallback 与 FIFO 由 `steer_terminal.rs` 验收。
 - `steer_admission.rs`：S5 durable steer 接纳的七项公开 Tier 3 场景——held 主模型期间只持久 queued/next-step，不绑定 turn 或写用户消息、不丢弃原流或派发第二模型；空闲两入口沿原普通接纳；hot/cold running 和 blocked turn 均按持久事实保持 pending，冷开零派发；旧 ID 跨分支带坏正文/branch 仍优先按当前 read 三态返回原 Arc，回调有界线程重入 view；followUp/steer 两种先后顺序共用容量；generation/workflow/loop 新 steer 按 kind 拒绝、旧 ID 优先于 kind；真实 Journal 1 MiB 上限在 idle/busy 两入口拒写后日志/head/消息与旧工作不变、无新身份或死句柄、同 ID 小正文可重新接纳。只验接纳，claim、终态 fallback 与 steer 消费不在本文件验收范围。

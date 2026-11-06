@@ -13,12 +13,18 @@ use serde_json::Value;
 
 use super::investigation::{self, Driven, Investigation};
 use crate::core::context::build_generation_messages;
-use crate::core::execution::{Carrier, Dispatch, attribution, dispatch, prepare, stop_text};
+use crate::core::execution::{
+    Carrier, Dispatch, attribution, dispatch_qualified as dispatch, prepare_qualified as prepare,
+    stop_text,
+};
 use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::errors::{Error, Result};
 use crate::records::checkpoint;
-use crate::session::{ResolvedConfiguration, Session, Submission, deadline_of};
-use crate::util::{clone, expired};
+use crate::session::{ResolvedConfiguration, Session, SessionState, Submission, deadline_of};
+use crate::util::{clone, expired, now};
+
+use super::invocation::{Gate, Invocation};
+use crate::core::execution::qualification::{self, Qualification};
 
 /// 一次 `advance` 调用面对的受限上下文。
 #[derive(Clone)]
@@ -26,7 +32,7 @@ pub struct WorkflowContext {
     session: Arc<Session>,
     submission: Arc<Submission>,
     record: Value,
-    closed: Arc<AtomicBool>,
+    pub(super) invocation: Arc<Invocation>,
     changed: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
 }
@@ -41,15 +47,15 @@ impl WorkflowContext {
             session: Arc::clone(session),
             submission: Arc::clone(submission),
             record: clone(record),
-            closed: Arc::new(AtomicBool::new(false)),
+            invocation: Invocation::new(session, record),
             changed: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// 一次调用结束:之后这个句柄不再可用。
-    pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+    pub(crate) fn close(&self) -> bool {
+        self.invocation.close()
     }
 
     /// 本次调用是否提交了进度。
@@ -82,24 +88,36 @@ impl WorkflowContext {
     }
 
     /// 创建或复用稳定 key 命名的隔离调查,返回它的完成候选。
+    ///
+    /// 不同 key 可由原生 future 组合重叠等待；本次 advance 内同 key 只允许
+    /// 一个在途驱动，重复请求在缓存与宿主回调之前拒绝。
     pub async fn investigate(
         &self,
         key: &str,
         configuration: &str,
         material: Option<&str>,
     ) -> Result<Value> {
-        self.check()?;
         stable_key(key)?;
+        let _active = self.invocation.register(key)?;
         let resolved = self.session.workflow_configuration(configuration)?;
         if let Some(candidate) = self.session.completed_investigation(key) {
             self.session.authorize_investigation(key)?;
+            self.check()?;
             return Ok(candidate);
         }
         let carrier = self.carrier(key, resolved, material.unwrap_or_default())?;
-        match investigation::drive(&self.session, &self.submission, &self.record, &carrier).await {
+        let outcome = tokio::select! {
+            biased;
+            () = self.invocation.cancelled() => return Err(invalid()),
+            outcome = investigation::drive(&self.session, &self.submission, &self.record, &carrier, Arc::clone(&self.invocation)) => outcome,
+        };
+        match outcome {
             Ok(Driven::Candidate(candidate)) => Ok(candidate),
             Ok(Driven::Stopped) => {
-                self.stopped.store(true, Ordering::SeqCst);
+                self.stopped.store(
+                    self.session.closing() || self.session.input_settled(&self.request_id()),
+                    Ordering::SeqCst,
+                );
                 Err(invalid())
             }
             Err(error) => Err(error),
@@ -112,9 +130,15 @@ impl WorkflowContext {
     /// 成功不能再推进流程。
     pub fn save(&self, value: Value) -> Result<()> {
         self.admissible()?;
-        self.session
-            .commit_checkpoint(|workflow| checkpoint::with_saved(workflow, value))?;
+        // 最后一个宿主回调先返回，之后 gate→state 只做纯检查与原子提交。
+        let at = now();
+        let gate = self.phase_gate()?;
+        self.session.commit_checkpoint(
+            |workflow| checkpoint::with_saved(workflow, value),
+            |state| self.qualify_phase(state, &at),
+        )?;
         self.changed.store(true, Ordering::SeqCst);
+        drop(gate);
         Ok(())
     }
 
@@ -138,19 +162,50 @@ impl WorkflowContext {
             }
             None => output,
         };
-        self.session
-            .complete_input(&self.submission, &self.request_id(), final_output)?;
-        self.changed.store(true, Ordering::SeqCst);
-        Ok(())
+        let at = now();
+        let gate = self.phase_gate()?;
+        self.session.complete_input_qualified(
+            &self.submission,
+            &self.request_id(),
+            final_output,
+            &at,
+            |state| self.qualify_phase(state, &at),
+            || {
+                self.changed.store(true, Ordering::SeqCst);
+                drop(gate);
+            },
+        )
     }
 
-    /// 提交前的复查:句柄有效、期限未到、当前执行授权仍有效。
+    /// 初门先拒绝在途调查，不为无效提交触发宿主授权。
     fn admissible(&self) -> Result<()> {
+        drop(self.phase_gate()?);
         self.check()?;
         if expired(deadline_of(&self.record).as_deref()) {
             return Err(Error::deadline());
         }
         self.session.check("execute")
+    }
+
+    /// 与 investigate 登记竞争同一 gate；持锁后只进入无宿主回调的提交片段。
+    fn phase_gate(&self) -> Result<std::sync::MutexGuard<'_, Gate>> {
+        let gate = self
+            .invocation
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if gate.closed || !gate.active_keys.is_empty() {
+            return Err(invalid());
+        }
+        Ok(gate)
+    }
+
+    /// gate→SessionState 内的最终纯资格检查；时间由最后一次锁外 Clock 读取提供。
+    fn qualify_phase(&self, state: &SessionState, at: &str) -> Result<()> {
+        if self.stopped() {
+            return Err(invalid());
+        }
+        self.invocation.check_state(state, at)
     }
 
     /// 按 callRef 投影一条已提交的调查工具调用。
@@ -225,10 +280,7 @@ impl WorkflowContext {
 
     /// 拒绝句柄关闭后或输入已收尾后的使用。
     fn check(&self) -> Result<()> {
-        if self.closed.load(Ordering::SeqCst) || self.session.input_settled(&self.request_id()) {
-            return Err(invalid());
-        }
-        Ok(())
+        qualification::check(&self.session, Some(self.invocation.as_ref()))
     }
 
     fn request_id(&self) -> String {
@@ -247,7 +299,14 @@ impl WorkflowContext {
     ) -> Result<Investigation> {
         match investigation::restore(&self.session, key, resolved.clone())? {
             Some(carrier) => Ok(carrier),
-            None => investigation::create(&self.session, &self.record, key, resolved, material),
+            None => investigation::create(
+                &self.session,
+                &self.record,
+                key,
+                resolved,
+                material,
+                self.invocation.as_ref(),
+            ),
         }
     }
 
@@ -279,13 +338,20 @@ impl WorkflowContext {
             &[],
             attribution,
             deadline.as_deref(),
+            Some(self.invocation.as_ref()),
         )?;
         let pending = pending_attempt();
-        if !self
-            .session
-            .record_attempt(&self.request_id(), &reference, &pending)?
-        {
-            self.stopped.store(true, Ordering::SeqCst);
+        if !qualification::record_attempt(
+            &self.session,
+            Some(self.invocation.as_ref()),
+            &self.request_id(),
+            &reference,
+            &pending,
+        )? {
+            self.stopped.store(
+                self.session.closing() || self.session.input_settled(&self.request_id()),
+                Ordering::SeqCst,
+            );
             return Err(invalid());
         }
         let started = started_at(&pending);
@@ -296,29 +362,34 @@ impl WorkflowContext {
             &request,
             &secret,
             deadline.as_deref(),
+            Some(self.invocation.as_ref()),
         )
         .await
         {
             Ok(Dispatch::Cancelled) => {
-                self.stopped.store(true, Ordering::SeqCst);
+                self.stopped.store(
+                    self.session.closing() || self.session.input_settled(&self.request_id()),
+                    Ordering::SeqCst,
+                );
                 Err(invalid())
             }
             Ok(Dispatch::Result(result)) => {
                 let text = stop_text(&result)?;
-                let workflow = self
-                    .session
-                    .checkpoint()
-                    .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                let attempt = succeeded_attempt(&result, started.as_deref());
                 self.session.commit_sample(
                     &self.request_id(),
                     &reference,
-                    succeeded_attempt(&result, started.as_deref()),
-                    checkpoint::with_request(&workflow, key, &text),
+                    attempt,
+                    key,
+                    &text,
+                    self.invocation.as_ref(),
                 )?;
                 Ok(text)
             }
             Err(error) => {
-                self.session.record_attempt(
+                qualification::record_attempt(
+                    &self.session,
+                    Some(self.invocation.as_ref()),
                     &self.request_id(),
                     &reference,
                     &failed_attempt(&error.code, started.as_deref()),
@@ -331,9 +402,15 @@ impl WorkflowContext {
 
 impl std::fmt::Debug for WorkflowContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let closed = self
+            .invocation
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed;
         f.debug_struct("WorkflowContext")
             .field("requestId", &self.record["requestId"])
-            .field("closed", &self.closed.load(Ordering::SeqCst))
+            .field("closed", &closed)
             .field("changed", &self.changed.load(Ordering::SeqCst))
             .finish_non_exhaustive()
     }

@@ -12,7 +12,7 @@ import type { ProviderProtocol } from '../llm/types.js';
 import { stoppedUnknownAttempt } from '../core/model/attempt.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { conversationInit } from '../core/conversation/conversation.js';
-import { attemptKey } from '../records/attempt.js';
+import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
 import { LOOP_KEY } from '../records/loop.js';
 import { WORKFLOW_KEY } from '../records/checkpoint.js';
 import type { WorkflowRecord } from '../records/checkpoint.js';
@@ -247,17 +247,6 @@ function validInputRecord(record: unknown, requestId: string): boolean {
   if (record.status === 'completed') return 'output' in record;
   if (record.status === 'failed' || record.status === 'blocked') return typeof record.code === 'string';
   return true;
-}
-
-/** The newest attempt record while it still has no observed outcome. */
-function pendingAttemptOf(records: ReadonlyMap<string, unknown>): { id: string; value: AttemptRecord } | null {
-  for (const id of [...records.keys()].reverse()) {
-    if (!id.startsWith('attempt:')) continue;
-    const value = records.get(id);
-    if (isJsonObject(value) && value.status === 'pending') return { id, value: value as AttemptRecord };
-    return null;
-  }
-  return null;
 }
 
 /** The cause one workflow terminal gives its interrupted investigations. */
@@ -695,8 +684,8 @@ export class Session {
   }
 
   /** Persist the completed terminal record and publish the result. */
-  completeInput(submission: Submission, record: InputRecord, output: unknown): void {
-    this.finishInput(submission, { ...record, status: 'completed', output, completedAt: now() });
+  completeInput(submission: Submission, record: InputRecord, output: unknown, qualify?: () => void): void {
+    this.finishInput(submission, { ...record, status: 'completed', output, completedAt: now() }, false, qualify);
   }
 
   /** Persist the failed terminal record and publish the failure. */
@@ -723,16 +712,35 @@ export class Session {
     return true;
   }
 
-  /** Record that an abandoned attempt never confirmed its stop.
+  /** Mark pending attempts abandoned by one input (or all inputs) unknown.
 
-      `cancel()`/`close()` stop waiting once their bound expires, so the model
-      call that ignored cancellation must not stay `pending` forever: the input
-      keeps its saved decision (or recoverable checkpoint), and only the
-      attempt's outcome is recorded as unknown. */
-  recordStopUnknown(): void {
-    const pending = pendingAttemptOf(this.journal.records);
-    if (pending === null) return;
-    this.appendBusiness([{ id: pending.id, value: stoppedUnknownAttempt(pending.value) }]);
+      The frozen request owner determines which attempt families belong to an
+      input, including summaries. The input keeps its saved stop decision or
+      recoverable checkpoint; all matching pending records are replaced in one
+      journal batch. */
+  recordStopUnknown(requestId?: string): void {
+    const owners = new Set<string>();
+    for (const [id, value] of this.journal.records) {
+      if (!id.startsWith('request:') || !isJsonObject(value) || !isJsonObject(value.owner)) continue;
+      const submissionId = value.owner.submissionId;
+      if (typeof submissionId !== 'string' || (requestId !== undefined && submissionId !== requestId)) continue;
+      owners.add(id.slice('request:'.length));
+    }
+
+    const forms: Array<{ id: string; value: AttemptRecord; requestRef: string; number: number }> = [];
+    for (const [id, value] of this.journal.records) {
+      const key = parseAttemptKey(id);
+      if (key === null || !isJsonObject(value) || !owners.has(key.requestRef)) continue;
+      const number = key.number ?? value.number;
+      if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1) continue;
+      forms.push({ id, value: value as AttemptRecord, requestRef: key.requestRef, number });
+    }
+
+    const changes: Change[] = [];
+    for (const form of uniqueAttemptForms(forms)) {
+      if (form.value.status === 'pending') changes.push({ id: form.id, value: stoppedUnknownAttempt(form.value) });
+    }
+    if (changes.length > 0) this.appendBusiness(changes);
   }
 
   /** Remember one just-persisted stop decision. */
@@ -906,6 +914,7 @@ export class Session {
     submission.finish(submissionView(stopped));
     submission.cancel();
     await submission.join(stopWaitMs(record.deadlineAt));
+    this.recordStopUnknown(record.requestId);
     return submissionView(stopped);
   }
 
@@ -1028,6 +1037,7 @@ export class Session {
         await submission.join(stopWaitMs(this.deadlineOf(requestId)));
         if (!submission.published()) submission.finish({ status: 'failed', code: 'stop-unknown' });
       }
+      this.recordStopUnknown();
     } finally {
       this.loop?.cancelTimer();
       this.journal.close();
@@ -1042,11 +1052,19 @@ export class Session {
       its next fixed point are one fact. A recovery finish (`recoverInput`)
       belongs to the reopened session: only then may the plain investigations'
       unpaired dispatch markers close. */
-  private finishInput(submission: Submission, terminal: TerminalInput, recoverInput = false): void {
-    if (this.inputSettled(terminal.requestId)) return;
+  private finishInput(submission: Submission, terminal: TerminalInput, recoverInput = false, qualify?: () => void): void {
+    if (this.inputSettled(terminal.requestId)) {
+      qualify?.();
+      return;
+    }
     const stopped = this.stoppedTerminal(terminal) ?? terminal;
-    const closures = this.workflow?.closureChanges(stopped.status === 'cancelled' ? 'cancelled' : closureCode(stopped), recoverInput) ?? [];
+    const closureCheckpoint = qualify === undefined ? undefined : this.workflow?.record();
+    let closures = this.workflow?.closureChanges(stopped.status === 'cancelled' ? 'cancelled' : closureCode(stopped), recoverInput) ?? [];
     const schedule = this.loop?.terminalChanges(stopped) ?? [];
+    // Workflow success supplies its invocation gate. Staging above can invoke
+    // the host clock; final checkpoint rebasing and append invoke no callbacks.
+    qualify?.();
+    if (closureCheckpoint !== undefined) closures = this.workflowState().refreshClosureCheckpoint(closures, closureCheckpoint);
     this.appendBusiness([{ id: `input:${stopped.requestId}`, value: stopped }, ...closures, ...schedule]);
     this.inputRecord = stopped;
     this.inputs.set(stopped.requestId, stopped);
@@ -1126,8 +1144,13 @@ export class Session {
   }
 
   /** Persist an explicit workflow save and request its qualified point. */
-  commitWorkflow(record: WorkflowRecord): void {
+  commitWorkflow(revise: (latest: WorkflowRecord) => WorkflowRecord, qualify?: () => void): WorkflowRecord {
+    qualify?.();
+    // The qualifier's clock may itself commit a sibling revision. The supplied
+    // revision is pure over a prepared JSON value, so read latest only now.
+    const record = revise(this.workflowState().record());
     this.appendBusiness([{ id: WORKFLOW_KEY, value: record }], 'workflow-checkpoint');
+    return record;
   }
 
   /** Guard the driving task so wait() always resolves to a settled view.

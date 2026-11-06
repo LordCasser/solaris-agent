@@ -676,6 +676,11 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         submission = await session.submit(request_id="r1", content="question")
         await asyncio.wait_for(protocol.started.wait(), 2)
         checkpoint = copy.deepcopy(session.journal.records["workflow"])
+        [span] = [value for key, value in session.journal.records.items()
+                  if key.startswith("compaction:")]
+        attempt_key = f"attempt:{span['summary']}:1"
+        original_attempt = copy.deepcopy(session.journal.records[attempt_key])
+        close_offset = len(self._changes(session))
         await self.server.close()
         self.server = None
         self.assertTrue(protocol.cancelled.is_set())
@@ -686,7 +691,14 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         records = session.journal.records
         [span] = [value for key, value in records.items()
                   if key.startswith("compaction:")]
-        self.assertEqual(records[f"attempt:{span['summary']}:1"]["status"], "pending")
+        attempt = records[attempt_key]
+        self.assertEqual(attempt["status"], "failed")
+        self.assertEqual(attempt["error"]["code"], "stop-unknown")
+        for field in ("number", "startedAt", "usage", "finalFields"):
+            self.assertEqual(attempt.get(field), original_attempt.get(field))
+        business = [change for change in self._changes(session)[close_offset:]
+                    if not change["id"].startswith(("current", "node:", "branch:"))]
+        self.assertEqual(business, [{"id": attempt_key, "value": attempt}])
         self.assertNotIn("replacement", span)
         self.assertNotIn("stop", records)
         self.assertEqual(records["input:r1"]["status"], "accepted")
@@ -707,6 +719,9 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(protocol.started.wait(), 2)
         checkpoint = copy.deepcopy(session.journal.records["workflow"])
         original_reads = len(reads)
+        original_attempts = {key: copy.deepcopy(value)
+                             for key, value in session.journal.records.items()
+                             if key.startswith("attempt:")}
         close_offset = len(self._changes(session))
         closing = asyncio.create_task(self.server.close())
         try:
@@ -736,9 +751,12 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                             if key.startswith("turn:")))
         attempt_key = f"attempt:{span['summary']}:1"
         attempt = records[attempt_key]
-        self.assertEqual(attempt["status"], "succeeded")
-        self.assertEqual(attempt["text"], SHORT_SUMMARY)
-        self.assertEqual(attempt["usage"], {"inputTokens": 31, "outputTokens": 20})
+        self.assertEqual(attempt["status"], "failed")
+        self.assertEqual(attempt["error"]["code"], "stop-unknown")
+        original_attempt = original_attempts[attempt_key]
+        for field in ("number", "startedAt", "usage", "finalFields"):
+            self.assertEqual(attempt.get(field), original_attempt.get(field))
+        self.assertNotIn("text", attempt)
         business = [change for change in self._changes(session)[close_offset:]
                     if not change["id"].startswith(("current", "node:", "branch:"))]
         self.assertEqual(business, [{"id": attempt_key, "value": attempt}])

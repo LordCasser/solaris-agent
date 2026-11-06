@@ -20,7 +20,8 @@ mod tools;
 mod wait_graph;
 
 pub(crate) use child::{
-    adopt_children, cancel_tasks, join_tasks, resume_after_restart, stage_turn_closures,
+    adopt_children, cancel_tasks, join_tasks, quiesce_input, resume_after_restart,
+    stage_turn_closures,
 };
 pub(crate) use observe::before_round;
 pub(crate) use receipts::commit_deferred;

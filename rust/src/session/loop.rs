@@ -142,6 +142,19 @@ fn round_record(
 /// 收尾的轮清掉活动标记并把下一时点推到它结束的时刻之后;受阻的轮保留它的检查点
 /// 并让调度停在受阻状态,等宿主决定。别的输入的终态不是这份调度事实。
 pub(crate) fn terminal_changes(state: &SessionState, terminal: &Value) -> Vec<Value> {
+    terminal_changes_with(state, terminal, now)
+}
+
+/// 阶段成功提交使用锁外预取时刻；持 invocation gate 时不调用宿主 Clock。
+pub(crate) fn terminal_changes_at(state: &SessionState, terminal: &Value, at: &str) -> Vec<Value> {
+    terminal_changes_with(state, terminal, || at.to_owned())
+}
+
+fn terminal_changes_with(
+    state: &SessionState,
+    terminal: &Value,
+    at: impl FnOnce() -> String,
+) -> Vec<Value> {
     let Some(record) = state.schedule.as_ref() else {
         return Vec::new();
     };
@@ -158,7 +171,7 @@ pub(crate) fn terminal_changes(state: &SessionState, terminal: &Value) -> Vec<Va
         ))];
     }
     if super::state::FINISHED.contains(&status) {
-        return vec![schedule_change(schedule::settled(record, &now()))];
+        return vec![schedule_change(schedule::settled(record, &at()))];
     }
     Vec::new()
 }

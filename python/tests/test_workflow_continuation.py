@@ -544,7 +544,16 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
         for key, value in calls.items():
             self.assertEqual(restored.journal.records[key], value)
         for key, value in attempts.items():
-            self.assertEqual(restored.journal.records[key], value)
+            settled = restored.journal.records[key]
+            if value["status"] == "pending":
+                self.assertEqual(settled["status"], "failed")
+                self.assertEqual(settled["error"], {"code": "stop-unknown"})
+                self.assertEqual(
+                    {field: settled[field] for field in value if field != "status"},
+                    {field: value[field] for field in value if field != "status"})
+                self.assertIn("finishedAt", settled)
+            else:
+                self.assertEqual(settled, value)
         self.assertEqual({key for key in restored.journal.records if key.startswith("call:")},
                          set(calls))
 

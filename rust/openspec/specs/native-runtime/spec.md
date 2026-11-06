@@ -10,6 +10,16 @@
 
 ## Requirements
 
+### Requirement: 同阶段调查资格由原 Context 共享门裁决
+
+Rust SHALL 通过 `core/execution/workflow/invocation.rs` 中 Context clones 共享的短 Mutex gate 登记和释放在途稳定 key，RAII guard 覆盖所有返回与 future drop；gate 不持检查点或Journal，不跨 await 或宿主回调。后续 save/finish 的最终提交 SHALL 以统一 gate→SessionState 锁序复查资格及空集合，授权和输出回调均在锁外，链接根 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md#requirement-同一-advance-显式组合不同调查)。候选在原 SessionState 锁内从最新 checkpoint 合并，不复制并行检查点所有者。
+
+共享执行、工具与委派 SHALL 只消费 `execution/qualification.rs` 的可选原 `Arc<dyn Qualification>`；先在锁外读原期限时钟，再以 permit 持有 gate→state 完成同步 append 和完整镜像。workflow 创建的 child／孙级沿创建链捕获同一原资格，冷恢复、主 turn 与普通 child 为 `None`。run 的关闭保护 SHALL 早于宿主 advance 构造，覆盖同步 panic、异步失败与 drop；本地后代取消与有限 join 不改变 Unknown 的持久 blocked／child 事实，全部原 pending attempt 仍由 Session 结算。
+
+#### Scenario: 同 key futures 同时被驱动
+- **WHEN** 两个 Context clone 在同一 invocation 驱动相同调查 key
+- **THEN** gate 只准一个登记，另一个在新外部动作之前拒绝；有效guard释放后key可按原候选缓存读取
+
 ### Requirement: 主 steer 在原 SessionState 锁内裁决
 
 Rust SHALL 按根 [interactive-channel](../../../../openspec/specs/interactive-channel/spec.md#requirement-steer-在主-step-边界纳入) 与 [S5 设计](../../../../openspec/changes/rewrite-native-sdks/design-s5-steer.md)，通过 `Session::steer` / `steer_on_branch` 复用 `session/admission.rs` 的原接纳所有者；`session/steer.rs` SHALL 从原 SessionState 派生 pending、有效期限和共享结果，不持有另一份状态或 driver。`core/execution/interactive.rs` 的主循环在原工具批配对后与完成门调用这些端口；`session/interactive/coord.rs` 的最终成功提交 SHALL 在同一把 SessionState 锁内重新检查并 claim，存在有效输入则返回 deferred。
@@ -426,7 +436,7 @@ input SHALL 保存原 content、本次 acceptedAt/admittedSeq、branchId 与 `co
 
 > 来源:旧 native-runtime「有界的公开工具事实读取」+「调查的本机结束工具与引用候选」的句柄边界;改写(新树只在 `WorkflowContext` 暴露事实读取,`Session::tool_facts`/`ToolFactsOptions`/`ToolValueField`、分页与固定提交序号、conversationId/investigationRef 投影均不存在;删除 session 后旧句柄的场景不适用)。
 
-`core/execution/workflow/context.rs` 的 `WorkflowContext` SHALL 只属于它那一次 `advance` 调用:`run.rs` 每轮交出新句柄并在调用返回后 `close()`(置 `closed: AtomicBool`),此后任何方法 SHALL 以 `invalid-workflow-call`/409 拒绝。句柄持有 `session`/`submission`/`record` 与 `closed`/`changed`/`stopped` 四个 `Arc<AtomicBool>`:宿主在 `advance` 返回后仍持有原句柄并调用时,提交、检查点与模型/工具派发都不发生;`changed` 未置位时该输入以 `workflow-no-progress` 失败;`stopped`(取消或关闭已生效)为真时不做任何收尾写入。`request` SHALL 先查 `Session::cached_request(key)` 交回已缓存正文而不采样,`investigate` SHALL 先查已完成条目交回原候选;两者都 SHALL 经 `stable_key` 校验 key 形状并按 `Session::workflow_configuration` 解析命名配置,配置名不在本 session 绑定内即 `invalid-workflow-call`/409(未声明的配置名不构造替代回调)。`save`/`finish` SHALL 经 `admissible()` 依次复查句柄有效、`expired(deadline_of(record))`(已过 → `deadline`)与当前 `check("execute")`(撤权 → `forbidden`),`finish` 的候选 SHALL 经声明的 `read_output` 校验后才成为交付结果。事实读取 SHALL 顺序为先核对归属、再发起带主体的授权:`owned_call` 经 Session port 要求 call 与 turn 同属本输入树，或二者是 continuation 固定 head 前缀中的原版本，不满足即 `invalid-workflow-call` 且**一次授权问询都不发起**;归属成立后 `authorize_read` 复用 `core/tool/dispatch.rs` 的 `authorize("read", ...)`,主体是该调用自己的 `name` 与原 prepared 值（preparedRef 按内容地址读回原值），来源由 `Session::declared_sources(name)` 按本 session 全部可派发工具面(channel 用户工具 + 每个 workflow/loop 命名配置 + 每个委派 target)解析,因为调查或 child 用的配置工具可能不在主 channel 声明里。`tool_facts` SHALL 交回 `{callRef, name, status, prepared}` 并在存在 `error` 时附 `{code, message}`;`read_tool_value` SHALL 先取 `evidence` 缺失即 `invalid-workflow-call`,再经 `core/tool/evidence.rs` 还原内联或 artifact 原值。直接请求的成功 attempt 与稳定 key 缓存 SHALL 经 `Session::commit_sample` 同批提交(分两批时一次崩溃会让已持久化的原结果被丢弃、同一 key 被重新采样)。观察面(F11)与 interactive 的事实查询不在本规格登记。
+`core/execution/workflow/context.rs` 的 `WorkflowContext` SHALL 只属于它那一次 `advance` 调用:`run.rs` 每轮交出新句柄并在调用返回后 `close()`，置共享 invocation gate 的 closed。句柄持有原 `session`/`submission`/`record`、本 invocation 的短 Mutex gate（closed 与 active keys）及 `changed`/`stopped` 两个原子标记：宿主在 `advance` 返回后仍持有原句柄并调用时,提交、检查点与模型/工具派发都不发生;`changed` 未置位时该输入以 `workflow-no-progress` 失败;`stopped`(取消或关闭已生效)为真时不做任何收尾写入。`request` SHALL 先查 `Session::cached_request(key)` 交回已缓存正文而不采样,`investigate` SHALL 先查已完成条目交回原候选;两者都 SHALL 经 `stable_key` 校验 key 形状并按 `Session::workflow_configuration` 解析命名配置,配置名不在本 session 绑定内即 `invalid-workflow-call`/409(未声明的配置名不构造替代回调)。`save`/`finish` SHALL 经 `admissible()` 依次复查句柄有效、`expired(deadline_of(record))`(已过 → `deadline`)与当前 `check("execute")`(撤权 → `forbidden`),`finish` 的候选 SHALL 经声明的 `read_output` 校验后才成为交付结果。事实读取 SHALL 顺序为先核对归属、再发起带主体的授权:`owned_call` 经 Session port 要求 call 与 turn 同属本输入树，或二者是 continuation 固定 head 前缀中的原版本，不满足即 `invalid-workflow-call` 且**一次授权问询都不发起**;归属成立后 `authorize_read` 复用 `core/tool/dispatch.rs` 的 `authorize("read", ...)`,主体是该调用自己的 `name` 与原 prepared 值（preparedRef 按内容地址读回原值），来源由 `Session::declared_sources(name)` 按本 session 全部可派发工具面(channel 用户工具 + 每个 workflow/loop 命名配置 + 每个委派 target)解析,因为调查或 child 用的配置工具可能不在主 channel 声明里。`tool_facts` SHALL 交回 `{callRef, name, status, prepared}` 并在存在 `error` 时附 `{code, message}`;`read_tool_value` SHALL 先取 `evidence` 缺失即 `invalid-workflow-call`,再经 `core/tool/evidence.rs` 还原内联或 artifact 原值。直接请求的成功 attempt 与稳定 key 缓存 SHALL 经 `Session::commit_sample` 同批提交(分两批时一次崩溃会让已持久化的原结果被丢弃、同一 key 被重新采样)。观察面(F11)与 interactive 的事实查询不在本规格登记。
 
 #### Scenario: advance 返回后继续使用句柄
 - **WHEN** 宿主在 `advance` 返回后仍持有原 `WorkflowContext` 并调用任一方法

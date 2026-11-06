@@ -4,6 +4,6 @@ pub(crate) mod inbox;
 mod main;
 
 pub(crate) use main::{
-    RECORD_KEY, append_messages, closed_turn, init_changes, message_change, message_id, new_turn,
-    read_messages,
+    RECORD_KEY, append_messages, closed_turn, closed_turn_at, init_changes, message_change,
+    message_id, new_turn, read_messages,
 };

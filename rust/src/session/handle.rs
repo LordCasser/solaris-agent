@@ -533,14 +533,30 @@ impl Session {
         request_id: &str,
         output: Value,
     ) -> Result<()> {
+        self.complete_input_qualified(submission, request_id, output, &now(), |_| Ok(()), || {})
+    }
+
+    /// workflow 成功沿原终态协议提交；调用方先持 invocation gate，资格回调纯检查。
+    ///
+    /// `committed` 只在 append 与纯镜像成功后调用，用来设置进度并释放 gate，
+    /// 之后才允许 loop 的原 rearm 调用宿主时钟与 timer。
+    pub(crate) fn complete_input_qualified(
+        &self,
+        submission: &Submission,
+        request_id: &str,
+        output: Value,
+        at: &str,
+        qualify: impl FnOnce(&SessionState) -> Result<()>,
+        committed: impl FnOnce(),
+    ) -> Result<()> {
         let Some(record) = self.record(request_id) else {
             return Err(Error::new("corrupt-session", 503));
         };
         let mut terminal = record;
         terminal["status"] = json!("completed");
         terminal["output"] = output;
-        terminal["completedAt"] = json!(now());
-        self.publish_terminal(submission, request_id, terminal)
+        terminal["completedAt"] = json!(at);
+        self.publish_terminal_qualified(submission, request_id, terminal, at, qualify, committed)
     }
 
     /// 以失败收尾一条输入:interactive 同批处置 followUp 并退化未 claim steer。
@@ -583,16 +599,36 @@ impl Session {
         request_id: &str,
         record: Value,
     ) -> Result<()> {
+        self.publish_terminal_qualified(submission, request_id, record, &now(), |_| Ok(()), || {})
+    }
+
+    fn publish_terminal_qualified(
+        &self,
+        submission: &Submission,
+        request_id: &str,
+        record: Value,
+        at: &str,
+        qualify: impl FnOnce(&SessionState) -> Result<()>,
+        committed: impl FnOnce(),
+    ) -> Result<()> {
         let mut state = self.lock();
+        qualify(&state)?;
         if state.settled_for(request_id) {
             return Ok(());
         }
         let record = stopped_terminal(state.stop.as_ref(), &record).unwrap_or(record);
         let mut changes = vec![change(input_id(request_id), record.clone())];
-        changes.extend(super::r#loop::terminal_changes(&state, &record));
+        changes.extend(super::r#loop::terminal_changes_at(&state, &record, at));
         state.append(&changes)?;
-        state.apply(&changes);
+        state.apply_records(&changes);
+        committed();
         submission.finish(submission_view(&record, None));
+        if changes
+            .iter()
+            .any(|change| change["id"] == schedule::LOOP_KEY)
+        {
+            state.rearm();
+        }
         Ok(())
     }
 
@@ -815,27 +851,40 @@ impl Session {
     /// 同一输入、同一 scoped 稳定调查历次 turn 的实际 answer attempt 与工具消耗。
     ///
     /// owner 来自原冻结 request，关闭前的 pending/stop-unknown 同样计数；ask、
-    /// 其他稳定 key、祖先 submission 和 child 请求都不进入此调查的预算。
-    pub(crate) fn investigation_usage(&self, request_id: &str, key: &str) -> (u64, u64) {
+    /// summary、其他稳定 key、祖先 submission 和 child 请求都不进入此调查的预算。
+    /// 当前 turn 在首个 request 冻结前已接纳的调用也消耗工具额度。
+    pub(crate) fn investigation_usage(
+        &self,
+        request_id: &str,
+        key: &str,
+        current_turn: &str,
+    ) -> Result<(u64, u64)> {
         let state = self.lock();
         let records = state.journal.records();
-        let mut models = 0;
+        let mut references = std::collections::BTreeSet::new();
         let mut turns = std::collections::BTreeSet::new();
         for (id, request) in records {
             let Some(reference) = id.strip_prefix("request:") else {
                 continue;
             };
             if request["purpose"] != "answer"
+                || !matches!(request["origin"].as_str(), Some("investigation" | "loop-round"))
                 || request["owner"]["submissionId"] != request_id
                 || request["owner"]["conversationKey"] != key
             {
                 continue;
             }
+            references.insert(reference);
             if let Some(turn) = request["owner"]["turnId"].as_str() {
                 turns.insert(turn);
             }
-            let prefix = format!("attempt:{reference}:");
-            models += records.keys().filter(|id| id.starts_with(&prefix)).count() as u64;
+        }
+        let models = super::stop::select_attempts(&state.journal)?
+            .iter()
+            .filter(|attempt| references.contains(attempt.request_reference))
+            .count() as u64;
+        if state.turns.get(current_turn).is_some_and(|turn| turn["requestId"] == request_id) {
+            turns.insert(current_turn);
         }
         let tools = state
             .calls
@@ -847,7 +896,7 @@ impl Session {
                         .is_some_and(|turn| turns.contains(turn))
             })
             .count() as u64;
-        (models, tools)
+        Ok((models, tools))
     }
 
     /// 本 session 驱动流程用的声明(见字段说明);非流程 kind 没有。
@@ -887,8 +936,13 @@ impl Session {
     }
 
     /// 显式 save 的检查点 revision:同批候选 workflow-checkpoint,finish 不走此入口。
-    pub(crate) fn commit_checkpoint(&self, revise: impl FnOnce(&Value) -> Value) -> Result<Value> {
+    pub(crate) fn commit_checkpoint(
+        &self,
+        revise: impl FnOnce(&Value) -> Value,
+        qualify: impl FnOnce(&SessionState) -> Result<()>,
+    ) -> Result<Value> {
         let mut state = self.lock();
+        qualify(&state)?;
         let workflow = state
             .checkpoint
             .clone()
@@ -911,12 +965,14 @@ impl Session {
         request_id: &str,
         reference: &str,
         attempt: Value,
-        workflow: Value,
+        key: &str,
+        text: &str,
+        qualification: &dyn crate::core::execution::qualification::Qualification,
     ) -> Result<()> {
-        let mut state = self.lock();
-        if state.settled_for(request_id) {
-            return Ok(());
-        }
+        crate::core::execution::qualification::qualified(self, Some(qualification), |state| {
+        if state.settled_for(request_id) { return Err(Error::new("invalid-workflow-call", 409)); }
+        let workflow = state.checkpoint.as_ref().ok_or_else(|| Error::new("corrupt-session", 503))?;
+        let workflow = checkpoint::with_request(workflow, key, text);
         let changes = vec![
             change(
                 format!("attempt:{reference}:{}", attempt["number"]),
@@ -927,6 +983,7 @@ impl Session {
         state.append(&changes)?;
         state.apply(&changes);
         Ok(())
+        })
     }
 
     /// 稳定 key 已缓存的直接请求正文。
@@ -977,10 +1034,6 @@ impl Session {
             .as_str()
             .unwrap_or_default();
         (self.resolve_credential)(&self.principal, reference)
-    }
-
-    pub(crate) fn append(&self, changes: &[Value]) -> Result<u64> {
-        self.lock().append(changes)
     }
 
     pub(crate) fn record(&self, request_id: &str) -> Option<Value> {
@@ -1049,4 +1102,138 @@ pub(crate) fn validate_input(request_id: &str, content: &str) -> Result<()> {
         return Err(Error::new("invalid-input", 400));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod investigation_budget_tests {
+    use super::*;
+    use crate::definitions::{LoopChannel, define_loop_channel};
+    use crate::llm::ModelStream;
+
+    struct UnusedProtocol;
+
+    #[async_trait::async_trait]
+    impl Protocol for UnusedProtocol {
+        async fn stream(&self, _: Value) -> Result<ModelStream> {
+            panic!("budget selection must never dispatch")
+        }
+    }
+
+    fn seeded(path: &std::path::Path, changes: &[Value]) -> Session {
+        let mut journal = Journal::open(path).unwrap();
+        journal.append(changes).unwrap();
+        // Exercise the real journal replay and Session's normal record adoption.
+        journal.close();
+        let journal = Journal::open(path).unwrap();
+        let channel = define_loop_channel(LoopChannel {
+            name: "flow".into(), version: "1".into(), interval_ms: 3_600_000,
+            configurations: vec![WorkflowConfiguration {
+                name: "probe".into(), model: "prov/text".into(),
+                instructions: "Probe".into(), ..Default::default()
+            }],
+            initial: Arc::new(|_| Ok(json!({}))),
+            advance: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            timeout_ms: None, max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None,
+            read_output: None,
+        }).unwrap().into();
+        let session = Session::new(SessionParts {
+            session_id: "budget".into(), channel, journal,
+            provider: Value::Null, model_entry: Value::Null,
+            protocol: Arc::new(UnusedProtocol), authorize: Arc::new(|_| Decision::Allow),
+            resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+            principal: json!({}), tools: vec![], configurations: vec![], delegation: None,
+        }, "2026-01-01T00:00:00Z".into()).unwrap();
+        session.adopt_inputs().unwrap();
+        session
+    }
+
+    fn request(reference: &str, turn: &str, key: &str, input: &str, purpose: &str, origin: &str) -> Value {
+        change(format!("request:{reference}"), json!({
+            "purpose": purpose, "origin": origin,
+            "owner": {"submissionId": input, "conversationKey": key, "turnId": turn}
+        }))
+    }
+
+    fn attempt(id: &str, number: u64, status: &str) -> Value {
+        change(format!("attempt:{id}"), json!({
+            "number": number, "status": status,
+            "startedAt": "2026-01-01T00:00:00Z", "usage": {"inputTokens": 7}
+        }))
+    }
+
+    fn call(turn: &str, input: &str, status: &str) -> [Value; 2] {
+        [
+            change(format!("turn:{turn}"), json!({"turnId": turn, "requestId": input})),
+            change(format!("call:{turn}"), json!({
+                "callRef": turn, "turnId": turn, "requestId": input, "status": status
+            })),
+        ]
+    }
+
+    #[test]
+    fn authoritative_attempts_and_tool_turns_keep_original_scoped_budget() {
+        for scope in ["", "r1:", "00000000-0000-4000-8000-000000000001:"] {
+            let directory = tempfile::tempdir().unwrap();
+            let key = format!("conversation:investigation:{scope}lookup");
+            let mut changes = vec![
+                request("answer:one", "old-one", &key, "original", "answer", "investigation"),
+                attempt("answer:one", 1, "failed"), // legacy stop-unknown still costs
+                attempt("answer:one:2", 2, "pending"),
+                request("two", "old-two", &key, "original", "answer", "loop-round"),
+                attempt("two", 1, "pending"),
+                attempt("two:1", 1, "succeeded"), // one authoritative logical attempt
+                request("frozen", "frozen", &key, "original", "answer", "investigation"),
+            ];
+            changes[1]["value"]["error"] = json!({"code": "stop-unknown"});
+            for (reference, input, purpose, origin, conversation) in [
+                ("ask", "original", "ask", "investigation", key.clone()),
+                ("summary", "original", "summary", "investigation", key.clone()),
+                ("child", "original", "answer", "child-workflow", key.clone()),
+                ("generation", "original", "answer", "generation", key.clone()),
+                ("sibling", "original", "answer", "investigation", format!("{key}-sibling")),
+                ("round", "original", "answer", "loop-round", "conversation:investigation:r99:lookup".into()),
+                ("ancestor", "ancestor", "answer", "investigation", key.clone()),
+                ("direct", "original", "answer", "investigation", String::new()),
+            ] {
+                changes.push(request(reference, reference, &conversation, input, purpose, origin));
+                changes.push(attempt(&format!("{reference}:1"), 1, "pending"));
+                changes.extend(call(reference, input, "not-executed"));
+            }
+            changes.extend(call("old-one", "original", "failed"));
+            changes.extend(call("old-two", "original", "succeeded"));
+            changes.extend(call("current", "original", "not-executed"));
+            let session = seeded(&directory.path().join("session.jsonl"), &changes);
+            let before = std::fs::read(directory.path().join("session.jsonl")).unwrap();
+            // Current turn has no request yet; old-one's two attempts do not double its call.
+            assert_eq!(session.investigation_usage("original", &key, "current").unwrap(), (3, 3));
+            assert_eq!(session.investigation_usage("original", &key, "old-two").unwrap(), (3, 2));
+            assert_eq!(session.investigation_usage("other-input", &key, "current").unwrap(), (0, 0));
+            assert_eq!(std::fs::read(directory.path().join("session.jsonl")).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn prefix_related_request_references_do_not_share_attempt_allowance() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = "conversation:investigation:lookup";
+        let session = seeded(&directory.path().join("session.jsonl"), &[
+            request("scope", "old", key, "original", "answer", "investigation"),
+            attempt("scope:1", 1, "succeeded"),
+            request("scope:child", "child", key, "original", "answer", "child-workflow"),
+            attempt("scope:child:1", 1, "pending"),
+        ]);
+        assert_eq!(session.investigation_usage("original", key, "current").unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn conflicting_terminal_attempt_identity_is_not_a_zero_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = "conversation:investigation:lookup";
+        let session = seeded(&directory.path().join("session.jsonl"), &[
+            request("conflict", "old", key, "original", "answer", "investigation"),
+            attempt("conflict", 1, "succeeded"),
+            attempt("conflict:1", 1, "failed"),
+        ]);
+        assert_eq!(session.investigation_usage("original", key, "current").unwrap_err().code, "corrupt-session");
+    }
 }

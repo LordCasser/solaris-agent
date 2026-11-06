@@ -34,7 +34,7 @@ def value(evidence_record, directory):
         raise ServiceError("invalid-tool-projection") from None
 
 
-def project(evidence_record, definition, directory) -> str:
+def project(evidence_record, definition, directory, *, qualify=None) -> str:
     """Derive the bounded model-visible text from a copy of the saved evidence.
 
     `to_model` receives an independent copy and returns text; without it the
@@ -55,6 +55,9 @@ def project(evidence_record, definition, directory) -> str:
         raise ServiceError("invalid-tool-projection") from None
     if not isinstance(text, str):
         raise ServiceError("invalid-tool-projection")
+    text = str.__str__(text)
+    if qualify is not None:
+        qualify()
     reference = evidence_record.get("artifactRef")
     if reference is None and _over_bound(text):
         # Inline evidence whose projection outgrew the bound: materialize the

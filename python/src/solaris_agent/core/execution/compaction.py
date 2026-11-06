@@ -26,6 +26,7 @@ from ...llm import estimate_input_tokens
 from ...records.closure import closed_step_ends
 from ...util.ids import new_ref
 from ...util.time import expired, now
+from ..tool.dispatch import check_execution
 from .generation import started_at
 
 COMPACT_ORIGINS = ("interactive-turn", "investigation", "loop-round")
@@ -43,6 +44,7 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
     when the range was summarized and the re-estimated request still fits.
     """
     request_ref, request = frozen
+    check_execution(carrier)
     budget = _budget(entry, request)
     if budget is None or fits(estimate_input_tokens(request), budget):
         return frozen
@@ -88,7 +90,9 @@ def _can_continue(carrier, record) -> bool:
         # A provider may swallow task cancellation. Returning the frozen
         # request here would let round fail the recoverable input for budget.
         raise asyncio.CancelledError
-    if expired(record.get("deadlineAt")):
+    deadline_expired = expired(record.get("deadlineAt"))
+    check_execution(carrier)
+    if deadline_expired:
         raise ServiceError("deadline")
     return True
 
@@ -176,9 +180,9 @@ async def _sample(carrier, record, summary_ref, request, secret):
         if not carrier.record_attempt(record["requestId"], summary_ref, attempt):
             return None
         try:
-            result = await run_attempt(carrier.protocol, carrier.provider,
-                                       request, secret,
-                                       record.get("deadlineAt"))
+            result = await run_attempt(
+                carrier.protocol, carrier.provider, request, secret,
+                record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None))
         except (TimeoutError, ModelError) as error:
             terminal = failed_attempt(_code(error), started_at(attempt), error)
             carrier.record_attempt(record["requestId"], summary_ref,

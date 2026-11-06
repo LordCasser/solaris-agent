@@ -51,12 +51,16 @@ loop 已实现；节拍、独立上下文、空闲取消及重启竞争的 TypeS
 | 请求或候选失效，缓冲中仍有旧 delta，下一请求尚未开始 | 立即入队 partial:null 快照，旧分片只能先于清除交付；不保留旧草稿等待下一首字，不清空持久消息 |
 | 带工具调用的 assistant 消息已提交，工具仍在执行 | message 先交付，随后清空同一正文的 partial；重连不重复展示草稿，也不因清空而结束 turn |
 | （未来）同 turn 多输入订阅，某条 pending 被丢弃或旧连接回调迟到 | 能力实施后验证输入状态分别更新；当前 followUp 每条输入启动独立 turn |
-| workflow 尚有未结束直接请求或活动 child，却 save/finish | 拒绝并按流程实现错误收尾，取消原请求及后代；不能跳过在途调用或提前成功 |
+| workflow 本 invocation 调查仍在途，却 save/finish | 初门及最终 append 前拒绝阶段或成功提交；直接 request 不占调查屏障，旧 invocation 的迟到结果仍不能改写后续 checkpoint |
 | workflow 结束校验前后重启、与取消或撤权竞争 | 提交前复查原检查点及子工作收尾；已停止不再写输出错误；成功后只读 output，读取仍鉴权 |
 | 撤权使 invocation 失效，或范围内存在 尚未派发或等待结果的工作 | 调度器保存停止并有限收尾，不依赖原函数写失败；新派发受阻，旧 allow 不恢复原 invocation |
 | 停止提交前崩溃，或成功批次冻结写入期间才收到撤权 | 前者按日志及当前授权恢复；后者保留成功写入的批次，后续读取仍鉴权，不承诺回滚在途写入 |
 | 授权未知或恢复 IAM 查询超时 | 保持检查点并暂停业务；期限及通用收尾不等待查询，检查成功也不能复活停止工作 |
 | workflow 调查对话 send 后压缩、重启或公开展示 | 来源始终为内部对话，不标为 interactive channel 或真实用户授权 |
+| 同一 advance 组合 K2/K4，后项先完成 | 外部等待重叠，各 turn/request/额度独立；按最新 checkpoint 合并各 key，保留先提交候选；结果位置按宿主调用顺序 |
+| 同 key 仍在途又调用、save/finish 提前调用或校验回调启动调查 | 重复在第二次外部动作前拒绝，阶段门在最终 append 前复查，零部分保存/业务成功 |
+| advance 提前返回、首项失败而兄弟吞取消迟到 | 原 invocation 先撤销，有限收尾；迟到零下一请求/工具/候选，不因 changed 已为 true 进入下一 phase |
+| 多调查 close/cold/recover，或较新 attempt 已完成 | 冷开零执行；按原 input 全部 pending 记账，完成候选复用，原 scoped key 额度含 pending/stop-unknown 且不刷新 |
 | 阶段结果提交后重启，或子回答已完成但阶段未提交 | 前者恢复原顶层结论；后者复用原回答核验，不提前宣布阶段完成 |
 | 委派目标配置可创建后代并重启 | 按 `delegation.targets` 与 `maxGeneration` 执行有界递归；恢复不超过锁定代数和出生工具上限 |
 | workflow planner 不在 `delegation.targets` 中 | 按锁定 planner 配置直接请求；不调用 `conversation_create`、不占 child 名额，仍检查权限和预算 |

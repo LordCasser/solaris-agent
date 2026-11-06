@@ -403,10 +403,9 @@ export class InteractiveSession {
   /** Wait for a stopped turn's driver, then promote the next head.
 
       The wait is bounded, so a provider that ignores cancellation cannot block
-      the caller: its attempt is recorded as stop-unknown instead. Promotion
-      stays the last step — that write-off reads the single newest attempt
-      record, so a head that registered its own attempt first would hide the
-      abandoned one. */
+      the caller: its attempts are recorded as stop-unknown instead. Promotion
+      stays last: settlement uses the canonical input owner before the next
+      head can register attempts. */
   private async settleStop(turn: TurnRecord): Promise<void> {
     const submission = this.session.submissions.get(turn.requestId);
     if (submission !== undefined) {
@@ -414,7 +413,7 @@ export class InteractiveSession {
       if (!(await submission.join(stopWaitMs(this.inputs.get(turn.requestId)?.deadlineAt)))) {
         // An abandoned dispatch writes its own attempt off as the abort
         // reaches it; this covers a driver parked outside one.
-        this.session.recordStopUnknown();
+        this.session.recordStopUnknown(turn.requestId);
       }
     }
     this.resumeQueue();

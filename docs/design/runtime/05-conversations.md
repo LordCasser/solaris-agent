@@ -1,6 +1,6 @@
 # 5. 对话执行与委派
 
-> **当前实现边界（2026-11）**：interactive `followUp` 每次只从队首启动一个新 turn；S5 的无目标 turn steer 已完成三语言接纳、主 step 消费和终态 fallback，阶段证据见[实施矩阵](../../implementation-matrix.md)。本章同 turn 明确 interrupt 仍为未来设计，S2 已交付的 `interruptAndSend` 使用停止旧 turn 后接纳新输入的独立语义。一个 conversation 内的工具批次缺省串行，S6 已交付宿主 `limits.maxConcurrentTools` 显式有界分组。不同 conversation 可并发，有限递归委派受 `delegation.targets`、`maxGeneration` 和 `maxChildren` 限制；S7 宿主同阶段多调查组合尚未实施。
+> **当前实现边界（2026-11）**：interactive `followUp` 每次只从队首启动一个新 turn；S5 的无目标 turn steer 已完成三语言接纳、主 step 消费和终态 fallback，阶段证据见[实施矩阵](../../implementation-matrix.md)。本章同 turn 明确 interrupt 仍为未来设计，S2 已交付的 `interruptAndSend` 使用停止旧 turn 后接纳新输入的独立语义。一个 conversation 内的工具批次缺省串行，S6 已交付宿主 `limits.maxConcurrentTools` 显式有界分组。不同 conversation 可并发，有限递归委派受 `delegation.targets`、`maxGeneration` 和 `maxChildren` 限制；S7 的宿主同阶段多调查组合及原 invocation 撤销按[共同合同](../../../openspec/specs/workflow-channel/spec.md)实施，当前验收见同一矩阵。
 
 ## 5.1 保存实际需要继续的工作
 
@@ -94,7 +94,9 @@ child 使用锁定的配置和明确交付的材料，不复制父对话全文�
 
 工具批次缺省按原调用顺序串行派发。宿主在 interactive、workflow 或 loop 声明正安全整数 `limits.maxConcurrentTools`，可允许同一 conversation 的连续普通工具按至多 N 个声明位置分组重叠；该值随 session 原快照固定，child 沿用所属 channel 上限，不开放输入侧 `parallel: true` 或配置选择器。系统调用单独构成串行边界，每组原序回执全部提交后才能进入下一组；参数、当前授权、整批额度和原期限仍按[工具共同合同](../../../openspec/specs/tool-conversations/spec.md)检查。S6 的三语言运行实现、真实入口故障恢复、阶段全量与实际分发消费均已验收，记录见[实施矩阵](../../implementation-matrix.md)。
 
-不同 conversation 各自推进，可并发请求模型或工具。停止收尾仍优先处理，未执行的后项不派发；并行组的原 prepared 与可能派发事实须在任一外部处理器启动前一次提交。恢复区分仅有声明的未派发项与可能已执行的项，冷开不自动重做外部动作。
+不同 conversation 各自推进，可并发请求模型或工具。S7 的宿主在同一 advance 用原生异步组合等待不同稳定 key 调查；每项保持自己的 conversation、turn、冻结 request 和额度，Session 提交仍串行，并从最新 checkpoint 只合并本 key。当前 invocation 同 key 只能有一个在途驱动；完成缓存仍检查原来源当前 read 权。save/finish 在本次调查全部返回后才可提交，最终宿主回调结束后再次复查资格；advance 提前返回仍有调查则为 invalid-workflow-call。退出时撤销原 invocation，有限取消在途等待；迟到结果不能进入新阶段。实施与三语言验收状态见[S7 台账](../../../openspec/changes/rewrite-native-sdks/design-s7-investigations.md)。
+
+停止收尾仍优先处理，未执行的后项不派发；并行组的原 prepared 与可能派发事实须在任一外部处理器启动前一次提交。恢复区分仅有声明的未派发项与可能已执行的项，冷开不自动重做外部动作。调查重建保留原 input 与 scoped key 的全部 answer attempts 和其原 turn 工具消耗，pending/stop-unknown 也收费；全部 pending 的停止记账按冻结 request owner 选择，不能只取最后一条。
 
 阻塞的observe会挡住同批后续工具。目标若还需要本方send或其他动作才能继续，应先完成这些动作并闭合批次，再等待原目标ID；内置等待指引要求先完成独立工作。防环只依据已接纳等待和父子收尾依赖，不能推断外部系统或自由文本中的业务依赖，不承诺任意模型工具排序都能取得进展。
 

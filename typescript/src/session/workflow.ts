@@ -37,6 +37,10 @@ import { CHILD_PREFIX } from '../core/conversation/delegation/state.js';
 import { captureHistory, readContext, readHistory } from './history.js';
 import { requireCurrentBranch } from './branchControl.js';
 import type { InputRecord, Session } from './session.js';
+import { stopWaitMs } from './session.js';
+import type { ToolCleanup, ToolCleanupOwner } from '../core/tool/batch.js';
+import { toolReceiptMessage } from '../core/tool/records.js';
+import { messageChange } from '../core/conversation/conversation.js';
 import type { Submission } from './submission.js';
 
 /** Run the host initial callback; its parsed value becomes the workflow state.
@@ -231,6 +235,25 @@ export class WorkflowSession implements WorkflowPort {
     return changes;
   }
 
+  /** Rebase only this staged closure's investigation patches after qualification.
+      Receipt facts are already staged; this path invokes no host callback. */
+  refreshClosureCheckpoint(changes: readonly Change[], before: WorkflowRecord): Change[] {
+    const current = this.record();
+    return changes.flatMap(change => {
+      if (change.id !== WORKFLOW_KEY) return [change];
+      const staged = checkedRecord(change.value);
+      const entries: Record<string, InvestigationEntry> = {};
+      for (const [key, original] of Object.entries(before.investigations)) {
+        const closed = staged.investigations[key];
+        const latest = current.investigations[key];
+        if (original.status === 'active' && closed?.status === 'failed' && closed.conversationKey === original.conversationKey && latest?.status === 'active' && latest.conversationKey === original.conversationKey) {
+          entries[key] = closed;
+        }
+      }
+      return Object.keys(entries).length === 0 ? [] : [{ id: WORKFLOW_KEY, value: withInvestigations(current, entries) }];
+    });
+  }
+
   /** Adopt a batch that closed this workflow's investigations; drops their carriers. */
   adoptClosures(changes: readonly Change[]): void {
     if (changes.length === 0) return;
@@ -290,7 +313,9 @@ export class WorkflowSession implements WorkflowPort {
     return this.carriers.get(key);
   }
 
+  /** Register only after the creation batch committed; adopt its opening history. */
   registerInvestigation(carrier: Investigation): void {
+    carrier.messages.push(...loadMessages(this.records, carrier.conversation));
     this.carriers.set(carrier.key, carrier);
   }
 
@@ -354,6 +379,70 @@ export class WorkflowSession implements WorkflowPort {
     return this.session.inputSettled(this.requestId);
   }
 
+  /** Pure final eligibility for an invocation-bound view. */
+  qualify(): void {
+    const input = this.session.inputs.get(this.requestId);
+    if (input === undefined || this.settled() || this.session.closing || this.signal.aborted || this.session.stopAddresses(this.requestId)) throw new ServiceError('invalid-workflow-call');
+    if (this.channel.kind === 'workflow') requireCurrentBranch(this.records, input.branchId);
+  }
+
+  stopWait(): number { return stopWaitMs(this.deadline()); }
+
+  /** A stopped invocation only closes its original pending attempt identity. */
+  recordCleanupAttempt(requestId: string, ref: string, attempt: AttemptRecord): boolean {
+    if (this.session.closing || attempt.status !== 'failed') return false;
+    const request = this.records.get(`request:${ref}`);
+    const pending = this.records.get(attemptKey(ref, attempt.number));
+    if (!isJsonObject(request) || !isJsonObject(request.owner) || request.owner.submissionId !== requestId || !isJsonObject(pending) || pending.status !== 'pending') return false;
+    this.append([{ id: attemptKey(ref, attempt.number), value: attempt }]);
+    return true;
+  }
+
+  /** Pair only the admitted original tool batch; no business result survives revoke. */
+  cleanupTool(batch: ToolCleanup, carrier: ToolCleanupOwner): void {
+    if (this.session.closing) return;
+    const declaration = batch.declaration.value;
+    if (!isJsonObject(declaration) || declaration.turnId !== carrier.turnId || typeof declaration.requestId !== 'string' || !Array.isArray(declaration.toolCalls)) throw new ServiceError('invalid-workflow-call');
+    const requestId = declaration.requestId;
+    const changes: Change[] = [];
+    const historyLength = carrier.messages.length;
+    const recorded = this.records.has(batch.declaration.id);
+    let index = carrier.messages.length;
+    if (!recorded) {
+      // Safe calls may first persist their original declaration with stop pairs.
+      if (batch.entered.size === 0) return;
+      if (declaration.index !== index) throw new ServiceError('invalid-workflow-call');
+      changes.push(batch.declaration);
+      index += 1;
+    }
+    for (const entry of batch.entries) {
+      if (!declaration.toolCalls.some(call => isJsonObject(call) && call.callRef === entry.callRef && call.name === entry.name)) throw new ServiceError('invalid-workflow-call');
+      const previous = this.records.get(`call:${entry.callRef}`);
+      if (isJsonObject(previous) && previous.status !== 'running') continue;
+      if (isJsonObject(previous) && (previous.turnId !== carrier.turnId || previous.requestId !== requestId)) throw new ServiceError('invalid-workflow-call');
+      if (carrier.messages.some(message => message.role === 'tool' && message.callRef === entry.callRef)) continue;
+      const entered = batch.entered.has(entry.callRef);
+      const code = entered ? 'result-unknown' : 'cancelled';
+      const error = { code, message: entered ? 'stopped before the outcome was confirmed' : 'the batch was stopped before this call ran' };
+      // entries are the original referenced declaration; entered snapshots were
+      // fixed before execute. Revoked cleanup performs no parameter materialization.
+      const record = { callRef: entry.callRef, name: entry.name, rawArguments: isJsonObject(previous) ? previous.rawArguments : entry.arguments, prepared: isJsonObject(previous) ? previous.prepared : batch.entered.get(entry.callRef) ?? null, turnId: carrier.turnId, requestId, status: entered ? 'failed' : 'not-executed', error };
+      const receipt = toolReceiptMessage(index++, entry.callRef, entry.name, JSON.stringify({ error }), true, now(), requestId, carrier.turnId);
+      changes.push({ id: `call:${entry.callRef}`, value: record }, messageChange(receipt, carrier.conversationId));
+    }
+    // A receipt timestamp can synchronously stop/close the Session. Preserve
+    // any terminal and pairing that callback committed instead of overwriting it.
+    if (carrier.messages.length !== historyLength || changes.some(change => change.id.startsWith('call:') && isJsonObject(this.records.get(change.id)) && (this.records.get(change.id) as { status: string }).status !== 'running')) return;
+    if (!this.session.closing && changes.length > 0) {
+      this.session.appendWorkflow(changes);
+      // A parent terminal may have dropped the carrier before local pairing.
+      for (const change of changes) {
+        if (change.id.startsWith(`message:${carrier.conversationId}:`)) carrier.adopt(change.id, change.value);
+      }
+      this.session.delegation?.adopt(changes.filter(change => !change.id.startsWith(`message:${carrier.conversationId}:`)));
+    }
+  }
+
   /** The absolute deadline the bound input persisted at admission, if any. */
   deadline(): string | undefined {
     return this.session.inputs.get(this.requestId)?.deadlineAt;
@@ -401,15 +490,26 @@ export class WorkflowSession implements WorkflowPort {
   }
 
   /** Commit one explicit phase save and request its qualified checkpoint point. */
-  save(record: WorkflowRecord): void {
-    const changes: Change[] = [{ id: WORKFLOW_KEY, value: record }];
-    this.session.commitWorkflow(record);
-    this.adopt(changes);
+  save(revise: (latest: WorkflowRecord) => WorkflowRecord, qualify: () => void): void {
+    const requestId = this.requestId;
+    const record = this.session.commitWorkflow(revise, () => this.qualifyPhase(requestId, qualify));
+    this.adopt([{ id: WORKFLOW_KEY, value: record }]);
   }
 
-  complete(output: unknown): void {
-    if (this.submission === null) return;
-    this.session.completeInput(this.submission, this.boundRecord(), output);
+  complete(output: unknown, qualify: () => void): void {
+    if (this.submission === null) throw new ServiceError('invalid-workflow-call');
+    const requestId = this.requestId;
+    this.session.completeInput(this.submission, this.boundRecord(), output, () => this.qualifyPhase(requestId, qualify));
+  }
+
+  /** Session-owned facts are checked after the invocation's deadline callback. */
+  private qualifyPhase(requestId: string, qualify: () => void): void {
+    qualify();
+    const input = this.session.inputs.get(requestId);
+    if (this.requestId !== requestId || input === undefined || this.session.inputSettled(requestId) || this.session.closing || this.signal.aborted || this.session.stopAddresses(requestId)) {
+      throw new ServiceError('invalid-workflow-call');
+    }
+    if (this.channel.kind === 'workflow') requireCurrentBranch(this.records, input.branchId);
   }
 
   fail(code: string): void {

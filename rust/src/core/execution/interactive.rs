@@ -65,12 +65,14 @@ pub(crate) async fn run_turn(
         tools: session.tools(),
         end: &end,
         complete: &complete,
+        qualification: None,
     };
     // 上一个 turn 的残留形态先扫清:已收束 turn 下的未配对调用在复用对话前闭合。
     tool::close_stranded_closures(session, Target::Main)?;
     while !session.input_settled(&submission.request_id) {
         let effective = session.main_turn_record(record);
-        delegation::before_round(session, submission, &effective, Target::Main, &turn).await?;
+        delegation::before_round(session, submission, &effective, Target::Main, &turn, None)
+            .await?;
         if session.input_settled(&submission.request_id) || session.closing() {
             return Ok(());
         }
@@ -112,7 +114,7 @@ async fn main_ready_to_finish(
         }
         let effective = session.main_turn_record(record);
         tokio::select! {
-            ready = delegation::ready_to_finish(session, submission, &effective, Target::Main, turn) => {
+            ready = delegation::ready_to_finish(session, submission, &effective, Target::Main, turn, None) => {
                 return Ok(ready? && !session.has_main_steer(&submission.request_id)?);
             }
             changed = wake.changed() => {
@@ -150,6 +152,7 @@ async fn round(
         &history,
         frozen,
         deadline,
+        None,
     )
     .await?
     else {

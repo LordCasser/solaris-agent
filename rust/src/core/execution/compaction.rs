@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{Dispatch, dispatch, expiry_first};
+use super::qualification::{self, Qualification};
+use super::{Dispatch, dispatch_qualified as dispatch, expiry_first};
 use crate::core::context::build_interactive_messages;
 use crate::core::context::compaction::{
     FIXED_END, RangeInput, Verdict, adopted, check_summary, closed_range, compaction_key, fits,
@@ -33,7 +34,9 @@ pub(crate) async fn compact_before_dispatch(
     history: &ContextHistory,
     frozen: (String, Value, String),
     deadline: Option<&'_ str>,
+    qualification: Option<&dyn Qualification>,
 ) -> Result<Option<(String, Value, String)>> {
+    qualification::check(session, qualification)?;
     if stopped(session, submission) {
         return Ok(None);
     }
@@ -112,10 +115,9 @@ pub(crate) async fn compact_before_dispatch(
     let fact = new_compaction(reference, &summary_ref, &span, previous, None);
     let mut marker = request.clone();
     marker["compactionAttempted"] = json!(true);
-    {
-        let mut state = session.lock();
+    if !qualification::qualified(session, qualification, |state| {
         if session.closing() || state.settled_for(&submission.request_id) {
-            return Ok(None);
+            return Ok(false);
         }
         let changes = [
             change(format!("request:{reference}"), marker),
@@ -124,6 +126,9 @@ pub(crate) async fn compact_before_dispatch(
         ];
         state.append(&changes)?;
         state.apply(&changes);
+        Ok(true)
+    })? {
+        return Ok(None);
     }
     let candidate = sample_summary(
         session,
@@ -133,8 +138,10 @@ pub(crate) async fn compact_before_dispatch(
         &summary,
         secret,
         deadline,
+        qualification,
     )
     .await?;
+    qualification::check(session, qualification)?;
     if stopped(session, submission) {
         return Ok(None);
     }
@@ -163,17 +170,16 @@ pub(crate) async fn compact_before_dispatch(
     history
         .authorize(session, target)
         .map_err(|error| expiry_first(deadline, error))?;
-    if !can_execute(session, submission, deadline)? {
+    if !can_execute(session, submission, deadline, qualification)? {
         return Ok(None);
     }
     let replacement_ref = new_ref();
-    {
-        let mut state = session.lock();
+    if expired(deadline) {
+        return Err(Error::deadline());
+    }
+    if !qualification::qualified(session, qualification, |state| {
         if session.closing() || state.settled_for(&submission.request_id) {
-            return Ok(None);
-        }
-        if expired(deadline) {
-            return Err(Error::deadline());
+            return Ok(false);
         }
         let changes = [
             change(compaction_key(reference), adopted(&fact, &replacement_ref)?),
@@ -181,6 +187,9 @@ pub(crate) async fn compact_before_dispatch(
         ];
         state.append(&changes)?;
         state.apply(&changes);
+        Ok(true)
+    })? {
+        return Ok(None);
     }
     Ok(Some((replacement_ref, replacement, secret.clone())))
 }
@@ -191,7 +200,13 @@ fn stopped(session: &Session, submission: &Submission) -> bool {
 }
 
 /// 宿主回调在锁外,先复核已保存停止,期限优先于当前执行授权失败。
-fn can_execute(session: &Session, submission: &Submission, deadline: Option<&str>) -> Result<bool> {
+fn can_execute(
+    session: &Session,
+    submission: &Submission,
+    deadline: Option<&str>,
+    qualification: Option<&dyn Qualification>,
+) -> Result<bool> {
+    qualification::check(session, qualification)?;
     if stopped(session, submission) {
         return Ok(false);
     }
@@ -201,6 +216,7 @@ fn can_execute(session: &Session, submission: &Submission, deadline: Option<&str
     session
         .check("execute")
         .map_err(|error| expiry_first(deadline, error))?;
+    qualification::check(session, qualification)?;
     if stopped(session, submission) {
         return Ok(false);
     }
@@ -218,18 +234,35 @@ async fn sample_summary(
     request: &Value,
     secret: &str,
     deadline: Option<&'_ str>,
+    qualification: Option<&dyn Qualification>,
 ) -> Result<Option<Value>> {
     for number in 1..=2 {
-        if !can_execute(session, submission, deadline)? {
+        if !can_execute(session, submission, deadline, qualification)? {
             return Ok(None);
         }
         let mut pending = pending_attempt();
         pending["number"] = json!(number);
-        if !session.record_attempt(&submission.request_id, reference, &pending)? {
+        if !qualification::record_attempt(
+            session,
+            qualification,
+            &submission.request_id,
+            reference,
+            &pending,
+        )? {
             return Ok(None);
         }
         let started = started_at(&pending);
-        let outcome = dispatch(session, sampling, submission, request, secret, deadline).await;
+        let outcome = dispatch(
+            session,
+            sampling,
+            submission,
+            request,
+            secret,
+            deadline,
+            qualification,
+        )
+        .await;
+        qualification::check(session, qualification)?;
         if stopped(session, submission) {
             return Ok(None);
         }
@@ -239,7 +272,13 @@ async fn sample_summary(
             Err(error) => failed_attempt(&error.code, started.as_deref()),
         };
         terminal["number"] = json!(number);
-        if !session.record_attempt(&submission.request_id, reference, &terminal)? {
+        if !qualification::record_attempt(
+            session,
+            qualification,
+            &submission.request_id,
+            reference,
+            &terminal,
+        )? {
             return Ok(None);
         }
         if let Ok(Dispatch::Result(result)) = outcome {

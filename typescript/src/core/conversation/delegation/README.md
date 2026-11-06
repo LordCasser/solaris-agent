@@ -24,6 +24,8 @@ core 不反向导入 session：本模块经 [`DelegationPort`](state.ts) 这个�
 
 **收尾**（[`closeChild`](child.ts)、[cancel.ts](cancel.ts)、[receipts.ts](receipts.ts)）：父级成功提交前先消费已接纳消息、等所有所属 child 收尾（`readyToFinish`）；主 conversation 可额外传同步 `interrupted` 判据,在进入 join 前与每次通知后检查有效外部 steer 或主 turn 失效并返回 false,让 session 放弃旧候选;回调不 claim、不写入,child/workflow 省略该参数并保持原等待约束。停止、期限、撤权与 session 关闭沿父子关系下传。`conversation_cancel` 只作用于**本 turn 的直接子项**，收尾整棵子树（一次性提交，最深优先）：未回执的 call 配对为失败回执、pending 的 inbox 消息标为 discarded、各子项记录写终态。取消是本地停止，不宣称撤销外部副作用；兄弟与父级继续执行。委派父级不限于 interactive 主 conversation：channel 声明 `delegation` 时，workflow 的调查以第 0 代身份驱动同一套机制（见 [core/execution/workflow](../../execution/workflow/README.md)），其输入终态批次同时配对调查的未回执协调调用并级联收束调查子树。
 
+**workflow invocation 监督（S7）**：只有 workflow 调查创建的 child 捕获原 `Caller` 不可变的 signal／qualify 与清理 sink，创建 append 成功后经原 start 回调纯加载 opening messages、登记并启动；拒写或 receipt 回调撤销不留下 carrier／driver。孙级沿创建链继承，不在复用 carrier 写当前 token；原 invocation 关闭会结束模型、工具、ask、observe 和 join 的等待。准备及宿主回调之后的新派发、材料消费与成功采用复核原资格；原 pending attempt 和工具停止配对仍经 Session 的通用清理，不因失效资格被全部挡掉。Context 从本模块既有 children 选择同 signal 的 drive 有限等待，不新增任务表。显式恢复重建不携带旧进程 token；interactive／主 turn 缺省保持原输入生命周期。
+
 **恢复**（[`resumeAfterRestart`](child.ts)）：子项记录、消息与 inbox 都从 Journal 重放（`adoptChildren` 校验记录形状、消息位置连续与配对，坏形状 → `corrupt-session`）。被打断的 turn 经显式 `recover()` 续行：挂起在已接纳 `observe(wait)` 上的子项重新进入原等待（`resumeWait` 只重读事实，若收尾已为它配对则不再写），同一批次里与等待并列声明的其余调用先按 failed/`result-unknown` 收束并配对回执（它们可能已派发却没有留下证据）；S6 声明中的 false 调用闭合为 `not-executed`，true 与旧 absent 按原失败原因闭合；恢复中的 admitted wait 先保留原位置，原 wait 回执及它后方尚未派发的 false siblings 在同一次完成批按模型顺序配齐，之后才允许下一模型。旧串行未带标记的同批兄弟仍沿原 `failed/result-unknown` 收尾路径。其余子树以 `failed/result-unknown` 收尾。子项身份、代数与父关系不因重启改变，也不重新占 `maxChildren` 名额。
 
 **固定 History 消费**:真实 session 通过 `DelegationPort.historyConversations` 在当前固定分支快照中收窄历史树,`requireSameTree` 的 ask/send/observe 目标解析因此拒绝未继承的兄弟 child;继承 child 的条目与 `history()` 保持截点版本和原身份。`readHistory(conversationKey)` 供 child 新模型请求使用,并复核 session.read 与该路径真实调用/协调证据必需来源。`readContext(conversationKey,throughIndex)` 只供 ask 准备已闭合目标前缀,返回结构型 `{messages,untilCommit}`;端口类型由 core 定义,不导入 session 类型,也不触发 child 自身压缩。全卷 `children`、`Caller.history()` 的物理追加位置和等待/收尾调度不因读取投影改变;具体边界由 [session/history.ts](../../../session/history.ts) 拥有。
@@ -49,6 +51,6 @@ core 不反向导入 session：本模块经 [`DelegationPort`](state.ts) 这个�
 - [`receipts.ts`](receipts.ts)：批次无法自己完成的回执写入——等待接纳（`admitCall`，替换当前调用的 S6 false 占位而不改 siblings）、续行返回（`completeCall`，原 wait 与后方 false 未派发项按原序同批配对），以及收尾时为未回执 call 配对（`stageOpenClosures`，false 为未执行，其余为失败；`keep` 留下续行等待，`closeInterruptedBatch` 保留后方 false 至 wait 完成并维持旧 absent 的结果未知路径）。
 - [`specs.ts`](specs.ts)：四个保留工具的 schema 与固定指引、`offer(maxGeneration, generation)`（深层隐藏 create）、`prepareArguments`（schema 子集 + 拒绝未声明字段）。
 - [`tools.ts`](tools.ts)：`runCoordination` 的派发：校验后按保留名路由到 create/observe/cancel/message，并把 staged facts（子项创建批、inbox 接纳）交回工具批次同批提交。
-- [`waitGraph.ts`](waitGraph.ts)：唤醒（`notify`/`watch`，可选期限）、父级 join（`joinChildren`）、完成前闸门（`readyToFinish`）、依赖边构建（`edges`/`waitEdges`）、环检测（`deadlockTarget`/`reaches`）。
+- [`waitGraph.ts`](waitGraph.ts)：唤醒（`notify`/`watch`，可选期限与 workflow invocation signal）、父级 join（`joinChildren`，可选 caller 原资格）、完成前闸门（`readyToFinish`）、依赖边构建（`edges`/`waitEdges`）、环检测（`deadlockTarget`/`reaches`）。
 
 上一级：[conversation](../README.md) · [core](../../README.md) · [TypeScript README](../../../../README.md)

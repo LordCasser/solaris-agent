@@ -150,9 +150,17 @@ class StopTests(unittest.IsolatedAsyncioTestCase):
         changes = self._changes(session)
         self.assertEqual(self._values(changes, "input:r1")[-1]["status"], "accepted")
         self.assertFalse([change for change in changes if change["id"] == "stop"])
-        # 关闭保留可恢复检查点:已派发的调用留 pending,不补终态。
+        # 关闭保留可恢复检查点:已派发调用保留身份并记为 stop-unknown。
         attempts = [change for change in changes if change["id"].startswith("attempt:")]
-        self.assertEqual([change["value"]["status"] for change in attempts], ["pending"])
+        self.assertEqual([change["value"]["status"] for change in attempts],
+                         ["pending", "failed"])
+        self.assertEqual(attempts[-1]["value"]["error"],
+                         {"code": "stop-unknown"})
+        self.assertIn("finishedAt", attempts[-1]["value"])
+        self.assertEqual(attempts[-1]["value"]["number"],
+                         attempts[0]["value"]["number"])
+        self.assertEqual(attempts[-1]["value"]["startedAt"],
+                         attempts[0]["value"]["startedAt"])
 
 
 if __name__ == "__main__":

@@ -45,6 +45,36 @@ pub(crate) fn project(
     definition: Option<&ToolDefinition>,
     directory: &std::path::Path,
 ) -> Result<String> {
+    project_with(evidence_record, definition, directory, |value| {
+        evidence::materialize(value, directory)
+    })
+}
+
+/// Investigation projection rechecks its captured qualification after the host callback.
+pub(crate) fn project_qualified(
+    session: &crate::session::Session,
+    qualification: Option<&dyn crate::core::execution::qualification::Qualification>,
+    evidence_record: &Value,
+    definition: Option<&ToolDefinition>,
+    directory: &std::path::Path,
+) -> Result<String> {
+    use crate::core::execution::qualification;
+    qualification::check(session, qualification)?;
+    let text = project_with(evidence_record, definition, directory, |value| {
+        qualification::qualified(session, qualification, |_| {
+            evidence::materialize(value, directory)
+        })
+    })?;
+    qualification::check(session, qualification)?;
+    Ok(text)
+}
+
+fn project_with(
+    evidence_record: &Value,
+    definition: Option<&ToolDefinition>,
+    directory: &std::path::Path,
+    materialize: impl FnOnce(&Value) -> Result<String>,
+) -> Result<String> {
     let value = value(evidence_record, directory)?;
     let text = match definition.and_then(|definition| definition.to_model.as_ref()) {
         Some(to_model) => {
@@ -59,7 +89,7 @@ pub(crate) fn project(
     let reference = match evidence_record["artifactRef"].as_str() {
         Some(reference) => Some(reference),
         None if over_bound(&text) => {
-            materialized = evidence::materialize(&value, directory)?;
+            materialized = materialize(&value)?;
             Some(materialized.as_str())
         }
         None => None,

@@ -37,6 +37,10 @@ pub(crate) async fn drive(session: &Arc<Session>, submission: &Arc<Submission>, 
         Err(_) => Some("internal-error".to_owned()),
     };
     if let Some(code) = code.as_deref() {
+        if channel.is_flow() {
+            crate::core::conversation::delegation::quiesce_input(session, request_id).await;
+            let _ = session.record_stop_unknown(Some(request_id));
+        }
         publish_failure(session, submission, request_id, code);
     }
     submission.settle();

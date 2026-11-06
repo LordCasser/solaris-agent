@@ -45,26 +45,24 @@ def scope_of(workflow: dict) -> str:
 
 
 def investigation_turns(records, conversation_key, turn_id) -> set[str]:
-    """The turns of one continuation's scoped logical investigation.
+    """The turns of one submission's scoped logical investigation.
 
     Recovery may replace its carrier and turn. Original frozen answer requests
     retain both the admitted submission and scoped conversation key, so prior
     attempts/calls still consume this investigation's budget without importing
     ancestor submissions, other stable keys, child, ask or summary work.
+    Root workflows, loop rounds and continuations use the same ownership rule.
     """
     turns = {turn_id}
     if (not isinstance(conversation_key, str)
             or not conversation_key.startswith(INVESTIGATION_PREFIX)):
         return turns
     request_id = records.get("turn:" + turn_id, {}).get("requestId")
-    record = records.get("input:" + str(request_id), {})
-    if "continuation" not in record:
-        return turns
     for key, request in records.items():
         if not key.startswith("request:") or not isinstance(request, dict):
             continue
         owner = request.get("owner", {})
-        if (request.get("origin") == "investigation"
+        if (request.get("origin") in ("investigation", "loop-round")
                 and request.get("purpose") == "answer"
                 and owner.get("submissionId") == request_id
                 and owner.get("conversationKey") == conversation_key

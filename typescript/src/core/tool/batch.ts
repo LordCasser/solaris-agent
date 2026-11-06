@@ -47,7 +47,7 @@ import { COORDINATION_TOOL_NAMES } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelToolCall } from '../../llm/types.js';
 import type { Change } from '../../storage/journal.js';
-import { isJsonObject } from '../../util/json.js';
+import { clone, isJsonObject } from '../../util/json.js';
 import { callLater, expired, millisecondsUntil, now } from '../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
 import { messageChange } from '../conversation/conversation.js';
@@ -70,6 +70,9 @@ export type ToolChain = {
   /** Original input deadline and live dispatch gate, used only by parallel batches. */
   readonly deadlineAt?: string;
   dispatchOpen?(): boolean;
+  /** Workflow invocation checks; other consumers keep their original lifecycle. */
+  qualify?(): void;
+  cleanup?(batch: ToolCleanup): void;
   readonly artifactsDir: string;
   readonly records: ReadonlyMap<string, unknown>;
   readonly turnId: string;
@@ -89,6 +92,9 @@ export type ToolChain = {
   /** Decide one dispatch or evidence read on the facts it actually carries. */
   authorize(action: ToolAction): boolean | null;
   commit(changes: readonly Change[]): void;
+  /** An investigation owns successful end facts and its candidate in one commit.
+      When supplied, this owner also handles readiness and material deferral. */
+  completeEnd?(candidate: unknown, extra: readonly Change[]): Promise<boolean | void>;
   /** False defers a successful end at its owner's final synchronous boundary. */
   settle(outcome: TurnOutcome): boolean | void;
 };
@@ -130,8 +136,21 @@ export type BatchOutcome = { done: boolean; used: number };
 /** What one call of the batch decided for the rest of it. */
 type CallFlow = 'next' | 'blocked' | 'stopped';
 
-type Batch = { draft: Draft; entries: ToolCallEntry[] };
-type Draft = { changes: Change[]; index: number };
+export type ToolCleanupOwner = {
+  readonly conversationId: string;
+  readonly turnId: string;
+  readonly messages: readonly ConversationMessage[];
+  adopt(id: string, value: unknown): void;
+};
+export type ToolCleanup = {
+  readonly declaration: Change;
+  /** Original declaration metadata already uses argumentsRef where required. */
+  readonly entries: readonly ToolCallEntry[];
+  /** Actually entered calls only; snapshots are pure inline JSON or preparedRef. */
+  readonly entered: Map<string, unknown>;
+};
+type Batch = { draft: Draft; entries: ToolCallEntry[]; cleanup: ToolCleanup };
+type Draft = { changes: Change[]; index: number; cleanup?: ToolCleanup };
 type ExecutionResult = { value: unknown } | { failure: unknown };
 type ExecutionOutcome = { stopped: true } | ExecutionResult;
 
@@ -165,7 +184,17 @@ export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls:
     chain.settle({ status: 'failed', code: 'tool-limit' });
     return { done: true, used };
   }
+  chain.qualify?.();
   const batch = begin(chain, calls);
+  chain.qualify?.();
+  try {
+    return await driveBatch(chain, signal, calls, batch, total);
+  } finally {
+    if (chain.dispatchOpen?.() === false) chain.cleanup?.(batch.cleanup);
+  }
+}
+
+async function driveBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], batch: Batch, total: number): Promise<BatchOutcome> {
   if (calls.length > 1 && calls.some(call => call.name === 'end')) {
     for (const entry of batch.entries) refuse(chain, batch.draft, entry, 'invalid-batch', 'end must be called alone');
     flush(chain, batch.draft);
@@ -272,7 +301,7 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
         // handler may run without its actual durable dispatch marker.
         const record = chain.records.get(`call:${item.entry.callRef}`);
         if (!isJsonObject(record) || record.status !== 'running' || record.dispatchStarted !== true) break;
-        results.set(item.entry.callRef, executeCall(chain, runningSignal, item.definition as ToolDefinition, item.entry, item.prepared));
+        results.set(item.entry.callRef, executeCall(chain, runningSignal, item.definition as ToolDefinition, item.entry, item.prepared, batch.cleanup));
       }
       const finished = await Promise.all([...results].map(async ([ref, result]) => [ref, await result] as const));
       const outcomeByRef = new Map(finished);
@@ -401,8 +430,11 @@ function closeRemaining(chain: ToolChain, draft: Draft, entries: readonly ToolCa
 /** One started batch: the persisted assistant declaration and its stable call refs. */
 function begin(chain: ToolChain, calls: readonly ModelToolCall[]): Batch {
   const entries = calls.map(call => ({ callRef: newCallRef(), id: call.id, name: call.name, arguments: call.arguments }));
-  const message = assistantToolCallsMessage(chain.messages().length, declared(chain, entries), now(), chain.requestId, chain.turnId);
-  return { draft: { changes: [messageChange(message, chain.conversationId)], index: message.index + 1 }, entries };
+  const metadata = declared(chain, entries);
+  const message = assistantToolCallsMessage(chain.messages().length, metadata, now(), chain.requestId, chain.turnId);
+  const declaration = messageChange(message, chain.conversationId);
+  const cleanup: ToolCleanup = { declaration, entries: metadata, entered: new Map() };
+  return { draft: { changes: [declaration], index: message.index + 1, cleanup }, entries, cleanup };
 }
 
 /** Mark every call of a batch that commits its declaration ahead of dispatch.
@@ -528,8 +560,13 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
       return 'stopped';
     }
   }
+  if (signal.aborted || chain.dispatchOpen?.() === false) {
+    refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran');
+    return 'stopped';
+  }
   let outcome: CoordinationOutcome;
   try {
+    draft.cleanup?.entered.set(entry.callRef, null);
     outcome = await port.run(entry);
   } catch (error) {
     if (!(error instanceof ServiceError) || PASSTHROUGH.includes(error.code)) {
@@ -611,7 +648,7 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
       return 'blocked';
     }
   }
-  if (signal.aborted || (parallel && parallelStop(chain, signal) !== null)) {
+  if (signal.aborted || chain.dispatchOpen?.() === false || (parallel && parallelStop(chain, signal) !== null)) {
     refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran', prepared);
     return 'stopped';
   }
@@ -635,7 +672,7 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
     declareUnrecorded(chain, draft, entries);
     flush(chain, draft);
   }
-  const outcome = await executeCall(chain, signal, definition, entry, prepared);
+  const outcome = await executeCall(chain, signal, definition, entry, prepared, draft.cleanup);
   if ('stopped' in outcome) {
     closeStopped(chain, draft, entry, prepared);
     return 'stopped';
@@ -730,11 +767,28 @@ function staged(chain: ToolChain, draft: Draft, callRef: string): unknown {
 }
 
 /** Await one execution, bounded by the turn's cooperative stop signal. */
-async function executeCall(chain: ToolChain, signal: AbortSignal, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown): Promise<ExecutionOutcome> {
+async function executeCall(chain: ToolChain, signal: AbortSignal, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown, cleanup?: ToolCleanup): Promise<ExecutionOutcome> {
   try {
+    if (signal.aborted || chain.dispatchOpen?.() === false) return { stopped: true };
+    if (chain.cleanup !== undefined && cleanup !== undefined) {
+      chain.qualify?.();
+      const previous = chain.records.get(`call:${entry.callRef}`);
+      let metadata: unknown;
+      if (isJsonObject(previous) && previous.status === 'running' && previous.prepared !== null) metadata = previous.prepared;
+      else {
+        // Snapshot host-owned arguments while the original invocation is valid.
+        // Revoked cleanup consumes only this persisted shape, never toJSON/I/O.
+        const snapshot = clone(prepared);
+        chain.qualify?.();
+        metadata = referencePrepared(snapshot, chain.artifactsDir);
+      }
+      chain.qualify?.();
+      if (signal.aborted || chain.dispatchOpen?.() === false) return { stopped: true };
+      cleanup.entered.set(entry.callRef, metadata);
+    }
     const work = executionWork(chain, definition, entry, prepared);
     const stopped = await Promise.race([settledExecution(work), stopSignal(signal)]);
-    return stopped === 'stopped' ? { stopped: true } : stopped;
+    return stopped === 'stopped' || signal.aborted || chain.dispatchOpen?.() === false ? { stopped: true } : stopped;
   } catch (failure) {
     return { failure };
   }
@@ -781,20 +835,26 @@ function readArtifactCall(chain: ToolChain, prepared: unknown): ArtifactPage {
 
 /** Store one finished call: evidence first, then the bounded projection. */
 function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, prepared: unknown, outcome: ExecutionResult): void {
+  if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared); return; }
   const base = callBase(chain, entry, prepared);
   if ('failure' in outcome) {
     failCall(chain, draft, entry, base, 'tool-error', outcome.failure);
     return;
   }
   let evidence: CallEvidence;
+  let value = outcome.value;
   try {
-    evidence = storeEvidence(outcome.value, chain.artifactsDir);
+    // Workflow host values may run toJSON. Materialize before the final
+    // eligibility check, then evidence I/O only consumes the pure value.
+    if (chain.qualify !== undefined) { value = clone(value); chain.qualify(); }
+    evidence = storeEvidence(value, chain.artifactsDir);
   } catch (error) {
     failCall(chain, draft, entry, base, 'invalid-evidence', error);
     return;
   }
   try {
-    const content = projectedContent(definition, evidence, outcome.value, chain.artifactsDir);
+    const content = projectedContent(definition, evidence, value, chain.artifactsDir, chain.qualify);
+    if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared); return; }
     appendTerminal(chain, draft, entry, { ...base, status: 'succeeded', evidence }, content, false);
   } catch (error) {
     failCall(chain, draft, entry, { ...base, evidence }, 'invalid-projection', error);
@@ -886,6 +946,9 @@ function closedEnd(chain: ToolChain, draft: Draft, used: number): BatchOutcome {
 
 /** Save one authorized end candidate and complete the turn through its owner. */
 async function completeEnd(chain: ToolChain, batch: Batch, prepared: unknown, candidate: unknown, used: number): Promise<BatchOutcome> {
+  chain.qualify?.();
+  if (chain.qualify !== undefined) candidate = clone(candidate);
+  chain.qualify?.();
   const entry = batch.entries[0];
   const draft = batch.draft;
   let evidence: CallEvidence;
@@ -899,6 +962,9 @@ async function completeEnd(chain: ToolChain, batch: Batch, prepared: unknown, ca
   // finds the same structured value it would for any other tool result.
   const record = { ...callBase(chain, entry, prepared), status: 'succeeded', evidence };
   appendTerminal(chain, draft, entry, record, boundedText(JSON.stringify(candidate)), false);
+  if (chain.completeEnd !== undefined) {
+    return { done: (await chain.completeEnd(candidate, draft.changes)) !== false, used };
+  }
   chain.commit(draft.changes);
   draft.changes = [];
   if (chain.readyToFinish !== undefined && !(await chain.readyToFinish())) {
@@ -914,11 +980,14 @@ async function completeEnd(chain: ToolChain, batch: Batch, prepared: unknown, ca
     The raw string and the prepared snapshot each persist inline, or as the
     marker of the content-addressed artifact holding their only full copy. */
 function callBase(chain: ToolChain, entry: ToolCallEntry, prepared: unknown): Record<string, unknown> {
+  chain.qualify?.();
+  const snapshot = chain.qualify === undefined || prepared === null ? prepared : clone(prepared);
+  chain.qualify?.();
   return {
     callRef: entry.callRef,
     name: entry.name,
     rawArguments: referenceArguments(entry.arguments, chain.artifactsDir),
-    prepared: prepared === null ? null : referencePrepared(prepared, chain.artifactsDir),
+    prepared: snapshot === null ? null : referencePrepared(snapshot, chain.artifactsDir),
     turnId: chain.turnId,
     requestId: chain.requestId,
   };

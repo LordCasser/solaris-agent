@@ -22,6 +22,7 @@ import type { Change } from '../../../storage/journal.js';
 import type { ConversationMessage } from '../conversation.js';
 import { parseMessage } from '../conversation.js';
 import { isJsonObject } from '../../../util/json.js';
+import type { ToolCleanup, ToolCleanupOwner } from '../../tool/batch.js';
 import type { Child } from './child.js';
 
 /** Journal id prefix of one child conversation record. */
@@ -65,6 +66,11 @@ export type Caller = {
   history(): readonly ConversationMessage[];
   /** Whether this conversation still accepts new committed facts. */
   live(): boolean;
+  /** Only workflow invocations bind these; main/child retain their own lifecycle. */
+  readonly signal?: AbortSignal;
+  qualify?(): void;
+  cleanupTool?(batch: ToolCleanup, owner: ToolCleanupOwner): void;
+  recordCleanupAttempt?(ref: string, attempt: AttemptRecord): boolean;
 };
 
 /** The live adapter of the main conversation; the interactive session binds it. */

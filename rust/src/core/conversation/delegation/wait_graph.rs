@@ -100,13 +100,19 @@ pub(crate) async fn ready_to_finish(
     record: &Value,
     target: Target<'_>,
     turn_id: &str,
+    qualification: Option<&dyn crate::core::execution::qualification::Qualification>,
 ) -> Result<bool> {
-    if message::consume(session, target, turn_id)? {
+    if message::consume_qualified(session, target, turn_id, qualification)? {
         return Ok(false);
     }
     let deadline = record["deadlineAt"].as_str();
     join_children(session, submission, turn_id, deadline).await?;
-    Ok(!message::consume(session, target, turn_id)?)
+    Ok(!message::consume_qualified(
+        session,
+        target,
+        turn_id,
+        qualification,
+    )?)
 }
 
 /// 当前依赖边:父 join 未收尾 child(隐式)+ 已接纳阻塞等待(显式)。

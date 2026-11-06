@@ -813,8 +813,19 @@ async fn the_original_loop_deadline_wins_during_a_summary_wait() {
         saved["input:r1"]["deadlineAt"],
         before["input:r1"]["deadlineAt"]
     );
-    assert_eq!(saved[&summary_attempt]["status"], "succeeded");
-    assert_eq!(saved[&summary_attempt]["text"], summary());
+    // Qualification rejects this result at the original deadline before its success
+    // attempt can be committed. run then revokes the invocation and Session settles
+    // the original pending identity; a previously committed success would remain.
+    assert_eq!(saved[&summary_attempt]["status"], "failed");
+    assert_eq!(saved[&summary_attempt]["error"]["code"], "stop-unknown");
+    assert_eq!(
+        saved[&summary_attempt]["number"],
+        before[&summary_attempt]["number"]
+    );
+    assert_eq!(
+        saved[&summary_attempt]["startedAt"],
+        before[&summary_attempt]["startedAt"]
+    );
     assert!(spans(&saved)[0].get("replacement").is_none());
     assert!(
         !saved

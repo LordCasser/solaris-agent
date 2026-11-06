@@ -10,6 +10,16 @@
 
 ## Requirements
 
+### Requirement: 并行调查登记仍由原 Context 持有
+
+Python SHALL 在原 `WorkflowContext.investigate` 第一次外部等待和宿主回调之前登记本 invocation 的稳定 key，以 finally 释放；不同 key 沿原 asyncio 组合重叠，不新增调度器。创建拒写不采用carrier，候选在所有时间回调之后读取最新 checkpoint 并只合并自己的 key。save/finish 最终同步提交和 invocation 结束资格 SHALL 遵循根 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md#requirement-同一-advance-显式组合不同调查)及 [S7设计](../../../../openspec/changes/rewrite-native-sdks/design-s7-investigations.md)，不复制 Session 的持久状态。
+
+`execution/qualification.py` 的 `ConversationRun` SHALL 为调查及其创建链上的 child 捕获不可替换的原 Context 检查；持久 carrier 不存可更新的当前 token。原 driver SHALL 先撤销，再按原 Session 停止等待上界取消和回收本次调用任务及原 input 已拥有的后代任务；无界宿主 await 不阻塞关闭。模型 `_consume` SHALL 在原期限时钟之后、实际 `protocol.stream` 前消费可选资格，工具投影 SHALL 在宿主回调之后、artifact 物化前消费；未绑定资格的主 turn、普通 child 和恢复载体保留原配对路径。冷恢复 SHALL 不带旧进程资格。
+
+#### Scenario: 同 key 任务重叠调用
+- **WHEN** 宿主在同一 advance 中通过 asyncio task 组合两次相同 key investigate
+- **THEN** 第二项在新外部动作前拒绝，原调查继续；已提交兄弟候选在后续key提交时保留
+
 ### Requirement: 主 steer 使用原 Session 同步提交边界
 
 Python SHALL 按根 [interactive-channel](../../../../openspec/specs/interactive-channel/spec.md#requirement-steer-在主-step-边界纳入) 与 [S5 设计](../../../../openspec/changes/rewrite-native-sdks/design-s5-steer.md)，由 `session/admission.py` 统一接纳 `mode="followUp"` 与 `mode="steer"`；`session/steer.py` 只借用原 Session 的 inputs、turns、Journal 和 Submission 表，不另建队列或 driver。主 `core/execution/interactive.py` SHALL 在原工具批配对后以及完成门调用 Session 薄端口；最终 `session/interactive.close_turn` SHALL 在最后一个宿主回调之后再次读取当前 pending 集，再同步 claim 或提交终态。`end` 的原配对消息 SHALL 先占用物理位置，steer 用户消息使用更新后的计数。

@@ -5,7 +5,9 @@ import inspect
 
 from ....errors import ModelError, ServiceError
 from ....util.json_copy import clone
+from ....util.time import seconds_until
 from ..generation import fail_or_block
+from ..qualification import consume_task
 from .context import WorkflowContext
 
 
@@ -17,36 +19,72 @@ def _invoke(channel, workflow, context):
     return None
 
 
-async def run_workflow(session, submission, record) -> None:
-    """Drive one accepted workflow input by invoking advance per phase.
+async def _await_phase(outcome, context, record):
+    """The original driver owns this one host wait; cancellation is bounded."""
+    phase = asyncio.ensure_future(outcome)
+    phase.add_done_callback(consume_task)
+    context._tasks[phase] = context._tasks.get(phase, 0) + 1
+    deadline = record.get("deadlineAt")
+    timeout = None if deadline is None else max(0.0, seconds_until(deadline))
+    done, _pending = await asyncio.wait(
+        (phase, context._revoked), timeout=timeout,
+        return_when=asyncio.FIRST_COMPLETED)
+    if phase in done:
+        return phase.result()
+    if context._revoked in done:
+        # The local investigation failure already saved its original cause.
+        if context._session.input_settled(record["requestId"]):
+            return
+        if context._session._closing:
+            raise asyncio.CancelledError
+        raise ServiceError(context._revoked.result() or "invalid-workflow-call")
+    raise ServiceError("deadline")
 
-    Each invocation hands the host the latest committed checkpoint and a
-    fresh WorkflowContext; phases persist through `ctx.save`, the terminal
-    through `ctx.finish`. An advance that returns without persisting
-    anything cannot loop forever: the input fails with `workflow-no-progress`.
-    Every error — model, service, or authorization — maps through
-    fail_or_block so the input always reaches a persisted terminal.
-    """
+
+async def _cleanup(context, record):
+    """Cancel original tasks and observe them without an unbounded gather."""
+    context.revoke()
+    current = asyncio.current_task()
+    tasks = set(context._tasks)
+    tasks.update(context._session.workflow_child_tasks(record))
+    pending = {task for task in tasks if task is not current and not task.done()}
+    for task in pending:
+        task.add_done_callback(consume_task)
+        task.cancel()
+    if pending:
+        try:
+            await asyncio.wait(pending,
+                               timeout=context._session.workflow_stop_wait(record))
+        finally:
+            # Fees/unknown outcomes belong to Session, not to revoked views.
+            context._session.record_stop_unknown(record["requestId"])
+
+
+async def run_workflow(session, submission, record) -> None:
+    """Advance by invocation, revoke first on every exit, then finitely drain."""
     channel = session.channel
     while not session.input_settled(record["requestId"]):
         context = WorkflowContext(session, submission, record)
         try:
+            context._execution_check()
             outcome = _invoke(channel, session._workflow, context)
             if outcome is not None:
-                await outcome
+                await _await_phase(outcome, context, record)
+            if context._active_investigations:
+                raise ServiceError("invalid-workflow-call")
         except asyncio.CancelledError:
+            context.revoke()
             raise
-        except TimeoutError:
-            fail_or_block(session, submission, record, "deadline")
+        except (TimeoutError, ModelError, ServiceError) as error:
+            context.revoke()
+            code = "deadline" if isinstance(error, TimeoutError) else error.code
+            fail_or_block(session, submission, record, code)
             return
-        except ModelError as error:
-            fail_or_block(session, submission, record, error.code)
-            return
-        except ServiceError as error:
-            fail_or_block(session, submission, record, error.code)
-            return
+        except BaseException:
+            context.revoke()
+            raise
         finally:
-            context._closed = True
+            await _cleanup(context, record)
         if session.input_settled(record["requestId"]):
             return
         if not context._changed:

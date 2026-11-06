@@ -55,7 +55,8 @@ export async function runObserve(state: DelegationState, caller: Caller, entry: 
 async function awaitTargets(state: DelegationState, targets: readonly ConversationEntry[], caller: Caller): Promise<void> {
   const ids = targets.map(target => target.conversationId);
   while (ids.every(id => state.find(id)?.status === 'working')) {
-    await watch(state, caller.deadlineAt);
+    await watch(state, caller.deadlineAt, caller.signal);
+    caller.qualify?.();
     if (state.closing) throw new ServiceError('cancelled');
   }
 }

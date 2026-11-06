@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::core::conversation::append_messages;
+use crate::core::execution::qualification::{self, Qualification};
 use crate::session::{Session, SessionState, Target, change};
 use crate::util::expired;
 
@@ -139,32 +140,34 @@ pub(crate) fn open_running(
     record: &Value,
     turn: &str,
     prepared: Option<&Value>,
+    qualification: Option<&dyn Qualification>,
 ) -> crate::errors::Result<()> {
-    let mut state = session.lock();
-    let directory = crate::core::artifacts_dir(state.journal.path());
-    let reference = call["callRef"].as_str().unwrap_or_default();
-    let existing = state.calls.get(reference);
-    if existing.is_some_and(|value| value["status"] != "running") {
-        return Ok(());
-    }
-    let mut base = match existing {
-        Some(value) => value.clone(),
-        None => new_call(call, record, turn, &directory)?,
-    };
-    if let Some(prepared) = prepared {
-        base["prepared"] = reference_prepared(prepared, &directory)?;
-    }
-    // S6 的系统串行边界也可能在声明批里有 false 占位；原调用身份不变。
-    if base["dispatchStarted"].as_bool() == Some(false) {
-        base["dispatchStarted"] = json!(true);
-    }
-    if existing == Some(&base) {
-        return Ok(());
-    }
-    let changes = vec![change(call_id(call), base)];
-    state.append(&changes)?;
-    state.apply(&changes);
-    Ok(())
+    qualification::qualified(session, qualification, |state| {
+        let directory = crate::core::artifacts_dir(state.journal.path());
+        let reference = call["callRef"].as_str().unwrap_or_default();
+        let existing = state.calls.get(reference);
+        if existing.is_some_and(|value| value["status"] != "running") {
+            return Ok(());
+        }
+        let mut base = match existing {
+            Some(value) => value.clone(),
+            None => new_call(call, record, turn, &directory)?,
+        };
+        if let Some(prepared) = prepared {
+            base["prepared"] = reference_prepared(prepared, &directory)?;
+        }
+        // S6 的系统串行边界也可能在声明批里有 false 占位；原调用身份不变。
+        if base["dispatchStarted"].as_bool() == Some(false) {
+            base["dispatchStarted"] = json!(true);
+        }
+        if existing == Some(&base) {
+            return Ok(());
+        }
+        let changes = vec![change(call_id(call), base)];
+        state.append(&changes)?;
+        state.apply(&changes);
+        Ok(())
+    })
 }
 
 /// 在解释任何调用之前,先把模型的 toolCalls 事实入史。
@@ -176,8 +179,9 @@ pub(crate) fn commit_assistant(
     target: Target<'_>,
     turn_id: &str,
     calls: &[Value],
+    qualification: Option<&dyn Qualification>,
 ) -> crate::errors::Result<()> {
-    commit_declaration(session, target, turn_id, calls, None)
+    commit_declaration(session, target, turn_id, calls, None, qualification)
 }
 
 /// 并行批先持久化完整 assistant 声明和每项尚未派发的占位，只有这次
@@ -188,8 +192,9 @@ pub(crate) fn commit_parallel_assistant(
     turn_id: &str,
     record: &Value,
     calls: &[Value],
+    qualification: Option<&dyn Qualification>,
 ) -> crate::errors::Result<()> {
-    commit_declaration(session, target, turn_id, calls, Some(record))
+    commit_declaration(session, target, turn_id, calls, Some(record), qualification)
 }
 
 fn commit_declaration(
@@ -198,33 +203,35 @@ fn commit_declaration(
     turn_id: &str,
     calls: &[Value],
     record: Option<&Value>,
+    qualification: Option<&dyn Qualification>,
 ) -> crate::errors::Result<()> {
-    let mut state = session.lock();
-    let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
-    let directory = crate::core::artifacts_dir(state.journal.path());
-    let mut referenced = Vec::with_capacity(calls.len());
-    let mut changes = Vec::new();
-    for call in calls {
-        let mut entry = call.clone();
-        entry["arguments"] =
-            reference_arguments(call["arguments"].as_str().unwrap_or_default(), &directory)?;
-        referenced.push(entry);
-        if let Some(record) = record {
-            let mut placeholder = new_call(call, record, turn_id, &directory)?;
-            placeholder["dispatchStarted"] = json!(false);
-            changes.push(change(call_id(call), placeholder));
+    qualification::qualified(session, qualification, |state| {
+        let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
+        let directory = crate::core::artifacts_dir(state.journal.path());
+        let mut referenced = Vec::with_capacity(calls.len());
+        let mut changes = Vec::new();
+        for call in calls {
+            let mut entry = call.clone();
+            entry["arguments"] =
+                reference_arguments(call["arguments"].as_str().unwrap_or_default(), &directory)?;
+            referenced.push(entry);
+            if let Some(record) = record {
+                let mut placeholder = new_call(call, record, turn_id, &directory)?;
+                placeholder["dispatchStarted"] = json!(false);
+                changes.push(change(call_id(call), placeholder));
+            }
         }
-    }
-    append_messages(
-        &mut changes,
-        &target.record_id(),
-        &conversation,
-        vec![assistant_value(&referenced)],
-        turn_id,
-    );
-    state.append(&changes)?;
-    state.apply(&changes);
-    Ok(())
+        append_messages(
+            &mut changes,
+            &target.record_id(),
+            &conversation,
+            vec![assistant_value(&referenced)],
+            turn_id,
+        );
+        state.append(&changes)?;
+        state.apply(&changes);
+        Ok(())
+    })
 }
 
 /// 同一提交保存准派发组全部 prepared 与可能派发事实。停止、关闭或原期限
@@ -234,34 +241,39 @@ pub(crate) fn start_group(
     request_id: &str,
     deadline: Option<&str>,
     prepared: &[(&Value, &Value)],
+    qualification: Option<&dyn Qualification>,
 ) -> crate::errors::Result<bool> {
-    let mut state = session.lock();
-    if session.closing() || state.settled_for(request_id) {
-        return Ok(false);
-    }
+    // Read the injected clock outside gate/state.
     if expired(deadline) {
         return Err(crate::errors::Error::deadline());
     }
-    let directory = crate::core::artifacts_dir(state.journal.path());
-    let mut changes = Vec::with_capacity(prepared.len());
-    for (call, value) in prepared {
-        let reference = call["callRef"].as_str().unwrap_or_default();
-        let Some(existing) = state.calls.get(reference) else {
-            return Err(corrupt());
-        };
-        if existing["status"] != "running" || existing["dispatchStarted"].as_bool() != Some(false) {
+    qualification::qualified(session, qualification, |state| {
+        if session.closing() || state.settled_for(request_id) {
             return Ok(false);
         }
-        let mut started = existing.clone();
-        started["prepared"] = reference_prepared(value, &directory)?;
-        started["dispatchStarted"] = json!(true);
-        changes.push(change(call_id(call), started));
-    }
-    if !changes.is_empty() {
-        state.append(&changes)?;
-        state.apply(&changes);
-    }
-    Ok(true)
+        let directory = crate::core::artifacts_dir(state.journal.path());
+        let mut changes = Vec::with_capacity(prepared.len());
+        for (call, value) in prepared {
+            let reference = call["callRef"].as_str().unwrap_or_default();
+            let Some(existing) = state.calls.get(reference) else {
+                return Err(corrupt());
+            };
+            if existing["status"] != "running"
+                || existing["dispatchStarted"].as_bool() != Some(false)
+            {
+                return Ok(false);
+            }
+            let mut started = existing.clone();
+            started["prepared"] = reference_prepared(value, &directory)?;
+            started["dispatchStarted"] = json!(true);
+            changes.push(change(call_id(call), started));
+        }
+        if !changes.is_empty() {
+            state.append(&changes)?;
+            state.apply(&changes);
+        }
+        Ok(true)
+    })
 }
 
 /// 在同一批里提交一个调用终态与它的配对 tool 消息。
@@ -274,28 +286,30 @@ pub(crate) fn commit(
     terminal: Value,
     message: Value,
     turn_id: &str,
+    qualification: Option<&dyn Qualification>,
 ) -> crate::errors::Result<()> {
     let call_ref = terminal["callRef"].as_str().unwrap_or_default().to_owned();
-    let mut state = session.lock();
-    if state
-        .calls
-        .get(&call_ref)
-        .is_some_and(|existing| existing["status"] != "running")
-    {
-        return Ok(());
-    }
-    let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
-    let mut changes = vec![change(format!("call:{call_ref}"), terminal)];
-    append_messages(
-        &mut changes,
-        &target.record_id(),
-        &conversation,
-        vec![message],
-        turn_id,
-    );
-    state.append(&changes)?;
-    state.apply(&changes);
-    Ok(())
+    qualification::qualified(session, qualification, |state| {
+        if state
+            .calls
+            .get(&call_ref)
+            .is_some_and(|existing| existing["status"] != "running")
+        {
+            return Ok(());
+        }
+        let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
+        let mut changes = vec![change(format!("call:{call_ref}"), terminal)];
+        append_messages(
+            &mut changes,
+            &target.record_id(),
+            &conversation,
+            vec![message],
+            turn_id,
+        );
+        state.append(&changes)?;
+        state.apply(&changes);
+        Ok(())
+    })
 }
 
 /// 已收尾输入携带的收束原因:它自己的 code,否则它的状态,再否则 cancelled。

@@ -10,6 +10,16 @@
 
 ## Requirements
 
+### Requirement: 并行调查由原 Context 登记且 Session 串行提交
+
+TypeScript SHALL 在原 `WorkflowContext.investigate` 第一个 Promise 等待和宿主回调之前登记本 invocation 的稳定 key，以 finally 释放；不同 key 由宿主 Promise 组合，不新增调度器。`WorkflowPort` SHALL 保持 core 对 session 的结构边界：创建成功提交后才注册/采用carrier，拒写零幽灵状态；候选以真实提交时的最新 record 合并自身 key。阶段门与 invocation 结束资格遵循根 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md#requirement-同一-advance-显式组合不同调查)和 [S7设计](../../../../openspec/changes/rewrite-native-sdks/design-s7-investigations.md)，最终同步段后不得再次调用宿主回调。
+
+`workflow/invocation.ts` SHALL 固定原 requestId、signal 与资格，显式转发实际端口；Context 的关闭快照 SHALL 在 abort 与有限 drain 之前固定，不能等待集合清空后再决定是否进入下一阶段。workflow 创建的 child／孙级 SHALL 沿原创建链继承不可替换的资格，恢复重建不带旧 token。safe 工具批的撤销清理 SHALL 只接受原批固定声明、实际进入 execute 的集合及通用停止配对，Session 不接受新业务成功或候选；创建 child SHALL 在 opening 与回执提交成功后纯加载、登记并启动。
+
+#### Scenario: Promise 组合逆序完成
+- **WHEN** 不同 key 的调查模型等待重叠，后声明项先交付候选
+- **THEN** Session 逐批采用，两条候选都留在最新checkpoint，宿主调用顺序不被运行时重排
+
 ### Requirement: 主 steer 由 InteractiveSession 原提交者采用
 
 TypeScript SHALL 按根 [interactive-channel](../../../../openspec/specs/interactive-channel/spec.md#requirement-steer-在主-step-边界纳入) 与 [S5 设计](../../../../openspec/changes/rewrite-native-sdks/design-s5-steer.md)，在原 `Session.submit` 选项中接收 `mode?: 'followUp' | 'steer'`，由 `session/interactive.ts` 的原 inputs、turns、queue 与 commit 保存和采用。`core/execution/interactive/turn.ts` SHALL 通过已有 context 完成门消费主 steer；共享 child、workflow 工具链不得自行消费外部输入。普通答案和 end 的最终 settle SHALL 在宿主时钟及组批回调后重查 live turn 与 pending；claim 造成的 deferred 返回原循环，物理消息编号从已配齐的 end 回执之后继续。

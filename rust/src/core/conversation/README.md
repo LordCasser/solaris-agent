@@ -27,7 +27,7 @@ F4 interactive 的持久形状已落地（[main.rs](main.rs)），F5 补充成�
 
 | 文件 | 当前功能 |
 |---|---|
-| [`main.rs`](main.rs) | 主 conversation 记录与消息变更 id、`init_changes`（记录 + 0 号前缀）、`new_turn`（纳入时的 running turn）、`closed_turn`（终态 + output/code 的整体重建）、`message_change`（按 `messageCount` 取下一个物理下标）、`append_messages`（成组追加共享一次计数递增）、`read_messages`（缺号为损坏）；含针对首建批次、turn 创建与关闭、成组追加与缺号的单元测试。 |
+| [`main.rs`](main.rs) | 主 conversation 记录与消息变更 id、`init_changes`（记录 + 0 号前缀）、`new_turn`（纳入时的 running turn）、`closed_turn`/`closed_turn_at`（终态 + output/code 的整体重建；后者使用锁外预取时刻）、`message_change`（按 `messageCount` 取下一个物理下标）、`append_messages`（成组追加共享一次计数递增）、`read_messages`（缺号为损坏）；含针对首建批次、turn 创建与关闭、成组追加与缺号的单元测试。 |
 | [`inbox.rs`](inbox.rs) | 同步投递所有者：`TargetKind::{NextTurn, NextStep}`、`Delivery<R>`、泛型 `FnOnce` 的 locate → authorize → stage，以及确定消费修订与消息同批组装的 `claim`；不新增记录、授权问询、锁或提交边界。 |
 | [`delegation.rs`](delegation.rs) | 委派目录入口（F7）：受监督父子 conversation 的创建、观察等待、取消级联与 ask/send 通信，见 [delegation/README.md](delegation/README.md)。 |
 

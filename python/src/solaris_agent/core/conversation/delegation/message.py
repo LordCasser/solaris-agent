@@ -143,8 +143,9 @@ async def _ask(session, carrier, record, prepared) -> dict:
         raise ServiceError("context-budget")
     attempt = register_attempt(carrier, record, request_ref)
     try:
-        result = await run_attempt(carrier.protocol, target["provider"], request,
-                                   secret, record.get("deadlineAt"))
+        result = await run_attempt(
+            carrier.protocol, target["provider"], request, secret,
+            record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None))
     except TimeoutError:
         carrier.record_attempt(record["requestId"], request_ref,
                                failed_attempt("deadline", started_at(attempt)))

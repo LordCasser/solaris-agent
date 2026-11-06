@@ -172,14 +172,21 @@ impl SessionState {
     ///
     /// 批次里带调度记录时,镜像之后立刻按最新调度重新派生那一个定时器。
     pub(crate) fn apply(&mut self, changes: &[Value]) {
-        for change in changes {
-            self.apply_one(change);
-        }
+        self.apply_records(changes);
         if changes
             .iter()
             .any(|change| change["id"] == schedule::LOOP_KEY)
         {
             self.rearm();
+        }
+    }
+
+    /// 只镜像已经落盘的记录，不派生 timer 或调用宿主时间来源。
+    ///
+    /// 阶段成功提交用它先完成投影，再释放 invocation gate，最后沿原调度 rearm。
+    pub(crate) fn apply_records(&mut self, changes: &[Value]) {
+        for change in changes {
+            self.apply_one(change);
         }
     }
 

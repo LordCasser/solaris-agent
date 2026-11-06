@@ -11,6 +11,7 @@ mod compaction;
 mod generation;
 mod interactive;
 mod r#loop;
+pub(crate) mod qualification;
 mod workflow;
 
 pub(crate) use compaction::compact_before_dispatch;
@@ -116,21 +117,47 @@ pub(crate) fn prepare(
     attribution: Attribution,
     deadline: Option<&str>,
 ) -> Result<(String, Value, String)> {
+    prepare_qualified(
+        session,
+        sampling,
+        messages,
+        specs,
+        attribution,
+        deadline,
+        None,
+    )
+}
+
+pub(crate) fn prepare_qualified(
+    session: &Arc<Session>,
+    sampling: Sampling<'_>,
+    messages: &[Value],
+    specs: &[Value],
+    attribution: Attribution,
+    deadline: Option<&'_ str>,
+    qualification: Option<&dyn qualification::Qualification>,
+) -> Result<(String, Value, String)> {
+    qualification::check(session, qualification)?;
     let bounded = |error| expiry_first(deadline, error);
     let (reference, request) = build_request(sampling, messages, specs, attribution);
-    session
-        .append(&[crate::session::change(
+    qualification::qualified(session, qualification, |state| {
+        state.append(&[crate::session::change(
             format!("request:{reference}"),
             request.clone(),
-        )])
-        .map_err(bounded)?;
+        )])?;
+        Ok(())
+    })
+    .map_err(bounded)?;
     session.check("execute").map_err(bounded)?;
+    qualification::check(session, qualification)?;
     let secret = session
         .resolve_secret_for(sampling.provider)
         .map_err(bounded)?;
+    qualification::check(session, qualification)?;
     if expired(deadline) {
         return Err(Error::deadline());
     }
+    qualification::check(session, qualification)?;
     Ok((reference, request, secret))
 }
 
@@ -143,6 +170,22 @@ pub(crate) async fn dispatch(
     secret: &str,
     deadline: Option<&str>,
 ) -> Result<Dispatch> {
+    dispatch_qualified(
+        session, sampling, submission, request, secret, deadline, None,
+    )
+    .await
+}
+
+pub(crate) async fn dispatch_qualified(
+    session: &Session,
+    sampling: Sampling<'_>,
+    submission: &Submission,
+    request: &Value,
+    secret: &str,
+    deadline: Option<&'_ str>,
+    qualification: Option<&dyn qualification::Qualification>,
+) -> Result<Dispatch> {
+    qualification::check(session, qualification)?;
     if let Some(window) = sampling.entry["contextTokens"].as_u64() {
         let output = request["maxOutputTokens"].as_u64().unwrap_or_default();
         let estimate = crate::llm::chat_completions::estimate_input_tokens(request) as u64;
@@ -162,8 +205,10 @@ pub(crate) async fn dispatch(
     );
     tokio::pin!(attempt);
     tokio::select! {
-        outcome = &mut attempt => outcome.map(Dispatch::Result),
+        biased;
+        () = qualification::cancelled(qualification) => Ok(Dispatch::Cancelled),
         () = submission.cancelled() => Ok(Dispatch::Cancelled),
+        outcome = &mut attempt => outcome.map(Dispatch::Result),
     }
 }
 

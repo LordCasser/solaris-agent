@@ -4,7 +4,7 @@
 
 **本文是裁决记录;未获用户批准的条目不立项、不派发。**
 
-后续验收：S4已完成闭合step与压缩接线；[S0.9并行收益实测](design-s09-performance.md)已在2026-11-05完成受控原型与独立审查。实测确认Python既有异步investigate可在宿主全部等待不同key时重叠，不因下文历史spawn/launch提议直接新增句柄。随后用户明确要求先实施S6，[工具批并行设计](design-s6-tools.md)已把普通工具合同修订为缺省串行、宿主 `maxConcurrentTools` 显式有界并行，三语言已完成运行实现、真实入口故障恢复、阶段全量、实际分发消费与独立审查；workflow单活动调查合同不变。S5/S7保持未实施，本轮不把它们作为S6前置阻塞。
+后续验收：S4已完成闭合step与压缩接线；[S0.9并行收益实测](design-s09-performance.md)已在2026-11-05完成受控原型与独立审查。实测确认Python既有异步investigate可在宿主全部等待不同key时重叠，不因下文历史spawn/launch提议直接新增句柄。随后用户明确要求先实施S6，[工具批并行设计](design-s6-tools.md)已把普通工具合同修订为缺省串行、宿主 `maxConcurrentTools` 显式有界并行，三语言已完成运行实现、真实入口故障恢复、阶段全量、实际分发消费与独立审查；workflow单活动调查合同不变。S6验收时S5/S7尚未实施；2026-11-05用户随后明确要求完成S5/S7并逐阶段提交，S5执行边界见[steer设计](design-s5-steer.md)，S7另按实测与真实所有者定稿。
 
 ## 〇、用户确立的前提
 
@@ -114,5 +114,7 @@ owner:   {submissionId, turnId?, conversationKey?}                              
 - 深seek/qwen 的单轴方案与"溯源链必需"论证保留为异议记录:若落地中发现 owner 承继不足以重建归属(断链 corrupt),回退到"purpose=summary + summaryFor 并存"的最小合并形态再报用户。
 
 ### 5.4 宿主扇出(事实裁决:investigation 载体)
+
+**后续边界（2026-11-05）**：以下launch是实测前候选。S0.9已用现有公开异步investigate证明宿主组合不同key即可重叠，当前S7方向根据[实测记录](design-s09-performance.md)保留该入口，补单驱动、检查点提交门与invocation收尾；不为历史候选增加同义句柄。载体采用investigation与不从裸advance创建child的事实裁决仍成立。
 
 三方中 deepseek+opus 主 investigation 后台化(launch),qwen 主 child-spawn。**主代核验裁决**: `child.create` 以 `record["turnId"]` 为父键(child.py:82→state.child_key),而 workflow 裸 advance 的输入**不建 turn**(stage_admission 只写 input+checkpoint)→ 宿主 child-spawn 产生 `conversation:child:None:*`,children_of 级联断裂→孤儿→冷重放 corrupt(deepseek 事实 3 成立;qwen 方案仅在调查内部有效,而宿主 advance 不在调查内)。**采纳 launch**:`ctx.launch(key, configuration, material) → handle`,`investigate == await launch().result()`(严格超集,零行为变化);复用 investigation.create 全同步原子接纳+稳定 key 找回+stage_closures 已遍历全部 active 调查(deepseek 事实 4)的既有保证;新增:`finish` 前检查无 active 调查(否则 invalid-workflow-call);spec:16 一句措辞修订("每个稳定 key 对应一个活动调查");qwen 保留贡献:句柄绑定本次 advance、同 key 跨 advance 找回、S7 实测前置简化(spawn/launch 使 W-parallel fixture 无需更多 spec 修订)。并发上限按需另立 `limits.maxInvestigations`(不复用 maxChildren)。

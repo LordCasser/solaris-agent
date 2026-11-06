@@ -2,12 +2,13 @@
 
 import json
 
-from ...tool import evidence, model_projection, receipt
+from ...tool import dispatch, evidence, model_projection, receipt
 from ..main import append_messages
 
 
-def succeed(carrier, record, call, prepared, value, staged=()) -> None:
-    """Commit one succeeded coordination call with its evidence and pairing."""
+def succeed(carrier, record, call, prepared, value, staged=(), *, adopt=None) -> None:
+    """Append success, then adopt a pending child or mirror the ordinary batch."""
+    dispatch.check_execution(carrier)
     directory = evidence.artifacts_dir(carrier)
     evidence_record = evidence.shape(value, directory)
     content = model_projection.project(evidence_record, None, directory)
@@ -17,7 +18,10 @@ def succeed(carrier, record, call, prepared, value, staged=()) -> None:
     batch = [*staged, {"id": "call:" + call["callRef"], "value": terminal}]
     _pair(batch, carrier, record, call, content, False)
     carrier.append(batch)
-    carrier.apply_batch(batch)
+    if adopt is None:
+        carrier.apply_batch(batch)
+    else:
+        adopt(batch)
 
 
 def fail(carrier, record, call, error) -> None:

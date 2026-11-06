@@ -6,6 +6,17 @@ from ...errors import ServiceError
 from ...util.json_copy import clone
 
 
+def check_execution(carrier) -> None:
+    """Consume a workflow run's captured qualification, when it has one.
+
+    Main turns and their ordinary children keep the existing owner. A
+    workflow investigation or descendant run view captures this extra port.
+    """
+    qualify = getattr(carrier, "qualify", None)
+    if qualify is not None:
+        qualify()
+
+
 def authorize(carrier, action, tool, sources) -> None:
     """Check one tool action with the host callback.
 
@@ -37,9 +48,16 @@ def tool_context(carrier, record, call, prepared) -> dict:
             "turnId": record["turnId"], "requestId": record["requestId"],
             "principal": clone(carrier.principal)}
 
-async def execute(definition, context):
-    """Run one host execute callback; sync and async callbacks both work."""
+async def execute(definition, context, *, qualify=None):
+    """Run the host callback; qualify before awaiting a returned coroutine."""
     result = definition.execute(context)
+    if qualify is not None:
+        try:
+            qualify()
+        except BaseException:
+            if inspect.iscoroutine(result):
+                result.close()
+            raise
     if inspect.isawaitable(result):
         result = await result
     return result

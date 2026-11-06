@@ -7,7 +7,8 @@
     Failures map to the workflow's own terminal policy, so an investigation
     never decides the admitted input's status by itself. */
 import { ServiceError } from '../../../errors/serviceError.js';
-import { parseAttemptKey } from '../../../records/attempt.js';
+import { parseAttemptKey, uniqueAttemptForms } from '../../../records/attempt.js';
+import type { IdentifiedAttempt } from '../../../records/attempt.js';
 import type { ModelResult } from '../../../llm/types.js';
 import { expired } from '../../../util/time.js';
 import { isJsonObject } from '../../../util/json.js';
@@ -84,11 +85,12 @@ function rememberPlainText(port: WorkflowPort, carrier: Investigation, text: str
   ]);
 }
 
-/** Continuation answer attempts keep their budget across rebuilt turns of one scoped key. */
+/** Original answer requests of this input/key, across rebuilt investigation turns. */
 function answerRequests(port: WorkflowPort, carrier: Investigation): Map<string, string> {
   const requests = new Map<string, string>();
+  const origin = port.channel.kind === 'loop' ? 'loop-round' : 'investigation';
   for (const [id, value] of port.records) {
-    if (!id.startsWith('request:') || !isJsonObject(value) || value.origin !== 'investigation' || value.purpose !== 'answer') continue;
+    if (!id.startsWith('request:') || !isJsonObject(value) || value.origin !== origin || value.purpose !== 'answer') continue;
     const owner = value.owner;
     if (!isJsonObject(owner) || owner.submissionId !== port.requestId || owner.conversationKey !== carrier.conversation.key || typeof owner.turnId !== 'string') continue;
     requests.set(id.slice('request:'.length), owner.turnId);
@@ -96,16 +98,19 @@ function answerRequests(port: WorkflowPort, carrier: Investigation): Map<string,
   return requests;
 }
 
-/** Charge committed attempts, including pending/stop-unknown, for a continuation only. */
+/** Charge each original attempt once, including pending and stop-unknown forms. */
 function modelCalls(port: WorkflowPort, carrier: Investigation): number {
-  if (port.record().scope === undefined) return carrier.messages.filter(message => message.role === 'assistant').length;
   const requests = answerRequests(port, carrier);
-  let used = 0;
-  for (const id of port.records.keys()) {
+  const forms: IdentifiedAttempt<Record<string, unknown>>[] = [];
+  for (const [id, value] of port.records) {
     const attempt = parseAttemptKey(id);
-    if (attempt !== null && requests.has(attempt.requestRef)) used += 1;
+    if (attempt === null || !requests.has(attempt.requestRef)) continue;
+    if (!isJsonObject(value)) throw new ServiceError('corrupt-session', 503);
+    const number = attempt.number ?? value.number;
+    if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1 || value.number !== number) throw new ServiceError('corrupt-session', 503);
+    forms.push({ id, requestRef: attempt.requestRef, number, value });
   }
-  return used;
+  return uniqueAttemptForms(forms).length;
 }
 
 /** Refuse before freezing a request once this investigation used its accepted ceiling. */
@@ -114,15 +119,14 @@ function chargeModelCall(port: WorkflowPort, carrier: Investigation): void {
   if (ceiling !== undefined && modelCalls(port, carrier) >= ceiling) throw new ServiceError('model-limit');
 }
 
-/** Count a continuation's original turns of this key; ordinary root/loop keep their turn rule. */
+/** Charge calls on every original answer turn and the current turn of this key. */
 function committedCalls(port: WorkflowPort, carrier: Investigation): number {
-  const turns = port.record().scope === undefined
-    ? new Set([carrier.conversation.turnId])
-    : new Set(answerRequests(port, carrier).values());
+  const turns = new Set(answerRequests(port, carrier).values());
+  turns.add(carrier.conversation.turnId);
   let used = 0;
   for (const [id, value] of port.records) {
     if (!id.startsWith('call:') || !isJsonObject(value)) continue;
-    if (turns.has(value.turnId as string) && (port.record().scope === undefined || value.requestId === port.requestId)) used += 1;
+    if (turns.has(value.turnId as string) && value.requestId === port.requestId) used += 1;
   }
   return used;
 }

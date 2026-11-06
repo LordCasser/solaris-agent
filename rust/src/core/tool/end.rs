@@ -51,22 +51,25 @@ pub(crate) fn stage(
     turn: &str,
     call: &Value,
     prepared: &Value,
+    qualification: Option<&dyn crate::core::execution::qualification::Qualification>,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
-    let directory = session.artifacts_dir();
-    let referenced = receipt::reference_prepared(prepared, &directory)?;
-    let evidence_record = evidence::shape(prepared, &directory)?;
-    let call_ref = call["callRef"].as_str().unwrap_or_default();
-    let mut terminal = match session.call(call_ref) {
-        Some(existing) => existing,
-        None => receipt::new_call(call, record, turn, &directory)?,
-    };
-    terminal["status"] = json!("succeeded");
-    terminal["prepared"] = referenced;
-    terminal["evidence"] = evidence_record;
-    let content =
-        projection::bound_text(&serde_json::to_string(prepared).unwrap_or_default(), None);
-    Ok((
-        vec![crate::session::change(receipt::call_id(call), terminal)],
-        vec![receipt::tool_value(call, &content, false)],
-    ))
+    crate::core::execution::qualification::qualified(session, qualification, |state| {
+        let directory = crate::core::artifacts_dir(state.journal.path());
+        let referenced = receipt::reference_prepared(prepared, &directory)?;
+        let evidence_record = evidence::shape(prepared, &directory)?;
+        let call_ref = call["callRef"].as_str().unwrap_or_default();
+        let mut terminal = match state.calls.get(call_ref).cloned() {
+            Some(existing) => existing,
+            None => receipt::new_call(call, record, turn, &directory)?,
+        };
+        terminal["status"] = json!("succeeded");
+        terminal["prepared"] = referenced;
+        terminal["evidence"] = evidence_record;
+        let content =
+            projection::bound_text(&serde_json::to_string(prepared).unwrap_or_default(), None);
+        Ok((
+            vec![crate::session::change(receipt::call_id(call), terminal)],
+            vec![receipt::tool_value(call, &content, false)],
+        ))
+    })
 }

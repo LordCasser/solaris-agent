@@ -14,12 +14,14 @@ use super::state::{self, CHILD_STATUSES};
 use super::{message, observe, receipts, specs, wait_graph};
 use crate::core::context::{build_interactive_messages, init_message};
 use crate::core::conversation::{
-    append_messages, closed_turn, message_id, new_turn, read_messages,
+    append_messages, closed_turn, closed_turn_at, message_id, new_turn, read_messages,
 };
-use crate::core::execution::{Carrier, Dispatch, attribution, dispatch, prepare, stop_text};
-use crate::core::model::{
-    Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt,
+use crate::core::execution::qualification::{self, Qualification};
+use crate::core::execution::{
+    Carrier, Dispatch, attribution, dispatch_qualified as dispatch, prepare_qualified as prepare,
+    stop_text,
 };
+use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::core::tool::{
     Batch, FEEDBACK, Flow, OBLIGATION, adopted_calls, request_specs, run_batch, stage_open_closures,
 };
@@ -203,16 +205,36 @@ fn creation_receipt(value: &Value) -> Value {
 }
 
 /// spawn 一个 child 的驱动任务;记录在本 child 状态上供停止/关闭收尾。
-pub(crate) fn spawn(session: &Arc<Session>, record: &Value, key: &str) {
+pub(crate) fn spawn(
+    session: &Arc<Session>,
+    record: &Value,
+    key: &str,
+    qualification: Option<Arc<dyn Qualification>>,
+) {
     let task = {
         let session = Arc::clone(session);
         let record = record.clone();
         let key = key.to_owned();
         tokio::spawn(async move {
-            let outcome = drive(&session, &record, &key).await;
+            let outcome = tokio::select! {
+                biased;
+                () = qualification::cancelled(qualification.as_deref()) => return,
+                outcome = drive(&session, &record, &key, qualification.clone()) => outcome,
+            };
             if let Err(error) = outcome {
+                if qualification::check(&session, qualification.as_deref()).is_err() {
+                    return;
+                }
                 // 基础设施失败也闭合 child 并唤醒等待方:join 永不悬空。
-                let _ = close(&session, &key, "failed", Some(&error.code), None, &[]);
+                let _ = close_qualified(
+                    &session,
+                    &key,
+                    "failed",
+                    Some(&error.code),
+                    None,
+                    &[],
+                    qualification.as_deref(),
+                );
                 wait_graph::notify(&session);
             }
         })
@@ -221,7 +243,12 @@ pub(crate) fn spawn(session: &Arc<Session>, record: &Value, key: &str) {
 }
 
 /// 驱动一个 child 直到 end 候选或持久闭合;停止信号生效时静默返回。
-pub(crate) async fn drive(session: &Arc<Session>, record: &Value, key: &str) -> Result<()> {
+pub(crate) async fn drive(
+    session: &Arc<Session>,
+    record: &Value,
+    key: &str,
+    qualification: Option<Arc<dyn Qualification>>,
+) -> Result<()> {
     let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
     let deadline = deadline_of(record);
     let submission = session.child_submission(key).ok_or_else(corrupt)?;
@@ -234,7 +261,15 @@ pub(crate) async fn drive(session: &Arc<Session>, record: &Value, key: &str) -> 
         if session.input_settled(&request_id) || !working(session, key) {
             return Ok(());
         }
-        observe::before_round(session, &submission, &owner, Target::Child(key), &turn).await?;
+        observe::before_round(
+            session,
+            &submission,
+            &owner,
+            Target::Child(key),
+            &turn,
+            qualification.as_deref(),
+        )
+        .await?;
         if session.input_settled(&request_id) || !working(session, key) {
             return Ok(());
         }
@@ -263,10 +298,17 @@ pub(crate) async fn drive(session: &Arc<Session>, record: &Value, key: &str) -> 
             &offered,
             attribution,
             deadline.as_deref(),
+            qualification.as_deref(),
         )?;
         // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
         let pending = pending_attempt();
-        if !session.record_attempt(&request_id, &reference, &pending)? {
+        if !qualification::record_attempt(
+            session,
+            qualification.as_deref(),
+            &request_id,
+            &reference,
+            &pending,
+        )? {
             return Ok(());
         }
         let started = started_at(&pending);
@@ -277,36 +319,57 @@ pub(crate) async fn drive(session: &Arc<Session>, record: &Value, key: &str) -> 
             &request,
             &secret,
             deadline.as_deref(),
+            qualification.as_deref(),
         )
         .await;
         match outcome {
             Ok(Dispatch::Cancelled) => return Ok(()),
             Ok(Dispatch::Result(result)) => {
-                session.record_attempt(
+                qualification::record_attempt(
+                    session,
+                    qualification.as_deref(),
                     &request_id,
                     &reference,
                     &succeeded_attempt(&result, started.as_deref()),
                 )?;
                 if !has_calls(&result) {
-                    remember_plain(session, key, &result)?;
+                    remember_plain(session, key, &result, qualification.as_deref())?;
                     continue;
                 }
                 let calls = adopted_calls(&result)?;
-                let flow =
-                    run_child_batch(session, &submission, &owner, key, &resolved, &end, &calls)
-                        .await?;
+                let flow = run_child_batch(
+                    session,
+                    &submission,
+                    &owner,
+                    key,
+                    &resolved,
+                    &end,
+                    &calls,
+                    qualification.clone(),
+                )
+                .await?;
                 match flow {
                     Flow::Continue => continue,
                     _ => return Ok(()),
                 }
             }
             Err(error) => {
-                session.record_attempt(
+                qualification::record_attempt(
+                    session,
+                    qualification.as_deref(),
                     &request_id,
                     &reference,
                     &failed_attempt(&error.code, started.as_deref()),
                 )?;
-                close(session, key, "failed", Some(&error.code), None, &[])?;
+                close_qualified(
+                    session,
+                    key,
+                    "failed",
+                    Some(&error.code),
+                    None,
+                    &[],
+                    qualification.as_deref(),
+                )?;
                 wait_graph::notify(session);
                 return Ok(());
             }
@@ -323,6 +386,7 @@ async fn run_child_batch(
     resolved: &ResolvedConfiguration,
     end: &Value,
     calls: &[Value],
+    qualification: Option<Arc<dyn Qualification>>,
 ) -> Result<Flow> {
     let turn = turn_of(session, key)?;
     let session_for_close = Arc::clone(session);
@@ -330,12 +394,14 @@ async fn run_child_batch(
     let turn_for_close = turn.clone();
     let submission_for_finish = Arc::clone(submission);
     let record_for_finish = record.clone();
+    let qualification_for_close = qualification.clone();
     let complete = move |output: Value, changes: Vec<Value>, messages: Vec<Value>| {
         let session = Arc::clone(&session_for_close);
         let key = key_for_close.clone();
         let turn = turn_for_close.clone();
         let submission = Arc::clone(&submission_for_finish);
         let record = record_for_finish.clone();
+        let qualification = qualification_for_close.clone();
         async move {
             if !wait_graph::ready_to_finish(
                 &session,
@@ -343,6 +409,7 @@ async fn run_child_batch(
                 &record,
                 Target::Child(&key),
                 &turn,
+                qualification.as_deref(),
             )
             .await?
             {
@@ -352,10 +419,19 @@ async fn run_child_batch(
                     &turn,
                     &changes,
                     &messages,
+                    qualification.as_deref(),
                 )?;
                 return Ok(true);
             }
-            commit_completed(&session, &key, &turn, output, &changes, &messages)?;
+            commit_completed(
+                &session,
+                &key,
+                &turn,
+                output,
+                &changes,
+                &messages,
+                qualification.as_deref(),
+            )?;
             wait_graph::notify(&session);
             Ok(false)
         }
@@ -367,6 +443,7 @@ async fn run_child_batch(
         tools: &resolved.tools,
         end,
         complete: &complete,
+        qualification,
     };
     let flow = run_batch(session, submission, record, &batch, calls).await;
     flow
@@ -383,25 +460,28 @@ fn commit_completed(
     candidate: Value,
     changes: &[Value],
     messages: &[Value],
+    qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
-    let mut state = session.lock();
-    let mut conversation = state.child(key).ok_or_else(corrupt)?.conversation.clone();
-    if conversation["status"] != "working" {
-        return Ok(());
-    }
-    let closed = state.turns.get(turn).cloned().ok_or_else(corrupt)?;
-    let mut batch = changes.to_vec();
-    push_messages(&mut batch, &mut conversation, messages.to_vec(), turn);
-    batch.push(change(
-        turn_change_id(turn),
-        closed_turn(&closed, "completed", None, None),
-    ));
-    conversation["status"] = json!("completed");
-    conversation["candidate"] = candidate;
-    batch.push(change(key.to_owned(), conversation));
-    state.append(&batch)?;
-    state.apply(&batch);
-    Ok(())
+    let previous = session.turn(turn).ok_or_else(corrupt)?;
+    let closed = closed_turn(&previous, "completed", None, None);
+    qualification::qualified(session, qualification, |state| {
+        let mut conversation = state.child(key).ok_or_else(corrupt)?.conversation.clone();
+        if conversation["status"] != "working" {
+            return Ok(());
+        }
+        if state.turns.get(turn) != Some(&previous) {
+            return Err(Error::new("invalid-workflow-call", 409));
+        }
+        let mut batch = changes.to_vec();
+        push_messages(&mut batch, &mut conversation, messages.to_vec(), turn);
+        batch.push(change(turn_change_id(turn), closed));
+        conversation["status"] = json!("completed");
+        conversation["candidate"] = candidate;
+        batch.push(change(key.to_owned(), conversation));
+        state.append(&batch)?;
+        state.apply(&batch);
+        Ok(())
+    })
 }
 
 /// 把消息值推进 child 对话的物理下标;记录值由调用方最后一次性写入。
@@ -431,68 +511,78 @@ fn push_messages(
 }
 
 /// 保存一次普通文本停顿,再把缺失 end 的完成协议反馈注入同一 child。
-fn remember_plain(session: &Session, key: &str, result: &Value) -> Result<()> {
+fn remember_plain(
+    session: &Session,
+    key: &str,
+    result: &Value,
+    qualification: Option<&dyn Qualification>,
+) -> Result<()> {
     let text = stop_text(result)?;
     let turn = turn_of(session, key)?;
-    let mut state = session.lock();
-    let child = state.child(key).ok_or_else(corrupt)?.conversation.clone();
-    let mut changes = Vec::new();
-    append_messages(
-        &mut changes,
-        key,
-        &child,
-        vec![
-            json!({"role": "assistant", "content": text}),
-            json!({"role": "user", "content": FEEDBACK}),
-        ],
-        &turn,
-    );
-    state.append(&changes)?;
-    state.apply(&changes);
-    Ok(())
+    qualification::qualified(session, qualification, |state| {
+        let child = state.child(key).ok_or_else(corrupt)?.conversation.clone();
+        let mut changes = Vec::new();
+        append_messages(
+            &mut changes,
+            key,
+            &child,
+            vec![
+                json!({"role": "assistant", "content": text}),
+                json!({"role": "user", "content": FEEDBACK}),
+            ],
+            &turn,
+        );
+        state.append(&changes)?;
+        state.apply(&changes);
+        Ok(())
+    })
 }
 
 /// 提交一个 child 的终态;失败/取消同批闭合它的未配对调用并丢弃待收消息。
-pub(crate) fn close(
+fn close_qualified(
     session: &Session,
     key: &str,
     status: &str,
-    code: Option<&str>,
+    code: Option<&'_ str>,
     candidate: Option<Value>,
     extra: &[Value],
+    qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
-    let mut state = session.lock();
-    let child = state.child(key).ok_or_else(corrupt)?.conversation.clone();
-    let turn = child["turnId"].as_str().unwrap_or_default().to_owned();
-    let mut batch = extra.to_vec();
-    let mut conversation = child;
-    if matches!(status, "failed" | "cancelled") {
-        let code = code.unwrap_or(status);
-        let mut messages = Vec::new();
-        stage_open_closures(
-            &state,
-            Target::Child(key),
+    let at = crate::util::now();
+    qualification::qualified(session, qualification, |state| {
+        let child = state.child(key).ok_or_else(corrupt)?.conversation.clone();
+        let turn = child["turnId"].as_str().unwrap_or_default().to_owned();
+        let mut batch = extra.to_vec();
+        let mut conversation = child;
+        if matches!(status, "failed" | "cancelled") {
+            let code = code.unwrap_or(status);
+            let mut messages = Vec::new();
+            stage_open_closures(
+                &state,
+                Target::Child(key),
+                &mut batch,
+                &mut messages,
+                &turn,
+                conversation["requestId"].as_str().unwrap_or_default(),
+                code,
+            );
+            push_messages(&mut batch, &mut conversation, messages, &turn);
+            message::discard_pending(&state, &mut batch, key);
+        }
+        stage_terminal_at(
+            state,
             &mut batch,
-            &mut messages,
-            &turn,
-            conversation["requestId"].as_str().unwrap_or_default(),
+            key,
+            conversation,
+            status,
             code,
+            candidate,
+            Some(&at),
         );
-        push_messages(&mut batch, &mut conversation, messages, &turn);
-        message::discard_pending(&state, &mut batch, key);
-    }
-    stage_terminal(
-        &state,
-        &mut batch,
-        key,
-        conversation,
-        status,
-        code,
-        candidate,
-    );
-    state.append(&batch)?;
-    state.apply(&batch);
-    Ok(())
+        state.append(&batch)?;
+        state.apply(&batch);
+        Ok(())
+    })
 }
 
 /// 同批闭合一个 child 子树(最深在前);停止批与取消共用。
@@ -508,7 +598,12 @@ pub(crate) fn close_subtree(session: &Session, key: &str, status: &str, code: &s
 /// conversation_cancel:停止本 turn 的一个直接 child 及其后代。
 ///
 /// 回执返回原目标状态;已是终态时只读返回,不重复取消。
-pub(crate) fn cancel(session: &Session, record: &Value, prepared: &Value) -> Result<Value> {
+pub(crate) fn cancel(
+    session: &Session,
+    record: &Value,
+    prepared: &Value,
+    qualification: Option<&dyn crate::core::execution::qualification::Qualification>,
+) -> Result<Value> {
     let conversation_id = prepared["conversationId"].as_str().unwrap_or_default();
     let turn = record["turnId"].as_str().unwrap_or_default();
     let target = state::children_of(session, turn)
@@ -532,7 +627,21 @@ pub(crate) fn cancel(session: &Session, record: &Value, prepared: &Value) -> Res
     if status != "working" {
         return Ok(json!({"conversationId": conversation_id, "status": status}));
     }
-    close_subtree(session, &target, "cancelled", "cancelled")?;
+    let at = crate::util::now();
+    crate::core::execution::qualification::qualified(session, qualification, |state| {
+        let mut changes = Vec::new();
+        stage_cascade_at(
+            state,
+            &mut changes,
+            &target,
+            "cancelled",
+            "cancelled",
+            Some(&at),
+        );
+        state.append(&changes)?;
+        state.apply_records(&changes);
+        Ok(())
+    })?;
     wait_graph::notify(session);
     cancel_tasks(session, Some(turn));
     Ok(json!({"conversationId": conversation_id, "status": "cancelled"}))
@@ -557,6 +666,17 @@ fn stage_cascade(
     root: &str,
     status: &str,
     code: &str,
+) {
+    stage_cascade_at(state, changes, root, status, code, None);
+}
+
+fn stage_cascade_at(
+    state: &crate::session::SessionState,
+    changes: &mut Vec<Value>,
+    root: &str,
+    status: &str,
+    code: &str,
+    at: Option<&'_ str>,
 ) {
     let mut ordered = vec![root.to_owned()];
     let mut index = 0;
@@ -601,26 +721,40 @@ fn stage_cascade(
         );
         push_messages(changes, &mut conversation, messages, &turn);
         message::discard_pending(state, changes, key);
-        stage_terminal(state, changes, key, conversation, status, Some(code), None);
+        stage_terminal_at(
+            state,
+            changes,
+            key,
+            conversation,
+            status,
+            Some(code),
+            None,
+            at,
+        );
     }
 }
 
 /// 组装一个 child 的终态记录与 turn 关闭。
-fn stage_terminal(
+fn stage_terminal_at(
     state: &crate::session::SessionState,
     changes: &mut Vec<Value>,
     key: &str,
     mut conversation: Value,
     status: &str,
-    code: Option<&str>,
+    code: Option<&'_ str>,
     candidate: Option<Value>,
+    at: Option<&'_ str>,
 ) {
     let turn = conversation["turnId"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
     if let Some(closed) = state.turns.get(&turn) {
-        changes.push(change(turn_change_id(&turn), closed_turn(closed, status, None, None)));
+        let closed = match at {
+            Some(at) => closed_turn_at(closed, status, None, None, at),
+            None => closed_turn(closed, status, None, None),
+        };
+        changes.push(change(turn_change_id(&turn), closed));
     }
     let terminal = {
         conversation["status"] = json!(status);
@@ -666,6 +800,34 @@ pub(crate) fn cancel_tasks(session: &Session, turn_id: Option<&str>) {
     }
 }
 
+/// Revoke local descendants belonging to the original input without changing durable facts.
+pub(crate) async fn quiesce_input(session: &Session, request_id: &str) {
+    let tasks = {
+        let mut state = session.lock();
+        state
+            .children
+            .values_mut()
+            .filter_map(|child| {
+                if child.conversation["requestId"] != request_id {
+                    return None;
+                }
+                child.submission.cancel();
+                child.task.take()
+            })
+            .collect::<Vec<_>>()
+    };
+    for task in &tasks {
+        task.abort();
+    }
+    // A synchronous host callback may occupy another worker until the host returns.
+    // Its original token still protects all post-callback commits after this local bound.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        futures_util::future::join_all(tasks),
+    )
+    .await;
+}
+
 /// 停止/关闭前结算全部 child 驱动任务;abort 后 join 立即返回。
 pub(crate) async fn join_tasks(session: &Session) {
     let handles: Vec<tokio::task::JoinHandle<()>> = {
@@ -692,7 +854,7 @@ pub(crate) fn resume_after_restart(session: &Arc<Session>, record: &Value, turn_
             None => continue,
         };
         if state::suspended_wait(session, Target::Child(&key), &child_turn).is_some() {
-            spawn(session, record, &key);
+            spawn(session, record, &key, None);
             resume_after_restart(session, record, &child_turn);
         } else {
             let _ = close_subtree(session, &key, "failed", "result-unknown");

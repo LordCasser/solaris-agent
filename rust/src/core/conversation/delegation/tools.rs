@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::{child, message, observe, receipts, specs};
+use crate::core::execution::qualification::{self, Qualification};
 use crate::core::tool::{Flow, arguments, dispatch};
 use crate::errors::{Error, Result};
 use crate::session::{Session, Submission, Target};
@@ -39,16 +40,29 @@ pub(crate) async fn run_tool(
     target: Target<'_>,
     turn: &str,
     call: &Value,
+    qualification: Option<Arc<dyn Qualification>>,
 ) -> Result<Flow> {
+    let owned_qualification = qualification;
+    let qualification = owned_qualification.as_deref();
     let name = call["name"].as_str().unwrap_or_default();
     let Some(spec) = specs::spec_of(name) else {
         return Err(Error::new("tool-not-allowed", 400));
     };
     let tool = json!({"name": name, "arguments": call["arguments"]});
-    match dispatch::authorize(session, "execute", tool, &[]) {
+    let authorized = dispatch::authorize(session, "execute", tool, &[]);
+    qualification::check(session, qualification)?;
+    match authorized {
         Ok(()) => {}
         Err(error) if error.code == "forbidden" => {
-            receipts::reject(session, target, record, call, turn, "forbidden")?;
+            receipts::reject(
+                session,
+                target,
+                record,
+                call,
+                turn,
+                "forbidden",
+                qualification,
+            )?;
             return Ok(Flow::Continue);
         }
         Err(error) => return Err(error),
@@ -60,12 +74,12 @@ pub(crate) async fn run_tool(
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
-            receipts::fail(session, target, record, call, turn, &error)?;
+            receipts::fail(session, target, record, call, turn, &error, qualification)?;
             return Ok(Flow::Continue);
         }
     };
     if let Err(error) = declared_only(&prepared, &spec["parameters"]) {
-        receipts::fail(session, target, record, call, turn, &error)?;
+        receipts::fail(session, target, record, call, turn, &error, qualification)?;
         return Ok(Flow::Continue);
     }
     if session.closing() || session.input_settled(&submission.request_id) {
@@ -80,13 +94,31 @@ pub(crate) async fn run_tool(
             .call(call["callRef"].as_str().unwrap_or_default())
             .is_some_and(|value| value["dispatchStarted"].as_bool() == Some(false))
     {
-        crate::core::tool::receipt::open_running(session, call, record, turn, Some(&prepared))?;
+        crate::core::tool::receipt::open_running(
+            session,
+            call,
+            record,
+            turn,
+            Some(&prepared),
+            qualification,
+        )?;
     }
-    let handled = match handle(session, submission, record, target, turn, call, &prepared).await {
+    let handled = match handle(
+        session,
+        submission,
+        record,
+        target,
+        turn,
+        call,
+        &prepared,
+        qualification,
+    )
+    .await
+    {
         Ok(handled) => handled,
         Err(error) if PASSTHROUGH.contains(&error.code.as_str()) => return Err(error),
         Err(error) => {
-            receipts::fail(session, target, record, call, turn, &error)?;
+            receipts::fail(session, target, record, call, turn, &error, qualification)?;
             return Ok(Flow::Continue);
         }
     };
@@ -94,10 +126,18 @@ pub(crate) async fn run_tool(
         return Ok(Flow::Stopped);
     };
     receipts::succeed(
-        session, target, record, call, turn, &prepared, &value, &staged,
+        session,
+        target,
+        record,
+        call,
+        turn,
+        &prepared,
+        &value,
+        &staged,
+        qualification,
     )?;
     if let Some(key) = spawn {
-        child::spawn(session, record, &key);
+        child::spawn(session, record, &key, owned_qualification.clone());
     }
     Ok(Flow::Continue)
 }
@@ -111,6 +151,7 @@ async fn handle(
     turn: &str,
     call: &Value,
     prepared: &Value,
+    qualification: Option<&dyn Qualification>,
 ) -> Result<Handled> {
     match call["name"].as_str().unwrap_or_default() {
         "conversation_create" => {
@@ -120,21 +161,38 @@ async fn handle(
             Ok(Handled::Value(created.value, created.staged, spawn))
         }
         "conversation_observe" => {
-            let value =
-                observe::run(session, submission, record, target, call, turn, prepared).await?;
+            let value = observe::run(
+                session,
+                submission,
+                record,
+                target,
+                call,
+                turn,
+                prepared,
+                qualification,
+            )
+            .await?;
             Ok(match value {
                 Some(value) => Handled::Value(value, Vec::new(), None),
                 None => Handled::Stopped,
             })
         }
         "conversation_cancel" => Ok(Handled::Value(
-            child::cancel(session, record, prepared)?,
+            child::cancel(session, record, prepared, qualification)?,
             Vec::new(),
             None,
         )),
         _ => {
-            let (value, staged) =
-                message::run(session, submission, record, target, call, prepared).await?;
+            let (value, staged) = message::run(
+                session,
+                submission,
+                record,
+                target,
+                call,
+                prepared,
+                qualification,
+            )
+            .await?;
             Ok(match value {
                 Some(value) => Handled::Value(value, staged, None),
                 None => Handled::Stopped,

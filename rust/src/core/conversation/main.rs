@@ -56,12 +56,23 @@ pub(crate) fn closed_turn(
     output: Option<&Value>,
     code: Option<&str>,
 ) -> Value {
+    closed_turn_at(turn, status, output, code, &now())
+}
+
+/// 同一终态形状，使用调用方已在锁外读取的时间。
+pub(crate) fn closed_turn_at(
+    turn: &Value,
+    status: &str,
+    output: Option<&Value>,
+    code: Option<&'_ str>,
+    at: &str,
+) -> Value {
     let mut closed = json!({
         "turnId": turn["turnId"].clone(),
         "requestId": turn["requestId"].clone(),
         "status": status,
         "startedAt": turn["startedAt"].clone(),
-        "endedAt": now(),
+        "endedAt": at,
     });
     if let Some(output) = output {
         closed["output"] = output.clone();

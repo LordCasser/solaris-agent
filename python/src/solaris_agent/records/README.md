@@ -12,7 +12,7 @@
 
 - `__init__.py`:包入口,再导出 checkpoint、loop 与 timeline。
 - `closure.py`:固定快照的闭合 step 解释器;按物理首插序绑定 answer 请求,核对原请求/replacement 族的 pending attempts 与同 turn/callRef/callId 回执,返回首开放 step 前的稀疏物理结束下标,无状态、I/O 或 core/session 逆向依赖。
-- `checkpoint.py`:workflow 检查点记录的键、形状、修订 helpers 与回放校验(含 continuation 的 36 字符 UUID scope、loop 轮序与轮次 schedule 字段、调查 conversation 键);`investigation_turns(records, conversation_key, turn_id)` 从原冻结 answer 请求的 owner 解释同一续行逻辑调查的历次 turn,供恢复后的模型/工具预算复用,不混祖先、其他稳定键、ask 或摘要。
+- `checkpoint.py`:workflow 检查点记录的键、形状、修订 helpers 与回放校验(含 continuation 的 36 字符 UUID scope、loop 轮序与轮次 schedule 字段、调查 conversation 键);`investigation_turns(records, conversation_key, turn_id)` 从原冻结 answer 请求的 owner 解释同 submission、同 conversationKey 的历次 turn,供 root workflow、loop 原 round scope 与显式 continuation 恢复后的模型/工具预算复用;仅接纳 investigation/loop-round 的 answer 归属,排除祖先输入、其他稳定键或轮次、child、ask 与摘要,并保留当前 turn 的工具预算。模型消费者按既有 snapshot attempt 身份规则去重并计入 pending/stop-unknown,工具消费者累计这些原 turn 及当前 turn 的调用,失败与未派发调用仍按既有上限规则收费。
 - `loop.py`:loop 调度记录的键、形状、固定时点算术、修订 helpers 与回放校验。
 - `timeline.py`:timeline 分支记录的键与形状、节点/分支/point/current 构造与修订 helpers、安全点纯判定、冷重放校验与派生索引(祖先链、分支可见范围)。
 

@@ -52,7 +52,7 @@ def _snapshot() -> dict:
     return {"usage": {}, "finalFields": {}}
 
 
-async def _consume(protocol, provider, payload, secret, snapshot):
+async def _consume(protocol, provider, payload, secret, snapshot, qualify):
     """Iterate the protocol stream and fold its usage into the result event.
 
     The accumulated usage is attached to a copy of the result event, so a
@@ -61,6 +61,8 @@ async def _consume(protocol, provider, payload, secret, snapshot):
     early still leaves the metrics it reported with its caller.
     """
     result = None
+    if qualify is not None:
+        qualify()
     async for event in protocol.stream({"provider": provider, "payload": payload, "secret": secret}):
         if not isinstance(event, dict):
             continue
@@ -79,7 +81,8 @@ async def _consume(protocol, provider, payload, secret, snapshot):
     return merged
 
 
-async def run_attempt(protocol, provider, request, secret, deadline_at=None) -> dict:
+async def run_attempt(protocol, provider, request, secret, deadline_at=None,
+                      *, qualify=None) -> dict:
     """Send the frozen request exactly once and return the result event.
 
     Delta events stay unread; usage events fold into the cumulative usage and
@@ -99,7 +102,7 @@ async def run_attempt(protocol, provider, request, secret, deadline_at=None) -> 
     if request.get("tools") is not None:
         payload["tools"] = request["tools"]
     snapshot = _snapshot()
-    pending = _consume(protocol, provider, payload, secret, snapshot)
+    pending = _consume(protocol, provider, payload, secret, snapshot, qualify)
     try:
         if deadline_at is None:
             result = await pending

@@ -14,6 +14,8 @@
 
 ## 当前功能
 
+S7 的 `Batch.qualification` 是可选的原 `Arc<dyn Qualification>`：调查及其创建的后代持同一不可改写资格，主 turn/冷恢复路径为 `None`。本目录只消费 [共享端口](../execution/qualification.rs)，不依赖 WorkflowContext。parse、授权、execute 和 to_model 返回后，新 running/派发组、证据/投影物化和配对采用都经过 gate→state 最终门；外部 future 的等待同时观察撤销并 drop。end 的证据 staging 与完成提交同样受原资格约束。Session 的停止/恢复配对闭合保持原所有权，关闭资格不会阻止必要收尾。真实阻塞回调回归见 [`tests/workflow_invocation.rs`](../../../tests/workflow_invocation.rs)。
+
 F5（interactive）与 F6（workflow 调查）；generation 无工具。一个批次把变更提交进它的目标对话：interactive 是主 conversation，workflow 调查是它自己的隔离 conversation（[`Batch::target`](batch.rs)），因此调查历史与公开消息面互不影响。
 
 - **registry**：server 级注册（`ServerOptions.registered_tools`，名称唯一，重复 `invalid-tool`）；interactive channel 声明 `tools`、workflow 的每个命名配置各声明自己的 `tools`，装配时逐名解析，未注册名 `invalid-channel`；`request_specs(tools, end)` 投影冻结请求的工具 schema——有用户工具或有 `end` 合同时附加注入系统工具 `read_artifact` 与 `end`（`end` 用本次锁定的候选 schema：interactive 是系统默认，workflow 调查是配置声明的候选），两者都没有的请求不带任何工具（模型伪调 → `unexpected-tool-call` 终态）。
@@ -39,9 +41,9 @@ F5（interactive）与 F6（workflow 调查）；generation 无工具。一个�
 | [`arguments.rs`](arguments.rs) | 原始 arguments → 校验/parse 后独立快照；JSON Schema 支持子集校验（含单元测试）。 |
 | [`dispatch.rs`](dispatch.rs) | 逐次派发授权（三态）与 ToolContext 纯事实构造（含目标对话 id 与批次 turn）。 |
 | [`evidence.rs`](evidence.rs) | 证据成形（内联/artifact 内容寻址写读）、artifact 目录定位、内联值物化 `materialize`、已提交调用的可读引用集合 `owned_refs`（含单元测试）。 |
-| [`projection.rs`](projection.rs) | to_model/有界 JSON 文本投影、UTF-8 8KB 上限与截断标记 `bound_text`，以及证据原值还原 `value`（含单元测试）。 |
+| [`projection.rs`](projection.rs) | to_model/有界 JSON 文本投影、带原资格的 `project_qualified`（回调后与 artifact 物化前复查）、UTF-8 8KB 上限与截断标记 `bound_text`，以及证据原值还原 `value`（含单元测试）。 |
 | [`receipt.rs`](receipt.rs) | call 记录构造（含 >64KB 参数的 argumentsRef/preparedRef 引用化与收束原因）、assistant toolCalls 消息与 tool 回执值、按目标对话同批提交（open_running 幂等守卫与迟到结果守卫）、S6 完整声明与 false 占位/整组 prepared+true 提交、异常收束闭合、observe 恢复后未派发兄弟配对（`close_unstarted_siblings`）、残留扫清与迟到结果收尾（`close_late_result`）。 |
-| [`batch.rs`](batch.rs) | `Batch` 目标与完成动作、批次入口（end 独占/缺省串行/显式固定组/工具预算/派发前参数上限）、逐 call 执行链（parse 校验→快照与原文持久→授权(prepared)→派发前 settled 复查→派发→证据→投影→回执）、read_artifact 的当前路径原产出定位与双资格授权、模型 toolCalls 采纳。 |
+| [`batch.rs`](batch.rs) | `Batch` 目标、完成动作与可选 owned 资格、批次入口（end 独占/缺省串行/显式固定组/工具预算/派发前参数上限）、逐 call 执行链（parse 校验→快照与原文持久→授权(prepared)→派发前 settled 复查→派发→证据→投影→回执）、read_artifact 的当前路径原产出定位与双资格授权、模型 toolCalls 采纳。 |
 | [`parallel.rs`](parallel.rs) | 显式有界普通工具组：固定声明位置分组、系统串行边界、原序内存准备与授权、整组 prepared/派发提交后由原 driver 等待、原序终态回执，停止/原期限与授权不明收束。 |
 | [`read_artifact.rs`](read_artifact.rs) | 系统 read_artifact 的 schema、当前路径产出集合核对与字符边界有界读取执行。 |
 | [`end.rs`](end.rs) | 系统 end 的默认/候选 schema、完成义务与反馈文本、参数→turn output 校验、候选作为证据的终态批 staging。 |

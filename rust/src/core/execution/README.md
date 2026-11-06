@@ -14,6 +14,8 @@
 
 ## 当前功能
 
+S7 的 [`qualification.rs`](qualification.rs) 只定义共享消费者需要的 `Qualification`/`Permit`：workflow 提供原 invocation，纯提交 helper 按 gate→SessionState 持到 append/完整镜像；Clock、授权、凭证、parse、投影及外部 future 均在 gate 外。`prepare_qualified` 在冻结及授权/凭证之后复查原资格；`dispatch_qualified` 在外部 future 首次执行前复查并同时等待 invocation 撤销。摘要开始、attempt 与采用同样消费原资格。普通 generation/interactive 和冷恢复 child 传 `None`，不持全局 current token、不建第二调度器。创建于调查的 child 与后代持创建链捕获的原 `Arc<dyn Qualification>`，不会借后续 advance 的资格复活；本地撤退及 pending 结算见 [workflow](workflow/README.md) 与 [delegation](../conversation/delegation/README.md)。
+
 F1 generation、F4 interactive、F6 workflow 与 F8 loop 四条策略已落地（F5 为工具轮次加入 shared 链路），共享同一段请求冻结与派发逻辑（[../execution.rs](../execution.rs)）：
 
 - `prepare(session, sampling, messages, specs, attribution, deadline)`：冻结请求记录（`specs` 非空时把有效工具 schema 冻结进记录，`attribution` 冻结本次采样的执行归属）并追加 `request:<ref>`、检查 execute 授权、按该 provider 解析凭证，派发前再查一次期限。采样身份由调用方给出：`channel_sampling(session)` 取 channel 级声明，workflow 的每轮取它自己的命名配置。服务侧失败与到期竞争时**期限优先**于撤权与授权不明（`expiry_first`）。
@@ -31,14 +33,16 @@ F1 generation、F4 interactive、F6 workflow 与 F8 loop 四条策略已落地�
 | 文件 | 当前功能 |
 |---|---|
 | [`../execution.rs`](../execution.rs) | 策略声明与共享 helper：`prepare`、严格输入预算检查后的 `dispatch`/`Dispatch`、`expiry_first`、`stop_text`，导出阻塞压缩入口。 |
+| [`qualification.rs`](qualification.rs) | 共享内部 `Qualification`/`Permit`、同步 gate→state 提交/attempt helper 与可选撤销等待；不拥有 invocation、checkpoint 或宿主调度。 |
 | [`compaction.rs`](compaction.rs) | 固定 History 上的阻塞摘要：闭合 step 选区、开始三事实同批、最多两次 summary attempt、当前来源/执行权与停止复查、采用与 replacement 两事实原子提交。 |
 | [`generation.rs`](generation.rs) | generation 执行策略：消息组装、单次采样、输出校验与终态交回。 |
 | [`interactive.rs`](interactive.rs) | interactive turn 循环：残留调用扫清、原批配齐后的主 steer claim、每个边界刷新有效期限、历史投影与模型轮次、迟到结果丢弃、工具批次派发。主完成门在 child join 等待中发现 pending 并推迟，普通文本/end 接收 Session 最终同锁复查的 deferred 决定后继续原循环；其他 conversation 的完成门不变。 |
 | [`loop.rs`](loop.rs) | loop 父模块声明：连接 `run` 并再导出 `run_loop`。因 `loop` 是 Rust 关键字，父模块以 `mod r#loop;` 声明，文件名仍是 `loop.rs`。职责见 [loop/README.md](loop/README.md)。 |
 | [`loop/run.rs`](loop/run.rs) | `run_loop`：把一个定时轮委托给 `run_workflow` 驱动到持久终态（F8）。 |
-| [`workflow.rs`](workflow.rs) | workflow 父模块声明：连接 context/investigation/run，导出公开句柄 `WorkflowContext` 与 `run_workflow`。职责见 [workflow/README.md](workflow/README.md)。 |
+| [`workflow.rs`](workflow.rs) | workflow 父模块声明：连接 context/investigation/invocation/run，导出公开句柄 `WorkflowContext` 与 `run_workflow`。职责见 [workflow/README.md](workflow/README.md)。 |
 | [`workflow/context.rs`](workflow/context.rs) | `WorkflowContext`：一次 `advance` 的受限句柄（request/investigate/save/finish/tool_facts/read_tool_value）。 |
 | [`workflow/investigation.rs`](workflow/investigation.rs) | 隔离调查：创建/复用对话、工具循环、普通文本反馈与候选提交。 |
+| [`workflow/invocation.rs`](workflow/invocation.rs) | 原 advance 的 gate/active key、取消通知及原 input/branch/期限资格；RAII 覆盖 panic/drop。 |
 | [`workflow/run.rs`](workflow/run.rs) | `advance` 推进循环：检查点副本、停止优先、无进度保护。 |
 
 阻塞压缩与预算门槛的真实 server 回归见 [`tests/compaction_trigger.rs`](../../../tests/compaction_trigger.rs)，定向命令为 `cd rust && CARGO_TARGET_DIR=/tmp/solaris-s4-rust-target cargo test --test compaction_trigger`。public messages 与冷开幂等仍交付原始物理消息；控制测试中的迟到 producer 在 Rust 的取消路径中面对已丢弃的接收流。

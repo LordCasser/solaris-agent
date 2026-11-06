@@ -16,6 +16,12 @@
 
 S3 提交接线：`context.rs` 的显式 `save` 经 session 的 `commit_checkpoint` 请求 workflow-checkpoint，只有直接请求、调查、child、调用配对与收件已收尾时才发点（父 accepted 输入可以保留）。`finish` 只提交终态 node；`investigation.rs` 的创建、反馈和候选批经 `SessionState::append` 同批补 node/head，含 workflow revision 也不会自动变成 save point。装饰与物理提交归 session，本层仍在成功 append 后按原顺序 apply。
 
+S7 首增量：`WorkflowContext` 的 clones 共用本次 `advance` 的 `Arc<Invocation>`（内部 gate 为短 `Mutex`），gate 只保存唯一 `closed` 事实和在途调查 key。`investigate` 在配置解析、缓存查找、调查创建和宿主回调前登记；同 key 第二在途请求以 `invalid-workflow-call` 拒绝，零第二派发。RAII guard 不持锁，覆盖成功、错误、panic 展开及 future drop 的 key 释放；完成缓存仍沿原 History 权限读取，恢复的新 invocation 不继承在途集合。不同 key 可经 `tokio::join!` 等原生 future 组合重叠等待，conversation、turn 与预算各自独立。创建在 `new_turn` 的时间回调后取 state 锁，候选沿原 state 锁读取最新 checkpoint，仅合并自身 key；两者都在 append 成功后 apply，真实 Journal 拒写不发布 carrier 或候选。阶段提交、调查登记及后续推进复用同一 gate→SessionState 锁序。定向验证见 [`tests/parallel_investigations.rs`](../../../../tests/parallel_investigations.rs)：workflow/loop 的 K2/K4 同时阻塞、逆序完成与兄弟候选保留，同 key 拒绝及完成缓存、future drop 重试、创建与候选的真实 Journal 拒写；panic/被 drop 的原 advance future 由 [`tests/workflow_invocation.rs`](../../../../tests/workflow_invocation.rs) 覆盖。
+
+S7 阶段提交门：`save`/`finish` 初门先以 invocation 的在途集合拒绝无效提交，再在锁外执行原授权、`read_output` 和最终 Clock 读取。全部回调返回后，gate→SessionState 下重查 closed、在途集合、停止、closing、原 input/期限及 workflow 当前 branch；不重复授权，不按 checkpoint 条目状态猜测在途，也不将直接 `request` 等待扩大为调查门。`save` 保持原 workflow-checkpoint 批与最新 key；`finish` 经 Session 的原成功组批，loop 终态和 schedule 仍同批。append 成功后先纯镜像全部事实，再设置 changed、释放 gate、发布结果，最后执行原 loop rearm；Journal 拒写不镜像、不设置 changed、不 rearm。`rearm` 仍持原 SessionState 锁调用时间/timer，这是既有调度边界，本项只保证它不持 invocation gate；timer panic 不改已发布成功。定向回归见 [`tests/workflow_phase_gate.rs`](../../../../tests/workflow_phase_gate.rs)：两项 pending/剩一项 pending 拒绝、全部返回后阶段与最终提交、跨线程授权/输出/时钟重入、回调后原期限、完成缓存读取期间的调查资格、直接请求用法、真实 Journal 拒写与 timer panic。
+
+S7 invocation 撤销：[`invocation.rs`](invocation.rs) 只持原 input/branch/deadline 的绑定、gate closed/active keys 和 watch 撤销通知，不复制 checkpoint。valid key 后先在 gate 下检查最新 input live 并登记，再释放锁进入 Clock/配置/缓存回调，防止 finish 与 register 竞态及 Clock 同 key 重入。`run` 在调用 advance 之前安装 RAII guard，覆盖同步 panic、await panic 和原 future drop；正常返回在同 gate 下 close/取 active 快照，非空以 invalid-workflow-call 拒绝，优先于 changed。宿主 advance 的自有 pending 受原 submission cancel/期限约束。所有失败组批前先关闭资格，按原 requestId 从既有 child 表撤销并限时 join，再由 Session 结算原 pending。调查 drive/Settlement 和创建后代显式捕获原 token；模型/summary/工具和最终候选在宿主回调后经同一资格门，关闭后不追加新请求、成功证据、候选或阶段。direct request 不加入调查屏障，但旧 token 完成不得覆盖新 phase；成功缓存与最新 checkpoint 在同门合批。真实入口覆盖见 [`tests/workflow_invocation.rs`](../../../../tests/workflow_invocation.rs)，含含孙级 held 后 Unknown 和冷开零派发；正常 join/显式恢复仍由原委派测试验证。
+
 S4 阻塞压缩：调查每个 answer 准备只调用一次 `Session::history_context(target)`，冻结其已授权模型投影后，在 answer pending 前等待共享 [`execution/compaction.rs`](../compaction.rs)。同 turn 已闭合工具 step 即使 turn 仍 running 也可组成摘要前缀；摘要为原调查/loop 采样绑定与 owner、无工具，最多两个独立编号 attempt，不计入原调查 answer 次数。采用前复核原固定 History 来源当前 read 权、execute/原期限与已提交停止，最后同步锁内一次提交 adoption/replacement；无效摘要和无选区保留原预算失败。滚动摘要只装既有块与新增覆盖原文，材料原文在替换块逐字保留；调查原消息与旧冻结 payload 保留。generation、阶段 direct request 与 child 自身不进入该压缩触发，阶段 direct request 仍经过共享 dispatch 的严格输入预算检查。真实入口回归见 [`tests/compaction_trigger.rs`](../../../../tests/compaction_trigger.rs)，包含 workflow/loop running 多 step、摘要期间取消与返回后撤权。
 
 F6:
@@ -46,10 +52,11 @@ channel 声明 `delegation` 时,装配把解析好的绑定交进 session,调查
 
 | 文件 | 当前功能 |
 |---|---|
-| [`../workflow.rs`](../workflow.rs) | 父模块声明:连接 context/investigation/run,导出 `WorkflowContext` 与 `run_workflow`。 |
-| [`context.rs`](context.rs) | `WorkflowContext` 句柄:资格检查、`save`/`finish` 的停止/期限/授权复查、直接请求采样(pending 登记 + attempt 与缓存同批)、调查入口、调用按 callRef 在当前输入树或固定继承前缀定位，preparedRef 还原原参数后按产出工具来源逐次授权、停止信号。 |
+| [`../workflow.rs`](../workflow.rs) | 父模块声明:连接 context/investigation/invocation/run,导出 `WorkflowContext` 与 `run_workflow`。 |
+| [`context.rs`](context.rs) | `WorkflowContext` 句柄:invocation gate 的关闭事实与同 key 调查 RAII 在途资格、`save`/`finish` 的停止/期限/授权复查、直接请求采样(pending 登记 + attempt 与缓存同批)、调查入口、调用按 callRef 在当前输入树或固定继承前缀定位，preparedRef 还原原参数后按产出工具来源逐次授权、停止信号。 |
 | [`investigation.rs`](investigation.rs) | 隔离调查的创建/复用、模型轮次上限、工具循环、固定 History 上的共享阻塞压缩、迟到结果丢弃、active 守卫下的候选提交、普通文本反馈;声明委派时:调查自己的执行者记录(`owner_record`)、轮前协调钩子(续行等待 + 消费消息)、end 前的 join/消息闸门与完成唤醒。 |
-| [`run.rs`](run.rs) | `advance` 推进循环:检查点副本、停止优先、无进度保护。 |
+| [`invocation.rs`](invocation.rs) | 本次 advance 的唯一 gate/通知、key RAII、原 input 资格实现与关闭 guard；不持业务事实。 |
+| [`run.rs`](run.rs) | `advance` 推进循环:检查点副本、cancel/原期限、正常返回关闭与 active 裁决、子项本地收尾、停止优先及无进度保护。 |
 
 ## 共同合同
 

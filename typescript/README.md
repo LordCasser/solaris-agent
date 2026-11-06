@@ -38,6 +38,8 @@ npm test
 
 ## 当前状态
 
+S7 并行调查：宿主在一次 `advance` 用 `Promise.all` 等待不同稳定 key 的 `ctx.investigate`，各项独立 conversation、turn、冻结请求与额度。原 Session 串行合并最新检查点，同 key 在途调用拒绝；阶段门在最终回调后复查本次调查已全部返回。调查 end 的调用事实、回执与候选原子保存，真实拒写不部分采用。退出先关闭固定原 requestId／signal 的 invocation，再有限回收本次工作和同资格后代；迟到结果不能进入下一 phase。safe 原批的停止配对保留原参数引用，不新增结果证据；child 成功提交后才登记并启动。取消结算原 input 全部 pending attempts，root/loop/continuation 恢复不刷新原 key 的持久用量。当前跨语言阶段证据见[台账](../openspec/changes/rewrite-native-sdks/tasks.md)，实现见[workflow](src/core/execution/workflow/README.md)。
+
 **S5 steer（已验收）**：`session.submit(requestId, content, { mode: 'steer', branchId? })` 与缺省 followUp 共用接纳、幂等、分支和容量检查；包根另导出 `SubmitMode` / `SubmitOptions` 类型。主 turn 运行或 blocked 时先保存未绑定 next-step，空闲沿 next-turn 启动。原工具批配齐及最终候选提交前按接纳序一次 claim，有效 steer 推迟旧候选并继续原 turn；成员共享结果、原调用额度和只收紧的期限。未 claim 项在失败/取消批中退回 next-turn，普通 followUp 继续按 queue 选择处置；冷开只读，显式 recover 不重复消息或执行。实现与当前验收范围见[session](src/session/README.md)及[阶段台账](../openspec/changes/rewrite-native-sdks/tasks.md)。
 
 **S6 普通工具批**：interactive、workflow、loop 可用宿主 `limits: { maxConcurrentTools: 2 }` 显式启用有界分组，缺省1保持原串行与既有 safe/unsafe 提交方式。上限随原 session 固定，child 沿 channel 读取；普通组只重叠外部等待，系统调用保持串行边界，prepared 与派发事实先持久，回执按模型原序保存。已接纳 observe 恢复后先补原等待回执，再按序闭合后方未派发项，配齐原批才进入下一模型。实现与停止/恢复边界见 [tool 模块](src/core/tool/README.md)，阶段验收见[根矩阵](../docs/implementation-matrix.md)。

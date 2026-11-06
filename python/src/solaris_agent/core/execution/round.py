@@ -5,6 +5,7 @@ from ..model import (build_request, exceeds_context, failed_attempt, run_attempt
                      succeeded_attempt)
 from ...errors import ModelError, ServiceError
 from ...util.time import expired
+from ..tool.dispatch import check_execution
 from .compaction import compact_before_dispatch
 from .generation import (register_attempt, request_attribution, resolve_secret,
                          started_at)
@@ -21,6 +22,7 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
     request_ref = None
     attempt = None
     try:
+        check_execution(carrier)
         history = carrier._history_context()
         messages = build_interactive_messages(history.messages)
         origin, owner = request_attribution(carrier.channel.kind, record,
@@ -31,6 +33,7 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         carrier.append([{"id": "request:" + request_ref, "value": request}])
         carrier.check("execute")
         secret = resolve_secret(carrier.provider, carrier)
+        check_execution(carrier)
         if expired(record.get("deadlineAt")):
             fail("deadline")
             return False
@@ -43,10 +46,15 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         attempt = register_attempt(carrier, record, request_ref)
         if attempt is None:
             return False
-        result = await run_attempt(carrier.protocol, carrier.provider, request,
-                                   secret, record.get("deadlineAt"))
-        carrier.record_attempt(record["requestId"], request_ref,
-                               succeeded_attempt(result, started_at(attempt)))
+        check_execution(carrier)
+        result = await run_attempt(
+            carrier.protocol, carrier.provider, request, secret,
+            record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None))
+        adopted = carrier.record_attempt(
+            record["requestId"], request_ref,
+            succeeded_attempt(result, started_at(attempt)))
+        if not adopted and getattr(carrier, "qualify", None) is not None:
+            return False
         return await handle(result)
     except TimeoutError as error:
         carrier.record_attempt(record["requestId"], request_ref,

@@ -17,9 +17,12 @@ export function notify(state: DelegationState): void {
 }
 
 /** Register one wakeup and await it, bounded by an optional deadline. */
-export async function watch(state: DelegationState, deadlineAt?: string): Promise<void> {
+export async function watch(state: DelegationState, deadlineAt?: string, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw new ServiceError('cancelled');
   const { promise, resolve } = Promise.withResolvers<void>();
   state.waiters.push(resolve);
+  const abort = (): void => resolve();
+  signal?.addEventListener('abort', abort, { once: true });
   let timer: NodeJS.Timeout | undefined;
   try {
     if (deadlineAt !== undefined) {
@@ -30,7 +33,9 @@ export async function watch(state: DelegationState, deadlineAt?: string): Promis
     const at = state.waiters.indexOf(resolve);
     if (at >= 0) state.waiters.splice(at, 1);
     if (timer !== undefined) clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
+  if (signal?.aborted) throw new ServiceError('cancelled');
   if (expired(deadlineAt) && !state.closing) throw new ServiceError('deadline');
 }
 
@@ -39,10 +44,11 @@ export async function watch(state: DelegationState, deadlineAt?: string): Promis
     The optional predicate reads facts only; child/workflow callers omit it. */
 export async function joinChildren(state: DelegationState, caller: Caller, interrupted?: () => boolean): Promise<boolean> {
   while (true) {
+    caller.qualify?.();
     if (interrupted?.()) return false;
     const working = childrenOf(state, caller.turnId).filter(child => child.record.status === 'working');
     if (working.length === 0) return true;
-    await watch(state, caller.deadlineAt);
+    await watch(state, caller.deadlineAt, caller.signal);
   }
 }
 

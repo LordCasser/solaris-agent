@@ -8,6 +8,7 @@
 
 mod context;
 mod investigation;
+mod invocation;
 mod run;
 
 pub use context::WorkflowContext;
