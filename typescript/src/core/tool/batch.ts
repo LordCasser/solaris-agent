@@ -1,4 +1,10 @@
-/** Tool batch execution: end-exclusive validation, serial dispatch, paired receipts.
+/** Tool batches: serial by default, bounded ordinary groups when explicitly enabled.
+
+    With a frozen maxConcurrentTools above one, the full declaration commits
+    with undispatched markers, each ordinary group commits its prepared dispatch
+    facts before any handler, and receipts commit in model order after all of
+    that group's waits. Artifact and conversation calls remain serial barriers.
+    The original replay-tier commit behavior below applies to the default path.
 
     Per call the chain is fixed: parse+schema first (over the raw value and
     again over the `parse` result), then an evidence read resolves its
@@ -42,7 +48,7 @@ import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelToolCall } from '../../llm/types.js';
 import type { Change } from '../../storage/journal.js';
 import { isJsonObject } from '../../util/json.js';
-import { now } from '../../util/time.js';
+import { callLater, expired, millisecondsUntil, now } from '../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
 import { messageChange } from '../conversation/conversation.js';
 import { COORDINATION_TOOLS } from '../conversation/delegation/specs.js';
@@ -59,6 +65,11 @@ export type ToolChain = {
   readonly definitions: ReadonlyMap<string, ToolDefinition>;
   readonly registry: ReadonlyMap<string, ToolDefinition>;
   readonly maxToolCalls?: number;
+  /** One frozen channel limit; omission keeps the original serial path. */
+  readonly maxConcurrentTools?: number;
+  /** Original input deadline and live dispatch gate, used only by parallel batches. */
+  readonly deadlineAt?: string;
+  dispatchOpen?(): boolean;
   readonly artifactsDir: string;
   readonly records: ReadonlyMap<string, unknown>;
   readonly turnId: string;
@@ -146,7 +157,7 @@ const PASSTHROUGH: readonly string[] = [
   'cancelled',
 ];
 
-/** Execute one model tool-call batch serially, in the model's order. */
+/** Execute a model batch under its frozen channel limit and original owner. */
 export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], used: number): Promise<BatchOutcome> {
   const total = used + calls.length;
   if (chain.maxToolCalls !== undefined && total > chain.maxToolCalls) {
@@ -160,6 +171,21 @@ export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls:
     return { done: false, used: total };
   }
   if (batch.entries.length === 1 && batch.entries[0].name === 'end') return await endBatch(chain, batch, total);
+  if ((chain.maxConcurrentTools ?? 1) > 1) {
+    try {
+      return await runParallelBatch(chain, signal, batch, total);
+    } catch (error) {
+      // A rejected group append can leave a durable declaration behind. Pair
+      // those open positions before the original owner settles the failure;
+      // a faulted journal still leaves its original recovery checkpoint.
+      try {
+        closeFailedParallel(chain, batch.entries, error);
+      } catch {
+        // Preserve the original failure when the journal cannot close calls.
+      }
+      throw error;
+    }
+  }
   // A coordination call may suspend the batch, so its model declaration
   // persists before the first call runs: an interrupted wait stays paired.
   if (chain.coordination !== undefined && calls.some(call => COORDINATION_TOOL_NAMES.includes(call.name))) {
@@ -172,6 +198,165 @@ export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls:
   }
   flush(chain, batch.draft);
   return { done: false, used: total };
+}
+
+type PreparedCall = {
+  entry: ToolCallEntry;
+  definition?: ToolDefinition;
+  prepared?: unknown;
+  refusal?: { code: string; message: string; prepared?: unknown };
+};
+
+/** Parallel batches own one physical receipt index; only external awaits overlap. */
+async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Batch, used: number): Promise<BatchOutcome> {
+  declareRunning(chain, batch, false);
+  flush(chain, batch.draft);
+  const entries = batch.entries;
+  const limit = chain.maxConcurrentTools as number;
+  for (let at = 0; at < entries.length;) {
+    const blocked = parallelStop(chain, signal);
+    if (blocked !== null) return closeParallel(chain, batch, at, blocked, used);
+    const entry = entries[at];
+    if (entry.name === 'read_artifact' || COORDINATION_TOOL_NAMES.includes(entry.name)) {
+      const flow = await runOne(chain, signal, batch.draft, entry, entries, true);
+      const stopped = parallelStop(chain, signal);
+      if (stopped !== null) {
+        batch.draft = { changes: [], index: chain.messages().length };
+        return closeParallel(chain, batch, at, stopped, used);
+      }
+      if (flow !== 'next') return exitEarly(chain, batch, at, flow, used);
+      flush(chain, batch.draft);
+      at += 1;
+      continue;
+    }
+    let end = at;
+    while (end < entries.length && end - at < limit && entries[end].name !== 'read_artifact' && !COORDINATION_TOOL_NAMES.includes(entries[end].name)) end += 1;
+    const group = entries.slice(at, end);
+    const prepared: PreparedCall[] = [];
+    let undecided = false;
+    for (const call of group) {
+      if (parallelStop(chain, signal) !== null) break;
+      const item = prepareParallel(chain, call);
+      prepared.push(item);
+      if (item.refusal?.code === 'authorization-unavailable') {
+        undecided = true;
+        break;
+      }
+    }
+    const stopped = parallelStop(chain, signal);
+    if (stopped !== null) return closeParallel(chain, batch, at, stopped, used);
+    if (undecided) {
+      for (const call of group) {
+        const item = prepared.find(candidate => candidate.entry === call);
+        const refusal = item?.refusal;
+        refuse(chain, batch.draft, call, refusal?.code ?? 'authorization-unavailable', refusal?.message ?? 'execution undecided', item?.prepared);
+      }
+      return exitEarly(chain, batch, end - 1, 'blocked', used);
+    }
+    // Persist the entire group's dispatch facts before invoking any handler.
+    // A rejected append leaves all of its false declaration placeholders intact.
+    const dispatch = prepared.filter(item => item.refusal === undefined);
+    if (dispatch.length > 0) {
+      chain.commit(dispatch.map(item => callChange({ ...callBase(chain, item.entry, item.prepared), status: 'running', dispatchStarted: true } as CallRecord)));
+    }
+    const results = new Map<string, Promise<ExecutionOutcome>>();
+    const deadline = chain.deadlineAt;
+    const controller = new AbortController();
+    const timer = deadline === undefined ? undefined : callLater(Math.max(0, millisecondsUntil(deadline)), () => controller.abort());
+    const runningSignal = deadline === undefined ? signal : AbortSignal.any([signal, controller.signal]);
+    try {
+      for (const item of dispatch) {
+        if (parallelStop(chain, signal, controller.signal) !== null) break;
+        // An owning port may decline a commit after a synchronous close. No
+        // handler may run without its actual durable dispatch marker.
+        const record = chain.records.get(`call:${item.entry.callRef}`);
+        if (!isJsonObject(record) || record.status !== 'running' || record.dispatchStarted !== true) break;
+        results.set(item.entry.callRef, executeCall(chain, runningSignal, item.definition as ToolDefinition, item.entry, item.prepared));
+      }
+      const finished = await Promise.all([...results].map(async ([ref, result]) => [ref, await result] as const));
+      const outcomeByRef = new Map(finished);
+      const stoppedAfter = parallelStop(chain, signal, controller.signal);
+      if (stoppedAfter !== null || results.size !== dispatch.length || [...outcomeByRef.values()].some(value => 'stopped' in value)) {
+        return closeParallel(chain, batch, at, stoppedAfter ?? 'cancelled', used);
+      }
+      for (const item of prepared) {
+        if (item.refusal !== undefined) refuse(chain, batch.draft, item.entry, item.refusal.code, item.refusal.message, item.refusal.prepared);
+        else complete(chain, batch.draft, item.entry, item.definition as ToolDefinition, item.prepared, outcomeByRef.get(item.entry.callRef) as ExecutionResult);
+        const stoppedBeforePairing = parallelStop(chain, signal, controller.signal);
+        if (stoppedBeforePairing !== null) {
+          batch.draft = { changes: [], index: chain.messages().length };
+          return closeParallel(chain, batch, at, stoppedBeforePairing, used);
+        }
+      }
+      flush(chain, batch.draft);
+    } finally {
+      timer?.cancel();
+    }
+    at = end;
+  }
+  return { done: false, used };
+}
+
+/** Pair a declared batch's still-open positions after an escaped failure. */
+function closeFailedParallel(chain: ToolChain, entries: readonly ToolCallEntry[], error: unknown): void {
+  const draft: Draft = { changes: [], index: chain.messages().length };
+  const code = error instanceof ServiceError ? error.code : 'internal-error';
+  for (const entry of entries) {
+    const record = chain.records.get(`call:${entry.callRef}`);
+    if (!isJsonObject(record) || record.status !== 'running') continue;
+    if (record.dispatchStarted === false) refuse(chain, draft, entry, code, messageOf(error));
+    else failCall(chain, draft, entry, record, code, error);
+  }
+  flush(chain, draft);
+}
+
+/** A preparation decision is held in memory until every earlier position can pair. */
+function prepareParallel(chain: ToolChain, entry: ToolCallEntry): PreparedCall {
+  const item: PreparedCall = { entry };
+  if (oversizedRaw(entry.arguments)) return { ...item, refusal: { code: 'tool-arguments-too-large', message: TOO_LARGE } };
+  const definition = chain.definitions.get(entry.name);
+  if (definition === undefined) return { ...item, refusal: { code: 'unknown-tool', message: 'not an enabled tool of this channel' } };
+  item.definition = definition;
+  try {
+    item.prepared = prepare(definition, entry.arguments);
+  } catch (error) {
+    item.refusal = { code: 'invalid-arguments', message: messageOf(error) };
+    return item;
+  }
+  if (oversizedPrepared(item.prepared)) {
+    item.refusal = { code: 'tool-arguments-too-large', message: TOO_LARGE };
+    return item;
+  }
+  const decision = chain.authorize({ action: 'execute', tool: { name: entry.name, arguments: item.prepared }, sources: definition.sources });
+  if (decision !== true) item.refusal = {
+    code: decision === false ? 'forbidden' : 'authorization-unavailable',
+    message: decision === false ? 'execution denied' : 'execution undecided',
+    prepared: item.prepared,
+  };
+  return item;
+}
+
+/** Saved stop and close win over an expired deadline or a late handler result. */
+function parallelStop(chain: ToolChain, signal: AbortSignal, deadlineSignal?: AbortSignal): 'cancelled' | 'deadline' | null {
+  if (signal.aborted || chain.dispatchOpen?.() === false) return 'cancelled';
+  if (deadlineSignal?.aborted || expired(chain.deadlineAt)) return 'deadline';
+  return null;
+}
+
+/** Pair all remaining declared positions from their durable dispatch facts. */
+function closeParallel(chain: ToolChain, batch: Batch, at: number, code: 'cancelled' | 'deadline', used: number): BatchOutcome {
+  for (const entry of batch.entries.slice(at)) {
+    const record = chain.records.get(`call:${entry.callRef}`);
+    if (isJsonObject(record) && record.status !== 'running') continue;
+    if (isJsonObject(record) && record.dispatchStarted !== false) {
+      failCall(chain, batch.draft, entry, { ...callBase(chain, entry, null), prepared: record.prepared, dispatchStarted: true }, code, new ServiceError(code));
+    } else {
+      refuse(chain, batch.draft, entry, code, 'the batch was stopped before this call ran');
+    }
+  }
+  flush(chain, batch.draft);
+  if (code === 'deadline') chain.settle({ status: 'failed', code });
+  return { done: true, used };
 }
 
 /** Commit one batch's produced facts, unless another batch already closed them.
@@ -232,9 +417,9 @@ function begin(chain: ToolChain, calls: readonly ModelToolCall[]): Batch {
     same state a refusal before parse persists, and it is what separates this
     marker from an admitted coordination wait — `admitCall` persists the parsed
     wait, and only such an admission is resumed after a restart. */
-function declareRunning(chain: ToolChain, batch: Batch): void {
+function declareRunning(chain: ToolChain, batch: Batch, waitingToDispatch = true): void {
   for (const entry of batch.entries) {
-    batch.draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running' } as CallRecord));
+    batch.draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running', ...(waitingToDispatch ? {} : { dispatchStarted: false }) } as CallRecord));
   }
 }
 
@@ -248,8 +433,8 @@ function declareRunning(chain: ToolChain, batch: Batch): void {
     — the same state a stop after dispatch persists — so the record recovery
     closes keeps the fact of what was about to run, and the journal still
     pairs every declared call with a record. */
-function markDispatch(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown): void {
-  draft.changes.push(callChange({ ...callBase(chain, entry, prepared), status: 'running' } as CallRecord));
+function markDispatch(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown, parallel = false): void {
+  draft.changes.push(callChange({ ...callBase(chain, entry, prepared), status: 'running', ...(parallel ? { dispatchStarted: true } : {}) } as CallRecord));
 }
 
 /** Whether one call already has its parsed, pre-dispatch running marker.
@@ -289,7 +474,7 @@ function declared(chain: ToolChain, entries: readonly ToolCallEntry[]): ToolCall
 }
 
 /** Run one call of the batch: definition, argument budget, then dispatch. */
-async function runOne(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry, entries: readonly ToolCallEntry[]): Promise<CallFlow> {
+async function runOne(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry, entries: readonly ToolCallEntry[], parallel = false): Promise<CallFlow> {
   if (oversizedRaw(entry.arguments)) {
     refuse(chain, draft, entry, 'tool-arguments-too-large', TOO_LARGE);
     return 'next';
@@ -299,23 +484,23 @@ async function runOne(chain: ToolChain, signal: AbortSignal, draft: Draft, entry
     // A reserved coordination name routes even when hidden from the tool
     // list: the declaration bounds, not the model's offering, decide.
     if (chain.coordination !== undefined && COORDINATION_TOOL_NAMES.includes(entry.name)) {
-      return await coordination(chain, draft, entry);
+      return await coordination(chain, draft, entry, signal, parallel);
     }
     refuse(chain, draft, entry, 'unknown-tool', 'not an enabled tool of this channel');
     return 'next';
   }
   if (definition.system === 'conversation') {
     if (chain.coordination === undefined) throw new ServiceError('internal-error', 500);
-    return await coordination(chain, draft, entry);
+    return await coordination(chain, draft, entry, signal, parallel);
   }
-  return await dispatch(chain, signal, draft, entry, definition, entries);
+  return await dispatch(chain, signal, draft, entry, definition, entries, parallel);
 }
 
 /** Run one coordination call; its staged facts commit with its receipt.
 
     A coordination call authorizes its raw arguments: its reserved schema has
     no `parse` conversion, so the raw string is the value that runs. */
-async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry): Promise<CallFlow> {
+async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry, signal: AbortSignal, parallel: boolean): Promise<CallFlow> {
   const port = chain.coordination as CoordinationChain;
   const definition = COORDINATION_TOOLS.get(entry.name);
   if (definition === undefined) throw new ServiceError('internal-error', 500);
@@ -330,6 +515,18 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
     refuse(chain, draft, entry, 'authorization-unavailable', 'execution undecided');
     return 'blocked';
   }
+  if (parallel) {
+    if (parallelStop(chain, signal) !== null) {
+      refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran');
+      return 'stopped';
+    }
+    markDispatch(chain, draft, entry, null, true);
+    flush(chain, draft);
+    if (parallelStop(chain, signal) !== null) {
+      closeStopped(chain, draft, entry, null);
+      return 'stopped';
+    }
+  }
   let outcome: CoordinationOutcome;
   try {
     outcome = await port.run(entry);
@@ -343,17 +540,23 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
     commitCoordination(chain, draft);
     return 'next';
   }
+  if (parallel && parallelStop(chain, signal) !== null) {
+    closeStopped(chain, draft, entry, outcome.prepared);
+    return 'stopped';
+  }
   draft.changes.push(...outcome.staged);
   complete(chain, draft, entry, definition, outcome.prepared, { value: outcome.value });
-  commitCoordination(chain, draft);
-  if (outcome.start !== undefined) outcome.start();
+  const committed = commitCoordination(chain, draft);
+  if (committed && outcome.start !== undefined) outcome.start();
   return 'next';
 }
 
 /** Commit one coordination call's staged facts, receipt and terminal. */
-function commitCoordination(chain: ToolChain, draft: Draft): void {
-  if (draft.changes.length > 0) chain.commit(draft.changes);
+function commitCoordination(chain: ToolChain, draft: Draft): boolean {
+  const committed = draft.changes.length > 0 && !callsAlreadyClosed(chain.records, draft.changes);
+  if (committed) chain.commit(draft.changes);
   draft.changes = [];
+  return committed;
 }
 
 /** Prepare one call's arguments, authorize that value, then execute it.
@@ -368,7 +571,7 @@ function commitCoordination(chain: ToolChain, draft: Draft): void {
     earlier call's await window lands *between* calls: this call was never
     dispatched, so it closes not-executed instead of starting an external
     action the saved stop already forbids. */
-async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, entries: readonly ToolCallEntry[]): Promise<CallFlow> {
+async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, entries: readonly ToolCallEntry[], parallel = false): Promise<CallFlow> {
   let prepared: unknown;
   try {
     prepared = prepare(definition, entry.arguments);
@@ -407,16 +610,26 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
       return 'blocked';
     }
   }
-  if (signal.aborted) {
+  if (signal.aborted || (parallel && parallelStop(chain, signal) !== null)) {
     refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran', prepared);
     return 'stopped';
+  }
+  // System artifact reads form their own dispatch boundary in a parallel
+  // declaration. Its false placeholder must change before any read can run.
+  if (parallel) {
+    markDispatch(chain, draft, entry, prepared, true);
+    flush(chain, draft);
+    if (parallelStop(chain, signal) !== null) {
+      closeStopped(chain, draft, entry, prepared);
+      return 'stopped';
+    }
   }
   // A replay-unsafe call marks itself running before the dispatch leaves its
   // own process: the mark commits the batch draft, so the declaration rides
   // along and the crash shape is a call whose outcome is unconfirmed, never a
   // declaration whose calls have no record. A call already marked by its
   // batch's declaration (the coordination family) is left as declared.
-  if (definition.replay === 'unsafe' && !alreadyRunning(chain, entry.callRef)) {
+  if (!parallel && definition.replay === 'unsafe' && !alreadyRunning(chain, entry.callRef)) {
     markDispatch(chain, draft, entry, prepared);
     declareUnrecorded(chain, draft, entries);
     flush(chain, draft);

@@ -27,7 +27,7 @@ const INPUT_KEYS = ['name', 'version', 'intervalMs', 'execute', 'initial', 'adva
 
     Queueing, interruption or manual compaction declarations belong to other
     channels and are rejected here instead of silently ignored. */
-const ROUND_LIMITS: readonly string[] = ['timeoutMs', 'maxModelCalls', 'maxToolCalls'];
+const ROUND_LIMITS: readonly string[] = ['timeoutMs', 'maxModelCalls', 'maxToolCalls', 'maxConcurrentTools'];
 
 /** One loop channel: the same execute block a workflow declares, plus the interval. */
 export type LoopChannel = {

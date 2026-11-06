@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use super::options::ServerOptions;
 use crate::core::conversation::init_changes;
 use crate::core::tool::{Registry, build_registry, channel_tools};
+use crate::definitions::provider::SAFE_INTEGER;
 use crate::definitions::{
     Channel, ToolDefinition, WorkflowChannel, define_channel, split_model, validate_provider,
 };
@@ -112,10 +113,19 @@ impl AgentServer {
         let session = if journal.seq() == 0 {
             Arc::new(self.initialize(binding, session_id, &principal, journal)?)
         } else {
-            verify_logged(journal.records().get("session"), channel, &principal)?;
-            Arc::new(Session::restore(
-                self.parts(binding, session_id, &principal, journal),
-            )?)
+            let session_record = journal.records().get("session").cloned();
+            verify_logged(session_record.as_ref(), channel, &principal)?;
+            let mut frozen_binding = binding.clone();
+            frozen_binding.channel = channel_from_snapshot(
+                &frozen_binding.channel,
+                session_record.as_ref().ok_or_else(corrupt_session)?,
+            )?;
+            Arc::new(Session::restore(self.parts(
+                &frozen_binding,
+                session_id,
+                &principal,
+                journal,
+            ))?)
         };
         // loop 的唤醒回调需要 session 自己的句柄;收养阶段不装定时器。
         Session::attach(&session);
@@ -166,15 +176,19 @@ impl AgentServer {
         mut journal: Journal,
     ) -> Result<Session> {
         let created_at = now();
+        let mut session_snapshot = json!({
+            "sessionId": session_id,
+            "channel": binding.channel.name(),
+            "kind": binding.channel.kind(),
+            "owner": principal,
+            "createdAt": created_at,
+        });
+        if let Some(max_concurrent_tools) = binding.channel.max_concurrent_tools() {
+            session_snapshot["limits"] = json!({"maxConcurrentTools": max_concurrent_tools});
+        }
         let mut changes = vec![json!({
             "id": "session",
-            "value": {
-                "sessionId": session_id,
-                "channel": binding.channel.name(),
-                "kind": binding.channel.kind(),
-                "owner": principal,
-                "createdAt": created_at,
-            },
+            "value": session_snapshot,
         })];
         if binding.channel.is_interactive() {
             changes.extend(init_changes(binding.channel.instructions()));
@@ -243,6 +257,36 @@ fn verify_logged(record: Option<&Value>, channel: &str, principal: &Value) -> Re
         return Err(Error::new("forbidden", 403));
     }
     Ok(())
+}
+
+/// Restore the tool limit from the original session snapshot, not the current deployment.
+/// Older session records had no limits object and therefore retain the serial default.
+fn channel_from_snapshot(channel: &Channel, record: &Value) -> Result<Channel> {
+    let mut channel = channel.clone();
+    let saved = match record.get("limits") {
+        Some(limits) => {
+            let limits = limits.as_object().ok_or_else(corrupt_session)?;
+            match limits.get("maxConcurrentTools") {
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .filter(|value| (1..=SAFE_INTEGER).contains(value))
+                        .ok_or_else(corrupt_session)?,
+                ),
+                None => None,
+            }
+        }
+        None => None,
+    };
+    if let Some(value) = saved {
+        if channel.max_concurrent_tools().is_none() {
+            return Err(corrupt_session());
+        }
+        channel.set_max_concurrent_tools(value);
+    } else if channel.max_concurrent_tools().is_some() {
+        channel.set_max_concurrent_tools(1);
+    }
+    Ok(channel)
 }
 
 /// 主体身份:namespace 与 id;声明不全时没有可比对的归属。
@@ -402,4 +446,28 @@ fn model_entry(provider: &Value, model_id: &str) -> Result<Value> {
         .find(|entry| entry["id"] == model_id)
         .cloned()
         .ok_or_else(|| Error::new("invalid-model", 400))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::channel_from_snapshot;
+    use crate::definitions::{Channel, InteractiveChannel};
+
+    #[test]
+    fn restoring_uses_the_original_snapshot_limit_or_serial_default() {
+        let deployed = Channel::Interactive(InteractiveChannel {
+            name: "chat".into(),
+            max_concurrent_tools: Some(2),
+            ..Default::default()
+        });
+        let restored =
+            channel_from_snapshot(&deployed, &json!({"limits": {"maxConcurrentTools": 5}}))
+                .unwrap();
+        assert_eq!(restored.max_concurrent_tools(), Some(5));
+
+        let legacy = channel_from_snapshot(&deployed, &json!({})).unwrap();
+        assert_eq!(legacy.max_concurrent_tools(), Some(1));
+    }
 }

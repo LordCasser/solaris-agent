@@ -283,6 +283,7 @@ fn declared_channel(delegation: Option<Delegation>) -> Channel {
         configurations: vec![scout_configuration()],
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         initial: Arc::new(|content: &str| Ok(serde_json::from_str(content).unwrap_or(Value::Null))),
         advance: scout_advance(),
         read_output: None,

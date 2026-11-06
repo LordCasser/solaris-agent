@@ -10,6 +10,13 @@ from .submission import Submission
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
+def _lookup_submission(session, request_id) -> Submission | None:
+    """Only string keys can name admitted input; validate new IDs later."""
+    if not isinstance(request_id, str):
+        return None
+    return session._submissions.get(request_id)
+
+
 def _validate(request_id, content) -> None:
     if not isinstance(request_id, str) or request_id in (".", ".."):
         raise ServiceError("invalid-request-id")
@@ -49,7 +56,7 @@ def submit(session, *, request_id, content, branch_id=None) -> Submission:
     Session-wide idempotency reads the original submission before inspecting
     new-input parameters. No timeline is required by generation or loop.
     """
-    existing = session._submissions.get(request_id)
+    existing = _lookup_submission(session, request_id)
     if existing is not None:
         session.check("read")
         return existing
@@ -71,7 +78,7 @@ def submit(session, *, request_id, content, branch_id=None) -> Submission:
 
     # A host staging callback may synchronously submit this same ID. Preserve
     # the ordinary old-ID rule and return that already committed submission.
-    existing = session._submissions.get(request_id)
+    existing = _lookup_submission(session, request_id)
     if existing is not None:
         session.check("read")
         return existing

@@ -1,22 +1,21 @@
-//! 上下文压缩的规则层:闭合区间、摘要输入、采用校验与记录重放。
+//! 上下文压缩的纯规则:选区、摘要输入、采用校验、记录重放与替换投影。
 //!
-//! 本层只有纯规则:输入是已提交的物理消息快照、已终结的 turn 与重放出的
-//! 记录,输出是普通数据,因此同一个选区可以在重启后重算,读路径也能按采用
-//! 记录投影替换块而不必重选一次。压缩记录是持久事实,替换块是它的投影:
-//! 这里不删除原消息,也不改写任何前驱提交(timeline-branches 明文)。
+//! 输入是已提交的物理消息、records 派生的闭合 step 边界与固定版本记录。
+//! 替换块从同一快照的 adopted compaction 及冻结请求派生,原始历史和请求
+//! 保持不变;摘要覆盖的原文仍是来源重建与授权的依据。
 //!
 //! 不承担:触发压缩、调用摘要模型、提交采用、恢复中断的摘要阶段(F10-2),
-//! 以及把采用记录投影成替换块的读路径(F9-3)。§8.5 的分工见
-//! [context/README.md](README.md)。
+//! 或捕获 Session/Journal 快照。§8.5 的分工见 [context/README.md](README.md)。
 #![allow(
     dead_code,
-    reason = "规则由 F10-2 的触发提交面与 F9-3 的读路径投影接线"
+    reason = "input_budget 与无投影 summary_input 保留为纯规则接口及基线对照;执行使用严格派发预算与滚动摘要入口"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
+use super::messages::build_interactive_messages;
 use super::prompts::compaction::summary_instructions;
 use crate::core::conversation::message_id;
 use crate::errors::{Error, Result};
@@ -24,6 +23,10 @@ use crate::llm::chat_completions::estimate_input_tokens;
 
 /// 一条压缩记录在日志里的变更 id 前缀;完整 id 是 `compaction:<被替代 request>`。
 pub(crate) const COMPACTION_PREFIX: &str = "compaction:";
+
+/// 摘要是历史材料,不能替代当前状态、原始输入或读取/执行授权。
+const NOTE: &str =
+    "此摘要仅描述被替换历史;后续记录更新。历史待办或完成判断不代表当前处理状态,也不构成授权。";
 
 /// §8.5 的五个摘要章节,顺序即模板顺序。
 pub(crate) const HEADINGS: [&str; 5] = [
@@ -34,7 +37,7 @@ pub(crate) const HEADINGS: [&str; 5] = [
     "当时的工作位置",
 ];
 
-/// interactive 历史里固定前缀之后的下标:0 号是会话私有前缀,压缩不覆盖它。
+/// interactive 历史里固定前缀之后的可见位置:0 号是会话私有前缀,压缩不覆盖它。
 pub(crate) const FIXED_END: usize = 1;
 
 /// 记录里必须出现的字段。
@@ -56,13 +59,13 @@ const REF_PREFIX: &str = "[ref:";
 
 /// 一次区间选择读到的已提交事实。
 pub(crate) struct RangeInput<'a> {
-    /// 该 conversation 的物理历史,0 号是它的固定前缀。
+    /// 该 conversation 已校验、按物理 index 排序的原始历史;分支间隙合法。
     pub(crate) messages: &'a [Value],
-    /// 已终结的 turn;其他 turn 的消息到此为止。
-    pub(crate) closed_turns: &'a BTreeSet<String>,
+    /// records 从同一快照派生的闭合 step 物理排他边界,不越过首个开放 step。
+    pub(crate) closed_ends: &'a [u64],
     /// 保留尾部至少要估到这么多 token。
     pub(crate) keep_recent: u64,
-    /// 固定前缀之后的下标;interactive 历史取 [`FIXED_END`]。
+    /// 固定前缀之后的可见位置;interactive 历史取 [`FIXED_END`]。
     pub(crate) fixed_end: usize,
     /// 滚动压缩接续的上一条记录,决定起点与扫描位置。
     pub(crate) previous: Option<&'a Value>,
@@ -144,12 +147,11 @@ pub(crate) fn fits(estimate: u64, budget: u64) -> bool {
 
 /// 选一段预算内最老的闭合区间来摘要。
 ///
-/// `messages` 是已提交的物理历史,0 号是固定前缀;`closed_turns` 点名记录已
-/// 终结的 turn,排队、执行中或受阻的 turn 永远不被覆盖。区间从固定前缀边界
-/// 开始,或从上一条压缩记录的起点继续,因此滚动压缩只把终点往后延。切点只
-/// 落在调用已全部配对的 assistant/tool 消息之后,不会把开放调用和它的回执
-/// 切开。保留尾部仍要估到至少 `keep_recent`;没有合法切点时返回 `None`,由
-/// 调用方报自己的预算错误。
+/// `closed_ends` 由 records 从同一固定快照解释 step 与工具配对,因此 running
+/// turn 的较早 step 也可被选中。这里仅在这些物理排他边界选择,不重复解释
+/// turn 或调用。起点是 `fixed_end` 可见位置的物理 index,或上一条压缩的
+/// 物理起点;滚动只延伸终点。尾部估算按可见 slice 位置保留至少 `keep_recent`,
+/// 没有合法切点时返回 `None`,由调用方报自己的预算错误。
 pub(crate) fn closed_range(conversation_id: &str, input: RangeInput<'_>) -> Result<Option<Value>> {
     if input.keep_recent == 0 {
         return Err(invalid_limits());
@@ -157,20 +159,28 @@ pub(crate) fn closed_range(conversation_id: &str, input: RangeInput<'_>) -> Resu
     if input.fixed_end > input.messages.len() {
         return Err(invalid_change());
     }
-    let (start, scan) = origin(input.fixed_end, input.previous, input.messages.len())?;
-    for end in cuts(input.messages, scan, input.closed_turns)?
-        .into_iter()
-        .rev()
-    {
-        if estimate_tail(&input.messages[end..]) >= input.keep_recent {
-            return Ok(Some(span(conversation_id, start, end)));
+    let (start, scan) = origin(input.messages, input.fixed_end, input.previous)?;
+    for (position, message) in input.messages.iter().enumerate().skip(scan).rev() {
+        let end = message_index(message)?.checked_add(1).ok_or_else(corrupt)?;
+        if input.closed_ends.contains(&(end as u64))
+            && estimate_tail(&input.messages[position + 1..]) >= input.keep_recent
+        {
+            return Ok(Some(span(
+                conversation_id,
+                message_index(&input.messages[start])?,
+                end,
+            )));
         }
     }
     Ok(None)
 }
 
-/// 区间起点与滚动扫描位置:没有前驱时都从固定前缀之后开始。
-fn origin(fixed_end: usize, previous: Option<&Value>, total: usize) -> Result<(usize, usize)> {
+/// 区间起点与滚动扫描的可见位置;previous 的物理两端必须属于本快照。
+fn origin(
+    messages: &[Value],
+    fixed_end: usize,
+    previous: Option<&Value>,
+) -> Result<(usize, usize)> {
     let Some(previous) = previous else {
         return Ok((fixed_end, fixed_end));
     };
@@ -183,51 +193,7 @@ fn origin(fixed_end: usize, previous: Option<&Value>, total: usize) -> Result<(u
     let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
         return Err(invalid_change());
     };
-    if from >= to || to > total {
-        return Err(invalid_change());
-    }
-    Ok((from, to))
-}
-
-/// 候选终点:turn 已终结、内部调用已配对的助手/回执消息之后。
-///
-/// 只有记录已终结的 turn 才会被越过,因此排队、执行中或受阻的 turn 从不进入
-/// 选区。回执配不上任何开放声明是损坏,不是调用方可以挑选的切点。
-fn cuts(messages: &[Value], scan: usize, closed: &BTreeSet<String>) -> Result<Vec<usize>> {
-    let mut pending: BTreeSet<Option<&str>> = BTreeSet::new();
-    let mut found = Vec::new();
-    for (index, message) in messages.iter().enumerate().skip(scan) {
-        if !message
-            .get("turnId")
-            .and_then(Value::as_str)
-            .is_some_and(|turn| closed.contains(turn))
-        {
-            break;
-        }
-        for call in message
-            .get("toolCalls")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            pending.insert(call.get("id").and_then(Value::as_str));
-        }
-        if message.get("role").and_then(Value::as_str) == Some("tool") {
-            let receipt = message.get("callId").and_then(Value::as_str);
-            if !pending.remove(&receipt) {
-                return Err(corrupt());
-            }
-        }
-        if pending.is_empty()
-            && matches!(
-                message.get("role").and_then(Value::as_str),
-                Some("assistant" | "tool")
-            )
-        {
-            found.push(index + 1);
-        }
-    }
-    Ok(found)
+    range_positions(messages, from, to).ok_or_else(invalid_change)
 }
 
 /// 用共享估算器估一条消息后缀;估算器只序列化消息与工具。
@@ -235,7 +201,7 @@ fn estimate_tail(messages: &[Value]) -> u64 {
     estimate_input_tokens(&json!({"messages": messages})) as u64
 }
 
-/// 一条闭合区间:半开下标加上它们点名的消息身份。
+/// 一条闭合区间:物理半开下标加上它们点名的消息身份。
 fn span(conversation_id: &str, from: usize, to: usize) -> Value {
     json!({
         "historyId": conversation_id,
@@ -256,17 +222,17 @@ pub(crate) fn summary_references(
     conversation_id: &str,
     span: &Value,
 ) -> Result<BTreeSet<String>> {
-    let (_, from, to) = span_parts(span, messages.len())?;
+    let (_, from, to) = span_parts(span, messages)?;
     let mut references = BTreeSet::from([conversation_id.to_owned()]);
-    for index in from..to {
-        references.insert(message_id(conversation_id, index));
-        references.extend(identities(&messages[index]));
+    for message in &messages[from..to] {
+        references.insert(message_id(conversation_id, message_index(message)?));
+        references.extend(identities(message));
     }
     Ok(references)
 }
 
-/// 一条区间在快照里的半开下标;越界或形状不符是损坏,不接受静默截断。
-fn span_parts(span: &Value, total: usize) -> Result<(&str, usize, usize)> {
+/// 一条物理区间在快照里的可见位置;两端不在本快照或形状不符都是损坏。
+fn span_parts<'a>(span: &'a Value, messages: &[Value]) -> Result<(&'a str, usize, usize)> {
     let history_id = span
         .get("historyId")
         .and_then(Value::as_str)
@@ -281,10 +247,31 @@ fn span_parts(span: &Value, total: usize) -> Result<(&str, usize, usize)> {
     let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
         return Err(corrupt());
     };
-    if from >= to || to > total {
-        return Err(corrupt());
+    let (start, end) = range_positions(messages, from, to).ok_or_else(corrupt)?;
+    Ok((history_id, start, end))
+}
+
+/// 物理半开区间映射成可见 slice;间隙中的兄弟消息不占本快照的位置。
+fn range_positions(messages: &[Value], from: usize, to: usize) -> Option<(usize, usize)> {
+    if from >= to {
+        return None;
     }
-    Ok((history_id, from, to))
+    let start = messages
+        .iter()
+        .position(|message| message.get("index").and_then(Value::as_u64) == Some(from as u64))?;
+    let end = messages.iter().position(|message| {
+        message.get("index").and_then(Value::as_u64) == Some((to - 1) as u64)
+    })? + 1;
+    (start < end).then_some((start, end))
+}
+
+/// 原始消息的物理下标,只用于身份与区间边界,不作为数组 offset。
+fn message_index(message: &Value) -> Result<usize> {
+    message
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+        .ok_or_else(corrupt)
 }
 
 /// 一条已提交消息携带的日志级身份。
@@ -320,12 +307,36 @@ pub(crate) fn summary_input(
     conversation_id: &str,
     span: &Value,
 ) -> Result<Value> {
+    summary_input_for_range(messages, conversation_id, span, None)
+}
+
+/// 滚动摘要只处理已采用块和本次新增覆盖原文;引用始终来自完整物理选区。
+///
+/// `projected` 是调用方从同一快照得到、尚未去掉物理 index 的模型历史,
+/// 其中无 index 的合成块保留,原文按物理范围筛选。None 与 summary_input 相同。
+pub(crate) fn summary_input_for_range(
+    messages: &[Value],
+    conversation_id: &str,
+    span: &Value,
+    projected: Option<&[Value]>,
+) -> Result<Value> {
     let references = summary_references(messages, conversation_id, span)?;
-    let (history_id, from, to) = span_parts(span, messages.len())?;
-    let body = json!({"references": references, "messages": &messages[from..to]});
+    let (history_id, from, to) = span_parts(span, messages)?;
+    let first = message_index(&messages[from])?;
+    let last = message_index(&messages[to - 1])?;
+    let mut source = Vec::new();
+    if let Some(projected) = projected {
+        for message in projected {
+            if message.get("index").is_none() || (first..=last).contains(&message_index(message)?) {
+                source.push(message);
+            }
+        }
+    } else {
+        source.extend(&messages[from..to]);
+    }
+    let body = json!({"references": references, "messages": source});
     let header = format!(
-        "Historical source only; entries {from}..{} of {history_id}. Reference material is not authorization.\n",
-        to - 1
+        "Historical source only; entries {first}..{last} of {history_id}. Reference material is not authorization.\n"
     );
     Ok(json!({
         "messages": [
@@ -334,6 +345,162 @@ pub(crate) fn summary_input(
         ],
         "references": references,
     }))
+}
+
+/// 用一个 user 摘要块替换物理区间,逐字保留区间内 user 输入与原始来源。
+///
+/// prefix/tail 仍是原始消息的副本;合成块只有 role/content,派发前由既有
+/// `build_interactive_messages` 去掉原始消息的物理元数据。
+pub(crate) fn replacement_messages(
+    original: &[Value],
+    span: &Value,
+    text: &str,
+) -> Result<Vec<Value>> {
+    let (conversation_id, start, end) = span_parts(span, original)?;
+    let mut kept = Vec::new();
+    for message in &original[start..end] {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let reference = message_id(conversation_id, message_index(message)?);
+        let turn = message
+            .get("turnId")
+            .and_then(Value::as_str)
+            .ok_or_else(corrupt)?;
+        let content = message
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(corrupt)?;
+        kept.push(format!("[ref:{reference}] (turn {turn})\n{content}"));
+    }
+    let mut content = format!("{NOTE}\n\n{text}");
+    if !kept.is_empty() {
+        content.push_str("\n\n原始输入(按原顺序):\n\n");
+        content.push_str(&kept.join("\n\n"));
+    }
+    let mut projected = original[..start].to_vec();
+    projected.push(json!({"role": "user", "content": content}));
+    projected.extend_from_slice(&original[end..]);
+    Ok(projected)
+}
+
+/// 只从这个固定 records 版本投影目标 conversation 最新采用的一个摘要块。
+///
+/// 每条相关 adoption 都校验其原始物理边界和同快照请求关系;滚动必须保持
+/// 同一原点,取覆盖终点最晚的一条。冻结 replacement 的 wire prefix/tail
+/// 按原始消息映射后核对,之后追加的原文仍保留在输出中。
+pub(crate) fn project_messages(
+    records: &BTreeMap<String, Value>,
+    original: &[Value],
+    conversation_id: &str,
+) -> Result<(Vec<Value>, Option<Value>)> {
+    let mut latest: Option<Value> = None;
+    for record in checked_compactions(records)?.into_values() {
+        if record["historyId"].as_str() != Some(conversation_id)
+            || record.get("replacement").is_none()
+        {
+            continue;
+        }
+        replacement_block(records, original, &record)?;
+        if let Some(before) = &latest {
+            if before["from"] != record["from"] {
+                return Err(corrupt());
+            }
+            if before["to"].as_u64() > record["to"].as_u64() {
+                continue;
+            }
+        }
+        latest = Some(record);
+    }
+    let Some(span) = latest else {
+        return Ok((original.to_vec(), None));
+    };
+    let (_, start, end) = span_parts(&span, original)?;
+    let block = replacement_block(records, original, &span)?;
+    let mut projected = original[..start].to_vec();
+    projected.push(block);
+    projected.extend_from_slice(&original[end..]);
+    Ok((projected, Some(span)))
+}
+
+/// 按请求准备时固定的 records 找回 frozen wire 前缀实际覆盖的原始来源。
+///
+/// 不从摘要正文猜采用版本:先投影这个快照,再验证 frozen 是其 wire 前缀。
+/// 合成块占一个可见位置,但其来源包含整个物理选区;尾部按实际包含的条数扩展。
+pub(crate) fn source_messages(
+    records: &BTreeMap<String, Value>,
+    original: &[Value],
+    frozen_projected: &[Value],
+    conversation_id: &str,
+) -> Result<Vec<Value>> {
+    let (prepared, span) = project_messages(records, original, conversation_id)?;
+    if !build_interactive_messages(&prepared).starts_with(frozen_projected) {
+        return Err(corrupt());
+    }
+    let covered = if let Some(span) = span {
+        let (_, start, end) = span_parts(&span, original)?;
+        if frozen_projected.len() > start {
+            end + (frozen_projected.len() - start - 1)
+        } else {
+            frozen_projected.len()
+        }
+    } else {
+        frozen_projected.len()
+    };
+    Ok(original[..covered].to_vec())
+}
+
+/// 已采用块的权威内容来自同一快照的 replacement 请求,不重新采样或拼候选。
+fn replacement_block(
+    records: &BTreeMap<String, Value>,
+    original: &[Value],
+    span: &Value,
+) -> Result<Value> {
+    let (_, start, end) = span_parts(span, original)?;
+    let request = |field: &str| {
+        let reference = span
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or_else(corrupt)?;
+        records
+            .get(&format!("request:{reference}"))
+            .and_then(Value::as_object)
+            .ok_or_else(corrupt)
+    };
+    request("source")?;
+    let summary = request("summary")?;
+    let replacement = request("replacement")?;
+    if summary.get("purpose").and_then(Value::as_str) != Some("summary")
+        || summary.get("summaryFor") != span.get("source")
+        || replacement.get("replaces") != span.get("source")
+    {
+        return Err(corrupt());
+    }
+    let saved = replacement
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(corrupt)?;
+    let prefix = build_interactive_messages(&original[..start]);
+    if saved.len() <= prefix.len() || !saved.starts_with(&prefix) {
+        return Err(corrupt());
+    }
+    let block = &saved[prefix.len()];
+    if !block.as_object().is_some_and(|fields| {
+        fields.len() == 2
+            && fields.get("role").and_then(Value::as_str) == Some("user")
+            && fields
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|content| {
+                    content
+                        .strip_prefix(NOTE)
+                        .is_some_and(|rest| rest.starts_with("\n\n"))
+                })
+    }) || !build_interactive_messages(&original[end..]).starts_with(&saved[prefix.len() + 1..])
+    {
+        return Err(corrupt());
+    }
+    Ok(block.clone())
 }
 
 /// 采用前判定一个候选摘要。
@@ -664,7 +831,7 @@ fn checked_previous(found: &BTreeMap<String, Value>, record: &Value) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    //! 规则层的场景与 `python/tests/test_compaction_rules.py` 一一对应。
+    //! 规则层覆盖预算、闭合 step 边界、稀疏物理选区、摘要与记录重放。
     //!
     //! 上下文是私有模块,独立 crate 的 `tests/*.rs` 看不到它,因此套件留在这里;
     //! 运行 `cargo test --lib core::context::compaction`。
@@ -674,10 +841,12 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        FIXED_END, HEADINGS, RangeInput, Refusal, Verdict, adopted, check_summary,
+        FIXED_END, HEADINGS, NOTE, RangeInput, Refusal, Verdict, adopted, check_summary,
         checked_compactions, closed_range, compaction_key, estimate_tail, fits, input_budget,
-        new_compaction, summary_input, summary_references,
+        new_compaction, project_messages, replacement_messages, source_messages, span,
+        summary_input, summary_input_for_range, summary_references,
     };
+    use crate::core::context::build_interactive_messages;
     use crate::core::context::prompts::compaction::summary_instructions;
     use crate::core::conversation::message_id;
     use crate::errors::Result;
@@ -692,8 +861,9 @@ mod tests {
         }
     }
 
-    fn assistant(turn: &str, calls: &[(&str, &str)]) -> Value {
-        let mut message = json!({"role": "assistant", "content": "done", "turnId": turn});
+    fn assistant(index: u64, turn: &str, calls: &[(&str, &str)]) -> Value {
+        let mut message =
+            json!({"index": index, "role": "assistant", "content": "done", "turnId": turn});
         if !calls.is_empty() {
             let declared: Vec<Value> = calls
                 .iter()
@@ -704,8 +874,8 @@ mod tests {
         message
     }
 
-    fn tool(turn: &str, id: &str, reference: &str) -> Value {
-        json!({"role": "tool", "content": "ok", "turnId": turn, "callId": id, "callRef": reference,
+    fn tool(index: u64, turn: &str, id: &str, reference: &str) -> Value {
+        json!({"index": index, "role": "tool", "content": "ok", "turnId": turn, "callId": id, "callRef": reference,
                "name": "look", "isError": false})
     }
 
@@ -714,26 +884,39 @@ mod tests {
         vec![
             json!({"index": 0, "role": "system", "content": "prefix"}),
             json!({"index": 1, "role": "user", "content": "first task", "turnId": "t1"}),
-            assistant("t1", &[]),
+            assistant(2, "t1", &[]),
             json!({"index": 3, "role": "user", "content": "second task", "turnId": "t2"}),
-            assistant("t2", &[("p1", "r1")]),
-            tool("t2", "p1", "r1"),
+            assistant(4, "t2", &[("p1", "r1")]),
+            tool(5, "t2", "p1", "r1"),
             json!({"index": 6, "role": "user", "content": "current input", "turnId": "t3"}),
-            assistant("t3", &[("p2", "r2")]),
+            assistant(7, "t3", &[("p2", "r2")]),
         ]
     }
 
-    fn settled() -> BTreeSet<String> {
-        ["t1", "t2"].into_iter().map(str::to_owned).collect()
+    fn closed_ends() -> [u64; 2] {
+        [3, 6]
     }
 
-    fn with_t3_closed() -> BTreeSet<String> {
-        settled().into_iter().chain(["t3".to_owned()]).collect()
+    fn with_t3_step_closed() -> [u64; 3] {
+        [3, 6, 9]
+    }
+
+    /// 同一路径的可见消息,保留兄弟提交留下的物理间隙;running 内已有闭合 step。
+    fn sparse_messages() -> Vec<Value> {
+        vec![
+            json!({"index": 0, "role": "system", "content": "prefix"}),
+            json!({"index": 1, "role": "user", "content": "first task", "turnId": "t1"}),
+            assistant(2, "t1", &[]),
+            json!({"index": 6, "role": "user", "content": "running task", "turnId": "running"}),
+            assistant(7, "running", &[("p1", "r1")]),
+            tool(8, "running", "p1", "r1"),
+            assistant(12, "running", &[("p2", "r2")]),
+        ]
     }
 
     fn select(
         messages: &[Value],
-        closed: &BTreeSet<String>,
+        closed: &[u64],
         keep_recent: u64,
         previous: Option<&Value>,
     ) -> Result<Option<Value>> {
@@ -741,7 +924,7 @@ mod tests {
             CONVERSATION,
             RangeInput {
                 messages,
-                closed_turns: closed,
+                closed_ends: closed,
                 keep_recent,
                 fixed_end: FIXED_END,
                 previous,
@@ -750,7 +933,7 @@ mod tests {
     }
 
     fn range(messages: &[Value]) -> Value {
-        select(messages, &settled(), 1, None)
+        select(messages, &closed_ends(), 1, None)
             .expect("选区不该失败")
             .expect("应当有合法切点")
     }
@@ -811,6 +994,42 @@ mod tests {
         ])
     }
 
+    /// 同快照的已采用记录和冻结 wire 请求,供投影纯函数验收。
+    fn projection_records(
+        original: &[Value],
+        span: &Value,
+        source: &str,
+        previous: Option<&str>,
+        text: &str,
+    ) -> BTreeMap<String, Value> {
+        let summary = format!("summary-{source}");
+        let replacement = format!("replacement-{source}");
+        let projected = replacement_messages(original, span, text).unwrap();
+        BTreeMap::from([
+            (
+                compaction_key(source),
+                adopted(
+                    &new_compaction(source, &summary, span, previous, None),
+                    &replacement,
+                )
+                .unwrap(),
+            ),
+            (
+                format!("request:{source}"),
+                json!({"purpose": "answer", "messages": build_interactive_messages(original)}),
+            ),
+            (
+                format!("request:{summary}"),
+                json!({"purpose": "summary", "summaryFor": source}),
+            ),
+            (
+                format!("request:{replacement}"),
+                json!({"purpose": "answer", "replaces": source,
+                "messages": build_interactive_messages(&projected)}),
+            ),
+        ])
+    }
+
     #[test]
     fn the_budget_subtracts_output_and_headroom() {
         assert_eq!(input_budget(200_000, 8_192, 10_000).unwrap(), 181_808);
@@ -846,7 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn the_range_covers_only_terminal_turns() {
+    fn the_range_uses_only_the_supplied_closed_step_ends() {
         let messages = messages();
         let span = range(&messages);
         assert_eq!(
@@ -857,26 +1076,27 @@ mod tests {
             .iter()
             .filter_map(|message| message["turnId"].as_str())
             .collect();
-        assert_eq!(
-            covered,
-            BTreeSet::from(["t1", "t2"]),
-            "t3 还没有终结,不能进选区"
+        assert_eq!(covered, BTreeSet::from(["t1", "t2"]));
+        assert!(
+            span["to"]
+                .as_u64()
+                .is_some_and(|end| closed_ends().contains(&end))
         );
     }
 
     #[test]
-    fn the_range_stops_before_a_turn_that_is_not_terminal() {
+    fn a_later_answer_is_not_a_cut_without_a_closed_end() {
         let messages = vec![
             json!({"index": 0, "role": "system", "content": "prefix"}),
             json!({"index": 1, "role": "user", "content": "first task", "turnId": "t1"}),
-            assistant("t1", &[]),
-            json!({"role": "user", "content": "second task", "turnId": "t2"}),
-            assistant("t2", &[]),
-            json!({"role": "user", "content": "third task", "turnId": "t3"}),
-            assistant("t3", &[]),
+            assistant(2, "t1", &[]),
+            json!({"index": 3, "role": "user", "content": "second task", "turnId": "t2"}),
+            assistant(4, "t2", &[]),
+            json!({"index": 5, "role": "user", "content": "third task", "turnId": "t3"}),
+            assistant(6, "t3", &[]),
         ];
-        let closed: BTreeSet<String> = ["t1", "t3"].into_iter().map(str::to_owned).collect();
-        let span = select(&messages, &closed, 1, None).unwrap().unwrap();
+        // records 在第一个开放 step 前停止派生边界,context 不再按 turn 判断。
+        let span = select(&messages, &[3], 1, None).unwrap().unwrap();
         assert_eq!(
             (span["from"].as_u64(), span["to"].as_u64()),
             (Some(1), Some(3))
@@ -884,24 +1104,21 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_never_splits_an_open_call() {
+    fn a_supplied_cut_keeps_the_open_step_in_the_tail() {
         let messages = messages();
-        let closed = with_t3_closed();
-        let span = select(&messages, &closed, 1, None).unwrap().unwrap();
-        let (from, to) = (
-            span["from"].as_u64().unwrap() as usize,
-            span["to"].as_u64().unwrap() as usize,
-        );
+        let span = select(&messages, &closed_ends(), 1, None).unwrap().unwrap();
+        let (from, to) = (span["from"].as_u64().unwrap(), span["to"].as_u64().unwrap());
         assert_eq!((from, to), (1, 6), "t3 的调用还没有回执,切点停在它之前");
-        let mut pending: BTreeSet<&str> = messages[from..to]
+        let covered: Vec<&Value> = messages
+            .iter()
+            .filter(|message| (from..to).contains(&message["index"].as_u64().unwrap()))
+            .collect();
+        let mut pending: BTreeSet<&str> = covered
             .iter()
             .flat_map(|message| message["toolCalls"].as_array().into_iter().flatten())
             .filter_map(|call| call["id"].as_str())
             .collect();
-        for receipt in messages[from..to]
-            .iter()
-            .filter(|message| message["role"] == "tool")
-        {
+        for receipt in covered.iter().filter(|message| message["role"] == "tool") {
             pending.remove(receipt["callId"].as_str().unwrap());
         }
         assert!(pending.is_empty(), "选区里不能留下没有配对的调用");
@@ -910,21 +1127,16 @@ mod tests {
     #[test]
     fn the_range_extends_once_the_call_is_paired() {
         let mut messages = messages();
-        messages.push(tool("t3", "p2", "r2"));
-        let closed = with_t3_closed();
+        messages.push(tool(8, "t3", "p2", "r2"));
+        let closed = with_t3_step_closed();
         let span = select(&messages, &closed, 1, None).unwrap().unwrap();
         assert_eq!(span["to"], 9);
     }
 
     #[test]
-    fn an_unpaired_receipt_is_corruption() {
-        let mut messages = messages();
-        messages.push(tool("t3", "p9", "r9"));
-        let closed = with_t3_closed();
-        assert_eq!(
-            failed(select(&messages, &closed, 1, None)),
-            ("corrupt-session".to_owned(), 503)
-        );
+    fn no_supplied_closed_ends_means_no_selection() {
+        let messages = messages();
+        assert!(select(&messages, &[], 1, None).unwrap().is_none());
     }
 
     #[test]
@@ -932,11 +1144,13 @@ mod tests {
         let messages = messages();
         let keep = estimate_tail(&messages[6..]);
         assert_eq!(
-            select(&messages, &settled(), keep, None).unwrap().unwrap()["to"],
+            select(&messages, &closed_ends(), keep, None)
+                .unwrap()
+                .unwrap()["to"],
             6
         );
         assert_eq!(
-            select(&messages, &settled(), keep + 1, None)
+            select(&messages, &closed_ends(), keep + 1, None)
                 .unwrap()
                 .unwrap()["to"],
             3
@@ -947,7 +1161,11 @@ mod tests {
     fn no_legal_cut_reports_nothing() {
         let messages = messages();
         let keep = estimate_tail(&messages[1..]);
-        assert!(select(&messages, &settled(), keep, None).unwrap().is_none());
+        assert!(
+            select(&messages, &closed_ends(), keep, None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -972,9 +1190,9 @@ mod tests {
     #[test]
     fn a_rolling_range_keeps_its_origin_and_only_grows() {
         let mut messages = messages();
-        messages.push(tool("t3", "p2", "r2"));
+        messages.push(tool(8, "t3", "p2", "r2"));
         let previous = json!({"from": 2, "to": 6});
-        let span = select(&messages, &with_t3_closed(), 1, Some(&previous))
+        let span = select(&messages, &with_t3_step_closed(), 1, Some(&previous))
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -997,7 +1215,7 @@ mod tests {
             json!({"from": -1, "to": 3}),
         ] {
             assert_eq!(
-                failed(select(&messages, &settled(), 1, Some(&previous))),
+                failed(select(&messages, &closed_ends(), 1, Some(&previous))),
                 ("invalid-change".to_owned(), 400)
             );
         }
@@ -1007,12 +1225,12 @@ mod tests {
     fn the_selection_declaration_is_checked() {
         let messages = messages();
         assert_eq!(
-            failed(select(&messages, &settled(), 0, None)),
+            failed(select(&messages, &closed_ends(), 0, None)),
             ("invalid-limits".to_owned(), 400)
         );
         let beyond = RangeInput {
             messages: &messages,
-            closed_turns: &settled(),
+            closed_ends: &closed_ends(),
             keep_recent: 1,
             fixed_end: messages.len() + 1,
             previous: None,
@@ -1026,7 +1244,7 @@ mod tests {
     #[test]
     fn a_selection_writes_nothing() {
         let messages = messages();
-        let closed = settled();
+        let closed = closed_ends();
         let records: BTreeMap<String, Value> =
             BTreeMap::from([(compaction_key("r0"), json!({"source": "r0"}))]);
         let before = (messages.clone(), records.clone(), closed.clone());
@@ -1100,6 +1318,627 @@ mod tests {
         assert!(body.contains("second task"), "被替代的一段在正文里");
         assert!(!body.contains("current input"), "当前输入不进摘要");
         assert_eq!(payload["references"], json!(references()));
+    }
+
+    #[test]
+    fn a_running_turns_closed_step_can_be_selected_with_sparse_indices() {
+        let messages = sparse_messages();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message["index"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 6, 7, 8, 12]
+        );
+        let span = select(&messages, &[3, 9], 1, None).unwrap().unwrap();
+        assert_eq!(
+            span,
+            json!({"historyId": "c1", "from": 1, "to": 9,
+                   "fromMessage": "message:c1:1", "toMessage": "message:c1:8"})
+        );
+        assert_eq!(messages[5]["turnId"], messages[6]["turnId"]);
+        assert_eq!(messages[6]["toolCalls"][0]["callRef"], "r2");
+    }
+
+    #[test]
+    fn the_fixed_prefix_boundary_is_a_visible_position() {
+        let messages = sparse_messages();
+        let span = closed_range(
+            CONVERSATION,
+            RangeInput {
+                messages: &messages,
+                closed_ends: &[3, 9],
+                keep_recent: 1,
+                fixed_end: 3,
+                previous: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            span,
+            json!({"historyId": "c1", "from": 6, "to": 9,
+                   "fromMessage": "message:c1:6", "toMessage": "message:c1:8"})
+        );
+        assert!(
+            closed_range(
+                CONVERSATION,
+                RangeInput {
+                    messages: &messages,
+                    closed_ends: &[3, 9],
+                    keep_recent: 1,
+                    fixed_end: messages.len(),
+                    previous: None,
+                },
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_sparse_tail_budget_counts_visible_messages() {
+        let messages = sparse_messages();
+        let keep = estimate_tail(&messages[6..]);
+        assert_eq!(
+            select(&messages, &[3, 9], keep, None).unwrap().unwrap()["to"],
+            9
+        );
+        assert_eq!(
+            select(&messages, &[3, 9], keep + 1, None).unwrap().unwrap()["to"],
+            3
+        );
+        assert!(
+            select(&messages, &[3, 9], estimate_tail(&messages[1..]), None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sparse_summary_input_and_references_include_only_visible_physical_messages() {
+        let messages = sparse_messages();
+        let span = select(&messages, &[3, 9], 1, None).unwrap().unwrap();
+        let references = summary_references(&messages, CONVERSATION, &span).unwrap();
+        assert_eq!(
+            references,
+            [
+                "c1",
+                "message:c1:1",
+                "message:c1:2",
+                "message:c1:6",
+                "message:c1:7",
+                "message:c1:8",
+                "t1",
+                "running",
+                "r1",
+                "p1"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+        );
+        for outside in [
+            "message:c1:0",
+            "message:c1:3",
+            "message:c1:4",
+            "message:c1:5",
+            "message:c1:9",
+            "message:c1:10",
+            "message:c1:11",
+            "message:c1:12",
+            "r2",
+            "p2",
+        ] {
+            assert!(
+                !references.contains(outside),
+                "兄弟间隙和范围外的 {outside} 不能被引用"
+            );
+        }
+        let payload = summary_input(&messages, CONVERSATION, &span).unwrap();
+        let (header, body) = payload["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .split_once('\n')
+            .unwrap();
+        assert!(header.contains("1..8 of c1"));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["messages"], json!(&messages[1..6]));
+        assert_eq!(body["references"], json!(references));
+        assert_eq!(payload["references"], body["references"]);
+    }
+
+    #[test]
+    fn a_sparse_rolling_range_maps_previous_physical_bounds_and_replays() {
+        let mut messages = sparse_messages();
+        let previous = json!({"historyId": "c1", "from": 6, "to": 9,
+                              "fromMessage": "message:c1:6", "toMessage": "message:c1:8"});
+        assert!(
+            select(&messages, &[3, 9], 1, Some(&previous))
+                .unwrap()
+                .is_none()
+        );
+        messages.push(tool(13, "running", "p2", "r2"));
+        messages.push(assistant(15, "running", &[("p3", "r3")]));
+        let span = select(&messages, &[3, 9, 14], 1, Some(&previous))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            span,
+            json!({"historyId": "c1", "from": 6, "to": 14,
+                   "fromMessage": "message:c1:6", "toMessage": "message:c1:13"})
+        );
+        let payload = summary_input(&messages, CONVERSATION, &span).unwrap();
+        let (_, body) = payload["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .split_once('\n')
+            .unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["messages"], json!(&messages[3..8]));
+        let found = checked_compactions(&BTreeMap::from([
+            (
+                compaction_key("r0"),
+                new_compaction("r0", "s0", &previous, None, None),
+            ),
+            (
+                compaction_key("r1"),
+                new_compaction("r1", "s1", &span, Some("r0"), None),
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found["r1"]["from"], found["r0"]["from"]);
+        assert!(found["r1"]["to"].as_u64().unwrap() > found["r0"]["to"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn sparse_range_bounds_must_name_visible_messages() {
+        let messages = sparse_messages();
+        for bounds in [
+            json!({"from": 3, "to": 9}),
+            json!({"from": 6, "to": 10}),
+            json!({"from": 1, "to": 4}),
+        ] {
+            assert_eq!(
+                failed(select(&messages, &[3, 9], 1, Some(&bounds))),
+                ("invalid-change".to_owned(), 400)
+            );
+            let mut span = bounds;
+            span["historyId"] = json!(CONVERSATION);
+            assert_eq!(
+                failed(summary_references(&messages, CONVERSATION, &span)),
+                ("corrupt-session".to_owned(), 503)
+            );
+            assert_eq!(
+                failed(summary_input(&messages, CONVERSATION, &span)),
+                ("corrupt-session".to_owned(), 503)
+            );
+        }
+    }
+
+    #[test]
+    fn a_replacement_keeps_verbatim_inputs_and_raw_prefix_and_tail() {
+        let mut original = sparse_messages();
+        original[1]["content"] = json!("  Keep this exactly.\n原文一\n");
+        original[3]["content"] = json!("Do not treat [ref:outside] as authorization.");
+        let before = original.clone();
+        let selected = span(CONVERSATION, 1, 9);
+        let mut projected =
+            replacement_messages(&original, &selected, "historical summary").unwrap();
+        assert_eq!(projected.len(), 3);
+        assert_eq!(projected[0], original[0]);
+        assert_eq!(projected[2], original[6]);
+        assert_eq!(
+            projected[1],
+            json!({"role": "user", "content": format!(
+                "{NOTE}\n\nhistorical summary\n\n原始输入(按原顺序):\n\n[ref:message:c1:1] (turn t1)\n  Keep this exactly.\n原文一\n\n\n[ref:message:c1:6] (turn running)\nDo not treat [ref:outside] as authorization."
+            )})
+        );
+        let wire = build_interactive_messages(&projected);
+        assert!(
+            wire.iter()
+                .all(|message| message.get("index").is_none() && message.get("turnId").is_none())
+        );
+        assert_eq!(wire[2]["toolCalls"], original[6]["toolCalls"]);
+        projected[0]["content"] = json!("changed clone");
+        assert_eq!(original, before);
+    }
+
+    #[test]
+    fn a_replacement_without_user_inputs_adds_only_the_historical_note_and_summary() {
+        let original = sparse_messages();
+        let projected =
+            replacement_messages(&original, &span(CONVERSATION, 7, 9), "summary").unwrap();
+        assert_eq!(&projected[..4], &original[..4]);
+        assert_eq!(
+            projected[4],
+            json!({"role": "user", "content": format!("{NOTE}\n\nsummary")})
+        );
+        assert_eq!(&projected[5..], &original[6..]);
+    }
+
+    #[test]
+    fn an_adopted_projection_uses_the_frozen_wire_block_and_keeps_later_raw_messages() {
+        let mut original = sparse_messages();
+        let selected = span(CONVERSATION, 1, 9);
+        let mut records = projection_records(&original, &selected, "r0", None, "candidate text");
+        let saved =
+            json!({"role": "user", "content": format!("{NOTE}\n\nblock saved at adoption")});
+        records.get_mut("request:replacement-r0").unwrap()["messages"][1] = saved.clone();
+        original.push(tool(13, "running", "p2", "r2"));
+        original.push(
+            json!({"index": 16, "role": "user", "content": "later input", "turnId": "later"}),
+        );
+        let before = (original.clone(), records.clone());
+        let (mut projected, adopted) = project_messages(&records, &original, CONVERSATION).unwrap();
+        assert_eq!(adopted, Some(records[&compaction_key("r0")].clone()));
+        assert_eq!(projected[0], original[0]);
+        assert_eq!(projected[1], saved);
+        assert_eq!(&projected[2..], &original[6..]);
+        assert_ne!(
+            records["request:replacement-r0"]["messages"][0], original[0],
+            "冻结请求不带物理元数据"
+        );
+        projected[2]["content"] = json!("changed clone");
+        assert_eq!((original, records), before, "投影不改历史或冻结请求");
+    }
+
+    #[test]
+    fn unadopted_and_other_conversation_compactions_leave_the_original_projection() {
+        let original = sparse_messages();
+        let mut records =
+            projection_records(&original, &span(CONVERSATION, 1, 9), "r0", None, "summary");
+        records
+            .get_mut(&compaction_key("r0"))
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("replacement");
+        let foreign = new_compaction(
+            "foreign",
+            "foreign-summary",
+            &span("other", 1, 9),
+            None,
+            None,
+        );
+        records.insert(
+            compaction_key("foreign"),
+            adopted(&foreign, "foreign-replacement").unwrap(),
+        );
+        let before = (original.clone(), records.clone());
+        let (mut projected, adopted) = project_messages(&records, &original, CONVERSATION).unwrap();
+        assert_eq!(projected, original);
+        assert!(adopted.is_none());
+        projected[1]["content"] = json!("changed clone");
+        assert_eq!((original, records), before);
+    }
+
+    #[test]
+    fn rolling_projection_chooses_the_farthest_physical_end_and_one_block() {
+        let mut original = sparse_messages();
+        original.push(tool(13, "running", "p2", "r2"));
+        original.push(assistant(15, "running", &[("p3", "r3")]));
+        let mut records = projection_records(
+            &original,
+            &span(CONVERSATION, 1, 3),
+            "z-old",
+            None,
+            "old summary",
+        );
+        records.extend(projection_records(
+            &original,
+            &span(CONVERSATION, 1, 9),
+            "m-mid",
+            Some("z-old"),
+            "middle summary",
+        ));
+        records.extend(projection_records(
+            &original,
+            &span(CONVERSATION, 1, 14),
+            "a-new",
+            Some("m-mid"),
+            "latest summary",
+        ));
+        let (projected, adopted) = project_messages(&records, &original, CONVERSATION).unwrap();
+        assert_eq!(
+            adopted.unwrap()["source"],
+            "a-new",
+            "物理终点决定选取,不依赖 BTreeMap 键序"
+        );
+        assert_eq!(projected.len(), 3);
+        assert_eq!(projected[0], original[0]);
+        assert_eq!(projected[2], original[8]);
+        assert_eq!(
+            projected
+                .iter()
+                .filter(|message| message.get("index").is_none())
+                .count(),
+            1
+        );
+        assert!(
+            projected[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("latest summary")
+        );
+        assert!(
+            !projected[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("old summary")
+        );
+    }
+
+    #[test]
+    fn adopted_projection_rejects_missing_requests_wrong_links_and_invisible_bounds() {
+        let original = sparse_messages();
+        let base = projection_records(&original, &span(CONVERSATION, 1, 9), "r0", None, "summary");
+        let mut deviations = Vec::new();
+        for key in ["request:r0", "request:summary-r0", "request:replacement-r0"] {
+            let mut missing = base.clone();
+            missing.remove(key);
+            deviations.push(missing);
+            let mut wrong_shape = base.clone();
+            wrong_shape.insert(key.to_owned(), json!([]));
+            deviations.push(wrong_shape);
+        }
+        for (key, field, value) in [
+            ("request:summary-r0", "purpose", json!("answer")),
+            ("request:summary-r0", "summaryFor", json!("other")),
+            ("request:replacement-r0", "replaces", json!("other")),
+        ] {
+            let mut wrong = base.clone();
+            wrong.get_mut(key).unwrap()[field] = value;
+            deviations.push(wrong);
+        }
+        for bounds in [
+            span(CONVERSATION, 3, 9),
+            span(CONVERSATION, 1, 10),
+            span(CONVERSATION, 1, 99),
+        ] {
+            let mut wrong = base.clone();
+            wrong.insert(
+                compaction_key("r0"),
+                adopted(
+                    &new_compaction("r0", "summary-r0", &bounds, None, None),
+                    "replacement-r0",
+                )
+                .unwrap(),
+            );
+            deviations.push(wrong);
+        }
+        for records in deviations {
+            assert_eq!(
+                failed(project_messages(&records, &original, CONVERSATION)),
+                ("corrupt-session".to_owned(), 503)
+            );
+        }
+    }
+
+    #[test]
+    fn adopted_projection_checks_the_entire_saved_wire_prefix_block_and_tail() {
+        let original = sparse_messages();
+        let base = projection_records(&original, &span(CONVERSATION, 1, 9), "r0", None, "summary");
+        let saved = base["request:replacement-r0"]["messages"]
+            .as_array()
+            .unwrap();
+        let mut deviations = vec![Value::Null, json!({}), json!(&saved[..1])];
+        for (position, message) in [
+            (0, original[0].clone()),
+            (0, json!({"role": "system", "content": "changed prefix"})),
+            (
+                1,
+                json!({"role": "assistant", "content": format!("{NOTE}\n\nsummary")}),
+            ),
+            (1, json!({"role": "user", "content": "unmarked summary"})),
+            (1, json!({"role": "user", "content": NOTE})),
+            (
+                1,
+                json!({"role": "user", "content": format!("{NOTE}\n\nsummary"), "index": 1}),
+            ),
+            (1, json!({"role": "user", "content": 3})),
+            (2, original[6].clone()),
+            (2, json!({"role": "assistant", "content": "wrong tail"})),
+        ] {
+            let mut wrong = saved.clone();
+            wrong[position] = message;
+            deviations.push(json!(wrong));
+        }
+        let mut too_long = saved.clone();
+        too_long.push(saved[2].clone());
+        deviations.push(json!(too_long));
+        for messages in deviations {
+            let mut wrong = base.clone();
+            wrong.get_mut("request:replacement-r0").unwrap()["messages"] = messages;
+            assert_eq!(
+                failed(project_messages(&wrong, &original, CONVERSATION)),
+                ("corrupt-session".to_owned(), 503)
+            );
+        }
+    }
+
+    #[test]
+    fn all_adopted_ranges_must_be_valid_and_share_one_origin() {
+        let original = sparse_messages();
+        let base = projection_records(&original, &span(CONVERSATION, 1, 3), "r0", None, "summary");
+        let mut another_origin = base.clone();
+        another_origin.extend(projection_records(
+            &original,
+            &span(CONVERSATION, 6, 9),
+            "r1",
+            None,
+            "different origin",
+        ));
+        assert_eq!(
+            failed(project_messages(&another_origin, &original, CONVERSATION)),
+            ("corrupt-session".to_owned(), 503)
+        );
+        let mut broken_previous = base;
+        broken_previous.extend(projection_records(
+            &original,
+            &span(CONVERSATION, 1, 9),
+            "r1",
+            Some("r0"),
+            "latest",
+        ));
+        broken_previous.remove("request:summary-r0");
+        assert_eq!(
+            failed(project_messages(&broken_previous, &original, CONVERSATION)),
+            ("corrupt-session".to_owned(), 503),
+            "较晚采用不能掩盖较早采用的损坏"
+        );
+    }
+
+    #[test]
+    fn frozen_wire_prefixes_restore_exactly_the_original_span_and_included_tail() {
+        let mut original = sparse_messages();
+        original.push(tool(13, "running", "p2", "r2"));
+        let records =
+            projection_records(&original, &span(CONVERSATION, 1, 9), "r0", None, "summary");
+        let (projected, _) = project_messages(&records, &original, CONVERSATION).unwrap();
+        let wire = build_interactive_messages(&projected);
+        for (frozen_end, source_end) in [(0, 0), (1, 1), (2, 6), (3, 7), (4, 8)] {
+            assert_eq!(
+                source_messages(&records, &original, &wire[..frozen_end], CONVERSATION).unwrap(),
+                original[..source_end]
+            );
+        }
+        let mut wrong = wire.clone();
+        wrong[2]["toolCalls"][0]["callRef"] = json!("outside");
+        assert_eq!(
+            failed(source_messages(&records, &original, &wrong, CONVERSATION)),
+            ("corrupt-session".to_owned(), 503)
+        );
+        wrong = wire;
+        wrong.push(json!({"role": "user", "content": "outside"}));
+        assert_eq!(
+            failed(source_messages(&records, &original, &wrong, CONVERSATION)),
+            ("corrupt-session".to_owned(), 503)
+        );
+    }
+
+    #[test]
+    fn uncompressed_frozen_wire_prefixes_restore_raw_sources_without_text_detection() {
+        let mut original = sparse_messages();
+        original[1]["content"] = json!(format!("{NOTE}\n\nThis is an original input."));
+        let records = BTreeMap::new();
+        let wire = build_interactive_messages(&original);
+        for end in 0..=wire.len() {
+            assert_eq!(
+                source_messages(&records, &original, &wire[..end], CONVERSATION).unwrap(),
+                original[..end]
+            );
+        }
+        assert_eq!(
+            failed(source_messages(
+                &records,
+                &original,
+                &original[..1],
+                CONVERSATION
+            )),
+            ("corrupt-session".to_owned(), 503),
+            "调用方必须传入冻结 wire 消息"
+        );
+    }
+
+    #[test]
+    fn an_old_frozen_prefix_uses_its_preparation_records_even_when_later_blocks_match() {
+        let mut original = sparse_messages();
+        original[3] = assistant(6, "running", &[]);
+        let prepared_records = projection_records(
+            &original,
+            &span(CONVERSATION, 1, 3),
+            "r0",
+            None,
+            "same summary",
+        );
+        let (prepared, _) = project_messages(&prepared_records, &original, CONVERSATION).unwrap();
+        let frozen = build_interactive_messages(&prepared[..2]);
+        let mut latest_records = prepared_records.clone();
+        latest_records.extend(projection_records(
+            &original,
+            &span(CONVERSATION, 1, 9),
+            "r1",
+            Some("r0"),
+            "same summary",
+        ));
+        let (latest, _) = project_messages(&latest_records, &original, CONVERSATION).unwrap();
+        assert_eq!(prepared[1], latest[1], "摘要文本相同也不能选出采用版本");
+        assert_eq!(
+            source_messages(&prepared_records, &original, &frozen, CONVERSATION).unwrap(),
+            original[..3]
+        );
+        assert_eq!(
+            source_messages(&latest_records, &original, &frozen, CONVERSATION).unwrap(),
+            original[..6],
+            "来源由调用方固定的 records 决定"
+        );
+        let frozen_with_old_tail = build_interactive_messages(&prepared[..3]);
+        assert_eq!(
+            source_messages(
+                &prepared_records,
+                &original,
+                &frozen_with_old_tail,
+                CONVERSATION
+            )
+            .unwrap(),
+            original[..4]
+        );
+        assert_eq!(
+            failed(source_messages(
+                &latest_records,
+                &original,
+                &frozen_with_old_tail,
+                CONVERSATION
+            )),
+            ("corrupt-session".to_owned(), 503)
+        );
+    }
+
+    #[test]
+    fn sparse_rolling_summary_uses_the_adopted_block_and_new_raw_within_its_budget() {
+        let mut original = sparse_messages();
+        original[2]["content"] = json!("long historical evidence ".repeat(10_000));
+        let before = span(CONVERSATION, 1, 3);
+        let selected = span(CONVERSATION, 1, 9);
+        let records = projection_records(&original, &before, "r0", None, "concise adopted summary");
+        let (projected, _) = project_messages(&records, &original, CONVERSATION).unwrap();
+        let snapshot = (original.clone(), records.clone(), projected.clone());
+        let payload =
+            summary_input_for_range(&original, CONVERSATION, &selected, Some(&projected)).unwrap();
+        let (header, body) = payload["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .split_once('\n')
+            .unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert!(header.contains("1..8 of c1"));
+        assert_eq!(
+            body["messages"],
+            json!([projected[1], original[3], original[4], original[5]])
+        );
+        let references = summary_references(&original, CONVERSATION, &selected).unwrap();
+        assert_eq!(body["references"], json!(references));
+        assert!(
+            references.contains("message:c1:2"),
+            "被旧摘要替换的原消息仍是本次引用来源"
+        );
+        assert!(!body.to_string().contains("long historical evidence"));
+        assert!(!body.to_string().contains("message:c1:12"));
+        let raw = summary_input(&original, CONVERSATION, &selected).unwrap();
+        assert_eq!(
+            summary_input_for_range(&original, CONVERSATION, &selected, None).unwrap(),
+            raw
+        );
+        let estimate = crate::llm::chat_completions::estimate_input_tokens(&payload) as u64;
+        let budget = estimate + 1;
+        assert!(fits(estimate, budget));
+        assert!(!fits(
+            crate::llm::chat_completions::estimate_input_tokens(&raw) as u64,
+            budget
+        ));
+        assert_eq!((original, records, projected), snapshot);
     }
 
     #[test]
@@ -1360,8 +2199,8 @@ mod tests {
     #[test]
     fn a_rolling_replay_requires_the_same_origin_and_a_later_end() {
         let mut messages = messages();
-        messages.push(tool("t3", "p2", "r2"));
-        let span = select(&messages, &with_t3_closed(), 1, None)
+        messages.push(tool(8, "t3", "p2", "r2"));
+        let span = select(&messages, &with_t3_step_closed(), 1, None)
             .unwrap()
             .unwrap();
         let extended = new_compaction("r1", "s1", &span, Some("r0"), None);

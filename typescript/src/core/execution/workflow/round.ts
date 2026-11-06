@@ -20,20 +20,30 @@ import { END_FEEDBACK } from '../../tool/end.js';
 import { cancelledAttempt, dispatchAttempt } from '../dispatch.js';
 import type { Investigation } from './investigation.js';
 import { appendChange } from './investigation.js';
+import { compactBeforeDispatch } from '../compaction.js';
+import type { FrozenAnswer } from '../compaction.js';
 import type { WorkflowPort } from './port.js';
 
-/** Freeze and persist the investigation's next request over its whole history.
+/** Freeze one authorized fixed History projection and compact before dispatch.
 
     Every round of an investigation is its main answer, sampled in the
     investigation's own conversation and turn but owned by the admitted input
     that started it. */
-function freeze(port: WorkflowPort, carrier: Investigation): { requestRef: string; record: FrozenRequest } {
-  const messages = buildInteractiveMessages(carrier.messages);
+function freeze(port: WorkflowPort, carrier: Investigation): FrozenAnswer | null | Promise<FrozenAnswer | null> {
+  const history = port.readContext(carrier.conversation.key);
+  if (port.settled() || port.signal.aborted) return null;
+  const messages = buildInteractiveMessages(history.messages);
   const config = carrier.binding.configuration;
   const attribution = requestAttribution(port.channel.kind, 'answer', port.requestId, carrier.conversation);
   const frozen = buildRequest(config, carrier.binding.model, messages, attribution, carrier.modelTools);
+  if (port.settled() || port.signal.aborted) return null;
   port.persistRequest(frozen.ref, frozen.record);
-  return { requestRef: frozen.ref, record: frozen.record };
+  return compactBeforeDispatch({
+    model: carrier.binding.model, provider: carrier.binding.provider, protocol: port.protocol, signal: port.signal, deadlineAt: port.deadline(),
+    settled: () => port.settled(), check: () => port.check('execute'), secret: () => port.secretFor(carrier.binding),
+    recordAttempt: (ref, attempt) => port.recordSummaryAttempt(ref, attempt),
+    append: changes => port.appendContext(changes),
+  }, history, { requestRef: frozen.ref, record: frozen.record });
 }
 
 /** Send one frozen request once; null means this investigation round is over.
@@ -128,7 +138,9 @@ export async function runRound(port: WorkflowPort, carrier: Investigation, chain
     return false;
   }
   chargeModelCall(port, carrier);
-  const frozen = freeze(port, carrier);
+  const prepared = freeze(port, carrier);
+  const frozen = prepared instanceof Promise ? await prepared : prepared;
+  if (frozen === null) return false;
   const result = await send(port, carrier, frozen);
   if (result === null) return false;
   if ((result.toolCalls?.length ?? 0) === 0) {

@@ -9,12 +9,14 @@ const INTEGER_LIMIT = 2 ** 53 - 1;
 
 export type Sampling = { maxOutputTokens?: number };
 
-/** Execution limits of one accepted input; `timeoutMs` starts at submit.
+/** Channel limits; `timeoutMs` starts at acceptance.
 
     `maxToolCalls` bounds one turn's tool calls, `maxModelCalls` bounds the
-    model rounds of one investigation; each channel kind passes the keys it
-    consumes, so a kind that declares another one is rejected. */
-export type Limits = { timeoutMs?: number; maxToolCalls?: number; maxModelCalls?: number };
+    model rounds of one investigation, and interactive `maxQueuedInputs`
+    bounds inputs not yet included in a turn. `maxConcurrentTools` declares
+    the bounded concurrency for one tool batch. Each channel kind passes the
+    keys it consumes, so a kind that declares another one is rejected. */
+export type Limits = { timeoutMs?: number; maxToolCalls?: number; maxModelCalls?: number; maxQueuedInputs?: number; maxConcurrentTools?: number };
 
 /** Read one positive safe integer, or undefined when it is not declared. */
 function positiveInteger(value: unknown, code: string): number | undefined {
@@ -34,12 +36,14 @@ export function readSampling(value: unknown): Sampling {
   return limit === undefined ? {} : { maxOutputTokens: limit };
 }
 
-/** Freeze the declared execution limits; the deadline starts at submit.
+/** Freeze the declared limits; the deadline starts at submit.
 
     Each channel kind passes the limit keys it consumes: generation declares
-    only `timeoutMs`, an interactive conversation adds `maxToolCalls`, and a
-    loop adds `maxModelCalls` per investigation. Any other key is rejected
-    with `invalid-limits`. */
+    only `timeoutMs`; interactive adds `maxToolCalls`, `maxQueuedInputs` and
+    `maxConcurrentTools`; workflow adds its investigation budgets and
+    `maxConcurrentTools`; loop adds its round deadline and investigation
+    budgets plus `maxConcurrentTools`. Any other key is rejected with
+    `invalid-limits`. */
 export function readLimits(value: unknown, allowed: readonly string[]): Limits {
   if (value === undefined) return {};
   if (!isJsonObject(value)) throw new ServiceError('invalid-limits');
@@ -47,9 +51,13 @@ export function readLimits(value: unknown, allowed: readonly string[]): Limits {
   const timeout = positiveInteger(value.timeoutMs, 'invalid-limits');
   const toolCalls = positiveInteger(value.maxToolCalls, 'invalid-limits');
   const modelCalls = positiveInteger(value.maxModelCalls, 'invalid-limits');
+  const queuedInputs = positiveInteger(value.maxQueuedInputs, 'invalid-limits');
+  const concurrentTools = positiveInteger(value.maxConcurrentTools, 'invalid-limits');
   return {
     ...(timeout === undefined ? {} : { timeoutMs: timeout }),
     ...(toolCalls === undefined ? {} : { maxToolCalls: toolCalls }),
     ...(modelCalls === undefined ? {} : { maxModelCalls: modelCalls }),
+    ...(queuedInputs === undefined ? {} : { maxQueuedInputs: queuedInputs }),
+    ...(concurrentTools === undefined ? {} : { maxConcurrentTools: concurrentTools }),
   };
 }

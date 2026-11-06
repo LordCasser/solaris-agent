@@ -61,11 +61,15 @@ workflow 调查配置需定义结束候选 schema；SDK 自动提供本机 `end`
 
 调查正常输出文本但漏调 end 时，SDK 保存原回答并追加固定运行时反馈，在原调查、期限和模型调用额度内继续纠正。持续遗漏仍会耗尽原预算；已有工具结果不会因纠正或进程恢复而重新执行，已提交终态不会被复活。
 
-interactive/workflow 的 timeline 在同一 session 文件保留冻结分支，新分支共享安全截点历史；rewind 只准备状态，interactive 随后接纳新输入，workflow 走显式 continuation。SDK 的新接纳和取消可显式指定 branchId，省略时捕获 current 并在最终提交前复核；旧 requestId 返回原输入，消息页使用固定 branch/head/物理上界的不透明游标。S3 已完成三语言的当前分支视图、控制与目标材料授权，整体复验、分发消费及 Opus/Qwen/DeepSeek 独立审查均已通过，证据与覆盖边界见[验收矩阵](docs/implementation-matrix.md)。Python 已有压缩执行链；Rust/TypeScript 的压缩执行仍是独立缺口。现有内部日志不作自动迁移，旧数据卷离线保留。
+interactive/workflow 的 timeline 在同一 session 文件保留冻结分支，新分支共享安全截点历史；rewind 只准备状态，interactive 随后接纳新输入，workflow 走显式 continuation。SDK 的新接纳和取消可显式指定 branchId，省略时捕获 current 并在最终提交前复核；旧 requestId 返回原输入，消息页使用固定 branch/head/物理上界的不透明游标。S3 已完成三语言的当前分支视图、控制与目标材料授权，整体复验、分发消费及 Opus/Qwen/DeepSeek 独立审查均已通过，证据与覆盖边界见[验收矩阵](docs/implementation-matrix.md)。S4 已完成三语言闭合 step 的阻塞压缩及冻结来源链：同一running调查里的早先工具轮可被摘要，公开历史与旧请求保留原文；三语言全量、实际wheel/tarball/crate源码外消费及独立审查均已通过，范围与未交付项见同一矩阵。现有内部日志不作自动迁移，旧数据卷离线保留。
+
+interactive 可用 `limits.maxQueuedInputs` 限制尚未纳入 turn 的输入数量，省略时不限；满队列普通接纳或 preserve 打断返回 `queue-full/429`，discard 打断可在同批释放旧队列后接纳新输入。三语言的 requestId 与 rewind operationId 均保留完整的 1–128 字符公开身份范围，内部记录前缀不消耗该额度。
 
 当前原生生命周期包括创建或惰性冷开、显式 recover、持久停止、会话关闭和数据卷独占锁。公开消息读取与 workflow 定点工具事实读取已接线；activity/facts/usage 的纯投影、观察流与 HTTP 适配须按各语言实现状态区分，不能将目标服务 API 当作 SDK 已交付入口。工具参数与大证据使用不可变附件引用，授权复核使用原 prepared 快照；验收状态见[矩阵](docs/implementation-matrix.md)。
 
-steer、手动或提前压缩、权限模型分类、并行工具批次、load_skill/preloadSkills、额外内置协议、通用 hook、跨 session report 和 feedback 尚未交付；事务化 interruptAndSend 已在 S2 实现，S3 为其补充分支绑定。[服务 API](docs/design/service/02-api.md)记录应用适配层的共同目标。
+S6 已完成三语言普通工具批的显式有界并行：interactive、workflow 和 loop 的宿主声明 `limits.maxConcurrentTools`（Rust 为 `max_concurrent_tools`），省略为1，随原 session 快照固定；普通工具按固定组重叠外部等待，系统调用仍为串行边界，回执保持模型原序。授权未知、提交拒绝、取消、关闭、原期限与显式恢复已通过真实入口验收；全量、实际包消费和独立审查记录见[实施矩阵](docs/implementation-matrix.md)。S5/S7仍未实施。
+
+steer、手动或提前压缩、权限模型分类、load_skill/preloadSkills、额外内置协议、通用 hook、跨 session report 和 feedback 尚未交付；事务化 interruptAndSend 已在 S2 实现，S3 为其补充分支绑定。[服务 API](docs/design/service/02-api.md)记录应用适配层的共同目标。
 
 本地验证使用 npm tarball、Python wheel/sdist 与 Rust crate；[SDK 验证与打包流程](docs/development.md#sdk-包消费与发布检查)说明独立安装、版本/schema 检查和 CI 产物。实际 registry 地址、访问权限及许可证由项目发布配置确定，本地打包不构成正式发布。
 

@@ -7,7 +7,7 @@ from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
 from . import history
-from .admission import _validate
+from .admission import _lookup_submission, _validate
 from .submission import Submission
 
 
@@ -68,15 +68,14 @@ def _stage(session, request_id, location):
 
 def continue_workflow(session, *, request_id, branch_id) -> Submission:
     """Stage, append, mirror, register and wake without yielding control."""
-    existing = (session._submissions.get(request_id)
-                if isinstance(request_id, str) else None)
+    existing = _lookup_submission(session, request_id)
     if existing is not None:
         session.check("read")
         return existing
     delivered = inbox.deliver(
         inbox.NEXT_TURN, locate=lambda: _locate(session, branch_id),
         accept=lambda location: _stage(session, request_id, location))
-    existing = session._submissions.get(request_id)
+    existing = _lookup_submission(session, request_id)
     if existing is not None:
         session.check("read")
         return existing

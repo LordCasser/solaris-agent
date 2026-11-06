@@ -7,11 +7,13 @@
 //! 执行链。它们共享同一段请求冻结与派发逻辑:channel 差异只在消息来源、采样
 //! 身份与采用方式,不在模型交互本身。策略不持有会话事实,提交边界仍在 session。
 
+mod compaction;
 mod generation;
 mod interactive;
 mod r#loop;
 mod workflow;
 
+pub(crate) use compaction::compact_before_dispatch;
 pub(crate) use generation::run_generation;
 pub(crate) use interactive::run_turn;
 pub(crate) use r#loop::run_loop;
@@ -132,7 +134,7 @@ pub(crate) fn prepare(
     Ok((reference, request, secret))
 }
 
-/// 发送一个已冻结请求,并以本输入的协作取消作为另一个等待点。
+/// 用冻结输出上限检查严格输入预算后发送一次,并以协作取消作为另一个等待点。
 pub(crate) async fn dispatch(
     session: &Session,
     sampling: Sampling<'_>,
@@ -141,6 +143,16 @@ pub(crate) async fn dispatch(
     secret: &str,
     deadline: Option<&str>,
 ) -> Result<Dispatch> {
+    if let Some(window) = sampling.entry["contextTokens"].as_u64() {
+        let output = request["maxOutputTokens"].as_u64().unwrap_or_default();
+        let estimate = crate::llm::chat_completions::estimate_input_tokens(request) as u64;
+        if window
+            .checked_sub(output)
+            .is_none_or(|budget| estimate >= budget)
+        {
+            return Err(Error::new("context-budget", 400));
+        }
+    }
     let attempt = run_attempt(
         session.protocol().as_ref(),
         sampling.provider,

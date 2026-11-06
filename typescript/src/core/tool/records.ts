@@ -13,11 +13,11 @@ export type CallEvidence =
   | { value: unknown }
   | { artifactRef: string; bytes: number };
 
-/** One tool call's persisted terminal facts; written once, with its receipt.
+/** One tool call's persisted dispatch facts and eventual terminal receipt.
 
-    `running` is the admitted state of one coordination wait: the record
-    persists before the call suspends and is replaced by its terminal when
-    the wait returns.
+    `running` represents an admitted coordination wait, a serial unsafe
+    dispatch, or a parallel declaration. For the latter, `dispatchStarted`
+    distinguishes unstarted positions from groups whose outcome may be unknown.
 
     `rawArguments` is the model's original string, or its `argumentsRef`
     marker when the serialized text outgrew the inline bound; `prepared` is
@@ -29,6 +29,8 @@ export type CallRecord = {
   rawArguments: string;
   prepared: unknown;
   status: 'running' | 'succeeded' | 'failed' | 'not-executed';
+  /** Private S6 declaration marker: false means this call was never dispatched. */
+  dispatchStarted?: boolean;
   evidence?: CallEvidence;
   error?: { code: string; message?: string; details?: Record<string, unknown> };
   turnId: string;
@@ -62,6 +64,7 @@ export function parseCall(callRef: string, value: unknown): CallRecord {
   if (!isJsonObject(value) || value.callRef !== callRef) throw corrupt();
   if (typeof value.name !== 'string' || typeof value.rawArguments !== 'string') throw corrupt();
   if (typeof value.status !== 'string' || !CALL_STATUSES.includes(value.status)) throw corrupt();
+  if (value.dispatchStarted !== undefined && typeof value.dispatchStarted !== 'boolean') throw corrupt();
   if (typeof value.turnId !== 'string' || typeof value.requestId !== 'string') throw corrupt();
   return value as CallRecord;
 }
@@ -75,6 +78,19 @@ export function loadCalls(records: ReadonlyMap<string, unknown>): Map<string, Ca
     calls.set(record.callRef, record);
   }
   return calls;
+}
+
+/** Count each admitted call identity once for its original conversation turn.
+
+    The journal map already folds running/terminal replacements of one callRef.
+    Every admitted position counts, including system, invalid and unstarted
+    calls; other turns and descendant conversations retain their own quotas. */
+export function countTurnCalls(records: ReadonlyMap<string, unknown>, turnId: string): number {
+  let used = 0;
+  for (const [id, value] of records) {
+    if (id.startsWith('call:') && isJsonObject(value) && value.turnId === turnId) used += 1;
+  }
+  return used;
 }
 
 /** Whether one batch's calls were already closed by another batch.

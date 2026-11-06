@@ -10,7 +10,7 @@ records 是持久记录的语义规则族:归属与绑定解析、校验、timel
 
 ## 当前能力
 
-F6 起承载第一份跨模块记录语义:**workflow 检查点记录**([checkpoint.ts](checkpoint.ts));F8 增加 **loop 调度记录**([loop.ts](loop.ts));F9-1 增加 **timeline 分支记录与派生索引**([timeline.ts](timeline.ts));A13-TS1 增加 **attempt 键身份**([attempt.ts](attempt.ts))。
+F6 起承载第一份跨模块记录语义:**workflow 检查点记录**([checkpoint.ts](checkpoint.ts));F8 增加 **loop 调度记录**([loop.ts](loop.ts));F9-1 增加 **timeline 分支记录与派生索引**([timeline.ts](timeline.ts));A13-TS1 增加 **attempt 键身份**([attempt.ts](attempt.ts));S4 增加 **answer step 闭合前缀**([closure.ts](closure.ts))。
 
 - **检查点形状**:`workflow` 记录 `{state, saved, investigations, requests, revision, scope?}`,其中 `saved[顺序键]` 是阶段结果、`investigations[key]` 是 `{conversationKey, status: active|completed|failed, candidate?|code?}`、`requests[key]` 是 `{status:'completed', text}`、`revision` 每次提交递增。continuation 克隆固定截点的 state/saved/maps/revision 并分配新 scope;同一 journal id 覆盖式追加,恢复从所选分支版本取锚。loop 轮记录额外携带 `round`(轮序,正整数)与 `schedule`(`{source, scheduledAt, deadlineAt?}`,由服务写入的可信调度事实),普通 workflow 两者都没有。
 - **调查记录键的 scope**:`investigationKey(key, scope)` 给调查 conversation 记录 id 加 scope 前缀——普通 root workflow 为 `conversation:investigation:<key>`,loop 第 n 轮为 `conversation:investigation:r<n>:<key>`,显式 continuation 为 `conversation:investigation:<UUID>:<key>`。checkpoint 可选 `scope` 必须是现有 UUID helper 的短 UUID,`scopeOf(record)` 优先返回它,否则按 loop round 或空 scope;`scopedKey` 反向取出 stable key。检查点 map 键仍是 stable key,继承 investigation 条目保留原 conversationKey,只有新建/重试的调查使用新 scope,不覆盖祖先身份。
@@ -37,11 +37,18 @@ F6 起承载第一份跨模块记录语义:**workflow 检查点记录**([checkpo
 - **混键身份裁决**:同一 `(requestRef, number)` 同时出现旧键与新键(代码版本切换时恰有在途 attempt)时,新键为准;旧 pending 视为被取代、不计入聚合;两条终态且值不同 → corrupt-session,不静默择一。`uniqueAttemptForms` 是 usage/activity 共用的唯一裁决入口,同一身份只计一次。
 - 本模块只拥有**键身份**,不校验 attempt 记录字段:记录形状与构造仍在 [core/model](../core/model/README.md) 并携带 `usage`/`finalFields`(A13),重放侧只按 `status==='pending'` 读它(收尾弃流),计量事实的形状判据仍由 [core/surface/usage.ts](../core/surface/README.md) 的读取边界 `checkedAttempt` 承担(越界确认 corrupt-session 503)。
 
+### Answer step 闭合前缀(`closure.ts`,S4)
+
+`closedStepEnds(records, conversationKey, messages)` 只读同一固定分支快照的 Map 与已校验、按物理 index 排序的原始消息,返回闭合前缀的物理排他结束位置。records 保留物理首插序;扫描时按 turn 关联该 conversation 最近的 answer 与随后 assistant。主对话消息键为 `message:<index>`,调查/child 从原记录的 conversationId 取 `message:<conversationId>:<index>`。无 assistant 的请求不造 step,summary/ask 不覆盖归属,replaces 只归原请求族。
+
+请求族任一有效 attempt pending 即开放,新旧键复用 `attempt.ts` 的身份裁决;其它族、后续 step 或其它 conversation pending 不重开早 step。工具只按同 turnId/callRef 配对,provider id 留在 assistant 的 toolCalls.id,回执不增 callId;错 turn/ref 或重复回执为 corrupt-session,缺回执则保持开放。无工具结束于 assistant.index+1,工具批结束于最后匹配回执.index+1;无 answer 归属或开放工具批阻止越过它选后续切点,稀疏 index 不重编号。函数不依赖 core,不做 I/O、授权或提交,不创建 StepRecord 或持久闭合账本。context 的选区与 execution 的压缩触发不由本模块承担,见 [S4 设计](../../../openspec/changes/rewrite-native-sdks/design-s4-closure.md)。
+
 其余记录形状仍就近维护:[core/conversation](../core/conversation/README.md) 承担 interactive conversation/turn/消息(含工具调用与回执),调查 conversation 记录由 [core/execution/workflow](../core/execution/workflow/README.md) 定义,queue/input 记录由 [session](../session/README.md) 承担,compaction 记录(闭合选区+摘要+引用,含重放校验 `checkedCompactions`)由 [core/context/compaction.ts](../core/context/compaction.ts) 定义(F10-1)。
 
 ## 文件
 
 - `attempt.ts`:attempt 的 journal 键身份——`ATTEMPT_PREFIX`、`AttemptKey`/`IdentifiedAttempt` 类型、唯一构造点 `attemptKey(requestRef, number)`、不抛错的 `parseAttemptKey(id)`(最后一个 `:` 分离;旧无后缀键的序数为 null),以及 usage/activity 共用的混键裁决 `uniqueAttemptForms`(新键优先、被取代的 pending 不计、终态分歧 corrupt-session)。不校验记录字段。
+- `closure.ts`:固定快照的 answer step 闭合前缀解释。`ClosureMessage` 只声明所需物理消息字段;`closedStepEnds` 按 records 首插序关联逐 turn 的 answer 请求族与 assistant,复用 attempt 身份裁决并严格按 turn/callRef 配对工具,返回不越过开放决策的物理结束位置。不依赖 core、不持状态、不做 I/O。
 - `checkpoint.ts`:workflow 检查点与 loop 轮次检查点的 journal 键、形状(`WorkflowRecord`/`RoundSchedule`/`InvestigationEntry`/`RequestEntry`)、revision 助手、调查记录 scope(`INVESTIGATION_PREFIX`/`investigationKey`/`scopeOf`/`scopedKey`)、稳定 key 校验与重放校验(`checkedRecord`)。
 - `loop.ts`:loop 调度记录的 journal 键(`LOOP_KEY`)、保留前缀(`REQUEST_PREFIX`)、形状(`LoopRecord`)、固定时点算术(`point`/`passedPoint`/`nextAfter`/`later`/`requestId`)、调度修订助手(`firstRecord`/`admitted`/`settled`/`stopped`/`blocked`)与重放校验(`checkedLoop`)。
 - `timeline.ts`:timeline 分支记录的 journal 键(`NODE_PREFIX`/`BRANCH_PREFIX`/`POINT_PREFIX`/`CURRENT_KEY`)、形状(`TimelineNode`/`TimelineBranch`/`TimelinePoint`/`CurrentMarker`/`PointKind`)、构造器与修订助手(`newNode`/`newBranch`/`withHead`/`freeze`/`newPoint`/`newCurrent`/`pointKind`)、派生索引类型(`TimelineIndex`/`VisibleRange`)、重放校验(`checkedTimeline`)、派生索引(`chain`/`visible`)与分叉边界纯判定(`OpenWork`/`hasOpenWork`/`safePoint`)。

@@ -209,6 +209,7 @@ fn server(
         timeout_ms: None,
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         initial: counts.initial(initial_gate),
         advance: counts.advance(hold),
         read_output: None,

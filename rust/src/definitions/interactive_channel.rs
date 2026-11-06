@@ -2,14 +2,15 @@
 
 use super::delegation::{Delegation, define_delegation};
 use super::generation_channel::valid_name;
-use super::provider::{SAFE_INTEGER, split_model};
+use super::provider::{SAFE_INTEGER, split_model, valid_max_concurrent_tools};
 use crate::errors::{Error, Result};
 
 /// 一个主 conversation 的部署声明。
 ///
 /// `instructions` 冻结进 conversation 的持久前缀消息;`timeout_ms` 从每条输入
 /// 自身的接纳起算,`max_queued_inputs` 声明 followUp 队列容量(缺省不限),
-/// `max_tool_calls` 声明一个 turn 的工具调用预算(缺省不限),`tools` 声明本
+/// `max_tool_calls` 声明一个 turn 的工具调用预算(缺省不限),
+/// `max_concurrent_tools` 声明同一工具批的并发上限(缺省按 1),`tools` 声明本
 /// channel 的用户工具上限(装配时与 server 级注册求交),`delegation` 声明
 /// 受监督 child 目标与递归上限(缺省不启用委派系统工具)。
 #[derive(Clone, Debug, Default)]
@@ -27,6 +28,8 @@ pub struct InteractiveChannel {
     pub max_queued_inputs: Option<u64>,
     /// 一个 turn 内的工具调用上限;缺省不限。
     pub max_tool_calls: Option<u64>,
+    /// 一个普通工具批的并发上限;缺省时有效值为 1。
+    pub max_concurrent_tools: Option<u64>,
     /// 本 channel 的用户工具名上限;`None` 表示不启用任何用户工具。
     pub tools: Option<Vec<String>>,
     /// 委派声明;`None` 表示本 channel 不暴露 conversation_* 系统工具。
@@ -54,6 +57,7 @@ pub fn define_interactive_channel(channel: InteractiveChannel) -> Result<Interac
     if !valid_limit(channel.timeout_ms)
         || !valid_limit(channel.max_queued_inputs)
         || !valid_limit(channel.max_tool_calls)
+        || !valid_max_concurrent_tools(channel.max_concurrent_tools)
     {
         return Err(Error::new("invalid-limits", 400));
     }

@@ -51,6 +51,12 @@
 
 服务 SHALL 在一次持久提交内完成原分支冻结、新分支起点、当前标记及 rewind 回执，提交确认后才发布 surface。operationId 在 session 内唯一并绑定 pointId 与 expectedHead；相同 ID 和相同参数 SHALL 在当前授权成立时返回原回执，不再次切换，相同 ID 不同参数 SHALL 冲突。两个不同操作竞争同一 expectedHead，至多一个成功。
 
+operationId SHALL 与 requestId 使用相同的身份格式：1–128 个 ASCII 字符，首字符为字母或数字，后续允许字母、数字、`_`、`.`、`:`、`-`，即 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`；非法值 SHALL 在控制入口返回 `invalid-request-id`/400，且不追加事实、不发布新分支或回执。内部回执键前缀不得缩短该范围。该格式只约束身份编码，客户端仍不得从其内容推断路径。
+
+#### Scenario: 操作身份边界与冷重试
+- **WHEN** 调用方用合法的 128 字符 operationId 完成 rewind 后冷重开，以原 ID 和相同 pointId/expectedHead 重试，或以 129 字符、空串或不符合字符格式的新 ID 操作
+- **THEN** 原 ID 在当前 rewind/read 权成立后返回原回执，不再次切换；非法 ID 返回 invalid-request-id/400 且零事实发布
+
 #### Scenario: 回执丢失后当前分支已经推进
 - **WHEN** 创建 B 的完整提交已保存，B 已推进或已切到 C，调用方重试原 operationId 和参数
 - **THEN** 返回原 B 的回执，不新建分支、不回退 B 的 head、不切走 C；回执表示原提交结果而非此刻 current

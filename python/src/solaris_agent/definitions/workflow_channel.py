@@ -12,10 +12,12 @@ class WorkflowChannel:
     """Deployment declaration of one program-driven workflow channel.
 
     `limits.maxModelCalls` bounds the model rounds of one investigation and
-    `limits.maxToolCalls` bounds its tool calls; both are optional and a
-    workflow declaring neither stays unbounded until the program finishes or
-    the host stops the session. `delegation` declares the supervised child
-    targets the channel's investigations may create through the
+    `limits.maxToolCalls` bounds its tool calls, while
+    `limits.maxConcurrentTools` declares the per-conversation batch ceiling
+    (default 1). The budgets are optional and a workflow declaring neither
+    stays unbounded until the program finishes or the host stops the session.
+    `delegation` declares supervised child targets the channel's investigations
+    may create through the
     conversation_create system tool.
     """
 
@@ -33,14 +35,14 @@ class WorkflowChannel:
 
 
 def _limits(limits) -> dict:
-    """Freeze the declared investigation budgets: model rounds and tool calls.
+    """Freeze investigation budgets and the tool-batch concurrency ceiling.
 
     The correction loop that feeds a missing `end` back to the model and the
     loop where `end` is never allowed both stay bounded only if a ceiling
     exists, so a declared budget is what makes the contract's "耗尽额度"
     reachable instead of an unbounded model call loop.
     """
-    allowed = {"maxModelCalls", "maxToolCalls"}
+    allowed = {"maxModelCalls", "maxToolCalls", "maxConcurrentTools"}
     if limits is None:
         return {}
     if not isinstance(limits, dict) or set(limits) - allowed:
@@ -74,7 +76,7 @@ def define_workflow_channel(*, name, version, execute, initial, advance,
     drives one phase per invocation through the WorkflowContext handle, and
     the optional `read_output` validates the finished output against the
     state before the input completes. `limits` optionally bounds each
-    investigation's model rounds and tool calls.
+    investigation's model rounds and tool calls, and its tool-batch concurrency.
     """
     if not isinstance(name, str) or _NAME.fullmatch(name) is None:
         raise ServiceError("invalid-channel-id")

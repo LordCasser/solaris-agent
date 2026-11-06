@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use super::context::invalid;
 use crate::core::context::{build_interactive_messages, init_message};
 use crate::core::conversation::{append_messages, closed_turn, delegation, message_id, new_turn};
-use crate::core::execution::{Carrier, Dispatch, attribution, dispatch, prepare, stop_text};
+use crate::core::execution::{
+    Carrier, Dispatch, attribution, compact_before_dispatch, dispatch, prepare, stop_text,
+};
 use crate::core::model::{
     Purpose, Sampling, failed_attempt, pending_attempt, started_at, succeeded_attempt,
 };
@@ -366,7 +368,8 @@ async fn round(
     batch: &Batch<'_>,
     deadline: Option<&str>,
 ) -> Result<Flow> {
-    let history = build_interactive_messages(&session.investigation_history(&carrier.record)?);
+    let history = session.history_context(carrier.target())?;
+    let messages = build_interactive_messages(&history.messages);
     let sampling = carrier.sampling();
     let attribution = attribution(
         session,
@@ -374,8 +377,20 @@ async fn round(
         &submission.request_id,
         Purpose::Answer,
     );
-    let (reference, request, secret) =
-        prepare(session, sampling, &history, specs, attribution, deadline)?;
+    let frozen = prepare(session, sampling, &messages, specs, attribution, deadline)?;
+    let Some((reference, request, secret)) = compact_before_dispatch(
+        session,
+        submission,
+        carrier.target(),
+        sampling,
+        &history,
+        frozen,
+        deadline,
+    )
+    .await?
+    else {
+        return Ok(Flow::Stopped);
+    };
     // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
     let pending = pending_attempt();
     if !session.record_attempt(&submission.request_id, &reference, &pending)? {

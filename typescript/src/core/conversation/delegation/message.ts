@@ -12,6 +12,7 @@ import { now } from '../../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation.js';
 import { messageChange } from '../conversation.js';
 import { claim, deliver } from '../inbox.js';
+import { buildInteractiveMessages } from '../../context/messages.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import type { FrozenRequest } from '../../model/request.js';
 import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../model/attempt.js';
@@ -127,8 +128,10 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
   if (typeof conversationId !== 'string') throw new ServiceError('invalid-arguments');
   const target = requireSameTree(state, caller, conversationId, false);
   requireMaterialRead(state);
+  const closed = closedHistory(target.history());
+  const prepared = state.port.readContext(target.key, closed[closed.length - 1].index);
   const messages: ModelMessage[] = [
-    ...closedHistory(target.history()).map(message => ({ role: message.role, content: message.content }) as ModelMessage),
+    ...buildInteractiveMessages(prepared.messages),
     { role: 'system', content: ASK_INSTRUCTION },
     { role: 'user', content },
   ];
@@ -139,6 +142,7 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
     ...(origin.child === undefined ? {} : { parent: origin.child.record.parent }),
   });
   const frozen = buildRequest(target.source.configuration, target.source.model, messages, attribution);
+  frozen.record.historyUntilCommit = prepared.untilCommit;
   state.commit([{ id: `request:${frozen.ref}`, value: frozen.record }]);
   state.port.check('execute');
   const secret = state.port.secretFor(target.source.provider);

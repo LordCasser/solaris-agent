@@ -7,7 +7,8 @@ from .workflow_channel import _execute
 
 __all__ = ["LoopChannel", "define_loop_channel"]
 
-_ROUND_LIMITS = {"timeoutMs", "maxModelCalls", "maxToolCalls"}
+_ROUND_LIMITS = {"timeoutMs", "maxModelCalls", "maxToolCalls",
+                 "maxConcurrentTools"}
 
 
 class LoopChannel:
@@ -39,8 +40,10 @@ def _round_limits(limits) -> dict:
     """Freeze the declared round budgets.
 
     `timeoutMs` bounds one round from its admission; `maxModelCalls` and
-    `maxToolCalls` bound one round's investigations. Queueing, interruption,
-    or manual compaction declarations belong to other channels and are
+    `maxToolCalls` bound one round's investigations; `maxConcurrentTools`
+    declares the per-conversation batch ceiling (default 1). Queueing,
+    interruption, or manual compaction declarations belong to other channels
+    and are
     rejected here instead of silently ignored.
     """
     if limits is None:

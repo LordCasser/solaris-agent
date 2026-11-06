@@ -1,7 +1,7 @@
 """Delegation system tools: argument checks, authorization, and dispatch."""
 
 from ....errors import ServiceError
-from ...tool import arguments, dispatch
+from ...tool import arguments, dispatch, receipt
 from . import cancel_child, child, message, observe, receipts
 from .specs import ALL
 
@@ -29,6 +29,16 @@ async def run_tool(carrier, record, call) -> None:
         prepared = arguments.prepare(call["arguments"], spec["parameters"])
         if set(prepared) - set(spec["parameters"].get("properties", {})):
             raise ServiceError("invalid-arguments")
+        # Observe owns its wait admission: entering this generic route does
+        # not mean wait=true, that targets exist, or that the wait may block.
+        existing = carrier._calls.get(call["callRef"])
+        if existing is not None and existing.get("dispatchStarted") is False:
+            if session.input_settled(record["requestId"]):
+                receipts.reject(carrier, record, call,
+                                session.settled_code(record["requestId"]))
+                return
+            if call["name"] != "conversation_observe":
+                receipt.open_running(carrier, call, record, prepared)
         value = await _dispatch(session, carrier, record, call, prepared, staged)
     except ServiceError as error:
         if error.code in _PASSTHROUGH:

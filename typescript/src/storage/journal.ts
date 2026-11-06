@@ -6,7 +6,7 @@ import { isJsonObject } from '../util/json.js';
 
 export const MAX_RECORD_BYTES = 1024 * 1024;
 
-const VALID_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const VALID_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
 
 export type Change = { id: string; value: unknown };
 

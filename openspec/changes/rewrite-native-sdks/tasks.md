@@ -2,6 +2,89 @@
 
 按 proposal 特性队列推进;每项含三语言子项,Python 先行。
 
+## S6 有界普通工具批并行（2026-11-05，已验收）
+
+用户明确要求先实施S6；S5/S7保持未实施。共同合同在tool-conversations定义显式有界并行，设计与模块责任见[工具批并行](design-s6-tools.md)。首次正式发布前包/schema仍0.1.0；本次没有发布、提交、迁移旧卷或改变工作区既有改动。
+
+- [x] declarations：interactive/workflow/loop宿主limits.maxConcurrentTools正安全整数、缺省1、generation拒绝，session原快照固定，child沿channel读取，不开放运行时选择器。Python4项/11子例、TS3项、Rust配置3项及内部冷恢复单测通过；最终整树回归确认配置与runtime共同编译运行。
+- [x] core/tool：连续普通声明按N固定分组，系统调用串行边界，外部等待重叠、回执原序；派发组原prepared+dispatchStarted同批，false占位区分未执行。真实入口覆盖N2/T5倒序完成、缺省1、interactive/workflow/loop/child、prepared/sources/deny/invalid/unknown、重入取消、真实Journal拒写零执行、cancel/close/原deadline/迟到、cold零派发与unsafe不重做。Python32项、TS25项、Rust21项专门并行回归均包含在最终全量中。
+- [x] 独立审查闭环：已接纳observe后false尾项在三语言恢复时原序配齐再进下一模型；Rust审查复现snapshot被误认等待，Python同族真实前缀三项亦证红后修复；TS审查复现原有恢复/child工具额度归零，按原turn持久call身份派生计数修复，三反例红→绿。原审查者分别复核尾项3项、Rust admission3项/Python同族3项、TS额度3项，无剩余本轮阻断。审查范围限于S6与上述恢复组合，未声称覆盖全部历史功能。
+- [x] 阶段门：父代最终Python **554 passed / 512 subtests**、TypeScript **518 passed**、Rust **521 passed（223单元+298集成）**；根12项spec、三语言各1项spec及rewrite-native-sdks change验证、diff空白检查通过。实际wheel/tarball/crate在源码外仅经公开包入口运行五工具N2 workflow，固定组与逆序完成仍产原序回执、peak2/模型2次，cold旧ID零模型/工具重派发。归档95个Python模块、83个TS构建模块、104个Rust源码文件与最终候选逐字核对。相关README、根架构和当前矩阵已同步。
+
+最终分发证据保留在 `/tmp/solaris-s6-consumers.QuVckD/`：`evidence.json` SHA-256为 `433dbe5798871add334ad8b4f4d1a40578801b9d70740333f63c411ed8487166`，记录全量日志路径、各源文件及产物hash；最终目录为 `wheel-final2/`、`tarball-final/`、`crate-final/`，早期候选保留但不用于完成结论。wheel SHA-256 `5c0ccad692638b8686a84b2fa025e9132a698cb941b320fb1109aaf32ef4f3db`，tarball `f17620a828825f5e934de0350758a2c8c1110f99ea3548308200ebf9ddd3b773`，crate `dfd43da90083b31a32a29b8798c68a8b7a3953377054181696869468a6d224ec`。
+
+验证使用受控protocol和真实持久层，未做外部模型/MCP联调或registry发布；Rust默认feature已验证，未额外宣称MCP feature验收。`scripts/check-release.py` 因仓库缺 `python/uv.lock` 无法完成，未为本项生成无关lock；三包manifest和根版本映射仍0.1.0，OpenSpec另行全通过。Rust原target与锁文件保留，S6构建输出位于 `/tmp/solaris-s6-rust-target`。
+
+## S0.9 并行收益实测（2026-11-05，已验收）
+
+S4 完成后按已约定顺序启动，实验协议见[并行收益实测](design-s09-performance.md)。本项只在隔离Python原型测W-parallel（不同key调查）和T-parallel（同批独立普通工具），保留真实授权、Journal/fsync和工具配对，不改公开API/合同或三语言运行实现。W先测现有异步investigate的宿主gather调用，不为测量预建launch；T只改变临时副本里的调度。
+
+- [x] 确定可比工作量、Lm/Lt矩阵、单并发对照、放大延迟复核、冷开/取消/配对检查及两个实验计时互斥。
+- [x] 分别交付逐次原始数据、来源hash和候选diff：W48次、T66次（均含单并发/放大延迟对照），114次cold重放均0新增model/fetch，T倒序完成控制保留模型序回执。父代已核原始样本、日志与配对，重算中位数；W首次遗漏18行已补，过强峰值断言和T首次汇总打印错误的原输出均留存，未隐去。
+- [x] 完成两条在途停止控制和Qwen独立审查：W/T均cancelled、零end/成功finish、冷开零派发，父代核原始停止Journal；Qwen独立重算W/T数据、检查隔离diff/hash与稿件，无阻断。审查未独立复跑矩阵，其覆盖上限与脚本hash版本边界已披露。S5仍为下一项；数据支持优先评估已有异步investigate的多key等待合同，S6工具批并行保留为独立候选，本项不代替生产并行能力验收。
+
+## S4 闭合 step 与压缩（2026-11-05，已验收）
+
+设计与内部契约见[闭合派生及压缩接线](design-s4-closure.md)，共同语义见 tool-conversations「摘要只处理闭合的历史前缀」。三语言从原提交事实派生step，不增加持久StepRecord；interactive主轮、workflow调查与loop调查可在同一running turn内压缩较早的闭合轮次。
+
+- [x] 记录解释：按固定快照物理首插序关联answer与assistant；summary/ask不覆盖归属，replaces共用请求族，pending只使本族开放，工具以原turn/callRef（Python/Rust同时核callId）配对，结果不越过首开放step。Python28、TS18、Rust12项解释测试，含稀疏index、非字典序与真实Journal冷重放。
+- [x] 选区与来源：三语言context只消费闭合结束位置，物理index映射到可见位置后选最长预算内前缀，滚动保持原点。原始消息与旧请求不改写，采用投影只含一块；摘要正文用旧块+新增原文，引用仍取完整原范围。ask实际冻结私有historyUntilCommit，按原路径上界重建来源，后来摘要/兄弟seq不扩大旧闭包。
+- [x] 执行接线：Python真实workflow/loop旧消费两例以context-budget证红；TS旧runtime三入口3/3红；Rust保留新预算gate而绕过压缩的两个running入口2/2红。三语言start三事实与adopt/replacement两事实分别同批提交；摘要最多两个真实编号attempt，不合格候选不修复。Rust另补原先缺少的共享严格P<W-O派发门。
+- [x] 阶段集成与最终审查：三语言全量、实际分发消费、Opus/Qwen/DeepSeek独立审查均经父代核验接受；共享合同、语言spec、受影响模块README与根入口/矩阵已同步。根spec12/12、三个语言spec各1/1、最终diff空白检查通过。
+
+父代最终全量：**Python 518 passed / 497 subtests；TypeScript 490 passed；Rust 496 passed（222单元+274集成）**。新增压缩执行目标Python16项/8子断言、TS20项、Rust13项均通过；Python ask3项/8子断言、TS真实ask两路径及相关25项、Rust History8项及相关26项分别验证固定版本/撤权/滚动/冷开。之前的16/20合跑计数不作为单文件项数。Rust公开LoopChannel仍无delegation配置，文件内SessionParts注入只证明内部线性loop来源；公开workflow分支使用真实AgentServer。
+
+实际0.1.0 **wheel、npm tarball、crate**已在源码外独立环境仅从公开入口消费workflow与loop：每条路径3个工具各一次、5次模型派发（3工具轮→无工具摘要→end），冷重开旧ID均**0次派发**，原输入保留一次且近期工具原文仍在。wheel5份、tarball5份编译实现、crate10份S4/收尾源码与当前候选逐字一致；TS/Python修复后及Rust测试专用helper收尾后均已重新打包和消费。脚本及详细本机记录在 `/tmp/solaris-s4-consumers.S9DKmz/acceptance.md`。这属于受控协议与本地分发验证，不外推生产provider/IAM或断电；无commit、发布或版本递增，原Rust target保留。
+
+### 审查发现及回归收口
+
+- DeepSeek/Python复现close期间吞取消摘要仍采用并多派answer。修复在execution局部门：保存停止优先，closing经CancelledError保留检查点，原期限与currentexecute/read复查后才采用。原探针修后2/2不采用、总派发4次；冷开零派发，显式recover完成且原3个工具不重做。父代另发现summary两次派发均写:1覆盖费用，现独立:1/:2与终态/usage/finalFields冷重放均保留。五条旧红修绿；DeepSeek增量接受。
+- Opus/TS首次静态review漏看采用前execute门，父代复读后要求增量核实。确认interactive在摘要等待期撤权后会采用且派发，workflow先采用后拒绝派发；四真实用例4/4旧红。现read→停止/期限→execute→停止/期限→append，追加回调重入取消的允许/拒绝双例，20/20目标及全量通过；Opus最终增量接受。旧pending推断已撤回，不登记为S4缺陷。
+- TS全量9项旧夹具失败已纠正：facts授权按具体ctx调用窗口观察，调查后再撤权；大参数fixture只在本文件选足够48KB输入的窗口，保留原一次工具/两轮模型/唯一全文副本/MiB及零执行断言，无生产预算放宽。
+- Rust期限500ms夹具在前三轮工具+fsync就已耗尽（诊断516ms、仅3次协议调用），不是越期派发。改用现Clock在+30s准备摘要、+60s原期限放候选，候选成功费用保留但零采用/后续answer；13/13与父代全量通过。Qwen独立运行13项并静态核预算、固定来源和原子提交，无可达阻断；ask仅静态覆盖，实际验收由父代完成。
+
+包与共同schema仍为首次正式发布前0.1.0。**本次未交付**中断摘要阶段的恢复续做、endpoint超限后的自动压缩、headroom/keepRecent配置、manual/提前压缩及child自身触发；这些是独立缺口，不以S4闭合step完成替代。D-b循环合并仍须按实际复用与差异端口证据另评，不与本项捆绑。
+
+## D-a 第一增量：Python 取消事务职责拆分（2026-11-05，已验收）
+
+原 session 中断后从迁移前 dirty 快照继续验收，未把此前已接受的身份修复算入重构范围。实现与边界见[职责拆分设计](design-session-boundaries.md)：11 个原方法（含 cancel/interrupt_and_send 两入口及9个私有助手）连同 cancel_choices/词表移入 `session/stop.py`，公开入口保留原签名并薄委托；Session 继续唯一持有状态、Journal、驱动任务、恢复与关闭，有界 `_settle_stop` 及固定宽限的测试注入位置不变。`session.py` **1135→812行**，`stop.py` **362行**，没有第二状态所有者、兼容包装或新增防护。
+
+- [x] 机械迁移复核：父代重跑规范化 AST 对照，11个迁出方法体等价，其余53个 Session 方法、公开签名、选择函数与常量未变。只规范化接收者、等价调用记法及文档字符串；停止提交、句柄登记、镜像、有界收尾与最后 pump 的顺序保持。
+- [x] 阶段回归：迁移前既有定向 **52 passed / 128 subtests**；父代迁移后 Python 全量 **480 passed / 487 subtests**，未修改既有取消/打断断言。无语义调整，不新增镜像实现的测试。
+- [x] 实际 wheel 消费：临时源码副本按 pyproject 声明的隔离后端构建0.1.0 wheel，独立venv在源码目录外仅经公开入口验证精确turn取消+preserve推进、满队列discard组合打断、旧ID当前cancel/read、when_idle及冷重开幂等/历史。热执行4次、冷重开及recover **0次派发**；wheel内session/stop源码与候选逐字一致。证据位于 `/tmp/solaris-session-recovery-01a1a419/stop-consumer-final.log` 与相邻consumer脚本，实际wheel在系统临时目录 `solaris-stop-wheel-0lpown32/dist/`。首次非隔离构建因本地未装setuptools失败，按声明的隔离构建通过；消费者首次误await同步recover，修正调用后通过，未改SDK。
+- [x] 三模型独立审查：Opus核对结构/依赖，DeepSeek核对当前授权/分支/原子事务，Qwen核对生命周期/恢复边界，父代实读关键源码与证据后均接受，无阻塞。DeepSeek报告“仅旧ID捕获branch”笔误已纠正为仅新ID，并补用正确handoffs资源复核；Qwen的行级grep漏掉tuple import已纠正，以实际AST/运行时导入为据。三路未跑全量或wheel，不把父代证据称为reviewer独立运行。
+- [x] 文档同步：session模块README、Python native-runtime spec、根验收矩阵和本台账已同步。公共API、共同schema、内部JSONL和包版本保持；本机受控验证不外推为生产provider/IAM或断电证据。
+
+本增量的职责检查结论：事务顺序归stop，业务组批归interactive/workflow，身份与分支规则仍归原模块，驱动和状态仍归Session。局部变量名与import同名但无解析歧义，不作为重构追加项。
+
+### S4 起点调查（历史，已进入本页顶部实施）
+
+当时Python已有 `core/execution/round.py` 的共享真实调用链：interactive、调查及loop中的调查均经 `compact_before_dispatch`，但只传入终态turn集合，running turn内即使已有完整工具配对step也没有合法选区。该事实用于确定本轮消费者目标；精确接口已在[接线设计](design-s4-closure.md)定稿，当前代码、三语言验收及剩余独立能力以本页顶部为准。D-b循环合并仍按原触发条件评估，不预建通用循环或持久StepRecord。
+
+## S3 后缺口收敛（2026-11-04，已验收）
+
+用户要求逐项推进剩余实现，必要的行为取舍须带完整背景提问；每阶段重新加载 software-engineering，共同合同能确定的实现选择由本轮负责者落实。仅修实际可达路径，不增加假想攻击面、兼容层或第二状态所有者。基线为五笔 S3 提交后的 `c6bd7ca`。
+
+- [x] Python 输入身份查找：submit、组合打断、continuation 共用只接受字符串的幂等查找，非字符串留给原 `_validate` 返回 invalid-request-id。没有前移正文/branch/完整格式校验，cancel→read 顺序保持。新增4项真实入口、116子场景在旧实现有22个 list/dict TypeError 失败，修复后通过；coder相关33项/123子断言通过，父代独立合跑接纳/打断/续行 **18 passed / 123 subtests**。本特性已通过父代及DeepSeek独立审查。
+- [x] 三语言接纳与存储身份长度：Journal 只移除内部键的128字符总长截断，公开入口范围与 ASCII 字符规则、整行1MiB上限、原子提交/快照/重放不变，无业务前缀特判。Python四kind旧红8子场景，父代合跑19项/189子断言；TS真实128 submit旧红，父代build+相关17/17；Rust真实128 submit旧红，父代11项公开回归+12项Journal通过。原Py/Rust continuation以合法128失败的旧夹具，已换为实际超1MiB合批拒写，继续验证零发布、零死句柄及较小真实前缀正常续行。三语言本特性已通过父代与DeepSeek/Qwen/Opus独立审查。
+- [x] TypeScript 队列容量：声明沿现有正安全整数与 allowed-key 机制接入 maxQueuedInputs，唯一判据在 InteractiveSession 从原 queue 与最终待提交 input 修订派生临时集合，覆盖普通接纳、preserve、discard、队首晋升与过期释放。零新计数器、锁、预留或持久容量。6项新测试原实现0/6，只通声明2/6，最终coder41/41；父代独立build+28/28，含满队列当前权限/幂等、单批停止、clock重入与真实冷恢复。本实现已通过父代及Opus独立审查。
+- [x] operationId 共同身份：DeepSeek/Qwen独立审查确认Py/TS最长120而Rust仅判非空。用户在完整背景问题中选择**统一1–128字符，与requestId同ASCII格式，非法统一invalid-request-id/400**。根timeline合同已补格式与冷重试场景，三语言均已落实；原“给Journal前缀让位”的注释移除。Python仅调整原fullmatch范围；TS仅调整量词与注释；Rust在原非空校验的位置以私有ASCII判据替换，不借含正文的validator。父代Python相关47项/165子断言、三语言全量及实际包链均通过；三模型补看此增量后无阻塞。包与schema仍为首次正式发布前0.1.0，无迁移/兼容路径。
+- [x] 本批真实入口集成、必要独立审查与文档收尾：Python **480 passed / 487 subtests**、TypeScript **426 passed**、Rust **445 passed**；根spec **12/12**、三语言spec各 **1/1** 与diff空白检查通过。实际wheel/tarball/.crate在源码外只从公开入口跑通128字符A输入→真实save/finish→128字符rewind→空B→128字符B续行→冷重试，129的submit/continue/rewind均400且公开快照不变，initial=1、advance=3、provider/credential=0。父代已实读消费者、依赖/加载位置、实际成功日志与产物审计；证据保留于 `/tmp/solaris-s3-artifacts.KP2HhC/acceptance.md`（临时本机证据）。三模型原范围及operationId增量审查均接受，本阶段完成。实际crate含既有跟踪的check2探测二进制/源码、TS包含源码/测试，已登记到开发文档为正式发布前独立包范围清理项，本批未删除或改包策略。
+
+### 本批独立审查与裁决
+
+- DeepSeek/Python 实读接纳、continuation、停止、分支和Journal调用链，独立运行新身份4项/116子断言、长度5项/73子断言、相关既有51项/42子断言及29项，并在一次性旧源码副本重现不可哈希ID与前缀截断失败。范围内通过。非字符串仍可能先命中原分支/名额错误，这是保留错误优先级，不把格式校验前移。branches 中过时的Journal128论证与operationId120上限由独立身份修复同步处理。
+- Qwen/Rust 实读实际diff/入口/快照与真实拒写，独立Journal12项、长度4项、continuation6项通过。范围内通过。900KB checkpoint注释经复算成立（state正文400KB+saved500KB），撤回最初措辞疑问；既有append/重放形状检查差异不在本批扩防御。
+- Opus/TypeScript 实读Session、InteractiveSession、inbox、配置和Journal，独立build+新两文件12/12。范围内通过。初次误用了不存在的skill名，随后成功加载准确的software-engineering入口及handoffs/typescript并复核，结论不变。候选集合内的类型断言依赖本模块实际组装事实，无需重复运行时校验；busy时尚未处置的过期queued仍占容量，符合既有queued计数与晋升时处理规则，无新后台timer。
+
+operationId增量审查：DeepSeek/Python独立3项/33子断言与fullmatch边界探测，Opus/TS实读最终command/caller，Qwen/Rust独立3项及字符判据等价检查，均无阻塞。Python非法ID循环未单独钉住“授权零问询”是非阻塞建议：本次没有移动原检查顺序，父代实读即能证明，现有行为验证足够当前范围；下次真实调整身份/授权顺序时须补对应反例。父代对TS `$` 尾换行的初步疑问被双方真实Node26探针否证，已撤回无必要额外assertion，最终保留原成熟匹配。根共同格式及三语言入口规则清晰，无新公共ID抽象。
+
+三份审查均由父代对照关键源码及自身定向/阶段证据接受；整体集成与实际分发消费已通过。本机受控协议/恢复测试不外推为生产provider/IAM或断电证据。
+
+每个实现和阶段验收均复核职责/依赖方向、状态所有者、边界两侧输入输出/错误/提交约束，以及重复逻辑、死代码、无依据抽象和过度防御。已发现的局部根因当项修复；跨职责的结构债务单独安排，不用新增校验掩盖边界问题。本批身份修复的复核结论：入口持有业务身份格式/幂等/当前权限，Journal 持有编码/整批持久化，二者不再共享不适用的长度上限；未增加第二状态、前缀特例或兼容路径。
+
+结构债务按职责独立推进：D-a 第一增量的 Python 取消与组合打断事务已完成行为保持拆分，验收见本页顶部；具体落点与不变量见[职责拆分设计](design-session-boundaries.md)。Session 保留原状态与驱动生命周期，现有 interactive/workflow 原组批者继续持有各自业务记录。D4 记录形状归属随具体消费者收口。D-b 循环合并仍需 S4 的实际复用与差异端口证据，不能为目录整齐预建通用循环。
+
 ## S3 实施（2026-11-04，用户授权提交检查点后继续）
 
 检查点：`6e0387c`。当前设计见 [S3 接线裁决](design-s3-integration.md)，替代 F9-3 旧 origins 候选与旧冻结条目；本次用户指令已解除实施冻结。按模块负责的独立行为串行集成，同项三语言同步验收。**S3 实现、真实入口集成、源码外分发消费与三模型独立 review 均已完成；本节是当前验收记录，下方历史任务保留当时状态。**
@@ -207,10 +290,10 @@
 - [ ] 事故记录 ✅已定位(他 agent):变异摘除环检测守卫→依赖测试无限循环(97G/104.8G);超时被误读为重跑;中断跳过恢复污染后续。纪律已加「变异测试协议」:隔离副本变异、摘终止类守卫必带 timeout+ulimit、超时=停止信号
   - [x] F10-2a Python 触发与提交 ✅(core/execution/compaction.py 217 行+6 项;390p;**review 接受 2026-11-03**:复用 F10-1 全部规则函数、无新增校验面/公开码、`_start`(标记+range+摘要请求)与 `_adopt`(adopted+replacement)两个同批提交、采纳前 `input_settled` 复查;接线=round.py:35 单点,README 已如实记录边界)
     - **已裁决(2026-11-03 用户)**:非"调查分段/checkpoint 边界/接受不压缩"三选一;裁决=workflow/loop 底层与 interactive 共用同一套 turn(episode)/step(模型轮)边界概念,压缩一致。事实链:调查对话单集存活(隔离是 workflow 既有特性)、loop 轮按轮隔离,interactive 主对话跨集累积故可压缩;三 kind 的 turn/step 底层本同构,缺的是 **step 闭合**——episode 内已完成模型轮在后续轮派发时即视为已闭合,可与已终结 turn 同等进入 `closed_range` 覆盖,三 kind 同一规则、无 kind 特判
-  - [ ] F10-2c step 闭合统一(⏸ 冻结,随 F9-3 链待用户三层控制架构;若 History 层重设计则按新设计重推)
+  - [x] F10-2c step 闭合统一：S3/S4已在共享合同下解除旧冻结并交付，三语言验证见本页顶部；下面保留旧阶段事实，不改写当时验收。
     - 登记:H=0 与保留尾部 B/4 为常量(可配置属 definitions/ 装配层变更);`context-overflow`(服务端返回)走既有模型错误路径,未接压缩链
-  - [ ] F10-2 恢复续做(中断摘要的续采样;Python 先行,等调查闭合边界裁决)
-  - [ ] F10-2 TS/Rust 触发与提交(等各自 execution/session 面空闲)
+  - [ ] F10-2 恢复续做（中断摘要的续采样，独立后续项；S4仅验证显式workflow检查点恢复，不宣称续采原摘要）
+  - [x] F10-2 TS/Rust 触发与提交：S4已完成固定History、阻塞摘要、当前read/execute、原子采用及真实分发消费，证据见本页顶部。
 - [ ] A13 attempt 持久 finalFields(**三语言同缺**,spec usage-statistics:28 明文"每个 attempt SHALL 保存已观测 usage 和 finalFields";wire 层三语言都产出 finalFields,投影层 Python/TS 都读它,但无写入方)
   - [x] A13-Python ✅(273p;_observe 折叠 usage 按字段覆盖+finalFields 并集;非空才写;同批天然;7 变异杀;spec 逐句对照)
 - [ ] **A13-P1 裁决修正(实现推翻原裁决,2026-11-03)**:attempt 键合同 = `attempt:<requestRef>:<number>`(spec usage-statistics:62/64-67 重试聚合要求;journal records[id] 后写覆盖使 `attempt:<ref>` 在重试时静默少计,比现状更危险;A13-P1 实例正确停手并还原,273p 基线保持)。number 现三语言硬编码 1(重试循环未实现)=前向合同。

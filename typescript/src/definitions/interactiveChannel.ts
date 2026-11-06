@@ -73,7 +73,7 @@ export function defineInteractiveChannel(input: InteractiveChannelInput): Intera
     model: raw.model,
     instructions: raw.instructions,
     sampling: readSampling(raw.sampling),
-    limits: readLimits(raw.limits, ['timeoutMs', 'maxToolCalls']),
+    limits: readLimits(raw.limits, ['timeoutMs', 'maxToolCalls', 'maxQueuedInputs', 'maxConcurrentTools']),
     tools: readTools(raw.tools),
   };
   if (raw.delegation !== undefined) channel.delegation = parseDelegation(raw.delegation);

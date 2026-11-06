@@ -3,25 +3,30 @@
 Execution layer of design §8.5: before a round dispatches, measure the frozen
 request against `B = W - O - H`, select the oldest closed range, sample the
 summary through the same binding without tools, and commit the adoption once.
-The trigger consumes the round's already authorized fixed history; pure block
-projection lives in core/context. Interrupted-summary recovery is separate.
+The trigger consumes the round's already authorized fixed history and rechecks
+stop, close, deadline, execution and source authority after sampling, before
+adoption; pure block projection lives in core/context. Interrupted-summary
+recovery is separate.
 
 No declaration carries a headroom or a retained-tail budget yet, so `H` stays 0
 and a quarter of `B` is kept as recent verbatim history; `core/context/
 compaction.py` owns the rest of the arithmetic.
 """
 
+import asyncio
+
 from ..context.compaction import (NOTE, adopted, check_summary, closed_range,
                                   compaction_key, fits, input_budget,
                                   new_compaction, replacement_messages,
                                   summary_input)
-from ..model import (build_request, failed_attempt, run_attempt,
+from ..model import (build_request, failed_attempt, pending_attempt, run_attempt,
                      succeeded_attempt)
-from ...errors import ModelError
+from ...errors import ModelError, ServiceError
 from ...llm import estimate_input_tokens
+from ...records.closure import closed_step_ends
 from ...util.ids import new_ref
 from ...util.time import expired, now
-from .generation import register_attempt, started_at
+from .generation import started_at
 
 COMPACT_ORIGINS = ("interactive-turn", "investigation", "loop-round")
 SUMMARY_ATTEMPTS = 2
@@ -45,10 +50,11 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
         return frozen
     messages = history.original
     previous = history.compaction
+    closed_ends = closed_step_ends(history.snapshot.records,
+                                   carrier.conversation["key"], messages)
     span = closed_range(messages, carrier.conversation["conversationId"],
                         keep_recent=max(1, budget // RETAIN_DIVISOR),
-                        closed_turns=_closed_turns(history.snapshot.records),
-                        previous=previous)
+                        closed_ends=closed_ends, previous=previous)
     if span is None:
         return frozen
     summary_ref, summary, references = _summary_request(
@@ -58,13 +64,33 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
     previous_ref = previous["source"] if previous is not None else None
     _start(carrier, request_ref, request, span, summary_ref, summary, previous_ref)
     candidate = await _sample(carrier, record, summary_ref, summary, secret)
+    if not _can_continue(carrier, record):
+        return frozen
     if candidate is None:
         return frozen
     verdict = check_summary(candidate, references)
     if not verdict["accepted"]:
         return frozen
+    carrier.check("execute")
+    if not _can_continue(carrier, record):
+        return frozen
+    history.recheck()
     return _adopt(carrier, record, budget, frozen, span, messages, summary_ref,
                   verdict["text"], previous_ref)
+
+
+def _can_continue(carrier, record) -> bool:
+    """Preserve a saved stop, close cancellation and the original deadline."""
+    session = getattr(carrier, "session", carrier)
+    if session.input_settled(record["requestId"]):
+        return False
+    if session._closing:
+        # A provider may swallow task cancellation. Returning the frozen
+        # request here would let round fail the recoverable input for budget.
+        raise asyncio.CancelledError
+    if expired(record.get("deadlineAt")):
+        raise ServiceError("deadline")
+    return True
 
 
 def _budget(entry, request):
@@ -92,13 +118,6 @@ def _compressible(request) -> bool:
     return not request.get("compactionAttempted")
 
 
-def _closed_turns(records) -> set:
-    """Terminal turns from the same branch version as the source messages."""
-    return {value["turnId"] for key, value in records.items()
-            if key.startswith("turn:") and isinstance(value, dict)
-            and value.get("status") not in ("running", "blocked")}
-
-
 def _summary_request(source, entry, request_ref, messages, span, request, history):
     """One range's tool-free summary request: its ref, its record, its refs.
 
@@ -123,10 +142,10 @@ def _start(carrier, request_ref, request, span, summary_ref, summary,
            previous) -> None:
     """Commit the marker, the range and the summary request before sampling.
 
-    Design §8.5 puts all three in one commit ahead of the summary stage, so a
-    restart continues this compaction instead of opening a second one at the
-    same preparation position, and the summary request — created here under its
-    own reference — never enters the trigger again.
+    Design §8.5 puts all three in one commit ahead of the summary stage, so
+    replay retains the complete start facts and marks this preparation
+    position as spent. The summary request has its own reference and never
+    re-enters the trigger; interrupted-summary recovery is separate.
     """
     batch = [{"id": "request:" + request_ref,
               "value": {**request, "compactionAttempted": True}},
@@ -143,25 +162,31 @@ async def _sample(carrier, record, summary_ref, request, secret):
     The summary keeps the original deadline and never resets the main
     request's quota. A request that fails outright is tried once more; a
     summary that returns but fails the candidate check is not retried at all,
-    so no repair round is ever added.
+    so no repair round is ever added. Each dispatch has its own attempt number;
+    pending and terminal updates retain that identity and observed spend.
     """
-    for _ in range(SUMMARY_ATTEMPTS):
-        if expired(record.get("deadlineAt")):
+    for number in range(1, SUMMARY_ATTEMPTS + 1):
+        if not _can_continue(carrier, record):
             return None
-        attempt = register_attempt(carrier, record, summary_ref)
-        if attempt is None:
+        if number > 1:
+            carrier.check("execute")
+            if not _can_continue(carrier, record):
+                return None
+        attempt = {**pending_attempt(), "number": number}
+        if not carrier.record_attempt(record["requestId"], summary_ref, attempt):
             return None
         try:
             result = await run_attempt(carrier.protocol, carrier.provider,
                                        request, secret,
                                        record.get("deadlineAt"))
         except (TimeoutError, ModelError) as error:
-            carrier.record_attempt(
-                record["requestId"], summary_ref,
-                failed_attempt(_code(error), started_at(attempt), error))
+            terminal = failed_attempt(_code(error), started_at(attempt), error)
+            carrier.record_attempt(record["requestId"], summary_ref,
+                                   {**terminal, "number": number})
             continue
+        terminal = succeeded_attempt(result, started_at(attempt))
         carrier.record_attempt(record["requestId"], summary_ref,
-                               succeeded_attempt(result, started_at(attempt)))
+                               {**terminal, "number": number})
         return result
     return None
 
@@ -186,9 +211,10 @@ def _adopt(carrier, record, budget, frozen, span, messages, summary_ref, text,
                    "messages": replacement_messages(messages, span, text),
                    "replaces": request_ref, "compactionAttempted": True,
                    "frozenAt": now()}
-    if not fits(estimate_input_tokens(replacement), budget):
+    replacement_tokens = estimate_input_tokens(replacement)
+    if not _can_continue(carrier, record):
         return frozen
-    if getattr(carrier, "session", carrier).input_settled(record["requestId"]):
+    if not fits(replacement_tokens, budget):
         return frozen
     batch = [{"id": compaction_key(request_ref),
               "value": adopted(new_compaction(request_ref, summary_ref, span,

@@ -214,7 +214,11 @@ async fn ask(
     let caller = caller_entry(session, target)?;
     let conversation_id = prepared["conversationId"].as_str().unwrap_or_default();
     let entry = state::require_same_tree(session, &caller.key, conversation_id, false)?;
-    let mut messages = build_interactive_messages(&closed_history(session, &entry)?);
+    let closed = closed_history(session, &entry)?;
+    let through_index = closed.last().and_then(|message| message["index"].as_u64())
+        .ok_or_else(|| Error::new("corrupt-session", 503))?;
+    let history = session.history_context_through(state::target_of(&entry), through_index)?;
+    let mut messages = build_interactive_messages(&history.messages);
     messages.push(json!({"role": "system", "content": ASK_INSTRUCTION}));
     messages.push(json!({"role": "user", "content": prepared["content"]}));
     let sampling = sampling_of(session, &entry)?;
@@ -228,7 +232,8 @@ async fn ask(
         request_id,
         Purpose::Ask,
     );
-    let (reference, request) = build_request(sampling, &messages, &[], attribution);
+    let (reference, mut request) = build_request(sampling, &messages, &[], attribution);
+    request["historyUntilCommit"] = json!(history.until_commit);
     session.append(&[change(format!("request:{reference}"), request.clone())])?;
     session.check("execute")?;
     let secret = session.resolve_secret_for(sampling.provider)?;

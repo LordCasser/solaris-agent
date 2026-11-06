@@ -68,6 +68,20 @@ pub(crate) async fn run_tool(
         receipts::fail(session, target, record, call, turn, &error)?;
         return Ok(Flow::Continue);
     }
+    if session.closing() || session.input_settled(&submission.request_id) {
+        return Ok(Flow::Stopped);
+    }
+    if crate::util::expired(record["deadlineAt"].as_str()) {
+        return Err(Error::deadline());
+    }
+    // observe 只在实际接纳等待时登记 running；snapshot 不产生可续等事实。
+    if name != "conversation_observe"
+        && session
+            .call(call["callRef"].as_str().unwrap_or_default())
+            .is_some_and(|value| value["dispatchStarted"].as_bool() == Some(false))
+    {
+        crate::core::tool::receipt::open_running(session, call, record, turn, Some(&prepared))?;
+    }
     let handled = match handle(session, submission, record, target, turn, call, &prepared).await {
         Ok(handled) => handled,
         Err(error) if PASSTHROUGH.contains(&error.code.as_str()) => return Err(error),

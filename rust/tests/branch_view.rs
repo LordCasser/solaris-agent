@@ -140,6 +140,7 @@ fn workflow_channel(initial_calls: Arc<AtomicUsize>, advance: Advance) -> Channe
         advance,
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         read_output: None,
         delegation: None,
     })

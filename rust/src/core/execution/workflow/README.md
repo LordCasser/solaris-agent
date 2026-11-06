@@ -16,6 +16,8 @@
 
 S3 提交接线：`context.rs` 的显式 `save` 经 session 的 `commit_checkpoint` 请求 workflow-checkpoint，只有直接请求、调查、child、调用配对与收件已收尾时才发点（父 accepted 输入可以保留）。`finish` 只提交终态 node；`investigation.rs` 的创建、反馈和候选批经 `SessionState::append` 同批补 node/head，含 workflow revision 也不会自动变成 save point。装饰与物理提交归 session，本层仍在成功 append 后按原顺序 apply。
 
+S4 阻塞压缩：调查每个 answer 准备只调用一次 `Session::history_context(target)`，冻结其已授权模型投影后，在 answer pending 前等待共享 [`execution/compaction.rs`](../compaction.rs)。同 turn 已闭合工具 step 即使 turn 仍 running 也可组成摘要前缀；摘要为原调查/loop 采样绑定与 owner、无工具，最多两个独立编号 attempt，不计入原调查 answer 次数。采用前复核原固定 History 来源当前 read 权、execute/原期限与已提交停止，最后同步锁内一次提交 adoption/replacement；无效摘要和无选区保留原预算失败。滚动摘要只装既有块与新增覆盖原文，材料原文在替换块逐字保留；调查原消息与旧冻结 payload 保留。generation、阶段 direct request 与 child 自身不进入该压缩触发，阶段 direct request 仍经过共享 dispatch 的严格输入预算检查。真实入口回归见 [`tests/compaction_trigger.rs`](../../../../tests/compaction_trigger.rs)，包含 workflow/loop running 多 step、摘要期间取消与返回后撤权。
+
 F6:
 
 - `run_workflow(session, submission, record)`:每轮读最后一份检查点、把副本与新上下文交给宿主 `advance`;`advance` 返回后先看停止信号(取消或关闭生效即不做任何收尾写入),否则按错误上抛;输入未收尾且本次没有提交任何进度时以 `workflow-no-progress` 失败。阶段失败映射为输入终态(`deadline`、模型 code、服务 code),宿主 panic 由 [驱动护栏](../../../session/driver.rs) 收为 `internal-error`。
@@ -46,7 +48,7 @@ channel 声明 `delegation` 时,装配把解析好的绑定交进 session,调查
 |---|---|
 | [`../workflow.rs`](../workflow.rs) | 父模块声明:连接 context/investigation/run,导出 `WorkflowContext` 与 `run_workflow`。 |
 | [`context.rs`](context.rs) | `WorkflowContext` 句柄:资格检查、`save`/`finish` 的停止/期限/授权复查、直接请求采样(pending 登记 + attempt 与缓存同批)、调查入口、调用按 callRef 在当前输入树或固定继承前缀定位，preparedRef 还原原参数后按产出工具来源逐次授权、停止信号。 |
-| [`investigation.rs`](investigation.rs) | 隔离调查的创建/复用、模型轮次上限、工具循环、迟到结果丢弃、active 守卫下的候选提交、普通文本反馈;声明委派时:调查自己的执行者记录(`owner_record`)、轮前协调钩子(续行等待 + 消费消息)、end 前的 join/消息闸门与完成唤醒。 |
+| [`investigation.rs`](investigation.rs) | 隔离调查的创建/复用、模型轮次上限、工具循环、固定 History 上的共享阻塞压缩、迟到结果丢弃、active 守卫下的候选提交、普通文本反馈;声明委派时:调查自己的执行者记录(`owner_record`)、轮前协调钩子(续行等待 + 消费消息)、end 前的 join/消息闸门与完成唤醒。 |
 | [`run.rs`](run.rs) | `advance` 推进循环:检查点副本、停止优先、无进度保护。 |
 
 ## 共同合同

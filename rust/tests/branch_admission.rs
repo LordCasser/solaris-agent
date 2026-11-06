@@ -182,6 +182,7 @@ fn workflow_channel(initial_calls: Arc<AtomicUsize>) -> Channel {
         advance,
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         read_output: None,
         delegation: None,
     })
@@ -272,6 +273,7 @@ async fn explicit_branch_target_is_unsupported_for_generation_and_loop() {
         timeout_ms: None,
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         initial: Arc::new(|content| Ok(json!({"body": content}))),
         advance,
         read_output: None,

@@ -1,6 +1,6 @@
 # interactive：持续主 conversation 的 turn 推进
 
-interactive 是四类执行策略之一：把一项已纳入的输入推进成主 conversation 的一轮。它读取物理历史（初始化前缀 + 已提交消息）组装模型输入，冻结并持久化 request（F5 起含冻结的工具 schema），执行一次有界 attempt；结果为纯文本时校验成 assistant 消息收尾，结果携带 toolCalls 时把整批交给 [tool](../../tool/README.md) 串行执行、回执入库后再发起下一次请求，直到文本收尾、`end` 收束或失败。队列接纳、FIFO 顺序与丢弃决定归 [session/interactive](../../../session/README.md)，本模块只决定这一轮怎么推进、何时算收尾。
+interactive 是四类执行策略之一：把一项已纳入的输入推进成主 conversation 的一轮。它每轮一次读取已授权固定 History 的原文、records 与采用投影,冻结并持久化 request（F5 起含冻结的工具 schema）,经共享 [compaction](../compaction.ts) 检查预算并在必要时阻塞摘要及原子采用 replacement,再执行一次有界 answer attempt;结果为纯文本时校验成 assistant 消息收尾，结果携带 toolCalls 时把整批交给 [tool](../../tool/README.md) 按冻结的工具批上限执行、原序回执入库后再发起下一次请求，直到文本收尾、`end` 收束或失败。队列接纳、FIFO 顺序与丢弃决定归 [session/interactive](../../../session/README.md)，本模块只决定这一轮怎么推进、何时算收尾。
 
 ## 架构位置与职责边界
 
@@ -13,15 +13,17 @@ interactive 是四类执行策略之一：把一项已纳入的输入推进成�
 `runTurn(context, signal)` 的推进循环（F4 + F5）。attempt 终态只表达这次调用的协议/结构有效性，本层的完成合同与派发判断只决定 turn 终态，不改写已经收到结果的 attempt：
 
 1. execute 三态授权一次（拒绝 → failed/`forbidden`，不明 → blocked/`authorization-unavailable`）。
-2. 冻结整条历史 + 有效工具 schema 为 request，凭证解析与期限检查后先登记 `pending` attempt（`recordAttempt` 返回 false 即 turn 已收尾，跳过派发）再执行一次有界 attempt（协作取消 + 绝对期限；终态记录沿用登记的 `startedAt`）。
+2. 一次 `readContext` 固定并授权原始历史与已采用摘要投影,冻结消息和工具 schema 为 answer。按共享 compaction 的 `B=contextTokens-maxOutputTokens` 检查输入;达到预算时从同快照 records 派生闭合 step 并阻塞摘要,采用前重新检查原来源 read,替换仍须严格 `<B`。无合法范围或候选失败保持 context-budget,停止不采用迟到摘要。随后沿原凭证/期限检查登记 `pending` answer attempt（返回 false 即 turn 已收尾,不派发）并执行一次有界 attempt,终态保留原 startedAt。
 3. 结果无 toolCalls：先记 succeeded attempt（结果就是这次调用的事实、带它的观测），再跑 no-tool 完成校验（截断 → `truncated-output`，stop 非 `stop` → 意外工具调用），通过后以文本为 output/answer 收尾。
-4. 结果携带 toolCalls：先记 succeeded attempt，再交 [tool/batch](../../tool/README.md) `runToolBatch`——批次结束即回到第 2 步（下一请求携带配对回执）；`end` 单独成批以参数对象收尾 turn；`tool-limit`/授权不明等由工具链 settle。
+4. 结果携带 toolCalls：先记 succeeded attempt，再交 [tool/batch](../../tool/README.md) `runToolBatch`——派发前从该主 conversation 原 turn 的持久 call 身份派生已用 `maxToolCalls`，已接纳的系统、非法、拒绝与未派发位置均计入，同 callRef 的 running/terminal 修订只计一次；批次结束即回到第 2 步（下一请求携带配对回执），恢复续等不归零；`end` 单独成批以参数对象收尾 turn；`tool-limit`/授权不明等由工具链 settle。
 5. 失败按 deadline、ModelError、ServiceError 分类；取消弃流经 `stopUnknown` 收尾为 failed/`stop-unknown`；未知异常继续上抛，由 session 的驱动壳先落盘再内存兜底（`internal-error`）。无工具 channel（`tools` 为空）收到工具调用即 `unexpected-tool-call`（attempt 仍是 succeeded：能否派发是本层的判断），保持 F4 语义。
 
-未实现：重试、汇总正文流（delta/partial）、采样与预算、同 turn 多输入。
+S6 恢复验收补齐了原有主 turn 驱动在重启时把内存工具计数初始化为0的缺口；计数现在只从既有调用事实派生，不新增持久计数或第二执行所有者。该缺口并非并行分组引入。
+
+未实现：普通 answer 自动重试、汇总正文流（delta/partial）、同 turn 多输入。摘要专属的至多两次 attempt 与滚动压缩由共享 compaction 编排,不增加本 turn 的状态或记录 owner。
 
 ## 文件
 
-- `turn.ts` — `TurnContext` 提交端口(F7 增加两个可选委派钩子:`beforeRound` 在每轮冻结前续行已接纳等待并消费内部消息,`readyToFinish` 在完成候选前先消费消息并 join 所属 child)、`TurnOutcome` 消费，以及 `runTurn` 的冻结/授权/派发/工具批次/校验/结算循环（`freeze`、`authorize`、`send`、`accept`、`runTools`、`fail`、`failDeadline`、`validatedOutput`）。
+- `turn.ts` — `TurnContext` 提交端口（含一次固定 `readContext`、停止/当前分支守卫的 `appendContext` 与摘要 attempt sink）,共享 compaction 调用及原 answer 派发;F7 两个可选委派钩子分别是 `beforeRound`（每轮冻结前续行已接纳等待并消费内部消息）和 `readyToFinish`（完成候选前先消费消息并 join 所属 child）；消费 `TurnOutcome`,由 `runTurn` 的 `freeze`、`authorize`、`send`、`accept`、`runTools` 与 `validatedOutput` 完成冻结/授权/派发/工具批次/校验/结算循环。
 
 上一级：[execution](../README.md) · [TypeScript README](../../../../README.md) · 共同合同：[interactive-channel](../../../../../openspec/specs/interactive-channel/spec.md)、[tool-conversations](../../../../../openspec/specs/tool-conversations/spec.md)

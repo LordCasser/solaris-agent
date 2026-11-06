@@ -38,6 +38,12 @@ export type FrozenRequest = {
   messages: ModelMessage[];
   tools?: readonly ModelTool[];
   frozenAt: string;
+  /** Internal compaction facts; they do not change the public request API. */
+  summaryFor?: string;
+  replaces?: string;
+  compactionAttempted?: boolean;
+  /** Internal ask preparation bound; source reads keep this physical snapshot. */
+  historyUntilCommit?: number;
 };
 
 /** The origin of a sampling that ran in a root conversation of each channel kind. */

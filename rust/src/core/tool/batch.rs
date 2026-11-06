@@ -1,4 +1,4 @@
-//! 工具批次语义:end 独占、串行执行与工具预算。
+//! 工具批次语义:end 独占、缺省串行、显式有界分组与工具预算。
 //!
 //! 一个批次把变更提交进 [`Batch::target`]:interactive turn 进主 conversation,
 //! workflow 调查进它自己的对话,委派 child 进它自己的对话;`end` 成功后的终态
@@ -52,7 +52,7 @@ pub(crate) struct Batch<'a> {
 
 /// 执行一批模型 toolCalls。
 ///
-/// 模型的 toolCalls 事实先入史,再按模型顺序串行执行。`end` 独占:与其他
+/// 模型的 toolCalls 事实先入史,再按缺省串行或显式固定组执行。`end` 独占:与其他
 /// 调用同批即整批拒绝为 not-executed/`invalid-batch`(不派发);单独成批时
 /// 按锁定 schema 校验其参数并交回终态提交。每个调用的终态记录与 tool
 /// 消息同批提交;异常收束由停止/失败/恢复批闭合未配对调用。
@@ -66,7 +66,12 @@ pub(crate) async fn run_batch(
     if over_limit(session, record, batch, calls.len()) {
         return Err(Error::new("tool-limit", 400));
     }
-    receipt::commit_assistant(session, batch.target, batch.turn, calls)?;
+    let parallel = session.channel().max_concurrent_tools().unwrap_or(1) > 1;
+    if parallel {
+        receipt::commit_parallel_assistant(session, batch.target, batch.turn, record, calls)?;
+    } else {
+        receipt::commit_assistant(session, batch.target, batch.turn, calls)?;
+    }
     if calls.iter().any(|call| call["name"] == "end") {
         if calls.len() > 1 {
             for call in calls {
@@ -80,6 +85,9 @@ pub(crate) async fn run_batch(
             return Ok(Flow::Continue);
         }
         return run_end(session, submission, record, batch, call).await;
+    }
+    if parallel {
+        return super::parallel::run(session, submission, record, batch, calls).await;
     }
     for call in calls {
         if oversized(call) {
@@ -136,33 +144,48 @@ pub(crate) fn adopted_calls(result: &Value) -> Result<Vec<Value>> {
 }
 
 /// 一个原始参数字符串是否超过派发前的字节上限。
-fn oversized(call: &Value) -> bool {
+pub(super) fn oversized(call: &Value) -> bool {
     call["arguments"]
         .as_str()
         .is_some_and(|raw| raw.len() > receipt::ARGUMENTS_MAX_BYTES)
 }
 
 /// 一个 prepared 快照(序列化形态)是否超过同一上限。
-fn over_stored_limit(prepared: &Value) -> bool {
+pub(super) fn over_stored_limit(prepared: &Value) -> bool {
     evidence::serialize(prepared).len() > receipt::ARGUMENTS_MAX_BYTES
 }
 
 /// 提交一个未派发调用的 not-executed 终态与配对回执。
-fn reject(
+pub(super) fn reject(
     session: &Session,
     record: &Value,
     batch: &Batch<'_>,
     call: &Value,
     code: &str,
 ) -> Result<()> {
+    reject_prepared(session, record, batch, call, code, None)
+}
+
+/// 内存准备阶段的拒绝保留已知快照，回执原序提交时才落盘。
+pub(super) fn reject_prepared(
+    session: &Session,
+    record: &Value,
+    batch: &Batch<'_>,
+    call: &Value,
+    code: &str,
+    prepared: Option<&Value>,
+) -> Result<()> {
     let directory = session.artifacts_dir();
-    let terminal = receipt::rejected(call, record, batch.turn, code, &directory)?;
+    let mut terminal = receipt::rejected(call, record, batch.turn, code, &directory)?;
+    if let Some(prepared) = prepared {
+        terminal["prepared"] = receipt::reference_prepared(prepared, &directory)?;
+    }
     let message = receipt::tool_value(call, &receipt::error_text(code), true);
     receipt::commit(session, batch.target, terminal, message, batch.turn)
 }
 
 /// 提交一个已处理但没有可用结果的调用失败终态。
-fn fail(
+pub(super) fn fail(
     session: &Session,
     record: &Value,
     batch: &Batch<'_>,
@@ -230,7 +253,7 @@ fn dispatch_allowed(
 }
 
 /// 串行执行一个调用:系统工具按名字分派,其余走本批次的有效用户工具。
-async fn run_one(
+pub(super) async fn run_one(
     session: &Arc<Session>,
     submission: &Submission,
     record: &Value,
@@ -510,7 +533,7 @@ async fn run_end(
 /// 成形证据、派生模型可见投影,并与回执同批配对提交。
 ///
 /// prepared 快照已由 open_running 随原始事实持久,这里不再改写它。
-fn settle(
+pub(super) fn settle(
     session: &Session,
     record: &Value,
     batch: &Batch<'_>,

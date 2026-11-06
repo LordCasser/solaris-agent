@@ -35,6 +35,9 @@ impl Session {
     /// 仍以 A3 为 head,旧 `{branchId: A, head: A3}` 必须失效(spec「新旧分支暂时
     /// 共享同一个 head」)。不匹配是 `stale-branch` 409。
     ///
+    /// `operation_id` 与 requestId 同形:1–128 个 ASCII 字符,字母数字起始,
+    /// 后续允许字母数字及 `_`、`.`、`:`、`-`;非法值为 `invalid-request-id` 400。
+    ///
     /// 幂等:同一 `operation_id` 与同一 `point_id`+`expectedHead` 返回**原回执**
     /// (`created=false`),不再切换、不回退新分支的 head、不切走之后的 current;
     /// 同一 ID 换参数是 `rewind-id-conflict` 409。回执表示那次提交的结果,而不是
@@ -59,10 +62,7 @@ impl Session {
         if !matches!(kind, SessionKind::Interactive | SessionKind::Workflow) {
             return Err(Error::new("unsupported-capability", 400));
         }
-        // 幂等键必须是可点名的:空 operationId 会让所有重试共用同一条记录。
-        if operation_id.is_empty() {
-            return Err(Error::new("invalid-input", 400));
-        }
+        validate_operation_id(operation_id)?;
         self.check("rewind")?;
 
         let snapshot = {
@@ -118,6 +118,22 @@ impl Session {
         state.apply(&changes);
         Ok(created(receipt))
     }
+}
+
+/// 公开操作身份由 rewind 命令校验,日志键前缀不占用其 128 字符范围。
+fn validate_operation_id(operation_id: &str) -> Result<()> {
+    let valid = (1..=128).contains(&operation_id.len())
+        && operation_id
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && operation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'));
+    if !valid {
+        return Err(Error::new("invalid-request-id", 400));
+    }
+    Ok(())
 }
 
 /// 只用真实祖先链选择可承载目标 node 的已提交分支,不以物理 seq 窗口推断归属。

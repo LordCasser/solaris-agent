@@ -76,7 +76,6 @@ pub(crate) async fn run(
     if entries.is_empty() || entries.iter().any(|entry| !state::working(entry)) {
         return Ok(Some(receipt_value(session, &entries, "completed")?));
     }
-    receipt::open_running(session, call, record, turn, None)?;
     if let Some(cycle) = wait_graph::deadlock_target(session, &caller, &entries) {
         return Err(Error::new("wait-deadlock", 400).with_details(json!({
             "constraint": "wait-cycle",
@@ -84,7 +83,15 @@ pub(crate) async fn run(
             "targetConversationId": cycle.conversation_id,
         })));
     }
+    if session.closing() || session.input_settled(&submission.request_id) {
+        return Ok(None);
+    }
     let deadline = record["deadlineAt"].as_str();
+    if crate::util::expired(deadline) {
+        return Err(Error::deadline());
+    }
+    // 只有实际挂起才持久接纳原调用；prepared 保留等待意图供冷恢复识别。
+    receipt::open_running(session, call, record, turn, Some(prepared))?;
     match await_targets(session, submission, &entries, deadline).await? {
         Outcome::Completed => Ok(Some(receipt_value(session, &entries, "completed")?)),
         Outcome::Stopped => Ok(None),
@@ -115,9 +122,14 @@ async fn resume(
     turn: &str,
     call_record: &Value,
 ) -> Result<()> {
-    let spec = super::specs::spec_of("conversation_observe").expect("locked spec");
-    let raw = call_record["rawArguments"].as_str().unwrap_or_default();
-    let prepared = tool_arguments::prepare(raw, &spec["parameters"], None)?;
+    let prepared = if call_record["prepared"].is_object() {
+        call_record["prepared"].clone()
+    } else {
+        // 旧串行已接纳等待未保存 prepared，沿原 raw 参数续等。
+        let spec = super::specs::spec_of("conversation_observe").expect("locked spec");
+        let raw = call_record["rawArguments"].as_str().unwrap_or_default();
+        tool_arguments::prepare(raw, &spec["parameters"], None)?
+    };
     let caller = caller_entry(session, target)?;
     let entries = resolve_targets(session, &caller, turn, &prepared)?;
     let deadline = record["deadlineAt"].as_str();
@@ -135,6 +147,13 @@ async fn resume(
         &prepared,
         &receipt_value(session, &entries, "completed")?,
         &[],
+    )?;
+    receipt::close_unstarted_siblings(
+        session,
+        target,
+        turn,
+        record["requestId"].as_str().unwrap_or_default(),
+        call["callRef"].as_str().unwrap_or_default(),
     )?;
     Ok(())
 }

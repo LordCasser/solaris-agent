@@ -3,8 +3,8 @@
 //! 一个 loop session 只接纳一条固定外部输入,之后按 `interval_ms` 的每个固定
 //! 时点跑一轮流程:`initial` 把那条固定输入解析成每轮自己的状态,`advance` 在
 //! workflow 上下文里推进一轮,可选 `read_output` 校验该轮输出。轮与轮之间只
-//! 共享那条输入——各自拥有 submission、检查点与 conversation 树。三个限额都只
-//! 约束**单轮**;排队、插入、打断或手动压缩属于其他 channel 的声明,这里不接受,
+//! 共享那条输入——各自拥有 submission、检查点与 conversation 树。轮次限额只约束
+//! **单轮**,`max_concurrent_tools` 则约束该轮一个普通工具批;排队、插入、打断或手动压缩属于其他 channel 的声明,这里不接受,
 //! 而不是静默忽略。回调类型与命名配置的冻结复用
 //! [workflow_channel](workflow_channel.rs):一轮就是一条普通 workflow 输入。
 //!
@@ -14,7 +14,7 @@
 //! F7b 同构任务(workflow/loop 调查作为委派父方的级联闭合与恢复收养)。
 
 use super::generation_channel::valid_name;
-use super::provider::SAFE_INTEGER;
+use super::provider::{SAFE_INTEGER, valid_max_concurrent_tools};
 use super::workflow_channel::{
     Advance, Initial, ValidateOutput, WorkflowChannel, WorkflowConfiguration,
     freeze_configurations, valid_limit,
@@ -36,6 +36,8 @@ pub struct LoopChannel {
     pub max_model_calls: Option<u64>,
     /// 一轮调查的工具调用上限;缺省不限。
     pub max_tool_calls: Option<u64>,
+    /// 一个普通工具批的并发上限;缺省时有效值为 1。
+    pub max_concurrent_tools: Option<u64>,
     pub initial: Initial,
     pub advance: Advance,
     pub read_output: Option<ValidateOutput>,
@@ -70,6 +72,7 @@ impl LoopChannel {
             configurations: self.configurations.clone(),
             max_model_calls: self.max_model_calls,
             max_tool_calls: self.max_tool_calls,
+            max_concurrent_tools: self.max_concurrent_tools,
             initial: self.initial.clone(),
             advance: self.advance.clone(),
             read_output: self.read_output.clone(),
@@ -86,6 +89,7 @@ impl std::fmt::Debug for LoopChannel {
             .field("interval_ms", &self.interval_ms)
             .field("configurations", &self.configurations)
             .field("timeout_ms", &self.timeout_ms)
+            .field("max_concurrent_tools", &self.max_concurrent_tools)
             .field("read_output", &self.read_output.is_some())
             .finish_non_exhaustive()
     }
@@ -107,6 +111,7 @@ pub fn define_loop_channel(channel: LoopChannel) -> Result<LoopChannel> {
     if !valid_limit(channel.timeout_ms)
         || !valid_limit(channel.max_model_calls)
         || !valid_limit(channel.max_tool_calls)
+        || !valid_max_concurrent_tools(channel.max_concurrent_tools)
     {
         return Err(Error::new("invalid-limits", 400));
     }
@@ -152,6 +157,7 @@ mod tests {
             timeout_ms: None,
             max_model_calls: None,
             max_tool_calls: None,
+            max_concurrent_tools: None,
             initial: initial(),
             advance: advance(),
             read_output: None,

@@ -45,7 +45,7 @@ import type { RewindReceipt, RewindRequest, SafePointPage, SafePointQuery } from
 import { checkedTimeline, visible } from '../records/timeline.js';
 import type { PointKind } from '../records/timeline.js';
 import { decorateTimeline } from './timelineCommit.js';
-import { captureHistory, historyConversations, readHistory } from './history.js';
+import { captureHistory, historyConversations, readContext, readHistory } from './history.js';
 import type { MessagePage, MessageQuery } from './history.js';
 
 export type Action = 'create' | 'execute' | 'read' | 'cancel' | 'rewind';
@@ -281,6 +281,25 @@ function pathWorkflow(channel: Channel): boolean {
   return channel.kind === 'workflow' || channel.kind === 'loop';
 }
 
+/** Restore the tool-batch limit captured when this session was created.
+
+    Older records have no snapshot field and therefore retain the consumer
+    default of one, rather than adopting a later deployment's declaration. */
+function restoredToolConcurrency(channel: Channel, value: unknown): Channel {
+  if (channel.kind === 'generation') return channel;
+  const maxConcurrentTools = value === undefined ? 1 : value;
+  if (typeof maxConcurrentTools !== 'number' || !Number.isSafeInteger(maxConcurrentTools) || maxConcurrentTools < 1) {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  return { ...channel, limits: { ...channel.limits, maxConcurrentTools } };
+}
+
+/** Give a new session its own copy of the declared channel limits. */
+function captureSessionChannel(channel: Channel): Channel {
+  if (channel.kind === 'generation') return channel;
+  return { ...channel, limits: { ...channel.limits } };
+}
+
 /** Write coordination for one session: its inputs, its open work and its journal. */
 export class Session {
   readonly sessionId: string;
@@ -366,6 +385,7 @@ export class Session {
       investigations: () => session.workflow?.delegationEntries() ?? [],
       historyConversations: entries => historyConversations(session, entries),
       readHistory: key => readHistory(session, captureHistory(session), key),
+      readContext: (key, throughIndex) => readContext(session, captureHistory(session), key, throughIndex),
       check: action => this.check(action),
       toolDecision: (action, tool, sources) => this.toolDecision(action, tool, sources),
       secretFor: provider => this.secretFor(provider),
@@ -379,13 +399,18 @@ export class Session {
   /** Create one session: the initialization batch commits before the object is used. */
   static create(options: RestoreOptions): Session {
     const createdAt = now();
-    const channel = options.channel;
-    const init: Change[] = [{
-      id: 'session',
-      value: { sessionId: options.sessionId, channel: channel.name, kind: channel.kind, owner: options.principal, createdAt },
-    }];
+    const channel = captureSessionChannel(options.channel);
+    const sessionRecord: Record<string, unknown> = {
+      sessionId: options.sessionId,
+      channel: channel.name,
+      kind: channel.kind,
+      owner: options.principal,
+      createdAt,
+    };
+    if (channel.kind !== 'generation') sessionRecord.maxConcurrentTools = channel.limits.maxConcurrentTools ?? 1;
+    const init: Change[] = [{ id: 'session', value: sessionRecord }];
     if (channel.kind === 'interactive') init.push(...conversationInit(channel.instructions, createdAt));
-    const session = new Session({ ...options, createdAt });
+    const session = new Session({ ...options, channel, createdAt });
     session.appendBusiness(init, channel.kind === 'interactive' ? 'interactive-start' : undefined);
     session.interactive?.adoptBatch(init);
     return session;
@@ -397,8 +422,8 @@ export class Session {
     if (!isJsonObject(created) || typeof created.createdAt !== 'string') {
       throw new ServiceError('corrupt-session', 503);
     }
-    const channel = options.channel;
-    const session = new Session({ ...options, createdAt: created.createdAt });
+    const channel = restoredToolConcurrency(options.channel, created.maxConcurrentTools);
+    const session = new Session({ ...options, channel, createdAt: created.createdAt });
     session.stop = adoptedStop(options.journal.records.get('stop'));
     if (channel.kind === 'interactive') {
       session.interactiveState().reopen();

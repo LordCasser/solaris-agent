@@ -902,7 +902,7 @@ class RewindArgumentTests(TimelineCommandTestCase):
 
     async def test_a_bad_operation_id_is_rejected(self):
         session = self._session()
-        for value in ("", " ", "op 1", "op/1", "a" * 121, 1, None, ["op1"]):
+        for value in ("", " ", "op 1", "op/1", "a" * 129, 1, None, ["op1"]):
             with self.subTest(operation_id=value):
                 await self._assert_code("invalid-request-id", 400, session.rewind,
                                         operation_id=value, point_id="pn3",

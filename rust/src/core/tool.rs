@@ -1,7 +1,7 @@
 //! 工具层:从模型调用到可审计回执的"证据—投影—配对"单向链。
 //!
 //! 调用路径:registry 选择(channel/配置声明与 server 注册的交集)→ batch 批次
-//! 语义(end 独占、串行、maxToolCalls 预算)→ dispatch 检查当前执行权并
+//! 语义(end 独占、缺省串行/显式有界固定组、maxToolCalls 预算)→ dispatch 检查当前执行权并
 //! 派发 → evidence 保存原值(≤8KB 内联,超限内容寻址 artifact)→
 //! projection 按输出预算生成有界视图 → receipt 与原 ToolCall 终态同批配对
 //! 提交。投影不是新证据,配对回执不能替代原结果;异常收束时闭合未配对
@@ -14,6 +14,7 @@ pub(crate) mod dispatch;
 mod end;
 pub(crate) mod evidence;
 mod mcp;
+mod parallel;
 pub(crate) mod projection;
 mod read_artifact;
 pub(crate) mod receipt;

@@ -12,4 +12,4 @@
 - `request.py`:冻结 request 记录构造与引用生成(采样上限取较小值、`origin`/`purpose`/`owner` 归属字段由执行层给出后原样写入)、派发前最小上下文预算判定。
 - `attempt.py`:单次协议发送、期限有界等待、结果事件校验、usage 事件折叠(累计快照与确认并集)、失败观测随异常传递(`_carry`/`_observation`),以及 pending/成功/失败/stop-unknown attempt 记录构造(成功与失败记录均携带 `usage` 与非空 `finalFields`)。
 
-**共同合同**:[根 openspec](../../../../../openspec/) · [usage-statistics](../../../../../openspec/specs/usage-statistics/spec.md) · [generation-channel](../../../../../openspec/specs/generation-channel/spec.md)(最小预算校验已实现;估算校正、余量与压缩未实现)
+**共同合同**:[根 openspec](../../../../../openspec/) · [usage-statistics](../../../../../openspec/specs/usage-statistics/spec.md) · [generation-channel](../../../../../openspec/specs/generation-channel/spec.md)(最小预算校验已实现;估算校正与可配置余量未实现,会话阻塞压缩由 execution 编排)

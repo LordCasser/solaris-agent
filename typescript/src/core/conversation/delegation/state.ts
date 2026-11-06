@@ -15,6 +15,7 @@ import { ServiceError } from '../../../errors/serviceError.js';
 import type { ProviderProtocol } from '../../../llm/types.js';
 import type { ProviderModel } from '../../../definitions/provider.js';
 import type { Sampling } from '../../../definitions/configOptions.js';
+import type { HistoryMessage } from '../../context/messages.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import type { CallRecord } from '../../tool/records.js';
 import type { Change } from '../../../storage/journal.js';
@@ -89,6 +90,8 @@ export type DelegationPort = {
   /** Fixed-path history consumption; live carriers still own execution and indices. */
   historyConversations(entries: ReadonlyMap<string, ConversationEntry>): ReadonlyMap<string, ConversationEntry>;
   readHistory(conversationKey: string): readonly ConversationMessage[];
+  /** The authorized model projection through one closed physical boundary. */
+  readContext(conversationKey: string, throughIndex: number): { messages: readonly HistoryMessage[]; untilCommit: number };
   check(action: 'read' | 'execute'): void;
   toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null;
   secretFor(provider: Provider): string;

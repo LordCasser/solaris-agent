@@ -1396,6 +1396,7 @@ fn loop_channel() -> Channel {
         timeout_ms: None,
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         initial: Arc::new(|content: &str| Ok(json!({"question": content}))),
         advance,
         read_output: None,

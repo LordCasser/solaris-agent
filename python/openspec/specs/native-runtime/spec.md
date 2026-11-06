@@ -14,7 +14,7 @@
 
 > 来源:旧 native-runtime「JSON 定义与 Python 回调分离」;改写(工厂名、模块落点与恢复入口按新树)。
 
-Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`、`define_interactive_channel`、`define_workflow_channel`、`define_loop_channel`、`define_tool`)加宿主 callable 装配运行时,把可持久化配置与部署代码分开。Python 侧工厂参数与公开方法 SHALL 使用 `snake_case`(`registered_tools`、`interval_ms`、`read_output`),持久记录与共享 JSON 字段 SHALL 保留共同拼写(`sessionId`、`requestId`、`turnId`、`callRef`、`deadlineAt`、`scheduledAt`、`nextAt`)。`server/agent_server.py` 的装配绑定 SHALL 只在内存持有 callable;只有 `definitions/` 的声明值、`records/` 的记录与 `core/` 的派生事实进入 Journal。冷重放 SHALL 由 `session/session.py` 的 `Session.restore` 与宿主当前装配重建执行,不序列化、不反序列化函数或 Python 对象图,也不按记录猜测替代实现。
+Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`、`define_interactive_channel`、`define_workflow_channel`、`define_loop_channel`、`define_tool`)加宿主 callable 装配运行时,把可持久化配置与部署代码分开。Python 侧工厂参数与公开方法 SHALL 使用 `snake_case`(`registered_tools`、`interval_ms`、`read_output`),持久记录与共享 JSON 字段 SHALL 保留共同拼写(`sessionId`、`requestId`、`turnId`、`callRef`、`deadlineAt`、`scheduledAt`、`nextAt`)。`server/agent_server.py` 的装配绑定 SHALL 只在内存持有 callable;只有 `definitions/` 的声明值、`records/` 的记录与 `core/` 的派生事实进入 Journal。冷重放 SHALL 由 `session/session.py` 的 `Session.restore` 与宿主当前装配重建执行,不序列化、不反序列化函数或 Python 对象图,也不按记录猜测替代实现。interactive/workflow/loop 的 definitions SHALL 校验可选 `limits.maxConcurrentTools` 为正安全整数;generation 的 limits allowlist SHALL 拒绝该字段。`server/agent_server.py` SHALL 将可选工具并发值写入 session 记录的内部 `toolLimits`,`Session` SHALL 复制 channel limits 并在恢复时以该快照还原原值(缺省仍为 absent),不因同名 channel 的新装配放大既有 session 配置;快照校验失败视为 `corrupt-session`。
 
 #### Scenario: 记录引用的配置不在当前装配中
 - **WHEN** 已提交 workflow 检查点引用的配置名在当前装配中不存在,宿主重开 session 后继续调用 `ctx.request` 或 `ctx.investigate`
@@ -66,6 +66,14 @@ Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`�
 - **WHEN** channel 声明的 `maxOutputTokens` 高于或低于目录项上限
 - **THEN** 冻结请求取两者较小值,采样声明不能抬高模型上限
 
+### Requirement: 普通工具组由原 asyncio 驱动任务收束
+
+Python SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conversations/spec.md) 和 [S6 设计](../../../../openspec/changes/rewrite-native-sdks/design-s6-tools.md)在 `core/tool/batch.py` 消费冻结上限,缺省路径保留原串行实现。显式并行组的 worker SHALL 只等待宿主返回的 awaitable 并返回内存结果;`receipt.py` 的 Journal 提交、消息索引分配及结果采用 SHALL 仍由原驱动任务执行。组等待 SHALL 使用原绝对 deadline 的剩余时间;退出时取消未结 worker 并有限让出清理,不得以无界 gather 阻塞 Session 关闭。吞取消的迟到 worker 没有提交或推进资格。`receipt.open_running` SHALL 保留已有 prepared 与终态守卫,`delegation.state.suspended_wait` SHALL 排除显式未派发的 observe 占位,已接纳等待仍由原恢复路径续等。
+
+#### Scenario: 组内工具不返回
+- **WHEN** 原输入期限到达或宿主取消,组内 awaitable 仍未返回
+- **THEN** 原驱动任务中断组等待并沿原所有者收束,迟到 worker 只能返回内存值,不能追加 Journal 或派发后组
+
 ### Requirement: 单事件循环拥有执行状态,提交就地串行
 
 > 来源:旧 native-runtime「单事件循环拥有执行状态」;改写(新树没有存储锁、epoch 与观察器发布队列,串行性改由同步提交片段与已提交状态复查保证)。
@@ -84,7 +92,7 @@ Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`�
 
 来源:[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 的身份与执行接纳合同、[S3 SDK 接纳接口](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#sdk-读取与接纳接口)。
 
-`Session.submit(*, request_id, content, branch_id=None)` SHALL 转发至 `session/admission.py` 的同步接纳函数;requestId 的全 session 幂等查找 SHALL 先于新输入参数校验,命中时仅在当前 `read` 权成立后返回原 Submission。分支检查、staging、append、apply 与句柄登记 SHALL 沿用同一无 `await` 片段,不引入 `asyncio.Lock`、epoch 或回滚。interactive/workflow 的 staging SHALL 从该片段的 current 保存输入 `branchId`,包括 queued;原记录克隆保留它,消息不重复保存分支标记。workflow 初建分支 SHALL 通过实际 timeline metadata 识别:`baseHead` 对应无 parent 的 root,且 branch 的 `createdSeq` 等于该 root 的 `seq`;普通 content 不在 rewind 分支重新解析 initial。generation/loop 缺省接纳 SHALL 在检查 timeline 之前沿用原 staging,显式 branch 沿共同不支持语义拒绝。continuation 不由普通 content 实现。
+`Session.submit(*, request_id, content, branch_id=None)` SHALL 转发至 `session/admission.py` 的同步接纳函数;requestId 的全 session 幂等查找 SHALL 先于新输入参数校验,命中时仅在当前 `read` 权成立后返回原 Submission。`admission._lookup_submission` SHALL 为 submit、interrupt_and_send 与 continuation 共用的纯查找,只将字符串交给既有 `Session._submissions`;非字符串 SHALL 跳过该查找,沿各入口既有分支、授权与定位顺序到达 `_validate` 时以 `invalid-request-id`/400 拒绝,不得在字典查找泄漏 `TypeError`,也不把正文、branch 或完整 ID 格式校验提前到旧 ID 返回之前。分支检查、staging、append、apply 与句柄登记 SHALL 沿用同一无 `await` 片段,不引入 `asyncio.Lock`、epoch 或回滚。interactive/workflow 的 staging SHALL 从该片段的 current 保存输入 `branchId`,包括 queued;原记录克隆保留它,消息不重复保存分支标记。workflow 初建分支 SHALL 通过实际 timeline metadata 识别:`baseHead` 对应无 parent 的 root,且 branch 的 `createdSeq` 等于该 root 的 `seq`;普通 content 不在 rewind 分支重新解析 initial。generation/loop 缺省接纳 SHALL 在检查 timeline 之前沿用原 staging,显式 branch 沿共同不支持语义拒绝。continuation 不由普通 content 实现。
 
 #### Scenario: 在新分支重试旧输入
 - **WHEN** session 从 A rewind 到 B,调用方以 A 的原 requestId 和非法新 content、显式旧 branch 重试
@@ -98,7 +106,9 @@ Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`�
 
 来源:[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 与 [S3 控制接线](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)。
 
-`Session.cancel(turn_id=None, *, scope=None, queue=None, branch_id=None)` SHALL 只为 interactive/workflow 提供 branch 绑定。操作开始时,实现 SHALL 捕获显式 `branch_id` 或原 `current.branchId`,并在调用宿主 cancel 授权前完成捕获;给定空值或非字符串 branch SHALL 返回 `invalid-branch-id`,generation/loop 的有效显式 branch SHALL 返回 `unsupported-capability`,省略 branch 时沿用原行为。会话级目标 SHALL 只在捕获 branch 自己的 inputs 中选择,不得把祖先分支终态当成当前空分支的取消对象。
+`Session.cancel(turn_id=None, *, scope=None, queue=None, branch_id=None)` 与 `Session.interrupt_and_send(*, request_id, content, turn_id=None, scope=None, queue=None, branch_id=None)` SHALL 保留公开签名并薄委托至 `session/stop.py` 的对应 async 函数。该模块 SHALL 仅借用既有 Session 协调目标解析、参数规范化、停止 staging、append 与 mirror,不反向导入 Session、不增加 controller、Protocol、状态容器或回调端口。Session SHALL 继续唯一持有 Journal、投影、驱动任务与生命周期;`_settle_stop`、`stop_wait`/`STOP_WAIT_SECONDS`、`record_stop_unknown`、`when_idle`、close 与恢复 SHALL 留在 `session/session.py`。interactive/workflow 的 `stage_cancel`、branch_control 的捕获/复核、admission 的身份查找/校验与 delegation child 的任务级联 SHALL 保持原所有者。共同语义见[根 session-service](../../../../openspec/specs/session-service/spec.md#requirement-有限取消与关闭),本项只迁移内部事务职责。
+
+`session/stop.py` 的 `cancel` SHALL 只为 interactive/workflow 提供 branch 绑定。操作开始时,实现 SHALL 捕获显式 `branch_id` 或原 `current.branchId`,并在调用宿主 cancel 授权前完成捕获;给定空值或非字符串 branch SHALL 返回 `invalid-branch-id`,generation/loop 的有效显式 branch SHALL 返回 `unsupported-capability`,省略 branch 时沿用原行为。会话级目标 SHALL 只在捕获 branch 自己的 inputs 中选择,不得把祖先分支终态当成当前空分支的取消对象。
 
 精确 `turn_id` SHALL 仍只通过主 `_inputs` 中的 `turnId` 寻址,child/investigation turn 不可寻址;目标 input 的原 `branchId` 必须等于捕获 branch,否则沿用 `nothing-to-cancel`。匹配的已终态目标 SHALL 在当前 cancel 权成立后只读返回原回执,即使 branch 已冻结,不得写记录。未点名或仍开放的精确目标 SHALL 在授权之后以及停止批最终 append 边界复核捕获 branch 仍是 current;若已切换 SHALL 报 `stale-branch`,不得转向新 branch。检查、停止批装配与既有 append SHALL 保持同步无 await 的提交边界;取消选择、停止优先、有界 join、stop-unknown 记账与队列推进保持原语义。组合打断的接纳与幂等定序见下方独立约束。
 
@@ -122,7 +132,7 @@ Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`�
 
 新 ID SHALL 通过 `session/branch_control.py` 捕获 interactive/workflow 的显式 branch 或原 current,授权后复核仍为 current。精确 turn SHALL 仍仅通过主 input 绑定解析,并以 `require_input_branch` 核对原 branch;不匹配沿原 `nothing-to-cancel` 拒绝。没有开放目标或匹配目标已终态时 SHALL 退化到原 `submit(branch_id=捕获目标)` 纯接纳,不返回旧 turn 回执、不写 stop;workflow fork 的普通 content 仍沿 admission 返回 `invalid-input`,generation/loop 默认降级不变,有效显式 branch 沿 `unsupported-capability` 拒绝,旧 ID 保持上述读取优先。
 
-开放目标 SHALL 沿原 validate、cancel_choices、preserve 容量检查、stage_admission 与 stage_stop 路径装配;新 input SHALL 保存捕获 branchId,并继续通过 keep/pending 排除同批 discard。两批 staging 完成后、最终 append 前 SHALL 再以 `require_current_branch` 复核捕获目标,阻止宿主授权或时钟回调重入切换后的过时提交。接纳与停止 SHALL 保持一次 append;Submission 登记 SHALL 继续夹在 append 与 mirror 之间,`settle_stop` 的有界 join、stop-unknown、最后 pump 次序保持不变,不新增锁、epoch 或停止状态。
+开放目标 SHALL 由 `session/stop.py` 沿原 `admission._validate`、`cancel_choices`、preserve 容量检查、`interactive.stage_admission` 与 `_stage_stop` 路径装配;新 input SHALL 保存捕获 branchId,并继续通过 keep/pending 排除同批 discard。两批 staging 完成后、最终 append 前 SHALL 再以 `branch_control.require_current_branch` 复核捕获目标,阻止宿主授权或时钟回调重入切换后的过时提交。接纳与停止 SHALL 保持一次 `Session.append`;Submission 登记 SHALL 继续夹在 append 与 `_mirror_stop` 之间,最后调用既有 `Session._settle_stop`,保持有界 join、stop-unknown、最后 pump 次序不变,不新增锁、epoch 或停止状态。
 
 #### Scenario: 开放目标的组合批与原 branch
 - **WHEN** A 的主 turn 开放且已有 queued 输入,调用方对 A 执行新 ID 的 interrupt_and_send
@@ -166,6 +176,8 @@ Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`�
 
 来源:[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 与 [S3 rewind 目标授权接线](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#rewind-目标授权接线)。
 
+`session/branches.py` 的 `_operation` SHALL 以既有字符串类型检查与 `_OPERATION_ID.fullmatch` 落实[根 timeline-branches「分叉的持久原子性与幂等」](../../../../openspec/specs/timeline-branches/spec.md#requirement-分叉的持久原子性与幂等)的公开身份格式,覆盖完整 128 字符额度;检查 SHALL 保持在 rewind 授权、timeline 与回执读取之前,非法值沿既有 `ServiceError("invalid-request-id")` 返回 400 且零写入。内部回执键 SHALL 继续由 `rewind:` 拼接原 operationId,不扣除该前缀长度,不改变回执字段或版本。
+
 `session/branches.py` 的 `rewind` SHALL 保留当前独立 rewind 授权,从完整 `checked_timeline` 定位 point,并在真实祖先链包含 `point.nodeId` 的已提交分支捕获 History snapshot;current 可达时 SHALL 优先使用 current,否则 SHALL 使用包含目标的实际分支链。快照 SHALL 固定 `head=point.nodeId`、祖先 seq 集合与本次物理上界,不得以当前 latest 正文替代目标。interactive SHALL 将该快照主 conversation 的 `conversation_messages` 交给 `history.authorize`;workflow SHALL 仅从该快照读取真实 checkpoint,按调查条目原 conversationKey 逐个调用同一 History 闭包,零调查仍 SHALL 检查 session read。原 preparedRef 的物化与 sources 解释 SHALL 复用 History 所有者,不得扫描全卷 call/source、改写继承身份或虚构 initial point。
 
 宿主同步授权可重入,返回后实现 SHALL 在原同步提交段重新 `checked_timeline`,先重查 operationId:同参已完成 SHALL 返回原回执,异参 SHALL 冲突;新操作 SHALL 再比较完整 expected branch/head、point 与当前 open work,才调用原 `_commit` 一次 append/apply 四记录。原 operationId 同参重试 SHALL 也在原 point 的当前 read/source 权成立后交付,不得因后来 current 改变而再次切换。拒绝与无法确认授权 SHALL 零追加、不接纳 input、不派发模型或工具,不取消、恢复或等待;safe_points 分页、旧点资格与 open_work 计数 SHALL 保持原语义。
@@ -182,7 +194,7 @@ Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`�
 
 > 来源:旧 native-runtime「日志单写者提交是发布边界」与「Python Journal 候选按写集验证受影响约束」的冷重放场景;改写(删除候选 root、写集热校验与线程追加语句;新树 Journal 只校验批次与逐行重放)。
 
-存储引擎 SHALL 是每 session 一个追加式 JSONL 文件 `data_dir/<channel>/<sessionId>.jsonl`(`storage/journal.py`),每批一行 `{version:1, seq, changes}`,不引入数据库、独立索引文件或跨 session 日志。`Journal.append` SHALL 在写入前校验批次:变更 id 形状与批内唯一 → `invalid-change`,JSON 不可编码或含 NaN → `invalid-json`,单行超过 1 MiB → `record-too-large`;写入成功后才 SHALL 更新 `records` 与 `seq`;`write`/`flush`/`os.fsync` 任一失败 SHALL 置 faulted,并以 `storage-failed` 拒绝本次及全部后续 append。冷重放 SHALL 逐行校验 `version`、`seq` 从 1 连续与批次形状;完整区域内任何坏行(含中间坏行与 UTF-8 解码失败)SHALL 以 `corrupt-session` 拒绝且不修改文件;末行缺换行符时 SHALL 先按完整批次判据尝试保留并补写换行,解析失败才截断尾修。`session/session.py` SHALL 只在 append 返回后调用 `apply_batch`。
+存储引擎 SHALL 是每 session 一个追加式 JSONL 文件 `data_dir/<channel>/<sessionId>.jsonl`(`storage/journal.py`),每批一行 `{version:1, seq, changes}`,不引入数据库、独立索引文件或跨 session 日志。`Journal.append` SHALL 在写入前校验批次:变更 id 形状与批内唯一 → `invalid-change`,JSON 不可编码或含 NaN → `invalid-json`,单行超过 1 MiB → `record-too-large`;内部记录 id SHALL 是非空字符串,以 ASCII 字母数字起始,其余字符只允许 `[A-Za-z0-9_.:-]`,不另设长度上限,也不解释业务前缀;公开 requestId 的 128 字符上限 SHALL 留在入口 validator,内部命名空间不得缩短其可接纳范围(见[根 session-service「持久接纳」](../../../../openspec/specs/session-service/spec.md#requirement-持久接纳与原-id-去重));写入成功后才 SHALL 更新 `records` 与 `seq`;`write`/`flush`/`os.fsync` 任一失败 SHALL 置 faulted,并以 `storage-failed` 拒绝本次及全部后续 append。冷重放 SHALL 逐行校验 `version`、`seq` 从 1 连续与批次形状;完整区域内任何坏行(含中间坏行与 UTF-8 解码失败)SHALL 以 `corrupt-session` 拒绝且不修改文件;末行缺换行符时 SHALL 先按完整批次判据尝试保留并补写换行,解析失败才截断尾修。`session/session.py` SHALL 只在 append 返回后调用 `apply_batch`。
 
 #### Scenario: 批次追加抛错
 - **WHEN** 写入、刷新或 fsync 失败,或只完成部分追加
@@ -441,3 +453,37 @@ SDK SHALL 以 ISO-8601 UTC 文本保存全部持久时间戳(记录 `createdAt`/
 #### Scenario: 缺失包数据
 - **WHEN** 安装产物遗漏 prompts 资产
 - **THEN** 导入即失败并暴露缺失路径,不会以空提示词继续装配
+
+### Requirement: 固定快照的闭合 step 解释归 records
+
+来源:[S4 闭合 step 设计](../../../../openspec/changes/rewrite-native-sdks/design-s4-closure.md)「事实归属与纯函数接口」。本项仅规定 Python records 解释接口,不代表压缩执行接线或完整 S4 已交付。
+
+`records/closure.py` SHALL 提供 `closed_step_ends(records, conversation_key, messages) -> tuple[int, ...]`。入参 SHALL 为同一固定历史版本的 records dict 与已校验、按物理 index 排序的原始消息,dict SHALL 保持 Journal 物理首插序。实现 SHALL 沿该顺序为目标 conversation 的各 turn 保留最近的 answer 请求,在对应 `message:<conversationId>:<index>` 的 assistant 首次插入位置确定归属;summary、ask、其它 conversation 或 turn SHALL NOT 覆盖该关联,没有 assistant 的请求 SHALL NOT 产生 step。每个准备位置至多一次 replacement,`replaces` SHALL 与原请求共用逻辑请求族,不增加替换图或持久 step 记录。
+
+每个 step SHALL 独立检查该请求族全部 attempt 是否仍有 pending,以及工具声明与回执是否以同 turn、callRef 和原 provider callId 配对;后续或兄弟请求、summary 与 ask 的 pending SHALL NOT 使早先 step 重新开放。错配回执 SHALL 沿既有 `corrupt-session`/503 拒绝。无工具的闭合结束位置 SHALL 为 assistant.index+1,工具批 SHALL 为最后一个匹配回执.index+1;未配对或没有 answer 归属的 assistant SHALL 保持开放,结果 SHALL NOT 越过首个开放决策。物理下标 SHALL 保留分支过滤后的间隙,不得按消息列表位置重新编号。解释 SHALL 只读入参,不读取 Session、不依赖 core、不做 I/O 或授权、不修改消息或维护第二份运行态/持久索引。
+
+#### Scenario: 同一 running turn 中已有闭合工具轮次
+- **WHEN** 固定快照中同一 running turn 的较早 answer 已有 assistant 与全部匹配回执,较晚 answer 自己仍有 pending attempt 或未配对调用
+- **THEN** `closed_step_ends` 返回早先轮次的物理结束位置,不等待 turn 终态,也不越过较晚开放 step
+
+#### Scenario: 首插序与冷重放保持闭合结果
+- **WHEN** 非字典序 request id 的记录经真实 Journal 追加、旧 attempt 终态修订,再固定同一上界并冷重开
+- **THEN** 实时与冷重开的 records 首插序及闭合结果相等,后来兄弟后缀不改变旧快照;调用不增加日志、不改 records 或原始消息
+
+### Requirement: 闭合 step 压缩消费固定原文与当前来源权
+
+来源:[共同工具会话合同](../../../../openspec/specs/tool-conversations/spec.md)与[S4 接线设计](../../../../openspec/changes/rewrite-native-sdks/design-s4-closure.md)。interactive 主轮、workflow 调查和 loop 轮内调查 SHALL 通过既有 `run_round` 消费同一 History snapshot 的闭合 step 结束位置,不等待整个 turn 终态。context SHALL 只负责物理选区、预算与摘要投影;旧冻结请求、原始消息和 provider 工具配对 SHALL 保持原身份。摘要 start 与采用 SHALL 各由现有业务提交边界整批持久化。
+
+合法摘要返回后,execution SHALL 先尊重已保存的停止与关闭及原绝对期限,再复核当前 execute 权并调用 History 准备结果的 `recheck()` 复核原 snapshot/original 的当前来源读取权;授权回调后最终采用仍复核停止/关闭/期限。关闭期间放弃摘要 SHALL 沿原取消路径保留恢复检查点,不得返回原超预算请求令调用方误写预算失败。摘要两次派发 SHALL 分别写编号1/2的pending和终态,不得覆盖首个attempt或丢失其费用事实。该端口 SHALL 捕获原准备版本,不读取 latest 或将摘要文本作为授权依据;execution SHALL NOT 为此反向导入 session。冻结 ask SHALL 保存私有 `historyUntilCommit`,来源读取 SHALL 按所选路径的原上界还原采用版本与原消息,后续滚动采用或新来源不得扩大旧 ask 的读取闭包。
+
+#### Scenario: 长调查中的闭合前缀进入摘要
+- **WHEN** 同一 running turn 已完成多个工具 step,后续 answer 输入超过预算且存在满足近期原文预算的闭合前缀
+- **THEN** 摘要不带工具,继承原请求模型、执行归属与期限,采用后的 answer 继续调查;工具不重做,原始消息与旧冻结请求不改写
+
+#### Scenario: 摘要等待期间撤销原来源读取权
+- **WHEN** 摘要返回合法候选前宿主撤销原工具来源 read 权,且原输入尚未停止
+- **THEN** 当前来源复查拒绝采用与后续 answer 派发,摘要 attempt 已确认的结果及费用事实仍保存;若输入已取消则停止优先,不再触发来源读取
+
+#### Scenario: 滚动采用之后读取旧 ask
+- **WHEN** ask 冻结后目标又产生新来源并采用覆盖更大范围的摘要,随后实时或冷重开读取原 ask 回执
+- **THEN** 读取按原 `historyUntilCommit` 的采用版本还原来源,原来源撤权仍拒绝,仅后来来源撤权不影响旧 ask,读取不追加日志

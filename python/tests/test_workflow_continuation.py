@@ -551,15 +551,36 @@ class WorkflowContinuationTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_journal_rejection_registers_no_dead_handle(self):
         def advance(state, ctx):
             if not state["saved"]:
-                ctx.save("A3")
+                ctx.save("s" * 360_000)
             else:
                 ctx.finish("done")
         session = self.create(self.channel(advance))
-        original = await session.submit(request_id="A", content="input")
-        await original.wait()
+        # Input and checkpoint each fit; inheriting both exceeds one line.
+        original = await session.submit(
+            request_id="A", content="c" * 360_000)
+        self.assertEqual((await original.wait())["status"], "completed")
+        self.assertTrue(all(len(line) <= 1024 * 1024 for line in
+                            self.path(session).read_bytes().splitlines(True)))
         branch = self.fork(session)
-        # Real Journal validation rejects its input id before any append.
-        await self.rejected(session, "invalid-change", request_id="B" * 128,
-                            branch_id=branch["branchId"])
-        valid = await session.continue_workflow(request_id="B", branch_id=branch["branchId"])
+        before = self.unchanged(session)
+        records = session.journal.snapshot()
+        workflow = session._workflow
+        for _ in range(2):
+            with self.assertRaises(ServiceError) as raised:
+                await session.continue_workflow(
+                    request_id="refused", branch_id=branch["branchId"])
+            self.assertEqual((raised.exception.code, raised.exception.status),
+                             ("record-too-large", 413))
+            self.assertEqual(self.unchanged(session), before)
+            self.assertEqual(session.journal.snapshot(), records)
+            self.assertIs(session._workflow, workflow)
+            self.assertNotIn("input:refused", session.journal.records)
+            self.assertNotIn("refused", session._submissions)
+        self.assertEqual(self.parsed, ["c" * 360_000])
+        # The smaller workflow-start prefix can still accept and run normally.
+        start = next(item for item in session.safe_points()["items"]
+                     if item["kind"] == "workflow-start")
+        smaller = self.fork(session, point=start, operation_id="smaller")
+        valid = await session.continue_workflow(
+            request_id="B", branch_id=smaller["branchId"])
         self.assertEqual((await valid.wait())["status"], "completed")

@@ -478,6 +478,7 @@ async fn workflow_cancellation_uses_own_inputs_and_nonbranch_kinds_keep_default_
         advance,
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         read_output: None,
         delegation: None,
     })
@@ -505,6 +506,7 @@ async fn workflow_cancellation_uses_own_inputs_and_nonbranch_kinds_keep_default_
         timeout_ms: None,
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         read_output: None,
     })
     .unwrap();

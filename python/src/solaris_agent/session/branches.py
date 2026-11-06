@@ -52,9 +52,9 @@ _LIVE_TURNS = ("running", "blocked")
 _RECEIPT_FIELDS = ("operationId", "pointId", "expectedHead", "from", "branch",
                    "commitSeq")
 _HEAD_FIELDS = {"branchId", "head"}
-#: operationId 同时是回执记录的日志键片段,故长度按日志 id 规则收紧
-#: (`rewind:` 前缀 7 字符 + 120 = 127,不超过日志层 128 的上限)。
-_OPERATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$")
+#: operationId 遵循共同公开身份格式:1–128 个 ASCII 字符,首字符为字母数字,
+#: 后续允许字母数字或 _ . : -;内部 `rewind:` 前缀不占该额度。
+_OPERATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _SAFE_POINTS_CURSOR_FIELDS = {"kind", "sessionId", "channel", "branchId", "head",
                               "untilCommit", "nextPosition"}
 _SAFE_POINTS_CURSOR_TEXT = re.compile(r"^[A-Za-z0-9_-]+$")

@@ -626,6 +626,20 @@ impl Session {
         super::history::history(self, target)
     }
 
+    /// 同一次固定版本的已授权原文、记录首插序与模型摘要投影。
+    pub(crate) fn history_context(&self, target: Target<'_>) -> Result<super::ContextHistory> {
+        super::history::context(self, target)
+    }
+
+    /// ask 的最近闭合物理前缀:同一次准备中授权原文并采用该版本的摘要。
+    pub(crate) fn history_context_through(
+        &self,
+        target: Target<'_>,
+        through_index: u64,
+    ) -> Result<super::ContextHistory> {
+        super::history::context_through(self, target, through_index)
+    }
+
     /// 当前路径目标对话实际引用到的已提交调用(只读派生,不授权)。
     pub(crate) fn artifact_calls(&self, target: Target<'_>) -> Result<Vec<Value>> {
         super::history::artifact_calls(self, target)
@@ -645,7 +659,8 @@ impl Session {
         }
     }
 
-    /// 固定当前路径的主 conversation 消息(含 0 号前缀)。
+    /// 测试中的主对话原文对照;生产读取使用 history_of 或 history_context。
+    #[cfg(test)]
     pub(crate) fn history(&self) -> Result<Vec<Value>> {
         self.history_of(Target::Main)
     }

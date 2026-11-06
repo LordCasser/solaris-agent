@@ -17,6 +17,12 @@ interactive SHALL 使用一个持续主 conversation，历史沿当前分支投�
 
 启动队首前 SHALL 按接纳时保存的绝对期限判断其是否仍有效；已过期的 queued 输入直接保存为 `discarded`，原因为 `deadline`，不创建 turn、不追加其用户消息、不派发模型。随后继续按接纳顺序检查下一项；该规则同样适用于停止收尾后的推进与显式恢复，不延长原期限。
 
+`limits.maxQueuedInputs` SHALL 为可省略的正安全整数，省略表示不设队列容量上限；该项只适用于 interactive。容量只计尚未纳入 turn 的 queued 输入，不计正在执行的输入。新接纳会使队列超过上限时 SHALL 以 `queue-full`/429 拒绝，零追加且不登记新输入句柄；已接纳 requestId 的幂等读取不再次占用容量。事务化打断使用 `queue=preserve` 时 SHALL 按保留的队列加本次新输入判容量，超限不停止旧 turn；`queue=discard` 同批释放旧队列，不得因释放前已满而拒绝本次新输入。
+
+#### Scenario: 已满队列的接纳与打断
+- **WHEN** 声明上限的 interactive 队列已满，收到普通新输入或 preserve 打断请求
+- **THEN** 返回 queue-full/429，输入与停止决定均不追加；同 ID 重试仍按当前读取权返回原输入，discard 打断可在同批丢弃旧队列并接纳新输入
+
 #### Scenario: 工作中收到第二条输入
 - **WHEN** 当前 turn 正在执行且队列能力开启、容量允许，followUp 绑定当前分支
 - **THEN** 第二条输入持久接纳为 queued，当前 turn 不被中断或改写；前一 turn 成功收尾后才开始处理它

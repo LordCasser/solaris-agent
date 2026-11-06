@@ -38,7 +38,7 @@ import { offer } from '../core/conversation/delegation/specs.js';
 import type { QueueChoice, Session, StopRecord } from './session.js';
 import { stopWaitMs } from './session.js';
 import { Submission } from './submission.js';
-import { captureHistory, checkedMessages, messages, readHistory } from './history.js';
+import { captureHistory, checkedMessages, messages, readContext } from './history.js';
 import type { MessagePage, MessageQuery } from './history.js';
 
 /** Delivery state of one accepted input; the turn record owns what happened to it.
@@ -224,7 +224,13 @@ export class InteractiveSession {
       else startTurn(draft, accepted);
       return { changes: draft.changes, record: accepted };
     });
+    const reentrant = this.session.submissions.get(requestId);
+    if (reentrant !== undefined) {
+      this.session.check('read');
+      return reentrant;
+    }
     assertAdmissionBranch('interactive', this.session.journal.records, delivery.record.branchId);
+    this.assertQueueCapacity(delivery.changes);
     this.commit(delivery.changes);
     const submission = new Submission(requestId);
     this.session.submissions.set(requestId, submission);
@@ -336,7 +342,9 @@ export class InteractiveSession {
       this.session.check('read');
       return existing;
     }
-    this.commitStop([inputChange(admitted), ...changes], stop, branchId);
+    const batch = [inputChange(admitted), ...changes];
+    this.assertQueueCapacity(batch);
+    this.commitStop(batch, stop, branchId);
     const submission = new Submission(requestId);
     this.session.submissions.set(requestId, submission);
     await this.settleStop(target);
@@ -470,6 +478,24 @@ export class InteractiveSession {
     return messages(this.session, options);
   }
 
+  /** Judge the queue this staged admission leaves after promotion or discard.
+
+      Run after staging callbacks: a synchronous clock callback can admit
+      another input while the candidate batch is being assembled. This set
+      derives only from committed queue state and this batch's input revisions. */
+  private assertQueueCapacity(changes: readonly Change[]): void {
+    const maximum = this.channel.limits.maxQueuedInputs;
+    if (maximum === undefined) return;
+    const queued = new Set(this.queue);
+    for (const change of changes) {
+      if (!change.id.startsWith('input:')) continue;
+      const input = change.value as InteractiveInput;
+      if (input.status === 'queued') queued.add(input.requestId);
+      else queued.delete(input.requestId);
+    }
+    if (queued.size > maximum) throw new ServiceError('queue-full', 429);
+  }
+
   /** Build the admission record; a declared timeout starts its deadline here. */
   private accepted(requestId: string, content: string, branchId = currentBranch(this.session.journal.records)): InteractiveInput {
     const record: InteractiveInput = { requestId, content, branchId, status: 'queued', acceptedAt: now() };
@@ -588,7 +614,10 @@ export class InteractiveSession {
       model: session.model,
       provider: session.provider,
       protocol: session.protocol,
-      get history() { return readHistory(session, captureHistory(session)); },
+      readContext: () => readContext(session, captureHistory(session), CONVERSATION_KEY),
+      settled: () => session.closing || this.turnOf(requestId)?.status !== 'running',
+      appendContext: changes => this.appendContext(requestId, changes),
+      recordSummaryAttempt: (ref, attempt) => this.recordSummaryAttempt(requestId, ref, attempt),
       tools: this.tools,
       toolChain: this.toolChain(requestId, turn),
       requestId,
@@ -628,6 +657,9 @@ export class InteractiveSession {
       definitions,
       registry: session.tools,
       maxToolCalls: this.channel.limits.maxToolCalls,
+      maxConcurrentTools: this.channel.limits.maxConcurrentTools,
+      deadlineAt: this.inputs.get(requestId)?.deadlineAt,
+      dispatchOpen: () => !session.closing && this.turnOf(requestId)?.status === 'running' && !(delegation?.closing ?? false),
       artifactsDir: artifactsDirOf(session.journal.path),
       records: session.journal.records,
       turnId: turn?.turnId ?? '',
@@ -687,9 +719,29 @@ export class InteractiveSession {
       receipts — may land late. A session close stops every write instead: it
       is not a business stop and keeps the checkpoint exactly as committed. */
   private appendBatchFacts(requestId: string, changes: readonly Change[]): void {
-    if (this.session.delegation?.closing ?? false) return;
+    if (this.session.closing || (this.session.delegation?.closing ?? false)) return;
     if (this.turnOf(requestId) === undefined) return;
     this.commit(changes);
+  }
+
+  /** Compaction facts stay with the original running turn and admitted branch. */
+  private appendContext(requestId: string, changes: readonly Change[]): boolean {
+    const turn = this.turnOf(requestId);
+    if (this.session.closing || this.session.submissions.get(requestId)?.signal.aborted || turn?.status !== 'running') return false;
+    requireCurrentBranch(this.session.journal.records, this.inputs.get(requestId)?.branchId);
+    this.commit(changes);
+    return true;
+  }
+
+  /** A stop closes only this summary's already-registered pending attempt. */
+  private recordSummaryAttempt(requestId: string, ref: string, attempt: AttemptRecord): boolean {
+    if (this.session.closing) return false;
+    if (attempt.status !== 'failed' || attempt.error.code !== 'stop-unknown') return this.recordAttempt(requestId, ref, attempt);
+    const id = attemptKey(ref, attempt.number);
+    const pending = this.session.journal.records.get(id);
+    if (!isJsonObject(pending) || pending.status !== 'pending') return false;
+    this.commit([{ id, value: attempt }]);
+    return true;
   }
 
   /** Persist one attempt unless the turn already settled; a saved stop wins.

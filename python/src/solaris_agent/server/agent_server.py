@@ -8,6 +8,7 @@ from ..definitions import split_model, validate_provider
 from ..errors import ServiceError
 from ..llm import ChatCompletions
 from ..session import Session, require_authority
+from ..session.session import _tool_limit_snapshot
 from ..session.commit import decorate_timeline
 from ..storage import Journal, VolumeLock
 from ..util.ids import is_uuid
@@ -208,7 +209,9 @@ class AgentServer:
                                                "channel": definition.name,
                                                "kind": definition.kind,
                                                "owner": principal,
-                                               "createdAt": created_at}}]
+                                               "createdAt": created_at,
+                                               "toolLimits": _tool_limit_snapshot(
+                                                   definition)}}]
         point_kind = None
         if definition.kind == "interactive":
             changes.extend(init_changes(definition.instructions))

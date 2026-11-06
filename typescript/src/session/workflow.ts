@@ -34,7 +34,8 @@ import type { ConversationEntry, ConversationSource, ConversationStatus, Delegat
 import { stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
 import { stageTurnClosures } from '../core/conversation/delegation/child.js';
 import { CHILD_PREFIX } from '../core/conversation/delegation/state.js';
-import { captureHistory, readHistory } from './history.js';
+import { captureHistory, readContext, readHistory } from './history.js';
+import { requireCurrentBranch } from './branchControl.js';
 import type { InputRecord, Session } from './session.js';
 import type { Submission } from './submission.js';
 
@@ -322,6 +323,30 @@ export class WorkflowSession implements WorkflowPort {
       }
     }
     readHistory(this.session, captureHistory(this.session), entry.conversationKey);
+  }
+
+  /** Authorize and project one captured conversation version for its next round. */
+  readContext(conversationKey: string) {
+    return readContext(this.session, captureHistory(this.session), conversationKey);
+  }
+
+  /** Compaction never publishes into a stopped input or a different branch. */
+  appendContext(changes: readonly Change[]): boolean {
+    if (this.session.closing || this.settled() || this.signal.aborted) return false;
+    if (this.channel.kind === 'workflow') requireCurrentBranch(this.records, this.session.inputs.get(this.requestId)?.branchId);
+    this.append(changes);
+    return true;
+  }
+
+  /** Close an abandoned summary by its own request/attempt, even after cancellation. */
+  recordSummaryAttempt(ref: string, attempt: AttemptRecord): boolean {
+    if (this.session.closing) return false;
+    if (attempt.status !== 'failed' || attempt.error.code !== 'stop-unknown') return this.recordAttempt(ref, attempt);
+    const id = attemptKey(ref, attempt.number);
+    const pending = this.records.get(id);
+    if (!isJsonObject(pending) || pending.status !== 'pending') return false;
+    this.append([{ id, value: attempt }]);
+    return true;
   }
 
   /** Report whether the bound input already reached a terminal or checkpoint state. */

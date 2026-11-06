@@ -135,6 +135,7 @@ async def _ask(session, carrier, record, prepared) -> dict:
     request_ref, request = build_request(target["source"], target["entry"],
                                          messages, origin=origin,
                                          purpose="ask", owner=owner)
+    request["historyUntilCommit"] = history.snapshot.until_commit
     carrier.append([{"id": "request:" + request_ref, "value": request}])
     carrier.check("execute")
     secret = resolve_secret(target["provider"], carrier)

@@ -285,8 +285,8 @@ pub(crate) fn target_of(entry: &Entry) -> Target<'_> {
 
 /// 一条对话尾部的已接纳 observe(wait) 调用记录,若仍在挂起。
 ///
-/// 协调调用只在等待挂起期间保持 `running`:其余调用同批闭合,所以本 turn
-/// 最后一条带 toolCalls 的 assistant 消息里的 running observe 就是等待位置。
+/// 最后一条带 toolCalls 的 assistant 消息里，prepared 明示 wait=true 且已接纳的
+/// running observe 才是等待位置；旧串行无派发标记、无 prepared 的接纳事实保留原语义。
 pub(crate) fn suspended_wait(
     session: &Session,
     target: Target<'_>,
@@ -314,7 +314,12 @@ pub(crate) fn suspended_wait(
         let Some(record) = state.calls.get(reference) else {
             continue;
         };
-        if call["name"] == "conversation_observe" && record["status"] == "running" {
+        if call["name"] == "conversation_observe"
+            && record["status"] == "running"
+            && record["dispatchStarted"].as_bool() != Some(false)
+            && (record["prepared"]["wait"].as_bool() == Some(true)
+                || (record.get("dispatchStarted").is_none() && record["prepared"].is_null()))
+        {
             return Some(record.clone());
         }
     }

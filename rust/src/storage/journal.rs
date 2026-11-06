@@ -321,12 +321,10 @@ fn validate_changes(changes: &[Value]) -> Result<()> {
     Ok(())
 }
 
-/// 变更 id 形状:字母数字起始,后续允许 `-`/`_`/`.`/`:`,最长 128。
+/// 变更 id 形状:非空、ASCII 字母数字起始,后续允许 `-`/`_`/`.`/`:`。
 fn valid_id(id: &str) -> bool {
-    let valid_len = (1..=128).contains(&id.chars().count());
     let head_ok = id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
-    valid_len
-        && head_ok
+    head_ok
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
@@ -385,6 +383,72 @@ mod tests {
         assert!(!valid_id(".hidden"));
         assert!(!valid_id("bad id"));
         assert!(!valid_id(""));
+    }
+
+    #[test]
+    fn long_namespaced_keys_preserve_snapshots_replay_and_batch_rejections() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let mut live = Journal::open(&path).unwrap();
+        let key = format!("record:{}:leaf_1-2", "segment.A0:".repeat(64));
+        let other = format!("{key}:next");
+        assert!(key.len() > 128);
+        live.append(&[json!({"id": key, "value": {"version": 1}})])
+            .unwrap();
+        let first = live.snapshot(Some(&BTreeSet::from([1])), None);
+        live.append(&[
+            json!({"id": key, "value": {"version": 2}}),
+            json!({"id": other, "value": null}),
+        ])
+        .unwrap();
+        assert_eq!(first[&key]["version"], 1);
+        assert_eq!(live.snapshot(None, Some(1)), first);
+        assert_eq!(live.records()[&key]["version"], 2);
+        let latest = live.snapshot(None, None);
+        let order = live.order().to_vec();
+        let before = std::fs::read(&path).unwrap();
+
+        let invalid = [
+            vec![],
+            vec![json!({"id": "", "value": true})],
+            vec![json!({"id": ".hidden", "value": true})],
+            vec![json!({"id": "bad/id", "value": true})],
+            vec![json!({"id": "bad id", "value": true})],
+            vec![json!({"id": "aé", "value": true})],
+            vec![json!({"id": "missing-value"})],
+            vec![json!({"value": true})],
+            vec![json!(["invalid-shape"])],
+            vec![
+                json!({"id": key, "value": 3}),
+                json!({"id": key, "value": 4}),
+            ],
+        ];
+        for changes in invalid {
+            assert_eq!(live.append(&changes).unwrap_err().code, "invalid-change");
+            assert_eq!(live.seq(), 2);
+            assert_eq!(live.snapshot(None, None), latest);
+            assert_eq!(live.records(), &latest);
+            assert_eq!(live.order(), order);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        assert_eq!(
+            live.append(&[json!({"id": "r".repeat(MAX_RECORD_BYTES), "value": true})])
+                .unwrap_err()
+                .code,
+            "record-too-large"
+        );
+        assert_eq!(live.seq(), 2);
+        assert_eq!(live.snapshot(None, None), latest);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        live.close();
+
+        let cold = Journal::open(&path).unwrap();
+        assert_eq!(cold.seq(), 2);
+        assert_eq!(cold.records(), &latest);
+        assert_eq!(cold.order(), order);
+        assert_eq!(cold.snapshot(None, None), latest);
+        assert_eq!(cold.snapshot(Some(&BTreeSet::from([1])), None), first);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

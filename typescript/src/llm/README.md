@@ -10,7 +10,7 @@ llm 负责一次出向模型调用的 wire 编码、发送与流解码,以及宿
 
 ## 当前能力
 
-Chat Completions wire 实现已从 `typescript_old/src/llm/protocol.ts` 原样搬入(除 import 路径与下表 3xx 分类修正外未重构):SSE 流解码、文本/reasoning 有序 blocks、usage 解析与校验、工具调用分片合并、超限/非法流/传输失败分类。`chatCompletions` 是缺省注入协议,`ProviderProtocol` 是可注入接口(测试用 fake 优先)。F1 只消费 result 事件;delta/usage 由后续特性投影。真实发送用全局 `fetch`(Node 内置),无第三方运行时依赖。未实现:其他协议、credential resolver 模块、预算接线(`estimateInputTokens` 与协议同源保留,当前无调用方)。
+Chat Completions wire 实现已从 `typescript_old/src/llm/protocol.ts` 原样搬入(除 import 路径与下表 3xx 分类修正外未重构):SSE 流解码、文本/reasoning 有序 blocks、usage 解析与校验、工具调用分片合并、超限/非法流/传输失败分类。`chatCompletions` 是缺省注入协议,`ProviderProtocol` 是可注入接口(测试用 fake 优先)。F1 只消费 result 事件;delta/usage 由后续特性投影。真实发送用全局 `fetch`(Node 内置),无第三方运行时依赖。未实现:其他协议、credential resolver 模块。`estimateInputTokens` 已由 [execution/compaction](../core/execution/compaction.ts) 的严格预算门与摘要准备消费,本层只估算与发送,不拥有压缩触发或采用。
 
 ## 错误分类
 

@@ -9,6 +9,7 @@ import base64
 import binascii
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..core.context.compaction import project_messages, source_messages
@@ -39,6 +40,7 @@ class Context:
     original: list[dict]
     messages: list[dict]
     compaction: dict | None
+    recheck: Callable[[], None]
 
 
 def snapshot(session, branch_id=None, head=None, until_commit=None) -> Snapshot:
@@ -132,7 +134,8 @@ def context(session, conversation_key=RECORD_KEY, *, view=None,
     authorize(session, view, conversation_key, original)
     conversation_id = view.records[conversation_key]["conversationId"]
     messages, compaction = project_messages(view.records, original, conversation_id)
-    return Context(view, original, messages, compaction)
+    return Context(view, original, messages, compaction,
+                   lambda: authorize(session, view, conversation_key, original))
 
 
 def authorize(session, view, conversation_key, messages) -> None:
@@ -200,8 +203,8 @@ def _target_messages(session, view, call, prepared, conversations) -> list[list]
             for item in value["items"]]
     if (name == "conversation_message" and isinstance(prepared, dict)
             and prepared.get("mode") == "ask"):
-        request_key, request = _ask_request(view.records, call)
-        prepared_view = _ask_snapshot(session, view, request_key)
+        _, request = _ask_request(view.records, call)
+        prepared_view = _ask_snapshot(session, view, request)
         original = _target_history(session, prepared_view, conversations,
                                    prepared["conversationId"])
         frozen = request.get("messages")
@@ -277,26 +280,16 @@ def _ask_request(records, call) -> tuple[str, dict]:
     raise ServiceError("corrupt-session", 503)
 
 
-def _ask_snapshot(session, view, request_key) -> Snapshot:
-    """Restore an ask's own preparation commit without public-until rules."""
-    if view.seqs is None:
-        # Loop has no adoption execution: its frozen payload names original
-        # indexed messages directly. source_messages rejects synthetic blocks.
-        return view
-    found = False
-    for key, value in view.records.items():
-        if key == request_key:
-            found = True
-        elif found and key.startswith(timeline.NODE_PREFIX):
-            # Session.append puts the unique node after all business changes;
-            # both live and cold Journal snapshots retain first-insert order.
-            seq = value["seq"]
-            if seq not in view.seqs:
-                break
-            selected = frozenset(item for item in view.seqs if item <= seq)
-            records = session.journal.snapshot(seqs=selected, until_seq=seq)
-            return Snapshot(records, view.branch_id, value["nodeId"], seq, selected)
-    raise ServiceError("corrupt-session", 503)
+def _ask_snapshot(session, view, request) -> Snapshot:
+    """Restore the authorized preparation bound on this selected path."""
+    upper = request.get("historyUntilCommit")
+    if type(upper) is not int or not 1 <= upper <= view.until_commit:
+        raise ServiceError("corrupt-session", 503)
+    selected = (None if view.seqs is None else
+                frozenset(seq for seq in view.seqs if seq <= upper))
+    records = session.journal.snapshot(seqs=selected, until_seq=upper)
+    head = None if selected is None else records["current"]["head"]
+    return Snapshot(records, view.branch_id, head, upper, selected)
 
 
 def _check_options(session, branch_id, head, until_commit) -> None:

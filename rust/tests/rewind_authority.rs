@@ -291,6 +291,7 @@ fn workflow(initial_calls: Arc<AtomicUsize>) -> Channel {
             Ok(json!({"body": content}))
         }),
         advance, read_output: None, delegation: None, max_model_calls: None, max_tool_calls: None,
+        max_concurrent_tools: None,
     }).unwrap().into()
 }
 

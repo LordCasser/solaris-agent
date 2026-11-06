@@ -157,6 +157,26 @@ impl Channel {
         }
     }
 
+    /// 一个普通工具批的有效并发上限;缺省按 1, generation 不适用。
+    pub fn max_concurrent_tools(&self) -> Option<u64> {
+        match self {
+            Self::Generation(_) => None,
+            Self::Interactive(channel) => Some(channel.max_concurrent_tools.unwrap_or(1)),
+            Self::Workflow(channel) => Some(channel.max_concurrent_tools.unwrap_or(1)),
+            Self::Loop(channel) => Some(channel.max_concurrent_tools.unwrap_or(1)),
+        }
+    }
+
+    /// 用 session 原快照恢复已声明 kind 的并发上限。
+    pub(crate) fn set_max_concurrent_tools(&mut self, value: u64) {
+        match self {
+            Self::Generation(_) => {}
+            Self::Interactive(channel) => channel.max_concurrent_tools = Some(value),
+            Self::Workflow(channel) => channel.max_concurrent_tools = Some(value),
+            Self::Loop(channel) => channel.max_concurrent_tools = Some(value),
+        }
+    }
+
     /// 一条调查的模型轮次上限;流程 kind 可声明。
     pub fn max_model_calls(&self) -> Option<u64> {
         match self {
@@ -275,6 +295,7 @@ mod tests {
             configurations: vec![configuration("probe")],
             max_model_calls: None,
             max_tool_calls: None,
+            max_concurrent_tools: None,
             initial: Arc::new(|content: &str| Ok(json!(content))),
             advance: Arc::new(|_state, _context| Box::pin(async { Ok(()) })),
             read_output: None,
@@ -291,6 +312,7 @@ mod tests {
             timeout_ms: Some(120_000),
             max_model_calls: Some(3),
             max_tool_calls: None,
+            max_concurrent_tools: None,
             initial: Arc::new(|content: &str| Ok(json!(content))),
             advance: Arc::new(|_state, _context| Box::pin(async { Ok(()) })),
             read_output: Some(Arc::new(

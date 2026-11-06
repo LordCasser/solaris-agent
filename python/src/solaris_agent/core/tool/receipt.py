@@ -113,29 +113,34 @@ def rejected(call, record, code, directory=None) -> dict:
 
 
 def open_running(carrier, call, record, prepared=None) -> None:
-    """Persist the raw arguments and prepared snapshot before interpretation.
+    """Persist a serial/system call without reopening or erasing its facts.
 
-    A call a stop or closure batch already settled keeps that terminal: a
-    later batch step must not reopen it, or its committed receipt would be
-    rewritten to `running` and paired a second time.
+    A parallel declaration has an undispatched placeholder. The system
+    admission path may call this again after it entered a wait; it must keep
+    the original prepared snapshot and the dispatch fact in that case.
     """
     existing = carrier._calls.get(call["callRef"])
     if existing is not None and existing.get("status") != "running":
         return
-    base = new_call(call, record, evidence.artifacts_dir(carrier))
+    base = existing or new_call(call, record, evidence.artifacts_dir(carrier))
     if prepared is not None:
-        base["prepared"] = reference_prepared(
-            prepared, evidence.artifacts_dir(carrier))
+        base = {**base, "prepared": reference_prepared(
+            prepared, evidence.artifacts_dir(carrier))}
+    if existing is not None and existing.get("dispatchStarted") is False:
+        base = {**base, "dispatchStarted": True}
+    if existing == base:
+        return
     change = {"id": "call:" + call["callRef"], "value": base}
     carrier.append([change])
     carrier.apply_batch([change])
 
 
-def commit_assistant(carrier, turn_id, calls) -> None:
-    """Commit the assistant history entry carrying the model's raw tool calls.
+def commit_assistant(carrier, turn_id, calls, record=None) -> None:
+    """Commit the full original declaration, with optional S6 placeholders.
 
-    This fact enters history before any interpretation or dispatch, so an
-    interrupted batch still shows what the model actually requested.
+    Each call in a parallel batch starts as running/dispatchStarted=false in
+    the same Journal commit as its assistant declaration. An interruption
+    can therefore distinguish a declared future group from a dispatched one.
     """
     directory = evidence.artifacts_dir(carrier)
     referenced = [{**call, "arguments": reference_arguments(call["arguments"],
@@ -143,8 +148,62 @@ def commit_assistant(carrier, turn_id, calls) -> None:
                   for call in calls]
     batch = []
     append_messages(batch, carrier.conversation, [assistant_value(turn_id, referenced)])
+    if record is not None:
+        for call in referenced:
+            batch.append({"id": "call:" + call["callRef"],
+                          "value": {**new_call(call, record),
+                                    "dispatchStarted": False}})
     carrier.append(batch)
     carrier.apply_batch(batch)
+
+
+def commit_dispatch_group(carrier, record, ready) -> bool:
+    """Save all prepared snapshots and possible dispatches before any execute.
+
+    `ready` contains only the calls authorized on their current prepared
+    values. A rejected Journal append leaves every member undispatched.
+    """
+    directory = evidence.artifacts_dir(carrier)
+    batch = []
+    for call, _definition, prepared in ready:
+        existing = carrier._calls[call["callRef"]]
+        if existing["status"] != "running":
+            return False
+        batch.append({"id": "call:" + call["callRef"],
+                      "value": {**existing,
+                                "prepared": reference_prepared(prepared, directory),
+                                "dispatchStarted": True}})
+    if batch:
+        carrier.append(batch)
+        carrier.apply_batch(batch)
+    return True
+
+
+def close_undispatched(carrier, record, calls, outcomes) -> None:
+    """Pair an unknown-authority group's remaining calls in model order.
+
+    `outcomes` supplies established invalid/denied positions; every other
+    pending call stays not-executed/authorization-unavailable. Stop wins if
+    another callback already closed a call. No later group is dispatched.
+    """
+    batch = []
+    messages = []
+    directory = evidence.artifacts_dir(carrier)
+    for call in calls:
+        existing = carrier._calls[call["callRef"]]
+        if existing["status"] != "running" or _receipted(carrier, call["callRef"]):
+            continue
+        status, code, prepared = outcomes.get(
+            call["callRef"], ("not-executed", "authorization-unavailable", None))
+        value = {**existing, "status": status, "error": failure(code)}
+        if prepared is not None:
+            value["prepared"] = reference_prepared(prepared, directory)
+        batch.append({"id": "call:" + call["callRef"], "value": value})
+        messages.append(tool_value(record["turnId"], call, error_text(code), True))
+    if batch:
+        append_messages(batch, carrier.conversation, messages)
+        carrier.append(batch)
+        carrier.apply_batch(batch)
 
 
 def commit(carrier, terminal, tool_message) -> None:
@@ -178,11 +237,49 @@ def _closure_change(carrier, call, turn_id, request_id, code):
         value = rejected(call, {"turnId": turn_id, "requestId": request_id},
                          code, evidence.artifacts_dir(carrier))
     elif existing.get("status") == "running":
-        value = {**existing, "status": "failed", "error": failure(code)}
+        status = ("not-executed" if existing.get("dispatchStarted") is False
+                  else "failed")
+        value = {**existing, "status": status, "error": failure(code)}
     else:
         return None
     return ({"id": "call:" + ref, "value": value},
             tool_value(turn_id, call, error_text(code), True))
+
+
+def close_recovered_tail(carrier, turn_id, request_id, after_ref) -> None:
+    """Pair only undispatched siblings after a recovered, receipted wait.
+
+    The admitted wait retains its own recovery semantics. Its original
+    declaration supplies the tail's identities and order; only explicit
+    false placeholders qualify, never old serial running records.
+    """
+    if not _receipted(carrier, after_ref):
+        return
+    for message in carrier._messages:
+        if message.get("turnId") != turn_id or message.get("role") != "assistant":
+            continue
+        calls = message.get("toolCalls", [])
+        position = next((index for index, call in enumerate(calls)
+                         if call["callRef"] == after_ref), None)
+        if position is None:
+            continue
+        batch = []
+        messages = []
+        for call in calls[position + 1:]:
+            existing = carrier._calls.get(call["callRef"])
+            if existing is None or existing.get("dispatchStarted") is not False:
+                continue
+            staged = _closure_change(carrier, call, turn_id, request_id,
+                                     "result-unknown")
+            if staged is not None:
+                batch.append(staged[0])
+                messages.append(staged[1])
+        if batch:
+            append_messages(batch, carrier.conversation, messages)
+            carrier.append(batch)
+            carrier.apply_batch(batch)
+        return
+    raise ServiceError("corrupt-session", 503)
 
 
 def stage_open_closures(carrier, batch, turn_id, request_id, code) -> None:

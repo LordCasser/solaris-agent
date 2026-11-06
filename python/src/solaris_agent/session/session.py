@@ -1,6 +1,7 @@
 """Session: persistent admission, the followUp queue, and stop decisions."""
 
 import asyncio
+import copy
 
 from ..core.conversation import RECORD_KEY, read_messages
 from ..core.conversation.delegation import child as delegation_child
@@ -15,23 +16,48 @@ from ..records import checkpoint
 from ..records import loop as loop_records
 from ..util.json_copy import clone
 from ..util.time import now, seconds_until
-from . import (admission, branch_control, branch_view, branches, continuation, history,
-               idle, interactive, loop as loop_session, workflow)
-from .admission import _validate
+from . import (admission, branch_view, branches, continuation, history, idle,
+               interactive, loop as loop_session, stop, workflow)
 from .commit import decorate_timeline
-from .status import FINISHED, OPEN_TURNS, SETTLED, TERMINAL
+from .status import FINISHED, SETTLED
 from .submission import Submission
 
 ATTEMPT_PREFIX = "attempt:"
 _INPUT_STATUSES = ("accepted", "queued", "blocked", "completed", "failed",
                    "cancelled", "discarded")
 _CALL_STATUSES = ("running", "succeeded", "failed", "not-executed")
-#: 取消的两个正交参数:scope 决定停不停未来触发,queue 决定排队输入的处置。
-_SCOPES = ("current-turn", "session")
-_QUEUES = ("discard", "preserve")
 
 # 取消/关闭后等待驱动任务结算的固定宽限;声明期限时再加剩余期限。
 STOP_WAIT_SECONDS = 60.0
+_TOOL_CONCURRENCY_LIMIT = "maxConcurrentTools"
+_MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _tool_limit_snapshot(channel) -> dict:
+    """Copy the optional tool-concurrency declaration into session metadata."""
+    if _TOOL_CONCURRENCY_LIMIT not in channel.limits:
+        return {}
+    return {_TOOL_CONCURRENCY_LIMIT: channel.limits[_TOOL_CONCURRENCY_LIMIT]}
+
+
+def _session_channel_limits(channel, session_record) -> dict:
+    """Restore the original tool-concurrency declaration for this session."""
+    limits = dict(channel.limits)
+    limits.pop(_TOOL_CONCURRENCY_LIMIT, None)
+    if "toolLimits" in session_record:
+        declared = session_record["toolLimits"]
+        if not isinstance(declared, dict) or set(declared) - {_TOOL_CONCURRENCY_LIMIT}:
+            raise ServiceError("corrupt-session", 503)
+        value = declared.get(_TOOL_CONCURRENCY_LIMIT)
+        if (_TOOL_CONCURRENCY_LIMIT in declared
+                and (type(value) is not int or not 1 <= value <= _MAX_SAFE_INTEGER)):
+            raise ServiceError("corrupt-session", 503)
+        if channel.kind == "generation" and declared:
+            raise ServiceError("corrupt-session", 503)
+        limits.update(declared)
+    # Older sessions had no saved tool limit and therefore retain the serial
+    # default rather than inheriting a later deployment opt-in.
+    return limits
 
 
 def stop_wait(record) -> float:
@@ -117,29 +143,6 @@ def end_validator(channel, content):
     return validate
 
 
-def cancel_choices(kind, scope, queue) -> tuple[str, str]:
-    """Resolve one cancel's two orthogonal parameters against their defaults.
-
-    `scope` is observable only for a schedule: a loop's `session` scope also
-    ends every future trigger, `current-turn` leaves them running. No other
-    kind has a future trigger to stop, so both values mean the same thing
-    there — which is why the default is per kind: the session-wide cancel
-    keeps covering a loop's future triggers, while the other kinds keep their
-    present and only possible reading. `queue` defaults to `discard`, the
-    shape every stop record written before the parameter existed already
-    carries by omitting the field.
-
-    Both parameters are public enums, so an unknown value is the existing
-    `invalid-input` refusal rather than a new code.
-    """
-    if scope is not None and scope not in _SCOPES:
-        raise ServiceError("invalid-input")
-    if queue is not None and queue not in _QUEUES:
-        raise ServiceError("invalid-input")
-    return (scope or ("session" if kind == "loop" else "current-turn"),
-            queue or "discard")
-
-
 class Session:
     """Write coordination for one session's inputs, conversation, and stops.
 
@@ -150,9 +153,12 @@ class Session:
 
     def __init__(self, *, session_id, channel, provider, model_entry, journal, protocol,
                  authorize, resolve_credential, principal, created_at, tools=(),
-                 configurations=(), delegation=None):
+                 configurations=(), delegation=None, channel_limits=None):
         self.session_id = session_id
-        self.channel = channel
+        self.channel = copy.copy(channel)
+        self.channel.limits = dict(channel.limits if channel_limits is None
+                                   else channel_limits)
+        channel = self.channel
         self.provider = provider
         self.model_entry = model_entry
         self.journal = journal
@@ -201,7 +207,8 @@ class Session:
                       model_entry=model_entry, journal=journal, protocol=protocol,
                       authorize=authorize, resolve_credential=resolve_credential,
                       principal=principal, created_at=created["createdAt"], tools=tools,
-                      configurations=configurations, delegation=delegation)
+                      configurations=configurations, delegation=delegation,
+                      channel_limits=_session_channel_limits(channel, created))
         session._stop = _adopted_stop(journal.records.get("stop"))
         for key, record in journal.records.items():
             if key.startswith("turn:"):
@@ -642,315 +649,19 @@ class Session:
         self.apply_batch(batch)
         submission.finish(submission_view(changed))
 
-    def _cancel_target(self, branch_id=None) -> dict | None:
-        """The input a session-wide cancel addresses.
-
-        A loop session addresses the round that still holds its schedule (none
-        when it is merely waiting); others take the active input or latest
-        input. Timeline sessions restrict this lookup to the captured branch,
-        so an empty rewind branch cannot target an ancestor input.
-        """
-        if self.kind == "loop":
-            return loop_session.unfinished(self)
-        if branch_id is not None:
-            records = [record for record in self._inputs.values()
-                       if record.get("branchId") == branch_id]
-            if not records:
-                return None
-            if self._active is not None:
-                active = self._inputs[self._active]
-                if active.get("branchId") == branch_id:
-                    return active
-            if self.interactive:
-                for record in records:
-                    turn = self._turns.get(record.get("turnId"))
-                    if turn is not None and turn["status"] in OPEN_TURNS:
-                        return record
-                for record in reversed(records):
-                    if record.get("turnId") is not None:
-                        return record
-                return None
-            return records[-1]
-        if self._active is not None:
-            return self._inputs[self._active]
-        if self.interactive:
-            for record in self._inputs.values():
-                turn = self._turns.get(record.get("turnId"))
-                if turn is not None and turn["status"] in OPEN_TURNS:
-                    return record
-            for record in reversed(list(self._inputs.values())):
-                if record.get("turnId") is not None:
-                    return record
-        return self.input_record
-
-    def _stop_idle_loop(self, scope) -> dict:
-        """Stop a waiting loop, or refuse when only future triggers remain.
-
-        A waiting loop has no round to finish, only future triggers, so
-        `scope=session` saves the schedule stop and reports the latest round;
-        `scope=current-turn` has nothing it may stop and refuses with the same
-        code an interactive session uses when no turn is open.
-        """
-        record = self.input_record
-        if record is None:
-            raise ServiceError("nothing-to-cancel")
-        if scope != "session":
-            raise ServiceError("nothing-to-cancel")
-        batch = self.loop_stop()
-        if batch:
-            self.append(batch)
-            self.apply_batch(batch)
-        return submission_view(record)
-
-    def _turn_target(self, turn_id) -> dict:
-        """The input one explicitly named main-conversation turn is included in.
-
-        Main-conversation membership is the criterion the read projections
-        already use: the turn is the one a record in `_inputs` is bound to. A
-        child or investigation turn lives in `_turns` too and carries its
-        parent's requestId, so resolving a turn id through `_turns` alone would
-        stop the parent instead — an unknown id, a non-main turn and a
-        non-interactive session all find no bound input and are the same
-        `nothing-to-cancel`. A bound turn that already closed is left to
-        `_settled_cancel`, which reports its original outcome instead.
-        """
-        for record in self._inputs.values():
-            if record.get("turnId") == turn_id:
-                return record
-        raise ServiceError("nothing-to-cancel")
-
-    def _settled_cancel(self, record) -> dict | None:
-        """The view of a cancel target that already reached a terminal state.
-
-        An interactive input is never its own terminal: an input whose turn
-        already closed reports that turn's outcome instead of being cancelled
-        again, and a queued delivery with no turn has nothing to stop.
-        """
-        if self.interactive:
-            turn = self._turns.get(record.get("turnId"))
-            if turn is None:
-                raise ServiceError("nothing-to-cancel")
-            if turn["status"] not in OPEN_TURNS:
-                return submission_view(turn)
-            return None
-        if record["status"] in TERMINAL:
-            return submission_view(record)
-        return None
-
     async def cancel(self, turn_id=None, *, scope=None, queue=None,
                      branch_id=None) -> dict:
-        """Stop the captured branch target, or read a matching settled turn.
-
-        The stop decision, the cancelled terminal, and — for interactive — the
-        disposal of the queued inputs commit in one batch, so a late model
-        result can only run its bounded finalize and cannot overwrite them. A
-        waiting loop has no round to finish and only saves its stop; a target
-        that already reached a terminal state returns unchanged. The driving
-        task is then awaited within a bound; a provider that ignores
-        cancellation leaves its attempt recorded as stop-unknown instead of
-        blocking the caller forever.
-
-        `branch_id` is captured before the host cancel authorization callback.
-        Interactive/workflow session-wide target lookup is restricted to that
-        branch. A precisely named turn must belong to it; a matching settled
-        turn returns its original receipt even after current moved. Open targets
-        are checked again at the stop batch's append boundary.
-
-        `turn_id` only changes target resolution: the named main turn's input
-        replaces the session-wide target, and the stop batch behind it is the
-        same one. An unknown or non-main turn id is `nothing-to-cancel`, and a
-        named turn that already closed reports its original outcome, so a lost
-        cancel reply can be retried without touching a later turn.
-
-        `scope` and `queue` are the two orthogonal parameters of the stop
-        decision (`cancel_choices` resolves them against their per-kind
-        defaults). They parameterize this one batch rather than opening a
-        second stop path: the decision keeps naming the input it stopped, and
-        the queue choice is written into it so recovery reads the same intent.
-        """
-        target_branch = branch_control.capture_cancel_branch(self, branch_id)
-        self.check("cancel")
-        scope, queue = cancel_choices(self.kind, scope, queue)
-        if turn_id is None:
-            branch_control.require_current_branch(self, target_branch)
-            record = self._cancel_target(target_branch)
-        else:
-            record = self._turn_target(turn_id)
-            branch_control.require_input_branch(record, target_branch)
-        if self.kind == "loop" and record is None:
-            return self._stop_idle_loop(scope)
-        if record is None:
-            raise ServiceError("nothing-to-cancel")
-        settled = self._settled_cancel(record)
-        if settled is not None:
-            return settled
-        branch_control.require_current_branch(self, target_branch)
-        stopped = self._commit_stop(record, scope, queue,
-                                   branch_id=target_branch)
-        await self._settle_stop(record, stopped)
-        return self.result_view(stopped)
+        """Stop the captured target through the cancel transaction in `.stop`."""
+        return await stop.cancel(self, turn_id, scope=scope, queue=queue,
+                                 branch_id=branch_id)
 
     async def interrupt_and_send(self, *, request_id, content, turn_id=None,
                                  scope=None, queue=None,
                                  branch_id=None) -> Submission:
-        """Admit one input and save the stop decision in a single commit.
-
-        The new input's admission and the decision to stop the turn it takes
-        over are one `journal.append`, not two. A batch is one JSONL line, so
-        "the turn was stopped but the instruction never entered" is a state the
-        log cannot hold — the failure atomicity is the commit's, which is why
-        nothing here needs to roll back. A caller that only had two commits
-        would have to undo the first on failure.
-
-        `request_id` is the idempotency key, exactly as in `submit`: a replay
-        checks current cancel and read authority, returns the original handle,
-        and stops nothing else, regardless of new branch/content/turn values.
-        A new id captures its explicit branch or original current before host
-        cancel authorization, then rechecks current after authorization and
-        both staging steps. The queued input stays bound to that branch.
-
-        An idle conversation has no open turn to interrupt, so the call
-        degrades to a plain admission — the same code path as `submit`. It
-        writes no stop record: a decision with nothing to stop would claim a
-        stop that never happened and make the late-result guards reject the new
-        input's own result.
-
-        `turn_id`, `scope` and `queue` share `cancel`'s target resolution and
-        choices through `_turn_target`/`_cancel_target`/`cancel_choices`, with
-        the same `stage_cancel` for an open turn. A matching settled turn
-        instead takes the plain-admission path above. The new input is
-        registered for the next turn and started by the promotion that
-        follows the stop's bounded settle, so where it lands is the delivery
-        layer's decision. The entry
-        authorizes as a control operation before the replay short-circuit: a
-        denied stop is never silently downgraded into an admission.
-        """
-        # Capture only new requests: an old id takes precedence over invalid
-        # new parameters, while cancel authorization still runs on every call.
-        existing = self._submissions.get(request_id)
-        target_branch = (branch_control.capture_cancel_branch(self, branch_id)
-                         if existing is None else None)
-        self.check("cancel")
-        existing = self._submissions.get(request_id)
-        if existing is not None:
-            self.check("read")
-            return existing
-        _validate(request_id, content)
-        scope, queue = cancel_choices(self.kind, scope, queue)
-        if turn_id is None:
-            branch_control.require_current_branch(self, target_branch)
-            record = self._cancel_target(target_branch)
-        else:
-            record = self._turn_target(turn_id)
-            branch_control.require_input_branch(record, target_branch)
-            branch_control.require_current_branch(self, target_branch)
-        if not self._has_open_turn(record):
-            # 无开放 turn 可打断:退化为纯接纳,走 submit 的现成路径。单输入
-            # kind 永远走到这里(它们没有 turn),忙碌时由 submit 自己以
-            # input-limit 拒绝,且此前什么都没提交。
-            return await self.submit(request_id=request_id, content=content,
-                                     branch_id=target_branch)
-        if queue == "preserve":
-            # 容量按本批留下的队列判:discard 时整队同批丢弃,新输入就是唯一
-            # 占位者,拿旧队列去拒会在"队列已满但正是要清空"时误报。
-            interactive.require_queue_capacity(self)
-        admission, admitted = interactive.stage_admission(self, request_id,
-                                                         content, False)
-        if target_branch is not None:
-            admitted["branchId"] = target_branch
-        stop_batch, stopped, staged = self._stage_stop(record, scope, queue,
-                                                       (request_id,), (admitted,))
-        # 一次 append,不是两次:Journal 每批整行落盘或整行失败,所以"已停但新
-        # 指令未进入"在日志里不可表达,不需要回滚逻辑。`admitted` 让丢弃级联
-        # 看到本批新接纳的输入(它此时还不在投影里),`keep` 再把该 id 排除,
-        # 于是级联覆盖的只是决定之前排队的输入。
-        batch = admission + stop_batch
-        branch_control.require_current_branch(self, target_branch)
-        self.append(batch, point_kind="interactive-turn")
-        # 句柄登记必须夹在"落盘"与"镜像"之间:晚于 append 才保住 `submit` 的
-        # "被拒写的批次不登记死句柄",早于 `_mirror_stop` 才让"批已落盘、镜像
-        # 未完成"这个窗口里的同键重试命中幂等短路。Python 没有 Rust 那种"锁内
-        # 无可失败调用"的结构性保证——`apply_batch` 是普通方法,可能抛——所以
-        # 幂等键的可见点只能取在事实已成、镜像未成的那一刻:否则调用方看到失败
-        # 后重试,会重新组装并再落一份停止批,而此刻恰好开放的可能是别的 turn。
-        submission = Submission(request_id)
-        self._submissions[request_id] = submission
-        self._mirror_stop(batch, staged)
-        await self._settle_stop(record, stopped)
-        return submission
-
-    def _has_open_turn(self, record) -> bool:
-        """Whether one candidate input still holds a turn this entry may stop.
-
-        This is the degrade gate: no target, a target with no turn, and a
-        target whose turn already closed all mean the conversation is idle, so
-        the entry falls back to a plain admission instead of writing a stop
-        decision that names nothing. It reads the turn's own committed status —
-        the same `OPEN_TURNS` vocabulary the stop path guards on — rather than
-        keeping a second notion of "open".
-        """
-        turn = self._turns.get(record.get("turnId")) if record is not None else None
-        return turn is not None and turn["status"] in OPEN_TURNS
-
-    def _stage_stop(self, record, scope, queue, keep=(),
-                    pending=()) -> tuple[list, dict, list]:
-        """Assemble one decision's stop batch without committing it.
-
-        Assembling and committing are separate so a caller that must put other
-        facts in the same commit (`interrupt_and_send` merges an admission
-        batch) can append once instead of twice. `keep` and `pending` describe
-        the queue that commit leaves behind — the ids it must not drop, and the
-        same-commit admissions not yet in the projections. The workflow and
-        loop kinds have no queued inputs, so neither applies there.
-        """
-        if self.kind in ("workflow", "loop"):
-            batch, stopped = workflow.stage_cancel(self, record, scope)
-            return batch, stopped, []
-        return interactive.stage_cancel(self, record, queue, keep, pending)
-
-    def _commit_stop(self, record, scope, queue, *, branch_id=None) -> dict:
-        """Commit one stop batch and recheck a branch target at its boundary.
-
-        Committing is a plain block with no `await`, so the decision and
-        everything it disposes of land as one commit: nothing can be admitted
-        or settle between the decision and its consequences. `cancel` checks
-        its captured branch after staging and immediately before this append.
-        """
-        batch, stopped, staged = self._stage_stop(record, scope, queue)
-        branch_control.require_current_branch(self, branch_id)
-        self._apply_stop(batch, staged)
-        return stopped
-
-    def _apply_stop(self, batch, staged) -> None:
-        """Commit one assembled stop batch and mirror its consequences.
-
-        The batch is the only durable half: everything below it — cancelling
-        the abandoned child tasks, adopting the decision for the late-result
-        guards, publishing the discarded queue entries, releasing the open turn
-        slot — is a mirror of facts that are already on disk, so a failure in
-        any of them cannot leave the log disagreeing with itself.
-        """
-        point_kind = "interactive-turn" if self.interactive else None
-        self.append(batch, point_kind=point_kind)
-        self._mirror_stop(batch, staged)
-
-    def _mirror_stop(self, batch, staged) -> None:
-        """Mirror one already committed stop batch's consequences.
-
-        Split out of `_apply_stop` for `interrupt_and_send` alone: it appends
-        the merged batch itself and must register the new input's handle before
-        the mirror runs, because Python cannot promise the mirror never raises
-        the way Rust's in-lock block can. Registering between the two halves is
-        what lets a same-key retry after a mid-commit failure find the original
-        handle instead of committing a second decision (see its caller).
-        """
-        self.apply_batch(batch)
-        delegation_child.cancel_tasks(self)
-        self._stop = next(change["value"] for change in batch if change["id"] == "stop")
-        for item in staged:
-            self._submissions[item["requestId"]].finish(self.result_view(item["record"]))
-        if self.interactive or self.kind in ("workflow", "loop"):
-            self._active = None
+        """Admit and stop through the single-commit transaction in `.stop`."""
+        return await stop.interrupt_and_send(
+            self, request_id=request_id, content=content, turn_id=turn_id,
+            scope=scope, queue=queue, branch_id=branch_id)
 
     async def _settle_stop(self, record, stopped) -> None:
         """Wait for the abandoned driving task, then promote the preserved head.

@@ -27,6 +27,7 @@ mod workflow;
 
 pub use handle::{Authorize, Decision, ResolveCredential, Session};
 pub use history::MessageQuery;
+pub(crate) use history::ContextHistory;
 pub(crate) use handle::{DelegationBinding, ResolvedConfiguration, SessionParts};
 pub use stop::{CancelOptions, CancelScope, QueueChoice};
 pub(crate) use state::TERMINAL;
@@ -154,6 +155,7 @@ mod tests {
             configurations: vec![configuration("probe")],
             max_model_calls: None,
             max_tool_calls: None,
+            max_concurrent_tools: None,
             initial: initial.clone(),
             advance: advance.clone(),
             read_output: None,
@@ -167,6 +169,7 @@ mod tests {
             timeout_ms: None,
             max_model_calls: None,
             max_tool_calls: None,
+            max_concurrent_tools: None,
             initial,
             advance,
             read_output: None,

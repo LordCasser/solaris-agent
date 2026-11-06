@@ -21,7 +21,7 @@ const CONFIGURATION_KEYS = ['model', 'instructions', 'sampling', 'tools', 'end']
     loop where `end` is never authorized, both stay bounded only if a ceiling
     exists; a workflow declaring none stays unbounded. A deadline belongs to a
     loop round, so this channel kind rejects it. */
-const INVESTIGATION_LIMITS: readonly string[] = ['maxModelCalls', 'maxToolCalls'];
+const INVESTIGATION_LIMITS: readonly string[] = ['maxModelCalls', 'maxToolCalls', 'maxConcurrentTools'];
 
 /** One frozen named configuration: what a direct request or an investigation samples. */
 export type WorkflowConfiguration = {

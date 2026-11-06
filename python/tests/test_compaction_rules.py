@@ -27,10 +27,10 @@ def _tool(turn_id, call_id, ref) -> dict:
 
 
 def _messages() -> list:
-    """A prefix plus three turns: t1 plain, t2 one paired call, t3 still open.
+    """Two caller-supplied closed steps, followed by a call-shaped open tail.
 
-    Turns t1 and t2 are terminal; t3 is the current input whose assistant
-    message declares `p2` and has no receipt yet, so a cut must stop before it.
+    `closed_range` consumes only the supplied ends; records owns whether a
+    prefix really closes tool calls or steps.
     """
     return [dict(message, index=index) for index, message in enumerate([
         {"role": "system", "content": "prefix", "index": 0},
@@ -44,14 +44,12 @@ def _messages() -> list:
     ])]
 
 
-SETTLED = {"t1", "t2"}
-
-
 def _range(**overrides):
-    """The design's closed range over `_messages`, scanned with a small tail."""
-    arguments = {"keep_recent": 1, "closed_turns": SETTLED}
+    """Select from caller-provided physical step ends over a visible history."""
+    arguments = {"keep_recent": 1, "closed_ends": (3, 6)}
     arguments.update(overrides)
-    messages = [dict(message, index=index) for index, message in
+    messages = [dict(message, index=message.get("index", position))
+                for position, message in
                 enumerate(arguments.pop("messages", _messages()))]
     conversation = arguments.pop("conversation_id", CONVERSATION)
     return compaction.closed_range(messages, conversation, **arguments)
@@ -104,48 +102,48 @@ class BudgetTest(_Case):
 
 
 class ClosedRangeTest(_Case):
-    def test_range_covers_only_terminal_turns(self):
+    def test_range_uses_the_longest_supplied_cut_that_preserves_tail(self):
         span = _range()
         direct = _range()
         self.assertEqual((direct["from"], direct["to"]), (1, 6))
-        messages = _messages()
-        covered = {message["turnId"] for message in messages[direct["from"]:direct["to"]]}
-        self.assertEqual(covered, SETTLED)
-        self.assertNotIn("t3", covered)
+        self.assertEqual(direct["toMessage"], "message:c1:5")
         self.assertEqual(span, direct)
 
-    def test_range_stops_before_a_turn_that_is_not_terminal(self):
-        messages = [{"role": "system", "content": "prefix", "index": 0},
-                    {"role": "user", "content": "first task", "turnId": "t1"},
-                    _assistant("t1"),
-                    {"role": "user", "content": "second task", "turnId": "t2"},
-                    _assistant("t2"),
-                    {"role": "user", "content": "third task", "turnId": "t3"},
-                    _assistant("t3")]
-        span = _range(messages=messages, closed_turns={"t1", "t3"})
-        self.assertEqual((span["from"], span["to"]), (1, 3))
+    def test_supplied_step_cut_is_valid_inside_a_nonterminal_turn(self):
+        messages = [
+            {"role": "system", "content": "prefix", "index": 0},
+            {"role": "user", "content": "step one", "turnId": "running",
+             "index": 1},
+            _assistant("running", "step one done"),
+            {"role": "user", "content": "step two", "turnId": "running",
+             "index": 3},
+            _assistant("running", "step two done"),
+            {"role": "user", "content": "current input", "turnId": "running",
+             "index": 5},
+        ]
+        span = _range(messages=messages, closed_ends=(3, 5))
+        self.assertEqual((span["from"], span["to"]), (1, 5))
 
-    def test_range_does_not_split_an_open_call(self):
-        messages = _messages()
-        span = _range(messages=messages, closed_turns=SETTLED | {"t3"})
-        self.assertEqual((span["from"], span["to"]), (1, 6))
-        for cut in (span["to"],):
-            pending = {call["id"] for message in messages[span["from"]:cut]
-                       for call in message.get("toolCalls") or ()}
-            pending -= {message["callId"] for message in messages[span["from"]:cut]
-                        if message.get("role") == "tool"}
-            self.assertEqual(pending, set())
-
-    def test_range_extends_once_the_call_is_paired(self):
-        messages = _messages() + [_tool("t3", "p2", "r2")]
-        span = _range(messages=messages, closed_turns=SETTLED | {"t3"})
+    def test_sparse_physical_ends_select_the_tail_by_physical_index(self):
+        messages = [
+            {"role": "system", "content": "prefix", "index": 0},
+            {"role": "user", "content": "first", "turnId": "t1",
+             "index": 1},
+            dict(_assistant("t1", "first done"), index=2),
+            {"role": "user", "content": "second", "turnId": "t2",
+             "index": 6},
+            dict(_assistant("t2", "second done", calls=[("p1", "r1")]),
+                 index=7),
+            dict(_tool("t2", "p1", "r1"), index=8),
+            {"role": "user", "content": "current input", "turnId": "t3",
+             "index": 12},
+        ]
+        keep_recent = estimate_input_tokens({"messages": [messages[-1]]})
+        span = _range(messages=messages, keep_recent=keep_recent,
+                      closed_ends=iter([3, 9]))
         self.assertEqual((span["from"], span["to"]), (1, 9))
-
-    def test_unpaired_receipt_is_corruption(self):
-        messages = _messages() + [_tool("t3", "p9", "r9")]
-        self._assert_code("corrupt-session", 503,
-                          lambda: _range(messages=messages,
-                                         closed_turns=SETTLED | {"t3"}))
+        self.assertEqual(span["fromMessage"], "message:c1:1")
+        self.assertEqual(span["toMessage"], "message:c1:8")
 
     def test_tail_budget_falls_back_to_a_shorter_range(self):
         messages = _messages()
@@ -169,7 +167,7 @@ class ClosedRangeTest(_Case):
     def test_rolling_range_keeps_its_origin_and_only_grows(self):
         messages = _messages() + [_tool("t3", "p2", "r2")]
         previous = {"from": 2, "to": 6}
-        span = _range(messages=messages, closed_turns=SETTLED | {"t3"},
+        span = _range(messages=messages, closed_ends=(3, 6, 9),
                       previous=previous)
         self.assertEqual((span["from"], span["to"]), (2, 9))
 
@@ -187,11 +185,11 @@ class ClosedRangeTest(_Case):
     def test_selection_writes_nothing(self):
         messages = _messages()
         records = {"compaction:r0": {"source": "r0"}}
-        before = (copy.deepcopy(messages), copy.deepcopy(records), set(SETTLED))
+        before = (copy.deepcopy(messages), copy.deepcopy(records))
         span = _range(messages=messages)
         compaction.summary_input(messages, CONVERSATION, span)
         compaction.summary_references(messages, CONVERSATION, span)
-        after = (messages, records, SETTLED)
+        after = (messages, records)
         self.assertEqual(before, after)
         self.assertNotIn("replacement", span)
 
@@ -229,7 +227,7 @@ class SummaryInputTest(_Case):
                                                        _range()))
         self.assertEqual(len(payload["messages"]), 2)
 
-    def test_summary_input_excludes_the_current_turn(self):
+    def test_summary_input_excludes_the_unselected_tail(self):
         payload = compaction.summary_input(_messages(), CONVERSATION, _range())
         body = payload["messages"][1]["content"]
         self.assertIn("second task", body)
@@ -345,7 +343,7 @@ class RecordTest(_Case):
     def test_rolling_replay_requires_the_same_origin_and_a_later_end(self):
         base = self._records()
         messages = _messages() + [_tool("t3", "p2", "r2")]
-        span = _range(messages=messages, closed_turns=SETTLED | {"t3"})
+        span = _range(messages=messages, closed_ends=(3, 6, 9))
         extended = compaction.new_compaction("r1", "s1", span, previous="r0")
         good = {**base, "compaction:r1": extended}
         self.assertEqual(set(compaction.checked_compactions(good)), {"r0", "r1"})

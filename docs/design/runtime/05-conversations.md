@@ -1,10 +1,10 @@
 # 5. 对话执行与委派
 
-> **当前实现边界（2026-10）**：interactive `followUp` 每次提交一个输入；当前 turn 完成收尾后，下一条输入启动一个新 turn。steer/interrupt 以及将多条输入纳入同一 turn 尚未启用，共同合同要求明确拒绝这些能力。一个 conversation 内的工具批次全串行，`parallel: true` 不支持；不同 conversation 可并发。有限递归委派已交付，受 `delegation.targets`、`maxGeneration` 和 `maxChildren` 限制。下文 steer/interrupt 的机制说明仅为未来设计。
+> **当前实现边界（2026-10）**：interactive `followUp` 每次提交一个输入；当前 turn 完成收尾后，下一条输入启动一个新 turn。steer/interrupt 以及将多条输入纳入同一 turn 尚未启用，共同合同要求明确拒绝这些能力。一个 conversation 内的工具批次缺省串行；S6 已确定宿主 `limits.maxConcurrentTools` 显式有界分组的共同合同，三语言实施与验收状态见[工具批并行设计](../../../openspec/changes/rewrite-native-sdks/design-s6-tools.md)。不同 conversation 可并发。有限递归委派已交付，受 `delegation.targets`、`maxGeneration` 和 `maxChildren` 限制。下文 steer/interrupt 的机制说明仅为未来设计。
 
 ## 5.1 保存实际需要继续的工作
 
-运行时不设通用 task，也不把一次模型请求和随后的工具批次包装成 step。session 保存输入；有持续上下文的工作使用 conversation 和 turn；单次生成保存模型请求及结果；workflow 保存自己的流程检查点。它们共用串行提交、权限检查、sampler、工具执行门和有限收尾，不共用一套任务定义或任意依赖图。
+运行时不设通用 task，也不为 step 建立持久记录。step 表示一次已提交的 assistant 决策及其工具批次，身份为 `(conversationKey, assistant 消息物理 index)`；闭合由同一固定快照的 answer 请求、attempt 和按 callRef 配对的工具回执派生，summary、ask 和压缩替换请求不另造 step。S4 已将该判据接入三语言闭合前缀压缩，running turn的旧step也可选；阶段回归、实际分发与独立审查见[实施台账](../../../openspec/changes/rewrite-native-sdks/tasks.md)。session 保存输入；有持续上下文的工作使用 conversation 和 turn；单次生成保存模型请求及结果；workflow 保存自己的流程检查点。它们共用串行提交、权限检查、sampler、工具执行门和有限收尾，不共用一套任务定义或任意依赖图。
 
 loop 的 session 另保存固定间隔调度，每轮以独立 submission 关联普通流程检查点，调查按需创建 conversation；不让一条 turn 永久循环。单轮沿用本章执行与收尾规则，未来触发的停止与恢复统一见[第 3.5 节](../service/03-channels.md#35-固定间隔-loop)。
 
@@ -92,7 +92,9 @@ child 使用锁定的配置和明确交付的材料，不复制父对话全文�
 
 ## 5.4 并发与额度
 
-当前工具批次按原调用顺序全串行派发；`parallel: true` 不受支持，不能启用批次并行。不同 conversation 各自推进，可并发请求模型或工具。停止收尾仍优先处理，未执行的后项不派发。
+工具批次缺省按原调用顺序串行派发。宿主在 interactive、workflow 或 loop 声明正安全整数 `limits.maxConcurrentTools`，可允许同一 conversation 的连续普通工具按至多 N 个声明位置分组重叠；该值随 session 原快照固定，child 沿用所属 channel 上限，不开放输入侧 `parallel: true` 或配置选择器。系统调用单独构成串行边界，每组原序回执全部提交后才能进入下一组；参数、当前授权、整批额度和原期限仍按[工具共同合同](../../../openspec/specs/tool-conversations/spec.md)检查。S6 的三语言运行实现、真实入口故障恢复、阶段全量与实际分发消费均已验收，记录见[实施矩阵](../../implementation-matrix.md)。
+
+不同 conversation 各自推进，可并发请求模型或工具。停止收尾仍优先处理，未执行的后项不派发；并行组的原 prepared 与可能派发事实须在任一外部处理器启动前一次提交。恢复区分仅有声明的未派发项与可能已执行的项，冷开不自动重做外部动作。
 
 阻塞的observe会挡住同批后续工具。目标若还需要本方send或其他动作才能继续，应先完成这些动作并闭合批次，再等待原目标ID；内置等待指引要求先完成独立工作。防环只依据已接纳等待和父子收尾依赖，不能推断外部系统或自由文本中的业务依赖，不承诺任意模型工具排序都能取得进展。
 

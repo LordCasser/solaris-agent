@@ -1,4 +1,7 @@
 /** Fixed timeline history: version selection, message cursors and material reads. */
+import { projectMessages, sourceMessages } from '../core/context/compaction.js';
+import type { CompactionRecord } from '../core/context/compaction.js';
+import type { HistoryMessage } from '../core/context/messages.js';
 import { CONVERSATION_ID, CONVERSATION_KEY, checkPairing, loadMessages, parseMessage } from '../core/conversation/conversation.js';
 import type { ConversationMessage } from '../core/conversation/conversation.js';
 import type { ConversationEntry } from '../core/conversation/delegation/state.js';
@@ -21,6 +24,14 @@ export type HistorySnapshot = {
   untilCommit: number;
   seqs: ReadonlySet<number> | null;
   records: ReadonlyMap<string, unknown>;
+};
+export type ContextHistory = {
+  records: ReadonlyMap<string, unknown>;
+  original: readonly ConversationMessage[];
+  messages: readonly HistoryMessage[];
+  compaction: CompactionRecord | null;
+  untilCommit: number;
+  recheck(): void;
 };
 export type MessageQuery = HistoryOptions & { cursor?: string; limit?: number };
 export type MessagePage = {
@@ -237,7 +248,7 @@ function messageKey(key: string, index: number): string {
  * Their batch's running markers precede every request, so receipt positions,
  * not call-record insertion positions, bound the original frozen request.
  */
-function askMessages(session: Session, snapshot: HistorySnapshot, key: string, history: readonly ConversationMessage[], call: CallRecord, prepared: Record<string, unknown>): ConversationMessage[] {
+function askMessages(session: Session, snapshot: HistorySnapshot, key: string, history: readonly ConversationMessage[], call: CallRecord, prepared: Record<string, unknown>): { snapshot: HistorySnapshot; key: string; history: readonly ConversationMessage[] } {
   const declarations = history.filter(message => message.toolCalls?.some(entry => entry.callRef === call.callRef));
   const receipts = history.filter(message => message.role === 'tool' && message.callRef === call.callRef);
   if (declarations.length !== 1 || receipts.length !== 1) throw corrupt();
@@ -270,21 +281,26 @@ function askMessages(session: Session, snapshot: HistorySnapshot, key: string, h
   const question = messages.at(-1);
   if (!isJsonObject(instruction) || instruction.role !== 'system' || instruction.content !== ASK_INSTRUCTION) throw corrupt();
   if (!isJsonObject(question) || question.role !== 'user' || question.content !== prepared.content) throw corrupt();
-  const targetKey = conversationKey(snapshot, prepared.conversationId);
-  const target = checkedMessages(session, snapshot, targetKey).slice(0, messages.length - 2);
-  if (target.length !== messages.length - 2 || target.some((message, index) => {
-    const frozen = messages[index];
-    return !isJsonObject(frozen) || frozen.role !== message.role || frozen.content !== message.content;
-  })) throw corrupt();
+  const untilCommit = requests[0].historyUntilCommit;
+  if (!count(untilCommit) || untilCommit < 1 || untilCommit > snapshot.untilCommit) throw corrupt();
+  // Rebuild inside the selected ancestry; never resolve the current branch again.
+  const seqs = snapshot.seqs === null ? null : new Set([...snapshot.seqs].filter(seq => seq <= untilCommit));
+  const original: HistorySnapshot = {
+    ...snapshot, untilCommit, seqs,
+    records: session.journal.snapshot({ ...(seqs === null ? {} : { seqs }), untilSeq: untilCommit }),
+  };
+  const targetKey = conversationKey(original, prepared.conversationId);
+  const conversation = original.records.get(targetKey) as { conversationId: string };
+  const target = sourceMessages(original.records, checkedMessages(session, original, targetKey), messages.slice(0, -2), conversation.conversationId);
   checkPairing(target);
-  return target;
+  return { snapshot: original, key: targetKey, history: target };
 }
 
 /** Authorize only the message facts each original receipt actually consumed. */
-export function readHistory(session: Session, snapshot: HistorySnapshot, key = CONVERSATION_KEY): ConversationMessage[] {
+export function readHistory(session: Session, snapshot: HistorySnapshot, key = CONVERSATION_KEY, throughIndex?: number): ConversationMessage[] {
   session.check('read');
   const seenCalls = new Set<string>();
-  const read = (conversation: string, history: readonly ConversationMessage[], receiptsOnly: boolean): void => {
+  const read = (snapshot: HistorySnapshot, conversation: string, history: readonly ConversationMessage[], receiptsOnly: boolean): void => {
     const receipted = new Set(history.filter(message => message.role === 'tool').map(message => message.callRef));
     const calls = new Map<string, CallRecord>();
     for (const message of history) {
@@ -313,18 +329,31 @@ export function readHistory(session: Session, snapshot: HistorySnapshot, key = C
           if (!isJsonObject(item)) throw corrupt();
           const targetKey = conversationKey(snapshot, item.conversationId);
           const prefix = observedMessages(checkedMessages(session, snapshot, targetKey), item);
-          read(targetKey, prefix, true);
+          read(snapshot, targetKey, prefix, true);
         }
       } else if (call.name === 'conversation_message' && isJsonObject(prepared) && prepared.mode === 'ask') {
-        const targetKey = conversationKey(snapshot, prepared.conversationId);
-        read(targetKey, askMessages(session, snapshot, conversation, history, call, prepared), true);
+        const target = askMessages(session, snapshot, conversation, history, call, prepared);
+        read(target.snapshot, target.key, target.history, true);
       }
     };
     for (const call of calls.values()) authorize(call);
   };
-  const history = checkedMessages(session, snapshot, key);
-  read(key, history, false);
+  const checked = checkedMessages(session, snapshot, key);
+  const history = throughIndex === undefined ? checked : checked.filter(message => message.index <= throughIndex);
+  read(snapshot, key, history, false);
   return history;
+}
+
+/** Authorize the fixed original history before projecting its adopted summary. */
+export function readContext(session: Session, snapshot: HistorySnapshot, key = CONVERSATION_KEY, throughIndex?: number): ContextHistory {
+  const original = readHistory(session, snapshot, key, throughIndex);
+  // readHistory has checked this conversation record in the same snapshot.
+  const conversation = snapshot.records.get(key) as { conversationId: string };
+  const { messages, compaction } = projectMessages(snapshot.records, original, conversation.conversationId);
+  return {
+    records: snapshot.records, original, messages, compaction, untilCommit: snapshot.untilCommit,
+    recheck: () => { readHistory(session, snapshot, key, throughIndex); },
+  };
 }
 
 /** Narrow only history consumers' addressable tree, leaving scheduling carriers intact. */

@@ -443,6 +443,7 @@ async fn authorization_switch_cannot_retarget_an_interrupt_and_idle_paths_keep_a
         }),
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         read_output: None,
         delegation: None,
     })
@@ -470,6 +471,7 @@ async fn authorization_switch_cannot_retarget_an_interrupt_and_idle_paths_keep_a
         timeout_ms: None,
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         read_output: None,
     })
     .unwrap();

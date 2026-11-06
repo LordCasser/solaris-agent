@@ -48,7 +48,7 @@ fn channel(initial_calls: Arc<AtomicUsize>, advance: Advance) -> Channel {
         initial: Arc::new(move |content| {
             initial_calls.fetch_add(1, Ordering::SeqCst);
             Ok(json!({"body": content}))
-        }), advance, max_model_calls: None, max_tool_calls: None,
+        }), advance, max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None,
         read_output: None, delegation: None,
     }).unwrap().into()
 }
@@ -727,30 +727,68 @@ async fn actual_append_rejection_does_not_publish_or_register_a_dead_submission(
     let directory = tempfile::tempdir().unwrap();
     let script = Arc::new(Script::default());
     let initial_calls = Arc::new(AtomicUsize::new(0));
+    let advance: Advance = Arc::new(|workflow, context| {
+        Box::pin(async move {
+            match workflow["saved"].as_object().unwrap().len() {
+                0 => context.save(json!("small checkpoint"))?,
+                1 => context.save(json!("s".repeat(500_000)))?,
+                _ => context.finish(json!("done"))?,
+            }
+            Ok(())
+        })
+    });
+    let declaration = channel(Arc::clone(&initial_calls), advance);
     let owner = server(
         directory.path(),
-        channel(Arc::clone(&initial_calls), save_then_finish()),
+        declaration.clone(),
         script.clone(),
         Arc::new(|_| Decision::Allow),
     );
     let id = uuid::Uuid::new_v4().to_string();
     let session = open(&owner, &id).await;
-    let a = session.submit("A", "input").unwrap();
+    // Admission and save each fit separately. Continuation combines the original
+    // 400 KB content with the 900 KB checkpoint into one actual Journal batch.
+    let a = session.submit("A", &"i".repeat(400_000)).unwrap();
     let old = settled(&a).await;
+    assert_eq!(old["status"], "completed");
     session.when_idle().await;
-    let branch = rewind(&session, "fork", "workflow-checkpoint");
-    // 公共 requestId 校验允许 128 字符，实际 Journal id 加 input: 后超过上限。
-    // 两次都必须抵达真正 append 校验，失败不能留下已登记的句柄或占掉名额。
+    let page = session.safe_points(None, None, None).unwrap();
+    let large = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|point| point["kind"] == "workflow-checkpoint")
+        .unwrap();
+    let branch = session
+        .rewind(
+            "fork-large",
+            large["pointId"].as_str().unwrap(),
+            page["branch"]["branchId"].as_str().unwrap(),
+            page["branch"]["head"].as_str().unwrap(),
+        )
+        .unwrap()["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before = records(directory.path(), &id);
+    let before_points = session.safe_points(None, None, None).unwrap();
     for _ in 0..2 {
         rejected(
             &session,
             directory.path(),
             &id,
-            &"B".repeat(128),
+            "B",
             &branch,
-            "invalid-change",
+            "record-too-large",
         );
+        assert_eq!(records(directory.path(), &id), before);
+        assert!(!records(directory.path(), &id).contains_key("input:B"));
+        assert_eq!(session.safe_points(None, None, None).unwrap(), before_points);
     }
+    // The earlier real checkpoint fits with the same content; the rejected ID
+    // remains available and cannot return a dead handle from the failed staging.
+    let branch = rewind(&session, "fork-small", "workflow-checkpoint");
     assert_eq!(
         settled(&session.continue_workflow("B", &branch).unwrap()).await,
         old
@@ -779,7 +817,7 @@ async fn actual_append_rejection_does_not_publish_or_register_a_dead_submission(
     assert_eq!(script.calls.load(Ordering::SeqCst), 0);
     let owner = server(
         directory.path(),
-        channel(Arc::clone(&initial_calls), save_then_finish()),
+        declaration,
         script.clone(),
         Arc::new(|_| Decision::Allow),
     );
@@ -946,6 +984,7 @@ async fn idempotency_validation_and_reentrant_authority_are_atomic() {
                 timeout_ms: None,
                 max_model_calls: None,
                 max_tool_calls: None,
+                max_concurrent_tools: None,
             })
             .unwrap()
             .into()

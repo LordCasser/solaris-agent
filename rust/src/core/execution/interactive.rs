@@ -1,8 +1,9 @@
 //! interactive turn 推进:历史组装、模型轮次与工具批次的循环。
 //!
 //! 一个 turn 就是一条已接纳输入:每轮先恢复挂起的委派等待并消费内部
-//! 消息,再把冻结的物理历史(0 号前缀恰好一次,随后按顺序全部已提交消息)
-//! 与当时的有效工具 schema 冻结成一个请求。纯文本完成即收束 turn;工具批
+//! 消息,再从一次固定 History 取得原始来源与已采用摘要的模型投影(0 号前缀
+//! 恰好一次),与当时有效工具 schema 冻结请求,必要时先阻塞摘要再派发 answer。
+//! 纯文本完成即收束 turn;工具批
 //! 按模型顺序串行执行、回执配对入史后继续下一轮;单独成批的 `end` 以其
 //! 校验后的参数作为 turn output 完成。完成提交前先消费已接纳消息并 join
 //! 本 turn 的全部委派 child。循环起点先扫清已收束 turn 下残留的未配对
@@ -15,13 +16,12 @@ use futures_util::FutureExt;
 use serde_json::Value;
 
 use super::{
-    Carrier, Dispatch, attribution, channel_sampling, dispatch, expiry_first, prepare, stop_text,
+    Carrier, Dispatch, attribution, channel_sampling, compact_before_dispatch, dispatch,
+    expiry_first, prepare, stop_text,
 };
 use crate::core::context::build_interactive_messages;
 use crate::core::conversation::delegation;
-use crate::core::model::{
-    Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt,
-};
+use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::core::tool::{
     self, Batch, Flow, adopted_calls, default_parameters, request_specs, run_batch,
 };
@@ -108,7 +108,8 @@ async fn round(
     batch: &Batch<'_>,
     deadline: Option<&str>,
 ) -> Result<Flow> {
-    let history = build_interactive_messages(&session.history()?);
+    let history = session.history_context(Target::Main)?;
+    let messages = build_interactive_messages(&history.messages);
     let bounded = |error| expiry_first(deadline, error);
     let sampling = channel_sampling(session)?;
     let attribution = attribution(
@@ -117,8 +118,20 @@ async fn round(
         &submission.request_id,
         Purpose::Answer,
     );
-    let (reference, request, secret) =
-        prepare(session, sampling, &history, specs, attribution, deadline)?;
+    let frozen = prepare(session, sampling, &messages, specs, attribution, deadline)?;
+    let Some((reference, request, secret)) = compact_before_dispatch(
+        session,
+        submission,
+        Target::Main,
+        sampling,
+        &history,
+        frozen,
+        deadline,
+    )
+    .await?
+    else {
+        return Ok(Flow::Stopped);
+    };
     // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
     let pending = pending_attempt();
     if !session.record_attempt(&submission.request_id, &reference, &pending)? {

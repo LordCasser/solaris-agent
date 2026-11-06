@@ -29,7 +29,7 @@ pub(crate) struct Attribution {
     /// 哪类执行发起本次采样:`interactive-turn`/`investigation`/`generation`/
     /// `loop-round`,委派后代 conversation 里为 `child-<kind>`。
     pub(crate) origin: String,
-    /// 本次采样的角色:主回答或一次问答(见 [`Purpose`])。
+    /// 本次采样的角色:主回答、一次问答或阻塞压缩摘要(见 [`Purpose`])。
     pub(crate) purpose: Purpose,
     /// 发起该请求的业务输入:`submissionId` 必有,采样在某条 conversation 内进行
     /// 时附带该对话的 `turnId` 与 `conversationKey`。
@@ -38,14 +38,15 @@ pub(crate) struct Attribution {
 
 /// 一次采样的角色。
 ///
-/// 与执行归属(`origin`)正交:同一条执行链既能产出主回答,也能产出一次问答。
-/// 0.1.0 只写这两种;会话轮次的压缩摘要不在本树实现,因此没有第三种取值。
+/// 与执行归属(`origin`)正交:摘要继承原回答的 origin 与 owner,只改变采样角色。
 #[derive(Clone, Copy)]
 pub(crate) enum Purpose {
     /// 主回答采样:输入自身的一次闭环、interactive/workflow/child 的每个模型轮次。
     Answer,
     /// `conversation_message` 的一次问答采样。
     Ask,
+    /// conversation 在 answer 派发前阻塞生成的压缩摘要,不开放工具。
+    Summary,
 }
 
 impl Purpose {
@@ -53,6 +54,7 @@ impl Purpose {
         match self {
             Self::Answer => "answer",
             Self::Ask => "ask",
+            Self::Summary => "summary",
         }
     }
 }

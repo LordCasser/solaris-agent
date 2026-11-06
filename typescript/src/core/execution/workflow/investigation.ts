@@ -134,8 +134,8 @@ export class Investigation {
 
 /** The coordination caller view of one investigation's own conversation.
 
-    Workflow inputs carry no deadline: the workflow channel declares no
-    execution limits, so waits are bounded only by the session close. */
+    Plain workflow inputs carry no deadline. Loop investigations retain the
+    original round deadline for coordination waits as well as ordinary tools. */
 export function coordinationCaller(state: DelegationState, port: WorkflowPort, carrier: Investigation): Caller {
   return {
     conversationId: carrier.conversation.conversationId,
@@ -143,7 +143,7 @@ export function coordinationCaller(state: DelegationState, port: WorkflowPort, c
     generation: 0,
     turnId: carrier.conversation.turnId,
     requestId: port.requestId,
-    deadlineAt: undefined,
+    deadlineAt: port.deadline(),
     scope: carrier.conversation.conversationId,
     history: () => carrier.messages,
     live: () => !port.settled() && !state.closing,
@@ -163,6 +163,9 @@ export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (out
     definitions: carrier.definitions,
     registry: port.tools,
     ...(port.channel.limits.maxToolCalls === undefined ? {} : { maxToolCalls: port.channel.limits.maxToolCalls }),
+    maxConcurrentTools: port.channel.limits.maxConcurrentTools,
+    deadlineAt: port.deadline(),
+    dispatchOpen: () => !port.settled() && !port.signal.aborted && !(port.delegation?.closing ?? false),
     artifactsDir: artifactsDirOf(port.journalPath),
     records: port.records,
     turnId: carrier.conversation.turnId,
@@ -179,7 +182,7 @@ export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (out
     // session close stops every write instead — it keeps the checkpoint as
     // committed and reopens for an explicit recovery.
     commit: changes => {
-      if (port.delegation?.closing ?? false) return;
+      if ((port.delegation?.closing ?? false) || (port.signal.aborted && !port.settled())) return;
       port.append(changes);
     },
     settle,

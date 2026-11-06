@@ -171,6 +171,7 @@ fn channel(advance: Advance) -> Channel {
         ],
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         initial: initial(),
         advance,
         read_output: None,

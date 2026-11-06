@@ -9,7 +9,7 @@ from pathlib import Path
 from ..errors import ServiceError
 
 MAX_RECORD_BYTES = 1024 * 1024
-_VALID_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_VALID_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
 
 
 def _corrupt() -> ServiceError:

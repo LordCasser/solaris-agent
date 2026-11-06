@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::delegation::{Delegation, define_delegation};
 use super::generation_channel::valid_name;
 use super::interactive_channel::valid_tool_name;
-use super::provider::{SAFE_INTEGER, split_model};
+use super::provider::{SAFE_INTEGER, split_model, valid_max_concurrent_tools};
 use crate::core::execution::WorkflowContext;
 use crate::errors::{Error, Result};
 
@@ -48,7 +48,8 @@ pub struct WorkflowConfiguration {
 /// 一个程序驱动的 workflow channel 声明。
 ///
 /// `max_model_calls` 约束一条调查的模型轮次、`max_tool_calls` 约束它的工具
-/// 调用(各自缺省不限):缺失 `end` 的纠正循环与 `end` 始终不被允许的循环,
+/// 调用(各自缺省不限),`max_concurrent_tools` 约束一个普通工具批(缺省按 1):
+/// 缺失 `end` 的纠正循环与 `end` 始终不被允许的循环,
 /// 只有声明了上限才会被截断。F6 不声明 queueing 等其他执行限额。
 /// `delegation` 声明受监督 child 目标与递归上限(缺省不声明),规则与 interactive
 /// 共用同一份 `define_delegation`。声明后调查是该树第 0 代父级(协调工具注入、
@@ -63,6 +64,8 @@ pub struct WorkflowChannel {
     pub max_model_calls: Option<u64>,
     /// 一条调查的工具调用上限;缺省不限。
     pub max_tool_calls: Option<u64>,
+    /// 一个普通工具批的并发上限;缺省时有效值为 1。
+    pub max_concurrent_tools: Option<u64>,
     pub initial: Initial,
     pub advance: Advance,
     pub read_output: Option<ValidateOutput>,
@@ -94,6 +97,7 @@ impl std::fmt::Debug for WorkflowChannel {
             .field("name", &self.name)
             .field("version", &self.version)
             .field("configurations", &self.configurations)
+            .field("max_concurrent_tools", &self.max_concurrent_tools)
             .field("delegation", &self.delegation)
             .field("read_output", &self.read_output.is_some())
             .finish_non_exhaustive()
@@ -108,7 +112,10 @@ pub fn define_workflow_channel(channel: WorkflowChannel) -> Result<WorkflowChann
     if channel.version.is_empty() || channel.configurations.is_empty() {
         return Err(invalid());
     }
-    if !valid_limit(channel.max_model_calls) || !valid_limit(channel.max_tool_calls) {
+    if !valid_limit(channel.max_model_calls)
+        || !valid_limit(channel.max_tool_calls)
+        || !valid_max_concurrent_tools(channel.max_concurrent_tools)
+    {
         return Err(Error::new("invalid-limits", 400));
     }
     // 委派声明先于命名配置冻结:基准实现本身不规定两者的先后(TS 先读配置、
@@ -209,6 +216,7 @@ mod tests {
             configurations,
             max_model_calls: None,
             max_tool_calls: None,
+            max_concurrent_tools: None,
             initial: initial(),
             advance: advance(),
             read_output: None,

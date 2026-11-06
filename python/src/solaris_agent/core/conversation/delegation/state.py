@@ -198,9 +198,10 @@ def _activity(entry) -> str:
 def suspended_wait(session, carrier, turn_id):
     """The trailing admitted observe(wait) call of one conversation, if any.
 
-    A coordination call only stays `running` while its wait is suspended:
-    every other coordination call commits its receipt in one batch, so the
-    last tool-batch message holding a running observe is the wait position.
+    New observe records become dispatchStarted=true only when their actual
+    wait is admitted, with prepared.wait=true. Dispatch alone never creates
+    a suspended wait. Old records without the marker keep their original
+    admission meaning; false placeholders are never admitted.
     """
     for message in reversed(carrier._messages):
         if message.get("turnId") != turn_id or message.get("role") != "assistant":
@@ -209,8 +210,15 @@ def suspended_wait(session, carrier, turn_id):
             continue
         for call in message["toolCalls"]:
             record = session._calls.get(call["callRef"])
-            if call["name"] == "conversation_observe" \
-                    and record is not None and record.get("status") == "running":
-                return record
+            if call["name"] != "conversation_observe" or record is None \
+                    or record.get("status") != "running":
+                continue
+            if "dispatchStarted" in record:
+                prepared = record.get("prepared")
+                if record["dispatchStarted"] is not True \
+                        or not isinstance(prepared, dict) \
+                        or prepared.get("wait") is not True:
+                    continue
+            return record
         return None
     return None

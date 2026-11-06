@@ -140,6 +140,7 @@ fn flow(advance: Advance) -> Channel {
         advance,
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         read_output: None,
         delegation: None,
     })

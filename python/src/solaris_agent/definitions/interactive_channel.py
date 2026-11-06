@@ -13,7 +13,9 @@ class InteractiveChannel:
     `tools` names the channel's user-tool upper bound (resolved against the
     server registration at assembly); `limits.timeoutMs` bounds each admitted
     input from its own admission, `limits.maxQueuedInputs` bounds the FIFO
-    followUp queue, and `limits.maxToolCalls` bounds one turn's tool calls.
+    followUp queue, `limits.maxToolCalls` bounds one turn's tool calls, and
+    `limits.maxConcurrentTools` declares the per-conversation tool-batch
+    ceiling (default 1).
     `read_output` validates an `end` candidate before it becomes the turn's
     output. `delegation` declares the supervised child targets the main
     conversation may create through the conversation_create system tool.
@@ -34,8 +36,9 @@ class InteractiveChannel:
 
 
 def _limits(limits) -> dict:
-    """Freeze the declared execution limits: deadline, queue, tool budget."""
-    allowed = {"timeoutMs", "maxQueuedInputs", "maxToolCalls"}
+    """Freeze the declared execution limits: deadline, queue and tool budgets."""
+    allowed = {"timeoutMs", "maxQueuedInputs", "maxToolCalls",
+               "maxConcurrentTools"}
     if limits is None:
         return {}
     if not isinstance(limits, dict) or set(limits) - allowed:

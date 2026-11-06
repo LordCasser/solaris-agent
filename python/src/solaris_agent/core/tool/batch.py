@@ -1,24 +1,26 @@
-"""Tool batch semantics: end exclusivity, serial calls, and the call budget.
+"""Tool batches: end exclusivity, bounded ordinary groups, and call budgets.
 
 The batch chain runs against a conversation *carrier*: an object exposing
-the journal, the conversation record, the message history, the call records,
-and the authorization facts. The interactive `Session` is the carrier of the
-main conversation; a workflow investigation provides its own isolated one.
+its journal, conversation, messages, call records and authorization facts.
+Interactive turns, workflow/loop investigations and delegated children use
+this same consumer. A missing or unit maxConcurrentTools keeps the original
+serial chain; an explicit larger limit groups ordinary declaration positions
+and runs only their external asynchronous waits concurrently.
 
-Per call the chain is fixed: parse+schema first (the prepared snapshot is
-persisted with the raw fact), then authorization sees exactly that prepared
-value, then the input is re-read once more before dispatch — a stop decision
-saved while an earlier call of this batch awaited its host leaves this call
-closed as not-executed instead of running — and only then execution dispatches
-the same value: what was authorized is what runs, and a parse failure stays
-before authorization (未派发).
+The driver prepares and authorizes a whole group, durably saves its prepared
+snapshots and dispatch facts, then checks the original stop/close/deadline
+before each execute. Workers return local results; the driver alone settles
+evidence and receipts in declaration order before advancing the next group.
 """
 
+import asyncio
+import inspect
 import json
 
 from ...errors import ServiceError
 from ...records import checkpoint
 from ...util.ids import new_ref
+from ...util.time import expired, seconds_until
 from . import (arguments, dispatch, end, evidence, model_projection, read_artifact,
                receipt)
 
@@ -293,22 +295,202 @@ async def _run_end(carrier, record, call, complete) -> bool:
     return await complete(output, extra)
 
 
+async def _await_host_result(result):
+    """A group worker returns only a local value; the driver owns all writes."""
+    try:
+        return ("succeeded", await result)
+    except ServiceError as error:
+        return ("failed", error.code)
+    except Exception:
+        return ("failed", "tool-failed")
+
+
+def _consume_task(task) -> None:
+    """Observe abandoned task failures after a bounded driver cancellation."""
+    if not task.cancelled():
+        task.exception()
+
+
+def _parallel_active(carrier, record) -> bool:
+    """The original driver still owns stop, closing and the input deadline."""
+    session = _session_of(carrier)
+    task = asyncio.current_task()
+    if session._closing or (task is not None and task.cancelling()):
+        raise asyncio.CancelledError
+    if session.input_settled(record["requestId"]):
+        return False
+    if expired(session._inputs[record["requestId"]].get("deadlineAt")):
+        raise ServiceError("deadline")
+    return True
+
+
+def _group_plan(carrier, record, calls):
+    """Validate and authorize each position before any group external action."""
+    ready = []
+    outcomes = {}
+    for call in calls:
+        if not _parallel_active(carrier, record):
+            return ready, outcomes, False, False
+        ref = call["callRef"]
+        if _oversized(call):
+            outcomes[ref] = ("not-executed", "tool-arguments-too-large", None)
+            continue
+        definition = next((tool for tool in carrier.tools
+                           if tool.name == call["name"]), None)
+        if definition is None:
+            outcomes[ref] = ("not-executed", "tool-not-allowed", None)
+            continue
+        try:
+            prepared = arguments.prepare(call["arguments"], definition.parameters,
+                                         definition.parse)
+        except ServiceError as error:
+            outcomes[ref] = ("failed", error.code, None)
+            continue
+        if _over_stored_limit(prepared):
+            outcomes[ref] = ("not-executed", "tool-arguments-too-large", None)
+            continue
+        try:
+            dispatch.authorize(carrier, "execute",
+                               {"name": call["name"], "arguments": prepared},
+                               definition.sources)
+        except ServiceError as error:
+            if error.code == "forbidden":
+                outcomes[ref] = ("not-executed", "forbidden", prepared)
+                continue
+            if error.code == "authorization-unavailable":
+                outcomes[ref] = ("not-executed", error.code, prepared)
+                return ready, outcomes, True, True
+            raise
+        ready.append((call, definition, prepared))
+        outcomes[ref] = ("not-executed", "authorization-unavailable", prepared)
+    return ready, outcomes, False, True
+
+
+async def _run_parallel_group(carrier, record, calls, remainder) -> bool:
+    """Commit possible dispatches together, then pair every result in order."""
+    ready, outcomes, unknown, active = _group_plan(carrier, record, calls)
+    if not active:
+        return False
+    if unknown:
+        if _parallel_active(carrier, record):
+            receipt.close_undispatched(carrier, record, remainder, outcomes)
+            raise ServiceError("authorization-unavailable")
+        return False
+    if not _parallel_active(carrier, record):
+        return False
+    if not receipt.commit_dispatch_group(carrier, record, ready):
+        return False
+    by_ref = {call["callRef"]: (definition, prepared)
+              for call, definition, prepared in ready}
+    results = {}
+    waiting = {}
+    try:
+        for call in calls:
+            if call["callRef"] not in by_ref:
+                continue
+            if not _parallel_active(carrier, record):
+                return False
+            definition, prepared = by_ref[call["callRef"]]
+            context = dispatch.tool_context(carrier, record, call, prepared)
+            try:
+                value = definition.execute(context)
+                if inspect.isawaitable(value):
+                    task = asyncio.create_task(_await_host_result(value))
+                    task.add_done_callback(_consume_task)
+                    waiting[call["callRef"]] = task
+                else:
+                    results[call["callRef"]] = ("succeeded", value)
+            except ServiceError as error:
+                results[call["callRef"]] = ("failed", error.code)
+            except Exception:
+                results[call["callRef"]] = ("failed", "tool-failed")
+        if waiting:
+            deadline = _session_of(carrier)._inputs[record["requestId"]].get(
+                "deadlineAt")
+            timeout = None if deadline is None else max(0.0, seconds_until(deadline))
+            _done, pending = await asyncio.wait(waiting.values(), timeout=timeout)
+            if pending:
+                raise ServiceError("deadline")
+        if not _parallel_active(carrier, record):
+            return False
+        for call in calls:
+            if not _parallel_active(carrier, record):
+                return False
+            ref = call["callRef"]
+            if ref not in by_ref:
+                receipt.close_undispatched(carrier, record, [call], outcomes)
+                continue
+            result = waiting[ref].result() if ref in waiting else results[ref]
+            if result[0] == "failed":
+                _fail(carrier, record, call, result[1])
+            else:
+                _settle(carrier, record, call, by_ref[ref][0], result[1])
+        return True
+    finally:
+        # Give cooperative workers a cancellation turn without waiting on a
+        # handler that swallowed it. The original Session driver still owns
+        # the stop/close bound; abandoned workers can only return local values.
+        pending = [task for task in waiting.values() if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending, timeout=0)
+
+
+async def _run_parallel_batch(carrier, record, calls) -> bool:
+    """Groups are fixed declaration positions; system calls are barriers."""
+    from ..conversation.delegation import SYSTEM_TOOLS, run_tool
+
+    width = carrier.channel.limits.get("maxConcurrentTools", 1)
+    offset = 0
+    while offset < len(calls):
+        if not _parallel_active(carrier, record):
+            return False
+        call = calls[offset]
+        if call["name"] == "read_artifact" or call["name"] in SYSTEM_TOOLS:
+            if _oversized(call):
+                _reject(carrier, record, call, "tool-arguments-too-large")
+            elif call["name"] == "read_artifact":
+                await _run_read_artifact(carrier, record, call)
+            else:
+                if not _dispatch_allowed(carrier, record, call):
+                    return False
+                await run_tool(carrier, record, call)
+            offset += 1
+            continue
+        end_index = offset
+        while end_index < len(calls) and end_index - offset < width:
+            name = calls[end_index]["name"]
+            if name == "read_artifact" or name in SYSTEM_TOOLS:
+                break
+            end_index += 1
+        if not await _run_parallel_group(carrier, record,
+                                         calls[offset:end_index], calls[offset:]):
+            return False
+        offset = end_index
+    return True
+
+
 async def run_batch(carrier, record, calls, complete) -> bool:
     """Execute one model tool-call batch; True continues the carrier's loop.
 
-    The model's toolCalls fact enters history first, then the batch runs
-    serially in the model's order. `end` is exclusive: mixed with any other
-    call the whole batch is rejected as not-executed/invalid-batch; alone it
-    completes through `complete(output, extra)` — the main turn closes with
-    the arguments as its output, an investigation registers its candidate.
-    Each call's terminal record and tool message commit in one batch; a loop
-    that ends abnormally closes its unreceipted calls the same way.
+    The complete model declaration enters history first. The serial default
+    keeps per-call preparation and dispatch; an explicit limit above one
+    adds undispatched placeholders and fixed ordinary groups, with artifact
+    and coordination system calls as individual barriers. `end` is exclusive:
+    mixed with another call the whole batch is not-executed/invalid-batch;
+    alone it completes through `complete(output, extra)`. Every terminal and
+    its receipt commit together; the original owner closes unpaired calls
+    on abnormal termination using their saved dispatch facts.
     """
     turn_id = record["turnId"]
     if _over_limit(carrier, turn_id, calls):
         raise ServiceError("tool-limit")
-    receipt.commit_assistant(carrier, turn_id, calls)
-    if any(call["name"] == "end" for call in calls):
+    parallel = carrier.channel.limits.get("maxConcurrentTools", 1) > 1
+    mixed_end = any(call["name"] == "end" for call in calls)
+    receipt.commit_assistant(carrier, turn_id, calls,
+                             record if parallel and not mixed_end else None)
+    if mixed_end:
         if len(calls) > 1:
             for call in calls:
                 _reject(carrier, record, call, "invalid-batch")
@@ -318,6 +500,8 @@ async def run_batch(carrier, record, calls, complete) -> bool:
             _reject(carrier, record, call, "tool-arguments-too-large")
             return True
         return await _run_end(carrier, record, call, complete)
+    if parallel:
+        return await _run_parallel_batch(carrier, record, calls)
     for call in calls:
         if _oversized(call):
             _reject(carrier, record, call, "tool-arguments-too-large")

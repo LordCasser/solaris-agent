@@ -14,6 +14,7 @@ import type { AttemptRecord } from '../../model/attempt.js';
 import type { FrozenRequest } from '../../model/request.js';
 import type { CallRecord } from '../../tool/records.js';
 import type { Investigation } from './investigation.js';
+import type { ContextHistory } from '../compaction.js';
 
 /** A channel whose work runs as workflow rounds: a workflow or one loop round. */
 export type RoundChannel = WorkflowChannel | LoopChannel;
@@ -33,6 +34,10 @@ export type WorkflowPort = {
   readonly records: ReadonlyMap<string, unknown>;
   /** Cooperative cancellation of the admitted input. */
   readonly signal: AbortSignal;
+  /** Fixed original history and its adopted model projection, captured once. */
+  readContext(conversationKey: string): ContextHistory;
+  appendContext(changes: readonly Change[]): boolean;
+  recordSummaryAttempt(requestRef: string, attempt: AttemptRecord): boolean;
   /** The latest committed checkpoint; the anchor recovery resumes from. */
   record(): WorkflowRecord;
   /** Append one auxiliary batch and mirror it into the live projections. */

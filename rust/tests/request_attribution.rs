@@ -326,6 +326,7 @@ fn workflow_channel(advance: Advance) -> Channel {
         delegation: None,
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
     })
     .unwrap()
     .into()
@@ -345,6 +346,7 @@ fn loop_channel(advance: Advance) -> Channel {
         timeout_ms: None,
         max_model_calls: None,
         max_tool_calls: None,
+        max_concurrent_tools: None,
         initial: Arc::new(|content: &str| Ok(json!({"task": content}))),
         advance,
         read_output: None,

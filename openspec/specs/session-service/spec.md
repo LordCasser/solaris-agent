@@ -29,6 +29,12 @@ session 创建 SHALL 先保存初始化，再返回成功；同 channel、同 se
 
 服务 SHALL 在持久接纳成功后才确认输入和开始处理，同一 session 内相同 requestId 只对应第一次接纳的输入。首次返回 202，重复返回 200 和原输入视图。
 
+通过入口身份格式校验的 requestId SHALL 能按公开长度范围持久接纳；内部记录的命名空间或前缀 SHALL NOT 缩短该范围。普通接纳、组合打断和显式 workflow continuation SHALL 遵循同一身份规则，继续保留原幂等和当前授权顺序。
+
+#### Scenario: 最长合法输入身份
+- **WHEN** 调用方通过相应入口提交 128 字符的合法 requestId，且正文、权限、分支、名额与容量均允许接纳
+- **THEN** 服务持久接纳原 requestId，不因内部 input 记录前缀报 invalid-change；冷重开后重试同 ID 返回原输入，不重新解析或派发
+
 #### Scenario: session 创建回执丢失后配置变化
 - **WHEN** 初始化已保存，调用方以原 sessionId 重试创建，但部署默认配置已经改变
 - **THEN** 服务在当前授权成立时返回原 session 的公开视图，保持原配置和归属，不重新初始化或公开内部配置

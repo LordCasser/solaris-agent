@@ -21,13 +21,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 
-import { defineTool } from '../src/index.js';
+import { createAgentServer, defineInteractiveChannel, defineTool } from '../src/index.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
 import type { SubmissionResult } from '../src/core/surface/views.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
 import type { AgentServer } from '../src/server/agentServer.js';
-import type { Access, Session } from '../src/session/session.js';
-import { makeToolsServer, PRINCIPAL, ScriptedProtocol } from './fakes.js';
+import type { Access, Authorize, Session } from '../src/session/session.js';
+import { PROVIDER, PRINCIPAL, ScriptedProtocol } from './fakes.js';
 
 /** The spec's journal/argument bound, spelled out so the test locks the number itself. */
 const MIB = 1024 * 1024;
@@ -35,6 +35,22 @@ const INPUT = 'q'.repeat(48_000);
 const BLOB_SCHEMA = { type: 'object', properties: { blob: { type: 'string' } }, required: ['blob'] };
 const UNIT = 'abcdefghijklmnopqrstuvwxyz0123456789-_';
 const WIDE = '中文数据';
+
+/** This storage fixture retains both 48KB inputs and the complete artifact-page
+ * history after cold open. Keep its model window large enough for that history;
+ * the shared fake provider's 8192 tokens cannot accept even the first input.
+ */
+function largeArgumentsServer(dataDir: string, protocol: ProviderProtocol, tools: readonly ToolDefinition[], authorize: Authorize = () => true): AgentServer {
+  const channel = defineInteractiveChannel({
+    name: 'chat', version: '1', model: 'prov/text', instructions: 'Use the tools.',
+    sampling: { maxOutputTokens: 256 }, tools: ['blob'],
+  });
+  return createAgentServer({
+    dataDir, channels: [channel],
+    providers: [{ ...PROVIDER, models: [{ ...PROVIDER.models[0], contextTokens: 262144 }] }],
+    registeredTools: tools, authorize, resolveCredential: () => 'secret', protocol,
+  });
+}
 
 /** A blob of exactly `bytes` UTF-8 bytes; `wide` interleaves 3-byte characters. */
 function blobOf(bytes: number, wide: boolean): string {
@@ -188,13 +204,9 @@ async function complete(t: TestContext, blob: string, parse?: (value: unknown) =
     { toolCalls: [{ id: 'c1', name: 'blob', arguments: raw }] },
     { text: 'final' },
   ]);
-  const server = makeToolsServer(dataDir, protocol, {
-    tools: [blobTool(executed, parse)],
-    channelTools: ['blob'],
-    authorize: access => {
-      accesses.push(access);
-      return true;
-    },
+  const server = largeArgumentsServer(dataDir, protocol, [blobTool(executed, parse)], access => {
+    accesses.push(access);
+    return true;
   });
   servers.push(server);
   const sessionId = randomUUID();
@@ -209,6 +221,13 @@ function assertScattered(t: TestContext, label: string, scenario: Scenario, blob
   assert.equal(scenario.protocol.calls, 2, 'the model was asked twice');
   assert.equal(scenario.executed.length, 1, 'the original tool ran exactly once');
   assert.equal((scenario.executed[0] as { blob: string }).blob, blob);
+  assert.deepEqual(entries(scenario.dataDir, scenario.sessionId, 'compaction:'), [], 'the storage scenario fits its declared model window');
+  const historyReads = scenario.accesses.filter(access => access.action === 'read' && access.tool?.name === 'blob');
+  assert.ok(historyReads.length > 0, 'the next model request rechecks the producing blob tool');
+  for (const access of historyReads) {
+    assert.deepEqual(access.tool?.arguments, scenario.executed[0]);
+    assert.deepEqual(access.sources, []);
+  }
 
   const [record] = callRecords(scenario.dataDir, scenario.sessionId);
   assert.equal(record.status, 'succeeded');
@@ -357,7 +376,7 @@ test('e) after a restart read_artifact pages the original arguments back in full
   await scenario.servers[0].close();
 
   const paging = new PagingProtocol(marker.ref, 4096);
-  const reopened = makeToolsServer(scenario.dataDir, paging, { tools: [blobTool([])], channelTools: ['blob'] });
+  const reopened = largeArgumentsServer(scenario.dataDir, paging, [blobTool([])]);
   scenario.servers.push(reopened);
   const session = reopened.createSession({ channel: 'chat', sessionId: scenario.sessionId, principal: PRINCIPAL });
   assert.deepEqual(await (await session.submit('r2', INPUT)).wait(), { status: 'completed', output: 'read all' });
@@ -377,6 +396,7 @@ test('e) after a restart read_artifact pages the original arguments back in full
   const reads = [...pages.values()];
   assert.equal(reads.length, paging.pages.length, 'every page is one committed, paired call');
   assert.deepEqual(reads.map(record => record.status), paging.pages.map(() => 'succeeded'));
+  assert.deepEqual(entries(scenario.dataDir, scenario.sessionId, 'compaction:'), [], 'the full cold paging history fits this fixture window');
 
   const bounded = boundedBatches(scenario.dataDir, scenario.sessionId);
   const pageBytes = paging.pages.map(page => page.bytes);

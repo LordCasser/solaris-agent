@@ -1,6 +1,9 @@
 """conversation_observe: bounded snapshots and the persistent blocking wait."""
 
+import asyncio
+
 from ....errors import ServiceError
+from ....util.time import expired
 from ...tool import arguments, receipt
 from . import message, receipts, state, wait_graph
 from .specs import OBSERVE_SPEC
@@ -36,7 +39,6 @@ async def run(session, carrier, record, call, prepared, staged) -> dict:
         return {"items": _summaries(session, entries), "reason": "message"}
     if not entries or any(not state.working(entry) for entry in entries):
         return {"items": _summaries(session, entries), "reason": "completed"}
-    receipt.open_running(carrier, call, record)
     cycle = wait_graph.deadlock_target(session, state.entry_of(session, carrier),
                                        entries)
     if cycle is not None:
@@ -46,6 +48,7 @@ async def run(session, carrier, record, call, prepared, staged) -> dict:
                                         carrier.conversation["conversationId"],
                                     "targetConversationId":
                                         cycle["conversationId"]})
+    receipt.open_running(carrier, call, record, prepared)
     reason = await _await_targets(session, entries, record)
     return {"items": _summaries(session, entries), "reason": reason}
 
@@ -69,11 +72,27 @@ def _summaries(session, entries) -> list:
 
 
 async def before_round(session, carrier, turn_id, record) -> None:
-    """Resume a suspended wait, then consume accepted internal messages."""
+    """Resume the admitted wait, pair its original tail, then consume messages."""
     suspended = state.suspended_wait(session, carrier, turn_id)
     if suspended is not None:
         await resume(session, carrier, turn_id, record, suspended)
+        if not _resume_active(session, record):
+            return
+        receipt.close_recovered_tail(carrier, turn_id, record["requestId"],
+                                     suspended["callRef"])
     message.consume(session, carrier, turn_id)
+
+
+def _resume_active(session, record) -> bool:
+    """The original owner must still permit recovery receipts to be saved."""
+    task = asyncio.current_task()
+    if session._closing or (task is not None and task.cancelling()):
+        raise asyncio.CancelledError
+    if session.input_settled(record["requestId"]):
+        return False
+    if expired(record.get("deadlineAt")):
+        raise ServiceError("deadline")
+    return True
 
 
 async def resume(session, carrier, turn_id, record, call_record) -> None:
@@ -86,6 +105,9 @@ async def resume(session, carrier, turn_id, record, call_record) -> None:
                                  OBSERVE_SPEC["parameters"])
     entries = resolve_targets(session, carrier, turn_id, prepared)
     reason = await _await_targets(session, entries, record)
+    if not _resume_active(session, record) or carrier._calls[
+            call_record["callRef"]]["status"] != "running":
+        return
     value = {"items": _summaries(session, entries), "reason": reason}
     owner = {"turnId": turn_id, "requestId": record["requestId"]}
     receipts.succeed(carrier, owner, _call_entry(carrier, call_record["callRef"]),

@@ -22,6 +22,11 @@ const LIMIT_FIELDS: [&str; 2] = ["max_tokens", "max_completion_tokens"];
 /// JSON 安全整数上界;限额与期限共用。
 pub(crate) const SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
+/// Optional ordinary-tool batch concurrency must remain an exact positive JSON integer.
+pub(crate) fn valid_max_concurrent_tools(limit: Option<u64>) -> bool {
+    limit.is_none_or(|value| (1..=SAFE_INTEGER).contains(&value))
+}
+
 /// 把 `provider/model` 拆成两个非空部分。
 pub(crate) fn split_model(model: &str) -> Result<(&str, &str)> {
     match model.split_once('/') {

@@ -47,6 +47,16 @@ export function completeCall(state: DelegationState, caller: Caller, entry: Tool
     { id: `call:${entry.callRef}`, value: { ...base(caller, entry, prepared, 'running'), status: 'succeeded', evidence } },
     messageChange(receipt, caller.scope),
   ];
+  // S6 tails were declared but never dispatched. Their receipts follow the
+  // resumed wait in this same commit, before another model can see the batch.
+  const tail = undispatchedTail(state, caller, entry.callRef);
+  if (tail.size > 0) {
+    const keep = new Set(caller.history().flatMap(message => message.toolCalls ?? []).map(call => call.callRef).filter(ref => !tail.has(ref)));
+    stageOpenClosures(changes, state, caller.history(), caller, 'result-unknown', {
+      keep,
+      message: 'the interrupted batch never dispatched this call',
+    });
+  }
   state.commit(changes);
 }
 
@@ -69,8 +79,8 @@ type ClosureCaller = { requestId: string; turnId: string; scope?: string };
 
     The shared closing rule runs on the conversation's own replayed history:
     each declared call without a receipt — and which no kept wait holds open —
-    closes as failed with the given code and its paired bounded error receipt,
-    so a crash behind the open dispatch never leaves the history unpairable.
+    closes from its dispatch facts: false means not-executed, while an actual
+    or legacy unknown dispatch fails with the given code and paired receipt.
     The resumed wait of an interrupted batch keeps its record open, because
     the caller is about to write its own result for that same callRef. */
 export function stageOpenClosures(batch: Change[], state: DelegationState, history: readonly ConversationMessage[], caller: ClosureCaller, code: string, scope: ClosureScope = {}): void {
@@ -100,7 +110,7 @@ function historyLength(state: DelegationState, scope: string | undefined): numbe
   return investigation === undefined ? 0 : investigation.history().length;
 }
 
-/** The one closure scan: every unreceipted call closes failed with its receipt.
+/** The one closure scan: pair each unreceipted call from its dispatch facts.
 
     Receipts append at the conversation's own tail — the committed length plus
     the messages this batch already staged for the same conversation — so each
@@ -113,8 +123,10 @@ function closeUnreceipted(batch: Change[], records: ReadonlyMap<string, unknown>
     if (message.role !== 'assistant' || message.toolCalls === undefined) continue;
     for (const call of message.toolCalls) {
       if (receipts.has(call.callRef) || kept.has(call.callRef)) continue;
+      const open = openBase(records, call, caller);
+      const neverDispatched = open.dispatchStarted === false;
       batch.push(
-        { id: `call:${call.callRef}`, value: { ...openBase(records, call, caller), status: 'failed', error: { code } } },
+        { id: `call:${call.callRef}`, value: { ...open, status: neverDispatched ? 'not-executed' : 'failed', error: { code } } },
         messageChange(toolReceiptMessage(index, call.callRef, call.name, errorContent(code, reason), true, now(), caller.requestId, caller.turnId), caller.scope),
       );
       index += 1;
@@ -127,20 +139,37 @@ function closeUnreceipted(batch: Change[], records: ReadonlyMap<string, unknown>
     Only a process that died while a wait was suspended leaves a running
     admitted call, and that wait's batch died with it. The calls declared
     beside it may have been dispatched without persisting any evidence, so
-    each closes as failed with `result-unknown`; the resumed wait keeps its own
-    record for the result the caller is about to write. */
+    each legacy call closes as failed with `result-unknown`; the resumed wait
+    keeps its own record for the result the caller is about to write. S6 false
+    siblings after that wait stay open until `completeCall` pairs them after
+    the wait's own receipt, preserving the original declaration order. */
 export function closeInterruptedBatch(state: DelegationState, caller: Caller, suspended: string): void {
   const batch: Change[] = [];
   stageOpenClosures(batch, state, caller.history(), caller, 'result-unknown', {
-    keep: new Set([suspended]),
+    keep: new Set([suspended, ...undispatchedTail(state, caller, suspended)]),
     message: 'the interrupted batch never confirmed this call',
   });
   state.commit(batch);
+}
+
+/** Unstarted S6 positions after one admitted wait in its original declaration. */
+function undispatchedTail(state: DelegationState, caller: Caller, suspended: string): Set<string> {
+  for (const message of [...caller.history()].reverse()) {
+    const entries = message.toolCalls ?? [];
+    const at = entries.findIndex(entry => entry.callRef === suspended);
+    if (at < 0) continue;
+    return new Set(entries.slice(at + 1).filter(entry => {
+      const record = state.port.records.get(`call:${entry.callRef}`);
+      return record !== null && typeof record === 'object' && 'status' in record && record.status === 'running'
+        && 'dispatchStarted' in record && record.dispatchStarted === false;
+    }).map(entry => entry.callRef));
+  }
+  return new Set();
 }
 
 /** The identity of one open call, read back from its persisted record. */
 function openBase(records: ReadonlyMap<string, unknown>, call: ToolCallEntry, caller: { requestId: string }): Record<string, unknown> {
   const record = records.get(`call:${call.callRef}`);
   const known = record !== undefined && typeof record === 'object' ? record as Record<string, unknown> : {};
-  return { callRef: call.callRef, name: call.name, rawArguments: call.arguments, prepared: known.prepared ?? null, turnId: known.turnId ?? '', requestId: caller.requestId };
+  return { callRef: call.callRef, name: call.name, rawArguments: call.arguments, prepared: known.prepared ?? null, ...(known.dispatchStarted === false || known.dispatchStarted === true ? { dispatchStarted: known.dispatchStarted } : {}), turnId: known.turnId ?? '', requestId: caller.requestId };
 }

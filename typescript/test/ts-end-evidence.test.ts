@@ -85,14 +85,18 @@ function pages(session: Session, artifactRef: string): string {
 
 test('a workflow investigation completed by end keeps its candidate as evidence', async t => {
   const reads: Access[] = [];
+  const factReads: Access[] = [];
   const stored: unknown[] = [];
   let session!: Session;
   const advance = async (_progress: unknown, ctx: WorkflowContext): Promise<void> => {
     const candidate = await ctx.investigate('lookup', 'probe', 'material');
+    assert.ok(reads.some(access => access.action === 'read' && access.tool === undefined), 'model preparation checks current session read');
     const endRef = endRefs(session)[0];
     stored.push(session.callRecord(endRef)?.evidence);
+    const beforeFacts = reads.length;
     assert.deepEqual(ctx.toolFacts(endRef), { callRef: endRef, name: 'end', status: 'succeeded', prepared: { answer: 'found' } });
     assert.deepEqual(ctx.readToolValue(endRef), { answer: 'found' });
+    factReads.push(...reads.slice(beforeFacts));
     assert.deepEqual(candidate, { answer: 'found' });
     ctx.finish(candidate);
   };
@@ -102,8 +106,9 @@ test('a workflow investigation completed by end keeps its candidate as evidence'
   });
   assert.deepEqual(await (await session.submit('r1', '{}')).wait(), { status: 'completed', output: { answer: 'found' } });
   assert.deepEqual(stored, [{ value: { answer: 'found' } }]);
-  const endRead = reads.filter(access => access.action === 'read');
+  const endRead = factReads.filter(access => access.action === 'read');
   assert.deepEqual(endRead.map(access => [access.tool?.name, access.sources]), [['end', []], ['end', []]]);
+  assert.deepEqual(endRead.map(access => access.tool?.arguments), [{ answer: 'found' }, { answer: 'found' }]);
 });
 
 test('an interactive turn completed by end keeps its candidate as evidence', async t => {

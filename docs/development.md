@@ -10,12 +10,12 @@
 
 ## 当前范围与验证
 
-重写后的原生包提供 generation、interactive、workflow、loop，以及工具会话、受监督委派和持久恢复。S3 把业务提交、安全点、固定分支历史、显式 workflow continuation 和分支控制接入现有执行链；完成状态与本轮证据以[矩阵顶部](implementation-matrix.md)和 [S3 tasks](../openspec/changes/rewrite-native-sdks/tasks.md)为准。根设计包含目标能力，不能据此假设当前包已提供相应字段或路由。Rust/TypeScript 的压缩执行、HTTP 适配、steer 和观察流等未交付项须分别查语言 README。
+重写后的原生包提供 generation、interactive、workflow、loop，以及工具会话、受监督委派和持久恢复。S3 把业务提交、安全点、固定分支历史、显式 workflow continuation 和分支控制接入现有执行链；完成状态与本轮证据以[矩阵顶部](implementation-matrix.md)和 [S3 tasks](../openspec/changes/rewrite-native-sdks/tasks.md)为准。根设计包含目标能力，不能据此假设当前包已提供相应字段或路由。S4 已完成闭合 step 的阻塞压缩及固定来源读取，三语言回归、实际包消费与独立审查见同一台账；HTTP 适配、steer 和观察流等未交付项仍须分别查语言 README。S6 已完成三语言普通工具批显式有界并行、session 固定上限、停止与恢复；最终全量、源码外实际包消费及独立审查均已验收，证据与受控验证边界见同一台账。[S6 设计与阶段门](../openspec/changes/rewrite-native-sdks/design-s6-tools.md)列明合同，S0.9 的性能原型仍只作为研究证据。
 
 从仓库根运行当前原生验证入口：
 
 ```sh
-(cd typescript && npm test)
+(cd typescript && PATH=/opt/homebrew/bin:$PATH npm test)
 (cd python && .venv/bin/python -m pytest -q tests)
 (cd rust && cargo test)
 openspec validate --specs
@@ -27,7 +27,7 @@ TypeScript 需要 Node >=24；本机旧 Node 在 PATH 前方时须显式选择�
 
 ## SDK 包消费与发布检查
 
-包消费必须在源码目录之外安装实际 tarball、wheel 或解包后的 crate，再通过公开入口装配。S3 的消费检查覆盖保存检查点、rewind 到空分支、原 requestId 幂等、显式 continuation 和冷重开结果；源码测试与该检查分开记录。以下命令只生成本地产物，不发布 registry，也不递增首次正式发布前的 `0.1.0`：
+包消费必须在源码目录之外安装实际 tarball、wheel 或解包后的 crate，再通过公开入口装配。S3 的消费检查覆盖保存检查点、rewind 到空分支、原 requestId 幂等、显式 continuation 和冷重开结果；源码测试与该检查分开记录。S4 消费检查进一步覆盖同一running调查三次工具后压缩并完成，实际wheel/tarball/crate各经workflow与loop验证，冷重开旧ID零派发；与阶段全量及源码边界检查分别记录。S6 消费检查使用五普通工具、N=2的workflow，验证固定分组、倒序完成仍原序回执，以及冷重开旧ID零派发；三个实际归档的运行文件与最终源码候选逐字核对，产物hash和受控验证范围详见[当前tasks](../openspec/changes/rewrite-native-sdks/tasks.md)。以下命令只生成本地产物，不发布 registry，也不递增首次正式发布前的 `0.1.0`：
 
 ```sh
 npm --prefix typescript run build
@@ -37,6 +37,8 @@ cargo package --manifest-path rust/Cargo.toml --locked --allow-dirty --no-verify
 ```
 
 `--no-verify` 只跳过 Cargo 自带的包校验；它不能替代独立消费者编译与运行。TypeScript 消费者须安装 tarball，Python 使用独立 venv 安装 wheel，Rust 消费者只依赖从 `.crate` 解包出的目录。验证完成后保留锁文件；正式发布的版本、schema 与授权规则见[根 README](../README.md#版本与兼容性)。
+
+2026-11-04 接纳身份批的实际包检查发现：Rust crate 包含仓库原有且受 Git 跟踪的 `check2` Mach-O 探测产物和 `check2.rs` 源码，TypeScript tarball 包含源码、测试和编译后的测试。公开消费者没有执行该探测程序，身份链验收不受影响。本次保留现有文件与打包策略；正式发布前须独立核定包内容，清理开发探测产物及不需要分发的文件，不能把本地消费通过当作发布内容已清理。
 
 ## 旧实现验证配方（历史）
 

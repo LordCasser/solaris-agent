@@ -1,10 +1,10 @@
 """Context compaction rules: closed ranges, summary input, adoption, records.
 
 Pure rules only. Every function takes committed facts (a physical message
-snapshot, the closed turn ids, replayed records) and returns plain data, so the
-same selection, budget and candidate checks can run again after a restart and a
-read path can project an adopted range without recomputing it. Compaction never
-deletes original messages and never rewrites a commit predecessor
+snapshot, closed step end indices, replayed records) and returns plain data, so
+the same selection, budget and candidate checks can run again after a restart.
+A read path can project an adopted range without recomputing it. Compaction
+never deletes original messages and never rewrites a commit predecessor
 (timeline-branches spec): the compaction record is the durable fact, the
 replacement block is a projection built from it.
 
@@ -12,6 +12,7 @@ Triggering compression, calling the summary model, committing adoption and
 resuming an interrupted attempt are not part of this layer.
 """
 
+from bisect import bisect_left
 import json
 import re
 from pathlib import Path
@@ -73,26 +74,33 @@ def fits(estimate, budget) -> bool:
     return estimate < budget
 
 
-def closed_range(messages, conversation_id, *, keep_recent, closed_turns,
+def closed_range(messages, conversation_id, *, keep_recent, closed_ends,
                  fixed_end=1, previous=None) -> dict | None:
-    """Select the oldest closed range that may be summarized within one budget.
+    """Select the longest supplied closed range that preserves the recent tail.
 
     `messages` is the visible history in physical-index order, with index 0
-    being the fixed prefix. Selection uses positions within that list, then
-    converts its boundaries back to physical indexes before returning a span.
-    `closed_turns` names terminal turns, so queued, active and blocked turns
-    are never covered. Rolling passes re-cover the same origin and extend
-    their end; cuts never split a call from its receipt.
+    being the fixed prefix. `closed_ends` contains physical exclusive end
+    indices from the same snapshot; selection maps them to visible positions
+    for tail budgeting while retaining physical indices in the returned span.
+    Rolling passes re-cover the same origin and extend their end. Turn status
+    and tool-call pairing are decided by the caller that supplies these cuts.
     """
     if not _positive(keep_recent):
         raise ServiceError("invalid-limits")
     if type(fixed_end) is not int or not 0 <= fixed_end <= len(messages):
         raise ServiceError("invalid-change")
     start, scan = _origin(fixed_end, previous, messages)
-    for end in reversed(_cuts(messages, scan, set(closed_turns))):
-        if estimate_input_tokens({"messages": messages[end:]}) >= keep_recent:
-            return _span(conversation_id, messages[start]["index"],
-                         messages[end - 1]["index"] + 1)
+    indices = [message["index"] for message in messages]
+    positions = {index: position for position, index in enumerate(indices)}
+    for end in sorted(closed_ends, reverse=True):
+        if end - 1 not in positions:
+            continue
+        end_position = bisect_left(indices, end)
+        if end_position <= scan:
+            continue
+        tail = {"messages": messages[end_position:]}
+        if estimate_input_tokens(tail) >= keep_recent:
+            return _span(conversation_id, messages[start]["index"], end)
     return None
 
 
@@ -108,23 +116,6 @@ def _origin(fixed_end, previous, messages) -> tuple[int, int]:
         raise ServiceError("invalid-change")
     return positions[start], positions[end - 1] + 1
 
-
-def _cuts(messages, scan, closed) -> list[int]:
-    """Candidate end indices: whole closed turns with no unpaired call inside."""
-    pending = set()
-    cuts = []
-    for index in range(scan, len(messages)):
-        message = messages[index]
-        if message.get("turnId") not in closed:
-            break
-        pending.update(call.get("id") for call in message.get("toolCalls") or ())
-        if message.get("role") == "tool":
-            if message.get("callId") not in pending:
-                raise _corrupt()
-            pending.discard(message.get("callId"))
-        if not pending and message.get("role") in ("assistant", "tool"):
-            cuts.append(index + 1)
-    return cuts
 
 
 def _message_key(conversation_id, index) -> str:

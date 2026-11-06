@@ -56,8 +56,8 @@ const OPEN_TURNS: readonly string[] = ['running', 'blocked'];
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 
-/** An operation id names one durable receipt, so it follows the request-id shape. */
-const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$/;
+/** A durable receipt's caller id: 1–128 ASCII characters, excluding the internal key prefix. */
+const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 
 /** One published point: the committed record's own identity, nothing added. */
 export type SafePoint = TimelinePoint;

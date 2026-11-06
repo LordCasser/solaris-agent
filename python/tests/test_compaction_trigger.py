@@ -1,15 +1,22 @@
-"""Compaction trigger (F10-2a): budget gate, summary sample, one adoption commit."""
+"""Blocking compaction: budgets, running steps, stop priority and cold history."""
 
+import asyncio
+import copy
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from solaris_agent import ModelError, create_agent_server, define_interactive_channel
+from solaris_agent import (ModelError, create_agent_server,
+                           define_interactive_channel, define_loop_channel,
+                           define_tool, define_workflow_channel)
 from solaris_agent.core.execution import compaction
+from solaris_agent.util import time as time_util
 
 from .fakes import PRINCIPAL
+from .test_loop import FakeClock
+from .test_workflow import END_SCHEMA, FETCH_SCHEMA, tool_result
 
 PROVIDER = {
     "id": "prov",
@@ -28,6 +35,16 @@ _SECTIONS = (("任务与约束", "b" * 3000), ("事实与证据", "无记录"),
              ("已完成动作", "无记录"), ("未决问题", "无记录"),
              ("当时的工作位置", "无记录"))
 SUMMARY = "\n".join(heading + "\n" + body for heading, body in _SECTIONS)
+SHORT_SUMMARY = "\n".join(heading + "\n无记录" for heading, _ in _SECTIONS)
+TOOL_TEXT = "x" * 6000
+MATERIAL = "Keep this original investigation constraint verbatim."
+
+
+def _investigation_script():
+    """Three paired tool rounds, one short valid summary, then standalone end."""
+    return [*[tool_result(("fetch", json.dumps({"q": str(index)})))
+              for index in range(3)],
+            SHORT_SUMMARY, tool_result(("end", '{"answer":"found"}'))]
 
 
 def _request(messages, **overrides):
@@ -42,15 +59,49 @@ class ScriptedProtocol:
     def __init__(self, script):
         self.script = list(script)
         self.requests = []
+        self.on_request = None
 
     def stream(self, request):
         self.requests.append(request)
+        if self.on_request is not None:
+            self.on_request(request)
         return self._stream(self.script.pop(0))
 
     async def _stream(self, outcome):
         if isinstance(outcome, Exception):
             raise outcome
-        yield {"type": "result", "text": outcome, "stop": "stop"}
+        if isinstance(outcome, dict):
+            yield outcome
+        else:
+            yield {"type": "result", "text": outcome, "stop": "stop"}
+
+
+class HeldSummaryProtocol(ScriptedProtocol):
+    """Hold the real summary dispatch, including a late result after cancel."""
+
+    def __init__(self, *, script=None, ignore_cancel=True):
+        super().__init__(_investigation_script() if script is None else script)
+        self.ignore_cancel = ignore_cancel
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.release = asyncio.Event()
+        self.returned = False
+
+    async def _stream(self, outcome):
+        if outcome == SHORT_SUMMARY:
+            self.started.set()
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                if not self.ignore_cancel:
+                    raise
+                await self.release.wait()
+        async for event in super()._stream(outcome):
+            if outcome == SHORT_SUMMARY:
+                self.returned = True
+                event = {**event, "usage": {"inputTokens": 31, "outputTokens": 20}}
+            yield event
 
 
 class _Journal:
@@ -101,20 +152,62 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
             await self.server.close()
         self._temp.cleanup()
 
-    def _session(self, protocol):
+    def _session(self, protocol, *, tools=(), session_id=None, limits=None,
+                 authorize=None):
         channel = define_interactive_channel(name="chat", version="1",
                                             model="prov/text",
-                                            instructions="Chat briefly.")
+                                            instructions="Chat briefly.",
+                                            tools=[tool.name for tool in tools]
+                                            or None, limits=limits)
         self.server = create_agent_server(
             data_dir=self.data_dir, channels=[channel], providers=[PROVIDER],
-            authorize=lambda _access: True,
+            registered_tools=tools,
+            authorize=authorize if authorize is not None else (lambda _access: True),
             resolve_credential=lambda _principal, _ref: "secret",
             protocol=protocol)
-        return self.server.create_session(channel="chat", session_id=str(uuid4()),
+        return self.server.create_session(channel="chat",
+                                          session_id=session_id or str(uuid4()),
                                           principal=PRINCIPAL)
 
+    def _investigation_session(self, protocol, kind, *, authorize=None,
+                               session_id=None):
+        executed = []
+
+        def fetch(context):
+            executed.append(context["callRef"])
+            return TOOL_TEXT
+
+        async def advance(_state, ctx):
+            ctx.finish(await ctx.investigate("lookup", "probe", MATERIAL))
+
+        tool = define_tool(name="fetch", description="Fetch material.",
+                           parameters=FETCH_SCHEMA, execute=fetch,
+                           sources=["notes"])
+        options = {
+            "name": kind, "version": "1",
+            "execute": {"configurations": {"probe": {
+                "model": "prov/text", "instructions": "Probe briefly.",
+                "tools": ["fetch"], "end": END_SCHEMA}}},
+            "initial": lambda content: {"question": content},
+            "advance": advance,
+        }
+        if kind == "loop":
+            channel = define_loop_channel(interval_ms=3600000, **options)
+        else:
+            channel = define_workflow_channel(**options)
+        self.server = create_agent_server(
+            data_dir=self.data_dir, channels=[channel], providers=[PROVIDER],
+            registered_tools=[tool],
+            authorize=authorize if authorize is not None else (lambda _access: True),
+            resolve_credential=lambda _principal, _ref: "secret",
+            protocol=protocol)
+        session = self.server.create_session(
+            channel=kind, session_id=session_id or str(uuid4()),
+            principal=PRINCIPAL)
+        return session, executed
+
     def _lines(self, session):
-        path = self.data_dir / "chat" / (session.session_id + ".jsonl")
+        path = self.data_dir / session.channel.name / (session.session_id + ".jsonl")
         return [json.loads(line)
                 for line in path.read_text(encoding="utf-8").splitlines()]
 
@@ -247,14 +340,24 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                 await self._reset()
 
     async def test_failed_summary_gives_up_after_two_attempts(self):
-        """A summary request that never returns is tried twice, then dropped."""
-        protocol = ScriptedProtocol([REPLY, ModelError("transport"),
-                                     ModelError("transport")])
+        """Both failed dispatches keep their own attempt and observed usage."""
+        class FailedSummaryProtocol(ScriptedProtocol):
+            async def _stream(self, outcome):
+                if isinstance(outcome, ModelError):
+                    yield {"type": "usage", "usage": {
+                        "inputTokens": 10 * len(self.requests), "outputTokens": 3},
+                        "finalFields": ["inputTokens", "outputTokens"]}
+                async for event in super()._stream(outcome):
+                    yield event
+
+        protocol = FailedSummaryProtocol([REPLY, ModelError("transport"),
+                                         ModelError("transport")])
         session = self._session(protocol)
         await self._closed_turn(session, protocol)
         submission = await session.submit(request_id="r2", content=QUESTION)
         self.assertEqual(await submission.wait(),
                          {"status": "failed", "code": "context-budget"})
+        self.assertEqual(len(protocol.requests), 3)
         changes = self._changes(session)
         summary_ref = self._of(changes, "compaction:")[0]["summary"]
         attempts = [value for value in self._of(changes, "attempt:" + summary_ref)
@@ -262,6 +365,28 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([attempt["error"]["code"] for attempt in attempts],
                          ["transport", "transport"])
         self.assertNotIn("replacement", self._of(changes, "compaction:")[-1])
+        records = session.journal.records
+        keys = [key for key in records
+                if key.startswith("attempt:" + summary_ref + ":")]
+        self.assertEqual(keys, [f"attempt:{summary_ref}:1",
+                                f"attempt:{summary_ref}:2"])
+        self.assertEqual([records[key]["number"] for key in keys], [1, 2])
+        self.assertEqual([records[key]["status"] for key in keys],
+                         ["failed", "failed"])
+        self.assertEqual([records[key]["usage"] for key in keys],
+                         [{"inputTokens": 20, "outputTokens": 3},
+                          {"inputTokens": 30, "outputTokens": 3}])
+        self.assertTrue(all(records[key]["finalFields"] ==
+                            ["inputTokens", "outputTokens"] for key in keys))
+        frozen = copy.deepcopy(records)
+        await self.server.close()
+        self.server = None
+        cold_protocol = ScriptedProtocol([])
+        restored = self._session(cold_protocol, session_id=session.session_id)
+        self.assertEqual(restored.journal.records, frozen)
+        self.assertEqual(cold_protocol.requests, [])
+        self.assertEqual(sum(restored.journal.records[key]["usage"]["inputTokens"]
+                             for key in keys), 50)
 
     async def test_replacement_must_fit_the_budget_again(self):
         """A summary that leaves the request over budget is dropped, not adopted."""
@@ -277,6 +402,404 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         changes = self._changes(session)
         self.assertEqual(len(self._of(changes, "compaction:")), 1)
         self.assertNotIn("replacement", self._of(changes, "compaction:")[-1])
+
+    async def test_running_investigation_steps_compact_before_the_next_answer(self):
+        await self._assert_running_steps_compact("workflow", "investigation")
+
+    async def test_loop_investigation_steps_compact_before_the_next_answer(self):
+        await self._assert_running_steps_compact("loop", "loop-round")
+
+    async def _assert_running_steps_compact(self, kind, origin):
+        protocol = ScriptedProtocol(_investigation_script())
+        session, executed = self._investigation_session(protocol, kind)
+        observed = {}
+
+        def capture_summary(request):
+            if "tools" in request["payload"]:
+                return
+            summary = next(value for key, value in session.journal.records.items()
+                           if key.startswith("request:")
+                           and value["purpose"] == "summary")
+            key = summary["owner"]["conversationKey"]
+            history = session._history_context(key)
+            observed.update({
+                "original": copy.deepcopy(history.original),
+                "turn": copy.deepcopy(history.snapshot.records[
+                    "turn:" + summary["owner"]["turnId"]]),
+                "requests": {key: copy.deepcopy(value) for key, value in
+                             history.snapshot.records.items()
+                             if key.startswith("request:")},
+                "payload": copy.deepcopy(request["payload"]),
+            })
+
+        protocol.on_request = capture_summary
+        submission = await session.submit(request_id="r1", content="question")
+        self.assertEqual(await submission.wait(),
+                         {"status": "completed", "output": {"answer": "found"}})
+        self.assertEqual(len(protocol.requests), 5)
+        self.assertEqual(len(executed), 3)
+        self.assertEqual(len(set(executed)), 3)
+        self.assertEqual(observed["turn"]["status"], "running")
+        self.assertEqual(["tools" in request["payload"]
+                          for request in protocol.requests],
+                         [True, True, True, False, True])
+        records = session.journal.records
+        [span] = [value for key, value in records.items()
+                  if key.startswith("compaction:")]
+        source = records["request:" + span["source"]]
+        summary = records["request:" + span["summary"]]
+        replacement = records["request:" + span["replacement"]]
+        self.assertEqual(source["messages"], observed["original"])
+        self.assertEqual((summary["origin"], summary["purpose"]),
+                         (origin, "summary"))
+        self.assertEqual(summary["owner"], source["owner"])
+        self.assertEqual(summary["summaryFor"], span["source"])
+        self.assertEqual(replacement["replaces"], span["source"])
+        self.assertEqual(replacement["owner"], source["owner"])
+        self.assertEqual(replacement["origin"], origin)
+        self.assertNotIn("tools", summary)
+        budget = ENTRY["contextTokens"] - ENTRY["maxOutputTokens"]
+        self.assertGreaterEqual(compaction.estimate_input_tokens(source), budget)
+        self.assertLess(compaction.estimate_input_tokens(summary), budget)
+        self.assertLess(compaction.estimate_input_tokens(replacement), budget)
+
+        original = observed["original"]
+        self.assertEqual({message["turnId"] for message in original[1:]},
+                         {source["owner"]["turnId"]})
+        receipts = [message for message in original if message["role"] == "tool"]
+        declarations = [call for message in original
+                        for call in message.get("toolCalls", ())]
+        self.assertEqual([message["callRef"] for message in receipts], executed)
+        self.assertEqual([call["callRef"] for call in declarations], executed)
+        # The provider reuses call_0; the two covered steps retain their own refs.
+        self.assertEqual({message["callId"] for message in receipts}, {"call_0"})
+        self.assertEqual({call["id"] for call in declarations}, {"call_0"})
+        self.assertTrue(all(message["content"] == TOOL_TEXT
+                            for message in receipts))
+        self.assertEqual((span["from"], span["to"]),
+                         (1, receipts[1]["index"] + 1))
+        self.assertEqual(span["toMessage"],
+                         f"message:{span['historyId']}:{receipts[1]['index']}")
+        body = json.loads(observed["payload"]["messages"][1]["content"]
+                          .split("\n", 1)[1])
+        self.assertTrue(set(executed[:2]).issubset(body["references"]))
+        self.assertNotIn(executed[2], body["references"])
+        self.assertEqual(body["messages"], original[1:6])
+        payload = protocol.requests[-1]["payload"]["messages"]
+        self.assertEqual(payload[0], original[0])
+        self.assertEqual(payload[1]["content"].count(MATERIAL), 1)
+        self.assertTrue(payload[1]["content"].startswith(compaction.NOTE))
+        self.assertEqual(payload[2:], original[6:])
+        for message in original:
+            self.assertEqual(records[f"message:{span['historyId']}:{message['index']}"],
+                             message)
+        for key, request in observed["requests"].items():
+            self.assertEqual(records[key], request)
+        changes = self._changes(session)
+        for key, request in observed["requests"].items():
+            if request["purpose"] != "answer":
+                continue
+            first = next(change["value"] for change in changes if change["id"] == key)
+            expected = {**first, "compactionAttempted": True} if (
+                key == "request:" + span["source"]) else first
+            self.assertEqual(records[key], expected)
+        adoption = next(line["changes"] for line in self._lines(session)
+                        if any(change["id"] == "compaction:" + span["source"]
+                               and "replacement" in change["value"]
+                               for change in line["changes"]))
+        business = {change["id"] for change in adoption
+                    if not change["id"].startswith(("current", "node:", "branch:"))}
+        self.assertEqual(business, {"compaction:" + span["source"],
+                                    "request:" + span["replacement"]})
+
+    async def test_source_read_revoked_during_summary_prevents_adoption(self):
+        denied, reads = set(), []
+
+        def authorize(access):
+            if access["action"] == "read" and "tool" in access:
+                reads.append(copy.deepcopy(access))
+                return access["tool"]["arguments"]["q"] not in denied
+            return True
+
+        protocol = HeldSummaryProtocol()
+        session, executed = self._investigation_session(
+            protocol, "workflow", authorize=authorize)
+        submission = await session.submit(request_id="r1", content="question")
+        await asyncio.wait_for(protocol.started.wait(), 2)
+        self.assertEqual(len(executed), 3)
+        original_reads = len(reads)
+        denied.add("0")
+        protocol.release.set()
+        self.assertEqual(await submission.wait(),
+                         {"status": "failed", "code": "forbidden"})
+        self.assertTrue(protocol.returned)
+        self.assertEqual(len(protocol.requests), 4)
+        self.assertEqual(len(executed), 3)
+        self.assertEqual(len(reads), original_reads + 1)
+        self.assertEqual(reads[-1]["tool"],
+                         {"name": "fetch", "arguments": {"q": "0"}})
+        self.assertEqual(reads[-1]["sources"], ["notes"])
+        records = session.journal.records
+        [span] = [value for key, value in records.items()
+                  if key.startswith("compaction:")]
+        self.assertNotIn("replacement", span)
+        self.assertFalse(any("replaces" in value for key, value in records.items()
+                             if key.startswith("request:")))
+        [attempt] = [value for key, value in records.items()
+                     if key.startswith("attempt:" + span["summary"] + ":")]
+        self.assertEqual(attempt["status"], "succeeded")
+        self.assertEqual(attempt["text"], SHORT_SUMMARY)
+        self.assertEqual(attempt["usage"], {"inputTokens": 31, "outputTokens": 20})
+        self.assertEqual(records["workflow"]["investigations"]["lookup"]["code"],
+                         "forbidden")
+
+    async def test_cancelling_inflight_summary_drops_the_late_candidate(self):
+        denied, reads = set(), []
+
+        def authorize(access):
+            if access["action"] == "read" and "tool" in access:
+                reads.append(copy.deepcopy(access))
+                return access["tool"]["arguments"]["q"] not in denied
+            return True
+
+        protocol = HeldSummaryProtocol()
+        session, executed = self._investigation_session(
+            protocol, "workflow", authorize=authorize)
+        submission = await session.submit(request_id="r1", content="question")
+        await asyncio.wait_for(protocol.started.wait(), 2)
+        original_reads = len(reads)
+        denied.add("0")
+        cancellation = asyncio.create_task(session.cancel())
+        try:
+            await asyncio.wait_for(protocol.cancelled.wait(), 2)
+        finally:
+            protocol.release.set()
+        self.assertEqual(await asyncio.wait_for(cancellation, 2),
+                         {"status": "cancelled"})
+        self.assertEqual(await submission.wait(), {"status": "cancelled"})
+        await session.when_idle()
+        self.assertTrue(protocol.returned)
+        self.assertEqual(len(reads), original_reads)
+        self.assertEqual(len(executed), 3)
+        self.assertEqual(len(protocol.requests), 4)
+        records = session.journal.records
+        [span] = [value for key, value in records.items()
+                  if key.startswith("compaction:")]
+        self.assertNotIn("replacement", span)
+        self.assertFalse(any("replaces" in value for key, value in records.items()
+                             if key.startswith("request:")))
+        self.assertFalse(any(compaction.NOTE in value.get("content", "")
+                             for key, value in records.items()
+                             if key.startswith("message:")))
+        self.assertEqual(records["workflow"]["investigations"]["lookup"]["code"],
+                         "cancelled")
+
+    async def test_execute_revoked_during_summary_prevents_adoption(self):
+        for decision, status, code in ((False, "failed", "forbidden"),
+                                       (None, "blocked", "authorization-unavailable")):
+            with self.subTest(decision=decision):
+                current, reads = {"execute": True}, []
+
+                def authorize(access):
+                    if access["action"] == "read" and "tool" in access:
+                        reads.append(copy.deepcopy(access))
+                    return current["execute"] if access["action"] == "execute" else True
+
+                protocol = HeldSummaryProtocol()
+                try:
+                    session, executed = self._investigation_session(
+                        protocol, "workflow", authorize=authorize)
+                    submission = await session.submit(request_id="r1", content="question")
+                    await asyncio.wait_for(protocol.started.wait(), 2)
+                    original_reads = len(reads)
+                    current["execute"] = decision
+                    protocol.release.set()
+                    self.assertEqual(await submission.wait(),
+                                     {"status": status, "code": code})
+                    self.assertEqual(len(protocol.requests), 4)
+                    self.assertEqual(len(executed), 3)
+                    self.assertEqual(len(reads), original_reads)
+                    records = session.journal.records
+                    [span] = [value for key, value in records.items()
+                              if key.startswith("compaction:")]
+                    self.assertNotIn("replacement", span)
+                    self.assertFalse(any("replaces" in value for key, value in records.items()
+                                         if key.startswith("request:")))
+                    attempt = records[f"attempt:{span['summary']}:1"]
+                    self.assertEqual(attempt["status"], "succeeded")
+                    self.assertEqual(attempt["usage"],
+                                     {"inputTokens": 31, "outputTokens": 20})
+                finally:
+                    protocol.release.set()
+                    await self._reset()
+
+    async def test_deadline_during_summary_prevents_adoption_before_execute(self):
+        previous_clock = time_util.clock()
+        clock = FakeClock()
+        time_util.use_clock(clock)
+        current = {"execute": True}
+
+        def authorize(access):
+            return current["execute"] if access["action"] == "execute" else True
+
+        protocol = HeldSummaryProtocol(script=[REPLY, SHORT_SUMMARY, "unused"])
+        try:
+            session = self._session(protocol, limits={"timeoutMs": 60000},
+                                    authorize=authorize)
+            await self._closed_turn(session, protocol)
+            submission = await session.submit(request_id="r2", content=QUESTION)
+            await asyncio.wait_for(protocol.started.wait(), 2)
+            deadline = session.journal.records["input:r2"]["deadlineAt"]
+            clock.at(deadline)
+            current["execute"] = False
+            protocol.release.set()
+            self.assertEqual(await submission.wait(),
+                             {"status": "failed", "code": "deadline"})
+            self.assertEqual(len(protocol.requests), 2)
+            records = session.journal.records
+            [span] = [value for key, value in records.items()
+                      if key.startswith("compaction:")]
+            self.assertNotIn("replacement", span)
+            self.assertFalse(any("replaces" in value for key, value in records.items()
+                                 if key.startswith("request:")))
+            attempt = records[f"attempt:{span['summary']}:1"]
+            self.assertEqual(attempt["status"], "succeeded")
+            self.assertEqual(attempt["usage"],
+                             {"inputTokens": 31, "outputTokens": 20})
+        finally:
+            protocol.release.set()
+            time_util.use_clock(previous_clock)
+
+    async def test_close_cancels_pending_summary_without_a_business_terminal(self):
+        protocol = HeldSummaryProtocol(ignore_cancel=False)
+        session, executed = self._investigation_session(protocol, "workflow")
+        submission = await session.submit(request_id="r1", content="question")
+        await asyncio.wait_for(protocol.started.wait(), 2)
+        checkpoint = copy.deepcopy(session.journal.records["workflow"])
+        await self.server.close()
+        self.server = None
+        self.assertTrue(protocol.cancelled.is_set())
+        self.assertTrue(submission._task.cancelled())
+        self.assertFalse(protocol.returned)
+        self.assertEqual(len(protocol.requests), 4)
+        self.assertEqual(len(executed), 3)
+        records = session.journal.records
+        [span] = [value for key, value in records.items()
+                  if key.startswith("compaction:")]
+        self.assertEqual(records[f"attempt:{span['summary']}:1"]["status"], "pending")
+        self.assertNotIn("replacement", span)
+        self.assertNotIn("stop", records)
+        self.assertEqual(records["input:r1"]["status"], "accepted")
+        self.assertEqual(records["workflow"], checkpoint)
+
+    async def test_close_drops_late_summary_and_keeps_cold_recoverable_checkpoint(self):
+        reads = []
+
+        def authorize(access):
+            if access["action"] == "read" and "tool" in access:
+                reads.append(copy.deepcopy(access))
+            return True
+
+        protocol = HeldSummaryProtocol()
+        session, executed = self._investigation_session(
+            protocol, "workflow", authorize=authorize)
+        submission = await session.submit(request_id="r1", content="question")
+        await asyncio.wait_for(protocol.started.wait(), 2)
+        checkpoint = copy.deepcopy(session.journal.records["workflow"])
+        original_reads = len(reads)
+        close_offset = len(self._changes(session))
+        closing = asyncio.create_task(self.server.close())
+        try:
+            await asyncio.wait_for(protocol.cancelled.wait(), 2)
+            self.assertFalse(session.input_settled("r1"))
+            self.assertFalse(closing.done())
+            session.safe_points()
+        finally:
+            protocol.release.set()
+        await asyncio.wait_for(closing, 2)
+        self.server = None
+        self.assertTrue(protocol.returned)
+        self.assertTrue(submission._task.cancelled())
+        self.assertEqual(len(protocol.requests), 4)
+        self.assertEqual(len(executed), 3)
+        self.assertEqual(len(reads), original_reads)
+        records = session.journal.records
+        [span] = [value for key, value in records.items()
+                  if key.startswith("compaction:")]
+        self.assertNotIn("replacement", span)
+        self.assertFalse(any("replaces" in value for key, value in records.items()
+                             if key.startswith("request:")))
+        self.assertNotIn("stop", records)
+        self.assertEqual(records["input:r1"]["status"], "accepted")
+        self.assertEqual(records["workflow"], checkpoint)
+        self.assertTrue(all(value["status"] == "running" for key, value in records.items()
+                            if key.startswith("turn:")))
+        attempt_key = f"attempt:{span['summary']}:1"
+        attempt = records[attempt_key]
+        self.assertEqual(attempt["status"], "succeeded")
+        self.assertEqual(attempt["text"], SHORT_SUMMARY)
+        self.assertEqual(attempt["usage"], {"inputTokens": 31, "outputTokens": 20})
+        business = [change for change in self._changes(session)[close_offset:]
+                    if not change["id"].startswith(("current", "node:", "branch:"))]
+        self.assertEqual(business, [{"id": attempt_key, "value": attempt}])
+        frozen = copy.deepcopy(records)
+        cold_protocol = ScriptedProtocol([tool_result(("end", '{"answer":"resumed"}'))])
+        restored, cold_executed = self._investigation_session(
+            cold_protocol, "workflow", session_id=session.session_id)
+        self.assertEqual(restored.journal.records, frozen)
+        self.assertEqual(cold_protocol.requests, [])
+        self.assertTrue(restored.recover())
+        resumed = await restored.submit(request_id="r1", content="ignored on replay")
+        self.assertEqual(await resumed.wait(),
+                         {"status": "completed", "output": {"answer": "resumed"}})
+        self.assertEqual(len(cold_protocol.requests), 1)
+        self.assertEqual(cold_executed, [])
+        self.assertEqual(len(executed), 3)
+        self.assertEqual(restored.journal.records["input:r1"]["acceptedAt"],
+                         frozen["input:r1"]["acceptedAt"])
+        self.assertEqual(restored.journal.records["workflow"]["state"], checkpoint["state"])
+        for key, value in frozen.items():
+            if key.startswith(("message:", "request:", "call:", "attempt:", "compaction:")):
+                self.assertEqual(restored.journal.records[key], value)
+
+    async def test_cold_open_keeps_original_tool_messages_after_compaction(self):
+        executed = []
+        tool = define_tool(name="fetch", description="Fetch material.",
+                           parameters=FETCH_SCHEMA,
+                           execute=lambda context: executed.append(context["callRef"])
+                           or TOOL_TEXT)
+        protocol = ScriptedProtocol([
+            tool_result(("fetch", '{"q":"first"}')), "a" * 6000,
+            SHORT_SUMMARY, "done"])
+        session = self._session(protocol, tools=[tool])
+        first = await session.submit(request_id="r1", content="first constraint")
+        self.assertEqual((await first.wait())["status"], "completed")
+        second = await session.submit(request_id="r2", content=QUESTION)
+        self.assertEqual(await second.wait(), {"status": "completed", "output": "done"})
+        self.assertEqual(len(protocol.requests), 4)
+        self.assertEqual(len(executed), 1)
+        original = session.messages(limit=200)
+        self.assertTrue(any(message["role"] == "tool" for message in original["messages"]))
+        self.assertFalse(any(compaction.NOTE in message["content"]
+                             for message in original["messages"]))
+        frozen = {key: copy.deepcopy(value) for key, value in
+                  session.journal.records.items() if key.startswith("request:")}
+        await self.server.close()
+        self.server = None
+        cold_protocol = ScriptedProtocol([])
+        restored = self._session(cold_protocol, tools=[tool],
+                                 session_id=session.session_id)
+        self.assertEqual(restored.messages(limit=200), original)
+        self.assertTrue(any(compaction.NOTE in message["content"]
+                            for message in restored.history()))
+        before = restored.journal.seq
+        replayed = await restored.submit(request_id="r2", content="ignored on replay")
+        self.assertEqual(await replayed.wait(), {"status": "completed", "output": "done"})
+        self.assertEqual(restored.journal.seq, before)
+        self.assertEqual(cold_protocol.requests, [])
+        self.assertEqual(len(executed), 1)
+        for key, request in frozen.items():
+            self.assertEqual(restored.journal.records[key], request)
 
     async def _reset(self):
         """Close the open server and hand this test a fresh volume."""

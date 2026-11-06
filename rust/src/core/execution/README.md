@@ -6,9 +6,9 @@
 
 职责参照 [arch_example/core/execution](../../../../arch_example/core/execution/README.md)。关键边界来自该文档：
 
-- 主驱动入口负责选取工作；每个 session 的有效主工作和其 epoch 由 session 状态管理。admission 先提交输入再通知驱动，resume 先重建原状态再请求推进。
+- 主驱动入口负责选取工作；每个 session 的有效主工作由已提交输入与停止事实管理。admission 先提交输入再通知驱动，resume 先重建原状态再请求推进。
 - 策略各自独立：generation 直接采样；interactive 把一项输入纳入持续主 conversation；workflow 运行宿主 checkpoint 回调；loop 管固定节拍。它们消费 definitions 的声明，而非各自定义另一套作者 API。
-- 一次 await 返回后继续操作前，按原对象和 epoch 复查，停止优先。读取和退出观察不调用驱动。
+- 一次 await 返回后继续操作前，复查原输入的已提交停止、终态与 closing，停止优先。读取和退出观察不调用驱动。
 
 父模块声明在 [../execution.rs](../execution.rs)。策略不持有会话事实：输入、队列、conversation 历史与提交边界都在 [session](../../session/README.md)，这里只读已提交事实并在返回时交回新事实；主驱动入口（选择策略、panic 护栏、失败分流）落在 [`session/driver.rs`](../../session/driver.rs)。
 
@@ -18,10 +18,11 @@ F1 generation、F4 interactive、F6 workflow 与 F8 loop 四条策略已落地�
 
 - `prepare(session, sampling, messages, specs, attribution, deadline)`：冻结请求记录（`specs` 非空时把有效工具 schema 冻结进记录，`attribution` 冻结本次采样的执行归属）并追加 `request:<ref>`、检查 execute 授权、按该 provider 解析凭证，派发前再查一次期限。采样身份由调用方给出：`channel_sampling(session)` 取 channel 级声明，workflow 的每轮取它自己的命名配置。服务侧失败与到期竞争时**期限优先**于撤权与授权不明（`expiry_first`）。
 - `attribution(session, carrier, request_id, purpose)`：执行归属的唯一构造点。`Carrier::Direct` 是任何 conversation 之外的采样（generation 输入、workflow 阶段请求），`Carrier::Conversation(target, turn)` 是一条 conversation 内的采样（interactive 主 turn、调查轮、委派 child 轮、ask）。`origin` 取发起方的执行类——直接采样与 conversation 内采样都取本 session kind 的取值，委派 child 自身份发起时记 `child-<channel kind>`；`owner` 是发起该请求的业务输入，只有真的在某条 conversation 里采样时才附带它的 turn 与 `conversationKey`。直接采样因此不合成虚假 conversation。
-- `dispatch(session, sampling, submission, request, secret, deadline)`：发送一次，并以本输入的协作取消作为另一个等待点；取消时返回 `Dispatch::Cancelled`，调用方不做任何收尾写入。
+- `dispatch(session, sampling, submission, request, secret, deadline)`：发送一次，并以本输入的协作取消作为另一个等待点；取消时返回 `Dispatch::Cancelled`，调用方不做任何收尾写入。本轮补齐派发前预算检查：目录声明窗口时，按冻结的 `maxOutputTokens` 计算 `B = contextTokens - maxOutputTokens`，共享 wire 估值须严格 `< B`，否则 `context-budget` 且零协议调用；无窗口保持原派发行为，`W <= O` 直接拒绝。generation、direct workflow、answer 与 summary 共用此门槛。
+- [compaction.rs](compaction.rs)：interactive 主对话、workflow/loop 调查在 answer pending 登记前阻塞执行 `compact_before_dispatch`。本轮只调用一次 `Session::history_context`，从同一固定 records/order/original 派生闭合 step，预算 H=0、近期原文至少 B/4；按 context 规则选最老前缀，running turn 的已闭合 step 可被覆盖。摘要使用原模型、输出上限、origin/owner 与期限，purpose 为 `summary`，不带工具；source marker、区间事实和 summary request 同批开始，最多两个编号 1/2 的真实 attempt。无选区、摘要输入超预算、无效候选、两次模型失败或替换仍超预算时保留原 request，由 dispatch 报其预算错误，不增加修复轮。滚动摘要输入采用当前摘要块与新增覆盖原文，引用仍从原物理选区派生。有效候选在等待后先核停止/closing，再沿原固定 History 复核当前 read，并检查 execute 与原期限；最终同一同步锁内再核停止/closing，将 adoption 与 replacement 两事实一次 append/apply，拒写不发布半批。旧消息与冻结 payload 不改写，源请求只补 `compactionAttempted`；generation、无 conversation 的 direct request 与 child 自身不触发压缩。中断摘要恢复仍未交付。
 - `stop_text(result)`：纯文本完成合同（`length` → `truncated-output`，非 `stop` 或带 `toolCalls` → `unexpected-tool-call`）。
 - [generation.rs](generation.rs)：围栏基线 + 单次采样 + 声明输出校验；派发前先登记 pending attempt（终态在同一日志 id 下补全）；终态交回 `Session::complete_input`/`fail_input`。这是 generation session 的唯一执行路径。
-- [interactive.rs](interactive.rs)：turn 按"模型轮次→工具批"循环推进——循环起点先扫清已收束 turn 下残留的未配对调用；每轮把冻结历史（0 号前缀恰好一次）与当时有效工具 schema 冻结成一个请求（派发前登记 pending attempt）；纯文本完成即收束 turn，工具批按模型顺序串行执行、回执配对入史后继续下一轮（[../tool/batch.rs](../tool/batch.rs)），单独成批的 `end` 以其校验后参数作为 turn output 完成；停止信号在任一等待点生效后不做收尾写入；输入已收尾后到达的模型结果被丢弃，其批次已提交进历史的调用按收束原因闭合（配对不变式在迟到后仍成立）。每个批次带它的提交目标与完成动作（`Batch`），因此同一条工具链既完成 interactive turn 也完成 workflow 调查。
+- [interactive.rs](interactive.rs)：turn 按"模型轮次→工具批"循环推进——循环起点先扫清已收束 turn 下残留的未配对调用；每轮从一次已授权的固定 History 取得摘要投影（0 号前缀恰好一次），与当时有效工具 schema 冻结成请求，先完成必要阻塞压缩，再登记实际 answer pending；纯文本完成即收束 turn，工具批缺省串行，显式上限大于1时按固定组并行、回执仍按模型顺序配对入史后继续下一轮（[../tool/batch.rs](../tool/batch.rs)），单独成批的 `end` 以其校验后参数作为 turn output 完成；停止信号在任一等待点生效后不做收尾写入；输入已收尾后到达的模型结果被丢弃，其批次已提交进历史的调用按收束原因闭合（配对不变式在迟到后仍成立）。每个批次带它的提交目标与完成动作（`Batch`），因此同一条工具链既完成 interactive turn 也完成 workflow 调查。
 - [workflow/](workflow/README.md)：宿主程序控制的流程——每轮把最后一份检查点副本与新 [WorkflowContext](workflow/context.rs) 交给 `advance`；阶段经 `save`、终态经 `finish` 与检查点同批提交；隔离调查在同一工具链上跑到 `end` 候选。停止信号生效后不做收尾写入，未提交进度的 `advance` 以 `workflow-no-progress` 失败。调查的对话记录 id 带上所属轮的命名空间，因此 loop 各轮的同名稳定 key 是两条互不相干的对话。
 - [loop/](loop/README.md)：固定间隔的一轮——轮次本身就是一条 workflow 输入，因此 `run_loop` 委托 `run_workflow`，本策略不持有定时器、时间点或停止决定（那些在 [session/loop.rs](../../session/loop.rs)）。单轮失败不就地重试：该轮的终态与它留下的调度 revision 同批提交，下一轮就是下一个固定时点。
 
@@ -29,7 +30,8 @@ F1 generation、F4 interactive、F6 workflow 与 F8 loop 四条策略已落地�
 
 | 文件 | 当前功能 |
 |---|---|
-| [`../execution.rs`](../execution.rs) | 策略声明与共享 helper：`prepare`、`dispatch`/`Dispatch`、`expiry_first`、`stop_text`。 |
+| [`../execution.rs`](../execution.rs) | 策略声明与共享 helper：`prepare`、严格输入预算检查后的 `dispatch`/`Dispatch`、`expiry_first`、`stop_text`，导出阻塞压缩入口。 |
+| [`compaction.rs`](compaction.rs) | 固定 History 上的阻塞摘要：闭合 step 选区、开始三事实同批、最多两次 summary attempt、当前来源/执行权与停止复查、采用与 replacement 两事实原子提交。 |
 | [`generation.rs`](generation.rs) | generation 执行策略：消息组装、单次采样、输出校验与终态交回。 |
 | [`interactive.rs`](interactive.rs) | interactive turn 循环：残留调用扫清、历史投影、模型轮次（pending attempt 登记）、迟到结果丢弃、工具批次派发与终态交回（end 完成 / 意外工具调用 / 停止信号分流）。 |
 | [`loop.rs`](loop.rs) | loop 父模块声明：连接 `run` 并再导出 `run_loop`。因 `loop` 是 Rust 关键字，父模块以 `mod r#loop;` 声明，文件名仍是 `loop.rs`。职责见 [loop/README.md](loop/README.md)。 |
@@ -38,6 +40,8 @@ F1 generation、F4 interactive、F6 workflow 与 F8 loop 四条策略已落地�
 | [`workflow/context.rs`](workflow/context.rs) | `WorkflowContext`：一次 `advance` 的受限句柄（request/investigate/save/finish/tool_facts/read_tool_value）。 |
 | [`workflow/investigation.rs`](workflow/investigation.rs) | 隔离调查：创建/复用对话、工具循环、普通文本反馈与候选提交。 |
 | [`workflow/run.rs`](workflow/run.rs) | `advance` 推进循环：检查点副本、停止优先、无进度保护。 |
+
+阻塞压缩与预算门槛的真实 server 回归见 [`tests/compaction_trigger.rs`](../../../tests/compaction_trigger.rs)，定向命令为 `cd rust && CARGO_TARGET_DIR=/tmp/solaris-s4-rust-target cargo test --test compaction_trigger`。public messages 与冷开幂等仍交付原始物理消息；控制测试中的迟到 producer 在 Rust 的取消路径中面对已丢弃的接收流。
 
 ## 共同合同
 

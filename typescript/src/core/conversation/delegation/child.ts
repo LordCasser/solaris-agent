@@ -24,6 +24,7 @@ import { buildRequest, requestAttribution } from '../../model/request.js';
 import type { FrozenRequest } from '../../model/request.js';
 import { ModelError } from '../../../errors/modelError.js';
 import { runToolBatch } from '../../tool/batch.js';
+import { countTurnCalls } from '../../tool/records.js';
 import type { ToolChain } from '../../tool/batch.js';
 import { cancelledAttempt, dispatchAttempt } from '../../execution/dispatch.js';
 import { END_FEEDBACK, END_OBLIGATION } from '../../tool/end.js';
@@ -244,7 +245,7 @@ async function runRound(state: DelegationState, child: Child): Promise<boolean> 
     rememberPlainText(state, child, result.text);
     return true;
   }
-  const outcome = await runToolBatch(childChain(state, child), state.port.signalFor(child.record.requestId), result.toolCalls ?? [], 0);
+  const outcome = await runToolBatch(childChain(state, child), state.port.signalFor(child.record.requestId), result.toolCalls ?? [], countTurnCalls(state.port.records, child.record.turnId));
   return !outcome.done;
 }
 
@@ -293,6 +294,9 @@ function childChain(state: DelegationState, child: Child): ToolChain {
     definitions: child.definitions,
     registry: state.port.registry,
     maxToolCalls: state.port.channel.limits.maxToolCalls,
+    maxConcurrentTools: state.port.channel.limits.maxConcurrentTools,
+    deadlineAt: state.port.deadlineFor(child.record.requestId),
+    dispatchOpen: () => child.record.status === 'working' && !state.closing && !state.port.inputSettled(child.record.requestId),
     artifactsDir: artifactsDirOf(state.port.journalPath),
     records: state.port.records,
     turnId: child.record.turnId,
