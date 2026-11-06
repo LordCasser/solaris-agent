@@ -1,5 +1,7 @@
 """Interactive turn execution: history assembly, attempts, tool batches, commit."""
 
+import asyncio
+
 from ..conversation import delegation
 from ..tool import batch as tool_batch
 from ..tool import receipt
@@ -21,31 +23,53 @@ def _discard_late(session, record) -> bool:
     return False
 
 
+async def _ready_to_complete(session, record, *, extra=None) -> bool:
+    """Retain staged end facts unless new material invalidates its candidate."""
+    def internal_pending():
+        return bool(extra and delegation.message.pending_for(
+            session, session, record["turnId"]))
+
+    while not session.input_settled(record["requestId"]):
+        if session._closing:
+            raise asyncio.CancelledError
+        if session.claim_steer(record, extra=extra):
+            return False
+        effective = session.effective_record(record)
+        ready = await delegation.wait_graph.ready_to_finish(
+            session, session, record["turnId"], effective,
+            interrupted=lambda: (session.turn_interrupted(record)
+                                 or session.steer_pending(record)
+                                 or internal_pending()))
+        if ready:
+            return True
+        if internal_pending():
+            session.defer_completion(record, extra)
+            return False
+        if not session.steer_pending(record):
+            return False
+    return False
+
+
 async def _after_result(session, submission, record, specs, result) -> bool:
     """Close the turn on a plain completion; otherwise run the tool batch."""
     if session.input_settled(record["requestId"]):
         return _discard_late(session, record)
     if not result.get("toolCalls"):
         text = stop_text(result)
-        if not await delegation.wait_graph.ready_to_finish(
-                session, session, record["turnId"], record):
+        if not await _ready_to_complete(session, record):
             return True
-        session.complete_turn(submission, record, text, assistant_text=text)
-        return False
+        return not session.complete_turn(submission, record, text,
+                                          assistant_text=text)
     if not specs:
         session.fail_input(submission, record, "unexpected-tool-call")
         return False
 
     async def complete(output, extra):
-        if not await delegation.wait_graph.ready_to_finish(
-                session, session, record["turnId"], record):
-            session.append(extra)
-            session.apply_batch(extra)
+        if not await _ready_to_complete(session, record, extra=extra):
             return True
-        session.complete_turn(submission, record, output, extra=extra)
-        return False
+        return not session.complete_turn(submission, record, output, extra=extra)
 
-    return await tool_batch.run_batch(session, record,
+    return await tool_batch.run_batch(session, session.effective_record(record),
                                       tool_batch.adopted_calls(result), complete)
 
 
@@ -84,7 +108,15 @@ async def run_turn(session, submission, record) -> None:
                                    system=delegation.state.specs_for(session))
     _sweep_stranded(session)
     while not session.input_settled(record["requestId"]):
-        await delegation.observe.before_round(session, session, record["turnId"],
-                                              record)
-        if not await _round(session, submission, record, specs):
+        if session._closing:
+            raise asyncio.CancelledError
+        await delegation.observe.before_round(
+            session, session, record["turnId"], session.effective_record(record))
+        session.claim_steer(record)
+        if session._closing:
+            raise asyncio.CancelledError
+        if session.turn_interrupted(record):
+            return
+        if not await _round(session, submission, session.effective_record(record),
+                            specs):
             return

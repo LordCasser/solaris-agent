@@ -25,17 +25,42 @@ pub(crate) struct Admission {
 /// 一条被同批丢弃的排队输入及其当前投影。
 pub(crate) type Discarded = (String, Value);
 
-/// 已声明的队列容量已满时拒绝新的 followUp。
-pub(crate) fn require_capacity(state: &SessionState, channel: &Channel) -> Result<()> {
+/// 校验本批采用之后的 queued 总数加尚未 staging 的接纳数量。
+/// 普通接纳传空 changes 与 additional=1；interrupt 传完整候选与0。
+pub(crate) fn require_capacity(
+    state: &SessionState,
+    channel: &Channel,
+    changes: &[Value],
+    additional: u64,
+) -> Result<()> {
     let Some(capacity) = channel.max_queued_inputs() else {
         return Ok(());
     };
-    let queued = state
+    let existing = state
         .order
         .iter()
-        .filter(|request_id| is_queued(state, request_id))
-        .count() as u64;
-    if queued >= capacity {
+        .filter(|request_id| {
+            let id = input_id(request_id);
+            let record = changes
+                .iter()
+                .rev()
+                .find(|change| change["id"] == id)
+                .map(|change| &change["value"])
+                .or_else(|| state.input(request_id));
+            record.is_some_and(|record| record["status"] == "queued")
+        })
+        .count();
+    let admitted = changes
+        .iter()
+        .filter(|change| {
+            change["id"]
+                .as_str()
+                .and_then(|id| id.strip_prefix("input:"))
+                .is_some_and(|id| !state.inputs.contains_key(id))
+                && change["value"]["status"] == "queued"
+        })
+        .count();
+    if existing as u64 + admitted as u64 + additional > capacity {
         return Err(Error::new("queue-full", 429));
     }
     Ok(())
@@ -144,6 +169,7 @@ pub(crate) fn stage_message(
 
 /// 把每条排队输入按原原因丢弃,返回它们的投影。
 ///
+/// 未绑定 next-step 不进入丢弃级联，终态批最后按原 branch 统一退化。
 /// 排队的输入没有 turn,丢弃只写它自己的投递记录与原因——不产生 turn。
 ///
 /// 级联判的是这次提交**留下**的队列,不是它替换掉的那个:候选是已提交的排队
@@ -164,7 +190,10 @@ pub(crate) fn stage_discards(
         .filter_map(|request_id| state.input(request_id));
     for record in committed.chain(pending.iter()) {
         let request_id = record["requestId"].as_str().unwrap_or_default();
-        if Some(request_id) == keep || record["status"] != "queued" {
+        if Some(request_id) == keep
+            || record["status"] != "queued"
+            || (record["delivery"] == "next-step" && !record["turnId"].is_string())
+        {
             continue;
         }
         let discarded = settled_as(record, "discarded", Some(code));
@@ -257,6 +286,12 @@ pub(crate) fn stage_cancel(
         turn,
         "cancelled",
     );
+    super::super::steer::stage_fallback(
+        state,
+        &mut changes,
+        record["branchId"].as_str().ok_or_else(corrupt)?,
+        keep,
+    );
     Ok((changes, stopped, staged))
 }
 
@@ -267,12 +302,6 @@ pub(crate) fn publish_discards(state: &SessionState, discarded: &[Discarded]) {
             queued.finish(submission_view(record, None));
         }
     }
-}
-
-fn is_queued(state: &SessionState, request_id: &str) -> bool {
-    state
-        .input(request_id)
-        .is_some_and(|record| record["status"] == "queued")
 }
 
 fn corrupt() -> Error {
@@ -363,13 +392,13 @@ mod tests {
         state.active = Some("r1".into());
         state.apply(&[json!({"id": "input:r2", "value": {"requestId": "r2", "status": "queued", "content": "x"}})]);
         assert_eq!(
-            require_capacity(&state, &channel(Some(1)))
+            require_capacity(&state, &channel(Some(1)), &[], 1)
                 .unwrap_err()
                 .code,
             "queue-full"
         );
-        assert!(require_capacity(&state, &channel(Some(2))).is_ok());
-        assert!(require_capacity(&state, &channel(None)).is_ok());
+        assert!(require_capacity(&state, &channel(Some(2)), &[], 1).is_ok());
+        assert!(require_capacity(&state, &channel(None), &[], 1).is_ok());
     }
 
     #[test]
@@ -379,7 +408,7 @@ mod tests {
         state.apply(&[
             json!({"id": "turn:t1", "value": {"turnId": "t1", "requestId": "r1",
                    "status": "running", "startedAt": "2026-01-01T00:00:00.000Z"}}),
-            json!({"id": "input:r1", "value": {"requestId": "r1", "content": "a", "status": "accepted", "turnId": "t1"}}),
+            json!({"id": "input:r1", "value": {"requestId": "r1", "content": "a", "status": "accepted", "turnId": "t1", "branchId": "b1"}}),
             json!({"id": "input:r2", "value": {"requestId": "r2", "content": "b", "status": "queued"}}),
         ]);
         let record = state.input("r1").cloned().unwrap();

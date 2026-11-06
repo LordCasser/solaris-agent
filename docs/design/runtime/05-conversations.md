@@ -1,6 +1,6 @@
 # 5. 对话执行与委派
 
-> **当前实现边界（2026-10）**：interactive `followUp` 每次提交一个输入；当前 turn 完成收尾后，下一条输入启动一个新 turn。steer/interrupt 以及将多条输入纳入同一 turn 尚未启用，共同合同要求明确拒绝这些能力。一个 conversation 内的工具批次缺省串行；S6 已确定宿主 `limits.maxConcurrentTools` 显式有界分组的共同合同，三语言实施与验收状态见[工具批并行设计](../../../openspec/changes/rewrite-native-sdks/design-s6-tools.md)。不同 conversation 可并发。有限递归委派已交付，受 `delegation.targets`、`maxGeneration` 和 `maxChildren` 限制。下文 steer/interrupt 的机制说明仅为未来设计。
+> **当前实现边界（2026-11）**：interactive `followUp` 每次只从队首启动一个新 turn；S5 的无目标 turn steer 已完成三语言接纳、主 step 消费和终态 fallback，阶段证据见[实施矩阵](../../implementation-matrix.md)。本章同 turn 明确 interrupt 仍为未来设计，S2 已交付的 `interruptAndSend` 使用停止旧 turn 后接纳新输入的独立语义。一个 conversation 内的工具批次缺省串行，S6 已交付宿主 `limits.maxConcurrentTools` 显式有界分组。不同 conversation 可并发，有限递归委派受 `delegation.targets`、`maxGeneration` 和 `maxChildren` 限制；S7 宿主同阶段多调查组合尚未实施。
 
 ## 5.1 保存实际需要继续的工作
 
@@ -14,18 +14,18 @@ submission 记录一次已接纳输入的身份、来源、原文、解析和渲
 
 | delivery | 含义 |
 |---|---|
-| queued | 等待启动下一 turn，尚未绑定 turnId |
-| pending | 未来 steer/interrupt 输入绑定 turn 后的目标状态；当前不接纳这类输入 |
+| queued | 尚未绑定 turnId；next-turn 等待 FIFO 启动，next-step 等待主 step claim |
+| pending | 同 turn 明确 interrupt 的未来中间状态，不是当前外部 steer 的持久投递状态 |
 | included | 已随上下文变更持久保存；不证明远端模型已经读到 |
 | discarded | 未纳入便被取消、过期或因所属工作结束而撤销；保存原因，没有回答 |
 
 表中投递状态只用于对话输入。generation/workflow 的 submission 直接关联该 session 的单次处理检查点；loop 每轮 submission 关联自己的 workflow 检查点，不伪造对话投递或 turn。loop 服务生成的输入在 session 内去重，不属于 child 内部输入。输入的业务状态由其实际处理记录投影，不在 submission 上再复制执行状态机。
 
-turn 记录一个 conversation 当前这轮处理的输入成员、模型请求引用、工具批次、计数、期限、停止决定和最终结果。每个 conversation 最多一个未收尾 turn。当前一个 turn 只接纳一个外部输入；一个 submission 至多绑定一个 turn。未来若开放同 turn 多输入，结果归 turn 共享，不逐输入生成回答或重复存储 output。
+turn 保存一个 conversation 当前处理的模型请求、工具批次、期限、停止决定和最终结果，输入成员从 submission 的已提交绑定读取。每个 conversation 最多一个未收尾 turn；followUp 是该 turn 的起始输入，steer 可在后续 step 纳入。一个 submission 至多绑定一个 turn，多个已纳入输入从同一 turn 共享结果，不逐输入复制 output。
 
-没有活动 turn 时，按接纳顺序取第一条有效 queued 输入，同批创建 turn、绑定输入、追加其消息；过期项直接 discarded，不创建 turn。已绑定但尚未纳入的 pending 输入在其期限到达时 discarded，不因为它过期取消仍可继续的 turn。纳入输入时将 turn 期限收紧为原期限与该输入期限的较早者，不延长期限、不重置额度。期限到达与输入纳入在同一提交队列中判定。
+没有活动 turn 时，按接纳顺序取第一条有效 next-turn queued 输入，同批创建 turn、绑定输入、追加其消息；过期项直接 discarded，不创建 turn。queued/next-step 在原完整工具批之后或最终候选提交前 claim；到期项只结束自己的投递，不取消仍有效的 turn。纳入时将 turn 期限收紧为原期限与该输入期限的较早者，不延长期限、不重置额度。期限到达与纳入在原提交边界裁决。
 
-当前 queued 输入按原接纳顺序逐条启动，每条输入独立创建 turn。未来 steer/interrupt 若实现，须用提交顺序固定其纳入位置，不得重排已写入历史的输入。
+queued 输入保留原接纳顺序，但进入历史的位置以实际纳入的提交为准：较早的 followUp 仍等下一 turn，较晚的 steer 可以先进入当前 turn。已经写入的历史不重排。
 
 普通 followUp 每次只取一项启动下一 turn，不自动合并整条队列。当前 turn 成功且所属工具与 child 收尾后才激活队首。主 turn 保存失败或取消决定时，同批将当时仍 queued 的后续 followUp 输入标为 discarded（受取消的 queue 参数管辖：`discard` 丢弃、`preserve` 保留），原因记录为前序处理未完成；不等有限收尾结束才撤销队列。这些输入没有回答，也不复制前序失败结果。后续新输入须等收尾完成，重新按接纳规则处理。已纳入的输入则等 turn 收尾后共同取得其失败或取消结果。**例外（steer）**：未被 claim 的 steer 投递（next-step）在 turn 失败或取消的终态批中退化为下一 turn 的 queued 输入（期限不重算），不受 queue 参数丢弃——steer 表达的是"下一步照此进行"，turn 的终止不使其失效；已被 claim 纳入的 steer 作为该 turn 已提交历史的一部分随 turn 终态收束。
 
@@ -43,9 +43,9 @@ workflow／loop 调查正常停止但没有调用 end 时，原非空 assistant 
 
 最终回答先保存候选并校验。interactive 的 readOutput 取得该 turn 按实际纳入顺序排列的全部外部解析输入；内部 child 的回答由创建方做业务校验。提交最终结果时核对原请求资格、输入成员和上下文边界，先处置到期的 pending，再确认没有有效 pending、待消费 send、未闭合工具或活动 child。校验期间绑定到本 turn 的有效补充或 send 阻止旧候选结束 turn；保留候选为内部记录，处理新增材料后继续请求。校验成功和失败都须复核这个边界，失效候选的校验错误不能结束 turn。排队等待下一 turn 的 followUp 不改变当前成员，也不阻止当前完成。最终回答、output、终态和时间同批保存。模型 stop、流结束、HTTP 断开均不单独结束 turn。
 
-### 5.1.3 排队、插入与明确打断（steer/interrupt 为未来能力）
+### 5.1.3 排队、steer 与未来的同 turn 打断
 
-当前仅支持 followUp：输入进入队列，每条输入独立启动一个新 turn；steer、interrupt 和多输入同 turn 尚未启用，调用时按 interactive-channel 合同返回 capability error。以下段落保留未来控制机制设计，不描述当前 API 行为。
+followUp 等待下一 turn，steer 在安全边界进入当时活动的主 turn。S5 接纳、消费和未纳入输入的终态 fallback 已验收；以[阶段台账](../../../openspec/changes/rewrite-native-sdks/tasks.md)验收结果为准。下表的同 turn `interrupt(requestId, turnId)` 仍为未来设计；当前已交付的 `interruptAndSend` 是保存旧 turn 取消决定并接纳下一 turn 输入，不复用旧 turn。
 
 外部接口见第 2.3 节。三种操作的执行影响不同：
 

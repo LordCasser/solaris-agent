@@ -55,7 +55,7 @@ pub enum CancelScope {
     Session,
 }
 
-/// 排队输入的处置:`Discard` 同批丢弃全部排队输入,`Preserve` 保留待后续 turn。
+/// 排队输入的处置:`Discard` 丢弃 followUp，未 claim steer 同批退化；`Preserve` 保留队列。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueChoice {
     Discard,
@@ -227,8 +227,7 @@ impl Session {
     /// 取消与打断并发送共用它,所以两条入口在批量提交之后的行为只可能相同。
     /// 顺序负载:写账取的是 journal 首插序里最新的一条 attempt,先启动队首会让
     /// 新 turn 自己的 attempt 顶到最前面,被停的那条从此没有任何人收尾,永远留在
-    /// pending。`queue=discard` 时队列已空,提升自然找不到队首,因此这里不按选择
-    /// 分支。
+    /// pending。`queue=discard` 仍可能留下 fallback steer，收尾后总是尝试原 FIFO。
     async fn abandon(self: &Arc<Self>, submission: Arc<Submission>, view: Value) -> Result<()> {
         submission.finish(view);
         submission.cancel();
@@ -363,12 +362,7 @@ impl Session {
                 };
             }
             let stopped = record.expect("an open turn implies a resolved target");
-            // 容量按本批**留下**的队列判:`preserve` 时新输入排在原队尾,按原队列
-            // 长度校验;`discard` 时整队在本批同批丢弃、新输入是唯一占位者,拿旧
-            // 队列去拒会在"队列已满但正是要清空"时误报 queue-full。
-            if queue == QueueChoice::Preserve {
-                require_capacity(&state, self.channel())?;
-            }
+            // 容量在完整候选组批后检查，discard 仍保留未 claim 的 steer。
             // 忙时已有开放 turn,新输入按 next-turn 目标排队,因此 `active` 恒为
             // false:槽位判据属于本入口,不由 `admission` 再从 `state.active` 推
             // 一遍(运行期镜像在冷重放后为空,两处推导会得到不同答案)。
@@ -388,6 +382,7 @@ impl Session {
             )?;
             let mut changes = admitted.changes;
             changes.extend(stop_changes);
+            require_capacity(&state, self.channel(), &changes, 0)?;
             let stopped_submission = apply_stop(&mut state, &changes, &discarded)?;
             let submission = Arc::new(Submission::new(request_id.to_owned()));
             state
@@ -472,6 +467,7 @@ impl Session {
         let changes = [change(turn_id(&turn), blocked.clone())];
         state.append(&changes)?;
         state.apply(&changes);
+        super::steer::publish_turn(&state, &turn);
         submission.finish(submission_view(&record, Some(&blocked)));
         Ok(())
     }
@@ -717,6 +713,11 @@ fn apply_stop(
         state.active = None;
     }
     publish_discards(state, discarded);
+    if state.interactive() {
+        if let Some(turn) = state.input(&request_id).and_then(|input| input["turnId"].as_str()) {
+            super::steer::publish_turn(state, turn);
+        }
+    }
     // 每个已接纳 input 都登记过提交句柄,同批之后必然可取。
     Ok(state
         .submissions

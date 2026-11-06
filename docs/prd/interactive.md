@@ -1,6 +1,6 @@
 # PRD：交互式调查
 
-当前支持followUp队列、取消、多轮历史、timeline、工具活动与真实reasoning流，以及可选受监督委派和同树等待。steer、interrupt、手动/提前压缩未开放，capabilities相应为false。本文后续交互目标不代表已有API。
+原生 SDK 当前支持 followUp 队列、取消、多轮分支历史、受监督委派和同树等待；S5 steer 的接纳、主 step 消费及终态 fallback 已通过三语言阶段验收，证据见[实施矩阵](../implementation-matrix.md)。S2 的事务化 `interruptAndSend` 停止旧 turn 后接纳新输入；本文同 turn 的明确 interrupt、手动/提前压缩仍为后续目标。HTTP、观察流与页面能力须分别按语言实现确认。
 
 ## 范围
 

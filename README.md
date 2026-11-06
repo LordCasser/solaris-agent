@@ -67,9 +67,9 @@ interactive 可用 `limits.maxQueuedInputs` 限制尚未纳入 turn 的输入数
 
 当前原生生命周期包括创建或惰性冷开、显式 recover、持久停止、会话关闭和数据卷独占锁。公开消息读取与 workflow 定点工具事实读取已接线；activity/facts/usage 的纯投影、观察流与 HTTP 适配须按各语言实现状态区分，不能将目标服务 API 当作 SDK 已交付入口。工具参数与大证据使用不可变附件引用，授权复核使用原 prepared 快照；验收状态见[矩阵](docs/implementation-matrix.md)。
 
-S6 已完成三语言普通工具批的显式有界并行：interactive、workflow 和 loop 的宿主声明 `limits.maxConcurrentTools`（Rust 为 `max_concurrent_tools`），省略为1，随原 session 快照固定；普通工具按固定组重叠外部等待，系统调用仍为串行边界，回执保持模型原序。授权未知、提交拒绝、取消、关闭、原期限与显式恢复已通过真实入口验收；全量、实际包消费和独立审查记录见[实施矩阵](docs/implementation-matrix.md)。S5/S7仍未实施。
+S6 已完成三语言普通工具批的显式有界并行：interactive、workflow 和 loop 的宿主声明 `limits.maxConcurrentTools`（Rust 为 `max_concurrent_tools`），省略为1，随原 session 快照固定；普通工具按固定组重叠外部等待，系统调用仍为串行边界，回执保持模型原序。授权未知、提交拒绝、取消、关闭、原期限与显式恢复已通过真实入口验收；全量、实际包消费和独立审查记录见[实施矩阵](docs/implementation-matrix.md)。S5 已完成三语言 steer：原 submit 接纳、主 step 纳入同一 turn、共享结果及未纳入项的终态 fallback；全量、实际分发消费和独立审查已通过。S7 尚未实施。
 
-steer、手动或提前压缩、权限模型分类、load_skill/preloadSkills、额外内置协议、通用 hook、跨 session report 和 feedback 尚未交付；事务化 interruptAndSend 已在 S2 实现，S3 为其补充分支绑定。[服务 API](docs/design/service/02-api.md)记录应用适配层的共同目标。
+手动或提前压缩、权限模型分类、load_skill/preloadSkills、额外内置协议、通用 hook、跨 session report 和 feedback 尚未交付；事务化 interruptAndSend 已在 S2 实现，S3 为其补充分支绑定。[服务 API](docs/design/service/02-api.md)记录应用适配层的共同目标。
 
 本地验证使用 npm tarball、Python wheel/sdist 与 Rust crate；[SDK 验证与打包流程](docs/development.md#sdk-包消费与发布检查)说明独立安装、版本/schema 检查和 CI 产物。实际 registry 地址、访问权限及许可证由项目发布配置确定，本地打包不构成正式发布。
 

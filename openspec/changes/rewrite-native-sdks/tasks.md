@@ -2,6 +2,19 @@
 
 按 proposal 特性队列推进;每项含三语言子项,Python 先行。
 
+## S5 steer/inject（2026-11-06，已验收）
+
+用户要求完成S5/S7并每阶段提交。S5落实已裁定的无目标turn steer：输入接纳、主step纳入、终态退化三个独立行为逐项实现，合同与所有者见[设计](design-s5-steer.md)。inject是内部纳入动作，不新增公开同义API。三语言需完成真实入口、停止/恢复与拒写、最终全量、实际分发消费和独立审查后提交。
+
+- [x] 接纳增量：公共入口、原branch/幂等/读取权/容量/期限，忙时unbound next-step，空闲普通输入。Python9项（含真实clock重入turn完成的最终重定位红→绿）及相关26项/120子例；TS10项及相关42项；Rust7项及相关35项通过。父代亲核原单owner提交链，独立复跑Python9项与Rust7项，接受本增量；主step消费和终态回退尚待接线。
+- [x] 主step消费：原序单批claim、普通答案/end完成门、原回执index与额度期限、N:1结果。三语言消费与接纳合跑最终 Python25项/2子例、TS22项、Rust16项通过；TS另22项队列/分支打断回归通过。父代实读最终提交门、配对索引、canonical停止身份与新增observe冷恢复链后接受本增量。续跑修正TS前会话6处半成品编译接线；Python共享并行工具期限改为owner原期限与边界期限取最早，真实child回归旧红（过期仍执行3项）→新绿（只执行首项）。尚未计为完整S5阶段通过。
+- [x] 终态：失败/取消同批fallback、FIFO、cold/recover、不重复消息，忙时与当前分支。Python14项终态加相关75项/7子例、TS10项加相关55项及原observe恢复1项、Rust7项加相关38项/模块6项通过；各自真实cancel discard旧红→新绿，容量计存活steer、最后回调重入和真实Journal拒写已验证。父代实读原所有者与最终提交路径后接受。
+- [x] 阶段集成、三语言全量、分发消费、独立审查与文档同步。父代最终 Python **595 passed / 516 subtests**、TypeScript **550 passed**、Rust **544 passed（223单元+321集成）**；根12项spec、三语言各1项native spec、change与diff空白检查通过。首次Python全量592过/1失败暴露无steer end拆批，原timeline断言不变，修复使end证据/回执/turn/合格point恢复同批；有效steer则把end extra与claim按序合批，新增expired-only及内部send延后两例，46项/4子例通过后再跑最终全量。
+- [x] 实际0.1.0 wheel、tarball、crate在 `/tmp/solaris-s5-consumers.Px9t7Y/` 源码外仅经公开包入口验证：输入+steer共享原turn/结果；cancel discard丢弃普通followUp、未claim steer启动新turn；两场景热执行各2次模型，cold旧ID为0次。三产物运行源码逐字匹配冻结候选（Python96、TS83、Rust105文件），hash见该目录 `artifact-audit.json`。消费者首轮TS await/UUID和Rust when_idle返回值误用均在夹具修正，无SDK适配或断言放宽。GLM-5.3-Flash静态核Python终态/容量，GPT-6 Luna静态核TS/Rust完成竞争，父代对照关键源码与自有运行证据后接受，无范围内阻断；审查未独立跑测试、不外推全库审查。
+- [x] S5以本阶段独立提交保存；S7按下一阶段实施，不混入本阶段提交。
+
+本阶段只使用受控protocol与真实Journal及本地分发包，无外部模型/MCP联调、registry发布或版本递增。wheel SHA-256 `09f8ff67b08ff636aac5be0c3cf3df7e9b3672c5e450984babbde5ee1dd87846`，tarball `473680da5a73a2c03bcbcf531cf893aa567e63f63c10bcee7f2987d6b489a417`，crate `2271c0b849c90aac3912b493933ae09723031ce92978cc308e4253ce401551f3`。Rust构建在 `/tmp/solaris-s5-rust-target`，未清理既有工作区target或全局缓存。
+
 ## S6 有界普通工具批并行（2026-11-05，已验收）
 
 用户明确要求先实施S6；S5/S7保持未实施。共同合同在tool-conversations定义显式有界并行，设计与模块责任见[工具批并行](design-s6-tools.md)。首次正式发布前包/schema仍0.1.0；本次没有发布、提交、迁移旧卷或改变工作区既有改动。

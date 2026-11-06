@@ -10,6 +10,16 @@
 
 ## Requirements
 
+### Requirement: 主 steer 使用原 Session 同步提交边界
+
+Python SHALL 按根 [interactive-channel](../../../../openspec/specs/interactive-channel/spec.md#requirement-steer-在主-step-边界纳入) 与 [S5 设计](../../../../openspec/changes/rewrite-native-sdks/design-s5-steer.md)，由 `session/admission.py` 统一接纳 `mode="followUp"` 与 `mode="steer"`；`session/steer.py` 只借用原 Session 的 inputs、turns、Journal 和 Submission 表，不另建队列或 driver。主 `core/execution/interactive.py` SHALL 在原工具批配对后以及完成门调用 Session 薄端口；最终 `session/interactive.close_turn` SHALL 在最后一个宿主回调之后再次读取当前 pending 集，再同步 claim 或提交终态。`end` 的原配对消息 SHALL 先占用物理位置，steer 用户消息使用更新后的计数。
+
+未纳入输入的终态处置 SHALL 仍由 `session/interactive.py` 的原停止、失败及恢复组批路径承担；FIFO 晋升只消费 next-turn。成员结果从原 turn 投影，取消和有限收尾定位原 turn.requestId 对应的驱动句柄。冷重放 SHALL 只恢复这些持久事实，不能调用 claim 或派发。
+
+#### Scenario: 完成门的时钟回调重入接纳
+- **WHEN** 主 turn 的完成时间回调接纳了新 steer，异步完成门此前已通过
+- **THEN** 最终同步提交片段重新 claim 并把 deferred 返回原循环，旧候选不结束 turn；原模型和工具额度继续累计
+
 ### Requirement: JSON 定义与 Python 回调分离
 
 > 来源:旧 native-runtime「JSON 定义与 Python 回调分离」;改写(工厂名、模块落点与恢复入口按新树)。

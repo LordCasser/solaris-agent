@@ -705,6 +705,11 @@ fn write_batches(data_dir: &Path, session_id: &str, batches: &[Vec<Value>]) {
             let node = format!("n{seq}");
             let parent = (index > 0).then(|| format!("n{index}"));
             let mut changes = business.clone();
+            for change in &mut changes {
+                if change["id"].as_str().is_some_and(|id| id.starts_with("input:")) {
+                    change["value"]["branchId"] = json!("b1");
+                }
+            }
             changes.extend([
                 json!({"id": format!("node:{node}"), "value": {"nodeId": node, "parent": parent, "seq": seq, "depth": seq}}),
                 json!({"id": "branch:b1", "value": {"branchId": "b1", "head": node, "baseHead": "n1", "createdSeq": 1}}),

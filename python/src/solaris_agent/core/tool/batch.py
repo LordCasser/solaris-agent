@@ -20,7 +20,7 @@ import json
 from ...errors import ServiceError
 from ...records import checkpoint
 from ...util.ids import new_ref
-from ...util.time import expired, seconds_until
+from ...util.time import expired, parse, seconds_until
 from . import (arguments, dispatch, end, evidence, model_projection, read_artifact,
                receipt)
 
@@ -311,6 +311,15 @@ def _consume_task(task) -> None:
         task.exception()
 
 
+def _parallel_deadline(carrier, record):
+    """Keep the owner deadline and any tighter boundary supplied by the caller."""
+    owner = _session_of(carrier)._inputs[record["requestId"]]
+    deadlines = [value for value in (owner.get("deadlineAt"),
+                                    record.get("deadlineAt"))
+                 if value is not None]
+    return min(deadlines, key=parse) if deadlines else None
+
+
 def _parallel_active(carrier, record) -> bool:
     """The original driver still owns stop, closing and the input deadline."""
     session = _session_of(carrier)
@@ -319,7 +328,7 @@ def _parallel_active(carrier, record) -> bool:
         raise asyncio.CancelledError
     if session.input_settled(record["requestId"]):
         return False
-    if expired(session._inputs[record["requestId"]].get("deadlineAt")):
+    if expired(_parallel_deadline(carrier, record)):
         raise ServiceError("deadline")
     return True
 
@@ -405,8 +414,7 @@ async def _run_parallel_group(carrier, record, calls, remainder) -> bool:
             except Exception:
                 results[call["callRef"]] = ("failed", "tool-failed")
         if waiting:
-            deadline = _session_of(carrier)._inputs[record["requestId"]].get(
-                "deadlineAt")
+            deadline = _parallel_deadline(carrier, record)
             timeout = None if deadline is None else max(0.0, seconds_until(deadline))
             _done, pending = await asyncio.wait(waiting.values(), timeout=timeout)
             if pending:

@@ -34,16 +34,17 @@ export type TurnContext = {
   readonly requestId: string;
   readonly turnId: string;
   readonly deadlineAt: string | undefined;
-  /** Delegation hook: resume suspended waits and consume messages, per round. */
-  beforeRound?: () => Promise<void>;
-  /** Delegation hook: false defers one completion candidate to the next round. */
+  /** Main boundary hook: resume admitted waits and claim material before freezing. */
+  beforeRound?: () => void | Promise<void>;
+  /** False defers one plain or end completion candidate to the original loop. */
   readyToFinish?: () => Promise<boolean>;
   executeDecision(): boolean | null;
   resolveSecret(): string;
   recordAttempt(requestRef: string, attempt: AttemptRecord): boolean;
   stopUnknown(): void;
   persistRequest(ref: string, record: FrozenRequest): void;
-  settle(outcome: TurnOutcome): void;
+  /** False means the final synchronous commit claimed material and deferred success. */
+  settle(outcome: TurnOutcome): boolean | void;
 };
 
 /** Enforce the completion contract and read the turn's answer text. */
@@ -102,8 +103,7 @@ async function accept(context: TurnContext, result: ModelResult): Promise<boolea
     return true;
   }
   if (context.readyToFinish !== undefined && !(await context.readyToFinish())) return false;
-  context.settle({ status: 'completed', output, answer: output });
-  return true;
+  return context.settle({ status: 'completed', output, answer: output }) !== false;
 }
 
 /** Send the frozen request once; null means the turn already settled. */
@@ -149,7 +149,8 @@ async function runTools(context: TurnContext, signal: AbortSignal, result: Model
 export async function runTurn(context: TurnContext, signal: AbortSignal): Promise<void> {
   if (!authorize(context)) return;
   while (true) {
-    if (context.beforeRound !== undefined) await context.beforeRound();
+    const boundary = context.beforeRound?.();
+    if (boundary instanceof Promise) await boundary;
     const prepared = freeze(context, signal);
     const frozen = prepared instanceof Promise ? await prepared : prepared;
     if (frozen === null) return;

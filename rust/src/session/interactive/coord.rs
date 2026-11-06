@@ -37,6 +37,8 @@ impl Session {
     /// `finalize` 说明结局是被服务判定的还是被崩溃丢掉的,由调用方给出而不是
     /// 从状态里再猜:同为 `failed` 的两种收尾对 `queue` 选择的适用范围不同
     /// (判据见 [`keeps_queue`]),而只有恢复路径知道自己是哪一种。
+    /// 成功提交前同锁 claim 有效 steer 时返回 true，调用方继续原 turn；end
+    /// 回执先于 steer 用户消息分配物理位置。false 表示已闭合或已失效。
     pub(crate) fn close_turn(
         &self,
         submission: &Submission,
@@ -49,18 +51,42 @@ impl Session {
         extra_changes: &[Value],
         extra_messages: &[Value],
         finalize: Finalize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut state = self.lock();
         let Some(current) = state.turns.get(turn).cloned() else {
-            return Ok(());
+            return Ok(false);
         };
-        if current["status"] != "running" {
-            return Ok(());
+        if current["status"] != "running" || self.closing() {
+            return Ok(false);
         }
         let by_stop = stopped_turn(state.stop.as_ref(), &current);
-        let terminal = by_stop
+        let claim = if status == "completed" && by_stop.is_none() {
+            super::super::steer::pending(&state, request_id)?
+        } else {
+            Default::default()
+        };
+        if claim.claimed {
+            let mut changes = extra_changes.to_vec();
+            super::super::steer::stage(
+                &state,
+                turn,
+                &claim,
+                &mut changes,
+                extra_messages.to_vec(),
+            )?;
+            state.append(&changes)?;
+            state.apply(&changes);
+            publish_discards(&state, &claim.discarded);
+            drop(state);
+            self.notify_waiters();
+            return Ok(true);
+        }
+        let mut terminal = by_stop
             .clone()
             .unwrap_or_else(|| closed_turn(&current, status, output.as_ref(), code));
+        if let Some(deadline) = current.get("deadlineAt") {
+            terminal["deadlineAt"] = deadline.clone();
+        }
         let status = terminal["status"].as_str().unwrap_or_default().to_owned();
         let mut changes = vec![change(turn_id(turn), terminal.clone())];
         changes.extend_from_slice(extra_changes);
@@ -99,19 +125,21 @@ impl Session {
         if let Some(text) = assistant {
             messages.push(json!({"role": "assistant", "content": text}));
         }
-        if !messages.is_empty() {
-            let conversation = state.conversation.as_ref().ok_or_else(corrupt)?;
-            crate::core::conversation::append_messages(
-                &mut changes,
-                crate::core::conversation::RECORD_KEY,
-                conversation,
-                messages,
-                turn,
-            );
-        }
+        super::super::steer::stage(&state, turn, &claim, &mut changes, messages)?;
+        discarded.extend(claim.discarded);
+        super::super::steer::stage_fallback(
+            &state,
+            &mut changes,
+            state
+                .input(request_id)
+                .and_then(|input| input["branchId"].as_str())
+                .ok_or_else(corrupt)?,
+            None,
+        );
         state.append_with_point(&changes, Some("interactive-turn"))?;
         state.apply(&changes);
         publish_discards(&state, &discarded);
+        super::super::steer::publish_turn(&state, turn);
         state.active = None;
         drop(state);
         self.notify_waiters();
@@ -119,16 +147,16 @@ impl Session {
             crate::core::conversation::delegation::cancel_tasks(self, Some(turn));
         }
         submission.finish(submission_view(&terminal, None));
-        Ok(())
+        Ok(false)
     }
 
-    /// 以失败收尾一个 turn;排队输入按同一 code 丢弃。
+    /// 以失败收尾一个 turn;followUp 按同一 code 处置，steer 同批退化后推进。
     ///
     /// `finalize` 由调用方给出:执行链的失败是服务自己的判定,恢复路径的
     /// `result-unknown` 是崩溃丢掉的结局。两者同样以 `failed` 收尾,但只有后者
     /// 继续读仍有效的那份 `preserve` 决定(见 [`keeps_queue`])。
     pub(crate) fn fail_turn(
-        &self,
+        self: &Arc<Self>,
         submission: &Submission,
         request_id: &str,
         code: &str,
@@ -146,7 +174,16 @@ impl Session {
             &[],
             &[],
             finalize,
-        )
+        )?;
+        // 业务失败留下的 fallback 沿原 FIFO 推进；已取消 turn 的迟到失败
+        // 交给 abandon 在 join、stop-unknown 写账之后提升，不能抢先启动。
+        if self
+            .turn(&turn)
+            .is_some_and(|current| current["status"] == "failed")
+        {
+            self.pump()?;
+        }
+        Ok(())
     }
 
     /// 以成功收尾一个 turn:assistant 消息与终态同批入史,随后启动队首。
@@ -155,9 +192,9 @@ impl Session {
         submission: &Submission,
         request_id: &str,
         text: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let turn = self.turn_of(request_id)?;
-        self.close_turn(
+        let deferred = self.close_turn(
             submission,
             request_id,
             &turn,
@@ -170,8 +207,10 @@ impl Session {
             // 成功是服务自己作出的判定:队列留给随后的提升。
             Finalize::Judged,
         )?;
-        self.pump()?;
-        Ok(())
+        if !deferred {
+            self.pump()?;
+        }
+        Ok(deferred)
     }
 
     /// 以 end 参数作为 turn output 收尾:end 回执与终态同批入史,随后启动队首。
@@ -182,13 +221,10 @@ impl Session {
         output: Value,
         extra_changes: &[Value],
         extra_messages: &[Value],
-    ) -> Result<()> {
-        let request_id = record["requestId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+    ) -> Result<bool> {
+        let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
         let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
-        self.close_turn(
+        let deferred = self.close_turn(
             submission,
             &request_id,
             &turn,
@@ -201,7 +237,33 @@ impl Session {
             // end 完成同样是判定:退出码路径不经过恢复。
             Finalize::Judged,
         )?;
-        self.pump()?;
+        if !deferred {
+            self.pump()?;
+        }
+        Ok(deferred)
+    }
+
+    /// 完成被内部消息、child join 或 steer 推迟时，先配齐原 end，再纳入 pending。
+    pub(crate) fn defer_main_end(
+        &self,
+        record: &Value,
+        extra_changes: &[Value],
+        extra_messages: &[Value],
+    ) -> Result<()> {
+        let mut state = self.lock();
+        let request_id = record["requestId"].as_str().ok_or_else(corrupt)?;
+        if self.closing() || state.settled_for(request_id) {
+            return Ok(());
+        }
+        let turn = record["turnId"].as_str().ok_or_else(corrupt)?;
+        let claim = super::super::steer::pending(&state, request_id)?;
+        let mut changes = extra_changes.to_vec();
+        super::super::steer::stage(&state, turn, &claim, &mut changes, extra_messages.to_vec())?;
+        state.append(&changes)?;
+        state.apply(&changes);
+        publish_discards(&state, &claim.discarded);
+        drop(state);
+        self.notify_waiters();
         Ok(())
     }
 
@@ -310,6 +372,13 @@ fn queue_head(state: &SessionState) -> QueueHead {
             continue;
         };
         if record["status"] == "queued" {
+            // 未消费 next-step 只能由终态批退化，pump 不私自改投递位置。
+            if record["delivery"] == "next-step" {
+                return QueueHead {
+                    head: None,
+                    expired: expired_heads,
+                };
+            }
             if expired(deadline_of(record).as_deref()) {
                 expired_heads.push(request_id.clone());
                 continue;

@@ -18,13 +18,13 @@
 
 以下是目标能力的实现验收要求，不表示本次已经运行测试。按当前 change 选择相关场景；未实施能力不为满足测试列表而提前开发。
 
-本章混合了已交付能力的边界测试与未来目标，表格本身不是完成状态清单。当前明确未交付：`load_skill`/`preloadSkills`、通用 hooks、`permissionClassification` 与持久分类记录、steer/interrupt/同 turn 多输入、手动及提前压缩、Solaris cache key/control、feedback 全流程、跨 session report。对应目标场景只在能力实施后验收，不能据其存在宣称已完成。
+本章混合了已交付能力的边界测试与未来目标，表格本身不是完成状态清单。S5 steer 的三语言接纳、主 step 纳入及终态 fallback 已通过阶段验收，证据见[实现矩阵](../../implementation-matrix.md)；同 turn 明确 interrupt 仍未交付，S2 已提供的 `interruptAndSend` 停止旧 turn 后接纳新输入。当前明确未交付还包括 `load_skill`/`preloadSkills`、通用 hooks、`permissionClassification` 与持久分类记录、手动及提前压缩、Solaris cache key/control、feedback 全流程和跨 session report。对应目标场景只在能力实施后验收。
 
 loop 已实现；节拍、独立上下文、空闲取消及重启竞争的 TypeScript 历史验收保存在 [add-loop-channel/tasks](../../../openspec/changes/archive/2026-10-24-add-loop-channel/tasks.md)，当前逐语言状态见[实现矩阵](../../implementation-matrix.md)，不以历史记录代替新改动的验证。
 
 | 条件 | 应观察到的行为 |
 |---|---|
-| 活动 turn 超时，后面已有 queued 输入 | 停止决定与未纳入输入 discarded 同批保存；该输入没有回答，不自动启动后续调查 |
+| 活动 turn 超时，后面已有 queued 输入 | 终态批按 queue 选择处置 followUp；未 claim steer 同批退回 next-turn，以原接纳序和期限推进，不继承旧候选或额度 |
 | 单个 queued 输入过期，另有 active 和 queued 输入 | 只终结过期项，不连带取消其他工作 |
 | 工具失败且仍有活动 child | 先保存失败决定并取消 child，有限收尾后提交错误工具结果；不提前结束批次 |
 | configuration.knowledge 选择内容并创建 session | 保存所选知识快照；没有 `load_skill`/`preloadSkills` 动态入口 |

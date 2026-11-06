@@ -22,6 +22,8 @@ export type TurnRecord = {
   requestId: string;
   status: TurnStatus;
   startedAt: string;
+  /** Effective deadline tightened by inputs claimed into this original turn. */
+  deadlineAt?: string;
   finishedAt?: string;
   output?: unknown;
   code?: string;
@@ -45,7 +47,8 @@ export function turnChange(turn: TurnRecord): Change {
 
 /** Build the terminal turn record of one outcome; the answer stays on its message. */
 export function terminalTurn(turn: TurnRecord, outcome: TurnOutcome, finishedAt: string): TurnRecord {
-  const base = { turnId: turn.turnId, requestId: turn.requestId, startedAt: turn.startedAt, finishedAt };
+  const base = { turnId: turn.turnId, requestId: turn.requestId, startedAt: turn.startedAt, finishedAt,
+    ...(turn.deadlineAt === undefined ? {} : { deadlineAt: turn.deadlineAt }) };
   if (outcome.status === 'completed') return { ...base, status: 'completed', output: outcome.output };
   if (outcome.status === 'cancelled') return { ...base, status: 'cancelled' };
   return { ...base, status: outcome.status, code: outcome.code };
@@ -61,6 +64,9 @@ export function parseTurn(value: unknown): TurnRecord {
     throw new ServiceError('corrupt-session', 503);
   }
   if (typeof value.startedAt !== 'string') throw new ServiceError('corrupt-session', 503);
+  if (value.deadlineAt !== undefined && (typeof value.deadlineAt !== 'string' || !Number.isFinite(Date.parse(value.deadlineAt)))) {
+    throw new ServiceError('corrupt-session', 503);
+  }
   if (value.status === 'completed' && !('output' in value)) throw new ServiceError('corrupt-session', 503);
   if ((value.status === 'failed' || value.status === 'blocked') && typeof value.code !== 'string') {
     throw new ServiceError('corrupt-session', 503);

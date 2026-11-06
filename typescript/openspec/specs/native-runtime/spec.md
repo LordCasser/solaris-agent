@@ -10,6 +10,16 @@
 
 ## Requirements
 
+### Requirement: 主 steer 由 InteractiveSession 原提交者采用
+
+TypeScript SHALL 按根 [interactive-channel](../../../../openspec/specs/interactive-channel/spec.md#requirement-steer-在主-step-边界纳入) 与 [S5 设计](../../../../openspec/changes/rewrite-native-sdks/design-s5-steer.md)，在原 `Session.submit` 选项中接收 `mode?: 'followUp' | 'steer'`，由 `session/interactive.ts` 的原 inputs、turns、queue 与 commit 保存和采用。`core/execution/interactive/turn.ts` SHALL 通过已有 context 完成门消费主 steer；共享 child、workflow 工具链不得自行消费外部输入。普通答案和 end 的最终 settle SHALL 在宿主时钟及组批回调后重查 live turn 与 pending；claim 造成的 deferred 返回原循环，物理消息编号从已配齐的 end 回执之后继续。
+
+失败、取消与恢复 SHALL 在原终态批中处置尚未纳入的输入，FIFO 只启动 next-turn。queued 输入修订不得改变接纳顺序或重复登记同一队列位置；所有已绑定 Submission 从同一 turn 读取结果，停止仍由 canonical owner 的原 promise 收尾。Promise 的局部完成不得先于 Journal 成功发布成员或结果。
+
+#### Scenario: claim 批次被持久层拒绝
+- **WHEN** 原 commit 因 Journal 行上限拒绝包含多条 steer 的 claim
+- **THEN** inputs、history、queue 和 Submission 不采用部分变更，没有第二 driver，冷开只恢复原未纳入事实
+
 ### Requirement: 声明与宿主回调分离
 
 > 来源:旧 native-runtime「原生 ESM 与结构类型装配」;改写(工厂名与模块按新树,删除 HTTP/tarball 场景与插件容器叙述)。
@@ -28,7 +38,7 @@ SDK SHALL 以 `definitions/` 的纯声明值(`defineGenerationChannel`、`define
 
 > 来源:旧 native-runtime「稳定的 SDK 服务句柄」;改写(公开操作缩为三个,`openSession` 降为私有,删除 list/delete/`AgentRuntime` 叙述)。
 
-`src/index.ts` SHALL 只导出九个公开名字:`createAgentServer`、`defineGenerationChannel`、`defineInteractiveChannel`、`defineLoopChannel`、`defineWorkflowChannel`、`defineTool`、`WorkflowContext`、`ServiceError`、`ModelError`;`package.json` 的 `exports` SHALL 只映射 `.` 到 `dist/src/index.js` 与其类型声明,不设子路径。`server/agentServer.AgentServer` 的公开操作 SHALL 限于 `createSession`、`recover` 与 `close`;卷锁、live session 映射、bindings 与 closed 标志 SHALL 是私有成员,`dataDir`/`authorize`/`resolveCredential`/`protocol`/`registry` 只以 `readonly` 暴露装配事实,类成员上的 `readonly` 仅是类型面约束。`Session`、`Submission` 与 `WorkflowContext` 由公开操作返回或经再导出产生:前两者 SHALL NOT 出现在 `src/index.ts` 的导出名单里(只作为 `createSession`/`submit` 的返回类型被推断),`WorkflowContext` 因是宿主 `advance` 回调面对的句柄而显式再导出;`AgentServer` 的私有 `openSession` SHALL NOT 作为公开入口存在。`session/session.Session` 面向宿主的读取投影 SHALL 只有 `view()` 与 `messages()`;`journal`、`submissions` 等成员只是实现句柄;`safePoints()`/`rewind()` 由 timeline session 层提供,`activity()`/`watch()`/`usage()`/`toolFacts()` 在本语言仍不存在(见「surface 只交付纯投影」与「timeline 记录形状」两条),不预留别名。
+`src/index.ts` 的运行时 SHALL 只导出九个公开名字:`createAgentServer`、`defineGenerationChannel`、`defineInteractiveChannel`、`defineLoopChannel`、`defineWorkflowChannel`、`defineTool`、`WorkflowContext`、`ServiceError`、`ModelError`;S5 另以 `export type` 导出 `SubmitMode` 与 `SubmitOptions`，其运行时值不进入包入口。`package.json` 的 `exports` SHALL 只映射 `.` 到 `dist/src/index.js` 与其类型声明,不设子路径。`server/agentServer.AgentServer` 的公开操作 SHALL 限于 `createSession`、`recover` 与 `close`;卷锁、live session 映射、bindings 与 closed 标志 SHALL 是私有成员,`dataDir`/`authorize`/`resolveCredential`/`protocol`/`registry` 只以 `readonly` 暴露装配事实,类成员上的 `readonly` 仅是类型面约束。`Session`、`Submission` 与 `WorkflowContext` 由公开操作返回或经再导出产生:前两者 SHALL NOT 出现在 `src/index.ts` 的导出名单里(只作为 `createSession`/`submit` 的返回类型被推断),`WorkflowContext` 因是宿主 `advance` 回调面对的句柄而显式再导出;`AgentServer` 的私有 `openSession` SHALL NOT 作为公开入口存在。`session/session.Session` 面向宿主的读取投影 SHALL 只有 `view()` 与 `messages()`;`journal`、`submissions` 等成员只是实现句柄;`safePoints()`/`rewind()` 由 timeline session 层提供,`activity()`/`watch()`/`usage()`/`toolFacts()` 在本语言仍不存在(见「surface 只交付纯投影」与「timeline 记录形状」两条),不预留别名。
 
 #### Scenario: 消费者只用包根入口装配
 - **WHEN** 使用方只 import `solaris-agent` 根入口

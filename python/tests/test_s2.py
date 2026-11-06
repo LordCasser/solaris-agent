@@ -389,6 +389,11 @@ class PreservedQueueTests(_Case):
         batches = [batches[0] + batches[1], *batches[2:]]
         records, rows = {}, []
         for seq, batch in enumerate(batches, 1):
+            # Inputs use the branch binding written by current admission;
+            # these crash fixtures predate that field but model today's log.
+            for change in batch:
+                if change["id"].startswith("input:"):
+                    change["value"]["branchId"] = records["current"]["branchId"]
             changes = decorate_timeline(
                 "interactive", records, seq, batch,
                 "interactive-start" if seq == 1 else None)

@@ -10,7 +10,7 @@
 
 ## 当前范围与验证
 
-重写后的原生包提供 generation、interactive、workflow、loop，以及工具会话、受监督委派和持久恢复。S3 把业务提交、安全点、固定分支历史、显式 workflow continuation 和分支控制接入现有执行链；完成状态与本轮证据以[矩阵顶部](implementation-matrix.md)和 [S3 tasks](../openspec/changes/rewrite-native-sdks/tasks.md)为准。根设计包含目标能力，不能据此假设当前包已提供相应字段或路由。S4 已完成闭合 step 的阻塞压缩及固定来源读取，三语言回归、实际包消费与独立审查见同一台账；HTTP 适配、steer 和观察流等未交付项仍须分别查语言 README。S6 已完成三语言普通工具批显式有界并行、session 固定上限、停止与恢复；最终全量、源码外实际包消费及独立审查均已验收，证据与受控验证边界见同一台账。[S6 设计与阶段门](../openspec/changes/rewrite-native-sdks/design-s6-tools.md)列明合同，S0.9 的性能原型仍只作为研究证据。
+重写后的原生包提供 generation、interactive、workflow、loop，以及工具会话、受监督委派和持久恢复。S3 把业务提交、安全点、固定分支历史、显式 workflow continuation 和分支控制接入现有执行链；完成状态与本轮证据以[矩阵顶部](implementation-matrix.md)和 [S3 tasks](../openspec/changes/rewrite-native-sdks/tasks.md)为准。根设计包含目标能力，不能据此假设当前包已提供相应字段或路由。S4 已完成闭合 step 的阻塞压缩及固定来源读取，三语言回归、实际包消费与独立审查见同一台账；HTTP 适配和观察流等未交付项仍须分别查语言 README。S5 steer 已完成三语言接纳、主 step 消费、终态 fallback、全量与实际分发消费，独立审查范围及产物证据见台账。S6 已完成三语言普通工具批显式有界并行、session 固定上限、停止与恢复；最终全量、源码外实际包消费及独立审查均已验收，证据与受控验证边界见同一台账。[S6 设计与阶段门](../openspec/changes/rewrite-native-sdks/design-s6-tools.md)列明合同，S0.9 的性能原型仍只作为研究证据。
 
 从仓库根运行当前原生验证入口：
 

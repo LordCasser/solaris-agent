@@ -89,7 +89,8 @@ export type ToolChain = {
   /** Decide one dispatch or evidence read on the facts it actually carries. */
   authorize(action: ToolAction): boolean | null;
   commit(changes: readonly Change[]): void;
-  settle(outcome: TurnOutcome): void;
+  /** False defers a successful end at its owner's final synchronous boundary. */
+  settle(outcome: TurnOutcome): boolean | void;
 };
 
 /** The authorization fact of one tool action: what is used, and its material scope.
@@ -905,8 +906,7 @@ async function completeEnd(chain: ToolChain, batch: Batch, prepared: unknown, ca
     // and the next model round, not the completion, judges it.
     return { done: false, used };
   }
-  chain.settle({ status: 'completed', output: candidate });
-  return { done: true, used };
+  return { done: chain.settle({ status: 'completed', output: candidate }) !== false, used };
 }
 
 /** The shared identity fields of one call record.

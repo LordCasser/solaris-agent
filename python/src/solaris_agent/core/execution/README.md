@@ -4,12 +4,13 @@
 
 **架构位置与职责边界**:执行策略是 session 驱动任务调用的循环体:generation 为单次生成,interactive 为主 turn 推进,workflow 为检查点阶段循环与隔离调查,loop 为按固定时间点接纳的单轮(复用 workflow);请求冻结在 [core/model](../model/README.md),消息组装在 [core/context](../context/README.md),turn/队列事实归 session 与 [core/conversation](../conversation/README.md)。职责详情见 [arch_example/core/execution](../../../../../arch_example/core/execution/README.md)。
 
-**当前功能**(F1-F8、F10-2a、S3、S4):
+**当前功能**(F1-F8、F10-2a、S3、S4、S5 主 step 消费):
 
 所有业务持久批经 carrier 的 `append` 交 root `Session.append` 协调,再沿原调用点镜像与发布;core 不导入 session,Journal 仍仅提供物理日志。interactive/workflow 的冻结 request、attempt 和 compaction 标记/采用批都各自同批推进一个 timeline node,不自行申请安全点;generation/loop 原样提交。载体接口的调查和 child 委托见 [workflow](workflow/README.md) 与 [delegation](../conversation/delegation/README.md)。
 
 - `generation.run_generation(session, submission, record)`:单次输入闭环——组装 messages、冻结 request 记录(采样上限取目录模型上限的较小值,`origin=generation`、`purpose=answer`、`owner` 为本输入)、执行授权检查、凭证解析、派发前期限与最小上下文预算检查(`exceeds_context` → failed/`context-budget`,不派发)、发送前登记 pending attempt、单 attempt(等待期期限与协作取消)、no-tool/截断/read_output 校验、authorization-unavailable→blocked 映射,终态经 Session 方法提交;attempt 以同一 journal id 由 pending 补全为成功/失败(取消已生效时不再写入)。generation 请求不冻结任何工具。
 - `interactive.run_turn(session, submission, record)`:主 turn 的多轮循环——开跑前先经 `stage_stranded_closures` 闭合挂在已闭合 turn 下仍 running 的调用(P0-2 遗留形态救援,保证历史配对不变量);每轮先经委派轮前钩子(恢复挂起的 observe 等待、消费已接纳内部消息,F7)再冻结当前分支的已授权模型 History(前缀一次,仅目标 conversation,采用摘要只替换模型投影)+ channel 有效工具 schema(含声明 delegation 时的协调系统工具)为一个 request,同样的期限/预算检查与 pending attempt 登记;模型结果交回时先复查输入是否已收束(P0-A:停止/终态已落 → 迟到结果整体丢弃,经 `close_late_result` 等价收尾,已入史的 toolCalls 闭合为未执行)——无工具完成走 `stop_text` 闭合;带 toolCalls 的结果交 [core/tool](../tool/README.md) 的 `run_batch` 按冻结的工具批上限执行并保持原序配对(回执入历史后继续下一轮,每轮前核对输入未被停止收束;进 batch 前的复查不解除授权窗口,批次对每个调用在派发前再复查一次,P0-C,见 [core/tool](../tool/README.md)),standalone `end` 以校验后的 end 参数作为 turn output 完成收束;完成与 end 收束前先经 `ready_to_finish`——消费已接纳消息(有则由下一轮重判)并等待本 turn 全部委派 child 终态([core/conversation/delegation](../conversation/delegation/README.md));未声明工具的 channel 收到 toolCalls → failed/unexpected-tool-call;授权不明/工具预算超限沿用 fail_or_block(blocked / failed/tool-limit)。
+- S5 主 steer 边界:只有 `interactive.run_turn` 调原 Session 的 `claim_steer`/`effective_record` 薄端口;原 observe 等待及整批回执配齐后、下一轮冻结前同步 claim。plain 完成候选在 `_ready_to_complete` 先 claim,child join 期间以可选 interrupted 回调复查主 pending/资格,有效输入返回原循环重判;expired-only 被 discarded 后继续当前完成候选。standalone end 的证据/回执 extra 由完成门携带至最终提交:无有效新材料且 child 已收尾时,extra、turn completed 与合格 point 同批;有效 steer 使候选失效时,claim 将原 end 回执与用户消息按序合批,只保存一次 conversation 计数。内部 send 在 child join 前后到达时,先通过 Session 的 `defer_completion` 复查资格并配齐 end,再由原轮前钩子消费消息;旧 end 不重复执行。`Session.complete_turn`/最终同步 close_turn 还会覆盖异步门之后的时钟重入接纳并返回 deferred,主循环据此继续。每个新模型、工具批与 join 从当前 turn 派生有效期限,不改原 input、冻结请求、turn owner 或工具额度;workflow/child 不消费外部 steer。未 claim 输入的终态 fallback 与原 FIFO 晋升由 [session](../../session/README.md) 在原终态所有者完成。
 - `round.run_round(carrier, source, entry, record, specs, handle, fail)`:一个冻结模型轮次的共享机制——请求冻结(两轴归属按载体判定:`origin` 取执行类 `interactive-turn` / `investigation`(loop 轮次为 `loop-round`)/ `child-<kind>`,`purpose=answer` 因为是本轮主回答采样,owner 取业务输入 + 本对话与 turn)、执行授权、凭证解析、期限检查、派发前一次阻塞压缩(F10-2a,`compaction.compact_before_dispatch`)、压缩后重估超限 → `context-budget`、pending attempt 登记、单 attempt 与失败映射(经 `fail(code)` 回调由调用方保留各自终态语义);`carrier` 是对话载体(interactive 的 Session 主 conversation、workflow 的调查载体或 F7 委派 child 载体),`source` 提供模型键与采样上限(channel 或 workflow/delegation 配置)。
 - `workflow`(包):F6 workflow 执行——检查点阶段循环、`WorkflowContext` 公开句柄、隔离调查 conversation 复用 F5 工具全链路(见 [workflow/README](workflow/README.md))。
 - `loop`(包):F8 loop 执行——一轮就是一个 workflow 输入,`run_loop` 委托 `run_workflow`;调度推进与轮次终态同批提交,session 侧据调度状态重算唯一定时器(见 [loop/README](loop/README.md) 与 [session](../../session/README.md))。
@@ -21,7 +22,7 @@
 - `__init__.py`:包入口,再导出四个执行策略与 `WorkflowContext`。
 - `generation.py`:generation 执行策略与共享 helper。
 - `compaction.py`:阻塞压缩的触发与采用提交(预算判定、消费同快照 records 派生的闭合 step 结束位置、摘要采样、采用前经 History 复查原始来源当前读取权、同批提交 compaction 记录);读路径投影与恢复续做不在本文件。
-- `interactive.py`:interactive 主 turn 执行策略。
+- `interactive.py`:interactive 主 turn 执行策略;配对后通过 Session claim 外部 steer,plain/end/child join 与最终同步门共享 defer 结果,每次新边界读取当前 turn 有效期限。
 - `round.py`:主 turn 与调查共用的单轮模型请求机制;先固定并授权 carrier 的 History,把同一份原文/投影交给 `compaction.compact_before_dispatch`,read 不明沿原 fail 回调落 blocked。
 - `workflow/`:workflow 执行策略包([README](workflow/README.md))。
 - `loop/`:loop 单轮执行入口([README](loop/README.md))。

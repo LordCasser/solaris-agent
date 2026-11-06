@@ -34,11 +34,14 @@ export async function watch(state: DelegationState, deadlineAt?: string): Promis
   if (expired(deadlineAt) && !state.closing) throw new ServiceError('deadline');
 }
 
-/** Wait until every child created by one turn reached a terminal state. */
-export async function joinChildren(state: DelegationState, caller: Caller): Promise<void> {
+/** Join children, or let an owning main completion gate defer its candidate.
+
+    The optional predicate reads facts only; child/workflow callers omit it. */
+export async function joinChildren(state: DelegationState, caller: Caller, interrupted?: () => boolean): Promise<boolean> {
   while (true) {
+    if (interrupted?.()) return false;
     const working = childrenOf(state, caller.turnId).filter(child => child.record.status === 'working');
-    if (working.length === 0) return;
+    if (working.length === 0) return true;
     await watch(state, caller.deadlineAt);
   }
 }
@@ -49,9 +52,9 @@ export async function joinChildren(state: DelegationState, caller: Caller): Prom
     keeps looping: the next model round, not the completion, judges it.
     Children join before the commit, and a message arriving during the join
     restarts the round the same way. */
-export async function readyToFinish(state: DelegationState, caller: Caller): Promise<boolean> {
+export async function readyToFinish(state: DelegationState, caller: Caller, interrupted?: () => boolean): Promise<boolean> {
   if (consume(state, caller)) return false;
-  await joinChildren(state, caller);
+  if (!(await joinChildren(state, caller, interrupted))) return false;
   return !consume(state, caller);
 }
 

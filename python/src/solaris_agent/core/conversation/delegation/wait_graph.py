@@ -32,20 +32,23 @@ async def watch(session, deadline_at) -> None:
         session._waiters.remove(event)
 
 
-async def join_children(session, turn_id, record) -> None:
-    """Wait until every child created by one turn reached a terminal state."""
+async def join_children(session, turn_id, record, *, interrupted=None) -> bool:
+    """Wait for this turn's children, unless its owner invalidates the candidate."""
     while True:
+        if interrupted is not None and interrupted():
+            return False
         working = [carrier for carrier in state.children_of(session, turn_id)
                    if carrier.conversation.get("status") == state.WORKING]
         if not working:
-            return
+            return True
         try:
             await watch(session, record.get("deadlineAt"))
         except TimeoutError:
             raise ServiceError("deadline") from None
 
 
-async def ready_to_finish(session, carrier, turn_id, record) -> bool:
+async def ready_to_finish(session, carrier, turn_id, record, *,
+                          interrupted=None) -> bool:
     """Process accepted messages and finished children before a success commit.
 
     A message accepted before the commit is consumed first and the caller
@@ -53,9 +56,15 @@ async def ready_to_finish(session, carrier, turn_id, record) -> bool:
     Children join before the commit, and a message arriving during the join
     restarts the round the same way.
     """
+    if interrupted is not None and interrupted():
+        return False
     if message.consume(session, carrier, turn_id):
         return False
-    await join_children(session, turn_id, record)
+    if not await join_children(session, turn_id, record,
+                               interrupted=interrupted):
+        return False
+    if interrupted is not None and interrupted():
+        return False
     return not message.consume(session, carrier, turn_id)
 
 

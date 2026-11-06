@@ -13,19 +13,23 @@ from ..core.surface import submission_view
 from ..core.tool import receipt
 from ..errors import ServiceError
 from ..records import checkpoint
-from ..util.time import deadline_after, expired, now
+from ..util.ids import new_ref
+from ..util.time import deadline_after, expired, now, parse
+from . import steer
 from .status import OPEN_TURNS
 
 WORKFLOW_KEY = checkpoint.WORKFLOW_KEY
 
 
-def require_queue_capacity(session) -> None:
-    """Reject a new followUp when a declared queue capacity is full."""
+def require_queue_capacity(session, *, discard_followups=False) -> None:
+    """Count the queued inputs surviving this admission's queue policy."""
     capacity = session.channel.limits.get("maxQueuedInputs")
     if capacity is None:
         return
     queued = [record for record in session._inputs.values()
-              if record["status"] == "queued"]
+              if record["status"] == "queued"
+              and (not discard_followups
+                   or record.get("delivery") == inbox.NEXT_STEP)]
     if len(queued) >= capacity:
         raise ServiceError("queue-full")
 
@@ -44,25 +48,57 @@ def _accepted(session, request_id, content, active, turn_id) -> dict:
     return record
 
 
-def deliver_input(session, request_id, content) -> dict:
-    """Admit one human input through the shared delivery mechanism.
+def _has_open_main_turn(session) -> bool:
+    """Locate from committed main inputs, including a cold or blocked turn."""
+    branch_id = session.journal.records["current"]["branchId"]
+    for record in session._inputs.values():
+        if record.get("branchId") != branch_id:
+            continue
+        turn = session._turns.get(record.get("turnId"))
+        if turn is not None and turn["status"] in OPEN_TURNS:
+            return True
+    return False
 
-    The target is the conversation's next turn: an idle one starts the input
-    at once, a busy one queues it behind the active turn. A declared queue
-    capacity is checked while locating, and admission adds no authorization
-    checkpoint of its own — create ran at `create_session` and execute runs
-    before every round, so a blocked head keeps its queue where it stands.
-    A generation session shares this staging; it simply never opens a turn.
+
+def deliver_input(session, request_id, content, *, mode="followUp") -> dict:
+    """Stage external input through the shared delivery mechanism.
+
+    followUp retains next-turn delivery. A steer waits unbound for the next
+    main step while a running or blocked main turn exists; otherwise it uses
+    the ordinary idle start. Admission adds no authorization checkpoint:
+    create ran at `create_session`, execute runs before each round.
     """
+    next_step = mode == "steer" and _has_open_main_turn(session)
+    target = inbox.NEXT_STEP if next_step else inbox.NEXT_TURN
+
     def locate():
         if session.interactive:
             require_queue_capacity(session)
-        return session._active is None
+        return not next_step and session._active is None
 
     def accept(active):
-        return stage_admission(session, request_id, content, active)
+        batch, record = stage_admission(session, request_id, content, active)
+        if next_step:
+            record["delivery"] = inbox.NEXT_STEP
+        return batch, record
 
-    return inbox.deliver(inbox.NEXT_TURN, locate=locate, accept=accept)
+    return inbox.deliver(target, locate=locate, accept=accept)
+
+
+def relocate_steer(session, batch, record) -> tuple[list, dict, bool]:
+    """Recheck a staged next-step after callbacks, without reading time again."""
+    if _has_open_main_turn(session):
+        return batch, record, False
+    record = {key: value for key, value in record.items() if key != "delivery"}
+    batch = [{"id": "input:" + record["requestId"], "value": record}]
+    if session._active is None:
+        turn_id = new_ref()
+        turn = {"turnId": turn_id, "requestId": record["requestId"],
+                "status": "running", "startedAt": record["acceptedAt"]}
+        record.update(status="accepted", turnId=turn_id)
+        batch.append({"id": "turn:" + turn_id, "value": turn})
+        stage_message(session, batch, "user", record["content"], turn_id)
+    return batch, record, True
 
 
 def stage_admission(session, request_id, content, active) -> tuple[list, dict]:
@@ -160,6 +196,8 @@ def stage_discards(session, batch, code, keep=(), pending=()) -> list[dict]:
 
     A queued input has no turn, so dropping it closes no turn record: the
     delivery fact is the whole record and its cause is the terminal result.
+    Unbound next-step steer is excluded: the terminal's final fallback staging
+    retains it as next-turn after all host callbacks have finished.
 
     The cascade judges the queue the commit leaves behind, not the one it
     replaces, so its candidates are the committed queued inputs plus `pending`
@@ -172,7 +210,8 @@ def stage_discards(session, batch, code, keep=(), pending=()) -> list[dict]:
     """
     staged = []
     for record in list(session._inputs.values()) + list(pending):
-        if record["status"] != "queued" or record["requestId"] in keep:
+        if (record["status"] != "queued" or record["requestId"] in keep
+                or record.get("delivery") == inbox.NEXT_STEP):
             continue
         dropped = {**record, "status": "discarded", "code": code,
                    "discardedAt": now()}
@@ -209,8 +248,22 @@ def _keeps_queue(session, by_stop, interrupted) -> bool:
     return by_stop is not None or interrupted
 
 
+def defer_completion(session, record, extra) -> None:
+    """Pair an end before internal material is consumed on the next round."""
+    if not extra:
+        return
+    at = now()
+    if session.turn_interrupted(record):
+        return
+    deadline = session.effective_record(record).get("deadlineAt")
+    if deadline is not None and parse(deadline) <= parse(at):
+        raise ServiceError("deadline")
+    session.append(extra)
+    session.apply_batch(extra)
+
+
 def close_turn(session, submission, turn, status, *, output=None, code=None,
-               assistant_text=None, extra=None, interrupted=False) -> None:
+               assistant_text=None, extra=None, interrupted=False) -> bool:
     """Commit one turn terminal with its message and queue effects in a batch.
 
     The turn owns the terminal; its bound input keeps only the delivery state
@@ -227,9 +280,32 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
     """
     current = session._turns.get(turn["turnId"])
     if current is None or current["status"] != "running":
-        return
+        return True
     by_stop = session.stopped_turn(current)
     terminal = by_stop or closed_turn(current, status, output=output, code=code)
+    if status == "completed":
+        owner = session._inputs[current["requestId"]]
+        # The terminal clock may admit material after the async gate. Claim
+        # valid steer with the end receipt; otherwise retain extra for success.
+        if session.claim_steer(owner, extra=extra):
+            return False
+        current = session._turns.get(turn["turnId"])
+        if current is None or current["status"] != "running":
+            return True
+        if session._closing:
+            return False
+        terminal = session.stopped_turn(current) or terminal
+        deadline = session.effective_record(owner).get("deadlineAt")
+        if (terminal["status"] == "completed" and deadline is not None
+                and parse(deadline) <= parse(terminal["endedAt"])):
+            raise ServiceError("deadline")
+        if (terminal["status"] == "completed"
+                and delegation.message.pending_for(session, session,
+                                                   current["turnId"])):
+            defer_completion(session, owner, extra)
+            return False
+        if terminal["status"] != "completed":
+            extra = None
     batch = [{"id": "turn:" + terminal["turnId"], "value": terminal}]
     if extra:
         batch.extend(extra)
@@ -245,6 +321,8 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
     if assistant_text is not None:
         stage_message(session, batch, "assistant", assistant_text,
                       terminal["turnId"])
+    owner = session._inputs[current["requestId"]]
+    steer.stage_fallback(session, batch, owner)
     session.append(batch, point_kind="interactive-turn")
     apply_changes(session, batch)
     for item in staged:
@@ -254,7 +332,8 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
     delegation.wait_graph.notify(session)
     if terminal["status"] in ("failed", "cancelled"):
         delegation.child.cancel_tasks(session, terminal["turnId"])
-    submission.finish(submission_view(terminal))
+    steer.publish(session, terminal)
+    return True
 
 
 def block_turn(session, submission, record, code) -> None:
@@ -271,7 +350,7 @@ def block_turn(session, submission, record, code) -> None:
     batch = [{"id": "turn:" + blocked["turnId"], "value": blocked}]
     session.append(batch)
     apply_changes(session, batch)
-    submission.finish(submission_view(blocked))
+    steer.publish(session, blocked)
 
 
 def stage_cancel(session, record, queue="discard", keep=(),
@@ -292,6 +371,8 @@ def stage_cancel(session, record, queue="discard", keep=(),
     not carry yet. Both are passed through, so the caller that knows what it
     is admitting owns the exclusion.
     """
+    if session.interactive:
+        record = steer.canonical_record(session, record)
     stopped_at = now()
     stop = {"status": "cancelled", "requestId": record["requestId"],
             "requestedAt": stopped_at}
@@ -317,6 +398,7 @@ def stage_cancel(session, record, queue="discard", keep=(),
                                 record["requestId"], "cancelled")
     delegation.child.stage_turn_closures(session, batch, turn["turnId"],
                                          "cancelled")
+    steer.stage_fallback(session, batch, record)
     return batch, stopped, staged
 
 
@@ -334,8 +416,15 @@ def resume_queue(session) -> bool:
     it here and keep scanning in FIFO order. Running and blocked turns still
     hold the queue at their original position.
     """
-    for record in session._inputs.values():
-        if record["status"] == "queued":
+    branch_id = session.journal.records["current"]["branchId"]
+    records = [record for record in session._inputs.values()
+               if record.get("branchId") == branch_id]
+    if any(session._turns.get(record.get("turnId"), {}).get("status")
+           in OPEN_TURNS for record in records):
+        return False
+    for record in records:
+        if (record["status"] == "queued"
+                and record.get("delivery", inbox.NEXT_TURN) == inbox.NEXT_TURN):
             if expired(record.get("deadlineAt")):
                 discarded = {**record, "status": "discarded", "code": "deadline",
                              "discardedAt": now()}

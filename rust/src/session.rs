@@ -20,6 +20,7 @@ mod interactive;
 mod r#loop;
 mod read;
 mod state;
+mod steer;
 mod stop;
 mod submission;
 pub(crate) mod timeline_commit;

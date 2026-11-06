@@ -370,7 +370,7 @@ impl Session {
     /// 检查、持久化与登记在同一次锁内完成;流程 kind 的 `initial` 因此是不重入
     /// session 的纯解析回调。
     pub fn submit(self: &Arc<Self>, request_id: &str, content: &str) -> Result<Arc<Submission>> {
-        super::admission::submit(self, request_id, content, None)
+        super::admission::submit(self, request_id, content, None, false)
     }
 
     /// 将普通输入接纳到调用方显式指定的当前分支。
@@ -383,7 +383,29 @@ impl Session {
         content: &str,
         branch_id: &str,
     ) -> Result<Arc<Submission>> {
-        super::admission::submit(self, request_id, content, Some(branch_id))
+        super::admission::submit(self, request_id, content, Some(branch_id), false)
+    }
+
+    /// 接纳一条 interactive steer 输入；同 requestId 经当前 read 权返回原句柄。
+    ///
+    /// 开放主 turn 为 running 或 blocked 时只持久接纳 queued/next-step，不绑定
+    /// turn、不追加用户消息、不停止在途执行；空闲时沿普通 next-turn 接纳。
+    /// 新 ID 的其他 channel kind 返回 `unsupported-capability`。
+    pub fn steer(self: &Arc<Self>, request_id: &str, content: &str) -> Result<Arc<Submission>> {
+        super::admission::submit(self, request_id, content, None, true)
+    }
+
+    /// 将 steer 接纳到显式指定的当前分支；旧 ID 优先于本次分支与正文校验。
+    ///
+    /// 新 ID 的空分支为 `invalid-branch-id`，非 current 为 `stale-branch`。
+    /// 接纳容量与持久提交沿普通 submit 的同一状态锁边界。
+    pub fn steer_on_branch(
+        self: &Arc<Self>,
+        request_id: &str,
+        content: &str,
+        branch_id: &str,
+    ) -> Result<Arc<Submission>> {
+        super::admission::submit(self, request_id, content, Some(branch_id), true)
     }
 
     /// 从已选中的 rewind 分支原检查点显式续行，不重新解析原正文。
@@ -440,8 +462,8 @@ impl Session {
     /// 显式恢复:收尾重启前未完成的输入,再按需启动队列头部。
     ///
     /// 重启后不可能还有执行在跑,所以被打断的输入以 `result-unknown` 收尾;
-    /// interactive 的这次失败也在同批丢弃尚未开始的排队输入(只有已保存的
-    /// 失败或停止决定可以丢弃队列)。已保存的停止决定优先,按 cancelled 收尾
+    /// interactive 的这次失败同批处置 followUp，并将未 claim next-step 退化
+    /// 为 next-turn（只有已保存的失败或停止决定可以处置队列）。已保存的停止决定优先,按 cancelled 收尾
     /// 它点名的输入。中断前挂起在已接纳 observe(wait) 上的 turn 例外:它
     /// 的模型轮已闭合,等待从原 ToolCall 重建——child 子树同规则续跑或以
     /// `result-unknown` 闭合,turn 驱动任务重新启动。须在宿主运行时内调用。
@@ -521,7 +543,7 @@ impl Session {
         self.publish_terminal(submission, request_id, terminal)
     }
 
-    /// 以失败收尾一条输入:interactive 的失败同批丢弃排队输入。
+    /// 以失败收尾一条输入:interactive 同批处置 followUp 并退化未 claim steer。
     ///
     /// `finalize` 只对 interactive 有意义,原样交给那条 turn 的收尾:执行链的
     /// 失败是服务自己的判定,`recover` 的 `result-unknown` 是崩溃丢掉的结局,
@@ -529,7 +551,7 @@ impl Session {
     /// [`keeps_queue`](super::state::keeps_queue))。其他 kind 的失败终态写在
     /// 输入上,没有队列级联可判。
     pub(crate) fn fail_input(
-        &self,
+        self: &Arc<Self>,
         submission: &Submission,
         request_id: &str,
         code: &str,

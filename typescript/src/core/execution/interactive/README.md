@@ -20,7 +20,9 @@ interactive 是四类执行策略之一：把一项已纳入的输入推进成�
 
 S6 恢复验收补齐了原有主 turn 驱动在重启时把内存工具计数初始化为0的缺口；计数现在只从既有调用事实派生，不新增持久计数或第二执行所有者。该缺口并非并行分组引入。
 
-未实现：普通 answer 自动重试、汇总正文流（delta/partial）、同 turn 多输入。摘要专属的至多两次 attempt 与滚动压缩由共享 compaction 编排,不增加本 turn 的状态或记录 owner。
+S5 主 step 在每轮冻结前及 plain/end 完成门调用 session 提供的主边界钩子,即使未启用 delegation 也调用。有效外部 steer 同批进入原 turn 后放弃旧候选并继续原模型,已过期项不推迟候选;`settle` 的 false 返回还覆盖异步完成门之后、真正成功提交之前的新接纳。工具批全部配对后才回到该边界,`end` 配对先持久再检查完成,本模块不 claim 或维护第二份输入队列。`deadlineAt` 从原 turn 当前记录读取,纳入后不重置调用额度或改写旧冻结请求。
+
+未实现：普通 answer 自动重试、汇总正文流（delta/partial）。摘要专属的至多两次 attempt 与滚动压缩由共享 compaction 编排,不增加本 turn 的状态或记录 owner。
 
 ## 文件
 

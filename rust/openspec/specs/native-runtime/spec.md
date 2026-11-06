@@ -10,6 +10,16 @@
 
 ## Requirements
 
+### Requirement: 主 steer 在原 SessionState 锁内裁决
+
+Rust SHALL 按根 [interactive-channel](../../../../openspec/specs/interactive-channel/spec.md#requirement-steer-在主-step-边界纳入) 与 [S5 设计](../../../../openspec/changes/rewrite-native-sdks/design-s5-steer.md)，通过 `Session::steer` / `steer_on_branch` 复用 `session/admission.rs` 的原接纳所有者；`session/steer.rs` SHALL 从原 SessionState 派生 pending、有效期限和共享结果，不持有另一份状态或 driver。`core/execution/interactive.rs` 的主循环在原工具批配对后与完成门调用这些端口；`session/interactive/coord.rs` 的最终成功提交 SHALL 在同一把 SessionState 锁内重新检查并 claim，存在有效输入则返回 deferred。
+
+standalone end 的原回执与随后 steer 消息 SHALL 使用同一次组批的连续物理编号；成员、消息、conversation 计数与收紧的 turn deadline 只在 append 成功后 apply。终态 fallback、取消、恢复与 FIFO SHALL 使用原 session 协调路径；冷重放不启动模型或 claim。取消以原 turn.requestId 的 Submission 管理有限收尾，已绑定输入的结果从已提交 turn 投影。
+
+#### Scenario: 完成与 steer 接纳竞争同一把锁
+- **WHEN** 一个线程提交候选，另一个线程接纳主 steer
+- **THEN** 接纳先提交时最终完成锁内 claim 并延后；完成先提交时新 steer 沿普通 next-turn 接纳，不绑定已闭合 turn
+
 ### Requirement: crate 根导出面与宿主回调形态
 
 > 来源:旧 native-runtime「原生 crate 与显式宿主装配」+「Rust 类型与 JSON 边界」;改写(旧 `create_http_router`、`Handler`/`ToolHandler`/`BoundTool`/`CredentialResolver` trait 与 `ToolContext.deadline_at` 已随重写删除;新树只有三类导出与函数回调)。

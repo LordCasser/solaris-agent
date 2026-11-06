@@ -1,5 +1,11 @@
 # 跨语言实施与验收
 
+## S5 steer/inject（2026-11-06，已验收）
+
+外部steer沿原submit接纳为未绑定next-step，在完整工具批后及最终候选提交前纳入原turn，共享结果、原额度及只收紧的期限；未claim项在失败/取消同批退回next-turn，不随普通followUp的discard丢弃。Session仍是唯一Journal、状态和驱动所有者。[合同与模块责任](../openspec/changes/rewrite-native-sdks/design-s5-steer.md)及[逐项证据](../openspec/changes/rewrite-native-sdks/tasks.md)已同步。
+
+父代最终全量 **Python595项／516子例、TypeScript550项、Rust544项（223单元+321集成）**。实际wheel/tarball/crate在源码外公开入口验证共享turn、取消后fallback新turn及cold零派发；96个Python、83个TS、105个Rust运行文件与产物逐字匹配。根12项spec、三语言各1项spec、change与空白检查通过。首轮Python全量发现的无steer end拆批已修复，原timeline断言保留并复验；GLM-5.3-Flash与GPT-6 Luna分别静态检查终态容量及TS/Rust完成竞争，父代复核接受。测试与本地分发消费不代替外部provider/MCP联调，包/schema仍0.1.0。S5单独提交后继续S7；演示文档、临时构建目录和S7设计不纳入S5提交。
+
 ## S6 有界普通工具批并行（2026-11-05，已验收）
 
 interactive、workflow、loop 的宿主 `limits.maxConcurrentTools`（Rust `max_concurrent_tools`）缺省1，随原session固定；显式大于1时连续普通声明按固定组重叠外部等待，系统工具为串行边界，prepared与派发事实先持久、回执按模型原序保存。[设计](../openspec/changes/rewrite-native-sdks/design-s6-tools.md)定义授权未知、原额度期限、停止及false/true恢复责任，三语言运行与真实入口均已实现。

@@ -8,3 +8,4 @@ export { defineTool } from './definitions/tool.js';
 export { WorkflowContext } from './core/execution/workflow/context.js';
 export { ServiceError } from './errors/serviceError.js';
 export { ModelError } from './errors/modelError.js';
+export type { SubmitMode, SubmitOptions } from './session/input.js';

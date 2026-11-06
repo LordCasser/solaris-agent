@@ -1,7 +1,8 @@
-"""Ordinary input admission in the session's synchronous commit boundary."""
+"""External input admission in the session's synchronous commit boundary."""
 
 import re
 
+from ..core.conversation import delegation, inbox
 from ..errors import ServiceError
 from ..records import timeline
 from . import branch_control, interactive, loop as loop_session, workflow
@@ -50,7 +51,8 @@ def _check_branch(session, branch_id):
     return target_branch
 
 
-def submit(session, *, request_id, content, branch_id=None) -> Submission:
+def submit(session, *, request_id, content, branch_id=None,
+           mode="followUp") -> Submission:
     """Validate, stage, append, mirror and register without yielding control.
 
     Session-wide idempotency reads the original submission before inspecting
@@ -60,6 +62,10 @@ def submit(session, *, request_id, content, branch_id=None) -> Submission:
     if existing is not None:
         session.check("read")
         return existing
+    if mode not in ("followUp", "steer"):
+        raise ServiceError("invalid-input")
+    if mode == "steer" and not session.interactive:
+        raise ServiceError("unsupported-capability")
     target_branch = _check_branch(session, branch_id)
     if not session.interactive and session._submissions:
         raise ServiceError("input-limit")
@@ -70,7 +76,8 @@ def submit(session, *, request_id, content, branch_id=None) -> Submission:
     elif session.kind == "workflow":
         batch, record = workflow.stage_admission(session, request_id, content)
     else:
-        delivered = interactive.deliver_input(session, request_id, content)
+        delivered = interactive.deliver_input(
+            session, request_id, content, mode=mode)
         batch, record = delivered["batch"], delivered["record"]
         wakeup = delivered["wakeup"]
     if target_branch is not None:
@@ -83,6 +90,10 @@ def submit(session, *, request_id, content, branch_id=None) -> Submission:
         session.check("read")
         return existing
     branch_control.require_current_branch(session, target_branch)
+    if record.get("delivery") == inbox.NEXT_STEP:
+        batch, record, wakeup = interactive.relocate_steer(session, batch, record)
+    if session.interactive and record["status"] == "queued":
+        interactive.require_queue_capacity(session)
     if session.kind == "workflow" and session._submissions:
         raise ServiceError("input-limit")
 
@@ -91,6 +102,8 @@ def submit(session, *, request_id, content, branch_id=None) -> Submission:
     session.apply_batch(batch)
     submission = Submission(request_id)
     session._submissions[request_id] = submission
+    if record.get("delivery") == inbox.NEXT_STEP:
+        delegation.wait_graph.notify(session)
     if wakeup and record["status"] == "accepted":
         session._drive(submission, record)
     return submission

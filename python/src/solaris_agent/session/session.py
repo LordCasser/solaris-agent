@@ -17,7 +17,7 @@ from ..records import loop as loop_records
 from ..util.json_copy import clone
 from ..util.time import now, seconds_until
 from . import (admission, branch_view, branches, continuation, history, idle,
-               interactive, loop as loop_session, stop, workflow)
+               interactive, loop as loop_session, steer, stop, workflow)
 from .commit import decorate_timeline
 from .status import FINISHED, SETTLED
 from .submission import Submission
@@ -451,14 +451,15 @@ class Session:
         """The current branch's actual model messages, including adopted summary."""
         return self._history_context().messages
 
-    async def submit(self, *, request_id, content, branch_id=None) -> Submission:
-        """Admit on current or an explicit branch; old ids read the original.
+    async def submit(self, *, request_id, content, branch_id=None,
+                     mode="followUp") -> Submission:
+        """Admit followUp or steer on current; old ids read the original.
 
         Branch validation and persistence share the synchronous commit segment
         in `admission.submit`, including queued input registration.
         """
         return admission.submit(self, request_id=request_id, content=content,
-                                branch_id=branch_id)
+                                branch_id=branch_id, mode=mode)
 
     async def continue_workflow(self, *, request_id, branch_id) -> Submission:
         """Continue a selected rewind branch from its inherited checkpoint."""
@@ -506,18 +507,40 @@ class Session:
         self._publish(submission, {**record, "status": "completed", "output": output,
                                    "completedAt": now()})
 
+    def claim_steer(self, record, *, extra=None) -> bool:
+        """Claim pending input, pairing a deferred end before its new messages."""
+        return steer.claim(self, record, extra=extra)
+
+    def defer_completion(self, record, extra) -> None:
+        """Pair a staged end when accepted internal material defers success."""
+        interactive.defer_completion(self, record, extra)
+
+    def steer_pending(self, record) -> bool:
+        """Whether a completion wait must recheck unbound external input."""
+        return bool(steer.pending(self, record))
+
+    def turn_interrupted(self, record) -> bool:
+        """Whether the main turn is no longer eligible for completion."""
+        return steer.interrupted(self, record)
+
+    def effective_record(self, record) -> dict:
+        """Use the current turn's tightened deadline for the next boundary."""
+        return steer.effective_record(self, record)
+
     def complete_turn(self, submission, record, output, assistant_text=None,
-                      extra=None) -> None:
+                      extra=None) -> bool:
         """Persist one turn terminal, then start the next queued input.
 
         A plain completion carries its assistant message; an end completion
         carries the end call receipt (`extra`) and the validated end
         arguments as the output instead.
         """
-        interactive.close_turn(self, submission, self._turn_of(record),
-                               "completed", output=output,
-                               assistant_text=assistant_text, extra=extra)
-        interactive.pump(self)
+        completed = interactive.close_turn(
+            self, submission, self._turn_of(record), "completed", output=output,
+            assistant_text=assistant_text, extra=extra)
+        if completed:
+            interactive.pump(self)
+        return completed
 
     def fail_input(self, submission, record, code, *, interrupted=False) -> None:
         """Persist the failed terminal record and publish the failure.
@@ -533,6 +556,7 @@ class Session:
         if self.interactive:
             interactive.close_turn(self, submission, self._turn_of(record),
                                    "failed", code=code, interrupted=interrupted)
+            interactive.pump(self)
         elif self.kind in ("workflow", "loop"):
             terminal = {**record, "status": "failed", "code": code,
                         "failedAt": now()}
@@ -675,10 +699,13 @@ class Session:
         scan answer "nothing abandoned" and leave the stopped attempt pending
         forever.
         """
+        if self.interactive:
+            record = steer.canonical_record(self, record)
+            steer.publish(self, stopped)
         submission = self._submissions[record["requestId"]]
         submission.finish(self.result_view(stopped))
         submission.cancel()
-        if not await submission.join(stop_wait(record)):
+        if not await submission.join(stop_wait(self.effective_record(record))):
             self.record_stop_unknown()
         interactive.pump(self)
 

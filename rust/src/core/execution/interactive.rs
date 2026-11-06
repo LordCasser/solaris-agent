@@ -1,6 +1,6 @@
 //! interactive turn 推进:历史组装、模型轮次与工具批次的循环。
 //!
-//! 一个 turn 就是一条已接纳输入:每轮先恢复挂起的委派等待并消费内部
+//! 一个主 turn 沿用最初输入身份，后续 steer 在安全边界纳入同一 turn：每轮先恢复挂起的委派等待并消费内部
 //! 消息,再从一次固定 History 取得原始来源与已采用摘要的模型投影(0 号前缀
 //! 恰好一次),与当时有效工具 schema 冻结请求,必要时先阻塞摘要再派发 answer。
 //! 纯文本完成即收束 turn;工具批
@@ -34,7 +34,6 @@ pub(crate) async fn run_turn(
     submission: &Arc<Submission>,
     record: &Value,
 ) -> Result<()> {
-    let deadline = deadline_of(record);
     let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
     let system = delegation::specs_for(session, 0);
     let specs = request_specs(session.tools(), None, &system);
@@ -50,20 +49,12 @@ pub(crate) async fn run_turn(
             let record = record.clone();
             let turn = turn.clone();
             async move {
-                if !delegation::ready_to_finish(&session, &submission, &record, Target::Main, &turn)
-                    .await?
-                {
-                    delegation::commit_deferred(
-                        &session,
-                        Target::Main,
-                        &turn,
-                        &changes,
-                        &messages,
-                    )?;
+                let record = session.main_turn_record(&record);
+                if !main_ready_to_finish(&session, &submission, &record, &turn).await? {
+                    session.defer_main_end(&record, &changes, &messages)?;
                     return Ok(true);
                 }
-                session.complete_turn_with(&submission, &record, output, &changes, &messages)?;
-                Ok(false)
+                session.complete_turn_with(&submission, &record, output, &changes, &messages)
             }
             .boxed()
         }
@@ -78,14 +69,18 @@ pub(crate) async fn run_turn(
     // 上一个 turn 的残留形态先扫清:已收束 turn 下的未配对调用在复用对话前闭合。
     tool::close_stranded_closures(session, Target::Main)?;
     while !session.input_settled(&submission.request_id) {
-        delegation::before_round(session, submission, record, Target::Main, &turn).await?;
-        if session.input_settled(&submission.request_id) {
+        let effective = session.main_turn_record(record);
+        delegation::before_round(session, submission, &effective, Target::Main, &turn).await?;
+        if session.input_settled(&submission.request_id) || session.closing() {
             return Ok(());
         }
+        session.claim_steer(&submission.request_id)?;
+        let effective = session.main_turn_record(record);
+        let deadline = deadline_of(&effective);
         match round(
             session,
             submission,
-            record,
+            &effective,
             &specs,
             &batch,
             deadline.as_deref(),
@@ -97,6 +92,34 @@ pub(crate) async fn run_turn(
         }
     }
     Ok(())
+}
+
+/// 主完成门可在 child join 中被新 steer 唤醒；不改变 child/调查的共享就绪逻辑。
+/// 此处只发现 pending，end 回执由原同步完成/推迟批先配齐再 claim。
+async fn main_ready_to_finish(
+    session: &Session,
+    submission: &Submission,
+    record: &Value,
+    turn: &str,
+) -> Result<bool> {
+    let mut wake = session.wake_watch();
+    loop {
+        if session.closing() || session.input_settled(&submission.request_id) {
+            return Ok(true);
+        }
+        if session.has_main_steer(&submission.request_id)? {
+            return Ok(false);
+        }
+        let effective = session.main_turn_record(record);
+        tokio::select! {
+            ready = delegation::ready_to_finish(session, submission, &effective, Target::Main, turn) => {
+                return Ok(ready? && !session.has_main_steer(&submission.request_id)?);
+            }
+            changed = wake.changed() => {
+                if changed.is_err() { return Ok(true); }
+            }
+        }
+    }
 }
 
 /// 驱动一轮模型请求;turn 在本轮收束时返回非 `Continue`。
@@ -184,11 +207,16 @@ async fn after_result(
         .is_some_and(|calls| !calls.is_empty());
     if !has_calls {
         let text = stop_text(result).map_err(bounded)?;
-        if !delegation::ready_to_finish(session, submission, record, Target::Main, &turn).await? {
+        if !main_ready_to_finish(session, submission, record, &turn).await? {
+            session.claim_steer(&submission.request_id)?;
             return Ok(Flow::Continue);
         }
-        session.complete_turn(submission, &submission.request_id, &text)?;
-        return Ok(Flow::Settled);
+        let deferred = session.complete_turn(submission, &submission.request_id, &text)?;
+        return Ok(if deferred {
+            Flow::Continue
+        } else {
+            Flow::Settled
+        });
     }
     if specs.is_empty() {
         // 未声明工具却是工具批:这是执行链自己的判定,不是崩溃丢掉的结局,

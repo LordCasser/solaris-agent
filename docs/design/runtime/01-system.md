@@ -23,7 +23,7 @@
 
 generation 在 session 内直接处理唯一 submission；workflow 保存自己的流程检查点，按需创建调查 conversation；interactive 初始化一个主 conversation，持续接纳输入并执行 turn。loop 在同一 session 保存长期调度，每轮使用独立 submission 和 workflow 检查点。不定义通用 task、run、轮次实例、独立 step 或 Agent/Subagent。模型请求和工具调用保存具体回执与恢复位置，不再包一层通用执行对象。
 
-conversation 是上下文范围，turn 是它当前这轮处理，submission 是进入它的输入。三者不能互相代替：当前 interactive followUp 每次只接纳一条输入并启动一个 turn，后续排队输入在前一 turn 收尾后启动新 turn；steer/interrupt 将多输入纳入同一 turn 尚未实现。generation/workflow/loop 则不必有 conversation turn。loop 的每轮 submission 关联自己的 workflow 检查点，不自动复用上一轮 conversation 或历史。具体关系见第 5.1 节及[固定间隔 loop 架构](../service/03-channels.md#35-固定间隔-loop)。
+conversation 是上下文范围，turn 是它当前这轮处理，submission 是进入它的输入。三者不能互相代替：interactive followUp 每次只从队首启动一个新 turn；S5 steer 在主 step 边界将已接纳输入纳入当时的活动 turn，多条已纳入输入共享该 turn 的结果，阶段完成状态见[实施矩阵](../../implementation-matrix.md)。generation/workflow/loop 则不必有主 conversation turn。loop 的每轮 submission 关联自己的 workflow 检查点，不自动复用上一轮 conversation 或历史。具体关系见第 5.1 节及[固定间隔 loop 架构](../service/03-channels.md#35-固定间隔-loop)。
 
 委派创建的仍是普通 conversation，“子”只说明本次创建归属。workflow child 归流程的 submission 与稳定配置键，loop 中归本轮 submission；模型委派 child 归发起 turn 的工具 callRef。生命周期归属负责监督和停止，业务结果由创建方核验，访问材料另查权限。配置共享不共享上下文或授权。
 

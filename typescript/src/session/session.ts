@@ -32,6 +32,7 @@ import { runWorkflow } from '../core/execution/workflow/run.js';
 import { runLoop } from '../core/execution/loop/run.js';
 import { continueWorkflow } from './continuation.js';
 import { validateInput } from './input.js';
+import type { SubmitOptions } from './input.js';
 import { assertAdmissionBranch, branchForSubmit } from './branchAdmission.js';
 import { captureControlBranch, requireCurrentBranch } from './branchControl.js';
 import { InteractiveSession } from './interactive.js';
@@ -549,15 +550,19 @@ export class Session {
       commits the input, the first checkpoint and the schedule as one fact and
       runs the first round at once. Every later round is admitted by the
       service at its own fixed point, never by another external submit. */
-  async submit(requestId: string, content: string, options: { branchId?: string } = {}): Promise<Submission> {
+  async submit(requestId: string, content: string, options: SubmitOptions = {}): Promise<Submission> {
     const existing = this.submissions.get(requestId);
     if (existing !== undefined) {
       this.check('read');
       return existing;
     }
-    const branchId = branchForSubmit(this.channel.kind, this.journal.records, options);
+    if (!isJsonObject(options)) throw new ServiceError('invalid-input');
+    const mode = options.mode;
+    if (mode !== undefined && mode !== 'followUp' && mode !== 'steer') throw new ServiceError('invalid-input');
     const interactive = this.interactive;
-    if (interactive !== null) return interactive.submit(requestId, content, branchId);
+    if (mode === 'steer' && interactive === null) throw new ServiceError('unsupported-capability');
+    const branchId = branchForSubmit(this.channel.kind, this.journal.records, options);
+    if (interactive !== null) return interactive.submit(requestId, content, branchId, mode);
     if (this.submissions.size > 0) throw new ServiceError('input-limit', 409);
     validateInput(requestId, content);
     const loop = this.loop;

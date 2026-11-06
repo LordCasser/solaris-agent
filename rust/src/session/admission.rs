@@ -1,4 +1,4 @@
-//! 普通输入的唯一 session 接纳边界。
+//! 普通输入与 steer 的唯一 session 接纳边界。
 //!
 //! requestId 幂等、分支资格、容量判定、批次提交与句柄登记都在同一把
 //! `SessionState` 锁内完成。执行任务只在成功提交并释放锁后启动。
@@ -8,16 +8,18 @@ use std::sync::Arc;
 use super::handle::{Session, start, validate_input};
 use super::interactive::{admission, admission_on_branch, require_capacity};
 use super::r#loop as loop_session;
-use super::state::SessionState;
+use super::state::{OPEN_TURNS, SessionState, change, input_id};
 use super::submission::Submission;
 use super::{SessionKind, workflow};
 use crate::core::conversation::inbox::{self, TargetKind};
 use crate::errors::{Error, Result};
 use crate::records::timeline;
 
-/// 在最终提交锁内接纳普通输入。`branch_id == None` 表示捕获此刻的 current。
+/// 在最终提交锁内接纳输入。`branch_id == None` 表示捕获此刻的 current。
 ///
-/// 已登记的 requestId 按全 session 幂等优先于 branch/content 校验：命中与取
+/// `steer` 只改变新 interactive 输入的投递位置；开放主 turn 时登记为
+/// queued/next-step，空闲时沿普通 next-turn 接纳，不停止或另起执行。
+/// 已登记的 requestId 按全 session 幂等优先于 branch/content/kind 校验：命中与取
 /// 句柄在 state 锁内完成，释放锁后在交付前检查一次当前 `read`。原句柄及其
 /// 分支、正文不可变，所以旧 ID 不再重做分支、正文或 kind 校验；拒绝或无法
 /// 确认读取权时不返回句柄、不追加记录、不派发模型。
@@ -26,6 +28,7 @@ pub(crate) fn submit(
     request_id: &str,
     content: &str,
     branch_id: Option<&str>,
+    steer: bool,
 ) -> Result<Arc<Submission>> {
     let mut state = session.lock();
     if let Some(existing) = state.submissions.get(request_id).cloned() {
@@ -35,6 +38,9 @@ pub(crate) fn submit(
         return Ok(existing);
     }
 
+    if steer && state.kind != SessionKind::Interactive {
+        return Err(Error::new("unsupported-capability", 400));
+    }
     if matches!(state.kind, SessionKind::Generation | SessionKind::Loop) {
         if branch_id.is_some() {
             return Err(Error::new("unsupported-capability", 400));
@@ -65,7 +71,7 @@ pub(crate) fn submit(
         }
     }
     if state.kind == SessionKind::Interactive {
-        require_capacity(&state, session.channel())?;
+        require_capacity(&state, session.channel(), &[], 1)?;
     }
 
     let mut wakeup = true;
@@ -81,14 +87,25 @@ pub(crate) fn submit(
             accepted_branch.as_deref().ok_or_else(corrupt)?,
         )?,
         SessionKind::Interactive => {
-            let active = state.active.is_none();
+            let branch = accepted_branch.as_deref().ok_or_else(corrupt)?;
+            let next_step = steer && has_open_main_turn(&state, branch);
+            let active = if steer {
+                !next_step
+            } else {
+                state.active.is_none()
+            };
+            let target = if next_step {
+                TargetKind::NextStep
+            } else {
+                TargetKind::NextTurn
+            };
             let delivery = inbox::deliver(
-                TargetKind::NextTurn,
-                || accepted_branch.as_deref().ok_or_else(corrupt),
+                target,
+                || Ok(branch),
                 // create/execute 仍在各自原入口；提交锁内不调用宿主授权。
                 || Ok(()),
                 |branch| {
-                    let admitted = admission_on_branch(
+                    let mut admitted = admission_on_branch(
                         &state,
                         session.channel(),
                         request_id,
@@ -96,6 +113,12 @@ pub(crate) fn submit(
                         branch,
                         active,
                     )?;
+                    if next_step {
+                        // queued staging 只有原 input；不建 turn、不提前追加用户消息。
+                        admitted.record["delivery"] = "next-step".into();
+                        admitted.changes =
+                            vec![change(input_id(request_id), admitted.record.clone())];
+                    }
                     Ok((admitted.changes, admitted.record))
                 },
             )?;
@@ -121,8 +144,25 @@ pub(crate) fn submit(
     drop(state);
     if starting {
         start(session, &submission, request_id);
+    } else if record["status"] == "queued" && record["delivery"] == "next-step" {
+        // 只通知原完成/join 等待者复查；旧 ID 早已返回，内部 send 不受影响。
+        session.notify_waiters();
     }
     Ok(submission)
+}
+
+/// 只沿本 branch 的主 input 绑定判开放 turn，排除 child/调查。
+/// 冷重放不重建 `state.active`，running 与 blocked 都仍占住主 turn。
+fn has_open_main_turn(state: &SessionState, branch_id: &str) -> bool {
+    state.inputs.values().any(|input| {
+        input["branchId"] == branch_id
+            && input["turnId"]
+                .as_str()
+                .and_then(|turn| state.turns.get(turn))
+                .is_some_and(|turn| {
+                    OPEN_TURNS.contains(&turn["status"].as_str().unwrap_or_default())
+                })
+    })
 }
 
 /// 当前分支是在提交锁保护下读取的；显式目标只按 opaque ID 与 current 比较。

@@ -254,10 +254,8 @@ async def interrupt_and_send(session, *, request_id, content, turn_id=None,
         # input-limit 拒绝,且此前什么都没提交。
         return await session.submit(request_id=request_id, content=content,
                                     branch_id=target_branch)
-    if queue == "preserve":
-        # 容量按本批留下的队列判:discard 时整队同批丢弃,新输入就是唯一
-        # 占位者,拿旧队列去拒会在"队列已满但正是要清空"时误报。
-        interactive.require_queue_capacity(session)
+    interactive.require_queue_capacity(session,
+                                       discard_followups=queue == "discard")
     admission, admitted = interactive.stage_admission(session, request_id,
                                                      content, False)
     if target_branch is not None:
@@ -270,6 +268,10 @@ async def interrupt_and_send(session, *, request_id, content, turn_id=None,
     # 于是级联覆盖的只是决定之前排队的输入。
     batch = admission + stop_batch
     branch_control.require_current_branch(session, target_branch)
+    # Staging can call host time/output hooks that admit another steer.
+    # Judge the actual surviving queue again before committing either half.
+    interactive.require_queue_capacity(session,
+                                       discard_followups=queue == "discard")
     session.append(batch, point_kind="interactive-turn")
     # 句柄登记必须夹在"落盘"与"镜像"之间:晚于 append 才保住 `Session.submit` 的
     # "被拒写的批次不登记死句柄",早于 `_mirror_stop` 才让"批已落盘、镜像
