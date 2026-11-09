@@ -45,6 +45,7 @@ fn channel(initial_calls: Arc<AtomicUsize>, advance: Advance) -> Channel {
             end: Some(json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]})),
             ..Default::default()
         }],
+        progress: None,
         initial: Arc::new(move |content| {
             initial_calls.fetch_add(1, Ordering::SeqCst);
             Ok(json!({"body": content}))
@@ -978,6 +979,7 @@ async fn idempotency_validation_and_reentrant_authority_are_atomic() {
                     instructions: "probe".into(),
                     ..Default::default()
                 }],
+                progress: None,
                 initial: Arc::new(|_| Ok(json!({}))),
                 advance: save_then_finish(),
                 read_output: None,

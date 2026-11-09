@@ -166,6 +166,7 @@ function storedFields(record: AttemptRecord): readonly UsageField[] | undefined 
 function snapshotOf(attempts: readonly (readonly [string, unknown])[]): Map<string, unknown> {
   return new Map<string, unknown>([
     ['session', { sessionId: 's1', channel: 'ch', createdAt: NOW }],
+    ['input:req-1', { requestId: 'req-1', status: 'accepted' }],
     [`request:${REF}`, { model: 'a/m', wireModel: 'm', maxOutputTokens: 16, origin: 'generation', purpose: 'answer', owner: { submissionId: 'req-1' }, messages: [], frozenAt: NOW }],
     ...attempts,
   ]);

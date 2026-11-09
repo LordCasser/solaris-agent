@@ -61,9 +61,23 @@ class StopTests(unittest.IsolatedAsyncioTestCase):
                          ["cancelled"])
         self.assertEqual([value["status"] for value in self._values(changes, "input:r1")],
                          ["accepted", "cancelled"])
-        # 派发前已登记 attempt;迟到结果不得把它补成 succeeded。
+        # 派发前已登记 attempt;吞取消后的迟到结果不采用,原身份结算 stop-unknown。
         attempts = [change for change in changes if change["id"].startswith("attempt:")]
-        self.assertEqual([change["value"]["status"] for change in attempts], ["pending"])
+        self.assertEqual([change["value"]["status"] for change in attempts],
+                         ["pending", "failed"])
+        pending, failed = attempts
+        self.assertEqual(failed["id"], pending["id"])
+        for field in ("number", "startedAt"):
+            self.assertEqual(failed["value"][field], pending["value"][field])
+        self.assertEqual(failed["value"]["error"], {"code": "stop-unknown"})
+        self.assertIn("finishedAt", failed["value"])
+        for attempt in attempts:
+            for field in ("usage", "finalFields", "responseRef", "result"):
+                self.assertNotIn(field, attempt["value"])
+        requests = [change["value"] for change in changes
+                    if change["id"].startswith("request:")]
+        self.assertEqual(len(requests), 1)
+        self.assertNotIn("result", requests[0])
         self.assertTrue(protocol.cancelled)
         self.assertEqual(protocol.calls, 1)
 

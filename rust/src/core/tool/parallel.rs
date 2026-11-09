@@ -167,6 +167,7 @@ async fn run_group(
         }
         let context =
             dispatch::tool_context(session, batch.target, batch.turn, record, call, value);
+        let _activity = session.track_tool(call["callRef"].as_str().unwrap_or_default());
         Ok(Some((definition.execute)(context).await))
     });
     let outcomes: Vec<Result<Option<Result<Value>>>> = tokio::select! {

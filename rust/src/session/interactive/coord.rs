@@ -39,6 +39,12 @@ impl Session {
     /// (判据见 [`keeps_queue`]),而只有恢复路径知道自己是哪一种。
     /// 成功提交前同锁 claim 有效 steer 时返回 true，调用方继续原 turn；end
     /// 回执先于 steer 用户消息分配物理位置。false 表示已闭合或已失效。
+    ///
+    /// `response` 是调用方实际采用的那份协议结果与最终派发的 request 引用,
+    /// 只用于普通文本完成:最终 effective 终态仍是 completed 时,引用写进
+    /// turn 的私有字段,assistant 消息在同一批里带上完整正文、blocks 与引用。
+    /// 停止决定先行、被 claim 推迟或收尾成 failed/cancelled 时不写引用,消息
+    /// 也只保留原正文形状;provider 自报的同名字段从不进入这里。
     pub(crate) fn close_turn(
         &self,
         submission: &Submission,
@@ -48,6 +54,7 @@ impl Session {
         output: Option<Value>,
         code: Option<&str>,
         assistant: Option<&str>,
+        response: Option<(&Value, &str)>,
         extra_changes: &[Value],
         extra_messages: &[Value],
         finalize: Finalize,
@@ -88,6 +95,12 @@ impl Session {
             terminal["deadlineAt"] = deadline.clone();
         }
         let status = terminal["status"].as_str().unwrap_or_default().to_owned();
+        // 只有这次收尾自己仍然是 completed 才消费引用:被停止决定改写成
+        // cancelled 的终态保持原形状,不借相等正文认领来源。
+        let response = response.filter(|_| status == "completed");
+        if let Some((_, reference)) = response {
+            terminal["responseRef"] = json!(reference);
+        }
         let mut changes = vec![change(turn_id(turn), terminal.clone())];
         changes.extend_from_slice(extra_changes);
         let mut messages = extra_messages.to_vec();
@@ -123,7 +136,12 @@ impl Session {
             );
         }
         if let Some(text) = assistant {
-            messages.push(json!({"role": "assistant", "content": text}));
+            let mut message = json!({"role": "assistant", "content": text});
+            if let Some((result, reference)) = response {
+                message["blocks"] = result["blocks"].clone();
+                message["responseRef"] = json!(reference);
+            }
+            messages.push(message);
         }
         super::super::steer::stage(&state, turn, &claim, &mut changes, messages)?;
         discarded.extend(claim.discarded);
@@ -171,6 +189,7 @@ impl Session {
             None,
             Some(code),
             None,
+            None,
             &[],
             &[],
             finalize,
@@ -187,11 +206,16 @@ impl Session {
     }
 
     /// 以成功收尾一个 turn:assistant 消息与终态同批入史,随后启动队首。
+    ///
+    /// `response` 是调用方这一次实际采用的协议结果与最终派发的 request 引用;
+    /// 完成门在锁内复查后仍然完成时,终态带私有引用、assistant 消息带完整
+    /// 正文与 blocks。被 claim 推迟或停止决定先行时不写引用。
     pub(crate) fn complete_turn(
         self: &Arc<Self>,
         submission: &Submission,
         request_id: &str,
         text: &str,
+        response: Option<(&Value, &str)>,
     ) -> Result<bool> {
         let turn = self.turn_of(request_id)?;
         let deferred = self.close_turn(
@@ -202,6 +226,7 @@ impl Session {
             Some(json!(text)),
             None,
             Some(text),
+            response,
             &[],
             &[],
             // 成功是服务自己作出的判定:队列留给随后的提升。
@@ -231,6 +256,8 @@ impl Session {
             "completed",
             Some(output),
             None,
+            None,
+            // end 的结构化候选不是模型正文,不携带任何响应引用。
             None,
             extra_changes,
             extra_messages,

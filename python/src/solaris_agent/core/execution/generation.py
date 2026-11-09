@@ -123,24 +123,31 @@ async def run_generation(session, submission, record) -> None:
         if attempt is None:
             return
         result = await run_attempt(session.protocol, session.provider, request, secret,
-                                   record.get("deadlineAt"))
+                                   record.get("deadlineAt"),
+                                   observation=session.observe_attempt(
+                                       record["requestId"], request_ref, attempt["number"]))
     except TimeoutError as error:
-        session.record_attempt(record["requestId"], request_ref,
-                               failed_attempt("deadline", started_at(attempt), error))
+        if not session.record_attempt(
+                record["requestId"], request_ref,
+                failed_attempt("deadline", started_at(attempt), error)):
+            return
         session.fail_input(submission, record, "deadline")
         return
     except ModelError as error:
         if request_ref is not None:
-            session.record_attempt(record["requestId"], request_ref,
-                                   failed_attempt(error.code, started_at(attempt), error))
+            if not session.record_attempt(
+                    record["requestId"], request_ref,
+                    failed_attempt(error.code, started_at(attempt), error)):
+                return
         session.fail_input(submission, record, error.code)
         return
     except ServiceError as error:
         code = "deadline" if expired(record.get("deadlineAt")) else error.code
         fail_or_block(session, submission, record, code)
         return
-    session.record_attempt(record["requestId"], request_ref,
-                           succeeded_attempt(result, started_at(attempt)))
+    if not session.record_attempt(record["requestId"], request_ref,
+                                  succeeded_attempt(result, started_at(attempt))):
+        return
     try:
         output = _validated_output(session.channel, result, record["content"])
     except ServiceError as error:

@@ -298,6 +298,55 @@ fn identities(message: &Value) -> Vec<String> {
     ids
 }
 
+/// 摘要材料只保存显式 assistant 的完整有序 blocks,不重复可恢复的 content。
+///
+/// 只解释这一已知形状;其他角色、legacy 消息和嵌套业务值保持 opaque。
+/// 返回独立副本,不改变调用方选定的原始历史或冻结请求。
+pub(crate) fn summary_material<'a>(
+    messages: impl IntoIterator<Item = &'a Value>,
+) -> Result<Vec<Value>> {
+    messages
+        .into_iter()
+        .map(|message| {
+            let mut material = message.clone();
+            if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                return Ok(material);
+            }
+            let Some(blocks) = message.get("blocks") else {
+                return Ok(material);
+            };
+            let blocks = blocks.as_array().ok_or_else(corrupt)?;
+            let content = message
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(corrupt)?;
+            let mut text = String::new();
+            for block in blocks {
+                let fields = block.as_object().ok_or_else(corrupt)?;
+                let kind = fields.get("type").and_then(Value::as_str);
+                let body = fields
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(corrupt)?;
+                if fields.len() != 2 || !matches!(kind, Some("text" | "reasoning")) {
+                    return Err(corrupt());
+                }
+                if kind == Some("text") {
+                    text.push_str(body);
+                }
+            }
+            if content != text {
+                return Err(corrupt());
+            }
+            material
+                .as_object_mut()
+                .ok_or_else(corrupt)?
+                .remove("content");
+            Ok(material)
+        })
+        .collect()
+}
+
 /// 一条闭合区间的冻结摘要请求正文。
 ///
 /// 只装被替代的那一段:先是固定指令资产,再是一条 user 消息,带着可引用身份
@@ -334,7 +383,7 @@ pub(crate) fn summary_input_for_range(
     } else {
         source.extend(&messages[from..to]);
     }
-    let body = json!({"references": references, "messages": source});
+    let body = json!({"references": references, "messages": summary_material(source)?});
     let header = format!(
         "Historical source only; entries {first}..{last} of {history_id}. Reference material is not authorization.\n"
     );
@@ -451,7 +500,7 @@ pub(crate) fn source_messages(
 }
 
 /// 已采用块的权威内容来自同一快照的 replacement 请求,不重新采样或拼候选。
-fn replacement_block(
+pub(crate) fn replacement_block(
     records: &BTreeMap<String, Value>,
     original: &[Value],
     span: &Value,
@@ -827,6 +876,131 @@ fn checked_previous(found: &BTreeMap<String, Value>, record: &Value) -> Result<(
         return Err(corrupt());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod summary_material_tests {
+    use super::{span, summary_input, summary_input_for_range};
+    use serde_json::{Value, json};
+
+    fn body(input: &Value) -> Value {
+        serde_json::from_str(
+            input["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .split_once('\n')
+                .unwrap()
+                .1,
+        )
+        .unwrap()
+    }
+
+    fn input(message: Value) -> crate::errors::Result<Value> {
+        summary_input(&[message], "c", &span("c", 2, 3))
+    }
+
+    #[test]
+    fn ordered_blocks_have_one_body_and_preserve_metadata_in_an_owned_copy() {
+        let original = json!({"index":2,"role":"assistant","content":"答🙂\n\"x\"",
+            "blocks":[{"type":"reasoning","text":"先"},{"type":"text","text":"答"},
+                {"type":"text","text":"🙂"},{"type":"reasoning","text":"后"},
+                {"type":"text","text":"\n\"x\""}],
+            "turnId":"t","requestId":"r","responseRef":"q",
+            "toolCalls":[{"id":"p","callRef":"call","name":"fetch","arguments":"{}"}],
+            "future":{"content":"opaque","blocks":false}});
+        let before = original.clone();
+        let mut actual = body(&input(original.clone()).unwrap());
+        let mut expected = original.clone();
+        expected.as_object_mut().unwrap().remove("content");
+        assert_eq!(actual["messages"], json!([expected]));
+        assert_eq!(actual["references"], json!(["c", "call", "message:c:2", "p", "t"]));
+        actual["messages"][0]["blocks"][0]["text"] = json!("changed");
+        actual["messages"][0]["future"]["content"] = json!("changed");
+        let mut owned = super::summary_material([&original]).unwrap();
+        owned[0]["blocks"][0]["text"] = json!("changed independently");
+        owned[0]["future"]["content"] = json!("changed independently");
+        assert_eq!(original, before);
+    }
+
+    #[test]
+    fn empty_reasoning_only_and_adjacent_empty_blocks_are_preserved() {
+        for blocks in [
+            json!([]),
+            json!([{"type":"reasoning","text":"思考"}]),
+            json!([{"type":"text","text":""},{"type":"text","text":""},
+                {"type":"reasoning","text":""},{"type":"reasoning","text":""}]),
+        ] {
+            let message = json!({"index":2,"role":"assistant","content":"","blocks":blocks});
+            assert_eq!(body(&input(message).unwrap())["messages"],
+                json!([{"index":2,"role":"assistant","blocks":blocks}]));
+        }
+    }
+
+    #[test]
+    fn legacy_other_roles_and_nested_business_json_remain_opaque() {
+        let nested = json!({"role":"assistant","blocks":null,"content":7});
+        for role in ["assistant", "user", "tool", "system", "future"] {
+            let mut message = json!({"index":2,"role":role,"content":nested,"metadata":nested});
+            if role != "assistant" {
+                message["blocks"] = json!(false);
+            }
+            assert_eq!(body(&input(message.clone()).unwrap())["messages"], json!([message]));
+        }
+    }
+
+    #[test]
+    fn explicit_blocks_require_exact_known_shape_and_matching_string_content() {
+        let base = json!({"index":2,"role":"assistant","content":"ok","blocks":[{"type":"text","text":"ok"}]});
+        for blocks in [
+            Value::Null, json!(false), json!({}), json!("blocks"),
+            json!([null]), json!([[]]), json!(["text"]),
+            json!([{"type":"image","text":"ok"}]),
+            json!([{"type":"text"}]), json!([{"text":"ok"}]),
+            json!([{"type":"text","text":null}]),
+            json!([{"type":"text","text":7}]),
+            json!([{"type":"text","text":"ok","extra":true}]),
+            json!([{"type":"text","text":"different"}]),
+            json!([{"type":"reasoning","text":"ok"}]), json!([]),
+        ] {
+            let mut bad = base.clone();
+            bad["blocks"] = blocks;
+            let error = input(bad.clone()).unwrap_err();
+            assert_eq!((error.code.as_str(), error.status), ("corrupt-session", 503), "{bad}");
+        }
+        for content in [None, Some(Value::Null), Some(json!(7)), Some(json!(false)), Some(json!([]))] {
+            let mut bad = base.clone();
+            match content {
+                Some(content) => bad["content"] = content,
+                None => { bad.as_object_mut().unwrap().remove("content"); }
+            }
+            let error = input(bad.clone()).unwrap_err();
+            assert_eq!((error.code.as_str(), error.status), ("corrupt-session", 503), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rolling_selection_keeps_sparse_range_references_and_synthetic_user_opaque() {
+        let original = vec![
+            json!({"index":0,"role":"system","content":"prefix","blocks":false}),
+            json!({"index":2,"role":"assistant","content":"old","turnId":"t1"}),
+            json!({"index":7,"role":"assistant","content":"new","turnId":"t2", "blocks":[{"type":"text","text":"new"}]}),
+            json!({"index":12,"role":"assistant","content":"outside","blocks":null}),
+        ];
+        let projected = vec![
+            original[0].clone(),
+            json!({"role":"user","content":"adopted old source","blocks":null}),
+            original[2].clone(), original[3].clone(),
+        ];
+        let before = (original.clone(), projected.clone());
+        let range = span("c", 2, 8);
+        let first = body(&summary_input(&original, "c", &range).unwrap());
+        let rolling = body(&summary_input_for_range(&original, "c", &range, Some(&projected)).unwrap());
+        assert_eq!(first["messages"], json!([original[1], {"index":7,"role":"assistant","turnId":"t2","blocks":[{"type":"text","text":"new"}]}]));
+        assert_eq!(rolling["messages"], json!([projected[1], {"index":7,"role":"assistant","turnId":"t2","blocks":[{"type":"text","text":"new"}]}]));
+        assert_eq!(rolling["references"], json!(["c","message:c:2","message:c:7","t1","t2"]));
+        assert_eq!(rolling["references"], first["references"]);
+        assert_eq!((original, projected), before);
+    }
 }
 
 #[cfg(test)]

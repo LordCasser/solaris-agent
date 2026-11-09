@@ -13,6 +13,49 @@ P1 第二批回归测试(见 `test_p1b.py`,18 项,对应 F5/F6 review 九项):�
 
 **文件**
 
+- `test_session_watch_inputs.py`：15项／15子例原input状态观察，真实generation、workflow／loop的已提交progress与同组terminal result，queued／shared steer／discarded、固定旧branch和旧轮、blocked不关流；内部cache/candidate不造progress，JSON bool与number身份、逐event当前材料read和撤权、注册授权重入、32含result组、aclose／close退出。父代混合watch43项／71子例与独立15项及原公开同／异参probe修后通过。多callRef共享preparedRef只保一份raw与一份decoded对象，530KiB单体或两个不同大ref仍在首snapshot前拒绝，已关闭材料预算finding；消息／delta／preview另项。
+
+- `test_session_watch_tools.py`：18项混合activity→tool交付，真实主/child/workflow/loop原seq/CID与同组runtime、初始首插序/后续changed IDs、逐项双metadata授权与close/aclose/overflow重入、32含当前组的预算及空组/末项立即释放、额外409和取消退出、后项坏字段惰性失败、单次恢复与正文/附件/参数序列化零调用、真实拒写零通知与冷开零执行。旧活动综合夹具同步按type核tool真实范围后，父代六目标99项／164子例通过；独立复核46项／116子例及工具组中途溢出探针通过，已接受此项。
+
+- `test_tool_event_projection.py`：18组纯惰性metadata，原序/通知去重、main历史/child/恢复旧CID/loop原轮、共享配对和实际活性状态、UTF-8摘要与引用标记null、原时间/缺失null、已知坏值及逐项惰性错误；阻断JSON解析/序列化、正文clone、附件/参数prepare和时钟，facts值输出仍验证完整JSON。父代与五个相邻目标合计85项／162子例通过；尚未代表Session.watch发送工具项。
+
+- `test_response_cache_producer.py`：8组实际 WorkflowContext.request 原采样ref→同批 canonical/attempt/cache→activity公开ref/完整response，workflow/loop两轮、300KB Unicode单附件、旧A3排A4/B→C原ref继承与新key、冷命中零采样、原模型read三态、late cancel/close/revoke、bodyfail/真实Journal cap、clock重入及逆序不同key latest合并；受控protocol，不代表外部provider联调。
+- `test_response_cache_codec.py`：14组真实 Journal 显式 workflow.requests 引用，覆盖原 input／loop round、反序同批、精确 A3/A4／兄弟／嵌套 continuation 同 key 全 metadata、300KB 单正文、不可变逻辑版本、查询／引用追加零正文 I/O、完整损坏尾不修与正文失败小批收尾；实际 WorkflowContext.request 引用生产另项验收。
+- `test_response_json_identity.py`：4组真实 Journal 复现并阻止显式冻结 metadata 将 boolean 与 number 混同；四个方向、递归数组／对象、冷开完整行／无换行尾行损坏拒绝、整批 I/O 前零发布与字节不变；JSON 数值1/1.0同义、无引用与业务 JSON opaque 保持。对应新反例另项验收，不用早先 codec review 代替。
+- `test_checkpoint_input_ref.py`：9组纯绑定与真实 Context/Session/Journal 验证直接成功缓存的 checkpoint 当前 inputRef、原采用同批、cache-hit/save/cold 零回填与 progress 次数、loop 轮隔离、精确旧 head／嵌套续行只重绑定 metadata，以及拒权／重入／拒写／cancel／close／invocation 迟到结果零采用。缓存逻辑含实际 status/text/responseRef，物理省 text 并核原 request/attempt 同批；单份正文及精确继承由独立 codec 与实际 producer 测试共同验证。
+- `test_session_response.py`：公开原响应的固定全物理快照、原 model/current sources 双重复核；显式冻结引用的非法来源写入整批拒绝，旧无引用表示继续验证缺来源／损坏来源与无 result 的错误优先及读取零写入；真实各执行载体与 activity ref、summary 仅 range、replacement 完整原窗口和滚动未来来源隔离、ask 挂起 helper/完整结果、preparedRef 授权先于 IO、旧分支/loop/恢复 CID、冷开无目录依赖、重入与最终撤权/关闭，读取零执行和写入。
+- `test_summary_material.py`：摘要选区后的独立单份正文投影、完整有序 blocks／身份／未知 metadata 保留、已知正文矛盾拒绝、旧消息与其他角色保持；首轮／滚动使用同一规则，真实6000窗口派发、wire估值、summary／replacement原来源授权和冷读零 I/O。
+- `test_response_main_plain.py`：普通主回答只在原最终 completed 门内消费实际采用的 responseRef；turn／assistant 同批、完整有序 blocks 独立副本、300K 正文单份存储、下一冻结历史／wire 与冷热读取、共享 steer／child join 推迟及停止／关闭／期限优先、length 和无引用旧路径；真实 compaction 的 replacement 引用已纳入原6000窗口的集成验收。
+- `test_response_terminal_codec.py`：真实 Journal 对显式主 completed turn 的 responseRef 校验原 request／owner／main 来源／stop 与完整 output，仅省物理 output；inline／300K 正文、同批反序／跨批、冷热／版本／零查询 I/O、整批拒绝先于正文 I/O、完整坏尾不截断及无引用旧值保持；原主回答生产者的完整集成见 `test_response_main_plain.py`。
+- `test_response_message_codec.py`：真实 Journal 的显式 assistant responseRef，原 CID/turn/input 绑定、canonical 正文单份、同批反序与跨批、冷开/原版本/副本及 query 零 IO；非法身份与物理残留正文整批拒绝，旧无引用消息保持原样。仅验 storage，不代表生产者接线。
+- `test_response_payload_codec.py`：真实 Journal 的显式冻结 assistant 引用去重、同批反序／跨批／旧版本、跨 turn 与 ask 目标原身份、完整尾损坏和零查询附件 I/O；真实 300k bytes 工具响应进入下一 request 后，wire／预算／冷读完整且物理行保持原上限。
+- `test_response_correction_child.py`：真实 parent→child 的缺 end 纠正保留 child 原 CID／turn、实际 responseRef 与独立有序 blocks；正文和 FEEDBACK 同批，下一 wire、工具配对、物理省略与冷读一致；无 ref 保旧，length、拒绝采用及原 invocation 撤销／停止后迟到结果不写纠正。
+- `test_response_correction_workflow.py`：真实 workflow／loop 的缺 end 纠正保留原 responseRef 和独立有序 blocks，FEEDBACK 仍为原同批 runtime user 消息；下一 wire、冷开与公开 response 一致，length、拒绝采用、撤销／停止不写迟到纠正，无 ref 不猜来源。
+- `test_tool_response_message.py`：真实主 turn／workflow／loop／child 的工具声明保存原正文、有序 blocks 与显式 ref，下一协议 payload 和冷读保持；物理只省正文、S6 占位同批、取消/关闭/拒写零后组派发，无 ref 不反查；300k 字符 standalone end 只存一个 canonical 附件。大 frozen history request 的嵌套去重另项。
+- `test_round_response_handoff.py`：真实主 turn／调查 handle 收到原已采用结果与最终 replacement ref，保留协议字段且不污染原事件；未采用的迟到配对不认领引用，关闭／invocation 撤销不交付。仅内部 round 交接，不代表消息、终态或缓存生产者已接线。
+- `test_response_view.py`：原 request.result 的纯完整响应投影；真实采用快照、归属与 canonical 内容损坏、缺失结果404、独立 blocks 及不读取预算/attempt/历史正文。
+- `test_ask_material_snapshot.py`：ask 原批保存目标 HistorySnapshot 的 branch/head/until/key/CID；覆盖真实主轮、调查与 loop 挂起时无未来回执的目标证明、重入与镜像隔离、冷开/恢复、旧 ask 不回填及滚动摘要原 producer。
+- `test_response_adoption.py`：原 request 完整 result、成功 attempt 与 direct 缓存同批采用；覆盖真实各入口、业务拒绝后保留协议结果、正文故障无重采样、Journal 拒写保留观测及停止/invocation 资格。
+- `test_request_material_snapshot.py`：conversation answer 冻结实际 HistorySnapshot 私有来源边界；覆盖四类入口、重入与原 CID、冷开/恢复、摘要重试及滚动复制、wire/预算隔离和超限拒写原子性。
+- `test_attempt_response_blocks.py`：完整 result 的有序 text/reasoning blocks 校验、缺省构造、result/成功 attempt 副本隔离，以及非法结果计量 cause 和协作停止回归（8 项）。
+- `test_session_context.py`：真实 activity requestRef→Session.context 的四kind数值预算、usage与估值分离、无attempt及不解析attempt；已知/未知read拒绝顺序、最终撤权/Unknown/公开close/主体变化、重入append/rewind/newinput仍固定快照；缺省/null/partial预算未知与输出回退、非法safeinteger/输出不一致/归属闭包损坏；sharedturn/child/ask、恢复换根、loop旧轮与压缩source/summary/replacement各原依据；新目录/工具移除及cold旧basis保持、sealed estimator/材料/凭证/业务/时钟/recover/写入零调用。
+
+- `test_request_budget_snapshot.py`：原 request 私有 contextBudget 的已知/未知窗口、实际输出上限、Unicode/messages/tools 估值与宿主修改隔离；真实 generation/workflow direct/interactive/loop 原批保存且协议 payload 不含预算/日志不含凭证；真实压缩 source标记/summary/replacement分别保留或重估预算，原source不变；Journal真实超行拒写零request/派发、缺旧预算冷开不补写也不借新目录。只验证预算writer，不代表公开context读取交付。
+
+- `test_progress_save.py`：真实 workflow/loop 显式 save 的 prospective saved 与业务投影同批保存、私有字段剔除及输入/返回值独立副本、falsey details、finish沿用最新details；nested save、request缓存/候选/结果clone/最终时钟重入使外层过时保存零采用，无关request/attempt提交不误拒；finish/cancel/close/新在途调查/原期限门、非法/异步/普通异常/ServiceError及真实Journal超行拒写后小值重试；loop旧轮find/list、continuation继承、冷开/恢复准备不重算及恢复后的新合法save求值。
+- `test_progress_initial.py`：已接受 initial progress 的真实 workflow/loop 同批写入、checkpoint/结果独立副本与私有字段剔除、null/false/0及未声明、非法/异步/非JSON回调零接纳、真实Journal超行拒写后重试、loop每轮重置/旧find保留、initial与save各求值一次而request/候选/finish/continuation不重投影、冷恢复不回调、同ID/rewind/schedule取消和嵌套fire重入。
+- `test_loop_admission_reentry.py`：已接受 loop 初始输入最终名额复查；initial/progress回调同步接纳不同ID后只保内层input/checkpoint/schedule且后轮沿内层正文，同ID重入优先按当前read三态复用内层句柄，外层零附加提交/派发。
+- `test_session_list_inputs.py`：真实公开 list_inputs 的逆 ID 物理接纳原序、同批原序、205 个输入的1/50/200分页、全分支/loop、queued/steer共享/cancel/discarded、canonical token 形状/身份/位置/未来上界拒绝、跨追加/rewind/cold固定集合与原historyHead/旧轮progress；当前实际驱动按页重取、首回调前准备整页、仅本页材料资格、falsey详情/来源缺失/撤权/Unknown/最终主体/close、reentry及冷开零业务/派发/写入。samebatch和progress历史使用原合法批次reader fixture。
+- `test_session_find_input.py`：真实公开 find_input；generation accepted/generating/同步 validating/业务失败与协议成功分离、queued/steer claim/共享结果/cancel/discarded、原终态 historyHead 配套 messages 与 old A/current B、cold blocked/原版本、原 checkpoint/loop 旧轮/continuation、falsey progress 与 error.details 材料、source-only/来源缺失和当前 registry 变化、末次拒绝/Unknown/主体/关闭及回调重入保持固定版本、读取零业务回调/派发/日志。进度历史由合法 checkpoint reader fixture 建立，不证明 progress writer 已实现。
+- `test_session_tool_value.py`：公开 Session 原工具值 UTF-8 分片；内联 null/false/嵌套 Unicode、9KB 参数/70KB preparedRef 和大 evidence 连续还原并对齐 factref 内容地址；字符起止/EOF/预算/缺值与跨 scope 错误、原分支/loop/continuation 固定范围、原来源与 source-only 拒绝零附件 I/O、末次撤权/Unknown/主体/关闭零交付、artifact 缺失/digest/bytes/UTF-8/JSON 损坏、artifact/observe/ask 闭包撤权及冷开零派发/零写入。
+- `test_session_usage.py`：真实公开 usage 的固定物理提交、两次当前读取授权、原 owner 与恢复调查树、共享 turn、loop、rewind 和冷开零派发。
+- `test_direct_attempt_accounting.py`：直接 workflow 请求因截断或非法工具完成被业务拒绝时，原协议成功 attempt 及计量仍保存，无效正文不缓存，有效正文与缓存仍同批。
+- `test_stopped_attempt_usage.py`：真实 usage 事件在及时取消、close、期限、并发兄弟、ask 与第二编号摘要 attempt 中保留；三条原写点真实拒写后保留观测，重试封存且迟到事件不能覆盖，关闭不推进业务终态。
+- `test_session_watch_activity.py`：10组／28子例真实Session已提交活动观察，初始注册与授权重入期间多seq/runtime冻结，32项含initial/inflight预算，逐项双read及撤权／Unknown／主体／关闭，单推进者和独立aclose／pending取消，close早于业务join清除终态缓冲；真实非正文cap／body／fsync／faulted零通知、观察故障不影响业务、无订阅者零runtime捕获。old A/current B、真实CID恢复／loop换轮不重绑，订阅下direct/cache成功和cold零执行；input/tool/delta后项。父代与相邻7套件127项／186子例通过；独立四目标47项／59子例、2探针／12子例通过，已接受此活动观察单项。
+- `test_watch_preview.py`：11项真实预览增量——generation delta 事件（无 conversation/turn 显式 null、reasoning 块序与 attempt 内序号、成功批显式携 partials 且终态清空、完成后读取与冷开为空）、input delta 与 partial 清除（message 先于清除 snapshot、采纳后保留窗口对 input watch 可见）、delta 合并规则（缺 blockIndex 连续同 kind 合并、切换 kind 开新块、显式 blockIndex 校验、非法已知字段按 invalid-stream 失败、opaque 不展示）与迟到流不复活已冻结/已丢弃句柄、活动事件携带真实 partials 且 steer claim 同批失效候选后新请求从 1 重计序、排队未纳入输入不获运行中预览、并行 child 交错保持块身份且不进 input watch、summary 重试失败即弃并重新计序、取消清除与保留窗口一（消费退出未结算）重连、已采用未写消息保留窗口二重连（主 conversation 不混 child 草稿）、pending ask 原 model/producer 材料授权与 end 来源撤权拒交付、32 条额度计 delta 且 1MiB 正文预算一次结束不阻塞业务、逐项撤权/Unknown/主体变化。
+- `test_activity_projection.py`：固定记录与本地摘要的纯活动行、当前 turn 唯一计数、程序调查引用、恢复旧生命周期身份、精确 conversation scope，以及预览绑定原 attempt/owner 身份（保留资格归持有进程，投影不再要求 pending/running/active）。
+- `test_tool_activity_liveness.py`：真实串行／并行与系统协调调用的本地原 callRef 登记、同步重入、错误与取消清理、吞取消等待保持、恢复续等和冷开为空；不替代公开 activity 授权验收。
+
 - `__init__.py`:包入口,暂无实现。
 - `fakes.py`:共享测试替身——fake protocol(即时结果/错误,`texts` 支持按调用次序出文)、pending protocol(可挂起、可吞掉取消以模拟迟到结果)、provider 声明、principal 与标准 channel 装配(`make_server` 与 interactive 的 `make_interactive_server`,可替换 authorize、limits 与 sampling)。
 - `test_parallel_investigations.py`:S7 同 key 在途唯一及不同 key 的 workflow/loop K2/K4 模型/工具重叠、逆序完成、独立身份与额度；完成缓存当前来源复核、创建/候选真实 Journal 拒写、时钟重入保留兄弟候选。
@@ -22,7 +65,7 @@ P1 第二批回归测试(见 `test_p1b.py`,18 项,对应 F5/F6 review 九项):�
 - `test_skeleton.py`:冒烟测试,断言 `import solaris_agent` 成功。
 - `test_generation.py`:generation 最小闭环端到端测试(注入 fake protocol,`unittest.IsolatedAsyncioTestCase`);含 attempt 写键形态断言(两次写入同为 `attempt:<ref>:1`,与记录 `number` 一致)。
 - `test_recovery.py`:持久化与恢复端到端测试(手写 JSONL 构造恢复现场,`unittest.IsolatedAsyncioTestCase`);含编号 attempt 键重开后可读(按最后一个 `:` 切 ref 与 ordinal,经 snapshot/usage 读出同一尝试);重开后冻结请求的两轴归属(`origin`/`purpose`)与 `owner` 仍原样可读、usage 两维分组照常分区。
-- `test_cancel.py`:错误与停止端到端测试——cancel 与停止优先、期限(派发前与等待期)、blocked 授权、close 收尾。
+- `test_cancel.py`:错误与停止端到端测试——cancel 与停止优先、吞取消后原 attempt 同身份结算 stop-unknown 且不采用迟到 result/responseRef、不补造 usage/finalFields、期限(派发前与等待期)、blocked 授权、close 收尾。
 - `test_interactive.py`:interactive 端到端测试(F4)——两轮对话 payload 历史(第二轮含第一轮 assistant、前缀恰好一次)、首建批次含 conversation+前缀、followUp 排队 FIFO(input:r2 状态序列 queued→accepted→completed,turn 时序保序)、messages 物理下标分页与 turn 身份、cancel 关闭活动 turn 并同批 discarded 排队输入(新输入仍可接纳并沿用历史)、turn 失败同因丢弃队列、blocked 头保留队列、声明 `maxQueuedInputs` 的 queue-full 429、重启后 recover 以 result-unknown 关闭被打断 turn 并丢弃队列、generation 读 messages 拒绝 unsupported-capability、interactive channel 声明校验。
 - `test_queue_expiry.py`:interactive 队列期限恢复回归——从真实 queued 接纳和 preserve-stop 日志截断恢复,验证全部过期项以 discarded/deadline 收束 waiter 且不建 turn/消息、不派模型,过期前缀后按原期限启动有效项,blocked turn 仍挡住过期队列。
 - `test_s1.py`:S1 入口测试(6 项)——①`cancel(turn_id=...)` 走同一停止批(同一批里有 `stop`(点名该 turn 的 requestId)、turn cancelled 终态与排队输入 discarded,`Submission.wait()` 与协议调用数同步);②已终结 turn 的重试只读返回原终态、日志零新增且不波及之后的 turn;③未知 turnId 与委派 child 的 turn(同在 turns 表但无主对话绑定输入)同报 `nothing-to-cancel` 409、不写记录、主 turn 保持 running;④空闲 session 的 `when_idle()` 立即返回且日志零新增;⑤在途 turn 期间发起的等待在取消收尾(provider 吞掉取消)后返回、不提前返回、迟到结果不改写停止决定;⑥只剩 blocked 检查点这类无任务在跑的持久事实时返回而非重数到死循环。
@@ -57,6 +100,8 @@ P1 第二批回归测试(见 `test_p1b.py`,18 项,对应 F5/F6 review 九项):�
 - `test_rewind_id.py`:rewind operationId 共同格式回归(2 项,复用 timeline_commands/rewind_authority 装配与真实 submit→完成→safe_points→rewind)——1/120/121/128 字符保留原 ID 和单批四记录回执,129/空串/非法首字符/斜线/空格/Unicode/换行及普通非字符串均 invalid-request-id/400 且零日志/head/回执/派发;已提交 128 字符 ID 的同参重试仍受当前 rewind 与目标原工具 read 三态约束,冷重开返回原回执且不切换后来 current,换 point/expectedHead 保持冲突。旧 120 上限下 121/128 成功子例与 128 重试用例在首次 rewind 失败,非法值子例原已通过;旧 timeline 参数测试的超长坏值同步为 129。
 - `test_safe_point_pages.py`:固定安全点分页(2 项)——复用 History snapshot 的固定 branch/head/until、字符串种类 token、后追加/切换/冷开不滑动、显式 branch/session/种类绑定错误、当前 read 每页复核与耗尽 null;busy/closing 仍列旧点的断言在原 `test_timeline_commands.py`,rewind 继续忙拒。
 - `test_timeline_business.py`:S3 真实业务接线(5 项)——create/submit 同批 root+前缀与合格主 turn 点、queued/停止后辅助结算不虚造点、request/attempt/tool 每批一个 node、workflow 只有显式 save 且相关工作收尾才发 checkpoint(缓存/调查完成/finish 只 node)、真实 record-too-large 不污染 head/接纳/镜像、冷开 safe_points 等价及原 rewind 控制批无新 node/回执重放。
+- `test_response_codec.py`：真实 Journal 的原 request.result/显式 succeeded attempt.responseRef 第一增量；同批双顺序与后批引用、实际 UTF-8 8192 边界、300k text 加交错 reasoning/转义/Unicode 的单份正文、冷开/完整尾修/残尾截断与固定版本/快照等价、镜像身份及历史隔离、非法值/错 ref/ordinal 零采用、正文失败后小批重试、已有 hash 文件幂等与损坏拒绝、其他字段真实超行、Journal write/flush/fsync faulted，以及正文缺失/摘要/长度/UTF-8/JSON/shape/blocks 损坏拒绝且不截尾。仅验证 storage codec，不代表 Session.response 或 F11 已交付。
+- `test_journal_versions.py`:Journal 单 record 已提交版本枚举(3 项)——seq 升序、固定上界及 id 隔离、JSON 值独立拥有权、真实超限拒写不发布版本、关闭和冷重开等价。
 - `test_journal_snapshot.py`:Journal 固定历史版本快照(4 项)——非连续 seq 集合与物理上界下每 id 的最后版本、实时/冷开/完整尾修与残尾截断等价、超限 append 不发布索引、原 changes/records/snapshot 返回值的修改不污染历史拥有权。
 - `test_timeline_records.py`:timeline 记录层单测(F9-1)——四种记录形状的构造与 frozen 分支拒绝推进、安全点纯函数(settled 与未配对调用/排队输入/未收尾 child 的组合)、`checked_timeline` 对节点/分支/point/current 各违规路径与非法输入报 corrupt-session、祖先链与分支可见范围(兄弟分支节点不进入该路径、显式 head 必须在该分支路径上)、索引重建等价且读取不改写记录、无 timeline 记录的线性 session 取默认解释。
 - `test_surface_projections.py`:surface 纯投影单测(F11-1)——手写 records 快照直接调用 activity/facts/usage,覆盖 input 阶段与 turn 身份、冻结请求状态优先级(已接受结果 > 停止决定 > attempt 结局,孤儿 dispatch 读作 unknown)、preview 只在 pending attempt 上交付并绑定身份、工具事实的状态词表/参数原样发布/证据只给引用、scope 收窄与未知键拒绝、offset 分页续读、损坏快照整次按 corrupt-session 拒绝、用量逐字段确认与两种分区等价、DTO 字段名对齐且投影结果不携带内部字段、快照零副作用与输出独立可改。

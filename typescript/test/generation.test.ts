@@ -49,7 +49,10 @@ test('completed submission returns validated output and persists JSONL', async t
   assert.equal(lines[0].changes[0].id, 'session');
   assert.equal(lines[0].changes[0].value.kind, 'generation');
   const requests = changes(lines, 'request:');
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 2);
+  const { result, ...metadata } = requests[1];
+  assert.deepEqual(metadata, requests[0]);
+  assert.deepEqual(result, { blocks: [{ type: 'text', text: 'answer' }], stop: 'stop' });
   assert.equal(requests[0].model, 'prov/text');
   assert.equal(requests[0].wireModel, 'text');
   assert.equal(requests[0].maxOutputTokens, 256);
@@ -63,7 +66,17 @@ test('completed submission returns validated output and persists JSONL', async t
   assert.equal(attempts.length, 2);
   assert.deepEqual(attempts.map(attempt => attempt.status), ['pending', 'succeeded']);
   assert.equal(attempts[1].startedAt, attempts[0].startedAt);
-  assert.equal(attempts[1].text, 'answer');
+  assert.equal('text' in attempts[1], false);
+  assert.equal('blocks' in attempts[1], false);
+  const ref = attempts[1].responseRef;
+  assert.equal(typeof ref, 'string');
+  const adopted = lines.find(line => line.changes.some(change => change.id === `attempt:${String(ref)}:1` && change.value.status === 'succeeded'))!;
+  assert.ok(adopted.changes.some(change => change.id === `request:${String(ref)}` && change.value.result !== undefined));
+  const logicalAttempt = session.journal.records.get(`attempt:${String(ref)}:1`) as Record<string, unknown>;
+  const logicalRequest = session.journal.records.get(`request:${String(ref)}`) as { result: unknown };
+  assert.equal(logicalAttempt.text, 'answer');
+  assert.deepEqual(logicalAttempt.blocks, [{ type: 'text', text: 'answer' }]);
+  assert.deepEqual(logicalRequest.result, { text: logicalAttempt.text, blocks: logicalAttempt.blocks, stop: logicalAttempt.stop });
 });
 
 test('generation channel rejects tool configuration at declaration time', () => {

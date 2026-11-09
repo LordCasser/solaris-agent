@@ -32,6 +32,7 @@ import type { CancelScope, InputRecord, Session, TerminalInput } from './session
 import { FINISHED } from './status.js';
 import type { Submission } from './submission.js';
 import { parseInitial } from './workflow.js';
+import { evaluateProgress } from './progress.js';
 
 /** The read-only schedule section of one loop session view. */
 export type LoopView = {
@@ -66,10 +67,12 @@ function scheduleStatus(record: LoopRecord): LoopView['status'] {
 }
 
 /** One round's first checkpoint: fresh progress plus its trusted schedule. */
-function roundCheckpoint(state: unknown, record: RoundInput) {
+function roundCheckpoint(channel: LoopChannel, state: unknown, record: RoundInput) {
   const schedule: RoundSchedule = { source: record.source, scheduledAt: record.scheduledAt };
   if (record.deadlineAt !== undefined) schedule.deadlineAt = record.deadlineAt;
-  return initialRecord(state, record.round, schedule);
+  const checkpoint = initialRecord(state, record.round, schedule);
+  if (channel.progress !== undefined) checkpoint.progress = evaluateProgress(channel, checkpoint);
+  return checkpoint;
 }
 
 /** One round's accepted record; a declared timeout starts its deadline here. */
@@ -92,7 +95,7 @@ export function stageFirst(channel: LoopChannel, requestId: string, content: str
   const record = roundInput(channel, requestId, content, at, at, 'external', 1);
   const changes: Change[] = [
     { id: `input:${requestId}`, value: record },
-    { id: WORKFLOW_KEY, value: roundCheckpoint(parseInitial(channel, content), record) },
+    { id: WORKFLOW_KEY, value: roundCheckpoint(channel, parseInitial(channel, content), record) },
     change(firstRecord(at, channel.intervalMs, requestId)),
   ];
   return { changes, record, schedule: firstRecord(at, channel.intervalMs, requestId) };
@@ -108,6 +111,12 @@ export class LoopSession {
   /** Stage, commit and start the first external round. */
   submit(requestId: string, content: string): Submission {
     const { changes, record, schedule } = stageFirst(this.channel, requestId, content);
+    const existing = this.session.submissions.get(requestId);
+    if (existing !== undefined) {
+      this.session.check('read');
+      return existing;
+    }
+    if (this.session.submissions.size > 0) throw new ServiceError('input-limit', 409);
     this.session.admitChanges(changes, record);
     this.apply(schedule);
     const submission = this.session.registerSubmission(requestId);
@@ -232,10 +241,14 @@ export class LoopSession {
       the reason and ends the schedule instead of retrying in the callback. */
   private fire(): void {
     this.timer = null;
+    const record = this.record;
     try {
       this.admitDueRound();
     } catch (error) {
-      this.block(error instanceof ServiceError ? error.code : 'internal-error');
+      // A staging callback may have committed a stop or another round.
+      if (record !== null && this.record === record && !holdsNoWait(record) && !this.session.closing) {
+        this.block(error instanceof ServiceError ? error.code : 'internal-error');
+      }
     }
   }
 
@@ -248,7 +261,7 @@ export class LoopSession {
       return;
     }
     const at = later(record.nextAt, passedPoint(record.anchorAt, record.intervalMs, now()));
-    this.startRound(at);
+    this.startRound(at, record);
   }
 
   /** Commit and start one scheduled round over the fixed input.
@@ -256,8 +269,7 @@ export class LoopSession {
       The round re-parses the admitted content, so its state starts empty: no
       saved phase, cached request or investigation of an earlier round is
       reachable from it, and its conversations are scoped to its own ordinal. */
-  private startRound(at: string): void {
-    const record = this.record as LoopRecord;
+  private startRound(at: string, record: LoopRecord): void {
     const fixed = this.session.inputs.get(record.first);
     if (fixed === undefined) throw new ServiceError('corrupt-session', 503);
     this.session.check('execute');
@@ -266,9 +278,10 @@ export class LoopSession {
     const admittedRound = roundInput(this.channel, requestId, fixed.content, at, now(), 'schedule', record.rounds + 1);
     const changes: Change[] = [
       { id: `input:${requestId}`, value: admittedRound },
-      { id: WORKFLOW_KEY, value: roundCheckpoint(state, admittedRound) },
+      { id: WORKFLOW_KEY, value: roundCheckpoint(this.channel, state, admittedRound) },
       change(admitted(record, requestId, at)),
     ];
+    if (this.record !== record || holdsNoWait(record) || this.session.closing) throw new ServiceError('invalid-workflow-call');
     this.session.admitChanges(changes, admittedRound);
     this.adoptSchedule(changes);
     const submission = this.session.registerSubmission(requestId);

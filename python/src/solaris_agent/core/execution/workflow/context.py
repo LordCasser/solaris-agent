@@ -285,9 +285,17 @@ async def _sample(context, key, config, entry, provider, material) -> str:
             raise ServiceError("invalid-workflow-call")
         result = await run_attempt(session.protocol, provider, request, secret,
                                    record.get("deadlineAt"),
-                                   qualify=context._execution_check)
+                                   qualify=context._execution_check,
+                                   observation=session.observe_attempt(
+                                       record["requestId"], request_ref, attempt["number"]))
         context._execution_check()
-        text = stop_text(result)
+        try:
+            text = stop_text(result)
+        except ServiceError:
+            terminal = succeeded_attempt(result, started_at(attempt))
+            context._execution_check()
+            session.record_attempt(record["requestId"], request_ref, terminal)
+            raise
     except (TimeoutError, ModelError) as error:
         terminal = failed_attempt("deadline" if isinstance(error, TimeoutError)
                                   else error.code, started_at(attempt), error)
@@ -298,6 +306,8 @@ async def _sample(context, key, config, entry, provider, material) -> str:
                            else error.code) from None
     terminal = succeeded_attempt(result, started_at(attempt))
     context._execution_check()
+    workflow = checkpoint.bind_input(session._workflow, record["requestId"])
     session.commit_sample(record["requestId"], request_ref, terminal,
-                          checkpoint.with_request(session._workflow, key, text))
+                          checkpoint.with_request(workflow, key, text,
+                                                  response_ref=request_ref))
     return text

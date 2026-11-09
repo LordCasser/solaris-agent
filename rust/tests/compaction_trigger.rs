@@ -205,6 +205,7 @@ fn channel(kind: &str, tools: bool) -> Channel {
             version: "1".into(),
             interval_ms: 3_600_000,
             configurations: vec![configuration()],
+            progress: None,
             initial: Arc::new(|content| Ok(json!({"content": content}))),
             advance: investigation_advance(),
             timeout_ms: None,
@@ -224,6 +225,7 @@ fn workflow(advance: Advance) -> Channel {
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![configuration()],
+        progress: None,
         initial: Arc::new(|content| Ok(json!({"content": content}))),
         advance,
         max_model_calls: Some(4),
@@ -594,9 +596,58 @@ async fn running_steps(kind: &str, origin: &str) {
     );
     for (key, value) in observed {
         if key.starts_with("request:") || key.starts_with("message:") {
-            assert_eq!(saved[&key], value, "frozen {key}");
+            let mut frozen = saved[&key].clone();
+            let mut original = value;
+            if key.starts_with("request:") {
+                for field in ["result", "resultBody"] {
+                    if let Some(previous) = original.get(field) {
+                        assert_eq!(
+                            frozen.get(field),
+                            Some(previous),
+                            "previously adopted {key}"
+                        );
+                    }
+                    frozen.as_object_mut().unwrap().remove(field);
+                    original.as_object_mut().unwrap().remove(field);
+                }
+            }
+            assert_eq!(frozen, original, "frozen metadata {key}");
         }
     }
+    let summary_id = format!("request:{}", span["summary"].as_str().unwrap());
+    let attempt_id = format!("attempt:{}:1", span["summary"].as_str().unwrap());
+    let adopted = rows(&file)
+        .into_iter()
+        .find(|row| {
+            row["changes"].as_array().unwrap().iter().any(|change| {
+                change["id"] == attempt_id && change["value"]["status"] == "succeeded"
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        business(&adopted),
+        BTreeSet::from([summary_id.as_str(), attempt_id.as_str()])
+    );
+    let changes = adopted["changes"].as_array().unwrap();
+    let request = &changes
+        .iter()
+        .find(|change| change["id"] == summary_id)
+        .unwrap()["value"];
+    let attempt = &changes
+        .iter()
+        .find(|change| change["id"] == attempt_id)
+        .unwrap()["value"];
+    assert_eq!(attempt["responseRef"], span["summary"]);
+    assert_eq!(attempt["stop"], "stop");
+    assert_eq!(
+        request["result"],
+        json!({"blocks":[{"type":"text","text":summary()}],"stop":attempt["stop"]})
+    );
+    assert!(attempt.get("text").is_none());
+    assert!(attempt.get("blocks").is_none());
+    // Physical rows carry only the canonical request body. Its exact text block
+    // restores both the logical result and the referenced attempt on cold open.
+    assert_eq!(request["result"]["blocks"][0]["text"], summary());
     assert_atomic_rows(&file, &span);
     owner.close().await;
 }
@@ -1072,9 +1123,16 @@ async fn a_real_journal_batch_rejection_leaves_no_partial_compaction_start() {
     let directory = tempfile::tempdir().unwrap();
     let id = uuid::Uuid::new_v4().to_string();
     let file = path(directory.path(), "chat", &id);
-    // Each source request fits a Journal row. The combined source marker and summary
-    // exceed its real 1 MiB batch ceiling, so rejection occurs before summary dispatch.
-    let protocol = Arc::new(Script::new(vec![Ok(text(&"a".repeat(300_000)))]));
+    // The accepted codec already drops message bodies from the next freeze, so this
+    // start batch keeps exactly two physical bodies: the marker re-freezes the r2 input
+    // verbatim, and the summary repeats the adopted answer blocks verbatim. The r2 input
+    // stays at 480_000 because its own admission row already carries it twice (input
+    // record plus user message); the answer carries the cap instead. Each source request
+    // fits a Journal row, the two bodies together exceed its real 1 MiB line, so the
+    // rejection lands before any summary dispatch.
+    let answer = "a".repeat(650_000);
+    let input = "u".repeat(480_000);
+    let protocol = Arc::new(Script::new(vec![Ok(text(&answer))]));
     let owner = server(
         directory.path(),
         channel("chat", false),
@@ -1090,7 +1148,7 @@ async fn a_real_journal_batch_rejection_leaves_no_partial_compaction_start() {
     );
     let before = records(&file);
     assert_eq!(
-        wait(&session.submit("r2", &"u".repeat(480_000)).unwrap()).await,
+        wait(&session.submit("r2", &input).unwrap()).await,
         json!({"status": "failed", "code": "record-too-large"})
     );
     let saved = records(&file);
@@ -1102,6 +1160,25 @@ async fn a_real_journal_batch_rejection_leaves_no_partial_compaction_start() {
                 && (request["compactionAttempted"] == true
                     || request["purpose"] == "summary"
                     || request.get("replaces").is_some()))
+    );
+    // Measured on this journal: the r2 freeze on its own still fits one row, and the
+    // answer blocks the summary repeats push the start line over the real cap.
+    let mut frozen = None;
+    for (key, value) in &saved {
+        let repeated = value["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message["content"].as_str() == Some(input.as_str()))
+        });
+        if key.starts_with("request:") && value["purpose"] == "answer" && repeated {
+            frozen = Some(value);
+        }
+    }
+    let marker = serde_json::to_vec(frozen.expect("the r2 freeze is on disk")).unwrap().len();
+    assert!(marker < 1024 * 1024, "the source freeze still fits one Journal row");
+    assert!(
+        marker + answer.len() > 1024 * 1024,
+        "the start batch repeats the answer blocks, so it exceeds the row cap"
     );
     for (key, value) in before {
         if key.starts_with("message:") || key.starts_with("request:") {

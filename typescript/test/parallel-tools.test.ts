@@ -81,14 +81,16 @@ function rows(session: Session): Row[] {
 async function bounded<T>(promise: Promise<T>, message = 'operation timed out'): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([promise, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(message)), 3000); })]);
+    // 10s wait budget: node --test runs this suite with internal parallelism,
+    // and a 150ms deadline case must not fail on scheduler lag, only on behavior.
+    return await Promise.race([promise, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(message)), 10_000); })]);
   } finally {
     clearTimeout(timer);
   }
 }
 
 async function until(predicate: () => boolean): Promise<void> {
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + 10_000;
   while (!predicate()) {
     if (Date.now() >= deadline) throw new Error('expected committed state was not reached');
     await delay(2);
@@ -378,7 +380,10 @@ test('original deadline timer ends concurrent waits with failed deadline and lea
   const gate = Promise.withResolvers<void>();
   const started: number[] = [];
   const protocol = new ScriptedProtocol([{ toolCalls: [call(0), call(1), call(2)] }]);
-  const { session } = new Workspace(t).open(protocol, chat(2, { timeoutMs: 150 }), [work(async args => { started.push(args.n); await gate.promise; return args; })]);
+  // 2s deadline: the two gated tools must start first; under full-suite load the
+  // model round plus dispatch can exceed 150ms, and the deadline semantics it
+  // asserts are identical for any value that fires while the tools are gated.
+  const { session } = new Workspace(t).open(protocol, chat(2, { timeoutMs: 2000 }), [work(async args => { started.push(args.n); await gate.promise; return args; })]);
   const submission = await session.submit('r1', 'question');
   await until(() => started.length === 2);
   assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'deadline' });

@@ -1,7 +1,8 @@
 //! 普通输入与 steer 的唯一 session 接纳边界。
 //!
 //! requestId 幂等、分支资格、容量判定、批次提交与句柄登记都在同一把
-//! `SessionState` 锁内完成。执行任务只在成功提交并释放锁后启动。
+//! `SessionState` 锁内完成。流程 initial/progress 在两段短锁之间求值,成功
+//! 提交后同锁登记流程驱动;其他 kind 仍沿原启动路径。
 
 use std::sync::Arc;
 
@@ -74,18 +75,68 @@ pub(crate) fn submit(
         require_capacity(&state, session.channel(), &[], 1)?;
     }
 
+    // 流程回调与时间来源都可重入。只捕获普通 staging 数据,不预占输入或句柄。
+    let staged_flow = if matches!(state.kind, SessionKind::Workflow | SessionKind::Loop) {
+        let admitted_seq = state.order.len() as u64 + 1;
+        let original_head = if state.kind == SessionKind::Workflow {
+            timeline::checked_timeline(state.journal.records())?
+                .current
+                .map(|current| current.head)
+        } else {
+            None
+        };
+        let original_schedule = state.schedule.clone();
+        let looped = state.kind == SessionKind::Loop;
+        drop(state);
+        let staged = if looped {
+            loop_session::stage_first(admitted_seq, session.channel(), request_id, content)
+        } else {
+            workflow::admission(
+                admitted_seq,
+                session.channel(),
+                request_id,
+                content,
+                accepted_branch.as_deref().ok_or_else(corrupt)?,
+            )
+        };
+        state = session.lock();
+        // 同 ID 在回调里成功接纳时优先返回原句柄,仍锁外复核当前读取权。
+        if let Some(existing) = state.submissions.get(request_id).cloned() {
+            drop(state);
+            session.check("read")?;
+            return Ok(existing);
+        }
+        if session.closing() {
+            return Err(Error::new("session-closed", 503));
+        }
+        if !looped {
+            let branch = current_branch(&state, accepted_branch.as_deref())?;
+            if !is_initial_branch(&state, &branch)? {
+                return Err(Error::new("invalid-input", 400));
+            }
+            if !state.order.is_empty() {
+                return Err(Error::new("input-limit", 409));
+            }
+            let current = timeline::checked_timeline(state.journal.records())?
+                .current
+                .ok_or_else(corrupt)?;
+            if Some(current.head) != original_head {
+                return Err(Error::new("stale-branch", 409));
+            }
+        }
+        if !state.order.is_empty() {
+            return Err(Error::new("input-limit", 409));
+        }
+        if looped && state.schedule != original_schedule {
+            return Err(Error::new("invalid-workflow-call", 400));
+        }
+        Some(staged?)
+    } else {
+        None
+    };
     let mut wakeup = true;
     let (changes, record) = match state.kind {
-        SessionKind::Loop => {
-            loop_session::stage_first(&state, session.channel(), request_id, content)?
-        }
-        SessionKind::Workflow => workflow::admission(
-            &state,
-            session.channel(),
-            request_id,
-            content,
-            accepted_branch.as_deref().ok_or_else(corrupt)?,
-        )?,
+        SessionKind::Loop | SessionKind::Workflow => staged_flow.expect("flow staging"),
         SessionKind::Interactive => {
             let branch = accepted_branch.as_deref().ok_or_else(corrupt)?;
             let next_step = steer && has_open_main_turn(&state, branch);
@@ -140,9 +191,13 @@ pub(crate) fn submit(
     let starting = wakeup && record["status"] == "accepted";
     if starting {
         state.active = Some(request_id.to_owned());
+        if session.channel().is_flow() {
+            // 与采用批同锁登记驱动,cancel/close 不会漏等刚接纳的流程输入。
+            start(session, &submission, request_id);
+        }
     }
     drop(state);
-    if starting {
+    if starting && !session.channel().is_flow() {
         start(session, &submission, request_id);
     } else if record["status"] == "queued" && record["delivery"] == "next-step" {
         // 只通知原完成/join 等待者复查；旧 ID 早已返回，内部 send 不受影响。

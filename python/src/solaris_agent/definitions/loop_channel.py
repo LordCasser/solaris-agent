@@ -23,7 +23,7 @@ class LoopChannel:
     """
 
     def __init__(self, name, version, interval_ms, execute, initial, advance,
-                 read_output, delegation, limits):
+                 read_output, delegation, limits, *, progress=None):
         self.kind = "loop"
         self.name = name
         self.version = version
@@ -32,6 +32,7 @@ class LoopChannel:
         self.initial = initial
         self.advance = advance
         self.read_output = read_output
+        self.progress = progress
         self.delegation = delegation
         self.limits = limits
 
@@ -56,8 +57,13 @@ def _round_limits(limits) -> dict:
 
 
 def define_loop_channel(*, name, version, interval_ms, execute, initial, advance,
-                        read_output=None, delegation=None, limits=None) -> LoopChannel:
-    """Validate and freeze one fixed-interval loop channel declaration."""
+                        read_output=None, delegation=None, limits=None,
+                        progress=None) -> LoopChannel:
+    """Validate and freeze one fixed-interval loop channel declaration.
+
+    `progress(checkpoint)` optionally declares a synchronous JSON business
+    projection. Declaration retains it without calling or checking its result.
+    """
     if not isinstance(name, str) or _NAME.fullmatch(name) is None:
         raise ServiceError("invalid-channel-id")
     if not isinstance(version, str) or not version:
@@ -67,6 +73,9 @@ def define_loop_channel(*, name, version, interval_ms, execute, initial, advance
         raise ServiceError("invalid-channel")
     if read_output is not None and not callable(read_output):
         raise ServiceError("invalid-read-output")
+    if progress is not None and not callable(progress):
+        raise ServiceError("invalid-progress")
     frozen = None if delegation is None else parse_delegation(delegation)
     return LoopChannel(name, version, interval_ms, _execute(execute), initial,
-                       advance, read_output, frozen, _round_limits(limits))
+                       advance, read_output, frozen, _round_limits(limits),
+                       progress=progress)

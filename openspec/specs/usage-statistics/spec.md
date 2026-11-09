@@ -9,7 +9,7 @@
 
 ### Requirement: 完整 token 与可选分项
 
-归一 usage SHALL 使用五个可选非负安全整数：input 为完整输入，output 为完整输出，cacheRead/cacheWrite 为输入的读缓存/写缓存分项，reasoning 为输出内推理分项。总 token SHALL 仅计算 input+output，不再相加分项，不采用供应商含义不明的 total。字段缺失表示未知，明确报告的零才是已知零；估算、可见正文长度、缓存配置及请求耗时均不得代替实测计量。
+归一 usage SHALL 使用五个可选非负安全整数：input 为完整输入，output 为完整输出，cacheRead/cacheWrite 为输入的读缓存/写缓存分项，reasoning 为输出内推理分项。总 token SHALL 仅计算 input+output，不再相加分项，不采用供应商含义不明的 total。字段缺失表示未知，明确报告的零才是已知零；估算、可见正文长度、缓存配置及请求耗时均不得代替实测计量。持久 attempt 的可选 usage 或 finalFields 整体缺失或为 null 时，读取均按没有已观测字段或新增确认处理；usage 对象中存在但为 null 的计量值仍属非法计量，不得当作已知零。
 
 #### Scenario: 总量含缓存和 reasoning
 - **WHEN** 最终 input=100、output=20、cacheRead=60、cacheWrite=30、reasoning=5
@@ -72,6 +72,10 @@
 #### Scenario: 完整写入后响应丢失
 - **WHEN** usage 批次已保存但进程在发布或返回前退出
 - **THEN** 重开只读取原 attempt 的一次已提交值；半行未完成时按原只读边界保留此前事实，不为统计修复或执行
+
+#### Scenario: 停止等待及时结束但没有协议终态
+- **WHEN** 原模型驱动在取消后的等待期内退出，但原 attempt 尚未提交协议终态
+- **THEN** 停止所有者结算该原 pending attempt，保留已观测计量与原身份；不得因驱动及时退出而遗留仅在内存中的计量，也不得将取消后返回的正文采用为成功。未报告字段继续未知，不补零或重采样
 
 #### Scenario: rewind 保留实际消耗
 - **WHEN** session 在已消耗的分支上 rewind 并在新分支执行，随后查询 session 总量
@@ -141,7 +145,7 @@ attemptCoverage=eligibleAttempts/attempts，attempts=0 时为 null。inputCovera
 
 ### Requirement: 固定模型与用途分组
 
-byModel 和 byPurpose SHALL 分别把同一范围的 attempt 完整且不重叠地划分；每组沿用相同统计值。模型使用冻结的完整 provider/model，禁止用 wire 响应 model 或当前目录改名；用途使用原请求保存的实际用途。每个维度的分子、分母及计数先求和再算比率，不平均各组比率，也不把两个维度相加。
+byModel、byOrigin 和 byPurpose SHALL 分别把同一范围的 attempt 完整且不重叠地划分；每组沿用相同统计值。模型使用冻结的完整 provider/model，禁止用 wire 响应 model 或当前目录改名；执行类使用原请求的 origin，用途使用原请求的 purpose。每个维度的分子、分母及计数先求和再算比率，不平均各组比率，也不把不同维度相加。
 
 #### Scenario: 相同 wire model 的两项目录
 - **WHEN** a/shared 与 b/shared 分别消耗 300、150 个完整 token，响应均为 same-wire-model
@@ -159,7 +163,7 @@ byModel 和 byPurpose SHALL 分别把同一范围的 attempt 完整且不重叠�
 
 三语言 SHALL 提供同义 SDK 读取，以及 `GET /channels/{channel}/sessions/{sessionId}/usage`。可选参数为 requestId、investigationRef；investigationRef 必须同时提供 requestId。未指定时统计整个 session。不得接纳 from/to、branch、任意 groupBy 或其他未定义参数，也不为本增量实现全局 `/report`。
 
-响应 SHALL 为 `{scope,snapshot,totals,byModel,byPurpose}`：scope 含 channel、sessionId 及实际指定的 requestId/investigationRef；snapshot 为 `{commitSeq}`；totals 使用本规格的统计值；byModel 为 `{model,usage}` 数组，byPurpose 为 `{purpose,usage}` 数组，usage 与 totals 同形。只返回实际存在的组，按 key 的 UTF-8 字节序升序排列；空范围两组均为空数组。tokens 包含五个 Metric 和 total，cache 包含上述七个字段；不可知值显式为 null。
+响应 SHALL 为 `{scope,snapshot,totals,byModel,byOrigin,byPurpose}`：scope 含 channel、sessionId 及实际指定的 requestId/investigationRef；snapshot 为 `{commitSeq}`；totals 使用本规格的统计值；byModel 为 `{model,usage}` 数组，byOrigin 为 `{origin,usage}` 数组，byPurpose 为 `{purpose,usage}` 数组，usage 与 totals 同形。只返回实际存在的组，按 key 的 UTF-8 字节序升序排列；空范围三个分组均为空数组。tokens 包含五个 Metric 和 total，cache 包含上述七个字段；不可知值显式为 null。
 
 #### Scenario: 四种 channel 查询同一统计形态
 - **WHEN** generation、workflow、interactive 或 loop session 已有调用，SDK 或 HTTP 查询同一范围

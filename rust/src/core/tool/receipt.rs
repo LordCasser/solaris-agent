@@ -73,9 +73,9 @@ pub(crate) fn reference_prepared(value: &Value, directory: &Path) -> crate::erro
     Ok(marker(&data, "preparedRef"))
 }
 
-/// 承载模型原始 toolCalls 的 assistant 历史条目。
-pub(crate) fn assistant_value(calls: &[Value]) -> Value {
-    json!({
+/// 承载模型原始 toolCalls 的 assistant 历史条目；正文只来自 caller 已采用的结果。
+pub(crate) fn assistant_value(calls: &[Value], response: Option<(&Value, &str)>) -> Value {
+    let mut message = json!({
         "role": "assistant",
         "content": "",
         "toolCalls": calls.iter().map(|call| json!({
@@ -84,7 +84,13 @@ pub(crate) fn assistant_value(calls: &[Value]) -> Value {
             "name": call["name"],
             "arguments": call["arguments"],
         })).collect::<Vec<_>>(),
-    })
+    });
+    if let Some((result, reference)) = response {
+        message["content"] = result["text"].clone();
+        message["blocks"] = result["blocks"].clone();
+        message["responseRef"] = json!(reference);
+    }
+    message
 }
 
 /// 一条配对回执 tool 消息;`callId` 是 provider 侧配对 id。
@@ -180,8 +186,9 @@ pub(crate) fn commit_assistant(
     turn_id: &str,
     calls: &[Value],
     qualification: Option<&dyn Qualification>,
+    response: Option<(&Value, &str)>,
 ) -> crate::errors::Result<()> {
-    commit_declaration(session, target, turn_id, calls, None, qualification)
+    commit_declaration(session, target, turn_id, calls, None, qualification, response)
 }
 
 /// 并行批先持久化完整 assistant 声明和每项尚未派发的占位，只有这次
@@ -193,8 +200,9 @@ pub(crate) fn commit_parallel_assistant(
     record: &Value,
     calls: &[Value],
     qualification: Option<&dyn Qualification>,
+    response: Option<(&Value, &str)>,
 ) -> crate::errors::Result<()> {
-    commit_declaration(session, target, turn_id, calls, Some(record), qualification)
+    commit_declaration(session, target, turn_id, calls, Some(record), qualification, response)
 }
 
 fn commit_declaration(
@@ -204,6 +212,7 @@ fn commit_declaration(
     calls: &[Value],
     record: Option<&Value>,
     qualification: Option<&dyn Qualification>,
+    response: Option<(&Value, &str)>,
 ) -> crate::errors::Result<()> {
     qualification::qualified(session, qualification, |state| {
         let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
@@ -225,7 +234,7 @@ fn commit_declaration(
             &mut changes,
             &target.record_id(),
             &conversation,
-            vec![assistant_value(&referenced)],
+            vec![assistant_value(&referenced, response)],
             turn_id,
         );
         state.append(&changes)?;
@@ -588,4 +597,41 @@ fn receipted(state: &SessionState, target: Target<'_>, call_ref: &str) -> bool {
 
 fn corrupt() -> crate::errors::Error {
     crate::errors::Error::new("corrupt-session", 503)
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::assistant_value;
+    use serde_json::json;
+
+    #[test]
+    fn adopted_response_is_cloned_in_order_and_only_uses_the_explicit_reference() {
+        let calls = vec![json!({"callRef":"runtime","id":"provider","name":"fetch","arguments":"{}"})];
+        let result = json!({"text":"答🙂", "responseRef":"forged", "blocks":[
+            {"type":"reasoning","text":"先"}, {"type":"text","text":""},
+            {"type":"reasoning","text":""}, {"type":"text","text":"答🙂"},
+            {"type":"reasoning","text":"后"}, {"type":"reasoning","text":"邻"}]});
+        let before = result.clone();
+        let original_calls = calls.clone();
+        let mut message = assistant_value(&calls, Some((&result, "actual-final-request")));
+        assert_eq!(message["content"], result["text"]);
+        assert_eq!(message["blocks"], result["blocks"]);
+        assert_eq!(message["responseRef"], "actual-final-request");
+        assert_eq!(message["toolCalls"], json!(calls));
+        message["blocks"][0]["text"] = json!("changed");
+        message["toolCalls"][0]["arguments"] = json!("changed");
+        assert_eq!(result, before);
+        assert_eq!(calls, original_calls);
+    }
+
+    #[test]
+    fn absent_adoption_keeps_the_legacy_declaration_without_body_or_identity() {
+        let forged = json!({"callRef":"runtime", "id":"provider", "name":"fetch", "arguments":"{}",
+            "responseRef":"forged", "text":"unused", "blocks":[{"type":"text","text":"unused"}]});
+        let message = assistant_value(&[forged], None);
+        assert_eq!(message["content"], "");
+        assert!(message.get("blocks").is_none());
+        assert!(message.get("responseRef").is_none());
+        assert_eq!(message["toolCalls"], json!([{"callRef":"runtime","id":"provider","name":"fetch","arguments":"{}"}]));
+    }
 }

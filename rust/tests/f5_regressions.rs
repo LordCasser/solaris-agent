@@ -356,6 +356,7 @@ fn workflow_channel(
         max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
+        progress: None,
         initial: Arc::new(|content: &str| Ok(json!({"input": content}))),
         advance,
         read_output: None,

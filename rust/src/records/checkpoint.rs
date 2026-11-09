@@ -67,6 +67,15 @@ pub(crate) fn initial_record(state: Value, round: Option<i64>, schedule: Option<
     record
 }
 
+/// 宿主回调收到独立的普通检查点副本,不暴露私有业务投影。
+pub(crate) fn callback_view(workflow: &Value) -> Value {
+    let mut view = workflow.clone();
+    if let Some(object) = view.as_object_mut() {
+        object.remove("progress");
+    }
+    view
+}
+
 /// 一个 revision:按顺序追加一条阶段结果。
 pub(crate) fn with_saved(workflow: &Value, value: Value) -> Value {
     let mut saved = workflow["saved"].as_object().cloned().unwrap_or_default();
@@ -91,14 +100,48 @@ pub(crate) fn with_investigations(workflow: &Value, entries: &[(String, Value)])
     revised(workflow, "investigations", investigations)
 }
 
-/// 一个 revision:按稳定 key 缓存一次直接请求的正文。
-pub(crate) fn with_request(workflow: &Value, key: &str, text: &str) -> Value {
+/// 一个 revision:按稳定 key 缓存一次直接请求的正文与实际采样引用。
+pub(crate) fn with_request(
+    workflow: &Value,
+    key: &str,
+    text: &str,
+    response_ref: Option<&'_ str>,
+) -> Value {
     let mut requests = workflow["requests"]
         .as_object()
         .cloned()
         .unwrap_or_default();
-    requests.insert(key.to_owned(), json!({"status": "completed", "text": text}));
+    let mut entry = json!({"status": "completed", "text": text});
+    if let Some(reference) = response_ref {
+        entry["responseRef"] = json!(reference);
+    }
+    requests.insert(key.to_owned(), entry);
     revised(workflow, "requests", requests)
+}
+
+/// 绑定当前检查点的 input;续行只重绑已存在且属于固定 source 的归属。
+///
+/// 保留完整逻辑值,不创建 revision 或重新求值宿主投影。
+pub(crate) fn bind_input(
+    workflow: &Value,
+    request_id: &str,
+    expected_previous: Option<&str>,
+) -> Result<Value> {
+    let mut workflow = checked(workflow)?;
+    if request_id.is_empty() || expected_previous.is_some_and(str::is_empty) {
+        return Err(corrupt());
+    }
+    match (workflow.get("inputRef"), expected_previous) {
+        (Some(previous), expected) => {
+            if previous.as_str() != Some(expected.unwrap_or(request_id)) {
+                return Err(corrupt());
+            }
+            workflow["inputRef"] = json!(request_id);
+        }
+        (None, None) => workflow["inputRef"] = json!(request_id),
+        (None, Some(_)) => {}
+    }
+    Ok(workflow)
 }
 
 /// 一条已登记调查的条目。
@@ -149,6 +192,11 @@ pub(crate) fn checked(workflow: &Value) -> Result<Value> {
         {
             return Err(corrupt());
         }
+    }
+    if workflow.get("inputRef").is_some_and(|reference| {
+        reference.as_str().is_none_or(str::is_empty)
+    }) {
+        return Err(corrupt());
     }
     checked_round(workflow)?;
     Ok(clone(workflow))
@@ -214,7 +262,7 @@ fn corrupt() -> Error {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::{
         cached_request, checked, initial_record, investigation_key, scope_of, valid_key,
@@ -277,13 +325,97 @@ mod tests {
             json!({"status": "active", "conversationKey": "c"}),
         );
         assert_eq!(registered["investigations"]["lookup"]["status"], "active");
-        let cached = with_request(&registered, "q1", "direct");
+        let cached = with_request(&registered, "q1", "direct", None);
         assert_eq!(
             cached["requests"],
             json!({"q1": {"status": "completed", "text": "direct"}})
         );
         assert_eq!(cached_request(&cached, "q1"), Some("direct"));
         assert_eq!(cached_request(&cached, "q2"), None);
+        let referenced = with_request(&cached, "q2", "same text", Some("actual-ref"));
+        assert_eq!(
+            referenced["requests"]["q2"],
+            json!({"status":"completed","text":"same text","responseRef":"actual-ref"})
+        );
+        assert_eq!(referenced["requests"]["q1"], cached["requests"]["q1"]);
+        assert!(cached["requests"].get("q2").is_none());
+        assert_eq!(cached_request(&referenced, "q2"), Some("same text"));
+    }
+
+    #[test]
+    fn callback_copy_hides_only_private_progress_and_revisions_keep_it() {
+        let mut record = initial_record(
+            json!({"progress": "business state"}),
+            Some(2),
+            Some(json!({"source":"schedule", "scheduledAt":"t"})),
+        );
+        record["scope"] = json!(crate::util::new_ref());
+        record["progress"] = json!(false);
+        let mut view = super::callback_view(&record);
+        assert!(view.get("progress").is_none());
+        assert_eq!(view["state"]["progress"], "business state");
+        assert_eq!(view["scope"], record["scope"]);
+        assert_eq!(view["round"], record["round"]);
+        assert_eq!(view["schedule"], record["schedule"]);
+        view["state"] = json!("changed");
+        assert_eq!(record["state"]["progress"], "business state");
+        assert_eq!(checked(&record).unwrap()["progress"], false);
+        assert_eq!(with_saved(&record, json!(null))["progress"], false);
+        assert_eq!(with_request(&record, "k", "answer", None)["progress"], false);
+        assert_eq!(with_investigation(&record, "k", json!({}))["progress"], false);
+    }
+
+    #[test]
+    fn input_binding_preserves_complete_json_and_legacy_absence() {
+        let mut original = initial_record(json!({"business":true}), Some(2), None);
+        original["requests"] = json!({"stable":{
+            "status":"completed", "text":"original", "responseRef":"future-ref",
+            "metadata":{"nested":[null,false,42]}
+        }});
+        original["unknown"] = json!({"keep":[1,2]});
+        original["progress"] = json!(false);
+        assert!(original.get("inputRef").is_none());
+        let mut bound = super::bind_input(&original, "A", None).unwrap();
+        let mut expected = original.clone();
+        expected["inputRef"] = json!("A");
+        assert_eq!(bound, expected);
+        assert!(bound.get("revision").is_none());
+        assert_eq!(super::bind_input(&bound, "A", None).unwrap(), expected);
+        let mut continued = expected.clone();
+        continued["inputRef"] = json!("B");
+        assert_eq!(super::bind_input(&bound, "B", Some("A")).unwrap(), continued);
+        assert_eq!(super::bind_input(&original, "B", Some("A")).unwrap(), original);
+        assert_eq!(with_saved(&bound, json!(1))["inputRef"], "A");
+        assert_eq!(with_request(&bound, "next", "text", None)["inputRef"], "A");
+        assert_eq!(with_investigation(&bound, "i", json!({}))["inputRef"], "A");
+        assert_eq!(super::with_investigations(&bound, &[])["inputRef"], "A");
+        assert_eq!(super::callback_view(&bound)["inputRef"], "A");
+        bound["requests"]["stable"]["metadata"]["nested"][0] = json!("changed");
+        assert_eq!(original["requests"]["stable"]["metadata"]["nested"][0], Value::Null);
+    }
+
+    #[test]
+    fn invalid_input_refs_and_binding_mismatches_are_corruption() {
+        let original = initial_record(json!({}), None, None);
+        for invalid in [json!(null), json!(""), json!(false), json!(1), json!([]), json!({})] {
+            let mut record = original.clone();
+            record["inputRef"] = invalid;
+            for error in [checked(&record).unwrap_err(), super::bind_input(&record, "B", Some("A")).unwrap_err()] {
+                assert_eq!(error.code, "corrupt-session");
+                assert_eq!(error.status, 503);
+            }
+        }
+        let bound = super::bind_input(&original, "A", None).unwrap();
+        for (record, request, previous) in [
+            (&bound, "B", None), (&bound, "B", Some("wrong")),
+            (&bound, "", Some("A")), (&bound, "B", Some("")),
+            (&original, "", None), (&original, "B", Some("")),
+        ] {
+            let error = super::bind_input(record, request, previous).unwrap_err();
+            assert_eq!(error.code, "corrupt-session");
+            assert_eq!(error.status, 503);
+        }
+        assert!(super::bind_input(&json!(null), "A", None).is_err());
     }
 
     #[test]

@@ -64,6 +64,7 @@ pub(crate) async fn run_batch(
     record: &Value,
     batch: &Batch<'_>,
     calls: &[Value],
+    response: Option<(&Value, &str)>,
 ) -> Result<Flow> {
     if over_limit(session, record, batch, calls.len())? {
         return Err(Error::new("tool-limit", 400));
@@ -77,6 +78,7 @@ pub(crate) async fn run_batch(
             record,
             calls,
             batch.qualification.as_deref(),
+            response,
         )?;
     } else {
         receipt::commit_assistant(
@@ -85,6 +87,7 @@ pub(crate) async fn run_batch(
             batch.turn,
             calls,
             batch.qualification.as_deref(),
+            response,
         )?;
     }
     if calls.iter().any(|call| call["name"] == "end") {
@@ -385,7 +388,10 @@ async fn run_user_call(
         biased;
         () = qualification::cancelled(batch.qualification.as_deref()) => return Ok(Flow::Stopped),
         () = submission.cancelled() => return Ok(Flow::Stopped),
-        outcome = (definition.execute)(context) => outcome,
+        outcome = async {
+            let _activity = session.track_tool(call["callRef"].as_str().unwrap_or_default());
+            (definition.execute)(context).await
+        } => outcome,
     };
     qualification::check(session, batch.qualification.as_deref())?;
     let value = match outcome {
@@ -527,7 +533,10 @@ fn run_read_artifact(
     if !dispatch_allowed(session, submission, record, batch, call)? {
         return Ok(Flow::Continue);
     }
-    let value = match read_artifact::run(session, &prepared, &owned) {
+    let value = match {
+        let _activity = session.track_tool(call["callRef"].as_str().unwrap_or_default());
+        read_artifact::run(session, &prepared, &owned)
+    } {
         Ok(value) => value,
         Err(error) => {
             fail(session, record, batch, call, &error.code, None)?;
@@ -597,7 +606,10 @@ async fn run_end(
         &prepared,
         batch.qualification.as_deref(),
     )?;
-    let proceeds = (batch.complete)(output, changes, messages).await?;
+    let proceeds = {
+        let _activity = session.track_tool(call["callRef"].as_str().unwrap_or_default());
+        (batch.complete)(output, changes, messages).await?
+    };
     Ok(if proceeds {
         Flow::Continue
     } else {

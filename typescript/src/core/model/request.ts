@@ -3,6 +3,7 @@ import type { Channel } from '../../definitions/channel.js';
 import type { Sampling } from '../../definitions/configOptions.js';
 import type { ProviderModel } from '../../definitions/provider.js';
 import type { ModelMessage, ModelTool } from '../../llm/types.js';
+import { estimateInputTokens } from '../../llm/protocol.js';
 import { newRef } from '../../util/ids.js';
 import { clone } from '../../util/json.js';
 import { now } from '../../util/time.js';
@@ -28,6 +29,14 @@ export type RequestAttribution = { origin: RequestOrigin; purpose: RequestPurpos
 /** The conversation one sampling runs in; only a delegated child carries a parent. */
 export type AttributionConversation = { readonly key: string; readonly turnId?: string; readonly parent?: unknown };
 
+/** Private basis captured from TS's required model window and actual wire input. */
+export type RequestContextBudget = {
+  contextTokens: number;
+  estimatedInputTokens: number;
+  reservedOutputTokens: number;
+  headroomTokens: 0;
+};
+
 export type FrozenRequest = {
   model: string;
   wireModel: string;
@@ -38,10 +47,22 @@ export type FrozenRequest = {
   messages: ModelMessage[];
   tools?: readonly ModelTool[];
   frozenAt: string;
+  /** Absent only on requests frozen before budget-basis persistence. */
+  contextBudget?: RequestContextBudget;
   /** Internal compaction facts; they do not change the public request API. */
   summaryFor?: string;
   replaces?: string;
   compactionAttempted?: boolean;
+  /** Internal actual History basis; only summaries add a half-open physical range.
+   * Generation, direct samples and older requests may have no history source. */
+  historySource?: {
+    branchId: string | null;
+    head: string | null;
+    untilCommit: number;
+    conversationKey: string;
+    conversationId: string;
+    range?: { from: number; to: number };
+  };
   /** Internal ask preparation bound; source reads keep this physical snapshot. */
   historyUntilCommit?: number;
 };
@@ -86,6 +107,7 @@ export function requestAttribution(kind: ChannelKind, purpose: RequestPurpose, s
  */
 export function buildRequest(source: RequestSource, model: ProviderModel, messages: ModelMessage[], attribution: RequestAttribution, tools?: readonly ModelTool[]): { ref: string; record: FrozenRequest } {
   const declared = source.sampling.maxOutputTokens;
+  const contextTokens = model.contextTokens;
   const record: FrozenRequest = {
     model: source.model,
     wireModel: model.wireModelId ?? model.id,
@@ -96,6 +118,12 @@ export function buildRequest(source: RequestSource, model: ProviderModel, messag
     messages: clone(messages),
     frozenAt: now(),
     ...(tools === undefined ? {} : { tools: clone(tools) }),
+  };
+  record.contextBudget = {
+    contextTokens,
+    estimatedInputTokens: estimateInputTokens(record),
+    reservedOutputTokens: record.maxOutputTokens,
+    headroomTokens: 0,
   };
   return { ref: newRef(), record };
 }

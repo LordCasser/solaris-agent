@@ -1,6 +1,7 @@
 /** Persisted tool facts: call records, their assistant declaration and receipts. */
 import { ServiceError } from '../../errors/serviceError.js';
 import { newRef } from '../../util/ids.js';
+import type { ModelResult } from '../../llm/types.js';
 import { isJsonObject } from '../../util/json.js';
 import type { Change } from '../../storage/journal.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
@@ -49,9 +50,16 @@ export function callChange(record: CallRecord): Change {
   return { id: `call:${record.callRef}`, value: record };
 }
 
-/** The assistant message that carries the model's original tool calls. */
-export function assistantToolCallsMessage(index: number, entries: readonly ToolCallEntry[], createdAt: string, requestId: string, turnId: string): ConversationMessage {
-  return { index, role: 'assistant', content: '', toolCalls: [...entries], createdAt, requestId, turnId };
+/** The received internal result; dispatch alone supplies an adopted response reference. */
+export type ToolBatchResponse = ModelResult & { responseRef?: string };
+
+/** The assistant declaration preserves the exact adopted body beside its original calls. */
+export function assistantToolCallsMessage(index: number, entries: readonly ToolCallEntry[], createdAt: string, requestId: string, turnId: string, response?: ToolBatchResponse): ConversationMessage {
+  return {
+    index, role: 'assistant', content: response?.responseRef !== undefined ? response.text : '',
+    ...(response?.responseRef !== undefined ? { blocks: structuredClone(response.blocks), responseRef: response.responseRef } : {}),
+    toolCalls: [...entries], createdAt, requestId, turnId,
+  };
 }
 
 /** The paired receipt of one call: bounded text the next request carries. */

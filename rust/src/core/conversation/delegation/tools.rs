@@ -103,18 +103,20 @@ pub(crate) async fn run_tool(
             qualification,
         )?;
     }
-    let handled = match handle(
-        session,
-        submission,
-        record,
-        target,
-        turn,
-        call,
-        &prepared,
-        qualification,
-    )
-    .await
-    {
+    let handled = match {
+        let _activity = session.track_tool(call["callRef"].as_str().unwrap_or_default());
+        handle(
+            session,
+            submission,
+            record,
+            target,
+            turn,
+            call,
+            &prepared,
+            qualification,
+        )
+        .await
+    } {
         Ok(handled) => handled,
         Err(error) if PASSTHROUGH.contains(&error.code.as_str()) => return Err(error),
         Err(error) => {

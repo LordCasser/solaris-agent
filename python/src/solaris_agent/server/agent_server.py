@@ -5,6 +5,7 @@ from pathlib import Path
 from ..core.conversation import init_changes
 from ..core.tool import registry as tool_registry
 from ..definitions import split_model, validate_provider
+from ..definitions.tool import RESERVED_NAMES
 from ..errors import ServiceError
 from ..llm import ChatCompletions
 from ..session import Session, require_authority
@@ -51,6 +52,19 @@ def _delegation_binding(catalog, registry, declaration) -> dict:
                          tool_registry.channel_tools(config, registry))
     return {"targets": targets, "maxGeneration": declaration.max_generation,
             "maxChildren": declaration.max_children}
+
+
+def _tool_sources(tools, configurations, delegation) -> dict:
+    """Copy original read sources from the resolved dispatchable tool faces."""
+    sources = {name: [] for name in RESERVED_NAMES}
+    faces = [tools]
+    faces.extend(binding[3] for binding in configurations.values())
+    if delegation is not None:
+        faces.extend(binding[3] for binding in delegation["targets"].values())
+    for face in faces:
+        for tool in face:
+            sources[tool.name] = list(tool.sources)
+    return sources
 
 
 def _principal_key(principal):
@@ -208,8 +222,11 @@ class AgentServer:
         changes = [{"id": "session", "value": {"sessionId": session_id,
                                                "channel": definition.name,
                                                "kind": definition.kind,
+                                               "contentVersion": definition.version,
                                                "owner": principal,
                                                "createdAt": created_at,
+                                               "toolSources": _tool_sources(
+                                                   tools, configurations, delegation),
                                                "toolLimits": _tool_limit_snapshot(
                                                    definition)}}]
         point_kind = None

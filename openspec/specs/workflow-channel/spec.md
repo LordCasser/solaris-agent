@@ -59,11 +59,11 @@ save/finish SHALL 在存在本 invocation 在途调查时以 invalid-workflow-ca
 
 ### Requirement: 进度来自已提交事实
 
-workflow 的公开进度 SHALL 与检查点同批保存；进度与最终结果交付时均按 session-service 检查当前读取权限，不透传内部模型正文增量。固定流程可显示程序已确定的总阶段数，但不得声称存在模型动态计划。不以模型叙述或网络流结束作为阶段或业务完成证明。
+workflow 的业务 input 进度／结果观察 SHALL 与检查点同批保存的公开进度一致；进度与最终结果交付时均按 session-service 检查当前读取权限，不透传内部模型正文增量。独立的 session／conversation 观察按 [session-service「会话范围的模型内容预览」](../session-service/spec.md#requirement-会话范围的模型内容预览) 交付该范围获准的真实预览，不将其当作业务阶段或结果。宿主可声明同步 `progress(checkpoint)` 生成 JSON 业务投影；服务 SHALL 仅在原 initial 和显式 save 边界求值并与对应 checkpoint 同批保存。finish 沿用最近已提交 details，终态 phase 表达业务完成；内部请求缓存或调查候选的更新不自行发布阶段进度。读取及冷开 SHALL 不重新调用 progress。回调重入或并发修改了本次投影所依据的 checkpoint 时，本次 save SHALL 拒绝提交旧投影；停止、原期限和 invocation 资格仍按原最终提交门裁决。固定流程可显示程序已确定的总阶段数，但不得声称存在模型动态计划。不以模型叙述或网络流结束作为阶段或业务完成证明。
 
 #### Scenario: 内部调查已输出候选结论
 - **WHEN** 调查模型正在输出正文或已产生候选结论，但流程尚未采用该结果
-- **THEN** 观察只显示已提交的流程位置，不交付内部正文 delta、不提前报告阶段或整体完成；采用与进度提交后才公开相应结论
+- **THEN** 业务 input 的观察只显示已提交的流程位置，不交付内部正文 delta、不提前报告阶段或整体完成；采用与进度提交后才公开相应结论
 
 #### Scenario: 最终报告仍在校验时重连
 - **WHEN** 调用方重新建立该输入的观察

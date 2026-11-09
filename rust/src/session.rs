@@ -9,25 +9,40 @@
 
 use crate::definitions::Channel;
 
+mod activity;
 mod branch;
 mod branch_view;
 mod admission;
 mod continuation;
+mod context;
 mod driver;
+mod fact_read;
+mod facts;
 mod handle;
 pub(crate) mod history;
+mod inputs;
+mod input_list;
 mod interactive;
 mod r#loop;
 mod read;
+mod request_material;
+mod response;
 mod state;
 mod steer;
 mod stop;
 mod submission;
+mod tool_value;
+mod usage;
 pub(crate) mod timeline_commit;
+mod watch;
 mod workflow;
 
+pub use activity::ActivityQuery;
+pub use facts::ToolFactsQuery;
+pub use input_list::InputQuery;
 pub use handle::{Authorize, Decision, ResolveCredential, Session};
 pub use history::MessageQuery;
+pub use watch::{WatchQuery, WatchStream};
 pub(crate) use history::ContextHistory;
 pub(crate) use handle::{DelegationBinding, ResolvedConfiguration, SessionParts};
 pub use stop::{CancelOptions, CancelScope, QueueChoice};
@@ -36,6 +51,8 @@ pub(crate) use state::{
     CHILD_PREFIX, ChildState, Finalize, INBOX_PREFIX, OPEN_TURNS, SessionState, Target,
 };
 pub use submission::Submission;
+pub use tool_value::ToolValueQuery;
+pub use usage::UsageQuery;
 
 /// 把一次动作交给宿主授权回调:拒绝是 `forbidden` 403,当前无法确认是
 /// `authorization-unavailable` 503(调用方应停而不败,不当作失败)。
@@ -157,6 +174,7 @@ mod tests {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            progress: None,
             initial: initial.clone(),
             advance: advance.clone(),
             read_output: None,
@@ -171,6 +189,7 @@ mod tests {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            progress: None,
             initial,
             advance,
             read_output: None,

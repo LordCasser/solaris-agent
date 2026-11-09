@@ -1,7 +1,7 @@
 /** Explicit workflow continuation: stage a fixed rewind checkpoint, then use session admission. */
 import { deliver } from '../core/conversation/inbox.js';
 import { ServiceError } from '../errors/serviceError.js';
-import { checkedRecord, WORKFLOW_KEY } from '../records/checkpoint.js';
+import { bindInput, checkedRecord, WORKFLOW_KEY } from '../records/checkpoint.js';
 import { checkedTimeline } from '../records/timeline.js';
 import { newRef } from '../util/ids.js';
 import { clone, isJsonObject } from '../util/json.js';
@@ -61,10 +61,11 @@ export function continueWorkflow(session: Session, requestId: string, options: {
   // The staged History reads retain their original authorization; execution
   // remains the workflow driver's decision after persistent admission.
   const staged = deliver('next-turn', () => locate(session, branchId), () => undefined, location => {
-    const checkpoint = clone(checkedRecord(location.snapshot.records.get(WORKFLOW_KEY)));
+    let checkpoint = clone(checkedRecord(location.snapshot.records.get(WORKFLOW_KEY)));
     if (Object.keys(checkpoint.investigations).length === 0) session.check('read');
     for (const entry of Object.values(checkpoint.investigations)) readHistory(session, location.snapshot, entry.conversationKey);
     validateInput(requestId, location.source.content);
+    checkpoint = bindInput(checkpoint, requestId, location.source.requestId);
     checkpoint.scope = newRef();
     const record: InputRecord = {
       requestId, content: location.source.content, status: 'accepted', acceptedAt: now(), branchId,

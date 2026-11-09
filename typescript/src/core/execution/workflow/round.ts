@@ -9,7 +9,7 @@
 import { ServiceError } from '../../../errors/serviceError.js';
 import { parseAttemptKey, uniqueAttemptForms } from '../../../records/attempt.js';
 import type { IdentifiedAttempt } from '../../../records/attempt.js';
-import type { ModelResult } from '../../../llm/types.js';
+import type { DispatchResult } from '../dispatch.js';
 import { expired } from '../../../util/time.js';
 import { isJsonObject } from '../../../util/json.js';
 import { buildInteractiveMessages } from '../../context/messages.js';
@@ -37,11 +37,13 @@ function freeze(port: WorkflowPort, carrier: Investigation): FrozenAnswer | null
   const config = carrier.binding.configuration;
   const attribution = requestAttribution(port.channel.kind, 'answer', port.requestId, carrier.conversation);
   const frozen = buildRequest(config, carrier.binding.model, messages, attribution, carrier.modelTools);
+  frozen.record.historySource = structuredClone(history.historySource);
   if (port.settled() || port.signal.aborted) return null;
   port.persistRequest(frozen.ref, frozen.record);
   return compactBeforeDispatch({
     model: carrier.binding.model, provider: carrier.binding.provider, protocol: port.protocol, signal: port.signal, deadlineAt: port.deadline(),
     settled: () => port.settled(), check: () => port.check('execute'), secret: () => port.secretFor(carrier.binding),
+    attemptObservation: (ref, number) => port.attemptObservation?.(ref, number),
     recordAttempt: (ref, attempt) => port.recordSummaryAttempt(ref, attempt),
     append: changes => port.appendContext(changes),
   }, history, { requestRef: frozen.ref, record: frozen.record });
@@ -52,8 +54,10 @@ function freeze(port: WorkflowPort, carrier: Investigation): FrozenAnswer | null
     The round checks its own `execute` authority before the call, so a refusal is
     one dispatch fact among the others; its deadline is checked once for the whole
     round instead, and a cancelled attempt closes as stop-unknown. */
-async function send(port: WorkflowPort, carrier: Investigation, frozen: { requestRef: string; record: FrozenRequest }): Promise<ModelResult | null> {
+async function send(port: WorkflowPort, carrier: Investigation, frozen: { requestRef: string; record: FrozenRequest }): Promise<DispatchResult | null> {
   return await dispatchAttempt({
+    requestRef: frozen.requestRef,
+    attemptObservation: (ref, number) => port.attemptObservation?.(ref, number),
     request: frozen.record,
     protocol: port.protocol,
     provider: carrier.binding.provider,
@@ -75,12 +79,17 @@ async function send(port: WorkflowPort, carrier: Investigation, frozen: { reques
   });
 }
 
-/** Keep one plain-text stop and append the runtime completion feedback. */
-function rememberPlainText(port: WorkflowPort, carrier: Investigation, text: string): void {
+/** Keep one actual model result and append the runtime completion feedback. */
+function rememberPlainText(port: WorkflowPort, carrier: Investigation, result: DispatchResult): void {
   const base = carrier.messages.length;
   const conversation = carrier.conversation;
+  const message = {
+    role: 'assistant' as const,
+    content: result.text,
+    ...(result.responseRef === undefined ? {} : { blocks: structuredClone(result.blocks), responseRef: result.responseRef }),
+  };
   port.append([
-    appendChange(conversation, base, { role: 'assistant', content: text }, port.requestId, conversation.turnId),
+    appendChange(conversation, base, message, port.requestId, conversation.turnId),
     appendChange(conversation, base + 1, { role: 'user', content: END_FEEDBACK }, port.requestId, conversation.turnId),
   ]);
 }
@@ -148,9 +157,9 @@ export async function runRound(port: WorkflowPort, carrier: Investigation, chain
   const result = await send(port, carrier, frozen);
   if (result === null) return false;
   if ((result.toolCalls?.length ?? 0) === 0) {
-    rememberPlainText(port, carrier, result.text);
+    rememberPlainText(port, carrier, result);
     return true;
   }
-  const outcome = await runToolBatch(chain, port.signal, result.toolCalls ?? [], committedCalls(port, carrier));
+  const outcome = await runToolBatch(chain, port.signal, result.toolCalls ?? [], committedCalls(port, carrier), result);
   return !outcome.done;
 }

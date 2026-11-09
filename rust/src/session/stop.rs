@@ -23,6 +23,7 @@ use super::submission::Submission;
 use super::workflow;
 use crate::core::surface::submission_view;
 use crate::errors::{Error, Result};
+use crate::records::attempt::select_attempts;
 use crate::records::timeline;
 use crate::storage::Journal;
 use crate::util::now;
@@ -476,8 +477,10 @@ impl Session {
     /// attempt 先以 `pending` 登记再派发,终态记录在同一个日志 id 下替换它:
     /// 调用中途崩溃留下的是真实事实,不是不可见的模型调用。停止或已收尾的
     /// 输入同时拒绝登记与补全。日志键是 `attempt:<reference>:<number>`
-    /// (A13-P1),序号取记录自身的 `number` 字段——现在恒为 1,同一 reference
-    /// 的不同次尝试靠它区分,重试聚合不会静默少计。
+    /// (A13-P1),序号取记录自身的 `number` 字段,同一 reference 的不同次尝试
+    /// 靠它区分。原 state helper 冻结计量且拒绝覆盖已有终态。
+    /// ordinary succeeded 还与 close 的 begin_close 竞争同一次 state 锁:
+    /// 关闭先行就返回 false，pending/failed 与 stop-unknown 收束仍走原路径。
     pub(crate) fn record_attempt(
         &self,
         request_id: &str,
@@ -485,15 +488,10 @@ impl Session {
         attempt: &Value,
     ) -> Result<bool> {
         let mut state = self.lock();
-        if state.settled_for(request_id) {
+        if self.closing() && attempt["status"] == "succeeded" {
             return Ok(false);
         }
-        state
-            .append(&[change(
-                format!("attempt:{reference}:{}", attempt["number"]),
-                attempt.clone(),
-            )])
-            .map(|_| true)
+        state.record_attempt(request_id, reference, attempt)
     }
 
     /// 将当前记录中符合归属的 pending attempts 一次性记为未知;输入事实不受影响。
@@ -506,7 +504,7 @@ impl Session {
         let mut state = self.lock();
         let changes = stop_unknown_changes(&state.journal, request_id)?;
         if !changes.is_empty() {
-            state.append(&changes)?;
+            state.append_observed_attempts(&changes)?;
             state.apply(&changes);
         }
         Ok(())
@@ -573,8 +571,9 @@ impl Session {
     ///
     /// 关闭保留可恢复检查点:不是业务取消,不写停止裁决或终态记录;之后追加
     /// 返回 `session-closed`。排队输入从未开始执行,因此不需要收尾。委派 child
-    /// 的驱动任务先协作取消并 abort,再等待结算,保证 Journal 关闭时没有在途
-    /// 写入者。
+    /// 的驱动任务先协作取消并 abort,句柄留给原 quiesce/child join 领取,
+    /// 每次领取的集合共用 100ms 结算窗口。超界可放弃仍在同步回调中的任务;
+    /// closing/原 invocation 与 Journal 关闭守卫阻止其迟到采用。
     ///
     /// 关闭先立起 `closing` 闸门:结算中的调查因此只做有限的本地收尾,不再提交
     /// 候选或 workflow 终态——否则会留下"父调查已 completed 而 child 仍 working"
@@ -585,6 +584,8 @@ impl Session {
             // 接纳先行时其驱动任务已经登记,本次快照不会漏等。
             let mut state = self.lock();
             self.begin_close();
+            // 关闭从开始就使已有观察失效:不先泄露排队的终态,也不等业务 join。
+            state.end_observers();
             state.cancel_timer();
             state.submissions.values().cloned().collect()
         };
@@ -737,84 +738,11 @@ fn has_open_turn(state: &SessionState, record: Option<&Value>) -> bool {
         .is_some_and(|turn| OPEN_TURNS.contains(&turn["status"].as_str().unwrap_or_default()))
 }
 
-/// A logical attempt selected from either its legacy or suffixed journal key.
-/// `value` borrows the current Journal projection; selection never copies the log.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SelectedAttempt<'a> {
-    pub(super) id: &'a str,
-    pub(super) request_reference: &'a str,
-    pub(super) number: u64,
-    pub(super) value: &'a Value,
-    suffixed: bool,
-}
-
-/// Select the authoritative persisted form for every `(request reference, number)`.
-/// The suffixed form always wins; disagreeing terminal forms are corrupt.
-pub(super) fn select_attempts(journal: &Journal) -> Result<Vec<SelectedAttempt<'_>>> {
-    let records = journal.records();
-    let mut selected: Vec<SelectedAttempt<'_>> = Vec::new();
-    for id in journal.order() {
-        let Some(key) = id.strip_prefix("attempt:") else {
-            continue;
-        };
-        let Some(value) = records.get(id) else {
-            continue;
-        };
-        let (reference, number, suffixed) = match key.rsplit_once(':') {
-            Some((reference, suffix)) if suffix.parse::<u64>().is_ok() => {
-                let number = suffix.parse::<u64>().expect("parsed suffix");
-                if value["number"].as_u64() != Some(number) {
-                    return Err(Error::new("corrupt-session", 503));
-                }
-                (reference, number, true)
-            }
-            _ => {
-                let Some(number) = value["number"].as_u64() else {
-                    return Err(Error::new("corrupt-session", 503));
-                };
-                (key, number, false)
-            }
-        };
-        if let Some(prior) = selected
-            .iter_mut()
-            .find(|prior| prior.request_reference == reference && prior.number == number)
-        {
-            if prior.suffixed == suffixed {
-                return Err(Error::new("corrupt-session", 503));
-            }
-            let prior_terminal = prior.value["status"] != "pending";
-            let next_terminal = value["status"] != "pending";
-            if prior_terminal && next_terminal && prior.value != value {
-                return Err(Error::new("corrupt-session", 503));
-            }
-            let choose_next = suffixed;
-            if choose_next {
-                *prior = SelectedAttempt {
-                    id,
-                    request_reference: reference,
-                    number,
-                    value,
-                    suffixed,
-                };
-            }
-        } else {
-            selected.push(SelectedAttempt {
-                id,
-                request_reference: reference,
-                number,
-                value,
-                suffixed,
-            });
-        }
-    }
-    Ok(selected)
-}
-
 /// From the authoritative attempt forms, collect pending records owned by the stopped input.
 /// The caller holds SessionState's lock across selection, append, and mirror adoption.
 fn stop_unknown_changes(journal: &Journal, request_id: Option<&str>) -> Result<Vec<Value>> {
     let records = journal.records();
-    select_attempts(journal)?
+    select_attempts(records, journal.order())?
         .into_iter()
         .filter(|attempt| attempt.value["status"] == "pending")
         .filter(|attempt| {
@@ -886,7 +814,7 @@ mod tests {
             ],
         );
 
-        let selected = super::select_attempts(&journal).unwrap();
+        let selected = super::select_attempts(journal.records(), journal.order()).unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id, "attempt:legacy-ref");
         assert_eq!(selected[0].request_reference, "legacy-ref");
@@ -922,7 +850,7 @@ mod tests {
             ],
         );
 
-        let selected = super::select_attempts(&journal).unwrap();
+        let selected = super::select_attempts(journal.records(), journal.order()).unwrap();
         assert_eq!(selected.len(), 7);
         for reference in ["new-terminal", "new-pending", "same-terminal"] {
             let chosen = selected
@@ -970,7 +898,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            super::select_attempts(&journal).unwrap_err().code,
+            super::select_attempts(journal.records(), journal.order()).unwrap_err().code,
             "corrupt-session"
         );
 
@@ -979,7 +907,7 @@ mod tests {
             &[json!({"id": "attempt:bad:2", "value": {"number": 1, "status": "pending"}})],
         );
         assert_eq!(
-            super::select_attempts(&other).unwrap_err().code,
+            super::select_attempts(other.records(), other.order()).unwrap_err().code,
             "corrupt-session"
         );
     }

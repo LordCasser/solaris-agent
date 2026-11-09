@@ -22,6 +22,6 @@ pub use loop_channel::{LoopChannel, define_loop_channel};
 pub(crate) use provider::{split_model, validate_provider};
 pub use tool::{Execute, Parse, Replay, ToModel, ToolDefinition, define_tool};
 pub use workflow_channel::{
-    Advance, Initial, ValidateOutput, WorkflowChannel, WorkflowConfiguration,
+    Advance, Initial, Progress, ValidateOutput, WorkflowChannel, WorkflowConfiguration,
     define_workflow_channel,
 };

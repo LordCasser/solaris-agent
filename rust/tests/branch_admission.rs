@@ -175,6 +175,7 @@ fn workflow_channel(initial_calls: Arc<AtomicUsize>) -> Channel {
             instructions: "probe".into(),
             ..Default::default()
         }],
+        progress: None,
         initial: Arc::new(move |content| {
             initial_calls.fetch_add(1, Ordering::SeqCst);
             Ok(json!({"body": content}))
@@ -274,6 +275,7 @@ async fn explicit_branch_target_is_unsupported_for_generation_and_loop() {
         max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
+        progress: None,
         initial: Arc::new(|content| Ok(json!({"body": content}))),
         advance,
         read_output: None,

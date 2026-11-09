@@ -42,9 +42,21 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[0]["changes"][0]["id"], "session")
         requests = [change for record in records for change in record["changes"]
                     if change["id"].startswith("request:")]
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0]["value"]["model"], "prov/text")
-        self.assertEqual(len(requests[0]["value"]["messages"]), 2)
+        # One completed generation is exactly one request: the freeze and the
+        # response adoption land as two revisions of the same id.
+        self.assertEqual(len({change["id"] for change in requests}), 1)
+        frozen, answered = requests
+        self.assertNotIn("result", frozen["value"])
+        self.assertEqual(answered["id"], frozen["id"])
+        # The physical result keeps stop and blocks; text is derivable from the
+        # text blocks, so only the logical record carries it.
+        self.assertEqual(set(answered["value"]["result"]), {"blocks", "stop"})
+        self.assertNotIn("text", answered["value"]["result"])
+        self.assertEqual(session.journal.records[answered["id"]]["result"],
+                         {"text": "answer", "stop": "stop",
+                          "blocks": [{"type": "text", "text": "answer"}]})
+        self.assertEqual(frozen["value"]["model"], "prov/text")
+        self.assertEqual(len(frozen["value"]["messages"]), 2)
 
     async def test_same_request_id_returns_original_submission(self):
         protocol = FakeProtocol(text="answer")

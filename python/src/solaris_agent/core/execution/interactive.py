@@ -59,7 +59,7 @@ async def _after_result(session, submission, record, specs, result) -> bool:
         if not await _ready_to_complete(session, record):
             return True
         return not session.complete_turn(submission, record, text,
-                                          assistant_text=text)
+                                          assistant_text=text, _response=result)
     if not specs:
         session.fail_input(submission, record, "unexpected-tool-call")
         return False
@@ -70,7 +70,8 @@ async def _after_result(session, submission, record, specs, result) -> bool:
         return not session.complete_turn(submission, record, output, extra=extra)
 
     return await tool_batch.run_batch(session, session.effective_record(record),
-                                      tool_batch.adopted_calls(result), complete)
+                                      tool_batch.adopted_calls(result), complete,
+                                      response=result)
 
 
 async def _round(session, submission, record, specs) -> bool:

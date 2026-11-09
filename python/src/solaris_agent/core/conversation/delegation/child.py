@@ -5,6 +5,7 @@ import re
 
 from ....errors import ServiceError
 from ....util.ids import new_ref
+from ....util.json_copy import clone
 from ...context import init_message
 from ...execution.generation import stop_text
 from ...execution.qualification import ConversationRun, consume_task
@@ -60,6 +61,8 @@ class Child:
         self.apply_batch = session.apply_batch
         self.check = session.check
         self.record_attempt = session.record_attempt
+        self.observe_attempt = session.observe_attempt
+        self.track_tool = session.track_tool
 
     def _history_context(self):
         """The current path's authorized projection of this child identity."""
@@ -228,7 +231,7 @@ async def drive(session, carrier) -> None:
             return True
         return await tool_batch.run_batch(carrier, owner,
                                           tool_batch.adopted_calls(result),
-                                          complete)
+                                          complete, response=result)
 
     def fail(code):
         close(session, carrier, "failed", code=code)
@@ -246,9 +249,13 @@ async def drive(session, carrier) -> None:
 def _remember_plain(carrier, result) -> None:
     """Keep one plain-text stop and feed the missing-end correction back."""
     text = stop_text(result)
+    assistant = {"role": "assistant", "content": text, "turnId": carrier.turn_id}
+    if result.get("responseRef") is not None:
+        assistant["responseRef"] = result["responseRef"]
+        assistant["blocks"] = clone(result["blocks"])
     batch = []
     append_messages(batch, carrier.conversation, [
-        {"role": "assistant", "content": text, "turnId": carrier.turn_id},
+        assistant,
         {"role": "user", "content": tool_end.FEEDBACK, "turnId": carrier.turn_id}])
     carrier.append(batch)
     carrier.apply_batch(batch)

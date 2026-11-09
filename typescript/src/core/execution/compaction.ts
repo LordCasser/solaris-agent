@@ -15,11 +15,13 @@ import type { ConversationMessage } from '../conversation/conversation.js';
 import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../model/attempt.js';
 import type { AttemptRecord } from '../model/attempt.js';
 import { buildRequest } from '../model/request.js';
+import type { ObservationPort } from '../model/observation.js';
 import type { FrozenRequest } from '../model/request.js';
 import { cancelledAttempt } from './dispatch.js';
 
 /** Consumer fields only: session History supplies this structural result. */
 export type ContextHistory = {
+  readonly historySource: { branchId: string | null; head: string | null; untilCommit: number; conversationKey: string; conversationId: string };
   readonly records: ReadonlyMap<string, unknown>;
   readonly original: readonly ConversationMessage[];
   readonly messages: readonly HistoryMessage[];
@@ -32,7 +34,7 @@ export type ContextHistory = {
 export type FrozenAnswer = { readonly requestRef: string; readonly record: FrozenRequest };
 
 /** The existing input's concrete dispatch and synchronous commit boundaries. */
-export type CompactionPort = {
+export type CompactionPort = ObservationPort & {
   readonly protocol: ProviderProtocol;
   readonly provider: Provider;
   readonly model: ProviderModel;
@@ -88,6 +90,9 @@ export function compactBeforeDispatch(port: CompactionPort, history: ContextHist
     origin: request.origin, purpose: 'summary', owner: request.owner,
   });
   summary.record.summaryFor = frozen.requestRef;
+  if (request.historySource !== undefined) summary.record.historySource = {
+    ...structuredClone(request.historySource), range: { from: span.from, to: span.to },
+  };
   // All source attributes, including the wire identity and output ceiling, stay frozen.
   summary.record.wireModel = request.wireModel;
   if (!fits(estimateInputTokens(summary.record), budget)) throw new ServiceError('context-budget');
@@ -123,7 +128,7 @@ async function sampleSummary(port: CompactionPort, ref: string, request: FrozenR
     if (!port.recordAttempt(ref, pending)) return null;
     let result: ModelResult;
     try {
-      result = await runAttempt(port.protocol, port.provider, request, secret, { signal: port.signal, deadlineAt: port.deadlineAt });
+      result = await runAttempt(port.protocol, port.provider, request, secret, { signal: port.signal, deadlineAt: port.deadlineAt }, port.attemptObservation?.(ref, number));
     } catch (error) {
       const code = error instanceof AttemptAborted ? error.reason : error instanceof ModelError || error instanceof ServiceError ? error.code : 'internal-error';
       const terminal = error instanceof AttemptAborted && error.reason === 'cancelled'
@@ -151,6 +156,12 @@ function adoptSummary(port: CompactionPort, history: ContextHistory, frozen: Fro
     buildInteractiveMessages(replacementMessages(history.original, span, text)),
     { origin: source.origin, purpose: source.purpose, owner: source.owner }, source.tools);
   const record: FrozenRequest = { ...source, messages: replacement.record.messages, frozenAt: replacement.record.frozenAt, replaces: frozen.requestRef, compactionAttempted: true };
+  if (source.historySource !== undefined) record.historySource = structuredClone(source.historySource);
+  // The replacement changes input only: retain the source's original W/O/H,
+  // while estimating its actual new messages and original frozen tool schemas.
+  if (source.contextBudget !== undefined) record.contextBudget = {
+    ...source.contextBudget, estimatedInputTokens: estimateInputTokens(record),
+  };
   if (!fits(estimateInputTokens(record), budget)) throw new ServiceError('context-budget');
   if (stopped(port)) return null;
   checkDeadline(port);

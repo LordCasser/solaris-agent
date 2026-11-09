@@ -42,13 +42,7 @@ pub(crate) fn record_attempt(
         return session.record_attempt(request_id, reference, attempt);
     }
     qualified(session, qualification, |state| {
-        let changes = [crate::session::change(
-            format!("attempt:{reference}:{}", attempt["number"]),
-            attempt.clone(),
-        )];
-        state.append(&changes)?;
-        state.apply_records(&changes);
-        Ok(true)
+        state.record_attempt(request_id, reference, attempt)
     })
 }
 

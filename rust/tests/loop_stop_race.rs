@@ -21,7 +21,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 static SERIAL: AsyncMutex<()> = AsyncMutex::const_new(());
 type Wake = Box<dyn FnOnce() + Send>;
 
-/// 同步宿主回调可停在锁外的授权边界，或锁内原有的纯 initial 边界。
+/// 同步宿主回调可停在锁外的授权或 initial staging 边界。
 struct Gate {
     entered: Semaphore,
     released: Mutex<bool>,
@@ -210,6 +210,7 @@ fn server(
         max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
+        progress: None,
         initial: counts.initial(initial_gate),
         advance: counts.advance(hold),
         read_output: None,
@@ -245,6 +246,9 @@ async fn waiting(server: &AgentServer) -> Arc<Session> {
         tokio::time::timeout(LIMIT, first.wait()).await.unwrap(),
         json!({"status": "completed", "output": {"round": 1}})
     );
+    // finish 发布结果后才在同一 state 锁内 rearm。读到 waiting 也等待该锁释放,
+    // 确保取 fake timer 前完整终态提交(包括 rearm)已经退出。
+    assert_eq!(session.view().unwrap()["loop"]["status"], "waiting");
     session
 }
 
@@ -359,31 +363,20 @@ async fn stop_committed_during_admission_authorization_prevents_a_new_round() {
     }
 }
 
-/// initial 已在接纳锁内执行；取消同时进入真实 API，待该锁释放后必须收掉新轮。
-/// 此用例验证接纳先提交的结果，不声称能控制旧实现两次取锁之间的 Mutex 调度。
+/// initial 在锁外等待时,取消可以先提交停止;迟到轮不能再被接纳。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cancellation_waiting_for_initial_stops_the_committed_round() {
+async fn cancellation_during_initial_prevents_the_uncommitted_round() {
     let _serial = tokio::time::timeout(LIMIT, SERIAL.lock()).await.unwrap();
     let clock = Time::install();
     let directory = tempfile::tempdir().unwrap();
     let counts = Counts::new();
     let protocol = Arc::new(PendingProtocol::default());
     let initial = Gate::new();
-    let cancel_entered = Arc::new(Semaphore::new(0));
-    let authorize: Authorize = {
-        let entered = Arc::clone(&cancel_entered);
-        Arc::new(move |access| {
-            if access["action"] == "cancel" {
-                entered.add_permits(1);
-            }
-            Decision::Allow
-        })
-    };
     let server = server(
         directory.path(),
         &counts,
-        protocol,
-        authorize,
+        Arc::clone(&protocol),
+        Arc::new(|_| Decision::Allow),
         Some(Arc::clone(&initial)),
         true,
     );
@@ -391,36 +384,61 @@ async fn cancellation_waiting_for_initial_stops_the_committed_round() {
     clock.due();
     let callback = tokio::spawn(fired(clock.take()));
     initial.entered().await;
-    let cancel = {
-        let session = Arc::clone(&session);
-        tokio::spawn(async move { session.cancel(CancelOptions::default()).await })
-    };
-    tokio::time::timeout(LIMIT, cancel_entered.acquire())
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
+    // 取消必须先完成,然后才允许 initial 返回,不依赖 Mutex 排队先后。
+    assert_eq!(
+        tokio::time::timeout(LIMIT, session.cancel(CancelOptions::default()))
+            .await
+            .unwrap()
+            .unwrap(),
+        json!({"status": "completed", "output": {"round": 1}})
+    );
+    let stopped = batches(directory.path(), &session);
     initial.release();
     tokio::time::timeout(LIMIT, callback)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(batches(directory.path(), &session), stopped);
+    assert!(session.find_input(&round_id()).unwrap().is_none());
+    assert_eq!(session.view().unwrap()["loop"]["status"], "stopped");
+    assert_eq!(counts.initial.load(Ordering::SeqCst), 2);
+    assert_eq!(counts.advance.load(Ordering::SeqCst), 1);
+    assert_eq!(protocol.0.load(Ordering::SeqCst), 0);
+    assert_eq!(clock.alive(), 0);
+    tokio::time::timeout(LIMIT, server.close()).await.unwrap();
+}
+
+/// 已完成接纳的 active 轮仍由取消在原批闭合,与锁外 staging 的情况区分。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellation_after_admission_stops_the_committed_round_in_one_batch() {
+    let _serial = tokio::time::timeout(LIMIT, SERIAL.lock()).await.unwrap();
+    let clock = Time::install();
+    let directory = tempfile::tempdir().unwrap();
+    let counts = Counts::new();
+    let protocol = Arc::new(PendingProtocol::default());
+    let server = server(
+        directory.path(),
+        &counts,
+        Arc::clone(&protocol),
+        Arc::new(|_| Decision::Allow),
+        None,
+        true,
+    );
+    let session = waiting(&server).await;
+    clock.due();
+    fired(clock.take()).await;
+    let round = session.submit(&round_id(), "fixed").unwrap();
     assert_eq!(
-        tokio::time::timeout(LIMIT, cancel)
+        tokio::time::timeout(LIMIT, session.cancel(CancelOptions::default()))
             .await
-            .unwrap()
             .unwrap()
             .unwrap(),
         json!({"status": "cancelled"})
     );
-    let round = session.submit(&round_id(), "fixed").unwrap();
     assert_eq!(
         tokio::time::timeout(LIMIT, round.wait()).await.unwrap(),
         json!({"status": "cancelled"})
     );
-    tokio::time::timeout(LIMIT, session.when_idle())
-        .await
-        .unwrap();
     let rows = batches(directory.path(), &session);
     let stop = rows
         .iter()
@@ -445,7 +463,6 @@ async fn cancellation_waiting_for_initial_stops_the_committed_round() {
             .any(|item| item["id"] == "loop" && item["value"]["stoppedAt"].is_string())
     );
     assert_eq!(session.view().unwrap()["loop"]["status"], "stopped");
-    assert_eq!(counts.initial.load(Ordering::SeqCst), 2);
     assert_eq!(clock.alive(), 0);
     tokio::time::timeout(LIMIT, server.close()).await.unwrap();
 }

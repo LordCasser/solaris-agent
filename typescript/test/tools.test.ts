@@ -172,7 +172,18 @@ test('a successful call pairs its receipt and the next request carries it', asyn
   assert.equal(typeof calls[0].callRef, 'string');
   assert.equal(calls[0].requestId, 'r1');
   const tail = protocol.requests[1].payload.messages.slice(-2);
-  assert.deepEqual(tail[0], { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'echo', arguments: '{"query":"hi"}' }] });
+  const records = session.journal.snapshot();
+  const declaration = [...records].find(([id, value]) => id.startsWith('message:') && (value as Record<string, unknown>).toolCalls !== undefined)?.[1] as Record<string, unknown>;
+  assert.ok(declaration);
+  assert.equal(typeof declaration.responseRef, 'string');
+  const request = records.get(`request:${declaration.responseRef}`) as Record<string, unknown>;
+  assert.deepEqual(request.result, { stop: 'tools', text: '', blocks: [] });
+  assert.deepEqual(request.owner, { submissionId: 'r1', conversationKey: 'conversation', turnId: calls[0].turnId });
+  assert.equal(typeof declaration.createdAt, 'string');
+  assert.deepEqual(declaration, { index: 2, role: 'assistant', content: '', blocks: [], responseRef: declaration.responseRef,
+    createdAt: declaration.createdAt, requestId: 'r1', turnId: calls[0].turnId,
+    toolCalls: [{ callRef: calls[0].callRef, id: 'c1', name: 'echo', arguments: '{"query":"hi"}' }] });
+  assert.deepEqual(tail[0], declaration);
   assert.deepEqual(tail[1], { role: 'tool', content: '{"echoed":"hi"}', callId: 'c1' });
   const surface = session.messages().messages;
   assert.deepEqual(surface.map(item => [item.role, item.content]), [

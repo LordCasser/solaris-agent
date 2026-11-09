@@ -22,7 +22,7 @@ class WorkflowChannel:
     """
 
     def __init__(self, name, version, execute, initial, advance, read_output,
-                 delegation, limits):
+                 delegation, limits, *, progress=None):
         self.kind = "workflow"
         self.name = name
         self.version = version
@@ -30,6 +30,7 @@ class WorkflowChannel:
         self.initial = initial
         self.advance = advance
         self.read_output = read_output
+        self.progress = progress
         self.limits = limits
         self.delegation = delegation
 
@@ -69,7 +70,7 @@ def _execute(execute) -> dict:
 
 def define_workflow_channel(*, name, version, execute, initial, advance,
                             read_output=None, delegation=None,
-                            limits=None) -> WorkflowChannel:
+                            limits=None, progress=None) -> WorkflowChannel:
     """Validate and freeze one workflow channel declaration.
 
     `initial` parses the admitted input into the workflow state, `advance`
@@ -77,6 +78,8 @@ def define_workflow_channel(*, name, version, execute, initial, advance,
     the optional `read_output` validates the finished output against the
     state before the input completes. `limits` optionally bounds each
     investigation's model rounds and tool calls, and its tool-batch concurrency.
+    `progress(checkpoint)` optionally declares a synchronous JSON business
+    projection. Declaration retains it without calling or checking its result.
     """
     if not isinstance(name, str) or _NAME.fullmatch(name) is None:
         raise ServiceError("invalid-channel-id")
@@ -86,6 +89,8 @@ def define_workflow_channel(*, name, version, execute, initial, advance,
         raise ServiceError("invalid-channel")
     if read_output is not None and not callable(read_output):
         raise ServiceError("invalid-read-output")
+    if progress is not None and not callable(progress):
+        raise ServiceError("invalid-progress")
     frozen = None if delegation is None else parse_delegation(delegation)
     return WorkflowChannel(name, version, _execute(execute), initial, advance,
-                           read_output, frozen, _limits(limits))
+                           read_output, frozen, _limits(limits), progress=progress)

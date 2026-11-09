@@ -65,7 +65,7 @@ interactive/workflow 的 timeline 在同一 session 文件保留冻结分支，�
 
 interactive 可用 `limits.maxQueuedInputs` 限制尚未纳入 turn 的输入数量，省略时不限；满队列普通接纳或 preserve 打断返回 `queue-full/429`，discard 打断可在同批释放旧队列后接纳新输入。三语言的 requestId 与 rewind operationId 均保留完整的 1–128 字符公开身份范围，内部记录前缀不消耗该额度。
 
-当前原生生命周期包括创建或惰性冷开、显式 recover、持久停止、会话关闭和数据卷独占锁。公开消息读取与 workflow 定点工具事实读取已接线；activity/facts/usage 的纯投影、观察流与 HTTP 适配须按各语言实现状态区分，不能将目标服务 API 当作 SDK 已交付入口。工具参数与大证据使用不可变附件引用，授权复核使用原 prepared 快照；验收状态见[矩阵](docs/implementation-matrix.md)。
+当前原生生命周期包括创建或惰性冷开、显式 recover、持久停止、会话关闭和数据卷独占锁。三语言已接公开消息、usage、activity、工具事实页、完整工具值分片、输入查询与业务进度、原请求 context/response 及完整有序 blocks；这些读取固定原提交边界并复核当前权限。三语言已交付 session/conversation 活动观察（含工具 metadata 事件）、原 input 状态/progress/result 与主 turn 消息观察，以及真实预览（delta 流、partials 保留窗口与逐项原材料授权）；观察为有界通知（32 条/1MiB）且不改变已提交业务。三语言全量、源码外分发消费与交叉独立复核已通过，证据见[矩阵](docs/implementation-matrix.md)；HTTP/SSE 适配仍由宿主负责。工具参数与大证据使用不可变附件引用，授权复核使用原 prepared 快照；逐项证据与当前边界见[矩阵](docs/implementation-matrix.md)。
 
 S6 已完成三语言普通工具批的显式有界并行：interactive、workflow 和 loop 的宿主声明 `limits.maxConcurrentTools`（Rust 为 `max_concurrent_tools`），省略为1，随原 session 快照固定；普通工具按固定组重叠外部等待，系统调用仍为串行边界，回执保持模型原序。授权未知、提交拒绝、取消、关闭、原期限与显式恢复已通过真实入口验收；全量、实际包消费和独立审查记录见[实施矩阵](docs/implementation-matrix.md)。S5 已完成三语言 steer：原 submit 接纳、主 step 纳入同一 turn、共享结果及未纳入项的终态 fallback；全量、实际分发消费和独立审查已通过。S7 已完成三语言同一 advance 的原生异步调查组合：不同 key 独立重叠、最新 checkpoint 按 key 合并，同 key 在途唯一，save/finish 最终复核；退出先撤销原 invocation 及创建链后代资格，停止结算全部原 pending attempts，恢复额度沿原身份累计。最终全量、源码外实际分发消费与独立审查记录见同一矩阵。
 

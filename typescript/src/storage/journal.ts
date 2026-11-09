@@ -3,6 +3,7 @@ import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync,
 import { dirname } from 'node:path';
 import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject } from '../util/json.js';
+import { decodeResponses, encodeResponses } from './newresponse.js';
 
 export const MAX_RECORD_BYTES = 1024 * 1024;
 
@@ -52,8 +53,8 @@ function decodeRow(line: string, expectedSeq: number): JournalRow {
 
     Single process, single writer. `records` is the state rebuilt from the log
     at open time and kept current by every committed append, so readers see
-    one record per id with its latest committed value. A private serialized-line
-    index retains physical versions for bounded snapshots. Once a write or fsync
+    one record per id with its latest committed value. A private logical-row
+    index retains full values at physical commits for bounded snapshots. Once a write or fsync
     fails the journal is faulted: every later append is rejected with
     `storage-failed`, never retried or continued. */
 export class Journal {
@@ -82,7 +83,13 @@ export class Journal {
     const complete = data.lastIndexOf(0x0a) + 1;
     this.replay(data.subarray(0, complete));
     const handle = this.openWriter();
-    if (complete !== data.length) this.repairTail(data.subarray(complete), complete, handle);
+    try {
+      if (complete !== data.length) this.repairTail(data.subarray(complete), complete, handle);
+    } catch (error) {
+      this.handle = null;
+      try { closeSync(handle); } catch { /* Preserve the original recovery error. */ }
+      throw error;
+    }
   }
 
   /** Rebuild records from complete lines; seq must be contiguous from 1. */
@@ -95,10 +102,7 @@ export class Journal {
       throw corrupt();
     }
     for (const line of text.slice(0, -1).split('\n')) {
-      const parsed = decodeRow(line, this.seq + 1);
-      for (const change of parsed.changes) this.records.set(change.id, change.value);
-      this.batches.push(line);
-      this.seq += 1;
+      this.publish(this.hydrate(decodeRow(line, this.seq + 1)));
     }
   }
 
@@ -122,22 +126,36 @@ export class Journal {
       A tail is content-complete when it parses as the next well-formed
       batch (JSON.parse plus the version/seq/changes shape checks): the write
       finished and only the newline is missing, so the terminator is
-      persisted and the batch is kept. Anything else is a torn write and is
-      truncated. */
+      persisted and the batch is kept. An invalid outer batch is truncated;
+      a complete batch with a damaged mandatory response body is rejected. */
   private repairTail(tail: Buffer, size: number, handle: number): void {
+    let parsed: JournalRow;
     try {
-      decodeRow(new TextDecoder('utf-8', { fatal: true }).decode(tail), this.seq + 1);
+      parsed = decodeRow(new TextDecoder('utf-8', { fatal: true }).decode(tail), this.seq + 1);
     } catch {
       this.truncateTail(size);
       return;
     }
+    const logical = this.hydrate(parsed);
     try {
       this.writeAll(handle, Buffer.from('\n', 'utf8'));
       fsyncSync(handle);
     } catch {
       throw storageFailure();
     }
-    this.replay(Buffer.concat([tail, Buffer.from('\n', 'utf8')]));
+    this.publish(logical);
+  }
+
+  /** Resolve mandatory bodies for the whole batch before publishing any member. */
+  private hydrate(row: JournalRow): JournalRow {
+    return { ...row, changes: decodeResponses(row.changes, this.records, this.path, options => this.snapshot(options)) };
+  }
+
+  private publish(row: JournalRow): void {
+    const logical = JSON.stringify(row);
+    for (const change of row.changes) this.records.set(change.id, change.value);
+    this.batches.push(logical);
+    this.seq += 1;
   }
 
   /** Open the append handle after the complete prefix replays cleanly. */
@@ -168,6 +186,19 @@ export class Journal {
     return snapshot;
   }
 
+  /** Read isolated versions of one record through a fixed physical commit. */
+  versions(identifier: string, options: { untilSeq?: number } = {}): readonly { commitSeq: number; value: unknown }[] {
+    const versions: { commitSeq: number; value: unknown }[] = [];
+    const untilSeq = options.untilSeq ?? this.seq;
+    for (let seq = 1; seq <= this.seq && seq <= untilSeq; seq += 1) {
+      const row = JSON.parse(this.batches[seq - 1]) as JournalRow;
+      for (const change of row.changes) {
+        if (change.id === identifier) versions.push({ commitSeq: seq, value: change.value });
+      }
+    }
+    return versions;
+  }
+
   /** Validate one batch and append it as a single fsynced JSONL line. */
   append(changes: readonly Change[]): number {
     if (this.handle === null) throw new ServiceError('session-closed', 503);
@@ -179,17 +210,19 @@ export class Journal {
       if (ids.has(change.id)) throw new ServiceError('invalid-change');
       ids.add(change.id);
     }
-    let text: string;
+    let logical: string;
     try {
-      text = `${JSON.stringify({ version: 1, seq: this.seq + 1, changes }, (_key, value) => {
+      logical = JSON.stringify({ version: 1, seq: this.seq + 1, changes }, (_key, value) => {
         if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError('non-finite number');
         return value;
-      })}\n`;
+      });
     } catch {
       throw new ServiceError('invalid-json');
     }
+    const row = JSON.parse(logical) as JournalRow;
+    const physical = { ...row, changes: encodeResponses(row.changes, this.records, this.path, options => this.snapshot(options)) };
+    const text = `${JSON.stringify(physical)}\n`;
     if (Buffer.byteLength(text, 'utf8') > MAX_RECORD_BYTES) throw new ServiceError('record-too-large', 413);
-    const line = text.slice(0, -1);
     try {
       this.writeAll(this.handle, Buffer.from(text, 'utf8'));
       fsyncSync(this.handle);
@@ -198,9 +231,14 @@ export class Journal {
       throw storageFailure();
     }
     for (const change of changes) this.records.set(change.id, change.value);
-    this.batches.push(line);
+    this.batches.push(logical);
     this.seq += 1;
     return this.seq;
+  }
+
+  /** Whether the append handle has been closed; reads never reopen it. */
+  get closed(): boolean {
+    return this.handle === null;
   }
 
   /** Close the append handle; later appends are rejected. */

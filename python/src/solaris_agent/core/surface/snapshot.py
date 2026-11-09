@@ -22,6 +22,7 @@ from the read: a silently skipped attempt would silently change a usage total.
 import re
 
 from ...errors import ServiceError
+from ..conversation import RECORD_KEY
 
 SESSION_KEY = "session"
 INPUT_PREFIX = "input:"
@@ -248,8 +249,8 @@ def owner(requests_index, request) -> dict:
 
     A request's `owner` names the business input, turn and conversation it
     belongs to. A summary request belongs to the same origin as the request it
-    serves, so its own owner must name that same input and turn; a broken
-    chain or a disagreement is a damaged record, not an unattributed attempt.
+    serves, so its own owner must name that same input, turn and conversation;
+    a broken chain or a disagreement is a damaged record, not an unattributed attempt.
     The execution class the sampling ran under is the separate `origin` field
     and is not resolved here: ownership follows the summary link, the
     execution class never does.
@@ -268,10 +269,71 @@ def owner(requests_index, request) -> dict:
         if source is None:
             raise corrupt()
         served = _owner(source)
-        if (resolved["submissionId"], resolved["turnId"]) != (
-                served["submissionId"], served["turnId"]):
+        if resolved != served:
             raise corrupt()
         current = source
+
+
+def checked_owner(records, requests, request) -> dict:
+    """Validate only the frozen ownership closure of a selected request."""
+    resolved = owner(requests, request)
+    submission = resolved["submissionId"]
+    item = records.get(INPUT_PREFIX + submission)
+    if not isinstance(item, dict) or item.get("requestId") != submission:
+        raise corrupt()
+    turn_id = resolved["turnId"]
+    if turn_id is not None:
+        turn = records.get(TURN_PREFIX + turn_id)
+        if (not isinstance(turn, dict) or turn.get("turnId") != turn_id
+                or turn.get("requestId") != submission):
+            raise corrupt()
+    key = resolved["conversationKey"]
+    if (turn_id is None) != (key is None):
+        raise corrupt()
+    if key == RECORD_KEY and item.get("turnId") != turn_id:
+        raise corrupt()
+    checked_conversation(records, key, submission)
+    return resolved
+
+
+def checked_conversation(records, key, submission) -> None:
+    """Follow frozen parent keys; latest ids may change after root recovery."""
+    seen = set()
+    while key is not None:
+        if key in seen:
+            raise corrupt()
+        seen.add(key)
+        conversation = records.get(key)
+        if (not key.startswith(CONVERSATION_PREFIX)
+                or not isinstance(conversation, dict)
+                or conversation.get("key") != key
+                or not isinstance(conversation.get("conversationId"), str)
+                or not conversation["conversationId"]):
+            raise corrupt()
+        current_turn = conversation.get("turnId")
+        if current_turn is not None:
+            if not isinstance(current_turn, str):
+                raise corrupt()
+            turn = records.get(TURN_PREFIX + current_turn)
+            if (not isinstance(turn, dict)
+                    or turn.get("turnId") != current_turn
+                    or turn.get("requestId") != submission):
+                raise corrupt()
+        parent = conversation.get("parent")
+        if parent is None:
+            return
+        if (not isinstance(parent, dict)
+                or not isinstance(parent.get("conversationKey"), str)
+                or not isinstance(parent.get("conversationId"), str)
+                or not parent["conversationId"]
+                or not isinstance(parent.get("turnId"), str)):
+            raise corrupt()
+        turn_id = parent["turnId"]
+        turn = records.get(TURN_PREFIX + turn_id)
+        if (not isinstance(turn, dict) or turn.get("turnId") != turn_id
+                or turn.get("requestId") != submission):
+            raise corrupt()
+        key = parent["conversationKey"]
 
 
 def conversation_id(conversations_index, owner) -> str | None:

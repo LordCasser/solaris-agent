@@ -4,10 +4,11 @@
 //! 单次尝试的等待:到期即停止消费并以 `deadline` 结算(见 attempt)。
 
 mod attempt;
+pub(crate) mod observation;
 mod request;
 
 pub(crate) use attempt::{
     failed_attempt, pending_attempt, run_attempt, started_at, stopped_unknown_attempt,
     succeeded_attempt,
 };
-pub(crate) use request::{Attribution, Purpose, Sampling, build_request};
+pub(crate) use request::{Attribution, Purpose, Sampling, build_request, reestimate_budget};

@@ -18,10 +18,11 @@ import type {
   WorkflowConfiguration,
   WorkflowConfigurationInput,
   WorkflowInitial,
+  WorkflowProgressProjection,
   WorkflowReadOutput,
 } from './workflowChannel.js';
 
-const INPUT_KEYS = ['name', 'version', 'intervalMs', 'execute', 'initial', 'advance', 'readOutput', 'delegation', 'limits'];
+const INPUT_KEYS = ['name', 'version', 'intervalMs', 'execute', 'initial', 'advance', 'progress', 'readOutput', 'delegation', 'limits'];
 
 /** The declared limits of one round: its deadline and its investigation budgets.
 
@@ -39,6 +40,7 @@ export type LoopChannel = {
   execute: { configurations: Readonly<Record<string, WorkflowConfiguration>> };
   initial: WorkflowInitial;
   advance: WorkflowAdvance;
+  progress?: WorkflowProgressProjection;
   /** The per-round execution limits; a round's deadline starts at its admission. */
   limits: Limits;
   readOutput?: WorkflowReadOutput;
@@ -52,6 +54,7 @@ export type LoopChannelInput = {
   execute: { configurations: Readonly<Record<string, WorkflowConfigurationInput>> };
   initial: WorkflowInitial;
   advance: WorkflowAdvance;
+  progress?: WorkflowProgressProjection;
   readOutput?: WorkflowReadOutput;
   delegation?: DelegationInput;
   limits?: Limits;
@@ -78,6 +81,7 @@ export function defineLoopChannel(input: LoopChannelInput): LoopChannel {
   if (typeof raw.version !== 'string' || !raw.version) throw new ServiceError('invalid-channel');
   const intervalMs = readInterval(raw.intervalMs);
   if (typeof raw.initial !== 'function' || typeof raw.advance !== 'function') throw new ServiceError('invalid-channel');
+  if (raw.progress !== undefined && typeof raw.progress !== 'function') throw new ServiceError('invalid-progress');
   if (raw.readOutput !== undefined && typeof raw.readOutput !== 'function') throw new ServiceError('invalid-read-output');
   const channel: LoopChannel = {
     kind: 'loop',
@@ -89,6 +93,7 @@ export function defineLoopChannel(input: LoopChannelInput): LoopChannel {
     advance: raw.advance as WorkflowAdvance,
     limits: readLimits(raw.limits, ROUND_LIMITS),
   };
+  if (raw.progress !== undefined) channel.progress = raw.progress as WorkflowProgressProjection;
   if (raw.readOutput !== undefined) channel.readOutput = raw.readOutput as WorkflowReadOutput;
   if (raw.delegation !== undefined) channel.delegation = parseDelegation(raw.delegation);
   return channel;

@@ -13,7 +13,8 @@ use crate::errors::Result;
 /// 检查点推进并带自己的命名采样配置,loop 在固定时点上重复推进同一条流程声明。
 /// `Workflow` 与 `Loop` 同属"检查点驱动的流程 kind"([`Channel::is_flow`]):
 /// 一轮 loop 就是一条普通 workflow 输入,所以装配与执行链按同一批访问器读它们
-/// 的命名配置与三个回调;间隔与轮次归属只在 session 侧的调度里。
+/// 的命名配置与回调声明;装配仅保留 progress 的原 Arc,不求值;
+/// 间隔与轮次归属只在 session 侧的调度里。
 #[derive(Clone, Debug)]
 pub enum Channel {
     Generation(GenerationChannel),
@@ -79,7 +80,7 @@ impl Channel {
 
     /// 执行链与装配需要的流程声明:workflow 用自己的,loop 投影出同形的一个。
     ///
-    /// 一轮 loop 就是一条普通 workflow 输入——命名配置、调查限额与三个回调的
+    /// 一轮 loop 就是一条普通 workflow 输入——命名配置、调查限额与回调声明的
     /// 形状完全一致,所以执行链只读这一种类型。间隔与单轮期限是调度事实,不在这
     /// 份投影里。只在装配与每轮驱动起点各克隆一次(浅拷贝 Arc 与 Vec)。
     pub fn flow(&self) -> Option<WorkflowChannel> {
@@ -296,6 +297,7 @@ mod tests {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            progress: None,
             initial: Arc::new(|content: &str| Ok(json!(content))),
             advance: Arc::new(|_state, _context| Box::pin(async { Ok(()) })),
             read_output: None,
@@ -313,6 +315,7 @@ mod tests {
             max_model_calls: Some(3),
             max_tool_calls: None,
             max_concurrent_tools: None,
+            progress: None,
             initial: Arc::new(|content: &str| Ok(json!(content))),
             advance: Arc::new(|_state, _context| Box::pin(async { Ok(()) })),
             read_output: Some(Arc::new(

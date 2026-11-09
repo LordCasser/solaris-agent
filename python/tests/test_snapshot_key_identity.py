@@ -43,9 +43,8 @@ def request_record(ref="req-1", *, origin="interactive-turn", purpose="answer",
     """One frozen request as the writer stores it: identity only in the key."""
     record = {"model": model, "wireModel": "m", "maxOutputTokens": 8,
               "messages": [], "frozenAt": NOW, "origin": origin,
-              "purpose": purpose}
-    if owner is not None:
-        record["owner"] = owner
+              "purpose": purpose,
+              "owner": {"submissionId": "r1"} if owner is None else owner}
     return ("request:" + ref, record)
 
 
@@ -177,7 +176,8 @@ class AttemptIndexTests(KeyIdentityCase):
 
     def test_a_preview_binds_the_pending_attempt_number_under_new_keys(self):
         records = records_of(
-            SESSION, INPUT, request_record(owner={"submissionId": "r1"}),
+            SESSION, (INPUT[0], {**INPUT[1], "status": "accepted"}),
+            request_record(owner={"submissionId": "r1"}),
             new_attempt("req-1", 1, status="failed", error="deadline"),
             new_attempt("req-1", 2, status="pending"))
         runtime = {
@@ -205,7 +205,7 @@ class AttemptIndexTests(KeyIdentityCase):
 
     def test_a_legacy_key_takes_its_ordinal_from_the_record(self):
         records = records_of(
-            SESSION, request_record(),
+            SESSION, INPUT, request_record(),
             legacy_attempt("req-1", number=2, status="failed",
                            error="deadline", usage_values={"input": 5}))
         attempts = snapshot.attempts(records)
@@ -239,7 +239,7 @@ class AttemptIndexTests(KeyIdentityCase):
 
     def test_a_reference_containing_a_colon_keeps_its_ordinal(self):
         records = records_of(
-            SESSION, request_record("a:b"),
+            SESSION, INPUT, request_record("a:b"),
             new_attempt("a:b", 2, usage_values={"input": 7}, final=["input"]))
         attempts = snapshot.attempts(records)
         self.assertEqual([item["number"] for item in attempts["a:b"]], [2])
@@ -280,7 +280,7 @@ class MixedKeyTests(KeyIdentityCase):
         settled = {"status": "failed", "error": "deadline",
                    "usage_values": {"input": 10}}
         records = records_of(
-            SESSION, request_record(),
+            SESSION, INPUT, request_record(),
             legacy_attempt("req-1", **settled),
             new_attempt("req-1", 1, **settled))
         attempts = snapshot.attempts(records)
@@ -302,7 +302,8 @@ class AssociationTests(KeyIdentityCase):
 
     def test_key_parsed_requests_feed_activity_and_usage(self):
         records = records_of(
-            SESSION, INPUT,
+            SESSION, ("input:r1", {**INPUT[1], "turnId": "t1"}),
+            ("turn:t1", {"turnId": "t1", "requestId": "r1", "status": "completed"}),
             request_record(owner={"submissionId": "r1", "turnId": "t1",
                                   "conversationKey": "conversation:main"}),
             conversation_record("conversation:main", "c0"),

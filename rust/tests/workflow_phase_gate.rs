@@ -102,6 +102,7 @@ fn channel(advance: Advance, looping: bool, read_output: Option<ValidateOutput>)
             version: "1".into(),
             interval_ms: 3_600_000,
             configurations,
+            progress: None,
             initial: Arc::new(|_| Ok(json!({}))),
             advance,
             timeout_ms: Some(60_000),
@@ -117,6 +118,7 @@ fn channel(advance: Advance, looping: bool, read_output: Option<ValidateOutput>)
             name: "flow".into(),
             version: "1".into(),
             configurations,
+            progress: None,
             initial: Arc::new(|_| Ok(json!({}))),
             advance,
             max_model_calls: None,
@@ -285,12 +287,12 @@ async fn pending_gate(looping: bool) {
 }
 #[tokio::test]
 async fn workflow_rejects_until_all_investigations_return() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     pending_gate(false).await;
 }
 #[tokio::test]
 async fn loop_rejects_until_all_investigations_return() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     pending_gate(true).await;
 }
 
@@ -450,18 +452,18 @@ async fn callback_gate(callback: Callback, finishing: bool, looping: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authorization_reentry_is_rechecked_for_save_and_finish() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     callback_gate(Callback::Authorize, false, false).await;
     callback_gate(Callback::Authorize, true, false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn output_validation_reentry_is_rechecked_for_finish() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     callback_gate(Callback::Output, true, false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn final_clock_reentry_is_unlocked_and_rechecked() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     callback_gate(Callback::Clock, false, false).await;
     callback_gate(Callback::Clock, true, false).await;
     callback_gate(Callback::Clock, true, true).await;
@@ -508,7 +510,7 @@ async fn journal_gate(looping: bool) {
 }
 #[tokio::test]
 async fn final_deadline_uses_the_time_after_host_callbacks() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     for finishing in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let late = Arc::new(AtomicBool::new(false));
@@ -579,7 +581,7 @@ async fn final_deadline_uses_the_time_after_host_callbacks() {
 
 #[tokio::test]
 async fn loop_rearm_observes_released_gate_and_committed_progress_even_if_arm_panics() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let directory = tempfile::tempdir().unwrap();
     let context_slot: Arc<Mutex<Option<WorkflowContext>>> = Arc::new(Mutex::new(None));
     let rearmed = Arc::new(AtomicBool::new(false));
@@ -624,7 +626,7 @@ async fn loop_rearm_observes_released_gate_and_committed_progress_even_if_arm_pa
 
 #[tokio::test]
 async fn cached_investigation_stays_inflight_through_its_read_callback() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let directory = tempfile::tempdir().unwrap();
     let protocol = Arc::new(Held::default());
     let context_slot: Arc<Mutex<Option<WorkflowContext>>> = Arc::new(Mutex::new(None));
@@ -688,7 +690,7 @@ async fn cached_investigation_stays_inflight_through_its_read_callback() {
 
 #[tokio::test]
 async fn direct_request_wait_does_not_become_an_investigation_phase_barrier() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let directory = tempfile::tempdir().unwrap();
     let protocol = Arc::new(Held::default());
     let advance: Advance = {
@@ -723,13 +725,26 @@ async fn direct_request_wait_does_not_become_an_investigation_phase_barrier() {
         held["workflow"]["saved"],
         json!({"1": {"during_request": true}})
     );
-    assert_eq!(held["workflow"]["requests"]["direct"]["text"], "answer");
+    // Physical row omits the text behind the explicit reference; the logical value keeps it.
+    assert!(
+        held["workflow"]["requests"]["direct"]
+            .get("text")
+            .is_none()
+    );
+    let reference = held["workflow"]["requests"]["direct"]["responseRef"]
+        .as_str()
+        .expect("actual producer ref");
+    assert_eq!(
+        held["workflow"]["requests"]["direct"]["status"],
+        "completed"
+    );
+    assert_eq!(held[&format!("request:{reference}")]["result"]["blocks"][0]["text"], "answer");
     owner.close().await;
 }
 
 #[tokio::test]
 async fn journal_rejection_preserves_checkpoint_terminal_and_changed() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     journal_gate(false).await;
     journal_gate(true).await;
 }

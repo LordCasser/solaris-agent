@@ -3,6 +3,7 @@ import type { ConversationMessage } from '../conversation/conversation.js';
 import { isPrefix } from '../conversation/conversation.js';
 import type { TurnRecord } from '../conversation/turn.js';
 import { ServiceError } from '../../errors/serviceError.js';
+import type { ContentBlock } from '../../llm/types.js';
 import { isJsonObject } from '../../util/json.js';
 
 /** Terminal projection of one input: cancelled, blocked and discarded stay distinct. */
@@ -67,11 +68,18 @@ export type LoopSection = {
     `turnId` is the turn whose processing produced the message, so every page
     entry says which turn it belongs to (session-service §messages). Tool
     receipts surface their bounded content plus the tool name, callRef and
-    error flag; the stored evidence value itself never appears here. */
+    error flag; the stored evidence value itself never appears here.
+
+    An accepted assistant answer carries its ordered text/reasoning `blocks`,
+    the same full body `Session.response()` returns (interactive-channel
+    §reasoning-attempt), so history and the accepted response agree. The field
+    is present only when the stored message has one: a message saved without
+    blocks gains no invented block. Private fields stay private. */
 export type MessageView = {
   index: number;
   role: 'user' | 'assistant' | 'tool';
   content: string;
+  blocks?: ContentBlock[];
   createdAt: string;
   requestId?: string;
   turnId?: string;
@@ -133,7 +141,11 @@ export function turnView(turn: TurnRecord): SubmissionResult | null {
   return { status: turn.status, code: turn.code ?? 'internal-error' };
 }
 
-/** Project one persisted message; the private initialization prefix has no public view. */
+/** Project one persisted message; the private initialization prefix has no public view.
+
+    The accepted answer body is copied block by block in its stored order, so a
+    reader can never mutate the persisted record through the projection and a
+    later read still sees the same body. Only the assistant role has one. */
 export function messageView(message: ConversationMessage): MessageView | null {
   if (isPrefix(message) || message.role === 'system') return null;
   const view: MessageView = {
@@ -144,6 +156,9 @@ export function messageView(message: ConversationMessage): MessageView | null {
   };
   if (message.requestId !== undefined) view.requestId = message.requestId;
   if (message.turnId !== undefined) view.turnId = message.turnId;
+  if (message.role === 'assistant' && message.blocks !== undefined) {
+    view.blocks = message.blocks.map(block => ({ type: block.type, text: block.text }));
+  }
   if (message.role === 'tool') {
     view.name = message.name ?? '';
     view.callRef = message.callRef ?? '';

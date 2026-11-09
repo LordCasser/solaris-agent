@@ -130,7 +130,25 @@ impl WorkflowContext {
     /// 成功不能再推进流程。
     pub fn save(&self, value: Value) -> Result<()> {
         self.admissible()?;
-        // 最后一个宿主回调先返回，之后 gate→state 只做纯检查与原子提交。
+        if self.session.flow().is_some_and(|flow| flow.progress.is_some()) {
+            let at = now();
+            let (version, prospective) = {
+                let _gate = self.phase_gate()?;
+                self.session
+                    .prepare_checkpoint(value, |state| self.qualify_phase(state, &at))?
+            };
+            // progress 可重入 save/investigate/停止;两把锁均不跨越宿主回调。
+            let projected = self.session.evaluate_progress(prospective)?;
+            let at = now();
+            let _gate = self.phase_gate()?;
+            self.session
+                .commit_projected_checkpoint(version, projected, |state| {
+                    self.qualify_phase(state, &at)
+                })?;
+            self.changed.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        // 未声明 progress 保持原单门 latest 合并路径与回调次数。
         let at = now();
         let gate = self.phase_gate()?;
         self.session.commit_checkpoint(
@@ -335,6 +353,7 @@ impl WorkflowContext {
             &self.session,
             sampling,
             &messages,
+            None,
             &[],
             attribution,
             deadline.as_deref(),
@@ -359,6 +378,8 @@ impl WorkflowContext {
             &self.session,
             sampling,
             &self.submission,
+            &reference,
+            1,
             &request,
             &secret,
             deadline.as_deref(),
@@ -374,8 +395,20 @@ impl WorkflowContext {
                 Err(invalid())
             }
             Ok(Dispatch::Result(result)) => {
-                let text = stop_text(&result)?;
                 let attempt = succeeded_attempt(&result, started.as_deref());
+                let text = match stop_text(&result) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        qualification::record_attempt(
+                            &self.session,
+                            Some(self.invocation.as_ref()),
+                            &self.request_id(),
+                            &reference,
+                            &attempt,
+                        )?;
+                        return Err(error);
+                    }
+                };
                 self.session.commit_sample(
                     &self.request_id(),
                     &reference,

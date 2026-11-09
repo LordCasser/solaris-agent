@@ -114,7 +114,7 @@ impl Session {
         )?;
         let receipt = receipt(operation_id, point_id, &current, &branch, commit_seq);
         let changes = switch(frozen, &branch, operation_id, &receipt);
-        state.journal.append(&changes)?;
+        state.append_raw(&changes)?;
         state.apply(&changes);
         Ok(created(receipt))
     }

@@ -104,7 +104,10 @@ async def resume(session, carrier, turn_id, record, call_record) -> None:
     prepared = arguments.prepare(call_record["rawArguments"],
                                  OBSERVE_SPEC["parameters"])
     entries = resolve_targets(session, carrier, turn_id, prepared)
-    reason = await _await_targets(session, entries, record)
+    if not _resume_active(session, record):
+        return
+    with carrier.track_tool(call_record["callRef"]):
+        reason = await _await_targets(session, entries, record)
     if not _resume_active(session, record) or carrier._calls[
             call_record["callRef"]]["status"] != "running":
         return

@@ -11,6 +11,7 @@ import hashlib
 import json
 
 from ...errors import ServiceError
+from ...util.json_copy import clone
 from ..conversation import append_messages
 from . import evidence
 
@@ -80,12 +81,16 @@ def reference_prepared(value, directory):
     return {"preparedRef": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
 
 
-def assistant_value(turn_id, calls) -> dict:
-    """The assistant history entry carrying the model's raw tool calls."""
-    return {"role": "assistant", "content": "", "turnId": turn_id,
-            "toolCalls": [{"callRef": call["callRef"], "id": call["id"],
-                           "name": call["name"], "arguments": call["arguments"]}
-                          for call in calls]}
+def assistant_value(turn_id, calls, *, response=None) -> dict:
+    """The original declaration, with body only from an adopted response."""
+    value = {"role": "assistant", "content": "", "turnId": turn_id,
+             "toolCalls": [{"callRef": call["callRef"], "id": call["id"],
+                            "name": call["name"], "arguments": call["arguments"]}
+                           for call in calls]}
+    if response is not None and response.get("responseRef") is not None:
+        value.update(content=response["text"], blocks=clone(response["blocks"]),
+                     responseRef=response["responseRef"])
+    return value
 
 
 def tool_value(turn_id, call, content, is_error) -> dict:
@@ -135,7 +140,7 @@ def open_running(carrier, call, record, prepared=None) -> None:
     carrier.apply_batch([change])
 
 
-def commit_assistant(carrier, turn_id, calls, record=None) -> None:
+def commit_assistant(carrier, turn_id, calls, record=None, *, response=None) -> None:
     """Commit the full original declaration, with optional S6 placeholders.
 
     Each call in a parallel batch starts as running/dispatchStarted=false in
@@ -147,7 +152,8 @@ def commit_assistant(carrier, turn_id, calls, record=None) -> None:
                                                             directory)}
                   for call in calls]
     batch = []
-    append_messages(batch, carrier.conversation, [assistant_value(turn_id, referenced)])
+    append_messages(batch, carrier.conversation, [
+        assistant_value(turn_id, referenced, response=response)])
     if record is not None:
         for call in referenced:
             batch.append({"id": "call:" + call["callRef"],

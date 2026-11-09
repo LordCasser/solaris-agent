@@ -13,12 +13,14 @@ import { countTurnCalls } from '../../tool/records.js';
 import type { BatchOutcome, ToolChain } from '../../tool/batch.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import type { AttemptRecord } from '../../model/attempt.js';
+import type { ObservationPort } from '../../model/observation.js';
 import type { FrozenRequest } from '../../model/request.js';
 import type { TurnOutcome } from '../../conversation/turn.js';
 import { dispatchAttempt } from '../dispatch.js';
+import type { DispatchResult } from '../dispatch.js';
 
 /** The commit boundary one turn needs from its session. */
-export type TurnContext = {
+export type TurnContext = ObservationPort & {
   readonly channel: InteractiveChannel;
   readonly model: ProviderModel;
   readonly provider: Provider;
@@ -64,6 +66,7 @@ function freeze(context: TurnContext, signal: AbortSignal): FrozenAnswer | null 
   const messages = buildInteractiveMessages(history.messages);
   const attribution = requestAttribution('interactive', 'answer', context.requestId, { key: CONVERSATION_KEY, turnId: context.turnId });
   const frozen = buildRequest(context.channel, context.model, messages, attribution, context.tools.length > 0 ? context.tools : undefined);
+  frozen.record.historySource = structuredClone(history.historySource);
   if (context.settled() || signal.aborted) return null;
   context.persistRequest(frozen.ref, frozen.record);
   return compactBeforeDispatch({
@@ -74,6 +77,7 @@ function freeze(context: TurnContext, signal: AbortSignal): FrozenAnswer | null 
       if (decision !== true) throw new ServiceError(decision === false ? 'forbidden' : 'authorization-unavailable');
     },
     secret: () => context.resolveSecret(),
+    attemptObservation: (ref, number) => context.attemptObservation?.(ref, number),
     recordAttempt: (ref, attempt) => context.recordSummaryAttempt(ref, attempt),
     append: changes => context.appendContext(changes),
   }, history, { requestRef: frozen.ref, record: frozen.record });
@@ -93,7 +97,7 @@ function authorize(context: TurnContext): boolean {
     A delegated conversation first consumes accepted messages and joins its
     children: when that gate returns false the answer text is dropped and
     the next model round — with the messages in history — judges again. */
-async function accept(context: TurnContext, result: ModelResult): Promise<boolean> {
+async function accept(context: TurnContext, result: DispatchResult): Promise<boolean> {
   let output: string;
   try {
     output = validatedOutput(result);
@@ -103,12 +107,17 @@ async function accept(context: TurnContext, result: ModelResult): Promise<boolea
     return true;
   }
   if (context.readyToFinish !== undefined && !(await context.readyToFinish())) return false;
-  return context.settle({ status: 'completed', output, answer: output }) !== false;
+  return context.settle({ status: 'completed', output, answer: output,
+    // runAttempt has validated and copied the complete ordered blocks.
+    ...(result.responseRef === undefined ? {} : { response: { responseRef: result.responseRef, blocks: structuredClone(result.blocks!) } }),
+  }) !== false;
 }
 
 /** Send the frozen request once; null means the turn already settled. */
-async function send(context: TurnContext, signal: AbortSignal, frozen: { requestRef: string; record: FrozenRequest }): Promise<ModelResult | null> {
+async function send(context: TurnContext, signal: AbortSignal, frozen: { requestRef: string; record: FrozenRequest }): Promise<DispatchResult | null> {
   return await dispatchAttempt({
+    requestRef: frozen.requestRef,
+    attemptObservation: (ref, number) => context.attemptObservation?.(ref, number),
     request: frozen.record,
     protocol: context.protocol,
     provider: context.provider,
@@ -133,7 +142,7 @@ async function send(context: TurnContext, signal: AbortSignal, frozen: { request
 }
 
 /** Run one received tool-call batch through the tool chain. */
-async function runTools(context: TurnContext, signal: AbortSignal, result: ModelResult): Promise<BatchOutcome | null> {
+async function runTools(context: TurnContext, signal: AbortSignal, result: DispatchResult): Promise<BatchOutcome | null> {
   const chain = context.toolChain;
   const calls = result.toolCalls ?? [];
   if (chain === null) {
@@ -142,7 +151,7 @@ async function runTools(context: TurnContext, signal: AbortSignal, result: Model
     context.settle({ status: 'failed', code: 'unexpected-tool-call' });
     return null;
   }
-  return await runToolBatch(chain, signal, calls, countTurnCalls(chain.records, chain.turnId));
+  return await runToolBatch(chain, signal, calls, countTurnCalls(chain.records, chain.turnId), result);
 }
 
 /** Drive one started turn of the main conversation to its persisted outcome. */

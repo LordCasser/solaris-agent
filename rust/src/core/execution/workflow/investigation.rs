@@ -411,6 +411,7 @@ async fn round(
         session,
         sampling,
         &messages,
+        Some(&history.history_source),
         specs,
         attribution,
         deadline,
@@ -446,6 +447,8 @@ async fn round(
         session,
         sampling,
         submission,
+        &reference,
+        1,
         &request,
         &secret,
         deadline,
@@ -465,7 +468,7 @@ async fn round(
                 )?;
                 return Ok(Flow::Stopped);
             }
-            qualification::record_attempt(
+            let adopted = qualification::record_attempt(
                 session,
                 batch.qualification.as_deref(),
                 &submission.request_id,
@@ -476,10 +479,19 @@ async fn round(
                 .as_array()
                 .is_none_or(|calls| calls.is_empty())
             {
-                remember_plain_text(session, carrier, &result, batch.qualification.as_deref())?;
+                remember_plain_text(
+                    session,
+                    carrier,
+                    &result,
+                    batch.qualification.as_deref(),
+                    adopted.then_some(reference.as_str()),
+                )?;
                 return Ok(Flow::Continue);
             }
-            run_batch(session, submission, record, batch, &adopted_calls(&result)?).await
+            run_batch(
+                session, submission, record, batch, &adopted_calls(&result)?,
+                adopted.then_some((&result, reference.as_str())),
+            ).await
         }
         Err(error) => {
             qualification::record_attempt(
@@ -495,11 +507,17 @@ async fn round(
 }
 
 /// 保存一次普通文本停顿,再把缺失 end 的完成协议反馈注入同一调查。
+///
+/// `response_ref` 只由调用方在本次结果已被原 attempt 采用时给出:assistant 消息
+/// 因此带完整有序 blocks 与该引用,后续冻结 payload 和响应读取共用同一份
+/// canonical result,而不是再存一份正文。未被采用(None)时保持原来的纯文本
+/// 消息形状——运行时反馈两种情况下都不带引用,它不是模型响应。
 fn remember_plain_text(
     session: &Session,
     carrier: &Investigation,
     result: &Value,
     qualification: Option<&dyn Qualification>,
+    response_ref: Option<&str>,
 ) -> Result<()> {
     let text = stop_text(result)?;
     qualification::qualified(session, qualification, |state| {
@@ -507,13 +525,18 @@ fn remember_plain_text(
             .conversation_of(carrier.target())
             .cloned()
             .ok_or_else(corrupt)?;
+        let mut assistant = json!({"role": "assistant", "content": text});
+        if let Some(reference) = response_ref {
+            assistant["blocks"] = result["blocks"].clone();
+            assistant["responseRef"] = json!(reference);
+        }
         let mut changes = Vec::new();
         append_messages(
             &mut changes,
             &carrier.record,
             &conversation,
             vec![
-                json!({"role": "assistant", "content": text}),
+                assistant,
                 json!({"role": "user", "content": tool::FEEDBACK}),
             ],
             &carrier.turn,

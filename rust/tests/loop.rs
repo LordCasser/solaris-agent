@@ -329,6 +329,7 @@ fn loop_channel(advance: Advance, initial: Option<Initial>, timeout_ms: Option<u
         max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
+        progress: None,
         initial: initial
             .unwrap_or_else(|| Arc::new(|content: &str| Ok(json!({"question": content})))),
         advance,
@@ -1452,6 +1453,7 @@ async fn loop_channel_declaration_validation() {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            progress: None,
             initial: initial.clone(),
             advance: idle.clone(),
             read_output: None,
@@ -1541,6 +1543,7 @@ async fn loop_channel_declaration_validation() {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            progress: None,
             initial,
             advance: idle,
             read_output: Some(read_output),

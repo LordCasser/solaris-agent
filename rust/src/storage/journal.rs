@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
 
+use super::response;
+
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 /// 追加写入边界:生产实现是文件句柄,单元测试可注入失败以验证 faulted 不变量。
@@ -33,7 +35,7 @@ impl Sink for File {
 /// 提交都在其上增量更新,因此冷重放与实时追加得到同一投影。`order` 与之
 /// 平行,按提交迹维护 id 的首插顺序(即文件序):BTreeMap 只保留字典序,
 /// 需要"最新追加记录"语义的读取方从这里取接纳时间序。`batches` 另存每个
-/// 已提交批次的物理版本,供按 seq 集合还原历史快照。一次写入或落盘失败后
+/// 已提交批次的完整逻辑版本,供按 seq 集合还原历史快照。一次写入或落盘失败后
 /// 日志即 faulted:之后每次 append 都以 `storage-failed` 拒绝,不重试、
 /// 不继续追加,也不占用序号。
 pub struct Journal {
@@ -41,7 +43,7 @@ pub struct Journal {
     seq: u64,
     records: BTreeMap<String, Value>,
     order: Vec<String>,
-    /// 已提交批次的物理版本:下标 `seq - 1`,值是批内 changes 的独立克隆。
+    /// 已提交批次的完整逻辑版本:下标 `seq - 1`,值是批内 changes 的独立克隆。
     /// 与 `records` 的当前投影分开,只由成功提交或重放的批次追加。
     batches: Vec<Vec<(String, Value)>>,
     handle: Option<Box<dyn Sink>>,
@@ -49,6 +51,41 @@ pub struct Journal {
 }
 
 impl Journal {
+    /// Replace only this Journal's test sink; production writes retain the original sink.
+    #[cfg(test)]
+    pub(crate) fn fail_append(&mut self, on_sync: bool) {
+        struct FailedSink {
+            inner: Box<dyn Sink>,
+            on_sync: bool,
+        }
+        impl Sink for FailedSink {
+            fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+                if self.on_sync {
+                    self.inner.write_all(bytes)
+                } else {
+                    Err(io::Error::other("injected Journal write failure"))
+                }
+            }
+            fn sync_all(&mut self) -> io::Result<()> {
+                Err(io::Error::other("injected Journal sync failure"))
+            }
+        }
+        self.handle = Some(Box::new(FailedSink {
+            inner: self.handle.take().expect("open test Journal"),
+            on_sync,
+        }));
+    }
+
+    /// A thread-local body fault guard, used only by Session's current-thread tests.
+    #[cfg(test)]
+    pub(crate) fn fail_response_body(on_sync: bool) -> impl Drop {
+        response::fail_body(if on_sync {
+            response::BodyFailure::Sync
+        } else {
+            response::BodyFailure::Write
+        })
+    }
+
     /// 打开日志:重放完整行、修复或丢弃不完整尾行,再持有追加句柄。
     ///
     /// 路径不存在即空日志;完整区域内的坏行是 `corrupt-session`,不改文件。
@@ -122,6 +159,25 @@ impl Journal {
         latest
     }
 
+    /// 按 seq 升序枚举单条记录在固定上界内的已提交版本,返回独立克隆。
+    /// `None` 捕获当前 seq;关闭追加句柄不影响读取。
+    pub(crate) fn versions(&self, identifier: &str, until_seq: Option<u64>) -> Vec<(u64, Value)> {
+        let until = until_seq.unwrap_or(self.seq);
+        let mut versions = Vec::new();
+        for (index, changes) in self.batches.iter().enumerate() {
+            let seq = index as u64 + 1;
+            if seq > until {
+                break;
+            }
+            for (id, value) in changes {
+                if id == identifier {
+                    versions.push((seq, value.clone()));
+                }
+            }
+        }
+        versions
+    }
+
     /// 重放完整行,再修复或丢弃一段没有换行结尾的尾字节。
     fn load(&mut self) -> Result<()> {
         let data = match fs::read(&self.path) {
@@ -151,17 +207,7 @@ impl Journal {
         let text = std::str::from_utf8(data).map_err(|_| corrupt_session())?;
         for line in text[..text.len() - 1].split('\n') {
             let row = decode(line, self.seq + 1)?;
-            let batch = row["changes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|change| {
-                    (
-                        change["id"].as_str().unwrap_or_default().to_owned(),
-                        change["value"].clone(),
-                    )
-                })
-                .collect();
+            let batch = self.logical_batch(&row)?;
             self.publish(batch);
         }
         Ok(())
@@ -173,15 +219,33 @@ impl Journal {
     /// 形状校验):成立说明写入已经完成、只差终止符,于是补上新行并保留该批;
     /// 否则是撕裂写入,按最后一个完整行截断。
     fn repair_tail(&mut self, tail: &[u8], size: u64) -> Result<()> {
-        let content_complete =
-            std::str::from_utf8(tail).is_ok_and(|text| decode(text, self.seq + 1).is_ok());
-        if !content_complete {
-            return self.truncate_tail(size);
-        }
-        let mut kept = tail.to_vec();
-        kept.push(b'\n');
+        let row = match std::str::from_utf8(tail)
+            .map_err(|_| corrupt_session())
+            .and_then(|text| decode(text, self.seq + 1))
+        {
+            Ok(row) => row,
+            Err(_) => return self.truncate_tail(size),
+        };
+        // A complete outer batch must hydrate before even its newline is repaired.
+        let batch = self.logical_batch(&row)?;
         self.write_line(b"\n")?;
-        self.replay(&kept)
+        self.publish(batch);
+        Ok(())
+    }
+
+    fn logical_batch(&self, row: &Value) -> Result<Vec<(String, Value)>> {
+        let changes = row["changes"].as_array().ok_or_else(corrupt_session)?;
+        let logical = response::decode(changes, &self.records, &self.path,
+            |seqs, upper| self.snapshot(seqs, upper))?;
+        Ok(logical
+            .into_iter()
+            .map(|change| {
+                (
+                    change["id"].as_str().unwrap_or_default().to_owned(),
+                    change["value"].clone(),
+                )
+            })
+            .collect())
     }
 
     /// 尾修:按最后一个完整行截断并落盘。
@@ -209,15 +273,18 @@ impl Journal {
     /// 写入或落盘失败即置 faulted:坏写不占序号,之后每次 append 都以
     /// `storage-failed` 拒绝,不重试也不在其后继续追加。
     pub fn append(&mut self, changes: &[Value]) -> Result<u64> {
-        let Some(handle) = self.handle.as_mut() else {
+        if self.handle.is_none() {
             return Err(Error::new("session-closed", 503));
-        };
+        }
         if self.faulted {
             return Err(storage_failed());
         }
         validate_changes(changes)?;
-        let mut line = encode_line(self.seq + 1, changes)?;
+        let physical = response::encode(changes, &self.records, &self.path,
+            |seqs, upper| self.snapshot(seqs, upper))?;
+        let mut line = encode_line(self.seq + 1, &physical)?;
         line.push('\n');
+        let handle = self.handle.as_mut().expect("checked append handle");
         let written = write_batch(handle, line.as_bytes());
         if written.is_err() {
             self.faulted = true;
@@ -251,6 +318,11 @@ impl Journal {
         }
         self.batches.push(changes);
         self.seq += 1;
+    }
+
+    /// Whether the append handle has been closed; reading this never changes the journal.
+    pub(crate) fn closed(&self) -> bool {
+        self.handle.is_none()
     }
 
     /// 关闭追加句柄;之后追加返回 `session-closed`。
@@ -296,7 +368,7 @@ fn decode(line: &str, expected_seq: u64) -> Result<Value> {
 fn encode_line(seq: u64, changes: &[Value]) -> Result<String> {
     let line = json!({"version": 1, "seq": seq, "changes": changes});
     let text = serde_json::to_string(&line).map_err(|_| Error::new("invalid-json", 400))?;
-    if text.len() > MAX_RECORD_BYTES {
+    if text.len() + 1 > MAX_RECORD_BYTES {
         return Err(Error::new("record-too-large", 413));
     }
     Ok(text)
@@ -526,6 +598,91 @@ mod tests {
     }
 
     #[test]
+    fn response_journal_sync_failure_faults_without_publishing_but_cold_replays_complete_bytes() {
+        struct SyncFailure(std::fs::File);
+        impl Sink for SyncFailure {
+            fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+                std::io::Write::write_all(&mut self.0, bytes)
+            }
+            fn sync_all(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("injected journal sync failure"))
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let mut journal = Journal::open(&path).unwrap();
+        let blocks = json!([{"type":"text", "text":"界".repeat(10_000)}]);
+        let result = json!({"text":"界".repeat(10_000), "blocks":blocks, "stop":"stop"});
+        let changes = vec![
+            json!({"id":"request:r", "value":{"result":result}}),
+            json!({"id":"attempt:r:1", "value":{"number":1,"status":"succeeded","responseRef":"r",
+                "text":result["text"],"blocks":result["blocks"],"stop":"stop"}}),
+        ];
+        journal.handle = Some(Box::new(SyncFailure(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+        )));
+        assert_eq!(journal.append(&changes).unwrap_err().code, "storage-failed");
+        assert_eq!(journal.seq(), 0);
+        assert!(journal.records().is_empty());
+        assert!(journal.batches.is_empty());
+        assert!(journal.versions("request:r", None).is_empty());
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.is_empty());
+        assert_eq!(
+            journal
+                .append(&[json!({"id":"small", "value":true})])
+                .unwrap_err()
+                .code,
+            "storage-failed"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        journal.close();
+        let cold = Journal::open(&path).unwrap();
+        assert_eq!(cold.seq(), 1);
+        assert_eq!(
+            cold.batches[0],
+            changes
+                .iter()
+                .map(|change| (
+                    change["id"].as_str().unwrap().to_owned(),
+                    change["value"].clone()
+                ))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(cold.records()["request:r"]["result"], result);
+    }
+
+    #[test]
+    fn physical_line_limit_includes_the_newline() {
+        for excess in [0, 1] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("session.jsonl");
+            let mut journal = Journal::open(&path).unwrap();
+            let base = json!({"version":1,"seq":1,"changes":[{"id":"value","value":""}]});
+            let overhead = serde_json::to_vec(&base).unwrap().len() + 1;
+            let text = "x".repeat(MAX_RECORD_BYTES - overhead + excess);
+            let appended = journal.append(&[json!({"id":"value", "value":text})]);
+            if excess == 0 {
+                assert_eq!(appended.unwrap(), 1);
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().len(),
+                    MAX_RECORD_BYTES as u64
+                );
+                journal.close();
+                assert_eq!(Journal::open(&path).unwrap().seq(), 1);
+            } else {
+                assert_eq!(appended.unwrap_err().code, "record-too-large");
+                assert_eq!(journal.seq(), 0);
+                assert!(journal.batches.is_empty());
+                assert!(std::fs::read(&path).unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn complete_tail_without_newline_is_kept_with_its_terminator() {
         let directory = tempfile::tempdir().unwrap();
         let complete = concat!(
@@ -650,7 +807,9 @@ mod tests {
         .unwrap();
         let selected = live.snapshot(Some(&BTreeSet::from([1, 2])), Some(2));
         let latest = live.snapshot(None, None);
+        let versions = live.versions("shared", None);
         live.close();
+        assert_eq!(live.versions("shared", None), versions);
 
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(bytes.last(), Some(&b'\n'));
@@ -662,6 +821,7 @@ mod tests {
             selected
         );
         assert_eq!(cold.snapshot(None, None), latest);
+        assert_eq!(cold.versions("shared", None), versions);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         drop(cold);
 
@@ -671,6 +831,8 @@ mod tests {
         let reopened = Journal::open(&path).unwrap();
         assert_eq!(reopened.seq(), 2, "a torn tail is never committed");
         assert_eq!(reopened.snapshot(None, None), latest);
+        assert_eq!(reopened.versions("shared", None), versions);
+        assert!(reopened.versions("missing", None).is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), complete);
     }
 
@@ -683,6 +845,7 @@ mod tests {
             .append(&[json!({"id": "accepted", "value": true})])
             .unwrap();
         let before = journal.snapshot(None, None);
+        let versions = journal.versions("accepted", None);
         let bytes = std::fs::read(&path).unwrap();
 
         let oversized = "x".repeat(MAX_RECORD_BYTES);
@@ -695,12 +858,62 @@ mod tests {
         );
         assert_eq!(journal.seq(), 1);
         assert!(!journal.records().contains_key("oversized"));
+        assert!(journal.versions("oversized", None).is_empty());
+        assert_eq!(journal.versions("accepted", None), versions);
         assert_eq!(journal.snapshot(None, None), before);
         assert_eq!(
             std::fs::read(&path).unwrap(),
             bytes,
             "size rejection precedes the write"
         );
+    }
+
+    #[test]
+    fn versions_preserve_order_bounds_and_independent_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut journal = journal(directory.path());
+        assert!(journal.versions("shared", None).is_empty());
+        let mut original = json!({"nested": {"count": 1}, "items": [1]});
+        journal
+            .append(&[json!({"id": "shared", "value": original.clone()})])
+            .unwrap();
+        journal
+            .append(&[json!({"id": "unrelated", "value": true})])
+            .unwrap();
+        journal
+            .append(&[json!({"id": "shared", "value": null})])
+            .unwrap();
+        let upper = journal.seq();
+        let expected = vec![(1, original.clone()), (3, Value::Null)];
+        let captured = journal.versions("shared", None);
+        assert_eq!(captured, expected);
+        assert!(journal.versions("missing", None).is_empty());
+        assert!(journal.versions("shared", Some(0)).is_empty());
+        assert_eq!(journal.versions("shared", Some(2)), expected[..1]);
+        assert_eq!(journal.versions("shared", Some(u64::MAX)), expected);
+        original["nested"]["count"] = json!(9);
+        original["items"][0] = json!(9);
+        let mut returned = journal.versions("shared", None);
+        returned[0].1["nested"]["count"] = json!(8);
+        returned[0].1["items"][0] = json!(8);
+        journal
+            .records
+            .insert("shared".into(), json!("projection changed"));
+        journal
+            .append(&[json!({"id": "shared", "value": {"next": true}})])
+            .unwrap();
+        assert_eq!(captured, expected);
+        assert_eq!(journal.versions("shared", Some(upper)), expected);
+        assert_eq!(
+            journal.versions("shared", None)[2],
+            (4, json!({"next": true}))
+        );
+        journal.close();
+        let closed = journal.versions("shared", None);
+        assert_eq!(closed.len(), 3);
+        let cold = Journal::open(directory.path().join("session.jsonl")).unwrap();
+        assert_eq!(cold.versions("shared", None), closed);
+        assert_eq!(cold.versions("shared", Some(upper)), expected);
     }
 
     #[test]

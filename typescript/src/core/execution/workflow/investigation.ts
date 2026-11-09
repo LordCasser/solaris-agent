@@ -49,8 +49,8 @@ function prefixText(instructions: string): string {
 /** One investigation conversation record: stable identity and locked configuration. */
 export type InvestigationConversation = { conversationId: string; key: string; turnId: string; configuration: string };
 
-/** One staged history append: the role and its content. */
-export type AppendedMessage = { role: 'system' | 'user' | 'assistant'; content: string };
+/** One staged history append: its body, with an optional explicit model response. */
+export type AppendedMessage = { role: 'system' | 'user' | 'assistant'; content: string } & Pick<ConversationMessage, 'blocks' | 'responseRef'>;
 
 /** The journal id of one physically ordered message of an investigation. */
 export function messageKey(conversationId: string, index: number): string {
@@ -64,7 +64,12 @@ export function messageKey(conversationId: string, index: number): string {
     any processing, so it carries none — the same split Python's investigation
     keeps. */
 export function appendChange(conversation: InvestigationConversation, index: number, message: AppendedMessage, requestId: string, turnId?: string): Change {
-  const value: ConversationMessage = { index, role: message.role, content: message.content, createdAt: now(), requestId };
+  const value: ConversationMessage = {
+    role: message.role, content: message.content,
+    ...(message.blocks === undefined ? {} : { blocks: message.blocks }),
+    ...(message.responseRef === undefined ? {} : { responseRef: message.responseRef }),
+    index, createdAt: now(), requestId,
+  };
   if (turnId !== undefined) value.turnId = turnId;
   return { id: messageKey(conversation.conversationId, index), value };
 }
@@ -164,6 +169,7 @@ export async function resumeCoordination(port: WorkflowPort, carrier: Investigat
 /** The tool chain of one investigation: its own conversation, turn and history. */
 export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (outcome: TurnOutcome, extra?: readonly Change[]) => boolean | void): ToolChain {
   const chain: ToolChain = {
+    trackTool: ref => port.trackTool(ref),
     definitions: carrier.definitions,
     registry: port.tools,
     ...(port.channel.limits.maxToolCalls === undefined ? {} : { maxToolCalls: port.channel.limits.maxToolCalls }),

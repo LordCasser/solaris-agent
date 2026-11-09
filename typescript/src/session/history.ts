@@ -26,6 +26,7 @@ export type HistorySnapshot = {
   records: ReadonlyMap<string, unknown>;
 };
 export type ContextHistory = {
+  historySource: { branchId: string | null; head: string | null; untilCommit: number; conversationKey: string; conversationId: string };
   records: ReadonlyMap<string, unknown>;
   original: readonly ConversationMessage[];
   messages: readonly HistoryMessage[];
@@ -226,7 +227,7 @@ function conversationKey(snapshot: HistorySnapshot, conversationId: unknown): st
 }
 
 /** Observe counts are the original consumed prefix, including an open declaration. */
-function observedMessages(history: readonly ConversationMessage[], item: Record<string, unknown>): ConversationMessage[] {
+export function observedMessages(history: readonly ConversationMessage[], item: Record<string, unknown>): ConversationMessage[] {
   if (!count(item.modelCalls) || !count(item.toolCalls)) throw corrupt();
   if (item.modelCalls === 0 && item.toolCalls === 0) return [];
   let models = 0;
@@ -346,11 +347,17 @@ export function readHistory(session: Session, snapshot: HistorySnapshot, key = C
 
 /** Authorize the fixed original history before projecting its adopted summary. */
 export function readContext(session: Session, snapshot: HistorySnapshot, key = CONVERSATION_KEY, throughIndex?: number): ContextHistory {
+  const conversation = snapshot.records.get(key);
+  if (!isJsonObject(conversation) || !nonempty(conversation.conversationId)) throw new ServiceError('conversation-forbidden', 403);
+  // Capture identity before readHistory invokes any host authorization callback.
+  const historySource = {
+    branchId: snapshot.branchId, head: snapshot.head, untilCommit: snapshot.untilCommit,
+    conversationKey: key, conversationId: conversation.conversationId,
+  };
   const original = readHistory(session, snapshot, key, throughIndex);
-  // readHistory has checked this conversation record in the same snapshot.
-  const conversation = snapshot.records.get(key) as { conversationId: string };
-  const { messages, compaction } = projectMessages(snapshot.records, original, conversation.conversationId);
+  const { messages, compaction } = projectMessages(snapshot.records, original, historySource.conversationId);
   return {
+    historySource,
     records: snapshot.records, original, messages, compaction, untilCommit: snapshot.untilCommit,
     recheck: () => { readHistory(session, snapshot, key, throughIndex); },
   };

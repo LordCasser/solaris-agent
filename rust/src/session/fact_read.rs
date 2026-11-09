@@ -1,0 +1,447 @@
+//! Current material reads for original producers; no executable registry lookup.
+
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::facts::{corrupt, text};
+use super::history::{self, HistorySnapshot};
+use super::{Decision, Session};
+use crate::core::context::{project_history, source_messages};
+use crate::core::conversation::read_messages;
+use crate::core::tool::evidence;
+use crate::errors::{Error, Result};
+use crate::records::{read_sources, timeline};
+
+type Identity = (Option<String>, u64, String);
+type ArtifactIdentity = (String, u64);
+
+pub(super) struct MaterialRead<'a> {
+    session: &'a Session,
+    owner: &'a Value,
+    physical: &'a BTreeMap<String, Value>,
+    prepared: BTreeMap<Identity, Value>,
+    raw_artifacts: BTreeSet<ArtifactIdentity>,
+    decoded_artifacts: BTreeSet<ArtifactIdentity>,
+    retained_bytes: usize,
+    original_bytes: bool,
+}
+
+impl<'a> MaterialRead<'a> {
+    pub(super) fn new(
+        session: &'a Session,
+        owner: &'a Value,
+        physical: &'a BTreeMap<String, Value>,
+    ) -> Self {
+        Self {
+            session,
+            owner,
+            physical,
+            prepared: BTreeMap::new(),
+            raw_artifacts: BTreeSet::new(),
+            decoded_artifacts: BTreeSet::new(),
+            retained_bytes: 0,
+            original_bytes: false,
+        }
+    }
+
+    /// UTF-8 bytes temporarily retained for unique raw and decoded artifacts.
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    /// Value chunks validate JSON but preserve the artifact's exact committed
+    /// bytes. Facts retain their existing canonical encoding check.
+    pub(super) fn for_value(
+        session: &'a Session,
+        owner: &'a Value,
+        physical: &'a BTreeMap<String, Value>,
+    ) -> Self {
+        Self {
+            original_bytes: true,
+            ..Self::new(session, owner, physical)
+        }
+    }
+
+    /// The caller has already authorized this exact producer and its closure.
+    pub(super) fn value_bytes(&mut self, call: &Value, field: &str) -> Result<Vec<u8>> {
+        match field {
+            "arguments" => {
+                let value = call
+                    .get("prepared")
+                    .filter(|value| !value.is_null())
+                    .ok_or_else(|| Error::new("tool-value-not-found", 404))?;
+                if marker(value, "preparedRef") {
+                    self.artifact_bytes(value, "preparedRef")
+                } else {
+                    Ok(evidence::serialize(value))
+                }
+            }
+            "evidence" => {
+                let value = call
+                    .get("evidence")
+                    .filter(|value| !value.is_null())
+                    .ok_or_else(|| Error::new("tool-value-not-found", 404))?;
+                let fields = value.as_object().ok_or_else(corrupt)?;
+                if fields.len() == 1 && fields.contains_key("value") {
+                    Ok(evidence::serialize(&value["value"]))
+                } else if marker(value, "artifactRef") {
+                    self.artifact_bytes(value, "artifactRef")
+                } else {
+                    Err(corrupt())
+                }
+            }
+            _ => Err(Error::new("invalid-fact-range", 400)),
+        }
+    }
+
+    pub(super) fn authorize(&mut self, view: &HistorySnapshot, items: &[Value]) -> Result<()> {
+        let mut done = BTreeSet::new();
+        for item in items {
+            let reference = text(item, "callRef")?;
+            let call = view
+                .records
+                .get(&format!("call:{reference}"))
+                .ok_or_else(corrupt)?;
+            self.visit(
+                view,
+                call,
+                text(item, "conversationId")?,
+                &mut BTreeSet::new(),
+                &mut done,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn visit(
+        &mut self,
+        view: &HistorySnapshot,
+        call: &Value,
+        cid: &str,
+        visiting: &mut BTreeSet<String>,
+        done: &mut BTreeSet<Identity>,
+    ) -> Result<()> {
+        let reference = text(call, "callRef")?;
+        let identity = (view.head.clone(), view.until_commit, reference.to_owned());
+        if visiting.contains(reference) {
+            return Err(corrupt());
+        }
+        if done.contains(&identity) {
+            return Ok(());
+        }
+        if absent(call, "prepared") && absent(call, "evidence") {
+            // Unknown or parse-rejected declarations expose metadata only.
+            done.insert(identity);
+            return Ok(());
+        }
+        let name = text(call, "name")?;
+        let sources = read_sources::tool_sources(&view.records, name)?
+            .ok_or_else(|| Error::new("authorization-unavailable", 503))?;
+        if absent(call, "prepared") {
+            return Err(corrupt());
+        }
+        if !self.prepared.contains_key(&identity) {
+            let saved = &call["prepared"];
+            let prepared = if marker(saved, "preparedRef") {
+                // No tool body and no artifact I/O precede this sources-only read.
+                self.read(&sources, None)?;
+                self.artifact(saved, "preparedRef")?
+            } else {
+                saved.clone()
+            };
+            self.prepared.insert(identity.clone(), prepared);
+        }
+        let prepared = self.prepared.get(&identity).ok_or_else(corrupt)?.clone();
+        self.read(&sources, Some(json!({"name":name, "arguments":prepared})))?;
+        visiting.insert(reference.to_owned());
+        match name {
+            "read_artifact" => {
+                let artifact = text(&prepared, "artifactRef")?;
+                let mut producer = None;
+                'messages: for message in self.messages(view, cid)? {
+                    let candidates = self.message_producers(view, &[message], cid)?;
+                    for candidate in candidates {
+                        if candidate["callRef"] == reference {
+                            break 'messages;
+                        }
+                        if evidence::owned_refs(&candidate)
+                            .iter()
+                            .any(|owned| owned == artifact)
+                        {
+                            producer = Some(candidate);
+                            break 'messages;
+                        }
+                    }
+                }
+                if let Some(producer) = producer {
+                    self.visit(view, &producer, cid, visiting, done)?;
+                } else if !absent(call, "evidence") {
+                    return Err(corrupt());
+                }
+            }
+            "conversation_observe" if !absent(call, "evidence") => {
+                // Only after the system producer itself is allowed may evidence
+                // be read to locate its actual receipt prefix dependencies.
+                let value = self.evidence(&call["evidence"])?;
+                for item in value["items"].as_array().ok_or_else(corrupt)? {
+                    let target = text(item, "conversationId")?;
+                    let messages = self.messages(view, target)?;
+                    let receipts = history::observed_receipts(&messages, item)?;
+                    for producer in self.message_producers(view, &receipts, target)? {
+                        self.visit(view, &producer, target, visiting, done)?;
+                    }
+                }
+            }
+            "conversation_message" if prepared["mode"] == "ask" && !absent(call, "evidence") => {
+                let (request_key, request) =
+                    history::ask_request(&view.records, &view.order, call)?;
+                let original_view = self.ask_snapshot(view, request)?;
+                if original_view.records.contains_key(request_key) {
+                    return Err(corrupt());
+                }
+                let target = text(&prepared, "conversationId")?;
+                let original = self.messages(&original_view, target)?;
+                let frozen = request["messages"].as_array().ok_or_else(corrupt)?;
+                if frozen.len() < 3
+                    || frozen[frozen.len() - 2]["role"] != "system"
+                    || frozen.last() != Some(&json!({"role":"user", "content":prepared["content"]}))
+                {
+                    return Err(corrupt());
+                }
+                let sources = source_messages(
+                    &original_view.records,
+                    &original,
+                    &frozen[..frozen.len() - 2],
+                    target,
+                )?;
+                for producer in self.message_producers(&original_view, &sources, target)? {
+                    self.visit(&original_view, &producer, target, visiting, done)?;
+                }
+            }
+            _ => {}
+        }
+        visiting.remove(reference);
+        done.insert(identity);
+        Ok(())
+    }
+
+    pub(super) fn authorize_model(&self, model: &str) -> Result<()> {
+        let access = json!({"action":"read", "channel":self.session.channel().name(),
+            "sessionId":self.session.session_id(), "principal":self.session.principal(),
+            "sources":[], "model":model});
+        self.decide(&access)
+    }
+
+    fn read(&self, sources: &[String], tool: Option<Value>) -> Result<()> {
+        let mut access = json!({"action":"read", "channel":self.session.channel().name(),
+            "sessionId":self.session.session_id(), "principal":self.session.principal(), "sources":sources});
+        if let Some(tool) = tool {
+            access["tool"] = tool;
+        }
+        self.decide(&access)
+    }
+
+    fn decide(&self, access: &Value) -> Result<()> {
+        self.session.check_metadata_reader(self.owner)?;
+        let decision = (self.session.authorize())(access);
+        self.session.check_metadata_reader(self.owner)?;
+        match decision {
+            Decision::Allow => Ok(()),
+            Decision::Deny => Err(Error::new("forbidden", 403)),
+            Decision::Unknown => Err(Error::new("authorization-unavailable", 503)),
+        }
+    }
+
+    fn artifact(&mut self, saved: &Value, key: &str) -> Result<Value> {
+        let data = self.artifact_bytes(saved, key)?;
+        let value = serde_json::from_slice(&data).map_err(|_| corrupt())?;
+        if !self.original_bytes && evidence::serialize(&value) != data {
+            return Err(corrupt());
+        }
+        let bytes = saved["bytes"]
+            .as_u64()
+            .filter(|bytes| *bytes > 0)
+            .ok_or_else(corrupt)?;
+        let identity = (text(saved, key)?.to_owned(), bytes);
+        if self.decoded_artifacts.insert(identity) {
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
+        }
+        Ok(value)
+    }
+
+    fn artifact_bytes(&mut self, saved: &Value, key: &str) -> Result<Vec<u8>> {
+        self.session.check_metadata_reader(self.owner)?;
+        let bytes = saved["bytes"]
+            .as_u64()
+            .filter(|bytes| *bytes > 0)
+            .ok_or_else(corrupt)?;
+        let reference = text(saved, key)?.to_owned();
+        let data = evidence::read(&self.session.artifacts_dir(), &reference)
+            .map_err(|_| corrupt())?;
+        self.session.check_metadata_reader(self.owner)?;
+        if data.len() as u64 != bytes {
+            return Err(corrupt());
+        }
+        std::str::from_utf8(&data).map_err(|_| corrupt())?;
+        serde_json::from_slice::<Value>(&data).map_err(|_| corrupt())?;
+        if self.raw_artifacts.insert((reference, bytes)) {
+            self.retained_bytes = self.retained_bytes.saturating_add(data.len());
+        }
+        Ok(data)
+    }
+
+    fn evidence(&mut self, saved: &Value) -> Result<Value> {
+        let fields = saved.as_object().ok_or_else(corrupt)?;
+        if fields.len() == 1 && fields.contains_key("value") {
+            return Ok(saved["value"].clone());
+        }
+        if marker(saved, "artifactRef") {
+            return self.artifact(saved, "artifactRef");
+        }
+        Err(corrupt())
+    }
+
+    pub(super) fn messages(&self, view: &HistorySnapshot, cid: &str) -> Result<Vec<Value>> {
+        let prefix = format!("message:{cid}:");
+        let count = self
+            .physical
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .count();
+        let conversation = json!({"conversationId":cid,"messageCount":count});
+        // Validate the original physical namespace, including a superseded root
+        // lifecycle. Path filtering may then retain sparse physical positions.
+        read_messages(self.physical, &conversation)?;
+        project_history(&view.records, &conversation)
+    }
+
+    pub(super) fn message_producers(
+        &self,
+        view: &HistorySnapshot,
+        messages: &[Value],
+        cid: &str,
+    ) -> Result<Vec<Value>> {
+        let mut producers = Vec::new();
+        let mut seen = BTreeSet::new();
+        for message in messages {
+            let mut refs = Vec::new();
+            if let Some(calls) = message.get("toolCalls") {
+                for call in calls.as_array().ok_or_else(corrupt)? {
+                    refs.push(text(call, "callRef")?);
+                }
+            }
+            if message["role"] == "tool" {
+                refs.push(text(message, "callRef")?);
+            }
+            for reference in refs {
+                let Some(call) = view.records.get(&format!("call:{reference}")) else {
+                    if message["role"] == "assistant" {
+                        continue;
+                    }
+                    return Err(corrupt());
+                };
+                if call["callRef"] != reference || call["turnId"] != message["turnId"] {
+                    return Err(corrupt());
+                }
+                let turn = view
+                    .records
+                    .get(&format!("turn:{}", text(call, "turnId")?))
+                    .ok_or_else(corrupt)?;
+                if turn["requestId"] != call["requestId"] {
+                    return Err(corrupt());
+                }
+                // Require the call's declaration/receipt to stay in this exact
+                // original conversation; no cross-conversation callRef relay.
+                let original = self.messages(view, cid)?;
+                let mut declaration = None;
+                let mut receipt = None;
+                for entry in &original {
+                    if let Some(calls) = entry.get("toolCalls") {
+                        for declared in calls.as_array().ok_or_else(corrupt)? {
+                            if declared["callRef"] == reference {
+                                if declared["name"] != call["name"]
+                                    || entry["turnId"] != call["turnId"]
+                                    || declaration
+                                        .replace((
+                                            text(declared, "id")?,
+                                            entry["index"].as_u64().ok_or_else(corrupt)?,
+                                        ))
+                                        .is_some()
+                                {
+                                    return Err(corrupt());
+                                }
+                            }
+                        }
+                    }
+                    if entry["role"] == "tool" && entry["callRef"] == reference {
+                        if entry["name"] != call["name"]
+                            || entry["turnId"] != call["turnId"]
+                            || entry["isError"].as_bool().is_none()
+                            || receipt
+                                .replace((
+                                    text(entry, "callId")?,
+                                    entry["index"].as_u64().ok_or_else(corrupt)?,
+                                ))
+                                .is_some()
+                        {
+                            return Err(corrupt());
+                        }
+                    }
+                }
+                if let Some((receipt_id, receipt_index)) = receipt {
+                    let (declared_id, declaration_index) = declaration.ok_or_else(corrupt)?;
+                    if receipt_id != declared_id || receipt_index <= declaration_index {
+                        return Err(corrupt());
+                    }
+                }
+                if seen.insert(reference) {
+                    producers.push(call.clone());
+                }
+            }
+        }
+        Ok(producers)
+    }
+
+    fn ask_snapshot(&self, view: &HistorySnapshot, request: &Value) -> Result<HistorySnapshot> {
+        let upper = request["historyUntilCommit"]
+            .as_u64()
+            .filter(|upper| (1..=view.until_commit).contains(upper))
+            .ok_or_else(corrupt)?;
+        let mut seqs = None;
+        for (key, value) in &view.records {
+            if key.starts_with(timeline::NODE_PREFIX) {
+                let seq = value["seq"].as_u64().ok_or_else(corrupt)?;
+                if seq <= upper {
+                    seqs.get_or_insert_with(BTreeSet::new).insert(seq);
+                }
+            }
+        }
+        let state = self.session.lock();
+        let records = state.journal.snapshot(seqs.as_ref(), Some(upper));
+        let order = state
+            .journal
+            .order()
+            .iter()
+            .filter(|id| records.contains_key(*id))
+            .cloned()
+            .collect();
+        Ok(HistorySnapshot {
+            records,
+            order,
+            branch_id: view.branch_id.clone(),
+            head: view.head.clone(),
+            until_commit: upper,
+        })
+    }
+}
+
+fn absent(value: &Value, key: &str) -> bool {
+    value.get(key).is_none_or(Value::is_null)
+}
+fn marker(value: &Value, key: &str) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.len() == 2 && fields.contains_key(key) && fields.contains_key("bytes")
+    })
+}

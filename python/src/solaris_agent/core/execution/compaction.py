@@ -21,10 +21,12 @@ from ..context.compaction import (NOTE, adopted, check_summary, closed_range,
                                   summary_input)
 from ..model import (build_request, failed_attempt, pending_attempt, run_attempt,
                      succeeded_attempt)
+from ..model.request import reestimate_budget
 from ...errors import ModelError, ServiceError
 from ...llm import estimate_input_tokens
 from ...records.closure import closed_step_ends
 from ...util.ids import new_ref
+from ...util.json_copy import clone
 from ...util.time import expired, now
 from ..tool.dispatch import check_execution
 from .generation import started_at
@@ -139,6 +141,10 @@ def _summary_request(source, entry, request_ref, messages, span, request, histor
                                          purpose="summary",
                                          owner=request["owner"])
     summary["summaryFor"] = request_ref
+    summary["historySource"] = {
+        **clone(request["historySource"]),
+        "range": {"from": span["from"], "to": span["to"]},
+    }
     return summary_ref, summary, payload["references"]
 
 
@@ -182,7 +188,9 @@ async def _sample(carrier, record, summary_ref, request, secret):
         try:
             result = await run_attempt(
                 carrier.protocol, carrier.provider, request, secret,
-                record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None))
+                record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
+                observation=carrier.observe_attempt(
+                    record["requestId"], summary_ref, number))
         except (TimeoutError, ModelError) as error:
             terminal = failed_attempt(_code(error), started_at(attempt), error)
             carrier.record_attempt(record["requestId"], summary_ref,
@@ -212,10 +220,12 @@ def _adopt(carrier, record, budget, frozen, span, messages, summary_ref, text,
     request_ref, request = frozen
     replacement_ref = new_ref()
     replacement = {**request,
+                   "historySource": clone(request["historySource"]),
                    "messages": replacement_messages(messages, span, text),
                    "replaces": request_ref, "compactionAttempted": True,
                    "frozenAt": now()}
-    replacement_tokens = estimate_input_tokens(replacement)
+    replacement["contextBudget"] = reestimate_budget(replacement)
+    replacement_tokens = replacement["contextBudget"]["estimatedInputTokens"]
     if not _can_continue(carrier, record):
         return frozen
     if not fits(replacement_tokens, budget):

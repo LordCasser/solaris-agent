@@ -243,8 +243,27 @@ test('a direct request samples once without tools and caches its text', async t 
   assert.equal(payload.tools, undefined);
   assert.deepEqual(payload.messages.map(message => message.role), ['system', 'user']);
   assert.equal(payload.messages[1].content, 'material');
-  const final = values(journalLines(dataDir, session), 'workflow').at(-1) as Record<string, unknown>;
-  assert.deepEqual(final.requests, { q1: { status: 'completed', text: 'direct' } });
+  // F11:缓存条目改携本次实际采样的引用,正文不再随缓存落到物理行上看。
+  const lines = journalLines(dataDir, session);
+  const final = values(lines, 'workflow').at(-1) as Record<string, unknown>;
+  const batch = lines.find(line => line.changes.some(change => change.id === 'workflow')
+    && line.changes.some(change => change.id.startsWith('request:')));
+  assert.ok(batch !== undefined);
+  const adopted = batch.changes.find(change => change.id.startsWith('request:'));
+  assert.ok(adopted !== undefined);
+  const actualRef = adopted.id.slice('request:'.length);
+  assert.deepEqual(final.requests, { q1: { status: 'completed', responseRef: actualRef } });
+  // 这个引用就是唯一一次真实采样:原 request 的 result、显式 succeeded attempt 与
+  // 稳定 key 缓存在同一 JSONL 行内提交。
+  assertTimelineBatch(batch, [`request:${actualRef}`, `attempt:${actualRef}:1`, 'workflow']);
+  assert.deepEqual([...new Set(entries(lines, 'request:').map(change => change.id))], [`request:${actualRef}`]);
+  assert.deepEqual(adopted.value.result, { blocks: [{ type: 'text', text: 'direct' }], stop: 'stop' });
+  const attempt = batch.changes[1]?.value as Record<string, unknown>;
+  assert.deepEqual([attempt.status, attempt.responseRef], ['succeeded', actualRef]);
+  // 逻辑检查点与公开读取还原同一份正文。
+  const logical = session.journal.records.get('workflow') as Record<string, unknown>;
+  assert.deepEqual(logical.requests, { q1: { status: 'completed', text: 'direct', responseRef: actualRef } });
+  assert.equal(session.response(actualRef).text, 'direct');
 });
 
 test('a rejected finish output fails the input and keeps the saved phases', async t => {

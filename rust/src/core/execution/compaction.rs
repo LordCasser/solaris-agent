@@ -12,8 +12,8 @@ use crate::core::context::compaction::{
     new_compaction, replacement_messages, summary_input_for_range, summary_references,
 };
 use crate::core::model::{
-    Attribution, Purpose, Sampling, build_request, failed_attempt, pending_attempt, started_at,
-    succeeded_attempt,
+    Attribution, Purpose, Sampling, build_request, failed_attempt, pending_attempt,
+    reestimate_budget, started_at, succeeded_attempt,
 };
 use crate::errors::{Error, Result};
 use crate::llm::chat_completions::estimate_input_tokens;
@@ -105,6 +105,11 @@ pub(crate) async fn compact_before_dispatch(
         },
     );
     summary["summaryFor"] = json!(reference);
+    if let Some(history_source) = request.get("historySource") {
+        let mut source = history_source.clone();
+        source["range"] = json!({"from": span["from"], "to": span["to"]});
+        summary["historySource"] = source;
+    }
     if !fits(estimate_input_tokens(&summary) as u64, budget) {
         return Ok(Some(frozen));
     }
@@ -163,6 +168,7 @@ pub(crate) async fn compact_before_dispatch(
     replacement["replaces"] = json!(reference);
     replacement["compactionAttempted"] = json!(true);
     replacement["frozenAt"] = json!(now());
+    reestimate_budget(&mut replacement);
     if !fits(estimate_input_tokens(&replacement) as u64, budget) {
         return Ok(Some(frozen));
     }
@@ -256,6 +262,8 @@ async fn sample_summary(
             session,
             sampling,
             submission,
+            reference,
+            number,
             request,
             secret,
             deadline,

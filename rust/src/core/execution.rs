@@ -105,14 +105,16 @@ pub(crate) fn attribution(
 /// 冻结请求、记录它、检查执行授权并取凭证,返回请求引用、记录与密钥。
 ///
 /// `specs` 是本次请求的有效工具 schema:非空时冻结进请求记录,模型伪调
-/// 未提供的工具不得执行。`attribution` 是本次采样的执行归属(见
-/// [`attribution`])。服务侧失败与到期竞争时期限优先于撤权与授权
+/// 未提供的工具不得执行。`history_source` 借用调用方实际读取的固定 History
+/// 坐标,有值时与 payload 在首批一起保存,不重取 Session 历史。
+/// `attribution` 是本次采样的执行归属(见 [`attribution`])。服务侧失败与到期竞争时期限优先于撤权与授权
 /// 不明:这些失败一旦发生在本输入已到期之后,统一按 `deadline` 结算。
 /// 派发前再检查一次期限,到期不发。
 pub(crate) fn prepare(
     session: &Arc<Session>,
     sampling: Sampling<'_>,
     messages: &[Value],
+    history_source: Option<&Value>,
     specs: &[Value],
     attribution: Attribution,
     deadline: Option<&str>,
@@ -121,6 +123,7 @@ pub(crate) fn prepare(
         session,
         sampling,
         messages,
+        history_source,
         specs,
         attribution,
         deadline,
@@ -132,6 +135,7 @@ pub(crate) fn prepare_qualified(
     session: &Arc<Session>,
     sampling: Sampling<'_>,
     messages: &[Value],
+    history_source: Option<&Value>,
     specs: &[Value],
     attribution: Attribution,
     deadline: Option<&'_ str>,
@@ -139,7 +143,10 @@ pub(crate) fn prepare_qualified(
 ) -> Result<(String, Value, String)> {
     qualification::check(session, qualification)?;
     let bounded = |error| expiry_first(deadline, error);
-    let (reference, request) = build_request(sampling, messages, specs, attribution);
+    let (reference, mut request) = build_request(sampling, messages, specs, attribution);
+    if let Some(history_source) = history_source {
+        request["historySource"] = history_source.clone();
+    }
     qualification::qualified(session, qualification, |state| {
         state.append(&[crate::session::change(
             format!("request:{reference}"),
@@ -166,12 +173,14 @@ pub(crate) async fn dispatch(
     session: &Session,
     sampling: Sampling<'_>,
     submission: &Submission,
+    reference: &str,
+    number: u64,
     request: &Value,
     secret: &str,
     deadline: Option<&str>,
 ) -> Result<Dispatch> {
     dispatch_qualified(
-        session, sampling, submission, request, secret, deadline, None,
+        session, sampling, submission, reference, number, request, secret, deadline, None,
     )
     .await
 }
@@ -180,6 +189,8 @@ pub(crate) async fn dispatch_qualified(
     session: &Session,
     sampling: Sampling<'_>,
     submission: &Submission,
+    reference: &str,
+    number: u64,
     request: &Value,
     secret: &str,
     deadline: Option<&'_ str>,
@@ -196,12 +207,22 @@ pub(crate) async fn dispatch_qualified(
             return Err(Error::new("context-budget", 400));
         }
     }
+    let observations = qualification::qualified(session, qualification, |state| {
+        if session.closing() || state.settled_for(&submission.request_id) {
+            return Ok(None);
+        }
+        state.observe_attempt(reference, number).map(Some)
+    })?;
+    let Some(observations) = observations else {
+        return Ok(Dispatch::Cancelled);
+    };
     let attempt = run_attempt(
         session.protocol().as_ref(),
         sampling.provider,
         request,
         secret,
         deadline,
+        observations,
     );
     tokio::pin!(attempt);
     tokio::select! {

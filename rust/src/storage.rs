@@ -6,6 +6,7 @@
 
 mod journal;
 mod lock;
+mod response;
 
 pub use journal::Journal;
 pub use lock::VolumeLock;

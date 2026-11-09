@@ -31,7 +31,7 @@ function freezeRequest(session: Session, channel: GenerationChannel, requestId: 
   const messages = buildGenerationMessages(channel.instructions, content);
   const attribution = requestAttribution('generation', 'answer', requestId);
   const frozen = buildRequest(channel, session.model, messages, attribution);
-  session.journal.append([{ id: `request:${frozen.ref}`, value: frozen.record }]);
+  session.commitChanges([{ id: `request:${frozen.ref}`, value: frozen.record }]);
   return { requestRef: frozen.ref, record: frozen.record };
 }
 
@@ -67,6 +67,8 @@ function failOrBlock(session: Session, submission: Submission, record: InputReco
     attempt record. */
 async function dispatch(session: Session, submission: Submission, record: InputRecord, frozen: { requestRef: string; record: FrozenRequest }): Promise<ModelResult | null> {
   return await dispatchAttempt({
+    requestRef: frozen.requestRef,
+    attemptObservation: (ref, number) => session.attemptObservation(ref, number),
     request: frozen.record,
     protocol: session.protocol,
     provider: session.provider,
@@ -78,15 +80,14 @@ async function dispatch(session: Session, submission: Submission, record: InputR
     // The input authorized once, before this dispatch, so a refusal that never
     // reached a call keeps the input's own terminal instead of an attempt.
     recordsUnsent: false,
-    // A failed generation attempt has never carried the dispatch cause, so a
-    // failure that already observed usage records none of it (A15 divergence
-    // from the turn and investigation paths, preserved as it stands).
-    keepsCause: false,
+    // Keep the dispatch cause so failed attempts retain protocol-observed usage
+    // and final fields, matching the turn and investigation paths.
+    keepsCause: true,
     deadlineFirst: true,
     // An error outside the error contract escapes to the session's drive shell.
     settlesUnknown: false,
     fail: code => failOrBlock(session, submission, record, code),
-    cancel: () => session.recordStopUnknown(),
+    cancel: () => session.recordStopUnknown(record.requestId),
   });
 }
 

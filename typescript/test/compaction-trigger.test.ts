@@ -185,14 +185,30 @@ for (const kind of ['workflow', 'loop'] as const) {
     assert.deepEqual(declarations.map(call => call.callRef), h.executed);
     assert.deepEqual(new Set(declarations.map(call => call.id)), new Set(['provider-reused']));
     const body = JSON.parse(protocol.requests[3].payload.messages[1].content.split('\n').slice(1).join('\n')) as { references: string[]; messages: ConversationMessage[] };
-    assert.deepEqual(body.messages, observed.originals.slice(1, 6));
+    const expected = observed.originals.slice(1, 6).map(message => {
+      if (message.role !== 'assistant' || !Object.hasOwn(message, 'blocks')) return structuredClone(message);
+      const { content: _content, ...structured } = structuredClone(message);
+      return structured;
+    });
+    assert.deepEqual(body.messages, expected);
     assert.ok(h.executed.slice(0, 2).every(ref => body.references.includes(ref)));
     assert.ok(!body.references.includes(h.executed[2]));
     const payload = protocol.requests[4].payload.messages;
     assert.equal(payload[1].content.split(MATERIAL).length - 1, 1);
     assert.ok(payload[1].content.startsWith(NOTE));
     assert.deepEqual(payload.slice(2), buildInteractiveMessages(observed.originals).slice(6));
-    for (const [ref, record] of observed.frozen) assert.deepEqual(persisted.get(ref), record);
+    for (const [ref, record] of observed.frozen) {
+      const current = persisted.get(ref)! as FrozenRequest & { result?: unknown };
+      if (ref !== span.summary) { assert.deepEqual(current, record); continue; }
+      const { result, ...metadata } = current;
+      assert.deepEqual(metadata, record);
+      const attemptId = `attempt:${ref}:1`;
+      const terminal = h.session.journal.versions(attemptId).at(-1)!;
+      const attempt = terminal.value as { text: string; blocks: unknown; stop: string; responseRef: string };
+      assert.deepEqual(result, { text: attempt.text, blocks: attempt.blocks, stop: attempt.stop });
+      assert.equal(attempt.responseRef, ref);
+      assert.equal(h.session.journal.versions(`request:${ref}`).at(-1)!.commitSeq, terminal.commitSeq);
+    }
     assert.deepEqual(original(h.session, span.historyId).slice(0, observed.originals.length), observed.originals);
     const log = lines(h.path);
     const start = log.find(line => line.changes.some(change => change.id === `compaction:${span.source}` && change.value.replacement === undefined))!;
@@ -350,12 +366,63 @@ test('real Journal batch size rejection publishes no start facts or adopted proj
   const protocol = new Script([text(reply)]);
   const h = harness(t, protocol, 'interactive', () => true, 250000);
   assert.equal((await bounded((await h.session.submit('r1', 'q1')).wait())).status, 'completed');
+  const { MAX_RECORD_BYTES } = await import('../src/storage/journal.js');
+  const journal = h.session.journal;
+  const append = journal.append.bind(journal);
+  let rejectedBatches = 0;
+  let rejectedSeq: number | undefined;
+  t.mock.method(journal, 'append', (changes: Parameters<typeof append>[0]) => {
+    const start = changes.find(change => change.id.startsWith('compaction:'));
+    if (start === undefined) return append(changes);
+    const fact = start.value as CompactionRecord;
+    const summary = changes.find(change => change.id === `request:${fact.summary}`
+      && (change.value as FrozenRequest).purpose === 'summary'
+      && (change.value as FrozenRequest).summaryFor === fact.source);
+    if (start.id !== `compaction:${fact.source}` || fact.replacement !== undefined || summary === undefined) return append(changes);
+    const source = changes.find(change => change.id === `request:${fact.source}`);
+    assert.ok(source !== undefined && (source.value as FrozenRequest).compactionAttempted === true);
+    assert.equal(fact.historyId, 'main');
+    assert.equal((journal.records.get('input:r2') as { status: string }).status, 'included');
+    assert.deepEqual(h.session.messages().messages.map(message => message.content), ['q1', reply, question]);
+    const before = {
+      seq: journal.seq, records: structuredClone([...journal.records]),
+      snapshot: [...journal.snapshot()], bytes: readFileSync(h.path),
+    };
+    // Controlled candidate metadata exercises the real Journal line cap after
+    // body encoding; these legal conversation bodies need not exceed that cap.
+    const candidate = changes.map(change => change === summary
+      ? { ...change, value: { ...(change.value as FrozenRequest), limitProbe: 'x'.repeat(MAX_RECORD_BYTES) } }
+      : change);
+    try {
+      return append(candidate);
+    } catch (error) {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, 'record-too-large');
+      rejectedBatches += 1;
+      rejectedSeq = before.seq;
+      // Check at the rejection boundary, before independent terminal cleanup
+      // can legitimately publish its own input/turn and timeline records.
+      assert.equal(journal.seq, before.seq);
+      assert.deepEqual([...journal.records], before.records);
+      assert.deepEqual([...journal.snapshot()], before.snapshot);
+      assert.deepEqual(readFileSync(h.path), before.bytes);
+      throw error;
+    }
+  });
   assert.deepEqual(await bounded((await h.session.submit('r2', question)).wait()), { status: 'failed', code: 'record-too-large' });
+  await bounded(h.session.whenIdle());
+  assert.equal(rejectedBatches, 1);
+  assert.ok(rejectedSeq !== undefined);
   assert.equal(protocol.requests.length, 1);
   assert.deepEqual(compactions(h.session), []);
   assert.ok([...requests(h.session).values()].every(request => request.purpose === 'answer' && request.replaces === undefined && request.compactionAttempted === undefined));
   assert.deepEqual(h.session.messages().messages.map(message => message.content), ['q1', reply, question]);
   const log = lines(h.path);
+  const boundarySeq = rejectedSeq;
+  assert.ok(log.some(line => line.seq > boundarySeq && line.changes.some(change => change.id.startsWith('turn:')
+    && change.value.requestId === 'r2' && change.value.status === 'failed' && change.value.code === 'record-too-large')));
+  assert.ok(!readFileSync(h.path, 'utf8').includes('limitProbe'));
+  assert.ok([...journal.records.values()].every(value => typeof value !== 'object' || value === null || !Object.hasOwn(value, 'limitProbe')));
   assert.ok(log.every(line => line.changes.every(change => !change.id.startsWith('compaction:'))));
   // The rejected three-fact batch did not reserve or publish a timeline node.
   assert.deepEqual(log.map(line => line.seq), Array.from({ length: log.length }, (_, at) => at + 1));

@@ -169,13 +169,20 @@ function adoptRange(session: Session, key: string, to: number, label: string) {
     { model: template.model, sampling: { maxOutputTokens: template.maxOutputTokens } }, PROVIDER.models[0], messages,
     { origin: template.origin, purpose, owner: template.owner }, tools,
   );
+  // The real writers clone the actual History preparation source before dispatch:
+  // source and replacement keep its five fields, the summary adds its own range.
+  // Frozen payloads carry assistants that name their original answer, and the
+  // codec resolves those identities through this saved source.
   const source = freeze('answer', buildInteractiveMessages(prepared.messages), template.tools);
+  source.record.historySource = structuredClone(prepared.historySource);
   const input = summaryInput(prepared.original, conversationId, span, prepared.messages);
   const summary = freeze('summary', input.messages);
+  summary.record.historySource = { ...structuredClone(prepared.historySource), range: { from: span.from, to: span.to } };
   const text = HEADINGS.map(heading => `${heading}\n${label}`).join('\n');
   assert.equal(checkSummary({ text, stop: 'stop', toolCalls: [] }, input.references).accepted, true);
   const record = newCompaction(source.ref, summary.ref, span, prepared.compaction === null ? {} : { previous: prepared.compaction.source });
   const replacement = freeze('answer', buildInteractiveMessages(replacementMessages(prepared.original, record, text)), template.tools);
+  replacement.record.historySource = structuredClone(prepared.historySource);
   const adoption = adopted(record, replacement.ref);
   session.appendBusiness([
     { id: `request:${source.ref}`, value: { ...source.record, compactionAttempted: true } },
@@ -269,12 +276,34 @@ for (const kind of ['loop', 'workflow'] as const) {
       reader.drive.then(() => reader.record.code ?? reader.record.status),
     ]));
     assert.equal(next, 'ready', 'the ask reader must prepare its next request after committing the receipt');
+    const askVersions = session.journal.versions(askKey);
+    assert.equal(askVersions.length, 2);
+    assert.deepEqual(askVersions[0].value, ask);
+    const adoptedAsk = structuredClone(session.journal.records.get(askKey));
+    assert.ok(isJsonObject(adoptedAsk));
+    const { result: askResult, ...askMetadata } = adoptedAsk;
+    assert.deepEqual(askMetadata, ask, 'ask adoption preserves its original metadata and frozen history upper bound');
+    assert.deepEqual(askResult, {
+      text: 'The frozen evidence is established.',
+      blocks: [{ type: 'text', text: 'The frozen evidence is established.' }], stop: 'stop',
+    });
+    const askAttempts = [...session.journal.records.keys()]
+      .filter(id => id.startsWith(`attempt:${askKey.slice('request:'.length)}:`))
+      .flatMap(id => session.journal.versions(id))
+      .filter(version => version.commitSeq === askVersions[1].commitSeq && isJsonObject(version.value) && version.value.status === 'succeeded');
+    assert.equal(askAttempts.length, 1);
+    const askAttempt = askAttempts[0].value;
+    assert.ok(isJsonObject(askAttempt));
+    assert.equal(askAttempt.responseRef, askKey.slice('request:'.length));
+    assert.deepEqual(askResult, { text: askAttempt.text, blocks: askAttempt.blocks, stop: askAttempt.stop });
+    assert.deepEqual(askVersions[1].value, adoptedAsk);
     space.reads.length = 0;
     const before = readContext(session, captureHistory(session), readerKey);
     assert.deepEqual(space.resources(), ['prefix']);
     const preparedState = structuredClone(contextValue(before));
     const originalPrefix = originalMessages(session);
     const originalRequests = frozenRequests(session);
+    const originalRequestsSeq = session.journal.seq;
 
     parentRelease.resolve();
     await bounded(expandedReady.promise);
@@ -291,7 +320,37 @@ for (const kind of ['loop', 'workflow'] as const) {
     assert.ok(readContext(session, captureHistory(session), targetKey).messages[1].content.includes('second summary'));
     const allOriginals = originalMessages(session);
     for (const [id, value] of originalPrefix) assert.deepEqual(allOriginals.get(id), value);
-    for (const [id, value] of originalRequests) assert.deepEqual(session.journal.records.get(id), value);
+    let adoptedOriginals = 0;
+    for (const [id, value] of originalRequests) {
+      assert.ok(isJsonObject(value));
+      const { result: originalResult, ...originalMetadata } = value;
+      const revisions = session.journal.versions(id);
+      assert.deepEqual(revisions.findLast(version => version.commitSeq <= originalRequestsSeq)?.value, value);
+      for (const revision of revisions.filter(version => version.commitSeq > originalRequestsSeq)) {
+        assert.ok(isJsonObject(revision.value));
+        const { result, ...metadata } = revision.value;
+        assert.deepEqual(metadata, originalMetadata, 'result adoption preserves every frozen request metadata field');
+        if (originalResult !== undefined) assert.deepEqual(result, originalResult);
+        else {
+          assert.deepEqual(result, { text: '', blocks: [], stop: 'tools' });
+          const ref = id.slice('request:'.length);
+          const successes = [...session.journal.records.keys()]
+            .filter(key => key.startsWith(`attempt:${ref}:`))
+            .flatMap(key => session.journal.versions(key))
+            .filter(version => version.commitSeq === revision.commitSeq && isJsonObject(version.value) && version.value.status === 'succeeded');
+          assert.equal(successes.length, 1, 'new result shares exactly one original succeeded attempt batch');
+          const attempt = successes[0].value;
+          assert.ok(isJsonObject(attempt));
+          assert.equal(attempt.responseRef, ref);
+          assert.deepEqual(result, { text: attempt.text, blocks: attempt.blocks, stop: attempt.stop });
+          adoptedOriginals += 1;
+        }
+      }
+      const latest = revisions.at(-1)?.value;
+      assert.deepEqual(session.journal.records.get(id), latest);
+      if (revisions.every(version => version.commitSeq <= originalRequestsSeq)) assert.deepEqual(latest, value);
+    }
+    assert.equal(adoptedOriginals, 1, 'only the released parent request gains its protocol result');
     const requests = frozenRequests(session);
     space.denied.add('future');
     const bytes = readFileSync(session.journal.path);
@@ -330,7 +389,7 @@ for (const kind of ['loop', 'workflow'] as const) {
     assert.equal(session.journal.seq, seq);
     assert.equal(protocol.requests.length, calls);
     assert.deepEqual(readFileSync(session.journal.path), bytes);
-    assert.deepEqual(session.journal.records.get(askKey), ask);
+    assert.deepEqual(session.journal.records.get(askKey), adoptedAsk);
     assert.deepEqual(frozenRequests(session), requests);
     assert.deepEqual(originalMessages(session), allOriginals);
     assert.throws(() => session.messages(), code('unsupported-capability'));
@@ -370,7 +429,7 @@ for (const kind of ['loop', 'workflow'] as const) {
     space.reads.length = 0;
     assert.deepEqual(readContext(cold, captureHistory(cold), readerKey).messages, coldMessages);
     assert.deepEqual(space.resources(), ['prefix']);
-    assert.deepEqual(cold.journal.records.get(askKey), ask);
+    assert.deepEqual(cold.journal.records.get(askKey), adoptedAsk);
     assert.deepEqual(originalMessages(cold), coldOriginals);
     space.denied.add('prefix');
     assert.throws(() => readContext(cold, captureHistory(cold), readerKey), code('forbidden'));

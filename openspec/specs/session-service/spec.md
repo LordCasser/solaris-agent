@@ -357,7 +357,7 @@ rebind SHALL 保留初始记录、conversation 身份与历史，追加当前部
 
 ### Requirement: Session 活动投影与范围观察
 
-服务 SHALL 从原持久 Journal 事实派生活动 snapshot 和增量，不维护第二份活动账本。HTTP SHALL 提供 `GET /channels/:channel/sessions/:sessionId/activity` 与 session 范围 `GET /channels/:channel/sessions/:sessionId/events`；既有输入范围观察继续使用原资源。快照 SHALL 为 `{sessionId,commitSeq,conversations,requests}`；conversation 项包含 conversationId、parentConversationId（根为 null）、turnId、generation、status、activity、modelCalls、toolCalls、lastEventAt，使用原创建归属关联 submission/call。无 conversation 请求使用 requests 项的 requestRef、purpose、status、conversationId:null 表达。增量事件 SHALL 使用 `type:"activity"` 或 `type:"tool"` 并携带原身份和 commitSeq；同一 session 的活动观察 SHALL 可选缩小到一个 conversation。无 conversation 的直接 request SHALL 如实标记为不属于 conversation，不得合成虚假 conversation。公开活动 SHALL 不含 role 字段。查询与观察只读，不启动或恢复工作；快照和增量交付均检查当前读取权限。
+服务 SHALL 从原持久 Journal 事实派生活动 snapshot 和增量，不维护第二份活动账本。HTTP SHALL 提供 `GET /channels/:channel/sessions/:sessionId/activity` 与 session 范围 `GET /channels/:channel/sessions/:sessionId/events`；既有输入范围观察继续使用原资源。快照 SHALL 为 `{sessionId,commitSeq,conversations,requests}`；conversation 项包含 conversationId、parentConversationId（根为 null）、turnId、generation、status、activity、modelCalls、toolCalls、lastEventAt，使用原创建归属关联 submission/call。程序调查根 SHALL 额外返回可用于 usage 与工具事实 scope 的不透明 `investigationRef`；引用不通过拼接内部 key 获得，不为 child 或主 conversation 合成调查引用，也不改变 investigate 的业务 candidate。无 conversation 请求使用 requests 项的 requestRef、purpose、status、conversationId:null 表达。增量事件 SHALL 使用 `type:"activity"` 或 `type:"tool"` 并携带原身份和 commitSeq；同一 session 的活动观察 SHALL 可选缩小到一个 conversation。无 conversation 的直接 request SHALL 如实标记为不属于 conversation，不得合成虚假 conversation。公开活动 SHALL 不含 role 字段。查询与观察只读，不启动或恢复工作；快照和增量交付均检查当前读取权限。
 
 #### Scenario: session 活动快照
 - **WHEN** 调用方具有 session 当前读取权并请求 activity snapshot
@@ -382,6 +382,10 @@ rebind SHALL 保留初始记录、conversation 身份与历史，追加当前部
 ### Requirement: Input 进度的稳定读取路径
 
 服务 SHALL 允许调用方通过 `find_input(request_id).progress` 获取该 request 所属 input 最近一次已提交的 progress；输入完成后仍返回最终已提交值。查询 SHALL 只读，不额外累计或持久化进度账本，并遵循既有当前读取授权。
+
+原生 find 返回公开 InputView 或空值，不返回内部 input 记录或创建新的运行句柄；未知 ID 仍须先通过当前基础 read。InputView SHALL 包含 sessionId、requestId、commitSeq、原绑定的 contentVersion、status、cancelRequested 和 progress；适用时附原 branchId／historyHead、delivery／turnId、调度来源／时点／原期限，以及已提交 output 或结构化 error。progress 为 `{phase,details?}`，不得把内部 checkpoint 或未采用候选作为 details。interactive 的 queued／included／discarded 投递身份与 turn 结果分开；共享 turn 保留各输入身份。冷开后尚未恢复的已接纳工作 SHALL 不声称本地正在执行，排队输入仍保持 queued 阶段。
+
+输入列表 SHALL 按首次持久接纳顺序包含各分支输入及 loop 各轮，使用默认50、范围1–200的固定上界分页；后续提交或分支切换不改变原游标集合。每页与单项交付均复核当前原材料读取权。原 progress 与结果不得从当前另一分支、最新 input 或下一 loop 轮重算。
 
 #### Scenario: 活动 input 查询进度
 - **WHEN** input 尚未终结且存在已提交 progress
@@ -522,7 +526,7 @@ recover SHALL 在任意修尾或写入前确认对象具有有效初始化且未
 
 ### Requirement: 请求定位前的基础读取检查
 
-response/context SHALL 在按 requestRef 定位前检查当前基础 session read、归属和句柄生命周期。基础 read 被拒绝时，已知、未知或尚未完成的 ref SHALL 得到相同授权拒绝，不泄露请求存在/完成状态。基础 read 通过后，原 request 的模型、材料和绑定仍独立授权，未知 ref 保留 404，请求来源拒绝保留 403，权限不可确认保留 503，不聚合无关历史来源。
+response/context SHALL 在按 requestRef 定位前检查当前基础 session read、归属和句柄生命周期。基础 read 被拒绝时，已知、未知或尚未完成的 ref SHALL 得到相同授权拒绝，不泄露请求存在/完成状态。基础 read 通过后，response 的原 request 模型、材料和绑定仍独立授权，模型使用原完整目录 key，不能改用当前部署的同名模型。context 只交付数值预算和身份元数据，核对原输入绑定后沿基础 read 交付，不读取或授权材料正文，也不附带 model/tool；该元数据许可不能用于 response 或预览。未知 ref 保留 404，请求来源拒绝保留 403，权限不可确认保留 503，不聚合无关历史来源。
 
 #### Scenario: 完全撤销基础读取权
 - **WHEN** 调用方持有旧句柄但当前所有 read 均被拒绝

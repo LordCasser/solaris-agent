@@ -100,7 +100,7 @@ class HeldSummaryProtocol(ScriptedProtocol):
         async for event in super()._stream(outcome):
             if outcome == SHORT_SUMMARY:
                 self.returned = True
-                event = {**event, "usage": {"inputTokens": 31, "outputTokens": 20}}
+                event = {**event, "usage": {"input": 31, "output": 20}}
             yield event
 
 
@@ -484,7 +484,15 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                           .split("\n", 1)[1])
         self.assertTrue(set(executed[:2]).issubset(body["references"]))
         self.assertNotIn(executed[2], body["references"])
-        self.assertEqual(body["messages"], original[1:6])
+        expected_messages = []
+        for message in original[1:6]:
+            expected_message = dict(message)
+            if message["role"] == "assistant":
+                self.assertEqual(message["blocks"], [])
+                self.assertEqual(message["content"], "")
+                del expected_message["content"]
+            expected_messages.append(expected_message)
+        self.assertEqual(body["messages"], expected_messages)
         payload = protocol.requests[-1]["payload"]["messages"]
         self.assertEqual(payload[0], original[0])
         self.assertEqual(payload[1]["content"].count(MATERIAL), 1)
@@ -494,14 +502,47 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(records[f"message:{span['historyId']}:{message['index']}"],
                              message)
         for key, request in observed["requests"].items():
-            self.assertEqual(records[key], request)
+            expected = request
+            if key == "request:" + span["summary"]:
+                [(attempt_key, attempt)] = [
+                    (identifier, value) for identifier, value in records.items()
+                    if identifier.startswith("attempt:" + span["summary"] + ":")
+                    and value["status"] == "succeeded"]
+                result = {field: attempt[field] for field in ("text", "blocks", "stop")}
+                expected = {**request, "result": result}
+                [(request_seq, _)] = [(seq, value) for seq, value in
+                                      session.journal.versions(key) if "result" in value]
+                [(attempt_seq, _)] = [(seq, value) for seq, value in
+                                      session.journal.versions(attempt_key)
+                                      if value["status"] == "succeeded"]
+                self.assertEqual(request_seq, attempt_seq)
+            self.assertEqual(records[key], expected)
         changes = self._changes(session)
         for key, request in observed["requests"].items():
             if request["purpose"] != "answer":
                 continue
-            first = next(change["value"] for change in changes if change["id"] == key)
+            first_physical = next(change["value"] for change in changes
+                                  if change["id"] == key)
+            _, first = session.journal.versions(key)[0]
+            physical_messages = []
+            for message in first["messages"]:
+                physical_message = copy.deepcopy(message)
+                if message["role"] == "assistant" and "responseRef" in message:
+                    canonical = records["request:" + message["responseRef"]]["result"]
+                    original_message = records[
+                        f"message:{span['historyId']}:{message['index']}"]
+                    self.assertEqual(message, original_message)
+                    self.assertEqual(message["content"], canonical["text"])
+                    self.assertEqual(message["blocks"], canonical["blocks"])
+                    del physical_message["content"]
+                    del physical_message["blocks"]
+                physical_messages.append(physical_message)
+            self.assertEqual(first_physical,
+                             {**first, "messages": physical_messages})
             expected = {**first, "compactionAttempted": True} if (
                 key == "request:" + span["source"]) else first
+            if "result" in request:
+                expected = {**expected, "result": request["result"]}
             self.assertEqual(records[key], expected)
         adoption = next(line["changes"] for line in self._lines(session)
                         if any(change["id"] == "compaction:" + span["source"]
@@ -549,7 +590,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                      if key.startswith("attempt:" + span["summary"] + ":")]
         self.assertEqual(attempt["status"], "succeeded")
         self.assertEqual(attempt["text"], SHORT_SUMMARY)
-        self.assertEqual(attempt["usage"], {"inputTokens": 31, "outputTokens": 20})
+        self.assertEqual(attempt["usage"], {"input": 31, "output": 20})
         self.assertEqual(records["workflow"]["investigations"]["lookup"]["code"],
                          "forbidden")
 
@@ -628,7 +669,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                     attempt = records[f"attempt:{span['summary']}:1"]
                     self.assertEqual(attempt["status"], "succeeded")
                     self.assertEqual(attempt["usage"],
-                                     {"inputTokens": 31, "outputTokens": 20})
+                                     {"input": 31, "output": 20})
                 finally:
                     protocol.release.set()
                     await self._reset()
@@ -665,7 +706,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
             attempt = records[f"attempt:{span['summary']}:1"]
             self.assertEqual(attempt["status"], "succeeded")
             self.assertEqual(attempt["usage"],
-                             {"inputTokens": 31, "outputTokens": 20})
+                             {"input": 31, "output": 20})
         finally:
             protocol.release.set()
             time_util.use_clock(previous_clock)
@@ -754,8 +795,11 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempt["status"], "failed")
         self.assertEqual(attempt["error"]["code"], "stop-unknown")
         original_attempt = original_attempts[attempt_key]
-        for field in ("number", "startedAt", "usage", "finalFields"):
+        for field in ("number", "startedAt", "finalFields"):
             self.assertEqual(attempt.get(field), original_attempt.get(field))
+        # Closing rejects business adoption, but the result event's metering
+        # arrived before stop-unknown froze this exact attempt.
+        self.assertEqual(attempt["usage"], {"input": 31, "output": 20})
         self.assertNotIn("text", attempt)
         business = [change for change in self._changes(session)[close_offset:]
                     if not change["id"].startswith(("current", "node:", "branch:"))]

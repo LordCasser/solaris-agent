@@ -27,8 +27,8 @@ export type InvestigationEntry = {
   code?: string;
 };
 
-/** One cached direct request: its completed text under the stable key. */
-export type RequestEntry = { status: 'completed'; text: string };
+/** One cached direct request: completed text and its optional original response. */
+export type RequestEntry = { status: 'completed'; text: string; responseRef?: string };
 
 /** The trusted schedule facts one loop round may read while advancing. */
 export type RoundSchedule = { source: string; scheduledAt: string; deadlineAt?: string };
@@ -40,6 +40,10 @@ export type WorkflowRecord = {
   investigations: Record<string, InvestigationEntry>;
   requests: Record<string, RequestEntry>;
   revision: number;
+  /** The canonical input currently owning this checkpoint, independent of cache origins. */
+  inputRef?: string;
+  /** Private committed business projection; never part of the public WorkflowProgress callback. */
+  progress?: unknown;
   /** A continuation's independent investigation namespace; inherited entries keep theirs. */
   scope?: string;
   /** The ordinal of one loop round; a plain workflow has none. */
@@ -74,6 +78,30 @@ export function initialRecord(state: unknown, round?: number, schedule?: RoundSc
   return record;
 }
 
+/** Bind a detached checkpoint without a revision or any host interaction.
+
+    An undefined previous owner selects normal execution: missing ownership is
+    stamped and existing ownership must match. Explicit continuation only
+    rebinds an existing field after checking the selected source input; legacy
+    checkpoints remain absent. */
+export function bindInput(record: WorkflowRecord, requestId: string, expectedPrevious?: string): WorkflowRecord {
+  const checked = checkedRecord(record);
+  if (typeof requestId !== 'string' || requestId === '') throw corrupt();
+  if (expectedPrevious !== undefined && (typeof expectedPrevious !== 'string' || expectedPrevious === '')) throw corrupt();
+  const bound = clone(checked);
+  if (Object.hasOwn(checked, 'inputRef')) {
+    if (checked.inputRef !== (expectedPrevious ?? requestId)) throw corrupt();
+    bound.inputRef = requestId;
+  } else if (expectedPrevious === undefined) bound.inputRef = requestId;
+  return bound;
+}
+
+/** Detached host checkpoint: retain all ordinary fields except the private projection. */
+export function callbackView(record: WorkflowRecord): Omit<WorkflowRecord, 'progress'> {
+  const { progress: _progress, ...checkpoint } = record;
+  return clone(checkpoint);
+}
+
 /** The namespace of new investigations: explicit continuation scope precedes loop round. */
 export function scopeOf(record: WorkflowRecord): string {
   return record.scope ?? (record.round === undefined ? '' : `r${record.round}`);
@@ -106,9 +134,13 @@ export function withInvestigations(record: WorkflowRecord, entries: Record<strin
   return next(record, { investigations: { ...record.investigations, ...entries } });
 }
 
-/** One revision caching a completed direct request under its stable key. */
-export function withRequest(record: WorkflowRecord, key: string, text: string): WorkflowRecord {
+/** One revision caching a completed direct request and its actual frozen ref, if supplied. */
+export function withRequest(record: WorkflowRecord, key: string, text: string, responseRef?: string): WorkflowRecord {
   const cached: RequestEntry = { status: 'completed', text };
+  if (responseRef !== undefined) {
+    if (typeof responseRef !== 'string' || responseRef === '') throw corrupt();
+    cached.responseRef = responseRef;
+  }
   return next(record, { requests: { ...record.requests, [key]: cached } });
 }
 
@@ -122,6 +154,7 @@ function checkedEntry(entry: unknown): void {
 /** Check one replayed cached request; deviations are corruption. */
 function checkedRequest(entry: unknown): void {
   if (!isJsonObject(entry) || entry.status !== 'completed' || typeof entry.text !== 'string') throw corrupt();
+  if (Object.hasOwn(entry, 'responseRef') && (typeof entry.responseRef !== 'string' || entry.responseRef === '')) throw corrupt();
 }
 
 /** Validate one replayed workflow record; deviations are corruption. */
@@ -130,6 +163,7 @@ export function checkedRecord(value: unknown): WorkflowRecord {
   if (!('state' in value)) throw corrupt();
   if (!isJsonObject(value.saved) || !isJsonObject(value.investigations) || !isJsonObject(value.requests)) throw corrupt();
   if (!Number.isSafeInteger(value.revision) || (value.revision as number) < 0) throw corrupt();
+  if (Object.hasOwn(value, 'inputRef') && (typeof value.inputRef !== 'string' || value.inputRef === '')) throw corrupt();
   if (value.scope !== undefined && !isUuid(value.scope)) throw corrupt();
   for (const entry of Object.values(value.investigations)) checkedEntry(entry);
   for (const entry of Object.values(value.requests)) checkedRequest(entry);

@@ -1,7 +1,7 @@
 /** One direct no-tool sample: freeze, authorize, attempt, cache under the key. */
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { ModelMessage, ModelResult, ModelTool } from '../../../llm/types.js';
-import { withRequest } from '../../../records/checkpoint.js';
+import { bindInput, withRequest } from '../../../records/checkpoint.js';
 import { buildGenerationMessages } from '../../context/messages.js';
 import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../model/attempt.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
@@ -56,7 +56,7 @@ export async function dispatch(port: WorkflowPort, binding: ReturnType<WorkflowP
     const result = await runAttempt(port.protocol, binding.provider, frozen.record, secret, {
       signal: port.signal,
       ...(port.deadline() === undefined ? {} : { deadlineAt: port.deadline() }),
-    });
+    }, port.attemptObservation?.(frozen.requestRef, 1));
     return { result, startedAt };
   } catch (error) {
     const code = failedCode(error);
@@ -76,9 +76,16 @@ export async function sampleDirect(port: WorkflowPort, key: string, configuratio
   const messages = buildGenerationMessages(binding.configuration.instructions, material ?? '');
   const frozen = persist(port, binding.configuration, binding, messages);
   const { result, startedAt } = await dispatch(port, binding, frozen);
-  const text = stopText(result);
+  let text: string;
+  try {
+    text = stopText(result);
+  } catch (error) {
+    // Protocol success remains an attempt fact even when its text is unusable.
+    port.recordAttempt(frozen.requestRef, succeededAttempt(result, startedAt));
+    throw error;
+  }
   const attempt = succeededAttempt(result, startedAt);
-  const record = withRequest(port.record(), key, text);
+  const record = withRequest(bindInput(port.record(), port.requestId), key, text, frozen.requestRef);
   port.commitSample(frozen.requestRef, attempt, record);
   return text;
 }

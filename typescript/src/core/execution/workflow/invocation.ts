@@ -43,6 +43,8 @@ export function invocationPort(source: WorkflowPort, signal: AbortSignal, qualif
     toolDecision: (action, tool, sources) => { live(); const decision = source.toolDecision(action, tool, sources); live(); return decision; },
     secretFor: binding => { live(); const secret = source.secretFor(binding); live(); return secret; },
     persistRequest: (ref, record) => { live(); source.persistRequest(ref, record); },
+    trackTool: ref => source.trackTool(ref),
+    attemptObservation: (ref, number) => source.attemptObservation?.(ref, number),
     recordAttempt: (ref, attempt) => {
       if (!settled()) { live(); return source.recordAttempt(ref, attempt); }
       // Only the abandoned original pending attempt may close after revocation.

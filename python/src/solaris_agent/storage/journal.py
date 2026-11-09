@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from ..errors import ServiceError
+from . import response
 
 MAX_RECORD_BYTES = 1024 * 1024
 _VALID_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
@@ -86,7 +87,11 @@ class Journal:
         self._handle = self._open_writer()
         tail = data[complete:]
         if tail:
-            self._repair_tail(tail, complete)
+            try:
+                self._repair_tail(tail, complete)
+            except ServiceError:
+                self.close()
+                raise
 
     def _replay(self, data: bytes) -> None:
         """Rebuild records from complete lines; seq must be contiguous from 1."""
@@ -98,11 +103,16 @@ class Journal:
             raise _corrupt() from None
         for line in text[:-1].split("\n"):
             row = _decode(line, self.seq + 1)
-            versions = _version_changes(row["changes"])
-            for change in row["changes"]:
-                self.records[change["id"]] = change["value"]
-            self._remember_versions(row["seq"], versions)
-            self.seq += 1
+            changes = response.decode(
+                row["changes"], self.records, self.path, snapshot=self.snapshot)
+            self._publish(row["seq"], changes)
+
+    def _publish(self, seq: int, changes: list[dict]) -> None:
+        versions = _version_changes(changes)
+        for change in changes:
+            self.records[change["id"]] = change["value"]
+        self._remember_versions(seq, versions)
+        self.seq = seq
 
     def _remember_versions(
             self, seq: int, versions: tuple[tuple[str, str], ...]) -> None:
@@ -126,22 +136,27 @@ class Journal:
         A tail is content-complete when it parses as the next well-formed
         batch (json.loads plus the version/seq/changes shape checks): the
         write finished and only the newline is missing, so the terminator is
-        persisted and the batch is kept. Anything else is a torn write and
-        is truncated.
+        persisted and the batch is kept after mandatory body validation.
+        Failed outer parsing is truncated; damaged response bodies reject
+        opening without altering the tail.
         """
         try:
             text = tail.decode("utf-8")
-            _decode(text, self.seq + 1)
+            row = _decode(text, self.seq + 1)
         except (UnicodeDecodeError, ServiceError):
             self._truncate(size)
             return
+        # A complete JSON batch with damaged mandatory bodies is corruption,
+        # not a torn write. Validate before changing even its newline.
+        changes = response.decode(
+            row["changes"], self.records, self.path, snapshot=self.snapshot)
         try:
             self._handle.write("\n")
             self._handle.flush()
             os.fsync(self._handle.fileno())
         except OSError:
             raise ServiceError("storage-failed", 503) from None
-        self._replay(tail + b"\n")
+        self._publish(row["seq"], changes)
 
     def _open_writer(self):
         try:
@@ -165,10 +180,19 @@ class Journal:
         seq = self.seq + 1
         line = {"version": 1, "seq": seq, "changes": changes}
         try:
-            text = json.dumps(line, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
-            indexed_changes = _version_changes(json.loads(text)["changes"])
-        except (TypeError, ValueError, UnicodeDecodeError):
+            logical_text = json.dumps(
+                line, ensure_ascii=False, allow_nan=False,
+                separators=(",", ":"))
+            logical_text.encode("utf-8")
+            isolated_changes = json.loads(logical_text)["changes"]
+            indexed_changes = _version_changes(isolated_changes)
+        except (TypeError, ValueError, UnicodeError):
             raise ServiceError("invalid-json") from None
+        physical_changes = response.encode(
+            isolated_changes, self.records, self.path, snapshot=self.snapshot)
+        text = json.dumps(
+            {"version": 1, "seq": seq, "changes": physical_changes},
+            ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
         if len(text.encode("utf-8")) > MAX_RECORD_BYTES:
             raise ServiceError("record-too-large", 413)
         try:
@@ -183,6 +207,17 @@ class Journal:
             self.records[change["id"]] = change["value"]
         self.seq = seq
         return seq
+
+    def versions(
+            self, identifier: str, *, until_seq: int | None = None
+    ) -> list[tuple[int, object]]:
+        """Return independent committed values for one id in sequence order."""
+        upper = self.seq if until_seq is None else until_seq
+        return [
+            (seq, json.loads(value_json))
+            for seq, value_json in self._versions.get(identifier, ())
+            if seq <= upper
+        ]
 
     def snapshot(
             self, *, seqs: Iterable[int] | None = None,
@@ -200,6 +235,11 @@ class Journal:
                 result[identifier] = json.loads(value_json)
                 break
         return result
+
+    @property
+    def closed(self) -> bool:
+        """Whether the journal's append handle has been closed."""
+        return self._handle is None
 
     def close(self) -> None:
         """Close the append handle; later appends are rejected."""

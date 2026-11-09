@@ -11,6 +11,7 @@ import type { DelegationState } from '../../conversation/delegation/state.js';
 import type { InvestigationEntry, WorkflowRecord } from '../../../records/checkpoint.js';
 import type { Change } from '../../../storage/journal.js';
 import type { AttemptRecord } from '../../model/attempt.js';
+import type { ObservationPort } from '../../model/observation.js';
 import type { FrozenRequest } from '../../model/request.js';
 import type { CallRecord } from '../../tool/records.js';
 import type { Investigation } from './investigation.js';
@@ -20,7 +21,8 @@ import type { ContextHistory } from '../compaction.js';
 /** A channel whose work runs as workflow rounds: a workflow or one loop round. */
 export type RoundChannel = WorkflowChannel | LoopChannel;
 
-export type WorkflowPort = {
+export type WorkflowPort = ObservationPort & {
+  trackTool(callRef: string): () => void;
   /** The admitted input this phase works for. */
   readonly requestId: string;
   readonly channel: RoundChannel;

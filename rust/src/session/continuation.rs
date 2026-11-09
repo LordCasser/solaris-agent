@@ -99,6 +99,10 @@ pub(super) fn continue_workflow(
         .filter(|id| id.starts_with(INPUT_PREFIX))
         .find_map(|id| snapshot.records.get(id))
         .ok_or_else(corrupt)?;
+    let source_id = source["requestId"]
+        .as_str()
+        .ok_or_else(corrupt)?
+        .to_owned();
     let record = json!({
         "requestId": request_id,
         "content": source["content"],
@@ -134,6 +138,7 @@ pub(super) fn continue_workflow(
             Ok(())
         },
         |_| {
+            workflow = checkpoint::bind_input(&workflow, request_id, Some(&source_id))?;
             workflow["scope"] = json!(new_ref());
             Ok((
                 vec![

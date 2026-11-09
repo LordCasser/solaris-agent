@@ -42,6 +42,7 @@ import type { ToolCleanup, ToolCleanupOwner } from '../core/tool/batch.js';
 import { toolReceiptMessage } from '../core/tool/records.js';
 import { messageChange } from '../core/conversation/conversation.js';
 import type { Submission } from './submission.js';
+import { evaluateProgress } from './progress.js';
 
 /** Run the host initial callback; its parsed value becomes the workflow state.
 
@@ -60,6 +61,7 @@ export function parseInitial(channel: RoundChannel, content: string): unknown {
 export function stageAdmission(channel: RoundChannel, requestId: string, content: string): { changes: Change[]; record: InputRecord } {
   const record: InputRecord = { requestId, content, status: 'accepted', acceptedAt: now() };
   const checkpoint = initialRecord(parseInitial(channel, content));
+  if (channel.progress !== undefined) checkpoint.progress = evaluateProgress(channel, checkpoint);
   return {
     changes: [{ id: `input:${requestId}`, value: record }, { id: WORKFLOW_KEY, value: checkpoint }],
     record,
@@ -464,6 +466,14 @@ export class WorkflowSession implements WorkflowPort {
     return this.session.secretFor(binding.provider);
   }
 
+  trackTool(callRef: string): () => void {
+    return this.session.trackTool(callRef);
+  }
+
+  attemptObservation(ref: string, number: number) {
+    return this.session.attemptObservation(ref, number);
+  }
+
   recordAttempt(requestRef: string, attempt: AttemptRecord): boolean {
     return this.session.recordWorkflowAttempt(this.requestId, requestRef, attempt);
   }
@@ -476,7 +486,7 @@ export class WorkflowSession implements WorkflowPort {
       input rejects the write, exactly like the separate attempt registration. */
   commitSample(requestRef: string, attempt: AttemptRecord, record: WorkflowRecord): void {
     if (this.settled()) return;
-    this.append([{ id: attemptKey(requestRef, attempt.number), value: attempt }, { id: WORKFLOW_KEY, value: record }]);
+    this.session.commitAttempt(this.requestId, requestRef, attempt, [{ id: WORKFLOW_KEY, value: record }], changes => this.append(changes));
   }
 
   persistRequest(ref: string, record: FrozenRequest): void {

@@ -426,7 +426,8 @@ def _commit(session, index, current, point, operation_id, branch_id, head) -> di
                                            receipt["commitSeq"])},
              {"id": CURRENT_KEY, "value": timeline.new_current(new_id, node_id)},
              {"id": RECEIPT_PREFIX + operation_id, "value": receipt}]
-    session.journal.append(batch)
+    seq = session.journal.append(batch)
+    session._notify_watchers(seq, batch)
     session.apply_batch(batch)
     return _published(receipt, True)
 

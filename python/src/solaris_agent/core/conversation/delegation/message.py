@@ -1,5 +1,7 @@
 """conversation_message: ask over a closed snapshot, send into an active turn."""
 
+import asyncio
+
 from ....errors import ModelError, ServiceError
 from ...execution.generation import (register_attempt, request_attribution,
                                      resolve_secret, started_at, stop_text)
@@ -136,23 +138,34 @@ async def _ask(session, carrier, record, prepared) -> dict:
                                          messages, origin=origin,
                                          purpose="ask", owner=owner)
     request["historyUntilCommit"] = history.snapshot.until_commit
+    request["historySource"] = {
+        "branchId": history.snapshot.branch_id,
+        "head": history.snapshot.head,
+        "untilCommit": history.snapshot.until_commit,
+        "conversationKey": target["key"],
+        "conversationId": history.snapshot.records[target["key"]]["conversationId"],
+    }
     carrier.append([{"id": "request:" + request_ref, "value": request}])
     carrier.check("execute")
     secret = resolve_secret(target["provider"], carrier)
     if exceeds_context(request, target["entry"]):
         raise ServiceError("context-budget")
     attempt = register_attempt(carrier, record, request_ref)
+    if attempt is None:
+        raise asyncio.CancelledError
     try:
         result = await run_attempt(
             carrier.protocol, target["provider"], request, secret,
-            record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None))
-    except TimeoutError:
+            record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
+            observation=carrier.observe_attempt(
+                record["requestId"], request_ref, attempt["number"]))
+    except TimeoutError as error:
         carrier.record_attempt(record["requestId"], request_ref,
-                               failed_attempt("deadline", started_at(attempt)))
+                               failed_attempt("deadline", started_at(attempt), error))
         raise ServiceError("deadline") from None
     except ModelError as error:
         carrier.record_attempt(record["requestId"], request_ref,
-                               failed_attempt(error.code, started_at(attempt)))
+                               failed_attempt(error.code, started_at(attempt), error))
         raise ServiceError(error.code) from None
     carrier.record_attempt(record["requestId"], request_ref,
                            succeeded_attempt(result, started_at(attempt)))

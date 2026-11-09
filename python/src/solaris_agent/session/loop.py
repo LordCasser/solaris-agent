@@ -4,14 +4,16 @@ A loop session owns exactly one fixed external input; every later round is
 admitted by the service at a fixed point and runs as its own workflow input.
 Module functions take the owning `Session`, mirroring `session/workflow.py`:
 the schedule record lives in `records/loop.py`, the round's work in
-`core/execution/loop`, and this module keeps the two in one commit.
+`core/execution/loop`, and this module keeps the two in one commit. Each new
+round stages its optional initial business projection in that same batch and
+rechecks the waiting schedule after host callbacks before admission.
 """
 
 from ..errors import ServiceError
 from ..records import checkpoint
 from ..records import loop as loop_records
 from ..util.time import call_later, deadline_after, expired, now, seconds_until
-from . import workflow
+from . import progress, workflow
 from .status import FINISHED
 from .submission import Submission
 
@@ -31,7 +33,7 @@ def stage_first(session, request_id, content) -> tuple[list, dict]:
     record = _round_record(session, request_id, content, at, at, "external", 1)
     batch = [{"id": "input:" + request_id, "value": record},
              {"id": checkpoint.WORKFLOW_KEY,
-              "value": _round_checkpoint(state, record)},
+              "value": _round_checkpoint(session.channel, state, record)},
              {"id": loop_records.LOOP_KEY,
               "value": loop_records.first_record(at, session.channel.interval_ms,
                                                  request_id)}]
@@ -56,9 +58,12 @@ def stage_round(session, at: str) -> tuple[Submission, dict]:
                              round_number)
     batch = [{"id": "input:" + request_id, "value": admitted},
              {"id": checkpoint.WORKFLOW_KEY,
-              "value": _round_checkpoint(state, admitted)},
+              "value": _round_checkpoint(session.channel, state, admitted)},
              {"id": loop_records.LOOP_KEY,
               "value": loop_records.admitted(record, request_id, at)}]
+    if (session._loop != record or record_holds_no_wait(session._loop)
+            or session._closing):
+        raise ServiceError("invalid-workflow-call")
     session.append(batch)
     session.apply_batch(batch)
     submission = Submission(request_id)
@@ -66,12 +71,15 @@ def stage_round(session, at: str) -> tuple[Submission, dict]:
     return submission, admitted
 
 
-def _round_checkpoint(state, record) -> dict:
-    """One round's first checkpoint: fresh progress plus its trusted schedule."""
+def _round_checkpoint(channel, state, record) -> dict:
+    """One round's first checkpoint with its trusted schedule and projection."""
     schedule = {"source": record["source"], "scheduledAt": record["scheduledAt"]}
     if record.get("deadlineAt") is not None:
         schedule["deadlineAt"] = record["deadlineAt"]
-    return checkpoint.initial_record(state, record["round"], schedule)
+    workflow = checkpoint.initial_record(state, record["round"], schedule)
+    if channel.progress is not None:
+        workflow["progress"] = progress.evaluate(channel, workflow)
+    return workflow
 
 
 def _round_record(session, request_id, content, scheduled, accepted, source,
@@ -199,10 +207,15 @@ def fire(session) -> None:
     the reason and ends the schedule instead of retrying in the callback.
     """
     session._loop_timer = None
+    record = session._loop
     try:
         _due_round(session)
     except ServiceError as error:
-        block(session, error.code)
+        # A staging callback may already have stopped or admitted a round.
+        # Only the original waiting schedule can own this failure.
+        if (record is not None and session._loop == record
+                and not record_holds_no_wait(record) and not session._closing):
+            block(session, error.code)
 
 
 def _due_round(session) -> None:

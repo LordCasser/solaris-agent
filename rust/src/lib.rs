@@ -25,7 +25,7 @@ mod util;
 pub use core::execution::WorkflowContext;
 pub use definitions::{
     Advance, Channel, Delegation, Execute, GenerationChannel, Initial, InteractiveChannel,
-    LoopChannel, Parse, ReadOutput, Replay, ToModel, ToolDefinition, ValidateOutput,
+    LoopChannel, Parse, Progress, ReadOutput, Replay, ToModel, ToolDefinition, ValidateOutput,
     WorkflowChannel, WorkflowConfiguration, define_delegation, define_generation_channel,
     define_interactive_channel, define_loop_channel, define_tool, define_workflow_channel,
 };
@@ -33,7 +33,8 @@ pub use errors::Error;
 pub use llm::{ModelStream, Protocol};
 pub use server::{AgentServer, ServerOptions};
 pub use session::{
-    Authorize, CancelOptions, CancelScope, Decision, MessageQuery, QueueChoice, ResolveCredential, Session,
-    Submission,
+    ActivityQuery, Authorize, CancelOptions, CancelScope, Decision, MessageQuery, QueueChoice,
+    ResolveCredential, Session, Submission, InputQuery, ToolFactsQuery, ToolValueQuery, UsageQuery,
+    WatchQuery, WatchStream,
 };
 pub use util::time::{Clock, use_clock};

@@ -258,6 +258,7 @@ test('usage groups by origin and purpose and cold replay keeps both axes', async
 /** One committed request and its confirmed attempt, reporting `input` tokens. */
 function attemptPair(requestRef: string, origin: string, purpose: string, input: number): [string, unknown][] {
   return [
+    [`input:${requestRef}`, { requestId: requestRef, status: 'accepted' }],
     [`request:${requestRef}`, {
       model: 'a/x', wireModel: 'x', maxOutputTokens: 16, origin, purpose,
       owner: { submissionId: requestRef }, messages: [], frozenAt: NOW,

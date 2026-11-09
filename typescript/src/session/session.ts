@@ -1,7 +1,9 @@
 /** Session: persistent admission, stop decisions, recovery, and the input lifecycle. */
+import { AttemptObservations } from './attempts.js';
 import { branchSessionView } from './branchView.js';
 import { sessionView, submissionView } from '../core/surface/views.js';
 import type { SessionView, SubmissionResult } from '../core/surface/views.js';
+import { RESERVED_TOOL_NAMES } from '../definitions/tool.js';
 import type { ToolAccess, ToolDefinition } from '../definitions/tool.js';
 import type { Channel } from '../definitions/channel.js';
 import type { LoopChannel } from '../definitions/loopChannel.js';
@@ -40,6 +42,7 @@ import { whenIdle } from './idle.js';
 import { LoopSession } from './loop.js';
 import { SETTLED, TERMINAL } from './status.js';
 import { stageAdmission as stageWorkflowAdmission, WorkflowSession } from './workflow.js';
+import { evaluateProgress } from './progress.js';
 import { Submission } from './submission.js';
 import { rewind as rewindBranch, safePoints as safePointPage } from './timeline.js';
 import type { RewindReceipt, RewindRequest, SafePointPage, SafePointQuery } from './timeline.js';
@@ -48,6 +51,27 @@ import type { PointKind } from '../records/timeline.js';
 import { decorateTimeline } from './timelineCommit.js';
 import { captureHistory, historyConversations, readContext, readHistory } from './history.js';
 import type { MessagePage, MessageQuery } from './history.js';
+import { readActivity } from './activity.js';
+import type { ActivityQuery } from './activity.js';
+import { closeWatchers, notifyPreview, notifyWatchers, watchSession } from './watch.js';
+import type {
+  WatchActivityQuery, WatchEvent, WatchInputQuery, WatchInputEvent, WatchInputStream, WatchQuery, WatchRegistration, WatchStream,
+} from './watch.js';
+import type { ActivityView } from '../core/surface/activity.js';
+import { readContextBudget } from './context.js';
+import { readResponse } from './response.js';
+import type { ResponseView } from '../core/surface/response.js';
+import type { ContextBudgetView } from '../core/surface/context.js';
+import { readUsage } from './usage.js';
+import { readToolFacts } from './facts.js';
+import type { ToolFactsQuery, ToolFactPage } from './facts.js';
+import { readToolValue } from './toolValue.js';
+import type { ToolValueQuery, ToolValuePage } from './toolValue.js';
+import { findInput } from './inputs.js';
+import { listInputs } from './inputList.js';
+import type { InputQuery, InputPage } from './inputList.js';
+import type { InputView } from '../core/surface/inputs.js';
+import type { UsageQuery, UsageView } from '../core/surface/usage.js';
 
 export type Action = 'create' | 'execute' | 'read' | 'cancel' | 'rewind';
 
@@ -59,6 +83,8 @@ export type Access = {
   sessionId: string;
   principal: unknown;
   tool?: ToolAccess;
+  /** Original complete model key, only on response-body read qualification. */
+  model?: string;
   sources?: readonly string[];
 };
 
@@ -290,6 +316,27 @@ function captureSessionChannel(channel: Channel): Channel {
   return { ...channel, limits: { ...channel.limits } };
 }
 
+/** Copy only the sources of the resolved, dispatchable user-tool surfaces. */
+function captureToolSources(options: RestoreOptions): Record<string, readonly string[]> {
+  const selected = new Map<string, ToolDefinition>();
+  if (options.channel.kind === 'interactive') {
+    for (const name of options.channel.tools) {
+      const tool = options.tools.get(name);
+      if (tool !== undefined) selected.set(name, tool);
+    }
+  }
+  for (const binding of options.configurations?.values() ?? []) {
+    for (const tool of binding.tools) selected.set(tool.name, tool);
+  }
+  for (const binding of options.delegation?.targets.values() ?? []) {
+    for (const tool of binding.tools) selected.set(tool.name, tool);
+  }
+  const sources = new Map<string, readonly string[]>();
+  for (const [name, tool] of selected) sources.set(name, [...new Set(tool.sources)]);
+  for (const name of RESERVED_TOOL_NAMES) sources.set(name, []);
+  return Object.fromEntries(sources);
+}
+
 /** Write coordination for one session: its inputs, its open work and its journal. */
 export class Session {
   readonly sessionId: string;
@@ -321,6 +368,43 @@ export class Session {
   closing = false;
   private stop: StopRecord | null = null;
   private recovering: Submission | null = null;
+
+  private readonly attemptObservations = new AttemptObservations();
+
+  /** @internal Actual tool work still owned by this process. */
+  readonly activeToolCalls = new Set<string>();
+
+  /** @internal Existing committed observations of this session, whatever scope. */
+  readonly watchers = new Set<WatchRegistration>();
+
+  /** @internal Register actual entry only; this grants no dispatch permission. */
+  trackTool(callRef: string): () => void {
+    this.activeToolCalls.add(callRef);
+    return () => { this.activeToolCalls.delete(callRef); };
+  }
+
+  /** Exact identity supplied by the dispatch that registered this attempt. */
+  attemptObservation(requestRef: string, number: number) {
+    const observation = this.attemptObservations.handle(requestRef, number);
+    // 唤醒属于同一观察所有者的本地事件,不是第二条总线;句柄不回调用户。
+    observation.bindPreview(requestRef, number, () => notifyPreview(this, requestRef, number));
+    return observation;
+  }
+
+  /** @internal One existing attempt observation, without registering a new one. */
+  findAttemptObservation(requestRef: string, number: number) {
+    return this.attemptObservations.find(requestRef, number);
+  }
+
+  /** @internal The registry's preview observations with their identities. */
+  previewObservations() {
+    return this.attemptObservations.previews();
+  }
+
+  /** @internal Read only existing dispatch observations at a fixed records boundary. */
+  activeRequestRefs(records: ReadonlyMap<string, unknown>): readonly string[] {
+    return this.attemptObservations.activeRefs(records);
+  }
 
   constructor(options: SessionOptions) {
     this.sessionId = options.sessionId;
@@ -382,6 +466,8 @@ export class Session {
       signalFor: requestId => this.submissions.get(requestId)?.signal ?? new AbortController().signal,
       deadlineFor: requestId => this.deadlineOf(requestId),
       inputSettled: requestId => this.inputSettled(requestId),
+      trackTool: ref => this.trackTool(ref),
+      attemptObservation: (ref, number) => this.attemptObservation(ref, number),
       recordAttempt: (requestId, requestRef, attempt) => this.recordDelegationAttempt(requestId, requestRef, attempt),
     };
   }
@@ -394,8 +480,10 @@ export class Session {
       sessionId: options.sessionId,
       channel: channel.name,
       kind: channel.kind,
+      contentVersion: channel.version,
       owner: options.principal,
       createdAt,
+      toolSources: captureToolSources(options),
     };
     if (channel.kind !== 'generation') sessionRecord.maxConcurrentTools = channel.limits.maxConcurrentTools ?? 1;
     const init: Change[] = [{ id: 'session', value: sessionRecord }];
@@ -649,6 +737,63 @@ export class Session {
     return sessionView(this.sessionId, this.channel.name, kind, status, this.createdAt, this.loop?.view());
   }
 
+  /** Read numeric usage from one physical snapshot, with current read authority at delivery. */
+  usage(options?: UsageQuery): UsageView {
+    return readUsage(this, options);
+  }
+
+  /** Read numeric metadata from one original frozen request budget. */
+  context(requestRef: string): ContextBudgetView {
+    return readContextBudget(this, requestRef);
+  }
+
+  /** Read the original complete response with current model/material authority. */
+  response(requestRef: string): ResponseView {
+    return readResponse(this, requestRef);
+  }
+
+  /** Read one original input without starting or recovering its execution. */
+  findInput(requestId: string): InputView | null {
+    return findInput(this, requestId);
+  }
+
+  /** Read a fixed page in physical input admission order across all branches. */
+  listInputs(query?: InputQuery): InputPage {
+    return listInputs(this, query);
+  }
+
+  /** Read an authorized bounded page from the original input's fixed tool scope. */
+  toolFacts(query: ToolFactsQuery): ToolFactPage {
+    return readToolFacts(this, query);
+  }
+
+  /** Read a UTF-8 slice of one saved value in the original tool scope. */
+  readToolValue(query: ToolValueQuery): ToolValuePage {
+    return readToolValue(this, query);
+  }
+
+  /** Read activity from one selected path and the same local runtime boundary. */
+  activity(options?: ActivityQuery): ActivityView {
+    return readActivity(this, options);
+  }
+
+  /** Observe this session's, or one conversation's, committed activity.
+
+      Registration fixes the selected path, the commit seq, the committed owner
+      and the current runtime without a host callback; the initial snapshot is
+      therefore the state this call returned over. Every delivered event is
+      re-authorized twice from the complete physical snapshot of its own
+      commit, so a later rewind, a rewritten principal or a revoked read
+      authorization ends the observation instead of re-binding it. Only one
+      delivery may be in flight, and `return()`, `close()` or an overflow
+      releases the observer without cancelling, recovering or writing business
+      facts. See design-f11-watch. */
+  watch(options: WatchInputQuery): WatchInputStream;
+  watch(options?: WatchActivityQuery): WatchStream;
+  watch(options?: WatchQuery): WatchStream | WatchInputStream {
+    return watchSession(this, options as WatchActivityQuery);
+  }
+
   /** Return one bounded page of interactive history; other kinds keep no public history. */
   messages(options: MessageQuery = {}): MessagePage {
     const interactive = this.interactive;
@@ -706,9 +851,63 @@ export class Session {
       the record was written; a settled input rejects both the registration
       and its completion. */
   recordAttempt(requestRef: string, attempt: AttemptRecord): boolean {
+    if (attempt.status === 'succeeded' && this.closing) return false;
     const status = this.inputRecord?.status;
     if (status !== undefined && SETTLED.includes(status)) return false;
-    this.journal.append([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
+    const requestId = this.inputRecord?.requestId;
+    if (requestId === undefined) return false;
+    return this.commitAttempt(requestId, requestRef, attempt, [], changes => {
+      this.attemptObservations.append(changes, batch => this.commitChanges(batch));
+    });
+  }
+
+  /** Adopt a qualified sampling result through its caller's original sync append.
+
+      Request ownership belongs here, after the caller's invocation/turn guard;
+      generic business batches never infer adoption from an arbitrary success. */
+  commitAttempt(requestId: string, requestRef: string, attempt: AttemptRecord, extraChanges: readonly Change[], append: (changes: readonly Change[]) => void): boolean {
+    const id = attemptKey(requestRef, attempt.number);
+    const forms = [id, `attempt:${requestRef}`].flatMap(key => {
+      const value = this.journal.records.get(key);
+      return isJsonObject(value) && value.number === attempt.number
+        ? [{ id: key, requestRef, number: attempt.number, value }] : [];
+    });
+    const previous = uniqueAttemptForms(forms)[0]?.value;
+    if (attempt.status !== 'succeeded') {
+      // The original failure wrapper may report the body error again. Keep the
+      // small terminal below, including its original captured timestamps.
+      if (previous?.status === 'failed' && isJsonObject(previous.error) && previous.error.code === 'storage-failed') return false;
+      append([{ id, value: attempt }, ...extraChanges]);
+      return true;
+    }
+    if (previous !== undefined && previous.status !== 'pending') return false;
+    const request = this.journal.records.get(`request:${requestRef}`);
+    if (!isJsonObject(request) || (request.requestRef !== undefined && request.requestRef !== requestRef)
+      || !isJsonObject(request.owner) || request.owner.submissionId !== requestId) {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    const result = { text: attempt.text, blocks: attempt.blocks.map(block => ({ ...block })), stop: attempt.stop };
+    try {
+      append([
+        { id: `request:${requestRef}`, value: { ...request, result } },
+        { id, value: { ...attempt, responseRef: requestRef } },
+        ...extraChanges,
+      ]);
+    } catch (error) {
+      if (error instanceof ServiceError && error.code === 'storage-failed') {
+        const failure: AttemptRecord = {
+          number: attempt.number, status: 'failed',
+          ...(attempt.startedAt === undefined ? {} : { startedAt: attempt.startedAt }),
+          finishedAt: attempt.finishedAt, error: { code: 'storage-failed' },
+          ...(attempt.usage === undefined ? {} : { usage: { ...attempt.usage } }),
+          ...(attempt.finalFields === undefined ? {} : { finalFields: [...attempt.finalFields] }),
+        };
+        // Body persistence may fail before Journal I/O. Reuse the observation
+        // handle and original small batch; a faulted Journal rejects it as well.
+        try { append([{ id, value: failure }]); } catch { /* Preserve the original storage error. */ }
+      }
+      throw error;
+    }
     return true;
   }
 
@@ -1027,6 +1226,12 @@ export class Session {
       closes: a round settling during the wait may have armed a new one. */
   async close(): Promise<void> {
     this.closing = true;
+    // Observations end where closing begins: a queued terminal is never
+    // leaked to a caller whose session is gone, and no observer waits for the
+    // business join below. The retained preview drafts are dropped right
+    // after their owners are invalidated.
+    closeWatchers(this.watchers);
+    this.attemptObservations.dropRetained({}, this.journal.records);
     try {
       // Wake the delegation tree first: its drives stop without writing, so
       // the recoverable checkpoints stay exactly as committed.
@@ -1095,14 +1300,32 @@ export class Session {
       they were; callers keep their existing adopt/register/publish order after
       this method returns. */
   appendBusiness(changes: readonly Change[], pointKind?: PointKind): void {
-    const batch = decorateTimeline(this.channel.kind, this.journal.records, this.journal.seq + 1, changes, pointKind);
-    this.journal.append(batch);
+    this.attemptObservations.append(changes, merged => {
+      const batch = decorateTimeline(this.channel.kind, this.journal.records, this.journal.seq + 1, merged, pointKind);
+      this.commitChanges(batch);
+    });
+  }
+
+  /** @internal Commit one final batch, then publish its committed-activity notice.
+
+      The Journal owns the physical batch: only a successful append publishes a
+      notice, and a capture or queue failure ends affected observers instead of
+      turning the committed business write into a failure. Callers keep their
+      own mirror, adoption and handle-registration order after this returns;
+      the Journal never learns about observers. The preview registry settles
+      before the notifications this batch publishes, so its events already see
+      the committed draft state. */
+  commitChanges(changes: readonly Change[]): number {
+    const seq = this.journal.append(changes);
+    this.attemptObservations.settle(changes, this.journal.records);
+    notifyWatchers(this.watchers, this, seq, changes);
+    return seq;
   }
 
   /** Commit one batch that changes no input record, then mirror its records. */
   commitBatch(changes: readonly Change[]): void {
     if (changes.length === 0) return;
-    this.journal.append(changes);
+    this.commitChanges(changes);
     this.loop?.adoptSchedule(changes);
   }
 
@@ -1132,15 +1355,13 @@ export class Session {
   /** Persist one attempt of a workflow phase unless its input already settled. */
   recordWorkflowAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean {
     if (this.inputSettled(requestId)) return false;
-    this.appendBusiness([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
-    return true;
+    return this.commitAttempt(requestId, requestRef, attempt, [], changes => this.appendBusiness(changes));
   }
 
   /** Persist one attempt of a delegated conversation unless its input settled. */
   recordDelegationAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean {
     if (this.inputSettled(requestId)) return false;
-    this.appendBusiness([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
-    return true;
+    return this.commitAttempt(requestId, requestRef, attempt, [], changes => this.appendBusiness(changes));
   }
 
   /** Persist an explicit workflow save and request its qualified point. */
@@ -1148,7 +1369,16 @@ export class Session {
     qualify?.();
     // The qualifier's clock may itself commit a sibling revision. The supplied
     // revision is pure over a prepared JSON value, so read latest only now.
-    const record = revise(this.workflowState().record());
+    const workflow = this.workflowState();
+    const basis = workflow.record();
+    const record = revise(basis);
+    if (workflow.channel.progress !== undefined) {
+      record.progress = evaluateProgress(workflow.channel, record);
+      qualify?.();
+      // Projection and its JSON getters, then the final qualifier's clock, may
+      // commit a newer checkpoint. Unrelated request/attempt batches are allowed.
+      if (workflow.record() !== basis) throw new ServiceError('invalid-workflow-call');
+    }
     this.appendBusiness([{ id: WORKFLOW_KEY, value: record }], 'workflow-checkpoint');
     return record;
   }

@@ -25,11 +25,10 @@ import type { UsageField } from '../../llm/types.js';
 import { ATTEMPT_PREFIX, parseAttemptKey, uniqueAttemptForms } from '../../records/attempt.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { isJsonObject } from '../../util/json.js';
+import { usageOwner, usageQuery, usageScope } from './usageScope.js';
+import type { UsageQuery, UsageScope } from './usageScope.js';
+export type { UsageQuery } from './usageScope.js';
 
-/** Journal id of the one session identity record. */
-const SESSION_KEY = 'session';
-/** Journal id prefix of one frozen request record; the attempt addresses it. */
-const REQUEST_PREFIX = 'request:';
 /** The components that depend on another field of the same attempt. */
 const COMPONENTS: readonly (readonly [UsageField, UsageField])[] = [
   ['cacheRead', 'input'],
@@ -81,7 +80,7 @@ export type UsagePurposeGroup = { purpose: string; usage: UsageTotals };
 
 /** One usage read: the scope it covered, its snapshot, totals and grouping. */
 export type UsageView = {
-  scope: { channel: string; sessionId: string };
+  scope: UsageScope;
   snapshot: { commitSeq: number };
   totals: UsageTotals;
   byModel: UsageModelGroup[];
@@ -90,7 +89,7 @@ export type UsageView = {
 };
 
 /** One committed attempt with its frozen model and attribution, reported values and confirmations. */
-type UsageRow = { model: string; origin: string; purpose: string; values: ReadonlyMap<UsageField, number>; final: ReadonlySet<UsageField> };
+type UsageRow = { owner: ReturnType<typeof usageOwner>; model: string; origin: string; purpose: string; values: ReadonlyMap<UsageField, number>; final: ReadonlySet<UsageField> };
 
 /** One validated attempt record before its identity's journal-key forms are resolved. */
 type AttemptForm = { id: string; requestRef: string; number: number; value: Record<string, unknown>; values: ReadonlyMap<UsageField, number>; final: ReadonlySet<UsageField> };
@@ -112,23 +111,19 @@ function overflow(): ServiceError {
     every grouping sums to the totals and no grouping is added to another; a
     session with no attempt yields an empty range with known zeros, not unknown
     ones. */
-export function usageView(records: ReadonlyMap<string, unknown>, commitSeq: number): UsageView {
-  const rows = rowsOf(records);
+export function usageView(records: ReadonlyMap<string, unknown>, commitSeq: number, options?: UsageQuery): UsageView {
+  const query = usageQuery(options);
+  const allRows = rowsOf(records);
+  const selection = usageScope(records, query);
+  const rows = allRows.filter(row => selection.includes(row.owner));
   return {
-    scope: identityOf(records),
+    scope: selection.scope,
     snapshot: { commitSeq },
     totals: aggregate(rows),
     byModel: groupsOf(rows, 'model'),
     byOrigin: groupsOf(rows, 'origin'),
     byPurpose: groupsOf(rows, 'purpose'),
   };
-}
-
-/** The committed session identity every read echoes: channel and sessionId. */
-function identityOf(records: ReadonlyMap<string, unknown>): { channel: string; sessionId: string } {
-  const record = records.get(SESSION_KEY);
-  if (!isJsonObject(record) || typeof record.channel !== 'string' || typeof record.sessionId !== 'string') throw corrupt();
-  return { channel: record.channel, sessionId: record.sessionId };
 }
 
 /** Every committed attempt with its frozen request, in journal-key order.
@@ -154,18 +149,18 @@ function rowsOf(records: ReadonlyMap<string, unknown>): UsageRow[] {
     damage: an unattributed attempt cannot be placed in any partition. */
 function rowOf(records: ReadonlyMap<string, unknown>, requestRef: string, values: ReadonlyMap<UsageField, number>, final: ReadonlySet<UsageField>): UsageRow {
   const request = requestOf(records, requestRef);
-  return { model: required(request, 'model', requestRef), origin: required(request, 'origin', requestRef), purpose: required(request, 'purpose', requestRef), values, final };
+  return { owner: usageOwner(records, requestRef, request), model: required(request, 'model'), origin: required(request, 'origin'), purpose: required(request, 'purpose'), values, final };
 }
 
 /** The frozen request one attempt's reference addresses; a missing one is damage. */
 function requestOf(records: ReadonlyMap<string, unknown>, requestRef: string): Record<string, unknown> {
-  const request = records.get(`${REQUEST_PREFIX}${requestRef}`);
+  const request = records.get(`request:${requestRef}`);
   if (!isJsonObject(request)) throw corrupt();
   return request;
 }
 
 /** One non-empty string fact a committed request must carry. */
-function required(request: Record<string, unknown>, field: string, requestRef: string): string {
+function required(request: Record<string, unknown>, field: string): string {
   const value = request[field];
   if (typeof value !== 'string' || value === '') throw corrupt();
   return value;
@@ -185,8 +180,8 @@ function checkedAttempt(value: unknown, keyNumber: number | null): AttemptCheck 
   if (!Number.isSafeInteger(value.number) || (value.number as number) < 1) throw corrupt();
   if (keyNumber !== null && value.number !== keyNumber) throw corrupt();
   if (!ATTEMPT_STATUSES.includes(value.status as string)) throw corrupt();
-  const values = valuesOf(value.usage);
-  const final = finalOf(value.finalFields, values);
+  const values = valuesOf(value.usage ?? undefined);
+  const final = finalOf(value.finalFields ?? undefined, values);
   checkComponents(values, final);
   return { number: value.number as number, value, values, final };
 }

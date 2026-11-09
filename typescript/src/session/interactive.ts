@@ -90,8 +90,10 @@ function discardChange(input: InteractiveInput, code: string): Change {
 }
 
 /** Append one physical message to the batch and advance its index. */
-function addMessage(draft: Draft, role: 'user' | 'assistant', content: string, requestId: string, turnId: string, createdAt: string): void {
-  const message: ConversationMessage = { index: draft.nextIndex, role, content, createdAt, requestId, turnId };
+function addMessage(draft: Draft, role: 'user' | 'assistant', content: string, requestId: string, turnId: string, createdAt: string,
+  response?: Extract<TurnOutcome, { status: 'completed' }>['response']): void {
+  const message: ConversationMessage = { index: draft.nextIndex, role, content, createdAt, requestId, turnId,
+    ...(response === undefined ? {} : { responseRef: response.responseRef, blocks: structuredClone(response.blocks) }) };
   draft.nextIndex += 1;
   draft.changes.push({ id: `message:${message.index}`, value: message });
 }
@@ -410,11 +412,8 @@ export class InteractiveSession {
     const submission = this.session.submissions.get(turn.requestId);
     if (submission !== undefined) {
       submission.cancel();
-      if (!(await submission.join(stopWaitMs(this.inputs.get(turn.requestId)?.deadlineAt)))) {
-        // An abandoned dispatch writes its own attempt off as the abort
-        // reaches it; this covers a driver parked outside one.
-        this.session.recordStopUnknown(turn.requestId);
-      }
+      await submission.join(stopWaitMs(this.inputs.get(turn.requestId)?.deadlineAt));
+      this.session.recordStopUnknown(turn.requestId);
     }
     this.resumeQueue();
   }
@@ -716,8 +715,9 @@ export class InteractiveSession {
       get deadlineAt() { return state.effectiveDeadline(requestId); },
       executeDecision: () => session.executeDecision(),
       resolveSecret: () => resolveSecret(session),
+      attemptObservation: (ref, number) => session.attemptObservation(ref, number),
       recordAttempt: (requestRef, attempt) => this.recordAttempt(requestId, requestRef, attempt),
-      stopUnknown: () => session.recordStopUnknown(),
+      stopUnknown: () => session.recordStopUnknown(requestId),
       persistRequest: (ref, record) => this.commit([{ id: `request:${ref}`, value: record }]),
       settle: outcome => this.settle(requestId, outcome),
     };
@@ -744,6 +744,7 @@ export class InteractiveSession {
     const state = this;
     const delegation = session.delegation;
     const chain: ToolChain = {
+      trackTool: ref => session.trackTool(ref),
       definitions,
       registry: session.tools,
       maxToolCalls: this.channel.limits.maxToolCalls,
@@ -840,11 +841,11 @@ export class InteractiveSession {
       The pending record commits before dispatch; a turn that stopped meanwhile
       reports false so the caller never sends the model call. */
   private recordAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean {
+    if (attempt.status === 'succeeded' && this.session.closing) return false;
     if (this.session.delegation?.closing ?? false) return false;
     const turn = this.turnOf(requestId);
     if (turn === undefined || turn.status !== 'running') return false;
-    this.commit([{ id: attemptKey(requestRef, attempt.number), value: attempt }]);
-    return true;
+    return this.session.commitAttempt(turn.requestId, requestRef, attempt, [], changes => this.commit(changes));
   }
 
   /** Commit one outcome with its message and its queue consequence in one batch.
@@ -864,7 +865,9 @@ export class InteractiveSession {
       if (outcome.status === 'completed' && this.claimSteer(requestId, finishedAt)) return false;
       const before = this.session.journal.seq;
       const draft: Draft = { changes: [], nextIndex: this.history.length };
-      if (outcome.status === 'completed' && outcome.answer !== undefined) addMessage(draft, 'assistant', outcome.answer, requestId, turn.turnId, finishedAt);
+      if (outcome.status === 'completed' && outcome.answer !== undefined) {
+        addMessage(draft, 'assistant', outcome.answer, requestId, turn.turnId, finishedAt, outcome.response);
+      }
       draft.changes.push(turnChange(terminalTurn(turn, outcome, finishedAt)));
       if (outcome.status === 'completed') startNext(this, draft);
       else if (outcome.status !== 'blocked') {

@@ -29,7 +29,11 @@ type Entry = [string, unknown];
 
 /** One fixed records snapshot: the session identity plus the entries under test. */
 function snapshot(...entries: Entry[]): Map<string, unknown> {
-  return new Map<string, unknown>([['session', { sessionId: 's1', channel: 'ch' }], ...entries]);
+  return new Map<string, unknown>([
+    ['session', { sessionId: 's1', channel: 'ch' }],
+    ['input:req-1', { requestId: 'req-1', status: 'accepted' }],
+    ...entries,
+  ]);
 }
 
 /** One frozen request the attempt is indexed by. */
@@ -249,7 +253,8 @@ test('activity binds a preview to the pending attempt number, not just the reque
     ],
   };
   const activity = sessionActivity(records, 1, runtime);
-  assert.deepEqual(activity.requests, [{ requestRef: 'req-1', status: 'running' }]);
+  assert.deepEqual(activity.requests, [{ requestRef: 'req-1', origin: 'generation', purpose: 'answer', status: 'running', conversationId: null }]);
+  assert.ok(activity.partials !== undefined);
   assert.deepEqual(activity.partials.map(preview => [preview.requestRef, preview.attempt]), [['req-1', 2]]);
 });
 
@@ -279,6 +284,7 @@ test('cold replay keeps both suffixed attempt keys and the surfaces read them', 
   const writer = new Journal(path);
   writer.append([
     { id: 'session', value: { sessionId: 's1', channel: 'ch', createdAt: NOW } },
+    { id: 'input:req-1', value: { requestId: 'req-1', status: 'accepted' } },
     { id: 'request:req-1', value: { model: 'a/m', wireModel: 'm', maxOutputTokens: 16, origin: 'generation', purpose: 'answer', owner: { submissionId: 'req-1' }, messages: [], frozenAt: NOW } },
     { id: attemptKey('req-1', 1), value: { number: 1, status: 'failed', error: { code: 'deadline' }, finishedAt: NOW, usage: { input: 10 } } },
     { id: attemptKey('req-1', 2), value: { number: 2, status: 'succeeded', text: 'ok', stop: 'stop', finishedAt: NOW, usage: { input: 20, output: 2 }, finalFields: ['input', 'output'] } },

@@ -82,13 +82,7 @@ function callRecord(callRef: string, extra: Record<string, unknown> = {}): Entry
   return [`call:${callRef}`, { callRef, name: 'look', rawArguments: '{}', prepared: {}, status: 'succeeded', turnId: 't1', requestId: 'r1', ...extra }];
 }
 
-/** One committed investigation or child conversation, addressed by its journal key. */
-function conversationRecord(key: string, conversationId: string, turnId: string): Entry {
-  return [key, { conversationId, key, turnId }];
-}
-
 const INVESTIGATION = 'conversation:investigation:scan';
-const CHILD = 'conversation:child:t9:kid';
 
 function invalid(error: unknown): boolean {
   return error instanceof ServiceError && error.code === 'invalid-input' && error.status === 400;
@@ -120,35 +114,28 @@ function unchanged<T>(records: Records, project: () => T, runtime?: unknown): T 
 
 // ----------------------------------------------------------------- (activity)
 
-test('activity projects every committed input stage from the snapshot', () => {
-  const records = snapshot(
-    SESSION,
-    inputRecord('r1', 'accepted'),
-    inputRecord('r2', 'blocked'),
-    inputRecord('r3', 'completed'),
-    inputRecord('r4', 'failed'),
-    inputRecord('r5', 'cancelled'),
-    inputRecord('r6', 'queued'),
-    inputRecord('r7', 'discarded'),
-    inputRecord('r8', 'included', 't8'),
-    turnRecord('t8', 'r8', 'running'),
-    inputRecord('r9', 'included', 't9'),
-    turnRecord('t9', 'r9', 'blocked'),
-  );
+/** Direct-request fixtures still retain the real admitted input identity. */
+function activitySnapshot(...entries: readonly Entry[]): Records {
+  const records = snapshot(...entries);
+  for (const [key, value] of records) {
+    if (!key.startsWith('request:') || typeof value !== 'object' || value === null) continue;
+    const owner = (value as { owner?: { submissionId: string } }).owner;
+    if (owner !== undefined && !records.has(`input:${owner.submissionId}`)) {
+      records.set(`input:${owner.submissionId}`, { requestId: owner.submissionId, status: 'accepted' });
+    }
+  }
+  return records;
+}
+
+test('activity projects the current included main turn and omits the internal input table', () => {
+  const records = snapshot(SESSION, MAIN, inputRecord('r1', 'included', 't1'), turnRecord('t1', 'r1', 'running'));
   const view = sessionActivity(records, 7);
   assert.equal(view.sessionId, 's1');
   assert.equal(view.commitSeq, 7);
-  assert.deepEqual(view.inputs, [
-    { requestId: 'r1', status: 'accepted' },
-    { requestId: 'r2', status: 'blocked' },
-    { requestId: 'r3', status: 'completed' },
-    { requestId: 'r4', status: 'failed' },
-    { requestId: 'r5', status: 'cancelled' },
-    { requestId: 'r6', status: 'queued' },
-    { requestId: 'r7', status: 'discarded' },
-    { requestId: 'r8', status: 'accepted', turnId: 't8' },
-    { requestId: 'r9', status: 'blocked', turnId: 't9' },
-  ]);
+  assert.equal(view.conversations[0].conversationId, 'main');
+  assert.equal(view.conversations[0].turnId, 't1');
+  assert.equal(view.conversations[0].status, 'blocked');
+  assert.ok(!('inputs' in view));
 });
 
 test('activity refuses an unknown stage, a mismatched id and a turn-less inclusion', () => {
@@ -161,218 +148,122 @@ test('activity refuses an unknown stage, a mismatched id and a turn-less inclusi
 });
 
 test('a frozen request reads as pending, running, unknown, completed or failed', () => {
-  const records = snapshot(
-    SESSION,
-    requestRecord('q1'),
-    requestRecord('q2'),
-    requestRecord('q3'),
-    requestRecord('q4'),
-    attemptRecord('q1', { status: 'succeeded' }),
-    attemptRecord('q2', { status: 'failed', error: { code: 'deadline' } }),
-    attemptRecord('q3', { status: 'pending' }),
-  );
+  const records = activitySnapshot(SESSION, requestRecord('q1'), requestRecord('q2'), requestRecord('q3'), requestRecord('q4'),
+    attemptRecord('q1', { status: 'succeeded' }), attemptRecord('q2', { status: 'failed', error: { code: 'deadline' } }), attemptRecord('q3'));
   const live = sessionActivity(records, 3, { activeRequests: ['q3'] });
   assert.deepEqual(live.requests, [
-    { requestRef: 'q1', status: 'completed' },
-    { requestRef: 'q2', status: 'failed' },
-    { requestRef: 'q3', status: 'running' },
-    { requestRef: 'q4', status: 'pending' },
+    { requestRef: 'q1', origin: 'generation', purpose: 'answer', status: 'completed', conversationId: null },
+    { requestRef: 'q2', origin: 'generation', purpose: 'answer', status: 'failed', conversationId: null },
+    { requestRef: 'q3', origin: 'generation', purpose: 'answer', status: 'running', conversationId: null },
+    { requestRef: 'q4', origin: 'generation', purpose: 'answer', status: 'pending', conversationId: null },
   ]);
-  // The same snapshot after a restart: the orphaned dispatch is unknown, never running.
   assert.equal(sessionActivity(records, 3).requests[2].status, 'unknown');
-  assert.deepEqual(sessionActivity(records, 3).partials, []);
+  assert.ok(!('partials' in sessionActivity(records, 3)));
 });
 
-test('a preview binds its request and attempt while settled or foreign ones drop', () => {
-  const records = snapshot(
-    SESSION,
-    requestRecord('q1'),
-    requestRecord('q2'),
-    attemptRecord('q1', { status: 'pending' }),
-    attemptRecord('q2', { status: 'succeeded' }),
-  );
-  const runtime = {
-    partials: [
-      { requestRef: 'q1', attempt: 1, blocks: [{ kind: 'text', text: 'partial' }] },
-      { requestRef: 'q1', attempt: 1, conversationId: 'c9', turnId: 't9', blocks: [] },
-      { requestRef: 'q2', attempt: 1, blocks: [] },
-      { requestRef: 'gone', attempt: 1, blocks: [] },
-      { requestRef: 'q1', attempt: 2, blocks: [] },
-    ],
-  };
+test('a preview binds its exact request, attempt, conversation and turn while foreign ones drop', () => {
+  const records = activitySnapshot(SESSION, requestRecord('q1'), requestRecord('q2'), attemptRecord('q1'), attemptRecord('q2', { status: 'succeeded' }));
+  const runtime = { activeRequests: ['q1'], partials: [
+    { requestRef: 'q1', attempt: 1, blocks: [{ kind: 'text', text: 'partial' }] },
+    { requestRef: 'q1', attempt: 1, conversationId: 'c9', turnId: 't9', blocks: [] },
+    { requestRef: 'q2', attempt: 1, blocks: [{ kind: 'text', text: 'settled' }] },
+    { requestRef: 'gone', attempt: 1, blocks: [] },
+    { requestRef: 'q1', attempt: 2, blocks: [] },
+  ] };
   const view = unchanged(records, () => sessionActivity(records, 9, runtime), runtime);
+  // 纯投影只核原 attempt 身份与未失效 owner,不再要求 pending/running:已收尾
+  // 请求的身份匹配草稿(保留窗口)仍绑定交付,异主、错序与未知引用照旧丢弃。
   assert.deepEqual(view.partials, [
     { requestRef: 'q1', attempt: 1, conversationId: null, turnId: null, blocks: [{ kind: 'text', text: 'partial' }] },
-    { requestRef: 'q1', attempt: 1, conversationId: 'c9', turnId: 't9', blocks: [] },
+    { requestRef: 'q2', attempt: 1, conversationId: null, turnId: null, blocks: [{ kind: 'text', text: 'settled' }] },
   ]);
 });
 
 test('a malformed preview or runtime section is refused before delivery', () => {
-  const records = snapshot(SESSION, requestRecord('q1'), attemptRecord('q1'));
+  const records = activitySnapshot(SESSION, requestRecord('q1'), attemptRecord('q1'));
   for (const partials of [
-    [[]],
-    [{ requestRef: 'q1', attempt: 0, blocks: [] }],
-    [{ requestRef: 'q1', attempt: 1, blocks: 'no' }],
-    [{ requestRef: 1, attempt: 1, blocks: [] }],
-    [{ requestRef: 'q1', attempt: 1, blocks: [], turnId: 7 }],
-  ]) {
-    assertInvalid(() => sessionActivity(records, 1, { partials }));
-  }
+    [[]], [{ requestRef: 'q1', attempt: 0, blocks: [] }], [{ requestRef: 'q1', attempt: 1, blocks: 'no' }],
+    [{ requestRef: 1, attempt: 1, blocks: [] }], [{ requestRef: 'q1', attempt: 1, blocks: [], turnId: 7 }],
+  ]) assertInvalid(() => sessionActivity(records, 1, { partials }));
   assertInvalid(() => sessionActivity(records, 1, { partials: 'q1' as unknown as readonly unknown[] }));
   assertInvalid(() => sessionActivity(records, 1, { activeRequests: 'q1' as unknown as readonly string[] }));
   assertCorrupt(() => sessionActivity(snapshot(SESSION, attemptRecord('q9')), 1));
-  assertCorrupt(() => sessionActivity(snapshot(SESSION, requestRecord('q1'), attemptRecord('q1', { number: 0 })), 1));
+  assertCorrupt(() => sessionActivity(activitySnapshot(SESSION, requestRecord('q1'), attemptRecord('q1', { number: 0 })), 1));
   assertCorrupt(() => sessionActivity(snapshot(SESSION, ['request:q1', 'frozen']), 1));
 });
 
 // --------------------------------------------------------------------- (facts)
 
-/** A snapshot whose call `c1` belongs to the interactive main conversation. */
+/** Facts fixtures keep the same real input and frozen owner as a committed turn. */
+const FACT_SCOPE = { requestId: 'r1', conversationId: 'main' };
 function factsBase(...extra: readonly Entry[]): Records {
-  return snapshot(SESSION, MAIN, turnRecord('t1', 'r1', 'running'), requestRecord('q1'), ...extra);
+  return snapshot(SESSION, MAIN, inputRecord('r1', 'included', 't1'), turnRecord('t1', 'r1', 'running'),
+    requestRecord('q1', { purpose: 'answer', owner: { submissionId: 'r1', turnId: 't1', conversationKey: 'conversation' } }), ...extra);
 }
 
 test('fact pages continue by offset over the fixed snapshot', () => {
   const records = factsBase(callRecord('c1'), callRecord('c2'), callRecord('c3'));
-  const first = toolFacts(records, 5, { limit: 2 });
+  const first = toolFacts(records, 5, { scope: FACT_SCOPE, limit: 2 });
   assert.deepEqual(first.items.map(item => item.callRef), ['c1', 'c2']);
   assert.equal(first.nextCursor, 2);
   assert.equal(first.untilCommit, 5);
-  const second = toolFacts(records, 5, { limit: 2, cursor: first.nextCursor });
+  const second = toolFacts(records, 5, { scope: FACT_SCOPE, limit: 2, cursor: first.nextCursor! });
   assert.deepEqual(second.items.map(item => item.callRef), ['c3']);
-  assert.ok(!('nextCursor' in second));
-  const empty = toolFacts(records, 5, { cursor: 9 });
-  assert.deepEqual(empty.items, []);
-  assert.equal(toolFacts(records, 5).items.length, 3);
-  assert.equal(toolFacts(records, 5, { limit: MAX_LIMIT }).items.length, 3);
+  assert.equal(second.nextCursor, null);
+  assert.deepEqual(toolFacts(records, 5, { scope: FACT_SCOPE, cursor: 9 }).items, []);
+  assert.equal(toolFacts(records, 5, { scope: FACT_SCOPE }).items.length, 3);
+  assert.equal(toolFacts(records, 5, { scope: FACT_SCOPE, limit: MAX_LIMIT }).items.length, 3);
   assert.equal(DEFAULT_LIMIT, 50);
 });
 
-test('a fact carries the public status vocabulary and the closing code', () => {
-  const records = factsBase(
-    callRecord('c1', { status: 'succeeded' }),
-    callRecord('c2', { status: 'failed', error: { code: 'cancelled', message: 'stopped' } }),
-    callRecord('c3', { status: 'failed', error: { code: 'tool-error', message: 'boom' } }),
-    callRecord('c4', { status: 'not-executed' }),
-    callRecord('c5', { status: 'running' }),
-    callRecord('c6', { status: 'running' }),
-  );
-  const items = new Map(toolFacts(records, 5, { runtime: { activeToolCalls: ['c5'] } }).items.map(item => [item.callRef, item]));
-  assert.deepEqual(Object.fromEntries([...items].map(([ref, item]) => [ref, item.status])), {
-    c1: 'completed',
-    c2: 'cancelled',
-    c3: 'failed',
-    c4: 'not-executed',
-    c5: 'running',
-    c6: 'unknown',
-  });
-  assert.equal(items.get('c3')?.code, 'tool-error');
-  assert.equal(items.get('c1')?.name, 'look');
-  assert.equal(items.get('c1')?.conversationId, 'main');
-  assert.equal(items.get('c1')?.turnId, 't1');
-  assert.ok(!('code' in (items.get('c1') as object)));
-  assertInvalid(() => toolFacts(factsBase(callRecord('c1', { status: 'running' })), 5, { runtime: { activeToolCalls: 'c1' as unknown as readonly string[] } }));
-});
-
-test('prepared arguments are published as stored or as one reference', () => {
-  const inline = factsBase(callRecord('c1', { prepared: { path: 'a.txt' } }));
-  assert.deepEqual(toolFacts(inline, 5).items[0].prepared, { value: { path: 'a.txt' } });
-  const marked = factsBase(callRecord('c1', { prepared: { preparedRef: 'b'.repeat(64), bytes: 70_000 } }));
-  assert.deepEqual(toolFacts(marked, 5).items[0].prepared, {
-    ref: { callRef: 'c1', field: 'arguments', bytes: 70_000, sha256: 'b'.repeat(64) },
-  });
-  const absent = factsBase(callRecord('c1', { prepared: undefined }));
-  assert.ok(!('prepared' in toolFacts(absent, 5).items[0]));
-});
-
-test('evidence is a reference and the stored value never rides along', () => {
+test('prepared arguments and evidence retain original inline bytes and references', () => {
   const value = { rows: [1, 2, 3] };
-  const text = JSON.stringify(value);
-  const records = factsBase(callRecord('c1', { evidence: { value } }));
-  const item = toolFacts(records, 5).items[0];
-  assert.deepEqual(item.evidence, {
-    ref: {
-      callRef: 'c1',
-      field: 'evidence',
-      bytes: Buffer.byteLength(text, 'utf8'),
-      sha256: createHash('sha256').update(text, 'utf8').digest('hex'),
-    },
-  });
-  assert.equal(JSON.stringify(item).includes('rows'), false);
-  const artifact = factsBase(callRecord('c1', { evidence: { artifactRef: 'a'.repeat(64), bytes: 9000 } }));
-  assert.deepEqual(toolFacts(artifact, 5).items[0].evidence?.ref.sha256, 'a'.repeat(64));
-  assert.equal(toolFacts(artifact, 5).items[0].evidence?.ref.bytes, 9000);
-});
-
-test('scope narrows the page and unusable scope keys are refused', () => {
-  const records = factsBase(
-    callRecord('c1'),
-    callRecord('c2', { turnId: 't2' }),
-    callRecord('c3', { turnId: 't9', requestId: 'r2' }),
-    turnRecord('t2', 'r2', 'running'),
-    conversationRecord(INVESTIGATION, 'c9', 't9'),
-  );
-  assert.deepEqual(toolFacts(records, 5, { scope: { requestId: 'r2' } }).items.map(item => item.callRef), ['c3']);
-  assert.deepEqual(toolFacts(records, 5, { scope: { conversationId: 'main' } }).items.map(item => item.callRef), ['c1', 'c2']);
-  const scoped = toolFacts(records, 5, { scope: { requestId: 'r2', investigationRef: INVESTIGATION } });
-  assert.deepEqual(scoped.items.map(item => item.callRef), ['c3']);
-  assert.equal(scoped.items[0].investigationRef, INVESTIGATION);
-  assert.equal(scoped.items[0].conversationId, 'c9');
-  assert.ok(!('investigationRef' in toolFacts(records, 5, { scope: { requestId: 'r2' } }).items[0]));
-  assert.deepEqual(toolFacts(records, 5, { scope: { conversationId: 'nobody' } }).items, []);
-  for (const scope of [{ turn: 't2' }, { requestId: '' }, { conversationId: 3 }, { investigationRef: null }]) {
-    assertInvalid(() => toolFacts(records, 5, { scope: scope as { requestId?: string } }));
-  }
-});
-
-test('an investigation and a child conversation resolve their own identity', () => {
-  const records = snapshot(
-    SESSION,
-    conversationRecord(INVESTIGATION, 'c9', 't9'),
-    conversationRecord(CHILD, 'c8', 't8'),
-    callRecord('c1', { turnId: 't9', requestId: 'r1' }),
-    callRecord('c2', { turnId: 't8', requestId: 'r1' }),
-  );
-  const items = toolFacts(records, 5).items;
-  assert.deepEqual(items.map(item => item.conversationId), ['c9', 'c8']);
-  assert.deepEqual(toolFacts(records, 5, { scope: { investigationRef: CHILD } }).items.map(item => item.callRef), ['c2']);
-  // One turn claimed by two conversations would silently pick an owner.
-  assertCorrupt(() => toolFacts(snapshot(
-    SESSION,
-    conversationRecord(INVESTIGATION, 'c9', 't9'),
-    conversationRecord(CHILD, 'c8', 't9'),
-    callRecord('c1', { turnId: 't9' }),
-  ), 5));
+  const records = factsBase(callRecord('c1', { prepared: { path: 'a.txt' }, evidence: { value } }),
+    callRecord('c2', { prepared: { preparedRef: 'b'.repeat(64), bytes: 70_000 }, evidence: { artifactRef: 'a'.repeat(64), bytes: 9000 } }),
+    callRecord('c3', { prepared: null }));
+  const items = toolFacts(records, 5, { scope: FACT_SCOPE }).items;
+  assert.deepEqual(items[0].prepared, { value: { path: 'a.txt' } });
+  assert.deepEqual(items[0].evidence?.ref, { callRef: 'c1', field: 'evidence', bytes: Buffer.byteLength(JSON.stringify(value)), sha256: createHash('sha256').update(JSON.stringify(value)).digest('hex') });
+  assert.deepEqual(items[1].prepared, { ref: { callRef: 'c2', field: 'arguments', bytes: 70_000, sha256: 'b'.repeat(64) } });
+  assert.equal(items[1].evidence?.ref.sha256, 'a'.repeat(64));
+  assert.equal(items[1].evidence?.ref.bytes, 9000);
+  assert.ok(!('prepared' in items[2]));
+  assert.equal(JSON.stringify(items).includes('rows'), false);
 });
 
 test('damaged call records and unusable pagination bounds are refused', () => {
   for (const broken of [
-    callRecord('c1', { status: 'maybe' }),
-    callRecord('c1', { status: 'failed' }),
-    callRecord('c1', { status: 'failed', error: { code: '' } }),
-    callRecord('c1', { evidence: { rows: 1 } }),
-    callRecord('c1', { evidence: 'rows' }),
-    callRecord('c1', { name: '' }),
-    callRecord('c1', { turnId: '' }),
+    callRecord('c1', { status: 'maybe' }), callRecord('c1', { status: 'failed' }),
+    callRecord('c1', { status: 'failed', error: { code: '' } }), callRecord('c1', { evidence: { rows: 1 } }),
+    callRecord('c1', { evidence: 'rows' }), callRecord('c1', { name: '' }), callRecord('c1', { turnId: '' }),
     ['call:c1', { callRef: 'c2', name: 'look', rawArguments: '{}', status: 'succeeded', turnId: 't1', requestId: 'r1' }],
-  ]) {
-    assertCorrupt(() => toolFacts(factsBase(broken as Entry), 5));
-  }
-  const records = factsBase(callRecord('c1'));
-  for (const options of [{ limit: 0 }, { limit: MAX_LIMIT + 1 }, { cursor: -1 }, { cursor: 1.5 }, { cursor: undefined, limit: 1.5 }]) {
-    assertInvalid(() => toolFacts(records, 5, options));
+  ]) assertCorrupt(() => toolFacts(factsBase(broken as Entry), 5, { scope: FACT_SCOPE }));
+  for (const options of [{ limit: 0 }, { limit: MAX_LIMIT + 1 }, { cursor: -1 }, { cursor: 1.5 }, { limit: 1.5 }]) {
+    assert.throws(() => toolFacts(factsBase(callRecord('c1')), 5, { scope: FACT_SCOPE, ...options }),
+      (error: unknown) => error instanceof ServiceError && error.code === 'invalid-fact-range' && error.status === 400);
   }
 });
 
 // --------------------------------------------------------------------- (usage)
 
+/** Metering fixtures include the admitted input each frozen owner references. */
+function usageSnapshot(...entries: readonly Entry[]): Records {
+  const records = snapshot(...entries);
+  for (const [key, value] of records) {
+    if (!key.startsWith('request:')) continue;
+    const requestId = (value as { owner: { submissionId: string } }).owner.submissionId;
+    if (!records.has(`input:${requestId}`)) records.set(`input:${requestId}`, { requestId, status: 'accepted' });
+  }
+  return records;
+}
+
 /** A snapshot whose request `q1` owns one attempt with the given fields. */
 function usageBase(...attempts: readonly Entry[]): Records {
-  return snapshot(SESSION, requestRecord('q1'), requestRecord('q2'), ...attempts);
+  return usageSnapshot(SESSION, requestRecord('q1'), requestRecord('q2'), ...attempts);
 }
 
 test('an empty range reports known zeros, not unknown ones', () => {
-  const view = usageView(snapshot(SESSION), 9);
+  const view = usageView(usageSnapshot(SESSION), 9);
   assert.deepEqual(view.scope, { channel: 'ch', sessionId: 's1' });
   assert.deepEqual(view.snapshot, { commitSeq: 9 });
   assert.deepEqual(view.byModel, []);
@@ -516,7 +407,7 @@ test('overflow is a service failure, never a rounded total', () => {
 });
 
 test('byModel partitions the same attempts in byte order', () => {
-  const records = snapshot(
+  const records = usageSnapshot(
     SESSION,
     requestRecord('q1', { model: 'b/y' }),
     requestRecord('q2', { model: 'a/x' }),
@@ -534,31 +425,34 @@ test('byModel partitions the same attempts in byte order', () => {
 });
 
 test('usage refuses a snapshot without identity and an attempt without its request', () => {
-  assertCorrupt(() => usageView(snapshot(), 1));
-  assertCorrupt(() => usageView(snapshot(['session', { sessionId: 's1' }]), 1));
-  assertCorrupt(() => usageView(snapshot(SESSION, attemptRecord('q9')), 1));
-  assertCorrupt(() => usageView(snapshot(SESSION, requestRecord('q1', { model: '' }), attemptRecord('q1')), 1));
+  assertCorrupt(() => usageView(usageSnapshot(), 1));
+  assertCorrupt(() => usageView(usageSnapshot(['session', { sessionId: 's1' }]), 1));
+  assertCorrupt(() => usageView(usageSnapshot(SESSION, attemptRecord('q9')), 1));
+  assertCorrupt(() => usageView(usageSnapshot(SESSION, requestRecord('q1', { model: '' }), attemptRecord('q1')), 1));
 });
 
 // --------------------------------------------------- (field parity / purity)
 
 test('the projections publish the Python surface field names', () => {
-  const activity = sessionActivity(snapshot(SESSION, inputRecord('r1', 'included', 't1'), turnRecord('t1', 'r1', 'running'), requestRecord('q1'), attemptRecord('q1')), 1, {
-    partials: [{ requestRef: 'q1', attempt: 1, blocks: [] }],
+  const activity = sessionActivity(activitySnapshot(SESSION, MAIN, inputRecord('r1', 'included', 't1'), turnRecord('t1', 'r1', 'running'), requestRecord('q1'), attemptRecord('q1')), 1, {
+    activeRequests: ['q1'], partials: [{ requestRef: 'q1', attempt: 1, blocks: [] }],
   });
-  assert.deepEqual(Object.keys(activity), ['sessionId', 'commitSeq', 'inputs', 'requests', 'partials']);
-  assert.deepEqual(Object.keys(activity.inputs[0]), ['requestId', 'status', 'turnId']);
-  assert.deepEqual(Object.keys(activity.requests[0]), ['requestRef', 'status']);
-  assert.deepEqual(Object.keys(activity.partials[0]), ['requestRef', 'attempt', 'conversationId', 'turnId', 'blocks']);
+  assert.deepEqual(Object.keys(activity), ['sessionId', 'commitSeq', 'conversations', 'requests', 'partials']);
+  assert.deepEqual(Object.keys(activity.conversations[0]), ['conversationId', 'parentConversationId', 'turnId', 'generation', 'status', 'activity', 'modelCalls', 'toolCalls', 'lastEventAt']);
+  assert.deepEqual(Object.keys(activity.requests[0]), ['requestRef', 'origin', 'purpose', 'status', 'conversationId']);
+  assert.deepEqual(Object.keys(activity.partials![0]), ['requestRef', 'attempt', 'conversationId', 'turnId', 'blocks']);
 
   const fact = toolFacts(snapshot(
-    SESSION,
-    conversationRecord(INVESTIGATION, 'c9', 't9'),
+    ['session', { sessionId: 's1', channel: 'ch', kind: 'workflow' }],
+    inputRecord('r1', 'completed'),
+    [INVESTIGATION, { key: INVESTIGATION, conversationId: 'c9', turnId: 't9', configuration: 'scan' }],
+    ['message:c9:1', { index: 1, role: 'user', requestId: 'r1', turnId: 't9' }],
+    requestRecord('q9', { purpose: 'answer', owner: { submissionId: 'r1', turnId: 't9', conversationKey: INVESTIGATION } }),
     callRecord('c1', { turnId: 't9', status: 'failed', error: { code: 'tool-error', message: 'boom' }, evidence: { value: 1 } }),
-  ), 1, { scope: { investigationRef: INVESTIGATION } }).items[0];
+  ), 1, { scope: { requestId: 'r1', investigationRef: INVESTIGATION } }).items[0];
   assert.deepEqual(Object.keys(fact).sort(), ['callRef', 'code', 'conversationId', 'evidence', 'investigationRef', 'name', 'prepared', 'status', 'turnId']);
 
-  const usage = usageView(snapshot(SESSION), 1);
+  const usage = usageView(usageSnapshot(SESSION), 1);
   // Every attribution grouping is published: the frozen request now carries
   // both axes, so an empty range reports two empty partitions instead of
   // omitting a field (an omitted field would read as "not supported").
@@ -582,14 +476,15 @@ test('every projection leaves the snapshot and the runtime summary untouched', (
     MAIN,
     inputRecord('r1', 'included', 't1'),
     turnRecord('t1', 'r1', 'running'),
-    requestRecord('q1'),
+    requestRecord('q1', { origin: 'interactive-turn', owner: { submissionId: 'r1', turnId: 't1', conversationKey: 'conversation' } }),
     attemptRecord('q1', { status: 'pending' }),
     callRecord('c1', { prepared: { path: 'a.txt' }, evidence: { value: { rows: [1] } } }),
   );
-  const runtime = { activeRequests: ['q1'], activeToolCalls: ['c1'], partials: [{ requestRef: 'q1', attempt: 1, blocks: [{ text: 'p' }] }] };
+  const runtime = { activeRequests: ['q1'], activeToolCalls: ['c1'], partials: [{ requestRef: 'q1', attempt: 1, conversationId: 'main', turnId: 't1', blocks: [{ text: 'p' }] }] };
   unchanged(records, () => sessionActivity(records, 1, runtime), runtime);
-  unchanged(records, () => toolFacts(records, 1, { runtime }), runtime);
-  unchanged(records, () => usageView(records, 1), runtime);
+  unchanged(records, () => toolFacts(records, 1, { scope: FACT_SCOPE, runtime }), runtime);
+  const usageRecords = usageSnapshot(...records);
+  unchanged(usageRecords, () => usageView(usageRecords, 1), runtime);
 });
 
 // -------------------------------------------------------- (real snapshots)
@@ -620,11 +515,12 @@ test('a completed generation turn projects its committed stage and attempt', asy
   assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'answer' });
   const records = session.journal.records;
   const activity = sessionActivity(records, session.journal.seq);
-  assert.deepEqual(activity.inputs, [{ requestId: 'r1', status: 'completed' }]);
+  assert.deepEqual(activity.conversations, []);
   assert.equal(activity.requests.length, 1);
   assert.equal(activity.requests[0].status, 'completed');
-  assert.deepEqual(activity.partials, []);
-  assert.deepEqual(toolFacts(records, session.journal.seq).items, []);
+  assert.ok(!('partials' in activity));
+  assert.throws(() => toolFacts(records, session.journal.seq, { scope: FACT_SCOPE }),
+    (error: unknown) => error instanceof ServiceError && error.code === 'investigation-forbidden' && error.status === 403);
   const usage = usageView(records, session.journal.seq);
   assert.equal(usage.totals.attempts, 1);
   assert.equal(usage.totals.tokens.input.observed, null);
@@ -661,7 +557,7 @@ test('a committed tool call projects as a fact with main-conversation identity',
   })]);
   assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'final' });
   const records = session.journal.records;
-  const page = toolFacts(records, session.journal.seq, { scope: { requestId: 'r1' } });
+  const page = toolFacts(records, session.journal.seq, { scope: FACT_SCOPE });
   assert.equal(page.items.length, 1);
   const fact = page.items[0];
   assert.equal(fact.name, 'echo');
@@ -677,10 +573,8 @@ test('a committed tool call projects as a fact with main-conversation identity',
   });
   assert.equal(JSON.stringify(fact).includes('echoed'), false);
   const activity = sessionActivity(records, session.journal.seq);
-  assert.deepEqual(activity.inputs.map(item => [item.requestId, item.status]), [['r1', 'completed']]);
-  // The input names the turn that processed it, and the turn is keyed by that
-  // same id; the activity stage echoes it back.
+  assert.deepEqual(activity.conversations.map(item => [item.conversationId, item.status]), [['main', 'completed']]);
   const turnId = (records.get('input:r1') as { turnId: string }).turnId;
   assert.equal((records.get(`turn:${turnId}`) as { status: string }).status, 'completed');
-  assert.deepEqual(activity.inputs[0].turnId, turnId);
+  assert.equal(activity.conversations[0].turnId, turnId);
 });

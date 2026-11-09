@@ -86,6 +86,12 @@ def initial_record(state, round_number=None, schedule=None) -> dict:
     return record
 
 
+def callback_view(workflow: dict) -> dict:
+    """Copy the ordinary checkpoint for host callbacks, omitting private progress."""
+    return clone({key: value for key, value in workflow.items()
+                  if key != "progress"})
+
+
 def with_saved(workflow: dict, value) -> dict:
     """One revision holding the next sequentially keyed phase result."""
     saved = {**workflow["saved"], str(len(workflow["saved"]) + 1): clone(value)}
@@ -104,9 +110,37 @@ def with_investigations(workflow: dict, entries: dict) -> dict:
     return {**workflow, "investigations": investigations}
 
 
-def with_request(workflow: dict, key: str, text: str) -> dict:
-    """One revision caching a completed direct request under its stable key."""
-    requests = {**workflow["requests"], key: {"status": "completed", "text": text}}
+def bind_input(workflow: dict, request_id: str,
+               expected_previous_input: str | None = None) -> dict:
+    """Copy checkpoint ownership for a direct cache or explicit continuation.
+
+    A continuation may rebind only the owner selected at its fixed head.
+    Legacy checkpoints without ownership stay unstamped on continuation.
+    """
+    checked_workflow(workflow)
+    if not isinstance(request_id, str) or not request_id:
+        raise _corrupt()
+    bound = clone(workflow)
+    if expected_previous_input is not None:
+        if "inputRef" not in workflow:
+            return bound
+        if workflow["inputRef"] != expected_previous_input:
+            raise _corrupt()
+    elif "inputRef" in workflow and workflow["inputRef"] != request_id:
+        raise _corrupt()
+    bound["inputRef"] = request_id
+    return bound
+
+
+def with_request(workflow: dict, key: str, text: str, *,
+                 response_ref: str | None = None) -> dict:
+    """One revision caching direct text and its optional actual request ref."""
+    entry = {"status": "completed", "text": text}
+    if response_ref is not None:
+        if not isinstance(response_ref, str) or not response_ref:
+            raise _corrupt()
+        entry["responseRef"] = response_ref
+    requests = {**workflow["requests"], key: entry}
     return {**workflow, "requests": requests}
 
 
@@ -122,6 +156,9 @@ def _checked_entry(entry) -> None:
 def checked_workflow(value) -> dict:
     """Validate one replayed workflow record; deviations are corruption."""
     if not isinstance(value, dict):
+        raise _corrupt()
+    if "inputRef" in value and (not isinstance(value["inputRef"], str)
+                                or not value["inputRef"]):
         raise _corrupt()
     for field in ("saved", "investigations", "requests"):
         if not isinstance(value.get(field), dict):

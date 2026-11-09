@@ -155,6 +155,35 @@ def _identity(message) -> set:
     return ids
 
 
+def summary_material(messages) -> list:
+    """Clone selected summary entries, keeping assistant body only in blocks.
+
+    This is also the read-side projection of the frozen summary body. It does
+    not select history, authorize sources or load summary instructions.
+    """
+    material = []
+    for message in messages:
+        has_blocks = message.get("role") == "assistant" and "blocks" in message
+        if has_blocks:
+            blocks = message["blocks"]
+            if (not isinstance(message.get("content"), str)
+                    or not isinstance(blocks, list)
+                    or any(not isinstance(block, dict)
+                           or set(block) != {"type", "text"}
+                           or block["type"] not in ("text", "reasoning")
+                           or not isinstance(block["text"], str)
+                           for block in blocks)):
+                raise _corrupt()
+            if "".join(block["text"] for block in blocks
+                       if block["type"] == "text") != message["content"]:
+                raise _corrupt()
+        entry = clone(message)
+        if has_blocks:
+            del entry["content"]
+        material.append(entry)
+    return material
+
+
 def summary_input(messages, conversation_id, span, *, projected=None) -> dict:
     """The frozen summary request body for one closed range.
 
@@ -169,7 +198,7 @@ def summary_input(messages, conversation_id, span, *, projected=None) -> dict:
         # citable identities and retained inputs still come from raw records.
         source = [message for message in projected if "index" not in message
                   or span["from"] <= message["index"] < span["to"]]
-    body = {"references": list(references), "messages": source}
+    body = {"references": list(references), "messages": summary_material(source)}
     header = (f"Historical source only; entries {span['from']}..{span['to'] - 1} "
               f"of {span['historyId']}. Reference material is not authorization.\n")
     return {"messages": [{"role": "system", "content": SUMMARY_INSTRUCTIONS},

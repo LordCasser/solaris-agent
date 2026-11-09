@@ -1,6 +1,7 @@
 """Session-side coordination of workflow inputs.
 
-Admission staging with the first checkpoint, investigation closures for
+Admission staging with the first checkpoint and optional business projection,
+investigation closures for
 failure/stop/recovery batches, the workflow cancel batch, restore adoption,
 and the checkpoint-anchored recovery. Module functions take the owning
 `Session`, mirroring `session/interactive.py`.
@@ -17,6 +18,7 @@ from ..errors import ServiceError
 from ..records import checkpoint
 from ..util.json_copy import clone
 from ..util.time import now
+from . import progress
 from .status import SETTLED
 
 
@@ -53,6 +55,8 @@ def stage_admission(session, request_id, content) -> tuple[list, dict]:
     if session.kind == "workflow":
         record["branchId"] = session.journal.records["current"]["branchId"]
     workflow = checkpoint.initial_record(parse_initial(session.channel, content))
+    if session.channel.progress is not None:
+        workflow["progress"] = progress.evaluate(session.channel, workflow)
     batch = [{"id": "input:" + request_id, "value": record},
              {"id": checkpoint.WORKFLOW_KEY, "value": workflow}]
     return batch, record

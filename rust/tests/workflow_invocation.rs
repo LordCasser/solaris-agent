@@ -69,6 +69,7 @@ fn channel(advance: Advance) -> Channel {
             end: Some(json!({"type": "object"})),
             ..Default::default()
         }],
+        progress: None,
         initial: Arc::new(|_| Ok(json!({}))),
         advance,
         max_model_calls: None,
@@ -202,6 +203,7 @@ fn looping(advance: Advance) -> Channel {
         version: flow.version,
         interval_ms: 3_600_000,
         configurations: flow.configurations,
+        progress: None,
         initial: flow.initial,
         advance: flow.advance,
         timeout_ms: Some(250),

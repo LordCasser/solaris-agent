@@ -10,9 +10,7 @@ use super::{
     Carrier, Dispatch, attribution, channel_sampling, dispatch, expiry_first, prepare, stop_text,
 };
 use crate::core::context::build_generation_messages;
-use crate::core::model::{
-    Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt,
-};
+use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::errors::Result;
 use crate::session::{Session, Submission, deadline_of};
 
@@ -41,6 +39,7 @@ pub(crate) async fn run_generation(
         session,
         sampling,
         &messages,
+        None,
         &[],
         attribution,
         deadline.as_deref(),
@@ -55,6 +54,8 @@ pub(crate) async fn run_generation(
         session,
         sampling,
         submission,
+        &reference,
+        1,
         &request,
         &secret,
         deadline.as_deref(),
@@ -63,11 +64,13 @@ pub(crate) async fn run_generation(
     {
         Ok(Dispatch::Cancelled) => Ok(()),
         Ok(Dispatch::Result(result)) => {
-            session.record_attempt(
+            if !session.record_attempt(
                 &submission.request_id,
                 &reference,
                 &succeeded_attempt(&result, started.as_deref()),
-            )?;
+            )? {
+                return Ok(());
+            }
             let output = validated_output(session, &result, content).map_err(bounded)?;
             session.complete_input(submission, &submission.request_id, output)
         }

@@ -282,7 +282,8 @@ pub(crate) async fn drive(
         let generation = generation_of(session, key);
         let system = specs::specs_for(session, generation);
         let offered = request_specs(&resolved.tools, Some(&end), &system);
-        let history = build_interactive_messages(&session.history_of(Target::Child(key))?);
+        let history = session.history_context(Target::Child(key))?;
+        let messages = build_interactive_messages(&history.messages);
         let sampling = resolved.sampling();
         // child 的采样沿创建链归发起它的业务输入,执行类记为后代自身份。
         let attribution = attribution(
@@ -294,7 +295,8 @@ pub(crate) async fn drive(
         let (reference, request, secret) = prepare(
             session,
             sampling,
-            &history,
+            &messages,
+            Some(&history.history_source),
             &offered,
             attribution,
             deadline.as_deref(),
@@ -316,6 +318,8 @@ pub(crate) async fn drive(
             session,
             sampling,
             &submission,
+            &reference,
+            1,
             &request,
             &secret,
             deadline.as_deref(),
@@ -325,15 +329,17 @@ pub(crate) async fn drive(
         match outcome {
             Ok(Dispatch::Cancelled) => return Ok(()),
             Ok(Dispatch::Result(result)) => {
-                qualification::record_attempt(
+                if !qualification::record_attempt(
                     session,
                     qualification.as_deref(),
                     &request_id,
                     &reference,
                     &succeeded_attempt(&result, started.as_deref()),
-                )?;
+                )? {
+                    return Ok(());
+                }
                 if !has_calls(&result) {
-                    remember_plain(session, key, &result, qualification.as_deref())?;
+                    remember_plain(session, key, &result, &reference, qualification.as_deref())?;
                     continue;
                 }
                 let calls = adopted_calls(&result)?;
@@ -346,6 +352,7 @@ pub(crate) async fn drive(
                     &end,
                     &calls,
                     qualification.clone(),
+                    Some((&result, &reference)),
                 )
                 .await?;
                 match flow {
@@ -387,6 +394,7 @@ async fn run_child_batch(
     end: &Value,
     calls: &[Value],
     qualification: Option<Arc<dyn Qualification>>,
+    response: Option<(&Value, &str)>,
 ) -> Result<Flow> {
     let turn = turn_of(session, key)?;
     let session_for_close = Arc::clone(session);
@@ -445,7 +453,7 @@ async fn run_child_batch(
         complete: &complete,
         qualification,
     };
-    let flow = run_batch(session, submission, record, &batch, calls).await;
+    let flow = run_batch(session, submission, record, &batch, calls, response).await;
     flow
 }
 
@@ -511,23 +519,43 @@ fn push_messages(
 }
 
 /// 保存一次普通文本停顿,再把缺失 end 的完成协议反馈注入同一 child。
+///
+/// 本次结果已被原成功 attempt 采用,`reference` 就是这一轮的本地派发引用:
+/// assistant 消息因此带该轮实际采用的完整有序 blocks 与该引用,正文与 blocks
+/// 只保存在 canonical result 里一份。运行时反馈不是模型响应,保持纯文本。
+///
+/// 停止或关闭可能先于这次写入:同一把 state 锁内复核 child 仍 working、turn
+/// 绑定未变且 Session 未 closing,否则本次纠正不写,已采用的 canonical 结果与
+/// usage 保持原样。
 fn remember_plain(
     session: &Session,
     key: &str,
     result: &Value,
+    reference: &str,
     qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
     let text = stop_text(result)?;
     let turn = turn_of(session, key)?;
     qualification::qualified(session, qualification, |state| {
         let child = state.child(key).ok_or_else(corrupt)?.conversation.clone();
+        if child["status"] != "working"
+            || child["turnId"].as_str() != Some(turn.as_str())
+            || session.closing()
+        {
+            return Ok(());
+        }
         let mut changes = Vec::new();
         append_messages(
             &mut changes,
             key,
             &child,
             vec![
-                json!({"role": "assistant", "content": text}),
+                json!({
+                    "role": "assistant",
+                    "content": text,
+                    "blocks": result["blocks"].clone(),
+                    "responseRef": reference,
+                }),
                 json!({"role": "user", "content": FEEDBACK}),
             ],
             &turn,
@@ -770,32 +798,29 @@ fn stage_terminal_at(
 }
 
 /// 取消一个 turn 子树(或全部)child 的驱动任务并发出协作取消。
+/// 句柄留在原 slot,由 quiesce_input 或 join_tasks 领取并有界等待。
 pub(crate) fn cancel_tasks(session: &Session, turn_id: Option<&str>) {
     let roots: Vec<String> = match turn_id {
         None => session.lock().children.keys().cloned().collect(),
         Some(turn) => state::children_of(session, turn),
     };
     let mut pending = roots;
-    let mut visited = Vec::new();
     while let Some(key) = pending.pop() {
-        let (turn, task) = {
+        let turn = {
             let mut state = session.lock();
             let Some(child) = state.children.get_mut(&key) else {
                 continue;
             };
             child.submission.cancel();
-            (
-                child.conversation["turnId"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                child.task.take(),
-            )
+            // abort only schedules Tokio cancellation; it does not run host callbacks here.
+            if let Some(task) = child.task.as_ref() {
+                task.abort();
+            }
+            child.conversation["turnId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
         };
-        if let Some(task) = task {
-            task.abort();
-        }
-        visited.push(key.clone());
         pending.extend(state::children_of(session, &turn));
     }
 }
@@ -816,21 +841,12 @@ pub(crate) async fn quiesce_input(session: &Session, request_id: &str) {
             })
             .collect::<Vec<_>>()
     };
-    for task in &tasks {
-        task.abort();
-    }
-    // A synchronous host callback may occupy another worker until the host returns.
-    // Its original token still protects all post-callback commits after this local bound.
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_millis(100),
-        futures_util::future::join_all(tasks),
-    )
-    .await;
+    abort_and_join(tasks).await;
 }
 
-/// 停止/关闭前结算全部 child 驱动任务;abort 后 join 立即返回。
+/// 停止/关闭前领取全部 child 驱动任务,在一个有限窗口内等待结算。
 pub(crate) async fn join_tasks(session: &Session) {
-    let handles: Vec<tokio::task::JoinHandle<()>> = {
+    let tasks = {
         let mut state = session.lock();
         state
             .children
@@ -838,9 +854,23 @@ pub(crate) async fn join_tasks(session: &Session) {
             .filter_map(|child| child.task.take())
             .collect()
     };
-    for handle in handles {
-        let _ = handle.await;
+    abort_and_join(tasks).await;
+}
+
+/// Await all owned handles concurrently within the existing local cleanup budget.
+async fn abort_and_join(mut tasks: Vec<tokio::task::JoinHandle<()>>) {
+    for task in &tasks {
+        task.abort();
     }
+    // A synchronous host callback may occupy another worker until the host returns.
+    // Closing/invocation guards still reject late adoption after this one total bound.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        futures_util::future::join_all(tasks.iter_mut()),
+    )
+    .await;
+    // Completed tasks have been joined; unfinished handles are explicitly detached.
+    drop(tasks);
 }
 
 /// 恢复重启前的子树:挂起等待的 child 续跑,其余以 result-unknown 闭合。
@@ -987,6 +1017,69 @@ fn corrupt() -> Error {
 #[cfg(test)]
 mod tests {
     use super::{creation_receipt, valid_key, valid_material};
+
+    #[tokio::test]
+    async fn child_cleanup_keeps_cancelled_handles_in_the_original_slots_until_taken() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use futures_util::FutureExt;
+        use serde_json::json;
+        use crate::{AgentServer, Decision, GenerationChannel, ServerOptions};
+        use crate::session::{ChildState, Submission};
+
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let server = AgentServer::create(ServerOptions {
+            data_dir: directory.path().into(),
+            channels: vec![GenerationChannel { name: "probe".into(), version: "1".into(),
+                model: "prov/text".into(), ..Default::default() }.into()],
+            providers: vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
+                "auth":{"scheme":"bearer","credentialRef":"key"},
+                "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]})],
+            registered_tools: vec![], authorize: Arc::new(|_| Decision::Allow),
+            resolve_credential: Arc::new(|_, _| panic!("cleanup never dispatches")), protocol: None,
+        }).unwrap();
+        let session = server.create_session("probe", "00000000-0000-4000-8000-000000000026",
+            json!({"namespace":"test","id":"owner"})).await.unwrap();
+        let mut drops = Vec::new();
+        let mut ids = Vec::new();
+        for request in ["original", "other"] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let guard = Dropped(dropped.clone());
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            });
+            ids.push(task.id());
+            drops.push(dropped);
+            session.lock().children.insert(request.into(), ChildState {
+                conversation: json!({"requestId":request,"turnId":request,"parent":{"turnId":"parent"}}),
+                messages: vec![], submission: Arc::new(Submission::new(request.into())), task: Some(task),
+            });
+        }
+        super::cancel_tasks(&session, None);
+        super::cancel_tasks(&session, Some("parent"));
+        for (index, request) in ["original", "other"].iter().enumerate() {
+            let state = session.lock();
+            let child = &state.children[*request];
+            assert_eq!(child.task.as_ref().expect("cancel must preserve the slot").id(), ids[index]);
+            assert!(child.submission.cancelled().now_or_never().is_some());
+        }
+        super::quiesce_input(&session, "original").await;
+        assert!(session.lock().children["original"].task.is_none());
+        assert!(session.lock().children["other"].task.is_some());
+        assert!(drops[0].load(Ordering::SeqCst));
+        super::quiesce_input(&session, "original").await;
+        super::join_tasks(&session).await;
+        super::join_tasks(&session).await;
+        assert!(session.lock().children.values().all(|child| child.task.is_none()));
+        assert!(drops.iter().all(|dropped| dropped.load(Ordering::SeqCst)));
+        session.close().await;
+        session.close().await;
+        server.close().await;
+    }
 
     #[test]
     fn keys_and_materials_follow_the_locked_shapes() {

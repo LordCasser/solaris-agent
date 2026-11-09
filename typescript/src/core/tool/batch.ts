@@ -58,10 +58,12 @@ import { MAX_READ_BYTES, evidenceValue, readArtifact, storeEvidence } from './ev
 import type { ArtifactPage } from './evidence.js';
 import { boundedText, errorContent, projectedContent } from './projection.js';
 import { assistantToolCallsMessage, callChange, callsAlreadyClosed, newCallRef, toolReceiptMessage } from './records.js';
-import type { CallEvidence, CallRecord } from './records.js';
+import type { CallEvidence, CallRecord, ToolBatchResponse } from './records.js';
 
 /** Everything the batch runner needs from the owning turn and its session. */
 export type ToolChain = {
+  /** Actual work lifetime, independent of the driver's bounded wait. */
+  trackTool(callRef: string): () => void;
   readonly definitions: ReadonlyMap<string, ToolDefinition>;
   readonly registry: ReadonlyMap<string, ToolDefinition>;
   readonly maxToolCalls?: number;
@@ -178,14 +180,14 @@ const PASSTHROUGH: readonly string[] = [
 ];
 
 /** Execute a model batch under its frozen channel limit and original owner. */
-export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], used: number): Promise<BatchOutcome> {
+export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], used: number, response?: ToolBatchResponse): Promise<BatchOutcome> {
   const total = used + calls.length;
   if (chain.maxToolCalls !== undefined && total > chain.maxToolCalls) {
     chain.settle({ status: 'failed', code: 'tool-limit' });
     return { done: true, used };
   }
   chain.qualify?.();
-  const batch = begin(chain, calls);
+  const batch = begin(chain, calls, response);
   chain.qualify?.();
   try {
     return await driveBatch(chain, signal, calls, batch, total);
@@ -200,7 +202,7 @@ async function driveBatch(chain: ToolChain, signal: AbortSignal, calls: readonly
     flush(chain, batch.draft);
     return { done: false, used: total };
   }
-  if (batch.entries.length === 1 && batch.entries[0].name === 'end') return await endBatch(chain, batch, total);
+  if (batch.entries.length === 1 && batch.entries[0].name === 'end') return await endBatch(chain, signal, batch, total);
   if ((chain.maxConcurrentTools ?? 1) > 1) {
     try {
       return await runParallelBatch(chain, signal, batch, total);
@@ -428,10 +430,10 @@ function closeRemaining(chain: ToolChain, draft: Draft, entries: readonly ToolCa
 }
 
 /** One started batch: the persisted assistant declaration and its stable call refs. */
-function begin(chain: ToolChain, calls: readonly ModelToolCall[]): Batch {
+function begin(chain: ToolChain, calls: readonly ModelToolCall[], response?: ToolBatchResponse): Batch {
   const entries = calls.map(call => ({ callRef: newCallRef(), id: call.id, name: call.name, arguments: call.arguments }));
   const metadata = declared(chain, entries);
-  const message = assistantToolCallsMessage(chain.messages().length, metadata, now(), chain.requestId, chain.turnId);
+  const message = assistantToolCallsMessage(chain.messages().length, metadata, now(), chain.requestId, chain.turnId, response);
   const declaration = messageChange(message, chain.conversationId);
   const cleanup: ToolCleanup = { declaration, entries: metadata, entered: new Map() };
   return { draft: { changes: [declaration], index: message.index + 1, cleanup }, entries, cleanup };
@@ -797,9 +799,21 @@ async function executeCall(chain: ToolChain, signal: AbortSignal, definition: To
 /** The pending work of one call: a system tool runs internally, others call the host. */
 function executionWork(chain: ToolChain, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown): Promise<unknown> {
   const context: ToolContext = { callRef: entry.callRef, name: entry.name, requestId: chain.requestId, turnId: chain.turnId };
-  if (definition.system === 'read-artifact') return Promise.resolve(readArtifactCall(chain, prepared));
-  if (definition.system !== undefined) throw new ServiceError('internal-error', 500);
-  return Promise.resolve(definition.execute(prepared, context));
+  const release = chain.trackTool(entry.callRef);
+  try {
+    let work: unknown;
+    if (definition.system === 'read-artifact') work = readArtifactCall(chain, prepared);
+    else {
+      if (definition.system !== undefined) throw new ServiceError('internal-error', 500);
+      work = definition.execute(prepared, context);
+    }
+    // The driver can abandon its race while a host ignores abort. Only the
+    // actual work's settlement releases liveness; settledExecution consumes it.
+    return Promise.resolve(work).finally(release);
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 /** Resolve the work to a value or a failure; never reject. */
@@ -883,7 +897,7 @@ function closeStopped(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prep
 }
 
 /** One standalone end call: validate its arguments, then hand the candidate to the owner. */
-async function endBatch(chain: ToolChain, batch: Batch, used: number): Promise<BatchOutcome> {
+async function endBatch(chain: ToolChain, signal: AbortSignal, batch: Batch, used: number): Promise<BatchOutcome> {
   const entry = batch.entries[0];
   const draft = batch.draft;
   const definition = chain.definitions.get('end');
@@ -915,7 +929,16 @@ async function endBatch(chain: ToolChain, batch: Batch, used: number): Promise<B
     refuse(chain, draft, entry, 'forbidden', 'execution denied', prepared);
     return closedEnd(chain, draft, used);
   }
-  return await completeEnd(chain, batch, prepared, candidate, used);
+  if (signal.aborted || chain.dispatchOpen?.() === false) {
+    refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran', prepared);
+    return exitEarly(chain, batch, 0, 'stopped', used);
+  }
+  const release = chain.trackTool(entry.callRef);
+  try {
+    return await completeEnd(chain, batch, prepared, candidate, used);
+  } finally {
+    release();
+  }
 }
 
 /** Run the owner's declared end check; null already staged the failed receipt.

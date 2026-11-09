@@ -30,7 +30,7 @@ use crate::util::{call_later, deadline_after, epoch_ms, expired, now, remaining}
 /// 重提交拿到的是同一轮,不会另起一份调度。保留前缀 `loop-` 属于服务生成的轮次,
 /// 外部提交不得声称。
 pub(crate) fn stage_first(
-    state: &SessionState,
+    admitted_seq: u64,
     channel: &Channel,
     request_id: &str,
     content: &str,
@@ -40,10 +40,10 @@ pub(crate) fn stage_first(
     }
     let at = now();
     let flow = flow_declaration(channel)?;
-    let record = round_record(state, channel, request_id, content, &at, "external", 1);
+    let record = round_record(admitted_seq, channel, request_id, content, &at, "external", 1);
     let first = schedule::first_record(&at, interval(channel), request_id);
     Ok((
-        admission_batch(record.clone(), initial(&flow, content)?, first),
+        admission_batch(record.clone(), &flow, initial(&flow, content)?, first)?,
         record,
     ))
 }
@@ -51,28 +51,33 @@ pub(crate) fn stage_first(
 /// 组装下一轮(定时接纳)批:重解析那条固定输入、空检查点与推进后的调度。
 ///
 /// 该轮重跑 `initial`,所以它的状态从空开始:上一轮的阶段进度、已缓存请求与调查
-/// 都不为它可达,它的对话记在自己的轮命名空间里。只由 `admit` 在最终资格复查后
-/// 同锁组批并提交,不能把组好的批次带到另一次锁持有里。
-fn stage_round(state: &SessionState, channel: &Channel, at: &str) -> Result<(Vec<Value>, Value)> {
-    let record = state.schedule.as_ref().ok_or_else(corrupt)?;
-    let content = fixed_content(state, record)?;
+/// 都不为它可达,它的对话记在自己的轮命名空间里。这里仅使用捕获的普通值,
+/// initial/progress 和 Clock 全在锁外;最终采用仍由 admit 的原提交锁裁决。
+fn stage_round(
+    admitted_seq: u64,
+    original: &Value,
+    content: &str,
+    channel: &Channel,
+    at: &str,
+) -> Result<(Vec<Value>, Value)> {
     let flow = flow_declaration(channel)?;
     let request_id = schedule::request_id(at);
     let admitted = round_record(
-        state,
+        admitted_seq,
         channel,
         &request_id,
         content,
         at,
         "schedule",
-        rounds(record) + 1,
+        rounds(original) + 1,
     );
     Ok((
         admission_batch(
             admitted.clone(),
+            &flow,
             initial(&flow, content)?,
-            schedule::admitted(record, &request_id, at),
-        ),
+            schedule::admitted(original, &request_id, at),
+        )?,
         admitted,
     ))
 }
@@ -90,29 +95,35 @@ fn fixed_content<'a>(state: &'a SessionState, record: &Value) -> Result<&'a str>
 ///
 /// 检查点带本轮的轮序与可信调度(`source`/`scheduledAt`,声明期限时还有
 /// `deadlineAt`),因此本轮的 `advance` 能读到自己那个固定时点。
-fn admission_batch(record: Value, parsed: Value, schedule_record: Value) -> Vec<Value> {
+fn admission_batch(
+    record: Value,
+    flow: &WorkflowChannel,
+    parsed: Value,
+    schedule_record: Value,
+) -> Result<Vec<Value>> {
     let mut trusted = json!({"source": record["source"], "scheduledAt": record["scheduledAt"]});
     if record.get("deadlineAt").is_some() {
         trusted["deadlineAt"] = record["deadlineAt"].clone();
     }
-    vec![
+    let checkpoint = workflow::evaluate_progress(
+        flow,
+        checkpoint::initial_record(parsed, record["round"].as_i64(), Some(trusted)),
+    )?;
+    Ok(vec![
         change(
             input_id(record["requestId"].as_str().unwrap_or_default()),
             record.clone(),
         ),
-        change(
-            checkpoint::WORKFLOW_KEY.to_owned(),
-            checkpoint::initial_record(parsed, record["round"].as_i64(), Some(trusted)),
-        ),
+        change(checkpoint::WORKFLOW_KEY.to_owned(), checkpoint),
         change(schedule::LOOP_KEY.to_owned(), schedule_record),
-    ]
+    ])
 }
 
 /// 单轮自己的输入记录,携带可信的 `scheduledAt`、`source` 与轮序。
 ///
 /// 声明了 `timeoutMs` 时期限从**该轮**接纳起算,不沿用首轮接纳的那一刻。
 fn round_record(
-    state: &SessionState,
+    admitted_seq: u64,
     channel: &Channel,
     request_id: &str,
     content: &str,
@@ -129,7 +140,7 @@ fn round_record(
         "scheduledAt": at,
         "source": source,
         "round": round,
-        "admittedSeq": state.order.len() as u64 + 1,
+        "admittedSeq": admitted_seq,
     });
     if let Some(deadline) = deadline {
         record["deadlineAt"] = json!(deadline);
@@ -201,7 +212,7 @@ pub(crate) fn adopt(session: &Session, record: Option<&Value>) -> Result<()> {
 fn block(state: &mut SessionState, code: &str) {
     let record = state.schedule.as_ref().expect("admission has a schedule");
     let changes = [schedule_change(schedule::blocked(record, code))];
-    if state.journal.append(&changes).is_err() {
+    if state.append_raw(&changes).is_err() {
         state.cancel_timer();
     } else {
         state.apply(&changes);
@@ -269,36 +280,49 @@ pub(crate) fn fire(session: &Arc<Session>) {
     }
     let anchor = record["anchorAt"].as_str().unwrap_or_default();
     let due = schedule::passed_point(anchor, interval_of(&record), &now());
-    admit(session, &schedule::later(next_at, &due));
+    admit(session, &record, &schedule::later(next_at, &due));
 }
 
-/// 接纳并驱动一轮:授权在锁外,资格复查、组批、落盘与任务登记在同一锁内。
-fn admit(session: &Arc<Session>, at: &str) {
-    let channel = session.channel();
-    let authorized = session.check("execute");
-    let mut state = session.lock();
-    if session.closing() {
-        return;
-    }
-    let Some(current) = state.schedule.as_ref() else {
-        return;
+/// 接纳与失败阻塞都只采用原 waiting schedule;所有宿主 staging 在锁外。
+fn admit(session: &Arc<Session>, original: &Value, at: &str) {
+    let staging = {
+        let state = session.lock();
+        if !waiting_for(session, &state, original) {
+            return;
+        }
+        fixed_content(&state, original)
+            .map(|content| (state.order.len() as u64 + 1, content.to_owned()))
     };
-    if schedule::holds_no_wait(current) {
+    let authorized = session.check("execute");
+    // 时钟也属于宿主回调,不得夹在最终资格锁内。
+    let due = expired(Some(at));
+    {
+        let mut state = session.lock();
+        if !waiting_for(session, &state, original) {
+            return;
+        }
+        let next_at = original["nextAt"].as_str().unwrap_or_default();
+        if epoch_ms(at).unwrap_or_default() < epoch_ms(next_at).unwrap_or_default() || !due {
+            state.rearm();
+            return;
+        }
+    }
+    let outcome = authorized.and_then(|()| {
+        let (admitted_seq, content) = staging?;
+        stage_round(admitted_seq, original, &content, session.channel(), at)
+    });
+    let due = expired(Some(at));
+    let mut state = session.lock();
+    if !waiting_for(session, &state, original) {
         return;
     }
-    // fire 的快照只决定候选时点:停止、另一轮或恢复都可能已经先提交。
-    // nextAt 只前进,所以已越过的固定点不能再次 initial 或替换原句柄。
-    let next_at = current["nextAt"].as_str().unwrap_or_default();
-    if epoch_ms(at).unwrap_or_default() < epoch_ms(next_at).unwrap_or_default()
-        || !expired(Some(at))
-    {
+    if !due {
         state.rearm();
         return;
     }
-    let outcome = authorized.and_then(|()| {
-        let (changes, record) = stage_round(&state, channel, at)?;
+    let outcome = outcome.and_then(|(changes, record)| {
         let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
-        state.journal.append(&changes)?;
+        state.append_raw(&changes)?;
         state.apply(&changes);
         let submission = Arc::new(Submission::new(request_id.clone()));
         state
@@ -313,6 +337,12 @@ fn admit(session: &Arc<Session>, at: &str) {
     if let Err(error) = outcome {
         block(&mut state, &error.code);
     }
+}
+
+fn waiting_for(session: &Session, state: &SessionState, original: &Value) -> bool {
+    !session.closing()
+        && state.schedule.as_ref() == Some(original)
+        && !schedule::holds_no_wait(original)
 }
 
 /// 显式恢复:先续行被打断的那一轮,否则跳过所有已到点并重新派生定时器。
@@ -342,7 +372,7 @@ pub(crate) fn recover(session: &Arc<Session>) -> Result<bool> {
         return Ok(false);
     }
     let changes = [schedule_change(awaited)];
-    state.journal.append(&changes)?;
+    state.append_raw(&changes)?;
     state.apply(&changes);
     Ok(true)
 }

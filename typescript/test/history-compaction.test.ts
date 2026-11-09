@@ -93,9 +93,18 @@ function stageCompaction(session: Session, to: number, label: string, key = CONV
     { model: template.model, sampling: { maxOutputTokens: template.maxOutputTokens } }, PROVIDER.models[0], messages,
     { origin: template.origin, purpose, owner: template.owner }, tools,
   );
+  // The real answer/summary writers clone the actual History preparation source
+  // before dispatch. Frozen payloads may carry assistants that name their original
+  // answer, and the codec resolves their identity through this saved source.
+  const historySource = {
+    branchId: snapshot.branchId, head: snapshot.head, untilCommit: snapshot.untilCommit,
+    conversationKey: key, conversationId,
+  };
   const source = freeze('answer', buildInteractiveMessages(projection.messages), template.tools);
+  source.record.historySource = structuredClone(historySource);
   const input = summaryInput(original, conversationId, span);
   const summary = freeze('summary', input.messages);
+  summary.record.historySource = { ...structuredClone(historySource), range: { from: span.from, to: span.to } };
   const text = HEADINGS.map(heading => `${heading}\n${label}`).join('\n') + `\n[ref:${span.fromMessage}]`;
   const verdict = checkSummary({ text, stop: 'stop', toolCalls: [] }, input.references);
   assert.equal(verdict.accepted, true);
@@ -110,6 +119,9 @@ function stageCompaction(session: Session, to: number, label: string, key = CONV
     text,
     adopt(): CompactionRecord {
       const replacement = freeze('answer', buildInteractiveMessages(replacementMessages(original, record, text)), template.tools);
+      // The real replacement writer deep-copies the source answer's own source
+      // and adds no summary range.
+      replacement.record.historySource = structuredClone(historySource);
       const adoption = adopted(record, replacement.ref);
       session.appendBusiness([
         { id: compactionKey(source.ref), value: adoption },
@@ -150,7 +162,7 @@ test('one preparation fixes records, original and one adopted block while public
   duringRead = () => { adoptedFirst = first.adopt(); };
   const unadopted = readContext(session, beforeAdoption);
   assert.ok(adoptedFirst !== undefined, 'the current read callback really committed a later adoption');
-  assert.deepEqual(Object.keys(unadopted).sort(), ['compaction', 'messages', 'original', 'recheck', 'records', 'untilCommit']);
+  assert.deepEqual(Object.keys(unadopted).sort(), ['compaction', 'historySource', 'messages', 'original', 'recheck', 'records', 'untilCommit']);
   assert.equal(unadopted.records, beforeAdoption.records);
   assert.equal(unadopted.untilCommit, beforeAdoption.untilCommit);
   assert.equal(unadopted.compaction, null);

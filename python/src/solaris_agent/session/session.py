@@ -2,12 +2,13 @@
 
 import asyncio
 import copy
+from contextlib import contextmanager
 
 from ..core.conversation import RECORD_KEY, read_messages
 from ..core.conversation.delegation import child as delegation_child
 from ..core.conversation.delegation import state as delegation_state
 from ..core.execution import run_generation, run_loop, run_turn, run_workflow
-from ..core.model import stopped_unknown_attempt
+from ..core.model import AttemptObservation, stopped_unknown_attempt
 from ..core.surface import session_view, snapshot, submission_view
 from ..core.tool import end as system_end
 from ..core.tool import receipt as tool_receipt
@@ -16,8 +17,10 @@ from ..records import checkpoint
 from ..records import loop as loop_records
 from ..util.json_copy import clone
 from ..util.time import now, seconds_until
-from . import (admission, branch_view, branches, continuation, history, idle,
-               interactive, loop as loop_session, steer, stop, workflow)
+from . import (activity, admission, branch_view, branches, context, continuation, facts,
+               history, idle, input_list, inputs, interactive,
+               loop as loop_session, progress, response, steer, stop, tool_value, usage,
+               workflow, watch)
 from .commit import decorate_timeline
 from .status import FINISHED, SETTLED
 from .submission import Submission
@@ -192,6 +195,9 @@ class Session:
         self._loop = None
         self._loop_timer = None
         self._closing = False
+        self._attempt_observations = {}
+        self._active_tool_calls = set()
+        self._watchers = set()
         if self.interactive:
             self._adopt_conversation()
 
@@ -283,10 +289,79 @@ class Session:
         Keeping the existing mirror and publication steps at their callsites
         preserves handle registration and the stop/terminal batch boundaries.
         The journal alone owns the committed head, including on write failure.
+        The preview registry settles before the notifications this batch
+        publishes, so its events already see the committed draft state.
         """
         batch = decorate_timeline(self.kind, self.journal.records,
                                   self.journal.seq + 1, changes, point_kind)
-        return self.journal.append(batch)
+        seq = self.journal.append(batch)
+        self._settle_previews(batch)
+        self._notify_watchers(seq, batch)
+        return seq
+
+    def _settle_previews(self, batch) -> None:
+        """Resolve the preview drafts this committed batch decides about.
+
+        A terminal attempt record freezes its candidate: a conversation
+        answer keeps its draft until its assistant message commits, while
+        every other path (direct, generation, summary, ask) and every failed
+        terminal drops the draft here. A committed assistant message clears
+        the draft of its responseRef, and a failed or cancelled turn
+        discards the drafts its answer candidates held. No host callback
+        runs and nothing reaches the notifications this batch queues.
+        """
+        for change in batch:
+            key, value = change["id"], change["value"]
+            if key.startswith(ATTEMPT_PREFIX):
+                if not isinstance(value, dict):
+                    continue
+                ref, number = snapshot.parse_attempt_key(key)
+                observed = self._attempt_observations.get((ref, number))
+                if observed is None or observed.retained or observed.discarded:
+                    continue
+                if value.get("status") == "succeeded":
+                    request = self.journal.records.get("request:" + ref)
+                    owner = (request.get("owner")
+                             if isinstance(request, dict) else None)
+                    if (isinstance(owner, dict)
+                            and request.get("purpose") == "answer"
+                            and isinstance(owner.get("conversationKey"), str)):
+                        # 保留资格:conversation answer 留到同 ref 消息提交。
+                        observed.retained = True
+                        continue
+                observed.discard()
+            elif (key.startswith("message:") and isinstance(value, dict)
+                    and isinstance(value.get("responseRef"), str)
+                    and value["responseRef"]):
+                self._drop_previews(reference=value["responseRef"])
+            elif (key.startswith("input:") and isinstance(value, dict)
+                    and value.get("delivery") == "claimed"):
+                # 有效 steer 接纳使原 plain/end 完成候选失效:同批丢弃其草稿。
+                self._drop_previews(turn_id=value.get("turnId"))
+            elif (key.startswith("turn:") and isinstance(value, dict)
+                    and value.get("status") in ("failed", "cancelled")):
+                self._drop_previews(turn_id=value.get("turnId"))
+
+    def _drop_previews(self, *, reference=None, turn_id=None) -> None:
+        """Discard retained drafts whose candidate this commit invalidated."""
+        for key, observed in list(self._attempt_observations.items()):
+            if not observed.retained:
+                continue
+            if reference is not None and key[0] != reference:
+                continue
+            if turn_id is not None:
+                request = self.journal.records.get("request:" + key[0])
+                owner = (request.get("owner")
+                         if isinstance(request, dict) else None)
+                if (not isinstance(owner, dict)
+                        or owner.get("turnId") != turn_id):
+                    continue
+            observed.discard()
+            del self._attempt_observations[key]
+
+    def _notify_watchers(self, seq, batch) -> None:
+        """Queue committed activity; caller still owns apply and publication."""
+        watch.notify(self, seq, batch)
 
     def apply_batch(self, batch) -> None:
         """Mirror one committed batch into the in-memory projections."""
@@ -304,29 +379,42 @@ class Session:
         return loop_session.stop_changes(self)
 
     def commit_workflow(self, revise, *, qualify) -> None:
-        """Qualify a save, then derive it from the latest committed checkpoint.
+        """Save a prospective checkpoint and its optional business projection.
 
-        The Context's internal builder captures only an already cloned JSON
-        value, so deriving it after qualification cannot reenter host code.
+        With no callback, derive from the latest checkpoint after qualifying.
+        A declared callback requires qualification again after evaluation and
+        must not publish a projection based on a replaced checkpoint mirror.
         """
         qualify()
-        changed = revise(self._workflow)
+        basis = self._workflow
+        changed = revise(basis)
+        if self.channel.progress is not None:
+            changed["progress"] = progress.evaluate(self.channel, changed)
+            qualify()
+            # Committed checkpoint revisions replace this plain JSON mirror;
+            # unrelated request/attempt batches leave its identity intact.
+            if self._workflow is not basis:
+                raise ServiceError("invalid-workflow-call")
         batch = [{"id": checkpoint.WORKFLOW_KEY, "value": changed}]
         self.append(batch, point_kind="workflow-checkpoint")
         self.apply_batch(batch)
 
     def commit_sample(self, request_id, reference, attempt, workflow) -> None:
-        """Commit a direct request's attempt result and its cache in one batch.
+        """Commit a direct response, original attempt and cache in one batch.
 
         The stable-key cache and the attempt that produced it are one fact: a
         crash between them would let the next phase re-sample a request the
         journal already shows as answered, so both land together.
         """
-        if self.input_settled(request_id):
+        if self._closing or self.input_settled(request_id):
             return
-        batch = [{"id": attempt_key(reference, attempt), "value": attempt},
-                 {"id": checkpoint.WORKFLOW_KEY, "value": workflow}]
-        self.append(batch)
+        current = self._attempt_record(reference, attempt["number"])
+        if current is not None and current.get("status") != "pending":
+            return
+        attempt = self._freeze_attempt(reference, attempt)
+        batch = self._commit_response(
+            request_id, reference, attempt,
+            extra=[{"id": checkpoint.WORKFLOW_KEY, "value": workflow}])
         self.apply_batch(batch)
 
     def configuration(self, name) -> tuple:
@@ -543,16 +631,17 @@ class Session:
         return steer.effective_record(self, record)
 
     def complete_turn(self, submission, record, output, assistant_text=None,
-                      extra=None) -> bool:
+                      extra=None, *, _response=None) -> bool:
         """Persist one turn terminal, then start the next queued input.
 
         A plain completion carries its assistant message; an end completion
         carries the end call receipt (`extra`) and the validated end
-        arguments as the output instead.
+        arguments as the output instead. Only the plain caller supplies its
+        adopted `_response`; the final turn owner decides whether to use it.
         """
         completed = interactive.close_turn(
             self, submission, self._turn_of(record), "completed", output=output,
-            assistant_text=assistant_text, extra=extra)
+            assistant_text=assistant_text, extra=extra, _response=_response)
         if completed:
             interactive.pump(self)
         return completed
@@ -595,6 +684,95 @@ class Session:
             raise ServiceError("corrupt-session", 503)
         return turn
 
+    @contextmanager
+    def track_tool(self, call_ref):
+        """Track an actual local call until it exits; grant no permission."""
+        self._active_tool_calls.add(call_ref)
+        try:
+            yield
+        finally:
+            self._active_tool_calls.discard(call_ref)
+
+    def observe_attempt(self, request_id, reference, number):
+        """Bind a local handle to the registered dispatch, never a latest key.
+
+        Registration is bookkeeping, not execution permission. Invocation
+        qualification still runs at consume and commit in its original owner.
+        """
+        attempt = self._attempt_record(reference, number)
+        if (self._closing or self.input_settled(request_id)
+                or attempt is None or attempt.get("status") != "pending"):
+            raise asyncio.CancelledError
+        identity = (reference, number)
+        if identity not in self._attempt_observations:
+            observed = AttemptObservation()
+            # 唤醒属于同一观察所有者的本地事件,不是第二条总线;句柄不回调用户。
+            observed.bind_preview(reference, number,
+                                  lambda: watch.notify_preview(self, reference,
+                                                               number))
+            self._attempt_observations[identity] = observed
+        return self._attempt_observations[identity]
+
+    def _attempt_record(self, reference, number):
+        records = self.journal.records
+        key = attempt_key(reference, {"number": number})
+        if key in records:
+            return records[key]
+        legacy = records.get(ATTEMPT_PREFIX + reference)
+        return legacy if legacy is not None and legacy.get("number") == number else None
+
+    def _freeze_attempt(self, reference, attempt):
+        observed = self._attempt_observations.get((reference, attempt["number"]))
+        return observed.freeze(attempt) if observed is not None else attempt
+
+    def _seal_attempt(self, reference, attempt) -> None:
+        observed = self._attempt_observations.pop((reference, attempt["number"]), None)
+        if observed is None:
+            return
+        observed.seal()
+        if not observed.retained:
+            observed.discard()
+            return
+        # 这段本地保留期由原注册表继续持同一句柄:不是执行者,也不是永久记录。
+        self._attempt_observations[(reference, attempt["number"])] = observed
+
+    def _commit_response(self, request_id, reference, attempt, *, extra=()):
+        """Adopt one original response with its attempt and optional cache."""
+        request = self.journal.records.get("request:" + reference)
+        if (not isinstance(request, dict)
+                or not isinstance(request.get("owner"), dict)
+                or request["owner"].get("submissionId") != request_id
+                or ("requestRef" in request
+                    and request["requestRef"] != reference)):
+            raise ServiceError("corrupt-session", 503)
+        result = {"text": attempt["text"], "blocks": clone(attempt["blocks"]),
+                  "stop": attempt["stop"]}
+        adopted = {**attempt, "responseRef": reference}
+        batch = [{"id": "request:" + reference,
+                  "value": {**request, "result": result}},
+                 {"id": attempt_key(reference, adopted), "value": adopted},
+                 *extra]
+        try:
+            self.append(batch)
+        except ServiceError as error:
+            if error.code == "storage-failed":
+                # Body persistence may fail before Journal writes. A faulted
+                # Journal rejects this same one-shot accounting attempt too.
+                failed = {key: attempt[key] for key in (
+                    "number", "startedAt", "finishedAt", "usage", "finalFields")
+                    if key in attempt}
+                failed.update(status="failed", error={"code": "storage-failed"})
+                try:
+                    self.append([{"id": attempt_key(reference, failed),
+                                  "value": failed}])
+                except ServiceError:
+                    pass
+                else:
+                    self._seal_attempt(reference, failed)
+            raise
+        self._seal_attempt(reference, adopted)
+        return batch
+
     def record_attempt(self, request_id, reference, attempt) -> bool:
         """Persist one attempt record unless its input already settled.
 
@@ -605,10 +783,21 @@ class Session:
         written; a stopped or terminal input rejects both the registration and
         its completion.
         """
-        if self.input_settled(request_id):
+        if self._closing or self.input_settled(request_id):
             return False
+        current = self._attempt_record(reference, attempt["number"])
+        if current is not None and current.get("status") != "pending":
+            return False
+        terminal = attempt["status"] != "pending"
+        if terminal:
+            attempt = self._freeze_attempt(reference, attempt)
+        if attempt["status"] == "succeeded":
+            self._commit_response(request_id, reference, attempt)
+            return True
         self.append([{"id": attempt_key(reference, attempt),
                       "value": attempt}])
+        if terminal:
+            self._seal_attempt(reference, attempt)
         return True
 
     def stopped_terminal(self, record) -> dict | None:
@@ -645,7 +834,7 @@ class Session:
         return {**turn, "status": "cancelled",
                 "endedAt": stop.get("requestedAt") or now()}
 
-    def _pending_attempts(self, request_id=None) -> list[tuple[str, dict]]:
+    def _pending_attempts(self, request_id=None) -> list[tuple[str, str, dict]]:
         """Pending authoritative attempts owned by one input or this session."""
         records = self.journal.records
         requests = snapshot.requests(records)
@@ -660,11 +849,10 @@ class Session:
             for attempt in attempts:
                 if attempt.get("status") != "pending":
                     continue
-                number = attempt["number"]
                 suffixed_key = attempt_key(reference, attempt)
                 key = (suffixed_key if suffixed_key in records
                        else ATTEMPT_PREFIX + reference)
-                pending.append((key, attempt))
+                pending.append((key, reference, attempt))
         return pending
 
     def record_stop_unknown(self, request_id=None) -> None:
@@ -674,10 +862,20 @@ class Session:
         as used by close. Request attribution comes from each frozen request;
         no execution class or neighboring input is inferred.
         """
-        changes = [{"id": key, "value": stopped_unknown_attempt(attempt)}
-                   for key, attempt in self._pending_attempts(request_id)]
+        pending = [(key, reference, stopped_unknown_attempt(attempt))
+                   for key, reference, attempt in self._pending_attempts(request_id)]
+        # Terminal clocks may reenter. Recheck the committed identity after all
+        # callbacks, then freeze and append in one synchronous segment.
+        pending = [(key, reference, attempt)
+                   for key, reference, attempt in pending
+                   if (self._attempt_record(reference, attempt["number"]) or {})
+                   .get("status") == "pending"]
+        changes = [{"id": key, "value": self._freeze_attempt(reference, attempt)}
+                   for key, reference, attempt in pending]
         if changes:
             self.append(changes)
+            for _, reference, attempt in pending:
+                self._seal_attempt(reference, attempt)
 
     def _publish(self, submission, changed, *, qualify=None) -> None:
         """Commit one input record unless a terminal already won.
@@ -718,9 +916,9 @@ class Session:
     async def _settle_stop(self, record, stopped) -> None:
         """Wait for the abandoned driver, then promote the preserved head.
 
-        If the bounded wait expires, settle every pending request frozen for
-        the canonical input in one journal batch. Promotion comes last so a
-        newly started turn's requests cannot enter that settlement.
+        After either a timely or bounded join, settle every pending request
+        frozen for the canonical input in one journal batch. Promotion comes
+        last so a newly started turn's requests cannot enter that settlement.
         """
         if self.interactive:
             record = steer.canonical_record(self, record)
@@ -728,8 +926,8 @@ class Session:
         submission = self._submissions[record["requestId"]]
         submission.finish(self.result_view(stopped))
         submission.cancel()
-        if not await submission.join(stop_wait(self.effective_record(record))):
-            self.record_stop_unknown(record["requestId"])
+        await submission.join(stop_wait(self.effective_record(record)))
+        self.record_stop_unknown(record["requestId"])
         interactive.pump(self)
 
     async def when_idle(self) -> None:
@@ -812,6 +1010,8 @@ class Session:
         """
         try:
             self._closing = True
+            watch.close(self)
+            self._drop_previews()
             loop_session.cancel_timer(self)
             delegation_child.cancel_tasks(self)
             for submission in self._submissions.values():
@@ -825,6 +1025,56 @@ class Session:
             # 收尾期间结算的轮次可能又装上新定时器:关日志前再撤一次。
             loop_session.cancel_timer(self)
             self.journal.close()
+
+    def find_input(self, request_id) -> dict | None:
+        """Read one original input's fixed progress and authorized result."""
+        return inputs.find(self, request_id)
+
+    def list_inputs(self, *, cursor=None, limit=50) -> dict:
+        """Read an authorized page in fixed physical input admission order."""
+        return input_list.read(self, cursor=cursor, limit=limit)
+
+    def response(self, request_ref) -> dict:
+        """Read an adopted response with current original-material permission."""
+        return response.read(self, request_ref)
+
+    def context(self, request_ref) -> dict:
+        """Read original request budget metadata at one physical commit."""
+        return context.read(self, request_ref)
+
+    def usage(self, *, request_id=None, investigation_ref=None) -> dict:
+        """Read numeric usage across all physical branches at one commit."""
+        return usage.read(self, request_id=request_id,
+                          investigation_ref=investigation_ref)
+
+    def activity(self, *, conversation_id=None, branch_id=None, head=None) -> dict:
+        """Read fixed branch activity and actual local drivers at one commit."""
+        return activity.read(self, conversation_id=conversation_id,
+                             branch_id=branch_id, head=head)
+
+    def watch(self, *, request_id=None, conversation_id=None):
+        """Observe committed activity or one original input; await aclose()."""
+        return watch.observe(self, request_id=request_id,
+                             conversation_id=conversation_id)
+
+    def tool_facts(self, *, request_id, conversation_id=None,
+                   investigation_ref=None, until_commit=None, cursor=None,
+                   limit=50, max_bytes=65536) -> dict:
+        """Read a bounded original fact page with current material permission."""
+        return facts.read(self, request_id=request_id,
+                          conversation_id=conversation_id,
+                          investigation_ref=investigation_ref,
+                          until_commit=until_commit, cursor=cursor,
+                          limit=limit, max_bytes=max_bytes)
+
+    def read_tool_value(self, *, request_id, call_ref, field,
+                        conversation_id=None, investigation_ref=None,
+                        until_commit=None, offset=0, max_bytes=65536) -> dict:
+        """Read one authorized UTF-8 slice of an original saved JSON value."""
+        return tool_value.read(
+            self, request_id=request_id, call_ref=call_ref, field=field,
+            conversation_id=conversation_id, investigation_ref=investigation_ref,
+            until_commit=until_commit, offset=offset, max_bytes=max_bytes)
 
     def messages(self, *, branch_id=None, head=None, cursor=None, limit=50,
                  until_commit=None) -> dict:

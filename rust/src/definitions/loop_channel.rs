@@ -16,7 +16,7 @@
 use super::generation_channel::valid_name;
 use super::provider::{SAFE_INTEGER, valid_max_concurrent_tools};
 use super::workflow_channel::{
-    Advance, Initial, ValidateOutput, WorkflowChannel, WorkflowConfiguration,
+    Advance, Initial, Progress, ValidateOutput, WorkflowChannel, WorkflowConfiguration,
     freeze_configurations, valid_limit,
 };
 use crate::errors::{Error, Result};
@@ -39,6 +39,8 @@ pub struct LoopChannel {
     /// 一个普通工具批的并发上限;缺省时有效值为 1。
     pub max_concurrent_tools: Option<u64>,
     pub initial: Initial,
+    /// 可选同步业务投影;每轮沿用同一声明,装配不求值。
+    pub progress: Option<Progress>,
     pub advance: Advance,
     pub read_output: Option<ValidateOutput>,
 }
@@ -74,6 +76,7 @@ impl LoopChannel {
             max_tool_calls: self.max_tool_calls,
             max_concurrent_tools: self.max_concurrent_tools,
             initial: self.initial.clone(),
+            progress: self.progress.clone(),
             advance: self.advance.clone(),
             read_output: self.read_output.clone(),
             delegation: None,
@@ -90,6 +93,7 @@ impl std::fmt::Debug for LoopChannel {
             .field("configurations", &self.configurations)
             .field("timeout_ms", &self.timeout_ms)
             .field("max_concurrent_tools", &self.max_concurrent_tools)
+            .field("progress", &self.progress.is_some())
             .field("read_output", &self.read_output.is_some())
             .finish_non_exhaustive()
     }
@@ -158,6 +162,7 @@ mod tests {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            progress: None,
             initial: initial(),
             advance: advance(),
             read_output: None,

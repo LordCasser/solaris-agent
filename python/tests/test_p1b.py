@@ -504,8 +504,15 @@ class P1BTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("workflow", ids)
         revision = next(change["value"] for change in sampled[0]
                         if change["id"] == "workflow")
+        ref = next(change["value"] for change in sampled[0]
+                   if change["id"].startswith("attempt:"))["responseRef"]
+        # 物理行省略可由 canonical result 复原的 text,只留显式引用。
         self.assertEqual(revision["requests"],
-                         {"q1": {"status": "completed", "text": "first-sample"}})
+                         {"q1": {"status": "completed", "responseRef": ref}})
+        # 逻辑值仍是完整条目:采样文本与 attempt 同批提交。
+        self.assertEqual(session.journal.records["workflow"]["requests"]["q1"],
+                         {"status": "completed", "text": "first-sample",
+                          "responseRef": ref})
 
         # 模拟崩溃:两条事实已同批持久,进程在下一阶段前消失
         await self.server.close()

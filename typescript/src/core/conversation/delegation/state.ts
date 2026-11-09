@@ -16,6 +16,7 @@ import type { ProviderProtocol } from '../../../llm/types.js';
 import type { ProviderModel } from '../../../definitions/provider.js';
 import type { Sampling } from '../../../definitions/configOptions.js';
 import type { HistoryMessage } from '../../context/messages.js';
+import type { ObservationPort } from '../../model/observation.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import type { CallRecord } from '../../tool/records.js';
 import type { Change } from '../../../storage/journal.js';
@@ -83,7 +84,8 @@ export type MainAdapter = {
 };
 
 /** What the delegation subsystem needs from its owning session. */
-export type DelegationPort = {
+export type DelegationPort = ObservationPort & {
+  trackTool(callRef: string): () => void;
   readonly channel: InteractiveChannel | WorkflowChannel | LoopChannel;
   readonly protocol: ProviderProtocol;
   readonly registry: ReadonlyMap<string, ToolDefinition>;
@@ -96,8 +98,18 @@ export type DelegationPort = {
   /** Fixed-path history consumption; live carriers still own execution and indices. */
   historyConversations(entries: ReadonlyMap<string, ConversationEntry>): ReadonlyMap<string, ConversationEntry>;
   readHistory(conversationKey: string): readonly ConversationMessage[];
-  /** The authorized model projection through one closed physical boundary. */
-  readContext(conversationKey: string, throughIndex: number): { messages: readonly HistoryMessage[]; untilCommit: number };
+  /** The authorized model projection, optionally through one closed physical boundary. */
+  readContext(conversationKey: string, throughIndex?: number): {
+    messages: readonly HistoryMessage[];
+    untilCommit: number;
+    readonly historySource: {
+      branchId: string | null;
+      head: string | null;
+      untilCommit: number;
+      conversationKey: string;
+      conversationId: string;
+    };
+  };
   check(action: 'read' | 'execute'): void;
   toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null;
   secretFor(provider: Provider): string;

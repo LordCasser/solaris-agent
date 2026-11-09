@@ -245,6 +245,7 @@ async fn ask(
         Purpose::Ask,
     );
     let (reference, mut request) = build_request(sampling, &messages, &[], attribution);
+    request["historySource"] = history.history_source.clone();
     request["historyUntilCommit"] = json!(history.until_commit);
     qualification::qualified(session, qualification, |state| {
         state.append(&[change(format!("request:{reference}"), request.clone())])?;
@@ -267,6 +268,8 @@ async fn ask(
         session,
         sampling,
         submission,
+        &reference,
+        1,
         &request,
         &secret,
         deadline,
@@ -276,13 +279,15 @@ async fn ask(
     match outcome {
         Ok(Dispatch::Cancelled) => Ok(None),
         Ok(Dispatch::Result(result)) => {
-            qualification::record_attempt(
+            if !qualification::record_attempt(
                 session,
                 qualification,
                 request_id,
                 &reference,
                 &succeeded_attempt(&result, started.as_deref()),
-            )?;
+            )? {
+                return Ok(None);
+            }
             let text = stop_text(&result)?;
             Ok(Some(json!({"answer": text})))
         }

@@ -20,10 +20,13 @@ def build_request(channel, entry, messages, tools=None, *,
     (a main answer, a summary or an internal ask), and `owner` the business
     input it belongs to. The axes are independent — an answer, an ask and a
     summary can all run in the same conversation — so the caller states each.
+    Private contextBudget freezes the actual payload estimate and this
+    binding's window/output/headroom without becoming protocol input.
     """
     declared = channel.sampling.get("maxOutputTokens")
     limit = entry["maxOutputTokens"]
     max_output = limit if declared is None else min(declared, limit)
+    context_tokens = entry.get("contextTokens")
     record = {
         "model": channel.model,
         "wireModel": entry.get("wireModelId", entry["id"]),
@@ -36,7 +39,24 @@ def build_request(channel, entry, messages, tools=None, *,
     }
     if tools:
         record["tools"] = clone(tools)
+    record["contextBudget"] = {
+        "contextTokens": context_tokens,
+        "reservedOutputTokens": max_output,
+        "headroomTokens": 0,
+    }
+    record["contextBudget"] = reestimate_budget(record)
     return new_ref(), record
+
+
+def reestimate_budget(request: dict) -> dict:
+    """Keep a frozen request's budget limits and estimate its actual payload.
+
+    A compaction replacement owns new messages but the source's original
+    window, output reservation and headroom. Mark-only revisions do not call
+    this helper; they retain the original estimate too.
+    """
+    return {**request["contextBudget"],
+            "estimatedInputTokens": estimate_input_tokens(request)}
 
 
 def exceeds_context(request: dict, entry: dict) -> bool:

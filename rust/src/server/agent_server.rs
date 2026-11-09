@@ -180,8 +180,15 @@ impl AgentServer {
             "sessionId": session_id,
             "channel": binding.channel.name(),
             "kind": binding.channel.kind(),
+            "contentVersion": match &binding.channel {
+                Channel::Generation(channel) => &channel.version,
+                Channel::Interactive(channel) => &channel.version,
+                Channel::Workflow(channel) => &channel.version,
+                Channel::Loop(channel) => &channel.version,
+            },
             "owner": principal,
             "createdAt": created_at,
+            "toolSources": tool_sources_snapshot(binding),
         });
         if let Some(max_concurrent_tools) = binding.channel.max_concurrent_tools() {
             session_snapshot["limits"] = json!({"maxConcurrentTools": max_concurrent_tools});
@@ -237,6 +244,41 @@ impl AgentServer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// 原绑定中真正可派发的用户工具来源；全局 registry 已保证同名定义唯一。
+fn tool_sources_snapshot(binding: &Binding) -> Value {
+    let mut sources = serde_json::Map::new();
+    for tool in binding
+        .tools
+        .iter()
+        .chain(
+            binding
+                .configurations
+                .iter()
+                .flat_map(|config| &config.tools),
+        )
+        .chain(
+            binding
+                .delegation
+                .iter()
+                .flat_map(|delegation| &delegation.targets)
+                .flat_map(|target| &target.tools),
+        )
+    {
+        sources.insert(tool.name.clone(), json!(tool.sources.clone()));
+    }
+    for name in [
+        "end",
+        "read_artifact",
+        "conversation_create",
+        "conversation_observe",
+        "conversation_cancel",
+        "conversation_message",
+    ] {
+        sources.insert(name.to_owned(), json!([]));
+    }
+    Value::Object(sources)
 }
 
 /// 复用一份已存在的日志前的核对:持久化 channel 与请求一致,归属也一致。

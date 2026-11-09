@@ -60,6 +60,7 @@ fn channel() -> Channel {
             end: Some(json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]})),
             ..Default::default()
         }],
+        progress: None,
         initial: Arc::new(|_| Ok(json!({}))),
         advance,
         max_model_calls: None,

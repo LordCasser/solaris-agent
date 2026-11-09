@@ -286,6 +286,7 @@ fn workflow(initial_calls: Arc<AtomicUsize>) -> Channel {
             end: Some(json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]})),
             ..Default::default()
         }],
+        progress: None,
         initial: Arc::new(move |content| {
             initial_calls.fetch_add(1, Ordering::SeqCst);
             Ok(json!({"body": content}))

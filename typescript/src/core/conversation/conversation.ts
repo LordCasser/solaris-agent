@@ -1,4 +1,5 @@
 /** Interactive main conversation: physical message history and its private prefix. */
+import type { ContentBlock } from '../../llm/types.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { Change } from '../../storage/journal.js';
 import { isJsonObject } from '../../util/json.js';
@@ -30,6 +31,9 @@ export type ConversationMessage = {
   index: number;
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  /** Internal adopted answer body; storage owns reference validation and physical encoding. */
+  blocks?: ContentBlock[];
+  responseRef?: string;
   createdAt: string;
   requestId?: string;
   turnId?: string;

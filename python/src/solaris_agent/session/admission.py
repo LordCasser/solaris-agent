@@ -94,7 +94,7 @@ def submit(session, *, request_id, content, branch_id=None,
         batch, record, wakeup = interactive.relocate_steer(session, batch, record)
     if session.interactive and record["status"] == "queued":
         interactive.require_queue_capacity(session)
-    if session.kind == "workflow" and session._submissions:
+    if session.kind in ("workflow", "loop") and session._submissions:
         raise ServiceError("input-limit")
 
     point_kind = "workflow-start" if session.kind == "workflow" else None

@@ -143,7 +143,15 @@ async fn round(
         &submission.request_id,
         Purpose::Answer,
     );
-    let frozen = prepare(session, sampling, &messages, specs, attribution, deadline)?;
+    let frozen = prepare(
+        session,
+        sampling,
+        &messages,
+        Some(&history.history_source),
+        specs,
+        attribution,
+        deadline,
+    )?;
     let Some((reference, request, secret)) = compact_before_dispatch(
         session,
         submission,
@@ -164,15 +172,21 @@ async fn round(
         return Ok(Flow::Stopped);
     }
     let started = started_at(&pending);
-    match dispatch(session, sampling, submission, &request, &secret, deadline).await {
+    match dispatch(
+        session, sampling, submission, &reference, 1, &request, &secret, deadline,
+    )
+    .await
+    {
         Ok(Dispatch::Cancelled) => Ok(Flow::Stopped),
         Ok(Dispatch::Result(result)) => {
-            session.record_attempt(
+            if !session.record_attempt(
                 &submission.request_id,
                 &reference,
                 &succeeded_attempt(&result, started.as_deref()),
-            )?;
-            after_result(session, submission, record, specs, batch, &result, deadline).await
+            )? {
+                return Ok(Flow::Stopped);
+            }
+            after_result(session, submission, record, specs, batch, &result, deadline, &reference).await
         }
         Err(error) => {
             let error = bounded(error);
@@ -198,6 +212,7 @@ async fn after_result(
     batch: &Batch<'_>,
     result: &Value,
     deadline: Option<&str>,
+    reference: &str,
 ) -> Result<Flow> {
     let bounded = |error| expiry_first(deadline, error);
     let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
@@ -214,7 +229,12 @@ async fn after_result(
             session.claim_steer(&submission.request_id)?;
             return Ok(Flow::Continue);
         }
-        let deferred = session.complete_turn(submission, &submission.request_id, &text)?;
+        let deferred = session.complete_turn(
+            submission,
+            &submission.request_id,
+            &text,
+            Some((result, reference)),
+        )?;
         return Ok(if deferred {
             Flow::Continue
         } else {
@@ -233,5 +253,5 @@ async fn after_result(
         return Ok(Flow::Settled);
     }
     let calls = adopted_calls(result).map_err(bounded)?;
-    run_batch(session, submission, record, batch, &calls).await
+    run_batch(session, submission, record, batch, &calls, Some((result, reference))).await
 }

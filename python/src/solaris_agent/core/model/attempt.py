@@ -52,47 +52,188 @@ def _snapshot() -> dict:
     return {"usage": {}, "finalFields": {}}
 
 
-async def _consume(protocol, provider, payload, secret, snapshot, qualify):
+_DELTA_KINDS = ("text", "reasoning")
+
+
+class AttemptObservation:
+    """Local dispatch observation; Session alone commits and seals it.
+
+    The same handle also accumulates the real preview while its protocol
+    stream is open: folded delta chunks keep kind, block index, the chunk
+    text and an attempt-scoped sequence that starts at 1. Merging never
+    crosses attempts because every attempt binds its own handle. A sealed or
+    discarded handle ignores late events, so a late stream can neither
+    rewrite frozen usage nor reactivate a dropped draft.
+    """
+
+    def __init__(self):
+        self.snapshot = _snapshot()
+        self.active = False
+        self._started = False
+        self._sealed = False
+        self._reference = None
+        self._number = None
+        self._notify = None
+        self._blocks = None
+        self._sequence = 0
+        self._last = None
+        self.retained = False
+        self.discarded = False
+
+    def bind_preview(self, reference, number, notify) -> None:
+        """Attach the Session identity and its local wakeup to this handle."""
+        self._reference = reference
+        self._number = number
+        self._notify = notify
+
+    @property
+    def preview(self):
+        """The accumulated draft blocks, or None before the first delta."""
+        return self._blocks
+
+    @property
+    def last_delta(self):
+        """The last accepted chunk, the payload one local wakeup carries."""
+        return self._last
+
+    def start(self) -> None:
+        if self._started or self._sealed:
+            raise asyncio.CancelledError
+        self._started = True
+        self.active = True
+
+    def observe(self, event) -> None:
+        if not self._sealed:
+            _observe(self.snapshot, event)
+
+    def observe_delta(self, event) -> None:
+        """Fold one protocol chunk into the preview; invalid fields fail the stream."""
+        if self._sealed or self.discarded:
+            return
+        kind = event.get("kind")
+        text = event.get("text")
+        index = event.get("blockIndex")
+        if kind not in _DELTA_KINDS or not isinstance(text, str) or not text:
+            raise ModelError("invalid-stream")
+        blocks = [] if self._blocks is None else self._blocks
+        if index is None:
+            # 缺 blockIndex:只合并连续同 kind 块,切换 kind 开新块。
+            index = (len(blocks) - 1 if blocks
+                     and blocks[-1]["type"] == kind else len(blocks))
+        elif type(index) is not int:
+            raise ModelError("invalid-stream")
+        if index == len(blocks):
+            blocks.append({"type": kind, "text": text})
+        elif index == len(blocks) - 1 and blocks[index]["type"] == kind:
+            blocks[index] = {"type": kind, "text": blocks[index]["text"] + text}
+        else:
+            raise ModelError("invalid-stream")
+        self._blocks = blocks
+        self._sequence += 1
+        self._last = {"requestRef": self._reference, "attempt": self._number,
+                      "kind": kind, "blockIndex": index, "text": text,
+                      "sequence": self._sequence}
+        if self._notify is not None:
+            self._notify()
+
+    def discard(self) -> None:
+        """Drop the draft; a discarded handle never folds or shows again."""
+        self.discarded = True
+        self.retained = False
+        self._blocks = None
+        self._last = None
+
+    def freeze(self, attempt) -> dict:
+        """Copy observed fields into a candidate, without consuming them."""
+        changed = {**attempt}
+        if self.snapshot["usage"]:
+            changed["usage"] = {**attempt.get("usage", {}),
+                                **self.snapshot["usage"]}
+        fields = dict.fromkeys(attempt.get("finalFields", ()))
+        fields.update(self.snapshot["finalFields"])
+        if fields:
+            changed["finalFields"] = list(fields)
+        return changed
+
+    def seal(self) -> None:
+        """Called synchronously only after the terminal append succeeded."""
+        self._sealed = True
+        self.active = False
+
+
+async def _consume(protocol, provider, payload, secret, observation, qualify):
     """Iterate the protocol stream and fold its usage into the result event.
 
     The accumulated usage is attached to a copy of the result event, so a
-    protocol's own event object is never rewritten by this layer. `snapshot`
+    protocol's own event object is never rewritten by this layer. The handle
     belongs to the attempt rather than to this call, so a stream that ends
-    early still leaves the metrics it reported with its caller.
+    early still leaves the metrics it reported with the Session owner.
     """
     result = None
     if qualify is not None:
         qualify()
-    async for event in protocol.stream({"provider": provider, "payload": payload, "secret": secret}):
-        if not isinstance(event, dict):
-            continue
-        if event.get("type") == "usage":
-            _observe(snapshot, event)
-        elif event.get("type") == "result":
-            result = event
+    observation.start()
+    try:
+        async for event in protocol.stream({"provider": provider, "payload": payload,
+                                            "secret": secret}):
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "usage":
+                observation.observe(event)
+            elif event.get("type") == "delta":
+                observation.observe_delta(event)
+            elif event.get("type") == "result":
+                observation.observe(event)
+                result = event
+    finally:
+        observation.active = False
     if result is None:
         return None
-    _observe(snapshot, result)
     merged = {**result}
+    snapshot = observation.snapshot
     if snapshot["usage"]:
-        merged["usage"] = snapshot["usage"]
+        merged["usage"] = {**snapshot["usage"]}
     if snapshot["finalFields"]:
         merged["finalFields"] = list(snapshot["finalFields"])
     return merged
 
 
+def _response_blocks(result: dict) -> list:
+    """Validate complete content before copying its ordered plain blocks."""
+    text = result.get("text")
+    if not isinstance(text, str):
+        raise ModelError("invalid-stream")
+    if "blocks" not in result:
+        return [{"type": "text", "text": text}] if text else []
+    blocks = result["blocks"]
+    if not isinstance(blocks, list):
+        raise ModelError("invalid-stream")
+    for block in blocks:
+        if (not isinstance(block, dict) or set(block) != {"type", "text"}
+                or block["type"] not in ("text", "reasoning")
+                or not isinstance(block["text"], str)):
+            raise ModelError("invalid-stream")
+    if "".join(block["text"] for block in blocks
+               if block["type"] == "text") != text:
+        raise ModelError("invalid-stream")
+    return [{"type": block["type"], "text": block["text"]}
+            for block in blocks]
+
+
 async def run_attempt(protocol, provider, request, secret, deadline_at=None,
-                      *, qualify=None) -> dict:
+                      *, qualify=None, observation=None) -> dict:
     """Send the frozen request exactly once and return the result event.
 
-    Delta events stay unread; usage events fold into the cumulative usage and
-    its confirmations, which the returned result event then carries. Any
-    protocol failure raises ModelError carrying the attempt's observation, so
-    the caller that records its failed terminal can keep what the lost stream
-    already reported. A declared deadline bounds the wait: its expiry raises
-    `TimeoutError` with the same observation, and cooperatively cancels the
-    stream. Caller-side cancellation (`asyncio.CancelledError`) is never
-    swallowed either, so a cancelling session also ends the stream.
+    Delta events fold into the handle's preview at this actual consumption
+    point; usage events fold into the cumulative usage and its confirmations,
+    which the returned result event then carries. Any protocol failure —
+    including a delta with invalid known fields — raises ModelError carrying
+    the attempt's observation, so the caller that records its failed terminal
+    can keep what the lost stream already reported. A declared deadline
+    bounds the wait: its expiry raises `TimeoutError` with the same
+    observation, and cooperatively cancels the stream. Caller-side
+    cancellation (`asyncio.CancelledError`) is never swallowed either, so a
+    cancelling session also ends the stream.
     """
     payload = {
         "model": request["wireModel"],
@@ -101,8 +242,9 @@ async def run_attempt(protocol, provider, request, secret, deadline_at=None,
     }
     if request.get("tools") is not None:
         payload["tools"] = request["tools"]
-    snapshot = _snapshot()
-    pending = _consume(protocol, provider, payload, secret, snapshot, qualify)
+    observation = observation if observation is not None else AttemptObservation()
+    snapshot = observation.snapshot
+    pending = _consume(protocol, provider, payload, secret, observation, qualify)
     try:
         if deadline_at is None:
             result = await pending
@@ -114,7 +256,11 @@ async def run_attempt(protocol, provider, request, secret, deadline_at=None,
         raise _carry(ModelError("invalid-stream"), snapshot)
     if result.get("stop") not in _STOP_VALUES:
         raise _carry(ModelError("invalid-stream"), snapshot)
-    return result
+    try:
+        blocks = _response_blocks(result)
+    except ModelError as error:
+        raise _carry(error, snapshot)
+    return {**result, "blocks": blocks}
 
 
 def pending_attempt() -> dict:
@@ -124,10 +270,12 @@ def pending_attempt() -> dict:
 
 def succeeded_attempt(result: dict, started_at: str | None = None) -> dict:
     """Build the persisted record for a finished successful attempt."""
+    blocks = _response_blocks(result)
     record = {"number": 1, "status": "succeeded"}
     if started_at is not None:
         record["startedAt"] = started_at
     record["text"] = result["text"]
+    record["blocks"] = blocks
     record["stop"] = result["stop"]
     record["finishedAt"] = now()
     if result.get("toolCalls"):

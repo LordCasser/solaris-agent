@@ -10,7 +10,11 @@
 
 S3 初建批复用 [session/commit.py](../session/commit.py) 的 timeline 装饰函数:interactive 的 session、conversation、前缀、root/branch/current 与 `interactive-start` 一次追加;workflow 初建批同样建立 root/branch/current,但首个 `workflow-start` 随首次 initial checkpoint 接纳而写入。初始化成功后才构造/登记 Session,不先写基础记录再补一批 timeline;generation/loop 不建 timeline。Journal 不安装业务 hook 或 branch 状态。
 
+原 session birth snapshot 同批保存 `contentVersion: definition.version`，与 `sessionId`、`owner`、`toolSources` 一次提交，四种 channel 均保存创建时的原内容版本。相同 ID 热命中或换部署后的冷开保留已存值；旧 session 缺失时不补写，也不从当前 channel.version 猜测或回填，供后续 F11 InputView 从原证据读取（本项尚未交付该读取 API）。当前没有 rebind 或输入级配置选择，不预建 binding/version ledger。
+
+原 session record 同批保存内部 `toolSources`（工具名到来源字符串数组）：从已解析的主 channel 用户工具、workflow/loop 各 configuration 与 delegation 各 target 的工具名单复制 sources；仅注册未选择的工具不进入，六个保留系统工具均显式为 []。所有输入使用该原 session 绑定，没有输入级选择或 rebind 状态。仅保存数据，不保存 callbacks、凭证或新的绑定版本；真实 Journal 拒写时零 session 事实、零 live Session 登记。冷开不补写缺失字段、不以当前注册表覆盖原来源；固定 records 的纯解释归 [records/read_sources.py](../records/read_sources.py)，本增量不接事实公开读取或执行授权。
+
 - `__init__.py`:包入口,再导出 create_agent_server/AgentServer。
-- `agent_server.py`:装配校验与 `AgentServer`(卷锁持有、内存 session registry、create_session 初始化工具并发快照及冷加载、recover、async close)。
+- `agent_server.py`:装配校验与 `AgentServer`(卷锁持有、内存 session registry、create_session 同批初始化工具并发快照和原读取来源、冷加载、recover、async close)；来源 builder 只从已解析绑定复制数据。
 
 **共同合同**:[根 openspec](../../../../openspec/) · [session-service](../../../../openspec/specs/session-service/spec.md)(数据卷单进程独占、创建/打开与恢复各自明确、有限取消与关闭) · [model-catalog](../../../../openspec/specs/model-catalog/spec.md)

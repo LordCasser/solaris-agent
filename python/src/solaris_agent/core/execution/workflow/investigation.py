@@ -57,6 +57,8 @@ class Investigation:
         self.apply_batch = session.apply_batch
         self.check = session.check
         self.record_attempt = session.record_attempt
+        self.observe_attempt = session.observe_attempt
+        self.track_tool = session.track_tool
 
     def _history_context(self):
         """The current path's authorized projection of this conversation."""
@@ -149,9 +151,14 @@ def commit_candidate(session, carrier, candidate, extra) -> bool:
 def remember_plain_text(carrier, result) -> None:
     """Keep one plain-text stop and feed the missing-end correction back."""
     text = stop_text(result)
+    assistant = {"role": "assistant", "content": text,
+                 "turnId": carrier.turn_id}
+    if result.get("responseRef") is not None:
+        assistant["blocks"] = clone(result["blocks"])
+        assistant["responseRef"] = result["responseRef"]
     batch = []
     append_messages(batch, carrier.conversation, [
-        {"role": "assistant", "content": text, "turnId": carrier.turn_id},
+        assistant,
         {"role": "user", "content": tool_end.FEEDBACK, "turnId": carrier.turn_id}])
     carrier.append(batch)
     carrier.apply_batch(batch)
@@ -197,7 +204,8 @@ async def drive(session, submission, record, carrier, revoke) -> dict:
             remember_plain_text(carrier, result)
             return True
         return await tool_batch.run_batch(carrier, owner,
-                                          tool_batch.adopted_calls(result), complete)
+                                          tool_batch.adopted_calls(result), complete,
+                                          response=result)
 
     def fail(code):
         revoke()

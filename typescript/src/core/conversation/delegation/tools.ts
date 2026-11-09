@@ -29,18 +29,25 @@ export async function runCoordination(state: DelegationState, caller: Caller, en
   const spec = COORDINATION_TOOLS.get(entry.name);
   if (spec === undefined) throw new ServiceError('internal-error', 500);
   const prepared = prepareArguments(spec, entry.arguments);
-  if (entry.name === 'conversation_create') {
-    const created = createChild(state, caller, prepared);
-    return { value: created.value, prepared, staged: created.staged, ...(created.start === undefined ? {} : { start: created.start }) };
+  caller.qualify?.();
+  if (state.closing || !caller.live() || caller.signal?.aborted) throw new ServiceError('cancelled');
+  const release = state.port.trackTool(entry.callRef);
+  try {
+    if (entry.name === 'conversation_create') {
+      const created = createChild(state, caller, prepared);
+      return { value: created.value, prepared, staged: created.staged, ...(created.start === undefined ? {} : { start: created.start }) };
+    }
+    if (entry.name === 'conversation_observe') {
+      return { value: await runObserve(state, caller, entry, prepared), prepared, staged: [] };
+    }
+    if (entry.name === 'conversation_cancel') {
+      return { value: await runCancel(state, caller, prepared), prepared, staged: [] };
+    }
+    // A send stages its inbox fact: it commits with the accepted receipt.
+    const staged: Change[] = [];
+    const value = await runMessage(state, caller, entry, prepared, staged);
+    return { value, prepared, staged };
+  } finally {
+    release();
   }
-  if (entry.name === 'conversation_observe') {
-    return { value: await runObserve(state, caller, entry, prepared), prepared, staged: [] };
-  }
-  if (entry.name === 'conversation_cancel') {
-    return { value: await runCancel(state, caller, prepared), prepared, staged: [] };
-  }
-  // A send stages its inbox fact: it commits with the accepted receipt.
-  const staged: Change[] = [];
-  const value = await runMessage(state, caller, entry, prepared, staged);
-  return { value, prepared, staged };
 }

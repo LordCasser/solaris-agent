@@ -51,6 +51,8 @@ def _stage(session, request_id, location):
     if not inputs:
         raise ServiceError("corrupt-session", 503)
     source = inputs[-1]
+    workflow = checkpoint.bind_input(
+        workflow, request_id, expected_previous_input=source["requestId"])
     session.check("read")
     for entry in workflow["investigations"].values():
         key = entry["conversationKey"]

@@ -190,8 +190,40 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([value["status"] for value in self._values(changes, "input:r1")],
                          ["accepted"])
         self.assertFalse({"output", "code"} & set(self._values(changes, "input:r1")[-1]))
-        turn = self._turns(changes, "r1")[-1]
+        turn_id = session.journal.records["input:r1"]["turnId"]
+        turn = session.journal.records["turn:" + turn_id]
         self.assertEqual((turn["status"], turn["output"]), ("completed", "answer-1"))
+        [request_key] = [key for key, value in session.journal.records.items()
+                     if key.startswith("request:")
+                     and value.get("purpose") == "answer"
+                     and value.get("owner") == {
+                         "turnId": turn_id, "submissionId": "r1",
+                         "conversationKey": "conversation:main"}
+                     and "result" in value]
+        reference = request_key.removeprefix("request:")
+        self.assertEqual(turn["responseRef"], reference)
+        [terminal] = [batch for batch in self._batches(session)
+                      if any(change["id"] == "turn:" + turn_id
+                             and change["value"]["status"] == "completed"
+                             for change in batch)]
+        physical_turn = next(change["value"] for change in terminal
+                             if change["id"] == "turn:" + turn_id)
+        self.assertEqual(physical_turn["responseRef"], reference)
+        self.assertNotIn("output", physical_turn)
+        self.assertEqual(physical_turn,
+                         {key: value for key, value in turn.items()
+                          if key != "output"})
+        [assistant] = [change for change in terminal
+                       if change["id"].startswith("message:")
+                       and change["value"]["role"] == "assistant"]
+        logical_assistant = session.journal.records[assistant["id"]]
+        self.assertEqual(assistant["value"]["responseRef"], reference)
+        self.assertEqual(assistant["value"]["turnId"], turn_id)
+        self.assertNotIn("content", assistant["value"])
+        self.assertNotIn("blocks", assistant["value"])
+        self.assertEqual(assistant["value"],
+                         {key: value for key, value in logical_assistant.items()
+                          if key not in ("content", "blocks")})
         await self.server.close()
         self.server = None
         failed = self._create(FakeProtocol(error=ModelError("model-auth")))

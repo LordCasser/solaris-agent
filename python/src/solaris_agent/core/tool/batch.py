@@ -16,6 +16,7 @@ evidence and receipts in declaration order before advancing the next group.
 import asyncio
 import inspect
 import json
+from contextlib import ExitStack
 
 from ...errors import ServiceError
 from ...records import checkpoint
@@ -213,8 +214,9 @@ async def _run_user_call(carrier, record, call, definition) -> None:
     try:
         context = dispatch.tool_context(carrier, record, call, prepared)
         dispatch.check_execution(carrier)
-        value = await dispatch.execute(
-            definition, context, qualify=getattr(carrier, "qualify", None))
+        with carrier.track_tool(call["callRef"]):
+            value = await dispatch.execute(
+                definition, context, qualify=getattr(carrier, "qualify", None))
     except ServiceError as error:
         _fail(carrier, record, call, error.code)
         return
@@ -262,7 +264,8 @@ async def _run_read_artifact(carrier, record, call) -> None:
     if not _dispatch_allowed(carrier, record, call):
         return
     try:
-        value = await read_artifact.run(carrier, prepared, owned)
+        with carrier.track_tool(call["callRef"]):
+            value = await read_artifact.run(carrier, prepared, owned)
     except ServiceError as error:
         _fail(carrier, record, call, error.code)
         return
@@ -302,21 +305,24 @@ async def _run_end(carrier, record, call, complete) -> bool:
         return True
     if not _dispatch_allowed(carrier, record, call):
         return True
-    directory = evidence.artifacts_dir(carrier)
-    referenced = receipt.reference_prepared(prepared, directory)
-    extra = end.extra_changes(carrier, record, call, referenced,
-                              evidence.shape(output, directory))
-    return await complete(output, extra)
+    with carrier.track_tool(call["callRef"]):
+        directory = evidence.artifacts_dir(carrier)
+        referenced = receipt.reference_prepared(prepared, directory)
+        extra = end.extra_changes(carrier, record, call, referenced,
+                                  evidence.shape(output, directory))
+        return await complete(output, extra)
 
 
-async def _await_host_result(result):
-    """A group worker returns only a local value; the driver owns all writes."""
+async def _await_host_result(result, active):
+    """A group worker owns local liveness until the host wait really exits."""
     try:
         return ("succeeded", await result)
     except ServiceError as error:
         return ("failed", error.code)
     except Exception:
         return ("failed", "tool-failed")
+    finally:
+        active.close()
 
 
 def _consume_task(task) -> None:
@@ -418,24 +424,30 @@ async def _run_parallel_group(carrier, record, calls, remainder) -> bool:
                 return False
             definition, prepared = by_ref[call["callRef"]]
             context = dispatch.tool_context(carrier, record, call, prepared)
-            try:
-                value = definition.execute(context)
+            with ExitStack() as active:
+                active.enter_context(carrier.track_tool(call["callRef"]))
                 try:
-                    dispatch.check_execution(carrier)
-                except BaseException:
-                    if inspect.iscoroutine(value):
-                        value.close()
-                    raise
-                if inspect.isawaitable(value):
-                    task = asyncio.create_task(_await_host_result(value))
-                    task.add_done_callback(_consume_task)
-                    waiting[call["callRef"]] = task
-                else:
-                    results[call["callRef"]] = ("succeeded", value)
-            except ServiceError as error:
-                results[call["callRef"]] = ("failed", error.code)
-            except Exception:
-                results[call["callRef"]] = ("failed", "tool-failed")
+                    value = definition.execute(context)
+                    try:
+                        dispatch.check_execution(carrier)
+                    except BaseException:
+                        if inspect.iscoroutine(value):
+                            value.close()
+                        raise
+                    if inspect.isawaitable(value):
+                        held = active.pop_all()
+                        task = asyncio.create_task(_await_host_result(value, held))
+                        # A task cancelled before its first step never enters
+                        # the worker's finally. Closing the stack is idempotent.
+                        task.add_done_callback(lambda _task, held=held: held.close())
+                        task.add_done_callback(_consume_task)
+                        waiting[call["callRef"]] = task
+                    else:
+                        results[call["callRef"]] = ("succeeded", value)
+                except ServiceError as error:
+                    results[call["callRef"]] = ("failed", error.code)
+                except Exception:
+                    results[call["callRef"]] = ("failed", "tool-failed")
         if waiting:
             deadline = _parallel_deadline(carrier, record)
             timeout = None if deadline is None else max(0.0, seconds_until(deadline))
@@ -502,12 +514,14 @@ async def _run_parallel_batch(carrier, record, calls) -> bool:
     return True
 
 
-async def run_batch(carrier, record, calls, complete) -> bool:
+async def run_batch(carrier, record, calls, complete, *, response=None) -> bool:
     """Execute one model tool-call batch; True continues the carrier's loop.
 
-    The complete model declaration enters history first. The serial default
-    keeps per-call preparation and dispatch; an explicit limit above one
-    adds undispatched placeholders and fixed ordinary groups, with artifact
+    The complete model declaration enters history first, retaining the body
+    and explicit reference from `response` when its round adopted the result.
+    The serial default keeps per-call preparation and dispatch; an explicit
+    limit above one adds undispatched placeholders and fixed ordinary groups,
+    with artifact
     and coordination system calls as individual barriers. `end` is exclusive:
     mixed with another call the whole batch is not-executed/invalid-batch;
     alone it completes through `complete(output, extra)`. Every terminal and
@@ -521,7 +535,8 @@ async def run_batch(carrier, record, calls, complete) -> bool:
     parallel = carrier.channel.limits.get("maxConcurrentTools", 1) > 1
     mixed_end = any(call["name"] == "end" for call in calls)
     receipt.commit_assistant(carrier, turn_id, calls,
-                             record if parallel and not mixed_end else None)
+                             record if parallel and not mixed_end else None,
+                             response=response)
     if mixed_end:
         if len(calls) > 1:
             for call in calls:

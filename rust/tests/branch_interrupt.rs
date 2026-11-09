@@ -428,6 +428,7 @@ async fn authorization_switch_cannot_retarget_an_interrupt_and_idle_paths_keep_a
         name: "flow".into(),
         version: "1".into(),
         configurations: configurations.clone(),
+        progress: None,
         initial: {
             let calls = Arc::clone(&initial_calls);
             Arc::new(move |content| {
@@ -461,6 +462,7 @@ async fn authorization_switch_cannot_retarget_an_interrupt_and_idle_paths_keep_a
         version: "1".into(),
         interval_ms: 60_000,
         configurations,
+        progress: None,
         initial: Arc::new(|content| Ok(json!({"body": content}))),
         advance: Arc::new(|_, context| {
             Box::pin(async move {

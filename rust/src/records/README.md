@@ -10,7 +10,15 @@
 
 ## 当前功能
 
+F11 `read_sources::tool_sources(records, name)` 纯解释固定快照的 `session.toolSources`：先验证整个对象的合法 ASCII 工具名、数组与唯一非空来源字符串，再返回原顺序的独立数组副本。未知名为 `None`，明确空来源为 `Some(vec![])`；整个字段缺失为 `authorization-unavailable` 503，session 或已存在字段损坏为 `corrupt-session` 503。无 I/O，不依赖 Session、core 或当前定义，不负责授权或公开 facts 接线。文件内测试通过真实 AgentServer 初始化四种 channel，内部读取临时磁盘批次验证来源选择、冷开不改写与真实超大批拒写/较小部署重试；并覆盖纯解释的完整表校验和副本隔离。
+
+F11 前置迁移：`attempt::select_attempts(records, order)` 从同一固定快照的 `&BTreeMap<String, Value>` 与首插序 `&[String]` 选取每个 `(request reference, number)` 的权威记录，供 session 停止与调查额度共用。返回 `SelectedAttempt` 借用原 id、request reference 与完整 value，保留 number、usage、finalFields；suffixed 形式始终优先，两个不一致的终态或键尾序号与记录 number 不符仍为 `corrupt-session`。结果沿逻辑 attempt 首次出现的位置，后遇 suffix 只替换该位置，不改顺序；不能以 BTreeMap 字典序替代原 order。规则不依赖 Journal 或 Session、不复制或修改记录，也不承担停止提交或额度范围判断。
+
 F6 起 `checkpoint` 承接 workflow 检查点记录：日志键 `workflow`、调查 conversation 记录 id 前缀 `conversation:investigation:`（可带轮命名空间）、稳定 key 形状、revision helper（`initial_record`/`with_saved`/`with_investigation`/`with_investigations`/`with_request`）与重放校验（`checked`：字段形状、调查状态词汇、完成条目必须带候选、请求缓存必须 completed 且有正文、continuation 的 UUID `scope`、loop 轮的 `round`/`schedule` 形状）。`scope_of` 优先显式 scope，其次是 loop 的 `r<轮序>`；继承调查条目的原 conversationKey 不改写，新调查才使用当前 scope。
+
+F11 checkpoint 当前归属 metadata 使用可选非空字符串 `inputRef`；显式 null、空串和非字符串在 `checked` 中均为 `corrupt-session` 503，旧记录缺省仍合法。纯 `bind_input(workflow, request_id, expected_previous)` 先 checked 并完整 clone：普通成功缓存首次设置当前 canonical input，已有值须相同；显式 continuation 只在已有值等于固定 head 实际选中 source input 时重绑，续行对 legacy 缺省不回填。所有未知字段、缓存完整条目和未来引用 metadata 原样保留，不创建 revision 字段、不调用宿主或时钟。实际成功批及 continuation staging 由 [Session](../session/README.md) 持有；`with_request(workflow, key, text, response_ref)` 是纯构造器，显式引用由实际采样 caller 传入，`Some` 保存完整逻辑 `{status,text,responseRef}`，`None` 保持旧条目形状；不检索来源、不写 Journal、不做授权。引用校验及物理正文省略由 [storage](../storage/README.md) 承担。新 loop 轮仍由 `initial_record` 从空 maps 且无 inputRef 开始。
+
+`callback_view` 为 progress 与 advance 返回独立的普通 checkpoint 副本，只剔除顶层私有 `progress`，保留 state/saved/requests/investigations、inputRef 及 scope/round/schedule；各 revision helper 与 checked 保留持久投影，冷开与续行不重算。投影求值属于 [session/workflow.rs](../session/workflow.rs)，records 不调用宿主。
 
 F8 起 `loop` 承接 loop 调度记录：日志键 `loop`、服务生成轮次 requestId 的保留前缀 `loop-`、固定时点算术（`point`/`passed_point`/`next_after`/`later`——`next_after` 严格晚于给定时点，`later` 让 `nextAt` 只前进）、轮次登记与收尾（`first_record`/`admitted`/`settled`/`stopped`/`blocked`）、调度状态词汇（`holds_no_wait`/`schedule_status`）与重放校验（`checked`）。调度记录的镜像、提交与定时器派生归 [session/loop.rs](../session/loop.rs)：本层只定义"这些字节意味着什么"，不装定时器、不做授权裁决。
 
@@ -28,9 +36,11 @@ F9 起 `timeline` 承接分支记录：四类时间线记录的形状与构造�
 
 | 文件 | 当前内容 |
 |---|---|
+| [`attempt.rs`](attempt.rs) | 固定 records 与首插 order 下的权威 attempt 身份选择，保留原键和值；供停止收尾与调查额度共用，不依赖 Session 或 Journal。 |
 | [`binding.rs`](binding.rs) | 空占位；解释已提交记录的身份与绑定，供执行和读取共用。参见 [arch_example/records/binding](../../../arch_example/records/binding/README.md)。 |
-| [`checkpoint.rs`](checkpoint.rs) | workflow/loop 检查点记录：日志键、带显式 UUID scope 或 loop 轮命名空间的调查记录 id、稳定 key 形状、revision helper（保存/调查条目/请求缓存）与重放校验（含自检）。参见 [arch_example/records/checkpoint](../../../arch_example/records/checkpoint/README.md)。 |
+| [`checkpoint.rs`](checkpoint.rs) | workflow/loop 检查点记录：日志键、带显式 UUID scope 或 loop 轮命名空间的调查记录 id、稳定 key 形状、revision helper（保存/调查条目/请求缓存）、可选 inputRef 校验与纯归属绑定、`callback_view` 私有投影隔离与重放校验（含自检）。参见 [arch_example/records/checkpoint](../../../arch_example/records/checkpoint/README.md)。 |
 | [`closure.rs`](closure.rs) | S4 固定快照的闭合 step 解释器：显式首插序下的 answer 归属、单次 replacement 请求族、pending attempt 与 turn/callRef/provider 工具配对，输出保留稀疏物理 index 的闭合前缀结束位置；含模块单元测试与真实 Journal 冷重放检查。 |
+| [`read_sources.rs`](read_sources.rs) | 原初始化 `toolSources` 的完整对象校验与来源副本读取；不依赖当前工具定义，含纯规则与真实初始化持久化测试。 |
 | [`queue.rs`](queue.rs) | 空占位；interactive 排队输入的记录规则当前由 [session/interactive.rs](../session/interactive.rs) 与 [session/state.rs](../session/state.rs) 承担。参见 [arch_example/records/queue](../../../arch_example/records/queue/README.md)。 |
 | [`loop.rs`](loop.rs) | loop 调度记录：日志键、保留 requestId 前缀、固定时点算术与轮次登记/收尾/受阻 helper、状态词汇与重放校验（含自检，F8）。参见 [arch_example/records/schedule](../../../arch_example/records/schedule/README.md)——arch_example 把这份规则列在 `schedule/`，Rust 侧按本语言惯例落在与 Python 同名的 `records/loop.rs`。 |
 | [`schedule.rs`](schedule.rs) | 空占位；loop 轮锚点的记录语义已落在 [`loop.rs`](loop.rs)（F8）。参见 [arch_example/records/schedule](../../../arch_example/records/schedule/README.md)。 |

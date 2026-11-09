@@ -18,6 +18,7 @@ must never leave a smaller total looking complete.
 import math
 
 from ...errors import ServiceError
+from ...records.checkpoint import INVESTIGATION_PREFIX
 from . import snapshot
 
 FIELDS = ("input", "output", "cacheRead", "cacheWrite", "reasoning")
@@ -89,6 +90,7 @@ def _rows(records) -> list:
         request = requests.get(ref)
         if request is None:
             raise snapshot.corrupt()
+        snapshot.checked_owner(records, requests, request)
         for attempt in items:
             rows.append((request, *_checked(attempt)))
     return rows
@@ -158,13 +160,23 @@ def _in_input(records, rows, item, request_id) -> list:
     turn_id = item.get("turnId")
     if turn_id is not None and not isinstance(turn_id, str):
         raise snapshot.corrupt()
+    if turn_id is None and item.get("status") in ("queued", "discarded"):
+        return []
+    submissions = {request_id}
+    if turn_id is not None:
+        turn = snapshot.turns(records).get(turn_id)
+        canonical = turn.get("requestId") if turn is not None else None
+        if not isinstance(canonical, str) or not canonical:
+            raise snapshot.corrupt()
+        submissions.add(canonical)
     requests = snapshot.requests(records)
     selected = []
     for row in rows:
         owner = snapshot.owner(requests, row[0])
-        if owner["submissionId"] == request_id:
-            selected.append(row)
-        elif turn_id is not None and owner["turnId"] == turn_id:
+        # Shared main-turn inputs also share descendants with separate turns:
+        # those frozen requests retain the canonical submission, not the steer.
+        if (owner["submissionId"] in submissions
+                or turn_id is not None and owner["turnId"] == turn_id):
             selected.append(row)
     return selected
 
@@ -176,52 +188,56 @@ def _in_investigation(records, rows, request_id, investigation_ref) -> list:
     its own: a local investigation name, an internal child key or another
     input's conversation is not a query alias.
     """
+    if not investigation_ref.startswith(INVESTIGATION_PREFIX):
+        raise ServiceError("usage-scope-not-found", 404)
     conversations = snapshot.conversations(records)
     root = conversations.get(investigation_ref)
     if root is None or root.get("parent") is not None:
         raise ServiceError("usage-scope-not-found", 404)
+    if records.get(investigation_ref) is not root:
+        raise snapshot.corrupt()
     if not _owned(snapshot.turns(records), root, request_id):
         raise ServiceError("usage-scope-not-found", 404)
-    members = _members(conversations, root["conversationId"])
+    snapshot.checked_conversation(records, investigation_ref, request_id)
+    members = _members(conversations, investigation_ref)
     requests = snapshot.requests(records)
     return [row for row in rows
-            if snapshot.conversation_id(conversations,
-                                        snapshot.owner(requests, row[0])) in members]
+            if snapshot.owner(requests, row[0])["conversationKey"] in members
+            and snapshot.owner(requests, row[0])["submissionId"] == request_id]
 
 
 def _owned(turns, conversation, request_id) -> bool:
     """Whether one conversation belongs to the input that opened its turn."""
     turn_id = conversation.get("turnId")
-    if not isinstance(turn_id, str):
-        return False
+    if not isinstance(turn_id, str) or not turn_id:
+        raise snapshot.corrupt()
     turn = turns.get(turn_id)
-    return turn is not None and turn.get("requestId") == request_id
+    if turn is None or not isinstance(turn.get("requestId"), str):
+        raise snapshot.corrupt()
+    return turn["requestId"] == request_id
 
 
-def _members(conversations, root_id) -> set:
-    """Every conversation id under one frozen root, by its committed parent link."""
-    known = {value["conversationId"] for value in conversations.values()}
-    parents = {}
-    for record in conversations.values():
+def _members(conversations, root_key) -> set:
+    """Logical conversation keys under one root's frozen supervision links.
+
+    A recovered root can replace its conversationId under the same scoped key.
+    Original child parent keys and original requests keep that logical scope.
+    Counted requests' reference closures were validated before selection.
+    """
+    children = {}
+    for key, record in conversations.items():
         parent = record.get("parent")
-        if parent is None:
+        if (isinstance(parent, dict)
+                and isinstance(parent.get("conversationKey"), str)):
+            children.setdefault(parent["conversationKey"], []).append(key)
+    members = set()
+    pending = [root_key]
+    while pending:
+        key = pending.pop()
+        if key in members:
             continue
-        if (not isinstance(parent, dict)
-                or not isinstance(parent.get("conversationId"), str)
-                or parent["conversationId"] not in known):
-            raise snapshot.corrupt()
-        parents[record["conversationId"]] = parent["conversationId"]
-    members = {root_id}
-    for conversation_id in parents:
-        current = conversation_id
-        seen = set()
-        while current is not None and current not in members:
-            if current in seen:
-                raise snapshot.corrupt()
-            seen.add(current)
-            current = parents.get(current)
-        if current is not None:
-            members.add(conversation_id)
+        members.add(key)
+        pending.extend(children.get(key, ()))
     return members
 
 

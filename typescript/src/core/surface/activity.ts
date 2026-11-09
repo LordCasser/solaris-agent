@@ -1,56 +1,35 @@
-/** Session activity: committed input stages, frozen requests and local previews.
-
-    Pure projection over one fixed records snapshot plus the caller's runtime
-    summary. The committed facts give every input's stage and every frozen
-    request with its attempt state; the summary only separates a live dispatch
-    (`running`) from an orphaned one (`unknown`) and carries the previews this
-    process still holds. Nothing here starts, resumes, authorizes or writes:
-    the session layer fixes the snapshot, checks the current read right and
-    wires the watch stream around this function.
-
-    An input's stage is its committed status. An interactive input record only
-    carries its delivery (`queued`/`included`/`discarded`), so the turn it
-    started supplies the progress: a running turn reads as `accepted`, like the
-    admitted inputs of the other channels, and its settled status is the stage.
-
-    A request's purpose and conversation are not projected here yet: the
-    frozen request now carries both (see [core/model](../model/README.md)),
-    but this projection still publishes only identity and committed status, so
-    its shape stays what its callers already read. Adding them is a read-path
-    change (F11-2), never something a projection may guess from a neighbouring
-    record. */
-
+/** Activity over one fixed records snapshot and plain local dispatch identities.
+ * No Session dependency, I/O, authorization, clock or execution belongs here.
+ */
 import { loadTurns } from '../conversation/turn.js';
-import type { TurnRecord, TurnStatus } from '../conversation/turn.js';
+import type { TurnRecord } from '../conversation/turn.js';
 import { ATTEMPT_PREFIX, parseAttemptKey, uniqueAttemptForms } from '../../records/attempt.js';
+import { INVESTIGATION_PREFIX } from '../../records/checkpoint.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { clone, isJsonObject } from '../../util/json.js';
 
-/** Journal id prefix of one committed input record. */
 const INPUT_PREFIX = 'input:';
-/** Journal id prefix of one frozen request record. */
 const REQUEST_PREFIX = 'request:';
-/** Journal id of the one session identity record. */
 const SESSION_KEY = 'session';
-
-/** Statuses an admitted input record carries on its own; a turn carries the interactive ones. */
-const ADMITTED_STAGES: readonly string[] = ['accepted', 'completed', 'failed', 'cancelled', 'blocked'];
-/** Attempt statuses a committed attempt may carry. */
+const CHILD_PREFIX = 'conversation:child:';
 const ATTEMPT_STATUSES: readonly string[] = ['pending', 'succeeded', 'failed'];
+const INPUT_STATUSES: readonly string[] = ['accepted', 'completed', 'failed', 'cancelled', 'blocked', 'included', 'queued', 'discarded'];
+const SETTLED: readonly string[] = ['completed', 'failed', 'cancelled'];
 
-/** Every stage one input reads as: a dispatched input is `accepted`, not running. */
-export type InputStage = 'accepted' | 'queued' | 'blocked' | 'completed' | 'failed' | 'cancelled' | 'discarded';
-
-/** The committed state of one frozen request: settled, in flight, orphaned or not dispatched. */
-export type RequestStage = 'pending' | 'running' | 'unknown' | 'completed' | 'failed';
-
-/** One committed input's stage; `turnId` appears only when a turn carries it. */
-export type ActivityInput = { requestId: string; status: InputStage; turnId?: string };
-
-/** One frozen request with the committed state of its attempt. */
-export type ActivityRequest = { requestRef: string; status: RequestStage };
-
-/** One in-process preview bound to the request and attempt it belongs to. */
+export type RequestStage = 'pending' | 'running' | 'unknown' | 'completed' | 'failed' | 'cancelled';
+export type ActivityRequest = { requestRef: string; origin: string; purpose: string; status: RequestStage; conversationId: string | null };
+export type ActivityConversation = {
+  conversationId: string;
+  parentConversationId: string | null;
+  turnId: string | null;
+  generation: number;
+  status: 'idle' | 'working' | 'blocked' | 'completed' | 'failed' | 'cancelled';
+  activity: 'idle' | 'model' | 'tool' | 'waiting';
+  modelCalls: number;
+  toolCalls: number;
+  lastEventAt: string | null;
+  investigationRef?: string;
+};
 export type ActivityPreview = {
   requestRef: string;
   attempt: number;
@@ -58,69 +37,71 @@ export type ActivityPreview = {
   turnId: string | null;
   blocks: readonly unknown[];
 };
-
-/** The live-dispatch slice of one caller's runtime summary.
-
-    A summary is the caller's own live facts object; each projection names the
-    slice it reads, so one summary serves several reads. `ready` and `blocked`
-    belong to the session summary (`sessionView`) and are not duplicated here. */
+/** Each section contains actual local identities, never status overrides. */
 export type ActivityRuntime = {
-  /** Request refs with a live dispatch; a pending attempt not listed is orphaned. */
   readonly activeRequests?: readonly string[];
-  /** Previews this process still holds, each bound to its request and attempt. */
+  readonly activeToolCalls?: readonly string[];
+  readonly activeTurns?: readonly string[];
   readonly partials?: readonly unknown[];
 };
-
-/** The activity of one fixed commit boundary: inputs, requests, current previews. */
-export type SessionActivity = {
+export type ActivityView = {
   sessionId: string;
   commitSeq: number;
-  inputs: ActivityInput[];
+  conversations: ActivityConversation[];
   requests: ActivityRequest[];
-  partials: ActivityPreview[];
+  partials?: ActivityPreview[];
 };
-
-/** The stage one turn status projects to; an open turn is admitted work. */
-const TURN_STAGES: Readonly<Record<TurnStatus, InputStage>> = {
-  running: 'accepted',
-  completed: 'completed',
-  failed: 'failed',
-  cancelled: 'cancelled',
-  blocked: 'blocked',
-};
-
-/** The attempt state one request status reads; only its identity and outcome matter here. */
-type AttemptState = { number: number; status: 'pending' | 'succeeded' | 'failed' };
-
-/** One committed attempt form before its identity's journal-key forms are resolved. */
+type AttemptState = { number: number; status: 'pending' | 'succeeded' | 'failed'; value: Record<string, unknown> };
 type AttemptForm = { id: string; requestRef: string; number: number; value: Record<string, unknown>; state: AttemptState };
+type Owner = { submissionId: string; turnId: string | null; conversationKey: string | null };
+type RequestFact = { view: ActivityRequest; owner: Owner; ownerFinished: boolean; value: Record<string, unknown> };
+type ConversationFact = { key: string; value: Record<string, unknown>; turnId: string | null; inputId: string | null; status: string; generation: number; parent: string | null };
 
-function corrupt(): ServiceError {
-  return new ServiceError('corrupt-session', 503);
-}
-
-/** A positive safe integer: attempt numbers take exactly this shape. */
+function corrupt(): ServiceError { return new ServiceError('corrupt-session', 503); }
 function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
 }
+function text(value: unknown): string {
+  if (typeof value !== 'string' || value === '') throw corrupt();
+  return value;
+}
+function object(value: unknown): Record<string, unknown> {
+  if (!isJsonObject(value)) throw corrupt();
+  return value;
+}
 
-/** Project the activity of one fixed commit boundary.
-
-    `inputs` is the per-input stage section of the read, `requests` the frozen
-    requests with their committed attempt state, and `partials` the previews
-    still bound to a pending attempt. The conversation section of the activity
-    contract needs turn-level status and call counters this records layer does
-    not carry yet, so it is not derived here. */
-export function sessionActivity(records: ReadonlyMap<string, unknown>, commitSeq: number, runtime?: ActivityRuntime): SessionActivity {
+/** The caller fixes the branch/path before projecting; scope is an actual id. */
+export function sessionActivity(records: ReadonlyMap<string, unknown>, commitSeq: number, runtime?: ActivityRuntime, conversationId?: string): ActivityView {
+  if (conversationId !== undefined && (typeof conversationId !== 'string' || conversationId === '')) {
+    throw new ServiceError('invalid-activity-scope', 400);
+  }
+  const sessionId = sessionIdOf(records);
   const turns = loadTurns(records);
+  const inputs = inputsOf(records, turns);
   const attempts = attemptsOf(records);
-  return {
-    sessionId: sessionIdOf(records),
-    commitSeq,
-    inputs: inputsOf(records, turns),
-    requests: requestsOf(records, attempts, runtime),
-    partials: partialsOf(records, attempts, runtime),
+  const active = {
+    requests: identities(runtime, 'activeRequests'),
+    calls: identities(runtime, 'activeToolCalls'),
+    turns: identities(runtime, 'activeTurns'),
   };
+  const facts = conversationsOf(records, inputs, turns);
+  const requests = requestsOf(records, attempts, active.requests, inputs, turns);
+  const loopInput = loopInputOf(records, inputs);
+  const visible = facts.filter(fact => loopInput === undefined || fact.inputId === loopInput);
+  const conversations = visible.map(fact => conversationView(records, fact, requests, attempts, active));
+  if (conversationId !== undefined && !conversations.some(row => row.conversationId === conversationId)) {
+    throw new ServiceError('conversation-not-found', 404);
+  }
+  const selected = requests.filter(fact => (loopInput === undefined || fact.owner.submissionId === loopInput)
+    && (conversationId === undefined || fact.view.conversationId === conversationId));
+  const view: ActivityView = {
+    sessionId, commitSeq,
+    conversations: conversations.filter(row => conversationId === undefined || row.conversationId === conversationId),
+    requests: selected.map(fact => fact.view),
+  };
+  const partials = partialsOf(attempts, runtime, selected);
+  if (partials.length > 0) view.partials = partials;
+  return view;
 }
 
 /** The committed session identity every read echoes; a snapshot without one is damaged. */
@@ -130,68 +111,302 @@ function sessionIdOf(records: ReadonlyMap<string, unknown>): string {
   return record.sessionId;
 }
 
-/** Every committed input's stage, in journal-key order. */
-function inputsOf(records: ReadonlyMap<string, unknown>, turns: ReadonlyMap<string, TurnRecord>): ActivityInput[] {
-  const inputs: ActivityInput[] = [];
-  for (const key of sortedKeys(records, INPUT_PREFIX)) {
-    inputs.push(inputStage(key.slice(INPUT_PREFIX.length), records.get(key), turns));
+/** Only included inputs identify main turns; child turns never enter this index. */
+function inputsOf(records: ReadonlyMap<string, unknown>, turns: ReadonlyMap<string, TurnRecord>): Map<string, Record<string, unknown>> {
+  const inputs = new Map<string, Record<string, unknown>>();
+  for (const [key, raw] of records) {
+    if (!key.startsWith(INPUT_PREFIX)) continue;
+    const value = object(raw);
+    const id = key.slice(INPUT_PREFIX.length);
+    if (id === '' || value.requestId !== id || !INPUT_STATUSES.includes(value.status as string)) throw corrupt();
+    if (value.status === 'included' && !turns.has(text(value.turnId))) throw corrupt();
+    inputs.set(id, value);
   }
   return inputs;
 }
 
-/** One input stage; a record whose id or status disagrees with itself is damage.
-
-    An `included` input is bound to its turn, so its stage comes from that turn
-    record — addressed by the `turnId` the input carries, never by the input's
-    own id: one turn may carry several inputs. */
-function inputStage(requestId: string, value: unknown, turns: ReadonlyMap<string, TurnRecord>): ActivityInput {
-  if (requestId === '' || !isJsonObject(value) || value.requestId !== requestId) throw corrupt();
-  const status = value.status;
-  if (status === 'queued' || status === 'discarded') return { requestId, status };
-  if (status === 'included') return turnStage(requestId, value, turns);
-  if (typeof status === 'string' && ADMITTED_STAGES.includes(status)) return { requestId, status: status as InputStage };
-  throw corrupt();
+function conversationsOf(records: ReadonlyMap<string, unknown>, inputs: ReadonlyMap<string, Record<string, unknown>>, turns: ReadonlyMap<string, TurnRecord>): ConversationFact[] {
+  const facts: ConversationFact[] = [];
+  const main = records.get('conversation');
+  if (main !== undefined) {
+    const value = object(main);
+    text(value.conversationId);
+    const mainTurns = [...new Set([...inputs.values()].filter(input => input.status === 'included').map(input => text(input.turnId)))];
+    const selected = [...mainTurns].reverse().find(id => ['running', 'blocked'].includes(turns.get(id)!.status)) ?? mainTurns.at(-1);
+    const turn = selected === undefined ? undefined : turns.get(selected);
+    facts.push({ key: 'conversation', value, turnId: turn?.turnId ?? null, inputId: turn?.requestId ?? null,
+      status: turn?.status ?? 'idle', generation: 0, parent: null });
+  }
+  for (const key of sortedKeys(records, 'conversation:')) {
+    if (!key.startsWith(INVESTIGATION_PREFIX) && !key.startsWith(CHILD_PREFIX)) throw corrupt();
+    const value = object(records.get(key));
+    if (value.key !== key) throw corrupt();
+    const turnId = text(value.turnId);
+    text(value.conversationId);
+    if (key.startsWith(CHILD_PREFIX)) {
+      const parent = object(value.parent);
+      text(parent.conversationKey);
+      text(parent.turnId);
+      if (!isCount(value.generation) || !['working', 'completed', 'failed', 'cancelled', 'blocked'].includes(value.status as string)) throw corrupt();
+      const inputId = text(value.requestId);
+      if (!inputs.has(inputId)) throw corrupt();
+      facts.push({ key, value, turnId, inputId, status: value.status as string, generation: value.generation,
+        parent: text(parent.conversationId) });
+    } else {
+      if (value.parent !== undefined && value.parent !== null) throw corrupt();
+      text(value.configuration);
+      const inputId = opening(records, text(value.conversationId), turnId);
+      if (!inputs.has(inputId)) throw corrupt();
+      const checkpoint = records.get('workflow');
+      const entries = isJsonObject(checkpoint) && isJsonObject(checkpoint.investigations) ? Object.values(checkpoint.investigations) : [];
+      const entry = entries.find(entry => isJsonObject(entry) && entry.conversationKey === key);
+      let status = inputs.get(inputId)!.status as string;
+      if (isJsonObject(entry)) {
+        if (!['active', 'completed', 'failed'].includes(entry.status as string)) throw corrupt();
+        status = entry.status === 'active' ? 'working' : entry.status === 'failed' && entry.code === 'cancelled' ? 'cancelled' : entry.status as string;
+      } else if (!SETTLED.includes(status) && status !== 'blocked') throw corrupt();
+      // A durable owner stop/checkpoint also settles an investigation still marked active.
+      const ownerStatus = inputs.get(inputId)!.status as string;
+      if (status === 'working' && (SETTLED.includes(ownerStatus) || ownerStatus === 'blocked')) status = ownerStatus;
+      facts.push({ key, value, turnId, inputId, status, generation: 0, parent: null });
+    }
+  }
+  const ids = facts.map(fact => text(fact.value.conversationId));
+  if (new Set(ids).size !== ids.length) throw corrupt();
+  return facts;
 }
 
-/** The stage of an interactive input: its turn carries the progress, so a missing turn is damage. */
-function turnStage(requestId: string, input: Record<string, unknown>, turns: ReadonlyMap<string, TurnRecord>): ActivityInput {
-  const turnId = input.turnId;
-  if (typeof turnId !== 'string' || turnId === '') throw corrupt();
-  const turn = turns.get(turnId);
-  if (turn === undefined) throw corrupt();
-  return { requestId, status: TURN_STAGES[turn.status], turnId: turn.turnId };
+/** Physical opening identity proves id/turn, never the logical investigation key. */
+function opening(records: ReadonlyMap<string, unknown>, conversationId: string, turnId: string): string {
+  const message = object(records.get(`message:${conversationId}:1`));
+  if (message.index !== 1 || message.turnId !== turnId) throw corrupt();
+  return text(message.requestId);
 }
 
-/** One entry per frozen request, in journal-key order. */
-function requestsOf(records: ReadonlyMap<string, unknown>, attempts: ReadonlyMap<string, readonly AttemptState[]>, runtime: ActivityRuntime | undefined): ActivityRequest[] {
-  const active = activeRequests(runtime);
-  const requests: ActivityRequest[] = [];
+function ownerOf(records: ReadonlyMap<string, unknown>, requestRef: string, value: Record<string, unknown>, inputs: ReadonlyMap<string, Record<string, unknown>>, seen = new Set<string>()): Owner {
+  if (seen.has(requestRef)) throw corrupt();
+  seen.add(requestRef);
+  const owner = object(value.owner);
+  const submissionId = text(owner.submissionId);
+  if (!inputs.has(submissionId)) throw corrupt();
+  if ((owner.turnId === undefined) !== (owner.conversationKey === undefined)) throw corrupt();
+  const identity: Owner = { submissionId, turnId: owner.turnId === undefined ? null : text(owner.turnId),
+    conversationKey: owner.conversationKey === undefined ? null : text(owner.conversationKey) };
+  if (value.purpose === 'summary' || value.summaryFor !== undefined) {
+    if (value.purpose !== 'summary') throw corrupt();
+    const originalRef = text(value.summaryFor);
+    const original = ownerOf(records, originalRef, object(records.get(`${REQUEST_PREFIX}${originalRef}`)), inputs, seen);
+    if (identity.submissionId !== original.submissionId || identity.turnId !== original.turnId
+      || identity.conversationKey !== original.conversationKey) throw corrupt();
+  }
+  return identity;
+}
+
+function requestConversation(records: ReadonlyMap<string, unknown>, owner: Owner, inputs: ReadonlyMap<string, Record<string, unknown>>, turns: ReadonlyMap<string, TurnRecord>): string | null {
+  if (owner.conversationKey === null) return null;
+  const value = object(records.get(owner.conversationKey));
+  if (owner.conversationKey === 'conversation') {
+    const input = inputs.get(owner.submissionId)!;
+    if (input.status !== 'included' || input.turnId !== owner.turnId || !turns.has(owner.turnId!)) throw corrupt();
+    return text(value.conversationId);
+  }
+  if (value.key !== owner.conversationKey) throw corrupt();
+  if (value.turnId === owner.turnId) {
+    const id = text(value.conversationId);
+    if (owner.conversationKey.startsWith(INVESTIGATION_PREFIX)) {
+      if (opening(records, id, owner.turnId!) !== owner.submissionId) throw corrupt();
+    } else if (!owner.conversationKey.startsWith(CHILD_PREFIX) || value.requestId !== owner.submissionId) throw corrupt();
+    return id;
+  }
+  if (!owner.conversationKey.startsWith(INVESTIGATION_PREFIX)) throw corrupt();
+  // Recovery replaced the root under the same key. Match its old physical
+  // opening and any frozen child-parent edge; never rebind to latest id/turn.
+  const candidates = new Set<string>();
+  for (const [key, message] of records) {
+    if (!key.startsWith('message:') || !key.endsWith(':1') || !isJsonObject(message)) continue;
+    if (message.index === 1 && message.turnId === owner.turnId && message.requestId === owner.submissionId) {
+      candidates.add(key.slice('message:'.length, -2));
+    }
+  }
+  if (candidates.size !== 1) throw corrupt();
+  const id = [...candidates][0];
+  for (const [key, child] of records) {
+    if (!key.startsWith(CHILD_PREFIX) || !isJsonObject(child) || !isJsonObject(child.parent)) continue;
+    const parent = child.parent;
+    if (parent.conversationKey === owner.conversationKey && parent.turnId === owner.turnId
+      && (parent.conversationId !== id || child.requestId !== owner.submissionId)) throw corrupt();
+  }
+  return id;
+}
+
+/** One original turn's canonical input and the real conversation owning it. */
+export type TurnBinding = { readonly submissionId: string; readonly conversationId: string };
+
+/** Activity-visible turns with their original ownership, plus this round's ids.
+
+    Tool metadata must select the same round activity shows, and must not read a
+    latest root, a key prefix or a scope-filtered empty list as ownership. The
+    frozen request owners, opening metadata and child-parent edges are checked
+    here, so a later projection only narrows by an already-proven identity. */
+export function visibleTurnBindings(records: ReadonlyMap<string, unknown>): {
+  sessionId: string;
+  bindings: ReadonlyMap<string, TurnBinding>;
+  visible: ReadonlySet<string>;
+} {
+  const sessionId = sessionIdOf(records);
+  const turns = loadTurns(records);
+  const inputs = inputsOf(records, turns);
+  const facts = conversationsOf(records, inputs, turns);
+  const loopInput = loopInputOf(records, inputs);
+  const visible = new Set(facts.filter(fact => loopInput === undefined || fact.inputId === loopInput)
+    .map(fact => text(fact.value.conversationId)));
+  const bindings = new Map<string, TurnBinding>();
   for (const key of sortedKeys(records, REQUEST_PREFIX)) {
-    const requestRef = key.slice(REQUEST_PREFIX.length);
-    if (requestRef === '' || !isJsonObject(records.get(key))) throw corrupt();
-    requests.push({ requestRef, status: requestStage(latestOf(attempts.get(requestRef)), active.has(requestRef)) });
+    const requestRef = text(key.slice(REQUEST_PREFIX.length));
+    const owner = ownerOf(records, requestRef, object(records.get(key)), inputs);
+    const conversationId = requestConversation(records, owner, inputs, turns);
+    if (owner.turnId === null) {
+      if (conversationId !== null) throw corrupt();
+      continue;
+    }
+    if (conversationId === null) throw corrupt();
+    const canonical = openingInput(inputs, turns, owner);
+    const prior = bindings.get(owner.turnId);
+    if (prior !== undefined && (prior.submissionId !== canonical || prior.conversationId !== conversationId)) throw corrupt();
+    bindings.set(owner.turnId, { submissionId: canonical, conversationId });
+  }
+  return { sessionId, bindings, visible };
+}
+
+/** The input that opened one turn: the only input a call there can claim.
+
+    A main turn records it in its own turn record. Program and child
+    conversations keep no separate turn record, so the frozen owner that
+    `requestConversation` just proved already carries the opening input. */
+function openingInput(inputs: ReadonlyMap<string, Record<string, unknown>>, turns: ReadonlyMap<string, TurnRecord>, owner: Owner): string {
+  if (owner.turnId === null) throw corrupt();
+  if (owner.conversationKey !== 'conversation') return owner.submissionId;
+  const turn = turns.get(owner.turnId);
+  if (turn === undefined) throw corrupt();
+  const canonical = text(turn.requestId);
+  const input = inputs.get(canonical);
+  if (input === undefined || input.status !== 'included' || input.turnId !== owner.turnId) throw corrupt();
+  return canonical;
+}
+
+function requestsOf(records: ReadonlyMap<string, unknown>, attempts: ReadonlyMap<string, readonly AttemptState[]>, active: ReadonlySet<string>, inputs: ReadonlyMap<string, Record<string, unknown>>, turns: ReadonlyMap<string, TurnRecord>): RequestFact[] {
+  const requests: RequestFact[] = [];
+  for (const key of sortedKeys(records, REQUEST_PREFIX)) {
+    const requestRef = text(key.slice(REQUEST_PREFIX.length));
+    const value = object(records.get(key));
+    const owner = ownerOf(records, requestRef, value, inputs);
+    const conversationId = requestConversation(records, owner, inputs, turns);
+    const input = inputs.get(owner.submissionId)!;
+    const turn = owner.turnId === null ? undefined : turns.get(owner.turnId);
+    const conversation = owner.conversationKey === null ? undefined : records.get(owner.conversationKey);
+    const stop = records.get('stop');
+    const stopped = ['cancelled', 'discarded'].includes(input.status as string) || turn?.status === 'cancelled'
+      || (isJsonObject(stop) && stop.status === 'cancelled' && stop.requestId === owner.submissionId)
+      || (isJsonObject(conversation) && conversation.turnId === owner.turnId && conversation.status === 'cancelled');
+    const ownerFinished = stopped || SETTLED.includes(input.status as string) || input.status === 'discarded'
+      || (turn !== undefined && SETTLED.includes(turn.status))
+      || (isJsonObject(conversation) && conversation.turnId === owner.turnId && SETTLED.includes(conversation.status as string));
+    requests.push({ owner, ownerFinished, value, view: { requestRef, origin: text(value.origin), purpose: text(value.purpose),
+      status: requestStage(attempts.get(requestRef), active.has(requestRef) && !ownerFinished, stopped, value), conversationId } });
   }
   return requests;
 }
 
-/** The newest attempt of one request; a retry's higher ordinal is the current one. */
 function latestOf(attempts: readonly AttemptState[] | undefined): AttemptState | undefined {
   let latest: AttemptState | undefined;
   for (const attempt of attempts ?? []) if (latest === undefined || attempt.number > latest.number) latest = attempt;
   return latest;
 }
 
-/** The committed status of one frozen request.
-
-    A settled attempt is its own outcome. A pending one is `running` only while
-    the runtime summary lists its dispatch; an orphaned one reads as `unknown`
-    rather than a guessed running or failed. A request without an attempt has
-    not been dispatched yet. */
-function requestStage(attempt: AttemptState | undefined, active: boolean): RequestStage {
+function requestStage(attempts: readonly AttemptState[] | undefined, active: boolean, stopped: boolean, request: Record<string, unknown>): RequestStage {
+  if (attempts?.some(attempt => attempt.status === 'succeeded') || (isJsonObject(request.result) && request.result.status === 'completed')) return 'completed';
+  if (stopped) return 'cancelled';
+  const attempt = latestOf(attempts);
   if (attempt === undefined) return 'pending';
-  if (attempt.status === 'succeeded') return 'completed';
   if (attempt.status === 'failed') return 'failed';
   return active ? 'running' : 'unknown';
+}
+
+/** Loop activity is one admitted round, while usage retains all physical rounds. */
+function loopInputOf(records: ReadonlyMap<string, unknown>, inputs: ReadonlyMap<string, Record<string, unknown>>): string | undefined {
+  if (object(records.get('session')).kind !== 'loop') return undefined;
+  const loop = records.get('loop');
+  if (loop === undefined && inputs.size === 0) return '';
+  const schedule = object(loop);
+  if (schedule.active !== null) {
+    const id = text(schedule.active);
+    if (!inputs.has(id)) throw corrupt();
+    return id;
+  }
+  let selected = '';
+  let round = 0;
+  for (const [id, input] of inputs) {
+    if (!isCount(input.round)) throw corrupt();
+    if (input.round > round) { round = input.round; selected = id; }
+  }
+  return selected;
+}
+
+function conversationView(records: ReadonlyMap<string, unknown>, fact: ConversationFact, requests: readonly RequestFact[], attempts: ReadonlyMap<string, readonly AttemptState[]>, active: { requests: ReadonlySet<string>; calls: ReadonlySet<string>; turns: ReadonlySet<string> }): ActivityConversation {
+  const owned = requests.filter(request => request.owner.turnId === fact.turnId && request.owner.conversationKey === fact.key);
+  const calls: Record<string, unknown>[] = [];
+  for (const [key, value] of records) {
+    if (!key.startsWith('call:') || !isJsonObject(value) || value.turnId !== fact.turnId) continue;
+    if (key !== `call:${text(value.callRef)}`) throw corrupt();
+    calls.push(value);
+  }
+  const settled = SETTLED.includes(fact.status);
+  const status: ActivityConversation['status'] = fact.turnId === null ? 'idle'
+    : fact.status === 'blocked' ? 'blocked' : settled ? fact.status as ActivityConversation['status'] : active.turns.has(fact.turnId) ? 'working' : 'blocked';
+  let activity: ActivityConversation['activity'] = 'idle';
+  if (fact.turnId !== null && !settled) {
+    activity = owned.some(request => request.view.status === 'running') ? 'model'
+      : calls.some(call => active.calls.has(text(call.callRef)) && call.status === 'running'
+        && call.dispatchStarted !== false && !coordinationWait(call)) ? 'tool' : 'waiting';
+  }
+  const events: Record<string, unknown>[] = [...owned.map(request => request.value), ...calls];
+  if (fact.key !== 'conversation' && fact.inputId !== null) events.push(object(records.get(`input:${fact.inputId}`)));
+  if (fact.turnId !== null) {
+    const turn = records.get(`turn:${fact.turnId}`);
+    if (isJsonObject(turn)) events.push(turn);
+    for (const request of owned) for (const attempt of attempts.get(request.view.requestRef) ?? []) events.push(attempt.value);
+    for (const [key, message] of records) {
+      if (key.startsWith('message:') && isJsonObject(message) && message.turnId === fact.turnId) events.push(message);
+    }
+  }
+  const view: ActivityConversation = {
+    conversationId: text(fact.value.conversationId), parentConversationId: fact.parent, turnId: fact.turnId,
+    generation: fact.generation, status, activity,
+    modelCalls: owned.reduce((count, request) => count + (attempts.get(request.view.requestRef)?.length ?? 0), 0),
+    toolCalls: new Set(calls.map(call => text(call.callRef))).size,
+    lastEventAt: lastEventAt(events),
+  };
+  if (fact.key.startsWith(INVESTIGATION_PREFIX)) view.investigationRef = fact.key;
+  return view;
+}
+
+/** Only bounded inline coordination markers are inspected, never raw arguments. */
+function coordinationWait(call: Record<string, unknown>): boolean {
+  if (call.name === 'conversation_observe') return isJsonObject(call.prepared) && call.prepared.wait === true;
+  if (call.name === 'conversation_message') return isJsonObject(call.prepared) && call.prepared.mode === 'ask';
+  return false;
+}
+
+function lastEventAt(events: readonly Record<string, unknown>[]): string | null {
+  let latest: string | null = null;
+  let instant = -Infinity;
+  for (const event of events) for (const field of ['createdAt', 'startedAt', 'finishedAt', 'frozenAt', 'updatedAt', 'completedAt', 'failedAt', 'cancelledAt', 'blockedAt', 'terminalAt']) {
+    const value = event[field];
+    if (typeof value !== 'string') continue;
+    const at = Date.parse(value);
+    if (Number.isFinite(at) && at > instant) { instant = at; latest = value; }
+  }
+  return latest;
 }
 
 /** Committed attempts by request reference; one naming no frozen request is damage.
@@ -201,7 +416,7 @@ function requestStage(attempt: AttemptState | undefined, active: boolean): Reque
     the record. When both key forms of one identity are present, the shared
     resolver keeps the authoritative one, so a superseded pending half never
     reaches the request status or a preview binding. */
-function attemptsOf(records: ReadonlyMap<string, unknown>): ReadonlyMap<string, readonly AttemptState[]> {
+export function attemptsOf(records: ReadonlyMap<string, unknown>): ReadonlyMap<string, readonly AttemptState[]> {
   const forms: AttemptForm[] = [];
   for (const [key, value] of records) {
     if (!key.startsWith(ATTEMPT_PREFIX)) continue;
@@ -211,7 +426,7 @@ function attemptsOf(records: ReadonlyMap<string, unknown>): ReadonlyMap<string, 
     if (!isCount(number) || !ATTEMPT_STATUSES.includes(value.status as string)) throw corrupt();
     if (identity.number !== null && identity.number !== number) throw corrupt();
     if (!records.has(`${REQUEST_PREFIX}${identity.requestRef}`)) throw corrupt();
-    forms.push({ id: key, requestRef: identity.requestRef, number, value, state: { number, status: value.status as AttemptState['status'] } });
+    forms.push({ id: key, requestRef: identity.requestRef, number, value, state: { number, status: value.status as AttemptState['status'], value } });
   }
   const attempts = new Map<string, AttemptState[]>();
   for (const form of uniqueAttemptForms(forms)) {
@@ -222,43 +437,41 @@ function attemptsOf(records: ReadonlyMap<string, unknown>): ReadonlyMap<string, 
   return attempts;
 }
 
-/** Current in-process previews, bound to their request and attempt.
+/** Committed identity bindings of the process-held preview drafts.
 
-    A preview is delivered only for an attempt this snapshot still shows as
-    pending: retry, cancel, failure and close all drop it, and a fixed snapshot
-    never resurrects one. A preview naming a request or attempt outside this
-    boundary cannot be delivered against it either. */
-function partialsOf(records: ReadonlyMap<string, unknown>, attempts: ReadonlyMap<string, readonly AttemptState[]>, runtime: ActivityRuntime | undefined): ActivityPreview[] {
-  const pending = pendingAttempts(attempts);
+    Retention is the holding handle's own qualification — the runtime list
+    already names only drafts its process decided to keep — so this projection
+    checks the original attempt identity and the committed owner identity, not
+    dispatch liveness or request/owner lifecycle: a retained answer's draft
+    stays deliverable while its request is no longer running. A preview naming
+    a request or attempt outside this boundary cannot be delivered against it
+    either, and entries the caller carried for another scope are invisible. */
+function partialsOf(attempts: ReadonlyMap<string, readonly AttemptState[]>, runtime: ActivityRuntime | undefined, requests: readonly RequestFact[]): ActivityPreview[] {
   const partials: ActivityPreview[] = [];
+  const selected = new Map(requests.map(request => [request.view.requestRef, request]));
   for (const entry of section(runtime, 'partials')) {
     const preview = previewOf(entry);
-    if (!records.has(`${REQUEST_PREFIX}${preview.requestRef}`)) continue;
-    if (pending.get(preview.requestRef)?.has(preview.attempt) !== true) continue;
-    partials.push(preview);
+    const request = selected.get(preview.requestRef);
+    if (request === undefined) continue;
+    const last = attempts.get(preview.requestRef)?.at(-1);
+    if (last === undefined || last.number !== preview.attempt) continue;
+    if ((preview.conversationId !== null && preview.conversationId !== request.view.conversationId)
+      || (preview.turnId !== null && preview.turnId !== request.owner.turnId)) continue;
+    partials.push({
+      requestRef: preview.requestRef,
+      attempt: preview.attempt,
+      // 绑定提交身份:输出提交的 conversation/turn,而非 runtime 携带值。
+      conversationId: request.view.conversationId,
+      turnId: request.owner.turnId,
+      blocks: preview.blocks,
+    });
   }
   return partials;
 }
 
-/** The attempt numbers each request still has pending, by request reference. */
-function pendingAttempts(attempts: ReadonlyMap<string, readonly AttemptState[]>): ReadonlyMap<string, ReadonlySet<number>> {
-  const pending = new Map<string, Set<number>>();
-  for (const [requestRef, states] of attempts) {
-    for (const attempt of states) {
-      if (attempt.status !== 'pending') continue;
-      const numbers = pending.get(requestRef) ?? new Set<number>();
-      numbers.add(attempt.number);
-      pending.set(requestRef, numbers);
-    }
-  }
-  return pending;
-}
-
-/** One runtime preview: its binding is checked, its content copied verbatim.
-
-    `conversationId`/`turnId` stay null when the caller did not name them: this
-    projection publishes no per-request conversation to fall back on, and a
-    guessed identity would attribute a preview to work it does not belong to. */
+/** One runtime preview: copy the content without deriving or overriding identity.
+ * Missing identities become null and must still match the frozen owner exactly.
+ */
 function previewOf(value: unknown): ActivityPreview {
   if (!isJsonObject(value)) throw new ServiceError('invalid-input');
   const { requestRef, attempt, blocks } = value;
@@ -281,9 +494,11 @@ function namedIdentity(value: unknown): string | null {
   return value;
 }
 
-/** One request-reference section of the runtime summary; an absent section is empty. */
-function activeRequests(runtime: ActivityRuntime | undefined): ReadonlySet<string> {
-  return new Set(section(runtime, 'activeRequests') as readonly string[]);
+/** A supplied local identity section is ordinary strings, never an override. */
+function identities(runtime: ActivityRuntime | undefined, name: 'activeRequests' | 'activeToolCalls' | 'activeTurns'): ReadonlySet<string> {
+  const values = section(runtime, name);
+  if (values.some(value => typeof value !== 'string' || value === '')) throw new ServiceError('invalid-input');
+  return new Set(values as readonly string[]);
 }
 
 /** One section of the caller's summary; a missing one narrows nothing and is not an error. */

@@ -1,5 +1,7 @@
 //! conversation_observe:有界快照与原调用的持久阻塞等待。
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 
 use super::state::{self, Entry};
@@ -102,7 +104,7 @@ pub(crate) async fn run(
 
 /// 每轮模型请求前:先恢复挂起的等待,再消费已接纳的内部消息。
 pub(crate) async fn before_round(
-    session: &Session,
+    session: &Arc<Session>,
     submission: &Submission,
     record: &Value,
     target: Target<'_>,
@@ -127,7 +129,7 @@ pub(crate) async fn before_round(
 
 /// 恢复中断前已接纳的等待:接纳时已过环检测,这里只重读事实并补回执。
 async fn resume(
-    session: &Session,
+    session: &Arc<Session>,
     submission: &Submission,
     record: &Value,
     target: Target<'_>,
@@ -146,7 +148,10 @@ async fn resume(
     let caller = caller_entry(session, target)?;
     let entries = resolve_targets(session, &caller, turn, &prepared)?;
     let deadline = record["deadlineAt"].as_str();
-    let outcome = await_targets(session, submission, &entries, deadline).await?;
+    let outcome = {
+        let _activity = session.track_tool(call_record["callRef"].as_str().unwrap_or_default());
+        await_targets(session, submission, &entries, deadline).await?
+    };
     if matches!(outcome, Outcome::Stopped) {
         return Ok(());
     }

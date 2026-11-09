@@ -34,6 +34,7 @@ pub(crate) struct ContextHistory {
     pub messages: Vec<Value>,
     pub compaction: Option<Value>,
     pub until_commit: u64,
+    pub(crate) history_source: Value,
 }
 
 impl ContextHistory {
@@ -49,7 +50,7 @@ pub(super) struct HistorySnapshot {
     pub branch_id: Option<String>,
     pub head: Option<String>,
     pub until_commit: u64,
-    order: Vec<String>,
+    pub(super) order: Vec<String>,
 }
 
 struct Cursor {
@@ -218,7 +219,7 @@ fn target_for_key(key: &str) -> Target<'_> {
 
 /// 协调 ask 串行执行,request 先于自身 call 首插;前一 call 或本批 assistant
 /// 声明开始本次窗口。同 turn 的后续 ask 在本 call 之后,不能顶替旧请求。
-fn ask_request<'a>(
+pub(super) fn ask_request<'a>(
     records: &'a BTreeMap<String, Value>, order: &'a [String], call: &Value,
 ) -> Result<(&'a str, &'a Value)> {
     let call_key = format!("call:{}", call["callRef"].as_str().ok_or_else(corrupt)?);
@@ -375,11 +376,19 @@ fn prepare_context(
     if let Some(through) = through_index {
         original.retain(|message| message["index"].as_u64().is_some_and(|index| index <= through));
     }
-    drop(state);
-    snapshot.authorize(session, target, &original)?;
     let conversation_id = snapshot.records.get(&target.record_id())
         .and_then(|conversation| conversation["conversationId"].as_str())
         .ok_or_else(corrupt)?;
+    // Preserve the actual selection before any host authorization can reenter Session.
+    let history_source = json!({
+        "branchId": snapshot.branch_id,
+        "head": snapshot.head,
+        "untilCommit": snapshot.until_commit,
+        "conversationKey": target.record_id(),
+        "conversationId": conversation_id,
+    });
+    drop(state);
+    snapshot.authorize(session, target, &original)?;
     let (messages, compaction) = project_messages(&snapshot.records, &original, conversation_id)?;
     Ok(ContextHistory {
         records: snapshot.records,
@@ -388,6 +397,7 @@ fn prepare_context(
         messages,
         compaction,
         until_commit: snapshot.until_commit,
+        history_source,
     })
 }
 
@@ -438,7 +448,7 @@ fn referenced_calls(messages: &[Value]) -> Vec<(String, bool)> {
 /// model/tool 计数一起固定当时的消费边界:assistant 计数只用于定位和验证
 /// 前缀,其中尚未配对的工具声明不能导入之后才出现的 prepared/result。计数
 /// 缺失、前缀不足或结构越过边界都按损坏拒绝,不静默跳过。
-fn observed_receipts(history: &[Value], item: &Value) -> Result<Vec<Value>> {
+pub(super) fn observed_receipts(history: &[Value], item: &Value) -> Result<Vec<Value>> {
     let mut model_left = item["modelCalls"].as_u64().ok_or_else(corrupt)?;
     let mut tool_left = item["toolCalls"].as_u64().ok_or_else(corrupt)?;
     let mut receipts = Vec::new();
@@ -663,6 +673,24 @@ mod tests {
         ]
     }
 
+    fn assert_source(context: &super::ContextHistory, snapshot: &HistorySnapshot, target: Target<'_>) {
+        assert_eq!(context.history_source, json!({
+            "branchId": snapshot.branch_id, "head": snapshot.head,
+            "untilCommit": snapshot.until_commit, "conversationKey": target.record_id(),
+            "conversationId": snapshot.records[&target.record_id()]["conversationId"],
+        }));
+        assert_eq!(context.history_source.as_object().unwrap().len(), 5);
+    }
+
+    fn bounded_action(action: impl FnOnce() + Send + 'static) -> ReadAction {
+        Box::new(move || {
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || { action(); let _ = send.send(()); });
+            receive.recv_timeout(WAIT).expect("history authorization must run outside state lock");
+            worker.join().unwrap();
+        })
+    }
+
     #[tokio::test]
     async fn context_keeps_original_public_history_and_physical_order_with_one_summary() {
         let directory = tempfile::tempdir().unwrap();
@@ -675,6 +703,19 @@ mod tests {
         turn(&session, &script, "second", false).await;
         let raw = session.history().unwrap();
         let uncompressed = session.history_context(Target::Main).unwrap();
+        let snapshot = HistorySnapshot::capture(&session.lock(), &MessageQuery::default()).unwrap();
+        assert_source(&uncompressed, &snapshot, Target::Main);
+        let mut through = super::context_through(&session, Target::Main, 1).unwrap();
+        assert_source(&through, &snapshot, Target::Main);
+        assert_eq!(through.original, raw[..2]);
+        let bytes_before = std::fs::read(session.lock().journal.path()).unwrap();
+        through.history_source["conversationId"] = json!("caller mutation");
+        through.history_source["branchId"] = Value::Null;
+        assert_source(&session.history_context(Target::Main).unwrap(), &snapshot, Target::Main);
+        assert_source(&uncompressed, &snapshot, Target::Main);
+        assert_ne!(snapshot.records[RECORD_KEY]["conversationId"], "caller mutation");
+        assert_eq!(std::fs::read(session.lock().journal.path()).unwrap(), bytes_before);
+        assert!(script.0.lock().unwrap().is_empty());
         assert_eq!(uncompressed.original, raw);
         assert_eq!(uncompressed.messages, raw);
         assert!(uncompressed.compaction.is_none());
@@ -733,7 +774,7 @@ mod tests {
         let before = session.history_context(Target::Main).unwrap();
         let later = adoption(&session, "y-later", 5, Some("z-first"));
         let weak = Arc::downgrade(&session);
-        *policy.on_read.lock().unwrap() = Some(Box::new(move || commit(&weak.upgrade().unwrap(), &later)));
+        *policy.on_read.lock().unwrap() = Some(bounded_action(move || commit(&weak.upgrade().unwrap(), &later)));
         let captured = session.history_context(Target::Main).unwrap();
         assert_eq!(captured.records, before.records);
         assert_eq!(captured.order, before.order);
@@ -741,6 +782,7 @@ mod tests {
         assert_eq!(captured.messages, before.messages);
         assert_eq!(captured.compaction, before.compaction);
         assert_eq!(captured.until_commit, before.until_commit);
+        assert_eq!(captured.history_source, before.history_source);
         let latest = session.history_context(Target::Main).unwrap();
         assert_eq!(latest.original, captured.original);
         assert_eq!(latest.messages.len(), 2);
@@ -764,11 +806,13 @@ mod tests {
         let before = session.history_context(Target::Main).unwrap();
         let position = session.messages(Default::default()).unwrap();
         let weak = Arc::downgrade(&session);
-        *policy.on_read.lock().unwrap() = Some(Box::new(move || {
+        *policy.on_read.lock().unwrap() = Some(bounded_action(move || {
             let session = weak.upgrade().unwrap();
             session.rewind("switch-during-read", &point, position["branchId"].as_str().unwrap(),
                 position["head"].as_str().unwrap()).unwrap();
             commit(&session, &adoption(&session, "x-branch-b", 3, None));
+            // A recovery mirror can carry a new CID; the fixed source must retain the old one.
+            session.lock().conversation.as_mut().unwrap()["conversationId"] = json!("later-root-mirror");
         }));
         let captured = session.history_context(Target::Main).unwrap();
         assert_eq!(captured.records, before.records);
@@ -777,6 +821,7 @@ mod tests {
         assert_eq!(captured.messages, before.messages);
         assert_eq!(captured.compaction, before.compaction);
         assert_eq!(captured.until_commit, before.until_commit);
+        assert_eq!(captured.history_source, before.history_source);
         let sibling = session.history_context(Target::Main).unwrap();
         assert_eq!(sibling.original.len(), 3);
         assert_eq!(sibling.compaction.unwrap()["source"], "x-branch-b");
@@ -876,6 +921,9 @@ mod tests {
             let target = if key.starts_with("conversation:child:") { Target::Child(key) }
                 else { Target::Investigation(key) };
             let context = session.history_context(target).unwrap();
+            let snapshot = HistorySnapshot::capture(&session.lock(), &MessageQuery::default()).unwrap();
+            assert_source(&context, &snapshot, target);
+            assert_eq!(context.history_source["conversationId"], cid);
             assert_eq!(context.original, original);
             assert_eq!(context.messages, original);
             assert!(context.compaction.is_none());
@@ -1067,12 +1115,12 @@ mod ask_compaction_sources {
             define_loop_channel(LoopChannel {
                 name: "probe".into(), version: "1".into(), interval_ms: 3_600_000,
                 configurations, timeout_ms: None, max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None,
-                initial, advance, read_output: None,
+                progress: None, initial, advance, read_output: None,
             }).unwrap().into()
         } else {
             define_workflow_channel(WorkflowChannel {
                 name: "probe".into(), version: "1".into(), configurations,
-                max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None, initial, advance, read_output: None,
+                max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None, progress: None, initial, advance, read_output: None,
                 delegation: Some(define_delegation(Delegation { max_generation: 1, max_children: 2,
                     targets: vec![configuration("reader", CHILD)] }).unwrap()),
             }).unwrap().into()
@@ -1176,9 +1224,6 @@ mod ask_compaction_sources {
             let state = session.lock();
             (state.investigations.keys().next().unwrap().clone(), state.children.keys().next().unwrap().clone())
         };
-        let old_requests: BTreeMap<String, Value> = session.lock().journal.records().iter()
-            .filter(|(id, _)| id.starts_with("request:"))
-            .map(|(id, request)| (id.clone(), request.clone())).collect();
         let first = adopt(&session, Target::Investigation(&parent_key), 4, "first", None);
         script.ask_release.notify_one();
         tokio::time::timeout(WAIT, script.ask_done.notified()).await.unwrap();
@@ -1200,12 +1245,33 @@ mod ask_compaction_sources {
             assert_eq!(request["historyUntilCommit"].as_u64(), Some(seq - 1));
         }
         let before = session.history_context(Target::Child(&reader_key)).unwrap();
+        let selected = HistorySnapshot::capture(&session.lock(), &MessageQuery::default()).unwrap();
+        for target in [Target::Investigation(&parent_key), Target::Child(&reader_key)] {
+            let context = super::context(&session, target).unwrap();
+            let last = context.original.last().unwrap()["index"].as_u64().unwrap();
+            let through = super::context_through(&session, target, last).unwrap();
+            let expected = json!({"branchId": selected.branch_id, "head": selected.head,
+                "untilCommit": selected.until_commit, "conversationKey": target.record_id(),
+                "conversationId": selected.records[&target.record_id()]["conversationId"]});
+            assert_eq!(context.history_source, expected);
+            assert_eq!(through.history_source, expected);
+            assert!(through.original.iter().all(|message| message["index"].as_u64().unwrap() <= last));
+            if looped {
+                assert!(context.history_source["branchId"].is_null());
+                assert!(context.history_source["head"].is_null());
+            }
+        }
         let frozen = originals(&session);
         script.parent_release.notify_one();
         tokio::time::timeout(WAIT, script.expanded.notified()).await.unwrap();
         let second = adopt(&session, Target::Investigation(&parent_key), 8, "second", first["source"].as_str());
         assert!(second["to"].as_u64() > first["to"].as_u64());
         for (key, value) in frozen { assert_eq!(originals(&session)[&key], value); }
+        // Freeze request values at the read-only verification boundary, after the
+        // released parent has legitimately adopted its previous protocol result.
+        let old_requests: BTreeMap<String, Value> = session.lock().journal.records().iter()
+            .filter(|(id, _)| id.starts_with("request:"))
+            .map(|(id, request)| (id.clone(), request.clone())).collect();
         let raw = originals(&session);
         let bytes = std::fs::read(&path).unwrap();
         let calls = script.requests.lock().unwrap().len();

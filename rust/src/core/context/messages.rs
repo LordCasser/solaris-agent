@@ -61,15 +61,23 @@ pub(crate) fn build_generation_messages(instructions: &str, content: &str) -> Ve
 ///
 /// `history` 物理上以 0 号前缀消息开头:payload 保留它恰好一次,再按顺序
 /// 追加已提交的 turn 消息。消息正文不改写:turn 只追加,不回改早先条目。
-/// assistant 的 toolCalls 与 tool 回执的配对字段随历史进入下一请求,模型
-/// 才能把工具结果与它的调用配对;其余物理字段(index/turnId)是会话私有。
+/// assistant 显式带 responseRef 时保留完整原消息身份与正文,供冻结 payload
+/// 后续核对原来源;无引用时沿旧字段投影,但保留显式 blocks。tool 配对字段
+/// 仍随历史进入下一请求。端点 wire 的字段白名单由 adapter 负责。
 pub(crate) fn build_interactive_messages(history: &[Value]) -> Vec<Value> {
     history
         .iter()
         .map(|message| {
+            if message["role"] == "assistant" && message.get("responseRef").is_some() {
+                return message.clone();
+            }
             let mut projected = json!({"role": message["role"], "content": message["content"]});
-            if message["role"] == "assistant" && message.get("toolCalls").is_some() {
-                projected["toolCalls"] = message["toolCalls"].clone();
+            if message["role"] == "assistant" {
+                for key in ["toolCalls", "blocks"] {
+                    if let Some(value) = message.get(key) {
+                        projected[key] = value.clone();
+                    }
+                }
             } else if message["role"] == "tool" {
                 for key in ["callRef", "callId", "name", "isError"] {
                     if message.get(key).is_some() {
@@ -142,5 +150,104 @@ mod tests {
         assert_eq!(payload[1]["callId"], "call_0");
         assert_eq!(payload[1]["isError"], false);
         assert!(payload[0].get("index").is_none() && payload[1].get("index").is_none());
+    }
+}
+
+#[cfg(test)]
+mod frozen_history_tests {
+    use super::{build_interactive_messages, project_history};
+    use crate::core::context::source_messages;
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    fn referenced() -> Value {
+        json!({"role":"assistant","content":"答🙂","index":7,"turnId":"old-turn",
+            "requestId":"old-input","createdAt":"original-time","responseRef":"original-request",
+            "blocks":[{"type":"reasoning","text":"first"},{"type":"text","text":"答"},
+                {"type":"reasoning","text":""},{"type":"text","text":"🙂"},
+                {"type":"reasoning","text":"last"}],
+            "toolCalls":[{"callRef":"call:old-turn:0","id":"provider-0","name":"fetch","arguments":"{}"}],
+            "callRef":"call:old-turn:0","future":{"false":false,"null":null,"list":[0,"x",false,null],
+                "business":{"role":"assistant","responseRef":"opaque","blocks":false}}})
+    }
+
+    #[test]
+    fn explicit_reference_preserves_the_exact_original_json() {
+        let original = referenced();
+        assert_eq!(build_interactive_messages(&[original.clone()]), vec![original]);
+        // Context copies the explicit field; canonical validation belongs to Session/codec.
+        let explicit_null = json!({"role":"assistant","responseRef":null,"index":3,"content":"x","blocks":[]});
+        assert_eq!(build_interactive_messages(&[explicit_null.clone()]), vec![explicit_null]);
+    }
+
+    #[test]
+    fn returned_values_and_history_are_independent_in_both_directions() {
+        let mut history = vec![referenced()];
+        let frozen = build_interactive_messages(&history);
+        let mut next = build_interactive_messages(&history);
+        next[0]["blocks"][0]["text"] = json!("caller changed");
+        next[0]["future"]["list"][0] = json!(99);
+        next[0]["toolCalls"][0]["callRef"] = json!("caller-call");
+        assert_eq!(history[0], referenced());
+        assert_eq!(frozen[0], referenced());
+        history[0]["blocks"][1]["text"] = json!("history changed");
+        history[0]["future"]["list"][1] = Value::Null;
+        assert_eq!(frozen[0], referenced());
+        assert_eq!(next[0]["blocks"][1]["text"], "答");
+    }
+
+    #[test]
+    fn unreferenced_blocks_keep_empty_values_and_legacy_shape() {
+        let mut history = vec![
+            json!({"role":"assistant","content":"","index":1,"blocks":[]}),
+            json!({"role":"assistant","content":"x","turnId":"t","blocks":[{"type":"reasoning","text":""},{"type":"text","text":"x"}],"toolCalls":[]}),
+            json!({"role":"assistant","content":"legacy","index":3,"future":false}),
+        ];
+        let mut projected = build_interactive_messages(&history);
+        assert_eq!(projected, vec![
+            json!({"role":"assistant","content":"","blocks":[]}),
+            json!({"role":"assistant","content":"x","blocks":[{"type":"reasoning","text":""},{"type":"text","text":"x"}],"toolCalls":[]}),
+            json!({"role":"assistant","content":"legacy"}),
+        ]);
+        projected[1]["blocks"][0]["text"] = json!("changed");
+        assert_eq!(history[1]["blocks"][0]["text"], "");
+        history[1]["blocks"][1]["text"] = json!("changed history");
+        assert_eq!(projected[1]["blocks"][1]["text"], "x");
+    }
+
+    #[test]
+    fn other_roles_keep_the_existing_projection_and_opaque_content() {
+        let business = json!({"role":"assistant","responseRef":"business-only","blocks":false});
+        let history = vec![
+            json!({"role":"system","content":"prefix","index":0,"blocks":[],"responseRef":"ignored"}),
+            json!({"role":"user","content":business,"index":1,"blocks":[],"responseRef":"ignored"}),
+            json!({"role":"tool","content":"receipt","index":8,"turnId":"old-turn","callRef":"call:old-turn:0","callId":"provider-0","name":"fetch","isError":false,"blocks":[],"future":null}),
+        ];
+        assert_eq!(build_interactive_messages(&history), vec![
+            json!({"role":"system","content":"prefix"}),
+            json!({"role":"user","content":business}),
+            json!({"role":"tool","content":"receipt","callRef":"call:old-turn:0","callId":"provider-0","name":"fetch","isError":false}),
+        ]);
+    }
+
+    #[test]
+    fn original_source_matching_uses_full_metadata_on_the_original_cid_path() {
+        let original = vec![json!({"role":"system","content":"prefix","index":0}), referenced()];
+        let records = BTreeMap::from([
+            ("message:original-cid:0".into(), original[0].clone()),
+            ("message:original-cid:7".into(), original[1].clone()),
+            ("message:other-cid:7".into(), json!({"role":"assistant","index":7,"content":"other lifecycle"})),
+        ]);
+        let selected = project_history(&records, &json!({"conversationId":"original-cid","messageCount":8})).unwrap();
+        assert_eq!(selected, original);
+        let frozen = build_interactive_messages(&selected);
+        assert_eq!(source_messages(&records, &original, &frozen, "original-cid").unwrap(), original);
+        for field in ["index", "turnId", "requestId", "createdAt", "responseRef", "blocks", "future", "toolCalls", "callRef"] {
+            let mut changed = frozen.clone();
+            changed[1][field] = json!("different");
+            let error = source_messages(&records, &original, &changed, "original-cid").unwrap_err();
+            assert_eq!((error.code.as_str(), error.status), ("corrupt-session", 503), "{field}");
+        }
+        assert_eq!(original[1], referenced());
     }
 }

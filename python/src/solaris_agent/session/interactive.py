@@ -14,6 +14,7 @@ from ..core.tool import receipt
 from ..errors import ServiceError
 from ..records import checkpoint
 from ..util.ids import new_ref
+from ..util.json_copy import clone
 from ..util.time import deadline_after, expired, now, parse
 from . import steer
 from .status import OPEN_TURNS
@@ -120,10 +121,13 @@ def stage_admission(session, request_id, content, active) -> tuple[list, dict]:
     return batch, record
 
 
-def stage_message(session, batch, role, content, turn_id) -> None:
+def stage_message(session, batch, role, content, turn_id, *, response=None) -> None:
     """Stage one message append plus the conversation count bump."""
-    append_messages(batch, session.conversation,
-                    [{"role": role, "content": content, "turnId": turn_id}])
+    message = {"role": role, "content": content, "turnId": turn_id}
+    if response is not None:
+        message.update(blocks=clone(response["blocks"]),
+                       responseRef=response["responseRef"])
+    append_messages(batch, session.conversation, [message])
 
 
 def _route_conversation(session, change_id, value) -> None:
@@ -263,7 +267,8 @@ def defer_completion(session, record, extra) -> None:
 
 
 def close_turn(session, submission, turn, status, *, output=None, code=None,
-               assistant_text=None, extra=None, interrupted=False) -> bool:
+               assistant_text=None, extra=None, interrupted=False,
+               _response=None) -> bool:
     """Commit one turn terminal with its message and queue effects in a batch.
 
     The turn owns the terminal; its bound input keeps only the delivery state
@@ -306,6 +311,12 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
             return False
         if terminal["status"] != "completed":
             extra = None
+    response = None
+    if (terminal["status"] == "completed" and _response is not None
+            and _response.get("responseRef") is not None):
+        # Only this plain caller's adopted result survives the final gates.
+        response = _response
+        terminal = {**terminal, "responseRef": response["responseRef"]}
     batch = [{"id": "turn:" + terminal["turnId"], "value": terminal}]
     if extra:
         batch.extend(extra)
@@ -320,7 +331,7 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
                                              cause)
     if assistant_text is not None:
         stage_message(session, batch, "assistant", assistant_text,
-                      terminal["turnId"])
+                      terminal["turnId"], response=response)
     owner = session._inputs[current["requestId"]]
     steer.stage_fallback(session, batch, owner)
     session.append(batch, point_kind="interactive-turn")

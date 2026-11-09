@@ -84,7 +84,7 @@ export function materialize(value: unknown, artifactsDir: string): string {
 }
 
 /** Read one artifact's bytes back, verifying its content address. */
-function artifactBytes(artifactsDir: string, artifactRef: string): Buffer {
+export function artifactBytes(artifactsDir: string, artifactRef: string): Buffer {
   if (!ARTIFACT_REF.test(artifactRef)) throw notFound();
   let data: Buffer;
   try {

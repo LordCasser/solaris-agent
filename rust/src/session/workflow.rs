@@ -5,6 +5,7 @@
 //! 上写哪些事实。检查点是恢复锚:失败或停止把活动调查与未配对调用同批闭合,
 //! 输入本身只按它自己的终态收尾。
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -19,7 +20,7 @@ use super::CancelScope;
 use crate::core::conversation::{append_messages, closed_turn, read_messages};
 use crate::core::surface::submission_view;
 use crate::core::tool::stage_open_closures;
-use crate::definitions::Channel;
+use crate::definitions::{Channel, WorkflowChannel};
 use crate::errors::{Error, Result};
 use crate::records::checkpoint;
 use crate::session::Target;
@@ -29,7 +30,7 @@ use crate::util::now;
 ///
 /// `initial` 把正文解析成流程状态;解析失败按无效输入拒绝接纳。
 pub(crate) fn admission(
-    state: &SessionState,
+    admitted_seq: u64,
     channel: &Channel,
     request_id: &str,
     content: &str,
@@ -44,17 +45,29 @@ pub(crate) fn admission(
         "content": content,
         "status": "accepted",
         "acceptedAt": now(),
-        "admittedSeq": state.order.len() as u64 + 1,
+        "admittedSeq": admitted_seq,
     });
     record["branchId"] = json!(branch_id);
     let changes = vec![
         change(input_id(request_id), record.clone()),
         change(
             checkpoint::WORKFLOW_KEY.to_owned(),
-            checkpoint::initial_record(parsed, None, None),
+            evaluate_progress(&workflow, checkpoint::initial_record(parsed, None, None))?,
         ),
     ];
     Ok((changes, record))
+}
+
+/// initial/显式 save 共用的同步业务投影:调用方不持 Session 锁或 invocation gate。
+/// Error 保留宿主稳定语义;仅 progress 的 panic 映射 invalid-progress。
+pub(crate) fn evaluate_progress(flow: &WorkflowChannel, mut value: Value) -> Result<Value> {
+    if let Some(progress) = &flow.progress {
+        let view = checkpoint::callback_view(&value);
+        let projected = catch_unwind(AssertUnwindSafe(|| progress(&view)))
+            .map_err(|_| Error::new("invalid-progress", 400))??;
+        value["progress"] = projected;
+    }
+    Ok(value)
 }
 
 /// 同批闭合活动调查及其未配对调用,并登记失败条目。

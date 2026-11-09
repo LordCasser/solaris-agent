@@ -182,6 +182,7 @@ fn channel(advance: Advance, read_output: Option<ValidateOutput>) -> Channel {
         max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
+        progress: None,
         initial: initial(),
         advance,
         read_output,
@@ -205,6 +206,7 @@ fn bare_channel(advance: Advance) -> Channel {
         max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
+        progress: None,
         initial: initial(),
         advance,
         read_output: None,
@@ -596,9 +598,63 @@ async fn request_samples_directly_without_tools() {
     let final_checkpoint = records(data_dir.path(), &session, "workflow")
         .pop()
         .unwrap();
+    let path = data_dir
+        .path()
+        .join("flow")
+        .join(format!("{}.jsonl", session.session_id()));
+    let rows: Vec<Value> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let row = rows
+        .iter()
+        .find(|row| {
+            row["changes"].as_array().unwrap().iter().any(|change| {
+                change["id"].as_str().unwrap().starts_with("attempt:")
+                    && change["value"]["status"] == "succeeded"
+            })
+        })
+        .unwrap();
+    let changes = row["changes"].as_array().unwrap();
+    let attempt = changes
+        .iter()
+        .find(|change| change["id"].as_str().unwrap().starts_with("attempt:"))
+        .unwrap();
+    let reference = attempt["value"]["responseRef"].as_str().unwrap();
+    let request_id = format!("request:{reference}");
+    let request = changes
+        .iter()
+        .find(|change| change["id"] == request_id)
+        .unwrap();
     assert_eq!(
-        final_checkpoint["requests"],
-        json!({"q1": {"status": "completed", "text": "direct"}})
+        request["value"]["result"],
+        json!({"blocks":[{"type":"text","text":"direct"}],"stop":"stop"})
+    );
+    assert!(!reference.is_empty());
+    // 同一成功批里的检查点只登记实际采样引用,正文留在 request:<ref>。
+    let committed = &changes
+        .iter()
+        .find(|change| change["id"] == "workflow")
+        .unwrap()["value"]["requests"]["q1"];
+    assert_eq!(committed["status"], "completed");
+    assert_eq!(committed["responseRef"], reference);
+    assert!(committed.get("text").is_none());
+    assert_eq!(*committed, final_checkpoint["requests"]["q1"]);
+    // 逻辑读取按该引用取回完整原正文。
+    assert_eq!(session.response(reference).unwrap()["text"], "direct");
+    let business: BTreeSet<_> = changes
+        .iter()
+        .map(|change| change["id"].as_str().unwrap())
+        .filter(|id| *id != "current" && !id.starts_with("node:") && !id.starts_with("branch:"))
+        .collect();
+    assert_eq!(
+        business,
+        BTreeSet::from([
+            request_id.as_str(),
+            attempt["id"].as_str().unwrap(),
+            "workflow"
+        ])
     );
 }
 
@@ -1152,6 +1208,7 @@ fn workflow_channel_declaration_validation() {
         max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
+        progress: None,
         initial: initial(),
         advance: Arc::clone(&advance),
         read_output: None,

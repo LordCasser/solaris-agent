@@ -39,7 +39,11 @@ async def run_tool(carrier, record, call) -> None:
                 return
             if call["name"] != "conversation_observe":
                 receipt.open_running(carrier, call, record, prepared)
-        value = await _dispatch(session, carrier, record, call, prepared, staged)
+        dispatch.check_execution(carrier)
+        if session._closing or session.input_settled(record["requestId"]):
+            return
+        with carrier.track_tool(call["callRef"]):
+            value = await _dispatch(session, carrier, record, call, prepared, staged)
     except ServiceError as error:
         if error.code in _PASSTHROUGH:
             raise

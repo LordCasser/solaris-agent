@@ -136,6 +136,7 @@ fn flow(advance: Advance) -> Channel {
             end: Some(json!({"type": "object"})),
             ..Default::default()
         }],
+        progress: None,
         initial: Arc::new(|content| Ok(json!({"body": content}))),
         advance,
         max_model_calls: None,

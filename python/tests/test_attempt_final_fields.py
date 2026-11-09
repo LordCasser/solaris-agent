@@ -72,6 +72,7 @@ def snapshot(record) -> dict:
     attempt = {"requestRef": REF, **record}
     return {
         "session": {"sessionId": "s1", "channel": "ch"},
+        "input:r1": {"requestId": "r1", "status": "completed"},
         "request:" + REF: {"requestRef": REF, "origin": "generation",
                            "purpose": "answer", "model": "a/m",
                            "owner": {"submissionId": "r1"}},

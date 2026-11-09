@@ -213,12 +213,32 @@ async fn a_held_answer_and_steer_share_the_original_turn_and_result() {
         texts,
         ["original question", "new instruction", "shared answer"]
     );
-    for (id, frozen) in &before {
-        if id.starts_with("request:") {
-            assert_eq!(
-                &committed[id], frozen,
-                "old frozen request remains unchanged"
-            );
+    for (request_id, frozen) in &before {
+        if request_id.starts_with("request:") {
+            assert!(frozen.get("result").is_none(), "the first request was frozen while pending");
+            let mut committed_request = committed[request_id].clone();
+            let adopted_result = committed_request.as_object_mut().unwrap().remove("result").unwrap();
+            assert_eq!(&committed_request, frozen, "frozen request metadata remains unchanged");
+            assert_eq!(adopted_result, json!({"stop":"stop","blocks":[{"type":"text","text":"stale candidate"}]}));
+            let request_ref = request_id.strip_prefix("request:").unwrap();
+            let attempt_id = format!("attempt:{request_ref}:1");
+            assert_eq!(committed[&attempt_id]["number"], 1);
+            assert_eq!(committed[&attempt_id]["status"], "succeeded");
+            assert_eq!(committed[&attempt_id]["stop"], "stop");
+            assert_eq!(committed[&attempt_id]["responseRef"], request_ref);
+            assert!(committed_rows.iter().any(|row| {
+                let changes = row["changes"].as_array().unwrap();
+                changes.iter().any(|change| {
+                    change["id"].as_str() == Some(request_id.as_str())
+                        && change["value"]["result"] == adopted_result
+                }) && changes.iter().any(|change| {
+                    change["id"].as_str() == Some(attempt_id.as_str())
+                        && change["value"]["number"] == 1
+                        && change["value"]["status"] == "succeeded"
+                        && change["value"]["stop"] == "stop"
+                        && change["value"]["responseRef"] == request_ref
+                })
+            }), "adopted request result and succeeded attempt share a revision batch");
         }
     }
     assert!(

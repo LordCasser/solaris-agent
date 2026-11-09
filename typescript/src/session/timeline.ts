@@ -392,7 +392,7 @@ function fork(session: Session, index: TimelineIndex, current: CurrentMarker, po
     branch: { branchId, head: point.nodeId },
     commitSeq: session.journal.seq + 1,
   };
-  session.journal.append([
+  session.commitChanges([
     { id: `${BRANCH_PREFIX}${current.branchId}`, value: freeze(old) },
     { id: `${BRANCH_PREFIX}${branchId}`, value: newBranch(branchId, point.nodeId, point.nodeId, receipt.commitSeq) },
     { id: CURRENT_KEY, value: newCurrent(branchId, point.nodeId) },

@@ -107,9 +107,42 @@ test('a second turn reuses the committed main-conversation history', async t => 
   ]);
   const turn = turnOf(lines, 'r1');
   assert.equal(turn.status, 'completed');
-  assert.equal(turn.output, 'answer:hello');
   assert.equal(typeof turn.turnId, 'string');
-  assert.deepEqual(entries(lines, 'request:').map(change => (change.value.messages as unknown[]).length), [2, 4]);
+  assert.equal(typeof turn.responseRef, 'string');
+  assert.equal(Object.hasOwn(turn, 'output'), false);
+  const logicalTurn = session.journal.records.get(`turn:${turn.turnId}`) as Record<string, unknown>;
+  assert.equal(logicalTurn.output, 'answer:hello');
+  assert.equal(session.response(turn.responseRef as string).text, logicalTurn.output);
+  const requests = [...session.journal.records.keys()].filter(id => id.startsWith('request:'));
+  assert.equal(requests.length, 2);
+  assert.ok(requests.includes(`request:${turn.responseRef}`));
+  assert.equal(entries(lines, 'request:').length, 4);
+  for (const [index, id] of requests.entries()) {
+    const ref = id.slice('request:'.length);
+    const physical = values(lines, id);
+    assert.equal(physical.length, 2);
+    assert.deepEqual(physical.map(request => (request.messages as unknown[]).length), [2 + index * 2, 2 + index * 2]);
+    assert.equal(Object.hasOwn(physical[0], 'result'), false);
+    assert.ok(Object.hasOwn(physical[1], 'result'));
+    const { result: physicalResult, ...physicalMetadata } = physical[1];
+    assert.ok(physicalResult !== undefined);
+    assert.deepEqual(physicalMetadata, physical[0]);
+    const revisions = session.journal.versions(id);
+    assert.equal(revisions.length, 2);
+    const original = revisions[0].value as Record<string, unknown>;
+    const { result, ...metadata } = revisions[1].value as Record<string, unknown>;
+    assert.equal(Object.hasOwn(original, 'result'), false);
+    assert.ok(result !== undefined);
+    assert.deepEqual(metadata, original);
+    assert.deepEqual(metadata.messages, original.messages);
+    const batch = lines.find(line => line.changes.some(change => change.id === id && Object.hasOwn(change.value, 'result')));
+    assert.ok(batch !== undefined);
+    assert.equal(batch.seq, revisions[1].commitSeq);
+    const succeeded = batch.changes.filter(change => change.id.startsWith('attempt:') && change.value.status === 'succeeded');
+    assert.equal(succeeded.length, 1);
+    assert.equal(succeeded[0].value.responseRef, ref);
+    assert.ok(succeeded[0].id.startsWith(`attempt:${ref}:`));
+  }
 });
 
 test('inputs arriving during a turn queue FIFO and start automatically after it', async t => {

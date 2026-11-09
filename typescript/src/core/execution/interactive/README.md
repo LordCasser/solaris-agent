@@ -6,6 +6,8 @@ interactive 是四类执行策略之一：把一项已纳入的输入推进成�
 
 位于 [execution](../README.md) 之下、[conversation](../../conversation/README.md) 与 [model](../../model/README.md) 之上：历史事实由 conversation 拥有，模型请求与 attempt 由 model 拥有，工具动作、证据与回执由 tool 拥有，mutable 状态与写入由 [session](../../../session/README.md) 拥有。策略通过 `TurnContext` 这个结构化端口取得它需要的提交能力（`persistRequest`/`recordAttempt`/`stopUnknown`/`settle`，F5 增加工具链 `toolChain` 与模型可见 `tools`），因此 core 不反向导入 session，也不自行追加 Journal。停止优先由提交边界的守卫保证：cancel 先提交时，迟到结果或校验失败只能做有限收尾，工具批次的提交与终态同样被守卫拦下；`recordAttempt` 返回是否写入，turn 已收尾时执行层跳过派发，弃流的 attempt 经 `stopUnknown` 收尾为 `stop-unknown`。
 
+本模块通过 `TurnContext.attemptObservation(ref, number)` 将原 answer 或 summary 本次编号的 Session-owned 观测句柄传给 model；停止不再依赖局部返回值或 cause 把观测交回，终态原批由 Session 从快照合并，append 成功后才封存，停止汇总仍限定 canonical input。
+
 与 generation 的差别是本模块不重建 system 消息：前缀在 conversation 中只有物理一份，`buildInteractiveMessages` 只做直线投影，不重复前缀。interactive 没有 `readOutput` 回调——文本回答的正文即 turn output；工具启用时 `end` 的校验后参数对象也是合法的 turn output（不再复制为 assistant 正文）。
 
 ## 当前能力
@@ -13,9 +15,9 @@ interactive 是四类执行策略之一：把一项已纳入的输入推进成�
 `runTurn(context, signal)` 的推进循环（F4 + F5）。attempt 终态只表达这次调用的协议/结构有效性，本层的完成合同与派发判断只决定 turn 终态，不改写已经收到结果的 attempt：
 
 1. execute 三态授权一次（拒绝 → failed/`forbidden`，不明 → blocked/`authorization-unavailable`）。
-2. 一次 `readContext` 固定并授权原始历史与已采用摘要投影,冻结消息和工具 schema 为 answer。按共享 compaction 的 `B=contextTokens-maxOutputTokens` 检查输入;达到预算时从同快照 records 派生闭合 step 并阻塞摘要,采用前重新检查原来源 read,替换仍须严格 `<B`。无合法范围或候选失败保持 context-budget,停止不采用迟到摘要。随后沿原凭证/期限检查登记 `pending` answer attempt（返回 false 即 turn 已收尾,不派发）并执行一次有界 attempt,终态保留原 startedAt。
-3. 结果无 toolCalls：先记 succeeded attempt（结果就是这次调用的事实、带它的观测），再跑 no-tool 完成校验（截断 → `truncated-output`，stop 非 `stop` → 意外工具调用），通过后以文本为 output/answer 收尾。
-4. 结果携带 toolCalls：先记 succeeded attempt，再交 [tool/batch](../../tool/README.md) `runToolBatch`——派发前从该主 conversation 原 turn 的持久 call 身份派生已用 `maxToolCalls`，已接纳的系统、非法、拒绝与未派发位置均计入，同 callRef 的 running/terminal 修订只计一次；批次结束即回到第 2 步（下一请求携带配对回执），恢复续等不归零；`end` 单独成批以参数对象收尾 turn；`tool-limit`/授权不明等由工具链 settle。
+2. 一次 `readContext` 固定并授权原始历史与已采用摘要投影,冻结消息和工具 schema 为 answer，并在原 `persistRequest` 首批前独立复制 History 的 `historySource:{branchId,head,untilCommit,conversationKey,conversationId}`。来源采用实际准备快照，不读取回调后的 current 或镜像，不进入 wire 或预算估值。按共享 compaction 的 `B=contextTokens-maxOutputTokens` 检查输入;达到预算时从同快照 records 派生闭合 step 并阻塞摘要,采用前重新检查原来源 read,替换仍须严格 `<B`。无合法范围或候选失败保持 context-budget,停止不采用迟到摘要。随后沿原凭证/期限检查登记 `pending` answer attempt（返回 false 即 turn 已收尾,不派发）并执行一次有界 attempt,终态保留原 startedAt。
+3. 结果无 toolCalls：先记 succeeded attempt（结果就是这次调用的事实、带它的观测），再跑 no-tool 完成校验（截断 → `truncated-output`，stop 非 `stop` → 意外工具调用），通过原完成门后以文本为 output/answer 收尾。仅实际 `DispatchResult.responseRef` 存在时，附独立完整有序 blocks 与 ref 的内部 `TurnOutcome.response` 交 Session；完成门延后则丢弃本次候选，下一轮重新派发，不查询最新请求或按正文推断引用。
+4. 结果携带 toolCalls：先记 succeeded attempt，再将实际 `DispatchResult`（含仅采用后交付的 responseRef）传给 [tool/batch](../../tool/README.md) `runToolBatch`，由共享声明生产者保存原 text 与完整 blocks；无引用迟到结果仍沿原空正文配对——派发前从该主 conversation 原 turn 的持久 call 身份派生已用 `maxToolCalls`，已接纳的系统、非法、拒绝与未派发位置均计入，同 callRef 的 running/terminal 修订只计一次；批次结束即回到第 2 步（下一请求携带配对回执），恢复续等不归零；`end` 单独成批以参数对象收尾 turn；`tool-limit`/授权不明等由工具链 settle。
 5. 失败按 deadline、ModelError、ServiceError 分类；取消弃流经 `stopUnknown` 收尾为 failed/`stop-unknown`；未知异常继续上抛，由 session 的驱动壳先落盘再内存兜底（`internal-error`）。无工具 channel（`tools` 为空）收到工具调用即 `unexpected-tool-call`（attempt 仍是 succeeded：能否派发是本层的判断），保持 F4 语义。
 
 S6 恢复验收补齐了原有主 turn 驱动在重启时把内存工具计数初始化为0的缺口；计数现在只从既有调用事实派生，不新增持久计数或第二执行所有者。该缺口并非并行分组引入。

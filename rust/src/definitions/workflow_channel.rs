@@ -19,6 +19,8 @@ use crate::errors::{Error, Result};
 
 /// `initial` 回调:把已接纳正文解析成流程状态;失败即 `invalid-input`。
 pub type Initial = Arc<dyn Fn(&str) -> Result<Value> + Send + Sync>;
+/// 同步业务进度投影声明;装配不求值。initial 与显式 save 均已接入原 checkpoint 批。
+pub type Progress = Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>;
 /// `advance` 回调:收当前检查点副本与本次调用的上下文,推进一个阶段。
 ///
 /// 阶段进度只经上下文的 `save`/`finish` 提交;返回值不携带业务结果。
@@ -67,6 +69,8 @@ pub struct WorkflowChannel {
     /// 一个普通工具批的并发上限;缺省时有效值为 1。
     pub max_concurrent_tools: Option<u64>,
     pub initial: Initial,
+    /// 可选同步业务投影;`None` 表示未声明,不在装配时调用。
+    pub progress: Option<Progress>,
     pub advance: Advance,
     pub read_output: Option<ValidateOutput>,
     /// 委派声明;与 interactive 的 `delegation` 同形、同一套校验规则。
@@ -99,6 +103,7 @@ impl std::fmt::Debug for WorkflowChannel {
             .field("configurations", &self.configurations)
             .field("max_concurrent_tools", &self.max_concurrent_tools)
             .field("delegation", &self.delegation)
+            .field("progress", &self.progress.is_some())
             .field("read_output", &self.read_output.is_some())
             .finish_non_exhaustive()
     }
@@ -217,6 +222,7 @@ mod tests {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            progress: None,
             initial: initial(),
             advance: advance(),
             read_output: None,

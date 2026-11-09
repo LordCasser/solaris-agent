@@ -145,6 +145,7 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
     ...(origin.child === undefined ? {} : { parent: origin.child.record.parent }),
   });
   const frozen = buildRequest(target.source.configuration, target.source.model, messages, attribution);
+  frozen.record.historySource = structuredClone(prepared.historySource);
   frozen.record.historyUntilCommit = prepared.untilCommit;
   caller.qualify?.();
   state.commit([{ id: `request:${frozen.ref}`, value: frozen.record }]);
@@ -159,7 +160,7 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
     result = await runAttempt(state.port.protocol, target.source.provider, frozen.record, secret, {
       signal: caller.signal ?? state.port.signalFor(caller.requestId),
       deadlineAt: caller.deadlineAt,
-    });
+    }, state.port.attemptObservation?.(frozen.ref, pending.number));
   } catch (error) {
     const code = attemptFailure(error);
     const terminal = failedAttempt(code, pending.startedAt, error);

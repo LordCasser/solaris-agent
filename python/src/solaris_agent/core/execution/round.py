@@ -1,5 +1,7 @@
 """One frozen model round shared by the main turn and workflow investigations."""
 
+import asyncio
+
 from ..context import build_interactive_messages
 from ..model import (build_request, exceeds_context, failed_attempt, run_attempt,
                      succeeded_attempt)
@@ -23,6 +25,7 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
     attempt = None
     try:
         check_execution(carrier)
+        conversation_key = carrier.conversation["key"]
         history = carrier._history_context()
         messages = build_interactive_messages(history.messages)
         origin, owner = request_attribution(carrier.channel.kind, record,
@@ -30,6 +33,16 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         request_ref, request = build_request(source, entry, messages, specs,
                                              origin=origin, purpose="answer",
                                              owner=owner)
+        # History captured this basis before its read authorization callbacks.
+        # Neither request birth nor the carrier's latest mirror is that bound.
+        request["historySource"] = {
+            "branchId": history.snapshot.branch_id,
+            "head": history.snapshot.head,
+            "untilCommit": history.snapshot.until_commit,
+            "conversationKey": conversation_key,
+            "conversationId": history.snapshot.records[conversation_key][
+                "conversationId"],
+        }
         carrier.append([{"id": "request:" + request_ref, "value": request}])
         carrier.check("execute")
         secret = resolve_secret(carrier.provider, carrier)
@@ -49,22 +62,35 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         check_execution(carrier)
         result = await run_attempt(
             carrier.protocol, carrier.provider, request, secret,
-            record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None))
+            record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
+            observation=carrier.observe_attempt(
+                record["requestId"], request_ref, attempt["number"]))
         adopted = carrier.record_attempt(
             record["requestId"], request_ref,
             succeeded_attempt(result, started_at(attempt)))
-        if not adopted and getattr(carrier, "qualify", None) is not None:
-            return False
-        return await handle(result)
+        if not adopted:
+            if getattr(carrier, "session", carrier)._closing:
+                raise asyncio.CancelledError
+            if getattr(carrier, "qualify", None) is not None:
+                return False
+        handed_result = {key: value for key, value in result.items()
+                         if key != "responseRef"}
+        if adopted:
+            handed_result["responseRef"] = request_ref
+        return await handle(handed_result)
     except TimeoutError as error:
-        carrier.record_attempt(record["requestId"], request_ref,
-                               failed_attempt("deadline", started_at(attempt), error))
+        if not carrier.record_attempt(
+                record["requestId"], request_ref,
+                failed_attempt("deadline", started_at(attempt), error)):
+            return False
         fail("deadline")
         return False
     except ModelError as error:
         if request_ref is not None:
-            carrier.record_attempt(record["requestId"], request_ref,
-                                   failed_attempt(error.code, started_at(attempt), error))
+            if not carrier.record_attempt(
+                    record["requestId"], request_ref,
+                    failed_attempt(error.code, started_at(attempt), error)):
+                return False
         fail(error.code)
         return False
     except ServiceError as error:

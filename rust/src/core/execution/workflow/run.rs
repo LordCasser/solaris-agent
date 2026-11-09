@@ -12,9 +12,9 @@ use serde_json::Value;
 use super::context::{WorkflowContext, invalid};
 use super::invocation::{CloseGuard, ClosingAdvance};
 use crate::errors::{Error, Result};
+use crate::records::checkpoint;
 use crate::session::deadline_of;
 use crate::session::{Session, Submission};
-use crate::util::clone;
 use crate::util::{expired, remaining};
 
 /// 驱动一条已接纳 workflow 输入,直到终态或停止。
@@ -35,7 +35,7 @@ pub(crate) async fn run_workflow(
         let _close = CloseGuard(Arc::clone(&context.invocation));
         // Construct only after the guard exists: advance can panic synchronously.
         let mut advance = ClosingAdvance {
-            future: (channel.advance)(clone(&workflow), context.clone()),
+            future: (channel.advance)(checkpoint::callback_view(&workflow), context.clone()),
             invocation: Arc::clone(&context.invocation),
         };
         let deadline = deadline_of(record);

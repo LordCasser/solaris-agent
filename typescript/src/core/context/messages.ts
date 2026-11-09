@@ -1,7 +1,8 @@
 /** Generation model input assembly: packaged fence asset plus declared instructions. */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ModelMessage } from '../../llm/types.js';
+import type { ContentBlock, ModelMessage } from '../../llm/types.js';
+import { clone } from '../../util/json.js';
 
 const FOUNDATION = join(import.meta.dirname, '..', 'prompts', 'foundation');
 
@@ -29,16 +30,29 @@ export function buildGenerationMessages(instructions: string, content: string): 
 export type HistoryMessage = {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  /** Raw historical value; Session/codec own model-content validity. */
+  blocks?: unknown;
+  responseRef?: string;
+  index?: number;
+  turnId?: string;
+  requestId?: string;
+  createdAt?: string;
   toolCalls?: { callRef: string; id: string; name: string; arguments: string }[];
   callRef?: string;
 };
 
-/** Project one stored message; a receipt carries its provider call identity. */
+/** Preserve referenced assistants' source identity; receipts use provider ids. */
 function historyMessage(message: HistoryMessage, providerIds: ReadonlyMap<string, string>): ModelMessage {
   if (message.role === 'assistant') {
-    if (message.toolCalls === undefined) return { role: 'assistant', content: message.content };
-    const toolCalls = message.toolCalls.map(entry => ({ id: entry.id, name: entry.name, arguments: entry.arguments }));
-    return { role: 'assistant', content: message.content, toolCalls };
+    // Session/codec own reference validity. Keep the whole original JSON message
+    // for logical freezing; the adapter alone selects fields for endpoint wire.
+    if (message.responseRef !== undefined) return clone(message) as ModelMessage;
+    const projected: ModelMessage = { role: 'assistant', content: message.content };
+    if (message.toolCalls !== undefined) {
+      projected.toolCalls = message.toolCalls.map(entry => ({ id: entry.id, name: entry.name, arguments: entry.arguments }));
+    }
+    if ('blocks' in message) projected.blocks = clone(message.blocks) as ContentBlock[];
+    return projected;
   }
   if (message.role === 'tool') {
     const callRef = message.callRef ?? '';
@@ -53,8 +67,10 @@ function historyMessage(message: HistoryMessage, providerIds: ReadonlyMap<string
  * The conversation's physical history already begins with its private
  * initialization prefix (guard fence plus declared instructions), so the
  * linear projection is the whole history: the prefix is never rebuilt or
- * prepended a second time. Assistant tool-call messages and their paired
- * receipts keep the provider's own call identity so the wire pairing holds.
+ * prepended a second time. Explicit assistant response references keep their
+ * complete original JSON identity and blocks in independent logical messages.
+ * Assistant tool-call messages and their paired receipts keep the provider's
+ * own call identity so the wire pairing holds.
  */
 export function buildInteractiveMessages(history: readonly HistoryMessage[]): ModelMessage[] {
   const providerIds = new Map<string, string>();

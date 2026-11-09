@@ -35,6 +35,7 @@ class ConversationRun:
         self.principal = carrier.principal
         self._calls = carrier._calls
         self.apply_batch = carrier.apply_batch
+        self.track_tool = carrier.track_tool
 
     @property
     def conversation(self):
@@ -65,6 +66,10 @@ class ConversationRun:
     def record_attempt(self, request_id, reference, attempt):
         self.qualify()
         return self._carrier.record_attempt(request_id, reference, attempt)
+
+    def observe_attempt(self, request_id, reference, number):
+        self.qualify()
+        return self._carrier.observe_attempt(request_id, reference, number)
 
     def _history_context(self):
         try:

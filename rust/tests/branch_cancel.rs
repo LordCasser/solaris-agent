@@ -474,6 +474,7 @@ async fn workflow_cancellation_uses_own_inputs_and_nonbranch_kinds_keep_default_
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![configuration.clone()],
+        progress: None,
         initial: Arc::new(|content| Ok(json!({"body": content}))),
         advance,
         max_model_calls: None,
@@ -496,6 +497,7 @@ async fn workflow_cancellation_uses_own_inputs_and_nonbranch_kinds_keep_default_
         version: "1".into(),
         interval_ms: 60_000,
         configurations: vec![configuration],
+        progress: None,
         initial: Arc::new(|content| Ok(json!({"body": content}))),
         advance: Arc::new(|_, context| {
             Box::pin(async move {

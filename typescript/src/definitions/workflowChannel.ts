@@ -11,7 +11,7 @@ import type { Provider, ProviderModel } from './provider.js';
 import { TOOL_NAME } from './tool.js';
 import type { ToolDefinition } from './tool.js';
 
-const INPUT_KEYS = ['name', 'version', 'execute', 'initial', 'advance', 'readOutput', 'delegation', 'limits'];
+const INPUT_KEYS = ['name', 'version', 'execute', 'initial', 'advance', 'progress', 'readOutput', 'delegation', 'limits'];
 const EXECUTE_KEYS = ['configurations'];
 const CONFIGURATION_KEYS = ['model', 'instructions', 'sampling', 'tools', 'end'];
 
@@ -50,6 +50,9 @@ export type WorkflowProgress = {
   schedule?: { source: string; scheduledAt: string; deadlineAt?: string };
 };
 
+/** Declare a synchronous JSON business projection; evaluated by the checkpoint writer. */
+export type WorkflowProgressProjection = (checkpoint: WorkflowProgress) => unknown;
+
 export type WorkflowAdvance = (progress: WorkflowProgress, context: WorkflowContext) => void | Promise<void>;
 
 /** Parse the admitted business input into the workflow state; must return JSON. */
@@ -73,6 +76,7 @@ export type WorkflowChannel = {
   execute: { configurations: Readonly<Record<string, WorkflowConfiguration>> };
   initial: WorkflowInitial;
   advance: WorkflowAdvance;
+  progress?: WorkflowProgressProjection;
   /** The declared investigation budgets; an undeclared one stays unbounded. */
   limits: Limits;
   readOutput?: WorkflowReadOutput;
@@ -86,6 +90,7 @@ export type WorkflowChannelInput = {
   execute: { configurations: Readonly<Record<string, WorkflowConfigurationInput>> };
   initial: WorkflowInitial;
   advance: WorkflowAdvance;
+  progress?: WorkflowProgressProjection;
   readOutput?: WorkflowReadOutput;
   delegation?: DelegationInput;
   limits?: Limits;
@@ -176,6 +181,7 @@ export function defineWorkflowChannel(input: WorkflowChannelInput): WorkflowChan
   if (typeof raw.name !== 'string' || !CHANNEL_NAME.test(raw.name)) throw new ServiceError('invalid-channel-id');
   if (typeof raw.version !== 'string' || !raw.version) throw new ServiceError('invalid-channel');
   if (typeof raw.initial !== 'function' || typeof raw.advance !== 'function') throw new ServiceError('invalid-channel');
+  if (raw.progress !== undefined && typeof raw.progress !== 'function') throw new ServiceError('invalid-progress');
   if (raw.readOutput !== undefined && typeof raw.readOutput !== 'function') throw new ServiceError('invalid-read-output');
   const channel: WorkflowChannel = {
     kind: 'workflow',
@@ -186,6 +192,7 @@ export function defineWorkflowChannel(input: WorkflowChannelInput): WorkflowChan
     advance: raw.advance as WorkflowAdvance,
     limits: readLimits(raw.limits, INVESTIGATION_LIMITS),
   };
+  if (raw.progress !== undefined) channel.progress = raw.progress as WorkflowProgressProjection;
   if (raw.readOutput !== undefined) channel.readOutput = raw.readOutput as WorkflowReadOutput;
   if (raw.delegation !== undefined) channel.delegation = parseDelegation(raw.delegation);
   return channel;

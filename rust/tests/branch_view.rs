@@ -136,6 +136,7 @@ fn workflow_channel(initial_calls: Arc<AtomicUsize>, advance: Advance) -> Channe
             instructions: "Probe".into(),
             ..Default::default()
         }],
+        progress: None,
         initial,
         advance,
         max_model_calls: None,

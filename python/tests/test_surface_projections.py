@@ -77,11 +77,15 @@ def call_record(ref, turn_id="t1", name="look", status="succeeded", **extra) -> 
     return ("call:" + ref, record)
 
 
-def conversation_record(key, conversation_id, parent=None, turn_id=None) -> tuple:
+def conversation_record(key, conversation_id, parent=None, turn_id=None,
+                        parent_key=None, parent_turn_id=None) -> tuple:
     """One committed conversation keyed by its public key, optionally supervised."""
     record = {"key": key, "conversationId": conversation_id}
     if parent is not None:
         record["parent"] = {"conversationId": parent}
+        if parent_key is not None:
+            record["parent"].update(conversationKey=parent_key,
+                                    turnId=parent_turn_id)
     if turn_id is not None:
         record["turnId"] = turn_id
     return (key, record)
@@ -145,7 +149,8 @@ class UsageScopeSnapshot:
             turn_record("t3", "r2", status="active"),
             turn_record("t4", "r1"),
             conversation_record(cls.ROOT_A, "c1", turn_id="t1"),
-            conversation_record(cls.CHILD, "c2", parent="c1", turn_id="t2"),
+            conversation_record(cls.CHILD, "c2", parent="c1", turn_id="t2",
+                                parent_key=cls.ROOT_A, parent_turn_id="t1"),
             conversation_record(cls.ROOT_B, "c4", turn_id="t4"),
             conversation_record(cls.MAIN, "c0"),
             request_record("q1", "r1", turn_id="t1", conversation=cls.ROOT_A,
@@ -172,29 +177,25 @@ class UsageScopeSnapshot:
 
 class ActivityTests(SurfaceCase):
 
-    def test_inputs_project_their_committed_stage(self) -> None:
+    def test_activity_omits_the_internal_input_table(self) -> None:
         records = snapshot(
             SESSION,
             input_record("r1", "accepted", turn_id="t1"),
-            input_record("r2", "queued", turn_id="t2"),
+            input_record("r2", "queued"),
             input_record("r3", "blocked"),
             input_record("r4", "cancelled"),
             input_record("r5", "discarded"),
+            turn_record("t1", "r1", "running"),
             conversation_record("conversation:main", "c0"),
             request_record("q1", "r1", turn_id="t1",
                            conversation="conversation:main"),
-            request_record("q2", "r5", conversation="conversation:main"))
+            request_record("q2", "r5"))
         view = activity.session_activity(records, 7)
         self.assertEqual(view["sessionId"], "s1")
         self.assertEqual(view["commitSeq"], 7)
-        self.assertEqual(
-            view["inputs"],
-            [{"requestId": "r1", "status": "accepted", "turnId": "t1"},
-             {"requestId": "r2", "status": "queued", "turnId": "t2"},
-             {"requestId": "r3", "status": "blocked"},
-             {"requestId": "r4", "status": "cancelled"},
-             {"requestId": "r5", "status": "discarded"}])
-        self.assertEqual(view["partials"], [])
+        self.assertEqual(set(view),
+                         {"sessionId", "commitSeq", "conversations", "requests"})
+        self.assertEqual(view["conversations"][0]["turnId"], "t1")
 
     def test_an_unknown_input_status_is_a_damaged_snapshot(self) -> None:
         records = snapshot(SESSION, input_record("r1", "thinking"))
@@ -206,6 +207,9 @@ class ActivityTests(SurfaceCase):
             input_record("r1", "accepted", turn_id="t1"),
             input_record("r2", "cancelled", turn_id="t2"),
             input_record("r3", "failed", turn_id="t3"),
+            turn_record("t1", "r1", "running"),
+            turn_record("t2", "r2", "cancelled"),
+            turn_record("t3", "r3", "failed"),
             conversation_record("conversation:main", "c0"),
             request_record("q1", "r1", turn_id="t1",
                            conversation="conversation:main"),
@@ -246,6 +250,7 @@ class ActivityTests(SurfaceCase):
         records = snapshot(
             SESSION,
             input_record("r1", "accepted", turn_id="t1"),
+            turn_record("t1", "r1", "running"),
             request_record("q1", "r1", turn_id="t1"),
             attempt_record("q1", 1, "pending", {"input": 3}, []))
         view = activity.session_activity(records, 1)
@@ -257,6 +262,7 @@ class ActivityTests(SurfaceCase):
         records = snapshot(
             SESSION,
             input_record("r1", "cancelled", turn_id="t1"),
+            turn_record("t1", "r1", "cancelled"),
             ("request:q1", answered),
             request_record("q2", "r1", turn_id="t1"),
             attempt_record("q2", 1, "succeeded", {"input": 1}, ["input"]))
@@ -265,11 +271,13 @@ class ActivityTests(SurfaceCase):
         self.assertEqual((by_ref["q1"]["status"], by_ref["q2"]["status"]),
                          ("completed", "completed"))
 
-    def test_partials_bind_their_request_and_attempt_and_drop_settled_ones(self) -> None:
+    def test_partials_bind_their_request_and_attempt_identity(self) -> None:
         records = snapshot(
             SESSION,
             input_record("r1", "accepted", turn_id="t1"),
             input_record("r2", "completed", turn_id="t2"),
+            turn_record("t1", "r1", "running"),
+            turn_record("t2", "r2", "completed"),
             conversation_record("conversation:main", "c0"),
             request_record("q1", "r1", turn_id="t1",
                            conversation="conversation:main"),
@@ -281,18 +289,22 @@ class ActivityTests(SurfaceCase):
                    "blocks": [{"kind": "text", "text": "partial"}]}
         view = activity.session_activity(
             records, 3,
-            runtime={"partials": [preview,
+            runtime={"active_requests": ["q1"], "partials": [preview,
                                   {"requestRef": "q2", "attempt": 1, "blocks": []},
                                   {"requestRef": "gone", "attempt": 1, "blocks": []},
                                   {"requestRef": "q1", "attempt": 2, "blocks": []}]})
+        # 保留资格归持有进程;已收尾 owner 的保留草稿仍沿原身份交付。
         self.assertEqual(view["partials"], [
             {"requestRef": "q1", "attempt": 1, "conversationId": "c0",
-             "turnId": "t1", "blocks": [{"kind": "text", "text": "partial"}]}])
+             "turnId": "t1", "blocks": [{"kind": "text", "text": "partial"}]},
+            {"requestRef": "q2", "attempt": 1, "conversationId": "c0",
+             "turnId": "t2", "blocks": []}])
 
-    def test_a_preview_keeps_its_own_identity_when_it_names_one(self) -> None:
+    def test_a_preview_with_a_foreign_identity_is_dropped(self) -> None:
         records = snapshot(
             SESSION,
             input_record("r1", "accepted", turn_id="t1"),
+            turn_record("t1", "r1", "running"),
             request_record("q1", "r1", turn_id="t1"),
             attempt_record("q1", 1, "pending", {}, []))
         view = activity.session_activity(
@@ -300,13 +312,13 @@ class ActivityTests(SurfaceCase):
             runtime={"partials": [{"requestRef": "q1", "attempt": 1,
                                    "conversationId": "c9", "turnId": "t9",
                                    "blocks": []}]})
-        partial = view["partials"][0]
-        self.assertEqual((partial["conversationId"], partial["turnId"]), ("c9", "t9"))
+        self.assertNotIn("partials", view)
 
     def test_a_malformed_preview_is_refused(self) -> None:
         records = snapshot(
             SESSION,
             input_record("r1", "accepted", turn_id="t1"),
+            turn_record("t1", "r1", "running"),
             request_record("q1", "r1", turn_id="t1"),
             attempt_record("q1", 1, "pending", {}, []))
         for preview in ([], {"requestRef": "q1", "attempt": 0, "blocks": []},
@@ -319,6 +331,7 @@ class ActivityTests(SurfaceCase):
         records = snapshot(
             SESSION,
             input_record("r1", "accepted", turn_id="t1"),
+            turn_record("t1", "r1", "running"),
             request_record("q1", "r1", turn_id="t1"),
             request_record("q2", "r1", turn_id="t9", purpose="summary",
                            summary_for="q1"),
@@ -343,17 +356,36 @@ class FactsTests(SurfaceCase):
 
     def calls(self, records, **arguments):
         """One facts page of the given snapshot."""
+        arguments.setdefault("scope", {"requestId": "r1", "conversationId": "c0"})
         return facts.tool_facts(records, 5, **arguments)
 
     def base(self, *extra) -> dict:
-        """A snapshot whose call `c1` belongs to conversation `c0`."""
-        return snapshot(
+        """A snapshot whose calls have their real successful receipt pairs."""
+        records = snapshot(
             SESSION,
             input_record("r1", "accepted", turn_id="t1"),
             turn_record("t1", "r1"),
             conversation_record("conversation:main", "c0"),
             request_record("q1", "r1", turn_id="t1", conversation="conversation:main"),
             *extra)
+        for call in list(records.values()):
+            if not isinstance(call, dict) or call.get("status") != "succeeded" \
+                    or "callRef" not in call:
+                continue
+            tid, ref = call["turnId"], call["callRef"]
+            owner = next(value["owner"] for key, value in records.items()
+                         if key.startswith("request:")
+                         and value["owner"].get("turnId") == tid)
+            cid = records[owner["conversationKey"]]["conversationId"]
+            count = sum(key.startswith("message:" + cid + ":") for key in records)
+            records[f"message:{cid}:{count + 1}"] = {
+                "index": count + 1, "role": "assistant", "turnId": tid,
+                "toolCalls": [{"callRef": ref, "id": ref, "name": call["name"],
+                               "arguments": "{}"}]}
+            records[f"message:{cid}:{count + 2}"] = {
+                "index": count + 2, "role": "tool", "turnId": tid,
+                "callRef": ref, "callId": ref, "name": call["name"], "isError": False}
+        return records
 
     def test_pages_continue_by_offset_over_the_fixed_snapshot(self) -> None:
         records = self.base(call_record("c1"), call_record("c2"), call_record("c3"))
@@ -396,7 +428,7 @@ class FactsTests(SurfaceCase):
 
     def test_status_uses_the_public_fact_vocabulary(self) -> None:
         records = self.base(
-            call_record("c1", status="succeeded"),
+            call_record("c1", status="succeeded", evidence={"value": None}),
             call_record("c2", status="failed", error={"code": "cancelled",
                                                       "message": "stopped"}),
             call_record("c3", status="failed", error={"code": "tool-error",
@@ -420,28 +452,25 @@ class FactsTests(SurfaceCase):
             call_record("c2", turn_id="t2"),
             turn_record("t2", "r1"),
             conversation_record("conversation:child:t2:kid", "c2c", parent="c0",
-                                turn_id="t2"),
+                                turn_id="t2", parent_key="conversation:main",
+                                parent_turn_id="t1"),
             request_record("q2", "r1", turn_id="t2",
                            conversation="conversation:child:t2:kid"))
-        by_turn = self.calls(records, scope={"turnId": "t2"})
-        self.assertEqual([item["callRef"] for item in by_turn["items"]], ["c2"])
-        self.assertEqual(by_turn["items"][0]["conversationId"], "c2c")
-        by_conversation = self.calls(records, scope={"conversationId": "c0"})
-        self.assertEqual([item["callRef"] for item in by_conversation["items"]], ["c1"])
-        scoped = self.calls(records, scope={
-            "turnId": "t2", "investigationRef": "conversation:investigation:a"})
-        self.assertEqual(scoped["items"][0]["investigationRef"],
-                         "conversation:investigation:a")
-        self.assertNotIn("investigationRef", by_turn["items"][0])
+        child = self.calls(records, scope={"requestId": "r1", "conversationId": "c2c"})
+        self.assertEqual([item["callRef"] for item in child["items"]], ["c2"])
+        self.assertEqual(child["items"][0]["conversationId"], "c2c")
+        main = self.calls(records, scope={"requestId": "r1", "conversationId": "c0"})
+        self.assertEqual([item["callRef"] for item in main["items"]], ["c1"])
+        self.assertNotIn("investigationRef", child["items"][0])
         for scope in ({"turn": "t2"}, {"turnId": ""}, {"conversationId": 3}):
-            self.assert_code("invalid-input", 400,
+            self.assert_code("invalid-fact-scope", 400,
                              lambda: self.calls(records, scope=scope))
 
     def test_pagination_bounds_are_refused(self) -> None:
         records = self.base(call_record("c1"))
         for arguments in ({"limit": 0}, {"limit": 101}, {"cursor": -1},
                           {"cursor": 1.0}, {"limit": True}):
-            self.assert_code("invalid-input", 400,
+            self.assert_code("invalid-fact-range", 400,
                              lambda: self.calls(records, **arguments))
 
     def test_damaged_call_records_are_refused(self) -> None:
@@ -625,6 +654,69 @@ class UsageTests(SurfaceCase):
         self.assertEqual(self.totals(records, request_id="r1")["attempts"], 1)
         self.assertEqual(self.totals(records, request_id="r2")["attempts"], 1)
 
+    def test_shared_turn_members_include_canonical_owners_child_turn(self):
+        records = self.base(attempt_record("q1", **counts(4, 1)))
+        records.update([
+            input_record("steer", "accepted", turn_id="t1"),
+            turn_record("child-turn", "r1"),
+            conversation_record("conversation:child:t1:kid", "c2", parent="c0",
+                                turn_id="child-turn", parent_key="conversation:main",
+                                parent_turn_id="t1"),
+            request_record("child", "r1", turn_id="child-turn",
+                           conversation="conversation:child:t1:kid",
+                           origin="child-interactive"),
+            attempt_record("child", **counts(7, 2)),
+        ])
+        self.assertEqual(self.totals(records, request_id="steer"),
+                         self.totals(records, request_id="r1"))
+        self.assertEqual(self.totals(records, request_id="steer")["attempts"], 2)
+
+    def test_main_without_parent_is_never_an_investigation_alias(self):
+        records = self.base(attempt_record("q1", **counts(4, 1)))
+        records["conversation:main"]["turnId"] = "t1"
+        self.assert_code("usage-scope-not-found", 404, lambda: usage.usage_view(
+            records, 9, request_id="r1", investigation_ref="conversation:main"))
+
+    def test_invalid_request_owner_is_corrupt_even_for_session_totals(self):
+        records = self.base(attempt_record("q1", **counts(4, 1)))
+        records["request:q1"]["owner"] = {"submissionId": None}
+        self.assert_corrupt(lambda: usage.usage_view(records, 9))
+
+    def test_counted_owner_reference_damage_rejects_session_and_input(self):
+        changes = [
+            ("request:q1", {"owner": {"submissionId": "missing"}}),
+            ("input:r1", {"requestId": "wrong"}),
+            ("turn:t1", None),
+            ("turn:t1", {"requestId": "other"}),
+            ("conversation:main", None),
+            ("conversation:main", {"key": "conversation:wrong"}),
+        ]
+        for key, patch in changes:
+            with self.subTest(key=key, patch=patch):
+                records = self.base(attempt_record("q1", **counts(4, 1)))
+                if patch is None:
+                    records.pop(key)
+                else:
+                    records[key].update(patch)
+                for scope in ({}, {"request_id": "r1"}):
+                    self.assert_corrupt(lambda: usage.usage_view(records, 9, **scope))
+        records = self.base(attempt_record("q1", **counts(4, 1)))
+        records["request:q2"]["owner"] = {"submissionId": "missing"}
+        self.assertEqual(self.totals(records)["attempts"], 1)
+
+    def test_counted_summary_and_frozen_parent_links_must_be_consistent(self):
+        records = UsageScopeSnapshot.records()
+        records["request:q2"]["owner"]["conversationKey"] = UsageScopeSnapshot.ROOT_B
+        self.assert_corrupt(lambda: usage.usage_view(records, 9))
+        records = UsageScopeSnapshot.records()
+        records[UsageScopeSnapshot.CHILD]["parent"]["turnId"] = "missing"
+        self.assert_corrupt(lambda: usage.usage_view(records, 9))
+        records = UsageScopeSnapshot.records()
+        records[UsageScopeSnapshot.ROOT_A].pop("turnId")
+        self.assert_corrupt(lambda: usage.usage_view(
+            records, 9, request_id="r1",
+            investigation_ref=UsageScopeSnapshot.ROOT_A))
+
     def test_an_investigation_without_its_input_is_an_invalid_scope(self) -> None:
         records = UsageScopeSnapshot.records()
         self.assert_code("invalid-usage-scope", 400,
@@ -714,21 +806,34 @@ class PurityTests(unittest.TestCase):
 
     def records(self) -> dict:
         """One snapshot exercising every read: previews, calls, attempts, trees."""
+        child = dict(UsageScopeSnapshot.records()[UsageScopeSnapshot.CHILD],
+                     generation=1)
         return snapshot(
             *UsageScopeSnapshot.records().items(),
-            call_record("c1", turn_id="t1", prepared={"path": "a.txt"},
+            (UsageScopeSnapshot.CHILD, child),
+            turn_record("t1", "r1", "running"),
+            attempt_record("q2", 1, "failed", {"input": 10, "output": 2},
+                           ["input", "output"]),
+            call_record("c1", turn_id="t3", requestId="r2", prepared={"path": "a.txt"},
                         evidence={"value": {"rows": [1, 2]}}),
+            ("message:c0:1", {"index": 1, "role": "assistant", "turnId": "t3",
+                               "toolCalls": [{"callRef": "c1", "id": "c1",
+                                              "name": "look", "arguments": "{}"}]}),
+            ("message:c0:2", {"index": 2, "role": "tool", "turnId": "t3",
+                               "callRef": "c1", "callId": "c1", "name": "look",
+                               "isError": False}),
             attempt_record("q2", 2, "pending", {"input": 4}, []))
 
     def test_no_projection_changes_the_snapshot(self) -> None:
         records = self.records()
         before = copy.deepcopy(records)
-        runtime = {"active_requests": ["q1"],
+        runtime = {"active_requests": ["q2"],
                    "active_tool_calls": ["c1"],
                    "partials": [{"requestRef": "q2", "attempt": 2,
                                  "blocks": [{"kind": "text", "text": "x"}]}]}
         activity.session_activity(records, 9, runtime=runtime)
-        facts.tool_facts(records, 9, runtime=runtime)
+        facts.tool_facts(records, 9, runtime=runtime,
+                         scope={"requestId": "r2", "conversationId": "c0"})
         usage.usage_view(records, 9)
         usage.usage_view(records, 9, request_id="r1",
                          investigation_ref=UsageScopeSnapshot.ROOT_A)
@@ -736,11 +841,12 @@ class PurityTests(unittest.TestCase):
 
     def test_projection_results_are_plain_independent_data(self) -> None:
         records = self.records()
-        runtime = {"active_tool_calls": ["c1"],
+        runtime = {"active_requests": ["q2"], "active_tool_calls": ["c1"],
                    "partials": [{"requestRef": "q2", "attempt": 2,
                                  "blocks": [{"kind": "text", "text": "x"}]}]}
         views = [activity.session_activity(records, 9, runtime=runtime),
-                 facts.tool_facts(records, 9, runtime=runtime),
+                 facts.tool_facts(records, 9, runtime=runtime,
+                                  scope={"requestId": "r2", "conversationId": "c0"}),
                  usage.usage_view(records, 9)]
         for view in views:
             json.dumps(view)
@@ -756,13 +862,11 @@ class PurityTests(unittest.TestCase):
     def test_dto_field_names_match_the_shared_surface(self) -> None:
         records = self.records()
         activity_view = activity.session_activity(records, 9)
-        page = facts.tool_facts(records, 9)
+        page = facts.tool_facts(records, 9,
+                                scope={"requestId": "r2", "conversationId": "c0"})
         usage_dto = usage.usage_view(records, 9)
         self.assertEqual(set(activity_view),
-                         {"sessionId", "commitSeq", "inputs", "requests", "partials"})
-        stages = {item["requestId"]: item for item in activity_view["inputs"]}
-        self.assertEqual(set(stages["r1"]), {"requestId", "status"})
-        self.assertEqual(set(stages["r2"]), {"requestId", "status", "turnId"})
+                         {"sessionId", "commitSeq", "conversations", "requests"})
         self.assertEqual(set(activity_view["requests"][0]),
                          {"requestRef", "origin", "purpose", "status",
                           "conversationId"})

@@ -251,8 +251,27 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                          ["system", "user"])
         self.assertEqual(payload["messages"][1]["content"], "material")
         final = self._records(session, "workflow")[-1]
+        [ref] = [key[len("request:"):] for key in self._ids(session, "request:")]
+        # 物理行省略可由 canonical result 复原的 text,只留显式引用。
         self.assertEqual(final["requests"],
-                         {"q1": {"status": "completed", "text": "direct"}})
+                         {"q1": {"status": "completed", "responseRef": ref}})
+        # 逻辑值仍是完整条目:采样文本随同批 attempt 一起提交。
+        cached = session.journal.records["workflow"]["requests"]["q1"]
+        self.assertTrue(ref)
+        self.assertEqual(cached, {"status": "completed", "text": "direct",
+                                  "responseRef": ref})
+        self.assertEqual(session.journal.records["request:" + ref]["result"]["text"],
+                         "direct")
+        # 同批:缓存条目与本次采样(原 result 修订 + succeeded attempt)一起落盘。
+        sampled = next(line for line in self._batch_lines(session)
+                       if any(change["id"] == "workflow" for change in line)
+                       and any(change["id"].startswith("attempt:") for change in line))
+        current = next(change["value"] for change in sampled
+                       if change["id"] == "current")
+        self.assertEqual({change["id"] for change in sampled},
+                         {"request:" + ref, "attempt:" + ref + ":1", "workflow",
+                          "current", "node:" + current["head"],
+                          "branch:" + current["branchId"]})
 
     async def test_direct_request_attempt_key_carries_its_number(self):
         """The cache-and-attempt batch writes the numbered attempt id as well.
@@ -284,9 +303,15 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         current = next(change["value"] for change in sampled
                        if change["id"] == "current")
         self.assertEqual({change["id"] for change in sampled},
-                         {"attempt:" + ref + ":1", "workflow", "current",
-                          "node:" + current["head"],
+                         {"request:" + ref, "attempt:" + ref + ":1",
+                          "workflow", "current", "node:" + current["head"],
                           "branch:" + current["branchId"]})
+        result = session.journal.records["request:" + ref]["result"]
+        self.assertEqual(result, {"text": "direct", "stop": "stop",
+                                  "blocks": [{"type": "text", "text": "direct"}]})
+        self.assertEqual(next(change["value"] for change in sampled
+                              if change["id"] == "attempt:" + ref + ":1")
+                         ["responseRef"], ref)
 
     async def test_finish_rejection_fails_the_input(self):
         def read_output(_output, _state):

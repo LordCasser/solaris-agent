@@ -4,7 +4,7 @@ import asyncio
 import inspect
 
 from ....errors import ModelError, ServiceError
-from ....util.json_copy import clone
+from ....records.checkpoint import callback_view
 from ....util.time import seconds_until
 from ..generation import fail_or_block
 from ..qualification import consume_task
@@ -13,7 +13,7 @@ from .context import WorkflowContext
 
 def _invoke(channel, workflow, context):
     """Call the host advance with the current checkpoint; sync and async both work."""
-    outcome = channel.advance(clone(workflow), context)
+    outcome = channel.advance(callback_view(workflow), context)
     if inspect.isawaitable(outcome):
         return outcome
     return None

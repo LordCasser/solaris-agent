@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 
+use crate::llm::chat_completions::estimate_input_tokens;
 use crate::util::{clone, new_ref, now};
 
 /// 一次请求的采样身份:模型键、声明的输出上限与目录绑定。
@@ -95,12 +96,28 @@ pub(crate) fn build_request(
     if !specs.is_empty() {
         record["tools"] = clone(&Value::Array(specs.to_vec()));
     }
+    record["contextBudget"] = json!({
+        "contextTokens": sampling.entry.get("contextTokens").cloned().unwrap_or(Value::Null),
+        "estimatedInputTokens": estimate_input_tokens(&record),
+        "reservedOutputTokens": max_output,
+        "headroomTokens": 0,
+    });
     (new_ref(), record)
+}
+
+/// A replacement is a new frozen payload under the original model binding.
+/// Pure marker revisions do not call this; legacy requests stay without a basis.
+pub(crate) fn reestimate_budget(request: &mut Value) {
+    if request.get("contextBudget").is_some() {
+        let estimate = estimate_input_tokens(request);
+        request["contextBudget"]["estimatedInputTokens"] = json!(estimate);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Attribution, Purpose, Sampling, build_request};
+    use super::{Attribution, Purpose, Sampling, build_request, reestimate_budget};
+    use crate::llm::chat_completions::estimate_input_tokens;
     use serde_json::json;
 
     /// 一份固定的执行归属:本文件只验字段落盘,取值口径由执行层决定。
@@ -110,6 +127,59 @@ mod tests {
             purpose: Purpose::Answer,
             owner: json!({"submissionId": "r1"}),
         }
+    }
+
+    #[test]
+    fn budget_freezes_actual_wire_estimate_and_original_binding_independently() {
+        for window in [None, Some(9000)] {
+            for declared in [None, Some(128), Some(1024)] {
+                let mut entry = json!({"id":"text", "wireModelId":"wire", "maxOutputTokens":512});
+                if let Some(window) = window {
+                    entry["contextTokens"] = json!(window);
+                }
+                let provider = json!({"id":"prov"});
+                let mut messages = vec![json!({"role":"user","content":"汉字🙂"})];
+                let mut specs = vec![
+                    json!({"name":"lookup","description":"查找","parameters":{"type":"object"}}),
+                ];
+                let (_, mut request) = build_request(
+                    Sampling {
+                        model: "prov/text",
+                        max_output_tokens: declared,
+                        entry: &entry,
+                        provider: &provider,
+                    },
+                    &messages,
+                    &specs,
+                    attribution(),
+                );
+                let basis = request["contextBudget"].clone();
+                assert_eq!(
+                    basis,
+                    json!({"contextTokens":window, "estimatedInputTokens":estimate_input_tokens(&request),
+                    "reservedOutputTokens":declared.unwrap_or(512).min(512), "headroomTokens":0})
+                );
+                entry["contextTokens"] = json!(1);
+                messages[0]["content"] = json!("changed");
+                specs.clear();
+                assert_eq!(request["contextBudget"], basis);
+                let mut marker = request.clone();
+                marker["compactionAttempted"] = json!(true);
+                assert_eq!(marker["contextBudget"], basis);
+                request["messages"] = json!([{"role":"user","content":"short"}]);
+                reestimate_budget(&mut request);
+                assert_eq!(
+                    request["contextBudget"]["estimatedInputTokens"],
+                    estimate_input_tokens(&request)
+                );
+                for key in ["contextTokens", "reservedOutputTokens", "headroomTokens"] {
+                    assert_eq!(request["contextBudget"][key], basis[key]);
+                }
+            }
+        }
+        let mut legacy = json!({"messages":[]});
+        reestimate_budget(&mut legacy);
+        assert!(legacy.get("contextBudget").is_none());
     }
 
     #[test]

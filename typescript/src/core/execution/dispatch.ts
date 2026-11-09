@@ -20,10 +20,15 @@ import type { ModelResult, ProviderProtocol } from '../../llm/types.js';
 import { expired } from '../../util/time.js';
 import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, stoppedUnknownAttempt, succeededAttempt } from '../model/attempt.js';
 import type { AttemptRecord } from '../model/attempt.js';
+import type { ObservationPort } from '../model/observation.js';
 import type { FrozenRequest } from '../model/request.js';
 
+/** Internal handoff of a received result; only its adopted attempt owns a response reference. */
+export type DispatchResult = ModelResult & { responseRef?: string };
+
 /** Where one dispatch sends, and what state it registers its attempt against. */
-export type AttemptDispatch = {
+export type AttemptDispatch = ObservationPort & {
+  readonly requestRef: string;
   /** The frozen payload; every attempt of one request reuses it unchanged. */
   readonly request: FrozenRequest;
   /** The protocol and provider this request goes over. */
@@ -113,12 +118,11 @@ function failed(dispatch: AttemptDispatch, policy: FailurePolicy, error: unknown
 /** Send one frozen request once and commit the attempt it produced.
 
     Null means this dispatch closed without a result: the policy's own terminal
-    was written, or the owning input had already settled and the attempt was
-    refused. A received result is committed as `succeeded` before it returns, so
-    a result that a policy refuses for its own reasons (a completion contract, an
-    undispatchable tool batch) still keeps the attempt of the call that produced
-    it. */
-export async function dispatchAttempt(dispatch: AttemptDispatch, policy: FailurePolicy): Promise<ModelResult | null> {
+    was written, or registration was refused before the call. A received result
+    keeps its fields even if its success record is refused, so late tool pairing
+    can still finish. Only an adopted success carries this dispatch's requestRef
+    as an internal responseRef; a later business refusal does not undo adoption. */
+export async function dispatchAttempt(dispatch: AttemptDispatch, policy: FailurePolicy): Promise<DispatchResult | null> {
   let startedAt: string | undefined;
   try {
     dispatch.check?.();
@@ -136,9 +140,12 @@ export async function dispatchAttempt(dispatch: AttemptDispatch, policy: Failure
     const result = await runAttempt(dispatch.protocol, dispatch.provider, dispatch.request, secret, {
       signal: dispatch.signal,
       deadlineAt: dispatch.deadlineAt,
-    });
-    dispatch.record(succeededAttempt(result, startedAt));
-    return result;
+    }, dispatch.attemptObservation?.(dispatch.requestRef, pending.number));
+    const adopted = dispatch.record(succeededAttempt(result, startedAt));
+    // runAttempt owns the validated body, but protocol extras cannot claim an
+    // internal reference. Return a separate object without rewriting its result.
+    const { responseRef: _untrustedRef, ...response } = result as DispatchResult;
+    return adopted ? { ...response, responseRef: dispatch.requestRef } : response;
   } catch (error) {
     failed(dispatch, policy, error, startedAt);
     return null;

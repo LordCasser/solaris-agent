@@ -659,9 +659,78 @@ async fn the_turn_owns_the_terminal_and_the_input_only_delivers() {
         delivered.get("output").is_none() && delivered.get("code").is_none(),
         "结果不复制到输入"
     );
-    let turn = turns(&completed_changes, "r1").pop().unwrap();
-    assert_eq!(turn["status"].as_str(), Some("completed"));
-    assert_eq!(turn["output"].as_str(), Some("answer-1"));
+    // 物理 turn 只省可复原的 output;同批 assistant 与它共享本次实际引用。
+    let completion = batches(data_dir.path(), &session)
+        .into_iter()
+        .find(|batch| {
+            batch.iter().any(|change| {
+                change["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("turn:"))
+                    && change["value"]["status"] == "completed"
+                    && change["value"].get("responseRef").is_some()
+            })
+        })
+        .expect("完成批应携带私有引用");
+    let turn = completion
+        .iter()
+        .find(|change| {
+            change["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("turn:"))
+        })
+        .unwrap();
+    let reference = turn["value"]["responseRef"].as_str().unwrap().to_owned();
+    assert_eq!(turn["value"]["status"].as_str(), Some("completed"));
+    assert!(
+        turn["value"].get("output").is_none(),
+        "物理 turn 只省略可复原的 output"
+    );
+    let assistant = completion
+        .iter()
+        .find(|change| change["value"]["role"] == "assistant")
+        .expect("assistant 消息与原终态同批");
+    assert_eq!(assistant["value"]["responseRef"], json!(reference));
+    assert_eq!(assistant["value"]["turnId"], turn["value"]["turnId"]);
+    assert!(
+        assistant["value"].get("content").is_none() && assistant["value"].get("blocks").is_none(),
+        "物理消息只省略可复原的正文"
+    );
+
+    // 引用精确指向本次实际派发的 request 与其 succeeded attempt。
+    let request = completed_changes
+        .iter()
+        .filter(|change| change["id"] == json!(format!("request:{reference}")))
+        .next_back()
+        .expect("turn 引用实际 request");
+    assert_eq!(request["value"]["result"]["stop"].as_str(), Some("stop"));
+    assert_eq!(
+        request["value"]["result"]["blocks"],
+        json!([{"type": "text", "text": "answer-1"}])
+    );
+    assert!(
+        request["value"]["result"].get("text").is_none(),
+        "物理 result 只保存可由 blocks 复原的正文"
+    );
+    let attempt = completed_changes
+        .iter()
+        .find(|change| {
+            change["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("attempt:"))
+                && change["value"]["responseRef"] == json!(reference)
+        })
+        .expect("succeeded attempt 携带同一引用");
+    assert_eq!(attempt["value"]["status"].as_str(), Some("succeeded"));
+    assert!(
+        attempt["value"].get("text").is_none() && attempt["value"].get("blocks").is_none(),
+        "物理 attempt 省略可复原的正文"
+    );
+
+    // 完整原终态仍以逻辑正文归属原 request;公开交付是上面 wait 读回的同一 output。
+    let response = session.response(&reference).unwrap();
+    assert_eq!(response["text"].as_str(), Some("answer-1"));
+    assert_eq!(response["requestRef"].as_str(), Some(reference.as_str()));
     server.close().await;
 
     let failed_dir = TempDir::new();

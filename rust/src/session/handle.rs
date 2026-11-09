@@ -26,6 +26,7 @@ use crate::core::surface::{loop_view, session_view, submission_view};
 use crate::definitions::{Channel, ToolDefinition, WorkflowChannel, WorkflowConfiguration};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
+use crate::records::attempt::select_attempts;
 use crate::records::checkpoint;
 use crate::records::r#loop as schedule;
 use crate::storage::Journal;
@@ -134,7 +135,29 @@ pub struct Session {
     state: Mutex<SessionState>,
 }
 
+/// Local lifetime of one actual tool dispatch. Drop must occur outside the state lock.
+pub(crate) struct ToolActivityGuard {
+    session: Arc<Session>,
+    call_ref: String,
+}
+
+impl Drop for ToolActivityGuard {
+    fn drop(&mut self) {
+        self.session.lock().active_tool_calls.remove(&self.call_ref);
+    }
+}
+
 impl Session {
+    /// Track execution only; callers retain the original authorization and stop checks.
+    /// No state lock is held while the host callback or future runs.
+    pub(crate) fn track_tool(self: &Arc<Self>, call_ref: &str) -> ToolActivityGuard {
+        self.lock().active_tool_calls.insert(call_ref.to_owned());
+        ToolActivityGuard {
+            session: Arc::clone(self),
+            call_ref: call_ref.to_owned(),
+        }
+    }
+
     pub(crate) fn new(parts: SessionParts, created_at: String) -> Result<Self> {
         let kind = SessionKind::of(&parts.channel);
         // 流程 kind 的执行声明在建立时定形一次:loop 的投影因此不再每轮重做。
@@ -367,8 +390,8 @@ impl Session {
     /// 由服务自己接纳，外部提交不得声称保留前缀 `loop-`。interactive 空闲时
     /// 立即开始本输入,忙时把它
     /// 持久接纳为 queued 并绑定当前分支,队列容量已满时返回 `queue-full`。
-    /// 检查、持久化与登记在同一次锁内完成;流程 kind 的 `initial` 因此是不重入
-    /// session 的纯解析回调。
+    /// initial/progress 在锁外处理独立 staging 值;最终复查、持久化与登记
+    /// 在同一次接纳锁内完成,宿主回调可同步重入 session。
     pub fn submit(self: &Arc<Self>, request_id: &str, content: &str) -> Result<Arc<Submission>> {
         super::admission::submit(self, request_id, content, None, false)
     }
@@ -589,7 +612,10 @@ impl Session {
         self.publish_terminal(submission, request_id, terminal)
     }
 
-    /// 提交一个终态 input 记录并发布投影;已收尾时不再写入或覆盖。
+    /// 提交一个终态 input 记录并发布投影;关闭或已收尾时不再写入或覆盖。
+    ///
+    /// 最终关闭门与 begin_close 共用 state 锁，且保留 qualify 错误优先；
+    /// 关闭先行不调用 committed、不发布投影或 rearm，已采用响应保持原事实。
     ///
     /// 一条 loop 轮在**同一批**里带上它留下的调度 revision,因此重放永远不会
     /// 出现"轮已收尾而调度仍指向它"。
@@ -613,7 +639,7 @@ impl Session {
     ) -> Result<()> {
         let mut state = self.lock();
         qualify(&state)?;
-        if state.settled_for(request_id) {
+        if self.closing() || state.settled_for(request_id) {
             return Ok(());
         }
         let record = stopped_terminal(state.stop.as_ref(), &record).unwrap_or(record);
@@ -879,7 +905,7 @@ impl Session {
                 turns.insert(turn);
             }
         }
-        let models = super::stop::select_attempts(&state.journal)?
+        let models = select_attempts(state.journal.records(), state.journal.order())?
             .iter()
             .filter(|attempt| references.contains(attempt.request_reference))
             .count() as u64;
@@ -954,6 +980,58 @@ impl Session {
         Ok(revised)
     }
 
+    /// progress save 的短锁准备;调用方持原 invocation gate,不执行宿主回调。
+    pub(crate) fn prepare_checkpoint(
+        &self,
+        value: Value,
+        qualify: impl FnOnce(&SessionState) -> Result<()>,
+    ) -> Result<(u64, Value)> {
+        let state = self.lock();
+        qualify(&state)?;
+        let workflow = state
+            .checkpoint
+            .as_ref()
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        let version = state
+            .journal
+            .versions(checkpoint::WORKFLOW_KEY, None)
+            .last()
+            .map(|(seq, _)| *seq)
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        Ok((version, checkpoint::with_saved(workflow, value)))
+    }
+
+    /// 两把锁都已释放后才调用;initial 与 save 沿同一投影错误策略。
+    pub(crate) fn evaluate_progress(&self, prospective: Value) -> Result<Value> {
+        let flow = self
+            .flow()
+            .ok_or_else(|| Error::new("invalid-channel", 500))?;
+        workflow::evaluate_progress(flow, prospective)
+    }
+
+    /// progress save 的最终原批提交;只比较 workflow record 的版本,不比较全局 seq。
+    pub(crate) fn commit_projected_checkpoint(
+        &self,
+        version: u64,
+        prospective: Value,
+        qualify: impl FnOnce(&SessionState) -> Result<()>,
+    ) -> Result<()> {
+        let mut state = self.lock();
+        qualify(&state)?;
+        let current = state
+            .journal
+            .versions(checkpoint::WORKFLOW_KEY, None)
+            .last()
+            .map(|(seq, _)| *seq);
+        if current != Some(version) {
+            return Err(Error::new("invalid-workflow-call", 409));
+        }
+        let changes = [change(checkpoint::WORKFLOW_KEY.to_owned(), prospective)];
+        state.append_with_point(&changes, Some("workflow-checkpoint"))?;
+        state.apply(&changes);
+        Ok(())
+    }
+
     /// 一次直接请求的成功 attempt 与它的稳定 key 缓存同批提交。
     ///
     /// 两者是一个事实:分两批落盘时,一次崩溃会让已持久化的原结果被丢弃、
@@ -970,19 +1048,36 @@ impl Session {
         qualification: &dyn crate::core::execution::qualification::Qualification,
     ) -> Result<()> {
         crate::core::execution::qualification::qualified(self, Some(qualification), |state| {
-        if state.settled_for(request_id) { return Err(Error::new("invalid-workflow-call", 409)); }
-        let workflow = state.checkpoint.as_ref().ok_or_else(|| Error::new("corrupt-session", 503))?;
-        let workflow = checkpoint::with_request(workflow, key, text);
-        let changes = vec![
-            change(
-                format!("attempt:{reference}:{}", attempt["number"]),
-                attempt,
-            ),
-            change(checkpoint::WORKFLOW_KEY.to_owned(), workflow),
-        ];
-        state.append(&changes)?;
-        state.apply(&changes);
-        Ok(())
+            if state.settled_for(request_id) {
+                return Err(Error::new("invalid-workflow-call", 409));
+            }
+            let workflow = state
+                .checkpoint
+                .as_ref()
+                .ok_or_else(|| Error::new("corrupt-session", 503))?;
+            let workflow = checkpoint::bind_input(workflow, request_id, None)?;
+            let workflow = checkpoint::with_request(&workflow, key, text, Some(reference));
+            let number = attempt["number"]
+                .as_u64()
+                .ok_or_else(|| Error::new("corrupt-session", 503))?;
+            let selected = select_attempts(state.journal.records(), state.journal.order())?;
+            let original = selected
+                .iter()
+                .find(|selected| {
+                    selected.request_reference == reference && selected.number == number
+                })
+                .filter(|selected| selected.value["status"] == "pending")
+                .ok_or_else(|| Error::new("invalid-workflow-call", 409))?;
+            let original_id = original.id.to_owned();
+            let changes = state.append_attempt_result(
+                request_id,
+                reference,
+                &original_id,
+                &attempt,
+                vec![change(checkpoint::WORKFLOW_KEY.to_owned(), workflow)],
+            )?;
+            state.apply(&changes);
+            Ok(())
         })
     }
 
@@ -1048,6 +1143,13 @@ impl Session {
     }
 
     /// 锁只在同步临界区内持有,任何 await 都不跨锁。
+    /// 非阻塞状态借用:模型流线程的预览唤醒专用。拿不到锁(state 正被提交或
+    /// 读取占用)就丢弃该次唤醒,模型流永不阻塞;持有方释放后,后续 chunk 的
+    /// 唤醒或已提交 partials 仍会携带内容。
+    pub(crate) fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, SessionState>> {
+        self.state.try_lock().ok()
+    }
+
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, SessionState> {
         self.state
             .lock()
@@ -1105,6 +1207,614 @@ pub(crate) fn validate_input(request_id: &str, content: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+mod checkpoint_progress_tests {
+    use super::*;
+    use crate::definitions::{WorkflowChannel, WorkflowConfiguration};
+    use crate::server::{AgentServer, ServerOptions};
+
+    #[tokio::test]
+    async fn projected_commit_rejects_a_same_value_workflow_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let server = AgentServer::create(ServerOptions {
+            data_dir: directory.path().into(),
+            channels: vec![WorkflowChannel {
+                name: "flow".into(), version: "1".into(),
+                configurations: vec![WorkflowConfiguration {
+                    name: "probe".into(), model: "prov/text".into(), ..Default::default()
+                }],
+                max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None,
+                initial: Arc::new(|_| Ok(json!({}))), progress: Some(Arc::new(|_| Ok(json!(false)))),
+                advance: Arc::new(|_, _| Box::pin(std::future::pending())),
+                read_output: None, delegation: None,
+            }.into()],
+            providers: vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
+                "auth":{"scheme":"bearer","credentialRef":"key"},
+                "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]})],
+            registered_tools: vec![], authorize: Arc::new(|_| Decision::Allow),
+            resolve_credential: Arc::new(|_, _| panic!("no model")), protocol: None,
+        }).unwrap();
+        let session = server.create_session("flow", "00000000-0000-4000-8000-000000000017",
+            json!({"namespace":"test","id":"owner"})).await.unwrap();
+        session.submit("first", "body").unwrap();
+        let (basis, prospective) = session.prepare_checkpoint(json!("outer"), |_| Ok(())).unwrap();
+        let projected = session.evaluate_progress(prospective).unwrap();
+        let original = session.checkpoint().unwrap();
+        let rewritten = {
+            let mut state = session.lock();
+            let changes = [change(checkpoint::WORKFLOW_KEY.to_owned(), original.clone())];
+            state.append(&changes).unwrap();
+            state.apply(&changes);
+            state.journal.seq()
+        };
+        assert_eq!(session.checkpoint().unwrap(), original, "contents really are equal");
+        assert!(rewritten > basis);
+        let error = session.commit_projected_checkpoint(basis, projected, |_| Ok(())).unwrap_err();
+        assert_eq!(error.code, "invalid-workflow-call");
+        assert_eq!(session.lock().journal.seq(), rewritten, "no outer checkpoint, progress or point append");
+        assert_eq!(session.checkpoint().unwrap(), original);
+        server.close().await;
+    }
+}
+
+#[cfg(test)]
+mod response_adoption_fault_tests {
+    use super::*;
+    use crate::definitions::{GenerationChannel, WorkflowChannel, WorkflowConfiguration};
+    use crate::llm::ModelStream;
+    use crate::server::{AgentServer, ServerOptions};
+    use std::sync::Weak;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    struct Script {
+        session: Mutex<Weak<Session>>,
+        journal_fault: Option<bool>,
+        before: Mutex<Option<(u64, Value)>>,
+        calls: AtomicUsize,
+        text: String,
+    }
+    #[async_trait::async_trait]
+    impl Protocol for Script {
+        async fn stream(&self, _: Value) -> Result<ModelStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let session = self.session.lock().unwrap().upgrade().unwrap();
+            let mut state = session.lock();
+            let selected = select_attempts(state.journal.records(), state.journal.order())?;
+            let pending = selected
+                .iter()
+                .find(|attempt| attempt.value["status"] == "pending")
+                .unwrap();
+            *self.before.lock().unwrap() = Some((state.journal.seq(), pending.value.clone()));
+            if let Some(sync) = self.journal_fault {
+                state.journal.fail_append(sync);
+            }
+            let text = self.text.clone();
+            Ok(Box::pin(async_stream::stream! {
+                yield Ok(json!({"type":"usage","usage":{"input":19,"output":0},"finalFields":["input","output"]}));
+                yield Ok(json!({"type":"result","text":text,"stop":"stop"}));
+            }))
+        }
+    }
+
+    async fn run_fault(direct: bool, body_fault: Option<bool>, journal_fault: Option<bool>) {
+        let directory = tempfile::tempdir().unwrap();
+        let protocol = Arc::new(Script {
+            session: Mutex::new(Weak::new()),
+            journal_fault,
+            before: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+            text: if body_fault.is_some() {
+                "界\"\\\n".repeat(3000)
+            } else {
+                "answer".into()
+            },
+        });
+        let channel: Channel = if direct {
+            WorkflowChannel {
+                name: "adopt".into(),
+                version: "1".into(),
+                configurations: vec![WorkflowConfiguration {
+                    name: "probe".into(),
+                    model: "prov/text".into(),
+                    ..Default::default()
+                }],
+                initial: Arc::new(|_| Ok(json!({}))),
+                progress: None,
+                advance: Arc::new(|_, context| {
+                    Box::pin(async move {
+                        let text = context.request("stable", "probe", None).await?;
+                        context.finish(json!(text))
+                    })
+                }),
+                max_model_calls: None,
+                max_tool_calls: None,
+                max_concurrent_tools: None,
+                read_output: None,
+                delegation: None,
+            }
+            .into()
+        } else {
+            GenerationChannel {
+                name: "adopt".into(),
+                version: "1".into(),
+                model: "prov/text".into(),
+                ..Default::default()
+            }
+            .into()
+        };
+        let server = AgentServer::create(ServerOptions {
+            data_dir:directory.path().into(), channels:vec![channel], registered_tools:vec![],
+            providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
+                "auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]})],
+            authorize:Arc::new(|_| Decision::Allow), resolve_credential:Arc::new(|_,_| Ok("secret".into())), protocol:Some(protocol.clone()),
+        }).unwrap();
+        let session = server
+            .create_session(
+                "adopt",
+                "00000000-0000-4000-8000-000000000023",
+                json!({"namespace":"test","id":"owner"}),
+            )
+            .await
+            .unwrap();
+        *protocol.session.lock().unwrap() = Arc::downgrade(&session);
+        let fault = body_fault.map(Journal::fail_response_body);
+        let submission = session.submit("input", "question").unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), submission.wait())
+            .await
+            .unwrap();
+        assert_eq!(outcome, json!({"status":"failed","code":"storage-failed"}));
+        submission.join().await;
+        {
+            let state = session.lock();
+            let attempts = select_attempts(state.journal.records(), state.journal.order()).unwrap();
+            assert_eq!(attempts.len(), 1);
+            let saved = attempts[0].value;
+            let before = protocol.before.lock().unwrap().clone().unwrap();
+            assert_eq!(saved["number"], before.1["number"]);
+            assert_eq!(saved["startedAt"], before.1["startedAt"]);
+            let request =
+                &state.journal.records()[&format!("request:{}", attempts[0].request_reference)];
+            assert!(request.get("result").is_none());
+            for field in ["text", "blocks", "stop", "responseRef"] {
+                assert!(saved.get(field).is_none());
+            }
+            if journal_fault.is_some() {
+                assert_eq!(state.journal.seq(), before.0);
+                assert_eq!(saved, &before.1);
+                assert_eq!(state.attempt_observations.len(), 1);
+                let observation = crate::core::model::observation::lock(
+                    state.attempt_observations.values().next().unwrap(),
+                );
+                assert!(!observation.frozen);
+                let mut observed = json!({});
+                observation.merge_into(&mut observed);
+                assert_eq!(observed["usage"], json!({"input":19,"output":0}));
+            } else {
+                assert_eq!(saved["status"], "failed");
+                assert_eq!(saved["error"]["code"], "storage-failed");
+                assert!(saved["finishedAt"].is_string());
+                assert_eq!(saved["usage"], json!({"input":19,"output":0}));
+                assert_eq!(saved["finalFields"], json!(["input", "output"]));
+                assert!(state.attempt_observations.is_empty());
+                assert_eq!(state.journal.versions(attempts[0].id, None).len(), 2);
+            }
+            if direct {
+                assert!(
+                    state.checkpoint.as_ref().unwrap()["requests"]
+                        .get("stable")
+                        .is_none()
+                );
+            }
+        }
+        assert_eq!(protocol.calls.load(Ordering::SeqCst), 1);
+        drop(fault);
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn response_body_write_and_sync_fail_original_attempt_once_through_both_entries() {
+        for direct in [false, true] {
+            for sync in [false, true] {
+                run_fault(direct, Some(sync), None).await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn response_journal_write_and_sync_keep_pending_observations_and_sequence() {
+        for direct in [false, true] {
+            for sync in [false, true] {
+                run_fault(direct, None, Some(sync)).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tool_activity_liveness_tests {
+    use super::*;
+    use std::collections::{BTreeSet, VecDeque};
+    use std::sync::Weak;
+    use std::time::Duration;
+    use futures_util::FutureExt;
+    use crate::definitions::{Execute, InteractiveChannel, Parse, Replay, define_interactive_channel};
+    use crate::llm::ModelStream;
+    use crate::server::{AgentServer, ServerOptions};
+    use tokio::sync::Semaphore;
+
+    const WAIT: Duration = Duration::from_secs(5);
+    type Slot = Arc<Mutex<Weak<Session>>>;
+
+    struct Script {
+        main: Mutex<VecDeque<Value>>,
+        child: Mutex<VecDeque<Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Protocol for Script {
+        async fn stream(&self, request: Value) -> Result<ModelStream> {
+            let child = request["payload"]["messages"][0]["content"].as_str().unwrap_or_default().contains("Child probe.");
+            let events = if child { &self.child } else { &self.main };
+            let event = events.lock().unwrap().pop_front().unwrap_or_else(||
+                json!({"type":"result", "text":"done", "stop":"stop"}));
+            Ok(Box::pin(futures_util::stream::once(async { Ok(event) })))
+        }
+    }
+
+    fn tools(names: &[&str]) -> Value {
+        json!({"type":"result", "text":"", "stop":"tools", "toolCalls":
+            names.iter().enumerate().map(|(index, name)| json!({
+                "id":format!("call-{index}"), "name":name,
+                "arguments":json!({"n":index}).to_string()
+            })).collect::<Vec<_>>()})
+    }
+
+    fn provider() -> Value {
+        json!({"id":"prov", "type":"chat-completions", "baseUrl":"https://example.invalid/v1",
+            "auth":{"scheme":"bearer", "credentialRef":"key"},
+            "models":[{"id":"text", "contextTokens":1000000, "maxOutputTokens":512}]})
+    }
+
+    fn fixture(
+        path: &std::path::Path,
+        width: u64,
+        events: Vec<Value>,
+        execute: Execute,
+        parse: Option<Parse>,
+        authorize: Authorize,
+    ) -> AgentServer {
+        let channel = define_interactive_channel(InteractiveChannel {
+            name:"chat".into(), version:"1".into(), model:"prov/text".into(),
+            instructions:"Briefly".into(), tools:Some(vec!["echo".into()]),
+            max_concurrent_tools:Some(width),
+            delegation:Some(crate::definitions::define_delegation(crate::definitions::Delegation {
+                max_generation:1, max_children:4,
+                targets:vec![WorkflowConfiguration {
+                    name:"probe".into(), model:"prov/text".into(), instructions:"Child probe.".into(),
+                    tools:vec!["echo".into()], end:Some(json!({"type":"object"})), ..Default::default()
+                }],
+            }).unwrap()),
+            ..Default::default()
+        }).unwrap();
+        fixture_channel(path, channel.into(), events, execute, parse, authorize)
+    }
+
+    fn fixture_channel(
+        path: &std::path::Path,
+        channel: Channel,
+        events: Vec<Value>,
+        execute: Execute,
+        parse: Option<Parse>,
+        authorize: Authorize,
+    ) -> AgentServer {
+        AgentServer::create(ServerOptions {
+            data_dir:path.to_owned(), channels:vec![channel], providers:vec![provider()],
+            authorize, resolve_credential:Arc::new(|_, _| Ok("secret".into())),
+            protocol:Some(Arc::new(Script {
+                main:Mutex::new(events.into()),
+                child:Mutex::new(vec![tools(&["echo"]), tools(&["end"])].into()),
+            })),
+            registered_tools:vec![ToolDefinition {
+                name:"echo".into(), description:"Echo".into(), parameters:json!({"type":"object"}),
+                parse, execute, to_model:None, sources:vec![], replay:Replay::Unsafe,
+            }],
+        }).unwrap()
+    }
+
+    async fn open(server: &AgentServer, slot: &Slot) -> Arc<Session> {
+        let session = server.create_session("chat", "00000000-0000-4000-8000-000000000001", json!({"namespace":"test", "id":"alice"})).await.unwrap();
+        *slot.lock().unwrap() = Arc::downgrade(&session);
+        assert!(session.lock().active_tool_calls.is_empty());
+        session
+    }
+
+    fn active(slot: &Slot) -> BTreeSet<String> {
+        slot.lock().unwrap().upgrade().unwrap().lock().active_tool_calls.clone()
+    }
+
+    async fn entered(signal: &Semaphore, count: usize) {
+        tokio::time::timeout(WAIT, signal.acquire_many(count as u32)).await.unwrap().unwrap().forget();
+    }
+
+    async fn finish(submission: &Submission) -> Value {
+        tokio::time::timeout(WAIT, submission.wait()).await.unwrap()
+    }
+
+    /// The synchronous execute callback reenters the actual Session before returning a future.
+    /// Each N=2 future owns its lifetime independently, including an ordinary tool error.
+    #[tokio::test]
+    async fn actual_serial_and_parallel_callbacks_track_only_their_held_futures() {
+        for width in [1, 2] {
+            let directory = tempfile::tempdir().unwrap();
+            let slot: Slot = Arc::default();
+            let started = Arc::new(Semaphore::new(0));
+            let releases = Arc::new([Semaphore::new(0), Semaphore::new(0)]);
+            let references = Arc::new(Mutex::new(Vec::new()));
+            let execute: Execute = {
+                let (slot, started, releases, references) = (slot.clone(), started.clone(), releases.clone(), references.clone());
+                Arc::new(move |context| {
+                    let reference = context["callRef"].as_str().unwrap().to_owned();
+                    assert!(active(&slot).contains(&reference), "register before synchronous host callback");
+                    // Also exercise a normal authorized reentrant Session read without a held state lock.
+                    slot.lock().unwrap().upgrade().unwrap().view().unwrap();
+                    references.lock().unwrap().push(reference);
+                    let index = context["arguments"]["n"].as_u64().unwrap() as usize;
+                    let (started, releases) = (started.clone(), releases.clone());
+                    Box::pin(async move {
+                        started.add_permits(1);
+                        releases[index].acquire().await.unwrap().forget();
+                        if index == 1 { Err(Error::new("tool-failed", 400)) } else { Ok(json!("ok")) }
+                    })
+                })
+            };
+            let server = fixture(directory.path(), width, vec![tools(&["echo", "echo"])], execute, None, Arc::new(|_| Decision::Allow));
+            let session = open(&server, &slot).await;
+            let submission = session.submit("r1", "question").unwrap();
+            entered(&started, width as usize).await;
+            assert_eq!(active(&slot).len(), width as usize);
+            releases[0].add_permits(1);
+            if width == 1 {
+                entered(&started, 1).await;
+            } else {
+                // Wait until join_all consumes the first result while the second stays held.
+                tokio::time::timeout(WAIT, async {
+                    while active(&slot).len() != 1 { tokio::task::yield_now().await; }
+                }).await.unwrap();
+            }
+            let second = references.lock().unwrap()[1].clone();
+            assert_eq!(active(&slot), BTreeSet::from([second]));
+            releases[1].add_permits(1);
+            assert_eq!(finish(&submission).await["status"], "completed");
+            assert!(active(&slot).is_empty());
+            let calls = session.calls();
+            assert!(calls.iter().any(|call| call["status"] == "failed"));
+            assert!(calls.iter().any(|call| call["status"] == "succeeded"));
+            server.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn parse_and_authorization_callbacks_never_register_a_dispatch() {
+        for width in [1, 2] {
+            for mode in ["deny", "unknown", "parse"] {
+                let directory = tempfile::tempdir().unwrap();
+                let slot: Slot = Arc::default();
+                let policy_slot = slot.clone();
+                let authorize: Authorize = Arc::new(move |access| {
+                    if access["action"] == "execute" && access["tool"]["name"] == "echo" {
+                        assert!(active(&policy_slot).is_empty(), "authorization callback has no active dispatch");
+                        return if mode == "deny" { Decision::Deny } else if mode == "unknown" { Decision::Unknown } else { Decision::Allow };
+                    }
+                    Decision::Allow
+                });
+                let parse: Option<Parse> = (mode == "parse").then(|| {
+                    let slot = slot.clone();
+                    Arc::new(move |_: &Value| {
+                        assert!(active(&slot).is_empty());
+                        Err(Error::new("invalid-arguments", 400))
+                    }) as Parse
+                });
+                let server = fixture(directory.path(), width, vec![tools(&["echo", "echo"])],
+                    Arc::new(|_| panic!("rejected call must never execute")), parse, authorize);
+                let session = open(&server, &slot).await;
+                let submission = session.submit("r1", "question").unwrap();
+                let outcome = finish(&submission).await;
+                assert_eq!(outcome["status"], if mode == "unknown" { "blocked" } else { "completed" }, "width={width} mode={mode} outcome={outcome}");
+                assert!(active(&slot).is_empty());
+                server.close().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_guard_does_not_create_a_persisted_tool_fact() {
+        let directory = tempfile::tempdir().unwrap();
+        let slot: Slot = Arc::default();
+        let server = fixture(directory.path(), 1, vec![], Arc::new(|_| panic!("no execute")), None, Arc::new(|_| Decision::Allow));
+        let session = open(&server, &slot).await;
+        let seq = session.lock().journal.seq();
+        let guard = session.track_tool("local-only");
+        assert_eq!(active(&slot), BTreeSet::from(["local-only".to_owned()]));
+        assert_eq!(session.lock().journal.seq(), seq);
+        assert!(session.calls().is_empty());
+        drop(guard);
+        assert!(active(&slot).is_empty());
+        assert_eq!(session.lock().journal.seq(), seq);
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn investigation_toolchain_uses_the_same_session_activity_owner() {
+        use crate::definitions::{WorkflowChannel, define_workflow_channel};
+        let directory = tempfile::tempdir().unwrap();
+        let slot: Slot = Arc::default();
+        let started = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let execute: Execute = {
+            let (slot, started, release) = (slot.clone(), started.clone(), release.clone());
+            Arc::new(move |context| {
+                let session = slot.lock().unwrap().upgrade().unwrap();
+                let state = session.lock();
+                assert!(state.investigations.values().any(|entry| entry.conversation["conversationId"] == context["conversationId"]));
+                assert!(state.active_tool_calls.contains(context["callRef"].as_str().unwrap()));
+                drop(state);
+                let (started, release) = (started.clone(), release.clone());
+                Box::pin(async move { started.add_permits(1); release.acquire().await.unwrap().forget(); Ok(json!({})) })
+            })
+        };
+        let channel = define_workflow_channel(WorkflowChannel {
+            name:"chat".into(), version:"1".into(), max_concurrent_tools:Some(2),
+            configurations:vec![WorkflowConfiguration {
+                name:"probe".into(), model:"prov/text".into(), instructions:"Investigate".into(),
+                tools:vec!["echo".into()], end:Some(json!({"type":"object"})), ..Default::default()
+            }],
+            progress: None,
+            initial:Arc::new(|_| Ok(json!({}))),
+            advance:Arc::new(|_, context| Box::pin(async move {
+                let candidate = context.investigate("lookup", "probe", Some("inspect")).await?;
+                context.finish(candidate)?;
+                Ok(())
+            })),
+            max_model_calls:None, max_tool_calls:None, read_output:None, delegation:None,
+        }).unwrap();
+        let server = fixture_channel(directory.path(), channel.into(), vec![tools(&["echo", "echo"]), tools(&["end"])], execute, None, Arc::new(|_| Decision::Allow));
+        let session = open(&server, &slot).await;
+        let submission = session.submit("r1", "question").unwrap();
+        entered(&started, 2).await;
+        assert_eq!(session.lock().active_tool_calls.len(), 2);
+        release.add_permits(2);
+        assert_eq!(finish(&submission).await["status"], "completed");
+        assert!(session.lock().active_tool_calls.is_empty());
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn actual_child_and_coordinator_wait_share_the_owner_and_resume_the_original_call_ref() {
+        let directory = tempfile::tempdir().unwrap();
+        let slot: Slot = Arc::default();
+        let started = Arc::new(Semaphore::new(0));
+        let execute: Execute = {
+            let (slot, started) = (slot.clone(), started.clone());
+            Arc::new(move |context| {
+                let session = slot.lock().unwrap().upgrade().unwrap();
+                assert_ne!(context["conversationId"], session.conversation_id_of(Target::Main));
+                assert!(session.lock().active_tool_calls.contains(context["callRef"].as_str().unwrap()));
+                let started = started.clone();
+                Box::pin(async move { started.add_permits(1); std::future::pending().await })
+            })
+        };
+        let mut create = tools(&["conversation_create", "conversation_observe"]);
+        create["toolCalls"][0]["arguments"] = json!(json!({"key":"child", "target":"probe", "material":"inspect"}).to_string());
+        create["toolCalls"][1]["arguments"] = json!(json!({"wait":true}).to_string());
+        let server = fixture(directory.path(), 2, vec![create], execute, None, Arc::new(|_| Decision::Allow));
+        let session = open(&server, &slot).await;
+        session.submit("r1", "question").unwrap();
+        entered(&started, 1).await;
+        let observe_ref = tokio::time::timeout(WAIT, async {
+            loop {
+                let state = session.lock();
+                let reference = state.calls.iter().find(|(reference, call)|
+                    call["name"] == "conversation_observe" && state.active_tool_calls.contains(*reference)
+                    && call["prepared"]["wait"] == true
+                ).map(|(reference, _)| reference.clone());
+                drop(state);
+                if let Some(reference) = reference { break reference; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(session.lock().active_tool_calls.len(), 2, "child execute and actual coordinator await");
+        tokio::time::timeout(WAIT, server.close()).await.unwrap();
+        assert!(session.lock().active_tool_calls.is_empty());
+        let reopened = fixture(directory.path(), 2, vec![], Arc::new(|_| panic!("resume must not execute a user tool")), None, Arc::new(|_| Decision::Allow));
+        let restored = open(&reopened, &slot).await;
+        let (record, submission, seq) = {
+            let state = restored.lock();
+            assert!(state.active_tool_calls.is_empty(), "cold replay never registers");
+            (state.inputs["r1"].clone(), state.submissions["r1"].clone(), state.journal.seq())
+        };
+        // Drive the exact before_round/resume consumer used by explicit recovery, while its
+        // persisted working child remains held. No new dispatch, append or model send occurs.
+        let mut resumed = Box::pin(crate::core::conversation::delegation::before_round(
+            &restored, &submission, &record, Target::Main,
+            record["turnId"].as_str().unwrap(), None,
+        ));
+        assert!(resumed.as_mut().now_or_never().is_none());
+        assert_eq!(restored.lock().active_tool_calls, BTreeSet::from([observe_ref]));
+        assert_eq!(restored.lock().journal.seq(), seq);
+        drop(resumed);
+        assert!(restored.lock().active_tool_calls.is_empty(), "dropping resumed wait releases original identity");
+        reopened.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_authorization_callback_is_not_actual_tool_activity() {
+        let directory = tempfile::tempdir().unwrap();
+        let slot: Slot = Arc::default();
+        let entered_signal = Arc::new(Semaphore::new(0));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let authorize: Authorize = {
+            let (slot, entered_signal, release) = (slot.clone(), entered_signal.clone(), release.clone());
+            Arc::new(move |access| {
+                if access["tool"]["name"] == "echo" {
+                    assert!(active(&slot).is_empty());
+                    entered_signal.add_permits(1);
+                    let (lock, changed) = &*release;
+                    let _released = changed.wait_while(lock.lock().unwrap(), |released| !*released).unwrap();
+                    assert!(active(&slot).is_empty());
+                    return Decision::Deny;
+                }
+                Decision::Allow
+            })
+        };
+        let server = fixture(directory.path(), 1, vec![tools(&["echo"])], Arc::new(|_| panic!("denied")), None, authorize);
+        let session = open(&server, &slot).await;
+        let submission = session.submit("r1", "question").unwrap();
+        entered(&entered_signal, 1).await;
+        assert!(session.lock().active_tool_calls.is_empty());
+        let (lock, changed) = &*release;
+        *lock.lock().unwrap() = true;
+        changed.notify_all();
+        assert_eq!(finish(&submission).await["status"], "completed");
+        server.close().await;
+    }
+
+    /// Cancellation/close drop the real driver-owned tool waits; Journal replay creates no activity.
+    #[tokio::test]
+    async fn cancel_and_close_release_all_actual_tool_guards() {
+        for closing in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let slot: Slot = Arc::default();
+            let started = Arc::new(Semaphore::new(0));
+            let execute: Execute = {
+                let (slot, started) = (slot.clone(), started.clone());
+                Arc::new(move |context| {
+                    assert!(active(&slot).contains(context["callRef"].as_str().unwrap()));
+                    let started = started.clone();
+                    Box::pin(async move { started.add_permits(1); std::future::pending().await })
+                })
+            };
+            let server = fixture(directory.path(), 2, vec![tools(&["echo", "echo"])], execute, None, Arc::new(|_| Decision::Allow));
+            let session = open(&server, &slot).await;
+            let submission = session.submit("r1", "question").unwrap();
+            entered(&started, 2).await;
+            assert_eq!(active(&slot).len(), 2);
+            if closing {
+                tokio::time::timeout(WAIT, server.close()).await.unwrap();
+            } else {
+                tokio::time::timeout(WAIT, session.cancel(Default::default())).await.unwrap().unwrap();
+                assert_eq!(finish(&submission).await["status"], "cancelled");
+                server.close().await;
+            }
+            assert!(active(&slot).is_empty());
+            let reopened = fixture(directory.path(), 2, vec![], Arc::new(|_| panic!("cold open dispatch")), None, Arc::new(|_| Decision::Allow));
+            let restored = reopened.create_session("chat", "00000000-0000-4000-8000-000000000001", json!({"namespace":"test", "id":"alice"})).await.unwrap();
+            assert!(restored.lock().active_tool_calls.is_empty());
+            reopened.close().await;
+        }
+    }
+}
+
+#[cfg(test)]
 mod investigation_budget_tests {
     use super::*;
     use crate::definitions::{LoopChannel, define_loop_channel};
@@ -1131,6 +1841,7 @@ mod investigation_budget_tests {
                 name: "probe".into(), model: "prov/text".into(),
                 instructions: "Probe".into(), ..Default::default()
             }],
+            progress: None,
             initial: Arc::new(|_| Ok(json!({}))),
             advance: Arc::new(|_, _| Box::pin(async { Ok(()) })),
             timeout_ms: None, max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None,

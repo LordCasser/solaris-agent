@@ -75,11 +75,16 @@ function observeValue(state: DelegationState, targets: readonly ConversationEntr
 export async function resumeWait(state: DelegationState, caller: Caller, call: CallRecord): Promise<void> {
   const prepared = prepareArguments(COORDINATION_TOOLS.get('conversation_observe')!, call.rawArguments);
   const targets = resolveTargets(state, caller, prepared);
+  caller.qualify?.();
+  if (state.closing || !caller.live() || caller.signal?.aborted) return;
+  const release = state.port.trackTool(call.callRef);
   try {
     await awaitTargets(state, targets, caller);
   } catch (error) {
     if (state.closing) return;
     throw error;
+  } finally {
+    release();
   }
   if (state.closing || !caller.live()) return;
   completeCall(state, caller, declaredCall(caller, call.callRef), prepared, observeValue(state, targets, caller));

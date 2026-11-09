@@ -5,6 +5,7 @@
     field (`requestId`), never the record's identity. */
 import { ServiceError } from '../../errors/serviceError.js';
 import type { Change } from '../../storage/journal.js';
+import type { ContentBlock } from '../../llm/types.js';
 import { isJsonObject } from '../../util/json.js';
 
 const STATUSES: readonly string[] = ['running', 'completed', 'failed', 'cancelled', 'blocked'];
@@ -26,12 +27,14 @@ export type TurnRecord = {
   deadlineAt?: string;
   finishedAt?: string;
   output?: unknown;
+  /** Actual adopted plain answer; its complete blocks stay on the assistant message. */
+  responseRef?: string;
   code?: string;
 };
 
 /** Outcome one turn settles to; the finish time is added by the committing side. */
 export type TurnOutcome =
-  | { status: 'completed'; output: unknown; answer?: string }
+  | { status: 'completed'; output: unknown; answer?: string; response?: { responseRef: string; blocks: ContentBlock[] } }
   | { status: 'failed'; code: string }
   | { status: 'cancelled' }
   | { status: 'blocked'; code: string };
@@ -49,7 +52,8 @@ export function turnChange(turn: TurnRecord): Change {
 export function terminalTurn(turn: TurnRecord, outcome: TurnOutcome, finishedAt: string): TurnRecord {
   const base = { turnId: turn.turnId, requestId: turn.requestId, startedAt: turn.startedAt, finishedAt,
     ...(turn.deadlineAt === undefined ? {} : { deadlineAt: turn.deadlineAt }) };
-  if (outcome.status === 'completed') return { ...base, status: 'completed', output: outcome.output };
+  if (outcome.status === 'completed') return { ...base, status: 'completed', output: outcome.output,
+    ...(outcome.response === undefined ? {} : { responseRef: outcome.response.responseRef }) };
   if (outcome.status === 'cancelled') return { ...base, status: 'cancelled' };
   return { ...base, status: outcome.status, code: outcome.code };
 }
