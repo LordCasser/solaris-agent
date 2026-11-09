@@ -1,5 +1,5 @@
 /** Read-only projections of committed session, submission, turn and message facts. */
-import type { ConversationMessage } from '../conversation/conversation.js';
+import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
 import { isPrefix } from '../conversation/conversation.js';
 import type { TurnRecord } from '../conversation/turn.js';
 import { ServiceError } from '../../errors/serviceError.js';
@@ -74,15 +74,22 @@ export type LoopSection = {
     the same full body `Session.response()` returns (interactive-channel
     §reasoning-attempt), so history and the accepted response agree. The field
     is present only when the stored message has one: a message saved without
-    blocks gains no invented block. Private fields stay private. */
+    blocks gains no invented block. An assistant message also passes through
+    what it committed: an accepted answer's optional `responseRef` and a tool
+    declaration batch's `toolCalls` keep their stored shape, so every language
+    publishes the same public fields (session-service §messages). Each is
+    copied, and each stays absent when the stored message has none. Private
+    fields stay private. */
 export type MessageView = {
   index: number;
   role: 'user' | 'assistant' | 'tool';
   content: string;
   blocks?: ContentBlock[];
+  responseRef?: string;
   createdAt: string;
   requestId?: string;
   turnId?: string;
+  toolCalls?: ToolCallEntry[];
   name?: string;
   callRef?: string;
   isError?: boolean;
@@ -145,7 +152,9 @@ export function turnView(turn: TurnRecord): SubmissionResult | null {
 
     The accepted answer body is copied block by block in its stored order, so a
     reader can never mutate the persisted record through the projection and a
-    later read still sees the same body. Only the assistant role has one. */
+    later read still sees the same body. Only the assistant role has one. The
+    committed `responseRef` and a tool declaration batch's `toolCalls` pass
+    through with their stored shape, copied the same way. */
 export function messageView(message: ConversationMessage): MessageView | null {
   if (isPrefix(message) || message.role === 'system') return null;
   const view: MessageView = {
@@ -159,6 +168,8 @@ export function messageView(message: ConversationMessage): MessageView | null {
   if (message.role === 'assistant' && message.blocks !== undefined) {
     view.blocks = message.blocks.map(block => ({ type: block.type, text: block.text }));
   }
+  if (message.role === 'assistant' && message.responseRef !== undefined) view.responseRef = message.responseRef;
+  if (message.role === 'assistant' && message.toolCalls !== undefined) view.toolCalls = message.toolCalls.map(call => ({ ...call }));
   if (message.role === 'tool') {
     view.name = message.name ?? '';
     view.callRef = message.callRef ?? '';

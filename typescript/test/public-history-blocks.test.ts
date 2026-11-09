@@ -14,7 +14,7 @@ import type { Session } from '../src/session/session.js';
 import { messageView } from '../src/core/surface/views.js';
 import { PRINCIPAL, PROVIDER } from './fakes.js';
 
-const ASSISTANT_KEYS = ['blocks', 'content', 'createdAt', 'index', 'requestId', 'role', 'turnId'];
+const ASSISTANT_KEYS = ['blocks', 'content', 'createdAt', 'index', 'requestId', 'responseRef', 'role', 'turnId'];
 
 /** One real volume: each open server owns the lock, then a cold open reads the same journal. */
 class HistorySpace {
@@ -92,7 +92,8 @@ test('public history keeps the accepted ordered blocks through Unicode, empty an
   assert.deepEqual(assistant.blocks, original, 'order, empty blocks, adjacency and Unicode survive the projection');
   assert.equal(assistant.content, text);
   assert.deepEqual(Object.keys(assistant).sort(), ASSISTANT_KEYS);
-  assert.equal(Object.hasOwn(assistant, 'responseRef'), false, 'the accepted response reference stays private');
+  assert.equal(assistant.responseRef, stored(session, assistant.index).responseRef, 'the accepted reference passes through as committed');
+  assert.equal(Object.hasOwn(assistant, 'toolCalls'), false, 'a plain answer declares no tool calls');
   assert.deepEqual(assistant.blocks, responseBlocks(session, assistant.index), 'history and the accepted response agree');
   assert.deepEqual(assistant.blocks, stored(session, assistant.index).blocks, 'the projection copies the stored body verbatim');
   assert.equal(Object.hasOwn(page.messages[0], 'blocks'), false, 'only the assistant answer carries blocks');

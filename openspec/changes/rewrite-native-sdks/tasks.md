@@ -15,6 +15,8 @@ F11 以 `9c0f0bb` 独立提交后按队列进入 F12。三语言授权面只读�
 - [x] 源码外实际分发消费与 F12 独立提交 `9925501`：三产物（wheel/tarball/crate 隔离构建）公开入口验证 submit/recover/whenIdle 三门（动作序列恰为词表子集、deny 零写入字节级、recover 收尾照常落盘、冷重开零派发），622 文件 SHA 零差异，证据 `/tmp/solaris-f12-consumers.ueJq3z/`。
 - [x] sol（gpt-6.1-sol）交付后终审及五轮修复闭环：终审确认 B1/B2 与两项入口裁定成立，另判定 B3/B4/排队到期裁定三项阻断；经五轮窄修全部关闭——①settle 拆分（纯收尾+期限判定+过期队首纯丢弃入 settle，晋升/驱动/复活移门后）；②workflow/loop 中断输入期限判定（可观察载体为 loop 轮）；③过期挂起 observe 先判期限再判复活、无中断工作早退也执行过期队首清理；④loop 定时器重装移门后（settle 收尾批落盘调度修订不装表，非恢复 cancel 语义不变）；⑤Rust 首次 allow 恢复即经 ScheduleWait 装表。B4 摘要窗口（每 attempt 发送前复核同冻结 History、provider 零调用、压缩轮恰一次）与词表全集断言随第一轮落地。每轮均先红后绿；sol 逐轮关闭复核，最终裁决 **F12 终审验收成立**。父代终验全量 **Python 1168/0（+1616 子例）、TS 2104/2104、Rust --no-fail-fast 1059/0＋check 零警告**；修复以 follow-up 提交保存。
 
+遗留事项收口（2026-11-10，sol 与父代双分析对齐后执行）：①包卫生提交 `2f37a3f`——git 移除 S3 登记的 check2 探测二进制/源码，Cargo.toml 显式 include 白名单并以 `cargo package --list` 验证 247 文件无 check2，TS build 前清理 dist 根治孤儿输出，A10 口径差按已收敛记录（TS ownsCall 沿 child 父链、Rust 调查 turn 绑定父 requestId，内部 turn 记录属语言编码自由）。②TS 公开消息 DTO 对齐——`messageView` 补 assistant `responseRef` 与 `toolCalls` 原样透传（Python/Rust 整体 clone 本已保留），watch 消息事件共用投影自动获得；根 spec「消息分页的公开形状」补携带措辞；真实链路新测试 3 项＋两处旧"私有"预期按裁定更新，父代亲跑 build＋**2107/2107**，独立提交。
+
 ## F11 原生只读投影与观察（2026-11-06，已验收 `9c0f0bb`）
 
 S5/S7 分别以 `68c71e6`、`86f5ef1` 完成并提交。用户批准按建议继续 F11 → F12，沿用逐阶段验收后独立提交。[F11职责与增量合同](design-f11-surface.md)先确定用量公开读取，再推进活动、事实与观察；Session 保持唯一 Journal／运行态与观察生命周期所有者，surface 只做纯投影。HTTP/SSE 适配不纳入原生包。

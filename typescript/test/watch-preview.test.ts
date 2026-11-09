@@ -336,7 +336,7 @@ test('input delta partial clears after its message', async t => {
   const messageView = (message as { message: { role: string; blocks: unknown; index: number } }).message;
   assert.equal(messageView.role, 'assistant');
   assert.deepEqual(messageView.blocks, [{ type: 'text', text: 'done' }]);
-  // 公开历史投影不携带内部引用;response 绑定在提交记录上核对。
+  // 公开历史投影按提交携带该引用;绑定仍在提交记录上核对。
   const committed = session.journal.records.get(`message:${messageView.index}`);
   assert.ok(isJsonObject(committed) && committed.responseRef === ref);
   const cleared = inputItems.filter(item => item.type === 'snapshot').at(-1);
@@ -650,7 +650,7 @@ test('retained window reconnect before message commit', async t => {
   assert.equal((cleared as { partial?: unknown }).partial, null);
   const message = inputItems.find(item => item.type === 'message');
   assert.ok(message !== undefined);
-  // response 绑定在提交记录上核对(公开历史投影不携带内部引用)。
+  // response 绑定在提交记录上核对(公开历史投影按提交携带同一引用)。
   const view = (message as { message: { index: number } }).message;
   const committed = session.journal.records.get(`message:${view.index}`);
   assert.ok(isJsonObject(committed) && committed.responseRef === parentRef);
