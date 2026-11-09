@@ -27,7 +27,7 @@ import type { DelegationBinding } from '../definitions/delegation.js';
 import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
 import { isJsonObject } from '../util/json.js';
 import type { Change, Journal } from '../storage/journal.js';
-import { deadlineAfter, millisecondsUntil, now } from '../util/time.js';
+import { deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js';
 import { resolveSecret } from './credential.js';
 import { runGeneration } from './generation.js';
 import { runWorkflow } from '../core/execution/workflow/run.js';
@@ -1164,12 +1164,14 @@ export class Session {
 
       The `execute` check gates the resume, not the settlement
       (design-f12 D3): the closures that extend decisions already saved —
-      the result-unknown finalize, the stop-decision settlement, expired
-      deadline handling — run under every decision, and only the re-drive,
-      revival and queue promotion behind the gate wait for allow. A refusal
-      raises forbidden/authorization-unavailable after settling; work that
-      could resume keeps its interrupted state, so a later allowed call
-      resumes it. The parallel-resume guard is unchanged. */
+      the interrupted input's own finalize (deadline-checked first: an
+      expired one ends `deadline`, a live one `result-unknown`), the
+      stop-decision settlement and the expired queued heads' pure
+      discarded/deadline disposal — run under every decision, and only the
+      re-drive, revival and queue promotion behind the gate wait for allow.
+      A refusal raises forbidden/authorization-unavailable after settling;
+      work that could resume keeps its interrupted state, so a later allowed
+      call resumes it. The parallel-resume guard is unchanged. */
   recover(): boolean {
     // Settlement first (priority 1-3 closures): these extend decisions
     // already saved, not new execution, so the gate below rules only the
@@ -1188,13 +1190,16 @@ export class Session {
   }
 
   /** Settlement half of generation recovery: the interrupted input closes
-      with `result-unknown` under every gate decision, and nothing resumes
+      with its own deadline fact first — an expired input ends as the
+      `deadline` failure it had already reached, a live one with
+      `result-unknown` — under every gate decision, and nothing resumes
       (design-f12 D3). */
   private settleInterrupted(): (() => boolean) | null {
     const submission = this.recovering;
     if (submission === null) return null;
     this.recovering = null;
-    this.failInput(submission, this.inputRecord as InputRecord, 'result-unknown');
+    const record = this.inputRecord as InputRecord;
+    this.failInput(submission, record, expired(this.deadlineOf(record.requestId)) ? 'deadline' : 'result-unknown');
     return () => true;
   }
 
@@ -1203,8 +1208,12 @@ export class Session {
       The closures are the priority 1-3 extensions of decisions already saved
       (design-f12 D3), so they run under every gate decision: a saved stop
       decision finishes the input as cancelled and resolves the interruption;
-      the interruption closure commits alone while the input keeps its
-      checkpoint. The returned closure re-drives the input from the checkpoint
+      the input's own deadline is judged next exactly as generation recovery
+      judges it — an expired one ends as the `deadline` failure it had already
+      reached, its investigation closures and, for a loop round, the schedule
+      revision committing in that one batch, and nothing resumes — while a
+      live deadline keeps the checkpoint and lets the interruption closure
+      commit alone. The returned closure re-drives the input from the checkpoint
       — only that resume waits for `execute`, and while it is refused the
       interruption stays pending, so a later allowed recover resumes the same
       input. Loop recovery reuses this settlement for its interrupted round. */
@@ -1219,6 +1228,18 @@ export class Session {
       // The saved stop decision reopened this session, so the investigation
       // closures it finishes belong to the recovery family (§5.5).
       this.finishInput(submission, stopped, true);
+      return () => true;
+    }
+    // The original deadline is judged before the checkpoint is kept, the same
+    // criterion generation recovery applies: an expired one ends as the
+    // `deadline` failure it had already reached — the terminal and the
+    // interrupted investigations' closures commit as one batch, a loop round
+    // carrying its schedule revision too — and nothing re-drives.
+    if (expired(this.deadlineOf(record.requestId))) {
+      this.recovering = null;
+      // The interruption reopened this session, so these closures belong to
+      // the recovery family (§5.5) exactly like the stop settlement above.
+      this.finishInput(submission, { ...record, status: 'failed', code: 'deadline', failedAt: now() }, true);
       return () => true;
     }
     // The interruption closure commits alone: the input itself keeps its
@@ -1300,7 +1321,9 @@ export class Session {
       carries its schedule revision in that batch too, so a finished round and
       its next fixed point are one fact. A recovery finish (`recoverInput`)
       belongs to the reopened session: only then may the plain investigations'
-      unpaired dispatch markers close. */
+      unpaired dispatch markers close, and its batch commits under every gate
+      decision — it adopts the schedule revision but leaves the timer to the
+      gated resume (design-f12 D3). */
   private finishInput(submission: Submission, terminal: TerminalInput, recoverInput = false, qualify?: () => void): void {
     if (this.inputSettled(terminal.requestId)) {
       qualify?.();
@@ -1318,7 +1341,7 @@ export class Session {
     this.inputRecord = stopped;
     this.inputs.set(stopped.requestId, stopped);
     this.workflow?.adoptClosures(closures);
-    this.loop?.adoptSchedule(schedule);
+    this.loop?.adoptSchedule(schedule, !recoverInput);
     if (this.delegation !== null) notify(this.delegation);
     submission.finish(submissionView(stopped));
   }

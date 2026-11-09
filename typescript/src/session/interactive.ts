@@ -424,7 +424,10 @@ export class InteractiveSession {
   /** Settlement half of recovery; returns the resume the `execute` gate rules.
 
       The turn interrupted inside one admitted observe(wait) re-enters that
-      wait from its committed ToolCall; any other interruption point closes as
+      wait from its committed ToolCall while its original deadline is still
+      live; an expired wait can no longer be honored, so it is not revived —
+      it settles as the `deadline` failure below with its call closed per the
+      ordinary interrupted semantics. Any other interruption point closes as
       result-unknown. Its queue consequence is the `interrupted` reading of the
       saved stop decision: a crash that lost this turn's outcome judged
       nothing, so the decision still in force — even one that named another
@@ -433,23 +436,39 @@ export class InteractiveSession {
       discard for followUp. Unclaimed steer always falls back in that terminal
       batch.
 
-      The result-unknown finalize extends the crash's already-saved
-      interruption and the saved stop decision, so it is settlement and runs
-      under every gate decision; the revival and the queue-head start are the
-      resume, and while the resume is refused the interruption state stays as
-      settlement left it (design-f12 D3). With nothing interrupted the
-      settlement is empty and the caller's fallback starts the queued head
+      The settlement only disposes of persistent facts, under every gate
+      decision: the interrupted active input is deadline-checked first, so an
+      expired turn closes as the `deadline` failure it had already reached
+      while a live one keeps result-unknown, and the expired queued heads are
+      dropped by their own `discarded/deadline` revision. It never promotes and
+      never drives: the revival and the queue-head start are the resume, and
+      while the resume is refused the interruption state stays as settlement
+      left it (design-f12 D3). With nothing interrupted the settlement is only
+      the expired heads' pure disposal — an unconditional settle action under
+      every gate decision — and the caller's fallback starts the queued head
       behind the gate. */
   settleRecovery(): (() => boolean) | null {
     const turnId = this.unfinished;
-    if (turnId === null) return null;
+    // The expired heads' pure disposal is an unconditional settle-segment
+    // action (design-f12 D3 priority 3): with no interrupt work of its own
+    // the settlement still commits it before returning, and the caller's
+    // fallback keeps owning the promotion behind the gate.
+    if (turnId === null) {
+      this.discardExpiredHeads();
+      return null;
+    }
     const turn = this.turns.get(turnId);
     if (turn === undefined || turn.status !== 'running') {
       this.unfinished = null;
+      this.discardExpiredHeads();
       return () => false;
     }
     const delegation = this.session.delegation;
-    if (delegation !== null && suspendedCall(delegation, this.mainCaller(turn)) !== undefined) {
+    // A pending observe(wait) revives only while its original deadline is
+    // still live — the same criterion `deadlineOf` bounds the wait by. An
+    // expired one falls through to the settlement below, which closes it as
+    // the `deadline` failure it had already reached.
+    if (delegation !== null && !expired(this.inputs.get(turn.requestId)?.deadlineAt) && suspendedCall(delegation, this.mainCaller(turn)) !== undefined) {
       return () => {
         if (this.unfinished === null) return false;
         resumeAfterRestart(delegation, turn.turnId);
@@ -459,20 +478,22 @@ export class InteractiveSession {
         return true;
       };
     }
-    const failed = terminalTurn(turn, { status: 'failed', code: 'result-unknown' }, now());
+    const code = expired(this.effectiveDeadline(turn.requestId)) ? 'deadline' : 'result-unknown';
+    const failed = terminalTurn(turn, { status: 'failed', code }, now());
     const draft: Draft = { changes: [turnChange(failed)], nextIndex: this.history.length };
     // Only the reopened session closes what a crash left unpaired. A live
     // stop must not: the tool batch closes its own dispatched calls after
     // the stop decision, per the committed order (05-conversations §5.5).
     if (delegation === null) {
-      stageRunningClosures(draft.changes, this.history, this.session.journal.records, { requestId: turn.requestId, turnId: turn.turnId }, this.history.length, 'result-unknown', 'the interrupted turn never confirmed this call');
+      stageRunningClosures(draft.changes, this.history, this.session.journal.records, { requestId: turn.requestId, turnId: turn.turnId }, this.history.length, code, 'the interrupted turn never confirmed this call');
     }
-    this.stageClosures(draft.changes, turn, 'result-unknown');
+    this.stageClosures(draft.changes, turn, code);
     if (this.session.closing || (delegation?.closing ?? false) || this.turns.get(turnId)?.status !== 'running') return () => false;
     const branchId = this.inputs.get(turn.requestId)!.branchId;
     requireCurrentBranch(this.session.journal.records, branchId);
-    settleQueued(this, draft.changes, branchId, 'result-unknown', failed.finishedAt!, !this.session.stopPreservesQueue(turn.requestId, 'interrupted'));
+    settleQueued(this, draft.changes, branchId, code, failed.finishedAt!, !this.session.stopPreservesQueue(turn.requestId, 'interrupted'));
     this.commit(draft.changes, 'interactive-turn');
+    this.discardExpiredHeads();
     this.unfinished = null;
     if (delegation !== null) notify(delegation);
     this.publish();
@@ -480,6 +501,27 @@ export class InteractiveSession {
       this.resumeQueue();
       return true;
     };
+  }
+
+  /** Settle's expired-head disposal: the deadline fact of the surviving queue.
+
+      Walking the FIFO the same way the later promotion will, every expired
+      `next-turn` head closes as `discarded/deadline` and the scan stops at
+      the first head an allowed pump would start. The revision commits on its
+      own, under every gate decision (design-f12 D3 priority 3), and never
+      starts a turn — promotion stays behind the `execute` gate. */
+  private discardExpiredHeads(): void {
+    if (this.active !== null) return;
+    const draft: Draft = { changes: [], nextIndex: this.history.length };
+    for (const requestId of this.queue) {
+      const input = this.inputs.get(requestId);
+      if (input === undefined || input.status !== 'queued' || input.delivery === 'next-step') continue;
+      if (!expired(input.deadlineAt)) break;
+      draft.changes.push(discardChange(input, 'deadline'));
+    }
+    if (draft.changes.length === 0) return;
+    this.commit(draft.changes);
+    this.publish();
   }
 
   /** Start the queued head once no open turn holds the conversation's slot.

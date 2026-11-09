@@ -421,6 +421,52 @@ def pump(session) -> None:
         resume_queue(session)
 
 
+def branch_inputs(session) -> list[dict]:
+    """One current branch's input records in admission order."""
+    branch_id = session.journal.records["current"]["branchId"]
+    return [record for record in session._inputs.values()
+            if record.get("branchId") == branch_id]
+
+
+def _discard_expired(session, record) -> None:
+    """Commit one expired queued input's discarded/deadline terminal.
+
+    Pure persistent revision (design-f12 B3+③): an expired queued input is
+    terminal delivery state without a turn, so its deadline verdict is a
+    durable fact whatever the recovery verdict is; it promotes and drives
+    nothing.
+    """
+    discarded = {**record, "status": "discarded", "code": "deadline",
+                 "discardedAt": now()}
+    batch = [{"id": "input:" + record["requestId"], "value": discarded}]
+    session.append(batch)
+    apply_changes(session, batch)
+    session._submissions[record["requestId"]].finish(
+        submission_view(discarded))
+
+
+def discard_expired_heads(session) -> None:
+    """Settle expired queued heads under every verdict; promote nothing.
+
+    Recovery's settle segment (design-f12 B3+③): the scan follows
+    `resume_queue` — an open turn holds the queue and the first surviving
+    head stops it — but only the expired head's durable discarded/deadline
+    revision commits here; the survivor's promotion stays behind the
+    `execute` gate.
+    """
+    records = branch_inputs(session)
+    if any(session._turns.get(record.get("turnId"), {}).get("status")
+           in OPEN_TURNS for record in records):
+        return
+    for record in records:
+        if (record["status"] == "queued"
+                and record.get("delivery", inbox.NEXT_TURN) == inbox.NEXT_TURN):
+            if expired(record.get("deadlineAt")):
+                _discard_expired(session, record)
+                continue
+            return
+
+
 def resume_queue(session) -> bool:
     """Start the first unexpired queued input when no work holds the conversation.
 
@@ -429,9 +475,7 @@ def resume_queue(session) -> bool:
     it here and keep scanning in FIFO order. Running and blocked turns still
     hold the queue at their original position.
     """
-    branch_id = session.journal.records["current"]["branchId"]
-    records = [record for record in session._inputs.values()
-               if record.get("branchId") == branch_id]
+    records = branch_inputs(session)
     if any(session._turns.get(record.get("turnId"), {}).get("status")
            in OPEN_TURNS for record in records):
         return False
@@ -439,14 +483,7 @@ def resume_queue(session) -> bool:
         if (record["status"] == "queued"
                 and record.get("delivery", inbox.NEXT_TURN) == inbox.NEXT_TURN):
             if expired(record.get("deadlineAt")):
-                discarded = {**record, "status": "discarded", "code": "deadline",
-                             "discardedAt": now()}
-                batch = [{"id": "input:" + record["requestId"],
-                          "value": discarded}]
-                session.append(batch)
-                apply_changes(session, batch)
-                session._submissions[record["requestId"]].finish(
-                    submission_view(discarded))
+                _discard_expired(session, record)
                 continue
             promote(session, record)
             return True

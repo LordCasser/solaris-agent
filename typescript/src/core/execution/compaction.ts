@@ -107,7 +107,7 @@ export function compactBeforeDispatch(port: CompactionPort, history: ContextHist
 
 /** Only the summary path yields; an input that fits keeps the old dispatch timing. */
 async function summarizeAndAdopt(port: CompactionPort, history: ContextHistory, frozen: FrozenAnswer, fact: CompactionRecord, span: Span, ref: string, request: FrozenRequest, references: readonly string[], budget: number): Promise<FrozenAnswer | null> {
-  const candidate = await sampleSummary(port, ref, request);
+  const candidate = await sampleSummary(port, history, ref, request);
   if (stopped(port)) return null;
   checkDeadline(port);
   const verdict = checkSummary(candidate, references);
@@ -116,12 +116,21 @@ async function summarizeAndAdopt(port: CompactionPort, history: ContextHistory, 
 }
 
 /** Retry only a failed model dispatch, under the same request and original bounds. */
-async function sampleSummary(port: CompactionPort, ref: string, request: FrozenRequest): Promise<ModelResult | null> {
+async function sampleSummary(port: CompactionPort, history: ContextHistory, ref: string, request: FrozenRequest): Promise<ModelResult | null> {
   for (const number of [1, 2]) {
     if (stopped(port)) return null;
     checkDeadline(port);
     port.check();
     const secret = port.secret();
+    if (stopped(port)) return null;
+    checkDeadline(port);
+    // Every summary attempt owns the dispatch window (design-f12 D4): the
+    // execute check and credential resolution above may re-enter the business
+    // and revoke a source, so the frozen History's current read right is
+    // rechecked once after the last of them and before the attempt exists —
+    // the refusal follows the same failure path as the adoption recheck and
+    // never reaches the provider.
+    history.recheck();
     if (stopped(port)) return null;
     checkDeadline(port);
     const pending = { ...pendingAttempt(), number };

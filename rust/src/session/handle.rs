@@ -15,8 +15,8 @@ use super::SessionKind;
 use super::driver::drive;
 use super::r#loop as loop_session;
 use super::state::{
-    Finalize, INBOX_PREFIX, INPUT_PREFIX, SessionState, Target, change, input_id, stopped_terminal,
-    turn_id,
+    Finalize, INBOX_PREFIX, INPUT_PREFIX, SessionState, Target, change, deadline_of, input_id,
+    stopped_terminal, turn_id,
 };
 use super::submission::Submission;
 use super::workflow;
@@ -30,7 +30,7 @@ use crate::records::attempt::select_attempts;
 use crate::records::checkpoint;
 use crate::records::r#loop as schedule;
 use crate::storage::Journal;
-use crate::util::{clone, now};
+use crate::util::{clone, expired, now};
 
 /// 宿主授权裁决:放行、当前主体明确无权、或当前无法确认。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,8 +492,9 @@ impl Session {
     /// interactive 的这次失败同批处置 followUp，并将未 claim next-step 退化
     /// 为 next-turn（只有已保存的失败或停止决定可以处置队列）。已保存的停止决定优先,按 cancelled 收尾
     /// 它点名的输入。中断前挂起在已接纳 observe(wait) 上的 turn 例外:它
-    /// 的模型轮已闭合,等待从原 ToolCall 重建——child 子树同规则续跑或以
-    /// `result-unknown` 闭合,turn 驱动任务重新启动。须在宿主运行时内调用。
+    /// 的模型轮已闭合,等待从原 ToolCall 重建——期限已过的等待除外,它先判
+    /// 自己的原期限并沿既有 deadline 路径收尾,不可复活;child 子树同规则
+    /// 续跑或以 `result-unknown` 闭合,turn 驱动任务重新启动。须在宿主运行时内调用。
     ///
     /// 这次收尾标记为 `Finalize::Interrupted`:结局是被崩溃丢掉的、没人判过
     /// 这个 turn,所以仍有效的 `queue=preserve` 决定继续管辖它——即使决定点名
@@ -525,31 +526,42 @@ impl Session {
 
     /// interactive/generation 恢复的收尾段:不可续行的中断现在收尾,无论门
     /// 裁决如何;它欠的队首启动属于续行([`Resume::PumpQueue`]),等门放行。
-    /// 挂起在 observe(wait) 的 turn 不收尾:保持原状,获准的 recover 复活它。
+    /// 挂起在 observe(wait) 的 turn 不收尾:保持原状,获准的 recover 复活它
+    /// ——期限先判,已过原期限的等待不可复活,沿既有 deadline 路径收尾。
+    ///
+    /// 收尾只落纯持久事实(design-f12 D3):已保存停止决定优先;中断输入先判
+    /// 自己的原期限——到期沿既有期限路径以 `deadline` 收尾,未到期才是没人
+    /// 判过的 `result-unknown`。interactive 在收尾后只丢弃过期队首,不晋升、
+    /// 不驱动、不重装调度,存活队首原地等待获准续行的 pump。
     fn settle_interrupted(self: &Arc<Self>) -> Result<Option<Resume>> {
         // 只读发现中断;清槽发生在收尾或获准的续行内:被拒的 recover 不消耗
         // 中断,原输入保持恢复资格,获准后再次调用恢复同一输入。
         let recovering = self.lock().recovering.clone();
         let Some(submission) = recovering else {
+            // 无中断工作的早退(停止终态已存、晋升前崩溃等)同样完成收尾段的
+            // 纯事实处置:只丢弃已过期的队首,不晋升、不派发,门语义不变。
+            self.discard_expired_heads()?;
             return Ok(None);
         };
         let request_id = submission.request_id.clone();
         let record = self
             .record(&request_id)
             .ok_or_else(|| Error::new("corrupt-session", 503))?;
-        if self.resumable(&record) {
+        // 期限先于等待复活判定:过期的挂起等待不可复活。
+        let expired = expired(deadline_of(&self.main_turn_record(&record)).as_deref());
+        if !expired && self.resumable(&record) {
             return Ok(Some(Resume::ResumeWait(submission)));
         }
         self.lock().recovering.take();
-        self.fail_input(
-            &submission,
-            &request_id,
-            "result-unknown",
-            Finalize::Interrupted,
-        )?;
-        // 已保存的停止决定要求保留队列时,这次收尾没有丢弃它们:提升队首,别把
-        // 保留的输入留在无人推进的状态。丢弃过队列时提升自然找不到队首,所以
-        // 这里不按选择分支。
+        let code = if expired { "deadline" } else { "result-unknown" };
+        if self.channel.is_interactive() {
+            self.settle_interrupted_turn(&submission, &request_id, code)?;
+        } else {
+            self.fail_input(&submission, &request_id, code, Finalize::Interrupted)?;
+        }
+        // 已保存的停止决定要求保留队列时,这次收尾没有丢弃它们:获准续行的
+        // pump 提升队首,别把保留的输入留在无人推进的状态。丢弃过队列时提升
+        // 自然找不到队首,所以这里不按选择分支。
         Ok(Some(Resume::PumpQueue))
     }
 
@@ -557,7 +569,8 @@ impl Session {
     ///
     /// 尾部仍挂起的 observe(wait) 调用就是该 turn 的已提交位置:它的模型轮
     /// 已闭合(工具批存在),等待从原 ToolCall 重建;其余中断点一律
-    /// `result-unknown` 收尾。
+    /// `result-unknown` 收尾。调用方先判原期限:已到期的等待不进本判定,
+    /// 沿 deadline 路径收尾。
     fn resumable(&self, record: &Value) -> bool {
         if !self.channel.is_interactive() {
             return false;
@@ -1196,11 +1209,13 @@ pub(crate) enum Resume {
     ResumeWait(Arc<Submission>),
     /// workflow/loop 输入从最后检查点重驱动。
     Drive(Arc<Submission>),
-    /// 已保存停止决定的收尾已完成:无续行,恢复按已处理返回。
+    /// 收尾已按已处理返回:非 loop 输入,或 loop 调度已停止/受阻——没有
+    /// 可重启用的未来触发(仍等待的 loop 调度走 [`Resume::ScheduleWait`])。
     Finished,
     /// interactive 收尾后提升队首(queue=preserve 保留的输入)。
     PumpQueue,
-    /// loop 空闲调度:跳过离线期间已过时点并重装定时器。
+    /// loop 仍等待的调度:跳过离线期间已过时点并重装定时器(空闲恢复与
+    /// 收尾已完成轮的门后续行共用)。
     ScheduleWait(Value),
 }
 

@@ -144,6 +144,8 @@ pub(crate) async fn compact_before_dispatch(
         secret,
         deadline,
         qualification,
+        history,
+        target,
     )
     .await?;
     qualification::check(session, qualification)?;
@@ -241,10 +243,30 @@ async fn sample_summary(
     secret: &str,
     deadline: Option<&'_ str>,
     qualification: Option<&dyn Qualification>,
+    history: &ContextHistory,
+    target: Target<'_>,
 ) -> Result<Option<Value>> {
     for number in 1..=2 {
         if !can_execute(session, submission, deadline, qualification)? {
             return Ok(None);
+        }
+        // 摘要 attempt 的派发前窗口(design-f12 D4):execute 授权之后、发送
+        // 之前,对同一冻结 History 复核一次材料当前读取权——摘要正文来自
+        // 这份原文,业务可在任何宿主回调里撤它的权,先发后查会让被撤材料
+        // 进 provider。拒绝沿既有失败路径(deny→failed,不明→经驱动器映射
+        // blocked)收束本轮,provider 零调用;采用前复查保持。
+        if let Err(error) = history.authorize(session, target) {
+            let error = expiry_first(deadline, error);
+            let mut terminal = failed_attempt(&error.code, None);
+            terminal["number"] = json!(number);
+            qualification::record_attempt(
+                session,
+                qualification,
+                &submission.request_id,
+                reference,
+                &terminal,
+            )?;
+            return Err(error);
         }
         let mut pending = pending_attempt();
         pending["number"] = json!(number);

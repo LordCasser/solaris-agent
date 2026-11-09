@@ -5,8 +5,10 @@ request against `B = W - O - H`, select the oldest closed range, sample the
 summary through the same binding without tools, and commit the adoption once.
 The trigger consumes the round's already authorized fixed history and rechecks
 stop, close, deadline, execution and source authority after sampling, before
-adoption; pure block projection lives in core/context. Interrupted-summary
-recovery is separate.
+adoption; each summary attempt additionally rechecks the same frozen history
+after its last host callback and before its own send (design-f12 B4), so a
+basis revoked in that window costs zero provider calls. Pure block projection
+lives in core/context. Interrupted-summary recovery is separate.
 
 No declaration carries a headroom or a retained-tail budget yet, so `H` stays 0
 and a quarter of `B` is kept as recent verbatim history; `core/context/
@@ -67,7 +69,8 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
         return frozen
     previous_ref = previous["source"] if previous is not None else None
     _start(carrier, request_ref, request, span, summary_ref, summary, previous_ref)
-    candidate = await _sample(carrier, record, summary_ref, summary, secret)
+    candidate = await _sample(carrier, record, summary_ref, summary, secret,
+                              history.recheck)
     if not _can_continue(carrier, record):
         return frozen
     if candidate is None:
@@ -166,7 +169,7 @@ def _start(carrier, request_ref, request, span, summary_ref, summary,
     carrier.apply_batch(batch)
 
 
-async def _sample(carrier, record, summary_ref, request, secret):
+async def _sample(carrier, record, summary_ref, request, secret, recheck):
     """Sample one summary request within its two attempts; None when it fails.
 
     The summary keeps the original deadline and never resets the main
@@ -174,6 +177,11 @@ async def _sample(carrier, record, summary_ref, request, secret):
     summary that returns but fails the candidate check is not retried at all,
     so no repair round is ever added. Each dispatch has its own attempt number;
     pending and terminal updates retain that identity and observed spend.
+    Every attempt rechecks the frozen History's read right after its last
+    host callback and before the send (design-f12 B4, the round's
+    dispatch-window mechanism): a callback that revoked a source's read right
+    fails through the existing ServiceError mapping (deny → failed,
+    unknown → blocked) with zero provider calls and no attempt record.
     """
     for number in range(1, SUMMARY_ATTEMPTS + 1):
         if not _can_continue(carrier, record):
@@ -182,6 +190,11 @@ async def _sample(carrier, record, summary_ref, request, secret):
             carrier.check("execute")
             if not _can_continue(carrier, record):
                 return None
+        # Send-window recheck (design-f12 B4): the host callbacks above may
+        # have revoked a source's current read right after this frozen
+        # History was authorized; the same entry as the round's dispatch
+        # window fails here, before the attempt exists and before the send.
+        recheck()
         attempt = {**pending_attempt(), "number": number}
         if not carrier.record_attempt(record["requestId"], summary_ref, attempt):
             return None

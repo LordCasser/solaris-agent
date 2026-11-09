@@ -346,7 +346,9 @@ fn waiting_for(session: &Session, state: &SessionState, original: &Value) -> boo
 }
 
 /// 显式恢复的收尾段:被打断轮的收尾经 workflow 的收尾段执行(任何门裁决下),
-/// 空闲调度的重派生属续行,等 `execute` 门放行(design-f12 D3)。
+/// 空闲调度与收尾已完成轮仍等待的调度,重派生属续行,等 `execute` 门放行
+/// (design-f12 D3)——获准的首次恢复即经 `ScheduleWait`/`resume_wait` 装表,
+/// 无需再次调用。
 ///
 /// 空闲离线期间跨过的时点一个都不补跑,只保留未来那一个(见
 /// [`resume_wait`]);重复恢复不改变正常等待,也不重复注册唤醒。
@@ -361,7 +363,8 @@ pub(crate) fn settle(session: &Arc<Session>) -> Result<Option<Resume>> {
     Ok(record.map(Resume::ScheduleWait))
 }
 
-/// 空闲调度的续行段:跳过所有离线期间已到点的时点并重新派生定时器。
+/// 等待调度的续行段(空闲恢复与收尾已完成轮的门后续行共用):跳过所有
+/// 离线期间已到点的时点并重新派生定时器。
 ///
 /// 恢复时点仍早于下一时点时保留它并重装唤醒;关闭后不跳过也不重装,调度
 /// 原样等待获准后的下一次恢复。

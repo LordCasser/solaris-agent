@@ -133,10 +133,12 @@ export class LoopSession {
 
       The schedule is the timer's only source of truth: a running, stopped or
       blocked schedule admits no timer, a waiting one arms exactly the next
-      point. */
-  apply(value: LoopRecord): void {
+      point. A `false` rearm only mirrors: the recovery settlement commits
+      its terminal batch under every gate decision, so its timer belongs to
+      the gated resume (design-f12 D3). */
+  apply(value: LoopRecord, rearm = true): void {
     this.record = value;
-    this.rearm();
+    if (rearm) this.rearm();
   }
 
   /** The schedule revision that belongs in one round's terminal batch.
@@ -195,9 +197,9 @@ export class LoopSession {
   }
 
   /** Mirror the schedule revision of one committed batch; other ids are not ours. */
-  adoptSchedule(changes: readonly Change[]): void {
+  adoptSchedule(changes: readonly Change[], rearm = true): void {
     for (const change of changes) {
-      if (change.id === LOOP_KEY) this.apply(change.value as LoopRecord);
+      if (change.id === LOOP_KEY) this.apply(change.value as LoopRecord, rearm);
     }
   }
 
@@ -221,16 +223,24 @@ export class LoopSession {
   /** Settlement half of loop recovery; returns the gated resume (design-f12 D3).
 
       The interrupted round's saved-decision closures run through the session's
-      workflow settlement whatever the resume gate decides; re-deriving the
-      next fixed point and re-arming the timer is the resume the `execute`
-      gate rules. */
+      workflow settlement whatever the resume gate decides, and its terminal
+      batch adopts the schedule revision without arming the timer; re-deriving
+      the next fixed point and re-arming the timer is the resume the `execute`
+      gate rules, so the returned closure re-arms once the gate allows —
+      covering the settled round whose only remaining business is the waiting
+      schedule (a round still holding the schedule installs nothing here). */
   settleRecovery(): (() => boolean) | null {
     const workflow = this.session.workflow;
     const resumeRound = workflow === null ? null : this.session.settleWorkflow(workflow);
-    if (resumeRound !== null) return resumeRound;
-    const record = this.record;
-    if (record === null) return null;
-    return () => this.resumeWait(record);
+    if (resumeRound === null) {
+      const record = this.record;
+      return record === null ? null : () => this.resumeWait(record);
+    }
+    return () => {
+      const resumed = resumeRound();
+      this.rearm();
+      return resumed;
+    };
   }
 
   /** Derive the one in-process timer from the persisted schedule. */

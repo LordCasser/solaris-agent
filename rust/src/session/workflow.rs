@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::handle::{Resume, Session};
 use super::state::{
-    InvestigationState, SessionState, change, input_id, settled_as, settled_record,
+    InvestigationState, SessionState, change, deadline_of, input_id, settled_as, settled_record,
     stopped_terminal, turn_id,
 };
 use super::submission::Submission;
@@ -22,9 +22,9 @@ use crate::core::surface::submission_view;
 use crate::core::tool::stage_open_closures;
 use crate::definitions::{Channel, WorkflowChannel};
 use crate::errors::{Error, Result};
-use crate::records::checkpoint;
+use crate::records::{checkpoint, r#loop as loop_schedule};
 use crate::session::Target;
-use crate::util::now;
+use crate::util::{expired, now};
 
 /// 组装 workflow 接纳批:已接纳输入与首个检查点同批提交。
 ///
@@ -147,7 +147,7 @@ pub(crate) fn fail_input(
     terminal["status"] = json!("failed");
     terminal["code"] = json!(code);
     terminal["failedAt"] = json!(now());
-    publish(session, submission, request_id, terminal)
+    publish(session, submission, request_id, terminal, code, true)
 }
 
 /// 组装停止批:停止决定、cancelled 终态、调查闭合与调度 revision。
@@ -268,10 +268,16 @@ pub(crate) fn adopt(session: &Session) -> Result<()> {
 /// 恢复的收尾段:已保存停止决定的收尾与被打断调查的闭合,在任何门裁决下
 /// 执行(design-f12 D3)。
 ///
-/// 检查点是恢复锚,所以输入本身不因重启失败:活动调查以 `result-unknown`
-/// 闭合(未配对调用同批配对),已保存的停止决定优先,输入按 cancelled 收尾。
-/// 返回的续行([`Resume::Drive`],从最后检查点重入 `advance`)是唯一等
-/// `execute` 门放行的部分;被拒时中断保持原状,获准后再次 recover 续行。
+/// 已保存的停止决定优先,输入按 cancelled 收尾。没有决定的中断输入先判自己
+/// 的原期限(与 interactive/generation 的收尾段同判据):已到期沿既有
+/// deadline 终态路径以 `failed`/`deadline` 收尾,被打断调查保持没人判过的
+/// `result-unknown` 同批闭合;未到期检查点仍是恢复锚,输入不因重启失败,
+/// 活动调查以 `result-unknown` 闭合(未配对调用同批配对)。两个收终态的
+/// 分支都只落纯持久事实:loop 轮的调度修订同批落盘但收尾段不装表——重
+/// 启用属获准的续行,门放行的**同一次**恢复即经 [`Resume::ScheduleWait`]
+/// (`resume_wait`)装上仍等待的调度,被拒与未决零装表。返回的续行
+/// ([`Resume::Drive`],从最后检查点重入 `advance`)是唯一等 `execute` 门
+/// 放行的部分;被拒时中断保持原状,获准后再次 recover 续行。
 pub(crate) fn settle(session: &Arc<Session>) -> Result<Option<Resume>> {
     // 只读发现中断;清槽发生在收尾或获准的续行内:被拒的 recover 不消耗中断,
     // 原输入保持恢复资格,获准后再次调用恢复同一输入。
@@ -287,21 +293,48 @@ pub(crate) fn settle(session: &Arc<Session>) -> Result<Option<Resume>> {
     };
     if let Some(stopped) = stopped {
         session.lock().recovering.take();
-        publish(session, &submission, &request_id, stopped)?;
-        return Ok(Some(Resume::Finished));
+        publish(session, &submission, &request_id, stopped, "cancelled", false)?;
+        return Ok(Some(schedule_resume(session)));
+    }
+    // 到期判定收尾不驱动:到期说明这轮已不可能从检查点继续,续行留给获准的
+    // recover,这里只落已可判定的期限事实。
+    if expired(deadline_of(&record).as_deref()) {
+        session.lock().recovering.take();
+        let terminal = settled_as(&record, "failed", Some("deadline"));
+        publish(session, &submission, &request_id, terminal, "result-unknown", false)?;
+        return Ok(Some(schedule_resume(session)));
     }
     close_investigations(session, &request_id, "result-unknown")?;
     Ok(Some(Resume::Drive(submission)))
 }
 
+/// 收尾分支的门后续行:loop 仍等待的调度属获准恢复的重启用,门放行即与
+/// 空闲恢复同一续行(跳过已过时点并重装唤醒);调度已停止/受阻或非 loop
+/// 轮没有可重启用的未来触发,按已处理返回(design-f12 D3)。
+fn schedule_resume(session: &Session) -> Resume {
+    let schedule = session.lock().schedule.clone();
+    match schedule {
+        Some(record) if !loop_schedule::holds_no_wait(&record) => Resume::ScheduleWait(record),
+        _ => Resume::Finished,
+    }
+}
+
 /// 提交一条 workflow 输入的终态并发布投影;活动调查同批闭合。
 ///
-/// 停止决定晚于终态时以它的收尾为准;已收尾的记录不再改写。
+/// 停止决定晚于终态时以它的收尾为准;已收尾的记录不再改写。调查闭合原因
+/// `closure_code` 由调用方给出:执行链失败与停止收尾沿用终态自己的 code,
+/// 恢复收尾段的到期收尾只判输入的期限,被打断调查保持没人判过的
+/// `result-unknown`。`rearm` 决定提交后是否按最新调度重装定时器:执行链的
+/// 普通终态照旧重装(loop 正常轮转仍自动调度),恢复收尾段不重装——它在
+/// 任何门裁决下落盘调度事实,被拒的 recover 不得经收尾重启用度,获准的
+/// 恢复经 `Resume::ScheduleWait`/`resume_wait` 重新装上(design-f12 D3)。
 fn publish(
     session: &Session,
     submission: &Submission,
     request_id: &str,
     terminal: Value,
+    closure_code: &str,
+    rearm: bool,
 ) -> Result<()> {
     // 关闭已开始:终态与调查闭合都不提交,检查点保持可恢复。
     if session.closing() {
@@ -312,17 +345,16 @@ fn publish(
         return Ok(());
     }
     let terminal = stopped_terminal(state.stop.as_ref(), &terminal).unwrap_or(terminal);
-    let code = terminal["code"]
-        .as_str()
-        .or_else(|| terminal["status"].as_str())
-        .unwrap_or_default()
-        .to_owned();
     let mut changes = vec![change(input_id(request_id), terminal.clone())];
-    stage_closures(&state, &mut changes, request_id, &code)?;
+    stage_closures(&state, &mut changes, request_id, closure_code)?;
     // 一条 loop 轮在终态同一批里推进它留下的调度。
     changes.extend(crate::session::r#loop::terminal_changes(&state, &terminal));
     state.append(&changes)?;
-    state.apply(&changes);
+    if rearm {
+        state.apply(&changes);
+    } else {
+        state.apply_records(&changes);
+    }
     submission.finish(submission_view(&terminal, None));
     Ok(())
 }

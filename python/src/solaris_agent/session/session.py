@@ -16,7 +16,7 @@ from ..errors import ServiceError
 from ..records import checkpoint
 from ..records import loop as loop_records
 from ..util.json_copy import clone
-from ..util.time import now, seconds_until
+from ..util.time import expired, now, seconds_until
 from . import (activity, admission, branch_view, branches, context, continuation, facts,
                history, idle, input_list, inputs, interactive,
                loop as loop_session, progress, response, steer, stop, tool_value, usage,
@@ -364,12 +364,18 @@ class Session:
         """Queue committed activity; caller still owns apply and publication."""
         watch.notify(self, seq, batch)
 
-    def apply_batch(self, batch) -> None:
-        """Mirror one committed batch into the in-memory projections."""
+    def apply_batch(self, batch, *, rearm_loop=True) -> None:
+        """Mirror one committed batch into the in-memory projections.
+
+        `rearm_loop=False` mirrors a settle-time schedule revision without
+        re-deriving the timer (B3): the committed next point stays the fact,
+        while the recover gate owns re-arming through the resume half.
+        """
         interactive.apply_changes(self, batch)
         for change in batch:
             if change["id"] == loop_records.LOOP_KEY:
-                loop_session.apply(self, change["value"])
+                loop_session.apply(self, change["value"],
+                                   rearm_timer=rearm_loop)
 
     def loop_terminal(self, terminal) -> list:
         """The loop schedule revision that belongs in one round's terminal batch."""
@@ -647,7 +653,8 @@ class Session:
             interactive.pump(self)
         return completed
 
-    def fail_input(self, submission, record, code, *, interrupted=False) -> None:
+    def fail_input(self, submission, record, code, *, interrupted=False,
+                   pump=True) -> None:
         """Persist the failed terminal record and publish the failure.
 
         An interactive failure closes its turn and discards the queued inputs
@@ -656,12 +663,17 @@ class Session:
         their open tool calls in the same batch. `interrupted` marks the
         outcome a crash lost rather than one the service judged (see
         `recover`); it is the only shape that also honors a decision naming
-        another input.
+        another input. `pump` hands the freed conversation slot to the next
+        queued input on the driving failure paths; recovery's settlement
+        closes with `pump=False` because the queue-head promotion is the
+        resume the `execute` gate rules (design-f12 B3+③), never a
+        settlement step.
         """
         if self.interactive:
             interactive.close_turn(self, submission, self._turn_of(record),
                                    "failed", code=code, interrupted=interrupted)
-            interactive.pump(self)
+            if pump:
+                interactive.pump(self)
         elif self.kind in ("workflow", "loop"):
             terminal = {**record, "status": "failed", "code": code,
                         "failedAt": now()}
@@ -957,30 +969,39 @@ class Session:
         `queue=preserve` decision governs it even when it named the input the
         crash had already left behind. A stop decision saved before the crash
         keeps precedence and finishes its own input as cancelled instead. A
-        turn interrupted while suspended in one observe wait resumes instead:
-        the wait rebuilds from the admitted ToolCall and its children keep
-        running. Call inside the host event loop so a resumed turn can start;
+        turn interrupted while suspended in one observe wait resumes instead
+        while its original deadline still lives — the wait rebuilds from the
+        admitted ToolCall and its children keep running; an expired
+        suspension is not a revival position, the deadline judgment below
+        runs first and lands the deadline terminal. Call inside the host
+        event loop so a resumed turn can start;
         a loop session additionally re-derives its next fixed point and
         re-arms the timer there.
 
         The `execute` check gates the resume, not the settlement
-        (design-f12 D3): the closures that extend decisions already saved —
-        the result-unknown finalize, the stop-decision settlement, expired
-        deadline handling — run under every decision, and only the re-drive,
-        revival and queue promotion behind the gate wait for allow. A refusal
-        raises forbidden/authorization-unavailable after settling; work that
-        could resume keeps its interrupted state, so a later allowed call
-        resumes it. The parallel-resume guard is unchanged.
+        (design-f12 D3): the settlement is pure persistent fact disposal and
+        runs under every decision — the interrupted input's own finalize and
+        the expired queued head's discarded/deadline revision — while the
+        re-drive, revival and queue promotion behind the gate wait for allow.
+        An active input is first judged by its original deadline: an expired
+        one lands the deadline terminal (priority 3, the existing deadline
+        path and cause word), only a live interruption lands result-unknown;
+        a saved stop decision keeps precedence inside the turn closure. A
+        refusal raises forbidden/authorization-unavailable after settling;
+        work that could resume keeps its interrupted state, so a later
+        allowed call resumes it. The parallel-resume guard is unchanged.
         """
-        # Settlement first (priority 1-3 closures): these extend decisions
-        # already saved, not new execution, so the gate below rules only the
-        # resume (design-f12 D3).
+        # Settlement first (priority 1-3 closures): pure fact disposal under
+        # every decision (design-f12 D3 + B3+③) — no promotion, no driving,
+        # no wait revival; the gate below rules only the resume.
         if self.kind == "loop":
             resume = loop_session.settle(self)
         elif self.kind == "workflow":
             resume = workflow.settle(self)
         else:
             resume = self._settle_interrupted()
+        if self.interactive:
+            interactive.discard_expired_heads(self)
         self.check("execute")
         if resume is not None:
             return resume()
@@ -991,16 +1012,23 @@ class Session:
     def _settle_interrupted(self):
         """Settlement half of recovery for generation/interactive inputs.
 
-        A non-resumable interruption finalizes now (result-unknown, or a
-        saved stop decision's cancelled) whatever the resume gate decides;
-        the queue-head start it may owe stays behind the gate. A turn
-        suspended in one observe wait settles nothing and stays pending: a
-        later allowed recover resumes the same interruption.
+        A non-resumable interruption finalizes now — the original deadline's
+        terminal when already expired, result-unknown for a live
+        interruption, or a saved stop decision's cancelled — whatever the
+        resume gate decides, and promotes nothing (`pump=False`): the
+        queue-head start it may owe stays behind the gate. A turn suspended
+        in one observe wait whose original deadline still lives settles
+        nothing and stays pending: a later allowed recover resumes the same
+        interruption. An expired suspension is not a revival position — it
+        lands the deadline terminal like any other interruption, and its
+        wait closes with the turn's existing interruption semantics.
         """
         if self._recovering is None:
             return None
         submission, record = self._recovering
-        if self._resumable(record):
+        # 期限判定先于复活资格(B3):已到期的挂起等待不再是可复活位置,
+        # 与其他中断一样按 deadline 终态收尾,等待随 turn 既有中断语义闭合。
+        if not expired(record.get("deadlineAt")) and self._resumable(record):
 
             def resume():
                 if self._recovering is None:
@@ -1011,8 +1039,13 @@ class Session:
                 return True
             return resume
         self._recovering = None
-        self.fail_input(submission, record, "result-unknown",
-                        interrupted=True)
+        if expired(record.get("deadlineAt")):
+            # 期限在崩溃前已成立:按 deadline 终态判定(优先序 3),不是
+            # 丢失的结果;已保存的停止决定仍在 close_turn 内保持先位。
+            self.fail_input(submission, record, "deadline", pump=False)
+        else:
+            self.fail_input(submission, record, "result-unknown",
+                            interrupted=True, pump=False)
         # 停止决定要求保留队列时,这次收尾没有丢弃它们:获准续行后按原序
         # 启动队首,别把保留的输入留在无人推进的状态。丢弃过队列时
         # pump 自然找不到队首,故不分支。

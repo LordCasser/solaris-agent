@@ -131,15 +131,19 @@ def adopt(session, value) -> None:
     session._loop = None if value is None else loop_records.checked_loop(value)
 
 
-def apply(session, value) -> None:
+def apply(session, value, *, rearm_timer=True) -> None:
     """Mirror one committed schedule and re-derive the one in-process timer.
 
     The schedule is the timer's only source of truth: a running, stopped, or
     blocked schedule admits no timer, a waiting one arms exactly the next
-    point.
+    point. `rearm_timer=False` is the settle form (B3): it mirrors the
+    committed revision only — the next point stays the fact, while
+    reinstalling the timer waits for the `execute` gate, whose allowed
+    resume re-arms through `settle`'s resume half or `_resume_wait`.
     """
     session._loop = value
-    rearm(session)
+    if rearm_timer:
+        rearm(session)
 
 
 def record_holds_no_wait(value) -> bool:
@@ -251,13 +255,22 @@ def settle(session):
     """Settlement half of loop recovery; returns the gated resume.
 
     The interrupted round's saved-decision closures run through
-    `workflow.settle` whatever the resume gate decides (design-f12 D3);
-    re-deriving the next fixed point and re-arming the timer is the resume
-    the `execute` gate rules.
+    `workflow.settle` whatever the resume gate decides (design-f12 D3); the
+    settle half commits the schedule revision without re-arming (B3).
+    Re-deriving the next fixed point and re-arming the timer is the resume
+    the `execute` gate rules: a re-driven round keeps the schedule's
+    `active` round (no timer until it finishes on the normal terminal path),
+    while a round the settlement itself closed leaves a waiting schedule and
+    the allowed resume re-arms it here.
     """
     resume_round = workflow.settle(session)
     if resume_round is not None:
-        return resume_round
+        def resume():
+            resumed = resume_round()
+            if resumed:
+                rearm(session)
+            return resumed
+        return resume
     record = session._loop
     if record is None:
         return None

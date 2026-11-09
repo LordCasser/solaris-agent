@@ -17,7 +17,7 @@ from ..core.tool import receipt
 from ..errors import ServiceError
 from ..records import checkpoint
 from ..util.json_copy import clone
-from ..util.time import now
+from ..util.time import expired, now
 from . import progress
 from .status import SETTLED
 
@@ -88,18 +88,28 @@ def stage_closures(session, batch, request_id, code, skip=()) -> None:
                                                               closed)})
 
 
-def close_input(session, submission, terminal) -> None:
-    """Commit one workflow input terminal with its investigation closures."""
+def close_input(session, submission, terminal, *, cause=None,
+                rearm_loop=True) -> None:
+    """Commit one workflow input terminal with its investigation closures.
+
+    `cause` names the closure when the investigations' own verdict differs
+    from the input's terminal code: the recovery deadline close judges the
+    input by its original deadline (priority 3) while its crash-lost
+    investigations still close as `result-unknown` in the same batch.
+    `rearm_loop=False` is the settle form (B3): the schedule revision in the
+    batch stays a committed fact, while reinstalling the in-process timer is
+    the resume the `execute` gate rules.
+    """
     current = session._inputs.get(terminal["requestId"])
     if current is not None and current["status"] in SETTLED:
         return
     terminal = session.stopped_terminal(terminal) or terminal
     batch = [{"id": "input:" + terminal["requestId"], "value": terminal}]
     stage_closures(session, batch, terminal["requestId"],
-                   terminal.get("code", terminal["status"]))
+                   cause or terminal.get("code", terminal["status"]))
     batch.extend(session.loop_terminal(terminal))
     session.append(batch)
-    session.apply_batch(batch)
+    session.apply_batch(batch, rearm_loop=rearm_loop)
     delegation.wait_graph.notify(session)
     delegation.child.cancel_tasks(session)
     submission.finish(submission_view(terminal))
@@ -168,12 +178,18 @@ def settle(session):
     The closures are the priority 1-3 extensions of decisions already saved
     (design-f12 D3), so they run whatever the resume gate decides: a saved
     stop decision finishes the input as cancelled and resolves the
-    interruption; anything interrupted mid-flight closes as `result-unknown`
-    (its children cascade); an investigation interrupted while suspended in
-    one observe wait keeps its committed position. The returned callable
-    re-drives the input from the checkpoint — only that resume waits for
-    `execute` authorization, and while it is refused the interruption stays
-    pending so a later allowed recover resumes the same input.
+    interruption; an input whose original deadline was already reached ends
+    as that deadline terminal, its crash-lost investigations still closing
+    `result-unknown` in the same batch; anything else interrupted
+    mid-flight keeps its checkpoint for the gated resume while its
+    investigations close as `result-unknown` (their children cascade); an
+    investigation interrupted while suspended in one observe wait keeps its
+    committed position. The returned callable re-drives the input from the
+    checkpoint — only that resume waits for `execute` authorization, and
+    while it is refused the interruption stays pending so a later allowed
+    recover resumes the same input. Like the saved stop decision, a
+    deadline close finishes the input itself, so the gate then only rules
+    whether recovery happened.
     """
     if session._recovering is None:
         return None
@@ -181,7 +197,17 @@ def settle(session):
     stopped = session.stopped_terminal(record)
     if stopped is not None:
         session._recovering = None
-        close_input(session, submission, stopped)
+        close_input(session, submission, stopped, rearm_loop=False)
+        return lambda: True
+    if expired(record.get("deadlineAt")):
+        # 期限在崩溃前已成立:按原期限落 deadline 终态(优先序 3),不是
+        # 丢失的结果;被打断的调查仍按 result-unknown 同批收尾——它们的
+        # 结局是丢失而非判定。输入就此终态,settle 段不做任何续行。
+        session._recovering = None
+        close_input(session, submission,
+                    {**record, "status": "failed", "code": "deadline",
+                     "failedAt": now()}, cause="result-unknown",
+                    rearm_loop=False)
         return lambda: True
     keep = _close_interrupted(session, record["requestId"])
 

@@ -23,7 +23,7 @@ loop 是四类执行策略的第四种：session 只接纳**一个**固定外部
 
 **停止**：`cancel()` 在同一批次写停止决定、本轮 cancelled 终态、本轮调查/未回执调用的收束**与调度 `stopped` 修订**；等待中的 loop 没有未收尾轮，只写调度停止。两种情况都撤销定时器，之后跨过任何时点都不再产生新轮。
 
-**恢复**：`recover()` 先按「被打断的那一轮自己的记录」续行原轮（不重新 `initial`、不重新接纳同一时点、沿用原 deadline/额度/已保存请求与证据）；没有被打断的轮时按调度状态与当前时间重算：`nextAt` 仍在未来则只重装定时器，已过去则提交 `settled` 把 `nextAt` 推到未来并重新装表。重复 `recover()` 不改变正常等待，也不重复注册唤醒。
+**恢复**：`recover()` 先按「被打断的那一轮自己的记录」续行原轮（不重新 `initial`、不重新接纳同一时点、沿用原 deadline/额度/已保存请求与证据）；没有被打断的轮时按调度状态与当前时间重算：`nextAt` 仍在未来则只重装定时器，已过去则提交 `settled` 把 `nextAt` 推到未来并重新装表。被恢复收尾判为终态的那一轮（保存的停止决定或已到期）只落盘调度修订、不装定时器——收尾在任何授权裁决下执行，装表属 `execute` 门后 resume 的续行语义，deny 后下一时点零派发。重复 `recover()` 不改变正常等待，也不重复注册唤醒。
 
 **期限与额度**：`limits.timeoutMs` 从**本轮接纳**起算，持久在本轮 input 的 `deadlineAt`；派发前、每阶段提交前（`ctx.save`/`ctx.finish`）与每次调查轮前都复查，过期即本轮 `failed/deadline`。`limits.maxModelCalls` 按原 submission 与本轮 scoped conversationKey 的真实 answer attempts 计，pending/stop-unknown 也收费；`limits.maxToolCalls` 累计这些 answer turns 与当前 turn 的 call 记录，排除 ask、summary、child、其他 key 与其他 input。超出使本轮 `failed/model-limit`|`tool-limit`，恢复重建 turn 不刷新额度，完成候选按原 key 复用。
 

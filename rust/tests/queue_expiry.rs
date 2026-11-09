@@ -403,8 +403,8 @@ async fn an_expired_head_is_discarded_and_the_next_input_keeps_its_original_dead
     let interrupted = submit(&restored, "r2", "q2").await;
     assert_eq!(
         bounded(interrupted.wait()).await,
-        json!({"status": "failed", "code": "result-unknown"}),
-        "崩溃丢掉的 turn 仍按既有分类收尾"
+        json!({"status": "failed", "code": "deadline"}),
+        "收尾段先判原期限:r2 的期限(10:01:00)在恢复前已到,沿期限路径收尾"
     );
     let dropped = submit(&restored, "r3", "q3").await;
     assert_eq!(
@@ -481,7 +481,8 @@ async fn a_queue_of_only_expired_inputs_finishes_every_waiter_without_a_turn() {
     let interrupted = submit(&restored, "r2", "q2").await;
     assert_eq!(
         bounded(interrupted.wait()).await,
-        json!({"status": "failed", "code": "result-unknown"})
+        json!({"status": "failed", "code": "deadline"}),
+        "收尾段先判原期限:r2 的期限在恢复前已到,沿期限路径收尾"
     );
     for (request_id, content) in [("r3", "q3"), ("r4", "q4")] {
         let dropped = submit(&restored, request_id, content).await;

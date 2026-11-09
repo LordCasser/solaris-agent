@@ -8,7 +8,17 @@
 //! 在任何裁决下执行,门只拒续行;派发前窗口在最后一次宿主回调之后、attempt
 //! 登记之前对同一冻结 History 复核一次,拒绝沿既有 failed 路径、不明映射
 //! blocked,provider 零调用,压缩轮恰一次拒绝。动作词汇表固化为
-//! {create, submit, read, execute, cancel, rewind}。
+//! {create, submit, read, execute, cancel, rewind}。B3 收尾段拆分三用例与
+//! B4 摘要发送前窗口用例补在文件尾:deny 的 recover 收尾段只落纯持久事实
+//! (零晋升、零派发、过期 active 沿期限路径收尾、过期队首纯丢弃),存活
+//! 队首等获准续行;摘要 attempt 在发送前对同一冻结 History 复核,拒绝时
+//! provider 零调用。B3 复审第三轮补两个残余:期限判定先于挂起 observe
+//! 等待的复活(已到期沿 deadline 收尾,deny 也照常落盘;未到期 deny 保持、
+//! allow 复活),以及无中断工作的早退同样先丢弃过期队首。F12 复核第四轮
+//! 补 loop 恢复收尾的定时器边界:deny 的收尾批落终态与调度修订但不重装
+//! 定时器(走过下一时点零派发),allow 的首次 recover 即经
+//! ScheduleWait/resume_wait 重装(第五轮裁定:收尾与装表一次完成)、下一
+//! 时点恰派发一次;对照普通轮转的终态批照旧自动调度。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,10 +29,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
-    Advance, AgentServer, Authorize, CancelOptions, Channel, Decision, Error, Initial,
-    InteractiveChannel, LoopChannel, ModelStream, Protocol, ReadOutput, ServerOptions, Session,
-    Submission, WorkflowChannel, WorkflowConfiguration, define_generation_channel,
-    define_interactive_channel, define_loop_channel, define_workflow_channel,
+    Advance, AgentServer, Authorize, CancelOptions, Channel, Clock, Decision, Delegation, Error,
+    Initial, InteractiveChannel, LoopChannel, ModelStream, Protocol, ReadOutput, ServerOptions,
+    Session, Submission, WorkflowChannel, WorkflowConfiguration, define_delegation,
+    define_generation_channel, define_interactive_channel, define_loop_channel,
+    define_workflow_channel, use_clock,
 };
 use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
@@ -119,8 +130,12 @@ fn tools(names: &[&str]) -> Value {
 
 /// 可编排协议替身:按步骤回执;`on_call` 在每次派发前收到调用序号,
 /// 供压缩用例把撤权插在摘要派发(压缩采用)之前。
+///
+/// 委派 child 的请求按其 system 前缀里的目标指令识别,走 `child_steps`
+/// 队列;队列为空时退回主队列(非委派用例不受影响)。
 struct Script {
     steps: std::sync::Mutex<VecDeque<Step>>,
+    child_steps: std::sync::Mutex<VecDeque<Step>>,
     calls: AtomicUsize,
     on_call: std::sync::Mutex<Option<Box<dyn Fn(usize) + Send + Sync>>>,
 }
@@ -131,9 +146,16 @@ impl Script {
     fn with_steps(steps: Vec<Step>) -> Arc<Self> {
         Arc::new(Self {
             steps: std::sync::Mutex::new(steps.into()),
+            child_steps: std::sync::Mutex::new(VecDeque::new()),
             calls: AtomicUsize::new(0),
             on_call: std::sync::Mutex::new(None),
         })
+    }
+
+    fn with_child_steps(steps: Vec<Step>, child_steps: Vec<Step>) -> Arc<Self> {
+        let script = Self::with_steps(steps);
+        *script.child_steps.lock().unwrap() = child_steps.into();
+        script
     }
 
     fn with_steps_and_on_call(
@@ -152,17 +174,24 @@ impl Script {
 
 #[async_trait]
 impl Protocol for Script {
-    async fn stream(&self, _request: Value) -> Result<ModelStream, Error> {
+    async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
         let number = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(on_call) = self.on_call.lock().unwrap().as_ref() {
             on_call(number);
         }
-        let step = self
-            .steps
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("unexpected model call");
+        let child = request["payload"]["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("Child probe."));
+        let step = if child {
+            self.child_steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .or_else(|| self.steps.lock().unwrap().pop_front())
+        } else {
+            self.steps.lock().unwrap().pop_front()
+        }
+        .expect("unexpected model call");
         if let Some(hold) = &step.hold {
             hold.started.add_permits(1);
             tokio::time::timeout(WAIT, hold.release.notified())
@@ -274,6 +303,48 @@ fn chat_channel(tools: Option<Vec<String>>) -> Channel {
     })
     .unwrap()
     .into()
+}
+
+/// 带委派的 interactive channel:child 停在 `fetch` 闩锁上时,主轮的
+/// observe(wait) 是唯一可挂起的中断点。
+fn chat_delegated_channel(timeout_ms: u64) -> Channel {
+    let delegation = define_delegation(Delegation {
+        max_generation: 1,
+        max_children: 4,
+        targets: vec![WorkflowConfiguration {
+            name: "probe".into(),
+            model: "prov/text".into(),
+            instructions: "Child probe.".into(),
+            tools: vec!["fetch".into()],
+            end: Some(json!({"type": "object"})),
+            ..Default::default()
+        }],
+    })
+    .unwrap();
+    define_interactive_channel(InteractiveChannel {
+        name: "chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: "Chat.".into(),
+        delegation: Some(delegation),
+        timeout_ms: Some(timeout_ms),
+        ..Default::default()
+    })
+    .unwrap()
+    .into()
+}
+
+/// 自带参数的工具批次回执(`tools()` 只会生成 `{"q":"original"}`)。
+fn tool_calls(calls: &[(&str, Value)]) -> Value {
+    json!({"type": "result", "text": "", "stop": "tools", "toolCalls": calls
+        .iter()
+        .enumerate()
+        .map(|(index, (name, arguments))| json!({
+            "id": format!("call-{index}"),
+            "name": name,
+            "arguments": arguments.to_string(),
+        }))
+        .collect::<Vec<_>>()})
 }
 
 fn flow_channel(
@@ -1447,5 +1518,1192 @@ async fn investigation_round_window_refusal_fails_workflow_input() {
     assert_eq!(script.calls(), 1, "the revoked investigation round never dispatches");
     let actions = policy.recorded();
     assert_tail(&actions, &["read", "execute", "read"]);
+    close(owner).await;
+}
+
+// ---------------------------------------------------------------------------
+// B3:recover 收尾段拆分(settle 只落纯持久事实,晋升属获准续行)
+// ---------------------------------------------------------------------------
+
+/// 给一个手写批补上 timeline 装饰:node n{seq} 严格承接前一批 head,与真实
+/// 写侧同形(f5 P0-3③ 夹具同款)。
+fn timeline_batch(seq: u64, mut changes: Vec<Value>) -> Vec<Value> {
+    let parent = if seq == 1 { Value::Null } else { json!(format!("n{}", seq - 1)) };
+    let node_id = format!("n{seq}");
+    changes.extend([
+        json!({"id": format!("node:{node_id}"), "value": {"nodeId": node_id, "parent": parent, "seq": seq, "depth": seq}}),
+        json!({"id": "branch:b1", "value": {"branchId": "b1", "head": node_id, "baseHead": "n1", "createdSeq": 1}}),
+        json!({"id": "current", "value": {"branchId": "b1", "head": node_id}}),
+    ]);
+    changes
+}
+
+/// 手写 interactive 冷开前缀:初始化批(会话、主对话前缀与 root)之后逐批
+/// 追加 `batches`,每批自动带 node/head/current 装饰。
+fn cold_interactive_journal(
+    dir: &Path,
+    session_id: &str,
+    batches: &[Vec<Value>],
+) -> PathBuf {
+    let path = journal(dir, "chat", session_id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut lines = vec![timeline_batch(1, vec![
+        json!({"id": "session", "value": {"sessionId": session_id, "channel": "chat", "kind": "interactive",
+            "createdAt": "2026-01-01T00:00:00Z"}}),
+        json!({"id": "conversation:main", "value": {"conversationId": "c1", "messageCount": 1}}),
+        json!({"id": "message:c1:0", "value": {"index": 0, "role": "system", "content": "prefix"}}),
+        json!({"id": "point:p1", "value": {"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"}}),
+    ])];
+    for (index, batch) in batches.iter().enumerate() {
+        lines.push(timeline_batch(index as u64 + 2, batch.clone()));
+    }
+    let text = lines
+        .into_iter()
+        .enumerate()
+        .map(|(index, changes)| {
+            json!({"version": 1, "seq": index as u64 + 1, "changes": changes}).to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&path, format!("{text}\n")).unwrap();
+    path
+}
+
+/// 一条绑定 running turn 的已接纳输入;`deadline` 为 None 时不写期限。
+fn interrupted_input(request_id: &str, deadline: Option<&str>) -> Value {
+    let mut input = json!({
+        "requestId": request_id,
+        "content": "interrupted",
+        "status": "accepted",
+        "acceptedAt": "2026-01-01T00:00:01Z",
+        "turnId": "t1",
+        "branchId": "b1",
+        "admittedSeq": 1,
+    });
+    if let Some(deadline) = deadline {
+        input["deadlineAt"] = json!(deadline);
+    }
+    input
+}
+
+/// B3-①:冷开的已接纳 steer 在 deny recover 下零晋升零派发,保持 queued;
+/// 获准的重调完成它。修复前收尾段内的 pump 会先 accepted 并派发它。
+#[tokio::test]
+async fn recover_deny_leaves_cold_steers_queued_until_allow() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let hold = Hold::new();
+    let script = Script::with_steps(vec![
+        Step::held(answer("held"), Arc::clone(&hold)),
+        Step::reply(answer("resumed")),
+    ]);
+    let policy = Policy::new();
+    let first = server(dir.path(), vec![chat_channel(None)], Arc::clone(&script), &policy);
+    let session = open(&first, "chat", &id).await;
+    session.submit("r1", "question").unwrap();
+    hold.wait_started().await;
+    session.steer("s1", "steer text").unwrap();
+    let journal = journal(dir.path(), "chat", &id);
+    // 挂起即模拟崩溃:close 不写停止裁决或终态,turn 保持 running,steer 保持
+    // queued;重开即恢复三分流的冷开形态。
+    close(first).await;
+
+    let second = server(dir.path(), vec![chat_channel(None)], Arc::clone(&script), &policy);
+    let session = open(&second, "chat", &id).await;
+    let interrupted = session.submit("r1", "question").unwrap();
+    let steer = session.submit("s1", "steer text").unwrap();
+    // deny 的收尾段照常落盘(turn 终态与 steer 退化),门只拒晋升与派发。
+    let before = bytes_of(&journal);
+    policy.rule("execute", Decision::Deny);
+    policy.clear_recorded();
+    let error = session.recover().unwrap_err();
+    policy.clear("execute");
+    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(
+        policy.recorded(),
+        ["execute"],
+        "a denied recover costs exactly one execute ask"
+    );
+    assert_ne!(bytes_of(&journal), before, "the settle facts persist under deny");
+    assert_eq!(script.calls(), 1, "a denied recover never dispatches the steer");
+    assert_eq!(
+        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        json!({"status": "failed", "code": "result-unknown"})
+    );
+    let all = records(&journal);
+    let turn = all.iter().find(|(key, _)| key.starts_with("turn:")).unwrap().1;
+    assert_eq!(turn["status"], "failed");
+    assert_eq!(turn["code"], "result-unknown");
+    assert_eq!(
+        all.keys().filter(|key| key.starts_with("turn:")).count(),
+        1,
+        "a denied recover promotes no queue head"
+    );
+    let cold_steer = record(&journal, "input:s1");
+    assert_eq!(cold_steer["status"], "queued", "the steer keeps its queue place");
+    assert_eq!(cold_steer["delivery"], "next-turn", "only the terminal batch degrades it");
+    assert!(cold_steer["turnId"].is_null(), "no turn was created for the steer");
+
+    // 获准的重调完成保留的 steer:晋升、派发、收尾都发生在门后。
+    policy.clear_recorded();
+    assert!(session.recover().unwrap());
+    assert_eq!(policy.recorded(), ["execute"]);
+    assert_eq!(
+        settled(&steer).await,
+        json!({"status": "completed", "output": "resumed"})
+    );
+    assert_eq!(script.calls(), 2);
+    assert_eq!(record(&journal, "input:s1")["status"], "accepted");
+    assert_eq!(
+        records(&journal).keys().filter(|key| key.starts_with("turn:")).count(),
+        2
+    );
+    close(second).await;
+}
+
+/// B3-②:过期 active 的 deny recover 沿既有期限路径以 `deadline` 收尾,
+/// 不再谎报没人判过的 result-unknown。
+#[tokio::test]
+async fn recover_deny_finalizes_expired_active_input_as_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let journal = cold_interactive_journal(
+        dir.path(),
+        &id,
+        &[vec![
+            json!({"id": "turn:t1", "value": {"turnId": "t1", "requestId": "r1", "status": "running",
+                "startedAt": "2026-01-01T00:00:01Z"}}),
+            json!({"id": "input:r1", "value": interrupted_input("r1", Some("2020-01-01T00:00:00Z"))}),
+            json!({"id": "message:c1:1", "value": {"index": 1, "role": "user", "content": "interrupted", "turnId": "t1"}}),
+            json!({"id": "conversation:main", "value": {"conversationId": "c1", "messageCount": 2}}),
+        ]],
+    );
+    let script = Script::with_steps(vec![]);
+    let policy = Policy::new();
+    let owner = server(dir.path(), vec![chat_channel(None)], Arc::clone(&script), &policy);
+    let session = open(&owner, "chat", &id).await;
+    let interrupted = session.submit("r1", "interrupted").unwrap();
+    let before = bytes_of(&journal);
+    policy.rule("execute", Decision::Deny);
+    policy.clear_recorded();
+    let error = session.recover().unwrap_err();
+    policy.clear("execute");
+    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(
+        policy.recorded(),
+        ["execute"],
+        "a denied recover costs exactly one execute ask"
+    );
+    assert_ne!(bytes_of(&journal), before, "the deadline settle persists under deny");
+    assert_eq!(script.calls(), 0, "a denied recover never dispatches");
+    assert_eq!(
+        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        json!({"status": "failed", "code": "deadline"}),
+        "the expired active input closes on the deadline path, not result-unknown"
+    );
+    let turn = record(&journal, "turn:t1");
+    assert_eq!(turn["status"], "failed");
+    assert_eq!(turn["code"], "deadline");
+    assert_eq!(record(&journal, "input:r1")["status"], "accepted", "the terminal stays on the turn");
+    close(owner).await;
+}
+
+/// 一次停在闩锁上的 fetch:started 通知已进入,release 放行。工具执行不是
+/// 协作取消点,close/drop 即进程崩溃模拟,轮与调查保持中断原状。
+fn parked_fetch(hold: Arc<Hold>) -> solaris_agent::ToolDefinition {
+    solaris_agent::ToolDefinition {
+        name: "fetch".into(),
+        description: "Park the round.".into(),
+        parameters: json!({"type": "object"}),
+        parse: None,
+        execute: Arc::new(move |_| {
+            let hold = Arc::clone(&hold);
+            Box::pin(async move {
+                hold.started.add_permits(1);
+                tokio::time::timeout(WAIT, hold.release.notified())
+                    .await
+                    .expect("parked tool was neither released nor closed");
+                Ok(json!({"data": "D"}))
+            })
+        }),
+        to_model: None,
+        sources: vec![],
+        replay: solaris_agent::Replay::Unsafe,
+    }
+}
+
+/// F12 follow-up:被打断的流程输入与 interactive/generation 同判据,先判
+/// 自己的原期限——已到期时 deny recover 也沿既有 deadline 终态收尾输入,
+/// 被打断调查保持没人判过的 result-unknown 同批闭合;对照期限未到的同一
+/// 中断形态只闭合调查、输入原状保留,获准的续行从检查点重驱动直到完成。
+#[tokio::test]
+async fn recover_flow_input_judges_its_own_deadline() {
+    let initial: Initial = Arc::new(|content: &str| Ok(json!({"job": content})));
+    let advance: Advance = Arc::new(|_state: Value, context: solaris_agent::WorkflowContext| {
+        Box::pin(async move {
+            let candidate = context.investigate("k", "probe", Some("material")).await?;
+            context.finish(candidate)?;
+            Ok(())
+        })
+    });
+    // 单轮期限的 loop:首轮就是一条带 deadlineAt 的流程输入;轮的到期判定
+    // 只在进程活着时由驱动器把守,离线期间走过的期限由恢复收尾段判。
+    let tick = |timeout_ms: u64| -> Channel {
+        let configuration = WorkflowConfiguration {
+            name: "probe".into(),
+            model: "prov/text".into(),
+            instructions: "Tick.".into(),
+            tools: vec!["fetch".into()],
+            end: Some(json!({"type": "object"})),
+            ..Default::default()
+        };
+        define_loop_channel(LoopChannel {
+            name: "tick".into(),
+            version: "1".into(),
+            interval_ms: 3_600_000,
+            configurations: vec![configuration],
+            timeout_ms: Some(timeout_ms),
+            max_model_calls: None,
+            max_tool_calls: None,
+            max_concurrent_tools: None,
+            progress: None,
+            initial: Arc::clone(&initial),
+            advance: Arc::clone(&advance),
+            read_output: None,
+        })
+        .unwrap()
+        .into()
+    };
+
+    // (a) 期限已到:进程在期限前崩溃,期限在离线期间走到。deny recover
+    // 不再保留可续行的假象:输入沿 deadline 终态收尾,调查闭合同批落盘。
+    let dir = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let hold = Hold::new();
+    let script = Script::with_steps(vec![Step::reply(tools(&["fetch"]))]);
+    let policy = Policy::new();
+    let first = AgentServer::create(options(
+        dir.path(),
+        vec![tick(500)],
+        Arc::clone(&script),
+        policy.authorize(),
+        vec![provider()],
+        vec![parked_fetch(Arc::clone(&hold))],
+    ))
+    .unwrap();
+    let session = open(&first, "tick", &id).await;
+    let _submission = session.submit("r1", "job").unwrap();
+    let crashed = journal(dir.path(), "tick", &id);
+    hold.wait_started().await;
+    close(first).await;
+    assert_eq!(record(&crashed, "input:r1")["status"], "accepted");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let script = Script::with_steps(vec![]);
+    let policy = Policy::new();
+    policy.rule("execute", Decision::Deny);
+    // 重开进程同样要能解析配置声明的工具面;收尾段不派发,fetch 不会被调用。
+    let second = AgentServer::create(options(
+        dir.path(),
+        vec![tick(500)],
+        Arc::clone(&script),
+        policy.authorize(),
+        vec![provider()],
+        vec![parked_fetch(Hold::new())],
+    ))
+    .unwrap();
+    let session = open(&second, "tick", &id).await;
+    let interrupted = session.submit("r1", "job").unwrap();
+    let before = bytes_of(&crashed);
+    policy.clear_recorded();
+    let error = session.recover().unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("forbidden", 403),
+        "{error:?}"
+    );
+    assert_eq!(
+        policy.recorded(),
+        ["execute"],
+        "a denied recover costs exactly one execute ask"
+    );
+    assert_ne!(bytes_of(&crashed), before, "the deadline settle persists under deny");
+    assert_eq!(script.calls(), 0, "a denied recover never dispatches");
+    assert_eq!(
+        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        json!({"status": "failed", "code": "deadline"}),
+        "the expired input closes on the deadline path, not result-unknown"
+    );
+    let input = record(&crashed, "input:r1");
+    assert_eq!(input["status"], "failed");
+    assert_eq!(input["code"], "deadline");
+    // 收尾同批:输入终态、被打断调查的 result-unknown 闭合(检查点条目与
+    // 调查 turn)与失败轮的调度回交一次落盘。
+    let batch = std::fs::read_to_string(&crashed)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| {
+            row["changes"].as_array().is_some_and(|changes| {
+                changes.iter().any(|change| {
+                    change["id"] == "input:r1" && change["value"]["code"] == "deadline"
+                })
+            })
+        })
+        .expect("the deadline terminal batch");
+    let changes = batch["changes"].as_array().unwrap();
+    let checkpoint = changes
+        .iter()
+        .find(|change| change["id"] == "workflow")
+        .expect("the interrupted investigation closes in the same batch");
+    assert_eq!(checkpoint["value"]["investigations"]["k"]["status"], "failed");
+    assert_eq!(checkpoint["value"]["investigations"]["k"]["code"], "result-unknown");
+    assert!(
+        changes.iter().any(|change| {
+            change["id"].as_str().is_some_and(|id| id.starts_with("turn:"))
+                && change["value"]["status"] == "failed"
+        }),
+        "the investigation turn closes in the same batch"
+    );
+    assert!(
+        changes.iter().any(|change| change["id"] == "loop"),
+        "the failed round hands the schedule back in the same batch"
+    );
+    close(second).await;
+
+    // (b) 对照:期限未到的同一中断形态,deny recover 只闭合被打断调查,
+    // 输入原状保留;获准的续行从检查点重驱动直到完成。
+    let dir = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let hold = Hold::new();
+    let script = Script::with_steps(vec![Step::reply(tools(&["fetch"]))]);
+    let policy = Policy::new();
+    let first = AgentServer::create(options(
+        dir.path(),
+        vec![tick(3_600_000)],
+        Arc::clone(&script),
+        policy.authorize(),
+        vec![provider()],
+        vec![parked_fetch(Arc::clone(&hold))],
+    ))
+    .unwrap();
+    let session = open(&first, "tick", &id).await;
+    let _submission = session.submit("r1", "job").unwrap();
+    let replayed = journal(dir.path(), "tick", &id);
+    hold.wait_started().await;
+    close(first).await;
+
+    let script = Script::with_steps(vec![Step::reply(tools(&["end"]))]);
+    let policy = Policy::new();
+    policy.rule("execute", Decision::Deny);
+    let second = AgentServer::create(options(
+        dir.path(),
+        vec![tick(3_600_000)],
+        Arc::clone(&script),
+        policy.authorize(),
+        vec![provider()],
+        vec![parked_fetch(Hold::new())],
+    ))
+    .unwrap();
+    let session = open(&second, "tick", &id).await;
+    let handle = session.submit("r1", "job").unwrap();
+    let before = bytes_of(&replayed);
+    policy.clear_recorded();
+    let error = session.recover().unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("forbidden", 403),
+        "{error:?}"
+    );
+    assert_eq!(policy.recorded(), ["execute"]);
+    assert_eq!(script.calls(), 0, "a denied recover never dispatches");
+    assert_ne!(
+        bytes_of(&replayed),
+        before,
+        "only the investigation closure persists"
+    );
+    let input = record(&replayed, "input:r1");
+    assert_eq!(input["status"], "accepted", "the interruption stays pending");
+    let checkpoint = record(&replayed, "workflow");
+    assert_eq!(checkpoint["investigations"]["k"]["status"], "failed");
+    assert_eq!(checkpoint["investigations"]["k"]["code"], "result-unknown");
+
+    policy.clear("execute");
+    assert!(session.recover().unwrap());
+    assert_eq!(
+        tokio::time::timeout(WAIT, handle.wait()).await.unwrap(),
+        json!({"status": "completed", "output": {"q": "original"}}),
+    );
+    let checkpoint = record(&replayed, "workflow");
+    assert_eq!(checkpoint["investigations"]["k"]["status"], "completed");
+    close(second).await;
+}
+
+/// B3-③:preserve 停止决定下,deny recover 只丢弃过期队首(持久修订),
+/// 存活队首不晋升;获准的重调才启动它。
+#[tokio::test]
+async fn recover_deny_discards_expired_head_and_keeps_live_head_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let journal = cold_interactive_journal(
+        dir.path(),
+        &id,
+        &[vec![
+            json!({"id": "turn:t1", "value": {"turnId": "t1", "requestId": "r1", "status": "running",
+                "startedAt": "2026-01-01T00:00:01Z"}}),
+            json!({"id": "input:r1", "value": interrupted_input("r1", None)}),
+            json!({"id": "message:c1:1", "value": {"index": 1, "role": "user", "content": "interrupted", "turnId": "t1"}}),
+            json!({"id": "conversation:main", "value": {"conversationId": "c1", "messageCount": 2}}),
+            json!({"id": "input:s1", "value": {"requestId": "s1", "content": "expired head", "status": "queued",
+                "acceptedAt": "2026-01-01T00:00:02Z", "branchId": "b1", "admittedSeq": 2,
+                "deadlineAt": "2020-01-01T00:00:00Z"}}),
+            json!({"id": "input:s2", "value": {"requestId": "s2", "content": "live head", "status": "queued",
+                "acceptedAt": "2026-01-01T00:00:03Z", "branchId": "b1", "admittedSeq": 3}}),
+            json!({"id": "stop", "value": {"status": "cancelled", "requestId": "r1",
+                "requestedAt": "2026-01-01T00:00:04Z", "queue": "preserve"}}),
+        ]],
+    );
+    let script = Script::with_steps(vec![Step::reply(answer("queue done"))]);
+    let policy = Policy::new();
+    let owner = server(dir.path(), vec![chat_channel(None)], Arc::clone(&script), &policy);
+    let session = open(&owner, "chat", &id).await;
+    let interrupted = session.submit("r1", "interrupted").unwrap();
+    let expired = session.submit("s1", "expired head").unwrap();
+    let live = session.submit("s2", "live head").unwrap();
+    let before = bytes_of(&journal);
+    policy.rule("execute", Decision::Deny);
+    policy.clear_recorded();
+    let error = session.recover().unwrap_err();
+    policy.clear("execute");
+    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(
+        policy.recorded(),
+        ["execute"],
+        "a denied recover costs exactly one execute ask"
+    );
+    assert_ne!(bytes_of(&journal), before, "the settle facts persist under deny");
+    assert_eq!(script.calls(), 0, "a denied recover never dispatches the live head");
+    // 已保存停止决定收尾:r1 按 cancelled 结束,preserve 决定保住队列。
+    assert_eq!(
+        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        json!({"status": "cancelled"})
+    );
+    assert_eq!(
+        tokio::time::timeout(WAIT, expired.wait()).await.unwrap(),
+        json!({"status": "discarded", "code": "deadline"}),
+        "the expired head is dropped as a durable revision"
+    );
+    assert_eq!(record(&journal, "input:s1")["status"], "discarded");
+    assert_eq!(
+        record(&journal, "input:s2")["status"],
+        "queued",
+        "the live head stays queued behind the gate"
+    );
+    assert_eq!(
+        records(&journal).keys().filter(|key| key.starts_with("turn:")).count(),
+        1,
+        "the live head was not promoted"
+    );
+
+    // 获准的重调提升存活队首并完成它。
+    policy.clear_recorded();
+    assert!(session.recover().unwrap());
+    assert_eq!(policy.recorded(), ["execute"]);
+    assert_eq!(
+        settled(&live).await,
+        json!({"status": "completed", "output": "queue done"})
+    );
+    assert_eq!(script.calls(), 1);
+    assert_eq!(record(&journal, "input:s2")["status"], "accepted");
+    close(owner).await;
+}
+
+/// 崩溃前形态:主轮 create 出一个停在闩锁上的 child,再以 observe(wait)
+/// 挂起,close 即崩溃。返回 journal 路径;挂起的 observe 是 prepared
+/// wait=true 的 running 调用,child 停在 `fetch` 里永不收尾。
+async fn crash_while_suspended(dir: &Path, id: &str, timeout_ms: u64) -> PathBuf {
+    let hold = Hold::new();
+    let script = Script::with_child_steps(
+        vec![
+            Step::reply(tool_calls(&[(
+                "conversation_create",
+                json!({"key": "child", "target": "probe", "material": "inspect"}),
+            )])),
+            Step::reply(tool_calls(&[("conversation_observe", json!({"wait": true}))])),
+        ],
+        vec![Step::reply(tool_calls(&[("fetch", json!({"q": "original"}))]))],
+    );
+    let policy = Policy::new();
+    let first = AgentServer::create(options(
+        dir,
+        vec![chat_delegated_channel(timeout_ms)],
+        script,
+        policy.authorize(),
+        vec![provider()],
+        vec![parked_fetch(Arc::clone(&hold))],
+    ))
+    .unwrap();
+    let session = open(&first, "chat", id).await;
+    let _submission = session.submit("r1", "question").unwrap();
+    let journal = journal(dir, "chat", id);
+    hold.wait_started().await;
+    // observe 已接纳为挂起等待:prepared wait=true 的调用仍 running(与
+    // suspended_wait 同一识别判据;串行批次不带 dispatchStarted)。
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let admitted = std::fs::read_to_string(&journal).unwrap().lines().any(|line| {
+                line.parse::<Value>().is_ok_and(|row| {
+                    row["changes"].as_array().is_some_and(|changes| {
+                        changes.iter().any(|change| {
+                            change["id"].as_str().is_some_and(|id| id.starts_with("call:"))
+                                && change["value"]["name"] == "conversation_observe"
+                                && change["value"]["status"] == "running"
+                                && change["value"]["dispatchStarted"] != json!(false)
+                                && change["value"]["prepared"]["wait"] == json!(true)
+                        })
+                    })
+                })
+            });
+            if admitted {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the observe wait was never admitted");
+    close(first).await;
+    journal
+}
+
+/// B3 复审残余:挂起在 observe(wait) 的中断输入同样先判自己的原期限——
+/// 已到期时挂起等待不可复活,deny recover 也沿既有 deadline 路径收尾
+/// (先红:修复前收尾段先返回 ResumeWait,期限判定被跳过);对照期限未到
+/// 的同一形态,deny 零追加保持挂起原状,allow 复活等待续跑到完成。
+#[tokio::test]
+async fn recover_judges_deadline_before_suspended_observe_wait() {
+    // (a) 期限已到:崩溃发生在期限前,期限在离线期间走到。
+    let dir = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let journal = crash_while_suspended(dir.path(), &id, 500).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let script = Script::with_steps(vec![]);
+    let policy = Policy::new();
+    policy.rule("execute", Decision::Deny);
+    let second = AgentServer::create(options(
+        dir.path(),
+        vec![chat_delegated_channel(500)],
+        Arc::clone(&script),
+        policy.authorize(),
+        vec![provider()],
+        vec![parked_fetch(Hold::new())],
+    ))
+    .unwrap();
+    let session = open(&second, "chat", &id).await;
+    let interrupted = session.submit("r1", "question").unwrap();
+    let before = bytes_of(&journal);
+    policy.clear_recorded();
+    let error = session.recover().unwrap_err();
+    policy.clear("execute");
+    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(
+        policy.recorded(),
+        ["execute"],
+        "a denied recover costs exactly one execute ask"
+    );
+    assert_ne!(bytes_of(&journal), before, "the deadline settle persists under deny");
+    assert_eq!(script.calls(), 0, "a denied recover never dispatches");
+    assert_eq!(
+        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        json!({"status": "failed", "code": "deadline"}),
+        "the expired suspended wait closes on the deadline path, not result-unknown"
+    );
+    let main_turn_id = record(&journal, "input:r1")["turnId"].as_str().unwrap().to_owned();
+    let main_turn = record(&journal, &format!("turn:{main_turn_id}"));
+    assert_eq!(main_turn["status"], "failed");
+    assert_eq!(main_turn["code"], "deadline");
+    let observe = records(&journal)
+        .values()
+        .find(|value| value["prepared"] == json!({"wait": true}))
+        .unwrap()
+        .clone();
+    assert_eq!(observe["status"], "failed", "the suspended observe call closes with the turn");
+    let child = record(&journal, &format!("conversation:child:{main_turn_id}:child"));
+    assert_eq!(child["status"], "cancelled", "the child subtree closes in the same cascade");
+    close(second).await;
+
+    // (b) 对照:期限未到的同一形态,deny 零追加保持挂起原状;allow 复活
+    // 等待(child 以没人判过的 result-unknown 闭合唤醒它)续跑到完成。
+    let dir = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let journal = crash_while_suspended(dir.path(), &id, 3_600_000).await;
+
+    let script = Script::with_steps(vec![Step::reply(answer("after wait"))]);
+    let policy = Policy::new();
+    policy.rule("execute", Decision::Deny);
+    let second = AgentServer::create(options(
+        dir.path(),
+        vec![chat_delegated_channel(3_600_000)],
+        Arc::clone(&script),
+        policy.authorize(),
+        vec![provider()],
+        vec![parked_fetch(Hold::new())],
+    ))
+    .unwrap();
+    let session = open(&second, "chat", &id).await;
+    let interrupted = session.submit("r1", "question").unwrap();
+    let before = bytes_of(&journal);
+    policy.clear_recorded();
+    let error = session.recover().unwrap_err();
+    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(policy.recorded(), ["execute"]);
+    assert_eq!(
+        bytes_of(&journal),
+        before,
+        "an unexpired suspended wait keeps its cold state under deny"
+    );
+    still_pending(&interrupted).await;
+    let observe = records(&journal)
+        .values()
+        .find(|value| value["prepared"] == json!({"wait": true}))
+        .unwrap()
+        .clone();
+    assert_eq!(observe["status"], "running", "the wait keeps its admitted place");
+
+    policy.clear("execute");
+    policy.clear_recorded();
+    assert!(session.recover().unwrap());
+    assert_eq!(policy.recorded(), ["execute"]);
+    assert_eq!(
+        settled(&interrupted).await,
+        json!({"status": "completed", "output": "after wait"}),
+        "the allowed recover revives the wait and finishes the input"
+    );
+    assert_eq!(script.calls(), 1, "the revived wait continues to its next round only");
+    close(second).await;
+}
+
+/// B3 复审残余:无中断工作的早退(停止终态已存、晋升前崩溃)同样先执行
+/// 收尾段的无条件纯事实处置——deny recover 也丢弃过期队首(先红:修复前
+/// 早退直接返回,过期队首原地留着),不晋升、门语义不变。
+#[tokio::test]
+async fn recover_without_interrupted_work_still_discards_expired_heads() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let journal = cold_interactive_journal(
+        dir.path(),
+        &id,
+        &[vec![
+            // 停止终态已存:turn 已 cancelled,重开时没有待收尾的中断工作。
+            json!({"id": "turn:t1", "value": {"turnId": "t1", "requestId": "r1", "status": "cancelled",
+                "startedAt": "2026-01-01T00:00:01Z"}}),
+            json!({"id": "input:r1", "value": interrupted_input("r1", None)}),
+            json!({"id": "message:c1:1", "value": {"index": 1, "role": "user", "content": "interrupted", "turnId": "t1"}}),
+            json!({"id": "conversation:main", "value": {"conversationId": "c1", "messageCount": 2}}),
+            json!({"id": "input:s1", "value": {"requestId": "s1", "content": "expired head", "status": "queued",
+                "acceptedAt": "2026-01-01T00:00:02Z", "branchId": "b1", "admittedSeq": 2,
+                "deadlineAt": "2020-01-01T00:00:00Z"}}),
+            json!({"id": "input:s2", "value": {"requestId": "s2", "content": "live head", "status": "queued",
+                "acceptedAt": "2026-01-01T00:00:03Z", "branchId": "b1", "admittedSeq": 3}}),
+            json!({"id": "stop", "value": {"status": "cancelled", "requestId": "r1",
+                "requestedAt": "2026-01-01T00:00:04Z", "queue": "preserve"}}),
+        ]],
+    );
+    let script = Script::with_steps(vec![Step::reply(answer("queue done"))]);
+    let policy = Policy::new();
+    let owner = server(dir.path(), vec![chat_channel(None)], Arc::clone(&script), &policy);
+    let session = open(&owner, "chat", &id).await;
+    let expired = session.submit("s1", "expired head").unwrap();
+    let live = session.submit("s2", "live head").unwrap();
+    let before = bytes_of(&journal);
+    policy.rule("execute", Decision::Deny);
+    policy.clear_recorded();
+    let error = session.recover().unwrap_err();
+    policy.clear("execute");
+    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(
+        policy.recorded(),
+        ["execute"],
+        "a denied recover costs exactly one execute ask"
+    );
+    assert_ne!(bytes_of(&journal), before, "the expired-head discard persists under deny");
+    assert_eq!(script.calls(), 0, "a denied recover never dispatches");
+    assert_eq!(
+        tokio::time::timeout(WAIT, expired.wait()).await.unwrap(),
+        json!({"status": "discarded", "code": "deadline"}),
+        "the early exit still drops the expired head as a pure settle fact"
+    );
+    assert_eq!(record(&journal, "input:s1")["status"], "discarded");
+    assert_eq!(
+        record(&journal, "input:s2")["status"],
+        "queued",
+        "the live head stays queued behind the gate"
+    );
+    assert_eq!(
+        records(&journal).keys().filter(|key| key.starts_with("turn:")).count(),
+        1,
+        "a denied recover promotes no queue head"
+    );
+
+    // 获准的重调提升存活队首并完成它。
+    policy.clear_recorded();
+    assert!(session.recover().unwrap());
+    assert_eq!(policy.recorded(), ["execute"]);
+    assert_eq!(
+        settled(&live).await,
+        json!({"status": "completed", "output": "queue done"})
+    );
+    assert_eq!(script.calls(), 1);
+    assert_eq!(record(&journal, "input:s2")["status"], "accepted");
+    close(owner).await;
+}
+
+// ---------------------------------------------------------------------------
+// B4:摘要 attempt 发送前窗口(provider 零调用)
+// ---------------------------------------------------------------------------
+
+/// B4-④:压缩轮在 execute 授权之后撤销 read——每个摘要 attempt 发送前对
+/// 同一冻结 History 复核,拒绝沿既有 failed 路径收束,摘要 provider 零调用;
+/// 采用前复查保持不再运行(窗口已拒绝)。
+#[tokio::test]
+async fn summary_attempt_window_refuses_before_provider_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let policy = Policy::new();
+    // r2 冻结请求的 prepare 是第 3 次无 tool 的 execute:翻转 read 裁决,
+    // 撤权先于摘要 attempt 的发送前窗口。
+    policy.flip_after_execute(3, Decision::Deny);
+    let script = Script::with_steps(vec![
+        Step::reply(tools(&["fetch"])),
+        Step::reply(json!({
+            "type": "result",
+            "text": "a".repeat(6000),
+            "blocks": json!([
+                {"type": "reasoning", "text": "r".repeat(12000)},
+                {"type": "text", "text": "a".repeat(3000)},
+                {"type": "text", "text": "a".repeat(3000)},
+            ]),
+            "stop": "stop",
+        })),
+    ]);
+    let channel = chat_channel(Some(vec!["fetch".into()]));
+    let fetch = solaris_agent::ToolDefinition {
+        name: "fetch".into(),
+        description: "Read material".into(),
+        parameters: json!({"type": "object"}),
+        parse: None,
+        execute: Arc::new(|_| Box::pin(async { Ok(json!("x".repeat(6000))) })),
+        to_model: Some(Arc::new(|value: &Value| Ok(value.as_str().unwrap().to_owned()))),
+        sources: vec![],
+        replay: solaris_agent::Replay::Safe,
+    };
+    let owner = AgentServer::create(options(
+        dir.path(),
+        vec![channel],
+        Arc::clone(&script),
+        policy.authorize(),
+        vec![provider_small_window()],
+        vec![fetch],
+    ))
+    .unwrap();
+    let session = open(&owner, "chat", &id).await;
+    let first = session.submit("r1", "first constraint").unwrap();
+    assert_eq!(settled(&first).await["status"], "completed");
+    let journal = journal(dir.path(), "chat", &id);
+    assert_eq!(records(&journal).keys().filter(|key| key.starts_with("request:")).count(), 2);
+
+    let second = session.submit("r2", "second constraint").unwrap();
+    assert_eq!(
+        settled(&second).await,
+        json!({"status": "failed", "code": "forbidden"})
+    );
+    assert_eq!(
+        script.calls(),
+        2,
+        "the summary attempt never reaches the provider"
+    );
+    // 最后四个询问:r2 轮历史 read → 冻结 execute(翻转点) → 摘要 attempt 的
+    // can_execute execute → 同一冻结 History 的发送前窗口 read(拒绝)。
+    let actions = policy.recorded();
+    assert_tail(&actions, &["read", "execute", "execute", "read"]);
+    let all = records(&journal);
+    assert_eq!(
+        all.keys().filter(|key| key.starts_with("request:")).count(),
+        4,
+        "r1's two rounds plus r2's frozen request and the staged summary"
+    );
+    // 摘要 attempt 只有一份失败记录:窗口在 pending 登记与 provider 之前拒绝。
+    let summary_ref = all
+        .iter()
+        .find_map(|(key, value)| {
+            let reference = key.strip_prefix("request:")?;
+            (value["purpose"] == "summary").then(|| reference.to_owned())
+        })
+        .expect("the summary request was staged before the window");
+    let attempt = record(&journal, &format!("attempt:{summary_ref}:1"));
+    assert_eq!(attempt["status"], "failed");
+    assert_eq!(attempt["error"]["code"], "forbidden");
+    let mut order: Vec<String> = Vec::new();
+    let mut latest: BTreeMap<String, Value> = BTreeMap::new();
+    for change in std::fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse::<Value>().unwrap())
+        .flat_map(|row| row["changes"].as_array().unwrap().clone())
+    {
+        if let Some(turn) = change["id"].as_str().filter(|id| id.starts_with("turn:")) {
+            if !order.iter().any(|seen| seen == turn) {
+                order.push(turn.to_owned());
+            }
+            latest.insert(turn.to_owned(), change["value"].clone());
+        }
+    }
+    assert_eq!(order.len(), 2);
+    let turns: Vec<Value> = order.iter().map(|id| latest[id].clone()).collect();
+    assert_eq!(turns[0]["status"], "completed", "the settled turn is untouched");
+    assert_eq!(turns[1]["status"], "failed");
+    assert_eq!(turns[1]["code"], "forbidden");
+    close(owner).await;
+}
+
+// ---------------------------------------------------------------------------
+// F12 复核第四轮:loop 恢复收尾段落调度修订但不重装定时器
+// ---------------------------------------------------------------------------
+
+/// 短间隔固定节拍:恢复用例与对照轮转用它确定地走过时点,长于本用例断言
+/// 窗口的装载不进记录时钟的计数。
+const ROUND_INTERVAL: u64 = 250;
+
+/// 单轮 loop channel:首轮就是一条(可选期限的)流程输入,轮内按声明的工具
+/// 开展一次调查后收尾;无工具声明时直接收尾。
+fn tick_channel(interval_ms: u64, timeout_ms: Option<u64>, tools: &[&str], advance: Advance) -> Channel {
+    let configuration = WorkflowConfiguration {
+        name: "probe".into(),
+        model: "prov/text".into(),
+        instructions: "Tick.".into(),
+        tools: tools.iter().map(|name| (*name).into()).collect(),
+        end: Some(json!({"type": "object"})),
+        ..Default::default()
+    };
+    define_loop_channel(LoopChannel {
+        name: "tick".into(),
+        version: "1".into(),
+        interval_ms,
+        configurations: vec![configuration],
+        timeout_ms,
+        max_model_calls: None,
+        max_tool_calls: None,
+        max_concurrent_tools: None,
+        progress: None,
+        initial: Arc::new(|content: &str| Ok(json!({"job": content}))),
+        advance,
+        read_output: None,
+    })
+    .unwrap()
+    .into()
+}
+
+/// 一轮停在 `fetch` 闩锁上的调查:started 通知已进入,close 即进程崩溃模拟。
+fn investigating_round() -> Advance {
+    Arc::new(|_state: Value, context: solaris_agent::WorkflowContext| {
+        Box::pin(async move {
+            let candidate = context.investigate("k", "probe", Some("material")).await?;
+            context.finish(candidate)?;
+            Ok(())
+        })
+    })
+}
+
+/// 崩溃一个停在 `fetch` 上的 loop 轮:journal 落盘 accepted 输入与运行中
+/// 调度,期限在离线期间走到。返回 journal 路径。
+async fn crash_expired_round(dir: &Path, id: &str, timeout_ms: u64) -> PathBuf {
+    let hold = Hold::new();
+    let script = Script::with_steps(vec![Step::reply(tools(&["fetch"]))]);
+    let policy = Policy::new();
+    let first = AgentServer::create(options(
+        dir,
+        vec![tick_channel(ROUND_INTERVAL, Some(timeout_ms), &["fetch"], investigating_round())],
+        script,
+        policy.authorize(),
+        vec![provider()],
+        vec![parked_fetch(hold.clone())],
+    ))
+    .unwrap();
+    let session = open(&first, "tick", id).await;
+    let _submission = session.submit("r1", "job").unwrap();
+    let journal_path = journal(dir, "tick", id);
+    hold.wait_started().await;
+    close(first).await;
+    // 期限在离线期间走到,恢复收尾段据此沿 deadline 终态路径判收尾。
+    tokio::time::sleep(Duration::from_millis(timeout_ms + 300)).await;
+    journal_path
+}
+
+/// 透明记录时钟:时刻与真实墙钟同形,装载的唤醒照常在真实定时器上触发,
+/// 只把每次 `call_later` 记下来供断言。换装因此对并行用例的行为零影响,
+/// 无需串行;计数只收短间隔装载,既有用例的 1 小时节拍不进计数。
+struct RecordingClock {
+    previous: Arc<Clock>,
+}
+
+impl RecordingClock {
+    /// 换上记录时钟,返回守卫与已装载唤醒的计数。
+    fn install() -> (Self, Arc<AtomicUsize>) {
+        let armed = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&armed);
+        let previous = use_clock(Arc::new(Clock::new(
+            || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64
+            },
+            move |delay, wake| {
+                if delay <= Duration::from_millis(500) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    wake();
+                });
+                Box::new(move || handle.abort()) as Box<dyn Fn() + Send + Sync>
+            },
+        )));
+        (Self { previous }, armed)
+    }
+}
+
+impl Drop for RecordingClock {
+    fn drop(&mut self) {
+        use_clock(Arc::clone(&self.previous));
+    }
+}
+
+/// 中断 loop 轮 deny recover 的收尾只落纯持久事实,获准恢复一次完成重启用。
+///
+/// (a) deny:到期轮的终态、被打断调查的闭合与调度修订同批落盘,但收尾段
+/// 不得重装定时器(design-f12 D3)——被拒的 recover 不得经收尾重启用度,
+/// 注入时钟走过下一时点后零派发、零 execute 询问。第四轮修复前收尾经
+/// `apply` 重装定时器,走过时点仍派发一次。
+/// (b) allow:settle 已收尾、仅剩等待调度——收尾分支返回的门后续行把它交
+/// 给 `ScheduleWait`/`resume_wait`,**一次** recover 即装表(F12 复审第五
+/// 轮修复前需二次 recover 才派发,先红);下一时点恰派发一次,派发的新
+/// 一轮停在闩锁上,调度转为运行中,不再有后续派发。
+#[tokio::test]
+async fn recover_settlement_keeps_the_schedule_disarmed_until_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_clock, armed) = RecordingClock::install();
+
+    // (a) deny:收尾落盘,定时器未装。
+    let id_a = Uuid::new_v4().to_string();
+    let journal_a = crash_expired_round(dir.path(), &id_a, 500).await;
+    assert_eq!(record(&journal_a, "input:r1")["status"], "accepted");
+    let script = Script::with_steps(vec![]);
+    let policy = Policy::new();
+    policy.rule("execute", Decision::Deny);
+    // 收尾段不派发:重开进程同样解析声明的工具面,fetch 不会被调用。
+    let second = AgentServer::create(options(
+        dir.path(),
+        vec![tick_channel(ROUND_INTERVAL, Some(500), &["fetch"], investigating_round())],
+        script,
+        policy.authorize(),
+        vec![provider()],
+        vec![parked_fetch(Hold::new())],
+    ))
+    .unwrap();
+    let session = open(&second, "tick", &id_a).await;
+    let interrupted = session.submit("r1", "job").unwrap();
+    let before = bytes_of(&journal_a);
+    policy.clear_recorded();
+    let error = session.recover().unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("forbidden", 403),
+        "{error:?}"
+    );
+    assert_eq!(
+        policy.recorded(),
+        ["execute"],
+        "a denied recover costs exactly one execute ask"
+    );
+    assert_ne!(
+        bytes_of(&journal_a),
+        before,
+        "the deadline settle persists under deny"
+    );
+    assert_eq!(
+        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        json!({"status": "failed", "code": "deadline"}),
+    );
+    // 终态、调查闭合与调度修订同批落盘;调度回落等待而非停止。
+    let batch = std::fs::read_to_string(&journal_a)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| {
+            row["changes"].as_array().is_some_and(|changes| {
+                changes.iter().any(|change| {
+                    change["id"] == "input:r1" && change["value"]["code"] == "deadline"
+                })
+            })
+        })
+        .expect("the deadline terminal batch");
+    let changes = batch["changes"].as_array().unwrap();
+    assert!(
+        changes.iter().any(|change| change["id"] == "workflow"),
+        "the interrupted investigation closes in the same batch"
+    );
+    let schedule = changes
+        .iter()
+        .find(|change| change["id"] == "loop")
+        .expect("the failed round hands the schedule back in the same batch")["value"]
+        .clone();
+    assert!(schedule["active"].is_null(), "the settled schedule waits");
+    assert!(
+        schedule.get("stoppedAt").is_none(),
+        "the schedule waits instead of stopping"
+    );
+    // 收尾段不重装定时器:走过下一时点后零派发、零 execute 询问。
+    assert_eq!(
+        armed.load(Ordering::SeqCst),
+        0,
+        "the denied settle leaves the schedule unarmed"
+    );
+    policy.clear("execute");
+    let asks = policy.recorded().len();
+    tokio::time::sleep(Duration::from_millis(4 * ROUND_INTERVAL)).await;
+    assert_eq!(
+        armed.load(Ordering::SeqCst),
+        0,
+        "walking past the next point arms nothing"
+    );
+    assert_eq!(
+        policy.recorded().len(),
+        asks,
+        "no dispatch asks behind the unarmed schedule"
+    );
+    assert!(
+        !records(&journal_a)
+            .keys()
+            .any(|key| key.starts_with("input:loop-")),
+        "no round is admitted past the tick"
+    );
+    close(second).await;
+
+    // (b) allow:获准恢复=重新启用调度——收尾分支把仍等待的调度交给门后的
+    // ScheduleWait/resume_wait,一次 recover 即装表。
+    let id_b = Uuid::new_v4().to_string();
+    let journal_b = crash_expired_round(dir.path(), &id_b, 500).await;
+    let hold = Hold::new();
+    let script = Script::with_steps(vec![Step::reply(tools(&["fetch"]))]);
+    let policy = Policy::new();
+    // 派发的新一轮停在 fetch 闩锁上:不收尾,也就不触发再下一时点。重开声明
+    // 不带单轮期限——期限只约束它自己接纳的轮,崩溃轮的期限已随输入持久。
+    let second = AgentServer::create(options(
+        dir.path(),
+        vec![tick_channel(ROUND_INTERVAL, None, &["fetch"], investigating_round())],
+        script,
+        policy.authorize(),
+        vec![provider()],
+        vec![parked_fetch(Arc::clone(&hold))],
+    ))
+    .unwrap();
+    let session = open(&second, "tick", &id_b).await;
+    let interrupted = session.submit("r1", "job").unwrap();
+    // 一次 allow recover:到期收尾在任何裁决下落盘,门放行后经
+    // ScheduleWait/resume_wait 装上等待的调度——首个询问即该次 execute。
+    policy.clear_recorded();
+    session.recover().unwrap();
+    assert_eq!(
+        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        json!({"status": "failed", "code": "deadline"}),
+    );
+    assert_eq!(
+        policy.recorded().first().map(String::as_str),
+        Some("execute"),
+        "the single allowed recover opens with its execute ask"
+    );
+    assert_eq!(
+        armed.load(Ordering::SeqCst),
+        1,
+        "the first allowed recovery arms the waiting schedule"
+    );
+    let round = tokio::time::timeout(WAIT, async {
+        loop {
+            let admitted = records(&journal_b)
+                .into_iter()
+                .find(|(key, _)| key.starts_with("input:loop-"));
+            if let Some((_, round)) = admitted {
+                break round;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the armed schedule admits the next round");
+    assert_eq!(round["source"], "schedule");
+    assert_eq!(round["round"].as_i64(), Some(2));
+    tokio::time::sleep(Duration::from_millis(4 * ROUND_INTERVAL)).await;
+    assert_eq!(
+        armed.load(Ordering::SeqCst),
+        1,
+        "the parked round rearms nothing"
+    );
+    assert_eq!(
+        records(&journal_b)
+            .keys()
+            .filter(|key| key.starts_with("input:loop-"))
+            .count(),
+        1,
+        "the next point dispatches exactly once"
+    );
+    close(second).await;
+}
+
+/// 对照:非恢复路径的普通轮转仍自动调度——单轮终态批照旧重装定时器,
+/// 下一时点由调度自己接纳并收尾,收尾段的 rearm 跳过不得外溢到它。
+#[tokio::test]
+async fn normal_rotation_still_schedules_its_next_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let advance: Advance = Arc::new(|_state: Value, context: solaris_agent::WorkflowContext| {
+        Box::pin(async move {
+            context.finish(json!({"done": true}))?;
+            Ok(())
+        })
+    });
+    let script = Script::with_steps(vec![]);
+    let policy = Policy::new();
+    let owner = server(
+        dir.path(),
+        vec![tick_channel(1_500, None, &[], advance)],
+        script,
+        &policy,
+    );
+    let session = open(&owner, "tick", &id).await;
+    let journal_path = journal(dir.path(), "tick", &id);
+    let submission = session.submit("r1", "job").unwrap();
+    assert_eq!(settled(&submission).await["status"], "completed");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let journal = records(&journal_path);
+            if journal.iter().any(|(key, round)| {
+                key.starts_with("input:loop-") && round["status"] == "completed"
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the finished round's terminal batch keeps scheduling the next point");
+    let round = records(&journal_path)
+        .into_iter()
+        .find(|(key, _)| key.starts_with("input:loop-"))
+        .expect("the scheduled round")
+        .1;
+    assert_eq!(round["source"], "schedule");
+    assert_eq!(round["round"].as_i64(), Some(2));
     close(owner).await;
 }

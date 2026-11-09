@@ -8,7 +8,10 @@ the last host callback and before the attempt exists, through the same
 recheck entry the compaction adoption uses. An explicit denial fails the
 round through the existing revocation path with zero provider calls; an
 unconfirmable decision keeps the blocked mapping; an allowed window leaves
-the previous behavior untouched.
+the previous behavior untouched. The summary attempts own the same window
+per send (B4): every summary dispatch rechecks the same frozen history after
+its last host callback and before the attempt exists, so a revoked basis
+never reaches the provider.
 """
 
 import tempfile
@@ -213,9 +216,49 @@ class DispatchMaterialWindowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["status"], "completed")
         second = await self._submit(session, "second", content=QUESTION)
         self.assertEqual(second, {"status": "failed", "code": "forbidden"})
-        # 恰一次窗口语义:摘要采样后由采用前复查拒绝,主请求零派发
+        # 恰一次窗口语义(B4):撤销在摘要发送前窗口被拒,摘要与主请求
+        # 均零派发;采用前复查不再对同一撤销第二次拒绝。
         self.assertEqual(state["denied"], 1)
-        self.assertEqual(len(protocol.requests), 2)
+        self.assertEqual(len(protocol.requests), 1)
         [span] = [value for key, value in session.journal.records.items()
                   if key.startswith("compaction:")]
         self.assertNotIn("replacement", span)
+
+    async def test_summary_send_window_revocation_costs_zero_provider_calls(self):
+        """B4:摘要 attempt 发送前对同一冻结 History 复核——execute 回调在
+        摘要采样窗口撤销来源读取权后,摘要 provider 零调用,输入沿既有
+        fail 回调落 failed(deny 撤权语义),被拒派发无 attempt 记账。"""
+        state, _accesses, authorize, _credential = self._gate(
+            flip="execute", plain_read=True)
+        protocol = ScriptedProtocol([REPLY, SUMMARY])
+        session = self._create(protocol, authorize=authorize,
+                               provider=COMPACT_PROVIDER, tools=None)
+        first = await self._submit(session, "first")
+        self.assertEqual(first["status"], "completed")
+        second = await self._submit(session, "second", content=QUESTION)
+        self.assertEqual(second, {"status": "failed", "code": "forbidden"})
+        # 摘要零派发:仅首轮 REPLY,摘要请求从未发送。
+        self.assertEqual(len(protocol.requests), 1)
+        # 摘要窗口拒绝发生在 attempt 存在之前:仅首轮注册过记账。
+        self.assertEqual(len(self._attempts(session)), 1)
+        # 压缩已开局(标记/选区/摘要请求先于采样提交),但无 replacement。
+        [span] = [value for key, value in session.journal.records.items()
+                  if key.startswith("compaction:")]
+        self.assertNotIn("replacement", span)
+        self.assertEqual(state["denied"], 1)
+
+    async def test_summary_send_window_unconfirmed_blocks_the_checkpoint(self):
+        """B4:窗口复核不可确认沿既有 fail 回调落 blocked,provider 零调用。"""
+        state, _accesses, authorize, _credential = self._gate(
+            flip="execute", verdict=None, plain_read=True)
+        protocol = ScriptedProtocol([REPLY, SUMMARY])
+        session = self._create(protocol, authorize=authorize,
+                               provider=COMPACT_PROVIDER, tools=None)
+        first = await self._submit(session, "first")
+        self.assertEqual(first["status"], "completed")
+        second = await self._submit(session, "second", content=QUESTION)
+        self.assertEqual(second, {"status": "blocked",
+                                  "code": "authorization-unavailable"})
+        self.assertEqual(len(protocol.requests), 1)
+        self.assertEqual(len(self._attempts(session)), 1)
+        self.assertEqual(state["denied"], 1)

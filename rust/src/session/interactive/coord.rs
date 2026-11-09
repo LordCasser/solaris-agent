@@ -172,7 +172,9 @@ impl Session {
     ///
     /// `finalize` 由调用方给出:执行链的失败是服务自己的判定,恢复路径的
     /// `result-unknown` 是崩溃丢掉的结局。两者同样以 `failed` 收尾,但只有后者
-    /// 继续读仍有效的那份 `preserve` 决定(见 [`keeps_queue`])。
+    /// 继续读仍有效的那份 `preserve` 决定(见 [`keeps_queue`])。这是执行链
+    /// 自己的失败,收尾后沿原 FIFO 推进;恢复收尾段不得走这里——它的晋升
+    /// 属于获准续行(见 [`Self::settle_interrupted_turn`])。
     pub(crate) fn fail_turn(
         self: &Arc<Self>,
         submission: &Submission,
@@ -202,6 +204,59 @@ impl Session {
         {
             self.pump()?;
         }
+        Ok(())
+    }
+
+    /// 恢复收尾段的中断输入收尾(design-f12 D3):与执行链失败同批落盘
+    /// (followUp 处置、steer 退化、已保存停止决定优先),但不推进队列——
+    /// 晋升与派发是续行,被拒的 recover 不得在此启动任何输入。
+    pub(crate) fn settle_interrupted_turn(
+        self: &Arc<Self>,
+        submission: &Submission,
+        request_id: &str,
+        code: &str,
+    ) -> Result<()> {
+        let turn = self.turn_of(request_id)?;
+        self.close_turn(
+            submission,
+            request_id,
+            &turn,
+            "failed",
+            None,
+            Some(code),
+            None,
+            None,
+            &[],
+            &[],
+            Finalize::Interrupted,
+        )?;
+        self.discard_expired_heads()
+    }
+
+    /// 只把队首之前已过期的排队项改成 `discarded`/`deadline` 并发布(持久
+    /// 修订),不晋升存活队首、不派发、不重装调度:这是 recover 收尾段的纯
+    /// 事实处置;晋升属于获准续行的 [`Self::pump`]。
+    pub(crate) fn discard_expired_heads(self: &Arc<Self>) -> Result<()> {
+        let mut state = self.lock();
+        if !state.interactive() {
+            return Ok(());
+        }
+        let expired = queue_head(&state).expired;
+        if expired.is_empty() {
+            return Ok(());
+        }
+        let mut changes = Vec::new();
+        let mut discarded: Vec<Discarded> = Vec::new();
+        for request_id in expired {
+            let record = state.input(&request_id).ok_or_else(corrupt)?;
+            // 与 pump 的丢弃同形状:只改投递状态并留下原因,没有 turn 可建。
+            let dropped = settled_as(record, "discarded", Some("deadline"));
+            changes.push(change(input_id(&request_id), dropped.clone()));
+            discarded.push((request_id, dropped));
+        }
+        state.append(&changes)?;
+        state.apply(&changes);
+        publish_discards(&state, &discarded);
         Ok(())
     }
 

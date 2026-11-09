@@ -2,7 +2,7 @@
 
 按 proposal 特性队列推进;每项含三语言子项,Python 先行。
 
-## F12 权限完整化（2026-11-09，实施中）
+## F12 权限完整化（2026-11-09，已验收 `9925501`）
 
 F11 以 `9c0f0bb` 独立提交后按队列进入 F12。三语言授权面只读盘点先行，[F12设计与裁定](design-f12-auth.md) 固化：动作词汇表 `{create,submit,read,execute,cancel,rewind}`（登记根 session-service 合同）、新 ID 接纳四入口共用 `submit` 门、`whenIdle` 入口 read、`recover` 续行门（优先序 1-3 收尾任何裁决下执行）、模型派发前对同一冻结 History 的材料窗口复核；rewind 动作三语言一致与材料权既有分工两项盘点裁决记录在案。sol（gpt-6.1-sol）关键架构审视提出四项阻断（词表须根合同登记、continuation/interrupt_and_send 旁路、零写入违优先序、派发前材料窗口）与两项 F11 非阻断，全部采纳并修订设计后实施。
 
@@ -12,7 +12,8 @@ F11 以 `9c0f0bb` 独立提交后按队列进入 F12。三语言授权面只读�
 - [x] TypeScript 镜像（coder）：四门＋D4 窗口（dispatch recheck 钩子＋两轮次复用冻结 History）＋recover 三段式；交互轮 execute 检查改为每轮派发位（对齐 Python round，拒绝终态语义不变）；`auth-surface.test.ts` 15 项，父代亲跑 **2096/2096**（一次 stopped-attempt-usage 负载偶发重跑干净）。
 - [x] Rust 镜像（coder）：四门＋D4 窗口（interactive/investigation 两轮次共享原语同位复核）＋recover 三段式（Resume 枚举门后 run，loop 空闲跳过属续行）；steer 补齐（幂等 replay read 基线已有，新 ID 过门）；`auth_surface.rs` 14 项，父代亲跑全量 **1050/0**＋check 零警告。
 - [x] 交叉独立 review×3（glm-5.3-flash）：三语言各携 sol 四阻断项关闭清单核对，全部零阻断；两条非阻断（python/README 缺 F12 段、turn.ts 过时注释）由父代修复，三语言顶层 README 的 F11 状态行同步为已验收终态。
-- [ ] 源码外实际分发消费（三产物授权面场景＋冷开零派发＋SHA 审计）与 F12 独立提交；完成后 F11/F12 段头一并翻为已验收。
+- [x] 源码外实际分发消费与 F12 独立提交 `9925501`：三产物（wheel/tarball/crate 隔离构建）公开入口验证 submit/recover/whenIdle 三门（动作序列恰为词表子集、deny 零写入字节级、recover 收尾照常落盘、冷重开零派发），622 文件 SHA 零差异，证据 `/tmp/solaris-f12-consumers.ueJq3z/`。
+- [x] sol（gpt-6.1-sol）交付后终审及五轮修复闭环：终审确认 B1/B2 与两项入口裁定成立，另判定 B3/B4/排队到期裁定三项阻断；经五轮窄修全部关闭——①settle 拆分（纯收尾+期限判定+过期队首纯丢弃入 settle，晋升/驱动/复活移门后）；②workflow/loop 中断输入期限判定（可观察载体为 loop 轮）；③过期挂起 observe 先判期限再判复活、无中断工作早退也执行过期队首清理；④loop 定时器重装移门后（settle 收尾批落盘调度修订不装表，非恢复 cancel 语义不变）；⑤Rust 首次 allow 恢复即经 ScheduleWait 装表。B4 摘要窗口（每 attempt 发送前复核同冻结 History、provider 零调用、压缩轮恰一次）与词表全集断言随第一轮落地。每轮均先红后绿；sol 逐轮关闭复核，最终裁决 **F12 终审验收成立**。父代终验全量 **Python 1168/0（+1616 子例）、TS 2104/2104、Rust --no-fail-fast 1059/0＋check 零警告**；修复以 follow-up 提交保存。
 
 ## F11 原生只读投影与观察（2026-11-06，已验收 `9c0f0bb`）
 
