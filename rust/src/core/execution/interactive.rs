@@ -166,6 +166,21 @@ async fn round(
     else {
         return Ok(Flow::Stopped);
     };
+    // 派发前窗口(design-f12 D4):History 授权之后还有 execute 授权、凭证解析
+    // 与(适用时的)压缩,这些宿主回调可重入业务并撤销来源的当前读取权。在最后
+    // 一次宿主回调之后、attempt 登记之前,对同一冻结 History 复核一次材料当前
+    // 读取权——复用压缩采用前的同一授权闭包,不建第二套。拒绝沿既有失败路径
+    // (撤权→failed/有限收尾,不明→经驱动器映射 blocked),provider 零调用;
+    // 压缩轮的拒绝发生在压缩采用之前,一轮恰一次。期限先于撤权与授权不明。
+    if let Err(error) = history.authorize(session, Target::Main) {
+        let error = bounded(error);
+        session.record_attempt(
+            &submission.request_id,
+            &reference,
+            &failed_attempt(&error.code, None),
+        )?;
+        return Err(error);
+    }
     // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
     let pending = pending_attempt();
     if !session.record_attempt(&submission.request_id, &reference, &pending)? {

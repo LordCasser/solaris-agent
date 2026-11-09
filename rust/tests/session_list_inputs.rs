@@ -194,7 +194,7 @@ async fn done(session: &Arc<Session>, id: &str) {
         tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
 }
 async fn entered(gate: &Gate) {
     tokio::time::timeout(WAIT, gate.entered.notified())
@@ -360,7 +360,7 @@ async fn queued_shared_steer_terminal_heads_and_current_runtime_change_on_fixed_
         tokio::time::timeout(WAIT, main.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     // Frozen facts stay open while the real driver has settled: runtime is
     // captured anew on every page and must not be serialized in the token.
     assert_eq!(
@@ -377,7 +377,7 @@ async fn queued_shared_steer_terminal_heads_and_current_runtime_change_on_fixed_
     entered(&held).await;
     session.submit("discard", "fourth").unwrap();
     session.cancel(Default::default()).await.unwrap();
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let terminal = page(&session, None, None);
     assert_eq!(ids(&terminal), ["main", "steer", "live", "discard"]);
     assert_eq!(terminal["items"][2]["status"], "cancelled");
@@ -592,7 +592,7 @@ async fn old_cursor_material_survives_real_same_key_recovery_lifecycle_replaceme
         tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
         "completed"
     );
-    cold.when_idle().await;
+    cold.when_idle().await.unwrap();
     let after_rows = rows(dir.path(), "flow", &id);
     let new_turn = &after_rows
         .iter()
@@ -695,7 +695,7 @@ async fn loop_cursor_keeps_old_round_checkpoint_and_material_when_later_round_is
             tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
             "completed"
         );
-        session.when_idle().await;
+        session.when_idle().await.unwrap();
         names.push(rid);
     }
     let full = page(&session, None, None);
@@ -711,7 +711,7 @@ async fn loop_cursor_keeps_old_round_checkpoint_and_material_when_later_round_is
         tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     *policy.denied.lock().unwrap() = Some("four".into());
     let rest = page(&session, Some(token), None);
     assert_eq!(rest["items"], json!([full["items"][1], full["items"][2]]));
@@ -917,7 +917,7 @@ async fn callback_append_rewind_and_cold_open_preserve_frozen_all_branch_page() 
         tokio::time::timeout(WAIT, b.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let current = page(&session, None, None);
     assert_eq!(ids(&current), ["z", "a", "b"]);
     assert_ne!(

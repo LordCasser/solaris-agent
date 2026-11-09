@@ -249,7 +249,7 @@ impl Fixture {
 async fn done(session: &Arc<Session>, id: &str, content: &str) {
     let result = tokio::time::timeout(WAIT, session.submit(id, content).unwrap().wait()).await.unwrap();
     assert_eq!(result["status"], "completed", "{result}");
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
 }
 fn later_request(saved: &BTreeMap<String, Value>) -> (&str, &Value) {
     let (key, request) = saved.iter().find(|(key, value)| {

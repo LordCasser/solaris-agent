@@ -162,32 +162,44 @@ def _adopt_entry(session, key, entry, conversation) -> None:
         model_entry, provider, tools)
 
 
-def recover(session) -> bool:
-    """Close interrupted work, then resume advance from the last checkpoint.
+def settle(session):
+    """Settlement half of workflow recovery; returns the gated resume.
 
-    An investigation interrupted while suspended in one observe wait keeps
-    its committed position: advance re-drives it through the same carrier
-    and the wait continues from the original ToolCall. Anything interrupted
-    mid-flight closes as `result-unknown` (its children cascade); the
-    workflow input itself does not fail — its checkpoint stays the recovery
-    anchor. A saved stop decision keeps precedence and finishes the input as
-    cancelled instead.
+    The closures are the priority 1-3 extensions of decisions already saved
+    (design-f12 D3), so they run whatever the resume gate decides: a saved
+    stop decision finishes the input as cancelled and resolves the
+    interruption; anything interrupted mid-flight closes as `result-unknown`
+    (its children cascade); an investigation interrupted while suspended in
+    one observe wait keeps its committed position. The returned callable
+    re-drives the input from the checkpoint — only that resume waits for
+    `execute` authorization, and while it is refused the interruption stays
+    pending so a later allowed recover resumes the same input.
     """
     if session._recovering is None:
-        return False
+        return None
     submission, record = session._recovering
-    session._recovering = None
     stopped = session.stopped_terminal(record)
     if stopped is not None:
+        session._recovering = None
         close_input(session, submission, stopped)
+        return lambda: True
+    keep = _close_interrupted(session, record["requestId"])
+
+    def resume():
+        if session._recovering is None:
+            return False
+        session._recovering = None
+        for key in keep:
+            carrier = session._investigations[
+                session._workflow["investigations"][key]["conversationKey"]]
+            delegation.child.resume_after_restart(session, carrier.turn_id)
+        session._drive(submission, record)
         return True
-    _resume_or_close(session, record["requestId"])
-    session._drive(submission, record)
-    return True
+    return resume
 
 
-def _resume_or_close(session, request_id) -> None:
-    """Keep suspended investigations; close everything else interrupted."""
+def _close_interrupted(session, request_id) -> set:
+    """Close everything interrupted except suspended waits; return the keeps."""
     keep = set()
     for key, entry in session._workflow["investigations"].items():
         carrier = session._investigations.get(entry.get("conversationKey"))
@@ -201,7 +213,4 @@ def _resume_or_close(session, request_id) -> None:
         session.append(batch)
         session.apply_batch(batch)
         delegation.wait_graph.notify(session)
-    for key in keep:
-        carrier = session._investigations[
-            session._workflow["investigations"][key]["conversationKey"]]
-        delegation.child.resume_after_restart(session, carrier.turn_id)
+    return keep

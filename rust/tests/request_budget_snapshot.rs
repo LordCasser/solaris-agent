@@ -141,7 +141,7 @@ async fn open(owner: &AgentServer, kind: &str, id: &str) -> Arc<Session> {
 async fn done(session: &Arc<Session>, rid: &str, content: &str) -> Value {
     let submission = session.submit(rid, content).unwrap();
     let result = tokio::time::timeout(WAIT, submission.wait()).await.unwrap();
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     result
 }
 fn file(dir: &Path, kind: &str, id: &str) -> std::path::PathBuf {

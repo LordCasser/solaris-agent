@@ -286,7 +286,7 @@ async fn done(session: &Arc<Session>) {
         .await
         .unwrap();
     assert_eq!(value["status"], "completed", "{value}");
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
 }
 
 /// child 对话的 conversationId;本文件每个夹具只有一个 child。
@@ -670,7 +670,7 @@ async fn cancelled_child_before_adoption_writes_no_late_correction_pair() {
     hold.release();
     let value = tokio::time::timeout(WAIT, driving).await.unwrap().unwrap();
     assert_eq!(value["status"], "cancelled", "{value}");
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
     assert_no_late_pair(&f, "chat");
     let records = f.records("chat");
     let child_key = records
@@ -757,7 +757,7 @@ async fn revoked_investigation_qualification_writes_no_late_correction_pair() {
     .unwrap();
     assert_eq!(value["status"], "blocked", "{value}");
     hold.release();
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
     assert_no_late_pair(&f, "flow");
     let records = f.records("flow");
     let child_key = records

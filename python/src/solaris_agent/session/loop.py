@@ -247,14 +247,21 @@ def _commit(session, value) -> None:
     session.apply_batch([change])
 
 
-def recover(session) -> bool:
-    """Resume the interrupted round, else re-derive the next point and re-arm."""
-    if workflow.recover(session):
-        return True
+def settle(session):
+    """Settlement half of loop recovery; returns the gated resume.
+
+    The interrupted round's saved-decision closures run through
+    `workflow.settle` whatever the resume gate decides (design-f12 D3);
+    re-deriving the next fixed point and re-arming the timer is the resume
+    the `execute` gate rules.
+    """
+    resume_round = workflow.settle(session)
+    if resume_round is not None:
+        return resume_round
     record = session._loop
     if record is None:
-        return False
-    return _resume_wait(session, record)
+        return None
+    return lambda: _resume_wait(session, record)
 
 
 def _resume_wait(session, record) -> bool:

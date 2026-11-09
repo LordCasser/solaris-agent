@@ -393,6 +393,7 @@ async fn done(session: &Arc<Session>, id: &str) {
     assert_eq!(result["status"], "completed", "{result}");
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 }
 async fn entered(gate: &Gate) {
@@ -882,7 +883,7 @@ async fn callback_append_and_rewind_keep_original_physical_snapshot() {
         tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let newer = session.response(&reference).unwrap();
     let mut expected = old;
     expected["commitSeq"] = newer["commitSeq"].clone();
@@ -1019,7 +1020,7 @@ async fn old_request_uses_original_conversation_after_recovery_replaces_same_roo
         tokio::time::timeout(WAIT, result.wait()).await.unwrap()["status"],
         "completed"
     );
-    cold.when_idle().await;
+    cold.when_idle().await.unwrap();
     assert_ne!(f.records()[&key]["conversationId"], cid);
     let value = cold.response(&reference).unwrap();
     let mut expected = old;

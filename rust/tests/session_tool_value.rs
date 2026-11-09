@@ -254,6 +254,7 @@ async fn completed(session: &Arc<Session>, id: &str) {
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 }
 fn main_id(session: &Session) -> String {
@@ -1213,7 +1214,7 @@ async fn old_branch_until_and_reentrant_new_commit_do_not_move_the_selected_valu
         tokio::time::timeout(WAIT, b.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     assert_eq!(
         session
             .read_tool_value(ToolValueQuery {
@@ -1325,7 +1326,7 @@ async fn nested_continuation_reads_original_closed_values_and_rejects_sibling_su
         tokio::time::timeout(WAIT, b.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let inherited = value_query(program("b", kept), reference, "evidence");
     assert_eq!(session.read_tool_value(inherited).unwrap(), original);
     error(
@@ -1357,7 +1358,7 @@ async fn nested_continuation_reads_original_closed_values_and_rejects_sibling_su
         tokio::time::timeout(WAIT, c.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let nested = ToolValueQuery {
         request_id: "c",
         until_commit: Some(upper),
@@ -1449,7 +1450,7 @@ async fn scheduled_loop_old_round_values_keep_their_original_scope() {
         tokio::time::timeout(WAIT, next.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     assert_eq!(session.read_tool_value(query).unwrap(), expected);
     error(
         &session,
@@ -1658,7 +1659,7 @@ async fn builtin_value_reads_authorize_original_artifact_observe_and_ask_produce
         tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     owner.close().await;
     let owner = server(directory.path(), chat(true, true), &script, &policy, true);
     let cold = open(&owner, "chat", &id).await;

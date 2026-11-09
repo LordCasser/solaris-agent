@@ -163,12 +163,12 @@ async fn continues_saved_checkpoint_without_initial_and_preserves_original_resul
     let a = session.submit("z-source", "original").unwrap();
     let original = settled(&a).await;
     assert_eq!(original["status"], "completed");
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let branch = rewind(&session, "rewind-b", "workflow-checkpoint");
     let before = seen.lock().unwrap().len();
     let b = session.continue_workflow("b", &branch).unwrap();
     assert_eq!(settled(&b).await, original);
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     assert_eq!(initial_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         seen.lock().unwrap()[before]["saved"],
@@ -309,7 +309,7 @@ async fn inherited_caches_keep_identity_and_new_investigations_use_short_scope()
     let session = open(&owner, &id).await;
     let a = session.submit("A", "input").unwrap();
     assert_eq!(settled(&a).await["status"], "completed");
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let old = records(directory.path(), &id);
     let branch = rewind(&session, "fork", "workflow-checkpoint");
     let b = session
@@ -455,7 +455,7 @@ async fn inherited_facts_use_original_resources_and_reject_sibling_before_author
     let session = open(&owner, &id).await;
     let a = session.submit("A", "original").unwrap();
     assert_eq!(settled(&a).await["status"], "completed");
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let old = records(directory.path(), &id);
     let branch = rewind(&session, "fork", "workflow-checkpoint");
     for (value, code) in [(1, "forbidden"), (2, "authorization-unavailable")] {
@@ -605,7 +605,7 @@ async fn cold_recovery_only_runs_admitted_branch_and_keeps_scope_time_and_both_b
         let a = session.submit("A", "original").unwrap();
         let old_result = settled(&a).await;
         assert_eq!(old_result["output"], "A4");
-        session.when_idle().await;
+        session.when_idle().await.unwrap();
         let old_input = records(directory.path(), &id)["input:A"].clone();
         let branch = rewind(&session, "fork", "workflow-checkpoint");
         owner.close().await;
@@ -683,7 +683,7 @@ async fn cold_recovery_only_runs_admitted_branch_and_keeps_scope_time_and_both_b
                 _ => json!({"status": "completed", "output": "B"}),
             }
         );
-        session.when_idle().await;
+        session.when_idle().await.unwrap();
         let restored = records(directory.path(), &id);
         assert_eq!(restored["workflow"]["scope"], original_scope);
         assert_eq!(restored["input:B"]["acceptedAt"], original_time);
@@ -752,7 +752,7 @@ async fn actual_append_rejection_does_not_publish_or_register_a_dead_submission(
     let a = session.submit("A", &"i".repeat(400_000)).unwrap();
     let old = settled(&a).await;
     assert_eq!(old["status"], "completed");
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let page = session.safe_points(None, None, None).unwrap();
     let large = page["items"]
         .as_array()
@@ -794,7 +794,7 @@ async fn actual_append_rejection_does_not_publish_or_register_a_dead_submission(
         settled(&session.continue_workflow("B", &branch).unwrap()).await,
         old
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let branch = rewind(&session, "fork-c", "workflow-checkpoint");
     owner.close().await;
     let before = rows(directory.path(), &id);
@@ -878,7 +878,7 @@ async fn idempotency_validation_and_reentrant_authority_are_atomic() {
     );
     let a = session.submit("A", "original").unwrap();
     assert_eq!(settled(&a).await["status"], "completed");
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let branch = rewind(&session, "fork", "workflow-checkpoint");
     for (target, code) in [
         ("", "invalid-branch-id"),

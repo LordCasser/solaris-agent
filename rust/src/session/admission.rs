@@ -24,6 +24,9 @@ use crate::records::timeline;
 /// 句柄在 state 锁内完成，释放锁后在交付前检查一次当前 `read`。原句柄及其
 /// 分支、正文不可变，所以旧 ID 不再重做分支、正文或 kind 校验；拒绝或无法
 /// 确认读取权时不返回句柄、不追加记录、不派发模型。
+/// 新 ID 在格式校验之后、任何宿主 staging 回调与业务校验之前过一次
+/// `submit` 门（design-f12 D1）：拒绝零追加、零宿主回调，错误优先级固化为
+/// "格式→授权→业务"。
 pub(crate) fn submit(
     session: &Arc<Session>,
     request_id: &str,
@@ -31,7 +34,7 @@ pub(crate) fn submit(
     branch_id: Option<&str>,
     steer: bool,
 ) -> Result<Arc<Submission>> {
-    let mut state = session.lock();
+    let state = session.lock();
     if let Some(existing) = state.submissions.get(request_id).cloned() {
         // 授权回调可以重入本 session 的只读入口，故先放锁再问宿主。
         drop(state);
@@ -42,6 +45,16 @@ pub(crate) fn submit(
     if steer && state.kind != SessionKind::Interactive {
         return Err(Error::new("unsupported-capability", 400));
     }
+    // requestId 形状与正文先于授权与业务校验:多错误输入的错误优先级固化为
+    // "格式→授权→业务"(design-f12 D1)。
+    validate_input(request_id, content)?;
+    // 新 ID 的 submit 门:在幂等查找与格式校验之后、任何宿主 staging 回调与
+    // 业务校验(branch/current/容量)之前;拒绝或无法确认时零追加、零宿主回调
+    // (design-f12 D1)。replay 路径维持上面的 read。普通 submit、steer、
+    // continue_workflow 与忙时 interrupt_and_send 的四个接纳入口共用同一位。
+    drop(state);
+    session.check("submit")?;
+    let mut state = session.lock();
     if matches!(state.kind, SessionKind::Generation | SessionKind::Loop) {
         if branch_id.is_some() {
             return Err(Error::new("unsupported-capability", 400));
@@ -50,9 +63,6 @@ pub(crate) fn submit(
         if !state.order.is_empty() {
             return Err(Error::new("input-limit", 409));
         }
-        validate_input(request_id, content)?;
-    } else {
-        validate_input(request_id, content)?;
     }
 
     let accepted_branch = match state.kind {

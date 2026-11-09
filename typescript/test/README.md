@@ -1,8 +1,10 @@
 # test
 
-node:test 测试目录。策略:每特性一个最小测试文件(F1 → generation.test.ts,F2 → recovery.test.ts,F3 → cancel.test.ts,F4 → interactive.test.ts,F5 → tools.test.ts,F6 → workflow.test.ts,F7 → delegation.test.ts,F8 → loop.test.ts,P0/P1 修复批 → p0-regressions.test.ts/p1-fixes.test.ts),共享 fake protocol 注入(`fakes.ts`,可参考 typescript_old/test 的注入形态),不依赖网络。运行入口见 [typescript/README.md](../README.md)(`npm test`:先 build 再 `node --test dist/test/*.test.js`;engines Node>=24,系统 `node` 需为 24+,否则 `node:sqlite` 不可用)。
+node:test 测试目录。策略:每特性一个最小测试文件(F1 → generation.test.ts,F2 → recovery.test.ts,F3 → cancel.test.ts,F4 → interactive.test.ts,F5 → tools.test.ts,F6 → workflow.test.ts,F7 → delegation.test.ts,F8 → loop.test.ts,F12 → auth-surface.test.ts,P0/P1 修复批 → p0-regressions.test.ts/p1-fixes.test.ts),共享 fake protocol 注入(`fakes.ts`,可参考 typescript_old/test 的注入形态),不依赖网络。运行入口见 [typescript/README.md](../README.md)(`npm test`:先 build 再 `node --test dist/test/*.test.js`;engines Node>=24,系统 `node` 需为 24+,否则 `node:sqlite` 不可用)。
 
 ## 文件
+
+- `auth-surface.test.ts` — F12 授权面 15 项(基准 python/tests/test_auth_surface.py 10 项与 test_dispatch_material_window.py 5 项):新 ID submit/steer/workflow 首轮/loop 首轮/continuation/interruptAndSend 的 deny/unknown 三态(恰一次动作、零追加、零宿主 staging 回调,拒绝时宿主只见 `submit` 不见 cancel)与 allow 动作序列、replay 在 deny 的 `submit` 下保持纯 `read`、whenIdle 三态、recover 三段式(generation 收尾在任何裁决下执行且协议零调用、allow 完整恢复、workflow 拒绝只拒续行且 Journal 字节不变保持 pending 后恢复同一输入)、动作词汇表全入口覆盖(create/submit/read/execute/recover 门/rewind/cancel/interruptAndSend 拒绝);D4 派发窗口:execute/凭证回调撤权在第二轮派发前以 failed(forbidden)/blocked(authorization-unavailable)关闭、provider 零调用、被拒轮零 attempt 记账、放行窗口保持既有派发/计量/attempt、压缩轮恰一次窗口拒绝(采用前复核先拒绝,主请求零派发、compaction 记录无 replacement)。
 
 - `tool-events-projection.test.ts` — 14组纯惰性11字段工具metadata：原call首插／通知refs原序、真实main／程序根／child／恢复身份与loop可见轮，复用原配对和实际活性、body getter canary、UTF-8摘要／附件标记null／保存时间、后项损坏按需报错以及remaining空组／末项立即归零。父代与五个相邻目标79项通过；Session混合交付另项。
 

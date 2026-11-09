@@ -674,7 +674,7 @@ async fn synchronous_authorization_cancel_takes_priority_over_allow_deny_and_unk
         let session = session(&server, &Uuid::new_v4().to_string()).await;
         *slot.lock().unwrap() = Arc::downgrade(&session);
         let view = finished(&session.submit("r1", "question").unwrap()).await;
-        session.when_idle().await;
+        session.when_idle().await.unwrap();
         assert_eq!(view["status"], "cancelled");
         assert!(executed.lock().unwrap().is_empty());
         assert!(
@@ -714,7 +714,7 @@ async fn synchronous_first_execute_cancel_prevents_the_remaining_handlers_from_s
         finished(&session.submit("r1", "question").unwrap()).await["status"],
         "cancelled"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     assert_eq!(executed.load(Ordering::SeqCst), 1);
     let records = calls(directory.path(), &session);
     assert!(
@@ -872,7 +872,7 @@ async fn cancel_in_system_authorization_after_an_ordinary_group_never_creates_or
         finished(&session.submit("r1", "question").unwrap()).await["status"],
         "cancelled"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     assert_eq!(executed.lock().unwrap().len(), 1);
     let current = calls(directory.path(), &session);
     assert_eq!(current[0]["status"], "succeeded");
@@ -1039,7 +1039,7 @@ async fn cancel_drops_all_group_futures_and_late_readiness_cannot_change_termina
     for gate in &probe.gates {
         gate.open();
     }
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     assert_eq!(rows(directory.path(), session.session_id()), before);
     assert_eq!(probe.started(), 2);
     assert_eq!(protocol.main_calls(), 1);
@@ -1806,7 +1806,7 @@ async fn cancellation_after_all_results_but_before_pairing_keeps_stop_receipts_a
         finished(&session.submit("r1", "question").unwrap()).await["status"],
         "cancelled"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     assert_eq!(executed.lock().unwrap().len(), 2);
     let current = calls(directory.path(), &session);
     assert!(current[..2].iter().all(|call| call["status"] == "failed"

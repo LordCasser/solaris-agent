@@ -66,8 +66,10 @@ def deliver_input(session, request_id, content, *, mode="followUp") -> dict:
 
     followUp retains next-turn delivery. A steer waits unbound for the next
     main step while a running or blocked main turn exists; otherwise it uses
-    the ordinary idle start. Admission adds no authorization checkpoint:
-    create ran at `create_session`, execute runs before each round.
+    the ordinary idle start. This staging segment adds no authorization
+    checkpoint of its own: the `submit` gate ran at the admission boundary in
+    `admission.submit` before staging, create ran at `create_session`,
+    execute runs before each round.
     """
     next_step = mode == "steer" and _has_open_main_turn(session)
     target = inbox.NEXT_STEP if next_step else inbox.NEXT_TURN

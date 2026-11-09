@@ -340,7 +340,10 @@ export class InteractiveSession {
   async interruptAndSend(requestId: string, content: string, turnId: string | undefined, queue: QueueChoice, branchId: string): Promise<Submission> {
     const target = turnId === undefined ? this.openTurnOrNull() : this.turnTarget(turnId, branchId);
     if (target === null || !open(target) || this.inputs.get(target.requestId)?.branchId !== branchId) {
-      return this.submit(requestId, content, branchId);
+      // Nothing to interrupt: the entry degrades to the full ordinary
+      // admission, so the entry gate and the admission gate each record one
+      // `submit` — the fixed observable sequence of design-f12 D1.
+      return this.session.submit(requestId, content, { branchId });
     }
     const admitted = this.accepted(requestId, content, branchId);
     const { changes, stop } = this.stageStop(target, queue);
@@ -418,7 +421,7 @@ export class InteractiveSession {
     this.resumeQueue();
   }
 
-  /** Finalize a restored unfinished turn; a suspended wait resumes instead.
+  /** Settlement half of recovery; returns the resume the `execute` gate rules.
 
       The turn interrupted inside one admitted observe(wait) re-enters that
       wait from its committed ToolCall; any other interruption point closes as
@@ -428,24 +431,33 @@ export class InteractiveSession {
       input — keeps its `preserve` choice, and a crash between the decision and
       the head's promotion never turns `preserve` back into the default
       discard for followUp. Unclaimed steer always falls back in that terminal
-      batch. The head starts after either shape, so survivors are never left
-      unpromoted. */
-  recover(): boolean {
+      batch.
+
+      The result-unknown finalize extends the crash's already-saved
+      interruption and the saved stop decision, so it is settlement and runs
+      under every gate decision; the revival and the queue-head start are the
+      resume, and while the resume is refused the interruption state stays as
+      settlement left it (design-f12 D3). With nothing interrupted the
+      settlement is empty and the caller's fallback starts the queued head
+      behind the gate. */
+  settleRecovery(): (() => boolean) | null {
     const turnId = this.unfinished;
-    if (turnId === null) return this.resumeQueue();
+    if (turnId === null) return null;
     const turn = this.turns.get(turnId);
     if (turn === undefined || turn.status !== 'running') {
       this.unfinished = null;
-      return false;
+      return () => false;
     }
-    const requestId = turn.requestId;
     const delegation = this.session.delegation;
     if (delegation !== null && suspendedCall(delegation, this.mainCaller(turn)) !== undefined) {
-      resumeAfterRestart(delegation, turn.turnId);
-      this.unfinished = null;
-      this.publish();
-      this.launch();
-      return true;
+      return () => {
+        if (this.unfinished === null) return false;
+        resumeAfterRestart(delegation, turn.turnId);
+        this.unfinished = null;
+        this.publish();
+        this.launch();
+        return true;
+      };
     }
     const failed = terminalTurn(turn, { status: 'failed', code: 'result-unknown' }, now());
     const draft: Draft = { changes: [turnChange(failed)], nextIndex: this.history.length };
@@ -453,19 +465,21 @@ export class InteractiveSession {
     // stop must not: the tool batch closes its own dispatched calls after
     // the stop decision, per the committed order (05-conversations §5.5).
     if (delegation === null) {
-      stageRunningClosures(draft.changes, this.history, this.session.journal.records, { requestId, turnId: turn.turnId }, this.history.length, 'result-unknown', 'the interrupted turn never confirmed this call');
+      stageRunningClosures(draft.changes, this.history, this.session.journal.records, { requestId: turn.requestId, turnId: turn.turnId }, this.history.length, 'result-unknown', 'the interrupted turn never confirmed this call');
     }
     this.stageClosures(draft.changes, turn, 'result-unknown');
-    if (this.session.closing || (delegation?.closing ?? false) || this.turns.get(turnId)?.status !== 'running') return false;
-    const branchId = this.inputs.get(requestId)!.branchId;
+    if (this.session.closing || (delegation?.closing ?? false) || this.turns.get(turnId)?.status !== 'running') return () => false;
+    const branchId = this.inputs.get(turn.requestId)!.branchId;
     requireCurrentBranch(this.session.journal.records, branchId);
-    settleQueued(this, draft.changes, branchId, 'result-unknown', failed.finishedAt!, !this.session.stopPreservesQueue(requestId, 'interrupted'));
+    settleQueued(this, draft.changes, branchId, 'result-unknown', failed.finishedAt!, !this.session.stopPreservesQueue(turn.requestId, 'interrupted'));
     this.commit(draft.changes, 'interactive-turn');
     this.unfinished = null;
     if (delegation !== null) notify(delegation);
     this.publish();
-    this.resumeQueue();
-    return true;
+    return () => {
+      this.resumeQueue();
+      return true;
+    };
   }
 
   /** Start the queued head once no open turn holds the conversation's slot.
@@ -476,8 +490,10 @@ export class InteractiveSession {
       batch, then `launch()` drives it. An expired head is discarded on the way
       instead of blocking the queue — that batch holds nothing but the discard,
       so it still commits and publishes: the input it drops was answered
-      `discarded`, never left waiting on a turn nobody will start. */
-  private resumeQueue(): boolean {
+      `discarded`, never left waiting on a turn nobody will start. Recovery's
+      fallback reaches this promotion only behind the `execute` gate
+      (design-f12 D3). */
+  resumeQueue(): boolean {
     if (this.active !== null) return false;
     const draft: Draft = { changes: [], nextIndex: this.history.length };
     const started = startNext(this, draft);

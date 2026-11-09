@@ -741,7 +741,7 @@ async fn cancellation_and_close_leave_no_late_protocol_result() {
             session.cancel(CancelOptions::default()).await.unwrap();
             owner
         };
-        session.when_idle().await;
+        session.when_idle().await.unwrap();
         assert!(adopted(directory.path()).is_empty());
         assert!(
             records(directory.path())

@@ -231,7 +231,7 @@ async fn done(session: &Arc<Session>, id: &str) {
         tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
 }
 async fn entered(gate: &Gate) {
     tokio::time::timeout(WAIT, gate.entered.notified())
@@ -599,7 +599,7 @@ async fn continuation_selects_own_checkpoint_interval_and_fixed_inherited_materi
         tokio::time::timeout(WAIT, b.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     policy.clear();
     *policy.denied.lock().unwrap() = Some("a-suffix".into());
     let continued = find(&session, "b");
@@ -742,7 +742,7 @@ async fn loop_old_round_uses_last_original_checkpoint_and_excludes_next_round_ma
         tokio::time::timeout(WAIT, next.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     *policy.denied.lock().unwrap() = Some("round-two".into());
     assert_eq!(find(&session, "first")["output"], first["output"]);
     error(&session, &next_id, "forbidden", 403);
@@ -821,7 +821,7 @@ async fn generation_real_driver_distinguishes_accepted_generating_validating_and
         tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     assert_eq!(
         validated.lock().unwrap()[0]["progress"]["phase"],
         "validating"
@@ -933,7 +933,7 @@ async fn shared_steer_queue_claim_cancel_and_discard_keep_original_delivery_and_
         tokio::time::timeout(WAIT, steer.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let original = find(&session, "main");
     let shared = find(&session, "steer");
     assert_eq!(original["historyHead"], shared["historyHead"]);
@@ -953,7 +953,7 @@ async fn shared_steer_queue_claim_cancel_and_discard_keep_original_delivery_and_
         tokio::time::timeout(WAIT, discarded.wait()).await.unwrap()["status"],
         "discarded"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     assert_eq!(find(&session, "live")["cancelRequested"], true);
     let dropped = find(&session, "queued");
     assert_eq!(dropped["delivery"], "discarded");
@@ -1008,7 +1008,7 @@ async fn terminal_head_stays_with_original_a_across_later_turn_rewind_and_callba
         tokio::time::timeout(WAIT, b.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let after = find(&session, "a1");
     assert_eq!(after["historyHead"], original["historyHead"]);
     assert_eq!(after["branchId"], original["branchId"]);

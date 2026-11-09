@@ -318,8 +318,11 @@ class _ActivityWatch(_Watch):
             self._guard()
 
     def _discard(self) -> None:
+        # The delivered group's materialized copies release with the group,
+        # matching the TS observer's group-release reset.
         self._tools = None
         self._notice_owner = None
+        self._material_bytes = 0
 
 
 def _same_json(left, right) -> bool:

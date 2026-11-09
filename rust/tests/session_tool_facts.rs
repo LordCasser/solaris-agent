@@ -260,6 +260,7 @@ async fn completed(session: &Arc<Session>, request: &str) {
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 }
 async fn entered(gate: &Gate) {
@@ -367,7 +368,7 @@ async fn original_main_turn_shared_steer_and_child_keep_their_real_identity() {
         tokio::time::timeout(WAIT, steer.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let main = cid(&session);
     let old = session.tool_facts(query("first", &main)).unwrap();
     assert_eq!(
@@ -918,7 +919,7 @@ async fn continuation_uses_exact_closed_prefix_with_original_owner_and_nested_bo
         tokio::time::timeout(WAIT, b.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let inherited = session.tool_facts(program("b", kept)).unwrap();
     assert_eq!(inherited["items"], original["items"]);
     assert_eq!(inherited["untilCommit"], upper);
@@ -966,7 +967,7 @@ async fn continuation_uses_exact_closed_prefix_with_original_owner_and_nested_bo
         tokio::time::timeout(WAIT, c.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     assert_eq!(session.tool_facts(program("c", kept)).unwrap(), inherited);
     let first = session
         .tool_facts(ToolFactsQuery {
@@ -982,7 +983,7 @@ async fn continuation_uses_exact_closed_prefix_with_original_owner_and_nested_bo
         tokio::time::timeout(WAIT, d.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     error(
         &session,
         program("d", &b_suffix),
@@ -1090,7 +1091,7 @@ async fn recovery_replaces_root_but_keeps_original_call_conversation_and_child_o
         tokio::time::timeout(WAIT, done.wait()).await.unwrap()["status"],
         "completed"
     );
-    cold.when_idle().await;
+    cold.when_idle().await.unwrap();
     let page = cold.tool_facts(program("original", &reference)).unwrap();
     assert!(page["items"].as_array().unwrap().contains(&old_fetch));
     let new_fetch = page["items"]
@@ -1196,7 +1197,7 @@ async fn loop_rounds_are_independent_and_cold_reads_do_not_resume_scheduler() {
         tokio::time::timeout(WAIT, second.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let second_ref = investigation_refs(&session).pop().unwrap();
     assert_ne!(second_ref, reference);
     let second_page = session.tool_facts(program(&next_id, &second_ref)).unwrap();
@@ -1300,7 +1301,7 @@ async fn authorization_reentry_can_append_and_switch_current_without_changing_th
         tokio::time::timeout(WAIT, b.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let token = captured["nextCursor"].as_str().unwrap();
     assert_eq!(
         session
@@ -1728,7 +1729,7 @@ async fn observe_uses_original_evidence_counts_and_excludes_later_target_materia
         tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let main = cid(&session);
     let cursor = one_item_cursor(&session, query("observed", &main), "conversation_observe");
     let selected = ToolFactsQuery {

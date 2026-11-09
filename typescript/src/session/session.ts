@@ -73,7 +73,11 @@ import type { InputQuery, InputPage } from './inputList.js';
 import type { InputView } from '../core/surface/inputs.js';
 import type { UsageQuery, UsageView } from '../core/surface/usage.js';
 
-export type Action = 'create' | 'execute' | 'read' | 'cancel' | 'rewind';
+/** The action vocabulary every host authorization callback may see.
+
+    `submit` decides the admission of a new input id (design-f12 D1); a
+    replayed id keeps its original `read`. */
+export type Action = 'create' | 'submit' | 'execute' | 'read' | 'cancel' | 'rewind';
 
 export type { ToolAccess };
 
@@ -638,10 +642,15 @@ export class Session {
     if (mode !== undefined && mode !== 'followUp' && mode !== 'steer') throw new ServiceError('invalid-input');
     const interactive = this.interactive;
     if (mode === 'steer' && interactive === null) throw new ServiceError('unsupported-capability');
+    validateInput(requestId, content);
+    // New-ID submit authorization sits after the idempotency lookup and
+    // input-shape validation but before every host staging callback and
+    // business check: a deny or unknown decision must cost zero appends and
+    // zero callbacks (design-f12 D1); the replay path above stays `read`.
+    this.check('submit');
     const branchId = branchForSubmit(this.channel.kind, this.journal.records, options);
     if (interactive !== null) return interactive.submit(requestId, content, branchId, mode);
     if (this.submissions.size > 0) throw new ServiceError('input-limit', 409);
-    validateInput(requestId, content);
     const loop = this.loop;
     if (loop !== null) return loop.submit(requestId, content);
     const { changes, record } = this.stageAdmission(requestId, content);
@@ -1050,6 +1059,11 @@ export class Session {
       or loop session, or an idle conversation, uses plain submit with that
       captured target and keeps its original admission rules. */
   async interruptAndSend(requestId: string, content: string, options: CancelOptions & { turnId?: string } = {}): Promise<Submission> {
+    // design-f12 D1: the input this entry admits passes the shared submit gate
+    // before the interrupt it carries, so a refusal costs no admission and no
+    // stop; the cancel/read checks below keep their original order and meaning
+    // once it allows. An id whose replay this call returns never passes it.
+    if (!this.submissions.has(requestId)) this.check('submit');
     const branchId = this.submissions.has(requestId) ? undefined : captureControlBranch(this.channel.kind, this.journal.records, options);
     this.check('cancel');
     const existing = this.submissions.get(requestId);
@@ -1071,8 +1085,11 @@ export class Session {
       The wait reads the same busy criterion `safePoints` and `rewind` use
       (`openWork`) instead of keeping a second state owner, and it writes
       nothing: no journal record, no dispatch, no recovery, no waiter list. See
-      `.idle.whenIdle` for the two shapes that end the wait. */
+      `.idle.whenIdle` for the two shapes that end the wait. The entry decides
+      by the read action because the wait exposes the busy/idle fact to the
+      caller; the wait itself stays write-free (design-f12 D2). */
   async whenIdle(): Promise<void> {
+    this.check('read');
     await whenIdle(this, requestId => stopWaitMs(this.deadlineOf(requestId)));
   }
 
@@ -1129,57 +1146,80 @@ export class Session {
     return this.inputRecord;
   }
 
-  /** Finalize one interrupted input; a workflow resumes from its checkpoint.
+  /** Finalize interrupted work after an explicit host recovery call.
 
-      A generation attempt cannot still be running after a restart, so the
-      accepted-but-unfinished input is closed with `result-unknown`. A workflow
-      keeps its checkpoint as the recovery anchor: its interrupted
-      investigations close as `result-unknown` and advance resumes from the last
-      committed revision. A blocked checkpoint is kept as it is. A loop session
-      replaces workflow recovery: it resumes the interrupted round, else
-      re-derives its next fixed point and re-arms the one timer. */
+      A driving attempt cannot survive a restart, so the interrupted input
+      is closed with `result-unknown`; for interactive this failure also
+      settles the not-yet-started queue in the same batch, because only
+      a saved failure or stop decision may drop queued inputs. That finalize
+      is marked `interrupted`: the outcome was lost, not judged, so a saved
+      `queue=preserve` decision governs it even when it named the input the
+      crash had already left behind. A stop decision saved before the crash
+      keeps precedence and finishes its own input as cancelled instead. A
+      turn interrupted while suspended in one observe wait resumes instead:
+      the wait rebuilds from the admitted ToolCall and its children keep
+      running. Call inside the host event loop so a resumed turn can start;
+      a loop session additionally re-derives its next fixed point and
+      re-arms the timer there.
+
+      The `execute` check gates the resume, not the settlement
+      (design-f12 D3): the closures that extend decisions already saved —
+      the result-unknown finalize, the stop-decision settlement, expired
+      deadline handling — run under every decision, and only the re-drive,
+      revival and queue promotion behind the gate wait for allow. A refusal
+      raises forbidden/authorization-unavailable after settling; work that
+      could resume keeps its interrupted state, so a later allowed call
+      resumes it. The parallel-resume guard is unchanged. */
   recover(): boolean {
+    // Settlement first (priority 1-3 closures): these extend decisions
+    // already saved, not new execution, so the gate below rules only the
+    // resume (design-f12 D3).
     const interactive = this.interactive;
-    if (interactive !== null) return interactive.recover();
     const loop = this.loop;
-    if (loop !== null) return loop.recover();
     const workflow = this.workflow;
-    if (workflow !== null) return this.recoverWorkflow(workflow);
+    const resume = interactive !== null ? interactive.settleRecovery()
+      : loop !== null ? loop.settleRecovery()
+      : workflow !== null ? this.settleWorkflow(workflow)
+      : this.settleInterrupted();
+    this.check('execute');
+    if (resume !== null) return resume();
+    if (interactive !== null) return interactive.resumeQueue();
+    return false;
+  }
+
+  /** Settlement half of generation recovery: the interrupted input closes
+      with `result-unknown` under every gate decision, and nothing resumes
+      (design-f12 D3). */
+  private settleInterrupted(): (() => boolean) | null {
     const submission = this.recovering;
-    if (submission === null) return false;
+    if (submission === null) return null;
     this.recovering = null;
     this.failInput(submission, this.inputRecord as InputRecord, 'result-unknown');
-    return true;
+    return () => true;
   }
 
-  /** Resume the interrupted round of a loop session, if there is one.
+  /** Settlement half of workflow recovery; returns the resume the gate rules.
 
-      The round keeps its own submission, checkpoint, deadline and budget, so
-      recovery re-drives it instead of re-admitting the same point; a saved
-      stop decision still finishes it as cancelled. */
-  resumeInterruptedRound(): boolean {
-    const workflow = this.workflow;
-    if (workflow === null) return false;
-    return this.recoverWorkflow(workflow);
-  }
-
-  /** Close interrupted investigations, then resume advance from the checkpoint.
-
-      The resumed record is the recovering input's own record, not the latest
-      one: a loop keeps earlier rounds addressable, and recovery must continue
-      the round that was interrupted rather than a later admission. */
-  private recoverWorkflow(workflow: WorkflowSession): boolean {
+      The closures are the priority 1-3 extensions of decisions already saved
+      (design-f12 D3), so they run under every gate decision: a saved stop
+      decision finishes the input as cancelled and resolves the interruption;
+      the interruption closure commits alone while the input keeps its
+      checkpoint. The returned closure re-drives the input from the checkpoint
+      — only that resume waits for `execute`, and while it is refused the
+      interruption stays pending, so a later allowed recover resumes the same
+      input. Loop recovery reuses this settlement for its interrupted round. */
+  settleWorkflow(workflow: WorkflowSession): (() => boolean) | null {
     const submission = this.recovering;
     const record = submission === null ? null : this.inputs.get(submission.requestId) ?? null;
-    if (submission === null || record === null) return false;
-    this.recovering = null;
+    if (submission === null || record === null) return null;
     workflow.bind(submission, record, this.journal.records.get(WORKFLOW_KEY));
     const stopped = this.stoppedTerminal(record);
     if (stopped !== null) {
+      this.recovering = null;
       // The saved stop decision reopened this session, so the investigation
       // closures it finishes belong to the recovery family (§5.5).
       this.finishInput(submission, stopped, true);
-      return true;
+      return () => true;
     }
     // The interruption closure commits alone: the input itself keeps its
     // checkpoint, and advance resumes from the last committed revision.
@@ -1189,8 +1229,12 @@ export class Session {
       workflow.adoptClosures(closures);
       if (this.delegation !== null) notify(this.delegation);
     }
-    submission.attach(this.resumeWorkflow(workflow, submission, record));
-    return true;
+    return () => {
+      if (this.recovering === null) return false;
+      this.recovering = null;
+      submission.attach(this.resumeWorkflow(workflow, submission, record));
+      return true;
+    };
   }
 
   /** Resume the workflow driver; a failure still reaches a persisted terminal.

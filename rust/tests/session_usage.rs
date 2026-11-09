@@ -182,6 +182,7 @@ async fn completed(session: &Arc<Session>, id: &str) {
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 }
 fn query<'a>(request: &'a str, investigation: Option<&'a str>) -> UsageQuery<'a> {

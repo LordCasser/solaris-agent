@@ -11,6 +11,8 @@
 
 服务 SHALL 从可信认证入口确定 session 主体，并在创建、提交、读取、观察和取消时检查相应当前权限；发送给模型或对外交付正文还须检查所用材料的当前读取权。外部 ID、正文和过去的授权不得提供当前授权。
 
+各语言 SDK 以宿主授权回调的 `action` 字段表达动作面，词汇表为 `{create, submit, read, execute, cancel, rewind}`：`create` 于 session 创建、`submit` 于新输入接纳（含 steer、continuation 新 ID 与忙时打断接纳的新输入；幂等重读为 `read`）、`read` 于查询与观察、`execute` 于模型派发与显式恢复、`cancel` 于取消、`rewind` 于分叉操作。三语言 SHALL 保持同一词汇表；裁决为放行、拒绝（forbidden）与不可确认（保持检查点）三态。
+
 #### Scenario: 另一主体查询 session
 - **WHEN** 主体 B 使用主体 A 的 sessionId 查询或订阅，且没有相应读取权限
 - **THEN** 服务拒绝访问，不泄露输入、结果或内部材料

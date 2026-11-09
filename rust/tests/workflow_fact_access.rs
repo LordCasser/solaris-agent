@@ -538,11 +538,10 @@ async fn an_own_call_reads_with_the_producing_tool_and_its_declared_sources() {
 
     let seen = projection.lock().unwrap()[0].clone();
     let history_reads = seen["historyReads"].as_array().unwrap();
-    assert_eq!(
-        history_reads.len(),
-        3,
-        "调查 History 的合法 read 问询单独观察"
-    );
+    // 每轮 History 授权之外,派发前窗口对同一冻结 History 复核一次材料当前
+    // 读取权(design-f12 D4):第一轮 1 次会话 read + 窗口 1 次;第二轮 2 次
+    // (会话 + fetch 调用来源)+ 窗口 2 次,共 6 次。
+    assert_eq!(history_reads.len(), 6);
     let read: Vec<Value> = seen["factAccesses"]
         .as_array()
         .unwrap()
@@ -684,7 +683,9 @@ async fn a_denied_read_keeps_the_fact_and_evidence_unreadable() {
     );
     {
         let history_reads = history_reads.lock().unwrap();
-        assert_eq!(history_reads.len(), 3, "History 的合法 read 在撤权阶段外正常放行");
+        // 撤权阶段之外合法放行;每轮 History 授权外,派发前窗口复核一次
+        // (design-f12 D4),两轮共 1+1+2+2=6 次。
+        assert_eq!(history_reads.len(), 6);
         let denied_fact_reads = denied_fact_reads.lock().unwrap();
         assert_eq!(denied_fact_reads.len(), 2, "两个 facts API 各自询问一次被拒的 read");
         for access in denied_fact_reads.iter() {

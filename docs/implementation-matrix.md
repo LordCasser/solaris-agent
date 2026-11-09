@@ -1,6 +1,10 @@
 # 跨语言实施与验收
 
-## F11 原生观察与事实读取（2026-11-06 ~ 2026-11-09，已验收）
+## F12 权限完整化（2026-11-09，已验收）
+
+三语言授权面只读盘点与 [design-f12-auth.md](../openspec/changes/rewrite-native-sdks/design-f12-auth.md) 定稿后交付。动作词汇表 `{create, submit, read, execute, cancel, rewind}` 已登记根 session-service「可信归属与当前授权」（sol 架构审视 B1）。新 ID 接纳四入口（普通 submit/steer、continuation 新 ID、忙时 interrupt_and_send 新输入）共用 `submit` 三态门——拒绝零接纳零停止、多错误输入固化为「格式→授权→业务」、replay 保持 `read`、interrupt 空闲退化双记 submit（B2 旁路全部关闭）；`whenIdle` 入口 read 三态零写入；`recover` 三段式：优先序 1-3 的已保存决定收尾在任何裁决下执行，`execute` 门只裁决续行，拒绝/不明零续行且中断保持待再次调用（B3）；模型派发前对同一冻结 History 复核一次材料当前读取权，拒绝沿既有失败路径、不明落 blocked、provider 零调用、压缩轮恰一次窗口（B4）。Python 先行（test_auth_surface 10 项＋test_dispatch_material_window 5 项）后 TS/Rust 由 coder 镜像（auth-surface 15 项／auth_surface 14 项，Rust 补齐 steer 门）。F11 遗留的 Python ActivityWatch 材料计数整组归零同步修复（sol 非阻断）。三语言全量父代亲跑 **Python 1159/0、TS 2096/2096、Rust 1050/0**；交叉独立 review×3 携 sol 关闭清单零阻断；源码外实际分发消费与独立提交见 F12 台账。受控验证不代表外部 IAM 联调；包与共同 schema 版本保持 0.1.0。
+
+
 
 S5／S7 已独立提交。三语言已完成公开 usage、activity、工具事实页与完整值分片、单项 InputView 与固定输入列表、initial／save 业务进度，以及原请求预算冻结和公开 context 数值读取。各项均有父代定向验收与独立复核；原工具来源和 contentVersion 随初始化原批保存，冷开不借当前注册表或部署目录补写。具体测试与审查证据保留在[当前 tasks](../openspec/changes/rewrite-native-sdks/tasks.md)。
 

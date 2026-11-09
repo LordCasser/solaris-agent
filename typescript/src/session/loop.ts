@@ -218,12 +218,19 @@ export class LoopSession {
     return submissionView(latest);
   }
 
-  /** Resume the interrupted round, else re-derive the next point and re-arm. */
-  recover(): boolean {
-    if (this.session.resumeInterruptedRound()) return true;
+  /** Settlement half of loop recovery; returns the gated resume (design-f12 D3).
+
+      The interrupted round's saved-decision closures run through the session's
+      workflow settlement whatever the resume gate decides; re-deriving the
+      next fixed point and re-arming the timer is the resume the `execute`
+      gate rules. */
+  settleRecovery(): (() => boolean) | null {
+    const workflow = this.session.workflow;
+    const resumeRound = workflow === null ? null : this.session.settleWorkflow(workflow);
+    if (resumeRound !== null) return resumeRound;
     const record = this.record;
-    if (record === null) return false;
-    return this.resumeWait(record);
+    if (record === null) return null;
+    return () => this.resumeWait(record);
   }
 
   /** Derive the one in-process timer from the persisted schedule. */

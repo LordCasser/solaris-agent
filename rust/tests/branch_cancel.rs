@@ -246,6 +246,7 @@ async fn cancellation_keeps_its_branch_while_authorization_allows_a_concurrent_s
     assert_eq!(settled(&a).await["status"], "cancelled");
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 
     armed.store(true, Ordering::SeqCst);
@@ -339,6 +340,7 @@ async fn exact_terminal_turn_on_frozen_branch_returns_only_its_original_receipt(
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     let before = records(&rows(directory.path(), "chat", &session));
     let turn_a = before["input:a1"]["turnId"].as_str().unwrap();
@@ -525,6 +527,7 @@ async fn workflow_cancellation_uses_own_inputs_and_nonbranch_kinds_keep_default_
     assert_eq!(original["status"], "completed");
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     let (branch_a, branch_b) = fork(&session);
     let unchanged = rows(directory.path(), "flow", &session);

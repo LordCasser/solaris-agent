@@ -74,8 +74,14 @@ pub(super) fn continue_workflow(
         session.check("read")?;
         return Ok(existing);
     }
-    let expected = locate(&state, branch_id)?;
+    // 多错误输入的错误优先级固化为"格式→授权→业务"(design-f12 D1):新续行
+    // 输入先过格式校验与共享 submit 门,再定位分支——拒绝时零读取授权、零
+    // 交付回调、零追加;上面的 replay 保持 read。
     validate_input(request_id, "continuation")?;
+    drop(state);
+    session.check("submit")?;
+    let state = session.lock();
+    let expected = locate(&state, branch_id)?;
     let snapshot = HistorySnapshot::capture(
         &state,
         &MessageQuery {

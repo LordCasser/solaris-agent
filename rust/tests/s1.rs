@@ -617,7 +617,7 @@ async fn an_idle_session_returns_at_once_and_writes_nothing() {
 
     tokio::time::timeout(Duration::from_secs(2), session.when_idle())
         .await
-        .expect("空闲立即返回");
+        .expect("空闲立即返回").unwrap();
     assert_eq!(
         batches(data_dir.path(), &session).len(),
         1,
@@ -628,7 +628,7 @@ async fn an_idle_session_returns_at_once_and_writes_nothing() {
     let committed = batches(data_dir.path(), &session).len();
     tokio::time::timeout(Duration::from_secs(2), session.when_idle())
         .await
-        .expect("已收尾的会话也不挂起");
+        .expect("已收尾的会话也不挂起").unwrap();
     assert_eq!(
         batches(data_dir.path(), &session).len(),
         committed,
@@ -663,6 +663,7 @@ async fn the_wait_follows_an_in_flight_cancel_to_its_settle() {
     tokio::time::timeout(Duration::from_secs(2), idle)
         .await
         .expect("取消收尾后不挂起")
+        .unwrap()
         .unwrap();
     assert!(protocol.cancelled());
     let turn = turn_of(data_dir.path(), &session, "r1");
@@ -703,6 +704,6 @@ async fn the_wait_returns_when_remaining_facts_have_no_task() {
     assert_eq!(protocol.calls(), 0);
     tokio::time::timeout(Duration::from_secs(2), session.when_idle())
         .await
-        .expect("没有活动任务可等即返回,不重数到死循环");
+        .expect("没有活动任务可等即返回,不重数到死循环").unwrap();
     server.close().await;
 }

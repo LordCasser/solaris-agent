@@ -54,8 +54,14 @@ export function continueWorkflow(session: Session, requestId: string, options: {
     session.check('read');
     return existing;
   }
-  if (session.channel.kind !== 'workflow') throw new ServiceError('unsupported-capability');
   if (!isJsonObject(options)) throw new ServiceError('invalid-input');
+  validateInput(requestId, 'continuation');
+  // design-f12 D1: the new continuation input is authorized at the shared
+  // admission boundary — after the idempotency lookup and format check,
+  // before any staging callback — so a refusal costs no admission; the
+  // replay above keeps its plain `read`.
+  session.check('submit');
+  if (session.channel.kind !== 'workflow') throw new ServiceError('unsupported-capability');
   const branchId = options.branchId;
   if (typeof branchId !== 'string' || branchId === '') throw new ServiceError('invalid-branch-id');
   // The staged History reads retain their original authorization; execution

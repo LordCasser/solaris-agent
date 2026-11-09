@@ -207,7 +207,7 @@ async fn ask(session: &Arc<Session>, request_id: &str, content: &str) -> Value {
     let value = settle(&submission).await;
     tokio::time::timeout(WAIT, session.when_idle())
         .await
-        .expect("session did not become idle");
+        .expect("session did not become idle").unwrap();
     value
 }
 fn page(session: &Session) -> Vec<Value> {
@@ -394,6 +394,7 @@ async fn queued_input_starts_after_the_completion_batch_in_its_own_batch() {
     assert_eq!(settle(&queued).await["status"], "completed");
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 
     let rows = f.rows();
@@ -642,6 +643,7 @@ async fn steer_claim_defers_the_old_plain_candidate_and_keeps_one_turn() {
     assert_eq!(settle(&steer).await["status"], "completed");
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 
     let records = f.records();
@@ -711,6 +713,7 @@ async fn cancel_and_close_leave_no_ghost_plain_reference() {
     gate.release.notify_one();
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     let records = f.records();
     assert_eq!(records[&format!("turn:{turn}")]["status"], "cancelled");

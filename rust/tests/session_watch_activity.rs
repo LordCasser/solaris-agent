@@ -326,6 +326,7 @@ async fn completed(session: &Arc<Session>, request: &str, content: &str) {
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 }
 
@@ -747,6 +748,7 @@ async fn loop_schedule_generation_revisions_are_published() {
     // 唤醒，才有下一个可触发的时点。
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 
     // 接纳失败保存受阻原因：同一原 waiting schedule 的 raw 追加。
@@ -886,7 +888,7 @@ async fn the_runtime_shows_the_real_model_and_tool_driver_and_the_terminal_batch
         "completed"
     );
     // 终态批（持原观测 guard 提交）之后仍能交付：通知消费没有重复取得那把锁。
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
     let mut event = next_event(&mut watch).await;
     for _ in 0..16 {
         // 终态行是 `completed` + `idle`：状态保留终态词，活动回到 idle。
@@ -1322,6 +1324,7 @@ async fn loop_scope_delivers_only_the_current_rounds_tools() {
     time.fire();
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 
     // 观察初始项只交付当前轮可见的工具。全部插入序为 [echo1, end1, echo2, end2]，

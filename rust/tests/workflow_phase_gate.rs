@@ -619,6 +619,7 @@ async fn loop_rearm_observes_released_gate_and_committed_progress_even_if_arm_pa
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     assert!(rearmed.load(Ordering::SeqCst));
     owner.close().await;

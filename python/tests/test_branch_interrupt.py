@@ -138,7 +138,9 @@ class BranchInterruptTests(_Case):
         retry = await session.interrupt_and_send(
             request_id="reentrant", content=None, turn_id=[], branch_id=branch_b)
         self.assertIs(retry, nested["submission"])
-        self.assertEqual(actions, ["cancel", "read"])
+        # F12 B2:外层新 ID 的 submit 门先于它携带的 cancel;回调里嵌套的
+        # 新 ID 接纳记录自己的 submit 门,外层最终沿 replay 段 read。
+        self.assertEqual(actions, ["submit", "cancel", "submit", "read"])
         self.assertEqual(self._journal(session), nested["journal"])
         self.assertEqual(session.journal.records["turn:" + turn_b]["status"],
                          "running")

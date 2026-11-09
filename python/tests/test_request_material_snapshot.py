@@ -226,7 +226,8 @@ class RequestMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_answer(session, key, views)
                 self.assertEqual(len(protocol.requests), 1)
                 self.assertEqual(len(self.credentials) - credential_count, 1)
-                self.assertEqual(sum(access["action"] == "read" for access in reads), 1)
+                # D4 派发前窗口:轮首授权之外,派发前对同一冻结 History 再复核一次
+                self.assertEqual(sum(access["action"] == "read" for access in reads), 2)
                 if kind == "loop":
                     self.assertIsNone(request["historySource"]["branchId"])
                     self.assertIsNone(request["historySource"]["head"])

@@ -348,6 +348,7 @@ async fn done(session: &Arc<Session>) -> Value {
     .unwrap();
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     value
 }

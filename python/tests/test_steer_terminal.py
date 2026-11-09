@@ -164,10 +164,11 @@ class SteerTerminalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await owner.wait())["status"], "blocked")
         steer = await session.submit(request_id="steer", content="focus", mode="steer")
         before = self.snapshot(session)
+        # F12:恢复入口按 execute 三态裁决;探测"无可恢复"前需宿主放行。
+        decisions["execute"] = True
         self.assertFalse(session.recover())
         self.assertEqual(self.snapshot(session), before)
         self.assertEqual(protocol.calls, 0)
-        decisions["execute"] = True
         await session.cancel()
         self.assertEqual(await owner.wait(), {"status": "cancelled"})
         self.assertEqual(await asyncio.wait_for(steer.wait(), 1),

@@ -413,6 +413,8 @@ impl Session {
     ///
     /// 开放主 turn 为 running 或 blocked 时只持久接纳 queued/next-step，不绑定
     /// turn、不追加用户消息、不停止在途执行；空闲时沿普通 next-turn 接纳。
+    /// 新 ID 与普通 submit 共用格式之后的 `submit` 门（design-f12 D1），
+    /// replay 路径保持 read。
     /// 新 ID 的其他 channel kind 返回 `unsupported-capability`。
     pub fn steer(self: &Arc<Self>, request_id: &str, content: &str) -> Result<Arc<Submission>> {
         super::admission::submit(self, request_id, content, None, true)
@@ -434,7 +436,9 @@ impl Session {
     /// 从已选中的 rewind 分支原检查点显式续行，不重新解析原正文。
     ///
     /// 同 requestId 按全 session 幂等返回原句柄；新 ID 仅支持 workflow，且
-    /// 每个 rewind 分支只接纳一次。继承事实的当前 read 授权在提交锁外复核。
+    /// 每个 rewind 分支只接纳一次。新 ID 在格式校验之后、任何宿主回调之前
+    /// 过共享 `submit` 门（design-f12 D1）；继承事实的当前 read 授权在提交
+    /// 锁外复核。
     pub fn continue_workflow(
         self: &Arc<Self>,
         request_id: &str,
@@ -496,31 +500,47 @@ impl Session {
     /// 的是崩溃前已经收尾的另一条输入(崩溃可能正落在"队首已被提升成新 turn、
     /// 但尚未派发"之时)。这是唯一传 `Interrupted` 的调用点,其余收尾都是服务
     /// 自己作出的判定。
+    ///
+    /// 恢复三分流(design-f12 D3):入口先跑**收尾段**——已保存决定的必要闭合
+    /// (优先序 1-3:result-unknown 收尾、停止决定收尾、调度重派生前的中断闭合)
+    /// 是原决定的后延,在任何门裁决下执行——再过一次 `execute` 门。门裁决的
+    /// 是**续行资格,不是清理资格**:拒绝时执行完收尾即以 `forbidden`/`authorization-unavailable`
+    /// 返回,零重驱动、零复活、零队首提升,可续行的工作保持原状,获准后再次
+    /// 调用即恢复信号。
     pub fn recover(self: &Arc<Self>) -> Result<bool> {
-        if self.channel.is_loop() {
-            return super::r#loop::recover(self);
-        }
-        let recovering = {
-            let mut state = self.lock();
-            state.recovering.take()
+        let resume = if self.channel.is_loop() {
+            super::r#loop::settle(self)?
+        } else if self.channel.is_workflow() {
+            workflow::settle(self)?
+        } else {
+            self.settle_interrupted()?
         };
+        self.check("execute")?;
+        match resume {
+            Some(resume) => resume.run(self),
+            None if self.channel.is_interactive() => self.pump(),
+            None => Ok(false),
+        }
+    }
+
+    /// interactive/generation 恢复的收尾段:不可续行的中断现在收尾,无论门
+    /// 裁决如何;它欠的队首启动属于续行([`Resume::PumpQueue`]),等门放行。
+    /// 挂起在 observe(wait) 的 turn 不收尾:保持原状,获准的 recover 复活它。
+    fn settle_interrupted(self: &Arc<Self>) -> Result<Option<Resume>> {
+        // 只读发现中断;清槽发生在收尾或获准的续行内:被拒的 recover 不消耗
+        // 中断,原输入保持恢复资格,获准后再次调用恢复同一输入。
+        let recovering = self.lock().recovering.clone();
         let Some(submission) = recovering else {
-            return self.pump();
+            return Ok(None);
         };
-        if self.channel.is_workflow() {
-            return workflow::recover(self, &submission);
-        }
         let request_id = submission.request_id.clone();
         let record = self
             .record(&request_id)
             .ok_or_else(|| Error::new("corrupt-session", 503))?;
         if self.resumable(&record) {
-            let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
-            crate::core::conversation::delegation::resume_after_restart(self, &record, &turn);
-            self.notify_waiters();
-            start(self, &submission, &request_id);
-            return Ok(true);
+            return Ok(Some(Resume::ResumeWait(submission)));
         }
+        self.lock().recovering.take();
         self.fail_input(
             &submission,
             &request_id,
@@ -530,8 +550,7 @@ impl Session {
         // 已保存的停止决定要求保留队列时,这次收尾没有丢弃它们:提升队首,别把
         // 保留的输入留在无人推进的状态。丢弃过队列时提升自然找不到队首,所以
         // 这里不按选择分支。
-        self.pump()?;
-        Ok(true)
+        Ok(Some(Resume::PumpQueue))
     }
 
     /// 一个被打断的 interactive turn 是否从它的挂起等待续跑。
@@ -1166,6 +1185,62 @@ pub(crate) fn start(session: &Arc<Session>, submission: &Arc<Submission>, reques
     let submission = Arc::clone(submission);
     let request_id = request_id.to_owned();
     tokio::spawn(async move { drive(&session, &submission, &request_id).await });
+}
+
+/// 恢复收尾之后、等 `execute` 门裁决的续行动作(design-f12 D3)。
+///
+/// 收尾段在任何裁决下执行,只有这些动作被门拒绝:重驱动、挂起等待的复活、
+/// 队首提升与 loop 的固定点重派生。
+pub(crate) enum Resume {
+    /// interactive 挂起在 observe(wait) 的 turn:重建等待并重驱动原输入。
+    ResumeWait(Arc<Submission>),
+    /// workflow/loop 输入从最后检查点重驱动。
+    Drive(Arc<Submission>),
+    /// 已保存停止决定的收尾已完成:无续行,恢复按已处理返回。
+    Finished,
+    /// interactive 收尾后提升队首(queue=preserve 保留的输入)。
+    PumpQueue,
+    /// loop 空闲调度:跳过离线期间已过时点并重装定时器。
+    ScheduleWait(Value),
+}
+
+impl Resume {
+    pub(crate) fn run(self, session: &Arc<Session>) -> Result<bool> {
+        match self {
+            // 清槽属于获准的续行:被拒的 recover 不消耗中断,原输入保持恢复
+            // 资格;槽位已空说明另有收尾赢了这个续行,按未续行返回。
+            Resume::ResumeWait(submission) => {
+                if session.lock().recovering.take().is_none() {
+                    return Ok(false);
+                }
+                let record = session
+                    .record(&submission.request_id)
+                    .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
+                crate::core::conversation::delegation::resume_after_restart(
+                    session,
+                    &record,
+                    &turn,
+                );
+                session.notify_waiters();
+                start(session, &submission, &submission.request_id);
+                Ok(true)
+            }
+            Resume::Drive(submission) => {
+                if session.lock().recovering.take().is_none() {
+                    return Ok(false);
+                }
+                start(session, &submission, &submission.request_id);
+                Ok(true)
+            }
+            Resume::Finished => Ok(true),
+            Resume::PumpQueue => {
+                session.pump()?;
+                Ok(true)
+            }
+            Resume::ScheduleWait(record) => super::r#loop::resume_wait(session, &record),
+        }
+    }
 }
 
 /// 重放出的 input 记录形状:身份、状态词汇与可复用的正文。

@@ -321,6 +321,7 @@ async fn done(session: &Arc<Session>, id: &str, content: &str) {
     assert_eq!(result["status"], "completed", "{result}");
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 }
 fn body(request: &Value) -> Value {

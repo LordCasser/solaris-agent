@@ -44,6 +44,14 @@ export type AttemptDispatch = ObservationPort & {
   readonly record: (attempt: AttemptRecord) => boolean;
   /** Authorize this dispatch; a policy that authorizes per turn passes none. */
   readonly check?: () => void;
+  /** Recheck the frozen history's current read right once, before the attempt exists.
+
+      The round's host callbacks after the round-start read authorization (the
+      execute check, credential resolution and, when it applies, compaction) may
+      re-enter the business and revoke a source; this recheck runs after the last
+      of them and before registration, so a refusal costs zero provider calls
+      (design-f12 D4). */
+  readonly recheck?: () => void;
 };
 
 /** How one execution policy closes the facts and the terminal of a failed dispatch. */
@@ -132,6 +140,10 @@ export async function dispatchAttempt(dispatch: AttemptDispatch, policy: Failure
       policy.fail('deadline');
       return null;
     }
+    // The dispatch-window recheck keeps stop and deadline ahead of it and runs
+    // after the last host callback, so the attempt it precedes does not exist
+    // yet and a refusal never reaches the provider (design-f12 D4).
+    dispatch.recheck?.();
     // The pending record persists before dispatch, so a crash during the call
     // leaves a real fact instead of an invisible invocation.
     const pending = pendingAttempt();

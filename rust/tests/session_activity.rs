@@ -190,6 +190,7 @@ async fn completed(session: &Arc<Session>, request: &str) {
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 }
 async fn entered(gate: &Gate) {

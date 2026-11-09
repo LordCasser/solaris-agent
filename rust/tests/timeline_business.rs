@@ -288,6 +288,7 @@ async fn interactive_tools_commit_nodes_and_points_and_reopen_rewinds_without_a_
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     let committed = rows(directory.path(), "chat", &id);
     business_nodes(&committed);
@@ -567,6 +568,7 @@ async fn workflow_points_require_initial_or_explicit_save_after_auxiliary_work_s
     assert_eq!(finished(&submission).await["status"], "completed");
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     let committed = rows(directory.path(), "flow", &id);
     business_nodes(&committed);
@@ -679,6 +681,7 @@ async fn child_and_inbox_commits_share_the_parent_timeline_without_local_points(
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     let committed = rows(directory.path(), "chat", &id);
     business_nodes(&committed);

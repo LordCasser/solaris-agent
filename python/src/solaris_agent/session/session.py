@@ -114,7 +114,8 @@ def attempt_key(reference, attempt) -> str:
 
 
 def require_authority(authorize, action, *, channel, session_id, principal) -> None:
-    """Pass one action decision (create/execute/read/cancel) to the host callback.
+    """Pass one action decision (create/submit/read/execute/cancel/rewind)
+    to the host callback.
 
     `True` allows the action, `False` denies it (forbidden), and any other
     value means the current decision is unavailable: the caller blocks instead
@@ -940,6 +941,9 @@ class Session:
         counts reach zero, or every remaining count is a committed fact with no
         driving task behind it.
         """
+        # Idle exposes the busy/idle fact to the caller, so entry decides by
+        # the read action; the wait itself stays write-free (design-f12 D2).
+        self.check("read")
         await idle.when_idle(self, stop_wait)
 
     def recover(self) -> bool:
@@ -958,28 +962,64 @@ class Session:
         running. Call inside the host event loop so a resumed turn can start;
         a loop session additionally re-derives its next fixed point and
         re-arms the timer there.
+
+        The `execute` check gates the resume, not the settlement
+        (design-f12 D3): the closures that extend decisions already saved —
+        the result-unknown finalize, the stop-decision settlement, expired
+        deadline handling — run under every decision, and only the re-drive,
+        revival and queue promotion behind the gate wait for allow. A refusal
+        raises forbidden/authorization-unavailable after settling; work that
+        could resume keeps its interrupted state, so a later allowed call
+        resumes it. The parallel-resume guard is unchanged.
         """
+        # Settlement first (priority 1-3 closures): these extend decisions
+        # already saved, not new execution, so the gate below rules only the
+        # resume (design-f12 D3).
         if self.kind == "loop":
-            return loop_session.recover(self)
-        if self.kind == "workflow":
-            return workflow.recover(self)
-        if self._recovering is not None:
-            submission, record = self._recovering
-            self._recovering = None
-            if self._resumable(record):
-                delegation_child.resume_after_restart(self, record["turnId"])
-                self._drive(submission, record)
-                return True
-            self.fail_input(submission, record, "result-unknown",
-                            interrupted=True)
-            # 停止决定要求保留队列时,这次收尾没有丢弃它们:收尾后按原序
-            # 启动队首,别把保留的输入留在无人推进的状态。丢弃过队列时
-            # pump 自然找不到队首,故不分支。
-            interactive.pump(self)
-            return True
+            resume = loop_session.settle(self)
+        elif self.kind == "workflow":
+            resume = workflow.settle(self)
+        else:
+            resume = self._settle_interrupted()
+        self.check("execute")
+        if resume is not None:
+            return resume()
         if self.interactive:
             return interactive.resume_queue(self)
         return False
+
+    def _settle_interrupted(self):
+        """Settlement half of recovery for generation/interactive inputs.
+
+        A non-resumable interruption finalizes now (result-unknown, or a
+        saved stop decision's cancelled) whatever the resume gate decides;
+        the queue-head start it may owe stays behind the gate. A turn
+        suspended in one observe wait settles nothing and stays pending: a
+        later allowed recover resumes the same interruption.
+        """
+        if self._recovering is None:
+            return None
+        submission, record = self._recovering
+        if self._resumable(record):
+
+            def resume():
+                if self._recovering is None:
+                    return False
+                self._recovering = None
+                delegation_child.resume_after_restart(self, record["turnId"])
+                self._drive(submission, record)
+                return True
+            return resume
+        self._recovering = None
+        self.fail_input(submission, record, "result-unknown",
+                        interrupted=True)
+        # 停止决定要求保留队列时,这次收尾没有丢弃它们:获准续行后按原序
+        # 启动队首,别把保留的输入留在无人推进的状态。丢弃过队列时
+        # pump 自然找不到队首,故不分支。
+        def resume():
+            interactive.pump(self)
+            return True
+        return resume
 
     def _resumable(self, record) -> bool:
         """Whether an interrupted interactive turn resumes from its wait.

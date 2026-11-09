@@ -160,8 +160,10 @@ class QueueExpiryTests(unittest.IsolatedAsyncioTestCase):
                          "q3")
 
     async def test_blocked_earlier_turn_keeps_its_position_ahead_of_expired_queue(self):
+        decisions = {"execute": None}
+
         def authorize(access):
-            return None if access["action"] == "execute" else True
+            return decisions.get(access["action"], True)
 
         protocol = FakeProtocol(text="must-not-run")
         self.server = make_interactive_server(
@@ -173,6 +175,8 @@ class QueueExpiryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(first.wait(), 1),
                          {"status": "blocked",
                           "code": "authorization-unavailable"})
+        # F12:恢复入口按 execute 三态裁决,恢复探测需在宿主放行 execute 后进行。
+        decisions["execute"] = True
         queued = [
             await session.submit(request_id="r2", content="q2"),
             await session.submit(request_id="r3", content="q3"),

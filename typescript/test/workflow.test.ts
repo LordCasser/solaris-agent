@@ -590,8 +590,10 @@ test('an undecidable authorization during an investigation keeps the input block
     channels: [channel],
     providers: [PROVIDER],
     registeredTools: [fetchTool()],
-    authorize: () => {
-      if (blocked) return undefined;
+    authorize: access => {
+      // Admission stays decidable; only the execution decisions go dark once
+      // the run started, so the undecidable hits the investigation itself.
+      if (blocked && access.action === 'execute') return undefined;
       return true;
     },
     resolveCredential: () => 'secret',

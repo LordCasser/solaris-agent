@@ -405,6 +405,7 @@ test('workflow same-id initial reentry returns the admitted submission under cur
     checkReentrantRead = false;
     assert.equal(reads, 1, 'the staged retry checks current read authority once');
     assert.equal((await bounded(inner.wait())).status, 'completed');
+    readDecision = true;
     await bounded(active.whenIdle());
 
     assert.equal(active.submissions.size, 1);

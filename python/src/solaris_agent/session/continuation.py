@@ -40,7 +40,6 @@ def _locate(session, branch_id):
 
 def _stage(session, request_id, location):
     """Clone the fixed checkpoint and authorize its adopted investigation facts."""
-    _validate(request_id, "continuation")
     view = history.snapshot(session, location["branchId"], location["head"])
     workflow = clone(checkpoint.checked_workflow(
         view.records.get(checkpoint.WORKFLOW_KEY)))
@@ -74,6 +73,12 @@ def continue_workflow(session, *, request_id, branch_id) -> Submission:
     if existing is not None:
         session.check("read")
         return existing
+    _validate(request_id, "continuation")
+    # design-f12 D1: the new continuation input is authorized at the shared
+    # admission boundary — after the idempotency lookup and format check,
+    # before any staging callback — so a refusal costs no admission; the
+    # replay above keeps its plain `read`.
+    session.check("submit")
     delivered = inbox.deliver(
         inbox.NEXT_TURN, locate=lambda: _locate(session, branch_id),
         accept=lambda location: _stage(session, request_id, location))

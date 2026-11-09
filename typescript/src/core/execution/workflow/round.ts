@@ -25,12 +25,16 @@ import { compactBeforeDispatch } from '../compaction.js';
 import type { FrozenAnswer } from '../compaction.js';
 import type { WorkflowPort } from './port.js';
 
+/** What one frozen round hands its dispatch: the payload and its history recheck. */
+type Round = { frozen: FrozenAnswer; recheck(): void };
+
 /** Freeze one authorized fixed History projection and compact before dispatch.
 
     Every round of an investigation is its main answer, sampled in the
     investigation's own conversation and turn but owned by the admitted input
-    that started it. */
-function freeze(port: WorkflowPort, carrier: Investigation): FrozenAnswer | null | Promise<FrozenAnswer | null> {
+    that started it. The returned `recheck` re-authorizes the same frozen
+    History once more right before the attempt exists (design-f12 D4). */
+function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Promise<Round | null> {
   const history = port.readContext(carrier.conversation.key);
   if (port.settled() || port.signal.aborted) return null;
   const messages = buildInteractiveMessages(history.messages);
@@ -40,31 +44,37 @@ function freeze(port: WorkflowPort, carrier: Investigation): FrozenAnswer | null
   frozen.record.historySource = structuredClone(history.historySource);
   if (port.settled() || port.signal.aborted) return null;
   port.persistRequest(frozen.ref, frozen.record);
-  return compactBeforeDispatch({
+  const prepared = compactBeforeDispatch({
     model: carrier.binding.model, provider: carrier.binding.provider, protocol: port.protocol, signal: port.signal, deadlineAt: port.deadline(),
     settled: () => port.settled(), check: () => port.check('execute'), secret: () => port.secretFor(carrier.binding),
     attemptObservation: (ref, number) => port.attemptObservation?.(ref, number),
     recordAttempt: (ref, attempt) => port.recordSummaryAttempt(ref, attempt),
     append: changes => port.appendContext(changes),
   }, history, { requestRef: frozen.ref, record: frozen.record });
+  const round = (answer: FrozenAnswer | null): Round | null =>
+    answer === null ? null : { frozen: answer, recheck: () => history.recheck() };
+  return prepared instanceof Promise ? prepared.then(round) : round(prepared);
 }
 
 /** Send one frozen request once; null means this investigation round is over.
 
     The round checks its own `execute` authority before the call, so a refusal is
     one dispatch fact among the others; its deadline is checked once for the whole
-    round instead, and a cancelled attempt closes as stop-unknown. */
-async function send(port: WorkflowPort, carrier: Investigation, frozen: { requestRef: string; record: FrozenRequest }): Promise<DispatchResult | null> {
+    round instead, and the frozen History's current read right is rechecked after
+    the last host callback, before the attempt exists (design-f12 D4). A cancelled
+    attempt closes as stop-unknown. */
+async function send(port: WorkflowPort, carrier: Investigation, round: Round): Promise<DispatchResult | null> {
   return await dispatchAttempt({
-    requestRef: frozen.requestRef,
+    requestRef: round.frozen.requestRef,
     attemptObservation: (ref, number) => port.attemptObservation?.(ref, number),
-    request: frozen.record,
+    request: round.frozen.record,
     protocol: port.protocol,
     provider: carrier.binding.provider,
     deadlineAt: port.deadline(),
     signal: port.signal,
     secret: () => port.secretFor(carrier.binding),
-    record: attempt => port.recordAttempt(frozen.requestRef, attempt),
+    recheck: round.recheck,
+    record: attempt => port.recordAttempt(round.frozen.requestRef, attempt),
     check: () => port.check('execute'),
   }, {
     recordsUnsent: true,
@@ -75,7 +85,7 @@ async function send(port: WorkflowPort, carrier: Investigation, frozen: { reques
       if (code === 'authorization-unavailable') port.block(code);
       else port.fail(code);
     },
-    cancel: (startedAt, error) => port.recordAttempt(frozen.requestRef, cancelledAttempt(startedAt, error)),
+    cancel: (startedAt, error) => port.recordAttempt(round.frozen.requestRef, cancelledAttempt(startedAt, error)),
   });
 }
 
@@ -152,9 +162,9 @@ export async function runRound(port: WorkflowPort, carrier: Investigation, chain
   }
   chargeModelCall(port, carrier);
   const prepared = freeze(port, carrier);
-  const frozen = prepared instanceof Promise ? await prepared : prepared;
-  if (frozen === null) return false;
-  const result = await send(port, carrier, frozen);
+  const round = prepared instanceof Promise ? await prepared : prepared;
+  if (round === null) return false;
+  const result = await send(port, carrier, round);
   if (result === null) return false;
   if ((result.toolCalls?.length ?? 0) === 0) {
     rememberPlainText(port, carrier, result);

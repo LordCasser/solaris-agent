@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::handle::Session;
+use super::handle::{Resume, Session};
 use super::state::{
     InvestigationState, SessionState, change, input_id, settled_as, settled_record,
     stopped_terminal, turn_id,
@@ -265,12 +265,20 @@ pub(crate) fn adopt(session: &Session) -> Result<()> {
     Ok(())
 }
 
-/// 恢复一条被打断的 workflow 输入:闭合调查,再从最后检查点续行。
+/// 恢复的收尾段:已保存停止决定的收尾与被打断调查的闭合,在任何门裁决下
+/// 执行(design-f12 D3)。
 ///
 /// 检查点是恢复锚,所以输入本身不因重启失败:活动调查以 `result-unknown`
-/// 闭合(未配对调用同批配对),`advance` 随后从最后提交的 revision 重入。
-/// 已保存的停止决定优先,输入按 cancelled 收尾。
-pub(crate) fn recover(session: &Arc<Session>, submission: &Arc<Submission>) -> Result<bool> {
+/// 闭合(未配对调用同批配对),已保存的停止决定优先,输入按 cancelled 收尾。
+/// 返回的续行([`Resume::Drive`],从最后检查点重入 `advance`)是唯一等
+/// `execute` 门放行的部分;被拒时中断保持原状,获准后再次 recover 续行。
+pub(crate) fn settle(session: &Arc<Session>) -> Result<Option<Resume>> {
+    // 只读发现中断;清槽发生在收尾或获准的续行内:被拒的 recover 不消耗中断,
+    // 原输入保持恢复资格,获准后再次调用恢复同一输入。
+    let recovering = session.lock().recovering.clone();
+    let Some(submission) = recovering else {
+        return Ok(None);
+    };
     let request_id = submission.request_id.clone();
     let record = session.record(&request_id).ok_or_else(corrupt)?;
     let stopped = {
@@ -278,12 +286,12 @@ pub(crate) fn recover(session: &Arc<Session>, submission: &Arc<Submission>) -> R
         stopped_terminal(state.stop.as_ref(), &record)
     };
     if let Some(stopped) = stopped {
-        publish(session, submission, &request_id, stopped)?;
-        return Ok(true);
+        session.lock().recovering.take();
+        publish(session, &submission, &request_id, stopped)?;
+        return Ok(Some(Resume::Finished));
     }
     close_investigations(session, &request_id, "result-unknown")?;
-    super::handle::start(session, submission, &request_id);
-    Ok(true)
+    Ok(Some(Resume::Drive(submission)))
 }
 
 /// 提交一条 workflow 输入的终态并发布投影;活动调查同批闭合。

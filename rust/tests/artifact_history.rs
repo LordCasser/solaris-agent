@@ -172,6 +172,7 @@ async fn turn(session: &Arc<Session>, id: &str) -> Value {
     let view = tokio::time::timeout(WAIT, submission.wait()).await.unwrap();
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     view
 }

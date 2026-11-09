@@ -627,7 +627,7 @@ mod tests {
         script.0.lock().unwrap().push_back(json!({"type": "result", "text": format!("{id}-answer"), "stop": "stop"}));
         let submission = session.submit(id, id).unwrap();
         assert_eq!(tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"], "completed");
-        tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+        tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
     }
 
     fn commit(session: &Session, changes: &[Value]) {

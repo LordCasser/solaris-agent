@@ -141,7 +141,8 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session._turns[turn_id]["status"], "running")
         self.assertNotIn("stop", session.journal.records)
         self.assertEqual((protocol.calls, protocol.cancelled), (1, False))
-        self.assertEqual(self.actions, [])
+        # F12:新 ID steer 的接纳边界记录 submit 门,replay 段不再发动作。
+        self.assertEqual(self.actions, ["submit"])
         for parameters, code, status in (
                 ({"request_id": [], "content": "focus"},
                  "invalid-request-id", 400),
@@ -245,7 +246,7 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("turnId", cold._inputs["second"])
         self.assertEqual(cold._messages, messages)
         self.assertIsNone(cold._active)
-        self.assertEqual((protocol.calls, self.actions), (0, []))
+        self.assertEqual((protocol.calls, self.actions), (0, ["submit"]))
 
     async def test_modes_kind_rejection_and_old_id_current_read(self):
         protocol = FakeProtocol()
@@ -375,7 +376,9 @@ class SteerAdmissionTests(unittest.IsolatedAsyncioTestCase):
                                          content="outer", mode="steer")
                 self.assertEqual((raised.exception.code, raised.exception.status),
                                  (code, status))
-            self.assertEqual(self.actions, ["read"])
+            # F12:外层新 ID 与时钟回调里嵌套的同 ID 新接纳各过一次 submit 门,
+            # 外层最终沿 replay 段按当前 read 裁决。
+            self.assertEqual(self.actions, ["submit", "submit", "read"])
             self.assertEqual(self.snapshot(session), committed[0])
             self.assertEqual(session._inputs[request_id]["content"], "inner")
             self.assertIs(session._submissions[request_id], nested[0])

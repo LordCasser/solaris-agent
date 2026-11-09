@@ -343,9 +343,16 @@ class SessionActivityTests(unittest.IsolatedAsyncioTestCase):
 
         session.authorize = authorize
         self.assertEqual(session.activity(), expected)
+        # F12:第一次 read 回调里重入的新 ID submit 记录自己的 submit 门。
         self.assertEqual(calls, [{"action": "read", "channel": "chat",
                                  "sessionId": session.session_id,
-                                 "principal": PRINCIPAL, "sources": []}] * 2)
+                                 "principal": PRINCIPAL, "sources": []},
+                                {"action": "submit", "channel": "chat",
+                                 "sessionId": session.session_id,
+                                 "principal": PRINCIPAL},
+                                {"action": "read", "channel": "chat",
+                                 "sessionId": session.session_id,
+                                 "principal": PRINCIPAL, "sources": []}])
         session.authorize = lambda _: True
         await admitted[0].wait()
         await session.when_idle()

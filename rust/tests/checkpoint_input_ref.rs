@@ -82,7 +82,7 @@ async fn permit(semaphore: &Semaphore) {
     tokio::time::timeout(WAIT, semaphore.acquire()).await.unwrap().unwrap().forget();
 }
 async fn idle(session: &Arc<Session>) {
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
 }
 async fn wait(submission: &Submission) -> Value {
     tokio::time::timeout(WAIT, submission.wait()).await.unwrap()

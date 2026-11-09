@@ -704,7 +704,7 @@ async fn cancelling_the_inflight_summary_prevents_late_adoption_and_answer() {
         "Rust drops the receiver on cancellation"
     );
     assert_eq!(wait(&submission).await, json!({"status": "cancelled"}));
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let saved = records(&path(directory.path(), "flow", &id));
     let span = spans(&saved).pop().unwrap();
     assert!(span.get("replacement").is_none());

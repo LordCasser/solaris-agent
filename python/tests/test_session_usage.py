@@ -406,9 +406,16 @@ class SessionUsageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view["snapshot"], {"commitSeq": before_seq})
         self.assertEqual(view["totals"]["attempts"], 0)
         self.assertGreater(session.journal.seq, before_seq)
+        # F12:第一次 read 回调里重入的新 ID submit 记录自己的 submit 门。
         self.assertEqual(calls, [{"action": "read", "channel": "chat",
                                  "sessionId": session.session_id,
-                                 "principal": PRINCIPAL, "sources": []}] * 2)
+                                 "principal": PRINCIPAL, "sources": []},
+                                {"action": "submit", "channel": "chat",
+                                 "sessionId": session.session_id,
+                                 "principal": PRINCIPAL},
+                                {"action": "read", "channel": "chat",
+                                 "sessionId": session.session_id,
+                                 "principal": PRINCIPAL, "sources": []}])
         session.authorize = lambda _access: True
         await admitted[0].wait()
         self.assertEqual(session.usage()["totals"]["attempts"], 1)

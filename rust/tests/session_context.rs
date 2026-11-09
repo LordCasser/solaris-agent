@@ -236,7 +236,7 @@ async fn done(session: &Arc<Session>, id: &str, content: &str) {
         tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
 }
 async fn entered(gate: &Gate) {
     tokio::time::timeout(WAIT, gate.entered.notified())
@@ -448,7 +448,7 @@ async fn reentrant_append_rewind_keeps_original_physical_request_and_commit_seq(
         tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let newer = session.context(&reference).unwrap();
     assert!(newer["commitSeq"].as_u64() > old["commitSeq"].as_u64());
     let mut expected = old;
@@ -745,7 +745,7 @@ async fn child_ask_and_shared_turn_requests_keep_original_complete_owner() {
         tokio::time::timeout(WAIT, steer.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let saved = records(dir.path(), "chat", &id);
     assert!(
         saved
@@ -794,7 +794,7 @@ async fn recovery_replaces_investigation_root_but_old_request_budget_keeps_origi
         tokio::time::timeout(WAIT, done.wait()).await.unwrap()["status"],
         "completed"
     );
-    cold.when_idle().await;
+    cold.when_idle().await.unwrap();
     let saved = records(dir.path(), "flow", &id);
     assert_ne!(saved[&root_key]["turnId"], old_turn);
     for (reference, mut expected) in old {
@@ -851,7 +851,7 @@ async fn old_loop_round_metadata_is_physical_and_context_never_reads_the_clock()
         tokio::time::timeout(WAIT, next.wait()).await.unwrap()["status"],
         "completed"
     );
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let count = ticks.load(Ordering::SeqCst);
     let actual = session.context(&reference).unwrap();
     assert_eq!(ticks.load(Ordering::SeqCst), count);

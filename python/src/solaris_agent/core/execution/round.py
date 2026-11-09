@@ -56,10 +56,19 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         if exceeds_context(request, entry):
             fail("context-budget")
             return False
+        check_execution(carrier)
+        # Dispatch-window recheck: every host callback after the frozen
+        # History's round-start authorization (execute checks, credential
+        # resolution, compaction) may re-enter the business and revoke a
+        # source's current read right. The same frozen history is rechecked
+        # once through the compaction adoption mechanism, so a revoked basis
+        # fails with zero provider calls and an unconfirmed decision keeps
+        # the blocked mapping; stop, deadline and close keep their prior
+        # order ahead of this check.
+        history.recheck()
         attempt = register_attempt(carrier, record, request_ref)
         if attempt is None:
             return False
-        check_execution(carrier)
         result = await run_attempt(
             carrier.protocol, carrier.provider, request, secret,
             record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::handle::{Session, start};
+use super::handle::{Resume, Session, start};
 use super::state::{SessionState, input_id};
 use super::submission::Submission;
 use super::workflow;
@@ -345,29 +345,37 @@ fn waiting_for(session: &Session, state: &SessionState, original: &Value) -> boo
         && !schedule::holds_no_wait(original)
 }
 
-/// 显式恢复:先续行被打断的那一轮,否则跳过所有已到点并重新派生定时器。
+/// 显式恢复的收尾段:被打断轮的收尾经 workflow 的收尾段执行(任何门裁决下),
+/// 空闲调度的重派生属续行,等 `execute` 门放行(design-f12 D3)。
 ///
-/// 空闲离线期间跨过的时点一个都不补跑,只保留未来那一个;重复恢复不改变正常等待,
-/// 也不重复注册唤醒。
-pub(crate) fn recover(session: &Arc<Session>) -> Result<bool> {
-    let recovering = session.lock().recovering.take();
-    if let Some(submission) = recovering {
-        return workflow::recover(session, &submission);
+/// 空闲离线期间跨过的时点一个都不补跑,只保留未来那一个(见
+/// [`resume_wait`]);重复恢复不改变正常等待,也不重复注册唤醒。
+pub(crate) fn settle(session: &Arc<Session>) -> Result<Option<Resume>> {
+    if session.lock().recovering.is_some() {
+        return workflow::settle(session);
     }
+    let record = {
+        let state = session.lock();
+        state.schedule.clone()
+    };
+    Ok(record.map(Resume::ScheduleWait))
+}
+
+/// 空闲调度的续行段:跳过所有离线期间已到点的时点并重新派生定时器。
+///
+/// 恢复时点仍早于下一时点时保留它并重装唤醒;关闭后不跳过也不重装,调度
+/// 原样等待获准后的下一次恢复。
+pub(crate) fn resume_wait(session: &Arc<Session>, record: &Value) -> Result<bool> {
     let mut state = session.lock();
     if session.closing() {
         return Ok(false);
     }
-    let Some(record) = state.schedule.as_ref() else {
-        return Ok(false);
-    };
     if schedule::holds_no_wait(record) {
         state.rearm();
         return Ok(false);
     }
     let awaited = schedule::settled(record, &now());
     if awaited["nextAt"] == record["nextAt"] {
-        // 恢复时点仍早于下一时点:保留它并重新装上唤醒。
         state.rearm();
         return Ok(false);
     }

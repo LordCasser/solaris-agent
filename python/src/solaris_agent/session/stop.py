@@ -232,6 +232,12 @@ async def interrupt_and_send(session, *, request_id, content, turn_id=None,
     # Capture only new requests: an old id takes precedence over invalid
     # new parameters, while cancel authorization still runs on every call.
     existing = _lookup_submission(session, request_id)
+    if existing is None:
+        # design-f12 D1: the input this entry admits passes the shared
+        # submit gate before the interrupt it carries, so a refusal costs
+        # no admission and no stop; the cancel/read checks below keep
+        # their original order and meaning once it allows.
+        session.check("submit")
     target_branch = (branch_control.capture_cancel_branch(session, branch_id)
                      if existing is None else None)
     session.check("cancel")

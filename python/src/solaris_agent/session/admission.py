@@ -66,10 +66,15 @@ def submit(session, *, request_id, content, branch_id=None,
         raise ServiceError("invalid-input")
     if mode == "steer" and not session.interactive:
         raise ServiceError("unsupported-capability")
+    _validate(request_id, content)
+    # New-ID submit authorization sits after the idempotency lookup and
+    # input-shape validation but before every host staging callback and
+    # business check: a deny or unknown decision must cost zero appends and
+    # zero callbacks (design-f12 D1); the replay path above stays `read`.
+    session.check("submit")
     target_branch = _check_branch(session, branch_id)
     if not session.interactive and session._submissions:
         raise ServiceError("input-limit")
-    _validate(request_id, content)
     wakeup = True
     if session.kind == "loop":
         batch, record = loop_session.stage_first(session, request_id, content)

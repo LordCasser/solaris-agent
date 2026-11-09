@@ -221,6 +221,7 @@ async fn done(session: &Arc<Session>, id: &str, content: &str) -> Value {
     let result = tokio::time::timeout(WAIT, input.wait()).await.unwrap();
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     result
 }
@@ -722,6 +723,7 @@ async fn same_key_cold_recovery_keeps_old_request_cid_after_investigation_is_rec
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     let data = rows(&f.file("flow"));
     let first = first_requests(&data);

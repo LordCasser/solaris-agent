@@ -160,7 +160,7 @@ impl Fixture {
 async fn done(session: &Arc<Session>, _kind: &str) {
     let value = tokio::time::timeout(WAIT, session.submit("r1", "material").unwrap().wait()).await.unwrap();
     assert_eq!(value["status"], "completed", "{value}");
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
 }
 fn declarations(records: &BTreeMap<String, Value>) -> Vec<(&String, &Value)> {
     records.iter().filter(|(k,v)| k.starts_with("message:") && v["role"] == "assistant" && v.get("toolCalls").is_some()).collect()

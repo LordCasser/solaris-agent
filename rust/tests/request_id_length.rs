@@ -177,6 +177,7 @@ async fn settled(submission: &Submission) -> Value {
 async fn idle(session: &Arc<Session>) {
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
 }
 

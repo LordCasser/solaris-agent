@@ -162,11 +162,13 @@ test('business failure falls back steer and drives the next turn while blocked c
     const admitted = { ...input(session, 'steer') };
     if (blocked) {
       const bytes = readFileSync(session.journal.path);
+      // The entry gate decides the resume; nothing is interrupted here, so an
+      // allowing decision costs zero writes and the blocked turn stays put.
+      execute = true;
       assert.equal(session.recover(), false);
       assert.deepEqual(readFileSync(session.journal.path), bytes);
       assert.equal(input(session, 'steer').delivery, 'next-step');
       assert.equal(fast.requests.length, 0);
-      execute = true;
       await bounded(session.cancel());
     } else failing.release();
     const code = blocked ? 'cancelled' : 'transport';

@@ -258,7 +258,7 @@ async fn done(session: &Arc<Session>) {
         .await
         .unwrap();
     assert_eq!(value["status"], "completed", "{value}");
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
 }
 
 /// 物理 assistant 纠正消息:没有工具声明,按交付顺序排列。
@@ -606,7 +606,7 @@ async fn cancelled_before_adoption_writes_no_late_correction_pair() {
     hold.release.add_permits(1);
     let value = tokio::time::timeout(WAIT, driving).await.unwrap().unwrap();
     assert_eq!(value["status"], "cancelled", "{value}");
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
     let records = f.records("flow");
     assert!(correction_messages(&records).is_empty());
     assert!(!records.values().any(|value| value["content"]

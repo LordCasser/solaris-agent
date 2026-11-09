@@ -56,11 +56,16 @@ function validatedOutput(result: ModelResult): string {
   return result.text;
 }
 
+/** What one frozen round hands its dispatch: the payload and its history recheck. */
+type Round = { frozen: FrozenAnswer; recheck(): void };
+
 /** Freeze one fixed History projection, compacting before its bounded dispatch.
 
     Every round of a turn is the main answer of its admitted input, sampled in
-    the main conversation under the turn this input started. */
-function freeze(context: TurnContext, signal: AbortSignal): FrozenAnswer | null | Promise<FrozenAnswer | null> {
+    the main conversation under the turn this input started. The returned
+    `recheck` re-authorizes the same frozen History once more right before the
+    attempt exists (design-f12 D4). */
+function freeze(context: TurnContext, signal: AbortSignal): Round | null | Promise<Round | null> {
   const history = context.readContext();
   if (context.settled() || signal.aborted) return null;
   const messages = buildInteractiveMessages(history.messages);
@@ -69,7 +74,7 @@ function freeze(context: TurnContext, signal: AbortSignal): FrozenAnswer | null 
   frozen.record.historySource = structuredClone(history.historySource);
   if (context.settled() || signal.aborted) return null;
   context.persistRequest(frozen.ref, frozen.record);
-  return compactBeforeDispatch({
+  const prepared = compactBeforeDispatch({
     model: context.model, provider: context.provider, protocol: context.protocol, signal, deadlineAt: context.deadlineAt,
     settled: () => context.settled(),
     check: () => {
@@ -81,15 +86,9 @@ function freeze(context: TurnContext, signal: AbortSignal): FrozenAnswer | null 
     recordAttempt: (ref, attempt) => context.recordSummaryAttempt(ref, attempt),
     append: changes => context.appendContext(changes),
   }, history, { requestRef: frozen.ref, record: frozen.record });
-}
-
-/** Decide dispatch: deny fails the turn, unknown blocks it, allow proceeds. */
-function authorize(context: TurnContext): boolean {
-  const decision = context.executeDecision();
-  if (decision === true) return true;
-  if (decision === false) context.settle({ status: 'failed', code: 'forbidden' });
-  else context.settle({ status: 'blocked', code: 'authorization-unavailable' });
-  return false;
+  const round = (answer: FrozenAnswer | null): Round | null =>
+    answer === null ? null : { frozen: answer, recheck: () => history.recheck() };
+  return prepared instanceof Promise ? prepared.then(round) : round(prepared);
 }
 
 /** Settle the completion of one received answer, or defer it once.
@@ -113,21 +112,33 @@ async function accept(context: TurnContext, result: DispatchResult): Promise<boo
   }) !== false;
 }
 
-/** Send the frozen request once; null means the turn already settled. */
-async function send(context: TurnContext, signal: AbortSignal, frozen: { requestRef: string; record: FrozenRequest }): Promise<DispatchResult | null> {
+/** Send the frozen request once; null means the turn already settled.
+
+    Each round authorizes its own `execute` before the call — the refusal is
+    this round's own failure, so a turn refused before its first call keeps the
+    same failed/blocked terminal with no attempt record — and rechecks the
+    frozen History's current read right after the last host callback, before
+    the attempt exists (design-f12 D4). */
+async function send(context: TurnContext, signal: AbortSignal, round: Round): Promise<DispatchResult | null> {
   return await dispatchAttempt({
-    requestRef: frozen.requestRef,
+    requestRef: round.frozen.requestRef,
     attemptObservation: (ref, number) => context.attemptObservation?.(ref, number),
-    request: frozen.record,
+    request: round.frozen.record,
     protocol: context.protocol,
     provider: context.provider,
     deadlineAt: context.deadlineAt,
     signal,
+    check: () => {
+      const decision = context.executeDecision();
+      if (decision !== true) throw new ServiceError(decision === false ? 'forbidden' : 'authorization-unavailable');
+    },
     secret: () => context.resolveSecret(),
-    record: attempt => context.recordAttempt(frozen.requestRef, attempt),
+    recheck: round.recheck,
+    record: attempt => context.recordAttempt(round.frozen.requestRef, attempt),
   }, {
-    // The turn authorized once, before its first round, and keeps its own
-    // terminal for a refusal that never reached a call.
+    // Each round's dispatch re-checks execute (dispatchAttempt.check) and the
+    // frozen-history material window, so a refusal before any call keeps its
+    // own terminal.
     recordsUnsent: false,
     keepsCause: true,
     deadlineFirst: true,
@@ -154,16 +165,20 @@ async function runTools(context: TurnContext, signal: AbortSignal, result: Dispa
   return await runToolBatch(chain, signal, calls, countTurnCalls(chain.records, chain.turnId), result);
 }
 
-/** Drive one started turn of the main conversation to its persisted outcome. */
+/** Drive one started turn of the main conversation to its persisted outcome.
+
+    Each round authorizes `execute` at its own dispatch, so a refusal that
+    never reached a call is the round's dispatch failure with no attempt
+    record; there is no separate turn-level authorization ahead of the first
+    round's History read (design-f12 D4 mirrors the shared round order). */
 export async function runTurn(context: TurnContext, signal: AbortSignal): Promise<void> {
-  if (!authorize(context)) return;
   while (true) {
     const boundary = context.beforeRound?.();
     if (boundary instanceof Promise) await boundary;
     const prepared = freeze(context, signal);
-    const frozen = prepared instanceof Promise ? await prepared : prepared;
-    if (frozen === null) return;
-    const result = await send(context, signal, frozen);
+    const round = prepared instanceof Promise ? await prepared : prepared;
+    if (round === null) return;
+    const result = await send(context, signal, round);
     if (result === null) return;
     if ((result.toolCalls?.length ?? 0) === 0) {
       if (await accept(context, result)) return;

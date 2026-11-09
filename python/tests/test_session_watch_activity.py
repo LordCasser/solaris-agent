@@ -17,6 +17,7 @@ from . import test_session_usage as helpers
 from .fakes import FakeProtocol, PendingProtocol, PRINCIPAL
 from .test_delegation import Lane, tool_result
 from .test_loop import FakeClock
+from .test_watch_preview import StreamProtocol, delta, script
 
 
 class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
@@ -164,6 +165,39 @@ class SessionWatchActivityTests(unittest.IsolatedAsyncioTestCase):
         session.authorize = lambda _: True
         result = await (await session.submit(request_id="r1", content="still works")).wait()
         self.assertEqual(result["status"], "completed")
+
+    async def test_group_release_resets_material_budget_across_timely_notices(self):
+        # 及时消费者的每条小材料交付不跨组累计:每条活动通知物化 4KiB 草稿的
+        # 材料副本并在整组释放时归零;260 条 × 4KiB 累计跨过 1MiB 预算也不得
+        # 把及时消费者误判为 slow-observer,观察继续到正常完成。
+        chunk = "x" * 4096
+        gate = asyncio.Event()
+        protocol = StreamProtocol([script([delta("text", chunk)], "done", gate)])
+        session = self.create(self.interactive(), protocol)
+        watched = session.watch()
+        await anext(watched)
+        submission = await session.submit(request_id="r1", content="go")
+        while True:
+            item = await asyncio.wait_for(anext(watched), 2)
+            if item["type"] == "delta":
+                self.assertEqual(item["delta"]["text"], chunk)
+                break
+        for index in range(260):
+            session.append([{"id": f"watch-material-{index}", "value": index}])
+            item = await asyncio.wait_for(anext(watched), 2)
+            self.assertEqual(item["type"], "activity")
+            self.assertEqual(len(item["partials"]), 1)
+            self.assertEqual(item["partials"][0]["blocks"],
+                             [{"type": "text", "text": chunk}])
+        gate.set()
+        while not (item["type"] == "activity"
+                   and item["conversations"][0]["status"] == "completed"):
+            item = await asyncio.wait_for(anext(watched), 2)
+        self.assertEqual(item["partials"], [])
+        self.assertEqual((await submission.wait())["status"], "completed")
+        await watched.aclose()
+        await self.exhausted(watched)
+        self.assertFalse(session._watchers)
 
     async def test_every_delivery_uses_current_dual_reads_and_fixed_owner(self):
         outcomes = ((False, "forbidden", 403),

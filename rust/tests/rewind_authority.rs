@@ -130,7 +130,7 @@ async fn open(owner: &AgentServer, channel: &str) -> Arc<Session> {
 async fn turn(session: &Arc<Session>, id: &str) {
     let submission = session.submit(id, id).unwrap();
     assert_eq!(tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"], "completed");
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
 }
 
 fn text(value: &str) -> Value { json!({"type": "result", "text": value, "stop": "stop"}) }
@@ -311,7 +311,7 @@ async fn workflow_rewind_uses_saved_investigation_identity_and_checks_empty_star
     let original = session.submit("A", "original input").unwrap();
     let original_result = tokio::time::timeout(WAIT, original.wait()).await.unwrap();
     assert_eq!(original_result, json!({"status": "completed", "output": {"answer": "A4"}}));
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
     let points = session.safe_points(None, None, Some(200)).unwrap();
     let items = points["items"].as_array().unwrap();
     let at = items.iter().find(|point| point["kind"] == "workflow-checkpoint").unwrap()["pointId"].as_str().unwrap();
@@ -349,7 +349,7 @@ async fn workflow_rewind_uses_saved_investigation_identity_and_checks_empty_star
     let continued = session.continue_workflow("B", first["branch"]["branchId"].as_str().unwrap()).unwrap();
     assert_eq!(tokio::time::timeout(WAIT, continued.wait()).await.unwrap(),
         json!({"status": "completed", "output": {"answer": "A3"}}));
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
     let inherited = records(&journal(directory.path(), "flow", &session));
     assert_eq!(inherited["workflow"]["investigations"]["adopted"], old["workflow"]["investigations"]["adopted"]);
     assert!(inherited["workflow"]["investigations"].get("suffix").is_none());

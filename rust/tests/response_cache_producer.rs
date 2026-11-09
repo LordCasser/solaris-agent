@@ -87,7 +87,7 @@ impl Protocol for Probe {
 async fn permit(semaphore: &Semaphore) {
     tokio::time::timeout(WAIT, semaphore.acquire()).await.unwrap().unwrap().forget();
 }
-async fn idle(session: &Arc<Session>) { tokio::time::timeout(WAIT, session.when_idle()).await.unwrap(); }
+async fn idle(session: &Arc<Session>) { tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap(); }
 async fn wait(submission: &Submission) -> Value { tokio::time::timeout(WAIT, submission.wait()).await.unwrap() }
 async fn request(context: &WorkflowContext, key: &str) -> Result<String, Error> {
     tokio::time::timeout(WAIT, context.request(key, "probe", Some("host material"))).await.unwrap()

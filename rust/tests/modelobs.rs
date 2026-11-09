@@ -541,7 +541,7 @@ async fn dropping_an_outer_request_future_preserves_the_observed_attempt_for_ori
     let session = open(&owner).await;
     outcome(&session.submit("input", "question").unwrap()).await;
     // Original invocation cleanup owns the stop-unknown commit after the future drop.
-    session.when_idle().await;
+    session.when_idle().await.unwrap();
     let (_, attempt) = &attempts(directory.path())[0];
     observed_input(attempt);
     assert_eq!(attempt["error"]["code"], "stop-unknown");

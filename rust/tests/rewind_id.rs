@@ -97,6 +97,7 @@ async fn legal_operation_ids_keep_their_full_identity_in_receipts() {
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     let file = directory.path().join("chat").join(format!("{id}.jsonl"));
 
@@ -243,6 +244,7 @@ async fn longest_operation_id_replay_keeps_current_authority_and_cold_receipt() 
     );
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     let points = session.safe_points(None, None, None).unwrap();
     let items = points["items"].as_array().unwrap();

@@ -320,6 +320,13 @@ impl Session {
     ) -> Result<Arc<Submission>> {
         // 旧 ID 不重做本次参数的分支/kind 校验;新 ID 才在 cancel 授权前捕获目标。
         let existing = { self.lock().submissions.contains_key(request_id) };
+        if !existing {
+            // design-f12 D1:本入口接纳的新输入先过共享 submit 门,拒绝时零
+            // 接纳、零停止(不触发它携带的打断);非法 ID 也先过门再依次经
+            // cancel/格式校验拒绝(该入口天然为"查找→门→业务"序)。空闲退化
+            // 走 submit 时入口门与接纳门各记一次 submit(固化序列,不加跳过参数)。
+            self.check("submit")?;
+        }
         let branch = if existing {
             None
         } else {
@@ -530,7 +537,10 @@ impl Session {
     /// [`Submission::cancelled`](super::submission::Submission) 分支,取消信号
     /// 一到即丢弃流,驱动任务随即结算;上界在 Python/TS 是替代这一保证的手段,
     /// 这里重复一遍只会让"等过界返回"与"真停稳"两个状态无法区分。
-    pub async fn when_idle(self: &Arc<Self>) {
+    pub async fn when_idle(self: &Arc<Self>) -> Result<()> {
+        // 入口一次 read 三态:忙/闲事实向调用方暴露,属「另一主体查询 session
+        // 不得泄露」的范围;等待本身保持既有零写入语义(design-f12 D2)。
+        self.check("read")?;
         loop {
             // 每轮先让出一次:计数与 join 之间若有非零却无任务的形态,这个循环
             // 就是纯计算,占住 worker 不放(python `idle.when_idle` 同样每轮
@@ -538,14 +548,14 @@ impl Session {
             // 的另一支有机会在轮间生效。
             tokio::task::yield_now().await;
             if !open_work_of(&self.lock(), self.closing()).has_open_work() {
-                return;
+                return Ok(());
             }
             // 仍登记为 DRIVING 的驱动任务就是此刻真在跑的工作:它的 turn 或输入
             // 还开着,所以等它们结算后重数。已在重放输入上收尾的句柄没有任务,
             // 不参与等待。
             let driving = self.driving_submissions();
             if driving.is_empty() {
-                return;
+                return Ok(());
             }
             for submission in driving {
                 submission.join().await;

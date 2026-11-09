@@ -128,7 +128,10 @@ class RequestIdAdmissionTests(unittest.IsolatedAsyncioTestCase):
                             turn_id=turn_id,
                             branch_id=session.journal.records["current"][
                                 "branchId"])
-                        self.assertEqual(self.actions, ["cancel"])
+                        # F12 B2:非字符串 ID 在查找边界视为新输入,先过
+                        # submit 门再进 cancel;cancel 先于格式校验拒绝的
+                        # 既有顺序与零接纳零停止不变。
+                        self.assertEqual(self.actions, ["submit", "cancel"])
                         self.assertEqual(self.unchanged(session, protocol),
                                          before)
                         self.assertNotIn("stop", session.journal.records)

@@ -317,6 +317,7 @@ async fn recovery(looping: bool, boundary: Boundary, model_allowance: u64) {
     let result = tokio::time::timeout(WAIT, submission.wait()).await.unwrap();
     tokio::time::timeout(WAIT, session.when_idle())
         .await
+        .unwrap()
         .unwrap();
     let remaining = boundary == Boundary::Model && model_allowance > 1;
     assert_eq!(

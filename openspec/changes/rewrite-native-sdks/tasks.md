@@ -2,7 +2,19 @@
 
 按 proposal 特性队列推进;每项含三语言子项,Python 先行。
 
-## F11 原生只读投影与观察（2026-11-06，实施中）
+## F12 权限完整化（2026-11-09，实施中）
+
+F11 以 `9c0f0bb` 独立提交后按队列进入 F12。三语言授权面只读盘点先行，[F12设计与裁定](design-f12-auth.md) 固化：动作词汇表 `{create,submit,read,execute,cancel,rewind}`（登记根 session-service 合同）、新 ID 接纳四入口共用 `submit` 门、`whenIdle` 入口 read、`recover` 续行门（优先序 1-3 收尾任何裁决下执行）、模型派发前对同一冻结 History 的材料窗口复核；rewind 动作三语言一致与材料权既有分工两项盘点裁决记录在案。sol（gpt-6.1-sol）关键架构审视提出四项阻断（词表须根合同登记、continuation/interrupt_and_send 旁路、零写入违优先序、派发前材料窗口）与两项 F11 非阻断，全部采纳并修订设计后实施。
+
+- [x] 动作词汇表根合同登记：session-service「可信归属与当前授权」补六动作与三态裁决语义，三语言 README 的 Access 说明随实现同步。
+- [x] Python 先行（含 sol 修订）：`submit` 门四入口（普通/steer、continuation 新 ID、interrupt_and_send 新输入——拒绝零接纳零停止、非法 ID 先过门、空闲退化双记 submit 固化）、`whenIdle` read 三态、`recover` 三段式（settle 收尾→execute 门→resume，`_recovering` 被拒不消费）、round 派发前 `history.recheck` 窗口（deny→failed、unknown→blocked、provider 零调用、压缩轮恰一次）；`test_auth_surface.py` 10 项＋`test_dispatch_material_window.py` 5 项，父代亲跑全量 **1159/0**。
+- [x] F11 遗留修复（sol 非阻断）：Python ActivityWatch 材料计数整组释放归零（260 通知×4KiB 累计越界先红、归零后绿；TS 基准对齐；Rust 按交付计量无同缺陷）。
+- [x] TypeScript 镜像（coder）：四门＋D4 窗口（dispatch recheck 钩子＋两轮次复用冻结 History）＋recover 三段式；交互轮 execute 检查改为每轮派发位（对齐 Python round，拒绝终态语义不变）；`auth-surface.test.ts` 15 项，父代亲跑 **2096/2096**（一次 stopped-attempt-usage 负载偶发重跑干净）。
+- [x] Rust 镜像（coder）：四门＋D4 窗口（interactive/investigation 两轮次共享原语同位复核）＋recover 三段式（Resume 枚举门后 run，loop 空闲跳过属续行）；steer 补齐（幂等 replay read 基线已有，新 ID 过门）；`auth_surface.rs` 14 项，父代亲跑全量 **1050/0**＋check 零警告。
+- [x] 交叉独立 review×3（glm-5.3-flash）：三语言各携 sol 四阻断项关闭清单核对，全部零阻断；两条非阻断（python/README 缺 F12 段、turn.ts 过时注释）由父代修复，三语言顶层 README 的 F11 状态行同步为已验收终态。
+- [ ] 源码外实际分发消费（三产物授权面场景＋冷开零派发＋SHA 审计）与 F12 独立提交；完成后 F11/F12 段头一并翻为已验收。
+
+## F11 原生只读投影与观察（2026-11-06，已验收 `9c0f0bb`）
 
 S5/S7 分别以 `68c71e6`、`86f5ef1` 完成并提交。用户批准按建议继续 F11 → F12，沿用逐阶段验收后独立提交。[F11职责与增量合同](design-f11-surface.md)先确定用量公开读取，再推进活动、事实与观察；Session 保持唯一 Journal／运行态与观察生命周期所有者，surface 只做纯投影。HTTP/SSE 适配不纳入原生包。
 

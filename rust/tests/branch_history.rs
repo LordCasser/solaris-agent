@@ -155,7 +155,7 @@ async fn open(owner: &AgentServer, id: &str) -> Arc<Session> {
 async fn turn(session: &Arc<Session>, id: &str) -> Value {
     let submission = session.submit(id, id).unwrap();
     let view = tokio::time::timeout(WAIT, submission.wait()).await.unwrap();
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
     view
 }
 fn page(session: &Session) -> Value { session.messages(MessageQuery { limit: Some(200), ..Default::default() }).unwrap() }
@@ -429,7 +429,7 @@ async fn inherited_children_use_snapshot_sources_and_sibling_ids_cannot_select_a
     *policy.denied.lock().unwrap() = String::new();
     gates.after.open(); gates.child.open();
     let view = tokio::time::timeout(WAIT, submission.wait()).await.unwrap();
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap();
+    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
     assert_eq!(view["status"], "completed");
     *policy.denied.lock().unwrap() = "future".into();
     assert_eq!(observation(&page(&session), &target), item);
