@@ -3,6 +3,15 @@ name = "solaris-agent"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+# Packaged files are an explicit whitelist: tracked scratch or probe files at
+# the package root must never ride along into a published crate.
+include = [
+    "src/**",
+    "tests/**",
+    "README.md",
+    "Cargo.toml",
+    "Cargo.lock",
+]
 
 [dependencies]
 async-stream = "0.3"

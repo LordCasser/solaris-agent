@@ -12,7 +12,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').cpSync('src/core/prompts','dist/src/core/prompts',{recursive:true})\"",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json && node -e \"require('node:fs').cpSync('src/core/prompts','dist/src/core/prompts',{recursive:true})\"",
     "check": "tsc --noEmit",
     "test": "npm run build && node --test dist/test/*.test.js"
   },
