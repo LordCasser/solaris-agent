@@ -59,11 +59,15 @@
 
 - [x] 独立裁决记录:`design-config-resume.md`(gpt-6.1-sol 与 grok-4.7 各自研判后交叉确认 D1–D9)。
 - [x] 示例 Web 边界与 REST 约束(SDK 零 HTTP;示例仅 GET/POST,无参才 GET):`src/macro/http.ts` 重构 + 前端改造 + 文档 + example change(d8bbd1c、8c74564)。
-- [x] D1 Python 配置读取视图(86cb348);TypeScript 镜像在途;Rust 待派。
-- [x] D2 Python PUT configure(9829511);TypeScript 镜像随 D1 同批;Rust 待派。
+- [x] D1 配置读取视图:Python(86cb348)、TypeScript、Rust(4123946)。
+- [x] D2 PUT configure:Python(9829511)、TypeScript(46bce90)、Rust(4123946)。
 - [x] D6 loop 首次接纳前停止:Python(3f7f1e3)、TypeScript(117337d)、Rust(64fcc9f)。
 - [x] D9 触发部分 Python:预算与 endpoint overflow 共用一次压缩机会,child/调查同路(47cac91)。
-- [ ] D3 接纳冻结选择(Python 在途);D4 skills;D5 blocked 续行;D7 输入树额度;D8 委派四项;D9 中断摘要续做。
+- [x] D3 接纳冻结选择:Python(998781e)、TypeScript(b310268);Rust 在途。
+- [x] D4 skills 发现/私有快照/按输入选择:Python(df0ce83);TS/Rust 待派。
+- [x] D5 blocked 显式续行:Python(4eb637f);TS/Rust 待派。
+- [x] D8 第一项(委派出生工具上限):Python(0c9cfbb);TS/Rust 待派。
+- [ ] D7 输入树额度;D8 其余三项(材料来源/消息唤醒/ask 扣额);D9 中断摘要续做。
 
 ## 审计坐实的其余 P0
 
