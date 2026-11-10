@@ -461,6 +461,44 @@ async fn a_new_input_dispatches_its_selection() {
     server.close().await;
 }
 
+/// 未声明 configuration 的 channel 解析出空对象:接纳记录不写 `selection`,
+/// 沿用旧日志形状;声明了的对照见 `a_cold_reopen_keeps_the_admitted_selection`。
+#[tokio::test]
+async fn an_undeclared_configuration_writes_no_selection() {
+    let _serial = SERIAL.lock().await;
+    let data_dir = tempfile::tempdir().unwrap();
+    let protocol = RecordingProtocol::text("ok");
+    let server = make_server(
+        data_dir.path(),
+        vec![chat(None).into()],
+        protocol.clone(),
+        allow_all(),
+        vec![plain_tool("read"), plain_tool("search")],
+    );
+    let session = create(&server, "chat").await;
+    assert_eq!(
+        session.configuration().unwrap()["values"],
+        json!({}),
+        "无声明即空视图"
+    );
+    assert_eq!(
+        session.submit("plain", "question").unwrap().wait().await,
+        json!({"status": "completed", "output": "ok"})
+    );
+
+    let records = stored_records(data_dir.path(), session.session_id(), "chat");
+    let admitted = input(&records, "plain");
+    assert!(
+        admitted.get("selection").is_none(),
+        "空解析结果不写 selection: {admitted}"
+    );
+    assert_eq!(admitted["status"], "accepted");
+    assert_eq!(admitted["requestId"], "plain");
+    // 未写选择仍按 channel 绑定派发。
+    assert_eq!(protocol.payload(0)["model"], "text");
+    server.close().await;
+}
+
 /// 后续轮次沿用本输入接纳时的选择:工具执行里的 configure 只影响之后的新输入。
 #[tokio::test]
 async fn a_later_round_keeps_the_admitted_selection() {
