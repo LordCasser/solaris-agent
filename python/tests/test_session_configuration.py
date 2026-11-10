@@ -7,6 +7,7 @@ defaults captured at initialization. It does not read the live channel, and
 it does not write, dispatch, or recover.
 """
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -17,7 +18,29 @@ from solaris_agent import (ServiceError, create_agent_server,
                            define_generation_channel, define_interactive_channel,
                            define_tool, define_workflow_channel)
 
-from .fakes import PRINCIPAL, PROVIDER, FakeProtocol
+from .fakes import PRINCIPAL, PROVIDER, FakeProtocol, PendingProtocol
+
+
+def _rich_provider():
+    """Catalog where one declared model cannot carry the host output cap."""
+    return {**PROVIDER, "models": [
+        *PROVIDER["models"],
+        {"id": "other", "contextTokens": 8192, "maxOutputTokens": 64},
+    ]}
+
+
+def _selection():
+    """One full explicit layer. `prov/other` fits only with a lower output."""
+    return {
+        "conversations": {"main": {
+            "instructions": "review",
+            "model": "prov/other",
+            "maxOutputTokens": 32,
+            "tools": ["read"],
+        }},
+        "limits": {"timeoutMs": 2000},
+        "knowledge": ["software-engineer/archtecture"],
+    }
 
 
 def _tool(name):
@@ -27,9 +50,9 @@ def _tool(name):
 
 
 def _chat(*, model="prov/text", timeout_ms=30000, tools=("read", "search"),
-          configuration=None):
+          configuration=None, instructions="Chat briefly."):
     return define_interactive_channel(
-        name="chat", version="1", model=model, instructions="Chat briefly.",
+        name="chat", version="1", model=model, instructions=instructions,
         sampling={"maxOutputTokens": 128},
         limits={"timeoutMs": timeout_ms}, tools=list(tools),
         delegation={
@@ -78,6 +101,8 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         self.protocol = FakeProtocol()
         self.actions = []
         self.decisions = {}
+        self.model_decisions = {}
+        self.on_authorize = None
 
     async def asyncTearDown(self):
         try:
@@ -88,11 +113,17 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
 
     def authorize(self, access):
         self.actions.append(access)
+        if self.on_authorize is not None:
+            self.on_authorize(access)
+        model = access.get("model")
+        if model is not None and model in self.model_decisions:
+            return self.model_decisions[model]
         return self.decisions.get(access["action"], True)
 
-    def make_server(self, channels):
+    def make_server(self, channels, providers=None):
         self.server = create_agent_server(
-            data_dir=self.data_dir, channels=channels, providers=[PROVIDER],
+            data_dir=self.data_dir, channels=channels,
+            providers=providers if providers is not None else [PROVIDER],
             registered_tools=[_tool("read"), _tool("search")],
             protocol=self.protocol, authorize=self.authorize,
             resolve_credential=lambda _principal, _ref: "secret")
@@ -308,3 +339,332 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
                          {"model": "prov/text", "maxOutputTokens": 64})
         self.assertIn("branchId", view)
         self.assertNotIn("PRIVATE_WF", json.dumps(view))
+
+    def _declared(self):
+        self.make_server(
+            [_chat(configuration=_declared_configuration())],
+            providers=[_rich_provider()])
+        return self.create("chat")
+
+    def _lines(self, session, channel="chat"):
+        return self.path(session.session_id, channel).read_text(
+            encoding="utf-8").splitlines()
+
+    def _last_batch(self, session, channel="chat"):
+        return json.loads(self._lines(session, channel)[-1])
+
+    def _business(self, session):
+        kept = ("request:", "input:", "turn:", "message:", "attempt:",
+                "call:")
+        return {key: value for key, value in session.journal.records.items()
+                if key.startswith(kept)}
+
+    def test_put_replaces_the_explicit_layer_in_one_batch(self):
+        session = self._declared()
+        before = session.configuration()
+        branch_id = before["branchId"]
+        head = session.journal.records["current"]["head"]
+        lines = len(self._lines(session))
+        self.actions.clear()
+        view = session.configure(_selection(), branch_id=branch_id)
+        self.assertEqual(view["values"]["conversations"]["main"], {
+            "model": "prov/other", "maxOutputTokens": 32, "tools": ["read"],
+            "instructions": "review"})
+        self.assertEqual(view["values"]["limits"]["timeoutMs"], 2000)
+        self.assertEqual(view["values"]["knowledge"],
+                         ["software-engineer/archtecture"])
+        self.assertEqual(view["values"]["delegation"],
+                         before["values"]["delegation"])
+        self.assertEqual(
+            view["values"]["conversations"]["delegate:research"],
+            before["values"]["conversations"]["delegate:research"])
+        self.assertEqual(view["options"], before["options"])
+        self.assertEqual(view["branchId"], branch_id)
+        self.assertEqual(view["commitSeq"], session.journal.seq)
+        self.assertEqual(len(self._lines(session)), lines + 1)
+        batch = self._last_batch(session)
+        stored = next(change["value"] for change in batch["changes"]
+                      if change["id"] == "configuration")
+        self.assertEqual(stored, _selection())
+        self.assertNotEqual(session.journal.records["current"]["head"], head)
+        self.assertEqual(session.journal.records["current"]["branchId"],
+                         branch_id)
+        self.assertEqual(len(session.journal.versions("binding")), 1)
+        self.assertEqual(self.protocol.calls, 0)
+        self.assertEqual(session._inputs, {})
+        self.assertEqual(
+            [(item["action"], item.get("model"), item.get("sources"))
+             for item in self.actions],
+            [("configure", None, None),
+             ("configure", "prov/other", None),
+             ("configure", None, ["skill:software-engineer/archtecture"])])
+        self.assertTrue(all("tool" not in item for item in self.actions))
+
+    async def test_put_survives_cold_open(self):
+        session = self._declared()
+        branch_id = session.configuration()["branchId"]
+        view = session.configure(_selection(), branch_id=branch_id)
+        session_id = session.session_id
+        await self.server.close()
+        self.server = None
+        self.make_server(
+            [_chat(configuration=_declared_configuration())],
+            providers=[_rich_provider()])
+        reopened = self.server.open_session(
+            channel="chat", session_id=session_id, principal=PRINCIPAL)
+        self.assertEqual(reopened.configuration(), view)
+
+    def test_empty_values_restore_host_defaults(self):
+        session = self._declared()
+        defaults = session.configuration()
+        branch_id = defaults["branchId"]
+        session.configure(_selection(), branch_id=branch_id)
+        lines = len(self._lines(session))
+        restored = session.configure({}, branch_id=branch_id)
+        self.assertEqual(restored["values"], defaults["values"])
+        self.assertEqual(restored["options"], defaults["options"])
+        self.assertEqual(len(self._lines(session)), lines + 1)
+        stored = next(change["value"]
+                      for change in self._last_batch(session)["changes"]
+                      if change["id"] == "configuration")
+        self.assertEqual(stored, {})
+
+    def test_shape_failures_write_nothing(self):
+        session = self._declared()
+        branch_id = session.configuration()["branchId"]
+        rejected = (
+            {"role": "system"},
+            {"conversations": {"main": {"role": "system"}}},
+            {"conversations": {"main": {"tools": ["read", "read"]}}},
+            {"limits": {"timeoutMs": None}},
+            {"conversations": {"missing": {"model": "prov/text"}}},
+            {"conversations": {"main": {"model": "prov/absent"}}},
+            {"limits": {"timeoutMs": True}},
+            {"limits": {"timeoutMs": 0}},
+            {"conversations": {"main": {"model": "prov/other"}}},
+            {"knowledge": ["software-engineer/archtecture",
+                           "software-engineer/archtecture"]},
+        )
+        before = self.path(session.session_id, "chat").read_bytes()
+        for values in rejected:
+            with self.subTest(values=values):
+                self.actions.clear()
+                with self.assertRaises(ServiceError) as raised:
+                    session.configure(values, branch_id=branch_id)
+                self.assertEqual(
+                    (raised.exception.code, raised.exception.status),
+                    ("invalid-configuration", 400))
+                self.assertEqual(
+                    self.path(session.session_id, "chat").read_bytes(), before)
+                self.assertEqual(self.actions, [])
+
+    def test_configure_permission_is_three_state(self):
+        session = self._declared()
+        branch_id = session.configuration()["branchId"]
+        before = self.path(session.session_id, "chat").read_bytes()
+        for decision, code, status in (
+                (False, "forbidden", 403),
+                (None, "authorization-unavailable", 503)):
+            self.decisions["configure"] = decision
+            self.actions.clear()
+            with self.assertRaises(ServiceError) as raised:
+                session.configure(_selection(), branch_id=branch_id)
+            self.assertEqual((raised.exception.code, raised.exception.status),
+                             (code, status))
+            self.assertEqual(
+                self.path(session.session_id, "chat").read_bytes(), before)
+            self.assertEqual([item.get("model") for item in self.actions],
+                             [None])
+        # 形状通过后才问 configure;拒绝必须抢在缺 branchId 之前。
+        self.decisions["configure"] = False
+        self.actions.clear()
+        with self.assertRaises(ServiceError) as raised:
+            session.configure(_selection())
+        self.assertEqual(raised.exception.code, "forbidden")
+        self.assertEqual(self.actions[0]["action"], "configure")
+        self.assertEqual(
+            self.path(session.session_id, "chat").read_bytes(), before)
+        self.decisions.pop("configure")
+
+    def test_branch_is_required_and_current(self):
+        session = self._declared()
+        branch_id = session.configuration()["branchId"]
+        before = self.path(session.session_id, "chat").read_bytes()
+        for value, code, status in (
+                (None, "invalid-branch-id", 400),
+                ("", "invalid-branch-id", 400),
+                (1, "invalid-branch-id", 400),
+                ("expired-branch", "stale-branch", 409)):
+            kwargs = {} if value is None else {"branch_id": value}
+            self.actions.clear()
+            with self.assertRaises(ServiceError) as raised:
+                session.configure(_selection(), **kwargs)
+            self.assertEqual((raised.exception.code, raised.exception.status),
+                             (code, status))
+            self.assertEqual(self.actions[0]["action"], "configure")
+            self.assertNotIn("model", self.actions[0])
+        self.assertEqual(
+            self.path(session.session_id, "chat").read_bytes(), before)
+
+    def test_generation_configure_has_no_branch(self):
+        generation = define_generation_channel(
+            name="gen", version="1", model="prov/text", instructions="Answer.",
+            sampling={"maxOutputTokens": 64},
+            configuration={"conversations": {"generate": {
+                "model": ["prov/text"],
+                "maxOutputTokens": {"min": 1, "max": 64},
+            }}})
+        self.make_server([generation], providers=[_rich_provider()])
+        plain = self.create("gen")
+        view = plain.configure(
+            {"conversations": {"generate": {"maxOutputTokens": 16}}})
+        self.assertNotIn("branchId", view)
+        self.assertEqual(view["values"]["conversations"]["generate"],
+                         {"model": "prov/text", "maxOutputTokens": 16})
+        self.assertEqual(
+            [change["id"] for change in self._last_batch(plain, "gen")["changes"]],
+            ["configuration"])
+        lines = len(self._lines(plain, "gen"))
+        with self.assertRaises(ServiceError) as raised:
+            plain.configure({}, branch_id="nope")
+        self.assertEqual(
+            (raised.exception.code, raised.exception.status),
+            ("unsupported-capability", 400))
+        self.assertEqual(len(self._lines(plain, "gen")), lines)
+
+    def test_same_explicit_layer_does_not_append(self):
+        session = self._declared()
+        branch_id = session.configuration()["branchId"]
+        session.configure(_selection(), branch_id=branch_id)
+        seq = session.journal.seq
+        before = self.path(session.session_id, "chat").read_bytes()
+        calls = self.protocol.calls
+        self.actions.clear()
+        again = session.configure(
+            json.loads(json.dumps(_selection())), branch_id=branch_id)
+        self.assertEqual(again["values"]["conversations"]["main"]["model"],
+                         "prov/other")
+        self.assertEqual(session.journal.seq, seq)
+        self.assertEqual(
+            self.path(session.session_id, "chat").read_bytes(), before)
+        self.assertEqual(self.protocol.calls, calls)
+        self.assertEqual(self.actions[0]["action"], "configure")
+
+    def test_selected_model_without_permission_writes_nothing(self):
+        session = self._declared()
+        branch_id = session.configuration()["branchId"]
+        before = self.path(session.session_id, "chat").read_bytes()
+        for decision, code, status in (
+                (False, "forbidden", 403),
+                (None, "authorization-unavailable", 503)):
+            self.model_decisions["prov/other"] = decision
+            self.actions.clear()
+            with self.assertRaises(ServiceError) as raised:
+                session.configure(_selection(), branch_id=branch_id)
+            self.assertEqual((raised.exception.code, raised.exception.status),
+                             (code, status))
+            self.assertEqual(
+                self.path(session.session_id, "chat").read_bytes(), before)
+            models = [item.get("model") for item in self.actions]
+            self.assertEqual(models, [None, "prov/other"])
+            self.assertTrue(all("tool" not in item for item in self.actions))
+        self.model_decisions.pop("prov/other")
+
+    async def test_rebind_clears_the_explicit_layer(self):
+        session = self._declared()
+        defaults = session.configuration()["values"]
+        branch_id = session.configuration()["branchId"]
+        session.configure(_selection(), branch_id=branch_id)
+        session_id = session.session_id
+        await self.server.close()
+        self.server = None
+        self.server = create_agent_server(
+            data_dir=self.data_dir,
+            channels=[_chat(instructions="Chat v2.",
+                            configuration=_declared_configuration())],
+            providers=[_rich_provider()],
+            registered_tools=[_tool("read"), _tool("search")],
+            protocol=self.protocol, authorize=self.authorize,
+            resolve_credential=lambda _principal, _ref: "secret")
+        session = self.server.open_session(
+            channel="chat", session_id=session_id, principal=PRINCIPAL)
+        self.assertFalse(session.view()["implementation"]["compatible"])
+        self.assertEqual(
+            session.configuration()["values"]["conversations"]["main"]["model"],
+            "prov/other")
+        head = session.view()["branch"]
+        available = session.view()["implementation"]["availableHash"]
+        self.server.rebind_session(
+            channel="chat", session_id=session_id, expected_head=head,
+            implementation_hash=available)
+        self.assertEqual(session.view()["branch"], head)
+        self.assertEqual(session.configuration()["values"], defaults)
+        self.assertEqual(session.journal.records["configuration"], {})
+        batch = self._last_batch(session)
+        ids = [change["id"] for change in batch["changes"]]
+        self.assertIn("binding", ids)
+        self.assertIn("configuration", ids)
+        self.assertEqual(
+            next(change["value"] for change in batch["changes"]
+                 if change["id"] == "configuration"),
+            {})
+        binding = next(change["value"] for change in batch["changes"]
+                       if change["id"] == "binding")
+        self.assertNotIn("values", binding)
+
+    def test_two_puts_on_one_head_let_only_one_commit(self):
+        session = self._declared()
+        branch_id = session.configuration()["branchId"]
+        head = session.journal.records["current"]["head"]
+        seq = session.journal.seq
+        state = {"done": False, "inner": None, "error": None}
+
+        def hook(access):
+            if access.get("model") != "prov/other" or state["done"]:
+                return
+            state["done"] = True
+            try:
+                state["inner"] = session.configure(
+                    {"limits": {"timeoutMs": 1500}}, branch_id=branch_id)
+            except ServiceError as error:
+                state["error"] = error
+
+        self.on_authorize = hook
+        with self.assertRaises(ServiceError) as raised:
+            session.configure(
+                {"conversations": {"main": {"model": "prov/other",
+                                            "maxOutputTokens": 32}}},
+                branch_id=branch_id)
+        self.on_authorize = None
+        self.assertEqual((raised.exception.code, raised.exception.status),
+                         ("stale-branch", 409))
+        self.assertIsNone(state["error"])
+        self.assertEqual(state["inner"]["values"]["limits"]["timeoutMs"], 1500)
+        self.assertEqual(
+            state["inner"]["values"]["conversations"]["main"]["model"],
+            "prov/text")
+        self.assertEqual(session.journal.seq, seq + 1)
+        self.assertNotEqual(session.journal.records["current"]["head"], head)
+        self.assertEqual(session.journal.records["configuration"],
+                         {"limits": {"timeoutMs": 1500}})
+        self.assertEqual(self.protocol.calls, 0)
+
+    async def test_configure_does_not_touch_a_running_turn(self):
+        self.protocol = PendingProtocol()
+        session = self._declared()
+        owner = await session.submit(request_id="running", content="question")
+        await asyncio.wait_for(self.protocol.started.wait(), 2)
+        await session.submit(request_id="queued", content="later")
+        branch_id = session.configuration()["branchId"]
+        frozen = self._business(session)
+        view = session.configure(
+            {"limits": {"timeoutMs": 1500}}, branch_id=branch_id)
+        self.assertEqual(view["values"]["limits"]["timeoutMs"], 1500)
+        self.assertEqual(self._business(session), frozen)
+        self.assertEqual(session.journal.records["input:queued"]["status"],
+                         "queued")
+        self.assertFalse(self.protocol.cancelled)
+        self.assertEqual(self.protocol.calls, 1)
+        self.protocol.release.set()
+        self.assertEqual(await owner.wait(),
+                         {"status": "completed", "output": "late"})

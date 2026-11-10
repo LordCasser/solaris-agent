@@ -790,10 +790,12 @@ class AgentServer:
         Success appends the accepted binding snapshot — the initial record
         and every earlier one stay addressable through the journal's version
         history — mirrors the new bound hash and returns the updated view
-        with its `implementation` section. A session already bound to the
-        deployed hash re-accepts the same confirmation without appending.
-        Rebind changes no input, no history, no frozen request and no branch
-        head: only inputs admitted afterwards run under the new binding.
+        with its `implementation` section. A non-empty explicit configuration
+        layer is cleared in that commit. A session already bound to the
+        deployed hash, whose explicit layer is already empty, re-accepts the
+        same confirmation without appending. Rebind changes no input, no
+        history, no frozen request and no branch head: only inputs admitted
+        afterwards run under the new binding.
         """
         if self._closed:
             raise ServiceError("server-closed")

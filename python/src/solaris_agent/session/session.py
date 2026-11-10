@@ -12,10 +12,13 @@ from ..core.model import AttemptObservation, stopped_unknown_attempt
 from ..core.surface import session_view, snapshot, submission_view
 from ..core.tool import end as system_end
 from ..core.tool import receipt as tool_receipt
+from ..definitions.configuration import (EXPLICIT_KEY, accept_explicit,
+                                         branch_explicit_id, project_values)
 from ..errors import ServiceError
 from ..records import binding as binding_records
 from ..records import checkpoint
 from ..records import loop as loop_records
+from ..records import timeline
 from ..util.json_copy import clone
 from ..util.time import expired, now, seconds_until
 from . import (activity, admission, branch_view, branches, context, continuation, facts,
@@ -308,6 +311,7 @@ class Session:
         The preview registry settles before the notifications this batch
         publishes, so its events already see the committed draft state.
         """
+        changes = self._carry_explicit_layer(changes)
         batch = decorate_timeline(self.kind, self.journal.records,
                                   self.journal.seq + 1, changes, point_kind)
         seq = self.journal.append(batch)
@@ -446,12 +450,14 @@ class Session:
         model entry, provider, and tool list. An unknown name is
         `invalid-workflow-call`, including a name that is not a string.
 
-        `configuration()` with no argument is the read-only GET view. It
-        projects the snapshot frozen into the session record at creation
-        (`{sessionId, commitSeq, branchId?, options, values}`). A journal
-        written without that field, and a channel that declared nothing,
-        both return empty options and values. The read checks session
-        metadata `read` and does not append, dispatch, or recover.
+        `configuration()` with no argument is the read-only GET view
+        (`{sessionId, commitSeq, branchId?, options, values}`). `options`
+        come from the snapshot frozen into the session record at creation.
+        `values` fill that snapshot's host defaults over the explicit layer
+        at the current head. A journal written without the snapshot, and a
+        channel that declared nothing, both return empty options and values.
+        The read checks session metadata `read` and does not append,
+        dispatch, or recover.
         """
         if name is not _CONFIGURATION_ARGUMENT:
             binding = (self.configurations.get(name)
@@ -460,24 +466,228 @@ class Session:
                 raise ServiceError("invalid-workflow-call")
             return binding
         self.check("read")
+        return self._configuration_view()
+
+    def configure(self, values, branch_id=None) -> dict:
+        """Replace the sparse explicit layer and return the public view.
+
+        The order is fixed: shape (unknown fields, null, duplicate items,
+        types, ranges, undeclared selectors, model/output fit), then the
+        `configure` decision, then the branch, then the current permission
+        of each selected model and skill, then a head recheck in the same
+        synchronous segment as the append. `values` of `{}` clears the
+        layer back to the creation snapshot's host defaults. An identical
+        layer does not append. The session may be busy: this path does not
+        touch inputs, the queue, execution, or the binding record.
+        """
+        options, defaults = self._configuration_surface()
+        explicit = accept_explicit(
+            options, defaults, values, models=self._configuration_models(),
+            hosts={}, output_caps={})
+        self.check("configure")
+        captured = self._configuration_branch(branch_id)
+        self._authorize_explicit(explicit)
+        self._recheck_configuration_head(captured)
+        if explicit == self._explicit_layer():
+            return self._configuration_view()
+        changes = [{"id": EXPLICIT_KEY, "value": explicit}]
+        if captured is not None:
+            changes.append({"id": branch_explicit_id(captured[0]),
+                            "value": explicit})
+        self.append(changes)
+        return self._configuration_view()
+
+    def _configuration_surface(self) -> tuple:
+        """The creation snapshot, or two empty objects when none was stored."""
         record = self.journal.records.get("session")
         stored = record.get("configuration") if isinstance(record, dict) else None
         if stored is None:
-            options, values = {}, {}
-        elif (not isinstance(stored, dict)
-              or not isinstance(stored.get("options"), dict)
-              or not isinstance(stored.get("values"), dict)):
+            return {}, {}
+        if (not isinstance(stored, dict)
+                or not isinstance(stored.get("options"), dict)
+                or not isinstance(stored.get("values"), dict)):
             raise ServiceError("corrupt-session")
-        else:
-            options = clone(stored["options"])
-            values = clone(stored["values"])
+        return stored["options"], stored["values"]
+
+    def _configuration_view(self) -> dict:
+        """Project options from the snapshot and values from the explicit layer."""
+        options, defaults = self._configuration_surface()
         view = {"sessionId": self.session_id, "commitSeq": self.journal.seq}
         current = self.journal.records.get("current")
         if isinstance(current, dict) and isinstance(current.get("branchId"), str):
             view["branchId"] = current["branchId"]
-        view["options"] = options
-        view["values"] = values
+        view["options"] = clone(options)
+        view["values"] = project_values(defaults, self._explicit_layer())
         return view
+
+    def _configuration_models(self) -> dict:
+        """Catalog entries keyed by `provider/model` for the bound positions."""
+        models = {}
+
+        def absorb(provider) -> None:
+            if not isinstance(provider, dict):
+                return
+            provider_id = provider.get("id")
+            entries = provider.get("models")
+            if not isinstance(provider_id, str) or not isinstance(entries, list):
+                return
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+                    models[provider_id + "/" + entry["id"]] = entry
+
+        absorb(self.provider)
+        for binding in self.configurations.values():
+            if isinstance(binding, tuple) and len(binding) >= 3:
+                absorb(binding[2])
+        if isinstance(self.delegation, dict):
+            for binding in self.delegation.get("targets", {}).values():
+                if isinstance(binding, tuple) and len(binding) >= 3:
+                    absorb(binding[2])
+        return models
+
+    def _configuration_branch(self, branch_id):
+        """Require the current branch id when this session has one.
+
+        Generation and loop have no branch: an explicit id is
+        `unsupported-capability`, and omission captures nothing. A current
+        branch requires a non-empty string equal to that branch.
+        """
+        if self.kind not in ("interactive", "workflow"):
+            if branch_id is not None:
+                raise ServiceError("unsupported-capability")
+            return None
+        if not isinstance(branch_id, str) or not branch_id:
+            raise ServiceError("invalid-branch-id")
+        current = self.journal.records.get("current")
+        if (not isinstance(current, dict)
+                or not isinstance(current.get("branchId"), str)
+                or not current["branchId"]
+                or not isinstance(current.get("head"), str)
+                or not current["head"]):
+            raise ServiceError("corrupt-session")
+        if branch_id != current["branchId"]:
+            raise ServiceError("stale-branch")
+        return (current["branchId"], current["head"])
+
+    def _recheck_configuration_head(self, captured) -> None:
+        """Reject the commit when the head moved during authorization."""
+        if captured is None:
+            if self.journal.records.get("current") is not None:
+                raise ServiceError("stale-branch")
+            return
+        current = self.journal.records.get("current")
+        observed = (current.get("branchId"), current.get("head")) if isinstance(
+            current, dict) else None
+        if observed != captured:
+            raise ServiceError("stale-branch")
+
+    def _authorize_explicit(self, explicit) -> None:
+        """Check current permission of the models and skills this layer selects.
+
+        Host defaults the caller did not select are not asked. Previously
+        stored selections are not asked either: the replacement is complete.
+        """
+        seen = []
+        conversations = explicit.get("conversations")
+        if isinstance(conversations, dict):
+            for choice in conversations.values():
+                model = choice.get("model") if isinstance(choice, dict) else None
+                if isinstance(model, str) and model not in seen:
+                    seen.append(model)
+                    self._authorize_configure_material(model=model)
+        knowledge = explicit.get("knowledge")
+        if isinstance(knowledge, list) and knowledge:
+            self._authorize_configure_material(
+                sources=["skill:" + item for item in knowledge])
+
+    def _authorize_configure_material(self, *, model=None, sources=None) -> None:
+        """One `configure` decision for a selected model or skill list."""
+        access = {"action": "configure", "channel": self.channel.name,
+                  "sessionId": self.session_id, "principal": self.principal}
+        if model is not None:
+            access["model"] = model
+        if sources is not None:
+            access["sources"] = list(sources)
+        allowed = self.authorize(access)
+        if allowed is True:
+            return
+        if allowed is False:
+            raise ServiceError("forbidden")
+        raise ServiceError("authorization-unavailable")
+
+    def _explicit_layer(self) -> dict:
+        """The sparse layer visible at the current head, or `{}` when absent.
+
+        A branch that has its own record wins: rebind clears that record
+        without a timeline node. A new branch has no record yet and inherits
+        the latest layer whose commit is a node on the head's chain.
+        """
+        current = self.journal.records.get("current")
+        if isinstance(current, dict) and isinstance(current.get("branchId"), str):
+            key = branch_explicit_id(current["branchId"])
+            if key in self.journal.records:
+                layer = self.journal.records[key]
+            else:
+                head = current.get("head")
+                if not isinstance(head, str) or not head:
+                    raise ServiceError("corrupt-session")
+                layer = self._chained_explicit(current["branchId"], head)
+        else:
+            layer = self.journal.records.get(EXPLICIT_KEY, {})
+        if not isinstance(layer, dict):
+            raise ServiceError("corrupt-session")
+        return layer
+
+    def _chained_explicit(self, branch_id, head) -> dict:
+        """The explicit layer carried by nodes on one head's ancestor chain."""
+        index = timeline.checked_timeline(self.journal.records)
+        resolved = timeline.visible(index, branch_id, head)
+        if resolved is None:
+            raise ServiceError("corrupt-session")
+        seqs = [index["nodes"][node_id]["seq"] for node_id in resolved["nodes"]]
+        found = self.journal.snapshot(seqs=seqs).get(EXPLICIT_KEY, {})
+        if not isinstance(found, dict):
+            raise ServiceError("corrupt-session")
+        return found
+
+    def _carry_explicit_layer(self, changes) -> list:
+        """Copy a sidecar explicit layer into the next timeline batch.
+
+        Configure already commits the layer on its own node. Rebind's clear
+        is not a node; the next business batch carries it so a later fork of
+        that node inherits the clear. Branchless sessions and batches that
+        already write the record are left alone.
+        """
+        if self.kind not in ("interactive", "workflow"):
+            return changes
+        if any(change["id"] == EXPLICIT_KEY for change in changes):
+            return changes
+        current = self.journal.records.get("current")
+        if not isinstance(current, dict):
+            return changes
+        branch_id, head = current.get("branchId"), current.get("head")
+        if not isinstance(branch_id, str) or not isinstance(head, str):
+            return changes
+        key = branch_explicit_id(branch_id)
+        if key not in self.journal.records:
+            return changes
+        layer = self.journal.records[key]
+        if not isinstance(layer, dict):
+            raise ServiceError("corrupt-session")
+        if layer == self._chained_explicit(branch_id, head):
+            return changes
+        return [*changes, {"id": EXPLICIT_KEY, "value": clone(layer)}]
+
+    def _explicit_reset_changes(self) -> list:
+        """Journal changes that clear a non-empty explicit layer, if any."""
+        if not self._explicit_layer():
+            return []
+        changes = [{"id": EXPLICIT_KEY, "value": {}}]
+        current = self.journal.records.get("current")
+        if isinstance(current, dict) and isinstance(current.get("branchId"), str):
+            changes.append({"id": branch_explicit_id(current["branchId"]),
+                            "value": {}})
+        return changes
 
     def input_settled(self, request_id) -> bool:
         """Whether one input already reached a terminal or checkpoint state.
@@ -1151,10 +1361,14 @@ class Session:
         pending inputs, pending auxiliary deliveries and open children keep
         it busy, `session-busy`/409, never implicitly cancelled). All checks
         and the append share one synchronous segment, so no admission, stop
-        or terminal can interleave. Committing appends the binding snapshot;
-        a session already bound to the deployed hash accepts the same
-        confirmation idempotently without appending. Nothing else changes:
-        no input, no history, no frozen request, no branch head.
+        or terminal can interleave. Committing appends the binding snapshot
+        when the deployed hash differs, and clears a non-empty explicit
+        configuration layer in that same batch (or alone, when the hash
+        already matches). A session already bound to the deployed hash whose
+        explicit layer is empty accepts the same confirmation without
+        appending. Nothing else changes: no input, no history, no frozen
+        request, no branch head, and the creation snapshot stays the source
+        of options and host defaults.
         """
         if self.kind != "interactive":
             raise ServiceError("unsupported-capability")
@@ -1171,20 +1385,28 @@ class Session:
             raise ServiceError("implementation-mismatch")
         if branches.has_open_work(branches.open_work(self)):
             raise ServiceError("session-busy", 409)
-        if self.bound_hash != self.available_hash:
-            self._commit_rebind()
+        self._commit_rebind()
 
     def _commit_rebind(self) -> None:
-        """Append the accepted binding snapshot and adopt it as the live bound hash.
+        """Append a new binding snapshot and clear the explicit configuration.
 
         The append bypasses the timeline decorator on purpose: a rebind adds
         no node and must not move the branch head the caller just confirmed.
         The binding record is coordination, not activity, so no watcher sees
-        it; the journal's version history keeps every earlier snapshot.
+        it; the journal's version history keeps every earlier snapshot. A
+        non-empty explicit layer is cleared in the same batch, which resets
+        the public values to the creation snapshot's host defaults without
+        rewriting that snapshot. When the hash already matches and the layer
+        is already empty, nothing is appended.
         """
-        self.journal.append([{"id": binding_records.BINDING_KEY,
-                              "value": binding_records.record(
-                                  self.available_hash, now())}])
+        changes = self._explicit_reset_changes()
+        if self.bound_hash != self.available_hash:
+            changes.insert(0, {"id": binding_records.BINDING_KEY,
+                               "value": binding_records.record(
+                                   self.available_hash, now())})
+        if not changes:
+            return
+        self.journal.append(changes)
         self.bound_hash = self.available_hash
 
     async def close(self) -> None:

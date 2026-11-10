@@ -294,3 +294,221 @@ def freeze_surface(channel, declaration):
         options["knowledge"], values["knowledge"] = _knowledge(
             declaration["knowledge"])
     return {"options": options, "values": values}
+
+
+# Journal id of the sparse explicit layer. The public view is derived: missing
+# fields are filled from the creation snapshot, and this record never stores
+# that filled view or the declaration. A branched session also keeps the
+# branch's current layer at `configuration:<branchId>`, so a rebind can clear
+# it without moving the branch head; ancestor reads still use EXPLICIT_KEY,
+# whose commit seq is the timeline node that carried it.
+EXPLICIT_KEY = "configuration"
+
+
+def branch_explicit_id(branch_id: str) -> str:
+    """Journal id of one branch's current explicit layer."""
+    return EXPLICIT_KEY + ":" + branch_id
+# Frozen requests reserve no extra headroom yet (`core/model/request.py`).
+_HEADROOM_TOKENS = 0
+
+
+def project_values(defaults, explicit) -> dict:
+    """Fill one explicit layer over the host defaults.
+
+    Dict sections merge one level down (a conversation selector or a limit
+    name). Every other value, including lists, replaces the default. The
+    result shares nothing with either argument.
+    """
+    if not isinstance(explicit, dict):
+        raise ServiceError("corrupt-session")
+    merged = clone_surface(defaults)
+    for key, value in explicit.items():
+        current = merged.get(key)
+        if isinstance(value, dict) and isinstance(current, dict):
+            for name, selected in value.items():
+                base = current.get(name)
+                if isinstance(selected, dict) and isinstance(base, dict):
+                    current[name] = {**base, **clone_surface(selected)}
+                else:
+                    current[name] = clone_surface(selected)
+        else:
+            merged[key] = clone_surface(value)
+    return merged
+
+
+def clone_surface(value):
+    """Independent JSON copy, including strings and numbers."""
+    return copy.deepcopy(value)
+
+
+def accept_explicit(options, defaults, values, *, models, hosts, output_caps):
+    """Validate one full replacement of the sparse explicit layer.
+
+    Shape is decided entirely here: unknown fields, null, duplicate array
+    items, types, ranges, undeclared selectors, and a model/output pair that
+    cannot fit the selected model's output limit or the fixed headroom inside
+    its context window. Any of those raise `invalid-configuration` and the
+    caller must not have written. `{}` is the empty layer, which the caller
+    stores to restore host defaults. The returned object is safe to persist
+    and shares nothing with `values`.
+    """
+    if not isinstance(values, dict):
+        raise _invalid()
+    _no_null(values)
+    if not values:
+        return {}
+    if not isinstance(options, dict) or set(values) - set(options):
+        raise _invalid()
+    explicit = {}
+    if "conversations" in values:
+        explicit["conversations"] = _explicit_conversations(
+            values["conversations"], options["conversations"], defaults,
+            models, hosts, output_caps)
+    if "limits" in values:
+        explicit["limits"] = _explicit_limits(
+            values["limits"], options["limits"])
+    if "delegation" in values:
+        explicit["delegation"] = _explicit_delegation(
+            values["delegation"], options["delegation"])
+    if "knowledge" in values:
+        explicit["knowledge"] = _unique_strings(
+            values["knowledge"], options["knowledge"])
+    return explicit
+
+
+def _no_null(value) -> None:
+    if value is None:
+        raise _invalid()
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise _invalid()
+            _no_null(item)
+        return
+    if isinstance(value, list):
+        for item in value:
+            _no_null(item)
+        return
+    if isinstance(value, (str, bool, int, float)):
+        return
+    raise _invalid()
+
+
+def _ranged(value, bounds) -> int:
+    if not isinstance(bounds, dict):
+        raise _invalid()
+    low, high = bounds.get("min"), bounds.get("max")
+    if (not _safe_int(low, 0) or not _safe_int(high, 0)
+            or not _safe_int(value, 0) or value < low or value > high):
+        raise _invalid()
+    return value
+
+
+def _unique_strings(value, allowed) -> list:
+    if (not isinstance(value, list) or not isinstance(allowed, list)
+            or any(not isinstance(item, str) or not item for item in value)
+            or len(set(value)) != len(value) or not set(value) <= set(allowed)):
+        raise _invalid()
+    return list(value)
+
+
+def _explicit_conversations(declared, option, defaults, models, hosts,
+                            output_caps) -> dict:
+    if (not isinstance(declared, dict) or not declared
+            or not isinstance(option, dict) or set(declared) - set(option)):
+        raise _invalid()
+    selected = {}
+    for selector, choice in declared.items():
+        selected[selector] = _explicit_conversation(
+            selector, choice, option[selector], defaults, models, hosts,
+            output_caps)
+    return selected
+
+
+def _explicit_conversation(selector, choice, option, defaults, models, hosts,
+                           output_caps) -> dict:
+    if (not isinstance(choice, dict) or not choice
+            or not isinstance(option, dict) or set(choice) - set(option)):
+        raise _invalid()
+    stored = {}
+    if "instructions" in choice:
+        preset = choice["instructions"]
+        presets = option["instructions"]
+        if (not isinstance(preset, str) or not isinstance(presets, dict)
+                or preset not in presets):
+            raise _invalid()
+        stored["instructions"] = preset
+    if "model" in choice:
+        model = choice["model"]
+        allowed = option["model"]
+        if (not isinstance(model, str) or not isinstance(allowed, list)
+                or model not in allowed):
+            raise _invalid()
+        stored["model"] = model
+    if "maxOutputTokens" in choice:
+        stored["maxOutputTokens"] = _ranged(
+            choice["maxOutputTokens"], option["maxOutputTokens"])
+    if "tools" in choice:
+        stored["tools"] = _unique_strings(choice["tools"], option["tools"])
+    if "model" in stored or "maxOutputTokens" in stored:
+        _fit_output(selector, stored, defaults, models, hosts, output_caps)
+    return stored
+
+
+def _fit_output(selector, stored, defaults, models, hosts, output_caps) -> None:
+    """Reject a pair that is in range but does not fit the selected model."""
+    model = stored.get("model")
+    if model is None:
+        current = {}
+        if isinstance(defaults, dict):
+            conversations = defaults.get("conversations")
+            if isinstance(conversations, dict):
+                current = conversations.get(selector) or {}
+        if isinstance(current, dict) and isinstance(current.get("model"), str):
+            model = current["model"]
+        else:
+            model = hosts.get(selector)
+    entry = models.get(model) if isinstance(model, str) else None
+    if not isinstance(entry, dict) or not _safe_int(entry.get("maxOutputTokens"), 1):
+        raise _invalid()
+    output = stored.get("maxOutputTokens")
+    if output is None:
+        current = {}
+        if isinstance(defaults, dict):
+            conversations = defaults.get("conversations")
+            if isinstance(conversations, dict):
+                current = conversations.get(selector) or {}
+        if isinstance(current, dict) and _safe_int(current.get("maxOutputTokens"), 1):
+            output = current["maxOutputTokens"]
+        elif _safe_int(output_caps.get(selector), 1):
+            output = output_caps[selector]
+        else:
+            output = entry["maxOutputTokens"]
+    if output > entry["maxOutputTokens"]:
+        raise _invalid()
+    context = entry.get("contextTokens")
+    if context is not None and (
+            not _safe_int(context, 1)
+            or output + _HEADROOM_TOKENS >= context):
+        raise _invalid()
+
+
+def _explicit_limits(declared, option) -> dict:
+    if (not isinstance(declared, dict) or not declared
+            or not isinstance(option, dict) or set(declared) - set(option)):
+        raise _invalid()
+    return {name: _ranged(value, option[name])
+            for name, value in declared.items()}
+
+
+def _explicit_delegation(declared, option) -> dict:
+    if (not isinstance(declared, dict) or not declared
+            or not isinstance(option, dict) or set(declared) - set(option)):
+        raise _invalid()
+    stored = {}
+    for name, value in declared.items():
+        if name == "targets":
+            stored[name] = _unique_strings(value, option[name])
+        else:
+            stored[name] = _ranged(value, option[name])
+    return stored

@@ -19,13 +19,13 @@ workflow／loop 的公开可选 keyword `progress=None` 声明同步 `progress(c
 
 公开配置面(D1):四个 `define_*_channel` 都接受可选 `configuration`。`None` 表示不开放,创建 session 时 session 记录不写 `configuration`。声明形状见 [session-configuration](../../../../openspec/specs/session-configuration/spec.md);未知字段、未声明选择器、以及放不下宿主默认值的范围在声明期拒绝 `invalid-configuration`(400)。通过后 channel 只保留公开快照 `{options, values}`:指令预设仅 `{label}`,knowledge 仅 ID,各开放字段的 value 是该 channel 的宿主默认。私有指令正文和 knowledge 目录不留在声明对象里。快照在 `create_session` 写入 session 记录;此后读取不再看当前 channel。
 
-未实现:PUT 显式层、输入接纳时固定选择、skills 目录扫描,以及 replay 的恢复侧执行差异。
+`Session.configure` 已能完整替换稀疏显式层(见 [session](../session/README.md))。未实现:输入接纳时固定选择、skills 目录扫描,以及 replay 的恢复侧执行差异。
 
 **文件**
 
 - `__init__.py`:包入口,再导出 channel 工厂、tool 工厂(本地与 MCP 源)与 provider 校验。
 - `generation_channel.py`:`GenerationChannel` 声明值与工厂;含多个 channel 共用的声明校验(name 正则、sampling、正整数,按字段区分错误码)。
-- `configuration.py`:共享的命名 conversation 配置冻结(`WorkflowConfiguration` 声明值 + `freeze_configuration`:model/instructions/sampling/tools/end 校验),供 workflow 配置、loop 配置与 delegation target 复用。同文件的 `freeze_surface` 校验并冻结公开配置面快照(选择器、范围、预设 label、宿主默认值);不读 skills 目录。
+- `configuration.py`:共享的命名 conversation 配置冻结(`WorkflowConfiguration` 声明值 + `freeze_configuration`:model/instructions/sampling/tools/end 校验),供 workflow 配置、loop 配置与 delegation target 复用。同文件的 `freeze_surface` 校验并冻结公开配置面快照(选择器、范围、预设 label、宿主默认值);不读 skills 目录。`accept_explicit` 按同一快照校验 PUT 的稀疏显式层(未知字段、null、重复项、范围、未声明选择器、模型输出与目录上限及固定 headroom),`project_values` 把该层补到宿主默认上。
 - `delegation.py`:delegation 声明冻结(边界、target 名与配置形状,end 必填)。
 - `interactive_channel.py`:`InteractiveChannel` 声明值与 `define_interactive_channel` 工厂(含 limits:timeoutMs/maxQueuedInputs/maxToolCalls/maxConcurrentTools、tools 名单、`read_output` 终验回调与 delegation 校验)。
 - `loop_channel.py`:`LoopChannel` 声明值与 `define_loop_channel` 工厂(interval_ms 正整数、execute 复用 workflow 冻结、limits 仅 timeoutMs/maxModelCalls/maxToolCalls/maxConcurrentTools 且为正安全整数)。
