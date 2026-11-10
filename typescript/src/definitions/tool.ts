@@ -25,12 +25,18 @@ export const COORDINATION_TOOL_NAMES: readonly string[] = [
 
 const TOOL_KEYS = ['name', 'description', 'parameters', 'parse', 'execute', 'toModel', 'sources', 'replay'];
 
-/** Identity facts of one call, handed to the execute callback exactly once. */
+/** Identity of one call, plus where its conversation sits.
+
+    configurationKey and parentConversationId are null when the owning
+    conversation has none. These facts do not replace authorization. */
 export type ToolContext = {
   callRef: string;
   name: string;
   requestId: string;
   turnId: string;
+  configurationKey: string | null;
+  generation: number;
+  parentConversationId: string | null;
 };
 
 /** The tool facts one authorization check carries.

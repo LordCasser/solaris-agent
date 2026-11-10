@@ -13,7 +13,7 @@ import type { TestContext } from 'node:test';
 
 import { createAgentServer, defineInteractiveChannel, defineTool, defineWorkflowChannel } from '../src/index.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
-import type { ToolDefinition } from '../src/definitions/tool.js';
+import type { ToolContext, ToolDefinition } from '../src/definitions/tool.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 import type { Authorize, Session } from '../src/session/session.js';
@@ -124,13 +124,18 @@ function assertAuthorizationUnchanged(accesses: readonly string[][]): void {
   assert.ok(accesses.every(keys => extra.every(key => !keys.includes(key))));
 }
 
+/** Public ToolContext must already carry the three conversation facts. */
+function recordedContext(context: ToolContext): Facts {
+  return context;
+}
+
 function tool(name: string, schema: Record<string, unknown>, contexts: Facts[]): ToolDefinition {
   return defineTool({
     name,
     description: `Record one ${name} dispatch.`,
     parameters: schema,
     execute: (_args, context) => {
-      contexts.push(context as Facts);
+      contexts.push(recordedContext(context));
       return { ok: true };
     },
   });
