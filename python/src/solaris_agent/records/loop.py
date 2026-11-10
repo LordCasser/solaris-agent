@@ -64,8 +64,14 @@ def admitted(record: dict, request_id: str, instant: str) -> dict:
 
 
 def settled(record: dict, instant: str) -> dict:
-    """Clear the active round and move nextAt past the instant it finished."""
-    cleared = {**record, "active": None}
+    """Clear the active round and move nextAt past the instant it finished.
+
+    A block recorded because this round could not finish does not outlive the
+    round. A schedule-level block has no active round, so this revision is
+    not what clears it.
+    """
+    cleared = {key: value for key, value in record.items() if key != "blocked"}
+    cleared["active"] = None
     if record.get("stoppedAt") is not None:
         return cleared
     following = next_after(record["anchorAt"], record["intervalMs"], instant)

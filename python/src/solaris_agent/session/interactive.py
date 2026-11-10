@@ -286,8 +286,14 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
     input (see `_keeps_queue`).
     """
     current = session._turns.get(turn["turnId"])
-    if current is None or current["status"] != "running":
+    if current is None or current["status"] not in ("running", "blocked"):
         return True
+    # A blocked checkpoint is not a successful completion. Settlement may
+    # still close it as failed or cancelled; a plain completion must not
+    # free the queue ahead of that turn.
+    if (current["status"] == "blocked" and status == "completed"
+            and session.stopped_turn(current) is None):
+        return False
     by_stop = session.stopped_turn(current)
     terminal = by_stop or closed_turn(current, status, output=output, code=code)
     if status == "completed":
@@ -353,8 +359,8 @@ def block_turn(session, submission, record, code) -> None:
     """Persist the blocked checkpoint on the turn; blocked is not a failure.
 
     The turn keeps the conversation's single open slot, so the queue stays
-    where it stands until the host cancels the session; an explicit resume of
-    a blocked turn is not implemented.
+    where it stands. `Session.recover` continues this same turn after the
+    current execute grant; it does not start a later queued input first.
     """
     turn = session._turns.get(record.get("turnId"))
     if turn is None or turn["status"] != "running":
@@ -364,6 +370,23 @@ def block_turn(session, submission, record, code) -> None:
     session.append(batch)
     apply_changes(session, batch)
     steer.publish(session, blocked)
+
+
+def reopen_turn(session, record) -> None:
+    """Put a blocked turn back to running without opening another one.
+
+    The queued inputs stay behind this turn. Recover calls this only after
+    the execute grant, so a refusal never writes the reopen.
+    """
+    turn = session._turns.get(record.get("turnId"))
+    if turn is None or turn["status"] != "blocked":
+        raise ServiceError("corrupt-session", 503)
+    opened = {key: value for key, value in turn.items()
+              if key not in ("code", "blockedAt")}
+    opened["status"] = "running"
+    batch = [{"id": "turn:" + opened["turnId"], "value": opened}]
+    session.append(batch)
+    apply_changes(session, batch)
 
 
 def stage_cancel(session, record, queue="discard", keep=(),

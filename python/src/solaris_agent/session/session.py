@@ -8,7 +8,9 @@ from ..core.conversation import RECORD_KEY, read_messages
 from ..core.conversation.delegation import child as delegation_child
 from ..core.conversation.delegation import state as delegation_state
 from ..core.execution import run_generation, run_loop, run_turn, run_workflow
+from ..core.execution.generation import frozen_answer_ref
 from ..core.model import AttemptObservation, stopped_unknown_attempt
+from ..core.model.selection import skill_sources
 from ..core.surface import session_view, snapshot, submission_view
 from ..core.tool import end as system_end
 from ..core.tool import receipt as tool_receipt
@@ -821,13 +823,18 @@ class Session:
         return continuation.continue_workflow(
             self, request_id=request_id, branch_id=branch_id)
 
-    def _drive(self, submission, record) -> None:
-        """Start the driving task for one immediately running input."""
+    def _drive(self, submission, record, *, resume_ref=None) -> None:
+        """Start the driving task for one immediately running input.
+
+        `resume_ref` is only the generation resend: the same frozen request,
+        not a new one. Other kinds keep building their next step themselves.
+        """
         self._active = record["requestId"]
-        task = asyncio.create_task(self._run(submission, record))
+        task = asyncio.create_task(
+            self._run(submission, record, resume_ref=resume_ref))
         submission.attach(task)
 
-    async def _run(self, submission, record) -> None:
+    async def _run(self, submission, record, *, resume_ref=None) -> None:
         """Drive one input so wait() always resolves to a persisted terminal.
 
         Every failure — a service error, an unexpected exception, or a host
@@ -845,7 +852,8 @@ class Session:
             elif self.kind == "loop":
                 await run_loop(self, submission, record)
             else:
-                await run_generation(self, submission, record)
+                await run_generation(self, submission, record,
+                                     resume_ref=resume_ref)
         except asyncio.CancelledError:
             raise
         except BaseException as error:
@@ -1093,12 +1101,14 @@ class Session:
         saved before decisions named their input addresses every open turn.
         """
         stop = self._stop
-        if stop is None or turn["status"] != "running":
+        if stop is None or turn["status"] not in ("running", "blocked"):
             return None
         target = stop.get("requestId")
         if target is not None and target != turn["requestId"]:
             return None
-        return {**turn, "status": "cancelled",
+        stopped = {key: value for key, value in turn.items()
+                   if key not in ("code", "blockedAt")}
+        return {**stopped, "status": "cancelled",
                 "endedAt": stop.get("requestedAt") or now()}
 
     def _pending_attempts(self, request_id=None) -> list[tuple[str, str, dict]]:
@@ -1227,7 +1237,15 @@ class Session:
         while its original deadline still lives — the wait rebuilds from the
         admitted ToolCall and its children keep running; an expired
         suspension is not a revival position, the deadline judgment below
-        runs first and lands the deadline terminal. Call inside the host
+        runs first and lands the deadline terminal. A blocked checkpoint is
+        not that lost result: after the same stop and deadline settlement,
+        an allowed recover continues it in place. Generation resends the
+        frozen request and records the next attempt; interactive continues
+        the same turn and does not start a later queued input; workflow and
+        an active loop round continue the saved checkpoint. A loop schedule
+        that is blocked with no active round stays blocked. Refusal writes
+        nothing further and does not reset the deadline or counted quota.
+        Call inside the host
         event loop so a resumed turn can start;
         a loop session additionally re-derives its next fixed point and
         re-arms the timer there.
@@ -1256,17 +1274,22 @@ class Session:
             resume = self._settle_interrupted()
         if self.interactive:
             interactive.discard_expired_heads(self)
+        # Blocked checkpoints share the same settlement order. Stop and an
+        # already reached deadline close them before either gate; a live
+        # block is not result-unknown and is not rewritten here.
+        self._settle_blocked()
         # The implementation gate rules before the execute gate: work recorded
         # under the original binding never resumes under a different one —
         # rebind, not recover, is what accepts a changed deployment.
         if self._implementation_drifted():
             raise ServiceError("implementation-incompatible", 409)
         self.check("execute")
-        if resume is not None:
-            return resume()
-        if self.interactive:
+        resumed = resume() if resume is not None else False
+        if self._resume_blocked():
+            return True
+        if self.interactive and not resumed:
             return interactive.resume_queue(self)
-        return False
+        return resumed
 
     def _settle_interrupted(self):
         """Settlement half of recovery for generation/interactive inputs.
@@ -1327,6 +1350,140 @@ class Session:
         if turn is None or turn["status"] != "running":
             return False
         return delegation_state.suspended_wait(self, self, record["turnId"]) is not None
+
+    def _is_blocked_checkpoint(self, record) -> bool:
+        """Whether this input is a blocked checkpoint, not a finished result."""
+        if self.kind == "workflow":
+            current = self.journal.records.get("current")
+            if (current is None
+                    or record.get("branchId") != current.get("branchId")):
+                return False
+        if self.interactive:
+            turn = self._turns.get(record.get("turnId"))
+            return turn is not None and turn.get("status") == "blocked"
+        return record.get("status") == "blocked"
+
+    def _settle_blocked(self) -> None:
+        """Close blocked checkpoints that a stop or a deadline already owns.
+
+        A live block is left untouched: clearing it is the resume, and that
+        waits for the execute grant. Settlement does not re-arm a loop timer.
+        """
+        for record in list(self._inputs.values()):
+            if not self._is_blocked_checkpoint(record):
+                continue
+            submission = self._submissions.get(record["requestId"])
+            if submission is None:
+                continue
+            if self.interactive:
+                self._settle_blocked_turn(submission, record)
+            else:
+                self._settle_blocked_input(submission, record)
+
+    def _settle_blocked_turn(self, submission, record) -> None:
+        turn = self._turns.get(record.get("turnId"))
+        if turn is None or turn["status"] != "blocked":
+            return
+        if self.stopped_turn(turn) is not None:
+            interactive.close_turn(self, submission, turn, "cancelled")
+            return
+        if expired(self.effective_record(record).get("deadlineAt")):
+            interactive.close_turn(self, submission, turn, "failed",
+                                   code="deadline")
+
+    def _settle_blocked_input(self, submission, record) -> None:
+        if record["status"] != "blocked":
+            return
+        stopped = self.stopped_terminal(record)
+        if stopped is not None:
+            self._close_blocked(submission, stopped)
+            return
+        if expired(record.get("deadlineAt")):
+            closed = {key: value for key, value in record.items()
+                      if key not in ("code", "blockedAt")}
+            closed.update(status="failed", code="deadline", failedAt=now())
+            self._close_blocked(submission, closed)
+
+    def _close_blocked(self, submission, terminal) -> None:
+        """Replace one blocked input with a stop or deadline terminal."""
+        if self.kind in ("workflow", "loop"):
+            cause = ("result-unknown" if terminal.get("code") == "deadline"
+                     else None)
+            workflow.close_input(self, submission, terminal, cause=cause,
+                                 rearm_loop=False, replace_blocked=True)
+            return
+        batch = [{"id": "input:" + terminal["requestId"], "value": terminal}]
+        self.append(batch)
+        self.apply_batch(batch)
+        submission.finish(submission_view(terminal))
+
+    def _resume_blocked(self) -> bool:
+        """Continue live blocked checkpoints after the execute grant.
+
+        Nothing here runs unless `recover` already passed settlement, the
+        binding gate and `check("execute")`. A refusal therefore never
+        reaches this write. A schedule-level loop block has no active round
+        and is left blocked.
+        """
+        resumed = False
+        for record in list(self._inputs.values()):
+            if not self._is_blocked_checkpoint(record):
+                continue
+            if (self.kind == "loop"
+                    and (self._loop or {}).get("active") != record["requestId"]):
+                continue
+            submission = self._submissions.get(record["requestId"])
+            if submission is None:
+                continue
+            task = submission._task
+            if task is not None and not task.done():
+                continue
+            resume_ref = None
+            if self.kind == "generation":
+                resume_ref = frozen_answer_ref(self, record["requestId"])
+                if resume_ref is None:
+                    continue
+            self._authorize_blocked_sources(record)
+            if self.interactive:
+                interactive.reopen_turn(self, record)
+                submission.reopen()
+                self._drive(submission, self._inputs[record["requestId"]])
+            else:
+                opened = self._reopen_input(submission, record)
+                self._drive(submission, opened, resume_ref=resume_ref)
+            resumed = True
+        return resumed
+
+    def _reopen_input(self, submission, record) -> dict:
+        """Put a blocked input back to accepted without touching its deadline."""
+        opened = {key: value for key, value in record.items()
+                  if key not in ("code", "blockedAt")}
+        opened["status"] = "accepted"
+        batch = [{"id": "input:" + opened["requestId"], "value": opened}]
+        self.append(batch, point_kind=None)
+        self.apply_batch(batch, rearm_loop=False)
+        submission.reopen()
+        return opened
+
+    def _authorize_blocked_sources(self, record) -> None:
+        """Recheck the input's own skill sources before a blocked resume.
+
+        Empty means there is nothing further to ask. The execute grant
+        already happened; this only refuses the resume write.
+        """
+        sources = skill_sources(record)
+        if not sources:
+            return
+        allowed = self.authorize({
+            "action": "read", "channel": self.channel.name,
+            "sessionId": self.session_id, "principal": self.principal,
+            "sources": list(sources),
+        })
+        if allowed is True:
+            return
+        if allowed is False:
+            raise ServiceError("forbidden")
+        raise ServiceError("authorization-unavailable")
 
     def _implementation_drifted(self) -> bool:
         """Whether the recorded binding no longer names the deployed implementation.

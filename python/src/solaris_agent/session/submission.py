@@ -23,6 +23,17 @@ class Submission:
         self._result = result
         self._done.set()
 
+    def reopen(self) -> None:
+        """Wait again once a blocked checkpoint is explicitly resumed.
+
+        The blocked projection already woke the previous waiter. The resumed
+        drive publishes the later terminal through the same handle.
+        """
+        if self._result is None or self._result.get("status") != "blocked":
+            return
+        self._result = None
+        self._done.clear()
+
     def cancel(self) -> None:
         """Request cooperative cancellation of the driving task."""
         if self._task is not None and not self._task.done():

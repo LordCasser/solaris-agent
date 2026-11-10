@@ -69,17 +69,78 @@ def fail_or_block(session, submission, record, code) -> None:
         session.fail_input(submission, record, code)
 
 
-def register_attempt(session, record, request_ref) -> dict | None:
+def register_attempt(session, record, request_ref, number=1) -> dict | None:
     """Register the attempt before dispatch; None when a stop already settled it.
 
     A crash between dispatch and result then leaves a persisted `pending`
     attempt instead of an invisible model call; the terminal record replaces
-    it under the same id.
+    it under the same id. `number` is 1 for a first send and the next ordinal
+    when a blocked generation resends the same frozen request.
     """
     attempt = pending_attempt()
+    if number != 1:
+        attempt = {**attempt, "number": number}
     if not session.record_attempt(record["requestId"], request_ref, attempt):
         return None
     return attempt
+
+
+def next_attempt_number(session, reference) -> int:
+    """The next ordinal for one frozen request. Earlier attempts stay put."""
+    prefix = "attempt:" + reference + ":"
+    highest = 0
+    legacy = session.journal.records.get("attempt:" + reference)
+    if isinstance(legacy, dict) and type(legacy.get("number")) is int:
+        highest = legacy["number"]
+    for key, value in session.journal.records.items():
+        if not key.startswith(prefix) or not isinstance(value, dict):
+            continue
+        number = value.get("number")
+        if type(number) is int and number > highest:
+            highest = number
+    return highest + 1
+
+
+def frozen_answer_ref(session, request_id) -> str | None:
+    """The generation answer request already frozen for one input, if any.
+
+    A direct generation sample has no conversation. Two such requests for the
+    same input cannot be told apart, so that journal is corrupt.
+    """
+    found = None
+    for key, value in session.journal.records.items():
+        if not key.startswith("request:") or not isinstance(value, dict):
+            continue
+        owner = value.get("owner")
+        if (not isinstance(owner, dict)
+                or owner.get("submissionId") != request_id
+                or owner.get("conversationKey") is not None
+                or value.get("purpose") not in (None, "answer")):
+            continue
+        if found is not None:
+            raise ServiceError("corrupt-session", 503)
+        found = key[len("request:"):]
+    return found
+
+
+def _same_number(terminal, attempt):
+    """Keep a retry terminal on the attempt number that was registered."""
+    if attempt is None:
+        return terminal
+    number = attempt.get("number", 1)
+    if number == 1:
+        return terminal
+    return {**terminal, "number": number}
+
+
+def _entry_for(session, request) -> dict:
+    """The catalog entry of a frozen request, else the session's own model."""
+    model = request.get("model")
+    if isinstance(model, str):
+        found = session._configuration_models().get(model)
+        if isinstance(found, dict) and "maxOutputTokens" in found:
+            return found
+    return session.model_entry
 
 
 def started_at(attempt) -> str | None:
@@ -100,22 +161,34 @@ def _validated_output(channel, result, content):
         raise ServiceError("invalid-output") from None
 
 
-async def run_generation(session, submission, record) -> None:
-    """Drive one accepted generation input to a persisted terminal state."""
+async def run_generation(session, submission, record, *, resume_ref=None) -> None:
+    """Drive one accepted generation input to a persisted terminal state.
+
+    `resume_ref` resends a request that was already frozen before the input
+    blocked. The payload and the request reference stay the same; only the
+    attempt number increases. A first send still builds a new request.
+    """
     request_ref = None
     attempt = None
     try:
-        messages = build_generation_messages(session.channel.instructions,
-                                             record["content"])
-        source, entry, messages, _specs = apply_selection(
-            session, record, "generate", session.channel, session.model_entry,
-            messages)
-        origin, owner = request_attribution(session.kind, record)
-        request_ref, request = build_request(source, entry, messages,
-                                             origin=origin, purpose="answer",
-                                             owner=owner)
-        attach_sources(request, record)
-        session.append([{"id": "request:" + request_ref, "value": request}])
+        if resume_ref is None:
+            messages = build_generation_messages(session.channel.instructions,
+                                                 record["content"])
+            source, entry, messages, _specs = apply_selection(
+                session, record, "generate", session.channel,
+                session.model_entry, messages)
+            origin, owner = request_attribution(session.kind, record)
+            request_ref, request = build_request(source, entry, messages,
+                                                 origin=origin, purpose="answer",
+                                                 owner=owner)
+            attach_sources(request, record)
+            session.append([{"id": "request:" + request_ref, "value": request}])
+        else:
+            request_ref = resume_ref
+            request = session.journal.records.get("request:" + request_ref)
+            if not isinstance(request, dict):
+                raise ServiceError("corrupt-session", 503)
+            entry = _entry_for(session, request)
         session.check("execute")
         secret = resolve_secret(session.provider, session)
         if expired(record.get("deadlineAt")):
@@ -124,7 +197,9 @@ async def run_generation(session, submission, record) -> None:
         if exceeds_context(request, entry):
             session.fail_input(submission, record, "context-budget")
             return
-        attempt = register_attempt(session, record, request_ref)
+        number = (1 if resume_ref is None
+                  else next_attempt_number(session, request_ref))
+        attempt = register_attempt(session, record, request_ref, number)
         if attempt is None:
             return
         # Registration is not send permission. Credential and deadline
@@ -138,7 +213,8 @@ async def run_generation(session, submission, record) -> None:
     except TimeoutError as error:
         if not session.record_attempt(
                 record["requestId"], request_ref,
-                failed_attempt("deadline", started_at(attempt), error)):
+                _same_number(failed_attempt("deadline", started_at(attempt),
+                                            error), attempt)):
             return
         session.fail_input(submission, record, "deadline")
         return
@@ -146,7 +222,8 @@ async def run_generation(session, submission, record) -> None:
         if request_ref is not None:
             if not session.record_attempt(
                     record["requestId"], request_ref,
-                    failed_attempt(error.code, started_at(attempt), error)):
+                    _same_number(failed_attempt(error.code, started_at(attempt),
+                                                error), attempt)):
                 return
         session.fail_input(submission, record, error.code)
         return
@@ -156,12 +233,15 @@ async def run_generation(session, submission, record) -> None:
         # A stop or close that won inside the recheck rejects the write.
         if attempt is not None and not session.record_attempt(
                 record["requestId"], request_ref,
-                failed_attempt(code, started_at(attempt))):
+                _same_number(failed_attempt(code, started_at(attempt)),
+                             attempt)):
             return
         fail_or_block(session, submission, record, code)
         return
-    if not session.record_attempt(record["requestId"], request_ref,
-                                  succeeded_attempt(result, started_at(attempt))):
+    if not session.record_attempt(
+            record["requestId"], request_ref,
+            _same_number(succeeded_attempt(result, started_at(attempt)),
+                         attempt)):
         return
     try:
         output = _validated_output(session.channel, result, record["content"])

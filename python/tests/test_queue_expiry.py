@@ -159,7 +159,7 @@ class QueueExpiryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(protocol.requests[0]["payload"]["messages"][-1]["content"],
                          "q3")
 
-    async def test_blocked_earlier_turn_keeps_its_position_ahead_of_expired_queue(self):
+    async def test_expired_blocked_turn_settles_without_starting_the_queue(self):
         decisions = {"execute": None}
 
         def authorize(access):
@@ -175,23 +175,30 @@ class QueueExpiryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(first.wait(), 1),
                          {"status": "blocked",
                           "code": "authorization-unavailable"})
-        # F12:恢复入口按 execute 三态裁决,恢复探测需在宿主放行 execute 后进行。
         decisions["execute"] = True
         queued = [
             await session.submit(request_id="r2", content="q2"),
             await session.submit(request_id="r3", content="q3"),
         ]
+        deadline = session.journal.records["input:r1"]["deadlineAt"]
         self.clock.advance(1500)
 
         self.server.recover()
 
+        self.assertEqual(await asyncio.wait_for(first.wait(), 1),
+                         {"status": "failed", "code": "deadline"})
         for submission in queued:
-            with self.assertRaises(TimeoutError):
-                await asyncio.wait_for(submission.wait(), 0.02)
+            self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
+                             {"status": "discarded", "code": "deadline"})
         changes = self._changes(session)
+        self.assertEqual(session.journal.records["input:r1"]["deadlineAt"],
+                         deadline)
+        self.assertEqual(self._turns_for(changes, "r1")[-1]["status"], "failed")
+        self.assertEqual(self._turns_for(changes, "r1")[-1]["code"], "deadline")
         for request_id in ("r2", "r3"):
-            self.assertEqual(self._input_values(changes, request_id)[-1]["status"],
-                             "queued")
+            record = self._input_values(changes, request_id)[-1]
+            self.assertEqual((record["status"], record["code"]),
+                             ("discarded", "deadline"))
             self.assertEqual(self._turns_for(changes, request_id), [])
         self.assertEqual(protocol.calls, 0)
 

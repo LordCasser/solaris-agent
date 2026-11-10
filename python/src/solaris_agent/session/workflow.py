@@ -89,7 +89,7 @@ def stage_closures(session, batch, request_id, code, skip=()) -> None:
 
 
 def close_input(session, submission, terminal, *, cause=None,
-                rearm_loop=True) -> None:
+                rearm_loop=True, replace_blocked=False) -> None:
     """Commit one workflow input terminal with its investigation closures.
 
     `cause` names the closure when the investigations' own verdict differs
@@ -102,7 +102,8 @@ def close_input(session, submission, terminal, *, cause=None,
     """
     current = session._inputs.get(terminal["requestId"])
     if current is not None and current["status"] in SETTLED:
-        return
+        if not (replace_blocked and current["status"] == "blocked"):
+            return
     terminal = session.stopped_terminal(terminal) or terminal
     batch = [{"id": "input:" + terminal["requestId"], "value": terminal}]
     stage_closures(session, batch, terminal["requestId"],
