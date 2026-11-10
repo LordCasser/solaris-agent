@@ -12,3 +12,5 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 target/
+build/
+.playwright-mcp/
