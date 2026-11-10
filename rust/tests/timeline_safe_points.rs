@@ -636,7 +636,13 @@ async fn a_new_session_lists_its_committed_root_point() {
     let page = session.safe_points(None, None, None).unwrap();
     assert_eq!(
         page["items"],
-        json!([{"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"}])
+        json!([{
+            "pointId": "p1",
+            "nodeId": "n1",
+            "kind": "interactive-start",
+            "branchId": "b1",
+            "commitSeq": 1
+        }])
     );
     assert_eq!(
         page["branch"],
@@ -685,7 +691,13 @@ async fn a_quiet_timeline_lists_the_points_on_its_path() {
     assert_eq!(page["branch"], json!({"branchId": "b1", "head": "n3"}));
     assert_eq!(
         page["items"][0],
-        json!({"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"})
+        json!({
+            "pointId": "p1",
+            "nodeId": "n1",
+            "kind": "interactive-start",
+            "branchId": "b1",
+            "commitSeq": 1
+        })
     );
     assert_eq!(
         page["untilCommit"],
@@ -693,8 +705,9 @@ async fn a_quiet_timeline_lists_the_points_on_its_path() {
         "快照取的是那一次物理提交序号"
     );
 
-    // 与 records 一致:每个返回项都等于日志里同 id 的 point 记录本身。
+    // 已提交的 point 字段保持原记录。commitSeq 是该 node 的 seq，不是页上界。
     let recorded = journal_changes(data_dir.path(), "chat", &session_id);
+    let mut seqs = Vec::new();
     for item in page["items"].as_array().unwrap() {
         let point_id = item["pointId"].as_str().unwrap();
         let stored = recorded
@@ -702,8 +715,24 @@ async fn a_quiet_timeline_lists_the_points_on_its_path() {
             .find(|entry| entry["id"] == format!("point:{point_id}"))
             .unwrap()["value"]
             .clone();
-        assert_eq!(item, &stored, "{point_id}");
+        for (key, value) in stored.as_object().unwrap() {
+            assert_eq!(&item[key], value, "{point_id} keeps {key}");
+        }
+        let node_id = item["nodeId"].as_str().unwrap();
+        let node = recorded
+            .iter()
+            .find(|entry| entry["id"] == format!("node:{node_id}"))
+            .unwrap();
+        assert_eq!(item["commitSeq"], node["value"]["seq"], "{point_id}");
+        assert_ne!(
+            item["commitSeq"], page["untilCommit"],
+            "{point_id} is not the page bound"
+        );
+        assert_eq!(item["branchId"], "b1", "{point_id} was created on b1");
+        assert!(item.get("requestId").is_none(), "{point_id}");
+        seqs.push(item["commitSeq"].as_u64().unwrap());
     }
+    assert_ne!(seqs[0], seqs[1]);
     assert_eq!(
         journal_text(data_dir.path(), "chat", &session_id),
         before,

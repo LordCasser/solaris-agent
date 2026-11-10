@@ -12,8 +12,6 @@
 //! [`open_work_of`] 是 rewind 命令(与 `when_idle`)的忙时判据:命令仍须按它拒绝
 //! 在途工作下的分叉,但查询不再用它重算历史点的资格。
 
-use std::collections::BTreeMap;
-
 use serde_json::{Value, json};
 
 use super::Session;
@@ -30,9 +28,6 @@ use crate::records::timeline;
 
 /// 模型 attempt 记录在日志里的变更 id 前缀(与 [session/stop](stop.rs) 的登记同形)。
 const ATTEMPT_PREFIX: &str = "attempt:";
-/// 时间线 node 与 point 记录在日志里的变更 id 前缀(形状见 records/timeline)。
-const NODE_PREFIX: &str = "node:";
-const POINT_PREFIX: &str = "point:";
 /// 游标里记录的读取种类:signature 不签名,但第二页只能回到同一个读取入口。
 const CURSOR_KIND: &str = "safe-points";
 /// 有界列表的页大小上限(根 timeline 合同的有界列表规则:默认 50,范围 1–200)。
@@ -49,7 +44,9 @@ impl Session {
     /// 锁内的 [`HistorySnapshot::capture`],分页按祖先 seq 的根在前顺序推进(同一 node
     /// 上的点按 pointId 有序)。点来自 records 里已持久化的 `point:` 记录,不按当前
     /// open work 重算资格:提交之后才出现的在途工作只让 rewind 拒绝,不隐藏已提交的
-    /// 点,`blocked` 与关闭同样不抹去它们。
+    /// 点,`blocked` 与关闭同样不抹去它们。公开项在原 `pointId`/`nodeId`/`kind` 上附
+    /// 该快照里的 `commitSeq`(该 node 的 seq,不是页上界)与 `branchId`(创建该 node
+    /// 的分支,不是查询分支);`requestId` 不派生,也不新增持久字段。
     ///
     /// `cursor` 是上一页返回的不透明字符串,绑定 session、channel、读取种类
     /// (`safe-points`)、分支、head、物理上界与下一页位置;带游标时不再跟随 current,
@@ -103,7 +100,7 @@ impl Session {
                 _ => error,
             }
         })?;
-        let points = points_on_path(&snapshot.records)?;
+        let points = points_on_path(&snapshot)?;
         drop(state);
 
         let position = cursor.as_ref().map_or(0, |bound| bound.next_position);
@@ -142,33 +139,70 @@ impl Session {
 /// 快照里已持久的 point:按所属 node 的祖先 seq 排序,同一 node 上按 pointId 有序。
 ///
 /// 快照 records 已按祖先 seq 集合与物理上界取到每个 id 的唯一版本,所以这里读到的
-/// 就是"当时提交的决定"——不读 session、不重新判定忙闲。point 点名的 node 不在同一
-/// 快照里意味着写入方违反了自己的合同(点在分支路径之外出生),按损坏拒绝而不是
-/// 静默丢点。记录形状仍由 [records/timeline](../records/timeline/README.md) 给出。
-fn points_on_path(records: &BTreeMap<String, Value>) -> Result<Vec<Value>> {
-    let mut seqs: BTreeMap<&str, u64> = BTreeMap::new();
-    for (id, record) in records {
-        if id.starts_with(NODE_PREFIX) {
-            let node_id = record["nodeId"].as_str().ok_or_else(corrupt)?;
-            seqs.insert(node_id, record["seq"].as_u64().ok_or_else(corrupt)?);
-        }
-    }
-    let mut points: Vec<(u64, String, Value)> = Vec::new();
-    for (id, record) in records {
-        if !id.starts_with(POINT_PREFIX) {
-            continue;
-        }
-        let point = timeline::new_point(
-            record["pointId"].as_str().ok_or_else(corrupt)?,
-            record["nodeId"].as_str().ok_or_else(corrupt)?,
-            record["kind"].as_str().ok_or_else(corrupt)?,
-        )
-        .map_err(|_| corrupt())?;
-        let seq = *seqs.get(point.node_id.as_str()).ok_or_else(corrupt)?;
-        points.push((seq, point.point_id.clone(), timeline::point_record(&point)));
+/// 就是"当时提交的决定"——不读 session 的最新日志、不重新判定忙闲。point 点名的
+/// node 不在同一快照里意味着写入方违反了自己的合同,按损坏拒绝而不是静默丢点。
+/// `branchId`/`commitSeq` 也只从这份快照的时间线派生,续页因此不会改口。
+fn points_on_path(snapshot: &HistorySnapshot) -> Result<Vec<Value>> {
+    let index = timeline::checked_timeline(&snapshot.records)?;
+    let mut points = Vec::new();
+    for point in index.points.values() {
+        let node = index.nodes.get(&point.node_id).ok_or_else(corrupt)?;
+        let item = point_item(point, &index, snapshot.branch_id.as_deref())?;
+        points.push((node.seq, point.point_id.clone(), item));
     }
     points.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
-    Ok(points.into_iter().map(|(_, _, record)| record).collect())
+    Ok(points.into_iter().map(|(_, _, item)| item).collect())
+}
+
+/// 一个公开项:已提交 point,加上该 node 在这份固定快照里的事实。
+///
+/// `commitSeq` 是该 node 的 seq,不是页的物理上界。`branchId` 是创建该 node
+/// 时的当前分支,不是查询分支。`requestId` 仍不派生:它要的是与 node 同批的
+/// 业务输入;这里不加字段,也不把这两个值写进持久记录。
+fn point_item(
+    point: &timeline::Point,
+    index: &timeline::TimelineIndex,
+    query_branch: Option<&str>,
+) -> Result<Value> {
+    let node = index.nodes.get(&point.node_id).ok_or_else(corrupt)?;
+    let mut item = timeline::point_record(point);
+    item["commitSeq"] = json!(node.seq);
+    item["branchId"] = match creating_branch(index, node, query_branch)? {
+        Some(branch_id) => json!(branch_id),
+        None => Value::Null,
+    };
+    Ok(item)
+}
+
+/// 该 node 提交时的当前分支。
+///
+/// 候选是 chain 含该 node、且 `createdSeq` 不大于 node.seq 的分支,取
+/// `createdSeq` 最大者。更晚的分叉共享祖先,但 node 写下时它还不存在。
+/// 创建提交互不重复,所以 `createdSeq` 不会并列。已提交的点总有创建分支;
+/// 没有候选时才回退查询分支,那是正常路径走不到的退路。
+fn creating_branch(
+    index: &timeline::TimelineIndex,
+    node: &timeline::Node,
+    query_branch: Option<&str>,
+) -> Result<Option<String>> {
+    let mut chosen: Option<&timeline::Branch> = None;
+    for branch in index.branches.values() {
+        if branch.created_seq > node.seq {
+            continue;
+        }
+        if !timeline::chain(index, &branch.head)?
+            .iter()
+            .any(|node_id| node_id == &node.node_id)
+        {
+            continue;
+        }
+        if chosen.is_none_or(|current| branch.created_seq > current.created_seq) {
+            chosen = Some(branch);
+        }
+    }
+    Ok(chosen
+        .map(|branch| branch.branch_id.clone())
+        .or_else(|| query_branch.map(str::to_owned)))
 }
 
 /// 分页游标:上一页返回的不透明字符串里绑定的那组固定边界。

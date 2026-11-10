@@ -835,15 +835,44 @@ async fn an_orphan_pending_attempt_leaves_the_timeline_foldable() {
         .await;
         if busy {
             let page = session.safe_points(None, None, None).unwrap();
+            let recorded = journal_changes(data_dir.path(), "chat", &session_id);
+            let items = page["items"].as_array().unwrap();
             assert_eq!(
-                page["items"],
-                json!([
-                    {"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"},
-                    {"pointId": "p2", "nodeId": "n2", "kind": "interactive-turn"},
-                    {"pointId": "p3", "nodeId": "n3", "kind": "interactive-turn"}
-                ]),
+                items
+                    .iter()
+                    .map(|item| item["pointId"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["p1", "p2", "p3"],
                 "{name}:busy 只阻 rewind，不隐藏任何已提交合法点"
             );
+            for item in items {
+                let point_id = item["pointId"].as_str().unwrap();
+                let stored = recorded
+                    .iter()
+                    .find(|entry| entry["id"] == format!("point:{point_id}"))
+                    .unwrap()["value"]
+                    .clone();
+                for (key, value) in stored.as_object().unwrap() {
+                    assert_eq!(&item[key], value, "{name}:{point_id} keeps {key}");
+                }
+                let node_id = stored["nodeId"].as_str().unwrap();
+                let node = recorded
+                    .iter()
+                    .find(|entry| entry["id"] == format!("node:{node_id}"))
+                    .unwrap();
+                assert_eq!(
+                    item["commitSeq"], node["value"]["seq"],
+                    "{name}:{point_id} uses the node seq"
+                );
+                assert_ne!(
+                    item["commitSeq"], page["untilCommit"],
+                    "{name}:{point_id} is not the page bound"
+                );
+                assert_eq!(
+                    item["branchId"], "b1",
+                    "{name}:{point_id} stays on its creating branch"
+                );
+            }
             let point_count = page["items"].as_array().unwrap().len();
             let branch_id = page["branch"]["branchId"].as_str().unwrap();
             let head = page["branch"]["head"].as_str().unwrap();

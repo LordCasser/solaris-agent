@@ -212,6 +212,53 @@ fn points(rows: &[Value]) -> Vec<&Value> {
         .collect()
 }
 
+/// 公开项 = 已提交 point，再加该 node 的 seq 与创建它的分支。
+///
+/// 创建分支是 chain 含该 node 且 `createdSeq` 不大于 node.seq 者中 `createdSeq`
+/// 最大的一条，不是页上的查询分支，也不是页的 `untilCommit`。
+fn published_points(rows: &[Value]) -> Vec<Value> {
+    let stored = records(rows);
+    points(rows)
+        .into_iter()
+        .map(|point| {
+            let node_id = point["nodeId"].as_str().unwrap();
+            let seq = stored[&format!("node:{node_id}")]["seq"].as_u64().unwrap();
+            let mut item = point.clone();
+            item["commitSeq"] = json!(seq);
+            item["branchId"] = json!(creating_branch(&stored, node_id, seq));
+            item
+        })
+        .collect()
+}
+
+fn creating_branch(stored: &BTreeMap<String, Value>, node_id: &str, seq: u64) -> String {
+    let mut chosen: Option<(String, u64)> = None;
+    for (id, branch) in stored {
+        let Some(branch_id) = id.strip_prefix("branch:") else {
+            continue;
+        };
+        let created = branch["createdSeq"].as_u64().unwrap();
+        if created > seq || !chain_contains(stored, branch["head"].as_str().unwrap(), node_id) {
+            continue;
+        }
+        if chosen.as_ref().is_none_or(|(_, best)| created > *best) {
+            chosen = Some((branch_id.to_owned(), created));
+        }
+    }
+    chosen.expect("a committed point has a creating branch").0
+}
+
+fn chain_contains(stored: &BTreeMap<String, Value>, head: &str, node_id: &str) -> bool {
+    let mut cursor = Some(head);
+    while let Some(current) = cursor {
+        if current == node_id {
+            return true;
+        }
+        cursor = stored[&format!("node:{current}")]["parent"].as_str();
+    }
+    false
+}
+
 /// 每个真实物理业务批恰好有一个 node,其 parent/head/seq/depth 在同一行闭合。
 fn business_nodes(rows: &[Value]) {
     let mut parent = Value::Null;
@@ -369,16 +416,7 @@ async fn queued_stop_and_recovery_batches_keep_every_seq_without_publishing_an_u
     );
     let busy_rows = rows(directory.path(), "chat", &id);
     let busy_point_count = points(&busy_rows).len();
-    let expected_items: Vec<_> = points(&busy_rows)
-        .iter()
-        .map(|point| {
-            json!({
-                "pointId": point["pointId"],
-                "nodeId": point["nodeId"],
-                "kind": point["kind"]
-            })
-        })
-        .collect();
+    let expected_items = published_points(&busy_rows);
     let current_before_query = records(&busy_rows)["current"].clone();
     let journal_path = directory.path().join("chat").join(format!("{id}.jsonl"));
     let bytes_before_query = std::fs::read(&journal_path).unwrap();
@@ -570,16 +608,7 @@ async fn workflow_points_require_initial_or_explicit_save_after_auxiliary_work_s
     );
     let workflow_busy_rows = rows(directory.path(), "flow", &id);
     let workflow_point_count = points(&workflow_busy_rows).len();
-    let expected_items: Vec<_> = points(&workflow_busy_rows)
-        .iter()
-        .map(|point| {
-            json!({
-                "pointId": point["pointId"],
-                "nodeId": point["nodeId"],
-                "kind": point["kind"]
-            })
-        })
-        .collect();
+    let expected_items = published_points(&workflow_busy_rows);
     let current_before_query = records(&workflow_busy_rows)["current"].clone();
     let journal_path = directory.path().join("flow").join(format!("{id}.jsonl"));
     let bytes_before_query = std::fs::read(&journal_path).unwrap();
