@@ -63,7 +63,7 @@
 - [x] D2 PUT configure:Python(9829511)、TypeScript(46bce90)、Rust(4123946)。
 - [x] D6 loop 首次接纳前停止:Python(3f7f1e3)、TypeScript(117337d)、Rust(64fcc9f)。
 - [x] D9 触发部分 Python:预算与 endpoint overflow 共用一次压缩机会,child/调查同路(47cac91)。
-- [x] D3 接纳冻结选择:Python(998781e)、TypeScript(b310268);Rust 在途。
+- [x] D3 接纳冻结选择:Python(998781e)、TypeScript(b310268)、Rust(d90bed1);空选择不写字段的跨语言一致修正(d060b19/e505a50/8561b6c)。
 - [x] D4 skills 发现/私有快照/按输入选择:Python(df0ce83);TS/Rust 待派。
 - [x] D5 blocked 显式续行:Python(4eb637f);TS/Rust 待派。
 - [x] D8 第一项(委派出生工具上限):Python(0c9cfbb);TS/Rust 待派。
@@ -82,3 +82,8 @@
 - [ ] `streamByteLimit` 可配置:provider/channel 级声明面暴露 SSE 流字节上限(默认 512KB 不变,超限行为不变),补三语言验收与文档;并评估"语义输出量为主 + 物理字节兜底"的双阈值(需先确认三语言流式解析公共边界)。
 - [ ] `watch` 断点续订:重订阅支持从已消费位置(commitSeq 水位)只发增量,或明确"重放 backlog"为合同行为;需先定断点语义,属共同合同改动,三语言同步。
 - [ ] 明确 delta 预览是否计入 32 条通知预算,并在三语言 README 写清计数口径。
+
+## 里程碑 M2(2026-11-10 复验)
+
+- Python 1292/0(1626 subtests)、TypeScript 2207/0、Rust 1148/0、Rust mcp feature 7/0、example HTTP 7/0。
+- 两处回归已定位并修复:Python 空 selection 改写历史字节(d060b19);Rust loop 并发失败为测试时钟隔离缺陷(`tests/loop.rs` 两个用例缺 CLOCK_LOCK,11552ed),非实现回归。
