@@ -217,6 +217,68 @@ class AssemblyFreezeTests(unittest.IsolatedAsyncioTestCase):
         candidate = await ctx.investigate("lookup", "main", "material")
         ctx.finish(candidate)
 
+    async def test_adopted_channel_and_tool_objects_ignore_later_writes(self):
+        calls = {"n": 0}
+
+        def execute(_context):
+            calls["n"] += 1
+            return {"n": calls["n"]}
+
+        parameters = copy.deepcopy(FETCH)
+        tool = define_tool(name="fetch", description="Fetch.",
+                           parameters=parameters, execute=execute)
+        interactive = define_interactive_channel(
+            name="chat", version="1", model="prov/text", instructions="Chat.",
+            tools=["fetch"])
+        workflow = define_workflow_channel(
+            name="flow", version="1",
+            execute={"configurations": {"main": {
+                "model": "prov/text", "instructions": "Probe.",
+                "end": copy.deepcopy(END)}}},
+            initial=lambda content: {}, advance=self._investigate_only,
+            limits={"maxModelCalls": 1})
+        # The workflow may consume only the first result. A following `end`
+        # would complete the interactive turn, so the fetch round comes next.
+        protocol = ScriptProtocol([
+            text_result("no end"),
+            tool_result("fetch", '{"q": "a"}'),
+            text_result("done"),
+        ])
+        self.server = create_agent_server(
+            data_dir=self.data_dir, channels=[workflow, interactive],
+            providers=[copy.deepcopy(PROVIDER)],
+            authorize=lambda _access: True,
+            resolve_credential=lambda _principal, _ref: "secret",
+            protocol=protocol, registered_tools=[tool])
+        workflow.limits["maxModelCalls"] = 99
+        interactive.tools.append("other")
+        tool.parameters["properties"]["q"]["type"] = "number"
+        tool.parameters["properties"]["q"]["enum"].append("z")
+
+        bounded = self.server.create_session(
+            channel="flow", session_id=str(uuid4()), principal=PRINCIPAL)
+        submission = await bounded.submit(request_id="r1", content="{}")
+        self.assertEqual(await submission.wait(),
+                         {"status": "failed", "code": "model-limit"})
+        self.assertEqual(len(protocol.requests), 1)
+
+        session = self.server.create_session(
+            channel="chat", session_id=str(uuid4()), principal=PRINCIPAL)
+        submitted = await session.submit(request_id="r2", content="go")
+        self.assertEqual(await submitted.wait(),
+                         {"status": "completed", "output": "done"})
+        self.assertEqual(calls["n"], 1)
+        payload = protocol.requests[1]["payload"]
+        names = [spec["name"] for spec in payload["tools"]]
+        self.assertIn("fetch", names)
+        self.assertNotIn("other", names)
+        fetch = next(spec for spec in payload["tools"] if spec["name"] == "fetch")
+        self.assertEqual(fetch["parameters"], FETCH)
+
+    @staticmethod
+    async def _investigate_only(_state, ctx):
+        await ctx.investigate("lookup", "main", "material")
+
     async def test_authorize_callback_stays_live(self):
         allowed = {"ok": True}
 

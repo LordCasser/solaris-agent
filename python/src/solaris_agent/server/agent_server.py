@@ -1,14 +1,18 @@
 """In-process runtime assembly: server creation, cold load, recovery, close."""
 
+import copy
 import shutil
 from pathlib import Path
 
 from ..core.conversation import init_changes
 from ..core.tool import mcp as mcp_runtime
 from ..core.tool import registry as tool_registry
-from ..definitions import split_model, validate_provider
+from ..definitions import (GenerationChannel, InteractiveChannel, LoopChannel,
+                           WorkflowChannel, WorkflowConfiguration, split_model,
+                           validate_provider)
+from ..definitions.delegation import Delegation
 from ..definitions.mcp_tool import McpToolSource, convert_face
-from ..definitions.tool import RESERVED_NAMES
+from ..definitions.tool import RESERVED_NAMES, ToolDefinition
 from ..errors import ServiceError
 from ..llm import ChatCompletions
 from ..records import binding as binding_records
@@ -172,6 +176,80 @@ def _container_snapshot(container):
     return container
 
 
+def _adopt_configuration(config):
+    """Copy one configuration and its nested JSON."""
+    end = None if config.end is None else copy.deepcopy(config.end)
+    return WorkflowConfiguration(
+        config.name, config.model, config.instructions,
+        copy.deepcopy(config.sampling), copy.deepcopy(config.tools), end)
+
+
+def _adopt_delegation(delegation):
+    """Copy delegation bounds and each target configuration."""
+    if not isinstance(delegation, Delegation):
+        return delegation
+    targets = {name: _adopt_configuration(config)
+               for name, config in delegation.targets.items()}
+    return Delegation(delegation.max_generation, delegation.max_children,
+                      targets)
+
+
+def _adopt_channel(channel):
+    """Copy one channel declaration without copying its callbacks.
+
+    Nested JSON is deep-copied. `initial`, `advance`, `read_output`, and
+    `progress` stay the host's callables. A non-channel is returned as it
+    is, so the existing assembly checks still report it.
+    """
+    if not isinstance(channel, (GenerationChannel, InteractiveChannel,
+                                WorkflowChannel, LoopChannel)):
+        return channel
+    adopted = copy.copy(channel)
+    adopted.limits = copy.deepcopy(channel.limits)
+    sampling = getattr(channel, "sampling", None)
+    if sampling is not None:
+        adopted.sampling = copy.deepcopy(sampling)
+    tools = getattr(channel, "tools", None)
+    if tools is not None:
+        adopted.tools = copy.deepcopy(tools)
+    execute = getattr(channel, "execute", None)
+    configurations = None
+    if isinstance(execute, dict):
+        configurations = execute.get("configurations")
+    if isinstance(configurations, dict):
+        adopted.execute = {"configurations": {
+            name: _adopt_configuration(config)
+            for name, config in configurations.items()}}
+    delegation = getattr(channel, "delegation", None)
+    if delegation is not None:
+        adopted.delegation = _adopt_delegation(delegation)
+    return adopted
+
+
+def _adopt_channels(channels):
+    """Copy channel declarations inside an already snapshotted list."""
+    if not isinstance(channels, list):
+        return channels
+    return [_adopt_channel(channel) for channel in channels]
+
+
+def _adopt_tool(tool):
+    """Copy one tool declaration; its callbacks stay the host's objects."""
+    if not isinstance(tool, ToolDefinition):
+        return tool
+    return ToolDefinition(
+        tool.name, tool.description, copy.deepcopy(tool.parameters),
+        tool.parse, tool.execute, tool.to_model,
+        copy.deepcopy(tool.sources), tool.replay)
+
+
+def _adopt_tools(tools):
+    """Copy tool declarations inside an already snapshotted list."""
+    if not isinstance(tools, list):
+        return tools
+    return [_adopt_tool(tool) for tool in tools]
+
+
 def create_agent_server(*, data_dir, channels, providers, authorize,
                         resolve_credential, protocol=None,
                         registered_tools=None, mcp_sources=None):
@@ -198,6 +276,8 @@ def create_agent_server(*, data_dir, channels, providers, authorize,
         registered_tools = _container_snapshot(registered_tools)
     if mcp_sources is not None:
         mcp_sources = _container_snapshot(mcp_sources)
+    channels = _adopt_channels(channels)
+    registered_tools = _adopt_tools(registered_tools)
     catalog = {}
     for provider in providers:
         checked = validate_provider(provider)
