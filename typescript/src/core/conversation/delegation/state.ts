@@ -88,7 +88,7 @@ export type DelegationPort = ObservationPort & {
   trackTool(callRef: string): () => void;
   readonly channel: InteractiveChannel | WorkflowChannel | LoopChannel;
   readonly protocol: ProviderProtocol;
-  readonly registry: ReadonlyMap<string, ToolDefinition>;
+  registry: ReadonlyMap<string, ToolDefinition>;
   readonly journalPath: string;
   readonly records: ReadonlyMap<string, unknown>;
   /** The interactive main conversation; a workflow session has none. */
@@ -141,7 +141,7 @@ export function inboxKey(messageId: string): string {
 export class DelegationState {
   readonly maxGeneration: number;
   readonly maxChildren: number;
-  readonly targets: ReadonlyMap<string, WorkflowBinding>;
+  targets: ReadonlyMap<string, WorkflowBinding>;
   readonly children = new Map<string, Child>();
   readonly inbox = new Map<string, InboxRecord>();
   /** Registered wakeups; a notification only wakes, facts decide. */
@@ -154,6 +154,15 @@ export class DelegationState {
     this.maxGeneration = declaration.maxGeneration;
     this.maxChildren = declaration.maxChildren;
     this.targets = targets;
+  }
+
+  /** Point future child creates at the refreshed targets and registry.
+
+      Children already constructed keep the binding and definitions they
+      captured. `port` itself stays; only the registry it reads is replaced. */
+  replaceFace(targets: ReadonlyMap<string, WorkflowBinding>, registry: ReadonlyMap<string, ToolDefinition>): void {
+    this.targets = targets;
+    this.port.registry = registry;
   }
 
   /** Bind the session's single commit boundary once the session state exists. */

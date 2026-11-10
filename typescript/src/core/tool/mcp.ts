@@ -1,0 +1,169 @@
+/** MCP client runtime: the optional-dependency boundary of the stdio transport.
+
+    Every `@modelcontextprotocol/sdk` import lives inside these functions, so
+    loading the package or assembling a local tool never touches the optional
+    peer. `connect` is the host's explicit pre-assembly connection (stdio
+    client → handshake → paginated tools/list). Transport failures surface in
+    the `invalid-channel` family and a failed attempt always closes what it
+    opened. Tests replace `mcpRuntime.stdioTransport` with an in-process
+    transport; the production transport is always stdio. */
+import { createRequire } from 'node:module';
+import { ServiceError } from '../../errors/serviceError.js';
+import { isJsonObject } from '../../util/json.js';
+
+const require = createRequire(import.meta.url);
+
+/** Install hint for the optional peer. The local tool path does not need it. */
+export const MCP_INSTALL = 'npm install @modelcontextprotocol/sdk';
+
+/** One tool object as listed by the server; conversion reads it by shape. */
+export type McpToolListing = Record<string, unknown>;
+
+/** The declaration fields the runtime needs. The source type lives next door. */
+export type McpDeclaredSource = {
+  readonly command: readonly string[];
+  readonly env: Readonly<Record<string, string>> | null;
+};
+
+/** The client operations conversion and refresh use. SDK types stay out of this signature. */
+export type McpClient = {
+  close(): Promise<void>;
+  listTools(params?: { cursor?: string }): Promise<unknown>;
+  callTool(params: { name: string; arguments?: Record<string, unknown> }): Promise<unknown>;
+};
+
+/** One live MCP client session and the tool list it answered with. */
+export class McpConnection {
+  readonly source: McpDeclaredSource;
+  readonly serverId: string;
+  readonly client: McpClient;
+  tools: McpToolListing[];
+  private closed = false;
+
+  constructor(source: McpDeclaredSource, serverId: string, client: McpClient, tools: McpToolListing[]) {
+    this.source = source;
+    this.serverId = serverId;
+    this.client = client;
+    this.tools = tools;
+  }
+
+  /** Close the client session. A second call, including after a failed open, is a no-op. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      await this.client.close();
+    } catch {
+      // The process or pipe may already be gone; the session is still closed.
+    }
+  }
+}
+
+/** Refuse with an explicit install hint when the optional peer cannot be resolved. */
+function requireInstalled(): void {
+  try {
+    require.resolve('@modelcontextprotocol/sdk/client/index.js');
+  } catch (error) {
+    const code = isJsonObject(error) ? error.code : undefined;
+    if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND') {
+      throw new ServiceError('unsupported-capability', 400, { capability: 'mcp', install: MCP_INSTALL });
+    }
+    throw error;
+  }
+}
+
+/** Spawn the declared command. Called only after `requireMcp` has passed. */
+async function openStdio(source: McpDeclaredSource): Promise<unknown> {
+  const imported = await import('@modelcontextprotocol/sdk/client/stdio.js');
+  return new imported.StdioClientTransport({
+    command: source.command[0] ?? '',
+    args: [...source.command.slice(1)],
+    ...(source.env === null ? {} : { env: { ...source.env } }),
+  });
+}
+
+/** Replaceable seams. Tests substitute the transport; production code calls these.
+
+    `stdioTransport` returns the SDK transport (or a test double). The value
+    stays `unknown` here so this module's signature does not name the SDK. */
+export const mcpRuntime = {
+  requireMcp(): void {
+    requireInstalled();
+  },
+  stdioTransport(source: McpDeclaredSource): Promise<unknown> {
+    return openStdio(source);
+  },
+};
+
+/** Page through the whole tools/list result set. An empty cursor ends the loop. */
+async function listAllTools(client: McpClient): Promise<McpToolListing[]> {
+  const tools: McpToolListing[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await client.listTools(cursor === undefined ? undefined : { cursor });
+    if (!isJsonObject(page) || !Array.isArray(page.tools)) throw new Error('tools/list returned no tool list');
+    for (const tool of page.tools) {
+      if (!isJsonObject(tool)) throw new Error('tools/list returned a non-object tool');
+      tools.push(tool);
+    }
+    const next = page.nextCursor;
+    if (typeof next !== 'string' || next.length === 0) return tools;
+    cursor = next;
+  }
+}
+
+/** Adapt one constructed SDK client to the small surface this package stores.
+
+    The transport is an SDK transport at runtime — stdio, or the in-memory
+    double the tests pass through the same seam. The cast keeps that value
+    assignable without putting the SDK's transport type on this module's
+    public signature. */
+function adaptClient(client: {
+  close(): Promise<void>;
+  listTools(params?: { cursor?: string }): Promise<unknown>;
+  callTool(params: { name: string; arguments?: Record<string, unknown> }): Promise<unknown>;
+}): McpClient {
+  return {
+    close: () => client.close(),
+    listTools: params => client.listTools(params),
+    callTool: params => client.callTool(params),
+  };
+}
+
+/** Connect one declared source over stdio and list its tools.
+
+    Any transport, handshake or listing failure becomes an `invalid-channel`
+    error naming the declared launch command. The client is closed before
+    the error leaves, so the caller can store nothing. A missing peer is
+    `unsupported-capability` and is not wrapped. */
+export async function connect(source: McpDeclaredSource): Promise<McpConnection> {
+  mcpRuntime.requireMcp();
+  const serverId = source.command.join(' ');
+  let opened: { close(): Promise<void> } | undefined;
+  try {
+    const transport = await mcpRuntime.stdioTransport(source);
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const sdk = new Client({ name: 'solaris-agent', version: '0.1.0' });
+    opened = sdk;
+    // The seam transport is the SDK transport (stdio, or the in-memory test double).
+    await sdk.connect(transport as Parameters<typeof sdk.connect>[0]);
+    const client = adaptClient(sdk);
+    const tools = await listAllTools(client);
+    return new McpConnection(source, serverId, client, tools);
+  } catch (error) {
+    if (opened !== undefined) {
+      try {
+        await opened.close();
+      } catch {
+        // The failed open already owns the outcome; closing is best-effort.
+      }
+    }
+    if (error instanceof ServiceError) throw error;
+    const name = error instanceof Error ? error.name : 'Error';
+    const message = error instanceof Error ? error.message : String(error);
+    throw new ServiceError('invalid-channel', 400, {
+      toolSource: serverId,
+      reason: `${name}: ${message}`,
+    });
+  }
+}

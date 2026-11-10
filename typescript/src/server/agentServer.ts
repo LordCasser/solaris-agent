@@ -9,6 +9,9 @@ import type { LoopChannel } from '../definitions/loopChannel.js';
 import type { DelegationBinding } from '../definitions/delegation.js';
 import { splitModel, validateProvider } from '../definitions/provider.js';
 import type { ToolDefinition } from '../definitions/tool.js';
+import { convertFace, McpToolSource } from '../definitions/mcpTool.js';
+import { connect as connectMcp } from '../core/tool/mcp.js';
+import type { McpConnection } from '../core/tool/mcp.js';
 import type { SessionView } from '../core/surface/views.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { chatCompletions } from '../llm/protocol.js';
@@ -32,6 +35,8 @@ export type AgentServerOptions = {
   channels: readonly Channel[];
   providers: readonly Provider[];
   registeredTools?: readonly ToolDefinition[];
+  /** MCP sources the host already connected. Assembly does not connect. */
+  mcpSources?: readonly McpToolSource[];
   authorize: Authorize;
   resolveCredential: ResolveCredential;
   protocol?: ProviderProtocol;
@@ -58,10 +63,14 @@ type Binding = {
   availableHash: string;
 };
 
+type McpFace = { connection: McpConnection; face: readonly ToolDefinition[] };
+
 type ServerOptions = {
   dataDir: string;
   bindings: Map<string, Binding>;
   registry: ReadonlyMap<string, ToolDefinition>;
+  localTools: readonly ToolDefinition[];
+  mcp: Map<McpToolSource, McpFace>;
   authorize: Authorize;
   resolveCredential: ResolveCredential;
   protocol: ProviderProtocol;
@@ -114,8 +123,70 @@ function binding(catalog: Map<string, Provider>, registry: ReadonlyMap<string, T
 }
 
 /** The deployed implementation identity of one channel's resolved declaration. */
-function availableHashOf(channel: Channel, provider: Provider, model: ProviderModel, configurations: ReadonlyMap<string, WorkflowBinding>, delegation: DelegationBinding | undefined): string {
-  return implementationHash(implementationDescriptor(channel, provider, model, configurations, delegation));
+function availableHashOf(channel: Channel, provider: Provider, model: ProviderModel, configurations: ReadonlyMap<string, WorkflowBinding>, delegation: DelegationBinding | undefined, interactiveTools?: readonly string[]): string {
+  return implementationHash(implementationDescriptor(channel, provider, model, configurations, delegation, interactiveTools));
+}
+
+/** Declared names that the registry still holds, in declaration order. */
+function resolveDeclared(names: readonly string[], registry: ReadonlyMap<string, ToolDefinition>): ToolDefinition[] {
+  const tools: ToolDefinition[] = [];
+  for (const name of names) {
+    const tool = registry.get(name);
+    if (tool !== undefined) tools.push(tool);
+  }
+  return tools;
+}
+
+/** One channel's binding re-resolved after an MCP refresh.
+
+    Resolution is the declared names ∩ the new registry. A tool its source
+    no longer lists drops out of the face instead of refusing the refresh.
+    The implementation identity is recomputed from that face: a name change
+    moves the hash, a schema-only change does not. */
+function refreshedBinding(binding: Binding, registry: ReadonlyMap<string, ToolDefinition>): Binding {
+  const configurations = new Map<string, WorkflowBinding>();
+  for (const [name, face] of binding.configurations) {
+    configurations.set(name, { ...face, tools: resolveDeclared(face.configuration.tools, registry) });
+  }
+  let delegation = binding.delegation;
+  if (delegation !== undefined) {
+    const targets = new Map<string, WorkflowBinding>();
+    for (const [name, face] of delegation.targets) {
+      targets.set(name, { ...face, tools: resolveDeclared(face.configuration.tools, registry) });
+    }
+    delegation = { maxGeneration: delegation.maxGeneration, maxChildren: delegation.maxChildren, targets };
+  }
+  const interactiveTools = binding.channel.kind === 'interactive'
+    ? binding.channel.tools.filter(name => registry.has(name))
+    : undefined;
+  return {
+    channel: binding.channel,
+    provider: binding.provider,
+    model: binding.model,
+    configurations,
+    delegation,
+    availableHash: availableHashOf(binding.channel, binding.provider, binding.model, configurations, delegation, interactiveTools),
+  };
+}
+
+/** Convert each already-connected MCP source. Assembly does not connect.
+
+    An unconnected source or a non-source refuses before any session exists.
+    Nothing here opens or closes a connection. */
+function mcpRegistration(sources: readonly McpToolSource[]): Map<McpToolSource, McpFace> {
+  const registered = new Map<McpToolSource, McpFace>();
+  for (const source of sources) {
+    if (!(source instanceof McpToolSource)) throw new ServiceError('invalid-tool');
+    const connection = source.connection;
+    if (connection === null) {
+      throw new ServiceError('invalid-channel', 400, {
+        toolSource: source.command.join(' '),
+        reason: 'mcp-source-not-connected',
+      });
+    }
+    registered.set(source, { connection, face: convertFace(connection, source) });
+  }
+  return registered;
 }
 
 /** Resolve one frozen conversation configuration to its runtime binding. */
@@ -257,8 +328,11 @@ export class AgentServer {
   readonly authorize: Authorize;
   readonly resolveCredential: ResolveCredential;
   readonly protocol: ProviderProtocol;
-  readonly registry: ReadonlyMap<string, ToolDefinition>;
+  /** The merged local and MCP registration. Refresh replaces the map. */
+  registry: ReadonlyMap<string, ToolDefinition>;
   private readonly bindings: Map<string, Binding>;
+  private readonly localTools: readonly ToolDefinition[];
+  private readonly mcp: Map<McpToolSource, McpFace>;
   private readonly lock: VolumeLock;
   private readonly sessions = new Map<string, Session>();
   private closed = false;
@@ -270,6 +344,8 @@ export class AgentServer {
     this.resolveCredential = options.resolveCredential;
     this.protocol = options.protocol;
     this.registry = options.registry;
+    this.localTools = options.localTools;
+    this.mcp = options.mcp;
     this.lock = new VolumeLock(options.dataDir);
   }
 
@@ -531,6 +607,60 @@ export class AgentServer {
     for (const session of this.sessions.values()) session.recover();
   }
 
+  /** Reconnect one declared MCP source and replace its registered face.
+
+      Reconnects, re-lists and re-converts, then rebuilds the registration:
+      this source's new definitions replace its old ones, every other source
+      and the local tools stay, and each channel, workflow configuration and
+      delegation target re-resolves as its declared names ∩ the new registry.
+      The candidate registry and bindings validate before anything is swapped.
+      A failure keeps the old face, closes the new connection and throws.
+      The previous connection closes only after the swap. A turn already
+      driving keeps the face it captured at its start; the next turn of a
+      live session reads the new face. Returns the sorted name diff. */
+  async refreshMcpTools(source: McpToolSource): Promise<{ added: string[]; removed: string[] }> {
+    if (this.closed) throw new ServiceError('server-closed', 503);
+    if (!(source instanceof McpToolSource)) throw new ServiceError('invalid-tool');
+    const current = this.mcp.get(source);
+    if (current === undefined) throw new ServiceError('invalid-channel', 400, { reason: 'unknown-mcp-source' });
+    const connection = await connectMcp(source);
+    let face: readonly ToolDefinition[];
+    let registry: ReadonlyMap<string, ToolDefinition>;
+    let bindings: Map<string, Binding>;
+    try {
+      face = convertFace(connection, source);
+      const candidate = [...this.localTools];
+      for (const [key, existing] of this.mcp) candidate.push(...(key === source ? face : existing.face));
+      registry = buildRegistry(candidate);
+      bindings = new Map<string, Binding>();
+      for (const [name, binding] of this.bindings) bindings.set(name, refreshedBinding(binding, registry));
+    } catch (error) {
+      await connection.close();
+      throw error;
+    }
+    this.registry = registry;
+    for (const [name, binding] of bindings) this.bindings.set(name, binding);
+    this.mcp.set(source, { connection, face });
+    source.store(connection);
+    this.refreshSessions();
+    await current.connection.close();
+    const oldNames = new Set(current.face.map(tool => tool.name));
+    const newNames = new Set(face.map(tool => tool.name));
+    return {
+      added: [...newNames].filter(name => !oldNames.has(name)).sort(),
+      removed: [...oldNames].filter(name => !newNames.has(name)).sort(),
+    };
+  }
+
+  /** Move live sessions onto the refreshed faces. In-flight captures stay put. */
+  private refreshSessions(): void {
+    for (const session of this.sessions.values()) {
+      const binding = this.bindings.get(session.channel.name);
+      if (binding === undefined) continue;
+      session.adoptRegistration(this.registry, binding.configurations, binding.availableHash, binding.delegation?.targets);
+    }
+  }
+
   /** Settle in-flight work, close every journal, then release the volume lock.
 
       Every started attempt is cancelled and awaited before its journal closes;
@@ -550,6 +680,14 @@ export class AgentServer {
       }
       this.sessions.clear();
     } finally {
+      for (const { connection } of this.mcp.values()) {
+        try {
+          await connection.close();
+        } catch (error) {
+          if (failure === null) failure = error;
+        }
+      }
+      this.mcp.clear();
       this.closed = true;
       this.lock.close();
     }
@@ -637,7 +775,9 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     if (catalog.has(checked.id)) throw new ServiceError('invalid-provider-id');
     catalog.set(checked.id, checked);
   }
-  const registry = buildRegistry(options.registeredTools ?? []);
+  const localTools = options.registeredTools === undefined ? [] : [...options.registeredTools];
+  const mcp = mcpRegistration(options.mcpSources === undefined ? [] : [...options.mcpSources]);
+  const registry = buildRegistry([...localTools, ...[...mcp.values()].flatMap(entry => [...entry.face])]);
   const bindings = new Map<string, Binding>();
   for (const channel of options.channels) {
     if (bindings.has(channel.name)) throw new ServiceError('invalid-channel-id');
@@ -649,6 +789,8 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     dataDir: options.dataDir,
     bindings,
     registry,
+    localTools,
+    mcp,
     authorize: options.authorize,
     resolveCredential: options.resolveCredential,
     protocol: options.protocol ?? chatCompletions,

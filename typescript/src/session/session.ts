@@ -368,9 +368,10 @@ export class Session {
   readonly model: ProviderModel;
   readonly journal: Journal;
   readonly protocol: ProviderProtocol;
-  readonly tools: ReadonlyMap<string, ToolDefinition>;
+  /** The server registry. Refresh replaces the map; a driving turn keeps the copy it captured. */
+  tools: ReadonlyMap<string, ToolDefinition>;
   /** Every configured conversation of this session, by configuration name. */
-  readonly configurations: ReadonlyMap<string, WorkflowBinding>;
+  configurations: ReadonlyMap<string, WorkflowBinding>;
   readonly authorize: Authorize;
   readonly resolveCredential: ResolveCredential;
   readonly principal: unknown;
@@ -379,8 +380,10 @@ export class Session {
 
       A fresh session is born bound to it (the init batch persists the first
       binding snapshot); restore replaces the bound hash with the persisted
-      record's value — or null for journals written before bindings. */
-  readonly availableHash: string;
+      record's value — or null for journals written before bindings. Refresh
+      recomputes the presented hash; the bound hash stays until an explicit
+      rebind. */
+  availableHash: string;
   /** The binding the session recorded; null keeps its original reopen behaviour. */
   boundHash: string | null;
   readonly submissions = new Map<string, Submission>();
@@ -638,6 +641,21 @@ export class Session {
     if (decision === true) return;
     if (decision === false) throw new ServiceError('forbidden', 403);
     throw new ServiceError('authorization-unavailable', 503);
+  }
+
+  /** Move this live session onto a refreshed registration.
+
+      The maps are replaced, not mutated, so a turn or investigation that
+      already captured its definitions keeps that object. The next turn,
+      investigation or delegated child reads these fields. The bound hash
+      stays — accepting the new identity is still an explicit rebind. */
+  adoptRegistration(registry: ReadonlyMap<string, ToolDefinition>, configurations: ReadonlyMap<string, WorkflowBinding>, availableHash: string, targets: ReadonlyMap<string, WorkflowBinding> | undefined): void {
+    this.tools = registry;
+    this.configurations = configurations;
+    this.availableHash = availableHash;
+    if (targets !== undefined) this.delegation?.replaceFace(targets, registry);
+    this.workflow?.replaceConfigurations(configurations);
+    this.interactive?.rebindTools();
   }
 
   /** The declared material sources of one tool name, across the session surface.

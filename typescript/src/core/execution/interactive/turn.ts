@@ -11,6 +11,7 @@ import { CONVERSATION_KEY } from '../../conversation/conversation.js';
 import { runToolBatch } from '../../tool/batch.js';
 import { countTurnCalls } from '../../tool/records.js';
 import type { BatchOutcome, ToolChain } from '../../tool/batch.js';
+import type { ToolDefinition } from '../../../definitions/tool.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import type { ObservationPort } from '../../model/observation.js';
@@ -65,12 +66,12 @@ type Round = { frozen: FrozenAnswer; recheck(): void };
     the main conversation under the turn this input started. The returned
     `recheck` re-authorizes the same frozen History once more right before the
     attempt exists (design-f12 D4). */
-function freeze(context: TurnContext, signal: AbortSignal): Round | null | Promise<Round | null> {
+function freeze(context: TurnContext, signal: AbortSignal, tools: readonly ModelTool[]): Round | null | Promise<Round | null> {
   const history = context.readContext();
   if (context.settled() || signal.aborted) return null;
   const messages = buildInteractiveMessages(history.messages);
   const attribution = requestAttribution('interactive', 'answer', context.requestId, { key: CONVERSATION_KEY, turnId: context.turnId });
-  const frozen = buildRequest(context.channel, context.model, messages, attribution, context.tools.length > 0 ? context.tools : undefined);
+  const frozen = buildRequest(context.channel, context.model, messages, attribution, tools.length > 0 ? tools : undefined);
   frozen.record.historySource = structuredClone(history.historySource);
   if (context.settled() || signal.aborted) return null;
   context.persistRequest(frozen.ref, frozen.record);
@@ -152,8 +153,12 @@ async function send(context: TurnContext, signal: AbortSignal, round: Round): Pr
   });
 }
 
-/** Run one received tool-call batch through the tool chain. */
-async function runTools(context: TurnContext, signal: AbortSignal, result: DispatchResult): Promise<BatchOutcome | null> {
+/** Run one received tool-call batch through the tool chain.
+
+    `face` is the registration map captured at the start of the turn. A
+    refresh that replaces the session's definitions must not re-parameterize
+    a batch this turn already started. */
+async function runTools(context: TurnContext, signal: AbortSignal, result: DispatchResult, face: ReadonlyMap<string, ToolDefinition> | undefined): Promise<BatchOutcome | null> {
   const chain = context.toolChain;
   const calls = result.toolCalls ?? [];
   if (chain === null) {
@@ -162,7 +167,7 @@ async function runTools(context: TurnContext, signal: AbortSignal, result: Dispa
     context.settle({ status: 'failed', code: 'unexpected-tool-call' });
     return null;
   }
-  return await runToolBatch(chain, signal, calls, countTurnCalls(chain.records, chain.turnId), result);
+  return await runToolBatch(chain, signal, calls, countTurnCalls(chain.records, chain.turnId), result, face);
 }
 
 /** Drive one started turn of the main conversation to its persisted outcome.
@@ -170,12 +175,18 @@ async function runTools(context: TurnContext, signal: AbortSignal, result: Dispa
     Each round authorizes `execute` at its own dispatch, so a refusal that
     never reached a call is the round's dispatch failure with no attempt
     record; there is no separate turn-level authorization ahead of the first
-    round's History read (design-f12 D4 mirrors the shared round order). */
+    round's History read (design-f12 D4 mirrors the shared round order).
+
+    Tool schemas and the dispatch face are captured once before the first
+    round. A later MCP refresh updates the session for the next turn and
+    cannot re-parameterize this turn. */
 export async function runTurn(context: TurnContext, signal: AbortSignal): Promise<void> {
+  const tools = context.tools;
+  const face = context.toolChain?.definitions;
   while (true) {
     const boundary = context.beforeRound?.();
     if (boundary instanceof Promise) await boundary;
-    const prepared = freeze(context, signal);
+    const prepared = freeze(context, signal, tools);
     const round = prepared instanceof Promise ? await prepared : prepared;
     if (round === null) return;
     const result = await send(context, signal, round);
@@ -184,7 +195,7 @@ export async function runTurn(context: TurnContext, signal: AbortSignal): Promis
       if (await accept(context, result)) return;
       continue;
     }
-    const outcome = await runTools(context, signal, result);
+    const outcome = await runTools(context, signal, result, face);
     if (outcome === null || outcome.done) return;
   }
 }

@@ -165,6 +165,13 @@ export class InteractiveSession {
   active: string | null = null;
   /** A restored running turn, by turn id; only an explicit recover() finalizes it. */
   private unfinished: string | null = null;
+  /** The model-visible schema list; empty keeps the F4 no-tool contract.
+
+      Replaced wholesale by `rebindTools`. A turn already driving captured
+      the previous array and does not read this field again. */
+  tools: readonly ModelTool[] = [];
+  /** The effective tool set of a tool-enabled conversation; null when disabled. */
+  private definitions: ReadonlyMap<string, ToolDefinition> | null = null;
 
   constructor(readonly session: Session, readonly channel: InteractiveChannel) {
     const delegation = session.delegation;
@@ -178,10 +185,18 @@ export class InteractiveSession {
     delegation?.bindBoundary(changes => this.commit(changes));
   }
 
-  /** The model-visible schema list; empty keeps the F4 no-tool contract. */
-  readonly tools: readonly ModelTool[] = [];
-  /** The effective tool set of a tool-enabled conversation; null when disabled. */
-  private readonly definitions: ReadonlyMap<string, ToolDefinition> | null = null;
+  /** Rebuild the effective face from the session registry after an MCP refresh.
+
+      System tools and the delegation offer stay. A name the registry no
+      longer holds drops out; the next turn's context reads the new maps. */
+  rebindTools(): void {
+    const delegation = this.session.delegation;
+    if (this.channel.tools.length === 0 && delegation === null) return;
+    const effective = effectiveTools(this.channel.tools, this.session.tools);
+    if (delegation !== null) for (const tool of offer(delegation.maxGeneration, 0)) effective.set(tool.name, tool);
+    this.definitions = effective;
+    this.tools = modelTools(effective);
+  }
 
   /** Rebuild this state from the replayed records; a restored running turn awaits recover(). */
   reopen(): void {

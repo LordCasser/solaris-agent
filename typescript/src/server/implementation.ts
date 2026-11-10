@@ -76,6 +76,7 @@ export function implementationDescriptor(
   model: ProviderModel,
   configurations: ReadonlyMap<string, WorkflowBinding>,
   delegation: DelegationBinding | undefined,
+  resolvedInteractiveTools?: readonly string[],
 ): Record<string, unknown> {
   if (channel.kind === 'generation' || channel.kind === 'interactive') {
     const descriptor: Record<string, unknown> = {
@@ -86,7 +87,10 @@ export function implementationDescriptor(
       limits: recoveryLimits(channel.limits),
     };
     if (channel.kind === 'interactive') {
-      descriptor.tools = [...channel.tools].sort();
+      // Assembly hashes the declared names (every one resolved). A refresh
+      // passes the names still in the registry: a dropped name moves the
+      // hash, a schema-only change does not.
+      descriptor.tools = [...(resolvedInteractiveTools ?? channel.tools)].sort();
       descriptor.delegation = delegationDescriptor(delegation);
     }
     return descriptor;

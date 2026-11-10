@@ -179,20 +179,34 @@ const PASSTHROUGH: readonly string[] = [
   'cancelled',
 ];
 
-/** Execute a model batch under its frozen channel limit and original owner. */
-export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], used: number, response?: ToolBatchResponse): Promise<BatchOutcome> {
+/** Execute a model batch under its frozen channel limit and original owner.
+
+    `face`, when passed, is the dispatch map captured for this batch. Otherwise
+    the chain's own map is used. Getters on the chain (the live deadline) stay
+    in place: only `definitions` is overlaid, so the batch does not observe a
+    registration replaced after the capture. */
+function chainWithFace(chain: ToolChain, face: ReadonlyMap<string, ToolDefinition> | undefined): ToolChain {
+  if (face === undefined) return chain;
+  const pinned: ToolChain = { ...chain, definitions: face };
+  const deadline = Object.getOwnPropertyDescriptor(chain, 'deadlineAt');
+  if (deadline?.get !== undefined) Object.defineProperty(pinned, 'deadlineAt', deadline);
+  return pinned;
+}
+
+export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], used: number, response?: ToolBatchResponse, face?: ReadonlyMap<string, ToolDefinition>): Promise<BatchOutcome> {
+  const pinned = chainWithFace(chain, face);
   const total = used + calls.length;
-  if (chain.maxToolCalls !== undefined && total > chain.maxToolCalls) {
-    chain.settle({ status: 'failed', code: 'tool-limit' });
+  if (pinned.maxToolCalls !== undefined && total > pinned.maxToolCalls) {
+    pinned.settle({ status: 'failed', code: 'tool-limit' });
     return { done: true, used };
   }
-  chain.qualify?.();
-  const batch = begin(chain, calls, response);
-  chain.qualify?.();
+  pinned.qualify?.();
+  const batch = begin(pinned, calls, response);
+  pinned.qualify?.();
   try {
-    return await driveBatch(chain, signal, calls, batch, total);
+    return await driveBatch(pinned, signal, calls, batch, total);
   } finally {
-    if (chain.dispatchOpen?.() === false) chain.cleanup?.(batch.cleanup);
+    if (pinned.dispatchOpen?.() === false) pinned.cleanup?.(batch.cleanup);
   }
 }
 

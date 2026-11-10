@@ -5,6 +5,7 @@ export { defineInteractiveChannel } from './definitions/interactiveChannel.js';
 export { defineLoopChannel } from './definitions/loopChannel.js';
 export { defineWorkflowChannel } from './definitions/workflowChannel.js';
 export { defineTool } from './definitions/tool.js';
+export { defineMcpTools, McpToolSource } from './definitions/mcpTool.js';
 export { WorkflowContext } from './core/execution/workflow/context.js';
 export { ServiceError } from './errors/serviceError.js';
 export { ModelError } from './errors/modelError.js';

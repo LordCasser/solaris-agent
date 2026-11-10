@@ -110,9 +110,20 @@ export class WorkflowSession implements WorkflowPort {
   private readonly carriers = new Map<string, Investigation>();
   private submission: Submission | null = null;
 
-  constructor(readonly session: Session, readonly channel: RoundChannel, readonly configurations: ReadonlyMap<string, WorkflowBinding>) {
+  configurations: ReadonlyMap<string, WorkflowBinding>;
+
+  constructor(readonly session: Session, readonly channel: RoundChannel, configurations: ReadonlyMap<string, WorkflowBinding>) {
+    this.configurations = configurations;
     // A delegating channel drives its children through this same boundary.
     this.session.delegation?.bindBoundary(changes => this.append(changes));
+  }
+
+  /** Replace the configuration table after an MCP refresh.
+
+      Investigations already running keep the binding they captured. The
+      next `binding()` lookup reads this map. */
+  replaceConfigurations(configurations: ReadonlyMap<string, WorkflowBinding>): void {
+    this.configurations = configurations;
   }
 
   /** The session's delegation tree; null keeps the F6 semantics. */

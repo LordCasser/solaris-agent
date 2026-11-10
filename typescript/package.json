@@ -16,7 +16,16 @@
     "check": "tsc --noEmit",
     "test": "npm run build && node --test dist/test/*.test.js"
   },
+  "peerDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2"
+  },
+  "peerDependenciesMeta": {
+    "@modelcontextprotocol/sdk": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@types/node": "24.19.2",
     "typescript": "^5"
   }
