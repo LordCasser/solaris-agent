@@ -33,8 +33,9 @@ pub(crate) fn authorize(
 /// 构造一次调用的执行上下文:纯事实,不是扩展点。
 ///
 /// `conversationId` 是本次调用真正所属的对话:interactive 是主 conversation,
-/// workflow 调查是它自己的隔离 conversation。期限与停止信号由执行层闭包
-/// 持有,不经此对象暴露。
+/// workflow 调查是它自己的隔离 conversation。`configurationKey`、`generation`
+/// 与 `parentConversationId` 从该对话记录读取,不替代当前授权,也不另存字段。
+/// 期限与停止信号由执行层闭包持有,不经此对象暴露。
 pub(crate) fn tool_context(
     session: &Session,
     target: Target<'_>,
@@ -43,6 +44,7 @@ pub(crate) fn tool_context(
     call: &Value,
     prepared: &Value,
 ) -> Value {
+    let (configuration_key, generation, parent_conversation_id) = execution_place(session, target);
     json!({
         "callRef": call["callRef"],
         "name": call["name"],
@@ -53,5 +55,44 @@ pub(crate) fn tool_context(
         "turnId": turn,
         "requestId": record["requestId"],
         "principal": session.principal(),
+        "configurationKey": configuration_key,
+        "generation": generation,
+        "parentConversationId": parent_conversation_id,
     })
+}
+
+/// 当前目标对话的配置选择与归属。
+///
+/// 调查记录的 `configuration` 优先;委派 child 没有该字段时用 `target`。
+/// 没有 parent 的根代数是 0,child 取记录上的真实代数,父 id 取 parent。
+fn execution_place(session: &Session, target: Target<'_>) -> (Value, u64, Value) {
+    let conversation = session.lock().conversation_of(target).cloned();
+    let Some(conversation) = conversation else {
+        return (Value::Null, 0, Value::Null);
+    };
+    let parent = conversation
+        .get("parent")
+        .filter(|parent| !parent.is_null());
+    let configuration_key = string_field(&conversation, "configuration")
+        .or_else(|| string_field(&conversation, "target"))
+        .map(|name| Value::String(name.to_owned()))
+        .unwrap_or(Value::Null);
+    let generation = if parent.is_none() {
+        0
+    } else {
+        conversation
+            .get("generation")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let parent_conversation_id = parent
+        .filter(|parent| parent.is_object())
+        .and_then(|parent| string_field(parent, "conversationId"))
+        .map(|id| Value::String(id.to_owned()))
+        .unwrap_or(Value::Null);
+    (configuration_key, generation, parent_conversation_id)
+}
+
+fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
 }

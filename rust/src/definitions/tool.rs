@@ -21,6 +21,8 @@ pub const RESERVED_TOOL_NAMES: [&str; 6] = [
 pub type Parse = Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>;
 /// `execute` 回调:收一份纯事实 ToolContext,返回原始证据值或带 code 的失败。
 ///
+/// ToolContext 另含 configurationKey、generation 与 parentConversationId(根为 null);这些事实不替代当前授权。
+///
 /// 返回装箱 future:宿主既可以同步返回,也可以在其中等待真实 I/O。
 pub type Execute = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
 /// `to_model` 回调:从证据副本派生模型可见文本;失败即 `invalid-tool-projection`。
