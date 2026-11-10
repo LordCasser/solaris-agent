@@ -129,6 +129,16 @@ export type CancelScope = 'current-turn' | 'session';
 export type QueueChoice = 'discard' | 'preserve';
 export type CancelOptions = { scope?: CancelScope; queue?: QueueChoice; branchId?: string };
 
+/** Receipt of a session-scoped loop stop that precedes the first round.
+
+    No round was cancelled, so this is not an input result: the session
+    itself is stopped and the caller can see that the cancel was accepted. */
+export type SessionStopReceipt = {
+  sessionId: string;
+  status: 'stopped';
+  cancelRequested: true;
+};
+
 /** What produced a turn's terminal, which bounds how far the saved decision reaches.
 
     `judged` is the terminal the turn reached on its own — a failure, a
@@ -1109,7 +1119,7 @@ export class Session {
       before authorization, then recheck it at the original stop append. A
       closed exact turn may return its original receipt on a frozen branch;
       every mutable target stays bound to the captured current branch. */
-  async cancel(turnId?: string, options: CancelOptions = {}): Promise<SubmissionResult> {
+  async cancel(turnId?: string, options: CancelOptions = {}): Promise<SubmissionResult | SessionStopReceipt> {
     const { scope, queue } = cancelChoices(this.channel.kind, options);
     const branchId = captureControlBranch(this.channel.kind, this.journal.records, options);
     const interactive = this.interactive;
@@ -1176,7 +1186,7 @@ export class Session {
       Only the loop has a choice behind `scope`: `session` ends its future
       triggers in the same batch, `current-turn` releases the round through its
       own terminal revision and leaves the schedule armed. */
-  private async cancelSingle(scope: CancelScope, branchId?: string): Promise<SubmissionResult> {
+  private async cancelSingle(scope: CancelScope, branchId?: string): Promise<SubmissionResult | SessionStopReceipt> {
     this.check('cancel');
     requireCurrentBranch(this.journal.records, branchId);
     const loop = this.loop;

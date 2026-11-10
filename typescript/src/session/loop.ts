@@ -21,14 +21,15 @@ import {
   requestId as roundRequestId,
   settled as settledRecord,
   stopped as stoppedRecord,
+  stoppedUnadmitted,
 } from '../records/loop.js';
-import type { LoopRecord } from '../records/loop.js';
+import type { LoopRecord, StoredLoop } from '../records/loop.js';
 import type { SubmissionResult } from '../core/surface/views.js';
 import { submissionView } from '../core/surface/views.js';
 import type { Change } from '../storage/journal.js';
 import { callLater, deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js';
 import type { Timer } from '../util/time.js';
-import type { CancelScope, InputRecord, Session, TerminalInput } from './session.js';
+import type { CancelScope, InputRecord, Session, SessionStopReceipt, TerminalInput } from './session.js';
 import { FINISHED } from './status.js';
 import type { Submission } from './submission.js';
 import { parseInitial } from './workflow.js';
@@ -39,9 +40,9 @@ export type LoopView = {
   status: 'running' | 'waiting' | 'stopped' | 'blocked';
   active: string | null;
   rounds: number;
-  anchorAt: string;
-  intervalMs: number;
-  nextAt: string;
+  anchorAt?: string;
+  intervalMs?: number;
+  nextAt?: string;
   stoppedAt?: string;
   blocked?: string;
 };
@@ -50,13 +51,26 @@ export type LoopView = {
 export type RoundInput = InputRecord & { scheduledAt: string; source: string; round: number };
 
 /** The schedule revision of one journal change. */
-function change(value: LoopRecord): Change {
+function change(value: StoredLoop): Change {
   return { id: LOOP_KEY, value };
 }
 
-/** Whether one schedule state admits no timer: running, stopped or blocked. */
-export function holdsNoWait(record: LoopRecord): boolean {
+/** Whether the record is an admitted schedule rather than a pre-round stop. */
+function isAdmitted(record: StoredLoop): record is LoopRecord {
+  return 'anchorAt' in record;
+}
+
+/** Whether one schedule state admits no timer: running, stopped or blocked.
+
+    A stop saved before the first round has no next point to arm. */
+export function holdsNoWait(record: StoredLoop): boolean {
+  if (!isAdmitted(record)) return true;
   return Boolean(record.stoppedAt) || Boolean(record.blocked) || record.active !== null;
+}
+
+/** An admitted schedule that is still waiting for its next fixed point. */
+function waitsForPoint(record: StoredLoop): record is LoopRecord {
+  return isAdmitted(record) && !holdsNoWait(record);
 }
 
 /** The schedule state: stopped, blocked, running, or waiting for a point. */
@@ -103,14 +117,23 @@ export function stageFirst(channel: LoopChannel, requestId: string, content: str
 
 /** The state of one loop session: its schedule, its rounds and its one timer. */
 export class LoopSession {
-  record: LoopRecord | null = null;
+  record: StoredLoop | null = null;
   private timer: Timer | null = null;
 
   constructor(readonly session: Session, readonly channel: LoopChannel) {}
 
-  /** Stage, commit and start the first external round. */
+  /** Stage, commit and start the first external round.
+
+      A session stop already saved, including one that lands inside `initial`,
+      refuses with `loop-stopped` and does not create the round. The reserved
+      prefix is refused first, so a bad id never reports that stop instead. */
   submit(requestId: string, content: string): Submission {
+    if (requestId.startsWith(REQUEST_PREFIX)) throw new ServiceError('invalid-request-id');
+    this.rejectStopped();
     const { changes, record, schedule } = stageFirst(this.channel, requestId, content);
+    // A session stop that committed inside initial won the race: this batch
+    // is still only staged, so discarding it leaves the first round uncreated.
+    this.rejectStopped();
     const existing = this.session.submissions.get(requestId);
     if (existing !== undefined) {
       this.session.check('read');
@@ -136,7 +159,7 @@ export class LoopSession {
       point. A `false` rearm only mirrors: the recovery settlement commits
       its terminal batch under every gate decision, so its timer belongs to
       the gated resume (design-f12 D3). */
-  apply(value: LoopRecord, rearm = true): void {
+  apply(value: StoredLoop, rearm = true): void {
     this.record = value;
     if (rearm) this.rearm();
   }
@@ -150,7 +173,7 @@ export class LoopSession {
       round ends and the schedule stays armed for its next fixed point. */
   terminalChanges(terminal: TerminalInput): Change[] {
     const record = this.record;
-    if (record === null || record.active !== terminal.requestId) return [];
+    if (record === null || !isAdmitted(record) || record.active !== terminal.requestId) return [];
     if (record.stoppedAt !== undefined) return [];
     if (terminal.status === 'blocked') return [change(blockedRecord(record, terminal.code))];
     if (FINISHED.includes(terminal.status)) return [change(settledRecord(record, now()))];
@@ -160,8 +183,34 @@ export class LoopSession {
   /** The schedule revision that ends future triggers exactly once. */
   stopChanges(): Change[] {
     const record = this.record;
-    if (record === null || record.stoppedAt !== undefined) return [];
+    if (record === null || !isAdmitted(record) || record.stoppedAt !== undefined) return [];
     return [change(stoppedRecord(record, now()))];
+  }
+
+  /** Refuse a new round once a session stop has been saved. */
+  private rejectStopped(): void {
+    const record = this.record;
+    if (record !== null && record.stoppedAt !== undefined) throw new ServiceError('loop-stopped', 409);
+  }
+
+  /** Persist a session stop that precedes the first round, and drop timers.
+
+      The saved record is only `{stoppedAt, rounds:0}`: no anchor and no input.
+      Repeating it does not append again. A schedule that already exists keeps
+      the ordinary stop revision instead of being replaced by that empty shape. */
+  private commitUnadmittedStop(): void {
+    const record = this.record;
+    if (record === null) {
+      this.session.commitBatch([change(stoppedUnadmitted(now()))]);
+      return;
+    }
+    if (record.stoppedAt !== undefined) {
+      this.cancelTimer();
+      return;
+    }
+    const batch = this.stopChanges();
+    if (batch.length > 0) this.session.commitBatch(batch);
+    else this.cancelTimer();
   }
 
   /** The round that still holds the schedule, if any. */
@@ -176,6 +225,9 @@ export class LoopSession {
   view(): LoopView | null {
     const record = this.record;
     if (record === null) return null;
+    if (!isAdmitted(record)) {
+      return { status: 'stopped', active: null, rounds: 0, stoppedAt: record.stoppedAt };
+    }
     const section: LoopView = {
       status: scheduleStatus(record),
       active: record.active,
@@ -199,23 +251,30 @@ export class LoopSession {
   /** Mirror the schedule revision of one committed batch; other ids are not ours. */
   adoptSchedule(changes: readonly Change[], rearm = true): void {
     for (const change of changes) {
-      if (change.id === LOOP_KEY) this.apply(change.value as LoopRecord, rearm);
+      if (change.id === LOOP_KEY) this.apply(change.value as StoredLoop, rearm);
     }
   }
 
-  /** Stop a waiting loop: no round to finish, only its future triggers end.
+  /** Stop a waiting loop, or refuse when only future triggers remain.
 
       An active round is a different cancel (the session ends it together with
       the schedule), so this returns null and the caller takes that path. A
       waiting schedule owns nothing but its triggers, so only `session` scope
-      has something to stop here: `current-turn` asks to finish a round and
-      there is none, which is the same `nothing-to-cancel` an interactive
-      conversation raises when no turn is open. */
-  waitingStop(scope: CancelScope): SubmissionResult | null {
-    const record = this.record;
-    if (record === null || this.unfinished() !== null) return null;
+      has something to stop here and reports the latest round. Before the
+      first admission that same scope still persists the stop — `{stoppedAt,
+      rounds:0}`, no input or anchor — and returns the session receipt.
+      `current-turn` asks to finish a round and there is none, which is the
+      same `nothing-to-cancel` an interactive conversation raises when no turn
+      is open, and that refusal writes nothing. */
+  waitingStop(scope: CancelScope): SubmissionResult | SessionStopReceipt | null {
+    if (this.unfinished() !== null) return null;
     const latest = this.session.inputRecord;
-    if (scope !== 'session' || latest === null) throw new ServiceError('nothing-to-cancel', 409);
+    if (latest === null) {
+      if (scope !== 'session') throw new ServiceError('nothing-to-cancel', 409);
+      this.commitUnadmittedStop();
+      return { sessionId: this.session.sessionId, status: 'stopped', cancelRequested: true };
+    }
+    if (scope !== 'session') throw new ServiceError('nothing-to-cancel', 409);
     this.session.commitBatch(this.stopChanges());
     return submissionView(latest);
   }
@@ -247,7 +306,7 @@ export class LoopSession {
   private rearm(): void {
     this.cancelTimer();
     const record = this.record;
-    if (record === null || holdsNoWait(record)) return;
+    if (record === null || !waitsForPoint(record)) return;
     this.timer = callLater(millisecondsUntil(record.nextAt), () => this.fire());
   }
 
@@ -272,7 +331,7 @@ export class LoopSession {
   /** Admit one round for the point that is due and start driving it. */
   private admitDueRound(): void {
     const record = this.record;
-    if (record === null || holdsNoWait(record)) return;
+    if (record === null || !waitsForPoint(record)) return;
     if (!expired(record.nextAt)) {
       this.rearm();
       return;
@@ -308,7 +367,7 @@ export class LoopSession {
   /** Persist the scheduling stop reason; a timer never retries by itself. */
   private block(code: string): void {
     const record = this.record;
-    if (record === null || record.blocked === code || record.stoppedAt !== undefined) return;
+    if (record === null || !isAdmitted(record) || record.blocked === code || record.stoppedAt !== undefined) return;
     try {
       this.session.commitBatch([change(blockedRecord(record, code))]);
     } catch {
@@ -319,8 +378,8 @@ export class LoopSession {
   }
 
   /** Skip every point that passed while offline; only a future one is kept. */
-  private resumeWait(record: LoopRecord): boolean {
-    if (holdsNoWait(record)) {
+  private resumeWait(record: StoredLoop): boolean {
+    if (!waitsForPoint(record)) {
       this.rearm();
       return false;
     }

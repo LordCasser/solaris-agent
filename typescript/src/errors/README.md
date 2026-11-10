@@ -14,7 +14,7 @@ errors 区分 SDK 内部可处理的服务错误与对调用方稳定的公开�
 
 **错误码状态提示**
 
-- 授权与停止:`forbidden`(403)、`authorization-unavailable`(503)、`nothing-to-cancel`(409)
+- 授权与停止:`forbidden`(403)、`authorization-unavailable`(503)、`nothing-to-cancel`(409)、`loop-stopped`(409,loop 在会话级停止后再 submit;含首次接纳前已停止)
 - 状态与并发:`input-limit`(409)、`session-closed`(503)、`volume-already-open`(409,`details={constraint:'storage-owner'}`)
 - 分支操作(F9-2;TS 没有独立的 code 注册表,status 由抛出处的 `ServiceError` 携带,与既有 `invalid-limit`/`invalid-cursor` 同形态):`rewind-busy`(409,忙时拒绝且不隐式取消)、`rewind-id-conflict`(409,同 operationId 不同参)、`stale-branch`(409,`expectedHead` 整对已不匹配)、`rewind-point-not-found`(404)、`invalid-branch-id`/`invalid-head`(400)——加上既有的 `unsupported-capability`(400,按 channel kind)与 `invalid-request-id`(400,坏 operationId)
 - 会话管理面(close-contract-gaps B;同上形态):`invalid-metadata`(400,create 的显式非 object metadata,持久化前拒绝)、`session-not-found`(404,open/delete 只作用于已存在对象)、`session-busy`(409,delete 忙时拒绝且不隐式取消)

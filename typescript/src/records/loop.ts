@@ -15,7 +15,7 @@ export const LOOP_KEY = 'loop';
 /** Reserved request-id prefix of every service-generated round. */
 export const REQUEST_PREFIX = 'loop-';
 
-/** The durable schedule of one loop session; `active` names the holding round. */
+/** The durable schedule of one admitted loop; `active` names the holding round. */
 export type LoopRecord = {
   anchorAt: string;
   intervalMs: number;
@@ -26,6 +26,24 @@ export type LoopRecord = {
   stoppedAt?: string;
   blocked?: string;
 };
+
+/** A session stop saved before any round: no anchor and no input.
+
+    The admitted-only fields stay absent. They are typed so a reader of the
+    stored union can see they are missing, not so a writer may set them. */
+export type UnadmittedLoopRecord = {
+  stoppedAt: string;
+  rounds: 0;
+  anchorAt?: never;
+  intervalMs?: never;
+  nextAt?: never;
+  active?: never;
+  first?: never;
+  blocked?: never;
+};
+
+/** Either an admitted schedule or a stop that precedes the first round. */
+export type StoredLoop = LoopRecord | UnadmittedLoopRecord;
 
 function corrupt(): ServiceError {
   return new ServiceError('corrupt-session', 503);
@@ -92,14 +110,24 @@ export function stopped(record: LoopRecord, instant: string): LoopRecord {
   return { ...settled(record, instant), stoppedAt: instant };
 }
 
+/** A session stop saved before any round: no anchor and no input. */
+export function stoppedUnadmitted(instant: string): UnadmittedLoopRecord {
+  return { stoppedAt: instant, rounds: 0 };
+}
+
 /** Keep the schedule blocked until a host decision: no timer, no retry. */
 export function blocked(record: LoopRecord, code: string): LoopRecord {
   return { ...record, blocked: code };
 }
 
-/** Validate one replayed loop record; deviations are corruption. */
-export function checkedLoop(value: unknown): LoopRecord {
+/** Validate one replayed loop record; deviations are corruption.
+
+    A stop saved before the first admission is only `{stoppedAt, rounds:0}`.
+    Any anchor or input identity on that record is corruption, and `rounds`
+    of an admitted schedule stays at least 1. */
+export function checkedLoop(value: unknown): StoredLoop {
   if (!isJsonObject(value)) throw corrupt();
+  if (value.rounds === 0) return checkedUnadmitted(value);
   for (const field of ['anchorAt', 'nextAt', 'first']) {
     if (typeof value[field] !== 'string') throw corrupt();
   }
@@ -112,4 +140,13 @@ export function checkedLoop(value: unknown): LoopRecord {
     if (fieldValue !== null && fieldValue !== undefined && typeof fieldValue !== 'string') throw corrupt();
   }
   return value as unknown as LoopRecord;
+}
+
+/** Accept only the pre-admission stop; an anchor here would be a round. */
+function checkedUnadmitted(value: Record<string, unknown>): UnadmittedLoopRecord {
+  const keys = Object.keys(value).sort();
+  if (keys.length !== 2 || keys[0] !== 'rounds' || keys[1] !== 'stoppedAt') throw corrupt();
+  if (!Number.isInteger(value.rounds)) throw corrupt();
+  if (typeof value.stoppedAt !== 'string' || value.stoppedAt === '') throw corrupt();
+  return { stoppedAt: value.stoppedAt, rounds: 0 };
 }

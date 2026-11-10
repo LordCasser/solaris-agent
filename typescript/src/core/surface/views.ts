@@ -58,14 +58,16 @@ export type SessionView = {
 
     Only the persisted schedule appears here: the round count, the next fixed
     point and whether the schedule is stopped or blocked. Round content never
-    does, so reading the schedule is not reading a round's material. */
+    does, so reading the schedule is not reading a round's material. A stop
+    saved before the first round omits the anchor, the interval and the next
+    point: there is no schedule to project, only the stop. */
 export type LoopSection = {
   status: string;
   active: string | null;
   rounds: number;
-  anchorAt: string;
-  intervalMs: number;
-  nextAt: string;
+  anchorAt?: string;
+  intervalMs?: number;
+  nextAt?: string;
   stoppedAt?: string;
   blocked?: string;
 };
