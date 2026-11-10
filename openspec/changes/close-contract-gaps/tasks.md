@@ -29,10 +29,28 @@
 - [x] TypeScript 镜像 C。
 - [x] Rust 镜像 C。
 
-## A MCP 决断(合同决断项,不预判)
+## A MCP 双路注册(用户已决断:双路 + 重连显式刷新跟随变化)
 
-- [ ] 实现成本 vs 降级理由的完整证据包(条款原文、语言 spec 自认、装配工程量草图、替代模式),交用户二选一。
-- [ ] (按决断)MCP 装配实现三语言,或正式合同降级 change(修订 tool-conversations 两条 Requirement+三语言验收)。
+- [x] 合同修订:tool-conversations 重写「MCP 重连后定义变化」为刷新跟随,补 MCP 工具源工厂/统一执行事实/断连未刷新三 Scenario;设计 `design-mcp-tools.md`(含装配不同步连接的决策记录)。
+- [x] Python:`define_mcp_tools` 同步声明 + `await source.connect()` 前置连接 + 同步装配校验 + `refresh_mcp_tools` 整体替换 + 轮首捕获面;`mcp` 可选依赖组(2.3.0);16 项定向测试(dcb2831)。
+- [x] TypeScript:同形镜像,`@modelcontextprotocol/sdk@1.32.2` 可选 peer + 动态 import;16 项定向测试;全量 2148(9a66d28)。
+- [ ] Rust:`rmcp` 可选 feature + 同形镜像(在途)。
+
+## 批一·装配与身份面(审计坐实的最小项)
+
+- [x] Python safe_points item 补 `branchId`/`commitSeq`(创建分支 + node.seq 派生;requestId 明确不派生)——8fbb723。
+- [x] TypeScript safe_points 同形——f5edcaf。
+- [x] Rust safe_points 同形——7146364。
+- [x] Rust 公开视图补 `capabilities.rewind`(interactive/workflow true)——8fbb723。
+- [x] Python generation 登记 attempt 后、发送前重授权——8fbb723。
+- [x] TypeScript 同形——9b5e56b。
+- [x] Rust 同形——4a8e161。
+- [x] Python 装配深冻结(定义嵌套 JSON 深拷贝 + 容器快照;回调按引用)——bbe1d80。
+- [ ] TypeScript 装配深冻结(在途)。
+- [x] Rust 装配冻结:按所有权已满足(宿主无法在移交后改写已拥有值);本轮不改实现,登记为所有权保证。
+- [x] Python 工具执行上下文补 `configurationKey`/`generation`/`parentConversationId`(9db65ac)。
+- [x] TypeScript 同形 + 公开类型补三字段(9315178、f60f0f0)。
+- [x] Rust 同形——77c1c05。
 
 ## 审计坐实的其余 P0
 

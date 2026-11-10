@@ -551,11 +551,13 @@ dist/sdk四个归档的 **105** 个源码文件逐字节匹配最终工作区（
 |---|---|---|
 | 会话管理面 open/metadata/list/delete | session-service 四条 Requirement(创建打开恢复各自明确/Session metadata 原子创建与读取/授权的 Session 列举/仅删除静止 Session) | ✅ 三语言交付(各 12 项 Scenario 测试,父代终验全量绿) |
 | 实现指纹与显式 rebind | session-service「Session 实现依赖和显式重绑定」 | ✅ 三语言交付(各 10 项 Scenario 测试,availableHash 输入集一致;动作词表已扩 delete/configure) |
-| MCP 装配 | tool-conversations 两条 Requirement;语言 spec 自认 | 实现或正式降级,二选一交用户 |
+| MCP 双路注册 | tool-conversations「全局注册与分层工具选择」+ 刷新跟随三 Scenario | ✅ Python/TS 交付(各 16 项);Rust 在途 |
 
 审计坐实(条款判定源自 sol 逐 Requirement 审计,实现任务派发时逐项先验原文):
 
-配置/技能运行时选择(GET/PUT+skills 快照+受限默认选择,interactive 引用悬空);blocked 检查点显式续行(现被排除在恢复外);输入树共享额度(须含全部后代);loop 首次接纳前停止+会话级停止回执;endpoint/child 压缩与中断摘要续做(重判升 P0);后续轮次停止说明投影(重判升 P0);新发现 8 族:工具声明上限/继承、执行上下文缺配置/代数/父身份、安全点缺 branchId/commitSeq 与 Rust rewind 声明、停止回执带 details、生成登记后重授权、多语言装配浅引用、loop 有限轮预算、委派族四项(出生授权/材料来源/消息唤醒/ask 扣额)。误报排除 1:S7 原身份恢复累计已满足其自身条款(与输入树共享额度分属两条)。
+已交付(批一):安全点 `branchId/commitSeq` 三语言、Rust `capabilities.rewind`、generation 登记后重授权三语言、装配深冻结(Python/TS;Rust 按所有权满足)、工具执行上下文三字段三语言。
+
+仍缺:配置/技能运行时选择(GET/PUT+skills+受限默认选择,interactive 引用悬空);blocked 检查点显式续行;输入树共享额度;loop 首次接纳前停止+会话级停止回执;endpoint/child 压缩与中断摘要续做;后续轮次停止说明投影;工具声明上限/继承;停止回执 details;loop 有限轮预算;委派族四项(出生授权/材料来源/消息唤醒/ask 扣额)。误报排除 1:S7 原身份恢复累计已满足其自身条款。
 
 ### P1(登记,场景驱动)
 
