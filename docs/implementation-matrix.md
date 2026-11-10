@@ -538,3 +538,35 @@ canonical响应artifact扩展为有序blocks及原toolCalls，纯工具响应也
 最终16组 **152** 项三语言共同对照通过：此前143项全部复验，再加工具参数 **9** 项。新增真实HTTP/SSE夹具验证48KB输入、200/490/520KB参数、转义与多调用、原始参数空白和provider ID、冷读、冻结payload、工具回执后SIGKILL；所有Journal行仍不超过1MiB。原生另覆盖1.1MiB解析结果、parse一次、prepared文件失败/超限及tool result已保存但batch未提交的窗口。正文部分result/final行、取消和close四个探针在最终TS dist上复验通过。
 
 dist/sdk四个归档的 **105** 个源码文件逐字节匹配最终工作区（npm44、sdist19、wheel19、crate23，含包内Rust测试模块）。版本和11项共同schema仍为 **0.1.0**。验收后cargo clean清理本项目target **8.3GiB**，保留Cargo.lock、分发产物与全局缓存。两项P1已闭环，原始审查manifest与输出保持历史证据；验证范围仍为受控provider、本地IO故障、SIGKILL与实际包消费。
+
+## 已知边界与未实现(2026-11-10,四模型交叉审视定档)
+
+档位定义:P0=根合同已要求未实现(不改即违约);P1=高频用户价值,场景驱动排期;P2=按需/平台化;P3=远期登记。P0 组由 [close-contract-gaps](../openspec/changes/close-contract-gaps/proposal.md) 收敛;其余登记不实现,出现真实场景再立项。
+
+### P0(合同缺口,close-contract-gaps 收敛中)
+
+| 项 | 条款出处 | 状态 |
+|---|---|---|
+| 会话管理面 open/metadata/list/delete | session-service 四条 Requirement(创建打开恢复各自明确/Session metadata 原子创建与读取/授权的 Session 列举/仅删除静止 Session) | Python 实现在途,TS/Rust 随后 |
+| 实现指纹与显式 rebind | session-service「Session 实现依赖和显式重绑定」(boundHash/availableHash/compatible + rebind 入口) | 待 Python 先行 |
+| MCP 装配 | tool-conversations「本机与 MCP 工具使用统一执行事实」「全局注册与分层工具选择」;语言 spec 自认登记 | 实现或正式降级,二选一交用户决断 |
+| 配置/技能运行时选择 | session-configuration(GET/PUT+skills) | 审计坐实在途 |
+| blocked 检查点显式续行 | session-service「授权恢复后继续原请求」场景 | 审计坐实在途(疑 F12 后仍漏阻塞态) |
+| 输入树共享额度 | 审计定位条款中 | 审计坐实在途 |
+| loop 专用停止回执/首次前停止 | loop-channel | 审计坐实在途 |
+
+### P1(登记,场景驱动)
+
+answer 自动重试(attempt 序号前向合同已就绪);中断摘要恢复续做;endpoint 超限自动压缩;headroom/keepRecent 可配置;全局许可池/跨会话限流;capabilities 声明位补全;后轮停止原因投影;诊断回调/导出。
+
+### P2(按需/平台化)
+
+全卷扫描式恢复;assembly L0-L3 分层组装+预算校正;动态材料 Hook(source_refs 部分已交付);协议扩展 beyond ChatCompletions;跨会话报表;会话管理面的跨进程 registry 扩展(单进程卷独占为当前边界)。
+
+### P3(远期登记)
+
+同轮中断注入;权限分类模型;反馈审批发布。
+
+### 边界说明
+
+HTTP/SSE 交付、认证与部署生命周期归宿主(SDK 交付进程内方法,spec 的 HTTP 表述按对应 SDK 操作判定);D-b 循环合并属重构另评,不计能力缺口;全部验证为受控协议+真实 Journal+本地分发消费,真实 provider/外部 IAM 联调由使用方覆盖。
