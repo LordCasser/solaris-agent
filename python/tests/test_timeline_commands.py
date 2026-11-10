@@ -282,7 +282,23 @@ class SafePointQueryTests(TimelineCommandTestCase):
         self.assertEqual(first["branch"], {"branchId": "b1", "head": "n4"})
         self.assertEqual(first["untilCommit"], session.journal.seq)
         for item in first["items"]:
-            self.assertEqual(item, stored["point:" + item["pointId"]], "逐字段等于已提交记录")
+            stored_point = stored["point:" + item["pointId"]]
+            self.assertEqual({key: item[key] for key in stored_point}, stored_point,
+                             "已提交字段保持原记录")
+            node = session.journal.records["node:" + item["nodeId"]]
+            self.assertEqual(item["commitSeq"], node["seq"])
+            if item["kind"] == "interactive-start":
+                root = _root_node_id(session)
+                owner = next(value["branchId"]
+                             for key, value in session.journal.records.items()
+                             if key.startswith("branch:") and value["head"] == root)
+                self.assertEqual(item["branchId"], owner)
+                self.assertNotEqual(item["branchId"], "b1")
+            else:
+                self.assertEqual(item["branchId"], "b1")
+        seqs = [item["commitSeq"] for item in first["items"]]
+        self.assertNotEqual(seqs[0], seqs[1])
+        self.assertNotEqual(seqs[0], first["untilCommit"])
         self.assertEqual(self._lines(session), before, "只读:查询不改日志一个字节")
 
     async def test_a_query_covers_one_branch_path_at_a_time(self):
@@ -299,6 +315,101 @@ class SafePointQueryTests(TimelineCommandTestCase):
             session, "pn1", "pn2", "pn3", "pn4"),
                          "冻结分支只读但仍可列点")
         self.assertEqual(frozen["branch"], {"branchId": "b1", "head": "n4"})
+
+    def test_items_carry_the_fixed_snapshot_branch_and_commit(self):
+        session = self._create()
+        linear(session)
+        page = session.safe_points()
+        branch = session.view()["branch"]
+        self.assertEqual(page["branch"], branch)
+        self.assertEqual(page["untilCommit"], session.journal.seq)
+        self.assertTrue(page["items"])
+        for item in page["items"]:
+            node = session.journal.records["node:" + item["nodeId"]]
+            self.assertEqual(item["commitSeq"], node["seq"])
+            if item["kind"] == "interactive-start":
+                root = _root_node_id(session)
+                owner = next(value["branchId"]
+                             for key, value in session.journal.records.items()
+                             if key.startswith("branch:") and value["head"] == root)
+                self.assertEqual(item["branchId"], owner)
+            else:
+                self.assertEqual(item["branchId"], branch["branchId"])
+        seqs = [item["commitSeq"] for item in page["items"]]
+        self.assertNotEqual(seqs[0], seqs[1])
+        self.assertNotEqual(seqs[0], page["untilCommit"])
+
+    def test_a_named_branch_stamps_the_requested_branch_not_current(self):
+        session = self._create()
+        linear(session)
+        split(session, "b2", at="n3")
+        self.assertEqual(session.view()["branch"]["branchId"], "b2")
+        frozen = session.safe_points(branch="b1")
+        self.assertEqual(frozen["branch"]["branchId"], "b1")
+        self.assertTrue(frozen["items"])
+        for item in frozen["items"]:
+            node = session.journal.records["node:" + item["nodeId"]]
+            self.assertEqual(item["commitSeq"], node["seq"])
+            self.assertNotEqual(item["commitSeq"], frozen["untilCommit"])
+            if item["kind"] == "interactive-start":
+                root = _root_node_id(session)
+                owner = next(value["branchId"]
+                             for key, value in session.journal.records.items()
+                             if key.startswith("branch:") and value["head"] == root)
+                self.assertEqual(item["branchId"], owner)
+            else:
+                self.assertEqual(item["branchId"], "b1")
+            self.assertNotEqual(item["branchId"],
+                                session.view()["branch"]["branchId"])
+
+    async def test_reopening_repeats_the_same_item_branch_and_commit(self):
+        session = self._create()
+        linear(session)
+        page = session.safe_points(branch="b1", limit=2)
+        session_id = session.session_id
+        await self.server.close()
+        self.server = None
+        reopened = self._server().create_session(
+            channel="chat", session_id=session_id, principal=PRINCIPAL)
+        again = reopened.safe_points(branch="b1", limit=2)
+        self.assertEqual(again, page)
+        seqs = [item["commitSeq"] for item in again["items"]]
+        self.assertEqual(seqs, [
+            reopened.journal.records["node:" + item["nodeId"]]["seq"]
+            for item in again["items"]])
+        self.assertNotEqual(seqs[0], seqs[1])
+        self.assertNotEqual(seqs[0], page["untilCommit"])
+        root = _root_node_id(reopened)
+        owner = next(value["branchId"]
+                     for key, value in reopened.journal.records.items()
+                     if key.startswith("branch:") and value["head"] == root)
+        self.assertEqual(again["items"][0]["branchId"], owner)
+        self.assertNotEqual(again["items"][0]["branchId"], "b1")
+        self.assertEqual(again["items"][1]["branchId"], page["branch"]["branchId"])
+
+    def test_a_cursor_page_keeps_the_captured_branch_and_commit(self):
+        session = self._create()
+        linear(session)
+        first = session.safe_points(limit=2)
+        bound = (first["branch"]["branchId"], first["untilCommit"])
+        self.assertIsInstance(first["cursor"], str)
+        split(session, "b2", at="n3")
+        self.assertGreater(session.journal.seq, first["untilCommit"])
+        self.assertNotEqual(session.view()["branch"]["branchId"], bound[0])
+        second = session.safe_points(cursor=first["cursor"], limit=2)
+        self.assertTrue(second["items"])
+        self.assertEqual(second["branch"], first["branch"])
+        self.assertEqual(second["untilCommit"], first["untilCommit"])
+        for item in second["items"]:
+            node = session.journal.records["node:" + item["nodeId"]]
+            self.assertEqual(item["commitSeq"], node["seq"])
+            self.assertEqual(item["branchId"], bound[0])
+            self.assertNotEqual(item["commitSeq"], bound[1])
+            self.assertNotEqual(item["commitSeq"], session.journal.seq)
+            self.assertNotEqual(item["branchId"],
+                                session.view()["branch"]["branchId"])
+        self.assertNotEqual(second["items"][0]["commitSeq"],
+                            second["items"][1]["commitSeq"])
 
     async def test_an_unknown_or_malformed_branch_is_rejected(self):
         session = self._create()

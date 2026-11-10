@@ -234,7 +234,7 @@ fn corrupt() -> Error {
 /// 该 kind 是否有分叉能力:只有 interactive 与 workflow 声明了四类 point kind。
 ///
 /// 判据是 kind 而不是"日志里是否已有分支记录":generation/loop 从未写过时间线记录时
-/// 同样不支持(spec 的 capabilities 也按 kind 给 rewind,见 design-f9 六节)。
+/// 同样不支持。公开视图的 `capabilities.rewind` 用同一组 kind(design-f9 六节)。
 fn supports_branching(channel: &Channel) -> bool {
     channel.is_interactive() || channel.is_workflow()
 }

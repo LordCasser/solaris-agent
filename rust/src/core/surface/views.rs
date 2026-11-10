@@ -10,6 +10,9 @@ pub(crate) const DEFAULT_LIMIT: u64 = 50;
 /// 公开消息只要 user/assistant/tool 三种角色:system 前缀是会话私有事实。
 /// tool 条目携带的是有界投影文本,不是原始证据值。
 const PUBLIC_ROLES: [&str; 3] = ["user", "assistant", "tool"];
+/// 能分叉的 channel kind,与 Python/TS `REWIND_KINDS` 相同。
+/// 判据是 kind,不是日志里是否已有分支记录(design-f9 六节)。
+const REWIND_KINDS: [&str; 2] = ["interactive", "workflow"];
 
 /// 把一条已收尾事实投影成 `Submission::wait()` 的结果。
 ///
@@ -31,7 +34,8 @@ pub(crate) fn submission_view(record: &Value, turn: Option<&Value>) -> Value {
 /// `status` 是调用方自己的状态推导(interactive 是开放 turn → 队列 →
 /// turn 终态),投影只流出状态字符串,不携带任何轮的正文。`schedule` 是
 /// loop session 的调度投影:只有它给出时才附上,因此其他 kind 的形状
-/// 保持不变。
+/// 保持不变。`capabilities` 对每种 kind 都在,只声明由 kind 决定的开关:
+/// `rewind` 在 interactive/workflow 为 true,generation/loop 为 false。
 pub(crate) fn session_view(
     session_id: &str,
     channel: &str,
@@ -46,6 +50,7 @@ pub(crate) fn session_view(
         "kind": kind,
         "status": status.unwrap_or("open"),
         "createdAt": created_at,
+        "capabilities": {"rewind": REWIND_KINDS.contains(&kind)},
     });
     if let Some(schedule) = schedule {
         view["loop"] = schedule;
@@ -188,6 +193,15 @@ mod tests {
                 .get("loop")
                 .is_none()
         );
+        assert_eq!(open["capabilities"], json!({"rewind": false}));
+        assert_eq!(looped["capabilities"], json!({"rewind": false}));
+        for kind in ["interactive", "workflow"] {
+            assert_eq!(
+                session_view("s3", "named", kind, None, "t0", None)["capabilities"],
+                json!({"rewind": true}),
+                "{kind}"
+            );
+        }
     }
 
     /// loop 的调度段只流出调度事实,不流出轮正文。

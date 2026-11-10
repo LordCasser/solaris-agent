@@ -485,7 +485,9 @@ impl Session {
     ///
     /// `list_sessions` 在自己的逐项授权后复用同一投影,一个已列 session 因此
     /// 恰好只付它自己那次回调。各 kind 的视图都附带已保存的 create metadata
-    /// (克隆自 session 初始化记录;未保存 metadata 的 session 不携带该键)。
+    /// (克隆自 session 初始化记录;未保存 metadata 的 session 不携带该键),
+    /// 并带 `capabilities.rewind`(interactive/workflow 为 true,generation/loop
+    /// 为 false),由 [`session_view`] 按 kind 给出,与是否已分叉无关。
     pub(crate) fn view_projection(&self) -> Result<Value> {
         let state = self.lock();
         let branch_view = super::branch_view::view(&state)?;

@@ -239,7 +239,9 @@ class TimelineBusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([change["id"].split(":")[0]
                           for change in self.rows(reopened)[-1]["changes"]],
                          ["branch", "branch", "current", "rewind"])
-        self.assertEqual(reopened.safe_points()["items"], expected["items"][:2])
+        listed = reopened.safe_points()["items"]
+        self.assertEqual([item["pointId"] for item in listed],
+                         [item["pointId"] for item in expected["items"][:2]])
         self.assertEqual(protocol.calls, 0)
         await self.server.close()
         self.server = None

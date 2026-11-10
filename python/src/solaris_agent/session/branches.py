@@ -159,6 +159,11 @@ def safe_points(session, *, branch=None, cursor: str | None = None, limit=None) 
 
     Each page resolves the same branch, head and physical upper bound from its
     opaque cursor. Reads authorize every page and neither write nor recover.
+    Each item keeps the stored point and adds that node's own `branchId` and
+    `commitSeq` from this fixed snapshot: the branch that created the node,
+    and the node's seq. Those are not the query branch or the page upper
+    bound, and a cursor page does not reread latest. `requestId` is still
+    not derived.
     """
     if not supports(session.channel.kind):
         raise ServiceError("unsupported-capability")
@@ -201,7 +206,9 @@ def safe_points(session, *, branch=None, cursor: str | None = None, limit=None) 
             raise ServiceError("invalid-cursor")
         raise ServiceError("invalid-branch-id")
     items = _items(index, range_, snapshot.records)
-    page = items[start:start + size]
+    origin = timeline.checked_timeline(snapshot.records)
+    page = [_point_item(point, origin, snapshot.branch_id)
+            for point in items[start:start + size]]
     next_position = start + len(page)
     next_cursor = (None if next_position >= len(items) else
                    _encode_safe_points_cursor({
@@ -289,6 +296,49 @@ def _items(index, range_, records) -> list:
               if point["nodeId"] in position]
     points.sort(key=lambda point: (position[point["nodeId"]], point["pointId"]))
     return [clone(point) for point in points]
+
+
+def _point_item(point, origin, query_branch) -> dict:
+    """One public item: the stored point plus its own node facts.
+
+    `commitSeq` is that node's seq in the fixed snapshot, not the page upper
+    bound. `branchId` is the branch that created the node. `requestId` is
+    still not derived; it needs the business input committed with the node.
+    """
+    item = clone(point)
+    node = origin["nodes"].get(point["nodeId"])
+    if node is None:
+        raise _corrupt()
+    item["commitSeq"] = node["seq"]
+    item["branchId"] = _creating_branch(origin, node, query_branch)
+    return item
+
+
+def _creating_branch(index, node, query_branch):
+    """The branch that was current when this node was committed.
+
+    Among branches whose chain contains the node and whose `createdSeq` is
+    at most the node's seq, the greatest `createdSeq` wins. A later fork
+    shares the ancestor but was not current when the node was written.
+    Creation commits are unique, so `createdSeq` does not tie. A committed
+    point always has a creating branch; the query branch below is only a
+    fallback and does not change the normal path.
+    """
+    node_id = node["nodeId"]
+    seq = node["seq"]
+    branch_id = None
+    created = None
+    for branch in index["branches"].values():
+        if branch["createdSeq"] > seq:
+            continue
+        if node_id not in timeline.chain(index, branch["head"]):
+            continue
+        if created is None or branch["createdSeq"] > created:
+            branch_id = branch["branchId"]
+            created = branch["createdSeq"]
+    if branch_id is None:
+        return query_branch
+    return branch_id
 
 
 def rewind(session, *, operation_id, point_id, expected_head) -> dict:

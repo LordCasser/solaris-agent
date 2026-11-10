@@ -10,9 +10,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
     Advance, AgentServer, CancelOptions, Channel, Decision, Error, GenerationChannel, Initial,
-    InteractiveChannel, ModelStream, Protocol, ServerOptions, Session, WorkflowChannel,
-    WorkflowConfiguration, define_generation_channel, define_interactive_channel,
-    define_workflow_channel,
+    InteractiveChannel, LoopChannel, ModelStream, Protocol, ServerOptions, Session,
+    WorkflowChannel, WorkflowConfiguration, define_generation_channel, define_interactive_channel,
+    define_loop_channel, define_workflow_channel,
 };
 use tokio::sync::{Notify, watch};
 
@@ -117,6 +117,35 @@ fn generation_channel() -> Channel {
         model: "prov/text".into(),
         instructions: "Generate".into(),
         ..Default::default()
+    })
+    .unwrap()
+    .into()
+}
+
+fn idle_advance() -> Advance {
+    Arc::new(|_workflow, _context| Box::pin(async { Ok(()) }))
+}
+
+fn loop_channel() -> Channel {
+    define_loop_channel(LoopChannel {
+        name: "tick".into(),
+        version: "1".into(),
+        interval_ms: 3_600_000,
+        configurations: vec![WorkflowConfiguration {
+            name: "probe".into(),
+            model: "prov/text".into(),
+            instructions: "Probe".into(),
+            ..Default::default()
+        }],
+        timeout_ms: None,
+        max_model_calls: None,
+        max_tool_calls: None,
+        max_concurrent_tools: None,
+        progress: None,
+        initial: Arc::new(|content| Ok(json!({"body": content}))),
+        advance: idle_advance(),
+        read_output: None,
+        delegation: None,
     })
     .unwrap()
     .into()
@@ -306,13 +335,15 @@ async fn workflow_view_stays_empty_after_cold_reopen_then_tracks_continuation() 
             .map(String::as_str)
             .collect::<Vec<_>>(),
         // close-contract-gaps C 起,创建即绑定的 session 恒附 implementation 三元组。
+        // capabilities.rewind 对每种 kind 都在,generation 为 false。
         [
+            "capabilities",
             "channel",
             "createdAt",
             "implementation",
             "kind",
             "sessionId",
-            "status"
+            "status",
         ]
     );
     let initial_view = session.view().unwrap();
@@ -382,4 +413,46 @@ async fn workflow_view_stays_empty_after_cold_reopen_then_tracks_continuation() 
     assert_eq!(settled(&original).await, original_result);
 
     reopened_owner.close().await;
+}
+
+/// `capabilities.rewind` 只由 kind 决定:尚未分叉的空 session 也声明同一布尔值。
+#[tokio::test]
+async fn view_declares_rewind_by_kind_before_any_branch_exists() {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = server(
+        directory.path(),
+        vec![
+            channel(),
+            generation_channel(),
+            workflow_channel(Arc::new(AtomicUsize::new(0)), idle_advance()),
+            loop_channel(),
+        ],
+        Script::new(vec![]),
+    );
+    let cases = [
+        ("chat", "interactive", true),
+        ("flow", "workflow", true),
+        ("gen", "generation", false),
+        ("tick", "loop", false),
+    ];
+    for (name, kind, rewind) in cases {
+        let session = open(&owner, name, &uuid::Uuid::new_v4().to_string()).await;
+        let view = session.view().unwrap();
+        assert_eq!(view["kind"], kind, "{name}");
+        let capabilities = view
+            .get("capabilities")
+            .unwrap_or_else(|| panic!("{name}: capabilities missing"));
+        assert_eq!(
+            capabilities
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["rewind"],
+            "{name}: capabilities keys"
+        );
+        assert_eq!(capabilities["rewind"].as_bool(), Some(rewind), "{name}");
+    }
+    owner.close().await;
 }

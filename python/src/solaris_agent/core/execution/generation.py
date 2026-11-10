@@ -122,6 +122,10 @@ async def run_generation(session, submission, record) -> None:
         attempt = register_attempt(session, record, request_ref)
         if attempt is None:
             return
+        # Registration is not send permission. Credential and deadline
+        # callbacks already ran; a stop or close already returned above.
+        # Recheck the current execute grant before the provider is called.
+        session.check("execute")
         result = await run_attempt(session.protocol, session.provider, request, secret,
                                    record.get("deadlineAt"),
                                    observation=session.observe_attempt(
@@ -143,6 +147,12 @@ async def run_generation(session, submission, record) -> None:
         return
     except ServiceError as error:
         code = "deadline" if expired(record.get("deadlineAt")) else error.code
+        # A registered attempt must not stay pending when send is refused.
+        # A stop or close that won inside the recheck rejects the write.
+        if attempt is not None and not session.record_attempt(
+                record["requestId"], request_ref,
+                failed_attempt(code, started_at(attempt))):
+            return
         fail_or_block(session, submission, record, code)
         return
     if not session.record_attempt(record["requestId"], request_ref,
