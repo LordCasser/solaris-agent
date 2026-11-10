@@ -913,7 +913,10 @@ mod summary_material_tests {
         let mut expected = original.clone();
         expected.as_object_mut().unwrap().remove("content");
         assert_eq!(actual["messages"], json!([expected]));
-        assert_eq!(actual["references"], json!(["c", "call", "message:c:2", "p", "t"]));
+        assert_eq!(
+            actual["references"],
+            json!(["c", "call", "message:c:2", "p", "t"])
+        );
         actual["messages"][0]["blocks"][0]["text"] = json!("changed");
         actual["messages"][0]["future"]["content"] = json!("changed");
         let mut owned = super::summary_material([&original]).unwrap();
@@ -931,8 +934,10 @@ mod summary_material_tests {
                 {"type":"reasoning","text":""},{"type":"reasoning","text":""}]),
         ] {
             let message = json!({"index":2,"role":"assistant","content":"","blocks":blocks});
-            assert_eq!(body(&input(message).unwrap())["messages"],
-                json!([{"index":2,"role":"assistant","blocks":blocks}]));
+            assert_eq!(
+                body(&input(message).unwrap())["messages"],
+                json!([{"index":2,"role":"assistant","blocks":blocks}])
+            );
         }
     }
 
@@ -944,7 +949,10 @@ mod summary_material_tests {
             if role != "assistant" {
                 message["blocks"] = json!(false);
             }
-            assert_eq!(body(&input(message.clone()).unwrap())["messages"], json!([message]));
+            assert_eq!(
+                body(&input(message.clone()).unwrap())["messages"],
+                json!([message])
+            );
         }
     }
 
@@ -952,29 +960,52 @@ mod summary_material_tests {
     fn explicit_blocks_require_exact_known_shape_and_matching_string_content() {
         let base = json!({"index":2,"role":"assistant","content":"ok","blocks":[{"type":"text","text":"ok"}]});
         for blocks in [
-            Value::Null, json!(false), json!({}), json!("blocks"),
-            json!([null]), json!([[]]), json!(["text"]),
+            Value::Null,
+            json!(false),
+            json!({}),
+            json!("blocks"),
+            json!([null]),
+            json!([[]]),
+            json!(["text"]),
             json!([{"type":"image","text":"ok"}]),
-            json!([{"type":"text"}]), json!([{"text":"ok"}]),
+            json!([{"type":"text"}]),
+            json!([{"text":"ok"}]),
             json!([{"type":"text","text":null}]),
             json!([{"type":"text","text":7}]),
             json!([{"type":"text","text":"ok","extra":true}]),
             json!([{"type":"text","text":"different"}]),
-            json!([{"type":"reasoning","text":"ok"}]), json!([]),
+            json!([{"type":"reasoning","text":"ok"}]),
+            json!([]),
         ] {
             let mut bad = base.clone();
             bad["blocks"] = blocks;
             let error = input(bad.clone()).unwrap_err();
-            assert_eq!((error.code.as_str(), error.status), ("corrupt-session", 503), "{bad}");
+            assert_eq!(
+                (error.code.as_str(), error.status),
+                ("corrupt-session", 503),
+                "{bad}"
+            );
         }
-        for content in [None, Some(Value::Null), Some(json!(7)), Some(json!(false)), Some(json!([]))] {
+        for content in [
+            None,
+            Some(Value::Null),
+            Some(json!(7)),
+            Some(json!(false)),
+            Some(json!([])),
+        ] {
             let mut bad = base.clone();
             match content {
                 Some(content) => bad["content"] = content,
-                None => { bad.as_object_mut().unwrap().remove("content"); }
+                None => {
+                    bad.as_object_mut().unwrap().remove("content");
+                }
             }
             let error = input(bad.clone()).unwrap_err();
-            assert_eq!((error.code.as_str(), error.status), ("corrupt-session", 503), "{bad}");
+            assert_eq!(
+                (error.code.as_str(), error.status),
+                ("corrupt-session", 503),
+                "{bad}"
+            );
         }
     }
 
@@ -989,15 +1020,26 @@ mod summary_material_tests {
         let projected = vec![
             original[0].clone(),
             json!({"role":"user","content":"adopted old source","blocks":null}),
-            original[2].clone(), original[3].clone(),
+            original[2].clone(),
+            original[3].clone(),
         ];
         let before = (original.clone(), projected.clone());
         let range = span("c", 2, 8);
         let first = body(&summary_input(&original, "c", &range).unwrap());
-        let rolling = body(&summary_input_for_range(&original, "c", &range, Some(&projected)).unwrap());
-        assert_eq!(first["messages"], json!([original[1], {"index":7,"role":"assistant","turnId":"t2","blocks":[{"type":"text","text":"new"}]}]));
-        assert_eq!(rolling["messages"], json!([projected[1], {"index":7,"role":"assistant","turnId":"t2","blocks":[{"type":"text","text":"new"}]}]));
-        assert_eq!(rolling["references"], json!(["c","message:c:2","message:c:7","t1","t2"]));
+        let rolling =
+            body(&summary_input_for_range(&original, "c", &range, Some(&projected)).unwrap());
+        assert_eq!(
+            first["messages"],
+            json!([original[1], {"index":7,"role":"assistant","turnId":"t2","blocks":[{"type":"text","text":"new"}]}])
+        );
+        assert_eq!(
+            rolling["messages"],
+            json!([projected[1], {"index":7,"role":"assistant","turnId":"t2","blocks":[{"type":"text","text":"new"}]}])
+        );
+        assert_eq!(
+            rolling["references"],
+            json!(["c", "message:c:2", "message:c:7", "t1", "t2"])
+        );
         assert_eq!(rolling["references"], first["references"]);
         assert_eq!((original, projected), before);
     }

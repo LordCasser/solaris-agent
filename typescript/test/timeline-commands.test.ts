@@ -448,7 +448,9 @@ test('rewind commits the switch once, keeps the receipt, and admits nothing', t 
     { change: { pointId: '' }, code: 'invalid-input', status: 400 },
     { change: { expectedHead: { branchId: expected.branchId, head: '' } }, code: 'invalid-head', status: 400 },
     { change: { expectedHead: { branchId: 'other', head: 'n4' } }, code: 'invalid-branch-id', status: 400 },
-    { change: { expectedHead: { branchId: expected.branchId } }, code: 'invalid-head', status: 400 },
+    // The body shape is checked whole before either field is judged, exactly
+    // as Python's shared `_expected` does (close-contract-gaps C mirror).
+    { change: { expectedHead: { branchId: expected.branchId } }, code: 'invalid-input', status: 400 },
   ];
   for (const row of refusals) {
     assert.throws(

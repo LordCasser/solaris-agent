@@ -48,13 +48,17 @@ def submission_view(record: dict, turn: dict | None = None) -> dict:
     return view
 
 
-def session_view(session_id, channel, kind, status, created_at, loop=None) -> dict:
+def session_view(session_id, channel, kind, status, created_at, loop=None,
+                 implementation=None) -> dict:
     """Project the minimal Session.view() summary.
 
     `status` is the caller's committed projection: the open turn, else the
     pending queue, else the latest terminal — a session that never took work
     reads `open`. `loop` is the caller's schedule projection; it is attached
     only when the session has one, so other channels keep their exact shape.
+    `implementation` is the caller's binding projection (`boundHash`,
+    `availableHash`, `compatible`); it is attached only for a bound session,
+    so journals written before bindings existed keep their exact shape.
     `capabilities` is present for every kind: it declares the session-level
     operations the caller may ask for, and only the on/off facts that follow
     from the kind rather than from current state (design-f9 §六) — a session
@@ -70,6 +74,8 @@ def session_view(session_id, channel, kind, status, created_at, loop=None) -> di
     }
     if loop is not None:
         view["loop"] = loop
+    if implementation is not None:
+        view["implementation"] = implementation
     return view
 
 

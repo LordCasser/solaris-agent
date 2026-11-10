@@ -63,7 +63,12 @@ fn server(path: &Path, channels: Vec<Channel>, protocol: Arc<Script>) -> AgentSe
 
 async fn open(owner: &AgentServer, channel: &str, id: &str) -> Arc<Session> {
     owner
-        .create_session(channel, id, json!({"namespace": "test", "id": "alice"}))
+        .create_session(
+            channel,
+            id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
         .await
         .unwrap()
 }

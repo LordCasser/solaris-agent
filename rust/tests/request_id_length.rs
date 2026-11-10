@@ -164,7 +164,7 @@ fn server(path: &Path, channel: Channel, script: Arc<Script>, authorize: Authori
 async fn open(owner: &AgentServer, kind: &str, id: &str) -> Arc<Session> {
     tokio::time::timeout(
         WAIT,
-        owner.create_session(kind, id, json!({"namespace": "test", "id": "alice"})),
+        owner.create_session(kind, id, json!({"namespace": "test", "id": "alice"}), None),
     )
     .await
     .unwrap()

@@ -235,8 +235,9 @@ impl Journal {
 
     fn logical_batch(&self, row: &Value) -> Result<Vec<(String, Value)>> {
         let changes = row["changes"].as_array().ok_or_else(corrupt_session)?;
-        let logical = response::decode(changes, &self.records, &self.path,
-            |seqs, upper| self.snapshot(seqs, upper))?;
+        let logical = response::decode(changes, &self.records, &self.path, |seqs, upper| {
+            self.snapshot(seqs, upper)
+        })?;
         Ok(logical
             .into_iter()
             .map(|change| {
@@ -280,8 +281,9 @@ impl Journal {
             return Err(storage_failed());
         }
         validate_changes(changes)?;
-        let physical = response::encode(changes, &self.records, &self.path,
-            |seqs, upper| self.snapshot(seqs, upper))?;
+        let physical = response::encode(changes, &self.records, &self.path, |seqs, upper| {
+            self.snapshot(seqs, upper)
+        })?;
         let mut line = encode_line(self.seq + 1, &physical)?;
         line.push('\n');
         let handle = self.handle.as_mut().expect("checked append handle");

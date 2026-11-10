@@ -25,7 +25,7 @@
 | 当前实现如何运行、已验证什么、还缺什么 | [本地开发与验收](development.md) |
 | 核心需求、次要需求及用户场景 | [产品需求 PRD](prd/README.md) |
 | NL2SQL、告警研判、威胁狩猎、固定间隔 loop 的使用过程及架构差异 | [场景对照](prd/README.md#四个使用场景) |
-| MVP 顺序、特性优先级和 OpenSpec 对应 | [实施计划](prd/delivery-plan.md) |
+| 已交付范围、仍未做的项和 OpenSpec 对应 | [交付记录](prd/delivery-plan.md) |
 | feedback、业务 schema 和 IAM 等暂缓事项 | [待确认清单](prd/deferred-decisions.md) |
 | 当前项目的架构主线、channel、上下文、存储、对话委派和四个场景 | [Solaris Agent 架构设计](design/README.md) |
 | 用一册纵向滚动的网页演示讲清需求、内核机制与一次请求的完整链路 | [架构演示（HTML）](presentation/solaris-agent-core-deck.html) |
@@ -45,7 +45,7 @@
 
 ```text
 docs/
-├── prd/            产品需求、MVP 顺序、特性优先级与待确认项
+├── prd/            产品需求、交付记录与待确认项
 ├── design/         共同架构；系统边界、状态归属、接口语义及失败/恢复原则
 ├── presentation/   面向汇报的网页演示，内容取自 design 与 OpenSpec，不构成新合同
 ├── research/       按被研究项目归档；实现事实、历史问题与取舍

@@ -193,9 +193,10 @@ pub(crate) fn checked(workflow: &Value) -> Result<Value> {
             return Err(corrupt());
         }
     }
-    if workflow.get("inputRef").is_some_and(|reference| {
-        reference.as_str().is_none_or(str::is_empty)
-    }) {
+    if workflow
+        .get("inputRef")
+        .is_some_and(|reference| reference.as_str().is_none_or(str::is_empty))
+    {
         return Err(corrupt());
     }
     checked_round(workflow)?;
@@ -361,8 +362,14 @@ mod tests {
         assert_eq!(record["state"]["progress"], "business state");
         assert_eq!(checked(&record).unwrap()["progress"], false);
         assert_eq!(with_saved(&record, json!(null))["progress"], false);
-        assert_eq!(with_request(&record, "k", "answer", None)["progress"], false);
-        assert_eq!(with_investigation(&record, "k", json!({}))["progress"], false);
+        assert_eq!(
+            with_request(&record, "k", "answer", None)["progress"],
+            false
+        );
+        assert_eq!(
+            with_investigation(&record, "k", json!({}))["progress"],
+            false
+        );
     }
 
     #[test]
@@ -383,33 +390,55 @@ mod tests {
         assert_eq!(super::bind_input(&bound, "A", None).unwrap(), expected);
         let mut continued = expected.clone();
         continued["inputRef"] = json!("B");
-        assert_eq!(super::bind_input(&bound, "B", Some("A")).unwrap(), continued);
-        assert_eq!(super::bind_input(&original, "B", Some("A")).unwrap(), original);
+        assert_eq!(
+            super::bind_input(&bound, "B", Some("A")).unwrap(),
+            continued
+        );
+        assert_eq!(
+            super::bind_input(&original, "B", Some("A")).unwrap(),
+            original
+        );
         assert_eq!(with_saved(&bound, json!(1))["inputRef"], "A");
         assert_eq!(with_request(&bound, "next", "text", None)["inputRef"], "A");
         assert_eq!(with_investigation(&bound, "i", json!({}))["inputRef"], "A");
         assert_eq!(super::with_investigations(&bound, &[])["inputRef"], "A");
         assert_eq!(super::callback_view(&bound)["inputRef"], "A");
         bound["requests"]["stable"]["metadata"]["nested"][0] = json!("changed");
-        assert_eq!(original["requests"]["stable"]["metadata"]["nested"][0], Value::Null);
+        assert_eq!(
+            original["requests"]["stable"]["metadata"]["nested"][0],
+            Value::Null
+        );
     }
 
     #[test]
     fn invalid_input_refs_and_binding_mismatches_are_corruption() {
         let original = initial_record(json!({}), None, None);
-        for invalid in [json!(null), json!(""), json!(false), json!(1), json!([]), json!({})] {
+        for invalid in [
+            json!(null),
+            json!(""),
+            json!(false),
+            json!(1),
+            json!([]),
+            json!({}),
+        ] {
             let mut record = original.clone();
             record["inputRef"] = invalid;
-            for error in [checked(&record).unwrap_err(), super::bind_input(&record, "B", Some("A")).unwrap_err()] {
+            for error in [
+                checked(&record).unwrap_err(),
+                super::bind_input(&record, "B", Some("A")).unwrap_err(),
+            ] {
                 assert_eq!(error.code, "corrupt-session");
                 assert_eq!(error.status, 503);
             }
         }
         let bound = super::bind_input(&original, "A", None).unwrap();
         for (record, request, previous) in [
-            (&bound, "B", None), (&bound, "B", Some("wrong")),
-            (&bound, "", Some("A")), (&bound, "B", Some("")),
-            (&original, "", None), (&original, "B", Some("")),
+            (&bound, "B", None),
+            (&bound, "B", Some("wrong")),
+            (&bound, "", Some("A")),
+            (&bound, "B", Some("")),
+            (&original, "", None),
+            (&original, "B", Some("")),
         ] {
             let error = super::bind_input(record, request, previous).unwrap_err();
             assert_eq!(error.code, "corrupt-session");

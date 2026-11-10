@@ -156,7 +156,10 @@ impl Fixture {
         }
     }
     fn file(&self, kind: &str) -> PathBuf {
-        self.dir.path().join(kind).join(format!("{}.jsonl", self.id))
+        self.dir
+            .path()
+            .join(kind)
+            .join(format!("{}.jsonl", self.id))
     }
     fn rows(&self, kind: &str) -> Vec<Value> {
         std::fs::read_to_string(self.file(kind))
@@ -249,7 +252,12 @@ impl Fixture {
     }
     async fn open(&self, server: &AgentServer, kind: &str) -> Arc<Session> {
         server
-            .create_session(kind, &self.id, json!({"namespace":"test","id":"owner"}))
+            .create_session(
+                kind,
+                &self.id,
+                json!({"namespace":"test","id":"owner"}),
+                None,
+            )
             .await
             .unwrap()
     }
@@ -259,7 +267,10 @@ async fn done(session: &Arc<Session>) {
         .await
         .unwrap();
     assert_eq!(value["status"], "completed", "{value}");
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
+    tokio::time::timeout(WAIT, session.when_idle())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 /// 物理 assistant 纠正消息:没有工具声明,按交付顺序排列。
@@ -300,7 +311,10 @@ fn assert_correction(
 ) -> (String, Value) {
     let records = f.records(kind);
     let messages = correction_messages(&records);
-    assert!(ordinal < messages.len(), "{kind}: correction {ordinal} exists");
+    assert!(
+        ordinal < messages.len(),
+        "{kind}: correction {ordinal} exists"
+    );
     let (key, message) = messages[ordinal].clone();
     assert_eq!(message["role"], "assistant");
     assert!(
@@ -313,7 +327,14 @@ fn assert_correction(
     let source = records[&format!("request:{reference}")].clone();
     assert_eq!(source["purpose"], "answer");
     assert_eq!(source["result"]["stop"], "stop");
-    assert_eq!(source["origin"], json!(if kind == "loop" { "loop-round" } else { "investigation" }));
+    assert_eq!(
+        source["origin"],
+        json!(if kind == "loop" {
+            "loop-round"
+        } else {
+            "investigation"
+        })
+    );
     assert!(
         source["owner"]["conversationKey"]
             .as_str()
@@ -400,12 +421,15 @@ async fn workflow_correction_keeps_adopted_blocks_and_the_local_ref_for_each_rou
     let f = Fixture::new();
     let first = plain("第一段纠正正文🙂\\\"");
     let second = plain("第二段纠正正文");
-    f.script.lane(vec![first.clone(), second.clone(), end_call()]);
+    f.script
+        .lane(vec![first.clone(), second.clone(), end_call()]);
     let server = f.server("flow", None);
     let session = f.open(&server, "flow").await;
     done(&session).await;
-    let (first_reference, _) = assert_correction(&f, &session, "flow", 0, "第一段纠正正文🙂\\\"", &first);
-    let (second_reference, _) = assert_correction(&f, &session, "flow", 1, "第二段纠正正文", &second);
+    let (first_reference, _) =
+        assert_correction(&f, &session, "flow", 0, "第一段纠正正文🙂\\\"", &first);
+    let (second_reference, _) =
+        assert_correction(&f, &session, "flow", 1, "第二段纠正正文", &second);
     assert_ne!(first_reference, second_reference);
     let records = f.records("flow");
     // 同一调查 turn 的两轮各自引用自己的请求,第二轮的纠正不认领第一轮的来源。
@@ -414,8 +438,18 @@ async fn workflow_correction_keeps_adopted_blocks_and_the_local_ref_for_each_rou
         records[&format!("request:{second_reference}")]["owner"]["turnId"]
     );
     let requests = f.script.requests();
-    assert_payload_item(&requests, &first_reference, "第一段纠正正文🙂\\\"", &first["blocks"]);
-    assert_payload_item(&requests, &second_reference, "第二段纠正正文", &second["blocks"]);
+    assert_payload_item(
+        &requests,
+        &first_reference,
+        "第一段纠正正文🙂\\\"",
+        &first["blocks"],
+    );
+    assert_payload_item(
+        &requests,
+        &second_reference,
+        "第二段纠正正文",
+        &second["blocks"],
+    );
     server.close().await;
 }
 
@@ -435,8 +469,14 @@ async fn loop_correction_uses_the_same_round_path_in_its_own_round_namespace() {
     let conversation = source["owner"]["conversationKey"].as_str().unwrap();
     assert!(conversation.ends_with(":r1:k"), "{conversation}");
     assert!(records[conversation]["messageCount"].as_u64().unwrap() > 2);
-    assert_eq!(records["workflow"]["investigations"]["k"]["status"], "completed");
-    assert_eq!(records["workflow"]["investigations"]["k"]["candidate"], json!({"answer":"done"}));
+    assert_eq!(
+        records["workflow"]["investigations"]["k"]["status"],
+        "completed"
+    );
+    assert_eq!(
+        records["workflow"]["investigations"]["k"]["candidate"],
+        json!({"answer":"done"})
+    );
     assert!(source["historySource"]["branchId"].is_null());
     assert!(source["historySource"]["head"].is_null());
     assert_payload_item(&f.script.requests(), &reference, text, &first["blocks"]);
@@ -502,8 +542,11 @@ async fn default_adapter_wire_carries_the_correction_body_and_the_estimate_stays
     first.push_str(&sse(json!({"content":text}), None));
     first.push_str(&sse(json!({}), Some("stop")));
     first.push_str("data: [DONE]\n\n");
-    let mut terminal = sse(json!({"tool_calls":[{"index":0,"id":"end-provider","type":"function",
-        "function":{"name":"end","arguments":"{\"answer\":\"done\"}"}}]}), Some("tool_calls"));
+    let mut terminal = sse(
+        json!({"tool_calls":[{"index":0,"id":"end-provider","type":"function",
+        "function":{"name":"end","arguments":"{\"answer\":\"done\"}"}}]}),
+        Some("tool_calls"),
+    );
     terminal.push_str("data: [DONE]\n\n");
     let (base, worker) = endpoint(vec![first, terminal]);
     let server = f.server("flow", Some(&base));
@@ -577,7 +620,11 @@ async fn large_correction_is_one_canonical_artifact_with_a_cold_zero_sample_read
     assert_eq!(cold.response(&reference).unwrap(), body);
     assert_eq!(cold.response(&reference).unwrap()["text"], json!(text));
     assert_eq!(std::fs::read_to_string(f.file("flow")).unwrap(), serialized);
-    assert_eq!(f.script.requests().len(), sampled, "cold reads never sample");
+    assert_eq!(
+        f.script.requests().len(),
+        sampled,
+        "cold reads never sample"
+    );
     cold_server.close().await;
 }
 
@@ -586,7 +633,8 @@ async fn cancelled_before_adoption_writes_no_late_correction_pair() {
     let _serial = SERIAL.lock().await;
     let hold = Arc::new(Hold::default());
     let f = Fixture::with(Some(hold.clone()), None);
-    f.script.lane(vec![plain("late correction body"), end_call()]);
+    f.script
+        .lane(vec![plain("late correction body"), end_call()]);
     let server = f.server("flow", None);
     let session = f.open(&server, "flow").await;
     let submission = session.submit("r1", "material").unwrap();
@@ -607,13 +655,22 @@ async fn cancelled_before_adoption_writes_no_late_correction_pair() {
     hold.release.add_permits(1);
     let value = tokio::time::timeout(WAIT, driving).await.unwrap().unwrap();
     assert_eq!(value["status"], "cancelled", "{value}");
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
+    tokio::time::timeout(WAIT, session.when_idle())
+        .await
+        .unwrap()
+        .unwrap();
     let records = f.records("flow");
     assert!(correction_messages(&records).is_empty());
-    assert!(!records.values().any(|value| value["content"]
-        .as_str()
-        .is_some_and(|content| content.starts_with("Runtime feedback:"))));
-    assert!(!records.values().any(|value| value.get("responseRef").is_some()));
+    assert!(!records.values().any(|value| {
+        value["content"]
+            .as_str()
+            .is_some_and(|content| content.starts_with("Runtime feedback:"))
+    }));
+    assert!(
+        !records
+            .values()
+            .any(|value| value.get("responseRef").is_some())
+    );
     server.close().await;
 }
 
@@ -662,22 +719,36 @@ async fn close_before_adoption_keeps_a_recoverable_checkpoint_and_writes_no_late
     let _ = tokio::time::timeout(WAIT, driving).await;
     let records = f.records("flow");
     // 关闭先立起资格闸门:迟到正文既不采用,也不形成任何纠正对。
-    assert!(correction_messages(&records).is_empty(), "close wins before any correction write");
-    assert!(!records.values().any(|value| value["content"]
-        .as_str()
-        .is_some_and(|content| content.starts_with("Runtime feedback:"))));
-    assert!(!records.values().any(|value| value.get("responseRef").is_some()));
+    assert!(
+        correction_messages(&records).is_empty(),
+        "close wins before any correction write"
+    );
+    assert!(!records.values().any(|value| {
+        value["content"]
+            .as_str()
+            .is_some_and(|content| content.starts_with("Runtime feedback:"))
+    }));
+    assert!(
+        !records
+            .values()
+            .any(|value| value.get("responseRef").is_some())
+    );
     assert!(
         records.values().all(|value| value.get("result").is_none()),
         "no result was adopted after close"
     );
     assert!(
-        records.iter().any(|(key, value)| key.starts_with("attempt:")
-            && value["error"]["code"] == "stop-unknown"),
+        records
+            .iter()
+            .any(|(key, value)| key.starts_with("attempt:")
+                && value["error"]["code"] == "stop-unknown"),
         "the original pending attempt is settled as unknown"
     );
     // 关闭不是业务取消:检查点仍 active,输入未收尾,恢复后可重做这次纠正。
-    assert_eq!(records["workflow"]["investigations"]["k"]["status"], "active");
+    assert_eq!(
+        records["workflow"]["investigations"]["k"]["status"],
+        "active"
+    );
     assert_eq!(records["input:r1"]["status"], "accepted");
     let turn = records["conversation:investigation:k"]["turnId"]
         .as_str()

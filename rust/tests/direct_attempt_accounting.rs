@@ -125,7 +125,7 @@ fn server(
 }
 async fn open(owner: &AgentServer) -> Arc<Session> {
     owner
-        .create_session("flow", ID, json!({"namespace":"test","id":"alice"}))
+        .create_session("flow", ID, json!({"namespace":"test","id":"alice"}), None)
         .await
         .unwrap()
 }
@@ -301,10 +301,12 @@ async fn valid_text_keeps_attempt_and_stable_cache_in_one_batch() {
         workflow["value"]["requests"]["direct"],
         json!({"status":"completed","responseRef":reference})
     );
-    assert!(!workflow["value"]["requests"]["direct"]
-        .as_object()
-        .unwrap()
-        .contains_key("text"));
+    assert!(
+        !workflow["value"]["requests"]["direct"]
+            .as_object()
+            .unwrap()
+            .contains_key("text")
+    );
     assert_eq!(session.response(reference).unwrap()["text"], "accepted");
     assert_eq!(protocol.calls.load(Ordering::SeqCst), 1);
     assert_eq!(usage(&session)["totals"]["tokens"]["total"], 9);
@@ -352,14 +354,13 @@ async fn real_journal_limit_propagates_without_success_or_cache() {
         .filter(|(id, _)| id.starts_with("request:"))
         .collect();
     assert!(!request_records.is_empty());
-    assert!(request_records
-        .iter()
-        .all(|(_, request)| request.get("result").is_none()));
+    assert!(
+        request_records
+            .iter()
+            .all(|(_, request)| request.get("result").is_none())
+    );
     assert_eq!(
-        held["workflow"]["saved"]["1"]
-            .as_str()
-            .unwrap()
-            .len(),
+        held["workflow"]["saved"]["1"].as_str().unwrap().len(),
         1_040_000
     );
     assert!(

@@ -205,7 +205,7 @@ fn server(path: &Path, probe: &Arc<Probe>, looped: bool, declared: bool) -> Agen
 }
 async fn open(owner: &AgentServer, probe: &Arc<Probe>) -> Arc<Session> {
     let session = owner
-        .create_session("flow", ID, json!({"namespace":"test","id":"owner"}))
+        .create_session("flow", ID, json!({"namespace":"test","id":"owner"}), None)
         .await
         .unwrap();
     *probe.session.lock().unwrap() = Arc::downgrade(&session);
@@ -678,7 +678,10 @@ async fn concurrent_cache_commit_rejects_the_old_projection_instead_of_overwriti
     assert_eq!(workflow(dir.path())["saved"], json!({}));
     // Physical row omits the text behind the explicit reference; the logical value keeps it.
     assert!(saved["workflow"]["requests"]["new"].get("text").is_none());
-    assert_eq!(logical(&saved, &saved["workflow"])["requests"]["new"]["text"], "answer");
+    assert_eq!(
+        logical(&saved, &saved["workflow"])["requests"]["new"]["text"],
+        "answer"
+    );
     assert_eq!(workflow(dir.path())["progress"], json!({"saved":{}}));
     context.save(json!("fresh")).unwrap();
     assert_eq!(

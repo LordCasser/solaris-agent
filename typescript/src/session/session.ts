@@ -2,7 +2,7 @@
 import { AttemptObservations } from './attempts.js';
 import { branchSessionView } from './branchView.js';
 import { sessionView, submissionView } from '../core/surface/views.js';
-import type { SessionView, SubmissionResult } from '../core/surface/views.js';
+import type { ImplementationView, SessionView, SubmissionResult } from '../core/surface/views.js';
 import { RESERVED_TOOL_NAMES } from '../definitions/tool.js';
 import type { ToolAccess, ToolDefinition } from '../definitions/tool.js';
 import type { Channel } from '../definitions/channel.js';
@@ -15,6 +15,7 @@ import { stoppedUnknownAttempt } from '../core/model/attempt.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { conversationInit } from '../core/conversation/conversation.js';
 import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
+import { BINDING_KEY, bindingRecord, checkedBinding } from '../records/binding.js';
 import { LOOP_KEY } from '../records/loop.js';
 import { WORKFLOW_KEY } from '../records/checkpoint.js';
 import type { WorkflowRecord } from '../records/checkpoint.js';
@@ -25,7 +26,7 @@ import { adoptChildren } from '../core/conversation/delegation/child.js';
 import { notify } from '../core/conversation/delegation/waitGraph.js';
 import type { DelegationBinding } from '../definitions/delegation.js';
 import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
-import { isJsonObject } from '../util/json.js';
+import { isJsonObject, clone } from '../util/json.js';
 import type { Change, Journal } from '../storage/journal.js';
 import { deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js';
 import { resolveSecret } from './credential.js';
@@ -44,9 +45,9 @@ import { SETTLED, TERMINAL } from './status.js';
 import { stageAdmission as stageWorkflowAdmission, WorkflowSession } from './workflow.js';
 import { evaluateProgress } from './progress.js';
 import { Submission } from './submission.js';
-import { rewind as rewindBranch, safePoints as safePointPage } from './timeline.js';
-import type { RewindReceipt, RewindRequest, SafePointPage, SafePointQuery } from './timeline.js';
-import { checkedTimeline, visible } from '../records/timeline.js';
+import { rewind as rewindBranch, safePoints as safePointPage, expectedHead, openWork } from './timeline.js';
+import type { BranchRef, RewindReceipt, RewindRequest, SafePointPage, SafePointQuery } from './timeline.js';
+import { checkedTimeline, CURRENT_KEY, hasOpenWork, visible } from '../records/timeline.js';
 import type { PointKind } from '../records/timeline.js';
 import { decorateTimeline } from './timelineCommit.js';
 import { captureHistory, historyConversations, readContext, readHistory } from './history.js';
@@ -76,15 +77,17 @@ import type { UsageQuery, UsageView } from '../core/surface/usage.js';
 /** The action vocabulary every host authorization callback may see.
 
     `submit` decides the admission of a new input id (design-f12 D1); a
-    replayed id keeps its original `read`. */
-export type Action = 'create' | 'submit' | 'execute' | 'read' | 'cancel' | 'rewind';
+    replayed id keeps its original `read`. `configure` decides one explicit
+    implementation rebind, ruled for the session's own bound principal. */
+export type Action = 'create' | 'submit' | 'execute' | 'read' | 'cancel' | 'rewind' | 'delete' | 'configure';
 
 export type { ToolAccess };
 
 export type Access = {
   action: Action;
   channel: string;
-  sessionId: string;
+  /** Null on channel-scoped decisions such as the authorized session list. */
+  sessionId: string | null;
   principal: unknown;
   tool?: ToolAccess;
   /** Original complete model key, only on response-body read qualification. */
@@ -201,10 +204,26 @@ export type SessionOptions = {
   authorize: Authorize;
   resolveCredential: ResolveCredential;
   principal: unknown;
+  /** The deployed implementation identity this server's channel presents. */
+  availableHash: string;
+  /** Optional create metadata; saved inside the first initialization batch. */
+  metadata?: unknown;
   createdAt: string;
 };
 
 export type RestoreOptions = Omit<SessionOptions, 'createdAt'>;
+
+/** What one explicit rebind confirms: the snapshot it expects and the deployment it accepts. */
+export type RebindRequest = { expectedHead: unknown; implementationHash: unknown };
+
+/** Whether the committed current marker still equals the caller's whole snapshot.
+
+    The comparison is the exact `{branchId, head}` pair, never the head alone:
+    an empty new branch still points at the node it forked from, so a request
+    that only the head still matches is stale and must not rebind again. */
+function currentMatches(record: Record<string, unknown>, expected: BranchRef): boolean {
+  return Object.keys(record).length === 2 && record.branchId === expected.branchId && record.head === expected.head;
+}
 
 /** Pass one action decision to the host callback.
 
@@ -356,6 +375,14 @@ export class Session {
   readonly resolveCredential: ResolveCredential;
   readonly principal: unknown;
   readonly createdAt: string;
+  /** The deployed implementation identity this server's channel presents.
+
+      A fresh session is born bound to it (the init batch persists the first
+      binding snapshot); restore replaces the bound hash with the persisted
+      record's value — or null for journals written before bindings. */
+  readonly availableHash: string;
+  /** The binding the session recorded; null keeps its original reopen behaviour. */
+  boundHash: string | null;
   readonly submissions = new Map<string, Submission>();
   /** The interactive state; null for every other channel kind. */
   readonly interactive: InteractiveSession | null;
@@ -423,6 +450,8 @@ export class Session {
     this.resolveCredential = options.resolveCredential;
     this.principal = options.principal;
     this.createdAt = options.createdAt;
+    this.availableHash = options.availableHash;
+    this.boundHash = options.availableHash;
     const channel = options.channel;
     this.delegation = this.buildDelegation(channel, options.delegation);
     this.interactive = channel.kind === 'interactive' ? new InteractiveSession(this, channel) : null;
@@ -490,8 +519,15 @@ export class Session {
       toolSources: captureToolSources(options),
     };
     if (channel.kind !== 'generation') sessionRecord.maxConcurrentTools = channel.limits.maxConcurrentTools ?? 1;
+    // The optional create metadata is part of the same atomic batch: session
+    // identity, owner and metadata are one committed fact. An omitted or null
+    // metadata keeps the record without the key.
+    if (options.metadata !== undefined && options.metadata !== null) sessionRecord.metadata = options.metadata;
     const init: Change[] = [{ id: 'session', value: sessionRecord }];
     if (channel.kind === 'interactive') init.push(...conversationInit(channel.instructions, createdAt));
+    // Born bound: the creation-time binding snapshot commits atomically in
+    // the same initial batch, after the business facts, before the timeline.
+    init.push({ id: BINDING_KEY, value: bindingRecord(options.availableHash, createdAt) });
     const session = new Session({ ...options, channel, createdAt });
     session.appendBusiness(init, channel.kind === 'interactive' ? 'interactive-start' : undefined);
     session.interactive?.adoptBatch(init);
@@ -506,6 +542,10 @@ export class Session {
     }
     const channel = restoredToolConcurrency(options.channel, created.maxConcurrentTools);
     const session = new Session({ ...options, channel, createdAt: created.createdAt });
+    const binding = options.journal.records.get(BINDING_KEY);
+    // A journal written before bindings existed carries none: it keeps its
+    // original reopen behaviour instead of inventing a bound identity.
+    session.boundHash = binding === undefined ? null : checkedBinding(binding).boundHash;
     session.stop = adoptedStop(options.journal.records.get('stop'));
     if (channel.kind === 'interactive') {
       session.interactiveState().reopen();
@@ -722,9 +762,19 @@ export class Session {
 
       Interactive/workflow summaries derive status, branch and activity from
       the current branch's own inputs and main turns. The generation/loop view
-      keeps its existing input status and optional schedule projection. */
+      keeps its existing input status and optional schedule projection. Saved
+      create metadata is part of the view; a session created without one
+      carries no `metadata` key. */
   view(): SessionView {
     this.check('read');
+    return this.viewProjection();
+  }
+
+  /** Build the view body; the caller owns the read decision.
+
+      `listSessions` reuses this projection after its own per-item
+      authorization so a listed session costs exactly one callback. */
+  viewProjection(): SessionView {
     const kind = this.channel.kind;
     if (kind === 'interactive' || kind === 'workflow') {
       const timeline = checkedTimeline(this.journal.records);
@@ -737,13 +787,23 @@ export class Session {
       }
       const branch = current === null ? null : { branchId: current.branchId, head: current.head };
       const summary = branchSessionView(records, kind, branch);
-      const view = sessionView(this.sessionId, this.channel.name, kind, summary.status, this.createdAt);
+      const view = sessionView(this.sessionId, this.channel.name, kind, summary.status, this.createdAt, null, this.implementationView());
       view.branch = summary.branch;
       view.active = summary.active;
-      return view;
+      return this.withMetadata(view);
     }
     const status = this.inputRecord === null ? 'open' : this.inputRecord.status;
-    return sessionView(this.sessionId, this.channel.name, kind, status, this.createdAt, this.loop?.view());
+    return this.withMetadata(sessionView(this.sessionId, this.channel.name, kind, status, this.createdAt, this.loop?.view(), this.implementationView()));
+  }
+
+  /** Attach the saved create metadata as an independent copy.
+
+      The saved record is the single source; a session created without
+      metadata carries no `metadata` key at all. */
+  private withMetadata(view: SessionView): SessionView {
+    const created = this.journal.records.get('session');
+    if (isJsonObject(created) && 'metadata' in created) view.metadata = clone(created.metadata);
+    return view;
   }
 
   /** Read numeric usage from one physical snapshot, with current read authority at delivery. */
@@ -1183,10 +1243,72 @@ export class Session {
       : loop !== null ? loop.settleRecovery()
       : workflow !== null ? this.settleWorkflow(workflow)
       : this.settleInterrupted();
+    // The implementation gate rules before the execute gate: work recorded
+    // under the original binding never resumes under a different one —
+    // rebind, not recover, is what accepts a changed deployment.
+    if (this.implementationDrifted()) throw new ServiceError('implementation-incompatible', 409);
     this.check('execute');
     if (resume !== null) return resume();
     if (interactive !== null) return interactive.resumeQueue();
     return false;
+  }
+
+  /** Whether the recorded binding no longer names the deployed implementation.
+
+      A session without a binding record keeps its original behaviour: the
+      journal proves no drift, so no gate may invent one. */
+  private implementationDrifted(): boolean {
+    return this.boundHash !== null && this.boundHash !== this.availableHash;
+  }
+
+  /** The implementation section of the view, once a binding exists. */
+  private implementationView(): ImplementationView | null {
+    if (this.boundHash === null) return null;
+    return { boundHash: this.boundHash, availableHash: this.availableHash, compatible: this.boundHash === this.availableHash };
+  }
+
+  /** Accept the deployed implementation at a quiescent turn boundary.
+
+      First-version scope is the interactive kind only; other kinds refuse
+      with `unsupported-capability` and never migrate a workflow checkpoint.
+      The request format is checked first (a malformed body is 400), then
+      the current `configure` decision for the session's own bound
+      principal, then the caller's confirmations: the exact committed
+      `{branchId, head}` marker (`stale-branch`/409 otherwise) and the
+      deployed hash (`implementation-mismatch`/409 otherwise), and finally
+      the quiescence criterion — the same open-work source `rewind` and
+      delete read, which for interactive is exactly the contract's
+      "initial or turn-finished" boundary (in-flight calls, queued or
+      pending inputs, pending auxiliary deliveries and open children keep
+      it busy, `session-busy`/409, never implicitly cancelled). All checks
+      and the append share one synchronous segment, so no admission, stop
+      or terminal can interleave. Committing appends the binding snapshot;
+      a session already bound to the deployed hash accepts the same
+      confirmation idempotently without appending. Nothing else changes:
+      no input, no history, no frozen request, no branch head. */
+  rebind(request: RebindRequest): void {
+    if (this.channel.kind !== 'interactive') throw new ServiceError('unsupported-capability');
+    const expected = expectedHead(request.expectedHead);
+    const { implementationHash } = request;
+    if (typeof implementationHash !== 'string' || implementationHash === '') throw new ServiceError('invalid-input');
+    this.check('configure');
+    const current = this.journal.records.get(CURRENT_KEY);
+    if (!isJsonObject(current)) throw new ServiceError('corrupt-session', 503);
+    if (!currentMatches(current, expected)) throw new ServiceError('stale-branch', 409);
+    if (implementationHash !== this.availableHash) throw new ServiceError('implementation-mismatch', 409);
+    if (hasOpenWork(openWork(this))) throw new ServiceError('session-busy', 409);
+    if (this.boundHash !== this.availableHash) this.commitRebind();
+  }
+
+  /** Append the accepted binding snapshot and adopt it as the live bound hash.
+
+      The append bypasses the timeline decorator on purpose: a rebind adds
+      no node and must not move the branch head the caller just confirmed.
+      The binding record is coordination, not activity, so no watcher sees
+      it; the journal's version history keeps every earlier snapshot. */
+  private commitRebind(): void {
+    this.journal.append([{ id: BINDING_KEY, value: bindingRecord(this.availableHash, now()) }]);
+    this.boundHash = this.availableHash;
   }
 
   /** Settlement half of generation recovery: the interrupted input closes

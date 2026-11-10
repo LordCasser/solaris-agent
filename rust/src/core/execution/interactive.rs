@@ -201,7 +201,10 @@ async fn round(
             )? {
                 return Ok(Flow::Stopped);
             }
-            after_result(session, submission, record, specs, batch, &result, deadline, &reference).await
+            after_result(
+                session, submission, record, specs, batch, &result, deadline, &reference,
+            )
+            .await
         }
         Err(error) => {
             let error = bounded(error);
@@ -268,5 +271,13 @@ async fn after_result(
         return Ok(Flow::Settled);
     }
     let calls = adopted_calls(result).map_err(bounded)?;
-    run_batch(session, submission, record, batch, &calls, Some((result, reference))).await
+    run_batch(
+        session,
+        submission,
+        record,
+        batch,
+        &calls,
+        Some((result, reference)),
+    )
+    .await
 }

@@ -16,7 +16,7 @@
 
 ## 范围边界
 
-重写后的包是进程内 SDK:HTTP/SSE 交付、认证、SSE 观察与部署归使用方,`python/` 无 http/skill/adapters 目录,本目录不为它们规定实现约束。根合同已规定而当前尚未实现的能力(MCP 工具、usage 逐字段确认与查询、watch/activity、session metadata 与删除、channel rebind、rewind 与安全点命令、压缩触发与提交)没有 Python 实现落点,因此不在语言层规格登记;缺口与逐语言状态见[实现矩阵](../../docs/implementation-matrix.md)与根 [OpenSpec 入口](../../openspec/README.md),语言层规格通过不代表共同能力已交付。
+重写后的包是进程内 SDK:HTTP/SSE 交付、认证、SSE 观察与部署归使用方,`python/` 无 http/skill/adapters 目录,本目录不为它们规定实现约束。根合同已规定而当前尚未实现的能力(MCP 工具、usage 逐字段确认与查询、watch/activity、channel rebind、rewind 与安全点命令、压缩触发与提交)没有 Python 实现落点,因此不在语言层规格登记(session metadata 与 open/list/delete 已随 close-contract-gaps B 落地,见[语言包 README](../README.md));缺口与逐语言状态见[实现矩阵](../../docs/implementation-matrix.md)与根 [OpenSpec 入口](../../openspec/README.md),语言层规格通过不代表共同能力已交付。
 
 模块职责、文件清单与开发细节见[语言包 README](../README.md)和[源码入口](../src/solaris_agent/README.md);行为依据见[多语言 SDK 边界](../../openspec/specs/multilanguage-sdk/spec.md)与[会话服务](../../openspec/specs/session-service/spec.md)。
 

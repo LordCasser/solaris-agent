@@ -33,8 +33,8 @@ pub use errors::Error;
 pub use llm::{ModelStream, Protocol};
 pub use server::{AgentServer, ServerOptions};
 pub use session::{
-    ActivityQuery, Authorize, CancelOptions, CancelScope, Decision, MessageQuery, QueueChoice,
-    ResolveCredential, Session, Submission, InputQuery, ToolFactsQuery, ToolValueQuery, UsageQuery,
-    WatchQuery, WatchStream,
+    ActivityQuery, Authorize, CancelOptions, CancelScope, Decision, InputQuery, MessageQuery,
+    QueueChoice, ResolveCredential, Session, Submission, ToolFactsQuery, ToolValueQuery,
+    UsageQuery, WatchQuery, WatchStream,
 };
 pub use util::time::{Clock, use_clock};

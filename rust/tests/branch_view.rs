@@ -165,7 +165,12 @@ fn server(path: &Path, channels: Vec<Channel>, protocol: Arc<Script>) -> AgentSe
 
 async fn open(owner: &AgentServer, channel: &str, id: &str) -> Arc<Session> {
     owner
-        .create_session(channel, id, json!({"namespace": "test", "id": "alice"}))
+        .create_session(
+            channel,
+            id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
         .await
         .unwrap()
 }
@@ -300,7 +305,15 @@ async fn workflow_view_stays_empty_after_cold_reopen_then_tracks_continuation() 
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["channel", "createdAt", "kind", "sessionId", "status"]
+        // close-contract-gaps C 起,创建即绑定的 session 恒附 implementation 三元组。
+        [
+            "channel",
+            "createdAt",
+            "implementation",
+            "kind",
+            "sessionId",
+            "status"
+        ]
     );
     let initial_view = session.view().unwrap();
     assert_eq!(initial_view["status"], "open");

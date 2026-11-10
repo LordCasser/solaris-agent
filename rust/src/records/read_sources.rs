@@ -247,7 +247,7 @@ mod tests {
             ("loop", vec!["left_tool", "right_tool"]),
         ] {
             owner
-                .create_session(kind, &id, principal.clone())
+                .create_session(kind, &id, principal.clone(), None)
                 .await
                 .unwrap();
             let path = directory.path().join(kind).join(format!("{id}.jsonl"));
@@ -289,7 +289,7 @@ mod tests {
         let owner = server(directory.path(), redeployed, tools);
         for (kind, path, bytes) in before {
             owner
-                .create_session(kind, &id, principal.clone())
+                .create_session(kind, &id, principal.clone(), None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -334,7 +334,7 @@ mod tests {
         let principal = json!({"namespace":"test","id":"owner"});
         let path = directory.path().join("chat").join(format!("{id}.jsonl"));
         let error = owner
-            .create_session("chat", &id, principal.clone())
+            .create_session("chat", &id, principal.clone(), None)
             .await
             .err()
             .unwrap();
@@ -346,7 +346,7 @@ mod tests {
         // A repeated create must fail again: no live Session was adopted on rejection.
         assert_eq!(
             owner
-                .create_session("chat", &id, principal.clone())
+                .create_session("chat", &id, principal.clone(), None)
                 .await
                 .err()
                 .unwrap()
@@ -360,7 +360,10 @@ mod tests {
             vec![chat()],
             vec![tool("main_tool", "small")],
         );
-        owner.create_session("chat", &id, principal).await.unwrap();
+        owner
+            .create_session("chat", &id, principal, None)
+            .await
+            .unwrap();
         assert_eq!(
             tool_sources(&saved(&path), "main_tool").unwrap(),
             Some(vec!["small".into()])
@@ -396,7 +399,10 @@ mod tests {
             .map(|name| tool(name, "current"))
             .collect(),
         );
-        owner.create_session("gen", &id, principal).await.unwrap();
+        owner
+            .create_session("gen", &id, principal, None)
+            .await
+            .unwrap();
         let error = tool_sources(&saved(&path), "end").unwrap_err();
         assert_eq!(
             (error.code.as_str(), error.status),

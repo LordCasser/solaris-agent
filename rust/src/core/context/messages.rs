@@ -12,13 +12,19 @@ pub(crate) fn project_history(
     conversation: &Value,
 ) -> Result<Vec<Value>> {
     let corrupt = || Error::new("corrupt-session", 503);
-    let identity = conversation["conversationId"].as_str().ok_or_else(corrupt)?;
-    let count = conversation["messageCount"].as_u64()
-        .filter(|count| *count > 0).ok_or_else(corrupt)?;
+    let identity = conversation["conversationId"]
+        .as_str()
+        .ok_or_else(corrupt)?;
+    let count = conversation["messageCount"]
+        .as_u64()
+        .filter(|count| *count > 0)
+        .ok_or_else(corrupt)?;
     let prefix = format!("message:{identity}:");
     let mut messages = Vec::new();
     for (key, message) in records.range(prefix.clone()..) {
-        let Some(index) = key.strip_prefix(&prefix) else { break; };
+        let Some(index) = key.strip_prefix(&prefix) else {
+            break;
+        };
         let index: u64 = index.parse().map_err(|_| corrupt())?;
         if message["index"].as_u64() != Some(index) || index >= count {
             return Err(corrupt());
@@ -174,10 +180,17 @@ mod frozen_history_tests {
     #[test]
     fn explicit_reference_preserves_the_exact_original_json() {
         let original = referenced();
-        assert_eq!(build_interactive_messages(&[original.clone()]), vec![original]);
+        assert_eq!(
+            build_interactive_messages(&[original.clone()]),
+            vec![original]
+        );
         // Context copies the explicit field; canonical validation belongs to Session/codec.
-        let explicit_null = json!({"role":"assistant","responseRef":null,"index":3,"content":"x","blocks":[]});
-        assert_eq!(build_interactive_messages(&[explicit_null.clone()]), vec![explicit_null]);
+        let explicit_null =
+            json!({"role":"assistant","responseRef":null,"index":3,"content":"x","blocks":[]});
+        assert_eq!(
+            build_interactive_messages(&[explicit_null.clone()]),
+            vec![explicit_null]
+        );
     }
 
     #[test]
@@ -204,11 +217,14 @@ mod frozen_history_tests {
             json!({"role":"assistant","content":"legacy","index":3,"future":false}),
         ];
         let mut projected = build_interactive_messages(&history);
-        assert_eq!(projected, vec![
-            json!({"role":"assistant","content":"","blocks":[]}),
-            json!({"role":"assistant","content":"x","blocks":[{"type":"reasoning","text":""},{"type":"text","text":"x"}],"toolCalls":[]}),
-            json!({"role":"assistant","content":"legacy"}),
-        ]);
+        assert_eq!(
+            projected,
+            vec![
+                json!({"role":"assistant","content":"","blocks":[]}),
+                json!({"role":"assistant","content":"x","blocks":[{"type":"reasoning","text":""},{"type":"text","text":"x"}],"toolCalls":[]}),
+                json!({"role":"assistant","content":"legacy"}),
+            ]
+        );
         projected[1]["blocks"][0]["text"] = json!("changed");
         assert_eq!(history[1]["blocks"][0]["text"], "");
         history[1]["blocks"][1]["text"] = json!("changed history");
@@ -223,30 +239,60 @@ mod frozen_history_tests {
             json!({"role":"user","content":business,"index":1,"blocks":[],"responseRef":"ignored"}),
             json!({"role":"tool","content":"receipt","index":8,"turnId":"old-turn","callRef":"call:old-turn:0","callId":"provider-0","name":"fetch","isError":false,"blocks":[],"future":null}),
         ];
-        assert_eq!(build_interactive_messages(&history), vec![
-            json!({"role":"system","content":"prefix"}),
-            json!({"role":"user","content":business}),
-            json!({"role":"tool","content":"receipt","callRef":"call:old-turn:0","callId":"provider-0","name":"fetch","isError":false}),
-        ]);
+        assert_eq!(
+            build_interactive_messages(&history),
+            vec![
+                json!({"role":"system","content":"prefix"}),
+                json!({"role":"user","content":business}),
+                json!({"role":"tool","content":"receipt","callRef":"call:old-turn:0","callId":"provider-0","name":"fetch","isError":false}),
+            ]
+        );
     }
 
     #[test]
     fn original_source_matching_uses_full_metadata_on_the_original_cid_path() {
-        let original = vec![json!({"role":"system","content":"prefix","index":0}), referenced()];
+        let original = vec![
+            json!({"role":"system","content":"prefix","index":0}),
+            referenced(),
+        ];
         let records = BTreeMap::from([
             ("message:original-cid:0".into(), original[0].clone()),
             ("message:original-cid:7".into(), original[1].clone()),
-            ("message:other-cid:7".into(), json!({"role":"assistant","index":7,"content":"other lifecycle"})),
+            (
+                "message:other-cid:7".into(),
+                json!({"role":"assistant","index":7,"content":"other lifecycle"}),
+            ),
         ]);
-        let selected = project_history(&records, &json!({"conversationId":"original-cid","messageCount":8})).unwrap();
+        let selected = project_history(
+            &records,
+            &json!({"conversationId":"original-cid","messageCount":8}),
+        )
+        .unwrap();
         assert_eq!(selected, original);
         let frozen = build_interactive_messages(&selected);
-        assert_eq!(source_messages(&records, &original, &frozen, "original-cid").unwrap(), original);
-        for field in ["index", "turnId", "requestId", "createdAt", "responseRef", "blocks", "future", "toolCalls", "callRef"] {
+        assert_eq!(
+            source_messages(&records, &original, &frozen, "original-cid").unwrap(),
+            original
+        );
+        for field in [
+            "index",
+            "turnId",
+            "requestId",
+            "createdAt",
+            "responseRef",
+            "blocks",
+            "future",
+            "toolCalls",
+            "callRef",
+        ] {
             let mut changed = frozen.clone();
             changed[1][field] = json!("different");
             let error = source_messages(&records, &original, &changed, "original-cid").unwrap_err();
-            assert_eq!((error.code.as_str(), error.status), ("corrupt-session", 503), "{field}");
+            assert_eq!(
+                (error.code.as_str(), error.status),
+                ("corrupt-session", 503),
+                "{field}"
+            );
         }
         assert_eq!(original[1], referenced());
     }

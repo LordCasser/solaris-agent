@@ -109,6 +109,10 @@ pub(crate) struct SessionState {
     pub(crate) schedule: Option<Value>,
     /// 由调度派生的那一个进程内定时器;调度是它的唯一来源。
     pub(crate) timer: Option<Timer>,
+    /// session 的绑定指纹:最近一次被接受的实现绑定哈希。创建即绑定为当时
+    /// 的部署标识;restore 换成持久 `binding` 记录的最新 revision(写入
+    /// binding 之前的旧日志保持 None,不虚构绑定);rebind 追加后镜像新值。
+    pub(crate) bound_hash: Option<String>,
     /// session 自己的弱引用,由 `Session::attach` 在 `Arc` 建立后填上;唤醒回调据此
     /// 回到 session 而不形成所有权环(派生规则见 [loop](r#loop.rs))。
     pub(crate) session: Weak<super::handle::Session>,
@@ -143,6 +147,7 @@ impl SessionState {
             checkpoint: None,
             schedule: None,
             timer: None,
+            bound_hash: None,
             session: Weak::new(),
             active: None,
             stop: None,
@@ -327,12 +332,15 @@ impl SessionState {
         for ((_, _, index), observation) in handles.iter().zip(&guards) {
             observation.merge_into(&mut frozen[*index]["value"]);
         }
-        let mut held: Vec<(String, u64, &mut crate::core::model::observation::Observation)> =
-            handles
-                .iter()
-                .zip(guards.iter_mut())
-                .map(|((identity, _, _), guard)| (identity.0.clone(), identity.1, &mut **guard))
-                .collect();
+        let mut held: Vec<(
+            String,
+            u64,
+            &mut crate::core::model::observation::Observation,
+        )> = handles
+            .iter()
+            .zip(guards.iter_mut())
+            .map(|((identity, _, _), guard)| (identity.0.clone(), identity.1, &mut **guard))
+            .collect();
         let seq = self.commit_held(&frozen, &mut held)?;
         drop(held);
         for observation in guards.iter_mut() {
@@ -402,7 +410,11 @@ impl SessionState {
     fn commit_held(
         &mut self,
         changes: &[Value],
-        held: &mut [(String, u64, &mut crate::core::model::observation::Observation)],
+        held: &mut [(
+            String,
+            u64,
+            &mut crate::core::model::observation::Observation,
+        )],
     ) -> crate::errors::Result<u64> {
         let decorated = super::timeline_commit::decorate(
             self.kind,
@@ -415,11 +427,13 @@ impl SessionState {
         self.settle_previews(&decorated, held);
         let previews: Vec<super::watch::HeldPreview> = held
             .iter()
-            .map(|(reference, number, observation)| super::watch::HeldPreview {
-                identity: (reference.clone(), *number),
-                retained: observation.retained,
-                blocks: observation.preview().map(<[Value]>::to_vec),
-            })
+            .map(
+                |(reference, number, observation)| super::watch::HeldPreview {
+                    identity: (reference.clone(), *number),
+                    retained: observation.retained,
+                    blocks: observation.preview().map(<[Value]>::to_vec),
+                },
+            )
             .collect();
         super::watch::publish(self, seq, &decorated, &previews);
         Ok(seq)
@@ -436,7 +450,11 @@ impl SessionState {
     fn settle_previews(
         &mut self,
         changes: &[Value],
-        held: &mut [(String, u64, &mut crate::core::model::observation::Observation)],
+        held: &mut [(
+            String,
+            u64,
+            &mut crate::core::model::observation::Observation,
+        )],
     ) {
         for change in changes {
             let key = change["id"].as_str().unwrap_or_default();
@@ -449,16 +467,11 @@ impl SessionState {
                     continue;
                 };
                 let request = self.journal.records().get(&format!("request:{reference}"));
-                if let Some(slot) = held
-                    .iter_mut()
-                    .find(|(held_ref, held_number, _)| {
-                        held_ref.as_str() == reference && *held_number == number
-                    })
-                {
+                if let Some(slot) = held.iter_mut().find(|(held_ref, held_number, _)| {
+                    held_ref.as_str() == reference && *held_number == number
+                }) {
                     settle_attempt(slot.2, value, request);
-                } else if let Some(handle) =
-                    self.attempt_observations.get(&(reference, number))
-                {
+                } else if let Some(handle) = self.attempt_observations.get(&(reference, number)) {
                     let mut observation = crate::core::model::observation::lock(handle);
                     settle_attempt(&mut observation, value, request);
                 }
@@ -466,8 +479,7 @@ impl SessionState {
                 && value["responseRef"].as_str().is_some_and(|r| !r.is_empty())
             {
                 self.drop_previews(value["responseRef"].as_str(), None, held);
-            } else if key.starts_with(INPUT_PREFIX)
-                && value["delivery"].as_str() == Some("claimed")
+            } else if key.starts_with(INPUT_PREFIX) && value["delivery"].as_str() == Some("claimed")
             {
                 // 有效 steer 接纳使原 plain/end 完成候选失效:同批丢弃其草稿。
                 self.drop_previews(None, value["turnId"].as_str(), held);
@@ -488,7 +500,11 @@ impl SessionState {
         &mut self,
         reference: Option<&str>,
         turn: Option<&str>,
-        held: &mut [(String, u64, &mut crate::core::model::observation::Observation)],
+        held: &mut [(
+            String,
+            u64,
+            &mut crate::core::model::observation::Observation,
+        )],
     ) {
         let mut stale = Vec::new();
         for (identity, handle) in &self.attempt_observations {
@@ -939,7 +955,9 @@ fn settle_attempt_identity(rest: &str, value: &Value) -> Option<(String, u64)> {
             return Some((reference.to_owned(), number));
         }
     }
-    value["number"].as_u64().map(|number| (rest.to_owned(), number))
+    value["number"]
+        .as_u64()
+        .map(|number| (rest.to_owned(), number))
 }
 
 /// 一条终态 attempt 记录对其预览句柄的裁决:succeeded 的 conversation answer
@@ -972,13 +990,15 @@ fn settle_attempt(
 /// 切片借用(`'a`)与 guard 内部借用(`'b`)解耦:返回值只随切片借用存活,
 /// 同一次 settle 里可以先查保留状态、再裁决丢弃。
 fn held_mut<'a, 'b>(
-    held: &'a mut [(String, u64, &'b mut crate::core::model::observation::Observation)],
+    held: &'a mut [(
+        String,
+        u64,
+        &'b mut crate::core::model::observation::Observation,
+    )],
     identity: &(String, u64),
 ) -> Option<&'a mut crate::core::model::observation::Observation> {
     held.iter_mut()
-        .find(|(reference, number, _)| {
-            reference.as_str() == identity.0 && *number == identity.1
-        })
+        .find(|(reference, number, _)| reference.as_str() == identity.0 && *number == identity.1)
         .map(|(_, _, observation)| &mut **observation)
 }
 

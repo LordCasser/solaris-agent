@@ -269,7 +269,7 @@ fn assemble_with(
 
 async fn open(server: &AgentServer, channel: &str, session_id: &str) -> Arc<Session> {
     server
-        .create_session(channel, session_id, principal())
+        .create_session(channel, session_id, principal(), None)
         .await
         .unwrap()
 }

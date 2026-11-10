@@ -52,8 +52,7 @@ pub(crate) async fn run_attempt(
                 // observation 锁之后调用:observation 锁不得反向取得 state 锁,
                 // 折叠完成后的通知是非阻塞的本地事件,失败静默丢弃。
                 Some("delta") => {
-                    let notify =
-                        super::observation::lock(&observations).observe_delta(&event)?;
+                    let notify = super::observation::lock(&observations).observe_delta(&event)?;
                     if let Some(notify) = notify {
                         notify();
                     }

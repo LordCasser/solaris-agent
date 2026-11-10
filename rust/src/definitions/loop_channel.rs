@@ -325,7 +325,10 @@ mod tests {
             }),
             ..channel(vec![configuration("probe")])
         };
-        assert_eq!(define_loop_channel(bad_bounds).unwrap_err().code, "invalid-delegation");
+        assert_eq!(
+            define_loop_channel(bad_bounds).unwrap_err().code,
+            "invalid-delegation"
+        );
         // 目标缺 `end` schema 与名字非法同样是 `invalid-delegation`(同一份规则)。
         let no_end = LoopChannel {
             delegation: Some(Delegation {
@@ -337,7 +340,10 @@ mod tests {
             }),
             ..channel(vec![configuration("probe")])
         };
-        assert_eq!(define_loop_channel(no_end).unwrap_err().code, "invalid-delegation");
+        assert_eq!(
+            define_loop_channel(no_end).unwrap_err().code,
+            "invalid-delegation"
+        );
         let bad_name = LoopChannel {
             delegation: Some(Delegation {
                 max_children: 1,
@@ -346,7 +352,10 @@ mod tests {
             }),
             ..channel(vec![configuration("probe")])
         };
-        assert_eq!(define_loop_channel(bad_name).unwrap_err().code, "invalid-delegation");
+        assert_eq!(
+            define_loop_channel(bad_name).unwrap_err().code,
+            "invalid-delegation"
+        );
 
         // 合法声明被保存,`as_workflow` 投影带着同一份声明。
         let defined = define_loop_channel(LoopChannel {
@@ -359,10 +368,7 @@ mod tests {
         })
         .unwrap();
         let declared = defined.delegation.as_ref().unwrap();
-        assert_eq!(
-            (declared.max_generation, declared.max_children),
-            (2, 4)
-        );
+        assert_eq!((declared.max_generation, declared.max_children), (2, 4));
         assert_eq!(declared.target("helper").unwrap().model, "prov/text");
         assert_eq!(
             defined

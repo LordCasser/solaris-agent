@@ -103,7 +103,12 @@ pub(super) fn encode(
         }
         // A request can own a result and frozen history in the same revision.
         if id.starts_with("request:") {
-            for message in value.get_mut("messages").and_then(Value::as_array_mut).into_iter().flatten() {
+            for message in value
+                .get_mut("messages")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
                 if message.get("responseRef").is_some() {
                     let object = message.as_object_mut().ok_or_else(corrupt)?;
                     object.remove("content");
@@ -202,7 +207,12 @@ pub(super) fn decode(
         let id = change["id"].as_str().ok_or_else(corrupt)?;
         let value = &change["value"];
         if id.starts_with("request:") {
-            for (ordinal, message) in value["messages"].as_array().into_iter().flatten().enumerate() {
+            for (ordinal, message) in value["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
                 if message.get("responseRef").is_some() {
                     if message.get("content").is_some() || message.get("blocks").is_some() {
                         return Err(corrupt());
@@ -422,13 +432,15 @@ fn source_identity(request: &Value) -> Result<(&str, &str)> {
 }
 
 fn payload_messages(request: &Value) -> impl Iterator<Item = &Value> {
-    request["messages"].as_array().into_iter().flatten()
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|message| message.get("responseRef").is_some())
 }
 
 fn validate_message_body(message: &Value, result: &Value) -> Result<()> {
-    if message.get("content") != result.get("text")
-        || message.get("blocks") != result.get("blocks")
+    if message.get("content") != result.get("text") || message.get("blocks") != result.get("blocks")
     {
         return Err(corrupt());
     }
@@ -453,7 +465,9 @@ fn payload_original<'a>(
     let original = *candidate.get(message_key.as_str()).ok_or_else(corrupt)?;
     let expected = original.as_object().ok_or_else(corrupt)?;
     let actual = message.as_object().ok_or_else(corrupt)?;
-    if !expected.keys().chain(actual.keys())
+    if !expected
+        .keys()
+        .chain(actual.keys())
         .filter(|key| !matches!(key.as_str(), "content" | "blocks"))
         .all(|key| expected.get(key) == actual.get(key))
     {
@@ -565,7 +579,10 @@ fn inherited_cache(
     let source_input = source.get(&source_input_key).ok_or_else(corrupt)?;
     if source_input["requestId"].as_str() != Some(source_ref)
         || source_workflow["inputRef"].as_str() != Some(source_ref)
-        || source_workflow.get("requests").and_then(|entries| entries.get(key)) != Some(entry)
+        || source_workflow
+            .get("requests")
+            .and_then(|entries| entries.get(key))
+            != Some(entry)
     {
         return Err(corrupt());
     }
@@ -573,7 +590,10 @@ fn inherited_cache(
 }
 
 fn nonempty_string(value: &Value) -> Result<&str> {
-    value.as_str().filter(|value| !value.is_empty()).ok_or_else(corrupt)
+    value
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(corrupt)
 }
 
 fn body_path(path: &Path, digest: &str) -> PathBuf {

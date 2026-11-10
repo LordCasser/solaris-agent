@@ -149,7 +149,7 @@ fn assemble(data_dir: &Path, protocol: Arc<ScriptProtocol>) -> AgentServer {
 
 async fn open(server: &AgentServer) -> Arc<Session> {
     server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap()
 }
@@ -224,7 +224,9 @@ async fn oversized_interrupt_and_send_is_rejected_without_stopping_or_registerin
 
     let committed = changes(data_dir.path(), &session);
     assert!(
-        committed.iter().all(|change| change["id"] != "input:oversized"),
+        committed
+            .iter()
+            .all(|change| change["id"] != "input:oversized"),
         "the refused input must have no durable fact"
     );
     assert!(
@@ -235,8 +237,7 @@ async fn oversized_interrupt_and_send_is_rejected_without_stopping_or_registerin
         .and_then(|input| input["turnId"].as_str().map(str::to_owned))
         .expect("the running input must be bound to a turn");
     assert_eq!(
-        record(data_dir.path(), &session, &format!("turn:{turn_id}"))
-            .unwrap()["status"],
+        record(data_dir.path(), &session, &format!("turn:{turn_id}")).unwrap()["status"],
         "running",
         "the rejected batch must leave the original turn running"
     );

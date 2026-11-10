@@ -6,7 +6,7 @@
 
 本规格按语言分层引用:[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)(原生边界与版本)、[session-service](../../../../openspec/specs/session-service/spec.md)(接纳、恢复、卷独占)、[session-configuration](../../../../openspec/specs/session-configuration/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md)、[model-catalog](../../../../openspec/specs/model-catalog/spec.md)、[usage-statistics](../../../../openspec/specs/usage-statistics/spec.md) 与 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)。
 
-实现位于 `rust/src/`(单 crate `solaris-agent`,edition 2024,`rust-version = "1.89"`),本规格的每条约束都以该树中现有文件或目录为落点并可在其中核对;落点路径相对 `rust/`。重写后从零生长的 crate 只实现进程内 SDK:HTTP/SSE 交付、认证与部署归使用方,crate 内没有 http/adapters/skill 目录,`axum` 既不是直接依赖也不是 dev 依赖。根合同已规定而当前没有 Rust 实现落点的能力(MCP 工具、watch、session metadata 与删除、channel rebind、压缩触发与采用提交、会话内容预览)不在本规格登记;它们的缺口由根合同与[实现矩阵](../../../../docs/implementation-matrix.md)记录,不因本文件存在而被视为已交付。
+实现位于 `rust/src/`(单 crate `solaris-agent`,edition 2024,`rust-version = "1.89"`),本规格的每条约束都以该树中现有文件或目录为落点并可在其中核对;落点路径相对 `rust/`。重写后从零生长的 crate 只实现进程内 SDK:HTTP/SSE 交付、认证与部署归使用方,crate 内没有 http/adapters/skill 目录,`axum` 既不是直接依赖也不是 dev 依赖。根合同已规定而当前没有 Rust 实现落点的能力(MCP 工具、配置/技能运行时选择;个别条款保留的 watch/预览单列语句是既有陈旧)不在本规格登记;它们的缺口由根合同与[实现矩阵](../../../../docs/implementation-matrix.md)记录,不因本文件存在而被视为已交付。
 
 ## Requirements
 
@@ -511,9 +511,15 @@ workflow 调查与委派 child SHALL 复用 `core/tool/batch.rs` 的 `run_batch`
 
 ### Requirement: session 记录绑定 channel 与 owner,重开不自动恢复
 
-> 来源:旧 native-runtime「Rust session 按 channel 绑定实现并显式 rebind」+「Rust recover 保留枚举时的对象身份」的打开语义;改写(新树无 rebind、`bindingId`、implementation_hashes、metadata、list/delete、`storage_gate` 与孤立目录跳过;registry 键与归属核对改为 `(channel, sessionId)` + `{namespace, id}`)。
+> 来源:旧 native-runtime「Rust session 按 channel 绑定实现并显式 rebind」+「Rust recover 保留枚举时的对象身份」的打开语义;改写(新树无 rebind、`bindingId`、implementation_hashes 与 `storage_gate`;registry 键与归属核对改为 `(channel, sessionId)` + `{namespace, id}`)。close-contract-gaps B 起补齐会话管理面:create metadata、显式 open、授权列举与静止删除,共同行为合同见根 [session-service「创建、打开与恢复各自明确」「Session metadata 原子创建与读取」「授权的 Session 列举」「仅删除静止 Session」](../../../../openspec/specs/session-service/spec.md),本规格只规定 Rust 落点。
 
-`AgentServer::create_session(channel, session_id, principal)` SHALL 以 `(channel, sessionId)` 为 registry 键(同 ID 的不同 channel 是两个 session),先做 `create` 动作授权与 `session_id` 的 uuid 形状校验(`invalid-session-id`/400),再按 `data_dir/<channel>/<sessionId>.jsonl` 打开:命中 registry 时 SHALL 先经 `verify_logged` 核对内存对象的持久记录;未命中则 `Journal::open`,`seq == 0` 走 `initialize`(把 `{sessionId, channel, kind, owner, createdAt}` 随首批持久化,interactive 另写主 conversation 与 0 号前缀消息),已有日志先核对再 `Session::restore`。`verify_logged` SHALL 要求持久 `session` 记录的 `channel` 与请求一致(不一致 → `corrupt-session`/503,即日志放错了位置),并按 `principal_key` 以 `{namespace, id}` 核对 owner(不一致 → `forbidden`/403 且不泄露是否存在;记录没有 owner 时不声明归属,保持可重开)。`create_session` SHALL NOT 自动恢复或派发工作;只有宿主显式调用 `AgentServer::recover()` 才逐个 session 收尾未终态输入(interactive 以 `result-unknown` 关闭被打断 turn 并同批丢弃未启动队列、闭合该 turn 未配对调用;workflow/loop 以检查点为锚续行;挂起在已接纳 observe 等待上的子树续等),重复调用幂等。冷加载按 `create_session` 逐 ID 惰性进行,没有全卷扫描式恢复。
+`AgentServer::create_session(channel, session_id, principal, metadata)` SHALL 以 `(channel, sessionId)` 为 registry 键(同 ID 的不同 channel 是两个 session),先经 `server/agent_server.rs` 的 `metadata_value` 校验可选 metadata(显式非 object → `invalid-metadata`/400,在任何持久化与授权之前;省略与 JSON null 同形),再做 `create` 动作授权与 `session_id` 的 uuid 形状校验(`invalid-session-id`/400),然后按 `data_dir/<channel>/<sessionId>.jsonl` 打开:命中 registry 时 SHALL 先经 `verify_logged` 核对内存对象的持久记录;未命中则 `Journal::open`,`seq == 0` 走 `initialize`(把 `{sessionId, channel, kind, owner, createdAt}` 与命中的 `metadata` 随同一首批原子持久化,interactive 另写主 conversation 与 0 号前缀消息),已有日志经共用的 `restore_logged`(先核对再按原快照恢复并发上限)走 `Session::restore`;幂等重试返回首个保存的 metadata,重试参数不覆盖。落在 `deleted` 墓碑残件上的重试 SHALL 先经 `clear_session_files` 补完清理再初始化全新对象。`verify_logged` SHALL 要求持久 `session` 记录的 `channel` 与请求一致(不一致 → `corrupt-session`/503,即日志放错了位置),并按 `principal_key` 以 `{namespace, id}` 核对 owner(不一致 → `forbidden`/403 且不泄露是否存在;记录没有 owner 时不声明归属,保持可重开)。`create_session` SHALL NOT 自动恢复或派发工作;只有宿主显式调用 `AgentServer::recover()` 才逐个 session 收尾未终态输入(interactive 以 `result-unknown` 关闭被打断 turn 并同批丢弃未启动队列、闭合该 turn 未配对调用;workflow/loop 以检查点为锚续行;挂起在已接纳 observe 等待上的子树续等),重复调用幂等。冷加载按 `create_session`/`open_session` 逐 ID 惰性进行,没有全卷扫描式恢复。
+
+`AgentServer::open_session(channel, session_id, principal)` SHALL 在 `read` 裁决之后只打开已存在对象:活句柄核对归属后原样返回;冷日志经 `restore_logged` 恢复并登记(`Session::attach` 交出弱引用),不调度任何工作;缺失、未初始化、撕裂或带墓碑的日志以 `session-not-found`/404 拒绝且零新建(撕裂尾修后的空文件保持为空)。
+
+`AgentServer::list_sessions(channel, principal)` SHALL 是只读列举:channel 级 `read` 把门(`require_authority` 的 `sessionId` 为 `None`),活 session 按 registry 快照排序后逐项经 `Session::view_projection` 投影并各复核一次当前 `read`,他人主体(以 `{namespace, id}` 比对)不出现且不发起回调;冷 session 经 `cold_view` 加载日志只投影、从不登记,被移除与未初始化的日志跳过,放错或损坏的日志按 `corrupt-session` 报告。结果为排序后的有界全集。宿主授权回调 SHALL 在 registry 锁外发起(`if let` 表达式的临时锁守卫不得跨过任何可能重新取锁的调用)。
+
+`AgentServer::delete_session(channel, session_id)` SHALL 仅删除静止 session:`delete` 裁决针对对象自己绑定的 principal(对象缺失时不发起回调);忙碌判据 `delete_busy` 复用 [`session/read.rs`](../../src/session/read.rs) 的 `open_work_of`(含已开始的关闭)并加一条「loop 调度仍持未来触发」(`holds_no_wait` 取反)。busy 复核与墓碑提交 SHALL 共享"registry 锁 + session 提交锁"的同一段同步边界,成功按序提交 `deleted` 墓碑(`{"sessionId","channel","deletedAt"}`)、结束观察、关闭 Journal 句柄、移出 registry,最后 `clear_session_files` 删除日志文件与 artifact 目录(unlink/rmtree 失败 → `storage-failed`/503)。墓碑使清理中断的残件不再被 list/open/recover/同 ID create 呈现为有效 session;open 只读不代清理,重复 delete 与同 ID create 补完清理后分别报 404 与建立全新对象。
 
 #### Scenario: 错放日志或 channel 不一致
 - **WHEN** 请求的 channel 名与日志中 `session` 记录不一致
@@ -522,6 +528,30 @@ workflow 调查与委派 child SHALL 复用 `core/tool/batch.rs` 的 `run_batch`
 #### Scenario: 他人 owner 与冷重开
 - **WHEN** 请求 principal 的 `{namespace, id}` 与持久 owner 不同,或 owner 与请求一致但上一进程已崩溃
 - **THEN** 前者返回 `forbidden`/403 且不透露存在性;后者重放成功后不自动派发,等宿主显式 `recover()`
+
+#### Scenario: metadata 三态与幂等首存
+- **WHEN** create 携带 object metadata、省略、显式 null 或非 object(含对已存在 session 的幂等重试)
+- **THEN** 非 object 在任何持久化之前以 `invalid-metadata`/400 拒绝且零文件零追加;object 与身份、归属同批原子保存;幂等重试返回首个保存值
+
+#### Scenario: 清理中断的残件不复活
+- **WHEN** 墓碑已提交但文件清理失败(如目录只读导致 unlink 失败),随后 open、重复 delete、同 ID create、list 与 recover
+- **THEN** delete 报 `storage-failed`/503 且对象已移出可见集合;open 只读保持 404 不清文件;重复 delete 补完清理后报 404;同 ID create 补完清理后建立全新对象;list 跳过、recover 不复活
+
+真实入口验证位于 `tests/session_management.rs`(12 项,含删除与新输入竞争的忙碌拒绝、已停止 loop 的删除、孤儿与损坏日志的列举处理)。
+
+### Requirement: 实现指纹与显式重绑定(close-contract-gaps C)
+
+> 来源:根 [session-service「Session 实现依赖和显式重绑定」](../../../../openspec/specs/session-service/spec.md);镜像已验收的 Python 参考,结构循 Rust 惯例。
+
+`server/implementation.rs` SHALL 在装配期为每个 channel 计算全局实现标识(availableHash)并存入 [`Binding`](../../src/server/agent_server.rs) 的 `available_hash`:descriptor 只收该 channel 声明冻结面中影响执行与恢复的输入——kind、声明指令、解析目录身份(provider id + 目录条目)、排序后的解析工具名、采样声明(输出 token 上限)、恢复上限子集(`maxModelCalls`/`maxToolCalls`——恢复续行按原事实对新部署上限重查;`timeoutMs`/`maxQueuedInputs` 只在接纳时生效、`maxConcurrentTools` 创建即随 session 快照固化,三者不入哈希)、workflow/loop 各命名配置的同形声明、委派目标与 loop `intervalMs`。provider 传输字段(baseUrl/auth)、凭证、回调与其他 channel 的声明面 SHALL NOT 进入 descriptor——无关 channel 或无关装配变化不得使任何 session 不兼容。序列化取 canonical JSON(`serde_json` 键字典序紧凑输出)后 sha256,同声明跨重启逐字节稳定;哈希只在本语言声明面内比较,不承诺与其他语言对同一声明逐字节相同。
+
+`create_session` 的初始化批 SHALL 原子首存 `binding` 记录(`{boundHash, availableHash, boundAt}`,bound 即创建时的 availableHash;形状与回放校验由 [records/binding.rs](../../src/records/binding.rs) 承接,偏离是 `corrupt-session`/503),创建即绑定;冷开经 `Session::restore` 读取该键最新 revision。无 `binding` 记录的旧日志 SHALL 保持原行为:无 `implementation` 视图段、无恢复门、不虚构绑定。有绑定的 session 的视图与列表项 SHALL 恒附 `implementation:{boundHash, availableHash, compatible}`。
+
+检测到漂移(bound≠available)时 session SHALL 保持可查询、允许既有通用取消;`Session::recover()` 的收尾段照常按共享停止顺序落盘(含到期中断的 deadline 终态),随后实现门在 `execute` 门**之前**以 `implementation-incompatible`/409 拒绝续行(零重驱动、零装表、零晋升),不自动用新实现恢复。
+
+`AgentServer::rebind_session(channel, session_id, expected_head, implementation_hash)` SHALL 为显式重绑入口,错误优先级固化为「kind→格式→授权→业务」:非 interactive 直接 `unsupported-capability`/400(零 configure 回调,workflow checkpoint 不隐式迁移);`expected_head` 必须为恰携非空 `branchId`/`head` 两键的对象、`implementation_hash` 非空,否则 400。`configure` 三态裁决 SHALL 针对 session 绑定的 principal 且在任何锁外发起;session 解析与 delete 同形(活句柄直用,冷日志加载不进 registry,缺失/已移除 `session-not-found`/404)。业务复核(整对 `{branchId, head}` 与已提交 current 比较 → `stale-branch`/409;部署标识 → `implementation-mismatch`/409;[`open_work_of`](../../src/session/read.rs) 同源静止判据 → `session-busy`/409 不隐式取消)与绑定追加 SHALL 共享 session 提交锁的同一段同步边界([session/rebind.rs](../../src/session/rebind.rs))。成功追加新绑定快照(初始记录经 Journal 版本历史保留)、镜像 bound hash 并返回更新视图;已绑定当前部署的同参重复 SHALL 幂等成功且零追加。追加是纯物理 append:SHALL NOT 装饰 timeline(不建节点、不推进分支头)、不进观察通知、不改任何既有 input/历史/冻结 request/结果/检查点——只有其后新接纳的输入用新绑定。冷 session 可直接 rebind(不经 open、不进 registry;冷路径与并发 create 在同一把 registry 锁下串行)。
+
+真实入口验证位于 `tests/session_rebind.rs`(10 项,逐 Scenario 镜像 `python/tests/test_session_rebind.py`)。
 
 ### Requirement: 阻塞摘要在短提交锁内采用,来源按原版本复查
 

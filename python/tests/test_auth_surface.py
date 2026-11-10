@@ -8,7 +8,8 @@ decides by `read` at entry; `recover` decides by `execute` for the resume,
 not the settlement (B3+③): pure persistent fact disposal runs under every
 verdict, and only the re-drive, revival and queue-head promotion wait for
 allow. The action vocabulary every entry may emit is
-{create, submit, read, execute, cancel, rewind}.
+{create, submit, read, execute, cancel, rewind} (plus `delete`, exercised by
+the session-management tests).
 """
 
 import asyncio

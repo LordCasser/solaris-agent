@@ -229,9 +229,7 @@ impl Policy {
             if access["action"] == "read" {
                 policy.reads.lock().unwrap().push(access.clone());
             }
-            if *policy.deny_end.lock().unwrap()
-                && access["tool"]["name"].as_str() == Some("end")
-            {
+            if *policy.deny_end.lock().unwrap() && access["tool"]["name"].as_str() == Some("end") {
                 return Decision::Deny;
             }
             if let Some(decision) = *policy.model_sources.lock().unwrap() {
@@ -313,12 +311,14 @@ fn probe(name: &'static str, marker: &'static str) -> WorkflowConfiguration {
 }
 
 fn delegation_targets() -> Option<Delegation> {
-    Some(define_delegation(Delegation {
-        max_generation: 2,
-        max_children: 4,
-        targets: vec![probe("probe", CHILD)],
-    })
-    .unwrap())
+    Some(
+        define_delegation(Delegation {
+            max_generation: 2,
+            max_children: 4,
+            targets: vec![probe("probe", CHILD)],
+        })
+        .unwrap(),
+    )
 }
 
 fn flow_channel(advance: Advance) -> Channel {
@@ -366,6 +366,7 @@ async fn open(server: &AgentServer, channel: &str) -> Arc<Session> {
             channel,
             &uuid::Uuid::new_v4().to_string(),
             json!({"namespace": "test", "id": "alice"}),
+            None,
         )
         .await
         .unwrap()
@@ -380,7 +381,10 @@ async fn next_value(watch: &mut WatchStream) -> Value {
 }
 
 async fn next_error(watch: &mut WatchStream) -> Error {
-    match tokio::time::timeout(WAIT, watch.next()).await.expect("watch timeout") {
+    match tokio::time::timeout(WAIT, watch.next())
+        .await
+        .expect("watch timeout")
+    {
         Some(Err(error)) => error,
         Some(Ok(item)) => panic!("expected stream error, got {item}"),
         None => panic!("expected stream error, stream ended"),
@@ -426,11 +430,9 @@ fn delta_events(events: &[Value]) -> Vec<Value> {
 
 fn completed_all(item: &Value) -> bool {
     item["type"] == "activity"
-        && item["requests"]
-            .as_array()
-            .is_some_and(|rows| {
-                !rows.is_empty() && rows.iter().all(|row| row["status"] == "completed")
-            })
+        && item["requests"].as_array().is_some_and(|rows| {
+            !rows.is_empty() && rows.iter().all(|row| row["status"] == "completed")
+        })
 }
 
 fn completed_main_turn(item: &Value) -> bool {
@@ -443,7 +445,11 @@ fn completed_main_turn(item: &Value) -> bool {
 /// 按请求历史里最近的 create 回执找最新 child 对话 id。
 fn last_child_id(request: &Value) -> String {
     let mut id = String::new();
-    for message in request["payload"]["messages"].as_array().cloned().unwrap_or_default() {
+    for message in request["payload"]["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
         if message["role"] != "tool" {
             continue;
         }
@@ -475,7 +481,14 @@ async fn generation_delta_identity_reasoning_order_and_clearing() {
         )]),
     )]);
     let policy = Arc::new(Policy::default());
-    let server = server_with(directory.path(), generation_channel(), &script, &policy, vec![], 8192);
+    let server = server_with(
+        directory.path(),
+        generation_channel(),
+        &script,
+        &policy,
+        vec![],
+        8192,
+    );
     let session = open(&server, "gen").await;
     let mut watch = session.watch(WatchQuery::default()).unwrap();
     let initial = next_value(&mut watch).await;
@@ -520,11 +533,25 @@ async fn generation_delta_identity_reasoning_order_and_clearing() {
     for item in &deltas {
         assert_eq!(
             keys(item),
-            ["commitSeq", "conversationId", "delta", "sessionId", "turnId", "type"]
+            [
+                "commitSeq",
+                "conversationId",
+                "delta",
+                "sessionId",
+                "turnId",
+                "type"
+            ]
         );
         assert_eq!(
             keys(&item["delta"]),
-            ["attempt", "blockIndex", "kind", "requestRef", "sequence", "text"]
+            [
+                "attempt",
+                "blockIndex",
+                "kind",
+                "requestRef",
+                "sequence",
+                "text"
+            ]
         );
         // 无 conversation 的直接请求显式 null,不创建占位会话。
         assert_eq!(item["conversationId"], Value::Null);
@@ -564,7 +591,14 @@ async fn input_delta_partial_clears_after_its_message() {
         )]),
     )]);
     let policy = Arc::new(Policy::default());
-    let server = server_with(directory.path(), chat_channel(None, false), &script, &policy, vec![], 8192);
+    let server = server_with(
+        directory.path(),
+        chat_channel(None, false),
+        &script,
+        &policy,
+        vec![],
+        8192,
+    );
     let session = open(&server, "chat").await;
     let mut watched = session.watch(WatchQuery::default()).unwrap();
     let _ = next_value(&mut watched).await;
@@ -614,8 +648,14 @@ async fn input_delta_partial_clears_after_its_message() {
     );
     assert_eq!(message["message"]["responseRef"], reference);
     // 消息批先交原 message,再交清除草稿的 snapshot,最后才是 result。
-    let message_at = input_items.iter().rposition(|item| item["type"] == "message").unwrap();
-    let cleared_at = input_items.iter().rposition(|item| item["type"] == "snapshot").unwrap();
+    let message_at = input_items
+        .iter()
+        .rposition(|item| item["type"] == "message")
+        .unwrap();
+    let cleared_at = input_items
+        .iter()
+        .rposition(|item| item["type"] == "snapshot")
+        .unwrap();
     assert!(message_at < cleared_at);
     let cleared = &input_items[cleared_at];
     assert_eq!(cleared["partial"], Value::Null);
@@ -647,7 +687,14 @@ async fn invalid_known_fields_fail_the_attempt_along_invalid_stream() {
         )]),
     )]);
     let policy = Arc::new(Policy::default());
-    let server = server_with(directory.path(), generation_channel(), &script, &policy, vec![], 8192);
+    let server = server_with(
+        directory.path(),
+        generation_channel(),
+        &script,
+        &policy,
+        vec![],
+        8192,
+    );
     let session = open(&server, "gen").await;
     let mut watch = session.watch(WatchQuery::default()).unwrap();
     let _ = next_value(&mut watch).await;
@@ -694,7 +741,14 @@ async fn partials_flow_through_activity_and_steer_invalidation() {
         ]),
     )]);
     let policy = Arc::new(Policy::default());
-    let server = server_with(directory.path(), chat_channel(None, false), &script, &policy, vec![], 8192);
+    let server = server_with(
+        directory.path(),
+        chat_channel(None, false),
+        &script,
+        &policy,
+        vec![],
+        8192,
+    );
     let session = open(&server, "chat").await;
     let mut watched = session.watch(WatchQuery::default()).unwrap();
     let _ = next_value(&mut watched).await;
@@ -721,7 +775,10 @@ async fn partials_flow_through_activity_and_steer_invalidation() {
     })
     .await;
     let partial = marker.last().unwrap()["partials"][0].clone();
-    assert_eq!(partial["blocks"], json!([{"type": "text", "text": "first"}]));
+    assert_eq!(
+        partial["blocks"],
+        json!([{"type": "text", "text": "first"}])
+    );
     assert_eq!(partial["attempt"], 1);
     assert_eq!(partial["turnId"], first.last().unwrap()["turnId"]);
     // 有效 steer 使原完成候选失效:claim 同批丢弃其草稿,第二轮新块新序号。
@@ -746,8 +803,7 @@ async fn partials_flow_through_activity_and_steer_invalidation() {
     let claim = queued_items
         .iter()
         .find(|item| {
-            item["type"] == "snapshot"
-                && item["input"]["progress"]["phase"] == "conversation"
+            item["type"] == "snapshot" && item["input"]["progress"]["phase"] == "conversation"
         })
         .unwrap();
     assert_eq!(claim["partial"], Value::Null);
@@ -804,7 +860,14 @@ async fn parallel_child_interleaving_keeps_block_identity() {
             context.finish(json!([a?, b?]))
         })
     });
-    let server = server_with(directory.path(), flow_channel(advance), &script, &policy, vec![], 8192);
+    let server = server_with(
+        directory.path(),
+        flow_channel(advance),
+        &script,
+        &policy,
+        vec![],
+        8192,
+    );
     let session = open(&server, "flow").await;
     let mut watched = session.watch(WatchQuery::default()).unwrap();
     let _ = next_value(&mut watched).await;
@@ -834,16 +897,8 @@ async fn parallel_child_interleaving_keeps_block_identity() {
     assert_eq!(unique.len(), 2);
     // 每个 ref 自己的块身份与序号:交错到达也不串流、不跨 ref 合并。
     let expected = [
-        [
-            ("reasoning", "r1"),
-            ("text", "a1"),
-            ("text", "a2"),
-        ],
-        [
-            ("reasoning", "r2"),
-            ("text", "b1"),
-            ("text", "b2"),
-        ],
+        [("reasoning", "r1"), ("text", "a1"), ("text", "a2")],
+        [("reasoning", "r2"), ("text", "b1"), ("text", "b2")],
     ];
     for (index, reference) in unique.iter().enumerate() {
         let mine: Vec<&Value> = deltas
@@ -972,7 +1027,10 @@ async fn summary_retry_clears_failed_attempt_and_restarts_sequence() {
     let mut events: Vec<Value> = Vec::new();
     loop {
         let item = next_value(&mut watched).await;
-        let count = events.iter().filter(|event| event["type"] == "delta").count();
+        let count = events
+            .iter()
+            .filter(|event| event["type"] == "delta")
+            .count();
         let done = count >= 2 && item["type"] == "activity" && {
             item["requests"]
                 .as_array()
@@ -1010,7 +1068,9 @@ async fn summary_retry_clears_failed_attempt_and_restarts_sequence() {
     for event in events.iter().filter(|event| event["type"] == "activity") {
         if let Some(partials) = event["partials"].as_array() {
             assert!(
-                partials.iter().all(|partial| partial["requestRef"] != summary_ref),
+                partials
+                    .iter()
+                    .all(|partial| partial["requestRef"] != summary_ref),
                 "a failed summary draft must be dropped before notify"
             );
         }
@@ -1041,7 +1101,14 @@ async fn cancel_clears_draft_and_retained_window_before_settlement() {
         )]),
     )]);
     let policy = Arc::new(Policy::default());
-    let server = server_with(directory.path(), chat_channel(None, false), &script, &policy, vec![], 8192);
+    let server = server_with(
+        directory.path(),
+        chat_channel(None, false),
+        &script,
+        &policy,
+        vec![],
+        8192,
+    );
     let session = open(&server, "chat").await;
     let mut watched = session.watch(WatchQuery::default()).unwrap();
     let _ = next_value(&mut watched).await;
@@ -1080,7 +1147,10 @@ async fn cancel_clears_draft_and_retained_window_before_settlement() {
     stopping.await.unwrap().unwrap();
     let input_items = collect(&mut inputs, |item| item["type"] == "result").await;
     assert_eq!(submission.wait().await["status"], "cancelled");
-    let cleared_at = input_items.iter().rposition(|item| item["type"] == "snapshot").unwrap();
+    let cleared_at = input_items
+        .iter()
+        .rposition(|item| item["type"] == "snapshot")
+        .unwrap();
     assert_eq!(input_items[cleared_at]["partial"], Value::Null);
 }
 
@@ -1133,9 +1203,7 @@ async fn retained_window_reconnect_before_message_commit() {
     let parent_ref = drafted.last().unwrap()["delta"]["requestRef"].clone();
     // 两个会话的草稿都由本进程实际持有(child 的 chunk 可能稍后一拍折入)。
     for _ in 0..300 {
-        if session
-            .activity(ActivityQuery::default())
-            .unwrap()["partials"]
+        if session.activity(ActivityQuery::default()).unwrap()["partials"]
             .as_array()
             .is_some_and(|partials| partials.len() == 2)
         {
@@ -1157,9 +1225,11 @@ async fn retained_window_reconnect_before_message_commit() {
         let completed = view["requests"]
             .as_array()
             .is_some_and(|rows| rows.iter().any(|row| row["status"] == "completed"));
-        let retained = view["partials"]
-            .as_array()
-            .is_some_and(|partials| partials.iter().any(|partial| partial["requestRef"] == parent_ref));
+        let retained = view["partials"].as_array().is_some_and(|partials| {
+            partials
+                .iter()
+                .any(|partial| partial["requestRef"] == parent_ref)
+        });
         if completed && retained {
             break;
         }
@@ -1179,7 +1249,10 @@ async fn retained_window_reconnect_before_message_commit() {
         .iter()
         .find(|partial| partial["requestRef"] == parent_ref)
         .expect("the adopted plain answer keeps its draft until its message commits");
-    assert_eq!(retained["blocks"], json!([{"type": "text", "text": "done-draft"}]));
+    assert_eq!(
+        retained["blocks"],
+        json!([{"type": "text", "text": "done-draft"}])
+    );
     let mut reconnected = session.watch(WatchQuery::default()).unwrap();
     let snapshot = next_value(&mut reconnected).await;
     let retained: Vec<&Value> = snapshot["partials"]
@@ -1189,7 +1262,10 @@ async fn retained_window_reconnect_before_message_commit() {
         .filter(|partial| partial["requestRef"] == parent_ref)
         .collect();
     assert_eq!(retained.len(), 1);
-    assert_eq!(retained[0]["blocks"], json!([{"type": "text", "text": "done-draft"}]));
+    assert_eq!(
+        retained[0]["blocks"],
+        json!([{"type": "text", "text": "done-draft"}])
+    );
     let mut inputs = session
         .watch(WatchQuery {
             request_id: Some("r1"),
@@ -1205,11 +1281,20 @@ async fn retained_window_reconnect_before_message_commit() {
     // child 收束后消息提交:先 message,再清除 partial 的 snapshot,后 result。
     child_gate.release();
     let input_items = collect(&mut inputs, |item| item["type"] == "result").await;
-    let cleared_at = input_items.iter().rposition(|item| item["type"] == "snapshot").unwrap();
+    let cleared_at = input_items
+        .iter()
+        .rposition(|item| item["type"] == "snapshot")
+        .unwrap();
     assert_eq!(input_items[cleared_at]["partial"], Value::Null);
-    let message = input_items.iter().find(|item| item["type"] == "message").unwrap();
+    let message = input_items
+        .iter()
+        .find(|item| item["type"] == "message")
+        .unwrap();
     assert_eq!(message["message"]["responseRef"], parent_ref);
-    let message_at = input_items.iter().position(|item| item["type"] == "message").unwrap();
+    let message_at = input_items
+        .iter()
+        .position(|item| item["type"] == "message")
+        .unwrap();
     assert!(message_at < cleared_at);
     assert_eq!(
         submission.wait().await,
@@ -1332,7 +1417,10 @@ async fn pending_ask_authorizes_its_original_material() {
     assert_eq!(submission.wait().await["status"], "completed");
     *policy.deny_end.lock().unwrap() = true;
     loop {
-        match tokio::time::timeout(WAIT, watched.next()).await.expect("timeout") {
+        match tokio::time::timeout(WAIT, watched.next())
+            .await
+            .expect("timeout")
+        {
             None => panic!("stream ended before the revoked preview was refused"),
             Some(Ok(item)) => assert_ne!(item["type"], "delta"),
             Some(Err(error)) => {
@@ -1363,8 +1451,14 @@ async fn delta_delivery_revocation_and_unknown_end_the_observation() {
             )]),
         )]);
         let policy = Arc::new(Policy::default());
-        let server =
-            server_with(directory.path(), generation_channel(), &script, &policy, vec![], 8192);
+        let server = server_with(
+            directory.path(),
+            generation_channel(),
+            &script,
+            &policy,
+            vec![],
+            8192,
+        );
         let session = open(&server, "gen").await;
         let mut watch = session.watch(WatchQuery::default()).unwrap();
         let _ = next_value(&mut watch).await;
@@ -1372,7 +1466,10 @@ async fn delta_delivery_revocation_and_unknown_end_the_observation() {
         // 撤权只针对原 model 与原材料读取;基础 read 照常放行。
         *policy.model_sources.lock().unwrap() = Some(decision);
         loop {
-            match tokio::time::timeout(WAIT, watch.next()).await.expect("timeout") {
+            match tokio::time::timeout(WAIT, watch.next())
+                .await
+                .expect("timeout")
+            {
                 None => panic!("stream ended before refusal"),
                 Some(Ok(item)) => assert_ne!(item["type"], "delta"),
                 Some(Err(error)) => {
@@ -1396,10 +1493,20 @@ async fn thirty_two_notice_budget_counts_deltas_without_blocking() {
         .collect();
     let script = Script::new(vec![(
         CHAT,
-        Lane::new(vec![Play::streamed(chunks, Ending::Value(text_event("done")))]),
+        Lane::new(vec![Play::streamed(
+            chunks,
+            Ending::Value(text_event("done")),
+        )]),
     )]);
     let policy = Arc::new(Policy::default());
-    let server = server_with(directory.path(), generation_channel(), &script, &policy, vec![], 8192);
+    let server = server_with(
+        directory.path(),
+        generation_channel(),
+        &script,
+        &policy,
+        vec![],
+        8192,
+    );
     let session = open(&server, "gen").await;
     let mut watch = session.watch(WatchQuery::default()).unwrap();
     let _ = next_value(&mut watch).await;
@@ -1422,7 +1529,14 @@ async fn thirty_two_notice_budget_counts_deltas_without_blocking() {
         )]),
     )]);
     let policy = Arc::new(Policy::default());
-    let server = server_with(directory.path(), generation_channel(), &script, &policy, vec![], 8192);
+    let server = server_with(
+        directory.path(),
+        generation_channel(),
+        &script,
+        &policy,
+        vec![],
+        8192,
+    );
     let session = open(&server, "gen").await;
     let mut watch = session.watch(WatchQuery::default()).unwrap();
     let _ = next_value(&mut watch).await;

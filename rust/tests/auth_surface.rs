@@ -98,10 +98,7 @@ struct Step {
 
 impl Step {
     fn reply(result: Value) -> Self {
-        Self {
-            result,
-            hold: None,
-        }
+        Self { result, hold: None }
     }
 
     fn held(result: Value, hold: Arc<Hold>) -> Self {
@@ -199,9 +196,9 @@ impl Protocol for Script {
                 .expect("held model was neither released nor closed");
         }
         let result = step.result;
-        Ok(Box::pin(futures_util::stream::once(async move {
-            Ok(result)
-        })))
+        Ok(Box::pin(futures_util::stream::once(
+            async move { Ok(result) },
+        )))
     }
 }
 
@@ -415,7 +412,12 @@ fn options(
     }
 }
 
-fn server(dir: &Path, channels: Vec<Channel>, script: Arc<Script>, policy: &Arc<Policy>) -> AgentServer {
+fn server(
+    dir: &Path,
+    channels: Vec<Channel>,
+    script: Arc<Script>,
+    policy: &Arc<Policy>,
+) -> AgentServer {
     AgentServer::create(options(
         dir,
         channels,
@@ -430,7 +432,12 @@ fn server(dir: &Path, channels: Vec<Channel>, script: Arc<Script>, policy: &Arc<
 async fn open(owner: &AgentServer, channel: &str, id: &str) -> Arc<Session> {
     tokio::time::timeout(
         WAIT,
-        owner.create_session(channel, id, json!({"namespace": "test", "id": "alice"})),
+        owner.create_session(
+            channel,
+            id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        ),
     )
     .await
     .expect("session creation did not settle")
@@ -462,13 +469,26 @@ fn records(journal: &Path) -> BTreeMap<String, Value> {
     std::fs::read_to_string(journal)
         .unwrap()
         .lines()
-        .flat_map(|row| row.parse::<Value>().unwrap()["changes"].as_array().unwrap().clone())
-        .map(|change| (change["id"].as_str().unwrap().to_owned(), change["value"].clone()))
+        .flat_map(|row| {
+            row.parse::<Value>().unwrap()["changes"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .map(|change| {
+            (
+                change["id"].as_str().unwrap().to_owned(),
+                change["value"].clone(),
+            )
+        })
         .collect()
 }
 
 fn record(journal: &Path, id: &str) -> Value {
-    records(journal).get(id).cloned().unwrap_or_else(|| panic!("{id} missing"))
+    records(journal)
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} missing"))
 }
 
 /// interactive 输入的终态归 turn:找到该输入绑定的唯一 turn 记录。
@@ -501,13 +521,21 @@ async fn refused<T, F>(
         Ok(_) => panic!("a refused entry must not deliver"),
         Err(error) => error,
     };
-    assert_eq!((error.code.as_str(), error.status), (code, status), "{error:?}");
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        (code, status),
+        "{error:?}"
+    );
     assert_eq!(
         policy.recorded(),
         vec![action.to_owned()],
         "a refusal must cost exactly one {action} ask"
     );
-    assert_eq!(bytes_of(journal_path), before, "a refusal must cost zero appends");
+    assert_eq!(
+        bytes_of(journal_path),
+        before,
+        "a refusal must cost zero appends"
+    );
 }
 
 /// [`refused`] 的同步入口变体。
@@ -529,17 +557,28 @@ fn refused_sync<T>(
         Ok(_) => panic!("a refused entry must not deliver"),
         Err(error) => error,
     };
-    assert_eq!((error.code.as_str(), error.status), (code, status), "{error:?}");
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        (code, status),
+        "{error:?}"
+    );
     assert_eq!(
         policy.recorded(),
         vec![action.to_owned()],
         "a refusal must cost exactly one {action} ask"
     );
-    assert_eq!(bytes_of(journal_path), before, "a refusal must cost zero appends");
+    assert_eq!(
+        bytes_of(journal_path),
+        before,
+        "a refusal must cost zero appends"
+    );
 }
 
 fn assert_tail(actions: &[String], tail: &[&str]) {
-    let start = actions.len().checked_sub(tail.len()).expect("actions shorter than tail");
+    let start = actions
+        .len()
+        .checked_sub(tail.len())
+        .expect("actions shorter than tail");
     let observed: Vec<&str> = actions[start..].iter().map(String::as_str).collect();
     assert_eq!(observed, tail, "unexpected final authorization sequence");
 }
@@ -564,14 +603,25 @@ async fn submit_new_id_three_states() {
     let id = Uuid::new_v4().to_string();
     let script = Script::with_steps(vec![Step::reply(answer("answer"))]);
     let policy = Policy::new();
-    let owner = server(dir.path(), vec![generation_channel()], Arc::clone(&script), &policy);
+    let owner = server(
+        dir.path(),
+        vec![generation_channel()],
+        Arc::clone(&script),
+        &policy,
+    );
     let session = open(&owner, "gen", &id).await;
     assert_eq!(policy.recorded(), ["create"]);
     let journal = journal(dir.path(), "gen", &id);
 
-    refused_sync(&policy, &journal, "submit", Decision::Deny, "forbidden", 403, || {
-        session.submit("r1", "hello")
-    });
+    refused_sync(
+        &policy,
+        &journal,
+        "submit",
+        Decision::Deny,
+        "forbidden",
+        403,
+        || session.submit("r1", "hello"),
+    );
     refused_sync(
         &policy,
         &journal,
@@ -592,7 +642,11 @@ async fn submit_new_id_three_states() {
     let actions = policy.recorded();
     assert_eq!(actions[0], "submit");
     assert!(actions.contains(&"execute".to_owned()));
-    assert!(actions.iter().all(|action| ACTIONS.contains(&action.as_str())));
+    assert!(
+        actions
+            .iter()
+            .all(|action| ACTIONS.contains(&action.as_str()))
+    );
     close(owner).await;
 }
 
@@ -619,16 +673,27 @@ async fn workflow_submit_new_id_three_states() {
     let policy = Policy::new();
     let owner = server(
         dir.path(),
-        vec![flow_channel("flow", None, Arc::clone(&initial), Arc::clone(&advance))],
+        vec![flow_channel(
+            "flow",
+            None,
+            Arc::clone(&initial),
+            Arc::clone(&advance),
+        )],
         Arc::clone(&script),
         &policy,
     );
     let session = open(&owner, "flow", &id).await;
     let journal = journal(dir.path(), "flow", &id);
 
-    refused_sync(&policy, &journal, "submit", Decision::Deny, "forbidden", 403, || {
-        session.submit("w1", "job")
-    });
+    refused_sync(
+        &policy,
+        &journal,
+        "submit",
+        Decision::Deny,
+        "forbidden",
+        403,
+        || session.submit("w1", "job"),
+    );
     assert!(initial_calls.lock().unwrap().is_empty());
     refused_sync(
         &policy,
@@ -676,16 +741,27 @@ async fn loop_first_round_three_states() {
     let policy = Policy::new();
     let owner = server(
         dir.path(),
-        vec![flow_channel("tick", Some(3_600_000), Arc::clone(&initial), advance)],
+        vec![flow_channel(
+            "tick",
+            Some(3_600_000),
+            Arc::clone(&initial),
+            advance,
+        )],
         Arc::clone(&script),
         &policy,
     );
     let session = open(&owner, "tick", &id).await;
     let journal = journal(dir.path(), "tick", &id);
 
-    refused_sync(&policy, &journal, "submit", Decision::Deny, "forbidden", 403, || {
-        session.submit("r1", "job")
-    });
+    refused_sync(
+        &policy,
+        &journal,
+        "submit",
+        Decision::Deny,
+        "forbidden",
+        403,
+        || session.submit("r1", "job"),
+    );
     assert!(initial_calls.lock().unwrap().is_empty());
     refused_sync(
         &policy,
@@ -740,8 +816,7 @@ async fn continuation_new_id_three_states() {
         .unwrap()
         .iter()
         .find(|item| item["kind"] == "workflow-start")
-        .expect("a workflow session records a workflow-start point")
-        ["pointId"]
+        .expect("a workflow session records a workflow-start point")["pointId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -751,9 +826,15 @@ async fn continuation_new_id_three_states() {
     let branch = receipt["branch"]["branchId"].as_str().unwrap().to_owned();
     let journal = journal(dir.path(), "flow", &id);
 
-    refused_sync(&policy, &journal, "submit", Decision::Deny, "forbidden", 403, || {
-        session.continue_workflow("C1", &branch)
-    });
+    refused_sync(
+        &policy,
+        &journal,
+        "submit",
+        Decision::Deny,
+        "forbidden",
+        403,
+        || session.continue_workflow("C1", &branch),
+    );
     refused_sync(
         &policy,
         &journal,
@@ -901,9 +982,15 @@ async fn steer_new_id_three_states() {
     hold.wait_started().await;
     let journal = journal(dir.path(), "chat", &id);
 
-    refused_sync(&policy, &journal, "submit", Decision::Deny, "forbidden", 403, || {
-        session.steer("steer", "hint")
-    });
+    refused_sync(
+        &policy,
+        &journal,
+        "submit",
+        Decision::Deny,
+        "forbidden",
+        403,
+        || session.steer("steer", "hint"),
+    );
     refused_sync(
         &policy,
         &journal,
@@ -963,7 +1050,12 @@ async fn when_idle_three_states() {
     let id = Uuid::new_v4().to_string();
     let script = Script::with_steps(vec![Step::reply(answer("answer"))]);
     let policy = Policy::new();
-    let owner = server(dir.path(), vec![generation_channel()], Arc::clone(&script), &policy);
+    let owner = server(
+        dir.path(),
+        vec![generation_channel()],
+        Arc::clone(&script),
+        &policy,
+    );
     let session = open(&owner, "gen", &id).await;
     let submission = session.submit("r1", "hello").unwrap();
     assert_eq!(settled(&submission).await["status"], "completed");
@@ -1002,7 +1094,10 @@ async fn recover_three_states() {
     // (a) generation:手写一份崩溃留下的 accepted 输入。拒绝时**收尾照常
     // 落盘**(优先序 1-3 是已保存决定的后延,不是新执行;design-f12 D3),
     // 但零重驱动:恰好一次 execute 询问、协议零调用、终态 result-unknown。
-    for (decision, code) in [(Decision::Deny, "forbidden"), (Decision::Unknown, "authorization-unavailable")] {
+    for (decision, code) in [
+        (Decision::Deny, "forbidden"),
+        (Decision::Unknown, "authorization-unavailable"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let session_id = Uuid::new_v4().to_string();
         let accepted = json!({
@@ -1046,7 +1141,11 @@ async fn recover_three_states() {
         policy.clear_recorded();
         let error = session.recover().unwrap_err();
         policy.clear("execute");
-        assert_eq!((error.code.as_str(), error.status), (code, status), "{error:?}");
+        assert_eq!(
+            (error.code.as_str(), error.status),
+            (code, status),
+            "{error:?}"
+        );
         assert_eq!(policy.recorded(), ["execute"]);
         assert_eq!(
             tokio::time::timeout(WAIT, handle.wait()).await.unwrap(),
@@ -1112,24 +1211,34 @@ async fn recover_three_states() {
     let gate = Arc::new(Notify::new());
     let advance: Advance = {
         let gate = Arc::clone(&gate);
-        Arc::new(move |state: Value, context: solaris_agent::WorkflowContext| {
-            let gate = Arc::clone(&gate);
-            Box::pin(async move {
-                if state["saved"].as_object().is_none_or(|saved| saved.is_empty()) {
-                    context.save(json!({"started": true}))?;
-                    gate.notified().await;
-                }
-                context.finish(json!({"done": true}))?;
-                Ok(())
-            })
-        })
+        Arc::new(
+            move |state: Value, context: solaris_agent::WorkflowContext| {
+                let gate = Arc::clone(&gate);
+                Box::pin(async move {
+                    if state["saved"]
+                        .as_object()
+                        .is_none_or(|saved| saved.is_empty())
+                    {
+                        context.save(json!({"started": true}))?;
+                        gate.notified().await;
+                    }
+                    context.finish(json!({"done": true}))?;
+                    Ok(())
+                })
+            },
+        )
     };
     let initial: Initial = Arc::new(|content: &str| Ok(json!({"job": content})));
     let script = Script::with_steps(vec![Step::reply(answer("unused"))]);
     let policy = Policy::new();
     let first = server(
         dir.path(),
-        vec![flow_channel("flow", None, Arc::clone(&initial), Arc::clone(&advance))],
+        vec![flow_channel(
+            "flow",
+            None,
+            Arc::clone(&initial),
+            Arc::clone(&advance),
+        )],
         Arc::clone(&script),
         &policy,
     );
@@ -1154,18 +1263,37 @@ async fn recover_three_states() {
     close(first).await;
     let second = server(
         dir.path(),
-        vec![flow_channel("flow", None, Arc::clone(&initial), Arc::clone(&advance))],
+        vec![flow_channel(
+            "flow",
+            None,
+            Arc::clone(&initial),
+            Arc::clone(&advance),
+        )],
         Arc::clone(&script),
         &policy,
     );
     let session = open(&second, "flow", &id).await;
     let handle = session.submit("w1", "job").unwrap();
     let before = bytes_of(&journal);
-    refused_sync(&policy, &journal, "execute", Decision::Deny, "forbidden", 403, || {
-        session.recover()
-    });
-    assert_eq!(bytes_of(&journal), before, "a refused resume writes nothing");
-    assert_eq!(record(&journal, "input:w1")["status"], "accepted", "the interruption stays pending");
+    refused_sync(
+        &policy,
+        &journal,
+        "execute",
+        Decision::Deny,
+        "forbidden",
+        403,
+        || session.recover(),
+    );
+    assert_eq!(
+        bytes_of(&journal),
+        before,
+        "a refused resume writes nothing"
+    );
+    assert_eq!(
+        record(&journal, "input:w1")["status"],
+        "accepted",
+        "the interruption stays pending"
+    );
     policy.clear_recorded();
     assert!(session.recover().unwrap());
     assert_eq!(
@@ -1208,7 +1336,11 @@ async fn action_vocabulary() {
     assert_eq!(settled(&first).await["status"], "completed");
     let actions = policy.recorded();
     assert!(actions.contains(&"execute".to_owned()));
-    assert!(actions.iter().all(|action| ACTIONS.contains(&action.as_str())));
+    assert!(
+        actions
+            .iter()
+            .all(|action| ACTIONS.contains(&action.as_str()))
+    );
 
     // replay 与各只读入口:只有 read。
     policy.clear_recorded();
@@ -1233,11 +1365,7 @@ async fn action_vocabulary() {
     // rewind:一次 rewind 询问。
     policy.clear_recorded();
     let page = session.safe_points(None, None, None).unwrap();
-    let point = page["items"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap()["pointId"]
+    let point = page["items"].as_array().unwrap().last().unwrap()["pointId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1245,7 +1373,12 @@ async fn action_vocabulary() {
     let head = page["branch"]["head"].as_str().unwrap().to_owned();
     session.rewind("fork", &point, &branch, &head).unwrap();
     assert!(policy.recorded().contains(&"rewind".to_owned()));
-    assert!(policy.recorded().iter().all(|action| ACTIONS.contains(&action.as_str())));
+    assert!(
+        policy
+            .recorded()
+            .iter()
+            .all(|action| ACTIONS.contains(&action.as_str()))
+    );
 
     // cancel:开放 turn 上一次 cancel 询问。
     policy.clear_recorded();
@@ -1273,7 +1406,11 @@ async fn action_vocabulary() {
     hold.release();
     assert_eq!(settled(&third).await["status"], "completed");
     let actions = policy.recorded();
-    assert!(actions.iter().all(|action| ACTIONS.contains(&action.as_str())));
+    assert!(
+        actions
+            .iter()
+            .all(|action| ACTIONS.contains(&action.as_str()))
+    );
     close(owner).await;
 }
 
@@ -1287,7 +1424,14 @@ async fn window_fixture(
     dir: &tempfile::TempDir,
     id: &str,
     flip: Decision,
-) -> (AgentServer, Arc<Session>, Arc<Policy>, Arc<Script>, Arc<Hold>, PathBuf) {
+) -> (
+    AgentServer,
+    Arc<Session>,
+    Arc<Policy>,
+    Arc<Script>,
+    Arc<Hold>,
+    PathBuf,
+) {
     let hold = Hold::new();
     let script = Script::with_steps(vec![
         Step::reply(tools(&["echo"])),
@@ -1333,7 +1477,11 @@ async fn dispatch_window_deny_fails_without_provider_call() {
         settled(&submission).await,
         json!({"status": "failed", "code": "forbidden"})
     );
-    assert_eq!(script.calls(), 1, "the revoked round never reaches the provider");
+    assert_eq!(
+        script.calls(),
+        1,
+        "the revoked round never reaches the provider"
+    );
     // 最后三个询问:轮历史授权 read → 最后一次宿主回调 execute(翻转点) →
     // 同一冻结 History 的窗口 read(拒绝)。
     let actions = policy.recorded();
@@ -1409,7 +1557,9 @@ async fn compaction_round_rejects_exactly_once() {
         parameters: json!({"type": "object"}),
         parse: None,
         execute: Arc::new(|_| Box::pin(async { Ok(json!("x".repeat(6000))) })),
-        to_model: Some(Arc::new(|value: &Value| Ok(value.as_str().unwrap().to_owned()))),
+        to_model: Some(Arc::new(|value: &Value| {
+            Ok(value.as_str().unwrap().to_owned())
+        })),
         sources: vec![],
         replay: solaris_agent::Replay::Safe,
     };
@@ -1426,7 +1576,13 @@ async fn compaction_round_rejects_exactly_once() {
     let first = session.submit("r1", "first constraint").unwrap();
     assert_eq!(settled(&first).await["status"], "completed");
     let journal = journal(dir.path(), "chat", &id);
-    assert_eq!(records(&journal).keys().filter(|key| key.starts_with("request:")).count(), 2);
+    assert_eq!(
+        records(&journal)
+            .keys()
+            .filter(|key| key.starts_with("request:"))
+            .count(),
+        2
+    );
 
     let second = session.submit("r2", "second constraint").unwrap();
     assert_eq!(
@@ -1440,7 +1596,10 @@ async fn compaction_round_rejects_exactly_once() {
     );
     let all = records(&journal);
     let requests = all.keys().filter(|key| key.starts_with("request:")).count();
-    assert_eq!(requests, 4, "r1's two rounds plus r2's frozen request and the summary");
+    assert_eq!(
+        requests, 4,
+        "r1's two rounds plus r2's frozen request and the summary"
+    );
     // interactive 的终态归 turn:第一条 turn 完成,压缩轮(第二条)沿既有
     // failed 路径收尾。同一 turn 的创建与终态是两条 change,按 id 取最后值、
     // 保物理首现序,序即接纳序。
@@ -1461,7 +1620,10 @@ async fn compaction_round_rejects_exactly_once() {
     }
     let turns: Vec<Value> = order.iter().map(|id| latest[id].clone()).collect();
     assert_eq!(turns.len(), 2);
-    assert_eq!(turns[0]["status"], "completed", "the settled turn is untouched");
+    assert_eq!(
+        turns[0]["status"], "completed",
+        "the settled turn is untouched"
+    );
     assert_eq!(turns[1]["status"], "failed");
     assert_eq!(turns[1]["code"], "forbidden");
     close(owner).await;
@@ -1477,7 +1639,9 @@ async fn investigation_round_window_refusal_fails_workflow_input() {
     policy.flip_after_execute(2, Decision::Deny);
     let advance: Advance = Arc::new(|_state: Value, context: solaris_agent::WorkflowContext| {
         Box::pin(async move {
-            let candidate = context.investigate("lookup", "probe", Some("material")).await?;
+            let candidate = context
+                .investigate("lookup", "probe", Some("material"))
+                .await?;
             context.finish(candidate)?;
             Ok(())
         })
@@ -1516,7 +1680,11 @@ async fn investigation_round_window_refusal_fails_workflow_input() {
         settled(&submission).await,
         json!({"status": "failed", "code": "forbidden"})
     );
-    assert_eq!(script.calls(), 1, "the revoked investigation round never dispatches");
+    assert_eq!(
+        script.calls(),
+        1,
+        "the revoked investigation round never dispatches"
+    );
     let actions = policy.recorded();
     assert_tail(&actions, &["read", "execute", "read"]);
     close(owner).await;
@@ -1529,7 +1697,11 @@ async fn investigation_round_window_refusal_fails_workflow_input() {
 /// 给一个手写批补上 timeline 装饰:node n{seq} 严格承接前一批 head,与真实
 /// 写侧同形(f5 P0-3③ 夹具同款)。
 fn timeline_batch(seq: u64, mut changes: Vec<Value>) -> Vec<Value> {
-    let parent = if seq == 1 { Value::Null } else { json!(format!("n{}", seq - 1)) };
+    let parent = if seq == 1 {
+        Value::Null
+    } else {
+        json!(format!("n{}", seq - 1))
+    };
     let node_id = format!("n{seq}");
     changes.extend([
         json!({"id": format!("node:{node_id}"), "value": {"nodeId": node_id, "parent": parent, "seq": seq, "depth": seq}}),
@@ -1541,20 +1713,19 @@ fn timeline_batch(seq: u64, mut changes: Vec<Value>) -> Vec<Value> {
 
 /// 手写 interactive 冷开前缀:初始化批(会话、主对话前缀与 root)之后逐批
 /// 追加 `batches`,每批自动带 node/head/current 装饰。
-fn cold_interactive_journal(
-    dir: &Path,
-    session_id: &str,
-    batches: &[Vec<Value>],
-) -> PathBuf {
+fn cold_interactive_journal(dir: &Path, session_id: &str, batches: &[Vec<Value>]) -> PathBuf {
     let path = journal(dir, "chat", session_id);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut lines = vec![timeline_batch(1, vec![
-        json!({"id": "session", "value": {"sessionId": session_id, "channel": "chat", "kind": "interactive",
+    let mut lines = vec![timeline_batch(
+        1,
+        vec![
+            json!({"id": "session", "value": {"sessionId": session_id, "channel": "chat", "kind": "interactive",
             "createdAt": "2026-01-01T00:00:00Z"}}),
-        json!({"id": "conversation:main", "value": {"conversationId": "c1", "messageCount": 1}}),
-        json!({"id": "message:c1:0", "value": {"index": 0, "role": "system", "content": "prefix"}}),
-        json!({"id": "point:p1", "value": {"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"}}),
-    ])];
+            json!({"id": "conversation:main", "value": {"conversationId": "c1", "messageCount": 1}}),
+            json!({"id": "message:c1:0", "value": {"index": 0, "role": "system", "content": "prefix"}}),
+            json!({"id": "point:p1", "value": {"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"}}),
+        ],
+    )];
     for (index, batch) in batches.iter().enumerate() {
         lines.push(timeline_batch(index as u64 + 2, batch.clone()));
     }
@@ -1599,7 +1770,12 @@ async fn recover_deny_leaves_cold_steers_queued_until_allow() {
         Step::reply(answer("resumed")),
     ]);
     let policy = Policy::new();
-    let first = server(dir.path(), vec![chat_channel(None)], Arc::clone(&script), &policy);
+    let first = server(
+        dir.path(),
+        vec![chat_channel(None)],
+        Arc::clone(&script),
+        &policy,
+    );
     let session = open(&first, "chat", &id).await;
     session.submit("r1", "question").unwrap();
     hold.wait_started().await;
@@ -1609,7 +1785,12 @@ async fn recover_deny_leaves_cold_steers_queued_until_allow() {
     // queued;重开即恢复三分流的冷开形态。
     close(first).await;
 
-    let second = server(dir.path(), vec![chat_channel(None)], Arc::clone(&script), &policy);
+    let second = server(
+        dir.path(),
+        vec![chat_channel(None)],
+        Arc::clone(&script),
+        &policy,
+    );
     let session = open(&second, "chat", &id).await;
     let interrupted = session.submit("r1", "question").unwrap();
     let steer = session.submit("s1", "steer text").unwrap();
@@ -1619,20 +1800,38 @@ async fn recover_deny_leaves_cold_steers_queued_until_allow() {
     policy.clear_recorded();
     let error = session.recover().unwrap_err();
     policy.clear("execute");
-    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("forbidden", 403),
+        "{error:?}"
+    );
     assert_eq!(
         policy.recorded(),
         ["execute"],
         "a denied recover costs exactly one execute ask"
     );
-    assert_ne!(bytes_of(&journal), before, "the settle facts persist under deny");
-    assert_eq!(script.calls(), 1, "a denied recover never dispatches the steer");
+    assert_ne!(
+        bytes_of(&journal),
+        before,
+        "the settle facts persist under deny"
+    );
     assert_eq!(
-        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        script.calls(),
+        1,
+        "a denied recover never dispatches the steer"
+    );
+    assert_eq!(
+        tokio::time::timeout(WAIT, interrupted.wait())
+            .await
+            .unwrap(),
         json!({"status": "failed", "code": "result-unknown"})
     );
     let all = records(&journal);
-    let turn = all.iter().find(|(key, _)| key.starts_with("turn:")).unwrap().1;
+    let turn = all
+        .iter()
+        .find(|(key, _)| key.starts_with("turn:"))
+        .unwrap()
+        .1;
     assert_eq!(turn["status"], "failed");
     assert_eq!(turn["code"], "result-unknown");
     assert_eq!(
@@ -1641,9 +1840,18 @@ async fn recover_deny_leaves_cold_steers_queued_until_allow() {
         "a denied recover promotes no queue head"
     );
     let cold_steer = record(&journal, "input:s1");
-    assert_eq!(cold_steer["status"], "queued", "the steer keeps its queue place");
-    assert_eq!(cold_steer["delivery"], "next-turn", "only the terminal batch degrades it");
-    assert!(cold_steer["turnId"].is_null(), "no turn was created for the steer");
+    assert_eq!(
+        cold_steer["status"], "queued",
+        "the steer keeps its queue place"
+    );
+    assert_eq!(
+        cold_steer["delivery"], "next-turn",
+        "only the terminal batch degrades it"
+    );
+    assert!(
+        cold_steer["turnId"].is_null(),
+        "no turn was created for the steer"
+    );
 
     // 获准的重调完成保留的 steer:晋升、派发、收尾都发生在门后。
     policy.clear_recorded();
@@ -1656,7 +1864,10 @@ async fn recover_deny_leaves_cold_steers_queued_until_allow() {
     assert_eq!(script.calls(), 2);
     assert_eq!(record(&journal, "input:s1")["status"], "accepted");
     assert_eq!(
-        records(&journal).keys().filter(|key| key.starts_with("turn:")).count(),
+        records(&journal)
+            .keys()
+            .filter(|key| key.starts_with("turn:"))
+            .count(),
         2
     );
     close(second).await;
@@ -1681,7 +1892,12 @@ async fn recover_deny_finalizes_expired_active_input_as_deadline() {
     );
     let script = Script::with_steps(vec![]);
     let policy = Policy::new();
-    let owner = server(dir.path(), vec![chat_channel(None)], Arc::clone(&script), &policy);
+    let owner = server(
+        dir.path(),
+        vec![chat_channel(None)],
+        Arc::clone(&script),
+        &policy,
+    );
     let session = open(&owner, "chat", &id).await;
     let interrupted = session.submit("r1", "interrupted").unwrap();
     let before = bytes_of(&journal);
@@ -1689,23 +1905,37 @@ async fn recover_deny_finalizes_expired_active_input_as_deadline() {
     policy.clear_recorded();
     let error = session.recover().unwrap_err();
     policy.clear("execute");
-    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("forbidden", 403),
+        "{error:?}"
+    );
     assert_eq!(
         policy.recorded(),
         ["execute"],
         "a denied recover costs exactly one execute ask"
     );
-    assert_ne!(bytes_of(&journal), before, "the deadline settle persists under deny");
+    assert_ne!(
+        bytes_of(&journal),
+        before,
+        "the deadline settle persists under deny"
+    );
     assert_eq!(script.calls(), 0, "a denied recover never dispatches");
     assert_eq!(
-        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        tokio::time::timeout(WAIT, interrupted.wait())
+            .await
+            .unwrap(),
         json!({"status": "failed", "code": "deadline"}),
         "the expired active input closes on the deadline path, not result-unknown"
     );
     let turn = record(&journal, "turn:t1");
     assert_eq!(turn["status"], "failed");
     assert_eq!(turn["code"], "deadline");
-    assert_eq!(record(&journal, "input:r1")["status"], "accepted", "the terminal stays on the turn");
+    assert_eq!(
+        record(&journal, "input:r1")["status"],
+        "accepted",
+        "the terminal stays on the turn"
+    );
     close(owner).await;
 }
 
@@ -1829,10 +2059,16 @@ async fn recover_flow_input_judges_its_own_deadline() {
         ["execute"],
         "a denied recover costs exactly one execute ask"
     );
-    assert_ne!(bytes_of(&crashed), before, "the deadline settle persists under deny");
+    assert_ne!(
+        bytes_of(&crashed),
+        before,
+        "the deadline settle persists under deny"
+    );
     assert_eq!(script.calls(), 0, "a denied recover never dispatches");
     assert_eq!(
-        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        tokio::time::timeout(WAIT, interrupted.wait())
+            .await
+            .unwrap(),
         json!({"status": "failed", "code": "deadline"}),
         "the expired input closes on the deadline path, not result-unknown"
     );
@@ -1858,11 +2094,19 @@ async fn recover_flow_input_judges_its_own_deadline() {
         .iter()
         .find(|change| change["id"] == "workflow")
         .expect("the interrupted investigation closes in the same batch");
-    assert_eq!(checkpoint["value"]["investigations"]["k"]["status"], "failed");
-    assert_eq!(checkpoint["value"]["investigations"]["k"]["code"], "result-unknown");
+    assert_eq!(
+        checkpoint["value"]["investigations"]["k"]["status"],
+        "failed"
+    );
+    assert_eq!(
+        checkpoint["value"]["investigations"]["k"]["code"],
+        "result-unknown"
+    );
     assert!(
         changes.iter().any(|change| {
-            change["id"].as_str().is_some_and(|id| id.starts_with("turn:"))
+            change["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("turn:"))
                 && change["value"]["status"] == "failed"
         }),
         "the investigation turn closes in the same batch"
@@ -1925,7 +2169,10 @@ async fn recover_flow_input_judges_its_own_deadline() {
         "only the investigation closure persists"
     );
     let input = record(&replayed, "input:r1");
-    assert_eq!(input["status"], "accepted", "the interruption stays pending");
+    assert_eq!(
+        input["status"], "accepted",
+        "the interruption stays pending"
+    );
     let checkpoint = record(&replayed, "workflow");
     assert_eq!(checkpoint["investigations"]["k"]["status"], "failed");
     assert_eq!(checkpoint["investigations"]["k"]["code"], "result-unknown");
@@ -1967,7 +2214,12 @@ async fn recover_deny_discards_expired_head_and_keeps_live_head_queued() {
     );
     let script = Script::with_steps(vec![Step::reply(answer("queue done"))]);
     let policy = Policy::new();
-    let owner = server(dir.path(), vec![chat_channel(None)], Arc::clone(&script), &policy);
+    let owner = server(
+        dir.path(),
+        vec![chat_channel(None)],
+        Arc::clone(&script),
+        &policy,
+    );
     let session = open(&owner, "chat", &id).await;
     let interrupted = session.submit("r1", "interrupted").unwrap();
     let expired = session.submit("s1", "expired head").unwrap();
@@ -1977,17 +2229,31 @@ async fn recover_deny_discards_expired_head_and_keeps_live_head_queued() {
     policy.clear_recorded();
     let error = session.recover().unwrap_err();
     policy.clear("execute");
-    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("forbidden", 403),
+        "{error:?}"
+    );
     assert_eq!(
         policy.recorded(),
         ["execute"],
         "a denied recover costs exactly one execute ask"
     );
-    assert_ne!(bytes_of(&journal), before, "the settle facts persist under deny");
-    assert_eq!(script.calls(), 0, "a denied recover never dispatches the live head");
+    assert_ne!(
+        bytes_of(&journal),
+        before,
+        "the settle facts persist under deny"
+    );
+    assert_eq!(
+        script.calls(),
+        0,
+        "a denied recover never dispatches the live head"
+    );
     // 已保存停止决定收尾:r1 按 cancelled 结束,preserve 决定保住队列。
     assert_eq!(
-        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        tokio::time::timeout(WAIT, interrupted.wait())
+            .await
+            .unwrap(),
         json!({"status": "cancelled"})
     );
     assert_eq!(
@@ -2002,7 +2268,10 @@ async fn recover_deny_discards_expired_head_and_keeps_live_head_queued() {
         "the live head stays queued behind the gate"
     );
     assert_eq!(
-        records(&journal).keys().filter(|key| key.starts_with("turn:")).count(),
+        records(&journal)
+            .keys()
+            .filter(|key| key.starts_with("turn:"))
+            .count(),
         1,
         "the live head was not promoted"
     );
@@ -2031,9 +2300,15 @@ async fn crash_while_suspended(dir: &Path, id: &str, timeout_ms: u64) -> PathBuf
                 "conversation_create",
                 json!({"key": "child", "target": "probe", "material": "inspect"}),
             )])),
-            Step::reply(tool_calls(&[("conversation_observe", json!({"wait": true}))])),
+            Step::reply(tool_calls(&[(
+                "conversation_observe",
+                json!({"wait": true}),
+            )])),
         ],
-        vec![Step::reply(tool_calls(&[("fetch", json!({"q": "original"}))]))],
+        vec![Step::reply(tool_calls(&[(
+            "fetch",
+            json!({"q": "original"}),
+        )]))],
     );
     let policy = Policy::new();
     let first = AgentServer::create(options(
@@ -2053,19 +2328,24 @@ async fn crash_while_suspended(dir: &Path, id: &str, timeout_ms: u64) -> PathBuf
     // suspended_wait 同一识别判据;串行批次不带 dispatchStarted)。
     tokio::time::timeout(WAIT, async {
         loop {
-            let admitted = std::fs::read_to_string(&journal).unwrap().lines().any(|line| {
-                line.parse::<Value>().is_ok_and(|row| {
-                    row["changes"].as_array().is_some_and(|changes| {
-                        changes.iter().any(|change| {
-                            change["id"].as_str().is_some_and(|id| id.starts_with("call:"))
-                                && change["value"]["name"] == "conversation_observe"
-                                && change["value"]["status"] == "running"
-                                && change["value"]["dispatchStarted"] != json!(false)
-                                && change["value"]["prepared"]["wait"] == json!(true)
+            let admitted = std::fs::read_to_string(&journal)
+                .unwrap()
+                .lines()
+                .any(|line| {
+                    line.parse::<Value>().is_ok_and(|row| {
+                        row["changes"].as_array().is_some_and(|changes| {
+                            changes.iter().any(|change| {
+                                change["id"]
+                                    .as_str()
+                                    .is_some_and(|id| id.starts_with("call:"))
+                                    && change["value"]["name"] == "conversation_observe"
+                                    && change["value"]["status"] == "running"
+                                    && change["value"]["dispatchStarted"] != json!(false)
+                                    && change["value"]["prepared"]["wait"] == json!(true)
+                            })
                         })
                     })
-                })
-            });
+                });
             if admitted {
                 break;
             }
@@ -2108,20 +2388,33 @@ async fn recover_judges_deadline_before_suspended_observe_wait() {
     policy.clear_recorded();
     let error = session.recover().unwrap_err();
     policy.clear("execute");
-    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("forbidden", 403),
+        "{error:?}"
+    );
     assert_eq!(
         policy.recorded(),
         ["execute"],
         "a denied recover costs exactly one execute ask"
     );
-    assert_ne!(bytes_of(&journal), before, "the deadline settle persists under deny");
+    assert_ne!(
+        bytes_of(&journal),
+        before,
+        "the deadline settle persists under deny"
+    );
     assert_eq!(script.calls(), 0, "a denied recover never dispatches");
     assert_eq!(
-        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        tokio::time::timeout(WAIT, interrupted.wait())
+            .await
+            .unwrap(),
         json!({"status": "failed", "code": "deadline"}),
         "the expired suspended wait closes on the deadline path, not result-unknown"
     );
-    let main_turn_id = record(&journal, "input:r1")["turnId"].as_str().unwrap().to_owned();
+    let main_turn_id = record(&journal, "input:r1")["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let main_turn = record(&journal, &format!("turn:{main_turn_id}"));
     assert_eq!(main_turn["status"], "failed");
     assert_eq!(main_turn["code"], "deadline");
@@ -2130,9 +2423,18 @@ async fn recover_judges_deadline_before_suspended_observe_wait() {
         .find(|value| value["prepared"] == json!({"wait": true}))
         .unwrap()
         .clone();
-    assert_eq!(observe["status"], "failed", "the suspended observe call closes with the turn");
-    let child = record(&journal, &format!("conversation:child:{main_turn_id}:child"));
-    assert_eq!(child["status"], "cancelled", "the child subtree closes in the same cascade");
+    assert_eq!(
+        observe["status"], "failed",
+        "the suspended observe call closes with the turn"
+    );
+    let child = record(
+        &journal,
+        &format!("conversation:child:{main_turn_id}:child"),
+    );
+    assert_eq!(
+        child["status"], "cancelled",
+        "the child subtree closes in the same cascade"
+    );
     close(second).await;
 
     // (b) 对照:期限未到的同一形态,deny 零追加保持挂起原状;allow 复活
@@ -2158,7 +2460,11 @@ async fn recover_judges_deadline_before_suspended_observe_wait() {
     let before = bytes_of(&journal);
     policy.clear_recorded();
     let error = session.recover().unwrap_err();
-    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("forbidden", 403),
+        "{error:?}"
+    );
     assert_eq!(policy.recorded(), ["execute"]);
     assert_eq!(
         bytes_of(&journal),
@@ -2171,7 +2477,10 @@ async fn recover_judges_deadline_before_suspended_observe_wait() {
         .find(|value| value["prepared"] == json!({"wait": true}))
         .unwrap()
         .clone();
-    assert_eq!(observe["status"], "running", "the wait keeps its admitted place");
+    assert_eq!(
+        observe["status"], "running",
+        "the wait keeps its admitted place"
+    );
 
     policy.clear("execute");
     policy.clear_recorded();
@@ -2182,7 +2491,11 @@ async fn recover_judges_deadline_before_suspended_observe_wait() {
         json!({"status": "completed", "output": "after wait"}),
         "the allowed recover revives the wait and finishes the input"
     );
-    assert_eq!(script.calls(), 1, "the revived wait continues to its next round only");
+    assert_eq!(
+        script.calls(),
+        1,
+        "the revived wait continues to its next round only"
+    );
     close(second).await;
 }
 
@@ -2214,7 +2527,12 @@ async fn recover_without_interrupted_work_still_discards_expired_heads() {
     );
     let script = Script::with_steps(vec![Step::reply(answer("queue done"))]);
     let policy = Policy::new();
-    let owner = server(dir.path(), vec![chat_channel(None)], Arc::clone(&script), &policy);
+    let owner = server(
+        dir.path(),
+        vec![chat_channel(None)],
+        Arc::clone(&script),
+        &policy,
+    );
     let session = open(&owner, "chat", &id).await;
     let expired = session.submit("s1", "expired head").unwrap();
     let live = session.submit("s2", "live head").unwrap();
@@ -2223,13 +2541,21 @@ async fn recover_without_interrupted_work_still_discards_expired_heads() {
     policy.clear_recorded();
     let error = session.recover().unwrap_err();
     policy.clear("execute");
-    assert_eq!((error.code.as_str(), error.status), ("forbidden", 403), "{error:?}");
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("forbidden", 403),
+        "{error:?}"
+    );
     assert_eq!(
         policy.recorded(),
         ["execute"],
         "a denied recover costs exactly one execute ask"
     );
-    assert_ne!(bytes_of(&journal), before, "the expired-head discard persists under deny");
+    assert_ne!(
+        bytes_of(&journal),
+        before,
+        "the expired-head discard persists under deny"
+    );
     assert_eq!(script.calls(), 0, "a denied recover never dispatches");
     assert_eq!(
         tokio::time::timeout(WAIT, expired.wait()).await.unwrap(),
@@ -2243,7 +2569,10 @@ async fn recover_without_interrupted_work_still_discards_expired_heads() {
         "the live head stays queued behind the gate"
     );
     assert_eq!(
-        records(&journal).keys().filter(|key| key.starts_with("turn:")).count(),
+        records(&journal)
+            .keys()
+            .filter(|key| key.starts_with("turn:"))
+            .count(),
         1,
         "a denied recover promotes no queue head"
     );
@@ -2296,7 +2625,9 @@ async fn summary_attempt_window_refuses_before_provider_call() {
         parameters: json!({"type": "object"}),
         parse: None,
         execute: Arc::new(|_| Box::pin(async { Ok(json!("x".repeat(6000))) })),
-        to_model: Some(Arc::new(|value: &Value| Ok(value.as_str().unwrap().to_owned()))),
+        to_model: Some(Arc::new(|value: &Value| {
+            Ok(value.as_str().unwrap().to_owned())
+        })),
         sources: vec![],
         replay: solaris_agent::Replay::Safe,
     };
@@ -2313,7 +2644,13 @@ async fn summary_attempt_window_refuses_before_provider_call() {
     let first = session.submit("r1", "first constraint").unwrap();
     assert_eq!(settled(&first).await["status"], "completed");
     let journal = journal(dir.path(), "chat", &id);
-    assert_eq!(records(&journal).keys().filter(|key| key.starts_with("request:")).count(), 2);
+    assert_eq!(
+        records(&journal)
+            .keys()
+            .filter(|key| key.starts_with("request:"))
+            .count(),
+        2
+    );
 
     let second = session.submit("r2", "second constraint").unwrap();
     assert_eq!(
@@ -2363,7 +2700,10 @@ async fn summary_attempt_window_refuses_before_provider_call() {
     }
     assert_eq!(order.len(), 2);
     let turns: Vec<Value> = order.iter().map(|id| latest[id].clone()).collect();
-    assert_eq!(turns[0]["status"], "completed", "the settled turn is untouched");
+    assert_eq!(
+        turns[0]["status"], "completed",
+        "the settled turn is untouched"
+    );
     assert_eq!(turns[1]["status"], "failed");
     assert_eq!(turns[1]["code"], "forbidden");
     close(owner).await;
@@ -2379,7 +2719,12 @@ const ROUND_INTERVAL: u64 = 250;
 
 /// 单轮 loop channel:首轮就是一条(可选期限的)流程输入,轮内按声明的工具
 /// 开展一次调查后收尾;无工具声明时直接收尾。
-fn tick_channel(interval_ms: u64, timeout_ms: Option<u64>, tools: &[&str], advance: Advance) -> Channel {
+fn tick_channel(
+    interval_ms: u64,
+    timeout_ms: Option<u64>,
+    tools: &[&str],
+    advance: Advance,
+) -> Channel {
     let configuration = WorkflowConfiguration {
         name: "probe".into(),
         model: "prov/text".into(),
@@ -2426,7 +2771,12 @@ async fn crash_expired_round(dir: &Path, id: &str, timeout_ms: u64) -> PathBuf {
     let policy = Policy::new();
     let first = AgentServer::create(options(
         dir,
-        vec![tick_channel(ROUND_INTERVAL, Some(timeout_ms), &["fetch"], investigating_round())],
+        vec![tick_channel(
+            ROUND_INTERVAL,
+            Some(timeout_ms),
+            &["fetch"],
+            investigating_round(),
+        )],
         script,
         policy.authorize(),
         vec![provider()],
@@ -2508,7 +2858,12 @@ async fn recover_settlement_keeps_the_schedule_disarmed_until_allowed() {
     // 收尾段不派发:重开进程同样解析声明的工具面,fetch 不会被调用。
     let second = AgentServer::create(options(
         dir.path(),
-        vec![tick_channel(ROUND_INTERVAL, Some(500), &["fetch"], investigating_round())],
+        vec![tick_channel(
+            ROUND_INTERVAL,
+            Some(500),
+            &["fetch"],
+            investigating_round(),
+        )],
         script,
         policy.authorize(),
         vec![provider()],
@@ -2536,7 +2891,9 @@ async fn recover_settlement_keeps_the_schedule_disarmed_until_allowed() {
         "the deadline settle persists under deny"
     );
     assert_eq!(
-        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        tokio::time::timeout(WAIT, interrupted.wait())
+            .await
+            .unwrap(),
         json!({"status": "failed", "code": "deadline"}),
     );
     // 终态、调查闭合与调度修订同批落盘;调度回落等待而非停止。
@@ -2605,7 +2962,12 @@ async fn recover_settlement_keeps_the_schedule_disarmed_until_allowed() {
     // 不带单轮期限——期限只约束它自己接纳的轮,崩溃轮的期限已随输入持久。
     let second = AgentServer::create(options(
         dir.path(),
-        vec![tick_channel(ROUND_INTERVAL, None, &["fetch"], investigating_round())],
+        vec![tick_channel(
+            ROUND_INTERVAL,
+            None,
+            &["fetch"],
+            investigating_round(),
+        )],
         script,
         policy.authorize(),
         vec![provider()],
@@ -2619,7 +2981,9 @@ async fn recover_settlement_keeps_the_schedule_disarmed_until_allowed() {
     policy.clear_recorded();
     session.recover().unwrap();
     assert_eq!(
-        tokio::time::timeout(WAIT, interrupted.wait()).await.unwrap(),
+        tokio::time::timeout(WAIT, interrupted.wait())
+            .await
+            .unwrap(),
         json!({"status": "failed", "code": "deadline"}),
     );
     assert_eq!(

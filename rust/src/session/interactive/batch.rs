@@ -96,7 +96,14 @@ pub(crate) fn admission(
     } else {
         None
     };
-    admission_with_branch(state, channel, request_id, content, branch_id.as_deref(), active)
+    admission_with_branch(
+        state,
+        channel,
+        request_id,
+        content,
+        branch_id.as_deref(),
+        active,
+    )
 }
 
 /// 组装绑定到已由 session 提交边界确认的分支的 interactive 输入批。
@@ -347,7 +354,8 @@ mod tests {
     fn an_idle_conversation_admits_the_input_with_its_user_message() {
         let directory = tempfile::tempdir().unwrap();
         let state = state(directory.path());
-        let admitted = admission_on_branch(&state, &channel(None), "r1", "hello", "b1", true).unwrap();
+        let admitted =
+            admission_on_branch(&state, &channel(None), "r1", "hello", "b1", true).unwrap();
         assert_eq!(admitted.record["status"], "accepted");
         let ids: Vec<&str> = admitted
             .changes
@@ -371,7 +379,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut state = state(directory.path());
         state.active = Some("r1".into());
-        let admitted = admission_on_branch(&state, &channel(None), "r2", "again", "b1", false).unwrap();
+        let admitted =
+            admission_on_branch(&state, &channel(None), "r2", "again", "b1", false).unwrap();
         assert_eq!(admitted.record["status"], "queued");
         assert!(
             admitted.record.get("turnId").is_none(),

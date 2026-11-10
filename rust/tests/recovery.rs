@@ -159,7 +159,7 @@ async fn completed_input_survives_restart_without_rerun() {
     let first_protocol = Arc::new(FakeProtocol::new());
     let first = server(data_dir.path(), Arc::clone(&first_protocol));
     let session = first
-        .create_session("gen", &session_id, principal())
+        .create_session("gen", &session_id, principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "hello").unwrap();
@@ -172,7 +172,7 @@ async fn completed_input_survives_restart_without_rerun() {
     let second_protocol = Arc::new(FakeProtocol::with_text("other"));
     let reopened = server(data_dir.path(), Arc::clone(&second_protocol));
     let restored = reopened
-        .create_session("gen", &session_id, principal())
+        .create_session("gen", &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(restored.view().unwrap()["status"], "completed");
@@ -208,7 +208,7 @@ async fn interrupted_input_fails_on_recover() {
 
     let server = server(data_dir.path(), Arc::new(FakeProtocol::new()));
     let session = server
-        .create_session("gen", &session_id, principal())
+        .create_session("gen", &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(session.view().unwrap()["status"], "accepted");
@@ -245,7 +245,7 @@ async fn incomplete_tail_line_is_truncated_on_reopen() {
 
     let server = server(data_dir.path(), Arc::new(FakeProtocol::new()));
     let session = server
-        .create_session("gen", &session_id, principal())
+        .create_session("gen", &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(session.view().unwrap()["status"], "completed");
@@ -271,7 +271,10 @@ async fn mid_file_corruption_is_rejected_without_repair() {
     write_journal(data_dir.path(), &session_id, &complete);
 
     let server = server(data_dir.path(), Arc::new(FakeProtocol::new()));
-    let Err(error) = server.create_session("gen", &session_id, principal()).await else {
+    let Err(error) = server
+        .create_session("gen", &session_id, principal(), None)
+        .await
+    else {
         panic!("a corrupt journal must be rejected");
     };
     assert_eq!(error.code, "corrupt-session");

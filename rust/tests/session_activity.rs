@@ -175,7 +175,7 @@ fn allow() -> Authorize {
 }
 async fn open(server: &AgentServer, channel: &str, id: &str) -> Arc<Session> {
     server
-        .create_session(channel, id, json!({"namespace":"test","id":"alice"}))
+        .create_session(channel, id, json!({"namespace":"test","id":"alice"}), None)
         .await
         .unwrap()
 }

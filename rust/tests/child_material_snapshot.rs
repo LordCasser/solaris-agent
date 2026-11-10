@@ -127,7 +127,12 @@ impl Fixture {
     }
     async fn open(&self, server: &AgentServer) -> Arc<Session> {
         server
-            .create_session("probe", &self.id, json!({"namespace":"test","id":"owner"}))
+            .create_session(
+                "probe",
+                &self.id,
+                json!({"namespace":"test","id":"owner"}),
+                None,
+            )
             .await
             .unwrap()
     }
@@ -248,7 +253,8 @@ fn legacy(candidate: &BTreeMap<String, Value>, id: &str, value: &Value) -> Optio
                 continue;
             };
             message["content"] = json!(text(&reference));
-            message["blocks"] = candidate[&format!("request:{reference}")]["result"]["blocks"].clone();
+            message["blocks"] =
+                candidate[&format!("request:{reference}")]["result"]["blocks"].clone();
             message.as_object_mut().unwrap().remove("responseRef");
         }
         return Some(revised);
@@ -260,11 +266,13 @@ fn legacy(candidate: &BTreeMap<String, Value>, id: &str, value: &Value) -> Optio
     match id {
         _ if id.starts_with("message:") => {
             revised["content"] = json!(text(&reference));
-            revised["blocks"] = candidate[&format!("request:{reference}")]["result"]["blocks"].clone();
+            revised["blocks"] =
+                candidate[&format!("request:{reference}")]["result"]["blocks"].clone();
         }
         _ if id.starts_with("attempt:") => {
             revised["text"] = json!(text(&reference));
-            revised["blocks"] = candidate[&format!("request:{reference}")]["result"]["blocks"].clone();
+            revised["blocks"] =
+                candidate[&format!("request:{reference}")]["result"]["blocks"].clone();
         }
         _ if id.starts_with("turn:") => revised["output"] = json!(text(&reference)),
         _ => return None,

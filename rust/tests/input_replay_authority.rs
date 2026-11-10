@@ -142,7 +142,12 @@ fn server(path: &Path, protocol: Arc<Script>, authorize: Authorize) -> AgentServ
 
 async fn open(owner: &AgentServer, id: &str) -> Arc<Session> {
     owner
-        .create_session("chat", id, json!({"namespace": "test", "id": "alice"}))
+        .create_session(
+            "chat",
+            id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
         .await
         .unwrap()
 }

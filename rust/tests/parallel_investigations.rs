@@ -153,6 +153,7 @@ async fn open(owner: &AgentServer) -> Arc<Session> {
             "flow",
             "00000000-0000-4000-8000-000000000007",
             json!({"namespace": "test", "id": "alice"}),
+            None,
         )
         .await
         .unwrap()

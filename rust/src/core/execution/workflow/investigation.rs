@@ -505,9 +505,14 @@ async fn round(
                 return Ok(Flow::Continue);
             }
             run_batch(
-                session, submission, record, batch, &adopted_calls(&result)?,
+                session,
+                submission,
+                record,
+                batch,
+                &adopted_calls(&result)?,
                 adopted.then_some((&result, reference.as_str())),
-            ).await
+            )
+            .await
         }
         Err(error) => {
             qualification::record_attempt(

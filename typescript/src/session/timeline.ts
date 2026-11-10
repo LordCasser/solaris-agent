@@ -340,9 +340,14 @@ function requireOperation(operationId: unknown): void {
   if (typeof operationId !== 'string' || !OPERATION_ID.test(operationId)) throw new ServiceError('invalid-request-id');
 }
 
-/** The caller's snapshot as one `{branchId, head}` pair. */
-function expectedHead(value: unknown): BranchRef {
-  if (!isJsonObject(value)) throw new ServiceError('invalid-input');
+/** The caller's snapshot as one `{branchId, head}` pair.
+
+    The shape is exact: a body with any other key is not the declared
+    confirmation and refuses with `invalid-input` before either field is
+    judged. Rewind and rebind share this reader, so both confirmations name
+    the same declared shape. */
+export function expectedHead(value: unknown): BranchRef {
+  if (!isJsonObject(value) || !sameFields(value, HEAD_FIELDS)) throw new ServiceError('invalid-input');
   const { branchId, head } = value;
   if (typeof branchId !== 'string' || branchId === '') throw new ServiceError('invalid-branch-id');
   if (typeof head !== 'string' || head === '') throw new ServiceError('invalid-head');

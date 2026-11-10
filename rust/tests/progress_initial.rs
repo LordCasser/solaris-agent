@@ -192,7 +192,7 @@ fn server(path: &Path, channel: Channel, probe: Arc<Probe>, authorize: Authorize
 
 async fn open(owner: &AgentServer, probe: &Arc<Probe>, id: &str) -> Arc<Session> {
     let session = owner
-        .create_session("flow", id, json!({"namespace":"test","id":"owner"}))
+        .create_session("flow", id, json!({"namespace":"test","id":"owner"}), None)
         .await
         .unwrap();
     *probe.session.lock().unwrap() = Arc::downgrade(&session);

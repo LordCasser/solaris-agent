@@ -298,6 +298,9 @@ class P0CTests(unittest.IsolatedAsyncioTestCase):
             name="chat", version="1", model="prov/text",
             instructions=PARENT_MARKER,
             tools=names or None, delegation=delegation)
+        # 同声明重启才保持兼容:重开助手复用创建时的工具面与委派声明。
+        self._declared_tools, self._declared_delegation = names or None, delegation
+        self._registered = list(registered)
         self.server = create_agent_server(
             data_dir=self.data_dir, channels=[channel], providers=[PROVIDER],
             authorize=lambda _access: True,
@@ -314,15 +317,14 @@ class P0CTests(unittest.IsolatedAsyncioTestCase):
         channel = define_interactive_channel(name="chat", version="1",
                                              model="prov/text",
                                              instructions=PARENT_MARKER,
-                                             tools=["echo"])
+                                             tools=self._declared_tools,
+                                             delegation=self._declared_delegation)
         self.server = create_agent_server(
             data_dir=self.data_dir, channels=[channel], providers=[PROVIDER],
             authorize=lambda _access: True,
             resolve_credential=lambda _principal, _ref: "secret",
             protocol=protocol,
-            registered_tools=[define_tool(name="echo", description="Echo.",
-                                          parameters=ANY_SCHEMA,
-                                          execute=lambda _c: {"ok": True})])
+            registered_tools=self._registered)
         return self.server.create_session(channel="chat", session_id=session_id,
                                           principal=PRINCIPAL)
 

@@ -1020,29 +1020,53 @@ mod tests {
 
     #[tokio::test]
     async fn child_cleanup_keeps_cancelled_handles_in_the_original_slots_until_taken() {
-        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use crate::session::{ChildState, Submission};
+        use crate::{AgentServer, Decision, GenerationChannel, ServerOptions};
         use futures_util::FutureExt;
         use serde_json::json;
-        use crate::{AgentServer, Decision, GenerationChannel, ServerOptions};
-        use crate::session::{ChildState, Submission};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
 
         struct Dropped(Arc<AtomicBool>);
         impl Drop for Dropped {
-            fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
         }
         let directory = tempfile::tempdir().unwrap();
         let server = AgentServer::create(ServerOptions {
             data_dir: directory.path().into(),
-            channels: vec![GenerationChannel { name: "probe".into(), version: "1".into(),
-                model: "prov/text".into(), ..Default::default() }.into()],
-            providers: vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
+            channels: vec![
+                GenerationChannel {
+                    name: "probe".into(),
+                    version: "1".into(),
+                    model: "prov/text".into(),
+                    ..Default::default()
+                }
+                .into(),
+            ],
+            providers: vec![
+                json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
                 "auth":{"scheme":"bearer","credentialRef":"key"},
-                "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]})],
-            registered_tools: vec![], authorize: Arc::new(|_| Decision::Allow),
-            resolve_credential: Arc::new(|_, _| panic!("cleanup never dispatches")), protocol: None,
-        }).unwrap();
-        let session = server.create_session("probe", "00000000-0000-4000-8000-000000000026",
-            json!({"namespace":"test","id":"owner"})).await.unwrap();
+                "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]}),
+            ],
+            registered_tools: vec![],
+            authorize: Arc::new(|_| Decision::Allow),
+            resolve_credential: Arc::new(|_, _| panic!("cleanup never dispatches")),
+            protocol: None,
+        })
+        .unwrap();
+        let session = server
+            .create_session(
+                "probe",
+                "00000000-0000-4000-8000-000000000026",
+                json!({"namespace":"test","id":"owner"}),
+                None,
+            )
+            .await
+            .unwrap();
         let mut drops = Vec::new();
         let mut ids = Vec::new();
         for request in ["original", "other"] {
@@ -1064,7 +1088,14 @@ mod tests {
         for (index, request) in ["original", "other"].iter().enumerate() {
             let state = session.lock();
             let child = &state.children[*request];
-            assert_eq!(child.task.as_ref().expect("cancel must preserve the slot").id(), ids[index]);
+            assert_eq!(
+                child
+                    .task
+                    .as_ref()
+                    .expect("cancel must preserve the slot")
+                    .id(),
+                ids[index]
+            );
             assert!(child.submission.cancelled().now_or_never().is_some());
         }
         super::quiesce_input(&session, "original").await;
@@ -1074,7 +1105,13 @@ mod tests {
         super::quiesce_input(&session, "original").await;
         super::join_tasks(&session).await;
         super::join_tasks(&session).await;
-        assert!(session.lock().children.values().all(|child| child.task.is_none()));
+        assert!(
+            session
+                .lock()
+                .children
+                .values()
+                .all(|child| child.task.is_none())
+        );
         assert!(drops.iter().all(|dropped| dropped.load(Ordering::SeqCst)));
         session.close().await;
         session.close().await;

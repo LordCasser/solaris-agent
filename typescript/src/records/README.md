@@ -10,7 +10,12 @@ records 是持久记录的语义规则族:归属与绑定解析、校验、timel
 
 ## 当前能力
 
-F6 起承载第一份跨模块记录语义:**workflow 检查点记录**([checkpoint.ts](checkpoint.ts));F8 增加 **loop 调度记录**([loop.ts](loop.ts));F9-1 增加 **timeline 分支记录与派生索引**([timeline.ts](timeline.ts));A13-TS1 增加 **attempt 键身份**([attempt.ts](attempt.ts));S4 增加 **answer step 闭合前缀**([closure.ts](closure.ts))。
+F6 起承载第一份跨模块记录语义:**workflow 检查点记录**([checkpoint.ts](checkpoint.ts));F8 增加 **loop 调度记录**([loop.ts](loop.ts));F9-1 增加 **timeline 分支记录与派生索引**([timeline.ts](timeline.ts));A13-TS1 增加 **attempt 键身份**([attempt.ts](attempt.ts));S4 增加 **answer step 闭合前缀**([closure.ts](closure.ts));close-contract-gaps C 增加 **实现绑定记录**([binding.ts](binding.ts))。
+
+### 实现绑定记录(`binding.ts`,close-contract-gaps C)
+
+journal 键 `binding`,快照形状 `{boundHash, availableHash, boundAt}`(三者均为非空字符串)。创建批写入首存快照(boundHash=创建时 availableHash);每次 rebind 在同名键下追加新 revision——`Journal.records` 读最新、`versions()` 保留含初始在内的全部历史,旧记录不被覆盖。`bindingRecord(availableHash, at)` 是唯一构造点;`checkedBinding` 做回放校验,非对象或任一字段缺失/非字符串/空串一律 corrupt-session 503。哈希值本身由 server 装配期计算([server/implementation](../server/README.md)),本模块只定义记录形状与校验。
+
 
 - **检查点形状**:`workflow` 记录 `{state, saved, investigations, requests, revision, inputRef?, scope?, progress?}`,其中 `saved[顺序键]` 是阶段结果、`investigations[key]` 是 `{conversationKey, status: active|completed|failed, candidate?|code?}`、`requests[key]` 是 `{status:'completed', text, responseRef?}`，显式引用只由实际直接采样者传入；未传引用的旧 caller 保持原形状、`revision` 每次提交递增。continuation 克隆固定截点的 state/saved/maps/revision 并分配新 scope;同一 journal id 覆盖式追加,恢复从所选分支版本取锚。loop 轮记录额外携带 `round`(轮序,正整数)与 `schedule`(`{source, scheduledAt, deadlineAt?}`,由服务写入的可信调度事实),普通 workflow 两者都没有。
 - **业务投影与回调副本**：检查点可选私有 `progress?:unknown` 保存已提交业务 details，null／false／0 按键存在保留；它不属于公共 `WorkflowProgress`。`callbackView(record)` 只剔除此字段再复制普通 JSON，其余字段（包括 inputRef、continuation.scope、loop round／schedule）原样保留，供 progress 与 advance 共用；revision spread 与 continuation 克隆保留投影，不执行宿主回调。
@@ -55,6 +60,7 @@ F6 起承载第一份跨模块记录语义:**workflow 检查点记录**([checkpo
 
 ## 文件
 
+- `binding.ts`:实现绑定记录(close-contract-gaps C)的 journal 键(`BINDING_KEY`)、形状(`BindingRecord`)、构造点 `bindingRecord(availableHash, at)` 与回放校验 `checkedBinding`(偏差 corrupt-session 503)。不计算哈希。
 - `readSources.ts`:原初始化来源快照的完整校验与单工具来源副本读取，区分旧记录缺失、损坏、未声明和已声明空来源。
 
 - `attempt.ts`:attempt 的 journal 键身份——`ATTEMPT_PREFIX`、`AttemptKey`/`IdentifiedAttempt` 类型、唯一构造点 `attemptKey(requestRef, number)`、不抛错的 `parseAttemptKey(id)`(最后一个 `:` 分离;旧无后缀键的序数为 null),以及 usage/activity 共用的混键裁决 `uniqueAttemptForms`(新键优先、被取代的 pending 不计、终态分歧 corrupt-session)。不校验记录字段。

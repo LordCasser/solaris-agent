@@ -1,5 +1,6 @@
 """In-process runtime assembly: server creation, cold load, recovery, close."""
 
+import shutil
 from pathlib import Path
 
 from ..core.conversation import init_changes
@@ -8,12 +9,22 @@ from ..definitions import split_model, validate_provider
 from ..definitions.tool import RESERVED_NAMES
 from ..errors import ServiceError
 from ..llm import ChatCompletions
-from ..session import Session, require_authority
+from ..records import binding as binding_records
+from ..records import loop as loop_records
+from ..session import Session, require_authority, watch
+from ..session.branches import has_open_work, open_work
+from ..session.loop import record_holds_no_wait
 from ..session.session import _tool_limit_snapshot
 from ..session.commit import decorate_timeline
 from ..storage import Journal, VolumeLock
 from ..util.ids import is_uuid
+from ..util.json_copy import clone
 from ..util.time import now
+from .implementation import implementation_descriptor, implementation_hash
+
+#: 已接受删除的会话在 Journal 里的墓碑记录键:先于文件清理提交,使
+#: 清理中断的残件不再作为有效 session 被 list/open/create 呈现。
+DELETED_KEY = "deleted"
 
 
 def _resolve_model(catalog, model) -> tuple:
@@ -65,6 +76,40 @@ def _tool_sources(tools, configurations, delegation) -> dict:
         for tool in face:
             sources[tool.name] = list(tool.sources)
     return sources
+
+
+def _metadata_value(metadata):
+    """Validate optional create metadata: omitted stays absent, objects pass.
+
+    An explicit non-object is the contract's `invalid-metadata` refusal; the
+    check runs before any persistence, so a refused create leaves no file,
+    no session and no initialization record.
+    """
+    if metadata is None or isinstance(metadata, dict):
+        return metadata
+    raise ServiceError("invalid-metadata")
+
+
+def _clear_session_files(journal) -> None:
+    """Clear one removed session's journal file and its artifact directory.
+
+    Called only after the removal is committed (the tombstone is already in
+    the journal), so a failure here leaves an already-removed session whose
+    leftover files no entry presents as valid.
+    """
+    path = journal.path
+    artifacts = path.with_name(path.stem + ".artifacts")
+    journal.close()
+    try:
+        path.unlink()
+    except OSError:
+        raise ServiceError("storage-failed", 503) from None
+    try:
+        shutil.rmtree(artifacts)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise ServiceError("storage-failed", 503) from None
 
 
 def _principal_key(principal):
@@ -123,8 +168,10 @@ def create_agent_server(*, data_dir, channels, providers, authorize, resolve_cre
             provider = _provider
             if channel.kind == "interactive":
                 tools = tool_registry.channel_tools(channel, registry)
+        available_hash = implementation_hash(implementation_descriptor(
+            channel, provider, entry, tools, configurations, delegation))
         bindings[channel.name] = (channel, provider, entry, tools, configurations,
-                                  delegation)
+                                  delegation, available_hash)
     directory = Path(data_dir)
     directory.mkdir(parents=True, exist_ok=True)
     return AgentServer(data_dir=directory, bindings=bindings, authorize=authorize,
@@ -155,8 +202,69 @@ class AgentServer:
         self._sessions = {}
         AgentServer._owners.add(self)
 
-    def create_session(self, *, channel, session_id, principal) -> Session:
-        """Create one session, or idempotently reopen the logged one."""
+    def _journal_path(self, channel, session_id) -> Path:
+        """The journal file path of one session on this volume."""
+        return self._data_dir / channel / (session_id + ".jsonl")
+
+    @staticmethod
+    def _removed(journal) -> bool:
+        """Whether this journal belongs to a session already removed from
+        the visible set by an accepted delete whose file cleanup may have
+        been interrupted."""
+        return DELETED_KEY in journal.records
+
+    @staticmethod
+    def _logged_record(journal, channel) -> dict:
+        """The persisted session record of one logged journal.
+
+        The persisted channel must match the requested channel (a misplaced
+        journal is corruption).
+        """
+        record = journal.records.get("session")
+        if not isinstance(record, dict) or record.get("channel") != channel:
+            raise ServiceError("corrupt-session", 503)
+        return record
+
+    @classmethod
+    def _verify_logged(cls, journal, channel, principal) -> None:
+        """Check a logged session record against the request before reuse.
+
+        A persisted owner binds the session to one principal by namespace
+        and id; a different principal is forbidden without revealing whether
+        the session exists. A record without an owner claims no identity, so
+        it stays reopenable.
+        """
+        owner = _principal_key(cls._logged_record(journal, channel).get("owner"))
+        if owner is not None and owner != _principal_key(principal):
+            raise ServiceError("forbidden", 403)
+
+    def _logged_session(self, binding, channel, session_id, journal,
+                        principal) -> Session:
+        """Cold-load one logged session over its replayed journal."""
+        (definition, provider, entry, tools, configurations, delegation,
+         available_hash) = binding
+        return Session.restore(session_id=session_id, channel=definition,
+                               provider=provider, model_entry=entry, journal=journal,
+                               protocol=self._protocol, authorize=self._authorize,
+                               resolve_credential=self._resolve_credential,
+                               principal=principal, tools=tools,
+                               configurations=configurations,
+                               delegation=delegation,
+                               available_hash=available_hash)
+
+    def create_session(self, *, channel, session_id, principal,
+                       metadata=None) -> Session:
+        """Create one session, or idempotently reopen the logged one.
+
+        `metadata` is an optional JSON object saved atomically inside the
+        first initialization batch, next to the session identity and owner;
+        an explicit non-object refuses with `invalid-metadata` before
+        anything persists. An idempotent retry returns the original session
+        with its first-saved metadata — retry parameters never overwrite it.
+        A retry that lands on the leftover of an accepted delete whose file
+        cleanup was interrupted finishes that cleanup first, then creates a
+        genuinely new object.
+        """
         if self._closed:
             raise ServiceError("server-closed")
         binding = self._bindings.get(channel)
@@ -164,28 +272,26 @@ class AgentServer:
             raise ServiceError("unknown-channel", 404)
         if not is_uuid(session_id):
             raise ServiceError("invalid-session-id")
+        metadata = _metadata_value(metadata)
         require_authority(self._authorize, "create", channel=channel,
                           session_id=session_id, principal=principal)
         existing = self._sessions.get((channel, session_id))
         if existing is not None:
             self._verify_logged(existing.journal, channel, principal)
             return existing
-        definition, provider, entry, tools, configurations, delegation = binding
-        journal = Journal(self._data_dir / channel / (session_id + ".jsonl"))
+        journal = Journal(self._journal_path(channel, session_id))
         try:
+            if self._removed(journal):
+                # 墓碑残件:先补完被中断的清理,再在同一 ID 上初始化新对象。
+                _clear_session_files(journal)
+                journal = Journal(self._journal_path(channel, session_id))
             if journal.seq == 0:
-                session = self._initialize(session_id, definition, provider, entry,
-                                           journal, principal, tools, configurations,
-                                           delegation)
+                session = self._initialize(session_id, binding, journal, principal,
+                                           metadata=metadata)
             else:
                 self._verify_logged(journal, channel, principal)
-                session = Session.restore(session_id=session_id, channel=definition,
-                                          provider=provider, model_entry=entry, journal=journal,
-                                          protocol=self._protocol, authorize=self._authorize,
-                                          resolve_credential=self._resolve_credential,
-                                          principal=principal, tools=tools,
-                                          configurations=configurations,
-                                          delegation=delegation)
+                session = self._logged_session(binding, channel, session_id,
+                                               journal, principal)
         except BaseException:
             # 拒绝的日志不进入 registry:先释放它的句柄,再抛原始原因。
             _close_quietly(journal)
@@ -193,53 +299,307 @@ class AgentServer:
         self._sessions[(channel, session_id)] = session
         return session
 
-    @staticmethod
-    def _verify_logged(journal, channel, principal) -> None:
-        """Check a logged session record against the request before reuse.
+    def open_session(self, *, channel, session_id, principal) -> Session:
+        """Open an existing session without creating or scheduling anything.
 
-        The persisted channel must match the requested channel (a misplaced
-        journal is corruption). A persisted owner binds the session to one
-        principal by namespace and id; a different principal is forbidden
-        without revealing whether the session exists. A record without an
-        owner claims no identity, so it stays reopenable.
+        The current `read` decision gates the entry before existence is
+        resolved. A live handle returns as-is; a cold session loads from its
+        replayed journal and joins the registry, but nothing it left behind
+        recovers or dispatches until the host explicitly calls `recover()`.
+        A missing, uninitialized or already-removed session refuses with
+        `session-not-found`: open never creates a journal file, an empty
+        session or an initialization record.
         """
-        record = journal.records.get("session")
-        if not isinstance(record, dict) or record.get("channel") != channel:
-            raise ServiceError("corrupt-session", 503)
-        owner = _principal_key(record.get("owner"))
-        if owner is not None and owner != _principal_key(principal):
-            raise ServiceError("forbidden", 403)
+        if self._closed:
+            raise ServiceError("server-closed")
+        binding = self._bindings.get(channel)
+        if binding is None:
+            raise ServiceError("unknown-channel", 404)
+        if not is_uuid(session_id):
+            raise ServiceError("invalid-session-id")
+        require_authority(self._authorize, "read", channel=channel,
+                          session_id=session_id, principal=principal)
+        existing = self._sessions.get((channel, session_id))
+        if existing is not None:
+            self._verify_logged(existing.journal, channel, principal)
+            return existing
+        path = self._journal_path(channel, session_id)
+        if not path.exists():
+            raise ServiceError("session-not-found", 404)
+        journal = Journal(path)
+        try:
+            if self._removed(journal) or "session" not in journal.records:
+                raise ServiceError("session-not-found", 404)
+            self._verify_logged(journal, channel, principal)
+            session = self._logged_session(binding, channel, session_id,
+                                           journal, principal)
+        except BaseException:
+            _close_quietly(journal)
+            raise
+        self._sessions[(channel, session_id)] = session
+        return session
 
-    def _initialize(self, session_id, definition, provider, entry, journal,
-                    principal, tools, configurations, delegation) -> Session:
+    def _allowed(self, action, channel, session_id, principal) -> bool:
+        """One item-level three-state decision.
+
+        A refused or currently unavailable item stops its delivery; the list
+        keeps the entries that remain authorized.
+        """
+        allowed = self._authorize({"action": action, "channel": channel,
+                                   "sessionId": session_id,
+                                   "principal": principal})
+        return allowed is True
+
+    def list_sessions(self, *, channel, principal) -> list:
+        """List the channel's currently readable sessions with their views.
+
+        A read-only entry: the channel-level `read` decision gates the
+        listing, and every delivered item rechecks the caller's current
+        `read` permission. Sessions whose record binds another principal
+        stay unlisted without a callback. Enumeration neither recovers,
+        schedules, nor creates: cold sessions load from their journals only
+        to project their views and never join the registry. The result is
+        the bounded whole visible set sorted by session id — the contract
+        declares no pagination for this entry.
+        """
+        if self._closed:
+            raise ServiceError("server-closed")
+        binding = self._bindings.get(channel)
+        if binding is None:
+            raise ServiceError("unknown-channel", 404)
+        require_authority(self._authorize, "read", channel=channel,
+                          session_id=None, principal=principal)
+        caller = _principal_key(principal)
+        items = []
+        live = {session_id: session
+                for (name, session_id), session in self._sessions.items()
+                if name == channel}
+        for session_id in sorted(live):
+            session = live[session_id]
+            record = session.journal.records.get("session")
+            owner = (_principal_key(record.get("owner"))
+                     if isinstance(record, dict) else None)
+            if owner is not None and owner != caller:
+                continue
+            if self._allowed("read", channel, session_id, principal):
+                items.append(session._view_projection())
+        directory = self._data_dir / channel
+        if directory.is_dir():
+            for path in sorted(directory.glob("*.jsonl")):
+                session_id = path.stem
+                if session_id in live or not is_uuid(session_id):
+                    continue
+                view = self._cold_view(binding, channel, session_id, path,
+                                       caller, principal)
+                if view is not None:
+                    items.append(view)
+        items.sort(key=lambda view: view["sessionId"])
+        return items
+
+    def _cold_view(self, binding, channel, session_id, path, caller,
+                   principal):
+        """Project one cold session for the list without registering it.
+
+        Removed journals and uninitialized orphans are skipped; a misplaced
+        or corrupt journal is reported instead of silently hidden. The
+        loaded journal always closes before returning.
+        """
+        journal = Journal(path)
+        try:
+            if self._removed(journal) or "session" not in journal.records:
+                return None
+            owner = _principal_key(
+                self._logged_record(journal, channel).get("owner"))
+            if owner is not None and owner != caller:
+                return None
+            if not self._allowed("read", channel, session_id, principal):
+                return None
+            session = self._logged_session(binding, channel, session_id,
+                                           journal, principal)
+            return session._view_projection()
+        finally:
+            _close_quietly(journal)
+
+    @staticmethod
+    def _delete_busy(session) -> bool:
+        """Whether one session still holds work a delete may not cut through.
+
+        The open-work counts are the same committed facts `when_idle` and
+        `rewind` read. A loop schedule that still holds future triggers also
+        keeps the session busy: deleting it would strand those triggers, and
+        stopping them is the explicit cancel decision delete must not imply.
+        """
+        if has_open_work(open_work(session)):
+            return True
+        schedule = session.journal.records.get(loop_records.LOOP_KEY)
+        return schedule is not None and not record_holds_no_wait(schedule)
+
+    def delete_session(self, *, channel, session_id) -> None:
+        """Delete one quiescent session, then clear its persistent files.
+
+        The current `delete` decision is checked for the session's own bound
+        principal. A busy session — the open-work criterion above, plus a
+        loop schedule holding future triggers — refuses with `session-busy`
+        and is never implicitly cancelled, stopped or dropped. The check and
+        the removal share one synchronous segment, so no admission, stop or
+        terminal can interleave. The tombstone commit marks the session
+        removed first; only then do the registry entry, the journal file and
+        the session's artifact directory clear, so an interrupted cleanup
+        cannot present the session again through list, open, recover or a
+        same-id create. A missing object refuses with `session-not-found`.
+        """
+        if self._closed:
+            raise ServiceError("server-closed")
+        binding = self._bindings.get(channel)
+        if binding is None:
+            raise ServiceError("unknown-channel", 404)
+        if not is_uuid(session_id):
+            raise ServiceError("invalid-session-id")
+        key = (channel, session_id)
+        session = self._sessions.get(key)
+        cold = None
+        if session is None:
+            path = self._journal_path(channel, session_id)
+            if not path.exists():
+                raise ServiceError("session-not-found", 404)
+            journal = Journal(path)
+            try:
+                if self._removed(journal):
+                    # 已接受删除的残件:补完清理;对象不再作为有效 session 出现。
+                    _clear_session_files(journal)
+                    raise ServiceError("session-not-found", 404)
+                record = self._logged_record(journal, channel)
+                cold = self._logged_session(binding, channel, session_id,
+                                            journal, record.get("owner"))
+            except BaseException:
+                _close_quietly(journal)
+                raise
+            session = cold
+        try:
+            require_authority(self._authorize, "delete", channel=channel,
+                              session_id=session_id,
+                              principal=session.principal)
+            if self._delete_busy(session):
+                raise ServiceError("session-busy", 409)
+            session.journal.append([{"id": DELETED_KEY,
+                                     "value": {"sessionId": session_id,
+                                               "channel": channel,
+                                               "deletedAt": now()}}])
+        except BaseException:
+            if cold is not None:
+                _close_quietly(cold.journal)
+            raise
+        # 可见集合先移除,文件随后清理:两步之间没有 await,而墓碑已先落盘。
+        self._sessions.pop(key, None)
+        watch.close(session)
+        _clear_session_files(session.journal)
+
+    def rebind_session(self, *, channel, session_id, expected_head,
+                       implementation_hash) -> dict:
+        """Rebind one quiescent interactive session to the deployed implementation.
+
+        The `configure` decision is checked for the session's own bound
+        principal. Session resolution is the same as delete's: a live handle
+        is used as-is; otherwise the journal cold-loads (a removed or missing
+        one refuses with `session-not-found`) without joining the registry.
+        The whole check-and-commit path is synchronous, so it forms one serial
+        commit boundary: the caller's `{branchId, head}` confirmation, the
+        deployment-hash confirmation and the quiescence criterion (the same
+        open-work source `delete_session` reads) are re-checked against the
+        state that the binding append commits into. A mismatching head or
+        hash refuses with 409 (`stale-branch` / `implementation-mismatch`)
+        without mis-admitting a concurrent update; busy work refuses with
+        `session-busy` and is never implicitly cancelled or migrated.
+        Success appends the accepted binding snapshot — the initial record
+        and every earlier one stay addressable through the journal's version
+        history — mirrors the new bound hash and returns the updated view
+        with its `implementation` section. A session already bound to the
+        deployed hash re-accepts the same confirmation without appending.
+        Rebind changes no input, no history, no frozen request and no branch
+        head: only inputs admitted afterwards run under the new binding.
+        """
+        if self._closed:
+            raise ServiceError("server-closed")
+        binding = self._bindings.get(channel)
+        if binding is None:
+            raise ServiceError("unknown-channel", 404)
+        if not is_uuid(session_id):
+            raise ServiceError("invalid-session-id")
+        session = self._sessions.get((channel, session_id))
+        cold = None
+        if session is None:
+            path = self._journal_path(channel, session_id)
+            if not path.exists():
+                raise ServiceError("session-not-found", 404)
+            journal = Journal(path)
+            try:
+                if self._removed(journal):
+                    raise ServiceError("session-not-found", 404)
+                record = self._logged_record(journal, channel)
+                cold = self._logged_session(binding, channel, session_id,
+                                            journal, record.get("owner"))
+            except BaseException:
+                _close_quietly(journal)
+                raise
+            session = cold
+        try:
+            session.rebind(expected_head=expected_head,
+                           implementation_hash=implementation_hash)
+            view = session._view_projection()
+        except BaseException:
+            if cold is not None:
+                _close_quietly(cold.journal)
+            raise
+        if cold is not None:
+            cold.journal.close()
+        return view
+
+
+    def _initialize(self, session_id, binding, journal, principal,
+                    metadata=None) -> Session:
         """Persist the session record and build the live session over it.
 
         An interactive session creates its main conversation in the same
         initial batch: the persistent prefix message (guard fence plus the
         declared instructions) is written before the first input is admitted.
+        The optional create metadata is part of that same batch — session
+        identity, owner and metadata are one atomic fact. The creation-time
+        implementation binding is part of it too: the session is born bound
+        to the hash the deploying channel presents at that moment.
         """
+        (definition, provider, entry, tools, configurations, delegation,
+         available_hash) = binding
         created_at = now()
-        changes = [{"id": "session", "value": {"sessionId": session_id,
-                                               "channel": definition.name,
-                                               "kind": definition.kind,
-                                               "contentVersion": definition.version,
-                                               "owner": principal,
-                                               "createdAt": created_at,
-                                               "toolSources": _tool_sources(
-                                                   tools, configurations, delegation),
-                                               "toolLimits": _tool_limit_snapshot(
-                                                   definition)}}]
+        record = {"sessionId": session_id,
+                  "channel": definition.name,
+                  "kind": definition.kind,
+                  "contentVersion": definition.version,
+                  "owner": principal,
+                  "createdAt": created_at,
+                  "toolSources": _tool_sources(
+                      tools, configurations, delegation),
+                  "toolLimits": _tool_limit_snapshot(
+                      definition)}
+        if metadata is not None:
+            record["metadata"] = clone(metadata)
+        changes = [{"id": "session", "value": record}]
         point_kind = None
         if definition.kind == "interactive":
             changes.extend(init_changes(definition.instructions))
             point_kind = "interactive-start"
+        # 创建即绑定:初始绑定快照与 session 身份同一批原子提交(排在业务
+        # 事实之后,时间线记录之前)。
+        changes.append({"id": binding_records.BINDING_KEY,
+                        "value": binding_records.record(available_hash,
+                                                        created_at)})
         journal.append(decorate_timeline(definition.kind, journal.records,
                                          journal.seq + 1, changes, point_kind))
         return Session(session_id=session_id, channel=definition, provider=provider,
                        model_entry=entry, journal=journal, protocol=self._protocol,
                        authorize=self._authorize, resolve_credential=self._resolve_credential,
                        principal=principal, created_at=created_at, tools=tools,
-                       configurations=configurations, delegation=delegation)
+                       configurations=configurations, delegation=delegation,
+                       available_hash=available_hash)
 
     def recover(self) -> None:
         """Explicit recovery entry: finalize interrupted inputs in loaded sessions."""

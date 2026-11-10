@@ -40,7 +40,14 @@ pub(crate) struct ContextHistory {
 impl ContextHistory {
     /// 等待摘要等外部工作后,按当前权限复核本次固定原文的来源,不重取历史。
     pub(crate) fn authorize(&self, session: &Session, target: Target<'_>) -> Result<()> {
-        authorize_messages(session, target, &self.records, &self.order, self.until_commit, &self.original)
+        authorize_messages(
+            session,
+            target,
+            &self.records,
+            &self.order,
+            self.until_commit,
+            &self.original,
+        )
     }
 }
 
@@ -78,7 +85,10 @@ impl HistorySnapshot {
         }
         let head = match query.head.as_deref() {
             Some(head) => Some(head),
-            None => range.nodes.iter().rev()
+            None => range
+                .nodes
+                .iter()
+                .rev()
                 .find(|node| index.nodes[*node].seq <= until)
                 .map(String::as_str),
         };
@@ -93,11 +103,19 @@ impl HistorySnapshot {
             return Err(invalid_input());
         }
         let records = state.journal.snapshot(range.seqs.as_ref(), Some(until));
-        let order = state.journal.order().iter()
-            .filter(|id| records.contains_key(*id)).cloned().collect();
+        let order = state
+            .journal
+            .order()
+            .iter()
+            .filter(|id| records.contains_key(*id))
+            .cloned()
+            .collect();
         Ok(Self {
-            records, branch_id: range.branch_id, head: range.head,
-            until_commit: until, order,
+            records,
+            branch_id: range.branch_id,
+            head: range.head,
+            until_commit: until,
+            order,
         })
     }
 
@@ -106,14 +124,30 @@ impl HistorySnapshot {
     }
 
     /// 只沿实际消息的 callRef 及协调调用的原冻结请求/回执展开,不扫描全卷 calls。
-    pub(super) fn authorize(&self, session: &Session, target: Target<'_>, messages: &[Value]) -> Result<()> {
-        authorize_messages(session, target, &self.records, &self.order, self.until_commit, messages)
+    pub(super) fn authorize(
+        &self,
+        session: &Session,
+        target: Target<'_>,
+        messages: &[Value],
+    ) -> Result<()> {
+        authorize_messages(
+            session,
+            target,
+            &self.records,
+            &self.order,
+            self.until_commit,
+            messages,
+        )
     }
 }
 
 fn snapshot_messages(records: &BTreeMap<String, Value>, target: Target<'_>) -> Result<Vec<Value>> {
     let conversation = records.get(&target.record_id()).ok_or_else(|| {
-        if matches!(target, Target::Main) { corrupt() } else { conversation_forbidden() }
+        if matches!(target, Target::Main) {
+            corrupt()
+        } else {
+            conversation_forbidden()
+        }
     })?;
     project_history(records, conversation)
 }
@@ -127,7 +161,14 @@ fn authorize_messages(
     messages: &[Value],
 ) -> Result<()> {
     session.check("read")?;
-    authorize_calls(session, records, order, until_commit, messages, &mut BTreeSet::new())?;
+    authorize_calls(
+        session,
+        records,
+        order,
+        until_commit,
+        messages,
+        &mut BTreeSet::new(),
+    )?;
     // A child 的定位表可以包含兄弟路径,身份必须在所选版本中仍可达。
     if !matches!(target, Target::Main) && !records.contains_key(&target.record_id()) {
         return Err(conversation_forbidden());
@@ -150,7 +191,9 @@ fn authorize_calls(
         }
         let Some(call) = records.get(&format!("call:{reference}")) else {
             // 已保存 assistant 批中的调用可能尚未开始,故还没有 call 记录。
-            if required { return Err(corrupt()); }
+            if required {
+                return Err(corrupt());
+            }
             continue;
         };
         let Some(prepared) = call.get("prepared").filter(|value| !value.is_null()) else {
@@ -166,8 +209,12 @@ fn authorize_calls(
             prepared.clone()
         };
         let name = call["name"].as_str().ok_or_else(corrupt)?;
-        dispatch::authorize(session, "read", json!({"name": name, "arguments": prepared}),
-            &session.declared_sources(name))?;
+        dispatch::authorize(
+            session,
+            "read",
+            json!({"name": name, "arguments": prepared}),
+            &session.declared_sources(name),
+        )?;
         if name == "conversation_message" && prepared["mode"] != "send" {
             // ask 的来源是当时实际冻结的目标闭合历史,不是 child 的最新历史。
             let identity = prepared["conversationId"].as_str().ok_or_else(corrupt)?;
@@ -178,19 +225,35 @@ fn authorize_calls(
                 if prepared_snapshot.records.contains_key(request_key) {
                     return Err(corrupt());
                 }
-                let key = require_conversation(&prepared_snapshot.records, &prepared_snapshot.order, identity)?;
+                let key = require_conversation(
+                    &prepared_snapshot.records,
+                    &prepared_snapshot.order,
+                    identity,
+                )?;
                 let target = target_for_key(key);
                 let original = prepared_snapshot.messages(target)?;
                 let frozen = request["messages"].as_array().ok_or_else(corrupt)?;
-                if frozen.len() < 3 || frozen[frozen.len() - 2]["role"] != "system"
-                    || frozen.last() != Some(&json!({"role": "user", "content": prepared["content"]}))
+                if frozen.len() < 3
+                    || frozen[frozen.len() - 2]["role"] != "system"
+                    || frozen.last()
+                        != Some(&json!({"role": "user", "content": prepared["content"]}))
                 {
                     return Err(corrupt());
                 }
-                let sources = source_messages(&prepared_snapshot.records, &original,
-                    &frozen[..frozen.len() - 2], identity)?;
-                authorize_calls(session, &prepared_snapshot.records, &prepared_snapshot.order,
-                    prepared_snapshot.until_commit, &sources, checked)?;
+                let sources = source_messages(
+                    &prepared_snapshot.records,
+                    &original,
+                    &frozen[..frozen.len() - 2],
+                    identity,
+                )?;
+                authorize_calls(
+                    session,
+                    &prepared_snapshot.records,
+                    &prepared_snapshot.order,
+                    prepared_snapshot.until_commit,
+                    &sources,
+                    checked,
+                )?;
             }
         } else if name == "conversation_observe" {
             // 回执只引用这些目标当时已计入的消息,后续 child 消息不能扩大来源。
@@ -199,9 +262,13 @@ fn authorize_calls(
                 for item in value["items"].as_array().into_iter().flatten() {
                     let identity = item["conversationId"].as_str().ok_or_else(corrupt)?;
                     let key = require_conversation(records, order, identity)?;
-                    let target = if key == RECORD_KEY { Target::Main }
-                        else if key.starts_with(super::CHILD_PREFIX) { Target::Child(key) }
-                        else { Target::Investigation(key) };
+                    let target = if key == RECORD_KEY {
+                        Target::Main
+                    } else if key.starts_with(super::CHILD_PREFIX) {
+                        Target::Child(key)
+                    } else {
+                        Target::Investigation(key)
+                    };
                     let history = snapshot_messages(records, target)?;
                     pending.extend(referenced_calls(&observed_receipts(&history, item)?));
                 }
@@ -212,22 +279,30 @@ fn authorize_calls(
 }
 
 fn target_for_key(key: &str) -> Target<'_> {
-    if key == RECORD_KEY { Target::Main }
-    else if key.starts_with(super::CHILD_PREFIX) { Target::Child(key) }
-    else { Target::Investigation(key) }
+    if key == RECORD_KEY {
+        Target::Main
+    } else if key.starts_with(super::CHILD_PREFIX) {
+        Target::Child(key)
+    } else {
+        Target::Investigation(key)
+    }
 }
 
 /// 协调 ask 串行执行,request 先于自身 call 首插;前一 call 或本批 assistant
 /// 声明开始本次窗口。同 turn 的后续 ask 在本 call 之后,不能顶替旧请求。
 pub(super) fn ask_request<'a>(
-    records: &'a BTreeMap<String, Value>, order: &'a [String], call: &Value,
+    records: &'a BTreeMap<String, Value>,
+    order: &'a [String],
+    call: &Value,
 ) -> Result<(&'a str, &'a Value)> {
     let call_key = format!("call:{}", call["callRef"].as_str().ok_or_else(corrupt)?);
     let mut candidates: Vec<(&str, &Value)> = Vec::new();
     let mut caller_key = None;
     for id in order {
         if id == &call_key {
-            let [(request_key, request)] = candidates.as_slice() else { return Err(corrupt()); };
+            let [(request_key, request)] = candidates.as_slice() else {
+                return Err(corrupt());
+            };
             if request["owner"]["conversationKey"].as_str() != caller_key
                 || request["owner"]["submissionId"] != call["requestId"]
                 || caller_key.is_none()
@@ -238,20 +313,29 @@ pub(super) fn ask_request<'a>(
         }
         let record = &records[id];
         if record["turnId"] == call["turnId"] {
-            if id.starts_with("call:") { candidates.clear(); }
+            if id.starts_with("call:") {
+                candidates.clear();
+            }
             if id.starts_with("message:") && record["role"] == "assistant" {
                 candidates.clear();
                 caller_key = None;
-                if record["toolCalls"].as_array().into_iter().flatten()
+                if record["toolCalls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
                     .any(|declared| declared["callRef"] == call["callRef"])
                 {
-                    let identity = id.strip_prefix("message:").and_then(|rest| rest.rsplit_once(':'))
-                        .map(|(identity, _)| identity).ok_or_else(corrupt)?;
+                    let identity = id
+                        .strip_prefix("message:")
+                        .and_then(|rest| rest.rsplit_once(':'))
+                        .map(|(identity, _)| identity)
+                        .ok_or_else(corrupt)?;
                     caller_key = Some(require_conversation(records, order, identity)?);
                 }
             }
         }
-        if id.starts_with("request:") && record["purpose"] == "ask"
+        if id.starts_with("request:")
+            && record["purpose"] == "ask"
             && record["owner"]["turnId"] == call["turnId"]
         {
             candidates.push((id.as_str(), record));
@@ -263,35 +347,64 @@ pub(super) fn ask_request<'a>(
 /// 只从读取方已选路径的 node seq 会员集合重建旧准备版本;loop 没有 node,
 /// 直接用物理上界。取值不重新解析 current,也不从摘要正文猜采用版本。
 fn ask_snapshot(
-    session: &Session, records: &BTreeMap<String, Value>, view_upper: u64, request: &Value,
+    session: &Session,
+    records: &BTreeMap<String, Value>,
+    view_upper: u64,
+    request: &Value,
 ) -> Result<HistorySnapshot> {
-    let until_commit = request["historyUntilCommit"].as_u64()
-        .filter(|upper| (1..=view_upper).contains(upper)).ok_or_else(corrupt)?;
+    let until_commit = request["historyUntilCommit"]
+        .as_u64()
+        .filter(|upper| (1..=view_upper).contains(upper))
+        .ok_or_else(corrupt)?;
     let mut seqs = None;
     for (id, record) in records {
         if id.starts_with(timeline::NODE_PREFIX) {
             let seq = record["seq"].as_u64().ok_or_else(corrupt)?;
             let selected = seqs.get_or_insert_with(BTreeSet::new);
-            if seq <= until_commit { selected.insert(seq); }
+            if seq <= until_commit {
+                selected.insert(seq);
+            }
         }
     }
     let state = session.lock();
     let records = state.journal.snapshot(seqs.as_ref(), Some(until_commit));
-    let order = state.journal.order().iter()
-        .filter(|id| records.contains_key(*id)).cloned().collect();
-    let branch_id = records.get(timeline::CURRENT_KEY)
-        .and_then(|current| current["branchId"].as_str()).map(str::to_owned);
-    let head = records.get(timeline::CURRENT_KEY)
-        .and_then(|current| current["head"].as_str()).map(str::to_owned);
-    Ok(HistorySnapshot { records, order, branch_id, head, until_commit })
+    let order = state
+        .journal
+        .order()
+        .iter()
+        .filter(|id| records.contains_key(*id))
+        .cloned()
+        .collect();
+    let branch_id = records
+        .get(timeline::CURRENT_KEY)
+        .and_then(|current| current["branchId"].as_str())
+        .map(str::to_owned);
+    let head = records
+        .get(timeline::CURRENT_KEY)
+        .and_then(|current| current["head"].as_str())
+        .map(str::to_owned);
+    Ok(HistorySnapshot {
+        records,
+        order,
+        branch_id,
+        head,
+        until_commit,
+    })
 }
 
 fn require_conversation<'a>(
-    records: &BTreeMap<String, Value>, order: &'a [String], identity: &str,
+    records: &BTreeMap<String, Value>,
+    order: &'a [String],
+    identity: &str,
 ) -> Result<&'a str> {
-    order.iter().find(|id| id.starts_with("conversation:")
-        && records[*id]["conversationId"].as_str() == Some(identity))
-        .map(String::as_str).ok_or_else(conversation_forbidden)
+    order
+        .iter()
+        .find(|id| {
+            id.starts_with("conversation:")
+                && records[*id]["conversationId"].as_str() == Some(identity)
+        })
+        .map(String::as_str)
+        .ok_or_else(conversation_forbidden)
 }
 
 pub(super) fn messages(session: &Session, query: MessageQuery) -> Result<Value> {
@@ -299,7 +412,9 @@ pub(super) fn messages(session: &Session, query: MessageQuery) -> Result<Value> 
         return Err(Error::new("unsupported-capability", 400));
     }
     let limit = query.limit.unwrap_or(50);
-    if !(1..=200).contains(&limit) { return Err(invalid_input()); }
+    if !(1..=200).contains(&limit) {
+        return Err(invalid_input());
+    }
     let state = session.lock();
     let journal_seq = state.journal.seq();
     if query.branch_id.as_deref() == Some("") {
@@ -308,38 +423,70 @@ pub(super) fn messages(session: &Session, query: MessageQuery) -> Result<Value> 
     if query.head.as_deref() == Some("") {
         return Err(Error::new("invalid-head", 400));
     }
-    if query.until_commit.is_some_and(|until| until == 0 || until > journal_seq) {
+    if query
+        .until_commit
+        .is_some_and(|until| until == 0 || until > journal_seq)
+    {
         return Err(invalid_input());
     }
-    let cursor = query.cursor.as_deref().map(|token| decode_cursor(session, token)).transpose()?;
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(|token| decode_cursor(session, token))
+        .transpose()?;
     if let Some(cursor) = &cursor {
-        if query.branch_id.as_ref().is_some_and(|id| Some(id) != cursor.branch_id.as_ref())
-            || query.head.as_ref().is_some_and(|head| Some(head) != cursor.head.as_ref())
-            || query.until_commit.is_some_and(|until| until != cursor.until_commit) {
+        if query
+            .branch_id
+            .as_ref()
+            .is_some_and(|id| Some(id) != cursor.branch_id.as_ref())
+            || query
+                .head
+                .as_ref()
+                .is_some_and(|head| Some(head) != cursor.head.as_ref())
+            || query
+                .until_commit
+                .is_some_and(|until| until != cursor.until_commit)
+        {
             return Err(invalid_cursor());
         }
     }
     let bound = cursor.as_ref().map(|cursor| MessageQuery {
-        branch_id: cursor.branch_id.clone(), head: cursor.head.clone(),
-        until_commit: Some(cursor.until_commit), ..Default::default()
+        branch_id: cursor.branch_id.clone(),
+        head: cursor.head.clone(),
+        until_commit: Some(cursor.until_commit),
+        ..Default::default()
     });
-    let snapshot = HistorySnapshot::capture(&state, bound.as_ref().unwrap_or(&query))
-        .map_err(|error| if cursor.is_some() && error.status == 400 { invalid_cursor() } else { error })?;
-    let conversation_id = snapshot.records.get(RECORD_KEY)
+    let snapshot =
+        HistorySnapshot::capture(&state, bound.as_ref().unwrap_or(&query)).map_err(|error| {
+            if cursor.is_some() && error.status == 400 {
+                invalid_cursor()
+            } else {
+                error
+            }
+        })?;
+    let conversation_id = snapshot
+        .records
+        .get(RECORD_KEY)
         .and_then(|conversation| conversation["conversationId"].as_str())
-        .ok_or_else(corrupt)?.to_owned();
-    if cursor.as_ref().is_some_and(|cursor| cursor.conversation_id != conversation_id
-        || cursor.branch_id != snapshot.branch_id || cursor.head != snapshot.head) {
+        .ok_or_else(corrupt)?
+        .to_owned();
+    if cursor.as_ref().is_some_and(|cursor| {
+        cursor.conversation_id != conversation_id
+            || cursor.branch_id != snapshot.branch_id
+            || cursor.head != snapshot.head
+    }) {
         return Err(invalid_cursor());
     }
     let history = snapshot.messages(Target::Main)?;
     drop(state);
     snapshot.authorize(session, Target::Main, &history)?;
-    let start = cursor.as_ref().map_or(0, |cursor| cursor.next_physical_index);
+    let start = cursor
+        .as_ref()
+        .map_or(0, |cursor| cursor.next_physical_index);
     let mut page = crate::core::surface::message_page(&history, start, limit)?;
-    let next = page["nextCursor"].as_u64().map(|next| {
-        encode_cursor(session, &snapshot, &conversation_id, next)
-    });
+    let next = page["nextCursor"]
+        .as_u64()
+        .map(|next| encode_cursor(session, &snapshot, &conversation_id, next));
     page["nextCursor"] = json!(next);
     page["branchId"] = json!(snapshot.branch_id);
     page["head"] = json!(snapshot.head);
@@ -362,21 +509,31 @@ pub(super) fn context(session: &Session, target: Target<'_>) -> Result<ContextHi
 }
 
 pub(super) fn context_through(
-    session: &Session, target: Target<'_>, through_index: u64,
+    session: &Session,
+    target: Target<'_>,
+    through_index: u64,
 ) -> Result<ContextHistory> {
     prepare_context(session, target, Some(through_index))
 }
 
 fn prepare_context(
-    session: &Session, target: Target<'_>, through_index: Option<u64>,
+    session: &Session,
+    target: Target<'_>,
+    through_index: Option<u64>,
 ) -> Result<ContextHistory> {
     let state = session.lock();
     let snapshot = HistorySnapshot::capture(&state, &MessageQuery::default())?;
     let mut original = snapshot.messages(target)?;
     if let Some(through) = through_index {
-        original.retain(|message| message["index"].as_u64().is_some_and(|index| index <= through));
+        original.retain(|message| {
+            message["index"]
+                .as_u64()
+                .is_some_and(|index| index <= through)
+        });
     }
-    let conversation_id = snapshot.records.get(&target.record_id())
+    let conversation_id = snapshot
+        .records
+        .get(&target.record_id())
         .and_then(|conversation| conversation["conversationId"].as_str())
         .ok_or_else(corrupt)?;
     // Preserve the actual selection before any host authorization can reenter Session.
@@ -427,17 +584,25 @@ pub(super) fn artifact_calls(session: &Session, target: Target<'_>) -> Result<Ve
 pub(crate) fn require_target(session: &Session, key: &str) -> Result<()> {
     let state = session.lock();
     let snapshot = HistorySnapshot::capture(&state, &MessageQuery::default())?;
-    if snapshot.records.contains_key(key) { Ok(()) } else { Err(conversation_forbidden()) }
+    if snapshot.records.contains_key(key) {
+        Ok(())
+    } else {
+        Err(conversation_forbidden())
+    }
 }
 
 fn referenced_calls(messages: &[Value]) -> Vec<(String, bool)> {
     let mut calls = Vec::new();
     for message in messages {
         for call in message["toolCalls"].as_array().into_iter().flatten() {
-            if let Some(reference) = call["callRef"].as_str() { calls.push((reference.to_owned(), false)); }
+            if let Some(reference) = call["callRef"].as_str() {
+                calls.push((reference.to_owned(), false));
+            }
         }
         if message["role"] == "tool" {
-            if let Some(reference) = message["callRef"].as_str() { calls.push((reference.to_owned(), true)); }
+            if let Some(reference) = message["callRef"].as_str() {
+                calls.push((reference.to_owned(), true));
+            }
         }
     }
     calls
@@ -453,21 +618,29 @@ pub(super) fn observed_receipts(history: &[Value], item: &Value) -> Result<Vec<V
     let mut tool_left = item["toolCalls"].as_u64().ok_or_else(corrupt)?;
     let mut receipts = Vec::new();
     for message in history {
-        if model_left == 0 && tool_left == 0 { break; }
+        if model_left == 0 && tool_left == 0 {
+            break;
+        }
         match message["role"].as_str() {
             Some("assistant") => {
-                if model_left == 0 { return Err(corrupt()); }
+                if model_left == 0 {
+                    return Err(corrupt());
+                }
                 model_left -= 1;
             }
             Some("tool") => {
-                if tool_left == 0 { return Err(corrupt()); }
+                if tool_left == 0 {
+                    return Err(corrupt());
+                }
                 tool_left -= 1;
                 receipts.push(message.clone());
             }
             _ => {}
         }
     }
-    if model_left != 0 || tool_left != 0 { return Err(corrupt()); }
+    if model_left != 0 || tool_left != 0 {
+        return Err(corrupt());
+    }
     Ok(receipts)
 }
 
@@ -495,7 +668,12 @@ pub(super) fn decode_cursor_value(token: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn encode_cursor(session: &Session, snapshot: &HistorySnapshot, conversation_id: &str, next: u64) -> String {
+fn encode_cursor(
+    session: &Session,
+    snapshot: &HistorySnapshot,
+    conversation_id: &str,
+    next: u64,
+) -> String {
     let value = json!({"channel": session.channel().name(), "sessionId": session.session_id(),
         "kind": "messages", "conversationId": conversation_id, "branchId": snapshot.branch_id,
         "head": snapshot.head, "untilCommit": snapshot.until_commit, "nextPhysicalIndex": next});
@@ -505,8 +683,12 @@ fn encode_cursor(session: &Session, snapshot: &HistorySnapshot, conversation_id:
 fn decode_cursor(session: &Session, token: &str) -> Result<Cursor> {
     let value = decode_cursor_value(token).ok_or_else(invalid_cursor)?;
     if value.as_object().is_none_or(|fields| fields.len() != 8)
-        || value["channel"] != session.channel().name() || value["sessionId"] != session.session_id()
-        || value["kind"] != "messages" { return Err(invalid_cursor()); }
+        || value["channel"] != session.channel().name()
+        || value["sessionId"] != session.session_id()
+        || value["kind"] != "messages"
+    {
+        return Err(invalid_cursor());
+    }
     let optional = |key| match &value[key] {
         Value::Null => Ok(None),
         Value::String(text) if !text.is_empty() => Ok(Some(text.clone())),
@@ -514,19 +696,36 @@ fn decode_cursor(session: &Session, token: &str) -> Result<Cursor> {
     };
     let branch_id = optional("branchId")?;
     let head = optional("head")?;
-    if branch_id.is_some() != head.is_some() { return Err(invalid_cursor()); }
+    if branch_id.is_some() != head.is_some() {
+        return Err(invalid_cursor());
+    }
     Ok(Cursor {
-        branch_id, head,
+        branch_id,
+        head,
         until_commit: value["untilCommit"].as_u64().ok_or_else(invalid_cursor)?,
-        conversation_id: value["conversationId"].as_str().filter(|id| !id.is_empty()).ok_or_else(invalid_cursor)?.to_owned(),
-        next_physical_index: value["nextPhysicalIndex"].as_u64().ok_or_else(invalid_cursor)?,
+        conversation_id: value["conversationId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(invalid_cursor)?
+            .to_owned(),
+        next_physical_index: value["nextPhysicalIndex"]
+            .as_u64()
+            .ok_or_else(invalid_cursor)?,
     })
 }
 
-fn invalid_input() -> Error { Error::new("invalid-input", 400) }
-fn invalid_cursor() -> Error { Error::new("invalid-cursor", 400) }
-fn corrupt() -> Error { Error::new("corrupt-session", 503) }
-fn conversation_forbidden() -> Error { Error::new("conversation-forbidden", 403) }
+fn invalid_input() -> Error {
+    Error::new("invalid-input", 400)
+}
+fn invalid_cursor() -> Error {
+    Error::new("invalid-cursor", 400)
+}
+fn corrupt() -> Error {
+    Error::new("corrupt-session", 503)
+}
+fn conversation_forbidden() -> Error {
+    Error::new("conversation-forbidden", 403)
+}
 
 #[cfg(test)]
 mod tests {
@@ -563,11 +762,17 @@ mod tests {
         fn authorize(self: &Arc<Self>) -> Authorize {
             let policy = Arc::clone(self);
             Arc::new(move |access| {
-                if access["action"] != "read" { return Decision::Allow; }
+                if access["action"] != "read" {
+                    return Decision::Allow;
+                }
                 policy.reads.lock().unwrap().push(access.clone());
                 let action = policy.on_read.lock().unwrap().take();
-                if let Some(action) = action { action(); }
-                if access["tool"]["name"] != "fetch" { return Decision::Allow; }
+                if let Some(action) = action {
+                    action();
+                }
+                if access["tool"]["name"] != "fetch" {
+                    return Decision::Allow;
+                }
                 match policy.source_decision.load(Ordering::SeqCst) {
                     1 => Decision::Deny,
                     2 => Decision::Unknown,
@@ -583,40 +788,71 @@ mod tests {
     #[async_trait]
     impl Protocol for Script {
         async fn stream(&self, _request: Value) -> Result<ModelStream, Error> {
-            let result = self.0.lock().unwrap().pop_front().expect("unexpected sampling");
-            Ok(Box::pin(futures_util::stream::once(async move { Ok(result) })))
+            let result = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected sampling");
+            Ok(Box::pin(futures_util::stream::once(
+                async move { Ok(result) },
+            )))
         }
     }
 
     fn server(path: &Path, script: Arc<Script>, policy: &Arc<Policy>) -> AgentServer {
         let fetch = define_tool(ToolDefinition {
-            name: "fetch".into(), description: "Read one source".into(),
+            name: "fetch".into(),
+            description: "Read one source".into(),
             parameters: json!({"type": "object"}),
             parse: Some(Arc::new(|args| {
-                let mut prepared = args.clone(); prepared["normalized"] = json!(true); Ok(prepared)
+                let mut prepared = args.clone();
+                prepared["normalized"] = json!(true);
+                Ok(prepared)
             })),
             execute: Arc::new(|_| Box::pin(async { Ok(json!({"evidence": "source text"})) })),
-            to_model: None, sources: vec!["documents".into()], replay: Replay::Safe,
-        }).unwrap();
+            to_model: None,
+            sources: vec!["documents".into()],
+            replay: Replay::Safe,
+        })
+        .unwrap();
         let channel = define_interactive_channel(InteractiveChannel {
-            name: "chat".into(), version: "1".into(), model: "prov/text".into(),
+            name: "chat".into(),
+            version: "1".into(),
+            model: "prov/text".into(),
             instructions: "Keep the original instructions.".into(),
-            tools: Some(vec!["fetch".into()]), ..Default::default()
-        }).unwrap();
+            tools: Some(vec!["fetch".into()]),
+            ..Default::default()
+        })
+        .unwrap();
         AgentServer::create(ServerOptions {
-            data_dir: path.into(), channels: vec![channel.into()], registered_tools: vec![fetch],
+            data_dir: path.into(),
+            channels: vec![channel.into()],
+            registered_tools: vec![fetch],
             providers: vec![json!({"id": "prov", "type": "chat-completions",
                 "baseUrl": "https://example.invalid/v1",
                 "auth": {"scheme": "bearer", "credentialRef": "key"},
                 "models": [{"id": "text", "contextTokens": 200000, "maxOutputTokens": 512}]})],
-            authorize: policy.authorize(), resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+            authorize: policy.authorize(),
+            resolve_credential: Arc::new(|_, _| Ok("secret".into())),
             protocol: Some(script),
-        }).unwrap()
+        })
+        .unwrap()
     }
 
     async fn open(owner: &AgentServer, id: &str) -> Arc<Session> {
-        tokio::time::timeout(WAIT, owner.create_session("chat", id, json!({"namespace": "test", "id": "alice"})))
-            .await.unwrap().unwrap()
+        tokio::time::timeout(
+            WAIT,
+            owner.create_session(
+                "chat",
+                id,
+                json!({"namespace": "test", "id": "alice"}),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
     }
 
     async fn turn(session: &Arc<Session>, script: &Script, id: &str, fetch: bool) {
@@ -624,10 +860,20 @@ mod tests {
             script.0.lock().unwrap().push_back(json!({"type": "result", "text": "", "stop": "tools",
                 "toolCalls": [{"id": "call_0", "name": "fetch", "arguments": "{\"resource\":\"original\"}"}]}));
         }
-        script.0.lock().unwrap().push_back(json!({"type": "result", "text": format!("{id}-answer"), "stop": "stop"}));
+        script
+            .0
+            .lock()
+            .unwrap()
+            .push_back(json!({"type": "result", "text": format!("{id}-answer"), "stop": "stop"}));
         let submission = session.submit(id, id).unwrap();
-        assert_eq!(tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"], "completed");
-        tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
+        assert_eq!(
+            tokio::time::timeout(WAIT, submission.wait()).await.unwrap()["status"],
+            "completed"
+        );
+        tokio::time::timeout(WAIT, session.when_idle())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     fn commit(session: &Session, changes: &[Value]) {
@@ -641,18 +887,30 @@ mod tests {
         let state = session.lock();
         let snapshot = HistorySnapshot::capture(&state, &MessageQuery::default()).unwrap();
         let original = snapshot.messages(Target::Main).unwrap();
-        let cid = snapshot.records[RECORD_KEY]["conversationId"].as_str().unwrap();
-        let template = snapshot.order.iter().rev().find_map(|id| {
-            let request = &snapshot.records[id];
-            (id.starts_with("request:") && request["purpose"] == "answer").then(|| request.clone())
-        }).unwrap();
+        let cid = snapshot.records[RECORD_KEY]["conversationId"]
+            .as_str()
+            .unwrap();
+        let template = snapshot
+            .order
+            .iter()
+            .rev()
+            .find_map(|id| {
+                let request = &snapshot.records[id];
+                (id.starts_with("request:") && request["purpose"] == "answer")
+                    .then(|| request.clone())
+            })
+            .unwrap();
         let summary = format!("a-summary-{source}");
         let replacement = format!("m-replacement-{source}");
         let mut span = json!({"source": source, "summary": summary, "historyId": cid,
             "from": 1, "to": to, "fromMessage": message_id(cid, 1),
             "toMessage": message_id(cid, to - 1), "replacement": replacement});
-        if let Some(previous) = previous { span["previous"] = json!(previous); }
-        let text = format!("任务与约束\n{source}\n事实与证据\nobserved\n已完成动作\ndone\n未决问题\nnone\n当时的工作位置\nhere");
+        if let Some(previous) = previous {
+            span["previous"] = json!(previous);
+        }
+        let text = format!(
+            "任务与约束\n{source}\n事实与证据\nobserved\n已完成动作\ndone\n未决问题\nnone\n当时的工作位置\nhere"
+        );
         let projected = replacement_messages(&original, &span, &text).unwrap();
         let mut frozen = template.clone();
         frozen["messages"] = json!(build_interactive_messages(&original));
@@ -673,20 +931,32 @@ mod tests {
         ]
     }
 
-    fn assert_source(context: &super::ContextHistory, snapshot: &HistorySnapshot, target: Target<'_>) {
-        assert_eq!(context.history_source, json!({
-            "branchId": snapshot.branch_id, "head": snapshot.head,
-            "untilCommit": snapshot.until_commit, "conversationKey": target.record_id(),
-            "conversationId": snapshot.records[&target.record_id()]["conversationId"],
-        }));
+    fn assert_source(
+        context: &super::ContextHistory,
+        snapshot: &HistorySnapshot,
+        target: Target<'_>,
+    ) {
+        assert_eq!(
+            context.history_source,
+            json!({
+                "branchId": snapshot.branch_id, "head": snapshot.head,
+                "untilCommit": snapshot.until_commit, "conversationKey": target.record_id(),
+                "conversationId": snapshot.records[&target.record_id()]["conversationId"],
+            })
+        );
         assert_eq!(context.history_source.as_object().unwrap().len(), 5);
     }
 
     fn bounded_action(action: impl FnOnce() + Send + 'static) -> ReadAction {
         Box::new(move || {
             let (send, receive) = std::sync::mpsc::sync_channel(1);
-            let worker = std::thread::spawn(move || { action(); let _ = send.send(()); });
-            receive.recv_timeout(WAIT).expect("history authorization must run outside state lock");
+            let worker = std::thread::spawn(move || {
+                action();
+                let _ = send.send(());
+            });
+            receive
+                .recv_timeout(WAIT)
+                .expect("history authorization must run outside state lock");
             worker.join().unwrap();
         })
     }
@@ -711,10 +981,20 @@ mod tests {
         let bytes_before = std::fs::read(session.lock().journal.path()).unwrap();
         through.history_source["conversationId"] = json!("caller mutation");
         through.history_source["branchId"] = Value::Null;
-        assert_source(&session.history_context(Target::Main).unwrap(), &snapshot, Target::Main);
+        assert_source(
+            &session.history_context(Target::Main).unwrap(),
+            &snapshot,
+            Target::Main,
+        );
         assert_source(&uncompressed, &snapshot, Target::Main);
-        assert_ne!(snapshot.records[RECORD_KEY]["conversationId"], "caller mutation");
-        assert_eq!(std::fs::read(session.lock().journal.path()).unwrap(), bytes_before);
+        assert_ne!(
+            snapshot.records[RECORD_KEY]["conversationId"],
+            "caller mutation"
+        );
+        assert_eq!(
+            std::fs::read(session.lock().journal.path()).unwrap(),
+            bytes_before
+        );
         assert!(script.0.lock().unwrap().is_empty());
         assert_eq!(uncompressed.original, raw);
         assert_eq!(uncompressed.messages, raw);
@@ -725,7 +1005,10 @@ mod tests {
         let context = session.history_context(Target::Main).unwrap();
         assert_eq!(context.original, raw);
         assert_eq!(session.history().unwrap(), raw);
-        assert_eq!(session.messages(Default::default()).unwrap()["messages"], public);
+        assert_eq!(
+            session.messages(Default::default()).unwrap()["messages"],
+            public
+        );
         assert_eq!(public, json!(&raw[1..]));
         assert_eq!(context.messages.len(), 4);
         assert_eq!(context.messages[0], raw[0]);
@@ -735,16 +1018,34 @@ mod tests {
         assert_eq!(block["role"], "user");
         assert!(block["content"].as_str().unwrap().contains("z-source"));
         assert!(block["content"].as_str().unwrap().contains("\nfirst"));
-        assert_eq!(context.messages.iter().filter(|message| message.get("index").is_none()).count(), 1);
+        assert_eq!(
+            context
+                .messages
+                .iter()
+                .filter(|message| message.get("index").is_none())
+                .count(),
+            1
+        );
         assert_eq!(context.compaction.as_ref().unwrap()["source"], "z-source");
         {
             let state = session.lock();
             assert_eq!(context.records, *state.journal.records());
             assert_eq!(context.order, state.journal.order());
             assert_eq!(context.until_commit, state.journal.seq());
-            assert_ne!(context.order, context.records.keys().cloned().collect::<Vec<_>>());
-            let z = context.order.iter().position(|id| id == "request:z-source").unwrap();
-            let a = context.order.iter().position(|id| id == "request:a-summary-z-source").unwrap();
+            assert_ne!(
+                context.order,
+                context.records.keys().cloned().collect::<Vec<_>>()
+            );
+            let z = context
+                .order
+                .iter()
+                .position(|id| id == "request:z-source")
+                .unwrap();
+            let a = context
+                .order
+                .iter()
+                .position(|id| id == "request:a-summary-z-source")
+                .unwrap();
             assert!(z < a);
             assert_eq!(std::fs::read(state.journal.path()).unwrap(), bytes);
         }
@@ -774,7 +1075,9 @@ mod tests {
         let before = session.history_context(Target::Main).unwrap();
         let later = adoption(&session, "y-later", 5, Some("z-first"));
         let weak = Arc::downgrade(&session);
-        *policy.on_read.lock().unwrap() = Some(bounded_action(move || commit(&weak.upgrade().unwrap(), &later)));
+        *policy.on_read.lock().unwrap() = Some(bounded_action(move || {
+            commit(&weak.upgrade().unwrap(), &later)
+        }));
         let captured = session.history_context(Target::Main).unwrap();
         assert_eq!(captured.records, before.records);
         assert_eq!(captured.order, before.order);
@@ -800,7 +1103,13 @@ mod tests {
         let session = open(&owner, &Uuid::new_v4().to_string()).await;
         turn(&session, &script, "first", false).await;
         let point = session.safe_points(None, None, Some(200)).unwrap()["items"]
-            .as_array().unwrap().last().unwrap()["pointId"].as_str().unwrap().to_owned();
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["pointId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         turn(&session, &script, "second", false).await;
         commit(&session, &adoption(&session, "z-branch-a", 5, None));
         let before = session.history_context(Target::Main).unwrap();
@@ -808,11 +1117,18 @@ mod tests {
         let weak = Arc::downgrade(&session);
         *policy.on_read.lock().unwrap() = Some(bounded_action(move || {
             let session = weak.upgrade().unwrap();
-            session.rewind("switch-during-read", &point, position["branchId"].as_str().unwrap(),
-                position["head"].as_str().unwrap()).unwrap();
+            session
+                .rewind(
+                    "switch-during-read",
+                    &point,
+                    position["branchId"].as_str().unwrap(),
+                    position["head"].as_str().unwrap(),
+                )
+                .unwrap();
             commit(&session, &adoption(&session, "x-branch-b", 3, None));
             // A recovery mirror can carry a new CID; the fixed source must retain the old one.
-            session.lock().conversation.as_mut().unwrap()["conversationId"] = json!("later-root-mirror");
+            session.lock().conversation.as_mut().unwrap()["conversationId"] =
+                json!("later-root-mirror");
         }));
         let captured = session.history_context(Target::Main).unwrap();
         assert_eq!(captured.records, before.records);
@@ -840,10 +1156,17 @@ mod tests {
         turn(&session, &script, "first", true).await;
         commit(&session, &adoption(&session, "z-source", 5, None));
         let context = session.history_context(Target::Main).unwrap();
-        assert!(!context.messages.iter().any(|message| message["role"] == "tool"));
+        assert!(
+            !context
+                .messages
+                .iter()
+                .any(|message| message["role"] == "tool")
+        );
         policy.reads.lock().unwrap().clear();
         let bytes = std::fs::read(session.lock().journal.path()).unwrap();
-        for (decision, code, status) in [(1, "forbidden", 403), (2, "authorization-unavailable", 503)] {
+        for (decision, code, status) in
+            [(1, "forbidden", 403), (2, "authorization-unavailable", 503)]
+        {
             policy.source_decision.store(decision, Ordering::SeqCst);
             let error = session.history_context(Target::Main).err().unwrap();
             assert_eq!((error.code.as_str(), error.status), (code, status));
@@ -861,11 +1184,20 @@ mod tests {
         let position = session.messages(Default::default()).unwrap();
         let points = session.safe_points(None, None, Some(200)).unwrap();
         let root = points["items"][0]["pointId"].as_str().unwrap();
-        session.rewind("rewind-to-empty-prefix", root, position["branchId"].as_str().unwrap(),
-            position["head"].as_str().unwrap()).unwrap();
+        session
+            .rewind(
+                "rewind-to-empty-prefix",
+                root,
+                position["branchId"].as_str().unwrap(),
+                position["head"].as_str().unwrap(),
+            )
+            .unwrap();
         policy.source_decision.store(1, Ordering::SeqCst);
         assert_eq!(session.history().unwrap().len(), 1);
-        assert_eq!(context.authorize(&session, Target::Main).unwrap_err().code, "forbidden");
+        assert_eq!(
+            context.authorize(&session, Target::Main).unwrap_err().code,
+            "forbidden"
+        );
         owner.close().await;
     }
 
@@ -877,28 +1209,70 @@ mod tests {
         let owner = server(directory.path(), Arc::clone(&script), &policy);
         let session = open(&owner, &Uuid::new_v4().to_string()).await;
         turn(&session, &script, "first", false).await;
-        commit(&session, &[change("shared-source".into(), json!({"version": "prefix"}))]);
+        commit(
+            &session,
+            &[change("shared-source".into(), json!({"version": "prefix"}))],
+        );
         turn(&session, &script, "second", false).await;
         let points = session.safe_points(None, None, Some(200)).unwrap();
-        let point = points["items"].as_array().unwrap().last().unwrap()["pointId"].as_str().unwrap();
+        let point = points["items"].as_array().unwrap().last().unwrap()["pointId"]
+            .as_str()
+            .unwrap();
         turn(&session, &script, "sibling", false).await;
-        commit(&session, &[change("shared-source".into(), json!({"version": "sibling"}))]);
+        commit(
+            &session,
+            &[change(
+                "shared-source".into(),
+                json!({"version": "sibling"}),
+            )],
+        );
         let position = session.messages(Default::default()).unwrap();
-        session.rewind("select-ask-branch", point, position["branchId"].as_str().unwrap(),
-            position["head"].as_str().unwrap()).unwrap();
+        session
+            .rewind(
+                "select-ask-branch",
+                point,
+                position["branchId"].as_str().unwrap(),
+                position["head"].as_str().unwrap(),
+            )
+            .unwrap();
         commit(&session, &[change("selected-tail".into(), json!(true))]);
         let view = HistorySnapshot::capture(&session.lock(), &MessageQuery::default()).unwrap();
         let request = json!({"historyUntilCommit": view.until_commit});
         // A physical [1, upper] window would include the excluded sibling revision.
-        assert_eq!(session.lock().journal.snapshot(None, Some(view.until_commit))["shared-source"]["version"], "sibling");
-        session.rewind("switch-after-ask-view", point, view.branch_id.as_deref().unwrap(),
-            view.head.as_deref().unwrap()).unwrap();
-        commit(&session, &[change("shared-source".into(), json!({"version": "current"}))]);
-        let restored = super::ask_snapshot(&session, &view.records, view.until_commit, &request).unwrap();
+        assert_eq!(
+            session
+                .lock()
+                .journal
+                .snapshot(None, Some(view.until_commit))["shared-source"]["version"],
+            "sibling"
+        );
+        session
+            .rewind(
+                "switch-after-ask-view",
+                point,
+                view.branch_id.as_deref().unwrap(),
+                view.head.as_deref().unwrap(),
+            )
+            .unwrap();
+        commit(
+            &session,
+            &[change(
+                "shared-source".into(),
+                json!({"version": "current"}),
+            )],
+        );
+        let restored =
+            super::ask_snapshot(&session, &view.records, view.until_commit, &request).unwrap();
         assert_eq!(restored.records, view.records);
         assert_eq!(restored.order, view.order);
         assert_eq!(restored.records["shared-source"]["version"], "prefix");
-        assert!(!restored.messages(Target::Main).unwrap().iter().any(|message| message["content"] == "sibling"));
+        assert!(
+            !restored
+                .messages(Target::Main)
+                .unwrap()
+                .iter()
+                .any(|message| message["content"] == "sibling")
+        );
         owner.close().await;
     }
 
@@ -911,17 +1285,33 @@ mod tests {
         let session = open(&owner, &Uuid::new_v4().to_string()).await;
         turn(&session, &script, "first", false).await;
         commit(&session, &adoption(&session, "z-main", 3, None));
-        for (key, cid) in [("conversation:investigation:probe", "investigation-id"),
-            ("conversation:child:parent:probe", "child-id")] {
-            let original = vec![json!({"index": 0, "role": "system", "content": cid}),
-                json!({"index": 1, "role": "user", "content": "private original", "turnId": "private-turn"})];
-            let mut changes = vec![change(key.to_owned(), json!({"conversationId": cid, "messageCount": 2}))];
-            changes.extend(original.iter().enumerate().map(|(index, message)| change(message_id(cid, index), message.clone())));
+        for (key, cid) in [
+            ("conversation:investigation:probe", "investigation-id"),
+            ("conversation:child:parent:probe", "child-id"),
+        ] {
+            let original = vec![
+                json!({"index": 0, "role": "system", "content": cid}),
+                json!({"index": 1, "role": "user", "content": "private original", "turnId": "private-turn"}),
+            ];
+            let mut changes = vec![change(
+                key.to_owned(),
+                json!({"conversationId": cid, "messageCount": 2}),
+            )];
+            changes.extend(
+                original
+                    .iter()
+                    .enumerate()
+                    .map(|(index, message)| change(message_id(cid, index), message.clone())),
+            );
             commit(&session, &changes);
-            let target = if key.starts_with("conversation:child:") { Target::Child(key) }
-                else { Target::Investigation(key) };
+            let target = if key.starts_with("conversation:child:") {
+                Target::Child(key)
+            } else {
+                Target::Investigation(key)
+            };
             let context = session.history_context(target).unwrap();
-            let snapshot = HistorySnapshot::capture(&session.lock(), &MessageQuery::default()).unwrap();
+            let snapshot =
+                HistorySnapshot::capture(&session.lock(), &MessageQuery::default()).unwrap();
             assert_source(&context, &snapshot, target);
             assert_eq!(context.history_source["conversationId"], cid);
             assert_eq!(context.original, original);
@@ -932,8 +1322,14 @@ mod tests {
                 assert_eq!(session.investigation_history(key).unwrap(), original);
             }
         }
-        assert_eq!(session.history_context(Target::Investigation("conversation:investigation:missing"))
-            .err().unwrap().code, "conversation-forbidden");
+        assert_eq!(
+            session
+                .history_context(Target::Investigation("conversation:investigation:missing"))
+                .err()
+                .unwrap()
+                .code,
+            "conversation-forbidden"
+        );
         owner.close().await;
     }
 }
@@ -989,19 +1385,34 @@ mod ask_compaction_sources {
                     return Decision::Allow;
                 }
                 policy.reads.lock().unwrap().push(access.clone());
-                let resource = access["tool"]["arguments"]["resource"].as_str().unwrap().to_owned();
-                if policy.unavailable.lock().unwrap().contains(&resource) { Decision::Unknown }
-                else if policy.denied.lock().unwrap().contains(&resource) { Decision::Deny }
-                else { Decision::Allow }
+                let resource = access["tool"]["arguments"]["resource"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                if policy.unavailable.lock().unwrap().contains(&resource) {
+                    Decision::Unknown
+                } else if policy.denied.lock().unwrap().contains(&resource) {
+                    Decision::Deny
+                } else {
+                    Decision::Allow
+                }
             })
         }
 
         fn resources(&self) -> BTreeSet<String> {
-            self.reads.lock().unwrap().iter().map(|access| {
-                assert_eq!(access["sources"], json!(["notes"]));
-                assert_eq!(access["tool"]["arguments"]["normalized"], true);
-                access["tool"]["arguments"]["resource"].as_str().unwrap().to_owned()
-            }).collect()
+            self.reads
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|access| {
+                    assert_eq!(access["sources"], json!(["notes"]));
+                    assert_eq!(access["tool"]["arguments"]["normalized"], true);
+                    access["tool"]["arguments"]["resource"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
         }
     }
 
@@ -1031,27 +1442,46 @@ mod ask_compaction_sources {
         async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
             self.requests.lock().unwrap().push(request.clone());
             let messages = request["payload"]["messages"].as_array().unwrap();
-            let inquiry = messages.last().unwrap()["content"].as_str().unwrap_or_default();
+            let inquiry = messages.last().unwrap()["content"]
+                .as_str()
+                .unwrap_or_default();
             let prefix = messages[0]["content"].as_str().unwrap();
             let (gate, result) = if inquiry.starts_with(QUESTION) {
-                (None, json!({"type": "result", "text": "frozen answer", "stop": "stop"}))
+                (
+                    None,
+                    json!({"type": "result", "text": "frozen answer", "stop": "stop"}),
+                )
             } else if prefix.contains(CHILD) {
                 match self.child_calls.fetch_add(1, Ordering::SeqCst) {
                     0 => {
                         self.child_ready.notify_one();
-                        let parent = prefix.split("parent conversation ID is ").nth(1).unwrap()
-                            .split('.').next().unwrap();
-                        let calls: Vec<Value> = (0..2).map(|number| json!({
-                            "id": format!("ask_{number}"), "name": "conversation_message",
-                            "arguments": json!({"mode": "ask", "conversationId": parent,
-                                "content": format!("{QUESTION} {number}")}).to_string()
-                        })).collect();
-                        (Some(Arc::clone(&self.ask_release)),
-                            json!({"type": "result", "text": "", "stop": "tools", "toolCalls": calls}))
+                        let parent = prefix
+                            .split("parent conversation ID is ")
+                            .nth(1)
+                            .unwrap()
+                            .split('.')
+                            .next()
+                            .unwrap();
+                        let calls: Vec<Value> = (0..2)
+                            .map(|number| {
+                                json!({
+                                    "id": format!("ask_{number}"), "name": "conversation_message",
+                                    "arguments": json!({"mode": "ask", "conversationId": parent,
+                                        "content": format!("{QUESTION} {number}")}).to_string()
+                                })
+                            })
+                            .collect();
+                        (
+                            Some(Arc::clone(&self.ask_release)),
+                            json!({"type": "result", "text": "", "stop": "tools", "toolCalls": calls}),
+                        )
                     }
                     1 => {
                         self.ask_done.notify_one();
-                        (Some(Arc::clone(&self.child_finish)), tool("end", json!({"answer": "child done"})))
+                        (
+                            Some(Arc::clone(&self.child_finish)),
+                            tool("end", json!({"answer": "child done"})),
+                        )
                     }
                     _ => panic!("unexpected child sampling"),
                 }
@@ -1059,20 +1489,34 @@ mod ask_compaction_sources {
                 assert!(prefix.contains(PARENT));
                 match self.parent_calls.fetch_add(1, Ordering::SeqCst) {
                     0 => (None, tool("fetch", json!({"resource": "prefix"}))),
-                    1 => (None, tool("conversation_create", json!({"key": "reader", "target": "reader", "material": "inspect"}))),
+                    1 => (
+                        None,
+                        tool(
+                            "conversation_create",
+                            json!({"key": "reader", "target": "reader", "material": "inspect"}),
+                        ),
+                    ),
                     2 => {
                         self.parent_ready.notify_one();
-                        (Some(Arc::clone(&self.parent_release)), tool("fetch", json!({"resource": "future"})))
+                        (
+                            Some(Arc::clone(&self.parent_release)),
+                            tool("fetch", json!({"resource": "future"})),
+                        )
                     }
                     3 => {
                         self.expanded.notify_one();
-                        (Some(Arc::clone(&self.parent_finish)), tool("end", json!({"answer": "parent done"})))
+                        (
+                            Some(Arc::clone(&self.parent_finish)),
+                            tool("end", json!({"answer": "parent done"})),
+                        )
                     }
                     _ => panic!("unexpected parent sampling"),
                 }
             };
             Ok(Box::pin(futures_util::stream::once(async move {
-                if let Some(gate) = gate { gate.notified().await; }
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
                 Ok(result)
             })))
         }
@@ -1080,8 +1524,12 @@ mod ask_compaction_sources {
 
     fn configuration(name: &str, instructions: &str) -> WorkflowConfiguration {
         WorkflowConfiguration {
-            name: name.into(), model: "prov/text".into(), instructions: instructions.into(),
-            tools: vec!["fetch".into()], end: Some(json!({"type": "object"})), ..Default::default()
+            name: name.into(),
+            model: "prov/text".into(),
+            instructions: instructions.into(),
+            tools: vec!["fetch".into()],
+            end: Some(json!({"type": "object"})),
+            ..Default::default()
         }
     }
 
@@ -1092,89 +1540,177 @@ mod ask_compaction_sources {
     }
 
     fn fetch() -> Arc<ToolDefinition> {
-        Arc::new(define_tool(ToolDefinition {
-            name: "fetch".into(), description: "Read original material.".into(),
-            parameters: json!({"type": "object"}),
-            parse: Some(Arc::new(|args| {
-                let mut prepared = args.clone(); prepared["normalized"] = json!(true); Ok(prepared)
-            })),
-            execute: Arc::new(|context| Box::pin(async move { Ok(context["arguments"].clone()) })),
-            to_model: None, sources: vec!["notes".into()], replay: Replay::Safe,
-        }).unwrap())
+        Arc::new(
+            define_tool(ToolDefinition {
+                name: "fetch".into(),
+                description: "Read original material.".into(),
+                parameters: json!({"type": "object"}),
+                parse: Some(Arc::new(|args| {
+                    let mut prepared = args.clone();
+                    prepared["normalized"] = json!(true);
+                    Ok(prepared)
+                })),
+                execute: Arc::new(|context| {
+                    Box::pin(async move { Ok(context["arguments"].clone()) })
+                }),
+                to_model: None,
+                sources: vec!["notes".into()],
+                replay: Replay::Safe,
+            })
+            .unwrap(),
+        )
     }
 
     fn channel(looped: bool) -> Channel {
-        let advance: Advance = Arc::new(|_: Value, context: WorkflowContext| Box::pin(async move {
-            let candidate = context.investigate("k", "probe", Some("original question")).await?;
-            context.finish(candidate)?;
-            Ok(())
-        }));
+        let advance: Advance = Arc::new(|_: Value, context: WorkflowContext| {
+            Box::pin(async move {
+                let candidate = context
+                    .investigate("k", "probe", Some("original question"))
+                    .await?;
+                context.finish(candidate)?;
+                Ok(())
+            })
+        });
         let initial = Arc::new(|content: &str| Ok(json!(content)));
         let configurations = vec![configuration("probe", PARENT)];
         if looped {
             define_loop_channel(LoopChannel {
-                name: "probe".into(), version: "1".into(), interval_ms: 3_600_000,
-                configurations, timeout_ms: None, max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None,
-                progress: None, initial, advance, read_output: None,
+                name: "probe".into(),
+                version: "1".into(),
+                interval_ms: 3_600_000,
+                configurations,
+                timeout_ms: None,
+                max_model_calls: None,
+                max_tool_calls: None,
+                max_concurrent_tools: None,
+                progress: None,
+                initial,
+                advance,
+                read_output: None,
                 delegation: None,
-            }).unwrap().into()
+            })
+            .unwrap()
+            .into()
         } else {
             define_workflow_channel(WorkflowChannel {
-                name: "probe".into(), version: "1".into(), configurations,
-                max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None, progress: None, initial, advance, read_output: None,
-                delegation: Some(define_delegation(Delegation { max_generation: 1, max_children: 2,
-                    targets: vec![configuration("reader", CHILD)] }).unwrap()),
-            }).unwrap().into()
+                name: "probe".into(),
+                version: "1".into(),
+                configurations,
+                max_model_calls: None,
+                max_tool_calls: None,
+                max_concurrent_tools: None,
+                progress: None,
+                initial,
+                advance,
+                read_output: None,
+                delegation: Some(
+                    define_delegation(Delegation {
+                        max_generation: 1,
+                        max_children: 2,
+                        targets: vec![configuration("reader", CHILD)],
+                    })
+                    .unwrap(),
+                ),
+            })
+            .unwrap()
+            .into()
         }
     }
 
     fn server(path: &Path, script: Arc<Script>, policy: &Arc<Policy>) -> AgentServer {
         AgentServer::create(ServerOptions {
-            data_dir: path.into(), channels: vec![channel(false)], providers: vec![provider()],
-            registered_tools: vec![Arc::unwrap_or_clone(fetch())], authorize: policy.authorize(),
-            resolve_credential: Arc::new(|_, _| Ok("secret".into())), protocol: Some(script),
-        }).unwrap()
+            data_dir: path.into(),
+            channels: vec![channel(false)],
+            providers: vec![provider()],
+            registered_tools: vec![Arc::unwrap_or_clone(fetch())],
+            authorize: policy.authorize(),
+            resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+            protocol: Some(script),
+        })
+        .unwrap()
     }
 
     // LoopChannel 不公开 delegation。按父代确认的边界,只在真实 SessionParts 注入
     // 已有绑定验证线性 loop 的实际 ask,不声称公开 loop 委派声明已交付。
-    fn loop_session(path: &Path, id: &str, script: Arc<Script>, policy: &Arc<Policy>) -> Arc<Session> {
+    fn loop_session(
+        path: &Path,
+        id: &str,
+        script: Arc<Script>,
+        policy: &Arc<Policy>,
+    ) -> Arc<Session> {
         let mut journal = Journal::open(path).unwrap();
         let fresh = journal.seq() == 0;
         let at = crate::util::now();
         if fresh {
-            journal.append(&[change("session".into(), json!({"sessionId": id, "channel": "probe",
-                "kind": "loop", "owner": {"namespace": "test", "id": "alice"}, "createdAt": at}))]).unwrap();
+            journal
+                .append(&[change(
+                    "session".into(),
+                    json!({"sessionId": id, "channel": "probe",
+                "kind": "loop", "owner": {"namespace": "test", "id": "alice"}, "createdAt": at}),
+                )])
+                .unwrap();
         }
         let resolved = |configuration| ResolvedConfiguration {
-            configuration, provider: provider(), model_entry: provider()["models"][0].clone(),
+            configuration,
+            provider: provider(),
+            model_entry: provider()["models"][0].clone(),
             tools: vec![fetch()],
         };
         let parts = SessionParts {
-            session_id: id.into(), channel: channel(true), provider: Value::Null, model_entry: Value::Null,
-            journal, protocol: script, authorize: policy.authorize(),
+            session_id: id.into(),
+            channel: channel(true),
+            provider: Value::Null,
+            model_entry: Value::Null,
+            available_hash: "h".into(),
+            journal,
+            protocol: script,
+            authorize: policy.authorize(),
             resolve_credential: Arc::new(|_, _| Ok("secret".into())),
-            principal: json!({"namespace": "test", "id": "alice"}), tools: Vec::new(),
+            principal: json!({"namespace": "test", "id": "alice"}),
+            tools: Vec::new(),
             configurations: vec![resolved(configuration("probe", PARENT))],
-            delegation: Some(DelegationBinding { max_generation: 1, max_children: 2,
-                targets: vec![resolved(configuration("reader", CHILD))] }),
+            delegation: Some(DelegationBinding {
+                max_generation: 1,
+                max_children: 2,
+                targets: vec![resolved(configuration("reader", CHILD))],
+            }),
         };
-        let session = Arc::new(if fresh { Session::new(parts, at) } else { Session::restore(parts) }.unwrap());
+        let session = Arc::new(
+            if fresh {
+                Session::new(parts, at)
+            } else {
+                Session::restore(parts)
+            }
+            .unwrap(),
+        );
         Session::attach(&session);
         session
     }
 
-    fn adopt(session: &Session, target: Target<'_>, to: usize, label: &str, previous: Option<&str>) -> Value {
+    fn adopt(
+        session: &Session,
+        target: Target<'_>,
+        to: usize,
+        label: &str,
+        previous: Option<&str>,
+    ) -> Value {
         let state = session.lock();
         let snapshot = HistorySnapshot::capture(&state, &MessageQuery::default()).unwrap();
         let original = snapshot.messages(target).unwrap();
         let key = target.record_id();
         let cid = snapshot.records[&key]["conversationId"].as_str().unwrap();
-        let (source_key, source) = snapshot.order.iter().rev().find_map(|id| {
-            let request = &snapshot.records[id];
-            (id.starts_with("request:") && request["purpose"] == "answer"
-                && request["owner"]["conversationKey"] == key).then_some((id, request))
-        }).unwrap();
+        let (source_key, source) = snapshot
+            .order
+            .iter()
+            .rev()
+            .find_map(|id| {
+                let request = &snapshot.records[id];
+                (id.starts_with("request:")
+                    && request["purpose"] == "answer"
+                    && request["owner"]["conversationKey"] == key)
+                    .then_some((id, request))
+            })
+            .unwrap();
         let source_ref = source_key.strip_prefix("request:").unwrap();
         let span = json!({"historyId": cid, "from": 1, "to": to,
             "fromMessage": crate::core::conversation::message_id(cid, 1),
@@ -1185,26 +1721,41 @@ mod ask_compaction_sources {
         summary.as_object_mut().unwrap().remove("tools");
         summary["purpose"] = json!("summary");
         summary["summaryFor"] = json!(source_ref);
-        summary["messages"] = compaction::summary_input(&original, cid, &span).unwrap()["messages"].clone();
-        let text = compaction::HEADINGS.iter().map(|heading| format!("{heading}\n{label}"))
-            .collect::<Vec<_>>().join("\n");
+        summary["messages"] =
+            compaction::summary_input(&original, cid, &span).unwrap()["messages"].clone();
+        let text = compaction::HEADINGS
+            .iter()
+            .map(|heading| format!("{heading}\n{label}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let projected = compaction::replacement_messages(&original, &span, &text).unwrap();
         let mut replacement = source.clone();
         replacement["replaces"] = json!(source_ref);
         replacement["messages"] = json!(build_interactive_messages(&projected));
-        let adopted = compaction::adopted(&compaction::new_compaction(
-            source_ref, &summary_ref, &span, previous, None), &replacement_ref).unwrap();
-        let changes = vec![change(format!("request:{summary_ref}"), summary),
+        let adopted = compaction::adopted(
+            &compaction::new_compaction(source_ref, &summary_ref, &span, previous, None),
+            &replacement_ref,
+        )
+        .unwrap();
+        let changes = vec![
+            change(format!("request:{summary_ref}"), summary),
             change(format!("request:{replacement_ref}"), replacement),
-            change(compaction::compaction_key(source_ref), adopted.clone())];
+            change(compaction::compaction_key(source_ref), adopted.clone()),
+        ];
         drop(state);
         commit(session, &changes);
         adopted
     }
 
     fn originals(session: &Session) -> BTreeMap<String, Value> {
-        session.lock().journal.records().iter().filter(|(id, _)| id.starts_with("message:"))
-            .map(|(id, value)| (id.clone(), value.clone())).collect()
+        session
+            .lock()
+            .journal
+            .records()
+            .iter()
+            .filter(|(id, _)| id.starts_with("message:"))
+            .map(|(id, value)| (id.clone(), value.clone()))
+            .collect()
     }
 
     async fn rolling(looped: bool) {
@@ -1213,41 +1764,105 @@ mod ask_compaction_sources {
         let script = Arc::new(Script::default());
         let policy = Arc::new(Policy::default());
         let mut owner = (!looped).then(|| server(directory.path(), Arc::clone(&script), &policy));
-        let path = if looped { directory.path().join("loop.jsonl") }
-            else { directory.path().join("probe").join(format!("{id}.jsonl")) };
+        let path = if looped {
+            directory.path().join("loop.jsonl")
+        } else {
+            directory.path().join("probe").join(format!("{id}.jsonl"))
+        };
         let session = if let Some(owner) = &owner {
-            owner.create_session("probe", &id, json!({"namespace": "test", "id": "alice"})).await.unwrap()
-        } else { loop_session(&path, &id, Arc::clone(&script), &policy) };
+            owner
+                .create_session(
+                    "probe",
+                    &id,
+                    json!({"namespace": "test", "id": "alice"}),
+                    None,
+                )
+                .await
+                .unwrap()
+        } else {
+            loop_session(&path, &id, Arc::clone(&script), &policy)
+        };
         session.submit("r1", "investigate").unwrap();
-        tokio::time::timeout(WAIT, script.parent_ready.notified()).await.unwrap();
-        tokio::time::timeout(WAIT, script.child_ready.notified()).await.unwrap();
+        tokio::time::timeout(WAIT, script.parent_ready.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, script.child_ready.notified())
+            .await
+            .unwrap();
         let (parent_key, reader_key) = {
             let state = session.lock();
-            (state.investigations.keys().next().unwrap().clone(), state.children.keys().next().unwrap().clone())
+            (
+                state.investigations.keys().next().unwrap().clone(),
+                state.children.keys().next().unwrap().clone(),
+            )
         };
-        let first = adopt(&session, Target::Investigation(&parent_key), 4, "first", None);
+        let first = adopt(
+            &session,
+            Target::Investigation(&parent_key),
+            4,
+            "first",
+            None,
+        );
         script.ask_release.notify_one();
-        tokio::time::timeout(WAIT, script.ask_done.notified()).await.unwrap();
-        let asks: BTreeMap<String, Value> = session.lock().journal.records().iter()
+        tokio::time::timeout(WAIT, script.ask_done.notified())
+            .await
+            .unwrap();
+        let asks: BTreeMap<String, Value> = session
+            .lock()
+            .journal
+            .records()
+            .iter()
             .filter(|(id, value)| id.starts_with("request:") && value["purpose"] == "ask")
-            .map(|(id, value)| (id.clone(), value.clone())).collect();
-        assert_eq!(asks.len(), 2, "two serial asks in the same caller turn/batch");
+            .map(|(id, value)| (id.clone(), value.clone()))
+            .collect();
+        assert_eq!(
+            asks.len(),
+            2,
+            "two serial asks in the same caller turn/batch"
+        );
         for (key, request) in &asks {
-            assert!(request["messages"][1]["content"].as_str().unwrap().contains("first"), "ask must use the adopted summary");
-            assert!(request["messages"][1]["content"].as_str().unwrap().contains("original question"));
-            assert!(!request["messages"].as_array().unwrap().iter().any(|message| message["role"] == "tool" && message["name"] == "fetch"));
+            assert!(
+                request["messages"][1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("first"),
+                "ask must use the adopted summary"
+            );
+            assert!(
+                request["messages"][1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("original question")
+            );
+            assert!(
+                !request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|message| message["role"] == "tool" && message["name"] == "fetch")
+            );
             assert!(request.get("tools").is_none());
             let rows = std::fs::read_to_string(&path).unwrap();
-            let seq = rows.lines().find_map(|row| {
-                let row: Value = serde_json::from_str(row).unwrap();
-                row["changes"].as_array().unwrap().iter().any(|change| change["id"] == *key)
-                    .then(|| row["seq"].as_u64().unwrap())
-            }).unwrap();
+            let seq = rows
+                .lines()
+                .find_map(|row| {
+                    let row: Value = serde_json::from_str(row).unwrap();
+                    row["changes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|change| change["id"] == *key)
+                        .then(|| row["seq"].as_u64().unwrap())
+                })
+                .unwrap();
             assert_eq!(request["historyUntilCommit"].as_u64(), Some(seq - 1));
         }
         let before = session.history_context(Target::Child(&reader_key)).unwrap();
         let selected = HistorySnapshot::capture(&session.lock(), &MessageQuery::default()).unwrap();
-        for target in [Target::Investigation(&parent_key), Target::Child(&reader_key)] {
+        for target in [
+            Target::Investigation(&parent_key),
+            Target::Child(&reader_key),
+        ] {
             let context = super::context(&session, target).unwrap();
             let last = context.original.last().unwrap()["index"].as_u64().unwrap();
             let through = super::context_through(&session, target, last).unwrap();
@@ -1256,7 +1871,12 @@ mod ask_compaction_sources {
                 "conversationId": selected.records[&target.record_id()]["conversationId"]});
             assert_eq!(context.history_source, expected);
             assert_eq!(through.history_source, expected);
-            assert!(through.original.iter().all(|message| message["index"].as_u64().unwrap() <= last));
+            assert!(
+                through
+                    .original
+                    .iter()
+                    .all(|message| message["index"].as_u64().unwrap() <= last)
+            );
             if looped {
                 assert!(context.history_source["branchId"].is_null());
                 assert!(context.history_source["head"].is_null());
@@ -1264,46 +1884,97 @@ mod ask_compaction_sources {
         }
         let frozen = originals(&session);
         script.parent_release.notify_one();
-        tokio::time::timeout(WAIT, script.expanded.notified()).await.unwrap();
-        let second = adopt(&session, Target::Investigation(&parent_key), 8, "second", first["source"].as_str());
+        tokio::time::timeout(WAIT, script.expanded.notified())
+            .await
+            .unwrap();
+        let second = adopt(
+            &session,
+            Target::Investigation(&parent_key),
+            8,
+            "second",
+            first["source"].as_str(),
+        );
         assert!(second["to"].as_u64() > first["to"].as_u64());
-        for (key, value) in frozen { assert_eq!(originals(&session)[&key], value); }
+        for (key, value) in frozen {
+            assert_eq!(originals(&session)[&key], value);
+        }
         // Freeze request values at the read-only verification boundary, after the
         // released parent has legitimately adopted its previous protocol result.
-        let old_requests: BTreeMap<String, Value> = session.lock().journal.records().iter()
+        let old_requests: BTreeMap<String, Value> = session
+            .lock()
+            .journal
+            .records()
+            .iter()
             .filter(|(id, _)| id.starts_with("request:"))
-            .map(|(id, request)| (id.clone(), request.clone())).collect();
+            .map(|(id, request)| (id.clone(), request.clone()))
+            .collect();
         let raw = originals(&session);
         let bytes = std::fs::read(&path).unwrap();
         let calls = script.requests.lock().unwrap().len();
         let view = HistorySnapshot::capture(&session.lock(), &MessageQuery::default()).unwrap();
         for request in asks.values() {
             let mut missing = request.clone();
-            missing.as_object_mut().unwrap().remove("historyUntilCommit");
+            missing
+                .as_object_mut()
+                .unwrap()
+                .remove("historyUntilCommit");
             let mut invalid = vec![missing];
-            for bound in [Value::Null, json!(true), json!("1"), json!(1.0), json!(0), json!(-1), json!(view.until_commit + 1)] {
+            for bound in [
+                Value::Null,
+                json!(true),
+                json!("1"),
+                json!(1.0),
+                json!(0),
+                json!(-1),
+                json!(view.until_commit + 1),
+            ] {
                 let mut changed = request.clone();
                 changed["historyUntilCommit"] = bound;
                 invalid.push(changed);
             }
             for request in invalid {
-                let error = super::ask_snapshot(&session, &view.records, view.until_commit, &request).err().unwrap();
-                assert_eq!((error.code.as_str(), error.status), ("corrupt-session", 503));
+                let error =
+                    super::ask_snapshot(&session, &view.records, view.until_commit, &request)
+                        .err()
+                        .unwrap();
+                assert_eq!(
+                    (error.code.as_str(), error.status),
+                    ("corrupt-session", 503)
+                );
             }
         }
         policy.denied.lock().unwrap().insert("future".into());
         policy.reads.lock().unwrap().clear();
-        before.authorize(&session, Target::Child(&reader_key)).unwrap();
+        before
+            .authorize(&session, Target::Child(&reader_key))
+            .unwrap();
         assert_eq!(policy.resources(), BTreeSet::from(["prefix".into()]));
         policy.reads.lock().unwrap().clear();
         let current = session.history_context(Target::Child(&reader_key)).unwrap();
         assert_eq!(current.messages, before.messages);
         assert_eq!(policy.resources(), BTreeSet::from(["prefix".into()]));
         for (unknown, code) in [(false, "forbidden"), (true, "authorization-unavailable")] {
-            if unknown { policy.denied.lock().unwrap().remove("prefix"); policy.unavailable.lock().unwrap().insert("prefix".into()); }
-            else { policy.denied.lock().unwrap().insert("prefix".into()); }
-            assert_eq!(before.authorize(&session, Target::Child(&reader_key)).unwrap_err().code, code);
-            assert_eq!(session.history_context(Target::Child(&reader_key)).err().unwrap().code, code);
+            if unknown {
+                policy.denied.lock().unwrap().remove("prefix");
+                policy.unavailable.lock().unwrap().insert("prefix".into());
+            } else {
+                policy.denied.lock().unwrap().insert("prefix".into());
+            }
+            assert_eq!(
+                before
+                    .authorize(&session, Target::Child(&reader_key))
+                    .unwrap_err()
+                    .code,
+                code
+            );
+            assert_eq!(
+                session
+                    .history_context(Target::Child(&reader_key))
+                    .err()
+                    .unwrap()
+                    .code,
+                code
+            );
         }
         policy.unavailable.lock().unwrap().clear();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -1312,33 +1983,71 @@ mod ask_compaction_sources {
         for (key, request) in asks.iter().chain(&old_requests) {
             assert_eq!(session.lock().journal.records()[key], *request);
         }
-        if let Some(owner) = owner.take() { owner.close().await; }
-        else { session.close().await; }
+        if let Some(owner) = owner.take() {
+            owner.close().await;
+        } else {
+            session.close().await;
+        }
         let cold_script = Arc::new(Script::default());
-        let cold_owner = (!looped).then(|| server(directory.path(), Arc::clone(&cold_script), &policy));
+        let cold_owner =
+            (!looped).then(|| server(directory.path(), Arc::clone(&cold_script), &policy));
         let cold = if let Some(owner) = &cold_owner {
-            owner.create_session("probe", &id, json!({"namespace": "test", "id": "alice"})).await.unwrap()
-        } else { loop_session(&path, &id, Arc::clone(&cold_script), &policy) };
+            owner
+                .create_session(
+                    "probe",
+                    &id,
+                    json!({"namespace": "test", "id": "alice"}),
+                    None,
+                )
+                .await
+                .unwrap()
+        } else {
+            loop_session(&path, &id, Arc::clone(&cold_script), &policy)
+        };
         let cold_bytes = std::fs::read(&path).unwrap();
-        assert_eq!(cold.history_context(Target::Child(&reader_key)).unwrap().messages, before.messages);
+        assert_eq!(
+            cold.history_context(Target::Child(&reader_key))
+                .unwrap()
+                .messages,
+            before.messages
+        );
         policy.denied.lock().unwrap().insert("prefix".into());
-        assert_eq!(cold.history_context(Target::Child(&reader_key)).err().unwrap().code, "forbidden");
+        assert_eq!(
+            cold.history_context(Target::Child(&reader_key))
+                .err()
+                .unwrap()
+                .code,
+            "forbidden"
+        );
         policy.denied.lock().unwrap().remove("prefix");
         policy.unavailable.lock().unwrap().insert("prefix".into());
-        assert_eq!(cold.history_context(Target::Child(&reader_key)).err().unwrap().code, "authorization-unavailable");
+        assert_eq!(
+            cold.history_context(Target::Child(&reader_key))
+                .err()
+                .unwrap()
+                .code,
+            "authorization-unavailable"
+        );
         assert_eq!(originals(&cold), raw);
         for (key, request) in asks.iter().chain(&old_requests) {
             assert_eq!(cold.lock().journal.records()[key], *request);
         }
         assert_eq!(std::fs::read(&path).unwrap(), cold_bytes);
         assert_eq!(cold_script.requests.lock().unwrap().len(), 0);
-        if let Some(owner) = cold_owner { owner.close().await; }
-        else { cold.close().await; }
+        if let Some(owner) = cold_owner {
+            owner.close().await;
+        } else {
+            cold.close().await;
+        }
     }
 
     #[tokio::test]
-    async fn workflow_branch_rolling_keeps_the_frozen_ask_sources() { rolling(false).await; }
+    async fn workflow_branch_rolling_keeps_the_frozen_ask_sources() {
+        rolling(false).await;
+    }
 
     #[tokio::test]
-    async fn internal_linear_loop_rolling_keeps_the_frozen_ask_sources() { rolling(true).await; }
+    async fn internal_linear_loop_rolling_keeps_the_frozen_ask_sources() {
+        rolling(true).await;
+    }
 }

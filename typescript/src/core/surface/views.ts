@@ -33,6 +33,9 @@ export type SessionCapabilities = { rewind: boolean };
 /** The channel kinds that can fork at all: only these declare the four point kinds. */
 export const REWIND_KINDS: readonly string[] = ['interactive', 'workflow'];
 
+/** The implementation-binding triple of one bound session. */
+export type ImplementationView = { boundHash: string; availableHash: string; compatible: boolean };
+
 export type SessionView = {
   sessionId: string;
   channel: string;
@@ -45,6 +48,10 @@ export type SessionView = {
   /** Present only for interactive/workflow summaries; derived from current-branch work. */
   active?: boolean;
   loop?: unknown;
+  /** The implementation-binding triple; a session whose journal predates bindings carries no key. */
+  implementation?: ImplementationView;
+  /** Saved create metadata; a session created without one carries no key. */
+  metadata?: unknown;
 };
 
 /** The schedule facts one loop session projects into its summary.
@@ -126,8 +133,10 @@ export function submissionView(record: unknown): SubmissionResult {
     `capabilities` is present for every kind, so the declaration does not depend
     on how far a session has got. `loop` is the caller's schedule projection; it
     is attached only when the session has one, so other channel kinds keep their
-    exact shape. */
-export function sessionView(sessionId: string, channel: string, kind: string, status: string, createdAt: string, loop?: LoopSection | null): SessionView {
+    exact shape. `implementation` is the caller's binding projection (`boundHash`,
+    `availableHash`, `compatible`); it is attached only for a bound session, so
+    journals written before bindings existed keep their exact shape. */
+export function sessionView(sessionId: string, channel: string, kind: string, status: string, createdAt: string, loop?: LoopSection | null, implementation?: ImplementationView | null): SessionView {
   const view: SessionView = {
     sessionId,
     channel,
@@ -137,6 +146,7 @@ export function sessionView(sessionId: string, channel: string, kind: string, st
     capabilities: { rewind: REWIND_KINDS.includes(kind) },
   };
   if (loop !== undefined && loop !== null) view.loop = loop;
+  if (implementation !== undefined && implementation !== null) view.implementation = implementation;
   return view;
 }
 

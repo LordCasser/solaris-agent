@@ -152,7 +152,10 @@ impl Observation {
         if !DELTA_KINDS.contains(&kind) {
             return Err(invalid());
         }
-        let text = event["text"].as_str().filter(|text| !text.is_empty()).ok_or_else(invalid)?;
+        let text = event["text"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .ok_or_else(invalid)?;
         let blocks = self.blocks.get_or_insert_with(Vec::new);
         let index = match event.get("blockIndex") {
             None | Some(Value::Null) => {
@@ -162,8 +165,9 @@ impl Observation {
                     _ => blocks.len(),
                 }
             }
-            Some(index) => usize::try_from(index.as_u64().ok_or_else(invalid)?)
-                .map_err(|_| invalid())?,
+            Some(index) => {
+                usize::try_from(index.as_u64().ok_or_else(invalid)?).map_err(|_| invalid())?
+            }
         };
         if index == blocks.len() {
             blocks.push(json!({"type": kind, "text": text}));
@@ -174,10 +178,7 @@ impl Observation {
             return Err(invalid());
         }
         self.sequence += 1;
-        let (reference, number) = self
-            .identity
-            .clone()
-            .unwrap_or_else(|| (String::new(), 0));
+        let (reference, number) = self.identity.clone().unwrap_or_else(|| (String::new(), 0));
         // opaque 字段不展示:载荷只携带块身份与序号六字段。
         self.last = Some(json!({
             "requestRef": if reference.is_empty() { Value::Null } else { json!(reference) },
@@ -254,7 +255,10 @@ mod tests {
         observation
             .observe_delta(&delta("text", "d", Some(2)))
             .unwrap();
-        assert_eq!(observation.preview().unwrap()[2], json!({"type": "text", "text": "cd"}));
+        assert_eq!(
+            observation.preview().unwrap()[2],
+            json!({"type": "text", "text": "cd"})
+        );
         for bad in [
             delta("text", "x", Some(0)),
             delta("reasoning", "x", Some(2)),
@@ -276,36 +280,49 @@ mod tests {
             observation.last_delta().unwrap().as_object().unwrap().len(),
             6
         );
-        assert_eq!(observation.preview().unwrap()[2], json!({"type": "text", "text": "cde"}));
+        assert_eq!(
+            observation.preview().unwrap()[2],
+            json!({"type": "text", "text": "cde"})
+        );
     }
 
     #[test]
     fn late_streams_never_reactivate_frozen_or_discarded_handles() {
         let mut frozen = Observation::default();
         frozen.bind_preview("req", 1, None);
-        frozen.observe_delta(&json!({"type":"delta","kind":"text","text":"kept"})).unwrap();
+        frozen
+            .observe_delta(&json!({"type":"delta","kind":"text","text":"kept"}))
+            .unwrap();
         let kept = frozen.preview().unwrap().to_vec();
         frozen.frozen = true;
         // 已封存句柄:迟到 chunk 既不折叠也不报错,非法字段同样被忽略。
-        assert!(frozen
-            .observe_delta(&json!({"type":"delta","kind":"text","text":"late"}))
-            .unwrap()
-            .is_none());
-        assert!(frozen
-            .observe_delta(&json!({"type":"delta","kind":"bogus","text":"late"}))
-            .unwrap()
-            .is_none());
+        assert!(
+            frozen
+                .observe_delta(&json!({"type":"delta","kind":"text","text":"late"}))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            frozen
+                .observe_delta(&json!({"type":"delta","kind":"bogus","text":"late"}))
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(frozen.preview().unwrap(), &kept[..]);
         let mut discarded = Observation::default();
         discarded.bind_preview("req", 2, None);
-        discarded.observe_delta(&json!({"type":"delta","kind":"text","text":"x"})).unwrap();
+        discarded
+            .observe_delta(&json!({"type":"delta","kind":"text","text":"x"}))
+            .unwrap();
         discarded.discard();
         assert!(discarded.preview().is_none());
         assert!(discarded.last_delta().is_none());
-        assert!(discarded
-            .observe_delta(&json!({"type":"delta","kind":"text","text":"y"}))
-            .unwrap()
-            .is_none());
+        assert!(
+            discarded
+                .observe_delta(&json!({"type":"delta","kind":"text","text":"y"}))
+                .unwrap()
+                .is_none()
+        );
         assert!(discarded.preview().is_none());
     }
 

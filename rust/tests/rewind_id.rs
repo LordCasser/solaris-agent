@@ -56,7 +56,12 @@ async fn open(
     .unwrap();
     let session = tokio::time::timeout(
         WAIT,
-        owner.create_session("chat", id, json!({"namespace": "test", "id": "alice"})),
+        owner.create_session(
+            "chat",
+            id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        ),
     )
     .await
     .unwrap()

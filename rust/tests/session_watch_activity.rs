@@ -5,8 +5,8 @@
 //! 含初始项与在途当前项）放在 `src/session/watch.rs` 的内部受控测试里。
 
 use std::collections::VecDeque;
-use std::path::Path;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -305,12 +305,19 @@ fn server(
     policy: &Arc<Policy>,
     tools: Vec<ToolDefinition>,
 ) -> AgentServer {
-    server_with(path, channel, script, policy, &Arc::new(AtomicUsize::new(0)), tools)
+    server_with(
+        path,
+        channel,
+        script,
+        policy,
+        &Arc::new(AtomicUsize::new(0)),
+        tools,
+    )
 }
 
 async fn open(server: &AgentServer, channel: &str, id: &str) -> Arc<Session> {
     server
-        .create_session(channel, id, json!({"namespace":"test","id":"alice"}))
+        .create_session(channel, id, json!({"namespace":"test","id":"alice"}), None)
         .await
         .unwrap()
 }
@@ -356,23 +363,15 @@ fn files(path: &Path, channel: &str, session: &Session) -> Vec<u8> {
 }
 
 fn journal(path: &Path, channel: &str, session_id: &str) -> Vec<Value> {
-    let text = std::fs::read_to_string(
-        path.join(channel).join(format!("{}.jsonl", session_id)),
-    )
-    .unwrap();
+    let text =
+        std::fs::read_to_string(path.join(channel).join(format!("{}.jsonl", session_id))).unwrap();
     text.lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
 
 /// 冷改写一个已提交记录：读侧对保存标量的解释以真实落盘值为准。
-fn mutate(
-    path: &Path,
-    channel: &str,
-    session_id: &str,
-    key: &str,
-    edit: impl Fn(&mut Value),
-) {
+fn mutate(path: &Path, channel: &str, session_id: &str, key: &str, edit: impl Fn(&mut Value)) {
     let mut rows = journal(path, channel, session_id);
     for row in &mut rows {
         for change in row["changes"].as_array_mut().unwrap() {
@@ -459,7 +458,8 @@ impl Time {
         let reads = Arc::new(AtomicUsize::new(0));
         let armed: Arc<Mutex<Vec<(Arc<AtomicBool>, Box<dyn FnOnce() + Send>)>>> =
             Arc::new(Mutex::new(Vec::new()));
-        let (clock_now, counted, slots) = (Arc::clone(&now), Arc::clone(&reads), Arc::clone(&armed));
+        let (clock_now, counted, slots) =
+            (Arc::clone(&now), Arc::clone(&reads), Arc::clone(&armed));
         let previous = use_clock(Arc::new(Clock::new(
             move || {
                 counted.fetch_add(1, Ordering::SeqCst);
@@ -467,10 +467,7 @@ impl Time {
             },
             move |_delay, wake| {
                 let cancelled = Arc::new(AtomicBool::new(false));
-                slots
-                    .lock()
-                    .unwrap()
-                    .push((Arc::clone(&cancelled), wake));
+                slots.lock().unwrap().push((Arc::clone(&cancelled), wake));
                 Box::new(move || cancelled.store(true, Ordering::SeqCst))
             },
         )));
@@ -558,7 +555,10 @@ async fn the_initial_snapshot_precedes_commits_reentered_through_the_read_callba
     assert_eq!(initial["type"], "snapshot");
     assert_eq!(initial["commitSeq"].as_u64().unwrap(), registered);
     assert_eq!(initial["partials"], json!([]));
-    assert!(requests(&initial).is_empty(), "initial precedes the reentrant commits");
+    assert!(
+        requests(&initial).is_empty(),
+        "initial precedes the reentrant commits"
+    );
     assert_eq!(rows(&initial)[0]["status"], "idle");
     // 回调里两次接纳的提交成为后续通知，且都不能越过初始快照。
     let mut seen = 0;
@@ -575,7 +575,10 @@ async fn the_initial_snapshot_precedes_commits_reentered_through_the_read_callba
             break;
         }
     }
-    assert!(seen > 0 && working, "the reentrant commits are delivered after the initial snapshot");
+    assert!(
+        seen > 0 && working,
+        "the reentrant commits are delivered after the initial snapshot"
+    );
     drop(watch);
     gate.release.notify_one();
     owner.close().await;
@@ -598,7 +601,10 @@ async fn a_real_conversation_scope_narrows_the_stream_and_invalid_scopes_are_rep
         Err(error) => error,
         Ok(_) => panic!("an empty conversation scope is rejected at registration"),
     };
-    assert_eq!((error.code.as_str(), error.status), ("invalid-activity-scope", 400));
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("invalid-activity-scope", 400)
+    );
     let mut watch = session.watch(scope(Some(&conversation))).unwrap();
     let initial = next_event(&mut watch).await;
     assert_eq!(initial["type"], "snapshot");
@@ -613,7 +619,10 @@ async fn a_real_conversation_scope_narrows_the_stream_and_invalid_scopes_are_rep
     for _ in 0..8 {
         assert_eq!(rows(&last).len(), 1);
         assert_eq!(rows(&last)[0]["conversationId"], json!(conversation));
-        if requests(&last).first().is_some_and(|request| request["status"] == "completed") {
+        if requests(&last)
+            .first()
+            .is_some_and(|request| request["status"] == "completed")
+        {
             break;
         }
         last = next_event(&mut watch).await;
@@ -624,8 +633,14 @@ async fn a_real_conversation_scope_narrows_the_stream_and_invalid_scopes_are_rep
     let mut unknown = session.watch(scope(Some("absent"))).unwrap();
     let before = policy.reads();
     let error = next_error(&mut unknown).await;
-    assert_eq!((error.code.as_str(), error.status), ("conversation-not-found", 404));
-    assert!(policy.reads() > before, "the failed scope is reported after the base read");
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("conversation-not-found", 404)
+    );
+    assert!(
+        policy.reads() > before,
+        "the failed scope is reported after the base read"
+    );
     ended(&mut unknown).await;
     owner.close().await;
 }
@@ -670,7 +685,11 @@ async fn a_cold_session_observes_without_dispatch_credentials_clock_or_writes() 
     assert_eq!(credentials.load(Ordering::SeqCst), 0, "no credential");
     assert_eq!(time.reads(), 0, "no clock read");
     assert!(!cold.actions().iter().any(|action| action == "execute"));
-    assert_eq!(files(directory.path(), "chat", &session), before, "reads never write");
+    assert_eq!(
+        files(directory.path(), "chat", &session),
+        before,
+        "reads never write"
+    );
     drop(watch);
     owner.close().await;
 }
@@ -690,7 +709,10 @@ async fn a_rejected_append_publishes_no_notice() {
     let error = session
         .submit("big", &"x".repeat(1024 * 1024 + 16))
         .unwrap_err();
-    assert_eq!((error.code.as_str(), error.status), ("record-too-large", 413));
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("record-too-large", 413)
+    );
     assert_eq!(seq(&session), before);
     quiet(&mut watch).await;
     completed(&session, "r1", "go").await;
@@ -707,12 +729,12 @@ async fn loop_schedule_generation_revisions_are_published() {
     let _serial = SERIAL.lock().await;
     let time = Time::install();
     let directory = tempfile::tempdir().unwrap();
-    let script = Script::new(vec![
-        ("Ask", vec![step(text()), step(text()), step(text())]),
-    ]);
+    let script = Script::new(vec![(
+        "Ask",
+        vec![step(text()), step(text()), step(text())],
+    )]);
     let policy = Arc::new(Policy::default());
-    let initial: solaris_agent::Initial =
-        Arc::new(|content: &str| Ok(json!({"content": content})));
+    let initial: solaris_agent::Initial = Arc::new(|content: &str| Ok(json!({"content": content})));
     let advance: Advance = Arc::new(|checkpoint: Value, context: WorkflowContext| {
         Box::pin(async move { context.finish(json!({"round": checkpoint["round"]})) })
     });
@@ -767,9 +789,7 @@ async fn loop_schedule_generation_revisions_are_published() {
 async fn a_rewind_control_batch_is_published_along_the_frozen_path() {
     let _serial = SERIAL.lock().await;
     let directory = tempfile::tempdir().unwrap();
-    let script = Script::new(vec![
-        ("Main", vec![step(text()), step(text())]),
-    ]);
+    let script = Script::new(vec![("Main", vec![step(text()), step(text())])]);
     let policy = Arc::new(Policy::default());
     let owner = server(directory.path(), chat(), &script, &policy, vec![]);
     let session = open(&owner, "chat", &identity()).await;
@@ -799,17 +819,18 @@ async fn a_rewind_control_batch_is_published_along_the_frozen_path() {
     completed(&session, "r2", "go").await;
     let after = next_event(&mut watch).await;
     assert_eq!(after["type"], "activity");
-    assert_eq!(requests(&after).len(), 1, "the observation keeps its own branch");
+    assert_eq!(
+        requests(&after).len(),
+        1,
+        "the observation keeps its own branch"
+    );
     assert_eq!(
         rows(&after)[0]["turnId"],
         rows(&initial)[0]["turnId"],
         "the frozen path keeps its own turn"
     );
     // 当前分支确实已经换到 rewind 的新分支。
-    assert_ne!(
-        session.view().unwrap()["branch"]["branchId"],
-        json!(branch)
-    );
+    assert_ne!(session.view().unwrap()["branch"]["branchId"], json!(branch));
     drop(watch);
     owner.close().await;
 }
@@ -820,9 +841,10 @@ async fn the_runtime_shows_the_real_model_and_tool_driver_and_the_terminal_batch
     let directory = tempfile::tempdir().unwrap();
     let model = Arc::new(Gate::default());
     let tool = Arc::new(Gate::default());
-    let script = Script::new(vec![
-        ("Main", vec![step(call("echo")), held(text(), &model)]),
-    ]);
+    let script = Script::new(vec![(
+        "Main",
+        vec![step(call("echo")), held(text(), &model)],
+    )]);
     let gate = Arc::clone(&tool);
     let echo = define_tool(ToolDefinition {
         name: "echo".into(),
@@ -881,7 +903,10 @@ async fn the_runtime_shows_the_real_model_and_tool_driver_and_the_terminal_batch
             break;
         }
     }
-    assert!(seen_call, "the committed tool declaration batch is published");
+    assert!(
+        seen_call,
+        "the committed tool declaration batch is published"
+    );
     tool.release.notify_one();
     model.release.notify_one();
     assert_eq!(
@@ -889,7 +914,10 @@ async fn the_runtime_shows_the_real_model_and_tool_driver_and_the_terminal_batch
         "completed"
     );
     // 终态批（持原观测 guard 提交）之后仍能交付：通知消费没有重复取得那把锁。
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
+    tokio::time::timeout(WAIT, session.when_idle())
+        .await
+        .unwrap()
+        .unwrap();
     let mut event = next_event(&mut watch).await;
     for _ in 0..16 {
         // 终态行是 `completed` + `idle`：状态保留终态词，活动回到 idle。
@@ -984,7 +1012,10 @@ async fn idle_close_ends_every_observation_before_the_business_join() {
             owner.close().await;
         }
     );
-    assert_eq!((closed.code.as_str(), closed.status), ("session-closed", 503));
+    assert_eq!(
+        (closed.code.as_str(), closed.status),
+        ("session-closed", 503)
+    );
     // 已经结束的观察不会再泄露排队项，第二次就是普通结束。
     ended(&mut watching).await;
     // 从未投递过的观察也直接以关闭结束，而不是先交付排队的终态。
@@ -1048,9 +1079,15 @@ async fn a_panicking_read_callback_ends_the_observation_once() {
     let session = open(&owner, "chat", &identity()).await;
     let mut watch = session.watch(WatchQuery::default()).unwrap();
     let failure = AssertUnwindSafe(watch.next()).catch_unwind().await;
-    assert!(failure.is_err(), "the host panic is not swallowed by the observation");
+    assert!(
+        failure.is_err(),
+        "the host panic is not swallowed by the observation"
+    );
     let error = next_error(&mut watch).await;
-    assert_eq!((error.code.as_str(), error.status), ("observation-failed", 503));
+    assert_eq!(
+        (error.code.as_str(), error.status),
+        ("observation-failed", 503)
+    );
     ended(&mut watch).await;
     drop(watch);
     owner.close().await;
@@ -1094,7 +1131,10 @@ async fn initial_tools_follow_insertion_order_with_saved_fields_only() {
     quiet(&mut watch).await;
 
     // conversation scope 沿既有过滤：同一批工具仍然可见。
-    let conversation = rows(&initial)[0]["conversationId"].as_str().unwrap().to_owned();
+    let conversation = rows(&initial)[0]["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let mut scoped = session.watch(scope(Some(&conversation))).unwrap();
     let scoped_snapshot = next_event(&mut scoped).await;
     assert_eq!(scoped_snapshot["type"], "snapshot");
@@ -1158,8 +1198,15 @@ async fn changed_notices_deliver_their_tools_and_release_at_the_last_item() {
         "completed"
     );
     // 每次触及 call 的提交各交付一次：声明与回执两批各一次，两次工具按批序。
-    assert_eq!(tools.len(), 4, "declaration and receipt notices each deliver");
-    assert_eq!(tools[0].1, tools[1].1, "one call delivered by both its batches");
+    assert_eq!(
+        tools.len(),
+        4,
+        "declaration and receipt notices each deliver"
+    );
+    assert_eq!(
+        tools[0].1, tools[1].1,
+        "one call delivered by both its batches"
+    );
     assert_eq!(tools[2].1, tools[3].1);
     assert_ne!(tools[0].1, tools[2].1, "different calls keep notice order");
     // 组内末项交付之后额度释放：下一通知照常到达（收集循环已证明），此处无残留。
@@ -1188,9 +1235,7 @@ async fn a_denied_read_between_tool_items_ends_the_observation_once() {
     // 找到带工具的活动项：它的下一项就是该组的工具项。
     loop {
         let event = next_event(&mut watch).await;
-        if event["type"] == "activity"
-            && rows(&event)[0]["toolCalls"].as_u64().unwrap_or(0) >= 1
-        {
+        if event["type"] == "activity" && rows(&event)[0]["toolCalls"].as_u64().unwrap_or(0) >= 1 {
             break;
         }
     }
@@ -1233,7 +1278,8 @@ async fn args_digest_states_cover_saved_raw_and_referenced_shapes() {
         let tool = next_event(&mut watch).await;
         assert_eq!(tool["type"], "tool");
         assert_eq!(
-            tool["argsDigest"], Value::Null,
+            tool["argsDigest"],
+            Value::Null,
             "the marker is an address, never a digest of it or of the arguments"
         );
         quiet(&mut watch).await;
@@ -1299,8 +1345,7 @@ async fn loop_scope_delivers_only_the_current_rounds_tools() {
         ],
     )]);
     let policy = Arc::new(Policy::default());
-    let initial: solaris_agent::Initial =
-        Arc::new(|content: &str| Ok(json!({"content": content})));
+    let initial: solaris_agent::Initial = Arc::new(|content: &str| Ok(json!({"content": content})));
     let advance: Advance = Arc::new(|checkpoint: Value, context: WorkflowContext| {
         Box::pin(async move {
             context

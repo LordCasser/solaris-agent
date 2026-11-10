@@ -18,16 +18,16 @@
 
 ## B 会话管理面(已坐实:session-service 四条 Requirement)
 
-- [ ] Python:create+metadata(原子首存/幂等首存/invalid-metadata)、open(404 不新建)、list(授权只读)、delete(delete 权限/静止判据/204/404/409/先移集合再清文件/中断不复活);动作词表扩 `{delete, configure}`;真实入口测试覆盖逐 Scenario。
-- [ ] TypeScript 镜像 B。
-- [ ] Rust 镜像 B。
-- [ ] 根 spec 动作词表段更新 `{create,submit,read,execute,cancel,rewind,delete,configure}` + 三语言 README 同步。
+- [x] Python:create+metadata(原子首存/幂等首存/invalid-metadata)、open(404 不新建)、list(授权只读)、delete(delete 权限/静止判据/204/404/409/先移集合再清文件/中断不复活);动作词表扩 `{delete, configure}`;真实入口测试覆盖逐 Scenario。
+- [x] TypeScript 镜像 B。
+- [x] Rust 镜像 B。
+- [x] 根 spec 动作词表段更新 `{create,submit,read,execute,cancel,rewind,delete,configure}` + 三语言 README 同步。
 
 ## C 实现指纹与 rebind(已坐实:session-service「Session 实现依赖和显式重绑定」)
 
-- [ ] Python:per-channel 实现标识(availableHash)与 session boundHash、view `implementation:{boundHash,availableHash,compatible}`、依赖变化不自动新实现恢复、rebind 入口(configure 权限/expectedHead+implementationHash/409/串行边界静止确认/首版仅 interactive/只影响后续输入);逐 Scenario 测试。
-- [ ] TypeScript 镜像 C。
-- [ ] Rust 镜像 C。
+- [x] Python:per-channel 实现标识(availableHash)与 session boundHash、view `implementation:{boundHash,availableHash,compatible}`、依赖变化不自动新实现恢复、rebind 入口(configure 权限/expectedHead+implementationHash/409/串行边界静止确认/首版仅 interactive/只影响后续输入);逐 Scenario 测试。
+- [x] TypeScript 镜像 C。
+- [x] Rust 镜像 C。
 
 ## A MCP 决断(合同决断项,不预判)
 

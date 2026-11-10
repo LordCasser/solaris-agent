@@ -27,8 +27,7 @@ use solaris_agent::{
     Advance, AgentServer, CancelOptions, Channel, Clock, Decision, Delegation, Error, Execute,
     Initial, LoopChannel, ModelStream, Protocol, Replay, ResolveCredential, ServerOptions, Session,
     Submission, ToolDefinition, ValidateOutput, WorkflowChannel, WorkflowConfiguration,
-    WorkflowContext,
-    define_loop_channel, define_tool, define_workflow_channel, use_clock,
+    WorkflowContext, define_loop_channel, define_tool, define_workflow_channel, use_clock,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
@@ -380,7 +379,7 @@ fn assemble(
 
 async fn open(server: &AgentServer, session_id: &str) -> Arc<Session> {
     server
-        .create_session("tick", session_id, principal())
+        .create_session("tick", session_id, principal(), None)
         .await
         .unwrap()
 }
@@ -826,7 +825,10 @@ async fn cancel_while_waiting_only_saves_the_stop() {
     let done = json!({"status": "completed", "output": {"round": 1, "scheduledAt": START}});
     assert_eq!(submission.wait().await, done);
     // 只是等待时没有轮要收尾:取消返回原输入的结果,并保存调度结束事实。
-    assert_eq!(session.cancel(CancelOptions::default()).await.unwrap(), done);
+    assert_eq!(
+        session.cancel(CancelOptions::default()).await.unwrap(),
+        done
+    );
     let view = session.view().unwrap();
     assert_eq!(
         (
@@ -1238,7 +1240,10 @@ async fn schedule_is_blocked_when_a_round_cannot_be_initialized() {
         BTreeSet::from(["input:r1".to_owned()])
     );
     // 受阻仍可查询与取消。
-    assert_eq!(restored.cancel(CancelOptions::default()).await.unwrap()["status"], "completed");
+    assert_eq!(
+        restored.cancel(CancelOptions::default()).await.unwrap()["status"],
+        "completed"
+    );
     assert_eq!(restored.view().unwrap()["loop"]["status"], "stopped");
     reopened.close().await;
 }
@@ -1335,7 +1340,10 @@ async fn an_uncertain_authorization_at_the_point_blocks_the_schedule() {
     // 授权恢复后也不由定时器自动重试:查询与取消仍可用。
     clock.at(AT_12);
     assert_eq!(clock.fire_due(), 0);
-    assert_eq!(session.cancel(CancelOptions::default()).await.unwrap()["status"], "completed");
+    assert_eq!(
+        session.cancel(CancelOptions::default()).await.unwrap()["status"],
+        "completed"
+    );
     assert_eq!(session.view().unwrap()["loop"]["status"], "stopped");
     server.close().await;
 }
@@ -1426,7 +1434,10 @@ async fn a_round_blocked_during_execution_keeps_the_schedule_blocked() {
         "受阻批必须带上调度 revision: {blocked_batch:?}"
     );
     // 受阻仍可显式取消:该轮按 cancelled 收尾,调度同时结束未来触发。
-    assert_eq!(session.cancel(CancelOptions::default()).await.unwrap()["status"], "cancelled");
+    assert_eq!(
+        session.cancel(CancelOptions::default()).await.unwrap()["status"],
+        "cancelled"
+    );
     assert_eq!(session.view().unwrap()["loop"]["status"], "stopped");
     server.close().await;
 }
@@ -1800,8 +1811,10 @@ async fn a_round_investigation_supervises_a_delegated_child() {
         }),
         plain(end_call("dug")),
     ]);
-    let router =
-        LaneRouter::new(vec![(ROUND_MARKER, Arc::clone(&round)), (SCOUT_MARKER, scout.clone())]);
+    let router = LaneRouter::new(vec![
+        (ROUND_MARKER, Arc::clone(&round)),
+        (SCOUT_MARKER, scout.clone()),
+    ]);
     let server = assemble(
         data_dir.path(),
         loop_round_channel(scout_delegation(), investigate_and_finish()),
@@ -1851,8 +1864,9 @@ async fn a_round_investigation_supervises_a_delegated_child() {
     );
 
     // child 投递的材料在调查的边界被消费,收件箱条目同批转 consumed。
-    let consumed = journal_changes(data_dir.path(), &session).into_iter().any(
-        |change| {
+    let consumed = journal_changes(data_dir.path(), &session)
+        .into_iter()
+        .any(|change| {
             change["id"]
                 .as_str()
                 .is_some_and(|id| id.starts_with("message:"))
@@ -1860,8 +1874,7 @@ async fn a_round_investigation_supervises_a_delegated_child() {
                 && change["value"]["content"]
                     .as_str()
                     .is_some_and(|text| text.contains("deep fact"))
-        },
-    );
+        });
     assert!(consumed, "轮调查消费了 child 投递的材料");
     let inbox: Vec<Value> = latest(data_dir.path(), &session, "inbox:")
         .into_iter()
@@ -1887,8 +1900,7 @@ async fn a_loop_stop_cascades_the_round_child_subtree() {
         gated(Arc::clone(&gate), end_call("never")),
     ]);
     let scout = Lane::new(vec![gated(Arc::clone(&gate), end_call("never"))]);
-    let router =
-        LaneRouter::new(vec![(ROUND_MARKER, round), (SCOUT_MARKER, scout)]);
+    let router = LaneRouter::new(vec![(ROUND_MARKER, round), (SCOUT_MARKER, scout)]);
     let server = assemble(
         data_dir.path(),
         loop_round_channel(scout_delegation(), investigate_and_finish()),
@@ -1900,7 +1912,8 @@ async fn a_loop_stop_cascades_the_round_child_subtree() {
     until(|| !latest(data_dir.path(), &session, "conversation:child:").is_empty()).await;
 
     let cancelling = Arc::clone(&session);
-    let cancel_task = tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
+    let cancel_task =
+        tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
     assert_eq!(submission.wait().await, json!({"status": "cancelled"}));
     tokio::time::timeout(Duration::from_secs(10), cancel_task)
         .await
@@ -1958,8 +1971,7 @@ async fn a_cold_reopen_adopts_the_round_child_subtree() {
         gated(Arc::clone(&gate), end_call("never")),
     ]);
     let scout = Lane::new(vec![gated(Arc::clone(&gate), end_call("never"))]);
-    let router =
-        LaneRouter::new(vec![(ROUND_MARKER, round), (SCOUT_MARKER, scout)]);
+    let router = LaneRouter::new(vec![(ROUND_MARKER, round), (SCOUT_MARKER, scout)]);
     let channel = loop_round_channel(scout_delegation(), investigate_and_finish());
     let first = assemble(data_dir.path(), channel.clone(), router, Vec::new());
     let session = open(&first, &session_id).await;
@@ -2017,9 +2029,9 @@ async fn a_cold_reopen_adopts_the_round_child_subtree() {
         batches(data_dir.path(), &session)
             .into_iter()
             .position(|batch| {
-                batch.iter().any(|change| {
-                    change["id"] == record_id && change["value"]["status"] == status
-                })
+                batch
+                    .iter()
+                    .any(|change| change["id"] == record_id && change["value"]["status"] == status)
             })
             .unwrap_or_else(|| panic!("no {status} batch for {record_id}"))
     };

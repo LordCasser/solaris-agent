@@ -230,11 +230,12 @@ class P0BTests(unittest.IsolatedAsyncioTestCase):
         session.apply_batch(batch)
         await self.server.close()
         self.server = None
-        # 重启:恢复后下一轮前闭合,wire 不再携带未配对 toolCalls
+        # 重启(同一声明面):恢复后下一轮前闭合,wire 不再携带未配对 toolCalls
         reopened = make_interactive_server(self.data_dir,
                                            ScriptProtocol([text_result("fresh")]),
                                            tools=["echo"],
-                                           registered=[self._blob_tool(executed)])
+                                           registered=[self._blob_tool(executed)],
+                                           instructions="Chat.")
         self.server = reopened
         restored = reopened.create_session(channel="chat",
                                            session_id=session.session_id,
@@ -343,7 +344,8 @@ class P0BTests(unittest.IsolatedAsyncioTestCase):
                 self.server = None
                 reopened = make_interactive_server(
                     self.data_dir, ScriptProtocol([]), tools=["echo"],
-                    registered=[self._blob_tool(executed)])
+                    registered=[self._blob_tool(executed)],
+                    instructions="Chat.")
                 self.server = reopened
                 restored = reopened.create_session(
                     channel="chat", session_id=session.session_id,

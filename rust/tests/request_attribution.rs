@@ -104,9 +104,9 @@ fn last_created_id(request: &Value) -> String {
         if message["role"] != json!("tool") {
             continue;
         }
-        let Ok(receipt) = serde_json::from_str::<Value>(
-            message["content"].as_str().unwrap_or_default(),
-        ) else {
+        let Ok(receipt) =
+            serde_json::from_str::<Value>(message["content"].as_str().unwrap_or_default())
+        else {
             continue;
         };
         if let Some(id) = receipt["conversationId"].as_str() {
@@ -204,7 +204,7 @@ fn assemble(data_dir: &Path, channels: Vec<Channel>, protocol: Arc<dyn Protocol>
 
 async fn open(server: &AgentServer, channel: &str) -> Arc<Session> {
     server
-        .create_session(channel, &Uuid::new_v4().to_string(), principal())
+        .create_session(channel, &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap()
 }
@@ -300,9 +300,9 @@ fn probe_configuration() -> WorkflowConfiguration {
 /// 一次阶段进度:第一阶段做 `first`,第二阶段收尾。
 fn two_phase(
     first: impl Fn(WorkflowContext) -> futures_util::future::BoxFuture<'static, Result<(), Error>>
-        + Send
-        + Sync
-        + 'static,
+    + Send
+    + Sync
+    + 'static,
 ) -> Advance {
     Arc::new(move |checkpoint: Value, ctx: WorkflowContext| {
         let saved = checkpoint["saved"]
@@ -457,11 +457,7 @@ async fn a_conversation_sampling_names_its_turn_and_conversation() {
         "",
         vec![fixed(text_result("one")), fixed(text_result("two"))],
     )]);
-    let server = assemble(
-        data_dir.path(),
-        vec![interactive(None)],
-        protocol.clone(),
-    );
+    let server = assemble(data_dir.path(), vec![interactive(None)], protocol.clone());
     let session = open(&server, "chat").await;
     completed(&session, "r1", "one").await;
     completed(&session, "r2", "two").await;
@@ -541,7 +537,10 @@ async fn a_child_and_an_ask_keep_the_asking_side_attribution() {
             "conversation_create",
             &json!({"key": "a", "target": "probe", "material": "find it"}).to_string(),
         )])),
-        fixed(tool_result(&[("conversation_observe", r#"{"wait": true}"#)])),
+        fixed(tool_result(&[(
+            "conversation_observe",
+            r#"{"wait": true}"#,
+        )])),
         // ask 的 conversationId 来自本次请求历史里的创建回执。
         built(|request: &Value| {
             tool_result(&[(
@@ -556,10 +555,7 @@ async fn a_child_and_an_ask_keep_the_asking_side_attribution() {
         }),
         fixed(text_result("done")),
     ];
-    let child = vec![fixed(tool_result(&[(
-        "end",
-        r#"{"answer": "found"}"#,
-    )]))];
+    let child = vec![fixed(tool_result(&[("end", r#"{"answer": "found"}"#)]))];
     let protocol = RouterProtocol::new(&[(PARENT_MARKER, parent), (CHILD_MARKER, child)]);
     let server = assemble(
         data_dir.path(),
@@ -620,5 +616,9 @@ async fn a_child_and_an_ask_keep_the_asking_side_attribution() {
     for (_, record) in main_rounds {
         assert_eq!(attribution_of(record), main_round);
     }
-    assert_eq!(protocol.calls(), committed.len(), "每次采样恰好一条请求记录");
+    assert_eq!(
+        protocol.calls(),
+        committed.len(),
+        "每次采样恰好一条请求记录"
+    );
 }

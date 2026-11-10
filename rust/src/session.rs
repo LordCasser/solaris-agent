@@ -10,57 +10,63 @@
 use crate::definitions::Channel;
 
 mod activity;
+mod admission;
 mod branch;
 mod branch_view;
-mod admission;
-mod continuation;
 mod context;
+mod continuation;
 mod driver;
 mod fact_read;
 mod facts;
 mod handle;
 pub(crate) mod history;
-mod inputs;
 mod input_list;
+mod inputs;
 mod interactive;
 mod r#loop;
 mod read;
+mod rebind;
 mod request_material;
 mod response;
 mod state;
 mod steer;
 mod stop;
 mod submission;
+pub(crate) mod timeline_commit;
 mod tool_value;
 mod usage;
-pub(crate) mod timeline_commit;
 mod watch;
 mod workflow;
 
 pub use activity::ActivityQuery;
 pub use facts::ToolFactsQuery;
-pub use input_list::InputQuery;
 pub use handle::{Authorize, Decision, ResolveCredential, Session};
-pub use history::MessageQuery;
-pub use watch::{WatchQuery, WatchStream};
-pub(crate) use history::ContextHistory;
 pub(crate) use handle::{DelegationBinding, ResolvedConfiguration, SessionParts};
-pub use stop::{CancelOptions, CancelScope, QueueChoice};
+pub(crate) use history::ContextHistory;
+pub use history::MessageQuery;
+pub use input_list::InputQuery;
+pub(crate) use read::open_work_of;
+pub(crate) use rebind::expected_head_of;
 pub(crate) use state::TERMINAL;
 pub(crate) use state::{
     CHILD_PREFIX, ChildState, Finalize, INBOX_PREFIX, OPEN_TURNS, SessionState, Target,
 };
+pub use stop::{CancelOptions, CancelScope, QueueChoice};
 pub use submission::Submission;
 pub use tool_value::ToolValueQuery;
 pub use usage::UsageQuery;
+pub use watch::{WatchQuery, WatchStream};
 
 /// 把一次动作交给宿主授权回调:拒绝是 `forbidden` 403,当前无法确认是
 /// `authorization-unavailable` 503(调用方应停而不败,不当作失败)。
+///
+/// `session_id` 为 `None` 表示不含单 session 身份的入口(如授权列举),授权
+/// 描述里的 `sessionId` 因此是 null;列表的逐项裁决仍带各自 sessionId。
 pub(crate) fn require_authority(
     authorize: &Authorize,
     action: &str,
     channel: &str,
-    session_id: &str,
+    session_id: Option<&str>,
     principal: &serde_json::Value,
 ) -> crate::errors::Result<()> {
     use crate::errors::Error;

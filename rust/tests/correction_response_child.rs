@@ -104,10 +104,7 @@ struct Script {
 
 impl Script {
     fn lane(&self, name: &str, items: Vec<Item>) {
-        self.lanes
-            .lock()
-            .unwrap()
-            .insert(name.into(), items.into());
+        self.lanes.lock().unwrap().insert(name.into(), items.into());
     }
 
     fn requests(&self) -> Vec<Value> {
@@ -146,9 +143,9 @@ impl Protocol for Script {
             hold.entered.add_permits(1);
             hold.release.acquire().await.unwrap().forget();
         }
-        Ok(Box::pin(futures_util::stream::once(async move {
-            Ok(result)
-        })))
+        Ok(Box::pin(futures_util::stream::once(
+            async move { Ok(result) },
+        )))
     }
 }
 
@@ -168,7 +165,10 @@ impl Fixture {
     }
 
     fn file(&self, kind: &str) -> PathBuf {
-        self.dir.path().join(kind).join(format!("{}.jsonl", self.id))
+        self.dir
+            .path()
+            .join(kind)
+            .join(format!("{}.jsonl", self.id))
     }
 
     fn rows(&self, kind: &str) -> Vec<Value> {
@@ -275,7 +275,12 @@ impl Fixture {
 
     async fn open(&self, server: &AgentServer, kind: &str) -> Arc<Session> {
         server
-            .create_session(kind, &self.id, json!({"namespace":"test","id":"owner"}))
+            .create_session(
+                kind,
+                &self.id,
+                json!({"namespace":"test","id":"owner"}),
+                None,
+            )
             .await
             .unwrap()
     }
@@ -286,7 +291,10 @@ async fn done(session: &Arc<Session>) {
         .await
         .unwrap();
     assert_eq!(value["status"], "completed", "{value}");
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
+    tokio::time::timeout(WAIT, session.when_idle())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 /// child 对话的 conversationId;本文件每个夹具只有一个 child。
@@ -338,7 +346,10 @@ fn assert_correction(
 ) -> (String, Value) {
     let records = f.records(kind);
     let messages = correction_messages(&records);
-    assert!(ordinal < messages.len(), "{kind}: correction {ordinal} exists");
+    assert!(
+        ordinal < messages.len(),
+        "{kind}: correction {ordinal} exists"
+    );
     let (key, message) = messages[ordinal].clone();
     assert_eq!(message["role"], "assistant");
     assert!(
@@ -377,7 +388,10 @@ fn assert_correction(
             message["index"].as_u64().unwrap()
         )
     );
-    assert!(message.get("requestId").is_none(), "{kind}: no input identity");
+    assert!(
+        message.get("requestId").is_none(),
+        "{kind}: no input identity"
+    );
     // 同一次 append 只有这两条消息:assistant 纠正与原运行时反馈。
     let rows = f.rows(kind);
     let batch = row_of(&rows, &key);
@@ -442,7 +456,10 @@ fn assert_correction(
         "{kind}: correction enters the next frozen payload"
     );
     for hidden in &nested_rows {
-        assert_eq!(hidden, &message, "{kind}: nested physical item is the message");
+        assert_eq!(
+            hidden, &message,
+            "{kind}: nested physical item is the message"
+        );
         assert!(
             hidden.get("content").is_none() && hidden.get("blocks").is_none(),
             "{kind}: nested physical item keeps only identity"
@@ -452,18 +469,18 @@ fn assert_correction(
 }
 
 /// 冷开只读:同一份 canonical result 不重新采样,也不改写日志。
-async fn assert_cold_response(
-    f: &Fixture,
-    session: &Session,
-    server: AgentServer,
-    kind: &str,
-) {
+async fn assert_cold_response(f: &Fixture, session: &Session, server: AgentServer, kind: &str) {
     let warm: Vec<(String, Value)> = f
         .records(kind)
         .keys()
         .filter(|key| key.starts_with("request:"))
         .map(|key| key.strip_prefix("request:").unwrap().to_owned())
-        .filter_map(|reference| session.response(&reference).ok().map(|view| (reference, view)))
+        .filter_map(|reference| {
+            session
+                .response(&reference)
+                .ok()
+                .map(|view| (reference, view))
+        })
         .collect();
     assert!(!warm.is_empty(), "{kind}: at least one adopted response");
     let before = std::fs::read(f.file(kind)).unwrap();
@@ -484,8 +501,10 @@ async fn interactive_child_correction_keeps_adopted_blocks_and_local_ref_for_eac
     let f = Fixture::new();
     let first = plain("第一段纠正正文🙂\\\"");
     let second = plain("第二段纠正正文");
-    f.script
-        .lane("parent", vec![item(create_call()), item(plain("parent done"))]);
+    f.script.lane(
+        "parent",
+        vec![item(create_call()), item(plain("parent done"))],
+    );
     f.script.lane(
         "child",
         vec![item(first.clone()), item(second.clone()), item(end_call())],
@@ -495,7 +514,8 @@ async fn interactive_child_correction_keeps_adopted_blocks_and_local_ref_for_eac
     done(&session).await;
     let (first_reference, _) =
         assert_correction(&f, &session, "chat", 0, "第一段纠正正文🙂\\\"", &first);
-    let (second_reference, _) = assert_correction(&f, &session, "chat", 1, "第二段纠正正文", &second);
+    let (second_reference, _) =
+        assert_correction(&f, &session, "chat", 1, "第二段纠正正文", &second);
     assert_ne!(first_reference, second_reference);
     let records = f.records("chat");
     let child_key = records[&format!("request:{second_reference}")]["owner"]["conversationKey"]
@@ -514,7 +534,10 @@ async fn interactive_child_correction_keeps_adopted_blocks_and_local_ref_for_eac
         .collect();
     assert_eq!(indices, [2, 4]);
     assert_eq!(records[&child_key]["status"], "completed");
-    assert_eq!(records[&child_key]["parent"]["conversationKey"], "conversation:main");
+    assert_eq!(
+        records[&child_key]["parent"]["conversationKey"],
+        "conversation:main"
+    );
     // child 的请求来源就是 child 自己的对话,不是父历史。
     assert_eq!(
         records[&format!("request:{first_reference}")]["historySource"]["conversationId"],
@@ -548,14 +571,22 @@ async fn workflow_investigation_child_correction_owns_the_child_identity() {
     assert_eq!(records[child_key]["status"], "completed");
     assert_eq!(records[child_key]["candidate"], json!({"answer":"done"}));
     // 第 0 代是调查:child 的父链指向调查记录,自身 CID/turn 独立。
-    let parent_key = records[child_key]["parent"]["conversationKey"].as_str().unwrap();
-    assert!(parent_key.starts_with("conversation:investigation:"), "{parent_key}");
+    let parent_key = records[child_key]["parent"]["conversationKey"]
+        .as_str()
+        .unwrap();
+    assert!(
+        parent_key.starts_with("conversation:investigation:"),
+        "{parent_key}"
+    );
     assert_ne!(
         records[child_key]["conversationId"],
         records[parent_key]["conversationId"]
     );
     assert_ne!(records[child_key]["turnId"], records[parent_key]["turnId"]);
-    assert_eq!(records["workflow"]["investigations"]["k"]["status"], "completed");
+    assert_eq!(
+        records["workflow"]["investigations"]["k"]["status"],
+        "completed"
+    );
     assert_cold_response(&f, &session, server, "flow").await;
 }
 
@@ -565,8 +596,10 @@ async fn large_child_correction_is_one_canonical_artifact_within_the_row_cap() {
     let text = "引🙂\"\\\n".repeat(35_000);
     assert_eq!(text.len(), 350_000);
     let first = plain(&text);
-    f.script
-        .lane("parent", vec![item(create_call()), item(plain("parent done"))]);
+    f.script.lane(
+        "parent",
+        vec![item(create_call()), item(plain("parent done"))],
+    );
     f.script
         .lane("child", vec![item(first.clone()), item(end_call())]);
     let server = f.server("chat", false);
@@ -580,7 +613,10 @@ async fn large_child_correction_is_one_canonical_artifact_within_the_row_cap() {
     assert!(canonical["resultBody"]["bytes"].as_u64().unwrap() as usize > text.len());
     let serialized = std::fs::read_to_string(f.file("chat")).unwrap();
     let max_row_bytes = serialized.lines().map(str::len).max().unwrap();
-    assert!(max_row_bytes < 1024 * 1024, "one canonical artifact, no inline body");
+    assert!(
+        max_row_bytes < 1024 * 1024,
+        "one canonical artifact, no inline body"
+    );
     let artifacts: Vec<_> = std::fs::read_dir(f.file("chat").with_extension("artifacts"))
         .unwrap()
         .collect();
@@ -638,7 +674,10 @@ fn assert_no_late_pair(f: &Fixture, kind: &str) {
         "{kind}: nothing was adopted"
     );
     let attempt = &records[&format!("attempt:{reference}:1")];
-    assert_ne!(attempt["status"], "pending", "{kind}: abandoned attempt settled");
+    assert_ne!(
+        attempt["status"], "pending",
+        "{kind}: abandoned attempt settled"
+    );
     assert_ne!(attempt["status"], "succeeded", "{kind}: no adopted attempt");
     assert_eq!(attempt["error"]["code"], "stop-unknown");
     assert!(attempt.get("responseRef").is_none());
@@ -648,11 +687,16 @@ fn assert_no_late_pair(f: &Fixture, kind: &str) {
 async fn cancelled_child_before_adoption_writes_no_late_correction_pair() {
     let f = Fixture::new();
     let hold = Arc::new(Held::default());
-    f.script
-        .lane("parent", vec![item(create_call()), item(plain("parent done"))]);
+    f.script.lane(
+        "parent",
+        vec![item(create_call()), item(plain("parent done"))],
+    );
     f.script.lane(
         "child",
-        vec![held(hold.clone(), plain("late child correction")), item(end_call())],
+        vec![
+            held(hold.clone(), plain("late child correction")),
+            item(end_call()),
+        ],
     );
     let server = f.server("chat", false);
     let session = f.open(&server, "chat").await;
@@ -670,7 +714,10 @@ async fn cancelled_child_before_adoption_writes_no_late_correction_pair() {
     hold.release();
     let value = tokio::time::timeout(WAIT, driving).await.unwrap().unwrap();
     assert_eq!(value["status"], "cancelled", "{value}");
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
+    tokio::time::timeout(WAIT, session.when_idle())
+        .await
+        .unwrap()
+        .unwrap();
     assert_no_late_pair(&f, "chat");
     let records = f.records("chat");
     let child_key = records
@@ -687,11 +734,16 @@ async fn cancelled_child_before_adoption_writes_no_late_correction_pair() {
 async fn close_before_adoption_writes_no_late_correction_pair() {
     let f = Fixture::new();
     let hold = Arc::new(Held::default());
-    f.script
-        .lane("parent", vec![item(create_call()), item(plain("parent done"))]);
+    f.script.lane(
+        "parent",
+        vec![item(create_call()), item(plain("parent done"))],
+    );
     f.script.lane(
         "child",
-        vec![held(hold.clone(), plain("closed child correction")), item(end_call())],
+        vec![
+            held(hold.clone(), plain("closed child correction")),
+            item(end_call()),
+        ],
     );
     let server = f.server("chat", false);
     let session = f.open(&server, "chat").await;
@@ -741,7 +793,10 @@ async fn revoked_investigation_qualification_writes_no_late_correction_pair() {
     );
     f.script.lane(
         "child",
-        vec![held(hold.clone(), plain("revoked child correction")), item(end_call())],
+        vec![
+            held(hold.clone(), plain("revoked child correction")),
+            item(end_call()),
+        ],
     );
     let server = f.server("flow", true);
     let session = f.open(&server, "flow").await;
@@ -757,7 +812,10 @@ async fn revoked_investigation_qualification_writes_no_late_correction_pair() {
     .unwrap();
     assert_eq!(value["status"], "blocked", "{value}");
     hold.release();
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
+    tokio::time::timeout(WAIT, session.when_idle())
+        .await
+        .unwrap()
+        .unwrap();
     assert_no_late_pair(&f, "flow");
     let records = f.records("flow");
     let child_key = records

@@ -80,7 +80,12 @@ fn server_with_tools(
 
 async fn open(owner: &AgentServer, id: &str) -> Arc<Session> {
     owner
-        .create_session("flow", id, json!({"namespace": "test", "id": "alice"}))
+        .create_session(
+            "flow",
+            id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
         .await
         .unwrap()
 }
@@ -785,7 +790,10 @@ async fn actual_append_rejection_does_not_publish_or_register_a_dead_submission(
         );
         assert_eq!(records(directory.path(), &id), before);
         assert!(!records(directory.path(), &id).contains_key("input:B"));
-        assert_eq!(session.safe_points(None, None, None).unwrap(), before_points);
+        assert_eq!(
+            session.safe_points(None, None, None).unwrap(),
+            before_points
+        );
     }
     // The earlier real checkpoint fits with the same content; the rejected ID
     // remains available and cannot return a dead handle from the failed staging.

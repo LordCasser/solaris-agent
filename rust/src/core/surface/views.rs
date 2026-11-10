@@ -149,7 +149,10 @@ mod tests {
     #[test]
     fn stop_and_checkpoint_records_project_their_stable_shapes() {
         let cancelled = json!({"status": "cancelled", "cancelledAt": "t0"});
-        assert_eq!(submission_view(&cancelled, None), json!({"status": "cancelled"}));
+        assert_eq!(
+            submission_view(&cancelled, None),
+            json!({"status": "cancelled"})
+        );
         let blocked = json!({"status": "blocked", "code": "authorization-unavailable"});
         assert_eq!(
             submission_view(&blocked, None),

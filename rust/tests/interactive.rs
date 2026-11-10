@@ -294,14 +294,14 @@ fn interactive_server_with(
 
 async fn create(server: &AgentServer) -> Arc<Session> {
     server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap()
 }
 
 async fn reopen(server: &AgentServer, session_id: &str) -> Arc<Session> {
     server
-        .create_session("chat", session_id, principal())
+        .create_session("chat", session_id, principal(), None)
         .await
         .unwrap()
 }
@@ -519,10 +519,7 @@ async fn followup_queues_and_runs_in_fifo_order() {
 
     let changes = changes(data_dir.path(), &session);
     // 终态唯一在 turn:输入只留投递态,queued→accepted。
-    assert_eq!(
-        statuses(&changes, "input:r2"),
-        ["queued", "accepted"]
-    );
+    assert_eq!(statuses(&changes, "input:r2"), ["queued", "accepted"]);
     let ended = turns(&changes, "r1").last().unwrap()["endedAt"]
         .as_str()
         .unwrap()
@@ -560,7 +557,9 @@ async fn a_queued_input_has_no_turn_and_discarding_it_creates_none() {
     let first = submit(&session, "r1", "question-1").await;
     protocol.wait_started().await;
     let second = submit(&session, "r2", "question-2").await;
-    let queued = values(&changes(data_dir.path(), &session), "input:r2").pop().unwrap();
+    let queued = values(&changes(data_dir.path(), &session), "input:r2")
+        .pop()
+        .unwrap();
     assert_eq!(queued["status"], "queued");
     assert!(queued.get("turnId").is_none(), "排队投递没有 turnId");
     assert!(turns(&changes(data_dir.path(), &session), "r2").is_empty());
@@ -616,7 +615,12 @@ async fn the_start_batch_creates_the_turn_and_binds_its_input() {
         .expect("input:r2 的启动批应存在");
     let turn = start
         .iter()
-        .find(|change| change["id"].as_str().unwrap_or_default().starts_with("turn:"))
+        .find(|change| {
+            change["id"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("turn:")
+        })
         .unwrap()["value"]
         .clone();
     let bound = start
@@ -626,7 +630,12 @@ async fn the_start_batch_creates_the_turn_and_binds_its_input() {
         .clone();
     let message = start
         .iter()
-        .find(|change| change["id"].as_str().unwrap_or_default().starts_with("message:"))
+        .find(|change| {
+            change["id"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("message:")
+        })
         .unwrap()["value"]
         .clone();
     assert_eq!(turn["status"], "running");
@@ -734,8 +743,10 @@ async fn the_turn_owns_the_terminal_and_the_input_only_delivers() {
     server.close().await;
 
     let failed_dir = TempDir::new();
-    let failed_server =
-        interactive_server(failed_dir.path(), Arc::new(FakeProtocol::failing("model-auth")));
+    let failed_server = interactive_server(
+        failed_dir.path(),
+        Arc::new(FakeProtocol::failing("model-auth")),
+    );
     let failed_session = create(&failed_server).await;
     assert_eq!(
         submit(&failed_session, "r1", "question-1")
@@ -845,9 +856,12 @@ async fn messages_pagination_and_physical_identity() {
     submit(&session, "r1", "question-1").await.wait().await;
     submit(&session, "r2", "question-2").await.wait().await;
 
-    let first_page = session.messages(solaris_agent::MessageQuery {
-        limit: Some(2), ..Default::default()
-    }).unwrap();
+    let first_page = session
+        .messages(solaris_agent::MessageQuery {
+            limit: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(indices(&first_page), [1, 2]);
     assert!(first_page["nextCursor"].is_string());
     assert!(
@@ -858,9 +872,12 @@ async fn messages_pagination_and_physical_identity() {
             .all(|message| matches!(message["role"].as_str(), Some("user" | "assistant")))
     );
 
-    let second_page = session.messages(solaris_agent::MessageQuery {
-        cursor: first_page["nextCursor"].as_str().map(str::to_owned), ..Default::default()
-    }).unwrap();
+    let second_page = session
+        .messages(solaris_agent::MessageQuery {
+            cursor: first_page["nextCursor"].as_str().map(str::to_owned),
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(indices(&second_page), [3, 4]);
     assert_eq!(second_page["nextCursor"], Value::Null);
     let first_turn = first_page["messages"][0]["turnId"]
@@ -880,7 +897,13 @@ async fn messages_pagination_and_physical_identity() {
     assert_eq!(second_page["head"], first_page["head"]);
     assert_eq!(second_page["untilCommit"], first_page["untilCommit"]);
     assert_eq!(
-        session.messages(solaris_agent::MessageQuery { limit: Some(0), ..Default::default() }).unwrap_err().code,
+        session
+            .messages(solaris_agent::MessageQuery {
+                limit: Some(0),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .code,
         "invalid-input"
     );
     server.close().await;
@@ -912,10 +935,7 @@ async fn cancel_closes_the_turn_and_discards_queued_inputs() {
     assert_eq!(statuses(&changes, "stop"), ["cancelled"]);
     assert_eq!(statuses(&changes, "input:r2"), ["queued", "discarded"]);
     // 未纳入的排队输入没有 turn:丢弃只写投递态,不产生 turn 记录。
-    assert!(
-        turns(&changes, "r2").is_empty(),
-        "丢弃排队输入不产生 turn"
-    );
+    assert!(turns(&changes, "r2").is_empty(), "丢弃排队输入不产生 turn");
     let page = session.messages(Default::default()).unwrap();
     assert_eq!(
         roles(&page["messages"].as_array().cloned().unwrap_or_default()),
@@ -1234,7 +1254,7 @@ async fn generation_sessions_reject_message_reads() {
         allow_all(),
     );
     let session = server
-        .create_session("gen", &Uuid::new_v4().to_string(), principal())
+        .create_session("gen", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     assert_eq!(

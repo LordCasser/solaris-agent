@@ -190,6 +190,7 @@ async fn cancel_turn_preserves_queued_fifo_and_original_deadlines() {
             "chat",
             &session_id,
             json!({"namespace": "test", "id": "alice"}),
+            None,
         )
         .await
         .unwrap();

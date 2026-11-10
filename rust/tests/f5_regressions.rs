@@ -20,9 +20,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
     Advance, AgentServer, Authorize, CancelOptions, Decision, Delegation, Execute,
-    InteractiveChannel,
-    ModelStream, Parse, Protocol, Replay, ServerOptions, Session, ToModel, ToolDefinition,
-    WorkflowChannel, WorkflowConfiguration, WorkflowContext, define_delegation,
+    InteractiveChannel, ModelStream, Parse, Protocol, Replay, ServerOptions, Session, ToModel,
+    ToolDefinition, WorkflowChannel, WorkflowConfiguration, WorkflowContext, define_delegation,
     define_interactive_channel, define_tool, define_workflow_channel,
 };
 use uuid::Uuid;
@@ -419,7 +418,7 @@ async fn authorization_sees_the_prepared_value_it_executes() {
         vec![tool],
     );
     let session = server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let view = session.submit("r1", "go").unwrap().wait().await;
@@ -491,13 +490,14 @@ async fn stop_during_tool_authorization_neither_executes_nor_double_pairs() {
         vec![tool],
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "go").unwrap();
     wait_for("authorization window", || gate.load(Ordering::SeqCst));
     let cancelling = Arc::clone(&session);
-    let cancel_task = tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
+    let cancel_task =
+        tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
     let view = submission.wait().await;
     let _ = tokio::time::timeout(Duration::from_secs(10), cancel_task).await;
 
@@ -573,13 +573,14 @@ async fn late_end_after_stop_is_closed_and_keeps_the_wire_pairable() {
         vec![probe],
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let first = session.submit("r1", "go").unwrap();
     wait_for("end authorization window", || gate.load(Ordering::SeqCst));
     let cancelling = Arc::clone(&session);
-    let cancel_task = tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
+    let cancel_task =
+        tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
     let first_view = first.wait().await;
     let _ = tokio::time::timeout(Duration::from_secs(10), cancel_task).await;
 
@@ -675,7 +676,7 @@ async fn stranded_running_call_under_a_closed_turn_is_swept_before_reuse() {
         Vec::new(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let view = session.submit("r2", "again").unwrap().wait().await;
@@ -746,7 +747,7 @@ async fn create_in_the_stop_window_makes_no_child_and_the_session_reopens() {
         Vec::new(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let first = session.submit("r1", "go").unwrap();
@@ -754,7 +755,8 @@ async fn create_in_the_stop_window_makes_no_child_and_the_session_reopens() {
         gate.load(Ordering::SeqCst)
     });
     let cancelling = Arc::clone(&session);
-    let cancel_task = tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
+    let cancel_task =
+        tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
     assert_eq!(first.wait().await, json!({"status": "cancelled"}));
     let _ = tokio::time::timeout(Duration::from_secs(10), cancel_task).await;
 
@@ -794,7 +796,7 @@ async fn create_in_the_stop_window_makes_no_child_and_the_session_reopens() {
         Vec::new(),
     );
     let session = reopened
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -874,13 +876,14 @@ async fn late_end_cannot_overwrite_a_cancelled_investigation() {
         Vec::new(),
     );
     let session = server
-        .create_session("flow", &session_id, principal())
+        .create_session("flow", &session_id, principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "start").unwrap();
     wait_for("end authorization window", || gate.load(Ordering::SeqCst));
     let cancelling = Arc::clone(&session);
-    let cancel_task = tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
+    let cancel_task =
+        tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
     let view = submission.wait().await;
     let _ = tokio::time::timeout(Duration::from_secs(10), cancel_task).await;
 
@@ -947,7 +950,7 @@ async fn late_end_keeps_a_cancelled_child_cancelled() {
         });
         let server = interactive_server(data_dir.path(), channel, authorize, protocol, Vec::new());
         let session = server
-            .create_session("chat", &session_id, principal())
+            .create_session("chat", &session_id, principal(), None)
             .await
             .unwrap();
         let submission = session.submit("r1", "go").unwrap();
@@ -955,7 +958,8 @@ async fn late_end_keeps_a_cancelled_child_cancelled() {
             gate.load(Ordering::SeqCst)
         });
         let cancelling = Arc::clone(&session);
-        let cancel_task = tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
+        let cancel_task =
+            tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
         let view = submission.wait().await;
         let _ = tokio::time::timeout(Duration::from_secs(10), cancel_task).await;
         assert_eq!(view, json!({"status": "cancelled"}));
@@ -1005,7 +1009,7 @@ async fn oversized_arguments_persist_once_as_artifacts() {
     );
     let session_id = Uuid::new_v4().to_string();
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1070,7 +1074,7 @@ async fn arguments_beyond_the_dispatch_bound_are_rejected_before_execution() {
     );
     let session_id = Uuid::new_v4().to_string();
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1155,7 +1159,7 @@ async fn read_artifact_authorizes_with_producer_sources_and_fails_on_unreadable_
     );
     let session_id = Uuid::new_v4().to_string();
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1166,9 +1170,7 @@ async fn read_artifact_authorizes_with_producer_sources_and_fails_on_unreadable_
     let accesses = accesses.lock().unwrap().clone();
     let index = accesses
         .iter()
-        .position(|access| {
-            access["action"] == "read" && access["tool"]["name"] == "read_artifact"
-        })
+        .position(|access| access["action"] == "read" && access["tool"]["name"] == "read_artifact")
         .expect("read_artifact 以 read 授权");
     let read_access = &accesses[index];
     assert!(
@@ -1296,7 +1298,7 @@ async fn read_artifact_refuses_another_conversations_artifact() {
     let tool = named_tool("leak", execute, json!({"type": "object"}));
     let server = interactive_server(data_dir.path(), channel, allow_all(), protocol, vec![tool]);
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1351,7 +1353,7 @@ async fn save_after_revocation_fails() {
         Vec::new(),
     );
     let session = server
-        .create_session("flow", &Uuid::new_v4().to_string(), principal())
+        .create_session("flow", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1398,7 +1400,7 @@ async fn finish_after_revocation_fails() {
         Vec::new(),
     );
     let session = server
-        .create_session("flow", &Uuid::new_v4().to_string(), principal())
+        .create_session("flow", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1453,7 +1455,7 @@ async fn crash_between_attempt_and_cache_keeps_the_original_answer() {
     );
     let session_id = Uuid::new_v4().to_string();
     let session = server
-        .create_session(channel_name, &session_id, principal())
+        .create_session(channel_name, &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1485,7 +1487,7 @@ async fn crash_between_attempt_and_cache_keeps_the_original_answer() {
         Vec::new(),
     );
     let restored = reopened
-        .create_session(channel_name, &session_id, principal())
+        .create_session(channel_name, &session_id, principal(), None)
         .await
         .unwrap();
     reopened.recover().unwrap();
@@ -1523,7 +1525,7 @@ async fn amplified_inline_projection_carries_a_readable_reference() {
     );
     let session_id = Uuid::new_v4().to_string();
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     session.submit("r1", "go").unwrap().wait().await;
@@ -1611,7 +1613,7 @@ async fn end_candidate_is_saved_as_evidence_and_readable() {
         Vec::new(),
     );
     let session = server
-        .create_session(channel_name, &session_id, principal())
+        .create_session(channel_name, &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1647,7 +1649,7 @@ async fn call_error_object_carries_a_message() {
     );
     let session_id = Uuid::new_v4().to_string();
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     session.submit("r1", "go").unwrap().wait().await;
@@ -1684,7 +1686,7 @@ async fn investigation_model_call_ceiling_ends_the_loop() {
         Vec::new(),
     );
     let session = server
-        .create_session("flow", &Uuid::new_v4().to_string(), principal())
+        .create_session("flow", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1723,7 +1725,7 @@ async fn investigation_tool_budget_rejects_the_batch() {
         vec![probe],
     );
     let session = server
-        .create_session("flow", &Uuid::new_v4().to_string(), principal())
+        .create_session("flow", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     assert_eq!(

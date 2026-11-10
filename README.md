@@ -87,7 +87,7 @@ S6 已完成三语言普通工具批的显式有界并行：interactive、workfl
 
 当前重写按逐项合同推进，状态与证据见[实现矩阵](docs/implementation-matrix.md)。重写前的 TypeScript 基线 `9253eaf` 曾通过持久生成、workflow、interactive、loop 与 W-05 压缩共 179 项测试；这是旧实现的验收记录。BigModel 真实 BYOK 联调也只留有 TypeScript 历史证据，不能代替当前三语言的实际 provider 联调。
 
-先读 [产品需求 PRD](docs/prd/README.md) 和 [MVP 实施计划](docs/prd/delivery-plan.md)：当前三个 MVP 覆盖持久单次生成、工具 workflow 和交互对话；固定间隔 loop 作为后续独立特性已实现，不新增第四个 MVP。各阶段按 [OpenSpec](openspec/README.md) 组织提案、规格、设计与任务。[本地开发与验证](docs/development.md) 说明当前入口、配置、测试和未验收项。
+先读 [产品需求 PRD](docs/prd/README.md)。需求按 channel 要解决的问题写：持久单次生成、工具 workflow、连续对话，以及已经实现的固定间隔 loop。三个 MVP 只是当时的实施顺序，交付记录和仍未做的项在 [delivery-plan](docs/prd/delivery-plan.md)。各能力的合同在 [OpenSpec](openspec/README.md)。[本地开发与验证](docs/development.md) 说明当前入口、配置、测试和未验收项。
 
 [Solaris Agent 架构设计](docs/design/README.md) 说明目标技术合同：单进程云端服务、四类通用 channel、JSONL session 和受控对话委派。main 只维护可复用的 agent core；告警、威胁狩猎、NL2SQL 等领域应用作为独立消费者依赖 SDK，可放在独立仓库或 workspace 包中。分支及 worktree 只用于开发隔离，不作为核心更新的分发方式。业务数据源、专用依赖、前端和配置由各应用自行装配，不属于 core 路线。文档中的领域场景只作应用侧示例，不构成 core 待交付目标。feedback 数据结构、API 约定及其他未确认事项列为 P4 暂缓；文档不承诺依赖 Pi 运行时或库。
 

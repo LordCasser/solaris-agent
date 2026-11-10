@@ -52,13 +52,7 @@ pub(super) fn authorize_preview(
     material.authorize_model(model)?;
     let index = timeline::checked_timeline(physical);
     let selected = request_material(
-        session,
-        physical,
-        order,
-        commit_seq,
-        reference,
-        &index,
-        material,
+        session, physical, order, commit_seq, reference, &index, material,
     )?;
     if let Some((view, items)) = &selected {
         material.authorize(view, items)?;
@@ -213,7 +207,9 @@ pub(super) fn request_material(
             } else {
                 selected.clone()
             };
-            if body != json!({"references":references,"messages":summary_material(&summary_messages)?}) {
+            if body
+                != json!({"references":references,"messages":summary_material(&summary_messages)?})
+            {
                 return Err(corrupt());
             }
             selected

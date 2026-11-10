@@ -549,8 +549,8 @@ dist/sdk四个归档的 **105** 个源码文件逐字节匹配最终工作区（
 
 | 项 | 条款出处 | 状态 |
 |---|---|---|
-| 会话管理面 open/metadata/list/delete | session-service 四条 Requirement(创建打开恢复各自明确/Session metadata 原子创建与读取/授权的 Session 列举/仅删除静止 Session) | Python 实现在途,TS/Rust 随后 |
-| 实现指纹与显式 rebind | session-service「Session 实现依赖和显式重绑定」 | 待 Python 先行 |
+| 会话管理面 open/metadata/list/delete | session-service 四条 Requirement(创建打开恢复各自明确/Session metadata 原子创建与读取/授权的 Session 列举/仅删除静止 Session) | ✅ 三语言交付(各 12 项 Scenario 测试,父代终验全量绿) |
+| 实现指纹与显式 rebind | session-service「Session 实现依赖和显式重绑定」 | ✅ 三语言交付(各 10 项 Scenario 测试,availableHash 输入集一致;动作词表已扩 delete/configure) |
 | MCP 装配 | tool-conversations 两条 Requirement;语言 spec 自认 | 实现或正式降级,二选一交用户 |
 
 审计坐实(条款判定源自 sol 逐 Requirement 审计,实现任务派发时逐项先验原文):

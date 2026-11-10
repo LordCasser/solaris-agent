@@ -17,6 +17,8 @@ errors 区分 SDK 内部可处理的服务错误与对调用方稳定的公开�
 - 授权与停止:`forbidden`(403)、`authorization-unavailable`(503)、`nothing-to-cancel`(409)
 - 状态与并发:`input-limit`(409)、`session-closed`(503)、`volume-already-open`(409,`details={constraint:'storage-owner'}`)
 - 分支操作(F9-2;TS 没有独立的 code 注册表,status 由抛出处的 `ServiceError` 携带,与既有 `invalid-limit`/`invalid-cursor` 同形态):`rewind-busy`(409,忙时拒绝且不隐式取消)、`rewind-id-conflict`(409,同 operationId 不同参)、`stale-branch`(409,`expectedHead` 整对已不匹配)、`rewind-point-not-found`(404)、`invalid-branch-id`/`invalid-head`(400)——加上既有的 `unsupported-capability`(400,按 channel kind)与 `invalid-request-id`(400,坏 operationId)
+- 会话管理面(close-contract-gaps B;同上形态):`invalid-metadata`(400,create 的显式非 object metadata,持久化前拒绝)、`session-not-found`(404,open/delete 只作用于已存在对象)、`session-busy`(409,delete 忙时拒绝且不隐式取消)
+- 实现绑定(close-contract-gaps C):`implementation-incompatible`(409,恢复入口在绑定指纹与部署标识漂移时拒绝续行——settle 段照常收尾,门只拦续行;rebind 接受新部署后解除)、`implementation-mismatch`(409,rebind 请求的 `implementationHash` 与当前部署标识不符,不误接纳并发更新);`configure` 动作(仅 rebind,以 session 绑定 principal 裁决)的拒绝/不明沿既有 forbidden/authorization-unavailable 形态
 - 存储:`corrupt-session`(503)、`storage-failed`(503)、`invalid-credential`(503)、`record-too-large`(413)
 - 声明与装配(400):`invalid-*` 系列(含 F3 新增的 `invalid-limits`)、`unknown-provider`、`unknown-channel`(404)
 

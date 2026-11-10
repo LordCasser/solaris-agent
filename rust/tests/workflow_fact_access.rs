@@ -318,7 +318,7 @@ async fn a_call_of_another_input_is_not_addressable_and_never_authorized() {
         record_into(&accesses),
     );
     let created = first
-        .create_session("flow", &session_id, principal())
+        .create_session("flow", &session_id, principal(), None)
         .await
         .unwrap();
     let _submission = created.submit("r1", "{}").unwrap();
@@ -361,7 +361,7 @@ async fn a_call_of_another_input_is_not_addressable_and_never_authorized() {
         record_into(&accesses),
     );
     let restored = reopened
-        .create_session("flow", &session_id, principal())
+        .create_session("flow", &session_id, principal(), None)
         .await
         .unwrap();
     // 检查点是恢复锚:被打断的输入不判失败,从最后 revision 重入 advance。
@@ -528,7 +528,7 @@ async fn an_own_call_reads_with_the_producing_tool_and_its_declared_sources() {
     })
     .unwrap();
     let session = server
-        .create_session("flow", &Uuid::new_v4().to_string(), principal())
+        .create_session("flow", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -667,7 +667,7 @@ async fn a_denied_read_keeps_the_fact_and_evidence_unreadable() {
     })
     .unwrap();
     let session = server
-        .create_session("flow", &Uuid::new_v4().to_string(), principal())
+        .create_session("flow", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -687,7 +687,11 @@ async fn a_denied_read_keeps_the_fact_and_evidence_unreadable() {
         // (design-f12 D4),两轮共 1+1+2+2=6 次。
         assert_eq!(history_reads.len(), 6);
         let denied_fact_reads = denied_fact_reads.lock().unwrap();
-        assert_eq!(denied_fact_reads.len(), 2, "两个 facts API 各自询问一次被拒的 read");
+        assert_eq!(
+            denied_fact_reads.len(),
+            2,
+            "两个 facts API 各自询问一次被拒的 read"
+        );
         for access in denied_fact_reads.iter() {
             assert_eq!(access["tool"]["name"], "fetch", "拒绝问询仍指向产出工具");
             assert_eq!(

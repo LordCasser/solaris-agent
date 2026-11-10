@@ -300,7 +300,9 @@ mod tests {
         );
         observation::lock(&current).active = true;
         assert_eq!(
-            capture_runtime(&state, &fixed.records, &fixed.order, &[]).unwrap().active_requests,
+            capture_runtime(&state, &fixed.records, &fixed.order, &[])
+                .unwrap()
+                .active_requests,
             ["a".to_owned()].into_iter().collect()
         );
         // The authoritative terminal wins over the legacy pending form, even
@@ -358,6 +360,7 @@ mod tests {
                     "gen",
                     &uuid::Uuid::new_v4().to_string(),
                     json!({"namespace":"test","id":"alice"}),
+                    None,
                 )
                 .await
                 .unwrap();

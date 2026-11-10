@@ -112,7 +112,7 @@ async fn real_server_and_session_assembly_preserve_the_arc_and_never_evaluate_pr
             let before = Arc::strong_count(&progress);
             let id = uuid::Uuid::new_v4().to_string();
             let session = server
-                .create_session(name, &id, json!({"namespace":"test","id":"owner"}))
+                .create_session(name, &id, json!({"namespace":"test","id":"owner"}), None)
                 .await
                 .unwrap();
             // Session retains both its channel and its frozen Channel::flow projection.
@@ -121,7 +121,7 @@ async fn real_server_and_session_assembly_preserve_the_arc_and_never_evaluate_pr
                 before + 2 * usize::from(present)
             );
             let hot = server
-                .create_session(name, &id, json!({"namespace":"test","id":"owner"}))
+                .create_session(name, &id, json!({"namespace":"test","id":"owner"}), None)
                 .await
                 .unwrap();
             assert!(Arc::ptr_eq(&session, &hot));

@@ -275,7 +275,7 @@ fn server(
 
 async fn open(server: &AgentServer, kind: &str, id: &str) -> Arc<Session> {
     server
-        .create_session(kind, id, json!({"namespace": "test", "id": "alice"}))
+        .create_session(kind, id, json!({"namespace": "test", "id": "alice"}), None)
         .await
         .unwrap()
 }
@@ -1175,8 +1175,13 @@ async fn a_real_journal_batch_rejection_leaves_no_partial_compaction_start() {
             frozen = Some(value);
         }
     }
-    let marker = serde_json::to_vec(frozen.expect("the r2 freeze is on disk")).unwrap().len();
-    assert!(marker < 1024 * 1024, "the source freeze still fits one Journal row");
+    let marker = serde_json::to_vec(frozen.expect("the r2 freeze is on disk"))
+        .unwrap()
+        .len();
+    assert!(
+        marker < 1024 * 1024,
+        "the source freeze still fits one Journal row"
+    );
     assert!(
         marker + answer.len() > 1024 * 1024,
         "the start batch repeats the answer blocks, so it exceeds the row cap"

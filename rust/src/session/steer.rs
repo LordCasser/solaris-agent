@@ -191,7 +191,9 @@ pub(super) fn stage_fallback(
         {
             continue;
         }
-        let Some(id) = input["requestId"].as_str() else { continue };
+        let Some(id) = input["requestId"].as_str() else {
+            continue;
+        };
         if Some(id) == keep || changes.iter().any(|change| change["id"] == input_id(id)) {
             continue;
         }

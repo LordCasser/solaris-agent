@@ -147,7 +147,12 @@ impl Fixture {
     }
     async fn open(&self, server: &AgentServer) -> Arc<Session> {
         server
-            .create_session("chat", &self.id, json!({"namespace":"test","id":"owner"}))
+            .create_session(
+                "chat",
+                &self.id,
+                json!({"namespace":"test","id":"owner"}),
+                None,
+            )
             .await
             .unwrap()
     }
@@ -204,13 +209,21 @@ impl Fixture {
                 change["id"].as_str().unwrap().starts_with("request:")
                     && change["value"]["owner"]["submissionId"] == "r1"
             })
-            .map(|change| (change["id"].as_str().unwrap().to_owned(), change["value"].clone()))
+            .map(|change| {
+                (
+                    change["id"].as_str().unwrap().to_owned(),
+                    change["value"].clone(),
+                )
+            })
             .collect::<Vec<_>>();
         let canonical_results = original_r1_requests
             .iter()
             .filter_map(|(id, request)| {
                 request.get("result").map(|result| {
-                    (id.strip_prefix("request:").unwrap().to_owned(), result.clone())
+                    (
+                        id.strip_prefix("request:").unwrap().to_owned(),
+                        result.clone(),
+                    )
                 })
             })
             .collect::<BTreeMap<_, _>>();
@@ -241,7 +254,8 @@ impl Fixture {
                         if message["role"] != "assistant" {
                             continue;
                         }
-                        if let Some(reference) = message["responseRef"].as_str().map(str::to_owned) {
+                        if let Some(reference) = message["responseRef"].as_str().map(str::to_owned)
+                        {
                             let result = canonical_results
                                 .get(&reference)
                                 .expect("nested referenced canonical r1 result");
@@ -252,7 +266,10 @@ impl Fixture {
                             object.remove("content");
                             object.remove("blocks");
                             frozen_tool_requests.insert(id.to_owned());
-                        } else if message["toolCalls"].as_array().is_some_and(|calls| !calls.is_empty()) {
+                        } else if message["toolCalls"]
+                            .as_array()
+                            .is_some_and(|calls| !calls.is_empty())
+                        {
                             message["blocks"] = json!([]);
                             frozen_tool_requests.insert(id.to_owned());
                         }
@@ -269,7 +286,12 @@ impl Fixture {
                 change["id"].as_str().unwrap().starts_with("request:")
                     && change["value"]["owner"]["submissionId"] == "r1"
             })
-            .map(|change| (change["id"].as_str().unwrap().to_owned(), change["value"].clone()))
+            .map(|change| {
+                (
+                    change["id"].as_str().unwrap().to_owned(),
+                    change["value"].clone(),
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(after_r1_requests.len(), original_r1_requests.len());
         for ((before_id, before), (after_id, after)) in
@@ -292,12 +314,18 @@ impl Fixture {
                         let object = message.as_object_mut().unwrap();
                         object.remove("content");
                         object.remove("blocks");
-                    } else if message["toolCalls"].as_array().is_some_and(|calls| !calls.is_empty()) {
+                    } else if message["toolCalls"]
+                        .as_array()
+                        .is_some_and(|calls| !calls.is_empty())
+                    {
                         message["blocks"] = json!([]);
                     }
                 }
             }
-            assert_eq!(&expected, after, "only referenced metadata and legacy blocks change");
+            assert_eq!(
+                &expected, after,
+                "only referenced metadata and legacy blocks change"
+            );
             assert_eq!(before["contextBudget"], after["contextBudget"]);
             assert_eq!(after["contextBudget"]["contextTokens"], 6000);
             assert_eq!(after["contextBudget"]["reservedOutputTokens"], 200);

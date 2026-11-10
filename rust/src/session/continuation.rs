@@ -105,10 +105,7 @@ pub(super) fn continue_workflow(
         .filter(|id| id.starts_with(INPUT_PREFIX))
         .find_map(|id| snapshot.records.get(id))
         .ok_or_else(corrupt)?;
-    let source_id = source["requestId"]
-        .as_str()
-        .ok_or_else(corrupt)?
-        .to_owned();
+    let source_id = source["requestId"].as_str().ok_or_else(corrupt)?.to_owned();
     let record = json!({
         "requestId": request_id,
         "content": source["content"],

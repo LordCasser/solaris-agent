@@ -55,7 +55,7 @@ function change(value: LoopRecord): Change {
 }
 
 /** Whether one schedule state admits no timer: running, stopped or blocked. */
-function holdsNoWait(record: LoopRecord): boolean {
+export function holdsNoWait(record: LoopRecord): boolean {
   return Boolean(record.stoppedAt) || Boolean(record.blocked) || record.active !== null;
 }
 

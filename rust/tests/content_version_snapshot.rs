@@ -137,7 +137,7 @@ async fn all_kinds_freeze_original_version_across_hot_and_redeployed_cold_opens(
         ("loop", "loop"),
     ] {
         let first = owner
-            .create_session(name, &id, principal.clone())
+            .create_session(name, &id, principal.clone(), None)
             .await
             .unwrap();
         let (bytes, row) = saved(dir.path(), name, &id);
@@ -155,7 +155,7 @@ async fn all_kinds_freeze_original_version_across_hot_and_redeployed_cold_opens(
             );
         }
         let hot = owner
-            .create_session(name, &id, principal.clone())
+            .create_session(name, &id, principal.clone(), None)
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&first, &hot));
@@ -166,13 +166,13 @@ async fn all_kinds_freeze_original_version_across_hot_and_redeployed_cold_opens(
     let owner = server(dir.path(), "deployed-B.02", "new-source");
     for (name, bytes) in originals {
         owner
-            .create_session(name, &id, principal.clone())
+            .create_session(name, &id, principal.clone(), None)
             .await
             .unwrap();
         assert_eq!(saved(dir.path(), name, &id).0, bytes);
         let fresh = uuid::Uuid::new_v4().to_string();
         owner
-            .create_session(name, &fresh, principal.clone())
+            .create_session(name, &fresh, principal.clone(), None)
             .await
             .unwrap();
         assert_eq!(
@@ -191,7 +191,7 @@ async fn legacy_missing_versions_are_not_backfilled_for_any_kind() {
     let owner = server(dir.path(), "old", "source");
     for name in ["gen", "chat", "flow", "loop"] {
         owner
-            .create_session(name, &id, principal.clone())
+            .create_session(name, &id, principal.clone(), None)
             .await
             .unwrap();
     }
@@ -215,7 +215,7 @@ async fn legacy_missing_versions_are_not_backfilled_for_any_kind() {
     let owner = server(dir.path(), "new", "changed");
     for (name, bytes) in originals {
         owner
-            .create_session(name, &id, principal.clone())
+            .create_session(name, &id, principal.clone(), None)
             .await
             .unwrap();
         let (after, row) = saved(dir.path(), name, &id);
@@ -235,7 +235,7 @@ async fn rejected_initial_batch_adopts_nothing_and_retry_commits_version_identit
     let owner = server(dir.path(), "rejected-A", &"x".repeat(1024 * 1024));
     for _ in 0..2 {
         let error = owner
-            .create_session("chat", &id, principal.clone())
+            .create_session("chat", &id, principal.clone(), None)
             .await
             .err()
             .unwrap();
@@ -251,7 +251,7 @@ async fn rejected_initial_batch_adopts_nothing_and_retry_commits_version_identit
     owner.close().await;
     let owner = server(dir.path(), "retry-B", "small");
     owner
-        .create_session("chat", &id, principal.clone())
+        .create_session("chat", &id, principal.clone(), None)
         .await
         .unwrap();
     let (_, row) = saved(dir.path(), "chat", &id);

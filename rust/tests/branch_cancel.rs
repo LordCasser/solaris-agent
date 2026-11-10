@@ -109,6 +109,7 @@ async fn open(owner: &AgentServer, channel: &str) -> Arc<Session> {
             channel,
             &uuid::Uuid::new_v4().to_string(),
             json!({"namespace": "test", "id": "alice"}),
+            None,
         )
         .await
         .unwrap()

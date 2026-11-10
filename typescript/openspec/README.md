@@ -16,7 +16,7 @@
 
 ## 范围边界
 
-重写后的包是进程内 SDK:HTTP/SSE 交付、认证、观察流与部署归使用方,`typescript/` 无 http/skill/adapters 目录,也没有 MCP 子路径或 optional peer 依赖,本目录不为它们规定实现约束。根合同已规定而当前尚未实现的能力(configuration 选择器与 skills、context 预算查询、session metadata 与删除、channel rebind 与实现身份 hash、rewind/safePoints/continuation 与分支读路径、watch/activity/usage 的 session 接线、冻结请求的执行归属 `purpose`/`owner`、压缩触发与采用提交)没有 TypeScript 实现落点,因此不在语言层规格登记;缺口与逐语言状态见[实现矩阵](../../docs/implementation-matrix.md)与根 [OpenSpec 入口](../../openspec/README.md),语言层规格通过不代表共同能力已交付。
+重写后的包是进程内 SDK:HTTP/SSE 交付、认证、观察流与部署归使用方,`typescript/` 无 http/skill/adapters 目录,也没有 MCP 子路径或 optional peer 依赖,本目录不为它们规定实现约束。根合同已规定而当前尚未实现的能力(configuration 选择器与 skills、context 预算查询、rewind/safePoints/continuation 与分支读路径的根合同登记状态、watch/activity/usage 的 session 接线、冻结请求的执行归属 `purpose`/`owner`、压缩触发与采用提交)没有 TypeScript 实现落点,因此不在语言层规格登记;channel rebind 与实现身份 hash 已随 close-contract-gaps C 落地(见[语言包 README](../README.md) 与 [server](../src/server/README.md)),根合同尚未规定的能力不得视为已交付。缺口与逐语言状态见[实现矩阵](../../docs/implementation-matrix.md)与根 [OpenSpec 入口](../../openspec/README.md),语言层规格通过不代表共同能力已交付。
 
 模块职责、文件清单与开发细节见[语言包 README](../README.md)和[源码入口](../src/README.md);行为依据见[多语言 SDK 边界](../../openspec/specs/multilanguage-sdk/spec.md)与[会话服务](../../openspec/specs/session-service/spec.md)。
 

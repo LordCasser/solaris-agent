@@ -102,7 +102,7 @@ async fn run_case(result: Value, expected: Option<Value>) {
     let owner = server(directory.path(), protocol.clone());
     let principal = json!({"namespace":"test","id":"alice"});
     let session = owner
-        .create_session("blocks", ID, principal.clone())
+        .create_session("blocks", ID, principal.clone(), None)
         .await
         .unwrap();
     let submission = session.submit("input", "question").unwrap();
@@ -145,7 +145,7 @@ async fn run_case(result: Value, expected: Option<Value>) {
     owner.close().await;
     let reopened_owner = server(directory.path(), protocol.clone());
     let reopened = reopened_owner
-        .create_session("blocks", ID, principal)
+        .create_session("blocks", ID, principal, None)
         .await
         .unwrap();
     reopened.view().unwrap();

@@ -188,7 +188,10 @@ pub(super) fn visible_bindings(
     let session = record(records, "session")?;
     let selected_input = loop_input(records, order, text(session, "kind")?)?;
     let mut bindings: BTreeMap<String, TurnBinding> = BTreeMap::new();
-    for (_, request) in records.iter().filter(|(key, _)| key.starts_with("request:")) {
+    for (_, request) in records
+        .iter()
+        .filter(|(key, _)| key.starts_with("request:"))
+    {
         let owner = request.get("owner").ok_or_else(corrupt)?;
         let submission = text(owner, "submissionId")?;
         let conversation_key = optional_text(owner, "conversationKey")?;
@@ -1159,7 +1162,10 @@ mod tests {
         assert_eq!(snapshot.view(None)["conversations"][0]["activity"], "model");
         snapshot.runtime.active_requests.clear();
         snapshot.runtime.active_tool_calls.clear();
-        assert_eq!(snapshot.view(None)["conversations"][0]["activity"], "waiting");
+        assert_eq!(
+            snapshot.view(None)["conversations"][0]["activity"],
+            "waiting"
+        );
     }
 
     #[test]
@@ -1273,7 +1279,10 @@ mod tests {
         );
         assert!(partials[1].get("owner").is_none());
         assert_eq!(partials[1]["requestRef"], "new");
-        assert_eq!(partials[1]["blocks"], json!([{"kind":"text","text":"preview"}]));
+        assert_eq!(
+            partials[1]["blocks"],
+            json!([{"kind":"text","text":"preview"}])
+        );
         for (key, field, invalid) in [
             ("request:new", "summaryFor", json!("missing")),
             ("request:new", "summaryFor", json!("new")),

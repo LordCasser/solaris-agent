@@ -227,7 +227,7 @@ fn server(
 }
 async fn open(owner: &AgentServer, kind: &str, id: &str) -> Arc<Session> {
     owner
-        .create_session(kind, id, json!({"namespace":"test","id":"alice"}))
+        .create_session(kind, id, json!({"namespace":"test","id":"alice"}), None)
         .await
         .unwrap()
 }
@@ -602,7 +602,7 @@ async fn corrupt_request_full_owner_and_summary_axes_are_checked_without_attempt
         let before = bytes(dir.path(), "gen", &id);
         let owner = server(dir.path(), "gen", 20000, &script, &policy, false);
         let opened = owner
-            .create_session("gen", &id, json!({"namespace":"test","id":"alice"}))
+            .create_session("gen", &id, json!({"namespace":"test","id":"alice"}), None)
             .await;
         let (owner, cold) = if fault == "ref" {
             let failure = opened
@@ -613,7 +613,8 @@ async fn corrupt_request_full_owner_and_summary_axes_are_checked_without_attempt
                 ("corrupt-session", 503)
             );
             assert_eq!(
-                bytes(dir.path(), "gen", &id), before,
+                bytes(dir.path(), "gen", &id),
+                before,
                 "no truncation for {fault}"
             );
             owner.close().await;
@@ -623,7 +624,10 @@ async fn corrupt_request_full_owner_and_summary_axes_are_checked_without_attempt
             // attempt reference. Restore its body from this actual response,
             // preserving the corrupt request metadata for the context reader.
             mutate(
-                dir.path(), "gen", &id, &format!("request:{reference}"),
+                dir.path(),
+                "gen",
+                &id,
+                &format!("request:{reference}"),
                 |request| {
                     assert!(request.get("resultBody").is_none());
                     request.as_object_mut().unwrap().remove("result");
@@ -668,7 +672,11 @@ async fn corrupt_request_full_owner_and_summary_axes_are_checked_without_attempt
         policy.mode.store(0, Ordering::SeqCst);
         error(&cold, &reference, "corrupt-session", 503);
         metadata(&policy);
-        assert_eq!(bytes(dir.path(), "gen", &id), before, "query writes for {fault}");
+        assert_eq!(
+            bytes(dir.path(), "gen", &id),
+            before,
+            "query writes for {fault}"
+        );
         assert_eq!(rows(dir.path(), "gen", &id).last().unwrap()["seq"], seq);
         owner.close().await;
     }

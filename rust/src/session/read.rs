@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::Session;
-use super::history::{decode_cursor_value, encode_cursor_value, HistorySnapshot, MessageQuery};
+use super::history::{HistorySnapshot, MessageQuery, decode_cursor_value, encode_cursor_value};
 use super::state::{
     CALL_PREFIX, CHILD_PREFIX, FINISHED, INBOX_PREFIX, INPUT_PREFIX, OPEN_TURNS, SessionState,
     TURN_PREFIX,
@@ -96,12 +96,13 @@ impl Session {
         };
 
         let state = self.lock();
-        let snapshot = HistorySnapshot::capture(&state, &query)
-            .map_err(|error| match (&cursor, error.status) {
+        let snapshot = HistorySnapshot::capture(&state, &query).map_err(|error| {
+            match (&cursor, error.status) {
                 // 绑定值来自游标:它们不成立就是游标坏了,不是调用方参数问题。
                 (Some(_), 400) => invalid_cursor(),
                 _ => error,
-            })?;
+            }
+        })?;
         let points = points_on_path(&snapshot.records)?;
         drop(state);
 
@@ -391,7 +392,10 @@ mod tests {
                 "pending model attempt under an open turn",
                 [
                     included("r1", "accepted", "running").as_slice(),
-                    &[change("attempt:a1:1", json!({"number": 1, "status": "pending"}))],
+                    &[change(
+                        "attempt:a1:1",
+                        json!({"number": 1, "status": "pending"}),
+                    )],
                 ]
                 .concat(),
                 OpenWork {
@@ -526,14 +530,18 @@ mod tests {
             unpaired_calls: 1,
             ..own
         };
-        let accepted = || owning(OpenWork {
-            unsettled_inputs: 1,
-            ..Default::default()
-        });
-        let queued = || owning(OpenWork {
-            queued_inputs: 1,
-            ..Default::default()
-        });
+        let accepted = || {
+            owning(OpenWork {
+                unsettled_inputs: 1,
+                ..Default::default()
+            })
+        };
+        let queued = || {
+            owning(OpenWork {
+                queued_inputs: 1,
+                ..Default::default()
+            })
+        };
         let cases: Vec<(&str, Vec<Value>, OpenWork)> = vec![
             (
                 "orphan under a completed input",

@@ -212,7 +212,12 @@ async fn imported_artifact_readers_keep_the_original_producer_authority() {
         let owner = server(directory.path(), Arc::clone(&script), policy.authorize());
         let session = tokio::time::timeout(
             WAIT,
-            owner.create_session("chat", &id, json!({"namespace": "test", "id": "alice"})),
+            owner.create_session(
+                "chat",
+                &id,
+                json!({"namespace": "test", "id": "alice"}),
+                None,
+            ),
         )
         .await
         .unwrap()

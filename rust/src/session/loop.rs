@@ -40,7 +40,15 @@ pub(crate) fn stage_first(
     }
     let at = now();
     let flow = flow_declaration(channel)?;
-    let record = round_record(admitted_seq, channel, request_id, content, &at, "external", 1);
+    let record = round_record(
+        admitted_seq,
+        channel,
+        request_id,
+        content,
+        &at,
+        "external",
+        1,
+    );
     let first = schedule::first_record(&at, interval(channel), request_id);
     Ok((
         admission_batch(record.clone(), &flow, initial(&flow, content)?, first)?,

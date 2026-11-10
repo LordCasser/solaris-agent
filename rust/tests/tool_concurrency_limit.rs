@@ -195,7 +195,7 @@ async fn reopening_uses_the_limit_frozen_by_the_original_session_snapshot() {
     let session_id = Uuid::new_v4().to_string();
     let first = server(directory.path(), Some(5));
     let session = first
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -207,7 +207,7 @@ async fn reopening_uses_the_limit_frozen_by_the_original_session_snapshot() {
 
     let second = server(directory.path(), Some(2));
     let reopened = second
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(

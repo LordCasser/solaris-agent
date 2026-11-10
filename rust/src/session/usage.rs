@@ -135,6 +135,7 @@ mod tests {
                 "gen",
                 &uuid::Uuid::new_v4().to_string(),
                 json!({"namespace":"test", "id":"alice", "display":"original"}),
+                None,
             )
             .await
             .unwrap();
@@ -305,7 +306,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let (server, _) = open(directory.path(), Arc::new(|_| Decision::Allow)).await;
             let session = server
-                .create_session("gen", &uuid::Uuid::new_v4().to_string(), principal)
+                .create_session("gen", &uuid::Uuid::new_v4().to_string(), principal, None)
                 .await
                 .unwrap();
             let before = bytes(&session);

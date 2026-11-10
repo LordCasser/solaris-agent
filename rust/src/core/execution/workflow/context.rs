@@ -130,7 +130,11 @@ impl WorkflowContext {
     /// 成功不能再推进流程。
     pub fn save(&self, value: Value) -> Result<()> {
         self.admissible()?;
-        if self.session.flow().is_some_and(|flow| flow.progress.is_some()) {
+        if self
+            .session
+            .flow()
+            .is_some_and(|flow| flow.progress.is_some())
+        {
             let at = now();
             let (version, prospective) = {
                 let _gate = self.phase_gate()?;

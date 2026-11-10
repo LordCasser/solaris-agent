@@ -75,6 +75,8 @@ test('a second turn reuses the committed main-conversation history', async t => 
   const { dataDir, session } = start(t, protocol);
   assert.deepEqual(await (await session.submit('r1', 'hello')).wait(), { status: 'completed', output: 'answer:hello' });
   assert.deepEqual(await (await session.submit('r2', 'again')).wait(), { status: 'completed', output: 'answer:again' });
+  const lines = journalLines(dataDir, session);
+  const binding = values(lines, 'binding').at(-1) as { boundHash: string; availableHash: string };
   assert.deepEqual(session.view(), {
     sessionId: session.sessionId,
     channel: 'chat',
@@ -84,19 +86,19 @@ test('a second turn reuses the committed main-conversation history', async t => 
     capabilities: { rewind: true },
     branch: session.safePoints().branch,
     active: false,
+    implementation: { boundHash: binding.availableHash, availableHash: binding.availableHash, compatible: true },
   });
   const history = protocol.requests[1].payload.messages;
   assert.deepEqual(history.map(message => message.role), ['system', 'user', 'assistant', 'user']);
   assert.deepEqual(history.slice(1).map(message => message.content), ['hello', 'answer:hello', 'again']);
   assert.ok(history[0].content.startsWith('<material_isolation>'));
   assert.ok(history[0].content.includes('Answer each question.'));
-  const lines = journalLines(dataDir, session);
   const initialIds = lines[0].changes.map(change => change.id);
   const rootNode = initialIds.find(id => id.startsWith('node:'));
   const rootBranch = initialIds.find(id => id.startsWith('branch:'));
   const rootPoint = initialIds.find(id => id.startsWith('point:'));
   assert.ok(rootNode !== undefined && rootBranch !== undefined && rootPoint !== undefined);
-  assert.deepEqual(initialIds, ['session', 'conversation', 'message:0', rootNode, rootBranch, 'current', rootPoint]);
+  assert.deepEqual(initialIds, ['session', 'conversation', 'message:0', 'binding', rootNode, rootBranch, 'current', rootPoint]);
   assert.equal(lines[0].changes[0].value.kind, 'interactive');
   assert.deepEqual(entries(lines, 'message:').map(change => change.id), [
     'message:0',

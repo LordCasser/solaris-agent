@@ -259,14 +259,14 @@ async fn closed_server_volume_is_only_reusable_by_a_new_instance() {
     let first = assembled(data_dir.path(), Arc::new(FakeProtocol::new("answer")));
     let session_id = Uuid::new_v4().to_string();
     first
-        .create_session("gen", &session_id, principal("alice"))
+        .create_session("gen", &session_id, principal("alice"), None)
         .await
         .unwrap();
     first.close().await;
 
     let reopened = assembled(data_dir.path(), Arc::new(FakeProtocol::new("answer")));
     let restored = reopened
-        .create_session("gen", &session_id, principal("alice"))
+        .create_session("gen", &session_id, principal("alice"), None)
         .await
         .unwrap();
     assert_eq!(restored.view().unwrap()["status"], "open");
@@ -285,7 +285,7 @@ async fn closed_journal_never_extends_the_log() {
     let server = assembled(data_dir.path(), Arc::new(FakeProtocol::new("answer")));
     let session_id = Uuid::new_v4().to_string();
     let session = server
-        .create_session("gen", &session_id, principal("alice"))
+        .create_session("gen", &session_id, principal("alice"), None)
         .await
         .unwrap();
     let path = journal_path(data_dir.path(), "gen", &session_id);
@@ -317,7 +317,7 @@ async fn closed_journal_never_extends_the_log() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), committed);
     let reopened = assembled(data_dir.path(), Arc::new(FakeProtocol::new("answer")));
     let restored = reopened
-        .create_session("gen", &session_id, principal("alice"))
+        .create_session("gen", &session_id, principal("alice"), None)
         .await
         .unwrap();
     assert_eq!(restored.view().unwrap()["status"], "completed");
@@ -342,7 +342,7 @@ async fn completed_tail_without_newline_is_repaired_and_kept() {
     let protocol = Arc::new(FakeProtocol::new("other"));
     let server = assembled(data_dir.path(), protocol.clone());
     let session = server
-        .create_session("gen", &session_id, principal("alice"))
+        .create_session("gen", &session_id, principal("alice"), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "hello").unwrap();
@@ -370,11 +370,11 @@ async fn registry_is_channel_scoped() {
     let session_id = Uuid::new_v4().to_string();
 
     let gen_session = server
-        .create_session("gen", &session_id, principal("alice"))
+        .create_session("gen", &session_id, principal("alice"), None)
         .await
         .unwrap();
     let other = server
-        .create_session("gen2", &session_id, principal("alice"))
+        .create_session("gen2", &session_id, principal("alice"), None)
         .await
         .unwrap();
     assert!(!Arc::ptr_eq(&gen_session, &other));
@@ -396,7 +396,7 @@ async fn misplaced_channel_record_is_corrupt() {
 
     let server = two_channel_server(data_dir.path(), Arc::new(FakeProtocol::new("answer")));
     let Err(error) = server
-        .create_session("gen2", &session_id, principal("alice"))
+        .create_session("gen2", &session_id, principal("alice"), None)
         .await
     else {
         panic!("a journal logged under another channel is corruption");
@@ -414,12 +414,12 @@ async fn other_principal_cannot_reopen_a_session() {
     let session_id = Uuid::new_v4().to_string();
     let server = assembled(data_dir.path(), Arc::new(FakeProtocol::new("answer")));
     server
-        .create_session("gen", &session_id, principal("alice"))
+        .create_session("gen", &session_id, principal("alice"), None)
         .await
         .unwrap();
 
     let hot = server
-        .create_session("gen", &session_id, principal("bob"))
+        .create_session("gen", &session_id, principal("bob"), None)
         .await
         .err()
         .expect("expected an error");
@@ -429,14 +429,14 @@ async fn other_principal_cannot_reopen_a_session() {
 
     let reopened = assembled(data_dir.path(), Arc::new(FakeProtocol::new("answer")));
     let cold = reopened
-        .create_session("gen", &session_id, principal("bob"))
+        .create_session("gen", &session_id, principal("bob"), None)
         .await
         .err()
         .expect("expected an error");
     assert_eq!(cold.code, "forbidden");
     assert_eq!(cold.status, 403);
     let same = reopened
-        .create_session("gen", &session_id, principal("alice"))
+        .create_session("gen", &session_id, principal("alice"), None)
         .await
         .unwrap();
     assert_eq!(same.view().unwrap()["status"], "open");
@@ -450,7 +450,7 @@ async fn ownership_is_persisted_with_the_session_record() {
     let session_id = Uuid::new_v4().to_string();
     let server = assembled(data_dir.path(), Arc::new(FakeProtocol::new("answer")));
     server
-        .create_session("gen", &session_id, principal("alice"))
+        .create_session("gen", &session_id, principal("alice"), None)
         .await
         .unwrap();
 

@@ -120,7 +120,7 @@ fn server(path: &Path, channel: Channel, protocol: Arc<dyn Protocol>) -> AgentSe
 }
 async fn open(owner: &AgentServer) -> Arc<Session> {
     owner
-        .create_session("obs", ID, json!({"namespace":"test","id":"alice"}))
+        .create_session("obs", ID, json!({"namespace":"test","id":"alice"}), None)
         .await
         .unwrap()
 }
@@ -339,7 +339,10 @@ async fn direct_request_observations_and_cached_answer_commit_together() {
         .as_str()
         .expect("actual producer ref");
     assert_eq!(
-        cached_text(&records(directory.path()), &cached["value"]["requests"]["sample"]),
+        cached_text(
+            &records(directory.path()),
+            &cached["value"]["requests"]["sample"]
+        ),
         "answer"
     );
     assert!(

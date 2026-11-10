@@ -327,6 +327,7 @@ impl Fixture {
                 self.kind,
                 &self.id,
                 json!({"namespace":"test","id":"owner"}),
+                None,
             )
             .await
             .unwrap()
@@ -747,17 +748,20 @@ async fn missing_and_corrupt_history_basis_remain_distinct_behind_base_and_model
         let damaged = saved[&key].clone();
         // The private source is the revision's identity. An absent, null or re-identified basis
         // cannot carry an explicit reference at all, so the writer refuses that shape outright.
-        let writer_rejects = damaged["historySource"]
-            .as_object()
-            .is_none_or(|basis| {
-                basis.get("conversationKey") != original["historySource"].get("conversationKey")
-                    || basis.get("conversationId") != original["historySource"].get("conversationId")
-            });
+        let writer_rejects = damaged["historySource"].as_object().is_none_or(|basis| {
+            basis.get("conversationKey") != original["historySource"].get("conversationKey")
+                || basis.get("conversationId") != original["historySource"].get("conversationId")
+        });
         if writer_rejects {
             // Prove the writer really refuses it before modelling the older revision.
             let probed = f.server(false, 20000);
             let refusal = match probed
-                .create_session(f.kind, &f.id, json!({"namespace":"test","id":"owner"}))
+                .create_session(
+                    f.kind,
+                    &f.id,
+                    json!({"namespace":"test","id":"owner"}),
+                    None,
+                )
                 .await
             {
                 Ok(_) => panic!("{fault}: a reference on a source-less basis must be rejected"),

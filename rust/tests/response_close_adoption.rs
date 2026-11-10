@@ -297,7 +297,12 @@ async fn close_during_finished_at(carrier: Carrier) {
         tools.clone(),
     );
     let session = owner
-        .create_session("close-adopt", ID, json!({"namespace":"test","id":"owner"}))
+        .create_session(
+            "close-adopt",
+            ID,
+            json!({"namespace":"test","id":"owner"}),
+            None,
+        )
         .await
         .unwrap();
     let _submission = session.submit("input", "question").unwrap();
@@ -414,7 +419,12 @@ async fn generation_terminal_window(carrier: Carrier, close_first: bool) {
         tools.clone(),
     );
     let session = owner
-        .create_session("close-adopt", ID, json!({"namespace":"test","id":"owner"}))
+        .create_session(
+            "close-adopt",
+            ID,
+            json!({"namespace":"test","id":"owner"}),
+            None,
+        )
         .await
         .unwrap();
     let submission = session.submit("input", "question").unwrap();

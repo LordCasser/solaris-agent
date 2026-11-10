@@ -44,9 +44,16 @@ impl Script {
 #[async_trait]
 impl Protocol for Script {
     async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
-        let step = self.steps.lock().unwrap().pop_front().expect("unexpected model request");
+        let step = self
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected model request");
         let result = step(&request);
-        Ok(Box::pin(futures_util::stream::once(async move { Ok(result) })))
+        Ok(Box::pin(futures_util::stream::once(
+            async move { Ok(result) },
+        )))
     }
 }
 
@@ -69,7 +76,9 @@ impl Policy {
             policy.reads.lock().unwrap().push(access.clone());
             let name = access["tool"]["name"].as_str().unwrap_or_default();
             if name == "read_artifact" {
-                let sourced = access["sources"].as_array().is_some_and(|sources| !sources.is_empty());
+                let sourced = access["sources"]
+                    .as_array()
+                    .is_some_and(|sources| !sources.is_empty());
                 if sourced && policy.deny_operation.load(Ordering::SeqCst) {
                     return Decision::Deny;
                 }
@@ -134,7 +143,9 @@ fn server(path: &Path, script: Arc<Script>, authorize: Authorize) -> AgentServer
         })),
         execute: Arc::new(|context| {
             Box::pin(async move {
-                let resource = context["arguments"]["resource"].as_str().unwrap_or_default();
+                let resource = context["arguments"]["resource"]
+                    .as_str()
+                    .unwrap_or_default();
                 Ok(json!({"resource": resource, "blob": "x".repeat(9000)}))
             })
         }),
@@ -182,7 +193,12 @@ fn server(path: &Path, script: Arc<Script>, authorize: Authorize) -> AgentServer
 async fn open(owner: &AgentServer, id: &str) -> Arc<Session> {
     tokio::time::timeout(
         WAIT,
-        owner.create_session("chat", id, json!({"namespace": "test", "id": "alice"})),
+        owner.create_session(
+            "chat",
+            id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        ),
     )
     .await
     .unwrap()
@@ -192,7 +208,10 @@ async fn open(owner: &AgentServer, id: &str) -> Arc<Session> {
 async fn turn(session: &Arc<Session>, id: &str) -> Value {
     let submission = session.submit(id, id).unwrap();
     let view = tokio::time::timeout(WAIT, submission.wait()).await.unwrap();
-    tokio::time::timeout(WAIT, session.when_idle()).await.unwrap().unwrap();
+    tokio::time::timeout(WAIT, session.when_idle())
+        .await
+        .unwrap()
+        .unwrap();
     view
 }
 
@@ -210,9 +229,7 @@ fn branch(value: &Value) -> String {
 }
 
 fn point(session: &Session) -> String {
-    session
-        .safe_points(None, None, Some(200))
-        .unwrap()["items"]
+    session.safe_points(None, None, Some(200)).unwrap()["items"]
         .as_array()
         .unwrap()
         .last()
@@ -329,7 +346,10 @@ async fn sibling_artifact_is_not_addressable_without_authorization_or_evidence_i
         .max()
         .unwrap();
     let sibling = call_named(&calls(directory.path(), &id), "fetch", "sibling");
-    let reference = sibling["evidence"]["artifactRef"].as_str().unwrap().to_owned();
+    let reference = sibling["evidence"]["artifactRef"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let artifact = artifact_path(directory.path(), &id, &reference);
     let bytes = std::fs::read(&artifact).unwrap();
     assert!(bytes.len() > 9000);
@@ -349,14 +369,20 @@ async fn sibling_artifact_is_not_addressable_without_authorization_or_evidence_i
     assert_eq!(read["error"]["code"], "artifact-not-found");
     let reads = policy.tool_reads();
     assert!(
-        !reads.iter().any(|access| access["sources"] == json!(["documents"])),
+        !reads
+            .iter()
+            .any(|access| access["sources"] == json!(["documents"])),
         "兄弟引用不发起执行授权: {reads:?}"
     );
     assert!(
         !reads.iter().any(|access| access["tool"]["name"] == "fetch"),
         "兄弟产出不作为来源问询: {reads:?}"
     );
-    assert_eq!(std::fs::read(&artifact).unwrap(), bytes, "未改写共享 artifact 文件");
+    assert_eq!(
+        std::fs::read(&artifact).unwrap(),
+        bytes,
+        "未改写共享 artifact 文件"
+    );
 
     let b = page(&session);
     let input = b["messages"]
@@ -401,7 +427,10 @@ async fn inherited_artifacts_require_the_producer_resource_and_keep_operation_po
     let at = point(&session);
     let before = page(&session);
     let prefix = call_named(&calls(directory.path(), &id), "fetch", "prefix");
-    let reference = prefix["evidence"]["artifactRef"].as_str().unwrap().to_owned();
+    let reference = prefix["evidence"]["artifactRef"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     rewind(&session, &at, &before);
 
     // 继承前缀:先以原读取参数授权操作,再以产出工具原 prepared 授权材料。
@@ -420,7 +449,10 @@ async fn inherited_artifacts_require_the_producer_resource_and_keep_operation_po
     let producer = &reads[start + 1];
     assert_eq!(reads[start]["sources"], json!(["documents"]));
     assert_eq!(producer["tool"]["name"], "fetch");
-    assert_eq!(producer["tool"]["arguments"], json!({"resource": "prefix", "normalized": true}));
+    assert_eq!(
+        producer["tool"]["arguments"],
+        json!({"resource": "prefix", "normalized": true})
+    );
     assert_eq!(producer["sources"], json!(["documents"]));
     assert!(
         !reads[start..=start + 1]
@@ -484,12 +516,7 @@ async fn inherited_artifacts_require_the_producer_resource_and_keep_operation_po
     let view = tokio::time::timeout(WAIT, submission.wait()).await.unwrap();
     assert_eq!(view["status"], "blocked");
     assert_eq!(view["code"], "authorization-unavailable");
-    let read = call_read_with_error(
-        directory.path(),
-        &id,
-        0,
-        "authorization-unavailable",
-    );
+    let read = call_read_with_error(directory.path(), &id, 0, "authorization-unavailable");
     assert_eq!(read["status"], "not-executed");
     let reads = policy.tool_reads();
     let start = operation_read(&reads, &reference, 0);
@@ -533,13 +560,19 @@ async fn same_batch_producer_precedes_reader_and_append_keeps_physical_identity(
         .max()
         .unwrap();
     let sibling = call_named(&calls(directory.path(), &id), "fetch", "sibling");
-    let sibling_ref = sibling["evidence"]["artifactRef"].as_str().unwrap().to_owned();
+    let sibling_ref = sibling["evidence"]["artifactRef"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let sibling_artifact = artifact_path(directory.path(), &id, &sibling_ref);
     let sibling_bytes = std::fs::read(&sibling_artifact).unwrap();
 
     rewind(&session, &at, &a4);
     let produced = json!({"resource": "batch", "blob": "x".repeat(9000)});
-    let reference = format!("{:x}", Sha256::digest(serde_json::to_vec(&produced).unwrap()));
+    let reference = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&produced).unwrap())
+    );
     policy.clear();
     // 同一 assistant 批:先产出大 artifact,再用已知内容地址读取它。
     script.push(tools(&[

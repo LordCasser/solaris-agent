@@ -342,7 +342,12 @@ fn seq_of(data_dir: &Path, session_id: &str, record_id: &str, status: &str) -> u
 
 /// 主对话某系统工具的首个回执。
 fn receipt(session: &Session, name: &str) -> Value {
-    let page = session.messages(solaris_agent::MessageQuery { limit: Some(200), ..Default::default() }).unwrap();
+    let page = session
+        .messages(solaris_agent::MessageQuery {
+            limit: Some(200),
+            ..Default::default()
+        })
+        .unwrap();
     let found = page["messages"]
         .as_array()
         .unwrap()
@@ -446,7 +451,7 @@ async fn observe_wait_returns_when_the_child_completes() {
     ]);
     let server = assemble(directory.path(), router.clone(), delegation(2, 4));
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "go").unwrap();
@@ -551,7 +556,7 @@ async fn mutual_wait_reports_wait_deadlock_without_crashing() {
     ]);
     let server = assemble(directory.path(), router, delegation(2, 4));
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "go").unwrap();
@@ -616,7 +621,7 @@ async fn ask_answers_from_the_target_closed_snapshot() {
     ]);
     let server = assemble(directory.path(), router.clone(), delegation(2, 4));
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "go").unwrap();
@@ -683,7 +688,7 @@ async fn send_material_is_consumed_at_the_next_boundary() {
     ]);
     let server = assemble(directory.path(), router.clone(), delegation(2, 4));
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "go").unwrap();
@@ -726,7 +731,10 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
             PARENT_MARKER,
             Lane::new(vec![
                 plain(create_call("c", "probe", "find it")),
-                plain(tool_result(&[("conversation_observe", r#"{"wait": true}"#)])),
+                plain(tool_result(&[(
+                    "conversation_observe",
+                    r#"{"wait": true}"#,
+                )])),
             ]),
         ),
         (
@@ -762,16 +770,14 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
     ]);
     let server = assemble(directory.path(), router, delegation(2, 4));
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let _submission = session.submit("r1", "go").unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !latest_records(directory.path(), &session_id, "call:")
             .iter()
-            .any(|(_, call)| {
-                call["name"] == "conversation_observe" && call["status"] == "running"
-            })
+            .any(|(_, call)| call["name"] == "conversation_observe" && call["status"] == "running")
         {
             tokio::task::yield_now().await;
         }
@@ -794,8 +800,7 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
         .unwrap()
         .1;
     assert!(accepted.iter().any(|change| {
-        change["id"] == format!("call:{call_ref}")
-            && change["value"]["status"] == "succeeded"
+        change["id"] == format!("call:{call_ref}") && change["value"]["status"] == "succeeded"
     }));
     assert!(accepted.iter().any(|change| {
         change["value"]["role"] == "tool" && change["value"]["callRef"] == call_ref
@@ -807,15 +812,21 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
     );
 
     let resumed = Router::new(vec![
-        (PARENT_MARKER, Lane::new(vec![plain(text_result("resumed"))])),
+        (
+            PARENT_MARKER,
+            Lane::new(vec![plain(text_result("resumed"))]),
+        ),
         (CHILD_MARKER, Lane::new(Vec::new())),
     ]);
     let server = assemble(directory.path(), resumed.clone(), delegation(2, 4));
     let reopened = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
-    assert!(resumed.requests().is_empty(), "cold open does not drive work");
+    assert!(
+        resumed.requests().is_empty(),
+        "cold open does not drive work"
+    );
     assert!(reopened.recover().unwrap());
     assert_eq!(
         reopened.submit("r1", "go").unwrap().wait().await,
@@ -828,7 +839,9 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
         .iter()
         .filter(|message| {
             message["role"] == "user"
-                && message["content"].as_str().is_some_and(|text| text.contains(material))
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(material))
         })
         .collect();
     assert_eq!(
@@ -837,7 +850,12 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
         "resumed requests: {requests:?}; inbox: {:?}",
         latest_records(directory.path(), &session_id, "inbox:")
     );
-    assert!(delivered[0]["content"].as_str().unwrap().contains("not authorization"));
+    assert!(
+        delivered[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("not authorization")
+    );
     let rows = journal_rows(directory.path(), &session_id);
     let claimed: Vec<&Vec<Value>> = rows
         .iter()
@@ -849,10 +867,15 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
         .map(|(_, changes)| changes)
         .collect();
     assert_eq!(claimed.len(), 1, "the pending set is consumed once");
-    assert!(claimed[0].iter().any(|change| {
-        change["value"]["role"] == "user"
-            && change["value"]["content"].as_str().is_some_and(|text| text.contains(material))
-    }), "the entry and consumed mark share the original append");
+    assert!(
+        claimed[0].iter().any(|change| {
+            change["value"]["role"] == "user"
+                && change["value"]["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(material))
+        }),
+        "the entry and consumed mark share the original append"
+    );
     assert_eq!(
         latest_records(directory.path(), &session_id, "inbox:")[0].1["delivery"],
         "consumed"
@@ -885,7 +908,7 @@ async fn generation_limit_hides_and_rejects_deep_creation() {
     ]);
     let server = assemble(directory.path(), router.clone(), delegation(1, 4));
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "go").unwrap();
@@ -950,7 +973,7 @@ async fn capacity_limit_rejects_beyond_max_children() {
     ]);
     let server = assemble(directory.path(), router, delegation(2, 1));
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "go").unwrap();
@@ -997,7 +1020,7 @@ async fn parent_completion_waits_for_the_children() {
     ]);
     let server = assemble(directory.path(), router, delegation(2, 4));
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let submission: Arc<Submission> = session.submit("r1", "go").unwrap();
@@ -1028,7 +1051,12 @@ async fn parent_completion_waits_for_the_children() {
         .to_owned();
     assert!(
         seq_of(directory.path(), &session_id, &child_key, "completed")
-            < seq_of(directory.path(), &session_id, &format!("turn:{parent_turn}"), "completed")
+            < seq_of(
+                directory.path(),
+                &session_id,
+                &format!("turn:{parent_turn}"),
+                "completed"
+            )
     );
     server.close().await;
 }
@@ -1076,7 +1104,7 @@ async fn cancel_stops_the_child_subtree() {
     ]);
     let server = assemble(directory.path(), router, delegation(2, 4));
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "go").unwrap();
@@ -1178,7 +1206,7 @@ async fn recovery_resumes_the_admitted_wait() {
     ]);
     let server = assemble(directory.path(), router, delegation(2, 4));
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let _submission = session.submit("r1", "go").unwrap();
@@ -1208,7 +1236,7 @@ async fn recovery_resumes_the_admitted_wait() {
     ]);
     let server = assemble(directory.path(), resumed.clone(), delegation(2, 4));
     let reopened = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     assert!(reopened.recover().unwrap());
@@ -1262,7 +1290,12 @@ async fn recovery_resumes_the_admitted_wait() {
     let observed: Vec<Value> = [reopened]
         .iter()
         .flat_map(|session| {
-            session.messages(solaris_agent::MessageQuery { limit: Some(200), ..Default::default() }).unwrap()["messages"]
+            session
+                .messages(solaris_agent::MessageQuery {
+                    limit: Some(200),
+                    ..Default::default()
+                })
+                .unwrap()["messages"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1305,7 +1338,7 @@ async fn same_key_create_finds_the_same_child_or_reports_conflict() {
     ]);
     let server = assemble(directory.path(), router, delegation(2, 4));
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "go").unwrap();
@@ -1316,7 +1349,12 @@ async fn same_key_create_finds_the_same_child_or_reports_conflict() {
 
     // 同 turn 同 key:重试找回同一子项,更换材料报冲突,不重复创建。
     // 失败回执的正文不是 JSON(错误文案),按 Python 同样跳过非对象内容。
-    let creates: Vec<Value> = session.messages(solaris_agent::MessageQuery { limit: Some(200), ..Default::default() }).unwrap()["messages"]
+    let creates: Vec<Value> = session
+        .messages(solaris_agent::MessageQuery {
+            limit: Some(200),
+            ..Default::default()
+        })
+        .unwrap()["messages"]
         .as_array()
         .unwrap()
         .iter()

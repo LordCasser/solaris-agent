@@ -97,6 +97,7 @@ async fn open(owner: &AgentServer, channel: &str) -> Arc<Session> {
             channel,
             &uuid::Uuid::new_v4().to_string(),
             json!({"namespace": "test", "id": "alice"}),
+            None,
         )
         .await
         .unwrap()
@@ -364,7 +365,12 @@ async fn an_old_id_requires_cancel_and_read_without_validating_new_parameters_or
         policy.authorize(),
     );
     let cold = owner
-        .create_session("chat", &id, json!({"namespace": "test", "id": "alice"}))
+        .create_session(
+            "chat",
+            &id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
         .await
         .unwrap();
     *policy.session.lock().unwrap() = Arc::downgrade(&cold);

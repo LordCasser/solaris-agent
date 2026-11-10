@@ -239,14 +239,14 @@ fn interactive_server(
 
 async fn create(server: &AgentServer) -> Arc<Session> {
     server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap()
 }
 
 async fn reopen(server: &AgentServer, session_id: &str) -> Arc<Session> {
     server
-        .create_session("chat", session_id, principal())
+        .create_session("chat", session_id, principal(), None)
         .await
         .unwrap()
 }

@@ -4,4 +4,4 @@ TypeScript SDK 源码根。包入口 `index.ts`(公开值导出面恰为 `create
 
 ## 文件
 
-- `index.ts` — 包入口,再导出九个公开值名字与 submit 接纳选项、usage 与 activity 查询/响应类型。实现按 [definitions](definitions/README.md) → [server](server/README.md) → [session](session/README.md) → [core](core/README.md) → [storage](storage/README.md)/[llm](llm/README.md) 分层,共享叶子在 [util](util/README.md),错误在 [errors](errors/README.md)。
+- `index.ts` — 包入口,再导出九个公开值名字与 submit 接纳选项、usage 与 activity 查询/响应类型。实现按 [definitions](definitions/README.md) → [server](server/README.md)(含装配期 per-channel 实现标识 `implementation.ts`,close-contract-gaps C)→ [session](session/README.md) → [core](core/README.md) → [storage](storage/README.md)/[llm](llm/README.md) 分层,共享叶子在 [util](util/README.md),错误在 [errors](errors/README.md)。

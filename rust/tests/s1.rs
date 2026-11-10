@@ -19,9 +19,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServer, Authorize, CancelOptions, Decision, Delegation, InteractiveChannel,
-    ModelStream, Protocol, ServerOptions, Session, Submission, WorkflowConfiguration,
-    define_delegation, define_interactive_channel,
+    AgentServer, Authorize, CancelOptions, Decision, Delegation, InteractiveChannel, ModelStream,
+    Protocol, ServerOptions, Session, Submission, WorkflowConfiguration, define_delegation,
+    define_interactive_channel,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -119,9 +119,9 @@ impl Protocol for ScriptProtocol {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| text_result("exhausted"));
-        Ok(Box::pin(futures_util::stream::once(async move {
-            Ok(result)
-        })))
+        Ok(Box::pin(futures_util::stream::once(
+            async move { Ok(result) },
+        )))
     }
 }
 
@@ -329,7 +329,7 @@ fn delegation() -> Option<Delegation> {
 
 async fn create(server: &AgentServer) -> Arc<Session> {
     server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap()
 }
@@ -418,7 +418,10 @@ async fn a_named_turn_cancel_commits_the_shared_stop_batch() {
     let turn = turn_of(data_dir.path(), &session, "r1");
 
     assert_eq!(
-        session.cancel_turn(&turn, CancelOptions::default()).await.unwrap(),
+        session
+            .cancel_turn(&turn, CancelOptions::default())
+            .await
+            .unwrap(),
         json!({"status": "cancelled"})
     );
     assert_eq!(first.wait().await, json!({"status": "cancelled"}));
@@ -445,7 +448,10 @@ async fn a_named_turn_cancel_commits_the_shared_stop_batch() {
         .iter()
         .find(|change| change["id"] == "stop")
         .unwrap();
-    assert_eq!(stop["value"]["requestId"], "r1", "停止决定点名被停 turn 的输入");
+    assert_eq!(
+        stop["value"]["requestId"], "r1",
+        "停止决定点名被停 turn 的输入"
+    );
     assert_eq!(
         record(data_dir.path(), &session, &format!("turn:{turn}")).unwrap()["status"],
         "cancelled"
@@ -478,7 +484,10 @@ async fn a_named_terminal_turn_retry_returns_the_original_outcome() {
     let committed = batches(data_dir.path(), &session).len();
 
     assert_eq!(
-        session.cancel_turn(&first_turn, CancelOptions::default()).await.unwrap(),
+        session
+            .cancel_turn(&first_turn, CancelOptions::default())
+            .await
+            .unwrap(),
         json!({"status": "completed", "output": "answer-1"})
     );
     assert_eq!(
@@ -517,7 +526,9 @@ async fn a_turn_the_main_conversation_does_not_own_is_not_a_target() {
     let main_turn = turn_of(data_dir.path(), &session, "r1");
     let committed = batches(data_dir.path(), &session).len();
 
-    let unknown = session.cancel_turn(&Uuid::new_v4().to_string(), CancelOptions::default()).await;
+    let unknown = session
+        .cancel_turn(&Uuid::new_v4().to_string(), CancelOptions::default())
+        .await;
     assert_eq!(
         (unknown.unwrap_err().code.as_str(), 409),
         ("nothing-to-cancel", 409)
@@ -564,12 +575,7 @@ async fn a_turn_the_main_conversation_does_not_own_is_not_a_target() {
             )]),
         ),
     ]);
-    let delegated = assemble(
-        data_dir.path(),
-        router,
-        allow_all(),
-        delegation(),
-    );
+    let delegated = assemble(data_dir.path(), router, allow_all(), delegation());
     let session = create(&delegated).await;
     submit(&session, "r1", "go");
     child_started.wait().await;
@@ -591,7 +597,9 @@ async fn a_turn_the_main_conversation_does_not_own_is_not_a_target() {
         record(data_dir.path(), &session, &format!("turn:{child_turn}")).unwrap()["requestId"],
         "r1"
     );
-    let refused = session.cancel_turn(&child_turn, CancelOptions::default()).await;
+    let refused = session
+        .cancel_turn(&child_turn, CancelOptions::default())
+        .await;
     assert_eq!(refused.unwrap_err().code, "nothing-to-cancel");
     assert_eq!(
         record(data_dir.path(), &session, &format!("turn:{main_turn}")).unwrap()["status"],
@@ -617,7 +625,8 @@ async fn an_idle_session_returns_at_once_and_writes_nothing() {
 
     tokio::time::timeout(Duration::from_secs(2), session.when_idle())
         .await
-        .expect("空闲立即返回").unwrap();
+        .expect("空闲立即返回")
+        .unwrap();
     assert_eq!(
         batches(data_dir.path(), &session).len(),
         1,
@@ -628,7 +637,8 @@ async fn an_idle_session_returns_at_once_and_writes_nothing() {
     let committed = batches(data_dir.path(), &session).len();
     tokio::time::timeout(Duration::from_secs(2), session.when_idle())
         .await
-        .expect("已收尾的会话也不挂起").unwrap();
+        .expect("已收尾的会话也不挂起")
+        .unwrap();
     assert_eq!(
         batches(data_dir.path(), &session).len(),
         committed,
@@ -704,6 +714,7 @@ async fn the_wait_returns_when_remaining_facts_have_no_task() {
     assert_eq!(protocol.calls(), 0);
     tokio::time::timeout(Duration::from_secs(2), session.when_idle())
         .await
-        .expect("没有活动任务可等即返回,不重数到死循环").unwrap();
+        .expect("没有活动任务可等即返回,不重数到死循环")
+        .unwrap();
     server.close().await;
 }

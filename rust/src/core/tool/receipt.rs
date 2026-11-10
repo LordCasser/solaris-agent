@@ -188,7 +188,15 @@ pub(crate) fn commit_assistant(
     qualification: Option<&dyn Qualification>,
     response: Option<(&Value, &str)>,
 ) -> crate::errors::Result<()> {
-    commit_declaration(session, target, turn_id, calls, None, qualification, response)
+    commit_declaration(
+        session,
+        target,
+        turn_id,
+        calls,
+        None,
+        qualification,
+        response,
+    )
 }
 
 /// 并行批先持久化完整 assistant 声明和每项尚未派发的占位，只有这次
@@ -202,7 +210,15 @@ pub(crate) fn commit_parallel_assistant(
     qualification: Option<&dyn Qualification>,
     response: Option<(&Value, &str)>,
 ) -> crate::errors::Result<()> {
-    commit_declaration(session, target, turn_id, calls, Some(record), qualification, response)
+    commit_declaration(
+        session,
+        target,
+        turn_id,
+        calls,
+        Some(record),
+        qualification,
+        response,
+    )
 }
 
 fn commit_declaration(
@@ -606,7 +622,8 @@ mod response_tests {
 
     #[test]
     fn adopted_response_is_cloned_in_order_and_only_uses_the_explicit_reference() {
-        let calls = vec![json!({"callRef":"runtime","id":"provider","name":"fetch","arguments":"{}"})];
+        let calls =
+            vec![json!({"callRef":"runtime","id":"provider","name":"fetch","arguments":"{}"})];
         let result = json!({"text":"答🙂", "responseRef":"forged", "blocks":[
             {"type":"reasoning","text":"先"}, {"type":"text","text":""},
             {"type":"reasoning","text":""}, {"type":"text","text":"答🙂"},
@@ -632,6 +649,9 @@ mod response_tests {
         assert_eq!(message["content"], "");
         assert!(message.get("blocks").is_none());
         assert!(message.get("responseRef").is_none());
-        assert_eq!(message["toolCalls"], json!([{"callRef":"runtime","id":"provider","name":"fetch","arguments":"{}"}]));
+        assert_eq!(
+            message["toolCalls"],
+            json!([{"callRef":"runtime","id":"provider","name":"fetch","arguments":"{}"}])
+        );
     }
 }

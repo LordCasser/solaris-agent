@@ -57,10 +57,7 @@ struct Step {
     result: Value,
 }
 fn run(result: Value) -> Step {
-    Step {
-        gate: None,
-        result,
-    }
+    Step { gate: None, result }
 }
 fn held(gate: &Arc<Gate>, result: Value) -> Step {
     Step {
@@ -125,7 +122,10 @@ impl Fixture {
         }
     }
     fn file(&self) -> PathBuf {
-        self.dir.path().join("chat").join(format!("{}.jsonl", self.id))
+        self.dir
+            .path()
+            .join("chat")
+            .join(format!("{}.jsonl", self.id))
     }
     fn rows(&self) -> Vec<Value> {
         std::fs::read_to_string(self.file())
@@ -180,7 +180,12 @@ impl Fixture {
     }
     async fn open(&self, server: &AgentServer) -> Arc<Session> {
         server
-            .create_session("chat", &self.id, json!({"namespace":"test","id":"owner"}))
+            .create_session(
+                "chat",
+                &self.id,
+                json!({"namespace":"test","id":"owner"}),
+                None,
+            )
             .await
             .unwrap()
     }
@@ -207,7 +212,8 @@ async fn ask(session: &Arc<Session>, request_id: &str, content: &str) -> Value {
     let value = settle(&submission).await;
     tokio::time::timeout(WAIT, session.when_idle())
         .await
-        .expect("session did not become idle").unwrap();
+        .expect("session did not become idle")
+        .unwrap();
     value
 }
 fn page(session: &Session) -> Vec<Value> {
@@ -250,14 +256,19 @@ async fn plain_answer_adopts_turn_and_assistant_message_in_one_original_batch() 
         ask(&session, "r1", "第一个问题").await,
         json!({"status":"completed","output":first["text"]})
     );
-    assert_eq!(ask(&session, "r2", "第二个问题").await["status"], "completed");
+    assert_eq!(
+        ask(&session, "r2", "第二个问题").await["status"],
+        "completed"
+    );
 
     let rows = f.rows();
     let row = rows
         .iter()
         .find(|row| {
             row["changes"].as_array().unwrap().iter().any(|change| {
-                change["id"].as_str().is_some_and(|id| id.starts_with("turn:"))
+                change["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("turn:"))
                     && change["value"]["status"] == "completed"
                     && change["value"].get("responseRef").is_some()
             })
@@ -298,8 +309,7 @@ async fn plain_answer_adopts_turn_and_assistant_message_in_one_original_batch() 
     assert_eq!(body["blocks"], first["blocks"]);
     assert_eq!(body["stop"], "stop");
     assert_eq!(
-        body["requestRef"],
-        reference,
+        body["requestRef"], reference,
         "the reference names the actually dispatched request"
     );
 
@@ -352,9 +362,7 @@ async fn empty_plain_body_keeps_the_same_original_shape() {
     let reference = message["responseRef"].as_str().unwrap();
     let turn = records
         .iter()
-        .find(|(key, value)| {
-            key.starts_with("turn:") && value["responseRef"] == json!(reference)
-        })
+        .find(|(key, value)| key.starts_with("turn:") && value["responseRef"] == json!(reference))
         .map(|(_, value)| value.clone())
         .expect("a completed turn owns the same reference");
     assert_eq!(turn["status"], "completed");
@@ -379,7 +387,10 @@ async fn empty_plain_body_keeps_the_same_original_shape() {
 #[tokio::test]
 async fn queued_input_starts_after_the_completion_batch_in_its_own_batch() {
     let gate = Arc::new(Gate::default());
-    let f = Fixture::new(vec![held(&gate, plain("第一轮答案")), run(plain("第二轮答案"))]);
+    let f = Fixture::new(vec![
+        held(&gate, plain("第一轮答案")),
+        run(plain("第二轮答案")),
+    ]);
     let server = f.server(chat(None), vec![], None, WINDOW);
     let session = f.open(&server).await;
     let original = session.submit("r1", "问题一").unwrap();
@@ -402,20 +413,22 @@ async fn queued_input_starts_after_the_completion_batch_in_its_own_batch() {
         .iter()
         .find(|row| {
             row["changes"].as_array().unwrap().iter().any(|change| {
-                change["id"].as_str().is_some_and(|id| id.starts_with("turn:"))
+                change["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("turn:"))
                     && change["value"]["status"] == "completed"
                     && change["value"].get("responseRef").is_some()
             })
         })
         .unwrap();
-    let promotion = rows
-        .iter()
-        .find(|row| {
-            row["changes"].as_array().unwrap().iter().any(|change| {
-                change["id"] == "input:r2" && change["value"]["status"] == "accepted"
+    let promotion =
+        rows.iter()
+            .find(|row| {
+                row["changes"].as_array().unwrap().iter().any(|change| {
+                    change["id"] == "input:r2" && change["value"]["status"] == "accepted"
+                })
             })
-        })
-        .unwrap();
+            .unwrap();
     assert_eq!(
         promotion["seq"].as_u64().unwrap(),
         completion["seq"].as_u64().unwrap() + 1,
@@ -423,7 +436,9 @@ async fn queued_input_starts_after_the_completion_batch_in_its_own_batch() {
     );
     let promoted = promotion["changes"].as_array().unwrap();
     assert!(
-        !promoted.iter().any(|change| change["id"] == "input:r2" && change["value"].get("responseRef").is_some()),
+        !promoted.iter().any(
+            |change| change["id"] == "input:r2" && change["value"].get("responseRef").is_some()
+        ),
         "promotion never borrows the terminal reference"
     );
     let promoted_turn = promoted
@@ -435,9 +450,13 @@ async fn queued_input_starts_after_the_completion_batch_in_its_own_batch() {
     assert!(promoted.iter().any(|change| {
         change["value"]["role"] == "user" && change["value"]["content"] == "问题二"
     }));
-    assert!(!completion["changes"].as_array().unwrap().iter().any(|change| {
-        change["id"].as_str().is_some_and(|id| id == "input:r2")
-    }));
+    assert!(
+        !completion["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| { change["id"].as_str().is_some_and(|id| id == "input:r2") })
+    );
 
     let records = f.records();
     let turns = turn_keys(&records);
@@ -446,7 +465,11 @@ async fn queued_input_starts_after_the_completion_batch_in_its_own_batch() {
         .iter()
         .filter_map(|key| records[key]["responseRef"].as_str())
         .collect();
-    assert_eq!(references.len(), 2, "each completed turn owns its own reference");
+    assert_eq!(
+        references.len(),
+        2,
+        "each completed turn owns its own reference"
+    );
     assert_ne!(references[0], references[1]);
     assert_eq!(
         answers(&page(&session))
@@ -626,10 +649,7 @@ async fn structured_end_completion_carries_no_plain_turn_reference() {
 #[tokio::test]
 async fn steer_claim_defers_the_old_plain_candidate_and_keeps_one_turn() {
     let gate = Arc::new(Gate::default());
-    let f = Fixture::new(vec![
-        held(&gate, plain("旧候选")),
-        run(plain("共享答案")),
-    ]);
+    let f = Fixture::new(vec![held(&gate, plain("旧候选")), run(plain("共享答案"))]);
     let server = f.server(chat(None), vec![], None, WINDOW);
     let session = f.open(&server).await;
     let original = session.submit("r1", "问题").unwrap();
@@ -679,11 +699,15 @@ async fn steer_claim_defers_the_old_plain_candidate_and_keeps_one_turn() {
         .expect("the completion gate claimed the steer");
     let claimed = claim["changes"].as_array().unwrap();
     assert!(
-        !claimed.iter().any(|change| change["value"]["role"] == "assistant"),
+        !claimed
+            .iter()
+            .any(|change| change["value"]["role"] == "assistant"),
         "a deferred candidate writes no assistant message in the claim batch"
     );
     assert!(!claimed.iter().any(|change| {
-        change["id"].as_str().is_some_and(|id| id.starts_with("turn:"))
+        change["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("turn:"))
             && change["value"].get("responseRef").is_some()
     }));
     let messages = page(&session);
@@ -704,7 +728,10 @@ async fn cancel_and_close_leave_no_ghost_plain_reference() {
     let session = f.open(&server).await;
     let original = session.submit("r1", "问题").unwrap();
     gate.entered().await;
-    let turn = f.records()["input:r1"]["turnId"].as_str().unwrap().to_owned();
+    let turn = f.records()["input:r1"]["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     session
         .cancel_turn(&turn, CancelOptions::default())
         .await
@@ -717,7 +744,11 @@ async fn cancel_and_close_leave_no_ghost_plain_reference() {
         .unwrap();
     let records = f.records();
     assert_eq!(records[&format!("turn:{turn}")]["status"], "cancelled");
-    assert!(records[&format!("turn:{turn}")].get("responseRef").is_none());
+    assert!(
+        records[&format!("turn:{turn}")]
+            .get("responseRef")
+            .is_none()
+    );
     assert!(answers(&page(&session)).is_empty());
     server.close().await;
 
@@ -735,9 +766,7 @@ async fn cancel_and_close_leave_no_ghost_plain_reference() {
     assert_ne!(records[&turns[0]]["status"], "completed");
     assert!(records[&turns[0]].get("responseRef").is_none());
     assert!(
-        !records
-            .values()
-            .any(|value| value["role"] == "assistant"),
+        !records.values().any(|value| value["role"] == "assistant"),
         "closing never appends the discarded answer"
     );
 }
@@ -767,8 +796,10 @@ async fn compacted_plain_answer_consumes_the_replacement_reference() {
     .join("\n");
     let mut steps: Vec<Step> = (0..3)
         .map(|index| {
-            run(json!({"type":"result","text":"","stop":"tools","toolCalls":[
-                {"id":format!("call-{index}"),"name":"fetch","arguments":"{}"}]}))
+            run(
+                json!({"type":"result","text":"","stop":"tools","toolCalls":[
+                {"id":format!("call-{index}"),"name":"fetch","arguments":"{}"}]}),
+            )
         })
         .collect();
     steps.push(run(plain(&summary)));
@@ -788,8 +819,14 @@ async fn compacted_plain_answer_consumes_the_replacement_reference() {
     let source_ref = replacement["replaces"]
         .as_str()
         .expect("the dispatched request is a compaction replacement");
-    assert_eq!(records[&format!("request:{source_ref}")].get("result"), None);
-    assert_eq!(replacement["historySource"], records[&format!("request:{source_ref}")]["historySource"]);
+    assert_eq!(
+        records[&format!("request:{source_ref}")].get("result"),
+        None
+    );
+    assert_eq!(
+        replacement["historySource"],
+        records[&format!("request:{source_ref}")]["historySource"]
+    );
     let body = session.response(reference).unwrap();
     assert_eq!(body["text"], "替换后的答案");
     let messages = page(&session);
@@ -888,7 +925,14 @@ async fn plain_answer_on_the_actual_adapter_wire_keeps_identity_out_and_matches_
         actual,
         &json!({"role":"assistant","content":"第一轮正文","reasoning_content":"先🙂"})
     );
-    for field in ["index", "turnId", "requestId", "responseRef", "callRef", "blocks"] {
+    for field in [
+        "index",
+        "turnId",
+        "requestId",
+        "responseRef",
+        "callRef",
+        "blocks",
+    ] {
         assert!(
             actual.get(field).is_none(),
             "private field {field} is absent from the actual wire"

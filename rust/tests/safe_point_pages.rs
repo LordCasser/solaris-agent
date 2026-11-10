@@ -227,7 +227,7 @@ async fn a_bound_page_keeps_its_snapshot_across_append_rewind_and_reopen() {
     let script = ScriptProtocol::new(vec![text("A1"), text("A2")]);
     let owner = assemble(directory.path(), Arc::clone(&script), allow_all());
     let session = owner
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     for label in ["A1", "A2"] {
@@ -272,7 +272,7 @@ async fn a_bound_page_keeps_its_snapshot_across_append_rewind_and_reopen() {
     drop(owner);
     let owner = assemble(directory.path(), Arc::clone(&script), allow_all());
     let session = owner
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let second = session.safe_points(None, Some(&cursor), None).unwrap();
@@ -301,7 +301,7 @@ async fn an_in_flight_turn_keeps_committed_points_and_rewind_stays_busy() {
     let script = ScriptProtocol::new(vec![text("A1"), text("A2"), json!({"type": "wait"})]);
     let owner = assemble(directory.path(), Arc::clone(&script), allow_all());
     let session = owner
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     for label in ["A1", "A2"] {
@@ -356,7 +356,7 @@ async fn opaque_cursors_bind_the_reader_and_every_page_reasks_read() {
     let policy = Policy::new();
     let owner = assemble(directory.path(), Arc::clone(&script), policy.authorize());
     let session = owner
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     for label in ["A1", "A2"] {
@@ -426,7 +426,7 @@ async fn opaque_cursors_bind_the_reader_and_every_page_reasks_read() {
         "显式分支与绑定矛盾先报冲突,不去查另一条分支"
     );
     let other = owner
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -464,9 +464,7 @@ async fn opaque_cursors_bind_the_reader_and_every_page_reasks_read() {
     policy.decide(Decision::Deny);
     let journal = journal_bytes(directory.path(), &session_id);
     let asked = policy.reads();
-    let error = session
-        .safe_points(None, Some(&cursor), None)
-        .unwrap_err();
+    let error = session.safe_points(None, Some(&cursor), None).unwrap_err();
     assert_eq!((error.code.as_str(), error.status), ("forbidden", 403));
     assert_eq!(policy.reads(), asked + 1, "被拒的续页同样发起 read 问询");
     assert_eq!(

@@ -15,8 +15,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll};
 
-use futures_util::task::AtomicWaker;
 use futures_util::Stream;
+use futures_util::task::AtomicWaker;
 use serde_json::{Map, Value, json};
 
 use super::fact_read::MaterialRead;
@@ -289,7 +289,11 @@ impl Session {
                     .and_then(|(_, input)| input.get("branchId").cloned())
             });
             let registration = Registration {
-                branch: query.request_id.is_none().then(|| bound_branch(&state)).flatten(),
+                branch: query
+                    .request_id
+                    .is_none()
+                    .then(|| bound_branch(&state))
+                    .flatten(),
                 owner,
                 input_birth_branch,
             };
@@ -362,7 +366,8 @@ impl Stream for WatchStream {
             }
         };
         let Some(session) = this.session.upgrade() else {
-            this.observer.finish(Some(Error::new("session-closed", 503)));
+            this.observer
+                .finish(Some(Error::new("session-closed", 503)));
             return Poll::Ready(this.observer.lock().take_end());
         };
         // 宿主回调 panic 同样先结束本条观察：当前项被拒，失败只交付一次。
@@ -426,7 +431,8 @@ fn poll_input(this: &mut WatchStream, context: &mut Context<'_>) -> Poll<Option<
             }
         };
         let Some(session) = this.session.upgrade() else {
-            this.observer.finish(Some(Error::new("session-closed", 503)));
+            this.observer
+                .finish(Some(Error::new("session-closed", 503)));
             return Poll::Ready(this.observer.lock().take_end());
         };
         let mut delivering = Delivering {
@@ -514,13 +520,7 @@ fn prepare_input(
         )
         .and_then(|()| {
             super::inputs::prepare(
-                session,
-                &state,
-                &physical,
-                notice.seq,
-                request_id,
-                runtime,
-                &owner,
+                session, &state, &physical, notice.seq, request_id, runtime, &owner,
             )
         });
         (owner, physical, prepared)
@@ -612,7 +612,10 @@ fn select_messages(
         if message.get("index").and_then(Value::as_u64) != Some(index)
             || physical.get(key) != Some(message)
             || message["turnId"].as_str() != Some(turn)
-            || !matches!(message["role"].as_str(), Some("user" | "assistant" | "tool"))
+            || !matches!(
+                message["role"].as_str(),
+                Some("user" | "assistant" | "tool")
+            )
         {
             continue;
         }
@@ -639,7 +642,9 @@ fn input_body_bytes(input: &Value) -> Result<usize> {
 
     let bodies = [
         input.get("output"),
-        input.get("progress").and_then(|progress| progress.get("details")),
+        input
+            .get("progress")
+            .and_then(|progress| progress.get("details")),
         input.get("error").and_then(|error| error.get("details")),
     ];
     let mut total = 0usize;
@@ -715,9 +720,9 @@ fn deliver_input_event(
             let calls = reader.message_producers(&context.view, &prefix, &context.conversation)?;
             let items: Vec<_> = calls
                 .iter()
-                .map(|call| {
-                    json!({"callRef":call["callRef"],"conversationId":context.conversation})
-                })
+                .map(
+                    |call| json!({"callRef":call["callRef"],"conversationId":context.conversation}),
+                )
                 .collect();
             let mut closures: Vec<_> = delivery
                 .prepared
@@ -741,11 +746,7 @@ fn deliver_input_event(
         )?,
     };
     observer.require_open()?;
-    let input = delivery
-        .prepared
-        .value
-        .as_ref()
-        .ok_or_else(corrupt)?;
+    let input = delivery.prepared.value.as_ref().ok_or_else(corrupt)?;
     // Bounded like the Python/TypeScript readers: only the temporary body
     // copies this delivery materializes count — the InputView body clone and
     // the unique raw plus decoded artifact bytes the material reader retained
@@ -874,12 +875,8 @@ fn same_number(left: &serde_json::Number, right: &serde_json::Number) -> bool {
     match (integer(left), integer(right)) {
         (Some(Integer::Signed(one)), Some(Integer::Signed(two))) => one == two,
         (Some(Integer::Unsigned(one)), Some(Integer::Unsigned(two))) => one == two,
-        (Some(Integer::Signed(one)), Some(Integer::Unsigned(two))) => {
-            one >= 0 && one as u64 == two
-        }
-        (Some(Integer::Unsigned(one)), Some(Integer::Signed(two))) => {
-            two >= 0 && one == two as u64
-        }
+        (Some(Integer::Signed(one)), Some(Integer::Unsigned(two))) => one >= 0 && one as u64 == two,
+        (Some(Integer::Unsigned(one)), Some(Integer::Signed(two))) => two >= 0 && one == two as u64,
         (Some(Integer::Signed(one)), None) => float_matches_signed(right.as_f64(), one),
         (Some(Integer::Unsigned(one)), None) => float_matches_unsigned(right.as_f64(), one),
         (None, Some(Integer::Signed(two))) => float_matches_signed(left.as_f64(), two),
@@ -890,7 +887,11 @@ fn same_number(left: &serde_json::Number, right: &serde_json::Number) -> bool {
 
 fn float_matches_signed(float: Option<f64>, integer: i64) -> bool {
     let Some(float) = float else { return false };
-    if !float.is_finite() || float.fract() != 0.0 || float < i64::MIN as f64 || float >= 2_f64.powi(63) {
+    if !float.is_finite()
+        || float.fract() != 0.0
+        || float < i64::MIN as f64
+        || float >= 2_f64.powi(63)
+    {
         return false;
     }
     let converted = float as i64;
@@ -1033,13 +1034,19 @@ impl Observer {
 /// 不得对这些句柄重复加锁(不可重入)。没有观察者时不捕获任何摘要；捕获失败
 /// 只结束受影响观察，已成功 append 不因此返回失败。
 pub(crate) fn publish(state: &mut SessionState, seq: u64, changes: &[Value], held: &[HeldPreview]) {
-    state.observers.retain(|observer| observer.strong_count() > 0);
+    state
+        .observers
+        .retain(|observer| observer.strong_count() > 0);
     let observers: Vec<_> = state.observers.iter().filter_map(Weak::upgrade).collect();
     if observers.is_empty() {
         return;
     }
-    let has_activity = observers.iter().any(|observer| observer.request_id.is_none());
-    let has_input = observers.iter().any(|observer| observer.request_id.is_some());
+    let has_activity = observers
+        .iter()
+        .any(|observer| observer.request_id.is_none());
+    let has_input = observers
+        .iter()
+        .any(|observer| observer.request_id.is_some());
     let activity_runtime = has_activity.then(|| capture(state, held));
     let driving_inputs = has_input.then(|| super::inputs::driving_runtime(state).driving_inputs);
     let changed: Vec<String> = changes
@@ -1063,7 +1070,10 @@ pub(crate) fn publish(state: &mut SessionState, seq: u64, changes: &[Value], hel
                 initial: false,
             });
         } else {
-            match activity_runtime.as_ref().expect("activity observers captured") {
+            match activity_runtime
+                .as_ref()
+                .expect("activity observers captured")
+            {
                 Ok(runtime) => {
                     let runtime = NoticeRuntime::Activity(runtime.clone());
                     observer.publish(Notice {
@@ -1102,8 +1112,14 @@ fn notice_body(runtime: &NoticeRuntime) -> usize {
 /// 唤醒或已提交 partials 仍携带内容,序列号暴露丢失的 chunk。身份在入队时
 /// 从已提交记录捕获一次,同一次折叠的每次交付携同一块身份。
 pub(crate) fn notify_preview(state: &mut SessionState, reference: &str, number: u64) {
-    state.observers.retain(|observer| observer.strong_count() > 0);
-    if state.observers.iter().all(|observer| observer.strong_count() == 0) {
+    state
+        .observers
+        .retain(|observer| observer.strong_count() > 0);
+    if state
+        .observers
+        .iter()
+        .all(|observer| observer.strong_count() == 0)
+    {
         return;
     }
     let Some(event) = capture_delta(state, reference, number) else {
@@ -1196,9 +1212,7 @@ fn preview_owner<'a>(
             _ => return None,
         };
         match request.get("summaryFor") {
-            None | Some(Value::Null) => {
-                return Some(PreviewOwner { turn, conversation })
-            }
+            None | Some(Value::Null) => return Some(PreviewOwner { turn, conversation }),
             Some(Value::String(source)) => {
                 if !seen.insert(source.as_str()) {
                     return None;
@@ -1212,7 +1226,9 @@ fn preview_owner<'a>(
 
 /// 关闭一开始就让已有观察失效并唤醒等待方，不等业务收尾。
 pub(crate) fn close(state: &mut SessionState) {
-    state.observers.retain(|observer| observer.strong_count() > 0);
+    state
+        .observers
+        .retain(|observer| observer.strong_count() > 0);
     for observer in state.observers.iter().filter_map(Weak::upgrade) {
         observer.finish(Some(Error::new("session-closed", 503)));
     }
@@ -1262,7 +1278,9 @@ fn deliver(
     qualify(session, observer, &owner)?;
     // 预览接通后显式携 partials(空数组清除旧值);真实草稿按本通知自己的
     // 提交边界逐项授权:先基础 read,再原 model 与原 producers,再全部复核。
-    authorize_notice_partials(session, observer, &view, notice.seq, &physical, &order, &owner)?;
+    authorize_notice_partials(
+        session, observer, &view, notice.seq, &physical, &order, &owner,
+    )?;
     // 初始项按原 call 首插顺序遍历当时可见的全部工具；后续通知用本批原序
     // changed ids 选择 call（首次去重、未知忽略）。整组共用同一 commitSeq。
     let call_refs = (!notice.initial).then(|| {
@@ -1352,11 +1370,7 @@ fn authorize_notice_partials(
 /// 一条预览 chunk 的交付:按它自己的固定快照逐项授权——先基础 read,再原
 /// model 与原 producers,再全部复核,最后 owner 与生命周期;不扫描最新消息,
 /// 不缓存授权结论。commitSeq 取捕获时 journal head,身份在入队时已固定。
-fn deliver_delta(
-    session: &Arc<Session>,
-    observer: &Observer,
-    event: DeltaEvent,
-) -> Result<Value> {
+fn deliver_delta(session: &Arc<Session>, observer: &Observer, event: DeltaEvent) -> Result<Value> {
     let (owner, physical, order) = {
         let state = session.lock();
         if session.closing() || state.journal.closed() {
@@ -1495,7 +1509,11 @@ fn turn_partial(session: &Arc<Session>, observer: &Observer, view: &Value) -> Re
             let Some(blocks) = observation.preview() else {
                 continue;
             };
-            let request = match state.journal.records().get(&format!("request:{}", identity.0)) {
+            let request = match state
+                .journal
+                .records()
+                .get(&format!("request:{}", identity.0))
+            {
                 Some(request) if request.is_object() => request,
                 _ => continue,
             };
@@ -1681,7 +1699,13 @@ mod tests {
         let queue = observer.lock();
         assert!(queue.ended);
         assert!(queue.pending.is_empty());
-        assert_eq!(queue.ending.as_ref().map(|error: &Error| error.code.clone()), Some("slow-observer".to_owned()));
+        assert_eq!(
+            queue
+                .ending
+                .as_ref()
+                .map(|error: &Error| error.code.clone()),
+            Some("slow-observer".to_owned())
+        );
     }
 
     #[test]
@@ -1704,18 +1728,24 @@ mod tests {
         };
         assert_eq!((first.seq, first.initial), (7, true));
         assert!(first.changed.is_empty());
-        assert_eq!((second.seq, second.changed), (9, vec!["input:a".to_owned(), "turn:t".to_owned()]));
+        assert_eq!(
+            (second.seq, second.changed),
+            (9, vec!["input:a".to_owned(), "turn:t".to_owned()])
+        );
         assert!(!second.initial);
     }
 
     #[test]
     fn the_first_end_reason_is_delivered_once_and_then_done() {
         let mut queue = Queue::default();
-        queue
-            .pending
-            .push_back(QueueItem::Notice(notice(1, true)));
+        queue.pending.push_back(QueueItem::Notice(notice(1, true)));
         queue.stop(Some(Error::new("session-closed", 503)));
-        assert_eq!(queue.take_end().map(|item| item.map_err(|error| error.code)), Some(Err("session-closed".to_owned())));
+        assert_eq!(
+            queue
+                .take_end()
+                .map(|item| item.map_err(|error| error.code)),
+            Some(Err("session-closed".to_owned()))
+        );
         assert!(queue.pending.is_empty());
         // 后续结束不抹掉已交付的原因，也不会重复保留它。
         queue.stop(Some(Error::new("slow-observer", 503)));
@@ -1766,23 +1796,31 @@ mod tests {
             );
         }
         let mut physical = std::collections::BTreeMap::new();
-        for key in ["message:main:1", "message:main:2", "message:main:5", "message:main:7"] {
+        for key in [
+            "message:main:1",
+            "message:main:2",
+            "message:main:5",
+            "message:main:7",
+        ] {
             physical.insert(key.to_owned(), records[key].clone());
         }
         // 兄弟分支把同 id 提交成了另一个版本：捕获路径的版本才是本输入的消息。
-        physical.insert("message:main:6".to_owned(), json!({"index": 6, "role": "user", "turnId": "t1", "content": "sibling"}));
+        physical.insert(
+            "message:main:6".to_owned(),
+            json!({"index": 6, "role": "user", "turnId": "t1", "content": "sibling"}),
+        );
         let prepared = message_prepared(records, "main", Some("t1"));
         let selected = super::select_messages(
             &[
-                "message:child:9".to_owned(),  // child/调查/委派会话：前缀不符
-                "message:main:x".to_owned(),   // 非数字后缀
-                "message:main:0".to_owned(),   // 0 号私有位置
+                "message:child:9".to_owned(), // child/调查/委派会话：前缀不符
+                "message:main:x".to_owned(),  // 非数字后缀
+                "message:main:0".to_owned(),  // 0 号私有位置
                 "message:main:1".to_owned(),
-                "message:main:1".to_owned(),   // 同批重复
-                "message:main:4".to_owned(),   // 不在捕获路径
-                "message:main:5".to_owned(),   // system 私有
-                "message:main:6".to_owned(),   // 兄弟分支版本
-                "message:main:7".to_owned(),   // 别的 turn
+                "message:main:1".to_owned(), // 同批重复
+                "message:main:4".to_owned(), // 不在捕获路径
+                "message:main:5".to_owned(), // system 私有
+                "message:main:6".to_owned(), // 兄弟分支版本
+                "message:main:7".to_owned(), // 别的 turn
                 "message:main:2".to_owned(),
             ],
             &physical,
@@ -1791,12 +1829,16 @@ mod tests {
         assert_eq!(selected, [1, 2]);
         // queued（未绑定 turn）输入与无消息上下文的 prepared 都不选消息。
         let queued = message_prepared(std::collections::BTreeMap::new(), "main", None);
-        assert!(super::select_messages(&["message:main:1".to_owned()], &physical, &queued).is_empty());
+        assert!(
+            super::select_messages(&["message:main:1".to_owned()], &physical, &queued).is_empty()
+        );
         let bare = crate::session::inputs::PreparedInput {
             value: Some(json!({"requestId": "r1", "status": "working"})),
             producers: Vec::new(),
             messages: None,
         };
-        assert!(super::select_messages(&["message:main:1".to_owned()], &physical, &bare).is_empty());
+        assert!(
+            super::select_messages(&["message:main:1".to_owned()], &physical, &bare).is_empty()
+        );
     }
 }

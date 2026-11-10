@@ -238,7 +238,7 @@ fn server(path: &Path, declaration: Channel, protocol: Arc<Script>, window: u64)
 }
 async fn open(owner: &AgentServer) -> Arc<Session> {
     owner
-        .create_session("adopt", ID, json!({"namespace":"test","id":"owner"}))
+        .create_session("adopt", ID, json!({"namespace":"test","id":"owner"}), None)
         .await
         .unwrap()
 }

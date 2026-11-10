@@ -527,6 +527,7 @@ async fn an_admitted_address_reaches_the_protocol_verbatim() {
                 "gen",
                 &Uuid::new_v4().to_string(),
                 json!({"namespace": "t", "id": "a"}),
+                None,
             )
             .await
             .unwrap();

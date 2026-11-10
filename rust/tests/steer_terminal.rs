@@ -106,7 +106,7 @@ fn server(
 }
 async fn open(owner: &AgentServer, id: &str) -> Arc<Session> {
     owner
-        .create_session("chat", id, json!({"namespace":"test","id":"alice"}))
+        .create_session("chat", id, json!({"namespace":"test","id":"alice"}), None)
         .await
         .unwrap()
 }

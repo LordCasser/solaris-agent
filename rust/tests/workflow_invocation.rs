@@ -106,7 +106,12 @@ fn server_with(
 }
 async fn open(owner: &AgentServer) -> Arc<Session> {
     owner
-        .create_session("flow", ID, json!({"namespace": "test", "id": "alice"}))
+        .create_session(
+            "flow",
+            ID,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
         .await
         .unwrap()
 }

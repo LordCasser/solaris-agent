@@ -10,13 +10,13 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use super::CancelScope;
 use super::handle::{Resume, Session};
 use super::state::{
     InvestigationState, SessionState, change, deadline_of, input_id, settled_as, settled_record,
     stopped_terminal, turn_id,
 };
 use super::submission::Submission;
-use super::CancelScope;
 use crate::core::conversation::{append_messages, closed_turn, read_messages};
 use crate::core::surface::submission_view;
 use crate::core::tool::stage_open_closures;
@@ -117,7 +117,10 @@ pub(crate) fn stage_closures(
         // 调查子树随父级同批收束;没有 child 时是空操作。
         crate::core::conversation::delegation::stage_turn_closures(state, changes, &turn, code);
         if let Some(value) = state.turns.get(&turn) {
-            changes.push(change(turn_id(&turn), closed_turn(value, "failed", None, None)));
+            changes.push(change(
+                turn_id(&turn),
+                closed_turn(value, "failed", None, None),
+            ));
         }
         let mut failed = entry.clone();
         failed["status"] = json!("failed");
@@ -293,7 +296,14 @@ pub(crate) fn settle(session: &Arc<Session>) -> Result<Option<Resume>> {
     };
     if let Some(stopped) = stopped {
         session.lock().recovering.take();
-        publish(session, &submission, &request_id, stopped, "cancelled", false)?;
+        publish(
+            session,
+            &submission,
+            &request_id,
+            stopped,
+            "cancelled",
+            false,
+        )?;
         return Ok(Some(schedule_resume(session)));
     }
     // 到期判定收尾不驱动:到期说明这轮已不可能从检查点继续,续行留给获准的
@@ -301,7 +311,14 @@ pub(crate) fn settle(session: &Arc<Session>) -> Result<Option<Resume>> {
     if expired(deadline_of(&record).as_deref()) {
         session.lock().recovering.take();
         let terminal = settled_as(&record, "failed", Some("deadline"));
-        publish(session, &submission, &request_id, terminal, "result-unknown", false)?;
+        publish(
+            session,
+            &submission,
+            &request_id,
+            terminal,
+            "result-unknown",
+            false,
+        )?;
         return Ok(Some(schedule_resume(session)));
     }
     close_investigations(session, &request_id, "result-unknown")?;

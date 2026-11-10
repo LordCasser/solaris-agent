@@ -1,0 +1,383 @@
+//! 每 channel 的全局实现标识:部署声明冻结面的 canonical JSON sha256。
+//!
+//! availableHash 在装配期对每个 channel 算一次,输入集是该 channel 声明冻结面
+//! 中**实际执行与恢复** session 的部分——kind、声明指令、解析后的目录模型身份
+//! (provider id + 目录条目)、排序后的解析工具名、采样声明(输出 token 上限)、
+//! 影响恢复的上限子集(`maxModelCalls`/`maxToolCalls`:恢复续行的轮次与调查按
+//! 原事实对新部署的上限重查)、每个 workflow/loop 命名配置的同形声明、委派目标
+//! 与 loop 间隔。其余一切不入哈希:provider 的传输声明(baseUrl/auth)、凭证、
+//! 回调与其他 channel 的声明面——无关 channel 或无关装配变化因此永远不可能把
+//! 一个 session 判成不兼容(根合同「Session 实现依赖和显式重绑定」)。
+//!
+//! 序列化取 canonical JSON:`serde_json` 的对象键按字典序输出(紧凑、无空白),
+//! 同一声明跨重启逐字节稳定;哈希值只在本语言声明面内比较,不承诺与其他语言
+//! 对同一声明的哈希逐字节相同——各语言的声明表达本身遵循各自惯例。
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::agent_server::Binding;
+use crate::definitions::WorkflowConfiguration;
+
+/// 一个 channel 的声明执行面,按 canonical JSON 可序列化的数据。
+pub(crate) fn descriptor(binding: &Binding) -> Value {
+    let channel = &binding.channel;
+    match channel {
+        crate::definitions::Channel::Generation(channel) => json!({
+            "kind": channel.kind(),
+            "instructions": channel.instructions,
+            "model": model_identity(&binding.provider, &binding.model_entry),
+            "sampling": sampling(channel.max_output_tokens),
+        }),
+        crate::definitions::Channel::Interactive(channel) => {
+            let mut descriptor = json!({
+                "kind": channel.kind(),
+                "instructions": channel.instructions,
+                "model": model_identity(&binding.provider, &binding.model_entry),
+                "sampling": sampling(channel.max_output_tokens),
+                "limits": recovery_limits(None, channel.max_tool_calls),
+                "tools": sorted_tools(&binding.tools),
+            });
+            if let Some(delegation) = &binding.delegation {
+                descriptor["delegation"] = delegation_descriptor(delegation);
+            }
+            descriptor
+        }
+        crate::definitions::Channel::Workflow(channel) => {
+            let mut descriptor = json!({
+                "kind": channel.kind(),
+                "limits": recovery_limits(channel.max_model_calls, channel.max_tool_calls),
+                "configurations": configurations(&binding.configurations),
+            });
+            if let Some(delegation) = &binding.delegation {
+                descriptor["delegation"] = delegation_descriptor(delegation);
+            }
+            descriptor
+        }
+        crate::definitions::Channel::Loop(channel) => {
+            let mut descriptor = json!({
+                "kind": channel.kind(),
+                "limits": recovery_limits(channel.max_model_calls, channel.max_tool_calls),
+                "configurations": configurations(&binding.configurations),
+                "intervalMs": channel.interval_ms,
+            });
+            if let Some(delegation) = &binding.delegation {
+                descriptor["delegation"] = delegation_descriptor(delegation);
+            }
+            descriptor
+        }
+    }
+}
+
+/// 一个 channel 的稳定 sha256:descriptor 的 canonical JSON 形式。
+pub(crate) fn hash(binding: &Binding) -> String {
+    let canonical = serde_json::to_string(&descriptor(binding)).expect("descriptor is JSON data");
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// 解析后的目录身份:请求冻结的 provider id 与目录条目。
+fn model_identity(provider: &Value, entry: &Value) -> Value {
+    json!({"provider": provider["id"], "entry": entry})
+}
+
+/// 一个采样声明:本语言的执行采样只有输出 token 上限,缺省不携带。
+fn sampling(max_output_tokens: Option<u64>) -> Value {
+    match max_output_tokens {
+        Some(max_output_tokens) => json!({"maxOutputTokens": max_output_tokens}),
+        None => json!({}),
+    }
+}
+
+/// 恢复查查的上限子集:只有声明了至少一项才携带该段。
+///
+/// `timeoutMs`/`maxQueuedInputs` 只在输入接纳时生效,`maxConcurrentTools` 创建
+/// 即随 session 快照固化——改变其中任何一个都无法改变既有 session 的执行或
+/// 恢复方式,所以不入哈希。
+fn recovery_limits(max_model_calls: Option<u64>, max_tool_calls: Option<u64>) -> Value {
+    let mut limits = serde_json::Map::new();
+    if let Some(max_model_calls) = max_model_calls {
+        limits.insert("maxModelCalls".into(), json!(max_model_calls));
+    }
+    if let Some(max_tool_calls) = max_tool_calls {
+        limits.insert("maxToolCalls".into(), json!(max_tool_calls));
+    }
+    Value::Object(limits)
+}
+
+/// channel 级解析工具名单:排序后的名字;generation/loop 无用户工具。
+fn sorted_tools(tools: &[std::sync::Arc<crate::definitions::ToolDefinition>]) -> Value {
+    let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    names.sort_unstable();
+    json!(names)
+}
+
+/// 一个 workflow/loop 命名配置的执行相关声明。
+fn configuration(configuration: &WorkflowConfiguration) -> Value {
+    let mut descriptor = json!({
+        "instructions": configuration.instructions,
+        "model": configuration.model,
+        "sampling": sampling(configuration.max_output_tokens),
+        "tools": sorted_declared_tools(&configuration.tools),
+    });
+    if let Some(end) = &configuration.end {
+        descriptor["end"] = end.clone();
+    }
+    descriptor
+}
+
+/// 配置声明的工具名(装配时已与注册求交):排序后的名字。
+fn sorted_declared_tools(tools: &[String]) -> Value {
+    let mut names = tools.to_vec();
+    names.sort();
+    json!(names)
+}
+
+/// 命名配置绑定:键是配置名(装配已保证唯一),字典序输出。
+fn configurations(resolved: &[crate::session::ResolvedConfiguration]) -> Value {
+    let configurations: BTreeMap<&str, Value> = resolved
+        .iter()
+        .map(|resolved| {
+            (
+                resolved.configuration.name.as_str(),
+                configuration(&resolved.configuration),
+            )
+        })
+        .collect();
+    json!(configurations)
+}
+
+/// 委派目标的已解析对话与递归上限:各 target 与命名配置同形。
+fn delegation_descriptor(delegation: &crate::session::DelegationBinding) -> Value {
+    let targets: BTreeMap<&str, Value> = delegation
+        .targets
+        .iter()
+        .map(|target| {
+            (
+                target.configuration.name.as_str(),
+                configuration(&target.configuration),
+            )
+        })
+        .collect();
+    json!({
+        "targets": targets,
+        "maxGeneration": delegation.max_generation,
+        "maxChildren": delegation.max_children,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures_util::future::BoxFuture;
+    use serde_json::{Value, json};
+
+    use super::{descriptor, hash};
+    use crate::definitions::{
+        Channel, GenerationChannel, InteractiveChannel, LoopChannel, Replay, ToolDefinition,
+        WorkflowChannel, WorkflowConfiguration, define_generation_channel, define_loop_channel,
+        define_workflow_channel,
+    };
+    use crate::server::agent_server::Binding;
+
+    fn provider() -> Value {
+        json!({
+            "id": "prov",
+            "type": "chat-completions",
+            "baseUrl": "https://example.invalid/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "key"},
+            "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 512}],
+        })
+    }
+
+    fn binding(channel: Channel) -> Binding {
+        Binding {
+            available_hash: String::new(),
+            provider: provider(),
+            model_entry: provider()["models"][0].clone(),
+            tools: Vec::new(),
+            configurations: Vec::new(),
+            delegation: None,
+            channel,
+        }
+    }
+
+    fn tool(name: &str) -> Arc<ToolDefinition> {
+        Arc::new(ToolDefinition {
+            name: name.into(),
+            description: "probe".into(),
+            parameters: json!({"type": "object"}),
+            parse: None,
+            execute: Arc::new(
+                |_value: Value| -> BoxFuture<'static, crate::errors::Result<Value>> {
+                    Box::pin(async { Ok(json!({})) })
+                },
+            ),
+            to_model: None,
+            sources: Vec::new(),
+            replay: Replay::Unsafe,
+        })
+    }
+
+    fn configuration(name: &str) -> WorkflowConfiguration {
+        WorkflowConfiguration {
+            name: name.into(),
+            model: "prov/text".into(),
+            instructions: "Investigate.".into(),
+            ..Default::default()
+        }
+    }
+
+    fn callbacks() -> (crate::definitions::Initial, crate::definitions::Advance) {
+        let initial: crate::definitions::Initial = Arc::new(|content: &str| Ok(json!(content)));
+        let advance: crate::definitions::Advance =
+            Arc::new(|_state: Value, _context: crate::WorkflowContext| Box::pin(async { Ok(()) }));
+        (initial, advance)
+    }
+
+    fn workflow_channel(name: &str) -> Channel {
+        let (initial, advance) = callbacks();
+        Channel::Workflow(WorkflowChannel {
+            name: name.into(),
+            version: "1".into(),
+            configurations: vec![configuration("main")],
+            max_model_calls: Some(8),
+            max_tool_calls: None,
+            max_concurrent_tools: None,
+            progress: None,
+            initial,
+            advance,
+            read_output: None,
+            delegation: None,
+        })
+    }
+
+    fn loop_channel() -> Channel {
+        let (initial, advance) = callbacks();
+        Channel::Loop(LoopChannel {
+            name: "tick".into(),
+            version: "1".into(),
+            interval_ms: 3_600_000,
+            configurations: vec![configuration("round")],
+            timeout_ms: None,
+            max_model_calls: None,
+            max_tool_calls: Some(4),
+            max_concurrent_tools: None,
+            progress: None,
+            initial,
+            advance,
+            read_output: None,
+            delegation: None,
+        })
+    }
+
+    #[test]
+    fn the_hash_is_stable_hex_of_the_canonical_descriptor() {
+        let generation = || {
+            define_generation_channel(GenerationChannel {
+                name: "gen".into(),
+                version: "1".into(),
+                model: "prov/text".into(),
+                instructions: "Answer.".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .into()
+        };
+        let first = hash(&binding(generation()));
+        assert_eq!(first.len(), 64);
+        assert_eq!(hash(&binding(generation())), first);
+        // 输入集随声明变化:改指令即得不同哈希。
+        let changed = || {
+            define_generation_channel(GenerationChannel {
+                name: "gen".into(),
+                version: "1".into(),
+                model: "prov/text".into(),
+                instructions: "Answer v2.".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .into()
+        };
+        assert_ne!(hash(&binding(changed())), first);
+    }
+
+    #[test]
+    fn the_descriptor_carries_only_execution_relevant_facts() {
+        // generation:kind、指令、目录身份与采样;无恢复上限可携带。
+        let generation = define_generation_channel(GenerationChannel {
+            name: "gen".into(),
+            version: "1".into(),
+            model: "prov/text".into(),
+            instructions: "Answer.".into(),
+            max_output_tokens: Some(256),
+            ..Default::default()
+        })
+        .unwrap();
+        let descriptor = descriptor(&binding(generation.clone().into()));
+        assert_eq!(
+            descriptor,
+            json!({
+                "kind": "generation",
+                "instructions": "Answer.",
+                "model": {"provider": "prov", "entry": provider()["models"][0]},
+                "sampling": {"maxOutputTokens": 256},
+            })
+        );
+        // generation 没有可声明的恢复上限,limits 段整体缺席。
+        assert!(descriptor.get("limits").is_none());
+        // provider 的传输声明不入哈希输入:descriptor 只携带目录身份。
+        assert!(descriptor["model"]["entry"].get("contextTokens").is_some());
+    }
+
+    #[test]
+    fn interactive_sorts_tools_and_keeps_declared_recovery_limits() {
+        let interactive = InteractiveChannel {
+            name: "chat".into(),
+            version: "1".into(),
+            model: "prov/text".into(),
+            instructions: "Chat.".into(),
+            max_tool_calls: Some(6),
+            tools: Some(vec!["beta".into(), "alpha".into()]),
+            ..Default::default()
+        };
+        let mut bound = binding(Channel::Interactive(interactive));
+        bound.tools = vec![tool("beta"), tool("alpha")];
+        let descriptor = descriptor(&bound);
+        // 声明序与解析序不同:哈希输入取排序后的名字。
+        assert_eq!(descriptor["tools"], json!(["alpha", "beta"]));
+        assert_eq!(descriptor["limits"], json!({"maxToolCalls": 6}));
+        assert!(descriptor.get("delegation").is_none());
+    }
+
+    #[test]
+    fn flow_kinds_carry_configurations_limits_and_interval() {
+        // workflow:恢复上限子集只携带已声明的 maxModelCalls。
+        let workflow = define_workflow_channel(match workflow_channel("flow") {
+            Channel::Workflow(channel) => channel,
+            _ => unreachable!(),
+        })
+        .unwrap();
+        assert_eq!(
+            descriptor(&binding(Channel::Workflow(workflow)))["limits"],
+            json!({"maxModelCalls": 8})
+        );
+        // loop:同一子集与 intervalMs;配置的 end 缺省不携带。
+        let looped = define_loop_channel(match loop_channel() {
+            Channel::Loop(channel) => channel,
+            _ => unreachable!(),
+        })
+        .unwrap();
+        let descriptor = descriptor(&binding(Channel::Loop(looped)));
+        assert_eq!(descriptor["limits"], json!({"maxToolCalls": 4}));
+        assert_eq!(descriptor["intervalMs"], 3_600_000);
+        assert!(descriptor["configurations"]["round"].get("end").is_none());
+    }
+}

@@ -908,7 +908,9 @@ mod tests {
             ],
         );
         assert_eq!(
-            super::select_attempts(journal.records(), journal.order()).unwrap_err().code,
+            super::select_attempts(journal.records(), journal.order())
+                .unwrap_err()
+                .code,
             "corrupt-session"
         );
 
@@ -917,7 +919,9 @@ mod tests {
             &[json!({"id": "attempt:bad:2", "value": {"number": 1, "status": "pending"}})],
         );
         assert_eq!(
-            super::select_attempts(other.records(), other.order()).unwrap_err().code,
+            super::select_attempts(other.records(), other.order())
+                .unwrap_err()
+                .code,
             "corrupt-session"
         );
     }

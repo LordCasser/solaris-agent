@@ -92,6 +92,9 @@ pub(crate) struct SessionParts {
     pub channel: Channel,
     pub provider: Value,
     pub model_entry: Value,
+    /// 本 channel 部署面的实现标识;新 session 创建即绑定它(初始批首存快照),
+    /// restore 换成持久 `binding` 记录的绑定哈希(无记录的旧日志不虚构)。
+    pub available_hash: String,
     pub journal: Journal,
     pub protocol: Arc<dyn Protocol>,
     pub authorize: Authorize,
@@ -111,6 +114,9 @@ pub struct Session {
     channel: Channel,
     provider: Value,
     model_entry: Value,
+    /// 本服务 channel 部署面的实现标识(装配期固定):视图的 `availableHash`、
+    /// 恢复门的漂移比较与 rebind 的目标标识都读它。
+    available_hash: String,
     protocol: Arc<dyn Protocol>,
     authorize: Authorize,
     resolve_credential: ResolveCredential,
@@ -167,6 +173,7 @@ impl Session {
             channel: parts.channel,
             provider: parts.provider,
             model_entry: parts.model_entry,
+            available_hash: parts.available_hash,
             protocol: parts.protocol,
             authorize: parts.authorize,
             resolve_credential: parts.resolve_credential,
@@ -180,6 +187,9 @@ impl Session {
             wake: watch::Sender::new(0),
             state: Mutex::new(SessionState::new(parts.journal, kind)),
         };
+        // 创建即绑定:初始批持久首存快照,活投影镜像同一绑定哈希(restore
+        // 随后按持久记录覆盖)。
+        session.lock().bound_hash = Some(session.available_hash.clone());
         if kind == SessionKind::Interactive {
             session.adopt_conversation()?;
         }
@@ -210,9 +220,21 @@ impl Session {
         let Some(created_at) = created_at else {
             return Err(Error::new("corrupt-session", 503));
         };
+        // 绑定指纹取持久 `binding` 记录的最新 revision;写入 binding 之前的旧
+        // 日志没有它,保持原行为:无 implementation 视图段、无恢复门、不虚构
+        // 绑定。形状偏离是会话损坏。
+        let bound_hash = match parts
+            .journal
+            .records()
+            .get(crate::records::binding::BINDING_KEY)
+        {
+            None => None,
+            Some(record) => Some(crate::records::binding::checked_bound(record)?),
+        };
         let record = parts.journal.records().get(schedule::LOOP_KEY).cloned();
         let kind = SessionKind::of(&parts.channel);
         let session = Self::new(parts, created_at)?;
+        session.lock().bound_hash = bound_hash;
         session.adopt_stop()?;
         session.adopt_inputs()?;
         session.adopt_inbox();
@@ -456,6 +478,15 @@ impl Session {
     /// 不流出正文，读取不写日志、不派发或恢复工作。
     pub fn view(&self) -> Result<Value> {
         self.check("read")?;
+        self.view_projection()
+    }
+
+    /// 视图体投影;调用方拥有 read 裁决。
+    ///
+    /// `list_sessions` 在自己的逐项授权后复用同一投影,一个已列 session 因此
+    /// 恰好只付它自己那次回调。各 kind 的视图都附带已保存的 create metadata
+    /// (克隆自 session 初始化记录;未保存 metadata 的 session 不携带该键)。
+    pub(crate) fn view_projection(&self) -> Result<Value> {
         let state = self.lock();
         let branch_view = super::branch_view::view(&state)?;
         let status = branch_view
@@ -474,6 +505,23 @@ impl Session {
         if let Some(summary) = branch_view {
             view["branch"] = summary["branch"].clone();
             view["active"] = summary["active"].clone();
+        }
+        if let Some(metadata) = state
+            .journal
+            .records()
+            .get("session")
+            .and_then(|record| record.get("metadata"))
+        {
+            view["metadata"] = clone(metadata);
+        }
+        // 绑定三元组恒附于有绑定的 session;写入 binding 之前的旧日志保持
+        // 原视图形状,不虚构绑定。
+        if let Some(bound_hash) = &state.bound_hash {
+            view["implementation"] = json!({
+                "boundHash": bound_hash,
+                "availableHash": self.available_hash,
+                "compatible": bound_hash == &self.available_hash,
+            });
         }
         Ok(view)
     }
@@ -516,6 +564,12 @@ impl Session {
         } else {
             self.settle_interrupted()?
         };
+        // 实现门先于 execute 门:按原绑定记录的工作不得在漂移后的部署下续行
+        // ——接受已变化部署的是 rebind,不是 recover。收尾段(上方)已按共享
+        // 停止顺序完成,session 保持可查询与既有通用取消。
+        if self.implementation_drifted() {
+            return Err(Error::new("implementation-incompatible", 409));
+        }
         self.check("execute")?;
         match resume {
             Some(resume) => resume.run(self),
@@ -553,7 +607,11 @@ impl Session {
             return Ok(Some(Resume::ResumeWait(submission)));
         }
         self.lock().recovering.take();
-        let code = if expired { "deadline" } else { "result-unknown" };
+        let code = if expired {
+            "deadline"
+        } else {
+            "result-unknown"
+        };
         if self.channel.is_interactive() {
             self.settle_interrupted_turn(&submission, &request_id, code)?;
         } else {
@@ -696,7 +754,7 @@ impl Session {
             &self.authorize,
             action,
             self.channel.name(),
-            &self.session_id,
+            Some(&self.session_id),
             &self.principal,
         )
     }
@@ -927,7 +985,10 @@ impl Session {
                 continue;
             };
             if request["purpose"] != "answer"
-                || !matches!(request["origin"].as_str(), Some("investigation" | "loop-round"))
+                || !matches!(
+                    request["origin"].as_str(),
+                    Some("investigation" | "loop-round")
+                )
                 || request["owner"]["submissionId"] != request_id
                 || request["owner"]["conversationKey"] != key
             {
@@ -942,7 +1003,11 @@ impl Session {
             .iter()
             .filter(|attempt| references.contains(attempt.request_reference))
             .count() as u64;
-        if state.turns.get(current_turn).is_some_and(|turn| turn["requestId"] == request_id) {
+        if state
+            .turns
+            .get(current_turn)
+            .is_some_and(|turn| turn["requestId"] == request_id)
+        {
             turns.insert(current_turn);
         }
         let tools = state
@@ -1134,6 +1199,11 @@ impl Session {
         &self.principal
     }
 
+    /// 本服务 channel 部署面的实现标识:视图、恢复门与 rebind 的比较基准。
+    pub(crate) fn available_hash(&self) -> &str {
+        &self.available_hash
+    }
+
     pub(crate) fn authorize(&self) -> &Authorize {
         &self.authorize
     }
@@ -1234,9 +1304,7 @@ impl Resume {
                     .ok_or_else(|| Error::new("corrupt-session", 503))?;
                 let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
                 crate::core::conversation::delegation::resume_after_restart(
-                    session,
-                    &record,
-                    &turn,
+                    session, &record, &turn,
                 );
                 session.notify_waiters();
                 start(session, &submission, &submission.request_id);
@@ -1308,40 +1376,77 @@ mod checkpoint_progress_tests {
         let directory = tempfile::tempdir().unwrap();
         let server = AgentServer::create(ServerOptions {
             data_dir: directory.path().into(),
-            channels: vec![WorkflowChannel {
-                name: "flow".into(), version: "1".into(),
-                configurations: vec![WorkflowConfiguration {
-                    name: "probe".into(), model: "prov/text".into(), ..Default::default()
-                }],
-                max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None,
-                initial: Arc::new(|_| Ok(json!({}))), progress: Some(Arc::new(|_| Ok(json!(false)))),
-                advance: Arc::new(|_, _| Box::pin(std::future::pending())),
-                read_output: None, delegation: None,
-            }.into()],
-            providers: vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
+            channels: vec![
+                WorkflowChannel {
+                    name: "flow".into(),
+                    version: "1".into(),
+                    configurations: vec![WorkflowConfiguration {
+                        name: "probe".into(),
+                        model: "prov/text".into(),
+                        ..Default::default()
+                    }],
+                    max_model_calls: None,
+                    max_tool_calls: None,
+                    max_concurrent_tools: None,
+                    initial: Arc::new(|_| Ok(json!({}))),
+                    progress: Some(Arc::new(|_| Ok(json!(false)))),
+                    advance: Arc::new(|_, _| Box::pin(std::future::pending())),
+                    read_output: None,
+                    delegation: None,
+                }
+                .into(),
+            ],
+            providers: vec![
+                json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
                 "auth":{"scheme":"bearer","credentialRef":"key"},
-                "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]})],
-            registered_tools: vec![], authorize: Arc::new(|_| Decision::Allow),
-            resolve_credential: Arc::new(|_, _| panic!("no model")), protocol: None,
-        }).unwrap();
-        let session = server.create_session("flow", "00000000-0000-4000-8000-000000000017",
-            json!({"namespace":"test","id":"owner"})).await.unwrap();
+                "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]}),
+            ],
+            registered_tools: vec![],
+            authorize: Arc::new(|_| Decision::Allow),
+            resolve_credential: Arc::new(|_, _| panic!("no model")),
+            protocol: None,
+        })
+        .unwrap();
+        let session = server
+            .create_session(
+                "flow",
+                "00000000-0000-4000-8000-000000000017",
+                json!({"namespace":"test","id":"owner"}),
+                None,
+            )
+            .await
+            .unwrap();
         session.submit("first", "body").unwrap();
-        let (basis, prospective) = session.prepare_checkpoint(json!("outer"), |_| Ok(())).unwrap();
+        let (basis, prospective) = session
+            .prepare_checkpoint(json!("outer"), |_| Ok(()))
+            .unwrap();
         let projected = session.evaluate_progress(prospective).unwrap();
         let original = session.checkpoint().unwrap();
         let rewritten = {
             let mut state = session.lock();
-            let changes = [change(checkpoint::WORKFLOW_KEY.to_owned(), original.clone())];
+            let changes = [change(
+                checkpoint::WORKFLOW_KEY.to_owned(),
+                original.clone(),
+            )];
             state.append(&changes).unwrap();
             state.apply(&changes);
             state.journal.seq()
         };
-        assert_eq!(session.checkpoint().unwrap(), original, "contents really are equal");
+        assert_eq!(
+            session.checkpoint().unwrap(),
+            original,
+            "contents really are equal"
+        );
         assert!(rewritten > basis);
-        let error = session.commit_projected_checkpoint(basis, projected, |_| Ok(())).unwrap_err();
+        let error = session
+            .commit_projected_checkpoint(basis, projected, |_| Ok(()))
+            .unwrap_err();
         assert_eq!(error.code, "invalid-workflow-call");
-        assert_eq!(session.lock().journal.seq(), rewritten, "no outer checkpoint, progress or point append");
+        assert_eq!(
+            session.lock().journal.seq(),
+            rewritten,
+            "no outer checkpoint, progress or point append"
+        );
         assert_eq!(session.checkpoint().unwrap(), original);
         server.close().await;
     }
@@ -1444,6 +1549,7 @@ mod response_adoption_fault_tests {
                 "adopt",
                 "00000000-0000-4000-8000-000000000023",
                 json!({"namespace":"test","id":"owner"}),
+                None,
             )
             .await
             .unwrap();
@@ -1524,13 +1630,15 @@ mod response_adoption_fault_tests {
 #[cfg(test)]
 mod tool_activity_liveness_tests {
     use super::*;
+    use crate::definitions::{
+        Execute, InteractiveChannel, Parse, Replay, define_interactive_channel,
+    };
+    use crate::llm::ModelStream;
+    use crate::server::{AgentServer, ServerOptions};
+    use futures_util::FutureExt;
     use std::collections::{BTreeSet, VecDeque};
     use std::sync::Weak;
     use std::time::Duration;
-    use futures_util::FutureExt;
-    use crate::definitions::{Execute, InteractiveChannel, Parse, Replay, define_interactive_channel};
-    use crate::llm::ModelStream;
-    use crate::server::{AgentServer, ServerOptions};
     use tokio::sync::Semaphore;
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -1544,10 +1652,16 @@ mod tool_activity_liveness_tests {
     #[async_trait::async_trait]
     impl Protocol for Script {
         async fn stream(&self, request: Value) -> Result<ModelStream> {
-            let child = request["payload"]["messages"][0]["content"].as_str().unwrap_or_default().contains("Child probe.");
+            let child = request["payload"]["messages"][0]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Child probe.");
             let events = if child { &self.child } else { &self.main };
-            let event = events.lock().unwrap().pop_front().unwrap_or_else(||
-                json!({"type":"result", "text":"done", "stop":"stop"}));
+            let event = events
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| json!({"type":"result", "text":"done", "stop":"stop"}));
             Ok(Box::pin(futures_util::stream::once(async { Ok(event) })))
         }
     }
@@ -1575,18 +1689,30 @@ mod tool_activity_liveness_tests {
         authorize: Authorize,
     ) -> AgentServer {
         let channel = define_interactive_channel(InteractiveChannel {
-            name:"chat".into(), version:"1".into(), model:"prov/text".into(),
-            instructions:"Briefly".into(), tools:Some(vec!["echo".into()]),
-            max_concurrent_tools:Some(width),
-            delegation:Some(crate::definitions::define_delegation(crate::definitions::Delegation {
-                max_generation:1, max_children:4,
-                targets:vec![WorkflowConfiguration {
-                    name:"probe".into(), model:"prov/text".into(), instructions:"Child probe.".into(),
-                    tools:vec!["echo".into()], end:Some(json!({"type":"object"})), ..Default::default()
-                }],
-            }).unwrap()),
+            name: "chat".into(),
+            version: "1".into(),
+            model: "prov/text".into(),
+            instructions: "Briefly".into(),
+            tools: Some(vec!["echo".into()]),
+            max_concurrent_tools: Some(width),
+            delegation: Some(
+                crate::definitions::define_delegation(crate::definitions::Delegation {
+                    max_generation: 1,
+                    max_children: 4,
+                    targets: vec![WorkflowConfiguration {
+                        name: "probe".into(),
+                        model: "prov/text".into(),
+                        instructions: "Child probe.".into(),
+                        tools: vec!["echo".into()],
+                        end: Some(json!({"type":"object"})),
+                        ..Default::default()
+                    }],
+                })
+                .unwrap(),
+            ),
             ..Default::default()
-        }).unwrap();
+        })
+        .unwrap();
         fixture_channel(path, channel.into(), events, execute, parse, authorize)
     }
 
@@ -1599,32 +1725,60 @@ mod tool_activity_liveness_tests {
         authorize: Authorize,
     ) -> AgentServer {
         AgentServer::create(ServerOptions {
-            data_dir:path.to_owned(), channels:vec![channel], providers:vec![provider()],
-            authorize, resolve_credential:Arc::new(|_, _| Ok("secret".into())),
-            protocol:Some(Arc::new(Script {
-                main:Mutex::new(events.into()),
-                child:Mutex::new(vec![tools(&["echo"]), tools(&["end"])].into()),
+            data_dir: path.to_owned(),
+            channels: vec![channel],
+            providers: vec![provider()],
+            authorize,
+            resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+            protocol: Some(Arc::new(Script {
+                main: Mutex::new(events.into()),
+                child: Mutex::new(vec![tools(&["echo"]), tools(&["end"])].into()),
             })),
-            registered_tools:vec![ToolDefinition {
-                name:"echo".into(), description:"Echo".into(), parameters:json!({"type":"object"}),
-                parse, execute, to_model:None, sources:vec![], replay:Replay::Unsafe,
+            registered_tools: vec![ToolDefinition {
+                name: "echo".into(),
+                description: "Echo".into(),
+                parameters: json!({"type":"object"}),
+                parse,
+                execute,
+                to_model: None,
+                sources: vec![],
+                replay: Replay::Unsafe,
             }],
-        }).unwrap()
+        })
+        .unwrap()
     }
 
     async fn open(server: &AgentServer, slot: &Slot) -> Arc<Session> {
-        let session = server.create_session("chat", "00000000-0000-4000-8000-000000000001", json!({"namespace":"test", "id":"alice"})).await.unwrap();
+        let session = server
+            .create_session(
+                "chat",
+                "00000000-0000-4000-8000-000000000001",
+                json!({"namespace":"test", "id":"alice"}),
+                None,
+            )
+            .await
+            .unwrap();
         *slot.lock().unwrap() = Arc::downgrade(&session);
         assert!(session.lock().active_tool_calls.is_empty());
         session
     }
 
     fn active(slot: &Slot) -> BTreeSet<String> {
-        slot.lock().unwrap().upgrade().unwrap().lock().active_tool_calls.clone()
+        slot.lock()
+            .unwrap()
+            .upgrade()
+            .unwrap()
+            .lock()
+            .active_tool_calls
+            .clone()
     }
 
     async fn entered(signal: &Semaphore, count: usize) {
-        tokio::time::timeout(WAIT, signal.acquire_many(count as u32)).await.unwrap().unwrap().forget();
+        tokio::time::timeout(WAIT, signal.acquire_many(count as u32))
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
     }
 
     async fn finish(submission: &Submission) -> Value {
@@ -1642,10 +1796,18 @@ mod tool_activity_liveness_tests {
             let releases = Arc::new([Semaphore::new(0), Semaphore::new(0)]);
             let references = Arc::new(Mutex::new(Vec::new()));
             let execute: Execute = {
-                let (slot, started, releases, references) = (slot.clone(), started.clone(), releases.clone(), references.clone());
+                let (slot, started, releases, references) = (
+                    slot.clone(),
+                    started.clone(),
+                    releases.clone(),
+                    references.clone(),
+                );
                 Arc::new(move |context| {
                     let reference = context["callRef"].as_str().unwrap().to_owned();
-                    assert!(active(&slot).contains(&reference), "register before synchronous host callback");
+                    assert!(
+                        active(&slot).contains(&reference),
+                        "register before synchronous host callback"
+                    );
                     // Also exercise a normal authorized reentrant Session read without a held state lock.
                     slot.lock().unwrap().upgrade().unwrap().view().unwrap();
                     references.lock().unwrap().push(reference);
@@ -1654,11 +1816,22 @@ mod tool_activity_liveness_tests {
                     Box::pin(async move {
                         started.add_permits(1);
                         releases[index].acquire().await.unwrap().forget();
-                        if index == 1 { Err(Error::new("tool-failed", 400)) } else { Ok(json!("ok")) }
+                        if index == 1 {
+                            Err(Error::new("tool-failed", 400))
+                        } else {
+                            Ok(json!("ok"))
+                        }
                     })
                 })
             };
-            let server = fixture(directory.path(), width, vec![tools(&["echo", "echo"])], execute, None, Arc::new(|_| Decision::Allow));
+            let server = fixture(
+                directory.path(),
+                width,
+                vec![tools(&["echo", "echo"])],
+                execute,
+                None,
+                Arc::new(|_| Decision::Allow),
+            );
             let session = open(&server, &slot).await;
             let submission = session.submit("r1", "question").unwrap();
             entered(&started, width as usize).await;
@@ -1669,8 +1842,12 @@ mod tool_activity_liveness_tests {
             } else {
                 // Wait until join_all consumes the first result while the second stays held.
                 tokio::time::timeout(WAIT, async {
-                    while active(&slot).len() != 1 { tokio::task::yield_now().await; }
-                }).await.unwrap();
+                    while active(&slot).len() != 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
             }
             let second = references.lock().unwrap()[1].clone();
             assert_eq!(active(&slot), BTreeSet::from([second]));
@@ -1693,8 +1870,17 @@ mod tool_activity_liveness_tests {
                 let policy_slot = slot.clone();
                 let authorize: Authorize = Arc::new(move |access| {
                     if access["action"] == "execute" && access["tool"]["name"] == "echo" {
-                        assert!(active(&policy_slot).is_empty(), "authorization callback has no active dispatch");
-                        return if mode == "deny" { Decision::Deny } else if mode == "unknown" { Decision::Unknown } else { Decision::Allow };
+                        assert!(
+                            active(&policy_slot).is_empty(),
+                            "authorization callback has no active dispatch"
+                        );
+                        return if mode == "deny" {
+                            Decision::Deny
+                        } else if mode == "unknown" {
+                            Decision::Unknown
+                        } else {
+                            Decision::Allow
+                        };
                     }
                     Decision::Allow
                 });
@@ -1705,12 +1891,26 @@ mod tool_activity_liveness_tests {
                         Err(Error::new("invalid-arguments", 400))
                     }) as Parse
                 });
-                let server = fixture(directory.path(), width, vec![tools(&["echo", "echo"])],
-                    Arc::new(|_| panic!("rejected call must never execute")), parse, authorize);
+                let server = fixture(
+                    directory.path(),
+                    width,
+                    vec![tools(&["echo", "echo"])],
+                    Arc::new(|_| panic!("rejected call must never execute")),
+                    parse,
+                    authorize,
+                );
                 let session = open(&server, &slot).await;
                 let submission = session.submit("r1", "question").unwrap();
                 let outcome = finish(&submission).await;
-                assert_eq!(outcome["status"], if mode == "unknown" { "blocked" } else { "completed" }, "width={width} mode={mode} outcome={outcome}");
+                assert_eq!(
+                    outcome["status"],
+                    if mode == "unknown" {
+                        "blocked"
+                    } else {
+                        "completed"
+                    },
+                    "width={width} mode={mode} outcome={outcome}"
+                );
                 assert!(active(&slot).is_empty());
                 server.close().await;
             }
@@ -1721,7 +1921,14 @@ mod tool_activity_liveness_tests {
     async fn a_local_guard_does_not_create_a_persisted_tool_fact() {
         let directory = tempfile::tempdir().unwrap();
         let slot: Slot = Arc::default();
-        let server = fixture(directory.path(), 1, vec![], Arc::new(|_| panic!("no execute")), None, Arc::new(|_| Decision::Allow));
+        let server = fixture(
+            directory.path(),
+            1,
+            vec![],
+            Arc::new(|_| panic!("no execute")),
+            None,
+            Arc::new(|_| Decision::Allow),
+        );
         let session = open(&server, &slot).await;
         let seq = session.lock().journal.seq();
         let guard = session.track_tool("local-only");
@@ -1746,29 +1953,64 @@ mod tool_activity_liveness_tests {
             Arc::new(move |context| {
                 let session = slot.lock().unwrap().upgrade().unwrap();
                 let state = session.lock();
-                assert!(state.investigations.values().any(|entry| entry.conversation["conversationId"] == context["conversationId"]));
-                assert!(state.active_tool_calls.contains(context["callRef"].as_str().unwrap()));
+                assert!(
+                    state
+                        .investigations
+                        .values()
+                        .any(|entry| entry.conversation["conversationId"]
+                            == context["conversationId"])
+                );
+                assert!(
+                    state
+                        .active_tool_calls
+                        .contains(context["callRef"].as_str().unwrap())
+                );
                 drop(state);
                 let (started, release) = (started.clone(), release.clone());
-                Box::pin(async move { started.add_permits(1); release.acquire().await.unwrap().forget(); Ok(json!({})) })
+                Box::pin(async move {
+                    started.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                    Ok(json!({}))
+                })
             })
         };
         let channel = define_workflow_channel(WorkflowChannel {
-            name:"chat".into(), version:"1".into(), max_concurrent_tools:Some(2),
-            configurations:vec![WorkflowConfiguration {
-                name:"probe".into(), model:"prov/text".into(), instructions:"Investigate".into(),
-                tools:vec!["echo".into()], end:Some(json!({"type":"object"})), ..Default::default()
+            name: "chat".into(),
+            version: "1".into(),
+            max_concurrent_tools: Some(2),
+            configurations: vec![WorkflowConfiguration {
+                name: "probe".into(),
+                model: "prov/text".into(),
+                instructions: "Investigate".into(),
+                tools: vec!["echo".into()],
+                end: Some(json!({"type":"object"})),
+                ..Default::default()
             }],
             progress: None,
-            initial:Arc::new(|_| Ok(json!({}))),
-            advance:Arc::new(|_, context| Box::pin(async move {
-                let candidate = context.investigate("lookup", "probe", Some("inspect")).await?;
-                context.finish(candidate)?;
-                Ok(())
-            })),
-            max_model_calls:None, max_tool_calls:None, read_output:None, delegation:None,
-        }).unwrap();
-        let server = fixture_channel(directory.path(), channel.into(), vec![tools(&["echo", "echo"]), tools(&["end"])], execute, None, Arc::new(|_| Decision::Allow));
+            initial: Arc::new(|_| Ok(json!({}))),
+            advance: Arc::new(|_, context| {
+                Box::pin(async move {
+                    let candidate = context
+                        .investigate("lookup", "probe", Some("inspect"))
+                        .await?;
+                    context.finish(candidate)?;
+                    Ok(())
+                })
+            }),
+            max_model_calls: None,
+            max_tool_calls: None,
+            read_output: None,
+            delegation: None,
+        })
+        .unwrap();
+        let server = fixture_channel(
+            directory.path(),
+            channel.into(),
+            vec![tools(&["echo", "echo"]), tools(&["end"])],
+            execute,
+            None,
+            Arc::new(|_| Decision::Allow),
+        );
         let session = open(&server, &slot).await;
         let submission = session.submit("r1", "question").unwrap();
         entered(&started, 2).await;
@@ -1788,52 +2030,108 @@ mod tool_activity_liveness_tests {
             let (slot, started) = (slot.clone(), started.clone());
             Arc::new(move |context| {
                 let session = slot.lock().unwrap().upgrade().unwrap();
-                assert_ne!(context["conversationId"], session.conversation_id_of(Target::Main));
-                assert!(session.lock().active_tool_calls.contains(context["callRef"].as_str().unwrap()));
+                assert_ne!(
+                    context["conversationId"],
+                    session.conversation_id_of(Target::Main)
+                );
+                assert!(
+                    session
+                        .lock()
+                        .active_tool_calls
+                        .contains(context["callRef"].as_str().unwrap())
+                );
                 let started = started.clone();
-                Box::pin(async move { started.add_permits(1); std::future::pending().await })
+                Box::pin(async move {
+                    started.add_permits(1);
+                    std::future::pending().await
+                })
             })
         };
         let mut create = tools(&["conversation_create", "conversation_observe"]);
-        create["toolCalls"][0]["arguments"] = json!(json!({"key":"child", "target":"probe", "material":"inspect"}).to_string());
+        create["toolCalls"][0]["arguments"] =
+            json!(json!({"key":"child", "target":"probe", "material":"inspect"}).to_string());
         create["toolCalls"][1]["arguments"] = json!(json!({"wait":true}).to_string());
-        let server = fixture(directory.path(), 2, vec![create], execute, None, Arc::new(|_| Decision::Allow));
+        let server = fixture(
+            directory.path(),
+            2,
+            vec![create],
+            execute,
+            None,
+            Arc::new(|_| Decision::Allow),
+        );
         let session = open(&server, &slot).await;
         session.submit("r1", "question").unwrap();
         entered(&started, 1).await;
         let observe_ref = tokio::time::timeout(WAIT, async {
             loop {
                 let state = session.lock();
-                let reference = state.calls.iter().find(|(reference, call)|
-                    call["name"] == "conversation_observe" && state.active_tool_calls.contains(*reference)
-                    && call["prepared"]["wait"] == true
-                ).map(|(reference, _)| reference.clone());
+                let reference = state
+                    .calls
+                    .iter()
+                    .find(|(reference, call)| {
+                        call["name"] == "conversation_observe"
+                            && state.active_tool_calls.contains(*reference)
+                            && call["prepared"]["wait"] == true
+                    })
+                    .map(|(reference, _)| reference.clone());
                 drop(state);
-                if let Some(reference) = reference { break reference; }
+                if let Some(reference) = reference {
+                    break reference;
+                }
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
-        assert_eq!(session.lock().active_tool_calls.len(), 2, "child execute and actual coordinator await");
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            session.lock().active_tool_calls.len(),
+            2,
+            "child execute and actual coordinator await"
+        );
         tokio::time::timeout(WAIT, server.close()).await.unwrap();
         assert!(session.lock().active_tool_calls.is_empty());
-        let reopened = fixture(directory.path(), 2, vec![], Arc::new(|_| panic!("resume must not execute a user tool")), None, Arc::new(|_| Decision::Allow));
+        let reopened = fixture(
+            directory.path(),
+            2,
+            vec![],
+            Arc::new(|_| panic!("resume must not execute a user tool")),
+            None,
+            Arc::new(|_| Decision::Allow),
+        );
         let restored = open(&reopened, &slot).await;
         let (record, submission, seq) = {
             let state = restored.lock();
-            assert!(state.active_tool_calls.is_empty(), "cold replay never registers");
-            (state.inputs["r1"].clone(), state.submissions["r1"].clone(), state.journal.seq())
+            assert!(
+                state.active_tool_calls.is_empty(),
+                "cold replay never registers"
+            );
+            (
+                state.inputs["r1"].clone(),
+                state.submissions["r1"].clone(),
+                state.journal.seq(),
+            )
         };
         // Drive the exact before_round/resume consumer used by explicit recovery, while its
         // persisted working child remains held. No new dispatch, append or model send occurs.
         let mut resumed = Box::pin(crate::core::conversation::delegation::before_round(
-            &restored, &submission, &record, Target::Main,
-            record["turnId"].as_str().unwrap(), None,
+            &restored,
+            &submission,
+            &record,
+            Target::Main,
+            record["turnId"].as_str().unwrap(),
+            None,
         ));
         assert!(resumed.as_mut().now_or_never().is_none());
-        assert_eq!(restored.lock().active_tool_calls, BTreeSet::from([observe_ref]));
+        assert_eq!(
+            restored.lock().active_tool_calls,
+            BTreeSet::from([observe_ref])
+        );
         assert_eq!(restored.lock().journal.seq(), seq);
         drop(resumed);
-        assert!(restored.lock().active_tool_calls.is_empty(), "dropping resumed wait releases original identity");
+        assert!(
+            restored.lock().active_tool_calls.is_empty(),
+            "dropping resumed wait releases original identity"
+        );
         reopened.close().await;
     }
 
@@ -1844,20 +2142,30 @@ mod tool_activity_liveness_tests {
         let entered_signal = Arc::new(Semaphore::new(0));
         let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let authorize: Authorize = {
-            let (slot, entered_signal, release) = (slot.clone(), entered_signal.clone(), release.clone());
+            let (slot, entered_signal, release) =
+                (slot.clone(), entered_signal.clone(), release.clone());
             Arc::new(move |access| {
                 if access["tool"]["name"] == "echo" {
                     assert!(active(&slot).is_empty());
                     entered_signal.add_permits(1);
                     let (lock, changed) = &*release;
-                    let _released = changed.wait_while(lock.lock().unwrap(), |released| !*released).unwrap();
+                    let _released = changed
+                        .wait_while(lock.lock().unwrap(), |released| !*released)
+                        .unwrap();
                     assert!(active(&slot).is_empty());
                     return Decision::Deny;
                 }
                 Decision::Allow
             })
         };
-        let server = fixture(directory.path(), 1, vec![tools(&["echo"])], Arc::new(|_| panic!("denied")), None, authorize);
+        let server = fixture(
+            directory.path(),
+            1,
+            vec![tools(&["echo"])],
+            Arc::new(|_| panic!("denied")),
+            None,
+            authorize,
+        );
         let session = open(&server, &slot).await;
         let submission = session.submit("r1", "question").unwrap();
         entered(&entered_signal, 1).await;
@@ -1881,10 +2189,20 @@ mod tool_activity_liveness_tests {
                 Arc::new(move |context| {
                     assert!(active(&slot).contains(context["callRef"].as_str().unwrap()));
                     let started = started.clone();
-                    Box::pin(async move { started.add_permits(1); std::future::pending().await })
+                    Box::pin(async move {
+                        started.add_permits(1);
+                        std::future::pending().await
+                    })
                 })
             };
-            let server = fixture(directory.path(), 2, vec![tools(&["echo", "echo"])], execute, None, Arc::new(|_| Decision::Allow));
+            let server = fixture(
+                directory.path(),
+                2,
+                vec![tools(&["echo", "echo"])],
+                execute,
+                None,
+                Arc::new(|_| Decision::Allow),
+            );
             let session = open(&server, &slot).await;
             let submission = session.submit("r1", "question").unwrap();
             entered(&started, 2).await;
@@ -1892,13 +2210,31 @@ mod tool_activity_liveness_tests {
             if closing {
                 tokio::time::timeout(WAIT, server.close()).await.unwrap();
             } else {
-                tokio::time::timeout(WAIT, session.cancel(Default::default())).await.unwrap().unwrap();
+                tokio::time::timeout(WAIT, session.cancel(Default::default()))
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(finish(&submission).await["status"], "cancelled");
                 server.close().await;
             }
             assert!(active(&slot).is_empty());
-            let reopened = fixture(directory.path(), 2, vec![], Arc::new(|_| panic!("cold open dispatch")), None, Arc::new(|_| Decision::Allow));
-            let restored = reopened.create_session("chat", "00000000-0000-4000-8000-000000000001", json!({"namespace":"test", "id":"alice"})).await.unwrap();
+            let reopened = fixture(
+                directory.path(),
+                2,
+                vec![],
+                Arc::new(|_| panic!("cold open dispatch")),
+                None,
+                Arc::new(|_| Decision::Allow),
+            );
+            let restored = reopened
+                .create_session(
+                    "chat",
+                    "00000000-0000-4000-8000-000000000001",
+                    json!({"namespace":"test", "id":"alice"}),
+                    None,
+                )
+                .await
+                .unwrap();
             assert!(restored.lock().active_tool_calls.is_empty());
             reopened.close().await;
         }
@@ -1927,49 +2263,89 @@ mod investigation_budget_tests {
         journal.close();
         let journal = Journal::open(path).unwrap();
         let channel = define_loop_channel(LoopChannel {
-            name: "flow".into(), version: "1".into(), interval_ms: 3_600_000,
+            name: "flow".into(),
+            version: "1".into(),
+            interval_ms: 3_600_000,
             configurations: vec![WorkflowConfiguration {
-                name: "probe".into(), model: "prov/text".into(),
-                instructions: "Probe".into(), ..Default::default()
+                name: "probe".into(),
+                model: "prov/text".into(),
+                instructions: "Probe".into(),
+                ..Default::default()
             }],
             progress: None,
             initial: Arc::new(|_| Ok(json!({}))),
             advance: Arc::new(|_, _| Box::pin(async { Ok(()) })),
-            timeout_ms: None, max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None,
+            timeout_ms: None,
+            max_model_calls: None,
+            max_tool_calls: None,
+            max_concurrent_tools: None,
             read_output: None,
             delegation: None,
-        }).unwrap().into();
-        let session = Session::new(SessionParts {
-            session_id: "budget".into(), channel, journal,
-            provider: Value::Null, model_entry: Value::Null,
-            protocol: Arc::new(UnusedProtocol), authorize: Arc::new(|_| Decision::Allow),
-            resolve_credential: Arc::new(|_, _| Ok("secret".into())),
-            principal: json!({}), tools: vec![], configurations: vec![], delegation: None,
-        }, "2026-01-01T00:00:00Z".into()).unwrap();
+        })
+        .unwrap()
+        .into();
+        let session = Session::new(
+            SessionParts {
+                session_id: "budget".into(),
+                channel,
+                journal,
+                available_hash: "h".into(),
+                provider: Value::Null,
+                model_entry: Value::Null,
+                protocol: Arc::new(UnusedProtocol),
+                authorize: Arc::new(|_| Decision::Allow),
+                resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+                principal: json!({}),
+                tools: vec![],
+                configurations: vec![],
+                delegation: None,
+            },
+            "2026-01-01T00:00:00Z".into(),
+        )
+        .unwrap();
         session.adopt_inputs().unwrap();
         session
     }
 
-    fn request(reference: &str, turn: &str, key: &str, input: &str, purpose: &str, origin: &str) -> Value {
-        change(format!("request:{reference}"), json!({
-            "purpose": purpose, "origin": origin,
-            "owner": {"submissionId": input, "conversationKey": key, "turnId": turn}
-        }))
+    fn request(
+        reference: &str,
+        turn: &str,
+        key: &str,
+        input: &str,
+        purpose: &str,
+        origin: &str,
+    ) -> Value {
+        change(
+            format!("request:{reference}"),
+            json!({
+                "purpose": purpose, "origin": origin,
+                "owner": {"submissionId": input, "conversationKey": key, "turnId": turn}
+            }),
+        )
     }
 
     fn attempt(id: &str, number: u64, status: &str) -> Value {
-        change(format!("attempt:{id}"), json!({
-            "number": number, "status": status,
-            "startedAt": "2026-01-01T00:00:00Z", "usage": {"inputTokens": 7}
-        }))
+        change(
+            format!("attempt:{id}"),
+            json!({
+                "number": number, "status": status,
+                "startedAt": "2026-01-01T00:00:00Z", "usage": {"inputTokens": 7}
+            }),
+        )
     }
 
     fn call(turn: &str, input: &str, status: &str) -> [Value; 2] {
         [
-            change(format!("turn:{turn}"), json!({"turnId": turn, "requestId": input})),
-            change(format!("call:{turn}"), json!({
-                "callRef": turn, "turnId": turn, "requestId": input, "status": status
-            })),
+            change(
+                format!("turn:{turn}"),
+                json!({"turnId": turn, "requestId": input}),
+            ),
+            change(
+                format!("call:{turn}"),
+                json!({
+                    "callRef": turn, "turnId": turn, "requestId": input, "status": status
+                }),
+            ),
         ]
     }
 
@@ -1979,26 +2355,83 @@ mod investigation_budget_tests {
             let directory = tempfile::tempdir().unwrap();
             let key = format!("conversation:investigation:{scope}lookup");
             let mut changes = vec![
-                request("answer:one", "old-one", &key, "original", "answer", "investigation"),
+                request(
+                    "answer:one",
+                    "old-one",
+                    &key,
+                    "original",
+                    "answer",
+                    "investigation",
+                ),
                 attempt("answer:one", 1, "failed"), // legacy stop-unknown still costs
                 attempt("answer:one:2", 2, "pending"),
                 request("two", "old-two", &key, "original", "answer", "loop-round"),
                 attempt("two", 1, "pending"),
                 attempt("two:1", 1, "succeeded"), // one authoritative logical attempt
-                request("frozen", "frozen", &key, "original", "answer", "investigation"),
+                request(
+                    "frozen",
+                    "frozen",
+                    &key,
+                    "original",
+                    "answer",
+                    "investigation",
+                ),
             ];
             changes[1]["value"]["error"] = json!({"code": "stop-unknown"});
             for (reference, input, purpose, origin, conversation) in [
                 ("ask", "original", "ask", "investigation", key.clone()),
-                ("summary", "original", "summary", "investigation", key.clone()),
+                (
+                    "summary",
+                    "original",
+                    "summary",
+                    "investigation",
+                    key.clone(),
+                ),
                 ("child", "original", "answer", "child-workflow", key.clone()),
-                ("generation", "original", "answer", "generation", key.clone()),
-                ("sibling", "original", "answer", "investigation", format!("{key}-sibling")),
-                ("round", "original", "answer", "loop-round", "conversation:investigation:r99:lookup".into()),
-                ("ancestor", "ancestor", "answer", "investigation", key.clone()),
-                ("direct", "original", "answer", "investigation", String::new()),
+                (
+                    "generation",
+                    "original",
+                    "answer",
+                    "generation",
+                    key.clone(),
+                ),
+                (
+                    "sibling",
+                    "original",
+                    "answer",
+                    "investigation",
+                    format!("{key}-sibling"),
+                ),
+                (
+                    "round",
+                    "original",
+                    "answer",
+                    "loop-round",
+                    "conversation:investigation:r99:lookup".into(),
+                ),
+                (
+                    "ancestor",
+                    "ancestor",
+                    "answer",
+                    "investigation",
+                    key.clone(),
+                ),
+                (
+                    "direct",
+                    "original",
+                    "answer",
+                    "investigation",
+                    String::new(),
+                ),
             ] {
-                changes.push(request(reference, reference, &conversation, input, purpose, origin));
+                changes.push(request(
+                    reference,
+                    reference,
+                    &conversation,
+                    input,
+                    purpose,
+                    origin,
+                ));
                 changes.push(attempt(&format!("{reference}:1"), 1, "pending"));
                 changes.extend(call(reference, input, "not-executed"));
             }
@@ -2008,10 +2441,28 @@ mod investigation_budget_tests {
             let session = seeded(&directory.path().join("session.jsonl"), &changes);
             let before = std::fs::read(directory.path().join("session.jsonl")).unwrap();
             // Current turn has no request yet; old-one's two attempts do not double its call.
-            assert_eq!(session.investigation_usage("original", &key, "current").unwrap(), (3, 3));
-            assert_eq!(session.investigation_usage("original", &key, "old-two").unwrap(), (3, 2));
-            assert_eq!(session.investigation_usage("other-input", &key, "current").unwrap(), (0, 0));
-            assert_eq!(std::fs::read(directory.path().join("session.jsonl")).unwrap(), before);
+            assert_eq!(
+                session
+                    .investigation_usage("original", &key, "current")
+                    .unwrap(),
+                (3, 3)
+            );
+            assert_eq!(
+                session
+                    .investigation_usage("original", &key, "old-two")
+                    .unwrap(),
+                (3, 2)
+            );
+            assert_eq!(
+                session
+                    .investigation_usage("other-input", &key, "current")
+                    .unwrap(),
+                (0, 0)
+            );
+            assert_eq!(
+                std::fs::read(directory.path().join("session.jsonl")).unwrap(),
+                before
+            );
         }
     }
 
@@ -2019,24 +2470,55 @@ mod investigation_budget_tests {
     fn prefix_related_request_references_do_not_share_attempt_allowance() {
         let directory = tempfile::tempdir().unwrap();
         let key = "conversation:investigation:lookup";
-        let session = seeded(&directory.path().join("session.jsonl"), &[
-            request("scope", "old", key, "original", "answer", "investigation"),
-            attempt("scope:1", 1, "succeeded"),
-            request("scope:child", "child", key, "original", "answer", "child-workflow"),
-            attempt("scope:child:1", 1, "pending"),
-        ]);
-        assert_eq!(session.investigation_usage("original", key, "current").unwrap(), (1, 0));
+        let session = seeded(
+            &directory.path().join("session.jsonl"),
+            &[
+                request("scope", "old", key, "original", "answer", "investigation"),
+                attempt("scope:1", 1, "succeeded"),
+                request(
+                    "scope:child",
+                    "child",
+                    key,
+                    "original",
+                    "answer",
+                    "child-workflow",
+                ),
+                attempt("scope:child:1", 1, "pending"),
+            ],
+        );
+        assert_eq!(
+            session
+                .investigation_usage("original", key, "current")
+                .unwrap(),
+            (1, 0)
+        );
     }
 
     #[test]
     fn conflicting_terminal_attempt_identity_is_not_a_zero_budget() {
         let directory = tempfile::tempdir().unwrap();
         let key = "conversation:investigation:lookup";
-        let session = seeded(&directory.path().join("session.jsonl"), &[
-            request("conflict", "old", key, "original", "answer", "investigation"),
-            attempt("conflict", 1, "succeeded"),
-            attempt("conflict:1", 1, "failed"),
-        ]);
-        assert_eq!(session.investigation_usage("original", key, "current").unwrap_err().code, "corrupt-session");
+        let session = seeded(
+            &directory.path().join("session.jsonl"),
+            &[
+                request(
+                    "conflict",
+                    "old",
+                    key,
+                    "original",
+                    "answer",
+                    "investigation",
+                ),
+                attempt("conflict", 1, "succeeded"),
+                attempt("conflict:1", 1, "failed"),
+            ],
+        );
+        assert_eq!(
+            session
+                .investigation_usage("original", key, "current")
+                .unwrap_err()
+                .code,
+            "corrupt-session"
+        );
     }
 }

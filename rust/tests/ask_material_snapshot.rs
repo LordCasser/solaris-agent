@@ -334,7 +334,12 @@ impl Fixture {
     }
     async fn open(&self, server: &AgentServer) -> Arc<Session> {
         server
-            .create_session("probe", &self.id, json!({"namespace":"test","id":"owner"}))
+            .create_session(
+                "probe",
+                &self.id,
+                json!({"namespace":"test","id":"owner"}),
+                None,
+            )
             .await
             .unwrap()
     }

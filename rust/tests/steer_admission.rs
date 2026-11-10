@@ -183,7 +183,12 @@ fn server(
 async fn open(owner: &AgentServer, channel: &str, id: &str) -> Arc<Session> {
     tokio::time::timeout(
         WAIT,
-        owner.create_session(channel, id, json!({"namespace": "test", "id": "alice"})),
+        owner.create_session(
+            channel,
+            id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        ),
     )
     .await
     .expect("session creation did not settle")

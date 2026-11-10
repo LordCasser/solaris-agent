@@ -115,7 +115,7 @@ fn configured(
 }
 async fn open(owner: &AgentServer, id: &str) -> Arc<Session> {
     owner
-        .create_session("chat", id, json!({"namespace":"test","id":"alice"}))
+        .create_session("chat", id, json!({"namespace":"test","id":"alice"}), None)
         .await
         .unwrap()
 }
@@ -215,30 +215,46 @@ async fn a_held_answer_and_steer_share_the_original_turn_and_result() {
     );
     for (request_id, frozen) in &before {
         if request_id.starts_with("request:") {
-            assert!(frozen.get("result").is_none(), "the first request was frozen while pending");
+            assert!(
+                frozen.get("result").is_none(),
+                "the first request was frozen while pending"
+            );
             let mut committed_request = committed[request_id].clone();
-            let adopted_result = committed_request.as_object_mut().unwrap().remove("result").unwrap();
-            assert_eq!(&committed_request, frozen, "frozen request metadata remains unchanged");
-            assert_eq!(adopted_result, json!({"stop":"stop","blocks":[{"type":"text","text":"stale candidate"}]}));
+            let adopted_result = committed_request
+                .as_object_mut()
+                .unwrap()
+                .remove("result")
+                .unwrap();
+            assert_eq!(
+                &committed_request, frozen,
+                "frozen request metadata remains unchanged"
+            );
+            assert_eq!(
+                adopted_result,
+                json!({"stop":"stop","blocks":[{"type":"text","text":"stale candidate"}]})
+            );
             let request_ref = request_id.strip_prefix("request:").unwrap();
             let attempt_id = format!("attempt:{request_ref}:1");
             assert_eq!(committed[&attempt_id]["number"], 1);
             assert_eq!(committed[&attempt_id]["status"], "succeeded");
             assert_eq!(committed[&attempt_id]["stop"], "stop");
             assert_eq!(committed[&attempt_id]["responseRef"], request_ref);
-            assert!(committed_rows.iter().any(|row| {
-                let changes = row["changes"].as_array().unwrap();
-                changes.iter().any(|change| {
-                    change["id"].as_str() == Some(request_id.as_str())
-                        && change["value"]["result"] == adopted_result
-                }) && changes.iter().any(|change| {
-                    change["id"].as_str() == Some(attempt_id.as_str())
-                        && change["value"]["number"] == 1
-                        && change["value"]["status"] == "succeeded"
-                        && change["value"]["stop"] == "stop"
-                        && change["value"]["responseRef"] == request_ref
-                })
-            }), "adopted request result and succeeded attempt share a revision batch");
+            assert!(
+                committed_rows.iter().any(|row| {
+                    let changes = row["changes"].as_array().unwrap();
+                    changes.iter().any(|change| {
+                        change["id"].as_str() == Some(request_id.as_str())
+                            && change["value"]["result"] == adopted_result
+                    }) && changes.iter().any(|change| {
+                        change["id"].as_str() == Some(attempt_id.as_str())
+                            && change["value"]["number"] == 1
+                            && change["value"]["status"] == "succeeded"
+                            && change["value"]["stop"] == "stop"
+                            && change["value"]["responseRef"] == request_ref
+                    })
+                }),
+                "adopted request result and succeeded attempt share a revision batch"
+            );
         }
     }
     assert!(
@@ -759,11 +775,7 @@ async fn steer_preserves_an_admitted_observe_and_cold_recovery_reuses_claimed_me
             waiting[&format!("call:{}", observe["callRef"].as_str().unwrap())],
             observe
         );
-        assert!(
-            !page(&session)
-                .iter()
-                .any(|m| m["content"] == "later steer")
-        );
+        assert!(!page(&session).iter().any(|m| m["content"] == "later steer"));
         assert_eq!(
             main.calls(),
             3,
@@ -830,8 +842,14 @@ async fn steer_preserves_an_admitted_observe_and_cold_recovery_reuses_claimed_me
         assert_eq!(messages[receipt + 1]["callId"], "unstarted");
         let final_request = main.requests.lock().unwrap()[3]["payload"]["messages"].clone();
         let final_messages = final_request.as_array().unwrap();
-        assert_eq!(final_messages[final_messages.len() - 3]["callId"], "observe");
-        assert_eq!(final_messages[final_messages.len() - 2]["callId"], "unstarted");
+        assert_eq!(
+            final_messages[final_messages.len() - 3]["callId"],
+            "observe"
+        );
+        assert_eq!(
+            final_messages[final_messages.len() - 2]["callId"],
+            "unstarted"
+        );
         assert_eq!(final_messages.last().unwrap()["content"], "later steer");
         final_gate.release.notify_one();
         let expected = json!({"status":"completed","output":"shared answer"});
@@ -965,10 +983,23 @@ async fn a_stop_before_claim_never_binds_pending_to_the_cancelled_turn() {
     assert!(!page(&session).iter().any(|message|
         message["content"] == "next turn only" && message["turnId"] == *old_turn
     ));
-    let stop = batches.iter().find(|row| row["changes"].as_array().unwrap()
-        .iter().any(|change| change["id"] == "stop")).unwrap();
-    assert!(!stop["changes"].as_array().unwrap().iter()
-        .any(|change| change["value"]["role"] == "user"));
+    let stop = batches
+        .iter()
+        .find(|row| {
+            row["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| change["id"] == "stop")
+        })
+        .unwrap();
+    assert!(
+        !stop["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["value"]["role"] == "user")
+    );
     assert_eq!(script.calls(), 2);
     close(owner).await;
 }
@@ -993,8 +1024,14 @@ async fn the_real_journal_limit_refuses_combined_claim_without_partial_old_turn_
     );
     // Fallback starts a separate turn. Its large input still exceeds the declared
     // context budget; it must never enter the rejected original claim.
-    assert_eq!(settled(&first).await, json!({"status":"failed","code":"context-budget"}));
-    assert_eq!(settled(&second).await, json!({"status":"discarded","code":"context-budget"}));
+    assert_eq!(
+        settled(&first).await,
+        json!({"status":"failed","code":"context-budget"})
+    );
+    assert_eq!(
+        settled(&second).await,
+        json!({"status":"discarded","code":"context-budget"})
+    );
     let committed_rows = rows(directory.path(), &id);
     let committed = records(&committed_rows);
     let old_turn = &committed["input:owner"]["turnId"];
@@ -1007,8 +1044,17 @@ async fn the_real_journal_limit_refuses_combined_claim_without_partial_old_turn_
                 .any(|c| c["id"] == format!("input:{id}") && c["value"]["delivery"] == "claimed")
         );
     }
-    assert_eq!(page(&session).iter().filter(|message| message["turnId"] == *old_turn).count(), 1);
+    assert_eq!(
+        page(&session)
+            .iter()
+            .filter(|message| message["turnId"] == *old_turn)
+            .count(),
+        1
+    );
     assert_eq!(script.calls(), 1);
-    assert_eq!(committed.keys().filter(|k| k.starts_with("turn:")).count(), 2);
+    assert_eq!(
+        committed.keys().filter(|k| k.starts_with("turn:")).count(),
+        2
+    );
     close(owner).await;
 }

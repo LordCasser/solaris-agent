@@ -172,7 +172,7 @@ fn server(path: &Path, channel: Channel, protocol: Arc<Script>) -> AgentServer {
 
 async fn open(server: &AgentServer, name: &str, id: &str) -> Arc<Session> {
     server
-        .create_session(name, id, json!({"namespace": "test", "id": "alice"}))
+        .create_session(name, id, json!({"namespace": "test", "id": "alice"}), None)
         .await
         .unwrap()
 }
@@ -384,14 +384,34 @@ async fn queued_stop_and_recovery_batches_keep_every_seq_without_publishing_an_u
     let bytes_before_query = std::fs::read(&journal_path).unwrap();
     let remaining_model_steps = protocol.main.lock().unwrap().len();
     let page = session.safe_points(None, None, None).unwrap();
-    assert_eq!(page["items"], json!(expected_items), "忙时仍精确列出已提交合法点");
+    assert_eq!(
+        page["items"],
+        json!(expected_items),
+        "忙时仍精确列出已提交合法点"
+    );
     assert_eq!(page["items"].as_array().unwrap().len(), busy_point_count);
     assert_eq!(page["branch"], current_before_query, "查询绑定原 current");
     let after_query = rows(directory.path(), "chat", &id);
-    assert_eq!(std::fs::read(&journal_path).unwrap(), bytes_before_query, "safePoints 零写入");
-    assert_eq!(records(&after_query)["current"], current_before_query, "safePoints 不切 current");
-    assert_eq!(points(&after_query).len(), busy_point_count, "忙时不发布新点");
-    assert_eq!(protocol.main.lock().unwrap().len(), remaining_model_steps, "safePoints 不派发模型");
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        bytes_before_query,
+        "safePoints 零写入"
+    );
+    assert_eq!(
+        records(&after_query)["current"],
+        current_before_query,
+        "safePoints 不切 current"
+    );
+    assert_eq!(
+        points(&after_query).len(),
+        busy_point_count,
+        "忙时不发布新点"
+    );
+    assert_eq!(
+        protocol.main.lock().unwrap().len(),
+        remaining_model_steps,
+        "safePoints 不派发模型"
+    );
     second.release.notify_one();
     assert_eq!(finished(&queued).await["status"], "completed");
     assert_eq!(points(&rows(directory.path(), "chat", &id)).len(), 2);
@@ -500,15 +520,25 @@ async fn workflow_points_require_initial_or_explicit_save_after_auxiliary_work_s
     let checkpoint_before_pending_save = records_before_pending_save["workflow"].clone();
     let current_before_pending_save = records_before_pending_save["current"].clone();
     let branch_id_before_pending_save = current_before_pending_save["branchId"].as_str().unwrap();
-    let branch_before_pending_save = records_before_pending_save
-        [&format!("branch:{branch_id_before_pending_save}")]
-        .clone();
-    let pending_save_error = ctx.save(json!({"phase": "investigation-pending"})).unwrap_err();
+    let branch_before_pending_save =
+        records_before_pending_save[&format!("branch:{branch_id_before_pending_save}")].clone();
+    let pending_save_error = ctx
+        .save(json!({"phase": "investigation-pending"}))
+        .unwrap_err();
     assert_eq!(pending_save_error.code, "invalid-workflow-call");
     assert_eq!(pending_save_error.status, 409);
-    assert_eq!(rows(directory.path(), "flow", &id), rows_before_pending_save);
-    assert_eq!(std::fs::read(&journal_path).unwrap(), bytes_before_pending_save);
-    assert_eq!(session.safe_points(None, None, None).unwrap(), page_before_pending_save);
+    assert_eq!(
+        rows(directory.path(), "flow", &id),
+        rows_before_pending_save
+    );
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        bytes_before_pending_save
+    );
+    assert_eq!(
+        session.safe_points(None, None, None).unwrap(),
+        page_before_pending_save
+    );
     let rows_after_pending_save = rows(directory.path(), "flow", &id);
     let records_after_pending_save = records(&rows_after_pending_save);
     assert_eq!(
@@ -519,7 +549,10 @@ async fn workflow_points_require_initial_or_explicit_save_after_auxiliary_work_s
         points(&rows_after_pending_save),
         points_before_pending_save.iter().collect::<Vec<_>>()
     );
-    assert_eq!(records_after_pending_save["current"], current_before_pending_save);
+    assert_eq!(
+        records_after_pending_save["current"],
+        current_before_pending_save
+    );
     assert_eq!(
         records_after_pending_save[&format!("branch:{branch_id_before_pending_save}")],
         branch_before_pending_save
@@ -552,14 +585,40 @@ async fn workflow_points_require_initial_or_explicit_save_after_auxiliary_work_s
     let bytes_before_query = std::fs::read(&journal_path).unwrap();
     let remaining_model_steps = protocol.main.lock().unwrap().len();
     let busy_page = session.safe_points(None, None, None).unwrap();
-    assert_eq!(busy_page["items"], json!(expected_items), "advance 等待时仍精确列出已提交 save 点");
-    assert_eq!(busy_page["items"].as_array().unwrap().len(), workflow_point_count);
-    assert_eq!(busy_page["branch"], current_before_query, "查询绑定原 current");
+    assert_eq!(
+        busy_page["items"],
+        json!(expected_items),
+        "advance 等待时仍精确列出已提交 save 点"
+    );
+    assert_eq!(
+        busy_page["items"].as_array().unwrap().len(),
+        workflow_point_count
+    );
+    assert_eq!(
+        busy_page["branch"], current_before_query,
+        "查询绑定原 current"
+    );
     let after_query = rows(directory.path(), "flow", &id);
-    assert_eq!(std::fs::read(&journal_path).unwrap(), bytes_before_query, "safePoints 零写入");
-    assert_eq!(records(&after_query)["current"], current_before_query, "safePoints 不切 current");
-    assert_eq!(points(&after_query).len(), workflow_point_count, "调查完成与 advance 忙碌都不伪造 save 点");
-    assert_eq!(protocol.main.lock().unwrap().len(), remaining_model_steps, "safePoints 不派发模型");
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        bytes_before_query,
+        "safePoints 零写入"
+    );
+    assert_eq!(
+        records(&after_query)["current"],
+        current_before_query,
+        "safePoints 不切 current"
+    );
+    assert_eq!(
+        points(&after_query).len(),
+        workflow_point_count,
+        "调查完成与 advance 忙碌都不伪造 save 点"
+    );
+    assert_eq!(
+        protocol.main.lock().unwrap().len(),
+        remaining_model_steps,
+        "safePoints 不派发模型"
+    );
     ctx.save(json!({"adopted": candidate})).unwrap();
     let before_finish = rows(directory.path(), "flow", &id);
     assert_eq!(points(&before_finish).len(), 3);

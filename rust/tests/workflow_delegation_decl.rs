@@ -274,7 +274,7 @@ async fn run_once(data_dir: &Path, channel: Channel) -> (Value, Arc<ScriptProtoc
     ))
     .unwrap();
     let session: Arc<Session> = server
-        .create_session("flow", &Uuid::new_v4().to_string(), principal())
+        .create_session("flow", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let output = session.submit("r1", "{}").unwrap().wait().await;
@@ -414,10 +414,7 @@ fn a_loop_channel_declares_delegation_like_a_flow() {
         delegation: Some(delegation(vec![configuration("helper", vec![])])),
     });
     let declared = looped.delegation().expect("loop 声明要经统一访问器透出");
-    assert_eq!(
-        (declared.max_generation, declared.max_children),
-        (2, 4)
-    );
+    assert_eq!((declared.max_generation, declared.max_children), (2, 4));
     // 流程投影带着同一份声明:轮调查经 workflow 执行链读到它。
     let flow = looped.flow().unwrap();
     assert_eq!(

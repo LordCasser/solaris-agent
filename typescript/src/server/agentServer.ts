@@ -1,6 +1,6 @@
 /** In-process runtime assembly: server creation, cold load, recovery, close. */
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import type { Channel } from '../definitions/channel.js';
 import type { Provider, ProviderModel } from '../definitions/provider.js';
 import type { WorkflowBinding, WorkflowChannel, WorkflowConfiguration } from '../definitions/workflowChannel.js';
@@ -9,16 +9,23 @@ import type { LoopChannel } from '../definitions/loopChannel.js';
 import type { DelegationBinding } from '../definitions/delegation.js';
 import { splitModel, validateProvider } from '../definitions/provider.js';
 import type { ToolDefinition } from '../definitions/tool.js';
+import type { SessionView } from '../core/surface/views.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { chatCompletions } from '../llm/protocol.js';
 import type { ProviderProtocol } from '../llm/types.js';
 import { buildRegistry, requireKnownTools } from '../core/tool/registry.js';
-import { requireAuthority, Session } from '../session/session.js';
-import type { Authorize, ResolveCredential, SessionOptions } from '../session/session.js';
+import { hasOpenWork } from '../records/timeline.js';
+import { authorityDecision, requireAuthority, Session } from '../session/session.js';
+import type { Action, Authorize, ResolveCredential, SessionOptions } from '../session/session.js';
+import { openWork } from '../session/timeline.js';
+import { holdsNoWait } from '../session/loop.js';
+import { closeWatchers } from '../session/watch.js';
 import { Journal } from '../storage/journal.js';
 import { VolumeLock } from '../storage/lock.js';
 import { isJsonObject } from '../util/json.js';
 import { isUuid } from '../util/ids.js';
+import { now } from '../util/time.js';
+import { implementationDescriptor, implementationHash } from './implementation.js';
 
 export type AgentServerOptions = {
   dataDir: string;
@@ -30,7 +37,15 @@ export type AgentServerOptions = {
   protocol?: ProviderProtocol;
 };
 
-export type CreateSessionRequest = { channel: string; sessionId: string; principal: unknown };
+export type CreateSessionRequest = { channel: string; sessionId: string; principal: unknown; metadata?: unknown };
+
+export type OpenSessionRequest = { channel: string; sessionId: string; principal: unknown };
+
+export type ListSessionsRequest = { channel: string; principal: unknown };
+
+export type DeleteSessionRequest = { channel: string; sessionId: string };
+
+export type RebindSessionRequest = { channel: string; sessionId: string; expectedHead: unknown; implementationHash: unknown };
 
 type Binding = {
   channel: Channel;
@@ -39,6 +54,8 @@ type Binding = {
   configurations: ReadonlyMap<string, WorkflowBinding>;
   /** The resolved delegation targets; only a channel that declared them has them. */
   delegation: DelegationBinding | undefined;
+  /** The deployed implementation identity every session of this channel binds. */
+  availableHash: string;
 };
 
 type ServerOptions = {
@@ -49,6 +66,13 @@ type ServerOptions = {
   resolveCredential: ResolveCredential;
   protocol: ProviderProtocol;
 };
+
+/** Journal record key of an accepted delete, committed before the file cleanup.
+
+    The tombstone marks the session removed from the visible set first, so a
+    cleanup interrupted afterwards cannot present the leftover through list,
+    open, recover or a same-id create. */
+const DELETED_KEY = 'deleted';
 
 /** Resolve one "provider/model" key against the provider catalog. */
 function resolveModel(catalog: Map<string, Provider>, key: string): { provider: Provider; model: ProviderModel } {
@@ -65,16 +89,33 @@ function configuredChannel(channel: Channel): channel is WorkflowChannel | LoopC
   return channel.kind === 'workflow' || channel.kind === 'loop';
 }
 
-/** Resolve one channel's declared model key; a configured channel has several. */
+/** Resolve one channel's declared model key; a configured channel has several.
+
+    The resolved face also fixes the channel's implementation identity: the
+    hash covers only this channel's own declared execution surface, so an
+    unrelated channel's change never makes another channel's session
+    incompatible. */
 function binding(catalog: Map<string, Provider>, registry: ReadonlyMap<string, ToolDefinition>, channel: Channel): Binding {
   if (configuredChannel(channel)) {
     const configurations = workflowConfigurations(catalog, registry, channel);
+    const delegation = delegationBinding(catalog, registry, channel);
     const first = configurations.values().next().value as WorkflowBinding;
-    return { channel, provider: first.provider, model: first.model, configurations, delegation: delegationBinding(catalog, registry, channel) };
+    return {
+      channel, provider: first.provider, model: first.model, configurations, delegation,
+      availableHash: availableHashOf(channel, first.provider, first.model, configurations, delegation),
+    };
   }
   const resolved = resolveModel(catalog, channel.model);
   const delegation = channel.kind === 'interactive' ? delegationBinding(catalog, registry, channel) : undefined;
-  return { channel, provider: resolved.provider, model: resolved.model, configurations: new Map(), delegation };
+  return {
+    channel, provider: resolved.provider, model: resolved.model, configurations: new Map(), delegation,
+    availableHash: availableHashOf(channel, resolved.provider, resolved.model, new Map(), delegation),
+  };
+}
+
+/** The deployed implementation identity of one channel's resolved declaration. */
+function availableHashOf(channel: Channel, provider: Provider, model: ProviderModel, configurations: ReadonlyMap<string, WorkflowBinding>, delegation: DelegationBinding | undefined): string {
+  return implementationHash(implementationDescriptor(channel, provider, model, configurations, delegation));
 }
 
 /** Resolve one frozen conversation configuration to its runtime binding. */
@@ -131,6 +172,45 @@ function closeQuietly(journal: Journal): void {
   }
 }
 
+/** Validate optional create metadata: omitted stays absent, objects pass.
+
+    An explicit non-object is the contract's `invalid-metadata` refusal; the
+    check runs before any persistence, so a refused create leaves no file,
+    no session and no initialization record. */
+function metadataValue(metadata: unknown): unknown {
+  if (metadata === undefined || metadata === null || isJsonObject(metadata)) return metadata;
+  throw new ServiceError('invalid-metadata');
+}
+
+/** Clear one removed session's journal file and its artifact directories.
+
+    Called only after the removal is committed (the tombstone is already in
+    the journal), so a failure here leaves an already-removed session whose
+    leftover files no entry presents as valid. Stored response bodies and
+    tool evidence keep two artifact roots in this implementation; both clear. */
+function clearSessionFiles(journal: Journal): void {
+  const stem = journal.path.slice(0, -'.jsonl'.length);
+  journal.close();
+  try {
+    unlinkSync(journal.path);
+  } catch {
+    throw new ServiceError('storage-failed', 503);
+  }
+  for (const directory of [`${stem}.artifacts`, join(stem, 'artifacts')]) {
+    try {
+      rmSync(directory, { recursive: true, force: true });
+    } catch {
+      throw new ServiceError('storage-failed', 503);
+    }
+  }
+}
+
+/** Whether this journal belongs to a session already removed from the visible
+    set by an accepted delete whose file cleanup may have been interrupted. */
+function removed(journal: Journal): boolean {
+  return journal.records.has(DELETED_KEY);
+}
+
 /** Check a logged session record against the request before reuse.
 
     The persisted channel must match the requested channel (a misplaced
@@ -139,10 +219,31 @@ function closeQuietly(journal: Journal): void {
     without revealing whether the session exists. A record without an
     owner claims no identity, so it stays reopenable. */
 function verifyLogged(journal: Journal, channel: string, principal: unknown): void {
-  const record = journal.records.get('session');
-  if (!isJsonObject(record) || record.channel !== channel) throw new ServiceError('corrupt-session', 503);
+  const record = loggedRecord(journal, channel);
   const owner = principalKey(record.owner);
   if (owner !== null && owner !== principalKey(principal)) throw new ServiceError('forbidden', 403);
+}
+
+/** The persisted session record of one logged journal.
+
+    The persisted channel must match the requested channel (a misplaced
+    journal is corruption). */
+function loggedRecord(journal: Journal, channel: string): Record<string, unknown> {
+  const record = journal.records.get('session');
+  if (!isJsonObject(record) || record.channel !== channel) throw new ServiceError('corrupt-session', 503);
+  return record;
+}
+
+/** Whether one session still holds work a delete may not cut through.
+
+    The open-work counts are the same committed facts `whenIdle` and
+    `rewind` read. A loop schedule that still holds future triggers also
+    keeps the session busy: deleting it would strand those triggers, and
+    stopping them is the explicit cancel decision delete must not imply. */
+function deleteBusy(session: Session): boolean {
+  if (hasOpenWork(openWork(session))) return true;
+  const schedule = session.loop?.record;
+  return schedule !== undefined && schedule !== null && !holdsNoWait(schedule);
 }
 
 /** Registry of live sessions over one volume-locked data directory.
@@ -172,12 +273,22 @@ export class AgentServer {
     this.lock = new VolumeLock(options.dataDir);
   }
 
-  /** Create one session, or idempotently reopen the logged one. */
+  /** Create one session, or idempotently reopen the logged one.
+
+      `metadata` is an optional JSON object saved atomically inside the first
+      initialization batch, next to the session identity and owner; an
+      explicit non-object refuses with `invalid-metadata` before anything
+      persists. An idempotent retry returns the original session with its
+      first-saved metadata — retry parameters never overwrite it. A retry
+      that lands on the leftover of an accepted delete whose file cleanup
+      was interrupted finishes that cleanup first, then creates a genuinely
+      new object. */
   createSession(request: CreateSessionRequest): Session {
     if (this.closed) throw new ServiceError('server-closed', 503);
     const binding = this.bindings.get(request.channel);
     if (binding === undefined) throw new ServiceError('unknown-channel', 404);
     if (!isUuid(request.sessionId)) throw new ServiceError('invalid-session-id');
+    const metadata = metadataValue(request.metadata);
     requireAuthority(this.authorize, {
       action: 'create',
       channel: request.channel,
@@ -187,14 +298,20 @@ export class AgentServer {
     const key = sessionKey(request.channel, request.sessionId);
     const existing = this.sessions.get(key);
     if (existing !== undefined) {
-      const owner = principalKey(existing.principal);
-      if (owner !== null && owner !== principalKey(request.principal)) throw new ServiceError('forbidden', 403);
+      verifyLogged(existing.journal, request.channel, request.principal);
       return existing;
     }
-    const journal = new Journal(join(this.dataDir, request.channel, `${request.sessionId}.jsonl`));
+    const path = this.journalPath(request.channel, request.sessionId);
+    let journal = new Journal(path);
     let session: Session;
     try {
-      session = this.openSession(binding, journal, request);
+      if (removed(journal)) {
+        // Tombstone leftover: finish the interrupted cleanup first, then
+        // initialize a genuinely new object on the same id.
+        clearSessionFiles(journal);
+        journal = new Journal(path);
+      }
+      session = this.buildSession(binding, journal, request.channel, request.sessionId, request.principal, metadata);
     } catch (error) {
       // A rejected journal never enters the registry: release its handle, then
       // re-raise the original reason.
@@ -203,6 +320,210 @@ export class AgentServer {
     }
     this.sessions.set(key, session);
     return session;
+  }
+
+  /** Open an existing session without creating or scheduling anything.
+
+      The current `read` decision gates the entry before existence is
+      resolved. A live handle returns as-is; a cold session loads from its
+      replayed journal and joins the registry, but nothing it left behind
+      recovers or dispatches until the host explicitly calls `recover()`.
+      A missing, uninitialized or already-removed session refuses with
+      `session-not-found`: open never creates a journal file, an empty
+      session or an initialization record. */
+  openSession(request: OpenSessionRequest): Session {
+    if (this.closed) throw new ServiceError('server-closed', 503);
+    const binding = this.bindings.get(request.channel);
+    if (binding === undefined) throw new ServiceError('unknown-channel', 404);
+    if (!isUuid(request.sessionId)) throw new ServiceError('invalid-session-id');
+    requireAuthority(this.authorize, {
+      action: 'read',
+      channel: request.channel,
+      sessionId: request.sessionId,
+      principal: request.principal,
+    });
+    const key = sessionKey(request.channel, request.sessionId);
+    const existing = this.sessions.get(key);
+    if (existing !== undefined) {
+      verifyLogged(existing.journal, request.channel, request.principal);
+      return existing;
+    }
+    const path = this.journalPath(request.channel, request.sessionId);
+    if (!existsSync(path)) throw new ServiceError('session-not-found', 404);
+    const journal = new Journal(path);
+    let session: Session;
+    try {
+      if (removed(journal) || !journal.records.has('session')) throw new ServiceError('session-not-found', 404);
+      verifyLogged(journal, request.channel, request.principal);
+      session = Session.restore(this.sessionOptions(binding, request.channel, request.sessionId, request.principal, journal, undefined));
+    } catch (error) {
+      closeQuietly(journal);
+      throw error;
+    }
+    this.sessions.set(key, session);
+    return session;
+  }
+
+  /** List the channel's currently readable sessions with their views.
+
+      A read-only entry: the channel-level `read` decision gates the
+      listing, and every delivered item rechecks the caller's current
+      `read` permission. Sessions whose record binds another principal
+      stay unlisted without a callback. Enumeration neither recovers,
+      schedules, nor creates: cold sessions load from their journals only
+      to project their views and never join the registry. The result is
+      the bounded whole visible set sorted by session id — the contract
+      declares no pagination for this entry. */
+  listSessions(request: ListSessionsRequest): SessionView[] {
+    if (this.closed) throw new ServiceError('server-closed', 503);
+    const binding = this.bindings.get(request.channel);
+    if (binding === undefined) throw new ServiceError('unknown-channel', 404);
+    requireAuthority(this.authorize, {
+      action: 'read',
+      channel: request.channel,
+      sessionId: null,
+      principal: request.principal,
+    });
+    const caller = principalKey(request.principal);
+    const live = new Map<string, Session>();
+    for (const [key, session] of this.sessions) {
+      const separator = key.indexOf('\u0000');
+      if (key.slice(0, separator) === request.channel) live.set(key.slice(separator + 1), session);
+    }
+    const items: SessionView[] = [];
+    for (const sessionId of [...live.keys()].sort()) {
+      const session = live.get(sessionId) as Session;
+      const record = session.journal.records.get('session');
+      const owner = isJsonObject(record) ? principalKey(record.owner) : null;
+      if (owner !== null && owner !== caller) continue;
+      if (this.allowed('read', request.channel, sessionId, request.principal)) items.push(session.viewProjection());
+    }
+    const directory = join(this.dataDir, request.channel);
+    if (existsSync(directory)) {
+      const paths = readdirSync(directory, { withFileTypes: true })
+        .filter(entry => entry.isFile() && entry.name.endsWith('.jsonl'))
+        .map(entry => join(directory, entry.name))
+        .sort();
+      for (const path of paths) {
+        const sessionId = basenameOf(path);
+        if (live.has(sessionId) || !isUuid(sessionId)) continue;
+        const view = this.coldView(binding, request.channel, sessionId, path, caller, request.principal);
+        if (view !== null) items.push(view);
+      }
+    }
+    items.sort(compareSessionId);
+    return items;
+  }
+
+  /** Delete one quiescent session, then clear its persistent files.
+
+      The current `delete` decision is checked for the session's own bound
+      principal. A busy session — the open-work criterion above, plus a
+      loop schedule holding future triggers — refuses with `session-busy`
+      and is never implicitly cancelled, stopped or dropped. The check and
+      the removal share one synchronous segment, so no admission, stop or
+      terminal can interleave. The tombstone commit marks the session
+      removed first; only then do the registry entry, the journal file and
+      the session's artifact directories clear, so an interrupted cleanup
+      cannot present the session again through list, open, recover or a
+      same-id create. A missing object refuses with `session-not-found`. */
+  deleteSession(request: DeleteSessionRequest): void {
+    if (this.closed) throw new ServiceError('server-closed', 503);
+    const binding = this.bindings.get(request.channel);
+    if (binding === undefined) throw new ServiceError('unknown-channel', 404);
+    if (!isUuid(request.sessionId)) throw new ServiceError('invalid-session-id');
+    const key = sessionKey(request.channel, request.sessionId);
+    let session = this.sessions.get(key);
+    let cold: Session | null = null;
+    if (session === undefined) {
+      const path = this.journalPath(request.channel, request.sessionId);
+      if (!existsSync(path)) throw new ServiceError('session-not-found', 404);
+      const journal = new Journal(path);
+      try {
+        if (removed(journal)) {
+          // Accepted-delete leftover: finish the cleanup; the object no
+          // longer presents as a valid session.
+          clearSessionFiles(journal);
+          throw new ServiceError('session-not-found', 404);
+        }
+        cold = Session.restore(this.sessionOptions(binding, request.channel, request.sessionId, loggedRecord(journal, request.channel).owner, journal, undefined));
+      } catch (error) {
+        closeQuietly(journal);
+        throw error;
+      }
+      session = cold;
+    }
+    try {
+      requireAuthority(this.authorize, {
+        action: 'delete',
+        channel: request.channel,
+        sessionId: request.sessionId,
+        principal: session.principal,
+      });
+      if (deleteBusy(session)) throw new ServiceError('session-busy', 409);
+      session.journal.append([{ id: DELETED_KEY, value: { sessionId: request.sessionId, channel: request.channel, deletedAt: now() } }]);
+    } catch (error) {
+      if (cold !== null) closeQuietly(cold.journal);
+      throw error;
+    }
+    // The visible set loses the session first, then the files clear; no
+    // await separates the two, and the tombstone is already committed.
+    this.sessions.delete(key);
+    closeWatchers(session.watchers);
+    clearSessionFiles(session.journal);
+  }
+
+  /** Rebind one quiescent interactive session to the deployed implementation.
+
+      The `configure` decision is checked for the session's own bound
+      principal. Session resolution is the same as delete's: a live handle
+      is used as-is; otherwise the journal cold-loads (a removed or missing
+      one refuses with `session-not-found`) without joining the registry.
+      The whole check-and-commit path is synchronous, so it forms one serial
+      commit boundary: the caller's `{branchId, head}` confirmation, the
+      deployment-hash confirmation and the quiescence criterion (the same
+      open-work source `deleteSession` reads) are re-checked against the
+      state that the binding append commits into. A mismatching head or
+      hash refuses with 409 (`stale-branch` / `implementation-mismatch`)
+      without mis-admitting a concurrent update; busy work refuses with
+      `session-busy` and is never implicitly cancelled or migrated.
+      Success appends the accepted binding snapshot — the initial record
+      and every earlier one stay addressable through the journal's version
+      history — mirrors the new bound hash and returns the updated view
+      with its `implementation` section. A session already bound to the
+      deployed hash re-accepts the same confirmation without appending.
+      Rebind changes no input, no history, no frozen request and no branch
+      head: only inputs admitted afterwards run under the new binding. */
+  rebindSession(request: RebindSessionRequest): SessionView {
+    if (this.closed) throw new ServiceError('server-closed', 503);
+    const binding = this.bindings.get(request.channel);
+    if (binding === undefined) throw new ServiceError('unknown-channel', 404);
+    if (!isUuid(request.sessionId)) throw new ServiceError('invalid-session-id');
+    const key = sessionKey(request.channel, request.sessionId);
+    let session = this.sessions.get(key);
+    let cold: Session | null = null;
+    if (session === undefined) {
+      const path = this.journalPath(request.channel, request.sessionId);
+      if (!existsSync(path)) throw new ServiceError('session-not-found', 404);
+      const journal = new Journal(path);
+      try {
+        if (removed(journal)) throw new ServiceError('session-not-found', 404);
+        cold = Session.restore(this.sessionOptions(binding, request.channel, request.sessionId, loggedRecord(journal, request.channel).owner, journal, undefined));
+      } catch (error) {
+        closeQuietly(journal);
+        throw error;
+      }
+      session = cold;
+    }
+    try {
+      session.rebind({ expectedHead: request.expectedHead, implementationHash: request.implementationHash });
+      const view = session.viewProjection();
+      if (cold !== null) cold.journal.close();
+      return view;
+    } catch (error) {
+      if (cold !== null) closeQuietly(cold.journal);
+      throw error;
+    }
   }
 
   /** Explicit recovery entry: finalize interrupted inputs in loaded sessions. */
@@ -235,11 +556,49 @@ export class AgentServer {
     if (failure !== null) throw failure;
   }
 
+  /** The journal file path of one session on this volume. */
+  private journalPath(channel: string, sessionId: string): string {
+    return join(this.dataDir, channel, `${sessionId}.jsonl`);
+  }
+
+  /** One item-level three-state decision.
+
+      A refused or currently unavailable item stops its delivery; the list
+      keeps the entries that remain authorized. */
+  private allowed(action: Action, channel: string, sessionId: string | null, principal: unknown): boolean {
+    return authorityDecision(this.authorize, { action, channel, sessionId, principal }) === true;
+  }
+
+  /** Project one cold session for the list without registering it.
+
+      Removed journals and uninitialized orphans are skipped; a misplaced
+      or corrupt journal is reported instead of silently hidden. The
+      loaded journal always closes before returning. */
+  private coldView(binding: Binding, channel: string, sessionId: string, path: string, caller: string | null, principal: unknown): SessionView | null {
+    const journal = new Journal(path);
+    try {
+      if (removed(journal) || !journal.records.has('session')) return null;
+      const owner = principalKey(loggedRecord(journal, channel).owner);
+      if (owner !== null && owner !== caller) return null;
+      if (!this.allowed('read', channel, sessionId, principal)) return null;
+      return Session.restore(this.sessionOptions(binding, channel, sessionId, principal, journal, undefined)).viewProjection();
+    } finally {
+      closeQuietly(journal);
+    }
+  }
+
   /** Build a new session over an empty journal, or restore a replayed one. */
-  private openSession(binding: Binding, journal: Journal, request: CreateSessionRequest): Session {
-    if (journal.seq > 0) verifyLogged(journal, request.channel, request.principal);
-    const options: Omit<SessionOptions, 'createdAt'> = {
-      sessionId: request.sessionId,
+  private buildSession(binding: Binding, journal: Journal, channel: string, sessionId: string, principal: unknown, metadata: unknown): Session {
+    const options = this.sessionOptions(binding, channel, sessionId, principal, journal, metadata);
+    if (journal.seq > 0) verifyLogged(journal, channel, principal);
+    if (journal.seq === 0) return Session.create(options);
+    return Session.restore(options);
+  }
+
+  /** The resolved runtime options shared by the create, open, list and delete paths. */
+  private sessionOptions(binding: Binding, channel: string, sessionId: string, principal: unknown, journal: Journal, metadata: unknown): Omit<SessionOptions, 'createdAt'> {
+    return {
+      sessionId,
       channel: binding.channel,
       provider: binding.provider,
       model: binding.model,
@@ -250,11 +609,21 @@ export class AgentServer {
       ...(binding.delegation === undefined ? {} : { delegation: binding.delegation }),
       authorize: this.authorize,
       resolveCredential: this.resolveCredential,
-      principal: request.principal,
+      principal,
+      availableHash: binding.availableHash,
+      ...(metadata === undefined || metadata === null ? {} : { metadata }),
     };
-    if (journal.seq === 0) return Session.create(options);
-    return Session.restore(options);
   }
+}
+
+/** The session id of one journal path: the `.jsonl` file name without its suffix. */
+function basenameOf(path: string): string {
+  return basename(path, '.jsonl');
+}
+
+/** Codepoint order over session ids, matching the sorted bounded whole. */
+function compareSessionId(a: SessionView, b: SessionView): number {
+  return a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0;
 }
 
 /** Validate deployment declarations and assemble one in-process server. */

@@ -239,6 +239,7 @@ async fn waiting(server: &AgentServer) -> Arc<Session> {
             "tick",
             &uuid::Uuid::new_v4().to_string(),
             json!({"namespace": "test", "id": "alice"}),
+            None,
         )
         .await
         .unwrap();

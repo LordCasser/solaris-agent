@@ -1,35 +1,48 @@
 //! 装配校验与 `AgentServer`:跨 session 的进程内运行时。
 //!
 //! 装配即取得数据卷所有权;session 按 (channel, sessionId) 惰性冷加载(空日志
-//! 新建,已有日志重放恢复并按持久归属核对),`recover` 显式收尾中断输入,
-//! `close` 先结算全部在途执行再关闭全部 Journal 并释放卷所有权。
-//! open/list/delete 与并发许可未实现。
+//! 新建,已有日志重放恢复并按持久归属核对),`open` 只打开已存在对象,`list`
+//! 是授权的只读列举,`delete` 删除静止 session 并清除其持久文件,`recover`
+//! 显式收尾中断输入,`close` 先结算全部在途执行再关闭全部 Journal 并释放卷
+//! 所有权。并发许可未实现。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
 
 use super::options::ServerOptions;
 use crate::core::conversation::init_changes;
-use crate::core::tool::{Registry, build_registry, channel_tools};
+use crate::core::tool::{Registry, artifacts_dir, build_registry, channel_tools};
 use crate::definitions::provider::SAFE_INTEGER;
 use crate::definitions::{
     Channel, ToolDefinition, WorkflowChannel, define_channel, split_model, validate_provider,
 };
 use crate::errors::{Error, Result};
 use crate::llm::{ChatCompletions, Protocol};
+use crate::records::binding as binding_records;
+use crate::records::r#loop as loop_records;
 use crate::session::{
-    Authorize, DelegationBinding, ResolveCredential, ResolvedConfiguration, Session, SessionParts,
-    require_authority,
+    Authorize, Decision, DelegationBinding, ResolveCredential, ResolvedConfiguration, Session,
+    SessionParts, SessionState, expected_head_of, open_work_of, require_authority,
 };
 use crate::storage::{Journal, VolumeLock};
-use crate::util::{is_uuid, now};
+use crate::util::{clone, is_uuid, now};
+
+use super::implementation;
+
+/// 已接受删除的 session 在日志里的墓碑记录键:先于文件清理提交,使清理中断
+/// 的残件不再作为有效 session 被 list/open/create 呈现。
+const DELETED_KEY: &str = "deleted";
 
 /// 一个 channel 的目录绑定:冻结的声明、provider、所选模型条目与有效用户工具。
 #[derive(Clone)]
 pub(crate) struct Binding {
+    /// 本 channel 部署面的实现标识(装配期按声明冻结面计算,见
+    /// [implementation](implementation.rs));session 创建即绑定它,rebind
+    /// 把漂移中的绑定更新到它。
+    pub available_hash: String,
     pub channel: Channel,
     pub provider: Value,
     pub model_entry: Value,
@@ -81,11 +94,73 @@ impl AgentServer {
 
     /// 创建 session,或按原 (channel, sessionId) 返回内存中已登记的原对象。
     ///
-    /// 日志为空表示首次创建:把主体归属随初始化记录一起持久化后再返回;已有
-    /// 日志则先核对持久化记录的 channel 与归属,再冷重放恢复——已收尾 input
-    /// 保留原结果,未收尾 input 等待 `recover`。归属不符是 `forbidden` 403,
-    /// 不泄露该 session 是否存在;记录里的 channel 与请求不符是 `corrupt-session`。
+    /// `metadata` 是可选 JSON object,与 session 身份、归属在首个初始化批内
+    /// 原子保存;显式非 object 在任何持久化之前以 `invalid-metadata` 400 拒绝
+    /// (幂等重试同样先校验,零追加)。幂等重试返回首个保存的 metadata,重试
+    /// 参数不覆盖它。落在已接受删除且清理被中断的残件上的重试,先补完清理,
+    /// 再在同一 ID 上建立全新对象。日志非空时先核对持久化记录的 channel 与
+    /// 归属,再冷重放恢复——已收尾 input 保留原结果,未收尾 input 等待
+    /// `recover`。归属不符是 `forbidden` 403,不泄露该 session 是否存在;
+    /// 记录里的 channel 与请求不符是 `corrupt-session`。
     pub async fn create_session(
+        &self,
+        channel: &str,
+        session_id: &str,
+        principal: Value,
+        metadata: Option<Value>,
+    ) -> Result<Arc<Session>> {
+        let binding = self
+            .bindings
+            .get(channel)
+            .ok_or_else(|| Error::new("unknown-channel", 404))?;
+        if !is_uuid(session_id) {
+            return Err(Error::new("invalid-session-id", 400));
+        }
+        let metadata = metadata_value(metadata)?;
+        require_authority(
+            &self.authorize,
+            "create",
+            channel,
+            Some(session_id),
+            &principal,
+        )?;
+        let key: SessionKey = (channel.to_owned(), session_id.to_owned());
+        let mut sessions = self.registry();
+        if let Some(existing) = sessions.get(&key) {
+            verify_logged(existing.session_record().as_ref(), channel, &principal)?;
+            return Ok(Arc::clone(existing));
+        }
+        let path = self.journal_path(channel, session_id);
+        let mut journal = Journal::open(&path)?;
+        let session = if removed(journal.records()) {
+            // 墓碑残件:先补完被中断的清理,再在同一 ID 上初始化新对象。
+            journal.close();
+            clear_session_files(&path)?;
+            journal = Journal::open(&path)?;
+            if journal.seq() == 0 {
+                Arc::new(self.initialize(binding, session_id, &principal, journal, metadata)?)
+            } else {
+                Arc::new(self.restore_logged(binding, channel, session_id, &principal, journal)?)
+            }
+        } else if journal.seq() == 0 {
+            Arc::new(self.initialize(binding, session_id, &principal, journal, metadata)?)
+        } else {
+            Arc::new(self.restore_logged(binding, channel, session_id, &principal, journal)?)
+        };
+        // loop 的唤醒回调需要 session 自己的句柄;收养阶段不装定时器。
+        Session::attach(&session);
+        sessions.insert(key, Arc::clone(&session));
+        Ok(session)
+    }
+
+    /// 只打开已存在的 session:不创建空对象,不调度或恢复任何工作。
+    ///
+    /// 当前 `read` 裁决先于存在性:拒绝或不明的已知 ID 与未知 ID 得到同一
+    /// 拒绝。活句柄按持久记录核对归属后原样返回;冷 session 从重放的日志
+    /// 加载并登记,但它留下的工作等宿主显式 `recover()` 才收尾或派发。
+    /// 缺失、未初始化、撕裂或已被移除的日志以 `session-not-found` 404 拒绝:
+    /// open 从不创建日志文件、空 session 或初始化记录。
+    pub async fn open_session(
         &self,
         channel: &str,
         session_id: &str,
@@ -98,39 +173,353 @@ impl AgentServer {
         if !is_uuid(session_id) {
             return Err(Error::new("invalid-session-id", 400));
         }
-        require_authority(&self.authorize, "create", channel, session_id, &principal)?;
+        require_authority(
+            &self.authorize,
+            "read",
+            channel,
+            Some(session_id),
+            &principal,
+        )?;
         let key: SessionKey = (channel.to_owned(), session_id.to_owned());
         let mut sessions = self.registry();
         if let Some(existing) = sessions.get(&key) {
             verify_logged(existing.session_record().as_ref(), channel, &principal)?;
             return Ok(Arc::clone(existing));
         }
-        let journal = Journal::open(
-            self.data_dir
-                .join(channel)
-                .join(format!("{session_id}.jsonl")),
-        )?;
-        let session = if journal.seq() == 0 {
-            Arc::new(self.initialize(binding, session_id, &principal, journal)?)
-        } else {
-            let session_record = journal.records().get("session").cloned();
-            verify_logged(session_record.as_ref(), channel, &principal)?;
-            let mut frozen_binding = binding.clone();
-            frozen_binding.channel = channel_from_snapshot(
-                &frozen_binding.channel,
-                session_record.as_ref().ok_or_else(corrupt_session)?,
-            )?;
-            Arc::new(Session::restore(self.parts(
-                &frozen_binding,
-                session_id,
-                &principal,
-                journal,
-            ))?)
-        };
-        // loop 的唤醒回调需要 session 自己的句柄;收养阶段不装定时器。
+        let path = self.journal_path(channel, session_id);
+        if !path.exists() {
+            return Err(session_not_found());
+        }
+        let journal = Journal::open(path)?;
+        if removed(journal.records()) || !journal.records().contains_key("session") {
+            return Err(session_not_found());
+        }
+        let session =
+            Arc::new(self.restore_logged(binding, channel, session_id, &principal, journal)?);
         Session::attach(&session);
         sessions.insert(key, Arc::clone(&session));
         Ok(session)
+    }
+
+    /// 列举 channel 上当前可读的 session 及其公开视图。
+    ///
+    /// 只读入口:channel 级 `read` 裁决把门,每个交付项再复核一次调用方的
+    /// 当前 `read`。绑定其他主体的 session 不出现在列表里(且不发起回调)。
+    /// 列举不恢复、不调度、不创建:冷 session 加载日志只投影视图,不进
+    /// registry。结果是排序后的有界全集——合同没有为该入口声明分页。被
+    /// 移除或未初始化的日志跳过;放错或损坏的日志如实报告而非静默隐藏。
+    pub fn list_sessions(&self, channel: &str, principal: &Value) -> Result<Vec<Value>> {
+        let binding = self
+            .bindings
+            .get(channel)
+            .ok_or_else(|| Error::new("unknown-channel", 404))?;
+        require_authority(&self.authorize, "read", channel, None, principal)?;
+        let caller = principal_key(principal);
+        let sessions = self.registry();
+        let mut live: Vec<(String, Arc<Session>)> = sessions
+            .iter()
+            .filter(|((name, _), _)| name == channel)
+            .map(|((_, session_id), session)| (session_id.clone(), Arc::clone(session)))
+            .collect();
+        drop(sessions);
+        live.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut items = Vec::new();
+        for (session_id, session) in &live {
+            let record = session.session_record().unwrap_or_default();
+            let owner = principal_key(&record["owner"]);
+            if owner.is_some() && owner != caller {
+                continue;
+            }
+            if self.allowed("read", channel, session_id, principal) {
+                items.push(session.view_projection()?);
+            }
+        }
+        let directory = self.data_dir.join(channel);
+        let mut cold: Vec<PathBuf> = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "jsonl")
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        cold.sort();
+        for path in cold {
+            let Some(file_name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if live.iter().any(|(session_id, _)| session_id == file_name) || !is_uuid(file_name) {
+                continue;
+            }
+            if let Some(view) =
+                self.cold_view(binding, channel, file_name, &path, caller, principal)?
+            {
+                items.push(view);
+            }
+        }
+        items.sort_by(|left, right| {
+            left["sessionId"]
+                .as_str()
+                .unwrap_or_default()
+                .cmp(right["sessionId"].as_str().unwrap_or_default())
+        });
+        Ok(items)
+    }
+
+    /// 投影一个冷 session 的列表视图,不把它登记进 registry。
+    ///
+    /// 被移除与未初始化的日志跳过;放错或损坏的日志按 `corrupt-session`
+    /// 报告。加载的日志交给恢复出的临时 session,错误路径由 RAII 释放句柄。
+    fn cold_view(
+        &self,
+        binding: &Binding,
+        channel: &str,
+        session_id: &str,
+        path: &Path,
+        caller: Option<(&str, &str)>,
+        principal: &Value,
+    ) -> Result<Option<Value>> {
+        let journal = Journal::open(path)?;
+        if removed(journal.records()) || !journal.records().contains_key("session") {
+            return Ok(None);
+        }
+        let record = logged_record(journal.records().get("session"), channel)?;
+        let owner = principal_key(&record["owner"]);
+        if owner.is_some() && owner != caller {
+            return Ok(None);
+        }
+        if !self.allowed("read", channel, session_id, principal) {
+            return Ok(None);
+        }
+        let session = self.restore_logged(binding, channel, session_id, principal, journal)?;
+        Ok(Some(session.view_projection()?))
+    }
+
+    /// 删除一个静止的 session,随后清除其持久文件。
+    ///
+    /// 当前 `delete` 裁决针对 session 自己绑定的主体检查,回调在任何锁外
+    /// 发起。忙碌的 session——open-work 判据(含已开始的关闭),加仍持有
+    /// 未来触发的 loop 调度——以 `session-busy` 409 明确拒绝,不被隐式取消、
+    /// 停止或丢弃。busy 判据与墓碑提交共享 session 的串行提交锁,没有接纳、
+    /// 停止或终态能插进来。墓碑先落盘,然后才移除 registry 项、清除日志文件
+    /// 与 artifact 目录,因此被中断的清理无法让该 session 再次经 list、open、
+    /// recover 或同 ID create 呈现。已移除残件上的重复 delete 补完清理后仍以
+    /// `session-not-found` 报告。对象缺失以 `session-not-found` 拒绝,且不
+    /// 发起 delete 授权回调(没有可查询的绑定主体)。
+    pub fn delete_session(&self, channel: &str, session_id: &str) -> Result<()> {
+        let binding = self
+            .bindings
+            .get(channel)
+            .ok_or_else(|| Error::new("unknown-channel", 404))?;
+        if !is_uuid(session_id) {
+            return Err(Error::new("invalid-session-id", 400));
+        }
+        let key: SessionKey = (channel.to_owned(), session_id.to_owned());
+        let path = self.journal_path(channel, session_id);
+        // 先释放 registry 锁再进入删除路径:delete_live 在自己的同步边界内
+        // 重新取锁,临时守卫不得跨过它。
+        let live = self.registry().get(&key).map(Arc::clone);
+        if let Some(session) = live {
+            return self.delete_live(channel, session_id, &key, &path, session);
+        }
+        self.delete_cold(binding, channel, session_id, &key, &path)
+    }
+
+    /// 删除一个 registry 内的活 session:授权后,在"registry 锁 + session
+    /// 提交锁"的同一段同步边界内复核在场、判定忙碌并提交墓碑,随后移除
+    /// registry 项再清理文件。并发 delete 已把它移出可见集合时改走冷路径。
+    fn delete_live(
+        &self,
+        channel: &str,
+        session_id: &str,
+        key: &SessionKey,
+        path: &Path,
+        session: Arc<Session>,
+    ) -> Result<()> {
+        require_authority(
+            &self.authorize,
+            "delete",
+            channel,
+            Some(session_id),
+            session.principal(),
+        )?;
+        let mut sessions = self.registry();
+        if !sessions.contains_key(key) {
+            drop(sessions);
+            let binding = self
+                .bindings
+                .get(channel)
+                .ok_or_else(|| Error::new("unknown-channel", 404))?;
+            return self.delete_cold(binding, channel, session_id, key, path);
+        }
+        {
+            let mut state = session.lock();
+            if delete_busy(&state, session.closing()) {
+                return Err(session_busy());
+            }
+            state.journal.append(&[tombstone(session_id, channel)])?;
+            state.end_observers();
+            state.journal.close();
+        }
+        // 可见集合先移除,文件随后清理:两步之间没有 await,而墓碑已先落盘。
+        sessions.remove(key);
+        drop(sessions);
+        clear_session_files(path)
+    }
+
+    /// 删除一个不在 registry 内的 session:从日志恢复后按同一判据提交。
+    ///
+    /// 残件(墓碑已落盘)先补完清理再以 `session-not-found` 报告;授权用
+    /// 日志里绑定的主体,在 registry 锁外发起。锁内只做纯恢复、busy 复核与
+    /// 墓碑提交,与并发 create 的收养在同一把 registry 锁下串行。
+    fn delete_cold(
+        &self,
+        binding: &Binding,
+        channel: &str,
+        session_id: &str,
+        key: &SessionKey,
+        path: &Path,
+    ) -> Result<()> {
+        if !path.exists() {
+            return Err(session_not_found());
+        }
+        let mut journal = Journal::open(path)?;
+        if removed(journal.records()) {
+            // 已接受删除的残件:补完清理;对象不再作为有效 session 出现。
+            journal.close();
+            clear_session_files(path)?;
+            return Err(session_not_found());
+        }
+        let owner = {
+            let record = logged_record(journal.records().get("session"), channel)?;
+            record["owner"].clone()
+        };
+        require_authority(&self.authorize, "delete", channel, Some(session_id), &owner)?;
+        let sessions = self.registry();
+        if let Some(session) = sessions.get(key).map(Arc::clone) {
+            drop(sessions);
+            return self.delete_live(channel, session_id, key, path, session);
+        }
+        let restored = self.restore_logged(binding, channel, session_id, &owner, journal)?;
+        {
+            let mut state = restored.lock();
+            if delete_busy(&state, false) {
+                return Err(session_busy());
+            }
+            state.journal.append(&[tombstone(session_id, channel)])?;
+            state.end_observers();
+            state.journal.close();
+        }
+        drop(sessions);
+        clear_session_files(path)
+    }
+
+    /// 把一个静止的 interactive session 显式重绑到当前部署实现,返回更新后视图。
+    ///
+    /// `configure` 裁决针对 session 自己绑定的主体,回调一律在任何锁外发起。
+    /// session 解析与 delete 同形:活句柄按持久记录核对归属后原样使用;否则
+    /// 日志冷加载(缺失或已移除的 `session-not-found` 404),不登记进 registry。
+    /// 错误优先级固化为「kind→格式→授权→业务」:非 interactive 的 channel
+    /// 直接 `unsupported-capability` 400,零 configure 回调,workflow checkpoint
+    /// 不隐式迁移;`{branchId, head}` 形状或部署标识形状非法 400。之后在
+    /// session 的串行提交锁内复核业务:调用方的整对确认与已提交 `current`
+    /// 比较(`stale-branch` 409,不误接纳并发更新)、部署标识
+    /// (`implementation-mismatch` 409)与静止判据(delete 读的同一份 open-work
+    /// 源;忙碌 `session-busy` 409,不隐式取消、等待或迁移)。全部业务复核与
+    /// 绑定追加共享同一次提交锁,没有接纳、停止或终态能插进来。成功追加新的
+    /// 绑定快照——初始记录与更早的每一份经 Journal 版本历史保持可寻址——并
+    /// 镜像新绑定哈希;已绑定当前部署的同参重复 rebind 幂等成功且零追加。
+    /// rebind 不建 timeline 节点、不推进分支头、不改任何既有 input、历史消息、
+    /// 冻结 request、结果或 workflow 检查点:只有其后新接纳的输入用新绑定。
+    /// 冷 session 可以直接 rebind(不经 open,不进 registry),投影视图后关闭
+    /// 句柄。
+    pub fn rebind_session(
+        &self,
+        channel: &str,
+        session_id: &str,
+        expected_head: &Value,
+        implementation_hash: &str,
+    ) -> Result<Value> {
+        let binding = self
+            .bindings
+            .get(channel)
+            .ok_or_else(|| Error::new("unknown-channel", 404))?;
+        if !is_uuid(session_id) {
+            return Err(Error::new("invalid-session-id", 400));
+        }
+        // kind 门先于一切回调:首版 rebind 只开放 interactive 的初始或 turn
+        // 已收尾边界,其他 kind 没有"当前部署"可接受。
+        if !binding.channel.is_interactive() {
+            return Err(Error::new("unsupported-capability", 400));
+        }
+        let (branch_id, head) = expected_head_of(expected_head)?;
+        if implementation_hash.is_empty() {
+            return Err(Error::new("invalid-input", 400));
+        }
+        let key: SessionKey = (channel.to_owned(), session_id.to_owned());
+        let live = self.registry().get(&key).map(Arc::clone);
+        if let Some(session) = live {
+            session.rebind_qualified(&branch_id, &head, implementation_hash)?;
+            return session.view_projection();
+        }
+        self.rebind_cold(
+            binding,
+            channel,
+            session_id,
+            &key,
+            &branch_id,
+            &head,
+            implementation_hash,
+        )
+    }
+
+    /// 对一个不在 registry 内的 session 重绑:从日志恢复后按同一判据提交。
+    ///
+    /// `configure` 裁决用日志里绑定的主体,在 registry 锁外发起;锁内只做纯
+    /// 恢复、业务复核与绑定追加,与并发 create 的收养在同一把 registry 锁下
+    /// 串行——恢复期间同 ID 的 create 被阻塞,不会出现同一日志的第二个持有
+    /// 者。并发 create 先一步收养时改走活句柄路径(它自己重新裁决 configure)。
+    fn rebind_cold(
+        &self,
+        binding: &Binding,
+        channel: &str,
+        session_id: &str,
+        key: &SessionKey,
+        branch_id: &str,
+        head: &str,
+        implementation_hash: &str,
+    ) -> Result<Value> {
+        let path = self.journal_path(channel, session_id);
+        if !path.exists() {
+            return Err(session_not_found());
+        }
+        let mut journal = Journal::open(path)?;
+        if removed(journal.records()) {
+            // 已接受删除的残件:对象不再作为有效 session 出现。
+            journal.close();
+            return Err(session_not_found());
+        }
+        let owner = logged_record(journal.records().get("session"), channel)?["owner"].clone();
+        let sessions = self.registry();
+        if let Some(session) = sessions.get(key).map(Arc::clone) {
+            drop(sessions);
+            session.rebind_qualified(branch_id, head, implementation_hash)?;
+            return session.view_projection();
+        }
+        require_authority(
+            &self.authorize,
+            "configure",
+            channel,
+            Some(session_id),
+            &owner,
+        )?;
+        let restored = self.restore_logged(binding, channel, session_id, &owner, journal)?;
+        restored.commit_rebind(branch_id, head, implementation_hash)?;
+        let view = restored.view_projection()?;
+        restored.lock().journal.close();
+        Ok(view)
     }
 
     /// 显式恢复入口:收尾 registry 内各 session 未终态的输入。
@@ -167,13 +556,16 @@ impl AgentServer {
     /// 新建:先持久化 session 初始化记录(含主体归属),再在其上建立活跃 session。
     ///
     /// interactive 的初始化批次同时写入主 conversation 记录与它的 0 号前缀
-    /// 消息(围栏加声明指令),因此第一条输入被接纳时历史已经完整。
+    /// 消息(围栏加声明指令),因此第一条输入被接纳时历史已经完整。可选的
+    /// create metadata 属于同一批:session 身份、归属与 metadata 是一个原子
+    /// 事实(存储中断时既不确认创建,也不暴露只有其一的半成品)。
     fn initialize(
         &self,
         binding: &Binding,
         session_id: &str,
         principal: &Value,
         mut journal: Journal,
+        metadata: Option<Value>,
     ) -> Result<Session> {
         let created_at = now();
         let mut session_snapshot = json!({
@@ -193,6 +585,9 @@ impl AgentServer {
         if let Some(max_concurrent_tools) = binding.channel.max_concurrent_tools() {
             session_snapshot["limits"] = json!({"maxConcurrentTools": max_concurrent_tools});
         }
+        if let Some(metadata) = metadata {
+            session_snapshot["metadata"] = clone(&metadata);
+        }
         let mut changes = vec![json!({
             "id": "session",
             "value": session_snapshot,
@@ -200,6 +595,12 @@ impl AgentServer {
         if binding.channel.is_interactive() {
             changes.extend(init_changes(binding.channel.instructions()));
         }
+        // 创建即绑定:初始绑定快照与 session 身份同一批原子提交(排在业务事实
+        // 之后、时间线记录之前),冷重放据此读到创建时的绑定。
+        changes.push(json!({
+            "id": binding_records::BINDING_KEY,
+            "value": binding_records::record(&binding.available_hash, &created_at),
+        }));
         let changes = crate::session::timeline_commit::decorate(
             crate::session::SessionKind::of(&binding.channel),
             journal.records(),
@@ -227,6 +628,7 @@ impl AgentServer {
             channel: binding.channel.clone(),
             provider: binding.provider.clone(),
             model_entry: binding.model_entry.clone(),
+            available_hash: binding.available_hash.clone(),
             journal,
             protocol: Arc::clone(&self.protocol),
             authorize: Arc::clone(&self.authorize),
@@ -243,6 +645,45 @@ impl AgentServer {
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 一个 session 在本卷上的日志文件路径。
+    fn journal_path(&self, channel: &str, session_id: &str) -> PathBuf {
+        self.data_dir
+            .join(channel)
+            .join(format!("{session_id}.jsonl"))
+    }
+
+    /// 从一份已有日志恢复 session:先核对持久化记录的 channel 与归属,再按
+    /// 原快照恢复并发上限(不采用当前部署值),最后经 `Session::restore`
+    /// 冷重放。open/list/delete 的冷路径与 create 的重开共用这一段。
+    fn restore_logged(
+        &self,
+        binding: &Binding,
+        channel: &str,
+        session_id: &str,
+        principal: &Value,
+        journal: Journal,
+    ) -> Result<Session> {
+        let session_record = journal.records().get("session").cloned();
+        verify_logged(session_record.as_ref(), channel, principal)?;
+        let mut frozen_binding = binding.clone();
+        frozen_binding.channel = channel_from_snapshot(
+            &frozen_binding.channel,
+            session_record.as_ref().ok_or_else(corrupt_session)?,
+        )?;
+        Session::restore(self.parts(&frozen_binding, session_id, principal, journal))
+    }
+
+    /// 一次逐项三态裁决:拒绝或当前不明的条目停止交付,列表保留其余条目。
+    fn allowed(&self, action: &str, channel: &str, session_id: &str, principal: &Value) -> bool {
+        let access = json!({
+            "action": action,
+            "channel": channel,
+            "sessionId": session_id,
+            "principal": principal,
+        });
+        (self.authorize)(&access) == Decision::Allow
     }
 }
 
@@ -288,17 +729,97 @@ fn tool_sources_snapshot(binding: &Binding) -> Value {
 /// `forbidden` 403,且不泄露该 session 是否存在。没有 owner 的记录不声明
 /// 身份,仍可重开。
 fn verify_logged(record: Option<&Value>, channel: &str, principal: &Value) -> Result<()> {
+    let record = logged_record(record, channel)?;
+    let owner = principal_key(&record["owner"]);
+    if owner.is_some() && owner != principal_key(principal) {
+        return Err(Error::new("forbidden", 403));
+    }
+    Ok(())
+}
+
+/// 一份日志里可解释的 session 初始化记录:必须是对象,且 channel 与请求一致。
+fn logged_record<'a>(record: Option<&'a Value>, channel: &str) -> Result<&'a Value> {
     let record = record
         .filter(|record| record.is_object())
         .ok_or_else(corrupt_session)?;
     if record["channel"].as_str() != Some(channel) {
         return Err(corrupt_session());
     }
-    let owner = principal_key(&record["owner"]);
-    if owner.is_some() && owner != principal_key(principal) {
-        return Err(Error::new("forbidden", 403));
+    Ok(record)
+}
+
+/// 校验可选的 create metadata:省略保持缺省,object 原样通过。
+///
+/// 显式非 object 是合同的 `invalid-metadata` 400 拒绝;校验在任何持久化
+/// 之前完成,被拒的 create 不留文件、不留 session、不留初始化记录(幂等
+/// 重试同样先过这一门,零追加)。JSON null 与省略同形。
+fn metadata_value(metadata: Option<Value>) -> Result<Option<Value>> {
+    match metadata {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) if value.is_object() => Ok(Some(value)),
+        Some(_) => Err(Error::new("invalid-metadata", 400)),
     }
-    Ok(())
+}
+
+/// 这份日志是否属于已被接受的删除:墓碑在,文件清理就可能曾被中断。
+fn removed(records: &std::collections::BTreeMap<String, Value>) -> bool {
+    records.contains_key(DELETED_KEY)
+}
+
+/// 已接受删除的墓碑记录:先于文件清理提交,清理中断的残件不再作为有效
+/// session 被 list/open/create 呈现。
+fn tombstone(session_id: &str, channel: &str) -> Value {
+    json!({
+        "id": DELETED_KEY,
+        "value": {
+            "sessionId": session_id,
+            "channel": channel,
+            "deletedAt": now(),
+        },
+    })
+}
+
+/// 一个 session 是否仍持有删除不得切断的工作。
+///
+/// open-work 七项计数是 `when_idle` 与 rewind 读的同一份已提交事实;仍持有
+/// 未来触发的 loop 调度同样使 session 忙碌——删掉它会搁浅那些触发,而停止
+/// 它们是 delete 不得隐含的显式取消决定。`closing` 单独传入:已开始的关闭
+/// 是未收尾工作,Python 的计数同形。
+fn delete_busy(state: &SessionState, closing: bool) -> bool {
+    open_work_of(state, closing).has_open_work()
+        || state
+            .journal
+            .records()
+            .get(loop_records::LOOP_KEY)
+            .is_some_and(|schedule| !loop_records::holds_no_wait(schedule))
+}
+
+/// 清除一个已移除 session 的日志文件与 artifact 目录。
+///
+/// 只在墓碑提交之后调用:这里的失败留下的是一个已被移除、没有任何入口
+/// 会再把它呈现为有效 session 的残件。日志句柄已由调用方先关闭(与 Python
+/// 的 `journal.close()` 同序),删除文件失败按 `storage-failed` 503 报告;
+/// artifact 目录缺失不算失败,其余失败同码。
+fn clear_session_files(journal_path: &Path) -> Result<()> {
+    let artifacts = artifacts_dir(journal_path);
+    std::fs::remove_file(journal_path).map_err(|_| storage_failed())?;
+    match std::fs::remove_dir_all(&artifacts) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(storage_failed()),
+    }
+}
+
+fn session_not_found() -> Error {
+    Error::new("session-not-found", 404)
+}
+
+fn session_busy() -> Error {
+    Error::new("session-busy", 409)
+}
+
+fn storage_failed() -> Error {
+    Error::new("storage-failed", 503)
 }
 
 /// Restore the tool limit from the original session snapshot, not the current deployment.
@@ -405,14 +926,16 @@ fn bind(
             .delegation()
             .map(|declared| delegation_binding(catalog, declared, registry))
             .transpose()?;
-        return Ok(Binding {
+        let binding = Binding {
+            available_hash: String::new(),
             channel,
             provider: provider.clone(),
             model_entry: entry,
             tools,
             configurations: Vec::new(),
             delegation,
-        });
+        };
+        return Ok(with_available_hash(binding));
     };
     let configurations = configurations(catalog, &flow, registry)?;
     // 流程 kind 的委派绑定逐 target 走同一个 [`delegation_binding`]:调查因此与
@@ -421,14 +944,21 @@ fn bind(
         .delegation()
         .map(|declared| delegation_binding(catalog, declared, registry))
         .transpose()?;
-    Ok(Binding {
+    Ok(with_available_hash(Binding {
+        available_hash: String::new(),
         channel,
         provider: Value::Null,
         model_entry: Value::Null,
         tools: Vec::new(),
         configurations,
         delegation,
-    })
+    }))
+}
+
+/// 装配即计算该 channel 的部署实现标识:descriptor 只由其余绑定字段派生。
+fn with_available_hash(mut binding: Binding) -> Binding {
+    binding.available_hash = implementation::hash(&binding);
+    binding
 }
 
 /// interactive 委派目标的绑定:每个目标解析自己的 provider、模型与用户工具。

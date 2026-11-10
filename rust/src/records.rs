@@ -6,12 +6,12 @@
 //! 快照中的权威尝试身份;其余文件仍是空占位。
 
 pub(crate) mod attempt;
-mod binding;
+pub(crate) mod binding;
 pub(crate) mod checkpoint;
 pub(crate) mod closure;
 pub(crate) mod r#loop;
-pub(crate) mod read_sources;
 mod queue;
+pub(crate) mod read_sources;
 mod schedule;
 pub(crate) mod timeline;
 mod turn;

@@ -197,7 +197,12 @@ fn server(
 
 async fn session(server: &AgentServer, id: &str) -> Arc<Session> {
     server
-        .create_session("chat", id, json!({"namespace": "test", "id": "alice"}))
+        .create_session(
+            "chat",
+            id,
+            json!({"namespace": "test", "id": "alice"}),
+            None,
+        )
         .await
         .unwrap()
 }

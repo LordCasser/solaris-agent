@@ -164,7 +164,7 @@ fn execute_access(decision: Decision) -> Authorize {
 
 async fn create(server: &AgentServer) -> Arc<Session> {
     server
-        .create_session("gen", &Uuid::new_v4().to_string(), principal())
+        .create_session("gen", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap()
 }

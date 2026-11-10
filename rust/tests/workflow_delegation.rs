@@ -22,8 +22,7 @@ use serde_json::{Value, json};
 use solaris_agent::{
     Advance, AgentServer, CancelOptions, Channel, Decision, Delegation, Error, ModelStream,
     Protocol, ServerOptions, Session, Submission, WorkflowChannel, WorkflowConfiguration,
-    WorkflowContext,
-    define_delegation, define_workflow_channel,
+    WorkflowContext, define_delegation, define_workflow_channel,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -309,7 +308,7 @@ fn server(data_dir: &Path, channel: Channel, protocol: Arc<dyn Protocol>) -> Age
 
 async fn open(server: &AgentServer, channel: &str, session_id: &str) -> Arc<Session> {
     server
-        .create_session(channel, session_id, principal())
+        .create_session(channel, session_id, principal(), None)
         .await
         .unwrap()
 }
@@ -649,7 +648,8 @@ async fn a_workflow_cancel_cascades_over_the_investigation_subtree() {
     until(|| latest_records(data_dir.path(), &session_id, "conversation:child:").len() == 1).await;
 
     let cancelling = Arc::clone(&session);
-    let cancel_task = tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
+    let cancel_task =
+        tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
     assert_eq!(submission.wait().await, json!({"status": "cancelled"}));
     tokio::time::timeout(Duration::from_secs(10), cancel_task)
         .await

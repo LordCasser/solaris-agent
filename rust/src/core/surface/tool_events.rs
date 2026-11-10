@@ -323,7 +323,12 @@ mod tests {
             let mut cursor = self.cursor(refs);
             let mut refs = Vec::new();
             while cursor.remaining() > 0 {
-                refs.push(cursor.next_event().unwrap()["callRef"].as_str().unwrap().to_owned());
+                refs.push(
+                    cursor.next_event().unwrap()["callRef"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                );
             }
             refs
         }
@@ -368,20 +373,37 @@ mod tests {
         assert_eq!(first["commitSeq"], 19);
         assert_eq!(first["conversationId"], "main-id");
         assert_eq!(first["turnId"], "t1");
-        assert_eq!(first["status"], "completed", "pairing makes success observable");
+        assert_eq!(
+            first["status"], "completed",
+            "pairing makes success observable"
+        );
         assert_eq!(first["startedAt"], Value::Null);
         assert_eq!(first["finishedAt"], Value::Null);
         assert!(!first.to_string().contains("SECRET"));
         let second = cursor.next_event().unwrap();
         assert_eq!(second["callRef"], "c1");
         assert_eq!(cursor.remaining(), 0);
-        let mut keys = first.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let mut keys = first
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
         keys.sort();
         assert_eq!(
             keys,
             [
-                "argsDigest", "callRef", "commitSeq", "conversationId", "finishedAt", "name",
-                "sessionId", "startedAt", "status", "turnId", "type"
+                "argsDigest",
+                "callRef",
+                "commitSeq",
+                "conversationId",
+                "finishedAt",
+                "name",
+                "sessionId",
+                "startedAt",
+                "status",
+                "turnId",
+                "type"
             ]
         );
         // Supplied refs keep notice order, dedup, and ignore unknown ones.
@@ -408,8 +430,10 @@ mod tests {
         snapshot.records.get_mut("call:inline").unwrap()["argsDigest"] = json!("aa".repeat(32));
         // The reference marker is an address, never a digest of the marker text.
         snapshot.call("referenced", "t1");
-        snapshot.records.get_mut("call:referenced").unwrap()["rawArguments"] =
-            json!(format!("{{\"argumentsRef\":\"{}\",\"bytes\":9}}", "ab".repeat(32)));
+        snapshot.records.get_mut("call:referenced").unwrap()["rawArguments"] = json!(format!(
+            "{{\"argumentsRef\":\"{}\",\"bytes\":9}}",
+            "ab".repeat(32)
+        ));
         // Missing rawArguments stays null too.
         snapshot.call("bare", "t2");
         snapshot
@@ -440,13 +464,21 @@ mod tests {
         .unwrap();
         let mut refs = Vec::new();
         while scoped.remaining() > 0 {
-            refs.push(scoped.next_event().unwrap()["callRef"].as_str().unwrap().to_owned());
+            refs.push(
+                scoped.next_event().unwrap()["callRef"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
         }
         assert_eq!(refs, ["inline", "referenced"]);
         // A saved digest that is not strict stored form is damage, not data.
         snapshot.records.get_mut("call:referenced").unwrap()["argsDigest"] = json!("ZZ");
         snapshot.records.get_mut("call:referenced").unwrap()["rawArguments"] = json!("{}");
-        assert_eq!(snapshot.error(Some(vec!["referenced"])).0, "corrupt-session");
+        assert_eq!(
+            snapshot.error(Some(vec!["referenced"])).0,
+            "corrupt-session"
+        );
     }
 
     #[test]
@@ -459,7 +491,10 @@ mod tests {
         // A call whose requestId is not its turn's opening input is damage.
         snapshot.records.get_mut("call:c1").unwrap()["requestId"] = json!("r9");
         assert_eq!(snapshot.prepare_error(None).0, "corrupt-session");
-        assert_eq!(snapshot.prepare_error(Some(vec!["c1"])).0, "corrupt-session");
+        assert_eq!(
+            snapshot.prepare_error(Some(vec!["c1"])).0,
+            "corrupt-session"
+        );
         // A call in a turn without a conversation binding is unreachable damage.
         snapshot.turn("lonely", "r1", "running");
         snapshot.call("c2", "lonely");

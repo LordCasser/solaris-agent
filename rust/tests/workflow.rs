@@ -16,9 +16,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
-    Advance, AgentServer, CancelOptions, Channel, Decision, Error, Execute, Initial,
-    ModelStream, Protocol, Replay, ServerOptions, Session, ToolDefinition, ValidateOutput,
-    WorkflowChannel,
+    Advance, AgentServer, CancelOptions, Channel, Decision, Error, Execute, Initial, ModelStream,
+    Protocol, Replay, ServerOptions, Session, ToolDefinition, ValidateOutput, WorkflowChannel,
     WorkflowConfiguration, WorkflowContext, define_tool, define_workflow_channel,
 };
 use tokio::sync::Notify;
@@ -251,7 +250,7 @@ fn server(
 
 async fn open(server: &AgentServer, session_id: &str) -> Arc<Session> {
     server
-        .create_session("flow", session_id, principal())
+        .create_session("flow", session_id, principal(), None)
         .await
         .unwrap()
 }

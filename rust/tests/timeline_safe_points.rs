@@ -547,7 +547,7 @@ async fn reopen(
 ) -> (AgentServer, Arc<Session>) {
     let server = assemble(data_dir, channel, protocol, authorize);
     let session = server
-        .create_session(name, session_id, principal())
+        .create_session(name, session_id, principal(), None)
         .await
         .unwrap();
     (server, session)
@@ -629,13 +629,20 @@ async fn a_new_session_lists_its_committed_root_point() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
 
     let page = session.safe_points(None, None, None).unwrap();
-    assert_eq!(page["items"], json!([{"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"}]));
-    assert_eq!(page["branch"], json!({"branchId": "b1", "head": "n1"}), "创建批已建立分支");
+    assert_eq!(
+        page["items"],
+        json!([{"pointId": "p1", "nodeId": "n1", "kind": "interactive-start"}])
+    );
+    assert_eq!(
+        page["branch"],
+        json!({"branchId": "b1", "head": "n1"}),
+        "创建批已建立分支"
+    );
     assert_eq!(page["untilCommit"], 1);
     assert!(page["cursor"].is_null());
     assert_eq!(protocol.calls(), 0, "读路径不采样");
@@ -656,7 +663,7 @@ async fn a_quiet_timeline_lists_the_points_on_its_path() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
@@ -702,11 +709,7 @@ async fn a_quiet_timeline_lists_the_points_on_its_path() {
         before,
         "只读:查询不改日志一个字节"
     );
-    assert_eq!(
-        protocol.calls(),
-        0,
-        "只读查询没有发起模型调用"
-    );
+    assert_eq!(protocol.calls(), 0, "只读查询没有发起模型调用");
     drop(session);
     drop(server);
 }
@@ -724,7 +727,7 @@ async fn repeated_queries_are_identical_and_write_nothing() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
@@ -762,7 +765,7 @@ async fn all_four_kinds_are_reported() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &chat_id, principal())
+        .create_session("chat", &chat_id, principal(), None)
         .await
         .unwrap();
     append_timeline(data_dir.path(), "chat", &chat_id, &linear_timeline());
@@ -799,7 +802,7 @@ async fn all_four_kinds_are_reported() {
         allow_all(),
     );
     let session = server
-        .create_session("flow", &flow_id, principal())
+        .create_session("flow", &flow_id, principal(), None)
         .await
         .unwrap();
     append_timeline(data_dir.path(), "flow", &flow_id, &flow_timeline());
@@ -839,7 +842,7 @@ async fn a_query_covers_one_branch_path_at_a_time() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     append_timeline(data_dir.path(), "chat", &session_id, &forked_timeline());
@@ -879,7 +882,7 @@ async fn an_unknown_branch_is_rejected() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
@@ -917,7 +920,7 @@ async fn a_damaged_timeline_is_damage_not_an_empty_page() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let mut broken = linear_timeline();
@@ -959,7 +962,7 @@ async fn the_page_is_bounded_and_cursor_forward_only() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
@@ -1087,7 +1090,7 @@ async fn each_open_source_of_work_keeps_points_and_busy_rewind() {
             allow_all(),
         );
         let session = server
-            .create_session("chat", &session_id, principal())
+            .create_session("chat", &session_id, principal(), None)
             .await
             .unwrap();
         let quiet = {
@@ -1140,11 +1143,9 @@ async fn each_open_source_of_work_keeps_points_and_busy_rewind() {
             "{name}:换分支同样只列已提交的点"
         );
         assert!(
-            !busy
-                .iter()
-                .any(|change| change["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("point:"))),
+            !busy.iter().any(|change| change["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("point:"))),
             "{name}:忙时批次不产生新点"
         );
         let branch = page["branch"].clone();
@@ -1185,7 +1186,7 @@ async fn a_settled_child_is_no_longer_open_work() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
@@ -1257,7 +1258,7 @@ async fn closed_facts_do_not_keep_the_timeline_busy() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let mut quiet = linear_timeline();
@@ -1304,7 +1305,11 @@ async fn closed_facts_do_not_keep_the_timeline_busy() {
 #[tokio::test]
 async fn an_orphan_pending_attempt_does_not_keep_the_timeline_busy() {
     let cases: Vec<(&str, Vec<Value>, bool)> = vec![
-        ("活输入拥有的 pending attempt", owned_attempt("r7", "t7", "a1", "pending"), true),
+        (
+            "活输入拥有的 pending attempt",
+            owned_attempt("r7", "t7", "a1", "pending"),
+            true,
+        ),
         (
             "已终结输入下的孤儿 pending attempt",
             {
@@ -1326,7 +1331,7 @@ async fn an_orphan_pending_attempt_does_not_keep_the_timeline_busy() {
             allow_all(),
         );
         let session = server
-            .create_session("chat", &session_id, principal())
+            .create_session("chat", &session_id, principal(), None)
             .await
             .unwrap();
         let mut batch = linear_timeline();
@@ -1392,7 +1397,7 @@ async fn a_blocked_checkpoint_is_not_closure() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let timeline = linear_timeline();
@@ -1420,11 +1425,7 @@ async fn a_blocked_checkpoint_is_not_closure() {
     .await;
     let journal = journal_text(data_dir.path(), "chat", &session_id);
     let page = session.safe_points(None, None, None).unwrap();
-    assert_eq!(
-        ids(&page),
-        ["p1", "p2", "p3"],
-        "blocked 不抹去已提交的点"
-    );
+    assert_eq!(ids(&page), ["p1", "p2", "p3"], "blocked 不抹去已提交的点");
     let branch = page["branch"].clone();
     let error = session
         .rewind(
@@ -1468,7 +1469,7 @@ async fn a_closing_session_keeps_its_committed_points() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     let mut quiet = linear_timeline();
@@ -1494,11 +1495,7 @@ async fn a_closing_session_keeps_its_committed_points() {
     let until = session.safe_points(None, None, None).unwrap()["untilCommit"].clone();
     server.close().await;
     let page = session.safe_points(None, None, None).unwrap();
-    assert_eq!(
-        ids(&page),
-        ["p1", "p2", "p3"],
-        "关闭中已提交的点仍可查"
-    );
+    assert_eq!(ids(&page), ["p1", "p2", "p3"], "关闭中已提交的点仍可查");
     assert_eq!(
         page["untilCommit"], until,
         "关闭不新增提交,快照上界仍是那一次"
@@ -1520,7 +1517,7 @@ async fn generation_and_loop_are_not_supported() {
             allow_all(),
         );
         let session = server
-            .create_session(name, &session_id, principal())
+            .create_session(name, &session_id, principal(), None)
             .await
             .unwrap();
         append_timeline(data_dir.path(), name, &session_id, &linear_timeline());
@@ -1570,7 +1567,7 @@ async fn the_query_runs_under_the_current_read_authority() {
             allow_all(),
         );
         let session = server
-            .create_session("chat", &session_id, principal())
+            .create_session("chat", &session_id, principal(), None)
             .await
             .unwrap();
         append_timeline(data_dir.path(), "chat", &session_id, &linear_timeline());
@@ -1624,7 +1621,7 @@ async fn a_query_never_switches_branch_or_resumes_work() {
         allow_all(),
     );
     let session = server
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     append_timeline(data_dir.path(), "chat", &session_id, &forked_timeline());
@@ -1667,7 +1664,10 @@ async fn a_query_never_switches_branch_or_resumes_work() {
         .collect();
     assert_eq!(
         markers,
-        vec![json!({"branchId": "b1", "head": "n1"}), json!({"branchId": "b2", "head": "n4"})],
+        vec![
+            json!({"branchId": "b1", "head": "n1"}),
+            json!({"branchId": "b2", "head": "n4"})
+        ],
         "自动 root 与夹具 current 各一条,查询未改写"
     );
     assert_eq!(protocol.calls(), 0, "查询不派发任何执行");

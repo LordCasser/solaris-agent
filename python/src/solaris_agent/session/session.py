@@ -13,6 +13,7 @@ from ..core.surface import session_view, snapshot, submission_view
 from ..core.tool import end as system_end
 from ..core.tool import receipt as tool_receipt
 from ..errors import ServiceError
+from ..records import binding as binding_records
 from ..records import checkpoint
 from ..records import loop as loop_records
 from ..util.json_copy import clone
@@ -114,8 +115,8 @@ def attempt_key(reference, attempt) -> str:
 
 
 def require_authority(authorize, action, *, channel, session_id, principal) -> None:
-    """Pass one action decision (create/submit/read/execute/cancel/rewind)
-    to the host callback.
+    """Pass one action decision (create/submit/read/execute/cancel/rewind/
+    delete) to the host callback.
 
     `True` allows the action, `False` denies it (forbidden), and any other
     value means the current decision is unavailable: the caller blocks instead
@@ -157,7 +158,8 @@ class Session:
 
     def __init__(self, *, session_id, channel, provider, model_entry, journal, protocol,
                  authorize, resolve_credential, principal, created_at, tools=(),
-                 configurations=(), delegation=None, channel_limits=None):
+                 configurations=(), delegation=None, channel_limits=None,
+                 available_hash=None):
         self.session_id = session_id
         self.channel = copy.copy(channel)
         self.channel.limits = dict(channel.limits if channel_limits is None
@@ -171,6 +173,12 @@ class Session:
         self.authorize = authorize
         self.resolve_credential = resolve_credential
         self.created_at = created_at
+        # The deployed implementation identity this server's channel presents.
+        # A fresh session is born bound to it (the init batch persists the
+        # first binding snapshot); restore replaces this with the persisted
+        # record's bound hash — or none for journals written before bindings.
+        self.available_hash = available_hash
+        self.bound_hash = available_hash
         self.kind = channel.kind
         self.interactive = channel.kind == "interactive"
         self.tools = list(tools)
@@ -205,7 +213,7 @@ class Session:
     @classmethod
     def restore(cls, *, session_id, channel, provider, model_entry, journal, protocol,
                 authorize, resolve_credential, principal, tools=(), configurations=(),
-                delegation=None):
+                delegation=None, available_hash=None):
         """Reopen one session from its replayed journal records."""
         created = journal.records.get("session")
         if not isinstance(created, dict) or not isinstance(created.get("createdAt"), str):
@@ -215,7 +223,13 @@ class Session:
                       authorize=authorize, resolve_credential=resolve_credential,
                       principal=principal, created_at=created["createdAt"], tools=tools,
                       configurations=configurations, delegation=delegation,
-                      channel_limits=_session_channel_limits(channel, created))
+                      channel_limits=_session_channel_limits(channel, created),
+                      available_hash=available_hash)
+        binding = journal.records.get(binding_records.BINDING_KEY)
+        # A journal written before bindings existed carries none: it keeps its
+        # original reopen behaviour instead of inventing a bound identity.
+        session.bound_hash = (None if binding is None
+                              else binding_records.checked_binding(binding)["boundHash"])
         session._stop = _adopted_stop(journal.records.get("stop"))
         for key, record in journal.records.items():
             if key.startswith("turn:"):
@@ -993,7 +1007,7 @@ class Session:
         """
         # Settlement first (priority 1-3 closures): pure fact disposal under
         # every decision (design-f12 D3 + B3+③) — no promotion, no driving,
-        # no wait revival; the gate below rules only the resume.
+        # no wait revival; the gates below rule only the resume.
         if self.kind == "loop":
             resume = loop_session.settle(self)
         elif self.kind == "workflow":
@@ -1002,6 +1016,11 @@ class Session:
             resume = self._settle_interrupted()
         if self.interactive:
             interactive.discard_expired_heads(self)
+        # The implementation gate rules before the execute gate: work recorded
+        # under the original binding never resumes under a different one —
+        # rebind, not recover, is what accepts a changed deployment.
+        if self._implementation_drifted():
+            raise ServiceError("implementation-incompatible", 409)
         self.check("execute")
         if resume is not None:
             return resume()
@@ -1068,6 +1087,75 @@ class Session:
         if turn is None or turn["status"] != "running":
             return False
         return delegation_state.suspended_wait(self, self, record["turnId"]) is not None
+
+    def _implementation_drifted(self) -> bool:
+        """Whether the recorded binding no longer names the deployed implementation.
+
+        A session without a binding record keeps its original behaviour: the
+        journal proves no drift, so no gate may invent one.
+        """
+        return (self.bound_hash is not None
+                and self.bound_hash != self.available_hash)
+
+    def _implementation_view(self) -> dict | None:
+        """The implementation section of the view, once a binding exists."""
+        if self.bound_hash is None:
+            return None
+        return {"boundHash": self.bound_hash,
+                "availableHash": self.available_hash,
+                "compatible": self.bound_hash == self.available_hash}
+
+    def rebind(self, *, expected_head, implementation_hash) -> None:
+        """Accept the deployed implementation at a quiescent turn boundary.
+
+        First-version scope is the interactive kind only; other kinds refuse
+        with `unsupported-capability` and never migrate a workflow checkpoint.
+        The request format is checked first (a malformed body is 400), then
+        the current `configure` decision for the session's own bound
+        principal, then the caller's confirmations: the exact committed
+        `{branchId, head}` marker (`stale-branch`/409 otherwise) and the
+        deployed hash (`implementation-mismatch`/409 otherwise), and finally
+        the quiescence criterion — the same open-work source `rewind` and
+        delete read, which for interactive is exactly the contract's
+        "initial or turn-finished" boundary (in-flight calls, queued or
+        pending inputs, pending auxiliary deliveries and open children keep
+        it busy, `session-busy`/409, never implicitly cancelled). All checks
+        and the append share one synchronous segment, so no admission, stop
+        or terminal can interleave. Committing appends the binding snapshot;
+        a session already bound to the deployed hash accepts the same
+        confirmation idempotently without appending. Nothing else changes:
+        no input, no history, no frozen request, no branch head.
+        """
+        if self.kind != "interactive":
+            raise ServiceError("unsupported-capability")
+        branch_id, head = branches._expected(expected_head)
+        if not isinstance(implementation_hash, str) or not implementation_hash:
+            raise ServiceError("invalid-input")
+        self.check("configure")
+        current = self.journal.records.get("current")
+        if not isinstance(current, dict):
+            raise ServiceError("corrupt-session", 503)
+        if current != {"branchId": branch_id, "head": head}:
+            raise ServiceError("stale-branch")
+        if implementation_hash != self.available_hash:
+            raise ServiceError("implementation-mismatch")
+        if branches.has_open_work(branches.open_work(self)):
+            raise ServiceError("session-busy", 409)
+        if self.bound_hash != self.available_hash:
+            self._commit_rebind()
+
+    def _commit_rebind(self) -> None:
+        """Append the accepted binding snapshot and adopt it as the live bound hash.
+
+        The append bypasses the timeline decorator on purpose: a rebind adds
+        no node and must not move the branch head the caller just confirmed.
+        The binding record is coordination, not activity, so no watcher sees
+        it; the journal's version history keeps every earlier snapshot.
+        """
+        self.journal.append([{"id": binding_records.BINDING_KEY,
+                              "value": binding_records.record(
+                                  self.available_hash, now())}])
+        self.bound_hash = self.available_hash
 
     async def close(self) -> None:
         """Cancel in-flight work, wait for it within a bound, then close the journal.
@@ -1188,9 +1276,19 @@ class Session:
         active flag derived from their committed inputs/turns. Generation keeps
         its original fields; loop also projects its schedule, whose `active`
         field describes the schedule rather than branch activity. This view
-        never carries round content or local task-settling state.
+        never carries round content or local task-settling state. Saved create
+        metadata is part of the view; a session created without one carries no
+        `metadata` key.
         """
         self.check("read")
+        return self._view_projection()
+
+    def _view_projection(self) -> dict:
+        """Build the view body; callers own the read decision.
+
+        `list_sessions` reuses this projection after its own per-item
+        authorization so a listed session costs exactly one callback.
+        """
         section = loop_session.view(self) if self.kind == "loop" else None
         projection = None
         if self.kind in branch_view.KINDS:
@@ -1202,9 +1300,13 @@ class Session:
             record = self._view_record()
             status = record["status"] if record is not None else "open"
         view = session_view(self.session_id, self.channel.name, self.channel.kind,
-                            status, self.created_at, section)
+                            status, self.created_at, section,
+                            implementation=self._implementation_view())
         if projection is not None:
             view.update(projection)
+        created = self.journal.records.get("session")
+        if isinstance(created, dict) and "metadata" in created:
+            view["metadata"] = clone(created["metadata"])
         return view
 
     def _view_record(self) -> dict | None:

@@ -17,9 +17,9 @@
 use serde_json::{Value, json};
 
 use super::history::{HistorySnapshot, MessageQuery};
-use super::{Session, SessionKind, SessionState, Target};
 use super::read::open_work_of;
 use super::state::change;
+use super::{Session, SessionKind, SessionState, Target};
 use crate::errors::{Error, Result};
 use crate::records::{checkpoint, timeline};
 
@@ -68,11 +68,17 @@ impl Session {
         let snapshot = {
             let state = self.lock();
             let index = timeline::checked_timeline(state.journal.records())?;
-            if let Some(stored) = state.journal.records().get(&format!("{REWIND_PREFIX}{operation_id}")) {
+            if let Some(stored) = state
+                .journal
+                .records()
+                .get(&format!("{REWIND_PREFIX}{operation_id}"))
+            {
                 // 换参可先拒绝;同参仍须按原目标点复核当前读取权后才能交付回执。
                 replay(stored, point_id, expected_branch, expected_head)?;
             }
-            let point = index.points.get(point_id)
+            let point = index
+                .points
+                .get(point_id)
                 .ok_or_else(|| Error::new("rewind-point-not-found", 404))?;
             capture_target(&state, &index, point)?
         };
@@ -80,12 +86,21 @@ impl Session {
             let messages = snapshot.messages(Target::Main)?;
             snapshot.authorize(self, Target::Main, &messages)?;
         } else {
-            let workflow = checkpoint::checked(snapshot.records.get(checkpoint::WORKFLOW_KEY)
-                .ok_or_else(|| Error::new("corrupt-session", 503))?)?;
+            let workflow = checkpoint::checked(
+                snapshot
+                    .records
+                    .get(checkpoint::WORKFLOW_KEY)
+                    .ok_or_else(|| Error::new("corrupt-session", 503))?,
+            )?;
             // workflow-start 可以没有调查,但目标读取权仍是必需条件。
             self.check("read")?;
-            for entry in workflow["investigations"].as_object().into_iter().flat_map(|entries| entries.values()) {
-                let key = entry["conversationKey"].as_str()
+            for entry in workflow["investigations"]
+                .as_object()
+                .into_iter()
+                .flat_map(|entries| entries.values())
+            {
+                let key = entry["conversationKey"]
+                    .as_str()
                     .ok_or_else(|| Error::new("corrupt-session", 503))?;
                 let target = Target::Investigation(key);
                 let messages = snapshot.messages(target)?;
@@ -103,8 +118,14 @@ impl Session {
         {
             return replay(stored, point_id, expected_branch, expected_head);
         }
-        let (point, frozen, current) =
-            qualify(&state, &index, point_id, expected_branch, expected_head, self.closing())?;
+        let (point, frozen, current) = qualify(
+            &state,
+            &index,
+            point_id,
+            expected_branch,
+            expected_head,
+            self.closing(),
+        )?;
         let commit_seq = state.journal.seq() + 1;
         let branch = timeline::new_branch(
             &crate::util::new_ref(),
@@ -143,14 +164,20 @@ fn capture_target(
     point: &timeline::Point,
 ) -> Result<HistorySnapshot> {
     let preferred = index.current.as_ref().map(|current| &current.branch_id);
-    for branch in preferred.into_iter().chain(index.branches.keys().filter(|id| Some(*id) != preferred)) {
+    for branch in preferred
+        .into_iter()
+        .chain(index.branches.keys().filter(|id| Some(*id) != preferred))
+    {
         if timeline::visible(index, Some(branch), Some(&point.node_id))?.is_some() {
-            return HistorySnapshot::capture(state, &MessageQuery {
-                branch_id: Some(branch.clone()),
-                head: Some(point.node_id.clone()),
-                until_commit: Some(state.journal.seq()),
-                ..Default::default()
-            });
+            return HistorySnapshot::capture(
+                state,
+                &MessageQuery {
+                    branch_id: Some(branch.clone()),
+                    head: Some(point.node_id.clone()),
+                    until_commit: Some(state.journal.seq()),
+                    ..Default::default()
+                },
+            );
         }
     }
     Err(Error::new("corrupt-session", 503))
@@ -238,7 +265,12 @@ fn receipt(
 /// 同键重放:参数一致返回原回执,换参数是冲突。
 ///
 /// 不看此刻的 current:回执表示原提交,重试时 B 可能已推进或已切到 C。
-fn replay(stored: &Value, point_id: &str, expected_branch: &str, expected_head: &str) -> Result<Value> {
+fn replay(
+    stored: &Value,
+    point_id: &str,
+    expected_branch: &str,
+    expected_head: &str,
+) -> Result<Value> {
     let bound = stored["pointId"].as_str() == Some(point_id)
         && stored["from"]["branchId"].as_str() == Some(expected_branch)
         && stored["from"]["head"].as_str() == Some(expected_head);

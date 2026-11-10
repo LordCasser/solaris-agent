@@ -278,8 +278,8 @@ impl<'a> MaterialRead<'a> {
             .filter(|bytes| *bytes > 0)
             .ok_or_else(corrupt)?;
         let reference = text(saved, key)?.to_owned();
-        let data = evidence::read(&self.session.artifacts_dir(), &reference)
-            .map_err(|_| corrupt())?;
+        let data =
+            evidence::read(&self.session.artifacts_dir(), &reference).map_err(|_| corrupt())?;
         self.session.check_metadata_reader(self.owner)?;
         if data.len() as u64 != bytes {
             return Err(corrupt());

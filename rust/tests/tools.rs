@@ -314,7 +314,7 @@ async fn request_carries_the_frozen_tool_schema() {
     };
     let server = AgentServer::create(options).unwrap();
     let session = server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     session.submit("r1", "q").unwrap().wait().await;
@@ -366,7 +366,7 @@ async fn success_chain_from_call_record_to_next_payload() {
     };
     let server = AgentServer::create(options).unwrap();
     let session = server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
@@ -439,7 +439,7 @@ async fn success_chain_from_call_record_to_next_payload() {
     };
     let reopened = AgentServer::create(reopened_options).unwrap();
     let restored = reopened
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     assert_eq!(restored.view().unwrap()["status"], "completed");
@@ -469,7 +469,7 @@ async fn denied_tool_stays_not_executed_with_zero_external_calls() {
     );
     let session = fixture
         .server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
@@ -529,7 +529,7 @@ async fn unknown_authorization_blocks_the_whole_turn() {
     };
     let server = AgentServer::create(options).unwrap();
     let session = server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "q").unwrap();
@@ -600,7 +600,7 @@ async fn end_mixed_with_other_calls_rejects_the_whole_batch() {
     );
     let session = fixture
         .server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
@@ -643,7 +643,7 @@ async fn standalone_end_completes_the_turn_with_its_arguments() {
     );
     let session = fixture
         .server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
@@ -696,7 +696,7 @@ async fn oversized_evidence_becomes_a_readable_artifact() {
     );
     let session = fixture
         .server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
@@ -732,15 +732,11 @@ async fn oversized_evidence_becomes_a_readable_artifact() {
     let accesses = accesses.lock().unwrap().clone();
     let index = accesses
         .iter()
-        .position(|access| {
-            access["action"] == "read" && access["tool"]["name"] == "read_artifact"
-        })
+        .position(|access| access["action"] == "read" && access["tool"]["name"] == "read_artifact")
         .expect("read_artifact 操作问询");
     let read_accesses: Vec<Value> = accesses
         .iter()
-        .filter(|access| {
-            access["action"] == "read" && access["tool"]["name"] == "read_artifact"
-        })
+        .filter(|access| access["action"] == "read" && access["tool"]["name"] == "read_artifact")
         .cloned()
         .collect();
     assert!(!read_accesses.is_empty());
@@ -771,7 +767,7 @@ async fn tool_budget_exceeded_fails_the_turn() {
     );
     let session = fixture
         .server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
@@ -799,7 +795,7 @@ async fn invalid_arguments_fail_the_call_without_dispatch() {
     );
     let session = fixture
         .server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
@@ -844,7 +840,7 @@ async fn to_model_projection_shapes_the_model_view_only() {
     );
     let session = fixture
         .server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
@@ -900,7 +896,7 @@ async fn cancel_mid_batch_closes_the_call_and_keeps_pairing() {
     };
     let server = AgentServer::create(options).unwrap();
     let session = server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let first = session.submit("r1", "q").unwrap();
@@ -978,7 +974,7 @@ async fn restart_mid_batch_recovers_with_paired_receipts() {
         AgentServer::create(options).unwrap()
     };
     let session = server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let session_id = session.session_id().to_owned();
@@ -1009,7 +1005,7 @@ async fn restart_mid_batch_recovers_with_paired_receipts() {
         AgentServer::create(options).unwrap()
     };
     let restored = reopened
-        .create_session("chat", &session_id, principal())
+        .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
     assert!(restored.recover().unwrap());
@@ -1059,7 +1055,7 @@ async fn unregistered_tool_name_is_rejected_without_dispatch() {
     );
     let session = fixture
         .server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let view = session.submit("r1", "question").unwrap().wait().await;
@@ -1110,7 +1106,7 @@ async fn channel_without_tools_rejects_model_tool_calls() {
     };
     let server = AgentServer::create(options).unwrap();
     let session = server
-        .create_session("chat", &Uuid::new_v4().to_string(), principal())
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
     let submission = session.submit("r1", "q").unwrap();
