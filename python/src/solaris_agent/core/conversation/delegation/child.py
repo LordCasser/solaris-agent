@@ -125,8 +125,9 @@ def create(session, carrier, record, call, prepared, staged) -> dict | PendingCh
     key = state.child_key(record["turnId"], prepared["key"])
     child_turn, turn = new_turn(record["requestId"])
     dispatch.check_execution(carrier)
-    value = _record(carrier, record, prepared, key, child_id, child_turn)
-    child = Child(session, value, configuration, entry, provider, tools, [])
+    birth = _birth_face(session, carrier, record, prepared["target"], tools)
+    value = _record(carrier, record, prepared, key, child_id, child_turn, birth)
+    child = Child(session, value, configuration, entry, provider, birth, [])
     staged.append({"id": "turn:" + child_turn, "value": turn})
     staged.append({"id": key, "value": value})
     staged.append({"id": message_key(child_id, 0),
@@ -159,17 +160,89 @@ def _material(value, child_turn) -> dict:
             "turnId": child_turn}
 
 
-def _record(carrier, record, prepared, key, child_id, child_turn) -> dict:
-    """The child conversation record: supervision, bounds, and status."""
+def _record(carrier, record, prepared, key, child_id, child_turn, birth) -> dict:
+    """The child conversation record: supervision, birth bounds, and status."""
     return {"conversationId": child_id, "messageCount": 2, "key": key,
             "turnId": child_turn, "target": prepared["target"],
             "generation": carrier.generation + 1, "status": "working",
             "delegationKey": prepared["key"],
+            "birthTools": [tool.name for tool in birth],
             "material": prepared.get("material") or "",
             "requestId": record["requestId"],
             "parent": {"conversationKey": carrier.conversation["key"],
                        "conversationId": carrier.conversation["conversationId"],
                        "turnId": record["turnId"]}}
+
+
+def _birth_face(session, carrier, record, target, tools) -> list:
+    """The child's user-tool face, fixed at creation and never widened after.
+
+    Four scopes intersect and each restricts only when it declares a bound:
+    the channel's user-tool upper bound, the target configuration's tools
+    (`tools` is that declaration resolved against the registry), the original
+    input's frozen selection, and the authorization in force right now. A
+    denial at creation narrows the face; an unavailable decision propagates
+    instead of guessing one, because nothing can widen this face afterwards
+    and a guess would be permanent. The creating conversation's own face
+    takes no part, so a child may run a tool its creator cannot.
+    """
+    cap = _channel_cap(session.channel)
+    selected = _selected_tools(session, record, target)
+    return [tool for tool in tools
+            if (cap is None or tool.name in cap)
+            and (selected is None or tool.name in selected)
+            and _authorized(carrier, tool)]
+
+
+def _channel_cap(channel) -> set | None:
+    """One channel's declared user-tool upper bound; none when it declares none.
+
+    An interactive channel's empty `tools` is its "not declared" value and a
+    workflow/loop channel has no channel-level user tools at all: both leave
+    this side of the intersection open rather than closing the whole face.
+    """
+    declared = getattr(channel, "tools", None)
+    return set(declared) if declared else None
+
+
+def _selected_tools(session, record, target) -> set | None:
+    """The original input's frozen selection of one target's tools, if any.
+
+    The selected layer is saved at admission, so the face follows the input's
+    own decision and never a later configuration. A position this surface
+    never opened keeps the side open.
+    """
+    frozen = session._inputs.get(record["requestId"]) or {}
+    selection = frozen.get("selection")
+    if not isinstance(selection, dict):
+        return None
+    conversations = selection.get("conversations")
+    if not isinstance(conversations, dict):
+        return None
+    chosen = conversations.get("delegate:" + target)
+    if not isinstance(chosen, dict) or "tools" not in chosen:
+        return None
+    names = chosen["tools"]
+    if not isinstance(names, list) \
+            or any(not isinstance(name, str) for name in names):
+        raise ServiceError("corrupt-session", 503)
+    return set(names)
+
+
+def _authorized(carrier, tool) -> bool:
+    """Whether creation-time authorization covers one user tool.
+
+    The face check carries the same action/tool/sources shape a dispatch
+    does, so a host decides per resource; only an explicit denial narrows.
+    """
+    try:
+        dispatch.authorize(carrier, "execute",
+                           {"name": tool.name, "arguments": {}}, tool.sources)
+    except ServiceError as error:
+        if error.code == "forbidden":
+            return False
+        raise
+    return True
 
 
 def _existing(session, turn_id, prepared):
@@ -416,9 +489,26 @@ def _adopted(session, key, record) -> Child:
             or not isinstance(record.get("requestId"), str)
             or not isinstance(record.get("parent"), dict)):
         raise ServiceError("corrupt-session", 503)
+    birth = _birth_names(record)
     binding = session.delegation["targets"].get(record.get("target"))
     if binding is None:
         raise ServiceError("corrupt-session", 503)
     configuration, entry, provider, tools = binding
-    return Child(session, record, configuration, entry, provider, tools,
+    return Child(session, record, configuration, entry, provider,
+                 [tool for tool in tools if tool.name in birth],
                  read_messages(session.journal.records, record))
+
+
+def _birth_names(record) -> set:
+    """The persisted birth face of one replayed child record.
+
+    The record, not the current declarations, decides the face: a tool the
+    deployment added later reopens here only if the child was born with it,
+    and a recorded tool whose definition is gone simply cannot be dispatched.
+    """
+    names = record.get("birthTools")
+    if not isinstance(names, list) \
+            or any(not isinstance(name, str) for name in names) \
+            or len(set(names)) != len(names):
+        raise ServiceError("corrupt-session", 503)
+    return set(names)
