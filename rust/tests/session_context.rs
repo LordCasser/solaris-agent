@@ -191,6 +191,7 @@ fn channel(kind: &str, executable: bool) -> Channel {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            delegation: None,
         }
         .into(),
         _ => WorkflowChannel {

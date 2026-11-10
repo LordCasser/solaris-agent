@@ -723,6 +723,7 @@ async fn loop_old_round_uses_last_original_checkpoint_and_excludes_next_round_ma
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            delegation: None,
         })
         .unwrap()
         .into()

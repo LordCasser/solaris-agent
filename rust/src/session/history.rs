@@ -1116,6 +1116,7 @@ mod ask_compaction_sources {
                 name: "probe".into(), version: "1".into(), interval_ms: 3_600_000,
                 configurations, timeout_ms: None, max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None,
                 progress: None, initial, advance, read_output: None,
+                delegation: None,
             }).unwrap().into()
         } else {
             define_workflow_channel(WorkflowChannel {

@@ -55,6 +55,6 @@ F5（interactive）与 F6（workflow 调查）；generation 无工具。一个�
 
 ## 共同合同
 
-- [根 openspec](../../../../openspec/) · [tool-conversations](../../../../openspec/specs/tool-conversations/spec.md) · [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md) · F5 共同记录形状 [design-f5-tools](../../../../openspec/changes/rewrite-native-sdks/design-f5-tools.md)
+- [根 openspec](../../../../openspec/) · [tool-conversations](../../../../openspec/specs/tool-conversations/spec.md) · [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md) · F5 共同记录形状 [design-f5-tools](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f5-tools.md)
 
 [上一级](../README.md)

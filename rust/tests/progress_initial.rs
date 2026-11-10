@@ -165,6 +165,7 @@ fn channel(probe: &Arc<Probe>, looped: bool, declared: bool, advance: Advance) -
             progress: flow.progress,
             advance: flow.advance,
             read_output: None,
+            delegation: None,
         }
         .into()
     } else {

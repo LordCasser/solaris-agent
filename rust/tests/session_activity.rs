@@ -982,6 +982,7 @@ async fn loop_only_shows_the_active_or_most_recent_admitted_round() {
         max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
+        delegation: None,
     })
     .unwrap()
     .into();

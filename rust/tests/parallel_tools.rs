@@ -1554,6 +1554,7 @@ fn flow_channel(looped: bool) -> Channel {
             initial: Arc::new(|_| Ok(json!({}))),
             advance,
             read_output: None,
+            delegation: None,
         })
         .unwrap()
         .into()

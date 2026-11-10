@@ -17,7 +17,7 @@
 | [`../loop.rs`](../loop.rs) | 父模块声明:连接 `run`,再导出 `run_loop`。 |
 | [`run.rs`](run.rs) | 单轮驱动入口:委托 `run_workflow`,写明轮次与调度的提交边界。 |
 
-**已知偏离（跨语言）**：Python/TS 的 loop 声明带 `delegation`，且它们的调查已接好委派父方；Rust 的 `LoopChannel` 暂不支持 `delegation`。根因不是 loop 调度的限制，而是 Rust 侧调查作为委派父方的**执行接线**尚未交付：`WorkflowChannel` 现在已可声明 `delegation`（声明与装配见 [definitions/README.md](../../../definitions/README.md)），但装配出的绑定不进入流程 kind 的 session，`session/workflow.rs` 的闭合不做 child 级联，恢复也不收养调查树；loop 因此仍不声明该字段。补齐归后续 F7b 同构任务，登记在根 `openspec/changes/rewrite-native-sdks/tasks.md`。一轮 loop 的其他执行语义与 Python/TS 一致。
+**委派接线（F7b）**：`LoopChannel` 与 workflow 一样可声明 `delegation`（声明与装配见 [definitions/README.md](../../../definitions/README.md)），声明随 `as_workflow()` 投影进入 session 的委派绑定。一轮 loop 就是一条普通 workflow 输入，所以轮内调查作为委派树第 0 代父级走的正是 [workflow](../workflow/README.md) 的既有链路：协调工具注入、create/observe(wait)/ask、join 闸门、调查失败与停止的子树同批级联闭合、恢复收养（`adopt_children` 对流程 kind 一视同仁），loop 侧不新增任何执行路径；轮的调度、期限与停止语义不变。端到端验收见 [`../../../../tests/loop.rs`](../../../../tests/loop.rs) 的委派组。
 
 ## 共同合同
 

@@ -170,6 +170,7 @@ fn loop_channel(advance: Advance) -> Channel {
         initial: Arc::new(|_| Ok(json!({"seed": true}))), advance,
         read_output: None, timeout_ms: None, max_model_calls: None, max_tool_calls: None,
         max_concurrent_tools: None,
+        delegation: None,
     }).unwrap().into()
 }
 fn server(path: &Path, channels: Vec<Channel>, script: &Arc<Script>, policy: &Arc<Policy>) -> AgentServer {

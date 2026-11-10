@@ -658,6 +658,7 @@ async fn loop_rounds_with_the_same_local_investigation_name_remain_separate() {
         max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
+        delegation: None,
     })
     .unwrap()
     .into();

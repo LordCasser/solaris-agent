@@ -373,6 +373,7 @@ fn flow_channel(
             initial,
             advance,
             read_output: None,
+            delegation: None,
         })
         .unwrap()
         .into()
@@ -1770,6 +1771,7 @@ async fn recover_flow_input_judges_its_own_deadline() {
             initial: Arc::clone(&initial),
             advance: Arc::clone(&advance),
             read_output: None,
+            delegation: None,
         })
         .unwrap()
         .into()
@@ -2399,6 +2401,7 @@ fn tick_channel(interval_ms: u64, timeout_ms: Option<u64>, tools: &[&str], advan
         initial: Arc::new(|content: &str| Ok(json!({"job": content}))),
         advance,
         read_output: None,
+        delegation: None,
     })
     .unwrap()
     .into()

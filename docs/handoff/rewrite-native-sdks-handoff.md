@@ -105,10 +105,10 @@
 
 | 文件 | 内容 |
 |---|---|
-| `openspec/changes/rewrite-native-sdks/dispatch-discipline.md` | **派发纪律全文**:功能优先/冻结清单/时长预算/构建隔离/变异协议/静默死亡检测/并行瞬态失败。**最高可执行规范。** |
-| `openspec/changes/rewrite-native-sdks/design-f9-timeline.md` | F9 合同:记录形状、归属判据(**seq 集合,非连续窗口,含 A4 反例**)、safePoints 响应形状分层、读路径 owner 映射、任务拆分 |
-| `openspec/changes/rewrite-native-sdks/design-f85-delivery.md` | F8.5 投递层:五段机制、两种记录形态不合并、取消三参数、事务化打断 |
-| `openspec/changes/rewrite-native-sdks/tasks.md` | **总台账**:每项状态、裁决记录、冻结清单、A/L 债务 |
+| `openspec/changes/archive/2026-11-10-rewrite-native-sdks/dispatch-discipline.md` | **派发纪律全文**:功能优先/冻结清单/时长预算/构建隔离/变异协议/静默死亡检测/并行瞬态失败。**最高可执行规范。** |
+| `openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f9-timeline.md` | F9 合同:记录形状、归属判据(**seq 集合,非连续窗口,含 A4 反例**)、safePoints 响应形状分层、读路径 owner 映射、任务拆分 |
+| `openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f85-delivery.md` | F8.5 投递层:五段机制、两种记录形态不合并、取消三参数、事务化打断 |
+| `openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md` | **总台账**:每项状态、裁决记录、冻结清单、A/L 债务 |
 | `python/openspec/specs/native-runtime/spec.md` | Python 语言层约束(24R/47S,已 validate) |
 | `typescript/openspec/specs/native-runtime/spec.md` | TS 语言层约束(28R/56S,已 validate) |
 | `rust/openspec/specs/native-runtime/spec.md` | Rust 语言层约束 |

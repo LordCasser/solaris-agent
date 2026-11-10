@@ -676,6 +676,7 @@ async fn loop_cursor_keeps_old_round_checkpoint_and_material_when_later_round_is
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            delegation: None,
         })
         .unwrap()
         .into()

@@ -352,6 +352,7 @@ fn loop_channel(advance: Advance) -> Channel {
         initial: Arc::new(|content: &str| Ok(json!({"task": content}))),
         advance,
         read_output: None,
+        delegation: None,
     })
     .unwrap()
     .into()

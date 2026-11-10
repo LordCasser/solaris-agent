@@ -110,6 +110,7 @@ fn channel(advance: Advance, looping: bool, read_output: Option<ValidateOutput>)
             max_tool_calls: None,
             max_concurrent_tools: None,
             read_output,
+            delegation: None,
         })
         .unwrap()
         .into()

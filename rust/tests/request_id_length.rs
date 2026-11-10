@@ -144,6 +144,7 @@ fn channel(kind: &str, initial_calls: Arc<AtomicUsize>) -> Channel {
             max_tool_calls: None,
             max_concurrent_tools: None,
             read_output: None,
+            delegation: None,
         })
         .unwrap()
         .into(),

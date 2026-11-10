@@ -67,6 +67,7 @@ fn channels(version: &str) -> Vec<Channel> {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            delegation: None,
         }
         .into(),
     ]

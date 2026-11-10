@@ -12,15 +12,15 @@
 
 ### Requirement: 显式主turn终态引用由storage可逆编码
 
-Rust SHALL 由私有 `storage/response.rs` 在原整candidate前置校验中，核 `turn:<turnId>` 第一层显式responseRef与原answer的turn/input/主key、原非空opaque CID及stop正文；主CID不使用固定字面值或最新镜像。物理只省output，冷开在canonical之后与原message/attempt同阶段还原，再继续nested/cache。具体归属、无配对消息约束、整批I/O先后和完整坏尾语义链接根[F11 主终态合同](../../../../openspec/changes/rewrite-native-sdks/design-f11-response.md#主对话纯文本终态的显式引用)。无ref旧turn与深层业务JSON保持opaque。storage 不决定完成或生产引用。实际主普通回答 SHALL 沿 `core/execution/interactive.rs::after_result` 在原 attempt 采用成功后，把本次 `(result, final reference)` 借用交给 `session/interactive/coord.rs::complete_turn`；`close_turn` 在原同一 SessionState 锁内复核 running、closing、停止与 pending，只有这次 effective completed 终态保存 ref，assistant 在原批保存独立完整 blocks 与同 ref。claim 推迟时不发布旧候选引用；end、failure、generation、host finish 不推断 plain 引用。完成后 `pump` 保持原独立提升批。该生产链已通过父代42项组合与独立 main10／terminal9复核；调查和child纠正的当前生产约束见下条。
+Rust SHALL 由私有 `storage/response.rs` 在原整candidate前置校验中，核 `turn:<turnId>` 第一层显式responseRef与原answer的turn/input/主key、原非空opaque CID及stop正文；主CID不使用固定字面值或最新镜像。物理只省output，冷开在canonical之后与原message/attempt同阶段还原，再继续nested/cache。具体归属、无配对消息约束、整批I/O先后和完整坏尾语义链接根[F11 主终态合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#主对话纯文本终态的显式引用)。无ref旧turn与深层业务JSON保持opaque。storage 不决定完成或生产引用。实际主普通回答 SHALL 沿 `core/execution/interactive.rs::after_result` 在原 attempt 采用成功后，把本次 `(result, final reference)` 借用交给 `session/interactive/coord.rs::complete_turn`；`close_turn` 在原同一 SessionState 锁内复核 running、closing、停止与 pending，只有这次 effective completed 终态保存 ref，assistant 在原批保存独立完整 blocks 与同 ref。claim 推迟时不发布旧候选引用；end、failure、generation、host finish 不推断 plain 引用。完成后 `pump` 保持原独立提升批。该生产链已通过父代42项组合与独立 main10／terminal9复核；调查和child纠正的当前生产约束见下条。
 
 ### Requirement: 显式直接缓存引用由storage核固定继承成员
 
-Rust SHALL 在私有 `storage/response.rs` 对 workflow.requests 第一层显式 responseRef 核对 canonical 正文、direct原归属、checkpoint 当前 input及loop轮身份。跨input SHALL 单向复用纯 records/timeline 的 checked_timeline/visible，将精确head祖先seq集合及上界交Journal提供的必需只读snapshot闭包；只接受source input及checkpoint匹配、同stable key完整逻辑条目，不以latest singleton或连续区间推断。具体身份及损坏语义链接根[F11 缓存合同](../../../../openspec/changes/rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)。整candidate在正文I/O前校验，物理只省text，冷开canonical／原消息attempt／嵌套／cache四阶段还原并保changes顺序；无ref旧条目和深层业务JSON opaque，不引入Session/History依赖或新账本。实际direct生产者 SHALL 从本次prepare得到的reference沿原Context.sample交commit_sample，并传 `checkpoint::with_request(..., Some(reference))`，不采信provider同名字段或相等正文。
+Rust SHALL 在私有 `storage/response.rs` 对 workflow.requests 第一层显式 responseRef 核对 canonical 正文、direct原归属、checkpoint 当前 input及loop轮身份。跨input SHALL 单向复用纯 records/timeline 的 checked_timeline/visible，将精确head祖先seq集合及上界交Journal提供的必需只读snapshot闭包；只接受source input及checkpoint匹配、同stable key完整逻辑条目，不以latest singleton或连续区间推断。具体身份及损坏语义链接根[F11 缓存合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)。整candidate在正文I/O前校验，物理只省text，冷开canonical／原消息attempt／嵌套／cache四阶段还原并保changes顺序；无ref旧条目和深层业务JSON opaque，不引入Session/History依赖或新账本。实际direct生产者 SHALL 从本次prepare得到的reference沿原Context.sample交commit_sample，并传 `checkpoint::with_request(..., Some(reference))`，不采信provider同名字段或相等正文。
 
 ### Requirement: 直接缓存checkpoint绑定当前input
 
-Rust SHALL 由纯 `records/checkpoint::bind_input` 校验并完整克隆可选内部 inputRef；正常首次成功缓存绑定 canonical requestId，已有字段须相同。`session/handle::commit_sample` SHALL 在原 qualified gate→state 闭包内，从最新 checkpoint 绑定后合并稳定 key，继续与原 attempt/result 一批采用。`session/continuation` SHALL 捕获固定 head 实际所选 source.requestId，在原 staging 中只对已有字段核对后重绑定，legacy 缺省不回填。原归属、完整 metadata、loop 空 maps 和拒写语义链接根[F11 缓存设计](../../../../openspec/changes/rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)。不添加 revision、宿主回调、时钟或第二份状态；显式ref编码与真实生产已沿同一合同接通，缓存命中仍复用原text，不重新求progress。
+Rust SHALL 由纯 `records/checkpoint::bind_input` 校验并完整克隆可选内部 inputRef；正常首次成功缓存绑定 canonical requestId，已有字段须相同。`session/handle::commit_sample` SHALL 在原 qualified gate→state 闭包内，从最新 checkpoint 绑定后合并稳定 key，继续与原 attempt/result 一批采用。`session/continuation` SHALL 捕获固定 head 实际所选 source.requestId，在原 staging 中只对已有字段核对后重绑定，legacy 缺省不回填。原归属、完整 metadata、loop 空 maps 和拒写语义链接根[F11 缓存设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#直接-request-缓存的引用与检查点归属)。不添加 revision、宿主回调、时钟或第二份状态；显式ref编码与真实生产已沿同一合同接通，缓存命中仍复用原text，不重新求progress。
 
 ### Requirement: 普通文本纠正在原反馈批消费本次已采用响应
 
@@ -30,27 +30,27 @@ Rust SHALL 由纯 `records/checkpoint::bind_input` 校验并完整克隆可选�
 
 ### Requirement: 工具声明在原提交路径消费已采用响应
 
-Rust SHALL 由实际执行 caller 把 `Option<(&Value, &str)>`（已采用 result、实际最终 requestRef）传到 `core/tool/batch.rs` 与 `receipt.rs` 的原声明提交路径。主执行与 child 只在原采用成功分支传值，workflow／loop 调查依据原采用 bool 选择；receipt SHALL 克隆正文和有序 blocks，ref 只使用独立参数，不采信 provider JSON 的同名字段。缺省保持原空正文声明；replacement 只传实际派发的最终 ref，不反查最新请求。原声明先提交、parallel 占位、资格与停止边界保持，正文和归属校验仍归 storage。共享可观察语义链接根[F11 响应设计](../../../../openspec/changes/rewrite-native-sdks/design-f11-response.md#assistant-消息引用的下一增量)，plain主终态和纠正消息的实际生产见本规格对应条款；直接缓存的当前实现见本规格对应条款。
+Rust SHALL 由实际执行 caller 把 `Option<(&Value, &str)>`（已采用 result、实际最终 requestRef）传到 `core/tool/batch.rs` 与 `receipt.rs` 的原声明提交路径。主执行与 child 只在原采用成功分支传值，workflow／loop 调查依据原采用 bool 选择；receipt SHALL 克隆正文和有序 blocks，ref 只使用独立参数，不采信 provider JSON 的同名字段。缺省保持原空正文声明；replacement 只传实际派发的最终 ref，不反查最新请求。原声明先提交、parallel 占位、资格与停止边界保持，正文和归属校验仍归 storage。共享可观察语义链接根[F11 响应设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#assistant-消息引用的下一增量)，plain主终态和纠正消息的实际生产见本规格对应条款；直接缓存的当前实现见本规格对应条款。
 
 ### Requirement: 原assistant引用由storage按保存生命周期可逆编码
 
-Rust SHALL 在私有 `storage/response.rs` 中核对显式 `message:<CID>:<index>` 引用的原 request.historySource key/CID 与 owner turn/input，复用 canonical result 内容校验；消息正文与 blocks、反序同批、字段省略与损坏语义链接根[F11 消息引用合同](../../../../openspec/changes/rewrite-native-sdks/design-f11-response.md#assistant-消息引用的下一增量)。storage 不使用最新 conversation 镜像重绑旧 CID，不执行消息业务采用或授权。逻辑 snapshot／versions 仍完整且零正文附件 I/O，原 helper 的单元模块用真实 Journal 证明持久边界；实际消息 producer 另项接线。
+Rust SHALL 在私有 `storage/response.rs` 中核对显式 `message:<CID>:<index>` 引用的原 request.historySource key/CID 与 owner turn/input，复用 canonical result 内容校验；消息正文与 blocks、反序同批、字段省略与损坏语义链接根[F11 消息引用合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#assistant-消息引用的下一增量)。storage 不使用最新 conversation 镜像重绑旧 CID，不执行消息业务采用或授权。逻辑 snapshot／versions 仍完整且零正文附件 I/O，原 helper 的单元模块用真实 Journal 证明持久边界；实际消息 producer 另项接线。
 
 ### Requirement: 冻结payload按原消息身份可逆编码
 
-Rust SHALL 在同一私有 `storage/response.rs` 对 `request.messages` 第一层显式 assistant 引用，复用原消息生命周期规则，并按新旧 source key/CID、实际原消息与除正文外全部 metadata 核对；物理只省 content/blocks。冷重放 SHALL 按 canonical request、原消息/attempt、嵌套消息三阶段还原后，按原 changes 顺序发布。具体归属、完整批候选、I/O 顺序与损坏语义链接根[F11 冻结引用合同](../../../../openspec/changes/rewrite-native-sdks/design-f11-response.md#冻结-payload-中的-assistant-引用)，不在此增加 purpose 策略或业务采用。纯 `core/context/messages.rs` 保留显式引用 assistant 的完整原 JSON，无引用 assistant 保留旧投影及显式 blocks；实际端点白名单与唯一 estimator 仍归 Chat Completions adapter。真实 Protocol 和本地 HTTP 验证这条冻结/存储/wire 边界，不代替实际消息生产者验收。
+Rust SHALL 在同一私有 `storage/response.rs` 对 `request.messages` 第一层显式 assistant 引用，复用原消息生命周期规则，并按新旧 source key/CID、实际原消息与除正文外全部 metadata 核对；物理只省 content/blocks。冷重放 SHALL 按 canonical request、原消息/attempt、嵌套消息三阶段还原后，按原 changes 顺序发布。具体归属、完整批候选、I/O 顺序与损坏语义链接根[F11 冻结引用合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#冻结-payload-中的-assistant-引用)，不在此增加 purpose 策略或业务采用。纯 `core/context/messages.rs` 保留显式引用 assistant 的完整原 JSON，无引用 assistant 保留旧投影及显式 blocks；实际端点白名单与唯一 estimator 仍归 Chat Completions adapter。真实 Protocol 和本地 HTTP 验证这条冻结/存储/wire 边界，不代替实际消息生产者验收。
 
 ### Requirement: 摘要writer与reader共享纯材料规则
 
-Rust SHALL 在 `core/context/compaction.rs` 的原范围与滚动选择之后使用 crate 内 `summary_material`，由 `session/request_material.rs` 的冻结 summary body 核对复用。表示与已知损坏语义链接根[F11 单份正文合同](../../../../openspec/changes/rewrite-native-sdks/design-f11-response.md#摘要请求中的单份正文)，reader 仍按原完整范围选择 producer 并在锁外进行当前授权，不用较短材料替代原来源。该纯规则不读 Journal／资产／时钟，不改变预算门或共同 schema；受控完整历史 fixture 的通过不能代替后续 producer 和冻结消息引用集成。
+Rust SHALL 在 `core/context/compaction.rs` 的原范围与滚动选择之后使用 crate 内 `summary_material`，由 `session/request_material.rs` 的冻结 summary body 核对复用。表示与已知损坏语义链接根[F11 单份正文合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#摘要请求中的单份正文)，reader 仍按原完整范围选择 producer 并在锁外进行当前授权，不用较短材料替代原来源。该纯规则不读 Journal／资产／时钟，不改变预算门或共同 schema；受控完整历史 fixture 的通过不能代替后续 producer 和冻结消息引用集成。
 
 ### Requirement: 原响应读取由Session固定快照并在锁外授权
 
-Rust SHALL 在 `session/response.rs` 提供 `Session::response(&str) -> Result<Value>`，由 `core/surface/response.rs` 纯投影原 result，`session/request_material.rs` 恢复原请求的固定材料窗口，`session/fact_read.rs` 复用原 producer 当前 read。原 SessionState 短锁只捕获完整物理 records/order/seq 与 committed owner；宿主回调和附件读取 SHALL 在锁外执行，使用捕获的 timeline 关系及原不可变版本，不能在回调后重绑 latest head 或 conversation 身份。模型 read 使用现有 JSON access 的可选 model 传原完整 key、空 sources、无 tool。返回字段、材料选取与错误语义链接根[受控响应合同](../../../../openspec/specs/session-service/spec.md#requirement-已提交模型响应的受控读取)和[F11 响应设计](../../../../openspec/changes/rewrite-native-sdks/design-f11-response.md)，不另造公共响应类型、执行句柄或授权动作；不访问当前目录、执行 History 准备、时钟、业务或 recover，不写 Journal。
+Rust SHALL 在 `session/response.rs` 提供 `Session::response(&str) -> Result<Value>`，由 `core/surface/response.rs` 纯投影原 result，`session/request_material.rs` 恢复原请求的固定材料窗口，`session/fact_read.rs` 复用原 producer 当前 read。原 SessionState 短锁只捕获完整物理 records/order/seq 与 committed owner；宿主回调和附件读取 SHALL 在锁外执行，使用捕获的 timeline 关系及原不可变版本，不能在回调后重绑 latest head 或 conversation 身份。模型 read 使用现有 JSON access 的可选 model 传原完整 key、空 sources、无 tool。返回字段、材料选取与错误语义链接根[受控响应合同](../../../../openspec/specs/session-service/spec.md#requirement-已提交模型响应的受控读取)和[F11 响应设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md)，不另造公共响应类型、执行句柄或授权动作；不访问当前目录、执行 History 准备、时钟、业务或 recover，不写 Journal。
 
 ### Requirement: 原请求数值预算的固定读取落点
 
-Rust SHALL 在 `session/context.rs` 提供 `Session::context(&str) -> Result<Value>`，用原 SessionState 短锁捕获完整物理 records、commitSeq 和 committed owner，锁外复用 usage 的 metadata read 两次检查。`core/surface/context.rs` SHALL 只解释该 request 的原 contextBudget，原归属由 `core/surface/request.rs` 与 usage 共用，不读取 payload/attempt/附件或当前模型目录。请求构造和压缩替换的冻结依据分别由 `core/model/request.rs` 与 `core/execution/compaction.rs` 维护；缺失值、数值约束与当前权限语义链接根 [单次请求预算快照](../../../../openspec/specs/tool-conversations/spec.md#requirement-单次请求预算快照) 及 [F11读取设计](../../../../openspec/changes/rewrite-native-sdks/design-f11-surface.md#原请求预算的冻结依据)，不另定义共享 DTO。
+Rust SHALL 在 `session/context.rs` 提供 `Session::context(&str) -> Result<Value>`，用原 SessionState 短锁捕获完整物理 records、commitSeq 和 committed owner，锁外复用 usage 的 metadata read 两次检查。`core/surface/context.rs` SHALL 只解释该 request 的原 contextBudget，原归属由 `core/surface/request.rs` 与 usage 共用，不读取 payload/attempt/附件或当前模型目录。请求构造和压缩替换的冻结依据分别由 `core/model/request.rs` 与 `core/execution/compaction.rs` 维护；缺失值、数值约束与当前权限语义链接根 [单次请求预算快照](../../../../openspec/specs/tool-conversations/spec.md#requirement-单次请求预算快照) 及 [F11读取设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-surface.md#原请求预算的冻结依据)，不另定义共享 DTO。
 
 #### Scenario: 数值查询不依赖可执行实现
 - **WHEN** 冷开原请求后当前模型目录与工具实现已改变，调用方读取原 requestRef 的预算
@@ -69,7 +69,7 @@ Rust SHALL 通过 `core/execution/workflow/invocation.rs` 中 Context clones 共
 
 ### Requirement: 主 steer 在原 SessionState 锁内裁决
 
-Rust SHALL 按根 [interactive-channel](../../../../openspec/specs/interactive-channel/spec.md#requirement-steer-在主-step-边界纳入) 与 [S5 设计](../../../../openspec/changes/rewrite-native-sdks/design-s5-steer.md)，通过 `Session::steer` / `steer_on_branch` 复用 `session/admission.rs` 的原接纳所有者；`session/steer.rs` SHALL 从原 SessionState 派生 pending、有效期限和共享结果，不持有另一份状态或 driver。`core/execution/interactive.rs` 的主循环在原工具批配对后与完成门调用这些端口；`session/interactive/coord.rs` 的最终成功提交 SHALL 在同一把 SessionState 锁内重新检查并 claim，存在有效输入则返回 deferred。
+Rust SHALL 按根 [interactive-channel](../../../../openspec/specs/interactive-channel/spec.md#requirement-steer-在主-step-边界纳入) 与 [S5 设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s5-steer.md)，通过 `Session::steer` / `steer_on_branch` 复用 `session/admission.rs` 的原接纳所有者；`session/steer.rs` SHALL 从原 SessionState 派生 pending、有效期限和共享结果，不持有另一份状态或 driver。`core/execution/interactive.rs` 的主循环在原工具批配对后与完成门调用这些端口；`session/interactive/coord.rs` 的最终成功提交 SHALL 在同一把 SessionState 锁内重新检查并 claim，存在有效输入则返回 deferred。
 
 standalone end 的原回执与随后 steer 消息 SHALL 使用同一次组批的连续物理编号；成员、消息、conversation 计数与收紧的 turn deadline 只在 append 成功后 apply。终态 fallback、取消、恢复与 FIFO SHALL 使用原 session 协调路径；冷重放不启动模型或 claim。取消以原 turn.requestId 的 Submission 管理有限收尾，已绑定输入的结果从已提交 turn 投影。
 
@@ -93,7 +93,7 @@ standalone end 的原回执与随后 steer 消息 SHALL 使用同一次组批的
 
 ### Requirement: 普通工具组 future 归原驱动任务所有
 
-Rust SHALL 在 `core/tool/parallel.rs` 消费根 [工具批合同](../../../../openspec/specs/tool-conversations/spec.md)与 [S6 设计](../../../../openspec/changes/rewrite-native-sdks/design-s6-tools.md),缺省路径保留 `batch.rs` 的原串行实现。组内 future SHALL 由原驱动任务等待,用既有取消通知和原绝对 deadline 约束,不通过 `tokio::spawn` 创建脱离原生命周期的工具任务。`receipt::start_group` SHALL 在原同步锁边界提交派发 prepared 与标记;回执与消息索引仍由同一驱动按组收束,不让并行 future 分别写 Journal。`delegation::state::suspended_wait` SHALL 排除显式未派发的 observe 占位,系统入口只处理当前调用的 admission,保留原授权合同与已接纳等待的恢复路径。
+Rust SHALL 在 `core/tool/parallel.rs` 消费根 [工具批合同](../../../../openspec/specs/tool-conversations/spec.md)与 [S6 设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s6-tools.md),缺省路径保留 `batch.rs` 的原串行实现。组内 future SHALL 由原驱动任务等待,用既有取消通知和原绝对 deadline 约束,不通过 `tokio::spawn` 创建脱离原生命周期的工具任务。`receipt::start_group` SHALL 在原同步锁边界提交派发 prepared 与标记;回执与消息索引仍由同一驱动按组收束,不让并行 future 分别写 Journal。`delegation::state::suspended_wait` SHALL 排除显式未派发的 observe 占位,系统入口只处理当前调用的 admission,保留原授权合同与已接纳等待的恢复路径。
 
 #### Scenario: 原驱动在组等待时停止
 - **WHEN** 取消、关闭或原 deadline 终止组等待
@@ -255,9 +255,9 @@ Rust 的 S6 工具并发声明 SHALL 由 `definitions/interactive_channel.rs`、
 
 ### Requirement: Chat Completions 适配的自有边界
 
-> 来源:根[完整响应合同](../../../../openspec/specs/session-service/spec.md)与[F11 响应设计](../../../../openspec/changes/rewrite-native-sdks/design-f11-response.md)；Chat Completions 只负责端点 wire，完整逻辑结果采用与正文编码分别归 Session 和 storage，原生 watch 仍单列实施。
+> 来源:根[完整响应合同](../../../../openspec/specs/session-service/spec.md)与[F11 响应设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md)；Chat Completions 只负责端点 wire，完整逻辑结果采用与正文编码分别归 Session 和 storage，原生 watch 仍单列实施。
 
-`llm/chat_completions.rs` 的 `ChatCompletions` SHALL 是 `Protocol` 的默认实现,`ServerOptions.protocol` 缺省装载它。每次 `stream` SHALL 在函数内构造 `reqwest::Client::builder().redirect(Policy::none()).build()`(不跟随重定向,不维护跨请求连接池,因此也没有需要归还的客户端所有权),`baseUrl` 补尾斜线后 join `chat/completions`。凭证 SHALL 每次只从本次请求的 `secret` 出发:按 `provider.auth.scheme` 取 `bearer`(缺省)或 `x-api-key` header,不缓存也不复用前一请求的认证头。响应 SHALL 要求成功状态、`content-type` 含 `text/event-stream`;非成功状态 SHALL 按 `response_error` 分类:`context_length_exceeded|context_overflow` → `context-overflow`、401/403 → `model-auth`、429 → `rate-limit`、≥500 → `transport`、其余 → `invalid-request`,其中 `rate-limit`/`transport` 标记可重试。流式解码 SHALL 把 `delta.content` 与 `delta.reasoning_content` 经 `append_block` 累积为有序 `text`/`reasoning` blocks(相邻同类合并、同帧正文先于推理),`result` 事件的 `text` 只含正文;`wire_input` SHALL 在回送历史时把 `blocks` 里的 `reasoning` 合成为 `assistant.reasoning_content`,tool/assistant 消息只投影 `callId`/`tool_calls` 等 wire 字段。累计字节 SHALL 受 `MAX_PROTOCOL_RESPONSE_BYTES` = 512 KiB 约束,超出即 `model-output-too-large`。usage SHALL 归一为安全整数分项,非法即 `invalid-usage`;工具增量 SHALL 按 index 累积。`estimate_input_tokens`（实际 wire 输入 UTF-8 字节数除以3向上取整）SHALL 是唯一输入估算入口，供 request 冻结预算、压缩派发及保留尾部预算使用。`core/model/attempt.rs` SHALL 校验完整 ordered blocks，Session 在原成功 attempt 批保存 request.result，storage 的私有 codec 维护 canonical 正文与引用；消息生产者、下一轮历史身份与 watch 预览的实际接线沿 [F11 tasks](../../../../openspec/changes/rewrite-native-sdks/tasks.md)分别验收，不凭 adapter 有回送分支宣称整链完成。
+`llm/chat_completions.rs` 的 `ChatCompletions` SHALL 是 `Protocol` 的默认实现,`ServerOptions.protocol` 缺省装载它。每次 `stream` SHALL 在函数内构造 `reqwest::Client::builder().redirect(Policy::none()).build()`(不跟随重定向,不维护跨请求连接池,因此也没有需要归还的客户端所有权),`baseUrl` 补尾斜线后 join `chat/completions`。凭证 SHALL 每次只从本次请求的 `secret` 出发:按 `provider.auth.scheme` 取 `bearer`(缺省)或 `x-api-key` header,不缓存也不复用前一请求的认证头。响应 SHALL 要求成功状态、`content-type` 含 `text/event-stream`;非成功状态 SHALL 按 `response_error` 分类:`context_length_exceeded|context_overflow` → `context-overflow`、401/403 → `model-auth`、429 → `rate-limit`、≥500 → `transport`、其余 → `invalid-request`,其中 `rate-limit`/`transport` 标记可重试。流式解码 SHALL 把 `delta.content` 与 `delta.reasoning_content` 经 `append_block` 累积为有序 `text`/`reasoning` blocks(相邻同类合并、同帧正文先于推理),`result` 事件的 `text` 只含正文;`wire_input` SHALL 在回送历史时把 `blocks` 里的 `reasoning` 合成为 `assistant.reasoning_content`,tool/assistant 消息只投影 `callId`/`tool_calls` 等 wire 字段。累计字节 SHALL 受 `MAX_PROTOCOL_RESPONSE_BYTES` = 512 KiB 约束,超出即 `model-output-too-large`。usage SHALL 归一为安全整数分项,非法即 `invalid-usage`;工具增量 SHALL 按 index 累积。`estimate_input_tokens`（实际 wire 输入 UTF-8 字节数除以3向上取整）SHALL 是唯一输入估算入口，供 request 冻结预算、压缩派发及保留尾部预算使用。`core/model/attempt.rs` SHALL 校验完整 ordered blocks，Session 在原成功 attempt 批保存 request.result，storage 的私有 codec 维护 canonical 正文与引用；消息生产者、下一轮历史身份与 watch 预览的实际接线沿 [F11 tasks](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)分别验收，不凭 adapter 有回送分支宣称整链完成。
 
 #### Scenario: 注入协议替换 wire
 - **WHEN** 宿主以 fake `Protocol` 装配并运行 generation、工具或 workflow 流程
@@ -311,7 +311,7 @@ Rust 的 S6 工具并发声明 SHALL 由 `definitions/interactive_channel.rs`、
 
 ### Requirement: 闭合 step 解释只消费固定快照事实
 
-> 来源:[S4 闭合设计](../../../../openspec/changes/rewrite-native-sdks/design-s4-closure.md)与根 [tool-conversations 的工具边界压缩](../../../../openspec/specs/tool-conversations/spec.md);本条只规定 Rust 的 records 落点与输入形态。
+> 来源:[S4 闭合设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s4-closure.md)与根 [tool-conversations 的工具边界压缩](../../../../openspec/specs/tool-conversations/spec.md);本条只规定 Rust 的 records 落点与输入形态。
 
 `src/records/closure.rs::closed_step_ends(records: &BTreeMap<String, Value>, order: &[String], conversation_key: &str, messages: &[Value]) -> Result<Vec<u64>>` SHALL 是无 I/O、无 async、不依赖 Session/core 的内部纯函数。调用方 SHALL 交付同一固定分支快照的记录版本、记录 id 物理首插序与已校验且按物理 index 排序的原始消息;BTreeMap 字典序 SHALL NOT 代替 `order`。解释器 SHALL 沿首插序按同 owner.conversationKey、同 turn 的最近 answer 关联随后 `message:<conversationId>:<index>` assistant,summary/ask 与其它 owner 不覆盖该关联;一次 `replaces` 直接归回原请求族,没有 assistant 不产生 step。attempt SHALL 按真实 `attempt:<reference>:<number>` 日志键归请求族,族内任一 pending 阻挡该 step,后 step 或其它 conversation 的 pending 不重开早 step。工具 SHALL 按同 turn + callRef 配对,并核对回执 callId 与原声明 id,错配或缺失 callId 为 `corrupt-session`/503。返回值 SHALL 只含第一个开放或无法归属 answer 的决策之前的闭合 step 物理排他结束下标:无工具为 assistant.index+1,有工具为最后配对回执.index+1,保留分支过滤产生的间隙。该结果 SHALL 仅存在于本次调用,不新增持久 step、闭合索引或状态 owner;预算、选区、授权与执行提交仍由各自消费方承担。
 
@@ -339,7 +339,7 @@ Rust 的 S6 工具并发声明 SHALL 由 `definitions/interactive_channel.rs`、
 
 ### Requirement: 普通输入在最终提交锁内固定分支归属
 
-> 来源：[S3 接线设计](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md)与根 [timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 的普通输入接纳合同。
+> 来源：[S3 接线设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s3-integration.md)与根 [timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 的普通输入接纳合同。
 
 `Session::submit(request_id, content)` SHALL 保持默认 current 入口，`Session::submit_on_branch(request_id, content, branch_id)` SHALL 提供显式分支入口；两者 SHALL 委托 `session/admission.rs` 的同一接纳路径。该路径 SHALL 在最终 `SessionState` 提交锁内先按 `requestId` clone 已有 `Submission` 的 Arc，释放锁检查当前 read 权后交付原句柄；新 ID 才校验输入及目标：默认形式捕获此锁内 current；显式空 branch id 为 `invalid-branch-id`/400，与 current 不同为 `stale-branch`/409。任何校验、branch 资格或容量错误 SHALL 在 append、投影 apply、句柄登记与执行派发之前返回。定位 current、判资格、检查队列容量、组批、`append`、`apply` 与登记 Submission SHALL 在同一次锁持有内完成；`start` SHALL 在成功 append、apply、登记并释放锁之后调用。
 
@@ -359,7 +359,7 @@ interactive 与 workflow 的普通输入记录 SHALL 在接纳批中持久化当
 
 ### Requirement: 取消在宿主授权前捕获目标分支并在停止提交锁内复核
 
-> 来源：[S3 控制接线设计](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)与根 [timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 的取消合同；本条只规定 `cancel`/`cancel_turn` 的 Rust 落点，组合打断的 branch 接线见后续独立条款。
+> 来源：[S3 控制接线设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)与根 [timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 的取消合同；本条只规定 `cancel`/`cancel_turn` 的 Rust 落点，组合打断的 branch 接线见后续独立条款。
 
 `session/stop.rs` 的公开 `CancelOptions<'a>` SHALL 以 `branch_id: Option<&'a str>` 借用目标并保持 `Clone + Copy + Default`，其函数参数 SHALL 使用 `CancelOptions<'_>`，crate 根沿原名字重导出。interactive/workflow 的取消入口 SHALL 在宿主 cancel 授权之前锁内捕获显式非空 branch 或已提交 current，释放状态锁后仅做原一次 cancel 授权。私有目标选择 SHALL 只读取捕获 branch 自己接纳的 inputs；原 `turn_target` SHALL 继续按主 input 的 turnId 绑定解析，排除 child/调查。
 
@@ -375,7 +375,7 @@ interactive 与 workflow 的普通输入记录 SHALL 在接纳批中持久化当
 
 ### Requirement: 组合打断沿原停止批绑定操作开始时的分支
 
-> 来源：[S3 控制接线设计](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)与根 [session-service 的事务化打断合同](../../../../openspec/specs/session-service/spec.md#requirement-事务化打断并发送)；本条规定 Rust 的锁、调用与组批落点。
+> 来源：[S3 控制接线设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)与根 [session-service 的事务化打断合同](../../../../openspec/specs/session-service/spec.md#requirement-事务化打断并发送)；本条规定 Rust 的锁、调用与组批落点。
 
 `Session::interrupt_and_send(self: &Arc<Self>, request_id, content, options: CancelOptions<'_>, turn)` SHALL 保留唯一组合入口。授权前 SHALL 在短锁内按 requestId 判定是否已有输入，仅新 ID 经同模块的分支捕获 helper 固定显式目标或 current；旧 ID 不校验本次 branch/content/turn/kind。原 `check("cancel")` SHALL 每次在锁外执行；授权回调可重入接纳同 ID，因此授权后 SHALL 在最终 SessionState 锁内重新查原 Arc，命中后释放 guard，再经 `check("read")` 交付。拒绝或无法确认任一所需授权时 SHALL 不交付旧句柄、不追加或重复停止。
 
@@ -393,7 +393,7 @@ interactive 与 workflow 的普通输入记录 SHALL 在接纳批中持久化当
 
 ### Requirement: 显式 workflow continuation 沿固定 checkpoint 接纳
 
-> 来源:[S3 接线设计 §续行](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)与根 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)；只规定本语言落点。
+> 来源:[S3 接线设计 §续行](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)与根 [workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)；只规定本语言落点。
 
 `Session::continue_workflow(self: &Arc<Self>, request_id: &str, branch_id: &str) -> Result<Arc<Submission>>` SHALL 薄转 `session/continuation.rs`。旧 requestId SHALL 在全 session 优先 clone 原 Arc，释放 state 锁再检查 read；新 ID 仅 Workflow 支持，loop/generation/interactive 为 unsupported-capability。定位 SHALL 核对真实 rewind receipt、current branch、head==baseHead 与本 branch 输入名额；捕获 `HistorySnapshot(branch, head=base)` 的 workflow 及按 journal 原物理 order 过滤的最后 input，不依赖 BTreeMap 字典序。继承调查的固定来源闭包 SHALL 使用所捕获 History 的 messages/authorize 在锁外授权。最终锁内 SHALL 复查完整定位、名额与 requestId，再将共享 `inbox::deliver(NextTurn)` 产出的候选批 append/apply、登记句柄，成功后锁外 start；不得调用 initial、重解析原正文或引入额外互斥、回滚、epoch。
 
@@ -411,7 +411,7 @@ input SHALL 保存原 content、本次 acceptedAt/admittedSeq、branchId 与 `co
 
 ### Requirement: 固定分支 History 由 session 捕获并交付
 
-> 来源:[S3 接线设计](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md)与根 [timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 的路径固定读取合同。
+> 来源:[S3 接线设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s3-integration.md)与根 [timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 的路径固定读取合同。
 
 `src/session/history.rs` SHALL 承担 `Session::messages(MessageQuery)` 与主 conversation/child/调查的实际模型历史读取；`MessageQuery` 从 crate 根导出，仅承载 `branch_id/head/cursor/limit/until_commit` 可缺省字段。History SHALL 在同一 `SessionState` 锁内从 `checked_timeline`/`visible` 取得祖先 seq 集合，再调用 `Journal::snapshot` 固定每 id 版本与物理上界，锁外经既有授权入口复核当前 read 权。`src/core/context/messages.rs::project_history` SHALL 只投影目标 conversation 的记录并保留真实物理 index；全日志消息连续性仍由 `conversation::read_messages` 校验，分支过滤造成的稀疏下标合法。公开页 SHALL 交付 `{messages,nextCursor,branchId,head,untilCommit}`；cursor 编码为本语言内部细节，绑定 channel/session/读取种类/conversation/branch/head/until/下一物理 index，不引入 registry、签名或整数兼容入口；纯 `message_page` 继续接收数值下标。
 
@@ -427,7 +427,7 @@ input SHALL 保存原 content、本次 acceptedAt/admittedSeq、branchId 与 `co
 
 ### Requirement: rewind 在锁外复核目标固定历史的读取权
 
-> 来源:[S3 rewind 目标授权接线](../../../../openspec/changes/rewrite-native-sdks/design-s3-integration.md#rewind-目标授权接线)与根 [timeline-branches](../../../../openspec/specs/timeline-branches/spec.md);只规定本语言的捕获与提交落点。
+> 来源:[S3 rewind 目标授权接线](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s3-integration.md#rewind-目标授权接线)与根 [timeline-branches](../../../../openspec/specs/timeline-branches/spec.md);只规定本语言的捕获与提交落点。
 
 `session/branch.rs::rewind` SHALL 保持 kind 校验及原 `check("rewind")` 位置,在两者之间以私有身份校验落实根 [timeline-branches「分叉的持久原子性与幂等」](../../../../openspec/specs/timeline-branches/spec.md#requirement-分叉的持久原子性与幂等) 的 operationId 格式与错误合同;不得借用含正文校验的 `validate_input` 或依赖 `rewind:` 日志键前缀约束公开身份范围。短 `SessionState` 锁内 SHALL checked 完整 timeline、检查既有 operationId 换参冲突并定位 point,选择真实祖先链包含该 node 的已提交 branch（优先可达 current）,调用既有 `HistorySnapshot::capture(MessageQuery {branch_id, head:point.node_id, until_commit:journal.seq(), ..})`。不得以连续 seq 窗口、当前最新 head 或整卷来源替代目标固定历史。
 
@@ -441,7 +441,7 @@ input SHALL 保存原 content、本次 acceptedAt/admittedSeq、branchId 与 `co
 
 ### Requirement: 压缩选区、候选校验与采用投影归 context
 
-> 来源:[S4 接线设计](../../../../openspec/changes/rewrite-native-sdks/design-s4-closure.md)。context 持有纯规则与固定版本投影,触发、摘要采样和原子采用归 execution,当前来源授权与版本捕获归 session History。
+> 来源:[S4 接线设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s4-closure.md)。context 持有纯规则与固定版本投影,触发、摘要采样和原子采用归 execution,当前来源授权与版本捕获归 session History。
 
 `core/context/compaction.rs` SHALL 是无 I/O、不 async 的规则层,落点与职责固定:`input_budget(W, O, H)` 交回 `B = W - O - H`(窗口与输出预留必须为正、余量必须仍为正,留不下输入的配置以 `invalid-limits` 拒绝)与 `fits(P, B)` 的严格小于判据;`closed_range(conversation_id, RangeInput)` SHALL 仅从 `closed_ends: &[u64]` 给出的物理排他结束位置选择最长合法前缀,闭合与工具配对由同快照的 records 解释器负责,不得再以 turn 终态阻止 running turn 的旧 step,保留尾部按 `llm/chat_completions.rs` 的 `estimate_input_tokens` 估算,滚动压缩从上一条记录起点继续且终点只往后延,没有合法切点返回 `None` 由调用方报自己的预算错误;`summary_references`/`summary_input` 把可引用集合限定为选区内的消息记录 id、turn id、调用引用与 provider 调用 id 加所属 conversation,摘要请求只装被替代的一段、指令取 `prompts/compaction.rs` 的 `summary_instructions()`(`include_str!` 资产规范化为单一形态);`check_summary` 交回 `Verdict::{Accepted, Refused(Refusal)}`,`Refusal` 词汇为 `not-stopped`/`tool-calls`/`structure`/`empty-section`/`unknown-reference`,五节须按顺序恰好齐备且正文非空、引用不越出选区。记录侧 SHALL 以 `COMPACTION_PREFIX`(`compaction:`)加被替代 request 为日志键(`compaction_key`),`new_compaction` 写闭合区间与摘要 request 引用,`adopted` 只允许为尚无 `replacement` 的记录补入一次字符串 replacement(已带者再采用 → `invalid-change`),`checked_compactions` 在重放时逐条校验必需字段齐备、无未知字段、日志键与 `source` 一致、`from < to`,并核对滚动记录同原点、终点严格后移,任何偏离 `corrupt-session`/503。压缩 SHALL NOT 修改前驱消息或删除原消息。`replacement_messages`/`project_messages`/`source_messages` SHALL 按原始物理范围及准备版本的 records 生成一个摘要块或还原原来源,核对 source/summary/replacement 请求关系与保存的 wire prefix/tail;滚动输入 SHALL 通过 `summary_input_for_range` 使用已采用块和新增覆盖原文,引用仍从完整原始范围重建。触发及采用的执行边界见 S4 约束;中断摘要的恢复续做、endpoint 超限后的自动压缩与可配置 headroom/keepRecent 不因此登记为已交付。
 
@@ -525,7 +525,7 @@ workflow 调查与委派 child SHALL 复用 `core/tool/batch.rs` 的 `run_batch`
 
 ### Requirement: 阻塞摘要在短提交锁内采用,来源按原版本复查
 
-来源:[共同闭合 step 合同](../../../../openspec/specs/tool-conversations/spec.md)与[S4 设计](../../../../openspec/changes/rewrite-native-sdks/design-s4-closure.md)。`core/execution/compaction.rs` SHALL 在 interactive 主轮及 workflow/loop 调查 answer pending 前消费 `ContextHistory` 的同一 records/order/original,摘要沿原模型/owner/期限且不带工具。start 三事实与采用/replacement 两事实 SHALL 各在同步短锁内 append/apply,锁不得跨模型等待或宿主授权。失败最多两个真实编号 attempt,无效结构不修复。共享 `execution::dispatch` SHALL 在声明窗口下以严格 `P < W-O` 检查冻结请求,W≤O拒派;generation/direct 只消费预算门,不新增压缩。
+来源:[共同闭合 step 合同](../../../../openspec/specs/tool-conversations/spec.md)与[S4 设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s4-closure.md)。`core/execution/compaction.rs` SHALL 在 interactive 主轮及 workflow/loop 调查 answer pending 前消费 `ContextHistory` 的同一 records/order/original,摘要沿原模型/owner/期限且不带工具。start 三事实与采用/replacement 两事实 SHALL 各在同步短锁内 append/apply,锁不得跨模型等待或宿主授权。失败最多两个真实编号 attempt,无效结构不修复。共享 `execution::dispatch` SHALL 在声明窗口下以严格 `P < W-O` 检查冻结请求,W≤O拒派;generation/direct 只消费预算门,不新增压缩。
 
 候选返回后 SHALL 先检查保存的停止、closing与原期限,再通过原 `ContextHistory::authorize` 复核当前来源 read,锁外复核 execute;回调返回后的最终短锁 SHALL 重新检查停止/closing/期限,真实 Journal 拒写不得产生有效采用。ask SHALL 通过 `history_context_through` 消费原闭合物理前缀的采用投影并保存私有 `historyUntilCommit`;来源读取从已选路径祖先 seq 在该上界重建 records/order/raw,经 `source_messages` 还原旧来源后递归授权。内部线性 loop 的绑定验证 SHALL NOT 被描述为公开 `LoopChannel` 已提供 delegation。
 
@@ -539,7 +539,7 @@ workflow 调查与委派 child SHALL 复用 `core/tool/batch.rs` 的 `run_batch`
 
 ### Requirement: Session 公开工具事实由原路径和持久来源读取
 
-Rust SHALL 通过 `session/facts.rs` 的 `Session::tool_facts(ToolFactsQuery<'_>) -> Result<Value>` 兑现根 [工具事实 scope](../../../../openspec/specs/tool-conversations/spec.md#requirement-interactive-工具事实按真实会话读取)、[workflow 有界事实](../../../../openspec/specs/workflow-channel/spec.md#requirement-调查事实和证据读取有界且重新授权) 与 [F11 精确设计](../../../../openspec/changes/rewrite-native-sdks/design-f11-tool-facts.md)。query 从 crate 根重导出，必填 `request_id: &str`、互斥的可选 `conversation_id/investigation_ref` 和 `cursor` 均借用字符串，`until_commit/limit/max_bytes` 为 `Option<u64>`；Default 的空身份经入口校验，不另造 request 对象。surface 的 `FactScope/FactsRuntime/tool_facts` 仍为内部纯 records/order/runtime 解释，不读取 Session、Journal、公共 token 或 artifact。
+Rust SHALL 通过 `session/facts.rs` 的 `Session::tool_facts(ToolFactsQuery<'_>) -> Result<Value>` 兑现根 [工具事实 scope](../../../../openspec/specs/tool-conversations/spec.md#requirement-interactive-工具事实按真实会话读取)、[workflow 有界事实](../../../../openspec/specs/workflow-channel/spec.md#requirement-调查事实和证据读取有界且重新授权) 与 [F11 精确设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-tool-facts.md)。query 从 crate 根重导出，必填 `request_id: &str`、互斥的可选 `conversation_id/investigation_ref` 和 `cursor` 均借用字符串，`until_commit/limit/max_bytes` 为 `Option<u64>`；Default 的空身份经入口校验，不另造 request 对象。surface 的 `FactScope/FactsRuntime/tool_facts` 仍为内部纯 records/order/runtime 解释，不读取 Session、Journal、公共 token 或 artifact。
 
 入口 SHALL 在原 SessionState 短锁内捕获完整物理 seq、原 input.branchId 路径与 actual_tool_calls，路径版本由 Journal 的原批次历史重建；锁外以 usage 的 `authorize_metadata_read/check_metadata_reader` 检查原固定 owner、当前主体和生命周期，基础 read 拒绝优先于范围定位错误，generation 在基础 read 后拒绝 unsupported-capability。continuation SHALL 仅继承原 head checkpoint 明确保留且 completed 的调查及已闭合 root turn，追溯原 source input 的 branch/head/node.seq，嵌套不改归属、不以新 branch.createdSeq 排除已闭合祖先。公共 cursor 在 Session 中 canonical 编码，绑定发起请求、原路径、scope、until 与下一位置；每页按同边界重建，整个规范 JSON 页面计入实际 token 的 UTF-8 字节预算，先 forceRefs 再减尾并重算 token。
 
@@ -551,7 +551,7 @@ Rust SHALL 通过 `session/facts.rs` 的 `Session::tool_facts(ToolFactsQuery<'_>
 
 ### Requirement: Session 工具值按原 JSON 字节分片
 
-Rust SHALL 通过 `session/tool_value.rs` 的 `Session::read_tool_value(ToolValueQuery<'_>) -> Result<Value>` 实现 [F11 值分片合同](../../../../openspec/changes/rewrite-native-sdks/design-f11-tool-facts.md#事实页与值分片)。query 从 crate 根导出，`request_id/call_ref/field` 是必填借用字符串，scope 字段为 `Option<&str>`，`until_commit/offset/max_bytes` 为 `Option<u64>`；field 字符串在入口校验 arguments/evidence，非法值为 invalid-fact-range/400。读取 SHALL 在同一原状态锁捕获物理快照与固定 owner，复用 `facts::locate/FactView` 的原路径/continuation 上界，锁外使用同快照纯 scope/pairing 解释定位精确 call，不调用公开 facts 重捕获，不导出 records。基础 read 拒绝优先于定位，generation 在基础 read 后 unsupported-capability；未知/跨范围 call 为 investigation-forbidden/403，合法 call 所选字段缺失或顶层 null 为 tool-value-not-found/404，`{value:null}` 是有效已保存 evidence。
+Rust SHALL 通过 `session/tool_value.rs` 的 `Session::read_tool_value(ToolValueQuery<'_>) -> Result<Value>` 实现 [F11 值分片合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-tool-facts.md#事实页与值分片)。query 从 crate 根导出，`request_id/call_ref/field` 是必填借用字符串，scope 字段为 `Option<&str>`，`until_commit/offset/max_bytes` 为 `Option<u64>`；field 字符串在入口校验 arguments/evidence，非法值为 invalid-fact-range/400。读取 SHALL 在同一原状态锁捕获物理快照与固定 owner，复用 `facts::locate/FactView` 的原路径/continuation 上界，锁外使用同快照纯 scope/pairing 解释定位精确 call，不调用公开 facts 重捕获，不导出 records。基础 read 拒绝优先于定位，generation 在基础 read 后 unsupported-capability；未知/跨范围 call 为 investigation-forbidden/403，合法 call 所选字段缺失或顶层 null 为 tool-value-not-found/404，`{value:null}` 是有效已保存 evidence。
 
 `fact_read.rs::MaterialRead::for_value` SHALL 复用事实页的原持久来源、preparedRef sources-only 门及原系统 producer 闭包，回调/IO 在锁外，最终基础 read 与实际闭包重新授权。inline 值经 `evidence::serialize`，artifact SHALL 通过原 digest、声明 bytes、UTF-8 和 JSON 完整校验，分片使用原 raw bytes；不得以解析后重新编码替代原值，也不得从 rawArguments、回执文本或孤立文件补值。facts 默认 reader 继续执行已交付的 canonical artifact 校验；当前 writer 原本输出规范 JSON，两者读取同一实际写入产物。
 
@@ -563,7 +563,7 @@ UTF-8 分片 SHALL 仅按 text 字节预算（缺省65536、1–65536），offse
 
 ### Requirement: 同步 progress 的声明与冻结
 
-Rust SHALL 按根 [workflow 进度合同](../../../../openspec/specs/workflow-channel/spec.md#requirement-进度来自已提交事实)、[loop 合同](../../../../openspec/specs/loop-channel/spec.md) 及 [F11 输入设计](../../../../openspec/changes/rewrite-native-sdks/design-f11-inputs.md)，从 crate root 导出 `Progress = Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>`，使用官方 Error/Result；`WorkflowChannel` 与 `LoopChannel` SHALL 提供 `pub progress: Option<Progress>`，None 表示未声明。同步 callable 与 JSON 形态由静态类型保证，不新增动态 noncallable 检查或 async 支持。Clone、loop 的 `as_workflow` 及 `Channel::flow` SHALL 保留原 Arc，Debug 仅展示 is_some，声明冻结和 server/session 装配 SHALL 不调用 progress 或读取其结果。
+Rust SHALL 按根 [workflow 进度合同](../../../../openspec/specs/workflow-channel/spec.md#requirement-进度来自已提交事实)、[loop 合同](../../../../openspec/specs/loop-channel/spec.md) 及 [F11 输入设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-inputs.md)，从 crate root 导出 `Progress = Arc<dyn Fn(&Value) -> Result<Value> + Send + Sync>`，使用官方 Error/Result；`WorkflowChannel` 与 `LoopChannel` SHALL 提供 `pub progress: Option<Progress>`，None 表示未声明。同步 callable 与 JSON 形态由静态类型保证，不新增动态 noncallable 检查或 async 支持。Clone、loop 的 `as_workflow` 及 `Channel::flow` SHALL 保留原 Arc，Debug 仅展示 is_some，声明冻结和 server/session 装配 SHALL 不调用 progress 或读取其结果。
 
 声明增量只验证装配传递，不在构造期求值；initial 与显式 save writer 的实现边界见下列两条。初次 0.1.0 正式发布前已允许新增公开 struct 字段的 source-breaking 适配，现有 literals 填 `progress: None`，不递增包/schema 版本。真实声明及零调用装配验证在 `tests/progress_declaration.rs`。
 
@@ -583,7 +583,7 @@ request 缓存、调查候选与 finish 保留最近投影；cold/read/恢复准
 
 ### Requirement: Session find_input 固定原输入版本和当前材料资格
 
-Rust SHALL 通过 `session/inputs.rs` 的 `Session::find_input(&str) -> Result<Option<Value>>` 兑现根 [Input 稳定读取](../../../../openspec/specs/session-service/spec.md#requirement-input-进度的稳定读取路径)、[F11 输入精确设计](../../../../openspec/changes/rewrite-native-sdks/design-f11-inputs.md) 及 [timeline historyHead](../../../../openspec/specs/timeline-branches/spec.md)。入口只返回纯 `core/surface/inputs.rs::input_view` 的公开 InputView 或 None，复用原 requestId 语法，不交付输入正文/内部 checkpoint/Submission。基础 read 拒绝 SHALL 先于已知/未知与投影错误，关闭为 session-closed/503。known 需要原初始化 session.contentVersion，缺失/畸形为 corrupt-session；unknown 经 read 后 None，不以当前 channel.version 回填。
+Rust SHALL 通过 `session/inputs.rs` 的 `Session::find_input(&str) -> Result<Option<Value>>` 兑现根 [Input 稳定读取](../../../../openspec/specs/session-service/spec.md#requirement-input-进度的稳定读取路径)、[F11 输入精确设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-inputs.md) 及 [timeline historyHead](../../../../openspec/specs/timeline-branches/spec.md)。入口只返回纯 `core/surface/inputs.rs::input_view` 的公开 InputView 或 None，复用原 requestId 语法，不交付输入正文/内部 checkpoint/Submission。基础 read 拒绝 SHALL 先于已知/未知与投影错误，关闭为 session-closed/503。known 需要原初始化 session.contentVersion，缺失/畸形为 corrupt-session；unknown 经 read 后 None，不以当前 channel.version 回填。
 
 首个可重入回调前 SHALL 在原 SessionState 锁内捕获 physical seq/records/order/owner、真实 `Submission::is_driving` canonical 输入集合、原 input birth branch/ancestry 版本和 checkpoint 及 producer 集合。interactive 终结输入 historyHead SHALL 为原主 turn 首次 terminal version 的 node；未绑定 queued 为自身 birth node、discarded 为自身首次 terminal node，开放输入为本次捕获的原 birth branch head，不能借 current 或后来 terminal revision。historyHead 为可直接配合原 branch 调用 messages 的 node 字符串，commitSeq 保持物理捕获上界。workflow/loop checkpoint SHALL 从本 input birth 至其终态边界按原 ancestry 的最后 workflow version 选取；旧 loop 还截在下个 input birth 之前并核对原 round，不从 singleton 最新轮或祖先 fallback 取值，continuation 保留自身输入 branch 和区间。
 
@@ -599,7 +599,7 @@ Rust SHALL 通过 `session/inputs.rs` 的 `Session::find_input(&str) -> Result<O
 
 ### Requirement: Session list_inputs 按固定物理首次接纳序交付整页
 
-Rust SHALL 提供 `Session::list_inputs(InputQuery<'_>) -> Result<Value>`，`InputQuery { cursor: Option< &str>, limit: Option<u64> }` 从 crate 根导出并实现 Default。共同语义见 [F11 输入分页](../../../../openspec/changes/rewrite-native-sdks/design-f11-inputs.md#固定版本与分页)。limit 缺省50、范围1–200，越界 invalid-input/400；返回 `{untilCommit,items,nextCursor}`，无更多项 cursor 为 null，空集合显式 items:[]。输入集合 SHALL 按 Journal.order 的物理首插顺序并以固定 snapshot key membership 过滤，保留同批 changes 原序、所有 branch/loop 各轮，不能用 requestId 或 acceptedAt 排序。
+Rust SHALL 提供 `Session::list_inputs(InputQuery<'_>) -> Result<Value>`，`InputQuery { cursor: Option< &str>, limit: Option<u64> }` 从 crate 根导出并实现 Default。共同语义见 [F11 输入分页](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-inputs.md#固定版本与分页)。limit 缺省50、范围1–200，越界 invalid-input/400；返回 `{untilCommit,items,nextCursor}`，无更多项 cursor 为 null，空集合显式 items:[]。输入集合 SHALL 按 Journal.order 的物理首插顺序并以固定 snapshot key membership 过滤，保留同批 changes 原序、所有 branch/loop 各轮，不能用 requestId 或 acceptedAt 排序。
 
 `session/input_list.rs` SHALL 在首个 host callback 前的同一短 SessionState 锁内固定 owner、physical upper/full、真实 `Submission::is_driving` runtime，并为本页逐项调用 `inputs::prepare` 固定原 view/checkpoint/historyHead/producers；不调用公开 find 重捕获。cursor 沿现有 canonical JSON/hex 工具编码，exact shape 绑定 kind=inputs、channel/sessionId、untilCommit、nextPosition，重编码必须一致；future upper、cross identity、shape/type/canonical 异常或不能指向集合下一项的位置为 invalid-cursor/400。DTO commitSeq 为固定 upper；后来 append/rewind/cold 不改变集合/原 head/checkpoint，本地 runtime 每页重新捕获，不能在 token 固定 working。
 
@@ -623,7 +623,7 @@ find 与 list SHALL 共用 `inputs::driving_runtime/prepare/qualify_delivery`。
 
 #### Scenario: 固定活动快照的 Rust 入口
 - **WHEN** 调用方通过 crate 根导出的 `ActivityQuery<'_>` 调用 `Session::activity`，按需指定 conversation 或 branch/head
-- **THEN** `session/activity.rs` 复用 `HistorySnapshot::capture` 在原短锁内固定所选 records/order/seq 及真实本地 dispatch/driver 摘要，锁外复用 usage 的 metadata read 检查并交付 `core/surface/activity.rs` 纯投影；行为遵循根 [session-service 活动合同](../../../../openspec/specs/session-service/spec.md#requirement-session-活动投影与范围观察) 与 [F11 第二增量](../../../../openspec/changes/rewrite-native-sdks/design-f11-surface.md#第二增量activity-固定快照)，不因查询启动或恢复工作，不预建 watch 或内容预览
+- **THEN** `session/activity.rs` 复用 `HistorySnapshot::capture` 在原短锁内固定所选 records/order/seq 及真实本地 dispatch/driver 摘要，锁外复用 usage 的 metadata read 检查并交付 `core/surface/activity.rs` 纯投影；行为遵循根 [session-service 活动合同](../../../../openspec/specs/session-service/spec.md#requirement-session-活动投影与范围观察) 与 [F11 第二增量](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-surface.md#第二增量activity-固定快照)，不因查询启动或恢复工作，不预建 watch 或内容预览
 
 #### Scenario: 投影不泄露私有与轮内正文
 - **WHEN** interactive 读取消息分页,或 loop 读取 `session.loop` 段

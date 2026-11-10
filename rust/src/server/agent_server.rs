@@ -36,7 +36,7 @@ pub(crate) struct Binding {
     pub tools: Vec<Arc<ToolDefinition>>,
     /// workflow 的命名配置绑定;其他 kind 为空。
     pub configurations: Vec<ResolvedConfiguration>,
-    /// interactive 与 workflow 的委派目标绑定;未声明为空。
+    /// interactive/workflow/loop 的委派目标绑定;未声明为空。
     pub delegation: Option<DelegationBinding>,
 }
 

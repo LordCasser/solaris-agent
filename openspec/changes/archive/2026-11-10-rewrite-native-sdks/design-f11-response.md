@@ -1,6 +1,6 @@
 # F11：原请求响应与正文表示
 
-本设计承接 [F11 surface](design-f11-surface.md) 和 [session-service](../../specs/session-service/spec.md) 的基础读取、完整响应和合法大正文合同。三语言 request/attempt codec、模型有序 blocks 与 Session 原批采用已完成父代定向验收；Python／TS 采用链独立复核通过，Rust 的 finishedAt／close 缺口已窄修并经父代27项与独立12项验收；generation 采用后的终态关闭门另由父代40项与独立28项验收。Python／TS 完整响应投影与公开受控 reader 已完成父代及独立验收。Python 显式 assistant／冻结历史引用链已通过父代及独立审查，普通回答、主 turn 引用 codec 与摘要单份材料已通过父代197项／348子例及独立89项／89子例集成。TS assistant 消息 codec 已通过父代 build＋275项和独立 build＋268项／一个探针；TS／Rust 摘要材料分别完成父代139项与98项验收，独立复核仍按各链安排。Rust 完整响应纯投影、各实际请求来源写侧与公开 reader 已通过父代定向验收，reader 相关响应／facts／value 共46项，预算旧冷损坏夹具另项同步。TS 摘要／历史身份／冻结引用链已完成父代最终 build＋398 项与独立 build＋91 项验收，Rust 原消息 codec 另通过父代52项；实际生产引用与其余材料接线继续按独立行为推进，交付状态以[当前 tasks](tasks.md)为准。
+本设计承接 [F11 surface](design-f11-surface.md) 和 [session-service](../../../specs/session-service/spec.md) 的基础读取、完整响应和合法大正文合同。三语言 request/attempt codec、模型有序 blocks 与 Session 原批采用已完成父代定向验收；Python／TS 采用链独立复核通过，Rust 的 finishedAt／close 缺口已窄修并经父代27项与独立12项验收；generation 采用后的终态关闭门另由父代40项与独立28项验收。Python／TS 完整响应投影与公开受控 reader 已完成父代及独立验收。Python 显式 assistant／冻结历史引用链已通过父代及独立审查，普通回答、主 turn 引用 codec 与摘要单份材料已通过父代197项／348子例及独立89项／89子例集成。TS assistant 消息 codec 已通过父代 build＋275项和独立 build＋268项／一个探针；TS／Rust 摘要材料分别完成父代139项与98项验收，独立复核仍按各链安排。Rust 完整响应纯投影、各实际请求来源写侧与公开 reader 已通过父代定向验收，reader 相关响应／facts／value 共46项，预算旧冷损坏夹具另项同步。TS 摘要／历史身份／冻结引用链已完成父代最终 build＋398 项与独立 build＋91 项验收，Rust 原消息 codec 另通过父代52项；实际生产引用与其余材料接线继续按独立行为推进，交付状态以[当前 tasks](tasks.md)为准。
 
 ## 响应归属与采用
 

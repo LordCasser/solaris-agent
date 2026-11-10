@@ -1,6 +1,6 @@
 # F11：工具事实与值读取
 
-本增量接在 [usage／activity](design-f11-surface.md) 后。共同行为见 [tool-conversations](../../specs/tool-conversations/spec.md)「工具事实读取的归属范围」「Interactive 工具事实按真实会话读取」和 [workflow-channel](../../specs/workflow-channel/spec.md)「调查事实和证据读取有界且重新授权」。prepared／evidence 已保存原值及内容地址；当前纯 facts 尚没有可靠的公开范围，来源读取仍扫描当前可执行定义。冷开时工具被移除或同名 sources 改变，不能用当前注册表替代原来源。先保存原读取来源，再接事实页与值分片；F12 继续负责全部执行依赖及授权动作面的统一。
+本增量接在 [usage／activity](design-f11-surface.md) 后。共同行为见 [tool-conversations](../../../specs/tool-conversations/spec.md)「工具事实读取的归属范围」「Interactive 工具事实按真实会话读取」和 [workflow-channel](../../../specs/workflow-channel/spec.md)「调查事实和证据读取有界且重新授权」。prepared／evidence 已保存原值及内容地址；当前纯 facts 尚没有可靠的公开范围，来源读取仍扫描当前可执行定义。冷开时工具被移除或同名 sources 改变，不能用当前注册表替代原来源。先保存原读取来源，再接事实页与值分片；F12 继续负责全部执行依赖及授权动作面的统一。
 
 ## 原读取来源
 

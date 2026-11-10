@@ -4,7 +4,7 @@
 
 ## 第一增量：usage
 
-共同语义以 [usage-statistics](../../specs/usage-statistics/spec.md) 为准。公开入口为 Python `Session.usage(*, request_id=None, investigation_ref=None) -> dict`、TypeScript `Session.usage(options?: {requestId?: string; investigationRef?: string}): UsageView`、Rust `Session::usage(query: UsageQuery<'_>) -> Result<Value>`（`UsageQuery` 两个可选借用字符串，Default 表示整个 session，并从 crate 根导出）。不接纳 branch／head／from／to／groupBy。
+共同语义以 [usage-statistics](../../../specs/usage-statistics/spec.md) 为准。公开入口为 Python `Session.usage(*, request_id=None, investigation_ref=None) -> dict`、TypeScript `Session.usage(options?: {requestId?: string; investigationRef?: string}): UsageView`、Rust `Session::usage(query: UsageQuery<'_>) -> Result<Value>`（`UsageQuery` 两个可选借用字符串，Default 表示整个 session，并从 crate 根导出）。不接纳 branch／head／from／to／groupBy。
 
 一次读取先确认本地 Session 未 closing／closed，再在原提交边界固定完整物理 records 副本和 commitSeq；以空 sources、无 model／tool 的基础 read 授权检查后，从固定副本定位范围和投影，返回前再作相同当前 read 与生命周期检查。宿主回调可重入提交、关闭或切换分支，因此两次检查之间不得重新读取 latest，也不持有 Rust state 锁。关闭报 session-closed，拒绝403 forbidden，未知503 authorization-unavailable；范围参数错400 invalid-usage-scope，未知输入／非实际根调查404 usage-scope-not-found，记录损坏503 corrupt-session，安全整数求和越界503 usage-overflow。不读材料正文、附件或模型目录，不调用业务函数、凭证、protocol、recover，不修改原终态。
 
@@ -52,7 +52,7 @@ conversation 行由真实主 conversation、程序根调查、child 派生，字
 
 ## 原请求预算的冻结依据
 
-共同响应字段见 [tool-conversations「单次请求预算快照」](../../specs/tool-conversations/spec.md#requirement-单次请求预算快照)。原生公开 context 读取须依原 requestRef；新部署的同名 model 目录不能改写旧请求窗口。本增量要求 build_request／buildRequest 在实际模型绑定、消息与工具 schema 全部确定后，随原 request 同批保存这次已知的窗口、输入估值、输出预留和 headroom。数据附在原请求，不另建预算账本；各语言采用自身内部记录表示。输出预留为原 request 的实际 maxOutputTokens，headroom 沿当前执行规则固定为0；窗口没有配置时保存未知。估值继续使用现有 wire 输入序列化 UTF-8 字节数除以3向上取整的唯一估算入口，包含实际 messages 与 tools，不包含凭证、模型响应或累计 usage。
+共同响应字段见 [tool-conversations「单次请求预算快照」](../../../specs/tool-conversations/spec.md#requirement-单次请求预算快照)。原生公开 context 读取须依原 requestRef；新部署的同名 model 目录不能改写旧请求窗口。本增量要求 build_request／buildRequest 在实际模型绑定、消息与工具 schema 全部确定后，随原 request 同批保存这次已知的窗口、输入估值、输出预留和 headroom。数据附在原请求，不另建预算账本；各语言采用自身内部记录表示。输出预留为原 request 的实际 maxOutputTokens，headroom 沿当前执行规则固定为0；窗口没有配置时保存未知。估值继续使用现有 wire 输入序列化 UTF-8 字节数除以3向上取整的唯一估算入口，包含实际 messages 与 tools，不包含凭证、模型响应或累计 usage。
 
 压缩的原 answer、summary 与 replacement 是三个独立冻结请求。compactionAttempted 等纯标记修订保留原预算；新 summary 使用自己的 payload 估值；replacement 改变 messages 后必须重估，不能复制原 answer 的估值。窗口和输出预留继续来自同一原模型绑定，不借另一配置或新目录。预算字段不改变实际 wire payload、触发阈值、压缩选择、停止资格或 attempt 归属；本增量不开放 headroom 配置。
 

@@ -69,6 +69,7 @@ fn loop_channel(limit: Option<u64>) -> Channel {
         initial: Arc::new(|content| Ok(json!({"task": content}))),
         advance: advance(),
         read_output: None,
+        delegation: None,
     })
 }
 

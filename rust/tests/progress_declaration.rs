@@ -51,6 +51,7 @@ fn channels(progress: Option<Progress>) -> Vec<Channel> {
         progress,
         advance: workflow.advance.clone(),
         read_output: workflow.read_output.clone(),
+        delegation: None,
     };
     vec![
         define_workflow_channel(workflow).unwrap().into(),

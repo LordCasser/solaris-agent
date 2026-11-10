@@ -114,6 +114,7 @@ fn channel(probe: &Arc<Probe>, looped: bool, projected: bool) -> Channel {
             initial: flow.initial, advance: flow.advance, progress: flow.progress,
             read_output: None, max_model_calls: None, max_tool_calls: None,
             max_concurrent_tools: None,
+            delegation: None,
         }.into()
     } else { flow.into() }
 }

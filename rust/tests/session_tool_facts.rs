@@ -1158,6 +1158,7 @@ async fn loop_rounds_are_independent_and_cold_reads_do_not_resume_scheduler() {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            delegation: None,
         })
         .unwrap()
         .into()

@@ -8,7 +8,7 @@
 
 ## What Changes
 
-- 旧实现整体存档:`python_old/`、`rust_old/`、`typescript_old/`(只读参考,可搬已验证部件如 llm wire 实现、errors;不重写运行过的代码)。
+- 旧实现整体存档:`archive/python_old/`、`archive/rust_old/`、`archive/typescript_old/`(只读参考,可搬已验证部件如 llm wire 实现、errors;不重写运行过的代码)。
 - 新空骨架已建(十目录:server/session/records/core/storage/definitions/llm/errors/util;实现树无 http/skill/proposals)。
 - 逐特性实现,Python 先行验证结构,TS/Rust 随后同队列同步(最终满足"新行为三语言同步落地")。
 
@@ -53,5 +53,5 @@
 
 ## Status
 
-- 骨架:三语言完成(2026-11-02),`*_old` 存档在位
+- 骨架:三语言完成(2026-11-02),`*_old` 存档在位(2026-11-10 起收敛于 `archive/`)
 - F1:Python 执行中

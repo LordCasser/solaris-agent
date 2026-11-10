@@ -220,6 +220,7 @@ fn loop_channel() -> Channel {
         initial: ask_initial(),
         advance: idle_advance(),
         read_output: None,
+        delegation: None,
     })
     .unwrap()
     .into()

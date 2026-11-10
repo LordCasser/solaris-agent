@@ -193,6 +193,7 @@ mod tests {
             initial,
             advance,
             read_output: None,
+            delegation: None,
         });
         assert_eq!(SessionKind::of(&generation), SessionKind::Generation);
         assert_eq!(SessionKind::of(&interactive), SessionKind::Interactive);

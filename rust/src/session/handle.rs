@@ -101,7 +101,7 @@ pub(crate) struct SessionParts {
     pub tools: Vec<Arc<ToolDefinition>>,
     /// workflow channel 的命名配置绑定;其他 kind 为空。
     pub configurations: Vec<ResolvedConfiguration>,
-    /// interactive channel 的委派绑定;未声明为空。
+    /// interactive channel 的委派绑定;流程 kind 经投影共用同一绑定,未声明为空。
     pub delegation: Option<DelegationBinding>,
 }
 
@@ -722,7 +722,8 @@ impl Session {
         &self.protocol
     }
 
-    /// interactive 的委派绑定;未声明委派的 channel 没有。
+    /// interactive 主 conversation 与流程 kind 每轮调查共用的委派绑定;
+    /// 未声明委派的 channel 没有。
     pub(crate) fn delegation(&self) -> Option<&DelegationBinding> {
         self.delegation.as_ref()
     }
@@ -1936,6 +1937,7 @@ mod investigation_budget_tests {
             advance: Arc::new(|_, _| Box::pin(async { Ok(()) })),
             timeout_ms: None, max_model_calls: None, max_tool_calls: None, max_concurrent_tools: None,
             read_output: None,
+            delegation: None,
         }).unwrap().into();
         let session = Session::new(SessionParts {
             session_id: "budget".into(), channel, journal,

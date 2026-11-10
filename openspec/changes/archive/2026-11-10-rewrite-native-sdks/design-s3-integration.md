@@ -1,6 +1,6 @@
 # S3 时间线接线与分支读取（2026-11-04）
 
-本轮实施依据为根 [timeline-branches](../../specs/timeline-branches/spec.md) 及 [三层控制裁决](design-async-boundaries.md)。基线提交 `6e0387c`。本文收口此前 F9-3 的实现候选；分支语义沿用根合同，并修正消息整数游标与固定快照要求之间的冲突。其余接口为语言内部协作约定。
+本轮实施依据为根 [timeline-branches](../../../specs/timeline-branches/spec.md) 及 [三层控制裁决](design-async-boundaries.md)。基线提交 `6e0387c`。本文收口此前 F9-3 的实现候选；分支语义沿用根合同，并修正消息整数游标与固定快照要求之间的冲突。其余接口为语言内部协作约定。
 
 ## 历史版本与提交所有者
 

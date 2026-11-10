@@ -8,11 +8,12 @@
 //! 而不是静默忽略。回调类型与命名配置的冻结复用
 //! [workflow_channel](workflow_channel.rs):一轮就是一条普通 workflow 输入。
 //!
-//! 跨语言偏离:Python/TS 的 loop 声明还带 `delegation`(它们的调查已接委派父方)。
-//! Rust 侧委派的运行语义目前只挂在 interactive 上,`WorkflowChannel` 也没有该
-//! 字段,所以这里不先加一个"声明可写而运行语义不完整"的公开面;补齐归后续
-//! F7b 同构任务(workflow/loop 调查作为委派父方的级联闭合与恢复收养)。
+//! 可选 `delegation` 声明与 workflow 同形、同一份 `define_delegation` 校验:
+//! 每轮调查因此是该委派树第 0 代父级(协调工具注入、创建/观察等待/ask、
+//! join 闸门、停止/失败/恢复的子树级联收束),运行链就是 loop 轮经过的同一
+//! 条 workflow 执行路径,不另起一套。
 
+use super::delegation::{Delegation, define_delegation};
 use super::generation_channel::valid_name;
 use super::provider::{SAFE_INTEGER, valid_max_concurrent_tools};
 use super::workflow_channel::{
@@ -43,6 +44,9 @@ pub struct LoopChannel {
     pub progress: Option<Progress>,
     pub advance: Advance,
     pub read_output: Option<ValidateOutput>,
+    /// 委派声明;与 workflow/interactive 的 `delegation` 同形、同一套校验规则。
+    /// 声明后每轮调查是该树第 0 代父级(见模块头)。
+    pub delegation: Option<Delegation>,
 }
 
 impl LoopChannel {
@@ -66,7 +70,7 @@ impl LoopChannel {
     ///
     /// 一轮 loop 就是一条普通 workflow 输入,所以执行链读这份投影而不再接受第二
     /// 套接口。间隔与单轮期限不在里面:它们是调度事实,归 session 侧的 loop 协调。
-    /// 委派声明也不在里面:loop 至今不声明 `delegation`(见模块头的偏离记录)。
+    /// 委派声明跟进去:轮调查与 workflow 调查经同一条执行链读同一份绑定。
     pub(crate) fn as_workflow(&self) -> WorkflowChannel {
         WorkflowChannel {
             name: self.name.clone(),
@@ -79,7 +83,7 @@ impl LoopChannel {
             progress: self.progress.clone(),
             advance: self.advance.clone(),
             read_output: self.read_output.clone(),
-            delegation: None,
+            delegation: self.delegation.clone(),
         }
     }
 }
@@ -93,6 +97,7 @@ impl std::fmt::Debug for LoopChannel {
             .field("configurations", &self.configurations)
             .field("timeout_ms", &self.timeout_ms)
             .field("max_concurrent_tools", &self.max_concurrent_tools)
+            .field("delegation", &self.delegation)
             .field("progress", &self.progress.is_some())
             .field("read_output", &self.read_output.is_some())
             .finish_non_exhaustive()
@@ -110,6 +115,12 @@ pub fn define_loop_channel(channel: LoopChannel) -> Result<LoopChannel> {
     // 间隔必须是正的安全整数:0 构不成节拍,超过安全整数已不可精确计时。
     if channel.interval_ms == 0 || channel.interval_ms > SAFE_INTEGER {
         return Err(invalid());
+    }
+    // 委派声明先于命名配置冻结:与 workflow 取同一份固定次序(它只影响"同时
+    // 有两处错误"时报出的 code)。规则复用 workflow/interactive 共用的那一份
+    // `define_delegation`,不在此复制目标形状规则。
+    if let Some(declared) = channel.delegation.clone() {
+        define_delegation(declared)?;
     }
     freeze_configurations(&channel.configurations)?;
     if !valid_limit(channel.timeout_ms)
@@ -132,7 +143,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{LoopChannel, define_loop_channel};
+    use super::{Delegation, LoopChannel, define_loop_channel};
     use crate::definitions::{Advance, Initial, ValidateOutput, WorkflowConfiguration};
 
     fn initial() -> Initial {
@@ -166,6 +177,7 @@ mod tests {
             initial: initial(),
             advance: advance(),
             read_output: None,
+            delegation: None,
         }
     }
 
@@ -287,5 +299,80 @@ mod tests {
             json!({"content": "daily"})
         );
         assert!(defined.read_output.is_some());
+    }
+
+    /// 一个带 `end` schema 的配置:委派目标必须能按 end 候选完成。
+    fn target(name: &str) -> WorkflowConfiguration {
+        WorkflowConfiguration {
+            end: Some(json!({"type": "object"})),
+            ..configuration(name)
+        }
+    }
+
+    /// 委派声明与 workflow 共用同一份 parser 与错误语义;投影带同一份声明。
+    #[test]
+    fn delegation_shares_the_workflow_parser_and_projection() {
+        // 未声明:合法,投影也是 None。
+        let bare = define_loop_channel(channel(vec![configuration("probe")])).unwrap();
+        assert!(bare.delegation.is_none());
+        assert!(bare.as_workflow().delegation.is_none());
+
+        // 上限非法:与 workflow 同码 `invalid-delegation`。
+        let bad_bounds = LoopChannel {
+            delegation: Some(Delegation {
+                max_children: 0,
+                ..Delegation::default()
+            }),
+            ..channel(vec![configuration("probe")])
+        };
+        assert_eq!(define_loop_channel(bad_bounds).unwrap_err().code, "invalid-delegation");
+        // 目标缺 `end` schema 与名字非法同样是 `invalid-delegation`(同一份规则)。
+        let no_end = LoopChannel {
+            delegation: Some(Delegation {
+                targets: vec![WorkflowConfiguration {
+                    end: None,
+                    ..target("helper")
+                }],
+                ..Delegation::default()
+            }),
+            ..channel(vec![configuration("probe")])
+        };
+        assert_eq!(define_loop_channel(no_end).unwrap_err().code, "invalid-delegation");
+        let bad_name = LoopChannel {
+            delegation: Some(Delegation {
+                max_children: 1,
+                targets: vec![target("bad name")],
+                ..Delegation::default()
+            }),
+            ..channel(vec![configuration("probe")])
+        };
+        assert_eq!(define_loop_channel(bad_name).unwrap_err().code, "invalid-delegation");
+
+        // 合法声明被保存,`as_workflow` 投影带着同一份声明。
+        let defined = define_loop_channel(LoopChannel {
+            delegation: Some(Delegation {
+                max_generation: 2,
+                max_children: 4,
+                targets: vec![target("helper")],
+            }),
+            ..channel(vec![configuration("probe")])
+        })
+        .unwrap();
+        let declared = defined.delegation.as_ref().unwrap();
+        assert_eq!(
+            (declared.max_generation, declared.max_children),
+            (2, 4)
+        );
+        assert_eq!(declared.target("helper").unwrap().model, "prov/text");
+        assert_eq!(
+            defined
+                .as_workflow()
+                .delegation
+                .as_ref()
+                .unwrap()
+                .targets
+                .len(),
+            1
+        );
     }
 }

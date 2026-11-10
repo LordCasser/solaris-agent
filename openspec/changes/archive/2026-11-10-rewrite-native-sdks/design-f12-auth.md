@@ -1,6 +1,6 @@
 # F12：权限完整化——authorize 全动作面与恢复三分流
 
-这是实施设计。共同合同锚：[session-service](../../specs/session-service/spec.md) 的「可信归属与当前授权」（创建、提交、读取、观察、取消时检查相应当前权限；授权不明 blocked、撤权有限收尾、重新授权不自动重做）、「有限取消与关闭」五条优先序与「进程恢复与版本固定」（resume 显式入口负责完整恢复检查；读取、重新登录及重复提交不触发恢复；恢复检查期间关闭不能重新启用执行）。目标树参照 [arch_example/session/resume.md](../../../arch_example/session/resume.md)（复核 deadline、原 binding、剩余额度、实现和当前授权）。
+这是实施设计。共同合同锚：[session-service](../../../specs/session-service/spec.md) 的「可信归属与当前授权」（创建、提交、读取、观察、取消时检查相应当前权限；授权不明 blocked、撤权有限收尾、重新授权不自动重做）、「有限取消与关闭」五条优先序与「进程恢复与版本固定」（resume 显式入口负责完整恢复检查；读取、重新登录及重复提交不触发恢复；恢复检查期间关闭不能重新启用执行）。目标树参照 [arch_example/session/resume.md](../../../arch_example/session/resume.md)（复核 deadline、原 binding、剩余额度、实现和当前授权）。
 
 ## 现状盘点结论（2026-11-09 三语言审计）
 
@@ -18,7 +18,7 @@
 
 **门覆盖全部新输入入口**（sol 审视 B2 采纳）：普通 `submit`、`steer`、`continue_workflow` 的新 ID 接纳、忙时 `interrupt_and_send` 的新输入接纳——四处共用同一门位（幂等查找后、staging 前）。`interrupt_and_send` 的既有 `cancel`/`read` 检查保持不变，`submit` 门只作用于它接纳的新输入部分；拒绝时**零接纳、零停止**（不触发它携带的打断）。
 
-**根合同登记**（sol 审视 B1 采纳）：`submit` 进入宿主授权回调的公开动作面，属公开行为变化；动作词汇表 `{create, submit, read, execute, cancel, rewind}` 已登记进 [session-service](../../specs/session-service/spec.md)「可信归属与当前授权」，三语言 README 的 Access 类型说明随实现同步，验收按三语言同步安排。
+**根合同登记**（sol 审视 B1 采纳）：`submit` 进入宿主授权回调的公开动作面，属公开行为变化；动作词汇表 `{create, submit, read, execute, cancel, rewind}` 已登记进 [session-service](../../../specs/session-service/spec.md)「可信归属与当前授权」，三语言 README 的 Access 类型说明随实现同步，验收按三语言同步安排。
 
 **校验顺序的可观察后果**（Python 实现确认）：门位于格式校验之后、业务校验（branch/current/容量）之前，多错误输入的错误优先级因此固化为"格式→授权→业务"；TS/Rust 镜像必须复现同一顺序（如 deny 宿主下 branch 非法的新 ID 报 forbidden 而非 invalid-branch-id）。两个入口级特例（Python 实现裁定，三语言一致）：`interrupt_and_send` 的非法 ID 在幂等查找边界即视为新输入，先过 `submit` 门再依次经 cancel/格式校验拒绝（该入口天然为"查找→门→业务"序）；其空闲退化走 `submit` 时入口门与接纳门各记一次 `submit`（双记为固化的可观察序列，不加内部跳过参数）。
 

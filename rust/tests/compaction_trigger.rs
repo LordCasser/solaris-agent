@@ -213,6 +213,7 @@ fn channel(kind: &str, tools: bool) -> Channel {
             max_tool_calls: None,
             max_concurrent_tools: None,
             read_output: None,
+            delegation: None,
         })
         .unwrap()
         .into(),

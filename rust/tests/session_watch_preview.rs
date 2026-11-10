@@ -335,6 +335,7 @@ fn flow_channel(advance: Advance) -> Channel {
         max_tool_calls: None,
         max_concurrent_tools: None,
         read_output: None,
+        delegation: None,
     })
     .unwrap()
     .into()

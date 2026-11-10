@@ -83,7 +83,7 @@ S6 已完成三语言普通工具批的显式有界并行：interactive、workfl
 | Rust | [native-runtime](rust/openspec/specs/native-runtime/spec.md) | [rust/README.md](rust/README.md) |
 | Python | [native-runtime](python/openspec/specs/native-runtime/spec.md) | [python/README.md](python/README.md) |
 
-> 2026-11-02 起三语言按 [rewrite-native-sdks](openspec/changes/rewrite-native-sdks/proposal.md) 从核心逐特性重写;旧实现存档于 `typescript_old/`、`rust_old/`、`python_old/`(只读参考)。各语言 docs/openspec 随重写进度重建;当前语言层文档以各 README 为准。
+> 2026-11-02 起三语言按 [rewrite-native-sdks](openspec/changes/archive/2026-11-10-rewrite-native-sdks/proposal.md) 从核心逐特性重写;F1–F12 已全部交付验收,change 于 2026-11-10 归档(遗留对齐项保留在其 tasks.md)。旧实现存档于 `archive/typescript_old/`、`archive/rust_old/`、`archive/python_old/`(只读参考)。各语言 docs/openspec 随重写进度重建;当前语言层文档以各 README 为准。
 
 当前重写按逐项合同推进，状态与证据见[实现矩阵](docs/implementation-matrix.md)。重写前的 TypeScript 基线 `9253eaf` 曾通过持久生成、workflow、interactive、loop 与 W-05 压缩共 179 项测试；这是旧实现的验收记录。BigModel 真实 BYOK 联调也只留有 TypeScript 历史证据，不能代替当前三语言的实际 provider 联调。
 

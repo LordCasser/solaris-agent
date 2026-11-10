@@ -91,15 +91,16 @@ impl Channel {
         }
     }
 
-    /// channel 声明的委派目标;generation 与 loop 没有。
+    /// channel 声明的委派目标;generation 没有。
     ///
-    /// interactive 挂在主 conversation 上,workflow 挂在它的调查上,两者同形,
-    /// 因此装配与访问按这一个入口读(见各 kind 的 `delegation` 字段)。
+    /// interactive 挂在主 conversation 上,workflow 与 loop 挂在每轮的调查上,
+    /// 三者同形,因此装配与访问按这一个入口读(见各 kind 的 `delegation` 字段)。
     pub fn delegation(&self) -> Option<&super::delegation::Delegation> {
         match self {
             Self::Interactive(channel) => channel.delegation.as_ref(),
             Self::Workflow(channel) => channel.delegation(),
-            Self::Generation(_) | Self::Loop(_) => None,
+            Self::Loop(channel) => channel.delegation.as_ref(),
+            Self::Generation(_) => None,
         }
     }
 
@@ -321,6 +322,7 @@ mod tests {
             read_output: Some(Arc::new(
                 |output: &Value, _state: &Value| Ok(output.clone()),
             )),
+            delegation: None,
         })
     }
 
@@ -384,6 +386,41 @@ mod tests {
         assert_eq!(looped.tool_names(), &[] as &[String]);
         assert!(looped.delegation().is_none());
         assert!(looped.workflow().is_none());
+        // 声明了委派的 loop:统一访问器与流程投影都读得到同一份声明。
+        let declared = Channel::Loop(LoopChannel {
+            delegation: Some(crate::definitions::Delegation {
+                max_generation: 2,
+                max_children: 4,
+                targets: Vec::new(),
+            }),
+            ..LoopChannel {
+                name: "tick".into(),
+                version: "1".into(),
+                interval_ms: 60_000,
+                configurations: vec![configuration("probe")],
+                timeout_ms: None,
+                max_model_calls: None,
+                max_tool_calls: None,
+                max_concurrent_tools: None,
+                progress: None,
+                initial: Arc::new(|content: &str| Ok(json!(content))),
+                advance: Arc::new(|_state, _context| Box::pin(async { Ok(()) })),
+                read_output: None,
+                delegation: None,
+            }
+        });
+        assert_eq!(declared.delegation().unwrap().max_children, 4);
+        assert!(declared.delegation().unwrap().target("nope").is_none());
+        assert_eq!(
+            declared
+                .flow()
+                .unwrap()
+                .delegation
+                .as_ref()
+                .unwrap()
+                .max_generation,
+            2
+        );
         assert_eq!(looped.loop_channel().unwrap().interval_ms, 60_000);
         // 投影带着同样的配置、限额与 read_output,不冒充 generation 的输出校验。
         let flow = looped.flow().unwrap();

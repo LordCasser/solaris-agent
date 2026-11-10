@@ -673,6 +673,7 @@ fn other_channels() -> Vec<Channel> {
             initial: Arc::new(|content| Ok(json!(content))),
             advance,
             read_output: None,
+            delegation: None,
         })
         .unwrap()
         .into(),

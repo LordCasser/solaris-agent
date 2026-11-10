@@ -1406,6 +1406,7 @@ fn loop_channel() -> Channel {
         initial: Arc::new(|content: &str| Ok(json!({"question": content}))),
         advance,
         read_output: None,
+        delegation: None,
     })
     .unwrap()
     .into()

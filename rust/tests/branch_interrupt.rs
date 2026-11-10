@@ -476,6 +476,7 @@ async fn authorization_switch_cannot_retarget_an_interrupt_and_idle_paths_keep_a
         max_tool_calls: None,
         max_concurrent_tools: None,
         read_output: None,
+        delegation: None,
     })
     .unwrap();
     let script = Script::new(vec![answer("A1"), answer("A2"), None, answer("generation")]);

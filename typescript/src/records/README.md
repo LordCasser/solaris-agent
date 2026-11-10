@@ -43,7 +43,7 @@ F6 起承载第一份跨模块记录语义:**workflow 检查点记录**([checkpo
 
 `closedStepEnds(records, conversationKey, messages)` 只读同一固定分支快照的 Map 与已校验、按物理 index 排序的原始消息,返回闭合前缀的物理排他结束位置。records 保留物理首插序;扫描时按 turn 关联该 conversation 最近的 answer 与随后 assistant。主对话消息键为 `message:<index>`,调查/child 从原记录的 conversationId 取 `message:<conversationId>:<index>`。无 assistant 的请求不造 step,summary/ask 不覆盖归属,replaces 只归原请求族。
 
-请求族任一有效 attempt pending 即开放,新旧键复用 `attempt.ts` 的身份裁决;其它族、后续 step 或其它 conversation pending 不重开早 step。工具只按同 turnId/callRef 配对,provider id 留在 assistant 的 toolCalls.id,回执不增 callId;错 turn/ref 或重复回执为 corrupt-session,缺回执则保持开放。无工具结束于 assistant.index+1,工具批结束于最后匹配回执.index+1;无 answer 归属或开放工具批阻止越过它选后续切点,稀疏 index 不重编号。函数不依赖 core,不做 I/O、授权或提交,不创建 StepRecord 或持久闭合账本。context 的选区与 execution 的压缩触发不由本模块承担,见 [S4 设计](../../../openspec/changes/rewrite-native-sdks/design-s4-closure.md)。
+请求族任一有效 attempt pending 即开放,新旧键复用 `attempt.ts` 的身份裁决;其它族、后续 step 或其它 conversation pending 不重开早 step。工具只按同 turnId/callRef 配对,provider id 留在 assistant 的 toolCalls.id,回执不增 callId;错 turn/ref 或重复回执为 corrupt-session,缺回执则保持开放。无工具结束于 assistant.index+1,工具批结束于最后匹配回执.index+1;无 answer 归属或开放工具批阻止越过它选后续切点,稀疏 index 不重编号。函数不依赖 core,不做 I/O、授权或提交,不创建 StepRecord 或持久闭合账本。context 的选区与 execution 的压缩触发不由本模块承担,见 [S4 设计](../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s4-closure.md)。
 
 其余记录形状仍就近维护:[core/conversation](../core/conversation/README.md) 承担 interactive conversation/turn/消息(含工具调用与回执),调查 conversation 记录由 [core/execution/workflow](../core/execution/workflow/README.md) 定义,queue/input 记录由 [session](../session/README.md) 承担,compaction 记录(闭合选区+摘要+引用,含重放校验 `checkedCompactions`)由 [core/context/compaction.ts](../core/context/compaction.ts) 定义(F10-1)。
 

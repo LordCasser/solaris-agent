@@ -2,11 +2,11 @@
 
 ## F12 权限完整化（2026-11-09，已验收）
 
-三语言授权面只读盘点与 [design-f12-auth.md](../openspec/changes/rewrite-native-sdks/design-f12-auth.md) 定稿后交付。动作词汇表 `{create, submit, read, execute, cancel, rewind}` 已登记根 session-service「可信归属与当前授权」（sol 架构审视 B1）。新 ID 接纳四入口（普通 submit/steer、continuation 新 ID、忙时 interrupt_and_send 新输入）共用 `submit` 三态门——拒绝零接纳零停止、多错误输入固化为「格式→授权→业务」、replay 保持 `read`、interrupt 空闲退化双记 submit（B2 旁路全部关闭）；`whenIdle` 入口 read 三态零写入；`recover` 三段式：优先序 1-3 的已保存决定收尾在任何裁决下执行，`execute` 门只裁决续行，拒绝/不明零续行且中断保持待再次调用（B3）；模型派发前对同一冻结 History 复核一次材料当前读取权，拒绝沿既有失败路径、不明落 blocked、provider 零调用、压缩轮恰一次窗口（B4）。Python 先行（test_auth_surface 10 项＋test_dispatch_material_window 5 项）后 TS/Rust 由 coder 镜像（auth-surface 15 项／auth_surface 14 项，Rust 补齐 steer 门）。F11 遗留的 Python ActivityWatch 材料计数整组归零同步修复（sol 非阻断）。三语言全量父代亲跑 **Python 1159/0、TS 2096/2096、Rust 1050/0**；交叉独立 review×3 携 sol 关闭清单零阻断；源码外实际分发消费与独立提交见 F12 台账。受控验证不代表外部 IAM 联调；包与共同 schema 版本保持 0.1.0。
+三语言授权面只读盘点与 [design-f12-auth.md](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f12-auth.md) 定稿后交付。动作词汇表 `{create, submit, read, execute, cancel, rewind}` 已登记根 session-service「可信归属与当前授权」（sol 架构审视 B1）。新 ID 接纳四入口（普通 submit/steer、continuation 新 ID、忙时 interrupt_and_send 新输入）共用 `submit` 三态门——拒绝零接纳零停止、多错误输入固化为「格式→授权→业务」、replay 保持 `read`、interrupt 空闲退化双记 submit（B2 旁路全部关闭）；`whenIdle` 入口 read 三态零写入；`recover` 三段式：优先序 1-3 的已保存决定收尾在任何裁决下执行，`execute` 门只裁决续行，拒绝/不明零续行且中断保持待再次调用（B3）；模型派发前对同一冻结 History 复核一次材料当前读取权，拒绝沿既有失败路径、不明落 blocked、provider 零调用、压缩轮恰一次窗口（B4）。Python 先行（test_auth_surface 10 项＋test_dispatch_material_window 5 项）后 TS/Rust 由 coder 镜像（auth-surface 15 项／auth_surface 14 项，Rust 补齐 steer 门）。F11 遗留的 Python ActivityWatch 材料计数整组归零同步修复（sol 非阻断）。三语言全量父代亲跑 **Python 1159/0、TS 2096/2096、Rust 1050/0**；交叉独立 review×3 携 sol 关闭清单零阻断；源码外实际分发消费与独立提交见 F12 台账。受控验证不代表外部 IAM 联调；包与共同 schema 版本保持 0.1.0。
 
 
 
-S5／S7 已独立提交。三语言已完成公开 usage、activity、工具事实页与完整值分片、单项 InputView 与固定输入列表、initial／save 业务进度，以及原请求预算冻结和公开 context 数值读取。各项均有父代定向验收与独立复核；原工具来源和 contentVersion 随初始化原批保存，冷开不借当前注册表或部署目录补写。具体测试与审查证据保留在[当前 tasks](../openspec/changes/rewrite-native-sdks/tasks.md)。
+S5／S7 已独立提交。三语言已完成公开 usage、activity、工具事实页与完整值分片、单项 InputView 与固定输入列表、initial／save 业务进度，以及原请求预算冻结和公开 context 数值读取。各项均有父代定向验收与独立复核；原工具来源和 contentVersion 随初始化原批保存，冷开不借当前注册表或部署目录补写。具体测试与审查证据保留在[当前 tasks](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)。
 
 原工具来源与 contentVersion 已在三语言初始化同批保存，冷开不以当前注册表或新部署版本改写。三语言公开工具事实页、完整值分片和单项 InputView 查询均已完成父代验收及 GLM 独立复核，范围内无待修问题。Journal 原版本读取与纯 InputView 已验收；三语言固定列表均通过父代和 GLM 独立复核，Rust 含真实同 key 恢复后旧 cursor 仍沿原材料读取的回归。三语言 initial 业务投影已原批保存，Python／TS 显式 save 也已完成父代验收；Python85项／108子例、TS build＋135项、Rust initial／停止竞态14项通过。Py/TS 进度独立复核已通过，Rust save 也完成父代45项验收及独立21项进度复核。原请求预算冻结写侧与公开 context 数值读取三语言均已验收，跨语言独立预算复核已收口；TS 非法 scope 在关闭前返回400并保持零授权问询，父代与独立 build＋18项均通过。三语言 request/attempt 正文 codec 已验收：TS build＋96项、Rust43项，Python 来源冻结40项／32子例与原响应采用组合196项／261子例通过；Python 原响应采用链独立37项／140子例通过，唯一取消旧断言已同步并经父代和原 reviewer 的22项／7子例复核关闭。三语言 ordered blocks 已验收，TS build＋81项、Rust29项；Python ask 来源冻结76项／65子例通过，完整响应纯投影66项／74子例通过。三语言 Session 原响应采用链均已完成父代及独立验收；Rust finishedAt／close 先行的普通采用缺口由四例先红后绿复现，父代27项、独立12项通过。其后 generation 终态时钟／输出回调关闭窗口已另修最终提交门，严格同步原 request 两版本夹具后父代40项、独立28项通过，已采用正文与计量保持，关闭先行零业务终态发布。Python 受控 response reader 及原材料恢复独立审查通过；显式 assistant 消息、round 身份交接、工具声明与调查纠正生产者已验收，冻结历史引用及三个旧物理断言同步后父代77项／230子例通过，引用链独立33项／142子例及六个对抗探针通过；扩展审查发现的五个读取夹具前置拒写冲突已单独修订，父代42项／175子例验证写侧拒绝与读侧原错误优先均保留。TS 完整响应纯投影及 context／usage 损坏夹具组合 build49项通过，execution、ask、child 来源冻结分别 build44项、29项与35项通过；Rust History 坐标交接和 execution 原 answer／summary／replacement 写侧已验收，父代33项通过，child／ask 写侧分别经父代56项、37项通过；完整响应纯投影父代26项通过。Python主turn引用codec父代44项／234子例通过，普通回答与单份摘要材料生产链也已通过父代及独立组合验收。公开response已在Python和TS接线，TS父代build＋162项与独立build＋82项均通过，报告证据归属更正已收口；Python plain与context单份材料修复及两处夹具同步后，父代16文件197项／348子例、独立89项／89子例通过，保原6000窗口与真实replacement引用。TS assistant 消息 codec 父代 build＋275项及独立268项／一个探针通过；TS 摘要单份正文父代 build＋139项、Rust 纯规则及实际 reader 组合98项通过，尚不代表受控历史 fixture 的 producer 已接线。Python plain／终态 codec／摘要链独立89项／89子例通过，旧 native spec blocks 禁令已同步。Rust reader／facts／value 联合46项、预算冷损坏夹具与 context 组合13项通过。其余正文生产引用已全部接线并通过父代及独立验收；watch（活动／工具 metadata／input 状态与消息）与真实内容预览（delta 流／partials／保留窗口／逐项材料授权）已在三语言互相镜像交付，各增量经父代定向验证与跨语言交叉独立复核（零阻断）。F11 门禁已完成：三语言静机全量 Python 1143/0、TS 2081/2081、Rust --no-fail-fast 1036/0（含 SERIAL 锁中毒修复）；源码外 0.1.0 wheel/tarball/crate 隔离构建后仅经公开入口消费 watch 全面，冷重开零派发，622 个文件 SHA 零差异（证据 /tmp/solaris-f11-consumers.hvsCD7/）；跨语言已知差异（主 conversationId 形态、close-vs-scope 报错顺序、TS 历史投影不携 responseRef）已在台账记录。F11 以独立提交保存，F12 依序在后。
 
@@ -18,29 +18,29 @@ Python已接session/conversation已提交snapshot/activity观察，保原seq/run
 
 ## S7 同阶段并行调查（2026-11-06，已验收）
 
-S5 已提交 `68c71e6`。S7 将宿主原生异步组合不同稳定 key 的调查纳入[共同合同与设计](../openspec/changes/rewrite-native-sdks/design-s7-investigations.md)：各项独立对话、turn、冻结请求和额度，Session 从最新 checkpoint 按 key 串行合并。Context 保证同 key 在途唯一及最终阶段门，退出先撤销原 invocation，再有限回收；直接请求、摘要、工具与创建链后代不能借后续阶段恢复旧资格。全部原 pending attempt 按冻结 owner 与权威身份结算，root／loop／continuation 恢复不刷新额度。
+S5 已提交 `68c71e6`。S7 将宿主原生异步组合不同稳定 key 的调查纳入[共同合同与设计](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s7-investigations.md)：各项独立对话、turn、冻结请求和额度，Session 从最新 checkpoint 按 key 串行合并。Context 保证同 key 在途唯一及最终阶段门，退出先撤销原 invocation，再有限回收；直接请求、摘要、工具与创建链后代不能借后续阶段恢复旧资格。全部原 pending attempt 按冻结 owner 与权威身份结算，root／loop／continuation 恢复不刷新额度。
 
 最终全量为 **Python648项／573子例、TypeScript647项、Rust583项（228单元+355集成）**。实际wheel、tarball、crate源码外消费均通过双调查重叠、逆序完成、重复key及提前阶段提交拒绝、cold零派发；101个Python、172个TS运行／声明／提示资产与107个Rust源码文件逐字匹配冻结候选。根12项spec、三语言各1项spec、change及diff检查通过。
 
-独立Luna静态审查与父代复核关闭了Rust混键停止／额度解释、TS撤销批大参数引用及Python child提交前登记缺口；修正均经定向和最终全量，并限定复核范围，不声称全库独立运行验证。证据、产物hash、首轮失败及测试预期同步依据见[tasks](../openspec/changes/rewrite-native-sdks/tasks.md)。包与schema仍0.1.0，未正式发布，受控协议与本地分发消费不替代外部provider／MCP联调。
+独立Luna静态审查与父代复核关闭了Rust混键停止／额度解释、TS撤销批大参数引用及Python child提交前登记缺口；修正均经定向和最终全量，并限定复核范围，不声称全库独立运行验证。证据、产物hash、首轮失败及测试预期同步依据见[tasks](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)。包与schema仍0.1.0，未正式发布，受控协议与本地分发消费不替代外部provider／MCP联调。
 
 ## S5 steer/inject（2026-11-06，已验收）
 
-外部steer沿原submit接纳为未绑定next-step，在完整工具批后及最终候选提交前纳入原turn，共享结果、原额度及只收紧的期限；未claim项在失败/取消同批退回next-turn，不随普通followUp的discard丢弃。Session仍是唯一Journal、状态和驱动所有者。[合同与模块责任](../openspec/changes/rewrite-native-sdks/design-s5-steer.md)及[逐项证据](../openspec/changes/rewrite-native-sdks/tasks.md)已同步。
+外部steer沿原submit接纳为未绑定next-step，在完整工具批后及最终候选提交前纳入原turn，共享结果、原额度及只收紧的期限；未claim项在失败/取消同批退回next-turn，不随普通followUp的discard丢弃。Session仍是唯一Journal、状态和驱动所有者。[合同与模块责任](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s5-steer.md)及[逐项证据](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)已同步。
 
 父代最终全量 **Python595项／516子例、TypeScript550项、Rust544项（223单元+321集成）**。实际wheel/tarball/crate在源码外公开入口验证共享turn、取消后fallback新turn及cold零派发；96个Python、83个TS、105个Rust运行文件与产物逐字匹配。根12项spec、三语言各1项spec、change与空白检查通过。首轮Python全量发现的无steer end拆批已修复，原timeline断言保留并复验；GLM-5.3-Flash与GPT-6 Luna分别静态检查终态容量及TS/Rust完成竞争，父代复核接受。测试与本地分发消费不代替外部provider/MCP联调，包/schema仍0.1.0。S5单独提交后继续S7；演示文档、临时构建目录和S7设计不纳入S5提交。
 
 ## S6 有界普通工具批并行（2026-11-05，已验收）
 
-interactive、workflow、loop 的宿主 `limits.maxConcurrentTools`（Rust `max_concurrent_tools`）缺省1，随原session固定；显式大于1时连续普通声明按固定组重叠外部等待，系统工具为串行边界，prepared与派发事实先持久、回执按模型原序保存。[设计](../openspec/changes/rewrite-native-sdks/design-s6-tools.md)定义授权未知、原额度期限、停止及false/true恢复责任，三语言运行与真实入口均已实现。
+interactive、workflow、loop 的宿主 `limits.maxConcurrentTools`（Rust `max_concurrent_tools`）缺省1，随原session固定；显式大于1时连续普通声明按固定组重叠外部等待，系统工具为串行边界，prepared与派发事实先持久、回执按模型原序保存。[设计](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s6-tools.md)定义授权未知、原额度期限、停止及false/true恢复责任，三语言运行与真实入口均已实现。
 
-最终全量为 **Python554项／512子例、TypeScript518项、Rust521项（223单元+298集成）**。实际wheel/tarball/crate均在源码外通过公开入口验证五工具N2、固定分组、倒序完成仍原序回执和cold零重派发；归档运行文件逐字匹配最终候选，hash与日志见[当前tasks](../openspec/changes/rewrite-native-sdks/tasks.md)。根12项spec、三语言各1项spec、change和diff空白检查通过；整体、包及schema仍0.1.0，未正式发布。
+最终全量为 **Python554项／512子例、TypeScript518项、Rust521项（223单元+298集成）**。实际wheel/tarball/crate均在源码外通过公开入口验证五工具N2、固定分组、倒序完成仍原序回执和cold零重派发；归档运行文件逐字匹配最终候选，hash与日志见[当前tasks](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)。根12项spec、三语言各1项spec、change和diff空白检查通过；整体、包及schema仍0.1.0，未正式发布。
 
 独立审查揭示并关闭三类恢复组合缺口：原wait之后false尾项漏配对/乱序，Rust及Python snapshot observe误续等，以及TS原有恢复/child额度重置。均有真实入口红→绿与原审查者限定复核；后续全量与产物已重建，首轮551/515/519仅保留历史证据。本轮使用受控protocol与真实Journal，未宣称外部模型/MCP联调；release脚本缺失python/uv.lock的环境边界另记tasks。S6 验收时 S5/S7 尚未实施；当前进度见上方阶段记录，S0.9 原型仍是独立研究结果。
 
 ## S0.9 并行收益实测（2026-11-05，已验收）
 
-当前仅做Python可丢弃原型，不改三语言SDK的公开合同或执行实现。W48次多调查顺序/宿主gather对照、T66次串行/隔离工具批并发对照已实跑，父代核原始数据及Journal，114次冷开重放均无新增model/fetch；单并发、放大延迟、T倒序完成回执及两条在途取消控制已覆盖。Qwen独立核源码隔离、原始数据、统计、回执和文稿，无阻断，父代复核接受；审查未独立复跑矩阵。性能数据、首次失败输出与后续边界见[实测记录](../openspec/changes/rewrite-native-sdks/design-s09-performance.md)。S0.9验收时S5/S6/S7尚未实施；随后先完成S6，再继续S5/S7，当前交付与验收见上方阶段记录。
+当前仅做Python可丢弃原型，不改三语言SDK的公开合同或执行实现。W48次多调查顺序/宿主gather对照、T66次串行/隔离工具批并发对照已实跑，父代核原始数据及Journal，114次冷开重放均无新增model/fetch；单并发、放大延迟、T倒序完成回执及两条在途取消控制已覆盖。Qwen独立核源码隔离、原始数据、统计、回执和文稿，无阻断，父代复核接受；审查未独立复跑矩阵。性能数据、首次失败输出与后续边界见[实测记录](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s09-performance.md)。S0.9验收时S5/S6/S7尚未实施；随后先完成S6，再继续S5/S7，当前交付与验收见上方阶段记录。
 
 ## S4 闭合 step 与阻塞压缩（2026-11-05，已验收）
 
@@ -48,33 +48,33 @@ interactive、workflow、loop 的宿主 `limits.maxConcurrentTools`（Rust `max_
 
 父代阶段全量：**Python 518 passed / 497 subtests，TypeScript 490 passed，Rust 496 passed（222单元+274集成）**。三个实际0.1.0产物wheel/tarball/crate均在源码外通过公开workflow/loop消费：每路径3次工具、5次模型派发（含一次无工具摘要），冷重开旧ID均**0次派发**，关键产物内容与候选逐字一致。根spec12/12、语言spec各1/1；Opus、Qwen、DeepSeek分别核对共同核心/TS、Rust、Python，父代复核并接受，静态覆盖与受控协议限制另记。
 
-审查期间修复了Python close迟到摘要继续采用、两次summary attempt同键覆盖费用，以及TS采用前缺currentexecute复查；均有旧红/新绿的真实入口回归，修后重跑全量和实际分发消费。Rust短墙钟期限夹具已改现Clock确定推进，原deadline与成功摘要费用保留。Rust公开LoopChannel仍无delegation配置，内部线性loop ask测试不扩大公开能力。**中断摘要恢复续做、endpoint超限压缩、配置化headroom/keepRecent、手动压缩和child自身触发尚未交付**。准确验收、剩余合同与证据见[当前tasks](../openspec/changes/rewrite-native-sdks/tasks.md)与[接线设计](../openspec/changes/rewrite-native-sdks/design-s4-closure.md)。
+审查期间修复了Python close迟到摘要继续采用、两次summary attempt同键覆盖费用，以及TS采用前缺currentexecute复查；均有旧红/新绿的真实入口回归，修后重跑全量和实际分发消费。Rust短墙钟期限夹具已改现Clock确定推进，原deadline与成功摘要费用保留。Rust公开LoopChannel仍无delegation配置，内部线性loop ask测试不扩大公开能力。**中断摘要恢复续做、endpoint超限压缩、配置化headroom/keepRecent、手动压缩和child自身触发尚未交付**。准确验收、剩余合同与证据见[当前tasks](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)与[接线设计](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s4-closure.md)。
 
 ## Python 取消事务职责拆分（2026-11-05，已验收）
 
-D-a 第一增量已按[职责设计](../openspec/changes/rewrite-native-sdks/design-session-boundaries.md)将取消与组合打断的事务协调迁入 `session/stop.py`，`Session` 继续唯一持有状态、Journal、驱动、恢复与关闭。`session.py` 从1135行降至812行；11个迁出方法体及53个留守方法经迁移前dirty快照AST对照保持等价，公开签名与固定宽限注入位置不变。没有新增状态、兼容路径或防护。
+D-a 第一增量已按[职责设计](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-session-boundaries.md)将取消与组合打断的事务协调迁入 `session/stop.py`，`Session` 继续唯一持有状态、Journal、驱动、恢复与关闭。`session.py` 从1135行降至812行；11个迁出方法体及53个留守方法经迁移前dirty快照AST对照保持等价，公开签名与固定宽限注入位置不变。没有新增状态、兼容路径或防护。
 
-父代 Python 全量 **480 passed / 487 subtests**；实际0.1.0 wheel在源码外独立venv通过精确取消、preserve推进、满队列discard打断、当前授权、停稳与冷重开，冷恢复 **0次派发**。Opus、DeepSeek、Qwen分别独立审查结构、授权事务、生命周期，父代复核后接受，无阻塞。模块README与语言spec已同步；具体命令、审查限制及本机证据位置见[当前tasks](../openspec/changes/rewrite-native-sdks/tasks.md)。本次仅为Python内部职责迁移，未将其记为三语言新行为或S4压缩执行链完成。
+父代 Python 全量 **480 passed / 487 subtests**；实际0.1.0 wheel在源码外独立venv通过精确取消、preserve推进、满队列discard打断、当前授权、停稳与冷重开，冷恢复 **0次派发**。Opus、DeepSeek、Qwen分别独立审查结构、授权事务、生命周期，父代复核后接受，无阻塞。模块README与语言spec已同步；具体命令、审查限制及本机证据位置见[当前tasks](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)。本次仅为Python内部职责迁移，未将其记为三语言新行为或S4压缩执行链完成。
 
 ## S3 后接纳缺口收敛（2026-11-04，已验收）
 
 Python 非字符串 requestId 已在接纳身份所有者统一处理：list/dict 不再在幂等查找泄漏 TypeError，有效旧 ID 的当前 read、组合入口 cancel→read 和新参数校验顺序保持。三语言 Journal 已移除内部键的128字符截断，公开 requestId 仍为1–128，字符规则和整行1MiB上限保持。实际普通接纳、组合停止、workflow续行、固定快照及冷重试已完成定向验证：父代 Python19项/189子断言、TS17项、Rust11项公开回归+12项Journal；独立 DeepSeek/Python 与 Qwen/Rust 已复核范围内通过。
 
-TypeScript 的 maxQueuedInputs 声明与候选队列容量判断已补齐；父代build+相关28/28通过。容量只从原queue与本批input修订派生，不增加计数器或持久状态；preserve满队列拒绝零停止，discard释放来自同批实际事实。阶段全量：Python **480 passed / 487 subtests**、TypeScript **426 passed**、Rust **445 passed**；根spec12/12及语言spec各1/1已检查。源码外实际wheel/tarball/.crate公开身份链、三模型主范围及operationId增量审查均通过，父代已核验，接纳缺口阶段完成。证据与打包范围观察见[当前tasks顶部](../openspec/changes/rewrite-native-sdks/tasks.md)和[开发文档](development.md)。
+TypeScript 的 maxQueuedInputs 声明与候选队列容量判断已补齐；父代build+相关28/28通过。容量只从原queue与本批input修订派生，不增加计数器或持久状态；preserve满队列拒绝零停止，discard释放来自同批实际事实。阶段全量：Python **480 passed / 487 subtests**、TypeScript **426 passed**、Rust **445 passed**；根spec12/12及语言spec各1/1已检查。源码外实际wheel/tarball/.crate公开身份链、三模型主范围及operationId增量审查均通过，父代已核验，接纳缺口阶段完成。证据与打包范围观察见[当前tasks顶部](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)和[开发文档](development.md)。
 
 operationId 已按用户选择统一与requestId同形的1–128字符及invalid-request-id/400；内部前缀不缩短范围。D-a第一增量的Python取消事务职责拆分已另行验收，见本页顶部；接纳阶段与结构重组各保留自身证据。
 
 ## 重写批 S 系列（2026-11-04）
 
-[rewrite-native-sdks](../openspec/changes/rewrite-native-sdks/tasks.md) S0 契约对齐与欠账修复批 12 项、S1 turn 级取消与停稳等待、S2 `scope`/`queue` 与事务化打断并发送均已交付。S2 的 preserve 决定跨重启生效，含队首晋升后中断的恢复路径。随后登记项收敛批已完成：Python/Rust 过期队首直接 `discarded/deadline` 且不建 turn；Rust 定时接纳与取消/关闭使用同一最终提交锁；三语言补点名取消后的双输入 FIFO、原期限及真实 Journal 超限拒绝回归。**TS E3 经审计未发现合法路径可达故障，生产排序保持原状**；先前把镜像抛错注入推广为三语言缺陷的判断已撤回。
+[rewrite-native-sdks](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md) S0 契约对齐与欠账修复批 12 项、S1 turn 级取消与停稳等待、S2 `scope`/`queue` 与事务化打断并发送均已交付。S2 的 preserve 决定跨重启生效，含队首晋升后中断的恢复路径。随后登记项收敛批已完成：Python/Rust 过期队首直接 `discarded/deadline` 且不建 turn；Rust 定时接纳与取消/关闭使用同一最终提交锁；三语言补点名取消后的双输入 FIFO、原期限及真实 Journal 超限拒绝回归。**TS E3 经审计未发现合法路径可达故障，生产排序保持原状**；先前把镜像抛错注入推广为三语言缺陷的判断已撤回。
 
 本批经 **claude-opus-4-8 / qwen3.8-flash / deepseek-v4.1-flash** 分别独立检查 Rust、共同合同、Python/TS，父代复核后接受。Python 总览遗漏的期限限定已补，无阻塞代码发现。验证：父代 Python 全量 **425 passed / 257 subtests**、TypeScript `npm test` **366 passed**；Rust coder 全量检查 **392 passed**，随后新增一项纯测试，父代合跑本批四个 target **8/8 passed**（当前测试合计 393，不宣称父代重跑全量）；根 spec **12/12**。TypeScript 需 Node ≥24（见 [AGENTS.md](../AGENTS.md)）。
 
 该收敛批结束时尚未交付：loop 专用停止回执、未首次提交时持久停止及缺执行实现的控制面载入；TS 容量、D-a session 拆分、S5 steer 运行时。后续变化见本页顶部，保留本段当时边界。steer 与内部 send 的适用范围已澄清，二者不构成合同冲突。
 
-S2 检查点已提交为 `6e0387c`。**S3 已完成三语言实现与阶段验收**，当前裁决见 [接线设计](../openspec/changes/rewrite-native-sdks/design-s3-integration.md)：三语言物理版本快照、真实业务同批 node/head 与合格 point、分支消息及模型上下文的主链、安全点固定分页均已有定向验收。消息公开游标改为固定 session/branch/head/until 的不透明字符串，首次正式发布仍为 0.1.0。
+S2 检查点已提交为 `6e0387c`。**S3 已完成三语言实现与阶段验收**，当前裁决见 [接线设计](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s3-integration.md)：三语言物理版本快照、真实业务同批 node/head 与合格 point、分支消息及模型上下文的主链、安全点固定分页均已有定向验收。消息公开游标改为固定 session/branch/head/until 的不透明字符串，首次正式发布仍为 0.1.0。
 
-Python 显式续行及相关63项/2子断言、材料执行隔离及相关50项/7子断言、分支取消33项/2子断言、组合打断29项/5子断言已验收；缓存候选当前授权33项/2子断言、普通接纳重入27项/7子断言通过。Rust 续行、History 与材料闭包由父代合跑13项通过，组合打断及相关21项通过，rewind 目标授权与 History/续行由父代独立合跑15项通过。TS 普通接纳71项、共享投递31项、显式续行及相关66项、取消及相关36项通过；材料隔离与 History/原归属由父代合跑12项，工具/恢复24项通过，本地收尾隔离16项通过。详细定向证据保留在 [S3 tasks](../openspec/changes/rewrite-native-sdks/tasks.md)。
+Python 显式续行及相关63项/2子断言、材料执行隔离及相关50项/7子断言、分支取消33项/2子断言、组合打断29项/5子断言已验收；缓存候选当前授权33项/2子断言、普通接纳重入27项/7子断言通过。Rust 续行、History 与材料闭包由父代合跑13项通过，组合打断及相关21项通过，rewind 目标授权与 History/续行由父代独立合跑15项通过。TS 普通接纳71项、共享投递31项、显式续行及相关66项、取消及相关36项通过；材料隔离与 History/原归属由父代合跑12项，工具/恢复24项通过，本地收尾隔离16项通过。详细定向证据保留在 [S3 tasks](../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)。
 
 三语言组合打断、当前分支摘要、rewind 目标材料授权及同 ID 授权重入均已接入并完成定向验收；timeline 与冷恢复夹具已按真实根链、原 branch 归属和忙时历史查询语义适配。父代阶段全量：Python **469 passed / 273 subtests**、TypeScript **411 passed**、Rust **437 passed**。三种实际分发产物（wheel、npm tarball、crate）均在源码目录之外通过公开 continuation、空新分支视图、旧 ID 与冷重开消费；根 spec **12/12**，三个语言 spec 各 **1/1**。DeepSeek/Python、Qwen/Rust、Opus/TypeScript 与共享边界的独立结论均由父代核验接受，**S3 跨语言验收完成**。Rust 重复游标 codec 已收敛并完成全量和重新打包消费；TS 两处文档仍将已接线能力写成缺口的旧说明已纠正。Opus 前三次因 529/502 未交付的尝试不计作通过，本次以实际完整结果接受。独立审查的静态覆盖限制和另行登记的既有输入校验问题见 S3 tasks。以上证据为本机受控测试与分发消费，不代表生产 provider/IAM 或断电验证。当时Rust/TS的F10-2压缩执行链仍为独立缺口，后续S4交付见本页顶部。
 

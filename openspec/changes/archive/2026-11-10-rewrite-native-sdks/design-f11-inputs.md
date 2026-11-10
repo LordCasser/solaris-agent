@@ -1,6 +1,6 @@
 # F11：输入读取与已提交进度
 
-共同合同见 [session-service](../../specs/session-service/spec.md)「查询与观察不改变执行」「Input 进度的稳定读取路径」及 [timeline-branches](../../specs/timeline-branches/spec.md) 的原输入 historyHead。此增量接在 [事实读取](design-f11-tool-facts.md) 后；input 视图属于 surface，固定版本、原材料权限及观察生命周期仍由 Session 持有。
+共同合同见 [session-service](../../../specs/session-service/spec.md)「查询与观察不改变执行」「Input 进度的稳定读取路径」及 [timeline-branches](../../../specs/timeline-branches/spec.md) 的原输入 historyHead。此增量接在 [事实读取](design-f11-tool-facts.md) 后；input 视图属于 surface，固定版本、原材料权限及观察生命周期仍由 Session 持有。
 
 ## 接口与数据
 

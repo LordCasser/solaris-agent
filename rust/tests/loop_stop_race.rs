@@ -214,6 +214,7 @@ fn server(
         initial: counts.initial(initial_gate),
         advance: counts.advance(hold),
         read_output: None,
+        delegation: None,
     })
     .unwrap();
     AgentServer::create(ServerOptions {

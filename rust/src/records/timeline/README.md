@@ -6,7 +6,7 @@
 
 父模块见 [../records/README.md](../records/README.md)。本目录是纯函数层：无 I/O、不持 session 状态、不 async。依赖方向单向——[session](../session/README.md)（命令）与 [core/context](../core/context/README.md)、[core/surface](../core/surface/README.md)（读）调用它，它只依赖 records 内的形状约定。
 
-**归属判据**：一条记录属于哪个分支，看祖先链上各 node 的 `seq` 集合，不看连续窗口。这是 [根 timeline 合同](../../../../openspec/changes/rewrite-native-sdks/design-f9-timeline.md) 三之二节的裁决；`index.rs` 的 `visible` 记录同一反例。
+**归属判据**：一条记录属于哪个分支，看祖先链上各 node 的 `seq` 集合，不看连续窗口。这是 [根 timeline 合同](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f9-timeline.md) 三之二节的裁决；`index.rs` 的 `visible` 记录同一反例。
 
 ## 当前功能
 

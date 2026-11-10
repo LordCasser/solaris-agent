@@ -279,6 +279,7 @@ async fn explicit_branch_target_is_unsupported_for_generation_and_loop() {
         initial: Arc::new(|content| Ok(json!({"body": content}))),
         advance,
         read_output: None,
+        delegation: None,
     })
     .unwrap();
     let owner = server(

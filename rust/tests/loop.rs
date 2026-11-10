@@ -24,8 +24,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use solaris_agent::{
-    Advance, AgentServer, CancelOptions, Channel, Clock, Decision, Error, Execute, Initial,
-    LoopChannel, ModelStream, Protocol, Replay, ResolveCredential, ServerOptions, Session,
+    Advance, AgentServer, CancelOptions, Channel, Clock, Decision, Delegation, Error, Execute,
+    Initial, LoopChannel, ModelStream, Protocol, Replay, ResolveCredential, ServerOptions, Session,
     Submission, ToolDefinition, ValidateOutput, WorkflowChannel, WorkflowConfiguration,
     WorkflowContext,
     define_loop_channel, define_tool, define_workflow_channel, use_clock,
@@ -334,6 +334,7 @@ fn loop_channel(advance: Advance, initial: Option<Initial>, timeout_ms: Option<u
             .unwrap_or_else(|| Arc::new(|content: &str| Ok(json!({"question": content})))),
         advance,
         read_output: None,
+        delegation: None,
     })
     .unwrap()
     .into()
@@ -362,7 +363,7 @@ fn plain_fetch() -> ToolDefinition {
 fn assemble(
     data_dir: &Path,
     channel: Channel,
-    protocol: Arc<ScriptProtocol>,
+    protocol: Arc<dyn Protocol>,
     tools: Vec<ToolDefinition>,
 ) -> AgentServer {
     AgentServer::create(ServerOptions {
@@ -1457,6 +1458,7 @@ async fn loop_channel_declaration_validation() {
             initial: initial.clone(),
             advance: idle.clone(),
             read_output: None,
+            delegation: None,
         })
     };
     let code = |declared: Result<LoopChannel, Error>| declared.err().unwrap().code;
@@ -1551,4 +1553,518 @@ async fn loop_channel_declaration_validation() {
         })
         .is_ok()
     );
+}
+
+// ---- k) loop 轮的委派接线:每轮调查是委派树第 0 代父级 --------------------
+
+const ROUND_MARKER: &str = "Round probe.";
+const SCOUT_MARKER: &str = "Scout material.";
+
+/// 一项的结果来源:固定事件,或按当前请求(含它的前缀与历史)动态构造。
+enum Builder {
+    Fixed(Value),
+    Built(Arc<dyn Fn(&Value) -> Value + Send + Sync>),
+}
+
+impl Builder {
+    fn build(&self, request: &Value) -> Value {
+        match self {
+            Self::Fixed(result) => result.clone(),
+            Self::Built(build) => build(request),
+        }
+    }
+}
+
+/// lane 的一项:结果可直接给出,或先过一道门(建模"在途"采样)。
+struct LaneItem {
+    gate: Option<Arc<Latch>>,
+    result: Builder,
+}
+
+fn plain(result: Value) -> LaneItem {
+    LaneItem {
+        gate: None,
+        result: Builder::Fixed(result),
+    }
+}
+
+fn gated(gate: Arc<Latch>, result: Value) -> LaneItem {
+    LaneItem {
+        gate: Some(gate),
+        result: Builder::Fixed(result),
+    }
+}
+
+/// 按当前请求构造结果的一项:child 先读自己的前缀再调用时用它。
+fn dynamic(build: impl Fn(&Value) -> Value + Send + Sync + 'static) -> LaneItem {
+    LaneItem {
+        gate: None,
+        result: Builder::Built(Arc::new(build)),
+    }
+}
+
+/// 一个对话的脚本案 lane;同时记录它的每次请求(工具面断言用)。
+struct Lane {
+    items: Mutex<VecDeque<LaneItem>>,
+    requests: Mutex<Vec<Value>>,
+}
+
+impl Lane {
+    fn new(items: Vec<LaneItem>) -> Arc<Self> {
+        Arc::new(Self {
+            items: Mutex::new(items.into_iter().collect()),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// 这一 lane 收到的第一个请求里模型可见的工具名。
+    fn tool_names(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .first()
+            .and_then(|request| request["payload"]["tools"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|spec| spec["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
+/// 按系统前缀把每次流路由到标记匹配的对话 lane;空 lane 即报错,不静默续行。
+struct LaneRouter {
+    lanes: Vec<(&'static str, Arc<Lane>)>,
+}
+
+impl LaneRouter {
+    fn new(lanes: Vec<(&'static str, Arc<Lane>)>) -> Arc<Self> {
+        Arc::new(Self { lanes })
+    }
+}
+
+#[async_trait]
+impl Protocol for LaneRouter {
+    async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+        let marker = request["payload"]["messages"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
+        for (key, lane) in &self.lanes {
+            if !marker.contains(key) {
+                continue;
+            }
+            lane.requests.lock().unwrap().push(request.clone());
+            let item = lane
+                .items
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted lane exhausted");
+            return Ok(Box::pin(futures_util::stream::once(async move {
+                if let Some(gate) = &item.gate {
+                    gate.wait().await;
+                }
+                Ok(item.result.build(&request))
+            })));
+        }
+        Err(Error::new("unknown-lane", 500))
+    }
+}
+
+fn create_call(key: &str, target: &str, material: &str) -> Value {
+    tool_result(&[(
+        "conversation_create",
+        &json!({"key": key, "target": target, "material": material}).to_string(),
+    )])
+}
+
+fn end_call(answer: &str) -> Value {
+    tool_result(&[("end", &json!({"answer": answer}).to_string())])
+}
+
+fn observe_wait() -> Value {
+    tool_result(&[("conversation_observe", r#"{"wait": true}"#)])
+}
+
+/// 轮询一个已提交事实;超时即失败,不挂起。
+async fn until(check: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !check() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "condition not reached in time"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// 一个声明了委派能力的 loop channel:`probe` 配置跑轮调查,`scout` 是 child 目标。
+fn loop_round_channel(delegation: Option<Delegation>, advance: Advance) -> Channel {
+    define_loop_channel(LoopChannel {
+        name: "tick".into(),
+        version: "1".into(),
+        interval_ms: HOUR_MS as u64,
+        configurations: vec![WorkflowConfiguration {
+            name: "probe".into(),
+            model: "prov/text".into(),
+            instructions: ROUND_MARKER.into(),
+            end: Some(end_schema()),
+            ..Default::default()
+        }],
+        timeout_ms: None,
+        max_model_calls: None,
+        max_tool_calls: None,
+        max_concurrent_tools: None,
+        progress: None,
+        initial: Arc::new(|content: &str| Ok(json!({"question": content}))),
+        advance,
+        read_output: None,
+        delegation,
+    })
+    .unwrap()
+    .into()
+}
+
+/// 场景共用的委派声明:第 0 代是轮调查,maxGeneration 1 让 child 不再看到 create。
+fn scout_delegation() -> Option<Delegation> {
+    Some(Delegation {
+        max_generation: 1,
+        max_children: 2,
+        targets: vec![WorkflowConfiguration {
+            name: "scout".into(),
+            model: "prov/text".into(),
+            instructions: SCOUT_MARKER.into(),
+            end: Some(end_schema()),
+            ..Default::default()
+        }],
+    })
+}
+
+/// 调查到 `end` 再收尾的 advance:各场景共用,证明接线不改变轮的推进。
+fn investigate_and_finish() -> Advance {
+    Arc::new(|_checkpoint: Value, ctx: WorkflowContext| {
+        Box::pin(async move {
+            let candidate = ctx.investigate("k", "probe", Some("material")).await?;
+            ctx.finish(candidate)
+        })
+    })
+}
+
+/// child 前缀里声明的父 conversationId(调查与 child 靠它互寻)。
+fn parent_id_of(request: &Value) -> String {
+    let prefix = request["payload"]["messages"][0]["content"]
+        .as_str()
+        .unwrap_or_default();
+    let at = prefix
+        .find("parent conversation ID is ")
+        .expect("identity line")
+        + "parent conversation ID is ".len();
+    prefix[at..]
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// 一个前缀下的最新记录值(同一 id 取最后一次 revision)。
+fn latest(data_dir: &Path, session: &Session, prefix: &str) -> Vec<(String, Value)> {
+    let mut latest: Vec<(String, Value)> = Vec::new();
+    for change in journal_changes(data_dir, session) {
+        let id = change["id"].as_str().unwrap_or_default().to_owned();
+        if id.starts_with(prefix) {
+            latest.retain(|(existing, _)| *existing != id);
+            latest.push((id, change["value"].clone()));
+        }
+    }
+    latest.sort_by(|left, right| left.0.cmp(&right.0));
+    latest
+}
+
+/// 1) 轮内调查监督一个委派 child:create、child send 材料、observe(wait) 等
+///    收尾、parent 的 end 候选在 child 收尾后才提交。
+#[tokio::test]
+async fn a_round_investigation_supervises_a_delegated_child() {
+    let data_dir = TempDir::new();
+    let round = Lane::new(vec![
+        plain(create_call("c", "scout", "find it")),
+        plain(observe_wait()),
+        plain(end_call("done")),
+        plain(end_call("done")),
+    ]);
+    let scout = Lane::new(vec![
+        dynamic(|request: &Value| {
+            let parent = parent_id_of(request);
+            tool_result(&[(
+                "conversation_message",
+                &json!({"mode": "send", "conversationId": parent, "content": "deep fact"})
+                    .to_string(),
+            )])
+        }),
+        plain(end_call("dug")),
+    ]);
+    let router =
+        LaneRouter::new(vec![(ROUND_MARKER, Arc::clone(&round)), (SCOUT_MARKER, scout.clone())]);
+    let server = assemble(
+        data_dir.path(),
+        loop_round_channel(scout_delegation(), investigate_and_finish()),
+        router,
+        Vec::new(),
+    );
+    let session = open(&server, &Uuid::new_v4().to_string()).await;
+    assert_eq!(
+        session.submit("r1", "daily").unwrap().wait().await,
+        json!({"status": "completed", "output": {"answer": "done"}})
+    );
+
+    // 工具面:第 0 代轮调查看到四个协调工具 + read_artifact + end。
+    assert_eq!(
+        round.tool_names(),
+        vec![
+            "conversation_create".to_owned(),
+            "conversation_observe".to_owned(),
+            "conversation_cancel".to_owned(),
+            "conversation_message".to_owned(),
+            "read_artifact".to_owned(),
+            "end".to_owned(),
+        ]
+    );
+    // 第 1 代 child 不再看到 create。
+    assert_eq!(
+        scout.tool_names(),
+        vec![
+            "conversation_observe".to_owned(),
+            "conversation_cancel".to_owned(),
+            "conversation_message".to_owned(),
+            "read_artifact".to_owned(),
+            "end".to_owned(),
+        ]
+    );
+
+    // child 记录:归属本轮调查(轮命名空间下的记录 id),第 1 代,候选来自它的 end。
+    let children = latest(data_dir.path(), &session, "conversation:child:");
+    assert_eq!(children.len(), 1);
+    let child = &children[0].1;
+    assert_eq!(child["generation"], 1);
+    assert_eq!(child["status"], "completed");
+    assert_eq!(child["candidate"], json!({"answer": "dug"}));
+    assert_eq!(
+        child["parent"]["conversationKey"],
+        "conversation:investigation:r1:k"
+    );
+
+    // child 投递的材料在调查的边界被消费,收件箱条目同批转 consumed。
+    let consumed = journal_changes(data_dir.path(), &session).into_iter().any(
+        |change| {
+            change["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("message:"))
+                && change["value"]["role"] == "user"
+                && change["value"]["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("deep fact"))
+        },
+    );
+    assert!(consumed, "轮调查消费了 child 投递的材料");
+    let inbox: Vec<Value> = latest(data_dir.path(), &session, "inbox:")
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0]["delivery"], "consumed");
+
+    // 轮交付后调度回到等待,下一时点照常。
+    assert_eq!(session.view().unwrap()["loop"]["status"], "waiting");
+    server.close().await;
+}
+
+/// 2) 停止级联收束轮内 child 子树:同一批携带停止决定、轮终态、child 与调查闭合。
+#[tokio::test]
+async fn a_loop_stop_cascades_the_round_child_subtree() {
+    let _serial = CLOCK_LOCK.lock().await;
+    let clock = FakeClock::install();
+    let data_dir = TempDir::new();
+    let gate = Arc::new(Latch::default());
+    let round = Lane::new(vec![
+        plain(create_call("c", "scout", "find it")),
+        gated(Arc::clone(&gate), end_call("never")),
+    ]);
+    let scout = Lane::new(vec![gated(Arc::clone(&gate), end_call("never"))]);
+    let router =
+        LaneRouter::new(vec![(ROUND_MARKER, round), (SCOUT_MARKER, scout)]);
+    let server = assemble(
+        data_dir.path(),
+        loop_round_channel(scout_delegation(), investigate_and_finish()),
+        router,
+        Vec::new(),
+    );
+    let session = open(&server, &Uuid::new_v4().to_string()).await;
+    let submission = session.submit("r1", "daily").unwrap();
+    until(|| !latest(data_dir.path(), &session, "conversation:child:").is_empty()).await;
+
+    let cancelling = Arc::clone(&session);
+    let cancel_task = tokio::spawn(async move { cancelling.cancel(CancelOptions::default()).await });
+    assert_eq!(submission.wait().await, json!({"status": "cancelled"}));
+    tokio::time::timeout(Duration::from_secs(10), cancel_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    gate.open();
+
+    let (child_key, child) = latest(data_dir.path(), &session, "conversation:child:")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        (child["status"].as_str(), child["code"].as_str()),
+        (Some("cancelled"), Some("cancelled"))
+    );
+    // 取消批原子携带停止决定、轮终态、child 子树与调查收尾检查点及调度结束。
+    let cancel_batch = batches(data_dir.path(), &session)
+        .into_iter()
+        .find(|batch| batch.iter().any(|change| change["id"] == "stop"))
+        .expect("the stop decision batch");
+    let ids_in_batch: Vec<&str> = cancel_batch
+        .iter()
+        .filter_map(|change| change["id"].as_str())
+        .collect();
+    for expected in ["stop", "input:r1", child_key.as_str(), "workflow", "loop"] {
+        assert!(
+            ids_in_batch.contains(&expected),
+            "取消批缺 {expected}: {ids_in_batch:?}"
+        );
+    }
+    // 停止优先于到期:不再有定时器,跨过下一时点也不产生新一轮。
+    let view = session.view().unwrap();
+    assert_eq!(view["loop"]["status"], "stopped");
+    assert!(clock.alive().is_empty());
+    clock.at(AT_12);
+    assert_eq!(clock.fire_due(), 0);
+    assert_eq!(
+        ids(data_dir.path(), &session, "input:"),
+        BTreeSet::from(["input:r1".to_owned()])
+    );
+    server.close().await;
+}
+
+/// 3) 冷恢复收养轮内 child 子树:重开收养 working child,recover 以
+///    result-unknown 级联收束,轮从检查点续行并完成,下一时点照常装表。
+#[tokio::test]
+async fn a_cold_reopen_adopts_the_round_child_subtree() {
+    let _serial = CLOCK_LOCK.lock().await;
+    let clock = FakeClock::install();
+    let data_dir = TempDir::new();
+    let session_id = Uuid::new_v4().to_string();
+    let gate = Arc::new(Latch::default());
+    let round = Lane::new(vec![
+        plain(create_call("c", "scout", "find it")),
+        gated(Arc::clone(&gate), end_call("never")),
+    ]);
+    let scout = Lane::new(vec![gated(Arc::clone(&gate), end_call("never"))]);
+    let router =
+        LaneRouter::new(vec![(ROUND_MARKER, round), (SCOUT_MARKER, scout)]);
+    let channel = loop_round_channel(scout_delegation(), investigate_and_finish());
+    let first = assemble(data_dir.path(), channel.clone(), router, Vec::new());
+    let session = open(&first, &session_id).await;
+    session.submit("r1", "daily").unwrap();
+    until(|| !latest(data_dir.path(), &session, "conversation:child:").is_empty()).await;
+    // 打断:child 与轮调查都在途;关闭不是业务取消,检查点保持 active。
+    first.close().await;
+    let child = latest(data_dir.path(), &session, "conversation:child:")
+        .pop()
+        .unwrap()
+        .1;
+    assert_eq!(child["status"], "working");
+    let checkpoint = latest(data_dir.path(), &session, "workflow")
+        .pop()
+        .unwrap()
+        .1;
+    assert_eq!(checkpoint["investigations"]["k"]["status"], "active");
+
+    // 重开:收养把 working child 随恢复收束;续行不复用旧 child。
+    let resumed = Lane::new(vec![plain(end_call("late"))]);
+    let reopened = assemble(
+        data_dir.path(),
+        channel,
+        LaneRouter::new(vec![(ROUND_MARKER, resumed)]),
+        Vec::new(),
+    );
+    let restored = open(&reopened, &session_id).await;
+    assert!(restored.recover().unwrap());
+    assert_eq!(
+        session_handle(&restored, "r1").await.wait().await,
+        json!({"status": "completed", "output": {"answer": "late"}})
+    );
+
+    let (old_child_key, old_child) = latest(data_dir.path(), &session, "conversation:child:")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        (old_child["status"].as_str(), old_child["code"].as_str()),
+        (Some("cancelled"), Some("result-unknown"))
+    );
+    let settled = latest(data_dir.path(), &session, "workflow")
+        .pop()
+        .unwrap()
+        .1;
+    assert_eq!(
+        settled["investigations"]["k"],
+        json!({
+            "conversationKey": "conversation:investigation:r1:k",
+            "status": "completed",
+            "candidate": {"answer": "late"}
+        })
+    );
+    // 旧 child 的级联收束先于本轮完成提交。
+    let batch_index_of = |record_id: &str, status: &str| -> usize {
+        batches(data_dir.path(), &session)
+            .into_iter()
+            .position(|batch| {
+                batch.iter().any(|change| {
+                    change["id"] == record_id && change["value"]["status"] == status
+                })
+            })
+            .unwrap_or_else(|| panic!("no {status} batch for {record_id}"))
+    };
+    assert!(
+        batch_index_of(&old_child_key, "cancelled") < batch_index_of("input:r1", "completed"),
+        "旧 child 的级联收束先于本轮完成提交"
+    );
+    // 续行完成后调度照常装上下一时点。
+    assert_eq!(clock.alive(), vec![AT_11.to_owned()]);
+    reopened.close().await;
+}
+
+/// 4) 未声明委派的轮调查仍拒绝委派调用:conversation_create 按 tool-not-allowed
+///    拒绝,不产生 child,轮本身照常完成(F6 行为不变的 loop 回归)。
+#[tokio::test]
+async fn an_undeclared_loop_round_rejects_delegation_calls() {
+    let data_dir = TempDir::new();
+    let round = Lane::new(vec![
+        plain(create_call("c", "scout", "find it")),
+        plain(end_call("done")),
+    ]);
+    let router = LaneRouter::new(vec![(ROUND_MARKER, round.clone())]);
+    let server = assemble(
+        data_dir.path(),
+        loop_round_channel(None, investigate_and_finish()),
+        router,
+        Vec::new(),
+    );
+    let session = open(&server, &Uuid::new_v4().to_string()).await;
+    assert_eq!(
+        session.submit("r1", "daily").unwrap().wait().await,
+        json!({"status": "completed", "output": {"answer": "done"}})
+    );
+    // 工具面不含协调工具;伪造的 create 调用被拒。
+    assert_eq!(
+        round.tool_names(),
+        vec!["read_artifact".to_owned(), "end".to_owned()]
+    );
+    let calls: Vec<Value> = latest(data_dir.path(), &session, "call:")
+        .into_iter()
+        .map(|(_, value)| value)
+        .filter(|call| call["name"] == "conversation_create")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["error"]["code"], "tool-not-allowed");
+    assert!(latest(data_dir.path(), &session, "conversation:child:").is_empty());
+    server.close().await;
 }

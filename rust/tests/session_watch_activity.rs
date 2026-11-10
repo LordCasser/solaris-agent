@@ -250,6 +250,7 @@ fn tick_with(
         initial,
         advance,
         read_output: None,
+        delegation: None,
     })
     .unwrap()
     .into()

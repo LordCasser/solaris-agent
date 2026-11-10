@@ -220,6 +220,7 @@ impl Fixture {
                 progress: None,
                 advance,
                 read_output: None,
+                delegation: None,
             }
             .into(),
             _ => unreachable!(),

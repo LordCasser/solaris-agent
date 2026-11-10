@@ -4,7 +4,7 @@
 
 ## 5.1 保存实际需要继续的工作
 
-运行时不设通用 task，也不为 step 建立持久记录。step 表示一次已提交的 assistant 决策及其工具批次，身份为 `(conversationKey, assistant 消息物理 index)`；闭合由同一固定快照的 answer 请求、attempt 和按 callRef 配对的工具回执派生，summary、ask 和压缩替换请求不另造 step。S4 已将该判据接入三语言闭合前缀压缩，running turn的旧step也可选；阶段回归、实际分发与独立审查见[实施台账](../../../openspec/changes/rewrite-native-sdks/tasks.md)。session 保存输入；有持续上下文的工作使用 conversation 和 turn；单次生成保存模型请求及结果；workflow 保存自己的流程检查点。它们共用串行提交、权限检查、sampler、工具执行门和有限收尾，不共用一套任务定义或任意依赖图。
+运行时不设通用 task，也不为 step 建立持久记录。step 表示一次已提交的 assistant 决策及其工具批次，身份为 `(conversationKey, assistant 消息物理 index)`；闭合由同一固定快照的 answer 请求、attempt 和按 callRef 配对的工具回执派生，summary、ask 和压缩替换请求不另造 step。S4 已将该判据接入三语言闭合前缀压缩，running turn的旧step也可选；阶段回归、实际分发与独立审查见[实施台账](../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)。session 保存输入；有持续上下文的工作使用 conversation 和 turn；单次生成保存模型请求及结果；workflow 保存自己的流程检查点。它们共用串行提交、权限检查、sampler、工具执行门和有限收尾，不共用一套任务定义或任意依赖图。
 
 loop 的 session 另保存固定间隔调度，每轮以独立 submission 关联普通流程检查点，调查按需创建 conversation；不让一条 turn 永久循环。单轮沿用本章执行与收尾规则，未来触发的停止与恢复统一见[第 3.5 节](../service/03-channels.md#35-固定间隔-loop)。
 
@@ -45,7 +45,7 @@ workflow／loop 调查正常停止但没有调用 end 时，原非空 assistant 
 
 ### 5.1.3 排队、steer 与未来的同 turn 打断
 
-followUp 等待下一 turn，steer 在安全边界进入当时活动的主 turn。S5 接纳、消费和未纳入输入的终态 fallback 已验收；以[阶段台账](../../../openspec/changes/rewrite-native-sdks/tasks.md)验收结果为准。下表的同 turn `interrupt(requestId, turnId)` 仍为未来设计；当前已交付的 `interruptAndSend` 是保存旧 turn 取消决定并接纳下一 turn 输入，不复用旧 turn。
+followUp 等待下一 turn，steer 在安全边界进入当时活动的主 turn。S5 接纳、消费和未纳入输入的终态 fallback 已验收；以[阶段台账](../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)验收结果为准。下表的同 turn `interrupt(requestId, turnId)` 仍为未来设计；当前已交付的 `interruptAndSend` 是保存旧 turn 取消决定并接纳下一 turn 输入，不复用旧 turn。
 
 外部接口见第 2.3 节。三种操作的执行影响不同：
 
@@ -94,7 +94,7 @@ child 使用锁定的配置和明确交付的材料，不复制父对话全文�
 
 工具批次缺省按原调用顺序串行派发。宿主在 interactive、workflow 或 loop 声明正安全整数 `limits.maxConcurrentTools`，可允许同一 conversation 的连续普通工具按至多 N 个声明位置分组重叠；该值随 session 原快照固定，child 沿用所属 channel 上限，不开放输入侧 `parallel: true` 或配置选择器。系统调用单独构成串行边界，每组原序回执全部提交后才能进入下一组；参数、当前授权、整批额度和原期限仍按[工具共同合同](../../../openspec/specs/tool-conversations/spec.md)检查。S6 的三语言运行实现、真实入口故障恢复、阶段全量与实际分发消费均已验收，记录见[实施矩阵](../../implementation-matrix.md)。
 
-不同 conversation 各自推进，可并发请求模型或工具。S7 的宿主在同一 advance 用原生异步组合等待不同稳定 key 调查；每项保持自己的 conversation、turn、冻结 request 和额度，Session 提交仍串行，并从最新 checkpoint 只合并本 key。当前 invocation 同 key 只能有一个在途驱动；完成缓存仍检查原来源当前 read 权。save/finish 在本次调查全部返回后才可提交，最终宿主回调结束后再次复查资格；advance 提前返回仍有调查则为 invalid-workflow-call。退出时撤销原 invocation，有限取消在途等待；迟到结果不能进入新阶段。实施与三语言验收状态见[S7 台账](../../../openspec/changes/rewrite-native-sdks/design-s7-investigations.md)。
+不同 conversation 各自推进，可并发请求模型或工具。S7 的宿主在同一 advance 用原生异步组合等待不同稳定 key 调查；每项保持自己的 conversation、turn、冻结 request 和额度，Session 提交仍串行，并从最新 checkpoint 只合并本 key。当前 invocation 同 key 只能有一个在途驱动；完成缓存仍检查原来源当前 read 权。save/finish 在本次调查全部返回后才可提交，最终宿主回调结束后再次复查资格；advance 提前返回仍有调查则为 invalid-workflow-call。退出时撤销原 invocation，有限取消在途等待；迟到结果不能进入新阶段。实施与三语言验收状态见[S7 台账](../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s7-investigations.md)。
 
 停止收尾仍优先处理，未执行的后项不派发；并行组的原 prepared 与可能派发事实须在任一外部处理器启动前一次提交。恢复区分仅有声明的未派发项与可能已执行的项，冷开不自动重做外部动作。调查重建保留原 input 与 scoped key 的全部 answer attempts 和其原 turn 工具消耗，pending/stop-unknown 也收费；全部 pending 的停止记账按冻结 request owner 选择，不能只取最后一条。
 

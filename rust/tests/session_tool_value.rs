@@ -1420,6 +1420,7 @@ async fn scheduled_loop_old_round_values_keep_their_original_scope() {
             max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
+            delegation: None,
         })
         .unwrap()
         .into()

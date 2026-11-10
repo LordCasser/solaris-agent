@@ -512,6 +512,7 @@ async fn workflow_cancellation_uses_own_inputs_and_nonbranch_kinds_keep_default_
         max_tool_calls: None,
         max_concurrent_tools: None,
         read_output: None,
+        delegation: None,
     })
     .unwrap();
     let script = Script::new(vec![None, None, None]);

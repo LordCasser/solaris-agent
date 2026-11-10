@@ -114,6 +114,7 @@ fn channel(advance: Advance, looping: bool, limited: bool) -> Channel {
             max_tool_calls: ceiling,
             max_concurrent_tools: None,
             read_output: None,
+            delegation: None,
         })
         .unwrap()
         .into()

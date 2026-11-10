@@ -44,9 +44,9 @@ workflow/loop 的 execute 提供 initial(input)、advance(checkpoint, context) �
 
 稳定 key 固定调用类型、配置、材料及期限；同 key 冲突明确拒绝，重试读取原记录。调查必须定义 end schema，由 SDK 注入 end 工具；有效 end 保存候选和配对回执后完成调查。普通正文 stop 漏掉 end 时在原调查和原预算内纠正，不额外采样结束语。模型工具错误、外部结果未知、解析或输出校验失败都不能包装成已完成证据。
 
-同一 advance 通过宿主原生异步组合等待不同稳定 key 调查的 S7 合同与实施状态见[并行调查设计](../../../openspec/changes/rewrite-native-sdks/design-s7-investigations.md)。各调查保留独立 conversation、turn 和额度，Session 从最新 checkpoint 按 key 串行合并；save/finish 只在本次调查全部返回后提交，最后宿主回调后仍须复查资格，不新增 launch 或调查并发配置。
+同一 advance 通过宿主原生异步组合等待不同稳定 key 调查的 S7 合同与实施状态见[并行调查设计](../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s7-investigations.md)。各调查保留独立 conversation、turn 和额度，Session 从最新 checkpoint 按 key 串行合并；save/finish 只在本次调查全部返回后提交，最后宿主回调后仍须复查资格，不新增 launch 或调查并发配置。
 
-工具批次缺省串行；S6 的宿主声明 `limits.maxConcurrentTools` 允许同一 conversation 的连续普通工具有界分组并行，原序回执全配对后才推进下一组，系统调用保持串行边界，不接受输入侧 parallel:true。上限随原 session 固定，child 沿所属 channel 读取，generation 不支持；三语言实施与验收状态见[工具批并行设计](../../../openspec/changes/rewrite-native-sdks/design-s6-tools.md)。不同 conversation 的模型/工具可以并发，原工具额度、当前授权及原期限继续生效。工具副作用与 Journal 无法原子提交；replay 声明不推导并行安全性，也不承诺远端恰好一次。
+工具批次缺省串行；S6 的宿主声明 `limits.maxConcurrentTools` 允许同一 conversation 的连续普通工具有界分组并行，原序回执全配对后才推进下一组，系统调用保持串行边界，不接受输入侧 parallel:true。上限随原 session 固定，child 沿所属 channel 读取，generation 不支持；三语言实施与验收状态见[工具批并行设计](../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s6-tools.md)。不同 conversation 的模型/工具可以并发，原工具额度、当前授权及原期限继续生效。工具副作用与 Journal 无法原子提交；replay 声明不推导并行安全性，也不承诺远端恰好一次。
 
 ### 委派、等待与交互
 
@@ -251,7 +251,7 @@ loop 定义沿用 workflow 配置，只增加必填 `intervalMs`（正安全整�
 
 `session.cancel()`（loop 缺省 `scope=session`）/ `POST .../cancellations {}` 持久停止整个 loop，包括未来触发；即使当前空闲或尚未首次提交，也须保存停止事实。取消与接纳使用同一提交边界：接纳先提交则本轮进入收尾，取消先提交则不创建新轮。若本轮成功已提交，保留原成功，仍停止未来触发。全部本地工作有限退出后才确认停止，不删除历史。会话级取消后不接纳新的启动输入，resume 也不重新启用；需要再次开始则创建新 session。SDK 显式 `scope=current-turn` 只结束当前未收尾轮，不停止未来调度；没有当前轮时返回无取消目标。会话级取消回执固定为 `{sessionId,status:"stopped",cancelRequested:true}`，轮结果仍从原 Submission 读取。
 
-当前原生 SDK 已实现两种 scope 的调度分工；会话级回执及未首次提交的持久停止仍待补齐，见 [收敛台账](../../../openspec/changes/rewrite-native-sdks/tasks.md)。上文描述共同合同的目标行为。
+当前原生 SDK 已实现两种 scope 的调度分工；会话级回执及未首次提交的持久停止仍待补齐，见 [收敛台账](../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/tasks.md)。上文描述共同合同的目标行为。
 
 session.close、服务关闭或进程中断只停止本地定时器和调用，保留调度；旧句柄及迟到唤醒失效。启动恢复先处理已保存停止和本轮到期，再检查实现、配置与权限。重复恢复不会重置 nextAt 或产生第二个定时器；运行中的正常恢复调用不跳过原定时点。等待、blocked 均不占用模型/工具并发许可。
 

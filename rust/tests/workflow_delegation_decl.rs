@@ -1,8 +1,9 @@
 //! workflow channel 的委派**声明与装配**(F7b 的第一增量)。
 //!
-//! 四组场景:合法声明装配成功且现有 workflow 行为不变、未注册的目标工具名按
+//! 五组场景:合法声明装配成功且现有 workflow 行为不变、未注册的目标工具名按
 //! `invalid-channel` 拒绝装配、上限非法按与 interactive 同一个 `invalid-delegation`
-//! 拒绝、无委派声明的 workflow 与基准逐项一致。
+//! 拒绝、无委派声明的 workflow 与基准逐项一致、loop 声明与 workflow 同形同码
+//! (Rust 的 loop 委派与 workflow 同增量交付)。
 //!
 //! 语言差异:①声明以结构体字面量书写,`maxGeneration` 的类型错误不可表达,因此
 //! 上限场景只覆盖 Rust 能表达的边界值;②声明了委派的 channel 现在把绑定交给
@@ -20,7 +21,7 @@ use solaris_agent::{
     Advance, AgentServer, Channel, Decision, Delegation, Error, Execute, Initial,
     InteractiveChannel, LoopChannel, ModelStream, Protocol, Replay, ServerOptions, Session,
     ToolDefinition, WorkflowChannel, WorkflowConfiguration, WorkflowContext,
-    define_interactive_channel, define_tool, define_workflow_channel,
+    define_interactive_channel, define_loop_channel, define_tool, define_workflow_channel,
 };
 use uuid::Uuid;
 
@@ -394,9 +395,9 @@ fn the_channel_exposes_its_delegation_like_an_interactive_one() {
     );
 }
 
-/// loop 仍不声明委派:投影与统一访问器都读不到。
+/// loop 声明与 workflow 同形:统一访问器与流程投影都读得到,未声明仍是 None。
 #[test]
-fn a_loop_channel_still_declares_no_delegation() {
+fn a_loop_channel_declares_delegation_like_a_flow() {
     let looped = Channel::from(LoopChannel {
         name: "tick".into(),
         version: "1".into(),
@@ -410,9 +411,114 @@ fn a_loop_channel_still_declares_no_delegation() {
         initial: initial(),
         advance: idle_advance(),
         read_output: None,
+        delegation: Some(delegation(vec![configuration("helper", vec![])])),
     });
-    assert!(looped.delegation().is_none());
-    assert!(looped.flow().unwrap().delegation().is_none());
+    let declared = looped.delegation().expect("loop 声明要经统一访问器透出");
+    assert_eq!(
+        (declared.max_generation, declared.max_children),
+        (2, 4)
+    );
+    // 流程投影带着同一份声明:轮调查经 workflow 执行链读到它。
+    let flow = looped.flow().unwrap();
+    assert_eq!(
+        flow.delegation().unwrap().target("helper").unwrap().model,
+        "prov/text"
+    );
+
+    // 未声明的 loop 与基准一致:访问器与投影都是 None。
+    let bare = Channel::from(LoopChannel {
+        delegation: None,
+        ..LoopChannel {
+            name: "tick".into(),
+            version: "1".into(),
+            interval_ms: 60_000,
+            configurations: vec![configuration("probe", vec![])],
+            timeout_ms: None,
+            max_model_calls: None,
+            max_tool_calls: None,
+            max_concurrent_tools: None,
+            progress: None,
+            initial: initial(),
+            advance: idle_advance(),
+            read_output: None,
+            delegation: None,
+        }
+    });
+    assert!(bare.delegation().is_none());
+    assert!(bare.flow().unwrap().delegation().is_none());
+}
+
+/// loop 的非法委派声明与 workflow 同码(同一份 `define_delegation`)。
+#[test]
+fn a_loop_delegation_rejects_like_the_workflow_one() {
+    let code = |bounds: Delegation| {
+        define_loop_channel(LoopChannel {
+            delegation: Some(bounds),
+            ..loop_channel_base()
+        })
+        .unwrap_err()
+        .code
+    };
+    let bad_bounds = [
+        Delegation {
+            max_generation: 0,
+            max_children: 0,
+            targets: Vec::new(),
+        },
+        Delegation {
+            max_generation: 1,
+            max_children: SAFE_INTEGER + 1,
+            targets: Vec::new(),
+        },
+    ];
+    for bounds in bad_bounds {
+        assert_eq!(code(bounds), "invalid-delegation");
+    }
+    // 目标缺 `end` schema、名字非法、重复:同样复用 workflow 的错误语义。
+    assert_eq!(
+        code(delegation(vec![WorkflowConfiguration {
+            end: None,
+            ..configuration("helper", vec![])
+        }])),
+        "invalid-delegation"
+    );
+    assert_eq!(
+        code(delegation(vec![configuration("bad name", vec![])])),
+        "invalid-delegation"
+    );
+    assert_eq!(
+        code(delegation(vec![
+            configuration("helper", vec![]),
+            configuration("helper", vec![])
+        ])),
+        "invalid-delegation"
+    );
+    // 空 targets 合法(不存在合法创建目标),与 workflow/interactive 一致。
+    assert!(
+        define_loop_channel(LoopChannel {
+            delegation: Some(delegation(Vec::new())),
+            ..loop_channel_base()
+        })
+        .is_ok()
+    );
+}
+
+fn loop_channel_base() -> LoopChannel {
+    LoopChannel {
+        name: "tick".into(),
+        version: "1".into(),
+        interval_ms: 60_000,
+        configurations: vec![configuration("probe", vec![])],
+        timeout_ms: None,
+        max_model_calls: None,
+        max_tool_calls: None,
+        max_concurrent_tools: None,
+        progress: None,
+        initial: initial(),
+        advance: idle_advance(),
+        read_output: None,
+        delegation: None,
+    }
 }
 
 /// b) 未注册的目标工具名 → 装配以 `invalid-channel` 拒绝。

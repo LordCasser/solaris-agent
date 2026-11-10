@@ -125,7 +125,9 @@ impl Fixture {
             "loop" => LoopChannel { name: kind.into(), version: "1".into(), interval_ms: 3_600_000, timeout_ms: None,
                 configurations: vec![self.configuration(false)], max_model_calls: None,
                 max_tool_calls: None, max_concurrent_tools: parallel.then_some(2), progress: None,
-                initial: Arc::new(|_| Ok(json!({}))), advance, read_output: None }.into(),
+                initial: Arc::new(|_| Ok(json!({}))), advance, read_output: None,
+                delegation: None,
+                }.into(),
             _ => unreachable!(),
         }
     }
