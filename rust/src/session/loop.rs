@@ -363,7 +363,10 @@ fn admit(session: &Arc<Session>, original: &Value, at: &str) {
         state.rearm();
         return;
     }
-    let outcome = outcome.and_then(|(changes, record)| {
+    let outcome = outcome.and_then(|(mut changes, mut record)| {
+        // 每轮都是新输入:在最终提交锁内、initial 回调返回之后取当时的选择,
+        // 与本轮 input 同批提交;固定时间锚点不受影响。
+        super::selection::stamp_admitted(&state, &mut changes, &mut record)?;
         let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
         state.append_raw(&changes)?;
         state.apply(&changes);

@@ -22,6 +22,7 @@ use crate::core::execution::{
     Carrier, Dispatch, attribution, compact_before_dispatch, dispatch_qualified as dispatch,
     prepare_qualified as prepare, stop_text,
 };
+use crate::core::model::selection::{self, apply};
 use crate::core::model::{
     Purpose, Sampling, failed_attempt, pending_attempt, started_at, succeeded_attempt,
 };
@@ -212,7 +213,10 @@ pub(crate) async fn drive(
 ) -> Result<Driven> {
     let end = carrier.end()?;
     let system = delegation::specs_for(session, 0);
-    let specs = request_specs(&carrier.tools, Some(end), &system);
+    // 本输入在该命名配置上固定的普通工具面收窄本次请求的 schema;执行仍按原
+    // 工具面解析,未提供的工具不会被模型看到也就无法被调用。
+    let tools = selection::narrow(&carrier.tools, record, &carrier.configuration.name)?;
+    let specs = request_specs(&tools, Some(end), &system);
     let owner = owner_record(record, &carrier.turn);
     let target = carrier.target();
     // 协调钩子只在 channel 声明了委派时启用:未声明时调查循环与 F6 逐项相同。
@@ -400,7 +404,17 @@ async fn round(
 ) -> Result<Flow> {
     let history = session.history_context(carrier.target())?;
     let messages = build_interactive_messages(&history.messages);
-    let sampling = carrier.sampling();
+    let base = carrier.sampling();
+    // 调查的选择器是它锁定的命名配置;模型、输出额度与 `skill:` 来源都取输入副本。
+    let selected = apply(
+        session,
+        record,
+        Some(&carrier.configuration.name),
+        base,
+        &messages,
+    )?;
+    let sampling = selected.sampling(base.provider);
+    let sources = selection::skill_sources(record)?.unwrap_or_default();
     let attribution = attribution(
         session,
         Carrier::Conversation(carrier.target(), Some(&carrier.turn)),
@@ -410,9 +424,10 @@ async fn round(
     let frozen = prepare(
         session,
         sampling,
-        &messages,
+        selected.messages(),
         Some(&history.history_source),
         specs,
+        &sources,
         attribution,
         deadline,
         batch.qualification.as_deref(),

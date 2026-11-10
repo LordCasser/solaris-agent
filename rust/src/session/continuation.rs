@@ -152,7 +152,8 @@ pub(super) fn continue_workflow(
             ))
         },
     )?;
-    let changes = delivery.changes;
+    let mut changes = delivery.changes;
+    let mut record = delivery.record;
     let mut state = session.lock();
     if let Some(existing) = state.submissions.get(request_id).cloned() {
         drop(state);
@@ -162,6 +163,9 @@ pub(super) fn continue_workflow(
     if locate(&state, branch_id)? != expected {
         return Err(Error::new("stale-branch", 409));
     }
+    // 续行是新输入:在最终提交锁内、全部宿主回调之后取当时的默认层加显式层,
+    // 与本批 input 一起提交。旧分支上已接纳输入的 selection 不受影响。
+    super::selection::stamp_admitted(&state, &mut changes, &mut record)?;
     state.append(&changes)?;
     state.apply(&changes);
     let submission = Arc::new(Submission::new(request_id.to_owned()));

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::configuration::InstructionPresets;
 use super::provider::{SAFE_INTEGER, split_model};
 use crate::errors::{Error, Result};
 
@@ -31,6 +32,12 @@ pub struct GenerationChannel {
     /// 装配时冻结成 `{options, values}` 快照(`None` 保持 `None`),随后写进
     /// session 初始化记录;私有指令正文与目录不留在快照里。
     pub configuration: Option<Value>,
+    /// 声明期捕获的私有指令预设正文;公开快照只留 `{label}`。
+    ///
+    /// 由 [`super::configuration::capture_instruction_presets`] 在冻结前从同一份
+    /// `configuration` 声明填写(不另开 API)。`generate` 的系统前缀按输入固定的
+    /// 预设 id 从这里取正文,不写进日志。
+    pub instruction_presets: InstructionPresets,
 }
 
 impl GenerationChannel {
@@ -72,6 +79,10 @@ pub fn define_generation_channel(mut channel: GenerationChannel) -> Result<Gener
         return Err(Error::new("invalid-limits", 400));
     }
     let declaration = channel.configuration.take();
+    let presets = super::configuration::capture_instruction_presets(declaration.as_ref());
+    if !presets.is_empty() {
+        channel.instruction_presets = presets;
+    }
     channel.configuration = super::configuration::freeze_surface(
         &super::Channel::Generation(channel.clone()),
         declaration,

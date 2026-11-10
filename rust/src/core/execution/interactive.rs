@@ -21,6 +21,7 @@ use super::{
 };
 use crate::core::context::build_interactive_messages;
 use crate::core::conversation::delegation;
+use crate::core::model::selection::{self, apply};
 use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::core::tool::{
     self, Batch, Flow, adopted_calls, default_parameters, request_specs, run_batch,
@@ -35,7 +36,8 @@ pub(crate) async fn run_turn(
     record: &Value,
 ) -> Result<()> {
     let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
-    let tools = session.tools();
+    // 主 conversation 的普通工具面由本输入自己的冻结选择固定;系统工具不受影响。
+    let tools = selection::narrow(&session.tools(), record, "main")?;
     let system = delegation::specs_for(session, 0);
     let specs = request_specs(&tools, None, &system);
     let end = default_parameters();
@@ -137,7 +139,11 @@ async fn round(
     let history = session.history_context(Target::Main)?;
     let messages = build_interactive_messages(&history.messages);
     let bounded = |error| expiry_first(deadline, error);
-    let sampling = channel_sampling(session)?;
+    // 本输入自己的选择:模型、输出额度、`main` 预设前缀与 `skill:` 来源。
+    let base = channel_sampling(session)?;
+    let selected = apply(session, record, Some("main"), base, &messages)?;
+    let sampling = selected.sampling(base.provider);
+    let sources = selection::skill_sources(record)?.unwrap_or_default();
     let attribution = attribution(
         session,
         Carrier::Conversation(Target::Main, record["turnId"].as_str()),
@@ -147,9 +153,10 @@ async fn round(
     let frozen = prepare(
         session,
         sampling,
-        &messages,
+        selected.messages(),
         Some(&history.history_source),
         specs,
+        &sources,
         attribution,
         deadline,
     )?;

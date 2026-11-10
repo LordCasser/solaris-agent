@@ -75,8 +75,9 @@ impl Session {
     /// 会话绑定位置上的模型目录条目,键为 `provider/model`。
     ///
     /// 输出上限与上下文窗口检查只看本次会话实际绑定的 provider:channel 级
-    /// provider、每个命名配置与每个委派目标。
-    fn configuration_models(&self) -> BTreeMap<String, Value> {
+    /// provider、每个命名配置与每个委派目标。派发端按输入已固定的选择取条目
+    /// (见 [core/model/selection](../core/model/selection.rs)),不重新授权。
+    pub(crate) fn configuration_models(&self) -> BTreeMap<String, Value> {
         let mut models = BTreeMap::new();
         absorb(&mut models, self.provider());
         let registration = self.registration();
@@ -299,7 +300,7 @@ fn configuration_view(state: &SessionState, session_id: &str) -> Result<Value> {
 }
 
 /// 创建批写下的 `{options, values}` 快照;没有该字段时两个空对象。
-fn surface(state: &SessionState) -> Result<(Value, Value)> {
+pub(super) fn surface(state: &SessionState) -> Result<(Value, Value)> {
     let stored = state
         .journal
         .records()

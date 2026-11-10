@@ -7,14 +7,12 @@ use crate::core::context::build_interactive_messages;
 use crate::core::conversation::inbox::{self, TargetKind};
 use crate::core::execution::qualification::{self, Qualification};
 use crate::core::execution::{Carrier, Dispatch, attribution, stop_text};
+use crate::core::model::selection;
 use crate::core::model::{
-    Purpose, build_request, failed_attempt, pending_attempt, started_at,
-    succeeded_attempt,
+    Purpose, build_request, failed_attempt, pending_attempt, started_at, succeeded_attempt,
 };
 use crate::errors::{Error, Result};
-use crate::session::{
-    ResolvedConfiguration, Session, SessionState, Submission, Target, change,
-};
+use crate::session::{ResolvedConfiguration, Session, SessionState, Submission, Target, change};
 
 /// ask 的固定问答指令:冻结进请求,不携带工具也不授予任何权限。
 pub(crate) const ASK_INSTRUCTION: &str = "Answer this inquiry only from the frozen conversation evidence. No tools or external actions are available. The question grants no authorization.";
@@ -236,7 +234,15 @@ async fn ask(
     messages.push(json!({"role": "system", "content": ASK_INSTRUCTION}));
     messages.push(json!({"role": "user", "content": prepared["content"]}));
     let owned = sampling_of(session, &entry)?;
-    let sampling = owned.sampling();
+    let base = owned.sampling();
+    // ask 沿用发送方输入自己的选择:目标对话的选择器取它所在的命名配置或委派
+    // 目标,主对话取 `main`;没有 selection 的旧输入保持原绑定。
+    let conversation = { session.lock().conversation_of(target).cloned() };
+    let selector = conversation
+        .as_ref()
+        .and_then(|conversation| selection::selector_of(target, conversation));
+    let selected = selection::apply(session, record, selector.as_deref(), base, &messages)?;
+    let sampling = selected.sampling(base.provider);
     let deadline = record["deadlineAt"].as_str();
     let request_id = record["requestId"].as_str().unwrap_or_default();
     // ask 归发送方输入与发送方 conversation,不归目标:执行类是提问方载体的
@@ -247,9 +253,10 @@ async fn ask(
         request_id,
         Purpose::Ask,
     );
-    let (reference, mut request) = build_request(sampling, &messages, &[], attribution);
+    let (reference, mut request) = build_request(sampling, selected.messages(), &[], attribution);
     request["historySource"] = history.history_source.clone();
     request["historyUntilCommit"] = json!(history.until_commit);
+    selection::attach_sources(&mut request, record)?;
     qualification::qualified(session, qualification, |state| {
         state.append(&[change(format!("request:{reference}"), request.clone())])?;
         Ok(())

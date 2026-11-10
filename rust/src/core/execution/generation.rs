@@ -10,6 +10,7 @@ use super::{
     Carrier, Dispatch, attribution, channel_sampling, dispatch, expiry_first, prepare, stop_text,
 };
 use crate::core::context::build_generation_messages;
+use crate::core::model::selection::{self, apply};
 use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::errors::Result;
 use crate::session::{Session, Submission, deadline_of};
@@ -27,7 +28,11 @@ pub(crate) async fn run_generation(
     let deadline = deadline_of(record);
     let messages = build_generation_messages(session.channel().instructions(), content);
     let bounded = |error| expiry_first(deadline.as_deref(), error);
-    let sampling = channel_sampling(session)?;
+    // 本输入自己的选择:选中的模型、输出额度、`generate` 预设前缀与 `skill:` 来源。
+    let base = channel_sampling(session)?;
+    let selected = apply(session, record, Some("generate"), base, &messages)?;
+    let sampling = selected.sampling(base.provider);
+    let sources = selection::skill_sources(record)?.unwrap_or_default();
     // generation 输入没有 turn 也没有 conversation:归属只记业务输入。
     let attribution = attribution(
         session,
@@ -38,9 +43,10 @@ pub(crate) async fn run_generation(
     let (reference, request, secret) = prepare(
         session,
         sampling,
-        &messages,
+        selected.messages(),
         None,
         &[],
+        &sources,
         attribution,
         deadline.as_deref(),
     )?;

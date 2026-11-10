@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use super::configuration::InstructionPresets;
 use super::delegation::{Delegation, define_delegation};
 use super::generation_channel::valid_name;
 use super::provider::{SAFE_INTEGER, split_model, valid_max_concurrent_tools};
@@ -41,6 +42,11 @@ pub struct InteractiveChannel {
     /// 装配时冻结成 `{options, values}` 快照(`None` 保持 `None`),随后写进
     /// session 初始化记录;私有指令正文与目录不留在快照里。
     pub configuration: Option<Value>,
+    /// 声明期捕获的私有指令预设正文;公开快照只留 `{label}`。
+    ///
+    /// 由 [`super::configuration::capture_instruction_presets`] 在冻结前填写。
+    /// `main` 的系统前缀按输入固定的预设 id 从这里取正文,不写进日志。
+    pub instruction_presets: InstructionPresets,
 }
 
 impl InteractiveChannel {
@@ -73,6 +79,10 @@ pub fn define_interactive_channel(mut channel: InteractiveChannel) -> Result<Int
         define_delegation(delegation)?;
     }
     let declaration = channel.configuration.take();
+    let presets = super::configuration::capture_instruction_presets(declaration.as_ref());
+    if !presets.is_empty() {
+        channel.instruction_presets = presets;
+    }
     channel.configuration = super::configuration::freeze_surface(
         &super::Channel::Interactive(channel.clone()),
         declaration,

@@ -165,7 +165,7 @@ pub(crate) fn submit(
         None
     };
     let mut wakeup = true;
-    let (changes, record) = match state.kind {
+    let (mut changes, mut record) = match state.kind {
         SessionKind::Loop | SessionKind::Workflow => staged_flow.expect("flow staging"),
         SessionKind::Interactive => {
             let branch = accepted_branch.as_deref().ok_or_else(corrupt)?;
@@ -212,6 +212,9 @@ pub(crate) fn submit(
         }
     };
     let point_kind = (state.kind == SessionKind::Workflow).then_some("workflow-start");
+    // 全部宿主 staging(initial/progress)已经返回;本同步段里的 configure 决定
+    // 的才是这一批。选择与输入同批提交,之后 configure/rebind 不改变它。
+    super::selection::stamp_admitted(&state, &mut changes, &mut record)?;
     state.append_with_point(&changes, point_kind)?;
     state.apply(&changes);
     let submission = Arc::new(Submission::new(request_id.to_owned()));

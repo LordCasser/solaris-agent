@@ -26,9 +26,9 @@ mod util;
 // 宿主可换上自己的时钟,测试据此确定地验证固定节拍,而不必等真实时间流过。
 pub use core::execution::WorkflowContext;
 pub use definitions::{
-    Advance, Channel, Delegation, Execute, GenerationChannel, Initial, InteractiveChannel,
-    LoopChannel, McpToolSource, Parse, Progress, ReadOutput, Replay, ToModel, ToolDefinition,
-    ValidateOutput, WorkflowChannel, WorkflowConfiguration, define_delegation,
+    Advance, Channel, Delegation, Execute, GenerationChannel, Initial, InstructionPresets,
+    InteractiveChannel, LoopChannel, McpToolSource, Parse, Progress, ReadOutput, Replay, ToModel,
+    ToolDefinition, ValidateOutput, WorkflowChannel, WorkflowConfiguration, define_delegation,
     define_generation_channel, define_interactive_channel, define_loop_channel, define_mcp_tools,
     define_tool, define_workflow_channel,
 };

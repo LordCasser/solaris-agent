@@ -373,7 +373,7 @@ impl Session {
             // 忙时已有开放 turn,新输入按 next-turn 目标排队,因此 `active` 恒为
             // false:槽位判据属于本入口,不由 `admission` 再从 `state.active` 推
             // 一遍(运行期镜像在冷重放后为空,两处推导会得到不同答案)。
-            let admitted = match branch.as_deref() {
+            let mut admitted = match branch.as_deref() {
                 Some(branch) => {
                     admission_on_branch(&state, self.channel(), request_id, content, branch, false)?
                 }
@@ -390,6 +390,8 @@ impl Session {
             let mut changes = admitted.changes;
             changes.extend(stop_changes);
             require_capacity(&state, self.channel(), &changes, 0)?;
+            // 打断事务里的新输入同样是新接纳:选择与停止决定、输入记录同批提交。
+            super::selection::stamp_admitted(&state, &mut changes, &mut admitted.record)?;
             let stopped_submission = apply_stop(&mut state, &changes, &discarded)?;
             let submission = Arc::new(Submission::new(request_id.to_owned()));
             state

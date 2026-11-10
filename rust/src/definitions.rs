@@ -18,6 +18,7 @@ mod workflow_channel;
 
 pub use channel::Channel;
 pub(crate) use channel::define_channel;
+pub use configuration::InstructionPresets;
 pub(crate) use configuration::{
     EXPLICIT_KEY, SNAPSHOT_FIELD, accept_explicit, branch_explicit_id, project_values,
 };

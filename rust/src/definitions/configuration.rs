@@ -499,6 +499,66 @@ pub(crate) fn freeze_surface(
 // 冻结请求暂不预留额外 headroom(见 `core/model` 的上下文预算)。
 const HEADROOM_TOKENS: u64 = 0;
 
+/// 声明期捕获的私有指令预设正文,按选择器与预设 id 索引。
+///
+/// 公开快照只留预设 `{label}`,所以这份表不进 `configuration` 记录、不进日志,
+/// 也不出现在 Debug 输出里。`define_*_channel` 在冻结前从原始声明填一次,之后
+/// 只读;派发时按输入已固定的预设 id 取正文(`core/model/selection`)。
+#[derive(Clone, Default)]
+pub struct InstructionPresets(BTreeMap<String, BTreeMap<String, String>>);
+
+impl InstructionPresets {
+    /// 一个选择器下某个预设的正文;未声明时为 `None`。
+    pub(crate) fn text(&self, selector: &str, preset: &str) -> Option<&str> {
+        self.0.get(selector)?.get(preset).map(String::as_str)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for InstructionPresets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstructionPresets")
+            .field("selectors", &self.0.len())
+            .finish()
+    }
+}
+
+/// 从一份原始声明取出各选择器的预设正文。
+///
+/// 已冻结快照(只有 `{label}`)与未声明预设的声明都得到空表:装配期会对同一份
+/// channel 再跑一次工厂,那时正文已经不在手里,调用方据此保留首次捕获的表。
+pub(crate) fn capture_instruction_presets(declaration: Option<&Value>) -> InstructionPresets {
+    let mut captured = BTreeMap::new();
+    let Some(conversations) = declaration
+        .and_then(Value::as_object)
+        .and_then(|declaration| declaration.get("conversations"))
+        .and_then(Value::as_object)
+    else {
+        return InstructionPresets(captured);
+    };
+    for (selector, choice) in conversations {
+        let Some(presets) = choice.get("instructions").and_then(Value::as_object) else {
+            continue;
+        };
+        let texts: BTreeMap<String, String> = presets
+            .iter()
+            .filter_map(|(preset, declared)| {
+                declared
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(|value| (preset.clone(), value.to_owned()))
+            })
+            .collect();
+        if !texts.is_empty() {
+            captured.insert(selector.clone(), texts);
+        }
+    }
+    InstructionPresets(captured)
+}
+
 /// 用一份部分选择覆盖创建快照的宿主默认。
 ///
 /// 分节只往下合并一层(conversation 选择器或限额名);其他值(包括数组)整体

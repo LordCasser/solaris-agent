@@ -17,6 +17,7 @@ use crate::core::execution::{
     Carrier, Dispatch, attribution, dispatch_qualified as dispatch, prepare_qualified as prepare,
     stop_text,
 };
+use crate::core::model::selection::{self, apply};
 use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::errors::{Error, Result};
 use crate::records::checkpoint;
@@ -344,7 +345,17 @@ impl WorkflowContext {
         material: &str,
     ) -> Result<String> {
         let messages = build_generation_messages(&resolved.configuration.instructions, material);
-        let sampling = resolved.sampling();
+        let base = resolved.sampling();
+        // 本输入自己的选择按该命名配置的选择器取:模型、输出额度与 `skill:` 来源。
+        let selected = apply(
+            &self.session,
+            &self.record,
+            Some(&resolved.configuration.name),
+            base,
+            &messages,
+        )?;
+        let sampling = selected.sampling(base.provider);
+        let sources = selection::skill_sources(&self.record)?.unwrap_or_default();
         let deadline = deadline_of(&self.record);
         // 直接请求不属于任何 conversation:归属只记业务输入。
         let attribution = attribution(
@@ -356,9 +367,10 @@ impl WorkflowContext {
         let (reference, request, secret) = prepare(
             &self.session,
             sampling,
-            &messages,
+            selected.messages(),
             None,
             &[],
+            &sources,
             attribution,
             deadline.as_deref(),
             Some(self.invocation.as_ref()),

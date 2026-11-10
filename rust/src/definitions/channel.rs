@@ -137,6 +137,19 @@ impl Channel {
         }
     }
 
+    /// 声明期捕获的私有指令预设正文。
+    ///
+    /// 只有 `generate`/`main` 的系统前缀会按输入固定的预设 id 重建,所以只有
+    /// generation 与 interactive 保留这份表;流程 kind 的选择器是命名配置,
+    /// 请求前缀本来就取自该配置的声明指令。
+    pub(crate) fn instruction_preset(&self, selector: &str, preset: &str) -> Option<&str> {
+        match self {
+            Self::Generation(channel) => channel.instruction_presets.text(selector, preset),
+            Self::Interactive(channel) => channel.instruction_presets.text(selector, preset),
+            Self::Workflow(_) | Self::Loop(_) => None,
+        }
+    }
+
     pub fn max_output_tokens(&self) -> Option<u64> {
         match self {
             Self::Generation(channel) => channel.max_output_tokens,

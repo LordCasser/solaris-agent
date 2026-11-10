@@ -15,6 +15,7 @@ F1 最小子集加 F3 的有界等待、F5 的工具 schema 冻结与 F6 的按�
 - `Sampling { model, max_output_tokens, entry, provider }` 是一次请求的采样身份与目录绑定：generation/interactive 取 channel 级声明，workflow 的每条直接请求与调查取它自己的命名配置（含该配置的 provider，因此凭证也按配置解析）。
 - `build_request(sampling, messages, specs, attribution)` 冻结 request 记录（目录 model 身份、wireModel（缺省取目录 id）、maxOutputTokens（缺省取目录模型上限）、执行归属 `origin`/`purpose`/`owner`、messages、frozenAt；`specs` 非空时另冻结 `tools` 为本次请求的有效工具 schema——模型不能执行它从未收到的工具）并返回唯一引用；记录即重试身份。
 - `Attribution { origin, purpose, owner }` 是随之冻结的执行归属，三条轴正交且由执行层按实际调用点给出：`origin` 是哪类执行发起本次采样（`interactive-turn`/`investigation`/`generation`/`loop-round`，委派 child 自身份发起时为 `child-<kind>`），`Purpose` 是本次采样的角色（`answer` 主回答、`ask` 一次问答、`summary` 阻塞压缩摘要），`owner` 是发起该请求的业务输入（`submissionId` 必有，在 conversation 内采样时附带该对话的 `turnId` 与 `conversationKey`）。记录本身不推断执行类、不合成 owner——直接采样没有 turn 与 conversation 键。取值口径的唯一实现在 `core/execution.rs` 的 `attribution(session, Carrier, request_id, purpose)`。
+- `selection.rs` 把输入已固定的选择换成这次请求的采样身份与消息面：目录模型条目、输出额度、普通工具名、`skill:<id>` 来源，以及 `main`/`generate` 的预设系统前缀。没有 `selection` 的旧输入保持调用方原来的绑定；`build_request` 本身仍不读 session 配置，派发端拿 `Selected::sampling` 构造 `Sampling`，损坏的选择形状为 `corrupt-session`。
 - `run_attempt(protocol, provider, request, secret, deadline, observations)` 用冻结 payload（含冻结的 `tools`，如无则不带该键）经注入协议发送恰好一次并取 `result` 事件；独立 usage 和 result 上的五字段计量按字段覆盖，`finalFields` 按集合累计，省略保留，业务成功不推断确认。result 的 text 必须为字符串、stop 必须已知；blocks 仅缺字段时由非空 text 合成单个 text block（空 text 为 []），显式 blocks 必须是仅含 type/text 两键的 text/reasoning 字符串块数组，且 text 块顺序拼接等于 text，否则为不可重试的 `invalid-stream`。验证返回独立 canonical blocks，保留空块、相邻同类块与原顺序，不从 delta 拼正文。已声明的期限约束等待：到期即停止消费（流被丢弃，远端连接随之关闭）并以 `deadline` 结算。
 - `succeeded_attempt` / `failed_attempt` 构造持久 attempt 记录（number=1、状态、完整独立 clone 的 text/blocks/stop 或错误 code、可选 startedAt、finishedAt）；成功 helper 依赖协议边界已验证结果，仅为缺 blocks 的 helper 输入按真实 text 合成；`pending_attempt` 在派发前登记 `pending` 记录，终态在同一个日志 id 下补全——调用中途崩溃留下真实事实而不是不可见的模型调用；`stopped_unknown_attempt` 把被取消/关闭放弃的 pending attempt 的结果记为 `stop-unknown`。
 
@@ -33,6 +34,7 @@ F11 响应 blocks 写侧由 `attempt.rs` 在协议边界验证，并随原 succe
 | 文件 | 当前功能 |
 |---|---|
 | [`request.rs`](request.rs) | `Sampling` 采样身份、`Attribution`/`Purpose` 执行归属与 `build_request`：解析采样上限并冻结 request 记录（含归属三字段、可选工具 schema 和四值 contextBudget）、生成唯一引用；`reestimate_budget` 仅对新 replacement 保原 W/O/H 重估实际 payload E，无 basis 时不补。 |
+| [`selection.rs`](selection.rs) | `selector_of`/`apply` 把输入已固定的 `selection` 换成采样身份与消息面（目录模型条目、输出额度、`main`/`generate` 预设前缀），`selected_tools`/`narrow` 固定普通工具面，`skill_sources`/`attach_sources` 给出 `skill:<id>` 来源；旧输入保持调用方绑定，损坏形状 `corrupt-session`。 |
 | [`attempt.rs`](attempt.rs) | `run_attempt` 单次发送、usage/result 观测、delta 在实际协议消费点折入观测句柄并在释放观测锁后触发非阻塞本地唤醒、canonical 有序 blocks 校验、`pending_attempt` 派发前登记、`succeeded_attempt` 完整 clone 正文 blocks 与失败/停止记录构造；计量由 Session 原提交批冻结合并。 |
 | [`observation.rs`](observation.rs) | 单 attempt 五字段覆盖、逐字段最终确认集合、短锁句柄、dispatch drop 守卫、delta 折叠（缺 blockIndex 只合并连续同 kind 块、显式续写最后一块、非法已知字段 invalid-stream、sealed/discarded 忽略迟到）、预览块与末 chunk 载荷、丢弃/保留标志与 `bind_preview` 本地唤醒；单元测试覆盖省略/未知、非法值原子拒绝、真实 Journal 拒写、冻结后迟到事件、编号隔离及合并规则/迟到流不可复活。 |
 

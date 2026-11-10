@@ -105,6 +105,10 @@ pub(crate) async fn compact_before_dispatch(
         },
     );
     summary["summaryFor"] = json!(reference);
+    // 摘要沿用原请求已固定的技能来源,不按当前层重取。
+    if let Some(sources) = request.get("sources") {
+        summary["sources"] = sources.clone();
+    }
     if let Some(history_source) = request.get("historySource") {
         let mut source = history_source.clone();
         source["range"] = json!({"from": span["from"], "to": span["to"]});

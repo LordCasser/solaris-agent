@@ -21,6 +21,7 @@ use crate::core::execution::{
     Carrier, Dispatch, attribution, dispatch_qualified as dispatch, prepare_qualified as prepare,
     stop_text,
 };
+use crate::core::model::selection::{self, apply};
 use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::core::tool::{
     Batch, FEEDBACK, Flow, OBLIGATION, adopted_calls, request_specs, run_batch, stage_open_closures,
@@ -281,10 +282,16 @@ pub(crate) async fn drive(
             .ok_or_else(|| Error::new("missing-end-schema", 400))?;
         let generation = generation_of(session, key);
         let system = specs::specs_for(session, generation);
-        let offered = request_specs(&resolved.tools, Some(&end), &system);
+        // child 的选择器是它的委派目标:普通工具面与采样身份都取原输入副本。
+        let selector = format!("delegate:{}", resolved.configuration.name);
+        let tools = selection::narrow(&resolved.tools, record, &selector)?;
+        let offered = request_specs(&tools, Some(&end), &system);
         let history = session.history_context(Target::Child(key))?;
         let messages = build_interactive_messages(&history.messages);
-        let sampling = resolved.sampling();
+        let base = resolved.sampling();
+        let selected = apply(session, record, Some(&selector), base, &messages)?;
+        let sampling = selected.sampling(base.provider);
+        let sources = selection::skill_sources(record)?.unwrap_or_default();
         // child 的采样沿创建链归发起它的业务输入,执行类记为后代自身份。
         let attribution = attribution(
             session,
@@ -295,9 +302,10 @@ pub(crate) async fn drive(
         let (reference, request, secret) = prepare(
             session,
             sampling,
-            &messages,
+            selected.messages(),
             Some(&history.history_source),
             &offered,
+            &sources,
             attribution,
             deadline.as_deref(),
             qualification.as_deref(),

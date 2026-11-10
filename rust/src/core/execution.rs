@@ -116,6 +116,7 @@ pub(crate) fn prepare(
     messages: &[Value],
     history_source: Option<&Value>,
     specs: &[Value],
+    sources: &[String],
     attribution: Attribution,
     deadline: Option<&str>,
 ) -> Result<(String, Value, String)> {
@@ -125,6 +126,7 @@ pub(crate) fn prepare(
         messages,
         history_source,
         specs,
+        sources,
         attribution,
         deadline,
         None,
@@ -137,6 +139,7 @@ pub(crate) fn prepare_qualified(
     messages: &[Value],
     history_source: Option<&Value>,
     specs: &[Value],
+    sources: &[String],
     attribution: Attribution,
     deadline: Option<&'_ str>,
     qualification: Option<&dyn qualification::Qualification>,
@@ -146,6 +149,10 @@ pub(crate) fn prepare_qualified(
     let (reference, mut request) = build_request(sampling, messages, specs, attribution);
     if let Some(history_source) = history_source {
         request["historySource"] = history_source.clone();
+    }
+    // 输入已固定的 `skill:<id>` 来源随同一份 payload 冻结:派发不再读当前层。
+    if !sources.is_empty() {
+        request["sources"] = json!(sources);
     }
     qualification::qualified(session, qualification, |state| {
         state.append(&[crate::session::change(

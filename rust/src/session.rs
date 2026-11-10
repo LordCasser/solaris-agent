@@ -29,6 +29,7 @@ mod read;
 mod rebind;
 mod request_material;
 mod response;
+mod selection;
 mod state;
 mod steer;
 mod stop;

@@ -6,6 +6,7 @@
 mod attempt;
 pub(crate) mod observation;
 mod request;
+pub(crate) mod selection;
 
 pub(crate) use attempt::{
     failed_attempt, pending_attempt, run_attempt, started_at, stopped_unknown_attempt,
