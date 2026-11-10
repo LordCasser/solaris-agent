@@ -1,0 +1,48 @@
+{
+  "name": "solaris-macro-observatory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && npm run build:web",
+    "test": "npm run build && node --test dist/test/macro-*.test.js",
+    "start": "node --env-file-if-exists=.env dist/src/macro/main.js",
+    "demo": "node dist/src/macro/main.js --demo",
+    "check": "tsc --noEmit -p tsconfig.json && tsc -p tsconfig.web.json",
+    "build:web": "tsc -p tsconfig.web.json && vite build",
+    "dev:web": "vite",
+    "test:package": "npm run build && node scripts/check-sdk-package.mjs"
+  },
+  "devDependencies": {
+    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@fontsource/ibm-plex-sans": "^5.3.0",
+    "@json-render/core": "0.21.3",
+    "@json-render/react": "0.21.3",
+    "@phosphor-icons/react": "^2.1.10",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/node": "24.19.2",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "clsx": "^2.1.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "recharts": "^3.10.1",
+    "tailwind-merge": "^3.7.0",
+    "tailwindcss": "^4.3.3",
+    "typescript": "7.0.2",
+    "vite": "^8.3.5"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.3.1",
+    "@modelcontextprotocol/node": "^2.1.1",
+    "@modelcontextprotocol/server": "^2.3.1",
+    "ajv": "8.20.0",
+    "fflate": "0.8.3",
+    "solaris-agent": "file:vendor/solaris-agent-0.1.0.tgz",
+    "zod": "4.6.7"
+  }
+}

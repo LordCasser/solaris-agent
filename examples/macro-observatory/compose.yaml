@@ -1,0 +1,21 @@
+services:
+  macro:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      SOLARIS_DATA_DIR: /data
+      SOLARIS_KNOWLEDGE_DIR: /knowledge
+      SOLARIS_MCP_PORT: 3001
+    ports:
+      - "${SOLARIS_BIND_ADDRESS:-127.0.0.1}:${SOLARIS_HTTP_PORT:-3000}:3000"
+      - "${SOLARIS_BIND_ADDRESS:-127.0.0.1}:${SOLARIS_MCP_HOST_PORT:-3001}:3001"
+    volumes:
+      - macro-data:/data
+      - "${SOLARIS_KNOWLEDGE_DIR:-./knowledge}:/knowledge:ro"
+    stop_grace_period: 30s
+volumes:
+  macro-data:
