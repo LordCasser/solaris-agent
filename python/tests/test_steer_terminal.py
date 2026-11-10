@@ -155,24 +155,46 @@ class SteerTerminalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([turn["requestId"] for turn in session._turns.values()],
                          ["owner", "z-first", "a-second"])
 
-    async def test_blocked_turn_keeps_pending_until_cancel(self):
+    async def test_blocked_turn_stays_pending_then_resumes_the_same_turn(self):
         decisions = {"execute": None}
         protocol = FakeProtocol(text="next")
         session = self.create(protocol, authorize=lambda access:
                               decisions.get(access["action"], True))
         owner = await session.submit(request_id="owner", content="question")
-        self.assertEqual((await owner.wait())["status"], "blocked")
+        self.assertEqual(await owner.wait(),
+                         {"status": "blocked",
+                          "code": "authorization-unavailable"})
         steer = await session.submit(request_id="steer", content="focus", mode="steer")
+        turn_id = session.journal.records["input:owner"]["turnId"]
         before = self.snapshot(session)
-        # F12:恢复入口按 execute 三态裁决;探测"无可恢复"前需宿主放行。
-        decisions["execute"] = True
-        self.assertFalse(session.recover())
+        # 阻断期间不派发:execute 不可确认时 recover 也不续行,一个字节不写。
+        with self.assertRaises(ServiceError) as raised:
+            session.recover()
+        self.assertEqual(raised.exception.code, "authorization-unavailable")
         self.assertEqual(self.snapshot(session), before)
         self.assertEqual(protocol.calls, 0)
-        await session.cancel()
-        self.assertEqual(await owner.wait(), {"status": "cancelled"})
+        # 放行后按 D5 续行原 turn:不是恒真的返回值,而是真实终态与派发。
+        decisions["execute"] = True
+        self.assertTrue(session.recover())
+        self.assertEqual(await asyncio.wait_for(owner.wait(), 1),
+                         {"status": "completed", "output": "next"})
         self.assertEqual(await asyncio.wait_for(steer.wait(), 1),
                          {"status": "completed", "output": "next"})
+        self.assertEqual(session.journal.records["input:owner"]["turnId"],
+                         turn_id)
+        self.assertEqual(session.journal.records["input:steer"]["turnId"],
+                         turn_id)
+        self.assertEqual(list(session._turns), [turn_id])
+        self.assertEqual(session._turns[turn_id]["status"], "completed")
+        # 续行只派发一轮:待派发的 next-step 在轮首并入同一 turn,不是另起 turn。
+        self.assertEqual(protocol.calls, 1)
+        self.assertEqual([message["content"] for message in session._messages
+                          if message["role"] == "user"], ["question", "focus"])
+        self.assertEqual(
+            [message["content"]
+             for message in protocol.requests[0]["payload"]["messages"]
+             if message["role"] == "user"], ["question", "focus"])
+        self.assertEqual(session._inputs["steer"]["delivery"], "claimed")
 
     async def test_cold_recover_before_and_after_terminal_does_not_duplicate(self):
         for terminal_saved in (False, True):
