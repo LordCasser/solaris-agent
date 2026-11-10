@@ -41,6 +41,10 @@ const AT_12: &str = "2026-01-01T12:00:00.000Z";
 const AT_13: &str = "2026-01-01T13:00:00.000Z";
 
 /// 时间来源必须串行换装,否则并发用例互相读到对方的时刻。
+///
+/// 凡创建 loop session 的用例都要持这把锁,即使自己不装假时钟:一轮结束后
+/// 调度按"当前装着的那个时钟"派生唤醒,并发的假时钟用例于是会看到别人的
+/// 唤醒,自己的唤醒也会被对方的 `fire_due` 提前触发。
 static CLOCK_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 
 fn end_schema() -> Value {
@@ -1797,6 +1801,7 @@ fn latest(data_dir: &Path, session: &Session, prefix: &str) -> Vec<(String, Valu
 ///    收尾、parent 的 end 候选在 child 收尾后才提交。
 #[tokio::test]
 async fn a_round_investigation_supervises_a_delegated_child() {
+    let _serial = CLOCK_LOCK.lock().await;
     let data_dir = TempDir::new();
     let round = Lane::new(vec![
         plain(create_call("c", "scout", "find it")),
@@ -2052,6 +2057,7 @@ async fn a_cold_reopen_adopts_the_round_child_subtree() {
 ///    拒绝,不产生 child,轮本身照常完成(F6 行为不变的 loop 回归)。
 #[tokio::test]
 async fn an_undeclared_loop_round_rejects_delegation_calls() {
+    let _serial = CLOCK_LOCK.lock().await;
     let data_dir = TempDir::new();
     let round = Lane::new(vec![
         plain(create_call("c", "scout", "find it")),
