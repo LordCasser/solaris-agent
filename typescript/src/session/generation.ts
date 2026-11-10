@@ -62,9 +62,10 @@ function failOrBlock(session: Session, submission: Submission, record: InputReco
 
 /** Send the frozen request once; null means the dispatch already closed the input.
 
-    A generation input authorized once, before this single dispatch, so a refusal
-    that never reached a call keeps the input's own terminal instead of an
-    attempt record. */
+    A refusal before the attempt exists keeps the input's own terminal and
+    writes no attempt. Once the pending attempt is durable, registration is
+    not send permission: the current execute grant is checked again, and a
+    refusal closes that same attempt as failed with no usage. */
 async function dispatch(session: Session, submission: Submission, record: InputRecord, frozen: { requestRef: string; record: FrozenRequest }): Promise<ModelResult | null> {
   return await dispatchAttempt({
     requestRef: frozen.requestRef,
@@ -76,9 +77,10 @@ async function dispatch(session: Session, submission: Submission, record: InputR
     signal: submission.signal,
     secret: () => resolveSecret(session),
     record: attempt => session.recordAttempt(frozen.requestRef, attempt),
+    reauthorize: () => { session.check('execute'); },
   }, {
-    // The input authorized once, before this dispatch, so a refusal that never
-    // reached a call keeps the input's own terminal instead of an attempt.
+    // A refusal before registration writes no attempt. The post-registration
+    // recheck closes a pending attempt itself, so this stays false.
     recordsUnsent: false,
     // Keep the dispatch cause so failed attempts retain protocol-observed usage
     // and final fields, matching the turn and investigation paths.

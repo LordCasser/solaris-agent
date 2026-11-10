@@ -44,6 +44,13 @@ export type AttemptDispatch = ObservationPort & {
   readonly record: (attempt: AttemptRecord) => boolean;
   /** Authorize this dispatch; a policy that authorizes per turn passes none. */
   readonly check?: () => void;
+  /** Recheck the current execute grant after the pending attempt is durable, before send.
+
+      Registration is not send permission. A generation input passes this so a
+      grant revoked while resolving the credential cannot reach the provider.
+      Stop and close stay ahead of it: a registration they already refused
+      never calls it. */
+  readonly reauthorize?: () => void;
   /** Recheck the frozen history's current read right once, before the attempt exists.
 
       The round's host callbacks after the round-start read authorization (the
@@ -149,6 +156,21 @@ export async function dispatchAttempt(dispatch: AttemptDispatch, policy: Failure
     const pending = pendingAttempt();
     if (!dispatch.record(pending)) return null;
     startedAt = pending.startedAt;
+    // Registration is not send permission. Credential and deadline callbacks
+    // already ran; a stop or close already returned above. Recheck the current
+    // execute grant before the provider is called. A refusal closes this same
+    // attempt as failed with no usage. A rejected write means the stop or
+    // close won inside the recheck, so that decision is left as it stands.
+    if (dispatch.reauthorize !== undefined) {
+      try {
+        dispatch.reauthorize();
+      } catch (error) {
+        if (!(error instanceof ServiceError)) throw error;
+        const code = policy.deadlineFirst && expired(dispatch.deadlineAt) ? 'deadline' : error.code;
+        if (dispatch.record(failedAttempt(code, startedAt))) policy.fail(code);
+        return null;
+      }
+    }
     const result = await runAttempt(dispatch.protocol, dispatch.provider, dispatch.request, secret, {
       signal: dispatch.signal,
       deadlineAt: dispatch.deadlineAt,
