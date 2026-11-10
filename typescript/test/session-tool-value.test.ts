@@ -490,16 +490,18 @@ test('cold value read invokes no model, credential, parse, execute, projection, 
 test('false prepared value is present, declared empty sources remain valid, and top-level null evidence is missing', async t => {
   let enabled = false;
   const sources: (readonly string[] | undefined)[] = [];
-  const definition = defineTool({ name: 'work', description: 'Any JSON.', parameters: {}, sources: [], execute: () => false });
-  const space = workspace(t, chat(), new ScriptedProtocol([{ toolCalls: [{ id: 'w', name: 'work', arguments: 'false' }] }, { text: 'done' }]), [definition], access => {
+  const definition = defineTool({ name: 'work', description: 'Any JSON.', parameters: { type: 'object' }, sources: [], execute: () => false });
+  const space = workspace(t, chat(), new ScriptedProtocol([{ toolCalls: [{ id: 'w', name: 'work', arguments: '{}' }] }, { text: 'done' }]), [definition], access => {
     if (enabled && access.action === 'read' && access.tool) sources.push(access.sources); return true;
   });
   await complete(space.session);
   const fact = one(space.session);
+  const saved = space.session.journal.records.get(`call:${fact.callRef}`) as object;
+  // An object schema cannot admit JSON false, so the saved snapshot is the boolean the read must still treat as present.
+  space.session.appendBusiness([{ id: `call:${fact.callRef}`, value: { ...saved, prepared: false } }]);
   enabled = true;
   assert.equal(space.session.readToolValue(valueQuery(fact, 'arguments')).text, 'false');
   assert.deepEqual(sources, [[], []]);
-  const saved = space.session.journal.records.get(`call:${fact.callRef}`) as object;
   space.session.appendBusiness([{ id: `call:${fact.callRef}`, value: { ...saved, evidence: null } }]);
   assert.throws(() => space.session.readToolValue(valueQuery(fact)), error('tool-value-not-found', 404));
 });

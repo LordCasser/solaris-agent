@@ -127,18 +127,24 @@ function checkSubset(schema: unknown, problems: string[], path: string): void {
 
     A missing inputSchema is the minimal object schema. A superset keyword
     anywhere in the schema refuses the conversion in the `invalid-channel`
-    family with the offending field paths, never a guessed partial mapping. */
+    family with the offending field paths, never a guessed partial mapping.
+    A present schema whose root `type` is not `"object"` is the same refusal,
+    so `defineTool`'s `invalid-tool` does not leak out of conversion. */
 function parametersOf(tool: McpToolListing, name: string): Record<string, unknown> {
-  if (tool.inputSchema === undefined) return { type: 'object' };
+  const schema = tool.inputSchema;
+  if (schema === undefined) return { type: 'object' };
   const problems: string[] = [];
-  checkSubset(tool.inputSchema, problems, '$');
+  checkSubset(schema, problems, '$');
   if (problems.length > 0) {
     throw new ServiceError('invalid-channel', 400, { tool: name, unsupported: problems });
   }
-  if (!isJsonObject(tool.inputSchema)) {
+  if (!isJsonObject(schema)) {
     throw new ServiceError('invalid-channel', 400, { tool: name, unsupported: ['$'] });
   }
-  return clone(tool.inputSchema);
+  if (schema.type !== 'object') {
+    throw new ServiceError('invalid-channel', 400, { tool: name, unsupported: ['$.type'] });
+  }
+  return clone(schema);
 }
 
 /** Text content items joined with newlines; an MCP error or non-text item fails the call.

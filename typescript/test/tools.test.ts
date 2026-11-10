@@ -138,6 +138,25 @@ test('declarations reject reserved names, duplicates and unknown channel tools',
   });
 });
 
+test('parameters require a top-level type of object', () => {
+  const execute = (): number => 1;
+  for (const parameters of [{}, { type: 'string' }, { properties: { q: { type: 'string' } } }]) {
+    assert.throws(() => defineTool({ name: 'echo', description: 'x', parameters, execute }), (error: unknown) => {
+      assert.ok(error instanceof ServiceError);
+      assert.equal(error.code, 'invalid-tool');
+      return true;
+    });
+  }
+  const defined = defineTool({
+    name: 'echo',
+    description: 'x',
+    parameters: { type: 'object', properties: { q: { type: 'string' } } },
+    execute,
+  });
+  assert.equal(defined.parameters.type, 'object');
+  assert.deepEqual(defined.parameters.properties, { q: { type: 'string' } });
+});
+
 test('a tool-enabled channel freezes the tool schema into every model request', async t => {
   const protocol = new ScriptedProtocol([
     { toolCalls: [call({ id: 'c1', name: 'echo', arguments: '{"query":"hi"}' })] },

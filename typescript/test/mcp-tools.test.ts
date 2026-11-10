@@ -305,6 +305,29 @@ test('a superset schema refuses with the offending field paths', async t => {
   assert.equal(jsonlFiles(dataDir).length, 0);
 });
 
+test('an inputSchema without type object refuses conversion', async t => {
+  const mcp = new McpServer();
+  t.after(() => mcp.stop());
+  const held = hold(t);
+  installTransport(t, memoryFactory(mcp));
+  const source = defineMcpTools({ command: COMMAND });
+  held.source = source;
+  await source.connect();
+  const connection = source.connection;
+  assert.ok(connection !== null);
+  for (const inputSchema of [{ properties: { q: { type: 'string' } } }, { type: 'string' }]) {
+    connection.tools = [{ name: 'bare', description: 'Root type is not object.', inputSchema }];
+    const dataDir = tempDir(t, 'solaris-mcp-');
+    assert.throws(() => assemble(dataDir, new ScriptedProtocol([]), ['mcp_bare'], { mcpSources: [source] }), (error: unknown) => {
+      assert.ok(error instanceof ServiceError);
+      assert.equal(error.code, 'invalid-channel');
+      assert.deepEqual(error.details?.unsupported, ['$.type']);
+      return true;
+    });
+    assert.equal(jsonlFiles(dataDir).length, 0);
+  }
+});
+
 test('reserved names and duplicate registrations refuse assembly', async t => {
   const reserved = new McpServer();
   t.after(() => reserved.stop());

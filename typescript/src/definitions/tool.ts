@@ -80,7 +80,7 @@ export function defineTool<Args, Result>(input: ToolInput<Args, Result>): ToolDe
   if (RESERVED_TOOL_NAMES.includes(raw.name)) throw new ServiceError('reserved-tool-name');
   if (typeof raw.description !== 'string' || !raw.description) throw new ServiceError('invalid-tool');
   if (!isJsonObject(raw.parameters)) throw new ServiceError('invalid-tool');
-  if (raw.parameters.type !== undefined && raw.parameters.type !== 'object') throw new ServiceError('invalid-tool');
+  if (raw.parameters.type !== 'object') throw new ServiceError('invalid-tool');
   if (raw.parse !== undefined && typeof raw.parse !== 'function') throw new ServiceError('invalid-tool');
   if (typeof raw.execute !== 'function') throw new ServiceError('invalid-tool');
   if (raw.toModel !== undefined && typeof raw.toModel !== 'function') throw new ServiceError('invalid-tool');
