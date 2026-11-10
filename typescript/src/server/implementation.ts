@@ -3,11 +3,13 @@
     The availableHash is computed once at assembly from exactly the parts of
     one channel's resolved deployment that execute and recover the sessions
     bound to it — its instructions, the resolved catalog model identity, the
-    declared user-tool names, the declared limits and sampling, each
+    declared user-tool names (sorted, duplicates collapsed; not the registry
+    face a refresh installs), the declared limits and sampling, each
     workflow/loop configuration, the delegation targets and the loop
     interval. Everything else (serve-side transport declarations of
-    providers, other channels' surfaces, credential values, callbacks) stays
-    out, so an unrelated channel or assembly change can never make a session
+    providers, other channels' surfaces, credential values, callbacks, and
+    the MCP list a refresh replaces) stays out, so an unrelated channel,
+    assembly change, or tool-list refresh can never make a session
     incompatible.
 
     The descriptor is plain JSON and hashes through canonical serialization
@@ -44,19 +46,33 @@ function recoveryLimits(limits: Limits): Record<string, number> {
   return declared;
 }
 
-/** One workflow/loop configuration's execution-relevant declaration. */
+/** Declared tool names in canonical order.
+
+    The hash is the deployment declaration, not the registry intersection a
+    refresh computes. Declaration order does not matter, and a repeated name
+    collapses, so two spellings of the same list hash the same. */
+function declaredToolNames(names: readonly string[]): string[] {
+  return [...new Set(names)].sort();
+}
+
+/** One workflow/loop configuration's execution-relevant declaration.
+
+    Tool names are `configuration.tools`, the same helper interactive uses
+    for `channel.tools`. Delegation targets share this descriptor. The
+    resolved `binding.tools` face stays out: an MCP refresh may drop or add
+    names there without moving the hash. */
 function configurationDescriptor(binding: WorkflowBinding): Record<string, unknown> {
   const { configuration } = binding;
   return {
     instructions: configuration.instructions,
     model: configuration.model,
     sampling: { ...configuration.sampling },
-    tools: [...binding.tools].map(tool => tool.name).sort(),
+    tools: declaredToolNames(configuration.tools),
     end: configuration.end ?? null,
   };
 }
 
-/** The delegation targets' resolved conversations and recursion bounds. */
+/** The delegation targets' declared conversations and recursion bounds. */
 function delegationDescriptor(delegation: DelegationBinding | undefined): Record<string, unknown> | null {
   if (delegation === undefined) return null;
   const targets: Record<string, unknown> = {};
@@ -66,17 +82,20 @@ function delegationDescriptor(delegation: DelegationBinding | undefined): Record
 
 /** The declared execution surface of one channel, as canonical JSON data.
 
-    `provider`/`model` are the channel-level resolved bindings;
-    `configurations` and `delegation` carry their per-configuration resolved
-    faces. Generation and loop channels carry no user tools; workflow and
-    loop declare none at channel level. */
+    `provider`/`model` are the channel-level resolved catalog bindings.
+    Tool names are the declaration: interactive `channel.tools`, each
+    configuration's `tools`, and each delegation target's `tools`, all
+    through `declaredToolNames`. Generation and loop channels carry no user
+    tools at channel level. The optional sixth argument is the refresh-time
+    registry intersection; it does not enter the descriptor, so an MCP list
+    change cannot move `availableHash`. */
 export function implementationDescriptor(
   channel: Channel,
   provider: Provider,
   model: ProviderModel,
   configurations: ReadonlyMap<string, WorkflowBinding>,
   delegation: DelegationBinding | undefined,
-  resolvedInteractiveTools?: readonly string[],
+  _resolvedInteractiveTools?: readonly string[],
 ): Record<string, unknown> {
   if (channel.kind === 'generation' || channel.kind === 'interactive') {
     const descriptor: Record<string, unknown> = {
@@ -87,10 +106,7 @@ export function implementationDescriptor(
       limits: recoveryLimits(channel.limits),
     };
     if (channel.kind === 'interactive') {
-      // Assembly hashes the declared names (every one resolved). A refresh
-      // passes the names still in the registry: a dropped name moves the
-      // hash, a schema-only change does not.
-      descriptor.tools = [...(resolvedInteractiveTools ?? channel.tools)].sort();
+      descriptor.tools = declaredToolNames(channel.tools);
       descriptor.delegation = delegationDescriptor(delegation);
     }
     return descriptor;

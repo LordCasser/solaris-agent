@@ -22,7 +22,14 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 
-import { createAgentServer, defineGenerationChannel, defineInteractiveChannel, defineLoopChannel, defineWorkflowChannel, ServiceError } from '../src/index.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+
+import { createAgentServer, defineGenerationChannel, defineInteractiveChannel, defineLoopChannel, defineMcpTools, defineTool, defineWorkflowChannel, ServiceError } from '../src/index.js';
+import { mcpRuntime } from '../src/core/tool/mcp.js';
+import type { McpDeclaredSource } from '../src/core/tool/mcp.js';
 import type { Channel } from '../src/definitions/channel.js';
 import type { ProviderProtocol } from '../src/llm/types.js';
 import type { AgentServer } from '../src/server/agentServer.js';
@@ -458,4 +465,153 @@ test('rebind is idempotent on repeat, works cold, and persists across restarts',
   assert.equal(implementation.boundHash, available);
   assert.equal(bindingVersions(reopened).length, 2);
   await server.close();
+});
+
+/** In-process MCP server: only the listed names matter to the hash. */
+class ListedMcp {
+  tools: Record<string, { description: string; schema: Record<string, unknown> }>;
+  private readonly tasks: Promise<void>[] = [];
+
+  constructor(names: readonly string[]) {
+    this.tools = {};
+    for (const name of names) this.tools[name] = { description: name, schema: { type: 'object' } };
+  }
+
+  serve(transport: Transport): void {
+    const server = new Server({ name: 'in-process', version: '0.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, () => ({
+      tools: Object.entries(this.tools).map(([name, tool]) => ({
+        name,
+        description: tool.description,
+        inputSchema: tool.schema,
+      })),
+    }));
+    this.tasks.push(server.connect(transport));
+  }
+
+  async stop(): Promise<void> {
+    await Promise.allSettled(this.tasks);
+  }
+}
+
+function installMcp(t: TestContext, listed: ListedMcp): void {
+  const original = mcpRuntime.stdioTransport;
+  mcpRuntime.stdioTransport = async (_source: McpDeclaredSource) => {
+    const [client, remote] = InMemoryTransport.createLinkedPair();
+    listed.serve(remote);
+    return client;
+  };
+  t.after(() => {
+    mcpRuntime.stdioTransport = original;
+  });
+}
+
+const END_SCHEMA = { type: 'object' };
+
+function probeTool(name: string) {
+  return defineTool({ name, description: `Probe ${name}.`, parameters: { type: 'object' }, execute: () => ({}) });
+}
+
+test('mcp refresh does not move availableHash and an idle session stays compatible', async t => {
+  const listed = new ListedMcp(['greet', 'farewell']);
+  t.after(() => listed.stop());
+  installMcp(t, listed);
+  const source = defineMcpTools({ command: ['python', '-m', 'mcp_demo'] });
+  t.after(() => source.connection?.close());
+  await source.connect();
+  const delegation = {
+    maxGeneration: 1,
+    maxChildren: 1,
+    targets: { child: { model: 'prov/text', instructions: 'Child.', tools: ['mcp_farewell'], end: END_SCHEMA } },
+  };
+  const interactive = defineInteractiveChannel({
+    name: 'chat',
+    version: '1',
+    model: 'prov/text',
+    instructions: 'Chat.',
+    tools: ['mcp_greet', 'mcp_farewell'],
+    delegation,
+  });
+  const workflow = defineWorkflowChannel({
+    name: 'flow',
+    version: '1',
+    execute: { configurations: { main: { model: 'prov/text', instructions: 'Investigate.', tools: ['mcp_greet', 'mcp_farewell'], end: END_SCHEMA } } },
+    initial: () => ({}),
+    advance: () => {},
+    delegation,
+  });
+  const dataDir = tempDir(t);
+  const server = createAgentServer({
+    dataDir,
+    channels: [interactive, workflow],
+    providers: [PROVIDER],
+    mcpSources: [source],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: new FakeProtocol(),
+  });
+  t.after(async () => {
+    await server.close();
+  });
+  const chat = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
+  const flow = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
+  const chatHash = chat.view().implementation!.availableHash;
+  const flowHash = flow.view().implementation!.availableHash;
+  delete listed.tools.farewell;
+  listed.tools.extra = { description: 'extra', schema: { type: 'object', properties: { n: { type: 'number' } } } };
+  const removed = await server.refreshMcpTools(source);
+  assert.deepEqual(removed, { added: ['mcp_extra'], removed: ['mcp_farewell'] });
+  assert.equal(chat.view().implementation!.availableHash, chatHash);
+  assert.equal(flow.view().implementation!.availableHash, flowHash);
+  assert.ok(chat.view().implementation!.compatible);
+  assert.ok(flow.view().implementation!.compatible);
+  assert.equal(chat.recover(), false);
+  assert.equal(flow.recover(), false);
+  listed.tools.farewell = { description: 'farewell', schema: { type: 'object' } };
+  delete listed.tools.extra;
+  const added = await server.refreshMcpTools(source);
+  assert.deepEqual(added, { added: ['mcp_farewell'], removed: ['mcp_extra'] });
+  assert.equal(chat.view().implementation!.availableHash, chatHash);
+  assert.equal(flow.view().implementation!.availableHash, flowHash);
+  assert.ok(chat.view().implementation!.compatible);
+  assert.equal(chat.recover(), false);
+});
+
+async function hashOf(t: TestContext, channels: readonly Channel[], registeredTools: ReturnType<typeof defineTool>[]): Promise<string> {
+  const server = createAgentServer({
+    dataDir: tempDir(t),
+    channels,
+    providers: [PROVIDER],
+    registeredTools,
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: new FakeProtocol(),
+  });
+  try {
+    const session = server.createSession({ channel: channels[0].name, sessionId: randomUUID(), principal: PRINCIPAL });
+    return session.view().implementation!.availableHash;
+  } finally {
+    await server.close();
+  }
+}
+
+test('changing the declared tool list moves availableHash; order and duplicates do not', async t => {
+  const registered = [probeTool('alpha'), probeTool('beta')];
+  const chat = (names: readonly string[]) => defineInteractiveChannel({
+    name: 'chat', version: '1', model: 'prov/text', instructions: 'Chat.', tools: [...names],
+  });
+  const base = await hashOf(t, [chat(['beta', 'alpha'])], registered);
+  assert.equal(await hashOf(t, [chat(['alpha', 'beta'])], registered), base);
+  assert.equal(await hashOf(t, [chat(['alpha', 'alpha', 'beta'])], registered), base);
+  assert.notEqual(await hashOf(t, [chat(['alpha'])], registered), base);
+  const flow = (names: readonly string[]) => defineWorkflowChannel({
+    name: 'flow',
+    version: '1',
+    execute: { configurations: { main: { model: 'prov/text', instructions: 'Investigate.', tools: [...names], end: END_SCHEMA } } },
+    initial: () => ({}),
+    advance: () => {},
+  });
+  const configured = await hashOf(t, [flow(['beta', 'alpha'])], registered);
+  assert.equal(await hashOf(t, [flow(['alpha', 'beta'])], registered), configured);
+  assert.notEqual(await hashOf(t, [flow(['alpha'])], registered), configured);
 });
