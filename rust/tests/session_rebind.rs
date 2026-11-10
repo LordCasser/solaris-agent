@@ -301,6 +301,7 @@ fn channels_declaring(tools: &[&str]) -> Vec<solaris_agent::Channel> {
         .unwrap()
         .into(),
         define_workflow_channel(WorkflowChannel {
+            configuration: None,
             name: "flow".into(),
             version: "1".into(),
             configurations: vec![named_configuration("main", tools)],
@@ -316,6 +317,7 @@ fn channels_declaring(tools: &[&str]) -> Vec<solaris_agent::Channel> {
         .unwrap()
         .into(),
         define_loop_channel(LoopChannel {
+            configuration: None,
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 3_600_000,
@@ -902,6 +904,7 @@ async fn rebind_only_interactive_other_kinds_unsupported() {
             .unwrap()
             .into(),
         define_workflow_channel(WorkflowChannel {
+            configuration: None,
             name: "flow".into(),
             version: "1".into(),
             configurations: vec![configuration.clone()],
@@ -917,6 +920,7 @@ async fn rebind_only_interactive_other_kinds_unsupported() {
         .unwrap()
         .into(),
         define_loop_channel(LoopChannel {
+            configuration: None,
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 3_600_000,
@@ -1212,5 +1216,139 @@ async fn declared_tool_names_move_the_hash_order_does_not() {
             ("implementation-incompatible", 409)
         );
     }
+    server.close().await;
+}
+
+// ---- 重绑清空显式配置层(D2) ----------------------------------------------
+
+/// 声明了公开配置面的 interactive channel:显式层因此可以写入。
+fn declared_chat(instructions: &str) -> InteractiveChannel {
+    InteractiveChannel {
+        configuration: Some(json!({"conversations": {"main": {
+            "instructions": {"review": {"label": "Review", "value": "PRIVATE"}},
+            "model": ["prov/text"],
+            "maxOutputTokens": {"min": 1, "max": 128},
+        }}})),
+        max_output_tokens: Some(128),
+        ..chat_channel(instructions)
+    }
+}
+
+/// 重绑成功时把显式层清空为 `{}`(回到创建快照的宿主默认),且不移动分支头。
+#[tokio::test]
+async fn rebind_clears_the_explicit_layer() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let (_, authorize) = policy();
+    let server = make_server_with(
+        data_dir.path(),
+        vec![
+            define_interactive_channel(declared_chat("Chat briefly."))
+                .unwrap()
+                .into(),
+        ],
+        Arc::new(FakeProtocol::new()),
+        Arc::clone(&authorize),
+    );
+    let sid = Uuid::new_v4().to_string();
+    let session = server
+        .create_session("chat", &sid, principal(), None)
+        .await
+        .unwrap();
+    let defaults = session.configuration().unwrap()["values"].clone();
+    let branch_id = session.configuration().unwrap()["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session
+        .configure(
+            &json!({"conversations": {"main": {
+                "model": "prov/text", "maxOutputTokens": 32,
+            }}}),
+            Some(&branch_id),
+        )
+        .unwrap();
+    assert_eq!(
+        session.configuration().unwrap()["values"]["conversations"]["main"]["maxOutputTokens"],
+        32
+    );
+    server.close().await;
+
+    // 换部署:声明漂移,但创建快照与已保存的显式层都还在。
+    let server = make_server_with(
+        data_dir.path(),
+        vec![
+            define_interactive_channel(declared_chat("Chat v2."))
+                .unwrap()
+                .into(),
+        ],
+        Arc::new(FakeProtocol::new()),
+        authorize,
+    );
+    let session = server
+        .open_session("chat", &sid, principal())
+        .await
+        .unwrap();
+    assert_eq!(
+        session.view().unwrap()["implementation"]["compatible"],
+        json!(false)
+    );
+    assert_eq!(
+        session.configuration().unwrap()["values"]["conversations"]["main"]["maxOutputTokens"],
+        32
+    );
+    let head = session.view().unwrap()["branch"].clone();
+    let available = session.view().unwrap()["implementation"]["availableHash"].clone();
+    server
+        .rebind_session("chat", &sid, &head, available.as_str().unwrap())
+        .unwrap();
+    assert_eq!(session.view().unwrap()["branch"], head);
+    assert_eq!(session.configuration().unwrap()["values"], defaults);
+    let records: std::collections::BTreeMap<String, Value> =
+        journal_lines(data_dir.path(), &sid, "chat")
+            .iter()
+            .flat_map(|line| line["changes"].as_array().cloned().unwrap_or_default())
+            .filter_map(|change| Some((change["id"].as_str()?.to_owned(), change["value"].clone())))
+            .collect();
+    assert_eq!(records["configuration"], json!({}));
+    assert_eq!(records[&format!("configuration:{branch_id}")], json!({}));
+    let batch = journal_lines(data_dir.path(), &sid, "chat")
+        .last()
+        .cloned()
+        .unwrap();
+    let changes = batch["changes"].as_array().cloned().unwrap_or_default();
+    let ids: Vec<&str> = changes
+        .iter()
+        .filter_map(|change| change["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"binding") && ids.contains(&"configuration"));
+    let stored = |id: &str| {
+        changes
+            .iter()
+            .find(|change| change["id"].as_str() == Some(id))
+            .map(|change| change["value"].clone())
+            .unwrap()
+    };
+    assert_eq!(stored("configuration"), json!({}));
+    assert!(stored("binding").get("values").is_none());
+
+    // 清空不是节点:下一次业务提交把 `{}` 抄进同批,之后从该节点分叉的分支
+    // 才继承这次清空,而不是祖先节点上的旧选择。
+    let handle = session.submit("after", "hello").unwrap();
+    assert_eq!(handle.wait().await["status"], "completed");
+    let carried = journal_lines(data_dir.path(), &sid, "chat")
+        .into_iter()
+        .find(|line| {
+            line["changes"]
+                .as_array()
+                .is_some_and(|changes| changes.iter().any(|change| change["id"] == "input:after"))
+        })
+        .expect("the admission batch");
+    let carried_configuration = carried["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|change| change["id"] == "configuration")
+        .map(|change| change["value"].clone());
+    assert_eq!(carried_configuration, Some(json!({})));
     server.close().await;
 }

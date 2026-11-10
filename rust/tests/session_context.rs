@@ -179,6 +179,7 @@ fn channel(kind: &str, executable: bool) -> Channel {
         }
         .into(),
         "loop" => LoopChannel {
+            configuration: None,
             name: "loop".into(),
             version: "1".into(),
             interval_ms: 60000,
@@ -195,6 +196,7 @@ fn channel(kind: &str, executable: bool) -> Channel {
         }
         .into(),
         _ => WorkflowChannel {
+            configuration: None,
             name: kind.into(),
             version: "1".into(),
             configurations: vec![config(executable)],

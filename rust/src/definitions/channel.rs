@@ -1,5 +1,7 @@
 //! 四类 channel 声明的统一值:装配与服务按 kind 分派输入语义。
 
+use serde_json::Value;
+
 use super::generation_channel::{GenerationChannel, ReadOutput, define_generation_channel};
 use super::interactive_channel::{InteractiveChannel, define_interactive_channel};
 use super::loop_channel::LoopChannel;
@@ -101,6 +103,19 @@ impl Channel {
             Self::Workflow(channel) => channel.delegation(),
             Self::Loop(channel) => channel.delegation.as_ref(),
             Self::Generation(_) => None,
+        }
+    }
+
+    /// 公开配置面快照 `{options, values}`;未声明配置的 channel 没有。
+    ///
+    /// 快照在 `define_*_channel` 冻结时定形(私有指令正文与 knowledge 目录已
+    /// 被剔除),创建 session 时原样写进初始化记录;之后读取不再看当前 channel。
+    pub fn configuration(&self) -> Option<&Value> {
+        match self {
+            Self::Generation(channel) => channel.configuration.as_ref(),
+            Self::Interactive(channel) => channel.configuration.as_ref(),
+            Self::Workflow(channel) => channel.configuration.as_ref(),
+            Self::Loop(channel) => channel.configuration.as_ref(),
         }
     }
 
@@ -292,6 +307,7 @@ mod tests {
 
     fn workflow() -> Channel {
         Channel::Workflow(WorkflowChannel {
+            configuration: None,
             name: "flow".into(),
             version: "1".into(),
             configurations: vec![configuration("probe")],
@@ -308,6 +324,7 @@ mod tests {
 
     fn looped() -> Channel {
         Channel::Loop(LoopChannel {
+            configuration: None,
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 60_000,
@@ -388,12 +405,14 @@ mod tests {
         assert!(looped.workflow().is_none());
         // 声明了委派的 loop:统一访问器与流程投影都读得到同一份声明。
         let declared = Channel::Loop(LoopChannel {
+            configuration: None,
             delegation: Some(crate::definitions::Delegation {
                 max_generation: 2,
                 max_children: 4,
                 targets: Vec::new(),
             }),
             ..LoopChannel {
+                configuration: None,
                 name: "tick".into(),
                 version: "1".into(),
                 interval_ms: 60_000,

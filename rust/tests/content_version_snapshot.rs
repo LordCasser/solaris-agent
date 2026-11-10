@@ -41,6 +41,7 @@ fn channels(version: &str) -> Vec<Channel> {
         }
         .into(),
         WorkflowChannel {
+            configuration: None,
             name: "flow".into(),
             version: version.into(),
             configurations: configurations.clone(),
@@ -55,6 +56,7 @@ fn channels(version: &str) -> Vec<Channel> {
         }
         .into(),
         LoopChannel {
+            configuration: None,
             name: "loop".into(),
             version: version.into(),
             configurations,

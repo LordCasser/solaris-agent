@@ -103,6 +103,7 @@ fn channel(kind: &str) -> Channel {
         .unwrap()
         .into(),
         "direct" | "investigation" => define_workflow_channel(WorkflowChannel {
+            configuration: None,
             name: "adopt".into(),
             version: "1".into(),
             configurations: vec![configuration()],
@@ -118,6 +119,7 @@ fn channel(kind: &str) -> Channel {
         .unwrap()
         .into(),
         "loop" => define_loop_channel(LoopChannel {
+            configuration: None,
             name: "adopt".into(),
             version: "1".into(),
             interval_ms: 3_600_000,

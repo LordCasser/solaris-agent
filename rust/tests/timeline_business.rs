@@ -126,6 +126,7 @@ fn chat(delegation: Option<Delegation>) -> Channel {
 
 fn flow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![WorkflowConfiguration {

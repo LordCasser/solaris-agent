@@ -1,5 +1,7 @@
 //! 公开 interactive channel 声明:主 conversation 配置与 followUp 队列上限。
 
+use serde_json::Value;
+
 use super::delegation::{Delegation, define_delegation};
 use super::generation_channel::valid_name;
 use super::provider::{SAFE_INTEGER, split_model, valid_max_concurrent_tools};
@@ -34,6 +36,11 @@ pub struct InteractiveChannel {
     pub tools: Option<Vec<String>>,
     /// 委派声明;`None` 表示本 channel 不暴露 conversation_* 系统工具。
     pub delegation: Option<Delegation>,
+    /// 公开配置面声明;`None` 表示本 channel 不开放配置。
+    ///
+    /// 装配时冻结成 `{options, values}` 快照(`None` 保持 `None`),随后写进
+    /// session 初始化记录;私有指令正文与目录不留在快照里。
+    pub configuration: Option<Value>,
 }
 
 impl InteractiveChannel {
@@ -43,7 +50,7 @@ impl InteractiveChannel {
 }
 
 /// 校验并冻结一份 interactive channel 声明。
-pub fn define_interactive_channel(channel: InteractiveChannel) -> Result<InteractiveChannel> {
+pub fn define_interactive_channel(mut channel: InteractiveChannel) -> Result<InteractiveChannel> {
     if !valid_name(&channel.name) {
         return Err(Error::new("invalid-channel-id", 400));
     }
@@ -65,6 +72,11 @@ pub fn define_interactive_channel(channel: InteractiveChannel) -> Result<Interac
     if let Some(delegation) = channel.delegation.clone() {
         define_delegation(delegation)?;
     }
+    let declaration = channel.configuration.take();
+    channel.configuration = super::configuration::freeze_surface(
+        &super::Channel::Interactive(channel.clone()),
+        declaration,
+    )?;
     Ok(channel)
 }
 

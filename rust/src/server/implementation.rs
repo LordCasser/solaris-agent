@@ -8,8 +8,10 @@
 //! 委派目标与 loop 间隔。工具名取部署声明:interactive 是 `channel.tools`,
 //! 配置与委派目标是各自的 `tools`;不取注册求交后的可调用面,因此 MCP 刷新
 //! 不能移动该标识。generation 与 loop 没有 channel 级用户工具。其余一切不入
-//! 哈希:provider 的传输声明(baseUrl/auth)、凭证、回调与其他 channel 的声明
-//! 面——无关 channel 或无关装配变化因此永远不可能把一个 session 判成不兼容
+//! 哈希:provider 的传输声明(baseUrl/auth)、凭证、回调、其他 channel 的声明
+//! 面,以及公开配置面 `configuration`——后者是创建时冻结给调用方做选择的公开
+//! 快照(D1),不改变执行或恢复语义,rebind 重置的也只是显式层而不是它。无关
+//! channel 或无关装配变化因此永远不可能把一个 session 判成不兼容
 //! (根合同「Session 实现依赖和显式重绑定」)。
 //!
 //! 序列化取 canonical JSON:`serde_json` 的对象键按字典序输出(紧凑、无空白),
@@ -244,6 +246,7 @@ mod tests {
     fn workflow_channel(name: &str) -> Channel {
         let (initial, advance) = callbacks();
         Channel::Workflow(WorkflowChannel {
+            configuration: None,
             name: name.into(),
             version: "1".into(),
             configurations: vec![configuration("main")],
@@ -261,6 +264,7 @@ mod tests {
     fn loop_channel() -> Channel {
         let (initial, advance) = callbacks();
         Channel::Loop(LoopChannel {
+            configuration: None,
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 3_600_000,

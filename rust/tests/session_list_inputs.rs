@@ -142,6 +142,7 @@ fn config() -> WorkflowConfiguration {
 }
 fn flow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "birth-v1".into(),
         configurations: vec![config()],
@@ -664,6 +665,7 @@ async fn loop_cursor_keeps_old_round_checkpoint_and_material_when_later_round_is
     });
     let channel = || {
         define_loop_channel(LoopChannel {
+            configuration: None,
             name: "tick".into(),
             version: "v1".into(),
             interval_ms: 60000,

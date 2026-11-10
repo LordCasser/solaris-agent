@@ -172,6 +172,7 @@ fn workflow_channel(initial_calls: Arc<AtomicUsize>) -> Channel {
         })
     });
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![WorkflowConfiguration {
@@ -267,6 +268,7 @@ async fn explicit_branch_target_is_unsupported_for_generation_and_loop() {
         })
     });
     let loop_channel = define_loop_channel(LoopChannel {
+        configuration: None,
         name: "loop".into(),
         version: "1".into(),
         interval_ms: 60_000,

@@ -178,6 +178,7 @@ fn delegating_chat_channel() -> Channel {
 
 fn flow_channel() -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![probe_configuration()],
@@ -208,6 +209,7 @@ fn generation_channel() -> Channel {
 
 fn loop_channel() -> Channel {
     define_loop_channel(LoopChannel {
+        configuration: None,
         name: "tick".into(),
         version: "1".into(),
         interval_ms: 3_600_000,

@@ -102,6 +102,7 @@ fn channel(advance: Advance, looping: bool, limited: bool) -> Channel {
     let ceiling = limited.then_some(1);
     if looping {
         define_loop_channel(LoopChannel {
+            configuration: None,
             name: "flow".into(),
             version: "1".into(),
             interval_ms: 3_600_000,
@@ -120,6 +121,7 @@ fn channel(advance: Advance, looping: bool, limited: bool) -> Channel {
         .into()
     } else {
         define_workflow_channel(WorkflowChannel {
+            configuration: None,
             name: "flow".into(),
             version: "1".into(),
             configurations,

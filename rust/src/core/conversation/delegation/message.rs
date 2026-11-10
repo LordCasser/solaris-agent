@@ -336,7 +336,7 @@ fn sampling_of(session: &Session, entry: &state::Entry) -> Result<ResolvedConfig
                     .ok_or_else(|| Error::new("corrupt-session", 503))?
             };
             return session
-                .configuration(&name)
+                .resolved_configuration(&name)
                 .ok_or_else(|| Error::new("corrupt-session", 503));
         }
         let model = session

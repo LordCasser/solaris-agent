@@ -26,6 +26,11 @@ pub struct GenerationChannel {
     /// 执行期限上限(毫秒,`limits.timeoutMs`);缺省不设期限。
     pub timeout_ms: Option<u64>,
     pub read_output: Option<ReadOutput>,
+    /// 公开配置面声明;`None` 表示本 channel 不开放配置。
+    ///
+    /// 装配时冻结成 `{options, values}` 快照(`None` 保持 `None`),随后写进
+    /// session 初始化记录;私有指令正文与目录不留在快照里。
+    pub configuration: Option<Value>,
 }
 
 impl GenerationChannel {
@@ -43,12 +48,13 @@ impl std::fmt::Debug for GenerationChannel {
             .field("max_output_tokens", &self.max_output_tokens)
             .field("timeout_ms", &self.timeout_ms)
             .field("read_output", &self.read_output.is_some())
+            .field("configuration", &self.configuration)
             .finish()
     }
 }
 
 /// 校验并冻结一份 generation channel 声明。
-pub fn define_generation_channel(channel: GenerationChannel) -> Result<GenerationChannel> {
+pub fn define_generation_channel(mut channel: GenerationChannel) -> Result<GenerationChannel> {
     if !valid_name(&channel.name) {
         return Err(Error::new("invalid-channel-id", 400));
     }
@@ -65,6 +71,11 @@ pub fn define_generation_channel(channel: GenerationChannel) -> Result<Generatio
     {
         return Err(Error::new("invalid-limits", 400));
     }
+    let declaration = channel.configuration.take();
+    channel.configuration = super::configuration::freeze_surface(
+        &super::Channel::Generation(channel.clone()),
+        declaration,
+    )?;
     Ok(channel)
 }
 

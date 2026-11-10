@@ -238,6 +238,7 @@ fn tick_with(
     configuration: WorkflowConfiguration,
 ) -> Channel {
     define_loop_channel(LoopChannel {
+        configuration: None,
         name: "tick".into(),
         version: "1".into(),
         interval_ms: HOUR_MS as u64,

@@ -190,6 +190,7 @@ fn chat(child: bool, executable: bool) -> Channel {
 }
 fn flow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![config("probe", "Root lane")],
@@ -1408,6 +1409,7 @@ async fn scheduled_loop_old_round_values_keep_their_original_scope() {
     });
     let channel = || {
         define_loop_channel(LoopChannel {
+            configuration: None,
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 60000,

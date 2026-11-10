@@ -1575,6 +1575,7 @@ mod ask_compaction_sources {
         let configurations = vec![configuration("probe", PARENT)];
         if looped {
             define_loop_channel(LoopChannel {
+                configuration: None,
                 name: "probe".into(),
                 version: "1".into(),
                 interval_ms: 3_600_000,
@@ -1593,6 +1594,7 @@ mod ask_compaction_sources {
             .into()
         } else {
             define_workflow_channel(WorkflowChannel {
+                configuration: None,
                 name: "probe".into(),
                 version: "1".into(),
                 configurations,

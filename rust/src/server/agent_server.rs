@@ -701,6 +701,11 @@ impl AgentServer {
         if let Some(metadata) = metadata {
             session_snapshot["metadata"] = clone(&metadata);
         }
+        // 声明投影与宿主默认值在创建时冻结。未声明则不写该字段,旧日志因此
+        // 读成空配置面,而不回落到当前 channel。
+        if let Some(surface) = binding.channel.configuration() {
+            session_snapshot[crate::definitions::SNAPSHOT_FIELD] = clone(surface);
+        }
         let mut changes = vec![json!({
             "id": "session",
             "value": session_snapshot,

@@ -251,6 +251,7 @@ fn channel(kind: &str, executable: bool, policy: &Arc<Policy>) -> Channel {
         }
         .into(),
         "loop" => LoopChannel {
+            configuration: None,
             name: kind.into(),
             version: "1".into(),
             interval_ms: 3_600_000,
@@ -267,6 +268,7 @@ fn channel(kind: &str, executable: bool, policy: &Arc<Policy>) -> Channel {
         }
         .into(),
         _ => WorkflowChannel {
+            configuration: None,
             name: kind.into(),
             version: "1".into(),
             configurations: vec![{

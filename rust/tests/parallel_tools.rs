@@ -1547,6 +1547,7 @@ fn flow_channel(looped: bool) -> Channel {
     }];
     if looped {
         define_loop_channel(LoopChannel {
+            configuration: None,
             name: "chat".into(),
             version: "1".into(),
             interval_ms: 60_000,
@@ -1565,6 +1566,7 @@ fn flow_channel(looped: bool) -> Channel {
         .into()
     } else {
         define_workflow_channel(WorkflowChannel {
+            configuration: None,
             name: "chat".into(),
             version: "1".into(),
             configurations,

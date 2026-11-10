@@ -129,6 +129,7 @@ fn chat() -> Channel {
 }
 fn flow(advance: Advance, delegation: bool) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![configuration("probe", "Root")],
@@ -646,6 +647,7 @@ async fn loop_rounds_with_the_same_local_investigation_name_remain_separate() {
         vec![step(measured(end(), 2, 1)), step(measured(end(), 5, 1))],
     )]);
     let channel = define_loop_channel(LoopChannel {
+        configuration: None,
         name: "tick".into(),
         version: "1".into(),
         interval_ms: 60_000,

@@ -2,9 +2,11 @@
 //!
 //! 纯声明层,不依赖执行器:这里只做构造期校验与冻结,文件 I/O、模型请求
 //! 和 session 状态归各自所有者。已实现 generation、interactive、workflow、
-//! loop 四种 channel 和宿主工具声明。
+//! loop 四种 channel、宿主工具声明,以及 channel 的可选公开配置面(声明
+//! 冻结与显式层校验/投影在 [configuration](configuration.rs))。
 
 mod channel;
+pub(crate) mod configuration;
 mod delegation;
 mod generation_channel;
 mod interactive_channel;
@@ -16,6 +18,9 @@ mod workflow_channel;
 
 pub use channel::Channel;
 pub(crate) use channel::define_channel;
+pub(crate) use configuration::{
+    EXPLICIT_KEY, SNAPSHOT_FIELD, accept_explicit, branch_explicit_id, project_values,
+};
 pub use delegation::{Delegation, define_delegation};
 pub use generation_channel::{GenerationChannel, ReadOutput, define_generation_channel};
 pub use interactive_channel::{InteractiveChannel, define_interactive_channel};

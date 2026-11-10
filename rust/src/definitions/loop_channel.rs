@@ -13,6 +13,8 @@
 //! join 闸门、停止/失败/恢复的子树级联收束),运行链就是 loop 轮经过的同一
 //! 条 workflow 执行路径,不另起一套。
 
+use serde_json::Value;
+
 use super::delegation::{Delegation, define_delegation};
 use super::generation_channel::valid_name;
 use super::provider::{SAFE_INTEGER, valid_max_concurrent_tools};
@@ -47,6 +49,11 @@ pub struct LoopChannel {
     /// 委派声明;与 workflow/interactive 的 `delegation` 同形、同一套校验规则。
     /// 声明后每轮调查是该树第 0 代父级(见模块头)。
     pub delegation: Option<Delegation>,
+    /// 公开配置面声明;`None` 表示本 channel 不开放配置。
+    ///
+    /// 装配时冻结成 `{options, values}` 快照(`None` 保持 `None`),随后写进
+    /// session 初始化记录;私有指令正文与目录不留在快照里。
+    pub configuration: Option<Value>,
 }
 
 impl LoopChannel {
@@ -84,6 +91,7 @@ impl LoopChannel {
             advance: self.advance.clone(),
             read_output: self.read_output.clone(),
             delegation: self.delegation.clone(),
+            configuration: self.configuration.clone(),
         }
     }
 }
@@ -100,12 +108,13 @@ impl std::fmt::Debug for LoopChannel {
             .field("delegation", &self.delegation)
             .field("progress", &self.progress.is_some())
             .field("read_output", &self.read_output.is_some())
+            .field("configuration", &self.configuration)
             .finish_non_exhaustive()
     }
 }
 
 /// 校验并冻结一份 loop channel 声明。
-pub fn define_loop_channel(channel: LoopChannel) -> Result<LoopChannel> {
+pub fn define_loop_channel(mut channel: LoopChannel) -> Result<LoopChannel> {
     if !valid_name(&channel.name) {
         return Err(Error::new("invalid-channel-id", 400));
     }
@@ -130,6 +139,9 @@ pub fn define_loop_channel(channel: LoopChannel) -> Result<LoopChannel> {
     {
         return Err(Error::new("invalid-limits", 400));
     }
+    let declaration = channel.configuration.take();
+    channel.configuration =
+        super::configuration::freeze_surface(&super::Channel::Loop(channel.clone()), declaration)?;
     Ok(channel)
 }
 
@@ -165,6 +177,7 @@ mod tests {
 
     fn channel(configurations: Vec<WorkflowConfiguration>) -> LoopChannel {
         LoopChannel {
+            configuration: None,
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 3_600_000,
@@ -190,6 +203,7 @@ mod tests {
         let good = channel(vec![configuration("probe")]);
         assert_eq!(
             error(LoopChannel {
+                configuration: None,
                 interval_ms: 0,
                 ..good.clone()
             }),
@@ -197,6 +211,7 @@ mod tests {
         );
         assert_eq!(
             error(LoopChannel {
+                configuration: None,
                 interval_ms: SAFE + 1,
                 ..good
             }),
@@ -211,6 +226,7 @@ mod tests {
         assert_eq!(error(channel(Vec::new())), "invalid-channel");
         assert_eq!(
             error(LoopChannel {
+                configuration: None,
                 version: String::new(),
                 ..channel(vec![configuration("probe")])
             }),
@@ -218,6 +234,7 @@ mod tests {
         );
         assert_eq!(
             error(LoopChannel {
+                configuration: None,
                 name: "-tick".into(),
                 ..channel(vec![configuration("probe")])
             }),
@@ -246,6 +263,7 @@ mod tests {
         let good = channel(vec![configuration("probe")]);
         assert_eq!(
             error(LoopChannel {
+                configuration: None,
                 timeout_ms: Some(0),
                 ..good.clone()
             }),
@@ -253,6 +271,7 @@ mod tests {
         );
         assert_eq!(
             error(LoopChannel {
+                configuration: None,
                 max_model_calls: Some(0),
                 ..good.clone()
             }),
@@ -260,6 +279,7 @@ mod tests {
         );
         assert_eq!(
             error(LoopChannel {
+                configuration: None,
                 max_tool_calls: Some(0),
                 ..good
             }),
@@ -272,6 +292,7 @@ mod tests {
         let read_output: ValidateOutput =
             Arc::new(|output: &Value, _state: &Value| Ok(output.clone()));
         let defined = define_loop_channel(LoopChannel {
+            configuration: None,
             timeout_ms: Some(120_000),
             max_model_calls: Some(3),
             max_tool_calls: Some(9),
@@ -319,6 +340,7 @@ mod tests {
 
         // 上限非法:与 workflow 同码 `invalid-delegation`。
         let bad_bounds = LoopChannel {
+            configuration: None,
             delegation: Some(Delegation {
                 max_children: 0,
                 ..Delegation::default()
@@ -331,6 +353,7 @@ mod tests {
         );
         // 目标缺 `end` schema 与名字非法同样是 `invalid-delegation`(同一份规则)。
         let no_end = LoopChannel {
+            configuration: None,
             delegation: Some(Delegation {
                 targets: vec![WorkflowConfiguration {
                     end: None,
@@ -345,6 +368,7 @@ mod tests {
             "invalid-delegation"
         );
         let bad_name = LoopChannel {
+            configuration: None,
             delegation: Some(Delegation {
                 max_children: 1,
                 targets: vec![target("bad name")],
@@ -359,6 +383,7 @@ mod tests {
 
         // 合法声明被保存,`as_workflow` 投影带着同一份声明。
         let defined = define_loop_channel(LoopChannel {
+            configuration: None,
             delegation: Some(Delegation {
                 max_generation: 2,
                 max_children: 4,

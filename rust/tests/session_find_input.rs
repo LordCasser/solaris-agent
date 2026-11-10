@@ -173,6 +173,7 @@ fn chat(executable: bool) -> Channel {
 }
 fn flow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "original-v1".into(),
         configurations: vec![config()],
@@ -711,6 +712,7 @@ async fn loop_old_round_uses_last_original_checkpoint_and_excludes_next_round_ma
     });
     let channel = || {
         define_loop_channel(LoopChannel {
+            configuration: None,
             name: "tick".into(),
             version: "original-v1".into(),
             interval_ms: 60000,

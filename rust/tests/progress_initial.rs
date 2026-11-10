@@ -134,6 +134,7 @@ impl Protocol for Probe {
 
 fn channel(probe: &Arc<Probe>, looped: bool, declared: bool, advance: Advance) -> Channel {
     let flow = WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![WorkflowConfiguration {
@@ -153,6 +154,7 @@ fn channel(probe: &Arc<Probe>, looped: bool, declared: bool, advance: Advance) -
     };
     if looped {
         LoopChannel {
+            configuration: None,
             name: flow.name,
             version: flow.version,
             interval_ms: INTERVAL as u64,

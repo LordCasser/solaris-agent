@@ -651,6 +651,7 @@ fn other_channels() -> Vec<Channel> {
         .unwrap()
         .into(),
         define_workflow_channel(WorkflowChannel {
+            configuration: None,
             name: "flow".into(),
             version: "1".into(),
             configurations: vec![configuration.clone()],
@@ -666,6 +667,7 @@ fn other_channels() -> Vec<Channel> {
         .unwrap()
         .into(),
         define_loop_channel(LoopChannel {
+            configuration: None,
             name: "loop".into(),
             version: "1".into(),
             interval_ms: 3_600_000,

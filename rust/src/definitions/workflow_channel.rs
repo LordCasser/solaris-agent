@@ -75,6 +75,11 @@ pub struct WorkflowChannel {
     pub read_output: Option<ValidateOutput>,
     /// 委派声明;与 interactive 的 `delegation` 同形、同一套校验规则。
     pub delegation: Option<Delegation>,
+    /// 公开配置面声明;`None` 表示本 channel 不开放配置。
+    ///
+    /// 装配时冻结成 `{options, values}` 快照(`None` 保持 `None`),随后写进
+    /// session 初始化记录;私有指令正文与目录不留在快照里。
+    pub configuration: Option<Value>,
 }
 
 impl WorkflowChannel {
@@ -105,12 +110,13 @@ impl std::fmt::Debug for WorkflowChannel {
             .field("delegation", &self.delegation)
             .field("progress", &self.progress.is_some())
             .field("read_output", &self.read_output.is_some())
+            .field("configuration", &self.configuration)
             .finish_non_exhaustive()
     }
 }
 
 /// 校验并冻结一份 workflow channel 声明。
-pub fn define_workflow_channel(channel: WorkflowChannel) -> Result<WorkflowChannel> {
+pub fn define_workflow_channel(mut channel: WorkflowChannel) -> Result<WorkflowChannel> {
     if !valid_name(&channel.name) {
         return Err(Error::new("invalid-channel-id", 400));
     }
@@ -131,6 +137,11 @@ pub fn define_workflow_channel(channel: WorkflowChannel) -> Result<WorkflowChann
         define_delegation(declared)?;
     }
     freeze_configurations(&channel.configurations)?;
+    let declaration = channel.configuration.take();
+    channel.configuration = super::configuration::freeze_surface(
+        &super::Channel::Workflow(channel.clone()),
+        declaration,
+    )?;
     Ok(channel)
 }
 
@@ -216,6 +227,7 @@ mod tests {
 
     fn channel(configurations: Vec<WorkflowConfiguration>) -> WorkflowChannel {
         WorkflowChannel {
+            configuration: None,
             name: "flow".into(),
             version: "1".into(),
             configurations,

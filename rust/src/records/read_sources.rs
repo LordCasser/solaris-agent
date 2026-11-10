@@ -129,6 +129,7 @@ mod tests {
             }
             .into(),
             WorkflowChannel {
+                configuration: None,
                 name: "flow".into(),
                 version: "1".into(),
                 configurations: vec![
@@ -146,6 +147,7 @@ mod tests {
             }
             .into(),
             LoopChannel {
+                configuration: None,
                 name: "loop".into(),
                 version: "1".into(),
                 interval_ms: 1000,

@@ -130,6 +130,7 @@ fn chat() -> Channel {
 }
 fn flow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![config("left", "Left"), config("right", "Right")],
@@ -970,6 +971,7 @@ async fn loop_only_shows_the_active_or_most_recent_admitted_round() {
         })
     });
     let channel = define_loop_channel(LoopChannel {
+        configuration: None,
         name: "tick".into(),
         version: "1".into(),
         interval_ms: 60_000,

@@ -13,6 +13,7 @@ mod activity;
 mod admission;
 mod branch;
 mod branch_view;
+mod configuration;
 mod context;
 mod continuation;
 mod driver;
@@ -69,14 +70,25 @@ pub(crate) fn require_authority(
     session_id: Option<&str>,
     principal: &serde_json::Value,
 ) -> crate::errors::Result<()> {
-    use crate::errors::Error;
     let access = serde_json::json!({
         "action": action,
         "channel": channel,
         "sessionId": session_id,
         "principal": principal,
     });
-    match authorize(&access) {
+    decide(authorize, &access)
+}
+
+/// 把已组好的访问描述交给宿主回调,映射成同一条三态合同。
+///
+/// 需要额外定位字段(如 `model`/`sources`/`tool`)的入口自己组装描述,再走
+/// 这一个裁决出口,避免三态映射在每一处被复制。
+pub(crate) fn decide(
+    authorize: &Authorize,
+    access: &serde_json::Value,
+) -> crate::errors::Result<()> {
+    use crate::errors::Error;
+    match authorize(access) {
         Decision::Allow => Ok(()),
         Decision::Deny => Err(Error::new("forbidden", 403)),
         Decision::Unknown => Err(Error::new("authorization-unavailable", 503)),
@@ -174,6 +186,7 @@ mod tests {
             ..Default::default()
         });
         let workflow = Channel::Workflow(WorkflowChannel {
+            configuration: None,
             name: "flow".into(),
             version: "1".into(),
             configurations: vec![configuration("probe")],
@@ -187,6 +200,7 @@ mod tests {
             delegation: None,
         });
         let looped = Channel::Loop(LoopChannel {
+            configuration: None,
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 60_000,

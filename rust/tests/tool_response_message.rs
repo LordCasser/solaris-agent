@@ -184,6 +184,7 @@ impl Fixture {
             }
             .into(),
             "flow" => WorkflowChannel {
+                configuration: None,
                 name: kind.into(),
                 version: "1".into(),
                 configurations: vec![self.configuration(false)],
@@ -198,6 +199,7 @@ impl Fixture {
             }
             .into(),
             "loop" => LoopChannel {
+                configuration: None,
                 name: kind.into(),
                 version: "1".into(),
                 interval_ms: 3_600_000,

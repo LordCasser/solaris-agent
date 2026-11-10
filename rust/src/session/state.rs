@@ -367,17 +367,20 @@ impl SessionState {
 
     /// point 意图只由首个 workflow 接纳、显式 save 或主 turn 终态边界给出。
     ///
-    /// 装饰保持原候选，再走同一个 raw 追加/成功通知边界。
+    /// 装饰保持原候选，再走同一个 raw 追加/成功通知边界。分支自己的显式配置层
+    /// 若与祖先链上生效的那一层不同(rebind 的清空不是节点),就抄进这一批,
+    /// 使之后从本节点分叉的分支继承它。
     pub(crate) fn append_with_point(
         &mut self,
         changes: &[Value],
         point_kind: Option<&str>,
     ) -> crate::errors::Result<u64> {
+        let carried = self.carry_explicit_layer(changes)?;
         let decorated = super::timeline_commit::decorate(
             self.kind,
             self.journal.records(),
             self.journal.seq() + 1,
-            changes,
+            &carried,
             point_kind,
         )?;
         self.commit(&decorated)

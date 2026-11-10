@@ -87,12 +87,14 @@ impl DelegationBinding {
 }
 
 /// 可被 MCP 刷新整体替换的注册面。
+///
+/// `pub(crate)` 只让同 crate 的配置视图按同一份绑定读模型目录,不是公开面。
 #[derive(Clone)]
-struct Registration {
-    tools: Vec<Arc<ToolDefinition>>,
-    configurations: Vec<ResolvedConfiguration>,
-    delegation: Option<DelegationBinding>,
-    available_hash: String,
+pub(crate) struct Registration {
+    pub(crate) tools: Vec<Arc<ToolDefinition>>,
+    pub(crate) configurations: Vec<ResolvedConfiguration>,
+    pub(crate) delegation: Option<DelegationBinding>,
+    pub(crate) available_hash: String,
 }
 
 /// 建立一个 session 所需的固定输入:channel 绑定、日志与宿主回调。
@@ -1045,12 +1047,15 @@ impl Session {
 
     /// 按名字解析一个 workflow 命名配置;未声明的名字是无效调用。
     pub(crate) fn workflow_configuration(&self, name: &str) -> Result<ResolvedConfiguration> {
-        self.configuration(name)
+        self.resolved_configuration(name)
             .ok_or_else(|| Error::new("invalid-workflow-call", 409))
     }
 
     /// 按名字复制一份 workflow 命名配置的绑定。
-    pub(crate) fn configuration(&self, name: &str) -> Option<ResolvedConfiguration> {
+    ///
+    /// 公开的 `configuration()` 是配置视图(D1),因此绑定解析用这个明确的名字,
+    /// 不给同一概念留两个入口。
+    pub(crate) fn resolved_configuration(&self, name: &str) -> Option<ResolvedConfiguration> {
         self.registration()
             .configurations
             .into_iter()
@@ -1238,7 +1243,7 @@ impl Session {
         };
     }
 
-    fn registration(&self) -> Registration {
+    pub(crate) fn registration(&self) -> Registration {
         self.registration
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1419,6 +1424,7 @@ mod checkpoint_progress_tests {
             data_dir: directory.path().into(),
             channels: vec![
                 WorkflowChannel {
+                    configuration: None,
                     name: "flow".into(),
                     version: "1".into(),
                     configurations: vec![WorkflowConfiguration {
@@ -1548,6 +1554,7 @@ mod response_adoption_fault_tests {
         });
         let channel: Channel = if direct {
             WorkflowChannel {
+                configuration: None,
                 name: "adopt".into(),
                 version: "1".into(),
                 configurations: vec![WorkflowConfiguration {
@@ -2016,6 +2023,7 @@ mod tool_activity_liveness_tests {
             })
         };
         let channel = define_workflow_channel(WorkflowChannel {
+            configuration: None,
             name: "chat".into(),
             version: "1".into(),
             max_concurrent_tools: Some(2),
@@ -2304,6 +2312,7 @@ mod investigation_budget_tests {
         journal.close();
         let journal = Journal::open(path).unwrap();
         let channel = define_loop_channel(LoopChannel {
+            configuration: None,
             name: "flow".into(),
             version: "1".into(),
             interval_ms: 3_600_000,

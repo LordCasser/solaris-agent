@@ -335,6 +335,7 @@ fn workflow(configurations: Vec<WorkflowConfiguration>, delegation: Option<Deleg
         })
     });
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations,

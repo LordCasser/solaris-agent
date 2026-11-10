@@ -231,6 +231,7 @@ impl Fixture {
             }
             .into(),
             "flow" => WorkflowChannel {
+                configuration: None,
                 name: kind.into(),
                 version: "1".into(),
                 configurations: vec![configuration],

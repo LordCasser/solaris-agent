@@ -90,6 +90,7 @@ fn generation(timeout_ms: Option<u64>) -> Channel {
 }
 fn workflow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "obs".into(),
         version: "1".into(),
         configurations: vec![WorkflowConfiguration {

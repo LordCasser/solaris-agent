@@ -26,7 +26,9 @@ F1 的 generation、F4 的 interactive、F6 的 workflow 与 F8 的 loop 四种 
 
 跨语言对齐（workflow 与 loop 委派的声明与运行语义）：`WorkflowChannel` 与 `LoopChannel` 都可**声明**委派并通过与 interactive 同一套校验与装配，装配出的绑定**交给** session，因此 workflow 调查与 loop 每轮调查都是委派树的第 0 代父级——工具面注入 `conversation_*` 协调工具（按 `maxGeneration` 裁剪）、child 归属各调查、`end` 候选在 child 收尾后才提交、取消与恢复收束整棵子树。loop 轮经 `as_workflow()` 投影走同一条执行链，轮调查的父级语义与 workflow 同形；每轮各自拥有自己的子树，轮的调度/期限语义不变。声明与装配验证见 [`tests/workflow_delegation_decl.rs`](../../tests/workflow_delegation_decl.rs)，workflow 运行语义验证见 [`tests/workflow_delegation.rs`](../../tests/workflow_delegation.rs)，loop 运行语义验证见 [`tests/loop.rs`](../../tests/loop.rs) 的委派组；执行接线在 [core/execution/workflow](../core/execution/workflow/README.md)、[core/execution/loop](../core/execution/loop/README.md) 与 [core/conversation/delegation](../core/conversation/delegation/README.md)。
 
-未实现：配置选项、Conversation 配置。
+- 公开配置面(close-contract-gaps D1/D2,[configuration.rs](configuration.rs)):四个 `define_*_channel` 都接受可选 `configuration`(缺省不开放)。装配期冻结成 `{options, values}` 快照:选择器只能是该 kind 的真实采样位置(generation `generate`、interactive `main`、workflow/loop 命名配置名与 `delegate:<target>`),指令预设只留 `{label}`,knowledge 只留 ID,每个开放字段的 `value` 是该位置的宿主默认。未知字段、未声明选择器、缺上限,以及容纳不下宿主默认值的范围都是 `invalid-configuration`/400;私有指令正文与 knowledge 目录不留在快照里。`Channel::configuration()` 交回这份快照,`create_session` 把它原样写进 session 初始化记录。同模块的 `accept_explicit`/`project_values` 校验 PUT 的完整替换并把它叠加到快照默认值上(D2),`EXPLICIT_KEY`/`branch_explicit_id` 固定稀疏显式层的日志键。装配期会对同一份 channel 再校验一次,所以冻结对自己的输出幂等。
+
+未实现:输入接纳时的选择冻结(D3)、skills 目录扫描(D4)、Conversation 配置。
 
 ## 业务进度声明的当前边界
 
@@ -38,18 +40,19 @@ initial 与显式 save 已接入原批业务投影：workflow 首输入与 loop 
 
 | 文件 | 当前功能 |
 |---|---|
-| [`channel.rs`](channel.rs) | `Channel` 枚举与访问器、`is_interactive`/`is_workflow`/`is_loop`/`is_flow`/`workflow`/`loop_channel`/`flow`/`delegation`/`max_concurrent_tools`（interactive/workflow/loop 共用的委派声明入口）、`From` 转换、`define_channel` 按 kind 分派校验（含自检）。 |
-| [`generation_channel.rs`](generation_channel.rs) | `GenerationChannel` 声明值（`Clone`/`Default` + 手写 `Debug`，含输出上限与执行期限 `timeout_ms`）、`ReadOutput` 输出校验回调类型、`define_generation_channel` 校验工厂与 `kind()`；`valid_name` 供两种 channel 共用。 |
-| [`interactive_channel.rs`](interactive_channel.rs) | `InteractiveChannel` 声明值（`Clone`/`Debug`，含 `timeout_ms`、`max_queued_inputs`、`max_tool_calls`/`max_concurrent_tools` 与 `tools`）、`define_interactive_channel` 校验工厂与 `kind()`（含自检）。 |
+| [`channel.rs`](channel.rs) | `Channel` 枚举与访问器、`is_interactive`/`is_workflow`/`is_loop`/`is_flow`/`workflow`/`loop_channel`/`flow`/`delegation`/`max_concurrent_tools`（interactive/workflow/loop 共用的委派声明入口）、`From` 转换、`define_channel` 按 kind 分派校验（含自检）；公开配置面 `configuration` 字段与冻结见 [configuration.rs](configuration.rs)。 |
+| [`configuration.rs`](configuration.rs) | 公开配置面(D1/D2):`freeze_surface` 校验 channel 的 `configuration` 声明并冻结 `{options, values}` 快照(选择器、范围、预设 label、宿主默认;对装配期的再次校验幂等)、`accept_explicit` 校验 PUT 的完整替换、`project_values` 把稀疏显式层叠加到快照默认值;`EXPLICIT_KEY`/`branch_explicit_id`/`SNAPSHOT_FIELD` 固定记录键。 |
+| [`generation_channel.rs`](generation_channel.rs) | `GenerationChannel` 声明值（`Clone`/`Default` + 手写 `Debug`，含输出上限与执行期限 `timeout_ms`）、`ReadOutput` 输出校验回调类型、`define_generation_channel` 校验工厂与 `kind()`；`valid_name` 供两种 channel 共用；公开配置面 `configuration` 字段与冻结见 [configuration.rs](configuration.rs)。 |
+| [`interactive_channel.rs`](interactive_channel.rs) | `InteractiveChannel` 声明值（`Clone`/`Debug`，含 `timeout_ms`、`max_queued_inputs`、`max_tool_calls`/`max_concurrent_tools` 与 `tools`）、`define_interactive_channel` 校验工厂与 `kind()`（含自检）；公开配置面 `configuration` 字段与冻结见 [configuration.rs](configuration.rs)。 |
 | [`tool.rs`](tool.rs) | `ToolDefinition` 声明值（`Clone` + 手写 `Debug`）、`Parse`/`Execute`/`ToModel` 回调类型、`Replay` 枚举、`RESERVED_TOOL_NAMES` 与 `define_tool` 校验工厂（含自检）。 |
 | [`mcp_tool.rs`](mcp_tool.rs) | `McpToolSource` 与 `define_mcp_tools`：惰性声明、显式 `connect`、已列出工具到 `ToolDefinition` 的转换（0.1.0 schema 子集、`call_tool`、稳定 `sources`、`replay = Unsafe`）。 |
-| [`loop_channel.rs`](loop_channel.rs) | `LoopChannel` 声明值（手写 `Debug`，含 `interval_ms`、单轮限额、`max_concurrent_tools` 与可选 `delegation`）、`define_loop_channel` 校验工厂（委派声明转给 `define_delegation`）、`configuration(name)`/`interval()` 与 `as_workflow()` 流程投影（委派声明随投影交给执行链；F8/F7b，含自检）。 |
-| [`workflow_channel.rs`](workflow_channel.rs) | `WorkflowChannel`/`WorkflowConfiguration` 声明值（手写 `Debug`，含可选 `delegation` 与 `max_concurrent_tools` 声明）、`Initial`/`Progress`/`Advance`/`ValidateOutput` 回调类型、`define_workflow_channel` 校验工厂（委派声明转给 `define_delegation`）、`configuration(name)` 与 `delegation()` 查找；`freeze_configurations`/`valid_limit`/`frozen` 供 loop 与委派复用（含自检）。 |
+| [`loop_channel.rs`](loop_channel.rs) | `LoopChannel` 声明值（手写 `Debug`，含 `interval_ms`、单轮限额、`max_concurrent_tools` 与可选 `delegation`）、`define_loop_channel` 校验工厂（委派声明转给 `define_delegation`）、`configuration(name)`/`interval()` 与 `as_workflow()` 流程投影（委派声明随投影交给执行链；F8/F7b，含自检）；公开配置面 `configuration` 字段与冻结见 [configuration.rs](configuration.rs)。 |
+| [`workflow_channel.rs`](workflow_channel.rs) | `WorkflowChannel`/`WorkflowConfiguration` 声明值（手写 `Debug`，含可选 `delegation` 与 `max_concurrent_tools` 声明）、`Initial`/`Progress`/`Advance`/`ValidateOutput` 回调类型、`define_workflow_channel` 校验工厂（委派声明转给 `define_delegation`）、`configuration(name)` 与 `delegation()` 查找；`freeze_configurations`/`valid_limit`/`frozen` 供 loop 与委派复用（含自检）；公开配置面 `configuration` 字段与冻结见 [configuration.rs](configuration.rs)。 |
 | [`delegation.rs`](delegation.rs) | `Delegation` 声明值（`max_generation`/`max_children`/`targets`）与 `define_delegation` 校验工厂、`target(name)` 查找（F7，含自检）。 |
 | [`provider.rs`](provider.rs) | `split_model`、`validate_provider` 与 baseUrl 取值集校验 `http_url`（含 `illegal_character`/`illegal_percent_escape`/`raw_authority` 三条原始串判定），以及限额与 usage 共用的 `safe_integer` 安全整数解读、`valid_max_concurrent_tools` 可选并发上限校验。 |
 
 ## 共同合同
 
-- [根 openspec](../../../openspec/) · [model-catalog](../../../openspec/specs/model-catalog/spec.md) · [generation-channel](../../../openspec/specs/generation-channel/spec.md) · [interactive-channel](../../../openspec/specs/interactive-channel/spec.md) · [workflow-channel](../../../openspec/specs/workflow-channel/spec.md) · [loop-channel](../../../openspec/specs/loop-channel/spec.md) · [conversation-delegation](../../../openspec/specs/conversation-delegation/spec.md)
+- [根 openspec](../../../openspec/) · [model-catalog](../../../openspec/specs/model-catalog/spec.md) · [generation-channel](../../../openspec/specs/generation-channel/spec.md) · [interactive-channel](../../../openspec/specs/interactive-channel/spec.md) · [workflow-channel](../../../openspec/specs/workflow-channel/spec.md) · [loop-channel](../../../openspec/specs/loop-channel/spec.md) · [conversation-delegation](../../../openspec/specs/conversation-delegation/spec.md) · [session-configuration](../../../openspec/specs/session-configuration/spec.md)
 
 [上一级](../README.md)

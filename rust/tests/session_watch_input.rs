@@ -225,6 +225,7 @@ fn flow(
     progress: Option<Arc<dyn Fn(&Value) -> Result<Value, Error> + Send + Sync>>,
 ) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![config()],
@@ -242,6 +243,7 @@ fn flow(
 }
 fn loop_channel(advance: Advance) -> Channel {
     define_loop_channel(LoopChannel {
+        configuration: None,
         name: "loop".into(),
         version: "1".into(),
         interval_ms: 3_600_000,

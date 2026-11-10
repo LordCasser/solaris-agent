@@ -165,6 +165,7 @@ fn channel(flow: bool) -> Channel {
     );
     if flow {
         define_workflow_channel(WorkflowChannel {
+            configuration: None,
             name: "flow".into(),
             version: "1".into(),
             configurations: vec![configuration("scout", "PARENT_CLOSE_JOIN_PROBE")],

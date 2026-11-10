@@ -51,6 +51,7 @@ fn channel() -> Channel {
         })
     });
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![WorkflowConfiguration {

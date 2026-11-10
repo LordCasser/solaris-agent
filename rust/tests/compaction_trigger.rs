@@ -201,6 +201,7 @@ fn channel(kind: &str, tools: bool) -> Channel {
         .into(),
         "flow" => workflow(investigation_advance()),
         "loop" => define_loop_channel(LoopChannel {
+            configuration: None,
             name: "loop".into(),
             version: "1".into(),
             interval_ms: 3_600_000,
@@ -223,6 +224,7 @@ fn channel(kind: &str, tools: bool) -> Channel {
 
 fn workflow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![configuration()],

@@ -317,6 +317,7 @@ fn two_phase(
 
 fn workflow_channel(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration: None,
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![probe_configuration()],
@@ -335,6 +336,7 @@ fn workflow_channel(advance: Advance) -> Channel {
 
 fn loop_channel(advance: Advance) -> Channel {
     define_loop_channel(LoopChannel {
+        configuration: None,
         name: "tick".into(),
         version: "1".into(),
         interval_ms: 3_600_000,

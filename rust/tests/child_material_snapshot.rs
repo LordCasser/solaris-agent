@@ -169,6 +169,7 @@ fn channel(kind: &str) -> Channel {
             })
         });
         WorkflowChannel {
+            configuration: None,
             name: "probe".into(),
             version: "1".into(),
             configurations: vec![WorkflowConfiguration {

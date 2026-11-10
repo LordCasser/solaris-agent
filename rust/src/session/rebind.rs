@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::read::open_work_of;
 use super::state::change;
-use super::{Session, SessionState};
+use super::Session;
 use crate::errors::{Error, Result};
 use crate::records::binding as binding_records;
 use crate::records::timeline;
@@ -67,14 +67,21 @@ impl Session {
         self.commit_rebind(branch_id, head, implementation_hash)
     }
 
-    /// 在静止的 turn 边界接受部署实现,漂移存在才追加绑定快照。
+    /// 在静止的 turn 边界接受部署实现,并按需追加绑定快照、清空显式配置层。
     ///
     /// 全部复核与追加共享同一次提交锁,没有接纳、停止或终态能插进来;调用方
     /// 的确认与已提交 `current` 整对比较(只比 head 不够:空分支仍指向它分叉
     /// 的 node,旧 `{branchId, head}` 必须失效),部署标识与部署面比较,静止
     /// 判据复用 rewind 与 delete 读的同一份 open-work 源——interactive 的静止
-    /// 正是合同的「初始或 turn 已收尾」边界。已绑定当前部署的同参重复 rebind
-    /// 幂等成功且零追加。
+    /// 正是合同的「初始或 turn 已收尾」边界。漂移存在才追加绑定快照;非空显式
+    /// 配置层在同批清为 `{}`(重置公开默认选择,创建快照本身不改写)。两者都
+    /// 没有时(已绑定当前部署且层已空)幂等成功且零追加。
+    ///
+    /// 追加是纯物理的:不装饰 timeline(rebind 不建节点、不推进分支头),不走
+    /// 成功通知边界(绑定与默认选择是协调事实,不是活动)。初始记录与更早的
+    /// 每一份经 Journal 版本历史保持可寻址;追加失败时镜像保持旧值——被拒写
+    /// 的批次不更新绑定,同参重试重新组装。清空不在节点上,由下一次业务提交
+    /// 抄进同批([configuration](configuration.rs) 的 `carry_explicit_layer`)。
     pub(crate) fn commit_rebind(
         &self,
         branch_id: &str,
@@ -99,23 +106,20 @@ impl Session {
         if open_work_of(&state, self.closing()).has_open_work() {
             return Err(Error::new("session-busy", 409));
         }
+        let mut changes = state.explicit_reset_changes()?;
         if state.bound_hash.as_deref() != Some(self.available_hash().as_str()) {
-            self.append_binding(&mut state)?;
+            changes.insert(
+                0,
+                change(
+                    binding_records::BINDING_KEY.to_owned(),
+                    binding_records::record(&self.available_hash(), &now()),
+                ),
+            );
         }
-        Ok(())
-    }
-
-    /// 追加被接受的绑定快照并镜像绑定哈希。
-    ///
-    /// 纯物理追加:不装饰 timeline(rebind 不建节点、不推进分支头),不走
-    /// 成功通知边界(绑定记录是协调,不是活动)。初始记录与更早的每一份经
-    /// Journal 版本历史保持可寻址;追加失败时镜像保持旧值——被拒写的批次
-    /// 不更新绑定,同参重试重新组装。
-    fn append_binding(&self, state: &mut SessionState) -> Result<()> {
-        let record = binding_records::record(&self.available_hash(), &now());
-        state
-            .journal
-            .append(&[change(binding_records::BINDING_KEY.to_owned(), record)])?;
+        if changes.is_empty() {
+            return Ok(());
+        }
+        state.journal.append(&changes)?;
         state.bound_hash = Some(self.available_hash().to_owned());
         Ok(())
     }

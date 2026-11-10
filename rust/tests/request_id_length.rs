@@ -117,6 +117,7 @@ fn channel(kind: &str, initial_calls: Arc<AtomicUsize>) -> Channel {
         .unwrap()
         .into(),
         "workflow" => define_workflow_channel(WorkflowChannel {
+            configuration: None,
             name: kind.into(),
             version: "1".into(),
             configurations: vec![configuration()],
@@ -132,6 +133,7 @@ fn channel(kind: &str, initial_calls: Arc<AtomicUsize>) -> Channel {
         .unwrap()
         .into(),
         "loop" => define_loop_channel(LoopChannel {
+            configuration: None,
             name: kind.into(),
             version: "1".into(),
             interval_ms: 60_000,
