@@ -74,8 +74,8 @@ interactive、workflow及loop的宿主声明 SHALL 可选提供正安全整数 `
 - **THEN** 服务记录结果未知或中断，不因恢复再次发起动作
 
 #### Scenario: MCP 重连后定义变化
-- **WHEN** 重新连接的 MCP 工具 schema 与原锁定定义不符
-- **THEN** 服务阻止该调用继续，不静默改用新参数或新增工具
+- **WHEN** MCP server 断连后重连且工具 schema 发生变化（新增、修改或移除工具），调用方显式刷新该 MCP 工具源
+- **THEN** 注册面跟随刷新后的新 schema：新增工具经 channel.tools 求交后可用，移除工具不再可派发；刷新前的已冻结请求沿其原冻结 schema 与参数执行，不静默改用新参数；刷新失败（仍断连）时沿用原注册面并返回错误，不产生半更新状态
 
 ### Requirement: 有界正文与来源读取
 
@@ -228,7 +228,15 @@ Conversation 主请求 SHALL 按完整输入估值、输出预留和安全余量
 - **THEN** 读取能够区分已有证据与调用成功，不能将该记录计作成功配对的工具事实
 
 ### Requirement: 全局注册与分层工具选择
-SDK SHALL 提供全局用户 Tools/MCP 工具注册入口，公共配置称 registeredTools；各语言可采用惯用拼写。channel.tools SHALL 是该 channel 的用户工具上限，缺省为空。conversation.tools 省略 SHALL 继承 channel 全部用户工具，显式空集合 SHALL 禁用全部用户工具，显式列表 SHALL 与 channel 上限求交。全局注册本身不授予某个 conversation 调用权。未注册工具 SHALL 在装配时拒绝。MCP 继续按需安装并复用同一工具授权和证据执行路径。
+SDK SHALL 另提供 MCP 工具源工厂（声明 server 启动命令，装配时连接并列出工具），把每个 MCP tool 转换为与本地工具同一形状的工具定义（名称加稳定前缀、parameters 取其 inputSchema、执行调用其 call_tool、来源标识该 server、replay 按外部副作用处理），使其经 registeredTools 参与同一参数验证、当前权限、预算、执行登记、证据持久化、配对与恢复边界。SDK SHALL 提供该工具源的显式刷新入口：重连并重新列出工具后整体替换该来源的注册面；刷新不影响已冻结请求。MCP client 依赖 SHALL 是可选的（Python 固定 modelcontextprotocol python-sdk 2.3.x，其他语言使用其最新稳定官方 client SDK）；未安装时本地工具路径零依赖。
+
+#### Scenario: MCP 工具经统一执行事实路径
+- **WHEN** 声明了 MCP 工具源且 channel.tools 允许其名称，模型发起调用
+- **THEN** 该调用与本机工具走同一参数验证、prepared 授权、证据保存与回执配对；不因工具来自 MCP server 而绕过任何边界
+
+#### Scenario: 断连后未刷新
+- **WHEN** MCP server 断连且调用方未显式刷新
+- **THEN** 注册面保持刷新前状态，新调用按原定义执行并由其执行结果表达成败；注册面不自动变化
 
 最终工具 SHALL 是有效用户工具和 SDK 按场景注入的系统工具。系统保留名不接受用户注册；end 与生命周期工具仍受原完成协议、target、代数和控制归属约束。公开 conversation 配置 SHALL 不再接纳 modelTools；实际请求仍冻结当时提供的 schema，模型伪造未提供工具不得执行。
 
