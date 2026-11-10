@@ -46,6 +46,8 @@ export type FrozenRequest = {
   owner: RequestOwner;
   messages: ModelMessage[];
   tools?: readonly ModelTool[];
+  /** Internal `skill:<id>` sources the input selected; never wire input. */
+  sources?: readonly string[];
   frozenAt: string;
   /** Absent only on requests frozen before budget-basis persistence. */
   contextBudget?: RequestContextBudget;

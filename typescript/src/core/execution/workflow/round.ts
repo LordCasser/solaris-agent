@@ -14,6 +14,7 @@ import { expired } from '../../../util/time.js';
 import { isJsonObject } from '../../../util/json.js';
 import { buildInteractiveMessages } from '../../context/messages.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
+import { applySelection, attachSources, selectorOf } from '../../model/selection.js';
 import type { FrozenRequest } from '../../model/request.js';
 import { runToolBatch } from '../../tool/batch.js';
 import type { ToolChain } from '../../tool/batch.js';
@@ -37,15 +38,23 @@ type Round = { frozen: FrozenAnswer; recheck(): void };
 function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Promise<Round | null> {
   const history = port.readContext(carrier.conversation.key);
   if (port.settled() || port.signal.aborted) return null;
-  const messages = buildInteractiveMessages(history.messages);
   const config = carrier.binding.configuration;
   const attribution = requestAttribution(port.channel.kind, 'answer', port.requestId, carrier.conversation);
-  const frozen = buildRequest(config, carrier.binding.model, messages, attribution, carrier.modelTools);
+  // The investigation's own selector fixes its tools and model; its prefix
+  // already carries the completion contract, so no preset replaces it.
+  const selection = port.selection();
+  const selected = applySelection(selection.host, {
+    record: selection.record, selector: selectorOf(carrier.conversation.key, carrier.conversation),
+    source: config, entry: carrier.binding.model, messages: buildInteractiveMessages(history.messages),
+    specs: carrier.modelTools, ordinary: config.tools,
+  });
+  const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
+  attachSources(frozen.record, selection.record);
   frozen.record.historySource = structuredClone(history.historySource);
   if (port.settled() || port.signal.aborted) return null;
   port.persistRequest(frozen.ref, frozen.record);
   const prepared = compactBeforeDispatch({
-    model: carrier.binding.model, provider: carrier.binding.provider, protocol: port.protocol, signal: port.signal, deadlineAt: port.deadline(),
+    model: selected.entry, provider: carrier.binding.provider, protocol: port.protocol, signal: port.signal, deadlineAt: port.deadline(),
     settled: () => port.settled(), check: () => port.check('execute'), secret: () => port.secretFor(carrier.binding),
     attemptObservation: (ref, number) => port.attemptObservation?.(ref, number),
     recordAttempt: (ref, attempt) => port.recordSummaryAttempt(ref, attempt),

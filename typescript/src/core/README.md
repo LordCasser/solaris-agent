@@ -28,7 +28,7 @@ generation 最小闭环所需子集已实现:context 组装(围栏资产 + 声�
 | [context](context/README.md) | 模型上下文投影与冻结请求 | 已实现 generation 与 interactive 消息组装(含工具消息)、压缩纯规则层 |
 | [conversation](conversation/README.md) | 单个 conversation 的 turn 推进与受监督委派关系 | 已实现 interactive 主 conversation 记录(含工具调用/回执消息)与 F7 委派子模块 |
 | [execution](execution/README.md) | 主驱动入口与四类执行策略 | 已实现 interactive turn 推进(含工具批次循环)与 workflow 阶段推进(含隔离调查) |
-| [model](model/README.md) | 模型请求、尝试与用量 | 已实现 request 冻结(含工具 schema)+ 单 attempt |
+| [model](model/README.md) | 模型请求、尝试与用量 | 已实现 request 冻结(含工具 schema 与输入已冻结 `selection` 的适配方)+ 单 attempt |
 | [prompts](prompts/README.md) | 提示词文本资产 | 已拷入 L0 foundation 资产(baseline/guard) |
 | [surface](surface/README.md) | 调用方只读视图 | 已实现最小投影 + interactive 消息页(含工具回执) |
 | [tool](tool/README.md) | 工具调用、证据与回执 | F5 已实现 |

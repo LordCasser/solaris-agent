@@ -10,8 +10,8 @@ import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits } from './configOptions.js';
 import type { Limits } from './configOptions.js';
-import { freezeSurface } from './configuration.js';
-import type { ConfigurationDeclaration, ConfigurationSurface } from './configuration.js';
+import { captureInstructionPresets, freezeSurface } from './configuration.js';
+import type { ConfigurationDeclaration, ConfigurationSurface, InstructionPresetTable } from './configuration.js';
 import { parseDelegation } from './delegation.js';
 import type { Delegation, DelegationInput } from './delegation.js';
 import { readExecute } from './workflowChannel.js';
@@ -49,6 +49,8 @@ export type LoopChannel = {
   delegation?: Delegation;
   /** The frozen public configuration surface; absent opens nothing. */
   configuration?: ConfigurationSurface;
+  /** Private preset text by selector; never part of the public snapshot. */
+  instructionPresets?: InstructionPresetTable;
 };
 
 export type LoopChannelInput = {
@@ -104,5 +106,7 @@ export function defineLoopChannel(input: LoopChannelInput): LoopChannel {
   if (raw.delegation !== undefined) channel.delegation = parseDelegation(raw.delegation);
   const configuration = freezeSurface(channel, raw.configuration);
   if (configuration !== undefined) channel.configuration = configuration;
+  const presets = captureInstructionPresets(raw.configuration);
+  if (Object.keys(presets).length > 0) channel.instructionPresets = presets;
   return channel;
 }

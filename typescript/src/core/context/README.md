@@ -31,7 +31,7 @@ context 把某个确定的分支 head、已接纳输入、已提交消息和参�
 
 ## 文件
 
-- `messages.ts`:`loadFence`/`loadGuard` 读取 L0 围栏资产;`buildGenerationMessages` 组装 generation 的冻结消息列表;内部 `HistoryMessage` 描述原消息的可选身份、blocks 与引用,`buildInteractiveMessages` 保留显式 assistant 引用的完整原 JSON、深拷贝 blocks,并沿原 toolCalls 解析回执的 provider id。
+- `messages.ts`:`loadFence`/`loadGuard` 读取 L0 围栏资产;`fencePrefix`/`guardPrefix` 分别是 generation 与持久会话的「围栏+指令」前缀装配(选择器选中的指令预设复用同一装配,历史消息本身不改);`buildGenerationMessages` 组装 generation 的冻结消息列表;内部 `HistoryMessage` 描述原消息的可选身份、blocks 与引用,`buildInteractiveMessages` 保留显式 assistant 引用的完整原 JSON、深拷贝 blocks,并沿原 toolCalls 解析回执的 provider id。
 - `compaction.ts`:压缩纯规则层——预算算术(`inputBudget`/`fits`)、消费 records 闭合 step 物理边界的选区(`closedRange`,含可见位置映射与物理滚动起点)、按物理范围筛选的摘要输入与引用清单(`summaryInstructions`/`summaryReferences`/`summaryMaterial`/`summaryInput`)、单一历史替换块与固定采用投影(`NOTE`/`replacementMessages`/`projectMessages`，内部导出的 `replacementBlock` 也供 [session/requestMaterial](../../session/requestMaterial.ts) 在原 source wire 和真实物理端点上复核已采用块，不改变现有投影规则)、冻结 wire 前缀的原文来源还原(`sourceMessages`)、采用前校验(`checkSummary` + `Rejection`/`SummaryVerdict`)、compaction 记录形状与重放校验(`COMPACTION_PREFIX`/`HEADINGS`/`Span`/`CompactionRecord`/`compactionKey`/`newCompaction`/`adopted`/`checkedCompactions`)。
 
 上一级:[core](../README.md) · [TypeScript README](../../../README.md)

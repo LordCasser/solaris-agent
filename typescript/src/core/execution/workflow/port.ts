@@ -12,6 +12,7 @@ import type { InvestigationEntry, WorkflowRecord } from '../../../records/checkp
 import type { Change } from '../../../storage/journal.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import type { ObservationPort } from '../../model/observation.js';
+import type { SelectionSource } from '../../model/selection.js';
 import type { FrozenRequest } from '../../model/request.js';
 import type { CallRecord } from '../../tool/records.js';
 import type { Investigation } from './investigation.js';
@@ -25,6 +26,8 @@ export type WorkflowPort = ObservationPort & {
   trackTool(callRef: string): () => void;
   /** The admitted input this phase works for. */
   readonly requestId: string;
+  /** That same input's fixed selection, plus the host facts it resolves against. */
+  selection(): SelectionSource;
   readonly channel: RoundChannel;
   /** The session's delegation tree when the channel declared one; null otherwise. */
   readonly delegation: DelegationState | null;

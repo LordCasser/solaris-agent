@@ -90,6 +90,9 @@ export function compactBeforeDispatch(port: CompactionPort, history: ContextHist
     origin: request.origin, purpose: 'summary', owner: request.owner,
   });
   summary.record.summaryFor = frozen.requestRef;
+  // The summary serves the same input, so it keeps that input's selected
+  // sources; a replacement inherits them from the record it replaces.
+  if (request.sources !== undefined && request.sources.length > 0) summary.record.sources = [...request.sources];
   if (request.historySource !== undefined) summary.record.historySource = {
     ...structuredClone(request.historySource), range: { from: span.from, to: span.to },
   };

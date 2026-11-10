@@ -1,7 +1,8 @@
 /** Generation execution: context assembly, one bounded attempt, terminal commit. */
-import { buildGenerationMessages } from '../core/context/messages.js';
+import { buildGenerationMessages, fencePrefix } from '../core/context/messages.js';
 import { dispatchAttempt } from '../core/execution/dispatch.js';
 import { buildRequest, requestAttribution } from '../core/model/request.js';
+import { applySelection, attachSources } from '../core/model/selection.js';
 import type { FrozenRequest } from '../core/model/request.js';
 import type { GenerationChannel } from '../definitions/generationChannel.js';
 import { ServiceError } from '../errors/serviceError.js';
@@ -26,11 +27,17 @@ function validatedOutput(channel: GenerationChannel, result: ModelResult, conten
 /** Freeze and persist the request; its reference is the attempt identity.
 
     A generation input runs in no conversation, so its sampling records the
-    input alone: this channel's own origin and a main-answer purpose. */
-function freezeRequest(session: Session, channel: GenerationChannel, requestId: string, content: string): { requestRef: string; record: FrozenRequest } {
-  const messages = buildGenerationMessages(channel.instructions, content);
-  const attribution = requestAttribution('generation', 'answer', requestId);
-  const frozen = buildRequest(channel, session.model, messages, attribution);
+    input alone: this channel's own origin and a main-answer purpose. The
+    request copies the input's own selection and never re-reads the layer. */
+function freezeRequest(session: Session, channel: GenerationChannel, record: InputRecord): { requestRef: string; record: FrozenRequest } {
+  const selection = session.selectionFor(record.requestId);
+  const selected = applySelection(selection.host, {
+    record: selection.record, selector: 'generate', source: channel, entry: session.model,
+    messages: buildGenerationMessages(channel.instructions, record.content), prefix: fencePrefix,
+  });
+  const attribution = requestAttribution('generation', 'answer', record.requestId);
+  const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
+  attachSources(frozen.record, selection.record);
   session.commitChanges([{ id: `request:${frozen.ref}`, value: frozen.record }]);
   return { requestRef: frozen.ref, record: frozen.record };
 }
@@ -94,8 +101,8 @@ async function dispatch(session: Session, submission: Submission, record: InputR
 }
 
 /** Drive one accepted generation input to a persisted terminal state. */
-export async function runGeneration(session: Session, channel: GenerationChannel, submission: Submission, record: InputRecord, content: string): Promise<void> {
-  const frozen = freezeRequest(session, channel, record.requestId, content);
+export async function runGeneration(session: Session, channel: GenerationChannel, submission: Submission, record: InputRecord): Promise<void> {
+  const frozen = freezeRequest(session, channel, record);
   if (!authorizeDispatch(session, submission, record)) return;
   const result = await dispatch(session, submission, record, frozen);
   if (result === null) return;

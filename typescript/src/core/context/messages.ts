@@ -16,12 +16,22 @@ export function loadGuard(): string {
   return readFileSync(join(FOUNDATION, 'guard.md'), 'utf8').trim();
 }
 
+/** Assemble a one-shot request's prefix: baseline fence plus declared instructions. */
+export function fencePrefix(instructions: string): string {
+  const fence = loadFence();
+  return instructions ? `${fence}\n\n${instructions}` : fence;
+}
+
+/** Assemble a persistent conversation's prefix: guard fence plus its instructions. */
+export function guardPrefix(instructions: string): string {
+  const guard = loadGuard();
+  return instructions ? `${guard}\n\n${instructions}` : guard;
+}
+
 /** Assemble the frozen message list for one generation request. */
 export function buildGenerationMessages(instructions: string, content: string): ModelMessage[] {
-  const fence = loadFence();
-  const system = instructions ? `${fence}\n\n${instructions}` : fence;
   return [
-    { role: 'system', content: system },
+    { role: 'system', content: fencePrefix(instructions) },
     { role: 'user', content },
   ];
 }

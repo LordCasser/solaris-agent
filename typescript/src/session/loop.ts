@@ -140,6 +140,8 @@ export class LoopSession {
       return existing;
     }
     if (this.session.submissions.size > 0) throw new ServiceError('input-limit', 409);
+    // `initial` may configure: the first round fixes the layer it leaves.
+    this.session.stampSelection(record, changes);
     this.session.admitChanges(changes, record);
     this.apply(schedule);
     const submission = this.session.registerSubmission(requestId);
@@ -358,6 +360,8 @@ export class LoopSession {
       change(admitted(record, requestId, at)),
     ];
     if (this.record !== record || holdsNoWait(record) || this.session.closing) throw new ServiceError('invalid-workflow-call');
+    // A later round is a new input of its own: it fixes the layer in force now.
+    this.session.stampSelection(admittedRound, changes);
     this.session.admitChanges(changes, admittedRound);
     this.adoptSchedule(changes);
     const submission = this.session.registerSubmission(requestId);

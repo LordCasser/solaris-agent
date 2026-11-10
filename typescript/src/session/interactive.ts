@@ -15,6 +15,8 @@ import type { ToolChain } from '../core/tool/batch.js';
 import type { ToolDefinition } from '../definitions/tool.js';
 import type { ModelTool } from '../llm/types.js';
 import type { EndReadOutput, InteractiveChannel } from '../definitions/interactiveChannel.js';
+import type { ConfigurationValues } from '../definitions/configuration.js';
+import { selectedTools } from '../core/model/selection.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { attemptKey } from '../records/attempt.js';
@@ -56,6 +58,8 @@ export type InteractiveInput = {
   /** Unbound steer waits for a main step; absence retains ordinary next-turn delivery. */
   delivery?: 'next-step' | 'claimed' | 'next-turn';
   acceptedAt: string;
+  /** The resolved selection this admission fixed; later configures never move it. */
+  selection?: ConfigurationValues;
   turnId?: string;
   deadlineAt?: string;
   includedAt?: string;
@@ -253,6 +257,9 @@ export class InteractiveSession {
     }
     assertAdmissionBranch('interactive', this.session.journal.records, delivery.record.branchId);
     this.assertQueueCapacity(delivery.changes);
+    // Staging callbacks may configure: the layer this input fixes is the one
+    // visible in this same synchronous segment, immediately before the append.
+    this.session.stampSelection(delivery.record, delivery.changes);
     this.commit(delivery.changes);
     const submission = new Submission(requestId);
     this.session.submissions.set(requestId, submission);
@@ -369,6 +376,8 @@ export class InteractiveSession {
       return existing;
     }
     const batch = [inputChange(admitted), ...changes];
+    // Same rule as plain admission: after every staging callback, before append.
+    this.session.stampSelection(admitted, batch);
     if (!this.commitStop(batch, stop, branchId)) return this.submit(requestId, content, branchId);
     const submission = new Submission(requestId);
     this.session.submissions.set(requestId, submission);
@@ -767,11 +776,31 @@ export class InteractiveSession {
   }
 
   /** Bind one turn to the commit boundary the driver needs. */
+  /** The tool face this input fixed: a selection narrows declared ordinary tools only.
+
+      The frozen request schemas and the dispatch face come from this one set,
+      so a call for a tool the input never offered cannot execute; system tools
+      (`end`, `read_artifact`, coordination) are not part of a selector's list
+      and therefore stay. */
+  private selectedFace(requestId: string): { tools: readonly ModelTool[]; definitions: ReadonlyMap<string, ToolDefinition> | null } {
+    const names = selectedTools(this.inputs.get(requestId), 'main');
+    const definitions = this.definitions;
+    if (names === undefined) return { tools: this.tools, definitions };
+    const allowed = new Set(names);
+    const declared = new Set(this.channel.tools);
+    const kept = (name: string): boolean => !declared.has(name) || allowed.has(name);
+    return {
+      tools: this.tools.filter(tool => kept(tool.name)),
+      definitions: definitions === null ? null : new Map([...definitions].filter(([name]) => kept(name))),
+    };
+  }
+
   private context(requestId: string): TurnContext {
     const session = this.session;
     const state = this;
     const turn = this.turnOf(requestId);
     const delegation = session.delegation;
+    const face = this.selectedFace(requestId);
     const context: TurnContext = {
       channel: this.channel,
       model: session.model,
@@ -781,9 +810,10 @@ export class InteractiveSession {
       settled: () => session.closing || this.turnOf(requestId)?.status !== 'running',
       appendContext: changes => this.appendContext(requestId, changes),
       recordSummaryAttempt: (ref, attempt) => this.recordSummaryAttempt(requestId, ref, attempt),
-      tools: this.tools,
-      toolChain: this.toolChain(requestId, turn),
+      tools: face.tools,
+      toolChain: this.toolChain(requestId, turn, face.definitions),
       requestId,
+      selection: session.selectionFor(requestId),
       turnId: turn?.turnId ?? '',
       get deadlineAt() { return state.effectiveDeadline(requestId); },
       executeDecision: () => session.executeDecision(),
@@ -810,8 +840,7 @@ export class InteractiveSession {
   }
 
   /** Build the tool chain of one turn; null keeps the no-tool contract. */
-  private toolChain(requestId: string, turn: TurnRecord | undefined): ToolChain | null {
-    const definitions = this.definitions;
+  private toolChain(requestId: string, turn: TurnRecord | undefined, definitions: ReadonlyMap<string, ToolDefinition> | null = this.definitions): ToolChain | null {
     if (definitions === null) return null;
     const session = this.session;
     const state = this;

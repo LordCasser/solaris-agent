@@ -3,8 +3,8 @@ import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits, readSampling } from './configOptions.js';
 import type { Limits, Sampling } from './configOptions.js';
-import { freezeSurface } from './configuration.js';
-import type { ConfigurationDeclaration, ConfigurationSurface } from './configuration.js';
+import { captureInstructionPresets, freezeSurface } from './configuration.js';
+import type { ConfigurationDeclaration, ConfigurationSurface, InstructionPresetTable } from './configuration.js';
 import { splitModel } from './provider.js';
 
 export type { Limits, Sampling };
@@ -23,6 +23,8 @@ export type GenerationChannel = {
   limits: Limits;
   /** The frozen public configuration surface; absent opens nothing. */
   configuration?: ConfigurationSurface;
+  /** Private preset text by selector; never part of the public snapshot. */
+  instructionPresets?: InstructionPresetTable;
   readOutput?: ReadOutput;
 };
 
@@ -61,5 +63,7 @@ export function defineGenerationChannel(input: GenerationChannelInput): Generati
   if (raw.readOutput !== undefined) channel.readOutput = raw.readOutput as ReadOutput;
   const configuration = freezeSurface(channel, raw.configuration);
   if (configuration !== undefined) channel.configuration = configuration;
+  const presets = captureInstructionPresets(raw.configuration);
+  if (Object.keys(presets).length > 0) channel.instructionPresets = presets;
   return channel;
 }

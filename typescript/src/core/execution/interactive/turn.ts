@@ -3,7 +3,7 @@ import type { Provider, ProviderModel } from '../../../definitions/provider.js';
 import type { InteractiveChannel } from '../../../definitions/interactiveChannel.js';
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { ModelResult, ModelTool, ProviderProtocol } from '../../../llm/types.js';
-import { buildInteractiveMessages } from '../../context/messages.js';
+import { buildInteractiveMessages, guardPrefix } from '../../context/messages.js';
 import type { Change } from '../../../storage/journal.js';
 import { compactBeforeDispatch } from '../compaction.js';
 import type { ContextHistory, FrozenAnswer } from '../compaction.js';
@@ -13,6 +13,8 @@ import { countTurnCalls } from '../../tool/records.js';
 import type { BatchOutcome, ToolChain } from '../../tool/batch.js';
 import type { ToolDefinition } from '../../../definitions/tool.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
+import { applySelection, attachSources } from '../../model/selection.js';
+import type { SelectionSource } from '../../model/selection.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import type { ObservationPort } from '../../model/observation.js';
 import type { FrozenRequest } from '../../model/request.js';
@@ -35,6 +37,8 @@ export type TurnContext = ObservationPort & {
   readonly toolChain: ToolChain | null;
   /** The admitted input this turn drives; it owns every sampling of the turn. */
   readonly requestId: string;
+  /** That same input's fixed selection and the host facts it resolves against. */
+  readonly selection: SelectionSource;
   readonly turnId: string;
   readonly deadlineAt: string | undefined;
   /** Main boundary hook: resume admitted waits and claim material before freezing. */
@@ -69,14 +73,21 @@ type Round = { frozen: FrozenAnswer; recheck(): void };
 function freeze(context: TurnContext, signal: AbortSignal, tools: readonly ModelTool[]): Round | null | Promise<Round | null> {
   const history = context.readContext();
   if (context.settled() || signal.aborted) return null;
-  const messages = buildInteractiveMessages(history.messages);
   const attribution = requestAttribution('interactive', 'answer', context.requestId, { key: CONVERSATION_KEY, turnId: context.turnId });
-  const frozen = buildRequest(context.channel, context.model, messages, attribution, tools.length > 0 ? tools : undefined);
+  // The turn copies its own input's selection: a later configure is the next
+  // turn's, and this one keeps the model, budget, tools and prefix it fixed.
+  const selected = applySelection(context.selection.host, {
+    record: context.selection.record, selector: 'main', source: context.channel, entry: context.model,
+    messages: buildInteractiveMessages(history.messages), prefix: guardPrefix,
+    specs: tools.length > 0 ? tools : undefined, ordinary: context.channel.tools,
+  });
+  const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
+  attachSources(frozen.record, context.selection.record);
   frozen.record.historySource = structuredClone(history.historySource);
   if (context.settled() || signal.aborted) return null;
   context.persistRequest(frozen.ref, frozen.record);
   const prepared = compactBeforeDispatch({
-    model: context.model, provider: context.provider, protocol: context.protocol, signal, deadlineAt: context.deadlineAt,
+    model: selected.entry, provider: context.provider, protocol: context.protocol, signal, deadlineAt: context.deadlineAt,
     settled: () => context.settled(),
     check: () => {
       const decision = context.executeDecision();

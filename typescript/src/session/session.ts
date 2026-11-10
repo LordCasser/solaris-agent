@@ -15,6 +15,7 @@ import { ServiceError } from '../errors/serviceError.js';
 import type { ProviderProtocol } from '../llm/types.js';
 import { stoppedUnknownAttempt } from '../core/model/attempt.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
+import type { SelectionHost, SelectionSource } from '../core/model/selection.js';
 import { conversationInit } from '../core/conversation/conversation.js';
 import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
 import { BINDING_KEY, bindingRecord, checkedBinding } from '../records/binding.js';
@@ -190,6 +191,8 @@ export type AcceptedInput = {
   continuation?: WorkflowContinuation;
   /** The branch fixed by workflow admission; absent on generation/loop. */
   branchId?: string;
+  /** The resolved selection this admission fixed, copied from the layer at commit. */
+  selection?: ConfigurationValues;
 } & Partial<RoundOrigin>;
 
 export type TerminalInput = (
@@ -197,7 +200,7 @@ export type TerminalInput = (
   | { requestId: string; content: string; status: 'failed'; code: string; acceptedAt: string; failedAt: string; deadlineAt?: string }
   | { requestId: string; content: string; status: 'cancelled'; acceptedAt: string; cancelledAt: string; deadlineAt?: string }
   | { requestId: string; content: string; status: 'blocked'; code: string; acceptedAt: string; blockedAt: string; deadlineAt?: string }
-) & { branchId?: string; continuation?: WorkflowContinuation };
+) & { branchId?: string; continuation?: WorkflowContinuation; selection?: ConfigurationValues };
 
 export type InputRecord = (AcceptedInput | TerminalInput) & Partial<RoundOrigin>;
 
@@ -523,6 +526,7 @@ export class Session {
       trackTool: ref => this.trackTool(ref),
       attemptObservation: (ref, number) => this.attemptObservation(ref, number),
       recordAttempt: (requestId, requestRef, attempt) => this.recordDelegationAttempt(requestId, requestRef, attempt),
+      selectionFor: requestId => this.selectionFor(requestId),
     };
   }
 
@@ -741,15 +745,44 @@ export class Session {
     }
     if (branchId !== undefined) record.branchId = branchId;
     assertAdmissionBranch(this.channel.kind, this.journal.records, branchId);
+    // initial/progress callbacks may configure: fix the layer they left behind.
+    this.stampSelection(record, changes);
     this.admitChanges(changes, record, this.channel.kind === 'workflow' ? 'workflow-start' : undefined);
     const submission = this.registerSubmission(requestId);
-    submission.attach(this.driveBinding(this.bindingFor(), submission, record, content, changes));
+    submission.attach(this.driveBinding(this.bindingFor(), submission, record, changes));
     return submission;
   }
 
   /** Continue one selected rewind branch from its fixed workflow checkpoint. */
   async continueWorkflow(requestId: string, options: { branchId: string }): Promise<Submission> {
     return continueWorkflow(this, requestId, options);
+  }
+
+  /** Copy the resolved selection onto one input that is about to commit.
+
+      Host defaults over the explicit layer, including an empty layer. This
+      runs after every host staging callback and immediately before the
+      append, so a `configure` a callback performed is the layer this input
+      fixes. The copy is not a pointer at that layer: a later configure, clear
+      or rebind does not change this record. A selected `timeoutMs` replaces
+      the deadline the staging pass already computed from the channel ceiling.
+      A revision of this same input that the batch staged is a copy taken
+      before this call, so it is stamped too; the journal and the mirror must
+      carry the same fixed fact. */
+  stampSelection(record: { requestId: string; deadlineAt?: string; selection?: ConfigurationValues }, changes: readonly Change[] = []): void {
+    const declared = this.configurationSurface();
+    const selection = projectValues(declared.values, this.explicitLayer());
+    record.selection = selection;
+    const timeout = selection.limits?.timeoutMs;
+    if (typeof timeout === 'number' && Number.isSafeInteger(timeout) && record.deadlineAt !== undefined) {
+      record.deadlineAt = deadlineAfter(timeout);
+    }
+    for (const change of changes) {
+      if (change.id !== `input:${record.requestId}` || change.value === record) continue;
+      const staged = change.value as { requestId: string; deadlineAt?: string; selection?: ConfigurationValues };
+      staged.selection = record.selection;
+      if (record.deadlineAt !== undefined) staged.deadlineAt = record.deadlineAt;
+    }
   }
 
   /** Commit one admission batch, then mirror it into the input projections. */
@@ -768,7 +801,7 @@ export class Session {
 
   /** Drive one admitted continuation or loop round through the original workflow strategy. */
   launchWorkflowRound(submission: Submission, record: InputRecord, changes: readonly Change[]): void {
-    submission.attach(this.driveBinding(this.channel, submission, record, record.content, changes));
+    submission.attach(this.driveBinding(this.channel, submission, record, changes));
   }
 
   /** The declared channel resolved into its runtime binding, once per admitted input. */
@@ -948,6 +981,24 @@ export class Session {
   configuration(): ConfigurationView {
     this.check('read');
     return this.configurationView();
+  }
+
+  /** What one dispatch copies from: the admitted input's recorded selection and its host facts.
+
+      `record` is the committed input record, never a live projection of the
+      current layer. An id this session never admitted yields an empty record,
+      which keeps the caller's own binding. */
+  selectionFor(requestId: string): SelectionSource {
+    const record = this.inputs.get(requestId) ?? this.journal.records.get(`input:${requestId}`);
+    return { record: isJsonObject(record) ? record : {}, host: this.selectionHost() };
+  }
+
+  /** Host facts one stored selection resolves against. */
+  private selectionHost(): SelectionHost {
+    return {
+      modelFor: model => this.configureModels().get(model),
+      presetFor: (selector, presetId) => this.channel.instructionPresets?.[selector]?.[presetId],
+    };
   }
 
   /** Replace the sparse explicit layer and return the public view.
@@ -1303,7 +1354,8 @@ export class Session {
       cancelledAt: stop.requestedAt || now(),
       ...(record.deadlineAt === undefined ? {} : { deadlineAt: record.deadlineAt }),
     };
-    return { ...keepOrigin(record), ...terminal };
+    // A stop closes the input, not the selection it had already fixed.
+    return { ...keepOrigin(record), ...(record.selection === undefined ? {} : { selection: record.selection }), ...terminal };
   }
 
   /** Report whether this session's input already reached a terminal or checkpoint state. */
@@ -1835,7 +1887,7 @@ export class Session {
       A close() abort is not a business failure: the input keeps its recoverable
       checkpoint, so no terminal is persisted and close() publishes the
       stop-unknown projection in memory instead. */
-  private async driveBinding(channel: Channel, submission: Submission, record: InputRecord, content: string, changes: readonly Change[]): Promise<void> {
+  private async driveBinding(channel: Channel, submission: Submission, record: InputRecord, changes: readonly Change[]): Promise<void> {
     try {
       if (pathWorkflow(channel)) {
         const workflow = this.workflowState();
@@ -1847,7 +1899,7 @@ export class Session {
         return;
       }
       if (channel.kind !== 'generation') throw new ServiceError('invalid-channel');
-      await runGeneration(this, channel, submission, record, content);
+      await runGeneration(this, channel, submission, record);
     } catch (error) {
       if (submission.signal.aborted && !this.settled(record.requestId)) return;
       this.finalize(submission, record, error instanceof ServiceError ? error.code : 'internal-error');

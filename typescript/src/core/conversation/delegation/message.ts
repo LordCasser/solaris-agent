@@ -12,9 +12,10 @@ import { now } from '../../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation.js';
 import { messageChange } from '../conversation.js';
 import { claim, deliver } from '../inbox.js';
-import { buildInteractiveMessages } from '../../context/messages.js';
+import { buildInteractiveMessages, guardPrefix } from '../../context/messages.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import type { FrozenRequest } from '../../model/request.js';
+import { applySelection, attachSources, selectorOf } from '../../model/selection.js';
 import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../model/attempt.js';
 import { ModelError } from '../../../errors/modelError.js';
 import type { Caller, ConversationEntry, DelegationState, InboxRecord } from './state.js';
@@ -144,14 +145,22 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
     turnId: caller.turnId,
     ...(origin.child === undefined ? {} : { parent: origin.child.record.parent }),
   });
-  const frozen = buildRequest(target.source.configuration, target.source.model, messages, attribution);
+  // The ask is owned by the asking input, so it copies that input's selection
+  // under the target conversation's selector; the target keeps its own binding.
+  const selection = state.port.selectionFor(caller.requestId);
+  const selected = applySelection(selection.host, {
+    record: selection.record, selector: selectorOf(target.key, state.port.records.get(target.key)),
+    source: target.source.configuration, entry: target.source.model, messages, prefix: guardPrefix,
+  });
+  const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution);
+  attachSources(frozen.record, selection.record);
   frozen.record.historySource = structuredClone(prepared.historySource);
   frozen.record.historyUntilCommit = prepared.untilCommit;
   caller.qualify?.();
   state.commit([{ id: `request:${frozen.ref}`, value: frozen.record }]);
   state.port.check('execute');
   const secret = state.port.secretFor(target.source.provider);
-  if (exceedsContext(frozen.record, target.source.model)) throw new ServiceError('context-budget');
+  if (exceedsContext(frozen.record, selected.entry)) throw new ServiceError('context-budget');
   const pending = pendingAttempt();
   caller.qualify?.();
   if (!state.port.recordAttempt(caller.requestId, frozen.ref, pending)) throw new ServiceError('cancelled');

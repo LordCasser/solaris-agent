@@ -23,6 +23,9 @@ export function invocationPort(source: WorkflowPort, signal: AbortSignal, qualif
     deadline: () => deadline,
     settled,
     record: () => source.record(),
+    // A selection is a read-only fact of the admitted input; the view passes
+    // it through without extending the invocation's own eligibility.
+    selection: () => source.selection(),
     readContext: key => { live(); const history = source.readContext(key); live(); return { ...history, recheck: () => { live(); history.recheck(); live(); } }; },
     appendContext: changes => { if (settled()) return false; live(); return source.appendContext(changes); },
     append: changes => { live(); source.append(changes); },

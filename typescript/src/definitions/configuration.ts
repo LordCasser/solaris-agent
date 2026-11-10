@@ -124,6 +124,13 @@ export type ConfigurationView = {
 /** One host instruction preset: a display label and the private text behind it. */
 export type InstructionPresetsDeclaration = Record<string, { label?: string; value: string }>;
 
+/** Private preset text by selector and preset id: the deployment page, not the caller's.
+
+    The journal stores only the preset id. Dispatch resolves that id against
+    this table, which is the channel's own declaration, never the explicit
+    layer. */
+export type InstructionPresetTable = Readonly<Record<string, Readonly<Record<string, string>>>>;
+
 /** One conversation selector as the host declares it. */
 export type ConversationDeclaration = {
   instructions?: InstructionPresetsDeclaration;
@@ -331,6 +338,26 @@ function knowledgeSurface(declared: unknown): { options: readonly string[]; valu
   const ids = 'ids' in declared ? declared.ids : [];
   if (!Array.isArray(ids) || new Set(ids).size !== ids.length || ids.some(id => typeof id !== 'string' || id === '')) throw invalid();
   return { options: [...ids], values: [] };
+}
+
+/** Capture the private preset text one declaration keeps off its public snapshot.
+
+    Keyed by selector and preset id. The frozen surface keeps only the display
+    label, so this is the one place the deployment's instruction text stays:
+    the channel holds it, and nothing writes it to the journal. A missing or
+    empty declaration captures nothing. */
+export function captureInstructionPresets(declaration: unknown): InstructionPresetTable {
+  if (!isJsonObject(declaration) || !isJsonObject(declaration.conversations)) return {};
+  const captured: Record<string, Readonly<Record<string, string>>> = {};
+  for (const [selector, choice] of Object.entries(declaration.conversations)) {
+    if (!isJsonObject(choice) || !isJsonObject(choice.instructions)) continue;
+    const texts: Record<string, string> = {};
+    for (const [presetId, preset] of Object.entries(choice.instructions)) {
+      if (isJsonObject(preset) && typeof preset.value === 'string') texts[presetId] = preset.value;
+    }
+    if (Object.keys(texts).length > 0) captured[selector] = texts;
+  }
+  return captured;
 }
 
 /** Validate one public configuration surface and freeze its read snapshot.

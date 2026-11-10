@@ -17,6 +17,7 @@ import type { ProviderModel } from '../../../definitions/provider.js';
 import type { Sampling } from '../../../definitions/configOptions.js';
 import type { HistoryMessage } from '../../context/messages.js';
 import type { ObservationPort } from '../../model/observation.js';
+import type { SelectionSource } from '../../model/selection.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import type { CallRecord } from '../../tool/records.js';
 import type { Change } from '../../../storage/journal.js';
@@ -117,6 +118,8 @@ export type DelegationPort = ObservationPort & {
   deadlineFor(requestId: string): string | undefined;
   inputSettled(requestId: string): boolean;
   recordAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean;
+  /** One admitted input's fixed selection, as its own dispatch copies it. */
+  selectionFor(requestId: string): SelectionSource;
 };
 
 /** One accepted internal message; `messageId` is the sending callRef. */

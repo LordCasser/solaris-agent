@@ -35,6 +35,7 @@ import { stageOpenClosures, stageRunningClosures } from '../core/conversation/de
 import { stageTurnClosures } from '../core/conversation/delegation/child.js';
 import { CHILD_PREFIX } from '../core/conversation/delegation/state.js';
 import { captureHistory, readContext, readHistory } from './history.js';
+import type { SelectionSource } from '../core/model/selection.js';
 import { requireCurrentBranch } from './branchControl.js';
 import type { InputRecord, Session } from './session.js';
 import { stopWaitMs } from './session.js';
@@ -366,6 +367,11 @@ export class WorkflowSession implements WorkflowPort {
   /** Authorize and project one captured conversation version for its next round. */
   readContext(conversationKey: string) {
     return readContext(this.session, captureHistory(this.session), conversationKey);
+  }
+
+  /** The bound input's fixed selection; a phase never reads the current layer. */
+  selection(): SelectionSource {
+    return this.session.selectionFor(this.requestId);
   }
 
   /** Compaction never publishes into a stopped input or a different branch. */

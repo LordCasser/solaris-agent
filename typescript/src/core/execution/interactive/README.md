@@ -28,6 +28,6 @@ S5 主 step 在每轮冻结前及 plain/end 完成门调用 session 提供的主
 
 ## 文件
 
-- `turn.ts` — `TurnContext` 提交端口（含一次固定 `readContext`、停止/当前分支守卫的 `appendContext` 与摘要 attempt sink）,共享 compaction 调用及原 answer 派发;F7 两个可选委派钩子分别是 `beforeRound`（每轮冻结前续行已接纳等待并消费内部消息）和 `readyToFinish`（完成候选前先消费消息并 join 所属 child）；消费 `TurnOutcome`,由 `runTurn` 的 `freeze`（返回冻结请求与其 History `recheck`）、`send`（派发前每轮 `execute` 检查 + F12 D4 窗口复核）、`accept`、`runTools` 与 `validatedOutput` 完成冻结/授权/派发/工具批次/校验/结算循环。
+- `turn.ts` — `TurnContext` 提交端口（含一次固定 `readContext`、该输入已冻结的 `selection`（目录与私有预设表的宿主事实）、停止/当前分支守卫的 `appendContext` 与摘要 attempt sink）,共享 compaction 调用及原 answer 派发;F7 两个可选委派钩子分别是 `beforeRound`（每轮冻结前续行已接纳等待并消费内部消息）和 `readyToFinish`（完成候选前先消费消息并 join 所属 child）；消费 `TurnOutcome`,由 `runTurn` 的 `freeze`（按 `selection` 取模型/额度/普通工具/`skill:<id>` 与 `main` 预设前缀后返回冻结请求与其 History `recheck`;`TurnContext.tools` 与 `toolChain.definitions` 由 session 用同一份工具名单收窄,未提供的普通工具无法派发）、`send`（派发前每轮 `execute` 检查 + F12 D4 窗口复核）、`accept`、`runTools` 与 `validatedOutput` 完成冻结/授权/派发/工具批次/校验/结算循环。
 
 上一级：[execution](../README.md) · [TypeScript README](../../../../README.md) · 共同合同：[interactive-channel](../../../../../openspec/specs/interactive-channel/spec.md)、[tool-conversations](../../../../../openspec/specs/tool-conversations/spec.md)

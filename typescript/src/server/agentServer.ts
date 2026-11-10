@@ -818,6 +818,8 @@ function adoptDelegation(delegation: Delegation): Delegation {
 function adoptChannel(channel: Channel): Channel {
   const adopted = adoptDeclaration(channel);
   if (channel.configuration !== undefined) adopted.configuration = clone(channel.configuration);
+  // 私有预设正文与快照一起随装配对象独立:宿主后来的声明修改不能改写在途 session。
+  if (channel.instructionPresets !== undefined) adopted.instructionPresets = clone(channel.instructionPresets);
   return adopted;
 }
 

@@ -288,6 +288,7 @@ test('controlled TurnContext without adoption keeps the original outcome shape; 
       channel: chat(), model: largeProvider.models[0], provider: largeProvider,
       protocol: { async *stream() { yield { type: 'result', ...source, responseRef: 'forged' } as ModelEvent; } },
       requestId: 'r1', turnId: 'turn', deadlineAt: undefined, tools: [], toolChain: null,
+      selection: { record: {}, host: { modelFor: () => undefined, presetFor: () => undefined } },
       readContext: () => ({ historySource: { branchId: null, head: null, untilCommit: 0, conversationKey: 'conversation', conversationId: 'main' },
         messages: [{ index: 0, role: 'user', content: 'go', createdAt: 'time' }], original: [], records: new Map(), compaction: null, untilCommit: 0, recheck() {} }),
       settled: () => false, appendContext: () => true, recordSummaryAttempt: () => true,

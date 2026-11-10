@@ -22,6 +22,7 @@ import { buildInteractiveMessages } from '../../context/messages.js';
 import type { TurnOutcome } from '../turn.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import type { FrozenRequest } from '../../model/request.js';
+import { applySelection, attachSources, selectorOf } from '../../model/selection.js';
 import { ModelError } from '../../../errors/modelError.js';
 import { runToolBatch } from '../../tool/batch.js';
 import { countTurnCalls } from '../../tool/records.js';
@@ -275,7 +276,17 @@ async function runRound(state: DelegationState, child: Child): Promise<boolean> 
   const attribution = requestAttribution(state.port.channel.kind, 'answer', child.record.requestId, child.record);
   const history = state.port.readContext(child.record.key);
   child.qualify();
-  const frozen = buildRequest(child.binding.configuration, child.binding.model, buildInteractiveMessages(history.messages), attribution, child.modelTools);
+  // A child dispatches under the selection of the input that created it; the
+  // target's selector fixes its own model, budget and ordinary tools.
+  const selection = state.port.selectionFor(child.record.requestId);
+  const selected = applySelection(selection.host, {
+    record: selection.record, selector: selectorOf(child.record.key, child.record),
+    source: child.binding.configuration, entry: child.binding.model,
+    messages: buildInteractiveMessages(history.messages), specs: child.modelTools,
+    ordinary: child.binding.configuration.tools,
+  });
+  const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
+  attachSources(frozen.record, selection.record);
   child.qualify();
   frozen.record.historySource = structuredClone(history.historySource);
   state.commit([{ id: `request:${frozen.ref}`, value: frozen.record }]);

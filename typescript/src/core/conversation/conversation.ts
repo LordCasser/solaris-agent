@@ -3,7 +3,7 @@ import type { ContentBlock } from '../../llm/types.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { Change } from '../../storage/journal.js';
 import { isJsonObject } from '../../util/json.js';
-import { loadGuard } from '../context/messages.js';
+import { guardPrefix } from '../context/messages.js';
 
 export const CONVERSATION_ID = 'main';
 
@@ -51,9 +51,7 @@ function corrupt(): ServiceError {
 
 /** Build the private initialization prefix: guard fence plus declared instructions. */
 function prefixMessage(instructions: string, createdAt: string): ConversationMessage {
-  const fence = loadGuard();
-  const content = instructions ? `${fence}\n\n${instructions}` : fence;
-  return { index: PREFIX_INDEX, role: 'system', content, createdAt };
+  return { index: PREFIX_INDEX, role: 'system', content: guardPrefix(instructions), createdAt };
 }
 
 /** Build the initialization batch: the main conversation and its physical prefix message. */

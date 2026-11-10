@@ -2,10 +2,12 @@
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { ModelMessage, ModelResult, ModelTool } from '../../../llm/types.js';
 import { bindInput, withRequest } from '../../../records/checkpoint.js';
-import { buildGenerationMessages } from '../../context/messages.js';
+import { buildGenerationMessages, fencePrefix } from '../../context/messages.js';
 import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../model/attempt.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
-import type { FrozenRequest } from '../../model/request.js';
+import { applySelection, attachSources } from '../../model/selection.js';
+import type { FrozenRequest, RequestSource } from '../../model/request.js';
+import type { ProviderModel } from '../../../definitions/provider.js';
 import type { WorkflowPort } from './port.js';
 
 /** Enforce the no-tool completion contract and return the plain text. */
@@ -33,9 +35,9 @@ function registerAttempt(port: WorkflowPort, requestRef: string): string | null 
 
     A direct workflow sample runs in no conversation of its own, so its owner
     is the admitted input alone. */
-function persist(port: WorkflowPort, source: { model: string; sampling: { maxOutputTokens?: number } }, binding: ReturnType<WorkflowPort['binding']>, messages: ModelMessage[], tools?: readonly ModelTool[]): { requestRef: string; record: FrozenRequest } {
+function persist(port: WorkflowPort, source: RequestSource, entry: ProviderModel, messages: ModelMessage[], tools?: readonly ModelTool[]): { requestRef: string; record: FrozenRequest } {
   const attribution = requestAttribution(port.channel.kind, 'answer', port.requestId);
-  const frozen = buildRequest(source, binding.model, messages, attribution, tools);
+  const frozen = buildRequest(source, entry, messages, attribution, tools);
   port.persistRequest(frozen.ref, frozen.record);
   return { requestRef: frozen.ref, record: frozen.record };
 }
@@ -73,8 +75,13 @@ export async function dispatch(port: WorkflowPort, binding: ReturnType<WorkflowP
 export async function sampleDirect(port: WorkflowPort, key: string, configuration: string, material: string | undefined): Promise<string> {
   port.check('execute');
   const binding = port.binding(configuration);
-  const messages = buildGenerationMessages(binding.configuration.instructions, material ?? '');
-  const frozen = persist(port, binding.configuration, binding, messages);
+  const selection = port.selection();
+  const selected = applySelection(selection.host, {
+    record: selection.record, selector: configuration, source: binding.configuration,
+    entry: binding.model, messages: buildGenerationMessages(binding.configuration.instructions, material ?? ''),
+  });
+  const frozen = persist(port, selected.source, selected.entry, selected.messages);
+  attachSources(frozen.record, selection.record);
   const { result, startedAt } = await dispatch(port, binding, frozen);
   let text: string;
   try {

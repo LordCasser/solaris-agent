@@ -3,8 +3,8 @@ import { ServiceError } from '../errors/serviceError.js';
 import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits, readSampling } from './configOptions.js';
 import type { Limits, Sampling } from './configOptions.js';
-import { freezeSurface } from './configuration.js';
-import type { ConfigurationDeclaration, ConfigurationSurface } from './configuration.js';
+import { captureInstructionPresets, freezeSurface } from './configuration.js';
+import type { ConfigurationDeclaration, ConfigurationSurface, InstructionPresetTable } from './configuration.js';
 import { parseDelegation } from './delegation.js';
 import type { Delegation, DelegationInput } from './delegation.js';
 import { splitModel } from './provider.js';
@@ -34,6 +34,8 @@ export type InteractiveChannel = {
   delegation?: Delegation;
   /** The frozen public configuration surface; absent opens nothing. */
   configuration?: ConfigurationSurface;
+  /** Private preset text by selector; never part of the public snapshot. */
+  instructionPresets?: InstructionPresetTable;
   /** The declared check of one `end` candidate; absent accepts any object. */
   readOutput?: EndReadOutput;
 };
@@ -86,5 +88,7 @@ export function defineInteractiveChannel(input: InteractiveChannelInput): Intera
   if (raw.readOutput !== undefined) channel.readOutput = raw.readOutput as EndReadOutput;
   const configuration = freezeSurface(channel, raw.configuration);
   if (configuration !== undefined) channel.configuration = configuration;
+  const presets = captureInstructionPresets(raw.configuration);
+  if (Object.keys(presets).length > 0) channel.instructionPresets = presets;
   return channel;
 }

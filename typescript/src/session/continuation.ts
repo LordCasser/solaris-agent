@@ -87,6 +87,8 @@ export function continueWorkflow(session: Session, requestId: string, options: {
     return accepted;
   }
   assertTarget(session, branchId, staged.record.continuation?.head);
+  // History reads may have configured; the continuation fixes what it sees now.
+  session.stampSelection(staged.record, staged.changes);
   session.admitChanges(staged.changes, staged.record);
   const submission = session.registerSubmission(requestId);
   if (staged.wakeup) session.launchWorkflowRound(submission, staged.record, staged.changes);
