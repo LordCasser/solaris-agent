@@ -4,8 +4,10 @@ import shutil
 from pathlib import Path
 
 from ..core.conversation import init_changes
+from ..core.tool import mcp as mcp_runtime
 from ..core.tool import registry as tool_registry
 from ..definitions import split_model, validate_provider
+from ..definitions.mcp_tool import McpToolSource, convert_face
 from ..definitions.tool import RESERVED_NAMES
 from ..errors import ServiceError
 from ..llm import ChatCompletions
@@ -131,15 +133,45 @@ def _close_quietly(journal) -> None:
         pass
 
 
-def create_agent_server(*, data_dir, channels, providers, authorize, resolve_credential,
-                        protocol=None, registered_tools=None):
+def _mcp_registration(sources) -> list:
+    """Convert each already-connected MCP source into a registration face.
+
+    Assembly does not connect. An unconnected source refuses with
+    `invalid-channel` and names that source; conversion keeps the existing
+    reserved-name and conflict refusals. Nothing here opens or closes a
+    connection — the source owns that lifecycle — so a refused assembly
+    leaves the host's connections as they were and creates no server.
+    """
+    faces = []
+    for source in sources:
+        if not isinstance(source, McpToolSource):
+            raise ServiceError("invalid-tool")
+        connection = source.connection
+        if connection is None:
+            raise ServiceError("invalid-channel", details={
+                "toolSource": " ".join(source.command),
+                "reason": "mcp-source-not-connected"})
+        faces.append((connection, convert_face(connection, source)))
+    return faces
+
+
+def create_agent_server(*, data_dir, channels, providers, authorize,
+                        resolve_credential, protocol=None,
+                        registered_tools=None, mcp_sources=None):
     """Validate deployment declarations and assemble one in-process server.
 
-    `registered_tools` is the server-level tool registry; an interactive
-    channel's declared `tools` names resolve against it at assembly (an
-    unregistered name rejects with `invalid-channel`), and the resolved list
-    is that channel's user-tool upper bound. A workflow channel resolves
-    each of its `execute.configurations` the same way, per configuration.
+    Assembly is synchronous. `registered_tools` is the server-level tool
+    registry; an interactive channel's declared `tools` names resolve
+    against it (an unregistered name rejects with `invalid-channel`), and
+    the resolved list is that channel's user-tool upper bound. A workflow
+    channel resolves each of its `execute.configurations` the same way, per
+    configuration.
+
+    `mcp_sources` are MCP tool sources the host already connected with
+    `source.connect()`. Assembly resolves the registration face from the
+    tools each source has listed and intersects that face with
+    `channel.tools`. An unconnected source rejects with `invalid-channel`
+    naming the source, before any session exists.
     """
     if not callable(authorize) or not callable(resolve_credential):
         raise ServiceError("invalid-callbacks")
@@ -149,7 +181,30 @@ def create_agent_server(*, data_dir, channels, providers, authorize, resolve_cre
         if checked["id"] in catalog:
             raise ServiceError("invalid-provider-id")
         catalog[checked["id"]] = checked
-    registry = tool_registry.build_registry(registered_tools)
+    sources = list(mcp_sources) if mcp_sources is not None else []
+    connections = _mcp_registration(sources)
+    registry = tool_registry.build_registry(
+        list(registered_tools or [])
+        + [tool for _connection, face in connections for tool in face])
+    bindings = _channel_bindings(catalog, registry, channels)
+    directory = Path(data_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    return AgentServer(data_dir=directory, bindings=bindings, authorize=authorize,
+                       resolve_credential=resolve_credential,
+                       protocol=protocol if protocol is not None else ChatCompletions(),
+                       registered_tools=registered_tools,
+                       mcp_connections=connections)
+
+
+def _channel_bindings(catalog, registry, channels) -> dict:
+    """Resolve every channel to its runnable binding over one registry.
+
+    Interactive channels resolve their declared tool names against the
+    registry (an unregistered name refuses with `invalid-channel`); workflow
+    and loop channels resolve each configuration and delegation target the
+    same way. The resolved names are also the channel's implementation
+    identity, hashed into its availableHash.
+    """
     bindings = {}
     for channel in channels:
         if channel.name in bindings:
@@ -172,11 +227,45 @@ def create_agent_server(*, data_dir, channels, providers, authorize, resolve_cre
             channel, provider, entry, tools, configurations, delegation))
         bindings[channel.name] = (channel, provider, entry, tools, configurations,
                                   delegation, available_hash)
-    directory = Path(data_dir)
-    directory.mkdir(parents=True, exist_ok=True)
-    return AgentServer(data_dir=directory, bindings=bindings, authorize=authorize,
-                       resolve_credential=resolve_credential,
-                       protocol=protocol if protocol is not None else ChatCompletions())
+    return bindings
+
+
+def _resolved(names, registry) -> list:
+    """The declared names ∩ registry, preserving declaration order."""
+    return [registry[name] for name in names if name in registry]
+
+
+def _refreshed_binding(binding, registry) -> tuple:
+    """One channel's binding re-resolved after an MCP refresh.
+
+    Refresh-time resolution is the declared names ∩ current registry: a tool
+    its source no longer lists drops out of the face (calls to it land on
+    the existing `tool-not-allowed` semantics) instead of refusing the
+    refresh. Workflow/loop configurations and delegation targets re-resolve
+    the same way, and the implementation identity recomputes from the new
+    face — a name change moves the deployed hash, a schema-only change does
+    not (the hash covers resolved tool names).
+    """
+    channel, provider, entry, _tools, configurations, delegation, _hash = binding
+    tools = (_resolved(channel.tools, registry)
+             if channel.kind == "interactive" else [])
+    configurations = {name: (config, config_entry, config_provider,
+                             _resolved(config.tools, registry))
+                      for name, (config, config_entry, config_provider, _face)
+                      in configurations.items()}
+    if delegation is not None:
+        delegation = {"targets": {name: (config, config_entry, config_provider,
+                                         _resolved(config.tools, registry))
+                                  for name, (config, config_entry,
+                                             config_provider, _face)
+                                  in delegation["targets"].items()},
+                      "maxGeneration": delegation["maxGeneration"],
+                      "maxChildren": delegation["maxChildren"]}
+    available_hash = implementation_hash(implementation_descriptor(
+        channel, provider, entry, tools, configurations, delegation))
+    return (channel, provider, entry, tools, configurations, delegation,
+            available_hash)
+
 
 
 class AgentServer:
@@ -191,16 +280,92 @@ class AgentServer:
 
     _owners = set()
 
-    def __init__(self, *, data_dir, bindings, authorize, resolve_credential, protocol):
+    def __init__(self, *, data_dir, bindings, authorize, resolve_credential,
+                 protocol, registered_tools=None, mcp_connections=None):
         self._data_dir = data_dir
         self._bindings = bindings
         self._authorize = authorize
         self._resolve_credential = resolve_credential
         self._protocol = protocol
+        self._local_tools = list(registered_tools or [])
+        self._mcp = {id(connection.source): (connection, face)
+                     for connection, face in (mcp_connections or [])}
         self._lock = VolumeLock(data_dir)
         self._closed = False
         self._sessions = {}
         AgentServer._owners.add(self)
+
+    async def refresh_mcp_tools(self, source) -> dict:
+        """Reconnect one declared MCP source and replace its registered face.
+
+        Reconnects, re-lists and re-converts, then rebuilds the whole
+        registration face: the refreshed source's new definitions replace its
+        old ones, every other source and the local registrations stay
+        untouched, and each channel's face re-resolves as its declared names
+        ∩ the new registry. Only after the complete candidate registry and
+        bindings validate does the swap commit — live sessions move onto the
+        new faces for their NEXT model round, while a turn already driving
+        keeps the face its specs froze with, so a frozen request never
+        silently switches parameters. Any failure keeps the entire old face
+        and raises (`invalid-channel` family for a broken connection;
+        conversion keeps the existing reserved-name and conflict refusals) —
+        never a half update. The source stores the replacement only then;
+        the previous connection closes only after the swap. A second
+        `source.connect()` is not a refresh: it returns the stored
+        connection. Returns the tool-name diff against the replaced face:
+        `{"added": [...], "removed": [...]}`, sorted.
+        """
+        if self._closed:
+            raise ServiceError("server-closed")
+        if not isinstance(source, McpToolSource):
+            raise ServiceError("invalid-tool")
+        current = self._mcp.get(id(source))
+        if current is None:
+            raise ServiceError("invalid-channel", details={
+                "reason": "unknown-mcp-source"})
+        old_connection, old_face = current
+        connection = await mcp_runtime.connect(source)
+        try:
+            face = convert_face(connection, source)
+            candidate = list(self._local_tools)
+            for key, (_existing, existing_face) in self._mcp.items():
+                candidate.extend(face if key == id(source) else existing_face)
+            registry = tool_registry.build_registry(candidate)
+            bindings = {name: _refreshed_binding(binding, registry)
+                        for name, binding in self._bindings.items()}
+        except BaseException:
+            await connection.aclose()
+            raise
+        self._bindings = bindings
+        self._mcp[id(source)] = (connection, face)
+        source._store(connection)
+        self._refresh_sessions(bindings)
+        await old_connection.aclose()
+        old_names = {tool.name for tool in old_face}
+        new_names = {tool.name for tool in face}
+        return {"added": sorted(new_names - old_names),
+                "removed": sorted(old_names - new_names)}
+
+    def _refresh_sessions(self, bindings) -> None:
+        """Move live sessions onto the refreshed binding faces.
+
+        Sessions hold their assembly faces as copies, so a refresh replaces
+        them wholesale (never in place): the next turn of an existing session
+        resolves the new face, while a turn already driving keeps its own
+        captured list. Workflow configurations and delegation targets move
+        the same way, and the presented implementation identity follows the
+        recomputed hash (bound hashes stay — rebind remains explicit).
+        """
+        for session in self._sessions.values():
+            binding = bindings.get(session.channel.name)
+            if binding is None:
+                continue
+            (_channel, _provider, _entry, tools, configurations, delegation,
+             available_hash) = binding
+            session.tools = tools
+            session.configurations = dict(configurations)
+            session.delegation = delegation
+            session.available_hash = available_hash
 
     def _journal_path(self, channel, session_id) -> Path:
         """The journal file path of one session on this volume."""
@@ -610,11 +775,13 @@ class AgentServer:
         """Settle in-flight work, close every journal, then release the volume lock.
 
         Every started attempt is cancelled and awaited before its journal
-        closes, within each session's own bound. One session's cleanup failure
-        — a service error, an unexpected exception, or a cancellation of this
-        call — does not stop the others: the server ends up closed, the volume
-        ownership is always released, and the first failure is re-raised after
-        cleanup completes.
+        closes, within each session's own bound. MCP tool connections close
+        after the sessions settle (an in-flight MCP call finishes on its own
+        connection first). One session's or connection's cleanup failure — a
+        service error, an unexpected exception, or a cancellation of this
+        call — does not stop the others: the server ends up closed, the
+        volume ownership is always released, and the first failure is
+        re-raised after cleanup completes.
         """
         failure = None
         try:
@@ -628,6 +795,12 @@ class AgentServer:
         finally:
             self._closed = True
             AgentServer._owners.discard(self)
+            for connection, _face in self._mcp.values():
+                try:
+                    await connection.aclose()
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
             self._lock.close()
         if failure is not None:
             raise failure

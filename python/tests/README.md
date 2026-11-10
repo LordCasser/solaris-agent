@@ -13,6 +13,9 @@ P1 第二批回归测试(见 `test_p1b.py`,18 项,对应 F5/F6 review 九项):�
 
 **文件**
 
+- `test_mcp_tools.py`:16 项(close-contract-gaps A)——MCP 双路注册与重连刷新:mcp 2.3.0 官方内存 transport(`create_client_server_memory_streams`)+ 真实低层 `Server` runner 与真实 `ClientSession`,仅替换 `core/tool/mcp._stdio_transport` seam;装配前 `await source.connect()`,同步 `create_agent_server` 消费已列工具。覆盖转换规则(name 前缀/schema 0.1.0 子集拒绝超集并报字段/sources=`mcp:<命令>:<工具>`/replay=unsafe)、保留名与冲突拒绝、未连接源 invalid-channel 且零 session、连接失败 invalid-channel 且不留半连接、未装依赖时 connect 报 unsupported-capability 而本地装配不受影响;完整执行事实路径(prepared 授权/撤权 not-executed/证据与回执/MCP error→tool-failed/非 text→invalid-tool-result/本地工具并行全绿);refresh(源移除→面移除+tool-not-allowed、重加→面恢复、schema 变化跟随、断连失败旧面保持、未刷新调用按执行如实失败、未装依赖刷新失败旧面保持、未知源拒绝);已冻结请求沿轮首捕获面执行、刷新不静默改参、下一轮用新面。
+
+
 - `test_session_watch_inputs.py`：15项／15子例原input状态观察，真实generation、workflow／loop的已提交progress与同组terminal result，queued／shared steer／discarded、固定旧branch和旧轮、blocked不关流；内部cache/candidate不造progress，JSON bool与number身份、逐event当前材料read和撤权、注册授权重入、32含result组、aclose／close退出。父代混合watch43项／71子例与独立15项及原公开同／异参probe修后通过。多callRef共享preparedRef只保一份raw与一份decoded对象，530KiB单体或两个不同大ref仍在首snapshot前拒绝，已关闭材料预算finding；消息／delta／preview另项。
 
 - `test_session_watch_tools.py`：18项混合activity→tool交付，真实主/child/workflow/loop原seq/CID与同组runtime、初始首插序/后续changed IDs、逐项双metadata授权与close/aclose/overflow重入、32含当前组的预算及空组/末项立即释放、额外409和取消退出、后项坏字段惰性失败、单次恢复与正文/附件/参数序列化零调用、真实拒写零通知与冷开零执行。旧活动综合夹具同步按type核tool真实范围后，父代六目标99项／164子例通过；独立复核46项／116子例及工具组中途溢出探针通过，已接受此项。

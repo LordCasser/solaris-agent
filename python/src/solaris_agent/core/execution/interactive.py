@@ -50,7 +50,7 @@ async def _ready_to_complete(session, record, *, extra=None) -> bool:
     return False
 
 
-async def _after_result(session, submission, record, specs, result) -> bool:
+async def _after_result(session, submission, record, specs, tools, result) -> bool:
     """Close the turn on a plain completion; otherwise run the tool batch."""
     if session.input_settled(record["requestId"]):
         return _discard_late(session, record)
@@ -71,14 +71,15 @@ async def _after_result(session, submission, record, specs, result) -> bool:
 
     return await tool_batch.run_batch(session, session.effective_record(record),
                                       tool_batch.adopted_calls(result), complete,
-                                      response=result)
+                                      response=result, tools=tools)
 
 
-async def _round(session, submission, record, specs) -> bool:
+async def _round(session, submission, record, specs, tools) -> bool:
     """Drive one model round of the main conversation."""
 
     async def handle(result):
-        return await _after_result(session, submission, record, specs, result)
+        return await _after_result(session, submission, record, specs, tools,
+                                   result)
 
     def fail(code):
         fail_or_block(session, submission, record, code)
@@ -104,8 +105,14 @@ async def run_turn(session, submission, record) -> None:
     history, and the next request carries them in order. A standalone end
     call completes the turn with its validated arguments as the output, and
     a plain completion first joins the turn's delegated children.
+
+    The user-tool face is captured once per turn together with the frozen
+    request specs: a server-level MCP refresh that replaces the session's
+    registration face mid-turn cannot silently re-parameterize the frozen
+    request — the next turn of the same session resolves the new face.
     """
-    specs = registry.request_specs(session.tools,
+    tools = session.tools
+    specs = registry.request_specs(tools,
                                    system=delegation.state.specs_for(session))
     _sweep_stranded(session)
     while not session.input_settled(record["requestId"]):
@@ -119,5 +126,5 @@ async def run_turn(session, submission, record) -> None:
         if session.turn_interrupted(record):
             return
         if not await _round(session, submission, session.effective_record(record),
-                            specs):
+                            specs, tools):
             return

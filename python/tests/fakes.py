@@ -88,13 +88,15 @@ def make_server(data_dir, protocol, authorize=None, limits=None, sampling=None):
 
 def make_interactive_server(data_dir, protocol, authorize=None, limits=None,
                             tools=None, registered=None,
-                            instructions="Chat briefly."):
+                            instructions="Chat briefly.", mcp_sources=None,
+                            channels=None):
     """Assemble one server over the standard test interactive channel."""
-    channel = define_interactive_channel(
-        name="chat", version="1", model="prov/text", instructions=instructions,
-        limits=limits, tools=tools)
+    if channels is None:
+        channels = [define_interactive_channel(
+            name="chat", version="1", model="prov/text", instructions=instructions,
+            limits=limits, tools=tools)]
     return create_agent_server(
-        data_dir=data_dir, channels=[channel], providers=[PROVIDER],
+        data_dir=data_dir, channels=channels, providers=[PROVIDER],
         authorize=authorize if authorize is not None else (lambda _access: True),
         resolve_credential=lambda _principal, _ref: "secret",
-        protocol=protocol, registered_tools=registered)
+        protocol=protocol, registered_tools=registered, mcp_sources=mcp_sources)

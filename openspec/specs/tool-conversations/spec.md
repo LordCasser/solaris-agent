@@ -228,7 +228,7 @@ Conversation 主请求 SHALL 按完整输入估值、输出预留和安全余量
 - **THEN** 读取能够区分已有证据与调用成功，不能将该记录计作成功配对的工具事实
 
 ### Requirement: 全局注册与分层工具选择
-SDK SHALL 另提供 MCP 工具源工厂（声明 server 启动命令，装配时连接并列出工具），把每个 MCP tool 转换为与本地工具同一形状的工具定义（名称加稳定前缀、parameters 取其 inputSchema、执行调用其 call_tool、来源标识该 server、replay 按外部副作用处理），使其经 registeredTools 参与同一参数验证、当前权限、预算、执行登记、证据持久化、配对与恢复边界。SDK SHALL 提供该工具源的显式刷新入口：重连并重新列出工具后整体替换该来源的注册面；刷新不影响已冻结请求。MCP client 依赖 SHALL 是可选的（Python 固定 modelcontextprotocol python-sdk 2.3.x，其他语言使用其最新稳定官方 client SDK）；未安装时本地工具路径零依赖。
+SDK SHALL 另提供 MCP 工具源工厂（声明 server 启动命令）；宿主在装配前显式连接该源并列出工具，连接、握手或列出失败属 `invalid-channel` 家族并发生在任何 session 之前。装配 SHALL 保持同步：以已连接源列出的工具名解析注册面并与 channel.tools 求交；未连接的源或未注册名以 `invalid-channel` 拒绝。每个 MCP tool 转换为与本地工具同一形状的工具定义（名称加稳定前缀、parameters 取其 inputSchema、执行调用其 call_tool、来源标识该 server、replay 按外部副作用处理），使其经 registeredTools 参与同一参数验证、当前权限、预算、执行登记、证据持久化、配对与恢复边界。SDK SHALL 提供该工具源的显式刷新入口：重连并重新列出工具后整体替换该来源的注册面；刷新不影响已冻结请求。MCP client 依赖 SHALL 是可选的（Python 固定 modelcontextprotocol python-sdk 2.3.x，其他语言使用其最新稳定官方 client SDK）；未安装时本地工具路径零依赖。
 
 #### Scenario: MCP 工具经统一执行事实路径
 - **WHEN** 声明了 MCP 工具源且 channel.tools 允许其名称，模型发起调用

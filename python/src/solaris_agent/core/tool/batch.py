@@ -355,7 +355,7 @@ def _parallel_active(carrier, record) -> bool:
     return True
 
 
-def _group_plan(carrier, record, calls):
+def _group_plan(carrier, record, calls, face):
     """Validate and authorize each position before any group external action."""
     ready = []
     outcomes = {}
@@ -366,7 +366,7 @@ def _group_plan(carrier, record, calls):
         if _oversized(call):
             outcomes[ref] = ("not-executed", "tool-arguments-too-large", None)
             continue
-        definition = next((tool for tool in carrier.tools
+        definition = next((tool for tool in face
                            if tool.name == call["name"]), None)
         if definition is None:
             outcomes[ref] = ("not-executed", "tool-not-allowed", None)
@@ -398,9 +398,9 @@ def _group_plan(carrier, record, calls):
     return ready, outcomes, False, True
 
 
-async def _run_parallel_group(carrier, record, calls, remainder) -> bool:
+async def _run_parallel_group(carrier, record, calls, remainder, face) -> bool:
     """Commit possible dispatches together, then pair every result in order."""
-    ready, outcomes, unknown, active = _group_plan(carrier, record, calls)
+    ready, outcomes, unknown, active = _group_plan(carrier, record, calls, face)
     if not active:
         return False
     if unknown:
@@ -480,7 +480,7 @@ async def _run_parallel_group(carrier, record, calls, remainder) -> bool:
             await asyncio.wait(pending, timeout=0)
 
 
-async def _run_parallel_batch(carrier, record, calls) -> bool:
+async def _run_parallel_batch(carrier, record, calls, face) -> bool:
     """Groups are fixed declaration positions; system calls are barriers."""
     from ..conversation.delegation import SYSTEM_TOOLS, run_tool
 
@@ -508,13 +508,15 @@ async def _run_parallel_batch(carrier, record, calls) -> bool:
                 break
             end_index += 1
         if not await _run_parallel_group(carrier, record,
-                                         calls[offset:end_index], calls[offset:]):
+                                         calls[offset:end_index], calls[offset:],
+                                         face):
             return False
         offset = end_index
     return True
 
 
-async def run_batch(carrier, record, calls, complete, *, response=None) -> bool:
+async def run_batch(carrier, record, calls, complete, *, response=None,
+                    tools=None) -> bool:
     """Execute one model tool-call batch; True continues the carrier's loop.
 
     The complete model declaration enters history first, retaining the body
@@ -527,7 +529,14 @@ async def run_batch(carrier, record, calls, complete, *, response=None) -> bool:
     alone it completes through `complete(output, extra)`. Every terminal and
     its receipt commit together; the original owner closes unpaired calls
     on abnormal termination using their saved dispatch facts.
+
+    `tools` is the user-tool face this batch dispatches against. It defaults
+    to the carrier's own face; the main interactive turn passes the face its
+    request specs froze with, so a mid-turn MCP refresh swaps the
+    registration face for later turns without silently re-parameterizing a
+    frozen request.
     """
+    face = carrier.tools if tools is None else tools
     turn_id = record["turnId"]
     dispatch.check_execution(carrier)
     if _over_limit(carrier, turn_id, calls):
@@ -548,7 +557,7 @@ async def run_batch(carrier, record, calls, complete, *, response=None) -> bool:
             return True
         return await _run_end(carrier, record, call, complete)
     if parallel:
-        return await _run_parallel_batch(carrier, record, calls)
+        return await _run_parallel_batch(carrier, record, calls, face)
     for call in calls:
         if _oversized(call):
             _reject(carrier, record, call, "tool-arguments-too-large")
@@ -566,7 +575,7 @@ async def run_batch(carrier, record, calls, complete, *, response=None) -> bool:
                 continue
             await run_tool(carrier, record, call)
             continue
-        definition = next((tool for tool in carrier.tools
+        definition = next((tool for tool in face
                            if tool.name == call["name"]), None)
         if definition is None:
             _reject(carrier, record, call, "tool-not-allowed")
