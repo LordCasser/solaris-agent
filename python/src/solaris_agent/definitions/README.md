@@ -2,7 +2,7 @@
 
 **用途**:描述使用方能装配什么:channel 工厂(generation/workflow/interactive/loop)、配置选项、Tool 与 Conversation 配置、provider/model 声明。
 
-**架构位置与职责边界**:以原生数据类型和 callable 表达的纯声明层,由包根显式导出,不依赖具体执行器(执行在 core);构造声明可执行必要的本地校验,文件 I/O、模型请求和 session 状态归实际所有者。职责详情见 [arch_example/definitions](../../../../arch_example/definitions/README.md)。
+**架构位置与职责边界**:以原生数据类型和 callable 表达的纯声明层,由包根显式导出,不依赖具体执行器(执行在 core);构造声明可执行必要的本地校验,文件 I/O、模型请求和 session 状态归实际所有者。校验通过后,`limits`、`sampling`、configuration(含 `end`)、delegation target 与工具 `parameters` 等嵌套 JSON 会深拷贝进已采用的声明,宿主再改原 dict/list 不会替换这些值;回调仍保留宿主引用。职责详情见 [arch_example/definitions](../../../../arch_example/definitions/README.md)。
 
 **当前功能**(F1-F8):
 

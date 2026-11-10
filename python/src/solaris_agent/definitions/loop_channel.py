@@ -1,5 +1,7 @@
 """Public loop channel definition: fixed-interval rounds over workflow configs."""
 
+import copy
+
 from ..errors import ServiceError
 from .delegation import parse_delegation
 from .generation_channel import _NAME, _positive
@@ -53,7 +55,7 @@ def _round_limits(limits) -> dict:
         raise ServiceError("invalid-limits")
     for value in limits.values():
         _positive(value, "invalid-limits")
-    return dict(limits)
+    return copy.deepcopy(dict(limits))
 
 
 def define_loop_channel(*, name, version, interval_ms, execute, initial, advance,

@@ -1,5 +1,7 @@
 """Public workflow channel definition: configurations plus program callbacks."""
 
+import copy
+
 from ..errors import ServiceError
 from .configuration import WorkflowConfiguration, freeze_configuration
 from .delegation import parse_delegation
@@ -50,7 +52,7 @@ def _limits(limits) -> dict:
         raise ServiceError("invalid-limits")
     for value in limits.values():
         _positive(value, "invalid-limits")
-    return dict(limits)
+    return copy.deepcopy(dict(limits))
 
 
 def _execute(execute) -> dict:

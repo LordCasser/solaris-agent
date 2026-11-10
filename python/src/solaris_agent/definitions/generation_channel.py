@@ -1,5 +1,6 @@
 """Public generation channel definition: declarative config plus output validator."""
 
+import copy
 import re
 
 from ..errors import ServiceError
@@ -36,7 +37,7 @@ def _sampling(sampling) -> dict:
         raise ServiceError("invalid-sampling")
     if "maxOutputTokens" in sampling:
         _positive(sampling["maxOutputTokens"], "invalid-sampling")
-    return dict(sampling)
+    return copy.deepcopy(dict(sampling))
 
 
 def _limits(limits) -> dict:
@@ -47,7 +48,7 @@ def _limits(limits) -> dict:
         raise ServiceError("invalid-limits")
     if "timeoutMs" in limits:
         _positive(limits["timeoutMs"], "invalid-limits")
-    return dict(limits)
+    return copy.deepcopy(dict(limits))
 
 
 def define_generation_channel(*, name, version, model, instructions,

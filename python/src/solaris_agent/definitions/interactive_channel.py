@@ -1,5 +1,7 @@
 """Public interactive channel definition: main-conversation declaration."""
 
+import copy
+
 from ..errors import ServiceError
 from .delegation import parse_delegation
 from .generation_channel import _NAME, _sampling
@@ -47,7 +49,7 @@ def _limits(limits) -> dict:
     for value in limits.values():
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= limit:
             raise ServiceError("invalid-limits")
-    return dict(limits)
+    return copy.deepcopy(dict(limits))
 
 
 def _tools(names) -> list:
@@ -60,7 +62,7 @@ def _tools(names) -> list:
                    for name in items)
             or len(set(items)) != len(items)):
         raise ServiceError("invalid-channel")
-    return items
+    return copy.deepcopy(items)
 
 
 def define_interactive_channel(*, name, version, model, instructions,

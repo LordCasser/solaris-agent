@@ -1,5 +1,7 @@
 """Shared freeze of one named conversation configuration declaration."""
 
+import copy
+
 from ..errors import ServiceError
 from .generation_channel import _NAME, _sampling
 from .provider import split_model
@@ -40,5 +42,7 @@ def freeze_configuration(name, value) -> WorkflowConfiguration:
     if any(not isinstance(item, str) or _NAME.fullmatch(item) is None
            for item in items) or len(set(items)) != len(items):
         raise ServiceError("invalid-channel")
+    sampling = _sampling(value.get("sampling"))
+    frozen_end = None if end is None else copy.deepcopy(end)
     return WorkflowConfiguration(name, value["model"], value["instructions"],
-                                 _sampling(value.get("sampling")), items, end)
+                                 sampling, items, frozen_end)

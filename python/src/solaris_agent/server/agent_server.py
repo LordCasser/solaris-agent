@@ -155,6 +155,23 @@ def _mcp_registration(sources) -> list:
     return faces
 
 
+def _container_snapshot(container):
+    """Copy one assembly container without copying the objects inside it.
+
+    A later append, clear, or item replacement on the host's list or dict
+    must not retarget the server. The elements stay the caller's objects:
+    connected MCP sources remain the instances `refresh_mcp_tools` manages,
+    and callbacks stay on the definitions the host already adopted. Shapes
+    this function does not copy are left unchanged so the existing validator
+    still reports them.
+    """
+    if isinstance(container, dict):
+        return dict(container)
+    if isinstance(container, (list, tuple)):
+        return list(container)
+    return container
+
+
 def create_agent_server(*, data_dir, channels, providers, authorize,
                         resolve_credential, protocol=None,
                         registered_tools=None, mcp_sources=None):
@@ -175,6 +192,12 @@ def create_agent_server(*, data_dir, channels, providers, authorize,
     """
     if not callable(authorize) or not callable(resolve_credential):
         raise ServiceError("invalid-callbacks")
+    channels = _container_snapshot(channels)
+    providers = _container_snapshot(providers)
+    if registered_tools is not None:
+        registered_tools = _container_snapshot(registered_tools)
+    if mcp_sources is not None:
+        mcp_sources = _container_snapshot(mcp_sources)
     catalog = {}
     for provider in providers:
         checked = validate_provider(provider)

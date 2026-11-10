@@ -12,6 +12,7 @@ the runtime module; this module is importable without the optional
 dependency and works on the wire types by attribute only.
 """
 
+import copy
 from dataclasses import dataclass
 
 from ..core.tool import mcp as _mcp_runtime
@@ -105,8 +106,8 @@ def define_mcp_tools(*, command, env=None, name_prefix="mcp_") -> McpToolSource:
         raise ServiceError("invalid-tool")
     if not isinstance(name_prefix, str):
         raise ServiceError("invalid-tool")
-    return McpToolSource(command=list(command),
-                         env=dict(env) if env else None,
+    return McpToolSource(command=copy.deepcopy(list(command)),
+                         env=copy.deepcopy(dict(env)) if env else None,
                          name_prefix=name_prefix)
 
 
