@@ -90,7 +90,7 @@ API 与 HTML 使用 `cache-control: no-store`。带内容哈希的静态 JS、CS
 
 例如黄金与股市轮动可比较 `GLD_NAV`、`SP500`、`NASDAQ`，再以 `GLD_TONNES` 作背景。GLD NAV是ETF每股净值而非每盎司金价；持金吨数不是现金申赎，金价与股票相反变动不能直接证明资金从黄金转入股市。图表会写出具体判断与证据限制，而不预设这条结论成立。
 
-前端源码在 `web/`；`npm run dev:web` 代理本机3000端口API，`npm run build` 输出到 `dist/src/macro/web/`。图表按需加载，静态JS/CSS使用gzip与哈希缓存；没有放宽 `script-src 'self'` 的CSP，图表共享计算不在浏览器动态编译代码。shadcn源码许可证在 `third_party/shadcn-ui/`；旧Spectrum版本的归属记录保留在Git和其许可证目录。
+前端源码在 `web/`；`npm run dev:web` 代理本机3000端口API，`npm run build` 输出到 `dist/src/macro/web/`。页面用无参 GET 读取 `/healthz`、`/api/status` 和 `/api/latest`；历史列表 POST `/api/reports/queries`（`kind`、`limit: 20`，以及可选的 `day`、`before`），打开一份简报 POST `/api/reports/lookups`。`401` / `unauthorized`、`404` / `not-found`、`422` / `unknown-field` 或 `invalid-value` 分别显示登录、未找到和条件无效提示，其余失败仍带状态码。图表按需加载，静态JS/CSS使用gzip与哈希缓存；没有放宽 `script-src 'self'` 的CSP，图表共享计算不在浏览器动态编译代码。shadcn源码许可证在 `third_party/shadcn-ui/`；旧Spectrum版本的归属记录保留在Git和其许可证目录。
 
 比较方法参考 [TradingView的同百分比/基期比较](https://www.tradingview.com/support/solutions/43000543053-compare-see-how-symbols-perform-side-by-side/)，分析命题中的商品—美元关系参考 [BIS的商品、美元与滞胀研究](https://www.bis.org/publications/qr-202302/commodity-prices-dollar-and-stagflation-risk)。这些资料用于选择比较方法，不替代本轮实际观测。
 

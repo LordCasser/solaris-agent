@@ -65,18 +65,39 @@ function unit(quote: Quote) {
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : '无法获取数据，请重试。';
 }
-async function api<T>(path: string, token: string, signal?: AbortSignal): Promise<T> {
+type ApiCall = { method?: 'GET' | 'POST'; body?: unknown; signal?: AbortSignal };
+async function api<T>(path: string, token: string, call: ApiCall = {}): Promise<T> {
+  const method = call.method ?? 'GET';
   const response = await fetch(path, {
-    headers: token ? { authorization: `Bearer ${token}` } : {},
-    signal: AbortSignal.any([AbortSignal.timeout(20000), ...(signal ? [signal] : [])]),
+    method,
+    headers: {
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+    },
+    ...(method === 'POST' ? { body: JSON.stringify(call.body ?? {}) } : {}),
+    signal: AbortSignal.any([AbortSignal.timeout(20000), ...(call.signal ? [call.signal] : [])]),
   });
-  if (!response.ok)
-    throw new Error(
-      response.status === 401
-        ? '访问令牌无效，请重新登录。'
-        : `数据请求失败（${response.status}）。`,
-    );
+  if (!response.ok) throw new Error(await failureText(response));
   return response.json();
+}
+async function failureText(response: Response) {
+  const code = await errorCode(response);
+  if (code === 'unauthorized' || response.status === 401) return '访问令牌无效，请重新登录。';
+  if (code === 'not-found' || response.status === 404) return '未找到对应数据。';
+  if (code === 'unknown-field' || code === 'invalid-value' || response.status === 422)
+    return '请求条件无效，请调整后重试。';
+  return `数据请求失败（${response.status}）。`;
+}
+async function errorCode(response: Response) {
+  try {
+    const payload: unknown = await response.json();
+    if (!payload || typeof payload !== 'object' || !('error' in payload)) return;
+    const error = payload.error;
+    if (!error || typeof error !== 'object' || !('code' in error)) return;
+    return typeof error.code === 'string' ? error.code : undefined;
+  } catch {
+    return;
+  }
 }
 function Panel({ children, className = '' }: { children: ReactNode; className?: string }) {
   return <Card className={`research-card ${className}`}>{children}</Card>;
@@ -219,8 +240,8 @@ function Workspace({
     async function load() {
       try {
         const [s, l] = await Promise.all([
-          api<Status>('/api/status', token, controller.signal),
-          api<Latest>('/api/latest', token, controller.signal),
+          api<Status>('/api/status', token, { signal: controller.signal }),
+          api<Latest>('/api/latest', token, { signal: controller.signal }),
         ]);
         if (!controller.signal.aborted) {
           setStatus(s);
@@ -245,11 +266,11 @@ function Workspace({
     const controller = new AbortController();
     opening.current = controller;
     try {
-      const report = await api<Report>(
-        `/api/reports/${encodeURIComponent(id)}`,
-        token,
-        controller.signal,
-      );
+      const report = await api<Report>('/api/reports/lookups', token, {
+        method: 'POST',
+        body: { id },
+        signal: controller.signal,
+      });
       if (!controller.signal.aborted) {
         setSelected(report);
         setTab('research');
@@ -705,13 +726,11 @@ function ArchiveView({
     const controller = new AbortController();
     setBusy(true);
     setError('');
-    const query = new URLSearchParams({
-      kind,
-      limit: '20',
-      ...(day ? { day } : {}),
-      ...(before ? { before: String(before) } : {}),
-    });
-    api<Archive>(`/api/reports?${query}`, token, controller.signal)
+    api<Archive>('/api/reports/queries', token, {
+      method: 'POST',
+      body: { kind, limit: 20, ...(day ? { day } : {}), ...(before !== null ? { before } : {}) },
+      signal: controller.signal,
+    })
       .then((result) => {
         if (!controller.signal.aborted)
           setData((previous) =>
