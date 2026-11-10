@@ -27,6 +27,7 @@ from .status import FINISHED, SETTLED
 from .submission import Submission
 
 ATTEMPT_PREFIX = "attempt:"
+_CONFIGURATION_ARGUMENT = object()
 _INPUT_STATUSES = ("accepted", "queued", "blocked", "completed", "failed",
                    "cancelled", "discarded")
 _CALL_STATUSES = ("running", "succeeded", "failed", "not-executed")
@@ -438,16 +439,45 @@ class Session:
             extra=[{"id": checkpoint.WORKFLOW_KEY, "value": workflow}])
         self.apply_batch(batch)
 
-    def configuration(self, name) -> tuple:
-        """Resolve one workflow configuration name to its runtime binding.
+    def configuration(self, name=_CONFIGURATION_ARGUMENT):
+        """Resolve one workflow binding, or project the public configuration.
 
-        Returns the frozen configuration, its model catalog entry, its
-        provider, and its resolved tool list.
+        `configuration(name)` returns that binding's frozen configuration,
+        model entry, provider, and tool list. An unknown name is
+        `invalid-workflow-call`, including a name that is not a string.
+
+        `configuration()` with no argument is the read-only GET view. It
+        projects the snapshot frozen into the session record at creation
+        (`{sessionId, commitSeq, branchId?, options, values}`). A journal
+        written without that field, and a channel that declared nothing,
+        both return empty options and values. The read checks session
+        metadata `read` and does not append, dispatch, or recover.
         """
-        binding = self.configurations.get(name) if isinstance(name, str) else None
-        if binding is None:
-            raise ServiceError("invalid-workflow-call")
-        return binding
+        if name is not _CONFIGURATION_ARGUMENT:
+            binding = (self.configurations.get(name)
+                       if isinstance(name, str) else None)
+            if binding is None:
+                raise ServiceError("invalid-workflow-call")
+            return binding
+        self.check("read")
+        record = self.journal.records.get("session")
+        stored = record.get("configuration") if isinstance(record, dict) else None
+        if stored is None:
+            options, values = {}, {}
+        elif (not isinstance(stored, dict)
+              or not isinstance(stored.get("options"), dict)
+              or not isinstance(stored.get("values"), dict)):
+            raise ServiceError("corrupt-session")
+        else:
+            options = clone(stored["options"])
+            values = clone(stored["values"])
+        view = {"sessionId": self.session_id, "commitSeq": self.journal.seq}
+        current = self.journal.records.get("current")
+        if isinstance(current, dict) and isinstance(current.get("branchId"), str):
+            view["branchId"] = current["branchId"]
+        view["options"] = options
+        view["values"] = values
+        return view
 
     def input_settled(self, request_id) -> bool:
         """Whether one input already reached a terminal or checkpoint state.

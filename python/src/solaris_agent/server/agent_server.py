@@ -223,6 +223,9 @@ def _adopt_channel(channel):
     delegation = getattr(channel, "delegation", None)
     if delegation is not None:
         adopted.delegation = _adopt_delegation(delegation)
+    surface = getattr(channel, "configuration", None)
+    if surface is not None:
+        adopted.configuration = copy.deepcopy(surface)
     return adopted
 
 
@@ -856,6 +859,11 @@ class AgentServer:
                       definition)}
         if metadata is not None:
             record["metadata"] = clone(metadata)
+        # 声明投影与宿主默认值在创建时冻结。未声明则不写该字段,旧日志
+        # 因此读成空配置面,而不回落到当前 channel。
+        surface = getattr(definition, "configuration", None)
+        if surface is not None:
+            record["configuration"] = clone(surface)
         changes = [{"id": "session", "value": record}]
         point_kind = None
         if definition.kind == "interactive":

@@ -24,6 +24,7 @@ ERROR_STATUS = {
     "invalid-change": 400,
     "invalid-channel": 400,
     "invalid-channel-id": 400,
+    "invalid-configuration": 400,
     "invalid-credential": 503,
     "invalid-cursor": 400,
     "invalid-delegation": 400,

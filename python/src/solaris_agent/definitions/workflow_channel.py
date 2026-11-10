@@ -3,7 +3,8 @@
 import copy
 
 from ..errors import ServiceError
-from .configuration import WorkflowConfiguration, freeze_configuration
+from .configuration import (WorkflowConfiguration, freeze_configuration,
+                            freeze_surface)
 from .delegation import parse_delegation
 from .generation_channel import _NAME, _positive
 
@@ -24,7 +25,7 @@ class WorkflowChannel:
     """
 
     def __init__(self, name, version, execute, initial, advance, read_output,
-                 delegation, limits, *, progress=None):
+                 delegation, limits, *, progress=None, configuration=None):
         self.kind = "workflow"
         self.name = name
         self.version = version
@@ -35,6 +36,7 @@ class WorkflowChannel:
         self.progress = progress
         self.limits = limits
         self.delegation = delegation
+        self.configuration = configuration
 
 
 def _limits(limits) -> dict:
@@ -72,7 +74,8 @@ def _execute(execute) -> dict:
 
 def define_workflow_channel(*, name, version, execute, initial, advance,
                             read_output=None, delegation=None,
-                            limits=None, progress=None) -> WorkflowChannel:
+                            limits=None, progress=None,
+                            configuration=None) -> WorkflowChannel:
     """Validate and freeze one workflow channel declaration.
 
     `initial` parses the admitted input into the workflow state, `advance`
@@ -94,5 +97,8 @@ def define_workflow_channel(*, name, version, execute, initial, advance,
     if progress is not None and not callable(progress):
         raise ServiceError("invalid-progress")
     frozen = None if delegation is None else parse_delegation(delegation)
-    return WorkflowChannel(name, version, _execute(execute), initial, advance,
-                           read_output, frozen, _limits(limits), progress=progress)
+    channel = WorkflowChannel(name, version, _execute(execute), initial, advance,
+                              read_output, frozen, _limits(limits),
+                              progress=progress)
+    channel.configuration = freeze_surface(channel, configuration)
+    return channel

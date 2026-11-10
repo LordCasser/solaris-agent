@@ -12,7 +12,8 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 class GenerationChannel:
     """Deployment declaration of a no-tool single-shot channel."""
 
-    def __init__(self, name, version, model, instructions, sampling, limits, read_output):
+    def __init__(self, name, version, model, instructions, sampling, limits,
+                 read_output, *, configuration=None):
         self.kind = "generation"
         self.name = name
         self.version = version
@@ -21,6 +22,7 @@ class GenerationChannel:
         self.sampling = sampling
         self.limits = limits
         self.read_output = read_output
+        self.configuration = configuration
 
 
 def _positive(value, code) -> None:
@@ -52,7 +54,8 @@ def _limits(limits) -> dict:
 
 
 def define_generation_channel(*, name, version, model, instructions,
-                              sampling=None, limits=None, read_output=None) -> GenerationChannel:
+                              sampling=None, limits=None, read_output=None,
+                              configuration=None) -> GenerationChannel:
     """Validate and freeze one generation channel declaration."""
     if not isinstance(name, str) or _NAME.fullmatch(name) is None:
         raise ServiceError("invalid-channel-id")
@@ -65,5 +68,9 @@ def define_generation_channel(*, name, version, model, instructions,
         raise ServiceError("invalid-read-output")
     frozen_sampling = _sampling(sampling)
     frozen_limits = _limits(limits)
-    return GenerationChannel(name, version, model, instructions, frozen_sampling,
-                             frozen_limits, read_output)
+    channel = GenerationChannel(name, version, model, instructions,
+                                frozen_sampling, frozen_limits, read_output)
+    # Local import: configuration already imports this module's validators.
+    from .configuration import freeze_surface
+    channel.configuration = freeze_surface(channel, configuration)
+    return channel

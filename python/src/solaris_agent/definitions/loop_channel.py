@@ -3,6 +3,7 @@
 import copy
 
 from ..errors import ServiceError
+from .configuration import freeze_surface
 from .delegation import parse_delegation
 from .generation_channel import _NAME, _positive
 from .workflow_channel import _execute
@@ -25,7 +26,8 @@ class LoopChannel:
     """
 
     def __init__(self, name, version, interval_ms, execute, initial, advance,
-                 read_output, delegation, limits, *, progress=None):
+                 read_output, delegation, limits, *, progress=None,
+                 configuration=None):
         self.kind = "loop"
         self.name = name
         self.version = version
@@ -37,6 +39,7 @@ class LoopChannel:
         self.progress = progress
         self.delegation = delegation
         self.limits = limits
+        self.configuration = configuration
 
 
 def _round_limits(limits) -> dict:
@@ -60,7 +63,7 @@ def _round_limits(limits) -> dict:
 
 def define_loop_channel(*, name, version, interval_ms, execute, initial, advance,
                         read_output=None, delegation=None, limits=None,
-                        progress=None) -> LoopChannel:
+                        progress=None, configuration=None) -> LoopChannel:
     """Validate and freeze one fixed-interval loop channel declaration.
 
     `progress(checkpoint)` optionally declares a synchronous JSON business
@@ -78,6 +81,8 @@ def define_loop_channel(*, name, version, interval_ms, execute, initial, advance
     if progress is not None and not callable(progress):
         raise ServiceError("invalid-progress")
     frozen = None if delegation is None else parse_delegation(delegation)
-    return LoopChannel(name, version, interval_ms, _execute(execute), initial,
-                       advance, read_output, frozen, _round_limits(limits),
-                       progress=progress)
+    channel = LoopChannel(name, version, interval_ms, _execute(execute), initial,
+                          advance, read_output, frozen, _round_limits(limits),
+                          progress=progress)
+    channel.configuration = freeze_surface(channel, configuration)
+    return channel

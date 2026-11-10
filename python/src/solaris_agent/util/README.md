@@ -14,6 +14,6 @@
 - `json_copy.py`:`clone(value)`——JSON 值深拷贝(编码往返)。
 - `ids.py`:`new_ref()` 生成小写 UUID 记录引用;`is_uuid(value)` 判断小写 UUID 字符串。
 - `time.py`:`SystemClock`(真实时钟:UTC 瞬时 + asyncio 唤醒)、`use_clock`/`clock`(时钟注入与读回)、`now()`(ISO-8601)、`parse(instant)`、`epoch_ms(instant)`/`iso_at(ms)`(固定时点算术用的毫秒换算)、`deadline_after(ms)`、`seconds_until(iso)`、`expired(iso)`(缺省期限为未到)、`call_later(seconds, callback)`(在当前时钟上装唤醒)。
-- `codes.py`:`ERROR_STATUS` 集中登记全部公开服务错误码的 status(含固定 History 字符串游标的 `invalid-cursor:400`);`status_for(code)` 供 `ServiceError` 缺省取值。
+- `codes.py`:`ERROR_STATUS` 集中登记全部公开服务错误码的 status(含固定 History 字符串游标的 `invalid-cursor:400` 与公开配置面的 `invalid-configuration:400`);`status_for(code)` 供 `ServiceError` 缺省取值。
 
 **共同合同**:[根 openspec](../../../../openspec/)

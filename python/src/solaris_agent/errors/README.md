@@ -8,11 +8,11 @@
 
 **服务错误码**(与 `util/codes.py` 一致,括号为 status)
 
-- 声明与装配(400):`invalid-callbacks`、`invalid-channel`、`invalid-channel-id`、`invalid-model`、`invalid-models`、`invalid-provider`、`invalid-provider-id`、`invalid-provider-url`、`invalid-auth`、`invalid-sampling`、`invalid-limits`、`invalid-instructions`、`invalid-read-output`、`invalid-output`、`invalid-output-limit-field`、`invalid-tool`、`reserved-tool-name`、`unsupported-provider`、`unknown-provider`、`invalid-delegation`(F7:delegation 声明形状/边界/target 配置缺 end)
+- 声明与装配(400):`invalid-callbacks`、`invalid-channel`、`invalid-channel-id`、`invalid-configuration`(公开配置面的形状、未知字段、未声明选择器或放不下宿主默认值的范围)、`invalid-model`、`invalid-models`、`invalid-provider`、`invalid-provider-id`、`invalid-provider-url`、`invalid-auth`、`invalid-sampling`、`invalid-limits`、`invalid-instructions`、`invalid-read-output`、`invalid-output`、`invalid-output-limit-field`、`invalid-tool`、`reserved-tool-name`、`unsupported-provider`、`unknown-provider`、`invalid-delegation`(F7:delegation 声明形状/边界/target 配置缺 end)
 - 输入与输出(400):`invalid-input`、`invalid-request-id`、`invalid-session-id`、`invalid-metadata`(create 的显式非 object metadata,持久化前拒绝)、`invalid-change`、`invalid-json`、`truncated-output`、`unexpected-tool-call`、`unsupported-capability`
 - workflow(F6,400):`invalid-workflow-call`(稳定 key 形状非法、配置名未知、句柄在其 advance 之外或输入已收束后使用、按 callRef 读取不存在的事实)、`missing-end-schema`(无 end schema 的配置被用于调查,模型调用前拒绝)
 - 委派(F7):`conversation-forbidden`(403,跨 session/跨归属树/未知 ID 的观察、通信与非直接 child 的取消,或材料 read 授权被拒)、`observation-too-large`(400,省略 ids 时直接 children 超过 100)、`wait-deadlock`(400,等待环,details=`{constraint:"wait-cycle",conversationId,targetConversationId}`)、`target-finished`(409,send 的目标已终结)、`delegation-target-not-allowed`(400,未声明的创建目标)、`delegation-generation-limit`(409,代数越界)、`delegation-capacity`(409,session 未收尾 child 达 maxChildren)、`delegation-key-conflict`(409,同 turn 同稳定 key 更换 target/material)
-- 授权与停止:`forbidden`(403)、`authorization-unavailable`(503)、`nothing-to-cancel`(409)
+- 授权与停止:`forbidden`(403)、`authorization-unavailable`(503)、`nothing-to-cancel`(409)、`loop-stopped`(409,loop 在首次接纳前已会话级停止后再 submit)
 - 实现绑定(close-contract-gaps C):`implementation-incompatible`(409,恢复入口在绑定指纹与部署标识漂移时拒绝续行——settle 段照常收尾,门只拦续行;rebind 接受新部署后解除)、`implementation-mismatch`(409,rebind 请求的 `implementationHash` 与当前部署标识不符,不误接纳并发更新)
 - 状态与并发:`input-limit`(409)、`queue-full`(429)、`session-busy`(409,delete/rebind 遇到忙碌 session,不隐式取消)、`session-closed`(503)、`server-closed`(503)、`volume-already-open`(409,`details={constraint:"storage-owner"}`)
 - 存储:`corrupt-session`(503)、`storage-failed`(503)、`invalid-credential`(503)、`record-too-large`(413)

@@ -3,6 +3,7 @@
 import copy
 
 from ..errors import ServiceError
+from .configuration import freeze_surface
 from .delegation import parse_delegation
 from .generation_channel import _NAME, _sampling
 from .provider import split_model
@@ -24,7 +25,7 @@ class InteractiveChannel:
     """
 
     def __init__(self, name, version, model, instructions, sampling, limits, tools,
-                 delegation, read_output):
+                 delegation, read_output, *, configuration=None):
         self.kind = "interactive"
         self.name = name
         self.version = version
@@ -35,6 +36,7 @@ class InteractiveChannel:
         self.tools = tools
         self.delegation = delegation
         self.read_output = read_output
+        self.configuration = configuration
 
 
 def _limits(limits) -> dict:
@@ -67,7 +69,8 @@ def _tools(names) -> list:
 
 def define_interactive_channel(*, name, version, model, instructions,
                                sampling=None, limits=None, tools=None,
-                               delegation=None, read_output=None) -> InteractiveChannel:
+                               delegation=None, read_output=None,
+                               configuration=None) -> InteractiveChannel:
     """Validate and freeze one interactive channel declaration."""
     if not isinstance(name, str) or _NAME.fullmatch(name) is None:
         raise ServiceError("invalid-channel-id")
@@ -79,6 +82,8 @@ def define_interactive_channel(*, name, version, model, instructions,
     if read_output is not None and not callable(read_output):
         raise ServiceError("invalid-read-output")
     frozen = None if delegation is None else parse_delegation(delegation)
-    return InteractiveChannel(name, version, model, instructions,
-                              _sampling(sampling), _limits(limits), _tools(tools),
-                              frozen, read_output)
+    channel = InteractiveChannel(name, version, model, instructions,
+                                 _sampling(sampling), _limits(limits),
+                                 _tools(tools), frozen, read_output)
+    channel.configuration = freeze_surface(channel, configuration)
+    return channel
