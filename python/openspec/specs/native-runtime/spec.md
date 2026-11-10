@@ -6,7 +6,7 @@
 
 本规格按语言分层引用:[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)(原生边界与版本)、[session-service](../../../../openspec/specs/session-service/spec.md)(接纳、恢复、卷独占)、[session-configuration](../../../../openspec/specs/session-configuration/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md)、[model-catalog](../../../../openspec/specs/model-catalog/spec.md)、[usage-statistics](../../../../openspec/specs/usage-statistics/spec.md) 与 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)。
 
-实现位于 `python/src/solaris_agent/`(src 布局,包根 `solaris_agent`)。本规格的每条约束都以该树中现有模块为落点并可在其中核对。重写后从零生长的包只实现了进程内 SDK:HTTP/SSE 交付、认证与部署归使用方,`python/` 不含 http/skill/adapters 目录。根合同已规定而当前未实现的能力(session 配置选择器与 skills、input 消息观察与真实预览的余项、压缩触发与提交)没有 Python 实现约束落点,因此不在本规格登记;它们的缺口由根合同与[实现矩阵](../../../../docs/implementation-matrix.md)记录,不因本文件存在而被视为已交付。MCP 工具源已交付,落点见「MCP 工具源的模块落点」。
+实现位于 `python/src/solaris_agent/`(src 布局,包根 `solaris_agent`)。本规格的每条约束都以该树中现有模块为落点并可在其中核对。重写后从零生长的包只实现了进程内 SDK:HTTP/SSE 交付、认证与部署归使用方,`python/` 不含 http/skill/adapters 目录。根合同已规定而当前未实现的能力(input 消息观察与真实预览的余项、压缩触发与提交)没有 Python 实现约束落点,因此不在本规格登记;它们的缺口由根合同与[实现矩阵](../../../../docs/implementation-matrix.md)记录,不因本文件存在而被视为已交付。skills 目录扫描的落点见「skills 私有快照」。MCP 工具源已交付,落点见「MCP 工具源的模块落点」。
 
 ## Requirements
 
@@ -612,6 +612,10 @@ SDK SHALL 以 ISO-8601 UTC 文本保存全部持久时间戳(记录 `createdAt`/
 #### Scenario: 跨重启的期限判定
 - **WHEN** 持久期限由本进程写入、由重启后的进程读取,或同一 session 内混用带小数与不带小数的时刻
 - **THEN** `seconds_until`/`expired` 按解析瞬时判定,过期输入按 `deadline` 收尾,不因写法差异误判
+
+### Requirement: skills 私有快照
+
+`definitions/configuration.py` 的 `capture_knowledge` SHALL 只保留宿主目录和是否省略 `ids`,声明期不读目录。`server/agent_server.py` 的新 session 初始化 SHALL 调用 `session/skills.py` 扫描一次:不跟随符号链接,根目录上的普通 `SKILL.md`、非文件或非 UTF-8 正文拒绝 `invalid-configuration`,省略 `ids` 时公开目录为发现到的全部 id,指定 `ids` 时缺一不可且不扩入未声明 id。正文 SHALL 写入 journal 旁的 `<sessionId>.skills`,不进入 session 记录、公开 configuration、活动或 SSE。`open`/`recover`/`rebind` SHALL 只读取该快照。`session/selection.py` 在接纳提交前、`core/model/skill_text.py` 的 `outbound` 在实际发送前、`response.read` 与 `authorize_preview` 在读取衍生成果时、以及 blocked 恢复 SHALL 按当前 `read` 检查该输入已选的 `skill:<id>`;未选中的不检查。PUT 仍只检查本次显式层选中项。发送时从快照把正文附在协议 payload 的消息副本上,冻结 request 的 messages 不保存正文。
 
 ### Requirement: MCP 工具源的模块落点
 

@@ -8,6 +8,7 @@ from ...execution.generation import (register_attempt, request_attribution,
 from ...model import (build_request, exceeds_context, failed_attempt, run_attempt,
                       succeeded_attempt)
 from ...model.selection import apply_selection, attach_sources, selector_of
+from ...model.skill_text import outbound
 from .. import inbox
 from . import state
 
@@ -161,7 +162,8 @@ async def _ask(session, carrier, record, prepared) -> dict:
         raise asyncio.CancelledError
     try:
         result = await run_attempt(
-            carrier.protocol, target["provider"], request, secret,
+            carrier.protocol, target["provider"], outbound(carrier, request),
+            secret,
             record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
             observation=carrier.observe_attempt(
                 record["requestId"], request_ref, attempt["number"]))

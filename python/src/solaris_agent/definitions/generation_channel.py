@@ -71,7 +71,10 @@ def define_generation_channel(*, name, version, model, instructions,
     channel = GenerationChannel(name, version, model, instructions,
                                 frozen_sampling, frozen_limits, read_output)
     # Local import: configuration already imports this module's validators.
-    from .configuration import capture_instruction_presets, freeze_surface
+    from .configuration import (capture_instruction_presets, capture_knowledge,
+                                freeze_surface)
     channel.instruction_presets = capture_instruction_presets(configuration)
     channel.configuration = freeze_surface(channel, configuration)
+    channel.knowledge_directory, channel.knowledge_ids = capture_knowledge(
+        configuration)
     return channel

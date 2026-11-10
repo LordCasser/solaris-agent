@@ -10,6 +10,7 @@ from ...context import build_generation_messages
 from ...model import (build_request, pending_attempt, run_attempt,
                       succeeded_attempt)
 from ...model.selection import apply_selection, attach_sources
+from ...model.skill_text import outbound
 from ..generation import (failed_attempt, request_attribution,
                           resolve_secret, started_at, stop_text)
 from ..qualification import consume_task
@@ -287,7 +288,8 @@ async def _sample(context, key, config, entry, provider, material) -> str:
         context._execution_check()
         if not session.record_attempt(record["requestId"], request_ref, attempt):
             raise ServiceError("invalid-workflow-call")
-        result = await run_attempt(session.protocol, provider, request, secret,
+        result = await run_attempt(session.protocol, provider,
+                                   outbound(session, request), secret,
                                    record.get("deadlineAt"),
                                    qualify=context._execution_check,
                                    observation=session.observe_attempt(

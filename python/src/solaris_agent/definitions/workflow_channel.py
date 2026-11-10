@@ -4,7 +4,8 @@ import copy
 
 from ..errors import ServiceError
 from .configuration import (WorkflowConfiguration, capture_instruction_presets,
-                            freeze_configuration, freeze_surface)
+                            capture_knowledge, freeze_configuration,
+                            freeze_surface)
 from .delegation import parse_delegation
 from .generation_channel import _NAME, _positive
 
@@ -102,4 +103,6 @@ def define_workflow_channel(*, name, version, execute, initial, advance,
                               progress=progress)
     channel.instruction_presets = capture_instruction_presets(configuration)
     channel.configuration = freeze_surface(channel, configuration)
+    channel.knowledge_directory, channel.knowledge_ids = capture_knowledge(
+        configuration)
     return channel

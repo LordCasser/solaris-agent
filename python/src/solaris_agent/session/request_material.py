@@ -13,6 +13,7 @@ from ..core.surface import fact_scope, snapshot
 from ..errors import ServiceError
 from ..records import timeline
 from . import facts
+from ..core.model.skill_text import authorize_saved_skills
 from .usage import _authorize_metadata_read, _belongs, _metadata_open
 
 _SOURCE_FIELDS = {"branchId", "head", "untilCommit", "conversationKey",
@@ -38,6 +39,7 @@ def authorize_preview(session, reference, commit_seq, physical, owner,
     if not isinstance(model, str) or not model:
         raise snapshot.corrupt()
     material.authorize_model(model)
+    authorize_saved_skills(session, request)
     closure = producers(session, physical, commit_seq, reference, material)
     material.authorize(closure)
     material.authorize_model(model)

@@ -28,6 +28,8 @@ from . import (activity, admission, branch_view, branches, context, continuation
                loop as loop_session, progress, response, steer, stop, tool_value, usage,
                workflow, watch)
 from .commit import decorate_timeline
+from ..core.model.skill_text import authorize_skill_read
+from .skills import load_snapshot
 from .status import FINISHED, SETTLED
 from .submission import Submission
 
@@ -174,6 +176,7 @@ class Session:
         self.provider = provider
         self.model_entry = model_entry
         self.journal = journal
+        self.skill_snapshot = load_snapshot(journal.path)
         self.protocol = protocol
         self.principal = principal
         self.authorize = authorize
@@ -1471,19 +1474,7 @@ class Session:
         Empty means there is nothing further to ask. The execute grant
         already happened; this only refuses the resume write.
         """
-        sources = skill_sources(record)
-        if not sources:
-            return
-        allowed = self.authorize({
-            "action": "read", "channel": self.channel.name,
-            "sessionId": self.session_id, "principal": self.principal,
-            "sources": list(sources),
-        })
-        if allowed is True:
-            return
-        if allowed is False:
-            raise ServiceError("forbidden")
-        raise ServiceError("authorization-unavailable")
+        authorize_skill_read(self, skill_sources(record))
 
     def _implementation_drifted(self) -> bool:
         """Whether the recorded binding no longer names the deployed implementation.

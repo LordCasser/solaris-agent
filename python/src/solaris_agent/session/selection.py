@@ -1,7 +1,9 @@
 """Fix one input's resolved configuration selection in its admission batch."""
 
+from ..core.model.selection import skill_sources
 from ..definitions.configuration import resolve_selection, stored_limit
 from ..util.time import deadline_after
+from ..core.model.skill_text import authorize_skill_read
 
 
 def stamp(session, record) -> None:
@@ -15,6 +17,7 @@ def stamp(session, record) -> None:
     _options, defaults = session._configuration_surface()
     record["selection"] = resolve_selection(
         defaults, session._explicit_layer())
+    authorize_skill_read(session, skill_sources(record))
     timeout = stored_limit(record["selection"], "timeoutMs")
     if type(timeout) is int and "deadlineAt" in record:
         record["deadlineAt"] = deadline_after(timeout)

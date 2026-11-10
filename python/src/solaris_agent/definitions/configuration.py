@@ -238,12 +238,36 @@ def _delegation(channel, declared) -> tuple:
     return options, values
 
 
+def capture_knowledge(declaration):
+    """Keep the host directory and whether ``ids`` was omitted.
+
+    ``None`` for the id list means the field was omitted; session init then
+    opens every discovered id. A list is the declared catalog. This does not
+    read the directory. Callers use it after ``freeze_surface`` has accepted
+    the shape.
+    """
+    if not isinstance(declaration, dict) or "knowledge" not in declaration:
+        return None, None
+    declared = declaration["knowledge"]
+    if not isinstance(declared, dict):
+        return None, None
+    directory = declared.get("directory")
+    if not isinstance(directory, str) or not directory:
+        return None, None
+    if "ids" not in declared:
+        return directory, None
+    identifiers = declared["ids"]
+    if not isinstance(identifiers, list):
+        return directory, None
+    return directory, list(identifiers)
+
+
 def _knowledge(declared) -> tuple:
     """Project knowledge to its id list. The directory is host-private.
 
-    Existence of those ids is a session-init scan (D4) and is not checked
-    here. Omitting `ids` freezes an empty public directory instead of
-    discovering the tree.
+    Existence of those ids is checked when a new session scans the
+    directory, not here. Omitting `ids` leaves the public list empty until
+    that scan replaces it with the ids it actually found.
     """
     if (not isinstance(declared, dict) or set(declared) - {"directory", "ids"}
             or not isinstance(declared.get("directory"), str)

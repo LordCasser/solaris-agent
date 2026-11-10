@@ -18,6 +18,7 @@ from ..llm import ChatCompletions
 from ..records import binding as binding_records
 from ..records import loop as loop_records
 from ..session import Session, require_authority, watch
+from ..session.skills import remove_snapshot, scan_skills, write_snapshot
 from ..session.branches import has_open_work, open_work
 from ..session.loop import record_holds_no_wait
 from ..session.session import _tool_limit_snapshot
@@ -116,6 +117,7 @@ def _clear_session_files(journal) -> None:
         pass
     except OSError:
         raise ServiceError("storage-failed", 503) from None
+    remove_snapshot(path)
 
 
 def _principal_key(principal):
@@ -226,6 +228,9 @@ def _adopt_channel(channel):
     surface = getattr(channel, "configuration", None)
     if surface is not None:
         adopted.configuration = copy.deepcopy(surface)
+    identifiers = getattr(channel, "knowledge_ids", None)
+    adopted.knowledge_directory = getattr(channel, "knowledge_directory", None)
+    adopted.knowledge_ids = None if identifiers is None else list(identifiers)
     return adopted
 
 
@@ -372,6 +377,28 @@ def _refreshed_binding(binding, registry) -> tuple:
     return (channel, provider, entry, tools, configurations, delegation,
             available_hash)
 
+
+
+def _capture_skills(definition, record, journal) -> None:
+    """Scan the declared directory once and store bodies beside the journal.
+
+    The session record keeps ids only. Omitting ``ids`` opens every discovered
+    id; a declared list is not expanded. Failure happens before the init batch.
+    """
+    directory = getattr(definition, "knowledge_directory", None)
+    if not isinstance(directory, str) or not directory:
+        return
+    configuration = record.get("configuration")
+    if not isinstance(configuration, dict):
+        return
+    required = getattr(definition, "knowledge_ids", None)
+    catalog, bodies = scan_skills(directory, required)
+    if required is None:
+        options = configuration.get("options")
+        if not isinstance(options, dict):
+            raise ServiceError("invalid-configuration", 400)
+        options["knowledge"] = catalog
+    write_snapshot(journal.path, bodies)
 
 
 class AgentServer:
@@ -833,7 +860,6 @@ class AgentServer:
             cold.journal.close()
         return view
 
-
     def _initialize(self, session_id, binding, journal, principal,
                     metadata=None) -> Session:
         """Persist the session record and build the live session over it.
@@ -866,6 +892,7 @@ class AgentServer:
         surface = getattr(definition, "configuration", None)
         if surface is not None:
             record["configuration"] = clone(surface)
+        _capture_skills(definition, record, journal)
         changes = [{"id": "session", "value": record}]
         point_kind = None
         if definition.kind == "interactive":

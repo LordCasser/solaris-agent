@@ -3,7 +3,8 @@
 import copy
 
 from ..errors import ServiceError
-from .configuration import capture_instruction_presets, freeze_surface
+from .configuration import (capture_instruction_presets, capture_knowledge,
+                            freeze_surface)
 from .delegation import parse_delegation
 from .generation_channel import _NAME, _sampling
 from .provider import split_model
@@ -87,4 +88,6 @@ def define_interactive_channel(*, name, version, model, instructions,
                                  _tools(tools), frozen, read_output)
     channel.instruction_presets = capture_instruction_presets(configuration)
     channel.configuration = freeze_surface(channel, configuration)
+    channel.knowledge_directory, channel.knowledge_ids = capture_knowledge(
+        configuration)
     return channel

@@ -4,6 +4,7 @@ from ..context import build_generation_messages
 from ..model import (build_request, exceeds_context, failed_attempt, pending_attempt,
                      run_attempt, succeeded_attempt)
 from ..model.selection import apply_selection, attach_sources
+from ..model.skill_text import outbound
 from ...errors import ModelError, ServiceError
 from ...util.json_copy import clone
 from ...util.time import expired
@@ -206,7 +207,8 @@ async def run_generation(session, submission, record, *, resume_ref=None) -> Non
         # callbacks already ran; a stop or close already returned above.
         # Recheck the current execute grant before the provider is called.
         session.check("execute")
-        result = await run_attempt(session.protocol, session.provider, request, secret,
+        result = await run_attempt(session.protocol, session.provider,
+                                   outbound(session, request), secret,
                                    record.get("deadlineAt"),
                                    observation=session.observe_attempt(
                                        record["requestId"], request_ref, attempt["number"]))

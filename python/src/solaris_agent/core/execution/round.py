@@ -12,6 +12,7 @@ from ..tool.dispatch import check_execution
 from .compaction import compact_before_dispatch
 from .generation import (register_attempt, request_attribution, resolve_secret,
                          started_at)
+from ..model.skill_text import outbound
 
 
 async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool:
@@ -80,7 +81,8 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
                 return False
             try:
                 result = await run_attempt(
-                    carrier.protocol, carrier.provider, request, secret,
+                    carrier.protocol, carrier.provider, outbound(carrier, request),
+                    secret,
                     record.get("deadlineAt"),
                     qualify=getattr(carrier, "qualify", None),
                     observation=carrier.observe_attempt(

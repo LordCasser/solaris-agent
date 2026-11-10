@@ -35,6 +35,7 @@ from ...util.json_copy import clone
 from ...util.time import expired, now
 from ..tool.dispatch import check_execution
 from .generation import started_at
+from ..model.skill_text import outbound
 
 COMPACT_ORIGINS = frozenset({
     "interactive-turn", "investigation", "loop-round",
@@ -215,7 +216,8 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck):
             return None
         try:
             result = await run_attempt(
-                carrier.protocol, carrier.provider, request, secret,
+                carrier.protocol, carrier.provider, outbound(carrier, request),
+                secret,
                 record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
                 observation=carrier.observe_attempt(
                     record["requestId"], summary_ref, number))

@@ -20,6 +20,12 @@ from solaris_agent import (ServiceError, create_agent_server,
 
 from .fakes import PRINCIPAL, PROVIDER, FakeProtocol, PendingProtocol
 
+_SKILL_BODY = "ARCH_SKILL_PRIVATE"
+_SKILL_ROOT = Path(tempfile.mkdtemp(prefix="solaris-config-skills-"))
+(_SKILL_ROOT / "software-engineer" / "archtecture").mkdir(parents=True)
+(_SKILL_ROOT / "software-engineer" / "archtecture" / "SKILL.md").write_text(
+    _SKILL_BODY, encoding="utf-8")
+
 
 def _rich_provider():
     """Catalog where one declared model cannot carry the host output cap."""
@@ -88,7 +94,7 @@ def _declared_configuration():
             "maxChildren": {"min": 1, "max": 4},
             "targets": ["research"],
         },
-        "knowledge": {"directory": "/host/SKILLS",
+        "knowledge": {"directory": str(_SKILL_ROOT),
                       "ids": ["software-engineer/archtecture"]},
     }
 
@@ -180,8 +186,13 @@ class SessionConfigurationTests(unittest.IsolatedAsyncioTestCase):
         rendered = json.dumps(view, ensure_ascii=False)
         self.assertNotIn("PRIVATE_REVIEW", rendered)
         self.assertNotIn("PRIVATE_PLAIN", rendered)
+        self.assertNotIn(str(_SKILL_ROOT), rendered)
+        self.assertNotIn(_SKILL_BODY, rendered)
         self.assertNotIn("/host/SKILLS", rendered)
         self.assertNotIn("directory", rendered)
+        saved = self.path(session.session_id, "chat").read_bytes()
+        self.assertNotIn(_SKILL_BODY.encode(), saved)
+        self.assertNotIn(str(_SKILL_ROOT).encode(), saved)
         self.assertEqual(view["values"], {
             "conversations": {
                 "main": {"model": "prov/text", "maxOutputTokens": 128,
