@@ -102,6 +102,16 @@ pub(crate) fn stopped(record: &Value, instant: &str) -> Value {
     revised(&settled(record, instant), &[("stoppedAt", json!(instant))])
 }
 
+/// 首次接纳前的会话停止:没有锚点,也没有输入。
+pub(crate) fn stopped_unadmitted(instant: &str) -> Value {
+    json!({"stoppedAt": instant, "rounds": 0})
+}
+
+/// 调度是否已经记下停止。缺失或 JSON null 都还没停。
+pub(crate) fn is_stopped(record: Option<&Value>) -> bool {
+    record.is_some_and(|record| stopped_at(record).is_some())
+}
+
 /// 调度保持受阻直到宿主决定:没有定时器,也不自行重试。
 pub(crate) fn blocked(record: &Value, code: &str) -> Value {
     revised(record, &[("blocked", json!(code))])
@@ -128,10 +138,16 @@ pub(crate) fn schedule_status(record: &Value) -> &'static str {
 }
 
 /// 校验一条重放出的调度记录;任何偏离都是会话损坏。
+///
+/// 首次接纳前保存的停止只有 `{stoppedAt, rounds:0}`。这条记录上出现锚点或
+/// 输入身份就是损坏;已经接纳过的调度,`rounds` 至少为 1。
 pub(crate) fn checked(record: &Value) -> Result<Value> {
     let Some(object) = record.as_object() else {
         return Err(corrupt());
     };
+    if object.get("rounds").and_then(Value::as_i64) == Some(0) {
+        return checked_unadmitted(record);
+    }
     for field in ["anchorAt", "nextAt", "first"] {
         if !object.get(field).is_some_and(Value::is_string) {
             return Err(corrupt());
@@ -153,6 +169,21 @@ pub(crate) fn checked(record: &Value) -> Result<Value> {
         }
     }
     Ok(clone(record))
+}
+
+/// 只接受未接纳停止;这里再出现锚点,就等于已经有一轮。
+fn checked_unadmitted(record: &Value) -> Result<Value> {
+    let object = record.as_object().ok_or_else(corrupt)?;
+    if object.len() != 2 || !object.contains_key("stoppedAt") || !object.contains_key("rounds") {
+        return Err(corrupt());
+    }
+    if object.get("rounds").and_then(Value::as_i64) != Some(0) {
+        return Err(corrupt());
+    }
+    match object.get("stoppedAt").and_then(Value::as_str) {
+        Some(instant) if !instant.is_empty() => Ok(clone(record)),
+        _ => Err(corrupt()),
+    }
 }
 
 fn anchor(record: &Value) -> &str {
@@ -198,8 +229,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        LOOP_KEY, admitted, blocked, checked, first_record, holds_no_wait, later, next_after,
-        passed_point, point, request_id, schedule_status, settled, stopped,
+        LOOP_KEY, admitted, blocked, checked, first_record, holds_no_wait, is_stopped, later,
+        next_after, passed_point, point, request_id, schedule_status, settled, stopped,
+        stopped_unadmitted,
     };
 
     const HOUR: i64 = 3_600_000;
@@ -321,6 +353,24 @@ mod tests {
         assert_eq!(checked(&json!({"anchorAt": TEN, "nextAt": TEN, "first": "r1", "intervalMs": HOUR, "rounds": 1, "blocked": true})).unwrap_err().code, "corrupt-session");
         assert!(checked(&json!({"anchorAt": TEN, "nextAt": TEN, "first": "r1", "intervalMs": HOUR, "rounds": 1, "active": ""})).is_ok());
         assert_eq!(checked(&json!({"anchorAt": TEN, "nextAt": TEN, "first": "r1", "intervalMs": HOUR, "rounds": 1, "active": null})).unwrap()["active"].is_null(), true);
+        let unadmitted = stopped_unadmitted(TEN);
+        assert_eq!(checked(&unadmitted).unwrap(), unadmitted);
+        assert!(is_stopped(Some(&unadmitted)));
+        assert!(!is_stopped(None));
+        assert_eq!(schedule_status(&unadmitted), "stopped");
+        assert!(holds_no_wait(&unadmitted));
+        assert_eq!(
+            checked(&json!({"stoppedAt": "", "rounds": 0}))
+                .unwrap_err()
+                .code,
+            "corrupt-session"
+        );
+        assert_eq!(
+            checked(&json!({"stoppedAt": TEN, "rounds": 0, "first": "r1"}))
+                .unwrap_err()
+                .code,
+            "corrupt-session"
+        );
         assert_eq!(LOOP_KEY, "loop");
     }
 }

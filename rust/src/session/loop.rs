@@ -28,15 +28,20 @@ use crate::util::{call_later, deadline_after, epoch_ms, expired, now, remaining}
 ///
 /// 锚点、第一轮的 `scheduledAt` 与解析出的状态是一个事实,所以回执丢失后按同 ID
 /// 重提交拿到的是同一轮,不会另起一份调度。保留前缀 `loop-` 属于服务生成的轮次,
-/// 外部提交不得声称。
+/// 外部提交不得声称。调用前已经保存的会话停止拒绝为 `loop-stopped`,
+/// 不调用 `initial`,也不创建这一轮。回调期间才落下的停止由接纳方在提交前丢掉这批。
 pub(crate) fn stage_first(
     admitted_seq: u64,
     channel: &Channel,
     request_id: &str,
     content: &str,
+    stopped: bool,
 ) -> Result<(Vec<Value>, Value)> {
     if request_id.starts_with(schedule::REQUEST_PREFIX) {
         return Err(Error::new("invalid-request-id", 400));
+    }
+    if stopped {
+        return Err(Error::new("loop-stopped", 409));
     }
     let at = now();
     let flow = flow_declaration(channel)?;
@@ -204,6 +209,36 @@ pub(crate) fn stop_changes(state: &SessionState) -> Vec<Value> {
         return Vec::new();
     }
     vec![schedule_change(schedule::stopped(record, &now()))]
+}
+
+/// 持久化首次接纳前的会话停止,并撤掉定时器。
+///
+/// 记下的记录只有 `{stoppedAt, rounds:0}`:没有锚点,也没有输入。重复停止
+/// 不再追加。已经存在的调度仍走原来的停止修订,不会被这个空形状替换。
+pub(crate) fn commit_unadmitted_stop(state: &mut SessionState) -> Result<()> {
+    if state.schedule.is_none() {
+        let changes = [schedule_change(schedule::stopped_unadmitted(&now()))];
+        state.append(&changes)?;
+        state.apply(&changes);
+        return Ok(());
+    }
+    if schedule::is_stopped(state.schedule.as_ref()) {
+        cancel_timer(state);
+        return Ok(());
+    }
+    let changes = stop_changes(state);
+    if changes.is_empty() {
+        cancel_timer(state);
+    } else {
+        state.append(&changes)?;
+        state.apply(&changes);
+    }
+    Ok(())
+}
+
+/// 调度是否已经停下;接纳用它拒绝新的一轮。
+pub(crate) fn is_stopped(record: Option<&Value>) -> bool {
+    schedule::is_stopped(record)
 }
 
 /// 收养重放出的调度记录;形状不符是会话损坏。

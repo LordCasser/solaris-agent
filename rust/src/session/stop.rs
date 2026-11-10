@@ -152,7 +152,7 @@ impl Session {
                     let submission = apply_stop(&mut state, &changes, &discarded)?;
                     (submission_view(&stopped, None), Some(submission))
                 }
-                None => (Self::stop_idle_loop(&mut state, scope)?, None),
+                None => (self.stop_idle_loop(&mut state, scope)?, None),
             }
         };
         if let Some(submission) = submission {
@@ -411,14 +411,23 @@ impl Session {
     /// 停止一条只是等待的 loop:没有轮要收尾,只保存调度结束事实并撤掉唤醒。
     ///
     /// 已停止的调度不再重复写;视图沿用该 session 最近一条输入的原结果,因为
-    /// 取消的不是任何一轮的执行。`scope=current-turn` 没有它可以停的轮——等待
-    /// 中的 loop 只有未来触发——因此与 interactive 没有开放 turn 时同码拒绝,
-    /// 而不是顺手把调度停掉。
-    fn stop_idle_loop(state: &mut SessionState, scope: CancelScope) -> Result<Value> {
-        let record = state
-            .last_input()
-            .cloned()
-            .ok_or_else(|| Error::new("nothing-to-cancel", 409))?;
+    /// 取消的不是任何一轮的执行。首次接纳前没有输入,`scope=session`(含缺省)
+    /// 仍持久化 `{stoppedAt, rounds:0}` 并回执会话停止,不造 input 或锚点。
+    /// `scope=current-turn` 没有它可以停的轮——等待中的 loop 只有未来触发,
+    /// 接纳前则什么都没有——因此与 interactive 没有开放 turn 时同码拒绝,
+    /// 而不是顺手把调度停掉,这次拒绝零写入。
+    fn stop_idle_loop(&self, state: &mut SessionState, scope: CancelScope) -> Result<Value> {
+        let Some(record) = state.last_input().cloned() else {
+            if scope != CancelScope::Session {
+                return Err(Error::new("nothing-to-cancel", 409));
+            }
+            loop_session::commit_unadmitted_stop(state)?;
+            return Ok(json!({
+                "sessionId": self.session_id(),
+                "status": "stopped",
+                "cancelRequested": true,
+            }));
+        };
         if scope != CancelScope::Session {
             return Err(Error::new("nothing-to-cancel", 409));
         }

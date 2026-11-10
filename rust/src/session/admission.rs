@@ -97,9 +97,16 @@ pub(crate) fn submit(
         };
         let original_schedule = state.schedule.clone();
         let looped = state.kind == SessionKind::Loop;
+        let already_stopped = looped && loop_session::is_stopped(state.schedule.as_ref());
         drop(state);
         let staged = if looped {
-            loop_session::stage_first(admitted_seq, session.channel(), request_id, content)
+            loop_session::stage_first(
+                admitted_seq,
+                session.channel(),
+                request_id,
+                content,
+                already_stopped,
+            )
         } else {
             workflow::admission(
                 admitted_seq,
@@ -137,8 +144,21 @@ pub(crate) fn submit(
         if !state.order.is_empty() {
             return Err(Error::new("input-limit", 409));
         }
-        if looped && state.schedule != original_schedule {
-            return Err(Error::new("invalid-workflow-call", 400));
+        if looped {
+            // 保留前缀先于停止:外部不得声称服务轮次,即使调度已经停下。
+            if let Err(error) = &staged {
+                if error.code == "invalid-request-id" {
+                    return Err(error.clone());
+                }
+            }
+            // 停止赢了同锁竞争(含落在 initial/progress 里的那一次):丢掉
+            // 尚未提交的首轮批,不创建输入,也不装表。
+            if loop_session::is_stopped(state.schedule.as_ref()) {
+                return Err(Error::new("loop-stopped", 409));
+            }
+            if state.schedule != original_schedule {
+                return Err(Error::new("invalid-workflow-call", 400));
+            }
         }
         Some(staged?)
     } else {

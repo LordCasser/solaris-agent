@@ -64,6 +64,15 @@ pub(crate) fn session_view(
 /// 到调度时没有这一段,所以其他 kind 的 view 形状不变。
 pub(crate) fn loop_view(record: Option<&Value>) -> Option<Value> {
     let record = record?;
+    // 首次接纳前的停止没有锚点:不把缺失字段补成 null。
+    if record.get("rounds").and_then(Value::as_i64) == Some(0) {
+        return Some(json!({
+            "status": "stopped",
+            "active": Value::Null,
+            "rounds": 0,
+            "stoppedAt": record.get("stoppedAt").cloned().unwrap_or(Value::Null),
+        }));
+    }
     let mut section = json!({
         "status": crate::records::r#loop::schedule_status(record),
         "active": record["active"].clone(),
@@ -227,6 +236,12 @@ mod tests {
             (Some("blocked"), Some("invalid-input"))
         );
         assert!(loop_view(None).is_none(), "没有调度就没有这一段");
+        let unadmitted = loop_view(Some(&json!({"stoppedAt": "t0", "rounds": 0}))).unwrap();
+        assert_eq!(
+            unadmitted,
+            json!({"status": "stopped", "active": null, "rounds": 0, "stoppedAt": "t0"})
+        );
+        assert!(unadmitted.get("anchorAt").is_none());
     }
 
     #[test]
