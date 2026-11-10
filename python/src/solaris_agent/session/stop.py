@@ -10,6 +10,7 @@ from ..core.surface import submission_view
 from ..errors import ServiceError
 from . import branch_control, interactive, loop as loop_session, workflow
 from .admission import _lookup_submission, _validate
+from .selection import stamp
 from .status import OPEN_TURNS, TERMINAL
 from .submission import Submission
 
@@ -285,6 +286,7 @@ async def interrupt_and_send(session, *, request_id, content, turn_id=None,
     # Judge the actual surviving queue again before committing either half.
     interactive.require_queue_capacity(session,
                                        discard_followups=queue == "discard")
+    stamp(session, admitted)
     session.append(batch, point_kind="interactive-turn")
     # 句柄登记必须夹在"落盘"与"镜像"之间:晚于 append 才保住 `Session.submit` 的
     # "被拒写的批次不登记死句柄",早于 `_mirror_stop` 才让"批已落盘、镜像

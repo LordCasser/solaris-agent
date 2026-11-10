@@ -6,6 +6,7 @@ from ..core.conversation import delegation, inbox
 from ..errors import ServiceError
 from ..records import timeline
 from . import branch_control, interactive, loop as loop_session, workflow
+from .selection import stamp
 from .submission import Submission
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -102,6 +103,10 @@ def submit(session, *, request_id, content, branch_id=None,
     if session.kind in ("workflow", "loop") and session._submissions:
         raise ServiceError("input-limit")
 
+    # Staging callbacks may configure. The selection that commits is the
+    # layer visible in this same synchronous segment, not the one observed
+    # before those callbacks.
+    stamp(session, record)
     point_kind = "workflow-start" if session.kind == "workflow" else None
     session.append(batch, point_kind=point_kind)
     session.apply_batch(batch)

@@ -8,6 +8,7 @@ from ..util.json_copy import clone
 from ..util.time import now
 from . import history
 from .admission import _lookup_submission, _validate
+from .selection import stamp
 from .submission import Submission
 
 
@@ -94,6 +95,7 @@ def continue_workflow(session, *, request_id, branch_id) -> Submission:
     if _locate(session, branch_id) != location:
         raise ServiceError("stale-branch", 409)
     batch, record = delivered["batch"], delivered["record"]
+    stamp(session, record)
     session.append(batch)
     session.apply_batch(batch)
     submission = Submission(request_id)

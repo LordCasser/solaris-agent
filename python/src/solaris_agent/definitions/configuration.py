@@ -312,6 +312,54 @@ def branch_explicit_id(branch_id: str) -> str:
 _HEADROOM_TOKENS = 0
 
 
+def capture_instruction_presets(declaration) -> dict:
+    """Private preset text keyed by selector, kept off the public snapshot.
+
+    The journal stores only the preset id. Dispatch resolves that id against
+    the deployment's preset table, which is this channel, not the explicit
+    layer. A missing or empty declaration captures nothing.
+    """
+    if not isinstance(declaration, dict):
+        return {}
+    conversations = declaration.get("conversations")
+    if not isinstance(conversations, dict):
+        return {}
+    captured = {}
+    for selector, choice in conversations.items():
+        if not isinstance(choice, dict):
+            continue
+        presets = choice.get("instructions")
+        if not isinstance(presets, dict):
+            continue
+        texts = {}
+        for preset_id, preset in presets.items():
+            if isinstance(preset, dict) and isinstance(preset.get("value"), str):
+                texts[preset_id] = preset["value"]
+        if texts:
+            captured[selector] = texts
+    return captured
+
+
+def resolve_selection(defaults, explicit) -> dict:
+    """Copy the filled selection fixed for one admission.
+
+    Host defaults overlaid by the explicit layer: instructions preset, model,
+    maxOutputTokens, tools, limits, delegation, and knowledge. The result
+    shares nothing with either argument and is not a pointer at the live layer.
+    """
+    return project_values(defaults, explicit)
+
+
+def stored_limit(selection, name):
+    """One limit copied onto an input, or None when that input did not fix it."""
+    if not isinstance(selection, dict):
+        return None
+    limits = selection.get("limits")
+    if isinstance(limits, dict) and name in limits:
+        return limits[name]
+    return None
+
+
 def project_values(defaults, explicit) -> dict:
     """Fill one explicit layer over the host defaults.
 

@@ -14,6 +14,7 @@ from ..records import checkpoint
 from ..records import loop as loop_records
 from ..util.time import call_later, deadline_after, expired, now, seconds_until
 from . import progress, workflow
+from .selection import stamp
 from .status import FINISHED
 from .submission import Submission
 
@@ -70,6 +71,7 @@ def stage_round(session, at: str) -> tuple[Submission, dict]:
     if (session._loop != record or record_holds_no_wait(session._loop)
             or session._closing):
         raise ServiceError("invalid-workflow-call")
+    stamp(session, admitted)
     session.append(batch)
     session.apply_batch(batch)
     submission = Submission(request_id)

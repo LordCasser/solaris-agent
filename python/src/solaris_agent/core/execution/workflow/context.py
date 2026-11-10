@@ -9,6 +9,7 @@ from ....util.time import expired
 from ...context import build_generation_messages
 from ...model import (build_request, pending_attempt, run_attempt,
                       succeeded_attempt)
+from ...model.selection import apply_selection, attach_sources
 from ..generation import (failed_attempt, request_attribution,
                           resolve_secret, started_at, stop_text)
 from ..qualification import consume_task
@@ -269,10 +270,13 @@ async def _sample(context, key, config, entry, provider, material) -> str:
     attempt = None
     try:
         messages = build_generation_messages(config.instructions, clone(material or ""))
+        source, entry, messages, _specs = apply_selection(
+            session, record, config.name, config, entry, messages)
         origin, owner = request_attribution(session.kind, record)
-        request_ref, request = build_request(config, entry, messages,
+        request_ref, request = build_request(source, entry, messages,
                                              origin=origin, purpose="answer",
                                              owner=owner)
+        attach_sources(request, record)
         context._execution_check()
         session.append([{"id": "request:" + request_ref, "value": request}])
         session.check("execute")

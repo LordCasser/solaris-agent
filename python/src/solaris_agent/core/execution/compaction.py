@@ -157,6 +157,8 @@ def _summary_request(source, entry, request_ref, messages, span, request, histor
                                          purpose="summary",
                                          owner=request["owner"])
     summary["summaryFor"] = request_ref
+    if request.get("sources"):
+        summary["sources"] = list(request["sources"])
     summary["historySource"] = {
         **clone(request["historySource"]),
         "range": {"from": span["from"], "to": span["to"]},

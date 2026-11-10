@@ -10,8 +10,12 @@ P0 第三批回归测试(见 `test_p0c.py`,8 项,Rust F5-F7 review 证实的 Pyt
 
 P1 第二批回归测试(见 `test_p1b.py`,18 项,对应 F5/F6 review 九项):①read_artifact 原 reader 操作与原 producer 资源分别授权(未知授权 → 该调用 not-executed + 整 turn blocked,不误译为 failed);②证据读取的 access 带产生该证据工具的 sources,workflow `tool_facts`/`read_tool_value` 带 tool+sources 并绑定本 submission 归属(别处的 callRef → invalid-workflow-call 且不发起授权);③多字节内容下逐 offset/limit 读取始终前进(装不下一个完整字符即 invalid-arguments,不返回空成功分页);④`ctx.save`/`ctx.finish` 在撤权、期限已到与已保存停止决定之后都不推进检查点、不完成输入;⑤直接 request 的成功 attempt 与稳定 key 缓存同批(journal 同批断言),恢复后零模型调用;⑥内联证据被 `to_model` 放大时截断标记给出可读 artifactRef,内容是原值;⑦end 终态保存结构化候选为 evidence,interactive 的 end 参数经 `read_output` 校验、无声明时需 JSON 对象;⑧call 记录 `error` 带 message 且与回执文本一致;⑨workflow `limits.maxModelCalls`/`maxToolCalls` 使纠正循环与工具循环有界(输入 failed/model-limit|tool-limit),声明校验拒绝未知键与非正整数。每项守卫经变异验证(还原实现必红)。
 
+配置接纳(D3,见 `test_admission_configuration.py`,6 项):新输入按当时 `selection` 派发模型、额度、工具和预设前缀;同一输入的后续轮不改选;冷重开不把已接纳输入改写成后来的显式层;rewind 后新分支继承截点默认层,旧输入的 `selection` 不变;`{}` 与 rebind 只作用于其后的输入;接纳批写失败时选择与 turn 都不落盘。
+
 
 **文件**
+
+- `test_admission_configuration.py`:6 项,D3 接纳边界固定选择。新输入派发其选择,旧输入的后续轮与冷重开不跟随后来的 configure,rewind 继承截点显式层,清空和 rebind 只影响新输入,写入失败零部分落盘。
 
 - `test_mcp_tools.py`:16 项(close-contract-gaps A)——MCP 双路注册与重连刷新:mcp 2.3.0 官方内存 transport(`create_client_server_memory_streams`)+ 真实低层 `Server` runner 与真实 `ClientSession`,仅替换 `core/tool/mcp._stdio_transport` seam;装配前 `await source.connect()`,同步 `create_agent_server` 消费已列工具。覆盖转换规则(name 前缀/schema 0.1.0 子集拒绝超集并报字段/sources=`mcp:<命令>:<工具>`/replay=unsafe)、保留名与冲突拒绝、未连接源 invalid-channel 且零 session、连接失败 invalid-channel 且不留半连接、未装依赖时 connect 报 unsupported-capability 而本地装配不受影响;完整执行事实路径(prepared 授权/撤权 not-executed/证据与回执/MCP error→tool-failed/非 text→invalid-tool-result/本地工具并行全绿);refresh(源移除→面移除+tool-not-allowed、重加→面恢复、schema 变化跟随、断连失败旧面保持、未刷新调用按执行如实失败、未装依赖刷新失败旧面保持、未知源拒绝);已冻结请求沿轮首捕获面执行、刷新不静默改参、下一轮用新面。
 

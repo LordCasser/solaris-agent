@@ -3,6 +3,7 @@
 from ..context import build_generation_messages
 from ..model import (build_request, exceeds_context, failed_attempt, pending_attempt,
                      run_attempt, succeeded_attempt)
+from ..model.selection import apply_selection, attach_sources
 from ...errors import ModelError, ServiceError
 from ...util.json_copy import clone
 from ...util.time import expired
@@ -106,17 +107,21 @@ async def run_generation(session, submission, record) -> None:
     try:
         messages = build_generation_messages(session.channel.instructions,
                                              record["content"])
+        source, entry, messages, _specs = apply_selection(
+            session, record, "generate", session.channel, session.model_entry,
+            messages)
         origin, owner = request_attribution(session.kind, record)
-        request_ref, request = build_request(session.channel, session.model_entry,
-                                             messages, origin=origin,
-                                             purpose="answer", owner=owner)
+        request_ref, request = build_request(source, entry, messages,
+                                             origin=origin, purpose="answer",
+                                             owner=owner)
+        attach_sources(request, record)
         session.append([{"id": "request:" + request_ref, "value": request}])
         session.check("execute")
         secret = resolve_secret(session.provider, session)
         if expired(record.get("deadlineAt")):
             session.fail_input(submission, record, "deadline")
             return
-        if exceeds_context(request, session.model_entry):
+        if exceeds_context(request, entry):
             session.fail_input(submission, record, "context-budget")
             return
         attempt = register_attempt(session, record, request_ref)

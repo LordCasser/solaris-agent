@@ -5,6 +5,7 @@ import asyncio
 from ..context import build_interactive_messages
 from ..model import (build_request, exceeds_context, failed_attempt, run_attempt,
                      succeeded_attempt)
+from ..model.selection import apply_selection, attach_sources, selector_of
 from ...errors import ModelError, ServiceError
 from ...util.time import expired
 from ..tool.dispatch import check_execution
@@ -28,11 +29,16 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         conversation_key = carrier.conversation["key"]
         history = carrier._history_context()
         messages = build_interactive_messages(history.messages)
+        session = getattr(carrier, "session", carrier)
+        source, entry, messages, specs = apply_selection(
+            session, record, selector_of(carrier.conversation), source, entry,
+            messages, specs, getattr(carrier, "tools", ()))
         origin, owner = request_attribution(carrier.channel.kind, record,
                                             carrier.conversation)
         request_ref, request = build_request(source, entry, messages, specs,
                                              origin=origin, purpose="answer",
                                              owner=owner)
+        attach_sources(request, record)
         # History captured this basis before its read authorization callbacks.
         # Neither request birth nor the carrier's latest mirror is that bound.
         request["historySource"] = {

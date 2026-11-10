@@ -5,6 +5,7 @@ import asyncio
 from ..conversation import delegation
 from ..tool import batch as tool_batch
 from ..tool import receipt
+from ..model.selection import selected_tools
 from ..tool import registry
 from .generation import fail_or_block, stop_text
 from .round import run_round
@@ -112,6 +113,10 @@ async def run_turn(session, submission, record) -> None:
     request — the next turn of the same session resolves the new face.
     """
     tools = session.tools
+    names = selected_tools(record, "main")
+    if names is not None:
+        allowed = set(names)
+        tools = [tool for tool in tools if tool.name in allowed]
     specs = registry.request_specs(tools,
                                    system=delegation.state.specs_for(session))
     _sweep_stranded(session)

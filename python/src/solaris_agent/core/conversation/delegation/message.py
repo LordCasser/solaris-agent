@@ -7,6 +7,7 @@ from ...execution.generation import (register_attempt, request_attribution,
                                      resolve_secret, started_at, stop_text)
 from ...model import (build_request, exceeds_context, failed_attempt, run_attempt,
                       succeeded_attempt)
+from ...model.selection import apply_selection, attach_sources, selector_of
 from .. import inbox
 from . import state
 
@@ -132,11 +133,16 @@ async def _ask(session, carrier, record, prepared) -> dict:
     messages = [*history.messages,
                 {"role": "system", "content": ASK_INSTRUCTION},
                 {"role": "user", "content": prepared["content"]}]
+    conversation = history.snapshot.records.get(target["key"])
+    source, entry, messages, _specs = apply_selection(
+        session, record, selector_of(conversation), target["source"],
+        target["entry"], messages)
     origin, owner = request_attribution(carrier.channel.kind, record,
                                         carrier.conversation)
-    request_ref, request = build_request(target["source"], target["entry"],
-                                         messages, origin=origin,
-                                         purpose="ask", owner=owner)
+    request_ref, request = build_request(source, entry, messages,
+                                         origin=origin, purpose="ask",
+                                         owner=owner)
+    attach_sources(request, record)
     request["historyUntilCommit"] = history.snapshot.until_commit
     request["historySource"] = {
         "branchId": history.snapshot.branch_id,
@@ -148,7 +154,7 @@ async def _ask(session, carrier, record, prepared) -> dict:
     carrier.append([{"id": "request:" + request_ref, "value": request}])
     carrier.check("execute")
     secret = resolve_secret(target["provider"], carrier)
-    if exceeds_context(request, target["entry"]):
+    if exceeds_context(request, entry):
         raise ServiceError("context-budget")
     attempt = register_attempt(carrier, record, request_ref)
     if attempt is None:
