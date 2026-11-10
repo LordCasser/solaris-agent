@@ -768,11 +768,17 @@ export class Session {
       the deadline the staging pass already computed from the channel ceiling.
       A revision of this same input that the batch staged is a copy taken
       before this call, so it is stamped too; the journal and the mirror must
-      carry the same fixed fact. */
+      carry the same fixed fact.
+
+      Nothing resolved means no `selection` field at all: a channel that
+      declares no configuration (or whose snapshot and layer are both empty)
+      projects to `{}`, and stamping that would change the log shape of every
+      such record. Dispatch reads a missing selection as the channel binding,
+      which is what that empty object resolves to. */
   stampSelection(record: { requestId: string; deadlineAt?: string; selection?: ConfigurationValues }, changes: readonly Change[] = []): void {
     const declared = this.configurationSurface();
     const selection = projectValues(declared.values, this.explicitLayer());
-    record.selection = selection;
+    if (Object.keys(selection).length > 0) record.selection = selection;
     const timeout = selection.limits?.timeoutMs;
     if (typeof timeout === 'number' && Number.isSafeInteger(timeout) && record.deadlineAt !== undefined) {
       record.deadlineAt = deadlineAfter(timeout);
@@ -780,7 +786,9 @@ export class Session {
     for (const change of changes) {
       if (change.id !== `input:${record.requestId}` || change.value === record) continue;
       const staged = change.value as { requestId: string; deadlineAt?: string; selection?: ConfigurationValues };
-      staged.selection = record.selection;
+      // An empty resolution leaves the key off the staged copy too: dispatch
+      // must not find `selection: undefined` where `{}` used to be.
+      if (record.selection !== undefined) staged.selection = record.selection;
       if (record.deadlineAt !== undefined) staged.deadlineAt = record.deadlineAt;
     }
   }

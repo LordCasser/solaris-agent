@@ -149,6 +149,32 @@ function mainModel(values: ConfigurationValues): string | undefined {
   return (values.conversations?.main as { model?: string } | undefined)?.model;
 }
 
+test('a channel that declares no configuration stamps no selection', async t => {
+  const dataDir = tempDir(t);
+  const protocol = new FakeProtocol({ text: 'ok' });
+  const server = makeServer(dataDir, protocol, [chatChannel()]);
+  t.after(async () => server.close());
+  const session = create(server);
+  const submission = await session.submit('plain', 'question');
+  assert.deepEqual(await submission.wait(), { status: 'completed', output: 'ok' });
+  // 未声明 configuration 的解析结果就是 `{}`:不写该字段。
+  assert.deepEqual(session.configuration().values, {});
+  const record = input(session, 'plain') as unknown as Record<string, unknown>;
+  assert.ok(!('selection' in record), 'input:plain carries no selection key');
+  // 逐键:整条接纳记录保持旧日志形状。
+  assert.deepEqual(Object.keys(record).sort(),
+    ['acceptedAt', 'branchId', 'content', 'deadlineAt', 'includedAt', 'requestId', 'status', 'turnId']);
+  assert.equal(record.content, 'question');
+  assert.equal(record.status, 'included');
+  for (const key of ['requestId', 'acceptedAt', 'branchId', 'deadlineAt', 'includedAt', 'turnId']) {
+    assert.equal(typeof record[key], 'string', `input:plain carries ${key}`);
+  }
+  // 落盘的日志行也不带该字段:形状变化会被下游按旧日志读。
+  assert.ok(!readFileSync(pathOf(dataDir, session.sessionId), 'utf8').includes('"selection"'));
+  // 消费侧照旧按 channel 绑定派发。
+  assert.equal(protocol.requests.at(-1)!.payload.model, 'text');
+});
+
 test('a new input dispatches its own selection', async t => {
   const dataDir = tempDir(t);
   const protocol = new FakeProtocol({ text: 'ok' });
@@ -174,6 +200,8 @@ test('a new input dispatches its own selection', async t => {
   assert.ok(!prefix(request).includes('Chat briefly.'));
 
   const record = input(session, 'new') as InputRecord & { deadlineAt?: string; acceptedAt: string };
+  // 非空解析结果照旧写入,并与公开 values 同形。
+  assert.ok('selection' in record, 'input:new fixed a selection');
   assert.deepEqual(selected(session, 'new'), chosen);
   // 形状与 values 同构:开放的 delegate 选择器也带着自己的宿主默认。
   assert.deepEqual(selected(session, 'new').conversations!['delegate:research'], { model: 'prov/text' });
