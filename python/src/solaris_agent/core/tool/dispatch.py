@@ -40,13 +40,26 @@ def tool_context(carrier, record, call, prepared) -> dict:
 
     A plain fact dict, not an extension point: deadlines, stop signals and
     concurrency permits stay with the execution layer and are not exposed.
+    configurationKey, generation and parentConversationId come from the
+    current conversation record and do not replace authorization.
     """
+    conversation = carrier.conversation
+    parent = conversation.get("parent")
+    configuration = conversation.get("configuration")
+    if not isinstance(configuration, str):
+        configuration = conversation.get("target")
     return {"callRef": call["callRef"], "name": call["name"],
             "arguments": clone(prepared), "sessionId": carrier.session_id,
             "channel": carrier.channel.name,
-            "conversationId": carrier.conversation["conversationId"],
+            "conversationId": conversation["conversationId"],
             "turnId": record["turnId"], "requestId": record["requestId"],
-            "principal": clone(carrier.principal)}
+            "principal": clone(carrier.principal),
+            "configurationKey": (configuration
+                                 if isinstance(configuration, str) else None),
+            "generation": (conversation["generation"]
+                           if parent is not None else 0),
+            "parentConversationId": (parent["conversationId"]
+                                     if parent else None)}
 
 async def execute(definition, context, *, qualify=None):
     """Run the host callback; qualify before awaiting a returned coroutine."""
