@@ -183,8 +183,8 @@ test('submit new id three states', async t => {
   await refused(session, host, 'submit', null, 'authorization-unavailable', 503, () => session.submit('r1', 'hello'));
   host.actions.length = 0;
   const submission = await session.submit('r1', 'hello');
-  // TS drives synchronously: the generation round's execute check already ran.
-  assert.deepEqual(names(host), ['submit', 'execute']);
+  // Two execute checks: before dispatch, then after the attempt is registered and before send.
+  assert.deepEqual(names(host), ['submit', 'execute', 'execute']);
   assert.deepEqual(await submission.wait(), { status: 'completed', output: { text: 'ANSWER' } });
   await server.close();
 });

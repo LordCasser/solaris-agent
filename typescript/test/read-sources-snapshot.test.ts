@@ -137,11 +137,14 @@ test('oversized source initialization publishes no session and retries normally 
   assert.equal(rejected.seq, 0);
   assert.equal(rejected.records.size, 0);
   rejected.close();
-  sources[0] = 'small';
-  const retry = server.createSession(request);
+  // The volume lock is exclusive, so the reduced declaration is a new server on the same directory.
+  await server.close();
+  const reduced = defineInteractiveChannel({ name: 'large', version: '1', model: 'prov/text', instructions: 'Answer.', tools: ['largeTool'] });
+  const retryServer = space.open(reduced, [declared('largeTool', ['small'])]);
+  const retry = retryServer.createSession(request);
   assert.equal(retry.journal.seq, 1);
   assert.deepEqual(toolSources(retry.journal.records, 'largeTool'), ['small']);
-  assert.equal(server.createSession(request), retry);
+  assert.equal(retryServer.createSession(request), retry);
   space.assertNoDispatch();
 });
 

@@ -89,11 +89,10 @@ for (const kind of ['generation', 'interactive', 'workflow', 'loop'] as const) {
   });
 }
 
-test('real oversized initialization leaves no registered session or partial birth facts and retries in one batch', t => {
+test('real oversized initialization leaves no registered session or partial birth facts and retries in one batch', async t => {
   const space = workspace(t);
   const definition = space.channel('interactive', 'original');
-  const sources = ['x'.repeat(1024 * 1024)];
-  const server = space.open(definition, sources);
+  const server = space.open(definition, ['x'.repeat(1024 * 1024)]);
   const request = { channel: definition.name, sessionId: randomUUID(), principal: PRINCIPAL };
   assert.throws(() => server.createSession(request), (value: unknown) => value instanceof ServiceError && value.code === 'record-too-large' && value.status === 413);
   const path = join(space.dataDir, definition.name, `${request.sessionId}.jsonl`);
@@ -102,10 +101,12 @@ test('real oversized initialization leaves no registered session or partial birt
   assert.equal(rejected.seq, 0);
   assert.equal(rejected.records.size, 0);
   rejected.close();
-  sources[0] = 'retry-source';
-  Object.assign(definition, { version: 'retry-version' });
-  const retry = server.createSession(request);
-  assert.equal(server.createSession(request), retry);
+  // The volume lock is exclusive, so the reduced declaration is a new server on the same directory.
+  await server.close();
+  const reduced = space.channel('interactive', 'retry-version');
+  const retryServer = space.open(reduced, ['retry-source']);
+  const retry = retryServer.createSession(request);
+  assert.equal(retryServer.createSession(request), retry);
   assert.equal(retry.journal.seq, 1);
   const batch = JSON.parse(readFileSync(path, 'utf8').trim());
   assert.equal(batch.seq, 1);
