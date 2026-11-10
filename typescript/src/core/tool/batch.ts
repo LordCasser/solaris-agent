@@ -50,7 +50,7 @@ import type { Change } from '../../storage/journal.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { callLater, expired, millisecondsUntil, now } from '../../util/time.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
-import { messageChange } from '../conversation/conversation.js';
+import { CONVERSATION_KEY, messageChange } from '../conversation/conversation.js';
 import { COORDINATION_TOOLS } from '../conversation/delegation/specs.js';
 import type { TurnOutcome } from '../conversation/turn.js';
 import { oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
@@ -810,9 +810,50 @@ async function executeCall(chain: ToolChain, signal: AbortSignal, definition: To
   }
 }
 
+/** Identity facts of one host call, plus where that conversation sits.
+
+    configurationKey, generation and parentConversationId are read from the
+    owning conversation record. They are not persisted and do not replace
+    the current authorization decision. */
+type ExecutionContext = ToolContext & {
+  configurationKey: string | null;
+  generation: number;
+  parentConversationId: string | null;
+};
+
+/** The conversation record that owns this chain: the main record, or the one named by conversationId. */
+function owningConversation(chain: ToolChain): Record<string, unknown> | undefined {
+  if (chain.conversationId === undefined) {
+    const value = chain.records.get(CONVERSATION_KEY);
+    return isJsonObject(value) ? value : undefined;
+  }
+  for (const [key, value] of chain.records) {
+    if (key !== CONVERSATION_KEY && !key.startsWith('conversation:')) continue;
+    if (isJsonObject(value) && value.conversationId === chain.conversationId) return value;
+  }
+  return undefined;
+}
+
+/** One call's execution context. A root has generation 0 and no parent; a child uses its record. */
+function toolContext(chain: ToolChain, entry: ToolCallEntry): ExecutionContext {
+  const conversation = owningConversation(chain);
+  const parent = conversation !== undefined && isJsonObject(conversation.parent) ? conversation.parent : undefined;
+  const named = conversation?.configuration;
+  const configurationKey = typeof named === 'string' ? named : typeof conversation?.target === 'string' ? conversation.target : null;
+  return {
+    callRef: entry.callRef,
+    name: entry.name,
+    requestId: chain.requestId,
+    turnId: chain.turnId,
+    configurationKey,
+    generation: parent === undefined ? 0 : typeof conversation?.generation === 'number' ? conversation.generation : 0,
+    parentConversationId: parent !== undefined && typeof parent.conversationId === 'string' ? parent.conversationId : null,
+  };
+}
+
 /** The pending work of one call: a system tool runs internally, others call the host. */
 function executionWork(chain: ToolChain, definition: ToolDefinition, entry: ToolCallEntry, prepared: unknown): Promise<unknown> {
-  const context: ToolContext = { callRef: entry.callRef, name: entry.name, requestId: chain.requestId, turnId: chain.turnId };
+  const context = toolContext(chain, entry);
   const release = chain.trackTool(entry.callRef);
   try {
     let work: unknown;
