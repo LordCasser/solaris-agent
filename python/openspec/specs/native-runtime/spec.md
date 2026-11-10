@@ -6,7 +6,7 @@
 
 本规格按语言分层引用:[multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md)(原生边界与版本)、[session-service](../../../../openspec/specs/session-service/spec.md)(接纳、恢复、卷独占)、[session-configuration](../../../../openspec/specs/session-configuration/spec.md)、[generation-channel](../../../../openspec/specs/generation-channel/spec.md)、[interactive-channel](../../../../openspec/specs/interactive-channel/spec.md)、[workflow-channel](../../../../openspec/specs/workflow-channel/spec.md)、[loop-channel](../../../../openspec/specs/loop-channel/spec.md)、[tool-conversations](../../../../openspec/specs/tool-conversations/spec.md)、[timeline-branches](../../../../openspec/specs/timeline-branches/spec.md)、[model-catalog](../../../../openspec/specs/model-catalog/spec.md)、[usage-statistics](../../../../openspec/specs/usage-statistics/spec.md) 与 [conversation-delegation](../../../../openspec/specs/conversation-delegation/spec.md)。
 
-实现位于 `python/src/solaris_agent/`(src 布局,包根 `solaris_agent`)。本规格的每条约束都以该树中现有模块为落点并可在其中核对。重写后从零生长的包只实现了进程内 SDK:HTTP/SSE 交付、认证与部署归使用方,`python/` 不含 http/skill/adapters 目录。根合同已规定而当前未实现的能力(MCP 工具、input消息观察与真实预览、session metadata 与删除、channel rebind、压缩触发与提交)没有 Python 实现约束落点,因此不在本规格登记;它们的缺口由根合同与[实现矩阵](../../../../docs/implementation-matrix.md)记录,不因本文件存在而被视为已交付。
+实现位于 `python/src/solaris_agent/`(src 布局,包根 `solaris_agent`)。本规格的每条约束都以该树中现有模块为落点并可在其中核对。重写后从零生长的包只实现了进程内 SDK:HTTP/SSE 交付、认证与部署归使用方,`python/` 不含 http/skill/adapters 目录。根合同已规定而当前未实现的能力(session 配置选择器与 skills、input 消息观察与真实预览的余项、压缩触发与提交)没有 Python 实现约束落点,因此不在本规格登记;它们的缺口由根合同与[实现矩阵](../../../../docs/implementation-matrix.md)记录,不因本文件存在而被视为已交付。MCP 工具源已交付,落点见「MCP 工具源的模块落点」。
 
 ## Requirements
 
@@ -201,7 +201,7 @@ Python SDK SHALL 以 `definitions/` 的纯声明值(`define_generation_channel`�
 
 > 来源:旧 native-runtime「Python SDK 公开边界与装配隔离」;改写(删除旧 `AgentServer` 私有装配映射与 `_storage_gate` 叙述,保留复制语义与不构成沙箱的边界)。
 
-`src/solaris_agent/__init__.py` 的 `__all__` SHALL 只声明九个公开名字:`create_agent_server`、`define_generation_channel`、`define_interactive_channel`、`define_loop_channel`、`define_tool`、`define_workflow_channel`、`WorkflowContext`、`ServiceError`、`ModelError`;其余子模块属性 SHALL NOT 视为公开 API。`definitions/provider.py` 的 `validate_provider` SHALL 克隆 provider 声明,`definitions/tool.py` 的 `define_tool` SHALL 克隆 `parameters` 并冻结 `sources` 列表,使宿主在交给 `create_agent_server` 之后修改原 JSON 不改变已装配绑定。`core/tool/registry.request_specs` SHALL 为每个请求再克隆一次工具 schema,使已冻结请求不随定义对象变化。`core/tool/arguments.prepare` SHALL 使用定义期克隆的 `ToolDefinition.parameters`,不接收宿主原 JSON。SDK 不声称隔离或复制宿主闭包,实现代码及其摘要由宿主负责;该边界不构成 Python 反射机制下的安全沙箱。
+`src/solaris_agent/__init__.py` 的 `__all__` SHALL 只声明十个公开名字:`create_agent_server`、`define_generation_channel`、`define_interactive_channel`、`define_loop_channel`、`define_mcp_tools`、`define_tool`、`define_workflow_channel`、`WorkflowContext`、`ServiceError`、`ModelError`;其余子模块属性 SHALL NOT 视为公开 API。`McpToolSource` 是 `define_mcp_tools` 的返回类型,可标注类型但不进入 `__all__`。`definitions/provider.py` 的 `validate_provider` SHALL 克隆 provider 声明,`definitions/tool.py` 的 `define_tool` SHALL 克隆 `parameters` 并冻结 `sources` 列表,使宿主在交给 `create_agent_server` 之后修改原 JSON 不改变已装配绑定。`core/tool/registry.request_specs` SHALL 为每个请求再克隆一次工具 schema,使已冻结请求不随定义对象变化。`core/tool/arguments.prepare` SHALL 使用定义期克隆的 `ToolDefinition.parameters`,不接收宿主原 JSON。SDK 不声称隔离或复制宿主闭包,实现代码及其摘要由宿主负责;该边界不构成 Python 反射机制下的安全沙箱。
 
 #### Scenario: 宿主修改已传入的定义对象
 - **WHEN** channel/tool/provider 声明已交给 `create_agent_server`,宿主随后修改原 `parameters`、`sources` 或 provider JSON
@@ -613,6 +613,14 @@ SDK SHALL 以 ISO-8601 UTC 文本保存全部持久时间戳(记录 `createdAt`/
 - **WHEN** 持久期限由本进程写入、由重启后的进程读取,或同一 session 内混用带小数与不带小数的时刻
 - **THEN** `seconds_until`/`expired` 按解析瞬时判定,过期输入按 `deadline` 收尾,不因写法差异误判
 
+### Requirement: MCP 工具源的模块落点
+
+`definitions/mcp_tool.py` SHALL 承载 `define_mcp_tools`(同步惰性声明)、`McpToolSource.connect`(显式异步连接,幂等)与 0.1.0 参数 schema 子集校验和 face 转换;`core/tool/mcp.py` SHALL 独占对可选依赖 `mcp` 的 import 与连接生命周期(握手、分页 `list_tools`、关闭);`server/agent_server.py` SHALL 在同步装配中以已连接源的工具名构建注册面,并提供 `refresh_mcp_tools` 的整体替换语义,刷新失败沿用旧面;`core/execution/interactive` SHALL 在轮首捕获工具面,使已冻结请求不随刷新改参。未安装可选依赖时本地工具路径与装配 SHALL 不受影响。依赖声明 SHALL 只出现在 `pyproject.toml` 的 `mcp` 可选组,核心 `dependencies` 保持为空。
+
+#### Scenario: 未安装可选依赖
+- **WHEN** 环境未安装 `mcp`,宿主只登记本地工具并装配服务
+- **THEN** 装配与本地工具调用照常;调用 `define_mcp_tools().connect()` 或声明 MCP 源时以安装提示失败,不产生部分注册面
+
 ### Requirement: 打包与依赖边界
 
 > 来源:新增(重写后零运行依赖、aiohttp 可选、prompts 资产随包分发)。
@@ -621,7 +629,7 @@ SDK SHALL 以 ISO-8601 UTC 文本保存全部持久时间戳(记录 `createdAt`/
 
 #### Scenario: 全新环境安装
 - **WHEN** 在干净环境安装该包并 `import solaris_agent`
-- **THEN** `__all__` 九个名字可用,`baseline.md` 与 `compaction/summary.md` 可按包内路径读入;真实模型调用前仍需宿主安装 aiohttp
+- **THEN** `__all__` 十个名字可用,`baseline.md` 与 `compaction/summary.md` 可按包内路径读入;真实模型调用前仍需宿主安装 aiohttp
 
 #### Scenario: 缺失包数据
 - **WHEN** 安装产物遗漏 prompts 资产
