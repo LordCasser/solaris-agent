@@ -4,7 +4,7 @@ definitions 描述使用方能够装配什么:channel 定义工厂、配置选�
 
 ## 架构位置与职责边界
 
-本层是装配面而不是执行面:构造声明可以执行必要的本地校验,文件 I/O、模型请求、Journal、worker 和 session 状态由实际所有者承担。执行侧消费这些声明——[core/execution](../core/execution/README.md) 取 channel 策略、[core/tool](../core/tool/README.md) 取工具合同——但定义层不反向导入整套执行器;工具 schema 固定后,实际派发时仍须检查当前授权。
+本层是装配面而不是执行面:构造声明可以执行必要的本地校验,文件 I/O、模型请求、Journal、worker 和 session 状态由实际所有者承担。执行侧消费这些声明——[core/execution](../core/execution/README.md) 取 channel 策略、[core/tool](../core/tool/README.md) 取工具合同——但定义层不反向导入整套执行器;工具 schema 固定后,实际派发时仍须检查当前授权。校验通过后,limits、sampling、configurations、delegation、parameters、sources 等嵌套 JSON 与数组经 `clone` 深拷贝,不保留宿主对象引用;回调函数仍是原引用。
 
 `channel.ts` 是各 kind 的联合类型,[server](../server/README.md) 与 [session](../session/README.md) 按 `kind` 判别后把收窄后的声明交给对应策略;两种 channel 共用同一套 name 形状、`sampling` 与 `limits` 校验([configOptions.ts](configOptions.ts)),差异只在各自声明的字段与执行语义。
 

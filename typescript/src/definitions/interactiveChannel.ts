@@ -1,6 +1,6 @@
 /** Public interactive channel declaration: the main conversation's fixed config. */
 import { ServiceError } from '../errors/serviceError.js';
-import { isJsonObject, onlyKeys } from '../util/json.js';
+import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits, readSampling } from './configOptions.js';
 import type { Limits, Sampling } from './configOptions.js';
 import { parseDelegation } from './delegation.js';
@@ -52,7 +52,7 @@ function readTools(value: unknown): readonly string[] {
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !TOOL_NAME.test(item))) {
     throw new ServiceError('invalid-channel');
   }
-  return value as readonly string[];
+  return clone(value);
 }
 
 /** Validate and freeze one interactive channel declaration. */

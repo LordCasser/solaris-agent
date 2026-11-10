@@ -1,6 +1,6 @@
 /** Public tool declaration: the host-authored unit of one external action. */
 import { ServiceError } from '../errors/serviceError.js';
-import { isJsonObject, onlyKeys } from '../util/json.js';
+import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 
 /** Declared tool name shape; the same rule for every tool. */
 export const TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -87,7 +87,7 @@ export function defineTool<Args, Result>(input: ToolInput<Args, Result>): ToolDe
   const definition: ToolDefinition = {
     name: raw.name,
     description: raw.description,
-    parameters: raw.parameters,
+    parameters: clone(raw.parameters),
     execute: raw.execute as ToolDefinition['execute'],
     sources: readSources(raw.sources),
     replay: raw.replay === 'safe' ? 'safe' : 'unsafe',
@@ -103,5 +103,5 @@ function readSources(value: unknown): readonly string[] {
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item)) {
     throw new ServiceError('invalid-tool');
   }
-  return value as readonly string[];
+  return clone(value);
 }

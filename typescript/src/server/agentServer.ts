@@ -2,11 +2,12 @@
 import { existsSync, mkdirSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { Channel } from '../definitions/channel.js';
+import type { GenerationChannel } from '../definitions/generationChannel.js';
 import type { Provider, ProviderModel } from '../definitions/provider.js';
 import type { WorkflowBinding, WorkflowChannel, WorkflowConfiguration } from '../definitions/workflowChannel.js';
 import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
 import type { LoopChannel } from '../definitions/loopChannel.js';
-import type { DelegationBinding } from '../definitions/delegation.js';
+import type { Delegation, DelegationBinding } from '../definitions/delegation.js';
 import { splitModel, validateProvider } from '../definitions/provider.js';
 import type { ToolDefinition } from '../definitions/tool.js';
 import { convertFace, McpToolSource } from '../definitions/mcpTool.js';
@@ -25,7 +26,7 @@ import { holdsNoWait } from '../session/loop.js';
 import { closeWatchers } from '../session/watch.js';
 import { Journal } from '../storage/journal.js';
 import { VolumeLock } from '../storage/lock.js';
-import { isJsonObject } from '../util/json.js';
+import { clone, isJsonObject } from '../util/json.js';
 import { isUuid } from '../util/ids.js';
 import { now } from '../util/time.js';
 import { implementationDescriptor, implementationHash } from './implementation.js';
@@ -764,22 +765,168 @@ function compareSessionId(a: SessionView, b: SessionView): number {
   return a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0;
 }
 
+/** Copy one assembly container without copying the objects inside it.
+
+    A later append, clear, or item replacement on the host's array or plain
+    object must not retarget the server. Channel and tool elements are
+    structurally copied afterwards; connected MCP sources stay the caller's
+    instances because `refreshMcpTools` manages those objects. Shapes this
+    function does not copy are left unchanged so the existing validator
+    still reports them. */
+function containerSnapshot<T>(container: T): T {
+  if (Array.isArray(container)) return container.slice() as T;
+  if (isPlainObject(container)) return { ...container } as T;
+  return container;
+}
+
+/** One configuration, with its JSON fields independent of the host's object. */
+function adoptConfiguration(configuration: WorkflowConfiguration): WorkflowConfiguration {
+  const adopted: WorkflowConfiguration = {
+    name: configuration.name,
+    model: configuration.model,
+    instructions: configuration.instructions,
+    sampling: clone(configuration.sampling),
+    tools: clone(configuration.tools),
+  };
+  if (configuration.end !== undefined) adopted.end = clone(configuration.end);
+  return adopted;
+}
+
+/** Copy a configuration map without retaining the host's record. */
+function adoptConfigurations(configurations: Readonly<Record<string, WorkflowConfiguration>>): Record<string, WorkflowConfiguration> {
+  const adopted: Record<string, WorkflowConfiguration> = {};
+  for (const [name, configuration] of Object.entries(configurations)) adopted[name] = adoptConfiguration(configuration);
+  return adopted;
+}
+
+/** Copy one delegation declaration; target configurations are adopted too. */
+function adoptDelegation(delegation: Delegation): Delegation {
+  return {
+    maxGeneration: delegation.maxGeneration,
+    maxChildren: delegation.maxChildren,
+    targets: adoptConfigurations(delegation.targets),
+  };
+}
+
+/** Copy one channel declaration. Callbacks stay the host's functions. */
+function adoptChannel(channel: Channel): Channel {
+  if (channel.kind === 'generation') return adoptGeneration(channel);
+  if (channel.kind === 'interactive') return adoptInteractive(channel);
+  if (channel.kind === 'workflow') return adoptWorkflow(channel);
+  if (channel.kind === 'loop') return adoptLoop(channel);
+  return channel;
+}
+
+/** Copy the JSON fields of one generation channel. */
+function adoptGeneration(channel: GenerationChannel): GenerationChannel {
+  const adopted: GenerationChannel = {
+    kind: 'generation',
+    name: channel.name,
+    version: channel.version,
+    model: channel.model,
+    instructions: channel.instructions,
+    sampling: clone(channel.sampling),
+    limits: clone(channel.limits),
+  };
+  if (channel.readOutput !== undefined) adopted.readOutput = channel.readOutput;
+  return adopted;
+}
+
+/** Copy the JSON fields of one interactive channel, including its tool names. */
+function adoptInteractive(channel: InteractiveChannel): InteractiveChannel {
+  const adopted: InteractiveChannel = {
+    kind: 'interactive',
+    name: channel.name,
+    version: channel.version,
+    model: channel.model,
+    instructions: channel.instructions,
+    sampling: clone(channel.sampling),
+    limits: clone(channel.limits),
+    tools: clone(channel.tools),
+  };
+  if (channel.delegation !== undefined) adopted.delegation = adoptDelegation(channel.delegation);
+  if (channel.readOutput !== undefined) adopted.readOutput = channel.readOutput;
+  return adopted;
+}
+
+/** Copy the JSON fields of one workflow channel, including each configuration. */
+function adoptWorkflow(channel: WorkflowChannel): WorkflowChannel {
+  const adopted: WorkflowChannel = {
+    kind: 'workflow',
+    name: channel.name,
+    version: channel.version,
+    execute: { configurations: adoptConfigurations(channel.execute.configurations) },
+    initial: channel.initial,
+    advance: channel.advance,
+    limits: clone(channel.limits),
+  };
+  if (channel.progress !== undefined) adopted.progress = channel.progress;
+  if (channel.readOutput !== undefined) adopted.readOutput = channel.readOutput;
+  if (channel.delegation !== undefined) adopted.delegation = adoptDelegation(channel.delegation);
+  return adopted;
+}
+
+/** Copy the JSON fields of one loop channel, including each configuration. */
+function adoptLoop(channel: LoopChannel): LoopChannel {
+  const adopted: LoopChannel = {
+    kind: 'loop',
+    name: channel.name,
+    version: channel.version,
+    intervalMs: channel.intervalMs,
+    execute: { configurations: adoptConfigurations(channel.execute.configurations) },
+    initial: channel.initial,
+    advance: channel.advance,
+    limits: clone(channel.limits),
+  };
+  if (channel.progress !== undefined) adopted.progress = channel.progress;
+  if (channel.readOutput !== undefined) adopted.readOutput = channel.readOutput;
+  if (channel.delegation !== undefined) adopted.delegation = adoptDelegation(channel.delegation);
+  return adopted;
+}
+
+/** Copy one tool definition. `parse`, `execute` and `toModel` stay the host's functions. */
+function adoptTool(tool: ToolDefinition): ToolDefinition {
+  const adopted: ToolDefinition = {
+    name: tool.name,
+    description: tool.description,
+    parameters: clone(tool.parameters),
+    execute: tool.execute,
+    sources: clone(tool.sources),
+    replay: tool.replay,
+  };
+  if (tool.system !== undefined) adopted.system = tool.system;
+  if (tool.parse !== undefined) adopted.parse = tool.parse;
+  if (tool.toModel !== undefined) adopted.toModel = tool.toModel;
+  return adopted;
+}
+
+/** A plain JSON object, not an array, a class instance, or a host callback. */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
 /** Validate deployment declarations and assemble one in-process server. */
 export function createAgentServer(options: AgentServerOptions): AgentServer {
   if (typeof options.authorize !== 'function' || typeof options.resolveCredential !== 'function') {
     throw new ServiceError('invalid-callbacks');
   }
+  const channels = [...containerSnapshot(options.channels)].map(adoptChannel);
+  const providers = containerSnapshot(options.providers);
+  const registeredTools = options.registeredTools === undefined ? undefined : [...containerSnapshot(options.registeredTools)].map(adoptTool);
+  const mcpSources = options.mcpSources === undefined ? undefined : containerSnapshot(options.mcpSources);
   const catalog = new Map<string, Provider>();
-  for (const provider of options.providers) {
+  for (const provider of providers) {
     const checked = validateProvider(provider);
     if (catalog.has(checked.id)) throw new ServiceError('invalid-provider-id');
     catalog.set(checked.id, checked);
   }
-  const localTools = options.registeredTools === undefined ? [] : [...options.registeredTools];
-  const mcp = mcpRegistration(options.mcpSources === undefined ? [] : [...options.mcpSources]);
+  const localTools = registeredTools === undefined ? [] : [...registeredTools];
+  const mcp = mcpRegistration(mcpSources === undefined ? [] : [...mcpSources]);
   const registry = buildRegistry([...localTools, ...[...mcp.values()].flatMap(entry => [...entry.face])]);
   const bindings = new Map<string, Binding>();
-  for (const channel of options.channels) {
+  for (const channel of channels) {
     if (bindings.has(channel.name)) throw new ServiceError('invalid-channel-id');
     if (channel.kind === 'interactive') requireKnownTools(channel.tools, registry);
     bindings.set(channel.name, binding(catalog, registry, channel));

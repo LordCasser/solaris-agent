@@ -1,6 +1,6 @@
 /** Channel declaration options shared by every declared kind: name shape, sampling, limits. */
 import { ServiceError } from '../errors/serviceError.js';
-import { isJsonObject, onlyKeys } from '../util/json.js';
+import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 
 /** Declared channel id shape; the same rule for every channel kind. */
 export const CHANNEL_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -33,7 +33,7 @@ export function readSampling(value: unknown): Sampling {
   if (!isJsonObject(value)) throw new ServiceError('invalid-sampling');
   onlyKeys(value, ['maxOutputTokens'], 'invalid-sampling');
   const limit = positiveInteger(value.maxOutputTokens, 'invalid-sampling');
-  return limit === undefined ? {} : { maxOutputTokens: limit };
+  return clone(limit === undefined ? {} : { maxOutputTokens: limit });
 }
 
 /** Freeze the declared limits; the deadline starts at submit.
@@ -53,11 +53,11 @@ export function readLimits(value: unknown, allowed: readonly string[]): Limits {
   const modelCalls = positiveInteger(value.maxModelCalls, 'invalid-limits');
   const queuedInputs = positiveInteger(value.maxQueuedInputs, 'invalid-limits');
   const concurrentTools = positiveInteger(value.maxConcurrentTools, 'invalid-limits');
-  return {
+  return clone({
     ...(timeout === undefined ? {} : { timeoutMs: timeout }),
     ...(toolCalls === undefined ? {} : { maxToolCalls: toolCalls }),
     ...(modelCalls === undefined ? {} : { maxModelCalls: modelCalls }),
     ...(queuedInputs === undefined ? {} : { maxQueuedInputs: queuedInputs }),
     ...(concurrentTools === undefined ? {} : { maxConcurrentTools: concurrentTools }),
-  };
+  });
 }

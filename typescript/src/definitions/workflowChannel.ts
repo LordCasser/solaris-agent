@@ -1,7 +1,7 @@
 /** Public workflow channel declaration: named configurations plus program callbacks. */
 import type { WorkflowContext } from '../core/execution/workflow/context.js';
 import { ServiceError } from '../errors/serviceError.js';
-import { isJsonObject, onlyKeys } from '../util/json.js';
+import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits, readSampling } from './configOptions.js';
 import type { Limits, Sampling } from './configOptions.js';
 import { parseDelegation } from './delegation.js';
@@ -112,14 +112,14 @@ function readTools(value: unknown): readonly string[] {
     throw new ServiceError('invalid-channel');
   }
   if (new Set(value).size !== value.length) throw new ServiceError('invalid-channel');
-  return value as readonly string[];
+  return clone(value);
 }
 
 /** Read the investigation completion schema: an object root, or absent. */
 function readEnd(value: unknown): Record<string, unknown> | undefined {
   if (value === undefined) return undefined;
   if (!isJsonObject(value) || value.type !== 'object') throw new ServiceError('invalid-channel');
-  return value;
+  return clone(value);
 }
 
 /** Validate and freeze one conversation configuration declaration.
