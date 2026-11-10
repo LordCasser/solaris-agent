@@ -77,15 +77,27 @@ def stopped(record: dict, instant: str) -> dict:
     return {**settled(record, instant), "stoppedAt": instant}
 
 
+def stopped_unadmitted(instant: str) -> dict:
+    """A session stop saved before any round: no anchor and no input."""
+    return {"stoppedAt": instant, "rounds": 0}
+
+
 def blocked(record: dict, code: str) -> dict:
     """Keep the schedule blocked until a host decision: no timer, no retry."""
     return {**record, "blocked": code}
 
 
 def checked_loop(value) -> dict:
-    """Validate one replayed loop record; deviations are corruption."""
+    """Validate one replayed loop record; deviations are corruption.
+
+    A stop saved before the first admission is only `{stoppedAt, rounds:0}`.
+    Any anchor or input identity on that record is corruption, and `rounds`
+    of an admitted schedule stays at least 1.
+    """
     if not isinstance(value, dict):
         raise _corrupt()
+    if value.get("rounds") == 0:
+        return _checked_unadmitted(value)
     for field in ("anchorAt", "nextAt", "first"):
         if not isinstance(value.get(field), str):
             raise _corrupt()
@@ -97,4 +109,15 @@ def checked_loop(value) -> dict:
     for field in ("stoppedAt", "blocked"):
         if value.get(field) is not None and not isinstance(value.get(field), str):
             raise _corrupt()
+    return value
+
+
+def _checked_unadmitted(value) -> dict:
+    """Accept only the pre-admission stop; an anchor here would be a round."""
+    if set(value) != {"stoppedAt", "rounds"}:
+        raise _corrupt()
+    if type(value["rounds"]) is not int:
+        raise _corrupt()
+    if not isinstance(value["stoppedAt"], str) or value["stoppedAt"] == "":
+        raise _corrupt()
     return value

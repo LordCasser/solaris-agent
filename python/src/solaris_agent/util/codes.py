@@ -46,6 +46,7 @@ ERROR_STATUS = {
     "invalid-session-id": 400,
     "invalid-tool": 400,
     "invalid-workflow-call": 400,
+    "loop-stopped": 409,
     "missing-end-schema": 400,
     "nothing-to-cancel": 409,
     "observation-too-large": 400,

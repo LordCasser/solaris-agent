@@ -87,13 +87,20 @@ def _stop_idle_loop(session, scope) -> dict:
     """Stop a waiting loop, or refuse when only future triggers remain.
 
     A waiting loop has no round to finish, only future triggers, so
-    `scope=session` saves the schedule stop and reports the latest round;
-    `scope=current-turn` has nothing it may stop and refuses with the same
-    code an interactive session uses when no turn is open.
+    `scope=session` saves the schedule stop and reports the latest round.
+    Before the first admission that same scope still persists the stop —
+    `{stoppedAt, rounds:0}`, no input or anchor — and returns the session
+    receipt. `scope=current-turn` has nothing it may stop and refuses with
+    the same code an interactive session uses when no turn is open, and
+    that refusal writes nothing.
     """
     record = session.input_record
     if record is None:
-        raise ServiceError("nothing-to-cancel")
+        if scope != "session":
+            raise ServiceError("nothing-to-cancel")
+        loop_session.commit_unadmitted_stop(session)
+        return {"sessionId": session.session_id, "status": "stopped",
+                "cancelRequested": True}
     if scope != "session":
         raise ServiceError("nothing-to-cancel")
     batch = session.loop_stop()

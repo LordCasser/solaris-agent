@@ -25,9 +25,12 @@ def stage_first(session, request_id, content) -> tuple[list, dict]:
     one committed fact, so a lost receipt replays the same round instead of
     starting a second schedule. The reserved `loop-` prefix names
     service-generated rounds and cannot be claimed by an external submit.
+    A session stop already saved, including one that lands inside initial
+    or progress, refuses with `loop-stopped` and does not create the round.
     """
     if request_id.startswith(loop_records.REQUEST_PREFIX):
         raise ServiceError("invalid-request-id")
+    _reject_stopped(session)
     at = now()
     state = workflow.parse_initial(session.channel, content)
     record = _round_record(session, request_id, content, at, at, "external", 1)
@@ -37,6 +40,9 @@ def stage_first(session, request_id, content) -> tuple[list, dict]:
              {"id": loop_records.LOOP_KEY,
               "value": loop_records.first_record(at, session.channel.interval_ms,
                                                  request_id)}]
+    # A session stop that committed inside initial/progress won the race:
+    # this batch is discarded, so the first round is never created.
+    _reject_stopped(session)
     return batch, record
 
 
@@ -121,6 +127,35 @@ def stop_changes(session) -> list:
     return [_change(loop_records.stopped(record, now()))]
 
 
+def commit_unadmitted_stop(session) -> None:
+    """Persist a session stop that precedes the first round, and drop timers.
+
+    The saved record is only `{stoppedAt, rounds:0}`: no anchor and no input.
+    Repeating it does not append again. A schedule that already exists keeps
+    the ordinary stop revision instead of being replaced by that empty shape.
+    """
+    record = session._loop
+    if record is None:
+        _commit(session, loop_records.stopped_unadmitted(now()))
+        return
+    if record.get("stoppedAt") is not None:
+        cancel_timer(session)
+        return
+    batch = stop_changes(session)
+    if batch:
+        session.append(batch)
+        session.apply_batch(batch)
+    else:
+        cancel_timer(session)
+
+
+def _reject_stopped(session) -> None:
+    """Refuse a new round once a session stop has been saved."""
+    record = session._loop
+    if record is not None and record.get("stoppedAt") is not None:
+        raise ServiceError("loop-stopped")
+
+
 def _change(value) -> dict:
     """One journal change of the loop schedule record."""
     return {"id": loop_records.LOOP_KEY, "value": value}
@@ -165,6 +200,9 @@ def view(session) -> dict | None:
     record = session._loop
     if record is None:
         return None
+    if record.get("rounds") == 0:
+        return {"status": "stopped", "active": None, "rounds": 0,
+                "stoppedAt": record["stoppedAt"]}
     section = {"status": schedule_status(record), "active": record.get("active"),
                "rounds": record["rounds"], "anchorAt": record["anchorAt"],
                "intervalMs": record["intervalMs"], "nextAt": record.get("nextAt")}
