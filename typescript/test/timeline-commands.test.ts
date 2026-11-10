@@ -203,8 +203,19 @@ test('safePoints is a read: one fixed snapshot of a branch path, zero writes, re
   assert.deepEqual(ids(page), fixturePoints(session), 'real create root precedes the four fixture points');
   assert.deepEqual(page.branch, selected(session));
   assert.equal(page.untilCommit, session.journal.seq);
-  assert.deepEqual(page.items[3], session.journal.records.get('point:pn3'), 'an item is the committed record itself');
-  assert.deepEqual(Object.keys(page.items[3]).sort(), ['kind', 'nodeId', 'pointId'], 'no derived field is added');
+  const item = page.items[3];
+  const stored = session.journal.records.get('point:pn3') as Recorded;
+  assert.deepEqual(
+    { pointId: item.pointId, nodeId: item.nodeId, kind: item.kind },
+    stored,
+    'an item keeps the committed point',
+  );
+  const node = session.journal.records.get(`node:${item.nodeId}`) as Recorded;
+  assert.equal(item.commitSeq, node.seq, 'commitSeq is that node seq, not the page bound');
+  assert.notEqual(item.commitSeq, page.untilCommit, 'pn3 is not the snapshot upper bound');
+  assert.equal(item.branchId, page.branch?.branchId, 'this single branch created the node');
+  assert.equal(Object.hasOwn(item, 'requestId'), false, 'requestId is not derived');
+  assert.deepEqual(Object.keys(item).sort(), ['branchId', 'commitSeq', 'kind', 'nodeId', 'pointId']);
   assert.deepEqual(session.safePoints(), page, 'a fixed snapshot repeats its page');
   assert.equal(page.cursor, null, 'a page without further points has no continuation token');
   assert.deepEqual(Object.keys(page).sort(), ['branch', 'cursor', 'items', 'untilCommit']);

@@ -34,7 +34,7 @@ import {
   newBranch,
   newCurrent,
 } from '../records/timeline.js';
-import type { CurrentMarker, OpenWork, TimelineIndex, TimelinePoint } from '../records/timeline.js';
+import type { CurrentMarker, OpenWork, TimelineIndex, TimelineNode, TimelinePoint } from '../records/timeline.js';
 import { captureHistory, decodeHistoryCursor, encodeHistoryCursor, readHistory } from './history.js';
 import type { HistoryCursor, HistoryOptions, HistorySnapshot } from './history.js';
 import { newRef } from '../util/ids.js';
@@ -59,8 +59,16 @@ const MAX_LIMIT = 200;
 /** A durable receipt's caller id: 1–128 ASCII characters, excluding the internal key prefix. */
 const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 
-/** One published point: the committed record's own identity, nothing added. */
-export type SafePoint = TimelinePoint;
+/** One published point: the stored point plus that node's own branch and seq.
+
+    `commitSeq` is the node's seq in the fixed snapshot, not the page upper
+    bound. `branchId` is the branch that created the node, not the query
+    branch. `requestId` is still not derived; it needs the business input
+    committed with the node. */
+export type SafePoint = TimelinePoint & {
+  branchId: string | null;
+  commitSeq: number;
+};
 
 /** One branch reference as a receipt and a page state it. */
 export type BranchRef = { branchId: string; head: string };
@@ -202,7 +210,13 @@ function pendingAttempts(records: ReadonlyMap<string, unknown>): number {
     A point's eligibility was decided by the business commit that wrote it.
     Later inputs, calls, blocked work or closing do not hide that old point;
     `rewind` separately checks current work before switching. Each page captures
-    its own bounded history before asking for current read authorization. */
+    its own bounded history before asking for current read authorization.
+
+    Each item keeps the stored point and adds that node's own `branchId` and
+    `commitSeq` from this fixed snapshot: the branch that created the node,
+    and the node's seq. Those are not the query branch or the page upper
+    bound, and a cursor page does not reread latest. `requestId` is still
+    not derived. No persistent field is added. */
 export function safePoints(session: Session, options: SafePointQuery = {}): SafePointPage {
   requireBranching(session.channel.kind);
   if (!isJsonObject(options)) throw new ServiceError('invalid-input');
@@ -263,20 +277,62 @@ function safePointSnapshot(session: Session, options: SafePointQuery): { snapsho
   return { snapshot, nextPosition: cursor.nextPosition };
 }
 
-/** The points whose node commits are in the captured ancestor seq set. */
+/** The points whose node commits are in the captured ancestor seq set.
+
+    Item fields come from this snapshot's timeline, not the latest journal. */
 function pointsInSnapshot(snapshot: HistorySnapshot): SafePoint[] {
   const index = checkedTimeline(snapshot.records);
   const nodes = [...index.nodes.values()]
     .filter(node => snapshot.seqs === null || snapshot.seqs.has(node.seq))
     .sort((left, right) => left.seq - right.seq);
   const positions = new Map(nodes.map((node, position) => [node.nodeId, position]));
-  const placed: { position: number; point: SafePoint }[] = [];
+  const placed: { position: number; point: TimelinePoint }[] = [];
   for (const point of index.points.values()) {
     const position = positions.get(point.nodeId);
     if (position !== undefined) placed.push({ position, point });
   }
   placed.sort((left, right) => left.position - right.position || compareIds(left.point.pointId, right.point.pointId));
-  return placed.map(entry => entry.point);
+  return placed.map(entry => pointItem(entry.point, index, snapshot.branchId));
+}
+
+/** One public item: the stored point plus its own node facts.
+
+    `commitSeq` is that node's seq in the fixed snapshot, not the page upper
+    bound. `branchId` is the branch that created the node. `requestId` is
+    still not derived; it needs the business input committed with the node. */
+function pointItem(point: TimelinePoint, index: TimelineIndex, queryBranch: string | null): SafePoint {
+  const node = index.nodes.get(point.nodeId);
+  if (node === undefined) throw corrupt();
+  return {
+    pointId: point.pointId,
+    nodeId: point.nodeId,
+    kind: point.kind,
+    commitSeq: node.seq,
+    branchId: creatingBranch(index, node, queryBranch),
+  };
+}
+
+/** The branch that was current when this node was committed.
+
+    Among branches whose chain contains the node and whose `createdSeq` is
+    at most the node's seq, the greatest `createdSeq` wins. A later fork
+    shares the ancestor but was not current when the node was written.
+    Creation commits are unique, so `createdSeq` does not tie. A committed
+    point always has a creating branch; `queryBranch` below is only a
+    fallback and does not change the normal path. */
+function creatingBranch(index: TimelineIndex, node: TimelineNode, queryBranch: string | null): string | null {
+  let branchId: string | null = null;
+  let created: number | null = null;
+  for (const branch of index.branches.values()) {
+    if (branch.createdSeq > node.seq) continue;
+    if (!chain(index, branch.head).includes(node.nodeId)) continue;
+    if (created === null || branch.createdSeq > created) {
+      branchId = branch.branchId;
+      created = branch.createdSeq;
+    }
+  }
+  if (branchId === null) return queryBranch;
+  return branchId;
 }
 
 /** Code-unit order, which the journal's ASCII ids make the byte order. */
