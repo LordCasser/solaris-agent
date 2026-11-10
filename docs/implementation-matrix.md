@@ -543,17 +543,19 @@ dist/sdk四个归档的 **105** 个源码文件逐字节匹配最终工作区（
 
 档位定义:P0=根合同已要求未实现(不改即违约);P1=高频用户价值,场景驱动排期;P2=按需/平台化;P3=远期登记。P0 组由 [close-contract-gaps](../openspec/changes/close-contract-gaps/proposal.md) 收敛;其余登记不实现,出现真实场景再立项。
 
-### P0(合同缺口,close-contract-gaps 收敛中)
+### P0(合同缺口,close-contract-gaps 收敛中;sol 全量审计 2026-11-10 坐实 17 族)
+
+已亲核条款(四模型仲裁+原文核验):
 
 | 项 | 条款出处 | 状态 |
 |---|---|---|
 | 会话管理面 open/metadata/list/delete | session-service 四条 Requirement(创建打开恢复各自明确/Session metadata 原子创建与读取/授权的 Session 列举/仅删除静止 Session) | Python 实现在途,TS/Rust 随后 |
-| 实现指纹与显式 rebind | session-service「Session 实现依赖和显式重绑定」(boundHash/availableHash/compatible + rebind 入口) | 待 Python 先行 |
-| MCP 装配 | tool-conversations「本机与 MCP 工具使用统一执行事实」「全局注册与分层工具选择」;语言 spec 自认登记 | 实现或正式降级,二选一交用户决断 |
-| 配置/技能运行时选择 | session-configuration(GET/PUT+skills) | 审计坐实在途 |
-| blocked 检查点显式续行 | session-service「授权恢复后继续原请求」场景 | 审计坐实在途(疑 F12 后仍漏阻塞态) |
-| 输入树共享额度 | 审计定位条款中 | 审计坐实在途 |
-| loop 专用停止回执/首次前停止 | loop-channel | 审计坐实在途 |
+| 实现指纹与显式 rebind | session-service「Session 实现依赖和显式重绑定」 | 待 Python 先行 |
+| MCP 装配 | tool-conversations 两条 Requirement;语言 spec 自认 | 实现或正式降级,二选一交用户 |
+
+审计坐实(条款判定源自 sol 逐 Requirement 审计,实现任务派发时逐项先验原文):
+
+配置/技能运行时选择(GET/PUT+skills 快照+受限默认选择,interactive 引用悬空);blocked 检查点显式续行(现被排除在恢复外);输入树共享额度(须含全部后代);loop 首次接纳前停止+会话级停止回执;endpoint/child 压缩与中断摘要续做(重判升 P0);后续轮次停止说明投影(重判升 P0);新发现 8 族:工具声明上限/继承、执行上下文缺配置/代数/父身份、安全点缺 branchId/commitSeq 与 Rust rewind 声明、停止回执带 details、生成登记后重授权、多语言装配浅引用、loop 有限轮预算、委派族四项(出生授权/材料来源/消息唤醒/ask 扣额)。误报排除 1:S7 原身份恢复累计已满足其自身条款(与输入树共享额度分属两条)。
 
 ### P1(登记,场景驱动)
 
