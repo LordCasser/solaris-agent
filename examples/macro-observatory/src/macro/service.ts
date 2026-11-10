@@ -266,7 +266,7 @@ export async function createMacroService(options:MacroOptions) {
   return {
     core,store,sessions,sync,
     async status() {
-      await sync();
+      // Read the projection only. Publication and cancellation stay on startup import, explicit sync(), and the 2s timer.
       const visibleErrors=new Set<string>();
       const jobs=await Promise.all([...sessions].map(async ([kind,session])=>{
         const view=session.view(),latest=inputsOf(session).at(-1);

@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
 import { gzipSync } from 'node:zlib';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,6 +57,40 @@ function isDate(value:string) {
   return Number.isFinite(date.getTime())&&date.toISOString().slice(0,10)===value;
 }
 
+const bodyLimit=64*1024;
+const getRoutes=new Set(['/healthz','/api/status','/api/latest','/api/activity','/api/reports']);
+const postRoutes=new Set(['/api/reports/queries','/api/reports/lookups','/api/market-history/queries']);
+
+function errorBody(code:string,message:string,details?:string[]) {
+  return {error:{code,message,...(details?.length?{details}:{})}};
+}
+
+function singleHeader(value:string|string[]|undefined) {
+  return typeof value==='string'?value:undefined;
+}
+
+function isJsonType(value:string|undefined) {
+  if(!value)return false;
+  return value.split(';',1)[0].trim().toLowerCase()==='application/json';
+}
+
+async function readBody(request:IncomingMessage,limit:number) {
+  const declared=singleHeader(request.headers['content-length']);
+  if(declared!==undefined) {
+    if(!/^\d+$/.test(declared))return {invalidLength:true as const};
+    if(Number(declared)>limit)return {tooLarge:true as const};
+  }
+  const chunks:Buffer[]=[];
+  let size=0;
+  for await(const chunk of request) {
+    const buffer=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
+    size+=buffer.length;
+    if(size>limit)return {tooLarge:true as const};
+    chunks.push(buffer);
+  }
+  return {body:Buffer.concat(chunks)};
+}
+
 export async function createMacroHttpServer(options:{store:MacroStore;status:()=>Promise<unknown>;token?:string;demo?:boolean}) {
   if(!options.demo&&(!options.token||options.token.length<24))throw new Error('invalid-access-token');
   const assets=await loadAssets(),expected=Buffer.from(options.token??'');
@@ -64,66 +98,144 @@ export async function createMacroHttpServer(options:{store:MacroStore;status:()=
     response.setHeader('x-content-type-options','nosniff');response.setHeader('referrer-policy','no-referrer');
     response.setHeader('content-security-policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     response.setHeader('cache-control','no-store');
+    const method=(request.method??'GET').toUpperCase();
     const send=(status:number,value:unknown)=>{
       const body=JSON.stringify(value);
       response.writeHead(status,{'content-type':'application/json; charset=utf-8','content-length':Buffer.byteLength(body)});
-      response.end(request.method==='HEAD'?undefined:body);
+      response.end(method==='HEAD'?undefined:body);
+    };
+    const fail=(status:number,code:string,message:string,details?:string[])=>{
+      if(status===401)response.setHeader('www-authenticate','Bearer');
+      send(status,errorBody(code,message,details));
+      if(status===413)response.on('finish',()=>request.destroy());
     };
     try {
-      if(request.method!=='GET'&&request.method!=='HEAD'){response.setHeader('allow','GET, HEAD');send(405,{error:'method-not-allowed'});return;}
+      const rawUrl=request.url??'/';
       let rawPathname:string;
-      try {rawPathname=decodeURIComponent((request.url??'/').split('?')[0]);}catch{send(400,{error:'invalid-path'});return;}
-      if(rawPathname.split(/[\\/]/).some(segment=>segment==='.'||segment==='..')){send(404,{error:'not-found'});return;}
+      try {rawPathname=decodeURIComponent(rawUrl.split('?')[0]||'/');}catch{fail(400,'invalid-path','Invalid path');return;}
+      if(!rawPathname.startsWith('/')||rawPathname.split(/[\\/]/).some(segment=>segment==='.'||segment==='..')){fail(404,'not-found','Not found');return;}
       let url:URL;
-      try {url=new URL(request.url??'/','http://localhost');}catch{send(400,{error:'invalid-url'});return;}
-      if(url.pathname==='/healthz'){send(200,{status:'ok',mode:options.demo?'demo':'live'});return;}
-      let assetPath:string;
-      try {assetPath=decodeURIComponent(url.pathname);}catch{send(400,{error:'invalid-path'});return;}
-      const asset=assets.get(assetPath);
-      if(asset){
-        const body=asset.gzip&&acceptsGzip(request.headers['accept-encoding'])?asset.gzip:asset.body;
+      try {url=new URL(rawUrl,'http://localhost');}catch{fail(400,'invalid-url','Invalid URL');return;}
+      const query=url.search.length>0;
+      if(method==='GET'||method==='HEAD') {
+        if(query){request.resume();fail(400,'invalid-query','GET requests cannot include a query string or body');return;}
+        const read=await readBody(request,bodyLimit);
+        if('invalidLength' in read){fail(400,'invalid-body','Request body is not valid JSON');return;}
+        if('tooLarge' in read){fail(413,'body-too-large','Request body exceeds 64KiB');return;}
+        if(read.body.length){fail(400,'invalid-query','GET requests cannot include a query string or body');return;}
+      }
+      if(url.pathname==='/'||url.pathname.startsWith('/assets/')) {
+        let assetPath:string;
+        try {assetPath=decodeURIComponent(url.pathname);}catch{fail(400,'invalid-path','Invalid path');return;}
+        const file=assets.get(assetPath);
+        if(!file){fail(404,'not-found','Not found');return;}
+        if(method!=='GET'&&method!=='HEAD'){response.setHeader('allow','GET, HEAD');fail(405,'method-not-allowed','Method not allowed');return;}
+        const encoding=singleHeader(request.headers['accept-encoding']);
+        const body=file.gzip&&acceptsGzip(encoding)?file.gzip:file.body;
         response.setHeader('vary','Accept-Encoding');
         response.writeHead(200,{
-          'content-type':`${asset.mime}${asset.mime.startsWith('text/')?'; charset=utf-8':''}`,
+          'content-type':`${file.mime}${file.mime.startsWith('text/')?'; charset=utf-8':''}`,
           'content-length':body.length,
-          'cache-control':asset.immutable?'public, max-age=31536000, immutable':'no-store',
-          ...(body===asset.gzip?{'content-encoding':'gzip'}:{}),
+          'cache-control':file.immutable?'public, max-age=31536000, immutable':'no-store',
+          ...(body===file.gzip?{'content-encoding':'gzip'}:{}),
         });
-        response.end(request.method==='HEAD'?undefined:body);return;
+        response.end(method==='HEAD'?undefined:body);return;
       }
-      if(!url.pathname.startsWith('/api/')){send(404,{error:'not-found'});return;}
-      const supplied=Buffer.from(request.headers.authorization?.startsWith('Bearer ')?request.headers.authorization.slice(7):'');
-      if(!options.demo&&(supplied.length!==expected.length||!timingSafeEqual(supplied,expected))){send(401,{error:'unauthorized'});return;}
-      if(url.pathname==='/api/status'){send(200,await options.status());return;}
-      if(url.pathname==='/api/latest'){await options.status();send(200,{hourly:options.store.latest('hourly')??null,daily:options.store.latest('daily')??null,market:options.store.latestMarket()??null,heldInformation:options.store.heldInformation()});return;}
-      if(url.pathname==='/api/activity') {
-        const status=await options.status() as {timezone?:string};
-        const timezone=status?.timezone??'UTC';
-        new Intl.DateTimeFormat('en',{timeZone:timezone});
-        send(200,options.store.activity({now:Date.now(),timezone,days:365}));return;
+      const allow=getRoutes.has(url.pathname)?'GET':postRoutes.has(url.pathname)?'POST':undefined;
+      if(!allow) {
+        if(url.pathname.startsWith('/api/')&&(method==='GET'||method==='POST'||method==='HEAD')&&!authorized()){fail(401,'unauthorized','Unauthorized');return;}
+        fail(404,'not-found','Not found');return;
       }
-      if(url.pathname==='/api/market-history') {
-        const symbol=url.searchParams.get('symbol')??'',rawDays=url.searchParams.get('days'),days=rawDays===null?7:Number(rawDays);
-        if(!symbol||symbol.length>128||!Number.isSafeInteger(days)||days<1||days>30){send(400,{error:'invalid-query'});return;}
-        const history=options.store.marketHistory({symbol,days,now:Date.now()});
-        send(history?200:404,history??{error:'not-found'});return;
+      if(method!==allow){response.setHeader('allow',allow);fail(405,'method-not-allowed','Method not allowed');return;}
+      if(url.pathname!=='/healthz'&&!authorized()){fail(401,'unauthorized','Unauthorized');return;}
+      if(method==='GET') {
+        if(url.pathname==='/healthz'){send(200,{status:'ok',mode:options.demo?'demo':'live'});return;}
+        if(url.pathname==='/api/status'){send(200,await options.status());return;}
+        if(url.pathname==='/api/latest'){send(200,{hourly:options.store.latest('hourly')??null,daily:options.store.latest('daily')??null,market:options.store.latestMarket()??null,heldInformation:options.store.heldInformation()});return;}
+        if(url.pathname==='/api/activity'){send(200,options.store.activity({now:Date.now(),timezone:await projectionTimezone(),days:365}));return;}
+        send(200,options.store.list({limit:30}));return;
       }
-      if(url.pathname==='/api/reports') {
-        const kind=url.searchParams.get('kind'),before=url.searchParams.has('before')?Number(url.searchParams.get('before')):undefined,limit=Number(url.searchParams.get('limit')??30),day=url.searchParams.get('day');
-        if((kind!==null&&!['hourly','daily'].includes(kind))||!Number.isSafeInteger(limit)||limit<1||limit>100||(before!==undefined&&(!Number.isSafeInteger(before)||before<1))||(day!==null&&!isDate(day))){send(400,{error:'invalid-query'});return;}
-        if(day!==null) {
-          const status=await options.status() as {timezone?:string};
-          const timezone=status?.timezone??'UTC';
-          new Intl.DateTimeFormat('en',{timeZone:timezone});
-          send(200,options.store.listByDay({...(kind?{kind:kind as Kind}:{}),before,limit,day,timezone}));return;
+      if(query){request.resume();fail(400,'invalid-query','Query string is not allowed');return;}
+      if(!isJsonType(singleHeader(request.headers['content-type']))){request.resume();fail(415,'unsupported-media-type','Content-Type must be application/json');return;}
+      const read=await readBody(request,bodyLimit);
+      if('invalidLength' in read){fail(400,'invalid-body','Request body is not valid JSON');return;}
+      if('tooLarge' in read){fail(413,'body-too-large','Request body exceeds 64KiB');return;}
+      let parsed:unknown;
+      try {parsed=JSON.parse(read.body.toString('utf8'));}
+      catch {fail(400,'invalid-body','Request body is not valid JSON');return;}
+      if(parsed===null||typeof parsed!=='object'||Array.isArray(parsed)){fail(400,'invalid-body','Request body must be a JSON object');return;}
+      const value=parsed as Record<string,unknown>;
+      if(url.pathname==='/api/reports/queries') {
+        const unknown=unknownFields(value,['kind','before','limit','day']);
+        if(unknown){fail(422,'unknown-field','Unknown field',unknown);return;}
+        const queryValue=reportsQuery(value);
+        if(typeof queryValue==='string'){fail(422,'invalid-value',`Invalid ${queryValue}`);return;}
+        if(queryValue.day) {
+          const {kind,before,limit,day}=queryValue,timezone=await projectionTimezone();
+          send(200,options.store.listByDay({...(kind?{kind}:{}),...(before!==undefined?{before}:{}),limit,day,timezone}));return;
         }
-        send(200,options.store.list({...(kind?{kind:kind as Kind}:{}),before,limit}));return;
+        send(200,options.store.list({...(queryValue.kind?{kind:queryValue.kind}:{}),...(queryValue.before!==undefined?{before:queryValue.before}:{}),limit:queryValue.limit}));return;
       }
-      if(url.pathname.startsWith('/api/reports/')) {
-        let id:string;try{id=decodeURIComponent(url.pathname.slice('/api/reports/'.length));}catch{send(400,{error:'invalid-id'});return;}
-        const report=options.store.report(id);send(report?200:404,report??{error:'not-found'});return;
+      if(url.pathname==='/api/reports/lookups') {
+        const unknown=unknownFields(value,['id']);
+        if(unknown){fail(422,'unknown-field','Unknown field',unknown);return;}
+        if(typeof value.id!=='string'||value.id.length<1||value.id.length>2048){fail(422,'invalid-value','Invalid id');return;}
+        const report=options.store.report(value.id);
+        if(!report){fail(404,'not-found','Report not found');return;}
+        send(200,report);return;
       }
-      send(404,{error:'not-found'});
-    }catch{if(!response.headersSent)send(503,{error:'service-unavailable'});else response.end();}
+      const unknown=unknownFields(value,['symbol','days']);
+      if(unknown){fail(422,'unknown-field','Unknown field',unknown);return;}
+      const market=marketQuery(value);
+      if(typeof market==='string'){fail(422,'invalid-value',`Invalid ${market}`);return;}
+      const history=options.store.marketHistory({...market,now:Date.now()});
+      if(!history){fail(404,'not-found','Market history not found');return;}
+      send(200,history);
+    }catch{if(!response.headersSent)fail(503,'service-unavailable','Service unavailable');else response.end();}
+
+    function authorized() {
+      if(options.demo)return true;
+      const supplied=Buffer.from(request.headers.authorization?.startsWith('Bearer ')?request.headers.authorization.slice(7):'');
+      return supplied.length===expected.length&&timingSafeEqual(supplied,expected);
+    }
+    async function projectionTimezone() {
+      const status=await options.status() as {timezone?:string}|undefined;
+      const timezone=typeof status?.timezone==='string'?status.timezone:'UTC';
+      new Intl.DateTimeFormat('en',{timeZone:timezone});
+      return timezone;
+    }
   });
+}
+
+function unknownFields(value:Record<string,unknown>,allowed:readonly string[]) {
+  const names=Object.keys(value).filter(key=>!allowed.includes(key));
+  return names.length?names:undefined;
+}
+
+function reportsQuery(value:Record<string,unknown>):{kind?:Kind;before?:number;limit:number;day?:string}|string {
+  let kind:Kind|undefined,before:number|undefined,limit=30,day:string|undefined;
+  if('kind' in value) {
+    if(value.kind!=='hourly'&&value.kind!=='daily')return 'kind';
+    kind=value.kind;
+  }
+  if('before' in value) {
+    if(typeof value.before!=='number'||!Number.isSafeInteger(value.before)||value.before<1)return 'before';
+    before=value.before;
+  }
+  if('limit' in value) {
+    if(typeof value.limit!=='number'||!Number.isSafeInteger(value.limit)||value.limit<1||value.limit>100)return 'limit';
+    limit=value.limit;
+  }
+  if('day' in value) {
+    if(typeof value.day!=='string'||!isDate(value.day))return 'day';
+    day=value.day;
+  }
+  return {limit,...(kind?{kind}:{}),...(before!==undefined?{before}:{}),...(day?{day}:{})};
+}
+
+function marketQuery(value:Record<string,unknown>):{symbol:string;days:number}|string {
+  if(typeof value.symbol!=='string'||value.symbol.length<1||value.symbol.length>128)return 'symbol';
+  if(!('days' in value))return {symbol:value.symbol,days:7};
+  if(typeof value.days!=='number'||!Number.isSafeInteger(value.days)||value.days<1||value.days>30)return 'days';
+  return {symbol:value.symbol,days:value.days};
 }

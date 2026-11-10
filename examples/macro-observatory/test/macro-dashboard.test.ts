@@ -34,6 +34,10 @@ function rawResponse(base:string,path:string,options:{method?:string;headers?:Re
   });
 }
 
+function post(url:string,headers:Record<string,string>,path:string,body:unknown) {
+  return fetch(`${url}${path}`,{method:'POST',headers:{...headers,'content-type':'application/json'},body:JSON.stringify(body)});
+}
+
 function quote(symbol:string,at:number,instrument=symbol,currency='USD',series:Quote['series']=[],price=100):Quote {
   return {symbol,name:symbol,group:'equity',currency,instrument,price,previousClose:null,changePct:null,asOf:at,sourceUrl:'https://example.invalid',status:'reference',series};
 }
@@ -107,13 +111,20 @@ test('market history uses real same-contract points, de-duplicates timestamps an
   insert(store,base,{id:'latest-contract',at:now-2*HOUR,quotes:[quote('ABC',now-2*HOUR,'ABC-NEW','EUR',[
     {at:old+HOUR,close:95},{at:now-HOUR,close:99},{at:now-HOUR,close:100},{at:now+HOUR,close:999},
   ],101)]});
-  const {base:url,headers}=await serve(t,store),response=await fetch(`${url}/api/market-history?symbol=ABC&days=7`,{headers});
+  const {base:url,headers}=await serve(t,store),response=await post(url,headers,'/api/market-history/queries',{symbol:'ABC',days:7});
   assert.equal(response.status,200);
   const result=await response.json() as {symbol:string;currency:string;instrument:string;points:{at:number;close:number}[]};
   assert.deepEqual({symbol:result.symbol,currency:result.currency,instrument:result.instrument},{symbol:'ABC',currency:'EUR',instrument:'ABC-NEW'});
   assert.deepEqual(result.points,[{at:old+HOUR,close:95},{at:now-HOUR,close:100},{at:now-2*HOUR,close:101}].sort((a,b)=>a.at-b.at));
-  assert.equal((await fetch(`${url}/api/market-history?symbol=UNKNOWN`,{headers})).status,404);
-  assert.equal((await fetch(`${url}/api/market-history?symbol=ABC&days=31`,{headers})).status,400);
+  const missing=await post(url,headers,'/api/market-history/queries',{symbol:'UNKNOWN'});
+  assert.equal(missing.status,404);
+  assert.equal((await missing.json()).error.code,'not-found');
+  const parameterized=await fetch(`${url}/api/market-history?symbol=ABC&days=31`,{headers});
+  assert.equal(parameterized.status,400);
+  assert.equal((await parameterized.json()).error.code,'invalid-query');
+  const invalid=await post(url,headers,'/api/market-history/queries',{symbol:'ABC',days:31});
+  assert.equal(invalid.status,422);
+  assert.equal((await invalid.json()).error.code,'invalid-value');
 });
 
 test('reports day filtering preserves seq cursor pagination and validates calendar dates',async t=>{
@@ -126,13 +137,21 @@ test('reports day filtering preserves seq cursor pagination and validates calend
   insert(store,base,{id:'matching-day-b',at:target+HOUR});
   insert(store,base,{id:'matching-day-c',at:target+2*HOUR});
   const {base:url,headers}=await serve(t,store);
-  const first=await (await fetch(`${url}/api/reports?day=${day}&limit=2`,{headers})).json() as {items:{id:string}[];next:number|null};
+  const defaults=await (await fetch(`${url}/api/reports`,{headers})).json() as {items:{id:string}[];next:number|null};
+  assert.deepEqual(defaults.items.map(item=>item.id),['matching-day-c','matching-day-b','other-day','matching-day-a']);
+  assert.equal(defaults.next,null);
+  const first=await (await post(url,headers,'/api/reports/queries',{day,limit:2})).json() as {items:{id:string}[];next:number|null};
   assert.deepEqual(first.items.map(item=>item.id),['matching-day-c','matching-day-b']);
   assert.equal(typeof first.next,'number');
-  const second=await (await fetch(`${url}/api/reports?day=${day}&limit=2&before=${first.next}`,{headers})).json() as {items:{id:string}[];next:number|null};
+  const second=await (await post(url,headers,'/api/reports/queries',{day,limit:2,before:first.next})).json() as {items:{id:string}[];next:number|null};
   assert.deepEqual(second.items.map(item=>item.id),['matching-day-a']);
   assert.equal(second.next,null);
-  assert.equal((await fetch(`${url}/api/reports?day=2026-02-30`,{headers})).status,400);
+  const parameterized=await fetch(`${url}/api/reports?day=2026-02-30`,{headers});
+  assert.equal(parameterized.status,400);
+  assert.equal((await parameterized.json()).error.code,'invalid-query');
+  const invalid=await post(url,headers,'/api/reports/queries',{day:'2026-02-30'});
+  assert.equal(invalid.status,422);
+  assert.equal((await invalid.json()).error.code,'invalid-value');
 });
 
 test('static allowlist serves built assets with CSP and keeps traversal, private paths and API authorization closed',async t=>{
@@ -171,8 +190,15 @@ test('static allowlist serves built assets with CSP and keeps traversal, private
   assert.equal((await fetch(`${base}/assets/%2e%2e/.env`)).status,404);
   assert.equal((await rawResponse(base,`/assets/%2e%2e${script}`)).status,404);
   assert.equal((await fetch(`${base}/.env`)).status,404);
-  assert.equal((await fetch(`${base}/api/activity`)).status,401);
-  const unauthorizedHead=await fetch(`${base}/api/activity`,{method:'HEAD'});assert.equal(unauthorizedHead.status,401);assert.equal(await unauthorizedHead.text(),'');
+  assert.equal((await fetch(`${base}/?x=1`)).status,400);
+  const unauthorized=await fetch(`${base}/api/activity`);
+  assert.equal(unauthorized.status,401);
+  assert.equal(unauthorized.headers.get('www-authenticate'),'Bearer');
+  assert.equal((await unauthorized.json()).error.code,'unauthorized');
+  const unauthorizedHead=await fetch(`${base}/api/activity`,{method:'HEAD'});
+  assert.equal(unauthorizedHead.status,405);
+  assert.equal(unauthorizedHead.headers.get('allow'),'GET');
+  assert.equal(await unauthorizedHead.text(),'');
   const head=await fetch(base,{method:'HEAD'});assert.equal(head.status,200);assert.equal(await head.text(),'');
   assert.equal((await fetch(`${base}/api/activity`,{headers})).status,200);
 });

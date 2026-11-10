@@ -54,6 +54,32 @@ docker compose down
 
 Compose 配置了进程重启、持久化数据卷和只读知识库挂载。HTTP 与 MCP 默认只绑定宿主机回环地址；知识目录可为空，缺失时 Compose 会创建默认的 `./knowledge` 目录，MCP 返回空知识库结果，不需要单独启动服务或启用 profile。远程查看可继续用 `ssh -L 3000:127.0.0.1:3000 user@server`。若服务器通过 Tailscale 提供访问，在 `.env` 中把 `SOLARIS_BIND_ADDRESS` 设为该服务器的 Tailscale IP，并将 `SOLARIS_HTTP_PORT` / `SOLARIS_MCP_HOST_PORT` 设为 `3080` / `3081`；不要绑定 `0.0.0.0` 暴露到所有网络接口。页面/API 与 MCP 都用 `SOLARIS_API_TOKEN` 验证。一个数据卷只能运行一个进程；不要增加副本。停止容器保留数据，`down -v` 会删除数据卷。
 
+## 示例 Web API
+
+本节是本 example 自己的 HTTP 投影，不是 `solaris-agent` SDK 合同。SDK 只提供进程内 Agent，不提供 Web 包装、路由或页面。
+
+只使用 GET 和 POST。只有不携带任何参数的读取使用 GET；查询字符串、请求体和路径里的资源 ID 都算参数，这类读取使用 POST。GET 与 HEAD 是安全方法：状态投影只读已有 session 和归档，不在请求里同步、发布或取消。发布导入由进程启动和既有的 2 秒定时器负责。
+
+| 方法 | 路径 | 请求 | 成功响应 |
+| --- | --- | --- | --- |
+| GET | `/healthz` | 无 | `{status,mode}` |
+| GET | `/api/status` | 无 | 状态投影 |
+| GET | `/api/latest` | 无 | 最新简报、行情与待复核投影 |
+| GET | `/api/activity` | 无 | 活动投影 |
+| GET | `/api/reports` | 无 | 默认列表，`limit` 为 30 |
+| POST | `/api/reports/queries` | `{kind?,before?,limit?,day?}` | `{items,next}` |
+| POST | `/api/reports/lookups` | `{id}` | 报告；不存在为 404 |
+| POST | `/api/market-history/queries` | `{symbol,days?}` | 行情序列；不存在为 404 |
+| GET、HEAD | `/`、`/assets/*` | 无 | 静态资源；不存在为 404 |
+
+`/healthz` 与静态资源不要求凭证。其余 `/api/*` 在非 demo 时要求 `Authorization: Bearer`，比较为定长 `timingSafeEqual`；失败为 401 且带 `WWW-Authenticate: Bearer`。demo 不检查该凭证，并且只能绑定 loopback。
+
+GET 或 HEAD 带查询字符串或非空请求体时返回 400 `invalid-query`。已知资源上的其它方法返回 405，并带 `Allow`。POST 还必须是 `content-type: application/json`（否则 415 `unsupported-media-type`），正文最多 64KiB（超出为 413 `body-too-large`），且必须是 JSON object（数组、null、标量或语法错误为 400 `invalid-body`）。未知字段为 422 `unknown-field`，`details` 列出字段名。枚举、整数范围、日期或必填组合不合法为 422 `invalid-value`。错误体统一为 `{"error":{"code":"...","message":"..."}}`。未处理的读取失败仍为 503 `service-unavailable`。
+
+`kind` 只能是 `hourly` 或 `daily`。`before` 是大于等于 1 的安全整数。`limit` 省略时为 30，允许 1 到 100。`day` 是真实存在的 `YYYY-MM-DD`，按状态投影里的时区过滤。`symbol` 为 1 到 128 个字符；`days` 省略时为 7，允许 1 到 30。`id` 为非空字符串。POST 的查询字符串同样拒绝。
+
+API 与 HTML 使用 `cache-control: no-store`。带内容哈希的静态 JS、CSS 和字体使用不可变长缓存，文本资源按 `Accept-Encoding` 协商 gzip。所有响应保留 `nosniff`、`no-referrer` 和只允许同源脚本的 CSP。
+
 ## 前端与当前简报的图表
 
 工作台使用 shadcn/ui 的 Card、Table、Chart 基础组件与中性主题。主页面仅保留简报、七天判断、当前简报的分析图、报价来源，以及折叠的政策证据；历史简报使用一个独立入口。旧的独立行情选择器、年度日历和多个装饰模块已移除。

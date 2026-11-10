@@ -1,6 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -74,6 +75,23 @@ async function settle(service:Awaited<ReturnType<typeof createMacroService>>) {
   }
   throw new Error('Macro rounds did not finish');
 }
+
+test('status reads a completed round without publishing it',async t=>{
+  const f=await fixture(t),service=await f.open();
+  const deadline=Date.now()+1500;
+  let ready=false;
+  while(Date.now()<deadline) {
+    const views=[...service.sessions.values()].map(session=>session.listInputs({limit:200}).items.at(-1)?.status);
+    if(views.length===2&&views.every(status=>status==='completed'||status==='failed')){ready=true;break;}
+    await delay(5);
+  }
+  assert.equal(ready,true);
+  assert.equal(service.store.list({limit:100}).items.length,0);
+  await service.status();
+  assert.equal(service.store.list({limit:100}).items.length,0);
+  await service.sync();
+  assert.equal(service.store.list({limit:100}).items.length,2);
+});
 
 test('host starts one pair, persists evidence, and restarts without duplicate rounds or reports',async t=>{
   const f=await fixture(t);const first=await f.open();await settle(first);
@@ -417,20 +435,103 @@ test('a full week of Chinese briefs fits the smallest supported context without 
   assert.equal(value.knowledge.length,6);assert.ok(value.knowledge.every((document:any)=>document.excerpt.length>0));
 });
 
-test('web API requires bearer auth, rejects writes and bad pagination, serves CSP-protected assets',async t=>{
+test('web API requires bearer auth, rejects parameterized reads and bad pagination, serves CSP-protected assets',async t=>{
   const store=demoStore(),token='test-access-token-with-enough-length';
-  const server=await createMacroHttpServer({store,token,status:async()=>({mode:'live'})});
+  let statusCalls=0;
+  const server=await createMacroHttpServer({store,token,status:async()=>{statusCalls++;return {timezone:'Asia/Shanghai',mode:'live'};}});
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));store.close();});
   const address=server.address() as {port:number},base=`http://127.0.0.1:${address.port}`,headers={authorization:`Bearer ${token}`};
-  assert.equal((await fetch(`${base}/api/latest`)).status,401);
-  assert.equal((await fetch(`${base}/api/reports`,{method:'POST',headers})).status,405);
-  assert.equal((await fetch(`${base}/api/reports?limit=-1`,{headers})).status,400);
-  assert.equal((await fetch(`${base}/api/reports?kind=bogus`,{headers})).status,400);
-  const latest=await (await fetch(`${base}/api/latest`,{headers})).json();
+  const unauthorized=await fetch(`${base}/api/latest`);
+  assert.equal(unauthorized.status,401);
+  assert.equal(unauthorized.headers.get('www-authenticate'),'Bearer');
+  assert.deepEqual(await unauthorized.json(),{error:{code:'unauthorized',message:'Unauthorized'}});
+  const wrongMethod=await fetch(`${base}/api/reports`,{method:'POST',headers});
+  assert.equal(wrongMethod.status,405);
+  assert.equal(wrongMethod.headers.get('allow'),'GET');
+  assert.equal((await wrongMethod.json()).error.code,'method-not-allowed');
+  const negative=await fetch(`${base}/api/reports?limit=-1`,{headers});
+  assert.equal(negative.status,400);
+  assert.equal((await negative.json()).error.code,'invalid-query');
+  const bogusKind=await fetch(`${base}/api/reports?kind=bogus`,{headers});
+  assert.equal(bogusKind.status,400);
+  assert.equal((await bogusKind.json()).error.code,'invalid-query');
+  const latestResponse=await fetch(`${base}/api/latest`,{headers});
+  assert.equal(latestResponse.headers.get('cache-control'),'no-store');
+  const latest=await latestResponse.json();
   assert.equal(latest.hourly.kind,'hourly');assert.equal(latest.daily.kind,'daily');
-  assert.equal((await fetch(`${base}/api/reports/${encodeURIComponent(latest.hourly.id)}`,{headers})).status,200);
+  assert.equal(statusCalls,0);
+  const listed=await (await fetch(`${base}/api/reports`,{headers})).json();
+  assert.equal(listed.items.length<=30,true);
+  assert.ok(listed.items.some((item:{id:string})=>item.id===latest.hourly.id));
+  assert.equal(statusCalls,0);
+  const lookedUp=await postJson(base,headers,'/api/reports/lookups',{id:latest.hourly.id});
+  assert.equal(lookedUp.status,200);
+  assert.equal((await lookedUp.json()).id,latest.hourly.id);
+  assert.equal((await fetch(`${base}/api/reports/${encodeURIComponent(latest.hourly.id)}`,{headers})).status,404);
+  const missing=await postJson(base,headers,'/api/reports/lookups',{id:'missing-report'});
+  assert.equal(missing.status,404);
+  assert.equal((await missing.json()).error.code,'not-found');
+  const badLimit=await postJson(base,headers,'/api/reports/queries',{limit:-1});
+  assert.equal(badLimit.status,422);
+  assert.equal((await badLimit.json()).error.code,'invalid-value');
+  const badKind=await postJson(base,headers,'/api/reports/queries',{kind:'bogus'});
+  assert.equal(badKind.status,422);
+  assert.equal((await badKind.json()).error.code,'invalid-value');
+  const unknownField=await postJson(base,headers,'/api/reports/queries',{limit:1,extra:true});
+  assert.equal(unknownField.status,422);
+  assert.deepEqual(await unknownField.json(),{error:{code:'unknown-field',message:'Unknown field',details:['extra']}});
+  const media=await fetch(`${base}/api/reports/queries`,{method:'POST',headers,body:'{}'});
+  assert.equal(media.status,415);
+  assert.equal((await media.json()).error.code,'unsupported-media-type');
+  const arrayBody=await postJson(base,headers,'/api/reports/queries',[]);
+  assert.equal(arrayBody.status,400);
+  assert.equal((await arrayBody.json()).error.code,'invalid-body');
+  const nullBody=await postJson(base,headers,'/api/reports/queries',null);
+  assert.equal(nullBody.status,400);
+  assert.equal((await nullBody.json()).error.code,'invalid-body');
+  const scalar=await postJson(base,headers,'/api/reports/queries',1);
+  assert.equal(scalar.status,400);
+  assert.equal((await scalar.json()).error.code,'invalid-body');
+  const syntax=await fetch(`${base}/api/reports/lookups`,{method:'POST',headers:{...headers,'content-type':'application/json'},body:'{'});
+  assert.equal(syntax.status,400);
+  assert.equal((await syntax.json()).error.code,'invalid-body');
+  const postedQuery=await fetch(`${base}/api/reports/queries?limit=1`,{method:'POST',headers:{...headers,'content-type':'application/json'},body:'{}'});
+  assert.equal(postedQuery.status,400);
+  assert.equal((await postedQuery.json()).error.code,'invalid-query');
+  const getBody=await rawRequest(base,'/api/reports',{method:'GET',headers:{...headers,'content-type':'application/json'},body:'{}'});
+  assert.equal(getBody.status,400);
+  assert.equal(getBody.json.error.code,'invalid-query');
+  const exactLimit=await fetch(`${base}/api/reports/queries`,{method:'POST',headers:{...headers,'content-type':'application/json; charset=utf-8'},body:`${' '.repeat(64*1024-2)}{}`});
+  assert.equal(exactLimit.status,200);
+  const oversized=await fetch(`${base}/api/market-history/queries`,{method:'POST',headers:{...headers,'content-type':'application/json'},body:Buffer.alloc(64*1024+1,0x20)});
+  assert.equal(oversized.status,413);
+  assert.equal((await oversized.json()).error.code,'body-too-large');
+  const health=await fetch(`${base}/healthz`);
+  assert.equal(health.status,200);
+  assert.deepEqual(await health.json(),{status:'ok',mode:'live'});
   const html=await fetch(base);assert.equal(html.status,200);assert.match(html.headers.get('content-security-policy')!,/frame-ancestors 'none'/);
+  assert.equal(html.headers.get('cache-control'),'no-store');
   assert.equal((await fetch(`${base}/.env`)).status,404);
+  assert.equal((await (await fetch(`${base}/api/status`,{headers})).json()).mode,'live');
+  assert.equal(statusCalls,1);
   await assert.rejects(createMacroHttpServer({store,status:async()=>({})}),/invalid-access-token/);
 });
+
+function postJson(base:string,headers:Record<string,string>,path:string,body:unknown) {
+  return fetch(`${base}${path}`,{method:'POST',headers:{...headers,'content-type':'application/json'},body:JSON.stringify(body)});
+}
+
+function rawRequest(base:string,path:string,options:{method:string;headers:Record<string,string>;body?:string}) {
+  const target=new URL(base),headers={...options.headers};
+  if(options.body!==undefined)headers['content-length']=String(Buffer.byteLength(options.body));
+  return new Promise<{status:number;json:{error:{code:string}}}>((resolve,reject)=>{
+    const request=httpRequest({hostname:target.hostname,port:target.port,path,method:options.method,headers},response=>{
+      const chunks:Buffer[]=[];
+      response.on('data',chunk=>chunks.push(Buffer.from(chunk)));
+      response.once('end',()=>resolve({status:response.statusCode??0,json:JSON.parse(Buffer.concat(chunks).toString())}));
+    });
+    request.once('error',reject);
+    request.end(options.body);
+  });
+}
