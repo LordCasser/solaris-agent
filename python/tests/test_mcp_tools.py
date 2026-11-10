@@ -44,6 +44,9 @@ class McpServer:
     def __init__(self):
         self.tools = {"greet": ("Greet one word.", dict(ECHO_SCHEMA))}
         self.calls = []
+        # Optional {"started", "release"} events: a call waits after it has
+        # entered the server handler, so a refresh can observe it in flight.
+        self.gate = None
         self.server = Server("in-process")
         self.server.add_request_handler("tools/list", t.PaginatedRequestParams,
                                         self._list_tools)
@@ -59,6 +62,10 @@ class McpServer:
 
     async def _call_tool(self, context, params):
         self.calls.append((params.name, params.arguments))
+        gate = self.gate
+        if gate is not None:
+            gate["started"].set()
+            await gate["release"].wait()
         text = self.call_result(params.name, params.arguments)
         if text.startswith("image:"):
             return t.CallToolResult(content=[t.ImageContent(
@@ -603,6 +610,107 @@ class McpRefreshTests(unittest.IsolatedAsyncioTestCase):
                     if key.startswith("call:") and record["name"] == "mcp_greet")
         self.assertEqual((call["status"], call["error"]["code"]),
                          ("failed", "tool-failed"))
+
+    async def test_refresh_drains_an_inflight_call_before_closing(self):
+        """A call already inside the old connection finishes successfully."""
+        release = asyncio.Event()
+        self.mcp_server.gate = {"started": asyncio.Event(), "release": release}
+        protocol = ScriptProtocol([
+            tool_result(("mcp_greet", '{"word": "world"}')),
+            text_result("done")])
+        session = await self._assemble(protocol)
+        old = self.source.connection
+        submission = await session.submit(request_id="inflight", content="q")
+        await asyncio.wait_for(self.mcp_server.gate["started"].wait(), timeout=2)
+        self.assertEqual(old._inflight, 1)
+        refresh_task = asyncio.create_task(
+            self.server.refresh_mcp_tools(self.source))
+        try:
+            await self._until(
+                lambda: self.source.connection is not old
+                and not refresh_task.done(),
+                "refresh did not stay drained on the old connection")
+            self.assertEqual(old._inflight, 1)
+            self.assertFalse(old._closing.is_set())
+            self.assertFalse(old._task.done())
+            release.set()
+            diff = await refresh_task
+        finally:
+            release.set()
+            if not refresh_task.done():
+                refresh_task.cancel()
+                await asyncio.gather(refresh_task, return_exceptions=True)
+            if not old._task.done():
+                await old.aclose()
+        self.assertEqual(diff, {"added": [], "removed": []})
+        self.assertIsNot(self.source.connection, old)
+        self.assertTrue(old._task.done())
+        outcome = await submission.wait()
+        self.assertEqual(outcome["status"], "completed")
+        call = next(record for key, record in session.journal.records.items()
+                    if key.startswith("call:") and record["name"] == "mcp_greet")
+        self.assertEqual(call["status"], "succeeded")
+        self.assertEqual(call["evidence"]["value"], "hello world")
+        self.assertNotIn("error", call)
+
+    async def test_refresh_without_inflight_calls_still_replaces_the_face(self):
+        await self._assemble()
+        old = self.source.connection
+        self.assertEqual(old._inflight, 0)
+        del self.mcp_server.tools["farewell"]
+        diff = await self.server.refresh_mcp_tools(self.source)
+        self.assertEqual(diff, {"added": [], "removed": ["mcp_farewell"]})
+        self.assertEqual(
+            [tool.name for tool in self.server._bindings["chat"][3]],
+            ["mcp_greet"])
+        self.assertIsNot(self.source.connection, old)
+        self.assertTrue(old._task.done())
+        self.assertFalse(self.source.connection._task.done())
+
+    async def test_failed_refresh_does_not_close_the_old_connection(self):
+        protocol = ScriptProtocol([
+            tool_result(("mcp_greet", '{"word": "world"}')),
+            text_result("done")])
+        session = await self._assemble(protocol)
+        old = self.source.connection
+        _install_memory_transport(self, _broken_factory(None))
+        with self.assertRaises(ServiceError) as raised:
+            await self.server.refresh_mcp_tools(self.source)
+        self.assertEqual(raised.exception.code, "invalid-channel")
+        self.assertIs(self.source.connection, old)
+        self.assertFalse(old._closing.is_set())
+        self.assertFalse(old._task.done())
+        submission = await session.submit(request_id="still-open", content="q")
+        outcome = await submission.wait()
+        self.assertEqual(outcome["status"], "completed")
+        self.assertEqual(self.mcp_server.calls, [("greet", {"word": "world"})])
+
+    async def test_cancelled_call_tool_decrements_the_inflight_count(self):
+        await self._assemble()
+        connection = self.source.connection
+        release = asyncio.Event()
+        started = asyncio.Event()
+        self.mcp_server.gate = {"started": started, "release": release}
+        task = asyncio.create_task(
+            connection.session.call_tool("greet", {"word": "x"}))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            self.assertEqual(connection._inflight, 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(connection._inflight, 0)
+            await asyncio.wait_for(connection.drain(), timeout=1)
+        finally:
+            release.set()
+
+    async def _until(self, predicate, message):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2
+        while not predicate():
+            if loop.time() >= deadline:
+                raise AssertionError(message)
+            await asyncio.sleep(0.01)
 
 
 class McpFrozenRequestTests(unittest.IsolatedAsyncioTestCase):

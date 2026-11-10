@@ -412,9 +412,11 @@ class AgentServer:
         silently switches parameters. Any failure keeps the entire old face
         and raises (`invalid-channel` family for a broken connection;
         conversion keeps the existing reserved-name and conflict refusals) —
-        never a half update. The source stores the replacement only then;
-        the previous connection closes only after the swap. A second
-        `source.connect()` is not a refresh: it returns the stored
+        never a half update. The source stores the replacement only then.
+        In-flight `call_tool`s on the previous connection drain before it
+        closes, so a frozen request already inside a call is not cut off.
+        `aclose` itself still closes immediately and does not drain. A
+        second `source.connect()` is not a refresh: it returns the stored
         connection. Returns the tool-name diff against the replaced face:
         `{"added": [...], "removed": [...]}`, sorted.
         """
@@ -443,6 +445,10 @@ class AgentServer:
         self._mcp[id(source)] = (connection, face)
         source._store(connection)
         self._refresh_sessions(bindings)
+        # 已进入的 call_tool 仍走旧连接。先等到它们离开(返回、异常或取消
+        # 都减计数)再关闭。drain 观察到 0 才返回;返回后到 aclose 置关闭
+        # 信号之间没有 await。失败路径在上面收尾新连接,不会走到这里。
+        await old_connection.drain()
         await old_connection.aclose()
         old_names = {tool.name for tool in old_face}
         new_names = {tool.name for tool in face}
