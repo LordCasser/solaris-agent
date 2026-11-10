@@ -50,6 +50,21 @@ pub(crate) async fn run_generation(
         return Ok(());
     }
     let started = started_at(&pending);
+    // 登记不是发送许可。凭证与期限回调已经跑过;停止或关闭让上面的登记
+    // 返回 false。发送前再查一次当前 execute 授权:拒绝不调用 provider,
+    // 已登记的 attempt 按同一 id 收成 failed(无 usage)。写入被拒说明
+    // 停止或关闭已经胜出,直接返回,不覆盖那个决定。
+    if let Err(error) = session.check("execute") {
+        let error = bounded(error);
+        if !session.record_attempt(
+            &submission.request_id,
+            &reference,
+            &failed_attempt(&error.code, started.as_deref()),
+        )? {
+            return Ok(());
+        }
+        return Err(error);
+    }
     match dispatch(
         session,
         sampling,
