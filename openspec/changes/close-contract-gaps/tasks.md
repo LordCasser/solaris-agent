@@ -34,7 +34,9 @@
 - [x] 合同修订:tool-conversations 重写「MCP 重连后定义变化」为刷新跟随,补 MCP 工具源工厂/统一执行事实/断连未刷新三 Scenario;设计 `design-mcp-tools.md`(含装配不同步连接的决策记录)。
 - [x] Python:`define_mcp_tools` 同步声明 + `await source.connect()` 前置连接 + 同步装配校验 + `refresh_mcp_tools` 整体替换 + 轮首捕获面;`mcp` 可选依赖组(2.3.0);16 项定向测试(dcb2831)。
 - [x] TypeScript:同形镜像,`@modelcontextprotocol/sdk@1.32.2` 可选 peer + 动态 import;16 项定向测试;全量 2148(9a66d28)。
-- [ ] Rust:`rmcp` 可选 feature + 同形镜像(在途)。
+- [x] Rust:`rmcp` 可选 feature + 同形镜像(fd574bd;6 项定向;串行锁隔离后五次稳定)。
+- [x] 独立 review(grok-4.7)三项修复:实现哈希改取声明名(Python 5e56b2a / TS b12a3af / Rust 1ea832b),刷新不再判 drift;刷新关闭旧连接前排空在途调用(Python deb2e3e / TS f121e3c;Rust 原生即等待);TS 既有断言按新合同对齐(7a51257)。
+- [x] 里程碑 M1 全量:Python 1234/0、TypeScript 2167/0、Rust 1109/0、Rust mcp 7/0。
 
 ## 批一·装配与身份面(审计坐实的最小项)
 
