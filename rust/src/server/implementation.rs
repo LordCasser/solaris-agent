@@ -2,12 +2,15 @@
 //!
 //! availableHash 在装配期对每个 channel 算一次,输入集是该 channel 声明冻结面
 //! 中**实际执行与恢复** session 的部分——kind、声明指令、解析后的目录模型身份
-//! (provider id + 目录条目)、排序后的解析工具名、采样声明(输出 token 上限)、
-//! 影响恢复的上限子集(`maxModelCalls`/`maxToolCalls`:恢复续行的轮次与调查按
-//! 原事实对新部署的上限重查)、每个 workflow/loop 命名配置的同形声明、委派目标
-//! 与 loop 间隔。其余一切不入哈希:provider 的传输声明(baseUrl/auth)、凭证、
-//! 回调与其他 channel 的声明面——无关 channel 或无关装配变化因此永远不可能把
-//! 一个 session 判成不兼容(根合同「Session 实现依赖和显式重绑定」)。
+//! (provider id + 目录条目)、排序去重后的**声明**工具名、采样声明(输出 token
+//! 上限)、影响恢复的上限子集(`maxModelCalls`/`maxToolCalls`:恢复续行的轮次与
+//! 调查按原事实对新部署的上限重查)、每个 workflow/loop 命名配置的同形声明、
+//! 委派目标与 loop 间隔。工具名取部署声明:interactive 是 `channel.tools`,
+//! 配置与委派目标是各自的 `tools`;不取注册求交后的可调用面,因此 MCP 刷新
+//! 不能移动该标识。generation 与 loop 没有 channel 级用户工具。其余一切不入
+//! 哈希:provider 的传输声明(baseUrl/auth)、凭证、回调与其他 channel 的声明
+//! 面——无关 channel 或无关装配变化因此永远不可能把一个 session 判成不兼容
+//! (根合同「Session 实现依赖和显式重绑定」)。
 //!
 //! 序列化取 canonical JSON:`serde_json` 的对象键按字典序输出(紧凑、无空白),
 //! 同一声明跨重启逐字节稳定;哈希值只在本语言声明面内比较,不承诺与其他语言
@@ -38,7 +41,7 @@ pub(crate) fn descriptor(binding: &Binding) -> Value {
                 "model": model_identity(&binding.provider, &binding.model_entry),
                 "sampling": sampling(channel.max_output_tokens),
                 "limits": recovery_limits(None, channel.max_tool_calls),
-                "tools": sorted_tools(&binding.tools),
+                "tools": sorted_declared_tools(channel.tools.as_deref().unwrap_or(&[])),
             });
             if let Some(delegation) = &binding.delegation {
                 descriptor["delegation"] = delegation_descriptor(delegation);
@@ -111,14 +114,9 @@ fn recovery_limits(max_model_calls: Option<u64>, max_tool_calls: Option<u64>) ->
     Value::Object(limits)
 }
 
-/// channel 级解析工具名单:排序后的名字;generation/loop 无用户工具。
-fn sorted_tools(tools: &[std::sync::Arc<crate::definitions::ToolDefinition>]) -> Value {
-    let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-    names.sort_unstable();
-    json!(names)
-}
-
 /// 一个 workflow/loop 命名配置的执行相关声明。
+///
+/// 工具名与 interactive 的 `channel.tools` 同一口径:声明名单,排序去重。
 fn configuration(configuration: &WorkflowConfiguration) -> Value {
     let mut descriptor = json!({
         "instructions": configuration.instructions,
@@ -132,10 +130,11 @@ fn configuration(configuration: &WorkflowConfiguration) -> Value {
     descriptor
 }
 
-/// 配置声明的工具名(装配时已与注册求交):排序后的名字。
+/// 声明工具名:排序、去重。部署标识取这份名单,不取可调用面。
 fn sorted_declared_tools(tools: &[String]) -> Value {
-    let mut names = tools.to_vec();
-    names.sort();
+    let mut names: Vec<&str> = tools.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    names.dedup();
     json!(names)
 }
 
@@ -348,13 +347,29 @@ mod tests {
             tools: Some(vec!["beta".into(), "alpha".into()]),
             ..Default::default()
         };
-        let mut bound = binding(Channel::Interactive(interactive));
-        bound.tools = vec![tool("beta"), tool("alpha")];
+        let mut bound = binding(Channel::Interactive(interactive.clone()));
+        // 可调用面与声明不一致:哈希只读 channel.tools。
+        bound.tools = vec![tool("resolved-only")];
         let descriptor = descriptor(&bound);
-        // 声明序与解析序不同:哈希输入取排序后的名字。
         assert_eq!(descriptor["tools"], json!(["alpha", "beta"]));
         assert_eq!(descriptor["limits"], json!({"maxToolCalls": 6}));
         assert!(descriptor.get("delegation").is_none());
+        let base = hash(&bound);
+        let reversed = InteractiveChannel {
+            tools: Some(vec!["alpha".into(), "beta".into()]),
+            ..interactive.clone()
+        };
+        let duplicated = InteractiveChannel {
+            tools: Some(vec!["beta".into(), "alpha".into(), "beta".into()]),
+            ..interactive.clone()
+        };
+        let narrowed = InteractiveChannel {
+            tools: Some(vec!["alpha".into()]),
+            ..interactive
+        };
+        assert_eq!(hash(&binding(Channel::Interactive(reversed))), base);
+        assert_eq!(hash(&binding(Channel::Interactive(duplicated))), base);
+        assert_ne!(hash(&binding(Channel::Interactive(narrowed))), base);
     }
 
     #[test]
@@ -379,5 +394,60 @@ mod tests {
         assert_eq!(descriptor["limits"], json!({"maxToolCalls": 4}));
         assert_eq!(descriptor["intervalMs"], 3_600_000);
         assert!(descriptor["configurations"]["round"].get("end").is_none());
+        // generation/loop 没有 channel 级用户工具。
+        assert!(descriptor.get("tools").is_none());
+    }
+
+    #[test]
+    fn flow_and_delegation_hash_declared_tool_names_not_the_resolved_face() {
+        let mut declared = configuration("main");
+        declared.tools = vec!["zeta".into(), "alpha".into(), "zeta".into()];
+        declared.end = Some(json!({"type": "object"}));
+        let face = |configuration: WorkflowConfiguration| crate::session::ResolvedConfiguration {
+            configuration,
+            provider: provider(),
+            model_entry: provider()["models"][0].clone(),
+            tools: vec![tool("resolved-only")],
+        };
+        let mut bound = binding(workflow_channel("flow"));
+        bound.configurations = vec![face(declared)];
+        let mut child = configuration("child");
+        child.tools = vec!["child-b".into(), "child-a".into(), "child-b".into()];
+        bound.delegation = Some(crate::session::DelegationBinding {
+            max_generation: 2,
+            max_children: 4,
+            targets: vec![face(child)],
+        });
+        let described = descriptor(&bound);
+        assert_eq!(
+            described["configurations"]["main"]["tools"],
+            json!(["alpha", "zeta"])
+        );
+        assert_eq!(
+            described["delegation"]["targets"]["child"]["tools"],
+            json!(["child-a", "child-b"])
+        );
+        let base = hash(&bound);
+        bound.configurations[0].tools = vec![tool("other-face")];
+        bound.delegation.as_mut().unwrap().targets[0].tools = vec![tool("other-face")];
+        assert_eq!(hash(&bound), base);
+        bound.configurations[0].configuration.tools = vec!["alpha".into()];
+        assert_ne!(hash(&bound), base);
+
+        let mut looped = binding(loop_channel());
+        let mut round = configuration("round");
+        round.tools = vec!["beta".into(), "alpha".into()];
+        looped.configurations = vec![face(round)];
+        let described = descriptor(&looped);
+        assert!(described.get("tools").is_none());
+        assert_eq!(
+            described["configurations"]["round"]["tools"],
+            json!(["alpha", "beta"])
+        );
+        let base = hash(&looped);
+        looped.configurations[0].tools.clear();
+        assert_eq!(hash(&looped), base);
+        looped.configurations[0].configuration.tools = vec!["alpha".into()];
+        assert_ne!(hash(&looped), base);
     }
 }

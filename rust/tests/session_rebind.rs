@@ -21,12 +21,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use solaris_agent::{
     Advance, AgentServer, Authorize, CancelOptions, Decision, GenerationChannel,
-    InteractiveChannel, LoopChannel, ModelStream, Protocol, ReadOutput, ServerOptions,
-    WorkflowChannel, WorkflowConfiguration, WorkflowContext, define_generation_channel,
-    define_interactive_channel, define_loop_channel, define_workflow_channel,
+    InteractiveChannel, LoopChannel, ModelStream, Protocol, ReadOutput, Replay, ServerOptions,
+    ToolDefinition, WorkflowChannel, WorkflowConfiguration, WorkflowContext,
+    define_generation_channel, define_interactive_channel, define_loop_channel, define_tool,
+    define_workflow_channel,
 };
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
@@ -250,6 +252,98 @@ fn chat_server(data_dir: &Path, protocol: Arc<dyn Protocol>, authorize: Authoriz
         protocol,
         authorize,
     )
+}
+
+fn probe_tool(name: &str) -> ToolDefinition {
+    define_tool(ToolDefinition {
+        name: name.into(),
+        description: name.into(),
+        parameters: json!({"type": "object", "properties": {}}),
+        parse: None,
+        execute: Arc::new(|_context: Value| {
+            Box::pin(async { Ok(json!({})) })
+                as BoxFuture<'static, Result<Value, solaris_agent::Error>>
+        }),
+        to_model: None,
+        sources: vec!["probe".into()],
+        replay: Replay::Unsafe,
+    })
+    .unwrap()
+}
+
+fn registered_probes() -> Vec<ToolDefinition> {
+    vec![probe_tool("alpha"), probe_tool("beta")]
+}
+
+fn named_configuration(name: &str, tools: &[&str]) -> WorkflowConfiguration {
+    WorkflowConfiguration {
+        name: name.into(),
+        model: "prov/text".into(),
+        instructions: "Investigate.".into(),
+        tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+        end: Some(json!({"type": "object"})),
+        ..Default::default()
+    }
+}
+
+/// interactive、workflow、loop 用同一组声明工具名。后两者的名字在配置上。
+fn channels_declaring(tools: &[&str]) -> Vec<solaris_agent::Channel> {
+    let initial: solaris_agent::Initial = Arc::new(|content: &str| Ok(json!(content)));
+    let advance: Advance = Arc::new(|_state: Value, _context: WorkflowContext| {
+        Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), solaris_agent::Error>>
+    });
+    let names: Vec<String> = tools.iter().map(|tool| (*tool).to_owned()).collect();
+    vec![
+        define_interactive_channel(InteractiveChannel {
+            tools: Some(names),
+            ..chat_channel("Chat briefly.")
+        })
+        .unwrap()
+        .into(),
+        define_workflow_channel(WorkflowChannel {
+            name: "flow".into(),
+            version: "1".into(),
+            configurations: vec![named_configuration("main", tools)],
+            max_model_calls: None,
+            max_tool_calls: None,
+            max_concurrent_tools: None,
+            progress: None,
+            initial: Arc::clone(&initial),
+            advance: Arc::clone(&advance),
+            read_output: None,
+            delegation: None,
+        })
+        .unwrap()
+        .into(),
+        define_loop_channel(LoopChannel {
+            name: "tick".into(),
+            version: "1".into(),
+            interval_ms: 3_600_000,
+            configurations: vec![named_configuration("round", tools)],
+            timeout_ms: None,
+            max_model_calls: None,
+            max_tool_calls: None,
+            max_concurrent_tools: None,
+            progress: None,
+            initial,
+            advance,
+            read_output: None,
+            delegation: None,
+        })
+        .unwrap()
+        .into(),
+    ]
+}
+
+fn server_declaring(data_dir: &Path, tools: &[&str]) -> AgentServer {
+    let mut options = options(
+        data_dir,
+        channels_declaring(tools),
+        Arc::new(FakeProtocol::new()),
+        Arc::new(|_| Decision::Allow),
+    );
+    options.registered_tools = registered_probes();
+    AgentServer::create(options).unwrap()
 }
 
 fn journal_path(data_dir: &Path, session_id: &str, channel: &str) -> PathBuf {
@@ -1072,4 +1166,51 @@ async fn rebind_idempotent_repeat_and_cold_persistence() {
     assert_eq!(binding_versions(data_dir.path(), &live, "chat").len(), 2);
     server.close().await;
     let _ = &live_branch;
+}
+
+/// 声明工具名才是部署标识。顺序无关;名单变化才让空闲 session 不兼容。
+/// workflow/loop 的配置工具与 interactive 的 channel.tools 同一口径。
+#[tokio::test]
+async fn declared_tool_names_move_the_hash_order_does_not() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = server_declaring(data_dir.path(), &["beta", "alpha"]);
+    let ids = [
+        ("chat", Uuid::new_v4().to_string()),
+        ("flow", Uuid::new_v4().to_string()),
+        ("tick", Uuid::new_v4().to_string()),
+    ];
+    let mut hashes = Vec::new();
+    for (channel, id) in &ids {
+        let session = server
+            .create_session(channel, id, principal(), None)
+            .await
+            .unwrap();
+        hashes.push(session.view().unwrap()["implementation"]["availableHash"].clone());
+    }
+    server.close().await;
+
+    let server = server_declaring(data_dir.path(), &["alpha", "beta"]);
+    for ((channel, id), hash) in ids.iter().zip(&hashes) {
+        let session = server.open_session(channel, id, principal()).await.unwrap();
+        let implementation = session.view().unwrap()["implementation"].clone();
+        assert_eq!(implementation["availableHash"], *hash);
+        assert_eq!(implementation["compatible"], json!(true));
+        assert!(!session.recover().unwrap());
+    }
+    server.close().await;
+
+    let server = server_declaring(data_dir.path(), &["alpha"]);
+    for ((channel, id), hash) in ids.iter().zip(&hashes) {
+        let session = server.open_session(channel, id, principal()).await.unwrap();
+        let implementation = session.view().unwrap()["implementation"].clone();
+        assert_ne!(implementation["availableHash"], *hash);
+        assert_eq!(implementation["boundHash"], *hash);
+        assert_eq!(implementation["compatible"], json!(false));
+        let error = expect_error(session.recover());
+        assert_eq!(
+            (error.0.as_str(), error.1),
+            ("implementation-incompatible", 409)
+        );
+    }
+    server.close().await;
 }

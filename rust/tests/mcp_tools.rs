@@ -17,9 +17,10 @@ use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::{ErrorData, ServerHandler};
 use serde_json::{Map, Value, json};
 use solaris_agent::{
-    AgentServer, Authorize, Decision, Error, InteractiveChannel, ModelStream, Protocol,
-    Replay, ServerOptions, ToolDefinition, define_interactive_channel, define_mcp_tools, define_tool,
-    set_require_mcp, set_stdio_transport,
+    Advance, AgentServer, Authorize, Decision, Error, InteractiveChannel, LoopChannel, ModelStream,
+    Protocol, Replay, ServerOptions, ToolDefinition, WorkflowChannel, WorkflowConfiguration,
+    WorkflowContext, define_interactive_channel, define_loop_channel, define_mcp_tools,
+    define_tool, define_workflow_channel, set_require_mcp, set_stdio_transport,
 };
 use tokio::io::duplex;
 
@@ -515,5 +516,137 @@ async fn connect_failure_stores_nothing() {
         panic!("a failed connect must leave the source unconnected");
     };
     assert_eq!(created.details.unwrap()["reason"], "mcp-source-not-connected");
+    set_stdio_transport(None);
+}
+
+fn declared_configuration(name: &str, tools: &[&str]) -> WorkflowConfiguration {
+    WorkflowConfiguration {
+        name: name.into(),
+        model: "prov/text".into(),
+        instructions: "Investigate.".into(),
+        tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+        end: Some(json!({"type": "object"})),
+        ..Default::default()
+    }
+}
+
+/// MCP 刷新增减注册面不移动 availableHash。空闲 interactive/workflow/loop
+/// 仍按原绑定恢复(compatible,recover 无续行)。
+#[tokio::test]
+async fn refresh_keeps_available_hash_and_idle_recovery() {
+    let _seam = seam();
+    let demo = DemoServer::new(vec![
+        ("greet".into(), "Greet.".into(), echo_schema()),
+        ("farewell".into(), "Farewell.".into(), echo_schema()),
+    ]);
+    install(Arc::clone(&demo));
+    let source = define_mcp_tools(
+        vec!["python".into(), "-m".into(), "mcp_demo".into()],
+        None,
+        Some("mcp_"),
+    )
+    .unwrap();
+    source.connect().await.unwrap();
+    let declared = ["mcp_greet", "mcp_farewell"];
+    let initial: solaris_agent::Initial = Arc::new(|content: &str| Ok(json!(content)));
+    let advance: Advance = Arc::new(|_state: Value, _context: WorkflowContext| {
+        Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), Error>>
+    });
+    let dir = Temp::new();
+    let server = AgentServer::create(ServerOptions {
+        data_dir: dir.0.clone(),
+        channels: vec![
+            define_interactive_channel(channel(&declared)).unwrap().into(),
+            define_workflow_channel(WorkflowChannel {
+                name: "flow".into(),
+                version: "1".into(),
+                configurations: vec![declared_configuration("main", &declared)],
+                max_model_calls: None,
+                max_tool_calls: None,
+                max_concurrent_tools: None,
+                progress: None,
+                initial: Arc::clone(&initial),
+                advance: Arc::clone(&advance),
+                read_output: None,
+                delegation: None,
+            })
+            .unwrap()
+            .into(),
+            define_loop_channel(LoopChannel {
+                name: "tick".into(),
+                version: "1".into(),
+                interval_ms: 3_600_000,
+                configurations: vec![declared_configuration("round", &declared)],
+                timeout_ms: None,
+                max_model_calls: None,
+                max_tool_calls: None,
+                max_concurrent_tools: None,
+                progress: None,
+                initial,
+                advance,
+                read_output: None,
+                delegation: None,
+            })
+            .unwrap()
+            .into(),
+        ],
+        providers: vec![provider()],
+        authorize: authorize(),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: None,
+        mcp_sources: vec![Arc::clone(&source)],
+        registered_tools: Vec::new(),
+    })
+    .unwrap();
+    let mut sessions = Vec::new();
+    let mut hashes = Vec::new();
+    for name in ["chat", "flow", "tick"] {
+        let session = server
+            .create_session(
+                name,
+                &uuid::Uuid::new_v4().to_string(),
+                json!({"namespace": "test", "id": "alice"}),
+                None,
+            )
+            .await
+            .unwrap();
+        hashes.push(
+            session.view().unwrap()["implementation"]["availableHash"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+        sessions.push(session);
+    }
+
+    demo.set(vec![
+        ("greet".into(), "Greet.".into(), echo_schema()),
+        ("extra".into(), "Extra.".into(), echo_schema()),
+    ]);
+    let removed = server.refresh_mcp_tools(&source).await.unwrap();
+    assert_eq!(removed["added"], json!(["mcp_extra"]));
+    assert_eq!(removed["removed"], json!(["mcp_farewell"]));
+    for (session, hash) in sessions.iter().zip(&hashes) {
+        let implementation = session.view().unwrap()["implementation"].clone();
+        assert_eq!(implementation["availableHash"], *hash);
+        assert_eq!(implementation["boundHash"], *hash);
+        assert_eq!(implementation["compatible"], json!(true));
+        assert!(!session.recover().unwrap());
+    }
+
+    demo.set(vec![
+        ("greet".into(), "Greet.".into(), echo_schema()),
+        ("farewell".into(), "Farewell.".into(), echo_schema()),
+    ]);
+    let added = server.refresh_mcp_tools(&source).await.unwrap();
+    assert_eq!(added["added"], json!(["mcp_farewell"]));
+    assert_eq!(added["removed"], json!(["mcp_extra"]));
+    for (session, hash) in sessions.iter().zip(&hashes) {
+        let implementation = session.view().unwrap()["implementation"].clone();
+        assert_eq!(implementation["availableHash"], *hash);
+        assert_eq!(implementation["compatible"], json!(true));
+        assert!(!session.recover().unwrap());
+    }
+    server.close().await;
     set_stdio_transport(None);
 }

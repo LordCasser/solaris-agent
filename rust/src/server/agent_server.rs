@@ -1009,7 +1009,11 @@ async fn mcp_connect(source: &McpToolSource) -> Result<McpConnection> {
     crate::core::tool::mcp::connect(&source.declared()).await
 }
 
-/// 一个 channel 在刷新后的绑定:声明名 ∩ 新注册,保持声明顺序。
+/// 刷新后的绑定:只替换可调用面,声明字段保持原样。
+///
+/// interactive 的 `channel.tools`、各配置与委派目标的 `configuration.tools`
+/// 是部署声明,这里不回写。声明名与新注册求交后只进入 `Binding.tools` 和
+/// `ResolvedConfiguration.tools`。availableHash 只读声明,求交结果变了也不动。
 fn refreshed_binding(binding: &Binding, registry: &Registry) -> Binding {
     let tools = if binding.channel.is_interactive() {
         resolved_tools(binding.channel.tool_names(), registry)
