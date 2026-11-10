@@ -116,7 +116,7 @@ impl Fixture {
                 "auth":{"scheme":"bearer","credentialRef":"key"},"models":[
                     {"id":"parent","wireModelId":"parent-wire","contextTokens":20000,"maxOutputTokens":200},
                     {"id":"child","wireModelId":"child-wire","contextTokens":20000,"maxOutputTokens":200}]})],
-            registered_tools:vec![ToolDefinition {
+            mcp_sources: Vec::new(), registered_tools:vec![ToolDefinition {
                 name:"fetch".into(), description:"Read child material".into(), parameters:json!({"type":"object"}),
                 parse:None, execute:Arc::new(|_|Box::pin(async { Ok(json!("fetched child material")) })),
                 to_model:None, sources:vec!["notes".into()], replay:Replay::Safe,

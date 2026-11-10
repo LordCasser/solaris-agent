@@ -35,8 +35,9 @@ pub(crate) async fn run_turn(
     record: &Value,
 ) -> Result<()> {
     let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
+    let tools = session.tools();
     let system = delegation::specs_for(session, 0);
-    let specs = request_specs(session.tools(), None, &system);
+    let specs = request_specs(&tools, None, &system);
     let end = default_parameters();
     let complete = {
         let session = Arc::clone(session);
@@ -62,7 +63,7 @@ pub(crate) async fn run_turn(
     let batch = Batch {
         target: Target::Main,
         turn: &turn,
-        tools: session.tools(),
+        tools: &tools,
         end: &end,
         complete: &complete,
         qualification: None,

@@ -211,7 +211,7 @@ fn server_with_gates(
     })
     .unwrap();
     AgentServer::create(ServerOptions {
-        data_dir: path.into(), channels: vec![channel.into()], registered_tools: vec![fetch],
+        data_dir: path.into(), channels: vec![channel.into()], mcp_sources: Vec::new(), registered_tools: vec![fetch],
         providers: vec![json!({"id": "prov", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
             "auth": {"scheme": "bearer", "credentialRef": "key"},
             "models": [{"id": "text", "contextTokens": 200000, "maxOutputTokens": 512}]})],

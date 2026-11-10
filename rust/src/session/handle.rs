@@ -86,6 +86,15 @@ impl DelegationBinding {
     }
 }
 
+/// 可被 MCP 刷新整体替换的注册面。
+#[derive(Clone)]
+struct Registration {
+    tools: Vec<Arc<ToolDefinition>>,
+    configurations: Vec<ResolvedConfiguration>,
+    delegation: Option<DelegationBinding>,
+    available_hash: String,
+}
+
 /// 建立一个 session 所需的固定输入:channel 绑定、日志与宿主回调。
 pub(crate) struct SessionParts {
     pub session_id: String,
@@ -114,17 +123,16 @@ pub struct Session {
     channel: Channel,
     provider: Value,
     model_entry: Value,
-    /// 本服务 channel 部署面的实现标识(装配期固定):视图的 `availableHash`、
-    /// 恢复门的漂移比较与 rebind 的目标标识都读它。
-    available_hash: String,
     protocol: Arc<dyn Protocol>,
     authorize: Authorize,
     resolve_credential: ResolveCredential,
     principal: Value,
     created_at: String,
-    tools: Vec<Arc<ToolDefinition>>,
-    configurations: Vec<ResolvedConfiguration>,
-    delegation: Option<DelegationBinding>,
+    /// 注册面:用户工具、命名配置、委派目标与部署标识。
+    ///
+    /// 刷新整体替换这份面。进行中的轮次在开始时复制自己的 `Arc`,因此不借用
+    /// 这把锁跨 await,已冻结请求也不会在中途换成新 schema。
+    registration: std::sync::RwLock<Registration>,
     /// 检查点驱动 kind 的执行声明:workflow 用自己的,loop 用它的投影。
     ///
     /// 一轮 loop 就是一条 workflow 输入,所以执行链只读这一份声明;非流程 kind
@@ -173,15 +181,17 @@ impl Session {
             channel: parts.channel,
             provider: parts.provider,
             model_entry: parts.model_entry,
-            available_hash: parts.available_hash,
             protocol: parts.protocol,
             authorize: parts.authorize,
             resolve_credential: parts.resolve_credential,
             principal: parts.principal,
             created_at,
-            tools: parts.tools,
-            configurations: parts.configurations,
-            delegation: parts.delegation,
+            registration: std::sync::RwLock::new(Registration {
+                available_hash: parts.available_hash,
+                tools: parts.tools,
+                configurations: parts.configurations,
+                delegation: parts.delegation,
+            }),
             flow,
             closing: AtomicBool::new(false),
             wake: watch::Sender::new(0),
@@ -189,7 +199,7 @@ impl Session {
         };
         // 创建即绑定:初始批持久首存快照,活投影镜像同一绑定哈希(restore
         // 随后按持久记录覆盖)。
-        session.lock().bound_hash = Some(session.available_hash.clone());
+        session.lock().bound_hash = Some(session.available_hash().to_owned());
         if kind == SessionKind::Interactive {
             session.adopt_conversation()?;
         }
@@ -521,8 +531,8 @@ impl Session {
         if let Some(bound_hash) = &state.bound_hash {
             view["implementation"] = json!({
                 "boundHash": bound_hash,
-                "availableHash": self.available_hash,
-                "compatible": bound_hash == &self.available_hash,
+                "availableHash": self.available_hash(),
+                "compatible": bound_hash == &self.available_hash(),
             });
         }
         Ok(view)
@@ -784,8 +794,8 @@ impl Session {
 
     /// interactive 主 conversation 与流程 kind 每轮调查共用的委派绑定;
     /// 未声明委派的 channel 没有。
-    pub(crate) fn delegation(&self) -> Option<&DelegationBinding> {
-        self.delegation.as_ref()
+    pub(crate) fn delegation(&self) -> Option<DelegationBinding> {
+        self.registration().delegation
     }
 
     /// 唤醒全部等待方:终态提交后调用,等待点醒来后重读已提交事实。
@@ -843,8 +853,10 @@ impl Session {
     }
 
     /// 本 channel 的有效用户工具;系统工具按场景注入,不在此列。
-    pub(crate) fn tools(&self) -> &[Arc<ToolDefinition>] {
-        &self.tools
+    ///
+    /// 返回副本。进行中的轮次在轮首调用一次并持有到该轮结束。
+    pub(crate) fn tools(&self) -> Vec<Arc<ToolDefinition>> {
+        self.registration().tools
     }
 
     /// 一个工具名在本 session 上声明的材料来源。
@@ -854,11 +866,12 @@ impl Session {
     /// channel 从未声明的配置工具,只按 channel 面查会让宿主看到空来源,
     /// 于是来源策略被绕过。任何派发面上都找不到这个名字时没有来源。
     pub(crate) fn declared_sources(&self, name: &str) -> Vec<String> {
-        let mut declared: Vec<&Arc<ToolDefinition>> = self.tools.iter().collect();
-        for resolved in &self.configurations {
+        let face = self.registration();
+        let mut declared: Vec<&Arc<ToolDefinition>> = face.tools.iter().collect();
+        for resolved in &face.configurations {
             declared.extend(resolved.tools.iter());
         }
-        if let Some(binding) = &self.delegation {
+        if let Some(binding) = &face.delegation {
             for target in &binding.targets {
                 declared.extend(target.tools.iter());
             }
@@ -1033,14 +1046,14 @@ impl Session {
     /// 按名字解析一个 workflow 命名配置;未声明的名字是无效调用。
     pub(crate) fn workflow_configuration(&self, name: &str) -> Result<ResolvedConfiguration> {
         self.configuration(name)
-            .cloned()
             .ok_or_else(|| Error::new("invalid-workflow-call", 409))
     }
 
-    /// 按名字借用一份 workflow 命名配置的绑定(采样身份需要它的生存期)。
-    pub(crate) fn configuration(&self, name: &str) -> Option<&ResolvedConfiguration> {
-        self.configurations
-            .iter()
+    /// 按名字复制一份 workflow 命名配置的绑定。
+    pub(crate) fn configuration(&self, name: &str) -> Option<ResolvedConfiguration> {
+        self.registration()
+            .configurations
+            .into_iter()
             .find(|resolved| resolved.configuration.name == name)
     }
 
@@ -1202,8 +1215,34 @@ impl Session {
     }
 
     /// 本服务 channel 部署面的实现标识:视图、恢复门与 rebind 的比较基准。
-    pub(crate) fn available_hash(&self) -> &str {
-        &self.available_hash
+    pub(crate) fn available_hash(&self) -> String {
+        self.registration().available_hash
+    }
+
+    /// MCP 刷新整体替换注册面。进行中的轮次已持有自己的副本。
+    pub(crate) fn adopt_registration(
+        &self,
+        tools: Vec<Arc<ToolDefinition>>,
+        configurations: Vec<ResolvedConfiguration>,
+        delegation: Option<DelegationBinding>,
+        available_hash: String,
+    ) {
+        *self
+            .registration
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Registration {
+            tools,
+            configurations,
+            delegation,
+            available_hash,
+        };
+    }
+
+    fn registration(&self) -> Registration {
+        self.registration
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub(crate) fn authorize(&self) -> &Authorize {
@@ -1403,7 +1442,7 @@ mod checkpoint_progress_tests {
                 "auth":{"scheme":"bearer","credentialRef":"key"},
                 "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]}),
             ],
-            registered_tools: vec![],
+            mcp_sources: Vec::new(), registered_tools: vec![],
             authorize: Arc::new(|_| Decision::Allow),
             resolve_credential: Arc::new(|_, _| panic!("no model")),
             protocol: None,
@@ -1541,7 +1580,7 @@ mod response_adoption_fault_tests {
             .into()
         };
         let server = AgentServer::create(ServerOptions {
-            data_dir:directory.path().into(), channels:vec![channel], registered_tools:vec![],
+            data_dir:directory.path().into(), channels:vec![channel], mcp_sources: Vec::new(), registered_tools:vec![],
             providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
                 "auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]})],
             authorize:Arc::new(|_| Decision::Allow), resolve_credential:Arc::new(|_,_| Ok("secret".into())), protocol:Some(protocol.clone()),
@@ -1736,7 +1775,7 @@ mod tool_activity_liveness_tests {
                 main: Mutex::new(events.into()),
                 child: Mutex::new(vec![tools(&["echo"]), tools(&["end"])].into()),
             })),
-            registered_tools: vec![ToolDefinition {
+            mcp_sources: Vec::new(), registered_tools: vec![ToolDefinition {
                 name: "echo".into(),
                 description: "Echo".into(),
                 parameters: json!({"type":"object"}),

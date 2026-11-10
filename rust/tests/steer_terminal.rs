@@ -101,7 +101,7 @@ fn server(
     AgentServer::create(ServerOptions {
         data_dir: path.to_path_buf(), channels:vec![define_interactive_channel(channel).unwrap().into()],
         providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":4_000_000,"maxOutputTokens":512}]})],
-        registered_tools:vec![], authorize, resolve_credential:Arc::new(|_,_| Ok("secret".into())), protocol:Some(Arc::clone(script) as Arc<dyn Protocol>),
+        mcp_sources: Vec::new(), registered_tools:vec![], authorize, resolve_credential:Arc::new(|_,_| Ok("secret".into())), protocol:Some(Arc::clone(script) as Arc<dyn Protocol>),
     }).unwrap()
 }
 async fn open(owner: &AgentServer, id: &str) -> Arc<Session> {

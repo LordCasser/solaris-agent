@@ -278,7 +278,7 @@ fn server_with_tools(
     AgentServer::create(ServerOptions {
         data_dir: path.into(),
         channels,
-        registered_tools: tools,
+        mcp_sources: Vec::new(), registered_tools: tools,
         providers: vec![provider()],
         authorize,
         resolve_credential: Arc::new(|_, _| Ok("secret".into())),
@@ -1704,7 +1704,7 @@ async fn a_reentrant_append_during_a_message_group_keeps_the_group_intact() {
     let owner = AgentServer::create(ServerOptions {
         data_dir: dir.path().into(),
         channels: vec![chat_with_fetch()],
-        registered_tools: vec![fetch_tool()],
+        mcp_sources: Vec::new(), registered_tools: vec![fetch_tool()],
         providers: vec![provider()],
         authorize,
         resolve_credential: Arc::new(|_, _| Ok("secret".into())),
@@ -1799,7 +1799,7 @@ async fn close_during_a_message_group_ends_once_with_session_closed() {
     let owner = AgentServer::create(ServerOptions {
         data_dir: dir.path().into(),
         channels: vec![chat_with_fetch()],
-        registered_tools: vec![fetch_tool()],
+        mcp_sources: Vec::new(), registered_tools: vec![fetch_tool()],
         providers: vec![provider()],
         authorize,
         resolve_credential: Arc::new(|_, _| Ok("secret".into())),

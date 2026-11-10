@@ -372,7 +372,7 @@ fn assemble(
         authorize: Arc::new(|_access: &Value| Decision::Allow),
         resolve_credential: secret(),
         protocol: Some(protocol),
-        registered_tools: tools,
+        mcp_sources: Vec::new(), registered_tools: tools,
     })
     .unwrap()
 }
@@ -1315,7 +1315,7 @@ async fn an_uncertain_authorization_at_the_point_blocks_the_schedule() {
         }),
         resolve_credential: secret(),
         protocol: Some(ScriptProtocol::new(&[])),
-        registered_tools: vec![plain_fetch()],
+        mcp_sources: Vec::new(), registered_tools: vec![plain_fetch()],
     })
     .unwrap();
     let session = open(&server, &Uuid::new_v4().to_string()).await;
@@ -1388,7 +1388,7 @@ async fn a_round_blocked_during_execution_keeps_the_schedule_blocked() {
             "fetch",
             r#"{"q": "x"}"#,
         )])])),
-        registered_tools: vec![tool],
+        mcp_sources: Vec::new(), registered_tools: vec![tool],
     })
     .unwrap();
     let session = open(&server, &Uuid::new_v4().to_string()).await;

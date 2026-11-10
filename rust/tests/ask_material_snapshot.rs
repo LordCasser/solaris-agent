@@ -320,7 +320,7 @@ impl Fixture {
                 "auth":{"scheme":"bearer","credentialRef":"key"},"models":[
                     {"id":"parent","wireModelId":if changed_registry {"changed-parent"} else {"parent-wire"},"contextTokens":20000,"maxOutputTokens":200},
                     {"id":"child","wireModelId":if changed_registry {"changed-child"} else {"child-wire"},"contextTokens":20000,"maxOutputTokens":200}]})],
-            registered_tools:if changed_registry { vec![] } else {vec![ToolDefinition{name:"fetch".into(),description:"Material".into(),parameters:json!({"type":"object"}),
+            mcp_sources: Vec::new(), registered_tools:if changed_registry { vec![] } else {vec![ToolDefinition{name:"fetch".into(),description:"Material".into(),parameters:json!({"type":"object"}),
                 parse:None,execute:Arc::new(|_|Box::pin(async{Ok(json!("fetched target material"))})),to_model:None,sources:vec!["notes".into()],replay:Replay::Safe}]},
             authorize:Arc::new(move |access| {
                 if script.armed.load(Ordering::SeqCst) && access["action"] == "read" && access["tool"]["name"] == "fetch"

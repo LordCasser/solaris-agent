@@ -20,18 +20,23 @@ mod util;
 // 是入口的返回类型;Decision 是宿主授权回调的裁决;ReadOutput 是 channel
 // 声明的输出校验字段类型;Channel 是四种 channel 声明的统一值;
 // Parse/Execute/ToModel/Replay 是 define_tool 签名需要的回调与枚举。
+// McpToolSource/define_mcp_tools 是可选 MCP 来源的同步声明;feature 关闭时
+// 声明返回 unsupported-capability,不编译客户端。
 // Clock/use_clock 是持久时间戳、期限判断与 loop 唤醒共用的时间来源注入点:
 // 宿主可换上自己的时钟,测试据此确定地验证固定节拍,而不必等真实时间流过。
 pub use core::execution::WorkflowContext;
 pub use definitions::{
     Advance, Channel, Delegation, Execute, GenerationChannel, Initial, InteractiveChannel,
-    LoopChannel, Parse, Progress, ReadOutput, Replay, ToModel, ToolDefinition, ValidateOutput,
-    WorkflowChannel, WorkflowConfiguration, define_delegation, define_generation_channel,
-    define_interactive_channel, define_loop_channel, define_tool, define_workflow_channel,
+    LoopChannel, McpToolSource, Parse, Progress, ReadOutput, Replay, ToModel, ToolDefinition,
+    ValidateOutput, WorkflowChannel, WorkflowConfiguration, define_delegation,
+    define_generation_channel, define_interactive_channel, define_loop_channel, define_mcp_tools,
+    define_tool, define_workflow_channel,
 };
 pub use errors::Error;
 pub use llm::{ModelStream, Protocol};
 pub use server::{AgentServer, ServerOptions};
+#[cfg(feature = "mcp")]
+pub use core::tool::mcp::{client_from_running, set_require_mcp, set_stdio_transport};
 pub use session::{
     ActivityQuery, Authorize, CancelOptions, CancelScope, Decision, InputQuery, MessageQuery,
     QueueChoice, ResolveCredential, Session, Submission, ToolFactsQuery, ToolValueQuery,

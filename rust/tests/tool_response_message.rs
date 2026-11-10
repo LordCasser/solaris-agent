@@ -234,7 +234,7 @@ impl Fixture {
                 "baseUrl":endpoint.unwrap_or("https://example.invalid/v1"),
                 "auth":{"scheme":"bearer","credentialRef":"key"},
                 "models":[{"id":"text","contextTokens":window,"maxOutputTokens":if endpoint.is_some() { 500_000 } else { 200 }}]})],
-            registered_tools: vec![ToolDefinition { name: "fetch".into(), description: "Fetch original material".into(),
+            mcp_sources: Vec::new(), registered_tools: vec![ToolDefinition { name: "fetch".into(), description: "Fetch original material".into(),
                 parameters: json!({"type":"object"}), parse: None, replay,
                 execute: Arc::new(move |_| { policy.executions.fetch_add(1, Ordering::SeqCst);
                     let rows = std::fs::read_to_string(&file).unwrap().lines()
@@ -982,14 +982,12 @@ async fn compacted_main_workflow_and_loop_declarations_reference_the_dispatched_
         assert_eq!(message["responseRef"], reference);
         assert_ne!(message["responseRef"], replacement["replaces"]);
         assert_eq!(message["turnId"], replacement["owner"]["turnId"]);
-        assert!(
-            message_key.starts_with(&format!(
+        assert!(message_key.starts_with(&format!(
                 "message:{}:",
                 replacement["historySource"]["conversationId"]
                     .as_str()
                     .unwrap()
-            ))
-        );
+            )));
         let original = session.response(reference).unwrap();
         assert_eq!(original["text"], "end narration");
         assert_eq!(original["blocks"], end()["blocks"]);

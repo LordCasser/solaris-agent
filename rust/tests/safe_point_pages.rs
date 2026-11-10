@@ -168,7 +168,7 @@ fn assemble(data_dir: &Path, protocol: Arc<ScriptProtocol>, authorize: Authorize
         authorize,
         resolve_credential: secret(),
         protocol: Some(protocol),
-        registered_tools: Vec::new(),
+        mcp_sources: Vec::new(), registered_tools: Vec::new(),
     })
     .unwrap()
 }

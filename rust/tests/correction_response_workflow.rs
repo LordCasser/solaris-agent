@@ -239,7 +239,7 @@ impl Fixture {
                 "auth":{"scheme":"bearer","credentialRef":"key"},
                 "models":[{"id":"text","contextTokens":WINDOW,
                     "maxOutputTokens":if endpoint.is_some() { 500_000 } else { 2_000 }}]})],
-            registered_tools: vec![],
+            mcp_sources: Vec::new(), registered_tools: vec![],
             authorize: Arc::new(|_| Decision::Allow),
             resolve_credential: Arc::new(|_, _| Ok("local-test-secret".into())),
             protocol: if endpoint.is_some() {

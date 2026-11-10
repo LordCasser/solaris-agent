@@ -306,7 +306,7 @@ fn interactive_server(
         authorize,
         resolve_credential: secret(),
         protocol: Some(protocol),
-        registered_tools: tools,
+        mcp_sources: Vec::new(), registered_tools: tools,
     })
     .unwrap()
 }
@@ -339,7 +339,7 @@ fn workflow_server(
         authorize,
         resolve_credential: secret(),
         protocol,
-        registered_tools: tools,
+        mcp_sources: Vec::new(), registered_tools: tools,
     })
     .unwrap()
 }

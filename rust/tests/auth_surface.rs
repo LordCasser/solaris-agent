@@ -404,6 +404,7 @@ fn options(
     ServerOptions {
         data_dir: dir.to_path_buf(),
         channels,
+        mcp_sources: Vec::new(),
         registered_tools,
         providers,
         authorize,

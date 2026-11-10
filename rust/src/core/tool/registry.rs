@@ -45,6 +45,17 @@ pub(crate) fn channel_tools(
         .collect()
 }
 
+/// 刷新期的声明名 ∩ 当前注册,保持声明顺序。
+///
+/// 来源不再列出的名字从面上消失,调用落到既有 `tool-not-allowed`。刷新本身
+/// 不因名字消失而拒绝——那是装配期 `channel_tools` 的严格判据。
+pub(crate) fn resolved_tools(names: &[String], registry: &Registry) -> Vec<Arc<ToolDefinition>> {
+    names
+        .iter()
+        .filter_map(|name| registry.get(name).cloned())
+        .collect()
+}
+
 /// 投影请求冻结的工具 schema:用户工具加注入的系统工具。
 ///
 /// `end` 是本次请求锁定的候选 schema:interactive turn 用系统默认,

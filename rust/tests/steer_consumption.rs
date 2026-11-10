@@ -108,7 +108,7 @@ fn configured(
 ) -> AgentServer {
     let channel: Channel = define_interactive_channel(channel).unwrap().into();
     AgentServer::create(ServerOptions {
-        data_dir: path.to_path_buf(), channels: vec![channel], registered_tools: tools,
+        data_dir: path.to_path_buf(), channels: vec![channel], mcp_sources: Vec::new(), registered_tools: tools,
         providers: vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]})],
         authorize, resolve_credential: Arc::new(|_,_| Ok("secret".into())), protocol: Some(Arc::clone(script) as Arc<dyn Protocol>),
     }).unwrap()

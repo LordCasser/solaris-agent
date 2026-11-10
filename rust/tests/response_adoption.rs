@@ -228,7 +228,7 @@ fn server(path: &Path, declaration: Channel, protocol: Arc<Script>, window: u64)
         data_dir:path.into(), channels:vec![declaration],
         providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
             "auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":window,"maxOutputTokens":200}]})],
-        registered_tools:vec![define_tool(ToolDefinition {
+        mcp_sources: Vec::new(), registered_tools:vec![define_tool(ToolDefinition {
             name:"fetch".into(), description:"Fetch".into(), parameters:json!({"type":"object"}), parse:None,
             execute:Arc::new(|_| Box::pin(async { Ok(json!("x".repeat(6000))) })),
             to_model:Some(Arc::new(|value| Ok(value.as_str().unwrap().into()))), sources:vec![], replay:Replay::Safe,

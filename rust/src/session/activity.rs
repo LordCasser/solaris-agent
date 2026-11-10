@@ -349,7 +349,7 @@ mod tests {
                 data_dir:directory.path().into(), channels:vec![define_generation_channel(GenerationChannel {
                     name:"gen".into(), version:"1".into(), model:"prov/text".into(), instructions:"Answer".into(),
                     ..Default::default()
-                }).unwrap().into()], registered_tools:vec![],
+                }).unwrap().into()], mcp_sources: Vec::new(), registered_tools:vec![],
                 providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
                     "auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]})],
                 authorize:Arc::new(|_| Decision::Allow),

@@ -175,7 +175,7 @@ fn assemble(
         authorize,
         resolve_credential: secret(),
         protocol: Some(protocol),
-        registered_tools: vec![probe_tool()],
+        mcp_sources: Vec::new(), registered_tools: vec![probe_tool()],
     })
     .unwrap()
 }

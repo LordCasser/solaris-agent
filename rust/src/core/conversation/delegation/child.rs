@@ -907,7 +907,7 @@ pub(crate) fn adopt_children(session: &Session) -> Result<()> {
     };
     let binding = session.delegation();
     for (id, value) in records {
-        let child = adopted(session, binding, &id, &value)?;
+        let child = adopted(session, binding.as_ref(), &id, &value)?;
         let mut state = session.lock();
         state.children.insert(
             id.clone(),
@@ -998,8 +998,7 @@ fn resolved_target(session: &Session, key: &str) -> Result<ResolvedConfiguration
         .ok_or_else(corrupt)?;
     session
         .delegation()
-        .and_then(|binding| binding.target(&name))
-        .cloned()
+        .and_then(|binding| binding.target(&name).cloned())
         .ok_or_else(corrupt)
 }
 
@@ -1052,7 +1051,7 @@ mod tests {
                 "auth":{"scheme":"bearer","credentialRef":"key"},
                 "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]}),
             ],
-            registered_tools: vec![],
+            mcp_sources: Vec::new(), registered_tools: vec![],
             authorize: Arc::new(|_| Decision::Allow),
             resolve_credential: Arc::new(|_, _| panic!("cleanup never dispatches")),
             protocol: None,

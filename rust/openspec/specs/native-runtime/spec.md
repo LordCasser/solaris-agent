@@ -121,7 +121,7 @@ Rust SHALL 在 `core/tool/parallel.rs` 消费根 [工具批合同](../../../../o
 
 `src/llm.rs` 的 `Protocol::stream` SHALL 每逻辑调用恰好被 `core/model/attempt.rs` 调用一次;crate SHALL NOT 隐藏重发。默认 `ChatCompletions` 使用 `reqwest`,该依赖 SHALL 只经 `src/llm/chat_completions.rs` 触达(全树唯一使用点),其余模块只依赖标准库、`serde_json`、`sha2`、`uuid`、`chrono`、`futures-util`/`async-stream`/`async-trait` 与 `tokio` 的已声明 feature。
 
-`Cargo.toml` SHALL 保持 lib-only:`[package]` 为 `solaris-agent` 0.1.0/edition 2024/rust-version 1.89,`[dependencies]` 固定为 async-stream、async-trait、chrono(default-features off + clock/std)、futures-util、reqwest、serde_json、sha2、tokio(feature 仅 macros/rt/rt-multi-thread/sync/time)、url、uuid,`[dev-dependencies]` 只有 tempfile。`axum`、`thiserror`、`anyhow` 与任何 HTTP 服务端 SHALL NOT 是直接依赖(`thiserror` 只作为第三方传递依赖出现在 `Cargo.lock`,crate 源码不使用它);tokio feature 集合不含 `net`/`fs`/`io-util`/`process`/`signal`,因此 crate 结构上不监听网络、不自行读取进程信号。提示词文本资产 SHALL 经 `include_str!` 编译进 crate(`src/core/context/prompts/foundation.rs` 的 `BASELINE`/`GUARD`、`src/core/context/prompts/compaction.rs` 的 `SUMMARY`),使 crate 无构建脚本、无运行时资产查找。
+`Cargo.toml` SHALL 保持 lib-only:`[package]` 为 `solaris-agent` 0.1.0/edition 2024/rust-version 1.89,默认 `[dependencies]` 固定为 async-stream、async-trait、chrono(default-features off + clock/std)、futures-util、reqwest、serde_json、sha2、tokio(feature 仅 macros/rt/rt-multi-thread/sync/time)、url、uuid,`[dev-dependencies]` 只有 tempfile。可选依赖只有 `rmcp` 3.9.0,挂在默认关闭的 feature `mcp` 上(client、transport-child-process,以及内存双工测试需要的 server 与 transport-async-rw);feature 关闭时这些代码不编译,核心依赖不增加。`axum`、`thiserror`、`anyhow` 与任何 HTTP 服务端 SHALL NOT 是直接依赖(`thiserror` 只作为第三方传递依赖出现在 `Cargo.lock`,crate 源码不使用它);本 crate 自己的 tokio feature 集合不含 `net`/`fs`/`io-util`/`process`/`signal`,因此默认构建结构上不监听网络、不自行读取进程信号。`process`/`io-util` 只在启用 feature `mcp` 时由 rmcp 的 stdio 传输带入。提示词文本资产 SHALL 经 `include_str!` 编译进 crate(`src/core/context/prompts/foundation.rs` 的 `BASELINE`/`GUARD`、`src/core/context/prompts/compaction.rs` 的 `SUMMARY`),使 crate 无构建脚本、无运行时资产查找。
 
 #### Scenario: 批次追加抛错
 - **WHEN** `write_all` 或 `sync_all` 失败(经 `Sink` trait 注入),或只完成部分追加
@@ -131,9 +131,9 @@ Rust SHALL 在 `core/tool/parallel.rs` 消费根 [工具批合同](../../../../o
 - **WHEN** 完整区域中间存在坏行,而其后还有合法行
 - **THEN** 冷重放以 `corrupt-session`/503 拒绝整份日志,不跳过坏行、不按最终记录表掩盖中间损坏
 
-#### Scenario: 默认构建不暴露可选远端工具面
+#### Scenario: 默认构建不编译可选 MCP 客户端
 - **WHEN** 下游 crate 以默认依赖构建本 crate
-- **THEN** `src/core/tool/mcp.rs` 仍是只有一行模块 doc 的占位,没有 MCP 客户端类型或工厂进入公开面,装配与执行照常
+- **THEN** `define_mcp_tools` 与 `McpToolSource` 仍在公开面,但声明立即返回 `unsupported-capability`(details 含 `capability: mcp` 与安装提示);`src/core/tool/mcp.rs` 不编译 rmcp 客户端,空的 `mcp_sources` 装配与本地工具执行照常
 
 ### Requirement: 尾行按完整批次判据保留或截断
 

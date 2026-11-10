@@ -222,7 +222,7 @@ fn server(
     let credentials = policy.clone();
     let material_len = if window == 30000 { 9000 } else { 6000 };
     AgentServer::create(ServerOptions{data_dir:dir.into(),channels:vec![channel(kind,executable)],providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":window,"maxOutputTokens":200}]})],
-        registered_tools:if executable{vec![ToolDefinition{name:"fetch".into(),description:"Read".into(),parameters:json!({"type":"object"}),parse:None,execute:Arc::new(move |_|{calls.executions.fetch_add(1,Ordering::SeqCst);Box::pin(async move{Ok(json!("x".repeat(material_len)))})}),to_model:Some(Arc::new(|value|Ok(value.as_str().unwrap().into()))),sources:vec!["source".into()],replay:Replay::Safe}]}else{vec![]},
+        mcp_sources: Vec::new(), registered_tools:if executable{vec![ToolDefinition{name:"fetch".into(),description:"Read".into(),parameters:json!({"type":"object"}),parse:None,execute:Arc::new(move |_|{calls.executions.fetch_add(1,Ordering::SeqCst);Box::pin(async move{Ok(json!("x".repeat(material_len)))})}),to_model:Some(Arc::new(|value|Ok(value.as_str().unwrap().into()))),sources:vec!["source".into()],replay:Replay::Safe}]}else{vec![]},
         authorize:policy.auth(),resolve_credential:Arc::new(move|_,_|{credentials.credentials.fetch_add(1,Ordering::SeqCst);Ok("secret".into())}),protocol:Some(script.clone())}).unwrap()
 }
 async fn open(owner: &AgentServer, kind: &str, id: &str) -> Arc<Session> {

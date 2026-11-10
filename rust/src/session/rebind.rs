@@ -99,7 +99,7 @@ impl Session {
         if open_work_of(&state, self.closing()).has_open_work() {
             return Err(Error::new("session-busy", 409));
         }
-        if state.bound_hash.as_deref() != Some(self.available_hash()) {
+        if state.bound_hash.as_deref() != Some(self.available_hash().as_str()) {
             self.append_binding(&mut state)?;
         }
         Ok(())
@@ -112,7 +112,7 @@ impl Session {
     /// Journal 版本历史保持可寻址;追加失败时镜像保持旧值——被拒写的批次
     /// 不更新绑定,同参重试重新组装。
     fn append_binding(&self, state: &mut SessionState) -> Result<()> {
-        let record = binding_records::record(self.available_hash(), &now());
+        let record = binding_records::record(&self.available_hash(), &now());
         state
             .journal
             .append(&[change(binding_records::BINDING_KEY.to_owned(), record)])?;
@@ -125,7 +125,7 @@ impl Session {
     /// 没有 binding 记录的旧日志保持原行为:日志证明没有漂移,门不得虚构一个。
     pub(crate) fn implementation_drifted(&self) -> bool {
         let bound = self.lock().bound_hash.clone();
-        bound.is_some() && bound.as_deref() != Some(self.available_hash())
+        bound.is_some() && bound.as_deref() != Some(self.available_hash().as_str())
     }
 }
 

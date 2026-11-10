@@ -128,7 +128,7 @@ mod tests {
                 "baseUrl":"https://example.invalid/v1", "auth":{"scheme":"bearer","credentialRef":"key"}, "models":[{"id":"text", "contextTokens":8192, "maxOutputTokens":512}]})],
             authorize,
             resolve_credential: Arc::new(|_, _| panic!("usage must never resolve credentials")),
-            protocol: Some(Arc::new(NeverDispatch)), registered_tools: vec![],
+            protocol: Some(Arc::new(NeverDispatch)), mcp_sources: Vec::new(), registered_tools: vec![],
         }).unwrap();
         let session = server
             .create_session(

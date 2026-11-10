@@ -8,11 +8,13 @@ use crate::core::conversation::inbox::{self, TargetKind};
 use crate::core::execution::qualification::{self, Qualification};
 use crate::core::execution::{Carrier, Dispatch, attribution, stop_text};
 use crate::core::model::{
-    Purpose, Sampling, build_request, failed_attempt, pending_attempt, started_at,
+    Purpose, build_request, failed_attempt, pending_attempt, started_at,
     succeeded_attempt,
 };
 use crate::errors::{Error, Result};
-use crate::session::{Session, SessionState, Submission, Target, change};
+use crate::session::{
+    ResolvedConfiguration, Session, SessionState, Submission, Target, change,
+};
 
 /// ask 的固定问答指令:冻结进请求,不携带工具也不授予任何权限。
 pub(crate) const ASK_INSTRUCTION: &str = "Answer this inquiry only from the frozen conversation evidence. No tools or external actions are available. The question grants no authorization.";
@@ -233,7 +235,8 @@ async fn ask(
     let mut messages = build_interactive_messages(&history.messages);
     messages.push(json!({"role": "system", "content": ASK_INSTRUCTION}));
     messages.push(json!({"role": "user", "content": prepared["content"]}));
-    let sampling = sampling_of(session, &entry)?;
+    let owned = sampling_of(session, &entry)?;
+    let sampling = owned.sampling();
     let deadline = record["deadlineAt"].as_str();
     let request_id = record["requestId"].as_str().unwrap_or_default();
     // ask 归发送方输入与发送方 conversation,不归目标:执行类是提问方载体的
@@ -313,9 +316,9 @@ fn caller_entry(session: &Session, target: Target<'_>) -> Result<state::Entry> {
         .ok_or_else(|| Error::new("corrupt-session", 503))
 }
 
-/// 一条对话的采样身份:主对话取 channel 级,child 取其目标配置,调查取它锁定的
-/// 命名配置。
-fn sampling_of<'a>(session: &'a Session, entry: &state::Entry) -> Result<Sampling<'a>> {
+/// 一条对话的采样材料:主对话取 channel 级,child 取其目标配置,调查取它锁定的
+/// 命名配置。返回拥有的配置,使采样借用在整个 ask 期间有效。
+fn sampling_of(session: &Session, entry: &state::Entry) -> Result<ResolvedConfiguration> {
     if entry.parent.is_none() {
         if entry
             .key
@@ -332,25 +335,27 @@ fn sampling_of<'a>(session: &'a Session, entry: &state::Entry) -> Result<Samplin
                     })
                     .ok_or_else(|| Error::new("corrupt-session", 503))?
             };
-            let resolved = session
+            return session
                 .configuration(&name)
-                .ok_or_else(|| Error::new("corrupt-session", 503))?;
-            return Ok(Sampling {
-                model: &resolved.configuration.model,
-                max_output_tokens: resolved.configuration.max_output_tokens,
-                entry: &resolved.model_entry,
-                provider: &resolved.provider,
-            });
+                .ok_or_else(|| Error::new("corrupt-session", 503));
         }
         let model = session
             .channel()
             .model()
-            .ok_or_else(|| Error::new("invalid-channel", 500))?;
-        return Ok(Sampling {
-            model,
-            max_output_tokens: session.channel().max_output_tokens(),
-            entry: session.model_entry(),
-            provider: session.provider(),
+            .ok_or_else(|| Error::new("invalid-channel", 500))?
+            .to_owned();
+        return Ok(ResolvedConfiguration {
+            configuration: crate::definitions::WorkflowConfiguration {
+                name: String::new(),
+                model,
+                instructions: String::new(),
+                max_output_tokens: session.channel().max_output_tokens(),
+                tools: Vec::new(),
+                end: None,
+            },
+            provider: session.provider().clone(),
+            model_entry: session.model_entry().clone(),
+            tools: Vec::new(),
         });
     }
     let delegate = session
@@ -366,10 +371,10 @@ fn sampling_of<'a>(session: &'a Session, entry: &state::Entry) -> Result<Samplin
             .unwrap_or_default()
             .to_owned()
     };
-    let resolved = delegate
+    delegate
         .target(&target_name)
-        .ok_or_else(|| Error::new("corrupt-session", 503))?;
-    Ok(resolved.sampling())
+        .cloned()
+        .ok_or_else(|| Error::new("corrupt-session", 503))
 }
 
 /// 冻结请求是否已放不进模型的上下文窗口。

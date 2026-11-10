@@ -45,7 +45,7 @@ async fn open(
     let owner = AgentServer::create(ServerOptions {
         data_dir: directory.into(),
         channels: vec![channel.into()],
-        registered_tools: vec![],
+        mcp_sources: Vec::new(), registered_tools: vec![],
         providers: vec![json!({"id": "prov", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
             "auth": {"scheme": "bearer", "credentialRef": "key"},
             "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 512}]})],

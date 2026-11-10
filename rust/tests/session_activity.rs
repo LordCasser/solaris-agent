@@ -164,7 +164,7 @@ fn server_with_tools(
     authorize: Authorize,
     tools: Vec<ToolDefinition>,
 ) -> AgentServer {
-    AgentServer::create(ServerOptions { data_dir:path.into(), channels:vec![channel], registered_tools:tools,
+    AgentServer::create(ServerOptions { data_dir:path.into(), channels:vec![channel], mcp_sources: Vec::new(), registered_tools:tools,
         providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
             "auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]})],
         authorize, resolve_credential:Arc::new(|_, _| Ok("secret".into())),

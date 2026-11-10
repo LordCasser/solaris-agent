@@ -130,7 +130,7 @@ fn server(
     }
     let credentials = credentials.clone();
     AgentServer::create(ServerOptions{data_dir:dir.into(),channels:vec![channel(kind)],providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[model]})],
-        registered_tools:vec![ToolDefinition{name:"fetch".into(),description:if window==Some(2_000_000){"x".repeat(1_100_000)}else{"Read材料".into()},parameters:json!({"type":"object"}),parse:None,execute:Arc::new(|_|Box::pin(async{Ok(json!("x".repeat(6000)))})),to_model:Some(Arc::new(|value|Ok(value.as_str().unwrap().into()))),sources:vec![],replay:Replay::Safe}],
+        mcp_sources: Vec::new(), registered_tools:vec![ToolDefinition{name:"fetch".into(),description:if window==Some(2_000_000){"x".repeat(1_100_000)}else{"Read材料".into()},parameters:json!({"type":"object"}),parse:None,execute:Arc::new(|_|Box::pin(async{Ok(json!("x".repeat(6000)))})),to_model:Some(Arc::new(|value|Ok(value.as_str().unwrap().into()))),sources:vec![],replay:Replay::Safe}],
         authorize:Arc::new(|_|Decision::Allow),resolve_credential:Arc::new(move|_,_|{credentials.fetch_add(1,Ordering::SeqCst);Ok("secret".into())}),protocol:Some(script.clone())}).unwrap()
 }
 async fn open(owner: &AgentServer, kind: &str, id: &str) -> Arc<Session> {

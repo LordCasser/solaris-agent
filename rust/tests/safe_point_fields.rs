@@ -59,7 +59,7 @@ fn server(data_dir: &Path) -> AgentServer {
         authorize: allow_all(),
         resolve_credential: secret(),
         protocol: Some(Arc::new(Answer)),
-        registered_tools: Vec::new(),
+        mcp_sources: Vec::new(), registered_tools: Vec::new(),
     })
     .unwrap()
 }

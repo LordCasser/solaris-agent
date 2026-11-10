@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::definitions::{Channel, ToolDefinition};
+use crate::definitions::{Channel, McpToolSource, ToolDefinition};
 use crate::llm::Protocol;
 use crate::session::{Authorize, ResolveCredential};
 
@@ -21,4 +21,6 @@ pub struct ServerOptions {
     pub protocol: Option<Arc<dyn Protocol>>,
     /// server 级用户工具注册;interactive channel 的 tools 声明与它求交。
     pub registered_tools: Vec<ToolDefinition>,
+    /// 宿主已 `connect` 的 MCP 来源。空与未启用 MCP 的装配相同。
+    pub mcp_sources: Vec<Arc<McpToolSource>>,
 }

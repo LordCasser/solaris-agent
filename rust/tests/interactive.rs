@@ -269,7 +269,7 @@ fn server_with(
         authorize,
         resolve_credential: secret(),
         protocol: Some(protocol),
-        registered_tools: Vec::new(),
+        mcp_sources: Vec::new(), registered_tools: Vec::new(),
     };
     AgentServer::create(options).unwrap()
 }

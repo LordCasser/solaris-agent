@@ -100,7 +100,7 @@ async fn real_server_and_session_assembly_preserve_the_arc_and_never_evaluate_pr
                 "auth":{"scheme":"bearer","credentialRef":"key"},
                 "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]
             })],
-            registered_tools: vec![],
+            mcp_sources: Vec::new(), registered_tools: vec![],
             authorize: Arc::new(|_| Decision::Allow),
             resolve_credential: Arc::new(|_, _| panic!("assembly must not resolve credentials")),
             protocol: Some(Arc::new(NoModel)),

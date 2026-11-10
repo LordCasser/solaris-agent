@@ -236,7 +236,7 @@ fn server(
         replay: Replay::Safe,
     })
     .unwrap();
-    AgentServer::create(ServerOptions{data_dir:path.into(),channels:vec![channel],registered_tools:if executable{vec![fetch]}else{vec![]},
+    AgentServer::create(ServerOptions{data_dir:path.into(),channels:vec![channel],mcp_sources: Vec::new(), registered_tools:if executable{vec![fetch]}else{vec![]},
         providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":1000000,"maxOutputTokens":512}]})],
         authorize:policy.authorize(),resolve_credential:Arc::new(move|_,_|{credential.credentials.fetch_add(1,Ordering::SeqCst);Ok("secret".into())}),protocol:Some(script.clone())}).unwrap()
 }

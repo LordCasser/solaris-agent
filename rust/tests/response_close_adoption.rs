@@ -247,7 +247,7 @@ fn server(
         data_dir: path.into(), channels: vec![channel(carrier, validators, script.gate.clone())],
         providers: vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
             "auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":8192,"maxOutputTokens":200}]})],
-        registered_tools: vec![define_tool(ToolDefinition {
+        mcp_sources: Vec::new(), registered_tools: vec![define_tool(ToolDefinition {
             name: "fetch".into(), description: "Fetch".into(), parameters: json!({"type":"object"}), parse: None,
             execute: Arc::new(move |_| {
                 tools.fetch_add(1, Ordering::SeqCst);

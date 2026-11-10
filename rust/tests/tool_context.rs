@@ -236,7 +236,7 @@ fn server(
         authorize: authorize(accesses),
         resolve_credential: secret(),
         protocol: Some(protocol),
-        registered_tools: tools,
+        mcp_sources: Vec::new(), registered_tools: tools,
     })
     .unwrap()
 }

@@ -14,10 +14,14 @@ use serde_json::{Value, json};
 
 use super::options::ServerOptions;
 use crate::core::conversation::init_changes;
-use crate::core::tool::{Registry, artifacts_dir, build_registry, channel_tools};
+use crate::core::tool::mcp::McpConnection;
+use crate::core::tool::{
+    Registry, artifacts_dir, build_registry, channel_tools, resolved_tools,
+};
 use crate::definitions::provider::SAFE_INTEGER;
 use crate::definitions::{
-    Channel, ToolDefinition, WorkflowChannel, define_channel, split_model, validate_provider,
+    Channel, McpToolSource, ToolDefinition, WorkflowChannel, convert_face, define_channel,
+    split_model, validate_provider,
 };
 use crate::errors::{Error, Result};
 use crate::llm::{ChatCompletions, Protocol};
@@ -59,7 +63,11 @@ type SessionKey = (String, String);
 /// 进程内服务:一个数据目录上的活跃 session 集合。
 pub struct AgentServer {
     data_dir: PathBuf,
-    bindings: HashMap<String, Binding>,
+    bindings: Mutex<HashMap<String, Binding>>,
+    /// 本地 `define_tool` 注册,刷新时保持不动。
+    local_tools: Vec<ToolDefinition>,
+    /// 已装配的 MCP 来源:来源身份 → (连接, 该来源的注册面)。
+    mcp: Mutex<HashMap<usize, (Arc<McpConnection>, Vec<Arc<ToolDefinition>>)>>,
     authorize: Authorize,
     resolve_credential: ResolveCredential,
     protocol: Arc<dyn Protocol>,
@@ -75,13 +83,15 @@ impl AgentServer {
     /// 不写、不修复该卷的任何 Journal。
     pub fn create(options: ServerOptions) -> Result<Self> {
         let catalog = catalog(options.providers)?;
-        let registry = build_registry(options.registered_tools)?;
+        let (registry, mcp) = mcp_registration(&options.registered_tools, &options.mcp_sources)?;
         let bindings = bindings(&catalog, options.channels, &registry)?;
         std::fs::create_dir_all(&options.data_dir)?;
         let lock = VolumeLock::acquire(&options.data_dir)?;
         Ok(Self {
             data_dir: options.data_dir,
-            bindings,
+            bindings: Mutex::new(bindings),
+            local_tools: options.registered_tools,
+            mcp: Mutex::new(mcp),
             authorize: options.authorize,
             resolve_credential: options.resolve_credential,
             protocol: options
@@ -109,10 +119,7 @@ impl AgentServer {
         principal: Value,
         metadata: Option<Value>,
     ) -> Result<Arc<Session>> {
-        let binding = self
-            .bindings
-            .get(channel)
-            .ok_or_else(|| Error::new("unknown-channel", 404))?;
+        let binding = self.binding(channel)?;
         if !is_uuid(session_id) {
             return Err(Error::new("invalid-session-id", 400));
         }
@@ -138,14 +145,14 @@ impl AgentServer {
             clear_session_files(&path)?;
             journal = Journal::open(&path)?;
             if journal.seq() == 0 {
-                Arc::new(self.initialize(binding, session_id, &principal, journal, metadata)?)
+                Arc::new(self.initialize(&binding, session_id, &principal, journal, metadata)?)
             } else {
-                Arc::new(self.restore_logged(binding, channel, session_id, &principal, journal)?)
+                Arc::new(self.restore_logged(&binding, channel, session_id, &principal, journal)?)
             }
         } else if journal.seq() == 0 {
-            Arc::new(self.initialize(binding, session_id, &principal, journal, metadata)?)
+            Arc::new(self.initialize(&binding, session_id, &principal, journal, metadata)?)
         } else {
-            Arc::new(self.restore_logged(binding, channel, session_id, &principal, journal)?)
+            Arc::new(self.restore_logged(&binding, channel, session_id, &principal, journal)?)
         };
         // loop 的唤醒回调需要 session 自己的句柄;收养阶段不装定时器。
         Session::attach(&session);
@@ -166,10 +173,7 @@ impl AgentServer {
         session_id: &str,
         principal: Value,
     ) -> Result<Arc<Session>> {
-        let binding = self
-            .bindings
-            .get(channel)
-            .ok_or_else(|| Error::new("unknown-channel", 404))?;
+        let binding = self.binding(channel)?;
         if !is_uuid(session_id) {
             return Err(Error::new("invalid-session-id", 400));
         }
@@ -195,7 +199,7 @@ impl AgentServer {
             return Err(session_not_found());
         }
         let session =
-            Arc::new(self.restore_logged(binding, channel, session_id, &principal, journal)?);
+            Arc::new(self.restore_logged(&binding, channel, session_id, &principal, journal)?);
         Session::attach(&session);
         sessions.insert(key, Arc::clone(&session));
         Ok(session)
@@ -209,10 +213,7 @@ impl AgentServer {
     /// registry。结果是排序后的有界全集——合同没有为该入口声明分页。被
     /// 移除或未初始化的日志跳过;放错或损坏的日志如实报告而非静默隐藏。
     pub fn list_sessions(&self, channel: &str, principal: &Value) -> Result<Vec<Value>> {
-        let binding = self
-            .bindings
-            .get(channel)
-            .ok_or_else(|| Error::new("unknown-channel", 404))?;
+        let binding = self.binding(channel)?;
         require_authority(&self.authorize, "read", channel, None, principal)?;
         let caller = principal_key(principal);
         let sessions = self.registry();
@@ -254,7 +255,7 @@ impl AgentServer {
                 continue;
             }
             if let Some(view) =
-                self.cold_view(binding, channel, file_name, &path, caller, principal)?
+                self.cold_view(&binding, channel, file_name, &path, caller, principal)?
             {
                 items.push(view);
             }
@@ -309,10 +310,7 @@ impl AgentServer {
     /// `session-not-found` 报告。对象缺失以 `session-not-found` 拒绝,且不
     /// 发起 delete 授权回调(没有可查询的绑定主体)。
     pub fn delete_session(&self, channel: &str, session_id: &str) -> Result<()> {
-        let binding = self
-            .bindings
-            .get(channel)
-            .ok_or_else(|| Error::new("unknown-channel", 404))?;
+        let binding = self.binding(channel)?;
         if !is_uuid(session_id) {
             return Err(Error::new("invalid-session-id", 400));
         }
@@ -324,7 +322,7 @@ impl AgentServer {
         if let Some(session) = live {
             return self.delete_live(channel, session_id, &key, &path, session);
         }
-        self.delete_cold(binding, channel, session_id, &key, &path)
+        self.delete_cold(&binding, channel, session_id, &key, &path)
     }
 
     /// 删除一个 registry 内的活 session:授权后,在"registry 锁 + session
@@ -348,11 +346,8 @@ impl AgentServer {
         let mut sessions = self.registry();
         if !sessions.contains_key(key) {
             drop(sessions);
-            let binding = self
-                .bindings
-                .get(channel)
-                .ok_or_else(|| Error::new("unknown-channel", 404))?;
-            return self.delete_cold(binding, channel, session_id, key, path);
+            let binding = self.binding(channel)?;
+            return self.delete_cold(&binding, channel, session_id, key, path);
         }
         {
             let mut state = session.lock();
@@ -442,10 +437,7 @@ impl AgentServer {
         expected_head: &Value,
         implementation_hash: &str,
     ) -> Result<Value> {
-        let binding = self
-            .bindings
-            .get(channel)
-            .ok_or_else(|| Error::new("unknown-channel", 404))?;
+        let binding = self.binding(channel)?;
         if !is_uuid(session_id) {
             return Err(Error::new("invalid-session-id", 400));
         }
@@ -465,7 +457,7 @@ impl AgentServer {
             return session.view_projection();
         }
         self.rebind_cold(
-            binding,
+            &binding,
             channel,
             session_id,
             &key,
@@ -550,7 +542,128 @@ impl AgentServer {
             session.close().await;
         }
         self.registry().clear();
+        let connections: Vec<Arc<McpConnection>> = self
+            .mcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(|(connection, _)| Arc::clone(connection))
+            .collect();
+        for connection in connections {
+            connection.close().await;
+        }
         self.lock.close();
+    }
+
+    /// 重连一个已装配的 MCP 来源,并整体替换它的注册面。
+    ///
+    /// 重连、重新列出、重新转换之后,才重建全部 channel 绑定。候选注册与绑定
+    /// 都成立才交换:失败关闭新连接,旧面与旧连接保持。已保存的连接只在交换
+    /// 之后替换,上一连接也只在交换之后关闭。进行中的轮次持有轮首复制的面;
+    /// 下一轮与此后新建的 session 使用新面。返回相对旧面的名字差,两侧排序。
+    pub async fn refresh_mcp_tools(&self, source: &Arc<McpToolSource>) -> Result<Value> {
+        let key = Arc::as_ptr(source) as usize;
+        let (old_connection, old_face) = {
+            let mcp = self
+                .mcp
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some((connection, face)) = mcp.get(&key) else {
+                return Err(Error::new("invalid-channel", 400)
+                    .with_details(json!({"reason": "unknown-mcp-source"})));
+            };
+            (Arc::clone(connection), face.clone())
+        };
+        let connection = Arc::new(mcp_connect(source).await?);
+        let committed = match self.candidate(source, &connection) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                connection.close().await;
+                return Err(error);
+            }
+        };
+        source.store(Arc::clone(&connection));
+        {
+            let mut mcp = self
+                .mcp
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mcp.insert(key, (Arc::clone(&connection), committed.face.clone()));
+            let mut bindings = self
+                .bindings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *bindings = committed.bindings;
+            let sessions = self.registry();
+            for session in sessions.values() {
+                let Some(binding) = bindings.get(session.channel().name()) else {
+                    continue;
+                };
+                session.adopt_registration(
+                    binding.tools.clone(),
+                    binding.configurations.clone(),
+                    binding.delegation.clone(),
+                    binding.available_hash.clone(),
+                );
+            }
+        }
+        old_connection.close().await;
+        let old_names: std::collections::BTreeSet<_> =
+            old_face.iter().map(|tool| tool.name.clone()).collect();
+        let new_names: std::collections::BTreeSet<_> = committed
+            .face
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        Ok(json!({
+            "added": new_names.difference(&old_names).cloned().collect::<Vec<_>>(),
+            "removed": old_names.difference(&new_names).cloned().collect::<Vec<_>>(),
+        }))
+    }
+
+    /// 复制一个 channel 的当前绑定。锁只覆盖这次复制。
+    fn binding(&self, channel: &str) -> Result<Binding> {
+        self.bindings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(channel)
+            .cloned()
+            .ok_or_else(|| Error::new("unknown-channel", 404))
+    }
+
+    /// 用一个来源的新连接构造候选注册与全部 channel 绑定,不发布。
+    fn candidate(
+        &self,
+        source: &Arc<McpToolSource>,
+        connection: &Arc<McpConnection>,
+    ) -> Result<Refreshed> {
+        let face = convert_face(connection, source)?
+            .into_iter()
+            .map(Arc::new)
+            .collect::<Vec<_>>();
+        let key = Arc::as_ptr(source) as usize;
+        let mcp = self
+            .mcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut registered = self.local_tools.clone();
+        for (existing, ( _connection, existing_face)) in mcp.iter() {
+            let tools = if *existing == key { &face } else { existing_face };
+            for tool in tools {
+                registered.push((**tool).clone());
+            }
+        }
+        drop(mcp);
+        let registry = build_registry(registered)?;
+        let current = self
+            .bindings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut bindings = HashMap::new();
+        for (name, binding) in current.iter() {
+            bindings.insert(name.clone(), refreshed_binding(binding, &registry));
+        }
+        Ok(Refreshed { face, bindings })
     }
 
     /// 新建:先持久化 session 初始化记录(含主体归属),再在其上建立活跃 session。
@@ -860,6 +973,78 @@ fn principal_key(principal: &Value) -> Option<(&str, &str)> {
 /// 日志缺少可解释的初始化记录。
 fn corrupt_session() -> Error {
     Error::new("corrupt-session", 503)
+}
+
+struct Refreshed {
+    face: Vec<Arc<ToolDefinition>>,
+    bindings: HashMap<String, Binding>,
+}
+
+/// 已连接来源的工具并入 server 级注册。未连接来源在任何 session 之前拒绝。
+fn mcp_registration(
+    local: &[ToolDefinition],
+    sources: &[Arc<McpToolSource>],
+) -> Result<(Registry, HashMap<usize, (Arc<McpConnection>, Vec<Arc<ToolDefinition>>)>)> {
+    let mut registered = local.to_vec();
+    let mut mcp = HashMap::new();
+    for source in sources {
+        let Some(connection) = source.connection() else {
+            return Err(Error::new("invalid-channel", 400).with_details(json!({
+                "toolSource": source.command().join(" "),
+                "reason": "mcp-source-not-connected",
+            })));
+        };
+        let face = convert_face(&connection, source)?;
+        registered.extend(face.iter().cloned());
+        mcp.insert(
+            Arc::as_ptr(source) as usize,
+            (connection, face.into_iter().map(Arc::new).collect()),
+        );
+    }
+    Ok((build_registry(registered)?, mcp))
+}
+
+/// 重连走运行时而不是 `source.connect`:后者在已有连接时幂等返回旧会话。
+async fn mcp_connect(source: &McpToolSource) -> Result<McpConnection> {
+    crate::core::tool::mcp::connect(&source.declared()).await
+}
+
+/// 一个 channel 在刷新后的绑定:声明名 ∩ 新注册,保持声明顺序。
+fn refreshed_binding(binding: &Binding, registry: &Registry) -> Binding {
+    let tools = if binding.channel.is_interactive() {
+        resolved_tools(binding.channel.tool_names(), registry)
+    } else {
+        Vec::new()
+    };
+    let configurations = binding
+        .configurations
+        .iter()
+        .map(|resolved| ResolvedConfiguration {
+            tools: resolved_tools(&resolved.configuration.tools, registry),
+            ..resolved.clone()
+        })
+        .collect();
+    let delegation = binding.delegation.as_ref().map(|delegation| DelegationBinding {
+        max_generation: delegation.max_generation,
+        max_children: delegation.max_children,
+        targets: delegation
+            .targets
+            .iter()
+            .map(|target| ResolvedConfiguration {
+                tools: resolved_tools(&target.configuration.tools, registry),
+                ..target.clone()
+            })
+            .collect(),
+    });
+    with_available_hash(Binding {
+        available_hash: String::new(),
+        channel: binding.channel.clone(),
+        provider: binding.provider.clone(),
+        model_entry: binding.model_entry.clone(),
+        tools,
+        configurations,
+        delegation,
+    })
 }
 
 /// 校验 provider 声明并建立 id → 声明的目录。

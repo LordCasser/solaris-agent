@@ -142,7 +142,7 @@ fn assemble(data_dir: &Path, protocol: Arc<ScriptProtocol>) -> AgentServer {
         authorize,
         resolve_credential,
         protocol: Some(protocol),
-        registered_tools: Vec::new(),
+        mcp_sources: Vec::new(), registered_tools: Vec::new(),
     })
     .unwrap()
 }

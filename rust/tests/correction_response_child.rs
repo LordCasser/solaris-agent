@@ -265,7 +265,7 @@ impl Fixture {
                 "baseUrl":"https://example.invalid/v1",
                 "auth":{"scheme":"bearer","credentialRef":"key"},
                 "models":[{"id":"text","contextTokens":WINDOW,"maxOutputTokens":500_000}]})],
-            registered_tools: vec![],
+            mcp_sources: Vec::new(), registered_tools: vec![],
             authorize,
             resolve_credential: Arc::new(|_, _| Ok("local-test-secret".into())),
             protocol: Some(script),

@@ -209,7 +209,7 @@ fn server(directory: &Path, flow: bool, protocol: Arc<dyn Protocol>) -> AgentSer
         ],
         authorize: Arc::new(|_| Decision::Allow),
         resolve_credential: Arc::new(|_, _| Ok("unused".into())),
-        registered_tools: vec![],
+        mcp_sources: Vec::new(), registered_tools: vec![],
         protocol: Some(protocol),
     })
     .unwrap()

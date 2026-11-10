@@ -133,7 +133,7 @@ fn chat() -> Channel {
 fn server(path: &Path, channel: Channel, script: Arc<Script>, authorize: Authorize) -> AgentServer {
     AgentServer::create(ServerOptions {
         data_dir: path.into(), channels: vec![channel],
-        registered_tools: vec![fetch("prefix_fetch", "prefix-documents", true), fetch("sibling_fetch", "sibling-documents", false)],
+        mcp_sources: Vec::new(), registered_tools: vec![fetch("prefix_fetch", "prefix-documents", true), fetch("sibling_fetch", "sibling-documents", false)],
         providers: vec![json!({"id": "prov", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
             "auth": {"scheme": "bearer", "credentialRef": "key"},
             "models": [{"id": "text", "contextTokens": 200000, "maxOutputTokens": 512}]})],

@@ -19,6 +19,9 @@ async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3"
 reqwest = { version = "0.13", features = ["json", "stream"] }
+# server 与 transport-async-rw 只给内存双工测试用;生产路径是 client + stdio。
+# feature 默认关闭,这些代码不进入默认构建。dev-dependency 不能标 optional。
+rmcp = { version = "3.9.0", default-features = false, features = ["client", "transport-child-process", "server", "transport-async-rw"], optional = true }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
@@ -28,8 +31,17 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 tempfile = "3"
 
+[[test]]
+name = "mcp_tools"
+required-features = ["mcp"]
+
 [profile.dev]
 debug = 0
 
 [profile.test]
 debug = 0
+
+[features]
+# 可选 MCP 客户端。默认关闭:核心依赖不增,默认构建不编译 MCP 客户端。
+# server 只供内存 transport 测试;生产路径只用 client + stdio。
+mcp = ["dep:rmcp"]

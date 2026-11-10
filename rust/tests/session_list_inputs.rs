@@ -180,7 +180,7 @@ fn server(
         replay: Replay::Safe,
     })
     .unwrap();
-    AgentServer::create(ServerOptions{data_dir:dir.into(),channels:vec![channel],registered_tools:if executable{vec![fetch]}else{vec![]},providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":1000000,"maxOutputTokens":512}]})],authorize:policy.auth(),resolve_credential:Arc::new(move|_,_|{credentials.credentials.fetch_add(1,Ordering::SeqCst);Ok("key".into())}),protocol:Some(script.clone())}).unwrap()
+    AgentServer::create(ServerOptions{data_dir:dir.into(),channels:vec![channel],mcp_sources: Vec::new(), registered_tools:if executable{vec![fetch]}else{vec![]},providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":1000000,"maxOutputTokens":512}]})],authorize:policy.auth(),resolve_credential:Arc::new(move|_,_|{credentials.credentials.fetch_add(1,Ordering::SeqCst);Ok("key".into())}),protocol:Some(script.clone())}).unwrap()
 }
 async fn open(owner: &AgentServer, channel: &str, id: &str) -> Arc<Session> {
     owner

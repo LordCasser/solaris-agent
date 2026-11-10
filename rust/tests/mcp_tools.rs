@@ -1,0 +1,519 @@
+//! MCP 双路注册与重连刷新。
+//!
+//! 内存双工替换 stdio 传输;握手、分页列出、转换与 `call_tool` 走真实 rmcp
+//! 客户端与服务端。只在 `--features mcp` 下编译。
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use futures_util::future::{BoxFuture, FutureExt};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer, ServiceExt};
+use rmcp::{ErrorData, ServerHandler};
+use serde_json::{Map, Value, json};
+use solaris_agent::{
+    AgentServer, Authorize, Decision, Error, InteractiveChannel, ModelStream, Protocol,
+    Replay, ServerOptions, ToolDefinition, define_interactive_channel, define_mcp_tools, define_tool,
+    set_require_mcp, set_stdio_transport,
+};
+use tokio::io::duplex;
+
+/// 传输工厂与依赖钩子是进程槽。本文件的用例会换掉它们,并行运行会串到别的用例。
+static SERIAL: Mutex<()> = Mutex::new(());
+
+struct Seam {
+    _hold: std::sync::MutexGuard<'static, ()>,
+}
+
+fn seam() -> Seam {
+    Seam {
+        _hold: SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    }
+}
+
+impl Drop for Seam {
+    fn drop(&mut self) {
+        set_stdio_transport(None);
+        set_require_mcp(None);
+    }
+}
+
+fn echo_schema() -> Value {
+    json!({"type": "object", "properties": {"word": {"type": "string"}}, "required": ["word"]})
+}
+
+fn schema_map(value: &Value) -> Arc<Map<String, Value>> {
+    Arc::new(value.as_object().cloned().unwrap_or_default())
+}
+
+struct Table {
+    tools: Vec<(String, String, Value)>,
+    calls: Vec<(String, Option<Map<String, Value>>)>,
+}
+
+struct DemoServer {
+    table: Mutex<Table>,
+}
+
+impl DemoServer {
+    fn new(tools: Vec<(String, String, Value)>) -> Arc<Self> {
+        Arc::new(Self {
+            table: Mutex::new(Table {
+                tools,
+                calls: Vec::new(),
+            }),
+        })
+    }
+
+    fn set(&self, tools: Vec<(String, String, Value)>) {
+        self.table.lock().unwrap().tools = tools;
+    }
+
+    fn calls(&self) -> Vec<(String, Option<Map<String, Value>>)> {
+        self.table.lock().unwrap().calls.clone()
+    }
+}
+
+impl ServerHandler for DemoServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
+        let cursor = request.and_then(|request| request.cursor);
+        async move {
+            if cursor.is_some() {
+                return Ok(ListToolsResult::default());
+            }
+            let tools = self
+                .table
+                .lock()
+                .unwrap()
+                .tools
+                .iter()
+                .map(|(name, description, schema)| {
+                    Tool::new(name.clone(), description.clone(), schema_map(schema))
+                })
+                .collect();
+            Ok(ListToolsResult {
+                tools,
+                ..ListToolsResult::default()
+            })
+        }
+    }
+
+    fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
+        async move {
+            let name = request.name.to_string();
+            self.table
+                .lock()
+                .unwrap()
+                .calls
+                .push((name.clone(), request.arguments.clone()));
+            let text = format!(
+                "hello {}",
+                request
+                    .arguments
+                    .as_ref()
+                    .and_then(|arguments| arguments.get("word"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            );
+            if text.starts_with("image:") {
+                return Ok(CallToolResult::success(vec![ContentBlock::image("Zm9v", "image/png")]).into());
+            }
+            if name == "broken" {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(text)]).into());
+            }
+            Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
+        }
+    }
+}
+
+fn install(server: Arc<DemoServer>) {
+    set_stdio_transport(Some(Arc::new(move |_source| {
+        let server = Arc::clone(&server);
+        async move {
+            let (server_io, client_io) = duplex(4096);
+            tokio::spawn(async move {
+                if let Ok(running) = server.serve(server_io).await {
+                    let _ = running.waiting().await;
+                }
+            });
+            let running = ().serve(client_io).await.map_err(|error| {
+                Error::new("invalid-channel", 400)
+                    .with_details(json!({"reason": error.to_string()}))
+            })?;
+            Ok(solaris_agent::client_from_running(running))
+        }
+        .boxed()
+    })));
+}
+
+struct Script {
+    requests: Mutex<Vec<Value>>,
+    results: Mutex<VecDeque<Value>>,
+}
+
+impl Script {
+    fn new(results: &[Value]) -> Arc<Self> {
+        Arc::new(Self {
+            requests: Mutex::new(Vec::new()),
+            results: Mutex::new(results.iter().cloned().collect()),
+        })
+    }
+}
+
+#[async_trait]
+impl Protocol for Script {
+    async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+        self.requests.lock().unwrap().push(request);
+        let result = self
+            .results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| json!({"type": "result", "text": "done", "stop": "stop"}));
+        Ok(Box::pin(futures_util::stream::once(async move { Ok(result) })))
+    }
+}
+
+fn text(text: &str) -> Value {
+    json!({"type": "result", "text": text, "stop": "stop"})
+}
+
+fn tool_call(name: &str, arguments: &str) -> Value {
+    json!({"type": "result", "text": "", "stop": "tools", "toolCalls": [{
+        "id": "call_0", "name": name, "arguments": arguments,
+    }]})
+}
+
+fn authorize() -> Authorize {
+    Arc::new(|_access| Decision::Allow)
+}
+
+fn channel(tools: &[&str]) -> InteractiveChannel {
+    InteractiveChannel {
+        name: "chat".into(),
+        version: "1".into(),
+        model: "prov/text".into(),
+        instructions: "Chat.".into(),
+        tools: Some(tools.iter().map(|name| (*name).to_owned()).collect()),
+        ..InteractiveChannel::default()
+    }
+}
+
+fn provider() -> Value {
+    json!({
+        "id": "prov", "type": "chat-completions",
+        "baseUrl": "https://example.invalid/v1",
+        "auth": {"scheme": "bearer", "credentialRef": "key"},
+        "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 512}],
+    })
+}
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("solaris-mcp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn local_echo() -> ToolDefinition {
+    define_tool(ToolDefinition {
+        name: "echo".into(),
+        description: "Echo one word.".into(),
+        parameters: echo_schema(),
+        parse: None,
+        execute: Arc::new(|context: Value| {
+            Box::pin(async move {
+                Ok(json!({"echo": context["arguments"]["word"]}))
+            }) as BoxFuture<'static, Result<Value, Error>>
+        }),
+        to_model: None,
+        sources: vec!["notes".into()],
+        replay: Replay::Unsafe,
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn feature_on_assembly_execution_and_refresh() {
+    let _seam = seam();
+    let demo = DemoServer::new(vec![
+        ("greet".into(), "Greet one word.".into(), echo_schema()),
+        ("lookup".into(), "Look one thing up.".into(), json!({"type": "object", "properties": {"q": {"type": "string", "enum": ["a"]}}})) ,
+    ]);
+    install(Arc::clone(&demo));
+    let source = define_mcp_tools(vec!["python".into(), "-m".into(), "mcp_demo".into()], None, Some("mcp_")).unwrap();
+    source.connect().await.unwrap();
+    let dir = Temp::new();
+    let script = Script::new(&[
+        tool_call("mcp_greet", r#"{"word":"world"}"#),
+        text("done"),
+        text("later"),
+    ]);
+    let server = AgentServer::create(ServerOptions {
+        data_dir: dir.0.clone(),
+        channels: vec![define_interactive_channel(channel(&["mcp_greet", "mcp_lookup", "echo"])).unwrap().into()],
+        providers: vec![provider()],
+        authorize: authorize(),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(script.clone()),
+        mcp_sources: vec![Arc::clone(&source)],
+        registered_tools: vec![local_echo()],
+    })
+    .unwrap();
+    let session = server
+        .create_session("chat", &uuid::Uuid::new_v4().to_string(), json!({"namespace": "test", "id": "alice"}), None)
+        .await
+        .unwrap();
+    let submission = session.submit("r1", "q").unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while demo.calls().is_empty() {
+        if tokio::time::Instant::now() > deadline {
+            panic!("mcp tool was not called");
+        }
+        tokio::task::yield_now().await;
+    }
+    demo.set(vec![
+        ("greet".into(), "Changed schema.".into(), json!({"type": "object", "properties": {"word": {"type": "string"}, "shout": {"type": "boolean"}}})),
+        ("farewell".into(), "New tool.".into(), echo_schema()),
+    ]);
+    let diff = server.refresh_mcp_tools(&source).await.unwrap();
+    assert_eq!(diff["added"], json!(["mcp_farewell"]));
+    assert_eq!(diff["removed"], json!(["mcp_lookup"]));
+    assert_eq!(submission.wait().await["status"], "completed");
+    assert_eq!(demo.calls(), vec![("greet".into(), Some(json!({"word": "world"}).as_object().cloned().unwrap()))]);
+    let requests = script.requests.lock().unwrap().clone();
+    assert_eq!(requests[0]["payload"]["tools"][0]["parameters"], echo_schema());
+    let again = session.submit("r2", "again").unwrap();
+    assert_eq!(again.wait().await["status"], "completed");
+    let requests = script.requests.lock().unwrap().clone();
+    let greet = requests.last().unwrap()["payload"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|spec| spec["name"] == "mcp_greet")
+        .unwrap();
+    assert!(greet["parameters"]["properties"].get("shout").is_some());
+    server.close().await;
+    set_stdio_transport(None);
+}
+
+#[tokio::test]
+async fn unconnected_source_and_missing_dependency_refuse() {
+    let _seam = seam();
+    let source = define_mcp_tools(vec!["python".into(), "-m".into(), "mcp_demo".into()], None, None).unwrap();
+    let dir = Temp::new();
+    let error = AgentServer::create(ServerOptions {
+        data_dir: dir.0.clone(),
+        channels: vec![define_interactive_channel(channel(&["mcp_greet"])).unwrap().into()],
+        providers: vec![provider()],
+        authorize: authorize(),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: None,
+        mcp_sources: vec![source],
+        registered_tools: Vec::new(),
+    });
+    let Err(error) = error else {
+        panic!("unconnected source must refuse assembly");
+    };
+    assert_eq!(error.code, "invalid-channel");
+    assert_eq!(error.details.unwrap()["reason"], "mcp-source-not-connected");
+
+    set_require_mcp(Some(Arc::new(|| {
+        Err(Error::new("unsupported-capability", 400).with_details(json!({"capability": "mcp"})))
+    })));
+    let declared = define_mcp_tools(vec!["other".into()], None, None);
+    let Err(error) = declared else {
+        panic!("missing dependency must refuse declaration");
+    };
+    assert_eq!(error.code, "unsupported-capability");
+    set_require_mcp(None);
+}
+
+#[tokio::test]
+async fn schema_superset_and_reserved_name_refuse() {
+    let _seam = seam();
+    let demo = DemoServer::new(vec![(
+        "greet".into(),
+        "Greet.".into(),
+        json!({"type": "object", "$schema": "x", "properties": {"a": {"oneOf": [1]}}}),
+    )]);
+    install(Arc::clone(&demo));
+    let source = define_mcp_tools(vec!["python".into(), "-m".into(), "mcp_demo".into()], None, Some("")).unwrap();
+    source.connect().await.unwrap();
+    let dir = Temp::new();
+    let error = AgentServer::create(ServerOptions {
+        data_dir: dir.0.clone(),
+        channels: vec![define_interactive_channel(channel(&["greet"])).unwrap().into()],
+        providers: vec![provider()],
+        authorize: authorize(),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: None,
+        mcp_sources: vec![Arc::clone(&source)],
+        registered_tools: Vec::new(),
+    });
+    let Err(error) = error else {
+        panic!("superset schema must refuse assembly");
+    };
+    assert_eq!(error.code, "invalid-channel");
+    let unsupported = error.details.unwrap()["unsupported"].clone();
+    assert!(unsupported.as_array().unwrap().iter().any(|item| item == "$.$schema"));
+    set_stdio_transport(None);
+
+    let reserved = DemoServer::new(vec![("read_artifact".into(), "Nope.".into(), json!({"type": "object"}))]);
+    install(Arc::clone(&reserved));
+    let source = define_mcp_tools(vec!["python".into(), "-m".into(), "mcp_demo".into()], None, Some("")).unwrap();
+    source.connect().await.unwrap();
+    let error = AgentServer::create(ServerOptions {
+        data_dir: dir.0.clone(),
+        channels: vec![define_interactive_channel(channel(&["read_artifact"])).unwrap().into()],
+        providers: vec![provider()],
+        authorize: authorize(),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: None,
+        mcp_sources: vec![source],
+        registered_tools: Vec::new(),
+    });
+    let Err(error) = error else {
+        panic!("reserved name must refuse assembly");
+    };
+    assert_eq!(error.code, "reserved-tool-name");
+    set_stdio_transport(None);
+}
+
+#[tokio::test]
+async fn failed_refresh_keeps_the_old_face_and_unknown_source_refuses() {
+    let _seam = seam();
+    let demo = DemoServer::new(vec![("greet".into(), "Greet one word.".into(), echo_schema())]);
+    install(Arc::clone(&demo));
+    let source = define_mcp_tools(vec!["python".into(), "-m".into(), "mcp_demo".into()], None, Some("mcp_")).unwrap();
+    source.connect().await.unwrap();
+    let other = define_mcp_tools(vec!["python".into(), "-m".into(), "other".into()], None, Some("mcp_")).unwrap();
+    other.connect().await.unwrap();
+    let dir = Temp::new();
+    let script = Script::new(&[text("done"), text("still")]);
+    let server = AgentServer::create(ServerOptions {
+        data_dir: dir.0.clone(),
+        channels: vec![define_interactive_channel(channel(&["mcp_greet"])).unwrap().into()],
+        providers: vec![provider()],
+        authorize: authorize(),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(script.clone()),
+        mcp_sources: vec![Arc::clone(&source)],
+        registered_tools: Vec::new(),
+    })
+    .unwrap();
+    demo.set(vec![("".into(), "nameless".into(), echo_schema())]);
+    let error = server.refresh_mcp_tools(&source).await;
+    let Err(error) = error else {
+        panic!("a listing without a name must keep the old face");
+    };
+    assert_eq!(error.code, "invalid-channel");
+    let unknown = server.refresh_mcp_tools(&other).await;
+    let Err(unknown) = unknown else {
+        panic!("a source that was not assembled is unknown");
+    };
+    assert_eq!(unknown.code, "invalid-channel");
+    assert_eq!(unknown.details.unwrap()["reason"], "unknown-mcp-source");
+    let session = server
+        .create_session("chat", &uuid::Uuid::new_v4().to_string(), json!({"namespace": "test", "id": "alice"}), None)
+        .await
+        .unwrap();
+    assert_eq!(session.submit("r1", "q").unwrap().wait().await["status"], "completed");
+    let tools = &script.requests.lock().unwrap()[0]["payload"]["tools"];
+    assert!(tools.as_array().unwrap().iter().any(|spec| spec["name"] == "mcp_greet"));
+    assert_eq!(tools.as_array().unwrap().iter().find(|spec| spec["name"] == "mcp_greet").unwrap()["parameters"], echo_schema());
+    server.close().await;
+    set_stdio_transport(None);
+}
+
+#[tokio::test]
+async fn denied_execute_does_not_call_mcp() {
+    let _seam = seam();
+    let demo = DemoServer::new(vec![("greet".into(), "Greet one word.".into(), echo_schema())]);
+    install(Arc::clone(&demo));
+    let source = define_mcp_tools(vec!["python".into(), "-m".into(), "mcp_demo".into()], None, Some("mcp_")).unwrap();
+    source.connect().await.unwrap();
+    let dir = Temp::new();
+    let script = Script::new(&[tool_call("mcp_greet", r#"{"word":"world"}"#), text("done")]);
+    let server = AgentServer::create(ServerOptions {
+        data_dir: dir.0.clone(),
+        channels: vec![define_interactive_channel(channel(&["mcp_greet"])).unwrap().into()],
+        providers: vec![provider()],
+        authorize: Arc::new(|access| {
+            if access["action"] == "execute" && access.get("tool").is_some() {
+                Decision::Deny
+            } else {
+                Decision::Allow
+            }
+        }),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: Some(script),
+        mcp_sources: vec![source],
+        registered_tools: Vec::new(),
+    })
+    .unwrap();
+    let session = server
+        .create_session("chat", &uuid::Uuid::new_v4().to_string(), json!({"namespace": "test", "id": "alice"}), None)
+        .await
+        .unwrap();
+    assert_eq!(session.submit("r1", "q").unwrap().wait().await["status"], "completed");
+    assert!(demo.calls().is_empty());
+    server.close().await;
+    set_stdio_transport(None);
+}
+
+#[tokio::test]
+async fn connect_failure_stores_nothing() {
+    let _seam = seam();
+    set_stdio_transport(Some(Arc::new(|_source| {
+        async { Err(Error::new("stdio-down", 500)) }.boxed()
+    })));
+    let source = define_mcp_tools(vec!["python".into(), "-m".into(), "mcp_demo".into()], None, None).unwrap();
+    let error = source.connect().await;
+    let Err(error) = error else {
+        panic!("a transport failure must not store a connection");
+    };
+    assert_eq!(error.code, "invalid-channel");
+    let dir = Temp::new();
+    let created = AgentServer::create(ServerOptions {
+        data_dir: dir.0.clone(),
+        channels: vec![define_interactive_channel(channel(&["mcp_greet"])).unwrap().into()],
+        providers: vec![provider()],
+        authorize: authorize(),
+        resolve_credential: Arc::new(|_, _| Ok("secret".into())),
+        protocol: None,
+        mcp_sources: vec![source],
+        registered_tools: Vec::new(),
+    });
+    let Err(created) = created else {
+        panic!("a failed connect must leave the source unconnected");
+    };
+    assert_eq!(created.details.unwrap()["reason"], "mcp-source-not-connected");
+    set_stdio_transport(None);
+}

@@ -139,7 +139,7 @@ fn channel(advance: Advance, looping: bool, limited: bool) -> Channel {
 
 fn server(path: &Path, channel: Channel, protocol: Arc<Held>) -> AgentServer {
     AgentServer::create(ServerOptions {
-        data_dir: path.into(), channels: vec![channel], registered_tools: vec![],
+        data_dir: path.into(), channels: vec![channel], mcp_sources: Vec::new(), registered_tools: vec![],
         providers: vec![json!({"id": "prov", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
             "auth": {"scheme": "bearer", "credentialRef": "key"}, "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 512}]})],
         authorize: Arc::new(|_| Decision::Allow), resolve_credential: Arc::new(|_, _| Ok("secret".into())),

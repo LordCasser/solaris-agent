@@ -240,7 +240,7 @@ fn server(
     executable: bool,
 ) -> AgentServer {
     AgentServer::create(ServerOptions { data_dir:path.into(),channels:vec![channel],
-        registered_tools:if executable { vec![fetch()] } else { vec![] },
+        mcp_sources: Vec::new(), registered_tools:if executable { vec![fetch()] } else { vec![] },
         providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
             "auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":1000000,"maxOutputTokens":512}]})],
         authorize:policy.authorize(),resolve_credential:Arc::new(|_,_|Ok("secret".into())),protocol:Some(script.clone()),
@@ -1500,7 +1500,7 @@ async fn ask_of_adopted_summary_rechecks_original_compacted_material_and_cold_sn
     let declaration = chat(true, true);
     let make_server = || {
         AgentServer::create(ServerOptions {
-        data_dir:directory.path().into(),channels:vec![declaration.clone()],registered_tools:vec![definition.clone()],
+        data_dir:directory.path().into(),channels:vec![declaration.clone()],mcp_sources: Vec::new(), registered_tools:vec![definition.clone()],
         providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
             "auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":8000,"maxOutputTokens":512}]})],
         authorize:policy.authorize(),resolve_credential:Arc::new(|_,_|Ok("secret".into())),protocol:Some(protocol.clone()),

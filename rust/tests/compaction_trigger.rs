@@ -265,7 +265,7 @@ fn server(
         data_dir: path.to_path_buf(),
         channels: vec![channel],
         providers: vec![provider(window)],
-        registered_tools: vec![tool(executed)],
+        mcp_sources: Vec::new(), registered_tools: vec![tool(executed)],
         authorize,
         resolve_credential: Arc::new(|_, _| Ok("secret".into())),
         protocol: Some(protocol),

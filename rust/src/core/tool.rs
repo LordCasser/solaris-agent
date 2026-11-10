@@ -13,7 +13,7 @@ mod batch;
 pub(crate) mod dispatch;
 mod end;
 pub(crate) mod evidence;
-mod mcp;
+pub mod mcp;
 mod parallel;
 pub(crate) mod projection;
 mod read_artifact;
@@ -25,4 +25,6 @@ pub(crate) use end::{FEEDBACK, OBLIGATION, default_parameters};
 pub(crate) use evidence::artifacts_dir;
 pub(crate) use projection::value as evidence_value;
 pub(crate) use receipt::{close_late_result, close_stranded_closures, stage_open_closures};
-pub(crate) use registry::{Registry, build_registry, channel_tools, request_specs};
+pub(crate) use registry::{
+    Registry, build_registry, channel_tools, request_specs, resolved_tools,
+};

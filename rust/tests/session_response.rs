@@ -318,7 +318,7 @@ impl Fixture {
         let credentials = self.policy.clone();
         AgentServer::create(ServerOptions { data_dir:self.dir.path().into(),channels:vec![channel(self.kind,executable,&self.policy)],
             providers:vec![json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"text","contextTokens":window,"maxOutputTokens":200}]})],
-            registered_tools:if executable {vec![ToolDefinition {name:"fetch".into(),description:"Read".into(),parameters:json!({"type":"object"}),parse:Some(Arc::new(|args|{let mut args=args.clone();args["normalized"]=json!(true);Ok(args)})),execute:Arc::new(move |_|{executions.executions.fetch_add(1,Ordering::SeqCst);Box::pin(async{Ok(json!("x".repeat(6000)))})}),to_model:Some(Arc::new(|v|Ok(v.as_str().unwrap().into()))),sources:vec!["original-notes".into()],replay:Replay::Safe}]} else {vec![]},
+            mcp_sources: Vec::new(), registered_tools:if executable {vec![ToolDefinition {name:"fetch".into(),description:"Read".into(),parameters:json!({"type":"object"}),parse:Some(Arc::new(|args|{let mut args=args.clone();args["normalized"]=json!(true);Ok(args)})),execute:Arc::new(move |_|{executions.executions.fetch_add(1,Ordering::SeqCst);Box::pin(async{Ok(json!("x".repeat(6000)))})}),to_model:Some(Arc::new(|v|Ok(v.as_str().unwrap().into()))),sources:vec!["original-notes".into()],replay:Replay::Safe}]} else {vec![]},
             authorize:self.policy.auth(),resolve_credential:Arc::new(move|_,_|{credentials.credentials.fetch_add(1,Ordering::SeqCst);Ok("secret".into())}),protocol:Some(self.script.clone()) }).unwrap()
     }
     async fn open(&self, server: &AgentServer) -> Arc<Session> {
@@ -634,7 +634,7 @@ async fn cold_read_survives_removal_of_original_tools_and_model_catalog_entry() 
     if let Channel::Interactive(config) = &mut current {
         config.model = "new/current".into();
     }
-    let server=AgentServer::create(ServerOptions {data_dir:f.dir.path().into(),channels:vec![current],providers:vec![json!({"id":"new","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"current","contextTokens":20000,"maxOutputTokens":200}]})],registered_tools:vec![],authorize:f.policy.auth(),resolve_credential:Arc::new(move|_,_|{credentials.credentials.fetch_add(1,Ordering::SeqCst);panic!("cold read credentials")}),protocol:Some(f.script.clone())}).unwrap();
+    let server=AgentServer::create(ServerOptions {data_dir:f.dir.path().into(),channels:vec![current],providers:vec![json!({"id":"new","type":"chat-completions","baseUrl":"https://example.invalid/v1","auth":{"scheme":"bearer","credentialRef":"key"},"models":[{"id":"current","contextTokens":20000,"maxOutputTokens":200}]})],mcp_sources: Vec::new(), registered_tools:vec![],authorize:f.policy.auth(),resolve_credential:Arc::new(move|_,_|{credentials.credentials.fetch_add(1,Ordering::SeqCst);panic!("cold read credentials")}),protocol:Some(f.script.clone())}).unwrap();
     let cold = f.open(&server).await;
     let before = f.bytes();
     let counts = f.counters();

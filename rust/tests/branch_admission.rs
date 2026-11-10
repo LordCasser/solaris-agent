@@ -51,7 +51,7 @@ fn server(path: &Path, channels: Vec<Channel>, protocol: Arc<Script>) -> AgentSe
     AgentServer::create(ServerOptions {
         data_dir: path.to_path_buf(),
         channels,
-        registered_tools: Vec::new(),
+        mcp_sources: Vec::new(), registered_tools: Vec::new(),
         providers: vec![json!({"id": "prov", "type": "chat-completions", "baseUrl": "https://example.invalid/v1",
             "auth": {"scheme": "bearer", "credentialRef": "key"}, "models": [{"id": "text", "contextTokens": 8192, "maxOutputTokens": 512}]})],
         authorize: Arc::new(|_| Decision::Allow),
