@@ -10,9 +10,12 @@ after its last host callback and before its own send (design-f12 B4), so a
 basis revoked in that window costs zero provider calls. Pure block projection
 lives in core/context. Interrupted-summary recovery is separate.
 
-No declaration carries a headroom or a retained-tail budget yet, so `H` stays 0
-and a quarter of `B` is kept as recent verbatim history; `core/context/
-compaction.py` owns the rest of the arithmetic.
+A conversation answer has one compaction opportunity. Local `P >= B` and an
+endpoint `context-overflow` both spend it here; a request already marked
+`compactionAttempted` is not summarized again. No declaration carries a
+headroom or a retained-tail budget yet, so `H` stays 0 and a quarter of `B`
+is kept as recent verbatim history; `core/context/compaction.py` owns the
+rest of the arithmetic.
 """
 
 import asyncio
@@ -33,26 +36,34 @@ from ...util.time import expired, now
 from ..tool.dispatch import check_execution
 from .generation import started_at
 
-COMPACT_ORIGINS = ("interactive-turn", "investigation", "loop-round")
+COMPACT_ORIGINS = frozenset({
+    "interactive-turn", "investigation", "loop-round",
+    "child-interactive", "child-workflow", "child-loop",
+})
 SUMMARY_ATTEMPTS = 2
 RETAIN_DIVISOR = 4
 
 
 async def compact_before_dispatch(carrier, source, entry, record, frozen,
-                                  secret, history):
+                                  secret, history, *, overflow=False):
     """Spend this frozen request's one compaction before it is dispatched.
 
     Returns the pair to dispatch: the frozen one unchanged when the input
     already fits, this position may not compact, no closed range exists, or a
     step of the summary path dropped the candidate; the adopted replacement
     when the range was summarized and the re-estimated request still fits.
+    `overflow` is the same opportunity after the endpoint reported
+    `context-overflow`: the local estimate may still fit, but a position that
+    already carries `compactionAttempted` is not summarized again.
     """
     request_ref, request = frozen
     check_execution(carrier)
     budget = _budget(entry, request)
-    if budget is None or fits(estimate_input_tokens(request), budget):
+    locally_over = (budget is not None
+                    and not fits(estimate_input_tokens(request), budget))
+    if not locally_over and not overflow:
         return frozen
-    if not _compressible(request):
+    if budget is None or not _compressible(request):
         return frozen
     messages = history.original
     previous = history.compaction
@@ -116,13 +127,15 @@ def _budget(entry, request):
 def _compressible(request) -> bool:
     """Whether this preparation position may compact at all.
 
-    Only a conversation round compacts: a generation or direct workflow
-    request has no compressible history, and a position whose
-    `compactionAttempted` marker is already committed never compacts twice.
-    The gate reads the execution origin, not the sampling role: the rounds
-    that own closed history are exactly these three origins.
+    Only a conversation answer compacts: a generation or direct workflow
+    request has no compressible history, and a summary must not summarize
+    itself. Delegated children use the same entry as the main turn and
+    investigations. A position whose `compactionAttempted` marker is already
+    committed never compacts twice.
     """
-    if request["origin"] not in COMPACT_ORIGINS:
+    if request.get("purpose") != "answer":
+        return False
+    if request.get("origin") not in COMPACT_ORIGINS:
         return False
     return not request.get("compactionAttempted")
 

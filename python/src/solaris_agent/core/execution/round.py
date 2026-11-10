@@ -53,27 +53,60 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         request_ref, request = await compact_before_dispatch(
             carrier, source, entry, record, (request_ref, request), secret,
             history)
-        if exceeds_context(request, entry):
-            fail("context-budget")
-            return False
-        check_execution(carrier)
-        # Dispatch-window recheck: every host callback after the frozen
-        # History's round-start authorization (execute checks, credential
-        # resolution, compaction) may re-enter the business and revoke a
-        # source's current read right. The same frozen history is rechecked
-        # once through the compaction adoption mechanism, so a revoked basis
-        # fails with zero provider calls and an unconfirmed decision keeps
-        # the blocked mapping; stop, deadline and close keep their prior
-        # order ahead of this check.
-        history.recheck()
-        attempt = register_attempt(carrier, record, request_ref)
-        if attempt is None:
-            return False
-        result = await run_attempt(
-            carrier.protocol, carrier.provider, request, secret,
-            record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
-            observation=carrier.observe_attempt(
-                record["requestId"], request_ref, attempt["number"]))
+        while True:
+            if exceeds_context(request, entry):
+                fail("context-budget")
+                return False
+            check_execution(carrier)
+            # Dispatch-window recheck: every host callback after the frozen
+            # History's round-start authorization (execute checks, credential
+            # resolution, compaction) may re-enter the business and revoke a
+            # source's current read right. The same frozen history is rechecked
+            # once through the compaction adoption mechanism, so a revoked basis
+            # fails with zero provider calls and an unconfirmed decision keeps
+            # the blocked mapping; stop, deadline and close keep their prior
+            # order ahead of this check. The post-overflow replacement send
+            # repeats this window; it is a new dispatch, not a second refusal
+            # of the same callback.
+            history.recheck()
+            attempt = register_attempt(carrier, record, request_ref)
+            if attempt is None:
+                return False
+            try:
+                result = await run_attempt(
+                    carrier.protocol, carrier.provider, request, secret,
+                    record.get("deadlineAt"),
+                    qualify=getattr(carrier, "qualify", None),
+                    observation=carrier.observe_attempt(
+                        record["requestId"], request_ref, attempt["number"]))
+            except ModelError as error:
+                if not carrier.record_attempt(
+                        record["requestId"], request_ref,
+                        failed_attempt(error.code, started_at(attempt), error)):
+                    return False
+                # Local budget and this overflow share the one opportunity.
+                # The failed attempt keeps the provider code; the input ends
+                # as context-budget when that opportunity is already spent or
+                # cannot be adopted. The same payload is not sent again.
+                if (error.code != "context-overflow"
+                        or request.get("compactionAttempted")):
+                    fail("context-budget" if error.code == "context-overflow"
+                         else error.code)
+                    return False
+                recovered_ref, recovered = await compact_before_dispatch(
+                    carrier, source, entry, record, (request_ref, request),
+                    secret, history, overflow=True)
+                if (recovered_ref == request_ref
+                        or not recovered.get("compactionAttempted")):
+                    session = getattr(carrier, "session", carrier)
+                    if session.input_settled(record["requestId"]):
+                        return False
+                    fail("context-budget")
+                    return False
+                request_ref, request = recovered_ref, recovered
+                attempt = None
+                continue
+            break
         adopted = carrier.record_attempt(
             record["requestId"], request_ref,
             succeeded_attempt(result, started_at(attempt)))

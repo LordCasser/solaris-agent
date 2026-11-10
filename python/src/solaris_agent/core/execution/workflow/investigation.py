@@ -225,11 +225,14 @@ async def drive(session, submission, record, carrier, revoke) -> dict:
 
 
 def take_model_call(carrier) -> None:
-    """Charge persisted answer attempts against this investigation's ceiling.
+    """Charge persisted answer and summary attempts against this ceiling.
 
     The original submission and scoped conversation key retain spend across
-    recovery turns, including pending and stop-unknown attempts. The shared
-    snapshot reader resolves attempt identities and mixed journal key forms.
+    recovery turns, including pending and stop-unknown attempts. A summary
+    sampled for this conversation spends the same ceiling; ask, child and
+    other conversations do not. This is the existing per-conversation limit,
+    not an input-tree quota. The shared snapshot reader resolves attempt
+    identities and mixed journal key forms.
     """
     ceiling = carrier.channel.limits.get("maxModelCalls")
     if ceiling is None:
@@ -242,7 +245,7 @@ def take_model_call(carrier) -> None:
     for ref, request in snapshot.requests(records).items():
         owner = request.get("owner", {})
         if (request.get("origin") in ("investigation", "loop-round")
-                and request.get("purpose") == "answer"
+                and request.get("purpose") in ("answer", "summary")
                 and owner.get("submissionId") == submission_id
                 and owner.get("conversationKey") == carrier.record_key
                 and owner.get("turnId") in turns):
