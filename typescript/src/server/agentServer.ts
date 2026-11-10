@@ -616,9 +616,11 @@ export class AgentServer {
       delegation target re-resolves as its declared names ∩ the new registry.
       The candidate registry and bindings validate before anything is swapped.
       A failure keeps the old face, closes the new connection and throws.
-      The previous connection closes only after the swap. A turn already
-      driving keeps the face it captured at its start; the next turn of a
-      live session reads the new face. Returns the sorted name diff. */
+      The previous connection closes only after the swap, and only after
+      `drain` reports that its in-flight `callTool` calls have finished, so
+      closing it does not cut off a frozen request already executing there.
+      A turn already driving keeps the face it captured at its start; the
+      next turn of a live session reads the new face. Returns the sorted name diff. */
   async refreshMcpTools(source: McpToolSource): Promise<{ added: string[]; removed: string[] }> {
     if (this.closed) throw new ServiceError('server-closed', 503);
     if (!(source instanceof McpToolSource)) throw new ServiceError('invalid-tool');
@@ -644,6 +646,7 @@ export class AgentServer {
     this.mcp.set(source, { connection, face });
     source.store(connection);
     this.refreshSessions();
+    await current.connection.drain();
     await current.connection.close();
     const oldNames = new Set(current.face.map(tool => tool.name));
     const newNames = new Set(face.map(tool => tool.name));

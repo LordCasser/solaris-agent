@@ -32,22 +32,49 @@ export type McpClient = {
   callTool(params: { name: string; arguments?: Record<string, unknown> }): Promise<unknown>;
 };
 
-/** One live MCP client session and the tool list it answered with. */
+/** One live MCP client session and the tool list it answered with.
+
+    `callTool` on `client` is counted while it is inside this connection.
+    `drain` waits for that count to reach zero. `close` does not wait: it
+    still closes the underlying client immediately, and that close rejects
+    any response the client has not received yet. */
 export class McpConnection {
   readonly source: McpDeclaredSource;
   readonly serverId: string;
   readonly client: McpClient;
   tools: McpToolListing[];
   private closed = false;
+  private inflight = 0;
+  private readonly idle: Array<() => void> = [];
 
   constructor(source: McpDeclaredSource, serverId: string, client: McpClient, tools: McpToolListing[]) {
     this.source = source;
     this.serverId = serverId;
-    this.client = client;
     this.tools = tools;
+    this.client = {
+      close: () => client.close(),
+      listTools: params => client.listTools(params),
+      callTool: params => this.trackCall(client, params),
+    };
   }
 
-  /** Close the client session. A second call, including after a failed open, is a no-op. */
+  /** Wait until every `callTool` that has entered this connection has left.
+
+      A call that throws still leaves. This does not close the client or
+      cancel work. The check and the wait registration run in one turn, so
+      a call that finishes between them cannot leave `drain` waiting. */
+  async drain(): Promise<void> {
+    while (this.inflight > 0) {
+      await new Promise<void>(resolve => {
+        this.idle.push(resolve);
+      });
+    }
+  }
+
+  /** Close the client session. A second call, including after a failed open, is a no-op.
+
+      This does not drain. An in-flight `callTool` is still subject to the
+      client close, which rejects a response that has not arrived. */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -55,6 +82,20 @@ export class McpConnection {
       await this.client.close();
     } catch {
       // The process or pipe may already be gone; the session is still closed.
+    }
+  }
+
+  /** Count one `callTool` until it settles, then wake a `drain` that reached zero. */
+  private async trackCall(client: McpClient, params: { name: string; arguments?: Record<string, unknown> }): Promise<unknown> {
+    this.inflight += 1;
+    try {
+      return await client.callTool(params);
+    } finally {
+      this.inflight -= 1;
+      if (this.inflight === 0) {
+        const waiting = this.idle.splice(0);
+        for (const resolve of waiting) resolve();
+      }
     }
   }
 }

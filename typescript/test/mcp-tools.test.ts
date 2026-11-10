@@ -19,7 +19,7 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { createAgentServer, defineInteractiveChannel, defineMcpTools, defineTool, ServiceError } from '../src/index.js';
 import type { McpToolSource } from '../src/index.js';
 import { mcpRuntime } from '../src/core/tool/mcp.js';
-import type { McpDeclaredSource } from '../src/core/tool/mcp.js';
+import type { McpConnection, McpDeclaredSource } from '../src/core/tool/mcp.js';
 import type { ModelEvent, ModelRequest, ModelToolCall, ProviderProtocol } from '../src/llm/types.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 import type { Session } from '../src/session/session.js';
@@ -37,6 +37,8 @@ class McpServer {
     greet: { description: 'Greet one word.', schema: structuredClone(ECHO_SCHEMA) },
   };
   calls: { name: string; arguments: unknown }[] = [];
+  /** When set, an accepted tools/call waits here after it is recorded. */
+  hold: Promise<void> | null = null;
   callResult: (name: string, args: unknown) => string = (_name, args) => {
     const word = isRecord(args) ? args.word : undefined;
     return `hello ${typeof word === 'string' ? word : ''}`;
@@ -56,10 +58,11 @@ class McpServer {
         })),
       };
     });
-    server.setRequestHandler(CallToolRequestSchema, request => {
+    server.setRequestHandler(CallToolRequestSchema, async request => {
       const name = request.params.name;
       const args = request.params.arguments ?? {};
       this.calls.push({ name, arguments: args });
+      if (this.hold !== null) await this.hold;
       const text = this.callResult(name, args);
       if (text.startsWith('image:')) {
         return { content: [{ type: 'image' as const, data: 'Zm9v', mimeType: 'image/png' }] };
@@ -212,6 +215,30 @@ function toolSpec(request: Record<string, unknown>, name: string): Record<string
   const spec = tools.find(item => isRecord(item) && item.name === name);
   assert.ok(isRecord(spec));
   return spec;
+}
+
+async function waitForMcpCall(server: McpServer): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    if (server.calls.length > 0) return;
+    if (Date.now() > deadline) throw new Error('timed out waiting for an mcp call');
+    await delay(1);
+  }
+}
+
+async function waitForConnection(source: McpToolSource, previous: McpConnection): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    if (source.connection !== null && source.connection !== previous) return;
+    if (Date.now() > deadline) throw new Error('timed out waiting for the refreshed connection');
+    await delay(1);
+  }
+}
+
+function textOf(result: unknown): string | undefined {
+  if (!isRecord(result) || !Array.isArray(result.content)) return undefined;
+  const first = result.content[0];
+  return isRecord(first) && typeof first.text === 'string' ? first.text : undefined;
 }
 
 async function waitForCall(session: Session, name: string): Promise<void> {
@@ -581,6 +608,100 @@ test('a failed refresh keeps the old face and the old connection', async t => {
   assert.deepEqual([...held.server.registry.keys()].sort(), before);
   assert.equal(source.connection, connection);
   assert.equal(source.connection?.serverId, 'python -m mcp_demo');
+  assert.equal(textOf(await connection?.client.callTool({ name: 'greet', arguments: { word: 'still' } })), 'hello still');
+});
+
+test('refresh drains an in-flight call before closing the old connection', async t => {
+  const mcp = new McpServer();
+  t.after(() => mcp.stop());
+  let release!: () => void;
+  mcp.hold = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  t.after(() => release());
+  const held = hold(t);
+  installTransport(t, memoryFactory(mcp));
+  const source = defineMcpTools({ command: COMMAND });
+  held.source = source;
+  await source.connect();
+  const old = source.connection;
+  assert.ok(old !== null);
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [toolCall('mcp_greet', { word: 'late' })] },
+    { text: 'done' },
+  ]);
+  const dataDir = tempDir(t, 'solaris-mcp-');
+  held.server = createAgentServer({
+    dataDir,
+    channels: [channel(['mcp_greet'], { timeoutMs: 20_000 })],
+    providers: [PROVIDER],
+    mcpSources: [source],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol,
+  });
+  const session = held.server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
+  const submission = session.submit('r1', 'q');
+  await waitForMcpCall(mcp);
+  let settled = false;
+  const refreshing = held.server.refreshMcpTools(source).then(diff => {
+    settled = true;
+    return diff;
+  });
+  await waitForConnection(source, old);
+  await delay(20);
+  assert.equal(settled, false);
+  release();
+  assert.deepEqual(await refreshing, { added: [], removed: [] });
+  const outcome = await (await submission).wait();
+  assert.equal(outcome.status, 'completed');
+  const call = callRecord(session, 'mcp_greet');
+  assert.equal(call.status, 'succeeded');
+  assert.deepEqual(call.evidence, { value: 'hello late' });
+  await assert.rejects(old.client.callTool({ name: 'greet', arguments: { word: 'after' } }));
+});
+
+test('an idle refresh still swaps the face and closes the old connection', async t => {
+  const mcp = new McpServer();
+  t.after(() => mcp.stop());
+  const held = hold(t);
+  installTransport(t, memoryFactory(mcp));
+  const source = defineMcpTools({ command: COMMAND });
+  held.source = source;
+  await source.connect();
+  const old = source.connection;
+  assert.ok(old !== null);
+  mcp.callResult = () => {
+    throw new Error('boom');
+  };
+  await assert.rejects(old.client.callTool({ name: 'greet', arguments: { word: 'x' } }));
+  mcp.callResult = (_name, args) => {
+    const word = isRecord(args) ? args.word : undefined;
+    return `hello ${typeof word === 'string' ? word : ''}`;
+  };
+  let drained = false;
+  const draining = old.drain().then(() => {
+    drained = true;
+  });
+  await Promise.resolve();
+  assert.equal(drained, true);
+  await draining;
+  const dataDir = tempDir(t, 'solaris-mcp-');
+  held.server = createAgentServer({
+    dataDir,
+    channels: [channel(['mcp_greet'])],
+    providers: [PROVIDER],
+    mcpSources: [source],
+    authorize: () => true,
+    resolveCredential: () => 'secret',
+    protocol: new ScriptedProtocol([]),
+  });
+  const diff = await held.server.refreshMcpTools(source);
+  assert.deepEqual(diff, { added: [], removed: [] });
+  assert.equal(held.server.registry.has('mcp_greet'), true);
+  assert.notEqual(source.connection, old);
+  await assert.rejects(old.client.callTool({ name: 'greet', arguments: { word: 'x' } }));
+  assert.equal(textOf(await source.connection?.client.callTool({ name: 'greet', arguments: { word: 'x' } })), 'hello x');
 });
 
 test('refresh without the installed dependency fails closed', async t => {
