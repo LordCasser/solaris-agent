@@ -3,12 +3,14 @@ import { ServiceError } from '../errors/serviceError.js';
 import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits, readSampling } from './configOptions.js';
 import type { Limits, Sampling } from './configOptions.js';
+import { freezeSurface } from './configuration.js';
+import type { ConfigurationDeclaration, ConfigurationSurface } from './configuration.js';
 import { parseDelegation } from './delegation.js';
 import type { Delegation, DelegationInput } from './delegation.js';
 import { splitModel } from './provider.js';
 import { TOOL_NAME } from './tool.js';
 
-const INPUT_KEYS = ['name', 'version', 'model', 'instructions', 'sampling', 'limits', 'tools', 'delegation', 'readOutput'];
+const INPUT_KEYS = ['name', 'version', 'model', 'instructions', 'sampling', 'limits', 'tools', 'delegation', 'readOutput', 'configuration'];
 
 /** Validate one `end` candidate before it becomes the turn's output.
 
@@ -30,6 +32,8 @@ export type InteractiveChannel = {
   tools: readonly string[];
   /** The supervised delegation declaration; absent keeps F4 semantics. */
   delegation?: Delegation;
+  /** The frozen public configuration surface; absent opens nothing. */
+  configuration?: ConfigurationSurface;
   /** The declared check of one `end` candidate; absent accepts any object. */
   readOutput?: EndReadOutput;
 };
@@ -43,6 +47,8 @@ export type InteractiveChannelInput = {
   limits?: Limits;
   tools?: readonly string[];
   delegation?: DelegationInput;
+  /** The public configuration surface this channel opens to callers. */
+  configuration?: ConfigurationDeclaration;
   readOutput?: EndReadOutput;
 };
 
@@ -78,5 +84,7 @@ export function defineInteractiveChannel(input: InteractiveChannelInput): Intera
   };
   if (raw.delegation !== undefined) channel.delegation = parseDelegation(raw.delegation);
   if (raw.readOutput !== undefined) channel.readOutput = raw.readOutput as EndReadOutput;
+  const configuration = freezeSurface(channel, raw.configuration);
+  if (configuration !== undefined) channel.configuration = configuration;
   return channel;
 }

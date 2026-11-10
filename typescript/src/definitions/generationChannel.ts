@@ -3,11 +3,13 @@ import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits, readSampling } from './configOptions.js';
 import type { Limits, Sampling } from './configOptions.js';
+import { freezeSurface } from './configuration.js';
+import type { ConfigurationDeclaration, ConfigurationSurface } from './configuration.js';
 import { splitModel } from './provider.js';
 
 export type { Limits, Sampling };
 
-const INPUT_KEYS = ['name', 'version', 'model', 'instructions', 'sampling', 'limits', 'readOutput'];
+const INPUT_KEYS = ['name', 'version', 'model', 'instructions', 'sampling', 'limits', 'readOutput', 'configuration'];
 
 export type ReadOutput = (text: string, content: string) => unknown;
 
@@ -19,6 +21,8 @@ export type GenerationChannel = {
   instructions: string;
   sampling: Sampling;
   limits: Limits;
+  /** The frozen public configuration surface; absent opens nothing. */
+  configuration?: ConfigurationSurface;
   readOutput?: ReadOutput;
 };
 
@@ -29,6 +33,8 @@ export type GenerationChannelInput = {
   instructions: string;
   sampling?: Sampling;
   limits?: Limits;
+  /** The public configuration surface this channel opens to callers. */
+  configuration?: ConfigurationDeclaration;
   readOutput?: ReadOutput;
 };
 
@@ -53,5 +59,7 @@ export function defineGenerationChannel(input: GenerationChannelInput): Generati
     limits: readLimits(raw.limits, ['timeoutMs']),
   };
   if (raw.readOutput !== undefined) channel.readOutput = raw.readOutput as ReadOutput;
+  const configuration = freezeSurface(channel, raw.configuration);
+  if (configuration !== undefined) channel.configuration = configuration;
   return channel;
 }

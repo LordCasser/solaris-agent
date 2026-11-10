@@ -4,6 +4,8 @@ import { ServiceError } from '../errors/serviceError.js';
 import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits, readSampling } from './configOptions.js';
 import type { Limits, Sampling } from './configOptions.js';
+import { freezeSurface } from './configuration.js';
+import type { ConfigurationDeclaration, ConfigurationSurface } from './configuration.js';
 import { parseDelegation } from './delegation.js';
 import type { Delegation, DelegationInput } from './delegation.js';
 import { splitModel } from './provider.js';
@@ -11,7 +13,7 @@ import type { Provider, ProviderModel } from './provider.js';
 import { TOOL_NAME } from './tool.js';
 import type { ToolDefinition } from './tool.js';
 
-const INPUT_KEYS = ['name', 'version', 'execute', 'initial', 'advance', 'progress', 'readOutput', 'delegation', 'limits'];
+const INPUT_KEYS = ['name', 'version', 'execute', 'initial', 'advance', 'progress', 'readOutput', 'delegation', 'limits', 'configuration'];
 const EXECUTE_KEYS = ['configurations'];
 const CONFIGURATION_KEYS = ['model', 'instructions', 'sampling', 'tools', 'end'];
 
@@ -82,6 +84,8 @@ export type WorkflowChannel = {
   readOutput?: WorkflowReadOutput;
   /** The supervised delegation declaration; absent keeps F6 semantics. */
   delegation?: Delegation;
+  /** The frozen public configuration surface; absent opens nothing. */
+  configuration?: ConfigurationSurface;
 };
 
 export type WorkflowChannelInput = {
@@ -94,6 +98,8 @@ export type WorkflowChannelInput = {
   readOutput?: WorkflowReadOutput;
   delegation?: DelegationInput;
   limits?: Limits;
+  /** The public configuration surface this channel opens to callers. */
+  configuration?: ConfigurationDeclaration;
 };
 
 /** One host-authored configuration: the sampling and tool defaults are omitted. */
@@ -195,5 +201,7 @@ export function defineWorkflowChannel(input: WorkflowChannelInput): WorkflowChan
   if (raw.progress !== undefined) channel.progress = raw.progress as WorkflowProgressProjection;
   if (raw.readOutput !== undefined) channel.readOutput = raw.readOutput as WorkflowReadOutput;
   if (raw.delegation !== undefined) channel.delegation = parseDelegation(raw.delegation);
+  const configuration = freezeSurface(channel, raw.configuration);
+  if (configuration !== undefined) channel.configuration = configuration;
   return channel;
 }

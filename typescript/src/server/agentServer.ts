@@ -811,8 +811,18 @@ function adoptDelegation(delegation: Delegation): Delegation {
   };
 }
 
-/** Copy one channel declaration. Callbacks stay the host's functions. */
+/** Copy one channel declaration. Callbacks stay the host's functions.
+ *
+ * The frozen configuration surface travels as its own copy: a later mutation
+ * of the host's declaration must not retarget an assembled channel. */
 function adoptChannel(channel: Channel): Channel {
+  const adopted = adoptDeclaration(channel);
+  if (channel.configuration !== undefined) adopted.configuration = clone(channel.configuration);
+  return adopted;
+}
+
+/** Copy the kind-specific fields of one channel declaration. */
+function adoptDeclaration(channel: Channel): Channel {
   if (channel.kind === 'generation') return adoptGeneration(channel);
   if (channel.kind === 'interactive') return adoptInteractive(channel);
   if (channel.kind === 'workflow') return adoptWorkflow(channel);

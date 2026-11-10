@@ -6,6 +6,8 @@ import type { ImplementationView, SessionView, SubmissionResult } from '../core/
 import { RESERVED_TOOL_NAMES } from '../definitions/tool.js';
 import type { ToolAccess, ToolDefinition } from '../definitions/tool.js';
 import type { Channel } from '../definitions/channel.js';
+import { acceptExplicit, branchExplicitId, EXPLICIT_KEY, projectValues } from '../definitions/configuration.js';
+import type { ConfigurationOptions, ConfigurationSurface, ConfigurationValues, ConfigurationView } from '../definitions/configuration.js';
 import type { LoopChannel } from '../definitions/loopChannel.js';
 import type { WorkflowBinding, WorkflowChannel } from '../definitions/workflowChannel.js';
 import type { Provider, ProviderModel } from '../definitions/provider.js';
@@ -26,7 +28,7 @@ import { adoptChildren } from '../core/conversation/delegation/child.js';
 import { notify } from '../core/conversation/delegation/waitGraph.js';
 import type { DelegationBinding } from '../definitions/delegation.js';
 import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
-import { isJsonObject, clone } from '../util/json.js';
+import { isJsonObject, clone, sameJson } from '../util/json.js';
 import type { Change, Journal } from '../storage/journal.js';
 import { deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js';
 import { resolveSecret } from './credential.js';
@@ -225,6 +227,12 @@ export type RestoreOptions = Omit<SessionOptions, 'createdAt'>;
 
 /** What one explicit rebind confirms: the snapshot it expects and the deployment it accepts. */
 export type RebindRequest = { expectedHead: unknown; implementationHash: unknown };
+
+/** What one configuration replacement names: the branch its caller read.
+
+    Omission is the only way to say "this session has no branch"; an explicit
+    id on generation or loop is `unsupported-capability`. */
+export type ConfigureOptions = { branchId?: string };
 
 /** Whether the committed current marker still equals the caller's whole snapshot.
 
@@ -536,6 +544,10 @@ export class Session {
     // identity, owner and metadata are one committed fact. An omitted or null
     // metadata keeps the record without the key.
     if (options.metadata !== undefined && options.metadata !== null) sessionRecord.metadata = options.metadata;
+    // The declaration projection and its host defaults freeze here. A channel
+    // that opened nothing writes no field, so a journal that predates it reads
+    // as the empty surface instead of falling back to the current channel.
+    if (channel.configuration !== undefined) sessionRecord.configuration = clone(channel.configuration);
     const init: Change[] = [{ id: 'session', value: sessionRecord }];
     if (channel.kind === 'interactive') init.push(...conversationInit(channel.instructions, createdAt));
     // Born bound: the creation-time binding snapshot commits atomically in
@@ -925,6 +937,210 @@ export class Session {
     return rewindBranch(this, request);
   }
 
+  /** Project the public configuration view: options from the creation snapshot, values from the layer.
+
+      `options` come from the surface frozen into the session record at
+      creation. `values` fill that surface's host defaults over the explicit
+      layer at the current head. A journal written without the surface, and a
+      channel that opened nothing, both return empty options and values. The
+      read checks session metadata `read` and does not append, dispatch or
+      recover. */
+  configuration(): ConfigurationView {
+    this.check('read');
+    return this.configurationView();
+  }
+
+  /** Replace the sparse explicit layer and return the public view.
+
+      The order is fixed: shape (unknown fields, null, duplicate items, types,
+      ranges, undeclared selectors, model/output fit), then the `configure`
+      decision, then the branch, then the current permission of each selected
+      model and skill, then a head recheck in the same synchronous segment as
+      the append. `values` of `{}` clears the layer back to the creation
+      snapshot's host defaults. An identical layer does not append. The
+      session may be busy: this path does not touch inputs, the queue,
+      execution or the binding record. */
+  configure(values: unknown, options: ConfigureOptions = {}): ConfigurationView {
+    const { branchId } = options;
+    const declared = this.configurationSurface();
+    const explicit = acceptExplicit(declared.options, declared.values, values, this.configureModels());
+    this.check('configure');
+    const captured = this.configureBranch(branchId);
+    this.configureMaterial(explicit);
+    this.recheckConfigurationHead(captured);
+    if (sameJson(explicit, this.explicitLayer())) return this.configurationView();
+    const changes: Change[] = [{ id: EXPLICIT_KEY, value: explicit }];
+    if (captured !== null) changes.push({ id: branchExplicitId(captured.branchId), value: explicit });
+    this.appendBusiness(changes);
+    return this.configurationView();
+  }
+
+  /** The creation snapshot, or two empty objects when no surface was stored. */
+  private configurationSurface(): ConfigurationSurface {
+    const record = this.journal.records.get('session');
+    const stored = isJsonObject(record) ? record.configuration : undefined;
+    if (stored === undefined || stored === null) return { options: {}, values: {} };
+    if (!isJsonObject(stored) || !isJsonObject(stored.options) || !isJsonObject(stored.values)) {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    return { options: stored.options as ConfigurationOptions, values: stored.values as ConfigurationValues };
+  }
+
+  /** Project the creation snapshot and the current explicit layer. */
+  private configurationView(): ConfigurationView {
+    const declared = this.configurationSurface();
+    const current = this.journal.records.get(CURRENT_KEY);
+    const branch = isJsonObject(current) && typeof current.branchId === 'string' ? { branchId: current.branchId } : {};
+    return {
+      sessionId: this.sessionId,
+      commitSeq: this.journal.seq,
+      ...branch,
+      options: clone(declared.options),
+      values: projectValues(declared.values, this.explicitLayer()),
+    };
+  }
+
+  /** Catalog entries by `provider/model` for this session's bound positions. */
+  private configureModels(): ReadonlyMap<string, ProviderModel> {
+    const models = new Map<string, ProviderModel>();
+    const absorb = (provider: Provider): void => {
+      for (const entry of provider.models) models.set(`${provider.id}/${entry.id}`, entry);
+    };
+    absorb(this.provider);
+    for (const binding of this.configurations.values()) absorb(binding.provider);
+    for (const binding of this.delegation?.targets.values() ?? []) absorb(binding.provider);
+    return models;
+  }
+
+  /** Require the current branch id when this session has one.
+
+      Generation and loop have no branch: an explicit id is
+      `unsupported-capability`, and omission captures nothing. A current
+      branch requires a non-empty string equal to that branch. */
+  private configureBranch(requested: unknown): { branchId: string; head: string } | null {
+    if (this.channel.kind !== 'interactive' && this.channel.kind !== 'workflow') {
+      if (requested !== undefined) throw new ServiceError('unsupported-capability');
+      return null;
+    }
+    if (typeof requested !== 'string' || requested === '') throw new ServiceError('invalid-branch-id');
+    const current = this.journal.records.get(CURRENT_KEY);
+    if (!isJsonObject(current) || typeof current.branchId !== 'string' || current.branchId === ''
+      || typeof current.head !== 'string' || current.head === '') {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    if (requested !== current.branchId) throw new ServiceError('stale-branch', 409);
+    return { branchId: current.branchId, head: current.head };
+  }
+
+  /** Reject the commit when the head moved during authorization. */
+  private recheckConfigurationHead(captured: { branchId: string; head: string } | null): void {
+    const current = this.journal.records.get(CURRENT_KEY);
+    if (captured === null) {
+      if (current !== undefined && current !== null) throw new ServiceError('stale-branch', 409);
+      return;
+    }
+    if (!isJsonObject(current) || current.branchId !== captured.branchId || current.head !== captured.head) {
+      throw new ServiceError('stale-branch', 409);
+    }
+  }
+
+  /** Check current permission of the models and skills this layer selects.
+
+      Host defaults the caller did not select are not asked. Previously stored
+      selections are not asked either: the replacement is complete. */
+  private configureMaterial(explicit: Record<string, unknown>): void {
+    const seen: string[] = [];
+    const conversations = explicit.conversations;
+    if (isJsonObject(conversations)) {
+      for (const choice of Object.values(conversations)) {
+        const model = isJsonObject(choice) ? choice.model : undefined;
+        if (typeof model === 'string' && !seen.includes(model)) {
+          seen.push(model);
+          this.requireConfigureMaterial({ model });
+        }
+      }
+    }
+    const knowledge = explicit.knowledge;
+    if (Array.isArray(knowledge) && knowledge.length > 0) {
+      this.requireConfigureMaterial({ sources: knowledge.map(item => `skill:${String(item)}`) });
+    }
+  }
+
+  /** One `configure` decision for a selected model or skill list. */
+  private requireConfigureMaterial(material: { model?: string; sources?: readonly string[] }): void {
+    const decision = authorityDecision(this.authorize, { action: 'configure', channel: this.channel.name, sessionId: this.sessionId, principal: this.principal, ...material });
+    if (decision === true) return;
+    if (decision === false) throw new ServiceError('forbidden', 403);
+    throw new ServiceError('authorization-unavailable', 503);
+  }
+
+  /** The sparse layer visible at the current head, or `{}` when absent.
+
+      A branch that has its own record wins: rebind clears that record without
+      a timeline node. A new branch has no record yet and inherits the latest
+      layer whose commit is a node on the head's chain. */
+  private explicitLayer(): Record<string, unknown> {
+    const current = this.journal.records.get(CURRENT_KEY);
+    let layer: unknown;
+    if (isJsonObject(current) && typeof current.branchId === 'string') {
+      const key = branchExplicitId(current.branchId);
+      if (this.journal.records.has(key)) {
+        layer = this.journal.records.get(key);
+      } else {
+        const head = current.head;
+        if (typeof head !== 'string' || head === '') throw new ServiceError('corrupt-session', 503);
+        layer = this.chainedExplicit(current.branchId, head);
+      }
+    } else {
+      layer = this.journal.records.has(EXPLICIT_KEY) ? this.journal.records.get(EXPLICIT_KEY) : {};
+    }
+    if (!isJsonObject(layer)) throw new ServiceError('corrupt-session', 503);
+    return layer;
+  }
+
+  /** The explicit layer carried by the nodes on one head's ancestor chain. */
+  private chainedExplicit(branchId: string, head: string): Record<string, unknown> {
+    const index = checkedTimeline(this.journal.records);
+    const range = visible(index, branchId, head);
+    if (range === null || range.seqs === null) throw new ServiceError('corrupt-session', 503);
+    const found = this.journal.snapshot({ seqs: range.seqs }).get(EXPLICIT_KEY);
+    if (found === undefined) return {};
+    if (!isJsonObject(found)) throw new ServiceError('corrupt-session', 503);
+    return found;
+  }
+
+  /** Copy a sidecar explicit layer into the next timeline batch.
+
+      Configure already commits the layer on its own node. Rebind's clear is
+      not a node; the next business batch carries it so a later fork of that
+      node inherits the clear. Branchless sessions and batches that already
+      write the record are left alone. */
+  private carryExplicitLayer(changes: readonly Change[]): readonly Change[] {
+    if (this.channel.kind !== 'interactive' && this.channel.kind !== 'workflow') return changes;
+    if (changes.some(change => change.id === EXPLICIT_KEY)) return changes;
+    const current = this.journal.records.get(CURRENT_KEY);
+    if (!isJsonObject(current)) return changes;
+    const { branchId, head } = current;
+    if (typeof branchId !== 'string' || typeof head !== 'string') return changes;
+    const key = branchExplicitId(branchId);
+    if (!this.journal.records.has(key)) return changes;
+    const layer = this.journal.records.get(key);
+    if (!isJsonObject(layer)) throw new ServiceError('corrupt-session', 503);
+    if (sameJson(layer, this.chainedExplicit(branchId, head))) return changes;
+    return [...changes, { id: EXPLICIT_KEY, value: clone(layer) }];
+  }
+
+  /** Journal changes that clear a non-empty explicit layer, if any. */
+  private explicitResetChanges(): Change[] {
+    if (Object.keys(this.explicitLayer()).length === 0) return [];
+    const changes: Change[] = [{ id: EXPLICIT_KEY, value: {} }];
+    const current = this.journal.records.get(CURRENT_KEY);
+    if (isJsonObject(current) && typeof current.branchId === 'string') {
+      changes.push({ id: branchExplicitId(current.branchId), value: {} });
+    }
+    return changes;
+  }
+
   /** Persist the completed terminal record and publish the result. */
   completeInput(submission: Submission, record: InputRecord, output: unknown, qualify?: () => void): void {
     this.finishInput(submission, { ...record, status: 'completed', output, completedAt: now() }, false, qualify);
@@ -1310,10 +1526,14 @@ export class Session {
       pending inputs, pending auxiliary deliveries and open children keep
       it busy, `session-busy`/409, never implicitly cancelled). All checks
       and the append share one synchronous segment, so no admission, stop
-      or terminal can interleave. Committing appends the binding snapshot;
-      a session already bound to the deployed hash accepts the same
-      confirmation idempotently without appending. Nothing else changes:
-      no input, no history, no frozen request, no branch head. */
+      or terminal can interleave. Committing appends the binding snapshot
+      when the deployed hash differs, and clears a non-empty explicit
+      configuration layer in that same batch (or alone, when the hash
+      already matches). A session already bound to the deployed hash whose
+      explicit layer is already empty accepts the same confirmation without
+      appending. Nothing else changes: no input, no history, no frozen
+      request, no branch head, and the creation snapshot stays the source of
+      options and host defaults. */
   rebind(request: RebindRequest): void {
     if (this.channel.kind !== 'interactive') throw new ServiceError('unsupported-capability');
     const expected = expectedHead(request.expectedHead);
@@ -1325,17 +1545,26 @@ export class Session {
     if (!currentMatches(current, expected)) throw new ServiceError('stale-branch', 409);
     if (implementationHash !== this.availableHash) throw new ServiceError('implementation-mismatch', 409);
     if (hasOpenWork(openWork(this))) throw new ServiceError('session-busy', 409);
-    if (this.boundHash !== this.availableHash) this.commitRebind();
+    this.commitRebind();
   }
 
-  /** Append the accepted binding snapshot and adopt it as the live bound hash.
+  /** Append the accepted binding snapshot and clear the explicit configuration.
 
       The append bypasses the timeline decorator on purpose: a rebind adds
       no node and must not move the branch head the caller just confirmed.
       The binding record is coordination, not activity, so no watcher sees
-      it; the journal's version history keeps every earlier snapshot. */
+      it; the journal's version history keeps every earlier snapshot. A
+      non-empty explicit layer is cleared in the same batch, which resets the
+      public values to the creation snapshot's host defaults without
+      rewriting that snapshot. When the hash already matches and the layer is
+      already empty, nothing is appended. */
   private commitRebind(): void {
-    this.journal.append([{ id: BINDING_KEY, value: bindingRecord(this.availableHash, now()) }]);
+    const changes = this.explicitResetChanges();
+    if (this.boundHash !== this.availableHash) {
+      changes.unshift({ id: BINDING_KEY, value: bindingRecord(this.availableHash, now()) });
+    }
+    if (changes.length === 0) return;
+    this.journal.append(changes);
     this.boundHash = this.availableHash;
   }
 
@@ -1518,7 +1747,8 @@ export class Session {
       this method returns. */
   appendBusiness(changes: readonly Change[], pointKind?: PointKind): void {
     this.attemptObservations.append(changes, merged => {
-      const batch = decorateTimeline(this.channel.kind, this.journal.records, this.journal.seq + 1, merged, pointKind);
+      const carried = this.carryExplicitLayer(merged);
+      const batch = decorateTimeline(this.channel.kind, this.journal.records, this.journal.seq + 1, carried, pointKind);
       this.commitChanges(batch);
     });
   }

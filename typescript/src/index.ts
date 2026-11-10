@@ -10,6 +10,7 @@ export { WorkflowContext } from './core/execution/workflow/context.js';
 export { ServiceError } from './errors/serviceError.js';
 export { ModelError } from './errors/modelError.js';
 export type { SubmitMode, SubmitOptions } from './session/input.js';
+export type { ConfigurationView } from './definitions/configuration.js';
 export type { ContextBudgetView } from './core/surface/context.js';
 export type { ResponseView } from './core/surface/response.js';
 export type { UsageQuery, UsageView } from './core/surface/usage.js';

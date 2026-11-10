@@ -21,6 +21,7 @@ import type { DelegationBinding } from '../definitions/delegation.js';
 import type { Provider, ProviderModel } from '../definitions/provider.js';
 import type { Limits, Sampling } from '../definitions/configOptions.js';
 import type { WorkflowBinding } from '../definitions/workflowChannel.js';
+import { canonicalJson } from '../util/json.js';
 
 /** Declared limits that resumed work is re-checked against: a recovered turn
     or investigation counts its original calls against the deployed ceiling.
@@ -123,27 +124,7 @@ export function implementationDescriptor(
   return descriptor;
 }
 
-/** One JSON value's canonical form: sorted object keys, no whitespace.
-
-    Declarations are validated JSON data (plain objects, arrays, strings,
-    safe integers, booleans and null), so the serialization only has to fix
-    key order and separators for the hash to be stable. A non-finite number
-    is not JSON data: it refuses like `Journal.append` does instead of
-    hashing a stand-in spelling. */
-function canonical(value: unknown): string {
-  if (value === null) return 'null';
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (typeof value === 'number' || typeof value === 'boolean') {
-    if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError('non-finite number');
-    return String(value);
-  }
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
-  return `{${keys.map(key => `${JSON.stringify(key)}:${canonical(record[key])}`).join(',')}}`;
-}
-
 /** The stable sha256 of one descriptor's canonical JSON form. */
 export function implementationHash(descriptor: Record<string, unknown>): string {
-  return createHash('sha256').update(canonical(descriptor), 'utf8').digest('hex');
+  return createHash('sha256').update(canonicalJson(descriptor), 'utf8').digest('hex');
 }

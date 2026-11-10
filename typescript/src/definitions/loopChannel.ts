@@ -10,6 +10,8 @@ import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits } from './configOptions.js';
 import type { Limits } from './configOptions.js';
+import { freezeSurface } from './configuration.js';
+import type { ConfigurationDeclaration, ConfigurationSurface } from './configuration.js';
 import { parseDelegation } from './delegation.js';
 import type { Delegation, DelegationInput } from './delegation.js';
 import { readExecute } from './workflowChannel.js';
@@ -22,7 +24,7 @@ import type {
   WorkflowReadOutput,
 } from './workflowChannel.js';
 
-const INPUT_KEYS = ['name', 'version', 'intervalMs', 'execute', 'initial', 'advance', 'progress', 'readOutput', 'delegation', 'limits'];
+const INPUT_KEYS = ['name', 'version', 'intervalMs', 'execute', 'initial', 'advance', 'progress', 'readOutput', 'delegation', 'limits', 'configuration'];
 
 /** The declared limits of one round: its deadline and its investigation budgets.
 
@@ -45,6 +47,8 @@ export type LoopChannel = {
   limits: Limits;
   readOutput?: WorkflowReadOutput;
   delegation?: Delegation;
+  /** The frozen public configuration surface; absent opens nothing. */
+  configuration?: ConfigurationSurface;
 };
 
 export type LoopChannelInput = {
@@ -58,6 +62,8 @@ export type LoopChannelInput = {
   readOutput?: WorkflowReadOutput;
   delegation?: DelegationInput;
   limits?: Limits;
+  /** The public configuration surface this channel opens to callers. */
+  configuration?: ConfigurationDeclaration;
 };
 
 /** Require one declared interval: a positive safe integer, or invalid-channel. */
@@ -96,5 +102,7 @@ export function defineLoopChannel(input: LoopChannelInput): LoopChannel {
   if (raw.progress !== undefined) channel.progress = raw.progress as WorkflowProgressProjection;
   if (raw.readOutput !== undefined) channel.readOutput = raw.readOutput as WorkflowReadOutput;
   if (raw.delegation !== undefined) channel.delegation = parseDelegation(raw.delegation);
+  const configuration = freezeSurface(channel, raw.configuration);
+  if (configuration !== undefined) channel.configuration = configuration;
   return channel;
 }
