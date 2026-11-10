@@ -23,9 +23,20 @@ from uuid import uuid4
 
 from solaris_agent import (ServiceError, create_agent_server,
                            define_generation_channel, define_interactive_channel,
-                           define_loop_channel, define_workflow_channel)
+                           define_loop_channel, define_mcp_tools,
+                           define_workflow_channel)
+from solaris_agent.definitions.configuration import WorkflowConfiguration
+from solaris_agent.definitions.interactive_channel import InteractiveChannel
+from solaris_agent.definitions.loop_channel import LoopChannel
+from solaris_agent.definitions.tool import define_tool
+from solaris_agent.definitions.workflow_channel import WorkflowChannel
+from solaris_agent.server.implementation import (implementation_descriptor,
+                                                 implementation_hash)
 
-from .fakes import FakeProtocol, PendingProtocol, PRINCIPAL, PROVIDER
+from .fakes import (FakeProtocol, PendingProtocol, PRINCIPAL, PROVIDER,
+                    make_interactive_server)
+from .test_mcp_tools import (ECHO_SCHEMA, McpServer, _close_when_done,
+                             _install_memory_transport, _memory_factory)
 
 OUTDATED = "0" * 64
 
@@ -490,3 +501,194 @@ class SessionRebindTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(implementation["compatible"])
         self.assertEqual(implementation["boundHash"], available)
         self.assertEqual(len(self._binding_versions(session)), 2)
+
+
+def _local_tool(name):
+    return define_tool(name=name, description=name,
+                       parameters={"type": "object", "properties": {}},
+                       execute=lambda _context: {})
+
+
+class _Resolved:
+    """A stand-in for a resolved ToolDefinition the hash must not read."""
+
+    def __init__(self, name):
+        self.name = name
+
+
+class DeclaredToolIdentityTests(unittest.IsolatedAsyncioTestCase):
+    """availableHash names the declaration, not the refreshed registry face."""
+
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="solaris-declared-tools-")
+        self.data_dir = Path(self.temp.name)
+        self.server = None
+
+    async def asyncTearDown(self):
+        try:
+            if self.server is not None:
+                await asyncio.wait_for(self.server.close(), 5)
+        finally:
+            self.temp.cleanup()
+
+    async def _close(self):
+        await asyncio.wait_for(self.server.close(), 5)
+        self.server = None
+
+    def _assemble(self, names):
+        self.server = make_interactive_server(
+            self.data_dir, FakeProtocol(text="idle"),
+            channels=[define_interactive_channel(
+                name="chat", version="1", model="prov/text",
+                instructions="Chat.", tools=names)],
+            registered=[_local_tool("echo"), _local_tool("other")])
+
+    async def test_mcp_refresh_keeps_hash_and_idle_recovery(self):
+        mcp_server = McpServer()
+        mcp_server.tools["farewell"] = ("Say goodbye.", ECHO_SCHEMA)
+        source = define_mcp_tools(command=["python", "-m", "mcp_demo"])
+        _install_memory_transport(self, _memory_factory(self, mcp_server))
+        await source.connect()
+        _close_when_done(self, source)
+        self.server = make_interactive_server(
+            self.data_dir, FakeProtocol(text="idle"),
+            channels=[define_interactive_channel(
+                name="chat", version="1", model="prov/text",
+                instructions="Chat.",
+                tools=["mcp_greet", "mcp_farewell"])],
+            mcp_sources=[source])
+        session = self.server.create_session(channel="chat",
+                                             session_id=str(uuid4()),
+                                             principal=PRINCIPAL)
+        available = session.view()["implementation"]["availableHash"]
+        self.assertTrue(session.view()["implementation"]["compatible"])
+
+        del mcp_server.tools["farewell"]
+        diff = await self.server.refresh_mcp_tools(source)
+        self.assertEqual(diff, {"added": [], "removed": ["mcp_farewell"]})
+        face = [tool.name for tool in self.server._bindings["chat"][3]]
+        self.assertEqual(face, ["mcp_greet"])
+        implementation = session.view()["implementation"]
+        self.assertEqual(implementation["availableHash"], available)
+        self.assertEqual(implementation["boundHash"], available)
+        self.assertTrue(implementation["compatible"])
+        self.assertFalse(session.recover())
+
+        mcp_server.tools["farewell"] = ("Say goodbye.", ECHO_SCHEMA)
+        mcp_server.tools["extra"] = ("Extra.", ECHO_SCHEMA)
+        mcp_server.tools["greet"] = ("Greet differently.", {
+            "type": "object",
+            "properties": {"shout": {"type": "string"}},
+            "required": ["shout"]})
+        diff = await self.server.refresh_mcp_tools(source)
+        self.assertEqual(diff["added"], ["mcp_extra", "mcp_farewell"])
+        self.assertEqual(diff["removed"], [])
+        face = [tool.name for tool in self.server._bindings["chat"][3]]
+        self.assertEqual(face, ["mcp_greet", "mcp_farewell"])
+        implementation = session.view()["implementation"]
+        self.assertEqual(implementation["availableHash"], available)
+        self.assertTrue(implementation["compatible"])
+        self.assertFalse(session.recover())
+
+    async def test_declared_channel_tools_change_the_hash(self):
+        self._assemble(["echo", "other"])
+        sid = str(uuid4())
+        session = self.server.create_session(channel="chat", session_id=sid,
+                                              principal=PRINCIPAL)
+        available = session.view()["implementation"]["availableHash"]
+        await self._close()
+        # 声明顺序不入哈希:同一组名字换序,部署标识与恢复门都不变。
+        self._assemble(["other", "echo"])
+        session = self.server.open_session(channel="chat", session_id=sid,
+                                           principal=PRINCIPAL)
+        implementation = session.view()["implementation"]
+        self.assertEqual(implementation["availableHash"], available)
+        self.assertTrue(implementation["compatible"])
+        self.assertFalse(session.recover())
+        await self._close()
+        # 声明名单本身变化才移动哈希,空闲 session 的恢复门随之不兼容。
+        self._assemble(["echo"])
+        session = self.server.open_session(channel="chat", session_id=sid,
+                                           principal=PRINCIPAL)
+        implementation = session.view()["implementation"]
+        self.assertNotEqual(implementation["availableHash"], available)
+        self.assertEqual(implementation["boundHash"], available)
+        self.assertFalse(implementation["compatible"])
+        with self.assertRaises(ServiceError) as raised:
+            session.recover()
+        self.assertEqual(raised.exception.code, "implementation-incompatible")
+
+
+class DeclaredNameDescriptorTests(unittest.TestCase):
+    """Workflow, loop and delegation identities read declared names only."""
+
+    def test_descriptor_ignores_the_resolved_face(self):
+        provider = {"id": "prov"}
+        entry = {"id": "text", "contextTokens": 8192}
+        resolved = [_Resolved("resolved-only")]
+        interactive = InteractiveChannel(
+            "chat", "1", "prov/text", "Chat.", {"maxOutputTokens": 8},
+            {"maxToolCalls": 2}, ["beta", "alpha", "beta"], None, None)
+        described = implementation_descriptor(
+            interactive, provider, entry, resolved, {}, None)
+        self.assertEqual(described["tools"], ["alpha", "beta"])
+        self.assertEqual(described["instructions"], "Chat.")
+        self.assertEqual(described["model"],
+                         {"provider": "prov", "entry": entry})
+        self.assertEqual(described["sampling"], {"maxOutputTokens": 8})
+        self.assertEqual(described["limits"], {"maxToolCalls": 2})
+        self.assertIsNone(described["delegation"])
+        same_order = InteractiveChannel(
+            "chat", "1", "prov/text", "Chat.", {"maxOutputTokens": 8},
+            {"maxToolCalls": 2}, ["alpha", "beta"], None, None)
+        self.assertEqual(
+            implementation_hash(described),
+            implementation_hash(implementation_descriptor(
+                same_order, provider, entry, [], {}, None)))
+
+        config = WorkflowConfiguration(
+            "main", "prov/text", "Investigate.", {"maxOutputTokens": 16},
+            ["zeta", "alpha", "zeta"], {"type": "object"})
+        child = WorkflowConfiguration(
+            "child", "prov/text", "Help.", {}, ["child-b", "child-a"], None)
+        configurations = {"main": (config, entry, provider, resolved)}
+        delegation = {"targets": {"child": (child, entry, provider, resolved)},
+                      "maxGeneration": 2, "maxChildren": 4}
+        workflow = WorkflowChannel(
+            "flow", "1", {"configurations": {}}, None, None, None, None,
+            {"maxModelCalls": 3, "timeoutMs": 5})
+        described = implementation_descriptor(
+            workflow, None, None, resolved, configurations, delegation)
+        main = described["configurations"]["main"]
+        self.assertEqual(main["tools"], ["alpha", "zeta"])
+        self.assertEqual(main["instructions"], "Investigate.")
+        self.assertEqual(main["model"], "prov/text")
+        self.assertEqual(main["sampling"], {"maxOutputTokens": 16})
+        self.assertEqual(main["end"], {"type": "object"})
+        self.assertEqual(described["delegation"]["targets"]["child"]["tools"],
+                         ["child-a", "child-b"])
+        self.assertEqual(described["delegation"]["maxGeneration"], 2)
+        self.assertEqual(described["limits"], {"maxModelCalls": 3})
+        again = implementation_descriptor(
+            workflow, None, None, [], configurations, delegation)
+        self.assertEqual(implementation_hash(described),
+                         implementation_hash(again))
+        narrowed = WorkflowConfiguration(
+            "main", "prov/text", "Investigate.", {"maxOutputTokens": 16},
+            ["alpha"], {"type": "object"})
+        changed = implementation_descriptor(
+            workflow, None, None, resolved,
+            {"main": (narrowed, entry, provider, resolved)}, delegation)
+        self.assertNotEqual(implementation_hash(described),
+                            implementation_hash(changed))
+
+        loop = LoopChannel(
+            "tick", "1", 1000, {"configurations": {}}, None, None, None, None,
+            {"maxToolCalls": 1})
+        described = implementation_descriptor(
+            loop, None, None, resolved, configurations, None)
+        self.assertEqual(described["intervalMs"], 1000)
+        self.assertEqual(described["configurations"]["main"]["tools"],
+                         ["alpha", "zeta"])
+        self.assertEqual(described["limits"], {"maxToolCalls": 1})
+        self.assertIsNone(described["delegation"])

@@ -1,13 +1,17 @@
 """Per-channel implementation identity: the deployed declared-surface hash.
 
 The availableHash is computed once at assembly from exactly the parts of one
-channel's resolved deployment that execute and recover the sessions bound to
-it — its instructions, the resolved catalog model identity, the resolved
+channel's declared deployment that execute and recover the sessions bound to
+it — its instructions, the resolved catalog model identity, the declared
 user-tool names, the declared limits and sampling, each workflow/loop
-configuration, the delegation targets and the loop interval. Everything else
-(serve-side transport declarations of providers, other channels' surfaces,
-credential values, callbacks) stays out, so an unrelated channel or assembly
-change can never make a session incompatible.
+configuration, the delegation targets and the loop interval. Tool names are
+that declaration (sorted, de-duplicated), never the registry intersection:
+an MCP refresh replaces the resolved face and must not move this hash, so an
+existing session is not implementation-drift merely because a server listed
+or dropped a tool. Everything else (serve-side transport declarations of
+providers, other channels' surfaces, credential values, callbacks) stays out,
+so an unrelated channel or assembly change can never make a session
+incompatible.
 
 The descriptor is plain JSON and hashes through canonical serialization
 (sorted keys, no whitespace), so the same declarations produce the same hash
@@ -37,21 +41,31 @@ def _limits(limits) -> dict:
     return {name: limits[name] for name in _RECOVERY_LIMITS if name in limits}
 
 
-def _configuration(config, tools) -> dict:
+def _declared_tools(names) -> list:
+    """Declared tool names, sorted and de-duplicated.
+
+    The deployment identity is the declaration. The resolved face (declared
+    names intersected with the current registry) is a runtime binding and
+    is not read here.
+    """
+    return sorted(set(names))
+
+
+def _configuration(config) -> dict:
     """One workflow/loop configuration's execution-relevant declaration."""
     return {"instructions": config.instructions,
             "model": config.model,
             "sampling": dict(config.sampling),
-            "tools": sorted(tool.name for tool in tools),
+            "tools": _declared_tools(config.tools),
             "end": config.end}
 
 
 def _delegation(delegation) -> dict | None:
-    """The delegation targets' resolved conversations and recursion bounds."""
+    """The delegation targets' declared conversations and recursion bounds."""
     if delegation is None:
         return None
-    return {"targets": {name: _configuration(config, tools)
-                        for name, (config, _entry, _provider, tools)
+    return {"targets": {name: _configuration(config)
+                        for name, (config, _entry, _provider, _tools)
                         in delegation["targets"].items()},
             "maxGeneration": delegation["maxGeneration"],
             "maxChildren": delegation["maxChildren"]}
@@ -61,11 +75,14 @@ def implementation_descriptor(channel, provider, entry, tools, configurations,
                               delegation) -> dict:
     """The declared execution surface of one channel, as canonical JSON data.
 
-    `provider`/`entry`/`tools` are the channel-level resolved bindings;
-    `configurations` and `delegation` carry their per-configuration resolved
-    faces. Generation and loop channels carry no user tools; workflow and
-    loop declare none at channel level.
+    `provider`/`entry` are the channel-level resolved model bindings.
+    `tools` is the resolved `ToolDefinition` face assembly still passes in;
+    it is not part of the identity. Interactive tool names come from
+    `channel.tools`; workflow/loop configuration and delegation-target names
+    come from each configuration's declared `tools`. Generation and loop
+    channels carry no user tools at channel level.
     """
+    del tools
     if channel.kind in ("generation", "interactive"):
         descriptor = {"kind": channel.kind,
                       "instructions": channel.instructions,
@@ -73,14 +90,14 @@ def implementation_descriptor(channel, provider, entry, tools, configurations,
                       "sampling": dict(channel.sampling),
                       "limits": _limits(channel.limits)}
         if channel.kind == "interactive":
-            descriptor["tools"] = sorted(tool.name for tool in tools)
+            descriptor["tools"] = _declared_tools(channel.tools)
             descriptor["delegation"] = _delegation(delegation)
     else:
         descriptor = {"kind": channel.kind,
                       "limits": _limits(channel.limits),
-                      "configurations": {name: _configuration(config, tools)
+                      "configurations": {name: _configuration(config)
                                          for name, (config, _entry, _provider,
-                                                    tools)
+                                                    _tools)
                                          in configurations.items()},
                       "delegation": _delegation(delegation)}
         if channel.kind == "loop":

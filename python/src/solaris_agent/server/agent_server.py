@@ -305,8 +305,8 @@ def _channel_bindings(catalog, registry, channels) -> dict:
     Interactive channels resolve their declared tool names against the
     registry (an unregistered name refuses with `invalid-channel`); workflow
     and loop channels resolve each configuration and delegation target the
-    same way. The resolved names are also the channel's implementation
-    identity, hashed into its availableHash.
+    same way. The implementation identity hashes declared tool names, not
+    this resolved face, so a later registry refresh cannot move it.
     """
     bindings = {}
     for channel in channels:
@@ -345,9 +345,9 @@ def _refreshed_binding(binding, registry) -> tuple:
     its source no longer lists drops out of the face (calls to it land on
     the existing `tool-not-allowed` semantics) instead of refusing the
     refresh. Workflow/loop configurations and delegation targets re-resolve
-    the same way, and the implementation identity recomputes from the new
-    face — a name change moves the deployed hash, a schema-only change does
-    not (the hash covers resolved tool names).
+    the same way. The implementation identity is recomputed from the
+    declarations, not this face: a refresh that adds, drops or re-schemas
+    a tool leaves the deployed hash unchanged.
     """
     channel, provider, entry, _tools, configurations, delegation, _hash = binding
     tools = (_resolved(channel.tools, registry)
