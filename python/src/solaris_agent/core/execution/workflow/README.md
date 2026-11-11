@@ -2,7 +2,7 @@
 
 **用途**:F6 workflow 执行策略——按持久检查点驱动宿主 `advance` 阶段循环、提供公开句柄 `WorkflowContext`、运行隔离调查 conversation(复用 F5 工具全链路含 end 候选)。
 
-**架构位置与职责边界**:本包是 [core/execution](../README.md) 的第三种策略,被 session 的驱动任务调用;检查点记录形状与 journal 键归 [records/checkpoint](../../../records/README.md),session 侧接纳/取消/恢复协调归 [session](../../../session/README.md) 的 `workflow.py`,共享模型轮次在 [core/execution/round](../README.md),工具批次/回执/证据归 [core/tool](../../tool/README.md)。本包不拥有输入幂等、队列或停止决定。职责详情见 [arch_example/core/execution](../../../../../../arch_example/core/execution/README.md)。
+**架构位置与职责边界**:本包是 [core/execution](../README.md) 的第三种策略,被 session 的驱动任务调用;检查点记录形状与 journal 键归 [records/checkpoint](../../../records/README.md),session 侧接纳/取消/恢复协调归 [session](../../../session/README.md) 的 `session/workflow.py`,共享模型轮次在 [core/execution/round](../README.md),工具批次/回执/证据归 [core/tool](../../tool/README.md)。本包不拥有输入幂等、队列或停止决定。职责详情见 [arch_example/core/execution](../../../../../../arch_example/core/execution/README.md)。
 
 **当前功能**(F6、S3、S7 单驱动、阶段提交门与 invocation 撤销):
 
