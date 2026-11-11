@@ -18,13 +18,16 @@ from uuid import uuid4
 
 from solaris_agent import (ServiceError, create_agent_server,
                            define_generation_channel, define_interactive_channel,
-                           define_loop_channel, define_tool,
+                           define_loop_channel, define_mcp_tools, define_tool,
                            define_workflow_channel)
 from solaris_agent.server.implementation import (implementation_descriptor,
                                                  implementation_hash)
 
-from .fakes import PRINCIPAL, PROVIDER
+from .fakes import PRINCIPAL, PROVIDER, FakeProtocol
 from .test_delegation import Lane, RouterProtocol, text_result, tool_result
+from .test_mcp_tools import (ECHO_SCHEMA, McpServer, _broken_factory,
+                             _close_when_done, _install_memory_transport,
+                             _memory_factory)
 
 END_SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}},
               "required": ["answer"]}
@@ -60,6 +63,8 @@ class ConfigurationToolIntersectionTests(unittest.IsolatedAsyncioTestCase):
         self._temp = tempfile.TemporaryDirectory(prefix="solaris-config-tools-")
         self.data_dir = Path(self._temp.name)
         self.server = None
+        self.mcp_server = McpServer()
+        self.source = None
 
     async def asyncTearDown(self):
         if self.server is not None:
@@ -341,6 +346,114 @@ class ConfigurationToolIntersectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_option_tools(view, "delegate:helper"),
                          ["alpha", "beta"])
         self.assertEqual(channel.configuration, declared)
+
+    async def _open_mcp(self, channels):
+        """Assemble one server over the in-process MCP source."""
+        self.mcp_server.tools["farewell"] = ("Say goodbye.", ECHO_SCHEMA)
+        source = define_mcp_tools(command=["python", "-m", "mcp_demo"])
+        _install_memory_transport(self, _memory_factory(self, self.mcp_server))
+        await source.connect()
+        _close_when_done(self, source)
+        self.source = source
+        self.server = create_agent_server(
+            data_dir=self.data_dir, channels=list(channels),
+            providers=[PROVIDER], protocol=FakeProtocol(),
+            mcp_sources=[source],
+            authorize=lambda _access: True,
+            resolve_credential=lambda _principal, _ref: "secret")
+        return self.server
+
+    async def _refresh(self, remove=(), add=()):
+        for name in remove:
+            del self.mcp_server.tools[name]
+        for name in add:
+            self.mcp_server.tools[name] = ("Do it.", ECHO_SCHEMA)
+        return await self.server.refresh_mcp_tools(self.source)
+
+    def _surface(self):
+        """One assembly over both a workflow and an interactive channel."""
+        declared = {"conversations": {"main": {"tools": ["mcp_greet",
+                                                        "mcp_farewell"]}}}
+        return [self._flow(declared),
+                self._chat(["mcp_greet", "mcp_farewell"], self._target(),
+                           declared)]
+
+    async def test_refresh_rebuilds_only_the_surface_of_new_sessions(self):
+        await self._open_mcp(self._surface())
+        old_flow = self._create("flow")
+        old_chat = self._create("chat")
+        before = old_flow.configuration()
+        chat_before = old_chat.configuration()
+        self.assertEqual(_option_tools(before, "main"),
+                         ["mcp_greet", "mcp_farewell"])
+        self.assertEqual(_value_tools(before, "main"),
+                         ["mcp_greet", "mcp_farewell"])
+
+        diff = await self._refresh(remove=["farewell"], add=["notify"])
+        self.assertEqual(diff, {"added": ["mcp_notify"],
+                                "removed": ["mcp_farewell"]})
+        # 新 session 按刷新后的面重建:默认就是当前注册面,选项只留仍在
+        # 面内且宿主声明过的名字。
+        after = self._create("flow").configuration()
+        self.assertEqual(_value_tools(after, "main"),
+                         ["mcp_greet", "mcp_notify"])
+        self.assertEqual(_option_tools(after, "main"), ["mcp_greet"])
+        self.assertEqual(self._face("flow", "main"),
+                         ["mcp_greet", "mcp_notify"])
+        # interactive 的 main 以 channel 声明为上界,刷掉的 farewell 退出。
+        chat_after = self._create("chat").configuration()
+        self.assertEqual(_value_tools(chat_after, "main"), ["mcp_greet"])
+        self.assertEqual(_option_tools(chat_after, "main"), ["mcp_greet"])
+        self.assertEqual(self._face("chat", "main"), ["mcp_greet"])
+        # 已有 session 保持创建时的快照,不随刷新追溯。
+        self.assertEqual(old_flow.configuration(), before)
+        self.assertEqual(old_chat.configuration(), chat_before)
+
+    async def test_failed_refresh_keeps_the_committed_surface(self):
+        await self._open_mcp(self._surface())
+        await self._refresh(remove=["farewell"], add=["notify"])
+        committed = self._create("flow").configuration()
+        self.assertEqual(_value_tools(committed, "main"),
+                         ["mcp_greet", "mcp_notify"])
+        face = self._face("flow", "main")
+        _install_memory_transport(self, _broken_factory(None))
+        with self.assertRaises(ServiceError) as raised:
+            await self.server.refresh_mcp_tools(self.source)
+        self.assertEqual(raised.exception.code, "invalid-channel")
+        self.assertEqual(self._face("flow", "main"), face)
+        unchanged = self._create("flow").configuration()
+        self.assertEqual(unchanged["options"], committed["options"])
+        self.assertEqual(unchanged["values"], committed["values"])
+
+    async def test_put_follows_the_refreshed_face(self):
+        await self._open_mcp(self._surface())
+        await self._refresh(remove=["farewell"], add=["notify"])
+        session = self._create("flow")
+        view = session.configuration()
+        branch_id = view["branchId"]
+        self.assertEqual(_value_tools(view, "main"),
+                         ["mcp_greet", "mcp_notify"])
+        chosen = session.configure(
+            {"conversations": {"main": {"tools": ["mcp_greet"]}}},
+            branch_id=branch_id)
+        self.assertEqual(_value_tools(chosen, "main"), ["mcp_greet"])
+        for closed in ("mcp_farewell", "mcp_notify"):
+            with self.subTest(closed=closed):
+                with self.assertRaises(ServiceError) as raised:
+                    session.configure(
+                        {"conversations": {"main": {"tools": [closed]}}},
+                        branch_id=branch_id)
+                self.assertEqual(
+                    (raised.exception.code, raised.exception.status),
+                    ("invalid-configuration", 400))
+        # 默认面在接纳时固定:输入选中当前面并冻结。
+        fresh = self._create("flow")
+        submission = await fresh.submit(request_id="r1", content="{}")
+        self.assertEqual(await submission.wait(),
+                         {"status": "completed", "output": "done"})
+        self.assertEqual(
+            fresh.journal.records["input:r1"]["selection"]["conversations"]
+            ["main"]["tools"], ["mcp_greet", "mcp_notify"])
 
 
 if __name__ == "__main__":

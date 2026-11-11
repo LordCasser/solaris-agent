@@ -12,7 +12,7 @@ P1 第二批回归测试(见 `test_p1b.py`,18 项,对应 F5/F6 review 九项):�
 
 配置接纳(D3,见 `test_admission_configuration.py`,6 项):新输入按当时 `selection` 派发模型、额度、工具和预设前缀;同一输入的后续轮不改选;冷重开不把已接纳输入改写成后来的显式层;rewind 后新分支继承截点默认层,旧输入的 `selection` 不变;`{}` 与 rebind 只作用于其后的输入;接纳批写失败时选择与 turn 都不落盘。
 
-配置工具交集(见 `test_configuration_tool_intersection.py`,9 项):公开 `tools` 选项按装配后的有效用户工具面重建——省略 `tools` 的 target 与 workflow/loop 配置也能开放选项,显式名单按 channel 上限收窄,显式 `[]` 为空,面外名字 PUT 仍 `invalid-configuration`,输入按所选冻结对子 conversation 生效;generation 仍无工具选择器;重建不改原 channel 声明与 availableHash。
+配置工具交集(见 `test_configuration_tool_intersection.py`,12 项):公开 `tools` 选项按装配后的有效用户工具面重建——省略 `tools` 的 target 与 workflow/loop 配置也能开放选项,显式名单按 channel 上限收窄,显式 `[]` 为空,面外名字 PUT 仍 `invalid-configuration`,输入按所选冻结对子 conversation 生效;generation 仍无工具选择器;重建不改原 channel 声明与 availableHash。MCP 刷新按刷新后的面重建,只影响其后新建 session(旧 session 保持快照),失败保持已提交的面。
 
 输入树额度(D7,见 `test_tree_limits.py`):selection 固定的 `maxModelCalls`/`maxToolCalls` 按外部 submission 累计根、调查、child 与摘要;超额模型请求不冻结,超额工具批次不执行并以 `model-call-limit`/`tool-call-limit` 收尾。未开放这两个字段时,调查仍用 channel 的 `model-limit`。摘要重试与 `replaces` 不另计;取消 child 不退回已冻结请求。
 
@@ -157,6 +157,7 @@ ask 占用发送方额度(见 `test_ask_turn_quota.py`):ask 在发送方 convers
 - `test_summary_continuation.py`:采用后的续行落点与恢复错误映射——interactive 读 Unknown 落 blocked 且保留 pending 摘要位置,获准后同一 recover 续做并 completed;意外协议异常落 internal-error 且 `wait()` 有终态;workflow/loop 冷恢复沿用原调查 conversation/turn,检查点不重建、已闭合工具不重跑、只新增 replacement 一条 answer,摘要重发一次加 replacement 一次而逻辑调用数不增。
 - `test_content_version_snapshot.py`:原 content version 属于会话诞生的原子快照;四种 channel 冷热重开保持诞生版本,缺失不回填,Journal 拒绝时不留下诞生版本或身份。
 - `test_dispatch_material_window.py`:D4 在冻结 History 的最后宿主回调之后、attempt 存在之前做一次来源复核。execute 或凭证回调中撤权则派发前失败且零协议调用,无法确认则 blocked,允许则保持原行为;摘要每次发送同窗口。
+- `test_dispatch_source_accounting.py`:请求自身 `sources` 的复核先于 attempt 登记。answer(选定 skill 在第二轮派发窗口被撤权)、summary(摘要请求带源请求的 `sources`)、ask(发送方消费转述消息后撤权,经原工具回执落 forbidden)、workflow 直接请求与 generation 五个真实发送点:拒绝 → failed/forbidden、不可确认 → blocked/authorization-unavailable,provider 对该次派发零调用且没有 `attempt:` 记录;generation 获准恢复后重发同一冻结请求、被拒那次不占 attempt 序号;未撤权路径每次发送仍登记同号 pending→succeeded attempt 并保留协议上报的 usage。
 - `test_fact_scope_projection.py`:纯 F11 工具事实投影按原 input scope 过滤配对结果与有界值;调查范围是真实过滤,恢复保持原 conversationId,未配对调用即使有 evidence 也不算 completed。
 - `test_fact_success_evidence.py`:成功工具事实必须同时有已保存 evidence、配对与成功闭合;缺 evidence 为 unknown,合法 evidence 且成功配对才 completed,畸形 evidence 仍是损坏。
 - `test_generation_reauthorize.py`:generation 在 attempt 登记之后、发送之前复查 execute。凭证解析期间撤权则 failed/forbidden 且零协议调用,无法确认则 blocked 且不留 pending,复查前停止保持 cancelled,允许则只发送一次。
@@ -166,7 +167,7 @@ ask 占用发送方额度(见 `test_ask_turn_quota.py`):ask 在发送方 convers
 - `test_safe_points_fields.py`:安全点条目保留创建该节点的 branch 与该节点 seq,而不是页边界;`page.branch` 仍是查询所选分支,推导不含 requestId。后续页与冷开保持各点。
 - `test_session_activity.py`:真实 Session 活动读取,固定 runtime,并按当前 read 资格复核。
 - `test_session_configuration.py`:D1 `Session.configuration()` 投影创建记录里冻结的声明(预设只留 label、knowledge 只留 id,缺省选择是初始化时的宿主默认),不读活 channel,不写、不派发、不恢复;显式层同批替换并在冷开后保持,空值恢复宿主默认,形状失败与未授权零写入,rebind 清除显式层且不触碰进行中的 turn。
-- `test_configuration_tool_intersection.py`:9 项,公开 `tools` 选项按装配后的有效用户工具面重建。interactive `main`、workflow/loop 配置与 `delegate:<target>` 的选项都不超出绑定求交后的面,宿主默认就是该面;省略 `tools` 的 target 因此也能开放选项,显式名单按 channel 上限收窄,显式 `[]` 选项与默认都为空,PUT 面外名字仍 `invalid-configuration`;重建只改采纳副本,原 channel 声明与 availableHash 不动;generation 仍拒绝 `tools`。
+- `test_configuration_tool_intersection.py`:12 项,公开 `tools` 选项按装配后的有效用户工具面重建。interactive `main`、workflow/loop 配置与 `delegate:<target>` 的选项都不超出绑定求交后的面,宿主默认就是该面;省略 `tools` 的 target 因此也能开放选项,显式名单按 channel 上限收窄,显式 `[]` 选项与默认都为空,PUT 面外名字仍 `invalid-configuration`;重建只改采纳副本,原 channel 声明与 availableHash 不动;generation 仍拒绝 `tools`。`refresh_mcp_tools` 提交后按刷新面重建:新 session 的选项/默认跟随当前注册面,旧 session 保持创建快照,刷新失败保持已提交的面,PUT 跟随新面(刷掉的名字与未开放的面内名字都拒绝)。
 - `test_session_management.py`:会话管理面经真实 AgentServer 入口。create 原子保存 JSON metadata 且幂等保持首次值;open 只打开已有会话且不调度;list 只交付当前可读会话;delete 拒忙、先墓碑再清文件,中断清理不复活。
 - `test_session_rebind.py`:实现指纹与显式 rebind。create 在初始批记录绑定,view 投影 bound、available 与 compatible;漂移绑定拒绝续跑,查询与普通 cancel 不受影响。rebind 要求 configure、expectedHead 与 implementationHash,仅 interactive、只追加绑定,不改输入、消息、冻结请求与分支头。
 - `test_session_tool_facts.py`:公开事实读取使用固定 scope 与分页,并按当前原材料闭包复核。

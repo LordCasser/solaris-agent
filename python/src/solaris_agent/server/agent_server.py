@@ -291,7 +291,7 @@ def create_agent_server(*, data_dir, channels, providers, authorize,
     when the channel has one. Once every binding is resolved, each adopted
     channel's public configuration surface is frozen again over those
     faces, so a `tools` option and its host default never exceed the tools
-    the conversation really has (see `_rebuild_surfaces`).
+    the conversation really has (see `_rebuilt_surfaces`).
 
     `mcp_sources` are MCP tool sources the host already connected with
     `source.connect()`. Assembly resolves the registration face from the
@@ -321,7 +321,7 @@ def create_agent_server(*, data_dir, channels, providers, authorize,
         list(registered_tools or [])
         + [tool for _connection, face in connections for tool in face])
     bindings = _channel_bindings(catalog, registry, channels)
-    _rebuild_surfaces(bindings)
+    _adopt_surfaces(bindings, _rebuilt_surfaces(bindings))
     directory = Path(data_dir)
     directory.mkdir(parents=True, exist_ok=True)
     return AgentServer(data_dir=directory, bindings=bindings, authorize=authorize,
@@ -389,27 +389,45 @@ def _effective_faces(channel, tools, configurations, delegation) -> dict:
     return faces
 
 
-def _rebuild_surfaces(bindings) -> None:
+def _rebuilt_surfaces(bindings) -> dict:
     """Re-freeze each adopted channel's public surface over its tool faces.
 
     The definition-time surface cannot open `tools` on a conversation that
-    omitted them, and elsewhere it only knows the declared ceiling. Now that
-    every binding is resolved, each adopted channel's public surface is
-    built again: a `tools` option stays within the effective face and its
-    host default becomes that face itself. Only the adopted copy changes —
-    the host's declaration, its defaults and the implementation hash (which
+    omitted them, and elsewhere it only knows the declared ceiling. Once a
+    binding set is resolved, a channel's public surface is built again: a
+    `tools` option stays within the effective face and its host default
+    becomes that face itself. Only the adopted copy is meant to change — the
+    host's declaration, its defaults and the implementation hash (which
     hashes declared names) keep what the deployment declared.
+
+    This only computes the surfaces, so a caller that is replacing a whole
+    binding set (an MCP refresh) can validate everything before anything is
+    adopted. `_adopt_surfaces` installs the result.
     """
-    for binding in bindings.values():
+    surfaces = {}
+    for name, binding in bindings.items():
         (channel, _provider, _entry, tools, configurations, delegation,
          _hash) = binding
         declaration = getattr(channel, "configuration_declaration", None)
         if declaration is None:
             continue
-        channel.configuration = freeze_surface(
+        surfaces[name] = freeze_surface(
             channel, declaration,
             effective=_effective_faces(channel, tools, configurations,
                                        delegation))
+    return surfaces
+
+
+def _adopt_surfaces(bindings, surfaces) -> None:
+    """Install rebuilt public surfaces on the channels these bindings hold.
+
+    Sessions born afterwards freeze the new surface into their own record;
+    an existing session keeps the snapshot it created with, so a refresh
+    never rewrites an admitted selection. This shares the atomic segment of
+    the caller's binding swap and must not be split across an await.
+    """
+    for name, surface in surfaces.items():
+        bindings[name][0].configuration = surface
 
 
 def _resolved(names, registry) -> list:
@@ -513,12 +531,15 @@ class AgentServer:
         registration face: the refreshed source's new definitions replace its
         old ones, every other source and the local registrations stay
         untouched, and each channel's face re-resolves as its declared names
-        ∩ the new registry. Only after the complete candidate registry and
-        bindings validate does the swap commit — live sessions move onto the
-        new faces for their NEXT model round, while a turn already driving
-        keeps the face its specs froze with, so a frozen request never
-        silently switches parameters. Any failure keeps the entire old face
-        and raises (`invalid-channel` family for a broken connection;
+        ∩ the new registry. Each adopted channel's public configuration
+        surface is rebuilt over the refreshed faces in that same commit, so
+        a session created afterwards opens exactly the tools the channel now
+        has; a session created earlier keeps the surface snapshot it froze.
+        Only after the complete candidate registry and bindings validate does
+        the swap commit — live sessions move onto the new faces for their
+        NEXT model round, while a turn already driving keeps the face its
+        specs froze with, so a frozen request never silently switches
+        parameters. Any failure keeps the entire old face and raises (`invalid-channel` family for a broken connection;
         conversion keeps the existing reserved-name and conflict refusals) —
         never a half update. The source stores the replacement only then.
         In-flight `call_tool`s on the previous connection drain before it
@@ -546,10 +567,12 @@ class AgentServer:
             registry = tool_registry.build_registry(candidate)
             bindings = {name: _refreshed_binding(binding, registry)
                         for name, binding in self._bindings.items()}
+            surfaces = _rebuilt_surfaces(bindings)
         except BaseException:
             await connection.aclose()
             raise
         self._bindings = bindings
+        _adopt_surfaces(bindings, surfaces)
         self._mcp[id(source)] = (connection, face)
         source._store(connection)
         self._refresh_sessions(bindings)
