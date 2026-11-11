@@ -1638,6 +1638,38 @@ mod ask_compaction_sources {
         .unwrap()
     }
 
+    /// 真实初始化写进 `session` 记录的来源快照:有效用户工具取各自声明的
+    /// sources,六个系统保留工具登记空集。本 fixture 没有 channel 级用户工具,
+    /// 因此只取命名配置与委派目标两侧。
+    ///
+    /// 手工装配的 loop session 必须带上同一份快照:ask 的材料闭包对没有
+    /// `sources` 的 call 记录(如 `conversation_create` 回执)回退到它,缺字段
+    /// 按合同读成 `authorization-unavailable`,会把 child 直接收成 failed。
+    fn tool_sources_snapshot(
+        configurations: &[ResolvedConfiguration],
+        targets: &[ResolvedConfiguration],
+    ) -> Value {
+        let mut sources = serde_json::Map::new();
+        for tool in configurations
+            .iter()
+            .chain(targets)
+            .flat_map(|resolved| &resolved.tools)
+        {
+            sources.insert(tool.name.clone(), json!(tool.sources.clone()));
+        }
+        for name in [
+            "end",
+            "read_artifact",
+            "conversation_create",
+            "conversation_observe",
+            "conversation_cancel",
+            "conversation_message",
+        ] {
+            sources.insert(name.to_owned(), json!([]));
+        }
+        Value::Object(sources)
+    }
+
     // LoopChannel 不公开 delegation。按父代确认的边界,只在真实 SessionParts 注入
     // 已有绑定验证线性 loop 的实际 ask,不声称公开 loop 委派声明已交付。
     fn loop_session(
@@ -1649,21 +1681,24 @@ mod ask_compaction_sources {
         let mut journal = Journal::open(path).unwrap();
         let fresh = journal.seq() == 0;
         let at = crate::util::now();
-        if fresh {
-            journal
-                .append(&[change(
-                    "session".into(),
-                    json!({"sessionId": id, "channel": "probe",
-                "kind": "loop", "owner": {"namespace": "test", "id": "alice"}, "createdAt": at}),
-                )])
-                .unwrap();
-        }
         let resolved = |configuration| ResolvedConfiguration {
             configuration,
             provider: provider(),
             model_entry: provider()["models"][0].clone(),
             tools: vec![fetch()],
         };
+        let configurations = vec![resolved(configuration("probe", PARENT))];
+        let targets = vec![resolved(configuration("reader", CHILD))];
+        if fresh {
+            journal
+                .append(&[change(
+                    "session".into(),
+                    json!({"sessionId": id, "channel": "probe",
+                "kind": "loop", "owner": {"namespace": "test", "id": "alice"}, "createdAt": at,
+                "toolSources": tool_sources_snapshot(&configurations, &targets)}),
+                )])
+                .unwrap();
+        }
         let parts = SessionParts {
             session_id: id.into(),
             channel: channel(true),
@@ -1676,11 +1711,11 @@ mod ask_compaction_sources {
             resolve_credential: Arc::new(|_, _| Ok("secret".into())),
             principal: json!({"namespace": "test", "id": "alice"}),
             tools: Vec::new(),
-            configurations: vec![resolved(configuration("probe", PARENT))],
+            configurations,
             delegation: Some(DelegationBinding {
                 max_generation: 1,
                 max_children: 2,
-                targets: vec![resolved(configuration("reader", CHILD))],
+                targets,
             }),
         };
         let session = Arc::new(
