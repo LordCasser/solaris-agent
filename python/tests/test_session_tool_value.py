@@ -462,7 +462,7 @@ class SessionToolValueTests(unittest.IsolatedAsyncioTestCase):
                        text_result("done")])
         child = Lane([tool_result(("fetch", '{}')), tool_result(("end", '{"answer":"child"}')),
                       text_result("reply")])
-        session = self.create(self.interactive(delegation=declaration),
+        session = self.create(self.interactive(tools=["fetch"], delegation=declaration),
                               RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child}),
                               tools=[self.tool(value)])
         await (await session.submit(request_id="r1", content="go")).wait()

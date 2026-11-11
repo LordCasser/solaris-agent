@@ -528,7 +528,7 @@ class SessionFindInputTests(unittest.IsolatedAsyncioTestCase):
         parent = Lane([create_call("child"), observe_child(), message_call("ask", "report"), text_result("done")])
         child = Lane([tool_result(("fetch", '{"q":"child"}')),
                       tool_result(("end", '{"answer":"child"}')), text_result("reply")])
-        session = self.create(self.interactive(delegation=declaration),
+        session = self.create(self.interactive(tools=["fetch"], delegation=declaration),
                               RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child}), tools=[self.tool()])
         await self.submit(session)
         for decision, code, status in ((False, "forbidden", 403),

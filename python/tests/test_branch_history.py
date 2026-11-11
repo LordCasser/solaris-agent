@@ -297,7 +297,7 @@ class BranchHistoryTests(unittest.IsolatedAsyncioTestCase):
         delegation["targets"]["probe"]["tools"] = ["fetch"]
         channel = define_interactive_channel(
             name="chat", version="1", model="prov/text", instructions=PARENT_MARKER,
-            delegation=delegation)
+            tools=["fetch"], delegation=delegation)
         def second_ask(request):
             parent_parked.set()
             return message_call("ask", "same question")(request)

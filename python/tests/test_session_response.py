@@ -360,7 +360,7 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
         parent = Lane([create_call("a"), observe_child(), message_call("ask", "status?"), text_result("done")])
         child = Lane([tool_result(("fetch", '{}')), tool_result(("end", '{"answer":"child"}')),
                       text_result("reply")])
-        coordinated = self.create(self.interactive(delegation=declaration),
+        coordinated = self.create(self.interactive(tools=["fetch"], delegation=declaration),
                                   RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child}),
                                   tools=[self.tool(value)])
         await (await coordinated.submit(request_id="first", content="go")).wait()
@@ -390,7 +390,7 @@ class SessionResponseTests(unittest.IsolatedAsyncioTestCase):
                                  text_result("done")]),
             CHILD_MARKER: Lane([tool_result(("fetch", '{}')),
                                 tool_result(("end", '{"answer":"child"}'))])})
-        session = self.create(self.interactive(delegation=declaration), protocol,
+        session = self.create(self.interactive(tools=["fetch"], delegation=declaration), protocol,
                               tools=[self.tool("child source")])
         submission = await session.submit(request_id="first", content="go")
         await asyncio.wait_for(protocol.started.wait(), 2)

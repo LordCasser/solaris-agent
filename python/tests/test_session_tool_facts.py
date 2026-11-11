@@ -387,7 +387,7 @@ class SessionToolFactsTests(unittest.IsolatedAsyncioTestCase):
                        text_result("done")])
         child = Lane([tool_result(("fetch", '{"q":"child original"}')),
                       tool_result(("end", '{"answer":"child"}')), text_result("reply")])
-        session = self.create(self.interactive(delegation=declaration),
+        session = self.create(self.interactive(tools=["fetch"], delegation=declaration),
                               RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child}),
                               tools=[self.fetch()])
         await self.submit(session)
@@ -496,8 +496,8 @@ class SessionToolFactsTests(unittest.IsolatedAsyncioTestCase):
                       (child_gate, tool_result(("other", '{"q":"later"}'))),
                       text_result("frozen reply"), tool_result(("end", '{"answer":"child"}'))])
         protocol = RouterProtocol({PARENT_MARKER: parent, CHILD_MARKER: child})
-        session = self.create(self.interactive(delegation=declaration), protocol,
-                              tools=[self.fetch(), other])
+        session = self.create(self.interactive(tools=["fetch", "other"], delegation=declaration),
+                              protocol, tools=[self.fetch(), other])
         submitted = await session.submit(request_id="r1", content="go")
         await self.until(lambda: parent.streams == 2 and child.streams == 2)
         observe_gate.set()
