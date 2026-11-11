@@ -170,6 +170,21 @@ def remember_plain_text(carrier, result) -> None:
     carrier.apply_batch(batch)
 
 
+def _own_close_code(session, carrier) -> str | None:
+    """The investigation's own terminal cause, or None while it is active.
+
+    The checkpoint entry owns this conversation's verdict, so a late result
+    reads that entry instead of inferring from the workflow input: an
+    investigation can be closed in the same batch as its input, but the entry
+    is the fact this carrier is gated on.
+    """
+    entry = session._workflow["investigations"].get(carrier.key, {})
+    status = entry.get("status")
+    if status in (None, "active"):
+        return None
+    return entry.get("code") or status
+
+
 async def drive(session, submission, record, carrier, revoke) -> dict:
     """Drive the investigation's tool loop until its validated end candidate.
 
@@ -184,10 +199,11 @@ async def drive(session, submission, record, carrier, revoke) -> dict:
     owner = {"turnId": carrier.turn_id, "requestId": record["requestId"]}
 
     def discard_late() -> bool:
-        """Drop a late result after the input settled; close what committed."""
+        """Drop a late result after the input or this investigation closed."""
         receipt.close_late_result(
             carrier, carrier.turn_id, record["requestId"],
-            session.settled_code(record["requestId"]))
+            _own_close_code(session, carrier)
+            or session.settled_code(record["requestId"]))
         return False
 
     async def complete(output, extra):
@@ -204,7 +220,8 @@ async def drive(session, submission, record, carrier, revoke) -> dict:
         return False
 
     async def handle(result):
-        if session.input_settled(record["requestId"]):
+        if session.input_settled(record["requestId"]) \
+                or _own_close_code(session, carrier) is not None:
             return discard_late()
         if not result.get("toolCalls"):
             remember_plain_text(carrier, result)

@@ -521,8 +521,15 @@ class P0CTests(unittest.IsolatedAsyncioTestCase):
 
     # ---- M3: 迟到 end 不覆盖已取消的委派 child --------------------------------
 
-    async def test_late_end_keeps_its_terminal_and_one_receipt_under_a_closed_child(self):
-        """模型侧取消 child 后,该 child 迟到的 end:终态不丢弃、回执仍配对。"""
+    async def test_late_end_under_a_locally_cancelled_child_is_closed_not_executed(self):
+        """模型侧取消 child 后,该 child 迟到的 end:只闭合,不发布候选。
+
+        局部取消只把 child 自己的对话记录写成 cancelled,父输入仍在运行,
+        所以 input-settled 复查看不见它。迟到结果因此由 child 自身的终态门
+        挡在工具批次之前:终态、turn 与候选都不改写,调用闭合成
+        not-executed/cancelled(不是被丢弃候选的 succeeded,也不是悬空
+        running),声明与回执仍各恰一条并互相配对。
+        """
         child_gate = Gate()
         cancel_gate = Gate()
         parent_gate = Gate()
@@ -544,7 +551,7 @@ class P0CTests(unittest.IsolatedAsyncioTestCase):
         key = carrier.key
         cancelled_turn = dict(session._turns[carrier.turn_id])
         cancelled_record = dict(self._record(session, key))
-        # 放行 child 自己那一轮的迟到 end:输入仍未收束,只有 working 守卫挡得住改写
+        # 放行 child 自己那一轮的迟到 end:输入仍未收束,只有 child 自身终态挡得住
         child_gate.release.set()
         await _wait_for("late end call committed",
                         lambda: any(call["name"] == "end"
@@ -559,12 +566,13 @@ class P0CTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.get("code"), "cancelled")
         self.assertNotIn("candidate", record)
         self.assertEqual(session._turns[carrier.turn_id], cancelled_turn)
-        # 等价收尾:迟到 end 的终态与证据不丢弃,回执恰一条并与它的 toolCall 配对
+        # 迟到 end 不再执行完成动作:调用按 child 自己的收束原因闭合,回执恰一条
         end_call = next(call for call in self._final_calls(session)
                         if call["name"] == "end")
-        self.assertEqual(end_call["status"], "succeeded")
-        self.assertEqual(end_call["prepared"], {"answer": "late"})
-        self.assertIn("evidence", end_call)
+        self.assertEqual((end_call["status"], end_call["error"]["code"]),
+                         ("not-executed", "cancelled"))
+        self.assertEqual(end_call["prepared"], None)
+        self.assertNotIn("evidence", end_call)
         self.assertEqual(len(self._receipts(session, end_call["callRef"])), 1)
         # 迟到批次只入史它自己的 assistant+end 回执:取消批写入的终态字段一个都不改
         self.assertEqual(carrier.conversation["messageCount"],

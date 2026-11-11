@@ -307,7 +307,8 @@ async def drive(session, carrier) -> None:
         return False
 
     async def handle(result):
-        if session.input_settled(record["requestId"]):
+        if _own_close_code(carrier) is not None \
+                or session.input_settled(record["requestId"]):
             return _discard_late(session, carrier, record, result)
         if not result.get("toolCalls"):
             _remember_plain(carrier, result)
@@ -329,21 +330,37 @@ async def drive(session, carrier) -> None:
             return
 
 
-def _discard_late(session, carrier, record, result) -> bool:
-    """Record one batch that landed after its input settled, then close it.
+def _own_close_code(carrier) -> str | None:
+    """The child's own terminal cause, or None while it is still working.
 
-    The saved decision already won: nothing dispatches and no completion runs.
-    A batch that declared tool calls still enters the child history so those
-    calls pair with the cause that settled the input; a plain late text has no
+    A locally cancelled child keeps its committed terminal while the input
+    that admitted it is still running, so the input's settled state cannot
+    see it. The conversation record's own status is the gate a late result
+    must pass before it may open a tool batch, and the cause is the one
+    already saved with that terminal — never a guess from the parent input.
+    """
+    if carrier.conversation["status"] == state.WORKING:
+        return None
+    return carrier.conversation.get("code") or carrier.conversation["status"]
+
+
+def _discard_late(session, carrier, record, result) -> bool:
+    """Record one batch that landed after its carrier settled, then close it.
+
+    A saved decision already won: the input reached its terminal, or this
+    child reached its own (a local cancel closes the child while the input
+    that admitted it keeps running). Nothing dispatches and no completion
+    runs. A batch that declared tool calls still enters the child history so
+    those calls pair with the cause that settled it; a plain late text has no
     completion action to keep, so it only closes what an earlier batch left
     open. The child terminal, its candidate and its turn are never rewritten.
     """
     if result.get("toolCalls"):
         tool_receipt.commit_assistant(carrier, carrier.turn_id,
                                       tool_batch.adopted_calls(result))
-    tool_receipt.close_late_result(carrier, carrier.turn_id,
-                                   record["requestId"],
-                                   session.settled_code(record["requestId"]))
+    tool_receipt.close_late_result(
+        carrier, carrier.turn_id, record["requestId"],
+        _own_close_code(carrier) or session.settled_code(record["requestId"]))
     return False
 
 
