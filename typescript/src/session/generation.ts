@@ -1,6 +1,7 @@
 /** Generation execution: context assembly, one bounded attempt, terminal commit. */
 import { buildGenerationMessages, fencePrefix } from '../core/context/messages.js';
 import { dispatchAttempt } from '../core/execution/dispatch.js';
+import type { Change } from '../storage/journal.js';
 import { buildRequest, requestAttribution } from '../core/model/request.js';
 import { applySelection, attachSources } from '../core/model/selection.js';
 import type { FrozenRequest } from '../core/model/request.js';
@@ -32,7 +33,7 @@ function validatedOutput(channel: GenerationChannel, result: ModelResult, conten
     A generation input runs in no conversation, so its sampling records the
     input alone: this channel's own origin and a main-answer purpose. The
     request copies the input's own selection and never re-reads the layer. */
-function freezeRequest(session: Session, channel: GenerationChannel, record: InputRecord): { requestRef: string; record: FrozenRequest } {
+function freezeRequest(session: Session, channel: GenerationChannel, record: InputRecord): { requestRef: string; record: FrozenRequest } | null {
   const selection = session.selectionFor(record.requestId);
   const selected = applySelection(selection.host, {
     record: selection.record, selector: 'generate', source: channel, entry: session.model,
@@ -41,7 +42,8 @@ function freezeRequest(session: Session, channel: GenerationChannel, record: Inp
   const attribution = requestAttribution('generation', 'answer', record.requestId);
   const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
   attachSources(frozen.record, selection.record);
-  session.commitChanges([{ id: `request:${frozen.ref}`, value: frozen.record }]);
+  const changes: Change[] = [{ id: `request:${frozen.ref}`, value: frozen.record }];
+  if (!session.commitOwnedModel(record.requestId, changes, batch => { session.commitChanges(batch); })) return null;
   return { requestRef: frozen.ref, record: frozen.record };
 }
 
@@ -151,6 +153,7 @@ async function dispatch(session: Session, submission: Submission, record: InputR
     attempt number increases. A first send still builds a new request. */
 export async function runGeneration(session: Session, channel: GenerationChannel, submission: Submission, record: InputRecord, resumeRef?: string): Promise<void> {
   const frozen = resumeRef === undefined ? freezeRequest(session, channel, record) : loadFrozen(session, resumeRef);
+  if (frozen === null) return;
   if (!authorizeDispatch(session, submission, record)) return;
   const number = resumeRef === undefined ? 1 : nextAttemptNumber(session, frozen.requestRef);
   const result = await dispatch(session, submission, record, frozen, number);

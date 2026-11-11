@@ -37,6 +37,7 @@ import { stageTurnClosures } from '../core/conversation/delegation/child.js';
 import { CHILD_PREFIX } from '../core/conversation/delegation/state.js';
 import { captureHistory, readContext, readHistory } from './history.js';
 import type { SelectionSource } from '../core/model/selection.js';
+import type { TreeAdmission } from '../core/execution/treeQuota.js';
 import { requireCurrentBranch } from './branchControl.js';
 import type { InputRecord, Session } from './session.js';
 import { stopWaitMs } from './session.js';
@@ -379,12 +380,14 @@ export class WorkflowSession implements WorkflowPort {
     return this.session.selectionFor(this.requestId);
   }
 
-  /** Compaction never publishes into a stopped input or a different branch. */
+  /** Compaction never publishes into a stopped input or a different branch.
+
+      A summary request in the batch spends the shared model quota. The check
+      and this append do not wait; an over-quota summary is not frozen. */
   appendContext(changes: readonly Change[]): boolean {
     if (this.session.closing || this.settled() || this.signal.aborted) return false;
     if (this.channel.kind === 'workflow') requireCurrentBranch(this.records, this.session.inputs.get(this.requestId)?.branchId);
-    this.append(changes);
-    return true;
+    return this.session.commitOwnedModel(this.requestId, changes, batch => this.append(batch));
   }
 
   /** Close an abandoned summary by its own request/attempt, even after cancellation. */
@@ -511,8 +514,22 @@ export class WorkflowSession implements WorkflowPort {
     this.session.commitAttempt(this.requestId, requestRef, attempt, [{ id: WORKFLOW_KEY, value: record }], changes => this.append(changes));
   }
 
-  persistRequest(ref: string, record: FrozenRequest): void {
-    this.session.appendWorkflow([{ id: `request:${ref}`, value: record }]);
+  persistRequest(ref: string, record: FrozenRequest): boolean {
+    return this.session.commitOwnedModel(this.requestId, [{ id: `request:${ref}`, value: record }], changes => {
+      this.session.appendWorkflow(changes);
+    });
+  }
+
+  admitTools(calls: readonly { readonly callRef: string }[]): TreeAdmission {
+    return this.session.admitOwnedTools(this.requestId, calls);
+  }
+
+  toolCeiling(): number | undefined {
+    return this.session.ownedToolCeiling(this.requestId);
+  }
+
+  failTree(code: string): void {
+    this.session.failOwnedTree(this.requestId, code);
   }
 
   /** Append one auxiliary batch and adopt it into the live state. */

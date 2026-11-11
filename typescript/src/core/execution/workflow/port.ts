@@ -85,7 +85,17 @@ export type WorkflowPort = ObservationPort & {
   recordAttempt(requestRef: string, attempt: AttemptRecord): boolean;
   /** Commit a direct request's attempt result and its stable-key cache as one fact. */
   commitSample(requestRef: string, attempt: AttemptRecord, record: WorkflowRecord): void;
-  persistRequest(ref: string, record: FrozenRequest): void;
+  /** Freeze one logical model request under the shared input quota.
+
+      False means the request was not written: the input already settled, or
+      the new logical call did not fit and the input failed closed. */
+  persistRequest(ref: string, record: FrozenRequest): boolean;
+  /** Admit one not-yet-running tool batch against the shared tool quota. */
+  admitTools(calls: readonly { readonly callRef: string }[]): 'execute' | 'settled' | 'over';
+  /** The shared tool ceiling, or undefined when this input did not fix one. */
+  toolCeiling(): number | undefined;
+  /** Fail the external input unless a stop reason is already saved. */
+  failTree(code: string): void;
   complete(output: unknown, qualify: () => void): void;
   fail(code: string): void;
   block(code: string): void;

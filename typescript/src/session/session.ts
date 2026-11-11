@@ -36,6 +36,8 @@ import type { Change, Journal } from '../storage/journal.js';
 import { deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js';
 import { resolveSecret } from './credential.js';
 import { frozenAnswerRef, runGeneration } from './generation.js';
+import { admitToolBatch, commitModelRequest, failTree, toolCeiling } from '../core/execution/treeQuota.js';
+import type { TreeAdmission, TreeLedger } from '../core/execution/treeQuota.js';
 import { runWorkflow } from '../core/execution/workflow/run.js';
 import { runLoop } from '../core/execution/loop/run.js';
 import { continueWorkflow } from './continuation.js';
@@ -533,6 +535,14 @@ export class Session {
       attemptObservation: (ref, number) => this.attemptObservation(ref, number),
       recordAttempt: (requestId, requestRef, attempt) => this.recordDelegationAttempt(requestId, requestRef, attempt),
       selectionFor: requestId => this.selectionFor(requestId),
+      commitModel: (requestId, changes) => {
+        const state = this.delegation;
+        if (state === null) throw new ServiceError('corrupt-session', 503);
+        return this.commitOwnedModel(requestId, changes, batch => state.commit(batch));
+      },
+      admitTools: (requestId, calls) => this.admitOwnedTools(requestId, calls),
+      toolCeiling: requestId => this.ownedToolCeiling(requestId),
+      failTree: (requestId, code) => this.failOwnedTree(requestId, code),
       outbound: request => skillOutbound(this, request),
     };
   }
@@ -1984,6 +1994,65 @@ export class Session {
   inputSettled(requestId: string): boolean {
     const record = this.inputs.get(requestId);
     return record !== undefined && SETTLED.includes(record.status);
+  }
+
+  /** Whether a new tree-quota stop would be a second terminal.
+
+      An interactive input stays `included` for its whole turn. The turn is
+      what settles it, matching the shared input-tree rule. A session that is
+      already closing does not take a new quota failure either. */
+  treeSettled(requestId: string): boolean {
+    if (this.closing) return true;
+    if (this.interactive?.turnSettled(requestId) === true) return true;
+    return this.inputSettled(requestId);
+  }
+
+  /** Freeze logical model requests for one external input, or fail it closed.
+
+      `append` is the carrier's own commit. The quota read and that append
+      share this call and do not wait. */
+  commitOwnedModel(requestId: string, changes: readonly Change[], append: (changes: readonly Change[]) => void): boolean {
+    return commitModelRequest(this.treeLedger(append), requestId, changes);
+  }
+
+  /** Admit one tool batch against the input's shared tool quota. */
+  admitOwnedTools(requestId: string, calls: readonly { readonly callRef: string }[]): TreeAdmission {
+    return admitToolBatch(this.treeLedger(() => undefined), requestId, calls);
+  }
+
+  /** The shared tool ceiling fixed on this input, if it declared one. */
+  ownedToolCeiling(requestId: string): number | undefined {
+    return toolCeiling(this.treeLedger(() => undefined), requestId);
+  }
+
+  /** Fail one external input for a shared quota unless it already stopped. */
+  failOwnedTree(requestId: string, code: string): void {
+    failTree(this.treeLedger(() => undefined), requestId, code);
+  }
+
+  /** The committed facts and the stop this input's shared quota reads. */
+  private treeLedger(append: (changes: readonly Change[]) => void): TreeLedger {
+    const session = this;
+    return {
+      get records() { return session.journal.records; },
+      settled: requestId => session.treeSettled(requestId),
+      input: requestId => session.inputs.get(requestId) ?? session.journal.records.get(`input:${requestId}`),
+      hasSubmission: requestId => session.submissions.has(requestId),
+      append,
+      fail: (requestId, code) => session.failTreeInput(requestId, code),
+    };
+  }
+
+  /** Close one external input. An interactive failure closes its turn. */
+  private failTreeInput(requestId: string, code: string): void {
+    if (this.interactive !== null) {
+      this.interactive.failTree(requestId, code);
+      return;
+    }
+    const submission = this.submissions.get(requestId);
+    const record = this.inputs.get(requestId);
+    if (submission === undefined || record === undefined) throw new ServiceError(code);
+    this.failInput(submission, record, code);
   }
 
   /** One committed tool call record, resolved by its callRef. */

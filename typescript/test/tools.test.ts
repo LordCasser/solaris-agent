@@ -472,7 +472,11 @@ test('invalid tool arguments are not executed and the error returns to the model
   const record = entries(journalLines(dataDir, session), 'call:').map(change => change.value)[0];
   assert.equal(record.rawArguments, '{}');
   assert.equal(record.status, 'not-executed');
-  assert.deepEqual(record.error, { code: 'invalid-arguments', message: 'arguments.query: required' });
+  assert.deepEqual(record.error, {
+    code: 'invalid-arguments',
+    message: 'arguments.query: required',
+    details: { constraint: 'arguments', field: '$.query', expected: 'string' },
+  });
   const receipt = session.messages().messages.find(item => item.role === 'tool');
   assert.equal(receipt?.isError, true);
   const carried = protocol.requests[1].payload.messages.at(-1);

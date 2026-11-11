@@ -51,7 +51,8 @@ export type TurnContext = ObservationPort & {
   resolveSecret(): string;
   recordAttempt(requestRef: string, attempt: AttemptRecord): boolean;
   stopUnknown(): void;
-  persistRequest(ref: string, record: FrozenRequest): void;
+  /** False means the shared quota refused this logical request and the turn stopped. */
+  persistRequest(ref: string, record: FrozenRequest): boolean | void;
   /** False means the final synchronous commit claimed material and deferred success. */
   settle(outcome: TurnOutcome): boolean | void;
 };
@@ -91,7 +92,7 @@ function freeze(context: TurnContext, signal: AbortSignal, tools: readonly Model
   attachSources(frozen.record, context.selection.record);
   frozen.record.historySource = structuredClone(history.historySource);
   if (context.settled() || signal.aborted) return null;
-  context.persistRequest(frozen.ref, frozen.record);
+  if (context.persistRequest(frozen.ref, frozen.record) === false) return null;
   const port = {
     model: selected.entry, provider: context.provider, protocol: context.protocol, signal, deadlineAt: context.deadlineAt,
     settled: () => context.settled(),

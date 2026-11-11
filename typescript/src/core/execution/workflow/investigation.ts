@@ -192,6 +192,11 @@ export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (out
     // must not report success to coordination and start an uncommitted child;
     // its dedicated cleanup sink pairs already-admitted external facts instead.
     commit: changes => port.append(changes),
+    tree: {
+      admit: calls => port.admitTools(calls),
+      ceiling: () => port.toolCeiling(),
+      fail: code => port.failTree(code),
+    },
     settle,
     completeEnd: async (candidate, extra) => {
       const state = port.delegation;

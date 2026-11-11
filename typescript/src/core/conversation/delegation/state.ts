@@ -21,6 +21,7 @@ import type { SelectionSource } from '../../model/selection.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import type { FrozenRequest } from '../../model/request.js';
 import type { CallRecord } from '../../tool/records.js';
+import type { TreeAdmission } from '../../execution/treeQuota.js';
 import type { Change } from '../../../storage/journal.js';
 import type { ConversationMessage } from '../conversation.js';
 import { parseMessage } from '../conversation.js';
@@ -114,6 +115,14 @@ export type DelegationPort = ObservationPort & {
   recordAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean;
   /** One admitted input's fixed selection, as its own dispatch copies it. */
   selectionFor(requestId: string): SelectionSource;
+  /** Freeze logical model requests under that input's shared tree quota. */
+  commitModel(requestId: string, changes: readonly Change[]): boolean;
+  /** Admit one tool batch against the shared tool quota of that input. */
+  admitTools(requestId: string, calls: readonly { readonly callRef: string }[]): TreeAdmission;
+  /** The shared tool ceiling, or undefined when this input did not fix one. */
+  toolCeiling(requestId: string): number | undefined;
+  /** Fail the external input unless a stop reason is already saved. */
+  failTree(requestId: string, code: string): void;
   /** Copy one frozen request for the provider, appending snapshot skill text. */
   outbound(request: FrozenRequest): FrozenRequest;
 };

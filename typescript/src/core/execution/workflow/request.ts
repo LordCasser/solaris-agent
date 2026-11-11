@@ -8,6 +8,7 @@ import { buildRequest, requestAttribution } from '../../model/request.js';
 import { applySelection, attachSources } from '../../model/selection.js';
 import type { FrozenRequest, RequestSource } from '../../model/request.js';
 import type { ProviderModel } from '../../../definitions/provider.js';
+import { MODEL_CODE } from '../treeQuota.js';
 import type { WorkflowPort } from './port.js';
 
 /** Enforce the no-tool completion contract and return the plain text. */
@@ -38,7 +39,7 @@ function registerAttempt(port: WorkflowPort, requestRef: string): string | null 
 function persist(port: WorkflowPort, source: RequestSource, entry: ProviderModel, messages: ModelMessage[], tools?: readonly ModelTool[]): { requestRef: string; record: FrozenRequest } {
   const attribution = requestAttribution(port.channel.kind, 'answer', port.requestId);
   const frozen = buildRequest(source, entry, messages, attribution, tools);
-  port.persistRequest(frozen.ref, frozen.record);
+  if (port.persistRequest(frozen.ref, frozen.record) === false) throw new ServiceError(MODEL_CODE);
   return { requestRef: frozen.ref, record: frozen.record };
 }
 

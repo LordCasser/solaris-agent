@@ -46,7 +46,10 @@ export function invocationPort(source: WorkflowPort, signal: AbortSignal, qualif
     toolDecision: (action, tool, sources) => { live(); const decision = source.toolDecision(action, tool, sources); live(); return decision; },
     secretFor: binding => { live(); const secret = source.secretFor(binding); live(); return secret; },
     outbound: request => source.outbound(request),
-    persistRequest: (ref, record) => { live(); source.persistRequest(ref, record); },
+    persistRequest: (ref, record) => { live(); return source.persistRequest(ref, record); },
+    admitTools: calls => { live(); return source.admitTools(calls); },
+    toolCeiling: () => { live(); return source.toolCeiling(); },
+    failTree: code => { live(); revoke(code); source.failTree(code); },
     trackTool: ref => source.trackTool(ref),
     attemptObservation: (ref, number) => source.attemptObservation?.(ref, number),
     recordAttempt: (ref, attempt) => {

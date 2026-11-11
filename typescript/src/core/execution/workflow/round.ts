@@ -58,7 +58,9 @@ function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Prom
   attachSources(frozen.record, selection.record);
   frozen.record.historySource = structuredClone(history.historySource);
   if (port.settled() || port.signal.aborted) return null;
-  port.persistRequest(frozen.ref, frozen.record);
+  // The shared tree quota and this freeze are one synchronous commit. A
+  // summary that cannot fit fails later, inside the compaction append.
+  if (port.persistRequest(frozen.ref, frozen.record) === false) return null;
   const compaction = {
     model: selected.entry, provider: carrier.binding.provider, protocol: port.protocol, signal: port.signal, deadlineAt: port.deadline(),
     settled: () => port.settled(), check: () => port.check('execute'), secret: () => port.secretFor(carrier.binding),
@@ -129,8 +131,9 @@ function rememberPlainText(port: WorkflowPort, carrier: Investigation, result: D
 /** Original answer and summary requests of this input/key, across rebuilt turns.
 
     A summary spends this conversation's existing model ceiling. Ask, child and
-    other conversations do not. This is not an input-tree quota. Tool calls
-    still charge the turns these requests already name. */
+    other conversations do not. The shared input-tree quota, when the selection
+    fixes one, is a separate check at freeze time. Tool calls still charge the
+    turns these requests already name. */
 function answerRequests(port: WorkflowPort, carrier: Investigation): Map<string, string> {
   const requests = new Map<string, string>();
   const origin = port.channel.kind === 'loop' ? 'loop-round' : 'investigation';

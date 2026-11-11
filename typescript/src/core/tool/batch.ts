@@ -53,12 +53,14 @@ import type { ConversationMessage, ToolCallEntry } from '../conversation/convers
 import { CONVERSATION_KEY, messageChange } from '../conversation/conversation.js';
 import { COORDINATION_TOOLS } from '../conversation/delegation/specs.js';
 import type { TurnOutcome } from '../conversation/turn.js';
-import { oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
+import { ArgumentError, oversizedPrepared, oversizedRaw, ownedRefs, prepare, referenceArguments, referencePrepared } from './arguments.js';
 import { MAX_READ_BYTES, evidenceValue, readArtifact, storeEvidence } from './evidence.js';
 import type { ArtifactPage } from './evidence.js';
 import { boundedText, errorContent, projectedContent } from './projection.js';
 import { assistantToolCallsMessage, callChange, callsAlreadyClosed, newCallRef, toolReceiptMessage } from './records.js';
 import type { CallEvidence, CallRecord, ToolBatchResponse } from './records.js';
+import { MODEL_CODE, TOOL_CODE } from '../execution/treeQuota.js';
+import type { TreeAdmission } from '../execution/treeQuota.js';
 
 /** Everything the batch runner needs from the owning turn and its session. */
 export type ToolChain = {
@@ -94,6 +96,12 @@ export type ToolChain = {
   /** Decide one dispatch or evidence read on the facts it actually carries. */
   authorize(action: ToolAction): boolean | null;
   commit(changes: readonly Change[]): void;
+  /** Shared input-tree tool quota. Absent keeps the per-conversation ceiling only. */
+  tree?: {
+    admit(calls: readonly { readonly callRef: string }[]): TreeAdmission;
+    ceiling(): number | undefined;
+    fail(code: string): void;
+  };
   /** An investigation owns successful end facts and its candidate in one commit.
       When supplied, this owner also handles readiness and material deferral. */
   completeEnd?(candidate: unknown, extra: readonly Change[]): Promise<boolean | void>;
@@ -177,6 +185,8 @@ const PASSTHROUGH: readonly string[] = [
   'invalid-json',
   'record-too-large',
   'cancelled',
+  MODEL_CODE,
+  TOOL_CODE,
 ];
 
 /** Execute a model batch under its frozen channel limit and original owner.
@@ -196,12 +206,32 @@ function chainWithFace(chain: ToolChain, face: ReadonlyMap<string, ToolDefinitio
 export async function runToolBatch(chain: ToolChain, signal: AbortSignal, calls: readonly ModelToolCall[], used: number, response?: ToolBatchResponse, face?: ReadonlyMap<string, ToolDefinition>): Promise<BatchOutcome> {
   const pinned = chainWithFace(chain, face);
   const total = used + calls.length;
+  pinned.qualify?.();
+  const batch = begin(pinned, calls, response);
+  const decision = pinned.tree?.admit(batch.entries) ?? 'execute';
+  if (decision === 'settled') return { done: true, used };
+  if (decision === 'over') {
+    // The original calls and their unexecuted receipts are the quota facts.
+    // Nothing in the batch is prepared or dispatched.
+    for (const entry of batch.entries) refuse(pinned, batch.draft, entry, TOOL_CODE, 'shared tool quota exhausted');
+    flush(pinned, batch.draft);
+    pinned.tree?.fail(TOOL_CODE);
+    return { done: true, used };
+  }
+  // The channel ceiling stays beside a shared quota. It refuses without
+  // writing: the shared over path above is the one that keeps the calls.
   if (pinned.maxToolCalls !== undefined && total > pinned.maxToolCalls) {
     pinned.settle({ status: 'failed', code: 'tool-limit' });
     return { done: true, used };
   }
-  pinned.qualify?.();
-  const batch = begin(pinned, calls, response);
+  // A shared quota reserves every new call ref before the first wait, or a
+  // sibling batch can pass the same remainder. Parallel batches already
+  // reserve inside their own declaration; a mixed end batch is refused
+  // synchronously and does not need a placeholder.
+  if (reservesSharedQuota(pinned, calls)) {
+    declareRunning(pinned, batch, false);
+    flush(pinned, batch.draft);
+  }
   pinned.qualify?.();
   try {
     return await driveBatch(pinned, signal, calls, batch, total);
@@ -235,7 +265,8 @@ async function driveBatch(chain: ToolChain, signal: AbortSignal, calls: readonly
   // A coordination call may suspend the batch, so its model declaration
   // persists before the first call runs: an interrupted wait stays paired.
   if (chain.coordination !== undefined && calls.some(call => COORDINATION_TOOL_NAMES.includes(call.name))) {
-    declareRunning(chain, batch);
+    // A shared-quota reservation already wrote the undispatched markers.
+    if (!batch.entries.every(entry => isJsonObject(chain.records.get(`call:${entry.callRef}`)))) declareRunning(chain, batch);
     flush(chain, batch.draft);
   }
   for (const [at, entry] of batch.entries.entries()) {
@@ -250,7 +281,7 @@ type PreparedCall = {
   entry: ToolCallEntry;
   definition?: ToolDefinition;
   prepared?: unknown;
-  refusal?: { code: string; message: string; prepared?: unknown };
+  refusal?: { code: string; message: string; prepared?: unknown; details?: Record<string, unknown> };
 };
 
 /** Parallel batches own one physical receipt index; only external awaits overlap. */
@@ -326,7 +357,7 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
         return closeParallel(chain, batch, at, stoppedAfter ?? 'cancelled', used);
       }
       for (const item of prepared) {
-        if (item.refusal !== undefined) refuse(chain, batch.draft, item.entry, item.refusal.code, item.refusal.message, item.refusal.prepared);
+        if (item.refusal !== undefined) refuse(chain, batch.draft, item.entry, item.refusal.code, item.refusal.message, item.refusal.prepared, item.refusal.details);
         else complete(chain, batch.draft, item.entry, item.definition as ToolDefinition, item.prepared, outcomeByRef.get(item.entry.callRef) as ExecutionResult);
         const stoppedBeforePairing = parallelStop(chain, signal, controller.signal);
         if (stoppedBeforePairing !== null) {
@@ -361,12 +392,14 @@ function prepareParallel(chain: ToolChain, entry: ToolCallEntry): PreparedCall {
   const item: PreparedCall = { entry };
   if (oversizedRaw(entry.arguments)) return { ...item, refusal: { code: 'tool-arguments-too-large', message: TOO_LARGE } };
   const definition = chain.definitions.get(entry.name);
-  if (definition === undefined) return { ...item, refusal: { code: 'unknown-tool', message: 'not an enabled tool of this channel' } };
+  if (definition === undefined) {
+    return { ...item, refusal: { code: 'unknown-tool', message: 'not an enabled tool of this channel', details: conversationTools(chain, entry) } };
+  }
   item.definition = definition;
   try {
     item.prepared = prepare(definition, entry.arguments);
   } catch (error) {
-    item.refusal = { code: 'invalid-arguments', message: messageOf(error) };
+    item.refusal = { code: 'invalid-arguments', message: messageOf(error), details: savedDetails(detailsOf(error)) };
     return item;
   }
   if (oversizedPrepared(item.prepared)) {
@@ -403,6 +436,18 @@ function closeParallel(chain: ToolChain, batch: Batch, at: number, code: 'cancel
   flush(chain, batch.draft);
   if (code === 'deadline') chain.settle({ status: 'failed', code });
   return { done: true, used };
+}
+
+/** Whether this batch must reserve its call refs before the first wait.
+
+    Parallel batches write the same undispatched marker themselves. A mixed
+    `end` batch is rejected synchronously, so it never needs a placeholder. */
+function reservesSharedQuota(chain: ToolChain, calls: readonly { readonly name: string }[]): boolean {
+  if (chain.tree?.ceiling() === undefined) return false;
+  const mixedEnd = calls.some(call => call.name === 'end');
+  if (mixedEnd && calls.length > 1) return false;
+  if ((chain.maxConcurrentTools ?? 1) > 1 && !mixedEnd) return false;
+  return true;
 }
 
 /** Commit one batch's produced facts, unless another batch already closed them.
@@ -535,7 +580,7 @@ async function runOne(chain: ToolChain, signal: AbortSignal, draft: Draft, entry
     if (chain.coordination !== undefined && COORDINATION_TOOL_NAMES.includes(entry.name)) {
       return await coordination(chain, draft, entry, signal, parallel);
     }
-    refuse(chain, draft, entry, 'unknown-tool', 'not an enabled tool of this channel');
+    refuse(chain, draft, entry, 'unknown-tool', 'not an enabled tool of this channel', null, conversationTools(chain, entry));
     return 'next';
   }
   if (definition.system === 'conversation') {
@@ -630,13 +675,14 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   try {
     prepared = prepare(definition, entry.arguments);
   } catch (error) {
-    refuse(chain, draft, entry, 'invalid-arguments', messageOf(error));
+    refuse(chain, draft, entry, 'invalid-arguments', messageOf(error), null, detailsOf(error));
     return 'next';
   }
   if (oversizedPrepared(prepared)) {
     refuse(chain, draft, entry, 'tool-arguments-too-large', TOO_LARGE);
     return 'next';
   }
+  const producer = definition.system === 'read-artifact' ? ownedArtifacts(chain, draft).get(readReference(prepared)) : undefined;
   const scopes = scopeOf(chain, draft, definition, prepared);
   if (scopes === null) {
     // An artifact no call of this conversation wrote is not addressable here:
@@ -655,7 +701,8 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   for (const toScope of scopes) {
     const decision = chain.authorize(toScope());
     if (decision === false) {
-      refuse(chain, draft, entry, 'forbidden', 'execution denied', prepared);
+      const details = producer === undefined ? undefined : materialRead(chain, producer);
+      refuse(chain, draft, entry, 'forbidden', 'execution denied', prepared, details);
       return 'next';
     }
     if (decision === null) {
@@ -934,10 +981,9 @@ function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definiti
 function failCall(chain: ToolChain, draft: Draft, entry: ToolCallEntry, base: Record<string, unknown>, code: string, failure: unknown): void {
   const finalCode = failure instanceof ServiceError ? failure.code : code;
   const message = messageOf(failure);
-  const error: Record<string, unknown> = { code: finalCode, message };
-  if (failure instanceof ServiceError && failure.details !== undefined) error.details = failure.details;
+  const error = callError(finalCode, message, detailsOf(failure));
   const record = { ...base, status: 'failed', error } as CallRecord;
-  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, errorContent(finalCode, message), true));
+  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(finalCode, message, error.details), true));
 }
 
 /** Close the call the stop signal abandoned, so the history stays pairable.
@@ -1077,9 +1123,10 @@ function callBase(chain: ToolChain, entry: ToolCallEntry, prepared: unknown): Re
     a denial, an undecided authorization, or an oversized prepared value — so
     the record keeps the fact that was already produced; a refusal before parse
     (an unknown tool, invalid-batch, invalid-arguments, oversized raw) has none. */
-function refuse(chain: ToolChain, draft: Draft, entry: ToolCallEntry, code: string, message: string, prepared: unknown = null): void {
-  const record = { ...callBase(chain, entry, prepared), status: 'not-executed', error: { code, message } } as CallRecord;
-  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, errorContent(code, message), true));
+function refuse(chain: ToolChain, draft: Draft, entry: ToolCallEntry, code: string, message: string, prepared: unknown = null, details?: unknown): void {
+  const error = callError(code, message, details);
+  const record = { ...callBase(chain, entry, prepared), status: 'not-executed', error } as CallRecord;
+  draft.changes.push(callChange(record), receiptChange(chain, draft, entry, receiptText(code, message, error.details), true));
 }
 
 /** Append one terminal call record and its paired receipt to the batch. */
@@ -1097,5 +1144,58 @@ function receiptChange(chain: ToolChain, draft: Draft, entry: ToolCallEntry, con
 /** A stable bounded message for any thrown value. */
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** A non-empty JSON object, or nothing when this failure has no diagnostic. */
+function savedDetails(details: unknown): Record<string, unknown> | undefined {
+  if (!isJsonObject(details) || Object.keys(details).length === 0) return undefined;
+  try {
+    return clone(details);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Details a caught failure already made public, if any. */
+function detailsOf(error: unknown): unknown {
+  if (error instanceof ServiceError || error instanceof ArgumentError) return error.details;
+  return undefined;
+}
+
+/** The persisted error. An empty object is not stored as a diagnostic. */
+function callError(code: string, message: string, details: unknown): { code: string; message: string; details?: Record<string, unknown> } {
+  const saved = savedDetails(details);
+  return saved === undefined ? { code, message } : { code, message, details: saved };
+}
+
+/** Model text: JSON when the call has details, otherwise the original sentence. */
+function receiptText(code: string, message: string, details: Record<string, unknown> | undefined): string {
+  if (details === undefined) return errorContent(code, message);
+  return boundedText(JSON.stringify({ error: { code, message, details } }));
+}
+
+/** The carrier conversation id, when the record actually has one. */
+function conversationIdOf(chain: ToolChain): string | undefined {
+  const identifier = owningConversation(chain)?.conversationId;
+  return typeof identifier === 'string' && identifier !== '' ? identifier : undefined;
+}
+
+/** Why this name is outside the frozen conversation tool face. */
+function conversationTools(chain: ToolChain, entry: ToolCallEntry): Record<string, unknown> {
+  const details: Record<string, unknown> = { constraint: 'conversation-tools', tool: entry.name, callRef: entry.callRef };
+  const conversationId = conversationIdOf(chain);
+  if (conversationId !== undefined) details.conversationId = conversationId;
+  return details;
+}
+
+/** A source-read refusal naming the producer, never its body. */
+function materialRead(chain: ToolChain, owner: ArtifactOwner): Record<string, unknown> | undefined {
+  if (!isJsonObject(owner.record) || typeof owner.record.callRef !== 'string' || owner.record.callRef === '') return undefined;
+  const details: Record<string, unknown> = {
+    constraint: 'material-read', sourceTool: owner.name, sourceCallRef: owner.record.callRef,
+  };
+  const conversationId = conversationIdOf(chain);
+  if (conversationId !== undefined) details.conversationId = conversationId;
+  return details;
 }
 

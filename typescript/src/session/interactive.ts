@@ -700,6 +700,17 @@ export class InteractiveSession {
     return turnId === undefined ? undefined : this.turns.get(turnId);
   }
 
+  /** Whether this input's turn already left `running`. A queued input has none. */
+  turnSettled(requestId: string): boolean {
+    const turn = this.turnOf(requestId);
+    return turn !== undefined && turn.status !== 'running';
+  }
+
+  /** Fail the external input by closing its turn. A settled turn is left alone. */
+  failTree(requestId: string, code: string): void {
+    this.settle(requestId, { status: 'failed', code });
+  }
+
   /** The turn currently addressing the main conversation.
 
       The open turn of the active input when there is one, otherwise the last
@@ -881,7 +892,10 @@ export class InteractiveSession {
       attemptObservation: (ref, number) => session.attemptObservation(ref, number),
       recordAttempt: (requestRef, attempt) => this.recordAttempt(requestId, requestRef, attempt),
       stopUnknown: () => session.recordStopUnknown(requestId),
-      persistRequest: (ref, record) => this.commit([{ id: `request:${ref}`, value: record }]),
+      persistRequest: (ref, record) => {
+        if (session.closing || session.submissions.get(requestId)?.signal.aborted || this.turnOf(requestId)?.status !== 'running') return false;
+        return session.commitOwnedModel(requestId, [{ id: `request:${ref}`, value: record }], changes => this.commit(changes));
+      },
       settle: outcome => this.settle(requestId, outcome),
     };
     context.beforeRound = () => {
@@ -921,6 +935,11 @@ export class InteractiveSession {
       artifactMessages: () => checkedMessages(session, captureHistory(session), CONVERSATION_KEY),
       endValidate: this.endValidate(requestId),
       authorize: action => session.toolDecision(action.action, action.tool, action.sources),
+      tree: {
+        admit: calls => session.admitOwnedTools(requestId, calls),
+        ceiling: () => session.ownedToolCeiling(requestId),
+        fail: code => session.failOwnedTree(requestId, code),
+      },
       commit: changes => this.appendBatchFacts(requestId, changes),
       settle: outcome => this.settle(requestId, outcome),
       readyToFinish: () => this.readyToFinish(requestId),
@@ -983,8 +1002,7 @@ export class InteractiveSession {
     const turn = this.turnOf(requestId);
     if (this.session.closing || this.session.submissions.get(requestId)?.signal.aborted || turn?.status !== 'running') return false;
     requireCurrentBranch(this.session.journal.records, this.inputs.get(requestId)?.branchId);
-    this.commit(changes);
-    return true;
+    return this.session.commitOwnedModel(requestId, changes, batch => this.commit(batch));
   }
 
   /** A stop closes only this summary's already-registered pending attempt. */
