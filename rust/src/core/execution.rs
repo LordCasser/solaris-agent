@@ -15,7 +15,9 @@ pub(crate) mod qualification;
 pub(crate) mod tree_quota;
 mod workflow;
 
-pub(crate) use compaction::{Overflow, compact_before_dispatch, recover_overflow};
+pub(crate) use compaction::{
+    Overflow, Resumed, compact_before_dispatch, recover_overflow, resume_interrupted, unfinished,
+};
 pub(crate) use generation::run_generation;
 pub(crate) use interactive::run_turn;
 pub(crate) use r#loop::run_loop;

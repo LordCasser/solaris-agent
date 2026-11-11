@@ -44,7 +44,7 @@ F10-1 起还实现压缩的**规则层**（[compaction.rs](compaction.rs)）：�
 
 本层不承担：触发压缩、调用摘要模型、提交采用与恢复中断的摘要阶段（F10-2），以及 Session 的快照捕获、当前来源授权和 History 运行链接线。它不删除原消息、不改写已有请求或前驱提交（timeline-branches 明文）。
 
-未实现：通用材料引用、assembly 分层组装。触发与采用提交已在 [execution](../execution/README.md) 实现，本层仍保持纯函数；中断摘要恢复续做尚未交付。`input_budget`与无投影`summary_input`保留作规则接口及基线对照，生产使用共享严格派发预算与滚动摘要入口。
+未实现：通用材料引用、assembly 分层组装。触发与采用提交已在 [execution](../execution/README.md) 实现（含中断摘要的恢复续做），本层仍保持纯函数。`input_budget`与无投影`summary_input`保留作规则接口及基线对照，生产使用共享严格派发预算与滚动摘要入口。
 
 压缩规则层的 57 项测试按本目录惯例留文件内 `#[cfg(test)]`：覆盖单份摘要材料的有序/空 blocks、opaque legacy、已知损坏与独立副本，以及既有预算、候选与记录校验、S4 闭合边界输入、running turn、稀疏物理 index、可见尾部预算、滚动选区、固定 adoption 投影、frozen wire 前缀的原始来源恢复和稀疏滚动摘要输入预算。`context` 是私有模块，crate 根公开面固定三类，`tests/*.rs` 作为独立 crate 只看得见 `pub` 项（同 `records/timeline`、`checkpoint.rs`）。运行 `cargo test --lib core::context::compaction`。
 

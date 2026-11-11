@@ -21,6 +21,7 @@ use super::state::{
 use super::submission::Submission;
 use super::workflow;
 use crate::core::artifacts_dir;
+use crate::core::execution::{Resumed, resume_interrupted, unfinished};
 use crate::core::model::Sampling;
 use crate::core::surface::{loop_view, session_view, submission_view};
 use crate::definitions::{Channel, ToolDefinition, WorkflowChannel, WorkflowConfiguration};
@@ -574,13 +575,22 @@ impl Session {
     /// 是**续行资格,不是清理资格**:拒绝时执行完收尾即以 `forbidden`/`authorization-unavailable`
     /// 返回,零重驱动、零复活、零队首提升,可续行的工作保持原状,获准后再次
     /// 调用即恢复信号。
+    ///
+    /// 阻塞压缩里被打断的输入不是丢失的答案:这次恢复改道去续做那次摘要
+    /// ([`unfinished`] 点名的已提交位置)。该输入的收尾留给续做任务——采用的
+    /// 块先落地,再按既有收尾收束(采用成功仍落 `result-unknown`,机会用尽落
+    /// `context-budget`);已保存停止决定与已到期限保持优先序 1-3 的收尾,
+    /// 从不续做摘要。任务携带该 Submission,`close` 取消它,`wait()` 等到它
+    /// 发布的终态。
     pub fn recover(self: &Arc<Self>) -> Result<bool> {
-        let resume = if self.channel.is_loop() {
-            super::r#loop::settle(self)?
-        } else if self.channel.is_workflow() {
-            workflow::settle(self)?
+        let summary = self.interrupted_summary()?;
+        let resume = if summary.is_some() {
+            // 这次输入的压缩机会已经提交且仍开放:它的收尾属于那次续做,
+            // 不在门前落终态。过期队首的纯丢弃仍是本段的事实处置。
+            self.discard_expired_heads()?;
+            None
         } else {
-            self.settle_interrupted()?
+            self.settle_recovering()?
         };
         // blocked 检查点的收尾与中断收尾同一段:停止决定与到期先落盘,活着的
         // 检查点原样保留,等下面的门放行后才续行。
@@ -592,6 +602,10 @@ impl Session {
             return Err(Error::new("implementation-incompatible", 409));
         }
         self.check("execute")?;
+        if let Some((submission, record)) = summary {
+            self.resume_summary(submission, record);
+            return Ok(true);
+        }
         let resumed = match resume {
             Some(resume) => resume.run(self)?,
             None => false,
@@ -604,6 +618,103 @@ impl Session {
             return self.pump();
         }
         Ok(resumed)
+    }
+
+    /// 按 channel kind 选择恢复的收尾段。
+    fn settle_recovering(self: &Arc<Self>) -> Result<Option<Resume>> {
+        if self.channel.is_loop() {
+            super::r#loop::settle(self)
+        } else if self.channel.is_workflow() {
+            workflow::settle(self)
+        } else {
+            self.settle_interrupted()
+        }
+    }
+
+    /// 等待恢复的输入是否留下已提交未完成的摘要。
+    ///
+    /// 已保存的停止决定与已到期限保持既有收尾,已采用或被后续请求取代的位置
+    /// 不再开放;命中时这次恢复改道去续做那次摘要,而不是把输入收成丢失的答案。
+    fn interrupted_summary(&self) -> Result<Option<(Arc<Submission>, Value)>> {
+        let Some(submission) = self.lock().recovering.clone() else {
+            return Ok(None);
+        };
+        let request_id = submission.request_id.clone();
+        let record = self
+            .record(&request_id)
+            .ok_or_else(|| Error::new("corrupt-session", 503))?;
+        let stopped = stopped_terminal(self.lock().stop.as_ref(), &record).is_some();
+        let deadline = deadline_of(&self.main_turn_record(&record));
+        if stopped || expired(deadline.as_deref()) {
+            return Ok(None);
+        }
+        if unfinished(self, &request_id)?.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((submission, record)))
+    }
+
+    /// 把中断输入交给摘要续做任务。
+    ///
+    /// 任务在本次调用已经通过的 `execute` 门之后运行,续做在发送前复核同一门
+    /// 与来源授权;它带着原 Submission,所以 `close` 像对待任何驱动一样取消它,
+    /// 它发布的终态就是 `wait()` 返回的结果。运行期间这条输入不再占着待恢复
+    /// 槽位——重复调用不会在同一位置上二次收尾。
+    fn resume_summary(self: &Arc<Self>, submission: Arc<Submission>, record: Value) {
+        self.lock().recovering.take();
+        submission.attach();
+        let session = Arc::clone(self);
+        tokio::spawn(async move { session.recover_summary(submission, record).await });
+    }
+
+    /// 续做中断摘要,再按既有收尾收束输入。
+    ///
+    /// 机会用尽就是这个中断轮本会得到的预算失败;其余情形——采用成功、续做被
+    /// 拒绝或位置已被取代——把输入交回没有压缩时它本会走的同一条收尾路径,
+    /// 此时采用的块已经存在。
+    async fn recover_summary(self: Arc<Self>, submission: Arc<Submission>, record: Value) {
+        let request_id = submission.request_id.clone();
+        let deadline = deadline_of(&self.main_turn_record(&record));
+        let verdict = resume_interrupted(
+            &self,
+            &submission,
+            &request_id,
+            deadline.as_deref(),
+        )
+        .await
+        .unwrap_or(None);
+        let mut resumed = false;
+        if verdict == Some(Resumed::Budget) {
+            // 本轮自己会以同一 code 失败:中断收尾标记让队列按判定处置。
+            let _ = self.fail_input(
+                &submission,
+                &request_id,
+                "context-budget",
+                Finalize::Judged,
+            );
+        } else {
+            self.lock().recovering = Some(Arc::clone(&submission));
+            let outcome = self.settle_recovering().and_then(|resume| {
+                self.check("execute")?;
+                match resume {
+                    Some(resume) => resume.run(&self),
+                    None => Ok(false),
+                }
+            });
+            let Ok(value) = outcome else {
+                submission.settle();
+                return;
+            };
+            resumed = value;
+        }
+        if matches!(self.resume_blocked(), Ok(true) | Err(_)) {
+            submission.settle();
+            return;
+        }
+        if !resumed && self.channel.is_interactive() {
+            let _ = self.pump();
+        }
+        submission.settle();
     }
 
     /// interactive/generation 恢复的收尾段:不可续行的中断现在收尾,无论门
