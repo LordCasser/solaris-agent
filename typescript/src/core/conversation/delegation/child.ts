@@ -250,11 +250,22 @@ export function createChild(state: DelegationState, caller: Caller, prepared: Re
 
 /** Resolve one target under the frozen bounds and the session capacity. */
 function allowedTarget(state: DelegationState, caller: Caller, name: string): WorkflowBinding {
+  const conversationId = caller.conversationId;
   const binding = state.targets.get(name);
-  if (binding === undefined) throw new ServiceError('delegation-target-not-allowed');
-  if (caller.generation + 1 > state.maxGeneration) throw new ServiceError('delegation-generation-limit');
+  if (binding === undefined) {
+    throw new ServiceError('delegation-target-not-allowed', 400, { constraint: 'target', target: name, conversationId });
+  }
+  const limit = state.maxGeneration;
+  const actual = caller.generation + 1;
+  if (actual > limit) {
+    throw new ServiceError('delegation-generation-limit', 400, { constraint: 'generation', limit, actual, conversationId });
+  }
   const active = [...state.children.values()].filter(child => child.record.status === 'working').length;
-  if (active >= state.maxChildren) throw new ServiceError('delegation-capacity', 409);
+  if (active >= state.maxChildren) {
+    throw new ServiceError('delegation-capacity', 409, {
+      constraint: 'capacity', limit: state.maxChildren, actual: active, conversationId,
+    });
+  }
   return binding;
 }
 
@@ -357,7 +368,7 @@ async function runRound(state: DelegationState, child: Child): Promise<boolean> 
   attachSources(frozen.record, selection.record);
   child.qualify();
   frozen.record.historySource = structuredClone(history.historySource);
-  state.commit([{ id: `request:${frozen.ref}`, value: frozen.record }]);
+  if (!state.port.commitModel(child.record.requestId, [{ id: `request:${frozen.ref}`, value: frozen.record }])) return false;
   const port = {
     model: selected.entry, provider: child.binding.provider, protocol: state.port.protocol, signal: child.signal,
     deadlineAt: state.port.deadlineFor(child.record.requestId),
@@ -370,8 +381,7 @@ async function runRound(state: DelegationState, child: Child): Promise<boolean> 
     append: (changes: readonly Change[]) => {
       child.qualify();
       if (child.record.status !== 'working' || state.closing || state.port.inputSettled(child.record.requestId) || child.signal.aborted) return false;
-      state.commit(changes);
-      return true;
+      return state.port.commitModel(child.record.requestId, changes);
     },
   };
   const prepared = compactBeforeDispatch(port, history, { requestRef: frozen.ref, record: frozen.record });
@@ -472,6 +482,11 @@ function childChain(state: DelegationState, child: Child): ToolChain {
     // so its artifact ownership path is that same committed history.
     artifactMessages: () => child.messages,
     authorize: action => { const decision = state.port.toolDecision(action.action, action.tool, action.sources); child.qualify(); return decision; },
+    tree: {
+      admit: calls => state.port.admitTools(child.record.requestId, calls),
+      ceiling: () => state.port.toolCeiling(child.record.requestId),
+      fail: code => state.port.failTree(child.record.requestId, code),
+    },
     commit: changes => {
       if (child.invocationBound) {
         child.qualify();

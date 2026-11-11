@@ -6,7 +6,8 @@
     decide. */
 import type { ToolDefinition } from '../../../definitions/tool.js';
 import { ServiceError } from '../../../errors/serviceError.js';
-import { schemaError } from '../../tool/schema.js';
+import type { Schema } from '../../tool/schema.js';
+import { argumentViolation, jsonPointer } from '../../tool/schema.js';
 
 const CREATE: ToolDefinition = {
   name: 'conversation_create',
@@ -92,13 +93,18 @@ export function prepareArguments(spec: ToolDefinition, rawArguments: string): Re
   try {
     value = JSON.parse(rawArguments);
   } catch {
-    throw new ServiceError('invalid-arguments');
+    throw argumentFailure('$', 'json');
   }
-  const error = schemaError(spec.parameters as Record<string, unknown>, value, 'arguments');
-  if (error !== null) throw new ServiceError('invalid-arguments');
+  const violation = argumentViolation(spec.parameters as Schema, value, 'arguments', '$');
+  if (violation !== null) throw argumentFailure(violation.field, violation.expected);
   const properties = (spec.parameters.properties ?? {}) as Record<string, unknown>;
   for (const key of Object.keys(value as Record<string, unknown>)) {
-    if (!(key in properties)) throw new ServiceError('invalid-arguments');
+    if (!(key in properties)) throw argumentFailure(jsonPointer('$', key), 'schema');
   }
   return value as Record<string, unknown>;
+}
+
+/** The first argument constraint, without the submitted value. */
+function argumentFailure(field: string, expected: string): ServiceError {
+  return new ServiceError('invalid-arguments', 400, { constraint: 'arguments', field, expected });
 }

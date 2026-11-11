@@ -15,7 +15,7 @@ import { ServiceError } from '../../errors/serviceError.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { digestOf, refFor, serialize, writeArtifact } from './evidence.js';
 import type { Schema } from './schema.js';
-import { schemaError } from './schema.js';
+import { argumentViolation } from './schema.js';
 
 /** Arguments at or below this serialized size stay inline in every record. */
 export const ARGUMENTS_INLINE_BYTES = 64 * 1024;
@@ -27,15 +27,40 @@ export const ARGUMENTS_MAX_BYTES = 1024 * 1024;
 const RAW_KEYS = ['argumentsRef', 'bytes'];
 const PREPARED_KEYS = ['preparedRef', 'bytes'];
 
-/** Parse and validate one call's raw arguments into an independent snapshot. */
+/** One argument failure: the existing diagnostic sentence plus its public field. */
+export class ArgumentError extends Error {
+  readonly details: Record<string, unknown>;
+
+  constructor(message: string, field: string, expected: string) {
+    super(message);
+    this.name = 'ArgumentError';
+    this.details = { constraint: 'arguments', field, expected };
+  }
+}
+
+/** Parse and validate one call's raw arguments into an independent snapshot.
+
+    The first violated field stops the walk. `field` is a JSON path from `$`
+    and `expected` names the schema type or shape, never the submitted value. */
 export function prepare(definition: ToolDefinition, rawArguments: string): unknown {
-  const value: unknown = JSON.parse(rawArguments);
-  const before = schemaError(definition.parameters as Schema, value, 'arguments');
-  if (before !== null) throw new Error(before);
+  let value: unknown;
+  try {
+    value = JSON.parse(rawArguments);
+  } catch {
+    throw new ArgumentError('arguments: expected json', '$', 'json');
+  }
+  const before = argumentViolation(definition.parameters as Schema, value, 'arguments', '$');
+  if (before !== null) throw new ArgumentError(before.message, before.field, before.expected);
   if (definition.parse === undefined) return clone(value);
-  const prepared = definition.parse(clone(value));
-  const after = schemaError(definition.parameters as Schema, prepared, 'arguments');
-  if (after !== null) throw new Error(after);
+  let prepared: unknown;
+  try {
+    prepared = definition.parse(clone(value));
+  } catch (error) {
+    if (error instanceof ServiceError || error instanceof ArgumentError) throw error;
+    throw new ArgumentError('arguments: schema', '$', 'schema');
+  }
+  const after = argumentViolation(definition.parameters as Schema, prepared, 'arguments', '$');
+  if (after !== null) throw new ArgumentError(after.message, after.field, after.expected);
   return clone(prepared);
 }
 

@@ -5,7 +5,7 @@
 import { digestOf, serialize } from '../tool/evidence.js';
 import type { CallRecord } from '../tool/records.js';
 import { ServiceError } from '../../errors/serviceError.js';
-import { isJsonObject } from '../../util/json.js';
+import { clone, isJsonObject } from '../../util/json.js';
 import { factScope, selectFactCalls } from './factScope.js';
 import type { FactScope, ScopedFactCall } from './factScope.js';
 export type { FactScope } from './factScope.js';
@@ -61,6 +61,8 @@ export type ToolFact = {
   conversationId: string;
   investigationRef?: string;
   code?: string;
+  /** The saved diagnostic. Absent when the call stored none or only `{}`. */
+  details?: Record<string, unknown>;
   prepared?: FactPrepared;
   evidence?: { ref: FactValueRef };
 };
@@ -114,7 +116,11 @@ function factOf(entry: ScopedFactCall, scope: FactScope, active: ReadonlySet<str
     conversationId,
   };
   if (scope.investigationRef !== undefined) fact.investigationRef = scope.investigationRef;
-  if (call.error !== undefined) fact.code = errorCodeOf(call.error);
+  if (call.error !== undefined) {
+    fact.code = errorCodeOf(call.error);
+    const details = errorDetailsOf(call.error);
+    if (details !== undefined) fact.details = details;
+  }
   const prepared = preparedOf(call, forceRefs);
   if (prepared !== undefined) fact.prepared = prepared;
   const evidence = evidenceOf(call);
@@ -138,6 +144,19 @@ export function turnIdOf(call: CallFields): string {
 function errorCodeOf(error: unknown): string {
   if (!isJsonObject(error) || typeof error.code !== 'string' || error.code === '') throw corrupt();
   return error.code;
+}
+
+/** Copy a saved diagnostic object; omit it when the call has none.
+
+    A present non-object is a damaged record. An empty object is not a
+    diagnostic and is left off the fact, matching a call that never stored one. */
+function errorDetailsOf(error: unknown): Record<string, unknown> | undefined {
+  if (!isJsonObject(error) || !('details' in error)) return undefined;
+  const details = error.details;
+  if (details === undefined || details === null) return undefined;
+  if (!isJsonObject(details)) throw corrupt();
+  if (Object.keys(details).length === 0) return undefined;
+  return clone(details);
 }
 
 /** Persistent state never turns evidence or a stale runtime ref into success. */

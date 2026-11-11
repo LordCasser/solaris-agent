@@ -14,6 +14,7 @@ import { messageChange } from '../conversation.js';
 import { claim, deliver } from '../inbox.js';
 import { buildInteractiveMessages, guardPrefix } from '../../context/messages.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
+import { MODEL_CODE } from '../../execution/treeQuota.js';
 import type { FrozenRequest } from '../../model/request.js';
 import { applySelection, attachSources, selectorOf } from '../../model/selection.js';
 import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../model/attempt.js';
@@ -79,13 +80,19 @@ export function closedHistory(messages: readonly ConversationMessage[]): Convers
   return messages.slice(0, closed);
 }
 
-/** Delivered material keeps its read authorization at delivery time. */
-export function requireMaterialRead(state: DelegationState): void {
+/** Delivered material keeps its read authorization at delivery time.
+
+    A decided refusal stays on this coordination call as conversation-forbidden
+    plus a material-read constraint. This check has no source call, so it does
+    not name one; an unknown decision still propagates unchanged. */
+export function requireMaterialRead(state: DelegationState, conversationId: string): void {
   try {
     state.port.check('read');
   } catch (error) {
     if (error instanceof ServiceError && error.code === 'authorization-unavailable') throw error;
-    throw new ServiceError('conversation-forbidden', 403);
+    const details: Record<string, unknown> = { constraint: 'material-read' };
+    if (conversationId !== '') details.conversationId = conversationId;
+    throw new ServiceError('conversation-forbidden', 403, details);
   }
 }
 
@@ -106,7 +113,7 @@ function send(state: DelegationState, caller: Caller, entry: ToolCallEntry, conv
     const target = requireSameTree(state, caller, conversationId, false);
     if (target.status !== 'working' || target.turnId === null) throw new ServiceError('target-finished');
     return { key: target.key, turnId: target.turnId };
-  }, () => requireMaterialRead(state), target => {
+  }, () => requireMaterialRead(state, caller.conversationId), target => {
     const record: InboxRecord = {
       messageId: entry.callRef,
       senderConversationId: caller.conversationId,
@@ -131,7 +138,7 @@ function send(state: DelegationState, caller: Caller, entry: ToolCallEntry, conv
 async function ask(state: DelegationState, caller: Caller, conversationId: unknown, content: string): Promise<{ answer: string }> {
   if (typeof conversationId !== 'string') throw new ServiceError('invalid-arguments');
   const target = requireSameTree(state, caller, conversationId, false);
-  requireMaterialRead(state);
+  requireMaterialRead(state, caller.conversationId);
   const closed = closedHistory(target.history());
   const prepared = state.port.readContext(target.key, closed[closed.length - 1].index);
   const messages: ModelMessage[] = [
@@ -157,7 +164,7 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
   frozen.record.historySource = structuredClone(prepared.historySource);
   frozen.record.historyUntilCommit = prepared.untilCommit;
   caller.qualify?.();
-  state.commit([{ id: `request:${frozen.ref}`, value: frozen.record }]);
+  if (!state.port.commitModel(caller.requestId, [{ id: `request:${frozen.ref}`, value: frozen.record }])) throw new ServiceError(MODEL_CODE);
   state.port.check('execute');
   const secret = state.port.secretFor(target.source.provider);
   if (exceedsContext(frozen.record, selected.entry)) throw new ServiceError('context-budget');
