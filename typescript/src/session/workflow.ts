@@ -27,13 +27,15 @@ import { newRef } from '../util/ids.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { authorizeRequestRead, skillOutbound } from '../core/model/skillText.js';
 import type { FrozenRequest } from '../core/model/request.js';
+import type { CompactionContinuation } from '../core/execution/compaction.js';
+import { WorkflowContext } from '../core/execution/workflow/context.js';
 import type { CallRecord } from '../core/tool/records.js';
 import type { RoundChannel, WorkflowPort } from '../core/execution/workflow/port.js';
 import type { Investigation } from '../core/execution/workflow/investigation.js';
 import { loadMessages, parseConversation, restoreInvestigation } from '../core/execution/workflow/investigation.js';
 import type { ConversationEntry, ConversationSource, ConversationStatus, DelegationState } from '../core/conversation/delegation/state.js';
 import { stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
-import { stageTurnClosures } from '../core/conversation/delegation/child.js';
+import { resumeAfterRestart, stageTurnClosures } from '../core/conversation/delegation/child.js';
 import { CHILD_PREFIX } from '../core/conversation/delegation/state.js';
 import { captureHistory, readContext, readHistory } from './history.js';
 import type { SelectionSource } from '../core/model/selection.js';
@@ -285,6 +287,32 @@ export class WorkflowSession implements WorkflowPort {
     this.adopt(changes);
     for (const [key, entry] of Object.entries(this.record().investigations)) {
       if (entry.status !== 'active') this.carriers.delete(key);
+    }
+  }
+
+  /** Continue one investigation from a replacement a compaction adopted before the interruption.
+
+      The position names its own investigation conversation, so that carrier
+      drives the replacement on the same conversation and turn and commits its
+      end candidate into the same checkpoint entry — the checkpoint is not
+      rebuilt and the answer is not sampled again. The caller has already bound
+      the awaiting input and passed the `execute` gate; every write of this
+      drive still rechecks that grant. */
+  async continueInvestigation(position: CompactionContinuation): Promise<void> {
+    const carrier = this.investigationByHistory(position.conversationKey);
+    if (carrier === undefined) throw new ServiceError('corrupt-session', 503);
+    // The investigation's own completion gate joins its children, so the
+    // interrupted positions of that turn are rebuilt or closed first: a
+    // suspended wait is re-driven, and a working child no driver would wake is
+    // closed as `result-unknown` instead of blocking the join forever.
+    const delegation = this.session.delegation;
+    if (delegation !== null) resumeAfterRestart(delegation, carrier.conversation.turnId);
+    const context = new WorkflowContext(this);
+    try {
+      await context.continueInvestigation(carrier, { requestRef: position.replacement, record: position.replacementRequest });
+    } finally {
+      context.close();
+      await context.drain();
     }
   }
 

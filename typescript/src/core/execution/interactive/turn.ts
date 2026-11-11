@@ -5,8 +5,9 @@ import { ServiceError } from '../../../errors/serviceError.js';
 import type { ModelResult, ModelTool, ProviderProtocol } from '../../../llm/types.js';
 import { buildInteractiveMessages, guardPrefix } from '../../context/messages.js';
 import { isJsonObject } from '../../../util/json.js';
+import { expired } from '../../../util/time.js';
 import type { Change } from '../../../storage/journal.js';
-import { compactBeforeDispatch, followCompaction } from '../compaction.js';
+import { compactBeforeDispatch, continuationState, followCompaction } from '../compaction.js';
 import type { ContextHistory, FrozenAnswer } from '../compaction.js';
 import { CONVERSATION_KEY } from '../../conversation/conversation.js';
 import { runToolBatch } from '../../tool/batch.js';
@@ -67,11 +68,17 @@ function validatedOutput(result: ModelResult): string {
   return result.text;
 }
 
-/** What one frozen round hands its dispatch: the payload, its history recheck, and the one overflow chance. */
+/** What one frozen round hands its dispatch: the payload, its history recheck, the one overflow chance.
+
+    A round continuing an adopted replacement also carries what that request
+    already fixed: the ordinal its resend uses and, when the crash had already
+    saved the whole answer, the result to hand on instead of sending again. */
 type Round = {
   readonly frozen: FrozenAnswer;
   recheck(): void;
   recoverOverflow(): FrozenAnswer | null | Promise<FrozenAnswer | null>;
+  readonly attemptNumber?: number;
+  readonly saved?: DispatchResult;
 };
 
 /** Turn or call records from one History snapshot, keyed by their own id. */
@@ -135,6 +142,40 @@ function freeze(context: TurnContext, signal: AbortSignal, tools: readonly Model
   return prepared instanceof Promise ? prepared.then(round) : round(prepared);
 }
 
+/** One adopted replacement a compaction froze before the interruption.
+
+    The replacement is this turn's next round on the same conversation and turn,
+    so it is dispatched as frozen: no request is built and the one compaction
+    chance is already spent, which makes an endpoint overflow `context-budget`
+    instead of a second summary. A plain answer the crash had already saved is
+    handed to the same completion gate rather than sampled twice, and an attempt
+    that died with its process closes as `stop-unknown` under its own identity
+    before the resend.
+
+    Stop, close and the deadline stay ahead of the read: an input that already
+    ended keeps its own settlement instead of capturing a new History version. */
+function resumeRound(context: TurnContext, signal: AbortSignal, frozen: FrozenAnswer): Round | null {
+  if (context.settled() || signal.aborted) return null;
+  if (expired(context.deadlineAt)) {
+    context.settle({ status: 'failed', code: 'deadline' });
+    return null;
+  }
+  const history = context.readContext();
+  if (context.settled() || signal.aborted) return null;
+  const state = continuationState(history.records, frozen.requestRef);
+  // The interrupted round had already judged this send: recovery keeps its
+  // cause instead of calling the model again.
+  if (state.cause !== null) {
+    context.settle({ status: 'failed', code: state.cause });
+    return null;
+  }
+  if (state.abandoned !== null && !context.recordAttempt(frozen.requestRef, state.abandoned)) return null;
+  return {
+    frozen, recheck: history.recheck, recoverOverflow: () => null, attemptNumber: state.number,
+    ...(state.saved === null ? {} : { saved: state.saved }),
+  };
+}
+
 /** Settle the completion of one received answer, or defer it once.
 
     A delegated conversation first consumes accepted messages and joins its
@@ -166,6 +207,7 @@ async function accept(context: TurnContext, result: DispatchResult): Promise<boo
 async function send(context: TurnContext, signal: AbortSignal, round: Round): Promise<DispatchResult | null> {
   return await dispatchAttempt({
     requestRef: round.frozen.requestRef,
+    ...(round.attemptNumber === undefined ? {} : { attemptNumber: round.attemptNumber }),
     attemptObservation: (ref, number) => context.attemptObservation?.(ref, number),
     request: round.frozen.record,
     protocol: context.protocol,
@@ -225,17 +267,26 @@ async function runTools(context: TurnContext, signal: AbortSignal, result: Dispa
 
     Tool schemas and the dispatch face are captured once before the first
     round. A later MCP refresh updates the session for the next turn and
-    cannot re-parameterize this turn. */
-export async function runTurn(context: TurnContext, signal: AbortSignal): Promise<void> {
+    cannot re-parameterize this turn.
+
+    `resume` is the replacement a compaction adopted before the interruption:
+    it is this same turn's next round, so it is dispatched as frozen and only
+    the rounds after its result build requests. The turn identity, its deadline
+    and its bound input are unchanged — the terminal this drive publishes is the
+    outcome `wait()` was waiting for. */
+export async function runTurn(context: TurnContext, signal: AbortSignal, resume?: FrozenAnswer): Promise<void> {
   const tools = context.tools;
   const face = context.toolChain?.definitions;
+  let frozen = resume;
   while (true) {
     const boundary = context.beforeRound?.();
     if (boundary instanceof Promise) await boundary;
-    const prepared = freeze(context, signal, tools);
+    const position = frozen;
+    frozen = undefined;
+    const prepared = position === undefined ? freeze(context, signal, tools) : resumeRound(context, signal, position);
     const round = prepared instanceof Promise ? await prepared : prepared;
     if (round === null) return;
-    const result = await send(context, signal, round);
+    const result = round.saved ?? await send(context, signal, round);
     if (result === null) return;
     if ((result.toolCalls?.length ?? 0) === 0) {
       if (await accept(context, result)) return;

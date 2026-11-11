@@ -15,7 +15,7 @@ import type { Channel } from '../definitions/channel.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { CONVERSATION_KEY } from '../core/conversation/conversation.js';
 import {
-  frozenModel, resumeCompaction, savedCandidate, SUMMARY_ADOPTED, SUMMARY_BUDGET, unfinishedCompactions,
+  adoptedContinuations, frozenModel, resumeCompaction, savedCandidate, SUMMARY_ADOPTED, SUMMARY_BUDGET, unfinishedCompactions,
 } from '../core/execution/compaction.js';
 import type { CompactionPort, SummaryResume, UnfinishedCompaction } from '../core/execution/compaction.js';
 import { takeModelCall } from '../core/execution/treeQuota.js';
@@ -48,6 +48,35 @@ export function interruptedSummary(session: Session, subject: SummarySubject | n
   if (subject === null) return null;
   if (session.stopAddresses(subject.requestId) || expired(subject.deadlineAt)) return null;
   return unfinishedCompactions(session.journal.records, subject.requestId).length === 0 ? null : subject;
+}
+
+/** The awaiting input whose crash adopted a replacement it never dispatched.
+
+    Adoption is not the input's answer: the replacement request still has to
+    continue its own conversation and turn, so a crash between the commit and
+    the send leaves the same open position as an unfinished summary and must be
+    continued before anything settles the input. Only a position whose
+    conversation this session still holds a carrier for counts: a turn, an
+    investigation or a child that already reached its terminal keeps that
+    terminal, and a stop decision or a reached deadline keeps the settlement it
+    already owns. */
+export function awaitingContinuation(session: Session, subject: SummarySubject | null): SummarySubject | null {
+  if (subject === null) return null;
+  if (session.stopAddresses(subject.requestId) || expired(subject.deadlineAt)) return null;
+  const positions = adoptedContinuations(session.journal.records, subject.requestId);
+  return positions.some(position => continuable(session, position.conversationKey)) ? subject : null;
+}
+
+/** Whether this session still holds the carrier one conversation continues in.
+
+    The main turn, an investigation and a delegated child each own a driver
+    recovery can restart from a frozen request; a conversation whose carrier is
+    gone is not a position this call can continue. */
+function continuable(session: Session, key: string): boolean {
+  if (key === CONVERSATION_KEY) return session.interactive !== null;
+  const child = session.delegation?.children.get(key);
+  if (child !== undefined) return child.record.status === 'working';
+  return session.workflow?.investigationByHistory(key) !== undefined;
 }
 
 /** Finish every compaction this input left in flight and report the one verdict.

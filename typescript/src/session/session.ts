@@ -18,7 +18,7 @@ import type { AttemptRecord } from '../core/model/attempt.js';
 import { skillSources } from '../core/model/selection.js';
 import type { SelectionHost, SelectionSource } from '../core/model/selection.js';
 import { authorizeRequestRead, authorizeSourceRead, skillOutbound } from '../core/model/skillText.js';
-import { conversationInit } from '../core/conversation/conversation.js';
+import { conversationInit, CONVERSATION_KEY } from '../core/conversation/conversation.js';
 import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
 import { BINDING_KEY, bindingRecord, checkedBinding } from '../records/binding.js';
 import { LOOP_KEY } from '../records/loop.js';
@@ -36,10 +36,10 @@ import type { Change, Journal } from '../storage/journal.js';
 import { deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js';
 import { resolveSecret } from './credential.js';
 import { frozenAnswerRef, runGeneration } from './generation.js';
-import { interruptedSummary, resumeInterruptedSummary } from './summaryResume.js';
+import { awaitingContinuation, interruptedSummary, resumeInterruptedSummary } from './summaryResume.js';
 import type { SummarySubject } from './summaryResume.js';
 import { adoptedContinuations } from '../core/execution/compaction.js';
-import type { SummaryResume } from '../core/execution/compaction.js';
+import type { CompactionContinuation, SummaryResume } from '../core/execution/compaction.js';
 import { admitToolBatch, commitModelRequest, failTree, toolCeiling } from '../core/execution/treeQuota.js';
 import type { TreeAdmission, TreeLedger } from '../core/execution/treeQuota.js';
 import { runWorkflow } from '../core/execution/workflow/run.js';
@@ -1696,35 +1696,51 @@ export class Session {
     return { requestId: record.requestId, ...(record.deadlineAt === undefined ? {} : { deadlineAt: record.deadlineAt }) };
   }
 
-  /** The summary resume this call may start, if the position is still open. */
+  /** The compaction position this call may start, if it is still open. */
   private awaitingSummary(): { submission: Submission; subject: SummarySubject } | null {
-    const subject = interruptedSummary(this, this.awaitingRecovery()) ?? this.awaitingContinuation();
+    const recovery = this.awaitingRecovery();
+    const subject = interruptedSummary(this, recovery) ?? awaitingContinuation(this, recovery);
     if (subject === null) return null;
     const submission = this.submissions.get(subject.requestId);
     return submission === undefined ? null : { submission, subject };
   }
 
-  /** The awaiting input whose crash adopted a child replacement it never sent.
+  /** Whether this input's own carrier already published a terminal.
 
-      Adoption is not the input's answer: the child's own turn still has to take
-      the replacement, so a crash between the two leaves the same open position
-      as an unfinished summary and must be continued before anything settles the
-      input. */
-  private awaitingContinuation(): SummarySubject | null {
-    const pending = this.awaitingRecovery();
-    if (pending === null || this.delegation === null) return null;
-    return this.hasAdoptedChildPosition(pending.requestId) ? pending : null;
+      A workflow or loop input settles through its record; an interactive one
+      keeps the delivery state that included it and the turn is its terminal. */
+  private carrierSettled(requestId: string): boolean {
+    return this.inputSettled(requestId) || (this.interactive?.turnSettled(requestId) ?? false);
   }
 
-  /** Whether one input still owes a dispatch to an adopted child replacement. */
-  private hasAdoptedChildPosition(requestId: string): boolean {
-    const delegation = this.delegation;
-    if (delegation === null) return false;
-    for (const child of delegation.children.values()) {
-      if (child.record.requestId !== requestId || child.record.status !== 'working') continue;
-      if (adoptedContinuations(this.journal.records, requestId, child.record.key).length > 0) return true;
+  /** Dispatch every replacement one input's conversations still owe.
+
+      Descendants go first: an interactive completion gate waits for its
+      children, so a continuing parent must not see a child that still holds an
+      adopted replacement closed as an interrupted position. Each position then
+      names its own conversation, whose carrier drives it to that carrier's own
+      terminal; the input's settlement stays with this recovery task. A stopped,
+      closed or settled input ends the loop, and a blocked checkpoint keeps its
+      recovery position for a later allowed call. */
+  private async continueAdopted(submission: Submission, requestId: string): Promise<void> {
+    await this.continueAdoptedChildren(requestId);
+    // One snapshot: a drive that publishes its own terminal does not have to
+    // re-derive the same positions, and one that fails before writing leaves
+    // this call unable to dispatch the same replacement twice.
+    const positions = adoptedContinuations(this.journal.records, requestId);
+    for (const position of positions) {
+      if (this.closing || this.carrierSettled(requestId)) return;
+      const current = this.inputs.get(requestId);
+      if (current !== undefined && this.isBlockedCheckpoint(current)) return;
+      const interactive = this.interactive;
+      if (interactive !== null && position.conversationKey === CONVERSATION_KEY) {
+        await interactive.continueTurn(submission, requestId, position);
+        continue;
+      }
+      if (this.workflow?.investigationByHistory(position.conversationKey) !== undefined) {
+        await this.continueInvestigation(submission, requestId, position);
+      }
     }
-    return false;
   }
 
   /** Dispatch every replacement one input's child conversations still owe.
@@ -1738,10 +1754,26 @@ export class Session {
     if (delegation === null) return;
     for (const child of [...delegation.children.values()]) {
       if (child.record.requestId !== requestId || child.record.status !== 'working') continue;
-      for (const position of adoptedContinuations(this.journal.records, requestId, child.record.key)) {
+      const positions = adoptedContinuations(this.journal.records, requestId)
+        .filter(position => position.conversationKey === child.record.key);
+      for (const position of positions) {
         await continueChild(delegation, child.record.key, position);
       }
     }
+  }
+
+  /** Continue one investigation from the replacement it adopted before the crash.
+
+      The awaiting input is bound to its latest committed checkpoint first, so
+      the drive reads the same workflow state and cancel signal this session
+      owns; its end candidate commits into the same checkpoint entry, and the
+      settlement that follows advances from that saved checkpoint. */
+  private async continueInvestigation(submission: Submission, requestId: string, position: CompactionContinuation): Promise<void> {
+    const workflow = this.workflow;
+    const record = this.inputs.get(requestId);
+    if (workflow === null || record === undefined) throw new ServiceError('corrupt-session', 503);
+    workflow.bind(submission, record, this.journal.records.get(WORKFLOW_KEY));
+    await workflow.continueInvestigation(position);
   }
 
   /** Start the summary resume the awaiting input's own position owns.
@@ -1763,14 +1795,23 @@ export class Session {
     return this.summaryResume !== null;
   }
 
-  /** Finish the interrupted compaction, then settle its input normally.
+  /** Finish the interrupted compaction, continue its adopted replacement, then settle.
 
       An exhausted opportunity is the input's own budget failure, which is what
       the interrupted round would have ended as; anything else — an adopted
       block, a refused resume or a superseded position — leaves the input's
       settlement to the same path it would have taken without a compaction,
-      after the adopted block exists. */
+      after the adopted block exists.
+
+      An adopted replacement is not the input's answer: the conversation whose
+      round was compacting continues it on its own identity before the input's
+      own settlement, exactly as the interrupted round would. That drive can
+      reach its own terminal, which already carried the queue or schedule
+      consequence, or publish a blocked checkpoint that keeps the recovery
+      position for a later allowed call. A saved stop decision and a reached
+      deadline keep their own settlement instead. */
   private async finishSummary(pending: { submission: Submission; subject: SummarySubject }): Promise<void> {
+    const requestId = pending.subject.requestId;
     try {
       let verdict: SummaryResume = null;
       try {
@@ -1780,26 +1821,33 @@ export class Session {
         if (!(error instanceof ServiceError)) throw error;
         verdict = null;
       }
-      // Sampling is over: from here the settlement owns the input, so a
-      // repeated recover() may run its own path again.
-      if (this.summaryResume === pending.submission) this.summaryResume = null;
       // A close began meanwhile: it publishes the stop-unknown projection in
       // memory and keeps the checkpoint, so this settlement writes nothing.
       if (this.closing) return;
       try {
-        // An adopted replacement is not the input's answer: the conversation
-        // whose round was compacting continues it on its own identity before
-        // the input's own settlement, exactly as the interrupted round would.
-        // A saved stop or a reached deadline keeps that settlement instead.
-        const current = this.inputs.get(pending.subject.requestId);
+        const current = this.inputs.get(requestId);
         const concluded = current !== undefined && (this.stoppedTerminal(current) !== null || expired(current.deadlineAt));
-        if (verdict !== 'context-budget' && !concluded) await this.continueAdoptedChildren(pending.subject.requestId);
+        if (verdict !== 'context-budget' && !concluded) await this.continueAdopted(pending.submission, requestId);
+        const continued = this.inputs.get(requestId);
+        if (continued !== undefined && this.isBlockedCheckpoint(continued)) {
+          // The continuation itself found the decision unavailable: that
+          // checkpoint is the position a later allowed recover re-enters, so
+          // this call neither settles nor samples it again.
+          this.recovering = pending.submission;
+          return;
+        }
+        // The continuation published its own terminal through the ordinary
+        // path, which already carried the queue promotion or schedule revision.
+        if (this.closing || this.carrierSettled(requestId)) return;
+        // Sampling and dispatch are over: from here the settlement owns the
+        // input, so a repeated recover() may run its own path again.
+        if (this.summaryResume === pending.submission) this.summaryResume = null;
         let resume: (() => boolean) | null = null;
         if (verdict === 'context-budget') {
           const interactive = this.interactive;
           if (interactive !== null) resume = interactive.settleRecovery(verdict);
           else {
-            const record = this.inputs.get(pending.subject.requestId);
+            const record = this.inputs.get(requestId);
             if (record !== undefined) this.failInput(pending.submission, record, verdict);
           }
         } else {

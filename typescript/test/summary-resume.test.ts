@@ -224,7 +224,7 @@ test('an in-flight summary resumes its own request and adopts its second attempt
   const source = span.source, summary = span.summary;
   assert.equal((h.session.journal.records.get(`attempt:${summary}:1`) as Fact).status, 'pending');
 
-  const coldProtocol = new Script([text(SHORT_SUMMARY)]);
+  const coldProtocol = new Script([text(SHORT_SUMMARY), text('done')]);
   const cold = h.cold(coldProtocol);
   assert.equal((cold.session.journal.records.get(`attempt:${summary}:1`) as Fact).status, 'pending');
   const submission = await cold.session.submit('r2', 'ignored on replay');
@@ -232,10 +232,11 @@ test('an in-flight summary resumes its own request and adopts its second attempt
   // 同一次续做不会被重复启动:第二次调用既不采样也不改写输入。
   assert.equal(cold.session.recover(), false);
   protocol.released.resolve();
-  assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'result-unknown' });
+  // 采用不是输入的答案:替代在原 turn 上继续并完成它。
+  assert.deepEqual(await bounded(submission.wait()), { status: 'completed', output: 'done' });
 
-  // 同一条 summary 请求的第 2 次 attempt,provider 只被调用一次。
-  assert.equal(coldProtocol.requests.length, 1);
+  // 同一条 summary 请求的第 2 次 attempt,然后是采用后替代的派发。
+  assert.equal(coldProtocol.requests.length, 2);
   const frozen = cold.session.journal.records.get(`request:${summary}`) as FrozenRequest;
   assert.equal(coldProtocol.requests[0]!.payload.messages[1]!.content, frozen.messages[1]!.content);
   const records = cold.session.journal.records;
@@ -263,7 +264,7 @@ test('a saved candidate is adopted without sampling it again', async t => {
   // The first host callback after the candidate is saved is the adoption
   // recheck: that is the crash window this case freezes.
   let cold: Cold | undefined;
-  const coldProtocol = new Script([]);
+  const coldProtocol = new Script([text('done')]);
   h.setAuthorize(() => {
     if (summaryReturned && cold === undefined) cold = h.cold(coldProtocol, () => true);
     return true;
@@ -278,10 +279,10 @@ test('a saved candidate is adopted without sampling it again', async t => {
 
   const submission = await cold!.session.submit('r2', 'ignored on replay');
   assert.equal(cold!.session.recover(), true);
-  assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'result-unknown' });
+  assert.deepEqual(await bounded(submission.wait()), { status: 'completed', output: 'done' });
 
-  // 已保存正文:校验后直接采用,零重采样、零新 attempt。
-  assert.equal(coldProtocol.requests.length, 0);
+  // 已保存正文:校验后直接采用,零重采样、零新 attempt;只有替代被派发一次。
+  assert.equal(coldProtocol.requests.length, 1);
   const records = cold!.session.journal.records;
   const [first, second] = attempts(records, summary);
   assert.equal(first!.text, SHORT_SUMMARY);
@@ -297,20 +298,24 @@ test('an already adopted position is not compacted again', async t => {
   const { span } = await heldSummary(h);
   assert.ok(span.replacement !== undefined);
 
-  const coldProtocol = new Script([]);
+  const coldProtocol = new Script([text('done')]);
   const cold = h.cold(coldProtocol);
   const submission = await cold.session.submit('r2', 'ignored on replay');
   assert.equal(cold.session.recover(), true);
   protocol.released.resolve();
-  assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'result-unknown' });
+  assert.deepEqual(await bounded(submission.wait()), { status: 'completed', output: 'done' });
 
-  // 已采用:不再压缩,也不再调用摘要模型。
-  assert.equal(coldProtocol.requests.length, 0);
+  // 已采用:不再压缩,也不再调用摘要模型;只有原 turn 上的替代被派发一次。
+  assert.equal(coldProtocol.requests.length, 1);
   const records = cold.session.journal.records;
   assert.equal(compactions(records).length, 1);
   assert.deepEqual(summaries(records), [`request:${span.summary}`]);
   assert.equal((records.get(`attempt:${span.summary}:1`) as Fact).status, 'succeeded');
   assert.equal(compactions(records)[0]!.replacement, span.replacement);
+  // 崩溃遗留的替代 attempt 按原身份收尾,重发用下一序号。
+  const [abandoned, resent] = attempts(records, span.replacement!);
+  assert.deepEqual([abandoned!.status, (abandoned!.error as Fact).code], ['failed', 'stop-unknown']);
+  assert.equal(resent!.status, 'succeeded');
 });
 
 test('a spent second attempt settles the input as context-budget', async t => {
@@ -377,7 +382,7 @@ test('a refused resume writes nothing and keeps the interruption for a later cal
   const { span } = await heldSummary(h);
 
   let allowed = false;
-  const coldProtocol = new Script([text(SHORT_SUMMARY)]);
+  const coldProtocol = new Script([text(SHORT_SUMMARY), text('done')]);
   const cold = h.cold(coldProtocol, access => (access.action === 'execute' ? allowed : true));
   const submission = await cold.session.submit('r2', 'ignored on replay');
   const before = cold.session.journal.seq;
@@ -390,8 +395,9 @@ test('a refused resume writes nothing and keeps the interruption for a later cal
   allowed = true;
   assert.equal(cold.session.recover(), true);
   protocol.released.resolve();
-  assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'result-unknown' });
-  assert.equal(coldProtocol.requests.length, 1);
+  assert.deepEqual(await bounded(submission.wait()), { status: 'completed', output: 'done' });
+  // 获准后重发一次摘要,再派发采用后的替代。
+  assert.equal(coldProtocol.requests.length, 2);
   assert.equal((cold.session.journal.records.get(`attempt:${span.summary}:2`) as Fact).status, 'succeeded');
 });
 
@@ -453,17 +459,17 @@ test('recovery spends no second logical model call', async t => {
   const h = harness(t, protocol);
   const { span } = await heldSummary(h);
 
-  const coldProtocol = new Script([text(SHORT_SUMMARY)]);
+  const coldProtocol = new Script([text(SHORT_SUMMARY), text('done')]);
   const cold = h.cold(coldProtocol);
   const before = logicalModelCalls(cold.session.journal.records, 'r2');
   assert.equal(before, 2);
   const submission = await cold.session.submit('r2', 'ignored on replay');
   assert.equal(cold.session.recover(), true);
   protocol.released.resolve();
-  assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'result-unknown' });
+  assert.deepEqual(await bounded(submission.wait()), { status: 'completed', output: 'done' });
 
   // 摘要重发沿用原请求、替换请求带 replaces:都不是新的逻辑模型调用。
-  assert.equal(coldProtocol.requests.length, 1);
+  assert.equal(coldProtocol.requests.length, 2);
   const records = cold.session.journal.records;
   assert.ok(compactions(records)[0]!.replacement !== undefined);
   assert.equal(logicalModelCalls(records, 'r2'), before);

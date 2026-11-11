@@ -21,17 +21,18 @@ import { END_FEEDBACK } from '../../tool/end.js';
 import { cancelledAttempt, dispatchAttempt } from '../dispatch.js';
 import type { Investigation } from './investigation.js';
 import { appendChange } from './investigation.js';
-import { compactBeforeDispatch, followCompaction } from '../compaction.js';
+import { compactBeforeDispatch, continuationState, followCompaction } from '../compaction.js';
 import type { FrozenAnswer } from '../compaction.js';
 import { takeModelCall } from '../treeQuota.js';
 import type { ConversationSpend } from '../treeQuota.js';
 import type { WorkflowPort } from './port.js';
 
-/** What one frozen round hands its dispatch: the payload, its history recheck, and the one overflow chance. */
+/** What one frozen round hands its dispatch: the payload, its history recheck, the one overflow chance. */
 type Round = {
   readonly frozen: FrozenAnswer;
   recheck(): void;
   recoverOverflow(): FrozenAnswer | null | Promise<FrozenAnswer | null>;
+  readonly attemptNumber?: number;
 };
 
 /** Freeze one authorized fixed History projection and compact before dispatch.
@@ -89,7 +90,8 @@ function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Prom
 async function send(port: WorkflowPort, carrier: Investigation, round: Round): Promise<DispatchResult | null> {
   return await dispatchAttempt({
     requestRef: round.frozen.requestRef,
-    attemptObservation: (ref, number) => port.attemptObservation?.(ref, number),
+    ...(round.attemptNumber === undefined ? {} : { attemptNumber: round.attemptNumber }),
+    attemptObservation: (ref: string, number: number) => port.attemptObservation?.(ref, number),
     request: round.frozen.record,
     protocol: port.protocol,
     provider: carrier.binding.provider,
@@ -186,6 +188,45 @@ export async function runRound(port: WorkflowPort, carrier: Investigation, chain
   if (round === null) return false;
   const result = await send(port, carrier, round);
   if (result === null) return false;
+  return await keep(port, carrier, chain, result);
+}
+
+/** Dispatch a replacement a compaction adopted before the interruption.
+
+    The replacement belongs to this investigation's own conversation and turn,
+    so it is this round on the same carrier: no request is frozen, the locked
+    tool face and history stay committed, and `replaces` keeps it the same
+    logical answer. `compactionAttempted` spends the one chance, so an endpoint
+    overflow is `context-budget` instead of a second summary.
+
+    A plain answer the crash already saved is handed on rather than sampled
+    twice; the attempt the crash left pending closes as `stop-unknown` under its
+    own identity before the resend; a send the interrupted round had already
+    judged keeps that cause. */
+export async function runFrozenRound(port: WorkflowPort, carrier: Investigation, chain: ToolChain, position: FrozenAnswer): Promise<boolean> {
+  if (expired(port.deadline())) {
+    port.fail('deadline');
+    return false;
+  }
+  takeModelCall(spend(port, carrier));
+  const history = port.readContext(carrier.conversation.key);
+  if (port.settled() || port.signal.aborted) return false;
+  const state = continuationState(history.records, position.requestRef);
+  if (state.cause !== null) {
+    port.fail(state.cause);
+    return false;
+  }
+  if (state.abandoned !== null && !port.recordAttempt(position.requestRef, state.abandoned)) return false;
+  if (state.saved !== null) return await keep(port, carrier, chain, state.saved);
+  const result = await send(port, carrier, {
+    frozen: position, recheck: history.recheck, recoverOverflow: () => null, attemptNumber: state.number,
+  });
+  if (result === null) return false;
+  return await keep(port, carrier, chain, result);
+}
+
+/** Keep one received result: a plain stop with its feedback, or its tool batch. */
+async function keep(port: WorkflowPort, carrier: Investigation, chain: ToolChain, result: DispatchResult): Promise<boolean> {
   if ((result.toolCalls?.length ?? 0) === 0) {
     rememberPlainText(port, carrier, result);
     return true;

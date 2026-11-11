@@ -22,7 +22,8 @@ import type { Investigation } from './investigation.js';
 import type { WorkflowPort } from './port.js';
 import { invocationPort } from './invocation.js';
 import { sampleDirect } from './request.js';
-import { runRound } from './round.js';
+import { runFrozenRound, runRound } from './round.js';
+import type { FrozenAnswer } from '../compaction.js';
 
 /** The committed facts of one investigation tool call the parent flow may read. */
 export type ToolFacts = {
@@ -257,17 +258,48 @@ export class WorkflowContext {
   /** Drive the tool loop until its validated end candidate.
 
       A delegating investigation resumes its suspended waits and consumes
-      accepted messages before every round, like an interactive main turn. */
-  private async drive(carrier: Investigation): Promise<unknown> {
+      accepted messages before every round, like an interactive main turn.
+
+      `resume` is the replacement a compaction adopted before the interruption:
+      it is this investigation's next round on the same conversation and turn,
+      so the drive continues it as frozen instead of rebuilding the checkpoint
+      or sampling the answer again; only the rounds after its result build
+      requests. */
+  private async drive(carrier: Investigation, resume?: FrozenAnswer): Promise<unknown> {
     const outcome: { candidate?: unknown } = {};
     const settle = (settled: TurnOutcome, extra?: readonly Change[]): boolean | void => this.settle(carrier, settled, outcome, extra);
     const chain = chainOf(this.port, carrier, settle);
+    let frozen = resume;
     while (!this.port.settled() && outcome.candidate === undefined) {
       await resumeCoordination(this.port, carrier);
-      if (!(await runRound(this.port, carrier, chain))) break;
+      const position = frozen;
+      frozen = undefined;
+      const continued = position === undefined
+        ? await runRound(this.port, carrier, chain)
+        : await runFrozenRound(this.port, carrier, chain, position);
+      if (!continued) break;
     }
     if (outcome.candidate === undefined) throw new ServiceError('invalid-workflow-call');
     return clone(outcome.candidate);
+  }
+
+  /** Continue one active investigation from a replacement adopted before the interruption.
+
+      The position belongs to this investigation's own conversation and turn, so
+      the drive above takes it as the next round and its end candidate commits
+      into the same checkpoint entry; the workflow advance then resumes from
+      that entry like it does for any completed investigation. The key is held
+      as this invocation's active work, exactly as `investigate` holds the one it
+      opened, so the candidate commit reads the same live ownership. */
+  async continueInvestigation(carrier: Investigation, position: FrozenAnswer): Promise<void> {
+    this.check();
+    if (this.active.has(carrier.key)) throw new ServiceError('invalid-workflow-call');
+    this.active.add(carrier.key);
+    try {
+      await this.drive(carrier, position);
+    } finally {
+      this.active.delete(carrier.key);
+    }
   }
 
   /** Commit a validated candidate, or map a tool-driven stop onto this input.

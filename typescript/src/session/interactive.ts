@@ -9,6 +9,8 @@ import type { SubmissionResult } from '../core/surface/views.js';
 import { artifactsDirOf } from '../core/tool/evidence.js';
 import { runTurn } from '../core/execution/interactive/turn.js';
 import type { TurnContext } from '../core/execution/interactive/turn.js';
+import type { FrozenAnswer } from '../core/execution/compaction.js';
+import type { FrozenRequest } from '../core/model/request.js';
 import { effectiveTools, modelTools } from '../core/tool/registry.js';
 import { loadCalls } from '../core/tool/records.js';
 import type { ToolChain } from '../core/tool/batch.js';
@@ -822,10 +824,32 @@ export class InteractiveSession {
     return true;
   }
 
-  /** Drive one started turn to its persisted outcome. */
-  private async drive(submission: Submission, requestId: string): Promise<void> {
+  /** Continue the interrupted turn from a replacement a compaction adopted.
+
+      The replacement is the round frozen before the interruption, so this drive
+      is the same turn on the same conversation: no turn opens, the queued
+      inputs stay behind it, and its terminal is the outcome `wait()` returns.
+      Suspended children are rebuilt and the other interrupted children close
+      through the same restart rule an ordinary resume uses, because this turn's
+      completion gate waits for them.
+
+      The caller has already opened the position behind the `execute` gate and
+      re-armed the submission; every round still rechecks that grant and the
+      original deadline before its own send. */
+  async continueTurn(submission: Submission, requestId: string, position: { readonly replacement: string; readonly replacementRequest: FrozenRequest }): Promise<void> {
+    const turn = this.turnOf(requestId);
+    if (turn === undefined) throw corrupt();
+    if (turn.status !== 'running' || this.session.inputSettled(requestId)) return;
+    const delegation = this.session.delegation;
+    if (delegation !== null) resumeAfterRestart(delegation, turn.turnId);
+    await this.drive(submission, requestId, { requestRef: position.replacement, record: position.replacementRequest });
+  }
+
+  /** Drive one started turn to its persisted outcome.
+      `resume` continues an adopted replacement as this turn's next round. */
+  private async drive(submission: Submission, requestId: string, resume?: FrozenAnswer): Promise<void> {
     try {
-      await runTurn(this.context(requestId), submission.signal);
+      await runTurn(this.context(requestId), submission.signal, resume);
     } catch (error) {
       const code = error instanceof ServiceError ? error.code : 'internal-error';
       try {

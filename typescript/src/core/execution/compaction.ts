@@ -14,12 +14,13 @@ import type { CompactionRecord, Span } from '../context/compaction.js';
 import { buildInteractiveMessages } from '../context/messages.js';
 import type { HistoryMessage } from '../context/messages.js';
 import type { ConversationMessage } from '../conversation/conversation.js';
-import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../model/attempt.js';
+import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, stoppedUnknownAttempt, succeededAttempt } from '../model/attempt.js';
 import type { AttemptRecord } from '../model/attempt.js';
 import { buildRequest } from '../model/request.js';
 import type { ObservationPort } from '../model/observation.js';
 import type { FrozenRequest } from '../model/request.js';
 import { cancelledAttempt } from './dispatch.js';
+import type { DispatchResult } from './dispatch.js';
 
 /** Consumer fields only: session History supplies this structural result. */
 export type ContextHistory = {
@@ -337,28 +338,32 @@ export type CompactionContinuation = {
   /** The adopted request that continues the original conversation and turn. */
   readonly replacement: string;
   readonly replacementRequest: FrozenRequest;
+  /** The conversation whose own carrier continues the replacement. */
+  readonly conversationKey: string;
 };
 
-/** Adopted replacements one input still owes one conversation.
+/** Adopted replacements one input still owes its conversations.
 
     An adoption is not the input's answer: the replacement request is what
     continues the original conversation and turn. The position stays open while
     the replacement is still the latest answer of its own input, so a later
     answer retires it exactly like an unfinished summary, and the caller decides
     whether that conversation's carrier can still take it. */
-export function adoptedContinuations(records: ReadonlyMap<string, unknown>, requestId: string, conversationKey: string): CompactionContinuation[] {
+export function adoptedContinuations(records: ReadonlyMap<string, unknown>, requestId: string): CompactionContinuation[] {
   const found: CompactionContinuation[] = [];
   for (const span of checkedCompactions(records).values()) {
     const replacementRef = span.replacement;
     if (replacementRef === undefined) continue;
     const source = records.get(`request:${span.source}`);
-    if (!ownedAnswer(source, requestId) || frozenConversation(source) !== conversationKey) continue;
+    if (!ownedAnswer(source, requestId)) continue;
+    const conversationKey = frozenConversation(source);
+    if (conversationKey === undefined) throw new ServiceError('corrupt-session', 503);
     const replacement = records.get(`request:${replacementRef}`);
     if (!isJsonObject(replacement) || replacement.purpose !== 'answer' || replacement.replaces !== span.source) {
       throw new ServiceError('corrupt-session', 503);
     }
     if (superseded(records, replacementRef, requestId)) continue;
-    found.push({ source: span.source, replacement: replacementRef, replacementRequest: replacement as FrozenRequest });
+    found.push({ source: span.source, replacement: replacementRef, replacementRequest: replacement as FrozenRequest, conversationKey });
   }
   return found;
 }
@@ -376,6 +381,24 @@ function superseded(records: ReadonlyMap<string, unknown>, source: string, reque
   return false;
 }
 
+/** Every committed attempt of one frozen request, oldest first.
+
+    Journal records keep first-insertion order, but the attempt id carries the
+    ordinal a resend continues from and the same number can be recorded under
+    both its keyed and legacy forms, so the forms are deduplicated and ordered
+    by that ordinal here. */
+function attemptForms(records: ReadonlyMap<string, unknown>, requestRef: string): { readonly number: number; readonly value: Record<string, unknown> }[] {
+  const forms: Array<{ id: string; value: Record<string, unknown>; requestRef: string; number: number }> = [];
+  for (const [id, value] of records) {
+    const parsed = parseAttemptKey(id);
+    if (parsed === null || parsed.requestRef !== requestRef || !isJsonObject(value)) continue;
+    const number = parsed.number ?? (typeof value.number === 'number' ? value.number : 0);
+    if (!Number.isSafeInteger(number) || number < 1) continue;
+    forms.push({ id, value, requestRef, number });
+  }
+  return uniqueAttemptForms(forms).sort((left, right) => left.number - right.number);
+}
+
 /** The candidate one interrupted summary already saved, if its send ended.
 
     The succeeded attempt keeps the whole answer; a request result written
@@ -383,17 +406,7 @@ function superseded(records: ReadonlyMap<string, unknown>, source: string, reque
     record survived. Neither carries the tool calls the original result had,
     so a summary that ended on `tools` is still refused as not stopped. */
 export function savedCandidate(records: ReadonlyMap<string, unknown>, summaryRef: string): ModelResult | null {
-  const forms: Array<{ id: string; value: { status?: unknown; text?: unknown; stop?: unknown; number: number }; requestRef: string; number: number }> = [];
-  for (const [id, value] of records) {
-    const parsed = parseAttemptKey(id);
-    if (parsed === null || parsed.requestRef !== summaryRef || !isJsonObject(value)) continue;
-    const number = parsed.number ?? (typeof value.number === 'number' ? value.number : 0);
-    if (!Number.isSafeInteger(number) || number < 1) continue;
-    forms.push({ id, value: value as { status?: unknown; text?: unknown; stop?: unknown; number: number }, requestRef: summaryRef, number });
-  }
-  const succeeded = uniqueAttemptForms(forms)
-    .filter(form => form.value.status === 'succeeded')
-    .sort((left, right) => left.number - right.number).at(-1);
+  const succeeded = attemptForms(records, summaryRef).filter(form => form.value.status === 'succeeded').at(-1);
   if (succeeded !== undefined) {
     const candidate = candidateOf(succeeded.value.text, succeeded.value.stop);
     if (candidate === null) throw new ServiceError('corrupt-session', 503);
@@ -409,6 +422,62 @@ function candidateOf(text: unknown, stop: unknown): ModelResult | null {
   if (typeof text !== 'string') return null;
   if (stop !== 'stop' && stop !== 'tools' && stop !== 'length') return null;
   return { text, stop };
+}
+
+/** What continuing one adopted replacement starts from.
+
+    `saved` is the plain answer the crash already committed: it is handed to the
+    same result handler instead of being sampled again. `abandoned` is the
+    attempt the crash left pending, closed as `stop-unknown` under its own
+    identity, so the resend is that request's next ordinal instead of a second
+    send of the same one. `cause` is a failure the interrupted round had already
+    judged: recovery keeps that verdict and does not call the model again.
+    `number` is the ordinal a resend uses. */
+export type ContinuationState = {
+  readonly saved: DispatchResult | null;
+  readonly abandoned: AttemptRecord | null;
+  readonly cause: string | null;
+  readonly number: number;
+};
+
+/** Read what one frozen replacement's committed attempts already fixed.
+
+    A result that declared tool calls is not reconstructed here: its arguments
+    may exist only in the process that was lost, so that send is repeated at the
+    next ordinal. */
+export function continuationState(records: ReadonlyMap<string, unknown>, requestRef: string): ContinuationState {
+  const latest = attemptForms(records, requestRef).at(-1);
+  const number = (latest?.number ?? 0) + 1;
+  if (latest === undefined) return { saved: null, abandoned: null, cause: null, number };
+  const status = latest.value.status;
+  if (status === 'pending') {
+    return { saved: null, abandoned: stoppedUnknownAttempt(latest.value as unknown as AttemptRecord), cause: null, number };
+  }
+  if (status === 'failed') {
+    const error = latest.value.error;
+    const code = isJsonObject(error) && typeof error.code === 'string' ? error.code : 'internal-error';
+    // A stop-unknown terminal is the crash itself, not a verdict: the resend
+    // continues the same request at the next ordinal.
+    return { saved: null, abandoned: null, cause: code === 'stop-unknown' ? null : code, number };
+  }
+  if (status === 'succeeded') {
+    return { saved: plainAnswer(latest.value, requestRef), abandoned: null, cause: null, number };
+  }
+  return { saved: null, abandoned: null, cause: null, number };
+}
+
+/** One succeeded attempt as the plain answer it committed, or null.
+
+    Only a complete plain stop is an answer the conversation can take again: a
+    result with tool calls, a truncated body or no copied blocks is resent. */
+function plainAnswer(attempt: Record<string, unknown>, requestRef: string): DispatchResult | null {
+  const blocks = attempt.blocks;
+  if (attempt.stop !== 'stop' || typeof attempt.text !== 'string' || !Array.isArray(blocks)) return null;
+  return {
+    text: attempt.text, stop: 'stop',
+    blocks: structuredClone(blocks as NonNullable<DispatchResult['blocks']>),
+    responseRef: requestRef,
+  };
 }
 
 /** The model one frozen request was sampled with, as its own record carries it.
