@@ -35,6 +35,7 @@ from ...util.json_copy import clone
 from ...util.time import expired, now
 from ..tool.dispatch import check_execution
 from .generation import started_at
+from .tree_quota import commit_model_request
 from ..model.skill_text import outbound
 
 COMPACT_ORIGINS = frozenset({
@@ -80,7 +81,9 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
     if not fits(estimate_input_tokens(summary), budget):
         return frozen
     previous_ref = previous["source"] if previous is not None else None
-    _start(carrier, request_ref, request, span, summary_ref, summary, previous_ref)
+    if not _start(carrier, record, request_ref, request, span, summary_ref,
+                  summary, previous_ref):
+        return frozen
     candidate = await _sample(carrier, record, summary_ref, summary, secret,
                               history.recheck)
     if not _can_continue(carrier, record):
@@ -167,22 +170,26 @@ def _summary_request(source, entry, request_ref, messages, span, request, histor
     return summary_ref, summary, payload["references"]
 
 
-def _start(carrier, request_ref, request, span, summary_ref, summary,
-           previous) -> None:
+def _start(carrier, record, request_ref, request, span, summary_ref, summary,
+           previous) -> bool:
     """Commit the marker, the range and the summary request before sampling.
 
     Design §8.5 puts all three in one commit ahead of the summary stage, so
     replay retains the complete start facts and marks this preparation
     position as spent. The summary request has its own reference and never
-    re-enters the trigger; interrupted-summary recovery is separate.
+    re-enters the trigger; interrupted-summary recovery is separate. A shared
+    model quota that cannot fit the summary fails the input instead, and
+    leaves this position unmarked so the summary was never frozen.
     """
     batch = [{"id": "request:" + request_ref,
               "value": {**request, "compactionAttempted": True}},
              {"id": compaction_key(request_ref),
               "value": new_compaction(request_ref, summary_ref, span, previous)},
              {"id": "request:" + summary_ref, "value": summary}]
-    carrier.append(batch)
+    if not commit_model_request(carrier, record, batch):
+        return False
     carrier.apply_batch(batch)
+    return True
 
 
 async def _sample(carrier, record, summary_ref, request, secret, recheck):

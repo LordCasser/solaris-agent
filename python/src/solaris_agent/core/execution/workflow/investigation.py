@@ -230,9 +230,10 @@ def take_model_call(carrier) -> None:
     The original submission and scoped conversation key retain spend across
     recovery turns, including pending and stop-unknown attempts. A summary
     sampled for this conversation spends the same ceiling; ask, child and
-    other conversations do not. This is the existing per-conversation limit,
-    not an input-tree quota. The shared snapshot reader resolves attempt
-    identities and mixed journal key forms.
+    other conversations do not. This is the host per-conversation ceiling
+    (``model-limit``). A ``maxModelCalls`` fixed on the input selection is a
+    separate tree quota, checked when the request is frozen. The shared
+    snapshot reader resolves attempt identities and mixed journal key forms.
     """
     ceiling = carrier.channel.limits.get("maxModelCalls")
     if ceiling is None:

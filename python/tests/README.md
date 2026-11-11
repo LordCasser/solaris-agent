@@ -12,6 +12,8 @@ P1 第二批回归测试(见 `test_p1b.py`,18 项,对应 F5/F6 review 九项):�
 
 配置接纳(D3,见 `test_admission_configuration.py`,6 项):新输入按当时 `selection` 派发模型、额度、工具和预设前缀;同一输入的后续轮不改选;冷重开不把已接纳输入改写成后来的显式层;rewind 后新分支继承截点默认层,旧输入的 `selection` 不变;`{}` 与 rebind 只作用于其后的输入;接纳批写失败时选择与 turn 都不落盘。
 
+输入树额度(D7,见 `test_tree_limits.py`):selection 固定的 `maxModelCalls`/`maxToolCalls` 按外部 submission 累计根、调查、child 与摘要;超额模型请求不冻结,超额工具批次不执行并以 `model-call-limit`/`tool-call-limit` 收尾。未开放这两个字段时,调查仍用 channel 的 `model-limit`。摘要重试与 `replaces` 不另计;取消 child 不退回已冻结请求。
+
 
 **文件**
 

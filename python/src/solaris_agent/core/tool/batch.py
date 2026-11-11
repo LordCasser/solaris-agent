@@ -22,6 +22,8 @@ from ...errors import ServiceError
 from ...records import checkpoint
 from ...util.ids import new_ref
 from ...util.time import expired, parse, seconds_until
+from ..execution.tree_quota import (TOOL_CODE, admit_tool_batch, fail_tree,
+                                   tool_ceiling)
 from . import (arguments, dispatch, end, evidence, model_projection, read_artifact,
                receipt)
 
@@ -593,12 +595,29 @@ async def run_batch(carrier, record, calls, complete, *, response=None,
     face = carrier.tools if tools is None else tools
     turn_id = record["turnId"]
     dispatch.check_execution(carrier)
+    decision = admit_tool_batch(carrier, record, calls)
+    if decision == "settled":
+        return False
+    if decision == "over":
+        # The original calls and their unexecuted receipts are the quota
+        # facts. Nothing in the batch is prepared or dispatched.
+        receipt.commit_assistant(carrier, turn_id, calls, None,
+                                 response=response)
+        for call in calls:
+            _reject(carrier, record, call, TOOL_CODE)
+        fail_tree(carrier, record, TOOL_CODE)
+        return False
     if _over_limit(carrier, turn_id, calls):
         raise ServiceError("tool-limit")
     parallel = carrier.channel.limits.get("maxConcurrentTools", 1) > 1
     mixed_end = any(call["name"] == "end" for call in calls)
+    # A shared quota has to reserve every new call ref before the first
+    # await, or a sibling batch can pass the same remainder.
+    reserve = tool_ceiling(carrier, record) is not None
+    placeholder = (parallel and not mixed_end) or (
+        reserve and not (mixed_end and len(calls) > 1))
     receipt.commit_assistant(carrier, turn_id, calls,
-                             record if parallel and not mixed_end else None,
+                             record if placeholder else None,
                              response=response)
     if mixed_end:
         if len(calls) > 1:

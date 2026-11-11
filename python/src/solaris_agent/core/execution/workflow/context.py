@@ -13,6 +13,7 @@ from ...model.selection import apply_selection, attach_sources
 from ...model.skill_text import outbound
 from ..generation import (failed_attempt, request_attribution,
                           resolve_secret, started_at, stop_text)
+from ..tree_quota import MODEL_CODE, commit_model_request
 from ..qualification import consume_task
 from . import investigation
 
@@ -279,7 +280,10 @@ async def _sample(context, key, config, entry, provider, material) -> str:
                                              owner=owner)
         attach_sources(request, record)
         context._execution_check()
-        session.append([{"id": "request:" + request_ref, "value": request}])
+        if not commit_model_request(
+                session, record,
+                [{"id": "request:" + request_ref, "value": request}]):
+            raise ServiceError(MODEL_CODE)
         session.check("execute")
         context._execution_check()
         secret = resolve_secret(provider, session)

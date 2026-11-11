@@ -5,6 +5,7 @@ import asyncio
 from ....errors import ModelError, ServiceError
 from ...execution.generation import (register_attempt, request_attribution,
                                      resolve_secret, started_at, stop_text)
+from ...execution.tree_quota import MODEL_CODE, commit_model_request
 from ...model import (build_request, exceeds_context, failed_attempt, run_attempt,
                       succeeded_attempt)
 from ...model.selection import apply_selection, attach_sources, selector_of
@@ -163,7 +164,10 @@ async def _ask(session, carrier, record, prepared) -> dict:
         "conversationKey": target["key"],
         "conversationId": history.snapshot.records[target["key"]]["conversationId"],
     }
-    carrier.append([{"id": "request:" + request_ref, "value": request}])
+    if not commit_model_request(
+            carrier, record,
+            [{"id": "request:" + request_ref, "value": request}]):
+        raise ServiceError(MODEL_CODE)
     carrier.check("execute")
     secret = resolve_secret(target["provider"], carrier)
     if exceeds_context(request, entry):

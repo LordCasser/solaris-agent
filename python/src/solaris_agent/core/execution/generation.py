@@ -8,6 +8,7 @@ from ..model.skill_text import outbound
 from ...errors import ModelError, ServiceError
 from ...util.json_copy import clone
 from ...util.time import expired
+from .tree_quota import commit_model_request
 
 _CHANNEL_ORIGIN = {"generation": "generation",
                    "interactive": "interactive-turn",
@@ -183,7 +184,10 @@ async def run_generation(session, submission, record, *, resume_ref=None) -> Non
                                                  origin=origin, purpose="answer",
                                                  owner=owner)
             attach_sources(request, record)
-            session.append([{"id": "request:" + request_ref, "value": request}])
+            if not commit_model_request(
+                    session, record,
+                    [{"id": "request:" + request_ref, "value": request}]):
+                return
         else:
             request_ref = resume_ref
             request = session.journal.records.get("request:" + request_ref)

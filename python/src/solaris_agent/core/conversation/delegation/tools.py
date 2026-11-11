@@ -8,7 +8,7 @@ from .specs import ALL
 # 这些失败属于整个输入或存储本身,沿原执行链传播,不降级为单工具回执。
 _PASSTHROUGH = ("deadline", "authorization-unavailable", "corrupt-session",
                 "storage-failed", "session-closed", "invalid-change",
-                "invalid-json", "record-too-large")
+                "invalid-json", "record-too-large", "model-call-limit")
 
 
 async def run_tool(carrier, record, call) -> None:

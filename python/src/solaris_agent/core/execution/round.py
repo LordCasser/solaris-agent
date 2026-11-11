@@ -12,6 +12,7 @@ from ..tool.dispatch import check_execution
 from .compaction import compact_before_dispatch
 from .generation import (register_attempt, request_attribution, resolve_secret,
                          started_at)
+from .tree_quota import commit_model_request
 from ..model.skill_text import outbound
 
 
@@ -52,7 +53,10 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
             "conversationId": history.snapshot.records[conversation_key][
                 "conversationId"],
         }
-        carrier.append([{"id": "request:" + request_ref, "value": request}])
+        if not commit_model_request(
+                carrier, record,
+                [{"id": "request:" + request_ref, "value": request}]):
+            return False
         carrier.check("execute")
         secret = resolve_secret(carrier.provider, carrier)
         check_execution(carrier)
@@ -62,6 +66,8 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         request_ref, request = await compact_before_dispatch(
             carrier, source, entry, record, (request_ref, request), secret,
             history)
+        if session.input_settled(record["requestId"]):
+            return False
         while True:
             if exceeds_context(request, entry):
                 fail("context-budget")
