@@ -223,7 +223,7 @@ class ToolContextTests(unittest.IsolatedAsyncioTestCase):
                 tool_result(("end", '{"answer": "found"}'))]),
         })
         channel = define_interactive_channel(
-            name="chat", version="1", model="prov/text",
+            name="chat", version="1", model="prov/text", tools=["echo"],
             instructions=PARENT_MARKER, delegation=delegation)
         self.server = create_agent_server(
             data_dir=self.data_dir, channels=[channel], providers=[PROVIDER],

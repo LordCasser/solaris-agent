@@ -102,18 +102,34 @@ class RequestMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
         return {key: value for key, value in session.journal.records.items()
                 if key.startswith("request:")}
 
+    def matching_view(self, views, until_commit, *keys):
+        """The views captured at one upper bound, which must agree.
+
+        One bound can be captured more than once: an internal send freezes
+        its own material snapshot. Every capture must describe the same
+        branch, head and records, so the first one stands for all of them.
+        """
+        matching = [view for view in views
+                    if view.until_commit == until_commit
+                    and all(key in view.records for key in keys)]
+        self.assertTrue(matching)
+        view = matching[0]
+        for other in matching:
+            differing = sorted(key for key in view.records.keys() | other.records.keys()
+                               if view.records.get(key) != other.records.get(key))
+            self.assertEqual(
+                (other.branch_id, other.head, other.until_commit, differing),
+                (view.branch_id, view.head, view.until_commit, []),
+                "one upper bound must be the same facts")
+        return view
+
     def assert_answer(self, session, key, views):
         request = session.journal.records[key]
         source = request["historySource"]
         self.assertEqual(set(source), {"branchId", "head", "untilCommit",
                                       "conversationKey", "conversationId"})
         conversation_key = request["owner"]["conversationKey"]
-        matching = [view for view in views
-                    if view.until_commit == source["untilCommit"]
-                    and conversation_key in view.records]
-        self.assertTrue(matching)
-        view = matching[0]
-        self.assertTrue(all(other == view for other in matching))
+        view = self.matching_view(views, source["untilCommit"], conversation_key)
         self.assertEqual(source, {
             "branchId": view.branch_id, "head": view.head,
             "untilCommit": view.until_commit,
@@ -259,8 +275,7 @@ class RequestMaterialSnapshotTests(unittest.IsolatedAsyncioTestCase):
         [ask] = [request for request in requests.values() if request["purpose"] == "ask"]
         source = ask["historySource"]
         target_key = child_request["owner"]["conversationKey"]
-        [view] = [view for view in views
-                  if view.until_commit == ask["historyUntilCommit"]]
+        view = self.matching_view(views, ask["historyUntilCommit"])
         self.assertEqual(source, {
             "branchId": view.branch_id, "head": view.head,
             "untilCommit": ask["historyUntilCommit"],

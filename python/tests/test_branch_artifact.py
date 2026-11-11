@@ -389,7 +389,7 @@ class BranchArtifactTests(unittest.IsolatedAsyncioTestCase):
                 tool_result(("fetch", '{"resource":"child"}'), read_call(ref)),
                 tool_result(("end", '{}'))])})
         session = self.create(
-            protocol, self.channel((), delegation=delegation,
+            protocol, self.channel(("fetch",), delegation=delegation,
                                    instructions=PARENT_MARKER),
             [self.fetch(["child-source"], blob)], child_authorize)
         child_holder.append(session)

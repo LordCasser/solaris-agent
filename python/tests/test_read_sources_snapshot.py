@@ -147,7 +147,8 @@ class ReadSourcesCreationTests(unittest.IsolatedAsyncioTestCase):
         unused = tool("unused", ["must-not-persist"])
         channel = define_interactive_channel(
             name="chat", version="1", model="prov/text", instructions="Chat.",
-            tools=["main", "empty"], delegation=delegation(["child", "main"]))
+            tools=["main", "empty", "child"],
+            delegation=delegation(["child", "main"]))
         server = self.server(channel, [main, child, empty, unused])
         session = self.create(server, "chat")
         row = self.assert_initial(session, {
