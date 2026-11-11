@@ -10,7 +10,7 @@ errors 区分 SDK 内部可处理的服务错误与对调用方稳定的公开�
 
 ## 当前能力
 
-两类错误已实现并对外导出:`ServiceError`(稳定 code + HTTP 中立 status,缺省 400;可选 `details` JSON object 定位字段,F2 卷锁用它携带 `{"constraint":"storage-owner"}`,工具失败另由抛出点携带 `arguments`/`material-read`/`conversation-tools`/`target`/`generation`/`capacity`/`wait-cycle`)与 `ModelError`(code/retryable/retryAfterMs,重试裁决在 core/model)。授权决策三态由 [session](../session/README.md) 的 `authorityDecision` 判定:`false` → `forbidden`/403,非布尔(含 `undefined`/`null`)→ `authorization-unavailable`/503;执行时授权不明不判失败,而由 session 落 blocked 检查点。公开错误投影的独立形态未实现——details 目前仅由错误构造方直接携带,空对象不写。
+两类错误已实现并对外导出:`ServiceError`(稳定 code + HTTP 中立 status,缺省 400;可选 `details` JSON object 定位字段,F2 卷锁用它携带 `{"constraint":"storage-owner"}`,工具失败另由抛出点携带 `arguments`/`material-read`/`conversation-tools`/`target`/`generation`/`capacity`/`wait-cycle`)与 `ModelError`(code/retryable/retryAfterMs,重试裁决在 core/model)。2xx 非 SSE 响应体的诊断分类只改变 `ModelError` 的 code/retryable,不扩张其形状:Python 在异常上保留的内部 `details={status,code?}` 不进入 TypeScript 的 `ModelError`,attempt 记录照旧只有 `{code}`(分类表见 [llm/README](../llm/README.md))。授权决策三态由 [session](../session/README.md) 的 `authorityDecision` 判定:`false` → `forbidden`/403,非布尔(含 `undefined`/`null`)→ `authorization-unavailable`/503;执行时授权不明不判失败,而由 session 落 blocked 检查点。公开错误投影的独立形态未实现——details 目前仅由错误构造方直接携带,空对象不写。
 
 **错误码状态提示**
 

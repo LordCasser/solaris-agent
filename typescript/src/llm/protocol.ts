@@ -40,6 +40,118 @@ function responseError(status: number, code?: string) {
   return new ModelError('invalid-request');
 }
 
+/** A 2xx body that is not SSE is classified from at most this many bytes. */
+const NON_SSE_LIMIT = 64*1024;
+
+/** Wire `error.code` / `error.type` tokens, in the same order `responseError`
+    consults a context code, then 401/403, then 429, then >=500. Concurrency
+    conflicts share the 429 bucket: they are retryable capacity failures. */
+const TOKEN_CLASSES: readonly (readonly [readonly string[], string, boolean])[] = [
+  [['context_length_exceeded','context_overflow'], 'context-overflow', false],
+  [['authentication_error','permission_error','invalid_api_key','invalid_authentication','permission_denied','access_denied'], 'model-auth', false],
+  [['rate_limit_exceeded','rate_limit_error','rate_limit','too_many_requests','insufficient_quota',
+    'concurrency_limit','concurrency_limit_exceeded','concurrency_exceeded','too_many_concurrent_requests','concurrent_requests','request_concurrency_exceeded'], 'rate-limit', true],
+  [['server_error','api_error','internal_error','internal_server_error','bad_gateway','service_unavailable','gateway_timeout','upstream_error','overloaded','overloaded_error','engine_overloaded'], 'transport', true],
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value==='object' && value!==null && !Array.isArray(value);
+}
+
+/** An HTTP status carried in `error.code`, not a boolean or a free-form string. */
+function statusNumber(value: unknown): number | undefined {
+  const number = typeof value==='number' ? value
+    : typeof value==='string' && /^[0-9]+$/.test(value) ? Number(value) : undefined;
+  if (number===undefined || !Number.isInteger(number) || number<100 || number>599) return undefined;
+  return number;
+}
+
+/** Map a parsed `{"error":{...}}` with the non-2xx status table. */
+function fromErrorObject(status: number, error: Record<string, unknown>): ModelError {
+  const values = [error.code, error.type];
+  for (const [tokens, code, retryable] of TOKEN_CLASSES) {
+    for (const value of values) if (typeof value==='string' && tokens.includes(value)) return new ModelError(code, retryable);
+  }
+  const embedded = statusNumber(error.code);
+  if (embedded!==undefined && (embedded===401 || embedded===403 || embedded===429 || embedded>=500)) return responseError(embedded);
+  return responseError(status);
+}
+
+/** Decode the bounded sample as UTF-8. A cut on the bound may split the last
+    character; any earlier invalid byte means the body is not the error shape. */
+function boundedText(sample: Buffer, truncated: boolean): string | undefined {
+  const decode = (bytes: Buffer) => new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+  try { return decode(sample); }
+  catch {
+    if (!truncated) return undefined;
+    for (const drop of [1,2,3]) {
+      if (sample.length<=drop) return undefined;
+      try { return decode(sample.subarray(0,sample.length-drop)); } catch { /* A cut may be deeper than one character. */ }
+    }
+    return undefined;
+  }
+}
+
+/** The first complete JSON value at the start of the text, like Python's
+    `JSONDecoder.raw_decode(text)` and Rust's `first_json_value`: the value
+    starts at the first byte, with no leading whitespace, and bytes after the
+    value are ignored. Only an object is used, so a body that does not start
+    with `{` is never parsed. */
+function firstJsonObject(text: string | undefined): Record<string, unknown> | undefined {
+  if (text===undefined || text[0]!=='{') return undefined;
+  let depth = 0, inString = false;
+  for (let index=0; index<text.length; index++) {
+    const char = text[index];
+    if (inString) {
+      if (char==='\\') index++;
+      else if (char==='"') inString = false;
+      continue;
+    }
+    if (char==='"') inString = true;
+    else if (char==='{' || char==='[') depth++;
+    else if (char==='}' || char===']') {
+      depth--;
+      if (depth!==0) continue;
+      try {
+        const value: unknown = JSON.parse(text.slice(0,index+1));
+        return isRecord(value) ? value : undefined;
+      } catch { return undefined; }
+    }
+  }
+  return undefined;
+}
+
+/** Classify a 2xx body that is not `text/event-stream` from its bounded error
+    object. Any other shape stays `invalid-stream`; neither the body nor its
+    `message` is copied onto the error. */
+function nonSseError(status: number, sample: Buffer, truncated: boolean): ModelError {
+  const parsed = firstJsonObject(boundedText(sample,truncated));
+  const error = parsed?.error;
+  if (isRecord(error)) return fromErrorObject(status,error);
+  return new ModelError('invalid-stream');
+}
+
+/** Read no more than the bounded sample of a 2xx body that is not an event
+    stream. One extra byte is read only to notice truncation; it is neither
+    decoded nor retained. */
+async function boundedBody(response: Response): Promise<{ sample: Buffer; truncated: boolean }> {
+  const reader = response.body?.getReader();
+  if (!reader) return { sample: Buffer.alloc(0), truncated: false };
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (total<=NON_SSE_LIMIT) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      // Retain only up to the extra byte that reports truncation.
+      chunks.push(Buffer.from(chunk.value.subarray(0,NON_SSE_LIMIT+1-total)));
+      total += chunk.value.byteLength;
+    }
+  } finally { await reader.cancel().catch(()=>{}); reader.releaseLock(); }
+  const body = Buffer.concat(chunks);
+  return { sample: body.subarray(0,NON_SSE_LIMIT), truncated: body.length>NON_SSE_LIMIT };
+}
+
 type PartialToolCall = { id: string; name: string; arguments: string };
 
 function wireInput(payload: ModelPayload) {
@@ -174,7 +286,11 @@ export const chatCompletions: ProviderProtocol = {
       } catch { /* Status still determines the safe error. */ }
       throw responseError(response.status,code);
     }
-    if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) throw new ModelError('invalid-stream');
+    if (!response.headers.get('content-type')?.includes('text/event-stream')) {
+      const { sample, truncated } = await boundedBody(response);
+      throw nonSseError(response.status,sample,truncated);
+    }
+    if (!response.body) throw new ModelError('invalid-stream');
     const reader=response.body.getReader(), decoder=new TextDecoder('utf-8',{fatal:true});
     let buffer='', bufferBytes=0, total=0, semantic=0, text='', blocks:ContentBlock[]=[], finish: ModelResult['stop']|undefined, done=false, sawLegacyFunctionCall=false;
     // Raw stream bytes and decoded response text are counted against separate ceilings.
