@@ -50,6 +50,15 @@ export type CompactionPort = ObservationPort & {
   outbound?(request: FrozenRequest): FrozenRequest;
   /** False when the original input stopped; the adapter also checks current branch. */
   append(changes: readonly Change[]): boolean;
+  /** Charge one summary send against this conversation's own model ceiling.
+
+      The trigger reads it before the summary request and its marker are
+      frozen, and every attempt reads it again before its pending record, so a
+      position that cannot be sampled leaves no half-written start and a retry
+      is exactly one more call. A refusal throws `model-limit` out of this
+      module and the owning carrier settles it; only conversations whose own
+      rounds spend a channel ceiling pass this. */
+  charge?(): void;
 };
 
 /** Refuse a dispatch that cannot retain the model's reserved output. */
@@ -151,6 +160,10 @@ export function compactBeforeDispatch(port: CompactionPort, history: ContextHist
   summary.record.wireModel = request.wireModel;
   if (!fits(estimateInputTokens(summary.record), budget)) throw new ServiceError('context-budget');
   const fact = newCompaction(frozen.requestRef, summary.ref, span, previous === null ? {} : { previous: previous.source });
+  // The summary attempt is this conversation's own model call, so the
+  // remaining channel ceiling is checked before the request and its marker are
+  // frozen: a position that cannot be sampled leaves no half-written start.
+  port.charge?.();
   if (!port.append([
     { id: `request:${frozen.requestRef}`, value: { ...request, compactionAttempted: true } },
     { id: compactionKey(frozen.requestRef), value: fact },
@@ -173,7 +186,10 @@ async function summarizeAndAdopt(port: CompactionPort, history: ContextHistory, 
 
     `first` is the ordinal this call starts at: a round starts at 1, and
     recovery continues at the next number of the same committed request, so the
-    two-attempt ceiling covers both directions and no third send exists. */
+    two-attempt ceiling covers both directions and no third send exists. Each
+    send is charged against the conversation's own channel ceiling first, so a
+    retry is one more call and never a second charge for the attempts already
+    recorded behind it. */
 async function sampleSummary(port: CompactionPort, history: ContextHistory, ref: string, request: FrozenRequest, first = 1): Promise<ModelResult | null> {
   for (let number = first; number <= SUMMARY_ATTEMPTS; number += 1) {
     if (stopped(port)) return null;
@@ -182,6 +198,11 @@ async function sampleSummary(port: CompactionPort, history: ContextHistory, ref:
     const secret = port.secret();
     if (stopped(port)) return null;
     checkDeadline(port);
+    // This attempt is the conversation's own model call, whether the trigger
+    // opened it or recovery resumed the frozen request: the charge lands
+    // before the send window, so a refused attempt leaves no record and never
+    // reaches the provider.
+    port.charge?.();
     // Every summary attempt owns the dispatch window (design-f12 D4): the
     // execute check and credential resolution above may re-enter the business
     // and revoke a source, so the frozen History's current read right is

@@ -13,7 +13,7 @@ import type { Caller, ConversationEntry, DelegationState } from './state.js';
 import { childrenOf, requireSameTree, summary, suspendedCall } from './state.js';
 import { admitCall, closeInterruptedBatch, completeCall } from './receipts.js';
 import { deadlockTarget, watch } from './waitGraph.js';
-import { completionGate, consume } from './message.js';
+import { consumablePending, consume } from './message.js';
 
 export const MAX_TARGETS = 100;
 
@@ -30,13 +30,13 @@ export function resolveTargets(state: DelegationState, caller: Caller, prepared:
   return (ids as string[]).map(id => requireSameTree(state, caller, id, true));
 }
 
-/** Snapshot the targets, or suspend the call until one of them settles. */
+/** Snapshot the targets, or wait for one to settle or for mail. */
 export async function runObserve(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: Record<string, unknown>): Promise<Record<string, unknown>> {
   const targets = resolveTargets(state, caller, prepared);
   if (prepared.wait !== true) return { items: targets.map(target => summary(target)), reason: 'snapshot' };
   // Only material the receiver may still read counts as mail: a message whose
   // frozen sources are refused or undecided is not one this turn can claim.
-  if (completionGate(state, caller).consumable.length > 0) return { items: targets.map(target => summary(target)), reason: 'message' };
+  if (consumablePending(state, caller).length > 0) return { items: targets.map(target => summary(target)), reason: 'message' };
   if (targets.length === 0 || targets.some(target => target.status !== 'working')) {
     return { items: targets.map(target => summary(target)), reason: 'completed' };
   }
@@ -49,14 +49,25 @@ export async function runObserve(state: DelegationState, caller: Caller, entry: 
       targetConversationId: cycle.conversationId,
     });
   }
-  await awaitTargets(state, targets, caller);
-  return observeValue(state, targets, caller);
+  const reason = await awaitTargets(state, targets, caller);
+  return observeValue(state, targets, caller, reason);
 }
 
-/** Wait until any target settles; the wakeup registers before each check. */
-async function awaitTargets(state: DelegationState, targets: readonly ConversationEntry[], caller: Caller): Promise<void> {
+/** Wait until mail for this turn arrives or any target settles.
+
+    `caller.turnId` is the waiting conversation's own turn on both the first
+    dispatch and a rebuild: a child keeps its recorded turn and a replayed
+    input keeps the turn it was admitted under, so neither reads the turn that
+    merely opened the input. Both facts are read from committed records on
+    entry and after every wakeup, before the next registration, so a
+    notification racing the check is never lost. Deliverable mail comes first:
+    it ends the wait with `message` even when a target settled meanwhile. The
+    wakeup only asks the wait to look again; it carries no fact of its own. */
+async function awaitTargets(state: DelegationState, targets: readonly ConversationEntry[], caller: Caller): Promise<'message' | 'completed'> {
   const ids = targets.map(target => target.conversationId);
-  while (ids.every(id => state.find(id)?.status === 'working')) {
+  while (true) {
+    if (consumablePending(state, caller).length > 0) return 'message';
+    if (!ids.every(id => state.find(id)?.status === 'working')) return 'completed';
     await watch(state, caller.deadlineAt, caller.signal);
     caller.qualify?.();
     if (state.closing) throw new ServiceError('cancelled');
@@ -64,9 +75,9 @@ async function awaitTargets(state: DelegationState, targets: readonly Conversati
 }
 
 /** The wait's return value reads the freshest committed summaries. */
-function observeValue(state: DelegationState, targets: readonly ConversationEntry[], caller: Caller): Record<string, unknown> {
+function observeValue(state: DelegationState, targets: readonly ConversationEntry[], caller: Caller, reason: 'message' | 'completed'): Record<string, unknown> {
   const items = targets.map(target => summary(requireSameTree(state, caller, target.conversationId, true)));
-  return { items, reason: 'completed' };
+  return { items, reason };
 }
 
 /** Resume one wait admitted before an interruption, then receipt it.
@@ -80,8 +91,9 @@ export async function resumeWait(state: DelegationState, caller: Caller, call: C
   caller.qualify?.();
   if (state.closing || !caller.live() || caller.signal?.aborted) return;
   const release = state.port.trackTool(call.callRef);
+  let reason: 'message' | 'completed';
   try {
-    await awaitTargets(state, targets, caller);
+    reason = await awaitTargets(state, targets, caller);
   } catch (error) {
     if (state.closing) return;
     throw error;
@@ -89,7 +101,7 @@ export async function resumeWait(state: DelegationState, caller: Caller, call: C
     release();
   }
   if (state.closing || !caller.live()) return;
-  completeCall(state, caller, declaredCall(caller, call.callRef), prepared, observeValue(state, targets, caller));
+  completeCall(state, caller, declaredCall(caller, call.callRef), prepared, observeValue(state, targets, caller, reason));
 }
 
 /** The original model call fact of one admitted coordination call. */

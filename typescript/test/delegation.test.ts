@@ -13,6 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { createAgentServer, defineInteractiveChannel, defineTool, ServiceError } from '../src/index.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
+import type { ToolDefinition } from '../src/definitions/tool.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../src/llm/types.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 import type { Authorize, Session } from '../src/session/session.js';
@@ -163,20 +164,21 @@ class Workspace {
   }
 
   /** Assemble one server over the delegation channel and open its session. */
-  open(protocol: ProviderProtocol, sessionId: string, delegation: DelegationInput = DELEGATION, authorize: Authorize = () => true): { server: AgentServer; session: Session } {
-    const server = this.server(protocol, delegation, authorize);
+  open(protocol: ProviderProtocol, sessionId: string, delegation: DelegationInput = DELEGATION, authorize: Authorize = () => true, tools: readonly ToolDefinition[] = []): { server: AgentServer; session: Session } {
+    const server = this.server(protocol, delegation, authorize, tools);
     const session = server.createSession({ channel: CHANNEL, sessionId, principal: PRINCIPAL });
     return { server, session };
   }
 
   /** Assemble one server over the delegation channel without opening a session. */
-  server(protocol: ProviderProtocol, delegation: DelegationInput = DELEGATION, authorize: Authorize = () => true): AgentServer {
+  server(protocol: ProviderProtocol, delegation: DelegationInput = DELEGATION, authorize: Authorize = () => true, tools: readonly ToolDefinition[] = []): AgentServer {
     const channel = defineInteractiveChannel({
       name: CHANNEL,
       version: '1',
       model: 'prov/text',
       instructions: PARENT_MARKER,
       sampling: { maxOutputTokens: 256 },
+      ...(tools.length === 0 ? {} : { tools: tools.map(tool => tool.name) }),
       delegation,
     });
     const server = createAgentServer({
@@ -186,6 +188,7 @@ class Workspace {
       authorize,
       resolveCredential: () => 'secret',
       protocol,
+      ...(tools.length === 0 ? {} : { registeredTools: tools }),
     });
     this.servers.push(server);
     return server;
@@ -401,18 +404,40 @@ test('a cold pending send is claimed once with its original message and turn ide
   const childGate = Promise.withResolvers<void>();
   t.after(() => { sendGate.resolve(); childGate.resolve(); });
   const content = 'retain this material across reopen';
+  // A source-carrying receipt makes the message non-trivial to deliver.
+  const tools: ToolDefinition[] = [defineTool({
+    name: 'query',
+    description: 'Look one record up',
+    parameters: { type: 'object' },
+    execute: () => ({ found: 'the record' }),
+    sources: ['doc:a'],
+  })];
+  // The send's admission is source check one; the wakeup recheck is check two
+  // and refuses, so the receiver stays in its admitted wait with the message
+  // pending until the cold open grants the read again.
+  let allow = false;
+  let sourceChecks = 0;
+  const authorize: Authorize = access => {
+    if (access.action !== 'read' || access.tool !== undefined) return true;
+    const sources = access.sources ?? [];
+    if (sources.length === 0) return true;
+    sourceChecks += 1;
+    return sourceChecks === 1 || allow;
+  };
   const parent = new Lane([createCall('cold'), toolResult(['conversation_observe', '{"wait": true}'])]);
   const child = new Lane([
+    toolResult(['query', '{}']),
     { gate: sendGate.promise, result: toolResult(['conversation_message', JSON.stringify({ mode: 'send', conversationId: MAIN_ID, content })]) },
     { gate: childGate.promise, result: toolResult(['end', '{"answer": "never"}']) },
   ]);
-  const first = space.open(new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]])), sessionId);
+  const first = space.open(new Router(new Map([[PARENT_MARKER, parent], [CHILD_MARKER, child]])), sessionId, DELEGATION, authorize, tools);
   await first.session.submit('r1', 'go');
   // Keep the receiver in its admitted wait while the child sends to it.
   await until(() => [...space.records(first.session, 'call:').values()]
     .some(call => call.name === 'conversation_observe' && call.status === 'running'));
   sendGate.resolve();
-  await until(() => space.records(first.session, 'inbox:').size === 1 && child.streams === 2);
+  await until(() => space.records(first.session, 'inbox:').size === 1 && child.streams >= 3);
+  await until(() => sourceChecks >= 2);
   const [[inboxId, pending]] = [...space.records(first.session, 'inbox:')];
   assert.equal(pending.delivery, 'pending');
   assert.equal(pending.targetKey, 'conversation');
@@ -428,9 +453,10 @@ test('a cold pending send is claimed once with its original message and turn ide
   assert.equal(inboxId, `inbox:${String(pending.messageId)}`);
   await first.server.close();
 
+  allow = true;
   const resumedParent = new Lane([textResult('resumed')]);
   const protocol = new Router(new Map([[PARENT_MARKER, resumedParent], [CHILD_MARKER, new Lane([])]]));
-  const second = space.open(protocol, sessionId);
+  const second = space.open(protocol, sessionId, DELEGATION, authorize, tools);
   assert.equal(protocol.calls, 0, 'cold open does not claim or dispatch');
   assert.deepEqual(space.records(second.session, 'inbox:').get(inboxId), pending);
   assert.equal(second.session.recover(), true);
@@ -456,7 +482,7 @@ test('a cold pending send is claimed once with its original message and turn ide
   await second.server.close();
 
   const replayProtocol = new Router(new Map());
-  const third = space.open(replayProtocol, sessionId);
+  const third = space.open(replayProtocol, sessionId, DELEGATION, authorize, tools);
   const before = readFileSync(third.session.journal.path);
   assert.deepEqual(space.records(third.session, 'inbox:').get(inboxId), { ...pending, delivery: 'consumed' });
   assert.equal(third.session.messages({ limit: 200 }).messages.filter(item => item.content === message.content).length, 1);

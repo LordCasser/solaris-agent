@@ -6,9 +6,6 @@
     with the runtime completion feedback or runs the received tool batch.
     Failures map to the workflow's own terminal policy, so an investigation
     never decides the admitted input's status by itself. */
-import { ServiceError } from '../../../errors/serviceError.js';
-import { parseAttemptKey, uniqueAttemptForms } from '../../../records/attempt.js';
-import type { IdentifiedAttempt } from '../../../records/attempt.js';
 import type { Change } from '../../../storage/journal.js';
 import type { DispatchResult } from '../dispatch.js';
 import { expired } from '../../../util/time.js';
@@ -26,6 +23,8 @@ import type { Investigation } from './investigation.js';
 import { appendChange } from './investigation.js';
 import { compactBeforeDispatch, followCompaction } from '../compaction.js';
 import type { FrozenAnswer } from '../compaction.js';
+import { takeModelCall } from '../treeQuota.js';
+import type { ConversationSpend } from '../treeQuota.js';
 import type { WorkflowPort } from './port.js';
 
 /** What one frozen round hands its dispatch: the payload, its history recheck, and the one overflow chance. */
@@ -68,6 +67,7 @@ function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Prom
     recordAttempt: (ref: string, attempt: AttemptRecord) => port.recordSummaryAttempt(ref, attempt),
     append: (changes: readonly Change[]) => port.appendContext(changes),
     outbound: (request: FrozenRequest) => port.outbound(request),
+    charge: () => takeModelCall(spend(port, carrier)),
   };
   const prepared = compactBeforeDispatch(compaction, history, { requestRef: frozen.ref, record: frozen.record });
   const round = (answer: FrozenAnswer | null): Round | null => {
@@ -100,6 +100,7 @@ async function send(port: WorkflowPort, carrier: Investigation, round: Round): P
     outbound: request => port.outbound(request),
     record: attempt => port.recordAttempt(round.frozen.requestRef, attempt),
     check: () => port.check('execute'),
+    charge: () => takeModelCall(spend(port, carrier)),
   }, {
     recordsUnsent: true,
     keepsCause: true,
@@ -130,10 +131,9 @@ function rememberPlainText(port: WorkflowPort, carrier: Investigation, result: D
 
 /** Original answer and summary requests of this input/key, across rebuilt turns.
 
-    A summary spends this conversation's existing model ceiling. Ask, child and
-    other conversations do not. The shared input-tree quota, when the selection
-    fixes one, is a separate check at freeze time. Tool calls still charge the
-    turns these requests already name. */
+    Their turns are the turns whose tool calls this conversation already
+    committed; the model ceiling those same requests spend is read by the
+    shared [treeQuota](../treeQuota.ts) charge. */
 function answerRequests(port: WorkflowPort, carrier: Investigation): Map<string, string> {
   const requests = new Map<string, string>();
   const origin = port.channel.kind === 'loop' ? 'loop-round' : 'investigation';
@@ -146,25 +146,14 @@ function answerRequests(port: WorkflowPort, carrier: Investigation): Map<string,
   return requests;
 }
 
-/** Charge each original attempt once, including pending and stop-unknown forms. */
-function modelCalls(port: WorkflowPort, carrier: Investigation): number {
-  const requests = answerRequests(port, carrier);
-  const forms: IdentifiedAttempt<Record<string, unknown>>[] = [];
-  for (const [id, value] of port.records) {
-    const attempt = parseAttemptKey(id);
-    if (attempt === null || !requests.has(attempt.requestRef)) continue;
-    if (!isJsonObject(value)) throw new ServiceError('corrupt-session', 503);
-    const number = attempt.number ?? value.number;
-    if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1 || value.number !== number) throw new ServiceError('corrupt-session', 503);
-    forms.push({ id, requestRef: attempt.requestRef, number, value });
-  }
-  return uniqueAttemptForms(forms).length;
-}
-
-/** Refuse before freezing a request once this investigation used its accepted ceiling. */
-function chargeModelCall(port: WorkflowPort, carrier: Investigation): void {
-  const ceiling = port.channel.limits.maxModelCalls;
-  if (ceiling !== undefined && modelCalls(port, carrier) >= ceiling) throw new ServiceError('model-limit');
+/** The conversation ceiling this investigation's own rounds, summaries and asks spend. */
+function spend(port: WorkflowPort, carrier: Investigation): ConversationSpend {
+  return {
+    records: port.records,
+    ceiling: port.channel.limits.maxModelCalls,
+    requestId: port.requestId,
+    conversationKey: carrier.conversation.key,
+  };
 }
 
 /** Charge calls on every original answer turn and the current turn of this key. */
@@ -189,7 +178,7 @@ export async function runRound(port: WorkflowPort, carrier: Investigation, chain
     port.fail('deadline');
     return false;
   }
-  chargeModelCall(port, carrier);
+  takeModelCall(spend(port, carrier));
   const prepared = freeze(port, carrier);
   const round = prepared instanceof Promise ? await prepared : prepared;
   if (round === null) return false;

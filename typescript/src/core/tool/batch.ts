@@ -190,6 +190,11 @@ const PASSTHROUGH: readonly string[] = [
   'cancelled',
   MODEL_CODE,
   TOOL_CODE,
+  // An ask spends the sender conversation's own channel ceiling; exhausting it
+  // is that conversation's cause, not this one call's tool error, so it closes
+  // the carrier that owns the round (the child, or the input behind an
+  // investigation) instead of becoming a receipt it could work around.
+  'model-limit',
 ];
 
 /** Execute a model batch under its frozen channel limit and original owner.

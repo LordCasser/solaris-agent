@@ -11,12 +11,14 @@
     first; the compaction rules themselves stay in
     [execution/compaction](../../core/execution/compaction.ts).
 */
+import type { Channel } from '../definitions/channel.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { CONVERSATION_KEY } from '../core/conversation/conversation.js';
 import {
   frozenModel, resumeCompaction, savedCandidate, SUMMARY_ADOPTED, SUMMARY_BUDGET, unfinishedCompactions,
 } from '../core/execution/compaction.js';
 import type { CompactionPort, SummaryResume, UnfinishedCompaction } from '../core/execution/compaction.js';
+import { takeModelCall } from '../core/execution/treeQuota.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import type { FrozenRequest } from '../core/model/request.js';
 import { skillOutbound } from '../core/model/skillText.js';
@@ -103,6 +105,16 @@ function conversationCarrier(session: Session, submission: Submission, subject: 
       if (decision !== true) throw new ServiceError(decision === false ? 'forbidden' : 'authorization-unavailable');
     },
     outbound: (request: FrozenRequest): FrozenRequest => skillOutbound(session, request),
+    // The resumed send is the conversation's own model call, exactly as the
+    // attempt the crash interrupted was: a conversation that already spent its
+    // channel ceiling leaves this position unsampled instead of buying one
+    // more call through recovery.
+    charge: (): void => takeModelCall({
+      records: session.journal.records,
+      ceiling: ceilingOf(session.channel),
+      requestId,
+      conversationKey: key,
+    }),
   };
   if (key === CONVERSATION_KEY) {
     return {
@@ -153,10 +165,27 @@ function conversationCarrier(session: Session, submission: Submission, subject: 
           if (child.record.status !== 'working' || delegation.closing || session.inputSettled(requestId) || child.signal.aborted) return false;
           return delegation.port.commitModel(child.record.requestId, changes);
         },
+        // A child conversation spends its own rounds, so the resumed summary
+        // is charged on the child's identity and channel ceiling, exactly as
+        // its live rounds are.
+        charge: (): void => takeModelCall({
+          records: delegation.port.records,
+          ceiling: delegation.port.channel.limits.maxModelCalls,
+          requestId: child.record.requestId,
+          conversationKey: key,
+        }),
       },
     };
   }
   throw new ServiceError('corrupt-session', 503);
+}
+
+/** One channel's declared per-conversation model ceiling, if it declares one.
+
+    A generation channel has no conversation rounds to bound, so it declares
+    no `maxModelCalls` at all. */
+function ceilingOf(channel: Channel): number | undefined {
+  return channel.kind === 'generation' ? undefined : channel.limits.maxModelCalls;
 }
 
 /** The conversation one compaction's source request answered in. */

@@ -72,6 +72,17 @@ export type AttemptDispatch = ObservationPort & {
       round passes the same entry as its pre-dispatch budget check. Null means the
       input already settled, so no budget terminal replaces that decision. */
   readonly recoverOverflow?: () => { readonly requestRef: string; readonly record: FrozenRequest } | null | Promise<{ readonly requestRef: string; readonly record: FrozenRequest } | null>;
+  /** Charge this send against the owning conversation's own model ceiling.
+
+      Called once per send, before the attempt or the provider exists: a round
+      start already charged the fresh answer, but an adopted replacement is a
+      further send of the same conversation, so the ceiling is read again at the
+      dispatch it precedes. A refusal throws out of this dispatch without
+      recording an attempt — nothing was sent, so nothing is spend — and the
+      carrier's own terminal policy settles the cause; an owner deadline that
+      already passed outranks that refusal. Omitted by policies with no
+      per-conversation ceiling (generation and the interactive main turn). */
+  readonly charge?: () => void;
 };
 
 /** How one execution policy closes the facts and the terminal of a failed dispatch. */
@@ -160,6 +171,18 @@ function failed(dispatch: AttemptDispatch, policy: FailurePolicy, error: unknown
 export async function dispatchAttempt(source: AttemptDispatch, policy: FailurePolicy): Promise<DispatchResult | null> {
   let current = source;
   for (;;) {
+    // Every send of the same conversation is charged before it exists. The
+    // refusal is that conversation's own terminal, not this call's failure:
+    // it leaves no attempt behind and never reaches the provider. A deadline
+    // that already passed outranks the ceiling the same send would also hit.
+    try {
+      current.charge?.();
+    } catch (error) {
+      if (error instanceof ServiceError && error.code === 'model-limit' && expired(current.deadlineAt)) {
+        throw new ServiceError('deadline');
+      }
+      throw error;
+    }
     const number = current.attemptNumber ?? 1;
     const dispatch: AttemptDispatch = number === 1 ? current : {
       ...current,

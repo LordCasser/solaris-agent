@@ -23,7 +23,7 @@ import { claim, deliver } from '../inbox.js';
 import { buildInteractiveMessages, guardPrefix } from '../../context/messages.js';
 import { sourceMessages } from '../../context/compaction.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
-import { MODEL_CODE } from '../../execution/treeQuota.js';
+import { MODEL_CODE, takeModelCall } from '../../execution/treeQuota.js';
 import type { FrozenRequest } from '../../model/request.js';
 import { applySelection, attachSources, checkedSources, relayedSources, selectorOf, skillSources, uniqueSources } from '../../model/selection.js';
 import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../model/attempt.js';
@@ -427,6 +427,15 @@ export type CompletionGate = {
   readonly unconfirmed: readonly InboxRecord[];
 };
 
+/** The pending messages this turn may still deliver at its next boundary.
+
+    This is the wait's mail criterion: only a message whose frozen sources the
+    receiver may read now can end an observe(wait), and the next boundary is
+    what claims it exactly once. */
+export function consumablePending(state: DelegationState, caller: Caller): readonly InboxRecord[] {
+  return completionGate(state, caller).consumable;
+}
+
 /** Judge one turn's pending messages by what its completion can still do. */
 export function completionGate(state: DelegationState, caller: Caller): CompletionGate {
   const consumable: InboxRecord[] = [];
@@ -492,8 +501,10 @@ export async function runMessage(state: DelegationState, caller: Caller, entry: 
     This is a next-step delivery: it locates the target and its active turn,
     keeps the sender's material read check, freezes the sources the message
     relays and checks the receiver's current read of them, then registers the
-    pending fact. The target claims it at its own batch boundary, so a later
-    request never gains material the receiver may not read. */
+    pending fact. It asks the target for no wakeup, because the receiver
+    claims the message at its own batch boundary; the notification after this
+    call's receipt commits only lets a suspended observe re-read the committed
+    facts. */
 function send(state: DelegationState, caller: Caller, entry: ToolCallEntry, conversationId: string, content: string, staged: Change[]): { messageId: string; accepted: boolean } {
   const sources = sentSources(state, caller);
   const delivery = deliver('next-step', () => {
@@ -566,6 +577,16 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
   frozen.record.historySource = structuredClone(prepared.historySource);
   frozen.record.historyUntilCommit = prepared.untilCommit;
   caller.qualify?.();
+  // The ask samples on the sender's behalf, so it spends the sender
+  // conversation's own channel ceiling in the same synchronous window that
+  // freezes the request: a refusal fails the whole ask before anything is
+  // written and before the provider is reached.
+  takeModelCall({
+    records: state.port.records,
+    ceiling: state.port.channel.limits.maxModelCalls,
+    requestId: caller.requestId,
+    conversationKey: origin.key,
+  });
   if (!state.port.commitModel(caller.requestId, [{ id: `request:${frozen.ref}`, value: frozen.record }])) throw new ServiceError(MODEL_CODE);
   state.port.check('execute');
   const secret = state.port.secretFor(target.source.provider);

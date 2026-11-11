@@ -15,8 +15,12 @@
 
     When the input's selection does not fix a limit, callers keep the existing
     per-conversation ceilings (`model-limit` / `tool-limit`). Those host
-    ceilings stay in force beside a shared quota. */
+    ceilings stay in force beside a shared quota, so this module owns both
+    readers: the tree quota fixed on the input selection and the channel
+    ceiling each conversation charges for its own work. */
 import { ServiceError } from '../../errors/serviceError.js';
+import { parseAttemptKey, uniqueAttemptForms } from '../../records/attempt.js';
+import type { IdentifiedAttempt } from '../../records/attempt.js';
 import type { Change } from '../../storage/journal.js';
 import { isJsonObject } from '../../util/json.js';
 
@@ -38,6 +42,22 @@ export type TreeLedger = {
 };
 
 export type TreeAdmission = 'execute' | 'settled' | 'over';
+
+/** One conversation's own model ceiling, read from what it already committed.
+
+    `ceiling` is that conversation's channel `limits.maxModelCalls`; undefined
+    leaves it unbounded. `requestId` and `conversationKey` are the admitted
+    input and conversation whose work this is: a child's own rounds belong to
+    the input that created it, not to a separate submission. */
+export type ConversationSpend = {
+  readonly records: ReadonlyMap<string, unknown>;
+  readonly ceiling: number | undefined;
+  readonly requestId: string;
+  readonly conversationKey: string;
+};
+
+/** The sampling roles that spend the conversation they run in. */
+const SPENDING_PURPOSES: readonly unknown[] = ['answer', 'summary', 'ask'];
 
 /** Distinct frozen logical requests owned by one external submission.
 
@@ -80,6 +100,63 @@ export function commitModelRequest(ledger: TreeLedger, requestId: string, change
   }
   ledger.append(changes);
   return true;
+}
+
+/** Charge one conversation's own model attempts against its ceiling.
+
+    The channel's declared `limits.maxModelCalls` bounds the rounds the
+    carrier's own conversation runs: every answer, every summary sampled for
+    it, and — because an ask samples on the sender's behalf — every ask its
+    frozen requests issued. Attempts are the counted facts, so a pending or
+    stop-unknown attempt keeps its spend across recovery and a frozen request
+    that never dispatched charges nothing. Scope is the admitted submission,
+    the carrier's own conversation key and the execution classes that run
+    rounds in it: the investigation or loop round itself, and a delegated
+    child's own `child-<kind>` rounds, which spend the child conversation
+    exactly like an investigation spends its own. Ask targets, the interactive
+    main turn, a direct request, other conversations and an ancestor
+    submission stay out. Raising is the host per-conversation ceiling
+    (`model-limit`), which fails the carrier that owns the conversation: the
+    child keeps an observable terminal while the input that admitted it goes
+    on, and an investigation without a terminal of its own fails its input. A
+    `maxModelCalls` fixed on the input selection is the separate tree quota
+    `commitModelRequest` checks. */
+export function takeModelCall(spend: ConversationSpend): void {
+  if (spend.ceiling === undefined) return;
+  if (conversationModelCalls(spend) >= spend.ceiling) throw new ServiceError('model-limit');
+}
+
+/** Attempts of this conversation's own answer, summary and ask requests. */
+function conversationModelCalls(spend: ConversationSpend): number {
+  const owned = new Set<string>();
+  for (const [id, value] of spend.records) {
+    if (!id.startsWith('request:') || !isJsonObject(value)) continue;
+    if (!ownRound(value.origin) || !SPENDING_PURPOSES.includes(value.purpose)) continue;
+    const owner = value.owner;
+    if (!isJsonObject(owner) || owner.submissionId !== spend.requestId || owner.conversationKey !== spend.conversationKey) continue;
+    owned.add(id.slice('request:'.length));
+  }
+  const forms: IdentifiedAttempt<Record<string, unknown>>[] = [];
+  for (const [id, value] of spend.records) {
+    const attempt = parseAttemptKey(id);
+    if (attempt === null || !owned.has(attempt.requestRef)) continue;
+    if (!isJsonObject(value)) throw new ServiceError('corrupt-session', 503);
+    const number = attempt.number ?? value.number;
+    if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1 || value.number !== number) throw new ServiceError('corrupt-session', 503);
+    forms.push({ id, requestRef: attempt.requestRef, number, value });
+  }
+  return uniqueAttemptForms(forms).length;
+}
+
+/** Whether one request is a round the carrier's own conversation ran.
+
+    An investigation or loop records its channel kind; a delegated child
+    records the same kind under `child-`. Those rounds, summaries and asks are
+    the carrier conversation's own spend. A direct generation request and the
+    interactive main turn keep their existing host turn ceiling. */
+function ownRound(origin: unknown): boolean {
+  return origin === 'investigation' || origin === 'loop-round'
+    || (typeof origin === 'string' && origin.startsWith('child-'));
 }
 
 /** `execute`, `settled` or `over` for one not-yet-running batch.

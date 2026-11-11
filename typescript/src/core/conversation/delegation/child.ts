@@ -31,6 +31,8 @@ import { compactBeforeDispatch, followCompaction } from '../../execution/compact
 import type { FrozenAnswer } from '../../execution/compaction.js';
 import { cancelledAttempt, dispatchAttempt } from '../../execution/dispatch.js';
 import type { DispatchResult } from '../../execution/dispatch.js';
+import { takeModelCall } from '../../execution/treeQuota.js';
+import type { ConversationSpend } from '../../execution/treeQuota.js';
 import type { ToolCleanup } from '../../tool/batch.js';
 import type { AttemptRecord } from '../../model/attempt.js';
 import { END_FEEDBACK, END_OBLIGATION } from '../../tool/end.js';
@@ -322,7 +324,14 @@ function startDrive(state: DelegationState, child: Child): void {
   child.drive = driveChild(state, child).catch(() => undefined);
 }
 
-/** Drive one child conversation to its end candidate or persisted closure. */
+/** Drive one child conversation to its end candidate or persisted closure.
+
+    Each round is the child conversation's own model call, so it is charged
+    against that conversation's channel ceiling before the request is frozen,
+    exactly as an investigation charges its rounds. The child is a conversation
+    with a terminal of its own: an exhausted ceiling closes it as
+    `failed/model-limit` through the same escaped-failure path as a round error,
+    and the input that admitted it decides what comes next. */
 async function driveChild(state: DelegationState, child: Child): Promise<void> {
   try {
     while (child.record.status === 'working' && !state.closing && !state.port.inputSettled(child.record.requestId)) {
@@ -330,6 +339,7 @@ async function driveChild(state: DelegationState, child: Child): Promise<void> {
       await beforeRound(state, child.caller());
       child.qualify();
       if (child.record.status !== 'working' || state.closing) return;
+      takeModelCall(spend(state, child));
       if (!(await runRound(state, child))) return;
     }
   } catch (error) {
@@ -337,6 +347,19 @@ async function driveChild(state: DelegationState, child: Child): Promise<void> {
   } finally {
     child.driverActive = false;
   }
+}
+
+/** The ceiling this child's own rounds, summaries and asks spend.
+
+    The conversation is the child's; the submission is the input that created
+    it, because a delegated descendant never becomes a separate business input. */
+function spend(state: DelegationState, child: Child): ConversationSpend {
+  return {
+    records: state.port.records,
+    ceiling: state.port.channel.limits.maxModelCalls,
+    requestId: child.record.requestId,
+    conversationKey: child.record.key,
+  };
 }
 
 /** Close one child on an escaped failure; a stopped child keeps its terminal. */
@@ -383,6 +406,7 @@ async function runRound(state: DelegationState, child: Child): Promise<boolean> 
       if (child.record.status !== 'working' || state.closing || state.port.inputSettled(child.record.requestId) || child.signal.aborted) return false;
       return state.port.commitModel(child.record.requestId, changes);
     },
+    charge: () => takeModelCall(spend(state, child)),
   };
   const prepared = compactBeforeDispatch(port, history, { requestRef: frozen.ref, record: frozen.record });
   const adopted = prepared instanceof Promise ? await prepared : prepared;
@@ -428,6 +452,7 @@ async function send(state: DelegationState, child: Child, round: {
     recoverOverflow: () => round.recoverOverflow(),
     record: attempt => child.recordAttempt(round.frozen.requestRef, attempt),
     check: () => { state.port.check('execute'); child.qualify(); },
+    charge: () => takeModelCall(spend(state, child)),
   }, {
     recordsUnsent: true,
     keepsCause: true,

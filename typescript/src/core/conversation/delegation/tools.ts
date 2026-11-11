@@ -13,6 +13,7 @@ import { createChild } from './child.js';
 import { runObserve } from './observe.js';
 import { runCancel } from './cancel.js';
 import { isAskReceipt, runMessage } from './message.js';
+import { notify } from './waitGraph.js';
 
 /** What one coordination handler hands back to the tool batch. */
 export type CoordinationOutcome = {
@@ -49,8 +50,20 @@ export async function runCoordination(state: DelegationState, caller: Caller, en
     const staged: Change[] = [];
     const value = await runMessage(state, caller, entry, prepared, staged);
     if (isAskReceipt(value)) return { value: value.value, prepared, staged, sources: value.sources };
-    return { value, prepared, staged };
+    return { value, prepared, staged, ...(acceptedSend(entry, prepared) ? { start: () => notify(state) } : {}) };
   } finally {
     release();
   }
+}
+
+/** Whether this handler outcome staged a next-step message for its target.
+
+    Only a successful `send` returns here; a refused send throws before this
+    outcome exists, so it produces no wakeup. It runs through `start`, i.e.
+    only after the receipt batch carrying the inbox fact and the accepted
+    receipt is durable. The wakeup asks a suspended observe to re-read
+    committed facts; it neither advances the target nor consumes the message,
+    which stays pending until the receiver's own boundary claims it. */
+function acceptedSend(entry: ToolCallEntry, prepared: Record<string, unknown>): boolean {
+  return entry.name === 'conversation_message' && prepared.mode === 'send';
 }

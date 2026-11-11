@@ -212,7 +212,7 @@ TypeScript SHALL 按根 [工具批合同](../../../../openspec/specs/tool-conver
 
 `WorkflowPort.call` SHALL 由 session 定位本 submission 调查/委派树或 continuation.head 固定快照中的原 call 与原 turn 归属;core SHALL NOT 导入 session History。兄弟 A4/未知 call SHALL 在任何授权前以 `invalid-workflow-call` 拒绝。facts 与完整 value 授权 SHALL 先解原 preparedRef,再以原工具 name/实际 prepared/sources 做当前 read 检查;完整 value 只在通过后读取证据正文。已完成 investigate 的缓存命中 SHALL 通过 port.readInvestigation 重新检查原 conversationKey 的固定 History 闭包,接纳时的 read 不替代随后缓存交付,不得因此重采样。
 
-冷重放 SHALL 保留 continuation 元数据、acceptedAt 与 scope,只选择 current workflow branch 自己接纳的 input 恢复;空 B 不启动祖先 accepted workflow,旧各分支 Submission 结果保持。continuation 调查恢复后重建 turn SHALL 不刷新接受的 `maxModelCalls`/`maxToolCalls`:model 按同 requestId/同 scoped conversationKey 的 answer attempts 跨 turn 汇总（含 pending/stop-unknown）,tool 按这些原 turn 的 call 记录汇总;祖先、other key、ask、child、summary SHALL 不扣该预算。普通 root/loop 计数 SHALL 保持原行为,不得新增 timeoutMs/maxTransitions。
+冷重放 SHALL 保留 continuation 元数据、acceptedAt 与 scope,只选择 current workflow branch 自己接纳的 input 恢复;空 B 不启动祖先 accepted workflow,旧各分支 Submission 结果保持。continuation 调查恢复后重建 turn SHALL 不刷新接受的 `maxModelCalls`/`maxToolCalls`:model 按同 requestId/同 scoped conversationKey 的 answer／summary／ask attempts 跨 turn 汇总（含 pending/stop-unknown；发送方自己的 ask 计入它自己的对话）,tool 按这些原 turn 的 call 记录汇总;祖先、other key 与其他 conversation（含被问目标的回答）SHALL 不扣该预算。调查、child 与 loop 轮的每次 answer/ask/summary SHALL 在冻结请求与该次 attempt 之前按所在 conversation 的 channel `maxModelCalls` 复查,用满即 `model-limit`;child 以自己的终态收尾而输入继续,调查使输入失败。普通 root/loop 计数 SHALL 保持原行为,不得新增 timeoutMs/maxTransitions。
 
 #### Scenario: 保存后完成再显式续行
 - **WHEN** A 保存 A3 后完成 A4,宿主 rewind A3 并显式 continue B
