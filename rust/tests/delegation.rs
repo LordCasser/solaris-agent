@@ -19,8 +19,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
     AgentServer, Authorize, Decision, Delegation, InteractiveChannel, ModelStream, Protocol,
-    ServerOptions, Session, Submission, WorkflowConfiguration, define_delegation,
-    define_interactive_channel,
+    Replay, ServerOptions, Session, Submission, ToolDefinition, WorkflowConfiguration,
+    define_delegation, define_interactive_channel,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -275,11 +275,29 @@ fn assemble(
     protocol: Arc<dyn Protocol>,
     delegation: Option<Delegation>,
 ) -> AgentServer {
+    assemble_with(
+        data_dir,
+        protocol,
+        delegation,
+        Arc::new(|_access: &Value| Decision::Allow) as Authorize,
+        None,
+    )
+}
+
+/// 同 [`assemble`],但可注入授权与一个带来源的 `query` 读取工具。
+fn assemble_with(
+    data_dir: &Path,
+    protocol: Arc<dyn Protocol>,
+    delegation: Option<Delegation>,
+    authorize: Authorize,
+    query: Option<&str>,
+) -> AgentServer {
     let channel = define_interactive_channel(InteractiveChannel {
         name: "chat".into(),
         version: "1".into(),
         model: "prov/text".into(),
         instructions: PARENT_MARKER.into(),
+        tools: query.map(|_| vec!["query".into()]),
         delegation,
         ..Default::default()
     })
@@ -288,13 +306,31 @@ fn assemble(
         data_dir: data_dir.to_path_buf(),
         channels: vec![channel.into()],
         providers: vec![provider()],
-        authorize: Arc::new(|_access: &Value| Decision::Allow) as Authorize,
+        authorize,
         resolve_credential: secret(),
         protocol: Some(protocol),
         mcp_sources: Vec::new(),
-        registered_tools: Vec::new(),
+        registered_tools: query.map(query_tool).into_iter().collect(),
     };
     AgentServer::create(options).unwrap()
+}
+
+/// 一个读取 `doc:private` 的用户工具:send 冻结它的来源。
+fn query_tool(blob: &str) -> ToolDefinition {
+    let value = json!({"found": blob});
+    ToolDefinition {
+        name: "query".into(),
+        description: "Look one record up".into(),
+        parameters: json!({"type": "object"}),
+        parse: None,
+        execute: Arc::new(move |_| {
+            let value = value.clone();
+            Box::pin(async move { Ok(value) })
+        }),
+        to_model: None,
+        sources: vec!["doc:private".into()],
+        replay: Replay::Safe,
+    }
 }
 
 /// 日志行:seq 加整批变更。
@@ -726,7 +762,28 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
     let session_id = Uuid::new_v4().to_string();
     let send_gate = Arc::new(Latch::default());
     let sent = Arc::new(Latch::default());
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let revoke = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let material = "material accepted before cold reopen";
+    // 接纳检查放行后立刻撤权:send 已提交,但唤醒后的观察复查不可投递,
+    // 因此取消前的观察仍保持挂起,收件事实留在 pending。
+    let authorize = {
+        let (reads, revoke) = (Arc::clone(&reads), Arc::clone(&revoke));
+        Arc::new(move |access: &Value| {
+            let material_read = access["action"] == "read"
+                && access.get("tool").is_none()
+                && access["sources"]
+                    .as_array()
+                    .is_some_and(|sources| !sources.is_empty());
+            if material_read
+                && revoke.load(std::sync::atomic::Ordering::SeqCst)
+                && reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
+            {
+                return Decision::Deny;
+            }
+            Decision::Allow
+        }) as Authorize
+    };
     let router = Router::new(vec![
         (
             PARENT_MARKER,
@@ -741,6 +798,7 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
         (
             CHILD_MARKER,
             Lane::new(vec![
+                plain(tool_result(&[("query", "{}")])),
                 Item {
                     gate: Some(Arc::clone(&send_gate)),
                     started: None,
@@ -769,7 +827,13 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
             ]),
         ),
     ]);
-    let server = assemble(directory.path(), router, delegation(2, 4));
+    let server = assemble_with(
+        directory.path(),
+        router,
+        delegation(2, 4),
+        authorize,
+        Some("the record"),
+    );
     let session = server
         .create_session("chat", &session_id, principal(), None)
         .await
@@ -789,6 +853,14 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
     tokio::time::timeout(Duration::from_secs(3), sent.wait())
         .await
         .expect("send receipt committed before the next child sample");
+    // 唤醒已送达并复查为拒绝:观察仍在挂起,收件保持 pending。
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while reads.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the wake recheck happened");
     let inbox = latest_records(directory.path(), &session_id, "inbox:");
     assert_eq!(inbox.len(), 1);
     let (inbox_id, message) = &inbox[0];
@@ -806,6 +878,13 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
     assert!(accepted.iter().any(|change| {
         change["value"]["role"] == "tool" && change["value"]["callRef"] == call_ref
     }));
+    assert!(
+        latest_records(directory.path(), &session_id, "call:")
+            .iter()
+            .all(|(_, call)| !(call["name"] == "conversation_observe"
+                && call["status"] == "succeeded")),
+        "the refused wake does not complete the wait"
+    );
     server.close().await;
     assert_eq!(
         latest_records(directory.path(), &session_id, "inbox:")[0].1["delivery"],
@@ -819,7 +898,14 @@ async fn a_pending_send_is_consumed_once_after_cold_reopen() {
         ),
         (CHILD_MARKER, Lane::new(Vec::new())),
     ]);
-    let server = assemble(directory.path(), resumed.clone(), delegation(2, 4));
+    // 恢复后的当前读取允许这份材料:原等待先看这条可投递消息,再消费一次。
+    let server = assemble_with(
+        directory.path(),
+        resumed.clone(),
+        delegation(2, 4),
+        Arc::new(|_access: &Value| Decision::Allow) as Authorize,
+        Some("the record"),
+    );
     let reopened = server
         .create_session("chat", &session_id, principal(), None)
         .await

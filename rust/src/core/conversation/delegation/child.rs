@@ -21,6 +21,7 @@ use crate::core::execution::qualification::{self, Qualification};
 use crate::core::execution::{
     Carrier, Dispatch, Overflow, attribution, compact_before_dispatch,
     dispatch_qualified as dispatch, prepare_qualified as prepare, recover_overflow, stop_text,
+    tree_quota,
 };
 use crate::core::model::selection::{self, apply};
 use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
@@ -372,6 +373,11 @@ pub(crate) fn spawn(
 }
 
 /// 驱动一个 child 直到 end 候选或持久闭合;停止信号生效时静默返回。
+///
+/// 每一轮都是 child 自己 conversation 的模型调用,在冻结前按它自己的 channel
+/// `maxModelCalls` 复核:额度耗尽的轮不冻结、不外呼,child 以
+/// `failed/model-limit` 收尾——它有可观测终态,由接纳它的输入决定后续,而不是
+/// 从这里失败那条输入。
 pub(crate) async fn drive(
     session: &Arc<Session>,
     record: &Value,
@@ -402,6 +408,7 @@ pub(crate) async fn drive(
         if session.input_settled(&request_id) || !working(session, key) {
             return Ok(());
         }
+        tree_quota::take_model_call(session, &request_id, key, &turn)?;
         let resolved = resolved_target(session, key)?;
         let end = resolved
             .configuration
@@ -458,6 +465,9 @@ pub(crate) async fn drive(
         };
         let sent = loop {
             let (reference, request, secret) = frozen;
+            // 轮开始已经扣过一次新 answer;采用后的 replacement 与溢出重试是
+            // child 自己的又一次发送,在它自己的派发前重读同一本额度。
+            tree_quota::take_model_call(session, &request_id, key, &turn)?;
             // 溢出后的替换是一次新派发,重复调查轮的同一读取窗口。
             if let Err(error) = history.authorize(session, Target::Child(key)) {
                 if !qualification::record_attempt(

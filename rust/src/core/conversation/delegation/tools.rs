@@ -3,25 +3,28 @@
 //! 与普通用户工具同一"证据—投影—配对"链:调用终态与配对回执同批提交,
 //! 失败回执不终止对话。以下失败属于整个输入或存储本身,沿原执行链传播,
 //! 不降级为单工具回执:deadline、authorization-unavailable、corrupt-session、
-//! storage-failed、session-closed。
+//! storage-failed、session-closed;`model-limit` 是发送方 conversation 耗尽
+//! 自己的 channel 额度,必须让调查失败整输入或让 child 以自己的失败终态收尾,
+//! 而不是记成一次普通工具失败继续跑。
 
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{child, message, observe, receipts, specs};
+use super::{child, message, observe, receipts, specs, wait_graph};
 use crate::core::execution::qualification::{self, Qualification};
 use crate::core::tool::{Flow, arguments, dispatch};
 use crate::errors::{Error, Result};
 use crate::session::{Session, Submission, Target};
 
 /// 这些 code 属于输入或存储本身:上抛而不是写失败回执。
-const PASSTHROUGH: [&str; 5] = [
+const PASSTHROUGH: [&str; 6] = [
     "deadline",
     "authorization-unavailable",
     "corrupt-session",
     "storage-failed",
     "session-closed",
+    "model-limit",
 ];
 
 /// 一次系统调用的执行结果。
@@ -140,6 +143,11 @@ pub(crate) async fn run_tool(
         &staged,
         qualification,
     )?;
+    // 接纳已提交的 send 唤醒挂起的 observe:后者只重读收件事实,接收方仍在自己
+    // 的批次边界消费;拒绝/失败的 send 到不了这里,不通知也不会唤醒任何人。
+    if name == "conversation_message" && prepared["mode"] == "send" {
+        wait_graph::notify(session);
+    }
     if let Some(key) = spawn {
         child::spawn(session, record, &key, owned_qualification.clone());
     }

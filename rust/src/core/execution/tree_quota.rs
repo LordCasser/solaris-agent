@@ -10,11 +10,15 @@
 //! 同时越过同一份剩余额度。已冻结请求的后续 attempt，以及带 `replaces` 的
 //! 压缩替换，都不是新的逻辑模型调用。取消 child 不删除已提交事实，因此不退额。
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use super::qualification::{self, Qualification};
 use crate::errors::{Error, Result};
-use crate::session::{Finalize, Session, SessionState};
+use crate::records::attempt::select_attempts;
+use crate::records::checkpoint::INVESTIGATION_PREFIX;
+use crate::session::{Finalize, Session, SessionState, turn_id};
 
 pub(crate) const MODEL_CODE: &str = "model-call-limit";
 pub(crate) const TOOL_CODE: &str = "tool-call-limit";
@@ -90,6 +94,117 @@ pub(crate) fn commit_model_changes(
             Ok(ModelFreeze::Stopped)
         }
     }
+}
+
+/// 这条 conversation 自己的 channel `maxModelCalls` 是否还允许下一次采样。
+///
+/// 计入该 conversation 已提交的 answer、summary 与它发出的 ask attempt:ask 在
+/// 发送方窗口采样,所以占发送方 conversation 的额度。attempt 是计数事实,pending
+/// 与 stop-unknown 不送恢复额度,已冻结未派发的请求不算;`replaces` 与重试是同一
+/// 请求的另一次 attempt,不另加逻辑调用。范围是原 submission、这条 conversation
+/// 记录键与它自己的轮次(调查跨恢复 turn,子对话只有自己的 turn),ask 目标、其他
+/// conversation、祖先 submission 与直接 generation 请求不在内。
+///
+/// 超出返回 `model-limit`:调查没有独立终态,由它使整输入 failed;child 有自己的
+/// 可观测终态,以 `failed/model-limit` 收尾后由接纳它的输入决定后续。输入 selection
+/// 上固定的 `maxModelCalls` 是另一本树级额度,见 [`commit_model_changes`]。
+pub(crate) fn take_model_call(
+    session: &Session,
+    submission_id: &str,
+    conversation_key: &str,
+    turn: &str,
+) -> Result<()> {
+    let Some(ceiling) = session.channel().max_model_calls() else {
+        return Ok(());
+    };
+    let state = session.lock();
+    let used = conversation_model_calls(
+        state.journal.records(),
+        state.journal.order(),
+        submission_id,
+        conversation_key,
+        turn,
+    )?;
+    if used >= ceiling {
+        return Err(Error::new("model-limit", 400));
+    }
+    Ok(())
+}
+
+/// 一条 conversation 自己 answer/summary/ask 请求上的 attempt 数。
+fn conversation_model_calls(
+    records: &std::collections::BTreeMap<String, Value>,
+    order: &[String],
+    submission_id: &str,
+    conversation_key: &str,
+    turn: &str,
+) -> Result<u64> {
+    let turns = investigation_turns(records, conversation_key, turn);
+    let owned: BTreeSet<&str> = records
+        .iter()
+        .filter_map(|(id, request)| {
+            let reference = id.strip_prefix("request:")?;
+            let owner = &request["owner"];
+            (own_round(request["origin"].as_str())
+                && matches!(
+                    request["purpose"].as_str(),
+                    Some("answer" | "summary" | "ask")
+                )
+                && owner["submissionId"].as_str() == Some(submission_id)
+                && owner["conversationKey"].as_str() == Some(conversation_key)
+                && owner["turnId"]
+                    .as_str()
+                    .is_some_and(|turn| turns.contains(turn)))
+            .then_some(reference)
+        })
+        .collect();
+    Ok(select_attempts(records, order)?
+        .iter()
+        .filter(|attempt| owned.contains(attempt.request_reference))
+        .count() as u64)
+}
+
+/// 一条 conversation 自己轮次的集合:当前 turn,调查另加同 submission 的历史 answer turn。
+///
+/// 调查恢复会换 turn,原冻结 answer 请求仍带着原 submission 与 conversation 键;
+/// child 与主对话没有调查记录键形状,只有当前 turn。
+fn investigation_turns(
+    records: &std::collections::BTreeMap<String, Value>,
+    conversation_key: &str,
+    turn: &str,
+) -> BTreeSet<String> {
+    let mut turns = BTreeSet::from([turn.to_owned()]);
+    if !conversation_key.starts_with(INVESTIGATION_PREFIX) {
+        return turns;
+    }
+    let request_id = records
+        .get(&turn_id(turn))
+        .and_then(|record| record["requestId"].as_str());
+    for (id, request) in records {
+        if !id.starts_with("request:") {
+            continue;
+        }
+        let owner = &request["owner"];
+        if matches!(
+            request["origin"].as_str(),
+            Some("investigation" | "loop-round")
+        ) && request["purpose"] == "answer"
+            && owner["submissionId"].as_str() == request_id
+            && owner["conversationKey"].as_str() == Some(conversation_key)
+            && let Some(owner_turn) = owner["turnId"].as_str()
+        {
+            turns.insert(owner_turn.to_owned());
+        }
+    }
+    turns
+}
+
+/// 一次采样是不是这条 conversation 自己的轮:调查/loop 轮本身或 `child-<kind>` 轮。
+///
+/// 直接 generation 请求与 interactive 主 turn 保持原宿主轮次上限,不算入这里。
+fn own_round(origin: Option<&str>) -> bool {
+    matches!(origin, Some("investigation" | "loop-round"))
+        || origin.is_some_and(|origin| origin.starts_with("child-"))
 }
 
 /// 这批尚未运行的调用能否放入共享工具额度。
@@ -225,7 +340,9 @@ fn fresh_model_changes(state: &SessionState, changes: &[Value]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{logical_model_calls, logical_tool_calls, projected_tools};
+    use super::{
+        conversation_model_calls, logical_model_calls, logical_tool_calls, projected_tools,
+    };
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -234,6 +351,102 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), value.clone()))
             .collect()
+    }
+
+    fn ordered(
+        entries: &[(&str, serde_json::Value)],
+    ) -> (BTreeMap<String, serde_json::Value>, Vec<String>) {
+        let order = entries.iter().map(|(key, _)| (*key).to_owned()).collect();
+        (records(entries), order)
+    }
+
+    fn request(purpose: &str, origin: &str, key: &str, turn: &str) -> serde_json::Value {
+        json!({
+            "purpose": purpose,
+            "origin": origin,
+            "owner": {"submissionId": "r1", "conversationKey": key, "turnId": turn},
+        })
+    }
+
+    fn attempt(number: u64) -> serde_json::Value {
+        json!({"number": number, "status": "succeeded"})
+    }
+
+    #[test]
+    fn one_conversations_answers_asks_and_summaries_share_its_budget() {
+        let key = "conversation:child:t:probe";
+        let (saved, order) = ordered(&[
+            ("turn:ct", json!({"requestId": "r1"})),
+            ("request:a", request("answer", "child-workflow", key, "ct")),
+            ("attempt:a:1", attempt(1)),
+            ("request:s", request("summary", "child-workflow", key, "ct")),
+            ("attempt:s:1", attempt(1)),
+            ("request:q", request("ask", "child-workflow", key, "ct")),
+            ("attempt:q:1", attempt(1)),
+            (
+                "request:o",
+                request("answer", "child-loop", "conversation:child:t:other", "ct"),
+            ),
+            ("attempt:o:1", attempt(1)),
+        ]);
+        assert_eq!(
+            conversation_model_calls(&saved, &order, "r1", key, "ct").unwrap(),
+            3
+        );
+        assert_eq!(
+            conversation_model_calls(&saved, &order, "r1", "conversation:child:t:other", "ct")
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_frozen_request_charges_nothing_and_one_attempt_counts_once() {
+        let key = "conversation:child:t:probe";
+        let (mut saved, mut order) = ordered(&[
+            ("turn:ct", json!({"requestId": "r1"})),
+            ("request:a", request("answer", "child-workflow", key, "ct")),
+            ("attempt:a:1", attempt(1)),
+            ("request:s", request("summary", "child-workflow", key, "ct")),
+        ]);
+        assert_eq!(
+            conversation_model_calls(&saved, &order, "r1", key, "ct").unwrap(),
+            1
+        );
+        for (id, value) in [
+            ("attempt:s:1", json!({"number": 1, "status": "pending"})),
+            ("attempt:s", json!({"number": 1, "status": "succeeded"})),
+        ] {
+            saved.insert(id.to_owned(), value);
+            order.push(id.to_owned());
+        }
+        assert_eq!(
+            conversation_model_calls(&saved, &order, "r1", key, "ct").unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn only_the_conversations_own_turns_are_counted() {
+        let key = "conversation:investigation:lookup";
+        let (saved, order) = ordered(&[
+            ("turn:t1", json!({"requestId": "r1"})),
+            ("turn:t2", json!({"requestId": "r1"})),
+            ("request:a", request("answer", "investigation", key, "t1")),
+            ("attempt:a:1", attempt(1)),
+            ("request:q", request("ask", "investigation", key, "t2")),
+            ("attempt:q:1", attempt(1)),
+            ("request:s", request("summary", "investigation", key, "t3")),
+            ("attempt:s:1", attempt(1)),
+        ]);
+        assert_eq!(
+            conversation_model_calls(&saved, &order, "r1", key, "t1").unwrap(),
+            1
+        );
+        assert_eq!(
+            conversation_model_calls(&saved, &order, "r1", key, "t2").unwrap(),
+            2
+        );
     }
 
     #[test]

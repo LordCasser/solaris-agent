@@ -21,6 +21,7 @@ use crate::core::execution::qualification::{self, Qualification};
 use crate::core::execution::{
     Carrier, Dispatch, Overflow, attribution, compact_before_dispatch,
     dispatch_qualified as dispatch, prepare_qualified as prepare, recover_overflow, stop_text,
+    tree_quota,
 };
 use crate::core::model::selection::{self, apply};
 use crate::core::model::{
@@ -255,7 +256,12 @@ pub(crate) async fn drive(
                 return Ok(Driven::Stopped);
             }
         }
-        take_model_call(session, record, carrier)?;
+        tree_quota::take_model_call(
+            session,
+            &submission.request_id,
+            &carrier.record,
+            &carrier.turn,
+        )?;
         let flow = tokio::select! {
             biased;
             () = invocation.cancelled() => return Ok(Driven::Stopped),
@@ -374,25 +380,6 @@ fn owner_record(record: &Value, turn: &str) -> Value {
     json!({"turnId": turn, "requestId": record["requestId"]})
 }
 
-/// 同一输入、同一 scoped 稳定调查历次 turn 的 answer 与 summary attempt 消耗。
-///
-/// 这是既有 conversation 限额,不是输入树额度。关闭前已派发但未收到正文的
-/// attempt 也消耗额度,重建 conversation 不刷新。
-fn take_model_call(session: &Session, record: &Value, carrier: &Investigation) -> Result<()> {
-    let Some(ceiling) = session.channel().max_model_calls() else {
-        return Ok(());
-    };
-    let (rounds, _) = session.investigation_usage(
-        record["requestId"].as_str().unwrap_or_default(),
-        &carrier.record,
-        &carrier.turn,
-    )?;
-    if rounds >= ceiling {
-        return Err(Error::new("model-limit", 400));
-    }
-    Ok(())
-}
-
 /// 一轮调查请求:冻结历史与工具 schema,派发,再分流工具批或普通文本停止。
 async fn round(
     session: &Arc<Session>,
@@ -453,6 +440,15 @@ async fn round(
     };
     loop {
         let (reference, request, secret) = frozen;
+        // 轮开始已经扣过一次新 answer;采用后的 replacement 与溢出重试是这条
+        // conversation 的又一次发送,在它自己的派发前重读同一本额度——压缩与
+        // 恢复都不能把调查送出 channel 上限。
+        tree_quota::take_model_call(
+            session,
+            &submission.request_id,
+            &carrier.record,
+            &carrier.turn,
+        )?;
         // 派发前窗口(design-f12 D4):History 授权之后还有 execute 授权、凭证解析
         // 与(适用时的)压缩,这些宿主回调可重入业务并撤销来源的当前读取权。在最后
         // 一次宿主回调之后、attempt 登记之前,对同一冻结 History 复核一次材料当前

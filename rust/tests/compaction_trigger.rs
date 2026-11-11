@@ -188,6 +188,8 @@ fn investigation_advance() -> Advance {
 }
 
 fn channel(kind: &str, tools: bool) -> Channel {
+    // 这些场景验证压缩本身;conversation 的模型上限另由
+    // tests/conversation_model_quota.rs 与 tests/compaction_triggers.rs 覆盖。
     match kind {
         "chat" => define_interactive_channel(InteractiveChannel {
             name: "chat".into(),
@@ -212,7 +214,7 @@ fn channel(kind: &str, tools: bool) -> Channel {
             initial: Arc::new(|content| Ok(json!({"content": content}))),
             advance: investigation_advance(),
             timeout_ms: None,
-            max_model_calls: Some(4),
+            max_model_calls: None,
             max_tool_calls: None,
             max_concurrent_tools: None,
             read_output: None,
@@ -235,7 +237,7 @@ fn workflow(advance: Advance) -> Channel {
         progress: None,
         initial: Arc::new(|content| Ok(json!({"content": content}))),
         advance,
-        max_model_calls: Some(4),
+        max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
         read_output: None,

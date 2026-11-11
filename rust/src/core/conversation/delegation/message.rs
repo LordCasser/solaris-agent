@@ -529,6 +529,18 @@ pub(crate) fn completion_pending(
     Ok(gate)
 }
 
+/// 本 turn 仍可投递的待消费消息;观察入口与每次唤醒后的复查只认这一侧。
+///
+/// 空来源可投递、拒绝或 Unknown 都不可投递:唤醒只让等待重读已提交事实,不把
+/// 接收方当前读不到的材料当成等待的结局。
+pub(crate) fn consumable_pending(
+    session: &Session,
+    target: Target<'_>,
+    turn_id: &str,
+) -> Result<Vec<Value>> {
+    Ok(completion_pending(session, target, turn_id)?.consumable)
+}
+
 /// 在完成门检查之后又被接纳的消息。
 ///
 /// 完成门判定的是固定快照,它的宿主回调期间可能又接纳了一条消息:那条不在本次
@@ -714,7 +726,8 @@ pub(crate) async fn run(
 ///
 /// 这是一次 next-step 投递:先定位目标对话与其活动 turn,跑发送方既有材料 read
 /// 守卫,冻结本条消息转述的来源,再按同一份来源检查**接收方**当前读取权,最后登记
-/// pending 事实。目标的唤醒不由这里发起:它自己在批次边界消费。空来源不回调宿主。
+/// pending 事实。目标推进不由这里发起:它自己在批次边界消费;回执提交后由
+/// `tools::run_tool` 通知挂起的 observe 重读这条已提交事实。空来源不回调宿主。
 fn send(
     session: &Session,
     record: &Value,
@@ -826,6 +839,15 @@ async fn ask(
     request["historySource"] = history.history_source.clone();
     request["historyUntilCommit"] = json!(history.until_commit);
     selection::attach_sources(&mut request, record)?;
+    // ask 是发送方 conversation 自己的模型调用:与它的 answer、summary attempt
+    // 同一本 channel 额度。检查与冻结在同一同步窗口,超额时整条输入或 child 沿
+    // 载体既有失败路径收尾,provider 零调用、不写半截请求。
+    let caller_turn = caller
+        .turn_id
+        .as_deref()
+        .or_else(|| record["turnId"].as_str())
+        .unwrap_or_default();
+    tree_quota::take_model_call(session, request_id, &target.record_id(), caller_turn)?;
     if tree_quota::commit_model_changes(
         session,
         request_id,

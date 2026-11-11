@@ -1340,10 +1340,10 @@ impl Session {
 
     /// 同一输入、同一 scoped 稳定调查历次 turn 的模型 attempt 与工具消耗。
     ///
-    /// owner 来自原冻结 request，关闭前的 pending/stop-unknown 同样计数。本
-    /// conversation 的 answer 与 summary attempt 一起计入既有模型额度；ask、
-    /// 其他稳定 key、祖先 submission 和 child 请求不计入。summary 不扩大工具
-    /// turn 集合。当前 turn 在首个 request 冻结前已接纳的调用也消耗工具额度。
+    /// 生产读侧按各自入口读同一份快照计数:conversation 模型上限见
+    /// `core::execution::tree_quota::take_model_call`,工具批见 `core/tool/batch`。
+    /// 这个带锁包装只留给 session 自己的预算单元测试。
+    #[cfg(test)]
     pub(crate) fn investigation_usage(
         &self,
         request_id: &str,

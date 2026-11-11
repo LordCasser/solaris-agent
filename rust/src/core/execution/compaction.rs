@@ -144,6 +144,16 @@ pub(crate) async fn compact_before_dispatch(
     if !fits(estimate_input_tokens(&summary) as u64, budget) {
         return Ok(Some(frozen));
     }
+    // 摘要 attempt 也是这条 conversation 自己的模型调用:在冻结标记、压缩记录
+    // 与摘要请求之前先读剩余额度,超额时不留下一个永远不会被采样的半截位置。
+    tree_quota::take_model_call(
+        session,
+        owner_request_id(request, submission),
+        request["owner"]["conversationKey"]
+            .as_str()
+            .unwrap_or_default(),
+        request["owner"]["turnId"].as_str().unwrap_or_default(),
+    )?;
     let previous = history
         .compaction
         .as_ref()
@@ -362,6 +372,17 @@ async fn sample_summary(
         if !can_execute(session, input_id, deadline, qualification)? {
             return Ok(None);
         }
+        // 每次发送都是这条 conversation 自己的又一次 attempt,无论是触发方开的
+        // 第一次还是恢复续做的下一次;已写入的 attempt 记录让重试只多占一次,
+        // 不会重扣它背后的调用。
+        tree_quota::take_model_call(
+            session,
+            input_id,
+            request["owner"]["conversationKey"]
+                .as_str()
+                .unwrap_or_default(),
+            request["owner"]["turnId"].as_str().unwrap_or_default(),
+        )?;
         // 摘要 attempt 的派发前窗口(design-f12 D4):execute 授权之后、发送
         // 之前,对同一冻结 History 复核一次材料当前读取权——摘要正文来自
         // 这份原文,业务可在任何宿主回调里撤它的权,先发后查会让被撤材料

@@ -13,6 +13,8 @@ use crate::session::{Session, Submission, Target};
 
 /// 一次阻塞等待的结局。
 enum Outcome {
+    /// 本等待所属 turn 已出现可投递消息;消息优先于目标终态。
+    Message,
     /// 至少一个目标已终结;回执读取提交事实。
     Completed,
     /// 停止信号生效:不写回执,由停止批闭合未配对调用。
@@ -57,8 +59,9 @@ fn resolve_targets(
 
 /// 一次 conversation_observe 调用;停止信号生效时回执为 None。
 ///
-/// wait=false 从已提交事实返回快照;wait=true 在任一目标终结前持久挂起原
-/// ToolCall:接纳即把调用落为 running,唤醒后重读事实,不靠内存 future。
+/// wait=false 从已提交事实返回快照;wait=true 先看本等待所属 turn 当前可投递的
+/// 消息,再看任一目标是否终结,否则持久挂起原 ToolCall:接纳即把调用落为
+/// running,唤醒后重读事实,不靠内存 future。
 pub(crate) async fn run(
     session: &Session,
     submission: &Submission,
@@ -74,7 +77,7 @@ pub(crate) async fn run(
     if !prepared["wait"].as_bool().unwrap_or(false) {
         return Ok(Some(receipt_value(session, &entries, "snapshot")?));
     }
-    if !message::pending_for(session, target, turn).is_empty() {
+    if !message::consumable_pending(session, target, turn)?.is_empty() {
         return Ok(Some(receipt_value(session, &entries, "message")?));
     }
     if entries.is_empty() || entries.iter().any(|entry| !state::working(entry)) {
@@ -96,10 +99,12 @@ pub(crate) async fn run(
     }
     // 只有实际挂起才持久接纳原调用；prepared 保留等待意图供冷恢复识别。
     receipt::open_running(session, call, record, turn, Some(prepared), None, qualification)?;
-    match await_targets(session, submission, &entries, deadline).await? {
-        Outcome::Completed => Ok(Some(receipt_value(session, &entries, "completed")?)),
-        Outcome::Stopped => Ok(None),
-    }
+    let reason = match await_targets(session, submission, target, turn, &entries, deadline).await? {
+        Outcome::Message => "message",
+        Outcome::Completed => "completed",
+        Outcome::Stopped => return Ok(None),
+    };
+    Ok(Some(receipt_value(session, &entries, reason)?))
 }
 
 /// 每轮模型请求前:先恢复挂起的等待,再消费已接纳的内部消息。
@@ -148,13 +153,14 @@ async fn resume(
     let caller = caller_entry(session, target)?;
     let entries = resolve_targets(session, &caller, turn, &prepared)?;
     let deadline = record["deadlineAt"].as_str();
-    let outcome = {
+    let reason = {
         let _activity = session.track_tool(call_record["callRef"].as_str().unwrap_or_default());
-        await_targets(session, submission, &entries, deadline).await?
+        match await_targets(session, submission, target, turn, &entries, deadline).await? {
+            Outcome::Message => "message",
+            Outcome::Completed => "completed",
+            Outcome::Stopped => return Ok(()),
+        }
     };
-    if matches!(outcome, Outcome::Stopped) {
-        return Ok(());
-    }
     let call = original_call(session, target, call_record)?;
     receipts::succeed(
         session,
@@ -163,7 +169,7 @@ async fn resume(
         &call,
         turn,
         &prepared,
-        &receipt_value(session, &entries, "completed")?,
+        &receipt_value(session, &entries, reason)?,
         None,
         &[],
         qualification,
@@ -178,10 +184,17 @@ async fn resume(
     Ok(())
 }
 
-/// 挂起等待的目标复核循环:任一目标终结即返回。
+/// 挂起等待的复核循环:先看本次等待所属 turn 的可投递消息,再看目标终态。
+///
+/// `turn_id` 是等待所在对话自己的 turn,不是 `record` 点名的 turn:首次派发取
+/// batch owner 的 turn,恢复取该对话自己的 turn,外部 input 记录里的主/父 turn
+/// 不属于这次等待。两个事实都在进入等待前与每次唤醒后重读已提交记录,消息优先
+/// 于 completed,即使目标同时终结;唤醒只要求重看一次,本身不携带事实。
 async fn await_targets(
     session: &Session,
     submission: &Submission,
+    target: Target<'_>,
+    turn_id: &str,
     entries: &[Entry],
     deadline: Option<&str>,
 ) -> Result<Outcome> {
@@ -191,6 +204,9 @@ async fn await_targets(
         .collect();
     let mut wake = wait_graph::subscribe(session);
     loop {
+        if !message::consumable_pending(session, target, turn_id)?.is_empty() {
+            return Ok(Outcome::Message);
+        }
         if ids.iter().any(|identity| settled(session, identity)) {
             return Ok(Outcome::Completed);
         }
