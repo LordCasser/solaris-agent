@@ -36,6 +36,9 @@ import type { Change, Journal } from '../storage/journal.js';
 import { deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js';
 import { resolveSecret } from './credential.js';
 import { frozenAnswerRef, runGeneration } from './generation.js';
+import { interruptedSummary, resumeInterruptedSummary } from './summaryResume.js';
+import type { SummarySubject } from './summaryResume.js';
+import type { SummaryResume } from '../core/execution/compaction.js';
 import { admitToolBatch, commitModelRequest, failTree, toolCeiling } from '../core/execution/treeQuota.js';
 import type { TreeAdmission, TreeLedger } from '../core/execution/treeQuota.js';
 import { runWorkflow } from '../core/execution/workflow/run.js';
@@ -430,6 +433,8 @@ export class Session {
   closing = false;
   private stop: StopRecord | null = null;
   private recovering: Submission | null = null;
+  /** The submission a recovery-owned summary resume still drives. */
+  private summaryResume: Submission | null = null;
 
   private readonly attemptObservations = new AttemptObservations();
 
@@ -1571,18 +1576,27 @@ export class Session {
       re-drive, revival and queue promotion behind the gate wait for allow.
       A refusal raises forbidden/authorization-unavailable after settling;
       work that could resume keeps its interrupted state, so a later allowed
-      call resumes it. The parallel-resume guard is unchanged. */
+      call resumes it. The parallel-resume guard is unchanged.
+
+      An interruption inside a blocking compaction is not a lost answer, so
+      that input is routed instead ([summaryResume](summaryResume.ts)): it stays
+      open, and the same committed summary request is resumed, adopted and only
+      then settled as its own position concluded. A stop decision or an already
+      reached deadline keeps the settlement above (priority 1-3) and never
+      resumes the summary; a refusal writes no summary fact and leaves the
+      input's existing settlement in force. The routed input's terminal is
+      therefore published by a task this call starts, which carries the
+      submission, so `close` cancels it and `wait` resolves on that terminal. */
   recover(): boolean {
     // Settlement first (priority 1-3 closures): these extend decisions
     // already saved, not new execution, so the gate below rules only the
     // resume (design-f12 D3).
-    const interactive = this.interactive;
-    const loop = this.loop;
-    const workflow = this.workflow;
-    const resume = interactive !== null ? interactive.settleRecovery()
-      : loop !== null ? loop.settleRecovery()
-      : workflow !== null ? this.settleWorkflow(workflow)
-      : this.settleInterrupted();
+    const pending = this.awaitingSummary();
+    let resume: (() => boolean) | null = null;
+    if (pending === null) resume = this.settleRecovery();
+    // The routed input keeps its own settlement for the resume above, but the
+    // expired heads' pure disposal still commits here under every decision.
+    else this.interactive?.discardExpiredHeads();
     // Blocked checkpoints share that settlement order. Stop and an already
     // reached deadline close them before either gate; a live block is not
     // result-unknown and is not rewritten here. Settlement does not re-arm
@@ -1593,10 +1607,119 @@ export class Session {
     // rebind, not recover, is what accepts a changed deployment.
     if (this.implementationDrifted()) throw new ServiceError('implementation-incompatible', 409);
     this.check('execute');
+    if (pending !== null) {
+      this.resumeSummary(pending);
+      return true;
+    }
+    return this.continueRecovery(resume);
+  }
+
+  /** Settlement of the input awaiting recovery, returning the gated resume. */
+  private settleRecovery(): (() => boolean) | null {
+    const interactive = this.interactive;
+    if (interactive !== null) return interactive.settleRecovery();
+    const loop = this.loop;
+    if (loop !== null) return loop.settleRecovery();
+    const workflow = this.workflow;
+    if (workflow !== null) return this.settleWorkflow(workflow);
+    return this.settleInterrupted();
+  }
+
+  /** What follows the execute grant: the resume, blocked work, the next head. */
+  private continueRecovery(resume: (() => boolean) | null): boolean {
     const resumed = resume?.() ?? false;
     if (this.resumeBlocked()) return true;
+    const interactive = this.interactive;
     if (interactive !== null && !resumed) return interactive.resumeQueue();
     return resumed;
+  }
+
+  /** The admitted input recovery may resume, with the deadline it was given. */
+  private awaitingRecovery(): SummarySubject | null {
+    // A recovery-owned resume already holds this input's position: a repeated
+    // call neither settles it nor starts a second sampling.
+    if (this.summaryResume !== null) return null;
+    const interactive = this.interactive;
+    if (interactive !== null) return interactive.awaitingRecovery();
+    const submission = this.recovering;
+    if (submission === null) return null;
+    const record = this.inputs.get(submission.requestId);
+    if (record === undefined) return null;
+    return { requestId: record.requestId, ...(record.deadlineAt === undefined ? {} : { deadlineAt: record.deadlineAt }) };
+  }
+
+  /** The summary resume this call may start, if the position is still open. */
+  private awaitingSummary(): { submission: Submission; subject: SummarySubject } | null {
+    const subject = interruptedSummary(this, this.awaitingRecovery());
+    if (subject === null) return null;
+    const submission = this.submissions.get(subject.requestId);
+    return submission === undefined ? null : { submission, subject };
+  }
+
+  /** Start the summary resume the awaiting input's own position owns.
+
+      The task runs after the `execute` grant this call already passed, and the
+      resume rechecks the same gates and source authority before its own send.
+      It carries the submission so `close` cancels it like any other drive, and
+      the terminal it publishes is what `wait` returns. While it runs the input
+      owns no awaiting recovery: that is what keeps a repeated call from
+      settling the input a second time under the same position. */
+  private resumeSummary(pending: { submission: Submission; subject: SummarySubject }): void {
+    this.recovering = null;
+    this.summaryResume = pending.submission;
+    pending.submission.attach(this.finishSummary(pending));
+  }
+
+  /** @internal Whether a recovery-owned summary resume is still running. */
+  summaryResuming(): boolean {
+    return this.summaryResume !== null;
+  }
+
+  /** Finish the interrupted compaction, then settle its input normally.
+
+      An exhausted opportunity is the input's own budget failure, which is what
+      the interrupted round would have ended as; anything else — an adopted
+      block, a refused resume or a superseded position — leaves the input's
+      settlement to the same path it would have taken without a compaction,
+      after the adopted block exists. */
+  private async finishSummary(pending: { submission: Submission; subject: SummarySubject }): Promise<void> {
+    try {
+      let verdict: SummaryResume = null;
+      try {
+        verdict = await resumeInterruptedSummary(this, pending.submission, pending.subject);
+      } catch (error) {
+        // 拒绝/不可确认/期限:摘要续做零写入,收尾仍由既有优先级判定。
+        if (!(error instanceof ServiceError)) throw error;
+        verdict = null;
+      }
+      // Sampling is over: from here the settlement owns the input, so a
+      // repeated recover() may run its own path again.
+      if (this.summaryResume === pending.submission) this.summaryResume = null;
+      // A close began meanwhile: it publishes the stop-unknown projection in
+      // memory and keeps the checkpoint, so this settlement writes nothing.
+      if (this.closing) return;
+      try {
+        let resume: (() => boolean) | null = null;
+        if (verdict === 'context-budget') {
+          const interactive = this.interactive;
+          if (interactive !== null) resume = interactive.settleRecovery(verdict);
+          else {
+            const record = this.inputs.get(pending.subject.requestId);
+            if (record !== undefined) this.failInput(pending.submission, record, verdict);
+          }
+        } else {
+          this.recovering = pending.submission;
+          resume = this.settleRecovery();
+        }
+        this.check('execute');
+        this.continueRecovery(resume);
+      } catch (error) {
+        if (error instanceof ServiceError) return;
+        throw error;
+      }
+    } finally {
+      if (this.summaryResume === pending.submission) this.summaryResume = null;
+    }
   }
 
   /** Close blocked checkpoints that a stop or a deadline already owns.

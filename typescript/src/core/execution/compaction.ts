@@ -5,9 +5,11 @@ import { ServiceError } from '../../errors/serviceError.js';
 import { estimateInputTokens } from '../../llm/protocol.js';
 import type { ModelResult, ProviderProtocol } from '../../llm/types.js';
 import { closedStepEnds } from '../../records/closure.js';
+import { parseAttemptKey, uniqueAttemptForms } from '../../records/attempt.js';
 import type { Change } from '../../storage/journal.js';
+import { isJsonObject } from '../../util/json.js';
 import { expired } from '../../util/time.js';
-import { adopted, checkSummary, closedRange, compactionKey, fits, inputBudget, newCompaction, replacementMessages, summaryInput } from '../context/compaction.js';
+import { adopted, checkSummary, checkedCompactions, closedRange, compactionKey, fits, inputBudget, newCompaction, replacementMessages, summaryInput, summaryReferences } from '../context/compaction.js';
 import type { CompactionRecord, Span } from '../context/compaction.js';
 import { buildInteractiveMessages } from '../context/messages.js';
 import type { HistoryMessage } from '../context/messages.js';
@@ -70,9 +72,31 @@ const COMPACT_ORIGINS: ReadonlySet<string> = new Set([
   'interactive-turn', 'investigation', 'loop-round', 'child-interactive', 'child-workflow', 'child-loop',
 ]);
 
+/** The two dispatches one summary request may spend, shared by both directions. */
+const SUMMARY_ATTEMPTS = 2;
+
+/** The verdicts a resumed opportunity reports to recovery: its block was
+    adopted, or it ended without one — a refused candidate, both attempts
+    spent, or a replacement that still does not fit, which is the same
+    `context-budget` the interrupted round would have failed with. `null` means
+    nothing was written and the caller's own settlement keeps its verdict. */
+export const SUMMARY_ADOPTED = 'adopted';
+export const SUMMARY_BUDGET = 'context-budget';
+export type SummaryResume = typeof SUMMARY_ADOPTED | typeof SUMMARY_BUDGET | null;
+
 /** A conversation answer that has not already spent its compaction chance. */
 function compressible(request: FrozenRequest): boolean {
   return request.purpose === 'answer' && request.compactionAttempted !== true && COMPACT_ORIGINS.has(request.origin);
+}
+
+/** Whether this request's own input already owns an open compaction position.
+
+    The round and recovery share one read of that fact: the trigger refuses to
+    spend the position again, and recovery resumes exactly it. */
+function alreadyOpen(records: ReadonlyMap<string, unknown>, request: FrozenRequest): boolean {
+  const owner: unknown = request.owner;
+  if (!isJsonObject(owner) || typeof owner.submissionId !== 'string') return false;
+  return unfinishedCompactions(records, owner.submissionId).length > 0;
 }
 
 /**
@@ -92,6 +116,13 @@ export function compactBeforeDispatch(port: CompactionPort, history: ContextHist
   if (!over && !overflow) return frozen;
   const request = frozen.record;
   if (!compressible(request)) {
+    if (overflow) return frozen;
+    throw new ServiceError('context-budget');
+  }
+  if (alreadyOpen(history.records, request)) {
+    // This position's one chance is already committed and still open: the
+    // crash left it to recovery, and this round must not open a second
+    // summary for the same input. The input lands as a budget failure.
     if (overflow) return frozen;
     throw new ServiceError('context-budget');
   }
@@ -138,9 +169,13 @@ async function summarizeAndAdopt(port: CompactionPort, history: ContextHistory, 
   return adoptSummary(port, history, frozen, fact, span, verdict.text, budget);
 }
 
-/** Retry only a failed model dispatch, under the same request and original bounds. */
-async function sampleSummary(port: CompactionPort, history: ContextHistory, ref: string, request: FrozenRequest): Promise<ModelResult | null> {
-  for (const number of [1, 2]) {
+/** Retry only a failed model dispatch, under the same request and original bounds.
+
+    `first` is the ordinal this call starts at: a round starts at 1, and
+    recovery continues at the next number of the same committed request, so the
+    two-attempt ceiling covers both directions and no third send exists. */
+async function sampleSummary(port: CompactionPort, history: ContextHistory, ref: string, request: FrozenRequest, first = 1): Promise<ModelResult | null> {
+  for (let number = first; number <= SUMMARY_ATTEMPTS; number += 1) {
     if (stopped(port)) return null;
     checkDeadline(port);
     port.check();
@@ -220,6 +255,176 @@ function adoptSummary(port: CompactionPort, history: ContextHistory, frozen: Fro
     { id: `request:${replacement.ref}`, value: record },
   ])) return null;
   return { requestRef: replacement.ref, record };
+}
+
+/** One compaction an input left committed but unfinished: its range, its
+    summary request and the answer request that frozen summary serves. */
+export type UnfinishedCompaction = {
+  readonly source: string;
+  readonly sourceRequest: FrozenRequest;
+  readonly summary: string;
+  readonly summaryRequest: FrozenRequest;
+  readonly span: CompactionRecord;
+};
+
+/** Every compaction this input left committed but unfinished.
+
+    A compaction stays unfinished while its record carries no `replacement`,
+    its source request still carries the spent marker and is this input's
+    latest answer request, and the summary request it froze is on record. Two
+    readers share the fact: the trigger refuses to spend that position again,
+    and recovery resumes exactly it. */
+export function unfinishedCompactions(records: ReadonlyMap<string, unknown>, requestId: string): UnfinishedCompaction[] {
+  const found: UnfinishedCompaction[] = [];
+  for (const span of checkedCompactions(records).values()) {
+    if (span.replacement !== undefined) continue;
+    const source = records.get(`request:${span.source}`);
+    if (!ownedAnswer(source, requestId) || source.compactionAttempted !== true) continue;
+    const summary = records.get(`request:${span.summary}`);
+    if (!isJsonObject(summary) || summary.purpose !== 'summary' || summary.summaryFor !== span.source) {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    // A later answer request of the same input replaced this position; only
+    // the current one may still be resumed.
+    if (superseded(records, span.source, requestId)) continue;
+    found.push({ source: span.source, sourceRequest: source, summary: span.summary, summaryRequest: summary as FrozenRequest, span });
+  }
+  return found;
+}
+
+/** Whether one committed request is this input's conversation answer. */
+function ownedAnswer(request: unknown, requestId: string): request is FrozenRequest {
+  if (!isJsonObject(request) || request.purpose !== 'answer') return false;
+  const owner = request.owner;
+  return isJsonObject(owner) && owner.submissionId === requestId;
+}
+
+/** Whether a later answer request for the same input replaced the source.
+
+    Journal records keep first-insertion order, which is commit order, so the
+    source is current exactly while no answer request of that input follows it. */
+function superseded(records: ReadonlyMap<string, unknown>, source: string, requestId: string): boolean {
+  let seen = false;
+  for (const [key, value] of records) {
+    if (key === `request:${source}`) seen = true;
+    else if (seen && key.startsWith('request:') && ownedAnswer(value, requestId)) return true;
+  }
+  return false;
+}
+
+/** The candidate one interrupted summary already saved, if its send ended.
+
+    The succeeded attempt keeps the whole answer; a request result written
+    beside it lacks only the ordered blocks, so it stands in when no attempt
+    record survived. Neither carries the tool calls the original result had,
+    so a summary that ended on `tools` is still refused as not stopped. */
+export function savedCandidate(records: ReadonlyMap<string, unknown>, summaryRef: string): ModelResult | null {
+  const forms: Array<{ id: string; value: { status?: unknown; text?: unknown; stop?: unknown; number: number }; requestRef: string; number: number }> = [];
+  for (const [id, value] of records) {
+    const parsed = parseAttemptKey(id);
+    if (parsed === null || parsed.requestRef !== summaryRef || !isJsonObject(value)) continue;
+    const number = parsed.number ?? (typeof value.number === 'number' ? value.number : 0);
+    if (!Number.isSafeInteger(number) || number < 1) continue;
+    forms.push({ id, value: value as { status?: unknown; text?: unknown; stop?: unknown; number: number }, requestRef: summaryRef, number });
+  }
+  const succeeded = uniqueAttemptForms(forms)
+    .filter(form => form.value.status === 'succeeded')
+    .sort((left, right) => left.number - right.number).at(-1);
+  if (succeeded !== undefined) {
+    const candidate = candidateOf(succeeded.value.text, succeeded.value.stop);
+    if (candidate === null) throw new ServiceError('corrupt-session', 503);
+    return candidate;
+  }
+  const stored: unknown = records.get(`request:${summaryRef}`);
+  const result = isJsonObject(stored) ? stored.result : undefined;
+  return isJsonObject(result) ? candidateOf(result.text, result.stop) : null;
+}
+
+/** One replayed candidate body as a result the check can judge. */
+function candidateOf(text: unknown, stop: unknown): ModelResult | null {
+  if (typeof text !== 'string') return null;
+  if (stop !== 'stop' && stop !== 'tools' && stop !== 'length') return null;
+  return { text, stop };
+}
+
+/** The model one frozen request was sampled with, as its own record carries it.
+
+    Recovery adopts under the binding that produced the request: its window and
+    output reservation are the request's own frozen facts, not whatever the
+    reopened deployment now declares. */
+export function frozenModel(source: FrozenRequest): ProviderModel {
+  const limits = frozenLimits(source);
+  return {
+    id: source.model,
+    ...(typeof source.wireModel === 'string' ? { wireModelId: source.wireModel } : {}),
+    contextTokens: limits.contextTokens, maxOutputTokens: limits.reservedOutputTokens,
+  };
+}
+
+/** The source request's own input budget, frozen with that request. */
+function frozenBudget(source: FrozenRequest): number {
+  const window = frozenLimits(source).contextTokens;
+  if (window <= source.maxOutputTokens) throw new ServiceError('corrupt-session', 503);
+  return inputBudget(window, source.maxOutputTokens, 0);
+}
+
+/** The private window and output reservation one frozen request carries. */
+function frozenLimits(source: FrozenRequest): { contextTokens: number; reservedOutputTokens: number } {
+  const limits: unknown = source.contextBudget;
+  if (!isJsonObject(limits) || typeof limits.contextTokens !== 'number' || typeof limits.reservedOutputTokens !== 'number') {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  return { contextTokens: limits.contextTokens, reservedOutputTokens: limits.reservedOutputTokens };
+}
+
+/**
+ * Finish the compaction an interrupted input left in flight.
+ *
+ * The committed facts already name the position: the same summary request, the
+ * range it covers and the source it serves, over the same History the round
+ * authorized. Recovery adopts a candidate the crash had saved; otherwise it
+ * resends that exact request at `options.number` under the input's original
+ * deadline. A second summary request and a second compaction record are never
+ * created. The resend and the adoption keep the round's own checks: the same
+ * two-attempt ceiling, the same dispatch-window recheck between the last host
+ * callback and the send, the same candidate check, source recheck and budget
+ * test before the commit — so a basis revoked or a deadline reached here costs
+ * no adoption.
+ */
+export async function resumeCompaction(port: CompactionPort, history: ContextHistory, position: UnfinishedCompaction, options: {
+  /** The candidate the crash already saved; null resends the summary request. */
+  readonly saved: ModelResult | null;
+  /** The ordinal the resend starts at; a saved candidate never sends. */
+  readonly number: number;
+}): Promise<SummaryResume> {
+  if (stopped(port)) return null;
+  checkDeadline(port);
+  const references = summaryReferences(history.original, position.span.historyId, position.span);
+  let candidate = options.saved;
+  if (candidate === null) {
+    if (options.number > SUMMARY_ATTEMPTS) return SUMMARY_BUDGET;
+    port.check();
+    candidate = await sampleSummary(port, history, position.summary, position.summaryRequest, options.number);
+    // A stop, close or abort ends the resume without a verdict: the caller's
+    // own settlement keeps the facts already committed.
+    if (candidate === null) return stopped(port) ? null : SUMMARY_BUDGET;
+  }
+  const verdict = checkSummary(candidate, references);
+  if (!verdict.accepted) return SUMMARY_BUDGET;
+  port.check();
+  if (stopped(port)) return null;
+  checkDeadline(port);
+  history.recheck();
+  try {
+    const replacement = adoptSummary(port, history, { requestRef: position.source, record: position.sourceRequest },
+      position.span, position.span, verdict.text, frozenBudget(position.sourceRequest));
+    return replacement === null || replacement.requestRef === position.source ? SUMMARY_BUDGET : SUMMARY_ADOPTED;
+  } catch (error) {
+    // A replacement that still does not fit is this opportunity's own budget
+    // verdict, the same code the interrupted round would have failed with.
+    if (error instanceof ServiceError && error.code === 'context-budget') return SUMMARY_BUDGET;
+    throw error;
+  }
 }
 
 /** Follow the request a dispatch is sending, including an overflow replacement.

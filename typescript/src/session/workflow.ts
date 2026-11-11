@@ -333,6 +333,18 @@ export class WorkflowSession implements WorkflowPort {
     return this.carriers.get(key);
   }
 
+  /** The live carrier of one investigation, by the History key its requests carry.
+
+      `carrier` is keyed by the checkpoint entry name, while a frozen request
+      names the conversation's own History key; recovery resolves that identity
+      here instead of re-deriving the checkpoint's scope. */
+  investigationByHistory(key: string): Investigation | undefined {
+    for (const carrier of this.carriers.values()) {
+      if (carrier.conversation.key === key) return carrier;
+    }
+    return undefined;
+  }
+
   /** Register only after the creation batch committed; adopt its opening history. */
   registerInvestigation(carrier: Investigation): void {
     carrier.messages.push(...loadMessages(this.records, carrier.conversation));

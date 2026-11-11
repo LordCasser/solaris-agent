@@ -1,10 +1,47 @@
-/** Session-owned exact attempt observations and their original append boundary. */
+/** Session-owned exact attempt observations, their ordinals and their append boundary. */
 import { AttemptObservation } from '../core/model/observation.js';
+import { stoppedUnknownAttempt } from '../core/model/attempt.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import type { Usage, UsageField } from '../llm/types.js';
 import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
 import type { Change } from '../storage/journal.js';
 import { isJsonObject } from '../util/json.js';
+
+/** The next ordinal of one frozen request: its highest committed attempt plus one.
+
+    A retry, a blocked resume and an interrupted summary's resend all continue
+    the same frozen request, so the ordinal is read off its committed attempts
+    and never resets to one. */
+export function nextAttemptNumber(records: ReadonlyMap<string, unknown>, requestRef: string): number {
+  let highest = 0;
+  for (const [key, value] of records) {
+    const parsed = parseAttemptKey(key);
+    if (parsed === null || parsed.requestRef !== requestRef || !isJsonObject(value)) continue;
+    const ordinal = parsed.number ?? (typeof value.number === 'number' ? value.number : 0);
+    if (ordinal > highest) highest = ordinal;
+  }
+  return highest + 1;
+}
+
+/** The stop-unknown terminal of every attempt one request left pending.
+
+    A dispatch that died with its process never wrote its own terminal, so the
+    record keeps its number, start, observed usage and confirmations and only
+    its outcome becomes `stop-unknown`. Settling it first is what makes the
+    next send a new ordinal instead of a second send under the same identity. */
+export function pendingAttemptChanges(records: ReadonlyMap<string, unknown>, requestRef: string): Change[] {
+  const forms: Array<{ id: string; value: AttemptRecord; requestRef: string; number: number }> = [];
+  for (const [id, value] of records) {
+    const parsed = parseAttemptKey(id);
+    if (parsed === null || parsed.requestRef !== requestRef || !isJsonObject(value)) continue;
+    const number = parsed.number ?? value.number;
+    if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1) continue;
+    forms.push({ id, value: value as AttemptRecord, requestRef, number });
+  }
+  return uniqueAttemptForms(forms)
+    .filter(form => form.value.status === 'pending')
+    .map(form => ({ id: form.id, value: stoppedUnknownAttempt(form.value) }));
+}
 
 export class AttemptObservations {
   private readonly observations = new Map<string, AttemptObservation>();

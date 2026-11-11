@@ -446,6 +446,22 @@ export class InteractiveSession {
     this.resumeQueue();
   }
 
+  /**
+      The input whose restored turn still awaits recovery, with its own deadline.
+
+      Only a running turn holds one: a settled turn's input already reached its
+      terminal, and a turn whose interruption this process already settled is no
+      awaiting position any more. Recovery reads this to decide whether the
+      input's own committed summary is the position it must resume. */
+  awaitingRecovery(): { requestId: string; deadlineAt?: string } | null {
+    if (this.unfinished === null) return null;
+    const turn = this.turns.get(this.unfinished);
+    if (turn === undefined || turn.status !== 'running') return null;
+    const input = this.inputs.get(turn.requestId);
+    if (input === undefined) throw corrupt();
+    return { requestId: input.requestId, ...(input.deadlineAt === undefined ? {} : { deadlineAt: input.deadlineAt }) };
+  }
+
   /** Settlement half of recovery; returns the resume the `execute` gate rules.
 
       The turn interrupted inside one admitted observe(wait) re-enters that
@@ -471,9 +487,22 @@ export class InteractiveSession {
       left it (design-f12 D3). With nothing interrupted the settlement is only
       the expired heads' pure disposal — an unconditional settle action under
       every gate decision — and the caller's fallback starts the queued head
-      behind the gate. */
-  settleRecovery(): (() => boolean) | null {
+      behind the gate.
+
+      `failure` is the code a resume that ended on its own budget failure
+      already concluded with; any other interruption lands the deadline it
+      reached or result-unknown. While a recovery task is still resuming this
+      input's own committed summary the position belongs to that task, so this
+      settlement only disposes of the expired queue heads. */
+  settleRecovery(failure?: string): (() => boolean) | null {
     const turnId = this.unfinished;
+    // The awaited input's own position may be a compaction a recovery task is
+    // still resuming: that task owns the settlement, so this call only disposes
+    // of the queue and a repeated recover() neither settles nor samples again.
+    if (this.session.summaryResuming()) {
+      this.discardExpiredHeads();
+      return null;
+    }
     // The expired heads' pure disposal is an unconditional settle-segment
     // action (design-f12 D3 priority 3): with no interrupt work of its own
     // the settlement still commits it before returning, and the caller's
@@ -503,7 +532,9 @@ export class InteractiveSession {
         return true;
       };
     }
-    const code = expired(this.effectiveDeadline(turn.requestId)) ? 'deadline' : 'result-unknown';
+    // A resume that ended on its own budget failure names that code here; an
+    // interrupted turn otherwise lands the deadline it reached or result-unknown.
+    const code = failure ?? (expired(this.effectiveDeadline(turn.requestId)) ? 'deadline' : 'result-unknown');
     const failed = terminalTurn(turn, { status: 'failed', code }, now());
     const draft: Draft = { changes: [turnChange(failed)], nextIndex: this.history.length };
     // Only the reopened session closes what a crash left unpaired. A live
@@ -534,8 +565,9 @@ export class InteractiveSession {
       `next-turn` head closes as `discarded/deadline` and the scan stops at
       the first head an allowed pump would start. The revision commits on its
       own, under every gate decision (design-f12 D3 priority 3), and never
-      starts a turn — promotion stays behind the `execute` gate. */
-  private discardExpiredHeads(): void {
+      starts a turn — promotion stays behind the `execute` gate. Recovery calls
+      it directly when a running summary resume owns the awaited input. */
+  discardExpiredHeads(): void {
     if (this.active !== null) return;
     const draft: Draft = { changes: [], nextIndex: this.history.length };
     for (const requestId of this.queue) {

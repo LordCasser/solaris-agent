@@ -9,8 +9,8 @@ import type { GenerationChannel } from '../definitions/generationChannel.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ModelResult } from '../llm/types.js';
 import { skillOutbound } from '../core/model/skillText.js';
-import { parseAttemptKey } from '../records/attempt.js';
 import { isJsonObject } from '../util/json.js';
+import { nextAttemptNumber } from './attempts.js';
 import { resolveSecret } from './credential.js';
 import type { InputRecord, Session } from './session.js';
 import type { Submission } from './submission.js';
@@ -70,18 +70,6 @@ function finishWithResult(session: Session, channel: GenerationChannel, submissi
 function failOrBlock(session: Session, submission: Submission, record: InputRecord, code: string): void {
   if (code === 'authorization-unavailable') session.blockInput(submission, record, code);
   else session.failInput(submission, record, code);
-}
-
-/** The next ordinal for one frozen request. Earlier attempts stay put. */
-function nextAttemptNumber(session: Session, requestRef: string): number {
-  let highest = 0;
-  for (const [key, value] of session.journal.records) {
-    const parsed = parseAttemptKey(key);
-    if (parsed === null || parsed.requestRef !== requestRef || !isJsonObject(value)) continue;
-    const ordinal = parsed.number ?? (typeof value.number === 'number' ? value.number : 0);
-    if (ordinal > highest) highest = ordinal;
-  }
-  return highest + 1;
 }
 
 /** Load one request that was frozen before the input blocked. */
@@ -155,7 +143,7 @@ export async function runGeneration(session: Session, channel: GenerationChannel
   const frozen = resumeRef === undefined ? freezeRequest(session, channel, record) : loadFrozen(session, resumeRef);
   if (frozen === null) return;
   if (!authorizeDispatch(session, submission, record)) return;
-  const number = resumeRef === undefined ? 1 : nextAttemptNumber(session, frozen.requestRef);
+  const number = resumeRef === undefined ? 1 : nextAttemptNumber(session.journal.records, frozen.requestRef);
   const result = await dispatch(session, submission, record, frozen, number);
   if (result === null) return;
   finishWithResult(session, channel, submission, record, result);
