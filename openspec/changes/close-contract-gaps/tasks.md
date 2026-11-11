@@ -112,3 +112,9 @@
 
 - `investigationRef` 在 Python `core/surface/fact_scope.py` 经 `index.program(root, canonical)` 与 `tree[0] == root` 过滤,确实聚合调查根及其全部后代;推荐宿主使用 activity 返回的不透明引用,不要手工拼 `conversation:*`(实现对内部 key 较宽松,不构成可依赖接口)。
 - `read_artifact` 只接受回执发出的不透明 `artifactRef`;虚拟路径 `/artifact/...` 属 `read_file` 面。不提供 `path → ref` 解析,否则会重建存在性探测面。
+
+### 2026-11-11 追加(已核实):工具参数错误缺字段信息
+
+- 现状:Python `core/tool/receipt.py:25` 的模型可见文本固定为 `Tool error: {code}.`;`core/tool/arguments.py` 的 `invalid-arguments` 不带字段路径与约束。模型拿不到可自我修正的信息,会重复同一错误。
+- 待办:工具错误文本在有可判定原因时追加**有界**细节(字段路径 + 约束摘要,如 `arguments.q: expected string`),`code` 保持不变;公开事实与活动投影同样可读到该摘要。约束:不泄露正文/凭证,长度上限与现有正文上限一致;三语言同步。
+- 第 1 项(非 SSE 响应分类)已在上一节登记;第 3 项(内部 key 宽松)确认为未定义行为、不收紧、不立兼容面。
