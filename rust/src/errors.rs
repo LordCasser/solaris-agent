@@ -3,8 +3,9 @@
 //! 服务错误与模型协议失败在本 crate 共用一个类型:服务侧错误由调用方
 //! 声明的 code/status 决定,协议失败用 [`Error::model`] 标出是否可重试。
 //! `details` 只携带定位字段(如卷锁的 `{"constraint":"storage-owner"}`、
-//! 工具失败的约束对象),不承载参数、结果正文或异常文本;重试裁决与持久
-//! 错误投影归各自所有者(session、core/model、core/tool)。
+//! 工具失败的约束对象、2xx 非 SSE 的 `invalid-stream` 上的 `{status, code?}`),
+//! 不承载参数、结果正文或异常文本;重试裁决与持久错误投影归各自所有者
+//! (session、core/model、core/tool)。
 //! 输入树额度用尽时写在输入上的终态 code 是 `model-call-limit` 与
 //! `tool-call-limit`：超额模型请求不冻结，超额工具批次先保存为未执行再整单失败。
 

@@ -249,6 +249,305 @@ fn response_error(status: u16, code: Option<&str>) -> Error {
     }
 }
 
+/// 2xx 非 SSE 响应体只读前 64 KiB;多读的 1 字节只用于发现截断,不解码。
+const NON_SSE_LIMIT: usize = 64 * 1024;
+
+/// `error.code` / `error.type` 的 wire 词表,顺序与 [`response_error`] 相同:
+/// 上下文码优先于状态,401/403、429 之后是 ≥500。并发冲突与 429 同桶,
+/// 都是可重试的容量失败。
+const TOKEN_CLASSES: [(&[&str], &str, bool); 4] = [
+    (
+        &["context_length_exceeded", "context_overflow"],
+        "context-overflow",
+        false,
+    ),
+    (
+        &[
+            "authentication_error",
+            "permission_error",
+            "invalid_api_key",
+            "invalid_authentication",
+            "permission_denied",
+            "access_denied",
+        ],
+        "model-auth",
+        false,
+    ),
+    (
+        &[
+            "rate_limit_exceeded",
+            "rate_limit_error",
+            "rate_limit",
+            "too_many_requests",
+            "insufficient_quota",
+            "concurrency_limit",
+            "concurrency_limit_exceeded",
+            "concurrency_exceeded",
+            "too_many_concurrent_requests",
+            "concurrent_requests",
+            "request_concurrency_exceeded",
+        ],
+        "rate-limit",
+        true,
+    ),
+    (
+        &[
+            "server_error",
+            "api_error",
+            "internal_error",
+            "internal_server_error",
+            "bad_gateway",
+            "service_unavailable",
+            "gateway_timeout",
+            "upstream_error",
+            "overloaded",
+            "overloaded_error",
+            "engine_overloaded",
+        ],
+        "transport",
+        true,
+    ),
+];
+
+/// `error.code` 里携带的 HTTP 状态:100–599 的整数或纯数字串,bool 与自由文本不算。
+fn status_number(value: Option<&Value>) -> Option<u16> {
+    let number = match value? {
+        Value::Number(number) => number.as_u64()?,
+        Value::String(text) if text.chars().all(|c| c.is_ascii_digit()) => text.parse().ok()?,
+        _ => return None,
+    };
+    u16::try_from(number).ok().filter(|n| (100..=599).contains(n))
+}
+
+fn token_error(error: &Map<String, Value>) -> Option<Error> {
+    for &(tokens, code, retryable) in &TOKEN_CLASSES {
+        let hit = [error.get("code"), error.get("type")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|value| tokens.contains(&value));
+        if hit {
+            return Some(model_error(code, retryable));
+        }
+    }
+    None
+}
+
+/// 已解析的 `{"error":{...}}` 沿用非 2xx 的状态表;词未命中时看 `code` 里的状态。
+fn error_object(status: u16, error: &Map<String, Value>) -> Error {
+    if let Some(error) = token_error(error) {
+        return error;
+    }
+    let embedded = status_number(error.get("code"))
+        .filter(|status| matches!(status, 401 | 403 | 429) || *status >= 500);
+    response_error(embedded.unwrap_or(status), None)
+}
+
+/// 已读到、且短到可以当诊断保留的 wire code。
+fn short_code(value: Option<&Value>) -> Option<&str> {
+    let text = value?.as_str()?;
+    let shaped = !text.is_empty()
+        && text.len() <= 64
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'));
+    shaped.then_some(text)
+}
+
+fn diagnostic_code(parsed: Option<&Value>) -> Option<&str> {
+    let fields = parsed?.as_object()?;
+    short_code(fields.get("error")).or_else(|| short_code(fields.get("code")))
+}
+
+/// 只有 2xx 非 SSE 的兜底错误附 `{status, code?}`:HTTP 状态与已读到的短 wire
+/// code,不含正文、`message` 或原始字节。
+fn invalid_stream_seen(status: u16, parsed: Option<&Value>) -> Error {
+    let mut details = Map::new();
+    details.insert("status".into(), json!(status));
+    if let Some(code) = diagnostic_code(parsed) {
+        details.insert("code".into(), json!(code));
+    }
+    model_error("invalid-stream", false).with_details(Value::Object(details))
+}
+
+/// 有界文本:被上限切开的最后一个字符可以丢掉,更早的非法字节一律不解析。
+fn bounded_text(sample: &[u8], truncated: bool) -> Option<&str> {
+    let data = &sample[..sample.len().min(NON_SSE_LIMIT)];
+    match std::str::from_utf8(data) {
+        Ok(text) => Some(text),
+        Err(error) if truncated && error.valid_up_to() + 3 >= data.len() => {
+            std::str::from_utf8(&data[..error.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// 开头一个完整 JSON 值即可;值之后的字节丢弃,不复制到错误里。
+fn first_json_value(text: &str) -> Option<Value> {
+    if text.starts_with([' ', '\t', '\n', '\r']) {
+        return None;
+    }
+    serde_json::Deserializer::from_str(text)
+        .into_iter::<Value>()
+        .next()?
+        .ok()
+}
+
+/// 2xx 但不是 `text/event-stream`:开头一个完整 JSON 值且是 `{"error":{...}}`
+/// 时按状态表分类,其余形状仍是不可重试的 `invalid-stream`。
+fn non_sse_error(status: u16, sample: &[u8], truncated: bool) -> Error {
+    let parsed = bounded_text(sample, truncated).and_then(first_json_value);
+    match parsed
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(Value::as_object)
+    {
+        Some(error) => error_object(status, error),
+        None => invalid_stream_seen(status, parsed.as_ref()),
+    }
+}
+
+#[cfg(test)]
+mod non_sse {
+    use serde_json::{Value, json};
+
+    use super::{NON_SSE_LIMIT, non_sse_error};
+    use crate::errors::Error;
+
+    fn classify(body: &[u8]) -> Error {
+        non_sse_error(200, body, false)
+    }
+
+    #[test]
+    fn wire_tokens_share_the_non_2xx_status_table() {
+        let cases = [
+            (json!({"error":{"code":"context_length_exceeded"}}), "context-overflow", false),
+            (json!({"error":{"code":"context_overflow"}}), "context-overflow", false),
+            (json!({"error":{"type":"authentication_error"}}), "model-auth", false),
+            (json!({"error":{"code":"invalid_api_key"}}), "model-auth", false),
+            (json!({"error":{"type":"access_denied"}}), "model-auth", false),
+            (json!({"error":{"code":"rate_limit_exceeded"}}), "rate-limit", true),
+            (json!({"error":{"type":"too_many_requests"}}), "rate-limit", true),
+            (json!({"error":{"code":"concurrency_exceeded"}}), "rate-limit", true),
+            (json!({"error":{"code":"request_concurrency_exceeded"}}), "rate-limit", true),
+            (json!({"error":{"type":"server_error"}}), "transport", true),
+            (json!({"error":{"code":"engine_overloaded"}}), "transport", true),
+            // 类的顺序与 response_error 一致:429 桶先于 ≥500,code 先于 type。
+            (json!({"error":{"code":"rate_limit_exceeded","type":"server_error"}}), "rate-limit", true),
+            (json!({"error":{"code":"concurrency_limit","type":"api_error"}}), "rate-limit", true),
+            // 未命中的自由文本与空对象落在 invalid-request。
+            (json!({"error":{"type":"invalid_request_error"}}), "invalid-request", false),
+            (json!({"error":{"code":"unknown_parameter"}}), "invalid-request", false),
+            (json!({"error":{}}), "invalid-request", false),
+        ];
+        for (body, code, retryable) in cases {
+            let error = classify(body.to_string().as_bytes());
+            assert_eq!(error.code, code, "{body}");
+            assert_eq!(error.retryable, retryable, "{body}");
+            assert_eq!(error.details, None, "{body}");
+        }
+    }
+
+    #[test]
+    fn embedded_status_numbers_follow_the_non_2xx_table() {
+        let cases = [
+            (json!({"error":{"code":401}}), "model-auth", false),
+            (json!({"error":{"code":"403"}}), "model-auth", false),
+            (json!({"error":{"code":429}}), "rate-limit", true),
+            (json!({"error":{"code":"429"}}), "rate-limit", true),
+            (json!({"error":{"code":503}}), "transport", true),
+            (json!({"error":{"code":"529"}}), "transport", true),
+            // 表外状态与不是状态的值按 2xx 落回 invalid-request。
+            (json!({"error":{"code":400}}), "invalid-request", false),
+            (json!({"error":{"code":429.5}}), "invalid-request", false),
+            (json!({"error":{"code":true}}), "invalid-request", false),
+            (json!({"error":{"code":"429x"}}), "invalid-request", false),
+        ];
+        for (body, code, retryable) in cases {
+            let error = classify(body.to_string().as_bytes());
+            assert_eq!(error.code, code, "{body}");
+            assert_eq!(error.retryable, retryable, "{body}");
+        }
+    }
+
+    #[test]
+    fn other_shapes_stay_invalid_stream_with_only_a_short_wire_code() {
+        let long = "z".repeat(65);
+        let cases: [(Vec<u8>, Value); 7] = [
+            (b"not-json".to_vec(), json!({"status":200})),
+            // 值必须从第一字节开始,与 Python `raw_decode` 同口径。
+            (
+                br#" {"error":{"code":"rate_limit_exceeded"}}"#.to_vec(),
+                json!({"status":200}),
+            ),
+            (br#"{"choices":[],"note":"sk-LEAK-BODY"}"#.to_vec(), json!({"status":200})),
+            (br#"{"error":"see sk-LEAK-PROSE"}"#.to_vec(), json!({"status":200})),
+            (
+                br#"{"error":"rate_limit_exceeded"}"#.to_vec(),
+                json!({"status":200,"code":"rate_limit_exceeded"}),
+            ),
+            (
+                br#"{"code":"concurrency_exceeded","message":"sk-LEAK-FLAT"}"#.to_vec(),
+                json!({"status":200,"code":"concurrency_exceeded"}),
+            ),
+            (
+                json!({"error":long}).to_string().into_bytes(),
+                json!({"status":200}),
+            ),
+        ];
+        for (body, details) in cases {
+            let error = classify(&body);
+            assert_eq!(error.code, "invalid-stream", "{body:?}");
+            assert!(!error.retryable, "{body:?}");
+            assert_eq!(error.details, Some(details), "{body:?}");
+            // 正文与 message 不进错误文本,只有状态与短 code。
+            let text = format!("{error:?}");
+            assert!(!text.contains("sk-LEAK") && !text.contains("see "), "{text}");
+        }
+    }
+
+    #[test]
+    fn one_complete_value_at_the_start_is_enough() {
+        let body = br#"{"error":{"code":"rate_limit_exceeded"}}MARKER-SECRET-TAIL"#;
+        let error = classify(body);
+        assert_eq!(error.code, "rate-limit");
+        assert!(!format!("{error:?}").contains("MARKER"));
+    }
+
+    #[test]
+    fn a_value_cut_by_the_bound_stays_invalid_stream() {
+        let body = br#"{"error":{"code":"rate_limit_exceeded""#;
+        let error = non_sse_error(200, body, true);
+        assert_eq!(error.code, "invalid-stream");
+        assert_eq!(error.details, Some(json!({"status":200})));
+    }
+
+    #[test]
+    fn a_character_split_by_the_bound_does_not_hide_the_value() {
+        let mut body = br#"{"error":{"code":"rate_limit_exceeded"}}"#.to_vec();
+        body.resize(NON_SSE_LIMIT - 1, b'a');
+        // 「汉」占 3 字节,跨过上限:解码丢弃被切开的尾巴,开头仍是完整值。
+        body.extend_from_slice("汉".as_bytes());
+        body.extend_from_slice(b"tail");
+        assert!(body.len() > NON_SSE_LIMIT);
+        assert_eq!(non_sse_error(200, &body, true).code, "rate-limit");
+    }
+
+    #[test]
+    fn invalid_utf8_is_not_parsed() {
+        let mut split = br#"{"error":{"code":"rate_limit_exceeded"}}"#.to_vec();
+        split.push(0x80);
+        assert_eq!(classify(&split).code, "invalid-stream");
+
+        let mut early = br#"{"error":{"code":"rate_limit_exceeded"}}"#.to_vec();
+        early.extend_from_slice(&[0xff, 0xfe]);
+        early.resize(NON_SSE_LIMIT + 8, b'a');
+        let error = non_sse_error(200, &early, true);
+        assert_eq!(error.code, "invalid-stream");
+        assert_eq!(error.details, Some(json!({"status":200})));
+    }
+}
+
 fn append_tool_deltas(
     delta: &Value,
     calls: &mut BTreeMap<u64, (String, String, String)>,
@@ -400,7 +699,19 @@ impl Protocol for ChatCompletions {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("text/event-stream"))
         {
-            return Err(model_error("invalid-stream", false));
+            let mut body = response.bytes_stream();
+            let mut sample = Vec::with_capacity(NON_SSE_LIMIT + 1);
+            while sample.len() <= NON_SSE_LIMIT {
+                let Some(chunk) = futures_util::StreamExt::next(&mut body).await else {
+                    break;
+                };
+                // 读失败时按已读到的字节分类:这是诊断取样,不是数据通路。
+                let Ok(chunk) = chunk else { break };
+                let room = NON_SSE_LIMIT + 1 - sample.len();
+                sample.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            let truncated = sample.len() > NON_SSE_LIMIT;
+            return Err(non_sse_error(status, &sample, truncated));
         }
         let mut bytes = response.bytes_stream();
         let (semantic_limit, stream_limit) = stream_limits(provider, payload);
