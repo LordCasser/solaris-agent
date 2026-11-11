@@ -19,7 +19,7 @@ import json
 from contextlib import ExitStack
 
 from ...errors import ServiceError
-from ...records import checkpoint
+from ...records import call_sources, checkpoint
 from ...util.ids import new_ref
 from ...util.time import expired, parse, seconds_until
 from ..execution.tree_quota import (TOOL_CODE, admit_tool_batch, fail_tree,
@@ -223,6 +223,7 @@ def conversation_refs(carrier) -> dict:
                     or call.get("turnId") != message.get("turnId")
                     or call.get("name") != item.get("name")):
                 raise ServiceError("corrupt-session", 503)
+            call_sources(call)
             seen.add(ref)
             for artifact_ref in evidence.owned_refs(call):
                 owned.setdefault(artifact_ref, call)
@@ -245,6 +246,17 @@ def producer_prepared(carrier, producer):
     return value
 
 
+def _producer_sources(session, producer) -> list:
+    """The producer's material sources: its dispatch fact, else its declaration.
+
+    The saved set is what the original read was authorized with. Only a
+    record written before that field existed falls back to the current tool
+    declaration, so a later tool-face refresh cannot narrow an old producer.
+    """
+    frozen = call_sources(producer)
+    return list(frozen) if frozen is not None else session.sources_for(producer)
+
+
 async def _run_user_call(carrier, record, call, definition) -> None:
     """One host tool call: fix arguments, authorize, dispatch, settle."""
     try:
@@ -257,7 +269,8 @@ async def _run_user_call(carrier, record, call, definition) -> None:
     if _over_stored_limit(prepared):
         _reject(carrier, record, call, "tool-arguments-too-large")
         return
-    receipt.open_running(carrier, call, record, prepared)
+    receipt.open_running(carrier, call, record, prepared,
+                         sources=definition.sources)
     if not _authorize_or_reject(carrier, record, call, "execute", definition.sources,
                                 prepared):
         return
@@ -296,13 +309,14 @@ async def _run_read_artifact(carrier, record, call) -> None:
     if _over_stored_limit(prepared):
         _reject(carrier, record, call, "tool-arguments-too-large")
         return
-    receipt.open_running(carrier, call, record, prepared)
     owned = conversation_refs(carrier)
     producer = owned.get(prepared["artifactRef"])
+    sources = ([] if producer is None
+               else _producer_sources(_session_of(carrier), producer))
+    receipt.open_running(carrier, call, record, prepared, sources=sources)
     if producer is None:
         _fail(carrier, record, call, "artifact-not-found")
         return
-    sources = _session_of(carrier).sources_for(producer)
     source = _material_read(carrier, producer)
     if not _authorize_or_reject(carrier, record, call, "read", sources, prepared,
                                 denial=source):

@@ -235,18 +235,21 @@ class SummaryCeilingTests(unittest.TestCase):
         key = checkpoint.investigation_key("lookup", "")
         records = {"turn:current": {"requestId": "original"}}
 
-        def request(ref, turn, *, purpose="answer", origin="investigation"):
+        def request(ref, turn, *, purpose="answer", origin="investigation",
+                    conversation=key):
             records["request:" + ref] = {
                 "purpose": purpose, "origin": origin,
-                "owner": {"submissionId": "original", "conversationKey": key,
-                          "turnId": turn}}
+                "owner": {"submissionId": "original",
+                          "conversationKey": conversation, "turnId": turn}}
             records["attempt:" + ref + ":1"] = {
                 "number": 1, "status": "succeeded"}
 
         request("answer", "old-one")
         request("summary", "old-one", purpose="summary")
         request("ask", "old-one", purpose="ask")
-        request("child", "old-one", origin="child-workflow")
+        # 委派 child 的轮次计入它自己的 conversation,而不是这个调查的。
+        request("child", "child-turn", origin="child-workflow",
+                conversation="conversation:child:current:probe")
         carrier = SimpleNamespace(
             session=SimpleNamespace(_turns={"current": records["turn:current"]}),
             journal=SimpleNamespace(records=records),

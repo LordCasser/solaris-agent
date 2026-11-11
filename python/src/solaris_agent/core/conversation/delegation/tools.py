@@ -51,10 +51,15 @@ async def run_tool(carrier, record, call) -> None:
         receipts.fail(carrier, record, call, error)
         return
     adopt = None
+    sources = None
+    if isinstance(value, message.AskReceipt):
+        sources = value.sources
+        value = value.value
     if isinstance(value, child.PendingChild):
         adopt = value.adopt
         value = value.receipt
-    receipts.succeed(carrier, record, call, prepared, value, staged, adopt=adopt)
+    receipts.succeed(carrier, record, call, prepared, value, staged, adopt=adopt,
+                     sources=sources)
     if _accepted_send(call, prepared):
         wait_graph.notify(session)
 

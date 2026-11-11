@@ -140,12 +140,15 @@ def rejected(call, record, code, directory=None) -> dict:
             "error": failure(code)}
 
 
-def open_running(carrier, call, record, prepared=None) -> None:
+def open_running(carrier, call, record, prepared=None, *, sources=None) -> None:
     """Persist a serial/system call without reopening or erasing its facts.
 
     A parallel declaration has an undispatched placeholder. The system
     admission path may call this again after it entered a wait; it must keep
-    the original prepared snapshot and the dispatch fact in that case.
+    the original prepared snapshot and the dispatch fact in that case. A
+    supplied `sources` list is the material set in effect for this dispatch;
+    it is frozen on the call record so a later tool-face refresh cannot change
+    what this call already read.
     """
     existing = carrier._calls.get(call["callRef"])
     if existing is not None and existing.get("status") != "running":
@@ -154,6 +157,8 @@ def open_running(carrier, call, record, prepared=None) -> None:
     if prepared is not None:
         base = {**base, "prepared": reference_prepared(
             prepared, evidence.artifacts_dir(carrier))}
+    if sources is not None:
+        base = {**base, "sources": list(sources)}
     if existing is not None and existing.get("dispatchStarted") is False:
         base = {**base, "dispatchStarted": True}
     if existing == base:
@@ -201,6 +206,7 @@ def commit_dispatch_group(carrier, record, ready) -> bool:
         batch.append({"id": "call:" + call["callRef"],
                       "value": {**existing,
                                 "prepared": reference_prepared(prepared, directory),
+                                "sources": list(_definition.sources),
                                 "dispatchStarted": True}})
     if batch:
         carrier.append(batch)

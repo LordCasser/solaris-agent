@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 
 from ....errors import ModelError, ServiceError
+from ....records import call_sources
 from ...execution.generation import (register_attempt, request_attribution,
                                      resolve_secret, started_at, stop_text)
 from ...execution.tree_quota import (MODEL_CODE, commit_model_request,
@@ -14,6 +15,7 @@ from ...model.selection import (apply_selection, attach_sources,
                                 checked_sources, relayed_sources, selector_of,
                                 skill_sources, unique_sources)
 from ...model.skill_text import outbound, source_decision
+from ...tool import evidence
 from .. import inbox
 from . import state
 
@@ -90,6 +92,19 @@ class CompletionGate:
         return {item["messageId"]
                 for item in (*self.consumable, *self.refused,
                              *self.unconfirmed)}
+
+
+@dataclass(frozen=True)
+class AskReceipt:
+    """One successful ask answer and the target material it was read from.
+
+    The answer is the tool result the model sees. The sources are the frozen
+    material closure of the target snapshot this ask actually read, which the
+    call record saves so a later send keeps checking the same material even
+    after the target tool declaration changes.
+    """
+    value: dict
+    sources: list
 
 
 def completion_pending(session, carrier, turn_id) -> CompletionGate:
@@ -273,26 +288,171 @@ def _own_messages(session, carrier) -> list:
     return session._history_messages(view, carrier.conversation["key"])
 
 
+def _prepared_value(call):
+    """The inline prepared snapshot of one call; a referenced one stays unread."""
+    value = call.get("prepared")
+    if isinstance(value, dict) and set(value) == {"preparedRef", "bytes"}:
+        return None
+    return value
+
+
+def _owned_producer(reference, messages, records, reader):
+    """The first original producer of one artifactRef, in message order.
+
+    A call may expose the reference through its raw arguments, prepared
+    snapshot or evidence, exactly as `read_artifact` ownership is decided at
+    dispatch. Only messages of the same fixed history take part.
+    """
+    for message in messages:
+        role = message.get("role")
+        if role == "assistant":
+            items = message.get("toolCalls") or ()
+        elif role == "tool":
+            items = (message,)
+        else:
+            continue
+        for item in items:
+            ref = item.get("callRef") if isinstance(item, dict) else None
+            if not isinstance(ref, str) or ref == reader:
+                continue
+            candidate = records.get("call:" + ref)
+            if candidate is None:
+                # A declaration can be awaiting its first call record.
+                continue
+            if (not isinstance(candidate, dict)
+                    or candidate.get("callRef") != ref
+                    or candidate.get("turnId") != message.get("turnId")
+                    or candidate.get("name") != item.get("name")):
+                raise ServiceError("corrupt-session", 503)
+            if reference in evidence.owned_refs(candidate):
+                return candidate
+    return None
+
+
+def _ask_request(records, call):
+    """One serial ask's frozen request in its original dispatch window.
+
+    The journal preserves first-insertion order. An ask commits its request
+    before its own call record; the previous call record or this batch's
+    assistant declaration starts the window, so a later same-turn ask cannot
+    be mistaken for this one. This mirrors the read path's window without
+    importing the session layer.
+    """
+    turn = call.get("turnId")
+    if not isinstance(turn, str) or not turn:
+        return None
+    candidates = []
+    for key, value in records.items():
+        if key == "call:" + call["callRef"]:
+            return candidates[0] if len(candidates) == 1 else None
+        if not isinstance(value, dict):
+            continue
+        if ((key.startswith("call:") and value.get("turnId") == turn)
+                or (key.startswith("message:") and value.get("turnId") == turn
+                    and value.get("role") == "assistant")):
+            candidates.clear()
+        owner = value.get("owner")
+        if (key.startswith("request:") and value.get("purpose") == "ask"
+                and isinstance(owner, dict) and owner.get("turnId") == turn):
+            candidates.append(value)
+    return None
+
+
+def _is_ask(call) -> bool:
+    """Whether one conversation_message call was dispatched in ask mode."""
+    prepared = _prepared_value(call)
+    return isinstance(prepared, dict) and prepared.get("mode") == "ask"
+
+
+def _ask_request_sources(records, call) -> list:
+    """The frozen source set of one ask request whose result was saved.
+
+    A request that never reached a result has no answer material to relay, so
+    its sender-side sources do not enter a later send closure. A succeeded
+    ask without its committed request/result is damage: returning an empty
+    set there would silently wash the material the answer relays.
+    """
+    request = _ask_request(records, call)
+    if request is None or "result" not in request:
+        if _is_ask(call) and call.get("status") == "succeeded":
+            raise ServiceError("corrupt-session", 503)
+        return []
+    return checked_sources(request.get("sources"))
+
+
+def _call_material(session, call, messages, records, seen) -> list:
+    """The material sources one committed call's result depends on.
+
+    A saved `sources` list is the dispatch-time fact and wins. A record from
+    before that field existed keeps its original meaning: a `read_artifact`
+    follows its artifactRef back to the producer, an ask takes its frozen
+    request sources, and an ordinary call falls back to the current tool
+    declaration. No current declaration can re-narrow a recorded set.
+    """
+    ref = call.get("callRef")
+    if not isinstance(ref, str) or ref in seen:
+        return []
+    seen.add(ref)
+    frozen = call_sources(call)
+    name = call.get("name")
+    if name == "read_artifact" and frozen is None:
+        prepared = _prepared_value(call)
+        reference = (prepared.get("artifactRef")
+                     if isinstance(prepared, dict) else None)
+        if isinstance(reference, str) and reference:
+            producer = _owned_producer(reference, messages, records, ref)
+            if producer is not None:
+                return _call_material(session, producer, messages, records, seen)
+        return session.sources_for(call)
+    if name == "conversation_message":
+        sources = list(frozen or ())
+        sources.extend(_ask_request_sources(records, call))
+        return unique_sources(sources)
+    if frozen is not None:
+        return frozen
+    return session.sources_for(call)
+
+
+def _receipt_sources(session, message, messages, records) -> list:
+    """The material sources one tool receipt's result depends on."""
+    ref = message.get("callRef")
+    call = records.get("call:" + ref) if isinstance(ref, str) else None
+    if not isinstance(call, dict):
+        return session.sources_for(message)
+    return _call_material(session, call, messages, records, set())
+
+
+def _material_sources(session, messages, records) -> list:
+    """Every tool receipt's material sources, in message order."""
+    sources = []
+    for message in messages:
+        if message.get("role") != "tool":
+            continue
+        sources.extend(_receipt_sources(session, message, messages, records))
+    return sources
+
+
 def sent_sources(session, carrier, record) -> list:
     """The material one send freezes for its receiver.
 
     Touched tools are every tool receipt this conversation already committed:
     the sender's own history is its current context, and no receipt is dropped
-    because a different turn committed it. Relayed sources arrived through
-    messages this conversation consumed, and the ``skill:`` sources were
-    selected by the same input. No parent or sibling history is aggregated.
+    because a different turn committed it. Each receipt keeps the sources it
+    froze at dispatch, so an ask answer carries the target material it read
+    and a `read_artifact` receipt carries its producer's sources. Relayed
+    sources arrived through messages this conversation consumed, and the
+    ``skill:`` sources were selected by the same input. No parent or sibling
+    history is aggregated.
     """
-    messages = _own_messages(session, carrier)
-    sources = []
-    for message in messages:
-        if message.get("role") == "tool":
-            sources.extend(session.sources_for(message))
+    view = session._history_snapshot()
+    messages = session._history_messages(view, carrier.conversation["key"])
+    sources = _material_sources(session, messages, view.records)
     sources.extend(relayed_sources(messages))
     sources.extend(skill_sources(record) or ())
     return unique_sources(sources)
 
 
-async def run(session, carrier, record, call, prepared, staged) -> dict:
+async def run(session, carrier, record, call, prepared, staged) -> dict | AskReceipt:
     """Dispatch one conversation_message call by its mode."""
     content = prepared["content"]
     if not isinstance(content, str) or not 1 <= len(content) <= _CONTENT_LIMIT:
@@ -343,13 +503,15 @@ def _send(session, carrier, record, call, prepared, staged) -> dict:
     return {"messageId": call["callRef"], "accepted": True}
 
 
-async def _ask(session, carrier, record, prepared) -> dict:
+async def _ask(session, carrier, record, prepared) -> AskReceipt:
     """One tool-free sample over the target's frozen closed snapshot.
 
     The sample is the sender's own model call, so it takes the sender
     conversation's channel ceiling in the same synchronous window that
     freezes the request: an ask that would exceed it fails the whole input
-    before anything is written and before the provider is reached.
+    before anything is written and before the provider is reached. The
+    successful answer reports the target material it read so the call record
+    can freeze that closure; a later send then checks the same material.
     """
     target = state.require_same_tree(session, carrier,
                                      prepared["conversationId"], allow_self=False)
@@ -357,6 +519,13 @@ async def _ask(session, carrier, record, prepared) -> dict:
     closed = closed_history(target)
     history = session._history_context(target["key"], view=target["snapshot"],
                                        through_index=closed[-1]["index"])
+    # The answer is sampled from the target's closed history: that material is
+    # what this ask reads, so the call record freezes its sources alongside
+    # the request. It is not a second authorization point; it keeps a later
+    # send from relaying the answer without the target's original sources.
+    material = unique_sources([
+        *_material_sources(session, history.original, history.snapshot.records),
+        *relayed_sources(history.original)])
     messages = [*history.messages,
                 {"role": "system", "content": ASK_INSTRUCTION},
                 {"role": "user", "content": prepared["content"]}]
@@ -407,4 +576,4 @@ async def _ask(session, carrier, record, prepared) -> dict:
         raise ServiceError(error.code) from None
     carrier.record_attempt(record["requestId"], request_ref,
                            succeeded_attempt(result, started_at(attempt)))
-    return {"answer": stop_text(result)}
+    return AskReceipt({"answer": stop_text(result)}, material)

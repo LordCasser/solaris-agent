@@ -4,8 +4,15 @@ from ...tool import dispatch, evidence, model_projection, receipt
 from ..main import append_messages
 
 
-def succeed(carrier, record, call, prepared, value, staged=(), *, adopt=None) -> None:
-    """Append success, then adopt a pending child or mirror the ordinary batch."""
+def succeed(carrier, record, call, prepared, value, staged=(), *, adopt=None,
+            sources=None) -> None:
+    """Append success, then adopt a pending child or mirror the ordinary batch.
+
+    `sources` is the material set this successful result actually read, when
+    the handler had to resolve it beyond the call's declared tool sources. It
+    freezes on the call record so a later re-send of the same receipt keeps
+    checking the original material instead of the current declaration.
+    """
     dispatch.check_execution(carrier)
     directory = evidence.artifacts_dir(carrier)
     evidence_record = evidence.shape(value, directory)
@@ -13,6 +20,8 @@ def succeed(carrier, record, call, prepared, value, staged=(), *, adopt=None) ->
     base = carrier._calls.get(call["callRef"]) or receipt.new_call(call, record)
     terminal = {**base, "status": "succeeded", "prepared": prepared,
                 "evidence": evidence_record}
+    if sources is not None:
+        terminal["sources"] = list(sources)
     batch = [*staged, {"id": "call:" + call["callRef"], "value": terminal}]
     _pair(batch, carrier, record, call, content, False)
     carrier.append(batch)

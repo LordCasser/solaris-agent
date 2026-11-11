@@ -31,3 +31,23 @@ def tool_sources(records: dict, name: str) -> list[str] | None:
                 or len(set(values)) != len(values)):
             raise ServiceError("corrupt-session", 503)
     return list(sources[name]) if name in sources else None
+
+
+def call_sources(call) -> list[str] | None:
+    """Validate and copy the optional sources saved on one call record.
+
+    A missing field is a record written before dispatch saved the sources in
+    effect; the caller falls back to the tool declaration. A present field is
+    the exact frozen set: non-empty unique strings, and anything else is
+    corruption rather than a silently narrowed material closure.
+    """
+    if not isinstance(call, dict):
+        raise ServiceError("corrupt-session", 503)
+    if "sources" not in call:
+        return None
+    sources = call["sources"]
+    if (not isinstance(sources, list)
+            or any(not isinstance(value, str) or not value for value in sources)
+            or len(set(sources)) != len(sources)):
+        raise ServiceError("corrupt-session", 503)
+    return list(sources)

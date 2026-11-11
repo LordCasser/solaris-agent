@@ -47,7 +47,7 @@ from ...util.json_copy import clone
 from ...util.time import expired, now
 from ..tool.dispatch import check_execution
 from .generation import next_attempt_number, resolve_secret, started_at
-from .tree_quota import commit_model_request
+from .tree_quota import commit_model_request, take_model_call
 from ..model.skill_text import outbound
 
 COMPACT_ORIGINS = frozenset({
@@ -74,7 +74,10 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
     when the range was summarized and the re-estimated request still fits.
     `overflow` is the same opportunity after the endpoint reported
     `context-overflow`: the local estimate may still fit, but a position that
-    already carries `compactionAttempted` is not summarized again.
+    already carries `compactionAttempted` is not summarized again. A
+    conversation that already spent its channel `maxModelCalls` raises
+    `model-limit` before the summary request is frozen, so the position leaves
+    no start that could never be sampled.
     """
     request_ref, request = frozen
     check_execution(carrier)
@@ -105,6 +108,10 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
     if not fits(estimate_input_tokens(summary), budget):
         return frozen
     previous_ref = previous["source"] if previous is not None else None
+    # The attempt is this conversation's own model call, so the remaining
+    # channel ceiling is checked before the summary request and its marker are
+    # frozen: a position that cannot be sampled leaves no half-written start.
+    take_model_call(carrier, record)
     if not _start(carrier, record, request_ref, request, span, summary_ref,
                   summary, previous_ref):
         return frozen
@@ -228,7 +235,10 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
     The summary keeps the original deadline and never resets the main
     request's quota. A request that fails outright is tried once more; a
     summary that returns but fails the candidate check is not retried at all,
-    so no repair round is ever added. Each dispatch has its own attempt number;
+    so no repair round is ever added. Each dispatch is charged against the
+    conversation's channel `maxModelCalls` first, so a retry is one more call
+    and never a second charge for the attempts already recorded. Each dispatch
+    has its own attempt number;
     pending and terminal updates retain that identity and observed spend.
     `first` is the ordinal this call starts at: a round starts at 1, and
     recovery continues at the next number of the same committed request, so the
@@ -246,6 +256,11 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
             carrier.check("execute")
             if not _can_continue(carrier, record):
                 return None
+        # Every send is its own attempt of this conversation's spend, whether
+        # the trigger opened it or recovery resumed the frozen request; the
+        # attempt records already written are what make a retry cost exactly
+        # one more call instead of re-charging the ones behind it.
+        take_model_call(carrier, record)
         # Send-window recheck (design-f12 B4): the host callbacks above may
         # have revoked a source's current read right after this frozen
         # History was authorized; the same entry as the round's dispatch

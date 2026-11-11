@@ -14,7 +14,7 @@ from ..tool.dispatch import check_execution
 from .compaction import compact_before_dispatch, settle_abandoned
 from .generation import (next_attempt_number, register_attempt,
                          request_attribution, resolve_secret, started_at)
-from .tree_quota import commit_model_request
+from .tree_quota import commit_model_request, take_model_call
 from ..model.skill_text import outbound
 
 
@@ -173,6 +173,11 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
         while True:
             if session.input_settled(record["requestId"]):
                 return False
+            # The round start already charged a fresh answer, but an adopted
+            # replacement is a further send of this conversation: it is
+            # re-read at the dispatch it precedes, so no path spends past the
+            # channel ceiling by way of compaction or recovery.
+            take_model_call(carrier, record)
             if exceeds_context(request, entry):
                 fail("context-budget")
                 return False

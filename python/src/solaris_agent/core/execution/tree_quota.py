@@ -89,10 +89,15 @@ def take_model_call(carrier, record) -> None:
     that never dispatched charges nothing. Scope is the admitted submission,
     the carrier's own conversation record and the turns that conversation
     already ran, with the origin kept to the execution class that owns those
-    rounds; ask targets, children, other conversations and an ancestor
-    submission stay out. Raising is the host per-conversation ceiling
-    (``model-limit``); a ``maxModelCalls`` fixed on the input selection is
-    the separate tree quota ``commit_model_request`` checks.
+    rounds: the investigation or loop round itself, and a delegated child's
+    own ``child-<kind>`` rounds, which spend the child conversation exactly
+    like an investigation spends its own. Ask targets, other conversations
+    and an ancestor submission stay out. Raising is the host
+    per-conversation ceiling (``model-limit``), which fails the carrier that
+    owns the conversation: the child keeps an observable terminal while the
+    input that admitted it goes on, and an investigation without a terminal
+    of its own fails its input. A ``maxModelCalls`` fixed on the input
+    selection is the separate tree quota ``commit_model_request`` checks.
     """
     ceiling = carrier.channel.limits.get("maxModelCalls")
     if ceiling is None:
@@ -106,7 +111,7 @@ def take_model_call(carrier, record) -> None:
     owned = set()
     for ref, request in snapshot.requests(records).items():
         owner = request.get("owner", {})
-        if (request.get("origin") in ("investigation", "loop-round")
+        if (_own_round(request)
                 and request.get("purpose") in ("answer", "summary", "ask")
                 and owner.get("submissionId") == record["requestId"]
                 and owner.get("conversationKey") == conversation_key
@@ -117,6 +122,19 @@ def take_model_call(carrier, record) -> None:
                if ref in owned)
     if used >= ceiling:
         raise ServiceError("model-limit")
+
+
+def _own_round(request) -> bool:
+    """Whether one request is a round the carrier's own conversation ran.
+
+    An investigation or loop records its channel kind; a delegated child
+    records the same kind under ``child-``, and those rounds, summaries and
+    asks are the child conversation's own spend. A direct generation request
+    and the interactive main turn keep their existing host turn ceiling.
+    """
+    origin = request.get("origin")
+    return origin in ("investigation", "loop-round") or (
+        isinstance(origin, str) and origin.startswith("child-"))
 
 
 def admit_tool_batch(carrier, record, calls) -> str:
