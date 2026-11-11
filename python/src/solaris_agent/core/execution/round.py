@@ -31,7 +31,8 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         history = carrier._history_context()
         session = getattr(carrier, "session", carrier)
         messages = build_interactive_messages(
-            history.messages, getattr(session, "_turns", None))
+            history.messages, getattr(session, "_turns", None),
+            getattr(session, "_calls", None))
         source, entry, messages, specs = apply_selection(
             session, record, selector_of(carrier.conversation), source, entry,
             messages, specs, getattr(carrier, "tools", ()))

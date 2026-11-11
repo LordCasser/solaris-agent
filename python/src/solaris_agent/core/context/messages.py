@@ -5,9 +5,6 @@ from pathlib import Path
 from ...util.json_copy import clone
 
 _FOUNDATION = Path(__file__).resolve().parent.parent / "prompts" / "foundation"
-# Same text as core.tool.receipt.error_text. Context cannot import that
-# module: receipts already import conversation, which imports this package.
-_STOP_RECEIPT = "Tool error: {code}."
 _STOP_NOTE = "停止说明 turnId={turn_id} code={code} stopReceipts={count}"
 
 
@@ -33,7 +30,8 @@ def build_generation_messages(instructions: str, content: str) -> list[dict]:
 
 
 def build_interactive_messages(history: list[dict],
-                               turns: dict | None = None) -> list[dict]:
+                               turns: dict | None = None,
+                               calls: dict | None = None) -> list[dict]:
     """Project committed history and, when due, one adjacent stop note.
 
     `history` physically starts with the prefix system message; the payload
@@ -42,11 +40,13 @@ def build_interactive_messages(history: list[dict],
     rewritten. When `turns` says the turn immediately before the latest one
     is cancelled and its tool calls are already paired, one system note is
     inserted in that gap. The note is not stored and is not an assistant
-    answer: its text is only that turn id, the stop code, and how many of
-    its tool messages are stop receipts.
+    answer: its text is only that turn id, the stop code, and how many paired
+    calls carry that code on their committed error with an isError receipt.
+    The receipt body is not read, so a JSON details receipt counts the same
+    as the plain sentence.
     """
     messages = clone(history)
-    note = _adjacent_stop_note(messages, turns)
+    note = _adjacent_stop_note(messages, turns, calls)
     if note is None:
         return messages
     current = _turn_ids(messages)[-1]
@@ -67,7 +67,7 @@ def _turn_ids(messages) -> list[str]:
     return found
 
 
-def _adjacent_stop_note(messages, turns) -> dict | None:
+def _adjacent_stop_note(messages, turns, calls) -> dict | None:
     """The stop note for the cancelled turn directly before the latest one."""
     if not isinstance(turns, dict):
         return None
@@ -85,7 +85,7 @@ def _adjacent_stop_note(messages, turns) -> dict | None:
         code = record["status"]
     return {"role": "system", "content": _STOP_NOTE.format(
         turn_id=previous, code=code,
-        count=_stop_receipts(messages, previous, code))}
+        count=_stop_receipts(messages, previous, code, calls))}
 
 
 def _calls_paired(messages, turn_id) -> bool:
@@ -116,12 +116,27 @@ def _identifiers(record, keys) -> list[str]:
     return []
 
 
-def _stop_receipts(messages, turn_id, code) -> int:
-    """Tool messages closed with this turn's stop code, not earlier results."""
-    expected = _STOP_RECEIPT.format(code=code)
-    return sum(1 for message in messages
-               if isinstance(message, dict)
-               and message.get("turnId") == turn_id
-               and message.get("role") == "tool"
-               and message.get("isError") is True
-               and message.get("content") == expected)
+def _stop_receipts(messages, turn_id, code, calls) -> int:
+    """Paired calls whose committed error code is this stop, not the body text.
+
+    `calls` is the persisted call table keyed by callRef. A receipt counts
+    only when its tool message is `isError` and that call's `error.code`
+    equals the turn's stop code. JSON details and the plain sentence are the
+    same fact; a body that merely mentions the code is not.
+    """
+    if not isinstance(calls, dict):
+        return 0
+    counted = set()
+    for message in messages:
+        if (not isinstance(message, dict)
+                or message.get("turnId") != turn_id
+                or message.get("role") != "tool"
+                or message.get("isError") is not True):
+            continue
+        ref = message.get("callRef")
+        record = calls.get(ref) if isinstance(ref, str) else None
+        error = record.get("error") if isinstance(record, dict) else None
+        if (isinstance(error, dict) and error.get("code") == code
+                and ref not in counted):
+            counted.add(ref)
+    return len(counted)

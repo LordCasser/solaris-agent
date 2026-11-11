@@ -350,9 +350,17 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         second = await session.submit(request_id="r2", content="again")
         self.assertEqual(await second.wait(), {"status": "completed", "output": "later"})
         messages = protocol.requests[1]["payload"]["messages"]
+        turn_id = session.journal.records["input:r1"]["turnId"]
         self.assertEqual([message["role"] for message in messages],
-                         ["system", "user", "assistant", "tool", "user"])
-        self.assertEqual(messages[3]["callId"], "call_0")
+                         ["system", "user", "assistant", "tool", "system",
+                          "user"])
+        self.assertEqual((messages[3]["callId"], messages[3]["isError"]),
+                         ("call_0", True))
+        self.assertEqual(messages[4], {
+            "role": "system",
+            "content": (f"停止说明 turnId={turn_id} code=cancelled "
+                        "stopReceipts=1")})
+        self.assertEqual(messages[5]["content"], "again")
 
     async def test_restart_mid_batch_recovers_with_paired_receipts(self):
         blocker = BlockingExecute()

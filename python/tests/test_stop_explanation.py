@@ -33,7 +33,10 @@ def _history():
                     {"type": "text", "text": "partial"}],
          "toolCalls": [{"callRef": "c1", "id": "call_1", "name": "echo",
                         "arguments": "{}"}]},
-        {"index": 3, "role": "tool", "content": "Tool error: cancelled.",
+        {"index": 3, "role": "tool",
+         "content": ("{\"error\":{\"code\":\"cancelled\","
+                     "\"message\":\"Tool error: cancelled.\","
+                     "\"details\":{\"phase\":\"execute\"}}}"),
          "turnId": "t1", "callRef": "c1", "callId": "call_1", "name": "echo",
          "isError": True},
         {"index": 4, "role": "user", "content": "question-3", "turnId": "t2"},
@@ -48,10 +51,17 @@ def _turns():
     }
 
 
+def _calls():
+    return {"c1": {"callRef": "c1", "turnId": "t1", "status": "failed",
+                   "error": {"code": "cancelled",
+                             "message": "Tool error: cancelled.",
+                             "details": {"phase": "execute"}}}}
+
+
 class StopExplanationTests(unittest.TestCase):
     def test_cancelled_turn_projects_one_stop_note_and_keeps_identity(self):
         history = _history()
-        projected = build_interactive_messages(history, _turns())
+        projected = build_interactive_messages(history, _turns(), _calls())
         self.assertEqual([message["role"] for message in projected],
                          ["system", "user", "assistant", "tool", "system",
                           "user"])
@@ -88,6 +98,61 @@ class StopExplanationTests(unittest.TestCase):
                           build_interactive_messages(history[:2], _turns())],
                          ["system", "user"])
 
+    def test_details_receipt_counts_by_call_error_not_body(self):
+        history = [
+            {"role": "system", "content": "prefix"},
+            {"role": "assistant", "turnId": "t1", "content": "",
+             "toolCalls": [
+                 {"callRef": "stop-json", "id": "a", "name": "echo",
+                  "arguments": "{}"},
+                 {"callRef": "stop-text", "id": "b", "name": "echo",
+                  "arguments": "{}"},
+                 {"callRef": "other", "id": "c", "name": "echo",
+                  "arguments": "{}"},
+                 {"callRef": "ok", "id": "d", "name": "echo",
+                  "arguments": "{}"},
+                 {"callRef": "orphan", "id": "e", "name": "echo",
+                  "arguments": "{}"},
+             ]},
+            {"role": "tool", "turnId": "t1", "callRef": "stop-json",
+             "callId": "a", "name": "echo", "isError": True,
+             "content": ("{\"error\":{\"code\":\"cancelled\","
+                         "\"details\":{\"why\":\"x\"}}}")},
+            {"role": "tool", "turnId": "t1", "callRef": "stop-text",
+             "callId": "b", "name": "echo", "isError": True,
+             "content": "Tool error: cancelled."},
+            {"role": "tool", "turnId": "t1", "callRef": "other",
+             "callId": "c", "name": "echo", "isError": True,
+             "content": ("{\"error\":{\"code\":\"cancelled\","
+                         "\"details\":{\"why\":\"x\"}}}")},
+            {"role": "tool", "turnId": "t1", "callRef": "ok",
+             "callId": "d", "name": "echo", "isError": False,
+             "content": "ok"},
+            {"role": "tool", "turnId": "t1", "callRef": "orphan",
+             "callId": "e", "name": "echo", "isError": True,
+             "content": ("{\"error\":{\"code\":\"cancelled\","
+                         "\"details\":{\"why\":\"x\"}}}")},
+            {"role": "user", "turnId": "t2", "content": "next"},
+        ]
+        calls = {
+            "stop-json": {"callRef": "stop-json",
+                          "error": {"code": "cancelled",
+                                    "details": {"why": "x"}}},
+            "stop-text": {"callRef": "stop-text",
+                          "error": {"code": "cancelled"}},
+            "other": {"callRef": "other",
+                      "error": {"code": "tool-failed",
+                                "details": {"why": "x"}}},
+            "ok": {"callRef": "ok", "error": {"code": "cancelled"}},
+        }
+        turns = {"t1": {"turnId": "t1", "status": "cancelled"},
+                 "t2": {"turnId": "t2", "status": "running"}}
+        projected = build_interactive_messages(history, turns, calls)
+        note = next(message for message in projected[1:]
+                    if message["role"] == "system")
+        self.assertEqual(note["content"],
+                         "停止说明 turnId=t1 code=cancelled stopReceipts=2")
+
     def test_only_the_adjacent_cancelled_turn_is_explained(self):
         history = [
             {"role": "system", "content": "prefix"},
@@ -111,8 +176,8 @@ class StopExplanationTests(unittest.TestCase):
     def test_rebuilding_the_same_history_is_byte_identical(self):
         history = _history()
         turns = _turns()
-        first = build_interactive_messages(history, turns)
-        second = build_interactive_messages(history, turns)
+        first = build_interactive_messages(history, turns, _calls())
+        second = build_interactive_messages(history, turns, _calls())
         self.assertEqual(_bytes(first), _bytes(second))
         self.assertIsNot(first, second)
 
@@ -227,7 +292,11 @@ class ColdStopExplanationTests(unittest.IsolatedAsyncioTestCase):
         turns = {value["turnId"]: value for key, value in view.records.items()
                  if key.startswith("turn:") and isinstance(value, dict)
                  and isinstance(value.get("turnId"), str)}
-        rebuilt = build_interactive_messages(prepared.messages, turns)
+        calls = {value["callRef"]: value
+                 for key, value in view.records.items()
+                 if key.startswith("call:") and isinstance(value, dict)
+                 and isinstance(value.get("callRef"), str)}
+        rebuilt = build_interactive_messages(prepared.messages, turns, calls)
         self.assertEqual(_bytes(rebuilt), _bytes(frozen["messages"]))
         self.assertEqual(_bytes(build_interactive_messages(
-            prepared.messages, turns)), _bytes(rebuilt))
+            prepared.messages, turns, calls)), _bytes(rebuilt))
