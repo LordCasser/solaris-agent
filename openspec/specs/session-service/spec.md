@@ -243,7 +243,7 @@ loop 的首次外部输入与后续 schedule 输入 SHALL 共享 session 内 req
 
 ### Requirement: 结构化服务错误
 
-服务错误 SHALL 保留稳定的 `code` 与 `message`，并可附带可选的结构化 `details`。details SHALL 只描述解释本次错误所需、调用方有权获知的有限事实；不要求所有错误都提供 details。公开 details SHALL 使用 JSON object。SDK 生成的约束诊断以 constraint 标识判定位置，当前增量包括 material-read、target、generation、capacity 与 conversation-tools；按实际关联可含 conversationId、target、tool、sourceTool、sourceCallRef、limit、actual 或 callRef，不返回任意内部对象。相同失败经 SDK、HTTP、SSE `result.error` 和历史查询呈现时 SHALL 保持相同字段语义。
+服务错误 SHALL 保留稳定的 `code` 与 `message`，并可附带可选的结构化 `details`。details SHALL 只描述解释本次错误所需、调用方有权获知的有限事实；不要求所有错误都提供 details。公开 details SHALL 使用 JSON object。SDK 生成的约束诊断以 constraint 标识判定位置，当前增量包括 material-read、target、generation、capacity、conversation-tools 与 observation；按实际关联可含 conversationId、target、tool、sourceTool、sourceCallRef、limit、actual、callRef 或 lastCommitSeq，不返回任意内部对象。相同失败经 SDK、HTTP、SSE `result.error` 和历史查询呈现时 SHALL 保持相同字段语义。
 
 #### Scenario: 授权拒绝可定位
 - **WHEN** 当前调用因 conversation、source 工具或 delegation target 不在允许范围而被拒绝
@@ -380,6 +380,26 @@ rebind SHALL 保留初始记录、conversation 身份与历史，追加当前部
 #### Scenario: 读取权限撤销
 - **WHEN** activity snapshot 或增量交付前调用方读取权失效或无法确认
 - **THEN** 服务拒绝/关闭观察且丢弃未交付缓冲，不改变 session 执行
+
+### Requirement: 观察缓冲有界且结束后可续订
+
+观察 SHALL 使用有界缓冲，不因消费端落后而无限保留。缓冲预算 SHALL 同时约束待交付的已提交通知与本地预览唤醒，二者共用同一上限且计数口径一致（当前增量：最多 32 条待交付项、正文与材料副本合计 1 MiB）。超出预算时服务 SHALL 结束该观察并返回 `slow-observer`（503），丢弃未交付缓冲，不阻塞写入方、不改变 session 执行。
+
+结束观察的错误 SHALL 携带 `details:{constraint:"observation", lastCommitSeq}`，标明该观察实际交付到的提交边界；`lastCommitSeq` 是调用方有权获知的既有事实，不引入新账本。
+
+观察不重放历史：续订按「活动观察连接断开并重连」从当前快照开始并交付之后的增量。因缓冲耗尽而结束的观察 SHALL 可按同一规则续订；调用方据 `lastCommitSeq` 与快照 `commitSeq` 判定缺口，并用既有有界读取入口（activity、消息分页、工具事实、InputView）补齐所需事实。SDK SHALL 不承诺逐条重放已丢弃的增量。
+
+#### Scenario: 消费端落后于写入
+- **WHEN** 观察者的待交付项超过 32 条或保留正文超过 1 MiB
+- **THEN** 该观察以 `slow-observer` 结束，`details.lastCommitSeq` 为其已交付边界；写入方与 session 执行不受影响
+
+#### Scenario: 缓冲耗尽后续订
+- **WHEN** 调用方以同一 scope 在 `slow-observer` 之后重新观察
+- **THEN** 服务先交付当前快照，再交付该时点之后的新增量；不重放已丢弃的增量，也不重复执行任何工作
+
+#### Scenario: 预览唤醒计入同一预算
+- **WHEN** 观察者在同一观察中同时接收已提交通知与模型增量预览
+- **THEN** 两类待交付项计入同一 32 条上限，不各自拥有独立预算
 
 ### Requirement: Input 进度的稳定读取路径
 
