@@ -97,9 +97,13 @@ export function admitted(record: LoopRecord, requestIdValue: string, instant: st
   return { ...record, active: requestIdValue, rounds: record.rounds + 1, nextAt: later(record.nextAt, following) };
 }
 
-/** Clear the active round and move nextAt past the instant it finished. */
+/** Clear the active round and move nextAt past the instant it finished.
+
+    A round that was blocked drops that schedule flag with the round. A
+    schedule blocked with no active round never reaches this revision. */
 export function settled(record: LoopRecord, instant: string): LoopRecord {
-  const cleared: LoopRecord = { ...record, active: null };
+  const { blocked: _blocked, ...rest } = record;
+  const cleared: LoopRecord = { ...rest, active: null };
   if (record.stoppedAt !== undefined) return cleared;
   const following = nextAfter(record.anchorAt, record.intervalMs, instant);
   return { ...cleared, nextAt: later(record.nextAt, following) };

@@ -146,7 +146,7 @@ test('fallback queued revisions do not leave duplicate FIFO entries consuming ca
   assert.deepEqual(fast.requests.map(lastContent), ['one', 'two']);
 });
 
-test('business failure falls back steer and drives the next turn while blocked checkpoints wait for explicit cancel', async t => {
+test('business failure falls back steer and an allowed recover continues the blocked turn', async t => {
   for (const blocked of [false, true]) {
     let execute: boolean | null = blocked ? null : true;
     const failing = new ScriptProtocol({ holdFirst: true, fail: new ModelError('transport', true) });
@@ -161,19 +161,25 @@ test('business failure falls back steer and drives the next turn while blocked c
     const steer = await session.submit('steer', 'direction', { mode: 'steer' });
     const admitted = { ...input(session, 'steer') };
     if (blocked) {
-      const bytes = readFileSync(session.journal.path);
-      // The entry gate decides the resume; nothing is interrupted here, so an
-      // allowing decision costs zero writes and the blocked turn stays put.
+      // The same turn continues. Steer is claimed into that step; follow is
+      // not given a turn until the original turn ends.
+      const turnId = input(session, 'original').turnId;
       execute = true;
-      assert.equal(session.recover(), false);
-      assert.deepEqual(readFileSync(session.journal.path), bytes);
-      assert.equal(input(session, 'steer').delivery, 'next-step');
-      assert.equal(fast.requests.length, 0);
-      await bounded(session.cancel());
-    } else failing.release();
-    const code = blocked ? 'cancelled' : 'transport';
-    assert.deepEqual(await bounded(original.wait()), blocked ? { status: 'cancelled' } : { status: 'failed', code });
-    assert.deepEqual(await bounded(follow.wait()), { status: 'discarded', code });
+      assert.equal(session.recover(), true);
+      assert.deepEqual(await bounded(original.wait()), { status: 'completed', output: 'echo:direction' });
+      assert.equal(input(session, 'original').turnId, turnId);
+      const claimed = input(session, 'steer');
+      assert.equal(claimed.status, 'included');
+      assert.equal(claimed.delivery, 'claimed');
+      assert.equal(claimed.turnId, turnId);
+      assert.deepEqual(await bounded(steer.wait()), { status: 'completed', output: 'echo:direction' });
+      assert.deepEqual(await bounded(follow.wait()), { status: 'completed', output: 'echo:follow' });
+      assert.deepEqual(fast.requests.map(lastContent), ['direction', 'follow']);
+      continue;
+    }
+    failing.release();
+    assert.deepEqual(await bounded(original.wait()), { status: 'failed', code: 'transport' });
+    assert.deepEqual(await bounded(follow.wait()), { status: 'discarded', code: 'transport' });
     assert.deepEqual(await bounded(steer.wait()), { status: 'completed', output: 'echo:direction' });
     fallback(terminalRow(session), 'steer', admitted);
     assert.deepEqual(fast.requests.map(lastContent), ['direction']);

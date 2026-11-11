@@ -8,6 +8,8 @@ import type { GenerationChannel } from '../definitions/generationChannel.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ModelResult } from '../llm/types.js';
 import { skillOutbound } from '../core/model/skillText.js';
+import { parseAttemptKey } from '../records/attempt.js';
+import { isJsonObject } from '../util/json.js';
 import { resolveSecret } from './credential.js';
 import type { InputRecord, Session } from './session.js';
 import type { Submission } from './submission.js';
@@ -68,15 +70,55 @@ function failOrBlock(session: Session, submission: Submission, record: InputReco
   else session.failInput(submission, record, code);
 }
 
+/** The next ordinal for one frozen request. Earlier attempts stay put. */
+function nextAttemptNumber(session: Session, requestRef: string): number {
+  let highest = 0;
+  for (const [key, value] of session.journal.records) {
+    const parsed = parseAttemptKey(key);
+    if (parsed === null || parsed.requestRef !== requestRef || !isJsonObject(value)) continue;
+    const ordinal = parsed.number ?? (typeof value.number === 'number' ? value.number : 0);
+    if (ordinal > highest) highest = ordinal;
+  }
+  return highest + 1;
+}
+
+/** Load one request that was frozen before the input blocked. */
+function loadFrozen(session: Session, requestRef: string): { requestRef: string; record: FrozenRequest } {
+  const value = session.journal.records.get(`request:${requestRef}`);
+  if (!isJsonObject(value) || typeof value.model !== 'string' || !Array.isArray(value.messages)) {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  return { requestRef, record: value as FrozenRequest };
+}
+
+/** The generation answer request already frozen for one input, if any.
+
+    A direct generation sample has no conversation. Two such requests for the
+    same input cannot be told apart, so that journal is corrupt. */
+export function frozenAnswerRef(session: Session, requestId: string): string | null {
+  let found: string | null = null;
+  for (const [key, value] of session.journal.records) {
+    if (!key.startsWith('request:') || !isJsonObject(value)) continue;
+    const owner = value.owner;
+    if (!isJsonObject(owner) || owner.submissionId !== requestId || owner.conversationKey !== undefined) continue;
+    if (value.purpose !== undefined && value.purpose !== 'answer') continue;
+    if (found !== null) throw new ServiceError('corrupt-session', 503);
+    found = key.slice('request:'.length);
+  }
+  return found;
+}
+
 /** Send the frozen request once; null means the dispatch already closed the input.
 
     A refusal before the attempt exists keeps the input's own terminal and
     writes no attempt. Once the pending attempt is durable, registration is
     not send permission: the current execute grant is checked again, and a
-    refusal closes that same attempt as failed with no usage. */
-async function dispatch(session: Session, submission: Submission, record: InputRecord, frozen: { requestRef: string; record: FrozenRequest }): Promise<ModelResult | null> {
+    refusal closes that same attempt as failed with no usage. A resume sends
+    the same request at the next attempt number. */
+async function dispatch(session: Session, submission: Submission, record: InputRecord, frozen: { requestRef: string; record: FrozenRequest }, attemptNumber: number): Promise<ModelResult | null> {
   return await dispatchAttempt({
     requestRef: frozen.requestRef,
+    ...(attemptNumber === 1 ? {} : { attemptNumber }),
     attemptObservation: (ref, number) => session.attemptObservation(ref, number),
     request: frozen.record,
     protocol: session.protocol,
@@ -102,11 +144,16 @@ async function dispatch(session: Session, submission: Submission, record: InputR
   });
 }
 
-/** Drive one accepted generation input to a persisted terminal state. */
-export async function runGeneration(session: Session, channel: GenerationChannel, submission: Submission, record: InputRecord): Promise<void> {
-  const frozen = freezeRequest(session, channel, record);
+/** Drive one accepted generation input to a persisted terminal state.
+
+    `resumeRef` resends a request that was already frozen before the input
+    blocked. The payload and the request reference stay the same; only the
+    attempt number increases. A first send still builds a new request. */
+export async function runGeneration(session: Session, channel: GenerationChannel, submission: Submission, record: InputRecord, resumeRef?: string): Promise<void> {
+  const frozen = resumeRef === undefined ? freezeRequest(session, channel, record) : loadFrozen(session, resumeRef);
   if (!authorizeDispatch(session, submission, record)) return;
-  const result = await dispatch(session, submission, record, frozen);
+  const number = resumeRef === undefined ? 1 : nextAttemptNumber(session, frozen.requestRef);
+  const result = await dispatch(session, submission, record, frozen, number);
   if (result === null) return;
   finishWithResult(session, channel, submission, record, result);
 }

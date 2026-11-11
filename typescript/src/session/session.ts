@@ -35,7 +35,7 @@ import { isJsonObject, clone, sameJson } from '../util/json.js';
 import type { Change, Journal } from '../storage/journal.js';
 import { deadlineAfter, expired, millisecondsUntil, now } from '../util/time.js';
 import { resolveSecret } from './credential.js';
-import { runGeneration } from './generation.js';
+import { frozenAnswerRef, runGeneration } from './generation.js';
 import { runWorkflow } from '../core/execution/workflow/run.js';
 import { runLoop } from '../core/execution/loop/run.js';
 import { continueWorkflow } from './continuation.js';
@@ -1351,6 +1351,13 @@ export class Session {
     return source === 'interrupted' || this.stopAddresses(requestId);
   }
 
+  /** The saved stop's request time when it addresses this input; null otherwise. */
+  stopInstant(requestId: string): string | null {
+    const stop = this.stop;
+    if (stop === null || !this.stopAddresses(requestId)) return null;
+    return stop.requestedAt || now();
+  }
+
   /** Report whether the saved stop decision addresses one input. */
   stopAddresses(requestId: string): boolean {
     const stop = this.stop;
@@ -1534,9 +1541,16 @@ export class Session {
       keeps precedence and finishes its own input as cancelled instead. A
       turn interrupted while suspended in one observe wait resumes instead:
       the wait rebuilds from the admitted ToolCall and its children keep
-      running. Call inside the host event loop so a resumed turn can start;
-      a loop session additionally re-derives its next fixed point and
-      re-arms the timer there.
+      running. A blocked checkpoint is not that lost result: after the same
+      stop and deadline settlement, an allowed recover continues it in
+      place. Generation resends the frozen request and records the next
+      attempt; interactive continues the same turn and does not start a
+      later queued input; workflow and an active loop round continue the
+      saved checkpoint. A loop schedule that is blocked with no active
+      round stays blocked. Refusal writes nothing further and does not
+      reset the deadline or counted quota. Call inside the host event loop
+      so a resumed turn can start; a loop session additionally re-derives
+      its next fixed point and re-arms the timer there.
 
       The `execute` check gates the resume, not the settlement
       (design-f12 D3): the closures that extend decisions already saved —
@@ -1559,14 +1573,122 @@ export class Session {
       : loop !== null ? loop.settleRecovery()
       : workflow !== null ? this.settleWorkflow(workflow)
       : this.settleInterrupted();
+    // Blocked checkpoints share that settlement order. Stop and an already
+    // reached deadline close them before either gate; a live block is not
+    // result-unknown and is not rewritten here. Settlement does not re-arm
+    // a loop timer.
+    this.settleBlocked();
     // The implementation gate rules before the execute gate: work recorded
     // under the original binding never resumes under a different one —
     // rebind, not recover, is what accepts a changed deployment.
     if (this.implementationDrifted()) throw new ServiceError('implementation-incompatible', 409);
     this.check('execute');
-    if (resume !== null) return resume();
-    if (interactive !== null) return interactive.resumeQueue();
-    return false;
+    const resumed = resume?.() ?? false;
+    if (this.resumeBlocked()) return true;
+    if (interactive !== null && !resumed) return interactive.resumeQueue();
+    return resumed;
+  }
+
+  /** Close blocked checkpoints that a stop or a deadline already owns.
+
+      A live block is left untouched: clearing it is the resume, and that
+      waits for the execute grant. */
+  private settleBlocked(): void {
+    const interactive = this.interactive;
+    if (interactive !== null) {
+      interactive.settleBlockedTurns();
+      return;
+    }
+    for (const record of [...this.inputs.values()]) {
+      if (!this.isBlockedCheckpoint(record)) continue;
+      const submission = this.submissions.get(record.requestId);
+      if (submission === undefined || record.status !== 'blocked') continue;
+      const stopped = this.stoppedTerminal(record);
+      if (stopped !== null) {
+        this.closeBlockedInput(submission, record, stopped);
+        continue;
+      }
+      if (!expired(record.deadlineAt)) continue;
+      this.closeBlockedInput(submission, record, {
+        requestId: record.requestId,
+        content: record.content,
+        status: 'failed',
+        code: 'deadline',
+        acceptedAt: record.acceptedAt,
+        failedAt: now(),
+        ...(record.deadlineAt === undefined ? {} : { deadlineAt: record.deadlineAt }),
+        ...(record.selection === undefined ? {} : { selection: record.selection }),
+        ...keepOrigin(record),
+      });
+    }
+  }
+
+  /** Continue live blocked checkpoints after the execute grant.
+
+      Nothing here runs unless settlement, the binding gate and `check('execute')`
+      already passed. A schedule-level loop block has no active round and is
+      left blocked. */
+  private resumeBlocked(): boolean {
+    const interactive = this.interactive;
+    if (interactive !== null) return interactive.resumeBlockedTurns();
+    let resumed = false;
+    for (const record of [...this.inputs.values()]) {
+      if (!this.isBlockedCheckpoint(record)) continue;
+      if (this.channel.kind === 'loop' && this.loop?.view()?.active !== record.requestId) continue;
+      const submission = this.submissions.get(record.requestId);
+      if (submission === undefined || (submission.settling() && !submission.blocked())) continue;
+      if (this.channel.kind === 'generation') {
+        const found = frozenAnswerRef(this, record.requestId);
+        if (found === null) continue;
+        authorizeSkillRead(this, skillSources(record));
+        const opened = this.reopenBlockedInput(submission, record);
+        submission.attach(runGeneration(this, this.channel, submission, opened, found));
+        resumed = true;
+        continue;
+      }
+      authorizeSkillRead(this, skillSources(record));
+      const opened = this.reopenBlockedInput(submission, record);
+      const workflow = this.workflow;
+      if (workflow === null) throw new ServiceError('corrupt-session', 503);
+      workflow.bind(submission, opened, this.journal.records.get(WORKFLOW_KEY));
+      submission.attach(this.resumeWorkflow(workflow, submission, opened));
+      resumed = true;
+    }
+    return resumed;
+  }
+
+  /** Whether this input is a blocked checkpoint, not a finished result. */
+  private isBlockedCheckpoint(record: InputRecord): boolean {
+    if (this.channel.kind === 'workflow') {
+      const current = this.journal.records.get(CURRENT_KEY);
+      if (!isJsonObject(current) || record.branchId !== current.branchId) return false;
+    }
+    return record.status === 'blocked';
+  }
+
+  /** Replace one blocked input with a stop or deadline terminal. No timer. */
+  private closeBlockedInput(submission: Submission, record: InputRecord, terminal: TerminalInput): void {
+    this.workflow?.bind(submission, record, this.journal.records.get(WORKFLOW_KEY));
+    this.finishInput(submission, terminal, true, undefined, true);
+  }
+
+  /** Put a blocked input back to accepted without touching its deadline. */
+  private reopenBlockedInput(submission: Submission, record: InputRecord): InputRecord {
+    if (record.status !== 'blocked') throw new ServiceError('corrupt-session', 503);
+    const opened: InputRecord = {
+      requestId: record.requestId,
+      content: record.content,
+      status: 'accepted',
+      acceptedAt: record.acceptedAt,
+      ...(record.deadlineAt === undefined ? {} : { deadlineAt: record.deadlineAt }),
+      ...(record.selection === undefined ? {} : { selection: record.selection }),
+      ...keepOrigin(record),
+    };
+    this.appendBusiness([{ id: `input:${opened.requestId}`, value: opened }]);
+    this.inputRecord = opened;
+    this.inputs.set(opened.requestId, opened);
+    submission.reopen();
+    return opened;
   }
 
   /** Whether the recorded binding no longer names the deployed implementation.
@@ -1775,14 +1897,19 @@ export class Session {
       unpaired dispatch markers close, and its batch commits under every gate
       decision — it adopts the schedule revision but leaves the timer to the
       gated resume (design-f12 D3). */
-  private finishInput(submission: Submission, terminal: TerminalInput, recoverInput = false, qualify?: () => void): void {
-    if (this.inputSettled(terminal.requestId)) {
+  private finishInput(submission: Submission, terminal: TerminalInput, recoverInput = false, qualify?: () => void, replaceBlocked = false): void {
+    const current = this.inputs.get(terminal.requestId);
+    const replacing = replaceBlocked && current?.status === 'blocked';
+    if (!replacing && this.inputSettled(terminal.requestId)) {
       qualify?.();
       return;
     }
     const stopped = this.stoppedTerminal(terminal) ?? terminal;
     const closureCheckpoint = qualify === undefined ? undefined : this.workflow?.record();
-    let closures = this.workflow?.closureChanges(stopped.status === 'cancelled' ? 'cancelled' : closureCode(stopped), recoverInput) ?? [];
+    const closureCause = replacing && stopped.status === 'failed' && stopped.code === 'deadline'
+      ? 'result-unknown'
+      : stopped.status === 'cancelled' ? 'cancelled' : closureCode(stopped);
+    let closures = this.workflow?.closureChanges(closureCause, recoverInput || replacing) ?? [];
     const schedule = this.loop?.terminalChanges(stopped) ?? [];
     // Workflow success supplies its invocation gate. Staging above can invoke
     // the host clock; final checkpoint rebasing and append invoke no callbacks.

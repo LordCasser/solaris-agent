@@ -16,8 +16,8 @@ import type { ToolDefinition } from '../definitions/tool.js';
 import type { ModelTool } from '../llm/types.js';
 import type { EndReadOutput, InteractiveChannel } from '../definitions/interactiveChannel.js';
 import type { ConfigurationValues } from '../definitions/configuration.js';
-import { selectedTools } from '../core/model/selection.js';
-import { skillOutbound } from '../core/model/skillText.js';
+import { selectedTools, skillSources } from '../core/model/selection.js';
+import { authorizeSkillRead, skillOutbound } from '../core/model/skillText.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { attemptKey } from '../records/attempt.js';
@@ -549,6 +549,64 @@ export class InteractiveSession {
     this.publish();
   }
 
+  /** Close blocked turns that a stop or a reached deadline already owns.
+
+      A live block stays blocked. This does not start the queue. */
+  settleBlockedTurns(): void {
+    for (const input of [...this.inputs.values()]) {
+      const turn = this.turnOf(input.requestId);
+      if (turn?.status !== 'blocked') continue;
+      if (this.session.stopInstant(turn.requestId) !== null) {
+        this.closeBlocked(turn, { status: 'cancelled' });
+        continue;
+      }
+      if (expired(this.effectiveDeadline(turn.requestId))) this.closeBlocked(turn, { status: 'failed', code: 'deadline' });
+    }
+  }
+
+  /** Continue each blocked turn after the execute grant. Queued inputs stay queued. */
+  resumeBlockedTurns(): boolean {
+    let resumed = false;
+    for (const input of [...this.inputs.values()]) {
+      const turn = this.turnOf(input.requestId);
+      if (turn?.status !== 'blocked') continue;
+      const submission = this.session.submissions.get(input.requestId);
+      if (submission === undefined || (submission.settling() && !submission.blocked())) continue;
+      authorizeSkillRead(this.session, skillSources(input));
+      const opened: TurnRecord = {
+        turnId: turn.turnId,
+        requestId: turn.requestId,
+        status: 'running',
+        startedAt: turn.startedAt,
+        ...(turn.deadlineAt === undefined ? {} : { deadlineAt: turn.deadlineAt }),
+      };
+      this.commit([turnChange(opened)]);
+      submission.reopen();
+      submission.attach(this.drive(submission, input.requestId));
+      resumed = true;
+    }
+    return resumed;
+  }
+
+  /** Replace one blocked turn with a failed or cancelled terminal. Does not promote. */
+  private closeBlocked(turn: TurnRecord, outcome: { status: 'failed'; code: string } | { status: 'cancelled' }): void {
+    const current = this.turnOf(turn.requestId);
+    if (current === undefined || current.status !== 'blocked') return;
+    const stoppedAt = this.session.stopInstant(current.requestId);
+    const finishedAt = stoppedAt ?? now();
+    const terminal = stoppedAt !== null ? terminalTurn(current, { status: 'cancelled' }, finishedAt) : terminalTurn(current, outcome, finishedAt);
+    const draft: Draft = { changes: [turnChange(terminal)], nextIndex: this.history.length };
+    const code = terminal.status === 'cancelled' ? 'cancelled' : terminal.code ?? 'deadline';
+    this.stageClosures(draft.changes, current, code);
+    const branchId = this.inputs.get(current.requestId)?.branchId;
+    if (branchId === undefined) throw corrupt();
+    requireCurrentBranch(this.session.journal.records, branchId);
+    settleQueued(this, draft.changes, branchId, code, finishedAt, !this.session.stopPreservesQueue(current.requestId, 'judged'));
+    this.commit(draft.changes, 'interactive-turn');
+    if (this.session.delegation !== null) notify(this.session.delegation);
+    this.publish();
+  }
+
   /** Start the queued head once no open turn holds the conversation's slot.
 
       A closed turn no longer holds the single open slot even though its input
@@ -965,6 +1023,16 @@ export class InteractiveSession {
       if (this.session.closing || (this.session.delegation?.closing ?? false)) return true;
       const finishedAt = now();
       const turn = this.turnOf(requestId);
+      if (turn?.status === 'blocked') {
+        // A blocked turn is not a successful completion. Settlement may still
+        // close it as failed or cancelled; a plain completion must not free
+        // the queue ahead of that turn.
+        if (outcome.status === 'completed' && this.session.stopInstant(turn.requestId) === null) return false;
+        if (outcome.status === 'failed' || outcome.status === 'cancelled' || this.session.stopInstant(turn.requestId) !== null) {
+          this.closeBlocked(turn, outcome.status === 'failed' ? outcome : { status: 'cancelled' });
+        }
+        return true;
+      }
       if (turn === undefined || turn.status !== 'running') return true;
       if (outcome.status === 'completed' && this.claimSteer(requestId, finishedAt)) return false;
       const before = this.session.journal.seq;

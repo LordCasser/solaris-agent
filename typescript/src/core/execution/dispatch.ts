@@ -44,6 +44,11 @@ export type AttemptDispatch = ObservationPort & {
   readonly record: (attempt: AttemptRecord) => boolean;
   /** Authorize this dispatch; a policy that authorizes per turn passes none. */
   readonly check?: () => void;
+  /** Ordinal of this send. Absent means the first attempt of the request.
+
+      A generation resume passes the next ordinal. The pending, failed and
+      succeeded records of this dispatch all keep it; the frozen request does not. */
+  readonly attemptNumber?: number;
   /** Recheck the current execute grant after the pending attempt is durable, before send.
 
       Registration is not send permission. A generation input passes this so a
@@ -139,7 +144,12 @@ function failed(dispatch: AttemptDispatch, policy: FailurePolicy, error: unknown
     keeps its fields even if its success record is refused, so late tool pairing
     can still finish. Only an adopted success carries this dispatch's requestRef
     as an internal responseRef; a later business refusal does not undo adoption. */
-export async function dispatchAttempt(dispatch: AttemptDispatch, policy: FailurePolicy): Promise<DispatchResult | null> {
+export async function dispatchAttempt(source: AttemptDispatch, policy: FailurePolicy): Promise<DispatchResult | null> {
+  const number = source.attemptNumber ?? 1;
+  const dispatch: AttemptDispatch = number === 1 ? source : {
+    ...source,
+    record: attempt => source.record({ ...attempt, number }),
+  };
   let startedAt: string | undefined;
   try {
     dispatch.check?.();
@@ -155,7 +165,7 @@ export async function dispatchAttempt(dispatch: AttemptDispatch, policy: Failure
     dispatch.recheck?.();
     // The pending record persists before dispatch, so a crash during the call
     // leaves a real fact instead of an invisible invocation.
-    const pending = pendingAttempt();
+    const pending = number === 1 ? pendingAttempt() : { ...pendingAttempt(), number };
     if (!dispatch.record(pending)) return null;
     startedAt = pending.startedAt;
     // Registration is not send permission. Credential and deadline callbacks

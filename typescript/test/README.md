@@ -6,6 +6,7 @@ node:test 测试目录。策略:每特性一个最小测试文件(F1 → generat
 
 - `output-stream-limits.test.ts` — 默认 Chat Completions 的语义正文与传输流各自有界(基准 `python/tests/test_output_stream_limits.py`)12 项:根公式的两套上限与 1–8 MiB/4–64 MiB 夹取,`streamByteLimit` 只覆盖传输上限;真实 HTTP SSE 下逐帧 2.5MB/正文 20KB 正常完成、语义超限 `model-output-too-large`、传输超限 `model-stream-too-large`、单帧 1 MiB、UTF-8 计量、推理与工具参数共用语义额度、按 wire 名选模型,两种超限的 usage 都留在失败 attempt 上;300,000 字节正文与正好 1 MiB 正文保持通过。
 
+- `blocked-resume.test.ts` — D5 blocked 检查点显式续行 7 项(基准 python/tests/test_blocked_resume.py):generation 放行后重发同一 requestRef 且 attempt 序号递增、interactive 续原 turn 不泵队列、workflow 从原检查点续行、loop 续活动轮或调度级阻塞保持不动、拒绝保持 blocked 且日志与额度不变、已到期 blocked 先落 deadline、冷重开同 generation 续行。
 - `generation-reauthorize.test.ts` — generation 在 attempt 登记之后、发送之前重查 execute 的 4 项:凭证阶段撤权不发送且 pending 收成 failed/`forbidden`(同一 id/number、无 usage)、不可确认收成 blocked/`authorization-unavailable`、停止先于复核保持 cancelled 且只查一次 execute、放行只发送一次。基准 `python/tests/test_generation_reauthorize.py` 与 `rust/tests/generation_reauthorize.rs`。
 
 - `session-rebind.test.ts` — close-contract-gaps C 10 项(基准 python/tests/test_session_rebind.py,逐 Scenario 镜像):视图三元组与哈希重启稳定性(创建即绑定、初始批原子首存、同 channel 同标识、改声明漂移)、无关 channel 变化不破坏兼容(恢复照常,依赖变化的仅本 channel 拒绝)、漂移下查询/通用取消照常且恢复以 implementation-incompatible/409 拒绝(实现门先于 execute 门)、到期中断先收尾再抛门、configure 三态授权(拒绝/不明零追加零视图变化)、stale-branch/implementation-mismatch 409 与形状 400(零追加)、busy 不隐式取消(在途 turn 与排队输入)、interactive-only(kind 门先于授权,零 configure 回调)、rebind 成功后旧事实不变且新输入用新实现、幂等/冷 rebind/持久化。

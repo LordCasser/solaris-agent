@@ -7,7 +7,7 @@ async function raceTimeout(settling: Promise<boolean>, timeoutMs: number): Promi
   const timer = setTimeout(resolve, timeoutMs);
   try {
     return await Promise.race([settling, promise]);
-10  } finally {
+  } finally {
     clearTimeout(timer);
   }
 }
@@ -36,13 +36,17 @@ export class Submission {
 
   /** Keep the driving promise referenced so close() can wait for it.
 
-      A submission binds its driving task once — launch and recovery both
-      guard on `attached()` — so marking that one promise as done needs no
-      identity check. */
+      Launch attaches once. An explicit resume of a blocked checkpoint
+      attaches again after that drive has finished. Only the current promise
+      may mark the handle done, so the earlier drive cannot clear the new one. */
   attach(work: Promise<void>): void {
     this.work = work;
     this.done = false;
-    void work.then(() => { this.done = true; }, () => { this.done = true; });
+    void work.then(() => {
+      if (this.work === work) this.done = true;
+    }, () => {
+      if (this.work === work) this.done = true;
+    });
   }
 
   /** Report whether driving work was already attached for this input. */
@@ -64,12 +68,34 @@ export class Submission {
     return this.result !== null;
   }
 
+  /** The published projection is a blocked checkpoint, not an in-flight attempt.
+
+      A drive can publish that checkpoint before its async function unwinds.
+      The checkpoint is the terminal of that attempt; resume must not treat the
+      unwind as still-running work. */
+  blocked(): boolean {
+    return this.result?.status === 'blocked';
+  }
+
   /** Publish the latest projection; only a blocked input may be replaced. */
   finish(result: SubmissionResult): void {
     if (this.result !== null && this.result.status !== 'blocked') return;
     this.result = result;
+    // The drive that publishes a blocked checkpoint returns as soon as this
+    // call returns. Mark it finished before waiters run, so an explicit
+    // resume in that turn does not see the attempt as still in flight.
+    if (result.status === 'blocked') this.done = true;
     const waiters = this.waiters.splice(0, this.waiters.length);
     for (const notify of waiters) notify();
+  }
+
+  /** Wait again on this handle after an explicit resume of its blocked checkpoint.
+
+      The previous wait already observed the blocked projection. Clearing it
+      does not notify anyone; the next `wait` parks until the later terminal. */
+  reopen(): void {
+    if (this.result === null || this.result.status !== 'blocked') return;
+    this.result = null;
   }
 
   /** Request cooperative cancellation of the in-flight attempt. */

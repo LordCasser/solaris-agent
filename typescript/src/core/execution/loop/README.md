@@ -35,7 +35,7 @@ loop 是四类执行策略的第四种：session 只接纳**一个**固定外部
 
 - **时段内被打断的工具调用**：本实现按 F5 的单批原子提交语义，停止时本批 call 记录与回执都尚未提交，因此日志里没有该 call 的 `failed/cancelled` 记录（配对不破损）；Python 先持久 `running`，取消后再闭合为 `failed/cancelled`。
 - **恢复不续等**：与 [workflow](../workflow/README.md) 一致，被打断轮内的调查连同委派子树以 `result-unknown`/`cancelled` 收尾后，本轮 `advance` 从最后 revision 重新续行——若宿主用同一 stable key 重新 `investigate`，会重建调查而不是续等原等待。
-- `blocked` 调度的显式 resume（授权恢复后按宿主指令重新检查并继续）未实现：当前只能查询、取消或停止旧 session 后新建。
+- 活动轮的 blocked 由显式 `recover()` 从原检查点续行。没有活动轮的调度级 blocked 保持 blocked,不装表、不重试;查询、取消或停止后新建仍然可以。
 - 观察面（watch/activity/facts/usage）与 loop 完成百分比不存在；`schedule` 只提供本轮 `scheduledAt`/`source`/`deadlineAt`，不提供程序确定的总轮数。
 
 ## 文件
