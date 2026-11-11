@@ -15,7 +15,7 @@ from .compaction import compact_before_dispatch, settle_abandoned
 from .generation import (next_attempt_number, register_attempt,
                          request_attribution, resolve_secret, started_at)
 from .tree_quota import commit_model_request, take_model_call
-from ..model.skill_text import outbound
+from ..model.skill_text import authorize_request_read, outbound
 
 
 async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool:
@@ -193,6 +193,11 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
             # repeats this window; it is a new dispatch, not a second refusal
             # of the same callback.
             recheck()
+            # The history basis is not the whole request: selected skills and
+            # the material a consumed internal message relayed are on the
+            # frozen request itself. Checking them in the same window means a
+            # refused send registers no attempt that would count as spend.
+            authorize_request_read(session, request)
             attempt = register_attempt(carrier, record, request_ref, number)
             if attempt is None:
                 return False

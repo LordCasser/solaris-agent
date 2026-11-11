@@ -189,11 +189,28 @@ def commit_candidate(session, carrier, candidate, extra) -> bool | None:
 
 
 def _retain_extra(carrier, extra) -> None:
-    """Pair a deferred end receipt; the next round judges the message."""
+    """Pair a deferred end receipt at the conversation's current count.
+
+    The completion gate may already have claimed this conversation's pending
+    messages into its history. The staged batch carries the message index and
+    the conversation count it saw before that claim, so committing it as
+    staged would overwrite the claimed entries and move the count back. Its
+    receipt message is re-appended through the conversation's own append —
+    one count owner — so it lands after the material it was deferred for
+    while its end call stays paired.
+    """
     if not extra:
         return
-    carrier.append(extra)
-    carrier.apply_batch(extra)
+    conversation = carrier.conversation
+    prefix = "message:" + conversation["conversationId"] + ":"
+    batch = [change for change in extra
+             if change["id"] != conversation["key"]
+             and not change["id"].startswith(prefix)]
+    messages = [change["value"] for change in extra
+                if change["id"].startswith(prefix)]
+    append_messages(batch, conversation, messages)
+    carrier.append(batch)
+    carrier.apply_batch(batch)
 
 
 def _discard_pending(session, carrier) -> None:
@@ -270,8 +287,7 @@ async def drive(session, submission, record, carrier, revoke, *,
             return discard_late()
         if not await delegation.wait_graph.ready_to_finish(
                 session, carrier, carrier.turn_id, record):
-            carrier.append(extra)
-            carrier.apply_batch(extra)
+            _retain_extra(carrier, extra)
             return True
         committed = commit_candidate(session, carrier, output, extra)
         if committed is None:

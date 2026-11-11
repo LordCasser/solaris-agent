@@ -10,7 +10,7 @@ from ...context import build_generation_messages
 from ...model import (build_request, pending_attempt, run_attempt,
                       succeeded_attempt)
 from ...model.selection import apply_selection, attach_sources
-from ...model.skill_text import outbound
+from ...model.skill_text import authorize_request_read, outbound
 from ..generation import (failed_attempt, request_attribution,
                           resolve_secret, started_at, stop_text)
 from ..tree_quota import MODEL_CODE, commit_model_request
@@ -288,6 +288,10 @@ async def _sample(context, key, config, entry, provider, material) -> str:
         context._execution_check()
         secret = resolve_secret(provider, session)
         context._execution_check()
+        # The direct request's own sources are checked after the last host
+        # callback and before the attempt exists: a refused sample registers
+        # no spend.
+        authorize_request_read(session, request)
         attempt = pending_attempt()
         context._execution_check()
         if not session.record_attempt(record["requestId"], request_ref, attempt):

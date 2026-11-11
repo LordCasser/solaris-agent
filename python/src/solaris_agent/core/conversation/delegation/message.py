@@ -14,7 +14,8 @@ from ...model import (build_request, exceeds_context, failed_attempt, run_attemp
 from ...model.selection import (apply_selection, attach_sources,
                                 checked_sources, relayed_sources, selector_of,
                                 skill_sources, unique_sources)
-from ...model.skill_text import outbound, source_decision
+from ...model.skill_text import (authorize_request_read, outbound,
+                                 source_decision)
 from ...tool import evidence
 from .. import inbox
 from . import state
@@ -556,6 +557,10 @@ async def _ask(session, carrier, record, prepared) -> AskReceipt:
     secret = resolve_secret(target["provider"], carrier)
     if exceeds_context(request, entry):
         raise ServiceError("context-budget")
+    # The sender's selected skills and relayed material are on this request;
+    # checking them here, after the last host callback and before the pending
+    # attempt, keeps a refused ask from counting as spend.
+    authorize_request_read(session, request)
     attempt = register_attempt(carrier, record, request_ref)
     if attempt is None:
         raise asyncio.CancelledError

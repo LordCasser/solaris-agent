@@ -1,10 +1,11 @@
-"""Check a frozen request's material and attach its skill text at send time.
+"""Authorize a request's sources at each send; attach its skill text.
 
 The frozen request keeps ``skill:<id>`` sources only. The session snapshot
-supplies the body for the protocol copy. This is the one projection every
-provider dispatch passes through, so it also checks the request's whole source
-set: material an internal message relayed may have been readable when it was
-admitted and revoked before this send.
+supplies the body for the protocol copy, so ``outbound`` is the one projection
+every provider dispatch passes through. The whole source set is checked by
+each send point before it registers the attempt: material an internal message
+relayed may have been readable when it was admitted and revoked before this
+send, and a refused dispatch must leave no attempt behind.
 """
 
 from ...errors import ServiceError
@@ -57,8 +58,11 @@ def authorize_request_read(session, request) -> None:
     """Current ``read`` of every source one frozen request is about to send.
 
     Not only the ``skill:`` ones: a refusal here keeps the provider from
-    seeing material this conversation may no longer read. The caller maps the
-    result through its existing failure or blocked path.
+    seeing material this conversation may no longer read. Every send point
+    calls this after its last host callback and before it registers the
+    pending attempt, so a refused or unconfirmed dispatch leaves no attempt
+    counting as spend. The caller maps the result through its existing failure
+    or blocked path.
     """
     if not isinstance(request, dict):
         return
@@ -73,12 +77,14 @@ def authorize_saved_skills(session, request) -> None:
 
 
 def outbound(session, request) -> dict:
-    """Copy a request for the provider, checking sources and adding skills.
+    """Copy a request for the provider, adding its selected skill bodies.
 
     The journal copy is not modified. Selected bodies come from the session
     snapshot, not from the directory, and are absent when nothing was selected.
+    Source authorization is the caller's own step before it registers the
+    attempt; this projection only turns the frozen ``skill:<id>`` sources into
+    the protocol messages the provider reads.
     """
-    authorize_request_read(session, request)
     names = skill_source_names(request.get("sources"))
     if not names:
         return request

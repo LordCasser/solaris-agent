@@ -48,7 +48,7 @@ from ...util.time import expired, now
 from ..tool.dispatch import check_execution
 from .generation import next_attempt_number, resolve_secret, started_at
 from .tree_quota import commit_model_request, take_model_call
-from ..model.skill_text import outbound
+from ..model.skill_text import authorize_request_read, outbound
 
 COMPACT_ORIGINS = frozenset({
     "interactive-turn", "investigation", "loop-round",
@@ -243,11 +243,12 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
     `first` is the ordinal this call starts at: a round starts at 1, and
     recovery continues at the next number of the same committed request, so the
     two-attempt ceiling covers both directions and no third send exists.
-    Every attempt rechecks the frozen History's read right after its last
-    host callback and before the send (design-f12 B4, the round's
-    dispatch-window mechanism): a callback that revoked a source's read right
-    fails through the existing ServiceError mapping (deny → failed,
-    unknown → blocked) with zero provider calls and no attempt record.
+    Every attempt rechecks the frozen History's read right and the summary's
+    own `sources` after its last host callback and before the send
+    (design-f12 B4, the round's dispatch-window mechanism): a callback that
+    revoked a source's read right fails through the existing ServiceError
+    mapping (deny → failed, unknown → blocked) with zero provider calls and
+    no attempt record.
     """
     for number in range(first, SUMMARY_ATTEMPTS + 1):
         if not _can_continue(carrier, record):
@@ -266,6 +267,9 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
         # History was authorized; the same entry as the round's dispatch
         # window fails here, before the attempt exists and before the send.
         recheck()
+        # The summary carries the sources of the request it serves, so the
+        # same window checks them too: a refused summary registers no attempt.
+        authorize_request_read(_session(carrier), request)
         attempt = {**pending_attempt(), "number": number}
         if not carrier.record_attempt(record["requestId"], summary_ref, attempt):
             return None

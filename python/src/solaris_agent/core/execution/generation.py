@@ -4,7 +4,7 @@ from ..context import build_generation_messages
 from ..model import (build_request, exceeds_context, failed_attempt, pending_attempt,
                      run_attempt, succeeded_attempt)
 from ..model.selection import apply_selection, attach_sources
-from ..model.skill_text import outbound
+from ..model.skill_text import authorize_request_read, outbound
 from ...errors import ModelError, ServiceError
 from ...util.json_copy import clone
 from ...util.time import expired
@@ -204,6 +204,10 @@ async def run_generation(session, submission, record, *, resume_ref=None) -> Non
             return
         number = (1 if resume_ref is None
                   else next_attempt_number(session, request_ref))
+        # A refused or unconfirmed source set registers no attempt: the check
+        # comes after the credential and deadline callbacks and before the
+        # pending record, so spend only starts with a dispatch that may send.
+        authorize_request_read(session, request)
         attempt = register_attempt(session, record, request_ref, number)
         if attempt is None:
             return
