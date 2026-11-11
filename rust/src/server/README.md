@@ -33,7 +33,7 @@ F1 的服务入口、F2 的卷所有权与恢复入口、P0 批的归属与 regi
 - `AgentServer::refresh_mcp_tools(source)` 重连该来源并重新列出，校验通过后整体替换它的注册面（声明名与新注册求交，缺名不拒绝刷新）。失败关闭新连接并保留旧面。返回排序后的 `{added, removed}`。未知来源是 `invalid-channel` / `unknown-mcp-source`。进行中的轮次使用轮首复制的工具面；下一轮与新建 session 使用新面。
 - `AgentServer::close()` 为 async 且**按值消费**服务：先逐个 session 取消并等待在途执行结算（F3），再关闭全部 Journal，尽力关闭已保存的 MCP 连接，最后显式释放卷所有权：关闭不是业务取消，不写停止裁决或终态记录；之后另一进程可取得该卷并按其日志恢复。因为没有可复用的已关闭句柄，"closed 后拒绝 refresh/create_session" 由类型系统保证而非运行期标志；结算途中 panic 时服务被 drop 会带走 Journal 与锁句柄，卷同样被释放。
 
-单进程实现：内存 registry（create/open/restore/close 在同一把锁下可见，宿主回调一律在锁外），冷加载按 `create_session`/`open_session` 逐 ID 惰性进行，无全卷扫描。未实现：全卷扫描式恢复、并发许可、registry 并发屏障（F11）。会话管理面（create metadata/open/list/delete）的真实入口验证见 [`tests/session_management.rs`](../../tests/session_management.rs)。
+单进程实现：内存 registry（create/open/restore/close 在同一把锁下可见，宿主回调一律在锁外），冷加载按 `create_session`/`open_session` 逐 ID 惰性进行，无全卷扫描。未实现：全卷扫描式恢复、并发许可（[`agent_server.rs`](agent_server.rs) 模块注释）、registry 并发屏障。这三项不是 F11；F11 的 `Session::watch` / `Session::response` 已交付。会话管理面（create metadata/open/list/delete）的真实入口验证见 [`tests/session_management.rs`](../../tests/session_management.rs)。
 
 ## 文件
 

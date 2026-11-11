@@ -13,7 +13,7 @@
 | L2 环境动态 | sections（工具清单、end、coordination、identity）与时间 | 结构变更须三语言同步 |
 | L3 历史投影 | context 核心：前缀/区间/摘要替换 | 冻结合同 |
 
-占位（如 `{tools}`、`{targets}`、`{identity}`）由 [assembly](../assembly.rs) 填充；资产只含文本与占位，不含逻辑。时间与环境段在 request 准备时取值并进入 frozen payload，同一 request 的所有 attempt 复用，重试不重取。
+占位（如 `{tools}`、`{targets}`、`{identity}`）尚未填充：[assembly](../assembly.rs) 与 [sections.rs](sections.rs) 仍是空模块，没有读取方把这些占位写进请求。资产只含文本，不含逻辑。
 
 上一级职责见 [context/README.md](../README.md)。三语言从同一资产文件加载是 arch_example 记录的目标约束；Rust 树现已有 foundation 与 compaction 两组资产及其 `include_str!` 读取方，L2 sections 仍缺。
 

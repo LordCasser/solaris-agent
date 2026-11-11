@@ -12,7 +12,7 @@
 
 [delegation.rs](delegation.rs) 管多个 conversation 之间的关系（arch_example 中为 `delegation/` 目录），F7 已实现：见 [delegation/README.md](delegation/README.md)。
 
-父模块声明在 [../conversation.rs](../conversation.rs)，上层职责见 [core/README.md](../README.md)。arch_example 的 react_loop、inject、sideband 当前 Rust 树未设对应文件。共享 inbox 已接入 followUp/send；workflow continuation 尚未作为第三个消费者接入，接线边界见 [S3 续行设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)。
+父模块声明在 [../conversation.rs](../conversation.rs)，上层职责见 [core/README.md](../README.md)。arch_example 的 react_loop、inject、sideband 当前 Rust 树未设对应文件。共享 inbox 已接入 followUp、send，以及 workflow continuation 的接纳 staging（[`session/continuation.rs`](../../session/continuation.rs) 调用 `inbox::deliver(NextTurn)`）。continuation 不 claim 既有 inbox 项。接线背景见 [S3 续行设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s3-integration.md#续行与控制的后续接线边界)。
 
 ## 当前功能
 
