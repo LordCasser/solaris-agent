@@ -82,7 +82,7 @@ fn channel(advance: Advance) -> Channel {
             name: "probe".into(),
             model: "prov/text".into(),
             instructions: "Answer".into(),
-            tools: vec!["fetch".into()],
+            tools: Some(vec!["fetch".into()]),
             ..Default::default()
         }],
         progress: None,

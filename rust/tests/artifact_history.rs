@@ -143,7 +143,7 @@ fn server(path: &Path, script: Arc<Script>, authorize: Authorize) -> AgentServer
             name: "probe".into(),
             model: "prov/text".into(),
             instructions: "Child lane".into(),
-            tools: vec!["fetch".into(), "unused".into()],
+            tools: Some(vec!["fetch".into(), "unused".into()]),
             end: Some(json!({"type": "object"})),
             ..Default::default()
         }],
@@ -154,6 +154,8 @@ fn server(path: &Path, script: Arc<Script>, authorize: Authorize) -> AgentServer
         version: "1".into(),
         model: "prov/text".into(),
         instructions: "Parent lane".into(),
+        // 目标配置的工具声明与 channel 面求交:目标要用到的名字须在上限内。
+        tools: Some(vec!["fetch".into(), "unused".into()]),
         delegation: Some(delegation),
         ..Default::default()
     })

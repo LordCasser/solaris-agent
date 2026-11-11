@@ -146,7 +146,7 @@ fn channel(kind: &str) -> Channel {
             model: "prov/child".into(),
             instructions: "Child lane".into(),
             max_output_tokens: Some(150),
-            tools: vec!["fetch".into()],
+            tools: Some(vec!["fetch".into()]),
             end: Some(json!({"type":"object"})),
         }],
     });
@@ -155,6 +155,8 @@ fn channel(kind: &str) -> Channel {
             name: "probe".into(),
             version: "1".into(),
             model: "prov/parent".into(),
+            // 目标声明的 fetch 必须落在 channel 面内。
+            tools: Some(vec!["fetch".into()]),
             delegation,
             ..Default::default()
         }

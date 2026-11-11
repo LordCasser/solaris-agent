@@ -313,7 +313,7 @@ fn configuration(name: &str, instructions: &str, tools: &[&str]) -> WorkflowConf
         name: name.into(),
         model: "prov/text".into(),
         instructions: instructions.into(),
-        tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+        tools: Some(tools.iter().map(|tool| (*tool).to_owned()).collect()),
         end: Some(end_schema()),
         ..Default::default()
     }

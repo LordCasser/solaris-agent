@@ -150,7 +150,7 @@ fn configuration(name: &str, tools: Vec<String>) -> WorkflowConfiguration {
         name: name.into(),
         model: "prov/text".into(),
         instructions: "Probe.".into(),
-        tools,
+        tools: Some(tools),
         end: Some(end_schema()),
         ..Default::default()
     }

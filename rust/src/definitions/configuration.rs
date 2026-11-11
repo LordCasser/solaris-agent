@@ -71,7 +71,8 @@ fn object(value: &Value) -> Result<&Map<String, Value>> {
 /// 一份 conversation 选择位置的宿主侧事实。
 ///
 /// `output_cap` 是该位置采样声明的输出上限(未声明则这个字段不可开放),
-/// `tools` 是该位置原先允许的普通工具(生成没有工具面,因此为 `None`)。
+/// `tools` 是该位置可收紧的普通工具:`None` 表示没有可打开的工具面
+/// (生成,或省略 `tools` 的 conversation)。
 struct Position {
     model: String,
     output_cap: Option<u64>,
@@ -88,11 +89,15 @@ impl Position {
     }
 }
 
+/// workflow/loop 命名配置或委派目标的公开位置。
+///
+/// 省略 `tools` 的声明要到装配才继承一个当时未知的面,公开选择器因此没有
+/// 可收紧的上限(`None` = 不能打开);显式空集合与显式名单仍可打开。
 fn position_of(configuration: &super::WorkflowConfiguration) -> Position {
     Position::new(
         &configuration.model,
         configuration.max_output_tokens,
-        Some(configuration.tools.clone()),
+        configuration.tools.clone(),
     )
 }
 

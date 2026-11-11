@@ -166,7 +166,7 @@ fn config(name: &str, lane: &str) -> WorkflowConfiguration {
         name: name.into(),
         model: "prov/text".into(),
         instructions: lane.into(),
-        tools: vec!["fetch".into()],
+        tools: Some(vec!["fetch".into()]),
         end: Some(json!({"type":"object"})),
         ..Default::default()
     }

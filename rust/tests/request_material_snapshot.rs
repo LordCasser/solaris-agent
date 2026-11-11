@@ -100,7 +100,7 @@ fn channel(kind: &str) -> Channel {
         name: "probe".into(),
         model: "prov/text".into(),
         max_output_tokens: Some(150),
-        tools: vec!["fetch".into()],
+        tools: Some(vec!["fetch".into()]),
         end: Some(json!({"type":"object"})),
         ..Default::default()
     }];

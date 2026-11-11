@@ -1970,7 +1970,7 @@ mod tool_activity_liveness_tests {
                         name: "probe".into(),
                         model: "prov/text".into(),
                         instructions: "Child probe.".into(),
-                        tools: vec!["echo".into()],
+                        tools: Some(vec!["echo".into()]),
                         end: Some(json!({"type":"object"})),
                         ..Default::default()
                     }],
@@ -2252,7 +2252,7 @@ mod tool_activity_liveness_tests {
                 name: "probe".into(),
                 model: "prov/text".into(),
                 instructions: "Investigate".into(),
-                tools: vec!["echo".into()],
+                tools: Some(vec!["echo".into()]),
                 end: Some(json!({"type":"object"})),
                 ..Default::default()
             }],

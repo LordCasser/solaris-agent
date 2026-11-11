@@ -374,7 +374,9 @@ fn sampling_of(session: &Session, entry: &state::Entry) -> Result<ResolvedConfig
                 model,
                 instructions: String::new(),
                 max_output_tokens: session.channel().max_output_tokens(),
-                tools: Vec::new(),
+                // 主对话的工具面取自 session 的 channel 绑定,不在这份采样
+                // 配置里;显式空集合保持这条合成配置不携带配置级工具。
+                tools: Some(Vec::new()),
                 end: None,
             },
             provider: session.provider().clone(),

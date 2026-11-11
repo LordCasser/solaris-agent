@@ -1528,7 +1528,7 @@ mod ask_compaction_sources {
             name: name.into(),
             model: "prov/text".into(),
             instructions: instructions.into(),
-            tools: vec!["fetch".into()],
+            tools: Some(vec!["fetch".into()]),
             end: Some(json!({"type": "object"})),
             ..Default::default()
         }

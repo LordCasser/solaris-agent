@@ -20,7 +20,7 @@ fn channels(version: &str) -> Vec<Channel> {
     let configurations = vec![WorkflowConfiguration {
         name: "sample".into(),
         model: "prov/text".into(),
-        tools: vec!["selected".into()],
+        tools: Some(vec!["selected".into()]),
         ..Default::default()
     }];
     vec![

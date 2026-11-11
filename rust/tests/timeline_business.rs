@@ -134,7 +134,7 @@ fn flow(advance: Advance) -> Channel {
             name: "probe".into(),
             model: "prov/text".into(),
             instructions: "Probe lane".into(),
-            tools: vec!["fetch".into()],
+            tools: Some(vec!["fetch".into()]),
             end: Some(json!({"type": "object"})),
             ..Default::default()
         }],

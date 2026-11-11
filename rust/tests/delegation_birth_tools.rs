@@ -128,7 +128,7 @@ fn target(name: &str, instructions: &str, tools: &[&str]) -> WorkflowConfigurati
         name: name.into(),
         model: "prov/text".into(),
         instructions: instructions.into(),
-        tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+        tools: Some(tools.iter().map(|tool| (*tool).to_owned()).collect()),
         end: Some(
             json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}),
         ),

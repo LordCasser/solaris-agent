@@ -167,7 +167,7 @@ fn configuration() -> WorkflowConfiguration {
         name: "probe".into(),
         model: "prov/text".into(),
         instructions: "Probe briefly.".into(),
-        tools: vec!["fetch".into()],
+        tools: Some(vec!["fetch".into()]),
         end: Some(
             json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}),
         ),

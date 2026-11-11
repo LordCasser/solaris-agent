@@ -260,11 +260,11 @@ impl Fixture {
             name: "child".into(),
             model: "prov/child".into(),
             instructions: "Child lane".into(),
-            tools: if changed_registry {
+            tools: Some(if changed_registry {
                 vec![]
             } else {
                 vec!["fetch".into()]
-            },
+            }),
             end: Some(json!({"type":"object"})),
             ..Default::default()
         };
@@ -308,6 +308,13 @@ impl Fixture {
                 name: "probe".into(),
                 version: "1".into(),
                 model: "prov/parent".into(),
+                // 目标声明的工具与 channel 面求交:child 的 fetch 须在面内。
+                // 注册面已变化的部署不再声明它。
+                tools: if changed_registry {
+                    None
+                } else {
+                    Some(vec!["fetch".into()])
+                },
                 delegation,
                 ..Default::default()
             }

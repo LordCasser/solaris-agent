@@ -133,11 +133,11 @@ fn config(executable: bool) -> WorkflowConfiguration {
         name: "probe".into(),
         model: "prov/text".into(),
         instructions: "Child lane".into(),
-        tools: if executable {
+        tools: Some(if executable {
             vec!["fetch".into()]
         } else {
             vec![]
-        },
+        }),
         end: Some(json!({"type":"object"})),
         ..Default::default()
     }

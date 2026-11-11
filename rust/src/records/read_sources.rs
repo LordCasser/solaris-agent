@@ -96,7 +96,7 @@ mod tests {
             name: name.into(),
             model: "prov/text".into(),
             instructions: "test".into(),
-            tools: tools.iter().map(|s| (*s).into()).collect(),
+            tools: Some(tools.iter().map(|s| (*s).into()).collect()),
             end: Some(json!({"type":"object"})),
             ..Default::default()
         }
@@ -123,7 +123,12 @@ mod tests {
                 name: "chat".into(),
                 version: "1".into(),
                 model: "prov/text".into(),
-                tools: Some(vec!["main_tool".into()]),
+                // 委派目标的显式名单与 channel 面求交:目标工具也要在上限内。
+                tools: Some(vec![
+                    "main_tool".into(),
+                    "child_tool".into(),
+                    "child2_tool".into(),
+                ]),
                 delegation: delegation.clone(),
                 ..Default::default()
             }

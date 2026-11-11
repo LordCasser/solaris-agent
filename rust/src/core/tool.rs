@@ -25,4 +25,7 @@ pub(crate) use end::{FEEDBACK, OBLIGATION, default_parameters};
 pub(crate) use evidence::artifacts_dir;
 pub(crate) use projection::value as evidence_value;
 pub(crate) use receipt::{close_late_result, close_stranded_closures, stage_open_closures};
-pub(crate) use registry::{Registry, build_registry, channel_tools, request_specs, resolved_tools};
+pub(crate) use registry::{
+    Registry, build_registry, channel_tools, conversation_tools, refreshed_conversation_tools,
+    request_specs, resolved_tools,
+};

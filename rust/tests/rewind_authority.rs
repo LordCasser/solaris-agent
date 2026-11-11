@@ -401,7 +401,7 @@ fn workflow(initial_calls: Arc<AtomicUsize>) -> Channel {
         name: "flow".into(), version: "1".into(),
         configurations: vec![WorkflowConfiguration {
             name: "probe".into(), model: "prov/text".into(), instructions: "Probe".into(),
-            tools: vec!["prefix_fetch".into(), "sibling_fetch".into()],
+            tools: Some(vec!["prefix_fetch".into(), "sibling_fetch".into()]),
             end: Some(json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]})),
             ..Default::default()
         }],

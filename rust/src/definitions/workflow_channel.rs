@@ -41,8 +41,10 @@ pub struct WorkflowConfiguration {
     pub instructions: String,
     /// `sampling.maxOutputTokens`;缺省取目录模型上限。
     pub max_output_tokens: Option<u64>,
-    /// 本配置的用户工具名;空表示没有用户工具。
-    pub tools: Vec<String>,
+    /// 用户工具声明的三态:`None` 是省略,装配时继承可继承面;`Some([])` 是
+    /// 显式空集合,没有用户工具;`Some(names)` 与可继承面求交。装配解析这份
+    /// 声明;本对象只冻结声明本身。
+    pub tools: Option<Vec<String>>,
     /// 调查结束候选的参数 schema;缺失的调查无法按合同完成。
     pub end: Option<Value>,
 }
@@ -60,7 +62,7 @@ pub struct WorkflowConfiguration {
 pub struct WorkflowChannel {
     pub name: String,
     pub version: String,
-    /// 命名配置:装配时逐个解析 provider、模型条目与用户工具。
+    /// 命名配置:装配时逐个解析 provider、模型条目与用户工具声明。
     pub configurations: Vec<WorkflowConfiguration>,
     /// 一条调查的模型轮次上限;缺省不限。
     pub max_model_calls: Option<u64>,
@@ -171,10 +173,11 @@ pub(crate) fn valid_limit(limit: Option<u64>) -> bool {
     limit.is_none_or(|value| (1..=SAFE_INTEGER).contains(&value))
 }
 
-/// 冻结一个命名配置:目录身份、采样上限、工具名单与结束候选 schema。
+/// 冻结一个命名配置:目录身份、采样上限、工具声明与结束候选 schema。
 ///
 /// 委派目标配置(definitions/delegation.rs)复用同一套规则,因此对兄弟模块
-/// 可见。
+/// 可见。工具声明是三态:省略(`None`)与显式空集合(`Some([])`)都合法,
+/// 显式名单只校验形状,未注册名留给装配按注册面解析。
 pub(super) fn frozen(configuration: &WorkflowConfiguration) -> Result<()> {
     split_model(&configuration.model)?;
     if configuration
@@ -183,15 +186,11 @@ pub(super) fn frozen(configuration: &WorkflowConfiguration) -> Result<()> {
     {
         return Err(Error::new("invalid-sampling", 400));
     }
-    let unique =
-        configuration.tools.iter().collect::<HashSet<_>>().len() == configuration.tools.len();
-    if !unique
-        || configuration
-            .tools
-            .iter()
-            .any(|name| !valid_tool_name(name))
-    {
-        return Err(invalid());
+    if let Some(names) = &configuration.tools {
+        let unique = names.iter().collect::<HashSet<_>>().len() == names.len();
+        if !unique || names.iter().any(|name| !valid_tool_name(name)) {
+            return Err(invalid());
+        }
     }
     match &configuration.end {
         Some(end) if !end.is_object() || end["type"] != "object" => Err(invalid()),
@@ -280,7 +279,7 @@ mod tests {
         string_end.end = Some(json!({"type": "string"}));
         assert_eq!(error(channel(vec![string_end])), "invalid-channel");
         let mut duplicated_tools = configuration("probe");
-        duplicated_tools.tools = vec!["fetch".into(), "fetch".into()];
+        duplicated_tools.tools = Some(vec!["fetch".into(), "fetch".into()]);
         assert_eq!(error(channel(vec![duplicated_tools])), "invalid-channel");
         let mut zero_model = channel(vec![configuration("probe")]);
         zero_model.max_model_calls = Some(0);
@@ -294,7 +293,7 @@ mod tests {
     fn accepts_a_complete_declaration() {
         let mut probe = configuration("probe");
         probe.max_output_tokens = Some(64);
-        probe.tools = vec!["fetch".into()];
+        probe.tools = Some(vec!["fetch".into()]);
         probe.end = Some(json!({"type": "object"}));
         let defined = define_workflow_channel(channel(vec![probe, configuration("ask")])).unwrap();
         assert_eq!(defined.kind(), "workflow");
@@ -302,9 +301,9 @@ mod tests {
             defined.configuration("probe").unwrap().max_output_tokens,
             Some(64)
         );
-        assert_eq!(
-            defined.configuration("ask").unwrap().tools,
-            Vec::<String>::new()
+        assert!(
+            defined.configuration("ask").unwrap().tools.is_none(),
+            "省略 tools 保持省略,不冻结成显式空集合"
         );
         assert!(defined.configuration("nope").is_none());
     }

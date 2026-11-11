@@ -102,7 +102,7 @@ fn channel(looping: bool, boundary: Boundary, model_allowance: u64, advance: Adv
         name: "probe".into(),
         model: "prov/text".into(),
         instructions: "Probe".into(),
-        tools: vec!["fetch".into()],
+        tools: Some(vec!["fetch".into()]),
         end: Some(
             json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}),
         ),

@@ -193,7 +193,7 @@ fn server_with_gates(
                 name: "probe".into(),
                 model: "prov/text".into(),
                 instructions: "Child lane".into(),
-                tools: vec!["fetch".into()],
+                tools: Some(vec!["fetch".into()]),
                 end: Some(json!({"type": "object"})),
                 ..Default::default()
             }],

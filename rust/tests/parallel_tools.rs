@@ -155,7 +155,7 @@ fn channel(limit: Option<u64>, delegated: bool) -> Channel {
                 name: "probe".into(),
                 model: "prov/text".into(),
                 instructions: "Child probe.".into(),
-                tools: vec!["echo".into()],
+                tools: Some(vec!["echo".into()]),
                 end: Some(json!({"type": "object"})),
                 ..Default::default()
             }],
@@ -1542,7 +1542,7 @@ fn flow_channel(looped: bool) -> Channel {
         name: "probe".into(),
         model: "prov/text".into(),
         instructions: "Flow probe.".into(),
-        tools: vec!["echo".into()],
+        tools: Some(vec!["echo".into()]),
         end: Some(json!({"type": "object"})),
         ..Default::default()
     }];

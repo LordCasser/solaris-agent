@@ -252,9 +252,11 @@ fn limited(mut channel: Channel, model: Option<u64>, tool: Option<u64>, tools: b
     };
     workflow.max_model_calls = model;
     workflow.max_tool_calls = tool;
-    if tools {
-        workflow.configurations[0].tools = vec!["fetch".into()];
-    }
+    workflow.configurations[0].tools = Some(if tools {
+        vec!["fetch".into()]
+    } else {
+        Vec::new()
+    });
     channel
 }
 

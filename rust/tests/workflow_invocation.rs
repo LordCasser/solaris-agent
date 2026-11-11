@@ -680,7 +680,8 @@ async fn blocked_callback(boundary: Boundary, close: bool) {
     };
     let mut selected = channel(advance);
     if let Channel::Workflow(flow) = &mut selected {
-        flow.configurations[0].tools = tools.iter().map(|tool| tool.name.clone()).collect();
+        flow.configurations[0].tools =
+            Some(tools.iter().map(|tool| tool.name.clone()).collect());
     }
     let mut owner = Some(server_with(
         directory.path(),

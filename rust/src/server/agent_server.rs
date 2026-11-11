@@ -15,7 +15,10 @@ use serde_json::{Value, json};
 use super::options::ServerOptions;
 use crate::core::conversation::init_changes;
 use crate::core::tool::mcp::McpConnection;
-use crate::core::tool::{Registry, artifacts_dir, build_registry, channel_tools, resolved_tools};
+use crate::core::tool::{
+    Registry, artifacts_dir, build_registry, channel_tools, conversation_tools,
+    refreshed_conversation_tools, resolved_tools,
+};
 use crate::definitions::provider::SAFE_INTEGER;
 use crate::definitions::{
     Channel, McpToolSource, ToolDefinition, WorkflowChannel, convert_face, define_channel,
@@ -1058,19 +1061,30 @@ async fn mcp_connect(source: &McpToolSource) -> Result<McpConnection> {
 /// 刷新后的绑定:只替换可调用面,声明字段保持原样。
 ///
 /// interactive 的 `channel.tools`、各配置与委派目标的 `configuration.tools`
-/// 是部署声明,这里不回写。声明名与新注册求交后只进入 `Binding.tools` 和
-/// `ResolvedConfiguration.tools`。availableHash 只读声明,求交结果变了也不动。
+/// 是部署声明,这里不回写。省略的声明重新继承当前面(workflow/loop 是整个
+/// 注册面;interactive 目标以重新解析的 channel 面为上限),显式名单与新注册
+/// 求交。注册面不再列出的名字直接退出,不拒绝刷新。availableHash 只读声明,
+/// 解析结果变了也不动。
 fn refreshed_binding(binding: &Binding, registry: &Registry) -> Binding {
     let tools = if binding.channel.is_interactive() {
         resolved_tools(binding.channel.tool_names(), registry)
     } else {
         Vec::new()
     };
+    let ceiling = if binding.channel.is_interactive() {
+        Some(tools.as_slice())
+    } else {
+        None
+    };
     let configurations = binding
         .configurations
         .iter()
         .map(|resolved| ResolvedConfiguration {
-            tools: resolved_tools(&resolved.configuration.tools, registry),
+            tools: refreshed_conversation_tools(
+                resolved.configuration.tools.as_deref(),
+                registry,
+                None,
+            ),
             ..resolved.clone()
         })
         .collect();
@@ -1084,7 +1098,11 @@ fn refreshed_binding(binding: &Binding, registry: &Registry) -> Binding {
                 .targets
                 .iter()
                 .map(|target| ResolvedConfiguration {
-                    tools: resolved_tools(&target.configuration.tools, registry),
+                    tools: refreshed_conversation_tools(
+                        target.configuration.tools.as_deref(),
+                        registry,
+                        ceiling,
+                    ),
                     ..target.clone()
                 })
                 .collect(),
@@ -1118,7 +1136,9 @@ fn catalog(providers: Vec<Value>) -> Result<HashMap<String, Value>> {
 ///
 /// interactive channel 声明的工具名在这里与 server 级注册求交:声明的名字
 /// 必须已注册,否则装配以 `invalid-channel` 拒绝。workflow 没有 channel 级
-/// 模型:它的每个命名配置各自解析 provider、模型条目与用户工具。
+/// 模型:它的每个命名配置各自解析 provider、模型条目与用户工具声明。配置与
+/// 委派目标的 `tools` 是三态:省略继承可继承面,`[]` 没有用户工具,显式名单
+/// 与该面求交。
 fn bindings(
     catalog: &HashMap<String, Value>,
     channels: Vec<Channel>,
@@ -1160,9 +1180,16 @@ fn bind(
         } else {
             Vec::new()
         };
+        // interactive 的已解析工具是它委派目标的继承面;generation 没有工具面,
+        // 也没有委派声明。
+        let ceiling = if channel.is_interactive() {
+            Some(tools.as_slice())
+        } else {
+            None
+        };
         let delegation = channel
             .delegation()
-            .map(|declared| delegation_binding(catalog, declared, registry))
+            .map(|declared| delegation_binding(catalog, declared, registry, ceiling))
             .transpose()?;
         let binding = Binding {
             available_hash: String::new(),
@@ -1178,9 +1205,11 @@ fn bind(
     let configurations = configurations(catalog, &flow, registry)?;
     // 流程 kind 的委派绑定逐 target 走同一个 [`delegation_binding`]:调查因此与
     // 主 conversation 用同一套协调机制,而不是第二套。
+    // workflow/loop 没有 channel 级工具:配置与委派目标都以整个注册面为
+    // 可继承面,因此这里传 `None`。
     let delegation = channel
         .delegation()
-        .map(|declared| delegation_binding(catalog, declared, registry))
+        .map(|declared| delegation_binding(catalog, declared, registry, None))
         .transpose()?;
     Ok(with_available_hash(Binding {
         available_hash: String::new(),
@@ -1199,11 +1228,16 @@ fn with_available_hash(mut binding: Binding) -> Binding {
     binding
 }
 
-/// interactive 委派目标的绑定:每个目标解析自己的 provider、模型与用户工具。
+/// interactive/workflow/loop 委派目标的绑定:每个目标解析自己的 provider、
+/// 模型与用户工具。
+///
+/// `ceiling` 是该 channel 的可继承工具面:interactive 传它已解析的用户工具,
+/// workflow/loop 传 `None`(整个注册面)。目标声明的三态按这份面解析。
 fn delegation_binding(
     catalog: &HashMap<String, Value>,
     declared: &crate::definitions::Delegation,
     registry: &Registry,
+    ceiling: Option<&[Arc<ToolDefinition>]>,
 ) -> Result<DelegationBinding> {
     let mut targets = Vec::new();
     for target in &declared.targets {
@@ -1215,7 +1249,7 @@ fn delegation_binding(
             configuration: target.clone(),
             provider: provider.clone(),
             model_entry: model_entry(provider, model_id)?,
-            tools: channel_tools(&target.tools, registry)?,
+            tools: conversation_tools(target.tools.as_deref(), registry, ceiling)?,
         });
     }
     Ok(DelegationBinding {
@@ -1225,7 +1259,9 @@ fn delegation_binding(
     })
 }
 
-/// workflow 命名配置的绑定:每个配置解析自己的 provider、模型与用户工具。
+/// workflow/loop 命名配置的绑定:每个配置解析自己的 provider、模型与用户工具。
+///
+/// 流程 kind 没有 channel 级工具,省略 `tools` 的配置继承整个注册面。
 fn configurations(
     catalog: &HashMap<String, Value>,
     flow: &WorkflowChannel,
@@ -1241,7 +1277,7 @@ fn configurations(
             configuration: configuration.clone(),
             provider: provider.clone(),
             model_entry: model_entry(provider, model_id)?,
-            tools: channel_tools(&configuration.tools, registry)?,
+            tools: conversation_tools(configuration.tools.as_deref(), registry, None)?,
         });
     }
     Ok(resolved)
@@ -1260,10 +1296,192 @@ fn model_entry(provider: &Value, model_id: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::sync::Arc;
 
-    use super::channel_from_snapshot;
-    use crate::definitions::{Channel, InteractiveChannel};
+    use futures_util::future::BoxFuture;
+    use serde_json::{Value, json};
+
+    use super::{Binding, channel_from_snapshot, refreshed_binding, with_available_hash};
+    use crate::core::tool::{Registry, build_registry};
+    use crate::definitions::{
+        Channel, Delegation, InteractiveChannel, Replay, ToolDefinition, WorkflowChannel,
+        WorkflowConfiguration, define_delegation,
+    };
+    use crate::session::{DelegationBinding, ResolvedConfiguration};
+
+    fn probe(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            description: "probe".into(),
+            parameters: json!({"type": "object"}),
+            parse: None,
+            execute: Arc::new(
+                |_value: Value| -> BoxFuture<'static, crate::errors::Result<Value>> {
+                    Box::pin(async { Ok(json!({})) })
+                },
+            ),
+            to_model: None,
+            sources: Vec::new(),
+            replay: Replay::Unsafe,
+        }
+    }
+
+    fn registry(names: &[&str]) -> Registry {
+        build_registry(names.iter().map(|name| probe(name)).collect()).unwrap()
+    }
+
+    fn names(tools: &[Arc<ToolDefinition>]) -> Vec<String> {
+        tools.iter().map(|tool| tool.name.clone()).collect()
+    }
+
+    fn configuration(name: &str, tools: Option<Vec<String>>) -> WorkflowConfiguration {
+        WorkflowConfiguration {
+            name: name.into(),
+            model: "prov/text".into(),
+            instructions: "Probe.".into(),
+            tools,
+            end: Some(json!({"type": "object"})),
+            ..Default::default()
+        }
+    }
+
+    fn resolved(configuration: WorkflowConfiguration) -> ResolvedConfiguration {
+        ResolvedConfiguration {
+            configuration,
+            provider: json!({"id": "prov"}),
+            model_entry: json!({"id": "text"}),
+            tools: Vec::new(),
+        }
+    }
+
+    fn workflow(
+        configuration: &WorkflowConfiguration,
+        target: Option<&WorkflowConfiguration>,
+    ) -> Binding {
+        let delegation = target.map(|target| DelegationBinding {
+            max_generation: 1,
+            max_children: 2,
+            targets: vec![resolved(target.clone())],
+        });
+        with_available_hash(Binding {
+            available_hash: String::new(),
+            channel: Channel::Workflow(WorkflowChannel {
+                knowledge: Default::default(),
+                configuration: None,
+                name: "flow".into(),
+                version: "1".into(),
+                configurations: vec![configuration.clone()],
+                max_model_calls: None,
+                max_tool_calls: None,
+                max_concurrent_tools: None,
+                progress: None,
+                initial: Arc::new(|_content: &str| Ok(json!({}))),
+                advance: Arc::new(|_state: Value, _context: crate::core::execution::WorkflowContext| {
+                    Box::pin(async { Ok(()) })
+                }),
+                read_output: None,
+                delegation: None,
+            }),
+            provider: json!({"id": "prov"}),
+            model_entry: json!({"id": "text"}),
+            tools: Vec::new(),
+            configurations: vec![resolved(configuration.clone())],
+            delegation,
+        })
+    }
+
+    fn interactive(
+        tools: Option<Vec<String>>,
+        target: &WorkflowConfiguration,
+    ) -> Binding {
+        let delegation = Some(
+            define_delegation(Delegation {
+                max_generation: 1,
+                max_children: 2,
+                targets: vec![target.clone()],
+            })
+            .unwrap(),
+        );
+        with_available_hash(Binding {
+            available_hash: String::new(),
+            channel: Channel::Interactive(InteractiveChannel {
+                name: "chat".into(),
+                version: "1".into(),
+                model: "prov/text".into(),
+                instructions: "Chat.".into(),
+                tools: tools.clone(),
+                delegation: delegation.clone(),
+                ..Default::default()
+            }),
+            provider: json!({"id": "prov"}),
+            model_entry: json!({"id": "text"}),
+            tools: Vec::new(),
+            configurations: Vec::new(),
+            delegation: delegation.map(|delegation| DelegationBinding {
+                max_generation: delegation.max_generation,
+                max_children: delegation.max_children,
+                targets: delegation
+                    .targets
+                    .iter()
+                    .map(|target| resolved(target.clone()))
+                    .collect(),
+            }),
+        })
+    }
+
+    #[test]
+    fn refresh_inherits_the_current_registration_face() {
+        let binding = workflow(&configuration("main", None), None);
+        let inherited = refreshed_binding(&binding, &registry(&["alpha", "beta"]));
+        assert_eq!(names(&inherited.configurations[0].tools), ["alpha", "beta"]);
+        assert_eq!(inherited.available_hash, binding.available_hash);
+
+        // 注册面缩小:继承位置直接跟随,不拒绝刷新;声明仍是省略。
+        let narrowed = refreshed_binding(&inherited, &registry(&["gamma"]));
+        assert_eq!(names(&narrowed.configurations[0].tools), ["gamma"]);
+        assert!(narrowed.configurations[0].configuration.tools.is_none());
+        assert_eq!(narrowed.available_hash, binding.available_hash);
+
+        // 显式空集合不继承新增名字。
+        let disabled = workflow(&configuration("main", Some(Vec::new())), None);
+        let refreshed = refreshed_binding(&disabled, &registry(&["alpha", "beta"]));
+        assert!(refreshed.configurations[0].tools.is_empty());
+    }
+
+    #[test]
+    fn refresh_drops_a_declared_name_the_registry_no_longer_lists() {
+        let main = configuration("main", Some(vec!["alpha".into(), "beta".into()]));
+        let target = configuration("helper", Some(vec!["alpha".into(), "gamma".into()]));
+        let binding = workflow(&main, Some(&target));
+
+        let refreshed = refreshed_binding(&binding, &registry(&["beta"]));
+        assert_eq!(names(&refreshed.configurations[0].tools), ["beta"]);
+        // 目标声明的 alpha/gamma 都已不在注册面:两者直接退出,刷新不拒绝。
+        assert!(
+            refreshed.delegation.as_ref().unwrap().targets[0]
+                .tools
+                .is_empty()
+        );
+        assert_eq!(refreshed.available_hash, binding.available_hash);
+    }
+
+    #[test]
+    fn refresh_keeps_an_inherited_target_under_the_current_channel_face() {
+        let target = configuration("helper", None);
+        let binding = interactive(Some(vec!["alpha".into(), "beta".into()]), &target);
+        let refreshed = refreshed_binding(&binding, &registry(&["alpha", "beta", "gamma"]));
+        assert_eq!(names(&refreshed.tools), ["alpha", "beta"]);
+        assert_eq!(
+            names(&refreshed.delegation.as_ref().unwrap().targets[0].tools),
+            ["alpha", "beta"]
+        );
+
+        // channel 面上消失的名字同时退出该 channel 与继承它的目标。
+        let narrowed = refreshed_binding(&binding, &registry(&["beta", "gamma"]));
+        assert_eq!(names(&narrowed.tools), ["beta"]);
+        assert_eq!(names(&narrowed.delegation.as_ref().unwrap().targets[0].tools), ["beta"]);
+        assert_eq!(narrowed.available_hash, binding.available_hash);
+    }
 
     #[test]
     fn restoring_uses_the_original_snapshot_limit_or_serial_default() {

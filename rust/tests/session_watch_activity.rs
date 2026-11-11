@@ -264,7 +264,7 @@ fn asking_with_tool() -> WorkflowConfiguration {
         name: "ask".into(),
         model: "prov/text".into(),
         instructions: "Ask".into(),
-        tools: vec!["echo".into()],
+        tools: Some(vec!["echo".into()]),
         end: Some(json!({"type":"object"})),
         ..Default::default()
     }

@@ -6,8 +6,8 @@
 //! 上限)、影响恢复的上限子集(`maxModelCalls`/`maxToolCalls`:恢复续行的轮次与
 //! 调查按原事实对新部署的上限重查)、每个 workflow/loop 命名配置的同形声明、
 //! 委派目标与 loop 间隔。工具名取部署声明:interactive 是 `channel.tools`,
-//! 配置与委派目标是各自的 `tools`;不取注册求交后的可调用面,因此 MCP 刷新
-//! 不能移动该标识。generation 与 loop 没有 channel 级用户工具。其余一切不入
+//! 配置与委派目标是各自的 `tools`(省略贡献空集);不取解析后的可调用面,
+//! 因此 MCP 刷新不能移动该标识。generation 与 loop 没有 channel 级用户工具。其余一切不入
 //! 哈希:provider 的传输声明(baseUrl/auth)、凭证、回调、其他 channel 的声明
 //! 面,以及公开配置面 `configuration`——后者是创建时冻结给调用方做选择的公开
 //! 快照(D1),不改变执行或恢复语义,rebind 重置的也只是显式层而不是它。无关
@@ -119,12 +119,15 @@ fn recovery_limits(max_model_calls: Option<u64>, max_tool_calls: Option<u64>) ->
 /// 一个 workflow/loop 命名配置的执行相关声明。
 ///
 /// 工具名与 interactive 的 `channel.tools` 同一口径:声明名单,排序去重。
+///
+/// 省略的 `tools` 贡献空集,与显式空集合相同:继承面随注册面变化,不移动
+/// 部署标识。
 fn configuration(configuration: &WorkflowConfiguration) -> Value {
     let mut descriptor = json!({
         "instructions": configuration.instructions,
         "model": configuration.model,
         "sampling": sampling(configuration.max_output_tokens),
-        "tools": sorted_declared_tools(&configuration.tools),
+        "tools": sorted_declared_tools(configuration.tools.as_deref().unwrap_or(&[])),
     });
     if let Some(end) = &configuration.end {
         descriptor["end"] = end.clone();
@@ -407,7 +410,7 @@ mod tests {
     #[test]
     fn flow_and_delegation_hash_declared_tool_names_not_the_resolved_face() {
         let mut declared = configuration("main");
-        declared.tools = vec!["zeta".into(), "alpha".into(), "zeta".into()];
+        declared.tools = Some(vec!["zeta".into(), "alpha".into(), "zeta".into()]);
         declared.end = Some(json!({"type": "object"}));
         let face = |configuration: WorkflowConfiguration| crate::session::ResolvedConfiguration {
             configuration,
@@ -418,7 +421,7 @@ mod tests {
         let mut bound = binding(workflow_channel("flow"));
         bound.configurations = vec![face(declared)];
         let mut child = configuration("child");
-        child.tools = vec!["child-b".into(), "child-a".into(), "child-b".into()];
+        child.tools = Some(vec!["child-b".into(), "child-a".into(), "child-b".into()]);
         bound.delegation = Some(crate::session::DelegationBinding {
             max_generation: 2,
             max_children: 4,
@@ -437,12 +440,12 @@ mod tests {
         bound.configurations[0].tools = vec![tool("other-face")];
         bound.delegation.as_mut().unwrap().targets[0].tools = vec![tool("other-face")];
         assert_eq!(hash(&bound), base);
-        bound.configurations[0].configuration.tools = vec!["alpha".into()];
+        bound.configurations[0].configuration.tools = Some(vec!["alpha".into()]);
         assert_ne!(hash(&bound), base);
 
         let mut looped = binding(loop_channel());
         let mut round = configuration("round");
-        round.tools = vec!["beta".into(), "alpha".into()];
+        round.tools = Some(vec!["beta".into(), "alpha".into()]);
         looped.configurations = vec![face(round)];
         let described = descriptor(&looped);
         assert!(described.get("tools").is_none());
@@ -453,7 +456,7 @@ mod tests {
         let base = hash(&looped);
         looped.configurations[0].tools.clear();
         assert_eq!(hash(&looped), base);
-        looped.configurations[0].configuration.tools = vec!["alpha".into()];
+        looped.configurations[0].configuration.tools = Some(vec!["alpha".into()]);
         assert_ne!(hash(&looped), base);
     }
 }

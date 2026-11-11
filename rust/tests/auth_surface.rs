@@ -312,7 +312,7 @@ fn chat_delegated_channel(timeout_ms: u64) -> Channel {
             name: "probe".into(),
             model: "prov/text".into(),
             instructions: "Child probe.".into(),
-            tools: vec!["fetch".into()],
+            tools: Some(vec!["fetch".into()]),
             end: Some(json!({"type": "object"})),
             ..Default::default()
         }],
@@ -323,6 +323,8 @@ fn chat_delegated_channel(timeout_ms: u64) -> Channel {
         version: "1".into(),
         model: "prov/text".into(),
         instructions: "Chat.".into(),
+        // 目标声明的 fetch 必须落在 channel 面内。
+        tools: Some(vec!["fetch".into()]),
         delegation: Some(delegation),
         timeout_ms: Some(timeout_ms),
         ..Default::default()
@@ -1991,7 +1993,7 @@ async fn recover_flow_input_judges_its_own_deadline() {
             name: "probe".into(),
             model: "prov/text".into(),
             instructions: "Tick.".into(),
-            tools: vec!["fetch".into()],
+            tools: Some(vec!["fetch".into()]),
             end: Some(json!({"type": "object"})),
             ..Default::default()
         };
@@ -2738,7 +2740,7 @@ fn tick_channel(
         name: "probe".into(),
         model: "prov/text".into(),
         instructions: "Tick.".into(),
-        tools: tools.iter().map(|name| (*name).into()).collect(),
+        tools: Some(tools.iter().map(|name| (*name).into()).collect()),
         end: Some(json!({"type": "object"})),
         ..Default::default()
     };

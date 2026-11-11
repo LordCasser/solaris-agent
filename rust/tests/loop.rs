@@ -309,7 +309,7 @@ fn configuration(name: &str, end: Option<Value>, tools: Vec<String>) -> Workflow
         model: "prov/text".into(),
         instructions: "Probe.".into(),
         end,
-        tools,
+        tools: Some(tools),
         ..Default::default()
     }
 }
@@ -1554,7 +1554,7 @@ async fn loop_channel_declaration_validation() {
     );
     assert_eq!(
         defined.configuration("probe").unwrap().tools,
-        vec!["fetch".to_owned()]
+        Some(vec!["fetch".to_owned()])
     );
     assert!(defined.configuration("ask").unwrap().end.is_none());
     assert!(defined.configuration("nope").is_none());

@@ -153,7 +153,7 @@ impl Fixture {
                 "PARENT_MARKER"
             }
             .into(),
-            tools: vec!["fetch".into()],
+            tools: Some(vec!["fetch".into()]),
             end: Some(json!({"type":"object"})),
             ..Default::default()
         }

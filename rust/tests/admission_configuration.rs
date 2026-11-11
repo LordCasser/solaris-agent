@@ -906,7 +906,7 @@ fn probe_configuration() -> WorkflowConfiguration {
         model: "prov/text".into(),
         instructions: "Probe.".into(),
         max_output_tokens: Some(128),
-        tools: Vec::new(),
+        tools: Some(Vec::new()),
         end: Some(json!({"type": "object"})),
     }
 }

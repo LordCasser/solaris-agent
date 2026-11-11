@@ -305,7 +305,11 @@ fn probe(instructions: &str, tools: bool) -> WorkflowConfiguration {
         name: "probe".into(),
         model: "prov/text".into(),
         instructions: instructions.into(),
-        tools: if tools { vec!["fetch".into()] } else { Vec::new() },
+        tools: Some(if tools {
+            vec!["fetch".into()]
+        } else {
+            Vec::new()
+        }),
         end: Some(end_schema()),
         ..Default::default()
     }
@@ -328,7 +332,11 @@ fn child_target(tools: bool) -> Delegation {
             name: "probe".into(),
             model: "prov/text".into(),
             instructions: CHILD.into(),
-            tools: if tools { vec!["fetch".into()] } else { Vec::new() },
+            tools: Some(if tools {
+            vec!["fetch".into()]
+        } else {
+            Vec::new()
+        }),
             end: Some(end_schema()),
             ..Default::default()
         }],

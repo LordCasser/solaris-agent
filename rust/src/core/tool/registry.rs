@@ -1,6 +1,6 @@
 //! server 级工具注册与 channel 有效工具解析。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -53,6 +53,86 @@ pub(crate) fn resolved_tools(names: &[String], registry: &Registry) -> Vec<Arc<T
     names
         .iter()
         .filter_map(|name| registry.get(name).cloned())
+        .collect()
+}
+
+/// 一份 conversation 声明的可继承面。
+///
+/// `ceiling` 是 channel 已解析的用户工具(interactive 的委派目标);为 `None`
+/// 时没有 channel 级工具(workflow/loop),继承整个注册面。上限里的名字可能
+/// 已随刷新离开注册面,只继承当前仍注册的那些。
+fn inheritable_face(
+    registry: &Registry,
+    ceiling: Option<&[Arc<ToolDefinition>]>,
+) -> Vec<Arc<ToolDefinition>> {
+    match ceiling {
+        Some(face) => face
+            .iter()
+            .filter_map(|tool| registry.get(&tool.name).cloned())
+            .collect(),
+        None => {
+            // 注册表是 HashMap,迭代顺序不稳定:继承整个注册面时按名字排序,
+            // 使装配与刷新得到同一份确定顺序。显式名单仍保持声明顺序。
+            let mut names: Vec<&str> = registry.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            names
+                .into_iter()
+                .filter_map(|name| registry.get(name).cloned())
+                .collect()
+        }
+    }
+}
+
+/// 装配期解析一份 conversation 工具声明的三态。
+///
+/// `None` 省略:继承可继承面;`Some([])` 是显式空集合,没有用户工具;
+/// `Some(names)` 与可继承面求交并保持声明顺序。名字已注册但不在上限内时
+/// 静默退出;未注册的名字以 `invalid-channel` 拒绝装配。系统工具不在这里
+/// 解析。
+pub(crate) fn conversation_tools(
+    declared: Option<&[String]>,
+    registry: &Registry,
+    ceiling: Option<&[Arc<ToolDefinition>]>,
+) -> Result<Vec<Arc<ToolDefinition>>> {
+    let face = inheritable_face(registry, ceiling);
+    let Some(declared) = declared else {
+        return Ok(face);
+    };
+    let allowed: HashSet<&str> = face.iter().map(|tool| tool.name.as_str()).collect();
+    let mut resolved = Vec::with_capacity(declared.len());
+    for name in declared {
+        let tool = registry
+            .get(name)
+            .ok_or_else(|| Error::new("invalid-channel", 400))?;
+        if allowed.contains(tool.name.as_str()) {
+            resolved.push(Arc::clone(tool));
+        }
+    }
+    Ok(resolved)
+}
+
+/// 刷新期解析同一三态:注册面不再列出的名字直接退出,不拒绝刷新。
+///
+/// 省略仍然继承当前面——新增名字自动进入,消失的名字自动退出;显式名单与
+/// 当前注册面、当前上限求交。
+pub(crate) fn refreshed_conversation_tools(
+    declared: Option<&[String]>,
+    registry: &Registry,
+    ceiling: Option<&[Arc<ToolDefinition>]>,
+) -> Vec<Arc<ToolDefinition>> {
+    let face = inheritable_face(registry, ceiling);
+    let Some(declared) = declared else {
+        return face;
+    };
+    let allowed: HashSet<&str> = face.iter().map(|tool| tool.name.as_str()).collect();
+    declared
+        .iter()
+        .filter_map(|name| {
+            let tool = registry.get(name)?;
+            allowed
+                .contains(tool.name.as_str())
+                .then(|| Arc::clone(tool))
+        })
         .collect()
 }
 

@@ -664,7 +664,7 @@ fn declared_configuration(name: &str, tools: &[&str]) -> WorkflowConfiguration {
         name: name.into(),
         model: "prov/text".into(),
         instructions: "Investigate.".into(),
-        tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+        tools: Some(tools.iter().map(|tool| (*tool).to_owned()).collect()),
         end: Some(json!({"type": "object"})),
         ..Default::default()
     }

@@ -1234,7 +1234,7 @@ async fn read_artifact_refuses_another_conversations_artifact() {
         max_generation: 2,
         max_children: 4,
         targets: vec![WorkflowConfiguration {
-            tools: vec!["leak".into()],
+            tools: Some(vec!["leak".into()]),
             ..investigation_configuration("probe")
         }],
     })
