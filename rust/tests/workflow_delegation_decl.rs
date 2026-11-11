@@ -170,6 +170,7 @@ fn workflow_channel(
     delegation: Option<Delegation>,
 ) -> WorkflowChannel {
     WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),
@@ -252,6 +253,7 @@ fn investigating_advance() -> Advance {
 
 fn investigating_channel(delegation: Option<Delegation>) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         advance: investigating_advance(),
         ..workflow_channel(
@@ -401,6 +403,7 @@ fn the_channel_exposes_its_delegation_like_an_interactive_one() {
 #[test]
 fn a_loop_channel_declares_delegation_like_a_flow() {
     let looped = Channel::from(LoopChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "tick".into(),
         version: "1".into(),
@@ -427,9 +430,11 @@ fn a_loop_channel_declares_delegation_like_a_flow() {
 
     // 未声明的 loop 与基准一致:访问器与投影都是 None。
     let bare = Channel::from(LoopChannel {
+        knowledge: Default::default(),
         configuration: None,
         delegation: None,
         ..LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: "tick".into(),
             version: "1".into(),
@@ -455,6 +460,7 @@ fn a_loop_channel_declares_delegation_like_a_flow() {
 fn a_loop_delegation_rejects_like_the_workflow_one() {
     let code = |bounds: Delegation| {
         define_loop_channel(LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             delegation: Some(bounds),
             ..loop_channel_base()
@@ -499,6 +505,7 @@ fn a_loop_delegation_rejects_like_the_workflow_one() {
     // 空 targets 合法(不存在合法创建目标),与 workflow/interactive 一致。
     assert!(
         define_loop_channel(LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             delegation: Some(delegation(Vec::new())),
             ..loop_channel_base()
@@ -509,6 +516,7 @@ fn a_loop_delegation_rejects_like_the_workflow_one() {
 
 fn loop_channel_base() -> LoopChannel {
     LoopChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "tick".into(),
         version: "1".into(),

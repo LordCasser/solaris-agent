@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -80,6 +81,20 @@ fn selection() -> Value {
     })
 }
 
+const SKILL_BODY: &str = "ARCH_SKILL_PRIVATE";
+
+/// 声明里的 skill 必须真的在目录中,否则新 session 的扫描会拒绝初始化。
+fn skill_root() -> &'static str {
+    static ROOT: OnceLock<String> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = tempfile::tempdir().unwrap().keep();
+        let skill = root.join("software-engineer").join("archtecture");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), SKILL_BODY).unwrap();
+        root.into_os_string().into_string().unwrap()
+    })
+}
+
 /// 一份开放全部四节的声明,其私有指令正文与目录不得出现在公开视图里。
 fn declared_configuration() -> Value {
     json!({
@@ -102,7 +117,7 @@ fn declared_configuration() -> Value {
             "targets": ["research"],
         },
         "knowledge": {
-            "directory": "/host/SKILLS",
+            "directory": skill_root(),
             "ids": ["software-engineer/archtecture"],
         },
     })
@@ -519,8 +534,14 @@ async fn the_declared_projection_hides_private_text() {
     let rendered = serde_json::to_string(&view).unwrap();
     assert!(!rendered.contains("PRIVATE_REVIEW"));
     assert!(!rendered.contains("PRIVATE_PLAIN"));
+    assert!(!rendered.contains(skill_root()));
+    assert!(!rendered.contains(SKILL_BODY));
     assert!(!rendered.contains("/host/SKILLS"));
     assert!(!rendered.contains("directory"));
+    let journal = journal_bytes(data_dir.path(), session.session_id(), "chat");
+    let journal = String::from_utf8(journal).unwrap();
+    assert!(!journal.contains(SKILL_BODY));
+    assert!(!journal.contains(skill_root()));
     assert_eq!(
         view["values"],
         json!({
@@ -705,6 +726,7 @@ async fn a_workflow_selector_uses_its_own_host_model() {
         Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), solaris_agent::Error>>
     });
     let channel = define_workflow_channel(WorkflowChannel {
+        knowledge: Default::default(),
         configuration: Some(json!({"conversations": {"investigate": {
             "model": ["prov/text"],
             "maxOutputTokens": {"min": 1, "max": 64},

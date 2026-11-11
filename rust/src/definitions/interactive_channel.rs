@@ -47,6 +47,8 @@ pub struct InteractiveChannel {
     /// 由 [`super::configuration::capture_instruction_presets`] 在冻结前填写。
     /// `main` 的系统前缀按输入固定的预设 id 从这里取正文,不写进日志。
     pub instruction_presets: InstructionPresets,
+    /// 声明期捕获的 skills 目录与 `ids` 是否省略。公开快照与 Debug 都不含目录。
+    pub knowledge: super::configuration::KnowledgeCapture,
 }
 
 impl InteractiveChannel {
@@ -83,6 +85,7 @@ pub fn define_interactive_channel(mut channel: InteractiveChannel) -> Result<Int
     if !presets.is_empty() {
         channel.instruction_presets = presets;
     }
+    super::configuration::adopt_knowledge(&mut channel.knowledge, declaration.as_ref());
     channel.configuration = super::configuration::freeze_surface(
         &super::Channel::Interactive(channel.clone()),
         declaration,

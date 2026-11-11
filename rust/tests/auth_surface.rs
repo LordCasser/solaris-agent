@@ -358,6 +358,7 @@ fn flow_channel(
     };
     if let Some(interval_ms) = interval_ms {
         define_loop_channel(LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: name.into(),
             version: "1".into(),
@@ -377,6 +378,7 @@ fn flow_channel(
         .into()
     } else {
         define_workflow_channel(WorkflowChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: name.into(),
             version: "1".into(),
@@ -1660,6 +1662,7 @@ async fn investigation_round_window_refusal_fails_workflow_input() {
             ..Default::default()
         };
         define_workflow_channel(WorkflowChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: "flow".into(),
             version: "1".into(),
@@ -1993,6 +1996,7 @@ async fn recover_flow_input_judges_its_own_deadline() {
             ..Default::default()
         };
         define_loop_channel(LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: "tick".into(),
             version: "1".into(),
@@ -2739,6 +2743,7 @@ fn tick_channel(
         ..Default::default()
     };
     define_loop_channel(LoopChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "tick".into(),
         version: "1".into(),

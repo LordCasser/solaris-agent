@@ -44,6 +44,36 @@ pub(crate) fn stamp(state: &SessionState, record: &mut Value) -> Result<()> {
     Ok(())
 }
 
+/// 这份输入有没有选中 skill。没有就不问宿主。
+pub(crate) fn skill_read_needed(record: &Value) -> Result<bool> {
+    Ok(crate::core::model::selection::skill_sources(record)?.is_some())
+}
+
+/// 按当前 `read` 检查这份记录已经选中的 `skill:<id>`。
+///
+/// 调用方必须已经放开提交锁:授权回调可以重入只读入口。未选中的不问。
+pub(crate) fn authorize_selected(session: &super::Session, record: &Value) -> Result<()> {
+    let Some(sources) = crate::core::model::selection::skill_sources(record)? else {
+        return Ok(());
+    };
+    crate::core::model::skill_text::authorize_skill_read(session, &sources)
+}
+
+/// 放锁授权之后,日志序号还是盖章时的序号才可以提交这批。
+pub(crate) fn skill_read_current(
+    session: &super::Session,
+    state: &SessionState,
+    seq: u64,
+) -> Result<()> {
+    if session.closing() {
+        return Err(Error::new("session-closed", 503));
+    }
+    if state.journal.seq() != seq {
+        return Err(Error::new("stale-branch", 409));
+    }
+    Ok(())
+}
+
 /// 盖上同一份 selection,并把本批的 input 变更换成盖好的记录。
 ///
 /// 批次由既有 staging 组装,输入记录可能已经克隆进 `changes`;只有本批自己的

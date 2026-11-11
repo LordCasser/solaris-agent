@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -63,6 +64,17 @@ fn selection() -> Value {
     })
 }
 
+fn skill_root() -> &'static str {
+    static ROOT: OnceLock<String> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = tempfile::tempdir().unwrap().keep();
+        let skill = root.join("software-engineer").join("archtecture");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "ARCH_SKILL_PRIVATE").unwrap();
+        root.into_os_string().into_string().unwrap()
+    })
+}
+
 /// 一份开放四节的 interactive 声明;私有预设正文与目录不进公开快照。
 fn declared_configuration() -> Value {
     json!({
@@ -85,7 +97,7 @@ fn declared_configuration() -> Value {
             "targets": ["research"],
         },
         "knowledge": {
-            "directory": "/host/SKILLS",
+            "directory": skill_root(),
             "ids": ["software-engineer/archtecture"],
         },
     })
@@ -868,7 +880,7 @@ fn workflow_configuration() -> Value {
             "maxOutputTokens": {"min": 1, "max": 128},
         }},
         "knowledge": {
-            "directory": "/host/SKILLS",
+            "directory": skill_root(),
             "ids": ["software-engineer/archtecture"],
         },
     })
@@ -902,6 +914,7 @@ fn probe_configuration() -> WorkflowConfiguration {
 fn workflow_channel() -> WorkflowChannel {
     let initial: Initial = Arc::new(|content: &str| Ok(json!({"content": content})));
     WorkflowChannel {
+        knowledge: Default::default(),
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![probe_configuration()],
@@ -920,6 +933,7 @@ fn workflow_channel() -> WorkflowChannel {
 fn loop_channel() -> LoopChannel {
     let initial: Initial = Arc::new(|_| Ok(json!({})));
     LoopChannel {
+        knowledge: Default::default(),
         name: "tick".into(),
         version: "1".into(),
         interval_ms: 60_000,
@@ -1047,7 +1061,7 @@ async fn a_generation_input_dispatches_its_selection() {
             }},
             "limits": {"timeoutMs": {"min": 1000, "max": 30000}},
             "knowledge": {
-                "directory": "/host/SKILLS",
+                "directory": skill_root(),
                 "ids": ["software-engineer/archtecture"],
             },
         })),

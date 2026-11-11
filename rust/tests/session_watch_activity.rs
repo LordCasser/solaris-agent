@@ -238,6 +238,7 @@ fn tick_with(
     configuration: WorkflowConfiguration,
 ) -> Channel {
     define_loop_channel(LoopChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "tick".into(),
         version: "1".into(),

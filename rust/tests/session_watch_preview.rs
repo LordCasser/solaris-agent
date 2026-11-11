@@ -323,6 +323,7 @@ fn delegation_targets() -> Option<Delegation> {
 
 fn flow_channel(advance: Advance) -> Channel {
     define_loop_channel(LoopChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),

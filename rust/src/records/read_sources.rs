@@ -130,6 +130,7 @@ mod tests {
             .into(),
             WorkflowChannel {
                 configuration: None,
+                knowledge: Default::default(),
                 name: "flow".into(),
                 version: "1".into(),
                 configurations: vec![
@@ -148,6 +149,7 @@ mod tests {
             .into(),
             LoopChannel {
                 configuration: None,
+                knowledge: Default::default(),
                 name: "loop".into(),
                 version: "1".into(),
                 interval_ms: 1000,

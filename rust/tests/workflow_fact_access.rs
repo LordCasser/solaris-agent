@@ -151,6 +151,7 @@ fn initial() -> Initial {
 /// 两条命名配置:`probe` 带产出 fetch 工具与 end 候选,`ask` 是纯采样配置。
 fn channel(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),

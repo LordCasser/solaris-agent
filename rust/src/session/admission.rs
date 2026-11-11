@@ -215,6 +215,19 @@ pub(crate) fn submit(
     // 全部宿主 staging(initial/progress)已经返回;本同步段里的 configure 决定
     // 的才是这一批。选择与输入同批提交,之后 configure/rebind 不改变它。
     super::selection::stamp_admitted(&state, &mut changes, &mut record)?;
+    let seq = state.journal.seq();
+    if super::selection::skill_read_needed(&record)? {
+        // 授权回调可重入只读入口,不能拿着提交锁问宿主。
+        drop(state);
+        super::selection::authorize_selected(session, &record)?;
+        state = session.lock();
+        if let Some(existing) = state.submissions.get(request_id).cloned() {
+            drop(state);
+            session.check("read")?;
+            return Ok(existing);
+        }
+        super::selection::skill_read_current(session, &state, seq)?;
+    }
     state.append_with_point(&changes, point_kind)?;
     state.apply(&changes);
     let submission = Arc::new(Submission::new(request_id.to_owned()));

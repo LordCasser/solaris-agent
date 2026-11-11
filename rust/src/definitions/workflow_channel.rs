@@ -80,6 +80,8 @@ pub struct WorkflowChannel {
     /// 装配时冻结成 `{options, values}` 快照(`None` 保持 `None`),随后写进
     /// session 初始化记录;私有指令正文与目录不留在快照里。
     pub configuration: Option<Value>,
+    /// 声明期捕获的 skills 目录与 `ids` 是否省略。公开快照与 Debug 都不含目录。
+    pub knowledge: super::configuration::KnowledgeCapture,
 }
 
 impl WorkflowChannel {
@@ -138,6 +140,7 @@ pub fn define_workflow_channel(mut channel: WorkflowChannel) -> Result<WorkflowC
     }
     freeze_configurations(&channel.configurations)?;
     let declaration = channel.configuration.take();
+    super::configuration::adopt_knowledge(&mut channel.knowledge, declaration.as_ref());
     channel.configuration = super::configuration::freeze_surface(
         &super::Channel::Workflow(channel.clone()),
         declaration,
@@ -228,6 +231,7 @@ mod tests {
     fn channel(configurations: Vec<WorkflowConfiguration>) -> WorkflowChannel {
         WorkflowChannel {
             configuration: None,
+            knowledge: Default::default(),
             name: "flow".into(),
             version: "1".into(),
             configurations,

@@ -558,6 +558,7 @@ async fn refresh_keeps_available_hash_and_idle_recovery() {
         channels: vec![
             define_interactive_channel(channel(&declared)).unwrap().into(),
             define_workflow_channel(WorkflowChannel {
+                knowledge: Default::default(),
                 configuration: None,
                 name: "flow".into(),
                 version: "1".into(),
@@ -574,6 +575,7 @@ async fn refresh_keeps_available_hash_and_idle_recovery() {
             .unwrap()
             .into(),
             define_loop_channel(LoopChannel {
+                knowledge: Default::default(),
                 configuration: None,
                 name: "tick".into(),
                 version: "1".into(),

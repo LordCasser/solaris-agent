@@ -38,6 +38,8 @@ pub struct GenerationChannel {
     /// `configuration` 声明填写(不另开 API)。`generate` 的系统前缀按输入固定的
     /// 预设 id 从这里取正文,不写进日志。
     pub instruction_presets: InstructionPresets,
+    /// 声明期捕获的 skills 目录与 `ids` 是否省略。公开快照与 Debug 都不含目录。
+    pub knowledge: super::configuration::KnowledgeCapture,
 }
 
 impl GenerationChannel {
@@ -83,6 +85,7 @@ pub fn define_generation_channel(mut channel: GenerationChannel) -> Result<Gener
     if !presets.is_empty() {
         channel.instruction_presets = presets;
     }
+    super::configuration::adopt_knowledge(&mut channel.knowledge, declaration.as_ref());
     channel.configuration = super::configuration::freeze_surface(
         &super::Channel::Generation(channel.clone()),
         declaration,

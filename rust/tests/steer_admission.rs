@@ -651,6 +651,7 @@ fn other_channels() -> Vec<Channel> {
         .unwrap()
         .into(),
         define_workflow_channel(WorkflowChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: "flow".into(),
             version: "1".into(),
@@ -667,6 +668,7 @@ fn other_channels() -> Vec<Channel> {
         .unwrap()
         .into(),
         define_loop_channel(LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: "loop".into(),
             version: "1".into(),

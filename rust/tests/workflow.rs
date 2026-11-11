@@ -175,6 +175,7 @@ fn configurations() -> Vec<WorkflowConfiguration> {
 
 fn channel(advance: Advance, read_output: Option<ValidateOutput>) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),
@@ -194,6 +195,7 @@ fn channel(advance: Advance, read_output: Option<ValidateOutput>) -> Channel {
 
 fn bare_channel(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),
@@ -1203,6 +1205,7 @@ fn workflow_channel_declaration_validation() {
         })
     });
     let declared = |configurations: Vec<WorkflowConfiguration>| WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),

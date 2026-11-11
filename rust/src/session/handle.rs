@@ -149,6 +149,8 @@ pub struct Session {
     /// 等待方唤醒信号:每次终态提交后递增,等待点重新读取已提交事实。
     wake: watch::Sender<u64>,
     state: Mutex<SessionState>,
+    /// 初始化时写下的 skill 正文。之后只读这份快照,不再看目录。
+    skill_snapshot: std::collections::BTreeMap<String, String>,
 }
 
 /// Local lifetime of one actual tool dispatch. Drop must occur outside the state lock.
@@ -178,6 +180,7 @@ impl Session {
         let kind = SessionKind::of(&parts.channel);
         // 流程 kind 的执行声明在建立时定形一次:loop 的投影因此不再每轮重做。
         let flow = parts.channel.flow();
+        let skill_snapshot = super::skills::load_snapshot(parts.journal.path())?;
         let session = Self {
             session_id: parts.session_id,
             channel: parts.channel,
@@ -198,6 +201,7 @@ impl Session {
             closing: AtomicBool::new(false),
             wake: watch::Sender::new(0),
             state: Mutex::new(SessionState::new(parts.journal, kind)),
+            skill_snapshot,
         };
         // 创建即绑定:初始批持久首存快照,活投影镜像同一绑定哈希(restore
         // 随后按持久记录覆盖)。
@@ -775,6 +779,11 @@ impl Session {
 
     pub(crate) fn channel(&self) -> &Channel {
         &self.channel
+    }
+
+    /// 本 session 的 skill 正文。缺失的 id 由发送方当成损坏,不回目录补读。
+    pub(crate) fn skill_snapshot(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.skill_snapshot
     }
 
     /// 本 session 的 channel kind:执行类取值由它映射(见 `SessionKind::origin`)。
@@ -1425,6 +1434,7 @@ mod checkpoint_progress_tests {
             channels: vec![
                 WorkflowChannel {
                     configuration: None,
+                    knowledge: Default::default(),
                     name: "flow".into(),
                     version: "1".into(),
                     configurations: vec![WorkflowConfiguration {
@@ -1555,6 +1565,7 @@ mod response_adoption_fault_tests {
         let channel: Channel = if direct {
             WorkflowChannel {
                 configuration: None,
+                knowledge: Default::default(),
                 name: "adopt".into(),
                 version: "1".into(),
                 configurations: vec![WorkflowConfiguration {
@@ -2024,6 +2035,7 @@ mod tool_activity_liveness_tests {
         };
         let channel = define_workflow_channel(WorkflowChannel {
             configuration: None,
+            knowledge: Default::default(),
             name: "chat".into(),
             version: "1".into(),
             max_concurrent_tools: Some(2),
@@ -2313,6 +2325,7 @@ mod investigation_budget_tests {
         let journal = Journal::open(path).unwrap();
         let channel = define_loop_channel(LoopChannel {
             configuration: None,
+            knowledge: Default::default(),
             name: "flow".into(),
             version: "1".into(),
             interval_ms: 3_600_000,

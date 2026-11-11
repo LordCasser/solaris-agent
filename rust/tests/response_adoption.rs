@@ -103,6 +103,7 @@ fn channel(kind: &str) -> Channel {
         .unwrap()
         .into(),
         "direct" | "investigation" => define_workflow_channel(WorkflowChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: "adopt".into(),
             version: "1".into(),
@@ -119,6 +120,7 @@ fn channel(kind: &str) -> Channel {
         .unwrap()
         .into(),
         "loop" => define_loop_channel(LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: "adopt".into(),
             version: "1".into(),

@@ -128,6 +128,7 @@ fn idle_advance() -> Advance {
 
 fn loop_channel() -> Channel {
     define_loop_channel(LoopChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "tick".into(),
         version: "1".into(),
@@ -158,6 +159,7 @@ fn workflow_channel(initial_calls: Arc<AtomicUsize>, advance: Advance) -> Channe
         Ok(json!({"body": content}))
     });
     define_workflow_channel(WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),

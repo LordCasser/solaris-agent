@@ -178,6 +178,7 @@ fn delegating_chat_channel() -> Channel {
 
 fn flow_channel() -> Channel {
     define_workflow_channel(WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),
@@ -209,6 +210,7 @@ fn generation_channel() -> Channel {
 
 fn loop_channel() -> Channel {
     define_loop_channel(LoopChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "tick".into(),
         version: "1".into(),

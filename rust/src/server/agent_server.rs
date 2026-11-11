@@ -706,6 +706,7 @@ impl AgentServer {
         if let Some(surface) = binding.channel.configuration() {
             session_snapshot[crate::definitions::SNAPSHOT_FIELD] = clone(surface);
         }
+        capture_skills(&binding.channel, &mut session_snapshot, journal.path())?;
         let mut changes = vec![json!({
             "id": "session",
             "value": session_snapshot,
@@ -912,6 +913,40 @@ fn delete_busy(state: &SessionState, closing: bool) -> bool {
             .is_some_and(|schedule| !loop_records::holds_no_wait(schedule))
 }
 
+/// 新 session 扫描一次声明的 skills 目录,正文写到 journal 旁。
+///
+/// 省略 `ids` 时用发现到的 id 替换本批公开目录;指定列表缺一不可且不扩入
+/// 未声明文件。没有目录、或这份 channel 没有配置快照时什么都不写。
+/// 扫描失败发生在初始化批之前。
+fn capture_skills(channel: &Channel, record: &mut Value, journal_path: &Path) -> Result<()> {
+    let knowledge = channel.knowledge();
+    let Some(directory) = knowledge
+        .directory
+        .as_deref()
+        .filter(|directory| !directory.is_empty())
+    else {
+        return Ok(());
+    };
+    if !record
+        .get(crate::definitions::SNAPSHOT_FIELD)
+        .is_some_and(Value::is_object)
+    {
+        return Ok(());
+    }
+    let (catalog, bodies) =
+        crate::session::skills::scan_skills(directory, knowledge.ids.as_deref())?;
+    if knowledge.ids.is_none() {
+        let options = record
+            .get_mut(crate::definitions::SNAPSHOT_FIELD)
+            .and_then(Value::as_object_mut)
+            .and_then(|configuration| configuration.get_mut("options"))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| Error::new("invalid-configuration", 400))?;
+        options.insert("knowledge".to_owned(), json!(catalog));
+    }
+    crate::session::skills::write_snapshot(journal_path, &bodies)
+}
+
 /// 清除一个已移除 session 的日志文件与 artifact 目录。
 ///
 /// 只在墓碑提交之后调用:这里的失败留下的是一个已被移除、没有任何入口
@@ -921,6 +956,7 @@ fn delete_busy(state: &SessionState, closing: bool) -> bool {
 fn clear_session_files(journal_path: &Path) -> Result<()> {
     let artifacts = artifacts_dir(journal_path);
     std::fs::remove_file(journal_path).map_err(|_| storage_failed())?;
+    crate::session::skills::remove_snapshot(journal_path)?;
     match std::fs::remove_dir_all(&artifacts) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

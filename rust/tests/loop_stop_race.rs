@@ -197,6 +197,7 @@ fn server(
     hold: bool,
 ) -> AgentServer {
     let channel = define_loop_channel(LoopChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "tick".into(),
         version: "1".into(),

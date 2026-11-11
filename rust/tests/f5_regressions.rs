@@ -349,6 +349,7 @@ fn workflow_channel(
     advance: Advance,
 ) -> WorkflowChannel {
     WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),

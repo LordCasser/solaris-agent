@@ -74,6 +74,7 @@ impl Protocol for Metered {
 }
 fn channel(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),

@@ -106,6 +106,16 @@ impl Channel {
         }
     }
 
+    /// 声明期捕获的 skills 目录。`ids` 为 `None` 表示省略,由新 session 扫描补齐。
+    pub(crate) fn knowledge(&self) -> &super::configuration::KnowledgeCapture {
+        match self {
+            Self::Generation(channel) => &channel.knowledge,
+            Self::Interactive(channel) => &channel.knowledge,
+            Self::Workflow(channel) => &channel.knowledge,
+            Self::Loop(channel) => &channel.knowledge,
+        }
+    }
+
     /// 公开配置面快照 `{options, values}`;未声明配置的 channel 没有。
     ///
     /// 快照在 `define_*_channel` 冻结时定形(私有指令正文与 knowledge 目录已
@@ -321,6 +331,7 @@ mod tests {
     fn workflow() -> Channel {
         Channel::Workflow(WorkflowChannel {
             configuration: None,
+            knowledge: Default::default(),
             name: "flow".into(),
             version: "1".into(),
             configurations: vec![configuration("probe")],
@@ -338,6 +349,7 @@ mod tests {
     fn looped() -> Channel {
         Channel::Loop(LoopChannel {
             configuration: None,
+            knowledge: Default::default(),
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 60_000,
@@ -426,6 +438,7 @@ mod tests {
             }),
             ..LoopChannel {
                 configuration: None,
+                knowledge: Default::default(),
                 name: "tick".into(),
                 version: "1".into(),
                 interval_ms: 60_000,

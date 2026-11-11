@@ -169,6 +169,7 @@ fn channel(kind: &str) -> Channel {
             })
         });
         WorkflowChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: "probe".into(),
             version: "1".into(),

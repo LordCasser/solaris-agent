@@ -247,6 +247,7 @@ mod tests {
         let (initial, advance) = callbacks();
         Channel::Workflow(WorkflowChannel {
             configuration: None,
+            knowledge: Default::default(),
             name: name.into(),
             version: "1".into(),
             configurations: vec![configuration("main")],
@@ -265,6 +266,7 @@ mod tests {
         let (initial, advance) = callbacks();
         Channel::Loop(LoopChannel {
             configuration: None,
+            knowledge: Default::default(),
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 3_600_000,

@@ -223,10 +223,12 @@ pub(crate) async fn dispatch_qualified(
     let Some(observations) = observations else {
         return Ok(Dispatch::Cancelled);
     };
+    // 估算已经用过冻结请求。正文只附在这份协议副本上,不回写、不计入 E。
+    let outbound = crate::core::model::skill_text::outbound(session, request)?;
     let attempt = run_attempt(
         session.protocol().as_ref(),
         sampling.provider,
-        request,
+        outbound.as_ref(),
         secret,
         deadline,
         observations,

@@ -196,6 +196,7 @@ fn chat(delegation: bool, executable: bool) -> Channel {
 }
 fn flow(advance: Advance, child: bool) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),
@@ -1147,6 +1148,7 @@ async fn loop_rounds_are_independent_and_cold_reads_do_not_resume_scheduler() {
     });
     let channel = || {
         define_loop_channel(LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: "tick".into(),
             version: "1".into(),

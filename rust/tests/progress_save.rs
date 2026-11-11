@@ -142,6 +142,7 @@ impl Protocol for Probe {
 }
 fn channel(probe: &Arc<Probe>, looped: bool, declared: bool) -> Channel {
     let flow = WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),
@@ -162,6 +163,7 @@ fn channel(probe: &Arc<Probe>, looped: bool, declared: bool) -> Channel {
     };
     if looped {
         LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             name: flow.name,
             version: flow.version,

@@ -30,6 +30,7 @@ mod rebind;
 mod request_material;
 mod response;
 mod selection;
+pub(crate) mod skills;
 mod state;
 mod steer;
 mod stop;
@@ -188,6 +189,7 @@ mod tests {
         });
         let workflow = Channel::Workflow(WorkflowChannel {
             configuration: None,
+            knowledge: Default::default(),
             name: "flow".into(),
             version: "1".into(),
             configurations: vec![configuration("probe")],
@@ -202,6 +204,7 @@ mod tests {
         });
         let looped = Channel::Loop(LoopChannel {
             configuration: None,
+            knowledge: Default::default(),
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 60_000,

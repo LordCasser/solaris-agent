@@ -50,6 +50,7 @@ pub(super) fn authorize_preview(
         .ok_or_else(corrupt)?;
     let model = text(request, "model")?;
     material.authorize_model(model)?;
+    crate::core::model::skill_text::authorize_saved_skills(session, request)?;
     let index = timeline::checked_timeline(physical);
     let selected = request_material(
         session, physical, order, commit_seq, reference, &index, material,

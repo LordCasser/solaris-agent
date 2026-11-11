@@ -35,6 +35,7 @@ F11 响应 blocks 写侧由 `attempt.rs` 在协议边界验证，并随原 succe
 |---|---|
 | [`request.rs`](request.rs) | `Sampling` 采样身份、`Attribution`/`Purpose` 执行归属与 `build_request`：解析采样上限并冻结 request 记录（含归属三字段、可选工具 schema 和四值 contextBudget）、生成唯一引用；`reestimate_budget` 仅对新 replacement 保原 W/O/H 重估实际 payload E，无 basis 时不补。 |
 | [`selection.rs`](selection.rs) | `selector_of`/`apply` 把输入已固定的 `selection` 换成采样身份与消息面（目录模型条目、输出额度、`main`/`generate` 预设前缀），`selected_tools`/`narrow` 固定普通工具面，`skill_sources`/`attach_sources` 给出 `skill:<id>` 来源；旧输入保持调用方绑定，损坏形状 `corrupt-session`。 |
+| [`skill_text.rs`](skill_text.rs) | 发送前和读取冻结请求时，按当前 `read` 检查已选 `skill:<id>`；`outbound` 把快照正文附到协议消息副本，不回写冻结 request，也不进入上下文估算。 |
 | [`attempt.rs`](attempt.rs) | `run_attempt` 单次发送、usage/result 观测、delta 在实际协议消费点折入观测句柄并在释放观测锁后触发非阻塞本地唤醒、canonical 有序 blocks 校验、`pending_attempt` 派发前登记、`succeeded_attempt` 完整 clone 正文 blocks 与失败/停止记录构造；计量由 Session 原提交批冻结合并。 |
 | [`observation.rs`](observation.rs) | 单 attempt 五字段覆盖、逐字段最终确认集合、短锁句柄、dispatch drop 守卫、delta 折叠（缺 blockIndex 只合并连续同 kind 块、显式续写最后一块、非法已知字段 invalid-stream、sealed/discarded 忽略迟到）、预览块与末 chunk 载荷、丢弃/保留标志与 `bind_preview` 本地唤醒；单元测试覆盖省略/未知、非法值原子拒绝、真实 Journal 拒写、冻结后迟到事件、编号隔离及合并规则/迟到流不可复活。 |
 

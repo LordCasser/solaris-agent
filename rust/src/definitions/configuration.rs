@@ -13,7 +13,8 @@
 //!   `values`。
 //!
 //! 本模块是纯声明层:不读文件、不查模型授权、不接触 session 状态。目录扫描
-//! (skills)与输入接纳时的选择冻结不在这里。
+//! 在 session 初始化,输入接纳时的选择冻结在 session。这里只记下目录与
+//! `ids` 是否省略。
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -263,8 +264,9 @@ fn instructions(value: &Value) -> Result<Map<String, Value>> {
 
 /// knowledge 只公开可选 ID 数组;目录是宿主私有。
 ///
-/// 这些 ID 是否存在是 session 初始化的目录扫描(D4),不在这里检查;省略 `ids`
-/// 冻结一个空的公开目录,而不是去发现文件树。
+/// 这些 ID 是否存在由新 session 初始化时的一次目录扫描决定,不在这里检查。
+/// 省略 `ids` 先冻结空的公开目录,扫描再用实际发现的 id 替换 session 记录里
+/// 的那一份;指定的列表原样留下,不在声明期扩入未声明文件。
 fn knowledge(value: &Value) -> Result<(Vec<String>, Vec<String>)> {
     let declared = object(value)?;
     if !declared
@@ -557,6 +559,62 @@ pub(crate) fn capture_instruction_presets(declaration: Option<&Value>) -> Instru
         }
     }
     InstructionPresets(captured)
+}
+
+/// 声明期留下的 skills 目录。`ids == None` 表示省略,初始化时打开发现到的全部 id。
+///
+/// 公开快照与 Debug 都不带目录。再次冻结已经去掉目录的快照时,调用方保留
+/// 第一次捕获的值,不把这份记录清掉。
+#[derive(Clone, Default)]
+pub struct KnowledgeCapture {
+    pub directory: Option<String>,
+    pub ids: Option<Vec<String>>,
+}
+
+impl std::fmt::Debug for KnowledgeCapture {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("KnowledgeCapture")
+    }
+}
+
+/// 从原始声明取出目录,以及 `ids` 是省略还是一份列表。不读目录。
+pub(crate) fn capture_knowledge(declaration: Option<&Value>) -> KnowledgeCapture {
+    let Some(declared) = declaration.and_then(Value::as_object) else {
+        return KnowledgeCapture::default();
+    };
+    let Some(knowledge) = declared.get("knowledge").and_then(Value::as_object) else {
+        return KnowledgeCapture::default();
+    };
+    let Some(directory) = knowledge
+        .get("directory")
+        .and_then(Value::as_str)
+        .filter(|directory| !directory.is_empty())
+    else {
+        return KnowledgeCapture::default();
+    };
+    let ids = match knowledge.get("ids") {
+        None => None,
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        ),
+        Some(_) => None,
+    };
+    KnowledgeCapture {
+        directory: Some(directory.to_owned()),
+        ids,
+    }
+}
+
+/// 只在这份声明仍带着目录时覆盖。已冻结快照没有目录,第二次装配必须留住首次捕获。
+pub(crate) fn adopt_knowledge(slot: &mut KnowledgeCapture, declaration: Option<&Value>) {
+    let captured = capture_knowledge(declaration);
+    if captured.directory.is_some() {
+        *slot = captured;
+    }
 }
 
 /// 用一份部分选择覆盖创建快照的宿主默认。

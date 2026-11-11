@@ -8,6 +8,9 @@
 
 **文件**
 
+- `skills.rs`：D4 skills 目录发现与私有快照（5 项，镜像 `python/tests/test_skills.py`）。新 session 只扫描一次；公开视图、journal 与观察都不含正文或目录；发送时才把选中正文附到协议副本。`open`/`recover`/`rebind` 在目录被移走后仍用原快照。未选中的 skill 不要求 `read`；选中项在接纳时按当前 `read` 拒绝则零写入。
+- `output_stream_limits.rs`：默认 Chat Completions 经真实 `AgentServer` 验证语义正文与传输流双上限（分帧大流、300KB 与精确 1 MiB 正文、语义/传输超限及 usage 保留、`streamByteLimit`、单帧 1 MiB、推理与工具参数共享额度、wire 名匹配、非法声明 `invalid-model`）。公式本身在 `llm/chat_completions.rs` 的单元测试。
+
 - `correction_response_workflow.rs`、`correction_response_child.rs`：各6项真实调查／子对话缺end纠正；本次实际采用ref和完整有序blocks进入原assistant＋runtime反馈批，canonical先批／原index／可信owner、下一冻结payload与物理单份表示、350000 UTF-8 bytes单artifact、cold零采样及采用前取消／关闭／资格撤销。workflow包含loop原轮和默认本地HTTP wire／E；child覆盖interactive与qualified workflow父链。父代两链＋delegation／workflow_delegation31项、独立12项通过，已接受组合链；采用后停止窗口为最终qualification／state锁静态论证，新目标未重复length与全部既有adapter矩阵。
 
 - `main_plain_response.rs`：10项真实public主普通回答，actual adopted ref与完整有序blocks经原完成门进入同批assistant/turn；Unicode／空块／provider伪ref、450000 UTF-8 bytes正文三轮单artifact、下一冻结payload与默认本地HTTP wire/E、cold零采样/凭证、原两批queue promotion、steer推迟、nonplain隔离、真实cancel/close及replacement ref。两个旧终态／真实压缩cap夹具同步后，父代interactive19＋compaction13＋main10共42项全过，独立main10＋terminal codec9通过，已验收此生产链。

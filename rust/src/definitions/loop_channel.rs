@@ -54,6 +54,8 @@ pub struct LoopChannel {
     /// 装配时冻结成 `{options, values}` 快照(`None` 保持 `None`),随后写进
     /// session 初始化记录;私有指令正文与目录不留在快照里。
     pub configuration: Option<Value>,
+    /// 声明期捕获的 skills 目录与 `ids` 是否省略。公开快照与 Debug 都不含目录。
+    pub knowledge: super::configuration::KnowledgeCapture,
 }
 
 impl LoopChannel {
@@ -92,6 +94,7 @@ impl LoopChannel {
             read_output: self.read_output.clone(),
             delegation: self.delegation.clone(),
             configuration: self.configuration.clone(),
+            knowledge: self.knowledge.clone(),
         }
     }
 }
@@ -140,6 +143,7 @@ pub fn define_loop_channel(mut channel: LoopChannel) -> Result<LoopChannel> {
         return Err(Error::new("invalid-limits", 400));
     }
     let declaration = channel.configuration.take();
+    super::configuration::adopt_knowledge(&mut channel.knowledge, declaration.as_ref());
     channel.configuration =
         super::configuration::freeze_surface(&super::Channel::Loop(channel.clone()), declaration)?;
     Ok(channel)
@@ -178,6 +182,7 @@ mod tests {
     fn channel(configurations: Vec<WorkflowConfiguration>) -> LoopChannel {
         LoopChannel {
             configuration: None,
+            knowledge: Default::default(),
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 3_600_000,
@@ -203,6 +208,7 @@ mod tests {
         let good = channel(vec![configuration("probe")]);
         assert_eq!(
             error(LoopChannel {
+                knowledge: Default::default(),
                 configuration: None,
                 interval_ms: 0,
                 ..good.clone()
@@ -211,6 +217,7 @@ mod tests {
         );
         assert_eq!(
             error(LoopChannel {
+                knowledge: Default::default(),
                 configuration: None,
                 interval_ms: SAFE + 1,
                 ..good
@@ -226,6 +233,7 @@ mod tests {
         assert_eq!(error(channel(Vec::new())), "invalid-channel");
         assert_eq!(
             error(LoopChannel {
+                knowledge: Default::default(),
                 configuration: None,
                 version: String::new(),
                 ..channel(vec![configuration("probe")])
@@ -234,6 +242,7 @@ mod tests {
         );
         assert_eq!(
             error(LoopChannel {
+                knowledge: Default::default(),
                 configuration: None,
                 name: "-tick".into(),
                 ..channel(vec![configuration("probe")])
@@ -263,6 +272,7 @@ mod tests {
         let good = channel(vec![configuration("probe")]);
         assert_eq!(
             error(LoopChannel {
+                knowledge: Default::default(),
                 configuration: None,
                 timeout_ms: Some(0),
                 ..good.clone()
@@ -271,6 +281,7 @@ mod tests {
         );
         assert_eq!(
             error(LoopChannel {
+                knowledge: Default::default(),
                 configuration: None,
                 max_model_calls: Some(0),
                 ..good.clone()
@@ -279,6 +290,7 @@ mod tests {
         );
         assert_eq!(
             error(LoopChannel {
+                knowledge: Default::default(),
                 configuration: None,
                 max_tool_calls: Some(0),
                 ..good
@@ -292,6 +304,7 @@ mod tests {
         let read_output: ValidateOutput =
             Arc::new(|output: &Value, _state: &Value| Ok(output.clone()));
         let defined = define_loop_channel(LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             timeout_ms: Some(120_000),
             max_model_calls: Some(3),
@@ -340,6 +353,7 @@ mod tests {
 
         // 上限非法:与 workflow 同码 `invalid-delegation`。
         let bad_bounds = LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             delegation: Some(Delegation {
                 max_children: 0,
@@ -353,6 +367,7 @@ mod tests {
         );
         // 目标缺 `end` schema 与名字非法同样是 `invalid-delegation`(同一份规则)。
         let no_end = LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             delegation: Some(Delegation {
                 targets: vec![WorkflowConfiguration {
@@ -368,6 +383,7 @@ mod tests {
             "invalid-delegation"
         );
         let bad_name = LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             delegation: Some(Delegation {
                 max_children: 1,
@@ -383,6 +399,7 @@ mod tests {
 
         // 合法声明被保存,`as_workflow` 投影带着同一份声明。
         let defined = define_loop_channel(LoopChannel {
+            knowledge: Default::default(),
             configuration: None,
             delegation: Some(Delegation {
                 max_generation: 2,

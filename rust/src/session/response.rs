@@ -45,6 +45,9 @@ impl Session {
         let index = timeline::checked_timeline(&physical);
         self.authorize_metadata_read(&owner)?;
         let response = response_view(&physical, seq, request_ref)?;
+        if let Some(request) = physical.get(&format!("request:{request_ref}")) {
+            crate::core::model::skill_text::authorize_saved_skills(self, request)?;
+        }
         let model = response["model"].as_str().ok_or_else(corrupt)?;
         let mut material = MaterialRead::new(self, &owner, &physical);
         material.authorize_model(model)?;

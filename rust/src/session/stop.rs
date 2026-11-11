@@ -392,6 +392,18 @@ impl Session {
             require_capacity(&state, self.channel(), &changes, 0)?;
             // 打断事务里的新输入同样是新接纳:选择与停止决定、输入记录同批提交。
             super::selection::stamp_admitted(&state, &mut changes, &mut admitted.record)?;
+            let seq = state.journal.seq();
+            if super::selection::skill_read_needed(&admitted.record)? {
+                drop(state);
+                super::selection::authorize_selected(self, &admitted.record)?;
+                state = self.lock();
+                if let Some(existing) = state.submissions.get(request_id).cloned() {
+                    drop(state);
+                    self.check("read")?;
+                    return Ok(existing);
+                }
+                super::selection::skill_read_current(self, &state, seq)?;
+            }
             let stopped_submission = apply_stop(&mut state, &changes, &discarded)?;
             let submission = Arc::new(Submission::new(request_id.to_owned()));
             state

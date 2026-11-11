@@ -363,26 +363,69 @@ fn admit(session: &Arc<Session>, original: &Value, at: &str) {
         state.rearm();
         return;
     }
-    let outcome = outcome.and_then(|(mut changes, mut record)| {
+    let prepared = outcome.and_then(|(mut changes, mut record)| {
         // 每轮都是新输入:在最终提交锁内、initial 回调返回之后取当时的选择,
         // 与本轮 input 同批提交;固定时间锚点不受影响。
         super::selection::stamp_admitted(&state, &mut changes, &mut record)?;
-        let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
-        state.append_raw(&changes)?;
-        state.apply(&changes);
-        let submission = Arc::new(Submission::new(request_id.clone()));
-        state
-            .submissions
-            .insert(request_id.clone(), Arc::clone(&submission));
-        state.active = Some(request_id.clone());
-        // start 只登记并 spawn,不取 session 锁也不 await。任务登记不能落在
-        // 解锁后,否则先拿到锁的 cancel/close 会漏等这条已接纳轮。
-        start(session, &submission, &request_id);
-        Ok(())
+        Ok((changes, record))
     });
+    let outcome = match prepared {
+        Ok((changes, record)) => {
+            let seq = state.journal.seq();
+            match super::selection::skill_read_needed(&record) {
+                Ok(true) => {
+                    drop(state);
+                    let authorized = super::selection::authorize_selected(session, &record);
+                    state = session.lock();
+                    match authorized.and_then(|()| {
+                        super::selection::skill_read_current(session, &state, seq)
+                    }) {
+                        Ok(()) => {
+                            commit_round(session, &mut state, original, at, changes, &record)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Ok(false) => commit_round(session, &mut state, original, at, changes, &record),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    };
     if let Err(error) = outcome {
-        block(&mut state, &error.code);
+        if waiting_for(session, &state, original) {
+            block(&mut state, &error.code);
+        }
     }
+}
+
+fn commit_round(
+    session: &Arc<Session>,
+    state: &mut SessionState,
+    original: &Value,
+    at: &str,
+    changes: Vec<Value>,
+    record: &Value,
+) -> Result<()> {
+    if !waiting_for(session, state, original) {
+        return Ok(());
+    }
+    if !expired(Some(at)) {
+        state.rearm();
+        return Ok(());
+    }
+    let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
+    state.append_raw(&changes)?;
+    state.apply(&changes);
+    let submission = Arc::new(Submission::new(request_id.clone()));
+    state
+        .submissions
+        .insert(request_id.clone(), Arc::clone(&submission));
+    state.active = Some(request_id.clone());
+    // start 只登记并 spawn,不取 session 锁也不 await。任务登记不能落在
+    // 解锁后,否则先拿到锁的 cancel/close 会漏等这条已接纳轮。
+    start(session, &submission, &request_id);
+    Ok(())
 }
 
 fn waiting_for(session: &Session, state: &SessionState, original: &Value) -> bool {

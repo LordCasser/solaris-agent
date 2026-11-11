@@ -60,6 +60,7 @@ impl Protocol for Held {
 }
 fn channel(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),
@@ -205,6 +206,7 @@ fn looping(advance: Advance) -> Channel {
         unreachable!()
     };
     define_loop_channel(LoopChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: flow.name,
         version: flow.version,

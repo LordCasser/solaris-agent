@@ -277,6 +277,7 @@ fn scout_advance() -> Advance {
 
 fn declared_channel(delegation: Option<Delegation>) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),

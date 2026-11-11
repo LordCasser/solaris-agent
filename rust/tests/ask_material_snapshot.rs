@@ -283,6 +283,7 @@ impl Fixture {
                 })
             });
             WorkflowChannel {
+                knowledge: Default::default(),
                 configuration: None,
                 name: "probe".into(),
                 version: "1".into(),

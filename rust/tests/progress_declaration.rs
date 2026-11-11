@@ -20,6 +20,7 @@ impl Protocol for NoModel {
 
 fn channels(progress: Option<Progress>) -> Vec<Channel> {
     let workflow = WorkflowChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
         version: "1".into(),
@@ -40,6 +41,7 @@ fn channels(progress: Option<Progress>) -> Vec<Channel> {
         delegation: None,
     };
     let looped = LoopChannel {
+        knowledge: Default::default(),
         configuration: None,
         name: "loop".into(),
         version: "1".into(),
