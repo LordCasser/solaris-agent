@@ -2,11 +2,14 @@
 //!
 //! availableHash 在装配期对每个 channel 算一次,输入集是该 channel 声明冻结面
 //! 中**实际执行与恢复** session 的部分——kind、声明指令、解析后的目录模型身份
-//! (provider id + 目录条目)、排序去重后的**声明**工具名、采样声明(输出 token
+//! (provider id + 目录条目)、**声明**工具名的三态、采样声明(输出 token
 //! 上限)、影响恢复的上限子集(`maxModelCalls`/`maxToolCalls`:恢复续行的轮次与
 //! 调查按原事实对新部署的上限重查)、每个 workflow/loop 命名配置的同形声明、
 //! 委派目标与 loop 间隔。工具名取部署声明:interactive 是 `channel.tools`,
-//! 配置与委派目标是各自的 `tools`(省略贡献空集);不取解析后的可调用面,
+//! 配置与委派目标是各自的 `tools`,后者保留三种状态——省略(`null`,继承可
+//! 继承面)、显式空集合(`[]`,没有用户工具)与排序去重的名单。省略与显式空是
+//! 两种部署声明,哈希必须分开;interactive 的省略仍由 channel 自身归一为"没有
+//! 用户工具",不进入这三态。两种入口都不取解析后的可调用面,
 //! 因此 MCP 刷新不能移动该标识。generation 与 loop 没有 channel 级用户工具。其余一切不入
 //! 哈希:provider 的传输声明(baseUrl/auth)、凭证、回调、其他 channel 的声明
 //! 面,以及公开配置面 `configuration`——后者是创建时冻结给调用方做选择的公开
@@ -43,7 +46,9 @@ pub(crate) fn descriptor(binding: &Binding) -> Value {
                 "model": model_identity(&binding.provider, &binding.model_entry),
                 "sampling": sampling(channel.max_output_tokens),
                 "limits": recovery_limits(None, channel.max_tool_calls),
-                "tools": sorted_declared_tools(channel.tools.as_deref().unwrap_or(&[])),
+                // interactive 的省略由 channel 自身归一为"没有用户工具",
+                // 不进入 conversation 的声明三态。
+                "tools": declared_tools(Some(channel.tools.as_deref().unwrap_or(&[]))),
             });
             if let Some(delegation) = &binding.delegation {
                 descriptor["delegation"] = delegation_descriptor(delegation);
@@ -118,16 +123,17 @@ fn recovery_limits(max_model_calls: Option<u64>, max_tool_calls: Option<u64>) ->
 
 /// 一个 workflow/loop 命名配置的执行相关声明。
 ///
-/// 工具名与 interactive 的 `channel.tools` 同一口径:声明名单,排序去重。
+/// 工具名与 interactive 的 `channel.tools` 同一口径:取声明本身,排序去重,
+/// 并把 conversation 声明的三态带进描述符。
 ///
-/// 省略的 `tools` 贡献空集,与显式空集合相同:继承面随注册面变化,不移动
-/// 部署标识。
+/// 省略表示继承可继承面,与显式空集合("没有用户工具")是两种部署声明,因此
+/// `null` 与 `[]` 不共享哈希;注册面刷新只换解析面,三种声明都不移动部署标识。
 fn configuration(configuration: &WorkflowConfiguration) -> Value {
     let mut descriptor = json!({
         "instructions": configuration.instructions,
         "model": configuration.model,
         "sampling": sampling(configuration.max_output_tokens),
-        "tools": sorted_declared_tools(configuration.tools.as_deref().unwrap_or(&[])),
+        "tools": declared_tools(configuration.tools.as_deref()),
     });
     if let Some(end) = &configuration.end {
         descriptor["end"] = end.clone();
@@ -135,8 +141,14 @@ fn configuration(configuration: &WorkflowConfiguration) -> Value {
     descriptor
 }
 
-/// 声明工具名:排序、去重。部署标识取这份名单,不取可调用面。
-fn sorted_declared_tools(tools: &[String]) -> Value {
+/// conversation 的声明工具名:省略 `null`、显式空集合 `[]`、名单排序去重。
+///
+/// 部署标识取这份声明,不取可调用面:省略继承的名单随注册面变化,而声明本身
+/// (`None`)不移动哈希;显式空集合与显式名单同样只按声明比较。
+fn declared_tools(tools: Option<&[String]>) -> Value {
+    let Some(tools) = tools else {
+        return Value::Null;
+    };
     let mut names: Vec<&str> = tools.iter().map(String::as_str).collect();
     names.sort_unstable();
     names.dedup();
@@ -157,7 +169,8 @@ fn configurations(resolved: &[crate::session::ResolvedConfiguration]) -> Value {
     json!(configurations)
 }
 
-/// 委派目标的已解析对话与递归上限:各 target 与命名配置同形。
+/// 委派目标的已解析对话与递归上限:各 target 与命名配置同形,
+/// 因此 target 的 `tools` 声明同样保留省略/显式空/名单三态。
 fn delegation_descriptor(delegation: &crate::session::DelegationBinding) -> Value {
     let targets: BTreeMap<&str, Value> = delegation
         .targets
@@ -379,6 +392,58 @@ mod tests {
         assert_eq!(hash(&binding(Channel::Interactive(reversed))), base);
         assert_eq!(hash(&binding(Channel::Interactive(duplicated))), base);
         assert_ne!(hash(&binding(Channel::Interactive(narrowed))), base);
+    }
+
+    #[test]
+    fn a_conversation_declaration_keeps_omitted_empty_and_named_apart() {
+        let face = |configuration: WorkflowConfiguration| crate::session::ResolvedConfiguration {
+            configuration,
+            provider: provider(),
+            model_entry: provider()["models"][0].clone(),
+            tools: Vec::new(),
+        };
+        let mut bound = binding(workflow_channel("flow"));
+        bound.configurations = vec![face(configuration("main"))];
+        assert_eq!(descriptor(&bound)["configurations"]["main"]["tools"], Value::Null);
+        let omitted = hash(&bound);
+
+        // 显式空集合与省略是不同的部署声明,即使解析面都是"没有用户工具"。
+        bound.configurations = vec![face(WorkflowConfiguration {
+            tools: Some(Vec::new()),
+            ..configuration("main")
+        })];
+        assert_eq!(
+            descriptor(&bound)["configurations"]["main"]["tools"],
+            json!([])
+        );
+        let empty = hash(&bound);
+
+        bound.configurations = vec![face(WorkflowConfiguration {
+            tools: Some(vec!["beta".into(), "alpha".into(), "beta".into()]),
+            ..configuration("main")
+        })];
+        assert_eq!(
+            descriptor(&bound)["configurations"]["main"]["tools"],
+            json!(["alpha", "beta"])
+        );
+        let named = hash(&bound);
+
+        assert_ne!(omitted, empty);
+        assert_ne!(omitted, named);
+        assert_ne!(empty, named);
+        // 声明不变时解析面不参与:换掉可调用面不移动名单声明的哈希。
+        bound.configurations[0].tools = vec![tool("resolved-only")];
+        assert_eq!(hash(&bound), named);
+
+        // interactive 的省略由 channel 自身归一为"没有用户工具",不进入三态。
+        let interactive = binding(Channel::Interactive(InteractiveChannel {
+            name: "chat".into(),
+            version: "1".into(),
+            model: "prov/text".into(),
+            instructions: "Chat.".into(),
+            ..Default::default()
+        }));
+        assert_eq!(descriptor(&interactive)["tools"], json!([]));
     }
 
     #[test]

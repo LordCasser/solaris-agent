@@ -3,9 +3,10 @@
 //! `channel.tools` 是 interactive channel 的用户工具上限;workflow/loop 的命名
 //! 配置与委派目标省略 `tools` 时继承可继承面(workflow/loop 是整个注册面,
 //! interactive 目标以 channel 已解析工具为上限),`[]` 表示没有用户工具,显式
-//! 名单与该面求交。未注册名在装配期 `invalid-channel`;实现标识只取声明名。
-//! 刷新路径不是公开入口,注册面增删的跟随由 `server/agent_server.rs` 的单元
-//! 测试覆盖,这里只经装配与真实请求观察解析面。
+//! 名单与该面求交。未注册名在装配期 `invalid-channel`;实现标识只取声明名,
+//! 并保留省略/显式空集合/名单三态。刷新路径不是公开入口,注册面增删的跟随
+//! 由 `server/agent_server.rs` 的单元测试覆盖,这里只经装配与真实请求观察
+//! 解析面。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -603,14 +604,36 @@ async fn available_hash(
 }
 
 #[tokio::test]
-async fn the_implementation_hash_reads_declared_names_not_the_resolved_face() {
+async fn the_implementation_hash_keeps_the_three_declaration_states() {
+    // 同一注册面:省略"继承可继承面"、显式 `[]`"没有用户工具"与显式名单
+    // 是三种部署声明,互不共享哈希。
     let inherited = available_hash(
         workflow(configuration("main", INVESTIGATE, None), None),
         &["alpha", "beta"],
         "flow",
     )
     .await;
-    // 注册面换成另一组名字:省略声明仍贡献空集,哈希不移动。
+    let empty = available_hash(
+        workflow(
+            configuration("main", INVESTIGATE, Some(Vec::new())),
+            None,
+        ),
+        &["alpha", "beta"],
+        "flow",
+    )
+    .await;
+    let named = available_hash(
+        workflow(configuration("main", INVESTIGATE, names(&["beta"])), None),
+        &["alpha", "beta"],
+        "flow",
+    )
+    .await;
+    assert_ne!(inherited, empty);
+    assert_ne!(inherited, named);
+    assert_ne!(empty, named);
+
+    // 声明不变时注册面增/减只换解析面:省略仍继承、`[]` 仍无用户工具、
+    // 名单仍只声明 beta,三者各自保持自己的哈希。
     assert_eq!(
         available_hash(
             workflow(configuration("main", INVESTIGATE, None), None),
@@ -620,7 +643,15 @@ async fn the_implementation_hash_reads_declared_names_not_the_resolved_face() {
         .await,
         inherited
     );
-    // 显式空集合与省略同样没有声明名。
+    assert_eq!(
+        available_hash(
+            workflow(configuration("main", INVESTIGATE, None), None),
+            &["beta"],
+            "flow",
+        )
+        .await,
+        inherited
+    );
     assert_eq!(
         available_hash(
             workflow(
@@ -631,17 +662,64 @@ async fn the_implementation_hash_reads_declared_names_not_the_resolved_face() {
             "flow",
         )
         .await,
-        inherited
+        empty
     );
-    // 显式名单进入哈希。
-    assert_ne!(
+    assert_eq!(
+        available_hash(
+            workflow(
+                configuration("main", INVESTIGATE, Some(Vec::new())),
+                None,
+            ),
+            &["alpha", "beta", "gamma"],
+            "flow",
+        )
+        .await,
+        empty
+    );
+    assert_eq!(
+        available_hash(
+            workflow(configuration("main", INVESTIGATE, names(&["beta"])), None),
+            &["beta", "gamma"],
+            "flow",
+        )
+        .await,
+        named
+    );
+    assert_eq!(
         available_hash(
             workflow(configuration("main", INVESTIGATE, names(&["beta"])), None),
             &["alpha", "beta"],
             "flow",
         )
         .await,
+        named
+    );
+}
+
+#[tokio::test]
+async fn a_delegation_target_keeps_the_three_declaration_states_in_the_hash() {
+    // 委派目标与命名配置同形:继承的 target 不因注册面变化移动哈希,
+    // 显式空集合与显式名单各自保持自己的声明。
+    let parent = || Some(vec!["alpha".into(), "beta".into()]);
+    let target = |tools| interactive(parent(), configuration("helper", CHILD, tools));
+    let inherited = available_hash(target(None), &["alpha", "beta"], "chat").await;
+    let empty = available_hash(target(Some(Vec::new())), &["alpha", "beta"], "chat").await;
+    let named = available_hash(target(names(&["beta"])), &["alpha", "beta"], "chat").await;
+    assert_ne!(inherited, empty);
+    assert_ne!(inherited, named);
+    assert_ne!(empty, named);
+    // 注册面加一个名字:继承的 target 仍继承当前 channel 面,哈希不动。
+    assert_eq!(
+        available_hash(target(None), &["alpha", "beta", "gamma"], "chat").await,
         inherited
+    );
+    assert_eq!(
+        available_hash(target(Some(Vec::new())), &["alpha", "beta", "gamma"], "chat").await,
+        empty
+    );
+    assert_eq!(
+        available_hash(target(names(&["beta"])), &["alpha", "beta", "gamma"], "chat").await,
+        named
     );
 }
 

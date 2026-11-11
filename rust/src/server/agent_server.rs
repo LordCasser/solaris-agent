@@ -1435,6 +1435,13 @@ mod tests {
         let inherited = refreshed_binding(&binding, &registry(&["alpha", "beta"]));
         assert_eq!(names(&inherited.configurations[0].tools), ["alpha", "beta"]);
         assert_eq!(inherited.available_hash, binding.available_hash);
+        // 刷新只换解析面:省略的声明仍是省略(`null`),不因继承到名字而变成名单。
+        assert!(inherited.configurations[0].configuration.tools.is_none());
+        assert_eq!(
+            crate::server::implementation::descriptor(&inherited)["configurations"]["main"]
+                ["tools"],
+            Value::Null
+        );
 
         // 注册面缩小:继承位置直接跟随,不拒绝刷新;声明仍是省略。
         let narrowed = refreshed_binding(&inherited, &registry(&["gamma"]));
@@ -1442,10 +1449,21 @@ mod tests {
         assert!(narrowed.configurations[0].configuration.tools.is_none());
         assert_eq!(narrowed.available_hash, binding.available_hash);
 
-        // 显式空集合不继承新增名字。
+        // 显式空集合不继承新增名字:声明与哈希都按 `[]` 保持,不与省略合并。
         let disabled = workflow(&configuration("main", Some(Vec::new())), None);
         let refreshed = refreshed_binding(&disabled, &registry(&["alpha", "beta"]));
         assert!(refreshed.configurations[0].tools.is_empty());
+        assert_eq!(
+            refreshed.configurations[0].configuration.tools,
+            Some(Vec::new())
+        );
+        assert_eq!(
+            crate::server::implementation::descriptor(&refreshed)["configurations"]["main"]
+                ["tools"],
+            json!([])
+        );
+        assert_eq!(refreshed.available_hash, disabled.available_hash);
+        assert_ne!(disabled.available_hash, binding.available_hash);
     }
 
     #[test]
@@ -1456,6 +1474,11 @@ mod tests {
 
         let refreshed = refreshed_binding(&binding, &registry(&["beta"]));
         assert_eq!(names(&refreshed.configurations[0].tools), ["beta"]);
+        // 声明的名单不随求交结果回写:仍是原声明,哈希因此不动。
+        assert_eq!(
+            refreshed.configurations[0].configuration.tools,
+            Some(vec!["alpha".into(), "beta".into()])
+        );
         // 目标声明的 alpha/gamma 都已不在注册面:两者直接退出,刷新不拒绝。
         assert!(
             refreshed.delegation.as_ref().unwrap().targets[0]
