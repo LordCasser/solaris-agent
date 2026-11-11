@@ -5,9 +5,12 @@ channel's declared deployment that execute and recover the sessions bound to
 it — its instructions, the resolved catalog model identity, the declared
 user-tool names, the declared limits and sampling, each workflow/loop
 configuration, the delegation targets and the loop interval. Tool names are
-that declaration (sorted, de-duplicated; an omitted conversation `tools`
-contributes none), never the resolved face:
-an MCP refresh replaces the resolved face and must not move this hash, so an
+that declaration (sorted, de-duplicated), never the resolved face. A
+conversation `tools` declaration keeps its three states in the descriptor:
+`null` when omitted (inherit the ceiling), `[]` when explicitly empty, and
+the sorted names when listed. Omitting `tools` and declaring `[]` are
+different deployment statements, so they must not share a hash. An MCP
+refresh replaces the resolved face and must not move this hash, so an
 existing session is not implementation-drift merely because a server listed
 or dropped a tool. Everything else (serve-side transport declarations of
 providers, other channels' surfaces, credential values, callbacks) stays out,
@@ -42,17 +45,18 @@ def _limits(limits) -> dict:
     return {name: limits[name] for name in _RECOVERY_LIMITS if name in limits}
 
 
-def _declared_tools(names) -> list:
-    """Declared tool names, sorted and de-duplicated.
+def _declared_tools(names):
+    """Declared tool names, sorted and de-duplicated; `None` stays `None`.
 
     The deployment identity is the declaration. The resolved face (inherited
     or intersected with the current registry) is a runtime binding and is
-    not read here. An omitted conversation declaration (`None`) contributes
-    no names, the same as an explicit empty list: inheriting a larger
-    registry must not move this hash.
+    not read here. An omitted conversation declaration (`None`) means
+    "inherit the ceiling" and is a different statement from an explicit
+    `[]` ("no user tools"), so the descriptor keeps `null` apart from an
+    empty list. A registry refresh cannot change either.
     """
     if names is None:
-        return []
+        return None
     return sorted(set(names))
 
 
@@ -84,8 +88,10 @@ def implementation_descriptor(channel, provider, entry, tools, configurations,
     `tools` is the resolved `ToolDefinition` face assembly still passes in;
     it is not part of the identity. Interactive tool names come from
     `channel.tools`; workflow/loop configuration and delegation-target names
-    come from each configuration's declared `tools`. Generation and loop
-    channels carry no user tools at channel level.
+    come from each configuration's declared `tools`, which keeps its
+    declared state: `None` (omitted, inherit), `[]` (explicitly empty) or
+    the sorted names. Generation and loop channels carry no user tools at
+    channel level.
     """
     del tools
     if channel.kind in ("generation", "interactive"):

@@ -15,13 +15,16 @@ from pathlib import Path
 from uuid import uuid4
 
 from solaris_agent import (ServiceError, create_agent_server,
-                           define_interactive_channel, define_tool,
-                           define_workflow_channel)
+                           define_interactive_channel, define_mcp_tools,
+                           define_tool, define_workflow_channel)
 from solaris_agent.server.agent_server import _refreshed_binding
-from solaris_agent.server.implementation import implementation_descriptor
+from solaris_agent.server.implementation import (implementation_descriptor,
+                                                 implementation_hash)
 
 from .fakes import PRINCIPAL, PROVIDER
 from .test_delegation import Lane, RouterProtocol
+from .test_mcp_tools import (McpServer, _close_when_done,
+                             _install_memory_transport, _memory_factory)
 
 END_SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}},
               "required": ["answer"]}
@@ -213,7 +216,7 @@ class ToolDeclarationLayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(face, ["alpha", "beta"])
         described = implementation_descriptor(
             *self.server._bindings["flow"][:6])
-        self.assertEqual(described["configurations"]["main"]["tools"], [])
+        self.assertIsNone(described["configurations"]["main"]["tools"])
         await self.server.close()
         self.server = None
 
@@ -238,13 +241,104 @@ class ToolDeclarationLayerTests(unittest.IsolatedAsyncioTestCase):
         named = session.view()["implementation"]["availableHash"]
         self.assertNotEqual(named, inherited)
         disabled = self._workflow({"tools": []})
-        # 省略与显式空名单都没有声明名,哈希口径不因解析面分开。
+        # 省略与显式空名单是两种声明,哈希也不合并。
         empty_described = implementation_descriptor(
             disabled, None, None, [], {
                 "main": (disabled.execute["configurations"]["main"],
                          None, None, [])}, None)
         self.assertEqual(empty_described["configurations"]["main"]["tools"], [])
-        self.assertEqual(described["configurations"]["main"]["tools"], [])
+        self.assertNotEqual(implementation_hash(empty_described),
+                            implementation_hash(described))
+
+    async def test_hash_keeps_omitted_empty_and_named_apart(self):
+        # 同一注册面:省略继承 alpha/beta,显式 [] 无用户工具,
+        # 显式 [beta] 只声明 beta。三者是三种部署声明。
+        channel = self._workflow({})
+        session, _protocol = self._open_workflow(channel, "alpha", "beta")
+        inherited = session.view()["implementation"]["availableHash"]
+        await self.server.close()
+        self.server = None
+        disabled = self._workflow({"tools": []})
+        session, _protocol = self._open_workflow(disabled, "alpha", "beta")
+        empty = session.view()["implementation"]["availableHash"]
+        await self.server.close()
+        self.server = None
+        named = self._workflow({"tools": ["beta"]})
+        session, _protocol = self._open_workflow(named, "alpha", "beta")
+        chosen = session.view()["implementation"]["availableHash"]
+        self.assertNotEqual(inherited, empty)
+        self.assertNotEqual(inherited, chosen)
+        self.assertNotEqual(empty, chosen)
+
+    async def test_inherited_hash_survives_registry_refresh(self):
+        channel = self._workflow({})
+        session, _protocol = self._open_workflow(channel, "alpha", "beta")
+        inherited = session.view()["implementation"]["availableHash"]
+        binding = self.server._bindings["flow"]
+        self.assertEqual([tool.name for tool in binding[4]["main"][3]],
+                         ["alpha", "beta"])
+        added = _refreshed_binding(
+            binding, _registry(self._registered("beta", "gamma")))
+        dropped = _refreshed_binding(
+            binding, _registry(self._registered("alpha")))
+        # 刷新确实换了注册面,而继承声明仍是 None,哈希不动。
+        self.assertEqual([tool.name for tool in added[4]["main"][3]],
+                         ["beta", "gamma"])
+        self.assertEqual([tool.name for tool in dropped[4]["main"][3]],
+                         ["alpha"])
+        self.assertEqual(added[-1], inherited)
+        self.assertEqual(dropped[-1], inherited)
+        self.assertIsNone(implementation_descriptor(*added[:6])
+                          ["configurations"]["main"]["tools"])
+
+    async def test_explicit_declarations_keep_their_hash_across_refresh(self):
+        for declared, expected in (({"tools": []}, []),
+                                   ({"tools": ["beta"]}, ["beta"])):
+            channel = self._workflow(declared)
+            session, _protocol = self._open_workflow(
+                channel, "alpha", "beta")
+            available = session.view()["implementation"]["availableHash"]
+            refreshed = _refreshed_binding(
+                self.server._bindings["flow"],
+                _registry(self._registered("beta")))
+            self.assertEqual(refreshed[-1], available)
+            self.assertEqual([tool.name for tool in refreshed[4]["main"][3]],
+                             expected)
+            await self.server.close()
+            self.server = None
+
+    async def test_mcp_refresh_keeps_the_inherited_hash(self):
+        mcp_server = McpServer()
+        source = define_mcp_tools(command=["python", "-m", "mcp_demo"])
+        _install_memory_transport(self, _memory_factory(self, mcp_server))
+        await source.connect()
+        _close_when_done(self, source)
+        self.server = create_agent_server(
+            data_dir=self.data_dir, channels=[self._workflow({})],
+            providers=[PROVIDER], authorize=lambda _access: True,
+            resolve_credential=lambda _principal, _ref: "secret",
+            protocol=Script([]), registered_tools=self._registered("alpha"),
+            mcp_sources=[source])
+        session = self.server.create_session(
+            channel="flow", session_id=str(uuid4()), principal=PRINCIPAL)
+        inherited = session.view()["implementation"]["availableHash"]
+
+        def face(binding):
+            return [tool.name for tool in binding[4]["main"][3]]
+
+        self.assertEqual(face(self.server._bindings["flow"]),
+                         ["alpha", "mcp_greet"])
+        del mcp_server.tools["greet"]
+        mcp_server.tools["farewell"] = ("Say goodbye.", SCHEMA)
+        diff = await self.server.refresh_mcp_tools(source)
+        self.assertEqual(diff, {"added": ["mcp_farewell"],
+                                "removed": ["mcp_greet"]})
+        # 注册面换了,继承声明仍是 None:部署标识与恢复门都不移动。
+        self.assertEqual(face(self.server._bindings["flow"]),
+                         ["alpha", "mcp_farewell"])
+        implementation = session.view()["implementation"]
+        self.assertEqual(implementation["availableHash"], inherited)
+        self.assertTrue(implementation["compatible"])
 
     def _delegating(self, target_fields):
         target = {"model": "prov/text", "instructions": CHILD, "end": END_SCHEMA}
