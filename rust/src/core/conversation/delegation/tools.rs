@@ -26,8 +26,8 @@ const PASSTHROUGH: [&str; 5] = [
 
 /// 一次系统调用的执行结果。
 enum Handled {
-    /// 回执值、随回执同批提交的变更、落盘后要启动的 child 驱动任务。
-    Value(Value, Vec<Value>, Option<String>),
+    /// 回执、随回执同批提交的变更、落盘后要启动的 child 驱动任务。
+    Value(message::Receipt, Vec<Value>, Option<String>),
     /// 停止信号在等待中生效:不写回执,由停止批闭合未配对调用。
     Stopped,
 }
@@ -100,6 +100,7 @@ pub(crate) async fn run_tool(
             record,
             turn,
             Some(&prepared),
+            None,
             qualification,
         )?;
     }
@@ -124,7 +125,7 @@ pub(crate) async fn run_tool(
             return Ok(Flow::Continue);
         }
     };
-    let Handled::Value(value, staged, spawn) = handled else {
+    let Handled::Value(receipt, staged, spawn) = handled else {
         return Ok(Flow::Stopped);
     };
     receipts::succeed(
@@ -134,7 +135,8 @@ pub(crate) async fn run_tool(
         call,
         turn,
         &prepared,
-        &value,
+        &receipt.value,
+        receipt.sources.as_deref(),
         &staged,
         qualification,
     )?;
@@ -160,7 +162,14 @@ async fn handle(
             let created = child::create(session, record, target, prepared)?;
             let spawn =
                 (session.lock().child(&created.key).is_none()).then_some(created.key.clone());
-            Ok(Handled::Value(created.value, created.staged, spawn))
+            Ok(Handled::Value(
+                message::Receipt {
+                    value: created.value,
+                    sources: None,
+                },
+                created.staged,
+                spawn,
+            ))
         }
         "conversation_observe" => {
             let value = observe::run(
@@ -175,12 +184,22 @@ async fn handle(
             )
             .await?;
             Ok(match value {
-                Some(value) => Handled::Value(value, Vec::new(), None),
+                Some(value) => Handled::Value(
+                    message::Receipt {
+                        value,
+                        sources: None,
+                    },
+                    Vec::new(),
+                    None,
+                ),
                 None => Handled::Stopped,
             })
         }
         "conversation_cancel" => Ok(Handled::Value(
-            child::cancel(session, record, prepared, qualification)?,
+            message::Receipt {
+                value: child::cancel(session, record, prepared, qualification)?,
+                sources: None,
+            },
             Vec::new(),
             None,
         )),

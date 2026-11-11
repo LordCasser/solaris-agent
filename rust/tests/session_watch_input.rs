@@ -225,6 +225,7 @@ fn flow(
     progress: Option<Arc<dyn Fn(&Value) -> Result<Value, Error> + Send + Sync>>,
 ) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
@@ -244,6 +245,7 @@ fn flow(
 }
 fn loop_channel(advance: Advance) -> Channel {
     define_loop_channel(LoopChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "loop".into(),

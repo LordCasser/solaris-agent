@@ -18,9 +18,10 @@ mod workflow_channel;
 
 pub use channel::Channel;
 pub(crate) use channel::define_channel;
-pub use configuration::InstructionPresets;
+pub use configuration::{ConfigurationDeclaration, InstructionPresets};
 pub(crate) use configuration::{
-    EXPLICIT_KEY, SNAPSHOT_FIELD, accept_explicit, branch_explicit_id, project_values,
+    EXPLICIT_KEY, SNAPSHOT_FIELD, ToolFaces, accept_explicit, branch_explicit_id, freeze_surface,
+    project_values,
 };
 pub use delegation::{Delegation, define_delegation};
 pub use generation_channel::{GenerationChannel, ReadOutput, define_generation_channel};

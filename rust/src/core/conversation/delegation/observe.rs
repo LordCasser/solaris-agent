@@ -95,7 +95,7 @@ pub(crate) async fn run(
         return Err(Error::deadline());
     }
     // 只有实际挂起才持久接纳原调用；prepared 保留等待意图供冷恢复识别。
-    receipt::open_running(session, call, record, turn, Some(prepared), qualification)?;
+    receipt::open_running(session, call, record, turn, Some(prepared), None, qualification)?;
     match await_targets(session, submission, &entries, deadline).await? {
         Outcome::Completed => Ok(Some(receipt_value(session, &entries, "completed")?)),
         Outcome::Stopped => Ok(None),
@@ -164,6 +164,7 @@ async fn resume(
         turn,
         &prepared,
         &receipt_value(session, &entries, "completed")?,
+        None,
         &[],
         qualification,
     )?;

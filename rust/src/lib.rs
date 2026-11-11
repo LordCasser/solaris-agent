@@ -19,7 +19,9 @@ mod util;
 // 错误。Protocol/ModelStream 是服务入口的可注入协议参数;Session/Submission
 // 是入口的返回类型;Decision 是宿主授权回调的裁决;ReadOutput 是 channel
 // 声明的输出校验字段类型;Channel 是四种 channel 声明的统一值;
-// Parse/Execute/ToModel/Replay 是 define_tool 签名需要的回调与枚举。
+// Parse/Execute/ToModel/Replay 是 define_tool 签名需要的回调与枚举;
+// InstructionPresets/ConfigurationDeclaration 是 channel 声明里宿主侧捕获
+// 字段的类型(不提供第二套读取入口)。
 // McpToolSource/define_mcp_tools 是可选 MCP 来源的同步声明;feature 关闭时
 // 声明返回 unsupported-capability,不编译客户端。
 // Clock/use_clock 是持久时间戳、期限判断与 loop 唤醒共用的时间来源注入点:
@@ -28,11 +30,11 @@ pub use core::execution::WorkflowContext;
 #[cfg(feature = "mcp")]
 pub use core::tool::mcp::{client_from_running, set_require_mcp, set_stdio_transport};
 pub use definitions::{
-    Advance, Channel, Delegation, Execute, GenerationChannel, Initial, InstructionPresets,
-    InteractiveChannel, LoopChannel, McpToolSource, Parse, Progress, ReadOutput, Replay, ToModel,
-    ToolDefinition, ValidateOutput, WorkflowChannel, WorkflowConfiguration, define_delegation,
-    define_generation_channel, define_interactive_channel, define_loop_channel, define_mcp_tools,
-    define_tool, define_workflow_channel,
+    Advance, Channel, ConfigurationDeclaration, Delegation, Execute, GenerationChannel, Initial,
+    InstructionPresets, InteractiveChannel, LoopChannel, McpToolSource, Parse, Progress, ReadOutput,
+    Replay, ToModel, ToolDefinition, ValidateOutput, WorkflowChannel, WorkflowConfiguration,
+    define_delegation, define_generation_channel, define_interactive_channel, define_loop_channel,
+    define_mcp_tools, define_tool, define_workflow_channel,
 };
 pub use errors::Error;
 pub use llm::{ModelStream, Protocol};

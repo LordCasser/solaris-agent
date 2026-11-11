@@ -82,6 +82,11 @@ pub struct WorkflowChannel {
     /// 装配时冻结成 `{options, values}` 快照(`None` 保持 `None`),随后写进
     /// session 初始化记录;私有指令正文与目录不留在快照里。
     pub configuration: Option<Value>,
+    /// 公开配置面声明的原始副本;装配按有效工具面重建公开面时读取。
+    ///
+    /// 命名配置省略 `tools` 时它的继承面只有装配知道,声明期的快照因此没有
+    /// 那个 `tools` 选项;重建只能从声明开始,所以工厂在首次冻结前留一份。
+    pub configuration_declaration: super::configuration::ConfigurationDeclaration,
     /// 声明期捕获的 skills 目录与 `ids` 是否省略。公开快照与 Debug 都不含目录。
     pub knowledge: super::configuration::KnowledgeCapture,
 }
@@ -143,9 +148,13 @@ pub fn define_workflow_channel(mut channel: WorkflowChannel) -> Result<WorkflowC
     freeze_configurations(&channel.configurations)?;
     let declaration = channel.configuration.take();
     super::configuration::adopt_knowledge(&mut channel.knowledge, declaration.as_ref());
+    channel
+        .configuration_declaration
+        .adopt(declaration.as_ref());
     channel.configuration = super::configuration::freeze_surface(
         &super::Channel::Workflow(channel.clone()),
         declaration,
+        None,
     )?;
     Ok(channel)
 }
@@ -230,6 +239,7 @@ mod tests {
     fn channel(configurations: Vec<WorkflowConfiguration>) -> WorkflowChannel {
         WorkflowChannel {
             configuration: None,
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             name: "flow".into(),
             version: "1".into(),

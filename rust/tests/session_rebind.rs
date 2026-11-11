@@ -304,6 +304,7 @@ fn channels_declaring(tools: &[&str]) -> Vec<solaris_agent::Channel> {
         define_workflow_channel(WorkflowChannel {
             knowledge: Default::default(),
             configuration: None,
+            configuration_declaration: Default::default(),
             name: "flow".into(),
             version: "1".into(),
             configurations: vec![named_configuration("main", tools)],
@@ -321,6 +322,7 @@ fn channels_declaring(tools: &[&str]) -> Vec<solaris_agent::Channel> {
         define_loop_channel(LoopChannel {
             knowledge: Default::default(),
             configuration: None,
+            configuration_declaration: Default::default(),
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 3_600_000,
@@ -909,6 +911,7 @@ async fn rebind_only_interactive_other_kinds_unsupported() {
         define_workflow_channel(WorkflowChannel {
             knowledge: Default::default(),
             configuration: None,
+            configuration_declaration: Default::default(),
             name: "flow".into(),
             version: "1".into(),
             configurations: vec![configuration.clone()],
@@ -926,6 +929,7 @@ async fn rebind_only_interactive_other_kinds_unsupported() {
         define_loop_channel(LoopChannel {
             knowledge: Default::default(),
             configuration: None,
+            configuration_declaration: Default::default(),
             name: "tick".into(),
             version: "1".into(),
             interval_ms: 3_600_000,

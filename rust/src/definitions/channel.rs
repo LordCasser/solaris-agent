@@ -129,6 +129,31 @@ impl Channel {
         }
     }
 
+    /// 公开配置面声明的原文;装配按有效工具面重建公开面时读取。
+    ///
+    /// generation 没有工具选择器,它的冻结面与有效面无关,因此工厂不保留原文。
+    pub(crate) fn declared_configuration(&self) -> Option<&Value> {
+        match self {
+            Self::Generation(_) => None,
+            Self::Interactive(channel) => channel.configuration_declaration.get(),
+            Self::Workflow(channel) => channel.configuration_declaration.get(),
+            Self::Loop(channel) => channel.configuration_declaration.get(),
+        }
+    }
+
+    /// 用装配后重建的公开快照替换当前 channel 的面。
+    ///
+    /// 只改这份采纳副本;声明原文与声明期快照都不动,已在 session 记录里的
+    /// 创建快照也不受影响。
+    pub(crate) fn set_configuration(&mut self, surface: Option<Value>) {
+        match self {
+            Self::Generation(channel) => channel.configuration = surface,
+            Self::Interactive(channel) => channel.configuration = surface,
+            Self::Workflow(channel) => channel.configuration = surface,
+            Self::Loop(channel) => channel.configuration = surface,
+        }
+    }
+
     /// channel 级采样模型键;流程 kind 的模型在各命名配置里,因此没有。
     pub fn model(&self) -> Option<&str> {
         match self {
@@ -331,6 +356,7 @@ mod tests {
     fn workflow() -> Channel {
         Channel::Workflow(WorkflowChannel {
             configuration: None,
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             name: "flow".into(),
             version: "1".into(),
@@ -349,6 +375,7 @@ mod tests {
     fn looped() -> Channel {
         Channel::Loop(LoopChannel {
             configuration: None,
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             name: "tick".into(),
             version: "1".into(),
@@ -431,6 +458,7 @@ mod tests {
         // 声明了委派的 loop:统一访问器与流程投影都读得到同一份声明。
         let declared = Channel::Loop(LoopChannel {
             configuration: None,
+            configuration_declaration: Default::default(),
             delegation: Some(crate::definitions::Delegation {
                 max_generation: 2,
                 max_children: 4,
@@ -438,6 +466,7 @@ mod tests {
             }),
             ..LoopChannel {
                 configuration: None,
+                configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 name: "tick".into(),
                 version: "1".into(),

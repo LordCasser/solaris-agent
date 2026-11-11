@@ -1385,6 +1385,7 @@ fn loop_channel() -> Channel {
         })
     });
     define_loop_channel(LoopChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "tick".into(),

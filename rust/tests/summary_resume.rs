@@ -219,6 +219,7 @@ fn build(
 /// 一条隔离调查:三轮工具调用之后压缩,再由 `end` 完成。
 fn flow() -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),

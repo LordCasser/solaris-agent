@@ -238,6 +238,7 @@ fn workflow(configuration: WorkflowConfiguration, delegation: Option<Delegation>
     define_workflow_channel(WorkflowChannel {
         knowledge: Default::default(),
         configuration: None,
+        configuration_declaration: Default::default(),
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![configuration],
@@ -259,6 +260,7 @@ fn looping(configuration: WorkflowConfiguration) -> Channel {
     define_loop_channel(LoopChannel {
         knowledge: Default::default(),
         configuration: None,
+        configuration_declaration: Default::default(),
         name: "tick".into(),
         version: "1".into(),
         interval_ms: 3_600_000,
@@ -724,11 +726,14 @@ async fn a_delegation_target_keeps_the_three_declaration_states_in_the_hash() {
 }
 
 #[test]
-fn an_omitted_tools_position_cannot_open_the_public_selector() {
+fn an_omitted_tools_position_defers_the_public_selector_to_assembly() {
     let surface = json!({"conversations": {"main": {"tools": []}}});
-    let refused = define_workflow_channel(WorkflowChannel {
+    // 省略 `tools` 的位置继承面要等装配:声明期不投影该选项,也不拒绝声明,
+    // 由 create_agent_server 按有效面重建(见 configuration_tool_intersection)。
+    let deferred = define_workflow_channel(WorkflowChannel {
         knowledge: Default::default(),
         configuration: Some(surface.clone()),
+        configuration_declaration: Default::default(),
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![configuration("main", INVESTIGATE, None)],
@@ -743,13 +748,17 @@ fn an_omitted_tools_position_cannot_open_the_public_selector() {
         read_output: None,
         delegation: None,
     })
-    .err()
-    .expect("an omitted tools declaration has no selector ceiling");
-    assert_eq!(refused.code, "invalid-configuration");
+    .unwrap();
+    assert_eq!(
+        deferred.configuration.unwrap(),
+        json!({"options": {}, "values": {}}),
+        "继承面未知时只有空投影,没有 tools 选项"
+    );
 
     let defined = define_workflow_channel(WorkflowChannel {
         knowledge: Default::default(),
         configuration: Some(surface),
+        configuration_declaration: Default::default(),
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![configuration(
@@ -774,12 +783,13 @@ fn an_omitted_tools_position_cannot_open_the_public_selector() {
         json!([])
     );
 
-    // 委派目标的省略同样关闭选择器;显式空集合仍可打开并收紧。
+    // 委派目标的省略同样留到装配;显式空集合在声明期就能打开并收紧。
     let delegating = |target_tools| WorkflowChannel {
         knowledge: Default::default(),
         configuration: Some(json!({
             "conversations": {"delegate:helper": {"tools": []}},
         })),
+        configuration_declaration: Default::default(),
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![configuration("main", INVESTIGATE, None)],
@@ -796,13 +806,18 @@ fn an_omitted_tools_position_cannot_open_the_public_selector() {
     };
     assert_eq!(
         define_workflow_channel(delegating(None))
-            .err()
             .unwrap()
-            .code,
-        "invalid-configuration"
+            .configuration
+            .unwrap(),
+        json!({"options": {}, "values": {}}),
+        "目标省略 tools 时同样只有空投影"
     );
-    assert!(
-        define_workflow_channel(delegating(Some(Vec::new()))).is_ok(),
+    assert_eq!(
+        define_workflow_channel(delegating(Some(Vec::new())))
+            .unwrap()
+            .configuration
+            .unwrap()["options"]["conversations"]["delegate:helper"]["tools"],
+        json!([]),
         "显式空集合仍可打开 tools 选择器"
     );
 }

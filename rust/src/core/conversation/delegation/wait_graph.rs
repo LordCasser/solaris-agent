@@ -90,7 +90,11 @@ pub(crate) async fn join_children(
     }
 }
 
-/// 成功提交前的就绪检查:先消费已接纳消息,再 join 全部 child。
+/// 成功提交前的就绪检查:先判定已接纳消息,再 join 全部 child。
+///
+/// 完成门三态:仍可投递的消息按原规则推迟完成(消费返回 true);明确拒绝让这次
+/// 完成以 `conversation-forbidden` 失败;授权不可确认以 `authorization-unavailable`
+/// 停住,消息与恢复位置都保留。三者都不是把已接纳消息静默丢弃的成功。
 ///
 /// join 期间新接纳的消息留给下一轮判定:消息消费返回 true 时调用方继续
 /// 循环,完成由下一个模型轮次裁定。
@@ -102,17 +106,57 @@ pub(crate) async fn ready_to_finish(
     turn_id: &str,
     qualification: Option<&dyn crate::core::execution::qualification::Qualification>,
 ) -> Result<bool> {
+    // 每条待投递消息按它在接纳时冻结的来源检查接收方当前 read;空来源不问宿主。
+    let gate = message::completion_pending(session, target, turn_id)?;
     if message::consume_qualified(session, target, turn_id, qualification)? {
         return Ok(false);
     }
+    // 来源检查重入宿主,期间新接纳的消息不在这次判定覆盖内:候选推迟,不绕过它。
+    if !message::unjudged_pending(session, target, turn_id, &gate).is_empty() {
+        return Ok(false);
+    }
+    if let Some(error) = gate_error(session, target, &gate) {
+        return Err(error);
+    }
     let deadline = record["deadlineAt"].as_str();
     join_children(session, submission, turn_id, deadline).await?;
-    Ok(!message::consume_qualified(
-        session,
-        target,
-        turn_id,
-        qualification,
-    )?)
+    if message::consume_qualified(session, target, turn_id, qualification)? {
+        return Ok(false);
+    }
+    // join 期间可能又有消息被接纳,消费也可能被新一轮裁决拒绝:成功后重读同一份
+    // 事实,绝不让一条仍待投递或已被拒绝的消息随成功终态被静默丢下。
+    let gate = message::completion_pending(session, target, turn_id)?;
+    if !gate.consumable.is_empty()
+        || !message::unjudged_pending(session, target, turn_id, &gate).is_empty()
+    {
+        return Ok(false);
+    }
+    match gate_error(session, target, &gate) {
+        None => Ok(true),
+        Some(error) => Err(error),
+    }
+}
+
+/// 完成门的非允许状态:拒绝优先于不可确认;两者都为空时继续完成。
+fn gate_error(
+    session: &Session,
+    target: Target<'_>,
+    gate: &message::CompletionGate,
+) -> Option<Error> {
+    if gate.refused.is_empty() && gate.unconfirmed.is_empty() {
+        return None;
+    }
+    message::completion_error(gate, &conversation_id_of(session, target))
+}
+
+/// 一条对话记录里的公开 conversationId;记录缺失时不写进诊断。
+fn conversation_id_of(session: &Session, target: Target<'_>) -> String {
+    let state = session.lock();
+    state
+        .conversation_of(target)
+        .and_then(|conversation| conversation["conversationId"].as_str())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// 当前依赖边:父 join 未收尾 child(隐式)+ 已接纳阻塞等待(显式)。

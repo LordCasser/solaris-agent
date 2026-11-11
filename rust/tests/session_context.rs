@@ -179,6 +179,7 @@ fn channel(kind: &str, executable: bool) -> Channel {
         }
         .into(),
         "loop" => LoopChannel {
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
             name: "loop".into(),
@@ -197,6 +198,7 @@ fn channel(kind: &str, executable: bool) -> Channel {
         }
         .into(),
         _ => WorkflowChannel {
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
             name: kind.into(),

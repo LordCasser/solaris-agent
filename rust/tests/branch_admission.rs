@@ -172,6 +172,7 @@ fn workflow_channel(initial_calls: Arc<AtomicUsize>) -> Channel {
         })
     });
     define_workflow_channel(WorkflowChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
@@ -269,6 +270,7 @@ async fn explicit_branch_target_is_unsupported_for_generation_and_loop() {
         })
     });
     let loop_channel = define_loop_channel(LoopChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "loop".into(),

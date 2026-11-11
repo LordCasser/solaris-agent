@@ -166,6 +166,7 @@ pub(crate) fn open_running(
     record: &Value,
     turn: &str,
     prepared: Option<&Value>,
+    sources: Option<&[String]>,
     qualification: Option<&dyn Qualification>,
 ) -> crate::errors::Result<()> {
     qualification::qualified(session, qualification, |state| {
@@ -181,6 +182,11 @@ pub(crate) fn open_running(
         };
         if let Some(prepared) = prepared {
             base["prepared"] = reference_prepared(prepared, &directory)?;
+        }
+        // 本次派发生效的材料来源随调用冻结:后来刷新或删除定义不能改写它
+        // 已经读过的材料。
+        if let Some(sources) = sources {
+            base["sources"] = json!(sources);
         }
         // S6 的系统串行边界也可能在声明批里有 false 占位；原调用身份不变。
         if base["dispatchStarted"].as_bool() == Some(false) {
@@ -280,7 +286,7 @@ pub(crate) fn start_group(
     session: &Session,
     request_id: &str,
     deadline: Option<&str>,
-    prepared: &[(&Value, &Value)],
+    prepared: &[(&Value, &Value, &[String])],
     qualification: Option<&dyn Qualification>,
 ) -> crate::errors::Result<bool> {
     // Read the injected clock outside gate/state.
@@ -293,7 +299,7 @@ pub(crate) fn start_group(
         }
         let directory = crate::core::artifacts_dir(state.journal.path());
         let mut changes = Vec::with_capacity(prepared.len());
-        for (call, value) in prepared {
+        for (call, value, sources) in prepared {
             let reference = call["callRef"].as_str().unwrap_or_default();
             let Some(existing) = state.calls.get(reference) else {
                 return Err(corrupt());
@@ -305,6 +311,8 @@ pub(crate) fn start_group(
             }
             let mut started = existing.clone();
             started["prepared"] = reference_prepared(value, &directory)?;
+            // 并行派发的授权来源也随调用冻结,与串行调用同一条规则。
+            started["sources"] = json!(sources);
             started["dispatchStarted"] = json!(true);
             changes.push(change(call_id(call), started));
         }

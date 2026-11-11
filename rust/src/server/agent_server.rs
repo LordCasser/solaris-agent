@@ -21,8 +21,8 @@ use crate::core::tool::{
 };
 use crate::definitions::provider::SAFE_INTEGER;
 use crate::definitions::{
-    Channel, McpToolSource, ToolDefinition, WorkflowChannel, convert_face, define_channel,
-    split_model, validate_provider,
+    Channel, McpToolSource, ToolDefinition, ToolFaces, WorkflowChannel, convert_face,
+    define_channel, freeze_surface, split_model, validate_provider,
 };
 use crate::errors::{Error, Result};
 use crate::llm::{ChatCompletions, Protocol};
@@ -666,7 +666,9 @@ impl AgentServer {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut bindings = HashMap::new();
         for (name, binding) in current.iter() {
-            bindings.insert(name.clone(), refreshed_binding(binding, &registry));
+            let mut binding = refreshed_binding(binding, &registry);
+            rebuild_surface(&mut binding)?;
+            bindings.insert(name.clone(), binding);
         }
         Ok(Refreshed { face, bindings })
     }
@@ -1150,10 +1152,58 @@ fn bindings(
         if bindings.contains_key(defined.name()) {
             return Err(Error::new("invalid-channel-id", 400));
         }
-        let binding = bind(catalog, defined, registry)?;
+        let mut binding = bind(catalog, defined, registry)?;
+        rebuild_surface(&mut binding)?;
         bindings.insert(binding.channel.name().to_owned(), binding);
     }
     Ok(bindings)
+}
+
+/// 一个已解析绑定里各配置选择器真正拥有的用户工具名。
+///
+/// `main` 是 interactive channel 已解析的工具,workflow/loop 的每个命名配置与
+/// `delegate:<target>` 是各自绑定解析出的面;generation 不开放工具选择器。声明期
+/// 只有各 conversation 自己的声明,继承面与注册面求交都发生在这之后。
+fn effective_faces(binding: &Binding) -> ToolFaces {
+    let mut faces = ToolFaces::new();
+    if binding.channel.is_interactive() {
+        faces.insert("main".to_owned(), tool_names(&binding.tools));
+    }
+    for configuration in &binding.configurations {
+        faces.insert(
+            configuration.configuration.name.clone(),
+            tool_names(&configuration.tools),
+        );
+    }
+    if let Some(delegation) = &binding.delegation {
+        for target in &delegation.targets {
+            faces.insert(
+                format!("delegate:{}", target.configuration.name),
+                tool_names(&target.tools),
+            );
+        }
+    }
+    faces
+}
+
+fn tool_names(tools: &[Arc<ToolDefinition>]) -> Vec<String> {
+    tools.iter().map(|tool| tool.name.clone()).collect()
+}
+
+/// 按绑定解析出的有效面重建采纳 channel 副本的公开配置面。
+///
+/// 声明期快照只能按各 conversation 自己的声明投影,装配期的面才包含继承与
+/// 求交的结果。只改采纳副本:`tools` 选项不超出该面、宿主默认就是该面,其余
+/// 节与声明期一致。声明原文、声明期的 preview、以及只取声明名的 availableHash
+/// 都不动;新建 session 才把重建后的面冻结进自己的初始化记录。
+fn rebuild_surface(binding: &mut Binding) -> Result<()> {
+    let Some(declaration) = binding.channel.declared_configuration().cloned() else {
+        return Ok(());
+    };
+    let faces = effective_faces(binding);
+    let surface = freeze_surface(&binding.channel, Some(declaration), Some(&faces))?;
+    binding.channel.set_configuration(surface);
+    Ok(())
 }
 
 /// 单个 channel 的目录绑定:provider 声明、所选模型条目与有效用户工具。
@@ -1368,6 +1418,7 @@ mod tests {
             channel: Channel::Workflow(WorkflowChannel {
                 knowledge: Default::default(),
                 configuration: None,
+                configuration_declaration: Default::default(),
                 name: "flow".into(),
                 version: "1".into(),
                 configurations: vec![configuration.clone()],

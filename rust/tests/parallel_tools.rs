@@ -1548,6 +1548,7 @@ fn flow_channel(looped: bool) -> Channel {
     }];
     if looped {
         define_loop_channel(LoopChannel {
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
             name: "chat".into(),
@@ -1568,6 +1569,7 @@ fn flow_channel(looped: bool) -> Channel {
         .into()
     } else {
         define_workflow_channel(WorkflowChannel {
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
             name: "chat".into(),

@@ -702,6 +702,7 @@ async fn refresh_keeps_available_hash_and_idle_recovery() {
             define_workflow_channel(WorkflowChannel {
                 knowledge: Default::default(),
                 configuration: None,
+                configuration_declaration: Default::default(),
                 name: "flow".into(),
                 version: "1".into(),
                 configurations: vec![declared_configuration("main", &declared)],
@@ -719,6 +720,7 @@ async fn refresh_keeps_available_hash_and_idle_recovery() {
             define_loop_channel(LoopChannel {
                 knowledge: Default::default(),
                 configuration: None,
+                configuration_declaration: Default::default(),
                 name: "tick".into(),
                 version: "1".into(),
                 interval_ms: 3_600_000,

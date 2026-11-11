@@ -20,6 +20,7 @@ use crate::core::execution::qualification::{self, Qualification};
 use crate::core::execution::tree_quota::{self, ToolAdmission};
 use crate::definitions::ToolDefinition;
 use crate::errors::{Error, Result};
+use crate::records::read_sources;
 use crate::session::{Session, Submission, Target};
 use crate::util::new_ref;
 
@@ -490,6 +491,7 @@ async fn run_user_call(
         record,
         batch.turn,
         Some(&prepared),
+        Some(&definition.sources),
         batch.qualification.as_deref(),
     )?;
     if !authorize_or_reject(
@@ -622,14 +624,6 @@ fn run_read_artifact(
         )?;
         return Ok(Flow::Continue);
     }
-    receipt::open_running(
-        session,
-        call,
-        record,
-        batch.turn,
-        Some(&prepared),
-        batch.qualification.as_deref(),
-    )?;
     let calls = session.artifact_calls(batch.target)?;
     let owned = artifact_claims(&calls);
     let reference = prepared["artifactRef"].as_str().unwrap_or_default();
@@ -638,6 +632,24 @@ fn run_read_artifact(
             .iter()
             .find(|record| record["callRef"].as_str() == Some(call_ref.as_str()))
     });
+    // 这次读取的材料属于原产出:回执按产出调用自己的来源冻结。没有产出时没有
+    // 可读材料,来源为空;旧产出缺 `sources` 才回退它声明的名字。
+    let sources = match producer {
+        Some(producer) => match read_sources::call_sources(producer)? {
+            Some(frozen) => frozen,
+            None => session.declared_sources(producer["name"].as_str().unwrap_or_default()),
+        },
+        None => Vec::new(),
+    };
+    receipt::open_running(
+        session,
+        call,
+        record,
+        batch.turn,
+        Some(&prepared),
+        Some(&sources),
+        batch.qualification.as_deref(),
+    )?;
     let Some(producer) = producer else {
         fail(
             session,
@@ -663,7 +675,6 @@ fn run_read_artifact(
         return Ok(Flow::Continue);
     }
     let name = producer["name"].as_str().unwrap_or_default();
-    let sources = session.declared_sources(name);
     let denial = material_read(session, batch.target, producer);
     if !authorize_or_reject(
         session,
@@ -780,6 +791,7 @@ async fn run_end(
         record,
         batch.turn,
         Some(&prepared),
+        None,
         batch.qualification.as_deref(),
     )?;
     if !authorize_or_reject(

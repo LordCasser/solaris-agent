@@ -229,6 +229,7 @@ fn loop_channel() -> LoopChannel {
         Box::pin(async move { ctx.finish(json!({"done": true})) })
     });
     LoopChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "tick".into(),

@@ -90,6 +90,7 @@ fn generation(timeout_ms: Option<u64>) -> Channel {
 }
 fn workflow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "obs".into(),

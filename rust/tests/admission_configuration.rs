@@ -927,6 +927,7 @@ fn workflow_channel() -> WorkflowChannel {
         read_output: None,
         delegation: None,
         configuration: Some(workflow_configuration()),
+        configuration_declaration: Default::default(),
     }
 }
 
@@ -948,6 +949,7 @@ fn loop_channel() -> LoopChannel {
         read_output: None,
         delegation: None,
         configuration: Some(workflow_configuration()),
+        configuration_declaration: Default::default(),
     }
 }
 

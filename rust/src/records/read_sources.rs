@@ -45,6 +45,34 @@ pub(crate) fn tool_sources(
     }))
 }
 
+/// 一条 call 记录上已保存的可选材料来源。
+///
+/// 缺字段是**派发保存来源之前**写下的记录,由调用方回退到工具声明;存在时就是
+/// 当时生效的精确集合,必须是去重非空字符串数组,其他形状按会话损坏处理,不静默
+/// 收窄材料闭包。
+pub(crate) fn call_sources(call: &Value) -> Result<Option<Vec<String>>> {
+    if !call.is_object() {
+        return Err(corrupt_session());
+    }
+    let Some(sources) = call.get("sources") else {
+        return Ok(None);
+    };
+    let sources = sources.as_array().ok_or_else(corrupt_session)?;
+    let mut seen = BTreeSet::new();
+    let mut found = Vec::with_capacity(sources.len());
+    for source in sources {
+        let source = source
+            .as_str()
+            .filter(|source| !source.is_empty())
+            .ok_or_else(corrupt_session)?;
+        if !seen.insert(source) {
+            return Err(corrupt_session());
+        }
+        found.push(source.to_owned());
+    }
+    Ok(Some(found))
+}
+
 fn valid_tool_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=64).contains(&bytes.len())
@@ -135,6 +163,7 @@ mod tests {
             .into(),
             WorkflowChannel {
                 configuration: None,
+                configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 name: "flow".into(),
                 version: "1".into(),
@@ -154,6 +183,7 @@ mod tests {
             .into(),
             LoopChannel {
                 configuration: None,
+                configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 name: "loop".into(),
                 version: "1".into(),
@@ -442,6 +472,36 @@ mod tests {
             (error.code.as_str(), error.status),
             ("authorization-unavailable", 503)
         );
+    }
+
+    #[test]
+    fn optional_call_sources_stay_absent_empty_or_an_isolated_copy() {
+        assert_eq!(call_sources(&json!({"callRef": "ref"})).unwrap(), None);
+        assert_eq!(call_sources(&json!({"sources": []})).unwrap(), Some(vec![]));
+        let mut copy = call_sources(&json!({"sources": ["doc:a", "doc:b"]}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy, vec!["doc:a", "doc:b"]);
+        copy[0] = "changed".into();
+        assert_eq!(
+            call_sources(&json!({"sources": ["doc:a"]})).unwrap(),
+            Some(vec!["doc:a".into()])
+        );
+        for bad in [
+            json!(null),
+            json!([]),
+            json!({"sources": null}),
+            json!({"sources": "doc:a"}),
+            json!({"sources": ["doc:a", "doc:a"]}),
+            json!({"sources": [""]}),
+            json!({"sources": [1]}),
+        ] {
+            assert_eq!(
+                call_sources(&bad).unwrap_err().code,
+                "corrupt-session",
+                "{bad}"
+            );
+        }
     }
 
     #[test]

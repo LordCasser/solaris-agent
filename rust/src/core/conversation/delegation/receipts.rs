@@ -11,7 +11,9 @@ use crate::session::{Session, Target, change};
 /// 提交一次成功的协调调用:证据成形、投影、staged 变更与配对消息一批落盘。
 ///
 /// 已被停止或闭合批改成非 running 的调用保持原状:迟到结果不重写、不重复
-/// 配对。staged 携带调用自身的额外事实(child 记录、收件箱条目等)。
+/// 配对。staged 携带调用自身的额外事实(child 记录、收件箱条目等)。`sources`
+/// 是这次成功结果实际读到的材料集合:处理方在工具声明之外解析出来时给出,随
+/// 调用记录冻结,使同一回执的后续转述继续检查原来源。
 pub(crate) fn succeed(
     session: &Session,
     target: Target<'_>,
@@ -20,6 +22,7 @@ pub(crate) fn succeed(
     turn: &str,
     prepared: &Value,
     value: &Value,
+    sources: Option<&[String]>,
     staged: &[Value],
     qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
@@ -35,6 +38,9 @@ pub(crate) fn succeed(
     terminal["status"] = json!("succeeded");
     terminal["prepared"] = prepared.clone();
     terminal["evidence"] = evidence_record;
+    if let Some(sources) = sources {
+        terminal["sources"] = json!(sources);
+    }
     let message = receipt::tool_value(call, &content, false);
     commit(
         session,

@@ -432,6 +432,7 @@ async fn authorization_switch_cannot_retarget_an_interrupt_and_idle_paths_keep_a
         ..Default::default()
     }];
     let flow = define_workflow_channel(WorkflowChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
@@ -467,6 +468,7 @@ async fn authorization_switch_cannot_retarget_an_interrupt_and_idle_paths_keep_a
     })
     .unwrap();
     let loop_channel = define_loop_channel(LoopChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "loop".into(),

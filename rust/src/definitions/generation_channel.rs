@@ -89,6 +89,7 @@ pub fn define_generation_channel(mut channel: GenerationChannel) -> Result<Gener
     channel.configuration = super::configuration::freeze_surface(
         &super::Channel::Generation(channel.clone()),
         declaration,
+        None,
     )?;
     Ok(channel)
 }

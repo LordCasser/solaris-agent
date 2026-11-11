@@ -191,6 +191,7 @@ mod tests {
         });
         let workflow = Channel::Workflow(WorkflowChannel {
             configuration: None,
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             name: "flow".into(),
             version: "1".into(),
@@ -206,6 +207,7 @@ mod tests {
         });
         let looped = Channel::Loop(LoopChannel {
             configuration: None,
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             name: "tick".into(),
             version: "1".into(),

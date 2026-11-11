@@ -126,6 +126,7 @@ fn chat(delegation: Option<Delegation>) -> Channel {
 
 fn flow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),

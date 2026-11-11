@@ -54,6 +54,11 @@ pub struct LoopChannel {
     /// 装配时冻结成 `{options, values}` 快照(`None` 保持 `None`),随后写进
     /// session 初始化记录;私有指令正文与目录不留在快照里。
     pub configuration: Option<Value>,
+    /// 公开配置面声明的原始副本;装配按有效工具面重建公开面时读取。
+    ///
+    /// 与 workflow 同一条路径:一轮 loop 就是一条普通 workflow 输入,省略
+    /// `tools` 的命名配置同样要等装配才知道继承面。
+    pub configuration_declaration: super::configuration::ConfigurationDeclaration,
     /// 声明期捕获的 skills 目录与 `ids` 是否省略。公开快照与 Debug 都不含目录。
     pub knowledge: super::configuration::KnowledgeCapture,
 }
@@ -94,6 +99,7 @@ impl LoopChannel {
             read_output: self.read_output.clone(),
             delegation: self.delegation.clone(),
             configuration: self.configuration.clone(),
+            configuration_declaration: self.configuration_declaration.clone(),
             knowledge: self.knowledge.clone(),
         }
     }
@@ -144,8 +150,14 @@ pub fn define_loop_channel(mut channel: LoopChannel) -> Result<LoopChannel> {
     }
     let declaration = channel.configuration.take();
     super::configuration::adopt_knowledge(&mut channel.knowledge, declaration.as_ref());
-    channel.configuration =
-        super::configuration::freeze_surface(&super::Channel::Loop(channel.clone()), declaration)?;
+    channel
+        .configuration_declaration
+        .adopt(declaration.as_ref());
+    channel.configuration = super::configuration::freeze_surface(
+        &super::Channel::Loop(channel.clone()),
+        declaration,
+        None,
+    )?;
     Ok(channel)
 }
 
@@ -182,6 +194,7 @@ mod tests {
     fn channel(configurations: Vec<WorkflowConfiguration>) -> LoopChannel {
         LoopChannel {
             configuration: None,
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             name: "tick".into(),
             version: "1".into(),
@@ -210,6 +223,7 @@ mod tests {
             error(LoopChannel {
                 knowledge: Default::default(),
                 configuration: None,
+                configuration_declaration: Default::default(),
                 interval_ms: 0,
                 ..good.clone()
             }),
@@ -219,6 +233,7 @@ mod tests {
             error(LoopChannel {
                 knowledge: Default::default(),
                 configuration: None,
+                configuration_declaration: Default::default(),
                 interval_ms: SAFE + 1,
                 ..good
             }),
@@ -235,6 +250,7 @@ mod tests {
             error(LoopChannel {
                 knowledge: Default::default(),
                 configuration: None,
+                configuration_declaration: Default::default(),
                 version: String::new(),
                 ..channel(vec![configuration("probe")])
             }),
@@ -244,6 +260,7 @@ mod tests {
             error(LoopChannel {
                 knowledge: Default::default(),
                 configuration: None,
+                configuration_declaration: Default::default(),
                 name: "-tick".into(),
                 ..channel(vec![configuration("probe")])
             }),
@@ -274,6 +291,7 @@ mod tests {
             error(LoopChannel {
                 knowledge: Default::default(),
                 configuration: None,
+                configuration_declaration: Default::default(),
                 timeout_ms: Some(0),
                 ..good.clone()
             }),
@@ -283,6 +301,7 @@ mod tests {
             error(LoopChannel {
                 knowledge: Default::default(),
                 configuration: None,
+                configuration_declaration: Default::default(),
                 max_model_calls: Some(0),
                 ..good.clone()
             }),
@@ -292,6 +311,7 @@ mod tests {
             error(LoopChannel {
                 knowledge: Default::default(),
                 configuration: None,
+                configuration_declaration: Default::default(),
                 max_tool_calls: Some(0),
                 ..good
             }),
@@ -306,6 +326,7 @@ mod tests {
         let defined = define_loop_channel(LoopChannel {
             knowledge: Default::default(),
             configuration: None,
+            configuration_declaration: Default::default(),
             timeout_ms: Some(120_000),
             max_model_calls: Some(3),
             max_tool_calls: Some(9),
@@ -355,6 +376,7 @@ mod tests {
         let bad_bounds = LoopChannel {
             knowledge: Default::default(),
             configuration: None,
+            configuration_declaration: Default::default(),
             delegation: Some(Delegation {
                 max_children: 0,
                 ..Delegation::default()
@@ -369,6 +391,7 @@ mod tests {
         let no_end = LoopChannel {
             knowledge: Default::default(),
             configuration: None,
+            configuration_declaration: Default::default(),
             delegation: Some(Delegation {
                 targets: vec![WorkflowConfiguration {
                     end: None,
@@ -385,6 +408,7 @@ mod tests {
         let bad_name = LoopChannel {
             knowledge: Default::default(),
             configuration: None,
+            configuration_declaration: Default::default(),
             delegation: Some(Delegation {
                 max_children: 1,
                 targets: vec![target("bad name")],
@@ -401,6 +425,7 @@ mod tests {
         let defined = define_loop_channel(LoopChannel {
             knowledge: Default::default(),
             configuration: None,
+            configuration_declaration: Default::default(),
             delegation: Some(Delegation {
                 max_generation: 2,
                 max_children: 4,

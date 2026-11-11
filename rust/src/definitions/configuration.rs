@@ -7,7 +7,9 @@
 //!   公开快照 `{options, values}`:`options` 只留可公开的选择面(指令预设仅
 //!   `{label}`、knowledge 仅 ID),`values` 是该 channel 的宿主默认(各开放字段
 //!   的上限)。私有指令正文与 knowledge 目录不进快照,声明对象交给 session 后
-//!   不再被读取。
+//!   不再被读取。`tools` 选项与默认按**有效工具面**投影:声明期只能按该
+//!   conversation 自己的声明校验,装配期由调用方传入每个选择器真正拥有的
+//!   用户工具名(见 [`freeze_surface`] 的 `effective`)。
 //! - [`accept_explicit`] 校验调用方提交的**完整替换**,产出稀疏显式层(只存被选
 //!   字段);[`project_values`] 再用它覆盖创建快照的宿主默认,得到公开视图的
 //!   `values`。
@@ -68,19 +70,39 @@ fn object(value: &Value) -> Result<&Map<String, Value>> {
     value.as_object().ok_or_else(invalid)
 }
 
+/// 一个 conversation 选择位置能收紧的工具面。
+///
+/// 三种状态各自决定 `tools` 选项的命运:本位置没有用户工具时打开它是声明
+/// 错误;省略 `tools` 的声明要等装配才知道继承面,声明期先不投影该选项;
+/// 已知名单则按它校验并投影。
+enum ToolFace {
+    /// 本位置没有用户工具(generation):打开 `tools` 是声明错误。
+    Absent,
+    /// 省略 `tools` 的声明:继承面由装配解析,声明期不投影 `tools` 选项。
+    Deferred,
+    /// 一份可收紧的名字列表。
+    Names(Vec<String>),
+}
+
+/// 一个已解析 conversation 真正拥有的用户工具名,按配置选择器索引。
+///
+/// `main` 是 interactive channel 已解析的工具,workflow/loop 的命名配置与
+/// `delegate:<target>` 是各自绑定的工具面。装配在绑定解析后按这份事实重建
+/// 公开面的 `tools` 选项;声明期没有它,只能看各 conversation 自己的声明。
+pub(crate) type ToolFaces = BTreeMap<String, Vec<String>>;
+
 /// 一份 conversation 选择位置的宿主侧事实。
 ///
 /// `output_cap` 是该位置采样声明的输出上限(未声明则这个字段不可开放),
-/// `tools` 是该位置可收紧的普通工具:`None` 表示没有可打开的工具面
-/// (生成,或省略 `tools` 的 conversation)。
+/// `tools` 是该位置可收紧的普通工具面。
 struct Position {
     model: String,
     output_cap: Option<u64>,
-    tools: Option<Vec<String>>,
+    tools: ToolFace,
 }
 
 impl Position {
-    fn new(model: &str, output_cap: Option<u64>, tools: Option<Vec<String>>) -> Self {
+    fn new(model: &str, output_cap: Option<u64>, tools: ToolFace) -> Self {
         Self {
             model: model.to_owned(),
             output_cap,
@@ -89,29 +111,56 @@ impl Position {
     }
 }
 
-/// workflow/loop 命名配置或委派目标的公开位置。
+/// 一个 workflow/loop 命名配置或委派目标的公开位置。
 ///
-/// 省略 `tools` 的声明要到装配才继承一个当时未知的面,公开选择器因此没有
-/// 可收紧的上限(`None` = 不能打开);显式空集合与显式名单仍可打开。
-fn position_of(configuration: &super::WorkflowConfiguration) -> Position {
+/// 省略 `tools` 的声明要到装配才继承一个当时未知的面(声明期 [`ToolFace::Deferred`]);
+/// 显式空集合与显式名单此时就能按自身声明校验。装配期传入该选择器的有效面后,
+/// 三个状态都由 [`tool_face`] 解析。
+fn position_over(
+    effective: Option<&ToolFaces>,
+    selector: &str,
+    configuration: &super::WorkflowConfiguration,
+) -> Position {
+    let declared = match configuration.tools.as_deref() {
+        None => ToolFace::Deferred,
+        Some(names) => ToolFace::Names(names.to_vec()),
+    };
     Position::new(
         &configuration.model,
         configuration.max_output_tokens,
-        configuration.tools.clone(),
+        tool_face(effective, selector, declared),
     )
+}
+
+/// 一个选择器在装配后的有效面;没有有效面表时保留声明期的判断。
+///
+/// 表里查不到该选择器(例如 generation 从不开放工具选择器)时保持
+/// [`ToolFace::Deferred`]:不投影 `tools`,也就不会凭空放宽声明。
+fn tool_face(effective: Option<&ToolFaces>, selector: &str, declared: ToolFace) -> ToolFace {
+    let Some(effective) = effective else {
+        return declared;
+    };
+    match effective.get(selector) {
+        Some(names) => ToolFace::Names(names.clone()),
+        None => ToolFace::Deferred,
+    }
 }
 
 /// 一份声明可以点名的采样位置:kind 各自的固定位置加已声明的委派目标。
 ///
 /// generation 用 `generate`,interactive 用 `main`,workflow/loop 用各自的命名
 /// 配置;委派目标统一是 `delegate:<name>`。
-fn positions(channel: &Channel) -> BTreeMap<String, Position> {
+fn positions(channel: &Channel, effective: Option<&ToolFaces>) -> BTreeMap<String, Position> {
     let mut positions = BTreeMap::new();
     match channel {
         Channel::Generation(declared) => {
             positions.insert(
                 "generate".to_owned(),
-                Position::new(&declared.model, declared.max_output_tokens, None),
+                Position::new(
+                    &declared.model,
+                    declared.max_output_tokens,
+                    ToolFace::Absent,
+                ),
             );
         }
         Channel::Interactive(declared) => {
@@ -122,24 +171,38 @@ fn positions(channel: &Channel) -> BTreeMap<String, Position> {
                 Position::new(
                     &declared.model,
                     declared.max_output_tokens,
-                    Some(declared.tools.clone().unwrap_or_default()),
+                    tool_face(
+                        effective,
+                        "main",
+                        ToolFace::Names(declared.tools.clone().unwrap_or_default()),
+                    ),
                 ),
             );
         }
         Channel::Workflow(declared) => {
             for configuration in &declared.configurations {
-                positions.insert(configuration.name.clone(), position_of(configuration));
+                positions.insert(
+                    configuration.name.clone(),
+                    position_over(effective, &configuration.name, configuration),
+                );
             }
         }
         Channel::Loop(declared) => {
             for configuration in &declared.configurations {
-                positions.insert(configuration.name.clone(), position_of(configuration));
+                positions.insert(
+                    configuration.name.clone(),
+                    position_over(effective, &configuration.name, configuration),
+                );
             }
         }
     }
     if let Some(delegation) = channel.delegation() {
         for target in &delegation.targets {
-            positions.insert(format!("delegate:{}", target.name), position_of(target));
+            let selector = format!("delegate:{}", target.name);
+            positions.insert(
+                selector.clone(),
+                position_over(effective, &selector, target),
+            );
         }
     }
     positions
@@ -218,8 +281,8 @@ fn model_list(value: &Value, host: &str) -> Result<Vec<String>> {
     Ok(models)
 }
 
-/// 冻结宿主名单的一个唯一子集,并保持提交顺序。
-fn name_list(value: &Value, allowed: &[String]) -> Result<Vec<String>> {
+/// 冻结一份名字列表:逐项是唯一非空字符串,保持提交顺序。
+fn names(value: &Value) -> Result<Vec<String>> {
     let Some(declared) = value.as_array() else {
         return Err(invalid());
     };
@@ -228,15 +291,38 @@ fn name_list(value: &Value, allowed: &[String]) -> Result<Vec<String>> {
         let Some(name) = name.as_str().filter(|name| !name.is_empty()) else {
             return Err(invalid());
         };
-        if !allowed.iter().any(|candidate| candidate == name) {
-            return Err(invalid());
-        }
         names.push(name.to_owned());
     }
     if names.iter().collect::<HashSet<_>>().len() != names.len() {
         return Err(invalid());
     }
     Ok(names)
+}
+
+/// 冻结宿主名单的一个唯一子集,并保持提交顺序。
+fn name_list(value: &Value, allowed: &[String]) -> Result<Vec<String>> {
+    let names = names(value)?;
+    if !names
+        .iter()
+        .all(|name| allowed.iter().any(|candidate| candidate == name))
+    {
+        return Err(invalid());
+    }
+    Ok(names)
+}
+
+/// 公开 `tools` 选项打开的名字,不超出该位置的面。
+///
+/// 声明期的面就是该 conversation 自己的声明上限,面外名字是声明错误;装配后的
+/// 面是它真正拥有的工具——注册面与 channel 上限已经收窄了声明——所以宿主声明
+/// 的名字只保留仍在面内的那些,而不是把整份声明判成错误。
+fn tool_option(value: &Value, face: &[String], assembled: bool) -> Result<Vec<String>> {
+    if !assembled {
+        return name_list(value, face);
+    }
+    let mut opened = names(value)?;
+    opened.retain(|name| face.iter().any(|candidate| candidate == name));
+    Ok(opened)
 }
 
 /// 把命名指令预设投影成 `{label}`:正文不离开声明层。
@@ -313,9 +399,10 @@ fn knowledge(value: &Value) -> Result<(Vec<String>, Vec<String>)> {
 fn conversations(
     channel: &Channel,
     declared: &Value,
+    effective: Option<&ToolFaces>,
 ) -> Result<(Map<String, Value>, Map<String, Value>)> {
     let declared = object(declared)?;
-    let positions = positions(channel);
+    let positions = positions(channel, effective);
     if !declared
         .keys()
         .all(|selector| positions.contains_key(selector))
@@ -354,9 +441,20 @@ fn conversations(
             selected.insert("maxOutputTokens".to_owned(), json!(ceiling));
         }
         if let Some(declared) = choice.get("tools") {
-            let ceiling = position.tools.as_deref().ok_or_else(invalid)?;
-            projected.insert("tools".to_owned(), json!(name_list(declared, ceiling)?));
-            selected.insert("tools".to_owned(), json!(ceiling));
+            match &position.tools {
+                ToolFace::Absent => return Err(invalid()),
+                // 继承面未知:声明期不投影,装配后按有效面重建这一节。
+                ToolFace::Deferred => {}
+                ToolFace::Names(face) => {
+                    projected.insert(
+                        "tools".to_owned(),
+                        json!(tool_option(declared, face, effective.is_some())?),
+                    );
+                    // 省略选择时的缺省就是该位置的有效面:它已是由注册面与
+                    // channel 上限求交后的上限,不会再超出宿主意图。
+                    selected.insert("tools".to_owned(), json!(face));
+                }
+            }
         }
         if !projected.is_empty() {
             options.insert(selector.clone(), Value::Object(projected));
@@ -452,9 +550,17 @@ fn frozen_snapshot(declaration: &Map<String, Value>) -> bool {
 /// `None` 表示本 channel 不开放配置。形状、未知字段、未声明选择器,以及容纳
 /// 不下宿主默认值的范围都是 `invalid-configuration`。返回值不与调用方的对象
 /// 共享任何内容。装配期传入的已冻结快照原样通过(见 [`frozen_snapshot`])。
+///
+/// `effective` 是装配期每个选择器真正拥有的用户工具名(见 [`ToolFaces`])。
+/// 没有它——声明期的那次调用——位置只有自己的声明:省略 `tools` 的
+/// conversation 不投影该选项,显式名单按自身声明校验。传入后,`tools` 选项只留
+/// 仍在面内且宿主声明过的名字,而宿主默认就是该面本身:一个省略 `tools` 的
+/// conversation 因此也能开放选择,PUT 选中面外的名字仍是
+/// `invalid-configuration`。其余选项与声明期的结果一致。
 pub(crate) fn freeze_surface(
     channel: &Channel,
     declaration: Option<Value>,
+    effective: Option<&ToolFaces>,
 ) -> Result<Option<Value>> {
     let Some(declaration) = declaration else {
         return Ok(None);
@@ -472,7 +578,7 @@ pub(crate) fn freeze_surface(
     let mut options = Map::new();
     let mut values = Map::new();
     if let Some(declared) = declared.get("conversations") {
-        let (projected, selected) = conversations(channel, declared)?;
+        let (projected, selected) = conversations(channel, declared, effective)?;
         if !projected.is_empty() {
             options.insert("conversations".to_owned(), Value::Object(projected));
             values.insert("conversations".to_owned(), Value::Object(selected));
@@ -530,6 +636,40 @@ impl std::fmt::Debug for InstructionPresets {
         f.debug_struct("InstructionPresets")
             .field("selectors", &self.0.len())
             .finish()
+    }
+}
+
+/// 公开配置面声明的原始副本,供装配后按有效工具面重建公开面。
+///
+/// 冻结后的快照只留公开字段,重建却需要宿主声明原样:哪些选择器打开了
+/// `tools`、开的是哪些名字。这份副本含私有指令正文与 skills 目录,所以不进
+/// session 记录、不进日志,Debug 也不打印内容。
+#[derive(Clone, Default)]
+pub struct ConfigurationDeclaration(Option<Value>);
+
+impl ConfigurationDeclaration {
+    /// 宿主声明的原文;未声明配置时为 `None`。
+    pub(crate) fn get(&self) -> Option<&Value> {
+        self.0.as_ref()
+    }
+
+    /// 记录本次拿到的声明原文。
+    ///
+    /// 装配期会对同一份 channel 再跑一次工厂,那时 `configuration` 里已经是
+    /// 冻结快照——它不是声明,保留首次捕获的那一份;拿到真实声明则替换,
+    /// 通道随后不再声明配置时一并清掉。
+    pub(crate) fn adopt(&mut self, declaration: Option<&Value>) {
+        match declaration {
+            None => self.0 = None,
+            Some(frozen) if frozen.as_object().is_some_and(frozen_snapshot) => {}
+            Some(declared) => self.0 = Some(declared.clone()),
+        }
+    }
+}
+
+impl std::fmt::Debug for ConfigurationDeclaration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConfigurationDeclaration")
     }
 }
 

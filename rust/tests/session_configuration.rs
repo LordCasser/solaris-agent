@@ -732,6 +732,7 @@ async fn a_workflow_selector_uses_its_own_host_model() {
             "maxOutputTokens": {"min": 1, "max": 64},
             "instructions": {"brief": {"value": "PRIVATE_WF"}},
         }}})),
+        configuration_declaration: Default::default(),
         name: "flow".into(),
         version: "1".into(),
         configurations: vec![WorkflowConfiguration {

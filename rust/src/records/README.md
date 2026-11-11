@@ -12,6 +12,8 @@
 
 F11 `read_sources::tool_sources(records, name)` 纯解释固定快照的 `session.toolSources`：先验证整个对象的合法 ASCII 工具名、数组与唯一非空来源字符串，再返回原顺序的独立数组副本。未知名为 `None`，明确空来源为 `Some(vec![])`；整个字段缺失为 `authorization-unavailable` 503，session 或已存在字段损坏为 `corrupt-session` 503。无 I/O，不依赖 Session、core 或当前定义，不负责授权或公开 facts 接线。文件内测试通过真实 AgentServer 初始化四种 channel，内部读取临时磁盘批次验证来源选择、冷开不改写与真实超大批拒写/较小部署重试；并覆盖纯解释的完整表校验和副本隔离。
 
+同一文件另提供 `call_sources(call)`：校验并复制一条 call 记录上 optional 的 `sources`（去重非空字符串数组），返回 `Option<Vec<String>>` 的独立副本。缺字段是 `sources` 出现之前的旧记录，调用方据此回退工具声明；字段存在而形状偏离（null、非数组、空串、重复或非字符串项）是 `corrupt-session` 503，不静默收窄材料闭包。规则同样无 I/O、不读当前注册表，含纯规则单元测试。
+
 F11 前置迁移：`attempt::select_attempts(records, order)` 从同一固定快照的 `&BTreeMap<String, Value>` 与首插序 `&[String]` 选取每个 `(request reference, number)` 的权威记录，供 session 停止与调查额度共用。返回 `SelectedAttempt` 借用原 id、request reference 与完整 value，保留 number、usage、finalFields；suffixed 形式始终优先，两个不一致的终态或键尾序号与记录 number 不符仍为 `corrupt-session`。结果沿逻辑 attempt 首次出现的位置，后遇 suffix 只替换该位置，不改顺序；不能以 BTreeMap 字典序替代原 order。规则不依赖 Journal 或 Session、不复制或修改记录，也不承担停止提交或额度范围判断。
 
 F6 起 `checkpoint` 承接 workflow 检查点记录：日志键 `workflow`、调查 conversation 记录 id 前缀 `conversation:investigation:`（可带轮命名空间）、稳定 key 形状、revision helper（`initial_record`/`with_saved`/`with_investigation`/`with_investigations`/`with_request`）与重放校验（`checked`：字段形状、调查状态词汇、完成条目必须带候选、请求缓存必须 completed 且有正文、continuation 的 UUID `scope`、loop 轮的 `round`/`schedule` 形状）。`scope_of` 优先显式 scope，其次是 loop 的 `r<轮序>`；继承调查条目的原 conversationKey 不改写，新调查才使用当前 scope。
@@ -42,7 +44,7 @@ F9 起 `timeline` 承接分支记录：四类时间线记录的形状与构造�
 | [`binding.rs`](binding.rs) | session 实现绑定记录(close-contract-gaps C):日志键 `binding`、快照构造与回放校验,创建批首存、rebind 追加;哈希值由 server 装配期计算。参见 [arch_example/records/binding](../../../arch_example/records/binding/README.md)。 |
 | [`checkpoint.rs`](checkpoint.rs) | workflow/loop 检查点记录：日志键、带显式 UUID scope 或 loop 轮命名空间的调查记录 id、稳定 key 形状、revision helper（保存/调查条目/请求缓存）、可选 inputRef 校验与纯归属绑定、`callback_view` 私有投影隔离与重放校验（含自检）。参见 [arch_example/records/checkpoint](../../../arch_example/records/checkpoint/README.md)。 |
 | [`closure.rs`](closure.rs) | S4 固定快照的闭合 step 解释器：显式首插序下的 answer 归属、单次 replacement 请求族、pending attempt 与 turn/callRef/provider 工具配对，输出保留稀疏物理 index 的闭合前缀结束位置；含模块单元测试与真实 Journal 冷重放检查。 |
-| [`read_sources.rs`](read_sources.rs) | 原初始化 `toolSources` 的完整对象校验与来源副本读取；不依赖当前工具定义，含纯规则与真实初始化持久化测试。 |
+| [`read_sources.rs`](read_sources.rs) | 原初始化 `toolSources` 的完整对象校验与来源副本读取，以及 call 记录 optional `sources` 的校验/副本（缺字段为旧记录，形状偏离 `corrupt-session`）；不依赖当前工具定义，含纯规则与真实初始化持久化测试。 |
 | [`queue.rs`](queue.rs) | 空占位；interactive 排队输入的记录规则当前由 [session/interactive.rs](../session/interactive.rs) 与 [session/state.rs](../session/state.rs) 承担。参见 [arch_example/records/queue](../../../arch_example/records/queue/README.md)。 |
 | [`loop.rs`](loop.rs) | loop 调度记录：日志键、保留 requestId 前缀、固定时点算术与轮次登记/收尾/受阻 helper、未接纳停止形状、状态词汇与重放校验（含自检，F8）。参见 [arch_example/records/schedule](../../../arch_example/records/schedule/README.md)——arch_example 把这份规则列在 `schedule/`，Rust 侧按本语言惯例落在与 Python 同名的 `records/loop.rs`。 |
 | [`schedule.rs`](schedule.rs) | 空占位；loop 轮锚点的记录语义已落在 [`loop.rs`](loop.rs)（F8）。参见 [arch_example/records/schedule](../../../arch_example/records/schedule/README.md)。 |

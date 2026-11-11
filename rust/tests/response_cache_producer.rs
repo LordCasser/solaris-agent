@@ -123,6 +123,7 @@ async fn request(context: &WorkflowContext, key: &str) -> Result<String, Error> 
 fn channel(probe: &Arc<Probe>, looped: bool) -> Channel {
     let counted = probe.clone();
     let flow = WorkflowChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
@@ -147,6 +148,7 @@ fn channel(probe: &Arc<Probe>, looped: bool) -> Channel {
     };
     if looped {
         LoopChannel {
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
             name: flow.name,

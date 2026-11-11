@@ -41,6 +41,7 @@ fn interactive(limit: Option<u64>) -> Channel {
 
 fn workflow(limit: Option<u64>) -> Channel {
     Channel::Workflow(WorkflowChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
@@ -59,6 +60,7 @@ fn workflow(limit: Option<u64>) -> Channel {
 
 fn loop_channel(limit: Option<u64>) -> Channel {
     Channel::Loop(LoopChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "tick".into(),

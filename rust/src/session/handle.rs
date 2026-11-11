@@ -1752,6 +1752,7 @@ mod checkpoint_progress_tests {
             channels: vec![
                 WorkflowChannel {
                     configuration: None,
+                    configuration_declaration: Default::default(),
                     knowledge: Default::default(),
                     name: "flow".into(),
                     version: "1".into(),
@@ -1884,6 +1885,7 @@ mod response_adoption_fault_tests {
         let channel: Channel = if direct {
             WorkflowChannel {
                 configuration: None,
+                configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 name: "adopt".into(),
                 version: "1".into(),
@@ -2355,6 +2357,7 @@ mod tool_activity_liveness_tests {
         };
         let channel = define_workflow_channel(WorkflowChannel {
             configuration: None,
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             name: "chat".into(),
             version: "1".into(),
@@ -2700,6 +2703,7 @@ mod investigation_budget_tests {
         let journal = Journal::open(path).unwrap();
         let channel = define_loop_channel(LoopChannel {
             configuration: None,
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             name: "flow".into(),
             version: "1".into(),

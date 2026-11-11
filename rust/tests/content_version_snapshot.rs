@@ -41,6 +41,7 @@ fn channels(version: &str) -> Vec<Channel> {
         }
         .into(),
         WorkflowChannel {
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
             name: "flow".into(),
@@ -57,6 +58,7 @@ fn channels(version: &str) -> Vec<Channel> {
         }
         .into(),
         LoopChannel {
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
             name: "loop".into(),

@@ -184,6 +184,7 @@ impl Fixture {
             }
             .into(),
             "flow" => WorkflowChannel {
+                configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 configuration: None,
                 name: kind.into(),
@@ -200,6 +201,7 @@ impl Fixture {
             }
             .into(),
             "loop" => LoopChannel {
+                configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 configuration: None,
                 name: kind.into(),

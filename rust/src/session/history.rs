@@ -1577,6 +1577,7 @@ mod ask_compaction_sources {
         if looped {
             define_loop_channel(LoopChannel {
                 configuration: None,
+                configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 name: "probe".into(),
                 version: "1".into(),
@@ -1597,6 +1598,7 @@ mod ask_compaction_sources {
         } else {
             define_workflow_channel(WorkflowChannel {
                 configuration: None,
+                configuration_declaration: Default::default(),
                 knowledge: Default::default(),
                 name: "probe".into(),
                 version: "1".into(),

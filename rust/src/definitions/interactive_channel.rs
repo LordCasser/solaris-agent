@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use super::configuration::InstructionPresets;
+use super::configuration::{ConfigurationDeclaration, InstructionPresets};
 use super::delegation::{Delegation, define_delegation};
 use super::generation_channel::valid_name;
 use super::provider::{SAFE_INTEGER, split_model, valid_max_concurrent_tools};
@@ -42,6 +42,12 @@ pub struct InteractiveChannel {
     /// 装配时冻结成 `{options, values}` 快照(`None` 保持 `None`),随后写进
     /// session 初始化记录;私有指令正文与目录不留在快照里。
     pub configuration: Option<Value>,
+    /// 公开配置面声明的原始副本;装配按有效工具面重建公开面时读取。
+    ///
+    /// 快照已经丢掉了所需的声明细节(哪个选择器打开了 `tools`、开的是哪些
+    /// 名字),而重建只能从声明开始,所以工厂在首次冻结前留一份。它含私有指令
+    /// 正文与目录,Debug 因此不打印内容。
+    pub configuration_declaration: ConfigurationDeclaration,
     /// 声明期捕获的私有指令预设正文;公开快照只留 `{label}`。
     ///
     /// 由 [`super::configuration::capture_instruction_presets`] 在冻结前填写。
@@ -86,9 +92,13 @@ pub fn define_interactive_channel(mut channel: InteractiveChannel) -> Result<Int
         channel.instruction_presets = presets;
     }
     super::configuration::adopt_knowledge(&mut channel.knowledge, declaration.as_ref());
+    channel
+        .configuration_declaration
+        .adopt(declaration.as_ref());
     channel.configuration = super::configuration::freeze_surface(
         &super::Channel::Interactive(channel.clone()),
         declaration,
+        None,
     )?;
     Ok(channel)
 }

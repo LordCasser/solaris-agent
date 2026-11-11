@@ -168,7 +168,9 @@ async fn run_group(
         .iter()
         .zip(&prepared)
         .filter_map(|(call, entry)| match entry {
-            Prepared::Ready(_, value) => Some((call, value)),
+            Prepared::Ready(definition, value) => {
+                Some((call, value, definition.sources.as_slice()))
+            }
             _ => None,
         })
         .collect::<Vec<_>>();

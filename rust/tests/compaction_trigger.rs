@@ -201,6 +201,7 @@ fn channel(kind: &str, tools: bool) -> Channel {
         .into(),
         "flow" => workflow(investigation_advance()),
         "loop" => define_loop_channel(LoopChannel {
+            configuration_declaration: Default::default(),
             knowledge: Default::default(),
             configuration: None,
             name: "loop".into(),
@@ -225,6 +226,7 @@ fn channel(kind: &str, tools: bool) -> Channel {
 
 fn workflow(advance: Advance) -> Channel {
     define_workflow_channel(WorkflowChannel {
+        configuration_declaration: Default::default(),
         knowledge: Default::default(),
         configuration: None,
         name: "flow".into(),
