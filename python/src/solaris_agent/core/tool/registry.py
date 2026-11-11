@@ -26,6 +26,8 @@ def channel_tools(channel, registry) -> list:
     The declared list is the channel's upper bound; every name must be
     registered at the server level, otherwise assembly fails with
     `invalid-channel`. System tools are injected per scenario, never declared.
+    Interactive `channel.tools` is already that ceiling: omission and an
+    explicit empty list are normalized by the channel declaration itself.
     """
     tools = []
     for name in channel.tools:
@@ -34,6 +36,38 @@ def channel_tools(channel, registry) -> list:
             raise ServiceError("invalid-channel")
         tools.append(tool)
     return tools
+
+
+def resolve_conversation_tools(declared, registry, ceiling=None, *,
+                               reject_unknown=True) -> list:
+    """Resolve one conversation declaration onto its inheritable face.
+
+    `declared is None` inherits the ceiling, or every registered user tool
+    when the channel has no ceiling (workflow and loop). `[]` selects no
+    user tools. An explicit list keeps declaration order and drops names
+    outside the ceiling. Assembly rejects an unregistered name with
+    `invalid-channel`; refresh drops a name the registry no longer lists
+    instead of refusing the refresh. System tools are not resolved here.
+    """
+    if ceiling is None:
+        inheritable = list(registry.values())
+    else:
+        inheritable = [registry[tool.name] for tool in ceiling
+                       if tool.name in registry]
+    if declared is None:
+        return inheritable
+    allowed = {tool.name: tool for tool in inheritable}
+    resolved = []
+    for name in declared:
+        tool = registry.get(name)
+        if tool is None:
+            if reject_unknown:
+                raise ServiceError("invalid-channel")
+            continue
+        chosen = allowed.get(name)
+        if chosen is not None:
+            resolved.append(chosen)
+    return resolved
 
 
 def request_specs(tools, end_spec=None, system=None) -> list:

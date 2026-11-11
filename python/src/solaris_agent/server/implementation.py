@@ -5,7 +5,8 @@ channel's declared deployment that execute and recover the sessions bound to
 it — its instructions, the resolved catalog model identity, the declared
 user-tool names, the declared limits and sampling, each workflow/loop
 configuration, the delegation targets and the loop interval. Tool names are
-that declaration (sorted, de-duplicated), never the registry intersection:
+that declaration (sorted, de-duplicated; an omitted conversation `tools`
+contributes none), never the resolved face:
 an MCP refresh replaces the resolved face and must not move this hash, so an
 existing session is not implementation-drift merely because a server listed
 or dropped a tool. Everything else (serve-side transport declarations of
@@ -44,10 +45,14 @@ def _limits(limits) -> dict:
 def _declared_tools(names) -> list:
     """Declared tool names, sorted and de-duplicated.
 
-    The deployment identity is the declaration. The resolved face (declared
-    names intersected with the current registry) is a runtime binding and
-    is not read here.
+    The deployment identity is the declaration. The resolved face (inherited
+    or intersected with the current registry) is a runtime binding and is
+    not read here. An omitted conversation declaration (`None`) contributes
+    no names, the same as an explicit empty list: inheriting a larger
+    registry must not move this hash.
     """
+    if names is None:
+        return []
     return sorted(set(names))
 
 

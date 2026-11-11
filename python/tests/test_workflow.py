@@ -481,8 +481,10 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             candidate = await ctx.investigate("k", "bare", "material")
             ctx.finish(candidate)
 
+        # 省略 tools 会继承已注册的 fetch;显式空名单才是无用户工具。
         configurations = {
-            "bare": {"model": "prov/text", "instructions": "Bare.", "end": END_SCHEMA}}
+            "bare": {"model": "prov/text", "instructions": "Bare.",
+                     "tools": [], "end": END_SCHEMA}}
         protocol = ScriptProtocol([tool_result(("end", '{"answer": "ok"}'))])
         session = self._create(protocol, self._channel(advance,
                                                        configurations=configurations))

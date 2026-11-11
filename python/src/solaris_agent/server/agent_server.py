@@ -46,28 +46,42 @@ def _resolve_model(catalog, model) -> tuple:
     return provider, entry
 
 
+def _conversation_face(declared, registry, ceiling):
+    """Assembly resolution of one conversation's three-valued tools."""
+    return tool_registry.resolve_conversation_tools(
+        declared, registry, ceiling, reject_unknown=True)
+
+
 def _workflow_configurations(catalog, registry, channel) -> dict:
     """Resolve one workflow channel's configurations to runnable bindings.
 
-    Each named configuration resolves its own provider, model entry, and
-    user-tool list, so investigations and direct requests sample exactly the
-    declared model with the declared tools.
+    Each named configuration resolves its own provider and model entry.
+    Omitted `tools` inherits every registered user tool, because a workflow
+    or loop channel has no channel-level ceiling. `[]` selects none. An
+    explicit list intersects that face; an unregistered name rejects with
+    `invalid-channel`. Direct requests still sample without tools.
     """
     configurations = {}
     for name, config in channel.execute["configurations"].items():
         provider, entry = _resolve_model(catalog, config.model)
         configurations[name] = (config, entry, provider,
-                                tool_registry.channel_tools(config, registry))
+                                _conversation_face(config.tools, registry, None))
     return configurations
 
 
-def _delegation_binding(catalog, registry, declaration) -> dict:
-    """Resolve one channel's delegation targets to runnable bindings."""
+def _delegation_binding(catalog, registry, declaration, ceiling) -> dict:
+    """Resolve one channel's delegation targets to runnable bindings.
+
+    `ceiling` is the interactive channel's resolved user tools, or None
+    when the channel has no tool ceiling and the target inherits the
+    registry. The target declaration uses the same three states as a
+    workflow configuration.
+    """
     targets = {}
     for name, config in declaration.targets.items():
         provider, entry = _resolve_model(catalog, config.model)
         targets[name] = (config, entry, provider,
-                         tool_registry.channel_tools(config, registry))
+                         _conversation_face(config.tools, registry, ceiling))
     return {"targets": targets, "maxGeneration": declaration.max_generation,
             "maxChildren": declaration.max_children}
 
@@ -267,8 +281,10 @@ def create_agent_server(*, data_dir, channels, providers, authorize,
     registry; an interactive channel's declared `tools` names resolve
     against it (an unregistered name rejects with `invalid-channel`), and
     the resolved list is that channel's user-tool upper bound. A workflow
-    channel resolves each of its `execute.configurations` the same way, per
-    configuration.
+    or loop configuration omits `tools` to inherit the whole registry,
+    uses `[]` for no user tools, or intersects an explicit list with that
+    face. Delegation targets do the same, under the interactive ceiling
+    when the channel has one.
 
     `mcp_sources` are MCP tool sources the host already connected with
     `source.connect()`. Assembly resolves the registration face from the
@@ -311,10 +327,12 @@ def _channel_bindings(catalog, registry, channels) -> dict:
     """Resolve every channel to its runnable binding over one registry.
 
     Interactive channels resolve their declared tool names against the
-    registry (an unregistered name refuses with `invalid-channel`); workflow
-    and loop channels resolve each configuration and delegation target the
-    same way. The implementation identity hashes declared tool names, not
-    this resolved face, so a later registry refresh cannot move it.
+    registry (an unregistered name refuses with `invalid-channel`); that
+    face is the ceiling for their delegation targets. Workflow and loop
+    channels have no channel ceiling, so a configuration or target that
+    omits `tools` inherits the registry. The implementation identity hashes
+    declared tool names, not this resolved face, so a later registry
+    refresh cannot move it.
     """
     bindings = {}
     for channel in channels:
@@ -325,15 +343,20 @@ def _channel_bindings(catalog, registry, channels) -> dict:
         tools = []
         configurations = {}
         delegation = None
-        if getattr(channel, "delegation", None) is not None:
-            delegation = _delegation_binding(catalog, registry, channel.delegation)
-        if channel.kind in ("workflow", "loop"):
+        ceiling = None
+        if channel.kind == "interactive":
+            _provider, entry = _resolve_model(catalog, channel.model)
+            provider = _provider
+            tools = tool_registry.channel_tools(channel, registry)
+            ceiling = tools
+        elif channel.kind in ("workflow", "loop"):
             configurations = _workflow_configurations(catalog, registry, channel)
         else:
             _provider, entry = _resolve_model(catalog, channel.model)
             provider = _provider
-            if channel.kind == "interactive":
-                tools = tool_registry.channel_tools(channel, registry)
+        if getattr(channel, "delegation", None) is not None:
+            delegation = _delegation_binding(
+                catalog, registry, channel.delegation, ceiling)
         available_hash = implementation_hash(implementation_descriptor(
             channel, provider, entry, tools, configurations, delegation))
         bindings[channel.name] = (channel, provider, entry, tools, configurations,
@@ -349,24 +372,31 @@ def _resolved(names, registry) -> list:
 def _refreshed_binding(binding, registry) -> tuple:
     """One channel's binding re-resolved after an MCP refresh.
 
-    Refresh-time resolution is the declared names ∩ current registry: a tool
-    its source no longer lists drops out of the face (calls to it land on
-    the existing `tool-not-allowed` semantics) instead of refusing the
-    refresh. Workflow/loop configurations and delegation targets re-resolve
-    the same way. The implementation identity is recomputed from the
-    declarations, not this face: a refresh that adds, drops or re-schemas
-    a tool leaves the deployed hash unchanged.
+    Refresh-time resolution drops a name the registry no longer lists
+    instead of refusing the refresh; calls to it land on the existing
+    `tool-not-allowed` semantics. An omitted conversation declaration
+    inherits the current ceiling again (the whole registry for workflow
+    and loop, the re-resolved channel tools for an interactive target).
+    The implementation identity is recomputed from the declarations, not
+    this face: a refresh that adds, drops or re-schemas a tool leaves the
+    deployed hash unchanged.
     """
     channel, provider, entry, _tools, configurations, delegation, _hash = binding
     tools = (_resolved(channel.tools, registry)
              if channel.kind == "interactive" else [])
+    ceiling = tools if channel.kind == "interactive" else None
+
+    def face(declared):
+        return tool_registry.resolve_conversation_tools(
+            declared, registry, ceiling, reject_unknown=False)
+
     configurations = {name: (config, config_entry, config_provider,
-                             _resolved(config.tools, registry))
+                             face(config.tools))
                       for name, (config, config_entry, config_provider, _face)
                       in configurations.items()}
     if delegation is not None:
         delegation = {"targets": {name: (config, config_entry, config_provider,
-                                         _resolved(config.tools, registry))
+                                         face(config.tools))
                                   for name, (config, config_entry,
                                              config_provider, _face)
                                   in delegation["targets"].items()},

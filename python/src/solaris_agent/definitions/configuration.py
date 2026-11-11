@@ -16,6 +16,11 @@ class WorkflowConfiguration:
     configuration carrying `end` also serves conversations with a completion
     contract (investigations, delegation children), whose tool loop offers
     `tools` plus the injected system tools.
+
+    `tools` stays three-valued. `None` means the field was omitted and the
+    conversation inherits its ceiling. `[]` is an explicit empty selection
+    and disables user tools. A non-empty list is an explicit selection.
+    Assembly resolves those states; this object only freezes the declaration.
     """
 
     def __init__(self, name, model, instructions, sampling, tools, end):
@@ -25,6 +30,25 @@ class WorkflowConfiguration:
         self.sampling = sampling
         self.tools = tools
         self.end = end
+
+
+def _tool_declaration(value):
+    """Freeze conversation `tools`: None inherits, a list is explicit.
+
+    A missing field and an explicit null both omit the declaration. Any
+    other non-list is not a selection. The returned list shares nothing
+    with the caller's.
+    """
+    if "tools" not in value or value["tools"] is None:
+        return None
+    names = value["tools"]
+    if not isinstance(names, (list, tuple)):
+        raise ServiceError("invalid-channel")
+    items = list(names)
+    if any(not isinstance(item, str) or _NAME.fullmatch(item) is None
+           for item in items) or len(set(items)) != len(items):
+        raise ServiceError("invalid-channel")
+    return items
 
 
 def freeze_configuration(name, value) -> WorkflowConfiguration:
@@ -37,11 +61,7 @@ def freeze_configuration(name, value) -> WorkflowConfiguration:
     end = value.get("end")
     if end is not None and (not isinstance(end, dict) or end.get("type") != "object"):
         raise ServiceError("invalid-channel")
-    names = value.get("tools")
-    items = list(names) if isinstance(names, (list, tuple)) else []
-    if any(not isinstance(item, str) or _NAME.fullmatch(item) is None
-           for item in items) or len(set(items)) != len(items):
-        raise ServiceError("invalid-channel")
+    items = _tool_declaration(value)
     sampling = _sampling(value.get("sampling"))
     frozen_end = None if end is None else copy.deepcopy(end)
     return WorkflowConfiguration(name, value["model"], value["instructions"],
@@ -134,6 +154,17 @@ def _instructions(value) -> dict:
     return projected
 
 
+def _tool_ceiling(tools):
+    """Names a public selector may narrow, or None when tools were omitted.
+
+    An omitted conversation declaration inherits a face that is not known
+    until assembly, so the public surface cannot open `tools` on it.
+    """
+    if tools is None:
+        return None
+    return list(tools)
+
+
 def _positions(channel) -> dict:
     """Host sampling positions a configuration selector may name.
 
@@ -141,7 +172,8 @@ def _positions(channel) -> dict:
     use each `execute.configurations` name. Declared delegation targets are
     `delegate:<name>`. Each position carries the host model, its sampling
     output cap (when the host set one), and the ordinary-tool ceiling.
-    Generation has no tool ceiling: opening `tools` there is rejected.
+    Generation has no tool ceiling, and neither does a conversation that
+    omitted `tools`: opening `tools` there is rejected.
     """
     positions = {}
     if channel.kind == "generation":
@@ -156,13 +188,13 @@ def _positions(channel) -> dict:
         for name, config in channel.execute["configurations"].items():
             positions[name] = (config.model,
                                config.sampling.get("maxOutputTokens"),
-                               list(config.tools))
+                               _tool_ceiling(config.tools))
     delegation = getattr(channel, "delegation", None)
     if delegation is not None:
         for name, config in delegation.targets.items():
             positions["delegate:" + name] = (
                 config.model, config.sampling.get("maxOutputTokens"),
-                list(config.tools))
+                _tool_ceiling(config.tools))
     return positions
 
 
