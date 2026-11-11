@@ -8,7 +8,6 @@ from ...context import init_message
 from ...conversation import delegation
 from ...conversation import (append_messages, closed_turn, message_key, new_turn,
                              read_messages)
-from ...surface import snapshot
 from ...tool import batch as tool_batch
 from ...tool import dispatch
 from ...tool import end as tool_end
@@ -19,6 +18,7 @@ from ...tool import registry as tool_registry
 from ..generation import fail_or_block, stop_text
 from ..qualification import ConversationRun
 from ..round import run_round
+from ..tree_quota import take_model_call
 
 
 class Investigation:
@@ -221,47 +221,13 @@ async def drive(session, submission, record, carrier, revoke) -> dict:
         carrier.qualify()
         await delegation.observe.before_round(session, carrier, carrier.turn_id,
                                               record)
-        take_model_call(carrier)
+        take_model_call(carrier, record)
         if not await run_round(carrier, carrier.configuration, carrier.entry,
                                record, specs, handle, fail):
             break
     if "candidate" not in outcome:
         raise ServiceError("invalid-workflow-call")
     return outcome["candidate"]
-
-
-def take_model_call(carrier) -> None:
-    """Charge persisted answer and summary attempts against this ceiling.
-
-    The original submission and scoped conversation key retain spend across
-    recovery turns, including pending and stop-unknown attempts. A summary
-    sampled for this conversation spends the same ceiling; ask, child and
-    other conversations do not. This is the host per-conversation ceiling
-    (``model-limit``). A ``maxModelCalls`` fixed on the input selection is a
-    separate tree quota, checked when the request is frozen. The shared
-    snapshot reader resolves attempt identities and mixed journal key forms.
-    """
-    ceiling = carrier.channel.limits.get("maxModelCalls")
-    if ceiling is None:
-        return
-    records = carrier.journal.records
-    submission_id = carrier.session._turns[carrier.turn_id]["requestId"]
-    turns = checkpoint.investigation_turns(
-        records, carrier.record_key, carrier.turn_id)
-    requests = set()
-    for ref, request in snapshot.requests(records).items():
-        owner = request.get("owner", {})
-        if (request.get("origin") in ("investigation", "loop-round")
-                and request.get("purpose") in ("answer", "summary")
-                and owner.get("submissionId") == submission_id
-                and owner.get("conversationKey") == carrier.record_key
-                and owner.get("turnId") in turns):
-            requests.add(ref)
-    used = sum(len(attempts)
-               for ref, attempts in snapshot.attempts(records).items()
-               if ref in requests)
-    if used >= ceiling:
-        raise ServiceError("model-limit")
 
 
 def evidence_value(session, evidence_record):

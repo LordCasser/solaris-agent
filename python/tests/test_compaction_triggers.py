@@ -231,7 +231,7 @@ class OverflowTriggerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SummaryCeilingTests(unittest.TestCase):
-    def test_same_turn_summary_counts_and_other_work_does_not(self):
+    def test_same_turn_answer_summary_and_ask_count(self):
         key = checkpoint.investigation_key("lookup", "")
         records = {"turn:current": {"requestId": "original"}}
 
@@ -252,8 +252,10 @@ class SummaryCeilingTests(unittest.TestCase):
             journal=SimpleNamespace(records=records),
             channel=SimpleNamespace(limits={"maxModelCalls": 2}),
             record_key=key, turn_id="current", conversation={"key": key})
+        # The answer, the summary and the ask are one conversation's spend;
+        # the child's request belongs to another conversation.
         with self.assertRaises(ServiceError) as raised:
-            take_model_call(carrier)
+            take_model_call(carrier, {"requestId": "original"})
         self.assertEqual(raised.exception.code, "model-limit")
-        carrier.channel.limits["maxModelCalls"] = 3
-        take_model_call(carrier)
+        carrier.channel.limits["maxModelCalls"] = 4
+        take_model_call(carrier, {"requestId": "original"})

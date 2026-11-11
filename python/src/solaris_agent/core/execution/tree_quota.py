@@ -15,11 +15,14 @@ child leaves the committed facts in place, so that spend is not refunded.
 
 When the input's selection does not fix a limit, callers keep the existing
 per-conversation ceilings (``model-limit`` / ``tool-limit``). Those host
-ceilings stay in force beside a shared quota.
+ceilings stay in force beside a shared quota, so this module owns both
+readers: the tree quota fixed on the input selection and the channel
+ceiling each conversation charges for its own work.
 """
 
 from ...definitions.configuration import stored_limit
 from ...errors import ServiceError
+from ...records import checkpoint
 from ..surface import snapshot
 
 MODEL_CODE = "model-call-limit"
@@ -73,6 +76,47 @@ def commit_model_request(carrier, record, changes) -> bool:
             return False
     carrier.append(changes)
     return True
+
+
+def take_model_call(carrier, record) -> None:
+    """Charge one conversation's own model attempts against its ceiling.
+
+    The channel's declared ``limits.maxModelCalls`` bounds the rounds the
+    carrier's own conversation runs: every answer, every summary sampled for
+    it, and — because an ask samples on the sender's behalf — every ask its
+    frozen requests issued. Attempts are the counted facts, so a pending or
+    stop-unknown attempt keeps its spend across recovery and a frozen request
+    that never dispatched charges nothing. Scope is the admitted submission,
+    the carrier's own conversation record and the turns that conversation
+    already ran, with the origin kept to the execution class that owns those
+    rounds; ask targets, children, other conversations and an ancestor
+    submission stay out. Raising is the host per-conversation ceiling
+    (``model-limit``); a ``maxModelCalls`` fixed on the input selection is
+    the separate tree quota ``commit_model_request`` checks.
+    """
+    ceiling = carrier.channel.limits.get("maxModelCalls")
+    if ceiling is None:
+        return
+    records = carrier.journal.records
+    conversation_key = carrier.conversation["key"]
+    turn_id = getattr(carrier, "turn_id", None)
+    if turn_id is None:
+        turn_id = record["turnId"]
+    turns = checkpoint.investigation_turns(records, conversation_key, turn_id)
+    owned = set()
+    for ref, request in snapshot.requests(records).items():
+        owner = request.get("owner", {})
+        if (request.get("origin") in ("investigation", "loop-round")
+                and request.get("purpose") in ("answer", "summary", "ask")
+                and owner.get("submissionId") == record["requestId"]
+                and owner.get("conversationKey") == conversation_key
+                and owner.get("turnId") in turns):
+            owned.add(ref)
+    used = sum(len(attempts)
+               for ref, attempts in snapshot.attempts(records).items()
+               if ref in owned)
+    if used >= ceiling:
+        raise ServiceError("model-limit")
 
 
 def admit_tool_batch(carrier, record, calls) -> str:

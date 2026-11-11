@@ -14,6 +14,8 @@ P1 第二批回归测试(见 `test_p1b.py`,18 项,对应 F5/F6 review 九项):�
 
 输入树额度(D7,见 `test_tree_limits.py`):selection 固定的 `maxModelCalls`/`maxToolCalls` 按外部 submission 累计根、调查、child 与摘要;超额模型请求不冻结,超额工具批次不执行并以 `model-call-limit`/`tool-call-limit` 收尾。未开放这两个字段时,调查仍用 channel 的 `model-limit`。摘要重试与 `replaces` 不另计;取消 child 不退回已冻结请求。
 
+ask 占用发送方额度(见 `test_ask_turn_quota.py`):ask 在发送方 conversation 上采样,故与该 conversation 的 answer、summary attempt 记同一本账——超出 channel `limits.maxModelCalls` 时整输入 failed/`model-limit`,ask 请求零冻结、provider 对 ask 零调用、回执按收束原因闭合;未超出时 ask 的 attempt 计入同一上限并挡住下一轮 answer。child 自己的 attempt 不占发送方额度,interactive 未声明该上限时行为不变;已冻结 ask 冷重开只有一版一条 attempt,不重采样也不重扣。
+
 
 **文件**
 

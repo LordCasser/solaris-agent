@@ -226,6 +226,8 @@ class ScopedBudgetSelectionTests(unittest.TestCase):
         records["attempt:answer-two:1"]["status"] = "succeeded"
         records["attempt:answer-two"] = {"number": 1, "status": "pending"}
         records["request:frozen-only"] = dict(records["request:answer-two"])
+        # An ask or a summary charges this conversation only inside the turns
+        # it already ran; these two sit in turns of their own.
         request("ask", "ask-turn", purpose="ask")
         request("summary", "summary-turn", purpose="summary")
         request("child", "child-turn", origin="child-workflow")
@@ -245,12 +247,13 @@ class ScopedBudgetSelectionTests(unittest.TestCase):
         for scope in ("", "r1", str(uuid4())):
             with self.subTest(scope=scope):
                 carrier = self.carrier(scope)
+                record = {"requestId": "original", "turnId": "current"}
                 carrier.channel.limits["maxModelCalls"] = 3
                 with self.assertRaises(ServiceError) as raised:
-                    take_model_call(carrier)
+                    take_model_call(carrier, record)
                 self.assertEqual(raised.exception.code, "model-limit")
                 carrier.channel.limits["maxModelCalls"] = 4
-                take_model_call(carrier)
+                take_model_call(carrier, record)
 
     def test_tool_budget_uses_prior_answer_turns_plus_current_turn(self):
         for scope in ("", "r1", str(uuid4())):

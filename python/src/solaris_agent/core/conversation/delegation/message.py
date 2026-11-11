@@ -5,7 +5,8 @@ import asyncio
 from ....errors import ModelError, ServiceError
 from ...execution.generation import (register_attempt, request_attribution,
                                      resolve_secret, started_at, stop_text)
-from ...execution.tree_quota import MODEL_CODE, commit_model_request
+from ...execution.tree_quota import (MODEL_CODE, commit_model_request,
+                                     take_model_call)
 from ...model import (build_request, exceeds_context, failed_attempt, run_attempt,
                       succeeded_attempt)
 from ...model.selection import (apply_selection, attach_sources,
@@ -276,7 +277,13 @@ def _send(session, carrier, record, call, prepared, staged) -> dict:
 
 
 async def _ask(session, carrier, record, prepared) -> dict:
-    """One tool-free sample over the target's frozen closed snapshot."""
+    """One tool-free sample over the target's frozen closed snapshot.
+
+    The sample is the sender's own model call, so it takes the sender
+    conversation's channel ceiling in the same synchronous window that
+    freezes the request: an ask that would exceed it fails the whole input
+    before anything is written and before the provider is reached.
+    """
     target = state.require_same_tree(session, carrier,
                                      prepared["conversationId"], allow_self=False)
     require_material_read(carrier)
@@ -304,6 +311,7 @@ async def _ask(session, carrier, record, prepared) -> dict:
         "conversationKey": target["key"],
         "conversationId": history.snapshot.records[target["key"]]["conversationId"],
     }
+    take_model_call(carrier, record)
     if not commit_model_request(
             carrier, record,
             [{"id": "request:" + request_ref, "value": request}]):
