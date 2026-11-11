@@ -5,7 +5,10 @@ supplies the body for the protocol copy, so ``outbound`` is the one projection
 every provider dispatch passes through. The whole source set is checked by
 each send point before it registers the attempt: material an internal message
 relayed may have been readable when it was admitted and revoked before this
-send, and a refused dispatch must leave no attempt behind.
+send, and a refused dispatch must leave no attempt behind. The generation
+driver registers its attempt before its last host callback, so it checks the
+same set again after that callback and before the stream; a refusal there
+settles the registered attempt as failed instead of sending.
 """
 
 from ...errors import ServiceError
@@ -59,9 +62,10 @@ def authorize_request_read(session, request) -> None:
 
     Not only the ``skill:`` ones: a refusal here keeps the provider from
     seeing material this conversation may no longer read. Every send point
-    calls this after its last host callback and before it registers the
-    pending attempt, so a refused or unconfirmed dispatch leaves no attempt
-    counting as spend. The caller maps the result through its existing failure
+    calls this after its last host callback; the round, ask, summary and
+    direct-request points do it before registering the pending attempt, while
+    generation checks once before registration and again after its last
+    execute callback. The caller maps the result through its existing failure
     or blocked path.
     """
     if not isinstance(request, dict):

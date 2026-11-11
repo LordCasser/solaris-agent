@@ -8,7 +8,7 @@ from ....util.json_copy import clone
 from ....util.time import expired
 from ...context import build_generation_messages
 from ...model import (build_request, pending_attempt, run_attempt,
-                      succeeded_attempt)
+                      stopped_unknown_attempt, succeeded_attempt)
 from ...model.selection import apply_selection, attach_sources
 from ...model.skill_text import authorize_request_read, outbound
 from ..generation import (failed_attempt, request_attribution,
@@ -270,54 +270,67 @@ async def _sample(context, key, config, entry, provider, material) -> str:
     session, record = context._session, context._record
     request_ref = None
     attempt = None
+    messages = build_generation_messages(config.instructions, clone(material or ""))
+    source, entry, messages, _specs = apply_selection(
+        session, record, config.name, config, entry, messages)
+    origin, owner = request_attribution(session.kind, record)
+    request_ref, request = build_request(source, entry, messages,
+                                         origin=origin, purpose="answer",
+                                         owner=owner)
+    attach_sources(request, record)
+    context._execution_check()
+    if not commit_model_request(
+            session, record,
+            [{"id": "request:" + request_ref, "value": request}]):
+        raise ServiceError(MODEL_CODE)
+    session.check("execute")
+    context._execution_check()
+    secret = resolve_secret(provider, session)
+    context._execution_check()
+    # The direct request's own sources are checked after the last host
+    # callback and before the attempt exists: a refused sample registers
+    # no spend.
+    authorize_request_read(session, request)
+    attempt = pending_attempt()
+    context._execution_check()
+    if not session.record_attempt(record["requestId"], request_ref, attempt):
+        raise ServiceError("invalid-workflow-call")
+    # Registration is not send permission. A stop, deadline or refused
+    # authorization that wins before the stream means the attempt's outcome
+    # is known locally; settle it under the identity it registered with so
+    # no caller finds a pending record for a send that never happened.
     try:
-        messages = build_generation_messages(config.instructions, clone(material or ""))
-        source, entry, messages, _specs = apply_selection(
-            session, record, config.name, config, entry, messages)
-        origin, owner = request_attribution(session.kind, record)
-        request_ref, request = build_request(source, entry, messages,
-                                             origin=origin, purpose="answer",
-                                             owner=owner)
-        attach_sources(request, record)
-        context._execution_check()
-        if not commit_model_request(
-                session, record,
-                [{"id": "request:" + request_ref, "value": request}]):
-            raise ServiceError(MODEL_CODE)
-        session.check("execute")
-        context._execution_check()
-        secret = resolve_secret(provider, session)
-        context._execution_check()
-        # The direct request's own sources are checked after the last host
-        # callback and before the attempt exists: a refused sample registers
-        # no spend.
-        authorize_request_read(session, request)
-        attempt = pending_attempt()
-        context._execution_check()
-        if not session.record_attempt(record["requestId"], request_ref, attempt):
-            raise ServiceError("invalid-workflow-call")
         result = await run_attempt(session.protocol, provider,
                                    outbound(session, request), secret,
                                    record.get("deadlineAt"),
                                    qualify=context._execution_check,
                                    observation=session.observe_attempt(
-                                       record["requestId"], request_ref, attempt["number"]))
-        context._execution_check()
-        try:
-            text = stop_text(result)
-        except ServiceError:
-            terminal = succeeded_attempt(result, started_at(attempt))
-            context._execution_check()
-            session.record_attempt(record["requestId"], request_ref, terminal)
-            raise
+                                       record["requestId"], request_ref,
+                                       attempt["number"]))
+    except asyncio.CancelledError:
+        _settle_attempt(session, record, request_ref, attempt,
+                        stopped_unknown_attempt(attempt))
+        raise
     except (TimeoutError, ModelError) as error:
-        terminal = failed_attempt("deadline" if isinstance(error, TimeoutError)
-                                  else error.code, started_at(attempt), error)
+        code = "deadline" if isinstance(error, TimeoutError) else error.code
+        _settle_attempt(session, record, request_ref, attempt,
+                        failed_attempt(code, started_at(attempt), error))
+        # A stop or expiry that won during the failed send still decides the
+        # input after the attempt's own outcome is durable.
         context._execution_check()
-        if request_ref is not None:
-            session.record_attempt(record["requestId"], request_ref, terminal)
-        raise ServiceError("deadline" if isinstance(error, TimeoutError)
-                           else error.code) from None
+        raise ServiceError(code) from None
+    except ServiceError as error:
+        _settle_attempt(session, record, request_ref, attempt,
+                        failed_attempt(error.code, started_at(attempt), error))
+        raise
+    context._execution_check()
+    try:
+        text = stop_text(result)
+    except ServiceError:
+        terminal = succeeded_attempt(result, started_at(attempt))
+        context._execution_check()
+        session.record_attempt(record["requestId"], request_ref, terminal)
+        raise
     terminal = succeeded_attempt(result, started_at(attempt))
     context._execution_check()
     workflow = checkpoint.bind_input(session._workflow, record["requestId"])
@@ -325,3 +338,15 @@ async def _sample(context, key, config, entry, provider, material) -> str:
                           checkpoint.with_request(workflow, key, text,
                                                   response_ref=request_ref))
     return text
+
+
+def _settle_attempt(session, record, request_ref, attempt, terminal) -> None:
+    """Write one registered attempt's terminal before its failure propagates.
+
+    Only a dispatch that already registered an attempt is settled: a refusal
+    before registration stays zero-attempt, and the session's own closing and
+    settled-input guards decide whether the write is still accepted.
+    """
+    if request_ref is None or attempt is None:
+        return
+    session.record_attempt(record["requestId"], request_ref, terminal)

@@ -215,6 +215,12 @@ async def run_generation(session, submission, record, *, resume_ref=None) -> Non
         # callbacks already ran; a stop or close already returned above.
         # Recheck the current execute grant before the provider is called.
         session.check("execute")
+        # The execute callback is the last host callback before dispatch and
+        # may have revoked a source right while still allowing execution, so
+        # the whole frozen set is checked again under the registered attempt.
+        # A refusal settles that attempt as failed instead of leaving it
+        # pending, and the provider is never called.
+        authorize_request_read(session, request)
         result = await run_attempt(session.protocol, session.provider,
                                    outbound(session, request), secret,
                                    record.get("deadlineAt"),

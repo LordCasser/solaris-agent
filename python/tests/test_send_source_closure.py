@@ -345,7 +345,8 @@ class SendSourceClosureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refused["details"]["constraint"], "material-read")
         self.assertEqual(self._records(session, "inbox:"), {})
         self.assertEqual(self._call(session, "query")["sources"], ["doc:private"])
-        # 旧记录缺字段仍合法:回退当前定义;定义已不存在时按空来源处理
+        # 旧记录缺字段仍合法:回退 session 记录里冻结的 toolSources;当前定义
+        # 已不存在也不再缩减为空的来源集合
         view = session._history_snapshot()
         messages = session._history_messages(view, session.conversation["key"])
         receipt = next(entry for entry in messages
@@ -360,7 +361,7 @@ class SendSourceClosureTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(session, "_definitions", return_value=[]):
             self.assertEqual(
                 message._receipt_sources(session, receipt, messages,
-                                         stripped.records), [])
+                                         stripped.records), ["doc:private"])
         child_gate.set()
         self.assertEqual(await submission.wait(),
                          {"status": "completed", "output": "done"})

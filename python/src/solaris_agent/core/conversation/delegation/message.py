@@ -4,7 +4,8 @@ import asyncio
 from dataclasses import dataclass
 
 from ....errors import ModelError, ServiceError
-from ....records import call_sources
+from ....records import call_sources, tool_sources
+from ...context.compaction import source_messages
 from ...execution.generation import (register_attempt, request_attribution,
                                      resolve_secret, started_at, stop_text)
 from ...execution.tree_quota import (MODEL_CODE, commit_model_request,
@@ -17,7 +18,7 @@ from ...model.selection import (apply_selection, attach_sources,
 from ...model.skill_text import (authorize_request_read, outbound,
                                  source_decision)
 from ...tool import evidence
-from .. import inbox
+from .. import inbox, read_messages
 from . import state
 
 ASK_INSTRUCTION = ("Answer this inquiry only from the frozen conversation "
@@ -365,20 +366,81 @@ def _is_ask(call) -> bool:
     return isinstance(prepared, dict) and prepared.get("mode") == "ask"
 
 
-def _ask_request_sources(records, call) -> list:
+def _declared_sources(records, name) -> list:
+    """The sources one tool name froze into the session's creation record.
+
+    A call record written before `sources` existed keeps the declaration in
+    effect when it ran. That declaration lives in the journal's `session`
+    record, not in the deployment's current tool face: a refreshed or removed
+    definition cannot narrow a recorded receipt. An undeclared name cannot
+    prove the original authorization, so it never becomes an empty set.
+    """
+    sources = tool_sources(records, name)
+    if sources is None:
+        raise ServiceError("authorization-unavailable", 503)
+    return sources
+
+
+def _ask_target_sources(session, request, seen) -> list:
+    """The target material one ask read, reconstructed from its frozen request.
+
+    An ask answers from the target's closed history, so the material closure
+    is the target conversation's tool receipts frozen in that request plus the
+    internal messages it had consumed. `historyUntilCommit` fixes that
+    preparation: restoring the target conversation at that commit and applying
+    the request's own projected messages with `source_messages` recovers the
+    exact originals, including a range an adopted compaction covers. Without
+    the frozen identity the closure is unprovable and must not be read as
+    empty; each receipt resolves through its own call record, so a later
+    tool-face refresh cannot re-narrow it.
+    """
+    source = request.get("historySource")
+    if not isinstance(source, dict):
+        raise ServiceError("authorization-unavailable", 503)
+    key = source.get("conversationKey")
+    upper = source.get("untilCommit")
+    cid = source.get("conversationId")
+    if (not isinstance(key, str) or not key or type(upper) is not int
+            or not 1 <= upper <= session.journal.seq
+            or request.get("historyUntilCommit") != upper):
+        raise ServiceError("corrupt-session", 503)
+    frozen = request.get("messages")
+    if (not isinstance(frozen, list) or len(frozen) < 3
+            or frozen[-2] != {"role": "system", "content": ASK_INSTRUCTION}
+            or not isinstance(frozen[-1], dict)
+            or frozen[-1].get("role") != "user"):
+        raise ServiceError("corrupt-session", 503)
+    records = session.journal.snapshot(until_seq=upper)
+    conversation = records.get(key)
+    if (not isinstance(conversation, dict) or conversation.get("key") != key
+            or not isinstance(cid, str) or not cid
+            or conversation.get("conversationId") != cid):
+        raise ServiceError("corrupt-session", 503)
+    target = closed_history({"messages": read_messages(records, conversation)})
+    selected = source_messages(records, target, frozen[:-2], cid)
+    return unique_sources([*_material_sources(session, selected, records, seen),
+                           *relayed_sources(selected)])
+
+
+def _ask_request_sources(session, records, call, seen) -> list:
     """The frozen source set of one ask request whose result was saved.
 
     A request that never reached a result has no answer material to relay, so
     its sender-side sources do not enter a later send closure. A succeeded
     ask without its committed request/result is damage: returning an empty
-    set there would silently wash the material the answer relays.
+    set there would silently wash the material the answer relays. A call
+    record from before `sources` existed has no saved target closure of its
+    own, so the target material the frozen request read is added here.
     """
     request = _ask_request(records, call)
     if request is None or "result" not in request:
         if _is_ask(call) and call.get("status") == "succeeded":
             raise ServiceError("corrupt-session", 503)
         return []
-    return checked_sources(request.get("sources"))
+    sources = checked_sources(request.get("sources"))
+    if call_sources(call) is None:
+        sources.extend(_ask_target_sources(session, request, seen))
+    return unique_sources(sources)
 
 
 def _call_material(session, call, messages, records, seen) -> list:
@@ -387,8 +449,9 @@ def _call_material(session, call, messages, records, seen) -> list:
     A saved `sources` list is the dispatch-time fact and wins. A record from
     before that field existed keeps its original meaning: a `read_artifact`
     follows its artifactRef back to the producer, an ask takes its frozen
-    request sources, and an ordinary call falls back to the current tool
-    declaration. No current declaration can re-narrow a recorded set.
+    request sources plus the target material it read, and an ordinary call
+    takes the declaration the session froze at creation. No current
+    declaration can re-narrow a recorded set.
     """
     ref = call.get("callRef")
     if not isinstance(ref, str) or ref in seen:
@@ -404,32 +467,34 @@ def _call_material(session, call, messages, records, seen) -> list:
             producer = _owned_producer(reference, messages, records, ref)
             if producer is not None:
                 return _call_material(session, producer, messages, records, seen)
-        return session.sources_for(call)
+        return _declared_sources(records, name)
     if name == "conversation_message":
         sources = list(frozen or ())
-        sources.extend(_ask_request_sources(records, call))
+        sources.extend(_ask_request_sources(session, records, call, seen))
         return unique_sources(sources)
     if frozen is not None:
         return frozen
-    return session.sources_for(call)
+    return _declared_sources(records, name)
 
 
-def _receipt_sources(session, message, messages, records) -> list:
+def _receipt_sources(session, message, messages, records, seen=None) -> list:
     """The material sources one tool receipt's result depends on."""
+    seen = set() if seen is None else seen
     ref = message.get("callRef")
     call = records.get("call:" + ref) if isinstance(ref, str) else None
     if not isinstance(call, dict):
-        return session.sources_for(message)
-    return _call_material(session, call, messages, records, set())
+        return _declared_sources(records, message.get("name"))
+    return _call_material(session, call, messages, records, seen)
 
 
-def _material_sources(session, messages, records) -> list:
+def _material_sources(session, messages, records, seen=None) -> list:
     """Every tool receipt's material sources, in message order."""
+    seen = set() if seen is None else seen
     sources = []
     for message in messages:
         if message.get("role") != "tool":
             continue
-        sources.extend(_receipt_sources(session, message, messages, records))
+        sources.extend(_receipt_sources(session, message, messages, records, seen))
     return sources
 
 
@@ -559,7 +624,11 @@ async def _ask(session, carrier, record, prepared) -> AskReceipt:
         raise ServiceError("context-budget")
     # The sender's selected skills and relayed material are on this request;
     # checking them here, after the last host callback and before the pending
-    # attempt, keeps a refused ask from counting as spend.
+    # attempt, keeps a refused ask from counting as spend. The frozen target
+    # History is rechecked the same way: the ask answers from material the
+    # request's own `sources` cannot name, so its closure is only covered by
+    # that History's own current read.
+    history.recheck()
     authorize_request_read(session, request)
     attempt = register_attempt(carrier, record, request_ref)
     if attempt is None:
