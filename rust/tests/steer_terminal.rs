@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -233,55 +233,85 @@ async fn cancel_falls_back_steer_in_the_stop_batch_and_preserves_mixed_fifo() {
 }
 
 #[tokio::test]
-async fn business_failure_falls_back_steer_but_blocked_requires_explicit_cancel() {
+async fn business_failure_falls_back_steer_and_an_allowed_recover_continues_the_blocked_turn() {
     let _serial = SERIAL.lock().await;
     for blocked in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4().to_string();
         let gate = Arc::new(Gate::default());
-        let script = Script::new(vec![
-            Step {
-                gate: Some(Arc::clone(&gate)),
-                result: Err(Error::new(
-                    if blocked {
-                        "authorization-unavailable"
-                    } else {
-                        "model-auth"
-                    },
-                    503,
-                )),
-            },
-            answer("fallback answer"),
-        ]);
-        let owner = server(
-            directory.path(),
-            &script,
-            chat(),
-            Arc::new(|_| Decision::Allow),
-        );
+        // blocked 变体由宿主 execute 门抬起检查点:门挡住时不派发模型,放行后同一
+        // turn 续行,steer 在那一轮的开头被 claim。
+        let script = if blocked {
+            Script::new(vec![answer("fallback answer"), answer("follow answer")])
+        } else {
+            Script::new(vec![
+                Step {
+                    gate: Some(Arc::clone(&gate)),
+                    result: Err(Error::new("model-auth", 503)),
+                },
+                answer("fallback answer"),
+            ])
+        };
+        let execute_allowed = Arc::new(AtomicBool::new(!blocked));
+        let authorize: Authorize = {
+            let execute_allowed = Arc::clone(&execute_allowed);
+            Arc::new(move |access: &Value| {
+                if access["action"] == "execute" && !execute_allowed.load(Ordering::SeqCst) {
+                    return Decision::Unknown;
+                }
+                Decision::Allow
+            })
+        };
+        let owner = server(directory.path(), &script, chat(), authorize);
         let session = open(&owner, &id).await;
         let original = session.submit("owner", "question").unwrap();
-        gate.entered().await;
+        if blocked {
+            assert_eq!(
+                settled(&original).await,
+                json!({"status":"blocked","code":"authorization-unavailable"})
+            );
+            assert_eq!(script.calls(), 0, "the entry gate blocks before dispatch");
+        } else {
+            gate.entered().await;
+        }
         let steer = session.steer("steer", "new question").unwrap();
         let follow = session.submit("follow", "follow up").unwrap();
         let admitted = records(&rows(directory.path(), &id));
-        gate.release.notify_one();
-        assert_eq!(
-            settled(&original).await["status"],
-            if blocked { "blocked" } else { "failed" }
-        );
         if blocked {
-            assert_eq!(script.calls(), 1);
+            // blocked 是可续行位置:放行后的显式恢复继续原 turn,不另起 turn、
+            // 也不越过它去 pump 队列;steer 进同一个 step。
+            let turn_id = admitted["input:owner"]["turnId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            execute_allowed.store(true, Ordering::SeqCst);
+            assert!(session.recover().unwrap(), "the grant resumes the checkpoint");
             assert_eq!(
-                records(&rows(directory.path(), &id))["input:steer"],
-                admitted["input:steer"]
+                settled(&original).await,
+                json!({"status":"completed","output":"fallback answer"})
             );
-            assert!(
-                !session.recover().unwrap(),
-                "blocked is not automatically resumed"
+            assert_eq!(
+                settled(&steer).await,
+                json!({"status":"completed","output":"fallback answer"})
             );
-            session.cancel(CancelOptions::default()).await.unwrap();
+            assert_eq!(
+                settled(&follow).await,
+                json!({"status":"completed","output":"follow answer"})
+            );
+            let current = records(&rows(directory.path(), &id));
+            assert_eq!(current["input:owner"]["turnId"], turn_id);
+            assert_eq!(current["input:steer"]["turnId"], turn_id);
+            assert_eq!(current["input:steer"]["delivery"], "claimed");
+            assert_eq!(current["input:steer"]["status"], "accepted");
+            let follow_turn = current["input:follow"]["turnId"].as_str().unwrap_or_default();
+            assert!(!follow_turn.is_empty(), "the queued follow up gets its own turn");
+            assert_ne!(follow_turn, turn_id);
+            assert_eq!(script.calls(), 2);
+            close(owner).await;
+            continue;
         }
+        gate.release.notify_one();
+        assert_eq!(settled(&original).await["status"], "failed");
         assert_eq!(
             settled(&steer).await,
             json!({"status":"completed","output":"fallback answer"})
@@ -308,7 +338,7 @@ async fn business_failure_falls_back_steer_but_blocked_requires_explicit_cancel(
                         "turn:{}",
                         admitted["input:owner"]["turnId"].as_str().unwrap()
                     )
-                    && c["value"]["status"] == if blocked { "cancelled" } else { "failed" })
+                    && c["value"]["status"] == "failed")
         );
         let current = records(&committed);
         assert_ne!(

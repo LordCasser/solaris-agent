@@ -1350,15 +1350,33 @@ pub(crate) fn resume_parked(session: &Arc<Session>, record: &Value, request_id: 
         state
             .children
             .iter()
-            .filter(|(_, child)| child.conversation["requestId"].as_str() == Some(request_id))
-            .filter(|(_, child)| child.conversation["status"] == "working")
-            .filter(|(_, child)| !has_live_driver(child))
+            .filter(|(_, child)| is_parked(child, request_id))
             .map(|(key, _)| key.clone())
             .collect()
     };
     for key in parked {
         spawn(session, record, &key, None);
     }
+}
+
+/// 所属输入的这个检查点是否来自完成门交回位置的停车 child。
+///
+/// 判定与 [`resume_parked`] 选中的是同一组 child:属于该输入、仍 working 且此刻
+/// 没有活驱动。停在等待里的原驱动由该 child 的终态唤醒,所以有它才说明这条输入的
+/// blocked 是 child 完成门抬起的,重开位置只续这个 child 就够。
+pub(crate) fn has_parked_child(session: &Session, request_id: &str) -> bool {
+    let state = session.lock();
+    state
+        .children
+        .values()
+        .any(|child| is_parked(child, request_id))
+}
+
+/// 一个 child 是否停在完成门交给 `request_id` 的位置上,等那次检查点获准恢复。
+fn is_parked(child: &crate::session::ChildState, request_id: &str) -> bool {
+    child.conversation["requestId"].as_str() == Some(request_id)
+        && child.conversation["status"] == "working"
+        && !has_live_driver(child)
 }
 
 /// 继续一个从已采纳 replacement 恢复的 child。

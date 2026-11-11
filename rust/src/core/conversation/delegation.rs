@@ -20,8 +20,8 @@ mod tools;
 mod wait_graph;
 
 pub(crate) use child::{
-    adopt_children, cancel_tasks, continue_child, join_tasks, quiesce_input, resume_after_restart,
-    resume_parked, stage_turn_closures,
+    adopt_children, cancel_tasks, continue_child, has_parked_child, join_tasks, quiesce_input,
+    resume_after_restart, resume_parked, stage_turn_closures,
 };
 pub(crate) use message::ASK_INSTRUCTION;
 pub(crate) use observe::before_round;

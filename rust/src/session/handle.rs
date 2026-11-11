@@ -937,8 +937,9 @@ impl Session {
     /// generation 重发同一冻结请求;interactive 续原 turn;workflow 从原检查点续;
     /// loop 只续活动轮,调度级受阻没有活动轮时保持不动。检查点自己的驱动仍在运行时
     /// 这次 block 不是由它抬起的:那是委派 child 的完成门把不可确认交给创建它的输入,
-    /// 续行只重开该位置并重新驱动没有活驱动的 working child([`Self::reopen_parked`]),
-    /// 挂起在等待里的原驱动仍由那个 child 的终态唤醒。
+    /// 续行只重开该位置并重新驱动停车 child([`Self::reopen_parked`]),挂起在等待里
+    /// 的原驱动仍由那个 child 的终态唤醒。驱动仍在跑却没有这样的 child 时位置还在
+    /// 自己手里:不重开也不另起第二条驱动,那次运行结束时照常发布它自己的终态。
     fn resume_blocked(self: &Arc<Self>) -> Result<bool> {
         let mut resumed = false;
         for (request_id, submission) in self.blocked_inputs() {
@@ -949,6 +950,9 @@ impl Session {
                 continue;
             }
             if submission.is_driving() {
+                if !crate::core::conversation::delegation::has_parked_child(self, &request_id) {
+                    continue;
+                }
                 self.reopen_parked(&submission, &request_id, &record)?;
                 resumed = true;
                 continue;
