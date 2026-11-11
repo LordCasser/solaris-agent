@@ -5,6 +5,7 @@
 //! 与 F6 同链路),完成只能经 `end` 候选。普通文本停止不构成成功:原正文与
 //! 运行时反馈同批入史后沿原 child 继续,消耗原输入的模型调用预算。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use futures_util::FutureExt;
@@ -26,6 +27,7 @@ use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, s
 use crate::core::tool::{
     Batch, FEEDBACK, Flow, OBLIGATION, adopted_calls, request_specs, run_batch, stage_open_closures,
 };
+use crate::definitions::{Channel, ToolDefinition};
 use crate::errors::{Error, Result};
 use crate::session::{
     CHILD_PREFIX, ResolvedConfiguration, Session, Submission, Target, change, deadline_of,
@@ -81,11 +83,11 @@ pub(crate) fn create(
             key,
         });
     }
-    let resolved = allowed_target(
-        session,
-        target,
-        prepared["target"].as_str().unwrap_or_default(),
-    )?;
+    let target_name = prepared["target"].as_str().unwrap_or_default();
+    let resolved = allowed_target(session, target, target_name)?;
+    // 出生面在这一次创建里钉死,并和 turn、开口消息同一批落盘。之后只读记录。
+    let birth = birth_face(session, record, target_name, &resolved.tools)?;
+    let birth_names: Vec<&str> = birth.iter().map(|tool| tool.name.as_str()).collect();
     let (child_turn, child_turn_value) = new_turn(record["requestId"].as_str().unwrap_or_default());
     let conversation_id = new_ref();
     let caller = caller_facts(session, target)?;
@@ -99,6 +101,7 @@ pub(crate) fn create(
         "generation": generation,
         "status": "working",
         "delegationKey": delegation_key,
+        "birthTools": birth_names,
         "material": material.unwrap_or_default(),
         "requestId": record["requestId"],
         "parent": {"conversationKey": caller.0, "conversationId": caller.2, "turnId": turn},
@@ -194,6 +197,119 @@ fn prefix_text(
     )
 }
 
+/// 创建时的用户工具面:四侧求交,未声明的一侧不收紧。
+///
+/// channel 上限、目标配置、原输入冻结选择、创建当时的 execute 授权。交互
+/// channel 的 `tools: None` 与流程 kind 没有 channel 级用户工具,都是上限
+/// 这一侧开放;选择位没打开或输入还没有 `selection` 时选择这一侧开放。
+/// 显式拒绝把该工具剔出面;授权不明不猜测,因为这个面之后不能再放宽。
+/// 顺序沿目标配置的声明。空交集仍可创建,只是没有用户工具。
+fn birth_face(
+    session: &Session,
+    record: &Value,
+    target: &str,
+    tools: &[Arc<ToolDefinition>],
+) -> Result<Vec<Arc<ToolDefinition>>> {
+    let cap = channel_cap(session.channel());
+    let selected = frozen_tool_names(session, record, target)?;
+    let mut face = Vec::new();
+    for tool in tools {
+        if cap.is_some_and(|cap| !cap.iter().any(|name| name == &tool.name)) {
+            continue;
+        }
+        if selected
+            .as_ref()
+            .is_some_and(|names| !names.iter().any(|name| name == &tool.name))
+        {
+            continue;
+        }
+        if authorized_at_birth(session, tool)? {
+            face.push(Arc::clone(tool));
+        }
+    }
+    Ok(face)
+}
+
+/// channel 声明的用户工具上限;没声明时这一侧不参与收紧。
+fn channel_cap(channel: &Channel) -> Option<&[String]> {
+    match channel {
+        Channel::Interactive(declared) => declared.tools.as_deref(),
+        Channel::Generation(_) | Channel::Workflow(_) | Channel::Loop(_) => None,
+    }
+}
+
+/// 原输入在 `delegate:<target>` 上冻结的工具名;该位置没有 `tools` 时不收紧。
+///
+/// 读的是输入记录,不是创建调用携带的执行者事实:调查创建 child 时那份事实
+/// 只有 turn 与 requestId,选择仍在输入上。
+fn frozen_tool_names(
+    session: &Session,
+    record: &Value,
+    target: &str,
+) -> Result<Option<Vec<String>>> {
+    let request_id = record
+        .get("requestId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let input = session.lock().inputs.get(request_id).cloned();
+    let Some(input) = input else {
+        return Ok(None);
+    };
+    selection::selected_tools(&input, &format!("delegate:{target}"))
+}
+
+/// 创建当时这个用户工具是否获 execute 授权。形状与一次派发相同。
+fn authorized_at_birth(session: &Session, tool: &ToolDefinition) -> Result<bool> {
+    match crate::core::tool::dispatch::authorize(
+        session,
+        "execute",
+        json!({"name": tool.name, "arguments": {}}),
+        &tool.sources,
+    ) {
+        Ok(()) => Ok(true),
+        Err(error) if error.code == "forbidden" => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// 记录上的出生面。缺失、不是字符串列表或有重复名都是会话损坏。
+fn recorded_birth(record: &Value) -> Result<Vec<String>> {
+    let names = record
+        .get("birthTools")
+        .and_then(Value::as_array)
+        .ok_or_else(corrupt)?;
+    let mut seen = HashSet::new();
+    let mut recorded = Vec::with_capacity(names.len());
+    for name in names {
+        let name = name.as_str().ok_or_else(corrupt)?;
+        if !seen.insert(name.to_owned()) {
+            return Err(corrupt());
+        }
+        recorded.push(name.to_owned());
+    }
+    Ok(recorded)
+}
+
+/// 本轮实际提供给 child 的用户工具:记录顺序,当前目标定义里已经没有的名字跳过。
+fn offered_tools(session: &Session, key: &str) -> Result<Vec<Arc<ToolDefinition>>> {
+    let names = {
+        let state = session.lock();
+        let conversation = &state.child(key).ok_or_else(corrupt)?.conversation;
+        recorded_birth(conversation)?
+    };
+    let resolved = resolved_target(session, key)?;
+    Ok(names
+        .iter()
+        .filter_map(|name| {
+            resolved
+                .tools
+                .iter()
+                .find(|tool| &tool.name == name)
+                .cloned()
+        })
+        .collect())
+}
+
 /// 创建回执;`wait` 参数供原 conversation_observe 使用。
 fn creation_receipt(value: &Value) -> Value {
     let conversation_id = value["conversationId"].as_str().unwrap_or_default();
@@ -282,9 +398,9 @@ pub(crate) async fn drive(
             .ok_or_else(|| Error::new("missing-end-schema", 400))?;
         let generation = generation_of(session, key);
         let system = specs::specs_for(session, generation);
-        // child 的选择器是它的委派目标:普通工具面与采样身份都取原输入副本。
+        // 普通工具面只读出生记录。采样身份仍取原输入在该目标上的冻结选择。
         let selector = format!("delegate:{}", resolved.configuration.name);
-        let tools = selection::narrow(&resolved.tools, record, &selector)?;
+        let tools = offered_tools(session, key)?;
         let offered = request_specs(&tools, Some(&end), &system);
         let history = session.history_context(Target::Child(key))?;
         let messages = build_interactive_messages(&history.messages);
@@ -444,7 +560,7 @@ pub(crate) async fn drive(
             &submission,
             &owner,
             key,
-            &resolved,
+            &tools,
             &end,
             &calls,
             qualification.clone(),
@@ -464,7 +580,7 @@ async fn run_child_batch(
     submission: &Arc<Submission>,
     record: &Value,
     key: &str,
-    resolved: &ResolvedConfiguration,
+    tools: &[Arc<ToolDefinition>],
     end: &Value,
     calls: &[Value],
     qualification: Option<Arc<dyn Qualification>>,
@@ -522,7 +638,7 @@ async fn run_child_batch(
     let batch = Batch {
         target: Target::Child(key),
         turn: &turn,
-        tools: &resolved.tools,
+        tools,
         end,
         complete: &complete,
         qualification,
@@ -1029,6 +1145,8 @@ fn adopted(
     if !valid {
         return Err(corrupt());
     }
+    // 记录是上限。缺字段或形状不合法的 child 不能进恢复后的投影。
+    recorded_birth(value)?;
     let target = value["target"].as_str().unwrap_or_default();
     binding.target(target).ok_or_else(corrupt)?;
     let state = session.lock();
@@ -1217,5 +1335,27 @@ mod tests {
             receipt["wait"],
             serde_json::json!({"conversationIds": ["c1"], "wait": true})
         );
+    }
+
+    #[test]
+    fn recorded_birth_keeps_declaration_order_and_rejects_an_illegal_face() {
+        let names = super::recorded_birth(&serde_json::json!({"birthTools": ["c", "b"]})).unwrap();
+        assert_eq!(names, vec!["c".to_owned(), "b".to_owned()]);
+        assert!(
+            super::recorded_birth(&serde_json::json!({"birthTools": []}))
+                .unwrap()
+                .is_empty()
+        );
+        for record in [
+            serde_json::json!({}),
+            serde_json::json!({"birthTools": "b"}),
+            serde_json::json!({"birthTools": ["b", 1]}),
+            serde_json::json!({"birthTools": ["b", "b"]}),
+        ] {
+            assert_eq!(
+                super::recorded_birth(&record).unwrap_err().code,
+                "corrupt-session"
+            );
+        }
     }
 }
