@@ -2,7 +2,7 @@
 
 **用途**:让 interactive 主 conversation 与 workflow 调查通过系统 ToolCall 创建并监督 child conversation——`conversation_create`/`conversation_observe`/`conversation_cancel`/`conversation_message` 四个内建生命周期工具、有界递归(maxGeneration)与并发上限(maxChildren)、阻塞等待与等待环检测、ask 闭合快照问答与 send 材料投递、父级成功提交前的子项 join。
 
-**架构位置与职责边界**:本包是 [core/conversation](../README.md) 的关系层——多个 conversation 之间的父子、等待与消息关系;子对话的记录/消息/turn 复用 [core/conversation/main](../main.py) 的既有机制,工具批次/回执/证据复用 [core/tool](../../tool/README.md) 全链路,冻结模型轮次复用 [core/execution/round](../../execution/README.md)。session(`session/session.py` 与 `session/interactive.py`/`workflow.py`/`loop.py`)拥有提交边界、恢复与级联收束;声明解析归 [definitions/delegation](../../../definitions/README.md),装配绑定归 [server](../../../server/README.md)。loop 轮次的调查与主 turn 走同一套关系层:轮内可创建/观测/通信/取消失派 child,轮间无等待关系(F8)。职责详情见 [arch_example/core/conversation/delegation](../../../../../../arch_example/core/conversation/delegation/README.md)。
+**架构位置与职责边界**:本包是 [core/conversation](../README.md) 的关系层——多个 conversation 之间的父子、等待与消息关系;子对话的记录/消息/turn 复用 [core/conversation/main](../main.py) 的既有机制,工具批次/回执/证据复用 [core/tool](../../tool/README.md) 全链路,冻结模型轮次复用 [core/execution/round](../../execution/README.md)。session(`session/session.py` 与 `session/interactive.py`、`session/workflow.py`、`session/loop.py`)拥有提交边界、恢复与级联收束;声明解析归 [definitions/delegation](../../../definitions/README.md),装配绑定归 [server](../../../server/README.md)。loop 轮次的调查与主 turn 走同一套关系层:轮内可创建/观测/通信/取消失派 child,轮间无等待关系(F8)。职责详情见 [arch_example/core/conversation/delegation](../../../../../../arch_example/core/conversation/delegation/README.md)。
 
 **当前功能**(F7、S3):
 

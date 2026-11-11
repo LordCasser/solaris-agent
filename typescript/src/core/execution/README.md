@@ -10,7 +10,7 @@ execution 是 session 主工作的选择与启动入口:接纳先提交输入再
 
 ## 当前能力
 
-已实现 interactive 策略的 turn 推进([interactive/turn.ts](interactive/README.md)),F5 起为「模型请求 ⇄ 工具批次」循环:文本回答收尾 turn,工具批次经 [tool](../tool/README.md) 按冻结的工具批上限执行、原序配对后携带回执继续下一次请求;F6 增加 workflow 策略([workflow](workflow/README.md)):宿主 `advance` 每阶段一次,程序创建的隔离调查复用同一工具批次与回执配对,检查点同批提交、恢复从最后 revision 续行;F8 增加 loop 策略([loop](loop/README.md)):session 只接纳一个固定外部输入,后续轮由服务在每个固定时间点生成为独立 workflow 输入(每轮重跑 `initial`、检查点从空开始、调查记录带轮序),轮终态与调度推进同批提交;generation 的执行驱动仍暂留 [session](../../session/README.md) 层的 `generation.ts`,待回改到本模块。session 的主驱动入口是接纳点的 submit/恢复点的 recover:两者按 channel kind 选择策略并守住终态。
+已实现 interactive 策略的 turn 推进([interactive/turn.ts](interactive/README.md)),F5 起为「模型请求 ⇄ 工具批次」循环:文本回答收尾 turn,工具批次经 [tool](../tool/README.md) 按冻结的工具批上限执行、原序配对后携带回执继续下一次请求;F6 增加 workflow 策略([workflow](workflow/README.md)):宿主 `advance` 每阶段一次,程序创建的隔离调查复用同一工具批次与回执配对,检查点同批提交、恢复从最后 revision 续行;F8 增加 loop 策略([loop](loop/README.md)):session 只接纳一个固定外部输入,后续轮由服务在每个固定时间点生成为独立 workflow 输入(每轮重跑 `initial`、检查点从空开始、调查记录带轮序),轮终态与调度推进同批提交;generation 的执行驱动仍暂留 [session](../../session/README.md) 层的 [`../../session/generation.ts`](../../session/generation.ts),待回改到本模块。session 的主驱动入口是接纳点的 submit/恢复点的 recover:两者按 channel kind 选择策略并守住终态。
 
 generation 在 pending attempt 持久登记之后、发送之前再查一次当前 execute:登记不是发送许可;撤权或无法确认不调用 provider,该 attempt 按同一 id 与 number 记为 failed 且不含 usage,写入被拒(停止或关闭已胜出)则不覆盖那个决定;停止、关闭与期限仍先于这次复核。
 
