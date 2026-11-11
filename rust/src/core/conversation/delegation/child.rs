@@ -149,13 +149,22 @@ fn allowed_target(
     let binding = session
         .delegation()
         .ok_or_else(|| Error::new("corrupt-session", 503))?;
-    let resolved = binding
-        .target(name)
-        .cloned()
-        .ok_or_else(|| Error::new("delegation-target-not-allowed", 400))?;
-    let generation = caller_facts(session, target)?.1 + 1;
-    if generation > binding.max_generation {
-        return Err(Error::new("delegation-generation-limit", 409));
+    let (_, generation, conversation_id) = caller_facts(session, target)?;
+    let mut details = json!({});
+    if !conversation_id.is_empty() {
+        details["conversationId"] = json!(conversation_id);
+    }
+    let Some(resolved) = binding.target(name).cloned() else {
+        details["constraint"] = json!("target");
+        details["target"] = json!(name);
+        return Err(Error::new("delegation-target-not-allowed", 400).with_details(details));
+    };
+    let actual = generation + 1;
+    if actual > binding.max_generation {
+        details["constraint"] = json!("generation");
+        details["limit"] = json!(binding.max_generation);
+        details["actual"] = json!(actual);
+        return Err(Error::new("delegation-generation-limit", 409).with_details(details));
     }
     let working = session
         .lock()
@@ -164,7 +173,10 @@ fn allowed_target(
         .filter(|child| child.conversation["status"] == "working")
         .count() as u64;
     if working >= binding.max_children {
-        return Err(Error::new("delegation-capacity", 409));
+        details["constraint"] = json!("capacity");
+        details["limit"] = json!(binding.max_children);
+        details["actual"] = json!(working);
+        return Err(Error::new("delegation-capacity", 409).with_details(details));
     }
     Ok(resolved)
 }

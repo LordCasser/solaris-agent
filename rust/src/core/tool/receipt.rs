@@ -27,14 +27,33 @@ pub(crate) fn call_id(call: &Value) -> String {
     format!("call:{}", call["callRef"].as_str().unwrap_or_default())
 }
 
-/// 回执 tool 消息的错误文本。
-pub(crate) fn error_text(code: &str) -> String {
+/// 落在 call 记录上的稳定短句。details 不写进这句。
+pub(crate) fn error_message(code: &str) -> String {
     format!("Tool error: {code}.")
 }
 
-/// 一个调用的持久 error 对象:code 是调用方分支的稳定词表,message 是可读细节。
-pub(crate) fn failure(code: &str) -> Value {
-    json!({"code": code, "message": error_text(code)})
+/// 非空 JSON object 才是可保存的诊断;空对象和非对象都省略。
+pub(crate) fn saved_details(details: Option<&Value>) -> Option<&Value> {
+    details.filter(|value| value.as_object().is_some_and(|fields| !fields.is_empty()))
+}
+
+/// 模型可见的错误文本。有诊断时是 `{error:{code,message,details}}`,否则仍是短句。
+pub(crate) fn error_text(code: &str, details: Option<&Value>) -> String {
+    let message = error_message(code);
+    let Some(details) = saved_details(details) else {
+        return message;
+    };
+    serde_json::to_string(&json!({"error": {"code": code, "message": message, "details": details}}))
+        .unwrap_or(message)
+}
+
+/// 一个调用的持久 error 对象。code 是稳定词表,message 保持短句。
+pub(crate) fn failure(code: &str, details: Option<&Value>) -> Value {
+    let mut failure = json!({"code": code, "message": error_message(code)});
+    if let Some(details) = saved_details(details) {
+        failure["details"] = crate::util::clone(details);
+    }
+    failure
 }
 
 /// 一个 artifact 负载的引用标记;`key` 是它的引用字段名。
@@ -129,11 +148,12 @@ pub(crate) fn rejected(
     record: &Value,
     turn: &str,
     code: &str,
+    details: Option<&Value>,
     directory: &Path,
 ) -> crate::errors::Result<Value> {
     let mut value = new_call(call, record, turn, directory)?;
     value["status"] = json!("not-executed");
-    value["error"] = failure(code);
+    value["error"] = failure(code, details);
     Ok(value)
 }
 
@@ -237,9 +257,9 @@ pub(crate) fn stage_unexecuted(
         referenced.push(entry);
         changes.push(change(
             call_id(call),
-            rejected(call, record, turn_id, code, &directory)?,
+            rejected(call, record, turn_id, code, None, &directory)?,
         ));
-        messages.push(tool_value(call, &error_text(code), true));
+        messages.push(tool_value(call, &error_text(code, None), true));
     }
     messages.insert(0, assistant_value(&referenced, response));
     append_messages(
@@ -574,20 +594,20 @@ fn stage_closure(
             } else {
                 "failed"
             });
-            closed["error"] = failure(code);
+            closed["error"] = failure(code, None);
             closed
         }
         Some(_) => return,
         None => {
             let record = json!({"requestId": request_id});
-            match rejected(call, &record, turn_id, code, directory) {
+            match rejected(call, &record, turn_id, code, None, directory) {
                 Ok(value) => value,
                 Err(_) => return,
             }
         }
     };
     changes.push(change(format!("call:{reference}"), value));
-    let receipt_message = tool_value(call, &error_text(code), true);
+    let receipt_message = tool_value(call, &error_text(code, None), true);
     // 回执消息自带 turnId:成组追加会覆盖同一值,扫清路径因此也能带自己的 turn。
     messages.push(change_turn(receipt_message, turn_id));
 }

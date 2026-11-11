@@ -12,9 +12,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use solaris_agent::{
-    ActivityQuery, AgentServer, Authorize, Decision, Delegation, Error, Execute, InteractiveChannel,
-    ModelStream, Protocol, ServerOptions, Session, ToolDefinition, ToolFactsQuery,
-    WorkflowConfiguration, define_delegation, define_interactive_channel,
+    ActivityQuery, AgentServer, Authorize, Decision, Delegation, Error, Execute,
+    InteractiveChannel, ModelStream, Protocol, ServerOptions, Session, ToolDefinition,
+    ToolFactsQuery, WorkflowConfiguration, define_delegation, define_interactive_channel,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -63,11 +63,19 @@ fn tool_result(calls: &[(&str, &str)]) -> Value {
     })
 }
 
-fn echo_call(word: &str) -> Value {
-    tool_result(&[(
-        "echo",
-        &json!({"word": word, "token": SECRET}).to_string(),
-    )])
+fn last_created_id(request: &Value) -> String {
+    let mut found = None;
+    for message in request["payload"]["messages"].as_array().unwrap() {
+        if message["role"] == "tool" {
+            let content: Value =
+                serde_json::from_str(message["content"].as_str().unwrap_or_default())
+                    .unwrap_or(Value::Null);
+            if content["conversationId"].is_string() {
+                found = content["conversationId"].as_str().map(str::to_owned);
+            }
+        }
+    }
+    found.expect("create receipt")
 }
 
 fn create_call(key: &str, target: &str, material: &str) -> Value {
@@ -101,7 +109,9 @@ impl Protocol for ScriptProtocol {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| text_result("answer"));
-        Ok(Box::pin(futures_util::stream::once(async move { Ok(result) })))
+        Ok(Box::pin(futures_util::stream::once(
+            async move { Ok(result) },
+        )))
     }
 }
 
@@ -144,7 +154,7 @@ fn plain_execute() -> Execute {
     })
 }
 
-fn server(
+fn open_server(
     data_dir: &Path,
     protocol: Arc<dyn Protocol>,
     authorize: Authorize,
@@ -227,11 +237,25 @@ fn calls(data_dir: &Path, session_id: &str, name: &str) -> Vec<Value> {
 fn failed_code(data_dir: &Path, session_id: &str, code: &str) -> Value {
     journal_changes(data_dir, session_id)
         .into_iter()
-        .filter(|change| change["id"].as_str().unwrap_or_default().starts_with("call:"))
+        .filter(|change| {
+            change["id"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("call:")
+        })
         .map(|change| change["value"].clone())
         .filter(|value| value["error"]["code"] == code)
         .next_back()
         .unwrap_or_else(|| panic!("missing call {code}"))
+}
+
+fn journal_receipt(data_dir: &Path, session_id: &str, call_ref: &str) -> Value {
+    journal_changes(data_dir, session_id)
+        .into_iter()
+        .map(|change| change["value"].clone())
+        .filter(|value| value["role"] == "tool" && value["callRef"] == call_ref)
+        .next_back()
+        .unwrap_or_else(|| panic!("missing receipt {call_ref}"))
 }
 
 fn receipt(session: &Session, call_ref: &str) -> Value {
@@ -281,7 +305,11 @@ fn ref_for(value: &Value) -> String {
 fn running_read_artifact(data_dir: &Path, session_id: &str) -> bool {
     let mut running = false;
     for change in journal_changes(data_dir, session_id) {
-        if !change["id"].as_str().unwrap_or_default().starts_with("call:") {
+        if !change["id"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("call:")
+        {
             continue;
         }
         let value = &change["value"];
@@ -378,7 +406,12 @@ impl Protocol for Router {
                 continue;
             }
             lane.requests.lock().unwrap().push(request.clone());
-            let item = lane.items.lock().unwrap().pop_front().expect("lane exhausted");
+            let item = lane
+                .items
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("lane exhausted");
             return Ok(Box::pin(futures_util::stream::once(async move {
                 if let Some(gate) = &item.gate {
                     gate.wait().await;
@@ -398,11 +431,11 @@ impl Protocol for Router {
 async fn argument_failures_name_the_field_and_use_a_json_receipt() {
     let directory = TempDir::new();
     let protocol = ScriptProtocol::new(&[
-        echo_call("1"),
+        tool_result(&[("echo", &json!({"word": 1, "token": SECRET}).to_string())]),
         tool_result(&[("echo", "{}")]),
         text_result("done"),
     ]);
-    let server = server(
+    let server = open_server(
         directory.path(),
         protocol.clone(),
         allow(),
@@ -442,7 +475,10 @@ async fn argument_failures_name_the_field_and_use_a_json_receipt() {
             .iter()
             .map(|item| item["details"].clone())
             .collect::<Vec<_>>(),
-        calls.iter().map(|call| call["error"]["details"].clone()).collect::<Vec<_>>()
+        calls
+            .iter()
+            .map(|call| call["error"]["details"].clone())
+            .collect::<Vec<_>>()
     );
     server.close().await;
 }
@@ -463,7 +499,7 @@ async fn source_read_denial_records_material_read_without_the_body() {
         }
         Decision::Allow
     });
-    let server = server(
+    let server = open_server(
         directory.path(),
         ScriptProtocol::new(&[
             tool_result(&[("echo", &json!({"word": SECRET}).to_string())]),
@@ -487,7 +523,9 @@ async fn source_read_denial_records_material_read_without_the_body() {
         json!({"status": "completed", "output": "done"})
     );
     let producer = calls(directory.path(), &session_id, "echo").pop().unwrap();
-    let denied = calls(directory.path(), &session_id, "read_artifact").pop().unwrap();
+    let denied = calls(directory.path(), &session_id, "read_artifact")
+        .pop()
+        .unwrap();
     assert_eq!(denied["status"], "not-executed");
     assert_eq!(denied["error"]["code"], "forbidden");
     assert_eq!(
@@ -518,13 +556,12 @@ async fn source_read_denial_records_material_read_without_the_body() {
 #[tokio::test]
 async fn failure_without_details_keeps_the_legacy_receipt() {
     let directory = TempDir::new();
-    let execute: Execute = Arc::new(|_context| {
-        Box::pin(async { Err(Error::new("tool-failed", 500)) })
-    });
-    let server = server(
+    let execute: Execute =
+        Arc::new(|_context| Box::pin(async { Err(Error::new("tool-failed", 500)) }));
+    let server = open_server(
         directory.path(),
         ScriptProtocol::new(&[
-            tool_result(&[("echo", &json!({"word": "hi", "token": SECRET}).to_string())]),
+            tool_result(&[("echo", r#"{"word": "hi"}"#)]),
             text_result("done"),
         ]),
         allow(),
@@ -540,7 +577,9 @@ async fn failure_without_details_keeps_the_legacy_receipt() {
         session.submit("r1", "q").unwrap().wait().await,
         json!({"status": "completed", "output": "done"})
     );
-    let call = calls(directory.path(), session.session_id(), "echo").pop().unwrap();
+    let call = calls(directory.path(), session.session_id(), "echo")
+        .pop()
+        .unwrap();
     assert_eq!(
         call["error"],
         json!({"code": "tool-failed", "message": "Tool error: tool-failed."})
@@ -561,7 +600,7 @@ async fn failure_without_details_keeps_the_legacy_receipt() {
 async fn details_remain_readable_from_facts_after_a_cold_reopen() {
     let directory = TempDir::new();
     let session_id = Uuid::new_v4().to_string();
-    let server = server(
+    let server = open_server(
         directory.path(),
         ScriptProtocol::new(&[
             tool_result(&[("echo", r#"{"word": false}"#)]),
@@ -579,7 +618,7 @@ async fn details_remain_readable_from_facts_after_a_cold_reopen() {
     session.submit("r1", "q").unwrap().wait().await;
     let original = facts(&session)[0]["details"].clone();
     server.close().await;
-    let server = server(
+    let server = open_server(
         directory.path(),
         ScriptProtocol::new(&[]),
         allow(),
@@ -602,7 +641,7 @@ async fn details_remain_readable_from_facts_after_a_cold_reopen() {
 #[tokio::test]
 async fn unknown_tool_uses_conversation_tools_without_arguments() {
     let directory = TempDir::new();
-    let server = server(
+    let server = open_server(
         directory.path(),
         ScriptProtocol::new(&[
             tool_result(&[("nope", &json!({"password": SECRET}).to_string())]),
@@ -618,7 +657,9 @@ async fn unknown_tool_uses_conversation_tools_without_arguments() {
         .await
         .unwrap();
     session.submit("r1", "q").unwrap().wait().await;
-    let call = calls(directory.path(), session.session_id(), "nope").pop().unwrap();
+    let call = calls(directory.path(), session.session_id(), "nope")
+        .pop()
+        .unwrap();
     assert_eq!(
         call["error"]["details"],
         json!({
@@ -640,10 +681,13 @@ async fn unknown_tool_uses_conversation_tools_without_arguments() {
 #[tokio::test]
 async fn parallel_argument_failure_keeps_the_same_details() {
     let directory = TempDir::new();
-    let server = server(
+    let server = open_server(
         directory.path(),
         ScriptProtocol::new(&[
-            tool_result(&[("echo", r#"{"missing": true}"#), ("echo", r#"{"word": "ok"}"#)]),
+            tool_result(&[
+                ("echo", r#"{"missing": true}"#),
+                ("echo", r#"{"word": "ok"}"#),
+            ]),
             text_result("done"),
         ]),
         allow(),
@@ -684,7 +728,7 @@ async fn target_generation_and_capacity_use_the_spec_vocabulary() {
         ),
         (CHILD_MARKER, Lane::new(vec![])),
     ]);
-    let server = server(
+    let server = open_server(
         directory.path(),
         router,
         allow(),
@@ -696,8 +740,15 @@ async fn target_generation_and_capacity_use_the_spec_vocabulary() {
         .create_session("chat", &session_id, principal(), None)
         .await
         .unwrap();
-    assert_eq!(session.submit("r1", "go").unwrap().wait().await["status"], "completed");
-    let denied = failed_code(directory.path(), &session_id, "delegation-target-not-allowed");
+    assert_eq!(
+        session.submit("r1", "go").unwrap().wait().await["status"],
+        "completed"
+    );
+    let denied = failed_code(
+        directory.path(),
+        &session_id,
+        "delegation-target-not-allowed",
+    );
     assert_eq!(
         denied["error"]["details"],
         json!({
@@ -710,52 +761,20 @@ async fn target_generation_and_capacity_use_the_spec_vocabulary() {
     let body = receipt(&session, denied["callRef"].as_str().unwrap())["content"].clone();
     assert_eq!(parsed_error(body.as_str().unwrap()), denied["error"]);
     server.close().await;
-
-    let release = Arc::new(Latch::default());
-    let started = Arc::new(Latch::default());
-    let release_for_parent = Arc::clone(&release);
-    let router = Router::new(vec![
-        (
-            PARENT_MARKER,
-            Lane::new(vec![
-                plain(create_call("a", "probe", MATERIAL)),
-                gated(started, create_call("b", "probe", MATERIAL)),
-                built(move |_| {
-                    release_for_parent.open();
-                    text_result("done")
-                }),
-            ]),
-        ),
-        (
-            CHILD_MARKER,
-            Lane::new(vec![built(move |_| {
-                started.open();
-                // The child blocks inside this result until the parent releases it.
-                let release = Arc::clone(&release);
-                // The protocol future is async, so block on the latch here by spinning
-                // the runtime-free wait through a dedicated helper below.
-                let _ = &release;
-                text_result("placeholder")
-            })]),
-        ),
-    ]);
-    let _ = router;
 }
 
 #[tokio::test]
 async fn capacity_names_the_working_child_count() {
     let directory = TempDir::new();
     let release = Arc::new(Latch::default());
-    let started = Arc::new(Latch::default());
-    let child_release = Arc::clone(&release);
-    let child_started = Arc::clone(&started);
     let parent_release = Arc::clone(&release);
+    let child_release = Arc::clone(&release);
     let router = Router::new(vec![
         (
             PARENT_MARKER,
             Lane::new(vec![
                 plain(create_call("a", "probe", MATERIAL)),
-                gated(started, create_call("b", "probe", MATERIAL)),
+                plain(create_call("b", "probe", MATERIAL)),
                 built(move |_| {
                     parent_release.open();
                     text_result("done")
@@ -764,13 +783,13 @@ async fn capacity_names_the_working_child_count() {
         ),
         (
             CHILD_MARKER,
-            Lane::new(vec![gated(child_release, {
-                child_started.open();
-                tool_result(&[("end", r#"{"answer": "ok"}"#)])
-            })]),
+            Lane::new(vec![gated(
+                child_release,
+                tool_result(&[("end", r#"{"answer": "ok"}"#)]),
+            )]),
         ),
     ]);
-    let server = server(
+    let server = open_server(
         directory.path(),
         router,
         allow(),
@@ -782,8 +801,15 @@ async fn capacity_names_the_working_child_count() {
         .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
-    assert_eq!(session.submit("r1", "go").unwrap().wait().await["status"], "completed");
-    let capacity = failed_code(directory.path(), session.session_id(), "delegation-capacity");
+    assert_eq!(
+        session.submit("r1", "go").unwrap().wait().await["status"],
+        "completed"
+    );
+    let capacity = failed_code(
+        directory.path(),
+        session.session_id(),
+        "delegation-capacity",
+    );
     assert_eq!(
         capacity["error"]["details"],
         json!({
@@ -805,7 +831,10 @@ async fn generation_names_the_caller_conversation() {
             PARENT_MARKER,
             Lane::new(vec![
                 plain(create_call("a", "probe", MATERIAL)),
-                plain(tool_result(&[("conversation_observe", r#"{"wait": true}"#)])),
+                plain(tool_result(&[(
+                    "conversation_observe",
+                    r#"{"wait": true}"#,
+                )])),
                 plain(text_result("done")),
             ]),
         ),
@@ -820,7 +849,7 @@ async fn generation_names_the_caller_conversation() {
             ]),
         ),
     ]);
-    let server = server(
+    let server = open_server(
         directory.path(),
         router,
         allow(),
@@ -832,7 +861,10 @@ async fn generation_names_the_caller_conversation() {
         .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
         .await
         .unwrap();
-    assert_eq!(session.submit("r1", "go").unwrap().wait().await["status"], "completed");
+    assert_eq!(
+        session.submit("r1", "go").unwrap().wait().await["status"],
+        "completed"
+    );
     let generation = failed_code(
         directory.path(),
         session.session_id(),
@@ -848,7 +880,12 @@ async fn generation_names_the_caller_conversation() {
         })
     );
     assert!(!generation["error"].to_string().contains(MATERIAL));
-    let body = receipt(&session, generation["callRef"].as_str().unwrap())["content"].clone();
+    let body = journal_receipt(
+        directory.path(),
+        session.session_id(),
+        generation["callRef"].as_str().unwrap(),
+    )["content"]
+        .clone();
     assert_eq!(
         parsed_error(body.as_str().unwrap())["details"],
         generation["error"]["details"]
@@ -860,21 +897,22 @@ async fn generation_names_the_caller_conversation() {
 async fn decided_delivery_denial_names_material_read_without_a_source() {
     let directory = TempDir::new();
     let release = Arc::new(Latch::default());
-    let started = Arc::new(Latch::default());
-    let child_release = Arc::clone(&release);
-    let child_started = Arc::clone(&started);
     let parent_release = Arc::clone(&release);
-    let saw_message = Arc::new(AtomicBool::new(false));
-    let seen = Arc::clone(&saw_message);
+    let child_release = Arc::clone(&release);
+    let armed = Arc::new(AtomicBool::new(false));
+    let denied_read = Arc::new(AtomicBool::new(false));
+    let arm = Arc::clone(&armed);
+    let denied_flag = Arc::clone(&denied_read);
     let authorize: Authorize = Arc::new(move |access: &Value| {
         if access["action"] == "execute" && access["tool"]["name"] == "conversation_message" {
-            seen.store(true, Ordering::SeqCst);
+            arm.store(true, Ordering::SeqCst);
             return Decision::Allow;
         }
-        if seen.load(Ordering::SeqCst)
+        if arm.swap(false, Ordering::SeqCst)
             && access["action"] == "read"
             && access.get("tool").is_none()
         {
+            denied_flag.store(true, Ordering::SeqCst);
             return Decision::Deny;
         }
         Decision::Allow
@@ -883,36 +921,15 @@ async fn decided_delivery_denial_names_material_read_without_a_source() {
         (
             PARENT_MARKER,
             Lane::new(vec![
-                plain(create_call("a", "probe", MATERIAL)),
-                gated(
-                    started,
+                plain(create_call("a", "probe", "find it")),
+                built(|request| {
+                    let id = last_created_id(request);
                     tool_result(&[(
                         "conversation_message",
-                        &json!({"mode": "send", "conversationId": "pending", "content": MATERIAL}).to_string(),
-                    )]),
-                ),
-                built(move |request: &Value| {
-                    let _ = request;
-                    parent_release.open();
-                    text_result("done")
+                        &json!({"mode": "send", "conversationId": id, "content": MATERIAL})
+                            .to_string(),
+                    )])
                 }),
-            ]),
-        ),
-        (
-            CHILD_MARKER,
-            Lane::new(vec![gated(child_release, {
-                child_started.open();
-                tool_result(&[("end", r#"{"answer": "ok"}"#)])
-            })]),
-        ),
-    ]);
-    // The send target is filled from the create receipt once the parent asks again.
-    let router = Router::new(vec![
-        (
-            PARENT_MARKER,
-            Lane::new(vec![
-                plain(create_call("a", "probe", MATERIAL)),
-                gated(Arc::clone(&started), tool_result(&[("conversation_message", "{}")])),
                 built(move |_| {
                     parent_release.open();
                     text_result("done")
@@ -921,11 +938,43 @@ async fn decided_delivery_denial_names_material_read_without_a_source() {
         ),
         (
             CHILD_MARKER,
-            Lane::new(vec![gated(child_release, {
-                child_started.open();
-                tool_result(&[("end", r#"{"answer": "ok"}"#)])
-            })]),
+            Lane::new(vec![gated(
+                child_release,
+                tool_result(&[("end", r#"{"answer": "ok"}"#)]),
+            )]),
         ),
     ]);
-    let _ = (router, authorize, saw_message);
+    let server = open_server(
+        directory.path(),
+        router,
+        authorize,
+        None,
+        None,
+        Some(delegation(2, 4)),
+    );
+    let session = server
+        .create_session("chat", &Uuid::new_v4().to_string(), principal(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        session.submit("r1", "go").unwrap().wait().await["status"],
+        "completed"
+    );
+    let denied = failed_code(
+        directory.path(),
+        session.session_id(),
+        "conversation-forbidden",
+    );
+    assert_eq!(
+        denied["error"]["details"],
+        json!({
+            "constraint": "material-read",
+            "conversationId": conversation_id(&session, 0),
+        })
+    );
+    let rendered = denied["error"]["details"].to_string();
+    assert!(!rendered.contains(MATERIAL));
+    assert!(!rendered.contains("sourceTool"));
+    assert!(denied_read.load(Ordering::SeqCst));
+    server.close().await;
 }

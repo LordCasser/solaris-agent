@@ -195,15 +195,15 @@ Rust SHALL 在 `core/tool/parallel.rs` 消费根 [工具批合同](../../../../o
 
 > 来源:旧 native-runtime「Rust 结构化服务错误沿原事实传播」;改写(HTTP 错误体、SSE `result.error`、`Session::watch` 投影尚未交付，`find_input` 的公开输入投影由下文 Input 读取条款约束;新树只有一个 `Error`,没有 thiserror/anyhow 派生与错误 enum 树)。
 
-`src/errors.rs` SHALL 以单个 `pub struct Error { code, status, retryable, retry_after_ms, details }` 表达全部失败,并提供 `Result<T>` 别名:服务侧错误由调用方按共同词表构造 `Error::new(code, status)`;模型协议失败 SHALL 用 `Error::model(code, retryable)`,不可重试映射 502、可重试映射 503;期限到达 SHALL 用 `Error::deadline()`(`deadline`/503 的持久终态原因,不作为对外服务错误抛出)。`From<std::io::Error>` SHALL 一律收敛为 `storage-failed`/503,保留存储失败而不伪装具体原因。`with_details(Value)` SHALL 是唯一携带 details 的入口,SDK 构造的 details 只在两处:`storage/lock.rs` 的 `{"constraint":"storage-owner"}` 与 `core/conversation/delegation/observe.rs` 的 `{"constraint":"wait-cycle","conversationId","targetConversationId"}`。工具失败 SHALL 以 `core/tool/receipt.rs` 的 `failure(code)` 写成 `{code, message}` 落在 call 记录上,委派系统工具失败 MAY 追加同一 `details`,并同时出现在回执文本与 call 记录(`core/conversation/delegation/receipts.rs` 的 `fail`);回执与投影 SHALL NOT 复制工具参数、结果原值或异常路径。`forbidden`/403 不得泄露目标或 session 是否存在。crate SHALL NOT 用 `Display` 承载合同:`impl fmt::Display` 只输出 code,`std::error::Error` 实现仅为满足标准库约定。
+`src/errors.rs` SHALL 以单个 `pub struct Error { code, status, retryable, retry_after_ms, details }` 表达全部失败,并提供 `Result<T>` 别名:服务侧错误由调用方按共同词表构造 `Error::new(code, status)`;模型协议失败 SHALL 用 `Error::model(code, retryable)`,不可重试映射 502、可重试映射 503;期限到达 SHALL 用 `Error::deadline()`(`deadline`/503 的持久终态原因,不作为对外服务错误抛出)。`From<std::io::Error>` SHALL 一律收敛为 `storage-failed`/503,保留存储失败而不伪装具体原因。`with_details(Value)` SHALL 是唯一携带 details 的入口。SDK 构造的 details 是非空 JSON object,空对象与非对象不落盘。已知构造点包括:`storage/lock.rs` 的 `{"constraint":"storage-owner"}`;`core/conversation/delegation/observe.rs` 的 `{"constraint":"wait-cycle","conversationId","targetConversationId"}`;参数校验的 `{"constraint":"arguments","field","expected"}`(`field` 从 `$` 起,`expected` 是声明类型或 `json`/`enum`/`required`/`schema`,不回显提交值);来源读取拒绝的 `{"constraint":"material-read","sourceTool","sourceCallRef","conversationId?"}`;交付读取拒绝的 `{"constraint":"material-read","conversationId?"}`(无来源调用);工具面外名字的 `{"constraint":"conversation-tools","tool","callRef","conversationId?"}`;未声明目标、代数与容量分别为 `target`、`generation`、`capacity`(后两者含 `limit`/`actual` 与调用方 `conversationId`)。工具失败 SHALL 以 `core/tool/receipt.rs` 的 `failure(code, details)` 写成 `{code, message, details?}` 落在 call 记录上,`message` 恒为 `Tool error: {code}.`。有可保存 details 时模型回执 SHALL 是 `{"error":{"code","message","details"}}`;没有时保持该短句。委派系统工具失败沿同一 `failure`/`error_text`(`core/conversation/delegation/receipts.rs`)。回执、details 与 `tool_facts` SHALL NOT 复制工具参数、结果原值或异常路径。普通 `forbidden`(用户工具、end、协调 execute)没有 details。`forbidden`/403 不得泄露目标或 session 是否存在。`tool_facts` 复制非空 object details;缺省、null 与 `{}` 省略,非对象为 `corrupt-session`/503。crate SHALL NOT 用 `Display` 承载合同:`impl fmt::Display` 只输出 code,`std::error::Error` 实现仅为满足标准库约定。
 
 #### Scenario: 未登记 code 与 details 形状
 - **WHEN** 某个失败路径构造了新的 code,或 `with_details` 收到非 object 的 JSON 值
-- **THEN** status 由构造点显式给出、不依赖中央 code→status 表;details 原样成为可观察错误合同的一部分,SDK 自身两处构造点 SHALL 只传对象
+- **THEN** status 由构造点显式给出、不依赖中央 code→status 表;details 原样成为可观察错误合同的一部分,SDK 构造点 SHALL 只传非空对象,空对象与非对象在落盘前省略
 
 #### Scenario: 工具授权拒绝
-- **WHEN** 用户工具派发的授权返回 `Decision::Deny`,或协调工具因当前 read 授权失败
-- **THEN** 前者回执 `forbidden` 且零外部调用、call 记 `not-executed`;后者回执文本与 call 记录带同一 `details`,都不含工具参数或结果原值
+- **WHEN** 用户工具派发的授权返回 `Decision::Deny`,或 SDK 能判定参数、来源读取、未声明目标、代数、容量或工具面外名字失败,或协调工具因当前 read 授权失败
+- **THEN** 用户工具 `Deny` 回执 `forbidden`、零外部调用、call 记 `not-executed` 且没有 details;其余可判定失败的回执 JSON 与 call 记录带同一非空 details,`message` 仍是短句,都不含工具参数、结果原值或异常文本,也不泄露目标是否存在
 
 ### Requirement: 持久时间戳为 ISO-8601 UTC,按解析比较
 
@@ -283,11 +283,11 @@ Rust 的 S6 工具并发声明 SHALL 由 `definitions/interactive_channel.rs`、
 
 #### Scenario: 模型调用冻结面之外的工具
 - **WHEN** 模型在无工具请求中返回 toolCalls,或在冻结面内伪造未提供工具名
-- **THEN** 无工具面按 `unexpected-tool-call` 收束该 turn,冻结面内的未知名按单调用 `tool-not-allowed` 回执落地,均不派发
+- **THEN** 无工具面按 `unexpected-tool-call` 收束该 turn,冻结面内的未知名按单调用 `tool-not-allowed` 回执落地并带 `conversation-tools` details,均不派发
 
 #### Scenario: 解析失败停在授权之前
 - **WHEN** 模型给出的 arguments 无法通过 schema 或宿主 `parse` 抛错
-- **THEN** 该 call 记 `failed`/`invalid-arguments` 并配对回执,宿主既不收到授权问询也不被调用 `execute`
+- **THEN** 该 call 记 `failed`/`invalid-arguments`,回执与 call 记录带同一 `arguments` details,宿主既不收到授权问询也不被调用 `execute`
 
 ### Requirement: 参数与证据的唯一持久副本走内容寻址 artifact
 

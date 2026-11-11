@@ -212,8 +212,12 @@ fn declared_only(prepared: &Value, parameters: &Value) -> Result<()> {
         .as_object()
         .cloned()
         .unwrap_or_default();
-    if fields.keys().any(|key| !declared.contains_key(key)) {
-        return Err(Error::new("invalid-arguments", 400));
+    if let Some(key) = fields.keys().find(|key| !declared.contains_key(*key)) {
+        return Err(Error::new("invalid-arguments", 400).with_details(json!({
+            "constraint": "arguments",
+            "field": crate::core::tool::arguments::argument_field("$", key),
+            "expected": "schema",
+        })));
     }
     Ok(())
 }

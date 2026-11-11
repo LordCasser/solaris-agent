@@ -16,8 +16,9 @@ use crate::util::{expired, remaining};
 /// 准备与授权只产生内存结果；组内后项不得先提交回执。
 enum Prepared {
     Ready(Arc<ToolDefinition>, Value),
-    Rejected(String, Option<Value>),
-    Failed(String),
+    /// code、已知快照、可保存的诊断。
+    Rejected(String, Option<Value>, Option<Value>),
+    Failed(String, Option<Value>),
     Unavailable(Value),
 }
 
@@ -39,7 +40,14 @@ pub(super) async fn run(
         if barrier(&calls[offset]) {
             let call = &calls[offset];
             if batch::oversized(call) {
-                batch::reject(session, record, batch, call, "tool-arguments-too-large")?;
+                batch::reject(
+                    session,
+                    record,
+                    batch,
+                    call,
+                    "tool-arguments-too-large",
+                    None,
+                )?;
             } else {
                 match batch::run_one(session, submission, record, batch, call).await? {
                     batch::Flow::Continue => {}
@@ -100,7 +108,7 @@ async fn run_group(
                 prepared.push(Prepared::Unavailable(value));
                 for (index, call) in calls.iter().enumerate() {
                     match prepared.get(index) {
-                        Some(Prepared::Rejected(code, value)) => {
+                        Some(Prepared::Rejected(code, value, details)) => {
                             batch::reject_prepared(
                                 session,
                                 record,
@@ -108,10 +116,19 @@ async fn run_group(
                                 call,
                                 code,
                                 value.as_ref(),
+                                details.as_ref(),
                             )?;
                         }
-                        Some(Prepared::Failed(code)) => {
-                            batch::fail(session, record, batch, call, code, None)?;
+                        Some(Prepared::Failed(code, details)) => {
+                            batch::fail(
+                                session,
+                                record,
+                                batch,
+                                call,
+                                code,
+                                None,
+                                details.as_ref(),
+                            )?;
                         }
                         entry => {
                             let value = match entry {
@@ -127,12 +144,20 @@ async fn run_group(
                                 call,
                                 "authorization-unavailable",
                                 value,
+                                None,
                             )?;
                         }
                     }
                 }
                 for call in later {
-                    batch::reject(session, record, batch, call, "authorization-unavailable")?;
+                    batch::reject(
+                        session,
+                        record,
+                        batch,
+                        call,
+                        "authorization-unavailable",
+                        None,
+                    )?;
                 }
                 return Err(Error::new("authorization-unavailable", 503));
             }
@@ -185,10 +210,20 @@ async fn run_group(
             return Ok(batch::Flow::Stopped);
         }
         match entry {
-            Prepared::Rejected(code, value) => {
-                batch::reject_prepared(session, record, batch, call, code, value.as_ref())?;
+            Prepared::Rejected(code, value, details) => {
+                batch::reject_prepared(
+                    session,
+                    record,
+                    batch,
+                    call,
+                    code,
+                    value.as_ref(),
+                    details.as_ref(),
+                )?;
             }
-            Prepared::Failed(code) => batch::fail(session, record, batch, call, code, None)?,
+            Prepared::Failed(code, details) => {
+                batch::fail(session, record, batch, call, code, None, details.as_ref())?
+            }
             Prepared::Unavailable(_) => {
                 unreachable!("authorization unknown closes the entire batch before dispatch")
             }
@@ -196,7 +231,15 @@ async fn run_group(
                 Some(Ok(value)) => {
                     batch::settle(session, record, batch, call, Some(definition), value)?
                 }
-                Some(Err(error)) => batch::fail(session, record, batch, call, &error.code, None)?,
+                Some(Err(error)) => batch::fail(
+                    session,
+                    record,
+                    batch,
+                    call,
+                    &error.code,
+                    None,
+                    error.details.as_ref(),
+                )?,
                 None => return Ok(batch::Flow::Stopped),
             },
         }
@@ -206,11 +249,19 @@ async fn run_group(
 
 fn prepare(session: &Session, batch: &batch::Batch<'_>, call: &Value) -> Result<Prepared> {
     if batch::oversized(call) {
-        return Ok(Prepared::Rejected("tool-arguments-too-large".into(), None));
+        return Ok(Prepared::Rejected(
+            "tool-arguments-too-large".into(),
+            None,
+            None,
+        ));
     }
     let name = call["name"].as_str().unwrap_or_default();
     let Some(definition) = batch.tools.iter().find(|tool| tool.name == name) else {
-        return Ok(Prepared::Rejected("tool-not-allowed".into(), None));
+        return Ok(Prepared::Rejected(
+            "tool-not-allowed".into(),
+            None,
+            Some(batch::conversation_tools(session, batch.target, call)),
+        ));
     };
     let value = match arguments::prepare(
         call["arguments"].as_str().unwrap_or_default(),
@@ -218,16 +269,27 @@ fn prepare(session: &Session, batch: &batch::Batch<'_>, call: &Value) -> Result<
         definition.parse.as_ref(),
     ) {
         Ok(value) => value,
-        Err(error) => return Ok(Prepared::Failed(error.code)),
+        Err(error) => {
+            return Ok(Prepared::Failed(
+                error.code,
+                receipt::saved_details(error.details.as_ref()).cloned(),
+            ));
+        }
     };
     if batch::over_stored_limit(&value) {
-        return Ok(Prepared::Rejected("tool-arguments-too-large".into(), None));
+        return Ok(Prepared::Rejected(
+            "tool-arguments-too-large".into(),
+            None,
+            None,
+        ));
     }
     crate::core::execution::qualification::check(session, batch.qualification.as_deref())?;
     let tool = json!({"name": name, "arguments": value});
     match dispatch::authorize(session, "execute", tool, &definition.sources) {
         Ok(()) => Ok(Prepared::Ready(Arc::clone(definition), value)),
-        Err(error) if error.code == "forbidden" => Ok(Prepared::Rejected(error.code, Some(value))),
+        Err(error) if error.code == "forbidden" => {
+            Ok(Prepared::Rejected(error.code, Some(value), None))
+        }
         Err(error) if error.code == "authorization-unavailable" => Ok(Prepared::Unavailable(value)),
         Err(error) => Err(error),
     }

@@ -58,15 +58,8 @@ pub(crate) fn fail(
     qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
     let directory = session.artifacts_dir();
-    let mut failure = receipt::failure(&error.code);
-    if let Some(details) = &error.details {
-        failure["details"] = details.clone();
-    }
-    let mut text = receipt::error_text(&error.code);
-    if let Some(details) = &error.details {
-        text.push(' ');
-        text.push_str(&details.to_string());
-    }
+    let failure = receipt::failure(&error.code, error.details.as_ref());
+    let text = receipt::error_text(&error.code, failure.get("details"));
     let base = match session.call(call["callRef"].as_str().unwrap_or_default()) {
         Some(existing) => existing,
         None => receipt::new_call(call, record, turn, &directory)?,
@@ -96,8 +89,8 @@ pub(crate) fn reject(
     qualification: Option<&dyn Qualification>,
 ) -> Result<()> {
     let directory = session.artifacts_dir();
-    let terminal = receipt::rejected(call, record, turn, code, &directory)?;
-    let message = receipt::tool_value(call, &receipt::error_text(code), true);
+    let terminal = receipt::rejected(call, record, turn, code, None, &directory)?;
+    let message = receipt::tool_value(call, &receipt::error_text(code, None), true);
     commit(session, target, call, terminal, message, &[], qualification)
 }
 

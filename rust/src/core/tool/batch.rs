@@ -94,7 +94,9 @@ pub(crate) async fn run_batch(
                     return Err(Error::new("tool-limit", 400));
                 }
                 let reserve = tree_quota::stored_limit(
-                    state.input(&request_id).and_then(|input| input.get("selection")),
+                    state
+                        .input(&request_id)
+                        .and_then(|input| input.get("selection")),
                     "maxToolCalls",
                 )
                 .is_some();
@@ -126,13 +128,20 @@ pub(crate) async fn run_batch(
     if calls.iter().any(|call| call["name"] == "end") {
         if calls.len() > 1 {
             for call in calls {
-                reject(session, record, batch, call, "invalid-batch")?;
+                reject(session, record, batch, call, "invalid-batch", None)?;
             }
             return Ok(Flow::Continue);
         }
         let call = &calls[0];
         if oversized(call) {
-            reject(session, record, batch, call, "tool-arguments-too-large")?;
+            reject(
+                session,
+                record,
+                batch,
+                call,
+                "tool-arguments-too-large",
+                None,
+            )?;
             return Ok(Flow::Continue);
         }
         return run_end(session, submission, record, batch, call).await;
@@ -142,7 +151,14 @@ pub(crate) async fn run_batch(
     }
     for call in calls {
         if oversized(call) {
-            reject(session, record, batch, call, "tool-arguments-too-large")?;
+            reject(
+                session,
+                record,
+                batch,
+                call,
+                "tool-arguments-too-large",
+                None,
+            )?;
             continue;
         }
         match run_one(session, submission, record, batch, call).await? {
@@ -210,6 +226,44 @@ pub(super) fn over_stored_limit(prepared: &Value) -> bool {
     evidence::serialize(prepared).len() > receipt::ARGUMENTS_MAX_BYTES
 }
 
+fn conversation_id(session: &Session, target: Target<'_>) -> Option<String> {
+    let id = session.conversation_id_of(target);
+    (!id.is_empty()).then_some(id)
+}
+
+fn with_conversation(mut details: Value, session: &Session, target: Target<'_>) -> Value {
+    if let Some(id) = conversation_id(session, target) {
+        details["conversationId"] = json!(id);
+    }
+    details
+}
+
+/// 名字不在这次冻结的工具面上。不含参数。
+pub(super) fn conversation_tools(session: &Session, target: Target<'_>, call: &Value) -> Value {
+    with_conversation(
+        json!({
+            "constraint": "conversation-tools",
+            "tool": call["name"],
+            "callRef": call["callRef"],
+        }),
+        session,
+        target,
+    )
+}
+
+/// 来源读取被拒。只点名产出调用，不含正文或引用。
+pub(super) fn material_read(session: &Session, target: Target<'_>, producer: &Value) -> Value {
+    with_conversation(
+        json!({
+            "constraint": "material-read",
+            "sourceTool": producer["name"],
+            "sourceCallRef": producer["callRef"],
+        }),
+        session,
+        target,
+    )
+}
+
 /// 提交一个未派发调用的 not-executed 终态与配对回执。
 pub(super) fn reject(
     session: &Session,
@@ -217,8 +271,9 @@ pub(super) fn reject(
     batch: &Batch<'_>,
     call: &Value,
     code: &str,
+    details: Option<&Value>,
 ) -> Result<()> {
-    reject_prepared(session, record, batch, call, code, None)
+    reject_prepared(session, record, batch, call, code, None, details)
 }
 
 /// 内存准备阶段的拒绝保留已知快照，回执原序提交时才落盘。
@@ -229,14 +284,23 @@ pub(super) fn reject_prepared(
     call: &Value,
     code: &str,
     prepared: Option<&Value>,
+    details: Option<&Value>,
 ) -> Result<()> {
     qualification::check(session, batch.qualification.as_deref())?;
     let directory = session.artifacts_dir();
-    let mut terminal = receipt::rejected(call, record, batch.turn, code, &directory)?;
+    let error = receipt::failure(code, details);
+    let mut terminal = receipt::rejected(
+        call,
+        record,
+        batch.turn,
+        code,
+        error.get("details"),
+        &directory,
+    )?;
     if let Some(prepared) = prepared {
         terminal["prepared"] = receipt::reference_prepared(prepared, &directory)?;
     }
-    let message = receipt::tool_value(call, &receipt::error_text(code), true);
+    let message = receipt::tool_value(call, &receipt::error_text(code, error.get("details")), true);
     receipt::commit(
         session,
         batch.target,
@@ -255,19 +319,21 @@ pub(super) fn fail(
     call: &Value,
     code: &str,
     evidence_record: Option<Value>,
+    details: Option<&Value>,
 ) -> Result<()> {
     qualification::check(session, batch.qualification.as_deref())?;
     let directory = session.artifacts_dir();
+    let error = receipt::failure(code, details);
     let mut terminal = match session.call(call["callRef"].as_str().unwrap_or_default()) {
         Some(existing) => existing,
         None => receipt::new_call(call, record, batch.turn, &directory)?,
     };
     terminal["status"] = json!("failed");
-    terminal["error"] = receipt::failure(code);
+    terminal["error"] = error.clone();
     if let Some(evidence_record) = evidence_record {
         terminal["evidence"] = evidence_record;
     }
-    let message = receipt::tool_value(call, &receipt::error_text(code), true);
+    let message = receipt::tool_value(call, &receipt::error_text(code, error.get("details")), true);
     receipt::commit(
         session,
         batch.target,
@@ -288,6 +354,7 @@ fn authorize_or_reject(
     action: &str,
     sources: &[String],
     prepared: &Value,
+    denial: Option<&Value>,
 ) -> Result<bool> {
     let tool = json!({"name": name, "arguments": prepared});
     let authorized = dispatch::authorize(session, action, tool, sources);
@@ -295,11 +362,18 @@ fn authorize_or_reject(
     match authorized {
         Ok(()) => Ok(true),
         Err(error) if error.code == "forbidden" => {
-            reject(session, record, batch, call, "forbidden")?;
+            reject(session, record, batch, call, "forbidden", denial)?;
             Ok(false)
         }
         Err(error) if error.code == "authorization-unavailable" => {
-            reject(session, record, batch, call, "authorization-unavailable")?;
+            reject(
+                session,
+                record,
+                batch,
+                call,
+                "authorization-unavailable",
+                None,
+            )?;
             Err(error)
         }
         Err(error) => Err(error),
@@ -322,7 +396,7 @@ fn dispatch_allowed(
         let state = session.lock();
         receipt::settled_close_code(&state, &submission.request_id)
     };
-    reject(session, record, batch, call, &code)?;
+    reject(session, record, batch, call, &code, None)?;
     Ok(false)
 }
 
@@ -356,7 +430,15 @@ pub(super) async fn run_one(
             run_user_call(session, submission, record, batch, call, &definition).await
         }
         None => {
-            reject(session, record, batch, call, "tool-not-allowed")?;
+            let details = conversation_tools(session, batch.target, call);
+            reject(
+                session,
+                record,
+                batch,
+                call,
+                "tool-not-allowed",
+                Some(&details),
+            )?;
             Ok(Flow::Continue)
         }
     }
@@ -379,12 +461,27 @@ async fn run_user_call(
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
-            fail(session, record, batch, call, &error.code, None)?;
+            fail(
+                session,
+                record,
+                batch,
+                call,
+                &error.code,
+                None,
+                error.details.as_ref(),
+            )?;
             return Ok(Flow::Continue);
         }
     };
     if over_stored_limit(&prepared) {
-        reject(session, record, batch, call, "tool-arguments-too-large")?;
+        reject(
+            session,
+            record,
+            batch,
+            call,
+            "tool-arguments-too-large",
+            None,
+        )?;
         return Ok(Flow::Continue);
     }
     receipt::open_running(
@@ -404,6 +501,7 @@ async fn run_user_call(
         "execute",
         &definition.sources,
         &prepared,
+        None,
     )? {
         return Ok(Flow::Continue);
     }
@@ -425,7 +523,15 @@ async fn run_user_call(
     let value = match outcome {
         Ok(value) => value,
         Err(error) => {
-            fail(session, record, batch, call, &error.code, None)?;
+            fail(
+                session,
+                record,
+                batch,
+                call,
+                &error.code,
+                None,
+                error.details.as_ref(),
+            )?;
             return Ok(Flow::Continue);
         }
     };
@@ -493,12 +599,27 @@ fn run_read_artifact(
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
-            fail(session, record, batch, call, &error.code, None)?;
+            fail(
+                session,
+                record,
+                batch,
+                call,
+                &error.code,
+                None,
+                error.details.as_ref(),
+            )?;
             return Ok(Flow::Continue);
         }
     };
     if over_stored_limit(&prepared) {
-        reject(session, record, batch, call, "tool-arguments-too-large")?;
+        reject(
+            session,
+            record,
+            batch,
+            call,
+            "tool-arguments-too-large",
+            None,
+        )?;
         return Ok(Flow::Continue);
     }
     receipt::open_running(
@@ -518,15 +639,32 @@ fn run_read_artifact(
             .find(|record| record["callRef"].as_str() == Some(call_ref.as_str()))
     });
     let Some(producer) = producer else {
-        fail(session, record, batch, call, "artifact-not-found", None)?;
+        fail(
+            session,
+            record,
+            batch,
+            call,
+            "artifact-not-found",
+            None,
+            None,
+        )?;
         return Ok(Flow::Continue);
     };
     if !producer["prepared"].is_object() {
-        fail(session, record, batch, call, "artifact-not-found", None)?;
+        fail(
+            session,
+            record,
+            batch,
+            call,
+            "artifact-not-found",
+            None,
+            None,
+        )?;
         return Ok(Flow::Continue);
     }
     let name = producer["name"].as_str().unwrap_or_default();
     let sources = session.declared_sources(name);
+    let denial = material_read(session, batch.target, producer);
     if !authorize_or_reject(
         session,
         record,
@@ -536,13 +674,22 @@ fn run_read_artifact(
         "read",
         &sources,
         &prepared,
+        Some(&denial),
     )? {
         return Ok(Flow::Continue);
     }
     let producer_prepared = match producer_prepared(session, producer) {
         Ok(prepared) => prepared,
         Err(error) => {
-            fail(session, record, batch, call, &error.code, None)?;
+            fail(
+                session,
+                record,
+                batch,
+                call,
+                &error.code,
+                None,
+                error.details.as_ref(),
+            )?;
             return Ok(Flow::Continue);
         }
     };
@@ -555,6 +702,7 @@ fn run_read_artifact(
         "read",
         &sources,
         &producer_prepared,
+        Some(&denial),
     )? {
         return Ok(Flow::Continue);
     }
@@ -567,7 +715,15 @@ fn run_read_artifact(
     } {
         Ok(value) => value,
         Err(error) => {
-            fail(session, record, batch, call, &error.code, None)?;
+            fail(
+                session,
+                record,
+                batch,
+                call,
+                &error.code,
+                None,
+                error.details.as_ref(),
+            )?;
             return Ok(Flow::Continue);
         }
     };
@@ -595,12 +751,27 @@ async fn run_end(
     let (prepared, output) = match validated {
         Ok(validated) => validated,
         Err(error) => {
-            fail(session, record, batch, call, &error.code, None)?;
+            fail(
+                session,
+                record,
+                batch,
+                call,
+                &error.code,
+                None,
+                error.details.as_ref(),
+            )?;
             return Ok(Flow::Continue);
         }
     };
     if over_stored_limit(&prepared) {
-        reject(session, record, batch, call, "tool-arguments-too-large")?;
+        reject(
+            session,
+            record,
+            batch,
+            call,
+            "tool-arguments-too-large",
+            None,
+        )?;
         return Ok(Flow::Continue);
     }
     receipt::open_running(
@@ -620,6 +791,7 @@ async fn run_end(
         "execute",
         &[],
         &prepared,
+        None,
     )? {
         return Ok(Flow::Continue);
     }
@@ -663,7 +835,17 @@ pub(super) fn settle(
             evidence::shape(&value, &directory)
         }) {
             Ok(evidence_record) => evidence_record,
-            Err(error) => return fail(session, record, batch, call, &error.code, None),
+            Err(error) => {
+                return fail(
+                    session,
+                    record,
+                    batch,
+                    call,
+                    &error.code,
+                    None,
+                    error.details.as_ref(),
+                );
+            }
         };
     let content = match projection::project_qualified(
         session,
@@ -681,6 +863,7 @@ pub(super) fn settle(
                 call,
                 &error.code,
                 Some(evidence_record),
+                error.details.as_ref(),
             );
         }
     };

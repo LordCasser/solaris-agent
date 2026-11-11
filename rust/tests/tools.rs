@@ -938,7 +938,16 @@ async fn cancel_mid_batch_closes_the_call_and_keeps_pairing() {
         .iter()
         .map(|message| message["role"].as_str().unwrap())
         .collect();
-    assert_eq!(roles, ["system", "user", "assistant", "tool", "user"]);
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "tool", "system", "user"]
+    );
+    assert!(
+        messages[4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("停止说明")
+    );
     assert_eq!(messages[3]["callId"], "call_0");
     server.close().await;
 }

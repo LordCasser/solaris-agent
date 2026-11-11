@@ -58,6 +58,9 @@ pub(crate) fn tool_facts(
         if let Some(code) = error_code(call)? {
             item["code"] = json!(code);
         }
+        if let Some(details) = error_details(call)? {
+            item["details"] = details;
+        }
         if let Some(prepared) = call.get("prepared").filter(|value| !value.is_null()) {
             item["prepared"] = prepared_value(reference, prepared, force_refs)?;
         }
@@ -117,6 +120,19 @@ fn error_code(call: &Value) -> Result<Option<&str>> {
     match call.get("error") {
         None | Some(Value::Null) => Ok(None),
         Some(error) => text(error, "code").map(Some),
+    }
+}
+
+/// 复制非空 object 诊断。缺省、null 与空对象省略;非对象是损坏记录。
+fn error_details(call: &Value) -> Result<Option<Value>> {
+    let Some(error) = call.get("error").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    match error.get("details") {
+        None | Some(Value::Null) => Ok(None),
+        Some(details) if details.as_object().is_some_and(|fields| fields.is_empty()) => Ok(None),
+        Some(details) if details.is_object() => Ok(Some(crate::util::clone(details))),
+        Some(_) => Err(corrupt()),
     }
 }
 
@@ -397,6 +413,30 @@ mod tests {
         let mut snapshot = Snapshot::new(kind);
         snapshot.conversation(ROOT, "root-id", "t1");
         snapshot
+    }
+
+    #[test]
+    fn fact_copies_object_details_and_rejects_a_non_object() {
+        let mut snapshot = interactive();
+        snapshot.call("c1", "t1", MAIN, "main-id", "failed", 2);
+        snapshot.records.get_mut("call:c1").unwrap()["error"] = json!({
+            "code": "invalid-arguments",
+            "message": "Tool error: invalid-arguments.",
+            "details": {"constraint": "arguments", "field": "$.word", "expected": "string"}
+        });
+        let item = &snapshot.view("r1", Some("main-id"), None)["items"][0];
+        assert_eq!(item["details"]["field"], "$.word");
+        snapshot.records.get_mut("call:c1").unwrap()["error"]["details"] = json!({});
+        assert!(
+            snapshot.view("r1", Some("main-id"), None)["items"][0]
+                .get("details")
+                .is_none()
+        );
+        snapshot.records.get_mut("call:c1").unwrap()["error"]["details"] = json!("nope");
+        assert_eq!(
+            snapshot.error("r1", Some("main-id"), None),
+            ("corrupt-session".into(), 503)
+        );
     }
 
     #[test]

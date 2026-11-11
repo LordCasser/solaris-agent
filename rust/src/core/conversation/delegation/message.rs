@@ -139,12 +139,21 @@ pub(crate) fn closed_history(session: &Session, entry: &state::Entry) -> Result<
     Ok(messages[..closed].to_vec())
 }
 
-/// 交付材料保留交付时读取授权:当前 read 授权失败即明确拒绝。
-fn require_material_read(session: &Session) -> Result<()> {
+/// 交付材料保留交付时读取授权。
+///
+/// 明确拒绝记为 `conversation-forbidden` 加 `{constraint:"material-read", conversationId?}`。
+/// 这次检查没有来源调用，所以不写 sourceTool。授权不明原样上抛，不补诊断。
+fn require_material_read(session: &Session, conversation_id: &str) -> Result<()> {
     match session.check("read") {
         Ok(()) => Ok(()),
         Err(error) if error.code == "authorization-unavailable" => Err(error),
-        Err(_) => Err(Error::new("conversation-forbidden", 403)),
+        Err(_) => {
+            let mut details = json!({"constraint": "material-read"});
+            if !conversation_id.is_empty() {
+                details["conversationId"] = json!(conversation_id);
+            }
+            Err(Error::new("conversation-forbidden", 403).with_details(details))
+        }
     }
 }
 
@@ -177,6 +186,7 @@ fn send(
     call: &Value,
     prepared: &Value,
 ) -> Result<(Value, Vec<Value>)> {
+    let caller_id = caller_entry(session, target)?.conversation_id;
     let delivery = inbox::deliver(
         TargetKind::NextStep,
         || {
@@ -188,7 +198,7 @@ fn send(
             }
             Ok((caller, entry))
         },
-        || require_material_read(session),
+        || require_material_read(session, &caller_id),
         |(caller, entry)| {
             let call_ref = call["callRef"].as_str().unwrap_or_default().to_owned();
             let record = json!({
@@ -225,6 +235,7 @@ async fn ask(
     let caller = caller_entry(session, target)?;
     let conversation_id = prepared["conversationId"].as_str().unwrap_or_default();
     let entry = state::require_same_tree(session, &caller.key, conversation_id, false)?;
+    require_material_read(session, &caller.conversation_id)?;
     let closed = closed_history(session, &entry)?;
     let through_index = closed
         .last()
