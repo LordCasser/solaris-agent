@@ -39,7 +39,9 @@ fn principal() -> Value {
 }
 
 fn write_skill(root: &Path, relative: &str, text: &str) -> PathBuf {
-    let directory = relative.split('/').fold(root.to_path_buf(), |path, part| path.join(part));
+    let directory = relative
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part));
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join("SKILL.md"), text).unwrap();
     directory
@@ -126,9 +128,9 @@ impl Protocol for Recording {
     async fn stream(&self, request: Value) -> Result<ModelStream, solaris_agent::Error> {
         self.requests.lock().unwrap().push(request);
         let result = json!({"type": "result", "text": "ok", "stop": "stop"});
-        Ok(Box::pin(futures_util::stream::once(async move {
-            Ok(result)
-        })))
+        Ok(Box::pin(futures_util::stream::once(
+            async move { Ok(result) },
+        )))
     }
 }
 
@@ -149,7 +151,12 @@ impl Harness {
         std::fs::create_dir_all(&skills).unwrap();
         let gate = Gate::new();
         let protocol = Recording::new();
-        let server = serve(&data_dir, channel.clone(), protocol.clone(), gate.authorize());
+        let server = serve(
+            &data_dir,
+            channel.clone(),
+            protocol.clone(),
+            gate.authorize(),
+        );
         Self {
             data_dir,
             skills,
@@ -234,9 +241,7 @@ async fn scan_projects_ids_and_hides_bodies() {
         IGNORED,
     )
     .unwrap();
-    harness
-        .replace(channel(&harness.skills, None, false))
-        .await;
+    harness.replace(channel(&harness.skills, None, false)).await;
     let session = harness.create().await;
     let view = session.configuration().unwrap();
     assert_eq!(
@@ -245,25 +250,37 @@ async fn scan_projects_ids_and_hides_bodies() {
     );
     assert_eq!(view["values"]["knowledge"], json!([]));
     let rendered = serde_json::to_string(&view).unwrap();
-    for secret in [SHOWN, HIDDEN, EXTRA, IGNORED, harness.skills.to_str().unwrap()] {
+    for secret in [
+        SHOWN,
+        HIDDEN,
+        EXTRA,
+        IGNORED,
+        harness.skills.to_str().unwrap(),
+    ] {
         assert!(!rendered.contains(secret), "{secret} leaked into the view");
     }
     assert!(!rendered.contains("directory"));
-    let saved = std::fs::read_to_string(snapshot_path(&harness.data_dir, session.session_id())).unwrap();
+    let saved =
+        std::fs::read_to_string(snapshot_path(&harness.data_dir, session.session_id())).unwrap();
     assert!(saved.contains(SHOWN) && saved.contains(HIDDEN));
     assert!(!saved.contains(EXTRA) && !saved.contains(IGNORED));
     let journal = std::fs::read(journal_path(&harness.data_dir, session.session_id())).unwrap();
-    assert!(!journal.windows(SHOWN.len()).any(|window| window == SHOWN.as_bytes()));
+    assert!(
+        !journal
+            .windows(SHOWN.len())
+            .any(|window| window == SHOWN.as_bytes())
+    );
     let snapshot = snapshot_path(&harness.data_dir, session.session_id());
     harness
         .server
         .delete_session("chat", session.session_id())
         .unwrap();
-    assert!(!snapshot.exists(), "deleting the session removes the snapshot");
+    assert!(
+        !snapshot.exists(),
+        "deleting the session removes the snapshot"
+    );
 
-    harness
-        .replace(channel(&harness.skills, None, true))
-        .await;
+    harness.replace(channel(&harness.skills, None, true)).await;
     let opened = harness.create().await;
     assert_eq!(
         opened.configuration().unwrap()["options"]["knowledge"],
@@ -301,15 +318,14 @@ async fn layout_rejection_and_symlink_skip() {
         harness.skills.join("SKILL.md"),
     )
     .unwrap();
-    harness
-        .replace(channel(&harness.skills, None, true))
-        .await;
+    harness.replace(channel(&harness.skills, None, true)).await;
     let found = harness.create().await;
     assert_eq!(
         found.configuration().unwrap()["options"]["knowledge"],
         json!(["real"])
     );
-    let saved = std::fs::read_to_string(snapshot_path(&harness.data_dir, found.session_id())).unwrap();
+    let saved =
+        std::fs::read_to_string(snapshot_path(&harness.data_dir, found.session_id())).unwrap();
     assert!(!saved.contains(LINKED));
 
     let rooted = harness.skills.join("../rooted");
@@ -396,9 +412,7 @@ async fn open_recover_and_rebind_keep_the_snapshot() {
     let mut harness = Harness::open(channel(Path::new("/unused"), None, false));
     write_skill(&harness.skills, "a/review", ORIGINAL);
     write_skill(&harness.skills, "b/review", HIDDEN);
-    harness
-        .replace(channel(&harness.skills, None, false))
-        .await;
+    harness.replace(channel(&harness.skills, None, false)).await;
     let session = harness.create().await;
     let branch_id = session.configuration().unwrap()["branchId"]
         .as_str()
@@ -408,12 +422,18 @@ async fn open_recover_and_rebind_keep_the_snapshot() {
         .configure(&json!({"knowledge": ["a/review"]}), Some(&branch_id))
         .unwrap();
     let first = session.submit("first", "question").unwrap();
-    assert_eq!(first.wait().await, json!({"status": "completed", "output": "ok"}));
+    assert_eq!(
+        first.wait().await,
+        json!({"status": "completed", "output": "ok"})
+    );
     assert!(payload_text(&harness).contains(ORIGINAL));
 
     write_skill(&harness.skills, "a/review", UPDATED);
     let again = session.submit("again", "more").unwrap();
-    assert_eq!(again.wait().await, json!({"status": "completed", "output": "ok"}));
+    assert_eq!(
+        again.wait().await,
+        json!({"status": "completed", "output": "ok"})
+    );
     let sent = payload_text(&harness);
     assert!(sent.contains(ORIGINAL) && !sent.contains(UPDATED));
 
@@ -430,13 +450,20 @@ async fn open_recover_and_rebind_keep_the_snapshot() {
         .configure(&json!({"knowledge": ["a/review"]}), Some(&other_branch))
         .unwrap();
     let fresh = other.submit("fresh", "question").unwrap();
-    assert_eq!(fresh.wait().await, json!({"status": "completed", "output": "ok"}));
+    assert_eq!(
+        fresh.wait().await,
+        json!({"status": "completed", "output": "ok"})
+    );
     assert!(payload_text(&harness).contains(UPDATED));
 
     let session_id = session.session_id().to_owned();
     let declared = harness.channel.clone();
     harness.server.close().await;
-    std::fs::rename(&harness.skills, harness.skills.with_file_name("skills-removed")).unwrap();
+    std::fs::rename(
+        &harness.skills,
+        harness.skills.with_file_name("skills-removed"),
+    )
+    .unwrap();
     harness.protocol = Recording::new();
     harness.server = serve(
         &harness.data_dir,
@@ -467,7 +494,10 @@ async fn open_recover_and_rebind_keep_the_snapshot() {
         .configure(&json!({"knowledge": ["a/review"]}), Some(&branch_id))
         .unwrap();
     let kept = restored.submit("kept", "after").unwrap();
-    assert_eq!(kept.wait().await, json!({"status": "completed", "output": "ok"}));
+    assert_eq!(
+        kept.wait().await,
+        json!({"status": "completed", "output": "ok"})
+    );
     let sent = payload_text(&harness);
     assert!(sent.contains(ORIGINAL) && !sent.contains(UPDATED));
     let (code, _) = error_of(
@@ -494,9 +524,7 @@ async fn selected_skill_is_a_source_and_injected_on_send() {
         IGNORED,
     )
     .unwrap();
-    harness
-        .replace(channel(&harness.skills, None, false))
-        .await;
+    harness.replace(channel(&harness.skills, None, false)).await;
     let session = harness.create().await;
     let branch_id = session.configuration().unwrap()["branchId"]
         .as_str()
@@ -518,7 +546,11 @@ async fn selected_skill_is_a_source_and_injected_on_send() {
     );
     let frozen = frozen_answer(&harness.data_dir, session.session_id());
     assert_eq!(frozen["sources"], json!(["skill:a/review"]));
-    assert!(!serde_json::to_string(&frozen["messages"]).unwrap().contains(SHOWN));
+    assert!(
+        !serde_json::to_string(&frozen["messages"])
+            .unwrap()
+            .contains(SHOWN)
+    );
     let payload = harness.protocol.payload();
     assert!(
         payload["messages"][0]["content"]
@@ -530,8 +562,16 @@ async fn selected_skill_is_a_source_and_injected_on_send() {
     assert!(joined.contains(SHOWN) && joined.contains("skill:a/review"));
     assert!(!joined.contains(HIDDEN) && !joined.contains(IGNORED));
     let journal = std::fs::read(journal_path(&harness.data_dir, session.session_id())).unwrap();
-    assert!(!journal.windows(SHOWN.len()).any(|window| window == SHOWN.as_bytes()));
-    assert!(!journal.windows(HIDDEN.len()).any(|window| window == HIDDEN.as_bytes()));
+    assert!(
+        !journal
+            .windows(SHOWN.len())
+            .any(|window| window == SHOWN.as_bytes())
+    );
+    assert!(
+        !journal
+            .windows(HIDDEN.len())
+            .any(|window| window == HIDDEN.as_bytes())
+    );
     let events = collect(&mut observer).await;
     let rendered = serde_json::to_string(&events).unwrap();
     assert!(!rendered.contains(SHOWN) && !rendered.contains(HIDDEN));
@@ -557,7 +597,8 @@ async fn collect(observer: &mut solaris_agent::WatchStream) -> Vec<Value> {
 }
 
 fn frozen_answer(data_dir: &Path, session_id: &str) -> Value {
-    let lines = String::from_utf8(std::fs::read(journal_path(data_dir, session_id)).unwrap()).unwrap();
+    let lines =
+        String::from_utf8(std::fs::read(journal_path(data_dir, session_id)).unwrap()).unwrap();
     for line in lines.lines() {
         let batch: Value = serde_json::from_str(line).unwrap();
         for change in batch["changes"].as_array().into_iter().flatten() {
@@ -580,9 +621,7 @@ async fn unselected_skill_needs_no_read_permission() {
         .lock()
         .unwrap()
         .insert(json!(["skill:b/review"]).to_string(), Decision::Deny);
-    harness
-        .replace(channel(&harness.skills, None, false))
-        .await;
+    harness.replace(channel(&harness.skills, None, false)).await;
     let session = harness.create().await;
     let branch_id = session.configuration().unwrap()["branchId"]
         .as_str()
@@ -590,20 +629,23 @@ async fn unselected_skill_needs_no_read_permission() {
         .to_owned();
     harness.gate.clear();
     let plain = session.submit("plain", "question").unwrap();
-    assert_eq!(plain.wait().await, json!({"status": "completed", "output": "ok"}));
-    assert!(
-        !harness.gate.actions().iter().any(|item| {
-            item["action"] == "read"
-                && item
-                    .get("sources")
-                    .and_then(Value::as_array)
-                    .is_some_and(|sources| {
-                        sources.iter().any(|source| {
-                            source.as_str().is_some_and(|source| source.contains("skill:"))
-                        })
-                    })
-        })
+    assert_eq!(
+        plain.wait().await,
+        json!({"status": "completed", "output": "ok"})
     );
+    assert!(!harness.gate.actions().iter().any(|item| {
+        item["action"] == "read"
+            && item
+                .get("sources")
+                .and_then(Value::as_array)
+                .is_some_and(|sources| {
+                    sources.iter().any(|source| {
+                        source
+                            .as_str()
+                            .is_some_and(|source| source.contains("skill:"))
+                    })
+                })
+    }));
 
     harness.gate.clear();
     session
@@ -659,7 +701,11 @@ async fn unselected_skill_needs_no_read_permission() {
         .filter(|item| item["action"] == "read" && item.get("sources").is_some())
         .collect();
     assert_eq!(denied.last().unwrap()["sources"], json!(["skill:b/review"]));
-    assert!(!serde_json::to_string(&denied).unwrap().contains("skill:a/review"));
+    assert!(
+        !serde_json::to_string(&denied)
+            .unwrap()
+            .contains("skill:a/review")
+    );
 
     harness
         .gate
@@ -669,10 +715,7 @@ async fn unselected_skill_needs_no_read_permission() {
         .insert(json!(["skill:b/review"]).to_string(), Decision::Unknown);
     harness.gate.clear();
     let (code, status) = error_of(session.submit("unknown", "no"));
-    assert_eq!(
-        (code.as_str(), status),
-        ("authorization-unavailable", 503)
-    );
+    assert_eq!((code.as_str(), status), ("authorization-unavailable", 503));
     assert_eq!(
         std::fs::read(journal_path(&harness.data_dir, session.session_id())).unwrap(),
         before

@@ -377,12 +377,10 @@ fn admit(session: &Arc<Session>, original: &Value, at: &str) {
                     drop(state);
                     let authorized = super::selection::authorize_selected(session, &record);
                     state = session.lock();
-                    match authorized.and_then(|()| {
-                        super::selection::skill_read_current(session, &state, seq)
-                    }) {
-                        Ok(()) => {
-                            commit_round(session, &mut state, original, at, changes, &record)
-                        }
+                    match authorized
+                        .and_then(|()| super::selection::skill_read_current(session, &state, seq))
+                    {
+                        Ok(()) => commit_round(session, &mut state, original, at, changes, &record),
                         Err(error) => Err(error),
                     }
                 }

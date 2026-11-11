@@ -839,15 +839,15 @@ pub(crate) fn stopped_terminal(stop: Option<&Value>, record: &Value) -> Option<V
     Some(stopped)
 }
 
-/// 已保存的停止决定作为一条 running turn 的终态,仅当它点名这条 turn。
+/// 已保存的停止决定作为一条仍开放 turn 的终态,仅当它点名这条 turn。
 ///
 /// 停止之后才抵达的迟到终态不得改写它:turn 以停止决定自己的时刻收尾为
-/// cancelled。没有 `requestId` 的旧形状覆盖所有开放 turn。
+/// cancelled。没有 `requestId` 的旧形状覆盖所有开放 turn。blocked 检查点与
+/// running 一样仍开放,停止决定收尾它而不是把它留在检查点。
 pub(crate) fn stopped_turn(stop: Option<&Value>, turn: &Value) -> Option<Value> {
     let stop = stop?;
-    if turn["status"] != "running"
-        || !addresses(stop, turn["requestId"].as_str().unwrap_or_default())
-    {
+    let open = turn["status"] == "running" || turn["status"] == "blocked";
+    if !open || !addresses(stop, turn["requestId"].as_str().unwrap_or_default()) {
         return None;
     }
     let mut stopped = turn.clone();

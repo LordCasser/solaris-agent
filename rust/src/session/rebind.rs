@@ -14,9 +14,9 @@
 
 use serde_json::{Value, json};
 
+use super::Session;
 use super::read::open_work_of;
 use super::state::change;
-use super::Session;
 use crate::errors::{Error, Result};
 use crate::records::binding as binding_records;
 use crate::records::timeline;

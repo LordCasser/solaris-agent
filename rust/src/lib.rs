@@ -25,6 +25,8 @@ mod util;
 // Clock/use_clock 是持久时间戳、期限判断与 loop 唤醒共用的时间来源注入点:
 // 宿主可换上自己的时钟,测试据此确定地验证固定节拍,而不必等真实时间流过。
 pub use core::execution::WorkflowContext;
+#[cfg(feature = "mcp")]
+pub use core::tool::mcp::{client_from_running, set_require_mcp, set_stdio_transport};
 pub use definitions::{
     Advance, Channel, Delegation, Execute, GenerationChannel, Initial, InstructionPresets,
     InteractiveChannel, LoopChannel, McpToolSource, Parse, Progress, ReadOutput, Replay, ToModel,
@@ -35,8 +37,6 @@ pub use definitions::{
 pub use errors::Error;
 pub use llm::{ModelStream, Protocol};
 pub use server::{AgentServer, ServerOptions};
-#[cfg(feature = "mcp")]
-pub use core::tool::mcp::{client_from_running, set_require_mcp, set_stdio_transport};
 pub use session::{
     ActivityQuery, Authorize, CancelOptions, CancelScope, Decision, InputQuery, MessageQuery,
     QueueChoice, ResolveCredential, Session, Submission, ToolFactsQuery, ToolValueQuery,

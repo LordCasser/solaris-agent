@@ -4,9 +4,6 @@
 //! 结尾的毫秒 ISO 文本。`cancel` 在没有在途轮时不挂起，宿主 `initial` 里用
 //! `now_or_never` 同步跑完那一次停止。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
@@ -16,6 +13,9 @@ use solaris_agent::{
     LoopChannel, ModelStream, Protocol, ResolveCredential, ServerOptions, Session,
     WorkflowConfiguration, WorkflowContext, define_loop_channel, use_clock,
 };
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const START: &str = "2026-01-01T10:00:00.000Z";
@@ -278,11 +278,12 @@ async fn session_stop_before_first_admission_persists() {
     assert!(loops[0]["stoppedAt"].is_string());
     assert!(loops[0].get("anchorAt").is_none());
     assert!(loops[0].get("first").is_none());
-    assert!(
-        !changes(data_dir.path(), &session)
-            .iter()
-            .any(|change| change["id"].as_str().unwrap_or_default().starts_with("input:"))
-    );
+    assert!(!changes(data_dir.path(), &session).iter().any(|change| {
+        change["id"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("input:")
+    }));
     assert!(
         !changes(data_dir.path(), &session)
             .iter()
@@ -417,11 +418,12 @@ async fn stop_during_first_initial_does_not_create_a_round() {
     assert_eq!(loops[0]["rounds"], 0);
     assert!(loops[0].get("anchorAt").is_none());
     assert!(clock.alive().is_empty());
-    assert!(
-        !changes(data_dir.path(), &session)
-            .iter()
-            .any(|change| change["id"].as_str().unwrap_or_default().starts_with("input:"))
-    );
+    assert!(!changes(data_dir.path(), &session).iter().any(|change| {
+        change["id"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("input:")
+    }));
     server.close().await;
 }
 

@@ -237,7 +237,8 @@ fn assemble(
         authorize: tool_authorize(accesses.clone(), decision),
         resolve_credential: secret(),
         protocol: Some(ScriptProtocol::new(results)),
-        mcp_sources: Vec::new(), registered_tools: tool.into_iter().collect(),
+        mcp_sources: Vec::new(),
+        registered_tools: tool.into_iter().collect(),
     };
     let _ = (accesses, executed);
     Fixture {
@@ -310,7 +311,8 @@ async fn request_carries_the_frozen_tool_schema() {
         authorize: Arc::new(|_access: &Value| Decision::Allow),
         resolve_credential: secret(),
         protocol: Some(protocol.clone()),
-        mcp_sources: Vec::new(), registered_tools: vec![echo_tool(plain_execute(), None)],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![echo_tool(plain_execute(), None)],
     };
     let server = AgentServer::create(options).unwrap();
     let session = server
@@ -362,7 +364,8 @@ async fn success_chain_from_call_record_to_next_payload() {
         authorize: tool_authorize(accesses, Decision::Allow),
         resolve_credential: secret(),
         protocol: Some(protocol.clone()),
-        mcp_sources: Vec::new(), registered_tools: vec![echo_tool(execute, None)],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![echo_tool(execute, None)],
     };
     let server = AgentServer::create(options).unwrap();
     let session = server
@@ -435,7 +438,8 @@ async fn success_chain_from_call_record_to_next_payload() {
         authorize: Arc::new(|_access: &Value| Decision::Allow),
         resolve_credential: secret(),
         protocol: Some(ScriptProtocol::new(&[])),
-        mcp_sources: Vec::new(), registered_tools: vec![echo_tool(plain_execute(), None)],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![echo_tool(plain_execute(), None)],
     };
     let reopened = AgentServer::create(reopened_options).unwrap();
     let restored = reopened
@@ -525,7 +529,8 @@ async fn unknown_authorization_blocks_the_whole_turn() {
         authorize: tool_authorize(Arc::new(Mutex::new(Vec::<Value>::new())), Decision::Unknown),
         resolve_credential: secret(),
         protocol: Some(protocol.clone()),
-        mcp_sources: Vec::new(), registered_tools: vec![echo_tool(plain_execute(), None)],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![echo_tool(plain_execute(), None)],
     };
     let server = AgentServer::create(options).unwrap();
     let session = server
@@ -892,7 +897,8 @@ async fn cancel_mid_batch_closes_the_call_and_keeps_pairing() {
         authorize: Arc::new(|_access: &Value| Decision::Allow),
         resolve_credential: secret(),
         protocol: Some(protocol.clone()),
-        mcp_sources: Vec::new(), registered_tools: vec![tool],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![tool],
     };
     let server = AgentServer::create(options).unwrap();
     let session = server
@@ -969,7 +975,8 @@ async fn restart_mid_batch_recovers_with_paired_receipts() {
             authorize: Arc::new(|_access: &Value| Decision::Allow),
             resolve_credential: secret(),
             protocol: Some(protocol),
-            mcp_sources: Vec::new(), registered_tools: vec![tool.clone()],
+            mcp_sources: Vec::new(),
+            registered_tools: vec![tool.clone()],
         };
         AgentServer::create(options).unwrap()
     };
@@ -1000,7 +1007,8 @@ async fn restart_mid_batch_recovers_with_paired_receipts() {
             authorize: Arc::new(|_access: &Value| Decision::Allow),
             resolve_credential: secret(),
             protocol: Some(protocol),
-            mcp_sources: Vec::new(), registered_tools: vec![tool],
+            mcp_sources: Vec::new(),
+            registered_tools: vec![tool],
         };
         AgentServer::create(options).unwrap()
     };
@@ -1102,7 +1110,8 @@ async fn channel_without_tools_rejects_model_tool_calls() {
         authorize: Arc::new(|_access: &Value| Decision::Allow),
         resolve_credential: secret(),
         protocol: Some(protocol.clone()),
-        mcp_sources: Vec::new(), registered_tools: Vec::new(),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
     };
     let server = AgentServer::create(options).unwrap();
     let session = server
@@ -1185,7 +1194,8 @@ fn channel_and_server_tool_assembly_validation() {
         authorize: Arc::new(|_access: &Value| Decision::Allow),
         resolve_credential: secret(),
         protocol: None,
-        mcp_sources: Vec::new(), registered_tools: registered,
+        mcp_sources: Vec::new(),
+        registered_tools: registered,
     };
     let declared = options(vec![tool.clone()], Some(vec!["echo".into()]));
     assert!(AgentServer::create(declared).is_ok(), "已注册名可装配");

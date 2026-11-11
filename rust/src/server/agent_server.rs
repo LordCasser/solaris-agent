@@ -15,9 +15,7 @@ use serde_json::{Value, json};
 use super::options::ServerOptions;
 use crate::core::conversation::init_changes;
 use crate::core::tool::mcp::McpConnection;
-use crate::core::tool::{
-    Registry, artifacts_dir, build_registry, channel_tools, resolved_tools,
-};
+use crate::core::tool::{Registry, artifacts_dir, build_registry, channel_tools, resolved_tools};
 use crate::definitions::provider::SAFE_INTEGER;
 use crate::definitions::{
     Channel, McpToolSource, ToolDefinition, WorkflowChannel, convert_face, define_channel,
@@ -647,8 +645,12 @@ impl AgentServer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut registered = self.local_tools.clone();
-        for (existing, ( _connection, existing_face)) in mcp.iter() {
-            let tools = if *existing == key { &face } else { existing_face };
+        for (existing, (_connection, existing_face)) in mcp.iter() {
+            let tools = if *existing == key {
+                &face
+            } else {
+                existing_face
+            };
             for tool in tools {
                 registered.push((**tool).clone());
             }
@@ -1025,7 +1027,10 @@ struct Refreshed {
 fn mcp_registration(
     local: &[ToolDefinition],
     sources: &[Arc<McpToolSource>],
-) -> Result<(Registry, HashMap<usize, (Arc<McpConnection>, Vec<Arc<ToolDefinition>>)>)> {
+) -> Result<(
+    Registry,
+    HashMap<usize, (Arc<McpConnection>, Vec<Arc<ToolDefinition>>)>,
+)> {
     let mut registered = local.to_vec();
     let mut mcp = HashMap::new();
     for source in sources {
@@ -1069,18 +1074,21 @@ fn refreshed_binding(binding: &Binding, registry: &Registry) -> Binding {
             ..resolved.clone()
         })
         .collect();
-    let delegation = binding.delegation.as_ref().map(|delegation| DelegationBinding {
-        max_generation: delegation.max_generation,
-        max_children: delegation.max_children,
-        targets: delegation
-            .targets
-            .iter()
-            .map(|target| ResolvedConfiguration {
-                tools: resolved_tools(&target.configuration.tools, registry),
-                ..target.clone()
-            })
-            .collect(),
-    });
+    let delegation = binding
+        .delegation
+        .as_ref()
+        .map(|delegation| DelegationBinding {
+            max_generation: delegation.max_generation,
+            max_children: delegation.max_children,
+            targets: delegation
+                .targets
+                .iter()
+                .map(|target| ResolvedConfiguration {
+                    tools: resolved_tools(&target.configuration.tools, registry),
+                    ..target.clone()
+                })
+                .collect(),
+        });
     with_available_hash(Binding {
         available_hash: String::new(),
         channel: binding.channel.clone(),

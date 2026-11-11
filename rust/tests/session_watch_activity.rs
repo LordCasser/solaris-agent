@@ -288,7 +288,8 @@ fn server_with(
     AgentServer::create(ServerOptions {
         data_dir: path.into(),
         channels: vec![channel],
-        mcp_sources: Vec::new(), registered_tools: tools,
+        mcp_sources: Vec::new(),
+        registered_tools: tools,
         providers: vec![provider()],
         authorize: policy.authorize(),
         resolve_credential: Arc::new(move |_, _| {
@@ -540,7 +541,8 @@ async fn the_initial_snapshot_precedes_commits_reentered_through_the_read_callba
     let owner = AgentServer::create(ServerOptions {
         data_dir: directory.path().into(),
         channels: vec![chat()],
-        mcp_sources: Vec::new(), registered_tools: vec![],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![],
         providers: vec![provider()],
         authorize: reenter,
         resolve_credential: Arc::new(|_, _| Ok("secret".into())),
@@ -1071,7 +1073,8 @@ async fn a_panicking_read_callback_ends_the_observation_once() {
     let owner = AgentServer::create(ServerOptions {
         data_dir: directory.path().into(),
         channels: vec![chat()],
-        mcp_sources: Vec::new(), registered_tools: vec![],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![],
         providers: vec![provider()],
         authorize: throwing,
         resolve_credential: Arc::new(|_, _| Ok("secret".into())),

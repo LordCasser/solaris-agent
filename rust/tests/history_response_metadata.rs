@@ -114,7 +114,8 @@ impl Fixture {
                 "baseUrl":endpoint.unwrap_or("https://example.invalid/v1"),
                 "auth":{"scheme":"bearer","credentialRef":"key"},
                 "models":[{"id":"text","contextTokens":20000,"maxOutputTokens":200}]})],
-            mcp_sources: Vec::new(), registered_tools: vec![ToolDefinition {
+            mcp_sources: Vec::new(),
+            registered_tools: vec![ToolDefinition {
                 name: "fetch".into(),
                 description: "Read material".into(),
                 parameters: json!({"type":"object"}),

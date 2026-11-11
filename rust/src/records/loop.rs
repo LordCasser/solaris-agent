@@ -85,8 +85,15 @@ pub(crate) fn admitted(record: &Value, request_id: &str, instant: &str) -> Value
 }
 
 /// 清除活动轮,并把下一时点推进到它收尾时刻之后。
+///
+/// 轮级 `blocked` 随该轮结束:它只描述活动轮的检查点,轮已收尾就不能继续挡住
+/// 下一时点。调度级受阻没有活动轮,不会走到这里。
 pub(crate) fn settled(record: &Value, instant: &str) -> Value {
-    let cleared = revised(record, &[("active", Value::Null)]);
+    let mut cleared = revised(record, &[("active", Value::Null)]);
+    cleared
+        .as_object_mut()
+        .expect("a loop record is an object")
+        .remove("blocked");
     if stopped_at(record).is_some() {
         return cleared;
     }
@@ -327,6 +334,10 @@ mod tests {
             ("blocked", Some("invalid-input"))
         );
         assert!(holds_no_wait(&blocked_record));
+        // 轮级受阻随该轮收尾清除,下一时点才能装上;调度级受阻没有活动轮,不经这里。
+        let resumed = settled(&blocked_record, "2026-01-01T11:00:00.000Z");
+        assert!(resumed.get("blocked").is_none());
+        assert_eq!(schedule_status(&resumed), "waiting");
         assert_eq!(
             schedule_status(&settled(&running, "2026-01-01T11:00:00.000Z")),
             "waiting"

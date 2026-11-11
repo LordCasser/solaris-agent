@@ -213,7 +213,8 @@ fn server(
         authorize,
         resolve_credential: Arc::new(|_principal: &Value, _reference: &str| Ok("secret".into())),
         protocol: Some(protocol),
-        mcp_sources: Vec::new(), registered_tools: vec![fetch_tool()],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![fetch_tool()],
     })
     .unwrap()
 }
@@ -526,7 +527,8 @@ async fn an_own_call_reads_with_the_producing_tool_and_its_declared_sources() {
         authorize: record_into(&accesses),
         resolve_credential: Arc::new(|_principal: &Value, _reference: &str| Ok("secret".into())),
         protocol: Some(protocol),
-        mcp_sources: Vec::new(), registered_tools: vec![tool],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![tool],
     })
     .unwrap();
     let session = server
@@ -665,7 +667,8 @@ async fn a_denied_read_keeps_the_fact_and_evidence_unreadable() {
         authorize,
         resolve_credential: Arc::new(|_principal: &Value, _reference: &str| Ok("secret".into())),
         protocol: Some(protocol),
-        mcp_sources: Vec::new(), registered_tools: vec![tool],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![tool],
     })
     .unwrap();
     let session = server

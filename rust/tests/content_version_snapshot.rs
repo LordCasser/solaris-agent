@@ -92,7 +92,8 @@ fn server(path: &Path, version: &str, source: &str) -> AgentServer {
         }),
         resolve_credential: Arc::new(|_, _| panic!("credential must not run")),
         protocol: Some(Arc::new(NoModel)),
-        mcp_sources: Vec::new(), registered_tools: vec![ToolDefinition {
+        mcp_sources: Vec::new(),
+        registered_tools: vec![ToolDefinition {
             name: "selected".into(),
             description: "test".into(),
             parameters: json!({"type":"object"}),

@@ -184,7 +184,8 @@ mod tests {
             (8192, 1_000_000, Some(12 * mib), mib, 12 * mib),
         ];
         for (max_output, context, limit, semantic, transport) in cases {
-            let mut model = json!({"id":"text","maxOutputTokens":max_output,"contextTokens":context});
+            let mut model =
+                json!({"id":"text","maxOutputTokens":max_output,"contextTokens":context});
             if let Some(limit) = limit {
                 model["streamByteLimit"] = json!(limit);
             }
@@ -643,7 +644,11 @@ mod protocol_limits {
             )
         };
         // 两帧都低于 1 MiB,合计越过语义地板,所以失败码来自语义而不是单帧。
-        let base = serve(format!("{}{}", piece(&"a".repeat(600_000)), piece(&"a".repeat(500_000))));
+        let base = serve(format!(
+            "{}{}",
+            piece(&"a".repeat(600_000)),
+            piece(&"a".repeat(500_000))
+        ));
         let error = finish(&base, 8192).await.expect_err("semantic overflow");
         assert_eq!(error.code, "model-output-too-large");
         assert!(!error.retryable);

@@ -26,8 +26,8 @@ pub use delegation::{Delegation, define_delegation};
 pub use generation_channel::{GenerationChannel, ReadOutput, define_generation_channel};
 pub use interactive_channel::{InteractiveChannel, define_interactive_channel};
 pub use loop_channel::{LoopChannel, define_loop_channel};
-pub use mcp_tool::{McpToolSource, define_mcp_tools};
 pub(crate) use mcp_tool::convert_face;
+pub use mcp_tool::{McpToolSource, define_mcp_tools};
 pub(crate) use provider::{split_model, validate_provider};
 pub use tool::{Execute, Parse, Replay, ToModel, ToolDefinition, define_tool};
 pub use workflow_channel::{

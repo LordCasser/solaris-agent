@@ -173,7 +173,8 @@ fn server(data_dir: &Path, limit: Option<u64>) -> AgentServer {
         authorize: Arc::new(|_access: &Value| Decision::Allow),
         resolve_credential: Arc::new(|_principal: &Value, _reference: &str| Ok("secret".into())),
         protocol: Some(Arc::new(NoopProtocol)),
-        mcp_sources: Vec::new(), registered_tools: Vec::new(),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
     })
     .unwrap()
 }

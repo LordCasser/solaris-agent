@@ -265,7 +265,8 @@ fn options(
         authorize,
         resolve_credential: Arc::new(|_principal: &Value, _reference: &str| Ok("secret".into())),
         protocol: Some(protocol),
-        mcp_sources: Vec::new(), registered_tools: Vec::new(),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
     }
 }
 

@@ -164,7 +164,8 @@ impl Fixture {
                 "baseUrl":endpoint.unwrap_or("https://example.invalid/v1"),
                 "auth":{"scheme":"bearer","credentialRef":"key"},
                 "models":[{"id":"text","contextTokens":window,"maxOutputTokens":200}]})],
-            mcp_sources: Vec::new(), registered_tools: tools,
+            mcp_sources: Vec::new(),
+            registered_tools: tools,
             authorize: Arc::new(|_: &Value| Decision::Allow) as Authorize,
             resolve_credential: Arc::new(move |_, _| {
                 credentials.fetch_add(1, Ordering::SeqCst);

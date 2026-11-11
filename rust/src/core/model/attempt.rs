@@ -157,6 +157,14 @@ pub(crate) fn succeeded_attempt(result: &Value, started_at: Option<&str>) -> Val
     record
 }
 
+/// 重发同一冻结请求时把递增序号写进记录;首次发送保持 number 1。
+pub(crate) fn with_number(mut record: Value, number: u64) -> Value {
+    if number != 1 {
+        record["number"] = json!(number);
+    }
+    record
+}
+
 /// 失败 attempt 的持久记录;开始时间沿用其 pending 登记。
 pub(crate) fn failed_attempt(code: &str, started_at: Option<&str>) -> Value {
     let mut record =

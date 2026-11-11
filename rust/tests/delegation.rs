@@ -291,7 +291,8 @@ fn assemble(
         authorize: Arc::new(|_access: &Value| Decision::Allow) as Authorize,
         resolve_credential: secret(),
         protocol: Some(protocol),
-        mcp_sources: Vec::new(), registered_tools: Vec::new(),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
     };
     AgentServer::create(options).unwrap()
 }

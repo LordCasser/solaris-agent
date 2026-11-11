@@ -166,7 +166,8 @@ fn server(
     AgentServer::create(ServerOptions {
         data_dir: path.into(),
         channels: vec![channel(probe, looped, projected)],
-        mcp_sources: Vec::new(), registered_tools: vec![],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![],
         providers: vec![
             json!({"id":"prov","type":"chat-completions","baseUrl":"https://example.invalid/v1",
             "auth":{"scheme":"bearer","credentialRef":"key"},

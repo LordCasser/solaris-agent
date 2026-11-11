@@ -59,10 +59,7 @@ pub(crate) fn snapshot_path(journal_path: &Path) -> PathBuf {
 }
 
 /// 原子替换这份快照。不碰 journal。
-pub(crate) fn write_snapshot(
-    journal_path: &Path,
-    bodies: &BTreeMap<String, String>,
-) -> Result<()> {
+pub(crate) fn write_snapshot(journal_path: &Path, bodies: &BTreeMap<String, String>) -> Result<()> {
     let target = snapshot_path(journal_path);
     let temporary = target.with_file_name(format!(
         "{}.tmp",

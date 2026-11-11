@@ -263,7 +263,8 @@ fn server_with(
     AgentServer::create(ServerOptions {
         data_dir: path.into(),
         channels: vec![channel],
-        mcp_sources: Vec::new(), registered_tools: tools,
+        mcp_sources: Vec::new(),
+        registered_tools: tools,
         providers: vec![provider(window)],
         authorize: policy.authorize(),
         resolve_credential: Arc::new(|_, _| Ok("secret".into())),

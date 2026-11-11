@@ -79,11 +79,12 @@ impl Invocation {
                 return Err(invalid());
             }
         }
+        // 活动轮仍可推进,即使调度还记着这轮的 blocked:那是检查点,不是另一轮。
+        // 定时器由 holds_no_wait 压住,轮的真实终态才清掉 blocked。调度级受阻
+        // 没有 active,这里同样拒绝。
         if self.session.channel().is_loop()
             && !state.schedule.as_ref().is_some_and(|schedule| {
-                schedule["active"] == self.request_id
-                    && schedule.get("stoppedAt").is_none()
-                    && schedule.get("blocked").is_none()
+                schedule["active"] == self.request_id && schedule.get("stoppedAt").is_none()
             })
         {
             return Err(invalid());

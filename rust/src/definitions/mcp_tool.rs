@@ -146,7 +146,10 @@ pub(crate) fn convert_face(
         face.push(define_tool(ToolDefinition {
             name,
             description,
-            parameters: parameters(tool.input_schema.as_ref(), &format!("{}{}", source.name_prefix(), tool.name))?,
+            parameters: parameters(
+                tool.input_schema.as_ref(),
+                &format!("{}{}", source.name_prefix(), tool.name),
+            )?,
             parse: None,
             execute: Arc::new(move |context| execute(Arc::clone(&live), mcp_name.clone(), context)),
             to_model: None,

@@ -7,8 +7,7 @@
 //! 1. 过期前缀之后仍有有效项:前缀按原接纳顺序 discarded/`deadline`,有效项按
 //!    原 `acceptedAt`/`deadlineAt` 晋升(提升不重算期限)。
 //! 2. 队列全部过期:只提交丢弃批,不启动任何 turn,两条等待方都拿到 discarded。
-//! 3. 更早的 blocked turn 仍挡住队列:挡住期间过期项不被处置;阻塞解除后队列
-//!    才逐条判定,过期项丢弃、有效项按序启动。
+//! 3. 到期的 blocked turn 按 deadline 收尾,队列随这次失败级联丢弃,不启动后继。
 //!
 //! 过期项没有任何 turn、用户消息或模型调用。时钟是进程级单点,三个场景串行
 //! 安装;所有等待都有界,卡死会表现为断言失败而不是测试挂起。
@@ -232,7 +231,8 @@ fn interactive_server(
         authorize,
         resolve_credential: secret(),
         protocol: Some(protocol),
-        mcp_sources: Vec::new(), registered_tools: Vec::new(),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
     };
     AgentServer::create(options).unwrap()
 }
@@ -505,10 +505,10 @@ async fn a_queue_of_only_expired_inputs_finishes_every_waiter_without_a_turn() {
     close(reopened).await;
 }
 
-// ---- ③ 更早的 blocked turn 仍挡住队列,不越位处置 ---------------------
+// ---- ③ 到期的 blocked turn 收成 deadline,不启动队列 -------------------
 
 #[tokio::test]
-async fn a_blocked_head_holds_the_queue_before_the_expired_prefix_is_settled() {
+async fn an_expired_blocked_turn_settles_without_starting_the_queue() {
     let _serial = CLOCK_LOCK.lock().await;
     let clock = FakeClock::install();
     let data_dir = TempDir::new();
@@ -517,62 +517,53 @@ async fn a_blocked_head_holds_the_queue_before_the_expired_prefix_is_settled() {
     let session = create(&server).await;
     let session_id = session.session_id().to_owned();
 
-    let blocked = submit(&session, "r1", "q1").await;
+    let first = submit(&session, "r1", "q1").await;
     assert_eq!(
-        bounded(blocked.wait()).await,
+        bounded(first.wait()).await,
         json!({"status": "blocked", "code": "authorization-unavailable"})
     );
     let _second = submit(&session, "r2", "q2").await;
     clock.at(AT_10S);
     let _third = submit(&session, "r3", "q3").await;
+    let deadline = values(&changes(data_dir.path(), &session), "input:r1")
+        .pop()
+        .unwrap()["deadlineAt"]
+        .clone();
     close(server).await;
 
-    // 停机跨过 r2 的期限(10:01:00)但不跨过 r3 的(10:01:10)。
+    // 停机跨过 r1 自己的期限:blocked 不暂停期限,按 deadline 收尾。
     clock.at(AT_65S);
     let reopened = interactive_server(data_dir.path(), answer.clone(), allow_all());
     let restored = reopen(&reopened, &session_id).await;
+    let blocked = submit(&restored, "r1", "q1").await;
+    let second = submit(&restored, "r2", "q2").await;
+    let third = submit(&restored, "r3", "q3").await;
     assert_eq!(
         restored.recover().unwrap(),
         false,
-        "更早的 blocked turn 挡住队列时,提升不越过它"
+        "到期的 blocked turn 收尾后队列已空,没有后继可启动"
     );
+    assert_eq!(
+        bounded(blocked.wait()).await,
+        json!({"status": "failed", "code": "deadline"})
+    );
+    for queued in [second, third] {
+        assert_eq!(
+            bounded(queued.wait()).await,
+            json!({"status": "discarded", "code": "deadline"})
+        );
+    }
     let log = changes(data_dir.path(), &restored);
     assert_eq!(
-        statuses(&log, "input:r2"),
-        ["queued"],
-        "被挡住期间过期项不被提前处置"
+        values(&log, "input:r1").pop().unwrap()["deadlineAt"],
+        deadline,
+        "收尾不改原期限"
     );
-    assert!(turns(&log, "r2").is_empty());
-    assert!(turns(&log, "r3").is_empty());
-    assert_eq!(answer.calls(), 0, "挡住期间不启动任何 turn");
-
-    // 解除阻塞之后,队列才逐条判定:过期前缀丢弃,有效项按原时刻启动。
-    assert_eq!(
-        restored
-            .cancel(CancelOptions {
-                queue: Some(QueueChoice::Preserve),
-                ..Default::default()
-            })
-            .await
-            .unwrap(),
-        json!({"status": "cancelled"})
-    );
-    let dropped = submit(&restored, "r2", "q2").await;
-    assert_eq!(
-        bounded(dropped.wait()).await,
-        json!({"status": "discarded", "code": "deadline"})
-    );
-    let kept = submit(&restored, "r3", "q3").await;
-    assert_eq!(
-        bounded(kept.wait()).await,
-        json!({"status": "completed", "output": "reply-3"})
-    );
-
-    let log = changes(data_dir.path(), &restored);
+    let turn = turns(&log, "r1").pop().unwrap();
+    assert_eq!(turn["status"], "failed");
+    assert_eq!(turn["code"], "deadline");
     assert_discarded_without_turn(&log, "r2", "q2");
-    let admitted = values(&log, "input:r3").pop().unwrap();
-    assert_eq!(admitted["acceptedAt"], AT_10S);
-    assert_eq!(admitted["deadlineAt"], "2026-01-01T10:01:10.000Z");
-    assert_eq!(answer.calls(), 1);
+    assert_discarded_without_turn(&log, "r3", "q3");
+    assert_eq!(answer.calls(), 0, "到期收尾不启动任何 turn");
     close(reopened).await;
 }

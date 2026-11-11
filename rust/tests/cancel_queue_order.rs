@@ -121,7 +121,8 @@ fn assemble(data_dir: &Path, protocol: Arc<dyn Protocol>) -> AgentServer {
         authorize: Arc::new(|_| Decision::Allow),
         resolve_credential,
         protocol: Some(protocol),
-        mcp_sources: Vec::new(), registered_tools: Vec::new(),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
     })
     .unwrap()
 }

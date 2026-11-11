@@ -262,7 +262,8 @@ fn assemble_with(
         authorize,
         resolve_credential: secret(),
         protocol: Some(protocol),
-        mcp_sources: Vec::new(), registered_tools: Vec::new(),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
     })
     .unwrap()
 }

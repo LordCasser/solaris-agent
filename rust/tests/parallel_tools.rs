@@ -190,7 +190,8 @@ fn server(
         authorize,
         resolve_credential: Arc::new(|_, _| Ok("secret".into())),
         protocol: Some(protocol),
-        mcp_sources: Vec::new(), registered_tools: vec![tool],
+        mcp_sources: Vec::new(),
+        registered_tools: vec![tool],
     })
     .unwrap()
 }

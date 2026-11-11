@@ -445,7 +445,13 @@ async fn token_scale_and_stream_byte_limit_override() {
     );
     assert!(wide.len() > 8 * MIB);
     assert!(wide.len() < 9_600_000);
-    let observed = drive(wide, one_model(300_000, 1_000_000, None), "prov/text", false).await;
+    let observed = drive(
+        wide,
+        one_model(300_000, 1_000_000, None),
+        "prov/text",
+        false,
+    )
+    .await;
     assert_eq!(observed.outcome["output"], "ok");
 
     let tight = format!(
@@ -466,7 +472,13 @@ async fn token_scale_and_stream_byte_limit_override() {
 
     let held = format!("{tight}{}{}", finish("stop"), done());
     assert!(held.len() < 9_600_000);
-    let observed = drive(held, one_model(300_000, 1_000_000, None), "prov/text", false).await;
+    let observed = drive(
+        held,
+        one_model(300_000, 1_000_000, None),
+        "prov/text",
+        false,
+    )
+    .await;
     assert_eq!(observed.outcome["output"], "ok");
 
     let huge = format!(
@@ -614,7 +626,14 @@ async fn stream_byte_limit_declaration_is_a_positive_integer_up_to_64_mib() {
             "streamByteLimit": value
         }])
     };
-    for value in [json!(0), json!(-1), json!(true), json!(1.5), json!("1024"), json!(cap + 1)] {
+    for value in [
+        json!(0),
+        json!(-1),
+        json!(true),
+        json!(1.5),
+        json!("1024"),
+        json!(cap + 1),
+    ] {
         match assemble(models(value.clone())) {
             Err(error) => {
                 assert_eq!(error.code, "invalid-model", "{value}");

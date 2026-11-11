@@ -150,7 +150,7 @@ pub(crate) fn fail_input(
     terminal["status"] = json!("failed");
     terminal["code"] = json!(code);
     terminal["failedAt"] = json!(now());
-    publish(session, submission, request_id, terminal, code, true)
+    publish(session, submission, request_id, terminal, code, true, false)
 }
 
 /// 组装停止批:停止决定、cancelled 终态、调查闭合与调度 revision。
@@ -303,6 +303,7 @@ pub(crate) fn settle(session: &Arc<Session>) -> Result<Option<Resume>> {
             stopped,
             "cancelled",
             false,
+            false,
         )?;
         return Ok(Some(schedule_resume(session)));
     }
@@ -317,6 +318,7 @@ pub(crate) fn settle(session: &Arc<Session>) -> Result<Option<Resume>> {
             &request_id,
             terminal,
             "result-unknown",
+            false,
             false,
         )?;
         return Ok(Some(schedule_resume(session)));
@@ -336,6 +338,26 @@ fn schedule_resume(session: &Session) -> Resume {
     }
 }
 
+/// 收尾一条 blocked 的 workflow/loop 输入:停止决定或到期。
+///
+/// 替换 blocked 检查点,调查按没人判过的 `result-unknown` 闭合,不重装定时器。
+pub(crate) fn close_blocked(
+    session: &Session,
+    submission: &Submission,
+    request_id: &str,
+    terminal: Value,
+) -> Result<()> {
+    publish(
+        session,
+        submission,
+        request_id,
+        terminal,
+        "result-unknown",
+        false,
+        true,
+    )
+}
+
 /// 提交一条 workflow 输入的终态并发布投影;活动调查同批闭合。
 ///
 /// 停止决定晚于终态时以它的收尾为准;已收尾的记录不再改写。调查闭合原因
@@ -352,13 +374,16 @@ fn publish(
     terminal: Value,
     closure_code: &str,
     rearm: bool,
+    replace_blocked: bool,
 ) -> Result<()> {
     // 关闭已开始:终态与调查闭合都不提交,检查点保持可恢复。
     if session.closing() {
         return Ok(());
     }
     let mut state = session.lock();
-    if state.input(request_id).is_none_or(settled_record) {
+    if state.input(request_id).is_none_or(|record| {
+        settled_record(record) && !(replace_blocked && record["status"] == "blocked")
+    }) {
         return Ok(());
     }
     let terminal = stopped_terminal(state.stop.as_ref(), &terminal).unwrap_or(terminal);

@@ -63,7 +63,11 @@ impl Session {
         let Some(current) = state.turns.get(turn).cloned() else {
             return Ok(false);
         };
-        if current["status"] != "running" || self.closing() {
+        // blocked 检查点仍开放:停止与到期收尾要能关掉它。普通完成不能把检查点
+        // 写成成功,那是续行之后的事。
+        let open = current["status"] == "running"
+            || (current["status"] == "blocked" && status != "completed");
+        if !open || self.closing() {
             return Ok(false);
         }
         let by_stop = stopped_turn(state.stop.as_ref(), &current);
@@ -409,6 +413,29 @@ impl Session {
         }
         Ok(false)
     }
+}
+
+/// 显式续行重新打开一条 blocked turn:回到 running,去掉检查点的原因与时刻。
+///
+/// 不新建 turn、不改队列。续行写在 `execute` 放行之后,这里只落事实。
+pub(crate) fn reopen_turn(session: &Arc<Session>, turn: &str) -> Result<()> {
+    let mut state = session.lock();
+    let Some(current) = state.turns.get(turn).cloned() else {
+        return Err(corrupt());
+    };
+    if current["status"] != "blocked" || session.closing() {
+        return Ok(());
+    }
+    let mut reopened = current;
+    reopened["status"] = json!("running");
+    reopened.as_object_mut().map(|object| {
+        object.remove("code");
+        object.remove("blockedAt");
+    });
+    let changes = vec![change(turn_id(turn), reopened)];
+    state.append(&changes)?;
+    state.apply(&changes);
+    Ok(())
 }
 
 /// 在锁内把队首纳入:同批创建它的 running turn、绑定与用户消息。

@@ -103,10 +103,12 @@ pub(crate) fn require_mcp() -> Result<()> {
     }
     #[cfg(not(feature = "mcp"))]
     {
-        return Err(Error::new("unsupported-capability", 400).with_details(json!({
-            "capability": "mcp",
-            "install": MCP_INSTALL,
-        })));
+        return Err(
+            Error::new("unsupported-capability", 400).with_details(json!({
+                "capability": "mcp",
+                "install": MCP_INSTALL,
+            })),
+        );
     }
     #[cfg(feature = "mcp")]
     {
@@ -193,10 +195,12 @@ async fn open_client(source: &McpDeclaredSource) -> Result<Arc<dyn McpClient>> {
     #[cfg(not(feature = "mcp"))]
     {
         let _ = source;
-        Err(Error::new("unsupported-capability", 400).with_details(json!({
-            "capability": "mcp",
-            "install": MCP_INSTALL,
-        })))
+        Err(
+            Error::new("unsupported-capability", 400).with_details(json!({
+                "capability": "mcp",
+                "install": MCP_INSTALL,
+            })),
+        )
     }
 }
 
@@ -241,7 +245,9 @@ mod stdio {
     use std::pin::Pin;
     use std::sync::Arc;
 
-    use rmcp::model::{CallToolRequestParams, CallToolResponse, ContentBlock, PaginatedRequestParams};
+    use rmcp::model::{
+        CallToolRequestParams, CallToolResponse, ContentBlock, PaginatedRequestParams,
+    };
     use rmcp::service::{RoleClient, RunningService, ServiceExt};
     use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
     use serde_json::{Map, Value};
@@ -351,29 +357,29 @@ mod stdio {
             name: String,
             arguments: Option<Map<String, Value>>,
         ) -> Result<McpCallResult> {
-                let running = self.running().await?;
-                let mut params = CallToolRequestParams::new(name);
-                if let Some(arguments) = arguments {
-                    params = params.with_arguments(arguments);
-                }
-                let response = running
-                    .call_tool_once(params)
-                    .await
-                    .map_err(service_error)?;
-                let CallToolResponse::Complete(result) = response else {
-                    return Err(Error::new("invalid-tool-result", 400));
-                };
-                Ok(McpCallResult {
-                    is_error: result.is_error == Some(true),
-                    content: result
-                        .content
-                        .into_iter()
-                        .map(|item| match item {
-                            ContentBlock::Text(text) => McpContent::Text(text.text),
-                            _ => McpContent::Other,
-                        })
-                        .collect(),
-                })
+            let running = self.running().await?;
+            let mut params = CallToolRequestParams::new(name);
+            if let Some(arguments) = arguments {
+                params = params.with_arguments(arguments);
+            }
+            let response = running
+                .call_tool_once(params)
+                .await
+                .map_err(service_error)?;
+            let CallToolResponse::Complete(result) = response else {
+                return Err(Error::new("invalid-tool-result", 400));
+            };
+            Ok(McpCallResult {
+                is_error: result.is_error == Some(true),
+                content: result
+                    .content
+                    .into_iter()
+                    .map(|item| match item {
+                        ContentBlock::Text(text) => McpContent::Text(text.text),
+                        _ => McpContent::Other,
+                    })
+                    .collect(),
+            })
         }
     }
 
@@ -389,14 +395,13 @@ mod stdio {
                 process.env(key, value);
             }
         }
-        let transport = TokioChildProcess::new(process.configure(|_command| {}))
-            .map_err(|error| Error::new("invalid-channel", 400).with_details(serde_json::json!({
-                "reason": format!("io: {error}"),
-            })))?;
-        let running = ()
-            .serve(transport)
-            .await
-            .map_err(service_error)?;
+        let transport =
+            TokioChildProcess::new(process.configure(|_command| {})).map_err(|error| {
+                Error::new("invalid-channel", 400).with_details(serde_json::json!({
+                    "reason": format!("io: {error}"),
+                }))
+            })?;
+        let running = ().serve(transport).await.map_err(service_error)?;
         Ok(Arc::new(StdioClient::new(running)))
     }
 
@@ -404,7 +409,7 @@ mod stdio {
         Arc::new(StdioClient::new(running))
     }
 
-fn service_error(error: impl std::fmt::Display) -> Error {
+    fn service_error(error: impl std::fmt::Display) -> Error {
         Error::new("invalid-channel", 400).with_details(serde_json::json!({
             "reason": format!("ServiceError: {error}"),
         }))

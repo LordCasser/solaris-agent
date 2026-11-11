@@ -7,13 +7,17 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::{
-    Carrier, Dispatch, attribution, channel_sampling, dispatch, expiry_first, prepare, stop_text,
+    Carrier, Dispatch, Sampling, attribution, channel_sampling, dispatch, expiry_first, prepare,
+    stop_text,
 };
 use crate::core::context::build_generation_messages;
 use crate::core::model::selection::{self, apply};
-use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
-use crate::errors::Result;
+use crate::core::model::{
+    Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt, with_number,
+};
+use crate::errors::{Error, Result};
 use crate::session::{Session, Submission, deadline_of};
+use crate::util::expired;
 
 /// 把一条已接纳 generation 输入推进到已持久化终态。
 ///
@@ -23,11 +27,16 @@ pub(crate) async fn run_generation(
     session: &Arc<Session>,
     submission: &Submission,
     record: &Value,
+    resume_ref: Option<&str>,
 ) -> Result<()> {
     let content = record["content"].as_str().unwrap_or_default();
     let deadline = deadline_of(record);
+    // 续行重发冻结请求:不重建消息、不追加新的 request 记录。
+    if let Some(reference) = resume_ref {
+        return resume_generation(session, submission, content, deadline.as_deref(), reference)
+            .await;
+    }
     let messages = build_generation_messages(session.channel().instructions(), content);
-    let bounded = |error| expiry_first(deadline.as_deref(), error);
     // 本输入自己的选择:选中的模型、输出额度、`generate` 预设前缀与 `skill:` 来源。
     let base = channel_sampling(session)?;
     let selected = apply(session, record, Some("generate"), base, &messages)?;
@@ -50,36 +59,88 @@ pub(crate) async fn run_generation(
         attribution,
         deadline.as_deref(),
     )?;
-    // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
-    let pending = pending_attempt();
-    if !session.record_attempt(&submission.request_id, &reference, &pending)? {
+    sample(
+        session,
+        submission,
+        sampling,
+        &reference,
+        &request,
+        &secret,
+        content,
+        deadline.as_deref(),
+        1,
+    )
+    .await
+}
+
+/// 重发一条 blocked 之前已经冻结的请求。
+///
+/// payload 与 requestRef 不变,只递增 attempt 序号。冻结记录缺失是会话损坏。
+async fn resume_generation(
+    session: &Arc<Session>,
+    submission: &Submission,
+    content: &str,
+    deadline: Option<&str>,
+    reference: &str,
+) -> Result<()> {
+    let bounded = |error| expiry_first(deadline, error);
+    let request = session
+        .lock()
+        .journal
+        .records()
+        .get(&format!("request:{reference}"))
+        .cloned()
+        .ok_or_else(|| Error::new("corrupt-session", 503))?;
+    let sampling = channel_sampling(session)?;
+    session.check("execute").map_err(bounded)?;
+    let secret = session
+        .resolve_secret_for(sampling.provider)
+        .map_err(bounded)?;
+    if expired(deadline) {
+        return Err(Error::deadline());
+    }
+    let number = next_attempt_number(session, reference)?;
+    sample(
+        session, submission, sampling, reference, &request, &secret, content, deadline, number,
+    )
+    .await
+}
+
+/// 登记下一次 attempt 并发送冻结请求。
+///
+/// 首次发送序号是 1,记录保持缺省形状;续行带上递增序号,终态记录沿用同一序号。
+async fn sample(
+    session: &Arc<Session>,
+    submission: &Submission,
+    sampling: Sampling<'_>,
+    reference: &str,
+    request: &Value,
+    secret: &str,
+    content: &str,
+    deadline: Option<&str>,
+    number: u64,
+) -> Result<()> {
+    let bounded = |error| expiry_first(deadline, error);
+    let pending = with_number(pending_attempt(), number);
+    if !session.record_attempt(&submission.request_id, reference, &pending)? {
         return Ok(());
     }
     let started = started_at(&pending);
-    // 登记不是发送许可。凭证与期限回调已经跑过;停止或关闭让上面的登记
-    // 返回 false。发送前再查一次当前 execute 授权:拒绝不调用 provider,
-    // 已登记的 attempt 按同一 id 收成 failed(无 usage)。写入被拒说明
-    // 停止或关闭已经胜出,直接返回,不覆盖那个决定。
+    // 登记不是发送许可。发送前再查一次当前 execute 授权:拒绝不调用 provider,
+    // 已登记的 attempt 按同一 id 收成 failed。写入被拒说明停止或关闭已经胜出。
     if let Err(error) = session.check("execute") {
         let error = bounded(error);
         if !session.record_attempt(
             &submission.request_id,
-            &reference,
-            &failed_attempt(&error.code, started.as_deref()),
+            reference,
+            &with_number(failed_attempt(&error.code, started.as_deref()), number),
         )? {
             return Ok(());
         }
         return Err(error);
     }
     match dispatch(
-        session,
-        sampling,
-        submission,
-        &reference,
-        1,
-        &request,
-        &secret,
-        deadline.as_deref(),
+        session, sampling, submission, reference, number, request, secret, deadline,
     )
     .await
     {
@@ -87,8 +148,8 @@ pub(crate) async fn run_generation(
         Ok(Dispatch::Result(result)) => {
             if !session.record_attempt(
                 &submission.request_id,
-                &reference,
-                &succeeded_attempt(&result, started.as_deref()),
+                reference,
+                &with_number(succeeded_attempt(&result, started.as_deref()), number),
             )? {
                 return Ok(());
             }
@@ -99,12 +160,25 @@ pub(crate) async fn run_generation(
             let error = bounded(error);
             session.record_attempt(
                 &submission.request_id,
-                &reference,
-                &failed_attempt(&error.code, started.as_deref()),
+                reference,
+                &with_number(failed_attempt(&error.code, started.as_deref()), number),
             )?;
             Err(error)
         }
     }
+}
+
+/// 同一冻结请求下一次 attempt 的序号:已有最大序号加一。
+fn next_attempt_number(session: &Session, reference: &str) -> Result<u64> {
+    let state = session.lock();
+    let highest =
+        crate::records::attempt::select_attempts(state.journal.records(), state.journal.order())?
+            .into_iter()
+            .filter(|attempt| attempt.request_reference == reference)
+            .map(|attempt| attempt.number)
+            .max()
+            .unwrap_or(0);
+    Ok(highest + 1)
 }
 
 /// 施加完成合同与声明的输出校验;失败按原 code 上抛。

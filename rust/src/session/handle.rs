@@ -16,7 +16,7 @@ use super::driver::drive;
 use super::r#loop as loop_session;
 use super::state::{
     Finalize, INBOX_PREFIX, INPUT_PREFIX, SessionState, Target, change, deadline_of, input_id,
-    stopped_terminal, turn_id,
+    stopped_terminal, stopped_turn, turn_id,
 };
 use super::submission::Submission;
 use super::workflow;
@@ -582,6 +582,9 @@ impl Session {
         } else {
             self.settle_interrupted()?
         };
+        // blocked 检查点的收尾与中断收尾同一段:停止决定与到期先落盘,活着的
+        // 检查点原样保留,等下面的门放行后才续行。
+        self.settle_blocked()?;
         // 实现门先于 execute 门:按原绑定记录的工作不得在漂移后的部署下续行
         // ——接受已变化部署的是 rebind,不是 recover。收尾段(上方)已按共享
         // 停止顺序完成,session 保持可查询与既有通用取消。
@@ -589,11 +592,18 @@ impl Session {
             return Err(Error::new("implementation-incompatible", 409));
         }
         self.check("execute")?;
-        match resume {
-            Some(resume) => resume.run(self),
-            None if self.channel.is_interactive() => self.pump(),
-            None => Ok(false),
+        let resumed = match resume {
+            Some(resume) => resume.run(self)?,
+            None => false,
+        };
+        // 放行之后才续行 blocked:拒绝或无法确认时除到期收尾外零写入。
+        if self.resume_blocked()? {
+            return Ok(true);
         }
+        if !resumed && self.channel.is_interactive() {
+            return self.pump();
+        }
+        Ok(resumed)
     }
 
     /// interactive/generation 恢复的收尾段:不可续行的中断现在收尾,无论门
@@ -639,6 +649,230 @@ impl Session {
         // pump 提升队首,别把保留的输入留在无人推进的状态。丢弃过队列时提升
         // 自然找不到队首,所以这里不按选择分支。
         Ok(Some(Resume::PumpQueue))
+    }
+
+    /// blocked 检查点的收尾:停止决定按原因收尾,到期按 deadline 收尾,其余保持。
+    ///
+    /// 这一段在门裁决之前,和中断收尾一样只落已有决定。活着的检查点不在这里动。
+    fn settle_blocked(self: &Arc<Self>) -> Result<()> {
+        let blocked = self.blocked_inputs();
+        for (request_id, submission) in blocked {
+            let record = self
+                .record(&request_id)
+                .ok_or_else(|| Error::new("corrupt-session", 503))?;
+            if self.channel.is_interactive() {
+                self.settle_blocked_turn(&submission, &request_id, &record)?;
+            } else {
+                self.settle_blocked_input(&submission, &request_id, &record)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 一条 interactive blocked turn 的收尾。
+    fn settle_blocked_turn(
+        self: &Arc<Self>,
+        submission: &Submission,
+        request_id: &str,
+        record: &Value,
+    ) -> Result<()> {
+        let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
+        let current = self.lock().turns.get(&turn).cloned().unwrap_or_default();
+        if current["status"] != "blocked" {
+            return Ok(());
+        }
+        if stopped_turn(self.lock().stop.as_ref(), &current).is_some() {
+            return self.settle_interrupted_turn(submission, request_id, "cancelled");
+        }
+        if expired(deadline_of(&self.main_turn_record(record)).as_deref()) {
+            return self.settle_interrupted_turn(submission, request_id, "deadline");
+        }
+        Ok(())
+    }
+
+    /// 一条 generation/workflow/loop blocked 输入的收尾。
+    fn settle_blocked_input(
+        self: &Arc<Self>,
+        submission: &Submission,
+        request_id: &str,
+        record: &Value,
+    ) -> Result<()> {
+        if record["status"] != "blocked" {
+            return Ok(());
+        }
+        let stopped = stopped_terminal(self.lock().stop.as_ref(), record);
+        if let Some(terminal) = stopped {
+            return self.close_blocked_input(submission, request_id, terminal);
+        }
+        if expired(deadline_of(record).as_deref()) {
+            let mut terminal = record.clone();
+            terminal["status"] = json!("failed");
+            terminal["code"] = json!("deadline");
+            terminal["failedAt"] = json!(now());
+            terminal.as_object_mut().map(|object| {
+                object.remove("blockedAt");
+            });
+            return self.close_blocked_input(submission, request_id, terminal);
+        }
+        Ok(())
+    }
+
+    /// 替换一条 blocked 输入:workflow/loop 同批闭合调查且不重装定时器。
+    fn close_blocked_input(
+        &self,
+        submission: &Submission,
+        request_id: &str,
+        terminal: Value,
+    ) -> Result<()> {
+        if self.channel.is_flow() {
+            return workflow::close_blocked(self, submission, request_id, terminal);
+        }
+        let mut state = self.lock();
+        if state
+            .input(request_id)
+            .is_none_or(|record| record["status"] != "blocked")
+        {
+            return Ok(());
+        }
+        let changes = vec![change(input_id(request_id), terminal.clone())];
+        state.append(&changes)?;
+        state.apply_records(&changes);
+        submission.finish(submission_view(&terminal, None));
+        Ok(())
+    }
+
+    /// 当前分支上仍是 blocked 检查点的输入。
+    fn blocked_inputs(&self) -> Vec<(String, Arc<Submission>)> {
+        let state = self.lock();
+        let current = state.journal.records().get("current").cloned();
+        state
+            .inputs
+            .iter()
+            .filter(|(_, record)| self.blocked_checkpoint(&state, record, current.as_ref()))
+            .filter_map(|(request_id, _)| {
+                state
+                    .submissions
+                    .get(request_id)
+                    .cloned()
+                    .map(|submission| (request_id.clone(), submission))
+            })
+            .collect()
+    }
+
+    /// 一条输入是不是可续行的 blocked 检查点。
+    ///
+    /// workflow 只认当前分支。interactive 的检查点在 turn 上,输入本身保持投递态。
+    fn blocked_checkpoint(
+        &self,
+        state: &SessionState,
+        record: &Value,
+        current: Option<&Value>,
+    ) -> bool {
+        if self.channel.is_workflow() {
+            let branch = current.and_then(|current| current["branchId"].as_str());
+            if record["branchId"].as_str() != branch {
+                return false;
+            }
+        }
+        if self.channel.is_interactive() {
+            return record["turnId"]
+                .as_str()
+                .and_then(|turn| state.turns.get(turn))
+                .is_some_and(|turn| turn["status"] == "blocked");
+        }
+        record["status"] == "blocked"
+    }
+
+    /// 放行后按 kind 续行 blocked 检查点。
+    ///
+    /// generation 重发同一冻结请求;interactive 续原 turn;workflow 从原检查点续;
+    /// loop 只续活动轮,调度级受阻没有活动轮时保持不动。
+    fn resume_blocked(self: &Arc<Self>) -> Result<bool> {
+        let mut resumed = false;
+        for (request_id, submission) in self.blocked_inputs() {
+            if submission.is_driving() {
+                continue;
+            }
+            let record = self
+                .record(&request_id)
+                .ok_or_else(|| Error::new("corrupt-session", 503))?;
+            if self.channel.is_loop() && !self.active_round(&request_id) {
+                continue;
+            }
+            let resume_ref = if self.channel.kind() == "generation" {
+                match self.frozen_answer_ref(&request_id)? {
+                    Some(reference) => Some(reference),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+            super::selection::authorize_selected(self, &record)?;
+            if self.channel.is_interactive() {
+                let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
+                super::interactive::reopen_turn(self, &turn)?;
+            } else {
+                self.reopen_input(&request_id)?;
+            }
+            submission.reopen();
+            start_ref(self, &submission, &request_id, resume_ref.as_deref());
+            resumed = true;
+        }
+        Ok(resumed)
+    }
+
+    /// loop 调度的活动轮是不是这条输入。
+    fn active_round(&self, request_id: &str) -> bool {
+        self.lock()
+            .schedule
+            .as_ref()
+            .is_some_and(|schedule| schedule["active"].as_str() == Some(request_id))
+    }
+
+    /// 把一条 blocked 输入写回 accepted,期限不动,不重装定时器。
+    fn reopen_input(&self, request_id: &str) -> Result<()> {
+        let mut state = self.lock();
+        let Some(mut record) = state.input(request_id).cloned() else {
+            return Err(Error::new("corrupt-session", 503));
+        };
+        if record["status"] != "blocked" || self.closing() {
+            return Ok(());
+        }
+        record["status"] = json!("accepted");
+        record.as_object_mut().map(|object| {
+            object.remove("code");
+            object.remove("blockedAt");
+        });
+        let changes = vec![change(input_id(request_id), record)];
+        state.append(&changes)?;
+        state.apply_records(&changes);
+        Ok(())
+    }
+
+    /// generation 输入那条直接回答的冻结请求引用。
+    ///
+    /// 同一输入有两条直接回答请求是会话损坏。没有冻结请求时不续行。
+    fn frozen_answer_ref(&self, request_id: &str) -> Result<Option<String>> {
+        let state = self.lock();
+        let mut found = None;
+        for (id, request) in state.journal.records() {
+            let Some(reference) = id.strip_prefix("request:") else {
+                continue;
+            };
+            let owner = &request["owner"];
+            if owner["submissionId"] != request_id || owner.get("conversationKey").is_some() {
+                continue;
+            }
+            let purpose = request["purpose"].as_str();
+            if purpose.is_some_and(|purpose| purpose != "answer") {
+                continue;
+            }
+            if found.is_some() {
+                return Err(Error::new("corrupt-session", 503));
+            }
+            found = Some(reference.to_owned());
+        }
+        Ok(found)
     }
 
     /// 一个被打断的 interactive turn 是否从它的挂起等待续跑。
@@ -1319,11 +1553,24 @@ impl Session {
 ///
 /// 先登记驱动任务再 spawn:join 永不漏等已结算的任务。
 pub(crate) fn start(session: &Arc<Session>, submission: &Arc<Submission>, request_id: &str) {
+    start_ref(session, submission, request_id, None);
+}
+
+/// `resume_ref` 只给 generation 的 blocked 续行。
+pub(crate) fn start_ref(
+    session: &Arc<Session>,
+    submission: &Arc<Submission>,
+    request_id: &str,
+    resume_ref: Option<&str>,
+) {
     submission.attach();
     let session = Arc::clone(session);
     let submission = Arc::clone(submission);
     let request_id = request_id.to_owned();
-    tokio::spawn(async move { drive(&session, &submission, &request_id).await });
+    let resume_ref = resume_ref.map(str::to_owned);
+    tokio::spawn(
+        async move { drive(&session, &submission, &request_id, resume_ref.as_deref()).await },
+    );
 }
 
 /// 恢复收尾之后、等 `execute` 门裁决的续行动作(design-f12 D3)。
@@ -1458,7 +1705,8 @@ mod checkpoint_progress_tests {
                 "auth":{"scheme":"bearer","credentialRef":"key"},
                 "models":[{"id":"text","contextTokens":8192,"maxOutputTokens":512}]}),
             ],
-            mcp_sources: Vec::new(), registered_tools: vec![],
+            mcp_sources: Vec::new(),
+            registered_tools: vec![],
             authorize: Arc::new(|_| Decision::Allow),
             resolve_credential: Arc::new(|_, _| panic!("no model")),
             protocol: None,
@@ -1793,7 +2041,8 @@ mod tool_activity_liveness_tests {
                 main: Mutex::new(events.into()),
                 child: Mutex::new(vec![tools(&["echo"]), tools(&["end"])].into()),
             })),
-            mcp_sources: Vec::new(), registered_tools: vec![ToolDefinition {
+            mcp_sources: Vec::new(),
+            registered_tools: vec![ToolDefinition {
                 name: "echo".into(),
                 description: "Echo".into(),
                 parameters: json!({"type":"object"}),

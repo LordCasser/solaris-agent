@@ -16,7 +16,14 @@ use super::submission::Submission;
 use crate::core::execution::{run_generation, run_loop, run_turn, run_workflow};
 
 /// 驱动一条已接纳输入,终态由策略交回 session 提交。
-pub(crate) async fn drive(session: &Arc<Session>, submission: &Arc<Submission>, request_id: &str) {
+///
+/// `resume_ref` 只给 generation 的 blocked 续行:重发同一冻结请求,其他 kind 忽略。
+pub(crate) async fn drive(
+    session: &Arc<Session>,
+    submission: &Arc<Submission>,
+    request_id: &str,
+    resume_ref: Option<&str>,
+) {
     let record = session.record(request_id).unwrap_or_default();
     let channel = session.channel();
     let guarded = AssertUnwindSafe(async {
@@ -27,7 +34,7 @@ pub(crate) async fn drive(session: &Arc<Session>, submission: &Arc<Submission>, 
         } else if channel.is_loop() {
             run_loop(session, submission, &record).await
         } else {
-            run_generation(session, submission, &record).await
+            run_generation(session, submission, &record, resume_ref).await
         }
     })
     .catch_unwind();

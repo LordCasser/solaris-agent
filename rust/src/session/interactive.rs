@@ -11,4 +11,4 @@ mod coord;
 pub(crate) use batch::{
     Discarded, admission, admission_on_branch, publish_discards, require_capacity, stage_cancel,
 };
-pub(crate) use coord::{cancel_target, turn_target};
+pub(crate) use coord::{cancel_target, reopen_turn, turn_target};

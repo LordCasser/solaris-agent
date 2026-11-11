@@ -131,7 +131,8 @@ fn server_with(
         authorize,
         resolve_credential,
         protocol: Some(protocol),
-        mcp_sources: Vec::new(), registered_tools: Vec::new(),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
     };
     AgentServer::create(options).unwrap()
 }
@@ -466,7 +467,8 @@ async fn read_output_failure_is_not_delivered_as_success() {
         authorize: Arc::new(|_access: &Value| Decision::Allow),
         resolve_credential: Arc::new(|_principal: &Value, _reference: &str| Ok("secret".into())),
         protocol: Some(Arc::new(FakeProtocol::new())),
-        mcp_sources: Vec::new(), registered_tools: Vec::new(),
+        mcp_sources: Vec::new(),
+        registered_tools: Vec::new(),
     };
     let session = create(&AgentServer::create(options).unwrap()).await;
 

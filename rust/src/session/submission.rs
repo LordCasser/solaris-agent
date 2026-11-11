@@ -40,6 +40,21 @@ impl Submission {
         }
     }
 
+    /// 显式续行重新打开 blocked 检查点:清掉已发布的 blocked 投影,同一句柄再次等待终态。
+    ///
+    /// 只在当前投影仍是 blocked 时清;真实终态不是检查点,不得被续行抹掉。
+    pub(crate) fn reopen(&self) {
+        self.terminal.send_if_modified(|slot| {
+            let blocked = slot
+                .as_ref()
+                .is_some_and(|current| current["status"] == "blocked");
+            if blocked {
+                *slot = None;
+            }
+            blocked
+        });
+    }
+
     /// 发布终态投影;第一次结果不被覆盖,blocked 检查点可被后续终态替换。
     pub(crate) fn finish(&self, view: Value) {
         self.terminal.send_if_modified(|slot| {
