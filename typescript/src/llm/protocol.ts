@@ -1,4 +1,5 @@
 import type { ProviderProtocol, ModelEvent, ModelPayload, ModelRequest, ModelResult, ModelToolCall, Usage, UsageField, ContentBlock } from './types.js';
+import type { Provider } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
 import { usage, usageFields } from './usage.js';
 
@@ -64,8 +65,42 @@ export function estimateInputTokens(payload: ModelPayload): number {
   return Math.ceil(Buffer.byteLength(JSON.stringify(wireInput(payload)),'utf8')/3);
 }
 
-function appendToolDeltas(delta: unknown, calls: Map<number, PartialToolCall>): void {
+const MIB = 1024*1024;
+/** Semantic output is sized from the declaration and stays within 1–8 MiB. */
+const SEMANTIC_FLOOR = MIB;
+const SEMANTIC_CAP = 8*MIB;
+/** The transport carries framing overhead and stays within 4–64 MiB. */
+const TRANSPORT_FLOOR = 4*MIB;
+const TRANSPORT_CAP = 64*MIB;
+/** One SSE frame, or an unfinished residual, stays small even when the stream may grow. */
+const FRAME_LIMIT = MIB;
+
+/** The two ceilings one request runs under: decoded text bytes, raw stream bytes.
+
+    Semantic bytes are `min(maxOutputTokens, contextTokens) * 4`, clamped to
+    1–8 MiB, read off the model entry this payload's wire name selects; a
+    request that names no declared entry falls back to its own output cap, so a
+    direct call still has both bounds. Transport bytes are
+    `max(4 MiB, semantic * 8)` clamped to 64 MiB, and the entry's declared
+    `streamByteLimit` replaces only that transport ceiling. */
+export function streamLimits(provider: Provider, payload: ModelPayload): { semantic: number; transport: number } {
+  const model = provider.models.find(entry => (entry.wireModelId ?? entry.id) === payload.model);
+  const tokens = model === undefined ? payload.maxOutputTokens : Math.min(model.maxOutputTokens, model.contextTokens);
+  const semantic = Math.min(SEMANTIC_CAP, Math.max(SEMANTIC_FLOOR, tokens*4));
+  const transport = model?.streamByteLimit ?? Math.min(TRANSPORT_CAP, Math.max(TRANSPORT_FLOOR, semantic*8));
+  return { semantic, transport };
+}
+
+/** Count one decoded text fragment against the semantic ceiling, or refuse it. */
+function countSemantic(total: number, value: string, limit: number): number {
+  const next = total + Buffer.byteLength(value,'utf8');
+  if (next > limit) throw new ModelError('model-output-too-large');
+  return next;
+}
+
+function appendToolDeltas(delta: unknown, calls: Map<number, PartialToolCall>): string[] {
   if (!Array.isArray(delta)) throw new ModelError('invalid-stream');
+  const fragments: string[] = [];
   for (const item of delta) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw new ModelError('invalid-stream');
     const index = (item as Record<string, unknown>).index;
@@ -88,10 +123,12 @@ function appendToolDeltas(delta: unknown, calls: Map<number, PartialToolCall>): 
       if (fn.arguments !== undefined) {
         if (typeof fn.arguments !== 'string') throw new ModelError('invalid-stream');
         call.arguments += fn.arguments;
+        fragments.push(fn.arguments);
       }
     }
     calls.set(index, call);
   }
+  return fragments;
 }
 
 function completeToolCalls(calls: Map<number, PartialToolCall>): ModelToolCall[] {
@@ -139,7 +176,9 @@ export const chatCompletions: ProviderProtocol = {
     }
     if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) throw new ModelError('invalid-stream');
     const reader=response.body.getReader(), decoder=new TextDecoder('utf-8',{fatal:true});
-    let buffer='', total=0, text='', blocks:ContentBlock[]=[], finish: ModelResult['stop']|undefined, done=false, sawLegacyFunctionCall=false;
+    let buffer='', bufferBytes=0, total=0, semantic=0, text='', blocks:ContentBlock[]=[], finish: ModelResult['stop']|undefined, done=false, sawLegacyFunctionCall=false;
+    // Raw stream bytes and decoded response text are counted against separate ceilings.
+    const {semantic: semanticLimit, transport: transportLimit}=streamLimits(provider,payload);
     const appendContent=(kind:ContentBlock['type'],value:string)=>{if(!value)return;const last=blocks.at(-1);if(last?.type===kind)last.text+=value;else blocks.push({type:kind,text:value});};
     const toolCalls = new Map<number, PartialToolCall>();
     let tally: UsageTally = { usage: {}, final: new Set() };
@@ -147,14 +186,27 @@ export const chatCompletions: ProviderProtocol = {
     try {
       while(true) {
         const chunk=await reader.read();
-        if(chunk.done) { buffer+=decoder.decode(); break; }
+        if(chunk.done) {
+          const tail=decoder.decode();
+          buffer+=tail;
+          bufferBytes+=Buffer.byteLength(tail,'utf8');
+          if(bufferBytes>FRAME_LIMIT)throw new ModelError('model-stream-too-large');
+          break;
+        }
         total+=chunk.value.byteLength;
-        if(total>512*1024) throw new ModelError('model-output-too-large');
-        buffer+=decoder.decode(chunk.value,{stream:true});
+        // Framing cost is counted here; decoded text is counted where it enters the response.
+        if(total>transportLimit) throw new ModelError('model-stream-too-large');
+        const decoded=decoder.decode(chunk.value,{stream:true});
+        buffer+=decoded;
+        bufferBytes+=Buffer.byteLength(decoded,'utf8');
         // Normalize only complete line endings so a CRLF split across chunks is preserved.
         let match: RegExpExecArray|null;
         while((match=/\r?\n\r?\n/.exec(buffer))) {
-          const frame=buffer.slice(0,match.index); buffer=buffer.slice(match.index+match[0].length);
+          const frame=buffer.slice(0,match.index), separator=match[0];
+          buffer=buffer.slice(match.index+separator.length);
+          const frameBytes=Buffer.byteLength(frame,'utf8');
+          bufferBytes-=frameBytes+Buffer.byteLength(separator,'utf8');
+          if(frameBytes>FRAME_LIMIT)throw new ModelError('model-stream-too-large');
           const lines=frame.split(/\r?\n/).filter(line=>line.startsWith('data:')).map(line=>line.slice(5).replace(/^ /,''));
           if(!lines.length)continue;
           const encoded=lines.join('\n');
@@ -175,7 +227,7 @@ export const chatCompletions: ProviderProtocol = {
           for(const choice of raw.choices) {
             if(choice.index!==0 || finish)throw new ModelError('invalid-stream');
             if(choice.delta?.tool_calls !== undefined) {
-              appendToolDeltas(choice.delta.tool_calls, toolCalls);
+              for(const fragment of appendToolDeltas(choice.delta.tool_calls, toolCalls)) semantic=countSemantic(semantic,fragment,semanticLimit);
             }
             if(choice.delta?.function_call !== undefined) {
               if (!choice.delta.function_call || typeof choice.delta.function_call !== 'object' || Array.isArray(choice.delta.function_call)) throw new ModelError('invalid-stream');
@@ -183,12 +235,14 @@ export const chatCompletions: ProviderProtocol = {
             }
             if(choice.delta?.content!==undefined && choice.delta.content!==null) {
               if(typeof choice.delta.content!=='string')throw new ModelError('invalid-stream');
+              semantic=countSemantic(semantic,choice.delta.content,semanticLimit);
               text+=choice.delta.content;
               appendContent('text',choice.delta.content);
               if(choice.delta.content)yield {type:'delta',kind:'text',text:choice.delta.content};
             }
             if(choice.delta?.reasoning_content!==undefined&&choice.delta.reasoning_content!==null){
               if(typeof choice.delta.reasoning_content!=='string')throw new ModelError('invalid-stream');
+              semantic=countSemantic(semantic,choice.delta.reasoning_content,semanticLimit);
               appendContent('reasoning',choice.delta.reasoning_content);
               if(choice.delta.reasoning_content)yield {type:'delta',kind:'reasoning',text:choice.delta.reasoning_content};
             }
@@ -198,6 +252,8 @@ export const chatCompletions: ProviderProtocol = {
             }
           }
         }
+        // An unfinished residual is one frame that never completed.
+        if(bufferBytes>FRAME_LIMIT)throw new ModelError('model-stream-too-large');
       }
       if(!done || !finish || buffer.trim())throw new ModelError('incomplete-stream',true);
       if(sawLegacyFunctionCall&&finish!=='length')throw new ModelError('invalid-stream');

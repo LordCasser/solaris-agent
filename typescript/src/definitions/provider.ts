@@ -11,6 +11,8 @@ export type ProviderModel = {
   wireModelId?: string;
   contextTokens: number;
   maxOutputTokens: number;
+  /** Declared transport ceiling for this model; replaces only the stream formula. */
+  streamByteLimit?: number;
 };
 
 export type Provider = {
@@ -24,7 +26,7 @@ export type Provider = {
 
 const PROVIDER_KEYS = ['id', 'type', 'baseUrl', 'auth', 'models', 'outputLimitField'];
 const AUTH_KEYS = ['scheme', 'credentialRef'];
-const MODEL_KEYS = ['id', 'wireModelId', 'contextTokens', 'maxOutputTokens'];
+const MODEL_KEYS = ['id', 'wireModelId', 'contextTokens', 'maxOutputTokens', 'streamByteLimit'];
 const SCHEMES: readonly string[] = ['bearer', 'x-api-key'];
 const LIMIT_FIELDS: readonly string[] = ['max_tokens', 'max_completion_tokens'];
 
@@ -41,6 +43,18 @@ export function splitModel(model: unknown): [string, string] {
 
 function positive(value: unknown, code: string): void {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new ServiceError(code);
+}
+
+/** The largest transport ceiling a model may declare; the semantic cap stays 8 MiB. */
+const MAX_STREAM_BYTES = 64 * 1024 * 1024;
+
+/** A declared stream ceiling is a positive integer no larger than 64 MiB.
+
+    The `typeof` guard is what narrows the unknown model field before the
+    comparison; `positive` alone cannot, and comparing `unknown` is a type error. */
+function streamLimit(value: unknown): void {
+  if (value === undefined) return;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_STREAM_BYTES) throw new ServiceError('invalid-model');
 }
 
 /** Characters RFC 3986 forbids that WHATWG parsing hides instead of refusing.
@@ -103,6 +117,7 @@ function validateModel(model: unknown): void {
   if (model.wireModelId !== undefined && (typeof model.wireModelId !== 'string' || !model.wireModelId)) throw new ServiceError('invalid-model');
   positive(model.contextTokens, 'invalid-model');
   positive(model.maxOutputTokens, 'invalid-model');
+  streamLimit(model.streamByteLimit);
 }
 
 function validateModels(models: unknown): void {
