@@ -31,11 +31,11 @@ def _valid_ids(ids) -> None:
 
 
 async def run(session, carrier, record, call, prepared, staged) -> dict:
-    """Snapshot the targets, or suspend the call until one of them settles."""
+    """Snapshot the targets, or wait for one to settle or for mail."""
     entries = resolve_targets(session, carrier, record["turnId"], prepared)
     if not prepared.get("wait"):
         return {"items": _summaries(session, entries), "reason": "snapshot"}
-    if message.pending_for(session, carrier, record["turnId"]):
+    if message.consumable_pending(session, carrier, record["turnId"]):
         return {"items": _summaries(session, entries), "reason": "message"}
     if not entries or any(not state.working(entry) for entry in entries):
         return {"items": _summaries(session, entries), "reason": "completed"}
@@ -49,14 +49,29 @@ async def run(session, carrier, record, call, prepared, staged) -> dict:
                                     "targetConversationId":
                                         cycle["conversationId"]})
     receipt.open_running(carrier, call, record, prepared)
-    reason = await _await_targets(session, entries, record)
+    reason = await _await_targets(session, carrier, record["turnId"], entries,
+                                  record)
     return {"items": _summaries(session, entries), "reason": reason}
 
 
-async def _await_targets(session, entries, record) -> str:
-    """Wait until any target settles; the wakeup registers before the check."""
+async def _await_targets(session, carrier, turn_id, entries, record) -> str:
+    """Wait until a message for this turn arrives or any target settles.
+
+    `turn_id` is the waiting conversation's own turn, not the turn named by
+    `record`: `record` is the batch owner on a first dispatch but the
+    external input record when an admitted wait is rebuilt, and that record's
+    turn belongs to the parent conversation. Both facts are read from
+    committed records on entry, after every wakeup and before registering the
+    next one, so a notification racing the check is never lost. A message the
+    receiver may still deliver comes first: it ends the wait with `message`
+    and the next boundary claims it once, even when a target settled
+    meanwhile. The wakeup only asks the wait to look again; it carries no
+    fact of its own.
+    """
     ids = [entry["conversationId"] for entry in entries]
     while True:
+        if message.consumable_pending(session, carrier, turn_id):
+            return "message"
         if any(not state.working(state.find(session, identity)) for identity in ids):
             return "completed"
         try:
@@ -107,7 +122,8 @@ async def resume(session, carrier, turn_id, record, call_record) -> None:
     if not _resume_active(session, record):
         return
     with carrier.track_tool(call_record["callRef"]):
-        reason = await _await_targets(session, entries, record)
+        reason = await _await_targets(session, carrier, turn_id, entries,
+                                      record)
     if not _resume_active(session, record) or carrier._calls[
             call_record["callRef"]]["status"] != "running":
         return

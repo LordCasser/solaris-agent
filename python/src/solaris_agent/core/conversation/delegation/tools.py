@@ -2,7 +2,7 @@
 
 from ....errors import ServiceError
 from ...tool import arguments, dispatch, receipt
-from . import cancel_child, child, message, observe, receipts
+from . import cancel_child, child, message, observe, receipts, wait_graph
 from .specs import ALL
 
 # 这些失败属于整个输入或存储本身,沿原执行链传播,不降级为单工具回执。
@@ -54,6 +54,20 @@ async def run_tool(carrier, record, call) -> None:
         adopt = value.adopt
         value = value.receipt
     receipts.succeed(carrier, record, call, prepared, value, staged, adopt=adopt)
+    if _accepted_send(call, prepared):
+        wait_graph.notify(session)
+
+
+def _accepted_send(call, prepared) -> bool:
+    """Whether this call just registered a next-step message for its target.
+
+    Only a committed success reaches here, so the inbox fact exists. The
+    wakeup asks a suspended observe to re-read committed facts; it neither
+    advances the target nor consumes the message, which stays pending until
+    the receiver's own boundary claims it.
+    """
+    return (call["name"] == "conversation_message"
+            and prepared.get("mode") == "send")
 
 
 async def _dispatch(session, carrier, record, call, prepared, staged):

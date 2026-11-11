@@ -240,8 +240,10 @@ def _send(session, carrier, record, call, prepared, staged) -> dict:
     This is a next-step delivery: it locates the target conversation and its
     active turn, keeps the sender's material read check, freezes the sources
     this message relays and checks the receiver's current read of them, then
-    registers the pending fact. It asks for no wakeup, because the receiver
-    claims the message at its own batch boundary.
+    registers the pending fact. It asks the target for no wakeup, because the
+    receiver claims the message at its own batch boundary; the notification
+    after this call's receipt commits only lets a suspended observe re-read
+    the committed facts.
     """
     sources = sent_sources(session, carrier, record)
     located = {}
