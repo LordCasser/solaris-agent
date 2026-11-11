@@ -95,7 +95,7 @@ skill 正文作为操作指导不能按普通长工具结果默默截断后声�
 
 当前 turn 中已成功加载的正文及其工具调用配对，在该 turn 结束前不纳入压缩前缀；由已有结果归属判断，不另存固定列表。终结后的历史加载结果可按普通闭合工具组压缩，摘要只保留名称、版本摘要、来源和用途，不宣称完整指导仍在有效上下文中。后续工作需要完整方法时再次 load_skill；必需正文和当前输入已放不下则按预算规则失败，不反复加载、摘要来规避限制。预装正文始终从配置快照提供，不重复追加历史。
 
-已接纳模型响应保留有序 text/reasoning blocks，正文投影不包含 reasoning；Chat Completions 续接按真实 blocks 回送 reasoning_content。压缩源 JSON 保留 reasoning，正文只在 content 中保存一份，不重复 text blocks；原历史不改。模型 core 对正文与 reasoning 合计限制为 1 MiB，Chat Completions 原 wire 仍限 512 KiB；工具回执正文上限是独立约束。非文本 signature、opaque 和未经确认的 summary 字段不冒充 reasoning。
+已接纳模型响应保留有序 text/reasoning blocks，正文投影不包含 reasoning；Chat Completions 续接按真实 blocks 回送 reasoning_content。压缩源 JSON 保留 reasoning，正文只在 content 中保存一份，不重复 text blocks；原历史不改。模型 core 对正文与 reasoning 合计限制为 1 MiB；Chat Completions 的传输流上限按同一语义上限放大（`max(4 MiB, 语义上限 × 8)`，可由 provider 模型条目的 `streamByteLimit` 覆盖），语义超限与传输超限分别报错，避免逐帧网关的帧开销吃掉长输出预算；工具回执正文上限是独立约束。非文本 signature、opaque 和未经确认的 summary 字段不冒充 reasoning。
 
 
 ## 15.3 冻结请求预算读取
