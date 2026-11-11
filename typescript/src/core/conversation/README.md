@@ -26,7 +26,7 @@ F7 由子模块 [delegation](delegation/README.md) 提供:子项记录 `conversa
 
 **同步投递 staging**:[inbox.ts](inbox.ts) 的 `deliver` 供普通 interactive `submit`(next-turn)与 delegation `send`(next-step)共用,按 locate → 既有 authorize → stage 返回原批次、原接纳记录与 `wakeup = next-turn`,错误原样传播。`claim` 只合并调用方已确定 pending 集的消费修订与原物理消息;空集不产生 change。最终提交、幂等、branch、队列、句柄登记和执行仍归原调用方,不新增状态或授权问询。
 
-未实现:branch/head 与 rewind 索引、压缩替换区间、正文 delta/partial 投影(F9/F11)。
+branch/head 与 rewind 索引在 [records/timeline.ts](../../records/timeline.ts) 的 `chain`/`visible` 与 [session/timeline.ts](../../session/timeline.ts)，不在本模块。压缩替换区间由 [context/compaction.ts](../context/compaction.ts) 的 `closedRange`/`replacementBlock` 与 [execution/compaction.ts](../execution/compaction.ts) 采用。正文 delta/partial 不写入本模块消息；预览在 session watch 与 surface activity，汇总正文流仍未实现。
 
 ## 文件
 

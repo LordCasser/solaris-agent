@@ -40,7 +40,7 @@ core 不反向导入 session：本模块经 [`DelegationPort`](state.ts) 这个�
 - **等待期没有额外模型/工具许可队列**：本实现不增加委派专用许可；S6 的 `maxConcurrentTools` 只限制各 conversation 单批普通工具，协调等待是屏障，`maxChildren` 仍独立，因此不引入跨 conversation 的单许可互锁。
 - **子项驱动的停止条件**：驱动循环同时检查子项自身是否仍 `working`、`closing` 与原输入是否已收尾（`DelegationPort.inputSettled`）。interactive 的输入不写 `inputRecord`（那是 generation/workflow 的记录形状），因此第三条在 interactive 上恒为 false；子项实际由 turn 收尾时的级联关闭（cancel/失败）与完成前的 join 结束。`blocked` 的 turn 既不 join 也不级联关闭子项——子项驱动没有收到停止信号，按代码路径会继续推进到各自终态（该场景目前没有专门测试）。
 - **workflow 恢复不续等调查**：workflow 的恢复把被打断的调查连同其委派子树整体收尾重建（见 [core/execution/workflow](../../execution/workflow/README.md)），不像 Python 那样保留挂起在 observe 等待上的调查并续等；interactive 的主 turn 恢复仍续等（`resumeAfterRestart`）。
-- **未实现**：跨 session 或跨根的观察（一律 `conversation-forbidden`）、按 `owner` 聚合 ask/child 用量的范围解析（请求已带归属,E3;读路径接线随 F11-2）、派生份数上限与重试预算。
+- **未实现**：跨 session 或跨根的观察（一律 `conversation-forbidden`）、派生份数上限与重试预算。按 `owner` 聚合 ask/child 用量已由 [usageScope.ts](../../../surface/usageScope.ts) 的 `usageScope` 按冻结 owner 纳入监督后代与 ask。
 
 ## 文件
 

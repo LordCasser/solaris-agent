@@ -50,7 +50,7 @@ core 不反向导入 session：本模块经 [`WorkflowPort`](port.ts) 这个结�
 - 工具批次的提交纪律统一见 [core/tool](../../tool/README.md)：缺省1保留 safe 批原子与 unsafe 逐调用 running；显式大于1先声明未派发标记，再按组持久派发与原序配对。被打断的 false 项收尾为未执行，true/旧 absent 为结果未知。
 - 恢复**不续等**调查上已接纳的委派等待：被打断的调查连同其委派子树以 `result-unknown`/`cancelled` 收尾后重建重跑；Python 保留原调查位置并续等（见其 `recover` 的 keep 集）。
 - 普通 workflow 接受 `maxModelCalls`/`maxToolCalls` 调查额度与显式普通工具批并发 `maxConcurrentTools`，没有 timeoutMs 或额外 transition 配置；只有 loop 轮会因原 `timeoutMs` 到期（阶段提交、调查轮、工具等待及派发边界复查）以 `deadline` 收尾。
-- `ctx.finish` 之后不再检查 `readOutput` 之外的业务条件；F11 已接入 initial/save details 与 find/list，观察流尚未实施。
+- `ctx.finish` 之后不再检查 `readOutput` 之外的业务条件；F11 已接入 initial/save details、find/list，以及 `Session.watch` 对非 interactive 输入的 `progress` 事件（[session/watch.ts](../../../../session/watch.ts)）。
 - 未实现：end 候选的压缩后恢复、跨进程恢复。
 
 ## 文件
