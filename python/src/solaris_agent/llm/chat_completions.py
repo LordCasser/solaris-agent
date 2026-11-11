@@ -1,8 +1,8 @@
 """OpenAI-compatible Chat Completions streaming protocol.
 
-Copied from the archived python_old implementation (src/solaris_agent/llm.py)
-with only the ModelError import path adapted; the stream parser is verified
-code and is intentionally not restyled. Real calls need aiohttp installed.
+The stream parser comes from the archived python_old implementation and is
+intentionally not restyled. A 2xx response that is not ``text/event-stream``
+is classified from a bounded JSON error body. Real calls need aiohttp.
 """
 
 import codecs
@@ -99,6 +99,122 @@ def _response_error(status: int, code: str | None = None) -> ModelError:
     if status >= 500:
         return ModelError("transport", True)
     return ModelError("invalid-request")
+
+
+# A 2xx non-SSE body is classified from at most this many bytes. One extra
+# byte is read only to notice truncation; it is not decoded or retained.
+_NON_SSE_LIMIT = 64 * 1024
+
+# Wire `error.code` / `error.type` tokens, in the same order `_response_error`
+# consults a context code, then 401/403, then 429, then >=500. Concurrency
+# conflicts share the 429 bucket: they are retryable capacity failures.
+_TOKEN_CLASSES = (
+    (frozenset(("context_length_exceeded", "context_overflow")), "context-overflow", False),
+    (frozenset((
+        "authentication_error", "permission_error", "invalid_api_key",
+        "invalid_authentication", "permission_denied", "access_denied",
+    )), "model-auth", False),
+    (frozenset((
+        "rate_limit_exceeded", "rate_limit_error", "rate_limit",
+        "too_many_requests", "insufficient_quota",
+        "concurrency_limit", "concurrency_limit_exceeded", "concurrency_exceeded",
+        "too_many_concurrent_requests", "concurrent_requests",
+        "request_concurrency_exceeded",
+    )), "rate-limit", True),
+    (frozenset((
+        "server_error", "api_error", "internal_error", "internal_server_error",
+        "bad_gateway", "service_unavailable", "gateway_timeout", "upstream_error",
+        "overloaded", "overloaded_error", "engine_overloaded",
+    )), "transport", True),
+)
+# A retained diagnostic code, never a message or body fragment.
+_CODE_TOKEN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def _status_number(value: Any) -> int | None:
+    """An HTTP status carried in `error.code`, not a bool or a free-form string."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and 100 <= value <= 599:
+        return value
+    if isinstance(value, str) and value.isdigit():
+        number = int(value)
+        if 100 <= number <= 599:
+            return number
+    return None
+
+
+def _from_error_object(status: int, error: dict) -> ModelError:
+    """Map a parsed `{"error":{...}}` with the non-2xx status table."""
+    values = (error.get("code"), error.get("type"))
+    for tokens, code, retryable in _TOKEN_CLASSES:
+        for value in values:
+            if isinstance(value, str) and value in tokens:
+                return ModelError(code, retryable)
+    embedded = _status_number(error.get("code"))
+    if embedded in (401, 403, 429) or (embedded is not None and embedded >= 500):
+        return _response_error(embedded, None)
+    return _response_error(status, None)
+
+
+def _bounded_text(sample: bytes, truncated: bool) -> str | None:
+    data = sample[:_NON_SSE_LIMIT]
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        # A cut on the bound may split the last character; anything earlier is garbage.
+        if not truncated or exc.start < len(data) - 3:
+            return None
+        try:
+            return data[:exc.start].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+
+
+def _diagnostic_code(parsed: Any) -> str | None:
+    """A short wire code already read, when the body is not an error object."""
+    if not isinstance(parsed, dict):
+        return None
+    candidates: list[Any] = []
+    error = parsed.get("error")
+    if isinstance(error, str):
+        candidates.append(error)
+    candidates.append(parsed.get("code"))
+    for item in candidates:
+        if isinstance(item, str) and _CODE_TOKEN.fullmatch(item):
+            return item
+    return None
+
+
+def _invalid_stream_seen(status: int, parsed: Any) -> ModelError:
+    error = ModelError("invalid-stream")
+    details: dict[str, Any] = {"status": status}
+    code = _diagnostic_code(parsed)
+    if code is not None:
+        details["code"] = code
+    error.details = details
+    return error
+
+
+def _non_sse_error(status: int, sample: bytes, truncated: bool) -> ModelError:
+    """Classify a 2xx body that is not `text/event-stream`.
+
+    The sample is the first 64KiB. One complete JSON value at the start is
+    enough; bytes after that value, and the body itself, are not copied onto
+    the error. Any other shape stays `invalid-stream`.
+    """
+    parsed = None
+    text = _bounded_text(sample, truncated)
+    if text is not None:
+        try:
+            parsed, _end = json.JSONDecoder().raw_decode(text)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+    if isinstance(parsed, dict):
+        error = parsed.get("error")
+        if isinstance(error, dict):
+            return _from_error_object(status, error)
+    return _invalid_stream_seen(status, parsed)
 
 
 def _invalid_stream() -> ModelError:
@@ -269,7 +385,9 @@ class ChatCompletions:
                         pass
                     raise _response_error(response.status, code if isinstance(code, str) else None)
                 if "text/event-stream" not in response.headers.get("content-type", ""):
-                    raise ModelError("invalid-stream")
+                    sample = await response.content.read(_NON_SSE_LIMIT + 1)
+                    raise _non_sse_error(
+                        response.status, sample, len(sample) > _NON_SSE_LIMIT)
 
                 decoder = codecs.getincrementaldecoder("utf-8")("strict")
                 buffer = ""
