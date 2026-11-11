@@ -9,6 +9,7 @@ keeps only the HTTP status and a short wire code — never the body.
 
 import asyncio
 import json
+import time
 import unittest
 
 from solaris_agent.errors import ModelError
@@ -49,8 +50,18 @@ def stream_body() -> bytes:
     return sse(delta) + sse(finish) + b"data: [DONE]\n\n"
 
 
-async def serve(status: int, content_type: str, body: bytes, *, pause_after: int | None = None):
-    """One local HTTP response. `pause_after` writes only that prefix, then waits."""
+async def serve(status: int, content_type: str, body: bytes, *, pause_after: int | None = None,
+                cuts: tuple[int, ...] = (), gap: float = 0.01):
+    """One local HTTP response, with the body written in separate pieces.
+
+    `cuts` are byte offsets where the body is written and flushed as its own
+    piece, so a client that treats each arriving piece as the whole body sees
+    a prefix — what a real packet boundary looks like on a fragmented body.
+    `pause_after` writes only that prefix and then holds the connection open,
+    so the rest of the declared body never arrives.
+    """
+    bounds = (0, *cuts, len(body))
+    pieces = [body[start:stop] for start, stop in zip(bounds, bounds[1:])]
 
     async def handler(reader, writer):
         try:
@@ -62,7 +73,7 @@ async def serve(status: int, content_type: str, body: bytes, *, pause_after: int
             )
             if length:
                 await reader.readexactly(length)
-            prefix = body if pause_after is None else body[:pause_after]
+            sent = pieces if pause_after is None else [body[:pause_after]]
             reason = "OK" if 200 <= status < 300 else "ERR"
             head = (
                 f"HTTP/1.1 {status} {reason}\r\n"
@@ -70,8 +81,12 @@ async def serve(status: int, content_type: str, body: bytes, *, pause_after: int
                 f"Content-Length: {len(body)}\r\n"
                 "Connection: close\r\n\r\n"
             )
-            writer.write(head.encode("ascii") + prefix)
+            writer.write(head.encode("ascii") + sent[0])
             await writer.drain()
+            for piece in sent[1:]:
+                await asyncio.sleep(gap)
+                writer.write(piece)
+                await writer.drain()
             if pause_after is not None:
                 # Unblock when the client drops the connection. A client that
                 # keeps reading the unread tail waits here until this times out.
@@ -94,8 +109,9 @@ async def serve(status: int, content_type: str, body: bytes, *, pause_after: int
 
 
 class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
-    async def _exchange(self, status, content_type, body, *, pause_after=None):
-        server, url = await serve(status, content_type, body, pause_after=pause_after)
+    async def _exchange(self, status, content_type, body, *, pause_after=None, cuts=(), gap=0.01):
+        server, url = await serve(status, content_type, body, pause_after=pause_after,
+                                  cuts=cuts, gap=gap)
         protocol = ChatCompletions()
         events = []
         caught = None
@@ -112,9 +128,9 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
             await server.wait_closed()
         return caught, events
 
-    async def _error(self, status, content_type, body, *, pause_after=None):
+    async def _error(self, status, content_type, body, *, pause_after=None, cuts=(), gap=0.01):
         error, events = await self._exchange(
-            status, content_type, body, pause_after=pause_after)
+            status, content_type, body, pause_after=pause_after, cuts=cuts, gap=gap)
         self.assertEqual(events, [])
         self.assertIsInstance(error, ModelError)
         return error
@@ -158,6 +174,26 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(error.details, details)
                 self._no_leak(error, "sk-LEAK")
 
+    async def test_error_body_split_across_packets_is_one_body(self):
+        """A 200 error body that arrives in several reads is still one body."""
+        body = json.dumps({"error": {"code": "rate_limit_exceeded"}}).encode()
+        error = await self._error(
+            200, "application/json", body,
+            cuts=(len(body) // 2, len(body) - 1), gap=0.05)
+        self.assertEqual(error.code, "rate-limit")
+        self.assertIs(error.retryable, True)
+        self.assertIsNone(getattr(error, "details", None))
+
+    async def test_every_body_boundary_classifies_the_same(self):
+        """Where the packets happen to break never changes the classification."""
+        body = json.dumps({"error": {"code": "rate_limit_exceeded"}}).encode()
+        # 8 is inside `{"error":`, the rest covers the object and its closing brace.
+        for cut in range(1, len(body)):
+            with self.subTest(cut=cut, piece=body[:cut]):
+                error = await self._error(200, "application/json", body, cuts=(cut,))
+                self.assertEqual(error.code, "rate-limit")
+                self.assertIs(error.retryable, True)
+
     async def test_oversized_body_is_bounded(self):
         marker = b"MARKER-SECRET-TAIL"
         body = (b"Z" * (LIMIT + 1)) + marker + (b"Z" * (256 * 1024))
@@ -177,6 +213,24 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.code, "rate-limit")
         self.assertIs(error.retryable, True)
         self._no_leak(error, "MARKER-SECRET-TAIL")
+
+    async def test_a_body_past_the_bound_is_not_read_past_it(self):
+        marker = b"MARKER-SECRET-TAIL"
+        # An error object that continues past the bound: the retained sample
+        # cannot be a complete JSON value, so the body is classified truncated.
+        body = b'{"error":{"code":"rate_limit_exceeded"},"pad":"' + (
+            b"Z" * (2 * LIMIT) + marker + b"Z" * (256 * 1024))
+        started = time.monotonic()
+        error = await self._error(
+            200, "application/json", body, pause_after=LIMIT + 1)
+        elapsed = time.monotonic() - started
+        self.assertEqual(error.code, "invalid-stream")
+        self.assertIs(error.retryable, False)
+        self.assertEqual(error.details, {"status": 200})
+        self._no_leak(error, "MARKER-SECRET-TAIL")
+        # The declared length is never satisfied: waiting for it or for EOF
+        # would hold until the server gives up, not return a bounded sample.
+        self.assertLess(elapsed, 1)
 
     async def test_sse_success_is_unchanged(self):
         error, events = await self._exchange(200, "text/event-stream", stream_body())

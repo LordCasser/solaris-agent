@@ -105,6 +105,28 @@ def _response_error(status: int, code: str | None = None) -> ModelError:
 # byte is read only to notice truncation; it is not decoded or retained.
 _NON_SSE_LIMIT = 64 * 1024
 
+
+async def _read_non_sse_body(stream: Any) -> tuple[bytes, bool]:
+    """Read a 2xx non-SSE body up to the bound, accumulating across reads.
+
+    `stream` is the aiohttp response content reader. Its `read(n)` returns
+    whatever has arrived rather than `n` bytes, so a body split across packets
+    only becomes one body when the reads add up. Reading stops at the bound:
+    beyond the first 64KiB only one probe byte is read to notice truncation,
+    that byte is dropped, and a tail past the bound is never drained.
+    """
+    sample = bytearray()
+    while len(sample) <= _NON_SSE_LIMIT:
+        chunk = await stream.read(_NON_SSE_LIMIT + 1 - len(sample))
+        if not chunk:
+            break
+        sample += chunk
+    truncated = len(sample) > _NON_SSE_LIMIT
+    # The probe byte has done its job; only the first 64KiB can be decoded.
+    del sample[_NON_SSE_LIMIT:]
+    return bytes(sample), truncated
+
+
 # Wire `error.code` / `error.type` tokens, in the same order `_response_error`
 # consults a context code, then 401/403, then 429, then >=500. Concurrency
 # conflicts share the 429 bucket: they are retryable capacity failures.
@@ -385,9 +407,8 @@ class ChatCompletions:
                         pass
                     raise _response_error(response.status, code if isinstance(code, str) else None)
                 if "text/event-stream" not in response.headers.get("content-type", ""):
-                    sample = await response.content.read(_NON_SSE_LIMIT + 1)
-                    raise _non_sse_error(
-                        response.status, sample, len(sample) > _NON_SSE_LIMIT)
+                    sample, truncated = await _read_non_sse_body(response.content)
+                    raise _non_sse_error(response.status, sample, truncated)
 
                 decoder = codecs.getincrementaldecoder("utf-8")("strict")
                 buffer = ""

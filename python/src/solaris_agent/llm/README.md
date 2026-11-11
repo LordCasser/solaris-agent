@@ -10,7 +10,7 @@
 
 usage 事件在本层形状归一(`_usage`:五字段映射、非负安全整数、非整数/负/超精度/`bool`/非数一律 `invalid-usage`)并累计折叠(`_fold_usage`:`usage` 按字段覆盖、省略保留,`finalFields` 取本块实际报告且被协议确认为最终的字段,仅 `choices == []` 的用量块确认;临时块字段只进 observed),原样产出为 usage 事件;不做跨事件跨字段拒绝。未实现:其他协议、credential resolver 模块、估算校正（输入仍是 UTF-8 字节/3，headroom 固定 0）。压缩路径不在本层，已由 [core/execution/compaction.py](../core/execution/compaction.py) 落地。
 
-**2xx 非 SSE**:成功 SSE 与非 2xx 路径不经过这里。非 2xx 仍只抽样 8KiB 的 `error.code`,再交给 `_response_error`(401/403 `model-auth`、429 `rate-limit` 可重试、≥500 `transport` 可重试、`context_length_exceeded`/`context_overflow` 优先于状态、其余 `invalid-request`;均不附 `details`)。2xx 且 `content-type` 不含 `text/event-stream` 时,只读前 64KiB(多读 1 字节判断截断,该字节不解码)。有界文本开头能解析出一个完整 JSON 值且为 `{"error":{...}}` 时,按 `error.code`、`error.type`(各类内先 code 后 type)归类,类的顺序与 `_response_error` 相同;值之后的字节丢弃,不复制正文或 `message`。没有全局宽松解析开关。`tool_calls` 缺 `type` 仍视为 function,缺 `index` 仍拒绝。
+**2xx 非 SSE**:成功 SSE 与非 2xx 路径不经过这里。非 2xx 仍只抽样 8KiB 的 `error.code`,再交给 `_response_error`(401/403 `model-auth`、429 `rate-limit` 可重试、≥500 `transport` 可重试、`context_length_exceeded`/`context_overflow` 优先于状态、其余 `invalid-request`;均不附 `details`)。2xx 且 `content-type` 不含 `text/event-stream` 时,`_read_non_sse_body` 累计读取直到够 64KiB+1 字节或 EOF——aiohttp 的 `read(n)` 只返回当前已到达的前缀,分片到达的正文因此仍拼成一份完整正文再分类;只保留前 64KiB,多读的 1 字节只判断截断、不解码也不保留,超过上限后不再读取、也不等尾部。有界文本开头能解析出一个完整 JSON 值且为 `{"error":{...}}` 时,按 `error.code`、`error.type`(各类内先 code 后 type)归类,类的顺序与 `_response_error` 相同;值之后的字节丢弃,不复制正文或 `message`。没有全局宽松解析开关。`tool_calls` 缺 `type` 仍视为 function,缺 `index` 仍拒绝。
 
 | `error.code` 或 `error.type` | 稳定码 | retryable |
 | --- | --- | --- |
@@ -27,6 +27,6 @@ usage 事件在本层形状归一(`_usage`:五字段映射、非负安全整数�
 **文件**
 
 - `__init__.py`:包入口,再导出 `ChatCompletions` 与 `estimate_input_tokens`。
-- `chat_completions.py`:协议实现;`stream(request)` 接受 `{provider, payload, secret}` 并产出 delta/usage/result 事件;`_usage` 形状归一 + `_fold_usage` 累计折叠(按字段覆盖、finalFields 确认集合);`_stream_limits` 按模型声明计算语义与传输上限,流内分别累计;`_non_sse_error` 只对 2xx 非 SSE 做 64KiB 有界分类。
+- `chat_completions.py`:协议实现;`stream(request)` 接受 `{provider, payload, secret}` 并产出 delta/usage/result 事件;`_usage` 形状归一 + `_fold_usage` 累计折叠(按字段覆盖、finalFields 确认集合);`_stream_limits` 按模型声明计算语义与传输上限,流内分别累计;`_read_non_sse_body` 累计读到 64KiB 界或 EOF,`_non_sse_error` 只对 2xx 非 SSE 做 64KiB 有界分类。
 
 **共同合同**:[根 openspec](../../../../openspec/) · [multilanguage-sdk](../../../../openspec/specs/multilanguage-sdk/spec.md) · [generation-channel](../../../../openspec/specs/generation-channel/spec.md)(Chat Completions typed reasoning 内容)
