@@ -9,6 +9,11 @@
 //! 通知不调用消费者、宿主授权或任何业务函数：成功追加后只入队并唤醒。投影失败、
 //! 拒绝、Unknown 或关闭只结束受影响观察，已提交业务结果不变。drop 只释放本条
 //! 观察，不取消业务、不追加记录、不留计时器。
+//!
+//! 缓冲耗尽与观察失败以 `slow-observer`/`observation-failed` 结束，统一携
+//! `details:{constraint:"observation", lastCommitSeq}`：水位只在调用方真的拿到
+//! 该项后前进，入队与出队都不算；从未交付时取注册快照的 `until_commit`。续订
+//! 仍是 live edge，不重放已丢弃的增量。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
@@ -183,6 +188,10 @@ struct Queue {
     /// 非 commitSeq 的上一个已交付 InputView，只用于 JSON 身份比较；它是
     /// 比较基线而不是正文保留，因此不计入上界。
     input_published: Option<Value>,
+    /// 注册快照的 `until_commit`：从未交付任何一项时报告的水位。
+    origin_commit: u64,
+    /// 最后一次实际交付给调用方的提交边界；入队、出队都不推进。
+    last_delivered: Option<u64>,
     /// 已出队、事件尚未交付完的那一条；它的额度到实际交付才释放。
     inflight: bool,
     /// 已出队但尚未交付完的通知的排队正文字节;整组交付完才释放。
@@ -199,7 +208,8 @@ impl Queue {
     /// 结束本条观察：第一次的结束原因保留，未交付项全部丢弃。
     fn stop(&mut self, error: Option<Error>) {
         if !self.ended {
-            self.ending = error;
+            let ending = error.map(|error| self.bounded(error));
+            self.ending = ending;
         }
         self.ended = true;
         self.pending.clear();
@@ -209,6 +219,43 @@ impl Queue {
         self.inflight = false;
         self.inflight_body = 0;
         self.draft_bytes = 0;
+    }
+
+    /// `slow-observer` 与 `observation-failed` 统一携带交付水位；其他结束原因
+    /// 原样保留。
+    fn bounded(&self, error: Error) -> Error {
+        if !matches!(error.code.as_str(), "slow-observer" | "observation-failed") {
+            return error;
+        }
+        let marked = error.details.as_ref().is_some_and(|details| {
+            details.get("constraint").and_then(Value::as_str) == Some("observation")
+                && details
+                    .get("lastCommitSeq")
+                    .and_then(Value::as_u64)
+                    .is_some()
+        });
+        if marked {
+            error
+        } else {
+            self.bounded_error(&error.code)
+        }
+    }
+
+    /// 本项预算或推进失败：水位是最后一次实际交付的提交边界，从未交付时
+    /// 取注册快照的 `until_commit`，不把未交付项的 seq 当作水位。
+    fn bounded_error(&self, code: &str) -> Error {
+        let seq = self.last_delivered.unwrap_or(self.origin_commit);
+        Error::new(code, 503).with_details(json!({
+            "constraint": "observation",
+            "lastCommitSeq": seq,
+        }))
+    }
+
+    /// 只有调用方真的拿到该项后才推进；入队或出队都不是交付。
+    fn note_delivered(&mut self, seq: u64) {
+        if self.last_delivered.is_none_or(|last| seq > last) {
+            self.last_delivered = Some(seq);
+        }
     }
 
     /// 交付一次仍欠的结束原因；之后就是普通结束。
@@ -313,7 +360,12 @@ impl Session {
                 return Err(error);
             }
         };
-        observer.lock().registration = Some(registration);
+        {
+            let mut queue = observer.lock();
+            queue.registration = Some(registration);
+            // 注册快照的提交边界：初始通知自己的 seq 也就是它的 until_commit。
+            queue.origin_commit = seq;
+        }
         observer.publish(Notice {
             seq,
             changed: Vec::new(),
@@ -476,9 +528,13 @@ fn complete_delta(observer: &Observer, built: Result<Option<Value>>) -> Option<R
         return queue.take_end();
     }
     match built {
-        Ok(Some(value)) => Some(Ok(value)),
+        Ok(Some(value)) => {
+            queue.note_delivered(delivered_seq(&value));
+            Some(Ok(value))
+        }
         Ok(None) => None,
         Err(error) => {
+            let error = queue.bounded(error);
             queue.stop(None);
             Some(Err(error))
         }
@@ -822,13 +878,24 @@ fn complete_input(
                     queue.stop(None);
                 }
             }
+            queue.note_delivered(delivered_seq(&delivered.value));
             Some(Ok(delivered.value))
         }
         Err(error) => {
+            let error = queue.bounded(error);
             queue.stop(None);
             Some(Err(error))
         }
     }
+}
+
+/// 一项事件自己的提交边界：活动、工具与 session delta 用顶层 `commitSeq`，
+/// input 状态、消息与 input delta 用 InputView 的 `commitSeq`。
+fn delivered_seq(value: &Value) -> u64 {
+    value["commitSeq"]
+        .as_u64()
+        .or_else(|| value["input"]["commitSeq"].as_u64())
+        .expect("a delivered watch event carries its commit boundary")
 }
 
 fn is_terminal_input(input: &Value) -> bool {
@@ -1599,10 +1666,12 @@ fn complete(
             } else {
                 queue.release_inflight();
             }
+            queue.note_delivered(delivered_seq(&value));
             Some(Ok(value))
         }
         Err(error) => {
             // 投影或宿主失败只结束本条观察，并在这一次交付后不再重复。
+            let error = queue.bounded(error);
             queue.stop(None);
             Some(Err(error))
         }
