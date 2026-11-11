@@ -1,6 +1,8 @@
 //! 模型输入组装:generation 围栏基线与 interactive 主 conversation 投影。
 
-use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap};
+
+use serde_json::{json, Value};
 
 use super::prompts::foundation;
 use crate::errors::{Error, Result};
@@ -70,30 +72,173 @@ pub(crate) fn build_generation_messages(instructions: &str, content: &str) -> Ve
 /// assistant 显式带 responseRef 时保留完整原消息身份与正文,供冻结 payload
 /// 后续核对原来源;无引用时沿旧字段投影,但保留显式 blocks。tool 配对字段
 /// 仍随历史进入下一请求。端点 wire 的字段白名单由 adapter 负责。
+///
+/// 不传 turn/call 记录时不插入停止说明。压缩前缀与来源恢复走这个入口,
+/// 因此说明不进入已保存的 replacement 比较。
 pub(crate) fn build_interactive_messages(history: &[Value]) -> Vec<Value> {
-    history
+    project_interactive_messages(history, None, None)
+}
+
+/// 投影已提交历史,并在符合条件时插入一条停止说明。
+///
+/// `turns` 与 `calls` 是调用方此刻读到的持久记录,按 turnId / callRef 索引。
+/// 只在紧邻当前 turn 的上一个 turn 为 `cancelled` 且其工具调用都已有回执时,
+/// 在当前 turn 首条消息前插入一条 system 说明。说明只有 role/content,按
+/// 原历史的 turn 间隙定位,不改已提交消息的投影,也不写回历史。
+pub(crate) fn project_interactive_messages(
+    history: &[Value],
+    turns: Option<&HashMap<String, Value>>,
+    calls: Option<&HashMap<String, Value>>,
+) -> Vec<Value> {
+    let mut messages: Vec<Value> = history.iter().map(project_message).collect();
+    let Some(note) = adjacent_stop_note(history, turns, calls) else {
+        return messages;
+    };
+    let Some(current) = turn_ids(history).last().cloned() else {
+        return messages;
+    };
+    let Some(index) = history
         .iter()
-        .map(|message| {
-            if message["role"] == "assistant" && message.get("responseRef").is_some() {
-                return message.clone();
+        .position(|message| message["turnId"] == current.as_str())
+    else {
+        return messages;
+    };
+    messages.insert(index, note);
+    messages
+}
+
+/// 一条已提交消息的模型投影。停止说明不从这里产生。
+fn project_message(message: &Value) -> Value {
+    if message["role"] == "assistant" && message.get("responseRef").is_some() {
+        return message.clone();
+    }
+    let mut projected = json!({"role": message["role"], "content": message["content"]});
+    if message["role"] == "assistant" {
+        for key in ["toolCalls", "blocks"] {
+            if let Some(value) = message.get(key) {
+                projected[key] = value.clone();
             }
-            let mut projected = json!({"role": message["role"], "content": message["content"]});
-            if message["role"] == "assistant" {
-                for key in ["toolCalls", "blocks"] {
-                    if let Some(value) = message.get(key) {
-                        projected[key] = value.clone();
-                    }
-                }
-            } else if message["role"] == "tool" {
-                for key in ["callRef", "callId", "name", "isError"] {
-                    if message.get(key).is_some() {
-                        projected[key] = message[key].clone();
-                    }
+        }
+    } else if message["role"] == "tool" {
+        for key in ["callRef", "callId", "name", "isError"] {
+            if message.get(key).is_some() {
+                projected[key] = message[key].clone();
+            }
+        }
+    }
+    projected
+}
+
+/// 按消息首次出现的顺序收集 turnId,跳过没有归属的前缀。
+fn turn_ids(messages: &[Value]) -> Vec<String> {
+    let mut found = Vec::new();
+    for message in messages {
+        let Some(turn_id) = message["turnId"]
+            .as_str()
+            .filter(|turn_id| !turn_id.is_empty())
+        else {
+            continue;
+        };
+        if found.last().is_none_or(|previous| previous != turn_id) {
+            found.push(turn_id.to_owned());
+        }
+    }
+    found
+}
+
+/// 紧邻当前 turn 的上一个 turn 已取消且工具都已回执时,返回那一条说明。
+fn adjacent_stop_note(
+    messages: &[Value],
+    turns: Option<&HashMap<String, Value>>,
+    calls: Option<&HashMap<String, Value>>,
+) -> Option<Value> {
+    let turns = turns?;
+    let turn_ids = turn_ids(messages);
+    let previous = turn_ids.get(turn_ids.len().checked_sub(2)?)?;
+    let record = turns.get(previous)?;
+    if record["status"] != "cancelled"
+        || record["turnId"].as_str() != Some(previous.as_str())
+        || !calls_paired(messages, previous)
+    {
+        return None;
+    }
+    let code = record["code"]
+        .as_str()
+        .filter(|code| !code.is_empty())
+        .or_else(|| record["status"].as_str())
+        .unwrap_or("cancelled");
+    Some(json!({
+        "role": "system",
+        "content": format!(
+            "停止说明 turnId={previous} code={code} stopReceipts={}",
+            stop_receipts(messages, previous, code, calls)
+        ),
+    }))
+}
+
+/// 该 turn 的每个 assistant 调用是否都已有 tool 回执。
+fn calls_paired(messages: &[Value], turn_id: &str) -> bool {
+    let mut receipts = BTreeSet::new();
+    let mut calls = Vec::new();
+    for message in messages
+        .iter()
+        .filter(|message| message["turnId"] == turn_id)
+    {
+        match message["role"].as_str() {
+            Some("tool") => receipts.extend(identifiers(message, &["callRef", "callId"])),
+            Some("assistant") => {
+                for call in message["toolCalls"].as_array().into_iter().flatten() {
+                    calls.extend(identifiers(call, &["callRef", "id"]));
                 }
             }
-            projected
+            _ => {}
+        }
+    }
+    calls.iter().all(|reference| receipts.contains(reference))
+}
+
+/// 一条调用或回执上第一个非空字符串身份。
+fn identifiers(record: &Value, keys: &[&str]) -> Vec<String> {
+    keys.iter()
+        .find_map(|key| {
+            record[*key]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
         })
+        .into_iter()
         .collect()
+}
+
+/// 已配对且 `isError` 的调用中,已提交 `error.code` 等于停止码的个数。
+///
+/// 计数只看 call 记录,不读回执正文;同一 callRef 只计一次。
+fn stop_receipts(
+    messages: &[Value],
+    turn_id: &str,
+    code: &str,
+    calls: Option<&HashMap<String, Value>>,
+) -> usize {
+    let Some(calls) = calls else {
+        return 0;
+    };
+    let mut counted = BTreeSet::new();
+    for message in messages {
+        if message["turnId"] != turn_id || message["role"] != "tool" || message["isError"] != true {
+            continue;
+        }
+        let Some(reference) = message["callRef"].as_str() else {
+            continue;
+        };
+        let error_code = calls
+            .get(reference)
+            .and_then(|record| record.get("error"))
+            .and_then(|error| error["code"].as_str());
+        if error_code == Some(code) {
+            counted.insert(reference.to_owned());
+        }
+    }
+    counted.len()
 }
 
 #[cfg(test)]
@@ -133,12 +278,10 @@ mod tests {
         assert_eq!(roles, ["system", "user", "assistant"]);
         assert_eq!(payload[1]["content"], "question-1");
         assert_eq!(payload[2]["content"], "reply-1");
-        assert!(
-            payload[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("Chat briefly.")
-        );
+        assert!(payload[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Chat briefly."));
         assert!(payload[0].get("index").is_none(), "只投影模型可见字段");
     }
 
@@ -163,7 +306,7 @@ mod tests {
 mod frozen_history_tests {
     use super::{build_interactive_messages, project_history};
     use crate::core::context::source_messages;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use std::collections::BTreeMap;
 
     fn referenced() -> Value {
@@ -295,5 +438,206 @@ mod frozen_history_tests {
             );
         }
         assert_eq!(original[1], referenced());
+    }
+}
+
+#[cfg(test)]
+mod stop_explanation {
+    use super::project_interactive_messages;
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+
+    fn history() -> Vec<Value> {
+        vec![
+            json!({"index": 0, "role": "system", "content": "prefix"}),
+            json!({"index": 1, "role": "user", "content": "question-1", "turnId": "t1"}),
+            json!({"index": 2, "role": "assistant", "content": "partial", "turnId": "t1",
+                "responseRef": "req-1",
+                "blocks": [{"type": "reasoning", "text": "think"}, {"type": "text", "text": "partial"}],
+                "toolCalls": [{"callRef": "c1", "id": "call_1", "name": "echo", "arguments": "{}"}]}),
+            json!({"index": 3, "role": "tool", "turnId": "t1", "callRef": "c1", "callId": "call_1",
+                "name": "echo", "isError": true,
+                "content": "{\"error\":{\"code\":\"cancelled\",\"message\":\"Tool error: cancelled.\",\"details\":{\"phase\":\"execute\"}}}"}),
+            json!({"index": 4, "role": "user", "content": "question-3", "turnId": "t2"}),
+        ]
+    }
+
+    fn turns() -> HashMap<String, Value> {
+        HashMap::from([
+            (
+                "t1".into(),
+                json!({"turnId": "t1", "requestId": "r1", "status": "cancelled", "code": "cancelled", "output": "CANDIDATE-ANSWER"}),
+            ),
+            (
+                "t2".into(),
+                json!({"turnId": "t2", "requestId": "r3", "status": "running"}),
+            ),
+        ])
+    }
+
+    fn calls() -> HashMap<String, Value> {
+        HashMap::from([(
+            "c1".into(),
+            json!({"callRef": "c1", "turnId": "t1", "status": "failed",
+                "error": {"code": "cancelled", "message": "Tool error: cancelled.", "details": {"phase": "execute"}}}),
+        )])
+    }
+
+    fn note(projected: &[Value]) -> &Value {
+        projected
+            .iter()
+            .skip(1)
+            .find(|message| message["role"] == "system")
+            .unwrap()
+    }
+
+    #[test]
+    fn cancelled_turn_projects_one_stop_note_and_keeps_identity() {
+        let history = history();
+        let original = history.clone();
+        let projected = project_interactive_messages(&history, Some(&turns()), Some(&calls()));
+        let roles: Vec<&str> = projected
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "system", "user"]
+        );
+        assert_eq!(
+            projected[4],
+            json!({"role": "system", "content": "停止说明 turnId=t1 code=cancelled stopReceipts=1"})
+        );
+        assert!(!projected[4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("CANDIDATE-ANSWER"));
+        let plain = project_interactive_messages(&history, None, None);
+        assert_eq!(&projected[..4], &plain[..4]);
+        assert_eq!(projected[5], plain[4]);
+        assert_eq!(projected[2]["blocks"], history[2]["blocks"]);
+        assert_eq!(projected[2]["responseRef"], "req-1");
+        assert_eq!(history, original);
+    }
+
+    #[test]
+    fn normal_and_unclosed_history_have_no_stop_note() {
+        let history = history();
+        let mut completed = turns();
+        completed.get_mut("t1").unwrap()["status"] = json!("completed");
+        let mut failed = turns();
+        failed.get_mut("t1").unwrap()["status"] = json!("failed");
+        failed.get_mut("t1").unwrap()["code"] = json!("result-unknown");
+        let mut running = turns();
+        running.get_mut("t1").unwrap()["status"] = json!("running");
+        let mut unpaired = history.clone();
+        unpaired.remove(3);
+        let plain = project_interactive_messages(&history, None, None);
+        assert_eq!(
+            project_interactive_messages(&history, Some(&completed), Some(&calls())),
+            plain
+        );
+        assert_eq!(
+            project_interactive_messages(&history, Some(&failed), Some(&calls())),
+            plain
+        );
+        assert_eq!(
+            project_interactive_messages(&history, Some(&running), Some(&calls())),
+            plain
+        );
+        assert_eq!(
+            project_interactive_messages(&unpaired, Some(&turns()), Some(&calls())),
+            project_interactive_messages(&unpaired, None, None)
+        );
+        let prefix = project_interactive_messages(&history[..2], Some(&turns()), Some(&calls()));
+        assert_eq!(
+            prefix
+                .iter()
+                .map(|message| message["role"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["system", "user"]
+        );
+    }
+
+    #[test]
+    fn details_receipt_counts_by_call_error_not_body() {
+        let history = vec![
+            json!({"role": "system", "content": "prefix"}),
+            json!({"role": "assistant", "turnId": "t1", "content": "", "toolCalls": [
+                {"callRef": "stop-json", "id": "a", "name": "echo", "arguments": "{}"},
+                {"callRef": "stop-text", "id": "b", "name": "echo", "arguments": "{}"},
+                {"callRef": "other", "id": "c", "name": "echo", "arguments": "{}"},
+                {"callRef": "ok", "id": "d", "name": "echo", "arguments": "{}"},
+                {"callRef": "orphan", "id": "e", "name": "echo", "arguments": "{}"}
+            ]}),
+            json!({"role": "tool", "turnId": "t1", "callRef": "stop-json", "isError": true,
+                "content": "{\"error\":{\"code\":\"cancelled\",\"details\":{\"why\":\"x\"}}}"}),
+            json!({"role": "tool", "turnId": "t1", "callRef": "stop-text", "isError": true,
+                "content": "Tool error: cancelled."}),
+            json!({"role": "tool", "turnId": "t1", "callRef": "other", "isError": true,
+                "content": "{\"error\":{\"code\":\"cancelled\",\"details\":{\"why\":\"x\"}}}"}),
+            json!({"role": "tool", "turnId": "t1", "callRef": "ok", "isError": false, "content": "ok"}),
+            json!({"role": "tool", "turnId": "t1", "callRef": "orphan", "isError": true,
+                "content": "{\"error\":{\"code\":\"cancelled\",\"details\":{\"why\":\"x\"}}}"}),
+            json!({"role": "user", "turnId": "t2", "content": "next"}),
+        ];
+        let calls = HashMap::from([
+            (
+                "stop-json".into(),
+                json!({"error": {"code": "cancelled", "details": {"why": "x"}}}),
+            ),
+            ("stop-text".into(), json!({"error": {"code": "cancelled"}})),
+            (
+                "other".into(),
+                json!({"error": {"code": "tool-failed", "details": {"why": "x"}}}),
+            ),
+            ("ok".into(), json!({"error": {"code": "cancelled"}})),
+        ]);
+        let turns = HashMap::from([
+            ("t1".into(), json!({"turnId": "t1", "status": "cancelled"})),
+            ("t2".into(), json!({"turnId": "t2", "status": "running"})),
+        ]);
+        let projected = project_interactive_messages(&history, Some(&turns), Some(&calls));
+        assert_eq!(
+            note(&projected)["content"],
+            "停止说明 turnId=t1 code=cancelled stopReceipts=2"
+        );
+    }
+
+    #[test]
+    fn only_the_adjacent_cancelled_turn_is_explained() {
+        let history = vec![
+            json!({"role": "system", "content": "prefix"}),
+            json!({"role": "user", "content": "old", "turnId": "t0"}),
+            json!({"role": "user", "content": "mid", "turnId": "t1"}),
+            json!({"role": "user", "content": "new", "turnId": "t2"}),
+        ];
+        let mut turns = HashMap::from([
+            ("t0".into(), json!({"turnId": "t0", "status": "cancelled"})),
+            ("t1".into(), json!({"turnId": "t1", "status": "cancelled"})),
+            ("t2".into(), json!({"turnId": "t2", "status": "running"})),
+        ]);
+        let projected = project_interactive_messages(&history, Some(&turns), None);
+        assert_eq!(
+            note(&projected)["content"],
+            "停止说明 turnId=t1 code=cancelled stopReceipts=0"
+        );
+        turns.insert("t1".into(), json!({"turnId": "t1", "status": "completed"}));
+        assert_eq!(
+            project_interactive_messages(&history, Some(&turns), None),
+            project_interactive_messages(&history, None, None)
+        );
+    }
+
+    #[test]
+    fn rebuilding_the_same_history_is_identical_and_does_not_write_back() {
+        let history = history();
+        let original = history.clone();
+        let turns = turns();
+        let calls = calls();
+        let first = project_interactive_messages(&history, Some(&turns), Some(&calls));
+        let second = project_interactive_messages(&history, Some(&turns), Some(&calls));
+        assert_eq!(first, second);
+        assert_eq!(history, original);
     }
 }

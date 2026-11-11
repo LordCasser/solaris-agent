@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use solaris_agent::{
-    AgentServer, Authorize, CancelOptions, Channel, Decision, Error, InteractiveChannel,
-    ModelStream, Protocol, ServerOptions, Session, Submission, define_generation_channel,
-    define_interactive_channel,
+    define_generation_channel, define_interactive_channel, AgentServer, Authorize, CancelOptions,
+    Channel, Decision, Error, InteractiveChannel, ModelStream, Protocol, ServerOptions, Session,
+    Submission,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -482,12 +482,10 @@ async fn creation_writes_the_conversation_prefix_in_the_first_batch() {
         (prefix["index"].as_u64(), prefix["role"].as_str()),
         (Some(0), Some("system"))
     );
-    assert!(
-        prefix["content"]
-            .as_str()
-            .unwrap()
-            .contains("<baseline_conduct>")
-    );
+    assert!(prefix["content"]
+        .as_str()
+        .unwrap()
+        .contains("<baseline_conduct>"));
     server.close().await;
 }
 
@@ -865,13 +863,11 @@ async fn messages_pagination_and_physical_identity() {
         .unwrap();
     assert_eq!(indices(&first_page), [1, 2]);
     assert!(first_page["nextCursor"].is_string());
-    assert!(
-        first_page["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|message| matches!(message["role"].as_str(), Some("user" | "assistant")))
-    );
+    assert!(first_page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|message| matches!(message["role"].as_str(), Some("user" | "assistant"))));
 
     let second_page = session
         .messages(solaris_agent::MessageQuery {
@@ -954,7 +950,20 @@ async fn cancel_closes_the_turn_and_discards_queued_inputs() {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    assert_eq!(&texts(&payload)[1..], ["question-1", "question-3"]);
+    let saved_turns = turns(&changes, "r1");
+    let turn_id = saved_turns.last().unwrap()["turnId"].as_str().unwrap();
+    let note = format!("停止说明 turnId={turn_id} code=cancelled stopReceipts=0");
+    assert_eq!(roles(&payload), ["system", "user", "system", "user"]);
+    assert_eq!(
+        &texts(&payload)[1..],
+        ["question-1", note.as_str(), "question-3"]
+    );
+    assert_eq!(payload[2].as_object().unwrap().len(), 2);
+    assert!(!serde_json::to_string(&payload)
+        .unwrap()
+        .contains("question-2"));
+    let public = session.messages(Default::default()).unwrap();
+    assert!(!serde_json::to_string(&public).unwrap().contains("停止说明"));
     server.close().await;
 }
 

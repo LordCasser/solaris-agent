@@ -2,7 +2,9 @@
 //!
 //! 一个主 turn 沿用最初输入身份，后续 steer 在安全边界纳入同一 turn：每轮先恢复挂起的委派等待并消费内部
 //! 消息,再从一次固定 History 取得原始来源与已采用摘要的模型投影(0 号前缀
-//! 恰好一次),与当时有效工具 schema 冻结请求,必要时先阻塞摘要再派发 answer。
+//! 恰好一次)。上一个 turn 已取消且工具回执配齐时,冻结消息在该间隙多一条
+//! 停止说明,不写回历史。随后与当时有效工具 schema 冻结请求,必要时先阻塞
+//! 摘要再派发 answer。
 //! 纯文本完成即收束 turn;工具批
 //! 按模型顺序串行执行、回执配对入史后继续下一轮;单独成批的 `end` 以其
 //! 校验后的参数作为 turn output 完成。完成提交前先消费已接纳消息并 join
@@ -16,18 +18,18 @@ use futures_util::FutureExt;
 use serde_json::Value;
 
 use super::{
-    Carrier, Dispatch, Overflow, attribution, channel_sampling, compact_before_dispatch, dispatch,
-    expiry_first, prepare, recover_overflow, stop_text,
+    attribution, channel_sampling, compact_before_dispatch, dispatch, expiry_first, prepare,
+    recover_overflow, stop_text, Carrier, Dispatch, Overflow,
 };
-use crate::core::context::build_interactive_messages;
+use crate::core::context::project_interactive_messages;
 use crate::core::conversation::delegation;
 use crate::core::model::selection::{self, apply};
-use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
+use crate::core::model::{failed_attempt, pending_attempt, started_at, succeeded_attempt, Purpose};
 use crate::core::tool::{
-    self, Batch, Flow, adopted_calls, default_parameters, request_specs, run_batch,
+    self, adopted_calls, default_parameters, request_specs, run_batch, Batch, Flow,
 };
 use crate::errors::{Error, Result};
-use crate::session::{Finalize, Session, Submission, Target, deadline_of};
+use crate::session::{deadline_of, Finalize, Session, Submission, Target};
 
 /// 把一个已接纳的 interactive turn 推进到已持久化终态。
 pub(crate) async fn run_turn(
@@ -137,7 +139,12 @@ async fn round(
     deadline: Option<&str>,
 ) -> Result<Flow> {
     let history = session.history_context(Target::Main)?;
-    let messages = build_interactive_messages(&history.messages);
+    // 停止说明只读当前 turn/call 记录;历史投影本身不改,说明也不落盘。
+    let (turns, calls) = {
+        let state = session.lock();
+        (state.turns.clone(), state.calls.clone())
+    };
+    let messages = project_interactive_messages(&history.messages, Some(&turns), Some(&calls));
     let bounded = |error| expiry_first(deadline, error);
     // 本输入自己的选择:模型、输出额度、`main` 预设前缀与 `skill:` 来源。
     let base = channel_sampling(session)?;

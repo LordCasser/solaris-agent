@@ -25,6 +25,7 @@
 - `build_generation_messages(instructions, content)`：产出 `[system, user]`，system 即 `init_message`。
 - `project_history(records, conversation)`：从 session 固定的每 id 版本中取目标对话消息，按真实物理 index 排序；所选分支可有兄弟提交造成的下标间隙，完整物理连续性仍由 `conversation::read_messages` 在全日志校验。主 conversation、child 与调查的实际模型请求都使用这份投影，History 在锁外沿真实引用复核原 prepared 工具资源的当前 read 权限；私有辅助 prompt 不因同处 timeline 自动成为主消息。
 - `build_interactive_messages(history)`：把已提交的物理历史投影成冻结逻辑 payload，保留 0 号前缀**恰好一次**及原顺序。显式带 `responseRef` 的 assistant 完整 clone 原消息，保留原 `index`、`turnId`、可选 `requestId`、`createdAt`、完整 content/有序 blocks、工具配对与未知 metadata；不把旧消息归到新请求 owner。无引用 assistant 保持原 `role/content/toolCalls` 投影，并复制显式 blocks（包括空数组和空 reasoning），未带 blocks 的旧 shape 不变。其余角色沿既有 `callRef/callId/name/isError` 投影，不递归解释正文中的业务 JSON。返回值拥有独立副本，不修改 History 或已有冻结请求；原归属和 canonical 一致性由 Session/codec 负责，context 不新增查询或 blocks 校验。Chat Completions adapter 继续按白名单生成实际 wire：普通 content、provider 工具 id/参数及 blocks 中按序连接的 reasoning；私有身份和内部 callRef 不发送，唯一 estimator 消费同一 wire，metadata 自身不增加估值。合同见 [F11 冻结引用](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-response.md#冻结-payload-中的-assistant-引用)。
+- `project_interactive_messages(history, turns, calls)`：在上述投影上，仅当紧邻当前 turn 的上一个 turn 为 `cancelled` 且其工具调用都已有回执时，在当前 turn 首条消息前插入一条 system 停止说明。正文是 `停止说明 turnId={turnId} code={code} stopReceipts={n}`：`code` 取 turn 记录的 code，没有则用 status；`n` 只数该 turn 中 `isError` 为真、且 call 记录 `error.code` 等于该 code 的已配对调用，不读回执正文。说明只有 role/content，不写回历史。不传两张表时与 `build_interactive_messages` 相同；压缩前缀和来源恢复仍走后者，所以说明不进入 replacement 比较。正常、失败、运行中或回执未配齐都不插入。
 
 F10-1 起还实现压缩的**规则层**（[compaction.rs](compaction.rs)）：纯函数、无 I/O、不 async，触发与提交在 F10-2。
 
@@ -55,7 +56,7 @@ F10-1 起还实现压缩的**规则层**（[compaction.rs](compaction.rs)）：�
 
 | 文件 | 当前功能 |
 |---|---|
-| [`messages.rs`](messages.rs) | `project_history` 从固定版本提取目标对话的稀疏物理消息；围栏/generation 组装与 conversation 冻结投影：完整保留显式 responseRef assistant、无引用时保留显式 blocks、其余角色沿既有配对投影；独立测试组验证完整 JSON、原来源严格匹配和副本隔离。 |
+| [`messages.rs`](messages.rs) | `project_history` 从固定版本提取目标对话的稀疏物理消息；围栏/generation 组装与 conversation 冻结投影：完整保留显式 responseRef assistant、无引用时保留显式 blocks、其余角色沿既有配对投影；紧邻已取消且已收尾 turn 的停止说明由 `project_interactive_messages` 插入。独立测试组验证完整 JSON、原来源严格匹配、副本隔离，以及停止说明的插入、计数与幂等。 |
 | [`assembly.rs`](assembly.rs) | 空占位；上下文组装逻辑，分层 L0→L3 的拼接与占位填充。参见 [arch_example/core/context/assembly](../../../../arch_example/core/context/assembly/README.md)。 |
 | [`compaction.rs`](compaction.rs) | 压缩纯规则（F10-1/S4）：预算、闭合 step 选区与摘要输入、摘要单份材料、候选/记录校验，`replacement_messages`/`project_messages` 固定记录的单块投影与 `source_messages` 原始来源恢复；57 项文件内测试。参见 [arch_example/core/context/compaction](../../../../arch_example/core/context/compaction/README.md) 与 [S4 设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-s4-closure.md)。 |
 | [`prompts.rs`](prompts.rs) | 模块声明：连接 compaction、foundation（crate 内可见）、sections；职责见 [prompts/README.md](prompts/README.md)。 |
