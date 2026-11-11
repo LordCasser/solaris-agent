@@ -473,8 +473,18 @@ def cancel_tasks(session, turn_id=None) -> None:
 
 
 def resume_after_restart(session, turn_id) -> None:
-    """Resume suspended children of one turn; close interrupted subtrees."""
+    """Resume suspended children of one turn; close interrupted subtrees.
+
+    Only a child still working is a position a restart interrupted: it either
+    rebuilds its admitted wait or closes as `result-unknown`. A child that
+    already reached a terminal keeps it, because `stage_cascade` stages
+    nothing for it and closing it would submit an empty batch. The skip leaves
+    no working descendant behind: `adopt_children` rejects a working child
+    whose parent is not working, so a terminal child's subtree is terminal too.
+    """
     for carrier in state.children_of(session, turn_id):
+        if carrier.conversation.get("status") != state.WORKING:
+            continue
         if state.suspended_wait(session, carrier, carrier.turn_id) is not None:
             carrier.task = asyncio.create_task(drive(session, carrier))
             resume_after_restart(session, carrier.turn_id)
