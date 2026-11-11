@@ -561,7 +561,7 @@ rawArguments 序列化后超过 64 KiB 时,`core/tool/receipt.py` SHALL 把 assi
 
 > 来源:旧 native-runtime「Python 父子 conversation 使用原持久执行边界」;改写(新树用显式载体对象取代 `ContextVar`,并删除许可池与出生权限快照语句)。
 
-委派 SHALL 由 `core/conversation/delegation/` 以显式载体推进:interactive 主 turn 用 `Session`、调查用 `Investigation`、child 用 `Child` 作载体,各自携带 journal、conversation 记录键、turn 与授权事实,不依赖 `ContextVar` 或全局可变 current 指针。每个 child SHALL 由独立 `asyncio` 任务驱动;其 turn、conversation 记录、系统前缀、开口 material 与创建回执 SHALL 在同一批次原子提交,child 完成 SHALL 只能来自按 target `end` schema 校验的 standalone end。`ask` SHALL 以目标最近闭合边界的一条无工具请求采样(使用目标模型、记入发送方输入);`send` SHALL 以原 callRef 为稳定消息身份,把收件记录与 accepted 回执同批提交。材料交付 SHALL 经当前 read 授权复核(拒绝 → `conversation-forbidden`),工具面 SHALL 按 target 配置解析,不继承父 conversation 的当前集合。
+委派 SHALL 由 `core/conversation/delegation/` 以显式载体推进:interactive 主 turn 用 `Session`、调查用 `Investigation`、child 用 `Child` 作载体,各自携带 journal、conversation 记录键、turn 与授权事实,不依赖 `ContextVar` 或全局可变 current 指针。每个 child SHALL 由独立 `asyncio` 任务驱动;其 turn、conversation 记录、系统前缀、开口 material 与创建回执 SHALL 在同一批次原子提交,child 完成 SHALL 只能来自按 target `end` schema 校验的 standalone end。`ask` SHALL 以目标最近闭合边界的一条无工具请求采样(使用目标模型、记入发送方输入),冻结请求的来源为发送方 input 选定 skills 与该对话已转述内部消息的来源;`send` SHALL 以原 callRef 为稳定消息身份,把收件记录(含 `senderConversationId` 与冻结的 `sources`)与 accepted 回执同批提交。`send` 的来源集合 SHALL 是发送方本 turn 已接触工具的声明来源、该对话已消费内部消息的转述来源与该 input 选定 `skill:<id>` 的去重结果(保序),只取已接触/已转述事实。接纳 SHALL 先跑发送方既有 read 守卫,再按同一来源集合以接收方当前 read 复核(拒绝 → `conversation-forbidden` + `{constraint:"material-read", conversationId}`,空来源不发起回调,不要求来源工具属于接收方可执行工具集合);消费 SHALL 按 entry 来源逐条复查接收方当前 read,只 claim 本次通过的快照,拒绝或授权不明的条目保持 pending 且不改变已冻结请求。完成门 SHALL 只把**当前可投递**的 pending(空来源或当前 read 放行)当作推迟完成的依据,且该检查 SHALL 排在既有停止/关闭/资格/期限/终态归一之后:决定已先赢的 turn 不再发起来源回调;该 turn 已无法投递的条目 SHALL 随同一成功终态批落 `delivery:"discarded"`,不进入历史、不改变已冻结请求,也不得让 turn 为它继续采样。`pending_for` 的“全部 pending”语义保留给观测。被转述的内部消息 SHALL 在其历史 entry 上保留 `sources`,后续模型派发、ask 与再转述沿同一来源继续复核:每次真实发送 SHALL 在统一投影点(`skill_text.outbound`)按当前 `read` 检查该请求的完整 `sources`(空集合不调用回调),拒绝沿用 `forbidden`/failed、不可确认沿用 `authorization-unavailable`/blocked,且 provider 零调用。工具面 SHALL 按 target 配置解析,不继承父 conversation 的当前集合。
 
 #### Scenario: 目标采样或收尾期间收到 send
 - **WHEN** sender 在目标模型采样或终态提交期间发送内部消息
@@ -570,6 +570,10 @@ rawArguments 序列化后超过 64 KiB 时,`core/tool/receipt.py` SHALL 把 assi
 #### Scenario: 目标已终结时 send
 - **WHEN** send 的目标 conversation 已收尾
 - **THEN** 以 `target-finished` 失败回执落地,不写收件事实、不唤醒等待者
+
+#### Scenario: 接收方对交付材料无读权
+- **WHEN** 发送方已接触工具或已转述消息的来源被接收方当前 read 拒绝,或接纳后才撤权
+- **THEN** 前者 send 以 `conversation-forbidden` 与 material-read 详情失败且不写收件事实;后者该 entry 保持 pending、不进入接收方历史,已冻结请求不变
 
 ### Requirement: 同树等待从原 ToolCall 派生无环依赖
 

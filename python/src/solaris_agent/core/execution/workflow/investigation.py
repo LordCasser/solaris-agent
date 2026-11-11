@@ -137,11 +137,17 @@ def commit_candidate(session, carrier, candidate, extra) -> bool:
     current = session._workflow["investigations"].get(carrier.key, {})
     if current.get("status") != "active":
         return False
+    # Only the confirmed successful terminal asks what it can still deliver:
+    # a late end on a stopped or already closed investigation closes nothing
+    # and reaches the host with no source check of its own.
+    _consumable, undeliverable = delegation.message.completion_pending(
+        session, carrier, carrier.turn_id)
     entry = {"conversationKey": carrier.record_key,
              "status": "completed", "candidate": candidate}
     workflow = checkpoint.with_investigation(session._workflow, carrier.key, entry)
     batch = [*extra, {"id": "turn:" + carrier.turn_id, "value": turn},
              {"id": checkpoint.WORKFLOW_KEY, "value": workflow}]
+    delegation.message.stage_undeliverable(batch, undeliverable)
     session.append(batch)
     session.apply_batch(batch)
     delegation.wait_graph.notify(session)

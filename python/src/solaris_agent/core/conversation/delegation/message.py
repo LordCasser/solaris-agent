@@ -8,8 +8,10 @@ from ...execution.generation import (register_attempt, request_attribution,
 from ...execution.tree_quota import MODEL_CODE, commit_model_request
 from ...model import (build_request, exceeds_context, failed_attempt, run_attempt,
                       succeeded_attempt)
-from ...model.selection import apply_selection, attach_sources, selector_of
-from ...model.skill_text import outbound
+from ...model.selection import (apply_selection, attach_sources,
+                                checked_sources, relayed_sources, selector_of,
+                                skill_sources, unique_sources)
+from ...model.skill_text import outbound, source_decision
 from .. import inbox
 from . import state
 
@@ -33,18 +35,92 @@ def pending_for(session, carrier, turn_id) -> list:
             and message["delivery"] == "pending"]
 
 
+def _internal_entry(item, turn_id, sources) -> dict:
+    """One consumed message as history; the sender stays its only claim."""
+    entry = {"role": "user", "content": _internal_text(item), "turnId": turn_id}
+    if sources:
+        entry["sources"] = list(sources)
+    return entry
+
+
+def _deliverable_sources(session, item):
+    """The frozen sources of one pending message this turn may still deliver.
+
+    None means it cannot: the receiver's current read refuses them, or that
+    decision is unavailable. An empty list is deliverable without asking, so
+    a message that froze no sources never costs a host callback.
+    """
+    sources = checked_sources(item.get("sources"))
+    if sources and source_decision(session, sources) is not True:
+        return None
+    return sources
+
+
+def completion_pending(session, carrier, turn_id) -> tuple:
+    """Split one turn's pending messages by what its completion can still do.
+
+    Returns `(consumable, undeliverable)`: the messages the next boundary may
+    still claim, and the messages this turn can never deliver because the
+    receiver's current read refuses them — or cannot confirm them. Each entry
+    is checked exactly once. Only the completion gates use this; `pending_for`
+    keeps its "every pending message" meaning for observation.
+    """
+    consumable, undeliverable = [], []
+    for item in pending_for(session, carrier, turn_id):
+        if _deliverable_sources(session, item) is None:
+            undeliverable.append(item)
+        else:
+            consumable.append(item)
+    return consumable, undeliverable
+
+
+def consumable_pending(session, carrier, turn_id) -> list:
+    """The pending messages this turn may still deliver at its next boundary."""
+    return completion_pending(session, carrier, turn_id)[0]
+
+
+def _discard_change(item) -> dict:
+    """The durable revision marking one inbox message explicitly discarded."""
+    return {"id": state.inbox_key(item["messageId"]),
+            "value": {**item, "delivery": "discarded"}}
+
+
+def stage_undeliverable(batch, items) -> None:
+    """Stage one turn's undeliverable messages as explicitly discarded.
+
+    A successful terminal takes them with it: they never enter the history,
+    never change a frozen request, and never outlive the turn that accepted
+    them as a message that could still arrive.
+    """
+    for item in items:
+        batch.append(_discard_change(item))
+
+
 def consume(session, carrier, turn_id) -> bool:
     """Claim this boundary's accepted messages (delivery segment 5).
 
     The pending set resolved here is appended as internal user entries and
     marked consumed in one commit, so a crash before it leaves the messages
     pending for the next claim and a crash after it never re-appends them.
+
+    Every entry is checked once against the receiver's current read of the
+    sources it froze at admission. An entry that is not readable now — or
+    whose decision is currently unavailable — is not consumed: it stays
+    pending for the next boundary, so the frozen request never gains material
+    the receiver may not read. Only the entries this pass checked and passed
+    are marked, so a message accepted meanwhile cannot ride along.
     """
-    accepted = pending_for(session, carrier, turn_id)
+    accepted = []
+    for item in pending_for(session, carrier, turn_id):
+        sources = _deliverable_sources(session, item)
+        if sources is None:
+            continue
+        accepted.append((item, sources))
     marks = [{"id": state.inbox_key(item["messageId"]),
-              "value": {**item, "delivery": "consumed"}} for item in accepted]
-    entries = [{"role": "user", "content": _internal_text(item), "turnId": turn_id}
-               for item in accepted]
+              "value": {**item, "delivery": "consumed"}}
+             for item, _sources in accepted]
+    entries = [_internal_entry(item, turn_id, sources)
+               for item, sources in accepted]
     batch = []
     if not inbox.claim(batch, carrier.conversation, marks, entries):
         return False
@@ -58,8 +134,7 @@ def discard_pending(session, batch, carrier) -> None:
     key = carrier.conversation["key"]
     for item in session._inbox.values():
         if item["targetKey"] == key and item["delivery"] == "pending":
-            batch.append({"id": state.inbox_key(item["messageId"]),
-                          "value": {**item, "delivery": "discarded"}})
+            batch.append(_discard_change(item))
 
 
 def closed_history(entry) -> list:
@@ -76,6 +151,34 @@ def closed_history(entry) -> list:
     return entry["messages"][:closed]
 
 
+def _material_details(conversation_id) -> dict:
+    """The limited diagnostic of a refused material read; never its body."""
+    details = {"constraint": "material-read"}
+    if isinstance(conversation_id, str) and conversation_id:
+        details["conversationId"] = conversation_id
+    return details
+
+
+def require_source_read(session, conversation_id, sources) -> None:
+    """The receiver's current read of the material a message froze.
+
+    A decided refusal stays on this coordination call as conversation-forbidden
+    plus a material-read constraint; an unknown decision still propagates
+    unchanged, and an empty set never asks the host. The check names sources
+    only, so the tool that produced them need not be executable by the reader.
+    """
+    if not sources:
+        return
+    allowed = source_decision(session, sources)
+    if allowed is True:
+        return
+    if allowed is False:
+        raise ServiceError(
+            "conversation-forbidden",
+            details=_material_details(conversation_id)) from None
+    raise ServiceError("authorization-unavailable")
+
+
 def require_material_read(carrier) -> None:
     """Delivered material keeps its read authorization at delivery time.
 
@@ -88,13 +191,37 @@ def require_material_read(carrier) -> None:
     except ServiceError as error:
         if error.code == "authorization-unavailable":
             raise
-        details = {"constraint": "material-read"}
         conversation = getattr(carrier, "conversation", None)
-        if isinstance(conversation, dict):
-            identifier = conversation.get("conversationId")
-            if isinstance(identifier, str) and identifier:
-                details["conversationId"] = identifier
-        raise ServiceError("conversation-forbidden", details=details) from None
+        identifier = (conversation.get("conversationId")
+                      if isinstance(conversation, dict) else None)
+        raise ServiceError(
+            "conversation-forbidden",
+            details=_material_details(identifier)) from None
+
+
+def _own_messages(session, carrier) -> list:
+    """One conversation's own committed messages, from one fixed path."""
+    view = session._history_snapshot()
+    return session._history_messages(view, carrier.conversation["key"])
+
+
+def sent_sources(session, carrier, record) -> list:
+    """The material one send freezes for its receiver.
+
+    Touched tools are every tool receipt this conversation already committed:
+    the sender's own history is its current context, and no receipt is dropped
+    because a different turn committed it. Relayed sources arrived through
+    messages this conversation consumed, and the ``skill:`` sources were
+    selected by the same input. No parent or sibling history is aggregated.
+    """
+    messages = _own_messages(session, carrier)
+    sources = []
+    for message in messages:
+        if message.get("role") == "tool":
+            sources.extend(session.sources_for(message))
+    sources.extend(relayed_sources(messages))
+    sources.extend(skill_sources(record) or ())
+    return unique_sources(sources)
 
 
 async def run(session, carrier, record, call, prepared, staged) -> dict:
@@ -111,26 +238,37 @@ def _send(session, carrier, record, call, prepared, staged) -> dict:
     """Accept one internal message for the target's next safe boundary.
 
     This is a next-step delivery: it locates the target conversation and its
-    active turn, keeps the material read check at delivery time, and only
-    registers the pending fact — no wakeup, because the receiver claims it at
-    its own batch boundary.
+    active turn, keeps the sender's material read check, freezes the sources
+    this message relays and checks the receiver's current read of them, then
+    registers the pending fact. It asks for no wakeup, because the receiver
+    claims the message at its own batch boundary.
     """
+    sources = sent_sources(session, carrier, record)
+    located = {}
+
     def locate():
         target = state.require_same_tree(session, carrier,
                                          prepared["conversationId"], allow_self=False)
         if not state.working(target) or target["turn_id"] is None:
             raise ServiceError("target-finished")
+        located["target"] = target
         return target
+
+    def authorize():
+        # 发送方的既有守卫先跑;随后按同一份来源检查接收方的当前读取权。
+        require_material_read(carrier)
+        require_source_read(session, located["target"]["conversationId"], sources)
 
     def accept(target):
         pending = {"messageId": call["callRef"],
                    "senderConversationId": carrier.conversation["conversationId"],
                    "targetKey": target["key"], "targetTurn": target["turn_id"],
-                   "content": prepared["content"], "delivery": "pending"}
+                   "content": prepared["content"], "delivery": "pending",
+                   "sources": list(sources)}
         return [{"id": state.inbox_key(call["callRef"]), "value": pending}], pending
 
     delivered = inbox.deliver(inbox.NEXT_STEP, locate=locate, accept=accept,
-                              authorize=lambda: require_material_read(carrier))
+                              authorize=authorize)
     staged.extend(delivered["batch"])
     return {"messageId": call["callRef"], "accepted": True}
 
@@ -155,7 +293,7 @@ async def _ask(session, carrier, record, prepared) -> dict:
     request_ref, request = build_request(source, entry, messages,
                                          origin=origin, purpose="ask",
                                          owner=owner)
-    attach_sources(request, record)
+    attach_sources(request, record, _own_messages(session, carrier))
     request["historyUntilCommit"] = history.snapshot.until_commit
     request["historySource"] = {
         "branchId": history.snapshot.branch_id,

@@ -823,6 +823,56 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delivered, [{"answer": "first"}])
         self.assertEqual(protocol.calls, 1)
 
+    async def test_a_closed_investigation_asks_no_source_question(self):
+        """A late end on a closed investigation reaches no source check.
+
+        The entry is the shape a send leaves behind — accepted while the
+        investigation turn was open, with the sources it froze — and the
+        investigation is already closed, so the candidate is refused. The
+        refusal must not reach the host with a read of those sources first:
+        stop/closure decisions win before any new callback.
+        """
+        from solaris_agent.core.conversation.delegation import message
+        from solaris_agent.core.execution.workflow import investigation
+
+        checks = []
+
+        def authorize(access):
+            if (access.get("action") == "read" and access.get("sources")
+                    and "tool" not in access):
+                checks.append(list(access["sources"]))
+            return True
+
+        async def advance(_state, ctx):
+            ctx.finish(await ctx.investigate("K1", "probe", "K1"))
+
+        protocol = ScriptProtocol([tool_result(("end", '{"answer":"first"}'))])
+        session = self.create(advance, protocol, authorize=authorize)
+        submission = await session.submit(request_id="r1", content="input")
+        self.assertEqual(await asyncio.wait_for(submission.wait(), 1),
+                         {"status": "completed", "output": {"answer": "first"}})
+        carrier = session._investigations["conversation:investigation:K1"]
+        session._inbox["late-message"] = {
+            "messageId": "late-message", "senderConversationId": "sender",
+            "targetKey": carrier.record_key, "targetTurn": carrier.turn_id,
+            "content": "relay", "delivery": "pending", "sources": ["doc:a"]}
+        before = list(checks)
+        gate = []
+        original = message.completion_pending
+
+        def spy(*args):
+            gate.append(args[2])
+            return original(*args)
+
+        with mock.patch.object(message, "completion_pending", side_effect=spy):
+            committed = investigation.commit_candidate(
+                session, carrier, {"answer": "LATE"}, [])
+        self.assertFalse(committed)
+        # 已闭合的调查不因迟到 end 再问宿主来源,entry 也不被这个拒绝改写
+        self.assertEqual(gate, [])
+        self.assertEqual(checks, before)
+        self.assertEqual(session._inbox["late-message"]["delivery"], "pending")
+
     async def test_host_exception_revokes_before_failure_clock_callback(self):
         contexts = []
         codes = []

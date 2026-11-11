@@ -1,10 +1,14 @@
-"""Attach selected skill text at send time, without writing it back.
+"""Check a frozen request's material and attach its skill text at send time.
 
 The frozen request keeps ``skill:<id>`` sources only. The session snapshot
-supplies the body for the protocol copy.
+supplies the body for the protocol copy. This is the one projection every
+provider dispatch passes through, so it also checks the request's whole source
+set: material an internal message relayed may have been readable when it was
+admitted and revoked before this send.
 """
 
 from ...errors import ServiceError
+from .selection import checked_sources
 
 
 def skill_source_names(sources) -> list:
@@ -16,22 +20,49 @@ def skill_source_names(sources) -> list:
             and len(item) > len("skill:")]
 
 
-def authorize_skill_read(session, sources) -> None:
-    """Current ``read`` of these skill sources. Empty asks for nothing."""
-    if not sources:
-        return
-    allowed = session.authorize({
+def source_decision(session, sources):
+    """The host's current ``read`` decision for one material source set.
+
+    The access names sources only: the tool that produced them need not be
+    executable by the caller, and each caller decides what a refusal or an
+    unavailable answer means at its own boundary.
+    """
+    return session.authorize({
         "action": "read",
         "channel": session.channel.name,
         "sessionId": session.session_id,
         "principal": session.principal,
         "sources": list(sources),
     })
+
+
+def _authorize(session, sources) -> None:
+    """Current ``read`` of one source set. Empty asks for nothing."""
+    if not sources:
+        return
+    allowed = source_decision(session, sources)
     if allowed is True:
         return
     if allowed is False:
         raise ServiceError("forbidden")
     raise ServiceError("authorization-unavailable")
+
+
+def authorize_skill_read(session, sources) -> None:
+    """Current ``read`` of these skill sources. Empty asks for nothing."""
+    _authorize(session, sources)
+
+
+def authorize_request_read(session, request) -> None:
+    """Current ``read`` of every source one frozen request is about to send.
+
+    Not only the ``skill:`` ones: a refusal here keeps the provider from
+    seeing material this conversation may no longer read. The caller maps the
+    result through its existing failure or blocked path.
+    """
+    if not isinstance(request, dict):
+        return
+    _authorize(session, checked_sources(request.get("sources")))
 
 
 def authorize_saved_skills(session, request) -> None:
@@ -42,20 +73,20 @@ def authorize_saved_skills(session, request) -> None:
 
 
 def outbound(session, request) -> dict:
-    """Copy a request for the provider, appending snapshot text.
+    """Copy a request for the provider, checking sources and adding skills.
 
     The journal copy is not modified. Selected bodies come from the session
     snapshot, not from the directory, and are absent when nothing was selected.
     """
-    sources = skill_source_names(request.get("sources"))
-    if not sources:
+    authorize_request_read(session, request)
+    names = skill_source_names(request.get("sources"))
+    if not names:
         return request
-    authorize_skill_read(session, sources)
     snapshot = getattr(session, "skill_snapshot", None)
     if not isinstance(snapshot, dict):
         raise ServiceError("corrupt-session", 503)
     extra = []
-    for source in sources:
+    for source in names:
         body = snapshot.get(source[len("skill:"):])
         if not isinstance(body, str):
             raise ServiceError("corrupt-session", 503)

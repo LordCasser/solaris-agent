@@ -296,6 +296,7 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
         return False
     by_stop = session.stopped_turn(current)
     terminal = by_stop or closed_turn(current, status, output=output, code=code)
+    undeliverable = ()
     if status == "completed":
         owner = session._inputs[current["requestId"]]
         # The terminal clock may admit material after the async gate. Claim
@@ -312,12 +313,17 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
         if (terminal["status"] == "completed" and deadline is not None
                 and parse(deadline) <= parse(terminal["endedAt"])):
             raise ServiceError("deadline")
-        if (terminal["status"] == "completed"
-                and delegation.message.pending_for(session, session,
-                                                   current["turnId"])):
-            defer_completion(session, owner, extra)
-            return False
-        if terminal["status"] != "completed":
+        if terminal["status"] == "completed":
+            # Only a confirmed successful terminal asks what it can still
+            # deliver. A stop decision or a deadline that already won closes
+            # the turn without reaching the host with a source check of its
+            # own; the message then leaves through the failure path.
+            consumable, undeliverable = delegation.message.completion_pending(
+                session, session, turn["turnId"])
+            if consumable:
+                defer_completion(session, owner, extra)
+                return False
+        else:
             extra = None
     response = None
     if (terminal["status"] == "completed" and _response is not None
@@ -328,6 +334,7 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
     batch = [{"id": "turn:" + terminal["turnId"], "value": terminal}]
     if extra:
         batch.extend(extra)
+    delegation.message.stage_undeliverable(batch, undeliverable)
     staged = []
     if terminal["status"] in ("failed", "cancelled"):
         cause = terminal.get("code", terminal["status"])

@@ -18,8 +18,8 @@
 
 - `__init__.py`:包内入口,再导出 request/attempt 函数与内部 `AttemptObservation` 句柄(不增加 SDK 根公开导出)。
 - `request.py`:冻结 request 记录构造与引用生成(采样上限取较小值、`origin`/`purpose`/`owner` 归属字段由执行层给出后原样写入)、私有 contextBudget 同批依据与仅供新 payload 重估的 `reestimate_budget`、派发前最小上下文预算判定。
-- `selection.py`:派发前从输入记录的 `selection` 取出本选择器的模型、输出额度和普通工具,并给出 `skill:<id>`。不读当前显式层,也不读 skill 正文;旧输入没有该字段时保持调用方原来的绑定。`main` / `generate` 才按预设 id 替换请求里的系统前缀。
-- `skill_text.py`:`outbound` 在真正发送前按当前 `read` 检查 `skill:<id>`,并从 session 私有快照把正文附到协议消息副本。冻结 request 的 messages 不变,目录也不再读取。
+- `selection.py`:派发前从输入记录的 `selection` 取出本选择器的模型、输出额度和普通工具,并给出 `skill:<id>`。不读当前显式层,也不读 skill 正文;旧输入没有该字段时保持调用方原来的绑定。`main` / `generate` 才按预设 id 替换请求里的系统前缀。`attach_sources` 把选定 skills 与历史中内部消息转述的 `sources` 去重保序写入请求 `sources`;`relayed_sources` 只读带 `sources` 的内部 user 消息(缺失按空集,形状损坏 → corrupt-session),因此转述来源随请求继续复核,压缩后的投影不参与(调用方传原始消息)。
+- `skill_text.py`:`outbound` 是每次真实发送都会经过的单一投影点——先按当前 `read` 检查冻结请求的全部 `sources`(不只 `skill:` 前缀;空集合不询问宿主,拒绝→既有 forbidden、不明→既有 authorization-unavailable,provider 零调用),再从 session 私有快照把已选 skill 正文附到协议消息副本。`authorize_skill_read`/`authorize_saved_skills` 保留给只关心已选 skill 的入口。冻结 request 的 messages 不变,目录也不再读取。
 - `attempt.py`:`AttemptObservation` 的本地累计、active/seal 与冻结副本，单次协议发送、实际 stream 前的调用方可选资格检查、期限有界等待、结果事件校验、usage/result 事件即时折叠(累计快照与确认并集)、失败观测随异常传递(`_carry`/`_observation`),以及 pending/成功/失败/stop-unknown attempt 记录构造(成功与失败记录均携带 `usage` 与非空 `finalFields`);另含真实预览侧的 `observe_delta`(缺 blockIndex 只合并连续同 kind 块、切换 kind 开新块、attempt 内从 1 起的 sequence、非法已知字段 invalid-stream)、`bind_preview` 唤醒绑定与 `retained`/`discard` 保留资格标记(seal 或丢弃后的迟到 chunk 被忽略)。
 
 **共同合同**:[根 openspec](../../../../../openspec/) · [usage-statistics](../../../../../openspec/specs/usage-statistics/spec.md) · [generation-channel](../../../../../openspec/specs/generation-channel/spec.md)(最小预算校验已实现;估算校正与可配置余量未实现,会话阻塞压缩由 execution 编排)

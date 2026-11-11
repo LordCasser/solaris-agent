@@ -27,7 +27,8 @@ def _discard_late(session, record) -> bool:
 async def _ready_to_complete(session, record, *, extra=None) -> bool:
     """Retain staged end facts unless new material invalidates its candidate."""
     def internal_pending():
-        return bool(extra and delegation.message.pending_for(
+        """Whether this turn still holds material it can deliver."""
+        return bool(extra and delegation.message.consumable_pending(
             session, session, record["turnId"]))
 
     while not session.input_settled(record["requestId"]):

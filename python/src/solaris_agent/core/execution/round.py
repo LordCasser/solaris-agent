@@ -42,7 +42,7 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         request_ref, request = build_request(source, entry, messages, specs,
                                              origin=origin, purpose="answer",
                                              owner=owner)
-        attach_sources(request, record)
+        attach_sources(request, record, history.original)
         # History captured this basis before its read authorization callbacks.
         # Neither request birth nor the carrier's latest mirror is that bound.
         request["historySource"] = {

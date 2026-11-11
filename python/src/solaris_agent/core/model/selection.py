@@ -2,7 +2,9 @@
 
 The input record holds the resolved values. Dispatch reads that copy for the
 model, output budget, ordinary tools, instruction preset and ``skill:``
-sources. It does not read the session's current explicit layer.
+sources. It does not read the session's current explicit layer. Material an
+internal message relayed into this history keeps its sources on its own entry,
+so the frozen request carries both sets.
 """
 
 from ...errors import ServiceError
@@ -58,9 +60,54 @@ def selected_tools(record, selector) -> list | None:
     return list(names)
 
 
-def attach_sources(request, record) -> None:
-    """Copy selected skill sources onto a request. Empty stays omitted."""
-    sources = skill_sources(record)
+def checked_sources(sources) -> list:
+    """Validate and copy one frozen source list; absent means none."""
+    if sources is None:
+        return []
+    if (not isinstance(sources, list)
+            or any(not isinstance(item, str) or not item for item in sources)
+            or len(set(sources)) != len(sources)):
+        raise ServiceError("corrupt-session", 503)
+    return list(sources)
+
+
+def unique_sources(sources) -> list:
+    """Deduplicate one source list, keeping the first occurrence order."""
+    found = []
+    seen = set()
+    for source in sources:
+        if source not in seen:
+            seen.add(source)
+            found.append(source)
+    return found
+
+
+def relayed_sources(messages) -> list:
+    """Material sources of the internal messages one history already adopted.
+
+    Only a consumed internal message carries `sources`; an ordinary user
+    input never does. The copy travels with the text so a later request keeps
+    checking the material that message relayed — it is a reference, not an
+    authorization the message granted.
+    """
+    if not isinstance(messages, (list, tuple)):
+        return []
+    found = []
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        found.extend(checked_sources(message.get("sources")))
+    return unique_sources(found)
+
+
+def attach_sources(request, record, messages=()) -> None:
+    """Copy selected skill and relayed message sources onto a request.
+
+    The skills come from the input's own selection, the rest from the internal
+    messages this history consumed. Empty stays omitted.
+    """
+    sources = unique_sources([*(skill_sources(record) or ()),
+                              *relayed_sources(messages)])
     if sources:
         request["sources"] = sources
 

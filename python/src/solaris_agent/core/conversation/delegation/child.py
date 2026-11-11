@@ -357,10 +357,19 @@ def close(session, carrier, status, code=None, candidate=None, extra=()) -> None
         wait_graph.notify(session)
         return
     batch = list(extra)
+    undeliverable = ()
     if status in ("failed", "cancelled"):
         _stage_closure(session, batch, carrier, status, code or status)
     _terminal(batch, session, carrier, status, code, candidate)
     dispatch.check_execution(carrier)
+    if status == "completed":
+        # Only the confirmed successful terminal asks what it can still
+        # deliver: a message this turn can no longer read never enters its
+        # history, so it leaves with that terminal instead of staying pending
+        # under a turn that is already closed.
+        undeliverable = message.completion_pending(
+            session, carrier, carrier.turn_id)[1]
+    message.stage_undeliverable(batch, undeliverable)
     session.append(batch)
     session.apply_batch(batch)
     wait_graph.notify(session)
