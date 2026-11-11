@@ -33,8 +33,8 @@ const SKILL_BODY: &str = "SKILLBODY_SOURCE_WINDOW_final_7f3a";
 const PARENT_MARKER: &str = "Chat briefly.";
 const CHILD_MARKER: &str = "Probe deeply.";
 
-/// 进程级时钟安装是全局的;同一个测试二进制里只让一个用例换表。
-static SERIAL: Mutex<()> = Mutex::new(());
+/// 进程级时钟安装是全局的:注入时钟的用例与其余用例按 `SERIAL` 串行,互不串时。
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn provider() -> Value {
     json!({
@@ -501,6 +501,7 @@ fn loop_channel(advance: Advance) -> Channel {
 /// ① answer:第二轮派发前撤掉输入选中的 skill 读取权。
 #[tokio::test]
 async fn an_answer_source_refusal_leaves_no_pending_attempt() {
+    let _serial = SERIAL.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let skills = directory.path().join("skills");
     write_skill(&skills);
@@ -573,6 +574,7 @@ async fn an_answer_source_refusal_leaves_no_pending_attempt() {
 /// ② ask:发送方已选来源在 ask 冻结之后被撤,ask 在登记前拒绝。
 #[tokio::test]
 async fn an_ask_source_refusal_leaves_no_attempt() {
+    let _serial = SERIAL.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let skills = directory.path().join("skills");
     write_skill(&skills);
@@ -672,6 +674,7 @@ async fn an_ask_source_refusal_leaves_no_attempt() {
 /// ③ summary:压缩摘要自己的来源在登记前被拒,provider 零摘要调用。
 #[tokio::test]
 async fn a_summary_source_refusal_leaves_no_pending_attempt() {
+    let _serial = SERIAL.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let skills = directory.path().join("skills");
     write_skill(&skills);
@@ -762,6 +765,7 @@ async fn a_summary_source_refusal_leaves_no_pending_attempt() {
 /// ④ generation:登记后的最后 execute 回调撤权,provider 零调用。
 #[tokio::test]
 async fn a_generation_source_revocation_after_the_execute_callback_never_sends() {
+    let _serial = SERIAL.lock().await;
     for (verdict, expected) in [
         (
             Decision::Deny,
@@ -837,6 +841,7 @@ async fn a_generation_source_revocation_after_the_execute_callback_never_sends()
 /// 恢复重发同一冻结请求,从第 1 次 attempt 正常开始。
 #[tokio::test]
 async fn a_generation_source_refusal_before_registration_writes_no_attempt() {
+    let _serial = SERIAL.lock().await;
     for (verdict, expected) in [
         (
             Decision::Deny,
@@ -925,9 +930,7 @@ async fn a_generation_source_refusal_before_registration_writes_no_attempt() {
 
 #[tokio::test]
 async fn a_loop_direct_deadline_settles_the_registered_attempt() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _serial = SERIAL.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let id = Uuid::new_v4().to_string();
     let journal = directory.path().join("tick").join(format!("{id}.jsonl"));
@@ -981,6 +984,7 @@ async fn a_loop_direct_deadline_settles_the_registered_attempt() {
 /// ⑥ 未撤权:两次真实发送各自登记同号 succeeded attempt 并保留 usage。
 #[tokio::test]
 async fn an_allowed_answer_keeps_each_attempt_and_usage() {
+    let _serial = SERIAL.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let skills = directory.path().join("skills");
     write_skill(&skills);
