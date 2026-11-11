@@ -1710,7 +1710,11 @@ class Session:
         Nothing here runs unless `recover` already passed settlement, the
         binding gate and `check("execute")`. A refusal therefore never
         reaches this write. A schedule-level loop block has no active round
-        and is left blocked.
+        and is left blocked. A checkpoint whose own driver is still alive was
+        not raised by that driver: it is the position a delegated child's
+        unavailable completion gate handed to the input that admitted it, so
+        the waiting driver is left in place and only the position and its
+        child are resumed.
         """
         resumed = False
         for record in list(self._inputs.values()):
@@ -1724,6 +1728,8 @@ class Session:
                 continue
             task = submission._task
             if task is not None and not task.done():
+                self._reopen_parked(submission, record)
+                resumed = True
                 continue
             resume_ref = None
             if self.kind == "generation":
@@ -1740,6 +1746,24 @@ class Session:
                 self._drive(submission, opened, resume_ref=resume_ref)
             resumed = True
         return resumed
+
+    def _reopen_parked(self, submission, record) -> None:
+        """Reopen one parked checkpoint and re-arm the child that stopped it.
+
+        The input's own driver is suspended in a wait for that child, so
+        reopening the position and re-driving the child is the whole resume:
+        the waiting driver continues from its own wait once the child reaches
+        its terminal, and no second driver runs beside it. The caller already
+        passed `execute`; the skill sources are rechecked before the reopen
+        and every later write still rechecks its own grant.
+        """
+        self._authorize_blocked_sources(record)
+        if self.interactive:
+            interactive.reopen_turn(self, record)
+            submission.reopen()
+        else:
+            self._reopen_input(submission, record)
+        delegation_child.resume_parked(self, record["requestId"])
 
     def _reopen_input(self, submission, record) -> dict:
         """Put a blocked input back to accepted without touching its deadline."""

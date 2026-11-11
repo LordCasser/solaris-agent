@@ -11,8 +11,10 @@
 
 来源检查会重入宿主,所以停止、关闭、期限与竞争终态在回调之后重新读一次;
 回调期间保存的停止/期限与回调后新接纳的消息都不被旧候选越过。child 没有
-blocked 状态,不可确认按既有的局部失败映射成 failed/``authorization-unavailable``,
-调查则落父输入的 blocked 检查点。
+自己的 blocked 状态,所以不可确认既不终结它也不丢弃消息:end 回执照常配对,
+消息保持 pending,检查点落在创建该 child 的输入上,获准恢复后同一 child
+conversation/turn 重新驱动并在下一边界消费一次后正常完成。调查同样落父输入的
+blocked 检查点。
 
 真实入口:channel 的 ``conversation_message`` 工具、``message`` 消费/完成门与
 session 的终态提交;断言读回已提交的 journal 事实。
@@ -311,7 +313,7 @@ class CompletionMaterialAuthTests(unittest.IsolatedAsyncioTestCase):
         parent = Lane([create_call("a"),
                        tool_result(("conversation_observe", '{"wait": true}')),
                        text_result("done")])
-        child = Lane([create_deep("g"), (gate, END)])
+        child = Lane([create_deep("g"), (gate, END), END])
         grandchild = Lane([query_call(), send_to_parent("relay me"), END])
         session = self._create(RouterProtocol({PARENT_MARKER: parent,
                                                CHILD_MARKER: child,
@@ -335,20 +337,32 @@ class CompletionMaterialAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._deliveries(session), ["discarded"])
         self.assertEqual(self._internal(receiver), [])
 
-    async def test_a_child_unconfirmed_read_fails_it_locally(self):
+    async def test_a_child_unconfirmed_read_blocks_the_owning_input(self):
         session, submission, gate = await self._child_with_a_message()
         self.authority.lose("doc:a")
         gate.set()
         self.assertEqual(await asyncio.wait_for(submission.wait(), 3),
-                         {"status": "completed", "output": "done"})
-        # child 没有 blocked 状态:不可确认沿既有局部失败映射,不谎报完成
+                         {"status": "blocked",
+                          "code": "authorization-unavailable"})
+        # child 没有自己的 blocked 状态:检查点落在创建它的输入上,
+        # child 保持 working,消息与恢复位置都保留,不谎报完成也不丢弃。
         records = self._records(session, "conversation:child:")
         receiver = self._carrier(session)
-        self.assertEqual((records[receiver.key]["status"],
-                          records[receiver.key]["code"]),
-                         ("failed", "authorization-unavailable"))
-        self.assertEqual(self._deliveries(session), ["discarded"])
+        self.assertEqual(records[receiver.key]["status"], "working")
+        self.assertEqual(self._deliveries(session), ["pending"])
         self.assertEqual(self._internal(receiver), [])
+        # 获准恢复:同一 child conversation/turn 重新驱动,边界消费恰一次。
+        self.authority.unavailable.clear()
+        self.assertTrue(session.recover())
+        self.assertEqual(await asyncio.wait_for(submission.wait(), 3),
+                         {"status": "completed", "output": "done"})
+        records = self._records(session, "conversation:child:")
+        self.assertEqual(records[receiver.key]["status"], "completed")
+        self.assertEqual(records[receiver.key]["candidate"], {"answer": "ok"})
+        self.assertEqual(self._deliveries(session), ["consumed"])
+        internal = self._internal(receiver)
+        self.assertEqual(len(internal), 1)
+        self.assertEqual(internal[0]["sources"], ["doc:a"])
 
     async def test_a_child_stop_saved_in_the_gate_callback_wins(self):
         session, submission, gate = await self._child_with_a_message()

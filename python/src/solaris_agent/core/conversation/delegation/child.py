@@ -311,14 +311,26 @@ async def drive(session, carrier, *, resume=None) -> None:
         carrier.tools, tool_end.spec_for(carrier.end_parameters),
         system=state.specs_for(session, carrier.generation))
     owner = {"turnId": carrier.turn_id, "requestId": record["requestId"]}
+    # Set by `complete` when an unavailable decision escaped this child's own
+    # completion commit and the input that admitted it owns the checkpoint.
+    escalated = {}
 
     async def complete(output, extra):
         if not await wait_graph.ready_to_finish(session, carrier, carrier.turn_id,
                                                 record):
             _retain_extra(carrier, extra)
             return True
-        return not close(session, carrier, "completed", candidate=output,
-                         extra=extra)
+        try:
+            return not close(session, carrier, "completed", candidate=output,
+                             extra=extra)
+        except ServiceError as error:
+            # An unavailable decision is not this child's terminal: the gate's
+            # unknown already paired the end receipt and left the message
+            # pending, so `fail` hands the checkpoint to the input that
+            # admitted this child instead of closing it.
+            if error.code == "authorization-unavailable":
+                escalated["owner"] = True
+            raise
 
     async def handle(result):
         if _own_close_code(carrier) is not None \
@@ -332,6 +344,10 @@ async def drive(session, carrier, *, resume=None) -> None:
                                           complete, response=result)
 
     def fail(code):
+        if escalated.pop("owner", False) \
+                and code == "authorization-unavailable":
+            _block_owner(session, carrier)
+            return
         close(session, carrier, "failed", code=code)
 
     frozen = resume
@@ -372,6 +388,12 @@ async def continue_child(session, key, position) -> None:
     without a second sampling. A child that already reached its terminal is
     never driven again, so this cannot rewrite one.
 
+    The child can reach its own end only after its descendants are settled,
+    because the join it performs waits for them. They are the interrupted
+    positions of the same restart, so the subtree is rebuilt or closed through
+    the same rule before this drive starts; no working descendant is left for
+    a join that nothing would ever wake.
+
     The continuation is the child's own driver task, so a stop or a close
     cancels it like any other; it returns once the child reaches its terminal,
     and that commit wakes the parent's wait through the ordinary notification.
@@ -379,6 +401,7 @@ async def continue_child(session, key, position) -> None:
     carrier = session._children.get(key)
     if carrier is None:
         raise ServiceError("corrupt-session", 503)
+    resume_after_restart(session, carrier.turn_id)
     carrier.task = asyncio.create_task(
         drive(session, carrier,
               resume=(position["replacement"],
@@ -448,11 +471,14 @@ def close(session, carrier, status, code=None, candidate=None, extra=()) -> bool
     A confirmed success first asks what the messages it accepted can still
     do. A message the next boundary may deliver keeps the child working with
     its end receipt already paired (`False`); a decided refusal fails the
-    child, and an unavailable decision maps through the same local failure
-    because a child has no blocked checkpoint of its own. The source check
-    reenters the host, so the child's own terminal, its input, the deadline
-    and `_closing` are read again afterwards and win when they moved. Returns
-    whether this call closed the child.
+    child. An unavailable decision is not this child's failure either: the
+    child has no checkpoint of its own, so nothing is closed and nothing is
+    discarded — the end receipt is paired, the message stays pending, and the
+    raised `authorization-unavailable` reaches the input that admitted the
+    child, which holds the blocked position. The source check reenters the
+    host, so the child's own terminal, its input, the deadline and `_closing`
+    are read again afterwards and win when they moved. Returns whether this
+    call closed the child.
     """
     if carrier.conversation.get("status") != state.WORKING:
         _commit_late_receipt(session, carrier, extra)
@@ -480,6 +506,13 @@ def close(session, carrier, status, code=None, candidate=None, extra=()) -> bool
             error = message.completion_error(
                 gate, carrier.conversation["conversationId"])
             if error is not None:
+                # An unavailable decision leaves this child a working
+                # conversation with its message still pending; the receipt
+                # stays a committed fact either way, so history remains
+                # pairable while the admitting input blocks.
+                if error.code == "authorization-unavailable":
+                    _retain_extra(carrier, extra)
+                    raise error
                 status, code = "failed", error.code
     # A candidate that became a failure or cancellation drops its staged
     # receipt: the closure below pairs that end call as not-executed with the
@@ -542,6 +575,23 @@ def _commit_late_receipt(session, carrier, extra) -> None:
     dispatch.check_execution(carrier)
     session.append(staged)
     session.apply_batch(staged)
+
+
+def _block_owner(session, carrier) -> None:
+    """Hand one child's unavailable decision to the input that admitted it.
+
+    A child has no blocked checkpoint of its own, so the input that created
+    it owns the position: this is the same `block_input` mapping every other
+    unavailable execution decision uses, with no child terminal and no
+    discard. The child keeps its conversation, turn and pending messages and
+    is left without a driver until that checkpoint is resumed, which re-arms
+    it through `resume_parked`.
+    """
+    record = session._inputs.get(carrier.request_id)
+    submission = session._submissions.get(carrier.request_id)
+    if record is None or submission is None:
+        raise ServiceError("corrupt-session", 503)
+    session.block_input(submission, record, "authorization-unavailable")
 
 
 def close_subtree(session, carrier, status, code) -> None:
@@ -638,15 +688,40 @@ def resume_after_restart(session, turn_id) -> None:
     nothing for it and closing it would submit an empty batch. The skip leaves
     no working descendant behind: `adopt_children` rejects a working child
     whose parent is not working, so a terminal child's subtree is terminal too.
+    A child that still owns a live driver is not a restart position either: a
+    continuation that resumes the same tree in this process must not start a
+    second driver beside it.
     """
     for carrier in state.children_of(session, turn_id):
         if carrier.conversation.get("status") != state.WORKING:
+            continue
+        if carrier.task is not None and not carrier.task.done():
             continue
         if state.suspended_wait(session, carrier, carrier.turn_id) is not None:
             carrier.task = asyncio.create_task(drive(session, carrier))
             resume_after_restart(session, carrier.turn_id)
         else:
             close_subtree(session, carrier, "failed", "result-unknown")
+
+
+def resume_parked(session, request_id) -> None:
+    """Re-drive the children one blocked checkpoint parked without a terminal.
+
+    A child whose completion gate found an unavailable decision leaves the
+    input that admitted it to hold the checkpoint and stops its own driver.
+    Resuming that checkpoint re-enters this child's loop: the message is
+    consumed at its next boundary and the child finishes through its ordinary
+    terminal. Only a working child of this input with no live driver is
+    re-armed, so a sibling that kept working keeps its own driver.
+    """
+    for carrier in session._children.values():
+        if carrier.request_id != request_id \
+                or carrier.conversation.get("status") != state.WORKING:
+            continue
+        if carrier.task is not None and not carrier.task.done():
+            continue
+        carrier.task = asyncio.create_task(drive(session, carrier))
+        carrier.task.add_done_callback(consume_task)
 
 
 def adopt_children(session) -> None:
