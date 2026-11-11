@@ -151,6 +151,31 @@ ssh lordcasser@ori5 'cd ~/services/solaris-macro && docker compose -p solaris-ma
 ssh lordcasser@ori5 'cd ~/services/solaris-macro && docker compose -p solaris-macro stop'
 ```
 
+### 升级到新版本（保留数据）
+
+数据卷 `solaris-macro_macro-data` 与项目名 `solaris-macro` 必须保持不变；升级只替换镜像与源码。`.env`、`knowledge/` 留在服务器上，不随源码覆盖。按下面顺序执行，任一步失败就停在该步，不要继续。
+
+```sh
+# 1. 备份整个数据卷（SQLite 与 Runtime 记录），文件名带日期
+ssh lordcasser@ori5 'mkdir -p ~/services/solaris-macro-state && \
+  docker run --rm -v solaris-macro_macro-data:/data:ro \
+    -v ~/services/solaris-macro-state:/backup alpine \
+    tar czf /backup/data-before-upgrade-$(date +%Y%m%d-%H%M).tar.gz -C /data .'
+
+# 2. 同步新源码（保留服务器上的 .env 与 knowledge/）
+rsync -rltz --delete \
+  --exclude node_modules --exclude dist --exclude .env --exclude knowledge \
+  examples/macro-observatory/ lordcasser@ori5:services/solaris-macro/
+
+# 3. 重建并启动（同一项目名、同一数据卷）
+ssh lordcasser@ori5 'cd ~/services/solaris-macro && docker compose -p solaris-macro up -d --build'
+
+# 4. 验证：健康检查、鉴权、数据仍在
+ssh lordcasser@ori5 'curl -fsS http://127.0.0.1:3000/healthz'
+```
+
+第 4 步通过后再访问 `http://100.83.76.47:3080` 核对报告条数与最近一轮时间。回滚只需 `docker compose -p solaris-macro down`（**不要加 `-v`**），恢复上一步备份后再启动旧镜像。
+
 ## 凭证配置
 
 本项目此前使用 BigModel `glm-5.3-flash`，Chat Completions 根地址为 `https://open.bigmodel.cn/api/coding/paas/v4`，输出参数是 `max_tokens`。完整研究的推理过程也占用输出预算。本次部署沿用 `~/.grow/config.toml` 中该模型的 1000000 上下文；该条目未设置 `output_limit`，按用户确认的模型规格将输出上限设为 131072（128K）。每次请求最多四十五分钟，一轮最多五十五分钟；这是故障截止时间，正常请求完成后立即发布，简报仍保持紧凑。模型和额度由当前部署配置决定；本地 `.env` 已配置后，不要再次复制示例文件覆盖它。密钥不写入版本库或聊天。
