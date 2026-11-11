@@ -10,7 +10,7 @@ from ....util.time import expired
 from ...context import init_message
 from ...execution.generation import stop_text
 from ...execution.qualification import ConversationRun, consume_task
-from ...execution.round import run_round
+from ...execution.round import run_frozen_round, run_round
 from ...execution.tree_quota import take_model_call
 from ...tool import batch as tool_batch
 from ...tool import dispatch
@@ -289,7 +289,7 @@ def _receipt(value) -> dict:
             "wait": {"conversationIds": [value["conversationId"]], "wait": True}}
 
 
-async def drive(session, carrier) -> None:
+async def drive(session, carrier, *, resume=None) -> None:
     """Drive one child conversation to its end candidate or persisted closure.
 
     Each round is the child conversation's own model call, so it is charged
@@ -298,6 +298,11 @@ async def drive(session, carrier) -> None:
     with a terminal of its own: an exhausted ceiling closes it as
     `failed/model-limit` and leaves the input that admitted it to decide what
     comes next, instead of failing that input from here.
+
+    `resume` is the `(request_ref, request)` pair a compaction adopted before
+    the interruption. It is this child conversation's next round on the same
+    conversation and turn, so the drive dispatches it as frozen instead of
+    freezing a new request; only rounds after its result build new requests.
     """
     record = session._inputs.get(carrier.request_id)
     if record is None:
@@ -329,6 +334,7 @@ async def drive(session, carrier) -> None:
     def fail(code):
         close(session, carrier, "failed", code=code)
 
+    frozen = resume
     while carrier.conversation.get("status") == "working" \
             and not session.input_settled(record["requestId"]):
         await observe.before_round(session, carrier, carrier.turn_id, record)
@@ -342,9 +348,42 @@ async def drive(session, carrier) -> None:
             # exactly as one raised inside its own round would.
             fail(error.code)
             return
-        if not await run_round(carrier, carrier.configuration, carrier.entry,
-                               record, specs, handle, fail):
+        if frozen is not None:
+            request_ref, request = frozen
+            frozen = None
+            continued = await run_frozen_round(carrier, record, request_ref,
+                                               request, handle, fail)
+        else:
+            continued = await run_round(carrier, carrier.configuration,
+                                        carrier.entry, record, specs, handle,
+                                        fail)
+        if not continued:
             return
+
+
+async def continue_child(session, key, position) -> None:
+    """Continue one child's own conversation from an adopted replacement.
+
+    Recovery reaches this only for a child the interruption left mid-round.
+    The replacement is the round frozen before the crash, so the child keeps
+    its conversation, turn and committed history: the drive dispatches that
+    exact request, which carries `replaces` and therefore spends no new
+    logical answer call, and a summary candidate already on record is adopted
+    without a second sampling. A child that already reached its terminal is
+    never driven again, so this cannot rewrite one.
+
+    The continuation is the child's own driver task, so a stop or a close
+    cancels it like any other; it returns once the child reaches its terminal,
+    and that commit wakes the parent's wait through the ordinary notification.
+    """
+    carrier = session._children.get(key)
+    if carrier is None:
+        raise ServiceError("corrupt-session", 503)
+    carrier.task = asyncio.create_task(
+        drive(session, carrier,
+              resume=(position["replacement"],
+                      position["replacementRequest"])))
+    await carrier.task
 
 
 def _own_close_code(carrier) -> str | None:

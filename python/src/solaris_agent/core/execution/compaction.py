@@ -334,10 +334,8 @@ def awaiting(carrier, record) -> bool:
 
     Both shapes keep the input's own position open: an unfinished summary is
     continued to its adoption, and an adopted replacement still has to be
-    dispatched on the conversation it belongs to. A position on a delegated
-    child conversation is not counted: continuing it needs that child's own
-    driver, which recovery does not open here (the child is closed through its
-    existing subtree settlement instead).
+    dispatched on the conversation it belongs to — the main turn, an
+    investigation, or the delegated child whose round was compacting.
     """
     session = _session(carrier)
     if any(_continuable(session, found["sourceRequest"])
@@ -391,9 +389,10 @@ def _continuable(session, request) -> bool:
     """Whether recovery can continue this position on its own carrier.
 
     The main turn and an investigation have a driver recovery can restart
-    from a frozen request. A delegated child does not: its loop is owned by
-    `delegation.child`, which `recover` does not re-open, so that position is
-    left to the existing subtree settlement rather than adopted here.
+    from a frozen request; a delegated child has one too — `delegation.child`
+    drives the adopted replacement on the child's own conversation and turn
+    and then settles through its ordinary terminal. A conversation this
+    session holds no live carrier for cannot be continued here.
     """
     key = _frozen_conversation(request)
     if key is None:
@@ -401,19 +400,22 @@ def _continuable(session, request) -> bool:
     if key == RECORD_KEY:
         return True
     if key in getattr(session, "_children", {}):
-        return False
+        return True
     return key in getattr(session, "_investigations", {})
 
 
 def _position_open(session, request) -> bool:
-    """Whether the position's own turn or investigation can still continue."""
+    """Whether the position's own carrier can still continue.
+
+    The main turn and a delegated child continue while their own turn is
+    open — a child commits its terminal together with its turn close — and an
+    investigation continues while its checkpoint entry is still active.
+    """
     key = _frozen_conversation(request)
     owner = request.get("owner")
-    if key == RECORD_KEY:
-        turn_id = owner.get("turnId") if isinstance(owner, dict) else None
-        turns = getattr(session, "_turns", {})
-        turn = turns.get(turn_id) if turn_id is not None else None
-        return turn is None or turn.get("status") in ("running", "blocked")
+    turn_id = owner.get("turnId") if isinstance(owner, dict) else None
+    if key == RECORD_KEY or key in getattr(session, "_children", {}):
+        return _turn_open(session, turn_id)
     workflow = getattr(session, "_workflow", None)
     if not isinstance(workflow, dict):
         return True
@@ -424,16 +426,23 @@ def _position_open(session, request) -> bool:
     return entry is not None and entry.get("status") == "active"
 
 
+def _turn_open(session, turn_id) -> bool:
+    """Whether one conversation turn can still accept the adopted replacement."""
+    turns = getattr(session, "_turns", {})
+    turn = turns.get(turn_id) if turn_id is not None else None
+    return turn is None or turn.get("status") in ("running", "blocked")
+
+
 def unfinished(carrier, record, conversation_key=None) -> list:
     """Every compaction this input left committed but unfinished.
 
     A compaction stays unfinished while its record carries no `replacement`,
     its source request is still the latest answer of its own conversation and
     turn, and the summary request it froze is on record. Two readers share this
-    fact: recovery takes every position the interrupted input left behind (a
-    delegated child's position waits for that child's own settlement), and the
-    trigger asks only about the conversation whose round it is preparing —
-    another conversation of the same input owns its own opportunity.
+    fact: recovery takes every position the interrupted input left behind in
+    the conversation each one belongs to, and the trigger asks only about the
+    conversation whose round it is preparing — another conversation of the same
+    input owns its own opportunity.
     """
     session = _session(carrier)
     request_id = record.get("requestId")
@@ -485,10 +494,8 @@ async def resume_interrupted(carrier, record):
     session = _session(carrier)
     verdict = None
     for found in unfinished(carrier, record):
-        # A delegated child's position waits for its own driver: adopting its
-        # replacement here would freeze a block no recovery path dispatches.
-        # A position whose turn or investigation already closed is equally
-        # not this resumption's work.
+        # A position whose conversation already closed is not this
+        # resumption's work; the owner that closed it keeps its decision.
         if not _continuable(session, found["sourceRequest"]):
             continue
         if not _position_open(session, found["sourceRequest"]):

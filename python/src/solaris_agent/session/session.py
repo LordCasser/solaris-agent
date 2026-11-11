@@ -1504,9 +1504,19 @@ class Session:
         return self._reopen_input(submission, record)
 
     async def _continue_compaction(self, submission, record, position) -> None:
-        """Dispatch one adopted replacement on its original carrier."""
-        if position["conversationKey"] == RECORD_KEY:
+        """Dispatch one adopted replacement on its original carrier.
+
+        The position names its own conversation, so the owner of that
+        conversation drives the replacement: the main turn keeps its turn,
+        an investigation keeps its checkpoint, and a delegated child keeps its
+        conversation and turn. Each drive returns once its own carrier reaches
+        a terminal; the input's settlement stays with `_recovery_resume`.
+        """
+        key = position["conversationKey"]
+        if key == RECORD_KEY:
             await interactive.continue_turn(self, submission, record, position)
+        elif key in self._children:
+            await delegation_child.continue_child(self, key, position)
         else:
             await workflow.continue_investigation(self, submission, record,
                                                   position)
