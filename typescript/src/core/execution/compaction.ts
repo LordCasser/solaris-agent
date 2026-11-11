@@ -65,18 +65,36 @@ function checkDeadline(port: CompactionPort): void {
   if (expired(port.deadlineAt)) throw new ServiceError('deadline');
 }
 
+/** Conversation answers that may spend the one compaction chance, including delegated children. */
+const COMPACT_ORIGINS: ReadonlySet<string> = new Set([
+  'interactive-turn', 'investigation', 'loop-round', 'child-interactive', 'child-workflow', 'child-loop',
+]);
+
+/** A conversation answer that has not already spent its compaction chance. */
+function compressible(request: FrozenRequest): boolean {
+  return request.purpose === 'answer' && request.compactionAttempted !== true && COMPACT_ORIGINS.has(request.origin);
+}
+
 /**
  * Spend one answer preparation's compression opportunity, then require it to fit.
  * Only the original answer or one atomically adopted replacement can be returned;
  * summary errors leave the original payload and its context-budget failure intact.
+ *
+ * `overflow` is that same opportunity after the endpoint reported `context-overflow`.
+ * The local estimate may still fit. A request already marked `compactionAttempted`
+ * is not summarized again: the caller keeps the original payload and fails `context-budget`.
  */
-export function compactBeforeDispatch(port: CompactionPort, history: ContextHistory, frozen: FrozenAnswer): FrozenAnswer | null | Promise<FrozenAnswer | null> {
+export function compactBeforeDispatch(port: CompactionPort, history: ContextHistory, frozen: FrozenAnswer, overflow = false): FrozenAnswer | null | Promise<FrozenAnswer | null> {
   if (stopped(port)) return null;
   checkDeadline(port);
   const budget = budgetFor(port.model, frozen.record);
-  if (fits(estimateInputTokens(frozen.record), budget)) return frozen;
+  const over = !fits(estimateInputTokens(frozen.record), budget);
+  if (!over && !overflow) return frozen;
   const request = frozen.record;
-  if (request.purpose !== 'answer' || request.compactionAttempted || !['interactive-turn', 'investigation', 'loop-round'].includes(request.origin)) throw new ServiceError('context-budget');
+  if (!compressible(request)) {
+    if (overflow) return frozen;
+    throw new ServiceError('context-budget');
+  }
   const key = request.owner.conversationKey;
   const conversation = key === undefined ? undefined : history.records.get(key);
   if (key === undefined || typeof conversation !== 'object' || conversation === null || !('conversationId' in conversation) || typeof conversation.conversationId !== 'string') throw new ServiceError('context-budget');
@@ -202,4 +220,28 @@ function adoptSummary(port: CompactionPort, history: ContextHistory, frozen: Fro
     { id: `request:${replacement.ref}`, value: record },
   ])) return null;
   return { requestRef: replacement.ref, record };
+}
+
+/** Follow the request a dispatch is sending, including an overflow replacement.
+
+    Local budget and endpoint overflow share one chance. Adopting a replacement
+    retargets later attempt records; returning the original does not. */
+export function followCompaction(port: CompactionPort, history: ContextHistory, answer: FrozenAnswer): {
+  current(): FrozenAnswer;
+  recheck(): void;
+  recoverOverflow(): FrozenAnswer | null | Promise<FrozenAnswer | null>;
+} {
+  let active = answer;
+  return {
+    current: () => active,
+    recheck: () => history.recheck(),
+    recoverOverflow: () => {
+      const prepared = compactBeforeDispatch(port, history, active, true);
+      const adopt = (next: FrozenAnswer | null): FrozenAnswer | null => {
+        if (next !== null && next.requestRef !== active.requestRef) active = next;
+        return next;
+      };
+      return prepared instanceof Promise ? prepared.then(adopt) : adopt(prepared);
+    },
+  };
 }

@@ -5,7 +5,7 @@ import { ServiceError } from '../../../errors/serviceError.js';
 import type { ModelResult, ModelTool, ProviderProtocol } from '../../../llm/types.js';
 import { buildInteractiveMessages, guardPrefix } from '../../context/messages.js';
 import type { Change } from '../../../storage/journal.js';
-import { compactBeforeDispatch } from '../compaction.js';
+import { compactBeforeDispatch, followCompaction } from '../compaction.js';
 import type { ContextHistory, FrozenAnswer } from '../compaction.js';
 import { CONVERSATION_KEY } from '../../conversation/conversation.js';
 import { runToolBatch } from '../../tool/batch.js';
@@ -63,8 +63,12 @@ function validatedOutput(result: ModelResult): string {
   return result.text;
 }
 
-/** What one frozen round hands its dispatch: the payload and its history recheck. */
-type Round = { frozen: FrozenAnswer; recheck(): void };
+/** What one frozen round hands its dispatch: the payload, its history recheck, and the one overflow chance. */
+type Round = {
+  readonly frozen: FrozenAnswer;
+  recheck(): void;
+  recoverOverflow(): FrozenAnswer | null | Promise<FrozenAnswer | null>;
+};
 
 /** Freeze one fixed History projection, compacting before its bounded dispatch.
 
@@ -88,7 +92,7 @@ function freeze(context: TurnContext, signal: AbortSignal, tools: readonly Model
   frozen.record.historySource = structuredClone(history.historySource);
   if (context.settled() || signal.aborted) return null;
   context.persistRequest(frozen.ref, frozen.record);
-  const prepared = compactBeforeDispatch({
+  const port = {
     model: selected.entry, provider: context.provider, protocol: context.protocol, signal, deadlineAt: context.deadlineAt,
     settled: () => context.settled(),
     check: () => {
@@ -96,13 +100,17 @@ function freeze(context: TurnContext, signal: AbortSignal, tools: readonly Model
       if (decision !== true) throw new ServiceError(decision === false ? 'forbidden' : 'authorization-unavailable');
     },
     secret: () => context.resolveSecret(),
-    attemptObservation: (ref, number) => context.attemptObservation?.(ref, number),
-    recordAttempt: (ref, attempt) => context.recordSummaryAttempt(ref, attempt),
-    append: changes => context.appendContext(changes),
+    attemptObservation: (ref: string, number: number) => context.attemptObservation?.(ref, number),
+    recordAttempt: (ref: string, attempt: AttemptRecord) => context.recordSummaryAttempt(ref, attempt),
+    append: (changes: readonly Change[]) => context.appendContext(changes),
     ...(context.outbound === undefined ? {} : { outbound: (request: FrozenRequest) => context.outbound!(request) }),
-  }, history, { requestRef: frozen.ref, record: frozen.record });
-  const round = (answer: FrozenAnswer | null): Round | null =>
-    answer === null ? null : { frozen: answer, recheck: () => history.recheck() };
+  };
+  const prepared = compactBeforeDispatch(port, history, { requestRef: frozen.ref, record: frozen.record });
+  const round = (answer: FrozenAnswer | null): Round | null => {
+    if (answer === null) return null;
+    const followed = followCompaction(port, history, answer);
+    return { get frozen() { return followed.current(); }, recheck: followed.recheck, recoverOverflow: followed.recoverOverflow };
+  };
   return prepared instanceof Promise ? prepared.then(round) : round(prepared);
 }
 
@@ -149,6 +157,7 @@ async function send(context: TurnContext, signal: AbortSignal, round: Round): Pr
     },
     secret: () => context.resolveSecret(),
     recheck: round.recheck,
+    recoverOverflow: () => round.recoverOverflow(),
     ...(context.outbound === undefined ? {} : { outbound: (request: FrozenRequest) => context.outbound!(request) }),
     record: attempt => context.recordAttempt(round.frozen.requestRef, attempt),
   }, {

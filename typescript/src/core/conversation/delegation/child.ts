@@ -27,6 +27,8 @@ import { ModelError } from '../../../errors/modelError.js';
 import { runToolBatch } from '../../tool/batch.js';
 import { countTurnCalls } from '../../tool/records.js';
 import type { ToolChain } from '../../tool/batch.js';
+import { compactBeforeDispatch, followCompaction } from '../../execution/compaction.js';
+import type { FrozenAnswer } from '../../execution/compaction.js';
 import { cancelledAttempt, dispatchAttempt } from '../../execution/dispatch.js';
 import type { DispatchResult } from '../../execution/dispatch.js';
 import type { ToolCleanup } from '../../tool/batch.js';
@@ -290,7 +292,31 @@ async function runRound(state: DelegationState, child: Child): Promise<boolean> 
   child.qualify();
   frozen.record.historySource = structuredClone(history.historySource);
   state.commit([{ id: `request:${frozen.ref}`, value: frozen.record }]);
-  const result = await send(state, child, { requestRef: frozen.ref, record: frozen.record });
+  const port = {
+    model: selected.entry, provider: child.binding.provider, protocol: state.port.protocol, signal: child.signal,
+    deadlineAt: state.port.deadlineFor(child.record.requestId),
+    settled: () => child.record.status !== 'working' || state.closing || state.port.inputSettled(child.record.requestId),
+    check: () => { state.port.check('execute'); child.qualify(); },
+    secret: () => { const secret = state.port.secretFor(child.binding.provider); child.qualify(); return secret; },
+    attemptObservation: (ref: string, number: number) => child.attemptObservation(ref, number),
+    recordAttempt: (ref: string, attempt: AttemptRecord) => child.recordAttempt(ref, attempt),
+    outbound: (request: FrozenRequest) => state.port.outbound(request),
+    append: (changes: readonly Change[]) => {
+      child.qualify();
+      if (child.record.status !== 'working' || state.closing || state.port.inputSettled(child.record.requestId) || child.signal.aborted) return false;
+      state.commit(changes);
+      return true;
+    },
+  };
+  const prepared = compactBeforeDispatch(port, history, { requestRef: frozen.ref, record: frozen.record });
+  const adopted = prepared instanceof Promise ? await prepared : prepared;
+  if (adopted === null) return false;
+  const followed = followCompaction(port, history, adopted);
+  const result = await send(state, child, {
+    get frozen() { return followed.current(); },
+    recheck: followed.recheck,
+    recoverOverflow: followed.recoverOverflow,
+  });
   if (result === null) return false;
   child.qualify();
   if ((result.toolCalls?.length ?? 0) === 0) {
@@ -307,18 +333,24 @@ async function runRound(state: DelegationState, child: Child): Promise<boolean> 
     one dispatch fact among the others; a failure closes the child on its own
     terminal, while a cancelled attempt only records its stop-unknown fact and
     leaves the terminal to the saved stop decision. */
-async function send(state: DelegationState, child: Child, frozen: { requestRef: string; record: FrozenRequest }): Promise<DispatchResult | null> {
+async function send(state: DelegationState, child: Child, round: {
+  readonly frozen: FrozenAnswer;
+  recheck(): void;
+  recoverOverflow(): FrozenAnswer | null | Promise<FrozenAnswer | null>;
+}): Promise<DispatchResult | null> {
   return await dispatchAttempt({
-    requestRef: frozen.requestRef,
+    requestRef: round.frozen.requestRef,
     attemptObservation: (ref, number) => child.attemptObservation(ref, number),
-    request: frozen.record,
+    request: round.frozen.record,
     protocol: state.port.protocol,
     provider: child.binding.provider,
     deadlineAt: state.port.deadlineFor(child.record.requestId),
     signal: child.signal,
     secret: () => { const secret = state.port.secretFor(child.binding.provider); child.qualify(); return secret; },
     outbound: request => state.port.outbound(request),
-    record: attempt => child.recordAttempt(frozen.requestRef, attempt),
+    recheck: round.recheck,
+    recoverOverflow: () => round.recoverOverflow(),
+    record: attempt => child.recordAttempt(round.frozen.requestRef, attempt),
     check: () => { state.port.check('execute'); child.qualify(); },
   }, {
     recordsUnsent: true,
@@ -328,7 +360,7 @@ async function send(state: DelegationState, child: Child, frozen: { requestRef: 
     fail: code => {
       if (child.record.status === 'working' && !state.closing) closeChild(state, child, 'failed', code);
     },
-    cancel: (startedAt, error) => child.recordAttempt(frozen.requestRef, cancelledAttempt(startedAt, error)),
+    cancel: (startedAt, error) => child.recordAttempt(round.frozen.requestRef, cancelledAttempt(startedAt, error)),
   });
 }
 

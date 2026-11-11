@@ -15,7 +15,7 @@ import { ServiceError } from '../../../errors/serviceError.js';
 import type { ProviderProtocol } from '../../../llm/types.js';
 import type { ProviderModel } from '../../../definitions/provider.js';
 import type { Sampling } from '../../../definitions/configOptions.js';
-import type { HistoryMessage } from '../../context/messages.js';
+import type { ContextHistory } from '../../execution/compaction.js';
 import type { ObservationPort } from '../../model/observation.js';
 import type { SelectionSource } from '../../model/selection.js';
 import type { AttemptRecord } from '../../model/attempt.js';
@@ -100,18 +100,11 @@ export type DelegationPort = ObservationPort & {
   /** Fixed-path history consumption; live carriers still own execution and indices. */
   historyConversations(entries: ReadonlyMap<string, ConversationEntry>): ReadonlyMap<string, ConversationEntry>;
   readHistory(conversationKey: string): readonly ConversationMessage[];
-  /** The authorized model projection, optionally through one closed physical boundary. */
-  readContext(conversationKey: string, throughIndex?: number): {
-    messages: readonly HistoryMessage[];
-    untilCommit: number;
-    readonly historySource: {
-      branchId: string | null;
-      head: string | null;
-      untilCommit: number;
-      conversationKey: string;
-      conversationId: string;
-    };
-  };
+  /** The authorized fixed history, optionally through one closed physical boundary.
+
+      Child answer rounds compact through the same projection the main turn uses.
+      Ask still passes the closed physical index and reads only the prefix it needs. */
+  readContext(conversationKey: string, throughIndex?: number): ContextHistory;
   check(action: 'read' | 'execute'): void;
   toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null;
   secretFor(provider: Provider): string;

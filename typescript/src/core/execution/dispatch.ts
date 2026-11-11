@@ -64,8 +64,14 @@ export type AttemptDispatch = ObservationPort & {
       execute check, credential resolution and, when it applies, compaction) may
       re-enter the business and revoke a source; this recheck runs after the last
       of them and before registration, so a refusal costs zero provider calls
-      (design-f12 D4). */
+      (design-f12 D4). The post-overflow replacement repeats this window. */
   readonly recheck?: () => void;
+  /** Spend this request's one compaction chance after endpoint `context-overflow`.
+
+      Omitted by generation and direct requests, which never compact. A conversation
+      round passes the same entry as its pre-dispatch budget check. Null means the
+      input already settled, so no budget terminal replaces that decision. */
+  readonly recoverOverflow?: () => { readonly requestRef: string; readonly record: FrozenRequest } | null | Promise<{ readonly requestRef: string; readonly record: FrozenRequest } | null>;
 };
 
 /** How one execution policy closes the facts and the terminal of a failed dispatch. */
@@ -137,64 +143,113 @@ function failed(dispatch: AttemptDispatch, policy: FailurePolicy, error: unknown
   throw error;
 }
 
-/** Send one frozen request once and commit the attempt it produced.
+/** Send one frozen request and commit the attempt it produced.
+
+    A conversation dispatch that receives `context-overflow` before its compaction
+    chance is spent records that failed attempt, then sends only an adopted
+    replacement. The same payload is not sent again. A second overflow, or a
+    chance that cannot be adopted, closes as `context-budget`. Generation and any
+    dispatch without `recoverOverflow` still fail with the provider code.
 
     Null means this dispatch closed without a result: the policy's own terminal
-    was written, or registration was refused before the call. A received result
-    keeps its fields even if its success record is refused, so late tool pairing
-    can still finish. Only an adopted success carries this dispatch's requestRef
-    as an internal responseRef; a later business refusal does not undo adoption. */
+    was written, registration was refused before the call, or a stop won during
+    overflow recovery. A received result keeps its fields even if its success
+    record is refused, so late tool pairing can still finish. Only an adopted
+    success carries this dispatch's requestRef as an internal responseRef; a
+    later business refusal does not undo adoption. */
 export async function dispatchAttempt(source: AttemptDispatch, policy: FailurePolicy): Promise<DispatchResult | null> {
-  const number = source.attemptNumber ?? 1;
-  const dispatch: AttemptDispatch = number === 1 ? source : {
-    ...source,
-    record: attempt => source.record({ ...attempt, number }),
-  };
-  let startedAt: string | undefined;
-  try {
-    dispatch.check?.();
-    const secret = dispatch.secret();
-    if (policy.deadlineFirst && expired(dispatch.deadlineAt)) {
-      // No model call was made, so no attempt is recorded.
-      policy.fail('deadline');
-      return null;
-    }
-    // The dispatch-window recheck keeps stop and deadline ahead of it and runs
-    // after the last host callback, so the attempt it precedes does not exist
-    // yet and a refusal never reaches the provider (design-f12 D4).
-    dispatch.recheck?.();
-    // The pending record persists before dispatch, so a crash during the call
-    // leaves a real fact instead of an invisible invocation.
-    const pending = number === 1 ? pendingAttempt() : { ...pendingAttempt(), number };
-    if (!dispatch.record(pending)) return null;
-    startedAt = pending.startedAt;
-    // Registration is not send permission. Credential and deadline callbacks
-    // already ran; a stop or close already returned above. Recheck the current
-    // execute grant before the provider is called. A refusal closes this same
-    // attempt as failed with no usage. A rejected write means the stop or
-    // close won inside the recheck, so that decision is left as it stands.
-    if (dispatch.reauthorize !== undefined) {
-      try {
-        dispatch.reauthorize();
-      } catch (error) {
-        if (!(error instanceof ServiceError)) throw error;
-        const code = policy.deadlineFirst && expired(dispatch.deadlineAt) ? 'deadline' : error.code;
-        if (dispatch.record(failedAttempt(code, startedAt))) policy.fail(code);
+  let current = source;
+  for (;;) {
+    const number = current.attemptNumber ?? 1;
+    const dispatch: AttemptDispatch = number === 1 ? current : {
+      ...current,
+      record: attempt => current.record({ ...attempt, number }),
+    };
+    let startedAt: string | undefined;
+    try {
+      dispatch.check?.();
+      const secret = dispatch.secret();
+      if (policy.deadlineFirst && expired(dispatch.deadlineAt)) {
+        // No model call was made, so no attempt is recorded.
+        policy.fail('deadline');
         return null;
       }
+      // The dispatch-window recheck keeps stop and deadline ahead of it and runs
+      // after the last host callback, so the attempt it precedes does not exist
+      // yet and a refusal never reaches the provider (design-f12 D4).
+      dispatch.recheck?.();
+      // The pending record persists before dispatch, so a crash during the call
+      // leaves a real fact instead of an invisible invocation.
+      const pending = number === 1 ? pendingAttempt() : { ...pendingAttempt(), number };
+      if (!dispatch.record(pending)) return null;
+      startedAt = pending.startedAt;
+      // Registration is not send permission. Credential and deadline callbacks
+      // already ran; a stop or close already returned above. Recheck the current
+      // execute grant before the provider is called. A refusal closes this same
+      // attempt as failed with no usage. A rejected write means the stop or
+      // close won inside the recheck, so that decision is left as it stands.
+      if (dispatch.reauthorize !== undefined) {
+        try {
+          dispatch.reauthorize();
+        } catch (error) {
+          if (!(error instanceof ServiceError)) throw error;
+          const code = policy.deadlineFirst && expired(dispatch.deadlineAt) ? 'deadline' : error.code;
+          if (dispatch.record(failedAttempt(code, startedAt))) policy.fail(code);
+          return null;
+        }
+      }
+      const result = await runAttempt(dispatch.protocol, dispatch.provider, dispatch.request, secret, {
+        signal: dispatch.signal,
+        deadlineAt: dispatch.deadlineAt,
+        ...(dispatch.outbound === undefined ? {} : { outbound: request => dispatch.outbound!(request) }),
+      }, dispatch.attemptObservation?.(dispatch.requestRef, pending.number));
+      const adopted = dispatch.record(succeededAttempt(result, startedAt));
+      // runAttempt owns the validated body, but protocol extras cannot claim an
+      // internal reference. Return a separate object without rewriting its result.
+      const { responseRef: _untrustedRef, ...response } = result as DispatchResult;
+      return adopted ? { ...response, responseRef: dispatch.requestRef } : response;
+    } catch (error) {
+      // An expired deadline still outranks the provider code, including overflow.
+      if (policy.deadlineFirst && expired(dispatch.deadlineAt)) {
+        failed(dispatch, policy, error, startedAt);
+        return null;
+      }
+      // Local budget and this overflow share one chance. The failed attempt keeps
+      // the provider code; the input ends as context-budget when that chance is
+      // already spent or cannot be adopted. The same payload is not sent again.
+      if (error instanceof ModelError && error.code === 'context-overflow' && current.recoverOverflow !== undefined) {
+        if (!dispatch.record(failedRecord(policy, error.code, startedAt, error))) return null;
+        if (current.request.compactionAttempted === true) {
+          policy.fail('context-budget');
+          return null;
+        }
+        // The provider failure is already recorded. A summary that cannot be
+        // adopted ends the input; it does not record a second attempt or send
+        // the same payload again.
+        let recovered: { readonly requestRef: string; readonly record: FrozenRequest } | null;
+        try {
+          recovered = await current.recoverOverflow();
+        } catch (recovery) {
+          if (recovery instanceof ServiceError) {
+            policy.fail(recovery.code);
+            return null;
+          }
+          if (policy.settlesUnknown) {
+            policy.fail('internal-error');
+            return null;
+          }
+          throw recovery;
+        }
+        if (recovered === null || recovered.requestRef === current.requestRef || recovered.record.compactionAttempted !== true) {
+          if (recovered === null) return null;
+          policy.fail('context-budget');
+          return null;
+        }
+        current = { ...current, requestRef: recovered.requestRef, request: recovered.record, attemptNumber: undefined };
+        continue;
+      }
+      failed(dispatch, policy, error, startedAt);
+      return null;
     }
-    const result = await runAttempt(dispatch.protocol, dispatch.provider, dispatch.request, secret, {
-      signal: dispatch.signal,
-      deadlineAt: dispatch.deadlineAt,
-      ...(dispatch.outbound === undefined ? {} : { outbound: request => dispatch.outbound!(request) }),
-    }, dispatch.attemptObservation?.(dispatch.requestRef, pending.number));
-    const adopted = dispatch.record(succeededAttempt(result, startedAt));
-    // runAttempt owns the validated body, but protocol extras cannot claim an
-    // internal reference. Return a separate object without rewriting its result.
-    const { responseRef: _untrustedRef, ...response } = result as DispatchResult;
-    return adopted ? { ...response, responseRef: dispatch.requestRef } : response;
-  } catch (error) {
-    failed(dispatch, policy, error, startedAt);
-    return null;
   }
 }

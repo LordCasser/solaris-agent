@@ -9,10 +9,12 @@
 import { ServiceError } from '../../../errors/serviceError.js';
 import { parseAttemptKey, uniqueAttemptForms } from '../../../records/attempt.js';
 import type { IdentifiedAttempt } from '../../../records/attempt.js';
+import type { Change } from '../../../storage/journal.js';
 import type { DispatchResult } from '../dispatch.js';
 import { expired } from '../../../util/time.js';
 import { isJsonObject } from '../../../util/json.js';
 import { buildInteractiveMessages } from '../../context/messages.js';
+import type { AttemptRecord } from '../../model/attempt.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import { applySelection, attachSources, selectorOf } from '../../model/selection.js';
 import type { FrozenRequest } from '../../model/request.js';
@@ -22,12 +24,16 @@ import { END_FEEDBACK } from '../../tool/end.js';
 import { cancelledAttempt, dispatchAttempt } from '../dispatch.js';
 import type { Investigation } from './investigation.js';
 import { appendChange } from './investigation.js';
-import { compactBeforeDispatch } from '../compaction.js';
+import { compactBeforeDispatch, followCompaction } from '../compaction.js';
 import type { FrozenAnswer } from '../compaction.js';
 import type { WorkflowPort } from './port.js';
 
-/** What one frozen round hands its dispatch: the payload and its history recheck. */
-type Round = { frozen: FrozenAnswer; recheck(): void };
+/** What one frozen round hands its dispatch: the payload, its history recheck, and the one overflow chance. */
+type Round = {
+  readonly frozen: FrozenAnswer;
+  recheck(): void;
+  recoverOverflow(): FrozenAnswer | null | Promise<FrozenAnswer | null>;
+};
 
 /** Freeze one authorized fixed History projection and compact before dispatch.
 
@@ -53,16 +59,20 @@ function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Prom
   frozen.record.historySource = structuredClone(history.historySource);
   if (port.settled() || port.signal.aborted) return null;
   port.persistRequest(frozen.ref, frozen.record);
-  const prepared = compactBeforeDispatch({
+  const compaction = {
     model: selected.entry, provider: carrier.binding.provider, protocol: port.protocol, signal: port.signal, deadlineAt: port.deadline(),
     settled: () => port.settled(), check: () => port.check('execute'), secret: () => port.secretFor(carrier.binding),
-    attemptObservation: (ref, number) => port.attemptObservation?.(ref, number),
-    recordAttempt: (ref, attempt) => port.recordSummaryAttempt(ref, attempt),
-    append: changes => port.appendContext(changes),
-    outbound: request => port.outbound(request),
-  }, history, { requestRef: frozen.ref, record: frozen.record });
-  const round = (answer: FrozenAnswer | null): Round | null =>
-    answer === null ? null : { frozen: answer, recheck: () => history.recheck() };
+    attemptObservation: (ref: string, number: number) => port.attemptObservation?.(ref, number),
+    recordAttempt: (ref: string, attempt: AttemptRecord) => port.recordSummaryAttempt(ref, attempt),
+    append: (changes: readonly Change[]) => port.appendContext(changes),
+    outbound: (request: FrozenRequest) => port.outbound(request),
+  };
+  const prepared = compactBeforeDispatch(compaction, history, { requestRef: frozen.ref, record: frozen.record });
+  const round = (answer: FrozenAnswer | null): Round | null => {
+    if (answer === null) return null;
+    const followed = followCompaction(compaction, history, answer);
+    return { get frozen() { return followed.current(); }, recheck: followed.recheck, recoverOverflow: followed.recoverOverflow };
+  };
   return prepared instanceof Promise ? prepared.then(round) : round(prepared);
 }
 
@@ -84,6 +94,7 @@ async function send(port: WorkflowPort, carrier: Investigation, round: Round): P
     signal: port.signal,
     secret: () => port.secretFor(carrier.binding),
     recheck: round.recheck,
+    recoverOverflow: () => round.recoverOverflow(),
     outbound: request => port.outbound(request),
     record: attempt => port.recordAttempt(round.frozen.requestRef, attempt),
     check: () => port.check('execute'),
@@ -115,12 +126,16 @@ function rememberPlainText(port: WorkflowPort, carrier: Investigation, result: D
   ]);
 }
 
-/** Original answer requests of this input/key, across rebuilt investigation turns. */
+/** Original answer and summary requests of this input/key, across rebuilt turns.
+
+    A summary spends this conversation's existing model ceiling. Ask, child and
+    other conversations do not. This is not an input-tree quota. Tool calls
+    still charge the turns these requests already name. */
 function answerRequests(port: WorkflowPort, carrier: Investigation): Map<string, string> {
   const requests = new Map<string, string>();
   const origin = port.channel.kind === 'loop' ? 'loop-round' : 'investigation';
   for (const [id, value] of port.records) {
-    if (!id.startsWith('request:') || !isJsonObject(value) || value.origin !== origin || value.purpose !== 'answer') continue;
+    if (!id.startsWith('request:') || !isJsonObject(value) || value.origin !== origin || (value.purpose !== 'answer' && value.purpose !== 'summary')) continue;
     const owner = value.owner;
     if (!isJsonObject(owner) || owner.submissionId !== port.requestId || owner.conversationKey !== carrier.conversation.key || typeof owner.turnId !== 'string') continue;
     requests.set(id.slice('request:'.length), owner.turnId);
