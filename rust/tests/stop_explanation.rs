@@ -518,3 +518,91 @@ async fn only_the_adjacent_cancelled_turn_is_explained() {
     assert!(notes(&protocol.payload(2)).is_empty());
     opened.close().await;
 }
+
+#[tokio::test]
+async fn reading_the_next_answer_keeps_sources_past_the_stop_note() {
+    let data_dir = TempDir::new();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reads);
+    let authorize: Authorize = Arc::new(move |access: &Value| {
+        if access["action"] == "read" && access.get("tool").is_some() {
+            seen.lock().unwrap().push(access.clone());
+        }
+        Decision::Allow
+    });
+    let gate = Gate::new();
+    let protocol = ScriptProtocol::new(&[
+        tool_result(&[("echo", "{\"word\":\"held\"}")]),
+        tool_result(&[("echo", "{\"word\":\"after-note\"}")]),
+        text_result("fresh"),
+    ]);
+    let opened = AgentServer::create(ServerOptions {
+        data_dir: data_dir.path().to_path_buf(),
+        channels: vec![channel(true)],
+        providers: vec![provider()],
+        authorize,
+        resolve_credential: secret(),
+        protocol: Some(protocol.clone()),
+        mcp_sources: Vec::new(),
+        registered_tools: vec![echo(holding_execute(Arc::clone(&gate)))],
+    })
+    .unwrap();
+    let session = create(&opened, &Uuid::new_v4().to_string()).await;
+    let first = session.submit("r1", "question-1").unwrap();
+    gate.wait_started().await;
+    assert_eq!(
+        session.cancel(CancelOptions::default()).await.unwrap(),
+        json!({"status": "cancelled"})
+    );
+    gate.release.open();
+    assert_eq!(first.wait().await, json!({"status": "cancelled"}));
+    assert_eq!(
+        session.submit("r2", "question-2").unwrap().wait().await,
+        json!({"status": "completed", "output": "fresh"})
+    );
+
+    let saved = changes(data_dir.path(), &session)
+        .into_iter()
+        .rev()
+        .find(|change| {
+            change["id"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("request:")
+                && change["value"]["purpose"] == "answer"
+                && change["value"]["owner"]["submissionId"] == "r2"
+                && change["value"]["result"]["stop"] == "stop"
+        })
+        .unwrap();
+    let frozen = saved["value"]["messages"].as_array().unwrap();
+    assert_eq!(notes(frozen).len(), 1);
+    let reference = saved["id"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("request:")
+        .unwrap();
+    let response = session.response(reference).unwrap();
+    assert_eq!(response["text"], "fresh");
+    let words: Vec<String> = reads
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|access| {
+            access["tool"]["arguments"]["word"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        words.iter().any(|word| word == "held"),
+        "说明前的原调用仍要授权: {words:?}"
+    );
+    assert!(
+        words.iter().any(|word| word == "after-note"),
+        "说明后的原调用不能被下标挤掉: {words:?}"
+    );
+    assert!(words
+        .iter()
+        .all(|word| word == "held" || word == "after-note"));
+    opened.close().await;
+}

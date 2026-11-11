@@ -1,17 +1,18 @@
 //! Restore saved History coordinates and select original response producers.
 //! Session owns immutable Journal version access; context only projects values.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::Session;
 use super::fact_read::MaterialRead;
 use super::facts::{corrupt, text};
 use super::history::HistorySnapshot;
+use super::Session;
 use crate::core::context::compaction::{
     checked_compactions, replacement_block, summary_material, summary_references,
 };
-use crate::core::context::{project_messages, source_messages};
+use crate::core::context::{answer_source_prefix, project_messages, source_messages};
 use crate::core::conversation::delegation::ASK_INSTRUCTION;
 use crate::errors::{Error, Result};
 use crate::records::timeline::{self, TimelineIndex};
@@ -167,7 +168,15 @@ pub(super) fn request_material(
             }
             summary_binding(basis, request, &span)?;
             restore(session, physical, order, captured, source_ref, basis, index)?;
-            source_messages(&view.records, &original, messages(basis)?, cid)?;
+            let basis_messages = messages(basis)?;
+            let basis_prefix = main_answer_prefix(
+                &view.records,
+                &original,
+                basis_messages,
+                cid,
+                &basis["historySource"]["conversationKey"],
+            )?;
+            source_messages(&view.records, &original, basis_prefix.as_ref(), cid)?;
             let from = count(&span, "from")?;
             let to = count(&span, "to")?;
             let selected: Vec<Value> = original
@@ -271,7 +280,15 @@ pub(super) fn request_material(
             if source["conversationKey"] != owner["conversationKey"] {
                 return Err(corrupt());
             }
-            source_messages(&view.records, &original, messages(request)?, cid)?
+            let frozen = messages(request)?;
+            let prefix = main_answer_prefix(
+                &view.records,
+                &original,
+                frozen,
+                cid,
+                &source["conversationKey"],
+            )?;
+            source_messages(&view.records, &original, prefix.as_ref(), cid)?
         }
     };
     let items = material
@@ -380,6 +397,26 @@ fn span(physical: &Records, reference: &str) -> Result<Value> {
         .remove(reference)
         .ok_or_else(corrupt)
 }
+/// 主回答的来源前缀与冻结 payload 同一投影(含停止说明)。
+///
+/// 其它对话的 answer 不含这条例外注入,原样交给 `source_messages`。
+/// 说明核对通过后从副本去掉,wire 下标仍对应原来源。
+fn main_answer_prefix<'a>(
+    records: &Records,
+    original: &[Value],
+    frozen: &'a [Value],
+    cid: &str,
+    conversation_key: &Value,
+) -> Result<Cow<'a, [Value]>> {
+    if conversation_key.as_str() != Some("conversation:main") {
+        return Ok(Cow::Borrowed(frozen));
+    }
+    let (prepared, _) = project_messages(records, original, cid)?;
+    Ok(Cow::Owned(answer_source_prefix(
+        records, &prepared, frozen,
+    )?))
+}
+
 fn messages(request: &Value) -> Result<&[Value]> {
     request["messages"]
         .as_array()

@@ -73,8 +73,9 @@ pub(crate) fn build_generation_messages(instructions: &str, content: &str) -> Ve
 /// 后续核对原来源;无引用时沿旧字段投影,但保留显式 blocks。tool 配对字段
 /// 仍随历史进入下一请求。端点 wire 的字段白名单由 adapter 负责。
 ///
-/// 不传 turn/call 记录时不插入停止说明。压缩前缀与来源恢复走这个入口,
-/// 因此说明不进入已保存的 replacement 比较。
+/// 不传 turn/call 记录时不插入停止说明。压缩 replacement 的 prefix/tail
+/// 比较走这个入口,因此说明不进入已保存的 replacement。主回答的来源前缀
+/// 另由 [`answer_source_prefix`] 与含说明的 payload 对齐。
 pub(crate) fn build_interactive_messages(history: &[Value]) -> Vec<Value> {
     project_interactive_messages(history, None, None)
 }
@@ -105,6 +106,58 @@ pub(crate) fn project_interactive_messages(
     };
     messages.insert(index, note);
     messages
+}
+
+/// 主回答冻结前缀与 payload 使用同一投影(含停止说明)。
+///
+/// `prepared` 是这次快照已经采用摘要后的历史。`frozen` 必须是
+/// `project_interactive_messages` 的前缀;说明对不上就是 `corrupt-session`。
+/// 说明不是原始消息:核对通过后从副本里去掉它,调用方仍用无说明的 wire
+/// 下标找回原来源,尾部不会因为这一条注入多算或少算。
+pub(crate) fn answer_source_prefix(
+    records: &std::collections::BTreeMap<String, Value>,
+    prepared: &[Value],
+    frozen: &[Value],
+) -> Result<Vec<Value>> {
+    let turns = record_index(records, "turn:");
+    let calls = record_index(records, "call:");
+    let projected = project_interactive_messages(prepared, Some(&turns), Some(&calls));
+    if !projected.starts_with(frozen) {
+        return Err(Error::new("corrupt-session", 503));
+    }
+    let plain = build_interactive_messages(prepared);
+    if projected.len() == plain.len() {
+        return Ok(frozen.to_vec());
+    }
+    if projected.len() != plain.len() + 1 {
+        return Err(Error::new("corrupt-session", 503));
+    }
+    let index = (0..plain.len())
+        .find(|index| projected.get(*index) != Some(&plain[*index]))
+        .ok_or_else(|| Error::new("corrupt-session", 503))?;
+    if projected.get(index + 1) != Some(&plain[index]) {
+        return Err(Error::new("corrupt-session", 503));
+    }
+    if frozen.len() <= index {
+        return Ok(frozen.to_vec());
+    }
+    let mut aligned = frozen.to_vec();
+    aligned.remove(index);
+    Ok(aligned)
+}
+
+/// 日志键 `prefix + id` 收成投影用的 id → 记录表。
+fn record_index(
+    records: &std::collections::BTreeMap<String, Value>,
+    prefix: &str,
+) -> HashMap<String, Value> {
+    records
+        .iter()
+        .filter_map(|(key, value)| {
+            key.strip_prefix(prefix)
+                .map(|id| (id.to_owned(), value.clone()))
+        })
+        .collect()
 }
 
 /// 一条已提交消息的模型投影。停止说明不从这里产生。
@@ -639,5 +692,38 @@ mod stop_explanation {
         let second = project_interactive_messages(&history, Some(&turns), Some(&calls));
         assert_eq!(first, second);
         assert_eq!(history, original);
+    }
+
+    #[test]
+    fn answer_prefix_matches_the_payload_note_without_shifting_sources() {
+        use super::answer_source_prefix;
+        use crate::core::context::source_messages;
+        use std::collections::BTreeMap;
+
+        let history = history();
+        let mut records = BTreeMap::new();
+        records.insert("turn:t1".into(), turns().remove("t1").unwrap());
+        records.insert("turn:t2".into(), turns().remove("t2").unwrap());
+        records.insert("call:c1".into(), calls().remove("c1").unwrap());
+        let frozen = project_interactive_messages(&history, Some(&turns()), Some(&calls()));
+        assert!(frozen.iter().any(|message| {
+            message["content"]
+                .as_str()
+                .is_some_and(|content| content.starts_with("停止说明 "))
+        }));
+        let aligned = answer_source_prefix(&records, &history, &frozen).unwrap();
+        assert_eq!(aligned, project_interactive_messages(&history, None, None));
+        assert_eq!(
+            source_messages(&records, &history, &aligned, "cid").unwrap(),
+            history
+        );
+        let mut tampered = frozen.clone();
+        tampered[4]["content"] = json!("停止说明 turnId=t1 code=cancelled stopReceipts=0");
+        assert_eq!(
+            answer_source_prefix(&records, &history, &tampered)
+                .unwrap_err()
+                .code,
+            "corrupt-session"
+        );
     }
 }
