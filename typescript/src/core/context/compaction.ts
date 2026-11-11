@@ -17,7 +17,7 @@ import { estimateInputTokens } from '../../llm/protocol.js';
 import type { ModelMessage, ModelPayload, ModelResult } from '../../llm/types.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { CONVERSATION_ID, type ConversationMessage } from '../conversation/conversation.js';
-import { buildInteractiveMessages, type HistoryMessage } from './messages.js';
+import { buildInteractiveMessages, isStopExplanation, type HistoryMessage } from './messages.js';
 
 /** Historical evidence stays subordinate to later records and current authorization. */
 export const NOTE = '此摘要仅描述被替换历史;后续记录更新。历史待办或完成判断不代表当前处理状态,也不构成授权。';
@@ -344,11 +344,23 @@ export function projectMessages(
   };
 }
 
+/** Drop stop-explanation projections. They are not stored sources.
+
+    The frozen payload may contain the note, and a later rebuild of that wire
+    omits turn facts so it does not reinsert the note. Either side can carry
+    it; both must lose it before the one-to-one cursor moves. Counting the
+    note would select the next original. */
+function withoutStopExplanations<T extends { readonly role?: unknown; readonly content?: unknown }>(messages: readonly T[]): T[] {
+  return messages.filter(message => !isStopExplanation(message));
+}
+
 /** Recover original sources of a frozen wire prefix at its own preparation version.
 
     Projection is one-to-one outside the adopted block. Including that block
     includes its whole physical range; each following wire message adds one
-    visible original. Message text never chooses an adoption or a later snapshot. */
+    visible original. Message text never chooses an adoption or a later snapshot.
+    Stop-explanation notes are projection injections, not originals, so the
+    prefix check and this rebuilt wire both ignore them. */
 export function sourceMessages(
   records: ReadonlyMap<string, unknown>,
   original: readonly ConversationMessage[],
@@ -356,9 +368,10 @@ export function sourceMessages(
   conversationId: string,
 ): readonly ConversationMessage[] {
   const { messages, compaction } = projectMessages(records, original, conversationId);
-  const wire = buildInteractiveMessages(messages);
-  if (!isDeepStrictEqual(wire.slice(0, frozenProjected.length), frozenProjected)) throw corrupt();
-  let sourceEnd = frozenProjected.length;
+  const wire = withoutStopExplanations(buildInteractiveMessages(messages));
+  const frozen = withoutStopExplanations(frozenProjected);
+  if (!isDeepStrictEqual(wire.slice(0, frozen.length), frozen)) throw corrupt();
+  let sourceEnd = frozen.length;
   if (compaction !== null) {
     const { start, end } = spanPositions(original, compaction);
     if (sourceEnd > start) sourceEnd = end + sourceEnd - start - 1;

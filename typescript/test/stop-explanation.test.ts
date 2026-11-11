@@ -13,8 +13,13 @@ import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { defineTool } from '../src/index.js';
-import { buildInteractiveMessages } from '../src/core/context/messages.js';
+import { sourceMessages } from '../src/core/context/compaction.js';
+import { buildInteractiveMessages, isStopExplanation } from '../src/core/context/messages.js';
 import type { HistoryMessage } from '../src/core/context/messages.js';
+import type { ModelMessage } from '../src/llm/types.js';
+import { checkedTimeline } from '../src/records/timeline.js';
+import { path } from '../src/session/facts.js';
+import { captureHistory, readContext } from '../src/session/history.js';
 import type { AgentServer } from '../src/server/agentServer.js';
 import type { Session } from '../src/session/session.js';
 import { makeInteractiveServer, makeToolsServer, PendingProtocol, PRINCIPAL, ScriptedProtocol, ScriptProtocol } from './fakes.js';
@@ -269,3 +274,67 @@ test('a closed tool batch counts stop receipts from the call record', async t =>
   assert.deepEqual(ran, ['slow']);
   assert.equal(session.messages().messages.some(message => message.content.includes('停止说明')), false);
 });
+
+test('reading the next frozen answer ignores the stop note and keeps the original sources', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'solaris-stop-note-'));
+  const servers = cleanup(t, dataDir);
+  const held = new PendingProtocol({ swallowCancel: true, text: 'CANDIDATE-ANSWER' });
+  const server = makeInteractiveServer(dataDir, held);
+  servers.push(server);
+  const session = server.createSession({ channel: 'chat', sessionId: randomUUID(), principal: PRINCIPAL });
+  const first = await session.submit('r1', 'question-1');
+  await held.started.promise;
+  const queued = await session.submit('r2', 'DISCARDED-INPUT');
+  assert.deepEqual(await session.cancel(), { status: 'cancelled' });
+  assert.deepEqual(await first.wait(), { status: 'cancelled' });
+  assert.deepEqual(await queued.wait(), { status: 'discarded', code: 'cancelled' });
+  held.release();
+  await server.close();
+  const protocol = new ScriptProtocol({ answer: () => 'fresh' });
+  const reopened = makeInteractiveServer(dataDir, protocol);
+  servers.push(reopened);
+  const restored = reopened.createSession({ channel: 'chat', sessionId: session.sessionId, principal: PRINCIPAL });
+  assert.deepEqual(await (await restored.submit('r3', 'question-3')).wait(), { status: 'completed', output: 'fresh' });
+  const answers = [...restored.journal.records].flatMap(([id, value]) => {
+    if (!id.startsWith('request:') || !isRecord(value) || value.purpose !== 'answer' || !Array.isArray(value.messages)) return [];
+    const messages = value.messages.filter(isMessage);
+    if (!messages.some(isStopExplanation)) return [];
+    return [{ ref: id.slice('request:'.length), messages }];
+  });
+  assert.equal(answers.length, 1);
+  const { ref, messages } = answers[0];
+  assert.equal(messages.filter(isStopExplanation).length, 1);
+  assert.equal(restored.response(ref).text, 'fresh');
+  const request = restored.journal.records.get(`request:${ref}`);
+  assert.ok(isRecord(request) && isRecord(request.historySource));
+  const source = request.historySource;
+  assert.equal(typeof source.untilCommit, 'number');
+  assert.equal(typeof source.conversationKey, 'string');
+  assert.equal(typeof source.conversationId, 'string');
+  assert.ok(source.branchId === null || typeof source.branchId === 'string');
+  assert.ok(source.head === null || typeof source.head === 'string');
+  const snapshot = path(
+    restored,
+    checkedTimeline(restored.journal.records),
+    source.branchId as string | null,
+    source.untilCommit as number,
+    source.head === null ? undefined : source.head as string,
+  );
+  const prepared = readContext(restored, snapshot, source.conversationKey as string);
+  const selected = sourceMessages(snapshot.records, prepared.original, messages, source.conversationId as string);
+  assert.deepEqual(selected, prepared.original);
+  assert.deepEqual(selected.filter(message => message.role === 'user').map(message => message.content), ['question-1', 'question-3']);
+  assert.equal(selected.some(message => message.content.includes('停止说明') || message.content.includes('DISCARDED-INPUT') || message.content === 'fresh'), false);
+  const later = readContext(restored, captureHistory(restored));
+  const extended = sourceMessages(later.records, later.original, messages, source.conversationId as string);
+  assert.deepEqual(extended.map(message => [message.role, message.content]), selected.map(message => [message.role, message.content]));
+  assert.equal(later.original.some(message => message.content === 'fresh'), true);
+});
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isMessage(value: unknown): value is ModelMessage {
+  return isRecord(value) && (value.role === 'system' || value.role === 'user' || value.role === 'assistant' || value.role === 'tool');
+}

@@ -56,6 +56,26 @@ export type HistoryMessage = {
 /** Persisted turn or call facts keyed by their own id. Absent means no stop note. */
 export type FactTable = ReadonlyMap<string, unknown>;
 
+const STOP_NOTE = /^停止说明 turnId=(\S+) code=(.+) stopReceipts=(\d+)$/;
+
+/** The stop note injected into one frozen payload. Not a stored history message. */
+function stopNote(turnId: string, code: string, receipts: number): ModelMessage {
+  return { role: 'system', content: `停止说明 turnId=${turnId} code=${code} stopReceipts=${receipts}` };
+}
+
+/** True for the projection-injected stop note, and not for any stored source message.
+
+    Recognition rebuilds the note from the captured fields, so only the exact
+    text this projection emits matches. Source binding uses this to ignore the
+    injection instead of treating it as another original. */
+export function isStopExplanation(message: { readonly role?: unknown; readonly content?: unknown }): boolean {
+  if (message.role !== 'system' || typeof message.content !== 'string') return false;
+  const matched = STOP_NOTE.exec(message.content);
+  if (matched === null) return false;
+  const receipts = Number(matched[3]);
+  return Number.isSafeInteger(receipts) && message.content === stopNote(matched[1], matched[2], receipts).content;
+}
+
 /** Preserve referenced assistants' source identity; receipts use provider ids. */
 function historyMessage(message: HistoryMessage, providerIds: ReadonlyMap<string, string>): ModelMessage {
   if (message.role === 'assistant') {
@@ -94,6 +114,11 @@ function historyMessage(message: HistoryMessage, providerIds: ReadonlyMap<string
  * calls carry that code on their committed error with an isError receipt.
  * The receipt body is not read, so a JSON details receipt counts the same as
  * the plain sentence. Omitting `turns` keeps the projection unchanged.
+ *
+ * The note is a projection injected into the frozen payload, not a source
+ * message. `isStopExplanation` marks that injection. Source binding drops it
+ * from both the payload and the rebuilt wire before the one-to-one prefix
+ * check; counting it would bind the next original.
  */
 export function buildInteractiveMessages(history: readonly HistoryMessage[], turns?: FactTable, calls?: FactTable): ModelMessage[] {
   const providerIds = new Map<string, string>();
@@ -135,7 +160,7 @@ function adjacentStopNote(history: readonly HistoryMessage[], turns: FactTable |
   const named = record.code;
   const code = typeof named === 'string' && named !== '' ? named : 'cancelled';
   const count = stopReceipts(history, previous, code, calls);
-  return { role: 'system', content: `停止说明 turnId=${previous} code=${code} stopReceipts=${count}` };
+  return stopNote(previous, code, count);
 }
 
 /** Whether every assistant call of this turn already has a tool message. */
