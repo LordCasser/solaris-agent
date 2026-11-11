@@ -7,8 +7,10 @@ from contextlib import contextmanager
 from ..core.conversation import RECORD_KEY, read_messages
 from ..core.conversation.delegation import child as delegation_child
 from ..core.conversation.delegation import state as delegation_state
+from ..core.execution import compaction
 from ..core.execution import run_generation, run_loop, run_turn, run_workflow
 from ..core.execution.generation import frozen_answer_ref
+from ..core.execution.qualification import consume_task
 from ..core.model import AttemptObservation, stopped_unknown_attempt
 from ..core.model.selection import skill_sources
 from ..core.surface import session_view, snapshot, submission_view
@@ -1265,16 +1267,27 @@ class Session:
         refusal raises forbidden/authorization-unavailable after settling;
         work that could resume keeps its interrupted state, so a later
         allowed call resumes it. The parallel-resume guard is unchanged.
+
+        An interruption inside a blocking compaction is not a lost answer, so
+        that input is routed instead (`compaction.unfinished`): it stays open,
+        and the same committed summary request is resumed, adopted and only
+        then settled as its own position concluded. A stop decision or an
+        already reached deadline keeps the settlement above (priority 1-3) and
+        never resumes the summary; a refusal writes no summary fact and leaves
+        the input's existing settlement in force. The routed input's terminal is
+        therefore published by a task this call starts, which carries the
+        submission, so `close` cancels it and `wait` resolves on that terminal.
         """
         # Settlement first (priority 1-3 closures): pure fact disposal under
         # every decision (design-f12 D3 + B3+③) — no promotion, no driving,
         # no wait revival; the gates below rule only the resume.
-        if self.kind == "loop":
-            resume = loop_session.settle(self)
-        elif self.kind == "workflow":
-            resume = workflow.settle(self)
+        interrupted_summary = self._interrupted_summary()
+        if interrupted_summary is not None:
+            # This input's own position is the interrupted summary, not a lost
+            # answer: settlement belongs to that resume, which runs below.
+            resume = None
         else:
-            resume = self._settle_interrupted()
+            resume = self._settle_recovering()
         if self.interactive:
             interactive.discard_expired_heads(self)
         # Blocked checkpoints share the same settlement order. Stop and an
@@ -1287,12 +1300,89 @@ class Session:
         if self._implementation_drifted():
             raise ServiceError("implementation-incompatible", 409)
         self.check("execute")
+        if interrupted_summary is not None:
+            self._resume_summary(interrupted_summary)
+            return True
         resumed = resume() if resume is not None else False
         if self._resume_blocked():
             return True
         if self.interactive and not resumed:
             return interactive.resume_queue(self)
         return resumed
+
+    def _settle_recovering(self):
+        """Settle the input awaiting recovery and return its gated resume."""
+        if self.kind == "loop":
+            return loop_session.settle(self)
+        if self.kind == "workflow":
+            return workflow.settle(self)
+        return self._settle_interrupted()
+
+    def _interrupted_summary(self):
+        """The awaiting input whose crash left a committed summary unfinished.
+
+        Recovery resumes that summary instead of settling the input as a lost
+        answer, so this answers only while the position can still be resumed:
+        a saved stop decision and an already reached deadline keep their own
+        settlement, and a position whose replacement is already committed or
+        was superseded by a later request is no longer open.
+        """
+        if self._recovering is None:
+            return None
+        submission, record = self._recovering
+        if (self.stopped_terminal(record) is not None
+                or expired(record.get("deadlineAt"))
+                or not compaction.unfinished(self, record)):
+            return None
+        return submission, record
+
+    def _resume_summary(self, pending) -> None:
+        """Resume an interrupted summary, then settle and continue its input.
+
+        The task runs after the `execute` grant this call already passed, and
+        the resume rechecks the same gates and source authority before its own
+        send. It carries the submission so `close` cancels it like any other
+        drive, and the terminal it publishes is what `wait` returns. While it
+        runs the input owns no awaiting recovery: that is what keeps a repeated
+        call from settling the input a second time under the same position.
+        """
+        submission, _record = pending
+        self._recovering = None
+        task = asyncio.create_task(self._recover_summary(pending))
+        submission.attach(task)
+        task.add_done_callback(consume_task)
+
+    async def _recover_summary(self, pending) -> None:
+        """Finish the interrupted compaction, then settle its input normally.
+
+        An exhausted opportunity is the input's own budget failure, which is
+        what the interrupted round would have ended as; anything else — an
+        adopted block, a refused resume or a superseded position — leaves the
+        input's settlement to the same path it would have taken without a
+        compaction, after the adopted block exists.
+        """
+        submission, record = pending
+        try:
+            verdict = await compaction.resume_interrupted(self, record)
+        except ServiceError:
+            # 拒绝/不可确认/期限:摘要续做零写入,收尾仍由既有优先级判定。
+            verdict = None
+        try:
+            if verdict == compaction.BUDGET:
+                self.fail_input(submission, record, compaction.BUDGET,
+                                pump=False)
+                resumed = False
+            else:
+                self._recovering = pending
+                resume = self._settle_recovering()
+                self.check("execute")
+                resumed = resume() if resume is not None else False
+        except ServiceError:
+            return
+        if self._resume_blocked():
+            return
+        if self.interactive and not resumed:
+            interactive.resume_queue(self)
 
     def _settle_interrupted(self):
         """Settlement half of recovery for generation/interactive inputs.

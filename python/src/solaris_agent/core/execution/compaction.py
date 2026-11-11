@@ -1,4 +1,4 @@
-"""Blocking context compaction: trigger, summary sampling, adoption commit.
+"""Blocking context compaction: trigger, sampling, adoption and its recovery.
 
 Execution layer of design §8.5: before a round dispatches, measure the frozen
 request against `B = W - O - H`, select the oldest closed range, sample the
@@ -8,7 +8,7 @@ stop, close, deadline, execution and source authority after sampling, before
 adoption; each summary attempt additionally rechecks the same frozen history
 after its last host callback and before its own send (design-f12 B4), so a
 basis revoked in that window costs zero provider calls. Pure block projection
-lives in core/context. Interrupted-summary recovery is separate.
+lives in core/context.
 
 A conversation answer has one compaction opportunity. Local `P >= B` and an
 endpoint `context-overflow` both spend it here; a request already marked
@@ -16,17 +16,28 @@ endpoint `context-overflow` both spend it here; a request already marked
 headroom or a retained-tail budget yet, so `H` stays 0 and a quarter of `B`
 is kept as recent verbatim history; `core/context/compaction.py` owns the
 rest of the arithmetic.
+
+`resume_interrupted` is the same opportunity continued after a crash: the
+summary request, the compaction record and the source it serves are already
+committed, so recovery resends that exact request at its next attempt ordinal
+under its original deadline, or adopts the candidate the crash had already
+saved, instead of opening a second compaction. `unfinished` is the read both
+sides share — recovery finds the position it must finish, and the trigger
+refuses to spend a position whose one attempt is still open.
 """
 
 import asyncio
 
-from ..context.compaction import (NOTE, adopted, check_summary, closed_range,
+from ..context.compaction import (NOTE, adopted, check_summary,
+                                  checked_compactions, closed_range,
                                   compaction_key, fits, input_budget,
                                   new_compaction, replacement_messages,
-                                  summary_input)
+                                  summary_input, summary_references)
+from ..conversation import RECORD_KEY
 from ..model import (build_request, failed_attempt, pending_attempt, run_attempt,
-                     succeeded_attempt)
+                     stopped_unknown_attempt, succeeded_attempt)
 from ..model.request import reestimate_budget
+from ..surface import snapshot
 from ...errors import ModelError, ServiceError
 from ...llm import estimate_input_tokens
 from ...records.closure import closed_step_ends
@@ -34,7 +45,7 @@ from ...util.ids import new_ref
 from ...util.json_copy import clone
 from ...util.time import expired, now
 from ..tool.dispatch import check_execution
-from .generation import started_at
+from .generation import next_attempt_number, resolve_secret, started_at
 from .tree_quota import commit_model_request
 from ..model.skill_text import outbound
 
@@ -44,6 +55,12 @@ COMPACT_ORIGINS = frozenset({
 })
 SUMMARY_ATTEMPTS = 2
 RETAIN_DIVISOR = 4
+# The two verdicts recovery reports back to its caller: the one opportunity
+# ended with an adopted block, or it ended without one — a refused candidate,
+# both attempts spent, or a replacement that still does not fit, which is the
+# same `context-budget` the round itself would have failed with.
+ADOPTED = "adopted"
+BUDGET = "context-budget"
 
 
 async def compact_before_dispatch(carrier, source, entry, record, frozen,
@@ -66,6 +83,11 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
     if not locally_over and not overflow:
         return frozen
     if budget is None or not _compressible(request):
+        return frozen
+    if unfinished(carrier, record):
+        # This position's one opportunity is already committed and still open:
+        # the crash left it to recovery, and this round must not open a second
+        # summary for the same input. The input lands as a budget failure.
         return frozen
     messages = history.original
     previous = history.compaction
@@ -103,7 +125,7 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
 
 def _can_continue(carrier, record) -> bool:
     """Preserve a saved stop, close cancellation and the original deadline."""
-    session = getattr(carrier, "session", carrier)
+    session = _session(carrier)
     if session.input_settled(record["requestId"]):
         return False
     if session._closing:
@@ -126,6 +148,11 @@ def _budget(entry, request):
     if window <= output:
         return None
     return input_budget(window, output, 0)
+
+
+def _session(carrier):
+    """The session owning one carrier; a session carrier owns itself."""
+    return getattr(carrier, "session", carrier)
 
 
 def _compressible(request) -> bool:
@@ -192,7 +219,8 @@ def _start(carrier, record, request_ref, request, span, summary_ref, summary,
     return True
 
 
-async def _sample(carrier, record, summary_ref, request, secret, recheck):
+async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
+                  first=1):
     """Sample one summary request within its two attempts; None when it fails.
 
     The summary keeps the original deadline and never resets the main
@@ -200,13 +228,16 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck):
     summary that returns but fails the candidate check is not retried at all,
     so no repair round is ever added. Each dispatch has its own attempt number;
     pending and terminal updates retain that identity and observed spend.
+    `first` is the ordinal this call starts at: a round starts at 1, and
+    recovery continues at the next number of the same committed request, so the
+    two-attempt ceiling covers both directions and no third send exists.
     Every attempt rechecks the frozen History's read right after its last
     host callback and before the send (design-f12 B4, the round's
     dispatch-window mechanism): a callback that revoked a source's read right
     fails through the existing ServiceError mapping (deny → failed,
     unknown → blocked) with zero provider calls and no attempt record.
     """
-    for number in range(1, SUMMARY_ATTEMPTS + 1):
+    for number in range(first, SUMMARY_ATTEMPTS + 1):
         if not _can_continue(carrier, record):
             return None
         if number > 1:
@@ -274,3 +305,198 @@ def _adopt(carrier, record, budget, frozen, span, messages, summary_ref, text,
     carrier.append(batch)
     carrier.apply_batch(batch)
     return replacement_ref, replacement
+
+
+def unfinished(carrier, record) -> list:
+    """Every compaction this input left committed but unfinished.
+
+    A compaction stays unfinished while its record carries no `replacement`,
+    its source request is still this input's latest answer request, and the
+    summary request it froze is on record. Two readers share this fact:
+    recovery resumes exactly that position after a crash, and the trigger
+    refuses to spend it again when the same input reaches a new round.
+    """
+    session = _session(carrier)
+    request_id = record.get("requestId")
+    if not isinstance(request_id, str):
+        return []
+    records = session.journal.records
+    found = []
+    for source, span in checked_compactions(records).items():
+        if "replacement" in span:
+            continue
+        request = records.get("request:" + source)
+        if not _owned_answer(request, request_id):
+            continue
+        if not request.get("compactionAttempted"):
+            continue
+        summary = records.get("request:" + span["summary"])
+        if (not isinstance(summary, dict) or summary.get("purpose") != "summary"
+                or summary.get("summaryFor") != source):
+            raise ServiceError("corrupt-session", 503)
+        if _superseded(records, source, request_id):
+            continue
+        found.append({"source": source, "sourceRequest": request,
+                      "summary": span["summary"], "summaryRequest": summary,
+                      "span": span})
+    return found
+
+
+async def resume_interrupted(carrier, record):
+    """Finish the compaction an interrupted input left in flight.
+
+    The committed facts already name the position: the same summary request,
+    the range it covers and the source it serves. Recovery adopts a candidate
+    the crash had saved; otherwise it resends that exact request at its next
+    attempt ordinal under the input's original deadline. A second summary
+    request and a second compaction record are never created. The resend and
+    the adoption keep the round's own checks: the same two-attempt ceiling,
+    the same dispatch-window recheck between the last host callback and the
+    send, the same candidate check, source recheck and budget test before the
+    commit — so a basis revoked or a deadline reached here costs no adoption.
+
+    Returns `ADOPTED` when a replacement was committed, `BUDGET` when the one
+    opportunity ended without one (refused candidate, both attempts spent, or
+    a replacement that still does not fit), and None when nothing was written
+    and the caller's own settlement keeps its verdict.
+    """
+    session = _session(carrier)
+    verdict = None
+    for found in unfinished(carrier, record):
+        outcome = await _finish(session, record, found)
+        if outcome == BUDGET:
+            verdict = BUDGET
+        elif outcome == ADOPTED and verdict is None:
+            verdict = ADOPTED
+    return verdict
+
+
+async def _finish(session, record, found):
+    """Resume one unfinished compaction, then adopt its block or end it."""
+    if (expired(record.get("deadlineAt"))
+            or session.stopped_terminal(record) is not None):
+        return None
+    source_ref, source = found["source"], found["sourceRequest"]
+    summary_ref, span = found["summary"], found["span"]
+    carrier = _conversation_carrier(session, source)
+    prepared = session._history_context(_conversation_key(source))
+    references = summary_references(prepared.original, span["historyId"], span)
+    candidate = _saved_candidate(session.journal.records, summary_ref,
+                                 found["summaryRequest"])
+    if candidate is None:
+        _settle_abandoned(session, record, summary_ref)
+        number = next_attempt_number(session, summary_ref)
+        if number > SUMMARY_ATTEMPTS:
+            return BUDGET
+        carrier.check("execute")
+        candidate = await _sample(carrier, record, summary_ref,
+                                  found["summaryRequest"],
+                                  resolve_secret(carrier.provider, carrier),
+                                  prepared.recheck, first=number)
+        if candidate is None:
+            return BUDGET
+    verdict = check_summary(candidate, references)
+    if not verdict["accepted"]:
+        return BUDGET
+    carrier.check("execute")
+    if not _can_continue(carrier, record):
+        return None
+    prepared.recheck()
+    replacement, _ = _adopt(carrier, record, _frozen_budget(source),
+                            (source_ref, source), span, prepared.original,
+                            summary_ref, verdict["text"], span.get("previous"))
+    return ADOPTED if replacement != source_ref else BUDGET
+
+
+def _owned_answer(request, request_id) -> bool:
+    """Whether one committed request is this input's conversation answer."""
+    if not isinstance(request, dict) or request.get("purpose") != "answer":
+        return False
+    owner = request.get("owner")
+    return isinstance(owner, dict) and owner.get("submissionId") == request_id
+
+
+def _superseded(records, source, request_id) -> bool:
+    """Whether a later answer request for the same input replaced the source.
+
+    Journal records keep first-insertion order, which is commit order, so the
+    source is current exactly while no answer request of that input follows it.
+    """
+    seen = False
+    for key, value in records.items():
+        if key == "request:" + source:
+            seen = True
+        elif (seen and key.startswith("request:")
+                and _owned_answer(value, request_id)):
+            return True
+    return False
+
+
+def _conversation_key(source) -> str:
+    """The conversation one compaction's source request answered in."""
+    owner = source.get("owner")
+    key = owner.get("conversationKey") if isinstance(owner, dict) else None
+    if not isinstance(key, str) or not key:
+        raise ServiceError("corrupt-session", 503)
+    return key
+
+
+def _conversation_carrier(session, source):
+    """The carrier owning the conversation this summary was frozen in.
+
+    The resend needs that conversation's provider and authorization surface: an
+    investigation or delegation configuration may use another model binding
+    than the session's own channel.
+    """
+    key = _conversation_key(source)
+    if key == RECORD_KEY:
+        return session
+    carrier = session._investigations.get(key) or session._children.get(key)
+    if carrier is None:
+        raise ServiceError("corrupt-session", 503)
+    return carrier
+
+
+def _saved_candidate(records, summary_ref, summary):
+    """The candidate one interrupted summary already saved, if its send ended.
+
+    The succeeded attempt keeps the whole answer, including a tool call the
+    candidate check must still see; a request result written beside it lacks
+    only that field, so it stands in when no attempt record survived.
+    """
+    for attempt in reversed(snapshot.attempts(records).get(summary_ref, ())):
+        if attempt.get("status") == "succeeded":
+            return attempt
+    result = summary.get("result")
+    return result if isinstance(result, dict) else None
+
+
+def _settle_abandoned(session, record, summary_ref) -> None:
+    """Record the outcome the crash lost for the attempt it left pending.
+
+    The dispatch died with the process, so its terminal never arrived: the
+    record keeps its number, start, observed usage and confirmations and only
+    becomes `stop-unknown`. Settling it first is what makes the resumed send
+    the next ordinal instead of a second send under the same identity.
+    """
+    attempts = snapshot.attempts(session.journal.records).get(summary_ref, ())
+    for attempt in attempts:
+        if attempt.get("status") == "pending":
+            session.record_attempt(record["requestId"], summary_ref,
+                                   stopped_unknown_attempt(attempt))
+
+
+def _frozen_budget(source):
+    """The source request's own input budget, as frozen with that request.
+
+    A crash outlives the binding it ran under, so the replacement is measured
+    against the window and output reservation the source itself carries rather
+    than whatever the reopened deployment now declares.
+    """
+    limits = source.get("contextBudget")
+    window = limits.get("contextTokens") if isinstance(limits, dict) else None
+    budget = (None if window is None
+              else _budget({"contextTokens": window}, source))
+    if budget is None:
+        raise ServiceError("corrupt-session", 503)
+    return budget

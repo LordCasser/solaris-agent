@@ -805,7 +805,9 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                     if not change["id"].startswith(("current", "node:", "branch:"))]
         self.assertEqual(business, [{"id": attempt_key, "value": attempt}])
         frozen = copy.deepcopy(records)
-        cold_protocol = ScriptedProtocol([tool_result(("end", '{"answer":"resumed"}'))])
+        # 恢复先续做同一 summary 请求的第 2 次 attempt(D9 后半),再继续检查点。
+        cold_protocol = ScriptedProtocol([SHORT_SUMMARY,
+                                          tool_result(("end", '{"answer":"resumed"}'))])
         restored, cold_executed = self._investigation_session(
             cold_protocol, "workflow", session_id=session.session_id)
         self.assertEqual(restored.journal.records, frozen)
@@ -814,15 +816,23 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         resumed = await restored.submit(request_id="r1", content="ignored on replay")
         self.assertEqual(await resumed.wait(),
                          {"status": "completed", "output": {"answer": "resumed"}})
-        self.assertEqual(len(cold_protocol.requests), 1)
+        self.assertEqual(len(cold_protocol.requests), 2)
         self.assertEqual(cold_executed, [])
         self.assertEqual(len(executed), 3)
         self.assertEqual(restored.journal.records["input:r1"]["acceptedAt"],
                          frozen["input:r1"]["acceptedAt"])
         self.assertEqual(restored.journal.records["workflow"]["state"], checkpoint["state"])
+        revised = {"request:" + span["summary"]}
         for key, value in frozen.items():
-            if key.startswith(("message:", "request:", "call:", "attempt:", "compaction:")):
+            if key.startswith("compaction:") or key in revised:
+                # 续做只修订这两条事实:摘要请求得到其结果,压缩记录得到采用。
+                continue
+            if key.startswith(("message:", "request:", "call:", "attempt:")):
                 self.assertEqual(restored.journal.records[key], value)
+        adopted = restored.journal.records["compaction:" + span["source"]]
+        self.assertEqual(adopted["replacement"] is not None, True)
+        self.assertEqual(restored.journal.records[f"attempt:{span['summary']}:2"]
+                         ["status"], "succeeded")
 
     async def test_cold_open_keeps_original_tool_messages_after_compaction(self):
         executed = []
