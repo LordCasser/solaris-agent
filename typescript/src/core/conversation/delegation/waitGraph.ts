@@ -9,7 +9,7 @@ import { ServiceError } from '../../../errors/serviceError.js';
 import { expired, millisecondsUntil } from '../../../util/time.js';
 import type { Caller, ConversationEntry, DelegationState } from './state.js';
 import { callRecord, childrenOf, conversations, suspendedCall } from './state.js';
-import { consume } from './message.js';
+import { completionError, completionGate, consume, unjudgedPending } from './message.js';
 
 /** Wake every registered waiter; each re-checks the committed facts. */
 export function notify(state: DelegationState): void {
@@ -57,11 +57,27 @@ export async function joinChildren(state: DelegationState, caller: Caller, inter
     A message accepted before the commit is consumed first and the caller
     keeps looping: the next model round, not the completion, judges it.
     Children join before the commit, and a message arriving during the join
-    restarts the round the same way. */
+    restarts the round the same way.
+
+    The completion gate has three outcomes over the messages this turn still
+    holds. `consumable` defers the candidate so the next boundary claims it.
+    A decided refusal fails this turn with `conversation-forbidden`, and an
+    unavailable decision is the existing `authorization-unavailable`
+    checkpoint: neither may be discarded by a success. A message accepted
+    during the gate's own host callbacks was not judged by it, so the
+    candidate defers instead of bypassing that entry. */
 export async function readyToFinish(state: DelegationState, caller: Caller, interrupted?: () => boolean): Promise<boolean> {
   if (consume(state, caller)) return false;
   if (!(await joinChildren(state, caller, interrupted))) return false;
-  return !consume(state, caller);
+  const gate = completionGate(state, caller);
+  if (gate.consumable.length > 0) {
+    consume(state, caller);
+    return false;
+  }
+  if (unjudgedPending(state, caller, gate).length > 0) return false;
+  const error = completionError(gate, caller.conversationId);
+  if (error !== undefined) throw error;
+  return true;
 }
 
 /** Current dependency edges: parent joins plus admitted blocking waits. */

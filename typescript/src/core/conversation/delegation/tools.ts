@@ -12,13 +12,15 @@ import type { Caller, DelegationState } from './state.js';
 import { createChild } from './child.js';
 import { runObserve } from './observe.js';
 import { runCancel } from './cancel.js';
-import { runMessage } from './message.js';
+import { isAskReceipt, runMessage } from './message.js';
 
 /** What one coordination handler hands back to the tool batch. */
 export type CoordinationOutcome = {
   value: unknown;
   prepared: unknown;
   staged: Change[];
+  /** The material a successful result actually read, when the handler resolved it. */
+  sources?: readonly string[];
   /** Runs once the receipt batch is durable (the child drive start). */
   start?: () => void;
 };
@@ -46,6 +48,7 @@ export async function runCoordination(state: DelegationState, caller: Caller, en
     // A send stages its inbox fact: it commits with the accepted receipt.
     const staged: Change[] = [];
     const value = await runMessage(state, caller, entry, prepared, staged);
+    if (isAskReceipt(value)) return { value: value.value, prepared, staged, sources: value.sources };
     return { value, prepared, staged };
   } finally {
     release();

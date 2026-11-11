@@ -3,6 +3,7 @@ import { ServiceError } from '../../errors/serviceError.js';
 import { newRef } from '../../util/ids.js';
 import type { ModelResult } from '../../llm/types.js';
 import { isJsonObject } from '../../util/json.js';
+import { callSources } from '../../records/readSources.js';
 import type { Change } from '../../storage/journal.js';
 import type { ConversationMessage, ToolCallEntry } from '../conversation/conversation.js';
 import { messageChange } from '../conversation/conversation.js';
@@ -34,6 +35,8 @@ export type CallRecord = {
   dispatchStarted?: boolean;
   evidence?: CallEvidence;
   error?: { code: string; message?: string; details?: Record<string, unknown> };
+  /** Material sources in effect at dispatch; absent only on records older than this field. */
+  sources?: readonly string[];
   turnId: string;
   requestId: string;
 };
@@ -74,6 +77,9 @@ export function parseCall(callRef: string, value: unknown): CallRecord {
   if (typeof value.status !== 'string' || !CALL_STATUSES.includes(value.status)) throw corrupt();
   if (value.dispatchStarted !== undefined && typeof value.dispatchStarted !== 'boolean') throw corrupt();
   if (typeof value.turnId !== 'string' || typeof value.requestId !== 'string') throw corrupt();
+  // A record older than the field keeps its original meaning; a present one
+  // must be the exact frozen set.
+  callSources(value);
   return value as CallRecord;
 }
 

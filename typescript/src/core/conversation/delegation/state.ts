@@ -108,6 +108,10 @@ export type DelegationPort = ObservationPort & {
   readContext(conversationKey: string, throughIndex?: number): ContextHistory;
   check(action: 'read' | 'execute'): void;
   toolDecision(action: 'execute' | 'read', tool: ToolAccess, sources: readonly string[]): boolean | null;
+  /** The host's current read decision for one bare material source set. */
+  sourceDecision(sources: readonly string[]): boolean | null;
+  /** The physical records as of one committed seq; out of range is damage. */
+  readRecords(untilCommit: number): ReadonlyMap<string, unknown>;
   secretFor(provider: Provider): string;
   signalFor(requestId: string): AbortSignal;
   deadlineFor(requestId: string): string | undefined;
@@ -127,7 +131,13 @@ export type DelegationPort = ObservationPort & {
   outbound(request: FrozenRequest): FrozenRequest;
 };
 
-/** One accepted internal message; `messageId` is the sending callRef. */
+/** One accepted internal message; `messageId` is the sending callRef.
+
+    `sources` is the material closure the message froze at admission: the
+    sender's committed tool receipts, the internal material it had consumed
+    and the `skill:` sources its input selected. A receiver without current
+    read of that set may not consume it, and every later ask/send keeps
+    passing the same set instead of washing it. */
 export type InboxRecord = {
   messageId: string;
   senderConversationId: string;
@@ -135,6 +145,7 @@ export type InboxRecord = {
   targetTurn: string;
   content: string;
   delivery: 'pending' | 'consumed' | 'discarded';
+  sources: readonly string[];
 };
 
 export function childKey(parentTurnId: string, delegationKey: string): string {

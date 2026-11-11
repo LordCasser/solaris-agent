@@ -532,6 +532,8 @@ export class Session {
       readContext: (key, throughIndex) => readContext(session, captureHistory(session), key, throughIndex),
       check: action => this.check(action),
       toolDecision: (action, tool, sources) => this.toolDecision(action, tool, sources),
+      sourceDecision: sources => this.sourceDecision(sources),
+      readRecords: untilCommit => this.readRecords(untilCommit),
       secretFor: provider => this.secretFor(provider),
       signalFor: requestId => this.submissions.get(requestId)?.signal ?? new AbortController().signal,
       deadlineFor: requestId => this.deadlineOf(requestId),
@@ -683,6 +685,29 @@ export class Session {
       tool,
       sources,
     });
+  }
+
+  /** The host's current read decision for one bare material source set.
+
+      Delivery and consumption authorize the sources a message froze, not the
+      tool that produced them, so the access names no tool: a receiver need
+      not be able to execute the original producer. */
+  private sourceDecision(sources: readonly string[]): boolean | null {
+    return authorityDecision(this.authorize, {
+      action: 'read',
+      channel: this.channel.name,
+      sessionId: this.sessionId,
+      principal: this.principal,
+      sources: [...sources],
+    });
+  }
+
+  /** The physical records as of one committed seq, for a fixed material closure. */
+  private readRecords(untilCommit: number): ReadonlyMap<string, unknown> {
+    if (!Number.isSafeInteger(untilCommit) || untilCommit < 1 || untilCommit > this.journal.seq) {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    return this.journal.snapshot({ untilSeq: untilCommit });
   }
 
   /** Require an allowing decision for one tool action; denial and unknown differ. */

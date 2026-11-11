@@ -152,7 +152,18 @@ export type ConfigurationDeclaration = {
 };
 
 /** One named position a selector may address, with its host facts. */
-type Position = { model: string; outputCap?: number; tools?: readonly string[] };
+type Position = { model: string; outputCap?: number; tools?: ToolCeiling };
+
+/** Tool ceiling of a conversation that omitted `tools`.
+
+    The face it inherits is resolved by assembly, so the declaration-time
+    surface opens no `tools` option for that position and the assembly
+    rebuild provides it. */
+const DEFERRED = Symbol('deferred-tools');
+
+/** What one configuration position narrows: its own declared names, the
+    deferred omission, or nothing at all when the position has no user tools. */
+type ToolCeiling = readonly string[] | typeof DEFERRED;
 
 function invalid(): ServiceError {
   return new ServiceError('invalid-configuration');
@@ -192,14 +203,36 @@ function modelList(value: unknown, host: string): readonly string[] {
   return [...value];
 }
 
-/** Freeze a unique subset of one host name list, preserving its order. */
-function nameList(value: unknown, allowed: readonly string[]): readonly string[] {
+/** Freeze one name list: unique non-empty strings. */
+function names(value: unknown): readonly string[] {
   if (!Array.isArray(value) || new Set(value).size !== value.length) throw invalid();
-  const known = new Set(allowed);
   for (const name of value) {
-    if (typeof name !== 'string' || name === '' || !known.has(name)) throw invalid();
+    if (typeof name !== 'string' || name === '') throw invalid();
   }
   return [...value];
+}
+
+/** Freeze a unique subset of one host name list, preserving its order. */
+function nameList(value: unknown, allowed: readonly string[]): readonly string[] {
+  const frozen = names(value);
+  const known = new Set(allowed);
+  for (const name of frozen) {
+    if (!known.has(name)) throw invalid();
+  }
+  return frozen;
+}
+
+/** Names one public `tools` option opens, never beyond the tool face.
+
+    At declaration time the face is the conversation's own ceiling, so
+    opening a name outside it is a declaration error. After assembly the
+    face is what the conversation really has: the registry and the channel
+    ceiling have already narrowed the declaration, and the host's open list
+    keeps the names that face still holds. */
+function toolOption(declared: unknown, face: readonly string[], assembled: boolean): readonly string[] {
+  if (!assembled) return nameList(declared, face);
+  const allowed = new Set(face);
+  return names(declared).filter(name => allowed.has(name));
 }
 
 /** Project named presets to `{label}` only. Private text is dropped. */
@@ -221,8 +254,28 @@ function instructionOptions(value: unknown): InstructionOptions {
 }
 
 /** One position with its host model and optional host facts. */
-function position(model: string, sampling: Sampling, tools?: readonly string[]): Position {
+function position(model: string, sampling: Sampling, tools?: ToolCeiling): Position {
   return { model, ...(sampling.maxOutputTokens === undefined ? {} : { outputCap: sampling.maxOutputTokens }), ...(tools === undefined ? {} : { tools }) };
+}
+
+/** Names a public selector may narrow, or the deferred omission.
+
+    An omitted conversation declaration inherits a face that is not known
+    until assembly, so the declaration-time surface cannot project `tools` on
+    it. `undefined` means the position has no user tools at all. */
+function toolCeiling(tools: readonly string[] | undefined): ToolCeiling {
+  return tools === undefined ? DEFERRED : [...tools];
+}
+
+/** The tool ceiling one configuration position resolves to.
+
+    Without an effective map this is the declaration-time view: the
+    conversation's own ceiling, or the deferred omission. Assembly passes the
+    user tools it resolved for each selector, which replaces that ceiling
+    with the face the conversation really has. */
+function toolFace(effective: ReadonlyMap<string, readonly string[]> | undefined, selector: string, declared: readonly string[] | undefined): ToolCeiling {
+  if (effective === undefined) return toolCeiling(declared);
+  return effective.get(selector) ?? DEFERRED;
 }
 
 /** The host sampling positions a configuration selector may name.
@@ -230,33 +283,32 @@ function position(model: string, sampling: Sampling, tools?: readonly string[]):
     Generation uses `generate`, interactive uses `main`, and workflow/loop use
     each `execute.configurations` name. Declared delegation targets are
     `delegate:<name>`. Each position carries the host model, its sampling
-    output cap (when the host set one), and the ordinary-tool ceiling.
-    Generation has no tool ceiling, and neither has a conversation that
-    omitted `tools`: the face it inherits is not known until assembly, so
-    opening `tools` there is refused. */
-function positions(channel: Channel): Map<string, Position> {
+    output cap (when the host set one), and the tool ceiling `toolFace`
+    resolves. Generation has no user tools at all. */
+function positions(channel: Channel, effective?: ReadonlyMap<string, readonly string[]>): Map<string, Position> {
   const found = new Map<string, Position>();
   if (channel.kind === 'generation') {
     found.set('generate', position(channel.model, channel.sampling));
     return found;
   }
   if (channel.kind === 'interactive') {
-    found.set('main', position(channel.model, channel.sampling, channel.tools));
+    found.set('main', position(channel.model, channel.sampling, toolFace(effective, 'main', channel.tools)));
   } else {
     for (const [name, configuration] of Object.entries(channel.execute.configurations)) {
-      found.set(name, position(configuration.model, configuration.sampling, configuration.tools));
+      found.set(name, position(configuration.model, configuration.sampling, toolFace(effective, name, configuration.tools)));
     }
   }
   for (const [name, target] of Object.entries(channel.delegation?.targets ?? {})) {
-    found.set(`delegate:${name}`, position(target.model, target.sampling, target.tools));
+    const selector = `delegate:${name}`;
+    found.set(selector, position(target.model, target.sampling, toolFace(effective, selector, target.tools)));
   }
   return found;
 }
 
 /** Freeze the declared conversations block against this channel's positions. */
-function conversationSurface(channel: Channel, declared: unknown): { options: Record<string, ConversationOption>; values: Record<string, ConversationValue> } {
+function conversationSurface(channel: Channel, declared: unknown, effective?: ReadonlyMap<string, readonly string[]>): { options: Record<string, ConversationOption>; values: Record<string, ConversationValue> } {
   if (!isJsonObject(declared)) throw invalid();
-  const open = positions(channel);
+  const open = positions(channel, effective);
   for (const selector of Object.keys(declared)) {
     if (!open.has(selector)) throw invalid();
   }
@@ -277,9 +329,9 @@ function conversationSurface(channel: Channel, declared: unknown): { options: Re
       projected.maxOutputTokens = bounds(choice.maxOutputTokens, 1, place.outputCap);
       selected.maxOutputTokens = place.outputCap;
     }
-    if ('tools' in choice) {
+    if ('tools' in choice && place.tools !== DEFERRED) {
       if (place.tools === undefined) throw invalid();
-      projected.tools = nameList(choice.tools, place.tools);
+      projected.tools = toolOption(choice.tools, place.tools, effective !== undefined);
       selected.tools = [...place.tools];
     }
     if (Object.keys(projected).length > 0) {
@@ -385,6 +437,18 @@ export function captureInstructionPresets(declaration: unknown): InstructionPres
   return captured;
 }
 
+/** Keep the host's configuration declaration for the assembly rebuild.
+
+    The definition-time surface is a preview: it cannot resolve a
+    conversation that omitted `tools`, and it does not know the registry.
+    `createAgentServer` freezes the adopted channel's surface again from this
+    copy over the effective tool faces. A later edit of the host's object
+    therefore cannot replace an adopted declaration. */
+export function captureDeclaration(declaration: unknown): ConfigurationDeclaration | undefined {
+  if (declaration === undefined || declaration === null) return undefined;
+  return clone(declaration) as ConfigurationDeclaration;
+}
+
 /** Validate one public configuration surface and freeze its read snapshot.
 
     `undefined`/`null` means the channel opens nothing. A declaration is
@@ -392,14 +456,24 @@ export function captureInstructionPresets(declaration: unknown): InstructionPres
     knowledge keeps only ids, and every opened field's value is the host
     default captured from this channel. The returned value shares nothing with
     the caller's object. Shape, unknown fields, unknown selectors, and a range
-    that cannot contain the host default raise `invalid-configuration`. */
-export function freezeSurface(channel: Channel, declaration: unknown): ConfigurationSurface | undefined {
+    that cannot contain the host default raise `invalid-configuration`.
+
+    `effective` maps a conversation selector to the user tool names the
+    assembled conversation really has. `createAgentServer` passes it once
+    every binding is resolved, because a conversation that omitted `tools`
+    inherits a face only assembly knows, and an explicit list is narrowed by
+    the registry and the channel ceiling. Each `tools` option then stays
+    within that face and its host default becomes the face itself. Without
+    the map — the definition-time call — a position keeps its declared
+    ceiling, and a conversation that omitted `tools` keeps no `tools` option
+    until assembly. */
+export function freezeSurface(channel: Channel, declaration: unknown, effective?: ReadonlyMap<string, readonly string[]>): ConfigurationSurface | undefined {
   if (declaration === undefined || declaration === null) return undefined;
   if (!isJsonObject(declaration) || Object.keys(declaration).some(key => !SURFACE_FIELDS.includes(key))) throw invalid();
   const options: ConfigurationOptions = {};
   const values: ConfigurationValues = {};
   if ('conversations' in declaration) {
-    const section = conversationSurface(channel, declaration.conversations);
+    const section = conversationSurface(channel, declaration.conversations, effective);
     if (Object.keys(section.options).length > 0) {
       options.conversations = section.options;
       values.conversations = section.values;

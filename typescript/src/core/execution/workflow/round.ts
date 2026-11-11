@@ -55,7 +55,7 @@ function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Prom
     specs: carrier.modelTools, ordinary: carrier.binding.tools.map(definition => definition.name),
   });
   const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
-  attachSources(frozen.record, selection.record);
+  attachSources(frozen.record, selection.record, history.original);
   frozen.record.historySource = structuredClone(history.historySource);
   if (port.settled() || port.signal.aborted) return null;
   // The shared tree quota and this freeze are one synchronous commit. A

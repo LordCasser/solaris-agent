@@ -10,7 +10,10 @@
     refresh drops a departed name instead of refusing the refresh. The
     implementation hash stays on the declared names, so a different resolved
     face never moves it; an omitted declaration, an explicit `[]` and a named
-    list are three deployment statements, so the hash keeps them apart. */
+    list are three deployment statements, so the hash keeps them apart. A
+    public `tools` option is projected from the same face: a position that
+    declared its own names checks them here, and an omitted one defers the
+    option to assembly (see `configuration-tool-intersection.test.ts`). */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -448,18 +451,21 @@ test('a refresh drops departed names and enters new ones without moving the hash
   assert.ok(session.view().implementation?.compatible);
 });
 
-test('an omitted conversation cannot open the tools selector', () => {
-  const refused = (build: () => Channel): void => {
-    assert.throws(build, (error: unknown) => {
-      assert.ok(error instanceof ServiceError);
-      assert.equal(error.code, 'invalid-configuration');
-      return true;
-    });
-  };
-  refused(() => flowChannel({ main: {} }, { configuration: { conversations: { main: { tools: ['alpha'] } } } }));
-  refused(() => delegatingChannel({}, { configuration: { conversations: { 'delegate:helper': { tools: [] } } } }));
+test('an omitted conversation defers its tools selector to assembly', t => {
+  // 声明期看不到继承面:打开 `tools` 不再报错,只是此刻不投影该选项。
+  const deferred = flowChannel({ main: {} }, { configuration: { conversations: { main: { tools: ['alpha'] } } } });
+  assert.deepEqual(deferred.configuration?.options, {});
+  assert.deepEqual(deferred.configuration?.values, {});
+  const target = delegatingChannel({}, { configuration: { conversations: { 'delegate:helper': { tools: [] } } } });
+  assert.deepEqual(target.configuration?.options, {});
+  assert.deepEqual(target.configuration?.values, {});
   // 显式空名单的位置仍可打开:选择器只能收窄到无用户工具。
   const open = flowChannel({ main: { tools: [] } }, { configuration: { conversations: { main: { tools: [] } } } });
   assert.deepEqual(open.configuration?.options.conversations?.main?.tools, []);
   assert.deepEqual(open.configuration?.values.conversations?.main?.tools, []);
+  // 装配后省略位置才得到该面:选项只留声明过的名字,默认就是整个面。
+  const server = assemble(t, deferred, new ScriptedProtocol([]), { tools: ['alpha', 'beta'].map(tool) });
+  const view = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL }).configuration();
+  assert.deepEqual(view.options.conversations?.main?.tools, ['alpha']);
+  assert.deepEqual(view.values.conversations?.main?.tools, ['alpha', 'beta']);
 });

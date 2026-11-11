@@ -106,7 +106,7 @@ function freeze(context: TurnContext, signal: AbortSignal, tools: readonly Model
     specs: tools.length > 0 ? tools : undefined, ordinary: context.channel.tools,
   });
   const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
-  attachSources(frozen.record, context.selection.record);
+  attachSources(frozen.record, context.selection.record, history.original);
   frozen.record.historySource = structuredClone(history.historySource);
   if (context.settled() || signal.aborted) return null;
   if (context.persistRequest(frozen.ref, frozen.record) === false) return null;

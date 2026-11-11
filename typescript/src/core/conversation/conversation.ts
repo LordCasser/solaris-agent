@@ -41,6 +41,8 @@ export type ConversationMessage = {
   callRef?: string;
   name?: string;
   isError?: boolean;
+  /** Material sources one consumed internal message relayed; never wire input. */
+  sources?: readonly string[];
 };
 
 export type ConversationRecord = { conversationId: string; kind: 'interactive'; createdAt: string };
@@ -88,6 +90,17 @@ function parseToolCalls(value: unknown): ToolCallEntry[] {
   });
 }
 
+/** Validate one relayed source list: non-empty unique strings, in saved order. */
+function validateSources(value: unknown): void {
+  if (!Array.isArray(value)) throw corrupt();
+  const sources: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item === '') throw corrupt();
+    if (sources.includes(item)) throw corrupt();
+    sources.push(item);
+  }
+}
+
 /** Parse one persisted message; the record id is checked by the caller. */
 export function parseMessage(value: unknown): ConversationMessage {
   if (!isJsonObject(value)) throw corrupt();
@@ -101,6 +114,7 @@ export function parseMessage(value: unknown): ConversationMessage {
   if (value.callRef !== undefined && typeof value.callRef !== 'string') throw corrupt();
   if (value.name !== undefined && typeof value.name !== 'string') throw corrupt();
   if (value.isError !== undefined && typeof value.isError !== 'boolean') throw corrupt();
+  if (value.sources !== undefined) validateSources(value.sources);
   return value as ConversationMessage;
 }
 

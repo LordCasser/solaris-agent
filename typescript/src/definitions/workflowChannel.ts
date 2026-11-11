@@ -4,7 +4,7 @@ import { ServiceError } from '../errors/serviceError.js';
 import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits, readSampling } from './configOptions.js';
 import type { Limits, Sampling } from './configOptions.js';
-import { captureInstructionPresets, freezeSurface, keepKnowledge } from './configuration.js';
+import { captureDeclaration, captureInstructionPresets, freezeSurface, keepKnowledge } from './configuration.js';
 import type { ConfigurationDeclaration, ConfigurationSurface, InstructionPresetTable } from './configuration.js';
 import { parseDelegation } from './delegation.js';
 import type { Delegation, DelegationInput } from './delegation.js';
@@ -86,6 +86,8 @@ export type WorkflowChannel = {
   delegation?: Delegation;
   /** The frozen public configuration surface; absent opens nothing. */
   configuration?: ConfigurationSurface;
+  /** The host declaration assembly freezes the surface from again over its tool faces. */
+  configurationDeclaration?: ConfigurationDeclaration;
   /** Private preset text by selector; never part of the public snapshot. */
   instructionPresets?: InstructionPresetTable;
   /** Host skill directory captured at declaration. Absent means no knowledge declaration. */
@@ -218,6 +220,8 @@ export function defineWorkflowChannel(input: WorkflowChannelInput): WorkflowChan
   if (raw.delegation !== undefined) channel.delegation = parseDelegation(raw.delegation);
   const configuration = freezeSurface(channel, raw.configuration);
   if (configuration !== undefined) channel.configuration = configuration;
+  const declaration = captureDeclaration(raw.configuration);
+  if (declaration !== undefined) channel.configurationDeclaration = declaration;
   const presets = captureInstructionPresets(raw.configuration);
   if (Object.keys(presets).length > 0) channel.instructionPresets = presets;
   keepKnowledge(channel, raw.configuration);

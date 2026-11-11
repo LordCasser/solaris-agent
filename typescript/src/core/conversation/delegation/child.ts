@@ -365,7 +365,7 @@ async function runRound(state: DelegationState, child: Child): Promise<boolean> 
     ordinary: child.userTools,
   });
   const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
-  attachSources(frozen.record, selection.record);
+  attachSources(frozen.record, selection.record, history.original);
   child.qualify();
   frozen.record.historySource = structuredClone(history.historySource);
   if (!state.port.commitModel(child.record.requestId, [{ id: `request:${frozen.ref}`, value: frozen.record }])) return false;

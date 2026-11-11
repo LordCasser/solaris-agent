@@ -58,10 +58,12 @@ journal 键 `binding`,快照形状 `{boundHash, availableHash, boundAt}`(三者�
 
 内部纯函数 `toolSources(records, name)` 先验证整个对象、所有合法工具名及唯一非空来源字符串，再返回所查数组的副本。未声明返回 `undefined`，已声明空来源返回 `[]`；整个字段缺失为 `authorization-unavailable` 503，坏 session、null 或坏字段为 `corrupt-session` 503。它无 I/O、不依赖 Session/core/definitions、不回退当前注册表；本增量不接授权 consumer，也不代表公开 F11 facts 已交付，usage 与无 preview activity 不依赖此字段。
 
+同一文件另提供 **call 记录来源**(`callSources(call)`)：call 记录的可选 `sources` 是派发时冻结的材料集合，缺失表示该记录写于字段出现之前（由调用方回退到 `toolSources` 声明），存在时必须是非空且不重复的字符串数组，其余一律 `corrupt-session` 503。它同样无 I/O、不读当前注册表。
+
 ## 文件
 
 - `binding.ts`:实现绑定记录(close-contract-gaps C)的 journal 键(`BINDING_KEY`)、形状(`BindingRecord`)、构造点 `bindingRecord(availableHash, at)` 与回放校验 `checkedBinding`(偏差 corrupt-session 503)。不计算哈希。
-- `readSources.ts`:原初始化来源快照的完整校验与单工具来源副本读取，区分旧记录缺失、损坏、未声明和已声明空来源。
+- `readSources.ts`:原初始化来源快照的完整校验与单工具来源副本读取(`toolSources`)，以及 call 记录可选冻结集合的校验与副本(`callSources`)；区分旧记录缺失、损坏、未声明和已声明空来源。
 
 - `attempt.ts`:attempt 的 journal 键身份——`ATTEMPT_PREFIX`、`AttemptKey`/`IdentifiedAttempt` 类型、唯一构造点 `attemptKey(requestRef, number)`、不抛错的 `parseAttemptKey(id)`(最后一个 `:` 分离;旧无后缀键的序数为 null),以及 usage/activity 共用的混键裁决 `uniqueAttemptForms`(新键优先、被取代的 pending 不计、终态分歧 corrupt-session)。不校验记录字段。
 - `closure.ts`:固定快照的 answer step 闭合前缀解释。`ClosureMessage` 只声明所需物理消息字段;`closedStepEnds` 按 records 首插序关联逐 turn 的 answer 请求族与 assistant,复用 attempt 身份裁决并严格按 turn/callRef 配对工具,返回不越过开放决策的物理结束位置。不依赖 core、不持状态、不做 I/O。

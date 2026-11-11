@@ -174,5 +174,5 @@ function undispatchedTail(state: DelegationState, caller: Caller, suspended: str
 function openBase(records: ReadonlyMap<string, unknown>, call: ToolCallEntry, caller: { requestId: string }): Record<string, unknown> {
   const record = records.get(`call:${call.callRef}`);
   const known = record !== undefined && typeof record === 'object' ? record as Record<string, unknown> : {};
-  return { callRef: call.callRef, name: call.name, rawArguments: call.arguments, prepared: known.prepared ?? null, ...(known.dispatchStarted === false || known.dispatchStarted === true ? { dispatchStarted: known.dispatchStarted } : {}), turnId: known.turnId ?? '', requestId: caller.requestId };
+  return { callRef: call.callRef, name: call.name, rawArguments: call.arguments, prepared: known.prepared ?? null, ...(known.dispatchStarted === false || known.dispatchStarted === true ? { dispatchStarted: known.dispatchStarted } : {}), ...(Array.isArray(known.sources) ? { sources: known.sources } : {}), turnId: known.turnId ?? '', requestId: caller.requestId };
 }

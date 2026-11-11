@@ -30,7 +30,7 @@ branch/head 与 rewind 索引在 [records/timeline.ts](../../records/timeline.ts
 
 ## 文件
 
-- `conversation.ts`:`ConversationMessage`(含内部可选 `ContentBlock[]` blocks/responseRef 与 `ToolCallEntry`/tool 回执字段，引用正文验证由 storage 拥有)/`ConversationRecord` 形状、`CONVERSATION_ID`/`PREFIX_INDEX`、`conversationInit`(初始化批次:conversation + 私有前缀)、`messageChange(scope?)`、`isPrefix`、`parseMessage`/`loadMessages`(形状、位置连续与 call/回执配对校验)、`checkPairing`。
+- `conversation.ts`:`ConversationMessage`(含内部可选 `ContentBlock[]` blocks/responseRef、`ToolCallEntry`/tool 回执字段，以及已消费内部消息的转述来源 `sources`（非空唯一字符串，进日志不进 wire）；引用正文验证由 storage 拥有)/`ConversationRecord` 形状、`CONVERSATION_ID`/`PREFIX_INDEX`、`conversationInit`(初始化批次:conversation + 私有前缀)、`messageChange(scope?)`、`isPrefix`、`parseMessage`/`loadMessages`(形状、位置连续与 call/回执配对校验)、`checkPairing`。
 - `turn.ts`:`TurnRecord`/`TurnStatus`/`TurnOutcome` 形状（completed 的内部可选 response 只交接实际 ref 与 blocks）、`open`(是否占用 turn 槽)、`turnChange`、纯 `terminalTurn`（仅 completed 保存可选 ref，不复制 blocks）、`parseTurn`/`loadTurns`。
 - `inbox.ts`:`TargetKind`/`Delivery`、同步 `deliver` 定位/既有授权/staging 与 target wakeup 决定、纯 `claim` 消费修订和消息组批;不写 Journal、不持状态。
 - `delegation/`:受监督父子对话——[子模块 README](delegation/README.md) 逐文件说明创建、观察/等待、ask/send、取消、等待图与恢复。

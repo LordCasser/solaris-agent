@@ -103,10 +103,54 @@ export function selectedTools(record: unknown, selector: string | null): readonl
   return toolNames(choice.tools);
 }
 
-/** Copy one input's selected skill sources onto its request; empty stays omitted. */
-export function attachSources(request: FrozenRequest, record: unknown): void {
-  const sources = skillSources(record);
-  if (sources !== undefined) request.sources = sources;
+/** Copy one input's selected skill sources onto its request; empty stays omitted.
+
+    Relayed sources travel with the internal messages this history consumed:
+    they keep a later request checking the material that message carried, as a
+    reference, never as an authorization the message granted. */
+export function attachSources(request: FrozenRequest, record: unknown, messages: readonly SourceMessage[] = []): void {
+  const sources = uniqueSources([...(skillSources(record) ?? []), ...relayedSources(messages)]);
+  if (sources.length > 0) request.sources = sources;
+}
+
+/** The one field relayed material needs from a stored history message. */
+export type SourceMessage = { readonly role: string; readonly sources?: unknown };
+
+/** Validate and copy one frozen source list; absent means none. */
+export function checkedSources(value: unknown): readonly string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw corrupt();
+  const sources: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item === '') throw corrupt();
+    if (sources.includes(item)) throw corrupt();
+    sources.push(item);
+  }
+  return sources;
+}
+
+/** Deduplicate one source list, keeping the first occurrence order. */
+export function uniqueSources(sources: readonly string[]): readonly string[] {
+  const found: string[] = [];
+  for (const source of sources) {
+    if (!found.includes(source)) found.push(source);
+  }
+  return found;
+}
+
+/** Material sources of the internal messages one history already adopted.
+
+    Only a consumed internal message carries `sources`; an ordinary user input
+    never does. The copy travels with the text so the next send keeps checking
+    the material that message relayed. */
+export function relayedSources(messages: readonly SourceMessage[] | undefined): readonly string[] {
+  if (messages === undefined) return [];
+  const found: string[] = [];
+  for (const message of messages) {
+    if (message.role !== 'user') continue;
+    found.push(...checkedSources(message.sources));
+  }
+  return uniqueSources(found);
 }
 
 /** Return the binding, messages and specs this input already selected.

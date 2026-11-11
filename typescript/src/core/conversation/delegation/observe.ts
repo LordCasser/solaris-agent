@@ -13,7 +13,7 @@ import type { Caller, ConversationEntry, DelegationState } from './state.js';
 import { childrenOf, requireSameTree, summary, suspendedCall } from './state.js';
 import { admitCall, closeInterruptedBatch, completeCall } from './receipts.js';
 import { deadlockTarget, watch } from './waitGraph.js';
-import { consume, pendingFor } from './message.js';
+import { completionGate, consume } from './message.js';
 
 export const MAX_TARGETS = 100;
 
@@ -34,7 +34,9 @@ export function resolveTargets(state: DelegationState, caller: Caller, prepared:
 export async function runObserve(state: DelegationState, caller: Caller, entry: ToolCallEntry, prepared: Record<string, unknown>): Promise<Record<string, unknown>> {
   const targets = resolveTargets(state, caller, prepared);
   if (prepared.wait !== true) return { items: targets.map(target => summary(target)), reason: 'snapshot' };
-  if (pendingFor(state, caller).length > 0) return { items: targets.map(target => summary(target)), reason: 'message' };
+  // Only material the receiver may still read counts as mail: a message whose
+  // frozen sources are refused or undecided is not one this turn can claim.
+  if (completionGate(state, caller).consumable.length > 0) return { items: targets.map(target => summary(target)), reason: 'message' };
   if (targets.length === 0 || targets.some(target => target.status !== 'working')) {
     return { items: targets.map(target => summary(target)), reason: 'completed' };
   }

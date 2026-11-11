@@ -11,6 +11,8 @@ import type { Delegation, DelegationBinding } from '../definitions/delegation.js
 import { splitModel, validateProvider } from '../definitions/provider.js';
 import type { ToolDefinition } from '../definitions/tool.js';
 import { convertFace, McpToolSource } from '../definitions/mcpTool.js';
+import { freezeSurface } from '../definitions/configuration.js';
+import type { ConfigurationSurface } from '../definitions/configuration.js';
 import { connect as connectMcp } from '../core/tool/mcp.js';
 import type { McpConnection } from '../core/tool/mcp.js';
 import type { SessionView } from '../core/surface/views.js';
@@ -165,6 +167,59 @@ function refreshedBinding(binding: Binding, registry: ReadonlyMap<string, ToolDe
     delegation,
     availableHash: availableHashOf(binding.channel, binding.provider, binding.model, configurations, delegation, ceiling),
   };
+}
+
+/** The user tool names each configuration selector of one channel really has.
+
+    `main` is an interactive channel's declared tools narrowed by the
+    registry, each workflow or loop configuration is its binding's face, and
+    `delegate:<target>` is the target binding's face. Generation opens no
+    tool selector. */
+function effectiveFaces(channel: Channel, registry: ReadonlyMap<string, ToolDefinition>, configurations: ReadonlyMap<string, WorkflowBinding>, delegation: DelegationBinding | undefined): Map<string, readonly string[]> {
+  const faces = new Map<string, readonly string[]>();
+  if (channel.kind === 'interactive') faces.set('main', channel.tools.filter(name => registry.has(name)));
+  for (const [name, binding] of configurations) faces.set(name, binding.tools.map(face => face.name));
+  for (const [name, binding] of delegation?.targets ?? []) faces.set(`delegate:${name}`, binding.tools.map(face => face.name));
+  return faces;
+}
+
+/** Re-freeze each adopted channel's public surface over its tool faces.
+
+    The definition-time surface cannot open `tools` on a conversation that
+    omitted them, and elsewhere it only knows the declared ceiling. Once a
+    binding set is resolved, a channel's public surface is built again: a
+    `tools` option stays within the effective face and its host default
+    becomes that face itself. Only the adopted copy is meant to change — the
+    host's declaration, its defaults and the implementation hash (which
+    hashes declared names) keep what the deployment declared.
+
+    This only computes the surfaces, so a caller that is replacing a whole
+    binding set (an MCP refresh) can validate everything before anything is
+    adopted. `adoptSurfaces` installs the result. */
+function rebuiltSurfaces(bindings: ReadonlyMap<string, Binding>, registry: ReadonlyMap<string, ToolDefinition>): Map<string, ConfigurationSurface> {
+  const surfaces = new Map<string, ConfigurationSurface>();
+  for (const [name, binding] of bindings) {
+    const channel = binding.channel;
+    const declaration = 'configurationDeclaration' in channel ? channel.configurationDeclaration : undefined;
+    if (declaration === undefined) continue;
+    const surface = freezeSurface(channel, declaration, effectiveFaces(channel, registry, binding.configurations, binding.delegation));
+    if (surface !== undefined) surfaces.set(name, surface);
+  }
+  return surfaces;
+}
+
+/** Install rebuilt public surfaces on the channels these bindings hold.
+
+    Sessions born afterwards freeze the new surface into their own record;
+    an existing session keeps the snapshot it created with, so a refresh
+    never rewrites an admitted selection. This shares the atomic segment of
+    the caller's binding swap and must not be split across an await. */
+function adoptSurfaces(bindings: ReadonlyMap<string, Binding>, surfaces: ReadonlyMap<string, ConfigurationSurface>): void {
+  for (const [name, surface] of surfaces) {
+    const binding = bindings.get(name);
+    if (binding === undefined || binding.channel.kind === 'generation') continue;
+    binding.channel.configuration = surface;
+  }
 }
 
 /** Convert each already-connected MCP source. Assembly does not connect.
@@ -625,7 +680,11 @@ export class AgentServer {
       delegation target re-resolves against the new registry — an explicit
       declaration intersects it, an omitted one inherits it, and a name the
       source no longer lists drops out instead of refusing the refresh.
-      The candidate registry and bindings validate before anything is swapped.
+      Each adopted channel's public configuration surface is rebuilt over the
+      refreshed faces in that same commit, so a session created afterwards
+      opens exactly the tools the channel now has; a session created earlier
+      keeps the surface snapshot it froze. The candidate registry, bindings
+      and surfaces validate before anything is swapped.
       A failure keeps the old face, closes the new connection and throws.
       The previous connection closes only after the swap, and only after
       `drain` reports that its in-flight `callTool` calls have finished, so
@@ -641,6 +700,7 @@ export class AgentServer {
     let face: readonly ToolDefinition[];
     let registry: ReadonlyMap<string, ToolDefinition>;
     let bindings: Map<string, Binding>;
+    let surfaces: Map<string, ConfigurationSurface>;
     try {
       face = convertFace(connection, source);
       const candidate = [...this.localTools];
@@ -648,12 +708,14 @@ export class AgentServer {
       registry = buildRegistry(candidate);
       bindings = new Map<string, Binding>();
       for (const [name, binding] of this.bindings) bindings.set(name, refreshedBinding(binding, registry));
+      surfaces = rebuiltSurfaces(bindings, registry);
     } catch (error) {
       await connection.close();
       throw error;
     }
     this.registry = registry;
     for (const [name, binding] of bindings) this.bindings.set(name, binding);
+    adoptSurfaces(bindings, surfaces);
     this.mcp.set(source, { connection, face });
     source.store(connection);
     this.refreshSessions();
@@ -824,11 +886,15 @@ function adoptDelegation(delegation: Delegation): Delegation {
 
 /** Copy one channel declaration. Callbacks stay the host's functions.
  *
- * The frozen configuration surface travels as its own copy: a later mutation
- * of the host's declaration must not retarget an assembled channel. */
+ * The frozen configuration surface and the declaration assembly rebuilds it
+ * from travel as their own copies: a later mutation of the host's
+ * declaration must not retarget an assembled channel. */
 function adoptChannel(channel: Channel): Channel {
   const adopted = adoptDeclaration(channel);
   if (channel.configuration !== undefined) adopted.configuration = clone(channel.configuration);
+  if (adopted.kind !== 'generation' && channel.kind !== 'generation' && channel.configurationDeclaration !== undefined) {
+    adopted.configurationDeclaration = clone(channel.configurationDeclaration);
+  }
   // 私有预设正文与快照一起随装配对象独立:宿主后来的声明修改不能改写在途 session。
   if (channel.instructionPresets !== undefined) adopted.instructionPresets = clone(channel.instructionPresets);
   if (channel.knowledgeDirectory !== undefined) {
@@ -937,7 +1003,17 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null;
 }
 
-/** Validate deployment declarations and assemble one in-process server. */
+/** Validate deployment declarations and assemble one in-process server.
+
+    An interactive channel's declared `tools` resolve against the registry
+    (an unregistered name refuses with `invalid-channel`) and are that
+    channel's user-tool upper bound; a workflow or loop configuration omits
+    `tools` to inherit the whole registry, uses `[]` for no user tools, or
+    intersects an explicit list with that face. Delegation targets do the
+    same, under the interactive ceiling when the channel has one. Once every
+    binding is resolved, each adopted channel's public configuration surface
+    is frozen again over those faces (`rebuiltSurfaces`), so a `tools` option
+    and its host default never exceed the tools the conversation really has. */
 export function createAgentServer(options: AgentServerOptions): AgentServer {
   if (typeof options.authorize !== 'function' || typeof options.resolveCredential !== 'function') {
     throw new ServiceError('invalid-callbacks');
@@ -961,6 +1037,7 @@ export function createAgentServer(options: AgentServerOptions): AgentServer {
     if (channel.kind === 'interactive') requireKnownTools(channel.tools, registry);
     bindings.set(channel.name, binding(catalog, registry, channel));
   }
+  adoptSurfaces(bindings, rebuiltSurfaces(bindings, registry));
   mkdirSync(options.dataDir, { recursive: true });
   return new AgentServer({
     dataDir: options.dataDir,

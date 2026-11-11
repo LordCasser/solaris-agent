@@ -59,6 +59,7 @@ import type { ArtifactPage } from './evidence.js';
 import { boundedText, errorContent, projectedContent } from './projection.js';
 import { assistantToolCallsMessage, callChange, callsAlreadyClosed, newCallRef, toolReceiptMessage } from './records.js';
 import type { CallEvidence, CallRecord, ToolBatchResponse } from './records.js';
+import { callSources, toolSources } from '../../records/readSources.js';
 import { MODEL_CODE, TOOL_CODE } from '../execution/treeQuota.js';
 import type { TreeAdmission } from '../execution/treeQuota.js';
 
@@ -137,6 +138,8 @@ export type CoordinationOutcome = {
   value: unknown;
   prepared: unknown;
   staged: readonly Change[];
+  /** The material a successful result actually read, when the handler resolved it. */
+  sources?: readonly string[];
   start?: () => void;
 };
 
@@ -334,7 +337,7 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
     // A rejected append leaves all of its false declaration placeholders intact.
     const dispatch = prepared.filter(item => item.refusal === undefined);
     if (dispatch.length > 0) {
-      chain.commit(dispatch.map(item => callChange({ ...callBase(chain, item.entry, item.prepared), status: 'running', dispatchStarted: true } as CallRecord)));
+      chain.commit(dispatch.map(item => callChange({ ...callBase(chain, item.entry, item.prepared, item.definition?.sources), status: 'running', dispatchStarted: true } as CallRecord)));
     }
     const results = new Map<string, Promise<ExecutionOutcome>>();
     const deadline = chain.deadlineAt;
@@ -358,7 +361,7 @@ async function runParallelBatch(chain: ToolChain, signal: AbortSignal, batch: Ba
       }
       for (const item of prepared) {
         if (item.refusal !== undefined) refuse(chain, batch.draft, item.entry, item.refusal.code, item.refusal.message, item.refusal.prepared, item.refusal.details);
-        else complete(chain, batch.draft, item.entry, item.definition as ToolDefinition, item.prepared, outcomeByRef.get(item.entry.callRef) as ExecutionResult);
+        else complete(chain, batch.draft, item.entry, item.definition as ToolDefinition, item.prepared, outcomeByRef.get(item.entry.callRef) as ExecutionResult, item.definition?.sources);
         const stoppedBeforePairing = parallelStop(chain, signal, controller.signal);
         if (stoppedBeforePairing !== null) {
           batch.draft = { changes: [], index: chain.messages().length };
@@ -428,7 +431,8 @@ function closeParallel(chain: ToolChain, batch: Batch, at: number, code: 'cancel
     const record = chain.records.get(`call:${entry.callRef}`);
     if (isJsonObject(record) && record.status !== 'running') continue;
     if (isJsonObject(record) && record.dispatchStarted !== false) {
-      failCall(chain, batch.draft, entry, { ...callBase(chain, entry, null), prepared: record.prepared, dispatchStarted: true }, code, new ServiceError(code));
+      // A dispatched position keeps the material set its own dispatch froze.
+      failCall(chain, batch.draft, entry, { ...callBase(chain, entry, null), prepared: record.prepared, ...(Array.isArray(record.sources) ? { sources: record.sources } : {}), dispatchStarted: true }, code, new ServiceError(code));
     } else {
       refuse(chain, batch.draft, entry, code, 'the batch was stopped before this call ran');
     }
@@ -527,8 +531,8 @@ function declareRunning(chain: ToolChain, batch: Batch, waitingToDispatch = true
     — the same state a stop after dispatch persists — so the record recovery
     closes keeps the fact of what was about to run, and the journal still
     pairs every declared call with a record. */
-function markDispatch(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown, parallel = false): void {
-  draft.changes.push(callChange({ ...callBase(chain, entry, prepared), status: 'running', ...(parallel ? { dispatchStarted: true } : {}) } as CallRecord));
+function markDispatch(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown, sources?: readonly string[], parallel = false): void {
+  draft.changes.push(callChange({ ...callBase(chain, entry, prepared, sources), status: 'running', ...(parallel ? { dispatchStarted: true } : {}) } as CallRecord));
 }
 
 /** Whether one call already has its parsed, pre-dispatch running marker.
@@ -614,7 +618,7 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
       refuse(chain, draft, entry, 'cancelled', 'the batch was stopped before this call ran');
       return 'stopped';
     }
-    markDispatch(chain, draft, entry, null, true);
+    markDispatch(chain, draft, entry, null, undefined, true);
     flush(chain, draft);
     if (parallelStop(chain, signal) !== null) {
       closeStopped(chain, draft, entry, null);
@@ -644,7 +648,7 @@ async function coordination(chain: ToolChain, draft: Draft, entry: ToolCallEntry
     return 'stopped';
   }
   draft.changes.push(...outcome.staged);
-  complete(chain, draft, entry, definition, outcome.prepared, { value: outcome.value });
+  complete(chain, draft, entry, definition, outcome.prepared, { value: outcome.value }, outcome.sources);
   const committed = commitCoordination(chain, draft);
   if (committed && outcome.start !== undefined) outcome.start();
   return 'next';
@@ -683,7 +687,11 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
     return 'next';
   }
   const producer = definition.system === 'read-artifact' ? ownedArtifacts(chain, draft).get(readReference(prepared)) : undefined;
-  const scopes = scopeOf(chain, draft, definition, prepared);
+  // The material set this dispatch freezes on its record and authorizes with:
+  // an artifact read carries its producer's original sources, an ordinary
+  // call its own declaration. Nothing here reads a deployment's later face.
+  const sources = producer === undefined ? definition.sources : producerSources(chain, producer);
+  const scopes = scopeOf(chain, definition, prepared, producer, sources);
   if (scopes === null) {
     // An artifact no call of this conversation wrote is not addressable here:
     // the refusal comes before the authorization question, so a known reference
@@ -718,10 +726,10 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   // System artifact reads form their own dispatch boundary in a parallel
   // declaration. Its false placeholder must change before any read can run.
   if (parallel) {
-    markDispatch(chain, draft, entry, prepared, true);
+    markDispatch(chain, draft, entry, prepared, sources, true);
     flush(chain, draft);
     if (parallelStop(chain, signal) !== null) {
-      closeStopped(chain, draft, entry, prepared);
+      closeStopped(chain, draft, entry, prepared, sources);
       return 'stopped';
     }
   }
@@ -731,16 +739,16 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
   // declaration whose calls have no record. A call already marked by its
   // batch's declaration (the coordination family) is left as declared.
   if (!parallel && definition.replay === 'unsafe' && !alreadyRunning(chain, entry.callRef)) {
-    markDispatch(chain, draft, entry, prepared);
+    markDispatch(chain, draft, entry, prepared, sources);
     declareUnrecorded(chain, draft, entries);
     flush(chain, draft);
   }
   const outcome = await executeCall(chain, signal, definition, entry, prepared, draft.cleanup);
   if ('stopped' in outcome) {
-    closeStopped(chain, draft, entry, prepared);
+    closeStopped(chain, draft, entry, prepared, sources);
     return 'stopped';
   }
-  complete(chain, draft, entry, definition, prepared, outcome);
+  complete(chain, draft, entry, definition, prepared, outcome, sources);
   return 'next';
 }
 
@@ -756,17 +764,32 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
     stays deferred until the operation question is allowed — an operation denial
     reads nothing. null means the reference is not addressable here, so neither
     authorization nor evidence I/O can happen. */
-function scopeOf(chain: ToolChain, draft: Draft, definition: ToolDefinition, prepared: unknown): readonly (() => Scope)[] | null {
+function scopeOf(chain: ToolChain, definition: ToolDefinition, prepared: unknown, producer: ArtifactOwner | undefined, sources: readonly string[]): readonly (() => Scope)[] | null {
   if (definition.system !== 'read-artifact') {
-    return [() => ({ action: 'execute', tool: { name: definition.name, arguments: prepared }, sources: definition.sources })];
+    return [() => ({ action: 'execute', tool: { name: definition.name, arguments: prepared }, sources })];
   }
-  const owner = ownedArtifacts(chain, draft).get(readReference(prepared));
-  if (owner === undefined) return null;
-  const sources = chain.definitions.get(owner.name)?.sources ?? [];
+  if (producer === undefined) return null;
   return [
     () => ({ action: 'read', tool: { name: definition.name, arguments: prepared }, sources }),
-    () => ({ action: 'read', tool: { name: owner.name, arguments: ownerPrepared(chain, owner.record) }, sources }),
+    () => ({ action: 'read', tool: { name: producer.name, arguments: ownerPrepared(chain, producer.record) }, sources }),
   ];
+}
+
+/** The producer's material: its dispatch fact, else the declaration it ran under.
+
+    A saved call set is what the original read was authorized with. Only a
+    record written before that field existed falls back to the declaration
+    captured when the conversation was opened, never to the deployment's
+    current registry: a refreshed or removed definition cannot narrow what an
+    earlier call already read, and an undeclared name never becomes empty. */
+function producerSources(chain: ToolChain, owner: ArtifactOwner): readonly string[] {
+  const frozen = callSources(owner.record);
+  if (frozen !== undefined) return frozen;
+  const declared = chain.definitions.get(owner.name);
+  if (declared !== undefined) return declared.sources;
+  const saved = toolSources(chain.records, owner.name);
+  if (saved === undefined) throw new ServiceError('authorization-unavailable', 503);
+  return saved;
 }
 
 /** The artifact reference of one read_artifact call its schema already bounded. */
@@ -950,9 +973,9 @@ function readArtifactCall(chain: ToolChain, prepared: unknown): ArtifactPage {
 }
 
 /** Store one finished call: evidence first, then the bounded projection. */
-function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, prepared: unknown, outcome: ExecutionResult): void {
-  if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared); return; }
-  const base = callBase(chain, entry, prepared);
+function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definition: ToolDefinition, prepared: unknown, outcome: ExecutionResult, sources?: readonly string[]): void {
+  if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared, sources); return; }
+  const base = callBase(chain, entry, prepared, sources);
   if ('failure' in outcome) {
     failCall(chain, draft, entry, base, 'tool-error', outcome.failure);
     return;
@@ -970,7 +993,7 @@ function complete(chain: ToolChain, draft: Draft, entry: ToolCallEntry, definiti
   }
   try {
     const content = projectedContent(definition, evidence, value, chain.artifactsDir, chain.qualify);
-    if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared); return; }
+    if (chain.dispatchOpen?.() === false) { closeStopped(chain, draft, entry, prepared, sources); return; }
     appendTerminal(chain, draft, entry, { ...base, status: 'succeeded', evidence }, content, false);
   } catch (error) {
     failCall(chain, draft, entry, { ...base, evidence }, 'invalid-projection', error);
@@ -993,8 +1016,8 @@ function failCall(chain: ToolChain, draft: Draft, entry: ToolCallEntry, base: Re
     for an action that started but never confirmed a result. Its prepared
     snapshot persists, because parsing already produced that fact before the
     dispatch. */
-function closeStopped(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown): void {
-  failCall(chain, draft, entry, callBase(chain, entry, prepared), 'result-unknown', ABANDONED);
+function closeStopped(chain: ToolChain, draft: Draft, entry: ToolCallEntry, prepared: unknown, sources?: readonly string[]): void {
+  failCall(chain, draft, entry, callBase(chain, entry, prepared, sources), 'result-unknown', ABANDONED);
 }
 
 /** One standalone end call: validate its arguments, then hand the candidate to the owner. */
@@ -1102,8 +1125,11 @@ async function completeEnd(chain: ToolChain, batch: Batch, prepared: unknown, ca
 /** The shared identity fields of one call record.
 
     The raw string and the prepared snapshot each persist inline, or as the
-    marker of the content-addressed artifact holding their only full copy. */
-function callBase(chain: ToolChain, entry: ToolCallEntry, prepared: unknown): Record<string, unknown> {
+    marker of the content-addressed artifact holding their only full copy.
+    `sources` is the material set this dispatch froze; a record written before
+    the field existed keeps its original shape and is resolved through the
+    session's saved declaration instead. */
+function callBase(chain: ToolChain, entry: ToolCallEntry, prepared: unknown, sources?: readonly string[]): Record<string, unknown> {
   chain.qualify?.();
   const snapshot = chain.qualify === undefined || prepared === null ? prepared : clone(prepared);
   chain.qualify?.();
@@ -1112,6 +1138,7 @@ function callBase(chain: ToolChain, entry: ToolCallEntry, prepared: unknown): Re
     name: entry.name,
     rawArguments: referenceArguments(entry.arguments, chain.artifactsDir),
     prepared: snapshot === null ? null : referencePrepared(snapshot, chain.artifactsDir),
+    ...(sources === undefined ? {} : { sources: [...sources] }),
     turnId: chain.turnId,
     requestId: chain.requestId,
   };

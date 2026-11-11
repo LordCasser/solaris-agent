@@ -36,6 +36,7 @@ import { suspendedCall } from '../core/conversation/delegation/state.js';
 import { stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
 import { resumeAfterRestart, stageTurnClosures } from '../core/conversation/delegation/child.js';
 import { beforeRound as delegationBeforeRound } from '../core/conversation/delegation/observe.js';
+import { discardClosedTurn } from '../core/conversation/delegation/message.js';
 import { readyToFinish as delegationReadyToFinish, notify } from '../core/conversation/delegation/waitGraph.js';
 import { runCoordination } from '../core/conversation/delegation/tools.js';
 import { offer } from '../core/conversation/delegation/specs.js';
@@ -1119,11 +1120,17 @@ export class InteractiveSession {
     }
   }
 
-  /** Stage the open-call pairings and child closures of one ending turn. */
+  /** Stage the open-call pairings and child closures of one ending turn.
+
+      A turn that ends without completing can never deliver what it accepted,
+      so its pending internal messages are marked unprocessed in this same
+      terminal batch: they do not outlive the turn as work no later boundary
+      may claim. */
   private stageClosures(changes: Change[], turn: TurnRecord, code: string): void {
     const delegation = this.session.delegation;
     if (delegation === null) return;
     stageOpenClosures(changes, delegation, this.history, { requestId: turn.requestId, turnId: turn.turnId }, code);
+    discardClosedTurn(delegation, changes, this.mainCaller(turn));
     stageTurnClosures(delegation, changes, turn.turnId, code);
   }
 }
