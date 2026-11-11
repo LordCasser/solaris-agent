@@ -461,10 +461,23 @@ def _terminal(batch, session, carrier, status, code, candidate) -> None:
 
 
 def cancel_tasks(session, turn_id=None) -> None:
-    """Cooperatively cancel the driving tasks of one subtree, or all children."""
+    """Cooperatively cancel the driving tasks of one turn, or the whole session."""
     roots = session._children.values() if turn_id is None \
         else state.children_of(session, turn_id)
-    pending = list(roots)
+    for carrier in list(roots):
+        cancel_subtree(session, carrier)
+
+
+def cancel_subtree(session, root) -> None:
+    """Cooperatively cancel the driving tasks of one child and its descendants.
+
+    The scope is the target subtree, not the turn that created it: siblings of
+    the root belong to other subtrees and keep driving, so the parent's join on
+    them still completes. Only `task.cancel()` is issued and nothing is awaited;
+    the durable terminal was already committed by `close_subtree`, and a driver
+    that stops here must not delay or rewrite it.
+    """
+    pending = [root]
     while pending:
         carrier = pending.pop()
         pending.extend(state.children_of(session, carrier.turn_id))

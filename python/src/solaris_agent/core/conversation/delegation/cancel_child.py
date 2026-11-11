@@ -13,7 +13,7 @@ async def run(session, carrier, record, call, prepared) -> dict:
     if status != state.WORKING:
         return {"conversationId": prepared["conversationId"], "status": status}
     child.close_subtree(session, target, "cancelled", "cancelled")
-    child.cancel_tasks(session, record["turnId"])
+    child.cancel_subtree(session, target)
     return {"conversationId": prepared["conversationId"], "status": "cancelled"}
 
 
