@@ -583,7 +583,7 @@ test('a real child tool keeps its own frozen conversation and turn identity', as
     if (main === 2) { yield call('conversation_observe', { wait: true }); return; }
     yield result('shared');
   } };
-  const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.', delegation: {
+  const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.', tools: ['work'], delegation: {
     maxGeneration: 1, maxChildren: 2, targets: { worker: { model: 'prov/text', instructions: 'Child.', tools: ['work'], end: END } },
   } });
   const area = space(t, channel, protocol, { tools: [work()] });

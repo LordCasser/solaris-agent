@@ -52,7 +52,7 @@ function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Prom
   const selected = applySelection(selection.host, {
     record: selection.record, selector: selectorOf(carrier.conversation.key, carrier.conversation),
     source: config, entry: carrier.binding.model, messages: buildInteractiveMessages(history.messages),
-    specs: carrier.modelTools, ordinary: config.tools,
+    specs: carrier.modelTools, ordinary: carrier.binding.tools.map(definition => definition.name),
   });
   const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
   attachSources(frozen.record, selection.record);

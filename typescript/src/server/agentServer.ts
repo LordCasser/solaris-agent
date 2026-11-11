@@ -17,7 +17,7 @@ import type { SessionView } from '../core/surface/views.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { chatCompletions } from '../llm/protocol.js';
 import type { ProviderProtocol } from '../llm/types.js';
-import { buildRegistry, requireKnownTools } from '../core/tool/registry.js';
+import { buildRegistry, requireKnownTools, resolveConversationTools } from '../core/tool/registry.js';
 import { hasOpenWork } from '../records/timeline.js';
 import { removeSnapshot } from '../session/skills.js';
 import { authorityDecision, requireAuthority, Session } from '../session/session.js';
@@ -117,7 +117,7 @@ function binding(catalog: Map<string, Provider>, registry: ReadonlyMap<string, T
     };
   }
   const resolved = resolveModel(catalog, channel.model);
-  const delegation = channel.kind === 'interactive' ? delegationBinding(catalog, registry, channel) : undefined;
+  const delegation = channel.kind === 'interactive' ? delegationBinding(catalog, registry, channel, channel.tools) : undefined;
   return {
     channel, provider: resolved.provider, model: resolved.model, configurations: new Map(), delegation,
     availableHash: availableHashOf(channel, resolved.provider, resolved.model, new Map(), delegation),
@@ -129,45 +129,41 @@ function availableHashOf(channel: Channel, provider: Provider, model: ProviderMo
   return implementationHash(implementationDescriptor(channel, provider, model, configurations, delegation, interactiveTools));
 }
 
-/** Declared names that the registry still holds, in declaration order. */
-function resolveDeclared(names: readonly string[], registry: ReadonlyMap<string, ToolDefinition>): ToolDefinition[] {
-  const tools: ToolDefinition[] = [];
-  for (const name of names) {
-    const tool = registry.get(name);
-    if (tool !== undefined) tools.push(tool);
-  }
-  return tools;
-}
-
 /** One channel's binding re-resolved after an MCP refresh.
 
-    Resolution is the declared names ∩ the new registry. A tool its source
-    no longer lists drops out of the face instead of refusing the refresh.
-    The implementation identity is recomputed from that face: a name change
-    moves the hash, a schema-only change does not. */
+    A name the registry no longer lists drops out of the face instead of
+    refusing the refresh; calls to it land on the existing `tool-not-allowed`
+    semantics. An omitted conversation declaration inherits the current
+    ceiling again — the whole registry for a workflow/loop configuration, the
+    re-resolved channel tools for an interactive target. The implementation
+    identity is recomputed from the declarations, not this face: a refresh
+    that adds, drops or re-schemas a tool leaves the hash unchanged. */
 function refreshedBinding(binding: Binding, registry: ReadonlyMap<string, ToolDefinition>): Binding {
+  // The interactive channel's resolved tools are its delegation targets' ceiling.
+  const ceiling = binding.channel.kind === 'interactive'
+    ? binding.channel.tools.filter(name => registry.has(name))
+    : undefined;
+  const face = (configuration: WorkflowConfiguration): ToolDefinition[] =>
+    resolveConversationTools(configuration.tools, registry, ceiling, { rejectUnknown: false });
   const configurations = new Map<string, WorkflowBinding>();
-  for (const [name, face] of binding.configurations) {
-    configurations.set(name, { ...face, tools: resolveDeclared(face.configuration.tools, registry) });
+  for (const [name, resolved] of binding.configurations) {
+    configurations.set(name, { ...resolved, tools: face(resolved.configuration) });
   }
   let delegation = binding.delegation;
   if (delegation !== undefined) {
     const targets = new Map<string, WorkflowBinding>();
-    for (const [name, face] of delegation.targets) {
-      targets.set(name, { ...face, tools: resolveDeclared(face.configuration.tools, registry) });
+    for (const [name, resolved] of delegation.targets) {
+      targets.set(name, { ...resolved, tools: face(resolved.configuration) });
     }
     delegation = { maxGeneration: delegation.maxGeneration, maxChildren: delegation.maxChildren, targets };
   }
-  const interactiveTools = binding.channel.kind === 'interactive'
-    ? binding.channel.tools.filter(name => registry.has(name))
-    : undefined;
   return {
     channel: binding.channel,
     provider: binding.provider,
     model: binding.model,
     configurations,
     delegation,
-    availableHash: availableHashOf(binding.channel, binding.provider, binding.model, configurations, delegation, interactiveTools),
+    availableHash: availableHashOf(binding.channel, binding.provider, binding.model, configurations, delegation, ceiling),
   };
 }
 
@@ -191,15 +187,22 @@ function mcpRegistration(sources: readonly McpToolSource[]): Map<McpToolSource, 
   return registered;
 }
 
-/** Resolve one frozen conversation configuration to its runtime binding. */
-function conversationBinding(catalog: Map<string, Provider>, registry: ReadonlyMap<string, ToolDefinition>, configuration: WorkflowConfiguration): WorkflowBinding {
-  requireKnownTools(configuration.tools, registry);
+/** Resolve one frozen conversation configuration to its runtime binding.
+
+    `tools` keeps its three states: omitted inherits the inheritable face
+    (every registered user tool when `ceiling` is absent), `[]` selects none,
+    and an explicit list intersects that face. An unregistered explicit name
+    refuses assembly with `invalid-channel`. */
+function conversationBinding(catalog: Map<string, Provider>, registry: ReadonlyMap<string, ToolDefinition>, configuration: WorkflowConfiguration, ceiling?: readonly string[]): WorkflowBinding {
+  const tools = resolveConversationTools(configuration.tools, registry, ceiling);
   const resolved = resolveModel(catalog, configuration.model);
-  const tools = configuration.tools.map(tool => registry.get(tool) as ToolDefinition);
   return { configuration, provider: resolved.provider, model: resolved.model, tools };
 }
 
-/** Resolve every named configuration of one configured channel, per declared key. */
+/** Resolve every named configuration of one configured channel, per declared key.
+
+    A workflow or loop channel has no channel-level ceiling, so an omitted
+    `tools` inherits the whole registered user face. */
 function workflowConfigurations(catalog: Map<string, Provider>, registry: ReadonlyMap<string, ToolDefinition>, channel: WorkflowChannel | LoopChannel): Map<string, WorkflowBinding> {
   const configurations = new Map<string, WorkflowBinding>();
   for (const [name, configuration] of Object.entries(channel.execute.configurations)) {
@@ -208,13 +211,17 @@ function workflowConfigurations(catalog: Map<string, Provider>, registry: Readon
   return configurations;
 }
 
-/** Resolve every declared delegation target; the frozen bounds travel unchanged. */
-function delegationBinding(catalog: Map<string, Provider>, registry: ReadonlyMap<string, ToolDefinition>, channel: InteractiveChannel | WorkflowChannel | LoopChannel): DelegationBinding | undefined {
+/** Resolve every declared delegation target; the frozen bounds travel unchanged.
+
+    `ceiling` is the interactive channel's resolved user tools, or absent when
+    the channel has no tool ceiling and its targets inherit the registry. Each
+    target uses the same three states as a workflow configuration. */
+function delegationBinding(catalog: Map<string, Provider>, registry: ReadonlyMap<string, ToolDefinition>, channel: InteractiveChannel | WorkflowChannel | LoopChannel, ceiling?: readonly string[]): DelegationBinding | undefined {
   const declaration = channel.delegation;
   if (declaration === undefined) return undefined;
   const targets = new Map<string, WorkflowBinding>();
   for (const [name, configuration] of Object.entries(declaration.targets)) {
-    targets.set(name, conversationBinding(catalog, registry, configuration));
+    targets.set(name, conversationBinding(catalog, registry, configuration, ceiling));
   }
   return { maxGeneration: declaration.maxGeneration, maxChildren: declaration.maxChildren, targets };
 }
@@ -615,7 +622,9 @@ export class AgentServer {
       Reconnects, re-lists and re-converts, then rebuilds the registration:
       this source's new definitions replace its old ones, every other source
       and the local tools stay, and each channel, workflow configuration and
-      delegation target re-resolves as its declared names ∩ the new registry.
+      delegation target re-resolves against the new registry — an explicit
+      declaration intersects it, an omitted one inherits it, and a name the
+      source no longer lists drops out instead of refusing the refresh.
       The candidate registry and bindings validate before anything is swapped.
       A failure keeps the old face, closes the new connection and throws.
       The previous connection closes only after the swap, and only after
@@ -791,8 +800,8 @@ function adoptConfiguration(configuration: WorkflowConfiguration): WorkflowConfi
     model: configuration.model,
     instructions: configuration.instructions,
     sampling: clone(configuration.sampling),
-    tools: clone(configuration.tools),
   };
+  if (configuration.tools !== undefined) adopted.tools = clone(configuration.tools);
   if (configuration.end !== undefined) adopted.end = clone(configuration.end);
   return adopted;
 }

@@ -31,8 +31,8 @@ export type WorkflowConfiguration = {
   model: string;
   instructions: string;
   sampling: Sampling;
-  /** The declared user-tool upper bound; names resolve against the server registry. */
-  tools: readonly string[];
+  /** The declared user tools, three-state; see `readTools` for the assembly meaning. */
+  tools?: readonly string[];
   /** The investigation completion schema; a configuration without it cannot investigate. */
   end?: Record<string, unknown>;
 };
@@ -117,9 +117,17 @@ export type WorkflowConfigurationInput = {
   end?: Record<string, unknown>;
 };
 
-/** Read the declared user-tool names of one configuration; unique and well shaped. */
-function readTools(value: unknown): readonly string[] {
-  if (value === undefined) return [];
+/** Read one conversation's declared user tools, keeping the declaration three-state.
+
+    `undefined` (the field omitted, or an explicit `null`) inherits the
+    inheritable face: every registered user tool for a workflow/loop
+    configuration, the interactive channel's resolved tools for its delegation
+    targets. `[]` is an explicit empty selection and disables user tools. A
+    non-empty list is an explicit selection intersected with that face. This
+    reader only freezes the declaration; the server resolves those states
+    against the registry. The returned list shares nothing with the caller's. */
+function readTools(value: unknown): readonly string[] | undefined {
+  if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !TOOL_NAME.test(item))) {
     throw new ServiceError('invalid-channel');
   }
@@ -137,8 +145,8 @@ function readEnd(value: unknown): Record<string, unknown> | undefined {
 /** Validate and freeze one conversation configuration declaration.
 
     A delegation target uses the same shape, so the reader is shared: a
-    model, instructions, an optional sampling and tool bound, and an
-    optional completion schema. */
+    model, instructions, an optional sampling and three-state tool
+    declaration, and an optional completion schema. */
 export function readConversationConfiguration(name: string, value: unknown): WorkflowConfiguration {
   if (!isJsonObject(value)) throw new ServiceError('invalid-channel');
   onlyKeys(value, CONFIGURATION_KEYS, 'invalid-channel');
@@ -150,8 +158,9 @@ export function readConversationConfiguration(name: string, value: unknown): Wor
     model: value.model,
     instructions: value.instructions,
     sampling: readSampling(value.sampling),
-    tools: readTools(value.tools),
   };
+  const tools = readTools(value.tools);
+  if (tools !== undefined) configuration.tools = tools;
   const end = readEnd(value.end);
   if (end !== undefined) configuration.end = end;
   return configuration;

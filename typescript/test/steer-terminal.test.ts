@@ -322,7 +322,7 @@ test('fallback selects steer accepted by the last child-closure clock after orig
       }
     },
   };
-  const channel = defineInteractiveChannel({ ...declaration, delegation: { maxGeneration: 1, maxChildren: 1, targets: { probe: { model: 'prov/text', instructions: 'CHILD-PROBE', tools: ['work'], end: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] } } } } });
+  const channel = defineInteractiveChannel({ ...declaration, tools: ['work'], delegation: { maxGeneration: 1, maxChildren: 1, targets: { probe: { model: 'prov/text', instructions: 'CHILD-PROBE', tools: ['work'], end: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] } } } } });
   const { session } = workspace(t, protocol, channel, [work]);
   const original = await session.submit('original', 'question');
   await bounded(childStarted.promise);

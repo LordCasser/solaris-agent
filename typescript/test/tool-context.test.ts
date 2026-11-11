@@ -293,6 +293,8 @@ test('delegated child tool call reports its target as configurationKey', async t
     version: '1',
     model: 'prov/text',
     instructions: PARENT_MARKER,
+    // 委派 target 的可继承面是 channel 已解析工具,故这里声明上限。
+    tools: ['echo'],
     delegation,
   });
   const protocol = new Router(new Map<string, ProviderProtocol>([

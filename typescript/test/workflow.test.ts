@@ -773,10 +773,14 @@ const SCOUT_MARKER = 'Scout broadly.';
 const DIG_MARKER = 'Dig narrowly.';
 const PARENT_ID = /your parent conversation ID is ([^.;\s]+)/;
 
+/** The standard delegation fixture: one child target with no user tools.
+
+    The target declares an explicit empty `tools`: an omitted declaration
+    would inherit the whole registered face. */
 const F7_DELEGATION: DelegationInput = {
   maxGeneration: 1,
   maxChildren: 2,
-  targets: { dig: { model: 'prov/text', instructions: DIG_MARKER, end: END_SCHEMA } },
+  targets: { dig: { model: 'prov/text', instructions: DIG_MARKER, tools: [], end: END_SCHEMA } },
 };
 
 /** One tool-call result event; each call is a (name, raw-arguments) pair. */
@@ -838,12 +842,16 @@ class Routed implements ProviderProtocol {
   }
 }
 
-/** The standard delegating workflow channel: one investigation configuration. */
+/** The standard delegating workflow channel: one investigation configuration.
+
+    The fixture declares an explicit empty `tools`: an omitted declaration
+    would inherit the whole registered face, and these scenarios need the
+    investigation to sample with only its system and coordination tools. */
 function delegatingChannel(advance: (progress: WorkflowProgress, ctx: WorkflowContext) => Promise<void>): WorkflowChannel {
   return defineWorkflowChannel({
     name: 'flow',
     version: '1',
-    execute: { configurations: { scout: { model: 'prov/text', instructions: SCOUT_MARKER, end: END_SCHEMA } } },
+    execute: { configurations: { scout: { model: 'prov/text', instructions: SCOUT_MARKER, tools: [], end: END_SCHEMA } } },
     initial: content => JSON.parse(content) as unknown,
     advance,
     delegation: F7_DELEGATION,

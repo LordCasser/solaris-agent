@@ -108,13 +108,16 @@ function endSchema(binding: WorkflowBinding): Record<string, unknown> {
   return end;
 }
 
-/** The locked tool set of one investigation: declared user tools plus system tools.
+/** The locked tool set of one investigation: its resolved user face plus system tools.
 
-    A channel that declared delegation adds the four coordination tools at
-    generation 0, so an investigation creates and supervises children of
-    its own. */
+    The face is the configuration's declaration resolved against the registry
+    at assembly (an omitted declaration inherits every registered user tool,
+    `[]` selects none), so an inherited investigation offers what the
+    deployment actually registered. A channel that declared delegation adds
+    the four coordination tools at generation 0, so an investigation creates
+    and supervises children of its own. */
 function lockedTools(port: WorkflowPort, binding: WorkflowBinding): ReadonlyMap<string, ToolDefinition> {
-  const base = effectiveTools(binding.configuration.tools, port.tools, lockedEndTool(endSchema(binding)));
+  const base = effectiveTools(binding.tools.map(tool => tool.name), port.tools, lockedEndTool(endSchema(binding)));
   const state = port.delegation;
   if (state !== null) for (const tool of offer(state.maxGeneration, 0)) base.set(tool.name, tool);
   return base;

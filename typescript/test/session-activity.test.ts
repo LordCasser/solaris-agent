@@ -214,7 +214,7 @@ for (const action of ['complete', 'cancel', 'close'] as const) {
     const gate = Promise.withResolvers<void>();
     t.after(() => gate.resolve());
     const work = defineTool({ name: 'work', description: 'Work.', parameters: PARAMETERS, execute: () => gate.promise.then(() => 'done') });
-    const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.', delegation: {
+    const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.', tools: ['work'], delegation: {
       maxGeneration: 1, maxChildren: 4, targets: { worker: { model: 'prov/text', instructions: 'Child.', tools: ['work'], end: END } },
     } });
     let main = 0;

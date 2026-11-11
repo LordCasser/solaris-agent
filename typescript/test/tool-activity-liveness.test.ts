@@ -211,7 +211,7 @@ test('a stop reentered from allowing authorization never registers ordinary or e
 });
 
 function delegationChat() {
-  return defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.', delegation: { maxGeneration: 2, maxChildren: 4, targets: { probe: { model: 'prov/text', instructions: 'Child.', tools: ['work'], end: END } } } });
+  return defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.', tools: ['work'], delegation: { maxGeneration: 2, maxChildren: 4, targets: { probe: { model: 'prov/text', instructions: 'Child.', tools: ['work'], end: END } } } });
 }
 async function* yieldEvent(value: ModelEvent): AsyncGenerator<ModelEvent> { yield value; }
 const create = () => event(call('conversation_create', '{"key":"child","target":"probe"}'));

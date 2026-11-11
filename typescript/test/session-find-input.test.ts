@@ -435,7 +435,7 @@ test('interactive output qualifies observed child material through the original 
     if (request.payload.messages[0].content.includes('Child.')) { yield ++child === 1 ? call('work', { value: 'private child' }) : end(); return; }
     yield ++main === 1 ? call('conversation_create', { key: 'kid', target: 'worker' }) : main === 2 ? call('conversation_observe', { wait: true }) : result('shared child result');
   } };
-  const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.', delegation: {
+  const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.', tools: ['work'], delegation: {
     maxGeneration: 1, maxChildren: 2, targets: { worker: { model: 'prov/text', instructions: 'Child.', tools: ['work'], end: END } },
   } });
   const space = workspace(t, channel, protocol, [work()], access => {

@@ -3,10 +3,11 @@
     The availableHash is computed once at assembly from exactly the parts of
     one channel's resolved deployment that execute and recover the sessions
     bound to it — its instructions, the resolved catalog model identity, the
-    declared user-tool names (sorted, duplicates collapsed; not the registry
-    face a refresh installs), the declared limits and sampling, each
-    workflow/loop configuration, the delegation targets and the loop
-    interval. Everything else (serve-side transport declarations of
+    declared user-tool names (sorted, duplicates collapsed; an omitted
+    conversation declaration contributes none; not the registry face a
+    refresh installs), the declared limits and sampling, each workflow/loop
+    configuration, the delegation targets and the loop interval. Everything
+    else (serve-side transport declarations of
     providers, other channels' surfaces, credential values, callbacks, and
     the MCP list a refresh replaces) stays out, so an unrelated channel,
     assembly change, or tool-list refresh can never make a session
@@ -49,19 +50,22 @@ function recoveryLimits(limits: Limits): Record<string, number> {
 
 /** Declared tool names in canonical order.
 
-    The hash is the deployment declaration, not the registry intersection a
-    refresh computes. Declaration order does not matter, and a repeated name
-    collapses, so two spellings of the same list hash the same. */
-function declaredToolNames(names: readonly string[]): string[] {
-  return [...new Set(names)].sort();
+    The hash is the deployment declaration, not the resolved face a refresh
+    computes. Declaration order does not matter, and a repeated name
+    collapses, so two spellings of the same list hash the same. An omitted
+    conversation declaration contributes no names, exactly like an explicit
+    empty list: inheriting a larger registry must not move this hash. */
+function declaredToolNames(names: readonly string[] | undefined): string[] {
+  return names === undefined ? [] : [...new Set(names)].sort();
 }
 
 /** One workflow/loop configuration's execution-relevant declaration.
 
-    Tool names are `configuration.tools`, the same helper interactive uses
-    for `channel.tools`. Delegation targets share this descriptor. The
-    resolved `binding.tools` face stays out: an MCP refresh may drop or add
-    names there without moving the hash. */
+    Tool names are `configuration.tools`, read through the same helper as
+    interactive `channel.tools`; an omitted declaration contributes none.
+    Delegation targets share this descriptor. The resolved `binding.tools`
+    face stays out: an MCP refresh may drop or add names there without
+    moving the hash. */
 function configurationDescriptor(binding: WorkflowBinding): Record<string, unknown> {
   const { configuration } = binding;
   return {
@@ -86,10 +90,11 @@ function delegationDescriptor(delegation: DelegationBinding | undefined): Record
     `provider`/`model` are the channel-level resolved catalog bindings.
     Tool names are the declaration: interactive `channel.tools`, each
     configuration's `tools`, and each delegation target's `tools`, all
-    through `declaredToolNames`. Generation and loop channels carry no user
-    tools at channel level. The optional sixth argument is the refresh-time
-    registry intersection; it does not enter the descriptor, so an MCP list
-    change cannot move `availableHash`. */
+    through `declaredToolNames`; an omitted conversation declaration
+    contributes none. Generation and loop channels carry no user tools at
+    channel level. The optional sixth argument is the refresh-time resolved
+    face; it does not enter the descriptor, so an MCP list change cannot move
+    `availableHash`. */
 export function implementationDescriptor(
   channel: Channel,
   provider: Provider,

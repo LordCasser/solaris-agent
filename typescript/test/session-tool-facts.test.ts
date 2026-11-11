@@ -312,7 +312,7 @@ test('shared main turn and completed child preserve canonical input and actual c
     if (main === 3) { mainHeld.resolve(); await release.promise; yield result('old candidate'); return; }
     yield result('shared');
   } };
-  const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.', delegation: {
+  const channel = defineInteractiveChannel({ name: 'chat', version: '1', model: 'prov/text', instructions: 'Main.', tools: ['work'], delegation: {
     maxGeneration: 1, maxChildren: 2, targets: { worker: { model: 'prov/text', instructions: 'Child.', tools: ['work'], end: END } },
   } });
   const { session } = workspace(t, channel, protocol, [work()]);

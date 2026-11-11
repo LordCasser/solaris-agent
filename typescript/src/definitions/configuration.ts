@@ -231,7 +231,9 @@ function position(model: string, sampling: Sampling, tools?: readonly string[]):
     each `execute.configurations` name. Declared delegation targets are
     `delegate:<name>`. Each position carries the host model, its sampling
     output cap (when the host set one), and the ordinary-tool ceiling.
-    Generation has no tool ceiling: opening `tools` there is refused. */
+    Generation has no tool ceiling, and neither has a conversation that
+    omitted `tools`: the face it inherits is not known until assembly, so
+    opening `tools` there is refused. */
 function positions(channel: Channel): Map<string, Position> {
   const found = new Map<string, Position>();
   if (channel.kind === 'generation') {

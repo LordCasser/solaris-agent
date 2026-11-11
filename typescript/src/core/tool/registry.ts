@@ -59,6 +59,42 @@ export function requireKnownTools(names: readonly string[], registry: ReadonlyMa
   }
 }
 
+/** Resolve one conversation tool declaration onto its inheritable face.
+
+    `declared === undefined` inherits the ceiling — every registered user tool
+    when the channel has no ceiling (workflow and loop), the channel's
+    resolved tools for an interactive channel's delegation targets. `[]`
+    selects no user tools. An explicit list keeps declaration order and drops
+    names outside the ceiling. Assembly rejects an unregistered name with
+    `invalid-channel`; a refresh passes `rejectUnknown: false` to drop a name
+    the registry no longer lists instead of refusing. System tools are not
+    resolved here. */
+export function resolveConversationTools(
+  declared: readonly string[] | undefined,
+  registry: ReadonlyMap<string, ToolDefinition>,
+  ceiling?: readonly string[],
+  options: { rejectUnknown?: boolean } = {},
+): ToolDefinition[] {
+  const inheritable = ceiling === undefined
+    ? [...registry.values()]
+    : ceiling.flatMap(name => {
+      const tool = registry.get(name);
+      return tool === undefined ? [] : [tool];
+    });
+  if (declared === undefined) return inheritable;
+  const allowed = new Set(inheritable.map(tool => tool.name));
+  const resolved: ToolDefinition[] = [];
+  for (const name of declared) {
+    const tool = registry.get(name);
+    if (tool === undefined) {
+      if (options.rejectUnknown !== false) throw new ServiceError('invalid-channel');
+      continue;
+    }
+    if (allowed.has(name)) resolved.push(tool);
+  }
+  return resolved;
+}
+
 /** Resolve the effective tools of one tool-enabled conversation: its declared user tools plus the system tools.
 
     `end` keeps the given scenario schema when one is locked (a workflow

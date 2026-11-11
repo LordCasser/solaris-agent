@@ -51,7 +51,7 @@ function workspace(t: TestContext) {
 
 const channels: Channel[] = [
   defineGenerationChannel({ name: 'generation', version: '1', model: 'prov/text', instructions: 'Answer.' }),
-  defineInteractiveChannel({ name: 'interactive', version: '1', model: 'prov/text', instructions: 'Answer.', tools: ['mainTool'], delegation }),
+  defineInteractiveChannel({ name: 'interactive', version: '1', model: 'prov/text', instructions: 'Answer.', tools: ['mainTool', 'childTool'], delegation }),
   defineWorkflowChannel({ name: 'workflow', version: '1', execute: { configurations: {
     first: configuration(['configA']), second: configuration(['configB', 'configA']),
   } }, delegation, initial: unusedCallback, advance: unusedCallback }),
