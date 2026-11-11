@@ -17,6 +17,7 @@ import type { ModelTool } from '../llm/types.js';
 import type { EndReadOutput, InteractiveChannel } from '../definitions/interactiveChannel.js';
 import type { ConfigurationValues } from '../definitions/configuration.js';
 import { selectedTools } from '../core/model/selection.js';
+import { skillOutbound } from '../core/model/skillText.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { attemptKey } from '../records/attempt.js';
@@ -806,6 +807,7 @@ export class InteractiveSession {
       model: session.model,
       provider: session.provider,
       protocol: session.protocol,
+      outbound: request => skillOutbound(session, request),
       readContext: () => readContext(session, captureHistory(session), CONVERSATION_KEY),
       settled: () => session.closing || this.turnOf(requestId)?.status !== 'running',
       appendContext: changes => this.appendContext(requestId, changes),

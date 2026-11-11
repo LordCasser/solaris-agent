@@ -44,6 +44,8 @@ export type CompactionPort = ObservationPort & {
   check(): void;
   secret(): string;
   recordAttempt(ref: string, attempt: AttemptRecord): boolean;
+  /** Copy one summary request for the provider. The frozen record stays unchanged. */
+  outbound?(request: FrozenRequest): FrozenRequest;
   /** False when the original input stopped; the adapter also checks current branch. */
   append(changes: readonly Change[]): boolean;
 };
@@ -140,7 +142,11 @@ async function sampleSummary(port: CompactionPort, history: ContextHistory, ref:
     if (!port.recordAttempt(ref, pending)) return null;
     let result: ModelResult;
     try {
-      result = await runAttempt(port.protocol, port.provider, request, secret, { signal: port.signal, deadlineAt: port.deadlineAt }, port.attemptObservation?.(ref, number));
+      result = await runAttempt(port.protocol, port.provider, request, secret, {
+        signal: port.signal,
+        deadlineAt: port.deadlineAt,
+        ...(port.outbound === undefined ? {} : { outbound: candidate => port.outbound!(candidate) }),
+      }, port.attemptObservation?.(ref, number));
     } catch (error) {
       const code = error instanceof AttemptAborted ? error.reason : error instanceof ModelError || error instanceof ServiceError ? error.code : 'internal-error';
       const terminal = error instanceof AttemptAborted && error.reason === 'cancelled'

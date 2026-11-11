@@ -7,6 +7,7 @@ import type { FrozenRequest } from '../core/model/request.js';
 import type { GenerationChannel } from '../definitions/generationChannel.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ModelResult } from '../llm/types.js';
+import { skillOutbound } from '../core/model/skillText.js';
 import { resolveSecret } from './credential.js';
 import type { InputRecord, Session } from './session.js';
 import type { Submission } from './submission.js';
@@ -83,6 +84,7 @@ async function dispatch(session: Session, submission: Submission, record: InputR
     deadlineAt: session.deadlineAt(),
     signal: submission.signal,
     secret: () => resolveSecret(session),
+    outbound: request => skillOutbound(session, request),
     record: attempt => session.recordAttempt(frozen.requestRef, attempt),
     reauthorize: () => { session.check('execute'); },
   }, {

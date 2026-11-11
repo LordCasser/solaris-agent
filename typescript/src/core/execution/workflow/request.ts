@@ -58,6 +58,7 @@ export async function dispatch(port: WorkflowPort, binding: ReturnType<WorkflowP
     const result = await runAttempt(port.protocol, binding.provider, frozen.record, secret, {
       signal: port.signal,
       ...(port.deadline() === undefined ? {} : { deadlineAt: port.deadline() }),
+      outbound: request => port.outbound(request),
     }, port.attemptObservation?.(frozen.requestRef, 1));
     return { result, startedAt };
   } catch (error) {

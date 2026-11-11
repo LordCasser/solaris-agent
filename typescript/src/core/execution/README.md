@@ -22,8 +22,8 @@ S4 的 [compaction.ts](compaction.ts) 在 interactive 主 turn、workflow 调查
 
 ## 文件
 
-- `compaction.ts` — `ContextHistory`/`CompactionPort` 结构化消费端口与 `compactBeforeDispatch`(summary 继承原 answer 已冻结的 `sources`,replacement 沿原记录):固定原文与采用投影的预算检查、records 闭合切点、阻塞 summary 的两次有界 attempt(每个 attempt 发送前,即该次派发最后宿主回调后、发送前,对同一冻结 History 复核一次当前读取权,拒绝沿既有撤权失败路径且 provider 零调用)、采用前来源 read/当前 execute 复查及原子 replacement 提交；summary 附实际物理 range，source 标记与 replacement 保留原 History 来源，replacement 私有预算保留 source W/O/H 并按实际新输入重估。候选不合格或仍超预算保留原 context-budget;停止、期限、授权与持久拒写沿原 owner。
-- `dispatch.ts` — `dispatchAttempt`：四类策略共享的一次模型派发（可选 `check` 授权 → 凭证 → 派发前期限复查 → `pending` attempt 登记 → 可选 `reauthorize` 复查当前 execute → 一次 `runAttempt` → 成功 attempt 与内部 `DispatchResult`，仅原 record 实际采用时附真实 responseRef；失败按 `AttemptAborted`/期限/`ModelError`/`ServiceError`/未分类分类后落盘并交回策略收尾）。`reauthorize` 拒绝时已登记 attempt 记为 failed 且不含 usage,写入被拒则不调用策略终态。连同 `AttemptDispatch`、`FailurePolicy` 两个端口与 `cancelledAttempt`（弃流 attempt 的 `stop-unknown` 记录）。
+- `compaction.ts` — `ContextHistory`/`CompactionPort` 结构化消费端口与 `compactBeforeDispatch`(summary 继承原 answer 已冻结的 `sources`,replacement 沿原记录):固定原文与采用投影的预算检查、records 闭合切点、阻塞 summary 的两次有界 attempt(每个 attempt 发送前,即该次派发最后宿主回调后、发送前,对同一冻结 History 复核一次当前读取权;可选 `outbound` 只替换协议副本,拒绝沿既有撤权失败路径且 provider 零调用)、采用前来源 read/当前 execute 复查及原子 replacement 提交；summary 附实际物理 range，source 标记与 replacement 保留原 History 来源，replacement 私有预算保留 source W/O/H 并按实际新输入重估。候选不合格或仍超预算保留原 context-budget;停止、期限、授权与持久拒写沿原 owner。
+- `dispatch.ts` — `dispatchAttempt`：四类策略共享的一次模型派发（可选 `check` 授权 → 凭证 → 派发前期限复查 → `pending` attempt 登记 → 可选 `reauthorize` 复查当前 execute → 一次 `runAttempt`(可选 `outbound` 只替换协议副本) → 成功 attempt 与内部 `DispatchResult`，仅原 record 实际采用时附真实 responseRef；失败按 `AttemptAborted`/期限/`ModelError`/`ServiceError`/未分类分类后落盘并交回策略收尾）。`reauthorize` 拒绝时已登记 attempt 记为 failed 且不含 usage,写入被拒则不调用策略终态。连同 `AttemptDispatch`、`FailurePolicy` 两个端口与 `cancelledAttempt`（弃流 attempt 的 `stop-unknown` 记录）。
 
 ## 子目录
 

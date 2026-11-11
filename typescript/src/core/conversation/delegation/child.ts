@@ -317,6 +317,7 @@ async function send(state: DelegationState, child: Child, frozen: { requestRef: 
     deadlineAt: state.port.deadlineFor(child.record.requestId),
     signal: child.signal,
     secret: () => { const secret = state.port.secretFor(child.binding.provider); child.qualify(); return secret; },
+    outbound: request => state.port.outbound(request),
     record: attempt => child.recordAttempt(frozen.requestRef, attempt),
     check: () => { state.port.check('execute'); child.qualify(); },
   }, {

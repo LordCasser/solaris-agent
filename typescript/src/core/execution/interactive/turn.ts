@@ -28,6 +28,8 @@ export type TurnContext = ObservationPort & {
   readonly model: ProviderModel;
   readonly provider: Provider;
   readonly protocol: ProviderProtocol;
+  /** Copy one frozen request for the provider, appending snapshot skill text. */
+  outbound?(request: FrozenRequest): FrozenRequest;
   /** Capture and authorize original history and model projection once per round. */
   readContext(): ContextHistory;
   settled(): boolean;
@@ -97,6 +99,7 @@ function freeze(context: TurnContext, signal: AbortSignal, tools: readonly Model
     attemptObservation: (ref, number) => context.attemptObservation?.(ref, number),
     recordAttempt: (ref, attempt) => context.recordSummaryAttempt(ref, attempt),
     append: changes => context.appendContext(changes),
+    ...(context.outbound === undefined ? {} : { outbound: (request: FrozenRequest) => context.outbound!(request) }),
   }, history, { requestRef: frozen.ref, record: frozen.record });
   const round = (answer: FrozenAnswer | null): Round | null =>
     answer === null ? null : { frozen: answer, recheck: () => history.recheck() };
@@ -146,6 +149,7 @@ async function send(context: TurnContext, signal: AbortSignal, round: Round): Pr
     },
     secret: () => context.resolveSecret(),
     recheck: round.recheck,
+    ...(context.outbound === undefined ? {} : { outbound: (request: FrozenRequest) => context.outbound!(request) }),
     record: attempt => context.recordAttempt(round.frozen.requestRef, attempt),
   }, {
     // Each round's dispatch re-checks execute (dispatchAttempt.check) and the

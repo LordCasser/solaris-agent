@@ -66,7 +66,12 @@ function metricsOf(observed: Observation | undefined): { usage?: Usage; finalFie
 }
 
 /** Bounds of one attempt: the caller's cancel signal and the input's absolute deadline. */
-export type AttemptBounds = { signal: AbortSignal; deadlineAt?: string };
+export type AttemptBounds = {
+  signal: AbortSignal;
+  deadlineAt?: string;
+  /** Protocol copy of the frozen request. Absent sends the frozen messages unchanged. */
+  outbound?: (request: FrozenRequest) => FrozenRequest;
+};
 
 /** The attempt ended on one of its bounds instead of a result. */
 export class AttemptAborted extends Error {
@@ -194,7 +199,8 @@ export async function runAttempt(protocol: ProviderProtocol, provider: Provider,
   // The attempt's observation outlives this dispatch's failure, so it is the
   // one accumulator both the stream and the failure terminal read.
   try {
-    const pending = consume(protocol, provider, request, secret, controller.signal, observed);
+    const sent = bounds.outbound === undefined ? request : bounds.outbound(request);
+    const pending = consume(protocol, provider, sent, secret, controller.signal, observed);
     // The race may abandon this stream; the abort is the terminal, not its failure.
     pending.catch(() => undefined);
     const outcome = await Promise.race([pending, aborted(controller)]);

@@ -19,6 +19,7 @@ import type { HistoryMessage } from '../../context/messages.js';
 import type { ObservationPort } from '../../model/observation.js';
 import type { SelectionSource } from '../../model/selection.js';
 import type { AttemptRecord } from '../../model/attempt.js';
+import type { FrozenRequest } from '../../model/request.js';
 import type { CallRecord } from '../../tool/records.js';
 import type { Change } from '../../../storage/journal.js';
 import type { ConversationMessage } from '../conversation.js';
@@ -120,6 +121,8 @@ export type DelegationPort = ObservationPort & {
   recordAttempt(requestId: string, requestRef: string, attempt: AttemptRecord): boolean;
   /** One admitted input's fixed selection, as its own dispatch copies it. */
   selectionFor(requestId: string): SelectionSource;
+  /** Copy one frozen request for the provider, appending snapshot skill text. */
+  outbound(request: FrozenRequest): FrozenRequest;
 };
 
 /** One accepted internal message; `messageId` is the sending callRef. */

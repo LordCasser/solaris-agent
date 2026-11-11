@@ -10,7 +10,7 @@ import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject, onlyKeys } from '../util/json.js';
 import { CHANNEL_NAME, readLimits } from './configOptions.js';
 import type { Limits } from './configOptions.js';
-import { captureInstructionPresets, freezeSurface } from './configuration.js';
+import { captureInstructionPresets, freezeSurface, keepKnowledge } from './configuration.js';
 import type { ConfigurationDeclaration, ConfigurationSurface, InstructionPresetTable } from './configuration.js';
 import { parseDelegation } from './delegation.js';
 import type { Delegation, DelegationInput } from './delegation.js';
@@ -51,6 +51,10 @@ export type LoopChannel = {
   configuration?: ConfigurationSurface;
   /** Private preset text by selector; never part of the public snapshot. */
   instructionPresets?: InstructionPresetTable;
+  /** Host skill directory captured at declaration. Absent means no knowledge declaration. */
+  knowledgeDirectory?: string;
+  /** Declared ids, or null when `ids` was omitted and init discovers them. */
+  knowledgeIds?: readonly string[] | null;
 };
 
 export type LoopChannelInput = {
@@ -108,5 +112,6 @@ export function defineLoopChannel(input: LoopChannelInput): LoopChannel {
   if (configuration !== undefined) channel.configuration = configuration;
   const presets = captureInstructionPresets(raw.configuration);
   if (Object.keys(presets).length > 0) channel.instructionPresets = presets;
+  keepKnowledge(channel, raw.configuration);
   return channel;
 }

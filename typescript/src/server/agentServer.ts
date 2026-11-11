@@ -19,6 +19,7 @@ import { chatCompletions } from '../llm/protocol.js';
 import type { ProviderProtocol } from '../llm/types.js';
 import { buildRegistry, requireKnownTools } from '../core/tool/registry.js';
 import { hasOpenWork } from '../records/timeline.js';
+import { removeSnapshot } from '../session/skills.js';
 import { authorityDecision, requireAuthority, Session } from '../session/session.js';
 import type { Action, Authorize, ResolveCredential, SessionOptions } from '../session/session.js';
 import { openWork } from '../session/timeline.js';
@@ -275,6 +276,7 @@ function clearSessionFiles(journal: Journal): void {
       throw new ServiceError('storage-failed', 503);
     }
   }
+  removeSnapshot(journal.path);
 }
 
 /** Whether this journal belongs to a session already removed from the visible
@@ -820,6 +822,10 @@ function adoptChannel(channel: Channel): Channel {
   if (channel.configuration !== undefined) adopted.configuration = clone(channel.configuration);
   // 私有预设正文与快照一起随装配对象独立:宿主后来的声明修改不能改写在途 session。
   if (channel.instructionPresets !== undefined) adopted.instructionPresets = clone(channel.instructionPresets);
+  if (channel.knowledgeDirectory !== undefined) {
+    adopted.knowledgeDirectory = channel.knowledgeDirectory;
+    adopted.knowledgeIds = channel.knowledgeIds === null || channel.knowledgeIds === undefined ? channel.knowledgeIds : [...channel.knowledgeIds];
+  }
   return adopted;
 }
 

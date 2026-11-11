@@ -11,6 +11,7 @@ import { ServiceError } from '../errors/serviceError.js';
 import type { ModelMessage } from '../llm/types.js';
 import { checkedTimeline } from '../records/timeline.js';
 import { isJsonObject } from '../util/json.js';
+import { authorizeSavedSkills } from '../core/model/skillText.js';
 import { path } from './facts.js';
 import type { FactProducer, FactRead } from './factRead.js';
 import type { HistorySnapshot } from './history.js';
@@ -46,6 +47,7 @@ export function authorizePreview(session: Session, requestRef: string, commitSeq
   if (!nonempty(request.model)) throw corrupt();
   const model = request.model;
   material.authorizeModel(model);
+  authorizeSavedSkills(session, request);
   const closure = requestProducers(session, physical, commitSeq, requestRef, material);
   material.authorize(closure);
   material.authorizeModel(model);

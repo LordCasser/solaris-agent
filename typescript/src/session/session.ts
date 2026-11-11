@@ -15,7 +15,9 @@ import { ServiceError } from '../errors/serviceError.js';
 import type { ProviderProtocol } from '../llm/types.js';
 import { stoppedUnknownAttempt } from '../core/model/attempt.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
+import { skillSources } from '../core/model/selection.js';
 import type { SelectionHost, SelectionSource } from '../core/model/selection.js';
+import { authorizeSkillRead, skillOutbound } from '../core/model/skillText.js';
 import { conversationInit } from '../core/conversation/conversation.js';
 import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
 import { BINDING_KEY, bindingRecord, checkedBinding } from '../records/binding.js';
@@ -54,6 +56,7 @@ import { checkedTimeline, CURRENT_KEY, hasOpenWork, visible } from '../records/t
 import type { PointKind } from '../records/timeline.js';
 import { decorateTimeline } from './timelineCommit.js';
 import { captureHistory, historyConversations, readContext, readHistory } from './history.js';
+import { captureSkills, loadSnapshot } from './skills.js';
 import type { MessagePage, MessageQuery } from './history.js';
 import { readActivity } from './activity.js';
 import type { ActivityQuery } from './activity.js';
@@ -407,6 +410,8 @@ export class Session {
   availableHash: string;
   /** The binding the session recorded; null keeps its original reopen behaviour. */
   boundHash: string | null;
+  /** Skill text captured beside the journal. Open, recover and rebind only read this. */
+  readonly skillSnapshot: Readonly<Record<string, string>>;
   readonly submissions = new Map<string, Submission>();
   /** The interactive state; null for every other channel kind. */
   readonly interactive: InteractiveSession | null;
@@ -476,6 +481,7 @@ export class Session {
     this.createdAt = options.createdAt;
     this.availableHash = options.availableHash;
     this.boundHash = options.availableHash;
+    this.skillSnapshot = loadSnapshot(options.journal.path);
     const channel = options.channel;
     this.delegation = this.buildDelegation(channel, options.delegation);
     this.interactive = channel.kind === 'interactive' ? new InteractiveSession(this, channel) : null;
@@ -527,6 +533,7 @@ export class Session {
       attemptObservation: (ref, number) => this.attemptObservation(ref, number),
       recordAttempt: (requestId, requestRef, attempt) => this.recordDelegationAttempt(requestId, requestRef, attempt),
       selectionFor: requestId => this.selectionFor(requestId),
+      outbound: request => skillOutbound(this, request),
     };
   }
 
@@ -552,6 +559,8 @@ export class Session {
     // that opened nothing writes no field, so a journal that predates it reads
     // as the empty surface instead of falling back to the current channel.
     if (channel.configuration !== undefined) sessionRecord.configuration = clone(channel.configuration);
+    // Scan before the init batch. A rejected directory writes no session record.
+    captureSkills(channel, sessionRecord, options.journal.path);
     const init: Change[] = [{ id: 'session', value: sessionRecord }];
     if (channel.kind === 'interactive') init.push(...conversationInit(channel.instructions, createdAt));
     // Born bound: the creation-time binding snapshot commits atomically in
@@ -791,6 +800,9 @@ export class Session {
       if (record.selection !== undefined) staged.selection = record.selection;
       if (record.deadlineAt !== undefined) staged.deadlineAt = record.deadlineAt;
     }
+    // Selected skills only. An empty layer asks for no skill read, and a
+    // denial here is still before the admission append.
+    authorizeSkillRead(this, skillSources(record));
   }
 
   /** Commit one admission batch, then mirror it into the input projections. */

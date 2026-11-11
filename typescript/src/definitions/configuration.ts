@@ -328,9 +328,9 @@ function delegationSurface(channel: Channel, declared: unknown): { options: Dele
 
 /** Project knowledge to its id list. The directory is host-private.
 
-    Existence of those ids is a session-init scan (D4) and is not checked
-    here. Omitting `ids` freezes an empty public directory instead of
-    discovering the tree. */
+    Existence of those ids is a session-init scan and is not checked here.
+    Omitting `ids` freezes an empty public list until that scan replaces it
+    with the ids it actually found. */
 function knowledgeSurface(declared: unknown): { options: readonly string[]; values: readonly string[] } {
   if (!isJsonObject(declared) || Object.keys(declared).some(key => key !== 'directory' && key !== 'ids')) throw invalid();
   if (typeof declared.directory !== 'string' || declared.directory === '') throw invalid();
@@ -338,6 +338,29 @@ function knowledgeSurface(declared: unknown): { options: readonly string[]; valu
   const ids = 'ids' in declared ? declared.ids : [];
   if (!Array.isArray(ids) || new Set(ids).size !== ids.length || ids.some(id => typeof id !== 'string' || id === '')) throw invalid();
   return { options: [...ids], values: [] };
+}
+
+/** Keep the host directory and whether `ids` was omitted.
+
+    `null` means the field was omitted; session init then opens every
+    discovered id. A list is the declared catalog. This does not read the
+    directory. Callers use it after `freezeSurface` has accepted the shape. */
+export function captureKnowledge(declaration: unknown): { directory: string; ids: readonly string[] | null } | undefined {
+  if (!isJsonObject(declaration) || !('knowledge' in declaration)) return undefined;
+  const declared = declaration.knowledge;
+  if (!isJsonObject(declared)) return undefined;
+  const directory = declared.directory;
+  if (typeof directory !== 'string' || directory === '') return undefined;
+  if (!('ids' in declared) || !Array.isArray(declared.ids)) return { directory, ids: null };
+  return { directory, ids: [...declared.ids] };
+}
+
+/** Store a captured knowledge declaration on a channel. No directory means none. */
+export function keepKnowledge(channel: { knowledgeDirectory?: string; knowledgeIds?: readonly string[] | null }, declaration: unknown): void {
+  const captured = captureKnowledge(declaration);
+  if (captured === undefined) return;
+  channel.knowledgeDirectory = captured.directory;
+  channel.knowledgeIds = captured.ids;
 }
 
 /** Capture the private preset text one declaration keeps off its public snapshot.

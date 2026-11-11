@@ -169,6 +169,7 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
     result = await runAttempt(state.port.protocol, target.source.provider, frozen.record, secret, {
       signal: caller.signal ?? state.port.signalFor(caller.requestId),
       deadlineAt: caller.deadlineAt,
+      outbound: request => state.port.outbound(request),
     }, state.port.attemptObservation?.(frozen.ref, pending.number));
   } catch (error) {
     const code = attemptFailure(error);

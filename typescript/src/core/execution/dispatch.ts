@@ -51,6 +51,8 @@ export type AttemptDispatch = ObservationPort & {
       Stop and close stay ahead of it: a registration they already refused
       never calls it. */
   readonly reauthorize?: () => void;
+  /** Copy the frozen request for the provider. The journal record stays unchanged. */
+  readonly outbound?: (request: FrozenRequest) => FrozenRequest;
   /** Recheck the frozen history's current read right once, before the attempt exists.
 
       The round's host callbacks after the round-start read authorization (the
@@ -174,6 +176,7 @@ export async function dispatchAttempt(dispatch: AttemptDispatch, policy: Failure
     const result = await runAttempt(dispatch.protocol, dispatch.provider, dispatch.request, secret, {
       signal: dispatch.signal,
       deadlineAt: dispatch.deadlineAt,
+      ...(dispatch.outbound === undefined ? {} : { outbound: request => dispatch.outbound!(request) }),
     }, dispatch.attemptObservation?.(dispatch.requestRef, pending.number));
     const adopted = dispatch.record(succeededAttempt(result, startedAt));
     // runAttempt owns the validated body, but protocol extras cannot claim an

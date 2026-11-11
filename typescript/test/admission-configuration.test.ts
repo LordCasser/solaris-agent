@@ -8,7 +8,7 @@
     Mirrors python/tests/test_admission_configuration.py scenario by scenario. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -25,6 +25,10 @@ import type { AgentServer } from '../src/server/agentServer.js';
 import type { InputRecord, Session } from '../src/session/session.js';
 import type { Change } from '../src/storage/journal.js';
 import { FakeProtocol, PendingProtocol, PRINCIPAL, PROVIDER, ScriptedProtocol } from './fakes.js';
+
+const SKILL_ROOT = mkdtempSync(join(tmpdir(), 'solaris-admission-skills-'));
+mkdirSync(join(SKILL_ROOT, 'software-engineer', 'archtecture'), { recursive: true });
+writeFileSync(join(SKILL_ROOT, 'software-engineer', 'archtecture', 'SKILL.md'), 'ARCH_SKILL_PRIVATE', 'utf8');
 
 /** A catalog where one declared model cannot carry the host output cap. */
 const RICH: Provider = {
@@ -49,7 +53,7 @@ function declaredConfiguration(): ConfigurationDeclaration {
     },
     limits: { timeoutMs: { min: 1000, max: 30000 } },
     delegation: { maxGeneration: { min: 0, max: 2 }, maxChildren: { min: 1, max: 4 }, targets: ['research'] },
-    knowledge: { directory: '/host/SKILLS', ids: ['software-engineer/archtecture'] },
+    knowledge: { directory: SKILL_ROOT, ids: ['software-engineer/archtecture'] },
   };
 }
 

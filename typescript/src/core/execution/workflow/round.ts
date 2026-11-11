@@ -59,6 +59,7 @@ function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Prom
     attemptObservation: (ref, number) => port.attemptObservation?.(ref, number),
     recordAttempt: (ref, attempt) => port.recordSummaryAttempt(ref, attempt),
     append: changes => port.appendContext(changes),
+    outbound: request => port.outbound(request),
   }, history, { requestRef: frozen.ref, record: frozen.record });
   const round = (answer: FrozenAnswer | null): Round | null =>
     answer === null ? null : { frozen: answer, recheck: () => history.recheck() };
@@ -83,6 +84,7 @@ async function send(port: WorkflowPort, carrier: Investigation, round: Round): P
     signal: port.signal,
     secret: () => port.secretFor(carrier.binding),
     recheck: round.recheck,
+    outbound: request => port.outbound(request),
     record: attempt => port.recordAttempt(round.frozen.requestRef, attempt),
     check: () => port.check('execute'),
   }, {

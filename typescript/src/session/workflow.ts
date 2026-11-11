@@ -25,6 +25,7 @@ import { clone, isJsonObject } from '../util/json.js';
 import { now } from '../util/time.js';
 import { newRef } from '../util/ids.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
+import { skillOutbound } from '../core/model/skillText.js';
 import type { FrozenRequest } from '../core/model/request.js';
 import type { CallRecord } from '../core/tool/records.js';
 import type { RoundChannel, WorkflowPort } from '../core/execution/workflow/port.js';
@@ -134,6 +135,10 @@ export class WorkflowSession implements WorkflowPort {
 
   get protocol() {
     return this.session.protocol;
+  }
+
+  outbound(request: FrozenRequest): FrozenRequest {
+    return skillOutbound(this.session, request);
   }
 
   get tools(): ReadonlyMap<string, ToolDefinition> {

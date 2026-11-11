@@ -80,6 +80,8 @@ export type WorkflowPort = ObservationPort & {
   /** Require an allowing decision for one committed call's fact read. */
   checkTool(action: 'read' | 'execute', tool: ToolAccess): void;
   secretFor(binding: WorkflowBinding): string;
+  /** Copy one frozen request for the provider, appending snapshot skill text. */
+  outbound(request: FrozenRequest): FrozenRequest;
   recordAttempt(requestRef: string, attempt: AttemptRecord): boolean;
   /** Commit a direct request's attempt result and its stable-key cache as one fact. */
   commitSample(requestRef: string, attempt: AttemptRecord, record: WorkflowRecord): void;

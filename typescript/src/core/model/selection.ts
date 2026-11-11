@@ -69,7 +69,7 @@ export function selectorOf(key: string, conversation: unknown): string | null {
 }
 
 /** ``skill:<id>`` copied from the input, or undefined when it selected none. */
-function skillSources(record: unknown): readonly string[] | undefined {
+export function skillSources(record: unknown): readonly string[] | undefined {
   const selection = storedSelection(record);
   if (selection === undefined) return undefined;
   const knowledge = selection.knowledge;

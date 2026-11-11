@@ -28,6 +28,10 @@ import type { AgentServer } from '../src/server/agentServer.js';
 import type { Access, Authorize, Session } from '../src/session/session.js';
 import { FakeProtocol, PendingProtocol, PRINCIPAL, PROVIDER } from './fakes.js';
 
+const SKILL_ROOT = mkdtempSync(join(tmpdir(), 'solaris-config-skills-'));
+mkdirSync(join(SKILL_ROOT, 'software-engineer', 'archtecture'), { recursive: true });
+writeFileSync(join(SKILL_ROOT, 'software-engineer', 'archtecture', 'SKILL.md'), 'ARCH_SKILL_PRIVATE', 'utf8');
+
 /** A catalog where one declared model cannot carry the host output cap. */
 const RICH: Provider = {
   ...PROVIDER,
@@ -84,7 +88,7 @@ function declaredConfiguration(): ConfigurationDeclaration {
       maxChildren: { min: 1, max: 4 },
       targets: ['research'],
     },
-    knowledge: { directory: '/host/SKILLS', ids: ['software-engineer/archtecture'] },
+    knowledge: { directory: SKILL_ROOT, ids: ['software-engineer/archtecture'] },
   };
 }
 
