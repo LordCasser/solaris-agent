@@ -49,7 +49,7 @@ pub(crate) async fn run_generation(
         &submission.request_id,
         Purpose::Answer,
     );
-    let (reference, request, secret) = prepare(
+    let Some((reference, request, secret)) = prepare(
         session,
         sampling,
         selected.messages(),
@@ -58,7 +58,10 @@ pub(crate) async fn run_generation(
         &sources,
         attribution,
         deadline.as_deref(),
-    )?;
+    )?
+    else {
+        return Ok(());
+    };
     sample(
         session,
         submission,

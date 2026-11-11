@@ -1143,7 +1143,9 @@ impl Session {
         self.lock().turns.get(turn_id).cloned()
     }
 
-    /// 全部工具调用记录(预算计数用)。
+    /// 全部工具调用记录。生产路径在已持有的 [`SessionState`] 上直接读 `calls`；
+    /// 这个克隆只留给同 crate 的单元测试。
+    #[cfg(test)]
     pub(crate) fn calls(&self) -> Vec<Value> {
         self.lock().calls.values().cloned().collect()
     }
@@ -1238,53 +1240,7 @@ impl Session {
         current_turn: &str,
     ) -> Result<(u64, u64)> {
         let state = self.lock();
-        let records = state.journal.records();
-        let mut references = std::collections::BTreeSet::new();
-        let mut turns = std::collections::BTreeSet::new();
-        for (id, request) in records {
-            let Some(reference) = id.strip_prefix("request:") else {
-                continue;
-            };
-            let purpose = request["purpose"].as_str();
-            if !matches!(purpose, Some("answer" | "summary"))
-                || !matches!(
-                    request["origin"].as_str(),
-                    Some("investigation" | "loop-round")
-                )
-                || request["owner"]["submissionId"] != request_id
-                || request["owner"]["conversationKey"] != key
-            {
-                continue;
-            }
-            references.insert(reference);
-            if purpose == Some("answer")
-                && let Some(turn) = request["owner"]["turnId"].as_str()
-            {
-                turns.insert(turn);
-            }
-        }
-        let models = select_attempts(state.journal.records(), state.journal.order())?
-            .iter()
-            .filter(|attempt| references.contains(attempt.request_reference))
-            .count() as u64;
-        if state
-            .turns
-            .get(current_turn)
-            .is_some_and(|turn| turn["requestId"] == request_id)
-        {
-            turns.insert(current_turn);
-        }
-        let tools = state
-            .calls
-            .values()
-            .filter(|call| {
-                call["requestId"] == request_id
-                    && call["turnId"]
-                        .as_str()
-                        .is_some_and(|turn| turns.contains(turn))
-            })
-            .count() as u64;
-        Ok((models, tools))
+        investigation_usage_of(&state, request_id, key, current_turn)
     }
 
     /// 本 session 驱动流程用的声明(见字段说明);非流程 kind 没有。
@@ -2553,6 +2509,61 @@ mod tool_activity_liveness_tests {
             reopened.close().await;
         }
     }
+}
+
+pub(crate) fn investigation_usage_of(
+    state: &SessionState,
+    request_id: &str,
+    key: &str,
+    current_turn: &str,
+) -> Result<(u64, u64)> {
+    let records = state.journal.records();
+    let mut references = std::collections::BTreeSet::new();
+    let mut turns = std::collections::BTreeSet::new();
+    for (id, request) in records {
+        let Some(reference) = id.strip_prefix("request:") else {
+            continue;
+        };
+        let purpose = request["purpose"].as_str();
+        if !matches!(purpose, Some("answer" | "summary"))
+            || !matches!(
+                request["origin"].as_str(),
+                Some("investigation" | "loop-round")
+            )
+            || request["owner"]["submissionId"] != request_id
+            || request["owner"]["conversationKey"] != key
+        {
+            continue;
+        }
+        references.insert(reference);
+        if purpose == Some("answer")
+            && let Some(turn) = request["owner"]["turnId"].as_str()
+        {
+            turns.insert(turn);
+        }
+    }
+    let models = select_attempts(state.journal.records(), state.journal.order())?
+        .iter()
+        .filter(|attempt| references.contains(attempt.request_reference))
+        .count() as u64;
+    if state
+        .turns
+        .get(current_turn)
+        .is_some_and(|turn| turn["requestId"] == request_id)
+    {
+        turns.insert(current_turn);
+    }
+    let tools = state
+        .calls
+        .values()
+        .filter(|call| {
+            call["requestId"] == request_id
+                && call["turnId"]
+                    .as_str()
+                    .is_some_and(|turn| turns.contains(turn))
+        })
+        .count() as u64;
+    Ok((models, tools))
 }
 
 #[cfg(test)]

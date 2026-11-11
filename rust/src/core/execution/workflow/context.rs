@@ -364,7 +364,7 @@ impl WorkflowContext {
             &self.request_id(),
             Purpose::Answer,
         );
-        let (reference, request, secret) = prepare(
+        let Some((reference, request, secret)) = prepare(
             &self.session,
             sampling,
             selected.messages(),
@@ -374,7 +374,14 @@ impl WorkflowContext {
             attribution,
             deadline.as_deref(),
             Some(self.invocation.as_ref()),
-        )?;
+        )?
+        else {
+            self.stopped.store(
+                self.session.closing() || self.session.input_settled(&self.request_id()),
+                Ordering::SeqCst,
+            );
+            return Err(invalid());
+        };
         let pending = pending_attempt();
         if !qualification::record_attempt(
             &self.session,

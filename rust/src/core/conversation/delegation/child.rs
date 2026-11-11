@@ -415,7 +415,7 @@ pub(crate) async fn drive(
             &request_id,
             Purpose::Answer,
         );
-        let frozen = prepare(
+        let Some(frozen) = prepare(
             session,
             sampling,
             selected.messages(),
@@ -425,7 +425,10 @@ pub(crate) async fn drive(
             attribution,
             deadline.as_deref(),
             qualification.as_deref(),
-        )?;
+        )?
+        else {
+            return Ok(());
+        };
         let Some(mut frozen) = compact_before_dispatch(
             session,
             &submission,

@@ -176,87 +176,82 @@ pub(crate) fn open_running(
     })
 }
 
-/// 在解释任何调用之前,先把模型的 toolCalls 事实入史。
+/// 在调用方已经持有的状态上写入 assistant 声明，以及可选的未派发占位。
 ///
-/// 中断的批次因此仍能看到模型实际请求了什么;超大原文入史时引用化,全文
-/// 唯一存放处是 artifact。
-pub(crate) fn commit_assistant(
-    session: &Session,
-    target: Target<'_>,
-    turn_id: &str,
-    calls: &[Value],
-    qualification: Option<&dyn Qualification>,
-    response: Option<(&Value, &str)>,
-) -> crate::errors::Result<()> {
-    commit_declaration(
-        session,
-        target,
-        turn_id,
-        calls,
-        None,
-        qualification,
-        response,
-    )
-}
-
-/// 并行批先持久化完整 assistant 声明和每项尚未派发的占位，只有这次
-/// append 成功之后才允许准备/授权任何组。旧串行路径不增加此标记。
-pub(crate) fn commit_parallel_assistant(
-    session: &Session,
-    target: Target<'_>,
-    turn_id: &str,
-    record: &Value,
-    calls: &[Value],
-    qualification: Option<&dyn Qualification>,
-    response: Option<(&Value, &str)>,
-) -> crate::errors::Result<()> {
-    commit_declaration(
-        session,
-        target,
-        turn_id,
-        calls,
-        Some(record),
-        qualification,
-        response,
-    )
-}
-
-fn commit_declaration(
-    session: &Session,
+/// 共享工具额度或显式并行批都在同一次额度检查里写占位，避免另一条任务
+/// 在第一次 await 前越过同一份剩余额度。没有占位记录时只入 assistant 事实。
+pub(crate) fn stage_declaration(
+    state: &mut SessionState,
     target: Target<'_>,
     turn_id: &str,
     calls: &[Value],
     record: Option<&Value>,
-    qualification: Option<&dyn Qualification>,
     response: Option<(&Value, &str)>,
 ) -> crate::errors::Result<()> {
-    qualification::qualified(session, qualification, |state| {
-        let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
-        let directory = crate::core::artifacts_dir(state.journal.path());
-        let mut referenced = Vec::with_capacity(calls.len());
-        let mut changes = Vec::new();
-        for call in calls {
-            let mut entry = call.clone();
-            entry["arguments"] =
-                reference_arguments(call["arguments"].as_str().unwrap_or_default(), &directory)?;
-            referenced.push(entry);
-            if let Some(record) = record {
-                let mut placeholder = new_call(call, record, turn_id, &directory)?;
-                placeholder["dispatchStarted"] = json!(false);
-                changes.push(change(call_id(call), placeholder));
-            }
+    let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
+    let directory = crate::core::artifacts_dir(state.journal.path());
+    let mut referenced = Vec::with_capacity(calls.len());
+    let mut changes = Vec::new();
+    for call in calls {
+        let mut entry = call.clone();
+        entry["arguments"] =
+            reference_arguments(call["arguments"].as_str().unwrap_or_default(), &directory)?;
+        referenced.push(entry);
+        if let Some(record) = record {
+            let mut placeholder = new_call(call, record, turn_id, &directory)?;
+            placeholder["dispatchStarted"] = json!(false);
+            changes.push(change(call_id(call), placeholder));
         }
-        append_messages(
-            &mut changes,
-            &target.record_id(),
-            &conversation,
-            vec![assistant_value(&referenced, response)],
-            turn_id,
-        );
-        state.append(&changes)?;
-        state.apply(&changes);
-        Ok(())
-    })
+    }
+    append_messages(
+        &mut changes,
+        &target.record_id(),
+        &conversation,
+        vec![assistant_value(&referenced, response)],
+        turn_id,
+    );
+    state.append(&changes)?;
+    state.apply(&changes);
+    Ok(())
+}
+
+/// 超额批次：原调用与未执行回执同一批落盘，不留 running 占位。
+pub(crate) fn stage_unexecuted(
+    state: &mut SessionState,
+    target: Target<'_>,
+    turn_id: &str,
+    record: &Value,
+    calls: &[Value],
+    code: &str,
+    response: Option<(&Value, &str)>,
+) -> crate::errors::Result<()> {
+    let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
+    let directory = crate::core::artifacts_dir(state.journal.path());
+    let mut referenced = Vec::with_capacity(calls.len());
+    let mut messages = Vec::with_capacity(calls.len() + 1);
+    let mut changes = Vec::new();
+    for call in calls {
+        let mut entry = call.clone();
+        entry["arguments"] =
+            reference_arguments(call["arguments"].as_str().unwrap_or_default(), &directory)?;
+        referenced.push(entry);
+        changes.push(change(
+            call_id(call),
+            rejected(call, record, turn_id, code, &directory)?,
+        ));
+        messages.push(tool_value(call, &error_text(code), true));
+    }
+    messages.insert(0, assistant_value(&referenced, response));
+    append_messages(
+        &mut changes,
+        &target.record_id(),
+        &conversation,
+        messages,
+        turn_id,
+    );
+    state.append(&changes)?;
+    state.apply(&changes);
+    Ok(())
 }
 
 /// 同一提交保存准派发组全部 prepared 与可能派发事实。停止、关闭或原期限

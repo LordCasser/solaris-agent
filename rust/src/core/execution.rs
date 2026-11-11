@@ -12,6 +12,7 @@ mod generation;
 mod interactive;
 mod r#loop;
 pub(crate) mod qualification;
+pub(crate) mod tree_quota;
 mod workflow;
 
 pub(crate) use compaction::{Overflow, compact_before_dispatch, recover_overflow};
@@ -119,7 +120,7 @@ pub(crate) fn prepare(
     sources: &[String],
     attribution: Attribution,
     deadline: Option<&str>,
-) -> Result<(String, Value, String)> {
+) -> Result<Option<(String, Value, String)>> {
     prepare_qualified(
         session,
         sampling,
@@ -143,7 +144,7 @@ pub(crate) fn prepare_qualified(
     attribution: Attribution,
     deadline: Option<&'_ str>,
     qualification: Option<&dyn qualification::Qualification>,
-) -> Result<(String, Value, String)> {
+) -> Result<Option<(String, Value, String)>> {
     qualification::check(session, qualification)?;
     let bounded = |error| expiry_first(deadline, error);
     let (reference, mut request) = build_request(sampling, messages, specs, attribution);
@@ -154,14 +155,23 @@ pub(crate) fn prepare_qualified(
     if !sources.is_empty() {
         request["sources"] = json!(sources);
     }
-    qualification::qualified(session, qualification, |state| {
-        state.append(&[crate::session::change(
+    let submission_id = request["owner"]["submissionId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let committed = tree_quota::commit_model_changes(
+        session,
+        &submission_id,
+        &[crate::session::change(
             format!("request:{reference}"),
             request.clone(),
-        )])?;
-        Ok(())
-    })
+        )],
+        qualification,
+    )
     .map_err(bounded)?;
+    if committed != tree_quota::ModelFreeze::Committed {
+        return Ok(None);
+    }
     session.check("execute").map_err(bounded)?;
     qualification::check(session, qualification)?;
     let secret = session
@@ -172,7 +182,7 @@ pub(crate) fn prepare_qualified(
         return Err(Error::deadline());
     }
     qualification::check(session, qualification)?;
-    Ok((reference, request, secret))
+    Ok(Some((reference, request, secret)))
 }
 
 /// 用冻结输出上限检查严格输入预算后发送一次,并以协作取消作为另一个等待点。

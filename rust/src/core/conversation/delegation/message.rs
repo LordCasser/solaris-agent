@@ -6,6 +6,7 @@ use super::state;
 use crate::core::context::build_interactive_messages;
 use crate::core::conversation::inbox::{self, TargetKind};
 use crate::core::execution::qualification::{self, Qualification};
+use crate::core::execution::tree_quota::{self, ModelFreeze};
 use crate::core::execution::{Carrier, Dispatch, attribution, stop_text};
 use crate::core::model::selection;
 use crate::core::model::{
@@ -257,10 +258,15 @@ async fn ask(
     request["historySource"] = history.history_source.clone();
     request["historyUntilCommit"] = json!(history.until_commit);
     selection::attach_sources(&mut request, record)?;
-    qualification::qualified(session, qualification, |state| {
-        state.append(&[change(format!("request:{reference}"), request.clone())])?;
-        Ok(())
-    })?;
+    if tree_quota::commit_model_changes(
+        session,
+        request_id,
+        &[change(format!("request:{reference}"), request.clone())],
+        qualification,
+    )? != ModelFreeze::Committed
+    {
+        return Ok(None);
+    }
     session.check("execute")?;
     qualification::check(session, qualification)?;
     let secret = session.resolve_secret_for(sampling.provider)?;

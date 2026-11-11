@@ -150,7 +150,7 @@ async fn round(
         &submission.request_id,
         Purpose::Answer,
     );
-    let frozen = prepare(
+    let Some(frozen) = prepare(
         session,
         sampling,
         selected.messages(),
@@ -159,7 +159,10 @@ async fn round(
         &sources,
         attribution,
         deadline,
-    )?;
+    )?
+    else {
+        return Ok(Flow::Stopped);
+    };
     let Some(mut frozen) = compact_before_dispatch(
         session,
         submission,

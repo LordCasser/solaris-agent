@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::{arguments, dispatch, evidence, projection, read_artifact, receipt};
 use crate::core::execution::qualification::{self, Qualification};
+use crate::core::execution::tree_quota::{self, ToolAdmission};
 use crate::definitions::ToolDefinition;
 use crate::errors::{Error, Result};
 use crate::session::{Session, Submission, Target};
@@ -66,29 +67,61 @@ pub(crate) async fn run_batch(
     calls: &[Value],
     response: Option<(&Value, &str)>,
 ) -> Result<Flow> {
-    if over_limit(session, record, batch, calls.len())? {
-        return Err(Error::new("tool-limit", 400));
-    }
     let parallel = session.channel().max_concurrent_tools().unwrap_or(1) > 1;
-    if parallel {
-        receipt::commit_parallel_assistant(
-            session,
-            batch.target,
-            batch.turn,
-            record,
-            calls,
-            batch.qualification.as_deref(),
-            response,
-        )?;
-    } else {
-        receipt::commit_assistant(
-            session,
-            batch.target,
-            batch.turn,
-            calls,
-            batch.qualification.as_deref(),
-            response,
-        )?;
+    let host_limit = session.channel().max_tool_calls();
+    let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
+    let mixed_end = calls.iter().any(|call| call["name"] == "end");
+    let admission = qualification::qualified(session, batch.qualification.as_deref(), |state| {
+        if session.closing() || state.settled_for(&request_id) {
+            return Ok(ToolAdmission::Settled);
+        }
+        match tree_quota::admit_tool_batch(state, &request_id, calls) {
+            ToolAdmission::Settled => Ok(ToolAdmission::Settled),
+            ToolAdmission::Over => {
+                receipt::stage_unexecuted(
+                    state,
+                    batch.target,
+                    batch.turn,
+                    record,
+                    calls,
+                    tree_quota::TOOL_CODE,
+                    response,
+                )?;
+                Ok(ToolAdmission::Over)
+            }
+            ToolAdmission::Execute => {
+                if host_over(state, host_limit, &request_id, batch, calls.len())? {
+                    return Err(Error::new("tool-limit", 400));
+                }
+                let reserve = tree_quota::stored_limit(
+                    state.input(&request_id).and_then(|input| input.get("selection")),
+                    "maxToolCalls",
+                )
+                .is_some();
+                let placeholder = if reserve {
+                    (parallel && !mixed_end) || !(mixed_end && calls.len() > 1)
+                } else {
+                    parallel
+                };
+                receipt::stage_declaration(
+                    state,
+                    batch.target,
+                    batch.turn,
+                    calls,
+                    placeholder.then_some(record),
+                    response,
+                )?;
+                Ok(ToolAdmission::Execute)
+            }
+        }
+    })?;
+    match admission {
+        ToolAdmission::Settled => return Ok(Flow::Settled),
+        ToolAdmission::Over => {
+            tree_quota::fail_tree(session, &request_id, tree_quota::TOOL_CODE)?;
+            return Ok(Flow::Settled);
+        }
+        ToolAdmission::Execute => {}
     }
     if calls.iter().any(|call| call["name"] == "end") {
         if calls.len() > 1 {
@@ -120,34 +153,29 @@ pub(crate) async fn run_batch(
     Ok(Flow::Continue)
 }
 
-/// 本批是否超出 maxToolCalls:调查按同输入同 scoped 稳定 key 的历次 turn 计数。
-/// 其他对话维持原 turn 额度；判定发生在提交任何本批事实前。
-fn over_limit(
-    session: &Session,
-    record: &Value,
+/// 本批是否超出 channel 的 maxToolCalls。调查按同输入同 scoped 稳定 key 的历次 turn 计数。
+/// 调用方已持有状态锁。树额度先于这条宿主上限判定。
+fn host_over(
+    state: &crate::session::SessionState,
+    limit: Option<u64>,
+    request_id: &str,
     batch: &Batch<'_>,
     incoming: usize,
 ) -> Result<bool> {
-    let Some(limit) = session.channel().max_tool_calls() else {
+    let Some(limit) = limit else {
         return Ok(false);
     };
     let used = match batch.target {
         Target::Investigation(key) => {
-            session
-                .investigation_usage(
-                    record["requestId"].as_str().unwrap_or_default(),
-                    key,
-                    batch.turn,
-                )?
-                .1
+            crate::session::investigation_usage_of(state, request_id, key, batch.turn)?.1
         }
-        _ => session
-            .calls()
-            .iter()
+        _ => state
+            .calls
+            .values()
             .filter(|call| call["turnId"] == batch.turn)
             .count() as u64,
     };
-    Ok(used + incoming as u64 > limit)
+    Ok(used.saturating_add(incoming as u64) > limit)
 }
 
 /// 采纳模型的 toolCalls:逐条分配新的 callRef 并校验 provider 事实形状。

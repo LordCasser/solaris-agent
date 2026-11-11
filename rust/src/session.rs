@@ -44,7 +44,9 @@ mod workflow;
 pub use activity::ActivityQuery;
 pub use facts::ToolFactsQuery;
 pub use handle::{Authorize, Decision, ResolveCredential, Session};
-pub(crate) use handle::{DelegationBinding, ResolvedConfiguration, SessionParts};
+pub(crate) use handle::{
+    DelegationBinding, ResolvedConfiguration, SessionParts, investigation_usage_of,
+};
 pub(crate) use history::ContextHistory;
 pub use history::MessageQuery;
 pub use input_list::InputQuery;

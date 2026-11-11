@@ -1,6 +1,7 @@
 //! 预算与 endpoint `context-overflow` 共用一次压缩机会。
 //!
-//! 调查与委派 child 走同一入口。摘要计入调查既有 `maxModelCalls`，不另建输入树额度。
+//! 调查与委派 child 走同一入口。摘要计入调查既有 `maxModelCalls`。
+//! 输入 selection 固定了 `maxModelCalls` 时，摘要还占整棵外部 submission 的共享额度。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};

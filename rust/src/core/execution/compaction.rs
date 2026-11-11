@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::qualification::{self, Qualification};
+use super::tree_quota::{self, ModelFreeze};
 use super::{Dispatch, dispatch_qualified as dispatch, expiry_first};
 use crate::core::context::build_interactive_messages;
 use crate::core::context::compaction::{
@@ -132,19 +133,14 @@ pub(crate) async fn compact_before_dispatch(
     let mut marker = request.clone();
     marker["compactionAttempted"] = json!(true);
     let input_id = owner_request_id(request, submission).to_owned();
-    if !qualification::qualified(session, qualification, |state| {
-        if session.closing() || state.settled_for(&input_id) {
-            return Ok(false);
-        }
-        let changes = [
-            change(format!("request:{reference}"), marker),
-            change(compaction_key(reference), fact.clone()),
-            change(format!("request:{summary_ref}"), summary.clone()),
-        ];
-        state.append(&changes)?;
-        state.apply(&changes);
-        Ok(true)
-    })? {
+    let changes = [
+        change(format!("request:{reference}"), marker),
+        change(compaction_key(reference), fact.clone()),
+        change(format!("request:{summary_ref}"), summary.clone()),
+    ];
+    if tree_quota::commit_model_changes(session, &input_id, &changes, qualification)?
+        != ModelFreeze::Committed
+    {
         return Ok(None);
     }
     let candidate = sample_summary(
@@ -197,18 +193,16 @@ pub(crate) async fn compact_before_dispatch(
     if expired(deadline) {
         return Err(Error::deadline());
     }
-    if !qualification::qualified(session, qualification, |state| {
-        if session.closing() || state.settled_for(&input_id) {
-            return Ok(false);
-        }
-        let changes = [
-            change(compaction_key(reference), adopted(&fact, &replacement_ref)?),
-            change(format!("request:{replacement_ref}"), replacement.clone()),
-        ];
-        state.append(&changes)?;
-        state.apply(&changes);
-        Ok(true)
-    })? {
+    let changes = [
+        change(
+            compaction_key(reference),
+            adopted(&fact, &replacement_ref)?,
+        ),
+        change(format!("request:{replacement_ref}"), replacement.clone()),
+    ];
+    if tree_quota::commit_model_changes(session, &input_id, &changes, qualification)?
+        != ModelFreeze::Committed
+    {
         return Ok(None);
     }
     Ok(Some((replacement_ref, replacement, secret.clone())))

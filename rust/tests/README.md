@@ -8,6 +8,8 @@
 
 **文件**
 
+- `tree_limits.rs`：D7 输入树共享额度。selection 上的 `maxModelCalls` / `maxToolCalls` 由根采样、调查、child、ask 与摘要共用；未声明时仍是 conversation 的 `model-limit` / `tool-limit`。同一 callRef 的纯计数在 `tree_quota` 模块测试里。
+
 - `skills.rs`：D4 skills 目录发现与私有快照（5 项，镜像 `python/tests/test_skills.py`）。新 session 只扫描一次；公开视图、journal 与观察都不含正文或目录；发送时才把选中正文附到协议副本。`open`/`recover`/`rebind` 在目录被移走后仍用原快照。未选中的 skill 不要求 `read`；选中项在接纳时按当前 `read` 拒绝则零写入。
 - `output_stream_limits.rs`：默认 Chat Completions 经真实 `AgentServer` 验证语义正文与传输流双上限（分帧大流、300KB 与精确 1 MiB 正文、语义/传输超限及 usage 保留、`streamByteLimit`、单帧 1 MiB、推理与工具参数共享额度、wire 名匹配、非法声明 `invalid-model`）。公式本身在 `llm/chat_completions.rs` 的单元测试。
 
