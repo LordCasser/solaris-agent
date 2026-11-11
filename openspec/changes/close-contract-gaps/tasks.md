@@ -28,7 +28,7 @@
 | loop 有限轮预算 | ⬜ | ⬜ | ⬜ |
 | 委派出生工具上限(D8①) | ✅ | ⬜ | ⬜ |
 | 委派材料来源/消息唤醒/ask 扣额(D8 余三项) | ⬜ | ⬜ | ⬜ |
-| 输出正文与传输流双上限 | ✅ | ✅ | ⬜ |
+| 输出正文与传输流双上限 | ✅ | ✅ | ✅ |
 | watch 背压与断点续订(下游反馈) | ⬜ | ⬜ | ⬜ |
 
 ## B 会话管理面(已坐实:session-service 四条 Requirement)
@@ -82,7 +82,7 @@
 - [x] D4 skills 发现/私有快照/按输入选择:Python(df0ce83);TS/Rust 待派。
 - [x] D5 blocked 显式续行:Python(4eb637f);TS/Rust 待派。
 - [x] D8 第一项(委派出生工具上限):Python(0c9cfbb);TS/Rust 待派。
-- [ ] D7 输入树额度;D8 其余三项(材料来源/消息唤醒/ask 扣额);D9 中断摘要续做;Rust 双上限;D4/D5/D8①/D9 触发 的 TS/Rust 镜像。
+- [ ] D7 输入树额度;D8 其余三项(材料来源/消息唤醒/ask 扣额);D9 中断摘要续做;D4/D5/D8①/D9 触发 的 TS/Rust 镜像。
 
 ## 审计坐实的其余 P0
 
@@ -94,7 +94,7 @@
 
 ## 下游反馈登记(2026-11-10,SuperAgent-master 真实模型联调)
 
-- [x] 输出上限改造(已升级为双上限方案):语义量为主 + 传输字节兜底,`streamByteLimit` 可覆盖传输上限;根 spec 新增「输出正文与传输流各自有界」;Python/TS 已交付,Rust 待补。
+- [x] 输出上限改造(已升级为双上限方案):语义量为主 + 传输字节兜底,`streamByteLimit` 可覆盖传输上限;根 spec 新增「输出正文与传输流各自有界」;Python/TS/Rust 均已交付。
 - [ ] `watch` 断点续订:重订阅支持从已消费位置(commitSeq 水位)只发增量,或明确"重放 backlog"为合同行为;需先定断点语义,属共同合同改动,三语言同步。
 - [ ] 明确 delta 预览是否计入 32 条通知预算,并在三语言 README 写清计数口径。
 
@@ -102,3 +102,13 @@
 
 - Python 1292/0(1626 subtests)、TypeScript 2207/0、Rust 1148/0、Rust mcp feature 7/0、example HTTP 7/0。
 - 两处回归已定位并修复:Python 空 selection 改写历史字节(d060b19);Rust loop 并发失败为测试时钟隔离缺陷(`tests/loop.rs` 两个用例缺 CLOCK_LOCK,11552ed),非实现回归。
+
+### 2026-11-11 追加:流式响应可诊断性(已核实)
+
+- `python/src/solaris_agent/llm/chat_completions.py:271` 对 `200 + 非 text/event-stream` 直接抛 `ModelError("invalid-stream")`,不解析 JSON 错误体;三语言同形。下游在并发 ask 时遇到网关 `200 + application/json` 错误体,只能看到 `invalid-stream`,无法判断是否重试。
+- 待办:非 SSE 响应体可解析为 `{"error":{...}}` 时,给出可判定的稳定码(区分"上游明确报错"与"帧形状不符"),并按上游错误分类设置 `retryable`;不引入全局宽松解析开关(避免 prepared/授权语义随配置漂移)。tool_calls delta 的 `index` 缺失仍应拒绝(参数拼装正确性优先),`type` 缺省可视为 `function`。
+
+### 2026-11-11 追加:作用域语义已核实(无需改动)
+
+- `investigationRef` 在 Python `core/surface/fact_scope.py` 经 `index.program(root, canonical)` 与 `tree[0] == root` 过滤,确实聚合调查根及其全部后代;推荐宿主使用 activity 返回的不透明引用,不要手工拼 `conversation:*`(实现对内部 key 较宽松,不构成可依赖接口)。
+- `read_artifact` 只接受回执发出的不透明 `artifactRef`;虚拟路径 `/artifact/...` 属 `read_file` 面。不提供 `path → ref` 解析,否则会重建存在性探测面。
