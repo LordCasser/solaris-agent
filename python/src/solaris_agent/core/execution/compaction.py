@@ -40,6 +40,7 @@ from ..model.request import reestimate_budget
 from ..surface import snapshot
 from ...errors import ModelError, ServiceError
 from ...llm import estimate_input_tokens
+from ...records.checkpoint import investigation_turns
 from ...records.closure import closed_step_ends
 from ...util.ids import new_ref
 from ...util.json_copy import clone
@@ -84,10 +85,11 @@ async def compact_before_dispatch(carrier, source, entry, record, frozen,
         return frozen
     if budget is None or not _compressible(request):
         return frozen
-    if unfinished(carrier, record):
+    if unfinished(carrier, record, _frozen_conversation(request)):
         # This position's one opportunity is already committed and still open:
         # the crash left it to recovery, and this round must not open a second
-        # summary for the same input. The input lands as a budget failure.
+        # summary for the same position. Another conversation of the input owns
+        # its own opportunity. The input lands as a budget failure.
         return frozen
     messages = history.original
     previous = history.compaction
@@ -307,14 +309,15 @@ def _adopt(carrier, record, budget, frozen, span, messages, summary_ref, text,
     return replacement_ref, replacement
 
 
-def unfinished(carrier, record) -> list:
+def unfinished(carrier, record, conversation_key=None) -> list:
     """Every compaction this input left committed but unfinished.
 
     A compaction stays unfinished while its record carries no `replacement`,
-    its source request is still this input's latest answer request, and the
-    summary request it froze is on record. Two readers share this fact:
-    recovery resumes exactly that position after a crash, and the trigger
-    refuses to spend it again when the same input reaches a new round.
+    its source request is still the latest answer of its own conversation and
+    turn, and the summary request it froze is on record. Two readers share this
+    fact: recovery takes every position the interrupted input left behind, and
+    the trigger asks only about the conversation whose round it is preparing —
+    another conversation of the same input owns its own opportunity.
     """
     session = _session(carrier)
     request_id = record.get("requestId")
@@ -334,7 +337,10 @@ def unfinished(carrier, record) -> list:
         if (not isinstance(summary, dict) or summary.get("purpose") != "summary"
                 or summary.get("summaryFor") != source):
             raise ServiceError("corrupt-session", 503)
-        if _superseded(records, source, request_id):
+        if _superseded(records, source, request, request_id):
+            continue
+        if (conversation_key is not None
+                and _frozen_conversation(request) != conversation_key):
             continue
         found.append({"source": source, "sourceRequest": request,
                       "summary": span["summary"], "summaryRequest": summary,
@@ -416,19 +422,44 @@ def _owned_answer(request, request_id) -> bool:
     return isinstance(owner, dict) and owner.get("submissionId") == request_id
 
 
-def _superseded(records, source, request_id) -> bool:
-    """Whether a later answer request for the same input replaced the source.
+def _frozen_conversation(request) -> str | None:
+    """The conversation one frozen answer request belongs to, if it names one."""
+    owner = request.get("owner") if isinstance(request, dict) else None
+    key = owner.get("conversationKey") if isinstance(owner, dict) else None
+    return key if isinstance(key, str) and key else None
 
-    Journal records keep first-insertion order, which is commit order, so the
-    source is current exactly while no answer request of that input follows it.
+
+def _superseded(records, source, request, request_id) -> bool:
+    """Whether a later answer in the source's own conversation replaced it.
+
+    A summary serves exactly one request, so only that request's own
+    conversation can move the position on: a later answer there, inside the
+    turn scope `investigation_turns` gives that conversation, is what retires
+    the frozen summary. Another conversation of the same input — a delegated
+    child, an investigation, the parent it belongs to — freezes answers of its
+    own and replaces nothing here, and neither does a summary or an ask. Journal
+    records keep first-insertion order, which is commit order, so "later" is
+    simply every request after the source's own reference.
     """
+    conversation_key = _frozen_conversation(request)
+    if conversation_key is None:
+        return False
+    owner = request["owner"]
+    turn_id = owner.get("turnId")
+    # A conversation without a turn identity can only be compared as a whole;
+    # an investigation keeps every turn its recovery gave it in one scope.
+    turns = (investigation_turns(records, conversation_key, turn_id)
+             if isinstance(turn_id, str) and turn_id else None)
     seen = False
     for key, value in records.items():
         if key == "request:" + source:
             seen = True
         elif (seen and key.startswith("request:")
                 and _owned_answer(value, request_id)):
-            return True
+            later = value["owner"]
+            if (later.get("conversationKey") == conversation_key
+                    and (turns is None or later.get("turnId") in turns)):
+                return True
     return False
 
 
