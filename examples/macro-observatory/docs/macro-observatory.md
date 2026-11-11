@@ -369,3 +369,12 @@ ori5 已构建并部署金融提交 `6bf0898`，包含此前 `65ad9df` 的 SDK �
 ori5已部署 `c530ffa`。服务器端Search最小请求HTTP200，运行配置存在DEEPSEEK_API_KEY、已移除TAVILY_API_KEY；GLM模型、131072输出上限和113篇知识库不变。首次真实小时/每日监测均completed且publication=held，publicationErrors为空；每轮macro_snapshot和end各成功一次，没有工具失败或归档纠偏。两份快照各保存1条Global来源、4项检索缺口；全球休市期间quotes/indicators为空，本轮没有重要新增信息，因此没有增加留档、简报或预测。
 
 升级前全量备份 `~/services/solaris-macro-state/data-before-deepseek-20261031.tar.gz`（0600），在断网副本验证新业务代码可读旧SDK运行记录后更新服务，不清空Runtime。`deepseek-20261031-before.json` 与 `deepseek-20261031-verification.json` 比对原45份报告、181份快照、124项预测、14份每日校准、9条留档正文和既有评分/去重标记均不变；本轮只增加2份监测快照。服务、页面入口和原Compose数据卷沿用；main未修改。
+
+### 2026-11-11 升级记录
+
+- 基线：示例源码与 vendored SDK 均来自 `2fa284b`（含 MCP 双路注册、配置读写/skills/blocked 续行，以及输出正文与传输流双上限）。
+- 升级前备份：`~/services/solaris-macro-state/data-before-upgrade-20261111-0149.tar.gz`（68 MB）。
+- 镜像留档：`solaris-macro-macro:before-sdk-20261111`（升级前）、`solaris-macro-macro:new-20261111b`（本次）。
+- 数据核对：升级前 `reports=67, snapshots=293`；升级后 `reports=67, snapshots=297`（新轮次继续写入，无丢失）。
+- 路由核对：`GET /api/status`、`GET /api/latest` → 200；`GET /api/reports?limit=1` → 400（GET 不接受参数）；`POST /api/reports/queries` → 200；未知字段 → 422；`POST /api/market-history/queries`（真实品种）→ 200。
+- 凭证：服务器 `.env` 原先缺少 `DEEPSEEK_API_KEY`（仍是 Tavily 版本），本次补入并以 0600 保存；该缺失在升级前就已导致旧镜像无法启动。
