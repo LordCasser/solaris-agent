@@ -396,6 +396,17 @@ async fn sample_summary(
             qualification::record_attempt(session, qualification, input_id, reference, &terminal)?;
             return Err(error);
         }
+        // 摘要请求带着它服务的请求的来源,所以同一窗口一并复核:被拒的摘要
+        // 不登记 pending,provider 不会收到这份原文的投影。
+        if let Err(error) =
+            crate::core::model::skill_text::authorize_request_read(session, request)
+        {
+            let error = expiry_first(deadline, error);
+            let mut terminal = failed_attempt(&error.code, None);
+            terminal["number"] = json!(number);
+            qualification::record_attempt(session, qualification, input_id, reference, &terminal)?;
+            return Err(error);
+        }
         let mut pending = pending_attempt();
         pending["number"] = json!(number);
         if !qualification::record_attempt(session, qualification, input_id, reference, &pending)? {

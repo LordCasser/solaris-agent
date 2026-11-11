@@ -96,6 +96,9 @@ pub(crate) async fn join_children(
 /// 完成以 `conversation-forbidden` 失败;授权不可确认以 `authorization-unavailable`
 /// 停住,消息与恢复位置都保留。三者都不是把已接纳消息静默丢弃的成功。
 ///
+/// 来源检查与 join 都会重入宿主,所以每次回到这条路径后都重读本次输入的期限:
+/// 回调期间到期的完成按 `deadline` 失败,不成为一次迟到的成功。
+///
 /// join 期间新接纳的消息留给下一轮判定:消息消费返回 true 时调用方继续
 /// 循环,完成由下一个模型轮次裁定。
 pub(crate) async fn ready_to_finish(
@@ -108,6 +111,10 @@ pub(crate) async fn ready_to_finish(
 ) -> Result<bool> {
     // 每条待投递消息按它在接纳时冻结的来源检查接收方当前 read;空来源不问宿主。
     let gate = message::completion_pending(session, target, turn_id)?;
+    // 来源检查重入宿主:回调期间到期时,期限先于这次成功候选(与停止决定同序)。
+    if crate::util::expired(record["deadlineAt"].as_str()) {
+        return Err(Error::deadline());
+    }
     if message::consume_qualified(session, target, turn_id, qualification)? {
         return Ok(false);
     }
@@ -132,7 +139,13 @@ pub(crate) async fn ready_to_finish(
         return Ok(false);
     }
     match gate_error(session, target, &gate) {
-        None => Ok(true),
+        None => {
+            // join 与最后一次来源检查都重入过宿主:到期同样先于这次成功候选。
+            if crate::util::expired(record["deadlineAt"].as_str()) {
+                return Err(Error::deadline());
+            }
+            Ok(true)
+        }
         Some(error) => Err(error),
     }
 }

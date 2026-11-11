@@ -1,7 +1,10 @@
-//! 发送时才把选中的 skill 正文附到协议消息副本上。
+//! 发送时把选中的 skill 正文附到协议消息副本上,并检查请求的整份来源。
 //!
-//! 冻结请求只留 `skill:<id>` 来源。正文来自 session 的私有快照,不回写日志,
-//! 也不进入上下文估算。
+//! 冻结请求只留来源标识。正文来自 session 的私有快照,不回写日志,也不进入
+//! 上下文估算。[`outbound`] 是每次 provider 派发都要经过的正文投影;来源的
+//! 当前 `read` 由各真实发送点在登记 pending attempt 之前自行调用
+//! [`authorize_request_read`]——转述材料在接纳时可读、发送前可能已被撤销,
+//! 被拒的派发不能留下一条会被当作花费的 attempt。
 
 use serde_json::{Value, json};
 
@@ -43,9 +46,26 @@ pub(crate) fn authorize_saved_skills(session: &Session, request: &Value) -> Resu
     authorize_skill_read(session, &skill_source_names(request.get("sources")))
 }
 
+/// 一份冻结请求即将发送的全部来源,不只是 `skill:`。
+///
+/// 缺字段是没有来源;其他形状按会话损坏处理,不静默收窄材料闭包。
+fn request_sources(request: &Value) -> Result<Vec<String>> {
+    Ok(crate::records::read_sources::call_sources(request)?.unwrap_or_default())
+}
+
+/// 对请求自己的整份来源做一次当前 `read`。
+///
+/// 每个真实发送点在最后一次宿主回调之后、登记 pending attempt 之前调用它;
+/// generation 在登记前查一次,并在登记后的最后 execute 回调之后再查一次。
+/// 拒绝经调用方既有失败路径落地(`forbidden`),不可确认落 `blocked`。
+pub(crate) fn authorize_request_read(session: &Session, request: &Value) -> Result<()> {
+    authorize_skill_read(session, &request_sources(request)?)
+}
+
 /// 给协议准备一份请求副本,把快照正文接在消息后面。
 ///
-/// 没有选中的 skill 时原样借用,不授权。快照缺正文是 `corrupt-session`。
+/// 没有选中的 skill 时原样借用。快照缺正文是 `corrupt-session`。这里只做
+/// 正文投影:来源授权是调用方登记 attempt 前的独立步骤,不在投影里重复。
 pub(crate) fn outbound<'a>(
     session: &Session,
     request: &'a Value,
@@ -54,7 +74,6 @@ pub(crate) fn outbound<'a>(
     if sources.is_empty() {
         return Ok(std::borrow::Cow::Borrowed(request));
     }
-    authorize_skill_read(session, &sources)?;
     let Some(existing) = request.get("messages").and_then(Value::as_array) else {
         return Err(corrupt());
     };

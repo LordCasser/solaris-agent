@@ -202,6 +202,20 @@ async fn round(
             )?;
             return Err(error);
         }
+        // History 只是请求的依据;选中的 skill 与已消费内部消息转述的材料
+        // 在冻结请求自己的 `sources` 上。同一窗口检查整份请求来源:被拒时
+        // 不登记 pending,provider 零调用。
+        if let Err(error) =
+            crate::core::model::skill_text::authorize_request_read(session, &request)
+        {
+            let error = bounded(error);
+            session.record_attempt(
+                &submission.request_id,
+                &reference,
+                &failed_attempt(&error.code, None),
+            )?;
+            return Err(error);
+        }
         // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
         let pending = pending_attempt();
         if !session.record_attempt(&submission.request_id, &reference, &pending)? {

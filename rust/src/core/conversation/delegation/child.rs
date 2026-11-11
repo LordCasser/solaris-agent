@@ -27,7 +27,8 @@ use crate::core::model::Sampling;
 use crate::core::model::selection::{self, apply};
 use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::core::tool::{
-    Batch, FEEDBACK, Flow, OBLIGATION, adopted_calls, request_specs, run_batch, stage_open_closures,
+    Batch, FEEDBACK, Flow, OBLIGATION, adopted_calls, receipt, request_specs, run_batch,
+    stage_open_closures,
 };
 use crate::definitions::{Channel, ToolDefinition};
 use crate::errors::{Error, Result};
@@ -527,6 +528,22 @@ pub(crate) async fn drive(
                 }
                 return Err(error);
             }
+            // child 冻结请求自己的来源也要在同一窗口按当前 read 复核:
+            // History 依据不等于请求上的 skill/转述材料。被拒不登记 pending。
+            if let Err(error) =
+                crate::core::model::skill_text::authorize_request_read(session, &request)
+            {
+                if !qualification::record_attempt(
+                    session,
+                    qualification.as_deref(),
+                    &request_id,
+                    &reference,
+                    &failed_attempt(&error.code, None),
+                )? {
+                    return Ok(());
+                }
+                return Err(error);
+            }
             // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
             let pending = pending_attempt();
             if !qualification::record_attempt(
@@ -621,6 +638,20 @@ pub(crate) async fn drive(
             }
         };
         let (reference, result) = sent;
+        // carrier 自己的终态是迟到结果的唯一门:局部取消只把 child 自己的记录
+        // 写成 cancelled,接纳它的输入仍在运行,所以 input-settled 看不见它。
+        if let Some(code) = own_close_code(session, key)? {
+            discard_late(session, key, &turn, &result, &code)?;
+            return Ok(());
+        }
+        if session.input_settled(&request_id) {
+            let code = {
+                let state = session.lock();
+                receipt::settled_close_code(&state, &request_id)
+            };
+            discard_late(session, key, &turn, &result, &code)?;
+            return Ok(());
+        }
         if !has_calls(&result) {
             remember_plain(session, key, &result, &reference, qualification.as_deref())?;
             continue;
@@ -685,8 +716,12 @@ async fn run_child_batch(
                 Ok(ready) => ready,
                 // 完成门的来源复查不能确认:这不是本 child 的终态。end 回执照常
                 // 配对、消息保持 pending、child 保持 working,检查点交给接纳它的
-                // 输入([`block_owner`]),驱动就此停下等那次恢复重新驱动。
+                // 输入([`block_owner`]),驱动就此停下等那次恢复重新驱动。已被
+                // 停止/取消批收尾的 child 保持自己的终态,不再交出检查点。
                 Err(error) if error.code == "authorization-unavailable" => {
+                    if session.closing() || own_close_code(&session, &key)?.is_some() {
+                        return Ok(false);
+                    }
                     receipts::commit_deferred(
                         &session,
                         Target::Child(&key),
@@ -700,6 +735,30 @@ async fn run_child_batch(
                 }
                 Err(error) => return Err(error),
             };
+            // 来源检查重入宿主:回调之后重读关闭闸门、这条对话自己的终态与接纳
+            // 它的输入。任一在回调期间先移动,这次候选就不再是它的完成——终态由
+            // 那一批拥有,end 回执也已由它配对,这里不写第二份。
+            if session.closing() || own_close_code(&session, &key)?.is_some() {
+                return Ok(false);
+            }
+            let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
+            if session.input_settled(&request_id) {
+                let code = {
+                    let state = session.lock();
+                    receipt::settled_close_code(&state, &request_id)
+                };
+                close_qualified(
+                    &session,
+                    &key,
+                    "failed",
+                    Some(&code),
+                    None,
+                    &[],
+                    qualification.as_deref(),
+                )?;
+                wait_graph::notify(&session);
+                return Ok(false);
+            }
             if !ready {
                 receipts::commit_deferred(
                     &session,
@@ -757,6 +816,14 @@ fn commit_completed(
         if conversation["status"] != "working" {
             return Ok(());
         }
+        // 收尾检查之后仍可能先落一份停止决定或开始关闭:那些事实拥有终态。
+        if session.closing()
+            || conversation["requestId"]
+                .as_str()
+                .is_some_and(|request_id| state.settled_for(request_id))
+        {
+            return Ok(());
+        }
         if state.turns.get(turn) != Some(&previous) {
             return Err(Error::new("invalid-workflow-call", 409));
         }
@@ -796,6 +863,85 @@ fn push_messages(
         ));
         conversation["messageCount"] = json!(index + 1);
     }
+}
+
+/// child 自己的终态原因;仍在 `working` 时是 None。
+///
+/// 局部取消只把这条对话记录写成终态,接纳它的输入继续运行,所以输入自己的收束态
+/// 看不见它。记录自身的 status 才是迟到结果必须先通过的门,原因取那份终态里已经
+/// 保存的 `code`,不按父输入猜。
+fn own_close_code(session: &Session, key: &str) -> Result<Option<String>> {
+    let (status, code) = {
+        let state = session.lock();
+        let child = state.child(key).ok_or_else(corrupt)?;
+        (
+            child.conversation["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            child.conversation["code"].as_str().map(str::to_owned),
+        )
+    };
+    if status == "working" {
+        return Ok(None);
+    }
+    Ok(Some(code.unwrap_or(status)))
+}
+
+/// 一次落在 carrier 已终态之后的模型结果:只做有限收尾,不开新的工作。
+///
+/// 已保存的决定已经赢了:不派发、不提交完成、不改写终态与候选。带 toolCalls 的
+/// 批次先把声明入史,再由这条对话自己的收束原因把调用闭合(未派发的调用按
+/// `not-executed` 闭合),声明与回执因此都恰一条并互相配对;纯文本没有要保留的
+/// 完成动作,只闭合既有批次留下的未配对调用。
+fn discard_late(
+    session: &Session,
+    key: &str,
+    turn: &str,
+    result: &Value,
+    code: &str,
+) -> Result<()> {
+    let declared = has_calls(result);
+    let calls = if declared {
+        adopted_calls(result)?
+    } else {
+        Vec::new()
+    };
+    let target = Target::Child(key);
+    qualification::qualified(session, None, |state| {
+        if declared {
+            receipt::stage_declaration(state, target, turn, &calls, None, None)?;
+        }
+        let request_id = state
+            .child(key)
+            .and_then(|child| child.conversation["requestId"].as_str().map(str::to_owned))
+            .ok_or_else(corrupt)?;
+        let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
+        let mut changes = Vec::new();
+        let mut messages = Vec::new();
+        stage_open_closures(
+            state,
+            target,
+            &mut changes,
+            &mut messages,
+            turn,
+            &request_id,
+            code,
+        );
+        if changes.is_empty() {
+            return Ok(());
+        }
+        append_messages(
+            &mut changes,
+            &target.record_id(),
+            &conversation,
+            messages,
+            turn,
+        );
+        state.append(&changes)?;
+        state.apply(&changes);
+        Ok(())
+    })
 }
 
 /// 保存一次普通文本停顿,再把缺失 end 的完成协议反馈注入同一 child。
@@ -951,7 +1097,8 @@ pub(crate) fn cancel(
         Ok(())
     })?;
     wait_graph::notify(session);
-    cancel_tasks(session, Some(turn));
+    // 只停这次点名的那棵子树:同 turn 的兄弟保住自己的驱动。
+    cancel_subtree(session, &target);
     Ok(json!({"conversationId": conversation_id, "status": "cancelled"}))
 }
 
@@ -1084,7 +1231,18 @@ pub(crate) fn cancel_tasks(session: &Session, turn_id: Option<&str>) {
         None => session.lock().children.keys().cloned().collect(),
         Some(turn) => state::children_of(session, turn),
     };
-    let mut pending = roots;
+    for key in roots {
+        cancel_subtree(session, &key);
+    }
+}
+
+/// 只停一棵 child 子树的驱动任务(含后代)并发出协作取消。
+///
+/// `conversation_cancel` 只点了这一棵子树:同一个 turn 的兄弟不是这次取消的目标,
+/// 它们的驱动继续把各自的工作推到自己的终态,父级的 join 因此不会等一个已经没人
+/// 推进的 working child。
+pub(crate) fn cancel_subtree(session: &Session, root: &str) {
+    let mut pending = vec![root.to_owned()];
     while let Some(key) = pending.pop() {
         let turn = {
             let mut state = session.lock();

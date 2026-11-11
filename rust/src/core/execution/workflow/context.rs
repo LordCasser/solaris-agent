@@ -18,7 +18,10 @@ use crate::core::execution::{
     stop_text,
 };
 use crate::core::model::selection::{self, apply};
-use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
+use crate::core::model::{
+    Purpose, failed_attempt, pending_attempt, started_at, stopped_unknown_attempt,
+    succeeded_attempt,
+};
 use crate::errors::{Error, Result};
 use crate::records::checkpoint;
 use crate::session::{ResolvedConfiguration, Session, SessionState, Submission, deadline_of};
@@ -382,6 +385,16 @@ impl WorkflowContext {
             );
             return Err(invalid());
         };
+        // 凭证解析是最后一个宿主回调;登记前按当前 read 复核直接请求自己的
+        // 整份来源。被拒或不可确认不登记任何 attempt,provider 零调用。
+        if let Err(error) =
+            crate::core::model::skill_text::authorize_request_read(&self.session, &request)
+        {
+            return Err(crate::core::execution::expiry_first(
+                deadline.as_deref(),
+                error,
+            ));
+        }
         let pending = pending_attempt();
         if !qualification::record_attempt(
             &self.session,
@@ -411,6 +424,9 @@ impl WorkflowContext {
         .await
         {
             Ok(Dispatch::Cancelled) => {
+                // 登记不是发送许可:停止/关闭赢在 stream 之前时,先把这条
+                // attempt 按原身份收成 stop-unknown,再传播。
+                self.settle(&reference, &stopped_unknown_attempt(&pending))?;
                 self.stopped.store(
                     self.session.closing() || self.session.input_settled(&self.request_id()),
                     Ordering::SeqCst,
@@ -443,16 +459,23 @@ impl WorkflowContext {
                 Ok(text)
             }
             Err(error) => {
-                qualification::record_attempt(
-                    &self.session,
-                    Some(self.invocation.as_ref()),
-                    &self.request_id(),
-                    &reference,
-                    &failed_attempt(&error.code, started.as_deref()),
-                )?;
+                // 期限、拒权或协议失败都已落在登记之后:先用 session 自己的
+                // 收尾守卫写 terminated,不能让 invocation 的资格复核(期限
+                // 已过、句柄已关)挡住这次结算而留下 pending。
+                self.settle(&reference, &failed_attempt(&error.code, started.as_deref()))?;
                 Err(error)
             }
         }
+    }
+
+    /// 登记之后的本地终态:按原 attempt 身份先落盘再传播。
+    ///
+    /// 只写已登记的 attempt;停止或已收尾由 session 自己的闸门拒绝,那说明
+    /// 另一个决定已经胜出,不再补写。
+    fn settle(&self, reference: &str, terminal: &Value) -> Result<()> {
+        self.session
+            .record_attempt(&self.request_id(), reference, terminal)?;
+        Ok(())
     }
 }
 

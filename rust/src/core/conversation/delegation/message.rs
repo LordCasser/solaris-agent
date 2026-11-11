@@ -864,6 +864,11 @@ async fn ask(
     if exceeds_context(&request, sampling.entry) {
         return Err(Error::new("context-budget", 400));
     }
+    // 最后一次宿主回调之后、登记 pending 之前:冻结目标 History 与请求自己的
+    // 整份来源都要按当前 read 复检。ask 回答的材料不在 `request.sources` 里,
+    // 只能由 History 自己的当前读取权覆盖;两处任一被拒都不产生一次花费。
+    history.authorize(session, state::target_of(&entry))?;
+    crate::core::model::skill_text::authorize_request_read(session, &request)?;
     // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
     let pending = pending_attempt();
     if !qualification::record_attempt(session, qualification, request_id, &reference, &pending)? {

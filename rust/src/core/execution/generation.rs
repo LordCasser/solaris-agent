@@ -62,6 +62,9 @@ pub(crate) async fn run_generation(
     else {
         return Ok(());
     };
+    // 凭证与期限是最后的宿主回调;登记前先按当前 read 检查整份冻结来源。
+    // 被拒或不可确认不产生 attempt,provider 也不会看到材料。
+    authorize(session, &request, deadline.as_deref())?;
     sample(
         session,
         submission,
@@ -102,6 +105,8 @@ async fn resume_generation(
     if expired(deadline) {
         return Err(Error::deadline());
     }
+    // 续行重发同一冻结请求:来源集合不重建,但当前 read 仍要在本次登记前成立。
+    authorize(session, &request, deadline)?;
     let number = next_attempt_number(session, reference)?;
     sample(
         session, submission, sampling, reference, &request, &secret, content, deadline, number,
@@ -142,6 +147,20 @@ async fn sample(
         }
         return Err(error);
     }
+    // execute 回调是发送前最后一个宿主回调:它可能撤掉来源读取权却仍允许
+    // 执行。登记后的 attempt 必须在实际 stream 之前按当前 read 复核整份冻结
+    // 来源;拒绝按原身份收成 failed,provider 零调用,不遗留 pending。
+    if let Err(error) = crate::core::model::skill_text::authorize_request_read(session, request) {
+        let error = bounded(error);
+        if !session.record_attempt(
+            &submission.request_id,
+            reference,
+            &with_number(failed_attempt(&error.code, started.as_deref()), number),
+        )? {
+            return Ok(());
+        }
+        return Err(error);
+    }
     match dispatch(
         session, sampling, submission, reference, number, request, secret, deadline,
     )
@@ -169,6 +188,12 @@ async fn sample(
             Err(error)
         }
     }
+}
+
+/// 登记前的整份来源复核;已到期仍按期限结算,不把撤权报成失败。
+fn authorize(session: &Session, request: &Value, deadline: Option<&str>) -> Result<()> {
+    crate::core::model::skill_text::authorize_request_read(session, request)
+        .map_err(|error| expiry_first(deadline, error))
 }
 
 /// 同一冻结请求下一次 attempt 的序号:已有最大序号加一。

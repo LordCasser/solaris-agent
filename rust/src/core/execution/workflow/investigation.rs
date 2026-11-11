@@ -333,8 +333,8 @@ impl Settlement {
             tool::close_late_result(&self.session, target, &self.turn, &self.request_id)?;
             return Ok(false);
         }
-        if self.coordinating
-            && !delegation::ready_to_finish(
+        if self.coordinating {
+            let ready = delegation::ready_to_finish(
                 &self.session,
                 &self.submission,
                 &self.owner,
@@ -342,17 +342,23 @@ impl Settlement {
                 &self.turn,
                 Some(self.invocation.as_ref()),
             )
-            .await?
-        {
-            delegation::commit_deferred(
-                &self.session,
-                target,
-                &self.turn,
-                &changes,
-                &messages,
-                Some(self.invocation.as_ref()),
-            )?;
-            return Ok(true);
+            .await?;
+            // 来源检查重入宿主:回调之后重读关闭闸门与这条调查自己的条目。任一
+            // 在回调期间先移动,这次候选就不再是它的完成——终态由那一批拥有。
+            if self.session.closing() || own_close_code(&self.session, &self.key)?.is_some() {
+                return Ok(false);
+            }
+            if !ready {
+                delegation::commit_deferred(
+                    &self.session,
+                    target,
+                    &self.turn,
+                    &changes,
+                    &messages,
+                    Some(self.invocation.as_ref()),
+                )?;
+                return Ok(true);
+            }
         }
         commit_candidate(
             &self.session,
@@ -465,6 +471,20 @@ async fn round(
             )?;
             return Err(error);
         }
+        // 冻结请求自己的来源同样进入这个窗口:选中的 skill 与已消费内部
+        // 消息转述的材料不在 History 依据里。被拒不登记 pending。
+        if let Err(error) =
+            crate::core::model::skill_text::authorize_request_read(session, &request)
+        {
+            qualification::record_attempt(
+                session,
+                batch.qualification.as_deref(),
+                &submission.request_id,
+                &reference,
+                &failed_attempt(&error.code, None),
+            )?;
+            return Err(error);
+        }
         // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
         let pending = pending_attempt();
         if !qualification::record_attempt(
@@ -492,13 +512,26 @@ async fn round(
         {
             Ok(Dispatch::Cancelled) => return Ok(Flow::Stopped),
             Ok(Dispatch::Result(result)) => {
-                // 已收尾后到达的结果被丢弃:已保存的决定已经赢了。
+                // 已收尾后到达的结果被丢弃:已保存的决定已经赢了。调查在同一个
+                // 批次里被关闭时,输入仍是 running,所以这条对话自己的检查点
+                // 条目才是迟到结果必须先通过的门。
                 if session.input_settled(&submission.request_id) {
                     tool::close_late_result(
                         session,
                         carrier.target(),
                         &carrier.turn,
                         &submission.request_id,
+                    )?;
+                    return Ok(Flow::Stopped);
+                }
+                if let Some(code) = own_close_code(session, &carrier.key)? {
+                    discard_late(
+                        session,
+                        carrier,
+                        &submission.request_id,
+                        &result,
+                        batch.qualification.as_deref(),
+                        &code,
                     )?;
                     return Ok(Flow::Stopped);
                 }
@@ -565,6 +598,94 @@ async fn round(
     }
 }
 
+/// 本调查自己的终态原因;检查点条目仍 `active`(或还没有条目)时是 None。
+///
+/// 停止批可以把一条调查和接纳它的输入同一批关闭,所以输入的收束态看不见它;
+/// 迟到结果必须先通过的门是这条对话在检查点条目里已经保存的状态,原因取那份
+/// 终态自己的 `code`。
+fn own_close_code(session: &Session, key: &str) -> Result<Option<String>> {
+    let (status, code) = {
+        let state = session.lock();
+        let entry = state
+            .checkpoint
+            .as_ref()
+            .and_then(|workflow| checkpoint::entry(workflow, key))
+            .cloned();
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        (
+            entry["status"].as_str().unwrap_or_default().to_owned(),
+            entry["code"].as_str().map(str::to_owned),
+        )
+    };
+    if status.is_empty() || status == "active" {
+        return Ok(None);
+    }
+    Ok(Some(code.unwrap_or(status)))
+}
+
+/// 一次落在调查已终态之后的模型结果:只做有限收尾,不开新的工作。
+///
+/// 候选不发布、条目与 turn 都不改写。带 toolCalls 的批次先把声明入史,再由这条
+/// 调查自己的收束原因把调用闭合(未派发的调用按 `not-executed` 闭合),声明与
+/// 回执因此都恰一条并互相配对;纯文本只闭合既有批次留下的未配对调用。
+fn discard_late(
+    session: &Session,
+    carrier: &Investigation,
+    request_id: &str,
+    result: &Value,
+    qualification: Option<&dyn Qualification>,
+    code: &str,
+) -> Result<()> {
+    let declared = result["toolCalls"]
+        .as_array()
+        .is_some_and(|calls| !calls.is_empty());
+    let calls = if declared {
+        adopted_calls(result)?
+    } else {
+        Vec::new()
+    };
+    let target = carrier.target();
+    qualification::qualified(session, qualification, |state| {
+        if declared {
+            tool::receipt::stage_declaration(
+                state,
+                target,
+                &carrier.turn,
+                &calls,
+                None,
+                None,
+            )?;
+        }
+        let conversation = state.conversation_of(target).cloned().ok_or_else(corrupt)?;
+        let mut changes = Vec::new();
+        let mut messages = Vec::new();
+        tool::stage_open_closures(
+            state,
+            target,
+            &mut changes,
+            &mut messages,
+            &carrier.turn,
+            request_id,
+            code,
+        );
+        if changes.is_empty() {
+            return Ok(());
+        }
+        append_messages(
+            &mut changes,
+            &carrier.record,
+            &conversation,
+            messages,
+            &carrier.turn,
+        );
+        state.append(&changes)?;
+        state.apply(&changes);
+        Ok(())
+    })
+}
+
 /// 保存一次普通文本停顿,再把缺失 end 的完成协议反馈注入同一调查。
 ///
 /// `response_ref` 只由调用方在本次结果已被原 attempt 采用时给出:assistant 消息
@@ -622,6 +743,15 @@ pub(crate) fn commit_candidate(
 ) -> Result<()> {
     // closed_turn reads the host clock before either submission lock is taken.
     let previous = session.turn(turn).ok_or_else(corrupt)?;
+    // 终态时钟重入宿主:候选提交之前按当前时刻复核这条输入的期限。到期先于
+    // 这次成功候选,沿用执行链既有的 `deadline` 失败。
+    let deadline = previous["requestId"]
+        .as_str()
+        .and_then(|request_id| session.record(request_id))
+        .and_then(|record| deadline_of(&record));
+    if crate::util::expired(deadline.as_deref()) {
+        return Err(Error::deadline());
+    }
     let closed = closed_turn(&previous, "completed", None, None);
     qualification::qualified(session, Some(invocation), |state| {
         let active = state
