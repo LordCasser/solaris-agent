@@ -278,7 +278,10 @@ export function closeWatchers(watchers: ReadonlySet<WatchRegistration>): void {
     has to know which scope it holds. Preview wakeups share the same queue and
     the same budgets: the item budget counts journal notices and wakeups
     alike, and the body budget counts the draft text queued items retain plus
-    the current delivery's prepared material copies. */
+    the current delivery's prepared material copies. `delivered` advances only
+    after the advancer returns an item; `slow-observer` and
+    `observation-failed` carry that boundary, and an observation that has not
+    delivered one yet reports the opening snapshot's commit. */
 abstract class Observer<N, E extends AnyWatchEvent> implements WatchRegistration {
   private readonly queue: QueueItem<N>[] = [];
   private readonly sizes: number[] = [];
@@ -288,13 +291,20 @@ abstract class Observer<N, E extends AnyWatchEvent> implements WatchRegistration
   private advancing = false;
   private ended = false;
   private ending: ServiceError | null = null;
+  /** The commit boundary this observation actually handed over, if any. */
+  private delivered: number | null = null;
   private wake: (() => void) | null = null;
   /** An invalid scope is reported only after the first base read. */
   protected readonly scopeError: ServiceError | null;
+  /** The registration snapshot's commit: the first boundary it can report. */
+  protected origin: number;
 
   protected constructor(protected readonly session: Session, scopeError: ServiceError | null) {
     this.scopeError = scopeError;
     requireMetadataOpen(session);
+    // Until a scope fixes its own opening snapshot, registration is the only
+    // commit this observation could already have observed.
+    this.origin = session.journal.seq;
     // From here on a caller's registration segment is callback-free: register,
     // then let the observer fix its own boundary. A commit made by a callback
     // during the first delivery therefore queues behind that initial item.
@@ -326,17 +336,11 @@ abstract class Observer<N, E extends AnyWatchEvent> implements WatchRegistration
       }
     } catch (error) {
       if (error === ENDED) return { done: true, value: undefined };
-      if (error instanceof ServiceError) {
-        this.finish();
-        throw error;
-      }
       // A failure this call actually delivers ends the observer and is spent
       // here: only a reason queued for a not-yet-delivered item (close,
       // overflow) is retained, so a later next gets "done", not this error
       // again.
-      const failure = new ServiceError('observation-failed', 503);
-      this.finish();
-      throw failure;
+      this.failDelivery(error);
     } finally {
       this.advancing = false;
     }
@@ -381,6 +385,9 @@ abstract class Observer<N, E extends AnyWatchEvent> implements WatchRegistration
       The first end reason stays readable for exactly one pending `next()`;
       later ends without a reason keep it instead of masking it with "done". */
   finish(error?: ServiceError): void {
+    // An ending of this observation's own always names its delivered boundary,
+    // whatever endpoint built the reason.
+    if (error !== undefined && isBoundedCode(error.code)) error = this.boundedError(error.code);
     if (error !== undefined) this.ending = error;
     else if (!this.ended) this.ending = null;
     this.ended = true;
@@ -475,6 +482,24 @@ abstract class Observer<N, E extends AnyWatchEvent> implements WatchRegistration
     if (this.draftBytes + this.materialBytes > MAX_BODY_BYTES) throw new ServiceError('slow-observer', 503);
   }
 
+  /** Record a commit boundary only once the advancer has handed it over. */
+  protected noteDelivered(seq: number): void {
+    if (this.delivered === null || seq > this.delivered) this.delivered = seq;
+  }
+
+  /** Budget or projection failure, watermarked at the delivered commit. */
+  private boundedError(code: string): ServiceError {
+    return new ServiceError(code, 503, { constraint: 'observation', lastCommitSeq: this.delivered ?? this.origin });
+  }
+
+  /** End this observation, then report the failure the caller actually met. */
+  private failDelivery(error: unknown): never {
+    this.finish();
+    if (!(error instanceof ServiceError)) throw this.boundedError('observation-failed');
+    if (isBoundedCode(error.code)) throw this.boundedError(error.code);
+    throw error;
+  }
+
   /** Stop the current item when this observer ended during a callback. */
   requireOpen(): void {
     if (!this.ended) return;
@@ -521,6 +546,7 @@ class ActivityObserver extends Observer<ActivityNotice, WatchEvent> implements W
       const seq = session.journal.seq;
       this.owner = ownerOf(session.journal.snapshot({ untilSeq: seq }));
       const snapshot = captureHistory(session, { untilCommit: seq });
+      this.origin = snapshot.untilCommit;
       this.branchId = snapshot.branchId ?? null;
       this.publish({ seq, changedIds: [], runtime: captureActivityRuntime(session, snapshot.records) });
     } catch (error) {
@@ -601,6 +627,7 @@ class ActivityObserver extends Observer<ActivityNotice, WatchEvent> implements W
     // A notice with no tool item is complete here; otherwise its budget and
     // cursor stay until its last tool is actually delivered.
     if (cursor.remaining === 0) this.release();
+    this.noteDelivered(view.commitSeq);
     return event;
   }
 
@@ -629,6 +656,7 @@ class ActivityObserver extends Observer<ActivityNotice, WatchEvent> implements W
     const delta = authorizedDelta(session, event, physical, owner, material);
     // delta 的额度由 shiftDelta 释放;这里只清空本次交付的准备材料。
     this.discard();
+    this.noteDelivered(event.commitSeq);
     return { type: 'delta', sessionId: event.sessionId, commitSeq: event.commitSeq,
       conversationId: event.conversationId, turnId: event.turnId, delta };
   }
@@ -702,6 +730,7 @@ class InputObserver extends Observer<InputNotice, WatchInputEvent> implements Wa
       // Registration fixes the boundary and the actual drivers without a host
       // callback; the first delivery reports the input at this seq.
       const seq = session.journal.seq;
+      this.origin = seq;
       this.owner = ownerOf(session.journal.snapshot({ untilSeq: seq }));
       this.publish({ seq, changedIds: [], driving: drivingRuntime(session) });
     } catch (error) {
@@ -810,6 +839,8 @@ class InputObserver extends Observer<InputNotice, WatchInputEvent> implements Wa
     const event = owed.kind === 'message'
       ? this.deliverMessage(group, owed.index)
       : this.deliverState(group, owed.kind);
+    // The item is handed over only now: a queued notice is no boundary.
+    this.noteDelivered(group.view.commitSeq);
     if (this.events.length === 0) {
       const ends = this.ends;
       this.release();
@@ -865,6 +896,7 @@ class InputObserver extends Observer<InputNotice, WatchInputEvent> implements Wa
     const delta = authorizedDelta(session, event, physical, owner, material);
     // delta 的额度由 shiftDelta 释放;这里只清空本次交付的准备材料。
     this.discard();
+    this.noteDelivered(event.commitSeq);
     return { type: 'delta', input: clone(prepared.view), delta };
   }
 
@@ -1053,6 +1085,11 @@ function ownerOf(records: ReadonlyMap<string, unknown>): unknown {
     throw new ServiceError('corrupt-session', 503);
   }
   return clone(record.owner);
+}
+
+/** The two endings this observation owns: both report the delivered boundary. */
+function isBoundedCode(code: string): boolean {
+  return code === 'slow-observer' || code === 'observation-failed';
 }
 
 /** Compare the complete committed owner: a rewritten principal ends the watch. */
