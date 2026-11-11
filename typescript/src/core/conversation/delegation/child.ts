@@ -22,7 +22,7 @@ import { buildInteractiveMessages } from '../../context/messages.js';
 import type { TurnOutcome } from '../turn.js';
 import { buildRequest, requestAttribution } from '../../model/request.js';
 import type { FrozenRequest } from '../../model/request.js';
-import { applySelection, attachSources, selectorOf } from '../../model/selection.js';
+import { applySelection, attachSources, selectedTools, selectorOf } from '../../model/selection.js';
 import { ModelError } from '../../../errors/modelError.js';
 import { runToolBatch } from '../../tool/batch.js';
 import { countTurnCalls } from '../../tool/records.js';
@@ -60,6 +60,8 @@ export type ChildRecord = {
   generation: number;
   status: ConversationStatus;
   delegationKey: string;
+  /** User-tool names fixed at creation, in the target face's declaration order. */
+  birthTools: readonly string[];
   material: string;
   requestId: string;
   parent: { conversationKey: string; conversationId: string; turnId: string };
@@ -80,6 +82,8 @@ export class Child {
   readonly messages: ConversationMessage[] = [];
   readonly definitions: ReadonlyMap<string, ToolDefinition>;
   readonly modelTools: readonly ModelTool[];
+  /** User tools this carrier may offer. Creation captures the birth face; restore intersects the record with the target face then deployed. */
+  readonly userTools: readonly string[];
   /** The detached driving promise; never rejected, always parked or done. */
   drive: Promise<void> | null = null;
   /** @internal True only while the original child driver is executing. */
@@ -87,9 +91,10 @@ export class Child {
   /** @internal Read-only actual-driver liveness; retained promises are not activity. */
   get isDriving(): boolean { return this.driverActive; }
 
-  constructor(private readonly state: DelegationState, record: ChildRecord, readonly binding: WorkflowBinding, private readonly lifecycle?: Pick<Caller, 'signal' | 'qualify' | 'cleanupTool' | 'recordCleanupAttempt'>) {
+  constructor(private readonly state: DelegationState, record: ChildRecord, readonly binding: WorkflowBinding, userTools: readonly string[], private readonly lifecycle?: Pick<Caller, 'signal' | 'qualify' | 'cleanupTool' | 'recordCleanupAttempt'>) {
     this.record = record;
-    const base = effectiveTools(binding.configuration.tools, state.port.registry, lockedEndTool(binding.configuration.end as Record<string, unknown>));
+    this.userTools = userTools;
+    const base = effectiveTools(userTools, state.port.registry, lockedEndTool(binding.configuration.end as Record<string, unknown>));
     for (const tool of offer(state.maxGeneration, record.generation)) base.set(tool.name, tool);
     this.definitions = base;
     this.modelTools = modelTools(base);
@@ -161,7 +166,17 @@ function parseChildRecord(key: string, value: unknown): ChildRecord {
   if (typeof value.generation !== 'number' || !Number.isSafeInteger(value.generation)) throw new ServiceError('corrupt-session', 503);
   if (typeof value.status !== 'string' || !STATUSES.includes(value.status as ConversationStatus)) throw new ServiceError('corrupt-session', 503);
   if (!isJsonObject(value.parent) || typeof value.parent.conversationKey !== 'string') throw new ServiceError('corrupt-session', 503);
+  birthNames(value);
   return value as ChildRecord;
+}
+
+/** The persisted birth face. Missing, non-strings or duplicates are corruption. */
+function birthNames(value: Record<string, unknown>): readonly string[] {
+  const names = value.birthTools;
+  if (!Array.isArray(names) || names.some(name => typeof name !== 'string') || new Set(names).size !== names.length) {
+    throw new ServiceError('corrupt-session', 503);
+  }
+  return names;
 }
 
 /** The creation receipt; `wait` feeds the original observe call. */
@@ -195,6 +210,8 @@ export function createChild(state: DelegationState, caller: Caller, prepared: Re
     return { value: receipt(existing.record), staged: [] };
   }
   const binding = allowedTarget(state, caller, prepared.target);
+  caller.qualify?.();
+  const birth = birthFace(state, prepared.target, caller.requestId, binding.tools);
   const conversationId = newRef();
   const key = childKey(caller.turnId, prepared.key);
   const record: ChildRecord = {
@@ -205,11 +222,13 @@ export function createChild(state: DelegationState, caller: Caller, prepared: Re
     generation: caller.generation + 1,
     status: 'working',
     delegationKey: prepared.key,
+    birthTools: birth.map(tool => tool.name),
     material,
     requestId: caller.requestId,
     parent: { conversationKey: caller.journalKey, conversationId: caller.conversationId, turnId: caller.turnId },
   };
-  const child = new Child(state, record, binding, caller.qualify === undefined ? undefined : { signal: caller.signal, qualify: caller.qualify, cleanupTool: caller.cleanupTool, recordCleanupAttempt: caller.recordCleanupAttempt });
+  const lifecycle = caller.qualify === undefined ? undefined : { signal: caller.signal, qualify: caller.qualify, cleanupTool: caller.cleanupTool, recordCleanupAttempt: caller.recordCleanupAttempt };
+  const child = new Child(state, record, binding, record.birthTools, lifecycle);
   const startedAt = now();
   caller.qualify?.();
   if (caller.qualify === undefined) state.children.set(key, child);
@@ -237,6 +256,53 @@ function allowedTarget(state: DelegationState, caller: Caller, name: string): Wo
   const active = [...state.children.values()].filter(child => child.record.status === 'working').length;
   if (active >= state.maxChildren) throw new ServiceError('delegation-capacity', 409);
   return binding;
+}
+
+/** The child's user-tool face, fixed at creation and never widened after.
+
+    Four scopes intersect and each restricts only when it declares a bound:
+    the channel's user-tool upper bound, the target's resolved tools, the
+    original input's frozen selection, and the authorization in force right
+    now. A denial narrows the face; an unavailable decision propagates instead
+    of guessing one. The creating conversation's own face takes no part. */
+function birthFace(state: DelegationState, target: string, requestId: string, tools: readonly ToolDefinition[]): ToolDefinition[] {
+  const cap = channelCap(state.port.channel);
+  const selected = selectedBound(state, requestId, target);
+  const face: ToolDefinition[] = [];
+  for (const tool of tools) {
+    if (cap !== null && !cap.has(tool.name)) continue;
+    if (selected !== null && !selected.has(tool.name)) continue;
+    if (!creationAuthorized(state, tool)) continue;
+    face.push(tool);
+  }
+  return face;
+}
+
+/** One channel's declared user-tool upper bound; none when it declares none.
+
+    An interactive channel's empty `tools` is its "not declared" value, and a
+    workflow or loop channel has no channel-level user tools. Both leave this
+    side of the intersection open. */
+function channelCap(channel: DelegationState['port']['channel']): ReadonlySet<string> | null {
+  if (channel.kind !== 'interactive' || channel.tools.length === 0) return null;
+  return new Set(channel.tools);
+}
+
+/** The original input's frozen selection of one target, if that side was opened. */
+function selectedBound(state: DelegationState, requestId: string, target: string): ReadonlySet<string> | null {
+  const names = selectedTools(state.port.selectionFor(requestId).record, `delegate:${target}`);
+  return names === undefined ? null : new Set(names);
+}
+
+/** Whether creation-time authorization covers one user tool.
+
+    The check carries the same action, tool and sources shape a dispatch does.
+    Only an explicit denial narrows; an unavailable decision is not guessed. */
+function creationAuthorized(state: DelegationState, tool: ToolDefinition): boolean {
+  const decision = state.port.toolDecision('execute', { name: tool.name, arguments: {} }, tool.sources);
+  if (decision === true) return true;
+  if (decision === false) return false;
+  throw new ServiceError('authorization-unavailable', 503);
 }
 
 /** Start the detached driving loop once the creation batch is durable. */
@@ -278,14 +344,14 @@ async function runRound(state: DelegationState, child: Child): Promise<boolean> 
   const attribution = requestAttribution(state.port.channel.kind, 'answer', child.record.requestId, child.record);
   const history = state.port.readContext(child.record.key);
   child.qualify();
-  // A child dispatches under the selection of the input that created it; the
-  // target's selector fixes its own model, budget and ordinary tools.
+  // A child dispatches under the selection of the input that created it.
+  // Ordinary tools are the birth face: a later selection can only narrow it.
   const selection = state.port.selectionFor(child.record.requestId);
   const selected = applySelection(selection.host, {
     record: selection.record, selector: selectorOf(child.record.key, child.record),
     source: child.binding.configuration, entry: child.binding.model,
     messages: buildInteractiveMessages(history.messages), specs: child.modelTools,
-    ordinary: child.binding.configuration.tools,
+    ordinary: child.userTools,
   });
   const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);
   attachSources(frozen.record, selection.record);
@@ -508,12 +574,21 @@ export function adoptChildren(state: DelegationState): void {
   }
 }
 
+/** Recorded birth names that the current target face can still dispatch.
+
+    The record is the ceiling. A tool the deployment added later stays out,
+    and a recorded tool whose definition is gone cannot be offered. */
+function restoredFace(binding: WorkflowBinding, names: readonly string[]): string[] {
+  const birth = new Set(names);
+  return binding.tools.map(tool => tool.name).filter(name => birth.has(name));
+}
+
 /** Validate one replayed child record and rebuild its carrier. */
 function restoredChild(state: DelegationState, key: string, value: unknown): Child {
   const record = parseChildRecord(key, value);
   const binding = state.targets.get(record.target);
   if (binding === undefined) throw new ServiceError('corrupt-session', 503);
-  const child = new Child(state, record, binding);
+  const child = new Child(state, record, binding, restoredFace(binding, record.birthTools));
   child.messages.push(...loadChildMessages(state, record));
   return child;
 }
