@@ -114,6 +114,27 @@ def _adopted_stop(record) -> dict | None:
     return record
 
 
+def _recovery_code(error) -> tuple[str, bool]:
+    """Map one recovery failure to its terminal cause and block shape.
+
+    A refused resume is `forbidden`, an unavailable decision is a blocked
+    checkpoint (not a lost result), an expired deadline keeps `deadline`, a
+    storage failure keeps its own cause, and anything unexpected settles as
+    `internal-error` so a waiter never hangs on a driver that is gone.
+    """
+    if isinstance(error, TimeoutError):
+        return "deadline", False
+    if isinstance(error, ServiceError):
+        code = error.code
+        if code == "authorization-unavailable":
+            return code, True
+        if code in ("deadline", "forbidden", "context-budget", "model-limit"):
+            return code, False
+        if code.startswith("storage-"):
+            return code, False
+    return "internal-error", False
+
+
 def attempt_key(reference, attempt) -> str:
     """The journal id of one attempt: `attempt:<requestRef>:<number>`.
 
@@ -1269,14 +1290,19 @@ class Session:
         allowed call resumes it. The parallel-resume guard is unchanged.
 
         An interruption inside a blocking compaction is not a lost answer, so
-        that input is routed instead (`compaction.unfinished`): it stays open,
-        and the same committed summary request is resumed, adopted and only
-        then settled as its own position concluded. A stop decision or an
-        already reached deadline keeps the settlement above (priority 1-3) and
-        never resumes the summary; a refusal writes no summary fact and leaves
-        the input's existing settlement in force. The routed input's terminal is
-        therefore published by a task this call starts, which carries the
-        submission, so `close` cancels it and `wait` resolves on that terminal.
+        that input is routed instead (`compaction.awaiting`): it stays open,
+        the same committed summary request is resumed and adopted, and the
+        adopted replacement then continues the original conversation and turn
+        — the same interactive turn, or the same investigation whose workflow
+        advance resumes from its saved checkpoint. Only after that position
+        concludes does the input take its ordinary settlement. A saved stop
+        decision, an already reached deadline, a refusal or a storage failure
+        keeps its fixed cause; an unavailable authorization blocks the
+        checkpoint and keeps the position for a later allowed recover, and any
+        unexpected failure settles `internal-error`. The routed input's
+        terminal is therefore published by a task this call starts, which
+        carries the submission, so `close` cancels it and `wait` resolves on
+        that terminal or the blocked checkpoint.
         """
         # Settlement first (priority 1-3 closures): pure fact disposal under
         # every decision (design-f12 D3 + B3+③) — no promotion, no driving,
@@ -1319,70 +1345,228 @@ class Session:
         return self._settle_interrupted()
 
     def _interrupted_summary(self):
-        """The awaiting input whose crash left a committed summary unfinished.
+        """The awaiting input whose crash left a compaction position open.
 
-        Recovery resumes that summary instead of settling the input as a lost
-        answer, so this answers only while the position can still be resumed:
-        a saved stop decision and an already reached deadline keep their own
-        settlement, and a position whose replacement is already committed or
-        was superseded by a later request is no longer open.
+        Recovery continues that position instead of settling the input as a
+        lost answer: an unfinished summary is finished and adopted, and an
+        already adopted replacement is dispatched on its own conversation.
+        This answers only while the position can still be resumed — a saved
+        stop decision and an already reached deadline keep their own
+        settlement — and a replacement superseded by a later answer is no
+        longer open.
         """
         if self._recovering is None:
             return None
         submission, record = self._recovering
         if (self.stopped_terminal(record) is not None
                 or expired(record.get("deadlineAt"))
-                or not compaction.unfinished(self, record)):
+                or not compaction.awaiting(self, record)):
             return None
         return submission, record
 
     def _resume_summary(self, pending) -> None:
-        """Resume an interrupted summary, then settle and continue its input.
+        """Continue an interrupted compaction, then settle and drive its input.
 
         The task runs after the `execute` grant this call already passed, and
         the resume rechecks the same gates and source authority before its own
         send. It carries the submission so `close` cancels it like any other
         drive, and the terminal it publishes is what `wait` returns. While it
         runs the input owns no awaiting recovery: that is what keeps a repeated
-        call from settling the input a second time under the same position.
+        call from settling the input a second time under the same position. A
+        task that ends without settling the input puts the position back, so a
+        later `recover` can retry instead of leaving the turn running forever.
         """
         submission, _record = pending
         self._recovering = None
+        # A blocked checkpoint already woke its waiter once; this resumed
+        # drive publishes the later terminal through the same handle.
+        submission.reopen()
         task = asyncio.create_task(self._recover_summary(pending))
         submission.attach(task)
+        task.add_done_callback(
+            lambda done: self._resume_finished(pending, done))
         task.add_done_callback(consume_task)
 
-    async def _recover_summary(self, pending) -> None:
-        """Finish the interrupted compaction, then settle its input normally.
+    def _resume_finished(self, pending, task) -> None:
+        """Keep an unsettled interruption recoverable after its task ends.
 
-        An exhausted opportunity is the input's own budget failure, which is
-        what the interrupted round would have ended as; anything else — an
-        adopted block, a refused resume or a superseded position — leaves the
-        input's settlement to the same path it would have taken without a
-        compaction, after the adopted block exists.
+        A cancelled task (close or a stop decision) must not consume the
+        position silently; a task that failed without settling publishes an
+        `internal-error` terminal so no waiter stays on an input whose driver
+        is gone.
+        """
+        submission, record = pending
+        request_id = record["requestId"]
+        if self._closing or self.input_settled(request_id):
+            return
+        if task.cancelled():
+            self._recovering = (submission,
+                                self._inputs.get(request_id, record))
+            return
+        if task.exception() is None:
+            if self._recovering is None:
+                # No settled input and no retained position would let a later
+                # recover miss this interruption entirely.
+                self._recovering = (submission,
+                                    self._inputs.get(request_id, record))
+            return
+        self._recovering = (submission, self._inputs.get(request_id, record))
+        try:
+            self.fail_input(submission, self._inputs.get(request_id, record),
+                            "internal-error", pump=False)
+        except Exception:
+            submission.finish({"status": "failed", "code": "internal-error"})
+
+    async def _recover_summary(self, pending) -> None:
+        """Finish or continue the interrupted compaction, then settle its input.
+
+        `resume_interrupted` finishes an unfinished summary and adopts its
+        replacement; the adopted replacement (or one a previous crash already
+        adopted) is then dispatched on the conversation and turn it belongs
+        to. Only then does the input take the same settlement path it would
+        have taken without a compaction — for interactive that path is the
+        continued turn's own terminal, for workflow/loop it is the checkpoint
+        advance. An exhausted opportunity is the input's own budget failure,
+        which is what the interrupted round would have ended as.
         """
         submission, record = pending
         try:
+            # A blocked checkpoint already woke its waiter; this recovery
+            # passed the `execute` gate, so the position is opened before the
+            # summary resumes or its replacement continues. Every later write
+            # still rechecks the current authority.
+            current = self._inputs.get(record["requestId"], record)
+            if self._is_blocked_checkpoint(current):
+                current = self._reopen_recovery(submission, current)
+                record = current
             verdict = await compaction.resume_interrupted(self, record)
-        except ServiceError:
-            # 拒绝/不可确认/期限:摘要续做零写入,收尾仍由既有优先级判定。
-            verdict = None
-        try:
-            if verdict == compaction.BUDGET:
-                self.fail_input(submission, record, compaction.BUDGET,
-                                pump=False)
-                resumed = False
-            else:
+        except asyncio.CancelledError:
+            if not self.input_settled(record["requestId"]):
                 self._recovering = pending
-                resume = self._settle_recovering()
-                self.check("execute")
-                resumed = resume() if resume is not None else False
+            raise
+        except BaseException as error:
+            self._recovery_settled(pending, error)
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise
+            return
+        current = self._inputs.get(record["requestId"], record)
+        if verdict == compaction.BUDGET:
+            # A decision saved while the opportunity was spent (or the
+            # original deadline reaching it) keeps its priority over the
+            # round's own budget failure.
+            if (self.stopped_terminal(current) is not None
+                    or expired(current.get("deadlineAt"))):
+                self._recovery_resume((submission, current))
+            else:
+                self._recovery_settled(pending,
+                                       ServiceError(compaction.BUDGET))
+            return
+        if (self.stopped_terminal(current) is not None
+                or expired(current.get("deadlineAt"))):
+            self._recovery_resume((submission, current))
+            return
+        try:
+            for position in compaction.continuations(self, current):
+                await self._continue_compaction(submission, current, position)
+                current = self._inputs.get(record["requestId"], current)
+                if self._is_blocked_checkpoint(current):
+                    break
+        except asyncio.CancelledError:
+            if not self.input_settled(record["requestId"]):
+                self._recovering = (submission, current)
+            raise
+        except BaseException as error:
+            self._recovery_settled((submission, current), error)
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise
+            return
+        current = self._inputs.get(record["requestId"], current)
+        if self._is_blocked_checkpoint(current):
+            self._recovering = (submission, current)
+            return
+        if self.input_settled(record["requestId"]):
+            if self.interactive:
+                interactive.pump(self)
+            return
+        self._recovery_resume((submission, current))
+
+    def _reopen_recovery(self, submission, record) -> dict:
+        """Open a blocked position so its compaction can continue.
+
+        The caller already passed `execute`; the summary resend and the
+        replacement dispatch each recheck that grant before their own send.
+        Returns the opened input record.
+        """
+        if self.interactive:
+            interactive.reopen_turn(self, record)
+            submission.reopen()
+            return self._inputs.get(record["requestId"], record)
+        return self._reopen_input(submission, record)
+
+    async def _continue_compaction(self, submission, record, position) -> None:
+        """Dispatch one adopted replacement on its original carrier."""
+        if position["conversationKey"] == RECORD_KEY:
+            await interactive.continue_turn(self, submission, record, position)
+        else:
+            await workflow.continue_investigation(self, submission, record,
+                                                  position)
+
+    def _recovery_resume(self, pending) -> None:
+        """Settle the remaining positions, then run the gated resume.
+
+        This is the same settlement every interrupted input takes when no
+        compaction is open (design-f12 D3): a saved stop decision and a
+        deadline close first, and only the re-drive behind them waits for the
+        `execute` grant. For workflow/loop the investigation just continued
+        is already completed, so the closures leave it alone and the advance
+        resumes from the saved checkpoint.
+        """
+        submission, record = pending
+        try:
+            self._recovering = pending
+            resume = self._settle_recovering()
+            self.check("execute")
+            resumed = resume() if resume is not None else False
         except ServiceError:
             return
         if self._resume_blocked():
             return
         if self.interactive and not resumed:
             interactive.resume_queue(self)
+
+    def _recovery_settled(self, pending, error) -> None:
+        """Settle one failed recovery under its fixed cause mapping.
+
+        A refused resume is a business failure, an unconfirmed decision is a
+        blocked checkpoint that keeps its recovery position, a deadline or
+        storage failure keeps its own code, and any unexpected failure is
+        `internal-error` so the submission always resolves to a terminal.
+        """
+        submission, record = pending
+        request_id = record["requestId"]
+        current = self._inputs.get(request_id, record)
+        if self._is_blocked_checkpoint(current):
+            # The position already blocked itself (for example an unconfirmed
+            # read during the replacement dispatch); keep it for a later
+            # allowed recover instead of relabeling it with a secondary code.
+            self._recovering = (submission, current)
+            return
+        code, blocked = _recovery_code(error)
+        if blocked:
+            self._recovering = (submission, current)
+            try:
+                self.block_input(submission, current, code)
+            except Exception:
+                submission.finish({"status": "failed", "code": code})
+            return
+        self._recovering = None
+        try:
+            self.fail_input(submission, current, code, pump=False)
+        except Exception:
+            # The write did not land; keep the position for a later recover
+            # and still release the waiter with the same explainable cause.
+            self._recovering = (submission, current)
+            submission.finish({"status": "failed", "code": code})
 
     def _settle_interrupted(self):
         """Settlement half of recovery for generation/interactive inputs.

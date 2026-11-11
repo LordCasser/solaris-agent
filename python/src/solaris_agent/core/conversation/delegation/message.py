@@ -1,6 +1,7 @@
 """conversation_message: ask over a closed snapshot, send into an active turn."""
 
 import asyncio
+from dataclasses import dataclass
 
 from ....errors import ModelError, ServiceError
 from ...execution.generation import (register_attempt, request_attribution,
@@ -44,40 +45,106 @@ def _internal_entry(item, turn_id, sources) -> dict:
     return entry
 
 
+def _source_read(session, item) -> tuple:
+    """One pending message's frozen sources and the receiver's current read.
+
+    The answer keeps its three states: `True` allows the delivery, `False`
+    is a decided refusal, and anything else is an unavailable decision that
+    is never read as a refusal. An empty list is deliverable without asking,
+    so a message that froze no sources never costs a host callback.
+    """
+    sources = checked_sources(item.get("sources"))
+    if not sources:
+        return sources, True
+    return sources, source_decision(session, sources)
+
+
 def _deliverable_sources(session, item):
     """The frozen sources of one pending message this turn may still deliver.
 
     None means it cannot: the receiver's current read refuses them, or that
-    decision is unavailable. An empty list is deliverable without asking, so
-    a message that froze no sources never costs a host callback.
+    decision is unavailable. Both keep the message pending; `consume` is the
+    boundary that claims only the allowed ones.
     """
-    sources = checked_sources(item.get("sources"))
-    if sources and source_decision(session, sources) is not True:
-        return None
-    return sources
+    sources, allowed = _source_read(session, item)
+    return sources if allowed is True else None
 
 
-def completion_pending(session, carrier, turn_id) -> tuple:
-    """Split one turn's pending messages by what its completion can still do.
+@dataclass(frozen=True)
+class CompletionGate:
+    """The current reads of one turn's pending messages, by what they allow.
 
-    Returns `(consumable, undeliverable)`: the messages the next boundary may
-    still claim, and the messages this turn can never deliver because the
-    receiver's current read refuses them — or cannot confirm them. Each entry
-    is checked exactly once. Only the completion gates use this; `pending_for`
-    keeps its "every pending message" meaning for observation.
+    Each entry was checked exactly once against the receiver's current read
+    of the sources it froze at admission. `consumable` still defers the
+    completion so the next boundary claims it. The other two abandon the
+    candidate without consuming anything: `refused` is this turn's failure,
+    while `unconfirmed` is a blocked checkpoint that keeps the message and
+    its recovery position.
     """
-    consumable, undeliverable = [], []
+    consumable: list
+    refused: list
+    unconfirmed: list
+
+    def judged(self) -> set:
+        """The message ids this pass checked."""
+        return {item["messageId"]
+                for item in (*self.consumable, *self.refused,
+                             *self.unconfirmed)}
+
+
+def completion_pending(session, carrier, turn_id) -> CompletionGate:
+    """Judge one turn's pending messages by what its completion can still do.
+
+    Each entry is checked exactly once against the receiver's current read.
+    A decided refusal and an unavailable decision both abandon the success
+    candidate, so they are kept apart instead of being folded into "not
+    deliverable" — only the refusal is a failure of this turn. Only the
+    completion gates use this; `pending_for` keeps its "every pending
+    message" meaning for observation.
+    """
+    consumable, refused, unconfirmed = [], [], []
     for item in pending_for(session, carrier, turn_id):
-        if _deliverable_sources(session, item) is None:
-            undeliverable.append(item)
-        else:
+        _sources, allowed = _source_read(session, item)
+        if allowed is True:
             consumable.append(item)
-    return consumable, undeliverable
+        elif allowed is False:
+            refused.append(item)
+        else:
+            unconfirmed.append(item)
+    return CompletionGate(consumable, refused, unconfirmed)
 
 
 def consumable_pending(session, carrier, turn_id) -> list:
     """The pending messages this turn may still deliver at its next boundary."""
-    return completion_pending(session, carrier, turn_id)[0]
+    return completion_pending(session, carrier, turn_id).consumable
+
+
+def unjudged_pending(session, carrier, turn_id, gate) -> list:
+    """Messages accepted after the gate's own source checks.
+
+    The gate judged one fixed snapshot, and its host callbacks can accept
+    another message: that entry is not covered by the decision it preceded,
+    so the candidate must defer instead of bypassing it.
+    """
+    judged = gate.judged()
+    return [item for item in pending_for(session, carrier, turn_id)
+            if item["messageId"] not in judged]
+
+
+def completion_error(gate, conversation_id) -> ServiceError | None:
+    """The cause a gate's non-deliverable messages impose on a completion.
+
+    A decided refusal stays on this coordination path as
+    conversation-forbidden plus its material-read diagnostic; an unavailable
+    decision is the existing authorization-unavailable checkpoint, never a
+    refusal and never a success that silently drops what it accepted.
+    """
+    if gate.refused:
+        return ServiceError("conversation-forbidden",
+                            details=_material_details(conversation_id))
+    if gate.unconfirmed:
+        return ServiceError("authorization-unavailable")
+    return None
 
 
 def _discard_change(item) -> dict:
@@ -86,14 +153,14 @@ def _discard_change(item) -> dict:
             "value": {**item, "delivery": "discarded"}}
 
 
-def stage_undeliverable(batch, items) -> None:
-    """Stage one turn's undeliverable messages as explicitly discarded.
+def discard_closed_turn(session, batch, carrier, turn_id) -> None:
+    """Stage the explicit discard of one closed turn's pending messages.
 
-    A successful terminal takes them with it: they never enter the history,
-    never change a frozen request, and never outlive the turn that accepted
-    them as a message that could still arrive.
+    A turn that reached a terminal can never deliver what it accepted: the
+    entries are marked unprocessed in that terminal's own batch instead of
+    outliving it as pending work no later boundary may claim.
     """
-    for item in items:
+    for item in pending_for(session, carrier, turn_id):
         batch.append(_discard_change(item))
 
 

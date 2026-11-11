@@ -11,7 +11,7 @@ import inspect
 
 from ..core.conversation import closed_turn
 from ..core.conversation import delegation
-from ..core.execution.workflow import investigation
+from ..core.execution.workflow import WorkflowContext, investigation
 from ..core.surface import submission_view
 from ..core.tool import receipt
 from ..errors import ServiceError
@@ -171,6 +171,34 @@ def _adopt_entry(session, key, entry, conversation) -> None:
     session._investigations[entry["conversationKey"]] = investigation.restore(
         session, key, entry["conversationKey"], conversation, configuration,
         model_entry, provider, tools)
+
+
+async def continue_investigation(session, submission, record, position) -> None:
+    """Continue an investigation from its adopted compaction replacement.
+
+    The replacement belongs to the same investigation conversation and turn,
+    so its drive resumes there: the checkpoint is not rebuilt and the answer
+    is not sampled again. Its interrupted children first take the ordinary
+    restart path (suspended waits rebuild, the rest close result-unknown), so
+    the continued end candidate cannot wait on a child whose driver is gone.
+    The caller has already opened a blocked position behind the `execute`
+    gate; after this drive it settles the remaining positions and advances
+    the workflow from its saved checkpoint as it does for any interrupted
+    input.
+    """
+    carrier = session._investigations.get(position["conversationKey"])
+    if carrier is None:
+        raise ServiceError("corrupt-session", 503)
+    record = session._inputs.get(record["requestId"], record)
+    delegation.child.resume_after_restart(session, carrier.turn_id)
+    context = WorkflowContext(session, submission, record)
+    run = investigation.InvestigationRun(carrier, context._execution_check)
+    try:
+        await investigation.drive(
+            session, submission, record, run, context.revoke,
+            resume=(position["replacement"], position["replacementRequest"]))
+    finally:
+        context.revoke()
 
 
 def settle(session):

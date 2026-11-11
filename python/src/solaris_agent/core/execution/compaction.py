@@ -309,14 +309,110 @@ def _adopt(carrier, record, budget, frozen, span, messages, summary_ref, text,
     return replacement_ref, replacement
 
 
+def awaiting(carrier, record) -> bool:
+    """Whether recovery must finish or continue a compaction for this input.
+
+    Both shapes keep the input's own position open: an unfinished summary is
+    continued to its adoption, and an adopted replacement still has to be
+    dispatched on the conversation it belongs to. A position on a delegated
+    child conversation is not counted: continuing it needs that child's own
+    driver, which recovery does not open here (the child is closed through its
+    existing subtree settlement instead).
+    """
+    session = _session(carrier)
+    if any(_continuable(session, found["sourceRequest"])
+           and _position_open(session, found["sourceRequest"])
+           for found in unfinished(carrier, record)):
+        return True
+    return bool(continuations(carrier, record))
+
+
+def continuations(carrier, record) -> list[dict]:
+    """Adopted replacements this input still has to dispatch.
+
+    An adoption is not the input's answer: the replacement request is what
+    continues the original conversation and turn. The position stays open
+    while the replacement is still the latest answer inside its own
+    conversation and turn scope, so a later answer retires it exactly like an
+    unfinished summary, and while that turn can still accept it.
+    """
+    session = _session(carrier)
+    request_id = record.get("requestId")
+    if not isinstance(request_id, str):
+        return []
+    records = session.journal.records
+    found = []
+    for source, span in checked_compactions(records).items():
+        replacement_ref = span.get("replacement")
+        if not isinstance(replacement_ref, str):
+            continue
+        source_request = records.get("request:" + source)
+        if not _owned_answer(source_request, request_id):
+            continue
+        replacement = records.get("request:" + replacement_ref)
+        if (not isinstance(replacement, dict)
+                or replacement.get("purpose") != "answer"
+                or replacement.get("replaces") != source):
+            raise ServiceError("corrupt-session", 503)
+        if _superseded(records, replacement_ref, replacement, request_id):
+            continue
+        if not _continuable(session, source_request):
+            continue
+        if not _position_open(session, source_request):
+            continue
+        found.append({"source": source, "sourceRequest": source_request,
+                      "replacement": replacement_ref,
+                      "replacementRequest": replacement,
+                      "conversationKey": _frozen_conversation(source_request)})
+    return found
+
+
+def _continuable(session, request) -> bool:
+    """Whether recovery can continue this position on its own carrier.
+
+    The main turn and an investigation have a driver recovery can restart
+    from a frozen request. A delegated child does not: its loop is owned by
+    `delegation.child`, which `recover` does not re-open, so that position is
+    left to the existing subtree settlement rather than adopted here.
+    """
+    key = _frozen_conversation(request)
+    if key is None:
+        return False
+    if key == RECORD_KEY:
+        return True
+    if key in getattr(session, "_children", {}):
+        return False
+    return key in getattr(session, "_investigations", {})
+
+
+def _position_open(session, request) -> bool:
+    """Whether the position's own turn or investigation can still continue."""
+    key = _frozen_conversation(request)
+    owner = request.get("owner")
+    if key == RECORD_KEY:
+        turn_id = owner.get("turnId") if isinstance(owner, dict) else None
+        turns = getattr(session, "_turns", {})
+        turn = turns.get(turn_id) if turn_id is not None else None
+        return turn is None or turn.get("status") in ("running", "blocked")
+    workflow = getattr(session, "_workflow", None)
+    if not isinstance(workflow, dict):
+        return True
+    entries = workflow.get("investigations", {})
+    entry = next((value for value in entries.values()
+                  if isinstance(value, dict)
+                  and value.get("conversationKey") == key), None)
+    return entry is not None and entry.get("status") == "active"
+
+
 def unfinished(carrier, record, conversation_key=None) -> list:
     """Every compaction this input left committed but unfinished.
 
     A compaction stays unfinished while its record carries no `replacement`,
     its source request is still the latest answer of its own conversation and
     turn, and the summary request it froze is on record. Two readers share this
-    fact: recovery takes every position the interrupted input left behind, and
-    the trigger asks only about the conversation whose round it is preparing —
+    fact: recovery takes every position the interrupted input left behind (a
+    delegated child's position waits for that child's own settlement), and the
+    trigger asks only about the conversation whose round it is preparing —
     another conversation of the same input owns its own opportunity.
     """
     session = _session(carrier)
@@ -369,6 +465,14 @@ async def resume_interrupted(carrier, record):
     session = _session(carrier)
     verdict = None
     for found in unfinished(carrier, record):
+        # A delegated child's position waits for its own driver: adopting its
+        # replacement here would freeze a block no recovery path dispatches.
+        # A position whose turn or investigation already closed is equally
+        # not this resumption's work.
+        if not _continuable(session, found["sourceRequest"]):
+            continue
+        if not _position_open(session, found["sourceRequest"]):
+            continue
         outcome = await _finish(session, record, found)
         if outcome == BUDGET:
             verdict = BUDGET
@@ -390,7 +494,7 @@ async def _finish(session, record, found):
     candidate = _saved_candidate(session.journal.records, summary_ref,
                                  found["summaryRequest"])
     if candidate is None:
-        _settle_abandoned(session, record, summary_ref)
+        settle_abandoned(session, record, summary_ref)
         number = next_attempt_number(session, summary_ref)
         if number > SUMMARY_ATTEMPTS:
             return BUDGET
@@ -502,18 +606,20 @@ def _saved_candidate(records, summary_ref, summary):
     return result if isinstance(result, dict) else None
 
 
-def _settle_abandoned(session, record, summary_ref) -> None:
+def settle_abandoned(session, record, reference) -> None:
     """Record the outcome the crash lost for the attempt it left pending.
 
     The dispatch died with the process, so its terminal never arrived: the
     record keeps its number, start, observed usage and confirmations and only
     becomes `stop-unknown`. Settling it first is what makes the resumed send
-    the next ordinal instead of a second send under the same identity.
+    the next ordinal instead of a second send under the same identity. Both
+    recovery directions share this: a summary resend and a replacement the
+    interruption caught in flight.
     """
-    attempts = snapshot.attempts(session.journal.records).get(summary_ref, ())
+    attempts = snapshot.attempts(session.journal.records).get(reference, ())
     for attempt in attempts:
         if attempt.get("status") == "pending":
-            session.record_attempt(record["requestId"], summary_ref,
+            session.record_attempt(record["requestId"], reference,
                                    stopped_unknown_attempt(attempt))
 
 

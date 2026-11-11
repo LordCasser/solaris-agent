@@ -6,6 +6,7 @@ import re
 from ....errors import ServiceError
 from ....util.ids import new_ref
 from ....util.json_copy import clone
+from ....util.time import expired
 from ...context import init_message
 from ...execution.generation import stop_text
 from ...execution.qualification import ConversationRun, consume_task
@@ -303,8 +304,8 @@ async def drive(session, carrier) -> None:
             carrier.append(extra)
             carrier.apply_batch(extra)
             return True
-        close(session, carrier, "completed", candidate=output, extra=extra)
-        return False
+        return not close(session, carrier, "completed", candidate=output,
+                         extra=extra)
 
     async def handle(result):
         if _own_close_code(carrier) is not None \
@@ -379,7 +380,7 @@ def _remember_plain(carrier, result) -> None:
     carrier.apply_batch(batch)
 
 
-def close(session, carrier, status, code=None, candidate=None, extra=()) -> None:
+def close(session, carrier, status, code=None, candidate=None, extra=()) -> bool:
     """Commit one child terminal; failures also close its unreceipted calls.
 
     A child a stop or cancel batch already closed keeps that terminal: a late
@@ -388,28 +389,62 @@ def close(session, carrier, status, code=None, candidate=None, extra=()) -> None
     the late result staged still pairs its own call while that call is open,
     so the history stays pairable; the waiter still wakes on the committed
     state.
+
+    A confirmed success first asks what the messages it accepted can still
+    do. A message the next boundary may deliver keeps the child working with
+    its end receipt already paired (`False`); a decided refusal fails the
+    child, and an unavailable decision maps through the same local failure
+    because a child has no blocked checkpoint of its own. The source check
+    reenters the host, so the child's own terminal, its input, the deadline
+    and `_closing` are read again afterwards and win when they moved. Returns
+    whether this call closed the child.
     """
     if carrier.conversation.get("status") != state.WORKING:
         _commit_late_receipt(session, carrier, extra)
         wait_graph.notify(session)
-        return
-    batch = list(extra)
-    undeliverable = ()
+        return True
+    dispatch.check_execution(carrier)
+    if status == "completed":
+        gate = message.completion_pending(session, carrier, carrier.turn_id)
+        record = session._inputs.get(carrier.request_id) or {}
+        if carrier.conversation.get("status") != state.WORKING:
+            _commit_late_receipt(session, carrier, extra)
+            wait_graph.notify(session)
+            return True
+        if session._closing:
+            return True
+        if session.input_settled(carrier.request_id):
+            status, code = "failed", session.settled_code(carrier.request_id)
+        elif expired(record.get("deadlineAt")):
+            status, code = "failed", "deadline"
+        elif gate.consumable or message.unjudged_pending(
+                session, carrier, carrier.turn_id, gate):
+            _retain_extra(carrier, extra)
+            return False
+        else:
+            error = message.completion_error(
+                gate, carrier.conversation["conversationId"])
+            if error is not None:
+                status, code = "failed", error.code
+    # A candidate that became a failure or cancellation drops its staged
+    # receipt: the closure below pairs that end call as not-executed with the
+    # cause instead, exactly like every other terminal arriving late.
+    batch = list(extra) if status == "completed" else []
     if status in ("failed", "cancelled"):
         _stage_closure(session, batch, carrier, status, code or status)
     _terminal(batch, session, carrier, status, code, candidate)
-    dispatch.check_execution(carrier)
-    if status == "completed":
-        # Only the confirmed successful terminal asks what it can still
-        # deliver: a message this turn can no longer read never enters its
-        # history, so it leaves with that terminal instead of staying pending
-        # under a turn that is already closed.
-        undeliverable = message.completion_pending(
-            session, carrier, carrier.turn_id)[1]
-    message.stage_undeliverable(batch, undeliverable)
     session.append(batch)
     session.apply_batch(batch)
     wait_graph.notify(session)
+    return True
+
+
+def _retain_extra(carrier, extra) -> None:
+    """Pair a deferred end receipt, leaving the next round to judge messages."""
+    if not extra:
+        return
+    carrier.append(extra)
+    carrier.apply_batch(extra)
 
 
 def _commit_late_receipt(session, carrier, extra) -> None:

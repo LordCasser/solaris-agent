@@ -8,7 +8,7 @@ from ..tool import receipt
 from ..model.selection import selected_tools
 from ..tool import registry
 from .generation import fail_or_block, stop_text
-from .round import run_round
+from .round import run_frozen_round, run_round
 
 
 def _discard_late(session, record) -> bool:
@@ -76,8 +76,8 @@ async def _after_result(session, submission, record, specs, tools, result) -> bo
                                       response=result, tools=tools)
 
 
-async def _round(session, submission, record, specs, tools) -> bool:
-    """Drive one model round of the main conversation."""
+def _handler(session, submission, record, specs, tools):
+    """The turn's one result handler and its terminal failure mapping."""
 
     async def handle(result):
         return await _after_result(session, submission, record, specs, tools,
@@ -86,8 +86,7 @@ async def _round(session, submission, record, specs, tools) -> bool:
     def fail(code):
         fail_or_block(session, submission, record, code)
 
-    return await run_round(session, session.channel, session.model_entry, record,
-                           specs, handle, fail)
+    return handle, fail
 
 
 def _sweep_stranded(session) -> None:
@@ -99,7 +98,7 @@ def _sweep_stranded(session) -> None:
         session.apply_batch(batch)
 
 
-async def run_turn(session, submission, record) -> None:
+async def run_turn(session, submission, record, *, resume=None) -> None:
     """Drive one accepted interactive turn to its persisted terminal state.
 
     Rounds repeat while the model answers with tool calls: each batch
@@ -107,6 +106,11 @@ async def run_turn(session, submission, record) -> None:
     history, and the next request carries them in order. A standalone end
     call completes the turn with its validated arguments as the output, and
     a plain completion first joins the turn's delegated children.
+
+    `resume` is the `(request_ref, request)` pair a compaction adopted before
+    the interruption: it is this turn's next round, not a new logical answer,
+    so it is dispatched as frozen and only the later rounds build requests.
+    The turn identity, its deadline and its remaining budget are unchanged.
 
     The user-tool face is captured once per turn together with the frozen
     request specs: a server-level MCP refresh that replaces the session's
@@ -120,6 +124,8 @@ async def run_turn(session, submission, record) -> None:
         tools = [tool for tool in tools if tool.name in allowed]
     specs = registry.request_specs(tools,
                                    system=delegation.state.specs_for(session))
+    handle, fail = _handler(session, submission, record, specs, tools)
+    frozen = resume
     _sweep_stranded(session)
     while not session.input_settled(record["requestId"]):
         if session._closing:
@@ -131,6 +137,15 @@ async def run_turn(session, submission, record) -> None:
             raise asyncio.CancelledError
         if session.turn_interrupted(record):
             return
-        if not await _round(session, submission, session.effective_record(record),
-                            specs, tools):
+        effective = session.effective_record(record)
+        if frozen is not None:
+            request_ref, request = frozen
+            frozen = None
+            continued = await run_frozen_round(session, effective, request_ref,
+                                               request, handle, fail)
+        else:
+            continued = await run_round(session, session.channel,
+                                        session.model_entry, effective, specs,
+                                        handle, fail)
+        if not continued:
             return

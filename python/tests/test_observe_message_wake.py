@@ -295,12 +295,14 @@ class ObserveMessageWakeTests(unittest.IsolatedAsyncioTestCase):
                              ["pending"])
             # 不可投递不是终态:继续等到目标终结,以 completed 完成原等待
             target_gate.set()
+            # 观察已经以 completed 返回;接收方自己的完成门按拒绝失败收尾
             self.assertEqual(await asyncio.wait_for(submission.wait(), 5),
-                             {"status": "completed", "output": "done"})
+                             {"status": "failed",
+                              "code": "conversation-forbidden"})
         observed = self._observed(session)
         self.assertEqual(observed["reason"], "completed")
         self.assertEqual(observed["items"][0]["status"], "completed")
-        # 本 turn 已不可能投递:随成功终态落 discarded,不进入历史
+        # 拒绝的消息明确未处理:不进入历史,也不留在 pending 里
         self.assertEqual([item["delivery"] for item in
                           self._records(session, "inbox:").values()],
                          ["discarded"])
@@ -372,8 +374,9 @@ class ObserveMessageWakeTests(unittest.IsolatedAsyncioTestCase):
         await self._eventually(lambda: session._waiters)
         self.assertIsNone(self._observed(session))
         target_gate.set()
+        # 目标终结让观察以 completed 返回;接收方的完成门按拒绝失败收尾
         self.assertEqual(await asyncio.wait_for(submission.wait(), 5),
-                         {"status": "completed", "output": "done"})
+                         {"status": "failed", "code": "conversation-forbidden"})
         self.assertEqual(self._observed(session)["reason"], "completed")
         self.assertEqual([item["delivery"] for item in
                           self._records(session, "inbox:").values()],

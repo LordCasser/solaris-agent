@@ -9,6 +9,7 @@ journal projections.
 from ..core.conversation import (RECORD_KEY, append_messages, closed_turn, inbox,
                                  new_turn)
 from ..core.conversation import delegation
+from ..core.execution import run_turn
 from ..core.surface import submission_view
 from ..core.tool import receipt
 from ..errors import ServiceError
@@ -275,15 +276,24 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
 
     The turn owns the terminal; its bound input keeps only the delivery state
     that included it. A failed or cancelled turn closes its unreceipted tool
-    calls, keeping the history pairable for the next request; a completed one
-    leaves the queue for the promotion that follows. A terminal that arrives
-    under a saved stop decision finishes as cancelled at that decision's time
-    and follows its queue choice: `preserve` keeps the queued inputs for the
-    promotion that follows the finalize, `discard` (and any business failure
-    without a decision) drops them with the cause. `interrupted` marks the
-    finalize of a turn whose outcome a crash lost — recovery is the only
-    caller that sets it, and only that shape reads a decision naming another
-    input (see `_keeps_queue`).
+    calls and marks its still-pending inbox messages unprocessed, keeping the
+    history pairable and leaving no accepted message under a turn that can no
+    longer deliver it; a completed one leaves the queue for the promotion that
+    follows. A terminal that arrives under a saved stop decision finishes as
+    cancelled at that decision's time and follows its queue choice:
+    `preserve` keeps the queued inputs for the promotion that follows the
+    finalize, `discard` (and any business failure without a decision) drops
+    them with the cause. `interrupted` marks the finalize of a turn whose
+    outcome a crash lost — recovery is the only caller that sets it, and only
+    that shape reads a decision naming another input (see `_keeps_queue`).
+
+    Only a confirmed successful terminal asks what it can still deliver: a
+    message the receiver's current read allows defers the completion to the
+    next boundary, a decided refusal fails the turn, and an unavailable
+    decision blocks it. That source check reenters the host, so the stop,
+    close, deadline, competing-terminal and newly accepted facts it can change
+    are read again inside this function and win over the candidate when they
+    moved.
     """
     current = session._turns.get(turn["turnId"])
     if current is None or current["status"] not in ("running", "blocked"):
@@ -296,7 +306,6 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
         return False
     by_stop = session.stopped_turn(current)
     terminal = by_stop or closed_turn(current, status, output=output, code=code)
-    undeliverable = ()
     if status == "completed":
         owner = session._inputs[current["requestId"]]
         # The terminal clock may admit material after the async gate. Claim
@@ -317,12 +326,40 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
             # Only a confirmed successful terminal asks what it can still
             # deliver. A stop decision or a deadline that already won closes
             # the turn without reaching the host with a source check of its
-            # own; the message then leaves through the failure path.
-            consumable, undeliverable = delegation.message.completion_pending(
+            # own; the message then leaves through that terminal's own path.
+            gate = delegation.message.completion_pending(
                 session, session, turn["turnId"])
-            if consumable:
-                defer_completion(session, owner, extra)
-                return False
+            if gate.judged():
+                # The source check reentered the host. A stop, close,
+                # deadline or competing terminal saved during it wins over
+                # this candidate, and a message accepted meanwhile is not
+                # bypassed by it.
+                current = session._turns.get(turn["turnId"])
+                if current is None or current["status"] != "running":
+                    return True
+                if session._closing:
+                    return False
+                terminal = session.stopped_turn(current) or terminal
+                deadline = session.effective_record(owner).get("deadlineAt")
+                if (terminal["status"] == "completed" and deadline is not None
+                        and parse(deadline) <= parse(now())):
+                    raise ServiceError("deadline")
+                if terminal["status"] != "completed":
+                    extra = None
+                elif gate.consumable or delegation.message.unjudged_pending(
+                        session, session, turn["turnId"], gate):
+                    defer_completion(session, owner, extra)
+                    return False
+                else:
+                    error = delegation.message.completion_error(
+                        gate, session.conversation["conversationId"])
+                    if error is not None:
+                        # Pair a staged end before a blocked checkpoint: that
+                        # receipt is a committed fact, and the history stays
+                        # pairable while the message awaits an allowed read.
+                        if error.code == "authorization-unavailable":
+                            defer_completion(session, owner, extra)
+                        raise error
         else:
             extra = None
     response = None
@@ -334,7 +371,6 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
     batch = [{"id": "turn:" + terminal["turnId"], "value": terminal}]
     if extra:
         batch.extend(extra)
-    delegation.message.stage_undeliverable(batch, undeliverable)
     staged = []
     if terminal["status"] in ("failed", "cancelled"):
         cause = terminal.get("code", terminal["status"])
@@ -344,6 +380,8 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
                                     terminal["requestId"], cause)
         delegation.child.stage_turn_closures(session, batch, terminal["turnId"],
                                              cause)
+        delegation.message.discard_closed_turn(
+            session, batch, session, terminal["turnId"])
     if assistant_text is not None:
         stage_message(session, batch, "assistant", assistant_text,
                       terminal["turnId"], response=response)
@@ -413,6 +451,10 @@ def stage_cancel(session, record, queue="discard", keep=(),
     ids it must not drop, and the same-commit admissions the projections do
     not carry yet. Both are passed through, so the caller that knows what it
     is admitting owns the exclusion.
+
+    The cancelled batch also marks the turn's still-pending inbox messages
+    unprocessed: the stop wins over any completion candidate, so nothing the
+    turn already accepted may outlive it as deliverable work.
     """
     if session.interactive:
         record = steer.canonical_record(session, record)
@@ -441,8 +483,36 @@ def stage_cancel(session, record, queue="discard", keep=(),
                                 record["requestId"], "cancelled")
     delegation.child.stage_turn_closures(session, batch, turn["turnId"],
                                          "cancelled")
+    delegation.message.discard_closed_turn(session, batch, session, turn["turnId"])
     steer.stage_fallback(session, batch, record)
     return batch, stopped, staged
+
+
+async def continue_turn(session, submission, record, position) -> None:
+    """Continue the interrupted turn from an adopted compaction replacement.
+
+    The turn is the same one the crash interrupted: no second turn opens, the
+    queued inputs stay behind it, and the replacement request is its next
+    round (its `replaces` keeps the logical call count). The caller has
+    already opened a blocked position behind the `execute` gate and re-armed
+    the submission, so this drive publishes the terminal `wait()` returns.
+    Suspended children are rebuilt and the other interrupted children close
+    through the same restart path an ordinary resume uses.
+    """
+    turn = session._turns.get(record.get("turnId"))
+    if turn is None:
+        raise ServiceError("corrupt-session", 503)
+    if turn["status"] != "running":
+        return
+    delegation.child.resume_after_restart(session, turn["turnId"])
+    session._active = record["requestId"]
+    try:
+        await run_turn(session, submission, session._inputs[record["requestId"]],
+                       resume=(position["replacement"],
+                               position["replacementRequest"]))
+    finally:
+        if session._active == record["requestId"]:
+            session._active = None
 
 
 def pump(session) -> None:

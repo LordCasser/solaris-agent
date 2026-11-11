@@ -143,7 +143,7 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         first_attempt = f"attempt:{summary}:1"
         self.assertEqual(records[first_attempt]["status"], "pending")
 
-        cold = self._session(ScriptedProtocol([SHORT_SUMMARY]),
+        cold = self._session(ScriptedProtocol([SHORT_SUMMARY, "continued"]),
                              session_id=session.session_id,
                              data_dir=self._cold_copy(session))
         restored_protocol = cold.protocol
@@ -153,10 +153,11 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         # 同一次续做不会被重复启动:第二次调用既不采样也不改写输入。
         self.assertFalse(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
-                         {"status": "failed", "code": "result-unknown"})
+                         {"status": "completed", "output": "continued"})
 
-        # 同一条 summary 请求的第 2 次 attempt,provider 只被调用一次。
-        self.assertEqual(len(restored_protocol.requests), 1)
+        # 第一次是同一 summary 请求的第 2 次 attempt,第二次是 replacement
+        # 本身;主请求没有重新冻结,provider 的这两个请求就是恢复的全部。
+        self.assertEqual(len(restored_protocol.requests), 2)
         self.assertEqual(restored_protocol.requests[0]["payload"]["messages"][1]
                          ["content"],
                          cold.journal.records["request:" + summary]["messages"][1]
@@ -170,12 +171,26 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._summaries(records), ["request:" + summary])
         self.assertEqual(len([key for key in records
                               if key.startswith("compaction:")]), 1)
-        replacement = records["request:"
-                              + records["compaction:" + source]["replacement"]]
+        replacement_ref = records["compaction:" + source]["replacement"]
+        replacement = records["request:" + replacement_ref]
         self.assertEqual(replacement["replaces"], source)
         self.assertTrue(replacement["compactionAttempted"])
         self.assertTrue(replacement["messages"][1]["content"]
                         .startswith(compaction.NOTE))
+        # 续行确实沿原 turn 完成:正文、responseRef 与 turn 终态都来自 replacement。
+        attempt = records[f"attempt:{replacement_ref}:1"]
+        self.assertEqual((attempt["status"], attempt["text"]),
+                         ("succeeded", "continued"))
+        turn_id = records["input:r2"]["turnId"]
+        turn = records["turn:" + turn_id]
+        self.assertEqual((turn["status"], turn.get("responseRef")),
+                         ("completed", replacement_ref))
+        response = cold.response(replacement_ref)
+        self.assertEqual(response["text"], "continued")
+        assistant = [message for message in cold.messages()["messages"]
+                     if message.get("responseRef") == replacement_ref]
+        self.assertEqual([message["content"] for message in assistant],
+                         ["continued"])
 
     async def test_saved_candidate_is_adopted_without_sampling(self):
         protocol = ScriptedProtocol([REPLY, SHORT_SUMMARY, "done"])
@@ -207,15 +222,19 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("replaces" in value for key, value in records.items()
                              if key.startswith("request:")))
 
-        cold = self._session(ScriptedProtocol([]), session_id=session.session_id,
+        cold = self._session(ScriptedProtocol(["continued"]),
+                             session_id=session.session_id,
                              data_dir=self._cold_copy(session))
         submission = await cold.submit(request_id="r2", content="ignored on replay")
         self.assertTrue(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
-                         {"status": "failed", "code": "result-unknown"})
+                         {"status": "completed", "output": "continued"})
 
-        # 已保存正文:校验后直接采用,零重采样、零新 attempt。
-        self.assertEqual(cold.protocol.requests, [])
+        # 已保存正文:校验后直接采用,零摘要重采样;唯一一次 provider 调用
+        # 是采用的 replacement 续行。
+        self.assertEqual(len(cold.protocol.requests), 1)
+        self.assertTrue(cold.protocol.requests[0]["payload"]["messages"][1]
+                        ["content"].startswith(compaction.NOTE))
         records = cold.journal.records
         self.assertEqual(records[f"attempt:{summary}:1"]["text"], SHORT_SUMMARY)
         self.assertNotIn(f"attempt:{summary}:2", records)
@@ -224,6 +243,8 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         replacement = records["request:"
                               + records["compaction:" + source]["replacement"]]
         self.assertEqual(replacement["replaces"], source)
+        self.assertEqual(records["turn:" + records["input:r2"]["turnId"]]
+                         ["status"], "completed")
 
     async def test_adopted_position_is_not_summarized_again(self):
         protocol = HeldDispatch([REPLY, SHORT_SUMMARY, "done"], index=2)
@@ -236,15 +257,17 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         source, summary = span["source"], span["summary"]
         self.assertIn("replacement", span)
 
-        cold = self._session(ScriptedProtocol([]), session_id=session.session_id,
+        cold = self._session(ScriptedProtocol(["continued"]),
+                             session_id=session.session_id,
                              data_dir=self._cold_copy(session))
         submission = await cold.submit(request_id="r2", content="ignored on replay")
         self.assertTrue(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
-                         {"status": "failed", "code": "result-unknown"})
+                         {"status": "completed", "output": "continued"})
 
-        # 已采用:不再压缩,也不再调用摘要模型。
-        self.assertEqual(cold.protocol.requests, [])
+        # 已采用:不再压缩,也不再调用摘要模型;崩溃时在途的 replacement
+        # attempt 以原身份记 stop-unknown,唯一一次调用是它的下一次重发。
+        self.assertEqual(len(cold.protocol.requests), 1)
         records = cold.journal.records
         self.assertEqual(len([key for key in records
                               if key.startswith("compaction:")]), 1)
@@ -252,6 +275,17 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[f"attempt:{summary}:1"]["status"], "succeeded")
         self.assertEqual(records["compaction:" + source]["replacement"],
                          span["replacement"])
+        replacement_ref = span["replacement"]
+        self.assertEqual(records[f"attempt:{replacement_ref}:1"]["status"],
+                         "failed")
+        self.assertEqual(records[f"attempt:{replacement_ref}:1"]["error"]["code"],
+                         "stop-unknown")
+        resumed = records[f"attempt:{replacement_ref}:2"]
+        self.assertEqual((resumed["number"], resumed["status"]),
+                         (2, "succeeded"))
+        self.assertEqual(cold.response(replacement_ref)["text"], "continued")
+        self.assertEqual(records["request:" + replacement_ref]["result"]["text"],
+                         "continued")
 
     async def test_spent_summary_attempts_settle_the_input_as_budget(self):
         protocol = HeldDispatch([REPLY, SHORT_SUMMARY, "done"], index=1)
@@ -321,7 +355,8 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         summary = span["summary"]
 
         cold = self._session(
-            ScriptedProtocol([SHORT_SUMMARY]), session_id=session.session_id,
+            ScriptedProtocol([SHORT_SUMMARY, "continued"]),
+            session_id=session.session_id,
             data_dir=self._cold_copy(session),
             authorize=lambda access: access["action"] != "execute")
         submission = await cold.submit(request_id="r2", content="ignored on replay")
@@ -338,8 +373,8 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         cold.authorize = lambda _access: True
         self.assertTrue(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
-                         {"status": "failed", "code": "result-unknown"})
-        self.assertEqual(len(cold.protocol.requests), 1)
+                         {"status": "completed", "output": "continued"})
+        self.assertEqual(len(cold.protocol.requests), 2)
         self.assertEqual(cold.journal.records[f"attempt:{summary}:2"]["status"],
                          "succeeded")
 
@@ -378,7 +413,7 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         span = self._span(session.journal.records)
         source, summary = span["source"], span["summary"]
 
-        cold = self._session(ScriptedProtocol([SHORT_SUMMARY]),
+        cold = self._session(ScriptedProtocol([SHORT_SUMMARY, "continued"]),
                              session_id=session.session_id,
                              data_dir=self._cold_copy(session))
         before = logical_model_calls(cold.journal.records, "r2")
@@ -386,10 +421,10 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         submission = await cold.submit(request_id="r2", content="ignored on replay")
         self.assertTrue(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
-                         {"status": "failed", "code": "result-unknown"})
+                         {"status": "completed", "output": "continued"})
 
         # 摘要重发沿用原请求、替换请求带 replaces:都不是新的逻辑模型调用。
-        self.assertEqual(len(cold.protocol.requests), 1)
+        self.assertEqual(len(cold.protocol.requests), 2)
         records = cold.journal.records
         self.assertIn("replacement", records["compaction:" + source])
         self.assertEqual(logical_model_calls(records, "r2"), before)

@@ -6,12 +6,14 @@ from ..context import build_interactive_messages
 from ..model import (build_request, exceeds_context, failed_attempt, run_attempt,
                      succeeded_attempt)
 from ..model.selection import apply_selection, attach_sources, selector_of
+from ..surface import snapshot
 from ...errors import ModelError, ServiceError
+from ...util.json_copy import clone
 from ...util.time import expired
 from ..tool.dispatch import check_execution
-from .compaction import compact_before_dispatch
-from .generation import (register_attempt, request_attribution, resolve_secret,
-                         started_at)
+from .compaction import compact_before_dispatch, settle_abandoned
+from .generation import (next_attempt_number, register_attempt,
+                         request_attribution, resolve_secret, started_at)
 from .tree_quota import commit_model_request
 from ..model.skill_text import outbound
 
@@ -68,7 +70,109 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
             history)
         if session.input_settled(record["requestId"]):
             return False
+    except TimeoutError as error:
+        if not carrier.record_attempt(
+                record["requestId"], request_ref,
+                failed_attempt("deadline", started_at(attempt), error)):
+            return False
+        fail("deadline")
+        return False
+    except ModelError as error:
+        if request_ref is not None:
+            if not carrier.record_attempt(
+                    record["requestId"], request_ref,
+                    failed_attempt(error.code, started_at(attempt), error)):
+                return False
+        fail(error.code)
+        return False
+    except ServiceError as error:
+        code = "deadline" if expired(record.get("deadlineAt")) else error.code
+        fail(code)
+        return False
+    return await _dispatch(carrier, record, request_ref, request, secret, entry,
+                           handle, fail, recheck=history.recheck, source=source,
+                           history=history)
+
+
+async def run_frozen_round(carrier, record, request_ref, request, handle,
+                           fail) -> bool:
+    """Dispatch a request a compaction adopted before the interruption.
+
+    A replacement is not a new logical call: it carries `replaces`, so it
+    keeps the source's identity and never enters the tree quota again. The
+    resumed send keeps the round's ordinary contract — the same deadline, the
+    same bounded attempt bookkeeping, the same source recheck after the last
+    host callback — while `compactionAttempted` spends the one opportunity, so
+    an endpoint overflow is `context-budget` instead of a second summary.
+
+    A pending attempt the crash left behind is settled as `stop-unknown` before
+    the resend. A successful plain answer already on record is handed to
+    `handle` without a second send; a result whose batch already reached the
+    conversation is not dispatched again. A result with tool calls is resent,
+    because its oversized arguments may exist only in the lost attempt.
+    """
+    session = getattr(carrier, "session", carrier)
+    try:
+        if session.input_settled(record["requestId"]):
+            return False
+        check_execution(carrier)
+        secret = resolve_secret(carrier.provider, carrier)
+        carrier.check("execute")
+        check_execution(carrier)
+        if expired(record.get("deadlineAt")):
+            fail("deadline")
+            return False
+        entry = _frozen_entry(request)
+        if exceeds_context(request, entry):
+            fail("context-budget")
+            return False
+        if _result_committed(carrier, request_ref):
+            return True
+        previous = _latest_attempt(session, request_ref)
+        if previous is not None and previous.get("status") == "failed" \
+                and (previous.get("error") or {}).get("code") != "stop-unknown":
+            # The interrupted round had already judged this send as failed;
+            # recovery keeps that cause instead of calling the model again.
+            fail((previous.get("error") or {}).get("code") or "internal-error")
+            return False
+        saved = _saved_answer(session, request_ref)
+        if saved is not None:
+            return await handle(saved)
+        settle_abandoned(session, record, request_ref)
+        number = next_attempt_number(session, request_ref)
+        prepared = carrier._history_context()
+    except TimeoutError:
+        # No attempt was registered: a pre-send failure never rewrites an
+        # earlier attempt of this frozen request.
+        fail("deadline")
+        return False
+    except ModelError as error:
+        fail(error.code)
+        return False
+    except ServiceError as error:
+        code = "deadline" if expired(record.get("deadlineAt")) else error.code
+        fail(code)
+        return False
+    return await _dispatch(carrier, record, request_ref, request, secret, entry,
+                           handle, fail, recheck=prepared.recheck, number=number)
+
+
+async def _dispatch(carrier, record, request_ref, request, secret, entry, handle,
+                    fail, *, recheck, number=1, source=None, history=None) -> bool:
+    """Send one frozen request and hand its result to the carrier's loop.
+
+    The caller owns how the request came to exist: a fresh round, a compaction
+    replacement adopted before the send, or the one an endpoint overflow
+    produced. This helper owns the shared dispatch window — budget, current
+    execution right, the source recheck after the last host callback, the
+    pending attempt, and failure mapping through `fail(code)`.
+    """
+    session = getattr(carrier, "session", carrier)
+    attempt = None
+    try:
         while True:
+            if session.input_settled(record["requestId"]):
+                return False
             if exceeds_context(request, entry):
                 fail("context-budget")
                 return False
@@ -83,8 +187,8 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
             # order ahead of this check. The post-overflow replacement send
             # repeats this window; it is a new dispatch, not a second refusal
             # of the same callback.
-            history.recheck()
-            attempt = register_attempt(carrier, record, request_ref)
+            recheck()
+            attempt = register_attempt(carrier, record, request_ref, number)
             if attempt is None:
                 return False
             try:
@@ -98,14 +202,15 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
             except ModelError as error:
                 if not carrier.record_attempt(
                         record["requestId"], request_ref,
-                        failed_attempt(error.code, started_at(attempt), error)):
+                        _failed_terminal(error.code, attempt, error)):
                     return False
                 # Local budget and this overflow share the one opportunity.
                 # The failed attempt keeps the provider code; the input ends
                 # as context-budget when that opportunity is already spent or
                 # cannot be adopted. The same payload is not sent again.
                 if (error.code != "context-overflow"
-                        or request.get("compactionAttempted")):
+                        or request.get("compactionAttempted")
+                        or source is None):
                     fail("context-budget" if error.code == "context-overflow"
                          else error.code)
                     return False
@@ -114,18 +219,18 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
                     secret, history, overflow=True)
                 if (recovered_ref == request_ref
                         or not recovered.get("compactionAttempted")):
-                    session = getattr(carrier, "session", carrier)
                     if session.input_settled(record["requestId"]):
                         return False
                     fail("context-budget")
                     return False
                 request_ref, request = recovered_ref, recovered
                 attempt = None
+                number = 1
                 continue
             break
         adopted = carrier.record_attempt(
             record["requestId"], request_ref,
-            succeeded_attempt(result, started_at(attempt)))
+            _numbered(succeeded_attempt(result, started_at(attempt)), attempt))
         if not adopted:
             if session._closing:
                 raise asyncio.CancelledError
@@ -151,17 +256,18 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
             handed_result["responseRef"] = request_ref
         return await handle(handed_result)
     except TimeoutError as error:
-        if not carrier.record_attempt(
-                record["requestId"], request_ref,
-                failed_attempt("deadline", started_at(attempt), error)):
-            return False
+        if request_ref is not None and (attempt is not None or number == 1):
+            if not carrier.record_attempt(
+                    record["requestId"], request_ref,
+                    _failed_terminal("deadline", attempt, error)):
+                return False
         fail("deadline")
         return False
     except ModelError as error:
-        if request_ref is not None:
+        if request_ref is not None and (attempt is not None or number == 1):
             if not carrier.record_attempt(
                     record["requestId"], request_ref,
-                    failed_attempt(error.code, started_at(attempt), error)):
+                    _failed_terminal(error.code, attempt, error)):
                 return False
         fail(error.code)
         return False
@@ -169,3 +275,56 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
         code = "deadline" if expired(record.get("deadlineAt")) else error.code
         fail(code)
         return False
+
+
+def _numbered(terminal, attempt) -> dict:
+    """Keep one terminal on the attempt ordinal that was registered."""
+    if attempt is None:
+        return terminal
+    return {**terminal, "number": attempt["number"]}
+
+
+def _failed_terminal(code, attempt, error) -> dict:
+    """One failed attempt record that keeps the ordinal it was sent under."""
+    return _numbered(failed_attempt(code, started_at(attempt), error), attempt)
+
+
+def _frozen_entry(request) -> dict:
+    """The window a frozen request was measured against, for the last check."""
+    budget = request.get("contextBudget")
+    window = budget.get("contextTokens") if isinstance(budget, dict) else None
+    return {"contextTokens": window}
+
+
+def _latest_attempt(session, reference):
+    """The last committed attempt of one frozen request, or None."""
+    attempts = snapshot.attempts(session.journal.records).get(reference, ())
+    return attempts[-1] if attempts else None
+
+
+def _saved_answer(session, reference):
+    """A successful plain answer already saved for one frozen request.
+
+    A crash between the attempt's terminal and the carrier's own commit keeps
+    the whole answer, so recovery hands it over instead of sampling again. A
+    result with tool calls is not reconstructed here: its oversized arguments
+    may exist only in the process that was lost.
+    """
+    for attempt in reversed(snapshot.attempts(session.journal.records).get(
+            reference, ())):
+        if attempt.get("status") != "succeeded":
+            continue
+        if (attempt.get("toolCalls") or attempt.get("stop") != "stop"
+                or not isinstance(attempt.get("text"), str)):
+            return None
+        return {"text": attempt["text"],
+                "blocks": clone(attempt.get("blocks") or []),
+                "stop": "stop", "responseRef": reference}
+    return None
+
+
+def _result_committed(carrier, reference) -> bool:
+    """Whether this frozen answer already reached its conversation history."""
+    return any(message.get("responseRef") == reference
+               for message in getattr(carrier, "_messages", ())
+               if isinstance(message, dict))

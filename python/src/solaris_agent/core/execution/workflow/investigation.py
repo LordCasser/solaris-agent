@@ -4,6 +4,7 @@ from ....errors import ServiceError
 from ....records import checkpoint
 from ....util.json_copy import clone
 from ....util.ids import new_ref
+from ....util.time import expired
 from ...context import init_message
 from ...conversation import delegation
 from ...conversation import (append_messages, closed_turn, message_key, new_turn,
@@ -17,7 +18,7 @@ from ...tool import receipt
 from ...tool import registry as tool_registry
 from ..generation import fail_or_block, stop_text
 from ..qualification import ConversationRun
-from ..round import run_round
+from ..round import run_frozen_round, run_round
 from ..tree_quota import take_model_call
 
 
@@ -124,34 +125,85 @@ def restore(session, key, record_key, conversation, configuration, entry, provid
                          tools, conversation["turnId"], conversation, messages)
 
 
-def commit_candidate(session, carrier, candidate, extra) -> bool:
+def commit_candidate(session, carrier, candidate, extra) -> bool | None:
     """Commit the end candidate, its turn close, and the checkpoint entry.
 
     A stop or failure that already closed this investigation keeps its own
     state: a late end never rewrites a cancelled entry to completed.
+
+    A confirmed success asks what the messages it accepted can still do. A
+    message the next boundary may deliver defers the candidate (`None`) with
+    the end receipt already paired; a decided refusal leaves through the
+    existing `conversation-forbidden` failure, and an unavailable decision
+    raises `authorization-unavailable` so the caller's blocked checkpoint
+    keeps both the entry and the message. The source check reenters the host,
+    so the checkpoint entry, the turn, the input, the deadline and `_closing`
+    are read again afterwards and win when they moved.
     """
     # The terminal clock can reenter the host. Read the active entry and
     # merge into the latest checkpoint only after that callback returned.
-    turn = closed_turn(session._turns[carrier.turn_id], "completed")
     dispatch.check_execution(carrier)
+    turn = closed_turn(session._turns[carrier.turn_id], "completed")
     current = session._workflow["investigations"].get(carrier.key, {})
     if current.get("status") != "active":
+        return False
+    if session._turns[carrier.turn_id]["status"] != "running":
         return False
     # Only the confirmed successful terminal asks what it can still deliver:
     # a late end on a stopped or already closed investigation closes nothing
     # and reaches the host with no source check of its own.
-    _consumable, undeliverable = delegation.message.completion_pending(
-        session, carrier, carrier.turn_id)
+    gate = delegation.message.completion_pending(session, carrier,
+                                                 carrier.turn_id)
+    # The source check reentered the host: stop, closure, deadline, a settled
+    # input or a competing terminal saved during it wins over this candidate,
+    # and a message accepted meanwhile is not bypassed by it.
+    current = session._workflow["investigations"].get(carrier.key, {})
+    live = session._turns.get(carrier.turn_id)
+    request_id = live.get("requestId") if live is not None else None
+    record = session._inputs.get(request_id) or {}
+    if (current.get("status") != "active" or live is None
+            or live["status"] != "running" or session._closing
+            or session.input_settled(request_id)):
+        return False
+    if expired(record.get("deadlineAt")):
+        raise ServiceError("deadline")
+    if gate.consumable or delegation.message.unjudged_pending(
+            session, carrier, carrier.turn_id, gate):
+        _retain_extra(carrier, extra)
+        return None
+    error = delegation.message.completion_error(
+        gate, carrier.conversation["conversationId"])
+    if error is not None:
+        if error.code == "conversation-forbidden":
+            _discard_pending(session, carrier)
+        raise error
     entry = {"conversationKey": carrier.record_key,
              "status": "completed", "candidate": candidate}
     workflow = checkpoint.with_investigation(session._workflow, carrier.key, entry)
     batch = [*extra, {"id": "turn:" + carrier.turn_id, "value": turn},
              {"id": checkpoint.WORKFLOW_KEY, "value": workflow}]
-    delegation.message.stage_undeliverable(batch, undeliverable)
     session.append(batch)
     session.apply_batch(batch)
     delegation.wait_graph.notify(session)
     return True
+
+
+def _retain_extra(carrier, extra) -> None:
+    """Pair a deferred end receipt; the next round judges the message."""
+    if not extra:
+        return
+    carrier.append(extra)
+    carrier.apply_batch(extra)
+
+
+def _discard_pending(session, carrier) -> None:
+    """Mark this investigation's pending messages explicitly unprocessed."""
+    batch = []
+    delegation.message.discard_pending(session, batch, carrier)
+    if not batch:
+        return
+    session.append(batch)
+    session.apply_batch(batch)
 
 
 def remember_plain_text(carrier, result) -> None:
@@ -185,12 +237,19 @@ def _own_close_code(session, carrier) -> str | None:
     return entry.get("code") or status
 
 
-async def drive(session, submission, record, carrier, revoke) -> dict:
+async def drive(session, submission, record, carrier, revoke, *,
+                resume=None) -> dict:
     """Drive the investigation's tool loop until its validated end candidate.
 
     The channel's declared `limits.maxModelCalls` / `maxToolCalls` bound this
     loop: the missing-`end` correction cycle and a loop where `end` is never
     allowed both end as a failed investigation instead of running forever.
+
+    `resume` is the `(request_ref, request)` pair a compaction adopted before
+    the interruption. It is this investigation's next round on the same
+    conversation and turn, so the drive continues it as frozen instead of
+    rebuilding the checkpoint or sampling the answer again; only rounds after
+    its result build new requests.
     """
     specs = tool_registry.request_specs(
         carrier.tools, tool_end.spec_for(carrier.end_parameters),
@@ -214,7 +273,11 @@ async def drive(session, submission, record, carrier, revoke) -> dict:
             carrier.append(extra)
             carrier.apply_batch(extra)
             return True
-        if not commit_candidate(session, carrier, output, extra):
+        committed = commit_candidate(session, carrier, output, extra)
+        if committed is None:
+            # The accepted message is not judged yet: the next round does it.
+            return True
+        if not committed:
             return False
         outcome["candidate"] = output
         return False
@@ -234,13 +297,22 @@ async def drive(session, submission, record, carrier, revoke) -> dict:
         revoke()
         fail_or_block(session, submission, record, code)
 
+    frozen = resume
     while not session.input_settled(record["requestId"]):
         carrier.qualify()
         await delegation.observe.before_round(session, carrier, carrier.turn_id,
                                               record)
         take_model_call(carrier, record)
-        if not await run_round(carrier, carrier.configuration, carrier.entry,
-                               record, specs, handle, fail):
+        if frozen is not None:
+            request_ref, request = frozen
+            frozen = None
+            continued = await run_frozen_round(carrier, record, request_ref,
+                                               request, handle, fail)
+        else:
+            continued = await run_round(carrier, carrier.configuration,
+                                        carrier.entry, record, specs, handle,
+                                        fail)
+        if not continued:
             break
     if "candidate" not in outcome:
         raise ServiceError("invalid-workflow-call")

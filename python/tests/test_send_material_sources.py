@@ -363,7 +363,7 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
                 return record["error"]
         return None
 
-    async def test_a_cancelled_child_discards_its_undeliverable_message(self):
+    async def test_a_cancelled_child_never_reaches_its_completion_gate(self):
         gate_checks = []
         child_parked = asyncio.Event()
         parent = Lane([create_call("a"),
@@ -384,9 +384,11 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(message, "completion_pending", side_effect=spy):
             child_parked.set()
+            # 接收方是父级:它已不可能读取该消息,成功候选放弃
             self.assertEqual(await asyncio.wait_for(submission.wait(), 5),
-                             {"status": "completed", "output": "done"})
-        # 取消优先:child 的完成门不做来源检查,entry 走既有取消路径落 discarded
+                             {"status": "failed",
+                              "code": "conversation-forbidden"})
+        # 取消优先:被取消的 child 自己的完成门不做来源检查
         self.assertNotIn(self._carrier(session).key, gate_checks)
         self.assertEqual([record["status"] for record in
                           self._records(session, "conversation:child:").values()],
@@ -395,7 +397,7 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
                           for item in self._records(session, "inbox:").values()],
                          ["discarded"])
 
-    async def test_a_blocked_message_does_not_hold_the_receiving_turn_open(self):
+    async def test_a_refused_message_fails_the_receiving_turn(self):
         gate = asyncio.Event()
         parent = Lane([create_call("a"), (gate, END), *([END] * 6)])
         child = Lane([query_call(), send_to_parent("relay me"), END])
@@ -403,11 +405,11 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
                                                CHILD_MARKER: child}))
         submission = await session.submit(request_id="r1", content="go")
         await self._eventually(lambda: self._records(session, "inbox:"))
-        # 接纳后撤权:接收方已不可能消费该消息,成功收尾不得为它无限推迟
+        # 接纳后撤权:拒绝沿既有失败路径落地,成功终态不丢弃已接纳消息
         self.authority.deny("doc:a")
         gate.set()
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
-                         {"status": "completed", "output": {"answer": "ok"}})
+                         {"status": "failed", "code": "conversation-forbidden"})
         self.assertEqual([item["delivery"]
                           for item in self._records(session, "inbox:").values()],
                          ["discarded"])
@@ -438,7 +440,7 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(internal), 1)
         self.assertEqual(internal[0]["sources"], ["doc:a"])
 
-    async def test_an_unavailable_read_is_discarded_with_the_successful_turn(self):
+    async def test_an_unavailable_read_blocks_the_receiving_turn(self):
         gate = asyncio.Event()
         parent = Lane([create_call("a"), (gate, END), *([END] * 6)])
         child = Lane([query_call(), send_to_parent("relay me"), END])
@@ -446,14 +448,15 @@ class SendMaterialSourceTests(unittest.IsolatedAsyncioTestCase):
                                                CHILD_MARKER: child}))
         submission = await session.submit(request_id="r1", content="go")
         await self._eventually(lambda: self._records(session, "inbox:"))
-        # 授权不明按不可消费处理:不挂起、不留永久 pending
+        # 授权不明不是拒绝:不消费、不谎报成功,消息留待获准恢复
         self.authority.lose("doc:a")
         gate.set()
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
-                         {"status": "completed", "output": {"answer": "ok"}})
+                         {"status": "blocked",
+                          "code": "authorization-unavailable"})
         self.assertEqual([item["delivery"]
                           for item in self._records(session, "inbox:").values()],
-                         ["discarded"])
+                         ["pending"])
         self.assertFalse(any(INTERNAL in str(entry.get("content", ""))
                              for entry in session.history()))
 
