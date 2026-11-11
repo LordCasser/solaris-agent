@@ -3,15 +3,22 @@
     The availableHash is computed once at assembly from exactly the parts of
     one channel's resolved deployment that execute and recover the sessions
     bound to it — its instructions, the resolved catalog model identity, the
-    declared user-tool names (sorted, duplicates collapsed; an omitted
-    conversation declaration contributes none; not the registry face a
-    refresh installs), the declared limits and sampling, each workflow/loop
-    configuration, the delegation targets and the loop interval. Everything
-    else (serve-side transport declarations of
-    providers, other channels' surfaces, credential values, callbacks, and
-    the MCP list a refresh replaces) stays out, so an unrelated channel,
-    assembly change, or tool-list refresh can never make a session
-    incompatible.
+    declared user-tool names (sorted, duplicates collapsed; not the registry
+    face a refresh installs), the declared limits and sampling, each
+    workflow/loop configuration, the delegation targets and the loop
+    interval. Tool names are that declaration, never the resolved face. A
+    conversation `tools` declaration keeps its three states in the
+    descriptor: `null` when omitted (inherit the ceiling), `[]` when
+    explicitly empty, and the sorted names when listed. Omitting `tools` and
+    declaring `[]` are different deployment statements, so they must not
+    share a hash. The interactive channel's own `tools` stays normalised by
+    the channel declaration (omission becomes `[]`), so it never carries the
+    inherited state. An MCP tool-list refresh replaces the resolved face and
+    must not move this hash. Everything else (serve-side transport
+    declarations of providers, other channels' surfaces, credential values,
+    callbacks, and the MCP list a refresh replaces) stays out, so an
+    unrelated channel, assembly change, or tool-list refresh can never make a
+    session incompatible.
 
     The descriptor is plain JSON and hashes through canonical serialization
     (sorted keys, no whitespace), so the same declarations produce the same
@@ -48,24 +55,26 @@ function recoveryLimits(limits: Limits): Record<string, number> {
   return declared;
 }
 
-/** Declared tool names in canonical order.
+/** Declared tool names in canonical order, keeping the declaration three-state.
 
     The hash is the deployment declaration, not the resolved face a refresh
     computes. Declaration order does not matter, and a repeated name
     collapses, so two spellings of the same list hash the same. An omitted
-    conversation declaration contributes no names, exactly like an explicit
-    empty list: inheriting a larger registry must not move this hash. */
-function declaredToolNames(names: readonly string[] | undefined): string[] {
-  return names === undefined ? [] : [...new Set(names)].sort();
+    conversation declaration (`undefined`) means "inherit the ceiling" and is
+    a different deployment statement from an explicit `[]` ("no user tools"),
+    so the descriptor keeps `null` apart from an empty list. A registry
+    refresh cannot change either. */
+function declaredToolNames(names: readonly string[] | undefined): string[] | null {
+  return names === undefined ? null : [...new Set(names)].sort();
 }
 
 /** One workflow/loop configuration's execution-relevant declaration.
 
     Tool names are `configuration.tools`, read through the same helper as
-    interactive `channel.tools`; an omitted declaration contributes none.
-    Delegation targets share this descriptor. The resolved `binding.tools`
-    face stays out: an MCP refresh may drop or add names there without
-    moving the hash. */
+    interactive `channel.tools`; an omitted declaration keeps `null` (inherit)
+    apart from an explicit `[]`. Delegation targets share this descriptor. The
+    resolved `binding.tools` face stays out: an MCP refresh may drop or add
+    names there without moving the hash. */
 function configurationDescriptor(binding: WorkflowBinding): Record<string, unknown> {
   const { configuration } = binding;
   return {
@@ -77,7 +86,11 @@ function configurationDescriptor(binding: WorkflowBinding): Record<string, unkno
   };
 }
 
-/** The delegation targets' declared conversations and recursion bounds. */
+/** The delegation targets' declared conversations and recursion bounds.
+
+    Each target is a conversation declaration, so its `tools` keeps the same
+    three-state form: `null` for an omitted declaration, `[]` for an explicit
+    empty list, and the sorted names when listed. */
 function delegationDescriptor(delegation: DelegationBinding | undefined): Record<string, unknown> | null {
   if (delegation === undefined) return null;
   const targets: Record<string, unknown> = {};
@@ -90,11 +103,13 @@ function delegationDescriptor(delegation: DelegationBinding | undefined): Record
     `provider`/`model` are the channel-level resolved catalog bindings.
     Tool names are the declaration: interactive `channel.tools`, each
     configuration's `tools`, and each delegation target's `tools`, all
-    through `declaredToolNames`; an omitted conversation declaration
-    contributes none. Generation and loop channels carry no user tools at
-    channel level. The optional sixth argument is the refresh-time resolved
-    face; it does not enter the descriptor, so an MCP list change cannot move
-    `availableHash`. */
+    through `declaredToolNames`. The channel's own `tools` is already
+    normalised by its declaration, while a configuration or delegation target
+    keeps its declared state: `null` (omitted, inherit), `[]` (explicitly
+    empty) or the sorted names. Generation and loop channels carry no user
+    tools at channel level. The optional sixth argument is the refresh-time
+    resolved face; it does not enter the descriptor, so an MCP list change
+    cannot move `availableHash`. */
 export function implementationDescriptor(
   channel: Channel,
   provider: Provider,

@@ -9,7 +9,8 @@
     face. An unregistered name refuses assembly with `invalid-channel`; a
     refresh drops a departed name instead of refusing the refresh. The
     implementation hash stays on the declared names, so a different resolved
-    face never moves it. */
+    face never moves it; an omitted declaration, an explicit `[]` and a named
+    list are three deployment statements, so the hash keeps them apart. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -32,9 +33,10 @@ import type { McpDeclaredSource } from '../src/core/tool/mcp.js';
 import type { Channel } from '../src/definitions/channel.js';
 import type { DelegationInput } from '../src/definitions/delegation.js';
 import type { ToolDefinition } from '../src/definitions/tool.js';
-import type { WorkflowChannel, WorkflowChannelInput, WorkflowConfigurationInput, WorkflowProgress } from '../src/definitions/workflowChannel.js';
+import type { WorkflowBinding, WorkflowChannel, WorkflowChannelInput, WorkflowConfiguration, WorkflowConfigurationInput, WorkflowProgress } from '../src/definitions/workflowChannel.js';
 import type { ModelEvent, ModelRequest, ModelToolCall, ProviderProtocol } from '../src/llm/types.js';
 import type { AgentServer } from '../src/server/agentServer.js';
+import { implementationDescriptor } from '../src/server/implementation.js';
 import type { Session } from '../src/session/session.js';
 import { PROVIDER, PRINCIPAL, ScriptedProtocol } from './fakes.js';
 import type { ToolStep } from './fakes.js';
@@ -299,6 +301,66 @@ test('the interactive channel keeps its own omission and empty normalization', a
   }
 });
 
+/** One deployment's canonical descriptor, built from its declared configurations.
+
+    The resolved face each configuration's tools intersect stays empty here: the
+    descriptor must not read it, and this test only asserts the declaration. */
+function described(channel: WorkflowChannel): Record<string, unknown> {
+  const resolved = (configuration: WorkflowConfiguration): WorkflowBinding =>
+    ({ configuration, provider: PROVIDER, model: PROVIDER.models[0], tools: [] });
+  const configurations = new Map<string, WorkflowBinding>();
+  for (const [name, configuration] of Object.entries(channel.execute.configurations)) configurations.set(name, resolved(configuration));
+  const { delegation } = channel;
+  const resolvedDelegation = delegation === undefined ? undefined : {
+    maxGeneration: delegation.maxGeneration,
+    maxChildren: delegation.maxChildren,
+    targets: new Map(Object.entries(delegation.targets).map(([name, configuration]): [string, WorkflowBinding] => [name, resolved(configuration)])),
+  };
+  return implementationDescriptor(channel, PROVIDER, PROVIDER.models[0], configurations, resolvedDelegation);
+}
+
+/** The descriptor's declared `tools` state for one workflow configuration. */
+function describedTools(channel: WorkflowChannel, name: string): unknown {
+  return (described(channel).configurations as Record<string, { tools: unknown }>)[name].tools;
+}
+
+/** The descriptor's declared `tools` state for one delegation target. */
+function describedTargetTools(channel: WorkflowChannel, name: string): unknown {
+  return (described(channel).delegation as { targets: Record<string, { tools: unknown }> }).targets[name].tools;
+}
+
+/** The availableHash one deployment binds at createSession, without running it. */
+function deployedHash(t: TestContext, channel: WorkflowChannel, registered: readonly string[]): string {
+  const server = assemble(t, channel, new ScriptedProtocol([]), { tools: registered.map(tool) });
+  const session = server.createSession({ channel: channel.name, sessionId: randomUUID(), principal: PRINCIPAL });
+  return session.view().implementation!.availableHash;
+}
+
+test('the descriptor keeps the omitted, the empty and the canonical name states', () => {
+  // conversation 配置与 delegation target 共用同一声明形状:省略 → null(继承),
+  // 显式 [] → [],名单 → 排序去重。interactive channel 的 tools 由 channel 自身
+  // 归一,不走这三态。
+  const channel = flowChannel({ main: {}, bare: { tools: [] }, pinned: { tools: ['b', 'a'] } });
+  assert.equal(describedTools(channel, 'main'), null);
+  assert.deepEqual(describedTools(channel, 'bare'), []);
+  assert.deepEqual(describedTools(channel, 'pinned'), ['a', 'b']);
+  assert.equal(describedTargetTools(delegatingChannel(), 'helper'), null);
+  assert.deepEqual(describedTargetTools(delegatingChannel({ tools: [] }), 'helper'), []);
+  assert.deepEqual(describedTargetTools(delegatingChannel({ tools: ['b', 'a'] }), 'helper'), ['a', 'b']);
+});
+
+test('the deployment hash keeps an omitted, an empty and a named declaration apart', async t => {
+  // 同一注册面(alpha/beta)下的三种声明:省略继承、显式 [] 无用户工具、
+  // 显式 [beta] 只声明 beta。
+  const registered = ['alpha', 'beta'];
+  const inherited = deployedHash(t, flowChannel({ main: {} }), registered);
+  const empty = deployedHash(t, flowChannel({ main: { tools: [] } }), registered);
+  const named = deployedHash(t, flowChannel({ main: { tools: ['beta'] } }), registered);
+  assert.notEqual(inherited, empty);
+  assert.notEqual(inherited, named);
+  assert.notEqual(empty, named);
+});
+
 test('the implementation hash stays on the declared names when the face moves', async t => {
   const channel = flowChannel({ main: {}, pinned: { tools: ['beta'] } });
   const first = assemble(t, channel, new ScriptedProtocol([]), { tools: ['alpha', 'beta'].map(tool) });
@@ -311,10 +373,14 @@ test('the implementation hash stays on the declared names when the face moves', 
   assert.deepEqual(names(narrow.configurations.get('pinned')?.tools ?? []), ['beta']);
   const hashed = narrow.view().implementation?.availableHash;
   assert.equal(wide.view().implementation?.availableHash, hashed);
-  // 省略与显式空名单都只贡献空集,哈希口径不因继承面分开。
+  // 省略与显式空名单是两种部署声明,继承面相同也各有一个哈希。
   const empty = flowChannel({ main: { tools: [] }, pinned: { tools: ['beta'] } });
   const other = assemble(t, empty, new ScriptedProtocol([]), { tools: ['alpha', 'beta'].map(tool) });
-  assert.equal(other.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL }).view().implementation?.availableHash, hashed);
+  const emptyHash = other.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL }).view().implementation?.availableHash;
+  assert.notEqual(emptyHash, hashed);
+  // 显式声明在注册面加减下也保持:空名单仍是空名单。
+  const widerEmpty = assemble(t, empty, new ScriptedProtocol([]), { tools: ['beta', 'gamma'].map(tool) });
+  assert.equal(widerEmpty.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL }).view().implementation?.availableHash, emptyHash);
   // 声明名不同的部署另有一个哈希。
   const named = flowChannel({ main: { tools: ['alpha'] }, pinned: { tools: ['beta'] } });
   const third = assemble(t, named, new ScriptedProtocol([]), { tools: ['alpha', 'beta'].map(tool) });
@@ -360,11 +426,12 @@ test('a refresh drops departed names and enters new ones without moving the hash
   installTransport(t, memory);
   const source = defineMcpTools({ command: COMMAND });
   await source.connect();
-  const channel = flowChannel({ main: {}, pinned: { tools: ['mcp_greet'] } });
+  const channel = flowChannel({ main: {}, bare: { tools: [] }, pinned: { tools: ['mcp_greet'] } });
   const server = assemble(t, channel, new ScriptedProtocol([]), { tools: [tool('alpha')], mcpSources: [source] });
   const session = server.createSession({ channel: 'flow', sessionId: randomUUID(), principal: PRINCIPAL });
   const hashed = session.view().implementation?.availableHash;
   assert.deepEqual(names(session.configurations.get('main')?.tools ?? []), ['alpha', 'mcp_greet']);
+  assert.deepEqual(names(session.configurations.get('bare')?.tools ?? []), []);
   assert.deepEqual(names(session.configurations.get('pinned')?.tools ?? []), ['mcp_greet']);
 
   delete memory.tools.greet;
@@ -372,8 +439,13 @@ test('a refresh drops departed names and enters new ones without moving the hash
   assert.deepEqual(await server.refreshMcpTools(source), { added: ['mcp_farewell'], removed: ['mcp_greet'] });
   // 显式名单里的名字消失只是退出面,不拒绝刷新;继承面自动接纳新名字。
   assert.deepEqual(names(session.configurations.get('main')?.tools ?? []), ['alpha', 'mcp_farewell']);
+  assert.deepEqual(names(session.configurations.get('bare')?.tools ?? []), []);
   assert.deepEqual(names(session.configurations.get('pinned')?.tools ?? []), []);
+  // 声明未被刷新改写:省略仍是省略,显式空名单仍是空名单。
+  assert.equal(session.configurations.get('main')?.configuration.tools, undefined);
+  assert.deepEqual(session.configurations.get('bare')?.configuration.tools, []);
   assert.equal(session.view().implementation?.availableHash, hashed);
+  assert.ok(session.view().implementation?.compatible);
 });
 
 test('an omitted conversation cannot open the tools selector', () => {
