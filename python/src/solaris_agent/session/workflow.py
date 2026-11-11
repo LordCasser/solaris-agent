@@ -65,6 +65,12 @@ def stage_admission(session, request_id, content) -> tuple[list, dict]:
 def stage_closures(session, batch, request_id, code, skip=()) -> None:
     """Close active investigations and their children with one cause.
 
+    Each closed investigation also marks its own pending inbox messages
+    unprocessed in the same batch: its turn can never deliver what it
+    accepted, so the entries must not outlive it as pending work. The
+    discard is keyed by the investigation's conversation, so a child's or the
+    main conversation's messages keep their own disposition.
+
     `skip` names the investigations that keep their committed position (a
     recovery that resumes a suspended wait); their children stay untouched
     here and follow the resume decision instead.
@@ -78,6 +84,7 @@ def stage_closures(session, batch, request_id, code, skip=()) -> None:
         if carrier is None:
             raise ServiceError("corrupt-session", 503)
         receipt.stage_open_closures(carrier, batch, carrier.turn_id, request_id, code)
+        delegation.message.discard_pending(session, batch, carrier)
         batch.append({"id": "turn:" + carrier.turn_id,
                       "value": closed_turn(session._turns[carrier.turn_id], "failed")})
         delegation.child.stage_turn_closures(session, batch, carrier.turn_id, code)

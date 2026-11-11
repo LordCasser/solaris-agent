@@ -10,6 +10,7 @@ from ..core.tool import registry as tool_registry
 from ..definitions import (GenerationChannel, InteractiveChannel, LoopChannel,
                            WorkflowChannel, WorkflowConfiguration, split_model,
                            validate_provider)
+from ..definitions.configuration import freeze_surface
 from ..definitions.delegation import Delegation
 from ..definitions.mcp_tool import McpToolSource, convert_face
 from ..definitions.tool import RESERVED_NAMES, ToolDefinition
@@ -242,6 +243,9 @@ def _adopt_channel(channel):
     surface = getattr(channel, "configuration", None)
     if surface is not None:
         adopted.configuration = copy.deepcopy(surface)
+    declaration = getattr(channel, "configuration_declaration", None)
+    adopted.configuration_declaration = (
+        None if declaration is None else copy.deepcopy(declaration))
     identifiers = getattr(channel, "knowledge_ids", None)
     adopted.knowledge_directory = getattr(channel, "knowledge_directory", None)
     adopted.knowledge_ids = None if identifiers is None else list(identifiers)
@@ -284,7 +288,10 @@ def create_agent_server(*, data_dir, channels, providers, authorize,
     or loop configuration omits `tools` to inherit the whole registry,
     uses `[]` for no user tools, or intersects an explicit list with that
     face. Delegation targets do the same, under the interactive ceiling
-    when the channel has one.
+    when the channel has one. Once every binding is resolved, each adopted
+    channel's public configuration surface is frozen again over those
+    faces, so a `tools` option and its host default never exceed the tools
+    the conversation really has (see `_rebuild_surfaces`).
 
     `mcp_sources` are MCP tool sources the host already connected with
     `source.connect()`. Assembly resolves the registration face from the
@@ -314,6 +321,7 @@ def create_agent_server(*, data_dir, channels, providers, authorize,
         list(registered_tools or [])
         + [tool for _connection, face in connections for tool in face])
     bindings = _channel_bindings(catalog, registry, channels)
+    _rebuild_surfaces(bindings)
     directory = Path(data_dir)
     directory.mkdir(parents=True, exist_ok=True)
     return AgentServer(data_dir=directory, bindings=bindings, authorize=authorize,
@@ -362,6 +370,46 @@ def _channel_bindings(catalog, registry, channels) -> dict:
         bindings[channel.name] = (channel, provider, entry, tools, configurations,
                                   delegation, available_hash)
     return bindings
+
+
+def _effective_faces(channel, tools, configurations, delegation) -> dict:
+    """The user tool names each configuration selector really has.
+
+    `main` is an interactive channel's resolved user tools, each workflow or
+    loop configuration is its binding's face, and `delegate:<target>` is the
+    target binding's face. Generation opens no tool selector.
+    """
+    faces = {}
+    if channel.kind == "interactive":
+        faces["main"] = [tool.name for tool in tools]
+    for name, binding in configurations.items():
+        faces[name] = [tool.name for tool in binding[3]]
+    for name, binding in (delegation or {}).get("targets", {}).items():
+        faces["delegate:" + name] = [tool.name for tool in binding[3]]
+    return faces
+
+
+def _rebuild_surfaces(bindings) -> None:
+    """Re-freeze each adopted channel's public surface over its tool faces.
+
+    The definition-time surface cannot open `tools` on a conversation that
+    omitted them, and elsewhere it only knows the declared ceiling. Now that
+    every binding is resolved, each adopted channel's public surface is
+    built again: a `tools` option stays within the effective face and its
+    host default becomes that face itself. Only the adopted copy changes —
+    the host's declaration, its defaults and the implementation hash (which
+    hashes declared names) keep what the deployment declared.
+    """
+    for binding in bindings.values():
+        (channel, _provider, _entry, tools, configurations, delegation,
+         _hash) = binding
+        declaration = getattr(channel, "configuration_declaration", None)
+        if declaration is None:
+            continue
+        channel.configuration = freeze_surface(
+            channel, declaration,
+            effective=_effective_faces(channel, tools, configurations,
+                                       delegation))
 
 
 def _resolved(names, registry) -> list:

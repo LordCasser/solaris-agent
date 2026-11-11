@@ -125,13 +125,35 @@ def _model_list(value, host: str) -> list:
     return list(value)
 
 
-def _name_list(value, allowed: list) -> list:
-    """Freeze a unique subset of one host name list, preserving its order."""
+def _names(value) -> list:
+    """Freeze one name list: unique, non-empty strings."""
     if (not isinstance(value, list) or len(set(value)) != len(value)
-            or any(not isinstance(name, str) or not name for name in value)
-            or not set(value) <= set(allowed)):
+            or any(not isinstance(name, str) or not name for name in value)):
         raise _invalid()
     return list(value)
+
+
+def _name_list(value, allowed: list) -> list:
+    """Freeze a unique subset of one host name list, preserving its order."""
+    names = _names(value)
+    if not set(names) <= set(allowed):
+        raise _invalid()
+    return names
+
+
+def _tool_option(declared, face, assembled: bool) -> list:
+    """Names one public `tools` option opens, never beyond the tool face.
+
+    At declaration time the face is the conversation's own ceiling, so
+    opening a name outside it is a declaration error. After assembly the
+    face is what the conversation really has: the registry and the channel
+    ceiling have already narrowed the declaration, and the host's open list
+    keeps the names that face still holds.
+    """
+    if not assembled:
+        return _name_list(declared, face)
+    allowed = set(face)
+    return [name for name in _names(declared) if name in allowed]
 
 
 def _instructions(value) -> dict:
@@ -154,26 +176,45 @@ def _instructions(value) -> dict:
     return projected
 
 
+#: Tool ceiling of a conversation that omitted `tools`: the face it inherits
+#: is resolved by assembly, so the declaration-time surface keeps no `tools`
+#: option for that selector and the assembly rebuild provides it.
+_DEFERRED = object()
+
+
 def _tool_ceiling(tools):
-    """Names a public selector may narrow, or None when tools were omitted.
+    """Names a public selector may narrow; `_DEFERRED` when tools were omitted.
 
     An omitted conversation declaration inherits a face that is not known
-    until assembly, so the public surface cannot open `tools` on it.
+    until assembly, so the declaration-time surface cannot project `tools`
+    on it. None means the position has no user tools at all.
     """
     if tools is None:
-        return None
+        return _DEFERRED
     return list(tools)
 
 
-def _positions(channel) -> dict:
+def _tool_face(effective, selector, declared):
+    """The tool ceiling one configuration position resolves to.
+
+    Without an effective map this is the declaration-time view: the
+    conversation's own ceiling, or `_DEFERRED` when it omitted `tools`.
+    Assembly passes the user tools it resolved for each selector, which
+    replaces that ceiling with the face the conversation really has.
+    """
+    if effective is None:
+        return _tool_ceiling(declared)
+    return effective.get(selector, _DEFERRED)
+
+
+def _positions(channel, effective) -> dict:
     """Host sampling positions a configuration selector may name.
 
     generation uses `generate`, interactive uses `main`, and workflow/loop
     use each `execute.configurations` name. Declared delegation targets are
     `delegate:<name>`. Each position carries the host model, its sampling
-    output cap (when the host set one), and the ordinary-tool ceiling.
-    Generation has no tool ceiling, and neither does a conversation that
-    omitted `tools`: opening `tools` there is rejected.
+    output cap (when the host set one), and the tool ceiling `_tool_face`
+    resolves. Generation has no user tools at all.
     """
     positions = {}
     if channel.kind == "generation":
@@ -183,25 +224,26 @@ def _positions(channel) -> dict:
     elif channel.kind == "interactive":
         positions["main"] = (channel.model,
                              channel.sampling.get("maxOutputTokens"),
-                             list(channel.tools))
+                             _tool_face(effective, "main", channel.tools))
     else:
         for name, config in channel.execute["configurations"].items():
             positions[name] = (config.model,
                                config.sampling.get("maxOutputTokens"),
-                               _tool_ceiling(config.tools))
+                               _tool_face(effective, name, config.tools))
     delegation = getattr(channel, "delegation", None)
     if delegation is not None:
         for name, config in delegation.targets.items():
-            positions["delegate:" + name] = (
+            selector = "delegate:" + name
+            positions[selector] = (
                 config.model, config.sampling.get("maxOutputTokens"),
-                _tool_ceiling(config.tools))
+                _tool_face(effective, selector, config.tools))
     return positions
 
 
-def _conversations(channel, declared) -> tuple:
+def _conversations(channel, declared, effective) -> tuple:
     if not isinstance(declared, dict):
         raise _invalid()
-    positions = _positions(channel)
+    positions = _positions(channel, effective)
     if set(declared) - set(positions):
         raise _invalid()
     options, values = {}, {}
@@ -221,10 +263,11 @@ def _conversations(channel, declared) -> tuple:
             projected["maxOutputTokens"] = _bounds(
                 choice["maxOutputTokens"], floor=1, ceiling=output_cap)
             selected["maxOutputTokens"] = output_cap
-        if "tools" in choice:
+        if "tools" in choice and tools is not _DEFERRED:
             if tools is None:
                 raise _invalid()
-            projected["tools"] = _name_list(choice["tools"], tools)
+            projected["tools"] = _tool_option(
+                choice["tools"], tools, assembled=effective is not None)
             selected["tools"] = list(tools)
         if projected:
             options[selector] = projected
@@ -314,7 +357,19 @@ def _knowledge(declared) -> tuple:
     return list(identifiers), []
 
 
-def freeze_surface(channel, declaration):
+def capture_declaration(declaration):
+    """Keep the host's configuration declaration for the assembly rebuild.
+
+    The definition-time surface is a preview: it cannot resolve a
+    conversation that omitted `tools`, and it does not know the registry.
+    `create_agent_server` freezes the adopted channel's surface again from
+    this copy over the effective tool faces. A later edit of the host's dict
+    therefore cannot replace an adopted declaration.
+    """
+    return None if declaration is None else copy.deepcopy(declaration)
+
+
+def freeze_surface(channel, declaration, effective=None):
     """Validate one public configuration surface and freeze its read snapshot.
 
     `None` means the channel opens nothing. A declaration is copied into
@@ -323,6 +378,16 @@ def freeze_surface(channel, declaration):
     captured from this channel. The returned dict shares nothing with the
     caller's object. Shape, unknown fields, unknown selectors, and a range
     that cannot contain the host default raise `invalid-configuration`.
+
+    `effective` maps a conversation selector to the user tool names the
+    assembled conversation really has. `create_agent_server` passes it once
+    every binding is resolved, because a conversation that omitted `tools`
+    inherits a face only assembly knows, and an explicit list is narrowed by
+    the registry and the channel ceiling. Each `tools` option then stays
+    within that face and its host default becomes the face itself. Without
+    the map — the definition-time call — a position keeps its declared
+    ceiling, and a conversation that omitted `tools` keeps no `tools` option
+    until assembly.
     """
     if declaration is None:
         return None
@@ -331,7 +396,7 @@ def freeze_surface(channel, declaration):
     options, values = {}, {}
     if "conversations" in declaration:
         conv_options, conv_values = _conversations(
-            channel, declaration["conversations"])
+            channel, declaration["conversations"], effective)
         if conv_options:
             options["conversations"] = conv_options
             values["conversations"] = conv_values

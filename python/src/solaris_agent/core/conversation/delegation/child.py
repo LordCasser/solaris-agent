@@ -310,8 +310,7 @@ async def drive(session, carrier) -> None:
     async def complete(output, extra):
         if not await wait_graph.ready_to_finish(session, carrier, carrier.turn_id,
                                                 record):
-            carrier.append(extra)
-            carrier.apply_batch(extra)
+            _retain_extra(carrier, extra)
             return True
         return not close(session, carrier, "completed", candidate=output,
                          extra=extra)
@@ -457,11 +456,28 @@ def close(session, carrier, status, code=None, candidate=None, extra=()) -> bool
 
 
 def _retain_extra(carrier, extra) -> None:
-    """Pair a deferred end receipt, leaving the next round to judge messages."""
+    """Pair a deferred end receipt at the conversation's current count.
+
+    The completion gate may already have claimed this conversation's pending
+    messages into its history. The staged batch carries the message index and
+    the conversation count it saw before that claim, so committing it as
+    staged would overwrite the claimed entries and move the count back. Its
+    receipt message is re-appended through the conversation's own append —
+    one count owner — so it lands after the material it was deferred for
+    while its end call stays paired.
+    """
     if not extra:
         return
-    carrier.append(extra)
-    carrier.apply_batch(extra)
+    conversation = carrier.conversation
+    prefix = "message:" + conversation["conversationId"] + ":"
+    batch = [change for change in extra
+             if change["id"] != conversation["key"]
+             and not change["id"].startswith(prefix)]
+    messages = [change["value"] for change in extra
+                if change["id"].startswith(prefix)]
+    append_messages(batch, conversation, messages)
+    carrier.append(batch)
+    carrier.apply_batch(batch)
 
 
 def _commit_late_receipt(session, carrier, extra) -> None:
