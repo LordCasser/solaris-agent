@@ -566,7 +566,7 @@ async def _ask(session, carrier, record, prepared) -> AskReceipt:
         raise asyncio.CancelledError
     try:
         result = await run_attempt(
-            carrier.protocol, target["provider"], outbound(carrier, request),
+            carrier.protocol, target["provider"], outbound(session, request),
             secret,
             record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
             observation=carrier.observe_attempt(

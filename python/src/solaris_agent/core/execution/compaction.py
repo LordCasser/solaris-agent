@@ -275,7 +275,8 @@ async def _sample(carrier, record, summary_ref, request, secret, recheck, *,
             return None
         try:
             result = await run_attempt(
-                carrier.protocol, carrier.provider, outbound(carrier, request),
+                carrier.protocol, carrier.provider,
+                outbound(_session(carrier), request),
                 secret,
                 record.get("deadlineAt"), qualify=getattr(carrier, "qualify", None),
                 observation=carrier.observe_attempt(

@@ -79,11 +79,15 @@ def authorize_saved_skills(session, request) -> None:
 def outbound(session, request) -> dict:
     """Copy a request for the provider, adding its selected skill bodies.
 
-    The journal copy is not modified. Selected bodies come from the session
-    snapshot, not from the directory, and are absent when nothing was selected.
-    Source authorization is the caller's own step before it registers the
-    attempt; this projection only turns the frozen ``skill:<id>`` sources into
-    the protocol messages the provider reads.
+    `session` is the snapshot owner, not the calling carrier: a child or
+    investigation round sends a request frozen from the input that created it
+    and still takes its text from the session that admitted that input. The
+    carrier never holds a snapshot copy, and the journal copy is not modified.
+    Selected bodies come from the session snapshot, not from the directory,
+    and are absent when nothing was selected. Source authorization is the
+    caller's own step before it registers the attempt; this projection only
+    turns the frozen ``skill:<id>`` sources into the protocol messages the
+    provider reads.
     """
     names = skill_source_names(request.get("sources"))
     if not names:

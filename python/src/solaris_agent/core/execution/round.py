@@ -203,7 +203,7 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
                 return False
             try:
                 result = await run_attempt(
-                    carrier.protocol, carrier.provider, outbound(carrier, request),
+                    carrier.protocol, carrier.provider, outbound(session, request),
                     secret,
                     record.get("deadlineAt"),
                     qualify=getattr(carrier, "qualify", None),

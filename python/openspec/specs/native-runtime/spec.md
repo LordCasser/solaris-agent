@@ -621,7 +621,7 @@ SDK SHALL 以 ISO-8601 UTC 文本保存全部持久时间戳(记录 `createdAt`/
 
 ### Requirement: skills 私有快照
 
-`definitions/configuration.py` 的 `capture_knowledge` SHALL 只保留宿主目录和是否省略 `ids`,声明期不读目录。`server/agent_server.py` 的新 session 初始化 SHALL 调用 `session/skills.py` 扫描一次:不跟随符号链接,根目录上的普通 `SKILL.md`、非文件或非 UTF-8 正文拒绝 `invalid-configuration`,省略 `ids` 时公开目录为发现到的全部 id,指定 `ids` 时缺一不可且不扩入未声明 id。正文 SHALL 写入 journal 旁的 `<sessionId>.skills`,不进入 session 记录、公开 configuration、活动或 SSE。`open`/`recover`/`rebind` SHALL 只读取该快照。`session/selection.py` 在接纳提交前、各发送点在实际发送前(attempt 登记之前,经 `core/model/skill_text.authorize_request_read` 检查请求完整的 `sources`,含已选 `skill:<id>`)、`response.read` 与 `authorize_preview` 在读取衍生成果时、以及 blocked 恢复 SHALL 按当前 `read` 检查该输入已选的 `skill:<id>`;未选中的不检查。PUT 仍只检查本次显式层选中项。发送时从快照把正文附在协议 payload 的消息副本上,冻结 request 的 messages 不保存正文。
+`definitions/configuration.py` 的 `capture_knowledge` SHALL 只保留宿主目录和是否省略 `ids`,声明期不读目录。`server/agent_server.py` 的新 session 初始化 SHALL 调用 `session/skills.py` 扫描一次:不跟随符号链接,根目录上的普通 `SKILL.md`、非文件或非 UTF-8 正文拒绝 `invalid-configuration`,省略 `ids` 时公开目录为发现到的全部 id,指定 `ids` 时缺一不可且不扩入未声明 id。正文 SHALL 写入 journal 旁的 `<sessionId>.skills`,不进入 session 记录、公开 configuration、活动或 SSE。`open`/`recover`/`rebind` SHALL 只读取该快照。`session/selection.py` 在接纳提交前、各发送点在实际发送前(attempt 登记之前,经 `core/model/skill_text.authorize_request_read` 检查请求完整的 `sources`,含已选 `skill:<id>`)、`response.read` 与 `authorize_preview` 在读取衍生成果时、以及 blocked 恢复 SHALL 按当前 `read` 检查该输入已选的 `skill:<id>`;未选中的不检查。PUT 仍只检查本次显式层选中项。发送时从快照把正文附在协议 payload 的消息副本上,冻结 request 的 messages 不保存正文。正文投影 SHALL 使用持有快照的 session:child 与调查轮次从创建它的输入继承 `skill:<id>` 时仍取同一 session 快照,不要求 carrier 自带副本,也不把正文写入 child。
 
 ### Requirement: MCP 工具源的模块落点
 
