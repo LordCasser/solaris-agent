@@ -19,8 +19,8 @@ use crate::core::context::{build_interactive_messages, init_message};
 use crate::core::conversation::{append_messages, closed_turn, delegation, message_id, new_turn};
 use crate::core::execution::qualification::{self, Qualification};
 use crate::core::execution::{
-    Carrier, Dispatch, attribution, compact_before_dispatch, dispatch_qualified as dispatch,
-    prepare_qualified as prepare, stop_text,
+    Carrier, Dispatch, Overflow, attribution, compact_before_dispatch,
+    dispatch_qualified as dispatch, prepare_qualified as prepare, recover_overflow, stop_text,
 };
 use crate::core::model::selection::{self, apply};
 use crate::core::model::{
@@ -374,9 +374,10 @@ fn owner_record(record: &Value, turn: &str) -> Value {
     json!({"turnId": turn, "requestId": record["requestId"]})
 }
 
-/// 同一输入、同一 scoped 稳定调查历次 turn 的 answer attempt 消耗。
+/// 同一输入、同一 scoped 稳定调查历次 turn 的 answer 与 summary attempt 消耗。
 ///
-/// 关闭前已派发但未收到正文的 attempt 也消耗额度，重建 conversation 不刷新。
+/// 这是既有 conversation 限额,不是输入树额度。关闭前已派发但未收到正文的
+/// attempt 也消耗额度,重建 conversation 不刷新。
 fn take_model_call(session: &Session, record: &Value, carrier: &Investigation) -> Result<()> {
     let Some(ceiling) = session.channel().max_model_calls() else {
         return Ok(());
@@ -432,7 +433,7 @@ async fn round(
         deadline,
         batch.qualification.as_deref(),
     )?;
-    let Some((reference, request, secret)) = compact_before_dispatch(
+    let Some(mut frozen) = compact_before_dispatch(
         session,
         submission,
         carrier.target(),
@@ -441,103 +442,126 @@ async fn round(
         frozen,
         deadline,
         batch.qualification.as_deref(),
+        false,
     )
     .await?
     else {
         return Ok(Flow::Stopped);
     };
-    // 派发前窗口(design-f12 D4):History 授权之后还有 execute 授权、凭证解析
-    // 与(适用时的)压缩,这些宿主回调可重入业务并撤销来源的当前读取权。在最后
-    // 一次宿主回调之后、attempt 登记之前,对同一冻结 History 复核一次材料当前
-    // 读取权——复用压缩采用前的同一授权闭包,不建第二套。拒绝沿既有失败路径
-    // (撤权→failed/有限收尾,不明→经驱动器映射 blocked),provider 零调用;
-    // 压缩轮的拒绝发生在压缩采用之前,一轮恰一次。
-    if let Err(error) = history.authorize(session, carrier.target()) {
-        qualification::record_attempt(
-            session,
-            batch.qualification.as_deref(),
-            &submission.request_id,
-            &reference,
-            &failed_attempt(&error.code, None),
-        )?;
-        return Err(error);
-    }
-    // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
-    let pending = pending_attempt();
-    if !qualification::record_attempt(
-        session,
-        batch.qualification.as_deref(),
-        &submission.request_id,
-        &reference,
-        &pending,
-    )? {
-        return Ok(Flow::Stopped);
-    }
-    let started = started_at(&pending);
-    match dispatch(
-        session,
-        sampling,
-        submission,
-        &reference,
-        1,
-        &request,
-        &secret,
-        deadline,
-        batch.qualification.as_deref(),
-    )
-    .await
-    {
-        Ok(Dispatch::Cancelled) => Ok(Flow::Stopped),
-        Ok(Dispatch::Result(result)) => {
-            // 已收尾后到达的结果被丢弃:已保存的决定已经赢了。
-            if session.input_settled(&submission.request_id) {
-                tool::close_late_result(
-                    session,
-                    carrier.target(),
-                    &carrier.turn,
-                    &submission.request_id,
-                )?;
-                return Ok(Flow::Stopped);
-            }
-            let adopted = qualification::record_attempt(
-                session,
-                batch.qualification.as_deref(),
-                &submission.request_id,
-                &reference,
-                &succeeded_attempt(&result, started.as_deref()),
-            )?;
-            if result["toolCalls"]
-                .as_array()
-                .is_none_or(|calls| calls.is_empty())
-            {
-                remember_plain_text(
-                    session,
-                    carrier,
-                    &result,
-                    batch.qualification.as_deref(),
-                    adopted.then_some(reference.as_str()),
-                )?;
-                return Ok(Flow::Continue);
-            }
-            run_batch(
-                session,
-                submission,
-                record,
-                batch,
-                &adopted_calls(&result)?,
-                adopted.then_some((&result, reference.as_str())),
-            )
-            .await
-        }
-        Err(error) => {
+    loop {
+        let (reference, request, secret) = frozen;
+        // 派发前窗口(design-f12 D4):History 授权之后还有 execute 授权、凭证解析
+        // 与(适用时的)压缩,这些宿主回调可重入业务并撤销来源的当前读取权。在最后
+        // 一次宿主回调之后、attempt 登记之前,对同一冻结 History 复核一次材料当前
+        // 读取权——复用压缩采用前的同一授权闭包,不建第二套。拒绝沿既有失败路径
+        // (撤权→failed/有限收尾,不明→经驱动器映射 blocked),provider 零调用。
+        // 溢出后的替换请求是一次新派发,重复该窗口。
+        if let Err(error) = history.authorize(session, carrier.target()) {
             qualification::record_attempt(
                 session,
                 batch.qualification.as_deref(),
                 &submission.request_id,
                 &reference,
-                &failed_attempt(&error.code, started.as_deref()),
+                &failed_attempt(&error.code, None),
             )?;
-            Err(error)
+            return Err(error);
+        }
+        // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
+        let pending = pending_attempt();
+        if !qualification::record_attempt(
+            session,
+            batch.qualification.as_deref(),
+            &submission.request_id,
+            &reference,
+            &pending,
+        )? {
+            return Ok(Flow::Stopped);
+        }
+        let started = started_at(&pending);
+        match dispatch(
+            session,
+            sampling,
+            submission,
+            &reference,
+            1,
+            &request,
+            &secret,
+            deadline,
+            batch.qualification.as_deref(),
+        )
+        .await
+        {
+            Ok(Dispatch::Cancelled) => return Ok(Flow::Stopped),
+            Ok(Dispatch::Result(result)) => {
+                // 已收尾后到达的结果被丢弃:已保存的决定已经赢了。
+                if session.input_settled(&submission.request_id) {
+                    tool::close_late_result(
+                        session,
+                        carrier.target(),
+                        &carrier.turn,
+                        &submission.request_id,
+                    )?;
+                    return Ok(Flow::Stopped);
+                }
+                let adopted = qualification::record_attempt(
+                    session,
+                    batch.qualification.as_deref(),
+                    &submission.request_id,
+                    &reference,
+                    &succeeded_attempt(&result, started.as_deref()),
+                )?;
+                if result["toolCalls"]
+                    .as_array()
+                    .is_none_or(|calls| calls.is_empty())
+                {
+                    remember_plain_text(
+                        session,
+                        carrier,
+                        &result,
+                        batch.qualification.as_deref(),
+                        adopted.then_some(reference.as_str()),
+                    )?;
+                    return Ok(Flow::Continue);
+                }
+                return run_batch(
+                    session,
+                    submission,
+                    record,
+                    batch,
+                    &adopted_calls(&result)?,
+                    adopted.then_some((&result, reference.as_str())),
+                )
+                .await;
+            }
+            Err(error) => {
+                if !qualification::record_attempt(
+                    session,
+                    batch.qualification.as_deref(),
+                    &submission.request_id,
+                    &reference,
+                    &failed_attempt(&error.code, started.as_deref()),
+                )? {
+                    return Ok(Flow::Stopped);
+                }
+                match recover_overflow(
+                    session,
+                    submission,
+                    carrier.target(),
+                    sampling,
+                    &history,
+                    (reference, request, secret),
+                    deadline,
+                    batch.qualification.as_deref(),
+                    &error,
+                )
+                .await?
+                {
+                    Overflow::Stopped => return Ok(Flow::Stopped),
+                    Overflow::Unchanged => return Err(error),
+                    Overflow::Budget => return Err(Error::new("context-budget", 400)),
+                    Overflow::Retry(next) => frozen = next,
+                }
+            }
         }
     }
 }

@@ -14,7 +14,7 @@ mod r#loop;
 pub(crate) mod qualification;
 mod workflow;
 
-pub(crate) use compaction::compact_before_dispatch;
+pub(crate) use compaction::{Overflow, compact_before_dispatch, recover_overflow};
 pub(crate) use generation::run_generation;
 pub(crate) use interactive::run_turn;
 pub(crate) use r#loop::run_loop;

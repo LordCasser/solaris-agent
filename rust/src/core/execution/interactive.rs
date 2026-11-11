@@ -16,8 +16,8 @@ use futures_util::FutureExt;
 use serde_json::Value;
 
 use super::{
-    Carrier, Dispatch, attribution, channel_sampling, compact_before_dispatch, dispatch,
-    expiry_first, prepare, stop_text,
+    Carrier, Dispatch, Overflow, attribution, channel_sampling, compact_before_dispatch, dispatch,
+    expiry_first, prepare, recover_overflow, stop_text,
 };
 use crate::core::context::build_interactive_messages;
 use crate::core::conversation::delegation;
@@ -26,7 +26,7 @@ use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, s
 use crate::core::tool::{
     self, Batch, Flow, adopted_calls, default_parameters, request_specs, run_batch,
 };
-use crate::errors::Result;
+use crate::errors::{Error, Result};
 use crate::session::{Finalize, Session, Submission, Target, deadline_of};
 
 /// 把一个已接纳的 interactive turn 推进到已持久化终态。
@@ -160,7 +160,7 @@ async fn round(
         attribution,
         deadline,
     )?;
-    let Some((reference, request, secret)) = compact_before_dispatch(
+    let Some(mut frozen) = compact_before_dispatch(
         session,
         submission,
         Target::Main,
@@ -169,59 +169,84 @@ async fn round(
         frozen,
         deadline,
         None,
+        false,
     )
     .await?
     else {
         return Ok(Flow::Stopped);
     };
-    // 派发前窗口(design-f12 D4):History 授权之后还有 execute 授权、凭证解析
-    // 与(适用时的)压缩,这些宿主回调可重入业务并撤销来源的当前读取权。在最后
-    // 一次宿主回调之后、attempt 登记之前,对同一冻结 History 复核一次材料当前
-    // 读取权——复用压缩采用前的同一授权闭包,不建第二套。拒绝沿既有失败路径
-    // (撤权→failed/有限收尾,不明→经驱动器映射 blocked),provider 零调用;
-    // 压缩轮的拒绝发生在压缩采用之前,一轮恰一次。期限先于撤权与授权不明。
-    if let Err(error) = history.authorize(session, Target::Main) {
-        let error = bounded(error);
-        session.record_attempt(
-            &submission.request_id,
-            &reference,
-            &failed_attempt(&error.code, None),
-        )?;
-        return Err(error);
-    }
-    // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
-    let pending = pending_attempt();
-    if !session.record_attempt(&submission.request_id, &reference, &pending)? {
-        return Ok(Flow::Stopped);
-    }
-    let started = started_at(&pending);
-    match dispatch(
-        session, sampling, submission, &reference, 1, &request, &secret, deadline,
-    )
-    .await
-    {
-        Ok(Dispatch::Cancelled) => Ok(Flow::Stopped),
-        Ok(Dispatch::Result(result)) => {
-            if !session.record_attempt(
-                &submission.request_id,
-                &reference,
-                &succeeded_attempt(&result, started.as_deref()),
-            )? {
-                return Ok(Flow::Stopped);
-            }
-            after_result(
-                session, submission, record, specs, batch, &result, deadline, &reference,
-            )
-            .await
-        }
-        Err(error) => {
+    loop {
+        let (reference, request, secret) = frozen;
+        // 派发前窗口(design-f12 D4):History 授权之后还有 execute 授权、凭证解析
+        // 与(适用时的)压缩,这些宿主回调可重入业务并撤销来源的当前读取权。在最后
+        // 一次宿主回调之后、attempt 登记之前,对同一冻结 History 复核一次材料当前
+        // 读取权——复用压缩采用前的同一授权闭包,不建第二套。拒绝沿既有失败路径
+        // (撤权→failed/有限收尾,不明→经驱动器映射 blocked),provider 零调用。
+        // 溢出后的替换请求是一次新派发,重复该窗口。期限先于撤权与授权不明。
+        if let Err(error) = history.authorize(session, Target::Main) {
             let error = bounded(error);
             session.record_attempt(
                 &submission.request_id,
                 &reference,
-                &failed_attempt(&error.code, started.as_deref()),
+                &failed_attempt(&error.code, None),
             )?;
-            Err(error)
+            return Err(error);
+        }
+        // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
+        let pending = pending_attempt();
+        if !session.record_attempt(&submission.request_id, &reference, &pending)? {
+            return Ok(Flow::Stopped);
+        }
+        let started = started_at(&pending);
+        match dispatch(
+            session, sampling, submission, &reference, 1, &request, &secret, deadline,
+        )
+        .await
+        {
+            Ok(Dispatch::Cancelled) => return Ok(Flow::Stopped),
+            Ok(Dispatch::Result(result)) => {
+                if !session.record_attempt(
+                    &submission.request_id,
+                    &reference,
+                    &succeeded_attempt(&result, started.as_deref()),
+                )? {
+                    return Ok(Flow::Stopped);
+                }
+                return after_result(
+                    session, submission, record, specs, batch, &result, deadline, &reference,
+                )
+                .await;
+            }
+            Err(error) => {
+                let error = bounded(error);
+                if !session.record_attempt(
+                    &submission.request_id,
+                    &reference,
+                    &failed_attempt(&error.code, started.as_deref()),
+                )? {
+                    return Ok(Flow::Stopped);
+                }
+                // 失败 attempt 保留 provider code。已压缩或无法采用时输入是
+                // context-budget,不第二次摘要,也不重发同一 payload。
+                match recover_overflow(
+                    session,
+                    submission,
+                    Target::Main,
+                    sampling,
+                    &history,
+                    (reference, request, secret),
+                    deadline,
+                    None,
+                    &error,
+                )
+                .await?
+                {
+                    Overflow::Stopped => return Ok(Flow::Stopped),
+                    Overflow::Unchanged => return Err(error),
+                    Overflow::Budget => return Err(Error::new("context-budget", 400)),
+                    Overflow::Retry(next) => frozen = next,
+                }
+            }
         }
     }
 }

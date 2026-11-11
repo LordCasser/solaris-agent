@@ -1060,7 +1060,8 @@ async fn rolling_summary_uses_the_adopted_block_and_only_newly_covered_raw_messa
     let protocol = Arc::new(Script::new(outcomes));
     let mut configured = channel("flow", true);
     if let Channel::Workflow(flow) = &mut configured {
-        flow.max_model_calls = Some(7);
+        // 七次 answer 加两次 summary 都计入既有额度,进最后一轮前已用 8。
+        flow.max_model_calls = Some(9);
     }
     let executed = Arc::new(Mutex::new(Vec::new()));
     let owner = server(

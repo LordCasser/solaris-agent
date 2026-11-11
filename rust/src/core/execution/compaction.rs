@@ -1,4 +1,7 @@
 //! 在 answer 派发前阻塞摘要并原子采用,只消费本轮已经授权的固定 History。
+//!
+//! 本地预算与 endpoint `context-overflow` 共用这个准备位置的一次机会。
+//! 主轮、调查、loop 与委派 child 走同一入口;摘要请求不递归压缩。
 
 use std::sync::Arc;
 
@@ -23,9 +26,12 @@ use crate::util::{expired, new_ref, now};
 
 /// 每个准备位置最多摘要一次;停止时返回 None,其它放弃路径保留原冻结请求。
 ///
-/// 原请求先由 prepare 冻结,answer 的 pending 在本函数返回后才登记。摘要沿
-/// 原采样绑定与期限,独立登记最多两次 attempt。预算 H=0,保留至少 B/4 原文;
-/// 不新增配置、持久 step 或执行状态。所有提交锁都局限在同步作用域。
+/// `overflow` 是 endpoint 已经以 `context-overflow` 拒绝这次派发。本地
+/// `P >= B` 与这次溢出花掉同一机会;请求已带 `compactionAttempted` 时直接
+/// 交回原请求,由调用方收成 `context-budget`。原请求先由 prepare 冻结,
+/// answer 的 pending 在本函数返回后才登记。摘要沿原采样绑定与期限,独立登记
+/// 最多两次 attempt。预算 H=0,保留至少 B/4 原文;不新增 headroom、`keepRecent`
+/// 或中断后续做。所有提交锁都局限在同步作用域。
 pub(crate) async fn compact_before_dispatch(
     session: &Arc<Session>,
     submission: &Submission,
@@ -35,26 +41,27 @@ pub(crate) async fn compact_before_dispatch(
     frozen: (String, Value, String),
     deadline: Option<&'_ str>,
     qualification: Option<&dyn Qualification>,
+    overflow: bool,
 ) -> Result<Option<(String, Value, String)>> {
     qualification::check(session, qualification)?;
-    if stopped(session, submission) {
+    let (reference, request, secret) = &frozen;
+    if stopped(session, owner_request_id(request, submission)) {
         return Ok(None);
     }
-    let (reference, request, secret) = &frozen;
-    let Some(budget) = sampling.entry["contextTokens"]
-        .as_u64()
-        .and_then(|window| window.checked_sub(request["maxOutputTokens"].as_u64()?))
-        .filter(|budget| *budget > 0)
-    else {
+    let budget = sampling.entry["contextTokens"].as_u64().and_then(|window| {
+        window
+            .checked_sub(request["maxOutputTokens"].as_u64()?)
+            .filter(|budget| *budget > 0)
+    });
+    let locally_over =
+        budget.is_some_and(|budget| !fits(estimate_input_tokens(request) as u64, budget));
+    if !locally_over && !overflow {
+        return Ok(Some(frozen));
+    }
+    let Some(budget) = budget else {
         return Ok(Some(frozen));
     };
-    if fits(estimate_input_tokens(request) as u64, budget)
-        || request["compactionAttempted"] == true
-        || !matches!(
-            request["origin"].as_str(),
-            Some("interactive-turn" | "investigation" | "loop-round")
-        )
-    {
+    if !compressible(request) {
         return Ok(Some(frozen));
     }
     let key = target.record_id();
@@ -124,8 +131,9 @@ pub(crate) async fn compact_before_dispatch(
     let fact = new_compaction(reference, &summary_ref, &span, previous, None);
     let mut marker = request.clone();
     marker["compactionAttempted"] = json!(true);
+    let input_id = owner_request_id(request, submission).to_owned();
     if !qualification::qualified(session, qualification, |state| {
-        if session.closing() || state.settled_for(&submission.request_id) {
+        if session.closing() || state.settled_for(&input_id) {
             return Ok(false);
         }
         let changes = [
@@ -153,7 +161,7 @@ pub(crate) async fn compact_before_dispatch(
     )
     .await?;
     qualification::check(session, qualification)?;
-    if stopped(session, submission) {
+    if stopped(session, &input_id) {
         return Ok(None);
     }
     if expired(deadline) {
@@ -182,7 +190,7 @@ pub(crate) async fn compact_before_dispatch(
     history
         .authorize(session, target)
         .map_err(|error| expiry_first(deadline, error))?;
-    if !can_execute(session, submission, deadline, qualification)? {
+    if !can_execute(session, &input_id, deadline, qualification)? {
         return Ok(None);
     }
     let replacement_ref = new_ref();
@@ -190,7 +198,7 @@ pub(crate) async fn compact_before_dispatch(
         return Err(Error::deadline());
     }
     if !qualification::qualified(session, qualification, |state| {
-        if session.closing() || state.settled_for(&submission.request_id) {
+        if session.closing() || state.settled_for(&input_id) {
             return Ok(false);
         }
         let changes = [
@@ -206,20 +214,104 @@ pub(crate) async fn compact_before_dispatch(
     Ok(Some((replacement_ref, replacement, secret.clone())))
 }
 
-fn stopped(session: &Session, submission: &Submission) -> bool {
+/// 一次 `context-overflow` 之后,这个准备位置还剩的压缩结果。
+pub(crate) enum Overflow {
+    /// 输入已收束,或压缩在停止/关闭中放弃。不另报预算。
+    Stopped,
+    /// 失败不是这次溢出。调用方沿原错误收尾。
+    Unchanged,
+    /// 机会已用过,或这次无法采用。失败 attempt 仍记 provider 的 `context-overflow`。
+    Budget,
+    /// 采用了另一份请求。调用方按新派发重走窗口,不重发原 payload。
+    Retry((String, Value, String)),
+}
+
+/// 本地预算与 endpoint 溢出共用 [`compact_before_dispatch`] 的一次机会。
+pub(crate) async fn recover_overflow(
+    session: &Arc<Session>,
+    submission: &Submission,
+    target: Target<'_>,
+    sampling: Sampling<'_>,
+    history: &ContextHistory,
+    frozen: (String, Value, String),
+    deadline: Option<&str>,
+    qualification: Option<&dyn Qualification>,
+    error: &Error,
+) -> Result<Overflow> {
+    let reference = frozen.0.clone();
+    let input_id = owner_request_id(&frozen.1, submission).to_owned();
+    let attempted = frozen.1["compactionAttempted"] == true;
+    if error.code != "context-overflow" || attempted {
+        return Ok(if error.code == "context-overflow" {
+            Overflow::Budget
+        } else {
+            Overflow::Unchanged
+        });
+    }
+    let Some(recovered) = compact_before_dispatch(
+        session,
+        submission,
+        target,
+        sampling,
+        history,
+        frozen,
+        deadline,
+        qualification,
+        true,
+    )
+    .await?
+    else {
+        return Ok(Overflow::Stopped);
+    };
+    if recovered.0 == reference || recovered.1["compactionAttempted"] != true {
+        return Ok(if session.input_settled(&input_id) {
+            Overflow::Stopped
+        } else {
+            Overflow::Budget
+        });
+    }
+    Ok(Overflow::Retry(recovered))
+}
+
+/// 只有尚未花掉机会的会话 answer 可以压缩,摘要与 generation/direct 不行。
+fn compressible(request: &Value) -> bool {
+    request["purpose"] == "answer"
+        && request["compactionAttempted"] != true
+        && matches!(
+            request["origin"].as_str(),
+            Some(
+                "interactive-turn"
+                    | "investigation"
+                    | "loop-round"
+                    | "child-interactive"
+                    | "child-workflow"
+                    | "child-loop"
+            )
+        )
+}
+
+/// 持久结算看请求归属的业务输入。child 的取消句柄不是这条输入。
+fn owner_request_id<'a>(request: &'a Value, submission: &'a Submission) -> &'a str {
+    request["owner"]["submissionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(&submission.request_id)
+}
+
+fn stopped(session: &Session, request_id: &str) -> bool {
     let state = session.lock();
-    session.closing() || state.settled_for(&submission.request_id)
+    session.closing() || state.settled_for(request_id)
 }
 
 /// 宿主回调在锁外,先复核已保存停止,期限优先于当前执行授权失败。
 fn can_execute(
     session: &Session,
-    submission: &Submission,
+    request_id: &str,
     deadline: Option<&str>,
     qualification: Option<&dyn Qualification>,
 ) -> Result<bool> {
     qualification::check(session, qualification)?;
-    if stopped(session, submission) {
+    if stopped(session, request_id) {
         return Ok(false);
     }
     if expired(deadline) {
@@ -229,7 +321,7 @@ fn can_execute(
         .check("execute")
         .map_err(|error| expiry_first(deadline, error))?;
     qualification::check(session, qualification)?;
-    if stopped(session, submission) {
+    if stopped(session, request_id) {
         return Ok(false);
     }
     if expired(deadline) {
@@ -250,8 +342,9 @@ async fn sample_summary(
     history: &ContextHistory,
     target: Target<'_>,
 ) -> Result<Option<Value>> {
+    let input_id = owner_request_id(request, submission);
     for number in 1..=2 {
-        if !can_execute(session, submission, deadline, qualification)? {
+        if !can_execute(session, input_id, deadline, qualification)? {
             return Ok(None);
         }
         // 摘要 attempt 的派发前窗口(design-f12 D4):execute 授权之后、发送
@@ -263,24 +356,12 @@ async fn sample_summary(
             let error = expiry_first(deadline, error);
             let mut terminal = failed_attempt(&error.code, None);
             terminal["number"] = json!(number);
-            qualification::record_attempt(
-                session,
-                qualification,
-                &submission.request_id,
-                reference,
-                &terminal,
-            )?;
+            qualification::record_attempt(session, qualification, input_id, reference, &terminal)?;
             return Err(error);
         }
         let mut pending = pending_attempt();
         pending["number"] = json!(number);
-        if !qualification::record_attempt(
-            session,
-            qualification,
-            &submission.request_id,
-            reference,
-            &pending,
-        )? {
+        if !qualification::record_attempt(session, qualification, input_id, reference, &pending)? {
             return Ok(None);
         }
         let started = started_at(&pending);
@@ -297,7 +378,7 @@ async fn sample_summary(
         )
         .await;
         qualification::check(session, qualification)?;
-        if stopped(session, submission) {
+        if stopped(session, input_id) {
             return Ok(None);
         }
         let mut terminal = match &outcome {
@@ -306,13 +387,7 @@ async fn sample_summary(
             Err(error) => failed_attempt(&error.code, started.as_deref()),
         };
         terminal["number"] = json!(number);
-        if !qualification::record_attempt(
-            session,
-            qualification,
-            &submission.request_id,
-            reference,
-            &terminal,
-        )? {
+        if !qualification::record_attempt(session, qualification, input_id, reference, &terminal)? {
             return Ok(None);
         }
         if let Ok(Dispatch::Result(result)) = outcome {

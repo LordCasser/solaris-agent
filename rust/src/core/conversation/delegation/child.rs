@@ -18,8 +18,8 @@ use crate::core::conversation::{
 };
 use crate::core::execution::qualification::{self, Qualification};
 use crate::core::execution::{
-    Carrier, Dispatch, attribution, dispatch_qualified as dispatch, prepare_qualified as prepare,
-    stop_text,
+    Carrier, Dispatch, Overflow, attribution, compact_before_dispatch,
+    dispatch_qualified as dispatch, prepare_qualified as prepare, recover_overflow, stop_text,
 };
 use crate::core::model::selection::{self, apply};
 use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
@@ -299,7 +299,7 @@ pub(crate) async fn drive(
             &request_id,
             Purpose::Answer,
         );
-        let (reference, request, secret) = prepare(
+        let frozen = prepare(
             session,
             sampling,
             selected.messages(),
@@ -310,84 +310,150 @@ pub(crate) async fn drive(
             deadline.as_deref(),
             qualification.as_deref(),
         )?;
-        // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
-        let pending = pending_attempt();
-        if !qualification::record_attempt(
+        let Some(mut frozen) = compact_before_dispatch(
             session,
-            qualification.as_deref(),
-            &request_id,
-            &reference,
-            &pending,
-        )? {
-            return Ok(());
-        }
-        let started = started_at(&pending);
-        let outcome = dispatch(
-            session,
-            sampling,
             &submission,
-            &reference,
-            1,
-            &request,
-            &secret,
+            Target::Child(key),
+            sampling,
+            &history,
+            frozen,
             deadline.as_deref(),
             qualification.as_deref(),
+            false,
         )
-        .await;
-        match outcome {
-            Ok(Dispatch::Cancelled) => return Ok(()),
-            Ok(Dispatch::Result(result)) => {
+        .await?
+        else {
+            return Ok(());
+        };
+        let sent = loop {
+            let (reference, request, secret) = frozen;
+            // 溢出后的替换是一次新派发,重复调查轮的同一读取窗口。
+            if let Err(error) = history.authorize(session, Target::Child(key)) {
                 if !qualification::record_attempt(
                     session,
                     qualification.as_deref(),
                     &request_id,
                     &reference,
-                    &succeeded_attempt(&result, started.as_deref()),
+                    &failed_attempt(&error.code, None),
                 )? {
                     return Ok(());
                 }
-                if !has_calls(&result) {
-                    remember_plain(session, key, &result, &reference, qualification.as_deref())?;
-                    continue;
-                }
-                let calls = adopted_calls(&result)?;
-                let flow = run_child_batch(
-                    session,
-                    &submission,
-                    &owner,
-                    key,
-                    &resolved,
-                    &end,
-                    &calls,
-                    qualification.clone(),
-                    Some((&result, &reference)),
-                )
-                .await?;
-                match flow {
-                    Flow::Continue => continue,
-                    _ => return Ok(()),
-                }
+                return Err(error);
             }
-            Err(error) => {
-                qualification::record_attempt(
-                    session,
-                    qualification.as_deref(),
-                    &request_id,
-                    &reference,
-                    &failed_attempt(&error.code, started.as_deref()),
-                )?;
-                close_qualified(
-                    session,
-                    key,
-                    "failed",
-                    Some(&error.code),
-                    None,
-                    &[],
-                    qualification.as_deref(),
-                )?;
-                wait_graph::notify(session);
+            // 派发前先登记 pending attempt:同一日志 id 稍后被终态记录补全。
+            let pending = pending_attempt();
+            if !qualification::record_attempt(
+                session,
+                qualification.as_deref(),
+                &request_id,
+                &reference,
+                &pending,
+            )? {
                 return Ok(());
             }
+            let started = started_at(&pending);
+            match dispatch(
+                session,
+                sampling,
+                &submission,
+                &reference,
+                1,
+                &request,
+                &secret,
+                deadline.as_deref(),
+                qualification.as_deref(),
+            )
+            .await
+            {
+                Ok(Dispatch::Cancelled) => return Ok(()),
+                Ok(Dispatch::Result(result)) => {
+                    if !qualification::record_attempt(
+                        session,
+                        qualification.as_deref(),
+                        &request_id,
+                        &reference,
+                        &succeeded_attempt(&result, started.as_deref()),
+                    )? {
+                        return Ok(());
+                    }
+                    break (reference, result);
+                }
+                Err(error) => {
+                    if !qualification::record_attempt(
+                        session,
+                        qualification.as_deref(),
+                        &request_id,
+                        &reference,
+                        &failed_attempt(&error.code, started.as_deref()),
+                    )? {
+                        return Ok(());
+                    }
+                    match recover_overflow(
+                        session,
+                        &submission,
+                        Target::Child(key),
+                        sampling,
+                        &history,
+                        (reference, request, secret),
+                        deadline.as_deref(),
+                        qualification.as_deref(),
+                        &error,
+                    )
+                    .await?
+                    {
+                        Overflow::Stopped => return Ok(()),
+                        Overflow::Unchanged => {
+                            close_qualified(
+                                session,
+                                key,
+                                "failed",
+                                Some(&error.code),
+                                None,
+                                &[],
+                                qualification.as_deref(),
+                            )?;
+                            wait_graph::notify(session);
+                            return Ok(());
+                        }
+                        Overflow::Budget => {
+                            close_qualified(
+                                session,
+                                key,
+                                "failed",
+                                Some("context-budget"),
+                                None,
+                                &[],
+                                qualification.as_deref(),
+                            )?;
+                            wait_graph::notify(session);
+                            return Ok(());
+                        }
+                        Overflow::Retry(next) => frozen = next,
+                    }
+                }
+            }
+        };
+        let (reference, result) = sent;
+        if !has_calls(&result) {
+            remember_plain(session, key, &result, &reference, qualification.as_deref())?;
+            continue;
+        }
+        let calls = adopted_calls(&result)?;
+        let flow = run_child_batch(
+            session,
+            &submission,
+            &owner,
+            key,
+            &resolved,
+            &end,
+            &calls,
+            qualification.clone(),
+            Some((&result, &reference)),
+        )
+        .await?;
+        match flow {
+            Flow::Continue => continue,
+            _ => return Ok(()),
         }
     }
 }

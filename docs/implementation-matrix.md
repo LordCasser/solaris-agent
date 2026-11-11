@@ -557,11 +557,11 @@ dist/sdk四个归档的 **105** 个源码文件逐字节匹配最终工作区（
 
 已交付(批一):安全点 `branchId/commitSeq` 三语言、Rust `capabilities.rewind`、generation 登记后重授权三语言、装配深冻结(Python/TS;Rust 按所有权满足)、工具执行上下文三字段三语言。
 
-仍缺:配置/技能运行时选择(GET/PUT+skills+受限默认选择,interactive 引用悬空);blocked 检查点显式续行;输入树共享额度;loop 首次接纳前停止+会话级停止回执;endpoint/child 压缩与中断摘要续做;后续轮次停止说明投影;工具声明上限/继承;停止回执 details;loop 有限轮预算;委派族四项(出生授权/材料来源/消息唤醒/ask 扣额)。误报排除 1:S7 原身份恢复累计已满足其自身条款。
+仍缺:配置/技能运行时选择(GET/PUT+skills+受限默认选择,interactive 引用悬空);blocked 检查点显式续行;输入树共享额度;loop 首次接纳前停止+会话级停止回执;中断摘要续做;endpoint/child 压缩的 TS 镜像(Python/Rust 触发已交付);后续轮次停止说明投影;工具声明上限/继承;停止回执 details;loop 有限轮预算;委派族四项(出生授权/材料来源/消息唤醒/ask 扣额)。误报排除 1:S7 原身份恢复累计已满足其自身条款。
 
 ### P1(登记,场景驱动)
 
-answer 自动重试(attempt 序号前向合同已就绪);中断摘要恢复续做;endpoint 超限自动压缩;headroom/keepRecent 可配置;全局许可池/跨会话限流;capabilities 声明位补全;后轮停止原因投影;诊断回调/导出。
+answer 自动重试(attempt 序号前向合同已就绪);中断摘要恢复续做;headroom/keepRecent 可配置;全局许可池/跨会话限流;capabilities 声明位补全;后轮停止原因投影;诊断回调/导出。endpoint 超限压缩的触发已在 Python/Rust 交付,TS 镜像仍缺。
 
 ### P2(按需/平台化)
 

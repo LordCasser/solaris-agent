@@ -1225,11 +1225,12 @@ impl Session {
         Ok(call.clone())
     }
 
-    /// 同一输入、同一 scoped 稳定调查历次 turn 的实际 answer attempt 与工具消耗。
+    /// 同一输入、同一 scoped 稳定调查历次 turn 的模型 attempt 与工具消耗。
     ///
-    /// owner 来自原冻结 request，关闭前的 pending/stop-unknown 同样计数；ask、
-    /// summary、其他稳定 key、祖先 submission 和 child 请求都不进入此调查的预算。
-    /// 当前 turn 在首个 request 冻结前已接纳的调用也消耗工具额度。
+    /// owner 来自原冻结 request，关闭前的 pending/stop-unknown 同样计数。本
+    /// conversation 的 answer 与 summary attempt 一起计入既有模型额度；ask、
+    /// 其他稳定 key、祖先 submission 和 child 请求不计入。summary 不扩大工具
+    /// turn 集合。当前 turn 在首个 request 冻结前已接纳的调用也消耗工具额度。
     pub(crate) fn investigation_usage(
         &self,
         request_id: &str,
@@ -1244,7 +1245,8 @@ impl Session {
             let Some(reference) = id.strip_prefix("request:") else {
                 continue;
             };
-            if request["purpose"] != "answer"
+            let purpose = request["purpose"].as_str();
+            if !matches!(purpose, Some("answer" | "summary"))
                 || !matches!(
                     request["origin"].as_str(),
                     Some("investigation" | "loop-round")
@@ -1255,7 +1257,9 @@ impl Session {
                 continue;
             }
             references.insert(reference);
-            if let Some(turn) = request["owner"]["turnId"].as_str() {
+            if purpose == Some("answer")
+                && let Some(turn) = request["owner"]["turnId"].as_str()
+            {
                 turns.insert(turn);
             }
         }
@@ -2753,17 +2757,18 @@ mod investigation_budget_tests {
             let session = seeded(&directory.path().join("session.jsonl"), &changes);
             let before = std::fs::read(directory.path().join("session.jsonl")).unwrap();
             // Current turn has no request yet; old-one's two attempts do not double its call.
+            // The same-conversation summary attempt spends the model ceiling only.
             assert_eq!(
                 session
                     .investigation_usage("original", &key, "current")
                     .unwrap(),
-                (3, 3)
+                (4, 3)
             );
             assert_eq!(
                 session
                     .investigation_usage("original", &key, "old-two")
                     .unwrap(),
-                (3, 2)
+                (4, 2)
             );
             assert_eq!(
                 session
