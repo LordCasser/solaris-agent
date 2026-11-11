@@ -7,7 +7,7 @@
 **当前功能**(F1-F4、F10-1):
 
 - generation:`build_generation_messages(instructions, content)` 产出 `[system, user]`,system 为 L0 围栏资产拼接声明指令;`load_fence()` 读取无工具围栏;`init_message(instructions)` 返回前缀文本(围栏+指令),供 conversation 前缀消息持久化使用。
-- interactive:`build_interactive_messages(history)` 克隆由 session History 准备的目标 conversation 模型投影;前缀恰好一次,物理消息 index 可稀疏且不重编号。分支解析、当前授权与全物理完整性检查归 [session/history](../../session/history.py),公开页保留原文并跳过 0 号。
+- interactive:`build_interactive_messages(history, turns=None)` 克隆由 session History 准备的目标 conversation 模型投影;前缀恰好一次,物理消息 index 可稀疏且不重编号,已提交消息的顺序与身份(reasoning/blocks/引用)不改。`turns` 给出持久 turn 记录时,仅当**紧邻当前 turn 的上一个 turn** 状态为 `cancelled` 且其工具调用均已有回执,才在两段消息的间隙插入一条 system 停止说明。正文只有该 turnId、停止 code(记录无 code 时用 status)和内容为 `Tool error: {code}.` 的错误回执数;不写 discarded 输入、候选回答或未完成目标,也不把说明落成对话消息。没有这种已收尾取消时,投影与原来的克隆相同。分支解析、当前授权与全物理完整性检查归 [session/history](../../session/history.py),公开页保留原文并跳过 0 号。
 - compaction(纯规则层,F10-1):不触发、不采样、不提交,只提供可单测、可重放的判定。`input_budget`/`fits` 做 §8.5 预算算术(W-O-H,等号不可派发);`closed_range` 接收记录层提供的 `closed_ends` 物理排他结束下标,在给定 head 快照与 `keepRecentTokens` 下选出**最长合法闭合区间**(按物理 index 保留历史身份,滚动压缩保持同一起点只延后终点,无合法切点返回 None);turn 状态与工具调用/回执配对由提供切点的记录层负责。`summary_references`/`summary_input` 构造摘要请求(指令资产+选区内可引用对象清单,沿用 `[ref:ID]` 形态);选区后由纯 `summary_material` 独立克隆每条材料,仅对显式带合法完整 blocks 的 assistant 核对 text blocks 顺序拼接等于原 content 后省略 content,保留全部 blocks、身份和其他 metadata；未带 blocks 的旧 assistant 与其他角色保持原表示。首轮、滚动摘要和 Session reader 的冻结 body 核对使用同一投影,reader 不调用摘要组装或读取指令资产；已知 blocks 形状或正文矛盾报 `corrupt-session`/503,原消息、来源范围和引用不变,估值仍取实际 payload;`check_summary` 采用前校验(正常结束、无工具调用、五 headings 有序齐全、正文非空、引用不越出选区),不合格返回结构化拒绝而不是抛业务异常,按 §8.5 不进入模型修复循环;`new_compaction`/`adopted`/`checked_compactions` 定义 compaction 记录形状(`{source,summary,historyId,historyRef?,fromMessage,toMessage,from,to,previous?,replacement?}`)、一次性采用与重放校验(滚动记录须同起点且终点严格更晚)。
 - 未实现:预算校正与 request 级接线、材料引用、assembly 分层组装。
 
@@ -16,7 +16,7 @@
 **文件**
 
 - `__init__.py`:包入口,再导出组装函数。
-- `messages.py`:generation/interactive 消息组装、前缀文本与围栏资产读取。
+- `messages.py`:generation/interactive 消息组装、前缀文本、围栏资产读取,以及紧邻已取消 turn 的停止说明投影。
 - `compaction.py`:压缩纯规则与同快照模型投影——预算、稀疏物理闭合选区、摘要输入/引用/保留输入、采用校验、compaction 记录重放、`replacement_messages` 与 `project_messages` 的单块替换。`source_messages` 接收冻结请求当时的 records,按该位置确定的采用状态还原已使用投影的原始来源前缀,不按摘要文字相等推断身份。
 
 **共同合同**:[根 openspec](../../../../../openspec/) · [generation-channel](../../../../../openspec/specs/generation-channel/spec.md) · [interactive-channel](../../../../../openspec/specs/interactive-channel/spec.md) · [timeline-branches](../../../../../openspec/specs/timeline-branches/spec.md)

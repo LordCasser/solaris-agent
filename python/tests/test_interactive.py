@@ -341,8 +341,15 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await third.wait(), {"status": "completed",
                                               "output": "after-cancel"})
         payload = protocol.requests[1]["payload"]["messages"]
-        self.assertEqual([message["content"] for message in payload[1:]],
+        turn_id = session.journal.records["input:r1"]["turnId"]
+        self.assertEqual([message["role"] for message in payload],
+                         ["system", "user", "system", "user"])
+        self.assertEqual([payload[1]["content"], payload[3]["content"]],
                          ["question-1", "question-3"])
+        self.assertEqual(payload[2]["content"],
+                         f"停止说明 turnId={turn_id} code=cancelled "
+                         "stopReceipts=0")
+        self.assertNotIn("question-2", json.dumps(payload, ensure_ascii=False))
 
     async def test_turn_failure_discards_queued_inputs_with_the_same_cause(self):
         protocol = FakeProtocol(error=ModelError("model-auth"))
