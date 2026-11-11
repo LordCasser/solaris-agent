@@ -16,6 +16,8 @@ Python SHALL 由 `session/watch.py` 为 `Session.watch(*, request_id=None, conve
 
 注册、范围、32项含initial与inflight预算、双基础metadata read、单推进者、close/aclose/取消和失败隔离语义链接根[F11 观察设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-watch.md)。Python async-for break不保证调用aclose，示例 SHALL 用try/finally显式关闭；pending anext取消注销。Session开始close即清空已有观察并唤醒pending，不等业务收尾；授权回调中关闭或溢出后，即使同回调拒绝／Unknown，也不交付当前项。当前入口提供session/conversation snapshot/activity及tool metadata，以及原request scope的固定InputView状态/progress/result；partials显式为空，interactive input状态另带partial:null，input消息与真实预览另项交付；不声明整个观察固定1MiB、不建线程／认证计时器／第二事实账本。
 
+`_Watch._last_delivered_seq` 只在 advancer 成功交付后更新，不在入队时更新。`slow-observer` 与 `observation-failed` 经 `_bounded_error` 附上根 [session-service](../../../../openspec/specs/session-service/spec.md)「观察缓冲有界且结束后可续订」的 details；从未交付时用注册快照的 `until_commit`。缓冲丢弃仍在 `_finish` 内于结束之后进行，不阻塞写入方。续订不新增重放路径。
+
 ### Requirement: 原input状态观察复用固定版本与当前材料资格
 
 `watch.py::_InputWatch` SHALL 使用同一Session注册表，按原通知seq与`inputs.driving_runtime`副本调用`inputs.prepare`，不调用公开find重取latest。原birth branch、terminal head和loop checkpoint沿`inputs.capture`，每event沿`inputs.qualify_delivery`重新检查材料→metadata→材料和owner/lifecycle；普通准备值可复用，grant不能缓存。非interactive只在公开InputView除commitSeq之外按JSON身份变化时发progress，内部cache/candidate修订不制造阶段；terminal先snapshot/progress再同seq result并退出，blocked保持开放。消息与preview的顺序链接根[观察设计](../../../../openspec/changes/archive/2026-11-10-rewrite-native-sdks/design-f11-watch.md#事件与顺序)，当前交付仅状态部分。
