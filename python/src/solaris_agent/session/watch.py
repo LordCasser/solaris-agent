@@ -62,7 +62,10 @@ class _Watch:
     end state and registry membership, so every observation ends the same way.
     The 32-notice budget counts journal notices and preview wakeups alike,
     and the body budget counts the draft text those queued items retain plus
-    the current delivery's prepared material copies.
+    the current delivery's prepared material copies. ``_last_delivered_seq``
+    advances only after the advancer returns an item. ``slow-observer`` and
+    ``observation-failed`` carry that boundary; a watch that has not delivered
+    one yet reports the opening snapshot's commit.
     """
 
     def __init__(self, session):
@@ -76,6 +79,8 @@ class _Watch:
         self._advancing = False
         self._ended = False
         self._error = None
+        self._last_delivered_seq = None
+        self._origin_commit = session.journal.seq
         session._watchers.add(self)
 
     def __aiter__(self):
@@ -164,9 +169,39 @@ class _Watch:
 
     def _check_material(self) -> None:
         if self._draft_bytes + self._material_bytes > _MAX_BODY_BYTES:
-            raise ServiceError("slow-observer", 503)
+            raise self._bounded_error("slow-observer")
+
+    def _note_delivered(self, seq: int) -> None:
+        """Record a commit boundary only once the advancer has handed it over."""
+        if self._last_delivered_seq is None or seq > self._last_delivered_seq:
+            self._last_delivered_seq = seq
+
+    def _bounded_error(self, code: str) -> ServiceError:
+        """Budget or projection failure, watermarked at the delivered commit."""
+        seq = self._last_delivered_seq
+        if seq is None:
+            seq = self._origin_commit
+        return ServiceError(code, 503, {
+            "constraint": "observation",
+            "lastCommitSeq": seq,
+        })
+
+    def _fail_delivery(self, error: BaseException) -> None:
+        """End this observation, then raise. The writer is not on this path."""
+        self._finish()
+        if isinstance(error, ServiceError):
+            missing = (error.details is None
+                       or error.details.get("constraint") != "observation"
+                       or "lastCommitSeq" not in error.details)
+            if error.code in ("slow-observer", "observation-failed") and missing:
+                raise self._bounded_error(error.code) from None
+            raise error
+        raise self._bounded_error("observation-failed") from None
 
     def _finish(self, error=None) -> None:
+        if isinstance(error, ServiceError) and error.code in (
+                "slow-observer", "observation-failed"):
+            error = self._bounded_error(error.code)
         self._ended = True
         self._error = error
         self._queue.clear()
@@ -191,6 +226,7 @@ class _ActivityWatch(_Watch):
         super().__init__(session)
         try:
             view = history.snapshot(session)
+            self._origin_commit = view.until_commit
             self._branch_id = view.branch_id
             self._owner = _metadata_owner(view.records)
             self._enqueue(_Notice(view.until_commit, (),
@@ -224,6 +260,7 @@ class _ActivityWatch(_Watch):
                     self._qualify(self._notice_owner)
                     if not self._tools.remaining:
                         self._release_notice()
+                    self._note_delivered(result["commitSeq"])
                     return result
                 if self._queue and isinstance(self._queue[0], _Delta):
                     # delta 通知是本地事件,排在原通知组之后按同一队列推进。
@@ -263,18 +300,17 @@ class _ActivityWatch(_Watch):
                 self._notice_owner = owner
                 if not tools.remaining:
                     self._release_notice()
+                self._note_delivered(result["commitSeq"])
                 return result
         except StopAsyncIteration:
             raise
         except asyncio.CancelledError:
             self._finish()
             raise
-        except ServiceError:
-            self._finish()
-            raise
-        except Exception:
-            self._finish()
-            raise ServiceError("observation-failed", 503) from None
+        except ServiceError as error:
+            self._fail_delivery(error)
+        except Exception as error:
+            self._fail_delivery(error)
         finally:
             self._advancing = False
 
@@ -301,6 +337,7 @@ class _ActivityWatch(_Watch):
         delta = _authorized_delta(session, event, physical, owner, material)
         # delta 的额度由 _next_delta 释放;这里只清空本次交付的准备材料。
         self._discard()
+        self._note_delivered(event.commit_seq)
         return {"type": "delta", "sessionId": event.session_id,
                 "commitSeq": event.commit_seq,
                 "conversationId": event.conversation_id,
@@ -418,6 +455,7 @@ class _InputWatch(_Watch):
             # Registration fixes the physical boundary and the actual drivers
             # without a host callback; the first delivery reports the input.
             seq = session.journal.seq
+            self._origin_commit = seq
             physical = session.journal.snapshot(until_seq=seq)
             self._owner = _metadata_owner(physical)
             del physical
@@ -464,12 +502,10 @@ class _InputWatch(_Watch):
         except asyncio.CancelledError:
             self._finish()
             raise
-        except ServiceError:
-            self._finish()
-            raise
-        except Exception:
-            self._finish()
-            raise ServiceError("observation-failed", 503) from None
+        except ServiceError as error:
+            self._fail_delivery(error)
+        except Exception as error:
+            self._fail_delivery(error)
         finally:
             self._advancing = False
 
@@ -583,6 +619,7 @@ class _InputWatch(_Watch):
                      *self._material._message_producers(
                          self._history, prefix, self._conversation_id)]
         self._qualify_delivery(self._group_owner, self._material, producers)
+        self._note_delivered(self._view["commitSeq"])
         return {"type": "message", "input": clone(self._view),
                 "message": message_page([prefix[-1]], 0, 1)["messages"][0]}
 
@@ -596,7 +633,9 @@ class _InputWatch(_Watch):
         if self._interactive and kind != "result":
             # 无预览显式 null;清除草稿读当前进程真实持有状态,不取登记时旧值。
             event["partial"] = self._turn_partial()
+        seq = event["input"]["commitSeq"]
         if self._events:
+            self._note_delivered(seq)
             return event
         ends, self._ends = self._ends, False
         self._release_notice()
@@ -604,6 +643,7 @@ class _InputWatch(_Watch):
             # completed/failed/cancelled/discarded end this observation;
             # blocked remains a recoverable checkpoint.
             self._finish()
+        self._note_delivered(seq)
         return event
 
     def _turn_partial(self):
@@ -641,6 +681,7 @@ class _InputWatch(_Watch):
         delta = _authorized_delta(session, event, physical, owner, material)
         # delta 的额度由 _next_delta 释放;这里只清空本次交付的准备材料。
         self._discard()
+        self._note_delivered(event.commit_seq)
         return {"type": "delta", "input": clone(view), "delta": delta}
 
     def _qualify_read(self, owner) -> None:

@@ -19,7 +19,7 @@
 
 以上投影都不 async、不 I/O、不读 session、不授权;读范围与当前读取权由 session 协调。
 
-未实现:preview 的独立读取入口、完整 transcript/export。session/conversation 的已提交 activity 与工具 metadata 观察、input snapshot/progress/message/result 与真实 preview delta/partials 均已由 Session 接线，工具项由活动项后的惰性游标逐项交付，activity 读取与事件显式携真实 partials（空数组清除旧值）。Session find/list、工具事实/值分页、initial/save 业务进度和请求预算 metadata 读取已接线，投影仍不拥有 I/O 或授权。
+未实现:preview 的独立读取入口、完整 transcript/export。session/conversation 的已提交 activity 与工具 metadata 观察、input snapshot/progress/message/result 与真实 preview delta/partials 均已由 Session 接线，工具项由活动项后的惰性游标逐项交付，activity 读取与事件显式携真实 partials（空数组清除旧值）。观察缓冲归 Session：32 条待交付预算含已提交通知与预览唤醒；耗尽以 slow-observer 结束并携带 lastCommitSeq（已交付提交边界，未交付则为起始 until_commit）；续订不重放，从当前快照继续，缺口用 activity、消息分页、工具事实与 InputView 补齐。Session find/list、工具事实/值分页、initial/save 业务进度和请求预算 metadata 读取已接线，投影仍不拥有 I/O 或授权。
 
 **文件**
 
