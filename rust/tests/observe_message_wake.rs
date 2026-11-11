@@ -122,7 +122,9 @@ fn delegation() -> Option<Delegation> {
         name: name.into(),
         model: "prov/text".into(),
         instructions: instructions.into(),
-        end: Some(json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]})),
+        end: Some(
+            json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}),
+        ),
         ..Default::default()
     };
     Some(
@@ -345,7 +347,9 @@ impl Authority {
             .filter(|access| {
                 access["action"] == "read"
                     && access.get("tool").is_none()
-                    && access["sources"].as_array().is_some_and(|set| !set.is_empty())
+                    && access["sources"]
+                        .as_array()
+                        .is_some_and(|set| !set.is_empty())
             })
             .cloned()
             .collect()
@@ -539,7 +543,8 @@ fn created_ids(request: &Value) -> Vec<String> {
         if message["role"] != "tool" {
             continue;
         }
-        let Ok(content) = serde_json::from_str::<Value>(message["content"].as_str().unwrap_or_default())
+        let Ok(content) =
+            serde_json::from_str::<Value>(message["content"].as_str().unwrap_or_default())
         else {
             continue;
         };
@@ -608,7 +613,10 @@ fn receipt_of(messages: &[Value], name: &str) -> Option<Value> {
 }
 
 fn observe_receipt(fixture: &Fixture, conversation_id: &str) -> Option<Value> {
-    receipt_of(&fixture.messages_of(conversation_id), "conversation_observe")
+    receipt_of(
+        &fixture.messages_of(conversation_id),
+        "conversation_observe",
+    )
 }
 
 /// 一个 turn 上某个协调调用最新记录的状态。
@@ -670,7 +678,10 @@ async fn a_send_wakes_the_wait_before_the_target_ends() {
     let submission = session.submit("r1", "go").unwrap();
     // 观察者已登记唤醒;此刻才让 A 接纳消息,唤醒只能来自这条事实。
     let main_turn = fixture.main_turn();
-    eventually(|| call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")).await;
+    eventually(|| {
+        call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")
+    })
+    .await;
     target_started.wait().await;
     send_go.open();
     // 目标仍未终结:返回的是消息,不是终态。
@@ -678,7 +689,10 @@ async fn a_send_wakes_the_wait_before_the_target_ends() {
     let observed = observe_receipt(&fixture, &fixture.main_id()).expect("observe receipt");
     assert_eq!(observed["reason"], "message");
     assert_eq!(observed["items"][0]["status"], "working");
-    let target_id = observed["items"][0]["conversationId"].as_str().unwrap().to_owned();
+    let target_id = observed["items"][0]["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let target = fixture
         .records()
         .into_iter()
@@ -749,7 +763,10 @@ async fn a_revoked_source_before_the_wake_keeps_the_wait() {
     let session = fixture.open(&server).await;
     let submission = session.submit("r1", "go").unwrap();
     let main_turn = fixture.main_turn();
-    eventually(|| call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")).await;
+    eventually(|| {
+        call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")
+    })
+    .await;
     // 发送方先提交来源回执,再在观察者挂起后接纳消息。
     eventually(|| {
         fixture
@@ -822,7 +839,10 @@ async fn a_cold_reopen_delivers_the_pending_message_first() {
     let session = fixture.open(&server).await;
     let _submission = session.submit("r1", "go").unwrap();
     let main_turn = fixture.main_turn();
-    eventually(|| call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")).await;
+    eventually(|| {
+        call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")
+    })
+    .await;
     eventually(|| {
         fixture
             .calls("query")
@@ -847,11 +867,18 @@ async fn a_cold_reopen_delivers_the_pending_message_first() {
     // message 完成,不重新挂起。
     let reopened_authority = Arc::new(Authority::default());
     let resumed = Router::new(vec![
-        (PARENT_MARKER, Lane::new(vec![plain(text_result("resumed"))])),
+        (
+            PARENT_MARKER,
+            Lane::new(vec![plain(text_result("resumed"))]),
+        ),
         (PROBE_MARKER, Lane::new(Vec::new())),
         (AUDIT_MARKER, Lane::new(Vec::new())),
     ]);
-    let server = fixture.server(resumed.clone(), Some("the record"), reopened_authority.authorize());
+    let server = fixture.server(
+        resumed.clone(),
+        Some("the record"),
+        reopened_authority.authorize(),
+    );
     let reopened = fixture.open(&server).await;
     assert!(reopened.recover().unwrap());
     let replayed = reopened.submit("r1", "go").unwrap();
@@ -923,13 +950,19 @@ async fn a_child_wait_ignores_a_message_for_the_parent_turn() {
     let session = fixture.open(&server).await;
     let _submission = session.submit("r1", "go").unwrap();
     let main_turn = fixture.main_turn();
-    eventually(|| call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")).await;
+    eventually(|| {
+        call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")
+    })
+    .await;
     let child_turn = fixture.child_turn("b");
     let child_id = fixture.child("b")["conversationId"]
         .as_str()
         .unwrap()
         .to_owned();
-    eventually(|| call_status(&fixture, &child_turn, "conversation_observe").as_deref() == Some("running")).await;
+    eventually(|| {
+        call_status(&fixture, &child_turn, "conversation_observe").as_deref() == Some("running")
+    })
+    .await;
     eventually(|| {
         fixture
             .calls("query")
@@ -1026,7 +1059,10 @@ async fn without_a_message_the_target_terminal_still_completes() {
     let session = fixture.open(&server).await;
     let submission = session.submit("r1", "go").unwrap();
     let main_turn = fixture.main_turn();
-    eventually(|| call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")).await;
+    eventually(|| {
+        call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")
+    })
+    .await;
     target_started.wait().await;
     assert!(observe_receipt(&fixture, &fixture.main_id()).is_none());
     release_target.open();
@@ -1079,7 +1115,10 @@ async fn a_rejected_send_wakes_nobody_and_writes_no_entry() {
     let session = fixture.open(&server).await;
     let submission = session.submit("r1", "go").unwrap();
     let main_turn = fixture.main_turn();
-    eventually(|| call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")).await;
+    eventually(|| {
+        call_status(&fixture, &main_turn, "conversation_observe").as_deref() == Some("running")
+    })
+    .await;
     target_started.wait().await;
     // 接收方当前无 read:拒绝沿原回执落地,零收件事实,观察者不醒来。
     eventually(|| {
@@ -1122,10 +1161,7 @@ async fn wait_false_keeps_returning_the_snapshot() {
     let release_probe = Arc::new(Latch::default());
     let audit_started = Arc::new(Latch::default());
     let release_audit = Arc::new(Latch::default());
-    let observe_children = tool_result(&[(
-        "conversation_observe",
-        r#"{"wait": false}"#,
-    )]);
+    let observe_children = tool_result(&[("conversation_observe", r#"{"wait": false}"#)]);
     let router = Router::new(vec![
         (
             PARENT_MARKER,

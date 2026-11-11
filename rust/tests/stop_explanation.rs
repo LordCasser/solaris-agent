@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use solaris_agent::{
-    define_interactive_channel, define_tool, AgentServer, Authorize, CancelOptions, Channel,
-    Decision, Error, Execute, InteractiveChannel, ModelStream, Protocol, Replay, ServerOptions,
-    Session, ToolDefinition,
+    AgentServer, Authorize, CancelOptions, Channel, Decision, Error, Execute, InteractiveChannel,
+    ModelStream, Protocol, Replay, ServerOptions, Session, ToolDefinition,
+    define_interactive_channel, define_tool,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -601,8 +601,10 @@ async fn reading_the_next_answer_keeps_sources_past_the_stop_note() {
         words.iter().any(|word| word == "after-note"),
         "说明后的原调用不能被下标挤掉: {words:?}"
     );
-    assert!(words
-        .iter()
-        .all(|word| word == "held" || word == "after-note"));
+    assert!(
+        words
+            .iter()
+            .all(|word| word == "held" || word == "after-note")
+    );
     opened.close().await;
 }

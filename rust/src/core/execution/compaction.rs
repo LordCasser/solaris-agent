@@ -79,9 +79,10 @@ pub(crate) async fn compact_before_dispatch(
     if !compressible(request) {
         return Ok(Some(frozen));
     }
-    if !unfinished(session, owner_request_id(request, submission))?.is_empty() {
-        // 这个位置的一次机会已经提交且仍开放:崩溃把它留给恢复,本轮不得为
-        // 同一输入再开一次摘要。输入按自己的预算错误收尾。
+    let conversation = request["owner"]["conversationKey"].as_str().unwrap_or_default();
+    if !unfinished(session, owner_request_id(request, submission), Some(conversation))?.is_empty() {
+        // 这个位置的一次机会已经提交且仍开放:崩溃把它留给恢复,本轮不得为同一
+        // conversation 再开一次摘要。输入按自己的预算错误收尾。
         return Ok(Some(frozen));
     }
     let key = target.record_id();
@@ -451,13 +452,112 @@ pub(crate) enum Resumed {
     Budget,
 }
 
+/// 一条已采用、仍待派发的 replacement 位置。
+pub(crate) struct Continuation {
+    /// replacement 所属的 conversation 记录键(委派 child 的记录键)。
+    pub(crate) conversation: String,
+    /// 已提交的 replacement 请求引用与它的 payload。
+    pub(crate) reference: String,
+    pub(crate) request: Value,
+}
+
+/// 本输入已采用、仍待派发的 replacement 位置。
+///
+/// 读的是已提交事实:压缩记录已经挂上 `replacement`、它的源请求仍是本输入的
+/// answer,位置本身仍在(委派 child 仍 working),且这条 replacement 仍是那条
+/// conversation 自己的最新 answer——同一 turn 上后来又有 answer 的位置已经往下
+/// 走了,不是待派发的中断点。当前只有委派 child 在这里续派:主 turn 与调查采用
+/// 之后仍按各自的既有收尾,不由这个读取方派发。
+pub(crate) fn continuations(session: &Session, request_id: &str) -> Result<Vec<Continuation>> {
+    let state = session.lock();
+    let records = state.journal.records();
+    let order = state.journal.order();
+    let compactions = checked_compactions(records)?;
+    let mut found = Vec::new();
+    for id in order {
+        let Some(source) = id.strip_prefix(COMPACTION_PREFIX) else {
+            continue;
+        };
+        let Some(span) = compactions.get(source) else {
+            continue;
+        };
+        let Some(replacement) = span["replacement"].as_str() else {
+            continue;
+        };
+        let Some(source_request) = records.get(&format!("request:{source}")) else {
+            continue;
+        };
+        if !owned_answer(source_request, request_id) {
+            continue;
+        }
+        let Some(key) = source_request["owner"]["conversationKey"].as_str() else {
+            continue;
+        };
+        let Some(child) = state.child(key) else {
+            continue;
+        };
+        if child.conversation["status"] != "working" {
+            continue;
+        }
+        let reference = format!("request:{replacement}");
+        let Some(request) = records.get(&reference) else {
+            return Err(corrupt());
+        };
+        if request["replaces"].as_str() != Some(source) {
+            return Err(corrupt());
+        }
+        if answered_later(records, order, &reference, key) {
+            continue;
+        }
+        found.push(Continuation {
+            conversation: key.to_owned(),
+            reference: replacement.to_owned(),
+            request: request.clone(),
+        });
+    }
+    Ok(found)
+}
+
+/// 一条请求之后是否还有同一 conversation 的 answer 请求。
+fn answered_later(
+    records: &BTreeMap<String, Value>,
+    order: &[String],
+    target: &str,
+    conversation: &str,
+) -> bool {
+    let mut seen = false;
+    for id in order {
+        if id == target {
+            seen = true;
+            continue;
+        }
+        if !seen || !id.starts_with("request:") {
+            continue;
+        }
+        let Some(value) = records.get(id) else {
+            continue;
+        };
+        if value["purpose"] == "answer"
+            && value["owner"]["conversationKey"].as_str() == Some(conversation)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// 本输入留下、尚未采用的压缩位置。
 ///
-/// 一条压缩仍开放的条件是:记录没有 `replacement`、它的源请求仍是本输入最新
-/// 的 answer 请求、源请求带 `compactionAttempted`,且它冻结的摘要请求形状自洽。
-/// 两个读取方共享这个事实——恢复据此续做那次摘要,触发门据此拒绝再花一次仍
-/// 开放的机会。被后续 answer 请求取代的位置不再开放。
-pub(crate) fn unfinished(session: &Session, request_id: &str) -> Result<Vec<Unfinished>> {
+/// 一条压缩仍开放的条件是:记录没有 `replacement`、源请求带 `compactionAttempted`、
+/// 它冻结的摘要请求形状自洽,且它仍是**自己那条 conversation** 最新的 answer 请求。
+/// 两个读取方共享这个事实——恢复据此续做那次摘要,触发门据此拒绝再花一次仍开放的
+/// 机会。`conversation` 给出时只看那条 conversation 的位置:同一输入的其它
+/// conversation(child、调查、父级)各自拥有自己的机会,不互相同一条摘要。
+pub(crate) fn unfinished(
+    session: &Session,
+    request_id: &str,
+    conversation: Option<&str>,
+) -> Result<Vec<Unfinished>> {
     let state = session.lock();
     let records = state.journal.records();
     let order = state.journal.order();
@@ -488,7 +588,11 @@ pub(crate) fn unfinished(session: &Session, request_id: &str) -> Result<Vec<Unfi
         {
             return Err(corrupt());
         }
-        if superseded(records, order, source, request_id) {
+        if conversation.is_some_and(|key| request["owner"]["conversationKey"].as_str() != Some(key))
+        {
+            continue;
+        }
+        if superseded(records, order, source, request) {
             continue;
         }
         found.push(Unfinished {
@@ -516,7 +620,7 @@ pub(crate) async fn resume_interrupted(
     deadline: Option<&str>,
 ) -> Result<Option<Resumed>> {
     let mut verdict = None;
-    for found in unfinished(session, request_id)? {
+    for found in unfinished(session, request_id, None)? {
         match finish(session, submission, request_id, deadline, found).await? {
             Some(Resumed::Budget) => verdict = Some(Resumed::Budget),
             Some(Resumed::Adopted) if verdict.is_none() => verdict = Some(Resumed::Adopted),
@@ -814,34 +918,23 @@ fn owned_answer(request: &Value, request_id: &str) -> bool {
         && request["owner"]["submissionId"].as_str() == Some(request_id)
 }
 
-/// 同一输入的后续 answer 请求是否取代了这个源请求。
+/// 同一 conversation 的后续 answer 是否取代了这个源请求。
 ///
-/// 日志按首插序保存提交顺序,所以源请求在它之后没有同输入的 answer 请求时
-/// 才是最新的。
+/// 一条摘要只服务一条请求,所以只有那条请求**自己的 conversation** 能把这个位置
+/// 往下推:同一输入的另一条 conversation(child、调查、父级)各自冻结自己的 answer,
+/// 不在这里取代任何位置,摘要与 ask 也不是。日志按首插序保存提交顺序,所以"之后"
+/// 就是源引用之后的每一条请求;没有 conversation 身份的请求(直接采样)不进入压缩,
+/// 也就没有可取代的位置。
 fn superseded(
     records: &BTreeMap<String, Value>,
     order: &[String],
     source: &str,
-    request_id: &str,
+    source_request: &Value,
 ) -> bool {
-    let key = format!("request:{source}");
-    let mut seen = false;
-    for id in order {
-        if id == &key {
-            seen = true;
-            continue;
-        }
-        if !seen || !id.starts_with("request:") {
-            continue;
-        }
-        if records
-            .get(id)
-            .is_some_and(|request| owned_answer(request, request_id))
-        {
-            return true;
-        }
-    }
-    false
+    let Some(conversation) = source_request["owner"]["conversationKey"].as_str() else {
+        return false;
+    };
+    answered_later(records, order, &format!("request:{source}"), conversation)
 }
 
 fn corrupt() -> Error {

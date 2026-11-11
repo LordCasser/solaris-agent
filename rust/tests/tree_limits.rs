@@ -333,10 +333,10 @@ fn child_target(tools: bool) -> Delegation {
             model: "prov/text".into(),
             instructions: CHILD.into(),
             tools: Some(if tools {
-            vec!["fetch".into()]
-        } else {
-            Vec::new()
-        }),
+                vec!["fetch".into()]
+            } else {
+                Vec::new()
+            }),
             end: Some(end_schema()),
             ..Default::default()
         }],
@@ -519,9 +519,15 @@ async fn root_investigation_and_child_share_one_model_quota() {
     .await;
     pin(&opened.session, json!({"maxModelCalls": 2}));
     let result = wait(&opened.session.submit("r1", "go").unwrap()).await;
-    assert_eq!(result, json!({"status": "failed", "code": "model-call-limit"}));
+    assert_eq!(
+        result,
+        json!({"status": "failed", "code": "model-call-limit"})
+    );
     assert_eq!(protocol.requests().len(), 2);
-    let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
+    let saved = records(&journal(
+        opened.directory.path(),
+        opened.session.session_id(),
+    ));
     let origins: Vec<_> = saved
         .iter()
         .filter(|(key, _)| key.starts_with("request:"))
@@ -553,10 +559,16 @@ async fn tool_batch_over_the_shared_quota_does_not_execute() {
     .await;
     pin(&opened.session, json!({"maxToolCalls": 1}));
     let result = wait(&opened.session.submit("r1", "go").unwrap()).await;
-    assert_eq!(result, json!({"status": "failed", "code": "tool-call-limit"}));
+    assert_eq!(
+        result,
+        json!({"status": "failed", "code": "tool-call-limit"})
+    );
     assert!(executed.lock().unwrap().is_empty());
     assert_eq!(protocol.requests().len(), 1);
-    let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
+    let saved = records(&journal(
+        opened.directory.path(),
+        opened.session.session_id(),
+    ));
     let saved_calls = calls(&saved);
     assert_eq!(saved_calls.len(), 2);
     assert!(saved_calls.iter().all(|call| {
@@ -569,7 +581,10 @@ async fn tool_batch_over_the_shared_quota_does_not_execute() {
 async fn child_tool_spend_counts_toward_the_same_input() {
     let executed = Arc::new(Mutex::new(Vec::new()));
     let hold = Arc::new(Latch::default());
-    let parent = Lane::new(vec![fixed(create_call("a")), after(hold.clone(), end_call("parent"))]);
+    let parent = Lane::new(vec![
+        fixed(create_call("a")),
+        after(hold.clone(), end_call("parent")),
+    ]);
     let child = Lane::new(vec![fixed(fetch_call("child"))]);
     let protocol = Arc::new(Router { parent, child });
     let opened = open(
@@ -587,11 +602,21 @@ async fn child_tool_spend_counts_toward_the_same_input() {
     pin(&opened.session, json!({"maxToolCalls": 1}));
     let result = wait(&opened.session.submit("r1", "go").unwrap()).await;
     hold.open();
-    assert_eq!(result, json!({"status": "failed", "code": "tool-call-limit"}));
+    assert_eq!(
+        result,
+        json!({"status": "failed", "code": "tool-call-limit"})
+    );
     assert!(executed.lock().unwrap().is_empty());
-    let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
+    let saved = records(&journal(
+        opened.directory.path(),
+        opened.session.session_id(),
+    ));
     let saved_calls = calls(&saved);
-    assert!(saved_calls.iter().any(|call| call["name"] == "conversation_create"));
+    assert!(
+        saved_calls
+            .iter()
+            .any(|call| call["name"] == "conversation_create")
+    );
     let fetch = saved_calls
         .iter()
         .find(|call| call["name"] == "fetch")
@@ -635,8 +660,14 @@ async fn ask_consumes_the_shared_model_quota() {
     pin(&opened.session, json!({"maxModelCalls": 3}));
     let result = wait(&opened.session.submit("r1", "go").unwrap()).await;
     hold.open();
-    assert_eq!(result, json!({"status": "failed", "code": "model-call-limit"}));
-    let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
+    assert_eq!(
+        result,
+        json!({"status": "failed", "code": "model-call-limit"})
+    );
+    let saved = records(&journal(
+        opened.directory.path(),
+        opened.session.session_id(),
+    ));
     let logical = logical_requests(&saved);
     let purposes: Vec<_> = logical
         .iter()
@@ -654,10 +685,7 @@ async fn ask_consumes_the_shared_model_quota() {
 #[tokio::test]
 async fn a_revised_call_does_not_spend_a_second_tool_slot() {
     let executed = Arc::new(Mutex::new(Vec::new()));
-    let protocol = Script::new(vec![
-        Ok(fetch_call("one")),
-        Ok(fetch_call("two")),
-    ]);
+    let protocol = Script::new(vec![Ok(fetch_call("one")), Ok(fetch_call("two"))]);
     let opened = open(
         protocol.clone(),
         finish_investigation(),
@@ -672,9 +700,15 @@ async fn a_revised_call_does_not_spend_a_second_tool_slot() {
     .await;
     pin(&opened.session, json!({"maxToolCalls": 1}));
     let result = wait(&opened.session.submit("r1", "go").unwrap()).await;
-    assert_eq!(result, json!({"status": "failed", "code": "tool-call-limit"}));
+    assert_eq!(
+        result,
+        json!({"status": "failed", "code": "tool-call-limit"})
+    );
     assert_eq!(executed.lock().unwrap().len(), 1);
-    let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
+    let saved = records(&journal(
+        opened.directory.path(),
+        opened.session.session_id(),
+    ));
     let saved_calls = calls(&saved);
     assert_eq!(saved_calls.len(), 2);
     assert_eq!(
@@ -716,7 +750,10 @@ async fn undeclared_limits_stay_per_conversation() {
     .await;
     let result = wait(&opened.session.submit("r1", "go").unwrap()).await;
     assert_eq!(result, json!({"status": "failed", "code": "model-limit"}));
-    let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
+    let saved = records(&journal(
+        opened.directory.path(),
+        opened.session.session_id(),
+    ));
     let origins: Vec<_> = saved
         .iter()
         .filter(|(key, _)| key.starts_with("request:"))
@@ -762,11 +799,17 @@ async fn cancelled_child_does_not_refund_model_spend() {
     .await;
     pin(&opened.session, json!({"maxModelCalls": 3}));
     let result = wait(&opened.session.submit("r1", "go").unwrap()).await;
-    assert_eq!(result, json!({"status": "failed", "code": "model-call-limit"}));
-    let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
-    let child_requests = saved.iter().filter(|(key, value)| {
-        key.starts_with("request:") && value["origin"] == "child-workflow"
-    });
+    assert_eq!(
+        result,
+        json!({"status": "failed", "code": "model-call-limit"})
+    );
+    let saved = records(&journal(
+        opened.directory.path(),
+        opened.session.session_id(),
+    ));
+    let child_requests = saved
+        .iter()
+        .filter(|(key, value)| key.starts_with("request:") && value["origin"] == "child-workflow");
     assert_eq!(child_requests.count(), 1);
     assert_eq!(logical_requests(&saved).len(), 3);
     assert!(protocol.parent.requests().len() + protocol.child.requests().len() < 5);
@@ -806,10 +849,16 @@ async fn summary_consumes_the_shared_quota_and_stops_before_freeze() {
     .await;
     pin(&opened.session, json!({"maxModelCalls": 4}));
     let result = wait(&opened.session.submit("r1", "question").unwrap()).await;
-    assert_eq!(result, json!({"status": "failed", "code": "model-call-limit"}));
+    assert_eq!(
+        result,
+        json!({"status": "failed", "code": "model-call-limit"})
+    );
     assert_eq!(protocol.requests().len(), 3);
     assert_eq!(executed.lock().unwrap().len(), 3);
-    let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
+    let saved = records(&journal(
+        opened.directory.path(),
+        opened.session.session_id(),
+    ));
     let purposes: Vec<_> = saved
         .iter()
         .filter(|(key, _)| key.starts_with("request:"))
@@ -853,8 +902,14 @@ async fn summary_retry_and_replacement_are_not_a_second_logical_call() {
     .await;
     pin(&opened.session, json!({"maxModelCalls": 5}));
     let result = wait(&opened.session.submit("r1", "question").unwrap()).await;
-    assert_eq!(result, json!({"status": "completed", "output": {"answer": "found"}}));
-    let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
+    assert_eq!(
+        result,
+        json!({"status": "completed", "output": {"answer": "found"}})
+    );
+    let saved = records(&journal(
+        opened.directory.path(),
+        opened.session.session_id(),
+    ));
     let logical = logical_requests(&saved);
     assert_eq!(logical.len(), 5);
     assert_eq!(
@@ -930,25 +985,43 @@ async fn parallel_children_cannot_both_take_the_last_model_call() {
     .expect("first model call");
     let settled = tokio::time::timeout(WAIT, async {
         loop {
-            let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
-            if saved.get("input:r1").is_some_and(|input| input["status"] != "accepted") {
+            let saved = records(&journal(
+                opened.directory.path(),
+                opened.session.session_id(),
+            ));
+            if saved
+                .get("input:r1")
+                .is_some_and(|input| input["status"] != "accepted")
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
-    assert!(settled.is_ok(), "input did not settle while the first call was held");
-    let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
+    assert!(
+        settled.is_ok(),
+        "input did not settle while the first call was held"
+    );
+    let saved = records(&journal(
+        opened.directory.path(),
+        opened.session.session_id(),
+    ));
     assert_eq!(saved["input:r1"]["code"], "model-call-limit");
     assert_eq!(protocol.calls.load(Ordering::SeqCst), 1);
     assert_eq!(logical_requests(&saved).len(), 1);
     protocol.release.store(true, Ordering::SeqCst);
     protocol.release_notify.notify_waiters();
     let result = wait(&submission).await;
-    assert_eq!(result, json!({"status": "failed", "code": "model-call-limit"}));
+    assert_eq!(
+        result,
+        json!({"status": "failed", "code": "model-call-limit"})
+    );
     assert_eq!(protocol.calls.load(Ordering::SeqCst), 1);
-    let saved = records(&journal(opened.directory.path(), opened.session.session_id()));
+    let saved = records(&journal(
+        opened.directory.path(),
+        opened.session.session_id(),
+    ));
     assert_eq!(logical_requests(&saved).len(), 1);
     opened.server.close().await;
 }

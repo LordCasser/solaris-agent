@@ -16,9 +16,10 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
     Advance, AgentServer, Authorize, Channel, Decision, Delegation, Error, Initial,
-    InteractiveChannel, LoopChannel, ModelStream, Protocol, Replay, ResolveCredential, ServerOptions,
-    ToolDefinition, WorkflowChannel, WorkflowConfiguration, WorkflowContext, define_delegation,
-    define_interactive_channel, define_loop_channel, define_tool, define_workflow_channel,
+    InteractiveChannel, LoopChannel, ModelStream, Protocol, Replay, ResolveCredential,
+    ServerOptions, ToolDefinition, WorkflowChannel, WorkflowConfiguration, WorkflowContext,
+    define_delegation, define_interactive_channel, define_loop_channel, define_tool,
+    define_workflow_channel,
 };
 use uuid::Uuid;
 
@@ -158,11 +159,7 @@ impl Protocol for Router {
         let marker = request["payload"]["messages"][0]["content"]
             .as_str()
             .unwrap_or_default();
-        let Some((_, lane)) = self
-            .lanes
-            .iter()
-            .find(|(key, _)| marker.contains(*key))
-        else {
+        let Some((_, lane)) = self.lanes.iter().find(|(key, _)| marker.contains(*key)) else {
             return Err(Error::new("unknown-lane", 500));
         };
         lane.requests.lock().unwrap().push(request);
@@ -400,10 +397,7 @@ async fn an_explicit_empty_selection_keeps_only_system_tools() {
 async fn an_explicit_list_intersects_the_inheritable_face() {
     let directory = TempDir::new();
     for channel in [
-        workflow(
-            configuration("main", INVESTIGATE, names(&["beta"])),
-            None,
-        ),
+        workflow(configuration("main", INVESTIGATE, names(&["beta"])), None),
         looping(configuration("main", INVESTIGATE, names(&["beta"]))),
     ] {
         let name = channel.name().to_owned();
@@ -509,11 +503,7 @@ async fn a_delegation_target_uses_the_same_three_states() {
         directory.path(),
         vec![workflow(
             configuration("main", INVESTIGATE, None),
-            delegation(configuration(
-                "helper",
-                CHILD,
-                names(&["beta", "missing"]),
-            )),
+            delegation(configuration("helper", CHILD, names(&["beta", "missing"]))),
         )],
         registered(&["alpha", "beta"]),
         Script::new(Vec::new()),
@@ -616,10 +606,7 @@ async fn the_implementation_hash_keeps_the_three_declaration_states() {
     )
     .await;
     let empty = available_hash(
-        workflow(
-            configuration("main", INVESTIGATE, Some(Vec::new())),
-            None,
-        ),
+        workflow(configuration("main", INVESTIGATE, Some(Vec::new())), None),
         &["alpha", "beta"],
         "flow",
     )
@@ -656,10 +643,7 @@ async fn the_implementation_hash_keeps_the_three_declaration_states() {
     );
     assert_eq!(
         available_hash(
-            workflow(
-                configuration("main", INVESTIGATE, Some(Vec::new())),
-                None,
-            ),
+            workflow(configuration("main", INVESTIGATE, Some(Vec::new())), None,),
             &["alpha"],
             "flow",
         )
@@ -668,10 +652,7 @@ async fn the_implementation_hash_keeps_the_three_declaration_states() {
     );
     assert_eq!(
         available_hash(
-            workflow(
-                configuration("main", INVESTIGATE, Some(Vec::new())),
-                None,
-            ),
+            workflow(configuration("main", INVESTIGATE, Some(Vec::new())), None,),
             &["alpha", "beta", "gamma"],
             "flow",
         )
@@ -716,11 +697,21 @@ async fn a_delegation_target_keeps_the_three_declaration_states_in_the_hash() {
         inherited
     );
     assert_eq!(
-        available_hash(target(Some(Vec::new())), &["alpha", "beta", "gamma"], "chat").await,
+        available_hash(
+            target(Some(Vec::new())),
+            &["alpha", "beta", "gamma"],
+            "chat"
+        )
+        .await,
         empty
     );
     assert_eq!(
-        available_hash(target(names(&["beta"])), &["alpha", "beta", "gamma"], "chat").await,
+        available_hash(
+            target(names(&["beta"])),
+            &["alpha", "beta", "gamma"],
+            "chat"
+        )
+        .await,
         named
     );
 }
@@ -742,9 +733,7 @@ fn an_omitted_tools_position_defers_the_public_selector_to_assembly() {
         max_concurrent_tools: None,
         progress: None,
         initial: Arc::new(|_content: &str| Ok(json!({}))),
-        advance: Arc::new(|_state: Value, _context: WorkflowContext| {
-            Box::pin(async { Ok(()) })
-        }),
+        advance: Arc::new(|_state: Value, _context: WorkflowContext| Box::pin(async { Ok(()) })),
         read_output: None,
         delegation: None,
     })
@@ -761,19 +750,13 @@ fn an_omitted_tools_position_defers_the_public_selector_to_assembly() {
         configuration_declaration: Default::default(),
         name: "flow".into(),
         version: "1".into(),
-        configurations: vec![configuration(
-            "main",
-            INVESTIGATE,
-            Some(Vec::new()),
-        )],
+        configurations: vec![configuration("main", INVESTIGATE, Some(Vec::new()))],
         max_model_calls: None,
         max_tool_calls: None,
         max_concurrent_tools: None,
         progress: None,
         initial: Arc::new(|_content: &str| Ok(json!({}))),
-        advance: Arc::new(|_state: Value, _context: WorkflowContext| {
-            Box::pin(async { Ok(()) })
-        }),
+        advance: Arc::new(|_state: Value, _context: WorkflowContext| Box::pin(async { Ok(()) })),
         read_output: None,
         delegation: None,
     })
@@ -798,9 +781,7 @@ fn an_omitted_tools_position_defers_the_public_selector_to_assembly() {
         max_concurrent_tools: None,
         progress: None,
         initial: Arc::new(|_content: &str| Ok(json!({}))),
-        advance: Arc::new(|_state: Value, _context: WorkflowContext| {
-            Box::pin(async { Ok(()) })
-        }),
+        advance: Arc::new(|_state: Value, _context: WorkflowContext| Box::pin(async { Ok(()) })),
         read_output: None,
         delegation: delegation(configuration("helper", CHILD, target_tools)),
     };

@@ -23,6 +23,7 @@ use crate::core::execution::{
     dispatch_qualified as dispatch, prepare_qualified as prepare, recover_overflow, stop_text,
     tree_quota,
 };
+use crate::core::model::Sampling;
 use crate::core::model::selection::{self, apply};
 use crate::core::model::{Purpose, failed_attempt, pending_attempt, started_at, succeeded_attempt};
 use crate::core::tool::{
@@ -341,6 +342,21 @@ pub(crate) fn spawn(
     key: &str,
     qualification: Option<Arc<dyn Qualification>>,
 ) {
+    spawn_with(session, record, key, qualification, None);
+}
+
+/// spawn 一个 child 的驱动任务,首轮可直接派发已提交的 replacement。
+///
+/// 返回驱动任务结束的信号:续行方据此等这一次驱动收束(终态、再次落到检查点
+/// 或失败),与"等 child 离开 working"不同——被检查点停下的 child 仍是 working。
+fn spawn_with(
+    session: &Arc<Session>,
+    record: &Value,
+    key: &str,
+    qualification: Option<Arc<dyn Qualification>>,
+    resume: Option<(String, Value)>,
+) -> tokio::sync::oneshot::Receiver<()> {
+    let (finished, ended) = tokio::sync::oneshot::channel();
     let task = {
         let session = Arc::clone(session);
         let record = record.clone();
@@ -349,7 +365,7 @@ pub(crate) fn spawn(
             let outcome = tokio::select! {
                 biased;
                 () = qualification::cancelled(qualification.as_deref()) => return,
-                outcome = drive(&session, &record, &key, qualification.clone()) => outcome,
+                outcome = drive(&session, &record, &key, qualification.clone(), resume) => outcome,
             };
             if let Err(error) = outcome {
                 if qualification::check(&session, qualification.as_deref()).is_err() {
@@ -367,9 +383,12 @@ pub(crate) fn spawn(
                 );
                 wait_graph::notify(&session);
             }
+            // 驱动任务连同它的收尾都结束了才放出结束信号。
+            drop(finished);
         })
     };
     session.attach_child_task(key, task);
+    ended
 }
 
 /// 驱动一个 child 直到 end 候选或持久闭合;停止信号生效时静默返回。
@@ -378,11 +397,17 @@ pub(crate) fn spawn(
 /// `maxModelCalls` 复核:额度耗尽的轮不冻结、不外呼,child 以
 /// `failed/model-limit` 收尾——它有可观测终态,由接纳它的输入决定后续,而不是
 /// 从这里失败那条输入。
+///
+/// `resume` 是压缩在中断前已提交的 `(requestRef, request)`:它是同一个 child
+/// conversation/turn 的下一轮,首轮派发这份冻结请求而不是再冻结一条,后续轮次
+/// 照常。完成门不可确认时本驱动把检查点交给接纳它的输入并让 child 保持 working,
+/// 那次恢复经 [`resume_parked`] 重新驱动同一 conversation/turn。
 pub(crate) async fn drive(
     session: &Arc<Session>,
     record: &Value,
     key: &str,
     qualification: Option<Arc<dyn Qualification>>,
+    resume: Option<(String, Value)>,
 ) -> Result<()> {
     let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
     let deadline = deadline_of(record);
@@ -392,6 +417,7 @@ pub(crate) async fn drive(
     let turn = turn_of(session, key)?;
     let mut owner = record.clone();
     owner["turnId"] = json!(turn);
+    let mut resumed = resume;
     loop {
         if session.input_settled(&request_id) || !working(session, key) {
             return Ok(());
@@ -434,33 +460,53 @@ pub(crate) async fn drive(
             &request_id,
             Purpose::Answer,
         );
-        let Some(frozen) = prepare(
-            session,
-            sampling,
-            selected.messages(),
-            Some(&history.history_source),
-            &offered,
-            &sources,
-            attribution,
-            deadline.as_deref(),
-            qualification.as_deref(),
-        )?
-        else {
-            return Ok(());
+        // 恢复采用的 replacement 已经提交:同一引用与 payload 直接派发,不新建
+        // 请求、不重估窗口;其余轮次按本 child 自己的选择冻结一条新请求。
+        let frozen = match resumed.take() {
+            Some((reference, request)) => {
+                let frozen = Sampling {
+                    model: request["model"].as_str().unwrap_or(sampling.model),
+                    max_output_tokens: request["maxOutputTokens"].as_u64(),
+                    ..sampling
+                };
+                if crate::util::expired(deadline.as_deref()) {
+                    return Err(Error::deadline());
+                }
+                session.check("execute")?;
+                let secret = session.resolve_secret_for(frozen.provider)?;
+                qualification::check(session, qualification.as_deref())?;
+                Some((reference, request, secret))
+            }
+            None => {
+                let Some(frozen) = prepare(
+                    session,
+                    sampling,
+                    selected.messages(),
+                    Some(&history.history_source),
+                    &offered,
+                    &sources,
+                    attribution,
+                    deadline.as_deref(),
+                    qualification.as_deref(),
+                )?
+                else {
+                    return Ok(());
+                };
+                compact_before_dispatch(
+                    session,
+                    &submission,
+                    Target::Child(key),
+                    sampling,
+                    &history,
+                    frozen,
+                    deadline.as_deref(),
+                    qualification.as_deref(),
+                    false,
+                )
+                .await?
+            }
         };
-        let Some(mut frozen) = compact_before_dispatch(
-            session,
-            &submission,
-            Target::Child(key),
-            sampling,
-            &history,
-            frozen,
-            deadline.as_deref(),
-            qualification.as_deref(),
-            false,
-        )
-        .await?
-        else {
+        let Some(mut frozen) = frozen else {
             return Ok(());
         };
         let sent = loop {
@@ -626,7 +672,7 @@ async fn run_child_batch(
         let record = record_for_finish.clone();
         let qualification = qualification_for_close.clone();
         async move {
-            if !wait_graph::ready_to_finish(
+            let ready = wait_graph::ready_to_finish(
                 &session,
                 &submission,
                 &record,
@@ -634,8 +680,27 @@ async fn run_child_batch(
                 &turn,
                 qualification.as_deref(),
             )
-            .await?
-            {
+            .await;
+            let ready = match ready {
+                Ok(ready) => ready,
+                // 完成门的来源复查不能确认:这不是本 child 的终态。end 回执照常
+                // 配对、消息保持 pending、child 保持 working,检查点交给接纳它的
+                // 输入([`block_owner`]),驱动就此停下等那次恢复重新驱动。
+                Err(error) if error.code == "authorization-unavailable" => {
+                    receipts::commit_deferred(
+                        &session,
+                        Target::Child(&key),
+                        &turn,
+                        &changes,
+                        &messages,
+                        qualification.as_deref(),
+                    )?;
+                    block_owner(&session, &key)?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
+            if !ready {
                 receipts::commit_deferred(
                     &session,
                     Target::Child(&key),
@@ -1088,14 +1153,120 @@ async fn abort_and_join(mut tasks: Vec<tokio::task::JoinHandle<()>>) {
     drop(tasks);
 }
 
+/// 把一个 child 的不可确认决定交给接纳它的输入。
+///
+/// child 没有自己的 blocked 状态,创建它的输入就是那个位置的所有者:这与其它的
+/// 不可确认执行决定走同一个 `block_input` 映射,不写 child 终态、不丢弃消息。
+/// child 保持自己的 conversation、turn 与待消费消息,并从此刻起没有驱动;那次
+/// 检查点获准恢复后由 [`resume_parked`] 重新驱动同一 conversation/turn。
+///
+/// 自己的驱动句柄在发布检查点之前放开:恢复方只看得到已发布的检查点,先清槽位
+/// 就使它在那一刻读到的事实一定是"没有活驱动"。
+fn block_owner(session: &Session, key: &str) -> Result<()> {
+    let request_id = {
+        let mut state = session.lock();
+        let request_id = state
+            .child(key)
+            .and_then(|child| child.conversation["requestId"].as_str().map(str::to_owned))
+            .ok_or_else(corrupt)?;
+        if let Some(child) = state.children.get_mut(key) {
+            // 句柄属于正在返回的当前任务:drop 只解除等待,不取消这次返回。
+            child.task.take();
+        }
+        request_id
+    };
+    let submission = session.lock().submissions.get(&request_id).cloned();
+    let submission = submission.ok_or_else(corrupt)?;
+    session.block_input(&submission, &request_id, "authorization-unavailable")
+}
+
+/// 重新驱动一个 blocked 检查点停下、没有终态的 child。
+///
+/// child 完成门找到不可确认时把位置交给接纳它的输入并停下自己的驱动。那次检查点
+/// 获准恢复后重新进入这个 child 的循环:消息在下一边界消费,child 经自己的普通
+/// 终态收束。只重驱动属于该输入、仍 working 且没有活驱动的 child,仍在采样的兄弟
+/// 保住自己的驱动。
+pub(crate) fn resume_parked(session: &Arc<Session>, record: &Value, request_id: &str) {
+    let parked: Vec<String> = {
+        let state = session.lock();
+        state
+            .children
+            .iter()
+            .filter(|(_, child)| child.conversation["requestId"].as_str() == Some(request_id))
+            .filter(|(_, child)| child.conversation["status"] == "working")
+            .filter(|(_, child)| !has_live_driver(child))
+            .map(|(key, _)| key.clone())
+            .collect()
+    };
+    for key in parked {
+        spawn(session, record, &key, None);
+    }
+}
+
+/// 继续一个从已采纳 replacement 恢复的 child。
+///
+/// 恢复只为中断时仍在轮次中的 child 到达这里。replacement 是崩溃前冻结的那一轮,
+/// 所以 child 保持自己的 conversation、turn 与已提交历史:这次驱动派发的正是那份
+/// 请求,它带 `replaces` 因此不新增逻辑 answer,已保存的摘要候选也不会被二次采样。
+/// 已到终态的 child 不会再被驱动,因此这里不会改写任何终态。
+///
+/// child 只能在自己的后代结束之后收尾——它结束时的 join 等着它们。它们是同一次
+/// 重启的中断位置,所以驱动开始前先用同一条规则处置子树:有已接纳等待的后代重建
+/// 驱动,其余连子树以 `result-unknown` 收束,没有 working 后代留给一个没人唤醒的
+/// join。
+pub(crate) async fn continue_child(
+    session: &Arc<Session>,
+    record: &Value,
+    key: &str,
+    reference: &str,
+    request: &Value,
+) {
+    // 位置必须仍开放:child 没到终态,也没有别的驱动在跑这一轮。
+    let child_turn = {
+        let state = session.lock();
+        match state.child(key) {
+            Some(child)
+                if child.conversation["status"] == "working" && !has_live_driver(child) =>
+            {
+                child.conversation["turnId"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        }
+    };
+    let Some(child_turn) = child_turn else {
+        return;
+    };
+    resume_after_restart(session, record, &child_turn);
+    let finished = spawn_with(
+        session,
+        record,
+        key,
+        None,
+        Some((reference.to_owned(), request.clone())),
+    );
+    // 这次续行就是这个 child 自己的驱动任务:等它收束(终态、再次落到检查点或
+    // 失败),child 的终态随后经既有通知唤醒父 observe。
+    let _ = finished.await;
+}
+
 /// 恢复重启前的子树:挂起等待的 child 续跑,其余以 result-unknown 闭合。
+///
+/// 只有仍 working 的 child 才是重启中断的位置:它要么重建已接纳的等待,要么连子树
+/// 以 `result-unknown` 收束。已到终态的 child 保持原样——`stage_cascade` 对它不落
+/// 任何变更,闭合它只会提交空批次。仍握着自己驱动任务的 child 也不是重启位置:同一
+/// 进程里续行同一棵树时不得在它旁边再起第二条驱动。
 pub(crate) fn resume_after_restart(session: &Arc<Session>, record: &Value, turn_id: &str) {
     for key in state::children_of(session, turn_id) {
         let child_turn = match session.lock().child(&key) {
-            Some(child) => child.conversation["turnId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
+            Some(child) => {
+                if child.conversation["status"] != "working" || has_live_driver(child) {
+                    continue;
+                }
+                child.conversation["turnId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            }
             None => continue,
         };
         if state::suspended_wait(session, Target::Child(&key), &child_turn).is_some() {
@@ -1106,6 +1277,11 @@ pub(crate) fn resume_after_restart(session: &Arc<Session>, record: &Value, turn_
             wait_graph::notify(session);
         }
     }
+}
+
+/// 一个 child 是否仍握着自己的驱动任务。
+fn has_live_driver(child: &crate::session::ChildState) -> bool {
+    child.task.as_ref().is_some_and(|task| !task.is_finished())
 }
 
 /// 收养重放出的 child 记录:校验形状、解析目标配置并重建对话投影。

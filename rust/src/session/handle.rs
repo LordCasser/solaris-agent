@@ -21,7 +21,7 @@ use super::state::{
 use super::submission::Submission;
 use super::workflow;
 use crate::core::artifacts_dir;
-use crate::core::execution::{Resumed, resume_interrupted, unfinished};
+use crate::core::execution::{Resumed, continuations, resume_interrupted, unfinished};
 use crate::core::model::Sampling;
 use crate::core::surface::{loop_view, session_view, submission_view};
 use crate::definitions::{Channel, ToolDefinition, WorkflowChannel, WorkflowConfiguration};
@@ -648,7 +648,7 @@ impl Session {
         if stopped || expired(deadline.as_deref()) {
             return Ok(None);
         }
-        if unfinished(self, &request_id)?.is_empty() {
+        if unfinished(self, &request_id, None)?.is_empty() {
             return Ok(None);
         }
         Ok(Some((submission, record)))
@@ -693,6 +693,21 @@ impl Session {
                 Finalize::Judged,
             );
         } else {
+            // 采用之后的续行先落在位置自己的 carrier 上:委派 child 的 replacement
+            // 在原 conversation/turn 上派发,child 以自己的终态收束并经既有通知唤醒
+            // 父 observe。派发之前它先处置自己的子树,所以 child 结束时的 join 不再
+            // 等一个无人驱动的后代。
+            self.continue_children(&record).await;
+            // 续行期间的不可确认可以把这个位置重新交回检查点(child 又一次
+            // 不可确认):保留原位置等下次获准恢复,不把它收成终态。
+            if self
+                .blocked_inputs()
+                .iter()
+                .any(|(blocked, _)| blocked == &request_id)
+            {
+                self.lock().recovering = Some(submission);
+                return;
+            }
             self.lock().recovering = Some(Arc::clone(&submission));
             let outcome = self.settle_recovering().and_then(|resume| {
                 self.check("execute")?;
@@ -715,6 +730,29 @@ impl Session {
             let _ = self.pump();
         }
         submission.settle();
+    }
+
+    /// 继续本输入已采纳 replacement、仍待派发的委派 child。
+    ///
+    /// 每个位置都带着自己的 conversation,由那条 conversation 自己的驱动续行:child
+    /// 在自己的 conversation/turn 上派发 replacement 并以自己的终态收束。主 turn 与
+    /// 调查采用之后仍按各自的既有收尾,不由这里派发;位置读取失败不改变既有收尾,
+    /// 输入照旧沿自己的收尾路径结清。
+    async fn continue_children(self: &Arc<Self>, record: &Value) {
+        let request_id = record["requestId"].as_str().unwrap_or_default().to_owned();
+        let Ok(positions) = continuations(self, &request_id) else {
+            return;
+        };
+        for position in positions {
+            crate::core::conversation::delegation::continue_child(
+                self,
+                record,
+                &position.conversation,
+                &position.reference,
+                &position.request,
+            )
+            .await;
+        }
     }
 
     /// interactive/generation 恢复的收尾段:不可续行的中断现在收尾,无论门
@@ -897,17 +935,22 @@ impl Session {
     /// 放行后按 kind 续行 blocked 检查点。
     ///
     /// generation 重发同一冻结请求;interactive 续原 turn;workflow 从原检查点续;
-    /// loop 只续活动轮,调度级受阻没有活动轮时保持不动。
+    /// loop 只续活动轮,调度级受阻没有活动轮时保持不动。检查点自己的驱动仍在运行时
+    /// 这次 block 不是由它抬起的:那是委派 child 的完成门把不可确认交给创建它的输入,
+    /// 续行只重开该位置并重新驱动没有活驱动的 working child([`Self::reopen_parked`]),
+    /// 挂起在等待里的原驱动仍由那个 child 的终态唤醒。
     fn resume_blocked(self: &Arc<Self>) -> Result<bool> {
         let mut resumed = false;
         for (request_id, submission) in self.blocked_inputs() {
-            if submission.is_driving() {
-                continue;
-            }
             let record = self
                 .record(&request_id)
                 .ok_or_else(|| Error::new("corrupt-session", 503))?;
             if self.channel.is_loop() && !self.active_round(&request_id) {
+                continue;
+            }
+            if submission.is_driving() {
+                self.reopen_parked(&submission, &request_id, &record)?;
+                resumed = true;
                 continue;
             }
             let resume_ref = if self.channel.kind() == "generation" {
@@ -930,6 +973,30 @@ impl Session {
             resumed = true;
         }
         Ok(resumed)
+    }
+
+    /// 重开一个由委派 child 的完成门抬起的检查点,并重新驱动那个 child。
+    ///
+    /// 这条输入自己的驱动挂在等那个 child 的 join 上,所以重开位置并重新驱动 child
+    /// 就是整个续行:原驱动从自己的等待里醒来接着跑,不会在它旁边另起第二条输入
+    /// 驱动。调用方已经过了 `execute` 门;来源在这里重查一次,其后的每次写入仍各自
+    /// 复核授权。
+    fn reopen_parked(
+        self: &Arc<Self>,
+        submission: &Arc<Submission>,
+        request_id: &str,
+        record: &Value,
+    ) -> Result<()> {
+        super::selection::authorize_selected(self, record)?;
+        if self.channel.is_interactive() {
+            let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
+            super::interactive::reopen_turn(self, &turn)?;
+        } else {
+            self.reopen_input(request_id)?;
+        }
+        submission.reopen();
+        crate::core::conversation::delegation::resume_parked(self, record, request_id);
+        Ok(())
     }
 
     /// loop 调度的活动轮是不是这条输入。

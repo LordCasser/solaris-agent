@@ -16,7 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use solaris_agent::{AgentServer, Decision, GenerationChannel, ServerOptions, define_generation_channel};
+use solaris_agent::{
+    AgentServer, Decision, GenerationChannel, ServerOptions, define_generation_channel,
+};
 
 const LIMIT: usize = 64 * 1024;
 
@@ -344,13 +346,37 @@ async fn a_successful_sse_stream_is_unchanged() {
 #[tokio::test]
 async fn non_2xx_classification_is_unchanged() {
     let cases: [(u16, &[u8], &str); 7] = [
-        (429, br#"{"error":{"code":"rate_limit_exceeded"}}"#, "rate-limit"),
-        (429, br#"{"error":{"type":"invalid_request_error"}}"#, "rate-limit"),
-        (401, br#"{"error":{"code":"rate_limit_exceeded"}}"#, "model-auth"),
-        (429, br#"{"error":{"code":"context_length_exceeded"}}"#, "context-overflow"),
-        (400, br#"{"error":{"code":"context_length_exceeded"}}"#, "context-overflow"),
+        (
+            429,
+            br#"{"error":{"code":"rate_limit_exceeded"}}"#,
+            "rate-limit",
+        ),
+        (
+            429,
+            br#"{"error":{"type":"invalid_request_error"}}"#,
+            "rate-limit",
+        ),
+        (
+            401,
+            br#"{"error":{"code":"rate_limit_exceeded"}}"#,
+            "model-auth",
+        ),
+        (
+            429,
+            br#"{"error":{"code":"context_length_exceeded"}}"#,
+            "context-overflow",
+        ),
+        (
+            400,
+            br#"{"error":{"code":"context_length_exceeded"}}"#,
+            "context-overflow",
+        ),
         (500, b"nope", "transport"),
-        (400, br#"{"error":{"type":"invalid_request_error"}}"#, "invalid-request"),
+        (
+            400,
+            br#"{"error":{"type":"invalid_request_error"}}"#,
+            "invalid-request",
+        ),
     ];
     for (status, body, code) in cases {
         let (outcome, attempt, _endpoint) = drive(Reply {

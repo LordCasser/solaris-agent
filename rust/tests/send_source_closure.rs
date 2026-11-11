@@ -107,17 +107,16 @@ fn delegation() -> Option<Delegation> {
         name: name.into(),
         model: "prov/text".into(),
         instructions: instructions.into(),
-        end: Some(json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]})),
+        end: Some(
+            json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}),
+        ),
         ..Default::default()
     };
     Some(
         define_delegation(Delegation {
             max_generation: 2,
             max_children: 8,
-            targets: vec![
-                target("probe", CHILD_MARKER),
-                target("deep", DEEP_MARKER),
-            ],
+            targets: vec![target("probe", CHILD_MARKER), target("deep", DEEP_MARKER)],
         })
         .unwrap(),
     )
@@ -333,7 +332,9 @@ impl Authority {
             .filter(|access| {
                 access["action"] == "read"
                     && access.get("tool").is_none()
-                    && access["sources"].as_array().is_some_and(|set| !set.is_empty())
+                    && access["sources"]
+                        .as_array()
+                        .is_some_and(|set| !set.is_empty())
             })
             .cloned()
             .collect()
@@ -515,7 +516,10 @@ impl Fixture {
                 if !id.starts_with("call:") {
                     continue;
                 }
-                let name = change["value"]["name"].as_str().unwrap_or_default().to_owned();
+                let name = change["value"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
                 if names.contains(&name.as_str()) {
                     change["value"].as_object_mut().unwrap().remove("sources");
                 }
@@ -529,11 +533,16 @@ impl Fixture {
 /// 请求里已经出现的建对话回执 id,按提交顺序。
 fn created_ids(request: &Value) -> Vec<String> {
     let mut found = Vec::new();
-    for message in request["payload"]["messages"].as_array().into_iter().flatten() {
+    for message in request["payload"]["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         if message["role"] != "tool" {
             continue;
         }
-        let Ok(content) = serde_json::from_str::<Value>(message["content"].as_str().unwrap_or_default())
+        let Ok(content) =
+            serde_json::from_str::<Value>(message["content"].as_str().unwrap_or_default())
         else {
             continue;
         };
@@ -545,7 +554,10 @@ fn created_ids(request: &Value) -> Vec<String> {
 }
 
 /// 向调用方第 `index` 个建出的 child 投递一条 send。
-fn send_to(index: usize, content: &'static str) -> impl Fn(&Value) -> Value + Send + Sync + 'static {
+fn send_to(
+    index: usize,
+    content: &'static str,
+) -> impl Fn(&Value) -> Value + Send + Sync + 'static {
     move |request| {
         let identifiers = created_ids(request);
         let arguments = json!({
@@ -1009,7 +1021,10 @@ async fn an_old_ask_still_carries_the_target_closure() {
     assert_eq!(answered["sources"], json!([SOURCE]));
     release.open();
     assert_eq!(finished(submission).await["status"], "completed");
-    assert!(fixture.inbox().is_empty(), "the refused send wrote no entry");
+    assert!(
+        fixture.inbox().is_empty(),
+        "the refused send wrote no entry"
+    );
     server.close().await;
 
     // 旧 ask 没有自己的闭包:目标材料只能靠 historySource/historyUntilCommit 还原。
@@ -1053,7 +1068,10 @@ async fn an_old_ask_still_carries_the_target_closure() {
         })
         .expect("refused send receipt");
     assert_eq!(refused["error"]["code"], "conversation-forbidden");
-    assert!(fixture.inbox().is_empty(), "the target closure survived the ask");
+    assert!(
+        fixture.inbox().is_empty(),
+        "the target closure survived the ask"
+    );
 
     reader_release.open();
     assert_eq!(finished(submission).await["status"], "completed");

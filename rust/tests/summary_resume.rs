@@ -13,10 +13,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServer, Authorize, Channel, Clock, Decision, Error, GenerationChannel,
-    InteractiveChannel, ModelStream, Protocol, Replay, ServerOptions, Session, Submission,
-    ToolDefinition, WorkflowChannel, WorkflowConfiguration, define_generation_channel,
-    define_interactive_channel, define_tool, define_workflow_channel, use_clock,
+    AgentServer, Authorize, Channel, Clock, Decision, Error, GenerationChannel, InteractiveChannel,
+    ModelStream, Protocol, Replay, ServerOptions, Session, Submission, ToolDefinition,
+    WorkflowChannel, WorkflowConfiguration, define_generation_channel, define_interactive_channel,
+    define_tool, define_workflow_channel, use_clock,
 };
 use tokio::sync::{Notify, RwLock};
 
@@ -396,7 +396,12 @@ async fn inflight_summary_resumes_its_own_request_and_adopts() {
             Ok(text("done")),
         ])
     });
-    let owner = server(directory.path(), vec![chat(None)], protocol.clone(), allow());
+    let owner = server(
+        directory.path(),
+        vec![chat(None)],
+        protocol.clone(),
+        allow(),
+    );
     let session = open(&owner, "chat", &id).await;
     heavy_history(&session, &protocol).await;
     tokio::time::timeout(WAIT, latch.started.wait())
@@ -418,12 +423,18 @@ async fn inflight_summary_resumes_its_own_request_and_adopts() {
         allow(),
     );
     let restored = open(&cold, "chat", &id).await;
-    assert_eq!(records(&journal(cold_dir.path(), "chat", &id))[&first_attempt]["status"], "pending");
+    assert_eq!(
+        records(&journal(cold_dir.path(), "chat", &id))[&first_attempt]["status"],
+        "pending"
+    );
     let submission = restored.submit("r2", "ignored on replay").unwrap();
     assert!(restored.recover().unwrap());
     let terminal = wait(&submission).await;
     let saved = records(&journal(cold_dir.path(), "chat", &id));
-    assert_eq!(terminal, json!({"status": "failed", "code": "result-unknown"}));
+    assert_eq!(
+        terminal,
+        json!({"status": "failed", "code": "result-unknown"})
+    );
     // 同一次续做不会被重复启动:第二次调用既不采样也不改写输入。
     assert!(!restored.recover().unwrap());
 
@@ -437,7 +448,10 @@ async fn inflight_summary_resumes_its_own_request_and_adopts() {
     assert_eq!(saved[&first_attempt]["status"], "failed");
     assert_eq!(saved[&first_attempt]["error"]["code"], "stop-unknown");
     let second = &saved[&format!("attempt:{summary_ref}:2")];
-    assert_eq!((second["number"].as_u64(), second["status"].as_str()), (Some(2), Some("succeeded")));
+    assert_eq!(
+        (second["number"].as_u64(), second["status"].as_str()),
+        (Some(2), Some("succeeded"))
+    );
     assert_eq!(summaries(&saved), [format!("request:{summary_ref}")]);
     assert_eq!(spans(&saved).len(), 1);
     let replacement = &saved[&format!(
@@ -494,7 +508,12 @@ async fn saved_candidate_is_adopted_without_sampling() {
         }
         Decision::Allow
     });
-    let owner = server(directory.path(), vec![chat(None)], protocol.clone(), authorize);
+    let owner = server(
+        directory.path(),
+        vec![chat(None)],
+        protocol.clone(),
+        authorize,
+    );
     let session = open(&owner, "chat", &id).await;
     heavy_history(&session, &protocol).await;
     tokio::time::timeout(WAIT, async {
@@ -511,7 +530,10 @@ async fn saved_candidate_is_adopted_without_sampling() {
     let span = spans(&frozen).pop().unwrap();
     let source = span["source"].as_str().unwrap().to_owned();
     let summary_ref = span["summary"].as_str().unwrap().to_owned();
-    assert_eq!(frozen[&format!("attempt:{summary_ref}:1")]["status"], "succeeded");
+    assert_eq!(
+        frozen[&format!("attempt:{summary_ref}:1")]["status"],
+        "succeeded"
+    );
     assert!(span.get("replacement").is_none());
     assert!(
         !frozen
@@ -538,15 +560,15 @@ async fn saved_candidate_is_adopted_without_sampling() {
     // 已保存正文:校验后直接采用,零重采样、零新 attempt。
     assert!(restored_protocol.requests().is_empty());
     let saved = records(&journal(cold_dir.path(), "chat", &id));
-    assert_eq!(saved[&format!("attempt:{summary_ref}:1")]["status"], "succeeded");
+    assert_eq!(
+        saved[&format!("attempt:{summary_ref}:1")]["status"],
+        "succeeded"
+    );
     assert!(!saved.contains_key(&format!("attempt:{summary_ref}:2")));
     let adopted = &saved[&format!("compaction:{source}")];
     assert!(adopted.get("replacement").is_some());
     assert_eq!(summaries(&saved), [format!("request:{summary_ref}")]);
-    let replacement = &saved[&format!(
-        "request:{}",
-        adopted["replacement"].as_str().unwrap()
-    )];
+    let replacement = &saved[&format!("request:{}", adopted["replacement"].as_str().unwrap())];
     assert_eq!(replacement["replaces"], source);
     cold.close().await;
 }
@@ -567,7 +589,12 @@ async fn adopted_position_is_not_summarized_again() {
             Ok(text("done")),
         ])
     });
-    let owner = server(directory.path(), vec![chat(None)], protocol.clone(), allow());
+    let owner = server(
+        directory.path(),
+        vec![chat(None)],
+        protocol.clone(),
+        allow(),
+    );
     let session = open(&owner, "chat", &id).await;
     heavy_history(&session, &protocol).await;
     tokio::time::timeout(WAIT, latch.started.wait())
@@ -600,7 +627,10 @@ async fn adopted_position_is_not_summarized_again() {
     let saved = records(&journal(cold_dir.path(), "chat", &id));
     assert_eq!(spans(&saved).len(), 1);
     assert_eq!(summaries(&saved), [format!("request:{summary_ref}")]);
-    assert_eq!(saved[&format!("attempt:{summary_ref}:1")]["status"], "succeeded");
+    assert_eq!(
+        saved[&format!("attempt:{summary_ref}:1")]["status"],
+        "succeeded"
+    );
     assert_eq!(
         saved[&format!("compaction:{source}")]["replacement"],
         span["replacement"]
@@ -625,7 +655,12 @@ async fn spent_summary_attempts_settle_the_input_as_budget() {
             Ok(text("done")),
         ])
     });
-    let owner = server(directory.path(), vec![chat(None)], protocol.clone(), allow());
+    let owner = server(
+        directory.path(),
+        vec![chat(None)],
+        protocol.clone(),
+        allow(),
+    );
     let session = open(&owner, "chat", &id).await;
     heavy_history(&session, &protocol).await;
     tokio::time::timeout(WAIT, latch.started.wait())
@@ -655,10 +690,20 @@ async fn spent_summary_attempts_settle_the_input_as_budget() {
     // 两次 attempt 用尽:不再发起第 3 次,也不采用任何候选。
     assert_eq!(restored_protocol.requests().len(), 1);
     let saved = records(&journal(cold_dir.path(), "chat", &id));
-    assert_eq!(saved[&format!("attempt:{summary_ref}:1")]["error"]["code"], "stop-unknown");
-    assert_eq!(saved[&format!("attempt:{summary_ref}:2")]["error"]["code"], "transport");
+    assert_eq!(
+        saved[&format!("attempt:{summary_ref}:1")]["error"]["code"],
+        "stop-unknown"
+    );
+    assert_eq!(
+        saved[&format!("attempt:{summary_ref}:2")]["error"]["code"],
+        "transport"
+    );
     assert!(!saved.contains_key(&format!("attempt:{summary_ref}:3")));
-    assert!(saved[&format!("compaction:{source}")].get("replacement").is_none());
+    assert!(
+        saved[&format!("compaction:{source}")]
+            .get("replacement")
+            .is_none()
+    );
     assert_eq!(summaries(&saved), [format!("request:{summary_ref}")]);
     owner.close().await;
     cold.close().await;
@@ -716,18 +761,21 @@ async fn reached_deadline_keeps_its_settlement_without_sampling() {
     assert!(restored.recover().unwrap());
     let saved = records(&journal(cold_dir.path(), "chat", &id));
     let turn = &saved[&format!("turn:{}", saved["input:r2"]["turnId"].as_str().unwrap())];
-    assert_eq!((turn["status"].as_str(), turn["code"].as_str()), (Some("failed"), Some("deadline")));
+    assert_eq!(
+        (turn["status"].as_str(), turn["code"].as_str()),
+        (Some("failed"), Some("deadline"))
+    );
     assert!(restored_protocol.requests().is_empty());
     // 已提交事实不被改写:第 1 次 attempt 保持 pending,没有第 2 次。
-    assert_eq!(saved[&format!("attempt:{summary_ref}:1")]["status"], "pending");
+    assert_eq!(
+        saved[&format!("attempt:{summary_ref}:1")]["status"],
+        "pending"
+    );
     assert!(!saved.contains_key(&format!("attempt:{summary_ref}:2")));
     assert!(
-        saved[&format!(
-            "compaction:{}",
-            span["source"].as_str().unwrap()
-        )]
-        .get("replacement")
-        .is_none()
+        saved[&format!("compaction:{}", span["source"].as_str().unwrap())]
+            .get("replacement")
+            .is_none()
     );
     owner.close().await;
     cold.close().await;
@@ -792,7 +840,12 @@ async fn recovery_spends_no_second_logical_model_call() {
             Ok(text("done")),
         ])
     });
-    let owner = server(directory.path(), vec![chat(None)], protocol.clone(), allow());
+    let owner = server(
+        directory.path(),
+        vec![chat(None)],
+        protocol.clone(),
+        allow(),
+    );
     let session = open(&owner, "chat", &id).await;
     heavy_history(&session, &protocol).await;
     tokio::time::timeout(WAIT, latch.started.wait())
@@ -824,7 +877,11 @@ async fn recovery_spends_no_second_logical_model_call() {
     // 摘要重发沿用原请求、替换请求带 replaces:都不是新的逻辑模型调用。
     assert_eq!(restored_protocol.requests().len(), 1);
     let saved = records(&journal(cold_dir.path(), "chat", &id));
-    assert!(saved[&format!("compaction:{source}")].get("replacement").is_some());
+    assert!(
+        saved[&format!("compaction:{source}")]
+            .get("replacement")
+            .is_some()
+    );
     assert_eq!(logical_model_calls(&saved, "r2"), before);
     // 恢复没有冻结新的 answer 请求:同一个源请求加一个 replaces 替换。
     let answers: Vec<&String> = saved
@@ -879,7 +936,10 @@ async fn investigation_summary_resumes_before_the_checkpoint_drives() {
     let source = span["source"].as_str().unwrap().to_owned();
     let summary_ref = span["summary"].as_str().unwrap().to_owned();
     assert!(span.get("replacement").is_none());
-    assert_eq!(frozen[&format!("attempt:{summary_ref}:1")]["status"], "pending");
+    assert_eq!(
+        frozen[&format!("attempt:{summary_ref}:1")]["status"],
+        "pending"
+    );
     freeze(directory.path(), "flow", &id, cold_dir.path());
     owner.close().await;
 
@@ -904,7 +964,10 @@ async fn investigation_summary_resumes_before_the_checkpoint_drives() {
     // 续做先发同一 summary 请求的第 2 次 attempt,再让检查点重驱动。
     assert_eq!(restored_protocol.requests().len(), 2);
     let saved = records(&journal(cold_dir.path(), "flow", &id));
-    assert_eq!(saved[&format!("attempt:{summary_ref}:1")]["status"], "failed");
+    assert_eq!(
+        saved[&format!("attempt:{summary_ref}:1")]["status"],
+        "failed"
+    );
     assert_eq!(
         saved[&format!("attempt:{summary_ref}:2")]["status"],
         "succeeded"
@@ -931,7 +994,12 @@ async fn refused_resume_writes_nothing_and_keeps_the_interruption() {
             Ok(text("done")),
         ])
     });
-    let owner = server(directory.path(), vec![chat(None)], protocol.clone(), allow());
+    let owner = server(
+        directory.path(),
+        vec![chat(None)],
+        protocol.clone(),
+        allow(),
+    );
     let session = open(&owner, "chat", &id).await;
     heavy_history(&session, &protocol).await;
     tokio::time::timeout(WAIT, latch.started.wait())
