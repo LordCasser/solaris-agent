@@ -4,6 +4,7 @@ import type { InteractiveChannel } from '../../../definitions/interactiveChannel
 import { ServiceError } from '../../../errors/serviceError.js';
 import type { ModelResult, ModelTool, ProviderProtocol } from '../../../llm/types.js';
 import { buildInteractiveMessages, guardPrefix } from '../../context/messages.js';
+import { isJsonObject } from '../../../util/json.js';
 import type { Change } from '../../../storage/journal.js';
 import { compactBeforeDispatch, followCompaction } from '../compaction.js';
 import type { ContextHistory, FrozenAnswer } from '../compaction.js';
@@ -71,6 +72,18 @@ type Round = {
   recoverOverflow(): FrozenAnswer | null | Promise<FrozenAnswer | null>;
 };
 
+/** Turn or call records from one History snapshot, keyed by their own id. */
+function factTable(records: ReadonlyMap<string, unknown>, prefix: 'turn:' | 'call:', field: 'turnId' | 'callRef'): ReadonlyMap<string, unknown> {
+  const found = new Map<string, unknown>();
+  for (const [key, value] of records) {
+    if (!key.startsWith(prefix) || !isJsonObject(value)) continue;
+    const id = value[field];
+    if (typeof id !== 'string' || id === '' || key !== `${prefix}${id}`) continue;
+    found.set(id, value);
+  }
+  return found;
+}
+
 /** Freeze one fixed History projection, compacting before its bounded dispatch.
 
     Every round of a turn is the main answer of its admitted input, sampled in
@@ -85,7 +98,11 @@ function freeze(context: TurnContext, signal: AbortSignal, tools: readonly Model
   // turn's, and this one keeps the model, budget, tools and prefix it fixed.
   const selected = applySelection(context.selection.host, {
     record: context.selection.record, selector: 'main', source: context.channel, entry: context.model,
-    messages: buildInteractiveMessages(history.messages), prefix: guardPrefix,
+    messages: buildInteractiveMessages(
+      history.messages,
+      factTable(history.records, 'turn:', 'turnId'),
+      factTable(history.records, 'call:', 'callRef'),
+    ), prefix: guardPrefix,
     specs: tools.length > 0 ? tools : undefined, ordinary: context.channel.tools,
   });
   const frozen = buildRequest(selected.source, selected.entry, selected.messages, attribution, selected.specs);

@@ -4,6 +4,7 @@ node:test 测试目录。策略:每特性一个最小测试文件(F1 → generat
 
 ## 文件
 
+- `stop-explanation.test.ts` — 取消收尾后的下一 turn 在模型消息间隙投影一条停止说明(turnId、停止 code、按已提交调用 `error.code` 计的停止回执数,JSON details 与纯文本同一口径)。正常/失败/运行中/回执未配齐不插入,不采用候选回答或 discarded 输入,说明不进公开历史;冷重开后同一说明仍在原对话的下一次请求里。
 - `output-stream-limits.test.ts` — 默认 Chat Completions 的语义正文与传输流各自有界(基准 `python/tests/test_output_stream_limits.py`)12 项:根公式的两套上限与 1–8 MiB/4–64 MiB 夹取,`streamByteLimit` 只覆盖传输上限;真实 HTTP SSE 下逐帧 2.5MB/正文 20KB 正常完成、语义超限 `model-output-too-large`、传输超限 `model-stream-too-large`、单帧 1 MiB、UTF-8 计量、推理与工具参数共用语义额度、按 wire 名选模型,两种超限的 usage 都留在失败 attempt 上;300,000 字节正文与正好 1 MiB 正文保持通过。
 
 - `blocked-resume.test.ts` — D5 blocked 检查点显式续行 7 项(基准 python/tests/test_blocked_resume.py):generation 放行后重发同一 requestRef 且 attempt 序号递增、interactive 续原 turn 不泵队列、workflow 从原检查点续行、loop 续活动轮或调度级阻塞保持不动、拒绝保持 blocked 且日志与额度不变、已到期 blocked 先落 deadline、冷重开同 generation 续行。

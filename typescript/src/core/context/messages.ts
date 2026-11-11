@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ContentBlock, ModelMessage } from '../../llm/types.js';
-import { clone } from '../../util/json.js';
+import { clone, isJsonObject } from '../../util/json.js';
 
 const FOUNDATION = join(import.meta.dirname, '..', 'prompts', 'foundation');
 
@@ -49,7 +49,12 @@ export type HistoryMessage = {
   createdAt?: string;
   toolCalls?: { callRef: string; id: string; name: string; arguments: string }[];
   callRef?: string;
+  callId?: string;
+  isError?: boolean;
 };
+
+/** Persisted turn or call facts keyed by their own id. Absent means no stop note. */
+export type FactTable = ReadonlyMap<string, unknown>;
 
 /** Preserve referenced assistants' source identity; receipts use provider ids. */
 function historyMessage(message: HistoryMessage, providerIds: ReadonlyMap<string, string>): ModelMessage {
@@ -81,8 +86,16 @@ function historyMessage(message: HistoryMessage, providerIds: ReadonlyMap<string
  * complete original JSON identity and blocks in independent logical messages.
  * Assistant tool-call messages and their paired receipts keep the provider's
  * own call identity so the wire pairing holds.
+ *
+ * When `turns` says the turn immediately before the latest one is cancelled
+ * and every tool call of that turn already has a receipt, one system note is
+ * inserted in that gap. The note is not stored and is not an assistant
+ * answer: its text is only that turn id, the stop code, and how many paired
+ * calls carry that code on their committed error with an isError receipt.
+ * The receipt body is not read, so a JSON details receipt counts the same as
+ * the plain sentence. Omitting `turns` keeps the projection unchanged.
  */
-export function buildInteractiveMessages(history: readonly HistoryMessage[]): ModelMessage[] {
+export function buildInteractiveMessages(history: readonly HistoryMessage[], turns?: FactTable, calls?: FactTable): ModelMessage[] {
   const providerIds = new Map<string, string>();
   const messages: ModelMessage[] = [];
   for (const message of history) {
@@ -91,5 +104,89 @@ export function buildInteractiveMessages(history: readonly HistoryMessage[]): Mo
     }
     messages.push(historyMessage(message, providerIds));
   }
+  const note = adjacentStopNote(history, turns, calls);
+  if (note === undefined) return messages;
+  const current = turnIds(history).at(-1);
+  const index = current === undefined ? -1 : history.findIndex(message => message.turnId === current);
+  if (index < 0) return messages;
+  messages.splice(index, 0, note);
   return messages;
+}
+
+/** Turn ids in first-seen order, ignoring the unscoped prefix. */
+function turnIds(history: readonly HistoryMessage[]): string[] {
+  const found: string[] = [];
+  for (const message of history) {
+    const turnId = message.turnId;
+    if (typeof turnId === 'string' && turnId !== '' && found.at(-1) !== turnId) found.push(turnId);
+  }
+  return found;
+}
+
+/** The stop note for the cancelled turn directly before the latest one. */
+function adjacentStopNote(history: readonly HistoryMessage[], turns: FactTable | undefined, calls: FactTable | undefined): ModelMessage | undefined {
+  if (turns === undefined) return undefined;
+  const ids = turnIds(history);
+  if (ids.length < 2) return undefined;
+  const previous = ids.at(-2);
+  if (previous === undefined) return undefined;
+  const record = objectOf(turns.get(previous));
+  if (record === undefined || record.status !== 'cancelled' || record.turnId !== previous || !callsPaired(history, previous)) return undefined;
+  const named = record.code;
+  const code = typeof named === 'string' && named !== '' ? named : 'cancelled';
+  const count = stopReceipts(history, previous, code, calls);
+  return { role: 'system', content: `停止说明 turnId=${previous} code=${code} stopReceipts=${count}` };
+}
+
+/** Whether every assistant call of this turn already has a tool message. */
+function callsPaired(history: readonly HistoryMessage[], turnId: string): boolean {
+  const receipts = new Set<string>();
+  const calls: string[] = [];
+  for (const message of history) {
+    if (!isJsonObject(message) || message.turnId !== turnId) continue;
+    if (message.role === 'tool') {
+      const ref = firstText(message, ['callRef', 'callId']);
+      if (ref !== undefined) receipts.add(ref);
+    } else if (message.role === 'assistant' && Array.isArray(message.toolCalls)) {
+      for (const call of message.toolCalls) {
+        if (!isJsonObject(call)) continue;
+        const ref = firstText(call, ['callRef', 'id']);
+        if (ref !== undefined) calls.push(ref);
+      }
+    }
+  }
+  return calls.every(ref => receipts.has(ref));
+}
+
+/** The first present string identity of one call or receipt. */
+function firstText(record: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string' && value !== '') return value;
+  }
+  return undefined;
+}
+
+/** Paired calls whose committed error code is this stop, not the body text.
+
+    A receipt counts only when its tool message is `isError` and that call's
+    `error.code` equals the turn's stop code. JSON details and the plain
+    sentence are the same fact; a body that merely mentions the code is not.
+ */
+function stopReceipts(history: readonly HistoryMessage[], turnId: string, code: string, calls: FactTable | undefined): number {
+  if (calls === undefined) return 0;
+  const counted = new Set<string>();
+  for (const message of history) {
+    if (message.turnId !== turnId || message.role !== 'tool' || message.isError !== true) continue;
+    const ref = message.callRef;
+    if (typeof ref !== 'string' || ref === '' || counted.has(ref)) continue;
+    const error = objectOf(objectOf(calls.get(ref))?.error);
+    if (error?.code === code) counted.add(ref);
+  }
+  return counted.size;
+}
+
+/** A JSON object, or nothing when the persisted value has another shape. */
+function objectOf(value: unknown): Record<string, unknown> | undefined {
+  return isJsonObject(value) ? value : undefined;
 }
