@@ -105,9 +105,80 @@ def _invalid_stream() -> ModelError:
     return ModelError("invalid-stream")
 
 
-def _append_tool_deltas(delta: Any, calls: dict[int, dict[str, str]]) -> None:
+_MIB = 1024 * 1024
+_SEMANTIC_FLOOR = _MIB
+_SEMANTIC_CAP = 8 * _MIB
+_TRANSPORT_FLOOR = 4 * _MIB
+_TRANSPORT_CAP = 64 * _MIB
+# One SSE frame stays small even when the whole stream is allowed to grow.
+_FRAME_LIMIT = _MIB
+
+
+def _declared_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _model_for(provider: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The model entry whose wire name is the one this request sends."""
+    wire = payload.get("model")
+    models = provider.get("models")
+    if not isinstance(models, list):
+        return None
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        name = model.get("wireModelId")
+        if not isinstance(name, str) or not name:
+            name = model.get("id")
+        if name == wire:
+            return model
+    return None
+
+
+def _stream_limits(provider: dict[str, Any], payload: dict[str, Any]) -> tuple[int, int]:
+    """Semantic ceiling and transport ceiling for one request.
+
+    Semantic bytes are ``min(maxOutputTokens, contextTokens) * 4``, clamped
+    to 1–8 MiB, from the model entry the wire name selects. Transport bytes
+    are ``max(4 MiB, semantic * 8)``, clamped to 64 MiB, unless that entry
+    declares ``streamByteLimit`` — which replaces only the transport ceiling.
+    A request with no matching entry falls back to the payload output cap,
+    then to the floors, so a direct call still has both bounds.
+    """
+    model = _model_for(provider, payload) or {}
+    max_output = model.get("maxOutputTokens")
+    if not _declared_int(max_output):
+        max_output = payload.get("maxOutputTokens")
+    context = model.get("contextTokens")
+    if _declared_int(max_output) and _declared_int(context):
+        tokens = min(max_output, context)
+    elif _declared_int(max_output):
+        tokens = max_output
+    elif _declared_int(context):
+        tokens = context
+    else:
+        tokens = 0
+    semantic = min(_SEMANTIC_CAP, max(_SEMANTIC_FLOOR, tokens * 4))
+    override = model.get("streamByteLimit")
+    if _declared_int(override):
+        transport = override
+    else:
+        transport = min(_TRANSPORT_CAP, max(_TRANSPORT_FLOOR, semantic * 8))
+    return semantic, transport
+
+
+def _add_semantic(total: int, value: str, limit: int) -> int:
+    """Count UTF-8 bytes of text that will enter the response, or refuse it."""
+    total += len(value.encode("utf-8"))
+    if total > limit:
+        raise ModelError("model-output-too-large")
+    return total
+
+
+def _append_tool_deltas(delta: Any, calls: dict[int, dict[str, str]]) -> list[str]:
     if not isinstance(delta, list):
         raise _invalid_stream()
+    arguments: list[str] = []
     for item in delta:
         if not isinstance(item, dict):
             raise _invalid_stream()
@@ -132,7 +203,10 @@ def _append_tool_deltas(delta: Any, calls: dict[int, dict[str, str]]) -> None:
                 if key in function:
                     if not isinstance(function[key], str):
                         raise _invalid_stream()
+                    if key == "arguments":
+                        arguments.append(function[key])
                     call[key] += function[key]
+    return arguments
 
 
 def _complete_tool_calls(calls: dict[int, dict[str, str]]) -> list[dict[str, str]]:
@@ -199,7 +273,11 @@ class ChatCompletions:
 
                 decoder = codecs.getincrementaldecoder("utf-8")("strict")
                 buffer = ""
+                buffer_bytes = 0
+                # Raw stream bytes and decoded response text are separate ceilings.
                 total = 0
+                semantic = 0
+                semantic_limit, stream_limit = _stream_limits(provider, payload)
                 text = ""
                 blocks = []
                 finish = None
@@ -212,17 +290,27 @@ class ChatCompletions:
 
                 async for chunk in response.content.iter_chunked(8192):
                     total += len(chunk)
-                    if total > 512 * 1024:
-                        raise ModelError("model-output-too-large")
+                    if total > stream_limit:
+                        raise ModelError("model-stream-too-large")
                     try:
-                        buffer += decoder.decode(chunk, final=False)
+                        decoded = decoder.decode(chunk, final=False)
                     except UnicodeDecodeError:
                         raise ModelError("transport", True) from None
+                    buffer += decoded
+                    buffer_bytes += len(decoded.encode("utf-8"))
                     while True:
                         match = re.search(r"\r?\n\r?\n", buffer)
                         if match is None:
+                            if buffer_bytes > _FRAME_LIMIT:
+                                raise ModelError("model-stream-too-large")
                             break
-                        frame, buffer = buffer[:match.start()], buffer[match.end():]
+                        frame = buffer[:match.start()]
+                        separator = buffer[match.start():match.end()]
+                        buffer = buffer[match.end():]
+                        frame_bytes = len(frame.encode("utf-8"))
+                        buffer_bytes -= frame_bytes + len(separator.encode("utf-8"))
+                        if frame_bytes > _FRAME_LIMIT:
+                            raise ModelError("model-stream-too-large")
                         lines = [line[5:].removeprefix(" ") for line in re.split(r"\r?\n", frame) if line.startswith("data:")]
                         if not lines:
                             continue
@@ -261,7 +349,8 @@ class ChatCompletions:
                                 raise _invalid_stream()
                             delta = delta or {}
                             if "tool_calls" in delta:
-                                _append_tool_deltas(delta["tool_calls"], calls)
+                                for fragment in _append_tool_deltas(delta["tool_calls"], calls):
+                                    semantic = _add_semantic(semantic, fragment, semantic_limit)
                             if "function_call" in delta:
                                 if not isinstance(delta["function_call"], dict):
                                     raise _invalid_stream()
@@ -270,6 +359,7 @@ class ChatCompletions:
                             if content is not None:
                                 if not isinstance(content, str):
                                     raise _invalid_stream()
+                                semantic = _add_semantic(semantic, content, semantic_limit)
                                 text += content
                                 if content:
                                     block_index = len(blocks)-1 if blocks and blocks[-1]["type"] == "text" else len(blocks)
@@ -282,6 +372,7 @@ class ChatCompletions:
                             if reasoning is not None:
                                 if not isinstance(reasoning, str):
                                     raise _invalid_stream()
+                                semantic = _add_semantic(semantic, reasoning, semantic_limit)
                                 if reasoning:
                                     block_index = len(blocks)-1 if blocks and blocks[-1]["type"] == "reasoning" else len(blocks)
                                     if block_index == len(blocks):
@@ -295,9 +386,13 @@ class ChatCompletions:
                                     raise ModelError("unsupported-finish-reason")
                                 finish = "length" if reason == "length" else "stop" if reason == "stop" else "tools"
                 try:
-                    buffer += decoder.decode(b"", final=True)
+                    tail = decoder.decode(b"", final=True)
                 except UnicodeDecodeError:
                     raise ModelError("transport", True) from None
+                buffer += tail
+                buffer_bytes += len(tail.encode("utf-8"))
+                if buffer_bytes > _FRAME_LIMIT:
+                    raise ModelError("model-stream-too-large")
                 # The upstream parser only dispatches complete frames; any tail is incomplete.
                 if not done or not finish or buffer.strip():
                     raise ModelError("incomplete-stream", True)

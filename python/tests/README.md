@@ -15,6 +15,8 @@ P1 第二批回归测试(见 `test_p1b.py`,18 项,对应 F5/F6 review 九项):�
 
 **文件**
 
+- `test_output_stream_limits.py`:默认 Chat Completions 的语义正文与传输流各自有界。模型声明决定两套上限,`streamByteLimit` 只覆盖传输上限;超限分别是 `model-output-too-large` 与 `model-stream-too-large`,已观测 usage 留在失败 attempt 上。单帧 1 MiB 与声明校验一并覆盖。
+
 - `test_admission_configuration.py`:6 项,D3 接纳边界固定选择。新输入派发其选择,旧输入的后续轮与冷重开不跟随后来的 configure,rewind 继承截点显式层,清空和 rebind 只影响新输入,写入失败零部分落盘。
 
 - `test_mcp_tools.py`:16 项(close-contract-gaps A)——MCP 双路注册与重连刷新:mcp 2.3.0 官方内存 transport(`create_client_server_memory_streams`)+ 真实低层 `Server` runner 与真实 `ClientSession`,仅替换 `core/tool/mcp._stdio_transport` seam;装配前 `await source.connect()`,同步 `create_agent_server` 消费已列工具。覆盖转换规则(name 前缀/schema 0.1.0 子集拒绝超集并报字段/sources=`mcp:<命令>:<工具>`/replay=unsafe)、保留名与冲突拒绝、未连接源 invalid-channel 且零 session、连接失败 invalid-channel 且不留半连接、未装依赖时 connect 报 unsupported-capability 而本地装配不受影响;完整执行事实路径(prepared 授权/撤权 not-executed/证据与回执/MCP error→tool-failed/非 text→invalid-tool-result/本地工具并行全绿);refresh(源移除→面移除+tool-not-allowed、重加→面恢复、schema 变化跟随、断连失败旧面保持、未刷新调用按执行如实失败、未装依赖刷新失败旧面保持、未知源拒绝);已冻结请求沿轮首捕获面执行、刷新不静默改参、下一轮用新面。

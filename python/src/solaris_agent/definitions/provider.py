@@ -42,6 +42,10 @@ def _positive(value, code) -> None:
         raise ServiceError(code)
 
 
+# A declared stream ceiling replaces the formula and cannot lift the 64 MiB cap.
+_MAX_STREAM_BYTES = 64 * 1024 * 1024
+
+
 def _http_url(value) -> None:
     """Admit an `http`/`https` base URL that composes as declared.
 
@@ -88,11 +92,15 @@ def _models(models) -> None:
     if len(set(ids)) != len(ids):
         raise ServiceError("invalid-models")
     for model in models:
-        _keys(model, {"id", "wireModelId", "contextTokens", "maxOutputTokens"}, "invalid-model")
+        _keys(model, {"id", "wireModelId", "contextTokens", "maxOutputTokens", "streamByteLimit"}, "invalid-model")
         if "wireModelId" in model and (not isinstance(model["wireModelId"], str) or not model["wireModelId"]):
             raise ServiceError("invalid-model")
         _positive(model.get("contextTokens"), "invalid-model")
         _positive(model.get("maxOutputTokens"), "invalid-model")
+        if "streamByteLimit" in model:
+            _positive(model["streamByteLimit"], "invalid-model")
+            if model["streamByteLimit"] > _MAX_STREAM_BYTES:
+                raise ServiceError("invalid-model")
 
 
 def validate_provider(provider: dict) -> dict:

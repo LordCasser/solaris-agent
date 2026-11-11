@@ -558,6 +558,22 @@ response/context SHALL 在按 requestRef 定位前检查当前基础 session rea
 - **WHEN** 模型已返回合法响应，关联 Journal 尚未提交，正文文件写入失败、Journal 仍可用且没有优先的停止或到期
 - **THEN** 原 attempt 记录不可重试的 storage-failed，原输入或所属 child 以 storage-failed 失败，不将本地存储错误当作网络重试重新采样；Journal 追加本身失败或不明仍沿原存储故障边界停止，不能假确认
 
+### Requirement: 输出正文与传输流各自有界
+
+服务 SHALL 分别约束**语义输出量**与**传输流字节**,二者独立计量,不得用其中一个替代另一个。
+
+语义输出量 SHALL 按解码后的正文、推理与工具参数文本的 UTF-8 字节累计,尺度取自该请求所用模型声明的上下文与输出上限:语义上限为 `min(maxOutputTokens, contextTokens) × 4` bytes,下限 1 MiB、上限 8 MiB。超过语义上限时以 `model-output-too-large` 结束,不自动重试,保留已观测 usage。
+
+传输流字节 SHALL 按传输层实际读取的字节累计(含帧、JSON 封装、usage 与工具增量),上限为 `max(4 MiB, 语义上限 × 8)`,上限 64 MiB,并可由 provider 模型声明覆盖(`streamByteLimit`,只覆盖传输上限)。超过传输上限时以 `model-stream-too-large` 结束,不自动重试,保留已观测 usage。单帧仍受独立的小上限保护,不得因放宽整条流而上不封顶。
+
+#### Scenario: 逐帧网关的长输出
+- **WHEN** 模型声明 1M 上下文与 8192 输出上限,网关逐帧推送使传输字节达到语义输出的数十倍
+- **THEN** 只要语义正文与传输流分别在各自上限内,该轮正常完成;不因帧开销被判 `model-output-too-large`
+
+#### Scenario: 传输流被灌爆
+- **WHEN** 传输字节超过传输上限而语义正文仍在上限内
+- **THEN** 以 `model-stream-too-large` 结束并保留已观测 usage,不谎报为语义超限
+
 ### Requirement: 恢复扫描固定原对象身份
 
 recover SHALL 固定本次扫描的原session对象；扫描/加载与创建初始化、删除的生命周期顺序 SHALL 协调，授权及执行等待 SHALL 位于扫描边界外。原对象被删除后，本次恢复 SHALL 跳过它，不按原ID恢复同ID新对象，不越过新对象的close。新对象仍可由宿主新的显式resume正常恢复。
