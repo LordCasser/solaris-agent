@@ -587,7 +587,7 @@ rawArguments 序列化后超过 64 KiB 时,`core/tool/receipt.py` SHALL 把 assi
 
 > 来源:旧 native-runtime「Python 服务错误细节沿既有结果通路持久化」+ 新增的 code→status 表约束;改写(删除 HTTP 错误体、SSE `result.error` 与 `find_input` 投影)。
 
-`errors/service_error.py` SHALL 以 `ServiceError(code, status?, details?)` 表达公开失败:`status` 缺省取自 `util/codes.py` 的 `ERROR_STATUS`,未登记 code 回落 400;`details` SHALL 只接受 JSON object,否则立即 `TypeError`。授权回调三态 SHALL 固定映射:`True` 放行、`False` → `forbidden`/403、其他值 → `authorization-unavailable`/503;`execute` 的授权不明 SHALL 只把该 call 收束为 `not-executed` 并落 blocked 检查点,不判 turn 失败。模型协议失败 SHALL 使用 `errors/model_error.ModelError` 的分类,不与服务错误码混用。工具失败的 call `error` SHALL 为 `{code, message}`;委派系统工具的失败 MAY 追加 `details`,并同时出现在回执文本与 call 记录中。回执与投影 SHALL NOT 复制工具参数、结果原值或异常路径,`forbidden` 不得泄露目标存在性。
+`errors/service_error.py` SHALL 以 `ServiceError(code, status?, details?)` 表达公开失败:`status` 缺省取自 `util/codes.py` 的 `ERROR_STATUS`,未登记 code 回落 400;`details` SHALL 只接受 JSON object,否则立即 `TypeError`。授权回调三态 SHALL 固定映射:`True` 放行、`False` → `forbidden`/403、其他值 → `authorization-unavailable`/503;`execute` 的授权不明 SHALL 只把该 call 收束为 `not-executed` 并落 blocked 检查点,不判 turn 失败。模型协议失败 SHALL 使用 `errors/model_error.ModelError` 的分类,不与服务错误码混用。工具失败的 call `error` SHALL 为 `{code, message}`,message 为 `Tool error: {code}.`。SDK 可判定的失败 SHALL 在同一 call 记录追加非空 `details`:参数校验为 `{constraint:"arguments", field, expected}`,来源读取拒绝为 `material-read`(sourceTool/sourceCallRef),未声明目标为 `target`,代数为 `generation`(limit/actual),容量为 `capacity`(limit/actual),工具面外名字为 `conversation-tools`(tool/callRef)。有 details 的模型回执 SHALL 是 `{error:{code,message,details}}` JSON,无 details 的回执保持原句。回执与投影 SHALL NOT 复制工具参数、结果原值或异常路径,普通 `forbidden` 不附 details,也不得泄露目标存在性。
 
 #### Scenario: 错误码与细节形状
 - **WHEN** 抛出未在 `ERROR_STATUS` 登记的 code,或给 `details` 传入非 object
@@ -595,7 +595,7 @@ rawArguments 序列化后超过 64 KiB 时,`core/tool/receipt.py` SHALL 把 assi
 
 #### Scenario: 工具授权拒绝
 - **WHEN** 用户工具派发的授权返回 `False`,或 `ServiceError` 携带 `details` 由委派工具产生
-- **THEN** 前者回执 `forbidden` 且零外部调用;后者回执文本与 call 记录都带同一 `details`,都不含工具参数或结果原值
+- **THEN** 前者回执 `forbidden` 且零外部调用、无 details;后者与参数/来源/目标/容量类 SDK 拒绝一样,回执 JSON 与 call 记录带同一 `details`,都不含工具参数或结果原值
 
 ### Requirement: 持久时间戳为 ISO-8601 UTC,按解析比较
 

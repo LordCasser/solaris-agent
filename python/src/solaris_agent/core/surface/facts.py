@@ -61,6 +61,9 @@ def _fact(records, call, conversation, investigation_ref, active, force_refs) ->
     error = call.get("error")
     if error is not None:
         item["code"] = _error_code(error)
+        details = _error_details(error)
+        if details is not None:
+            item["details"] = details
     prepared = _prepared(call, force_refs)
     if prepared is not None:
         item["prepared"] = prepared
@@ -84,6 +87,22 @@ def _error_code(error) -> str:
     if not isinstance(code, str) or not code:
         raise snapshot.corrupt()
     return code
+
+
+def _error_details(error):
+    """Copy a saved diagnostic object; omit it when the call has none.
+
+    A present non-object is a damaged record. An empty object is not a
+    diagnostic and is left off the fact, matching a call that never stored one.
+    """
+    if not isinstance(error, dict) or "details" not in error:
+        return None
+    details = error.get("details")
+    if details is None or details == {}:
+        return None
+    if not isinstance(details, dict):
+        raise snapshot.corrupt()
+    return clone(details)
 
 
 def _status(records, call, conversation, active) -> str:

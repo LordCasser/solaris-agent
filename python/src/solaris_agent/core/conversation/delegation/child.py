@@ -259,15 +259,23 @@ def _existing(session, turn_id, prepared):
 
 def _allowed_target(session, carrier, name) -> tuple:
     """Resolve one target under the frozen bounds and session capacity."""
+    identifier = carrier.conversation["conversationId"]
     binding = session.delegation["targets"].get(name)
     if binding is None:
-        raise ServiceError("delegation-target-not-allowed")
-    if carrier.generation + 1 > session.delegation["maxGeneration"]:
-        raise ServiceError("delegation-generation-limit")
+        raise ServiceError("delegation-target-not-allowed", details={
+            "constraint": "target", "target": name, "conversationId": identifier})
+    limit = session.delegation["maxGeneration"]
+    actual = carrier.generation + 1
+    if actual > limit:
+        raise ServiceError("delegation-generation-limit", details={
+            "constraint": "generation", "limit": limit, "actual": actual,
+            "conversationId": identifier})
     active = sum(1 for item in session._children.values()
                  if item.conversation.get("status") == state.WORKING)
     if active >= session.delegation["maxChildren"]:
-        raise ServiceError("delegation-capacity")
+        raise ServiceError("delegation-capacity", details={
+            "constraint": "capacity", "limit": session.delegation["maxChildren"],
+            "actual": active, "conversationId": identifier})
     return binding
 
 

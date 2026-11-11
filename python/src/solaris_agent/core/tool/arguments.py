@@ -1,12 +1,14 @@
 """Tool argument preparation: the raw model string to a validated snapshot."""
 
 import json
+import re
 
 from ...errors import ServiceError
 from ...util.json_copy import clone
 
 # 0.1.0 校验子集:type/required/properties/items/enum;其余关键字接受但不生效。
 _SUPPORTED = "type, required, properties, items, enum"
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _type_ok(value, name) -> bool:
@@ -26,28 +28,54 @@ def _type_ok(value, name) -> bool:
     return value is None
 
 
-def validate(value, schema) -> None:
-    """Enforce the supported schema subset; unknown keywords are ignored."""
+def _join(field, key) -> str:
+    """One JSON-path step that does not echo the rejected value."""
+    if isinstance(key, str) and _IDENT.fullmatch(key):
+        return f"{field}.{key}"
+    return field + "[" + json.dumps(key, ensure_ascii=False) + "]"
+
+
+def _reject(field, expected) -> None:
+    """The first violated argument constraint, without the submitted value."""
+    raise ServiceError("invalid-arguments", details={
+        "constraint": "arguments", "field": field, "expected": expected}) from None
+
+
+def validate(value, schema, field="$") -> None:
+    """Enforce the supported schema subset; unknown keywords are ignored.
+
+    The first violated field stops the walk. `field` is a JSON path from
+    `$`; `expected` names the schema type or shape, never the bad value.
+    """
     expected = schema.get("type")
     if isinstance(expected, str) and not _type_ok(value, expected):
-        raise ServiceError("invalid-arguments")
+        _reject(field, expected)
     enum = schema.get("enum")
     if isinstance(enum, list) and value not in enum:
-        raise ServiceError("invalid-arguments")
+        _reject(field, "enum")
     if isinstance(value, dict):
         required = schema.get("required")
-        if isinstance(required, list) and any(key not in value for key in required):
-            raise ServiceError("invalid-arguments")
         properties = schema.get("properties")
+        if isinstance(required, list):
+            for key in required:
+                if key not in value:
+                    declared = None
+                    if isinstance(properties, dict):
+                        declared = properties.get(key)
+                    shape = None
+                    if isinstance(declared, dict):
+                        shape = declared.get("type")
+                    _reject(_join(field, key),
+                            shape if isinstance(shape, str) else "required")
         if isinstance(properties, dict):
             for key, item in value.items():
                 if key in properties and isinstance(properties[key], dict):
-                    validate(item, properties[key])
+                    validate(item, properties[key], _join(field, key))
     elif isinstance(value, list):
         items = schema.get("items")
         if isinstance(items, dict):
-            for item in value:
-                validate(item, items)
+            for index, item in enumerate(value):
+                validate(item, items, f"{field}[{index}]")
 
 
 def prepare(raw_arguments, parameters, parse=None):
@@ -61,7 +89,7 @@ def prepare(raw_arguments, parameters, parse=None):
     try:
         value = json.loads(raw_arguments)
     except (TypeError, ValueError):
-        raise ServiceError("invalid-arguments") from None
+        _reject("$", "json")
     try:
         validate(value, parameters)
         if parse is not None:
@@ -71,4 +99,4 @@ def prepare(raw_arguments, parameters, parse=None):
     except ServiceError:
         raise
     except Exception:
-        raise ServiceError("invalid-arguments") from None
+        _reject("$", "schema")

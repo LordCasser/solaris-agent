@@ -20,18 +20,41 @@ ARGUMENTS_INLINE_LIMIT = 64 * 1024
 ARGUMENTS_MAX_BYTES = 1024 * 1024
 
 
-def error_text(code) -> str:
-    """The bounded tool-message text for one error code."""
+def error_message(code) -> str:
+    """The stable sentence stored on a call that has no richer receipt."""
     return f"Tool error: {code}."
 
 
-def failure(code, message=None) -> dict:
-    """The persisted `error` object of one call: the code plus its message.
+def error_text(code, details=None) -> str:
+    """The model-visible tool text for one error.
 
-    `code` is the stable vocabulary a caller branches on; `message` is the
-    human-readable detail design-f5 carries alongside it.
+    Details stay out of `message`. A call that has them gives the model one
+    JSON object `{error:{code,message,details}}`; every other call keeps the
+    original sentence.
     """
-    failure = {"code": code, "message": message or error_text(code)}
+    message = error_message(code)
+    if not details:
+        return message
+    return json.dumps({"error": {"code": code, "message": message,
+                                 "details": details}},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+def failure(code, message=None, details=None) -> dict:
+    """The persisted `error` object of one call: code, message, optional details.
+
+    `code` is the stable vocabulary a caller branches on; `message` stays the
+    human-readable sentence. `details` is copied only when it is a non-empty
+    JSON object, so an absent diagnostic is not stored as `{}`.
+    """
+    failure = {"code": code, "message": message or error_message(code)}
+    if isinstance(details, dict) and details:
+        try:
+            failure["details"] = clone(details)
+        except (TypeError, ValueError):
+            # A diagnostic that is not JSON is not a public fact. Keep the
+            # code and message rather than failing the call a second time.
+            pass
     return failure
 
 
@@ -199,13 +222,16 @@ def close_undispatched(carrier, record, calls, outcomes) -> None:
         existing = carrier._calls[call["callRef"]]
         if existing["status"] != "running" or _receipted(carrier, call["callRef"]):
             continue
-        status, code, prepared = outcomes.get(
-            call["callRef"], ("not-executed", "authorization-unavailable", None))
-        value = {**existing, "status": status, "error": failure(code)}
+        status, code, prepared, details = outcomes.get(
+            call["callRef"],
+            ("not-executed", "authorization-unavailable", None, None))
+        value = {**existing, "status": status, "error": failure(code, details=details)}
         if prepared is not None:
             value["prepared"] = reference_prepared(prepared, directory)
         batch.append({"id": "call:" + call["callRef"], "value": value})
-        messages.append(tool_value(record["turnId"], call, error_text(code), True))
+        messages.append(tool_value(record["turnId"], call,
+                                   error_text(code, value["error"].get("details")),
+                                   True))
     if batch:
         append_messages(batch, carrier.conversation, messages)
         carrier.append(batch)

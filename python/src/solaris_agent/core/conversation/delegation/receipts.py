@@ -1,7 +1,5 @@
 """Receipt staging shared by the coordination tools and the wait resume."""
 
-import json
-
 from ...tool import dispatch, evidence, model_projection, receipt
 from ..main import append_messages
 
@@ -27,15 +25,11 @@ def succeed(carrier, record, call, prepared, value, staged=(), *, adopt=None) ->
 def fail(carrier, record, call, error) -> None:
     """Commit one failed coordination call; the conversation continues after it."""
     base = carrier._calls.get(call["callRef"]) or receipt.new_call(call, record)
-    failure = receipt.failure(error.code)
-    if error.details is not None:
-        failure["details"] = error.details
+    failure = receipt.failure(error.code, details=error.details)
     terminal = {**base, "status": "failed", "error": failure}
     batch = [{"id": "call:" + call["callRef"], "value": terminal}]
-    text = failure["message"]
-    if error.details is not None:
-        text += " " + json.dumps(error.details, ensure_ascii=False)
-    _pair(batch, carrier, record, call, text, True)
+    _pair(batch, carrier, record, call,
+          receipt.error_text(error.code, failure.get("details")), True)
     carrier.append(batch)
     carrier.apply_batch(batch)
 

@@ -48,26 +48,71 @@ def _over_stored_limit(value) -> bool:
     return len(evidence.serialize(value)) > receipt.ARGUMENTS_MAX_BYTES
 
 
-def _reject(carrier, record, call, code) -> None:
+def _saved_details(details):
+    """A non-empty JSON object, or None when this failure has no diagnostic."""
+    if not isinstance(details, dict) or not details:
+        return None
+    return details
+
+
+def _error_details(error):
+    """Details a caught service error already made public, if any."""
+    return _saved_details(getattr(error, "details", None))
+
+
+def _conversation_id(carrier):
+    """The carrier conversation id, when the record actually has one."""
+    conversation = getattr(carrier, "conversation", None)
+    if not isinstance(conversation, dict):
+        return None
+    identifier = conversation.get("conversationId")
+    return identifier if isinstance(identifier, str) and identifier else None
+
+
+def _conversation_tools(carrier, call) -> dict:
+    """Why this name is outside the frozen conversation tool face."""
+    details = {"constraint": "conversation-tools", "tool": call["name"],
+               "callRef": call["callRef"]}
+    identifier = _conversation_id(carrier)
+    if identifier is not None:
+        details["conversationId"] = identifier
+    return details
+
+
+def _material_read(carrier, producer) -> dict:
+    """A source-read refusal naming the producer, never its body."""
+    details = {"constraint": "material-read", "sourceTool": producer["name"],
+               "sourceCallRef": producer["callRef"]}
+    identifier = _conversation_id(carrier)
+    if identifier is not None:
+        details["conversationId"] = identifier
+    return details
+
+
+def _reject(carrier, record, call, code, details=None) -> None:
     """Commit one never-dispatched call as not-executed with its receipt."""
     base = carrier._calls.get(call["callRef"]) \
         or receipt.new_call(call, record, evidence.artifacts_dir(carrier))
-    terminal = {**base, "status": "not-executed", "error": receipt.failure(code)}
+    error = receipt.failure(code, details=details)
+    terminal = {**base, "status": "not-executed", "error": error}
     receipt.commit(carrier, terminal,
                    receipt.tool_value(record["turnId"], call,
-                                      receipt.error_text(code), True))
+                                      receipt.error_text(code, error.get("details")),
+                                      True))
 
 
-def _fail(carrier, record, call, code, evidence_record=None) -> None:
+def _fail(carrier, record, call, code, evidence_record=None, details=None) -> None:
     """Commit one processed call that produced no usable result."""
     base = carrier._calls.get(call["callRef"]) \
         or receipt.new_call(call, record, evidence.artifacts_dir(carrier))
-    terminal = {**base, "status": "failed", "error": receipt.failure(code)}
+    error = receipt.failure(code, details=details)
+    terminal = {**base, "status": "failed", "error": error}
     if evidence_record is not None:
         terminal["evidence"] = evidence_record
     receipt.commit(carrier, terminal,
                    receipt.tool_value(record["turnId"], call,
-                                      receipt.error_text(code), True))
+                                      receipt.error_text(code, error.get("details")),
+                                      True))
 
 
 def _settle(carrier, record, call, definition, value) -> None:
@@ -81,7 +126,7 @@ def _settle(carrier, record, call, definition, value) -> None:
         dispatch.check_execution(carrier)
         evidence_record = evidence.shape(value, directory)
     except ServiceError as error:
-        _fail(carrier, record, call, error.code)
+        _fail(carrier, record, call, error.code, details=_error_details(error))
         return
     try:
         content = model_projection.project(
@@ -89,7 +134,8 @@ def _settle(carrier, record, call, definition, value) -> None:
             qualify=getattr(carrier, "qualify", None))
         dispatch.check_execution(carrier)
     except ServiceError as error:
-        _fail(carrier, record, call, error.code, evidence_record)
+        _fail(carrier, record, call, error.code, evidence_record,
+              _error_details(error))
         return
     base = carrier._calls[call["callRef"]]
     terminal = {**base, "status": "succeeded", "evidence": evidence_record}
@@ -122,15 +168,19 @@ def _dispatch_allowed(carrier, record, call) -> bool:
 
 
 def _authorize_or_reject(carrier, record, call, action, sources, prepared,
-                         *, tool_name=None) -> bool:
-    """Authorize one prepared tool action; a denial keeps it not-executed."""
+                         *, tool_name=None, denial=None) -> bool:
+    """Authorize one prepared tool action; a denial keeps it not-executed.
+
+    `denial` is the public constraint for a decided refusal. An unknown
+    decision stays a bare authorization-unavailable and invents no details.
+    """
     try:
         dispatch.authorize(carrier, action,
                            {"name": call["name"] if tool_name is None else tool_name,
                             "arguments": prepared}, sources)
     except ServiceError as error:
         if error.code == "forbidden":
-            _reject(carrier, record, call, "forbidden")
+            _reject(carrier, record, call, "forbidden", denial)
             return False
         if error.code == "authorization-unavailable":
             _reject(carrier, record, call, "authorization-unavailable")
@@ -199,7 +249,7 @@ async def _run_user_call(carrier, record, call, definition) -> None:
         prepared = arguments.prepare(call["arguments"], definition.parameters,
                                      definition.parse)
     except ServiceError as error:
-        _fail(carrier, record, call, error.code)
+        _fail(carrier, record, call, error.code, details=_error_details(error))
         return
     dispatch.check_execution(carrier)
     if _over_stored_limit(prepared):
@@ -218,7 +268,7 @@ async def _run_user_call(carrier, record, call, definition) -> None:
             value = await dispatch.execute(
                 definition, context, qualify=getattr(carrier, "qualify", None))
     except ServiceError as error:
-        _fail(carrier, record, call, error.code)
+        _fail(carrier, record, call, error.code, details=_error_details(error))
         return
     except Exception:
         _fail(carrier, record, call, "tool-failed")
@@ -238,7 +288,7 @@ async def _run_read_artifact(carrier, record, call) -> None:
         prepared = arguments.prepare(call["arguments"],
                                      read_artifact.SPEC["parameters"])
     except ServiceError as error:
-        _fail(carrier, record, call, error.code)
+        _fail(carrier, record, call, error.code, details=_error_details(error))
         return
     dispatch.check_execution(carrier)
     if _over_stored_limit(prepared):
@@ -251,15 +301,18 @@ async def _run_read_artifact(carrier, record, call) -> None:
         _fail(carrier, record, call, "artifact-not-found")
         return
     sources = _session_of(carrier).sources_for(producer)
-    if not _authorize_or_reject(carrier, record, call, "read", sources, prepared):
+    source = _material_read(carrier, producer)
+    if not _authorize_or_reject(carrier, record, call, "read", sources, prepared,
+                                denial=source):
         return
     try:
         original_prepared = producer_prepared(carrier, producer)
     except ServiceError as error:
-        _fail(carrier, record, call, error.code)
+        _fail(carrier, record, call, error.code, details=_error_details(error))
         return
     if not _authorize_or_reject(carrier, record, call, "read", sources,
-                                original_prepared, tool_name=producer["name"]):
+                                original_prepared, tool_name=producer["name"],
+                                denial=source):
         return
     if not _dispatch_allowed(carrier, record, call):
         return
@@ -267,7 +320,7 @@ async def _run_read_artifact(carrier, record, call) -> None:
         with carrier.track_tool(call["callRef"]):
             value = await read_artifact.run(carrier, prepared, owned)
     except ServiceError as error:
-        _fail(carrier, record, call, error.code)
+        _fail(carrier, record, call, error.code, details=_error_details(error))
         return
     except Exception:
         _fail(carrier, record, call, "tool-failed")
@@ -294,7 +347,7 @@ async def _run_end(carrier, record, call, complete) -> bool:
         prepared = arguments.prepare(call["arguments"], carrier.end_parameters)
         output = end.output(prepared, _end_check(carrier, record))
     except ServiceError as error:
-        _fail(carrier, record, call, error.code)
+        _fail(carrier, record, call, error.code, details=_error_details(error))
         return True
     dispatch.check_execution(carrier)
     if _over_stored_limit(prepared):
@@ -318,9 +371,9 @@ async def _await_host_result(result, active):
     try:
         return ("succeeded", await result)
     except ServiceError as error:
-        return ("failed", error.code)
+        return ("failed", error.code, error.details)
     except Exception:
-        return ("failed", "tool-failed")
+        return ("failed", "tool-failed", None)
     finally:
         active.close()
 
@@ -364,22 +417,23 @@ def _group_plan(carrier, record, calls, face):
             return ready, outcomes, False, False
         ref = call["callRef"]
         if _oversized(call):
-            outcomes[ref] = ("not-executed", "tool-arguments-too-large", None)
+            outcomes[ref] = ("not-executed", "tool-arguments-too-large", None, None)
             continue
         definition = next((tool for tool in face
                            if tool.name == call["name"]), None)
         if definition is None:
-            outcomes[ref] = ("not-executed", "tool-not-allowed", None)
+            outcomes[ref] = ("not-executed", "tool-not-allowed", None,
+                             _conversation_tools(carrier, call))
             continue
         try:
             prepared = arguments.prepare(call["arguments"], definition.parameters,
                                          definition.parse)
         except ServiceError as error:
-            outcomes[ref] = ("failed", error.code, None)
+            outcomes[ref] = ("failed", error.code, None, _error_details(error))
             continue
         dispatch.check_execution(carrier)
         if _over_stored_limit(prepared):
-            outcomes[ref] = ("not-executed", "tool-arguments-too-large", None)
+            outcomes[ref] = ("not-executed", "tool-arguments-too-large", None, None)
             continue
         try:
             dispatch.authorize(carrier, "execute",
@@ -387,14 +441,14 @@ def _group_plan(carrier, record, calls, face):
                                definition.sources)
         except ServiceError as error:
             if error.code == "forbidden":
-                outcomes[ref] = ("not-executed", "forbidden", prepared)
+                outcomes[ref] = ("not-executed", "forbidden", prepared, None)
                 continue
             if error.code == "authorization-unavailable":
-                outcomes[ref] = ("not-executed", error.code, prepared)
+                outcomes[ref] = ("not-executed", error.code, prepared, None)
                 return ready, outcomes, True, True
             raise
         ready.append((call, definition, prepared))
-        outcomes[ref] = ("not-executed", "authorization-unavailable", prepared)
+        outcomes[ref] = ("not-executed", "authorization-unavailable", prepared, None)
     return ready, outcomes, False, True
 
 
@@ -445,9 +499,9 @@ async def _run_parallel_group(carrier, record, calls, remainder, face) -> bool:
                     else:
                         results[call["callRef"]] = ("succeeded", value)
                 except ServiceError as error:
-                    results[call["callRef"]] = ("failed", error.code)
+                    results[call["callRef"]] = ("failed", error.code, error.details)
                 except Exception:
-                    results[call["callRef"]] = ("failed", "tool-failed")
+                    results[call["callRef"]] = ("failed", "tool-failed", None)
         if waiting:
             deadline = _parallel_deadline(carrier, record)
             timeout = None if deadline is None else max(0.0, seconds_until(deadline))
@@ -465,7 +519,7 @@ async def _run_parallel_group(carrier, record, calls, remainder, face) -> bool:
                 continue
             result = waiting[ref].result() if ref in waiting else results[ref]
             if result[0] == "failed":
-                _fail(carrier, record, call, result[1])
+                _fail(carrier, record, call, result[1], details=_saved_details(result[2]))
             else:
                 _settle(carrier, record, call, by_ref[ref][0], result[1])
         return True
@@ -578,7 +632,8 @@ async def run_batch(carrier, record, calls, complete, *, response=None,
         definition = next((tool for tool in face
                            if tool.name == call["name"]), None)
         if definition is None:
-            _reject(carrier, record, call, "tool-not-allowed")
+            _reject(carrier, record, call, "tool-not-allowed",
+                    _conversation_tools(carrier, call))
             continue
         await _run_user_call(carrier, record, call, definition)
     return True

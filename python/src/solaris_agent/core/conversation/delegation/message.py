@@ -76,13 +76,24 @@ def closed_history(entry) -> list:
 
 
 def require_material_read(carrier) -> None:
-    """Delivered material keeps its read authorization at delivery time."""
+    """Delivered material keeps its read authorization at delivery time.
+
+    A decided refusal stays on this coordination call as conversation-forbidden
+    plus a material-read constraint. This check has no source call, so it does
+    not name one; an unknown decision still propagates unchanged.
+    """
     try:
         carrier.check("read")
     except ServiceError as error:
         if error.code == "authorization-unavailable":
             raise
-        raise ServiceError("conversation-forbidden") from None
+        details = {"constraint": "material-read"}
+        conversation = getattr(carrier, "conversation", None)
+        if isinstance(conversation, dict):
+            identifier = conversation.get("conversationId")
+            if isinstance(identifier, str) and identifier:
+                details["conversationId"] = identifier
+        raise ServiceError("conversation-forbidden", details=details) from None
 
 
 async def run(session, carrier, record, call, prepared, staged) -> dict:
