@@ -16,7 +16,15 @@ const PROVIDER_KEYS: [&str; 6] = [
     "outputLimitField",
 ];
 const AUTH_KEYS: [&str; 2] = ["scheme", "credentialRef"];
-const MODEL_KEYS: [&str; 4] = ["id", "wireModelId", "contextTokens", "maxOutputTokens"];
+const MODEL_KEYS: [&str; 5] = [
+    "id",
+    "wireModelId",
+    "contextTokens",
+    "maxOutputTokens",
+    "streamByteLimit",
+];
+/// `streamByteLimit` 只替换传输上限,不得超过合同里的 64 MiB。
+const MAX_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 const SCHEMES: [&str; 2] = ["bearer", "x-api-key"];
 const LIMIT_FIELDS: [&str; 2] = ["max_tokens", "max_completion_tokens"];
 /// JSON 安全整数上界;限额与期限共用。
@@ -94,6 +102,12 @@ fn validate_models(models: &Value) -> Result<()> {
         }
         positive(&entry["contextTokens"], "invalid-model")?;
         positive(&entry["maxOutputTokens"], "invalid-model")?;
+        if let Some(limit) = entry.get("streamByteLimit") {
+            positive(limit, "invalid-model")?;
+            if safe_integer(limit).is_none_or(|value| value > MAX_STREAM_BYTES) {
+                return Err(Error::new("invalid-model", 400));
+            }
+        }
     }
     Ok(())
 }

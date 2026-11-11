@@ -1,7 +1,7 @@
 //! Chat Completions wire 实现:请求翻译、输入估算与 SSE 流解码。
 //!
-//! 原样搬自 `rust_old/src/llm/chat_completions.rs`,仅改 crate 内的导入路径:
-//! 解析器是已验证代码,保留原风格,不在本轮重写。
+//! 帧格式沿用已验证的解析器。正文、推理与工具参数按 UTF-8 字节计入语义上限,
+//! 传输层读到的原始字节另计;单帧与未收齐残留另有 1 MiB 上限。
 
 use std::collections::BTreeMap;
 
@@ -20,13 +20,70 @@ use crate::{
     llm::{ModelStream, Protocol},
 };
 
-const MAX_PROTOCOL_RESPONSE_BYTES: usize = 512 * 1024;
+const MIB: u64 = 1024 * 1024;
+const SEMANTIC_FLOOR: u64 = MIB;
+const SEMANTIC_CAP: u64 = 8 * MIB;
+const TRANSPORT_FLOOR: u64 = 4 * MIB;
+const TRANSPORT_CAP: u64 = 64 * MIB;
+/// 单个 SSE 帧和未收齐的残留各自不超过 1 MiB,与整段传输上限无关。
+const FRAME_LIMIT: u64 = MIB;
+/// 传输计量按至多 8 KiB 分片累加,使已收齐的帧(含 usage)先于后续超限被解析。
+const STREAM_CHUNK: usize = 8192;
 
 #[derive(Default)]
 pub struct ChatCompletions;
 
 fn model_error(code: &str, retryable: bool) -> Error {
     Error::model(code, retryable)
+}
+
+fn declared_int(value: &Value) -> Option<u64> {
+    safe_integer(value).filter(|number| *number >= 1)
+}
+
+/// 请求发出的 wire 名对应的模型条目。`wireModelId` 非空时用它,否则用 `id`。
+fn model_for<'a>(provider: &'a Value, payload: &'a Value) -> Option<&'a Value> {
+    let wire = payload.get("model")?;
+    provider.get("models")?.as_array()?.iter().find(|model| {
+        let name = model
+            .get("wireModelId")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .or_else(|| model.get("id").and_then(Value::as_str));
+        name == wire.as_str()
+    })
+}
+
+/// 语义上限与传输上限。语义是 `min(maxOutputTokens, contextTokens) × 4`,
+/// 夹在 1–8 MiB;传输是 `max(4 MiB, 语义 × 8)`,封顶 64 MiB。
+/// `streamByteLimit` 只替换传输上限。没有匹配条目时退到 payload 的输出上限,再退到地板。
+fn stream_limits(provider: &Value, payload: &Value) -> (u64, u64) {
+    let model = model_for(provider, payload).unwrap_or(&Value::Null);
+    let max_output = model
+        .get("maxOutputTokens")
+        .and_then(declared_int)
+        .or_else(|| payload.get("maxOutputTokens").and_then(declared_int));
+    let context = model.get("contextTokens").and_then(declared_int);
+    let tokens = match (max_output, context) {
+        (Some(max_output), Some(context)) => max_output.min(context),
+        (Some(max_output), None) => max_output,
+        (None, Some(context)) => context,
+        (None, None) => 0,
+    };
+    let semantic = SEMANTIC_CAP.min(SEMANTIC_FLOOR.max(tokens.saturating_mul(4)));
+    let transport = model
+        .get("streamByteLimit")
+        .and_then(declared_int)
+        .unwrap_or_else(|| TRANSPORT_CAP.min(TRANSPORT_FLOOR.max(semantic.saturating_mul(8))));
+    (semantic, transport)
+}
+
+fn add_semantic(total: u64, value: &str, limit: u64) -> Result<u64> {
+    let total = total.saturating_add(value.len() as u64);
+    if total > limit {
+        return Err(model_error("model-output-too-large", false));
+    }
+    Ok(total)
 }
 
 fn wire_input(payload: &Value) -> Value {
@@ -114,6 +171,32 @@ mod tests {
             }]})
         );
     }
+
+    #[test]
+    fn ceilings_follow_the_declared_window_and_stream_byte_limit() {
+        let mib = 1024 * 1024u64;
+        let cases = [
+            (8192u64, 1_000_000u64, None, mib, 8 * mib),
+            (300_000, 1_000_000, None, 1_200_000, 9_600_000),
+            (3_000_000, 3_000_000, None, 8 * mib, 64 * mib),
+            (1, 1, None, mib, 8 * mib),
+            (300_000, 1_000_000, Some(5_000_000u64), 1_200_000, 5_000_000),
+            (8192, 1_000_000, Some(12 * mib), mib, 12 * mib),
+        ];
+        for (max_output, context, limit, semantic, transport) in cases {
+            let mut model = json!({"id":"text","maxOutputTokens":max_output,"contextTokens":context});
+            if let Some(limit) = limit {
+                model["streamByteLimit"] = json!(limit);
+            }
+            let provider = json!({"models":[model]});
+            let payload = json!({"model":"text","maxOutputTokens":max_output});
+            assert_eq!(
+                super::stream_limits(&provider, &payload),
+                (semantic, transport),
+                "maxOutput {max_output} context {context}"
+            );
+        }
+    }
 }
 
 fn normalized(raw: &Value) -> Result<Value> {
@@ -168,10 +251,11 @@ fn response_error(status: u16, code: Option<&str>) -> Error {
 fn append_tool_deltas(
     delta: &Value,
     calls: &mut BTreeMap<u64, (String, String, String)>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let items = delta
         .as_array()
         .ok_or_else(|| model_error("invalid-stream", false))?;
+    let mut arguments = Vec::new();
     for item in items {
         let index = item
             .get("index")
@@ -204,14 +288,15 @@ fn append_tool_deltas(
                 );
             }
             if let Some(args) = function.get("arguments") {
-                call.2.push_str(
-                    args.as_str()
-                        .ok_or_else(|| model_error("invalid-stream", false))?,
-                );
+                let text = args
+                    .as_str()
+                    .ok_or_else(|| model_error("invalid-stream", false))?;
+                arguments.push(text.to_owned());
+                call.2.push_str(text);
             }
         }
     }
-    Ok(())
+    Ok(arguments)
 }
 
 fn parse_frame(frame: &[u8]) -> Result<Vec<String>> {
@@ -317,9 +402,11 @@ impl Protocol for ChatCompletions {
             return Err(model_error("invalid-stream", false));
         }
         let mut bytes = response.bytes_stream();
+        let (semantic_limit, stream_limit) = stream_limits(provider, payload);
         let stream = try_stream! {
             let mut buffer = Vec::<u8>::new();
-            let mut total = 0usize;
+            let mut total = 0u64;
+            let mut semantic = 0u64;
             let mut text = String::new();
             let mut blocks = Vec::<Value>::new();
             let mut finish: Option<&'static str> = None;
@@ -329,9 +416,13 @@ impl Protocol for ChatCompletions {
             let mut final_usage: Option<(Value, Value)> = None;
             while let Some(chunk) = futures_util::StreamExt::next(&mut bytes).await {
                 let chunk = chunk.map_err(|_| model_error("transport", true))?;
-                total += chunk.len();
-                if total > MAX_PROTOCOL_RESPONSE_BYTES { Err(model_error("model-output-too-large", false))?; }
-                buffer.extend_from_slice(&chunk);
+                let mut offset = 0;
+                while offset < chunk.len() {
+                let end = (offset + STREAM_CHUNK).min(chunk.len());
+                total = total.saturating_add((end - offset) as u64);
+                if total > stream_limit { Err(model_error("model-stream-too-large", false))?; }
+                buffer.extend_from_slice(&chunk[offset..end]);
+                offset = end;
                 loop {
                     let end = (0..buffer.len()).find_map(|i| {
                         if buffer[i..].starts_with(b"\r\n\r\n") { Some((i, 4)) }
@@ -339,9 +430,17 @@ impl Protocol for ChatCompletions {
                         else if buffer[i..].starts_with(b"\n\n") { Some((i, 2)) }
                         else { None }
                     });
-                    let Some((index, width)) = end else { break; };
+                    let Some((index, width)) = end else {
+                        if buffer.len() as u64 > FRAME_LIMIT {
+                            Err(model_error("model-stream-too-large", false))?;
+                        }
+                        break;
+                    };
                     let frame = buffer.drain(..index).collect::<Vec<_>>();
                     buffer.drain(..width);
+                    if frame.len() as u64 > FRAME_LIMIT {
+                        Err(model_error("model-stream-too-large", false))?;
+                    }
                     let lines = parse_frame(&frame)?;
                     if lines.is_empty() { continue; }
                     let encoded = lines.join("\n");
@@ -359,13 +458,18 @@ impl Protocol for ChatCompletions {
                     for choice in choices {
                         if choice.get("index") != Some(&json!(0)) || finish.is_some() { Err(model_error("invalid-stream", false))?; }
                         let delta = choice.get("delta").unwrap_or(&Value::Null);
-                        if let Some(calls) = delta.get("tool_calls") { append_tool_deltas(calls, &mut tools)?; }
+                        if let Some(calls) = delta.get("tool_calls") {
+                            for fragment in append_tool_deltas(calls, &mut tools)? {
+                                semantic = add_semantic(semantic, &fragment, semantic_limit)?;
+                            }
+                        }
                         if let Some(legacy) = delta.get("function_call") {
                             if !legacy.is_object() { Err(model_error("invalid-stream", false))?; }
                             saw_legacy = true;
                         }
                         if let Some(content) = delta.get("content").filter(|v| !v.is_null()) {
                             let part = content.as_str().ok_or_else(|| model_error("invalid-stream", false))?;
+                            semantic = add_semantic(semantic, part, semantic_limit)?;
                             text.push_str(part);
                             if !part.is_empty() {
                                 let block_index = append_block(&mut blocks, "text", part);
@@ -374,6 +478,7 @@ impl Protocol for ChatCompletions {
                         }
                         if let Some(reasoning) = delta.get("reasoning_content").filter(|v| !v.is_null()) {
                             let part = reasoning.as_str().ok_or_else(|| model_error("invalid-stream", false))?;
+                            semantic = add_semantic(semantic, part, semantic_limit)?;
                             if !part.is_empty() {
                                 let block_index = append_block(&mut blocks, "reasoning", part);
                                 yield json!({"type":"delta","kind":"reasoning","blockIndex":block_index,"text":part});
@@ -387,6 +492,10 @@ impl Protocol for ChatCompletions {
                         }
                     }
                 }
+                }
+            }
+            if buffer.len() as u64 > FRAME_LIMIT {
+                Err(model_error("model-stream-too-large", false))?;
             }
             let trailing = std::str::from_utf8(&buffer).map_err(|_| model_error("transport", true))?;
             if !done || finish.is_none() || !trailing.trim().is_empty() { Err(model_error("incomplete-stream", true))?; }
@@ -425,5 +534,148 @@ fn append_block(blocks: &mut Vec<Value>, kind: &str, text: &str) -> usize {
         let index = blocks.len();
         blocks.push(json!({"type":kind,"text":text}));
         index
+    }
+}
+
+#[cfg(test)]
+mod protocol_limits {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    use futures_util::StreamExt;
+    use serde_json::{Value, json};
+
+    use super::ChatCompletions;
+    use crate::llm::Protocol;
+
+    fn serve(body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if started.elapsed() > Duration::from_secs(30) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            };
+            let mut socket = socket;
+            let _ = socket.set_nonblocking(false);
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = socket.set_write_timeout(Some(Duration::from_secs(10)));
+            let mut bytes = Vec::new();
+            loop {
+                let mut buffer = [0u8; 4096];
+                match socket.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+                }
+                if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(header.as_bytes());
+            let _ = socket.write_all(body.as_bytes());
+        });
+        base
+    }
+
+    fn request(base: &str, max_output: u64) -> Value {
+        json!({
+            "provider": {
+                "baseUrl": base,
+                "models": [{
+                    "id": "text",
+                    "contextTokens": 1_000_000,
+                    "maxOutputTokens": max_output
+                }]
+            },
+            "secret": "secret",
+            "payload": {"model": "text", "messages": [], "maxOutputTokens": max_output}
+        })
+    }
+
+    async fn finish(base: &str, max_output: u64) -> Result<Value, crate::errors::Error> {
+        let mut stream = ChatCompletions.stream(request(base, max_output)).await?;
+        let mut last = Err(crate::errors::Error::model("incomplete-stream", true));
+        while let Some(event) = stream.next().await {
+            last = event;
+        }
+        last
+    }
+
+    #[tokio::test]
+    async fn tool_arguments_share_the_semantic_budget_and_limits_are_not_retryable() {
+        let under = format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": 0,
+                        "id": "call-1",
+                        "function": {"name": "lookup", "arguments": "c".repeat(100)}
+                    }]},
+                    "finish_reason": "tool_calls"
+                }]
+            })
+        );
+        let base = serve(format!("{under}data: [DONE]\n\n"));
+        let event = finish(&base, 8192).await.expect("tool call result");
+        assert_eq!(event["toolCalls"][0]["arguments"], "c".repeat(100));
+
+        let piece = |text: &str| {
+            format!(
+                "data: {}\n\n",
+                json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]})
+            )
+        };
+        // 两帧都低于 1 MiB,合计越过语义地板,所以失败码来自语义而不是单帧。
+        let base = serve(format!("{}{}", piece(&"a".repeat(600_000)), piece(&"a".repeat(500_000))));
+        let error = finish(&base, 8192).await.expect_err("semantic overflow");
+        assert_eq!(error.code, "model-output-too-large");
+        assert!(!error.retryable);
+
+        let padded = format!(":{}\n\n", "x".repeat(1024));
+        let base = serve(format!(
+            "{padded}data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]})
+        ));
+        let request = json!({
+            "provider": {
+                "baseUrl": base,
+                "models": [{
+                    "id": "text",
+                    "contextTokens": 1_000_000,
+                    "maxOutputTokens": 8192,
+                    "streamByteLimit": 1024
+                }]
+            },
+            "secret": "secret",
+            "payload": {"model": "text", "messages": [], "maxOutputTokens": 8192}
+        });
+        let mut stream = ChatCompletions.stream(request).await.unwrap();
+        let mut error = None;
+        while let Some(event) = stream.next().await {
+            if let Err(found) = event {
+                error = Some(found);
+                break;
+            }
+        }
+        let error = error.expect("transport overflow");
+        assert_eq!(error.code, "model-stream-too-large");
+        assert!(!error.retryable);
     }
 }
