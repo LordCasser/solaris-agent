@@ -307,6 +307,8 @@ async def drive(session, carrier) -> None:
         return False
 
     async def handle(result):
+        if session.input_settled(record["requestId"]):
+            return _discard_late(session, carrier, record, result)
         if not result.get("toolCalls"):
             _remember_plain(carrier, result)
             return True
@@ -325,6 +327,24 @@ async def drive(session, carrier) -> None:
         if not await run_round(carrier, carrier.configuration, carrier.entry,
                                record, specs, handle, fail):
             return
+
+
+def _discard_late(session, carrier, record, result) -> bool:
+    """Record one batch that landed after its input settled, then close it.
+
+    The saved decision already won: nothing dispatches and no completion runs.
+    A batch that declared tool calls still enters the child history so those
+    calls pair with the cause that settled the input; a plain late text has no
+    completion action to keep, so it only closes what an earlier batch left
+    open. The child terminal, its candidate and its turn are never rewritten.
+    """
+    if result.get("toolCalls"):
+        tool_receipt.commit_assistant(carrier, carrier.turn_id,
+                                      tool_batch.adopted_calls(result))
+    tool_receipt.close_late_result(carrier, carrier.turn_id,
+                                   record["requestId"],
+                                   session.settled_code(record["requestId"]))
+    return False
 
 
 def _remember_plain(carrier, result) -> None:

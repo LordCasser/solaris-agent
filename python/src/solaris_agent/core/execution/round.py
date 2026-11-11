@@ -127,13 +127,27 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
             record["requestId"], request_ref,
             succeeded_attempt(result, started_at(attempt)))
         if not adopted:
-            if getattr(carrier, "session", carrier)._closing:
+            if session._closing:
                 raise asyncio.CancelledError
-            if getattr(carrier, "qualify", None) is not None:
+            # `record_attempt` refuses a result for two different reasons. A
+            # settled input (stop, terminal or close already saved) lost to
+            # its decision, and that late result continues to the carrier's
+            # late branch — which records what this batch declared, closes it
+            # with the settling cause, executes nothing and publishes no
+            # candidate. A running input only reaches this point when an
+            # invocation-bound carrier (investigation, delegated child) had
+            # its adoption refused, and the invalidation that refused it owns
+            # what happens next: that batch must reach no correction. A plain
+            # main turn has no such binding, so an unadopted result keeps the
+            # legacy shape — the turn still closes from it, without a guessed
+            # reference.
+            if not session.input_settled(record["requestId"]) \
+                    and getattr(carrier, "qualify", None) is not None:
                 return False
         handed_result = {key: value for key, value in result.items()
                          if key != "responseRef"}
         if adopted:
+            # Only an adopted round has a reference to hand over.
             handed_result["responseRef"] = request_ref
         return await handle(handed_result)
     except TimeoutError as error:
