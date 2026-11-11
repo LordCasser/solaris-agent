@@ -320,6 +320,46 @@ function ownedAnswer(request: unknown, requestId: string): request is FrozenRequ
   return isJsonObject(owner) && owner.submissionId === requestId;
 }
 
+/** The conversation one request answered in, as its owner names it. */
+function frozenConversation(request: FrozenRequest): string | undefined {
+  const owner: unknown = request.owner;
+  const key = isJsonObject(owner) ? owner.conversationKey : undefined;
+  return typeof key === 'string' && key !== '' ? key : undefined;
+}
+
+/** One adopted compaction a conversation still has to dispatch. */
+export type CompactionContinuation = {
+  /** The request the compaction replaces; its journal id is the span suffix. */
+  readonly source: string;
+  /** The adopted request that continues the original conversation and turn. */
+  readonly replacement: string;
+  readonly replacementRequest: FrozenRequest;
+};
+
+/** Adopted replacements one input still owes one conversation.
+
+    An adoption is not the input's answer: the replacement request is what
+    continues the original conversation and turn. The position stays open while
+    the replacement is still the latest answer of its own input, so a later
+    answer retires it exactly like an unfinished summary, and the caller decides
+    whether that conversation's carrier can still take it. */
+export function adoptedContinuations(records: ReadonlyMap<string, unknown>, requestId: string, conversationKey: string): CompactionContinuation[] {
+  const found: CompactionContinuation[] = [];
+  for (const span of checkedCompactions(records).values()) {
+    const replacementRef = span.replacement;
+    if (replacementRef === undefined) continue;
+    const source = records.get(`request:${span.source}`);
+    if (!ownedAnswer(source, requestId) || frozenConversation(source) !== conversationKey) continue;
+    const replacement = records.get(`request:${replacementRef}`);
+    if (!isJsonObject(replacement) || replacement.purpose !== 'answer' || replacement.replaces !== span.source) {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    if (superseded(records, replacementRef, requestId)) continue;
+    found.push({ source: span.source, replacement: replacementRef, replacementRequest: replacement as FrozenRequest });
+  }
+  return found;
+}
+
 /** Whether a later answer request for the same input replaced the source.
 
     Journal records keep first-insertion order, which is commit order, so the

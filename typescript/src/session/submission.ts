@@ -24,6 +24,8 @@ export class Submission {
   private work: Promise<void> | null = null;
   /** Whether `work` already finished, whatever its outcome; one flag per handle. */
   private done = false;
+  /** Whether the attached driving promise itself is still executing. */
+  private live = false;
 
   constructor(requestId: string) {
     this.requestId = requestId;
@@ -42,11 +44,26 @@ export class Submission {
   attach(work: Promise<void>): void {
     this.work = work;
     this.done = false;
-    void work.then(() => {
-      if (this.work === work) this.done = true;
-    }, () => {
-      if (this.work === work) this.done = true;
-    });
+    this.live = true;
+    void work.then(() => this.finishWork(work), () => this.finishWork(work));
+  }
+
+  /** Mark one driving promise finished; only the current one may do so. */
+  private finishWork(work: Promise<void>): void {
+    if (this.work !== work) return;
+    this.done = true;
+    this.live = false;
+  }
+
+  /** Report whether the attached driving promise is still executing.
+
+      Publishing a blocked checkpoint ends the wait that projection answers but
+      not the driver that raised it: a driver suspended in a wait for a
+      delegated child is still live. Resume reads this to tell that position
+      apart from one whose driver already stopped, which is what decides whether
+      re-arming the child suffices or a new drive is needed. */
+  running(): boolean {
+    return this.live;
   }
 
   /** Report whether driving work was already attached for this input. */

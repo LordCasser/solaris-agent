@@ -27,7 +27,7 @@ import type { WorkflowRecord } from '../records/checkpoint.js';
 import type { CallRecord } from '../core/tool/records.js';
 import { DelegationState } from '../core/conversation/delegation/state.js';
 import type { ConversationStatus, DelegationPort } from '../core/conversation/delegation/state.js';
-import { adoptChildren } from '../core/conversation/delegation/child.js';
+import { adoptChildren, continueChild, hasParkedChild, resumeParked } from '../core/conversation/delegation/child.js';
 import { notify } from '../core/conversation/delegation/waitGraph.js';
 import type { DelegationBinding } from '../definitions/delegation.js';
 import type { InteractiveChannel } from '../definitions/interactiveChannel.js';
@@ -38,6 +38,7 @@ import { resolveSecret } from './credential.js';
 import { frozenAnswerRef, runGeneration } from './generation.js';
 import { interruptedSummary, resumeInterruptedSummary } from './summaryResume.js';
 import type { SummarySubject } from './summaryResume.js';
+import { adoptedContinuations } from '../core/execution/compaction.js';
 import type { SummaryResume } from '../core/execution/compaction.js';
 import { admitToolBatch, commitModelRequest, failTree, toolCeiling } from '../core/execution/treeQuota.js';
 import type { TreeAdmission, TreeLedger } from '../core/execution/treeQuota.js';
@@ -550,6 +551,7 @@ export class Session {
       admitTools: (requestId, calls) => this.admitOwnedTools(requestId, calls),
       toolCeiling: requestId => this.ownedToolCeiling(requestId),
       failTree: (requestId, code) => this.failOwnedTree(requestId, code),
+      blockOwner: requestId => this.blockOwnedInput(requestId),
       outbound: request => skillOutbound(this, request),
     };
   }
@@ -1267,6 +1269,26 @@ export class Session {
     this.finishInput(submission, { ...record, status: 'blocked', code, blockedAt: now() });
   }
 
+  /** Hand one child's unavailable completion decision to its admitting input.
+
+      A child has no blocked checkpoint of its own, so the input that created it
+      owns the position: nothing is failed, no accepted message is discarded and
+      the child keeps its conversation, turn and pending message. An interactive
+      turn takes the checkpoint on the turn; every other kind writes it on the
+      input record. */
+  private blockOwnedInput(requestId: string): void {
+    const submission = this.submissions.get(requestId);
+    if (submission === undefined) throw new ServiceError('corrupt-session', 503);
+    const interactive = this.interactive;
+    if (interactive !== null) {
+      interactive.blockTurn(requestId, 'authorization-unavailable');
+      return;
+    }
+    const record = this.inputs.get(requestId);
+    if (record === undefined) throw new ServiceError('corrupt-session', 503);
+    this.blockInput(submission, record, 'authorization-unavailable');
+  }
+
   /** Persist one attempt record unless its input already settled.
 
       An attempt is registered as `pending` before dispatch and replaced by its
@@ -1675,10 +1697,50 @@ export class Session {
 
   /** The summary resume this call may start, if the position is still open. */
   private awaitingSummary(): { submission: Submission; subject: SummarySubject } | null {
-    const subject = interruptedSummary(this, this.awaitingRecovery());
+    const subject = interruptedSummary(this, this.awaitingRecovery()) ?? this.awaitingContinuation();
     if (subject === null) return null;
     const submission = this.submissions.get(subject.requestId);
     return submission === undefined ? null : { submission, subject };
+  }
+
+  /** The awaiting input whose crash adopted a child replacement it never sent.
+
+      Adoption is not the input's answer: the child's own turn still has to take
+      the replacement, so a crash between the two leaves the same open position
+      as an unfinished summary and must be continued before anything settles the
+      input. */
+  private awaitingContinuation(): SummarySubject | null {
+    const pending = this.awaitingRecovery();
+    if (pending === null || this.delegation === null) return null;
+    return this.hasAdoptedChildPosition(pending.requestId) ? pending : null;
+  }
+
+  /** Whether one input still owes a dispatch to an adopted child replacement. */
+  private hasAdoptedChildPosition(requestId: string): boolean {
+    const delegation = this.delegation;
+    if (delegation === null) return false;
+    for (const child of delegation.children.values()) {
+      if (child.record.requestId !== requestId || child.record.status !== 'working') continue;
+      if (adoptedContinuations(this.journal.records, requestId, child.record.key).length > 0) return true;
+    }
+    return false;
+  }
+
+  /** Dispatch every replacement one input's child conversations still owe.
+
+      The position names its own conversation, so the child whose round was
+      compacting drives the adopted request on that same conversation and turn
+      and settles through its ordinary terminal; the parent's wait then wakes
+      through the existing notification. */
+  private async continueAdoptedChildren(requestId: string): Promise<void> {
+    const delegation = this.delegation;
+    if (delegation === null) return;
+    for (const child of [...delegation.children.values()]) {
+      if (child.record.requestId !== requestId || child.record.status !== 'working') continue;
+      for (const position of adoptedContinuations(this.journal.records, requestId, child.record.key)) {
+        await continueChild(delegation, child.record.key, position);
+      }
+    }
   }
 
   /** Start the summary resume the awaiting input's own position owns.
@@ -1724,6 +1786,13 @@ export class Session {
       // memory and keeps the checkpoint, so this settlement writes nothing.
       if (this.closing) return;
       try {
+        // An adopted replacement is not the input's answer: the conversation
+        // whose round was compacting continues it on its own identity before
+        // the input's own settlement, exactly as the interrupted round would.
+        // A saved stop or a reached deadline keeps that settlement instead.
+        const current = this.inputs.get(pending.subject.requestId);
+        const concluded = current !== undefined && (this.stoppedTerminal(current) !== null || expired(current.deadlineAt));
+        if (verdict !== 'context-budget' && !concluded) await this.continueAdoptedChildren(pending.subject.requestId);
         let resume: (() => boolean) | null = null;
         if (verdict === 'context-budget') {
           const interactive = this.interactive;
@@ -1785,7 +1854,11 @@ export class Session {
 
       Nothing here runs unless settlement, the binding gate and `check('execute')`
       already passed. A schedule-level loop block has no active round and is
-      left blocked. */
+      left blocked. A workflow or loop checkpoint a delegated child's
+      unavailable completion gate handed up has no finished driver to restart:
+      that driver is still suspended in the wait for the child, so re-arming the
+      child is the resume and a second driver beside the waiting one would judge
+      the same work twice. */
   private resumeBlocked(): boolean {
     const interactive = this.interactive;
     if (interactive !== null) return interactive.resumeBlockedTurns();
@@ -1805,7 +1878,14 @@ export class Session {
         continue;
       }
       authorizeSkillRead(this, skillSources(record));
+      const delegation = this.delegation;
+      const parked = delegation !== null && hasParkedChild(delegation, record.requestId);
       const opened = this.reopenBlockedInput(submission, record);
+      if (delegation !== null && parked) resumeParked(delegation, record.requestId);
+      if (parked && submission.running()) {
+        resumed = true;
+        continue;
+      }
       const workflow = this.workflow;
       if (workflow === null) throw new ServiceError('corrupt-session', 503);
       workflow.bind(submission, opened, this.journal.records.get(WORKFLOW_KEY));

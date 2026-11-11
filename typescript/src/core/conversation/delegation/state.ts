@@ -127,6 +127,12 @@ export type DelegationPort = ObservationPort & {
   toolCeiling(requestId: string): number | undefined;
   /** Fail the external input unless a stop reason is already saved. */
   failTree(requestId: string, code: string): void;
+  /** Hand one child's unavailable completion decision to its admitting input.
+
+      A child has no blocked checkpoint of its own, so the input that created it
+      owns the position: this is the same block every other unavailable
+      execution decision uses, with no child terminal and no discarded message. */
+  blockOwner(requestId: string): void;
   /** Copy one frozen request for the provider, appending snapshot skill text. */
   outbound(request: FrozenRequest): FrozenRequest;
 };

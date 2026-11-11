@@ -35,6 +35,8 @@ import { takeModelCall } from '../../execution/treeQuota.js';
 import type { ConversationSpend } from '../../execution/treeQuota.js';
 import type { ToolCleanup } from '../../tool/batch.js';
 import type { AttemptRecord } from '../../model/attempt.js';
+import { stoppedUnknownAttempt } from '../../model/attempt.js';
+import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../../../records/attempt.js';
 import { END_FEEDBACK, END_OBLIGATION } from '../../tool/end.js';
 import { effectiveTools, lockedEndTool, modelTools } from '../../tool/registry.js';
 import { artifactsDirOf } from '../../tool/evidence.js';
@@ -331,18 +333,40 @@ function startDrive(state: DelegationState, child: Child): void {
     exactly as an investigation charges its rounds. The child is a conversation
     with a terminal of its own: an exhausted ceiling closes it as
     `failed/model-limit` through the same escaped-failure path as a round error,
-    and the input that admitted it decides what comes next. */
-async function driveChild(state: DelegationState, child: Child): Promise<void> {
+    and the input that admitted it decides what comes next.
+
+    `resume` is the replacement a compaction adopted before the interruption: it
+    is this conversation's next round on the same conversation and turn, so it is
+    dispatched as frozen instead of freezing a new request.
+
+    An unavailable decision from the child's own completion gate is not this
+    child's terminal. The gate's end receipt is already paired and the accepted
+    message stays pending, so this driver stops without closing anything and the
+    input that admitted the child takes the blocked checkpoint instead. */
+async function driveChild(state: DelegationState, child: Child, resume?: FrozenAnswer): Promise<void> {
+  // Set by the completion gate when an unavailable decision escaped this
+  // child's own commit; the admitting input owns that checkpoint.
+  let escalated = false;
+  const escalate = (): void => { escalated = true; };
   try {
+    let frozen = resume;
     while (child.record.status === 'working' && !state.closing && !state.port.inputSettled(child.record.requestId)) {
       child.qualify();
       await beforeRound(state, child.caller());
       child.qualify();
       if (child.record.status !== 'working' || state.closing) return;
       takeModelCall(spend(state, child));
-      if (!(await runRound(state, child))) return;
+      if (frozen !== undefined) {
+        const round = frozen;
+        frozen = undefined;
+        if (!(await runFrozenRound(state, child, round, escalate))) return;
+      } else if (!(await runRound(state, child, escalate))) return;
     }
   } catch (error) {
+    if (!state.closing && escalated && error instanceof ServiceError && error.code === 'authorization-unavailable') {
+      state.port.blockOwner(child.record.requestId);
+      return;
+    }
     stopChild(state, child, error);
   } finally {
     child.driverActive = false;
@@ -374,7 +398,7 @@ function stopChild(state: DelegationState, child: Child, error: unknown): void {
     The round is this child's own main answer, sampled in its own conversation
     under its own turn but owned by the input that created the child: a
     delegated descendant never becomes a separate business input. */
-async function runRound(state: DelegationState, child: Child): Promise<boolean> {
+async function runRound(state: DelegationState, child: Child, escalate: () => void): Promise<boolean> {
   const attribution = requestAttribution(state.port.channel.kind, 'answer', child.record.requestId, child.record);
   const history = state.port.readContext(child.record.key);
   child.qualify();
@@ -419,12 +443,89 @@ async function runRound(state: DelegationState, child: Child): Promise<boolean> 
   });
   if (result === null) return false;
   child.qualify();
+  return await handleResult(state, child, result, escalate);
+}
+
+/** Dispatch a replacement a compaction adopted before the interruption.
+
+    The replacement carries `replaces`, so it is the same logical answer as the
+    round the crash interrupted: no request is frozen here, and the child keeps
+    its conversation, turn and committed history. The send keeps the round's own
+    window — current execute right, the frozen History's source recheck after the
+    last host callback, one attempt — while `compactionAttempted` spends the one
+    opportunity, so an endpoint overflow is `context-budget` instead of a second
+    summary. A plain answer the crash already saved is handed on rather than
+    sampled twice, and an attempt that died with its process is closed as
+    `stop-unknown` under its own identity before the resend. */
+async function runFrozenRound(state: DelegationState, child: Child, frozen: FrozenAnswer, escalate: () => void): Promise<boolean> {
+  const history = state.port.readContext(child.record.key);
+  const saved = savedPlainAnswer(state.port.records, frozen.requestRef);
+  if (saved !== null) return await handleResult(state, child, saved, escalate);
+  const interrupted = interruptedAttempt(state.port.records, frozen.requestRef);
+  if (interrupted.changes.length > 0) state.commit(interrupted.changes);
+  child.qualify();
+  const result = await send(state, child, {
+    frozen,
+    recheck: () => history.recheck(),
+    recoverOverflow: () => null,
+    attemptNumber: interrupted.number,
+  });
+  if (result === null) return false;
+  child.qualify();
+  return await handleResult(state, child, result, escalate);
+}
+
+/** Keep one plain stop, or run its tool batch through the child's own chain. */
+async function handleResult(state: DelegationState, child: Child, result: DispatchResult, escalate: () => void): Promise<boolean> {
   if ((result.toolCalls?.length ?? 0) === 0) {
     rememberPlainText(state, child, result);
     return true;
   }
-  const outcome = await runToolBatch(childChain(state, child), child.signal, result.toolCalls ?? [], countTurnCalls(state.port.records, child.record.turnId), result);
+  const outcome = await runToolBatch(childChain(state, child, escalate), child.signal, result.toolCalls ?? [], countTurnCalls(state.port.records, child.record.turnId), result);
   return !outcome.done;
+}
+
+/** Every committed attempt of one frozen request, oldest first. */
+function attemptForms(records: ReadonlyMap<string, unknown>, ref: string): { id: string; requestRef: string; number: number; value: Record<string, unknown> }[] {
+  const forms: { id: string; requestRef: string; number: number; value: Record<string, unknown> }[] = [];
+  for (const [id, value] of records) {
+    const parsed = parseAttemptKey(id);
+    if (parsed === null || parsed.requestRef !== ref || !isJsonObject(value)) continue;
+    const number = parsed.number ?? (typeof value.number === 'number' ? value.number : 0);
+    if (!Number.isSafeInteger(number) || number < 1) continue;
+    forms.push({ id, requestRef: ref, number, value });
+  }
+  return uniqueAttemptForms(forms).sort((left, right) => left.number - right.number);
+}
+
+/** A successful plain answer one frozen request already saved.
+
+    A crash between the attempt's terminal and the child's own commit keeps the
+    whole answer, so recovery hands it on instead of sampling the replacement
+    again. A result that declared tool calls is not rebuilt here: its arguments
+    may exist only in the process that was lost. */
+function savedPlainAnswer(records: ReadonlyMap<string, unknown>, ref: string): DispatchResult | null {
+  const latest = attemptForms(records, ref).at(-1);
+  if (latest === undefined || latest.value.status !== 'succeeded') return null;
+  const blocks = latest.value.blocks;
+  if (latest.value.stop !== 'stop' || typeof latest.value.text !== 'string' || !Array.isArray(blocks)) return null;
+  return { text: latest.value.text, stop: 'stop', blocks: structuredClone(blocks as NonNullable<DispatchResult['blocks']>), responseRef: ref };
+}
+
+/** The resend ordinal of one frozen request, closing its abandoned attempt.
+
+    A dispatch that died with its process never wrote its own terminal, so the
+    pending record keeps its number, start and observations and only its outcome
+    becomes `stop-unknown`. The resend is then the next ordinal of the same
+    frozen request instead of a second send under that identity. */
+function interruptedAttempt(records: ReadonlyMap<string, unknown>, ref: string): { changes: Change[]; number: number } {
+  const latest = attemptForms(records, ref).at(-1);
+  if (latest === undefined) return { changes: [], number: 1 };
+  if (latest.value.status !== 'pending') return { changes: [], number: latest.number + 1 };
+  return {
+    changes: [{ id: attemptKey(ref, latest.number), value: stoppedUnknownAttempt(latest.value as unknown as AttemptRecord) }],
+    number: latest.number + 1,
+  };
 }
 
 /** Send one frozen request once; null means this child round is over.
@@ -432,14 +533,17 @@ async function runRound(state: DelegationState, child: Child): Promise<boolean> 
     The round checks its own `execute` authority before the call, so a refusal is
     one dispatch fact among the others; a failure closes the child on its own
     terminal, while a cancelled attempt only records its stop-unknown fact and
-    leaves the terminal to the saved stop decision. */
+    leaves the terminal to the saved stop decision. `attemptNumber` continues a
+    frozen request a crash interrupted; a fresh round keeps the first ordinal. */
 async function send(state: DelegationState, child: Child, round: {
   readonly frozen: FrozenAnswer;
   recheck(): void;
   recoverOverflow(): FrozenAnswer | null | Promise<FrozenAnswer | null>;
+  readonly attemptNumber?: number;
 }): Promise<DispatchResult | null> {
   return await dispatchAttempt({
     requestRef: round.frozen.requestRef,
+    ...(round.attemptNumber === undefined ? {} : { attemptNumber: round.attemptNumber }),
     attemptObservation: (ref, number) => child.attemptObservation(ref, number),
     request: round.frozen.record,
     protocol: state.port.protocol,
@@ -486,8 +590,12 @@ function rememberPlainText(state: DelegationState, child: Child, result: Dispatc
   state.commit(staged);
 }
 
-/** The tool chain of one child: its own conversation, turn and history. */
-function childChain(state: DelegationState, child: Child): ToolChain {
+/** The tool chain of one child: its own conversation, turn and history.
+
+    `escalate` records the completion gate's unavailable decision before it
+    escapes: that cause hands the checkpoint to the admitting input instead of
+    closing this child. */
+function childChain(state: DelegationState, child: Child, escalate: () => void): ToolChain {
   return {
     definitions: child.definitions,
     trackTool: ref => state.port.trackTool(ref),
@@ -521,7 +629,17 @@ function childChain(state: DelegationState, child: Child): ToolChain {
     },
     settle: outcome => settleChild(state, child, outcome),
     coordination: { run: entry => runCoordination(state, child.caller(), entry) },
-    readyToFinish: () => readyToFinish(state, child.caller()),
+    readyToFinish: async () => {
+      try {
+        return await readyToFinish(state, child.caller());
+      } catch (error) {
+        // The gate's own source check found the receiver's current read
+        // unavailable. That is not this child's terminal, so the handoff is
+        // recorded before the cause escapes to the driver.
+        if (error instanceof ServiceError && error.code === 'authorization-unavailable') escalate();
+        throw error;
+      }
+    },
   };
 }
 
@@ -647,14 +765,76 @@ function loadChildMessages(state: DelegationState, record: ChildRecord): Convers
   return messages;
 }
 
-/** Resume suspended children of one turn; close interrupted subtrees. */
+/** Resume suspended children of one turn; close interrupted subtrees.
+
+    Only a child still working is a position a restart interrupted: it either
+    rebuilds its admitted wait or closes as `result-unknown`. A child that
+    already reached a terminal keeps it, because the cascade stages nothing for
+    it. A child that still owns a live driver is not a restart position either:
+    a continuation that resumes the same tree in this process must not start a
+    second driver beside it. */
 export function resumeAfterRestart(state: DelegationState, turnId: string): void {
   for (const child of childrenOf(state, turnId)) {
+    if (child.record.status !== 'working' || child.isDriving) continue;
     if (suspendedCall(state, child.caller()) !== undefined) {
       startDrive(state, child);
       resumeAfterRestart(state, child.record.turnId);
     } else {
       closeSubtree(state, child, 'failed', 'result-unknown');
     }
+  }
+}
+
+/** Re-drive the children one blocked checkpoint parked without a terminal.
+
+    A child whose completion gate found an unavailable decision leaves the input
+    that admitted it to hold the checkpoint and stops its own driver. Resuming
+    that checkpoint re-enters this child's loop: the message is consumed at its
+    next boundary and the child finishes through its ordinary terminal. Only a
+    working child of this input with no live driver is re-armed, so a sibling
+    that kept working keeps its own driver. */
+export function resumeParked(state: DelegationState, requestId: string): void {
+  for (const child of state.children.values()) {
+    if (child.record.requestId !== requestId || child.record.status !== 'working' || child.isDriving) continue;
+    startDrive(state, child);
+  }
+}
+
+/** Whether one input has a working child whose own driver already stopped.
+
+    That is the position a delegated child's unavailable completion gate handed
+    to the input that admitted it: the input's own driver is suspended in the
+    wait for that child, so resuming it re-arms the child instead of starting a
+    second input driver beside the waiting one. */
+export function hasParkedChild(state: DelegationState, requestId: string): boolean {
+  for (const child of state.children.values()) {
+    if (child.record.requestId === requestId && child.record.status === 'working' && !child.isDriving) return true;
+  }
+  return false;
+}
+
+/** Continue one child from a compaction replacement adopted before the crash.
+
+    The replacement is the round frozen before the interruption, so the child
+    keeps its conversation, turn and committed history: this drive dispatches
+    that exact request, which carries `replaces` and therefore spends no new
+    logical answer call. A child that already reached its terminal is never
+    driven again, so this cannot rewrite one.
+
+    The child can reach its own end only after its descendants are settled,
+    because the join it performs waits for them. They are the interrupted
+    positions of the same restart, so the subtree is rebuilt or closed through
+    the same rule before this drive starts; no working descendant is left for a
+    join that nothing would ever wake. */
+export async function continueChild(state: DelegationState, key: string, position: { readonly replacement: string; readonly replacementRequest: FrozenRequest }): Promise<void> {
+  const child = state.children.get(key);
+  if (child === undefined) throw new ServiceError('corrupt-session', 503);
+  if (child.record.status !== 'working' || child.isDriving) return;
+  resumeAfterRestart(state, child.record.turnId);
+  child.driverActive = true;
+  try {
+    await driveChild(state, child, { requestRef: position.replacement, record: position.replacementRequest });
+  } finally {
+    child.driverActive = false;
   }
 }

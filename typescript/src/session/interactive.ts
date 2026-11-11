@@ -34,7 +34,7 @@ import { requireCurrentBranch } from './branchControl.js';
 import type { Caller, DelegationState } from '../core/conversation/delegation/state.js';
 import { suspendedCall } from '../core/conversation/delegation/state.js';
 import { stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
-import { resumeAfterRestart, stageTurnClosures } from '../core/conversation/delegation/child.js';
+import { resumeAfterRestart, hasParkedChild, resumeParked, stageTurnClosures } from '../core/conversation/delegation/child.js';
 import { beforeRound as delegationBeforeRound } from '../core/conversation/delegation/observe.js';
 import { discardClosedTurn } from '../core/conversation/delegation/message.js';
 import { readyToFinish as delegationReadyToFinish, notify } from '../core/conversation/delegation/waitGraph.js';
@@ -529,7 +529,7 @@ export class InteractiveSession {
         resumeAfterRestart(delegation, turn.turnId);
         this.unfinished = null;
         this.publish();
-        this.launch();
+        this.resumeTurn(turn.requestId);
         return true;
       };
     }
@@ -597,9 +597,23 @@ export class InteractiveSession {
     }
   }
 
+  /** Persist the blocked checkpoint a delegated child's completion gate handed up.
+
+      A child has no blocked state of its own, so the input that admitted it owns
+      the position: the turn keeps the conversation's single open slot (the queue
+      stays where it stands) and `recover` continues this same turn after the
+      grant. Nothing is failed or discarded here. */
+  blockTurn(requestId: string, code: string): void {
+    const turn = this.turnOf(requestId);
+    if (turn === undefined || turn.status !== 'running') return;
+    this.commit([turnChange(terminalTurn(turn, { status: 'blocked', code }, now()))]);
+    this.publish();
+  }
+
   /** Continue each blocked turn after the execute grant. Queued inputs stay queued. */
   resumeBlockedTurns(): boolean {
     let resumed = false;
+    const delegation = this.session.delegation;
     for (const input of [...this.inputs.values()]) {
       const turn = this.turnOf(input.requestId);
       if (turn?.status !== 'blocked') continue;
@@ -615,7 +629,13 @@ export class InteractiveSession {
       };
       this.commit([turnChange(opened)]);
       submission.reopen();
-      submission.attach(this.drive(submission, input.requestId));
+      // The checkpoint a child's completion gate handed up has no finished
+      // driver to restart: this turn's own driver is still suspended in the wait
+      // for that child, so re-arming the child is the resume and a second input
+      // driver beside the waiting one would judge the same turn twice.
+      const parked = delegation !== null && hasParkedChild(delegation, input.requestId);
+      if (delegation !== null && parked) resumeParked(delegation, input.requestId);
+      if (!parked || !submission.running()) submission.attach(this.drive(submission, input.requestId));
       resumed = true;
     }
     return resumed;
@@ -786,6 +806,20 @@ export class InteractiveSession {
     if (turn === undefined || turn.status !== 'running' || submission === undefined) return;
     if (submission.attached()) return;
     submission.attach(this.drive(submission, requestId));
+  }
+
+  /** Start the turn an explicit recovery reopened.
+
+      A recovery-owned summary resume still holds this handle while it settles,
+      so the resumed turn attaches its own driver instead of waiting for a
+      `launch` that declines attached work. The resumed drive is the only one:
+      the summary task ends once this resume returned. */
+  private resumeTurn(requestId: string): boolean {
+    const turn = this.turnOf(requestId);
+    const submission = this.session.submissions.get(requestId);
+    if (turn === undefined || turn.status !== 'running' || submission === undefined) return false;
+    submission.attach(this.drive(submission, requestId));
+    return true;
   }
 
   /** Drive one started turn to its persisted outcome. */
