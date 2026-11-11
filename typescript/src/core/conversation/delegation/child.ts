@@ -14,7 +14,7 @@ import type { ModelTool, ProviderProtocol } from '../../../llm/types.js';
 import type { Change } from '../../../storage/journal.js';
 import { newRef } from '../../../util/ids.js';
 import { isJsonObject } from '../../../util/json.js';
-import { now } from '../../../util/time.js';
+import { expired, now } from '../../../util/time.js';
 import type { ConversationMessage } from '../conversation.js';
 import { admittedCalls, checkPairing, messageChange, parseMessage } from '../conversation.js';
 import { loadGuard } from '../../context/messages.js';
@@ -39,13 +39,16 @@ import { stoppedUnknownAttempt } from '../../model/attempt.js';
 import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../../../records/attempt.js';
 import { END_FEEDBACK, END_OBLIGATION } from '../../tool/end.js';
 import { effectiveTools, lockedEndTool, modelTools } from '../../tool/registry.js';
+import { assistantToolCallsMessage, newCallRef, toolReceiptMessage } from '../../tool/records.js';
+import { referenceArguments } from '../../tool/arguments.js';
+import { errorContent } from '../../tool/projection.js';
 import { artifactsDirOf } from '../../tool/evidence.js';
 import type { ConversationStatus } from './state.js';
 import type { ConversationEntry, Caller, DelegationState } from './state.js';
 import { childKey, childrenOf, conversations, suspendedCall, CHILD_PREFIX, INBOX_PREFIX } from './state.js';
 import type { InboxRecord } from './state.js';
 import { offer } from './specs.js';
-import { discardPending } from './message.js';
+import { completionError, completionGate, discardPending, unjudgedPending } from './message.js';
 import { beforeRound } from './observe.js';
 import { readyToFinish, notify } from './waitGraph.js';
 import { stageOpenClosures } from './receipts.js';
@@ -425,6 +428,7 @@ async function runRound(state: DelegationState, child: Child, escalate: () => vo
     attemptObservation: (ref: string, number: number) => child.attemptObservation(ref, number),
     recordAttempt: (ref: string, attempt: AttemptRecord) => child.recordAttempt(ref, attempt),
     outbound: (request: FrozenRequest) => state.port.outbound(request),
+    authorizeSources: (request: FrozenRequest) => state.port.authorizeSources(request),
     append: (changes: readonly Change[]) => {
       child.qualify();
       if (child.record.status !== 'working' || state.closing || state.port.inputSettled(child.record.requestId) || child.signal.aborted) return false;
@@ -477,12 +481,60 @@ async function runFrozenRound(state: DelegationState, child: Child, frozen: Froz
 
 /** Keep one plain stop, or run its tool batch through the child's own chain. */
 async function handleResult(state: DelegationState, child: Child, result: DispatchResult, escalate: () => void): Promise<boolean> {
+  // The child's own terminal is the gate, not the input that admitted it: a
+  // local cancel closes this conversation while that input keeps running, so
+  // the input's settled state cannot see it.
+  if (ownCloseCode(child) !== undefined || state.port.inputSettled(child.record.requestId)) {
+    discardLateResult(state, child, result);
+    return false;
+  }
   if ((result.toolCalls?.length ?? 0) === 0) {
     rememberPlainText(state, child, result);
     return true;
   }
   const outcome = await runToolBatch(childChain(state, child, escalate), child.signal, result.toolCalls ?? [], countTurnCalls(state.port.records, child.record.turnId), result);
   return !outcome.done;
+}
+
+/** The child's own terminal cause, or undefined while it is still working. */
+function ownCloseCode(child: Child): string | undefined {
+  if (child.record.status === 'working') return undefined;
+  return child.record.code ?? child.record.status;
+}
+
+/** One model result that landed after this child or its admitting input closed.
+
+    Nothing dispatches and no completion runs: the saved terminal already won.
+    A batch that declared tool calls still enters the child history so those
+    calls pair with the cause that closed it — each record is `not-executed`
+    and carries exactly one receipt. A plain late answer has no completion
+    action to keep, so it only closes what an earlier batch left open. The
+    child terminal, its candidate and its turn are never rewritten. */
+function discardLateResult(state: DelegationState, child: Child, result: DispatchResult): void {
+  if (state.closing) return;
+  const cause = ownCloseCode(child) ?? 'cancelled';
+  const reason = 'the child already closed before this call ran';
+  const conversationId = child.record.conversationId;
+  const createdAt = now();
+  const batch: Change[] = [];
+  let index = child.messages.length;
+  const calls = result.toolCalls ?? [];
+  if (calls.length > 0) {
+    const entries = calls.map(call => ({ callRef: newCallRef(), id: call.id, name: call.name, arguments: call.arguments }));
+    batch.push(messageChange(assistantToolCallsMessage(index, entries, createdAt, child.record.requestId, child.record.turnId, result), conversationId));
+    index += 1;
+    const artifactsDir = artifactsDirOf(state.port.journalPath);
+    for (const entry of entries) {
+      batch.push(
+        { id: `call:${entry.callRef}`, value: { callRef: entry.callRef, name: entry.name, rawArguments: referenceArguments(entry.arguments, artifactsDir), prepared: null, status: 'not-executed', error: { code: cause, message: reason }, turnId: child.record.turnId, requestId: child.record.requestId } },
+        messageChange(toolReceiptMessage(index, entry.callRef, entry.name, errorContent(cause, reason), true, createdAt, child.record.requestId, child.record.turnId), conversationId),
+      );
+      index += 1;
+    }
+  }
+  stageOpenClosures(batch, state, child.messages, { requestId: child.record.requestId, turnId: child.record.turnId, scope: conversationId }, cause, { message: reason });
+  if (batch.length === 0) return;
+  state.commit(batch);
 }
 
 /** Every committed attempt of one frozen request, oldest first. */
@@ -553,6 +605,7 @@ async function send(state: DelegationState, child: Child, round: {
     secret: () => { const secret = state.port.secretFor(child.binding.provider); child.qualify(); return secret; },
     outbound: request => state.port.outbound(request),
     recheck: round.recheck,
+    authorizeSources: request => state.port.authorizeSources(request),
     recoverOverflow: () => round.recoverOverflow(),
     record: attempt => child.recordAttempt(round.frozen.requestRef, attempt),
     check: () => { state.port.check('execute'); child.qualify(); },
@@ -627,7 +680,17 @@ function childChain(state: DelegationState, child: Child, escalate: () => void):
         state.commit(changes);
       } else if (child.record.status === 'working' && !state.closing) state.commit(changes);
     },
-    settle: outcome => settleChild(state, child, outcome),
+    settle: outcome => {
+      try {
+        return settleChild(state, child, outcome);
+      } catch (error) {
+        // The completion gate's second read found the receiver's current read
+        // unavailable after the end receipt was paired. That is not this
+        // child's terminal: the admitting input owns the blocked checkpoint.
+        if (error instanceof ServiceError && error.code === 'authorization-unavailable') escalate();
+        throw error;
+      }
+    },
     coordination: { run: entry => runCoordination(state, child.caller(), entry) },
     readyToFinish: async () => {
       try {
@@ -643,23 +706,65 @@ function childChain(state: DelegationState, child: Child, escalate: () => void):
   };
 }
 
-/** Map one batch outcome onto the child's own terminal. */
-function settleChild(state: DelegationState, child: Child, outcome: TurnOutcome): void {
-  if (child.record.status !== 'working' || state.closing) return;
+/** Map one batch outcome onto the child's own terminal.
+
+    A deferred completion keeps the child working and lets the loop judge the
+    accepted message at its next boundary, so the outcome result is forwarded
+    to the shared end owner. */
+function settleChild(state: DelegationState, child: Child, outcome: TurnOutcome): boolean {
+  if (child.record.status !== 'working' || state.closing) return true;
   if (outcome.status === 'completed') {
     child.qualify();
-    closeChild(state, child, 'completed', undefined, outcome.output);
-    return;
+    return closeChild(state, child, 'completed', undefined, outcome.output);
   }
   if (outcome.status === 'cancelled') {
     closeChild(state, child, 'cancelled', 'cancelled');
-    return;
+    return true;
   }
   closeChild(state, child, 'failed', outcome.code);
+  return true;
 }
 
-/** Commit one child terminal; failures also close its unreceipted calls. */
-export function closeChild(state: DelegationState, child: Child, status: ConversationStatus, code?: string, candidate?: unknown): void {
+/** Commit one child terminal; failures also close its unreceipted calls.
+
+    A child a stop or cancel batch already closed keeps that terminal: a late
+    end never rewrites a cancelled child to completed or publishes its
+    candidate. A confirmed success asks one last time what the messages it
+    accepted can still do, because the async gate's source read reentered the
+    host: the child's own terminal, the admitting input, a session close and
+    the deadline are read again and win when they moved. A message the next
+    boundary may deliver defers the success (`false`) with the end receipt
+    already paired; an unavailable decision is not this child's failure, so the
+    child stays working with the message pending and the cause reaches the
+    admitting input; a decided refusal fails this child locally. Returns
+    whether this call closed the child. */
+export function closeChild(state: DelegationState, child: Child, status: ConversationStatus, code?: string, candidate?: unknown): boolean {
+  if (child.record.status !== 'working') return true;
+  if (status === 'completed') {
+    if (state.closing) return true;
+    const caller = child.caller();
+    const gate = completionGate(state, caller);
+    if (child.record.status !== 'working' || state.closing) return true;
+    if (state.port.inputSettled(child.record.requestId)) {
+      // The admitting input's own terminal cascade normally closed this child
+      // first; this keeps a completion from publishing a candidate under an
+      // input that no longer runs.
+      status = 'cancelled';
+      code = 'cancelled';
+    } else if (expired(state.port.deadlineFor(child.record.requestId))) {
+      status = 'failed';
+      code = 'deadline';
+    } else if (gate.consumable.length > 0 || unjudgedPending(state, caller, gate).length > 0) {
+      return false;
+    } else {
+      const error = completionError(gate, child.record.conversationId);
+      if (error !== undefined) {
+        if (error.code === 'authorization-unavailable') throw error;
+        status = 'failed';
+        code = error.code;
+      }
+    }
+  }
   const batch: Change[] = [];
   if (status === 'failed' || status === 'cancelled') {
     stageOpenClosures(batch, state, child.messages, { requestId: child.record.requestId, turnId: child.record.turnId, scope: child.record.conversationId }, code ?? status);
@@ -668,6 +773,7 @@ export function closeChild(state: DelegationState, child: Child, status: Convers
   batch.push({ id: child.record.key, value: terminal(child.record, status, code, candidate) });
   state.commit(batch);
   notify(state);
+  return true;
 }
 
 /** The terminal version of one child record. */

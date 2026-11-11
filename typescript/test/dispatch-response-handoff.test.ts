@@ -43,7 +43,7 @@ function frozen(): FrozenAnswer {
 }
 function dispatch(request: FrozenAnswer, protocol: ProviderProtocol, record: AttemptDispatch['record']): AttemptDispatch {
   return { requestRef: request.requestRef, request: request.record, provider, protocol, record,
-    signal: new AbortController().signal, deadlineAt: undefined, secret: () => 'secret' };
+    signal: new AbortController().signal, deadlineAt: undefined, secret: () => 'secret', authorizeSources: () => {} };
 }
 function object(value: unknown): Record<string, unknown> {
   assert.ok(typeof value === 'object' && value !== null && !Array.isArray(value));
@@ -220,6 +220,7 @@ test('actual compaction returns a final FrozenAnswer whose replacement reference
     settled: () => false, check: () => {}, secret: () => 'secret',
     recordAttempt: (ref, attempt) => session.recordAttempt(ref, attempt),
     append: changes => { session.appendBusiness(changes); return true; },
+    authorizeSources: () => {},
   }, history, initial);
   assert.ok(final !== null);
   const fact = object(session.journal.records.get(`compaction:${source.ref}`));

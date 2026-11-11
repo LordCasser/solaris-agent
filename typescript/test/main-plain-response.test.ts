@@ -292,6 +292,7 @@ test('controlled TurnContext without adoption keeps the original outcome shape; 
       readContext: () => ({ historySource: { branchId: null, head: null, untilCommit: 0, conversationKey: 'conversation', conversationId: 'main' },
         messages: [{ index: 0, role: 'user', content: 'go', createdAt: 'time' }], original: [], records: new Map(), compaction: null, untilCommit: 0, recheck() {} }),
       settled: () => false, appendContext: () => true, recordSummaryAttempt: () => true,
+      authorizeSources: () => {},
       executeDecision: () => true, resolveSecret: () => 'secret', stopUnknown: () => assert.fail('stop'), persistRequest() {},
       recordAttempt: (_ref, attempt) => { if (attempt.status === 'succeeded') canonical = structuredClone(attempt); return attempt.status === 'pending' || adopted; },
       settle: result => { outcome = result; },

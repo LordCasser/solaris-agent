@@ -135,6 +135,8 @@ export type DelegationPort = ObservationPort & {
   blockOwner(requestId: string): void;
   /** Copy one frozen request for the provider, appending snapshot skill text. */
   outbound(request: FrozenRequest): FrozenRequest;
+  /** Check the whole source set one frozen request is about to send. */
+  authorizeSources(request: FrozenRequest): void;
 };
 
 /** One accepted internal message; `messageId` is the sending callRef.

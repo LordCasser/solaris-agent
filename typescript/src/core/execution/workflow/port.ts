@@ -71,6 +71,8 @@ export type WorkflowPort = ObservationPort & {
   call(callRef: unknown): CallRecord | undefined;
   /** Recheck current read authority over a cached candidate's original history closure. */
   readInvestigation(entry: InvestigationEntry): void;
+  /** Current read of every source one frozen request is about to send. */
+  authorizeSources(request: FrozenRequest): void;
   /** Report whether the admitted input already reached a terminal or checkpoint state. */
   settled(): boolean;
   /** The absolute deadline this input persisted at admission; a plain workflow has none. */

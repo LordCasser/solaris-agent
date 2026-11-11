@@ -65,19 +65,53 @@ export async function joinChildren(state: DelegationState, caller: Caller, inter
     unavailable decision is the existing `authorization-unavailable`
     checkpoint: neither may be discarded by a success. A message accepted
     during the gate's own host callbacks was not judged by it, so the
-    candidate defers instead of bypassing that entry. */
+    candidate defers instead of bypassing that entry.
+
+    A claim and the gate both ask the receiver's current read per message, and
+    that read reenters the host. The carrier's own terminal, its input, a
+    session close and its deadline are therefore read again around every claim
+    and after the gate: a stop or close saved inside the callback wins over the
+    candidate, and a deadline that passed inside it is this input's terminal.
+    The interactive main conversation and its children have no qualification
+    callback of their own, so `guarded` supplies the same re-read. */
 export async function readyToFinish(state: DelegationState, caller: Caller, interrupted?: () => boolean): Promise<boolean> {
-  if (consume(state, caller)) return false;
-  if (!(await joinChildren(state, caller, interrupted))) return false;
+  const guarded = guardedCaller(state, caller);
+  if (consume(state, guarded)) return false;
+  if (!(await joinChildren(state, guarded, interrupted))) return false;
   const gate = completionGate(state, caller);
+  if (!stillOwns(state, caller, interrupted)) return false;
   if (gate.consumable.length > 0) {
-    consume(state, caller);
+    consume(state, guarded);
     return false;
   }
   if (unjudgedPending(state, caller, gate).length > 0) return false;
   const error = completionError(gate, caller.conversationId);
   if (error !== undefined) throw error;
   return true;
+}
+
+/** Whether this carrier still owns a success after one host callback. */
+function stillOwns(state: DelegationState, caller: Caller, interrupted?: () => boolean): boolean {
+  if (state.closing || interrupted?.() === true || !caller.live() || state.port.inputSettled(caller.requestId)) return false;
+  if (expired(caller.deadlineAt)) throw new ServiceError('deadline');
+  return true;
+}
+
+/** The caller plus the liveness read every claim must re-apply.
+
+    `consume` asks the receiver's current read once per pending message, and a
+    stop, close or deadline can be saved by that callback. Re-reading the same
+    facts before the claim commits keeps a message from entering a conversation
+    that already closed, instead of leaving it claimed under a terminal. */
+function guardedCaller(state: DelegationState, caller: Caller): Caller {
+  return {
+    ...caller,
+    qualify: () => {
+      if (state.closing || !caller.live()) throw new ServiceError('cancelled');
+      if (expired(caller.deadlineAt)) throw new ServiceError('deadline');
+      caller.qualify?.();
+    },
+  };
 }
 
 /** Current dependency edges: parent joins plus admitted blocking waits. */

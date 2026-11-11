@@ -8,7 +8,7 @@ import type { FrozenRequest } from '../core/model/request.js';
 import type { GenerationChannel } from '../definitions/generationChannel.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ModelResult } from '../llm/types.js';
-import { skillOutbound } from '../core/model/skillText.js';
+import { authorizeRequestRead, skillOutbound } from '../core/model/skillText.js';
 import { isJsonObject } from '../util/json.js';
 import { nextAttemptNumber } from './attempts.js';
 import { resolveSecret } from './credential.js';
@@ -102,9 +102,10 @@ export function frozenAnswerRef(session: Session, requestId: string): string | n
 
     A refusal before the attempt exists keeps the input's own terminal and
     writes no attempt. Once the pending attempt is durable, registration is
-    not send permission: the current execute grant is checked again, and a
-    refusal closes that same attempt as failed with no usage. A resume sends
-    the same request at the next attempt number. */
+    not send permission: the current execute grant and the frozen request's
+    whole source set are checked again, and a refusal closes that same attempt
+    as failed with no usage. A resume sends the same request at the next
+    attempt number. */
 async function dispatch(session: Session, submission: Submission, record: InputRecord, frozen: { requestRef: string; record: FrozenRequest }, attemptNumber: number): Promise<ModelResult | null> {
   return await dispatchAttempt({
     requestRef: frozen.requestRef,
@@ -117,8 +118,16 @@ async function dispatch(session: Session, submission: Submission, record: InputR
     signal: submission.signal,
     secret: () => resolveSecret(session),
     outbound: request => skillOutbound(session, request),
+    authorizeSources: request => authorizeRequestRead(session, request),
     record: attempt => session.recordAttempt(frozen.requestRef, attempt),
-    reauthorize: () => { session.check('execute'); },
+    reauthorize: () => {
+      session.check('execute');
+      // The execute callback is the last host callback before dispatch and may
+      // have revoked a source right while still allowing execution, so the
+      // whole frozen set is checked again under the registered attempt. A
+      // refusal settles that attempt as failed instead of leaving it pending.
+      authorizeRequestRead(session, frozen.record);
+    },
   }, {
     // A refusal before registration writes no attempt. The post-registration
     // recheck closes a pending attempt itself, so this stays false.

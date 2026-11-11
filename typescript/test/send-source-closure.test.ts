@@ -394,8 +394,9 @@ test('an allowed receiver freezes the sources on the entry and on its next reque
   assert.equal(internal.length, 0);
   const readerMessages = conversationMessages(session.journal.records, readerId);
   assert.equal(readerMessages.filter(message => message.content.includes('Internal message from conversation')).length, 1);
-  // 接纳与消费各按同一来源询问一次当前 read;来源工具不必属于接收方可执行面
-  assert.deepEqual(authority.sourceReads(), [['doc:private'], ['doc:private']]);
+  // 接纳、消费与接收方下一轮派发各按同一来源询问一次当前 read;派发窗口新增的
+  // 这次询问在登记 attempt 之前,所以来源工具不必属于接收方可执行面
+  assert.deepEqual(authority.sourceReads(), [['doc:private'], ['doc:private'], ['doc:private']]);
   // 接收方后续请求继续携带转述来源
   const readerRequests = [...space.records(session, 'request:').values()]
     .filter(record => ((record.messages ?? []) as { content: string }[])[0]?.content.includes(DEEP_MARKER));

@@ -17,7 +17,7 @@ import type { ModelTool } from '../llm/types.js';
 import type { EndReadOutput, InteractiveChannel } from '../definitions/interactiveChannel.js';
 import type { ConfigurationValues } from '../definitions/configuration.js';
 import { selectedTools, skillSources } from '../core/model/selection.js';
-import { authorizeSkillRead, skillOutbound } from '../core/model/skillText.js';
+import { authorizeRequestRead, authorizeSourceRead, skillOutbound } from '../core/model/skillText.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { attemptKey } from '../records/attempt.js';
@@ -36,7 +36,7 @@ import { suspendedCall } from '../core/conversation/delegation/state.js';
 import { stageOpenClosures, stageRunningClosures } from '../core/conversation/delegation/receipts.js';
 import { resumeAfterRestart, hasParkedChild, resumeParked, stageTurnClosures } from '../core/conversation/delegation/child.js';
 import { beforeRound as delegationBeforeRound } from '../core/conversation/delegation/observe.js';
-import { discardClosedTurn } from '../core/conversation/delegation/message.js';
+import { discardClosedTurn, completionError, completionGate, unjudgedPending } from '../core/conversation/delegation/message.js';
 import { readyToFinish as delegationReadyToFinish, notify } from '../core/conversation/delegation/waitGraph.js';
 import { runCoordination } from '../core/conversation/delegation/tools.js';
 import { offer } from '../core/conversation/delegation/specs.js';
@@ -619,7 +619,7 @@ export class InteractiveSession {
       if (turn?.status !== 'blocked') continue;
       const submission = this.session.submissions.get(input.requestId);
       if (submission === undefined || (submission.settling() && !submission.blocked())) continue;
-      authorizeSkillRead(this.session, skillSources(input));
+      authorizeSourceRead(this.session, skillSources(input));
       const opened: TurnRecord = {
         turnId: turn.turnId,
         requestId: turn.requestId,
@@ -944,6 +944,7 @@ export class InteractiveSession {
       provider: session.provider,
       protocol: session.protocol,
       outbound: request => skillOutbound(session, request),
+      authorizeSources: request => authorizeRequestRead(session, request),
       readContext: () => readContext(session, captureHistory(session), CONVERSATION_KEY),
       settled: () => session.closing || this.turnOf(requestId)?.status !== 'running',
       appendContext: changes => this.appendContext(requestId, changes),
@@ -1120,6 +1121,21 @@ export class InteractiveSession {
       }
       if (turn === undefined || turn.status !== 'running') return true;
       if (outcome.status === 'completed' && this.claimSteer(requestId, finishedAt)) return false;
+      const delegation = this.session.delegation;
+      if (outcome.status === 'completed' && delegation !== null) {
+        // The async gate ran before this synchronous commit, and each of its
+        // source reads reentered the host. Read the accepted messages, this
+        // turn's own terminal, the close and the deadline again: a stop or a
+        // passed deadline saved inside the callback wins over the candidate,
+        // and a message accepted there defers instead of being bypassed.
+        const gate = completionGate(delegation, this.mainCaller(turn));
+        if (this.turnOf(requestId)?.status !== 'running' || this.session.closing || (delegation.closing ?? false)) return true;
+        const deadline = this.effectiveDeadline(requestId);
+        if (deadline !== undefined && expired(deadline)) throw new ServiceError('deadline');
+        if (gate.consumable.length > 0 || unjudgedPending(delegation, this.mainCaller(turn), gate).length > 0) return false;
+        const error = completionError(gate, 'main');
+        if (error !== undefined) throw error;
+      }
       const before = this.session.journal.seq;
       const draft: Draft = { changes: [], nextIndex: this.history.length };
       if (outcome.status === 'completed' && outcome.answer !== undefined) {

@@ -591,6 +591,14 @@ async function ask(state: DelegationState, caller: Caller, conversationId: unkno
   state.port.check('execute');
   const secret = state.port.secretFor(target.source.provider);
   if (exceedsContext(frozen.record, selected.entry)) throw new ServiceError('context-budget');
+  // The sender's selected skills and relayed material are on this request;
+  // checking them here, after the last host callback and before the pending
+  // attempt, keeps a refused ask from counting as spend. The frozen target
+  // History is rechecked the same way: the ask answers from material the
+  // request's own `sources` cannot name, so its closure is only covered by
+  // that History's own current read.
+  prepared.recheck();
+  state.port.authorizeSources(frozen.record);
   const pending = pendingAttempt();
   caller.qualify?.();
   if (!state.port.recordAttempt(caller.requestId, frozen.ref, pending)) throw new ServiceError('cancelled');

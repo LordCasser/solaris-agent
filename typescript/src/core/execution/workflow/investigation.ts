@@ -22,8 +22,8 @@ import { admittedCalls, checkPairing, parseMessage } from '../../conversation/co
 import type { TurnOutcome } from '../../conversation/turn.js';
 import type { Caller, DelegationState } from '../../conversation/delegation/state.js';
 import { beforeRound as resumeDelegation } from '../../conversation/delegation/observe.js';
-import { joinChildren } from '../../conversation/delegation/waitGraph.js';
-import { pendingFor } from '../../conversation/delegation/message.js';
+import { readyToFinish } from '../../conversation/delegation/waitGraph.js';
+import { discardPending } from '../../conversation/delegation/message.js';
 import { runCoordination } from '../../conversation/delegation/tools.js';
 import { offer } from '../../conversation/delegation/specs.js';
 import type { ToolChain } from '../../tool/batch.js';
@@ -205,9 +205,23 @@ export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (out
       const state = port.delegation;
       if (state !== null) {
         const caller = coordinationCaller(state, port, carrier);
-        // Do not consume material against history that omits the staged end.
-        // The candidate owner pairs it first when a new message defers success.
-        if (pendingFor(state, caller).length === 0) await joinChildren(state, caller);
+        let ready: boolean;
+        try {
+          // The completion gate's per-message read reenters the host; the
+          // entry, the input and the deadline are read again inside it.
+          ready = await readyToFinish(state, caller);
+        } catch (error) {
+          // A decided refusal leaves through the existing failure path, but
+          // the accepted message is explicitly unprocessed in this turn.
+          if (error instanceof ServiceError && error.code === 'conversation-forbidden') discardPendingMessages(port, state, carrier);
+          throw error;
+        }
+        if (!ready) {
+          // A carrier that moved during the gate keeps its own terminal: the
+          // staged end has no conversation left to pair it with.
+          if (caller.live()) retainEnd(port, carrier, extra);
+          return false;
+        }
       }
       port.qualify();
       return settle({ status: 'completed', output: candidate }, extra);
@@ -219,6 +233,42 @@ export function chainOf(port: WorkflowPort, carrier: Investigation, settle: (out
     chain.coordination = { run: entry => runCoordination(state, caller, entry) };
   }
   return chain;
+}
+
+/** Commit one deferred end at the conversation's current message count.
+
+    The completion gate may already have claimed this conversation's pending
+    messages into its history. The staged batch carries the index and count it
+    saw before that claim, so committing it as staged would overwrite the
+    claimed entries and move the count back. Its messages are re-appended under
+    the conversation's own keys at the current length — one count owner — so
+    they land after the material they were deferred for while the admitted end
+    keeps its paired call. */
+function retainEnd(port: WorkflowPort, carrier: Investigation, extra: readonly Change[]): void {
+  if (extra.length === 0) return;
+  const conversation = carrier.conversation;
+  const prefix = `message:${conversation.conversationId}:`;
+  const batch: Change[] = [];
+  let index = carrier.messages.length;
+  for (const change of extra) {
+    if (!change.id.startsWith(prefix)) {
+      if (change.id !== conversation.key) batch.push(change);
+      continue;
+    }
+    const message = change.value as ConversationMessage;
+    batch.push({ id: messageKey(conversation.conversationId, index), value: { ...message, index } });
+    index += 1;
+  }
+  if (batch.length === 0) return;
+  port.append(batch);
+}
+
+/** Mark this investigation's still-pending messages explicitly unprocessed. */
+function discardPendingMessages(port: WorkflowPort, state: DelegationState, carrier: Investigation): void {
+  const batch: Change[] = [];
+  discardPending(state, batch, carrier.conversation.key);
+  if (batch.length === 0) return;
+  port.append(batch);
 }
 
 /** The creation batch of one investigation: its active checkpoint entry and its opening messages. */

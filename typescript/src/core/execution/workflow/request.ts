@@ -9,6 +9,7 @@ import { applySelection, attachSources } from '../../model/selection.js';
 import type { FrozenRequest, RequestSource } from '../../model/request.js';
 import type { ProviderModel } from '../../../definitions/provider.js';
 import { MODEL_CODE } from '../treeQuota.js';
+import { cancelledAttempt } from '../dispatch.js';
 import type { WorkflowPort } from './port.js';
 
 /** Enforce the no-tool completion contract and return the plain text. */
@@ -48,12 +49,18 @@ function persist(port: WorkflowPort, source: RequestSource, entry: ProviderModel
     The successful attempt is *not* committed here: the caller commits it
     together with the fact it produced (a direct request's stable-key cache),
     so a crash between them cannot leave an answered request that the next
-    phase re-samples. */
+    phase re-samples. Registration is not send permission either: a stop,
+    deadline or refusal that wins before the stream settles the attempt this
+    dispatch already registered, under its own number and start, before the
+    cause propagates. A refusal before registration leaves no attempt behind. */
 export async function dispatch(port: WorkflowPort, binding: ReturnType<WorkflowPort['binding']>, frozen: { requestRef: string; record: FrozenRequest }): Promise<{ result: ModelResult; startedAt: string }> {
   let startedAt: string | null = null;
   try {
     port.check('execute');
     const secret = port.secretFor(binding);
+    // The direct request's own sources are checked after the last host callback
+    // and before the attempt exists: a refused sample registers no spend.
+    port.authorizeSources(frozen.record);
     startedAt = registerAttempt(port, frozen.requestRef);
     if (startedAt === null) throw new ServiceError('invalid-workflow-call');
     const result = await runAttempt(port.protocol, binding.provider, frozen.record, secret, {
@@ -64,7 +71,13 @@ export async function dispatch(port: WorkflowPort, binding: ReturnType<WorkflowP
     return { result, startedAt };
   } catch (error) {
     const code = failedCode(error);
-    port.recordAttempt(frozen.requestRef, failedAttempt(code, startedAt ?? undefined, error));
+    if (startedAt !== null) {
+      // A stop is recorded as the attempt's unknown outcome, not as a business
+      // failure; every other cause keeps its own code and any observation.
+      port.recordAttempt(frozen.requestRef, error instanceof AttemptAborted && error.reason === 'cancelled'
+        ? cancelledAttempt(startedAt, error)
+        : failedAttempt(code, startedAt, error));
+    }
     if (error instanceof ServiceError) throw error;
     throw new ServiceError(code);
   }

@@ -67,6 +67,7 @@ function freeze(port: WorkflowPort, carrier: Investigation): Round | null | Prom
     recordAttempt: (ref: string, attempt: AttemptRecord) => port.recordSummaryAttempt(ref, attempt),
     append: (changes: readonly Change[]) => port.appendContext(changes),
     outbound: (request: FrozenRequest) => port.outbound(request),
+    authorizeSources: (request: FrozenRequest) => port.authorizeSources(request),
     charge: () => takeModelCall(spend(port, carrier)),
   };
   const prepared = compactBeforeDispatch(compaction, history, { requestRef: frozen.ref, record: frozen.record });
@@ -96,6 +97,7 @@ async function send(port: WorkflowPort, carrier: Investigation, round: Round): P
     signal: port.signal,
     secret: () => port.secretFor(carrier.binding),
     recheck: round.recheck,
+    authorizeSources: (request: FrozenRequest) => port.authorizeSources(request),
     recoverOverflow: () => round.recoverOverflow(),
     outbound: request => port.outbound(request),
     record: attempt => port.recordAttempt(round.frozen.requestRef, attempt),

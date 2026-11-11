@@ -21,7 +21,7 @@ import type { CompactionPort, SummaryResume, UnfinishedCompaction } from '../cor
 import { takeModelCall } from '../core/execution/treeQuota.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import type { FrozenRequest } from '../core/model/request.js';
-import { skillOutbound } from '../core/model/skillText.js';
+import { authorizeRequestRead, skillOutbound } from '../core/model/skillText.js';
 import type { Change } from '../storage/journal.js';
 import { isJsonObject } from '../util/json.js';
 import { expired } from '../util/time.js';
@@ -105,6 +105,9 @@ function conversationCarrier(session: Session, submission: Submission, subject: 
       if (decision !== true) throw new ServiceError(decision === false ? 'forbidden' : 'authorization-unavailable');
     },
     outbound: (request: FrozenRequest): FrozenRequest => skillOutbound(session, request),
+    // The resumed send keeps the round's whole window: the conversation's own
+    // sources are checked after its last host callback and before the attempt.
+    authorizeSources: (request: FrozenRequest): void => authorizeRequestRead(session, request),
     // The resumed send is the conversation's own model call, exactly as the
     // attempt the crash interrupted was: a conversation that already spent its
     // channel ceiling leaves this position unsampled instead of buying one

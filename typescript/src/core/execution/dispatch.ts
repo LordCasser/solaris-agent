@@ -66,6 +66,15 @@ export type AttemptDispatch = ObservationPort & {
       of them and before registration, so a refusal costs zero provider calls
       (design-f12 D4). The post-overflow replacement repeats this window. */
   readonly recheck?: () => void;
+  /** Check the whole source set this frozen request is about to send.
+
+      The history basis is not the whole request: selected skills and the
+      material a consumed internal message relayed are on the frozen request
+      itself. This runs in the same window as `recheck` — after the last host
+      callback and before the pending attempt exists — so a refused send leaves
+      no attempt counting as spend, and the post-overflow replacement repeats
+      it. A refusal maps through the policy's own failed/blocked terminal. */
+  readonly authorizeSources: (request: FrozenRequest) => void;
   /** Spend this request's one compaction chance after endpoint `context-overflow`.
 
       Omitted by generation and direct requests, which never compact. A conversation
@@ -199,8 +208,11 @@ export async function dispatchAttempt(source: AttemptDispatch, policy: FailurePo
       }
       // The dispatch-window recheck keeps stop and deadline ahead of it and runs
       // after the last host callback, so the attempt it precedes does not exist
-      // yet and a refusal never reaches the provider (design-f12 D4).
+      // yet and a refusal never reaches the provider (design-f12 D4). The
+      // request's own source set is checked in that same window: the history
+      // recheck covers the basis, not the skills and relayed material on it.
       dispatch.recheck?.();
+      dispatch.authorizeSources(dispatch.request);
       // The pending record persists before dispatch, so a crash during the call
       // leaves a real fact instead of an invisible invocation.
       const pending = number === 1 ? pendingAttempt() : { ...pendingAttempt(), number };

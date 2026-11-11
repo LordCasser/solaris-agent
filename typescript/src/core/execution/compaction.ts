@@ -48,6 +48,8 @@ export type CompactionPort = ObservationPort & {
   recordAttempt(ref: string, attempt: AttemptRecord): boolean;
   /** Copy one summary request for the provider. The frozen record stays unchanged. */
   outbound?(request: FrozenRequest): FrozenRequest;
+  /** Check the whole source set one summary request is about to send. */
+  authorizeSources(request: FrozenRequest): void;
   /** False when the original input stopped; the adapter also checks current branch. */
   append(changes: readonly Change[]): boolean;
   /** Charge one summary send against this conversation's own model ceiling.
@@ -205,11 +207,12 @@ async function sampleSummary(port: CompactionPort, history: ContextHistory, ref:
     port.charge?.();
     // Every summary attempt owns the dispatch window (design-f12 D4): the
     // execute check and credential resolution above may re-enter the business
-    // and revoke a source, so the frozen History's current read right is
-    // rechecked once after the last of them and before the attempt exists —
-    // the refusal follows the same failure path as the adoption recheck and
-    // never reaches the provider.
+    // and revoke a source, so the frozen History's current read right and the
+    // summary's own `sources` are rechecked once after the last of them and
+    // before the attempt exists — the refusal follows the same failure path as
+    // the adoption recheck and never reaches the provider.
     history.recheck();
+    port.authorizeSources(request);
     if (stopped(port)) return null;
     checkDeadline(port);
     const pending = { ...pendingAttempt(), number };

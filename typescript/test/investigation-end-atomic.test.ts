@@ -201,12 +201,18 @@ for (const arrival of ['before end', 'during join'] as const) {
     assert.deepEqual(await bounded(submission.wait()), { status: 'completed', output: { answer: 'new' } });
     assert.equal(parentRequests, 3);
     assert.ok(secondPayload !== undefined);
-    assert.deepEqual(secondPayload.payload.messages.map(message => message.role), ['system', 'user', 'assistant', 'tool', 'assistant', 'tool', 'user']);
-    assert.ok(secondPayload.payload.messages.at(-1)?.content.includes('new material'));
+    // 完成门先 claim 已接纳消息,推迟的 end 回执按当前 count 重排在其后:
+    // 下一轮请求按物理顺序读回 [claimed material, deferred end, end receipt]。
+    assert.deepEqual(secondPayload.payload.messages.map(message => message.role), ['system', 'user', 'assistant', 'tool', 'user', 'assistant', 'tool']);
+    assert.equal(secondPayload.payload.messages.filter(message => message.role === 'user').at(-1)?.content.includes('new material'), true);
     const conversation = session.journal.records.get('conversation:investigation:k') as { conversationId: string; turnId: string };
     const messages = history(session, conversation.conversationId);
     assert.deepEqual(messages.map(message => message.index), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
-    assert.deepEqual(messages.map(message => message.role), ['system', 'user', 'assistant', 'tool', 'assistant', 'tool', 'user', 'assistant', 'tool']);
+    assert.deepEqual(messages.map(message => message.role), ['system', 'user', 'assistant', 'tool', 'user', 'assistant', 'tool', 'assistant', 'tool']);
+    // 推迟的 end 回执落在被 claim 的内部消息之后,而不是覆盖它
+    const internal = messages.find(message => message.role === 'user' && message.content.includes('new material'));
+    assert.ok(internal !== undefined);
+    assert.ok(messages.filter(message => message.role === 'tool' && message.name === 'end')[0]!.index > internal.index);
     const parentCalls = calls(session).filter(call => call.turnId === conversation.turnId);
     assert.deepEqual(parentCalls.map(call => [call.name, call.status]), [['conversation_create', 'succeeded'], ['end', 'succeeded'], ['end', 'succeeded']]);
     for (const call of parentCalls) assert.equal(messages.filter(message => message.callRef === call.callRef).length, 1);

@@ -17,7 +17,7 @@ import { stoppedUnknownAttempt } from '../core/model/attempt.js';
 import type { AttemptRecord } from '../core/model/attempt.js';
 import { skillSources } from '../core/model/selection.js';
 import type { SelectionHost, SelectionSource } from '../core/model/selection.js';
-import { authorizeSkillRead, skillOutbound } from '../core/model/skillText.js';
+import { authorizeRequestRead, authorizeSourceRead, skillOutbound } from '../core/model/skillText.js';
 import { conversationInit } from '../core/conversation/conversation.js';
 import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
 import { BINDING_KEY, bindingRecord, checkedBinding } from '../records/binding.js';
@@ -553,6 +553,7 @@ export class Session {
       failTree: (requestId, code) => this.failOwnedTree(requestId, code),
       blockOwner: requestId => this.blockOwnedInput(requestId),
       outbound: request => skillOutbound(this, request),
+      authorizeSources: request => authorizeRequestRead(this, request),
     };
   }
 
@@ -844,7 +845,7 @@ export class Session {
     }
     // Selected skills only. An empty layer asks for no skill read, and a
     // denial here is still before the admission append.
-    authorizeSkillRead(this, skillSources(record));
+    authorizeSourceRead(this, skillSources(record));
   }
 
   /** Commit one admission batch, then mirror it into the input projections. */
@@ -1871,13 +1872,13 @@ export class Session {
       if (this.channel.kind === 'generation') {
         const found = frozenAnswerRef(this, record.requestId);
         if (found === null) continue;
-        authorizeSkillRead(this, skillSources(record));
+        authorizeSourceRead(this, skillSources(record));
         const opened = this.reopenBlockedInput(submission, record);
         submission.attach(runGeneration(this, this.channel, submission, opened, found));
         resumed = true;
         continue;
       }
-      authorizeSkillRead(this, skillSources(record));
+      authorizeSourceRead(this, skillSources(record));
       const delegation = this.delegation;
       const parked = delegation !== null && hasParkedChild(delegation, record.requestId);
       const opened = this.reopenBlockedInput(submission, record);

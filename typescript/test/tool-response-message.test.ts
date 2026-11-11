@@ -129,7 +129,8 @@ test('controlled record refusal through real dispatch preserves late pairing wit
   const policy: FailurePolicy = { recordsUnsent: true, keepsCause: true, deadlineFirst: false, settlesUnknown: false,
     fail: code => assert.fail(code), cancel: () => assert.fail('unexpected cancel') };
   const result = await dispatchAttempt({ requestRef: request.ref, request: request.record, provider, protocol: { async *stream() { yield source; } },
-    signal: new AbortController().signal, deadlineAt: undefined, secret: () => 'secret', record: attempt => { statuses.push(attempt.status); return attempt.status === 'pending'; } }, policy);
+    signal: new AbortController().signal, deadlineAt: undefined, secret: () => 'secret', authorizeSources: () => {},
+    record: attempt => { statuses.push(attempt.status); return attempt.status === 'pending'; } }, policy);
   assert.ok(result); assert.equal(Object.hasOwn(result, 'responseRef'), false);
   const h = memoryChain(t); await runToolBatch(h.chain, new AbortController().signal, result.toolCalls!, 0, result);
   assert.deepEqual(statuses, ['pending', 'succeeded']); assert.equal(h.messages[0].content, '');
