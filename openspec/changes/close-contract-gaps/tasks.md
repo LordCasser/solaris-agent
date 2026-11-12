@@ -198,3 +198,20 @@
 - `dispatch` 与 `receipt` 的分工;
 - 停止说明与它的反认(`is_stop_explanation`)放在一起——分开会让注入文本被当成正式来源;
 - TypeScript 的 `DelegationState` port。
+
+### 2026-11-11 阶段终审阻断项的关闭与残留(三语)
+
+**已关闭**
+
+| 阻断 | 处置 | 证据 |
+| --- | --- | --- |
+| `upstream.message` 可回显请求体且该路径免材料 read | 三语同收缩为受控 token:`{"upstream":{"type":<token>}}`,删除 `message`/`truncated` 与 512 字节路径;`public_diagnostics` 与材料判据改为**同一个函数** | Python `10cc4e2`;TS/Rust 镜像同提交批 |
+| 公开 `retryable` 漏 `incomplete-stream` 等四码 | 派生表补全 13 码,并加"枚举协议层全部字面 `ModelError` 并与词表比对"的防漂移测试 | `a55f174`;TS/Rust 同形 |
+| `recover()` 把已判定失败改写成 `result-unknown` | generation/interactive/child 先读本输入自己已提交的失败 attempt,重放 code+details,零新增 attempt、零 provider 调用 | Python `df8b3b1`;测试全走公开 `submit`/`recover`/`wait` |
+| workflow/loop 直接请求失败后恢复重驱再打 provider | `_sample` 在 `commit_model_request` 之前按"冻结语义除 `frozenAt`"找回已失败 attempt 并直接抛出 | Python `df8b3b1`;调用数 1→1 |
+
+**残留(必须在下一阶段处理)**
+
+- **TS 缺两条恢复重放**:Python `df8b3b1` 的 workflow 直接请求 `_failed_sample` 与 child `judged_failure` 未镜像。TS 目前只有"已采用 replacement"这一条 `continuationState` 重放。落点:`typescript/src/core/execution/workflow/context.ts::sampleDirect`、`session/session.ts` 的 workflow/child 恢复段。
+- **Rust 完全没有"从已失败 attempt 重建终态"的路径**:崩溃窗口仍按 `result-unknown` 收尾且不追加 `upstream`;只有"终态已提交"的冷读会从记录重放。落点:`session/driver.rs` 的恢复分支 + `core/execution/workflow/context.rs` 的 `_sample` 等价物。
+- **ask 的预算判定在 TS/Rust 各有第二份实现**(grok 第一性原理审查发现,已核实):TS `delegation/message.ts::exceedsContext` 自写 `JSON.stringify({messages,tools})`,不经 `llm/protocol.ts::estimateInputTokens` 的 wire 整形;Rust `delegation/message.rs::exceeds_context` 只序列化 `request["messages"]`、**不含 tools**。可观察后果:同一历史在 ask 与主轮次得到不同 `context-budget` 结论。两者都已是各自语言里**唯一**的本地副本(`core/model/request.ts:126`、`core/execution.rs:222`、两处 `compaction.rs` 均已调用正式估算),因此修复就是把这一处改成调用正式函数。
