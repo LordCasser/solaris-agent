@@ -553,8 +553,9 @@ async fn run_user_call(
         return Ok(Flow::Continue);
     }
     // 派发前登记时机由 replay 声明决定:unsafe 先把调用连同声明与批次草稿
-    // 提交为 running,崩溃留下的是"已发出、结果未知";safe 什么都不写,崩溃
-    // 后它保持未执行。两档都不触发恢复时的自动重派发,也不改变并行资格或额度。
+    // 提交为 running,崩溃留下的是"已发出、结果未知";safe 在进入 execute 之前
+    // 什么都不写,崩溃后它保持未执行。两档都不触发恢复时的自动重派发,也不改变
+    // 并行资格或额度。
     let material = Material {
         prepared: &prepared,
         sources: &definition.sources,
@@ -588,14 +589,29 @@ async fn run_user_call(
     }
     let context =
         dispatch::tool_context(session, batch.target, batch.turn, record, call, &prepared);
+    // 进入 execute 的那一刻写下这次派发的事实。`safe` 在派发前不登记,收尾
+    // 因此不能靠"有没有 running 记录"判断调用是否已经开始;这一笔让停止、取消、
+    // 期限与崩溃在 execute 之后读到同一个形状——已派发、结果未知、材料保留。
+    // 先让停止的两路判定,再落事实:还没进入 execute 的调用仍然什么都不写。
+    // `unsafe` 提前登记的就是这份内容,已在盘上时它不再追加。
+    let dispatched = async {
+        receipt::open_running(
+            session,
+            call,
+            record,
+            batch.turn,
+            Some(&prepared),
+            Some(&definition.sources),
+            batch.qualification.as_deref(),
+        )?;
+        let _activity = session.track_tool(call["callRef"].as_str().unwrap_or_default());
+        Ok::<_, Error>((definition.execute)(context).await)
+    };
     let outcome = tokio::select! {
         biased;
         () = qualification::cancelled(batch.qualification.as_deref()) => return Ok(Flow::Stopped),
         () = submission.cancelled() => return Ok(Flow::Stopped),
-        outcome = async {
-            let _activity = session.track_tool(call["callRef"].as_str().unwrap_or_default());
-            (definition.execute)(context).await
-        } => outcome,
+        outcome = dispatched => outcome?,
     };
     qualification::check(session, batch.qualification.as_deref())?;
     let value = match outcome {

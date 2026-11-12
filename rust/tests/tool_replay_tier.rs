@@ -3,11 +3,13 @@
 //! 崩溃窗口用 session 自己的关闭语义复现:`close` 取消在途执行、等待结算,
 //! 但不写停止裁决也不写终态,盘上留下的正是被杀进程留下的形状。冷服务器从
 //! 同一卷重开,只读公开工具事实;协议与执行计数证明恢复既没有重采样也没有
-//! 重派发。
+//! 重派发。停止窗口走真实 `cancel`:决定落盘后由停止批闭合未配对调用,
+//! 收尾只能读已经写下的派发事实。
 //!
-//! 两档在同一个形状下必须读出不同的事实:声明 `unsafe` 的调用离开本进程前
-//! 已登记为 running,崩溃后是"结果未知";声明 `safe` 的调用执行前什么都没
-//! 写下,崩溃后是 `not-executed`。区别只在崩溃留下的公开事实,两档都不被恢复
+//! 两档的区别只在**进入 `execute` 之前**是否已有记录:声明 `unsafe` 的调用在
+//! 派发前就登记为 running,声明 `safe` 的调用执行前什么都没写下。一旦 `execute`
+//! 已经进入,两档在崩溃、取消、停止与期限下留下同一个形状——已派发、结果未知、
+//! 材料保留;`not-executed` 只属于确实没有进入 `execute` 的调用。两档都不被恢复
 //! 自动重做。
 //!
 //! 自带替身与临时目录,不与其他集成测试二进制共享代码。
@@ -21,9 +23,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
-    ActivityQuery, AgentServer, Channel, Decision, Error, Execute, InteractiveChannel, ModelStream,
-    Protocol, Replay, ServerOptions, Session, ToolDefinition, ToolFactsQuery,
-    define_interactive_channel,
+    ActivityQuery, AgentServer, CancelOptions, Channel, Decision, Error, Execute,
+    InteractiveChannel, ModelStream, Protocol, Replay, ServerOptions, Session, ToolDefinition,
+    ToolFactsQuery, define_interactive_channel,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -92,11 +94,15 @@ impl Protocol for Script {
     }
 }
 
-/// 模型的一次取数工具调用。
-fn fetch_calls() -> Value {
-    json!({"type": "result", "text": "", "stop": "tools", "toolCalls": [
-        {"id": "call_0", "name": "fetch", "arguments": "{\"resource\":\"rates\"}"},
-    ]})
+/// 模型的一批取数工具调用:串行批次,`count` 项按声明序逐项派发。
+fn fetch_calls(count: usize) -> Value {
+    let calls: Vec<Value> = (0..count)
+        .map(|index| {
+            json!({"id": format!("call_{index}"), "name": "fetch",
+                "arguments": "{\"resource\":\"rates\"}"})
+        })
+        .collect();
+    json!({"type": "result", "text": "", "stop": "tools", "toolCalls": calls})
 }
 
 /// 取数工具:进入 execute 就挂起,直到进程终止把它丢掉。
@@ -245,26 +251,30 @@ struct Crash {
     cold: Vec<Value>,
     /// 显式恢复之后读到的公开工具事实。
     recovered: Vec<Value>,
+    /// 显式恢复之后卷上的终值记录。
+    settled: Vec<Value>,
     /// 取数工具的真实执行次数。
     executed: usize,
     /// 冷服务器上的模型调用次数。
     sampling: usize,
 }
 
-async fn crash_window(replay: Replay) -> Crash {
+/// 一批 `count` 项串行派发的崩溃窗口:第一项进入 `execute` 后进程终止,
+/// 它之后的项停在派发之前。
+async fn crash_window(replay: Replay, count: usize) -> Crash {
     let directory = tempfile::tempdir().unwrap();
     let id = Uuid::new_v4().to_string();
     let executed = Arc::new(AtomicUsize::new(0));
     let probe = Probe::new(replay, Arc::clone(&executed));
     let first = server(
         directory.path(),
-        Script::new(vec![fetch_calls()]),
+        Script::new(vec![fetch_calls(count)]),
         probe.definition(),
     );
     let started = session(&first, &id).await;
     let main = conversation(&started);
     started.submit("r1", "question").unwrap();
-    // 工具已经进入 execute:外部动作发生在这里,回执还没提交。
+    // 第一项已经进入 execute:外部动作发生在这里,回执还没提交。
     probe.entered().await;
     let written = call_records(directory.path(), &id);
     // 关闭:取消在途执行、等待结算,不写停止裁决也不写终态。
@@ -283,16 +293,18 @@ async fn crash_window(replay: Replay) -> Crash {
     let cold = facts(&reopened, "r1", &main);
     assert!(reopened.recover().unwrap());
     let recovered = facts(&reopened, "r1", &main);
-    // 崩溃窗口之外没有多出一次派发:两档收尾后都只剩同一条调用。
+    let settled = call_records(directory.path(), &id);
+    // 崩溃窗口之外没有多出一次派发:收尾后每个调用只有一条终值记录。
     assert_eq!(
-        call_records(directory.path(), &id).len(),
-        1,
+        settled.len(),
+        count,
         "recovery closes the crash window instead of dispatching again"
     );
     let crash = Crash {
         written,
         cold,
         recovered,
+        settled,
         executed: executed.load(Ordering::SeqCst),
         sampling: cold_protocol.calls(),
     };
@@ -300,14 +312,90 @@ async fn crash_window(replay: Replay) -> Crash {
     crash
 }
 
+/// 一次停止窗口:第一项进入 `execute` 后取消 → 卷上记录与公开事实。
+struct Stop {
+    /// 停止批之后盘上的终值记录。
+    written: Vec<Value>,
+    /// 停止批之后读到的公开工具事实。
+    facts: Vec<Value>,
+    /// 取数工具的真实执行次数。
+    executed: usize,
+}
+
+async fn stop_window(replay: Replay, count: usize) -> Stop {
+    let directory = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let executed = Arc::new(AtomicUsize::new(0));
+    let probe = Probe::new(replay, Arc::clone(&executed));
+    let first = server(
+        directory.path(),
+        Script::new(vec![fetch_calls(count)]),
+        probe.definition(),
+    );
+    let started = session(&first, &id).await;
+    let main = conversation(&started);
+    started.submit("r1", "question").unwrap();
+    // 第一项已经进入 execute:停止只能收尾,不能让这次派发"没有发生"。
+    probe.entered().await;
+    let stopped = tokio::time::timeout(WAIT, started.cancel(CancelOptions::default()))
+        .await
+        .expect("the stop decision settles the in-flight dispatch")
+        .unwrap();
+    assert_eq!(stopped["status"], "cancelled");
+    let window = Stop {
+        written: call_records(directory.path(), &id),
+        facts: facts(&started, "r1", &main),
+        executed: executed.load(Ordering::SeqCst),
+    };
+    first.close().await;
+    window
+}
+
 /// status 之外,公开事实里点名这次调用的是它的错误码。
 fn error_code(item: &Value) -> Option<&str> {
     item["code"].as_str()
 }
 
+/// 一次停止在已派发调用上留下的形状:终态 `failed`、收束原因、材料保留。
+///
+/// 两档在进入 `execute` 之后必须给出同一份形状,所以期望值只写一次。
+fn stopped_shape(record: &Value) -> Value {
+    json!({
+        "status": record["status"],
+        "code": record["error"]["code"],
+        "prepared": record["prepared"],
+        "sources": record["sources"],
+    })
+}
+
+fn dispatched_shape() -> Value {
+    json!({"status": "failed", "code": "cancelled",
+        "prepared": {"resource": "rates"}, "sources": ["rates"]})
+}
+
+/// 按 callRef 找一条公开事实或卷上记录。
+fn of<'a>(items: &'a [Value], call_ref: &str) -> &'a Value {
+    items
+        .iter()
+        .find(|item| item["callRef"] == call_ref)
+        .expect("the call must have a fact")
+}
+
+fn call_ref(record: &Value) -> &str {
+    record["callRef"].as_str().unwrap()
+}
+
+/// 另一条记录:用来在两项批次里认出停在派发之前的那一项。
+fn sibling<'a>(records: &'a [Value], entered: &str) -> &'a Value {
+    records
+        .iter()
+        .find(|record| call_ref(record) != entered)
+        .expect("the batch has a second call")
+}
+
 #[tokio::test]
 async fn unsafe_registers_running_ahead_of_execute_and_the_crash_reads_result_unknown() {
-    let crash = crash_window(Replay::Unsafe).await;
+    let crash = crash_window(Replay::Unsafe, 1).await;
     // 崩溃窗口:调用已登记,结果未知;回执与证据都不在盘上。
     assert_eq!(crash.written.len(), 1);
     assert_eq!(crash.written[0]["status"], "running");
@@ -326,17 +414,97 @@ async fn unsafe_registers_running_ahead_of_execute_and_the_crash_reads_result_un
 }
 
 #[tokio::test]
-async fn safe_registers_nothing_ahead_of_execute_and_the_crash_reads_not_executed() {
-    let crash = crash_window(Replay::Safe).await;
-    // 崩溃窗口:执行前没有任何调用记录,声明之外什么都不在盘上。
-    assert!(crash.written.is_empty());
-    // 冷开:没有记录就是没有发生。
-    assert!(crash.cold.is_empty());
-    // 恢复按既有边界收尾:该调用保持 not-executed。
+async fn safe_entering_execute_leaves_the_crash_with_the_same_shape_as_unsafe() {
+    let crash = crash_window(Replay::Safe, 1).await;
+    // 派发前没有记录,但进入 execute 的那一刻写下了这一笔:材料随调用冻结。
+    assert_eq!(crash.written.len(), 1);
+    assert_eq!(crash.written[0]["status"], "running");
+    assert_eq!(crash.written[0]["prepared"], json!({"resource": "rates"}));
+    assert_eq!(crash.written[0]["sources"], json!(["rates"]));
+    // 冷开:已进入 execute → 已派发、无人确认,不是"没有发生"。
+    assert_eq!(crash.cold.len(), 1);
+    assert_eq!(crash.cold[0]["status"], "unknown");
+    assert_eq!(crash.cold[0]["name"], "fetch");
+    // 与 unsafe 同形:收尾原因是结果未知。
     assert_eq!(crash.recovered.len(), 1);
-    assert_eq!(crash.recovered[0]["status"], "not-executed");
-    assert_eq!(crash.recovered[0]["name"], "fetch");
+    assert_eq!(crash.recovered[0]["status"], "unknown");
+    assert_eq!(error_code(&crash.recovered[0]), Some("result-unknown"));
+    assert_eq!(crash.settled[0]["status"], "failed");
     // 两档都不自动重做:一次真实执行,零次重采样。
     assert_eq!(crash.executed, 1);
     assert_eq!(crash.sampling, 0);
+}
+
+#[tokio::test]
+async fn safe_before_execute_leaves_no_fact_and_recovery_reads_not_executed() {
+    let crash = crash_window(Replay::Safe, 2).await;
+    // 只有真正进入 execute 的那一项有事实;兄弟项停在派发之前。
+    assert_eq!(crash.written.len(), 1);
+    assert_eq!(crash.cold.len(), 1);
+    let entered = call_ref(&crash.written[0]).to_owned();
+    let pending = call_ref(sibling(&crash.settled, &entered)).to_owned();
+    // 冷开:没有记录就是没有发生,兄弟项连一条事实都没有。
+    assert!(
+        crash
+            .cold
+            .iter()
+            .all(|item| item["callRef"] != pending.as_str())
+    );
+    // 恢复:没有记录的那项仍是 not-executed,且没有可保留的材料。
+    assert_eq!(of(&crash.recovered, &pending)["status"], "not-executed");
+    assert_eq!(of(&crash.settled, &pending)["status"], "not-executed");
+    assert_eq!(of(&crash.settled, &pending)["prepared"], Value::Null);
+    assert!(of(&crash.settled, &pending).get("sources").is_none());
+    // 同一批里进入 execute 的那项仍按已派发收尾。
+    assert_eq!(of(&crash.recovered, &entered)["status"], "unknown");
+    // 两档都不自动重做:只有第一项真实执行,零次重采样。
+    assert_eq!(crash.executed, 1);
+    assert_eq!(crash.sampling, 0);
+}
+
+#[tokio::test]
+async fn stopping_a_safe_call_inside_execute_keeps_its_dispatch_fact() {
+    let stop = stop_window(Replay::Safe, 1).await;
+    // 已进入 execute:停止收尾留下派发事实,材料随调用冻结——不是 not-executed。
+    assert_eq!(stop.written.len(), 1);
+    let entered = call_ref(&stop.written[0]);
+    assert_eq!(stopped_shape(&stop.written[0]), dispatched_shape());
+    assert_eq!(of(&stop.facts, entered)["status"], "cancelled");
+    // 公开事实保留这次派发的材料归属(证据值按 `{value}` 内联)。
+    assert_eq!(
+        of(&stop.facts, entered)["prepared"],
+        json!({"value": {"resource": "rates"}})
+    );
+    assert_eq!(stop.executed, 1);
+}
+
+#[tokio::test]
+async fn stopping_a_safe_call_before_execute_keeps_it_not_executed() {
+    let stop = stop_window(Replay::Safe, 2).await;
+    // 同一批、同一次停止:进入 execute 的那项已派发,未进入的那项仍是没有发生。
+    assert_eq!(stop.written.len(), 2);
+    let entered = call_ref(&stop.written[0]).to_owned();
+    let pending = call_ref(sibling(&stop.written, &entered)).to_owned();
+    assert_eq!(stopped_shape(&stop.written[0]), dispatched_shape());
+    assert_eq!(of(&stop.written, &pending)["status"], "not-executed");
+    assert_eq!(of(&stop.written, &pending)["error"]["code"], "cancelled");
+    assert_eq!(of(&stop.written, &pending)["prepared"], Value::Null);
+    assert!(of(&stop.written, &pending).get("sources").is_none());
+    assert_eq!(of(&stop.facts, &pending)["status"], "not-executed");
+    assert!(of(&stop.facts, &pending).get("prepared").is_none());
+    assert_eq!(of(&stop.facts, &entered)["status"], "cancelled");
+    assert_eq!(stop.executed, 1);
+}
+
+#[tokio::test]
+async fn stopping_an_unsafe_call_keeps_the_shape_it_already_had() {
+    let stop = stop_window(Replay::Unsafe, 1).await;
+    // 回归锁:unsafe 本来就先登记 running,停止形状不因 replay 的收尾改动而变。
+    assert_eq!(stop.written.len(), 1);
+    assert_eq!(stopped_shape(&stop.written[0]), dispatched_shape());
+    assert_eq!(
+        of(&stop.facts, call_ref(&stop.written[0]))["status"],
+        "cancelled"
+    );
+    assert_eq!(stop.executed, 1);
 }

@@ -2,8 +2,9 @@
 //!
 //! 一个批次提交进它的目标对话(主 conversation、隔离调查或委派 child):调用
 //! 记录是 session 级事实,消息只进入所属对话,因此调查历史不会混入公开消息面。
-//! 调用在离开本进程之前是否已经登记为 running 由它声明的 replay 决定:
-//! `unsafe` 先登记,`safe` 只在终态那一批里留下材料。
+//! 调用在进入 `execute` 之前是否已经登记为 running 由它声明的 replay 决定:
+//! `unsafe` 在派发前先登记,`safe` 只在真正进入 `execute` 的那一刻登记;此后
+//! 两档同形——已派发、结果未知、材料保留。
 //! 超大参数(序列化 >64KB)只在内容寻址 artifact 里存一份全文:assistant 消息、
 //! call 记录与快照都携带 `argumentsRef`/`preparedRef` 标记(与工具证据同一
 //! 机制,可经 read_artifact 读回);序列化 >1MiB 的参数在派发前拒绝,外部动作
@@ -161,9 +162,9 @@ pub(crate) fn rejected(
 
 /// 把本次派发生效的材料写进调用记录:prepared 快照与冻结的 sources。
 ///
-/// 材料来源随调用冻结:后来刷新或删除定义不能改写它已经读过的材料。声明
-/// `replay: safe` 的调用靠它在终态那一批里留下同一份材料,`unsafe` 的调用
-/// 由 [`open_running`] 提前写下。`dispatchStarted` 只在原记录是声明占位
+/// 材料来源随调用冻结:后来刷新或删除定义不能改写它已经读过的材料。派发事实
+/// 由 [`open_running`] 写下——`unsafe` 在授权前、`safe` 在进入 `execute` 的
+/// 那一刻——终态再用这里补齐同一份。`dispatchStarted` 只在原记录是声明占位
 /// (false)时翻成 true:这份材料来自一次真的派发。
 pub(crate) fn freeze(
     base: &mut Value,
@@ -184,11 +185,14 @@ pub(crate) fn freeze(
     Ok(())
 }
 
-/// 在解释参数前先把模型原始事实与 prepared 快照持久为 running 调用。
+/// 写下一次派发的模型原始事实、prepared 快照与冻结的 sources。
 ///
-/// 这只属于声明 `replay: unsafe` 的派发:重复派发同一个调用在外部不安全,
-/// 因此崩溃留下的必须是"已发出、结果未知"。声明 `replay: safe` 的调用不
-/// 预登记,它的材料随终态那一批落盘(见 [`freeze`]),崩溃后保持未执行。
+/// 两档在进入 `execute` 之前都靠这一笔支撑收尾,区别只在**什么时候**调用它:
+/// 声明 `replay: unsafe` 的调用在授权前就登记,因为重复派发同一个调用在外部
+/// 不安全,崩溃留下的必须是"已发出、结果未知";声明 `replay: safe` 的调用在
+/// 真正进入 `execute` 的那一刻登记,派发之前什么都不写,崩溃于此之前保持
+/// `not-executed`。此后两档同形,停止、取消、期限与崩溃的收尾都读到同一条
+/// 已派发事实(见 [`stage_open_closures`])。
 ///
 /// 已被停止、失败或恢复批闭合的调用保持原状态:不再改写回 running。
 pub(crate) fn open_running(
@@ -531,8 +535,10 @@ pub(crate) fn close_stranded_closures(
 /// 闭合一个 turn 尚未配对的调用,保证历史始终可配对。
 ///
 /// 未派发的调用按 `not-executed` 闭合;已派发仍 `running` 的调用按
-/// `failed` + 收束原因闭合——外部结果未确认,不猜测。失败、停止与恢复
-/// 批次都经过这里。call 记录变更进 `changes`,回执消息值进 `messages`,
+/// `failed` + 收束原因闭合——外部结果未确认,不猜测。"是否已派发"只读持久
+/// 事实:显式 `dispatchStarted: false` 的声明占位是未派发,其余 running 记录
+/// (含 `safe` 在进入 `execute` 的那一刻写下的那一笔)都是已派发。失败、停止
+/// 与恢复批次都经过这里。call 记录变更进 `changes`,回执消息值进 `messages`,
 /// 由调用方成组入史。
 pub(crate) fn stage_open_closures(
     state: &SessionState,
