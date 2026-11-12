@@ -8,7 +8,9 @@
 //! 必要——同一测试二进制里的其它模块也只经 [`super::seam_guard`] 换槽。
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -21,7 +23,10 @@ use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::{ErrorData, ServerHandler};
 use serde_json::{Map, Value, json};
 
-use super::{client_from_running, seam_guard, set_require_mcp, set_stdio_transport};
+use super::{
+    McpCallResult, McpClient, McpToolPage, client_from_running, seam_guard, set_require_mcp,
+    set_stdio_transport,
+};
 use crate::{
     Advance, AgentServer, Authorize, Decision, Error, InteractiveChannel, LoopChannel, ModelStream,
     Protocol, Replay, ServerOptions, ToolDefinition, WorkflowChannel, WorkflowConfiguration,
@@ -360,9 +365,14 @@ async fn feature_on_assembly_execution_and_refresh() {
 async fn unconnected_source_and_missing_dependency_refuse() {
     let _seam = seam();
     let source = define_mcp_tools(
-        vec!["python".into(), "-m".into(), "mcp_demo".into()],
-        None,
-        None,
+        vec![
+            "python".into(),
+            "-m".into(),
+            "mcp_demo".into(),
+            format!("--token={LEAK}"),
+        ],
+        Some(vec![("API_TOKEN".into(), LEAK.into())]),
+        Some("declared_"),
     )
     .unwrap();
     let dir = Temp::new();
@@ -384,7 +394,7 @@ async fn unconnected_source_and_missing_dependency_refuse() {
         panic!("unconnected source must refuse assembly");
     };
     assert_eq!(error.code, "invalid-channel");
-    assert_eq!(error.details.unwrap()["reason"], "mcp-source-not-connected");
+    assert_named_by_prefix(error, "declared_", "mcp-source-not-connected");
 
     set_require_mcp(Some(Arc::new(|| {
         Err(Error::new("unsupported-capability", 400).with_details(json!({"capability": "mcp"})))
@@ -486,8 +496,13 @@ async fn failed_refresh_keeps_the_old_face_and_unknown_source_refuses() {
     )]);
     install(Arc::clone(&demo));
     let source = define_mcp_tools(
-        vec!["python".into(), "-m".into(), "mcp_demo".into()],
-        None,
+        vec![
+            "python".into(),
+            "-m".into(),
+            "mcp_demo".into(),
+            format!("--token={LEAK}"),
+        ],
+        Some(vec![("API_TOKEN".into(), LEAK.into())]),
         Some("mcp_"),
     )
     .unwrap();
@@ -522,6 +537,8 @@ async fn failed_refresh_keeps_the_old_face_and_unknown_source_refuses() {
         panic!("a listing without a name must keep the old face");
     };
     assert_eq!(error.code, "invalid-channel");
+    // 转换失败也只用声明前缀标识来源,不回显这份来源的启动参数。
+    assert_named_by_prefix(error, "mcp_", "mcp-tool-without-name");
     let unknown = server.refresh_mcp_tools(&other).await;
     let Err(unknown) = unknown else {
         panic!("a source that was not assembled is unknown");
@@ -619,6 +636,70 @@ async fn denied_execute_does_not_call_mcp() {
     set_stdio_transport(None);
 }
 
+/// 启动参数里的唯一假标记。装配失败的公开 `details` 不得出现它。
+const LEAK: &str = "LEAK-MARKER-7f31";
+
+/// 公开的失败分类标识全集。装配失败只能落到这四个之一。
+const REASONS: [&str; 4] = [
+    "unsupported-capability",
+    "connect-failed",
+    "handshake-failed",
+    "list-failed",
+];
+
+/// 任一公开错误面只有两个字段:宿主声明的前缀与分类标识。
+///
+/// 命令、命令行参数、环境变量值与子进程输出都不进入 `details`;这里对整份
+/// details 做文本断言,任何回显都会命中 [`LEAK`]。
+fn assert_named_by_prefix(error: Error, name_prefix: &str, reason: &str) {
+    let details = error.details.clone().expect("assembly failure has details");
+    assert!(
+        !details.to_string().contains(LEAK),
+        "启动参数进了公开 details: {details}"
+    );
+    assert_eq!(
+        details.as_object().unwrap().len(),
+        2,
+        "details 只带来源与分类: {details}"
+    );
+    assert_eq!(details["toolSource"], name_prefix);
+    assert_eq!(details["reason"], reason);
+}
+
+/// 连接阶段的分类标识还必须落在固定集合里。
+fn assert_assembly_failure(error: Error, name_prefix: &str, stage: &str) {
+    assert!(REASONS.contains(&stage), "{stage} 不在固定集合里");
+    assert_named_by_prefix(error, name_prefix, stage);
+}
+
+/// 只失败在 `tools/list` 的客户端:装配阶段之外的文本带上标记,用来证明
+/// 它被丢弃而不是转述。
+struct ListingFailure {
+    error: Error,
+}
+
+impl McpClient for ListingFailure {
+    fn close(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+
+    fn list_tools(
+        &self,
+        _cursor: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<McpToolPage, Error>> + Send + '_>> {
+        let error = self.error.clone();
+        Box::pin(async move { Err(error) })
+    }
+
+    fn call_tool(
+        &self,
+        _name: &str,
+        _arguments: Option<Map<String, Value>>,
+    ) -> Pin<Box<dyn Future<Output = Result<McpCallResult, Error>> + Send + '_>> {
+        Box::pin(async { Err(Error::new("tool-failed", 400)) })
+    }
+}
+
 #[tokio::test]
 async fn connect_failure_stores_nothing() {
     let _seam = seam();
@@ -626,8 +707,13 @@ async fn connect_failure_stores_nothing() {
         async { Err(Error::new("stdio-down", 500)) }.boxed()
     })));
     let source = define_mcp_tools(
-        vec!["python".into(), "-m".into(), "mcp_demo".into()],
-        None,
+        vec![
+            "python".into(),
+            "-m".into(),
+            "mcp_demo".into(),
+            format!("--token={LEAK}"),
+        ],
+        Some(vec![("API_TOKEN".into(), LEAK.into())]),
         None,
     )
     .unwrap();
@@ -635,7 +721,8 @@ async fn connect_failure_stores_nothing() {
     let Err(error) = error else {
         panic!("a transport failure must not store a connection");
     };
-    assert_eq!(error.code, "invalid-channel");
+    // 传输没能建立是 `connect-failed`;缺省前缀就是公开的来源标识。
+    assert_assembly_failure(error, "mcp_", "connect-failed");
     let dir = Temp::new();
     let created = AgentServer::create(ServerOptions {
         data_dir: dir.0.clone(),
@@ -659,6 +746,78 @@ async fn connect_failure_stores_nothing() {
         "mcp-source-not-connected"
     );
     set_stdio_transport(None);
+}
+
+/// 真实 stdio:子进程起来了但在 initialize 之前退出。
+///
+/// 没有装传输工厂,所以走的是生产路径的 [`super::stdio`]。命令参数与环境值
+/// 都带标记,失败回执只能认出声明前缀与阶段。
+#[tokio::test]
+async fn stdio_handshake_failure_echoes_only_the_declared_prefix() {
+    let _seam = seam();
+    let source = define_mcp_tools(
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "exit 1".into(),
+            format!("--token={LEAK}"),
+        ],
+        Some(vec![("API_TOKEN".into(), LEAK.into())]),
+        Some("leaky_"),
+    )
+    .unwrap();
+    let error = source.connect().await;
+    let Err(error) = error else {
+        panic!("a child that exits before initialize must fail the assembly");
+    };
+    assert_assembly_failure(error, "leaky_", "handshake-failed");
+}
+
+/// 列举失败与传输失败分开:同一个 `invalid-channel`,阶段不同。
+#[tokio::test]
+async fn listing_failure_is_classified_without_the_client_text() {
+    let _seam = seam();
+    set_stdio_transport(Some(Arc::new(|_source| {
+        async {
+            Ok(Arc::new(ListingFailure {
+                error: Error::new("invalid-channel", 400)
+                    .with_details(json!({"reason": format!("lists broke {LEAK}")})),
+            }) as Arc<dyn McpClient>)
+        }
+        .boxed()
+    })));
+    let source = define_mcp_tools(
+        vec!["sh".into(), "-c".into(), format!("echo {LEAK}")],
+        Some(vec![("API_TOKEN".into(), LEAK.into())]),
+        Some("flaky_"),
+    )
+    .unwrap();
+    let error = source.connect().await;
+    let Err(error) = error else {
+        panic!("a failing tools/list must not store a connection");
+    };
+    assert_assembly_failure(error, "flaky_", "list-failed");
+}
+
+/// 依赖缺失沿用 `unsupported-capability`,并带上同样的来源与阶段。
+#[tokio::test]
+async fn missing_dependency_is_classified_without_the_install_hint_text() {
+    let _seam = seam();
+    let source = define_mcp_tools(
+        vec!["sh".into(), "-c".into(), format!("echo {LEAK}")],
+        None,
+        Some("vendored_"),
+    )
+    .unwrap();
+    set_require_mcp(Some(Arc::new(|| {
+        Err(Error::new("unsupported-capability", 400)
+            .with_details(json!({"capability": "mcp", "install": format!("hint {LEAK}")})))
+    })));
+    let error = source.connect().await;
+    let Err(error) = error else {
+        panic!("a missing dependency must refuse the connect");
+    };
+    assert_assembly_failure(error, "vendored_", "unsupported-capability");
 }
 
 fn declared_configuration(name: &str, tools: &[&str]) -> WorkflowConfiguration {

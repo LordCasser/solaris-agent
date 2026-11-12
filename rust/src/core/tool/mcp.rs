@@ -4,6 +4,11 @@
 //! `connect` 直接返回带安装提示的 `unsupported-capability`。生产传输始终是
 //! stdio;测试替换 [`stdio_transport`] 为内存双工,握手、分页列出与
 //! `call_tool` 仍走真实客户端。
+//!
+//! 装配失败只对外表达两件事:来源是宿主声明的 `name_prefix`,失败属于哪个
+//! [`Stage`]。原始错误来自 rmcp 与 `std::io`,长度与内容不受本 crate 控制,
+//! 可能夹带路径、凭证或宿主不打算公开的启动参数,因此在叶子处丢弃,不进
+//! `details`。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -20,6 +25,8 @@ pub(crate) const MCP_INSTALL: &str = "cargo feature mcp (depend on rmcp 3.9.0)";
 pub struct McpDeclaredSource {
     pub command: Vec<String>,
     pub env: Option<Vec<(String, String)>>,
+    /// 注册名前缀,同时是装配失败时唯一公开的来源标识。
+    pub name_prefix: String,
 }
 
 /// 转换与刷新使用的客户端操作。签名不含 rmcp 类型。
@@ -167,42 +174,80 @@ pub(crate) fn seam_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 装配失败的阶段。公开 `details.reason` 只按这里分类。
+///
+/// 阶段由调用点决定,不解析错误文本:rmcp 与服务端给的字符串既不稳定,也
+/// 不属于本 crate 的合同。
+#[derive(Clone, Copy)]
+enum Stage {
+    /// 可选依赖缺失:feature 关闭或依赖钩子拒绝。
+    Unsupported,
+    /// 进程启动或传输建立失败。
+    Connect,
+    /// MCP initialize 握手失败。握手只有 stdio 实现,feature 关闭时不可达。
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+    Handshake,
+    /// `tools/list` 失败。
+    List,
+}
+
+impl Stage {
+    /// 公开的稳定分类标识。
+    fn reason(self) -> &'static str {
+        match self {
+            Stage::Unsupported => "unsupported-capability",
+            Stage::Connect => "connect-failed",
+            Stage::Handshake => "handshake-failed",
+            Stage::List => "list-failed",
+        }
+    }
+
+    /// 装配失败沿用的错误码。缺依赖保留它自己的家族,其余是 `invalid-channel`。
+    fn code(self) -> &'static str {
+        match self {
+            Stage::Unsupported => "unsupported-capability",
+            Stage::Connect | Stage::Handshake | Stage::List => "invalid-channel",
+        }
+    }
+}
+
 /// 连接一个已声明来源:握手并分页列出工具。
 ///
-/// 传输、握手或列表失败属于 `invalid-channel`,并在返回前关闭已打开的
-/// 会话,因此调用方什么都不保存。`io::Error` 在此显式转换,不落到
-/// `storage-failed`。
+/// 传输、握手或列表失败属于 `invalid-channel`(缺依赖为
+/// `unsupported-capability`),并在返回前关闭已打开的会话,因此调用方什么都
+/// 不保存。公开 `details` 只有来源前缀与阶段标识;原始错误在这里丢弃。
 pub(crate) async fn connect(source: &McpDeclaredSource) -> Result<McpConnection> {
-    require_mcp()?;
-    let server_id = source.command.join(" ");
+    let prefix = source.name_prefix.as_str();
+    require_mcp().map_err(|_| assembly_failure(prefix, Stage::Unsupported))?;
     let client = open_client(source)
         .await
-        .map_err(|error| connect_error(&server_id, error))?;
+        .map_err(|stage| assembly_failure(prefix, stage))?;
     let tools = match list_all(&*client).await {
         Ok(tools) => tools,
-        Err(error) => {
+        Err(_) => {
             client.close().await;
-            return Err(connect_error(&server_id, error));
+            return Err(assembly_failure(prefix, Stage::List));
         }
     };
     Ok(McpConnection {
         source: McpDeclaredSource {
             command: source.command.clone(),
             env: source.env.clone(),
+            name_prefix: source.name_prefix.clone(),
         },
-        server_id,
+        server_id: source.command.join(" "),
         client,
         tools,
     })
 }
 
-async fn open_client(source: &McpDeclaredSource) -> Result<Arc<dyn McpClient>> {
+async fn open_client(source: &McpDeclaredSource) -> std::result::Result<Arc<dyn McpClient>, Stage> {
     let factory = transport_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     if let Some(factory) = factory {
-        return factory(source).await;
+        return factory(source).await.map_err(|_| Stage::Connect);
     }
     #[cfg(feature = "mcp")]
     {
@@ -211,12 +256,7 @@ async fn open_client(source: &McpDeclaredSource) -> Result<Arc<dyn McpClient>> {
     #[cfg(not(feature = "mcp"))]
     {
         let _ = source;
-        Err(
-            Error::new("unsupported-capability", 400).with_details(json!({
-                "capability": "mcp",
-                "install": MCP_INSTALL,
-            })),
-        )
+        Err(Stage::Unsupported)
     }
 }
 
@@ -233,13 +273,15 @@ async fn list_all(client: &dyn McpClient) -> Result<Vec<McpToolListing>> {
     }
 }
 
-fn connect_error(server_id: &str, error: Error) -> Error {
-    if error.code == "invalid-channel" || error.code == "unsupported-capability" {
-        return error;
-    }
-    Error::new("invalid-channel", 400).with_details(json!({
-        "toolSource": server_id,
-        "reason": format!("{}: {error}", error.code),
+/// 装配失败的公开形状:来源只以宿主声明的 `name_prefix` 标识,失败只以
+/// [`Stage`] 的固定标识分类。
+///
+/// `name_prefix` 同时是工具名前缀,天然非秘密;缺省 `mcp_`,所以两个都用缺省
+/// 前缀的来源在诊断里不可区分——要唯一定位来源,宿主须给每个来源设不同前缀。
+fn assembly_failure(name_prefix: &str, stage: Stage) -> Error {
+    Error::new(stage.code(), 400).with_details(json!({
+        "toolSource": name_prefix,
+        "reason": stage.reason(),
     }))
 }
 
@@ -253,7 +295,7 @@ pub(crate) use stdio::client_from_running;
 #[cfg(feature = "mcp")]
 fn open_stdio(
     source: &McpDeclaredSource,
-) -> Pin<Box<dyn Future<Output = Result<Arc<dyn McpClient>>> + Send>> {
+) -> Pin<Box<dyn Future<Output = std::result::Result<Arc<dyn McpClient>, Stage>> + Send>> {
     let command = source.command.clone();
     let env = source.env.clone();
     Box::pin(async move { stdio::open(&command, env.as_deref()).await })
@@ -273,7 +315,7 @@ mod stdio {
     use serde_json::{Map, Value};
     use tokio::process::Command;
 
-    use super::{McpCallResult, McpClient, McpContent, McpToolListing, McpToolPage};
+    use super::{McpCallResult, McpClient, McpContent, McpToolListing, McpToolPage, Stage};
     use crate::errors::{Error, Result};
 
     struct StdioClient {
@@ -340,7 +382,10 @@ mod stdio {
             Box::pin(async move {
                 let running = self.running().await?;
                 let params = Some(PaginatedRequestParams::default().with_cursor(cursor));
-                let page = running.list_tools(params).await.map_err(service_error)?;
+                let page = running
+                    .list_tools(params)
+                    .await
+                    .map_err(|_| service_error())?;
                 Ok(McpToolPage {
                     tools: page
                         .tools
@@ -385,7 +430,7 @@ mod stdio {
             let response = running
                 .call_tool_once(params)
                 .await
-                .map_err(service_error)?;
+                .map_err(|_| service_error())?;
             let CallToolResponse::Complete(result) = response else {
                 return Err(Error::new("invalid-tool-result", 400));
             };
@@ -403,10 +448,12 @@ mod stdio {
         }
     }
 
+    /// 启动子进程并完成 initialize。两步各自失败在 [`Stage`] 上可区分:
+    /// 进程没能起来是 `connect-failed`,起来了但没握上手是 `handshake-failed`。
     pub(super) async fn open(
         command: &[String],
         env: Option<&[(String, String)]>,
-    ) -> Result<Arc<dyn McpClient>> {
+    ) -> std::result::Result<Arc<dyn McpClient>, Stage> {
         let mut process = Command::new(&command[0]);
         process.args(&command[1..]);
         if let Some(env) = env {
@@ -416,12 +463,8 @@ mod stdio {
             }
         }
         let transport =
-            TokioChildProcess::new(process.configure(|_command| {})).map_err(|error| {
-                Error::new("invalid-channel", 400).with_details(serde_json::json!({
-                    "reason": format!("io: {error}"),
-                }))
-            })?;
-        let running = ().serve(transport).await.map_err(service_error)?;
+            TokioChildProcess::new(process.configure(|_command| {})).map_err(|_| Stage::Connect)?;
+        let running = ().serve(transport).await.map_err(|_| Stage::Handshake)?;
         Ok(Arc::new(StdioClient::new(running)))
     }
 
@@ -436,10 +479,11 @@ mod stdio {
         Arc::new(StdioClient::new(running))
     }
 
-    fn service_error(error: impl std::fmt::Display) -> Error {
-        Error::new("invalid-channel", 400).with_details(serde_json::json!({
-            "reason": format!("ServiceError: {error}"),
-        }))
+    /// 会话内的传输失败收敛为 `invalid-channel`。rmcp 的错误文本不进
+    /// `details`:列举失败由 [`super::Stage::List`] 分类,调用失败由执行路径
+    /// 自己的 `tool-failed` 表达。
+    fn service_error() -> Error {
+        Error::new("invalid-channel", 400)
     }
 }
 

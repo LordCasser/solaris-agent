@@ -82,6 +82,7 @@ impl McpToolSource {
         McpDeclaredSource {
             command: self.command.clone(),
             env: self.env.clone(),
+            name_prefix: self.name_prefix.clone(),
         }
     }
 }
@@ -128,7 +129,7 @@ pub(crate) fn convert_face(
     for tool in &connection.tools {
         if tool.name.is_empty() {
             return Err(Error::new("invalid-channel", 400).with_details(json!({
-                "toolSource": connection.server_id,
+                "toolSource": source.name_prefix(),
                 "reason": "mcp-tool-without-name",
             })));
         }

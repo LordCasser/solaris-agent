@@ -1041,7 +1041,7 @@ fn mcp_registration(
     for source in sources {
         let Some(connection) = source.connection() else {
             return Err(Error::new("invalid-channel", 400).with_details(json!({
-                "toolSource": source.command().join(" "),
+                "toolSource": source.name_prefix(),
                 "reason": "mcp-source-not-connected",
             })));
         };
