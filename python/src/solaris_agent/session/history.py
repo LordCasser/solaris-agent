@@ -17,7 +17,7 @@ from ..core.conversation import RECORD_KEY, message_key, read_messages
 from ..core.surface.views import bounds, message_page
 from ..core.tool import evidence, model_projection
 from ..errors import ServiceError
-from ..records import timeline
+from ..records import call_sources, timeline
 from ..util.json_copy import clone
 
 _CURSOR_FIELDS = {"sessionId", "channel", "branchId", "head", "untilCommit",
@@ -143,7 +143,10 @@ def authorize(session, view, conversation_key, messages) -> None:
 
     Follow message callRefs and actual coordination references inside the same
     snapshot. Neither the full call table nor all declared sources authorize a
-    history. Raw covered messages remain the source basis after compaction.
+    history. Each original call is read with its frozen sources: the set saved
+    on that call, otherwise the snapshot's `toolSources`. A name missing from
+    the live registry is not an empty grant. Raw covered messages remain the
+    source basis after compaction.
     """
     session._check("read")
     conversations = {value["conversationId"]: key
@@ -173,10 +176,26 @@ def authorize(session, view, conversation_key, messages) -> None:
                     # A parse rejection carries no prepared resource or result.
                     continue
                 prepared = _prepared(session, call)
-                session._check_tool("read", {"name": call["name"],
-                                            "arguments": clone(prepared)})
+                session._check_tool(
+                    "read", {"name": call["name"], "arguments": clone(prepared)},
+                    sources=_frozen_sources(view.records, call))
                 pending.extend(_target_messages(
                     session, view, call, prepared, conversations))
+
+
+def _frozen_sources(records, call) -> list:
+    """The material sources a current read of this original call must present.
+
+    Prefer the set frozen on the call when dispatch saved it. Otherwise use
+    the same session-snapshot resolution as fact reads. Never consult the
+    live tool face: a later refresh that drops the name must not narrow the
+    closure to an empty list.
+    """
+    frozen = call_sources(call)
+    if frozen is not None:
+        return frozen
+    from .fact_read import snapshot_tool_sources
+    return snapshot_tool_sources(records, call["name"])
 
 
 def _prepared(session, call):

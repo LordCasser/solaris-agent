@@ -17,6 +17,7 @@ import asyncio
 import inspect
 import json
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 from ...errors import ServiceError
 from ...records import call_sources, checkpoint
@@ -94,8 +95,9 @@ def _material_read(carrier, producer) -> dict:
 def _terminal_base(carrier, record, call, opened) -> dict:
     """The record a terminal is shaped from: tier-deferred, committed, or new.
 
-    A `safe` ordinary call commits its record with its terminal, so its batch
-    passes the base `receipt.open_dispatch` shaped for it. Every other path
+    `open_dispatch` shapes this base for an ordinary call. `unsafe` has
+    already committed it; `safe` commits the same base when the host callback
+    is entered, and the terminal still overlays this copy. Every other path
     reads the committed record, or builds the base a refusal still needs when
     the call was never registered.
     """
@@ -273,6 +275,22 @@ def _producer_sources(session, producer) -> list:
     return list(frozen) if frozen is not None else session._sources_for(producer)
 
 
+def _host_entry(carrier, record, call, prepared, sources, host):
+    """Persist the dispatch fact as the host callback is entered.
+
+    Stop and qualification checks run before this wrapper, so a `safe` call
+    that never reaches it still has no fact. `open_running` is idempotent:
+    `unsafe` already committed this record and is not appended again. After
+    this write, a crash, cancel, stop or deadline leaves a dispatched call
+    whose prepared snapshot and sources stay with it.
+    """
+    def entered(context):
+        receipt.open_running(carrier, call, record, prepared, sources=sources)
+        return host(context)
+
+    return entered
+
+
 async def _run_user_call(carrier, record, call, definition) -> None:
     """One host tool call: fix arguments, authorize, dispatch, settle."""
     try:
@@ -285,8 +303,9 @@ async def _run_user_call(carrier, record, call, definition) -> None:
     if _over_stored_limit(prepared):
         _reject(carrier, record, call, "tool-arguments-too-large")
         return
-    # The declaration decides what a crash may leave behind: an unsafe call is
-    # committed as running here, a safe one only with its terminal.
+    # `unsafe` is committed running before authorization. `safe` returns the
+    # same base with no journal write; that write happens as the host
+    # callback is entered, not with the terminal.
     opened = receipt.open_dispatch(carrier, call, record, prepared,
                                    sources=definition.sources,
                                    replay=definition.replay)
@@ -298,9 +317,15 @@ async def _run_user_call(carrier, record, call, definition) -> None:
     try:
         context = dispatch.tool_context(carrier, record, call, prepared)
         dispatch.check_execution(carrier)
+        # The fact lands inside the host callback, after this stop check and
+        # before the host body: the crash cut at `dispatch.execute`'s entry
+        # still sees no `safe` record.
+        host = SimpleNamespace(execute=_host_entry(
+            carrier, record, call, prepared, definition.sources,
+            definition.execute))
         with carrier._track_tool(call["callRef"]):
             value = await dispatch.execute(
-                definition, context, qualify=getattr(carrier, "qualify", None))
+                host, context, qualify=getattr(carrier, "qualify", None))
     except ServiceError as error:
         _fail(carrier, record, call, error.code, details=_error_details(error),
               opened=opened)

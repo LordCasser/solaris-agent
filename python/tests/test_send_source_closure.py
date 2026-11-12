@@ -312,8 +312,10 @@ class SendSourceClosureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied["code"], "forbidden")
         self.assertEqual(denied["details"]["constraint"], "material-read")
         self.assertEqual(denied["details"]["sourceTool"], "query")
+        # 派发拒绝已经把 producer 的 doc:a 冻在这条 call 上。下一轮模型上下文
+        # 按该冻结来源再做当前 read，同一宿主因此拒绝，turn 不能再完成。
         self.assertEqual(await submission.wait(),
-                         {"status": "completed", "output": "done"})
+                         {"status": "failed", "code": "forbidden"})
 
     async def test_a_refreshed_tool_face_keeps_the_recorded_sources(self):
         send_gate, send_ready, child_gate = (asyncio.Event(), asyncio.Event(),

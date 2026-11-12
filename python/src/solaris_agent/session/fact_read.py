@@ -1,7 +1,8 @@
 """Current read qualification of a fixed fact's original material closure.
 
-This reader consumes saved sources and prepared arguments. It neither resolves
-executable definitions nor changes History's existing authorization consumers.
+This reader consumes saved sources and prepared arguments. It does not resolve
+executable definitions. `snapshot_tool_sources` is the shared log lookup:
+History prefers a call's own frozen sources and falls back to it.
 """
 
 import json
@@ -18,6 +19,20 @@ from . import history, usage
 
 def _corrupt():
     return ServiceError("corrupt-session", 503)
+
+
+def snapshot_tool_sources(records, name) -> list:
+    """Copy one tool's sources from the session snapshot, not the live registry.
+
+    A name the saved `toolSources` map never declared cannot prove the
+    original grant. That is authorization-unavailable, not an empty list.
+    Fact reads call this directly. History calls it only when the call
+    record itself has no frozen `sources`.
+    """
+    sources = tool_sources(records, name)
+    if sources is None:
+        raise ServiceError("authorization-unavailable", 503)
+    return sources
 
 
 def _invalid_constant(_value):
@@ -54,9 +69,7 @@ class MaterialRead:
             # Unknown/parse-rejected declarations carry activity, not values.
             done.add(identity)
             return
-        sources = tool_sources(view.records, call.get("name"))
-        if sources is None:
-            raise ServiceError("authorization-unavailable", 503)
+        sources = snapshot_tool_sources(view.records, call.get("name"))
         if call.get("prepared") is None:
             raise _corrupt()
         if identity not in self.prepared:

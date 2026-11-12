@@ -50,7 +50,8 @@ def define_tool(*, name, description, parameters, execute, parse=None, to_model=
     text, and `replay` declares whether a repeated dispatch of the same call
     is externally safe. That declaration decides the call's pre-dispatch
     fact: an `unsafe` call is committed as `running` before it leaves this
-    process, a `safe` one only with its terminal.
+    process. A `safe` one stays unrecorded until its host callback is
+    entered, and a crash before that entry leaves it not-executed.
     """
     if not isinstance(name, str) or _NAME.fullmatch(name) is None:
         raise ServiceError("invalid-tool")

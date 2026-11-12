@@ -765,16 +765,23 @@ class Session:
         require_authority(self.authorize, action, channel=self.channel.name,
                           session_id=self.session_id, principal=self.principal)
 
-    def _check_tool(self, action, tool) -> None:
+    def _check_tool(self, action, tool, *, sources=None) -> None:
         """Check one action that reads a specific tool's committed material.
 
         A fact or evidence read names the tool whose sources bound it, so the
         host sees the same `tool`+`sources` shape a dispatch authorization
         carries and can decide per resource rather than per action name.
+        History passes the call's frozen sources. Other callers still resolve
+        the live declaration; an omitted `sources` is that lookup, while an
+        explicit list — including an empty one — is used as given.
         """
+        if sources is None:
+            sources = self._sources_for(tool)
+        else:
+            sources = list(sources)
         access = {"action": action, "channel": self.channel.name,
                   "sessionId": self.session_id, "principal": self.principal,
-                  "tool": tool, "sources": self._sources_for(tool)}
+                  "tool": tool, "sources": sources}
         allowed = self.authorize(access)
         if allowed is True:
             return

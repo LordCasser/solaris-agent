@@ -2,22 +2,21 @@
 
 `define_tool(..., replay="safe"|"unsafe")` declares whether a repeated
 dispatch of the same call is externally safe. That declaration decides the
-fact a crash leaves behind, so the crash image here is the fsynced journal
-read at the instant the dispatch is about to leave the process: the receipt
-is not there yet. Reopening that prefix is what a crash inside the handler
-leaves.
+fact a crash leaves behind. Two cuts of the fsynced journal are used:
 
-- `unsafe` (the default): the call was committed as `running` before the
-  dispatch, so the reopened session reads it as a dispatched call whose
-  outcome is unconfirmed.
-- `safe`: nothing was committed, so the reopened call has no fact at all and
-  recovery closes it as one that certainly did not run.
+- at `dispatch.execute`'s entry, before the host callback runs;
+- at the first line of the host callback, after that entry and before the
+  receipt.
 
-Neither tier is dispatched again: recovery only settles what the crash left,
-and a repeated input returns that settled result. The `unsafe` shape already
-held under the old implementation; the `safe` shape did not — it closed as a
-dispatched, unconfirmed call — which is why the safe test is the
-red-before-green evidence for this change.
+`unsafe` (the default) is committed `running` before the dispatch, so both
+cuts reopen as a dispatched call whose outcome is unconfirmed. `safe` writes
+nothing before the host callback: the earlier cut has no call fact and
+recovery closes it `not-executed` with no prepared snapshot or sources. Once
+the callback has been entered, both tiers leave the same shape — dispatched,
+result unknown, prepared and sources kept — and `not-executed` is not used.
+A stop inside that callback closes `failed`/`cancelled` and keeps the same
+materials. Neither tier is dispatched again: recovery only settles what was
+left, and a repeated input returns that settled result.
 """
 
 import asyncio
@@ -81,9 +80,9 @@ class ReplayTierTests(unittest.IsolatedAsyncioTestCase):
     async def _crash_image(self, *names):
         """Run one declaration, then keep the journal as it was at dispatch.
 
-        The cut is taken where the first call's dispatch leaves the process:
-        after every pre-dispatch commit this implementation writes and before
-        the host action and its receipt. A crash there leaves that prefix.
+        The cut is the fsynced prefix at `dispatch.execute`'s entry, before
+        the host callback. A `safe` call has not been entered yet, so this
+        prefix still has no call fact. The after-entry cut is a separate test.
         """
         session_id = str(uuid4())
         path = self.data_dir / "chat" / (session_id + ".jsonl")
@@ -177,7 +176,12 @@ class ReplayTierTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(session.recover())
         self.assertEqual((counted, protocol.calls), ([], 0))
         self.assertEqual(self._facts(session), {ref: ("not-executed", "result-unknown")})
-        self.assertEqual(session._calls[ref]["status"], "not-executed")
+        settled = session._calls[ref]
+        self.assertEqual(settled["status"], "not-executed")
+        # Not entered: nothing was prepared or sourced, and recovery must not
+        # invent those materials.
+        self.assertIsNone(settled["prepared"])
+        self.assertNotIn("sources", settled)
         self.assertEqual(len(self._receipts(session, ref)), 1)
         self.assertFalse(session.recover())
         await self._settled(session, protocol, counted)
@@ -200,12 +204,73 @@ class ReplayTierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([session._calls[refs[name]]["status"]
                           for name in ("fetch", "peek")],
                          ["failed", "not-executed"])
+        pending = session._calls[refs["peek"]]
+        self.assertIsNone(pending["prepared"])
+        self.assertNotIn("sources", pending)
         for ref in refs.values():
             self.assertEqual(len(self._receipts(session, ref)), 1)
         await self._settled(session, protocol, counted)
 
+    async def test_a_safe_call_that_entered_execute_reopens_as_dispatched(self):
+        """A crash after the host callback starts leaves a dispatched call.
+
+        The cut is the fsynced prefix at the first line of the host body:
+        the dispatch fact is already durable and the receipt is not.
+        """
+        session_id = str(uuid4())
+        path = self.data_dir / "chat" / (session_id + ".jsonl")
+        counted = []
+        images = []
+
+        def execute(_context):
+            counted.append(_context["callRef"])
+            if not images:
+                images.append(path.read_bytes())
+            return {"received": "peek"}
+
+        self.server = make_interactive_server(
+            self.data_dir,
+            ScriptProtocol([tool_result(("peek", '{"q": "v"}')),
+                            text_result("after")]),
+            tools=["peek"],
+            registered=[define_tool(name="peek", description="Read one record.",
+                                    parameters=PARAMETERS, sources=["rates"],
+                                    replay="safe", execute=execute)])
+        session = self.server.create_session(channel="chat", session_id=session_id,
+                                             principal=PRINCIPAL)
+        first = await session.submit(request_id="r1", content="go")
+        self.assertEqual(await first.wait(),
+                         {"status": "completed", "output": "after"})
+        self.assertEqual(counted, [self._declared(session)["peek"]])
+        self.assertEqual(len(images), 1)
+        await self._close()
+        path.write_bytes(images[0])
+
+        session, protocol, counted = await self._reopen(session_id, ["peek"])
+        ref = self._declared(session)["peek"]
+        self.assertIn(ref, session._calls)
+        record = session._calls[ref]
+        self.assertEqual(record["status"], "running")
+        self.assertEqual(record["prepared"], {"q": "v"})
+        self.assertEqual(record["sources"], ["rates"])
+        self.assertEqual(self._facts(session), {ref: ("unknown", None)})
+
+        self.assertTrue(session.recover())
+        self.assertEqual((counted, protocol.calls), ([], 0))
+        settled = session._calls[ref]
+        self.assertEqual(settled["status"], "failed")
+        self.assertEqual(settled["error"]["code"], "result-unknown")
+        self.assertEqual(settled["prepared"], {"q": "v"})
+        self.assertEqual(settled["sources"], ["rates"])
+        self.assertEqual(self._facts(session), {ref: ("unknown", "result-unknown")})
+        self.assertNotIn("not-executed",
+                         [status for status, _code in self._facts(session).values()])
+        self.assertEqual(len(self._receipts(session, ref)), 1)
+        self.assertFalse(session.recover())
+        await self._settled(session, protocol, counted)
+
     async def test_a_stop_inside_a_safe_dispatch_keeps_its_closure(self):
-        """A safe call has no pre-dispatch fact for a late result to rewrite."""
+        """A stop inside the host callback closes the call as dispatched."""
         session_id = str(uuid4())
         entered, release = asyncio.Event(), asyncio.Event()
         counted = []
@@ -225,8 +290,8 @@ class ReplayTierTests(unittest.IsolatedAsyncioTestCase):
                             text_result("after")]),
             tools=["peek"],
             registered=[define_tool(name="peek", description="Read one record.",
-                                    parameters=PARAMETERS, replay="safe",
-                                    execute=execute)])
+                                    parameters=PARAMETERS, sources=["rates"],
+                                    replay="safe", execute=execute)])
         session = self.server.create_session(channel="chat", session_id=session_id,
                                              principal=PRINCIPAL)
         submitted = await session.submit(request_id="r1", content="go")
@@ -237,10 +302,21 @@ class ReplayTierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await submitted.wait(), {"status": "cancelled"})
 
         ref = self._declared(session)["peek"]
-        # The stop batch paired the call as never executed because nothing
-        # was registered; the late result neither rewrites it nor pairs twice.
-        self.assertEqual(session._calls[ref]["status"], "not-executed")
-        self.assertEqual(self._facts(session), {ref: ("not-executed", "cancelled")})
+        # Entered execute: the stop closes failed/cancelled and keeps the
+        # prepared snapshot and sources. The late result neither rewrites
+        # that closure nor pairs a second receipt. not-executed does not appear.
+        record = session._calls[ref]
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error"]["code"], "cancelled")
+        self.assertEqual(record["prepared"], {"q": "v"})
+        self.assertEqual(record["sources"], ["rates"])
+        self.assertEqual(self._facts(session), {ref: ("cancelled", "cancelled")})
+        facts = session.tool_facts(
+            request_id="r1",
+            conversation_id=session.conversation["conversationId"])["items"]
+        self.assertEqual([item["status"] for item in facts], ["cancelled"])
+        self.assertEqual(facts[0]["prepared"], {"value": {"q": "v"}})
+        self.assertNotIn("not-executed", [item["status"] for item in facts])
         self.assertEqual(len(self._receipts(session, ref)), 1)
         self.assertEqual(counted, [ref])
 

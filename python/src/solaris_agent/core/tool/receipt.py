@@ -175,9 +175,11 @@ def open_dispatch(carrier, call, record, prepared, *, sources, replay) -> dict:
     leaves this process, so a crash inside the handler reopens as a dispatched
     call whose outcome is unconfirmed, never as a declaration whose call has no
     record at all. `safe` declares that repeating the dispatch is externally
-    safe, so it commits nothing yet: its record lands with its terminal in one
-    batch, and a crash before that commit leaves the call with no fact at all —
-    the host reads it as one that certainly did not run.
+    safe, so it commits nothing yet. The batch writes that same running record
+    through `open_running` at the moment the host callback is entered; a crash
+    before that write still leaves no call fact. Once the write has landed,
+    both tiers share one shape: dispatched, outcome unconfirmed, prepared
+    snapshot and sources kept.
 
     Both tiers carry the prepared snapshot and the material sources the
     dispatch was authorized with. An existing undispatched placeholder — a

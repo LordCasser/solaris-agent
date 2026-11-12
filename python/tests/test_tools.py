@@ -142,10 +142,10 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
             [tool_result(("echo", '{"word": "hi"}')), text_result("done")])
         self.assertEqual(view, {"status": "completed", "output": "done"})
         records = self._calls(session, "echo")
-        # The echo tool declares replay="safe": its record is written with
-        # the receipt, never as a pre-dispatch running marker.
+        # replay="safe" writes the running fact as the host callback is
+        # entered, then the receipt replaces it. Nothing is written before that.
         self.assertEqual([record["status"] for record in records],
-                         ["succeeded"])
+                         ["running", "succeeded"])
         terminal = records[-1]
         self.assertEqual(terminal["rawArguments"], '{"word": "hi"}')
         self.assertEqual(terminal["prepared"], {"word": "hi"})
@@ -313,7 +313,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         # writes a call record or reaches the host.
         self.assertEqual(len(self.executed), 1)
         self.assertEqual([record["status"] for record in self._calls(session, "echo")],
-                         ["succeeded"])
+                         ["running", "succeeded"])
 
     async def test_invalid_arguments_fail_the_call_without_dispatch(self):
         session, _protocol, view = await self._run(
