@@ -252,10 +252,15 @@ fn response_error(status: u16, code: Option<&str>) -> Error {
 /// 2xx 非 SSE 响应体只读前 64 KiB;多读的 1 字节只用于发现截断,不解码。
 const NON_SSE_LIMIT: usize = 64 * 1024;
 
+/// 流内落到 `model-error` 的 `error` 帧保留的 message 上限(UTF-8 字节,不拆码点)。
+const UPSTREAM_MESSAGE_BYTES: usize = 512;
+
 /// `error.code` / `error.type` 的 wire 词表,顺序与 [`response_error`] 相同:
 /// 上下文码优先于状态,401/403、429 之后是 ≥500。并发冲突与 429 同桶,
-/// 都是可重试的容量失败。
-const TOKEN_CLASSES: [(&[&str], &str, bool); 4] = [
+/// 都是可重试的容量失败。`api_error` 单独成不可重试桶:上游既用它表示瞬时
+/// 故障,也用它表示确定性失败(例如 reasoning 吃光输出预算),token 本身
+/// 不足以判可重试;它保留有界诊断,但不进入 `transport`。
+const TOKEN_CLASSES: [(&[&str], &str, bool); 5] = [
     (
         &["context_length_exceeded", "context_overflow"],
         "context-overflow",
@@ -293,7 +298,6 @@ const TOKEN_CLASSES: [(&[&str], &str, bool); 4] = [
     (
         &[
             "server_error",
-            "api_error",
             "internal_error",
             "internal_server_error",
             "bad_gateway",
@@ -307,6 +311,7 @@ const TOKEN_CLASSES: [(&[&str], &str, bool); 4] = [
         "transport",
         true,
     ),
+    (&["api_error"], "model-error", false),
 ];
 
 /// `error.code` 里携带的 HTTP 状态:100–599 的整数或纯数字串,bool 与自由文本不算。
@@ -319,7 +324,7 @@ fn status_number(value: Option<&Value>) -> Option<u16> {
     u16::try_from(number).ok().filter(|n| (100..=599).contains(n))
 }
 
-fn token_error(error: &Map<String, Value>) -> Option<Error> {
+fn token_class(error: &Map<String, Value>) -> Option<(&'static str, bool)> {
     for &(tokens, code, retryable) in &TOKEN_CLASSES {
         let hit = [error.get("code"), error.get("type")]
             .into_iter()
@@ -327,7 +332,7 @@ fn token_error(error: &Map<String, Value>) -> Option<Error> {
             .filter_map(Value::as_str)
             .any(|value| tokens.contains(&value));
         if hit {
-            return Some(model_error(code, retryable));
+            return Some((code, retryable));
         }
     }
     None
@@ -335,28 +340,99 @@ fn token_error(error: &Map<String, Value>) -> Option<Error> {
 
 /// 已解析的 `{"error":{...}}` 沿用非 2xx 的状态表;词未命中时看 `code` 里的状态。
 fn error_object(status: u16, error: &Map<String, Value>) -> Error {
-    if let Some(error) = token_error(error) {
-        return error;
+    if let Some((code, retryable)) = token_class(error) {
+        return model_error(code, retryable);
     }
     let embedded = status_number(error.get("code"))
         .filter(|status| matches!(status, 401 | 403 | 429) || *status >= 500);
     response_error(embedded.unwrap_or(status), None)
 }
 
-/// 已读到、且短到可以当诊断保留的 wire code。
-fn short_code(value: Option<&Value>) -> Option<&str> {
-    let text = value?.as_str()?;
-    let shaped = !text.is_empty()
+/// 流内 `error` 帧的分类。对象形状与 2xx 非 SSE 共用 [`TOKEN_CLASSES`]:
+/// 先 `error.code`、后 `error.type`,类顺序同 [`response_error`];词未命中时
+/// `error.code` 里的 401/403/429/≥500 回退状态表。其余形状和未命中 token
+/// 都是不可重试的 `model-error`,不是非 SSE 的 `invalid-request` 形状失败;
+/// 能收到诊断的帧另附有界的 `details.upstream`。
+fn stream_error(value: &Value) -> Error {
+    let Some(error) = value.as_object() else {
+        return model_error("model-error", false);
+    };
+    let (code, retryable) = match token_class(error) {
+        Some(placed) => placed,
+        None => {
+            if let Some(status) = status_number(error.get("code"))
+                .filter(|status| matches!(status, 401 | 403 | 429) || *status >= 500)
+            {
+                return response_error(status, None);
+            }
+            ("model-error", false)
+        }
+    };
+    let classified = model_error(code, retryable);
+    if code != "model-error" {
+        return classified;
+    }
+    match upstream_details(error) {
+        Some(details) => classified.with_details(details),
+        None => classified,
+    }
+}
+
+/// `text` 的最长 UTF-8 前缀,至多 `limit` 字节且不拆码点;第二个值是是否截断。
+fn utf8_prefix(text: &str, limit: usize) -> (&str, bool) {
+    if text.len() <= limit {
+        return (text, false);
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+/// 未分类 `error` 帧的有界诊断:只留受控形状的 `type` 与至多 512 字节的
+/// `message`,不复制原始对象、不解析嵌套、不写 `status`。
+fn upstream_details(error: &Map<String, Value>) -> Option<Value> {
+    let mut upstream = Map::new();
+    if let Some(token) = error
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|token| token_shaped(token))
+    {
+        upstream.insert("type".into(), json!(token));
+    }
+    if let Some(message) = error
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+    {
+        let (message, truncated) = utf8_prefix(message, UPSTREAM_MESSAGE_BYTES);
+        upstream.insert("message".into(), json!(message));
+        if truncated {
+            upstream.insert("truncated".into(), json!(true));
+        }
+    }
+    (!upstream.is_empty()).then(|| json!({"upstream": upstream}))
+}
+
+/// 受控短 token:非空、至多 64 字节、只含 ASCII 字母数字与 `_.:-`。
+fn token_shaped(text: &str) -> bool {
+    !text.is_empty()
         && text.len() <= 64
         && text
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'));
-    shaped.then_some(text)
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+}
+
+/// 已读到、且短到可以当诊断保留的 wire code。
+fn short_token(value: Option<&Value>) -> Option<&str> {
+    let text = value?.as_str()?;
+    token_shaped(text).then_some(text)
 }
 
 fn diagnostic_code(parsed: Option<&Value>) -> Option<&str> {
     let fields = parsed?.as_object()?;
-    short_code(fields.get("error")).or_else(|| short_code(fields.get("code")))
+    short_token(fields.get("error")).or_else(|| short_token(fields.get("code")))
 }
 
 /// 只有 2xx 非 SSE 的兜底错误附 `{status, code?}`:HTTP 状态与已读到的短 wire
@@ -432,11 +508,16 @@ mod non_sse {
             (json!({"error":{"code":"request_concurrency_exceeded"}}), "rate-limit", true),
             (json!({"error":{"type":"server_error"}}), "transport", true),
             (json!({"error":{"code":"engine_overloaded"}}), "transport", true),
+            // `api_error` 同时指瞬时故障与确定性失败,不能据 token 判可重试;
+            // 它是独立的不可重试桶,诊断不进非 SSE 的 details。
+            (json!({"error":{"type":"api_error","message":"sk-LEAK-MSG"}}), "model-error", false),
+            (json!({"error":{"code":"api_error"}}), "model-error", false),
             // 类的顺序与 response_error 一致:429 桶先于 ≥500,code 先于 type。
             (json!({"error":{"code":"rate_limit_exceeded","type":"server_error"}}), "rate-limit", true),
             (json!({"error":{"code":"concurrency_limit","type":"api_error"}}), "rate-limit", true),
-            // 未命中的自由文本与空对象落在 invalid-request。
+            // 未命中的自由文本与空对象仍落在非 SSE 的 invalid-request。
             (json!({"error":{"type":"invalid_request_error"}}), "invalid-request", false),
+            (json!({"error":{"type":"weird_error"}}), "invalid-request", false),
             (json!({"error":{"code":"unknown_parameter"}}), "invalid-request", false),
             (json!({"error":{}}), "invalid-request", false),
         ];
@@ -545,6 +626,229 @@ mod non_sse {
         let error = non_sse_error(200, &early, true);
         assert_eq!(error.code, "invalid-stream");
         assert_eq!(error.details, Some(json!({"status":200})));
+    }
+}
+
+#[cfg(test)]
+mod stream_error_frame {
+    use serde_json::{Value, json};
+
+    use super::{UPSTREAM_MESSAGE_BYTES, stream_error};
+    use crate::errors::Error;
+
+    fn classify(error: Value) -> Error {
+        stream_error(&error)
+    }
+
+    #[test]
+    fn the_gateway_frame_is_unretryable_and_keeps_its_bounded_diagnostic() {
+        let error = classify(json!({
+            "message": "OpenCode Go: an empty reply, budget spent on reasoning",
+            "type": "api_error"
+        }));
+        assert_eq!(error.code, "model-error");
+        assert!(!error.retryable);
+        assert_eq!(
+            error.details,
+            Some(json!({"upstream": {
+                "type": "api_error",
+                "message": "OpenCode Go: an empty reply, budget spent on reasoning"
+            }}))
+        );
+    }
+
+    #[test]
+    fn prose_never_changes_the_classification() {
+        let cases = [
+            (
+                json!({"type":"api_error","message":"do not retry"}),
+                "model-error",
+                false,
+            ),
+            (
+                json!({"type":"api_error","message":"try again shortly"}),
+                "model-error",
+                false,
+            ),
+            (
+                json!({"type":"server_error","message":"do not retry"}),
+                "transport",
+                true,
+            ),
+            (
+                json!({"type":"weird_error","message":"try again"}),
+                "model-error",
+                false,
+            ),
+        ];
+        for (error, code, retryable) in cases {
+            let classified = classify(error.clone());
+            assert_eq!(classified.code, code, "{error}");
+            assert_eq!(classified.retryable, retryable, "{error}");
+        }
+    }
+
+    #[test]
+    fn known_tokens_keep_the_response_error_order_and_buckets() {
+        let cases = [
+            (json!({"type":"server_error"}), "transport", true),
+            (json!({"type":"rate_limit"}), "rate-limit", true),
+            (
+                json!({"type":"context_length_exceeded"}),
+                "context-overflow",
+                false,
+            ),
+            (json!({"type":"authentication_error"}), "model-auth", false),
+            // 类顺序与 response_error 一致:context 先于 429,429 先于 ≥500;
+            // 同类内先 code 后 type。
+            (
+                json!({"code":"rate_limit","type":"context_length_exceeded"}),
+                "context-overflow",
+                false,
+            ),
+            (
+                json!({"code":"rate_limit","type":"authentication_error"}),
+                "model-auth",
+                false,
+            ),
+            (
+                json!({"code":"internal_error","type":"rate_limit"}),
+                "rate-limit",
+                true,
+            ),
+            (
+                json!({"code":"authentication_error","type":"server_error"}),
+                "model-auth",
+                false,
+            ),
+        ];
+        for (error, code, retryable) in cases {
+            let classified = classify(error.clone());
+            assert_eq!(classified.code, code, "{error}");
+            assert_eq!(classified.retryable, retryable, "{error}");
+            assert_eq!(classified.details, None, "{error}");
+        }
+    }
+
+    #[test]
+    fn numeric_codes_fall_back_to_the_status_table() {
+        let cases = [
+            (json!({"code":401}), "model-auth", false),
+            (json!({"code":"403"}), "model-auth", false),
+            (json!({"code":429}), "rate-limit", true),
+            (json!({"code":"429"}), "rate-limit", true),
+            (json!({"code":503}), "transport", true),
+            (json!({"code":"529"}), "transport", true),
+        ];
+        for (error, code, retryable) in cases {
+            let classified = classify(error.clone());
+            assert_eq!(classified.code, code, "{error}");
+            assert_eq!(classified.retryable, retryable, "{error}");
+            assert_eq!(classified.details, None, "{error}");
+        }
+        // 表外状态仍是不可重试的 model-error,不是非 SSE 的 invalid-request。
+        for status in [json!(400), json!(418), json!(200), json!("200")] {
+            let error = classify(json!({"code": status}));
+            assert_eq!(error.code, "model-error", "{status}");
+            assert!(!error.retryable, "{status}");
+            assert_eq!(error.details, None, "{status}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_token_is_model_error_with_its_token() {
+        let error = classify(json!({"type":"weird_error","message":"boom"}));
+        assert_eq!(error.code, "model-error");
+        assert!(!error.retryable);
+        assert_eq!(
+            error.details,
+            Some(json!({"upstream":{"type":"weird_error","message":"boom"}}))
+        );
+    }
+
+    #[test]
+    fn an_illegal_token_is_dropped_from_the_diagnostic() {
+        let long = "x".repeat(65);
+        for token in ["weird error", "bad/token", long.as_str(), "", "a\nb"] {
+            let error = classify(json!({"type":token,"message":"boom"}));
+            assert_eq!(error.code, "model-error", "{token:?}");
+            assert!(!error.retryable, "{token:?}");
+            assert_eq!(
+                error.details,
+                Some(json!({"upstream":{"message":"boom"}})),
+                "{token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_token_and_message_are_copied() {
+        let error = classify(json!({
+            "type": "weird_error",
+            "message": "boom",
+            "code": "weird_error",
+            "status": 500,
+            "nested": {"secret": "sk-LEAK"},
+            "ignored": "nope"
+        }));
+        assert_eq!(
+            error.details,
+            Some(json!({"upstream":{"type":"weird_error","message":"boom"}}))
+        );
+    }
+
+    #[test]
+    fn a_non_object_error_has_no_diagnostic() {
+        for value in [
+            json!("text"),
+            json!([]),
+            json!(42),
+            json!(true),
+            json!({"error":"nested"}),
+        ] {
+            let error = classify(value.clone());
+            assert_eq!(error.code, "model-error", "{value}");
+            assert!(!error.retryable, "{value}");
+            assert_eq!(error.details, None, "{value}");
+        }
+    }
+
+    #[test]
+    fn an_empty_error_object_has_no_upstream() {
+        let error = classify(json!({}));
+        assert_eq!(error.code, "model-error");
+        assert!(!error.retryable);
+        assert_eq!(error.details, None);
+    }
+
+    #[test]
+    fn a_message_over_the_bound_is_cut_on_a_character_boundary() {
+        let cases = [
+            (
+                "a".to_owned() + &"😀".repeat(130),
+                "a".to_owned() + &"😀".repeat(127),
+            ),
+            ("汉".repeat(200), "汉".repeat(170)),
+        ];
+        for (message, expected) in cases {
+            let error = classify(json!({"type":"weird_error","message":message.clone()}));
+            let upstream = &error.details.as_ref().expect("details")["upstream"];
+            assert_eq!(upstream["truncated"], json!(true), "{message:?}");
+            let kept = upstream["message"].as_str().expect("message");
+            assert_eq!(kept, expected, "{message:?}");
+            assert!(kept.len() <= UPSTREAM_MESSAGE_BYTES, "{message:?}");
+            assert!(message.len() > UPSTREAM_MESSAGE_BYTES, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn exactly_the_bound_is_not_truncated() {
+        let message = "😀".repeat(128);
+        assert_eq!(message.len(), UPSTREAM_MESSAGE_BYTES);
+        let error = classify(json!({"type":"weird_error","message":message.clone()}));
+        let upstream = &error.details.as_ref().expect("details")["upstream"];
+        assert_eq!(upstream["message"], message);
+        assert!(upstream.get("truncated").is_none());
     }
 }
 
@@ -759,7 +1063,9 @@ impl Protocol for ChatCompletions {
                     if done { Err(model_error("invalid-stream", false))?; }
                     if encoded == "[DONE]" { done = true; continue; }
                     let raw: Value = serde_json::from_str(&encoded).map_err(|_| model_error("invalid-stream", false))?;
-                    if raw.get("error").is_some_and(truthy) { Err(model_error("model-error", false))?; }
+                    if let Some(error) = raw.get("error").filter(|value| truthy(value)) {
+                        Err(stream_error(error))?;
+                    }
                     let choices = raw.get("choices").and_then(Value::as_array).ok_or_else(|| model_error("invalid-stream", false))?;
                     if let Some(usage) = raw.get("usage").filter(|v| !v.is_null()) {
                         let usage = normalized(usage)?;

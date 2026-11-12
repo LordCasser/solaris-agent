@@ -13,7 +13,7 @@
 F1 已落地：
 
 - `Protocol` trait（`async fn stream(&self, request: Value) -> Result<ModelStream>`）是可注入的发送面：入参 `{provider, payload, secret}`，产出 delta/usage/result 事件流，失败以 [`Error`](../errors.rs) 结束。测试用它注入替身。
-- `ChatCompletions` 是默认实现：OpenAI 兼容 SSE 流式协议，含请求翻译、文本/reasoning 有序 blocks、usage 归一、工具调用解码与错误分类。解析器保留既有帧格式；输出上限已换成语义正文与传输流两套独立计量（见下）。
+- `ChatCompletions` 是默认实现：OpenAI 兼容 SSE 流式协议，含请求翻译、文本/reasoning 有序 blocks、usage 归一、工具调用解码、流内 `error` 帧分类与错误诊断。解析器保留既有帧格式；输出上限已换成语义正文与传输流两套独立计量（见下）。
 
 未实现：其他协议。`estimate_input_tokens` 是唯一估算入口，F10-1 起由 [context/compaction](../core/context/compaction.rs) 的保留尾部预算检查调用；本目录不保存估算结果。
 
@@ -21,9 +21,27 @@ F1 已落地：
 
 | 文件 | 当前功能 |
 |---|---|
-| [`chat_completions.rs`](chat_completions.rs) | `ChatCompletions` wire 实现、`estimate_input_tokens` 输入估算（wire 输入 UTF-8 字节数除以 3）、SSE 帧解析、usage/工具调用归一、语义/传输双上限，以及 `non_sse_error` 对 2xx 非 SSE 响应体的有界分类。 |
+| [`chat_completions.rs`](chat_completions.rs) | `ChatCompletions` wire 实现、`estimate_input_tokens` 输入估算（wire 输入 UTF-8 字节数除以 3）、SSE 帧解析、usage/工具调用归一、语义/传输双上限、流内 `error` 帧分类与有界 `upstream` 诊断，以及 `non_sse_error` 对 2xx 非 SSE 响应体的有界分类。 |
 
 语义正文（`content`、`reasoning_content`、工具 `arguments` 的 UTF-8 字节）与传输层读到的原始字节分开计量。语义上限是匹配模型的 `min(maxOutputTokens, contextTokens) × 4`，夹在 1–8 MiB；传输上限是 `max(4 MiB, 语义 × 8)`，封顶 64 MiB。模型条目的 `streamByteLimit`（正整数，≤ 64 MiB）只替换传输上限。超限分别是不可重试的 `model-output-too-large` 与 `model-stream-too-large`。单个 SSE 帧和未收齐残留超过 1 MiB 也是 `model-stream-too-large`。已解析的 usage 在失败前已经交给 attempt 观测，不因随后超限丢掉。匹配模型用请求里的 wire 名（`wireModelId`，否则 `id`）。
+
+## 流内 `error` 帧
+
+SSE 帧里 `error` 为真时整帧失败，不再读该帧的 `choices`：该帧的 delta 不进入正文、blocks 或语义字节预算，之前已交出的 usage 保留。只有对象形状的 `error` 参与分类；为真但不是对象（字符串、数组、数字、布尔等）时是不可重试的 `model-error`，不附诊断。空对象同样是 `model-error`。
+
+对象按 `error.code`、`error.type` 查 [`TOKEN_CLASSES`](chat_completions.rs)（同类内先 code 后 type，类顺序同 `response_error`：context → 401/403 → 429 → ≥500；`api_error` 单独落在最后的 `model-error` 桶）。词未命中时，`error.code` 为整数或纯数字串且是 401/403/429/≥500 则走 `response_error(embedded, None)`。其余未命中 token 是不可重试的 `model-error`，不是非 SSE 的 `invalid-request`。
+
+`api_error` 单独成不可重试桶：上游既用它表示瞬时故障，也用它表示确定性失败（例如 reasoning 吃光输出预算），标成可重试会让宿主退避重试稳定复现，因此它不在 `transport` 桶。落到 `model-error` 的帧保留有界诊断：
+
+```json
+{"upstream": {"type": "api_error", "message": "…", "truncated": true}}
+```
+
+- `type` 只取 `error.type`，且仅当匹配 `^[A-Za-z0-9_.:-]{1,64}$` 才写；非法或缺失时不写。
+- `message` 只取 `error.message`，按 UTF-8 字节截到 512、不拆码点（`is_char_boundary`）；只有发生截断才写 `"truncated": true`，恰好 512 字节不写。
+- 不复制原始对象、不解析嵌套、不写 `status`；没有可保留字段（如空对象）时省略整个 `details`。
+
+已归入 context/auth/429/≥500 桶的帧不附 `details`。自然语言不参与分类，也不改变 `retryable`。诊断只存在于协议 [`Error`](../errors.rs) 上：attempt 记录与结果只记 `code`。
 
 ## 2xx 非 SSE 响应体
 
@@ -31,17 +49,20 @@ F1 已落地：
 
 2xx 且 `content-type` 不含 `text/event-stream` 时，只读前 64 KiB（多读 1 字节判断截断，该字节不解码也不保留）。有界文本开头能解析出一个完整 JSON 值且它是 `{"error":{...}}` 时，按 `error.code`、`error.type`（同类内先 code 后 type）归类，类顺序与 `response_error` 相同；值之后的字节丢弃，不复制正文或 `message`。值必须从第一字节开始（JSON 前的空白也拒绝），与 Python `raw_decode` 同口径。没有全局宽松解析开关；`tool_calls` 缺 `type` 仍视为 function，缺 `index` 仍拒绝。
 
+下表同时用于 2xx 非 SSE 的 `{"error":{...}}` 与流内 `error` 帧；最后两行的落点只在非 SSE 路径成立，流内未命中 token 与非对象 `error` 都是 `model-error`。
+
 | `error.code` 或 `error.type` | 稳定码 | retryable |
 | --- | --- | --- |
 | `context_length_exceeded`、`context_overflow` | `context-overflow` | false |
 | `authentication_error`、`permission_error`、`invalid_api_key`、`invalid_authentication`、`permission_denied`、`access_denied` | `model-auth` | false |
 | `rate_limit_exceeded`、`rate_limit_error`、`rate_limit`、`too_many_requests`、`insufficient_quota`；并发冲突 `concurrency_limit`、`concurrency_limit_exceeded`、`concurrency_exceeded`、`too_many_concurrent_requests`、`concurrent_requests`、`request_concurrency_exceeded` | `rate-limit` | true |
-| `server_error`、`api_error`、`internal_error`、`internal_server_error`、`bad_gateway`、`service_unavailable`、`gateway_timeout`、`upstream_error`、`overloaded`、`overloaded_error`、`engine_overloaded` | `transport` | true |
+| `server_error`、`internal_error`、`internal_server_error`、`bad_gateway`、`service_unavailable`、`gateway_timeout`、`upstream_error`、`overloaded`、`overloaded_error`、`engine_overloaded` | `transport` | true |
+| `api_error` | `model-error` | false |
 | `error.code` 为整数或纯数字串且是 401/403/429/≥500（上面的词未命中时） | 同 `response_error` | 同左 |
-| 其余 `{"error":{...}}`（形状/参数类，含空对象） | `invalid-request` | false |
-| 不是该形状（非 JSON、截断后无法解析、`error` 不是对象） | `invalid-stream` | false |
+| 其余 `{"error":{...}}`（形状/参数类，含空对象；非 SSE） | `invalid-request` | false |
+| 不是该形状（非 JSON、截断后无法解析、`error` 不是对象；非 SSE） | `invalid-stream` | false |
 
-最后一行在协议错误上附 `details={status, code?}`：HTTP 状态，以及已读到且匹配 `^[A-Za-z0-9_.:-]{1,64}$` 的短 wire code（字符串形式的 `error`，或对象上的 `code`）。不含正文、`message` 或原始字节。可分类的错误不设 `details`。该诊断只存在于协议 [`Error`](../errors.rs) 上：attempt 记录与结果只记 `code`。
+2xx 非 SSE 的最后一行在协议错误上附 `details={status, code?}`：HTTP 状态，以及已读到且匹配 `^[A-Za-z0-9_.:-]{1,64}$` 的短 wire code（字符串形式的 `error`，或对象上的 `code`）。不含正文、`message` 或原始字节。非 SSE 可分类的错误不设 `details`；流内 `model-error` 的诊断只按上一节的有界 `upstream` 形状。两类诊断都只存在于协议 [`Error`](../errors.rs) 上：attempt 记录与结果只记 `code`。
 
 ## 共同合同
 

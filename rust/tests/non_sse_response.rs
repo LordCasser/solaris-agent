@@ -266,6 +266,42 @@ async fn an_invalid_request_type_on_a_200_body_is_a_request_failure() {
 }
 
 #[tokio::test]
+async fn an_api_error_on_a_200_body_is_unretryable_model_error() {
+    let (outcome, attempt, _endpoint) = drive(Reply {
+        status: 200,
+        content_type: "application/json",
+        body: json!({
+            "error": {"type": "api_error", "message": "sk-LEAK-MESSAGE"}
+        })
+        .to_string()
+        .into_bytes(),
+        pause_after: None,
+    })
+    .await;
+    // 流内帧与本路径共用词表:`api_error` 不再进入可重试的 transport。
+    assert_failed(&outcome, &attempt, "model-error");
+    assert!(!outcome.to_string().contains("sk-LEAK"));
+}
+
+#[tokio::test]
+async fn an_unknown_token_on_a_200_body_stays_invalid_request() {
+    let (outcome, attempt, _endpoint) = drive(Reply {
+        status: 200,
+        content_type: "application/json",
+        body: json!({
+            "error": {"type": "weird_error", "message": "sk-LEAK-MESSAGE"}
+        })
+        .to_string()
+        .into_bytes(),
+        pause_after: None,
+    })
+    .await;
+    // 流内的未命中是 model-error;非 SSE 的未命中落点保持 invalid-request。
+    assert_failed(&outcome, &attempt, "invalid-request");
+    assert!(!outcome.to_string().contains("sk-LEAK"));
+}
+
+#[tokio::test]
 async fn a_body_that_is_not_an_error_object_stays_invalid_stream() {
     let bodies: [&[u8]; 4] = [
         b"not-json",
