@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::investigation::{self, Driven, Investigation};
 use crate::core::context::build_generation_messages;
@@ -19,7 +19,7 @@ use crate::core::execution::{
 };
 use crate::core::model::selection::{self, apply};
 use crate::core::model::{
-    Purpose, failed_attempt, pending_attempt, started_at, stopped_unknown_attempt,
+    Purpose, build_request, failed_attempt, pending_attempt, started_at, stopped_unknown_attempt,
     succeeded_attempt,
 };
 use crate::errors::{Error, Result};
@@ -367,6 +367,20 @@ impl WorkflowContext {
             &self.request_id(),
             Purpose::Answer,
         );
+        // 停止与期限先判:只有仍可执行的这次续行才读已保存的判定。
+        self.check()?;
+        // 崩溃可能正落在这条直接请求的失败已落盘、检查点没有该 key 的缓存之间:
+        // 稳定 key 的缓存条目只在采样完成之后才出现,失败则什么都不留,冻结请求与
+        // 结束它的 attempt 就是盘上仅有的身份。重入 `advance` 会重建同一份请求,
+        // 命中判定就重放它——不冻结新请求、不登记 attempt、不再派发。
+        let mut identity =
+            build_request(sampling, selected.messages(), &[], attribution.clone()).1;
+        if !sources.is_empty() {
+            identity["sources"] = json!(sources);
+        }
+        if let Some(verdict) = judged_sample(&self.session, &identity)? {
+            return Err(replayed(verdict));
+        }
         let Some((reference, request, secret)) = prepare(
             &self.session,
             sampling,
@@ -476,6 +490,68 @@ impl WorkflowContext {
         self.session
             .record_attempt(&self.request_id(), reference, terminal)?;
         Ok(())
+    }
+}
+
+/// 已提交日志里同一份直接请求已经判定的失败。
+///
+/// 身份是请求自身除 `frozenAt` 外的全部字段（见 [`semantics`]）：模型、payload、
+/// 归属与预算都冻结自已接纳的输入与它的命名配置，同一稳定 key 的重驱因此重建出
+/// 同一份值，不掺上一进程的时钟读数，也不需要新读一次时钟。命中即按记录里的
+/// `code` 与它允许保留的诊断失败——重发是宿主的新输入，不是这次重驱。
+fn judged_sample(
+    session: &Session,
+    request: &Value,
+) -> Result<Option<crate::core::surface::Verdict>> {
+    let identity = semantics(request);
+    let state = session.lock();
+    let records = state.journal.records();
+    let order = state.journal.order();
+    let attempts = crate::records::attempt::select_attempts(records, order)?;
+    for (id, frozen) in records {
+        let Some(reference) = id.strip_prefix("request:") else {
+            continue;
+        };
+        let mut matched: Vec<_> = attempts
+            .iter()
+            .filter(|attempt| attempt.request_reference == reference)
+            .collect();
+        if matched.is_empty() || semantics(frozen) != identity {
+            continue;
+        }
+        matched.sort_by_key(|attempt| attempt.number);
+        // 同一条请求重试过多次:第一个已判定的 attempt 就是这一轮的失败。
+        if let Some(verdict) = matched
+            .into_iter()
+            .find_map(|attempt| crate::core::surface::verdict_of(attempt.value))
+        {
+            return Ok(Some(verdict));
+        }
+    }
+    Ok(None)
+}
+
+/// 一次重驱能重建的请求身份。
+///
+/// `frozenAt` 是上一进程的时钟读数，不是被问的东西；其余每个字段都冻结自已接纳
+/// 的输入与它的配置，同一次重驱因此得到同一份值。
+fn semantics(request: &Value) -> Value {
+    let mut value = request.clone();
+    if let Some(object) = value.as_object_mut() {
+        object.remove("frozenAt");
+    }
+    value
+}
+
+/// 把重放的判定变成这次采样的失败,形状与一轮真实的失败相同。
+fn replayed(verdict: crate::core::surface::Verdict) -> Error {
+    let error = Error::model(
+        &verdict.code,
+        crate::core::surface::model_retryable(&verdict.code).unwrap_or(false),
+    );
+    match verdict.details {
+        Some(details) => error.with_details(details),
+        None => error,
     }
 }
 

@@ -29,7 +29,18 @@ fn own(request: &Value) -> Result<Owner<'_>> {
         conversation: optional_text(owner, "conversationKey")?,
     })
 }
-pub(super) fn owner<'a>(records: &'a Records, mut current: &'a Value) -> Result<Owner<'a>> {
+pub(super) fn owner<'a>(records: &'a Records, current: &'a Value) -> Result<Owner<'a>> {
+    let resolved = resolved(records, current)?;
+    check_owner(records, resolved)?;
+    Ok(resolved)
+}
+
+/// 只沿 summary 链解析冻结归属，不核对被引用的 input/turn/conversation。
+///
+/// 恢复读取一个输入的判定时只问「这条请求属于谁」：链条断了、同一摘要服务的
+/// 源请求与它自己写得不一样仍是损坏，但引用记录的现状（最新 turn、恢复换过
+/// 生命周期的调查）不参与判断——原请求的 owner 是冻结事实，恢复不改写它。
+pub(super) fn resolved<'a>(records: &'a Records, mut current: &'a Value) -> Result<Owner<'a>> {
     let mut seen = BTreeSet::new();
     loop {
         let resolved = own(current)?;
@@ -44,7 +55,6 @@ pub(super) fn owner<'a>(records: &'a Records, mut current: &'a Value) -> Result<
             }
             current = served;
         } else {
-            check_owner(records, resolved)?;
             return Ok(resolved);
         }
     }

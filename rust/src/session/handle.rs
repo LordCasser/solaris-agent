@@ -16,14 +16,14 @@ use super::driver::drive;
 use super::r#loop as loop_session;
 use super::state::{
     Finalize, INBOX_PREFIX, INPUT_PREFIX, SessionState, Target, change, deadline_of, input_id,
-    stopped_terminal, stopped_turn, turn_id,
+    settled_record, stopped_terminal, stopped_turn, turn_id,
 };
 use super::submission::Submission;
 use super::workflow;
 use crate::core::artifacts_dir;
 use crate::core::execution::{Resumed, continuations, resume_interrupted, unfinished};
 use crate::core::model::Sampling;
-use crate::core::surface::{loop_view, session_view, submission_view};
+use crate::core::surface::{judged_failure, loop_view, session_view, submission_view};
 use crate::definitions::{Channel, ToolDefinition, WorkflowChannel, WorkflowConfiguration};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
@@ -762,9 +762,11 @@ impl Session {
     /// ——期限先判,已过原期限的等待不可复活,沿既有 deadline 路径收尾。
     ///
     /// 收尾只落纯持久事实(design-f12 D3):已保存停止决定优先;中断输入先判
-    /// 自己的原期限——到期沿既有期限路径以 `deadline` 收尾,未到期才是没人
-    /// 判过的 `result-unknown`。interactive 在收尾后只丢弃过期队首,不晋升、
-    /// 不驱动、不重装调度,存活队首原地等待获准续行的 pump。
+    /// 自己的原期限——到期沿既有期限路径以 `deadline` 收尾,未到期则先读这一轮
+    /// 自己已经判定的失败(失败 attempt 已落盘而终态未提交),命中就带着它的
+    /// `code` 与允许的诊断重放,只有真的没人判过才是 `result-unknown`。
+    /// interactive 在收尾后只丢弃过期队首,不晋升、不驱动、不重装调度,存活队首
+    /// 原地等待获准续行的 pump。
     fn settle_interrupted(self: &Arc<Self>) -> Result<Option<Resume>> {
         // 只读发现中断;清槽发生在收尾或获准的续行内:被拒的 recover 不消耗
         // 中断,原输入保持恢复资格,获准后再次调用恢复同一输入。
@@ -784,16 +786,40 @@ impl Session {
         if !expired && self.resumable(&record) {
             return Ok(Some(Resume::ResumeWait(submission)));
         }
-        self.lock().recovering.take();
-        let code = if expired {
-            "deadline"
+        // 未到期的中断先读这一轮自己已经判定的失败:失败 attempt 已落盘而终态
+        // 未提交时,恢复重放那个判定,而不是把已判过的结局改写成「没人判过」。
+        // 诊断与 code 都读自同一条记录,所以既不重新派发也不重新推导原因。
+        let judged = if expired {
+            None
         } else {
-            "result-unknown"
+            let state = self.lock();
+            judged_failure(
+                state.journal.records(),
+                state.journal.order(),
+                &request_id,
+                record["turnId"].as_str(),
+                self.channel
+                    .is_interactive()
+                    .then_some(crate::core::conversation::RECORD_KEY),
+            )?
+        };
+        self.lock().recovering.take();
+        let (code, details) = match judged {
+            Some(verdict) => (verdict.code, verdict.details),
+            // 已过原期限按既有期限路径收尾:期限是比本轮判定更早成立的决定。
+            None if expired => ("deadline".to_owned(), None),
+            None => ("result-unknown".to_owned(), None),
         };
         if self.channel.is_interactive() {
-            self.settle_interrupted_turn(&submission, &request_id, code)?;
+            self.settle_interrupted_turn(&submission, &request_id, &code, details.as_ref())?;
         } else {
-            self.fail_input(&submission, &request_id, code, Finalize::Interrupted, None)?;
+            self.fail_input(
+                &submission,
+                &request_id,
+                &code,
+                Finalize::Interrupted,
+                details.as_ref(),
+            )?;
         }
         // 已保存的停止决定要求保留队列时,这次收尾没有丢弃它们:获准续行的
         // pump 提升队首,别把保留的输入留在无人推进的状态。丢弃过队列时提升
@@ -832,10 +858,10 @@ impl Session {
             return Ok(());
         }
         if stopped_turn(self.lock().stop.as_ref(), &current).is_some() {
-            return self.settle_interrupted_turn(submission, request_id, "cancelled");
+            return self.settle_interrupted_turn(submission, request_id, "cancelled", None);
         }
         if expired(deadline_of(&self.main_turn_record(record)).as_deref()) {
-            return self.settle_interrupted_turn(submission, request_id, "deadline");
+            return self.settle_interrupted_turn(submission, request_id, "deadline", None);
         }
         Ok(())
     }
@@ -1145,6 +1171,12 @@ impl Session {
 
     /// 提交一个终态 input 记录并发布投影;关闭或已收尾时不再写入或覆盖。
     ///
+    /// 只拒绝**已经写过终态**的那条记录:一条已保存的停止决定不让这里变成空操作
+    /// ——它点名自己的输入,于是停在"决定已存、终态未写"(崩溃窗口)的输入仍以
+    /// 自己的 `cancelled` 收尾,而不是把等待方留在永远不会结算的位置。`cancelled`
+    /// 由 [`stopped_terminal`] 在提交前改写产生,所以迟到的成功或失败也不会盖过
+    /// 那个决定。
+    ///
     /// 最终关闭门与 begin_close 共用 state 锁，且保留 qualify 错误优先；
     /// 关闭先行不调用 committed、不发布投影或 rearm，已采用响应保持原事实。
     ///
@@ -1170,7 +1202,7 @@ impl Session {
     ) -> Result<()> {
         let mut state = self.lock();
         qualify(&state)?;
-        if self.closing() || state.settled_for(request_id) {
+        if self.closing() || state.input(request_id).is_none_or(settled_record) {
             return Ok(());
         }
         let record = stopped_terminal(state.stop.as_ref(), &record).unwrap_or(record);
@@ -1756,7 +1788,7 @@ impl Resume {
                 let turn = record["turnId"].as_str().unwrap_or_default().to_owned();
                 crate::core::conversation::delegation::resume_after_restart(
                     session, &record, &turn,
-                );
+                )?;
                 session.notify_waiters();
                 start(session, &submission, &submission.request_id);
                 Ok(true)

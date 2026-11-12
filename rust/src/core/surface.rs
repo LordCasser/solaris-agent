@@ -12,6 +12,7 @@ mod request;
 mod response;
 mod tool_events;
 mod usage;
+mod verdict;
 mod views;
 
 pub(crate) use activity::{ActivityRuntime, activity_view};
@@ -23,4 +24,7 @@ pub(crate) use response::response_view;
 pub(crate) use tool_events::ToolEventCursor;
 
 pub(crate) use usage::usage_view;
-pub(crate) use views::{DEFAULT_LIMIT, loop_view, message_page, session_view, submission_view};
+pub(crate) use verdict::{Verdict, judged as judged_failure, verdict_of};
+pub(crate) use views::{
+    DEFAULT_LIMIT, loop_view, message_page, model_retryable, session_view, submission_view,
+};

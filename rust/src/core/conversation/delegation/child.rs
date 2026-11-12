@@ -1412,7 +1412,11 @@ pub(crate) async fn continue_child(
     let Some(child_turn) = child_turn else {
         return;
     };
-    resume_after_restart(session, record, &child_turn);
+    // 子树收束读的是已提交的判定;读不出来(会话损坏)就不在这个位置继续派发:
+    // child 保持 working 且没有驱动,下一次获准的恢复按同一规则处置它。
+    if resume_after_restart(session, record, &child_turn).is_err() {
+        return;
+    }
     let finished = spawn_with(
         session,
         record,
@@ -1425,13 +1429,21 @@ pub(crate) async fn continue_child(
     let _ = finished.await;
 }
 
-/// 恢复重启前的子树:挂起等待的 child 续跑,其余以 result-unknown 闭合。
+/// 恢复重启前的子树:挂起等待的 child 续跑,其余按这一轮自己的判定闭合。
 ///
 /// 只有仍 working 的 child 才是重启中断的位置:它要么重建已接纳的等待,要么连子树
-/// 以 `result-unknown` 收束。已到终态的 child 保持原样——`stage_cascade` 对它不落
-/// 任何变更,闭合它只会提交空批次。仍握着自己驱动任务的 child 也不是重启位置:同一
-/// 进程里续行同一棵树时不得在它旁边再起第二条驱动。
-pub(crate) fn resume_after_restart(session: &Arc<Session>, record: &Value, turn_id: &str) {
+/// 收束。收束的原因读自该 child **自己** conversation/turn 上的最后一条 answer
+/// attempt——崩溃可能正落在那次失败已落盘、child 终态未提交之间,那一轮的判定就是
+/// 它的终态原因;只有真的没人判过才是 `result-unknown`。child 终态只写 `code`:
+/// 这条对话没有诊断字段,失败 attempt 允许保留的那份仍留在
+/// `attempt:<requestRef>:<n>.error.details`。已到终态的 child 保持原样——`stage_cascade`
+/// 对它不落任何变更,闭合它只会提交空批次。仍握着自己驱动任务的 child 也不是重启
+/// 位置:同一进程里续行同一棵树时不得在它旁边再起第二条驱动。
+pub(crate) fn resume_after_restart(
+    session: &Arc<Session>,
+    record: &Value,
+    turn_id: &str,
+) -> Result<()> {
     for key in state::children_of(session, turn_id) {
         let child_turn = match session.lock().child(&key) {
             Some(child) => {
@@ -1447,12 +1459,38 @@ pub(crate) fn resume_after_restart(session: &Arc<Session>, record: &Value, turn_
         };
         if state::suspended_wait(session, Target::Child(&key), &child_turn).is_some() {
             spawn(session, record, &key, None);
-            resume_after_restart(session, record, &child_turn);
+            resume_after_restart(session, record, &child_turn)?;
         } else {
-            let _ = close_subtree(session, &key, "failed", "result-unknown");
+            let code = judged_code(session, &key, &child_turn)?;
+            let _ = close_subtree(
+                session,
+                &key,
+                "failed",
+                code.as_deref().unwrap_or("result-unknown"),
+            );
             wait_graph::notify(session);
         }
     }
+    Ok(())
+}
+
+/// 一个 child 自己那一轮已经判定的失败码;没有判定时为 `None`。
+fn judged_code(session: &Session, key: &str, turn: &str) -> Result<Option<String>> {
+    let state = session.lock();
+    let Some(request_id) = state
+        .child(key)
+        .and_then(|child| child.conversation["requestId"].as_str())
+    else {
+        return Ok(None);
+    };
+    Ok(crate::core::surface::judged_failure(
+        state.journal.records(),
+        state.journal.order(),
+        request_id,
+        Some(turn),
+        Some(key),
+    )?
+    .map(|verdict| verdict.code))
 }
 
 /// 一个 child 是否仍握着自己的驱动任务。

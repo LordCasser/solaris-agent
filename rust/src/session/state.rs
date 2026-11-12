@@ -826,7 +826,8 @@ pub(crate) fn stopped_terminal(stop: Option<&Value>, record: &Value) -> Option<V
     }
     let mut stopped = record.clone();
     if let Some(object) = stopped.as_object_mut() {
-        for key in ["code", "blockedAt", "failedAt", "completedAt"] {
+        // 诊断与 code 一起被决定替换:取消终态不经营上一次原因,只报决定本身。
+        for key in ["code", "details", "blockedAt", "failedAt", "completedAt"] {
             object.remove(key);
         }
     }

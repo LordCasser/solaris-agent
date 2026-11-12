@@ -227,11 +227,15 @@ impl Session {
     /// 恢复收尾段的中断输入收尾(design-f12 D3):与执行链失败同批落盘
     /// (followUp 处置、steer 退化、已保存停止决定优先),但不推进队列——
     /// 晋升与派发是续行,被拒的 recover 不得在此启动任何输入。
+    ///
+    /// `details` 是这条 turn 自己那轮已经落盘的失败诊断:恢复重放的是同一份
+    /// 判定,因此与执行链失败一样过写入前那道门;没人判过的中断不带它。
     pub(crate) fn settle_interrupted_turn(
         self: &Arc<Self>,
         submission: &Submission,
         request_id: &str,
         code: &str,
+        details: Option<&Value>,
     ) -> Result<()> {
         let turn = self.turn_of(request_id)?;
         self.close_turn(
@@ -241,8 +245,7 @@ impl Session {
             "failed",
             None,
             Some(code),
-            // 崩溃丢掉的结局没有可重放诊断,也不追加上游块。
-            None,
+            details,
             None,
             None,
             &[],
