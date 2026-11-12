@@ -159,9 +159,6 @@ _TOKEN_CLASSES = (
 )
 # A retained diagnostic code, never a message or body fragment.
 _CODE_TOKEN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
-# A gateway can repeat the whole prompt in `error.message`; this bound is
-# what keeps a retained message from carrying it.
-_UPSTREAM_MESSAGE_BYTES = 512
 
 
 def _status_number(value: Any) -> int | None:
@@ -206,30 +203,18 @@ def _from_error_object(status: int, error: dict) -> ModelError:
     return _response_error(status, None)
 
 
-def _utf8_prefix(text: str, limit: int) -> tuple[str, bool]:
-    """`text` cut to at most `limit` UTF-8 bytes, on a character boundary."""
-    # A lone surrogate has no UTF-8 form; replacing it keeps one malformed
-    # message from changing the failure this frame is classified as.
-    data = text.encode("utf-8", "replace")
-    if len(data) <= limit:
-        return data.decode("utf-8"), False
-    # Only the last, split character can be incomplete in this prefix, so
-    # ignoring those bytes leaves the longest boundary at or under the bound.
-    return data[:limit].decode("utf-8", "ignore"), True
-
-
 def _upstream_details(error: dict) -> dict[str, Any] | None:
-    """The token and bounded message of a frame no bucket could place."""
-    upstream: dict[str, Any] = {}
+    """The controlled token of a frame no bucket could place.
+
+    Only `error.type` is retained, and only when it is a token. A gateway can
+    repeat the offending request body in `error.message`, and prose cannot be
+    redacted reliably, so no part of the message is copied: the token is not
+    material by construction, and the classification never reads prose anyway.
+    """
     token = error.get("type")
     if isinstance(token, str) and _CODE_TOKEN.fullmatch(token):
-        upstream["type"] = token
-    message = error.get("message")
-    if isinstance(message, str) and message:
-        upstream["message"], truncated = _utf8_prefix(message, _UPSTREAM_MESSAGE_BYTES)
-        if truncated:
-            upstream["truncated"] = True
-    return {"upstream": upstream} if upstream else None
+        return {"upstream": {"type": token}}
+    return None
 
 
 def _stream_error(value: Any) -> ModelError:
@@ -242,8 +227,9 @@ def _stream_error(value: Any) -> ModelError:
     empty object, a token no bucket knows — is `model-error`: the stream had
     already started, so this is an upstream failure this protocol cannot
     place, not the non-SSE shape failure `invalid-request`, and it is not
-    retried. What no bucket placed keeps `details.upstream` so the host can
-    still tell a known cause from an unknown one; a placed frame adds nothing.
+    retried. What no bucket placed keeps its `error.type` token in
+    `details.upstream` so the host can still tell a known cause from an unknown
+    one; a placed frame adds nothing.
     """
     if not isinstance(value, dict):
         return ModelError("model-error")

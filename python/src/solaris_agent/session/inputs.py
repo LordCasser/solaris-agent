@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from ..core.model import public_diagnostics
 from ..core.surface import fact_scope, input_view
 from ..core.surface import inputs as projection
 from ..errors import ServiceError
@@ -97,10 +98,10 @@ def _has_material(result):
     """Whether this view asks about saved session material at all.
 
     Output and progress details are saved business values, so they always ask.
-    Error details ask only when they carry something besides the upstream
-    diagnostic excerpt: that excerpt is the provider's own account of a failed
-    response, not content this session read, so it is not material and needs
-    no `read` question. Any other detail — including a falsey value, which is
+    Error details ask only when they are not the token-only upstream
+    diagnostic: a controlled token cannot carry material, and it takes no part
+    in the classification, so reading it needs no `read` question. Any other
+    detail — including prose under `upstream`, and a falsey value, which is
     present by key — keeps the previous rule.
     """
     return ("output" in result or "details" in result["progress"]
@@ -108,11 +109,15 @@ def _has_material(result):
 
 
 def _material_details(error):
-    """Whether saved error details ask about material, not just the upstream."""
+    """Whether saved error details ask about material, not just the token.
+
+    The persist gate owns the accepted shape, so asking it is what keeps this
+    rule from drifting away from what a record may actually contain: whatever
+    it would refuse is not the token-only diagnostic and stays material.
+    """
     if "details" not in error:
         return False
-    details = error["details"]
-    return not (isinstance(details, dict) and set(details) == {"upstream"})
+    return public_diagnostics(error["details"]) is None
 
 
 def capture(session, full, physical_seq, request_id) -> CapturedInput:

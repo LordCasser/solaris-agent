@@ -67,7 +67,7 @@ context SHALL 不读 messages/response/prepared/artifact，不读取新 model �
 
 游标 SHALL 用标准库 canonical base64url/紧凑 JSON，精确绑定 `kind:inputs`、channel、sessionId、untilCommit、nextPosition，严格检查字段/整数/重新编码，并拒绝未来上界及不在固定集合内的下一位置。每次读取 SHALL 重新捕获当前实际 driving summary，不把活性或 grant 存入 token。后提交/rewind/cold 不改变旧游标事实集合及每项原版本/head/checkpoint；cold 不凭旧 working 值虚构本地驱动。
 
-`inputs.driving_runtime/prepare/qualify_delivery` SHALL 作为 find/list 的最小共享内部函数，保留 find 原 capture/read 顺序；list 不得逐项调用公开 find。首个宿主回调前 SHALL 固定整个上界 records/seq 及本页所有 item/result/producer 集合，范围错误在基础 metadata read 通过后交付。只对本页保留项执行原材料资格，无正文 metadata 不额外问询工具，未选中页的无关根来源不能阻塞本页。output/progress.details/error.details 按字段存在触发，包括 null/false；唯一的例外是终态诊断只有 `upstream` 这一键——上游诊断摘录不是会话材料。交付前 SHALL 再执行 metadata 和同一实际材料闭包当前 read，拒绝/Unknown/主体/close 整页零交付。读取 SHALL 零业务 callback、模型/工具/凭证/recover 及日志写入，不改变 progress writer 或既有事实/值入口。
+`inputs.driving_runtime/prepare/qualify_delivery` SHALL 作为 find/list 的最小共享内部函数，保留 find 原 capture/read 顺序；list 不得逐项调用公开 find。首个宿主回调前 SHALL 固定整个上界 records/seq 及本页所有 item/result/producer 集合，范围错误在基础 metadata read 通过后交付。只对本页保留项执行原材料资格，无正文 metadata 不额外问询工具，未选中页的无关根来源不能阻塞本页。output/progress.details/error.details 按字段存在触发，包括 null/false；唯一的例外是终态诊断的形状恰为 `{"upstream":{"type":<合法 token>}}`——受控 token 结构上不可能携带会话材料，也不参与分类。交付前 SHALL 再执行 metadata 和同一实际材料闭包当前 read，拒绝/Unknown/主体/close 整页零交付。读取 SHALL 零业务 callback、模型/工具/凭证/recover 及日志写入，不改变 progress writer 或既有事实/值入口。
 
 #### Scenario: 全分支和旧 loop 的固定接纳集合
 - **WHEN** 输入按逆字典序或同批接纳，随后跨branch/loop分页并发生新提交/rewind/cold
@@ -83,7 +83,7 @@ context SHALL 不读 messages/response/prepared/artifact，不读取新 model �
 
 `inputs.capture` SHALL 复用单 record `Journal.versions` 与固定 branch 的祖先 seq membership 选原版本。interactive 开放输入使用此次捕获原 branch head；终态使用原 turn 首次终态版本的实际 timeline node，未绑定 queued 使用接纳 node，discarded 使用原丢弃 node。公开 historyHead SHALL 保持可供 `messages` 使用的字符串 node，later turn/rewind 不得移动它；commitSeq 则仍表示本次物理捕获上界。workflow/loop SHALL 在原接纳至终态/下一轮接纳前区间和原 branch 内选最后 checkpoint，loop 原 round 独立，continuation 保自己的 input/branch 身份和固定继承投影；不得直接使用最新 Session `_workflow`。公开 phase/status/delivery/cancel/output/error/details SHALL 由纯 InputView 解释和复制，不从 saved/requests/candidate 猜业务进度，不读时钟制造新 deadline/取消。
 
-output、progress.details 和 error.details 的存在 SHALL 触发原材料读取检查，null/false 仍按键存在处理；唯一例外是终态诊断的键集合恰为 `{"upstream"}`——上游诊断摘录不是会话材料，SHALL NOT 触发材料 read，但仍 SHALL 先通过基础 metadata read。metadata-only 项仅需基础 read。producer 集合 SHALL 在首次授权回调前固定：interactive 只取原 historyHead 内主 conversation 消息，包含前轮已消费历史但不引入后来工具；workflow/loop 只取本 input 原根/后代，明确 continuation completed 根通过原 head 祖先前缀保持原 producer 归属。协调层 SHALL 复用 facts 原路径/scope 与 `MaterialRead` 的持久 sources/prepared 和系统材料闭包，不调用公开 tool_facts 重新 capture、不修改旧 History 授权，不臆造直接 request 工具 lineage。每次 metadata/producer read 前后及最终交付 SHALL 沿 usage helpers 核对固定 owner、当前主体及 lifecycle；准备后再次 metadata 与同一材料闭包当前 read，拒绝/Unknown/close/身份变化零交付。读取 SHALL 零业务 callback、模型/工具/凭证/恢复及日志写入，不创建运行句柄、ledger 或进度缓存。
+output、progress.details 和 error.details 的存在 SHALL 触发原材料读取检查，null/false 仍按键存在处理；唯一例外是终态诊断的形状恰为 `{"upstream":{"type":<合法 token>}}`——`type` SHALL 匹配 `^[A-Za-z0-9_.:-]{1,64}$`，受控 token 结构上不可能携带会话材料且不参与分类，SHALL NOT 触发材料 read，但仍 SHALL 先通过基础 metadata read。带 `message`/`truncated` 等其它键或其它形状的诊断 SHALL 按原规则触发材料 read。metadata-only 项仅需基础 read。producer 集合 SHALL 在首次授权回调前固定：interactive 只取原 historyHead 内主 conversation 消息，包含前轮已消费历史但不引入后来工具；workflow/loop 只取本 input 原根/后代，明确 continuation completed 根通过原 head 祖先前缀保持原 producer 归属。协调层 SHALL 复用 facts 原路径/scope 与 `MaterialRead` 的持久 sources/prepared 和系统材料闭包，不调用公开 tool_facts 重新 capture、不修改旧 History 授权，不臆造直接 request 工具 lineage。每次 metadata/producer read 前后及最终交付 SHALL 沿 usage helpers 核对固定 owner、当前主体及 lifecycle；准备后再次 metadata 与同一材料闭包当前 read，拒绝/Unknown/close/身份变化零交付。读取 SHALL 零业务 callback、模型/工具/凭证/恢复及日志写入，不创建运行句柄、ledger 或进度缓存。
 
 #### Scenario: 原输入状态和终态历史边界
 - **WHEN** generation 经过 accepted/generating/同步业务校验/终态，或 interactive queued/steer 共享 turn 后完成/取消且后来提交与切 branch
@@ -607,11 +607,11 @@ rawArguments 序列化后超过 64 KiB 时,`core/tool/receipt.py` SHALL 把 assi
 
 > 来源:根 change `close-contract-gaps` 的「流内 error 帧诊断」;Python 先落地内部事实(attempt 与终态),公开投影另行派发。
 
-`core/model/attempt.failed_attempt(code, started_at, cause)` SHALL 在 `error` 上写 `{"code": ...}` 并可选追加 `details`;`details` SHALL 只经 `core/model/attempt.public_diagnostics` 产生,唯一接受的形状是 `{"upstream": {"type"?, "message"?, "truncated"?}}`(字段类型不符、含其它字段或空块 SHALL 整体拒绝)。其它 `details`(含 2xx 非 SSE 的 `{status, code?}`)SHALL 按无诊断处理,记录保持只有 `code`,且 SHALL NOT 写空对象。`retryable` SHALL NOT 进入 attempt 或终态记录。失败终态(interactive turn 与 generation/workflow/loop input)SHALL 在既有 `code` 旁写同一 `details`;`Session.fail_input`/`block_input` SHALL 在写终态前用同一函数复核入参,调用方传入原始 `error.details` 不扩大落盘字段。停止决定产生的 `cancelled` 终态与 `stop-unknown` attempt SHALL NOT 追加 `upstream`;恢复续行 SHALL 从已提交 attempt 记录的 `error.{code,details}` 重建终态,不重抄已消失的异常,也不重发该请求。
+`core/model/attempt.failed_attempt(code, started_at, cause)` SHALL 在 `error` 上写 `{"code": ...}` 并可选追加 `details`;`details` SHALL 只经 `core/model/attempt.public_diagnostics` 产生,唯一接受的形状是 `{"upstream": {"type": <合法 token>}}`(`type` SHALL 匹配 `^[A-Za-z0-9_.:-]{1,64}$`;`upstream` 出现任何其它键、字段类型不符、token 不合法或空块 SHALL 整体拒绝并返回 None)。上游散文 SHALL NOT 进入持久事实:上游 `message` 无法可靠脱敏(provider 常把违规请求体抄入)且不参与分类。其它 `details`(含 2xx 非 SSE 的 `{status, code?}`)SHALL 按无诊断处理,记录保持只有 `code`,且 SHALL NOT 写空对象。`retryable` SHALL NOT 进入 attempt 或终态记录。失败终态(interactive turn 与 generation/workflow/loop input)SHALL 在既有 `code` 旁写同一 `details`;`Session.fail_input`/`block_input` SHALL 在写终态前用同一函数复核入参,调用方传入原始 `error.details` 不扩大落盘字段。停止决定产生的 `cancelled` 终态与 `stop-unknown` attempt SHALL NOT 追加 `upstream`;恢复续行 SHALL 从已提交 attempt 记录的 `error.{code,details}` 重建终态,不重抄已消失的异常,也不重发该请求。
 
 #### Scenario: 失败诊断随 attempt 与终态一起落盘
-- **WHEN** `ModelError` 携带 `{"upstream":{"type":"api_error","message":"x"}}` 结束一次 generation 采样
-- **THEN** attempt 的 `error.details` 与 input 终态的 `details` 深相等、`code` 不变;同一失败换成私有 `{status, code?}` 或没有诊断时两处都只有 `code`
+- **WHEN** `ModelError` 携带 `{"upstream":{"type":"api_error"}}` 结束一次 generation 采样
+- **THEN** attempt 的 `error.details` 与 input 终态的 `details` 深相等、`code` 不变;同一失败换成带 `message`/`truncated` 的上游散文块、私有 `{status, code?}` 或没有诊断时,两处都只有 `code`(散文块整体拒绝,不截取其中的 token)
 
 #### Scenario: 崩溃后从记录重放
 - **WHEN** attempt 已记为 failed 且输入终态尚未提交时进程中断,恢复续行该冻结请求

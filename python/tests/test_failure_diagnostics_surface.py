@@ -7,9 +7,10 @@ which is derived on read because the record never stores it. These cases read
 the real `Submission.wait()` surface, the `find_input` projection of the same
 failure, and the retry table's single owner.
 
-The other half is authority: an upstream diagnostic excerpt quotes the
-provider's account of a failed response, not material this session read, so it
-must not ask a `read` question. Any other detail key still does.
+The other half is authority: the retained diagnostic is one controlled token,
+which cannot carry session material, so a details block of exactly that shape
+must not ask a `read` question. Adding upstream prose to it does — and that
+is the shape a provider's `error.message` would have produced.
 """
 
 import asyncio
@@ -26,7 +27,8 @@ from solaris_agent.errors import ServiceError
 
 from .fakes import PRINCIPAL, FakeProtocol, make_interactive_server, make_server
 
-UPSTREAM = {"upstream": {"type": "api_error", "message": "x", "truncated": True}}
+UPSTREAM = {"upstream": {"type": "api_error"}}
+LEAKING = {"upstream": {"type": "api_error", "message": "secret"}}
 FETCH_SCHEMA = {"type": "object", "properties": {"q": {"type": "string"}},
                 "required": ["q"]}
 
@@ -264,7 +266,7 @@ class FailedTerminalTests(SurfaceCase):
 
 
 class MaterialNarrowingTests(SurfaceCase):
-    """An upstream excerpt is a provider diagnostic, not session material."""
+    """A token-only upstream block is a provider diagnostic, not material."""
 
     async def open_turn(self):
         """One interactive turn that already ran a tool and is still open."""
@@ -308,6 +310,22 @@ class MaterialNarrowingTests(SurfaceCase):
                                      "details": UPSTREAM}))
         self.assertTrue(reads)  # the metadata read still happened
         self.assertTrue(all(access.get("sources") == [] for access in reads))
+
+    async def test_an_upstream_message_asks_the_material_question(self):
+        """The shape a provider's `error.message` would have produced asks."""
+        session = await self.open_turn()
+        self.fail_turn(session, LEAKING)
+        reads = []
+        session.authorize = lambda access: (reads.append(copy.deepcopy(access))
+                                            or access.get("sources")
+                                            != ["original-source"])
+
+        with self.assertRaises(ServiceError) as raised:
+            session.find_input("r1")
+
+        self.assertEqual(raised.exception.code, "forbidden")
+        self.assertTrue(any(access.get("sources") == ["original-source"]
+                            for access in reads))
 
     async def test_any_other_detail_key_still_asks_the_material_question(self):
         session = await self.open_turn()

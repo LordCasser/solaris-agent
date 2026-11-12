@@ -7,8 +7,9 @@ non-SSE body uses — `error.code` before `error.type`, classes in
 never the non-SSE shape failure `invalid-request`. `api_error` names both a
 transient fault and a spent budget upstream, so it keeps its token in
 `details.upstream` and always stays unretryable. The diagnostic is the only
-thing copied: a token shaped like a code, and its message cut to 512 UTF-8
-bytes on a character boundary.
+thing copied, and it is one controlled token: upstream prose is neither
+reliably redactable nor part of the classification, so it never enters the
+persisted fact.
 """
 
 import asyncio
@@ -136,10 +137,8 @@ class StreamErrorFrameTests(unittest.IsolatedAsyncioTestCase):
         error = await self._error(SAMPLE_FRAME)
         self.assertEqual(error.code, "model-error")
         self.assertIs(error.retryable, False)
-        upstream = error.details["upstream"]
-        self.assertEqual(upstream["type"], "api_error")
-        self.assertIn("spent on reasoning", upstream["message"])
-        self.assertNotIn("truncated", upstream)
+        # The frame carried prose too; only the controlled token is retained.
+        self.assertEqual(error.details, {"upstream": {"type": "api_error"}})
 
     async def test_a_known_bucket_keeps_its_code_and_retryability(self):
         cases = (
@@ -219,17 +218,24 @@ class StreamErrorFrameTests(unittest.IsolatedAsyncioTestCase):
         error = await self._error({"error": {"type": "weird_error", "message": "boom"}})
         self.assertEqual(error.code, "model-error")
         self.assertIs(error.retryable, False)
-        self.assertEqual(error.details, {"upstream": {"type": "weird_error",
-                                                     "message": "boom"}})
+        self.assertEqual(error.details, {"upstream": {"type": "weird_error"}})
 
-    async def test_an_illegal_token_is_dropped_from_the_diagnostic(self):
-        cases = ("weird error", "bad/token", "x" * 65, "", "a\nb")
+    async def test_an_illegal_token_leaves_no_diagnostic(self):
+        """A token that is not one is omitted whole, never kept as prose."""
+        cases = ("weird error", "bad/token", "x" * 65, "", "a\nb", "api_error ")
         for token in cases:
             with self.subTest(token=token[:12]):
                 error = await self._error({"error": {"type": token, "message": "boom"}})
                 self.assertEqual(error.code, "model-error")
                 self.assertIs(error.retryable, False)
-                self.assertEqual(error.details, {"upstream": {"message": "boom"}})
+                self.assertIsNone(error.details)
+
+    async def test_a_message_without_a_token_writes_no_diagnostic(self):
+        """`{"upstream": {}}` is never written: there is nothing to keep."""
+        error = await self._error({"error": {"message": "budget spent"}})
+        self.assertEqual(error.code, "model-error")
+        self.assertIs(error.retryable, False)
+        self.assertIsNone(error.details)
 
     async def test_an_error_value_that_is_not_an_object_has_no_diagnostic(self):
         for value in ("text", [], 42, True, {"error": "nested"}):
@@ -245,42 +251,24 @@ class StreamErrorFrameTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(error.retryable, False)
         self.assertIsNone(error.details)
 
-    async def test_a_message_over_512_bytes_is_cut_on_a_character_boundary(self):
-        cases = (
-            # 1 + 130 emoji: byte 512 lands inside the 128th character.
-            ("a" + "😀" * 130, "a" + "😀" * 127),
-            ("汉" * 200, "汉" * 170),
-        )
-        for message, expected in cases:
-            with self.subTest(message=message[:4]):
-                error = await self._error({"error": {"type": "weird_error",
-                                                     "message": message}})
-                upstream = error.details["upstream"]
-                self.assertIs(upstream["truncated"], True)
-                self.assertEqual(upstream["message"], expected)
-                # Decoding already refused a split character; the bound is bytes.
-                self.assertLessEqual(len(upstream["message"].encode("utf-8")), 512)
-                self.assertGreater(len(message.encode("utf-8")), 512)
-
-    async def test_exactly_512_bytes_is_not_truncated(self):
-        message = "😀" * 128
-        error = await self._error({"error": {"type": "weird_error", "message": message}})
-        upstream = error.details["upstream"]
-        self.assertEqual(len(message.encode("utf-8")), 512)
-        self.assertEqual(upstream["message"], message)
-        self.assertNotIn("truncated", upstream)
+    async def test_a_message_that_repeats_the_prompt_is_never_retained(self):
+        """A gateway repeats the whole body in `message`; none of it is kept."""
+        message = "user: " + ("very private material " * 64)
+        error = await self._error({"error": {"type": "weird_error",
+                                             "message": message}})
+        self.assertEqual(error.details, {"upstream": {"type": "weird_error"}})
+        self.assertNotIn("private", repr(error.__dict__))
+        self.assertNotIn("private", str(error))
 
     async def test_a_lone_surrogate_keeps_the_frame_unretryable(self):
-        """A JSON escape can carry an unpaired surrogate: it has no UTF-8 form."""
+        """A JSON escape can carry an unpaired surrogate; it is never decoded."""
         frame = b'data: {"error":{"type":"weird_error","message":"a\\ud800b"}}\n\n'
         error, events = await self._exchange(frame)
         self.assertEqual(events, [])
         self.assertEqual(error.code, "model-error")
         self.assertIs(error.retryable, False)
-        # Retained text stays encodable, replacing only the unpaired surrogate.
-        message = error.details["upstream"]["message"]
-        self.assertEqual(message.encode("utf-8").decode("utf-8"), message)
-        self.assertTrue(message.startswith("a") and message.endswith("b"))
+        # The ignored field never reaches the diagnostic, so its encoding is moot.
+        self.assertEqual(error.details, {"upstream": {"type": "weird_error"}})
 
     async def test_an_error_frame_fails_the_whole_frame_and_keeps_earlier_usage(self):
         error_frame = {
@@ -300,11 +288,9 @@ class StreamErrorFrameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed.details["upstream"]["type"], "api_error")
         self.assertEqual(record["status"], "failed")
         self.assertEqual(record["error"]["code"], "model-error")
-        # The failed attempt persists the same bounded upstream block; each
-        # field is read on its own so an unrelated addition stays out of scope.
-        upstream = record["error"]["details"]["upstream"]
-        self.assertEqual(upstream["type"], "api_error")
-        self.assertEqual(upstream["message"], "budget spent")
+        # The failed attempt persists the same token-only upstream block.
+        self.assertEqual(record["error"]["details"],
+                         {"upstream": {"type": "api_error"}})
         self.assertEqual(record["usage"], {"input": 9, "output": 4})
         self.assertNotIn("text", record)
         self.assertNotIn("blocks", record)

@@ -3,10 +3,12 @@
 A model failure has always kept its stable `code`; what the provider itself
 said about the failure used to be dropped at the dispatch boundary. The
 attempt record and the terminal that follows it now carry the one bounded
-diagnostic the cause is allowed to expose — `{"upstream": {type?, message?,
-truncated?}}` — through `core.model.attempt.public_diagnostics`, and nothing
-else. These cases drive the real dispatch entry points, so the shape is read
-back from the committed journal lines instead of from an intermediate object.
+diagnostic the cause is allowed to expose — `{"upstream": {"type": "…"}}` —
+through `core.model.attempt.public_diagnostics`, and nothing else: upstream
+prose is not reliably redactable and takes no part in the classification, so
+a details block carrying it is rejected whole. These cases drive the real
+dispatch entry points, so the shape is read back from the committed journal
+lines instead of from an intermediate object.
 
 Recovery is the other half: when the process dies between the attempt's own
 failure and the input terminal, the terminal is rebuilt from the attempt
@@ -27,7 +29,9 @@ from solaris_agent.core.execution.round import run_frozen_round
 
 from .fakes import PROVIDER, PRINCIPAL, make_interactive_server, make_server
 
-UPSTREAM = {"upstream": {"type": "api_error", "message": "x"}}
+UPSTREAM = {"upstream": {"type": "api_error"}}
+# The same block with the offending request body copied into `message`.
+LEAKING = {"upstream": {"type": "api_error", "message": "secret"}}
 PRIVATE = {"status": 200, "code": "x"}
 
 
@@ -151,7 +155,7 @@ class FailureRecords(unittest.IsolatedAsyncioTestCase):
 class PublicDiagnosticsTests(unittest.TestCase):
     """The single gate that decides what a persisted diagnostic may be."""
 
-    def test_only_the_bounded_upstream_block_survives(self):
+    def test_only_the_token_block_survives(self):
         from solaris_agent.core.model import public_diagnostics
 
         self.assertEqual(public_diagnostics(UPSTREAM), UPSTREAM)
@@ -172,12 +176,30 @@ class PublicDiagnosticsTests(unittest.TestCase):
             {"upstream": {"type": "x", "body": "private"}}))
         self.assertIsNone(public_diagnostics(
             {"upstream": {"type": "x", "truncated": "yes"}}))
+        self.assertIsNone(public_diagnostics(
+            {"upstream": {"type": "x", "truncated": True}}))
+        self.assertIsNone(public_diagnostics(
+            {"upstream": {"type": "x", "message": "x"}}))
 
-    def test_every_field_is_optional_and_persisted_details_replay(self):
+    def test_the_token_is_required_and_shaped(self):
         from solaris_agent.core.model import public_diagnostics
 
-        both = {"upstream": {"message": "m", "truncated": True}}
-        self.assertEqual(public_diagnostics(both), both)
+        for token in ("api_error", "server_error", "a.b:c-d", "x" * 64, "A_9"):
+            with self.subTest(token=token[:12]):
+                details = {"upstream": {"type": token}}
+                self.assertEqual(public_diagnostics(details), details)
+        # Prose, an empty field or a non-string is not a token.
+        for token in ("", "a b", "a\nb", "x" * 65, "bad/token", None, 5, True):
+            with self.subTest(token=repr(token)[:12]):
+                self.assertIsNone(public_diagnostics({"upstream": {"type": token}}))
+        # The prose fields the old shape carried are rejected, not dropped.
+        self.assertIsNone(public_diagnostics(LEAKING))
+        self.assertIsNone(public_diagnostics({"upstream": {"message": "m",
+                                                          "truncated": True}}))
+
+    def test_persisted_details_replay_unchanged(self):
+        from solaris_agent.core.model import public_diagnostics
+
         self.assertEqual(public_diagnostics(public_diagnostics(UPSTREAM)),
                          UPSTREAM)
 
@@ -238,6 +260,17 @@ class GenerationDiagnosticsTests(FailureRecords):
         self.assertEqual(await submission.wait(),
                          {"status": "failed", "code": "invalid-stream", "retryable": False})
         self.assert_code_only(session, "invalid-stream")
+
+    async def test_an_upstream_message_never_reaches_the_record(self):
+        """A cause carrying prose keeps only its code, at both surfaces."""
+        session = self.start(FailingProtocol(model_error("model-error", LEAKING)))
+        submission = await session.submit(request_id="r1", content="hi")
+
+        self.assertEqual(await submission.wait(),
+                         {"status": "failed", "code": "model-error",
+                          "retryable": False})
+        self.assert_code_only(session, "model-error")
+        self.assertNotIn("secret", str(self.records(session)))
 
 
 class WorkflowDiagnosticsTests(FailureRecords):

@@ -1,6 +1,7 @@
 """Single model attempt: one protocol send consumed to its result event."""
 
 import asyncio
+import re
 
 from ...errors import ModelError
 from ...util.time import now, seconds_until
@@ -8,7 +9,10 @@ from ..tool.receipt import arguments_marker
 
 _STOP_VALUES = ("stop", "tools", "length")
 _OBSERVATION = "attemptObservation"
-_UPSTREAM_FIELDS = ("type", "message", "truncated")
+# The one token grammar a persisted diagnostic may carry. The protocol layer
+# checks it before it emits; this gate is what keeps a caller that hands over
+# raw wire text from widening the record.
+_UPSTREAM_TOKEN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 
 def _carry(error, snapshot):
@@ -299,31 +303,31 @@ def public_diagnostics(details) -> dict | None:
     diagnostic of a failed response is worth keeping — it is what lets a host
     tell two failures of the same code apart — while the transport's probe of
     a non-event-stream body (`status`, wire `code`) is private protocol state
-    that only describes how this SDK read one response. Only the upstream
-    block, with only its own fields, is accepted; every other shape, and an
-    upstream block that carries no usable field, yields None so the record
-    keeps its previous code-only form instead of an empty object. A field of
-    the wrong type rejects the whole block rather than being dropped, because
-    a malformed diagnostic is not one this layer may repair.
+    that only describes how this SDK read one response. Only one controlled
+    token is accepted: `{"upstream": {"type": <token>}}` and nothing else.
+    Upstream prose is not kept because it cannot be redacted reliably — a
+    provider may repeat the offending request body in `error.message` — and
+    because it takes no part in the classification. Anything else, including
+    an `upstream` block with any other key, yields None so the record keeps
+    its previous code-only form instead of an empty object. A malformed
+    diagnostic is rejected whole rather than repaired, because a diagnostic
+    this layer rewrote would no longer be what the provider said.
 
     Callers use this as the single gate before writing diagnostics, so a
-    producer cannot widen what a persisted record contains. Persisted details
-    pass through unchanged, which is what lets recovery replay them.
+    producer cannot widen what a persisted record contains; the material-read
+    rule in `session/inputs.py` asks the same question, so the two can never
+    disagree. Persisted details pass through unchanged, which is what lets
+    recovery replay them.
     """
     if not isinstance(details, dict) or set(details) != {"upstream"}:
         return None
     upstream = details["upstream"]
-    if not isinstance(upstream, dict) or set(upstream) - set(_UPSTREAM_FIELDS):
+    if not isinstance(upstream, dict) or set(upstream) != {"type"}:
         return None
-    if not upstream:
+    token = upstream["type"]
+    if not isinstance(token, str) or _UPSTREAM_TOKEN.fullmatch(token) is None:
         return None
-    for field in ("type", "message"):
-        if field in upstream and not (isinstance(upstream[field], str)
-                                      and upstream[field]):
-            return None
-    if "truncated" in upstream and not isinstance(upstream["truncated"], bool):
-        return None
-    return {"upstream": dict(upstream)}
+    return {"upstream": {"type": token}}
 
 
 def failed_attempt(code: str, started_at: str | None = None, cause=None) -> dict:
