@@ -198,7 +198,7 @@ async fn round(
             session.record_attempt(
                 &submission.request_id,
                 &reference,
-                &failed_attempt(&error.code, None),
+                &failed_attempt(&error.code, None, error.details.as_ref()),
             )?;
             return Err(error);
         }
@@ -212,7 +212,7 @@ async fn round(
             session.record_attempt(
                 &submission.request_id,
                 &reference,
-                &failed_attempt(&error.code, None),
+                &failed_attempt(&error.code, None, error.details.as_ref()),
             )?;
             return Err(error);
         }
@@ -246,7 +246,7 @@ async fn round(
                 if !session.record_attempt(
                     &submission.request_id,
                     &reference,
-                    &failed_attempt(&error.code, started.as_deref()),
+                    &failed_attempt(&error.code, started.as_deref(), error.details.as_ref()),
                 )? {
                     return Ok(Flow::Stopped);
                 }
@@ -324,6 +324,7 @@ async fn after_result(
             &submission.request_id,
             "unexpected-tool-call",
             Finalize::Judged,
+            None,
         )?;
         return Ok(Flow::Settled);
     }

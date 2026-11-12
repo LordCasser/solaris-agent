@@ -309,9 +309,10 @@ async fn model_error_fails_submission_with_attempt_record() {
     let session = create(&server).await;
 
     let submission = submit(&session, "r1", "hello").await;
+    // 失败终态另带按 code 派生的 retryable:model-auth 是确定判定,不可重试。
     assert_eq!(
         submission.wait().await,
-        json!({"status": "failed", "code": "model-auth"})
+        json!({"status": "failed", "code": "model-auth", "retryable": false})
     );
     assert_eq!(session.view().unwrap()["status"], "failed");
     let attempts = with_prefix(&changes(&journal(data_dir.path(), &session)), "attempt:");

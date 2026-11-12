@@ -754,7 +754,7 @@ async fn the_turn_owns_the_terminal_and_the_input_only_delivers() {
             .await
             .wait()
             .await,
-        json!({"status": "failed", "code": "model-auth"})
+        json!({"status": "failed", "code": "model-auth", "retryable": false})
     );
     let failure_changes = changes(failed_dir.path(), &failed_session);
     assert_eq!(statuses(&failure_changes, "input:r1"), ["accepted"]);
@@ -984,7 +984,7 @@ async fn turn_failure_discards_queued_inputs_with_the_same_cause() {
     let second = submit(&session, "r2", "question-2").await;
     assert_eq!(
         first.wait().await,
-        json!({"status": "failed", "code": "model-auth"})
+        json!({"status": "failed", "code": "model-auth", "retryable": false})
     );
     assert_eq!(
         second.wait().await,

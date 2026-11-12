@@ -471,7 +471,7 @@ async fn completed_and_failed_turns_do_not_insert_a_stop_note() {
     let session = create(&failed, &Uuid::new_v4().to_string()).await;
     assert_eq!(
         session.submit("r1", "question-1").unwrap().wait().await,
-        json!({"status": "failed", "code": "model-auth"})
+        json!({"status": "failed", "code": "model-auth", "retryable": false})
     );
     // 失败已经收尾后再接纳的输入是新 turn,不是被丢弃的排队项。
     assert_eq!(

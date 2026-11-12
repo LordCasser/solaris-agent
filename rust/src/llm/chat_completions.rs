@@ -252,14 +252,11 @@ fn response_error(status: u16, code: Option<&str>) -> Error {
 /// 2xx 非 SSE 响应体只读前 64 KiB;多读的 1 字节只用于发现截断,不解码。
 const NON_SSE_LIMIT: usize = 64 * 1024;
 
-/// 流内落到 `model-error` 的 `error` 帧保留的 message 上限(UTF-8 字节,不拆码点)。
-const UPSTREAM_MESSAGE_BYTES: usize = 512;
-
 /// `error.code` / `error.type` 的 wire 词表,顺序与 [`response_error`] 相同:
 /// 上下文码优先于状态,401/403、429 之后是 ≥500。并发冲突与 429 同桶,
 /// 都是可重试的容量失败。`api_error` 单独成不可重试桶:上游既用它表示瞬时
 /// 故障,也用它表示确定性失败(例如 reasoning 吃光输出预算),token 本身
-/// 不足以判可重试;它保留有界诊断,但不进入 `transport`。
+/// 不足以判可重试;它保留自报 token 的诊断,但不进入 `transport`。
 const TOKEN_CLASSES: [(&[&str], &str, bool); 5] = [
     (
         &["context_length_exceeded", "context_overflow"],
@@ -352,7 +349,7 @@ fn error_object(status: u16, error: &Map<String, Value>) -> Error {
 /// 先 `error.code`、后 `error.type`,类顺序同 [`response_error`];词未命中时
 /// `error.code` 里的 401/403/429/≥500 回退状态表。其余形状和未命中 token
 /// 都是不可重试的 `model-error`,不是非 SSE 的 `invalid-request` 形状失败;
-/// 能收到诊断的帧另附有界的 `details.upstream`。
+/// 能收到诊断的帧另附 token-only 的 `details.upstream`。
 fn stream_error(value: &Value) -> Error {
     let Some(error) = value.as_object() else {
         return model_error("model-error", false);
@@ -378,41 +375,18 @@ fn stream_error(value: &Value) -> Error {
     }
 }
 
-/// `text` 的最长 UTF-8 前缀,至多 `limit` 字节且不拆码点;第二个值是是否截断。
-fn utf8_prefix(text: &str, limit: usize) -> (&str, bool) {
-    if text.len() <= limit {
-        return (text, false);
-    }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&text[..end], true)
-}
-
-/// 未分类 `error` 帧的有界诊断:只留受控形状的 `type` 与至多 512 字节的
-/// `message`,不复制原始对象、不解析嵌套、不写 `status`。
+/// 未能分桶的 `error` 帧的唯一诊断:它自报的受控 `type` token。
+///
+/// 只复制 token,不复制 `message`、原始对象、嵌套字段或 `status`:上游散文可能
+/// 回显请求正文片段,而 512 字节截断不是脱敏,分类也从不读它,因此散文不进入
+/// 持久事实。token 是受控 ASCII 形状,结构上不携带材料,这条路径因此仍走「不触发
+/// 材料授权」。token 缺失或不合法时整块省略,不写 `{"upstream":{}}`。
 fn upstream_details(error: &Map<String, Value>) -> Option<Value> {
-    let mut upstream = Map::new();
-    if let Some(token) = error
+    let token = error
         .get("type")
         .and_then(Value::as_str)
-        .filter(|token| token_shaped(token))
-    {
-        upstream.insert("type".into(), json!(token));
-    }
-    if let Some(message) = error
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|message| !message.is_empty())
-    {
-        let (message, truncated) = utf8_prefix(message, UPSTREAM_MESSAGE_BYTES);
-        upstream.insert("message".into(), json!(message));
-        if truncated {
-            upstream.insert("truncated".into(), json!(true));
-        }
-    }
-    (!upstream.is_empty()).then(|| json!({"upstream": upstream}))
+        .filter(|token| token_shaped(token))?;
+    Some(json!({"upstream": {"type": token}}))
 }
 
 /// 受控短 token:非空、至多 64 字节、只含 ASCII 字母数字与 `_.:-`。
@@ -633,7 +607,7 @@ mod non_sse {
 mod stream_error_frame {
     use serde_json::{Value, json};
 
-    use super::{UPSTREAM_MESSAGE_BYTES, stream_error};
+    use super::stream_error;
     use crate::errors::Error;
 
     fn classify(error: Value) -> Error {
@@ -641,7 +615,7 @@ mod stream_error_frame {
     }
 
     #[test]
-    fn the_gateway_frame_is_unretryable_and_keeps_its_bounded_diagnostic() {
+    fn the_gateway_frame_is_unretryable_and_keeps_only_its_token() {
         let error = classify(json!({
             "message": "OpenCode Go: an empty reply, budget spent on reasoning",
             "type": "api_error"
@@ -650,10 +624,7 @@ mod stream_error_frame {
         assert!(!error.retryable);
         assert_eq!(
             error.details,
-            Some(json!({"upstream": {
-                "type": "api_error",
-                "message": "OpenCode Go: an empty reply, budget spent on reasoning"
-            }}))
+            Some(json!({"upstream": {"type": "api_error"}}))
         );
     }
 
@@ -762,27 +733,25 @@ mod stream_error_frame {
         assert!(!error.retryable);
         assert_eq!(
             error.details,
-            Some(json!({"upstream":{"type":"weird_error","message":"boom"}}))
+            Some(json!({"upstream":{"type":"weird_error"}}))
         );
     }
 
+    /// 不合法 token 连整块诊断一起省略:没有可持久字段就不写半截 `upstream`。
     #[test]
-    fn an_illegal_token_is_dropped_from_the_diagnostic() {
+    fn an_illegal_token_has_no_diagnostic_at_all() {
         let long = "x".repeat(65);
         for token in ["weird error", "bad/token", long.as_str(), "", "a\nb"] {
             let error = classify(json!({"type":token,"message":"boom"}));
             assert_eq!(error.code, "model-error", "{token:?}");
             assert!(!error.retryable, "{token:?}");
-            assert_eq!(
-                error.details,
-                Some(json!({"upstream":{"message":"boom"}})),
-                "{token:?}"
-            );
+            assert_eq!(error.details, None, "{token:?}");
         }
     }
 
+    /// 上游散文与其它字段都不复制:只有自报 token 进入诊断。
     #[test]
-    fn only_the_token_and_message_are_copied() {
+    fn only_the_token_is_copied() {
         let error = classify(json!({
             "type": "weird_error",
             "message": "boom",
@@ -793,8 +762,9 @@ mod stream_error_frame {
         }));
         assert_eq!(
             error.details,
-            Some(json!({"upstream":{"type":"weird_error","message":"boom"}}))
+            Some(json!({"upstream":{"type":"weird_error"}}))
         );
+        assert!(!error.details.unwrap().to_string().contains("boom"));
     }
 
     #[test]
@@ -821,34 +791,21 @@ mod stream_error_frame {
         assert_eq!(error.details, None);
     }
 
+    /// 任意长度的散文都不进入诊断:没有字节预算,只有 token。
     #[test]
-    fn a_message_over_the_bound_is_cut_on_a_character_boundary() {
-        let cases = [
-            (
-                "a".to_owned() + &"😀".repeat(130),
-                "a".to_owned() + &"😀".repeat(127),
-            ),
-            ("汉".repeat(200), "汉".repeat(170)),
-        ];
-        for (message, expected) in cases {
+    fn no_message_is_retained_whatever_its_length() {
+        for message in [
+            "a".to_owned() + &"😀".repeat(130),
+            "汉".repeat(200),
+            "x".repeat(64 * 1024),
+        ] {
             let error = classify(json!({"type":"weird_error","message":message.clone()}));
-            let upstream = &error.details.as_ref().expect("details")["upstream"];
-            assert_eq!(upstream["truncated"], json!(true), "{message:?}");
-            let kept = upstream["message"].as_str().expect("message");
-            assert_eq!(kept, expected, "{message:?}");
-            assert!(kept.len() <= UPSTREAM_MESSAGE_BYTES, "{message:?}");
-            assert!(message.len() > UPSTREAM_MESSAGE_BYTES, "{message:?}");
+            assert_eq!(
+                error.details,
+                Some(json!({"upstream":{"type":"weird_error"}})),
+                "{message:?}"
+            );
         }
-    }
-
-    #[test]
-    fn exactly_the_bound_is_not_truncated() {
-        let message = "😀".repeat(128);
-        assert_eq!(message.len(), UPSTREAM_MESSAGE_BYTES);
-        let error = classify(json!({"type":"weird_error","message":message.clone()}));
-        let upstream = &error.details.as_ref().expect("details")["upstream"];
-        assert_eq!(upstream["message"], message);
-        assert!(upstream.get("truncated").is_none());
     }
 }
 

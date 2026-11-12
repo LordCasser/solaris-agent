@@ -691,6 +691,7 @@ impl Session {
                 &request_id,
                 "context-budget",
                 Finalize::Judged,
+                None,
             );
         } else {
             // 采用之后的续行先落在位置自己的 carrier 上:委派 child 的 replacement
@@ -792,7 +793,7 @@ impl Session {
         if self.channel.is_interactive() {
             self.settle_interrupted_turn(&submission, &request_id, code)?;
         } else {
-            self.fail_input(&submission, &request_id, code, Finalize::Interrupted)?;
+            self.fail_input(&submission, &request_id, code, Finalize::Interrupted, None)?;
         }
         // 已保存的停止决定要求保留队列时,这次收尾没有丢弃它们:获准续行的
         // pump 提升队首,别把保留的输入留在无人推进的状态。丢弃过队列时提升
@@ -1119,12 +1120,13 @@ impl Session {
         request_id: &str,
         code: &str,
         finalize: Finalize,
+        details: Option<&Value>,
     ) -> Result<()> {
         if self.channel.is_interactive() {
-            return self.fail_turn(submission, request_id, code, finalize);
+            return self.fail_turn(submission, request_id, code, finalize, details);
         }
         if self.channel.is_flow() {
-            return workflow::fail_input(self, submission, request_id, code);
+            return workflow::fail_input(self, submission, request_id, code, details);
         }
         let Some(record) = self.record(request_id) else {
             return Err(Error::new("corrupt-session", 503));
@@ -1133,6 +1135,11 @@ impl Session {
         terminal["status"] = json!("failed");
         terminal["code"] = json!(code);
         terminal["failedAt"] = json!(now());
+        // 与失败 attempt 同一道门:只有允许的 upstream token 形状会落盘,调用方
+        // 传原始 `error.details`(例如 2xx 非 SSE 的 `{status, code?}`)不扩大记录。
+        if let Some(diagnostics) = crate::core::model::public_diagnostics(details) {
+            terminal["details"] = diagnostics;
+        }
         self.publish_terminal(submission, request_id, terminal)
     }
 

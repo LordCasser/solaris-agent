@@ -387,7 +387,7 @@ async fn second_overflow_is_context_budget_without_another_summary() {
     wait(&session.submit("r1", "q1").unwrap()).await;
     assert_eq!(
         wait(&session.submit("r2", &"u".repeat(6000)).unwrap()).await,
-        json!({"status": "failed", "code": "context-budget"})
+        json!({"status": "failed", "code": "context-budget", "retryable": false})
     );
     let saved = records(&journal(directory.path(), "chat", &id));
     assert_eq!(protocol.requests().len(), 4);
@@ -426,7 +426,7 @@ async fn budget_and_overflow_share_one_summary() {
     wait(&session.submit("r1", "q1").unwrap()).await;
     assert_eq!(
         wait(&session.submit("r2", &"u".repeat(6000)).unwrap()).await,
-        json!({"status": "failed", "code": "context-budget"})
+        json!({"status": "failed", "code": "context-budget", "retryable": false})
     );
     let saved = records(&journal(directory.path(), "chat", &id));
     assert_eq!(protocol.requests().len(), 3);

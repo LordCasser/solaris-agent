@@ -21,7 +21,7 @@ F1 已落地：
 
 | 文件 | 当前功能 |
 |---|---|
-| [`chat_completions.rs`](chat_completions.rs) | `ChatCompletions` wire 实现、`estimate_input_tokens` 输入估算（wire 输入 UTF-8 字节数除以 3）、SSE 帧解析、usage/工具调用归一、语义/传输双上限、流内 `error` 帧分类与有界 `upstream` 诊断，以及 `non_sse_error` 对 2xx 非 SSE 响应体的有界分类。 |
+| [`chat_completions.rs`](chat_completions.rs) | `ChatCompletions` wire 实现、`estimate_input_tokens` 输入估算（wire 输入 UTF-8 字节数除以 3）、SSE 帧解析、usage/工具调用归一、语义/传输双上限、流内 `error` 帧分类与 token-only `upstream` 诊断，以及 `non_sse_error` 对 2xx 非 SSE 响应体的有界分类。 |
 
 语义正文（`content`、`reasoning_content`、工具 `arguments` 的 UTF-8 字节）与传输层读到的原始字节分开计量。语义上限是匹配模型的 `min(maxOutputTokens, contextTokens) × 4`，夹在 1–8 MiB；传输上限是 `max(4 MiB, 语义 × 8)`，封顶 64 MiB。模型条目的 `streamByteLimit`（正整数，≤ 64 MiB）只替换传输上限。超限分别是不可重试的 `model-output-too-large` 与 `model-stream-too-large`。单个 SSE 帧和未收齐残留超过 1 MiB 也是 `model-stream-too-large`。已解析的 usage 在失败前已经交给 attempt 观测，不因随后超限丢掉。匹配模型用请求里的 wire 名（`wireModelId`，否则 `id`）。
 
@@ -31,17 +31,17 @@ SSE 帧里 `error` 为真时整帧失败，不再读该帧的 `choices`：该帧
 
 对象按 `error.code`、`error.type` 查 [`TOKEN_CLASSES`](chat_completions.rs)（同类内先 code 后 type，类顺序同 `response_error`：context → 401/403 → 429 → ≥500；`api_error` 单独落在最后的 `model-error` 桶）。词未命中时，`error.code` 为整数或纯数字串且是 401/403/429/≥500 则走 `response_error(embedded, None)`。其余未命中 token 是不可重试的 `model-error`，不是非 SSE 的 `invalid-request`。
 
-`api_error` 单独成不可重试桶：上游既用它表示瞬时故障，也用它表示确定性失败（例如 reasoning 吃光输出预算），标成可重试会让宿主退避重试稳定复现，因此它不在 `transport` 桶。落到 `model-error` 的帧保留有界诊断：
+`api_error` 单独成不可重试桶：上游既用它表示瞬时故障，也用它表示确定性失败（例如 reasoning 吃光输出预算），标成可重试会让宿主退避重试稳定复现，因此它不在 `transport` 桶。落到 `model-error` 的帧只保留受控 token：
 
 ```json
-{"upstream": {"type": "api_error", "message": "…", "truncated": true}}
+{"upstream": {"type": "api_error"}}
 ```
 
-- `type` 只取 `error.type`，且仅当匹配 `^[A-Za-z0-9_.:-]{1,64}$` 才写；非法或缺失时不写。
-- `message` 只取 `error.message`，按 UTF-8 字节截到 512、不拆码点（`is_char_boundary`）；只有发生截断才写 `"truncated": true`，恰好 512 字节不写。
-- 不复制原始对象、不解析嵌套、不写 `status`；没有可保留字段（如空对象）时省略整个 `details`。
+- `type` 只取 `error.type`，且仅当匹配 `^[A-Za-z0-9_.:-]{1,64}$` 才写；非法或缺失时整块省略，不写 `{"upstream":{}}`。
+- `upstream` 只有 `type` 一个键：不复制 `error.message`、正文、嵌套字段、`status` 或原始字节。上游散文可能回显请求正文片段，512 字节截断不是脱敏，分类也从不读它，因此它不进入持久事实（根合同「上游错误类型是有界的唯一例外」）。
+- 受控 ASCII token 结构上不携带会话材料，所以持久化这条诊断的记录不触发材料 `read` 授权；`details` 出现任何其它键或形状仍按受限材料处理。
 
-已归入 context/auth/429/≥500 桶的帧不附 `details`。自然语言不参与分类，也不改变 `retryable`。诊断只存在于协议 [`Error`](../errors.rs) 上：attempt 记录与结果只记 `code`。
+已归入 context/auth/429/≥500 桶的帧不附 `details`。自然语言不参与分类，也不改变 `retryable`。诊断随协议 [`Error`](../errors.rs) 到执行链：同一 `details` 经 `core::model::attempt::public_diagnostics` 写入失败 attempt 与终态（见 [core/model/README](../core/model/README.md)），公开面的 `retryable` 另行按 `code` 派生。
 
 ## 2xx 非 SSE 响应体
 
@@ -62,7 +62,7 @@ SSE 帧里 `error` 为真时整帧失败，不再读该帧的 `choices`：该帧
 | 其余 `{"error":{...}}`（形状/参数类，含空对象；非 SSE） | `invalid-request` | false |
 | 不是该形状（非 JSON、截断后无法解析、`error` 不是对象；非 SSE） | `invalid-stream` | false |
 
-2xx 非 SSE 的最后一行在协议错误上附 `details={status, code?}`：HTTP 状态，以及已读到且匹配 `^[A-Za-z0-9_.:-]{1,64}$` 的短 wire code（字符串形式的 `error`，或对象上的 `code`）。不含正文、`message` 或原始字节。非 SSE 可分类的错误不设 `details`；流内 `model-error` 的诊断只按上一节的有界 `upstream` 形状。两类诊断都只存在于协议 [`Error`](../errors.rs) 上：attempt 记录与结果只记 `code`。
+2xx 非 SSE 的最后一行在协议错误上附私有 `details={status, code?}`：HTTP 状态，以及已读到且匹配 `^[A-Za-z0-9_.:-]{1,64}$` 的短 wire code（字符串形式的 `error`，或对象上的 `code`）。不含正文、`message` 或原始字节。非 SSE 可分类的错误不设 `details`；流内 `model-error` 的诊断只按上一节的 token-only `upstream` 形状。这个 `{status, code?}` 描述的是本 SDK 如何读到一个响应体，不是上游诊断，因此 `public_diagnostics` 不把它写进 attempt 或终态记录。
 
 ## 共同合同
 

@@ -706,7 +706,7 @@ async fn invalid_known_fields_fail_the_attempt_along_invalid_stream() {
     // 非法已知字段沿原 invalid-stream 失败语义结束 attempt。
     assert_eq!(
         submission.wait().await,
-        json!({"status": "failed", "code": "invalid-stream"})
+        json!({"status": "failed", "code": "invalid-stream", "retryable": false})
     );
     let events = collect(&mut watch, |item| {
         item["type"] == "activity"

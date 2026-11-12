@@ -589,7 +589,7 @@ async fn recovery_disposes_the_queue_by_the_persisted_choice() {
         tokio::time::timeout(Duration::from_secs(2), failing.wait())
             .await
             .expect("失败没有收尾"),
-        json!({"status": "failed", "code": "model-error"})
+        json!({"status": "failed", "code": "model-error", "retryable": false})
     );
     assert_eq!(
         waiting.wait().await,

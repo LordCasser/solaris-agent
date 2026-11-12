@@ -10,7 +10,7 @@ pub(crate) mod selection;
 pub(crate) mod skill_text;
 
 pub(crate) use attempt::{
-    failed_attempt, pending_attempt, run_attempt, started_at, stopped_unknown_attempt,
-    succeeded_attempt, with_number,
+    failed_attempt, pending_attempt, public_diagnostics, run_attempt, started_at,
+    stopped_unknown_attempt, succeeded_attempt, with_number,
 };
 pub(crate) use request::{Attribution, Purpose, Sampling, build_request, reestimate_budget};

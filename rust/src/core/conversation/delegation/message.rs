@@ -23,6 +23,7 @@ use crate::core::model::{
 };
 use crate::core::tool::evidence;
 use crate::errors::{Error, Result};
+use crate::llm::chat_completions::estimate_input_tokens;
 use crate::records::read_sources;
 use crate::session::{
     Decision, ResolvedConfiguration, Session, SessionState, Submission, Target, change,
@@ -911,7 +912,7 @@ async fn ask(
                 qualification,
                 request_id,
                 &reference,
-                &failed_attempt(&error.code, started.as_deref()),
+                &failed_attempt(&error.code, started.as_deref(), error.details.as_ref()),
             )?;
             Err(error)
         }
@@ -992,14 +993,18 @@ fn sampling_of(session: &Session, entry: &state::Entry) -> Result<ResolvedConfig
 
 /// 冻结请求是否已放不进模型的上下文窗口。
 ///
-/// 最小预算检查:wire 输入序列化 UTF-8 字节数除以 3 向上取整,加上输出
-/// 预留,达到或超过声明的 `contextTokens` 即超限;未声明窗口的模型不检查。
+/// 预算事实只有一份:`llm/chat_completions.rs` 的 `estimate_input_tokens`。ask 与
+/// 主轮次的派发前检查(`execution::dispatch_qualified`)因此按同一口径判断 wire
+/// 输入——工具 schema 与 wire 字段重命名都计入。这里不另数一遍自己的字节数:
+/// 少算 tools 的副本会在本该拒绝时放行,让真实请求超出模型窗口。
+///
+/// 判定沿用既有语义:估算加上输出预留达到或超过声明的 `contextTokens` 即超限;
+/// 未声明窗口的模型不检查。
 pub(crate) fn exceeds_context(request: &Value, entry: &Value) -> bool {
     let Some(context) = entry["contextTokens"].as_u64() else {
         return false;
     };
-    let wire = serde_json::to_vec(&request["messages"]).unwrap_or_default();
-    let estimate = (wire.len() as u64).div_ceil(3);
+    let estimate = estimate_input_tokens(request) as u64;
     estimate + request["maxOutputTokens"].as_u64().unwrap_or_default() >= context
 }
 
@@ -1013,6 +1018,7 @@ mod tests {
         ASK_INSTRUCTION, artifact_producer, ask_request, checked_sources, exceeds_context,
         relayed_sources, unique_sources,
     };
+    use crate::llm::chat_completions::estimate_input_tokens;
     use serde_json::json;
 
     /// 一段固定日志:首插序与记录值分开给出,解读不读当前状态。
@@ -1025,23 +1031,81 @@ mod tests {
             .collect()
     }
 
+    /// 一份 ask 形态的冻结请求:消息正文很小,随请求携带的 schema 很大。
+    fn budget_request() -> serde_json::Value {
+        json!({
+            "messages": [{"role": "user", "content": "question"}],
+            "tools": (0..24)
+                .map(|index| json!({
+                    "name": format!("tool-{index}"),
+                    "description": "Material reader with a long description".repeat(4),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string", "description": "source"}},
+                    },
+                }))
+                .collect::<Vec<_>>(),
+            "maxOutputTokens": 100,
+        })
+    }
+
     #[test]
-    fn context_estimates_bytes_over_three_plus_the_output_reservation() {
-        let request =
-            json!({"messages": [{"role": "user", "content": "123456"}], "maxOutputTokens": 100});
-        let wire = serde_json::to_vec(&request["messages"]).unwrap().len() as u64;
-        let estimate = wire.div_ceil(3);
+    fn the_ask_budget_is_the_shared_wire_estimate_plus_the_output_reservation() {
+        // ① 判据正好落在 `estimate_input_tokens(request)` 上:估算 + 输出预留达到
+        // 窗口即超限,再多一个 token 就放行。ask 不另算一份字节数。
+        let request = budget_request();
+        let estimate = estimate_input_tokens(&request) as u64;
+        let output = request["maxOutputTokens"].as_u64().unwrap();
         assert!(
-            exceeds_context(&request, &json!({"contextTokens": estimate + 100})),
+            exceeds_context(&request, &json!({"contextTokens": estimate + output})),
             "估算 + 预留达到窗口即超限"
         );
         assert!(!exceeds_context(
             &request,
-            &json!({"contextTokens": estimate + 101})
+            &json!({"contextTokens": estimate + output + 1})
         ));
-        let undeclared = json!({});
-        assert!(!exceeds_context(&request, &undeclared), "未声明窗口不检查");
+    }
+
+    #[test]
+    fn tool_schemas_count_toward_the_ask_budget() {
+        // ② 只数 messages 字节的旧算法会把这条请求放行:同一窗口下,消息本身放得
+        // 下,加上工具 schema 就放不下。ask 指令冻结的是无工具请求,但这不改变
+        // 预算口径——随请求携带的 schema 一律计入。
+        let request = budget_request();
+        let mut without_tools = request.clone();
+        without_tools.as_object_mut().unwrap().remove("tools");
+        assert!(
+            !exceeds_context(&without_tools, &json!({"contextTokens": 500})),
+            "消息正文本身放得进这个窗口"
+        );
+        assert!(
+            exceeds_context(&request, &json!({"contextTokens": 500})),
+            "工具 schema 计入后同一窗口放不下"
+        );
         assert!(ASK_INSTRUCTION.contains("No tools"));
+    }
+
+    #[test]
+    fn a_genuinely_oversized_request_still_exceeds_its_window() {
+        // ③ 真正超出窗口的输入仍判超限,窗口充裕的小请求仍放行。
+        let oversized = json!({
+            "messages": [{"role": "user", "content": "x".repeat(30_000)}],
+            "maxOutputTokens": 100,
+        });
+        assert!(exceeds_context(&oversized, &json!({"contextTokens": 8_192})));
+        let small = json!({"messages": [{"role": "user", "content": "short"}], "maxOutputTokens": 100});
+        assert!(!exceeds_context(&small, &json!({"contextTokens": 8_192})));
+    }
+
+    #[test]
+    fn an_undeclared_window_is_never_checked() {
+        // ④ 未声明 `contextTokens`(或缺省为 null)的模型不检查,再大的请求也放行。
+        let request = budget_request();
+        assert!(!exceeds_context(&request, &json!({})), "未声明窗口不检查");
+        assert!(!exceeds_context(
+            &request,
+            &json!({"contextTokens": null})
+        ));
     }
 
     #[test]

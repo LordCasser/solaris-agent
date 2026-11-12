@@ -165,10 +165,25 @@ async fn drive(frames: Vec<Value>) -> (Value, Value) {
     (outcome, attempt)
 }
 
-fn assert_failed(outcome: &Value, attempt: &Value, code: &str) {
-    assert_eq!(outcome, &json!({"status":"failed","code":code}));
+/// 公开失败面上的重试分类按 code 派生(`core::surface::views` 是唯一所有者);
+/// 本文件只确认这些协议码都有分类,表本身由那里的枚举测试守住。
+fn retryable(code: &str) -> bool {
+    matches!(code, "transport" | "rate-limit" | "incomplete-stream")
+}
+
+/// 失败终态的公开形状:code、派生的 retryable,以及(仅当帧自报了合法
+/// `error.type` 且码落在 `model-error` 时)token-only 的 `details`。
+fn assert_failed(outcome: &Value, attempt: &Value, code: &str, upstream: Option<&str>) {
+    let mut expected = json!({"status":"failed","code":code,"retryable":retryable(code)});
+    let mut error = json!({"code":code});
+    if let Some(token) = upstream {
+        let details = json!({"upstream": {"type": token}});
+        expected["details"] = details.clone();
+        error["details"] = details;
+    }
+    assert_eq!(outcome, &expected);
     assert_eq!(attempt["status"], "failed");
-    assert_eq!(attempt["error"], json!({"code":code}));
+    assert_eq!(attempt["error"], error);
 }
 
 #[tokio::test]
@@ -180,7 +195,7 @@ async fn the_gateway_frame_is_a_model_error_without_its_prose() {
         }
     })])
     .await;
-    assert_failed(&outcome, &attempt, "model-error");
+    assert_failed(&outcome, &attempt, "model-error", Some("api_error"));
     assert!(!outcome.to_string().contains("spent on reasoning"));
 }
 
@@ -191,7 +206,7 @@ async fn prose_does_not_change_the_stable_code() {
             "error": {"type":"api_error","message":message}
         })])
         .await;
-        assert_failed(&outcome, &attempt, "model-error");
+        assert_failed(&outcome, &attempt, "model-error", Some("api_error"));
         assert!(!outcome.to_string().contains(message));
     }
 }
@@ -209,18 +224,18 @@ async fn known_tokens_keep_their_buckets() {
             "error": {"type":token,"message":"nope"}
         })])
         .await;
-        assert_failed(&outcome, &attempt, code);
+        assert_failed(&outcome, &attempt, code, None);
     }
 }
 
 #[tokio::test]
 async fn an_unknown_or_illegal_token_is_a_model_error() {
-    for token in ["weird_error", "weird error"] {
+    for (token, kept) in [("weird_error", Some("weird_error")), ("weird error", None)] {
         let (outcome, attempt) = drive(vec![json!({
             "error": {"type":token,"message":"boom"}
         })])
         .await;
-        assert_failed(&outcome, &attempt, "model-error");
+        assert_failed(&outcome, &attempt, "model-error", kept);
         assert!(!outcome.to_string().contains("boom"));
     }
 }
@@ -229,7 +244,7 @@ async fn an_unknown_or_illegal_token_is_a_model_error() {
 async fn a_non_object_or_empty_error_is_a_model_error() {
     for error in [json!("text"), json!([]), json!({})] {
         let (outcome, attempt) = drive(vec![json!({"error": &error})]).await;
-        assert_failed(&outcome, &attempt, "model-error");
+        assert_failed(&outcome, &attempt, "model-error", None);
     }
 }
 
@@ -252,7 +267,7 @@ async fn an_error_frame_with_choices_fails_the_frame_and_keeps_earlier_usage() {
         }]
     });
     let (outcome, attempt) = drive(vec![usage, prefix, failure]).await;
-    assert_failed(&outcome, &attempt, "model-error");
+    assert_failed(&outcome, &attempt, "model-error", Some("api_error"));
     assert_eq!(attempt["usage"], json!({"input":9,"output":4}));
     assert!(attempt.get("text").is_none());
     assert!(attempt.get("blocks").is_none());

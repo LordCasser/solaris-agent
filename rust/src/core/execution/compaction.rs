@@ -391,7 +391,7 @@ async fn sample_summary(
         // blocked)收束本轮,provider 零调用;采用前复查保持。
         if let Err(error) = history.authorize(session, target) {
             let error = expiry_first(deadline, error);
-            let mut terminal = failed_attempt(&error.code, None);
+            let mut terminal = failed_attempt(&error.code, None, error.details.as_ref());
             terminal["number"] = json!(number);
             qualification::record_attempt(session, qualification, input_id, reference, &terminal)?;
             return Err(error);
@@ -402,7 +402,7 @@ async fn sample_summary(
             crate::core::model::skill_text::authorize_request_read(session, request)
         {
             let error = expiry_first(deadline, error);
-            let mut terminal = failed_attempt(&error.code, None);
+            let mut terminal = failed_attempt(&error.code, None, error.details.as_ref());
             terminal["number"] = json!(number);
             qualification::record_attempt(session, qualification, input_id, reference, &terminal)?;
             return Err(error);
@@ -432,7 +432,7 @@ async fn sample_summary(
         let mut terminal = match &outcome {
             Ok(Dispatch::Cancelled) => return Ok(None),
             Ok(Dispatch::Result(result)) => succeeded_attempt(result, started.as_deref()),
-            Err(error) => failed_attempt(&error.code, started.as_deref()),
+            Err(error) => failed_attempt(&error.code, started.as_deref(), error.details.as_ref()),
         };
         terminal["number"] = json!(number);
         if !qualification::record_attempt(session, qualification, input_id, reference, &terminal)? {

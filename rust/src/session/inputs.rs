@@ -211,7 +211,21 @@ fn main_messages(
 fn has_material(value: &Value) -> bool {
     value.get("output").is_some()
         || value["progress"].get("details").is_some()
-        || value["error"].get("details").is_some()
+        || material_details(&value["error"])
+}
+
+/// 已保存的失败诊断是否要问材料读取权,而不是只带那个受控上游 token。
+///
+/// 上游 token 是 `{"upstream":{"type":…}}`:受控 ASCII 形状,结构上不可能携带
+/// 会话材料,所以读取它不触发 `read` 问题。判据就是写入前那道门的同一问题——
+/// 只有恰好被 `public_diagnostics` 接受的形状才算「不是材料」;其它任何形状
+/// (含按键存在的 false/null 值、`upstream` 里多出的 `message`/`truncated`、
+/// 非 SSE 的 `{status, code?}`)都保持原来的材料规则。
+pub(crate) fn material_details(error: &Value) -> bool {
+    match error.get("details") {
+        None => false,
+        Some(details) => crate::core::model::public_diagnostics(Some(details)).is_none(),
+    }
 }
 
 /// Caller holds the original state lock. Only Journal in-memory versions and
@@ -471,4 +485,54 @@ fn terminal(value: &Value) -> bool {
         value["status"].as_str(),
         Some("completed" | "failed" | "cancelled" | "discarded")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_material;
+    use serde_json::json;
+
+    /// 只有 token-only 的上游诊断不算材料;其它任何 details 形状仍要问材料权。
+    #[test]
+    fn only_the_upstream_token_stays_out_of_the_material_question() {
+        let upstream = json!({"upstream": {"type": "api_error"}});
+        for view in [
+            json!({"status": "failed", "error": {"code": "model-error", "message": "model-error",
+                                                 "details": upstream}}),
+            json!({"status": "blocked", "error": {"code": "model-error", "message": "model-error",
+                                                  "details": upstream}}),
+            // 没有 details 的失败从来没有材料问题。
+            json!({"status": "failed", "error": {"code": "deadline", "message": "deadline"}}),
+        ] {
+            assert!(!has_material(&view), "{view}");
+        }
+        for details in [
+            // 上游散文不落盘,但一条含它的记录仍按受限材料处理。
+            json!({"upstream": {"type": "api_error", "message": "secret"}}),
+            json!({"upstream": {"type": "api_error", "truncated": true}}),
+            json!({"upstream": {"type": "api_error"}, "constraint": "material-read"}),
+            // 私有协议诊断与任何其它键(含 false/null 这类假值)。
+            json!({"status": 200}),
+            json!({"status": 200, "code": "x"}),
+            json!(false),
+            json!(null),
+            json!({}),
+        ] {
+            let view = json!({"status": "failed",
+                              "error": {"code": "model-error", "message": "model-error",
+                                        "details": details}});
+            assert!(has_material(&view), "{view}");
+        }
+    }
+
+    /// 输出与进度详情是保存过的业务值,始终问材料权。
+    #[test]
+    fn output_and_progress_still_ask() {
+        assert!(has_material(&json!({"status": "completed", "output": "a"})));
+        assert!(has_material(
+            &json!({"status": "running", "progress": {"phase": "conversation",
+                                                      "details": {"k": 1}}})
+        ));
+        assert!(!has_material(&json!({"status": "running", "progress": {"phase": "accepted"}})));
+    }
 }

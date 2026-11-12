@@ -14,17 +14,76 @@ const PUBLIC_ROLES: [&str; 3] = ["user", "assistant", "tool"];
 /// 判据是 kind,不是日志里是否已有分支记录(design-f9 六节)。
 const REWIND_KINDS: [&str; 2] = ["interactive", "workflow"];
 
+/// 公开面唯一的重试分类表。
+///
+/// 只有对**本次模型请求**的判定才有 `retryable`:三类为 true——`transport` 与
+/// `rate-limit` 从未拿到可用答复,`incomplete-stream` 的流在产出结果前中断——
+/// 再发同一请求仍可能有不同结果。其余模型码是本次请求或其结果上的确定判定,
+/// 重发只会复现同一终态,因此为 false。其它能收尾输入的原因(宿主期限、模型/
+/// 工具额度、恢复结果未知、工具参数或执行失败、授权、存储、会话损坏)都不是对
+/// 模型请求的判定,不写该字段。
+///
+/// `retryable` 不落盘:事实按 code 保存,判定在读取时由本函数派生,词表调整因此
+/// 不会让历史记录与当前分类产生两套结论。
+const RETRYABLE_MODEL_CODES: [&str; 3] = ["transport", "rate-limit", "incomplete-stream"];
+/// 不重试的模型码:一次发送的协议分类(`llm/README` 的 `TOKEN_CLASSES` 与
+/// `model_error(...)` 字面码),加上本 SDK 在同一请求上作出的两个大小判定
+/// (派发前的 `context-budget`、派发后的 `model-output-too-large`)。
+const UNRETRYABLE_MODEL_CODES: [&str; 11] = [
+    "context-overflow",
+    "context-budget",
+    "model-auth",
+    "invalid-request",
+    "invalid-stream",
+    "invalid-usage",
+    "unsupported-finish-reason",
+    "protocol-closed",
+    "model-error",
+    "model-output-too-large",
+    "model-stream-too-large",
+];
+
+/// 一次失败的公开重试分类;不是模型请求上的判定时返回 `None`(不写键)。
+///
+/// 它只回答「宿主再发同一请求是否有意义」,不表示终态可原地恢复、远端副作用
+/// 可重做,也不表示 SDK 已自动重试。
+pub(crate) fn model_retryable(code: &str) -> Option<bool> {
+    if RETRYABLE_MODEL_CODES.contains(&code) {
+        return Some(true);
+    }
+    UNRETRYABLE_MODEL_CODES
+        .contains(&code)
+        .then_some(false)
+}
+
 /// 把一条已收尾事实投影成 `Submission::wait()` 的结果。
 ///
 /// 输入绑定了 turn 时终态归 turn:`completed` 携带业务输出,`cancelled`
 /// 表示已保存的停止决定,`failed`/`blocked`/`discarded` 各带稳定 code——
 /// blocked 是可恢复检查点,不是失败;`turn` 缺省时以输入自己的投递态为源
 /// (被丢弃的排队输入,或输入即处理记录的 kind)。
+///
+/// `failed` 另带记录里保存的可选诊断 `details`(原样复制,没有就不写)与按 code
+/// 派生的 `retryable`(见 [`model_retryable`]),二者与 `code` 并列而不嵌套 `error`。
+/// 只有 `failed` 带它们:`blocked` 是检查点、`discarded` 是输入从未执行的级联、
+/// `cancelled` 是决定,都不带诊断或重试分类。
 pub(crate) fn submission_view(record: &Value, turn: Option<&Value>) -> Value {
     let source = turn.unwrap_or(record);
     match source["status"].as_str() {
         Some("completed") => json!({"status": "completed", "output": source["output"]}),
         Some("cancelled") => json!({"status": "cancelled"}),
+        Some("failed") => {
+            let mut view = json!({"status": "failed", "code": source["code"]});
+            if let Some(details) = source.get("details") {
+                view["details"] = details.clone();
+            }
+            if let Some(code) = source["code"].as_str()
+                && let Some(retryable) = model_retryable(code)
+            {
+                view["retryable"] = json!(retryable);
+            }
+            view
+        }
         status => json!({"status": status, "code": source["code"]}),
     }
 }
@@ -121,7 +180,7 @@ pub(crate) fn message_page(messages: &[Value], cursor: u64, limit: u64) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{loop_view, message_page, session_view, submission_view};
+    use super::{loop_view, message_page, model_retryable, session_view, submission_view};
     use serde_json::json;
 
     fn history() -> Vec<serde_json::Value> {
@@ -144,7 +203,7 @@ mod tests {
         let failed = json!({"status": "failed", "code": "model-auth"});
         assert_eq!(
             submission_view(&failed, None),
-            json!({"status": "failed", "code": "model-auth"})
+            json!({"status": "failed", "code": "model-auth", "retryable": false})
         );
         // 绑定了 turn 的输入以 turn 为终态源:输入只报投递态。
         let delivered = json!({"status": "accepted", "requestId": "r1", "turnId": "t1"});
@@ -177,6 +236,89 @@ mod tests {
             submission_view(&discarded, None),
             json!({"status": "discarded", "code": "cancelled"})
         );
+    }
+
+    /// 失败终态带记录里保存的诊断与派生的重试分类;其余终态都不带。
+    #[test]
+    fn a_failed_terminal_carries_its_diagnostic_and_retry_class() {
+        let failed = json!({"status": "failed", "code": "model-error",
+                            "details": {"upstream": {"type": "api_error"}}});
+        assert_eq!(
+            submission_view(&failed, None),
+            json!({"status": "failed", "code": "model-error",
+                   "details": {"upstream": {"type": "api_error"}},
+                   "retryable": false})
+        );
+        // 没有诊断的失败仍然有分类;不是模型判定的失败两者都没有。
+        let plain = json!({"status": "failed", "code": "transport"});
+        assert_eq!(
+            submission_view(&plain, None),
+            json!({"status": "failed", "code": "transport", "retryable": true})
+        );
+        let deadline = json!({"status": "failed", "code": "deadline"});
+        assert_eq!(
+            submission_view(&deadline, None),
+            json!({"status": "failed", "code": "deadline"})
+        );
+        for status in ["cancelled", "blocked", "discarded"] {
+            let view = submission_view(
+                &json!({"status": status, "code": "model-error",
+                        "details": {"upstream": {"type": "api_error"}}}),
+                None,
+            );
+            assert_eq!(
+                (view.get("details"), view.get("retryable")),
+                (None, None),
+                "{status}"
+            );
+        }
+    }
+
+    /// 重试表覆盖协议层会产出的每个模型码:llm 源码里每个字面
+    /// `model_error("…", <bool>)` / `Error::model("…", <bool>)` 都必须在本表得到
+    /// 同一个布尔值,不得返回 `None`——否则协议可重试而公开面静默不写该键。
+    #[test]
+    fn the_retry_table_answers_for_every_protocol_code() {
+        let source = include_str!("../../llm/chat_completions.rs");
+        let mut found: Vec<(String, bool)> = Vec::new();
+        for marker in ["model_error(\"", "Error::model(\""] {
+            let mut rest = source;
+            while let Some(index) = rest.find(marker) {
+                rest = &rest[index + marker.len()..];
+                let end = rest.find('"').expect("closed code literal");
+                let code = rest[..end].to_owned();
+                let after = &rest[end + 1..];
+                let retry = after
+                    .strip_prefix(", true")
+                    .is_some_and(|tail| tail.starts_with(')'));
+                let unretry = after
+                    .strip_prefix(", false")
+                    .is_some_and(|tail| tail.starts_with(')'));
+                assert!(retry || unretry, "unreadable literal for {code}");
+                found.push((code, retry));
+                rest = after;
+            }
+        }
+        for code in [
+            "transport",
+            "rate-limit",
+            "incomplete-stream",
+            "model-error",
+            "invalid-stream",
+            "model-output-too-large",
+        ] {
+            assert!(found.iter().any(|(seen, _)| seen == code), "{code}");
+        }
+        for (code, expected) in &found {
+            assert_eq!(model_retryable(code), Some(*expected), "{code}");
+        }
+        // 表里其余码不由协议层产出,逐条写明来源,避免「表比协议宽」被当成覆盖。
+        for code in ["context-budget", "protocol-closed"] {
+            assert!(
+                !found.iter().any(|(seen, _)| seen == code),
+                "{code} 当前不由协议层产出"
+            );
+        }
     }
 
     #[test]

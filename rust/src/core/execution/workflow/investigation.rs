@@ -467,7 +467,7 @@ async fn round(
                 batch.qualification.as_deref(),
                 &submission.request_id,
                 &reference,
-                &failed_attempt(&error.code, None),
+                &failed_attempt(&error.code, None, error.details.as_ref()),
             )?;
             return Err(error);
         }
@@ -481,7 +481,7 @@ async fn round(
                 batch.qualification.as_deref(),
                 &submission.request_id,
                 &reference,
-                &failed_attempt(&error.code, None),
+                &failed_attempt(&error.code, None, error.details.as_ref()),
             )?;
             return Err(error);
         }
@@ -571,7 +571,7 @@ async fn round(
                     batch.qualification.as_deref(),
                     &submission.request_id,
                     &reference,
-                    &failed_attempt(&error.code, started.as_deref()),
+                    &failed_attempt(&error.code, started.as_deref(), error.details.as_ref()),
                 )? {
                     return Ok(Flow::Stopped);
                 }

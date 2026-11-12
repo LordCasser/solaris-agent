@@ -137,11 +137,15 @@ pub(crate) fn stage_closures(
 }
 
 /// 以失败收尾一条 workflow 输入:活动调查与未配对调用同批闭合。
+///
+/// `details` 是本次失败自带的诊断,经与 attempt 记录同一道门之后写在终态的
+/// `code` 旁;没有可公开诊断时终态保持 code-only 形状。
 pub(crate) fn fail_input(
     session: &Session,
     submission: &Submission,
     request_id: &str,
     code: &str,
+    details: Option<&Value>,
 ) -> Result<()> {
     let Some(record) = session.record(request_id) else {
         return Err(corrupt());
@@ -150,6 +154,9 @@ pub(crate) fn fail_input(
     terminal["status"] = json!("failed");
     terminal["code"] = json!(code);
     terminal["failedAt"] = json!(now());
+    if let Some(diagnostics) = crate::core::model::public_diagnostics(details) {
+        terminal["details"] = diagnostics;
+    }
     publish(session, submission, request_id, terminal, code, true, false)
 }
 

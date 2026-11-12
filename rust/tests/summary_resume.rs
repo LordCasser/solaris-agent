@@ -684,7 +684,7 @@ async fn spent_summary_attempts_settle_the_input_as_budget() {
     assert!(restored.recover().unwrap());
     assert_eq!(
         wait(&submission).await,
-        json!({"status": "failed", "code": "context-budget"})
+        json!({"status": "failed", "code": "context-budget", "retryable": false})
     );
 
     // 两次 attempt 用尽:不再发起第 3 次,也不采用任何候选。

@@ -226,8 +226,16 @@ fn terminal_attempt(dir: &std::path::Path, session_id: &str) -> Value {
     found.expect("terminal attempt")
 }
 
+/// 公开失败面上的重试分类按 code 派生(`core::surface::views` 是唯一所有者);
+/// 本文件只确认这些协议码都有分类,表本身由那里的枚举测试守住。
+fn retryable(code: &str) -> bool {
+    matches!(code, "transport" | "rate-limit" | "incomplete-stream")
+}
+
+/// 2xx 非 SSE 的诊断(`{status, code?}`)是私有协议状态,不落盘,所以失败
+/// attempt 与终态都只有 code 与派生的 retryable。
 fn failed(code: &str) -> Value {
-    json!({"status":"failed","code":code})
+    json!({"status":"failed","code":code,"retryable":retryable(code)})
 }
 
 fn assert_failed(outcome: &Value, attempt: &Value, code: &str) {

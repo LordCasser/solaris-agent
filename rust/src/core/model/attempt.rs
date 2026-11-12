@@ -166,13 +166,63 @@ pub(crate) fn with_number(mut record: Value, number: u64) -> Value {
 }
 
 /// 失败 attempt 的持久记录;开始时间沿用其 pending 登记。
-pub(crate) fn failed_attempt(code: &str, started_at: Option<&str>) -> Value {
+///
+/// `details` 是终止本次发送的失败自带的诊断,只经 [`public_diagnostics`] 写入:
+/// 没有可公开诊断时记录保持原来的 `{code}` 形状,也不写空对象。
+pub(crate) fn failed_attempt(
+    code: &str,
+    started_at: Option<&str>,
+    details: Option<&Value>,
+) -> Value {
     let mut record =
         json!({"number": 1, "status": "failed", "error": {"code": code}, "finishedAt": now()});
     if let Some(started_at) = started_at {
         record["startedAt"] = json!(started_at);
     }
+    if let Some(diagnostics) = public_diagnostics(details) {
+        record["error"]["details"] = diagnostics;
+    }
     record
+}
+
+/// 受控上游 token 的字节上限,与 `^[A-Za-z0-9_.:-]{1,64}$` 一致。
+const UPSTREAM_TOKEN_BYTES: usize = 64;
+
+/// 受控短 token:非空、至多 64 字节、只含 ASCII 字母数字与 `_.:-`。
+fn upstream_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= UPSTREAM_TOKEN_BYTES
+        && token.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-')
+        })
+}
+
+/// 失败记录旁允许落盘的唯一诊断形状:`{"upstream":{"type":<合法 token>}}`。
+///
+/// 错误可以带不止一种详情:上游对一次失败响应的自报 token 值得保留——它让宿主
+/// 能区分同一 `code` 的两次失败——而 2xx 非 SSE 的 `{status, code?}` 只是本 SDK
+/// 如何读到一个响应体的私有协议状态。因此这里只接受一个键的 `upstream`、其内又
+/// 只有一个 `type`,且值必须是受控 token;其它键集或字段类型、空块、任何散文都
+/// 整体拒绝,返回 `None` 让记录保持原来的 code-only 形状,绝不写空对象。拒绝而不是
+/// 修补,是因为被这层改写过的诊断就不再是上游说的那句话了。
+///
+/// 上游散文无法可靠脱敏(网关可能把请求正文回显进 `error.message`),512 字节截断
+/// 不是脱敏,分类也从不读它,所以它不进入持久事实;token 是受控 ASCII 形状,结构上
+/// 不携带会话材料,持久化它的记录因此不触发材料 read 授权。
+///
+/// 调用方把本函数当作写入前的唯一门,生产者无法扩大落盘字段;持久过的 details
+/// 原样通过,恢复因此可以按记录重放它。
+pub(crate) fn public_diagnostics(details: Option<&Value>) -> Option<Value> {
+    let details = details?.as_object()?;
+    if details.len() != 1 {
+        return None;
+    }
+    let upstream = details.get("upstream")?.as_object()?;
+    if upstream.len() != 1 {
+        return None;
+    }
+    let token = upstream.get("type")?.as_str()?;
+    upstream_token(token).then(|| json!({"upstream": {"type": token}}))
 }
 
 #[cfg(test)]
@@ -220,6 +270,87 @@ mod tests {
         for text in ["answer", ""] {
             let attempt = succeeded_attempt(&json!({"text":text,"stop":"stop"}), None);
             assert_eq!(attempt["blocks"], text_blocks(text));
+        }
+    }
+
+    /// 只有 `{"upstream":{"type":<合法 token>}}` 通过这道门,且原样通过。
+    #[test]
+    fn the_token_block_is_the_only_accepted_diagnostic() {
+        let token = json!({"upstream": {"type": "api_error"}});
+        assert_eq!(public_diagnostics(Some(&token)), Some(token.clone()));
+        // 持久过的值再次通过门时不变,恢复因此可以重放它。
+        let persisted = public_diagnostics(Some(&token)).unwrap();
+        assert_eq!(
+            public_diagnostics(Some(&persisted)),
+            Some(persisted.clone())
+        );
+        for accepted in ["a", "A1._:-", &"x".repeat(64)] {
+            let details = json!({"upstream": {"type": accepted}});
+            assert_eq!(
+                public_diagnostics(Some(&details)),
+                Some(details.clone()),
+                "{accepted:?}"
+            );
+        }
+    }
+
+    /// 其它键、其它形状、非法 token 与空块都整体拒绝,不修补、不写空对象。
+    #[test]
+    fn every_other_shape_is_rejected_whole() {
+        let long = "x".repeat(65);
+        for rejected in [
+            json!(null),
+            json!(false),
+            json!("text"),
+            json!([{"upstream": {"type": "api_error"}}]),
+            json!(42),
+            json!({}),
+            json!({"upstream": {}}),
+            json!({"upstream": {"type": ""}}),
+            json!({"upstream": {"type": 7}}),
+            json!({"upstream": {"type": null}}),
+            json!({"upstream": {"type": long}}),
+            json!({"upstream": {"type": "weird error"}}),
+            json!({"upstream": {"type": "bad/token"}}),
+            json!({"upstream": {"type": "a\nb"}}),
+            // 上游散文不进入持久事实:带 message/truncated 的块整块拒绝。
+            json!({"upstream": {"type": "api_error", "message": "secret"}}),
+            json!({"upstream": {"message": "secret"}}),
+            json!({"upstream": {"type": "api_error", "truncated": true}}),
+            // 私有协议诊断:2xx 非 SSE 的 {status, code?} 与任何额外键。
+            json!({"status": 200}),
+            json!({"status": 200, "code": "x"}),
+            json!({"upstream": {"type": "api_error"}, "status": 200}),
+            json!({"upstream": {"type": "api_error"}, "constraint": "material-read"}),
+        ] {
+            assert_eq!(public_diagnostics(Some(&rejected)), None, "{rejected}");
+        }
+        assert_eq!(public_diagnostics(None), None);
+    }
+
+    /// 失败 attempt 在 `code` 旁写同一份诊断;没有诊断时保持 code-only 形状。
+    #[test]
+    fn a_failed_attempt_writes_only_an_accepted_diagnostic() {
+        let diagnosed = failed_attempt(
+            "model-error",
+            Some("started"),
+            Some(&json!({"upstream": {"type": "api_error"}})),
+        );
+        assert_eq!(
+            diagnosed["error"],
+            json!({"code": "model-error", "details": {"upstream": {"type": "api_error"}}})
+        );
+        assert_eq!(
+            (diagnosed["number"].as_u64(), diagnosed["startedAt"].as_str()),
+            (Some(1), Some("started"))
+        );
+        let plain = failed_attempt("transport", None, None);
+        assert_eq!(plain["error"], json!({"code": "transport"}));
+        let private = failed_attempt("invalid-stream", None, Some(&json!({"status": 200})));
+        assert_eq!(private["error"], json!({"code": "invalid-stream"}));
+        for record in [diagnosed, plain, private] {
+            assert!(record.get("details").is_none(), "诊断只在 error 里");
+            assert!(record["finishedAt"].is_string());
         }
     }
 }

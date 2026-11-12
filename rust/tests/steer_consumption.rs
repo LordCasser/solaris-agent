@@ -1026,7 +1026,7 @@ async fn the_real_journal_limit_refuses_combined_claim_without_partial_old_turn_
     // context budget; it must never enter the rejected original claim.
     assert_eq!(
         settled(&first).await,
-        json!({"status":"failed","code":"context-budget"})
+        json!({"status":"failed","code":"context-budget","retryable":false})
     );
     assert_eq!(
         settled(&second).await,

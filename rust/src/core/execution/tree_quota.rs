@@ -263,7 +263,8 @@ pub(crate) fn fail_tree(session: &Session, submission_id: &str, code: &str) -> R
     let Some(arc) = arc else {
         return Err(Error::new("session-closed", 503));
     };
-    arc.fail_input(&submission, submission_id, code, Finalize::Judged)
+    // 额度耗尽不是模型请求上的判定:没有上游诊断,公开面也不写 retryable。
+    arc.fail_input(&submission, submission_id, code, Finalize::Judged, None)
 }
 
 fn selection_of<'a>(state: &'a SessionState, submission_id: &str) -> Option<&'a Value> {

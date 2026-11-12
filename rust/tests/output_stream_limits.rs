@@ -362,7 +362,7 @@ async fn semantic_overflow_is_output_too_large_and_keeps_usage() {
     .await;
     assert_eq!(
         observed.outcome,
-        json!({"status":"failed","code":"model-output-too-large"})
+        json!({"status":"failed","code":"model-output-too-large","retryable":false})
     );
     assert_eq!(observed.attempt["status"], "failed");
     assert_eq!(
@@ -408,7 +408,7 @@ async fn transport_overflow_is_stream_too_large_and_keeps_usage() {
     let observed = drive(body, one_model(8192, 1_000_000, None), "prov/text", false).await;
     assert_eq!(
         observed.outcome,
-        json!({"status":"failed","code":"model-stream-too-large"})
+        json!({"status":"failed","code":"model-stream-too-large","retryable":false})
     );
     assert_ne!(observed.outcome["code"], "model-output-too-large");
     assert_eq!(observed.attempt["usage"], json!({"input": 9, "output": 4}));

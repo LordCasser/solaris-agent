@@ -462,7 +462,7 @@ impl WorkflowContext {
                 // 期限、拒权或协议失败都已落在登记之后:先用 session 自己的
                 // 收尾守卫写 terminated,不能让 invocation 的资格复核(期限
                 // 已过、句柄已关)挡住这次结算而留下 pending。
-                self.settle(&reference, &failed_attempt(&error.code, started.as_deref()))?;
+                self.settle(&reference, &failed_attempt(&error.code, started.as_deref(), error.details.as_ref()))?;
                 Err(error)
             }
         }

@@ -40,6 +40,9 @@ impl Session {
     /// 成功提交前同锁 claim 有效 steer 时返回 true，调用方继续原 turn；end
     /// 回执先于 steer 用户消息分配物理位置。false 表示已闭合或已失效。
     ///
+    /// `details` 是失败终态自带的诊断,与 attempt 记录过同一道门后写到 turn 上:
+    /// 只有这次收尾自己仍然是 `failed` 才写,成功、`cancelled` 与检查点都不带。
+    ///
     /// `response` 是调用方实际采用的那份协议结果与最终派发的 request 引用,
     /// 只用于普通文本完成:最终 effective 终态仍是 completed 时,引用写进
     /// turn 的私有字段,assistant 消息在同一批里带上完整正文、blocks 与引用。
@@ -53,6 +56,7 @@ impl Session {
         status: &str,
         output: Option<Value>,
         code: Option<&str>,
+        details: Option<&Value>,
         assistant: Option<&str>,
         response: Option<(&Value, &str)>,
         extra_changes: &[Value],
@@ -99,6 +103,13 @@ impl Session {
             terminal["deadlineAt"] = deadline.clone();
         }
         let status = terminal["status"].as_str().unwrap_or_default().to_owned();
+        // 失败诊断只随这次自己的 failed 终态落盘:停止决定赢下的 cancelled 不经营
+        // 上一次原因,成功终态也没有诊断。写入前过与 attempt 记录同一道门。
+        if status == "failed"
+            && let Some(diagnostics) = crate::core::model::public_diagnostics(details)
+        {
+            terminal["details"] = diagnostics;
+        }
         // 只有这次收尾自己仍然是 completed 才消费引用:被停止决定改写成
         // cancelled 的终态保持原形状,不借相等正文认领来源。
         let response = response.filter(|_| status == "completed");
@@ -185,6 +196,7 @@ impl Session {
         request_id: &str,
         code: &str,
         finalize: Finalize,
+        details: Option<&Value>,
     ) -> Result<()> {
         let turn = self.turn_of(request_id)?;
         self.close_turn(
@@ -194,6 +206,7 @@ impl Session {
             "failed",
             None,
             Some(code),
+            details,
             None,
             None,
             &[],
@@ -228,6 +241,8 @@ impl Session {
             "failed",
             None,
             Some(code),
+            // 崩溃丢掉的结局没有可重放诊断,也不追加上游块。
+            None,
             None,
             None,
             &[],
@@ -284,6 +299,7 @@ impl Session {
             "completed",
             Some(json!(text)),
             None,
+            None,
             Some(text),
             response,
             &[],
@@ -314,6 +330,7 @@ impl Session {
             &turn,
             "completed",
             Some(output),
+            None,
             None,
             None,
             // end 的结构化候选不是模型正文,不携带任何响应引用。

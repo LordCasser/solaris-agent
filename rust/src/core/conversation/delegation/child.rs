@@ -522,7 +522,7 @@ pub(crate) async fn drive(
                     qualification.as_deref(),
                     &request_id,
                     &reference,
-                    &failed_attempt(&error.code, None),
+                    &failed_attempt(&error.code, None, error.details.as_ref()),
                 )? {
                     return Ok(());
                 }
@@ -538,7 +538,7 @@ pub(crate) async fn drive(
                     qualification.as_deref(),
                     &request_id,
                     &reference,
-                    &failed_attempt(&error.code, None),
+                    &failed_attempt(&error.code, None, error.details.as_ref()),
                 )? {
                     return Ok(());
                 }
@@ -588,7 +588,7 @@ pub(crate) async fn drive(
                         qualification.as_deref(),
                         &request_id,
                         &reference,
-                        &failed_attempt(&error.code, started.as_deref()),
+                        &failed_attempt(&error.code, started.as_deref(), error.details.as_ref()),
                     )? {
                         return Ok(());
                     }

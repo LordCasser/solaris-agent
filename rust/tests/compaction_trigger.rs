@@ -918,7 +918,7 @@ async fn no_closed_range_keeps_context_budget_failure_without_dispatch() {
     let session = open(&owner, "chat", &id).await;
     assert_eq!(
         wait(&session.submit("r1", &"x".repeat(18000)).unwrap()).await,
-        json!({"status": "failed", "code": "context-budget"})
+        json!({"status": "failed", "code": "context-budget", "retryable": false})
     );
     assert!(protocol.requests().is_empty());
     assert!(spans(&records(&path(directory.path(), "chat", &id))).is_empty());
@@ -944,7 +944,7 @@ async fn invalid_summary_is_discarded_without_a_model_repair() {
     let session = open(&owner, "flow", &id).await;
     assert_eq!(
         wait(&session.submit("r1", "question").unwrap()).await,
-        json!({"status": "failed", "code": "context-budget"})
+        json!({"status": "failed", "code": "context-budget", "retryable": false})
     );
     let saved = records(&path(directory.path(), "flow", &id));
     assert!(spans(&saved)[0].get("replacement").is_none());
@@ -975,7 +975,7 @@ async fn failed_summary_has_two_real_numbered_attempts_and_keeps_the_original_bu
     let session = open(&owner, "flow", &id).await;
     assert_eq!(
         wait(&session.submit("r1", "question").unwrap()).await,
-        json!({"status": "failed", "code": "context-budget"})
+        json!({"status": "failed", "code": "context-budget", "retryable": false})
     );
     let file = path(directory.path(), "flow", &id);
     let saved = records(&file);
@@ -1039,7 +1039,7 @@ async fn generation_and_direct_workflow_over_budget_do_not_dispatch_or_compact()
         let session = open(&owner, kind, &id).await;
         assert_eq!(
             wait(&session.submit("r1", &"x".repeat(18000)).unwrap()).await,
-            json!({"status": "failed", "code": "context-budget"})
+            json!({"status": "failed", "code": "context-budget", "retryable": false})
         );
         assert!(protocol.requests().is_empty());
         assert!(spans(&records(&path(directory.path(), kind, &id))).is_empty());
@@ -1269,7 +1269,7 @@ async fn estimate_equal_to_budget_and_a_window_without_input_room_are_rejected()
         let session = open(&owner, "gen", &uuid::Uuid::new_v4().to_string()).await;
         assert_eq!(
             wait(&session.submit("r1", "question").unwrap()).await,
-            json!({"status": "failed", "code": "context-budget"})
+            json!({"status": "failed", "code": "context-budget", "retryable": false})
         );
         assert!(protocol.requests().is_empty());
         owner.close().await;
