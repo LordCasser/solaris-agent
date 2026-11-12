@@ -26,3 +26,23 @@
 - [ ] 三语言全量绿;分发包外消费验证(包内无 http、examples 可编译运行)
 - [ ] docs(02-api.md、各语言 architecture/development)同步
 - [ ] 归档登记
+
+## 参考层对齐结果与残余分歧(2026-11-12)
+
+三语参考服务已按 `docs/design/delivery-reference.md`「三语参考实现必须逐字一致的投影形状」对齐并各自验证:
+`check-http-contract.py <lang>` 与 `<lang> <lang>` 均输出 `15 observable results match`。**Python 与 Rust 的 15 项结果完全相同**;TS 因并行任务正在改 `typescript/src`、主工作区 `npm run build` 暂时失败,改用 `git archive HEAD` 快照验证通过,待 `src` 落定后由父代重跑全量比较。
+
+已对齐项:401 → `unauthenticated`;错误体只含 `code`(去掉 `message`);接纳回执固定 5 键且 `progress.phase` 钉在接纳瞬间 `accepted`(不再返回前重读,否则模型快时会变成 `generating`);输入视图显式投影 `commitSeq`/`contentVersion`,`error` 只含 `code`。
+
+**规范未覆盖、runner 未比较、本轮不修的残余分歧**(三者都是参考层,不是 SDK):
+
+| 项 | Python | TypeScript | Rust |
+| --- | --- | --- | --- |
+| 会话列表信封 | 裸数组 | `{items:[...]}` | `{items:[...],nextCursor:null}` |
+| 报文上限 | 1 MiB / `payload-too-large` | 128 KiB / `body-too-large` | 128 KiB / `body-too-large` |
+| 非 JSON 报文 | 400 `invalid-json` | 415 | 415 |
+| `createdAt` 精度 | 微秒 | 毫秒 | 毫秒 |
+| `GET .../inputs` 列表 | 405 | 405 | 405(文档路由表列了该 GET,实现均未做) |
+| SSE 帧内 InputView | 原样透传(失败时含 `message`/`details`) | 同 | 同 |
+
+处置:**不追平**。参考层是「可复制修改的样例」,不是合同;runner 只比较它实际断言的那些字段。若将来要收成合同,须先在 `delivery-reference.md` 补条目再改三份实现。SSE 帧内是否也去 `message` 同理,需三语一起定。
