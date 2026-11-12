@@ -5,8 +5,8 @@
     parent kills the process while the dispatch is live and reads what replay
     makes of the committed shape: a `replay: "unsafe"` tool (the default, the
     declaration here names no replay field) persists a running dispatch marker
-    ahead of the dispatch, while a `replay: "safe"` tool keeps the batch's
-    single end-of-batch commit, so a crash mid-dispatch commits nothing. */
+    ahead of the dispatch, while a `replay: "safe"` tool writes that same
+    running mark at the moment execute is entered. */
 import { createAgentServer, defineInteractiveChannel, defineTool } from '../../src/index.js';
 import type { ToolDefinition } from '../../src/definitions/tool.js';
 import type { ModelEvent, ModelRequest, ProviderProtocol } from '../../src/llm/types.js';

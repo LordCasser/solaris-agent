@@ -8,9 +8,8 @@ import type { ConversationMessage } from '../core/conversation/conversation.js';
 import { ASK_INSTRUCTION } from '../core/conversation/delegation/message.js';
 import { sourceMessages } from '../core/context/compaction.js';
 import { ServiceError } from '../errors/serviceError.js';
-import { toolSources } from '../records/readSources.js';
 import { clone, isJsonObject } from '../util/json.js';
-import { observedMessages } from './history.js';
+import { loggedToolSources, observedMessages } from './history.js';
 import type { HistorySnapshot } from './history.js';
 import { authorityDecision } from './session.js';
 import type { Session } from './session.js';
@@ -54,8 +53,7 @@ export class FactRead {
     if (done.has(identity)) return;
     this.checkPair(producer);
     if (call.prepared == null && call.evidence == null) { done.add(identity); return; }
-    const sources = toolSources(snapshot.records, call.name);
-    if (sources === undefined) throw new ServiceError('authorization-unavailable', 503);
+    const sources = loggedToolSources(snapshot.records, call.name);
     if (call.prepared == null) throw corrupt();
     if (!this.prepared.has(identity)) {
       let value: unknown = call.prepared;

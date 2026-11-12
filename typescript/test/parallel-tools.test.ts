@@ -152,7 +152,7 @@ test('workflow N=2 overlaps five tools in fixed groups and pairs reverse complet
   assert.deepEqual(protocol.requests[1].payload.messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content) as unknown), [0, 1, 2, 3, 4].map(n => ({ n })));
 });
 
-test('interactive omission and explicit one retain serial safe atomic and unsafe running commits', async t => {
+test('interactive omission and explicit one stay serial: safe marks entry, unsafe marks the dispatch', async t => {
   for (const limit of [undefined, 1]) {
     for (const replay of ['safe', 'unsafe'] as const) {
       const gate = Promise.withResolvers<void>();
@@ -167,12 +167,14 @@ test('interactive omission and explicit one retain serial safe atomic and unsafe
       const submission = await session.submit('r1', 'question');
       await until(() => started.length === 1);
       assert.deepEqual(started, [0]);
+      assert.equal(calls(session).length, 2, 'entry commits the call and its unentered sibling');
+      assert.equal(calls(session)[0].status, 'running');
+      assert.equal(calls(session)[0].dispatchStarted, undefined);
+      assert.deepEqual(calls(session)[0].prepared, { n: 0 });
+      assert.equal(messages(session).flatMap(message => message.toolCalls ?? []).length, 2);
       if (replay === 'safe') {
-        assert.equal(calls(session).length, 0);
-        assert.equal(messages(session).flatMap(message => message.toolCalls ?? []).length, 0);
-      } else {
-        assert.equal(calls(session)[0].status, 'running');
-        assert.equal(calls(session)[0].dispatchStarted, undefined);
+        assert.equal(calls(session)[1].dispatchStarted, false);
+        assert.equal(calls(session)[1].prepared, null);
       }
       gate.resolve();
       assert.equal((await bounded(submission.wait())).status, 'completed');
@@ -180,8 +182,11 @@ test('interactive omission and explicit one retain serial safe atomic and unsafe
       assertPairs(session, ['work', 'work']);
       if (replay === 'safe') {
         const commit = rows(session).find(row => row.changes.some(change => Array.isArray(change.value.toolCalls)));
-        assert.equal(commit?.changes.filter(change => change.id.startsWith('call:')).length, 2);
-        assert.equal(commit?.changes.filter(change => change.value.role === 'tool').length, 2);
+        const marked = commit?.changes.filter(change => change.id.startsWith('call:'));
+        assert.equal(marked?.length, 2);
+        assert.equal(marked?.[0].value.status, 'running');
+        assert.equal(marked?.[1].value.dispatchStarted, false);
+        assert.equal(commit?.changes.filter(change => change.value.role === 'tool').length, 0, 'receipts are not in the entry commit');
       }
     }
   }

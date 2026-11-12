@@ -263,7 +263,7 @@ test('a declared batch killed during its admitted wait resumes the wait and clos
   assert.equal(workspace.reopen().session.view().status, 'completed', 'the recovered history replays');
 });
 
-test('a safe ordinary batch keeps its single-commit atomicity', async t => {
+test('a safe ordinary batch records each dispatch as it is entered', async t => {
   const workspace = new Workspace(t);
   const server = workspace.reader(new BatchProtocol());
   const session = server.createSession({ channel: CHANNEL, sessionId: workspace.sessionId, principal: PRINCIPAL });
@@ -271,14 +271,19 @@ test('a safe ordinary batch keeps its single-commit atomicity', async t => {
   assert.equal((await submission.wait()).status, 'completed');
   const declared = workspace.declared();
   assert.equal(declared.length, 2, 'both calls belong to one declared batch');
-  // D1 (design-async-boundaries 裁决 3) 分档后:丢弃"所有工具批末一次提交"的
-  // 旧不变量;unsafe 工具在各自主派发前逐调用落 running(plain-batch fixture),
-  // 声明为 safe 的普通批保留批级原子——因此这里只剩协调批的声明标记,普通批
-  // 的 `crash` 工具固定声明 `replay:'safe'`,它的批次永远不落 running。
+  // Entering execute commits that call as running, with prepared and sources.
+  // The sibling not yet entered is dispatchStarted:false until its own entry
+  // replaces the placeholder. Terminal rows then cover both.
   const marked = workspace.journal()
     .flatMap(row => row.changes)
     .filter(change => change.id.startsWith('call:') && change.value.status === 'running');
-  assert.deepEqual(marked, [], 'no call of a safe ordinary batch is ever committed as running');
+  assert.equal(marked.length, 3, 'first entry, the unentered sibling, then the sibling entry');
+  assert.deepEqual(marked[0].value.prepared, { note: 'one' });
+  assert.deepEqual(marked[0].value.sources, []);
+  assert.equal(marked[1].value.dispatchStarted, false);
+  assert.equal(marked[1].value.prepared, null);
+  assert.equal('sources' in marked[1].value, false);
+  assert.deepEqual(marked[2].value.prepared, { note: 'two' });
   for (const call of declared) {
     assert.equal(workspace.calls().get(`call:${call.callRef}`)?.status, 'succeeded', `${call.name} closes with its own result`);
   }

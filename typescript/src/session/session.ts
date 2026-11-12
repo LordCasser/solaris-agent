@@ -719,9 +719,13 @@ export class Session implements SessionHandle {
     return this.journal.snapshot({ untilSeq: untilCommit });
   }
 
-  /** Require an allowing decision for one tool action; denial and unknown differ. */
-  checkTool(action: 'read' | 'execute', tool: ToolAccess): void {
-    const decision = this.toolDecision(action, tool, this.sourcesOf(tool.name));
+  /** Require an allowing decision for one tool action; denial and unknown differ.
+
+      Callers that already hold a call's frozen sources pass them. Omitting
+      them keeps the live declaration, which is what an in-registry execute
+      or a workflow fact read still asks. */
+  checkTool(action: 'read' | 'execute', tool: ToolAccess, sources?: readonly string[]): void {
+    const decision = this.toolDecision(action, tool, sources ?? this.sourcesOf(tool.name));
     if (decision === true) return;
     if (decision === false) throw new ServiceError('forbidden', 403);
     throw new ServiceError('authorization-unavailable', 503);

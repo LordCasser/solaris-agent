@@ -13,6 +13,7 @@ import { artifactsDirOf, evidenceValue } from '../core/tool/evidence.js';
 import { parseCall } from '../core/tool/records.js';
 import type { CallRecord } from '../core/tool/records.js';
 import { ServiceError } from '../errors/serviceError.js';
+import { callSources, toolSources } from '../records/readSources.js';
 import { chain, checkedTimeline, visible } from '../records/timeline.js';
 import { isJsonObject } from '../util/json.js';
 import type { Session } from './session.js';
@@ -59,6 +60,30 @@ const CURSOR_FIELDS = ['channel', 'sessionId', 'kind', 'conversationId', 'branch
 function corrupt(): ServiceError {
   return new ServiceError('corrupt-session', 503);
 }
+
+/** Sources the session log froze for one tool name.
+
+    Fact reads and history delivery share this lookup. An undeclared name is
+    not an empty grant: the host must not be asked as if the call touched no
+    material. A missing or corrupt snapshot keeps the errors `toolSources`
+    already raises. */
+export function loggedToolSources(records: ReadonlyMap<string, unknown>, name: string): readonly string[] {
+  const sources = toolSources(records, name);
+  if (sources === undefined) throw new ServiceError('authorization-unavailable', 503);
+  return sources;
+}
+
+/** Sources one original call froze: its own record, else the session log.
+
+    The live registry is not a source of truth. A name it no longer lists
+    keeps the dispatch snapshot, or the creation snapshot when the call was
+    written before `sources` existed, and never becomes an empty set. */
+export function frozenCallSources(records: ReadonlyMap<string, unknown>, call: CallRecord): readonly string[] {
+  const frozen = callSources(call);
+  if (frozen !== undefined) return frozen;
+  return loggedToolSources(records, call.name);
+}
+
 function invalidCursor(): ServiceError {
   return new ServiceError('invalid-cursor');
 }
@@ -314,7 +339,9 @@ export function readHistory(session: Session, snapshot: HistorySnapshot, key = C
       if (seenCalls.has(call.callRef)) return;
       seenCalls.add(call.callRef);
       const prepared = preparedValue(session, call);
-      if (prepared !== undefined && prepared !== null) session.checkTool('read', { name: call.name, arguments: prepared });
+      if (prepared !== undefined && prepared !== null) {
+        session.checkTool('read', { name: call.name, arguments: prepared }, frozenCallSources(snapshot.records, call));
+      }
       if (call.name === 'read_artifact' && call.status === 'succeeded') {
         if (!isJsonObject(prepared) || typeof prepared.artifactRef !== 'string') throw corrupt();
         const artifactRef = prepared.artifactRef;

@@ -99,10 +99,10 @@ class CrashProtocol implements ProviderProtocol {
 
 /** The ordinary tool of the mixed batch; `kill` is false in the reading process.
 
-    The declaration says `replay: "safe"`: E2's declared markers are the only
-    `running` rows this fixture should ever produce, so the batch's ordinary
-    side keeps its single end-of-batch commit and the plain-batch tier tests
-    (D1) live in the plain-batch fixture. */
+    The declaration says `replay: "safe"`. A coordination batch still lays
+    down its declaration markers first; entering this tool's execute replaces
+    that placeholder with the prepared dispatch mark. Plain-batch tier tests
+    live in the plain-batch fixture. */
 function crashTool(kill: boolean, note: () => void): ToolDefinition {
   return defineTool({
     name: 'crash',

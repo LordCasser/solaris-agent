@@ -214,9 +214,17 @@ test('safe/unsafe/parallel/end public paths retain original declaration commit b
     let entered = 0;
     const h = workspace(child, chat(mode === 'parallel' ? { maxConcurrentTools: 2 } : {}), protocol, [tool(mode === 'unsafe' ? 'unsafe' : 'safe', () => {
       entered++; const declared = declarations(session);
-      if (mode === 'safe') assert.equal(declared.length, 0); else assert.equal(declared.length, 1);
+      assert.equal(declared.length, 1, 'the declaration commits before the host callback');
       if (mode === 'parallel') {
         for (const entry of declared[0][1].toolCalls!) { const facts = object(session.journal.records.get(`call:${entry.callRef}`)); assert.equal(facts.status, 'running'); assert.equal(facts.dispatchStarted, true); }
+      }
+      if (mode === 'safe') {
+        const entries = declared[0][1].toolCalls!;
+        const first = object(session.journal.records.get(`call:${entries[0].callRef}`));
+        const second = object(session.journal.records.get(`call:${entries[1].callRef}`));
+        assert.equal(first.status, 'running');
+        assert.equal(first.dispatchStarted, undefined);
+        assert.equal(second.dispatchStarted, false);
       }
       return { ok: true };
     })]); session = h.session;
@@ -225,9 +233,15 @@ test('safe/unsafe/parallel/end public paths retain original declaration commit b
     const declarationBatch = rows(session).find(row => row.changes.some(change => change.id === key))!;
     const facts = declarationBatch.changes.filter(change => change.id.startsWith('call:')).map(change => object(change.value));
     assert.equal(facts.length, calls.length);
-    assert.ok(facts.every(fact => fact.status === (mode === 'safe' || mode === 'end' ? 'succeeded' : 'running')));
-    if (mode === 'parallel') assert.ok(facts.every(fact => fact.dispatchStarted === false));
-    if (mode === 'safe' || mode === 'end') assert.equal(declarationBatch.changes.filter(change => change.id.startsWith('message:')).length, calls.length + 1);
+    if (mode === 'safe') {
+      assert.equal(facts[0].status, 'running');
+      assert.equal(facts[1].dispatchStarted, false);
+      assert.equal(declarationBatch.changes.filter(change => change.id.startsWith('message:')).length, 1, 'receipts follow the entry commit');
+    } else {
+      assert.ok(facts.every(fact => fact.status === (mode === 'end' ? 'succeeded' : 'running')));
+      if (mode === 'parallel') assert.ok(facts.every(fact => fact.dispatchStarted === false));
+      if (mode === 'end') assert.equal(declarationBatch.changes.filter(change => change.id.startsWith('message:')).length, calls.length + 1);
+    }
   });
 });
 

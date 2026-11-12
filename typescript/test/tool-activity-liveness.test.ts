@@ -52,7 +52,7 @@ async function until(predicate: () => boolean): Promise<void> {
 
 // These tests inspect the owner's internal Set directly: the activity reader is
 // a separate increment and must not supply dispatch or liveness for this one.
-test('main safe tool is visible synchronously before execute reenters, without inventing a persisted call', { timeout: 5000 }, async t => {
+test('main safe tool is visible synchronously before execute reenters, with its dispatch fact already durable', { timeout: 5000 }, async t => {
   const gate = Promise.withResolvers<void>();
   t.after(() => gate.resolve());
   let session: Session;
@@ -60,7 +60,9 @@ test('main safe tool is visible synchronously before execute reenters, without i
   const tool = defineTool({ name: 'work', description: 'Work.', parameters: PARAMETERS, replay: 'safe', execute: (_args, context) => {
     ref = context.callRef;
     assert.deepEqual([...session.activeToolCalls], [ref]);
-    assert.equal(session.journal.records.has(`call:${ref}`), false);
+    const marked = session.journal.records.get(`call:${ref}`) as CallRecord | undefined;
+    assert.equal(marked?.status, 'running', 'entry commits the dispatch before the host callback');
+    assert.deepEqual(marked?.prepared, { n: 0 });
     // A synchronous Session read reenters before execute returns its Promise.
     session.view();
     assert.ok(session.activeToolCalls.has(ref));

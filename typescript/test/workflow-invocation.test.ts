@@ -231,7 +231,12 @@ test('safe stopped batch keeps large raw and independently amplified prepared me
   const { session, server } = start(t, protocol, async (_progress, ctx) => {
     void ctx.investigate('k', 'probe');
     await entered.promise;
-    assert.ok(![...session.journal.records.keys()].some(id => id.startsWith('call:')), 'safe dispatch does not persist running early');
+    const marked = [...session.journal.records].filter(([id]) => id.startsWith('call:')).map(([, value]) => value as { status: string; prepared: unknown; dispatchStarted?: boolean });
+    assert.equal(marked.length, 2, 'entering execute persists the safe dispatch and its unentered sibling');
+    assert.equal(marked[0].status, 'running');
+    assert.ok(isJsonObject(marked[0].prepared) && typeof marked[0].prepared.preparedRef === 'string');
+    assert.equal(marked[1].dispatchStarted, false);
+    assert.equal(marked[1].prepared, null);
     // Normal return closes this invocation while execute deliberately ignores abort.
   }, { tools: [tool] });
   assert.deepEqual(await bounded((await session.submit('r1', 'question')).wait()), { status: 'failed', code: 'invalid-workflow-call' });
@@ -249,11 +254,11 @@ test('safe stopped batch keeps large raw and independently amplified prepared me
   const history = [...session.journal.records].filter(([id]) => id.startsWith('message:')).map(([, value]) => value as { role: string; index: number; toolCalls?: { arguments: string }[] });
   assert.deepEqual(history.map(message => [message.index, message.role]), [[0, 'system'], [1, 'user'], [2, 'assistant'], [3, 'tool'], [4, 'tool']]);
   assert.ok(history[2].toolCalls!.every(call => call.arguments === calls[0].rawArguments));
-  const rows = bytes(session).trimEnd().split('\n').map(line => JSON.parse(line) as { changes: { id: string }[] });
-  const cleanup = rows.filter(row => row.changes.some(change => change.id === `call:${calls[0].callRef}`));
-  assert.equal(cleanup.length, 1);
-  assert.equal(cleanup[0].changes.filter(change => change.id.startsWith('call:')).length, 2);
-  assert.equal(cleanup[0].changes.filter(change => change.id.startsWith('message:')).length, 3, 'original declaration and both stop receipts commit in one row');
+  const rows = bytes(session).trimEnd().split('\n').map(line => JSON.parse(line) as { changes: { id: string; value?: { role?: string } }[] });
+  const touched = rows.filter(row => row.changes.some(change => change.id === `call:${calls[0].callRef}`));
+  assert.equal(touched.length, 2, 'entry commits the running mark; revocation commits the terminal');
+  assert.equal(touched[0].changes.filter(change => change.id.startsWith('message:') && change.value?.role === 'assistant').length, 1);
+  assert.equal(touched[1].changes.filter(change => change.id.startsWith('message:') && change.value?.role === 'tool').length, 2, 'revocation pairs both receipts without rewriting the declaration');
   const artifactsDir = artifactsDirOf(session.journal.path);
   const artifacts = readdirSync(artifactsDir);
   const values = artifacts.map(file => JSON.parse(readFileSync(join(artifactsDir, file), 'utf8')) as unknown);
@@ -319,7 +324,7 @@ test('cleanup reuses an unsafe call original persisted preparedRef without remat
 });
 
 for (const rejectCleanup of [false, true]) {
-  test(`safe execute already entered is finitely paired after invocation failure${rejectCleanup ? ' unless the real Journal rejects the whole cleanup' : ', with undeclared sibling unexecuted and cold replay intact'}`, async t => {
+  test(`safe execute already entered is finitely paired after invocation failure${rejectCleanup ? ' unless the dispatch mark itself is rejected' : ', with undeclared sibling unexecuted and cold replay intact'}`, async t => {
     const gate = Promise.withResolvers<void>();
     const entered = Promise.withResolvers<void>();
     t.after(() => gate.resolve());
@@ -329,14 +334,22 @@ for (const rejectCleanup of [false, true]) {
     let cleanupError: unknown;
     const protocol: ProviderProtocol = { async *stream() { requests += 1; yield { type: 'result', text: '', stop: 'tools', toolCalls: Array.from({ length: rejectCleanup ? 20 : 2 }, (_value, at) => ({ id: `work_${at}`, name: 'work', arguments: JSON.stringify({ blob: rejectCleanup ? 'b'.repeat(60_000) : 'small' }) })) }; } };
     const { session, server } = start(t, protocol, async (_progress, ctx) => {
-      void ctx.investigate('k', 'probe').catch(error => { cleanupError = error; });
+      const investigation = ctx.investigate('k', 'probe');
+      if (rejectCleanup) {
+        // The dispatch mark cannot fit in one journal batch, so execute is
+        // never entered. Waiting for it would hang this advance.
+        investigation.catch(error => { cleanupError = error; });
+        await investigation;
+        return;
+      }
+      void investigation.catch(error => { cleanupError = error; });
       await entered.promise;
-      assert.equal([...session.journal.records.keys()].some(id => id.startsWith('call:')), false, 'safe batch keeps its original deferred declaration');
+      assert.equal([...session.journal.records.keys()].some(id => id.startsWith('call:')), true, 'entering execute persists the safe dispatch');
       throw new Error('host failed');
     }, { tools: [tool] });
     const submission = await session.submit('r1', 'question');
-    assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: 'internal-error' });
-    assert.equal(executions, 1);
+    assert.deepEqual(await bounded(submission.wait()), { status: 'failed', code: rejectCleanup ? 'record-too-large' : 'internal-error' });
+    assert.equal(executions, rejectCleanup ? 0 : 1);
     const calls = [...session.journal.records].filter(([id]) => id.startsWith('call:')).map(([, value]) => value as { status: string; evidence?: unknown; error?: { code: string } });
     if (rejectCleanup) {
       assert.ok(cleanupError instanceof ServiceError);

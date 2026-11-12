@@ -18,19 +18,19 @@
     unaddressable reference stays before authorization, and a stop that landed
     while an earlier call awaited leaves this call unexecuted.
 
-    Where the batch's facts commit follows the replay tier of the tool. A batch
-    of `replay: "safe"` tools holds the atomic commit: its assistant
-    declaration, every call record and every receipt land in one journal
-    batch, and a crash before that leaves nothing behind — recovery may run
-    the whole batch again. A call whose tool declares `replay: "unsafe"` (the
-    default: its external effect must not quietly repeat) persists a running
-    dispatch marker ahead of its own dispatch; that commit also carries the
-    assistant declaration and every fact the batch already produced, because a
-    durable declaration cannot leave a call with no record at all. A crash
-    inside an unsafe dispatch then reopens as "dispatched, outcome
-    unconfirmed" and closes through recovery as `failed`/`result-unknown` —
-    05-conversations §5.5 — instead of reading the external action as one that
-    never happened.
+    Where the batch's facts commit follows the replay tier until execute is
+    entered. A `replay: "safe"` call writes nothing through authorization, so
+    a crash or stop before its own execute leaves no declaration and no call.
+    A `replay: "unsafe"` call (the default: its external effect must not
+    quietly repeat) persists a running dispatch marker before it can leave
+    the process. Either tier, at the moment execute is entered, commits that
+    same running marker with the prepared snapshot and frozen sources. The
+    commit also carries the assistant declaration and a record for every
+    sibling, because a durable declaration cannot leave a call with no record.
+    Safe siblings this serial batch has not entered are `dispatchStarted:
+    false`. A crash after entry reopens as dispatched, outcome unconfirmed,
+    and closes through recovery as `failed`/`result-unknown` — never as a
+    call that never ran, and never by running the call again.
 
     An early exit — an undecided
     authorization or the turn's stop signal — commits what the batch already
@@ -549,13 +549,16 @@ function alreadyRunning(chain: ToolChain, callRef: string): boolean {
   return isJsonObject(committed) && committed.status === 'running' && committed.prepared !== null;
 }
 
-/** Keep every declared sibling pairable at a replay-unsafe dispatch flush.
+/** Keep every declared sibling pairable when one call's dispatch commits.
 
     The dispatching call already has its real prepared snapshot. Siblings with
     no fact yet receive only the pre-parse running shape; staged successes or
-    refusals remain untouched, and restart closes unfinished unsafe calls
-    through the existing result-unknown path. */
-function declareUnrecorded(chain: ToolChain, draft: Draft, entries: readonly ToolCallEntry[]): void {
+    refusals remain untouched. An unsafe sibling stays an unmarked running
+    record, so restart closes it through the existing result-unknown path. A
+    safe sibling has not been entered — serial execution is still on the call
+    that just committed — so it is `dispatchStarted: false` and restart reads
+    it as not-executed instead of an unknown external effect. */
+function declareUnrecorded(chain: ToolChain, draft: Draft, entries: readonly ToolCallEntry[], safe = false): void {
   const recorded = new Set<string>();
   for (const key of chain.records.keys()) {
     if (key.startsWith('call:')) recorded.add(key);
@@ -566,7 +569,7 @@ function declareUnrecorded(chain: ToolChain, draft: Draft, entries: readonly Too
   for (const entry of entries) {
     const id = `call:${entry.callRef}`;
     if (recorded.has(id)) continue;
-    draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running' } as CallRecord));
+    draft.changes.push(callChange({ ...callBase(chain, entry, null), status: 'running', ...(safe ? { dispatchStarted: false } : {}) } as CallRecord));
     recorded.add(id);
   }
 }
@@ -738,14 +741,16 @@ async function dispatch(chain: ToolChain, signal: AbortSignal, draft: Draft, ent
       return 'stopped';
     }
   }
-  // A replay-unsafe call marks itself running before the dispatch leaves its
-  // own process: the mark commits the batch draft, so the declaration rides
+  // Both tiers record the dispatch at the moment execute is entered, after
+  // authorization and the stop re-read. `safe` has written nothing before
+  // this point, so a crash there is still not-executed; `unsafe` reaches the
+  // same commit. The mark flushes the batch draft, so the declaration rides
   // along and the crash shape is a call whose outcome is unconfirmed, never a
-  // declaration whose calls have no record. A call already marked by its
-  // batch's declaration (the coordination family) is left as declared.
-  if (!parallel && definition.replay === 'unsafe' && !alreadyRunning(chain, entry.callRef)) {
+  // declaration whose calls have no record. A call that already carries its
+  // parsed running snapshot is left as declared.
+  if (!parallel && !alreadyRunning(chain, entry.callRef)) {
     markDispatch(chain, draft, entry, prepared, sources);
-    declareUnrecorded(chain, draft, entries);
+    declareUnrecorded(chain, draft, entries, definition.replay === 'safe');
     flush(chain, draft);
   }
   const outcome = await executeCall(chain, signal, definition, entry, prepared, draft.cleanup);

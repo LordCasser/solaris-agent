@@ -8,8 +8,11 @@
     dispatch marker ahead of the dispatch, so a SIGKILL mid-dispatch reopens
     as a recoverable closure and ends as failed with `result-unknown` — never
     as a call that never ran, and never as a corrupt session. A tool that
-    says `replay: "safe"` keeps the batch's single end-of-batch commit: the
-    crash commits nothing, and the whole batch may run again. */
+    says `replay: "safe"` writes nothing before `execute`. A kill after
+    `execute` has started leaves the same dispatched shape — running, outcome
+    unknown, prepared and sources kept — and recovery closes it
+    `failed`/`result-unknown`. A stop before `execute` still leaves that call
+    not-executed, with no dispatch material. Neither tier is run again. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -181,22 +184,79 @@ test('an unsafe tool killed mid-dispatch reopens as failed with result-unknown',
   assert.equal(workspace.reopen().session.view().status, 'failed', 'the closed history replays');
 });
 
-test('a safe tool batch killed mid-dispatch commits nothing', async t => {
+test('a safe tool killed after execute reopens as failed with result-unknown', async t => {
   const workspace = new CrashWorkspace(t, 'safe');
   await crashOnDispatch(t, workspace);
-  // The dispatch was live (the fixture only kills after the host callback
-  // started), yet the batch's single end-of-batch commit never happened.
-  assert.deepEqual(workspace.declarations(), [], 'no assistant batch committed');
-  assert.equal(workspace.calls().size, 0, 'no call record committed');
-  assert.deepEqual(workspace.receiptRefs(), []);
+  // The fixture kills only after the host callback has started. Entry itself
+  // committed the declaration and the running dispatch, with no receipt yet.
+  const declared = workspace.declarations();
+  assert.equal(declared.length, 1, 'the tool batch is one declared batch');
+  assert.equal(declared[0].length, 1);
+  assert.equal(declared[0][0].name, 'hang');
+  const ref = declared[0][0].callRef;
+  const running = workspace.calls().get(`call:${ref}`);
+  assert.equal(running?.status, 'running', 'entry persists the dispatch before the host callback');
+  assert.deepEqual(running?.prepared, { until: 'killed' }, 'the mark keeps the prepared snapshot');
+  assert.deepEqual(running?.sources, [], 'the mark keeps the frozen sources');
+  assert.deepEqual(workspace.receiptRefs(), [], 'no receipt may survive the crash');
   const protocol = new ReaderProtocol();
   const first = workspace.reopen(protocol);
-  assert.equal(first.session.recover(), true, 'the empty shape reopens clean');
+  assert.equal(first.session.view().status, 'running');
+  const cold = first.session.toolFacts({ requestId: 'r1', conversationId: 'main' }).items;
+  assert.equal(cold.length, 1, 'a crash after entry is not an empty fact page');
+  assert.equal(cold[0].status, 'unknown', 'a cold open has no live dispatch, so the outcome is unknown');
+  assert.equal(cold[0].callRef, ref);
+  assert.deepEqual(cold[0].prepared, { value: { until: 'killed' } }, 'the public fact keeps the prepared material');
+  assert.equal(first.session.recover(), true, 'the dispatched shape reopens, never as corrupt-session');
+  const record = workspace.calls().get(`call:${ref}`);
+  assert.equal(record?.status, 'failed', 'an unconfirmed dispatch closes as failed');
+  assert.equal((record?.error as Recorded).code, 'result-unknown', 'never not-executed: execute had started');
+  assert.deepEqual(record?.prepared, { until: 'killed' });
+  assert.deepEqual(record?.sources, []);
+  const closed = first.session.toolFacts({ requestId: 'r1', conversationId: 'main' }).items;
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0].status, 'unknown');
+  assert.equal(closed[0].code, 'result-unknown');
+  assert.equal(protocol.calls, 0, 'recovery re-dispatches nothing');
+  assert.equal(workspace.receiptRefs().length, 1, 'the closure pairs the call with its own receipt');
   assert.equal(first.session.view().status, 'failed');
-  assert.equal(protocol.calls, 0, 'recovery closes the turn; the safe batch stays re-runnable');
-  assert.equal(workspace.calls().size, 0, 'recovery leaves no half of the atomic batch behind');
   await workspace.release(first.server);
-  assert.equal(workspace.reopen().session.view().status, 'failed', 'the crashed shape replays clean');
+  assert.equal(workspace.reopen().session.view().status, 'failed', 'the closed history replays');
+});
+
+test('a safe call stopped before execute stays not-executed with no dispatch material', async t => {
+  const volume = tierVolume(t);
+  let executed = 0;
+  let session: Session | undefined;
+  const tool = defineTool({
+    name: 'wait',
+    description: 'Must not run.',
+    parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+    sources: ['rates'],
+    replay: 'safe',
+    execute: () => {
+      executed += 1;
+      return { ok: true };
+    },
+  });
+  const protocol = new ScriptedProtocol([
+    { toolCalls: [{ id: 'c1', name: 'wait', arguments: '{"q":"x"}' }] },
+  ]);
+  ({ session } = opened(volume, protocol, {
+    tools: [tool],
+    channelTools: ['wait'],
+    authorize: access => {
+      if (access.action === 'execute' && access.tool?.name === 'wait') void session?.cancel();
+      return true;
+    },
+  }));
+  assert.equal((await (await session.submit('r1', 'go')).wait()).status, 'cancelled');
+  assert.equal(executed, 0, 'the stop landed before execute');
+  const lines = journalLines(volume.dataDir, session);
+  const calls = lines.flatMap(line => line.changes).filter(change => change.id.startsWith('call:'));
+  assert.equal(calls.length, 0, 'a safe call stopped before execute leaves no call fact');
+  assert.equal(lines.some(line => line.changes.some(change => Array.isArray(change.value.toolCalls))), false, 'no assistant declaration was committed');
+  assert.deepEqual(session.toolFacts({ requestId: 'r1', conversationId: 'main' }).items, [], 'nothing was dispatched, so the fact page stays empty');
 });
 
 test('a call without a replay declaration is marked running ahead of its dispatch', async t => {
