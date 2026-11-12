@@ -174,3 +174,27 @@
 - **理由三(签名不足)**：`sections(tools, identity)` 覆盖不了需要 turn/call 事实的停止说明(`python/src/solaris_agent/core/context/messages.py:116` 的 `_adjacent_stop_note`)与协调工具(已由 `python/src/solaris_agent/core/conversation/delegation/specs.py:60` 的 `offer` 按生效工具集裁决)；`time_source` 与既有 `python/src/solaris_agent/util/time.py:9` 的 `SystemClock`/`use_clock`/`now` 冗余。
 - **不实现时现有保证不变**：前缀仍恰好出现一次并随历史冻结；冻结 payload、来源前缀校验、重试复用与相邻取消说明投影全部照旧，三语言测试计数不变(本次只删空骨架与未加载模板，无运行行为变化)。
 - **评审代理**：grok 与 gpt-6.1-sol(两轮独立架构评审)。
+
+### 2026-11-11 分层与解耦第一性原理审查(grok)
+
+判据由评审者自行推导后对照代码取证,不接受"分层是好实践"式论据。结论:目录同构不是问题,**同一条决定被实现两次**才是。
+
+**已核实并本轮修复的缺陷**
+
+- **ask 私自实现了第二套派发窗口**。`python/src/solaris_agent/core/conversation/delegation/message.py:642` 调用 `core/model/request.py::exceeds_context`,与主轮次同源;但 TypeScript `delegation/message.ts:646` 的 `exceedsContext` 自写 `JSON.stringify({messages, tools})`,不经 `llm/protocol.ts:258` 的 `wireInput` 整形;Rust `delegation/message.rs:997` 的 `exceeds_context` 只序列化 `request["messages"]`,**不含 tools schema**,而正式估算(`chat_completions.rs::estimate_input_tokens`)走 `wire_input` 且含 tools。可观察后果:同一历史在 ask 与主轮次得到不同的 `context-budget` 结论——Rust 低估、TS 高估。裁决:TS/Rust 的 ask 改为调用本语言正式估算函数,删除本地副本。
+
+**登记为后续结构性改造(本轮不动)**
+
+- **回合循环无单一拥有者**。主 turn(`execution/interactive.py`)、child(`delegation/child.py::drive`)、调查(`workflow/investigation.py`)各写一遍"消费消息→跑工具批次→结束前 join",并互相 import 成环;`tool/batch.py` 用延迟 import 与 `name.startswith("conversation_")` 断环,属控制耦合。目标切法:一个回合驱动只依赖 `execution.round`,由调用方注入 `before_round`/`ready_to_finish` 钩子。**风险**:改动面横跨三个载体的驱动循环,须与恢复/完成门回归一起做,不与诊断链同批。
+- **carrier 是 Session 的字段袋而非接口**。`Child`/`Investigation` 按注释逐项镜像工具链在 Session 上读的私有属性,`tree_quota` 用 `getattr(carrier, "session", carrier)` 区分真假 Session;Rust 已把这条边写成类型(`core` 在类型上依赖 `session`)。TypeScript 的 `DelegationState` port 是更小的正确边界,**不要**为对齐 Python 而改回字段袋。
+- **journal 键有第二套解释器**。`core/surface/snapshot.py::attempts` 是一处实现,`session/branches.py`、`session/session.py`、`records/checkpoint.py`、`conversation/main.py`、`generation.next_attempt_number` 各自再解释前缀。目标切法:序号与恢复扫描改为调用 snapshot/records 已有解析;**不要**把投影搬进 `records`,该层已确认是纯的。
+
+**判定为合理、不应改动的**
+
+- `records/*` 的纯度(不 import core、无文件 I/O);
+- `surface` 只读投影、授权留在 `session`(授权发生在调用前后,不在投影内);
+- `Session`/`handle.rs` 作为唯一 journal 写入者——同一次 `append` 内 timeline 装饰、配置层、preview 结算、watcher 通知是同一条路径,拆开就会丢原子性;读方法挂在类上只是放置;
+- `definitions` 冻结三态 / `registry` 解析 / `server` 委托的分工;
+- `dispatch` 与 `receipt` 的分工;
+- 停止说明与它的反认(`is_stop_explanation`)放在一起——分开会让注入文本被当成正式来源;
+- TypeScript 的 `DelegationState` port。
