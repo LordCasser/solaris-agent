@@ -15,23 +15,27 @@ _TERMINAL_VIEWS = {"completed": ("output",), "failed": ("code",),
                    "cancelled": (), "blocked": ("code",), "discarded": ("code",)}
 
 # The one retry table of the public surface. A failed submission publishes
-# `retryable` only for a model protocol verdict, and only `transport` /
-# `rate-limit` answer yes: every other verdict is a deterministic judgement on
-# this request or the result it produced, so sending it again reproduces the
-# same terminal. Everything else that can end an input — a host deadline, an
-# exhausted model/tool quota, an unknown recovery outcome, rejected tool
-# arguments, authorization, storage, damaged records, a host exception — is
-# not a verdict on the model request, so it gets no field at all.
-# `retryable` never enters a record: the fact is saved, the verdict is derived
-# here on read.
-_RETRYABLE_FAILURES = frozenset({"transport", "rate-limit"})
+# `retryable` only for a verdict on the model request. Three of them answer
+# yes — `transport` and `rate-limit` never got a usable answer, and
+# `incomplete-stream` lost a started stream before it produced a result — so
+# one more send of the same request is worth trying. Every other verdict is a
+# deterministic judgement on this request or the result it produced, so
+# sending it again reproduces the same terminal. Everything else that can end
+# an input — a host deadline, an exhausted model/tool quota, an unknown
+# recovery outcome, rejected tool arguments, authorization, storage, damaged
+# records, a host exception — is not a verdict on the model request, so it
+# gets no field at all. `retryable` never enters a record: the fact is saved,
+# the verdict is derived here on read.
+_RETRYABLE_FAILURES = frozenset({"transport", "rate-limit",
+                                 "incomplete-stream"})
 _MODEL_FAILURES = frozenset({
-    # One send's protocol classification (llm/README), plus the two size
-    # verdicts this SDK reaches on the same request: context-budget before
-    # dispatch and model-output-too-large after it.
+    # The rest of one send's protocol classification (llm/README), plus the two
+    # size verdicts this SDK reaches on the same request: context-budget
+    # before dispatch and model-output-too-large after it.
     "transport", "rate-limit", "model-error", "model-auth",
     "invalid-request", "invalid-stream", "context-overflow", "context-budget",
-    "model-output-too-large", "model-stream-too-large",
+    "model-output-too-large", "model-stream-too-large", "protocol-closed",
+    "invalid-usage", "unsupported-finish-reason",
 })
 
 
@@ -40,9 +44,10 @@ def model_retryable(code: str) -> bool | None:
 
     This answers one question: may a host that retries on failure send the
     same request again? True means the failure looks transient (transport,
-    rate limit); False means retrying reproduces it. It is **not** a promise
-    that the terminal can be resumed in place, that a remote side effect may
-    be performed twice, or that this SDK already retried the request.
+    rate limit, a stream cut off before its result); False means retrying
+    reproduces it. It is **not** a promise that the terminal can be resumed in
+    place, that a remote side effect may be performed twice, or that this SDK
+    already retried the request.
     """
     if code in _RETRYABLE_FAILURES:
         return True

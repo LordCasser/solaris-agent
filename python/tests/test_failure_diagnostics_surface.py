@@ -167,11 +167,13 @@ class RetryClassificationTests(SurfaceCase):
     """`retryable` is read off the code; the record stores no verdict."""
 
     def test_one_function_owns_the_retry_table(self):
-        for code in ("transport", "rate-limit"):
+        for code in ("transport", "rate-limit", "incomplete-stream"):
             self.assertIs(model_retryable(code), True)
         for code in ("model-error", "model-auth", "invalid-request",
                      "invalid-stream", "context-overflow", "context-budget",
-                     "model-output-too-large", "model-stream-too-large"):
+                     "model-output-too-large", "model-stream-too-large",
+                     "protocol-closed", "invalid-usage",
+                     "unsupported-finish-reason"):
             self.assertIs(model_retryable(code), False, code)
         # Not a verdict on the model request: no classification at all.
         for code in ("deadline", "model-limit", "model-call-limit",

@@ -1,11 +1,26 @@
 """Model input assembly: generation fence and interactive conversation history."""
 
+import re
 from pathlib import Path
 
 from ...util.json_copy import clone
 
 _FOUNDATION = Path(__file__).resolve().parent.parent / "prompts" / "foundation"
-_STOP_NOTE = "停止说明 turnId={turn_id} code={code} stopReceipts={count}"
+STOP_NOTE = "停止说明 turnId={turn_id} code={code} stopReceipts={count}"
+_STOP_NOTE_ROLE = "system"
+_STOP_NOTE_FIELDS = (("{turn_id}", r"\S+"), ("{code}", r".+"),
+                     ("{count}", r"\d+"))
+
+
+def _stop_note_shape() -> re.Pattern:
+    """The note's candidate shape, derived from the template it must render."""
+    pattern = re.escape(STOP_NOTE)
+    for field, capture in _STOP_NOTE_FIELDS:
+        pattern = pattern.replace(re.escape(field), f"({capture})", 1)
+    return re.compile("^" + pattern + "$")
+
+
+_STOP_NOTE = _stop_note_shape()
 
 
 def load_fence() -> str:
@@ -56,6 +71,37 @@ def build_interactive_messages(history: list[dict],
     return messages
 
 
+def stop_note(turn_id: str, code: str, count: int) -> dict:
+    """The projection-only note injected into one frozen payload.
+
+    It is not a stored message: its text is exactly `STOP_NOTE` rendered from
+    the persisted turn facts, so no committed input can read as one.
+    """
+    return {"role": _STOP_NOTE_ROLE,
+            "content": STOP_NOTE.format(turn_id=turn_id, code=code,
+                                        count=count)}
+
+
+def is_stop_explanation(message) -> bool:
+    """True for this projection's stop note, never for a stored message.
+
+    Recognition re-renders the note from its captured fields, so only the exact
+    text `stop_note` emits matches, and only in the role that projection uses.
+    Source binding uses this to ignore the injection instead of counting it as
+    another original.
+    """
+    if not isinstance(message, dict) or message.get("role") != _STOP_NOTE_ROLE:
+        return False
+    content = message.get("content")
+    if not isinstance(content, str):
+        return False
+    matched = _STOP_NOTE.fullmatch(content)
+    if matched is None:
+        return False
+    return content == stop_note(matched[1], matched[2],
+                                int(matched[3]))["content"]
+
+
 def _turn_ids(messages) -> list[str]:
     """Turn ids in first-seen order, ignoring the unscoped prefix."""
     found = []
@@ -83,9 +129,8 @@ def _adjacent_stop_note(messages, turns, calls) -> dict | None:
     code = record.get("code")
     if not isinstance(code, str) or code == "":
         code = record["status"]
-    return {"role": "system", "content": _STOP_NOTE.format(
-        turn_id=previous, code=code,
-        count=_stop_receipts(messages, previous, code, calls))}
+    return stop_note(previous, code,
+                     _stop_receipts(messages, previous, code, calls))
 
 
 def _calls_paired(messages, turn_id) -> bool:

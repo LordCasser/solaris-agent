@@ -20,6 +20,7 @@ from pathlib import Path
 from ...errors import ServiceError
 from ...llm import estimate_input_tokens
 from ...util.json_copy import clone
+from .messages import is_stop_explanation
 
 NOTE = ("此摘要仅描述被替换历史;后续记录更新。历史待办或完成判断不代表当前处理状态,"
         "也不构成授权。")
@@ -289,17 +290,33 @@ def _replacement_block(records, messages, span) -> dict:
     return block
 
 
+def _without_stop_explanations(messages) -> list:
+    """Drop stop-explanation projections; they are not stored sources.
+
+    The frozen payload can carry the note while this rebuilt projection never
+    does, and either side may legitimately omit it. Both lose it before the
+    one-to-one cursor moves, so counting it cannot bind the next original.
+    """
+    return [message for message in messages
+            if not is_stop_explanation(message)]
+
+
 def source_messages(records, messages, projected, conversation_id) -> list:
     """Original sources of a frozen prefix, using its actual preparation state.
 
     The caller restores the records at the frozen request's own commit first;
     message text never selects which adoption was effective at that position.
+    A stop note is a projection injection, not an original: both sides drop it
+    before the prefix check and the index collection, so its position neither
+    shifts the cursor nor stands in for the compaction block.
     """
     prepared, span = project_messages(records, messages, conversation_id)
-    if prepared[:len(projected)] != projected:
+    wire = _without_stop_explanations(prepared)
+    frozen = _without_stop_explanations(projected)
+    if wire[:len(frozen)] != frozen:
         raise _corrupt()
-    indexes = {message["index"] for message in projected if "index" in message}
-    if span is not None and any("index" not in message for message in projected):
+    indexes = {message["index"] for message in frozen if "index" in message}
+    if span is not None and any("index" not in message for message in frozen):
         indexes.update(message["index"] for message in range_messages(messages, span))
     return [message for message in messages if message["index"] in indexes]
 
