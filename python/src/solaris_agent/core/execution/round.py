@@ -23,7 +23,8 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
 
     `source` supplies the model key and sampling ceiling (a channel for the
     main turn, a workflow configuration for an investigation). Failures map
-    through `fail(code)`, so the caller keeps its own terminal semantics;
+    through `fail(code, details=None)`, so the caller keeps its own terminal
+    semantics while the cause's own diagnostic travels with the code;
     `handle(result)` decides whether the carrier's loop continues.
     """
     request_ref = None
@@ -83,7 +84,7 @@ async def run_round(carrier, source, entry, record, specs, handle, fail) -> bool
                     record["requestId"], request_ref,
                     failed_attempt(error.code, started_at(attempt), error)):
                 return False
-        fail(error.code)
+        fail(error.code, getattr(error, "details", None))
         return False
     except ServiceError as error:
         code = "deadline" if expired(record.get("deadlineAt")) else error.code
@@ -106,10 +107,12 @@ async def run_frozen_round(carrier, record, request_ref, request, handle,
     an endpoint overflow is `context-budget` instead of a second summary.
 
     A pending attempt the crash left behind is settled as `stop-unknown` before
-    the resend. A successful plain answer already on record is handed to
-    `handle` without a second send; a result whose batch already reached the
-    conversation is not dispatched again. A result with tool calls is resent,
-    because its oversized arguments may exist only in the lost attempt.
+    the resend. An attempt the round already judged as failed is not sent
+    again: its cause and the diagnostic it kept are read back from the record.
+    A successful plain answer already on record is handed to `handle` without
+    a second send; a result whose batch already reached the conversation is
+    not dispatched again. A result with tool calls is resent, because its
+    oversized arguments may exist only in the lost attempt.
     """
     session = getattr(carrier, "session", carrier)
     try:
@@ -129,11 +132,15 @@ async def run_frozen_round(carrier, record, request_ref, request, handle,
         if _result_committed(carrier, request_ref):
             return True
         previous = _latest_attempt(session, request_ref)
-        if previous is not None and previous.get("status") == "failed" \
-                and (previous.get("error") or {}).get("code") != "stop-unknown":
+        settled = (previous.get("error") or {}) if previous is not None \
+            and previous.get("status") == "failed" else None
+        if settled is not None and settled.get("code") != "stop-unknown":
             # The interrupted round had already judged this send as failed;
-            # recovery keeps that cause instead of calling the model again.
-            fail((previous.get("error") or {}).get("code") or "internal-error")
+            # recovery keeps that cause — read from the attempt record, so its
+            # diagnostic is replayed rather than derived again — instead of
+            # calling the model a second time.
+            fail(settled.get("code") or "internal-error",
+                 settled.get("details"))
             return False
         saved = _saved_answer(session, request_ref)
         if saved is not None:
@@ -147,7 +154,7 @@ async def run_frozen_round(carrier, record, request_ref, request, handle,
         fail("deadline")
         return False
     except ModelError as error:
-        fail(error.code)
+        fail(error.code, getattr(error, "details", None))
         return False
     except ServiceError as error:
         code = "deadline" if expired(record.get("deadlineAt")) else error.code
@@ -165,7 +172,7 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
     replacement adopted before the send, or the one an endpoint overflow
     produced. This helper owns the shared dispatch window — budget, current
     execution right, the source recheck after the last host callback, the
-    pending attempt, and failure mapping through `fail(code)`.
+    pending attempt, and failure mapping through `fail(code, details=None)`.
     """
     session = getattr(carrier, "session", carrier)
     attempt = None
@@ -221,8 +228,13 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
                 if (error.code != "context-overflow"
                         or request.get("compactionAttempted")
                         or source is None):
-                    fail("context-budget" if error.code == "context-overflow"
-                         else error.code)
+                    if error.code == "context-overflow":
+                        # The mapping, not the provider cause, is the terminal:
+                        # a budget verdict has no upstream diagnostic of its
+                        # own to replay.
+                        fail("context-budget")
+                    else:
+                        fail(error.code, getattr(error, "details", None))
                     return False
                 recovered_ref, recovered = await compact_before_dispatch(
                     carrier, source, entry, record, (request_ref, request),
@@ -279,7 +291,7 @@ async def _dispatch(carrier, record, request_ref, request, secret, entry, handle
                     record["requestId"], request_ref,
                     _failed_terminal(error.code, attempt, error)):
                 return False
-        fail(error.code)
+        fail(error.code, getattr(error, "details", None))
         return False
     except ServiceError as error:
         code = "deadline" if expired(record.get("deadlineAt")) else error.code

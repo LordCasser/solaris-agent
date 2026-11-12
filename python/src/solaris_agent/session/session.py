@@ -11,7 +11,7 @@ from ..core.execution import compaction
 from ..core.execution import run_generation, run_loop, run_turn, run_workflow
 from ..core.execution.generation import frozen_answer_ref
 from ..core.execution.qualification import consume_task
-from ..core.model import AttemptObservation, stopped_unknown_attempt
+from ..core.model import AttemptObservation, public_diagnostics, stopped_unknown_attempt
 from ..core.model.selection import skill_sources
 from ..core.surface import session_view, snapshot, submission_view
 from ..core.tool import end as system_end
@@ -941,8 +941,8 @@ class Session:
             interactive.pump(self)
         return completed
 
-    def fail_input(self, submission, record, code, *, interrupted=False,
-                   pump=True) -> None:
+    def fail_input(self, submission, record, code, *, details=None,
+                   interrupted=False, pump=True) -> None:
         """Persist the failed terminal record and publish the failure.
 
         An interactive failure closes its turn and discards the queued inputs
@@ -956,27 +956,46 @@ class Session:
         closes with `pump=False` because the queue-head promotion is the
         resume the `execute` gate rules (design-f12 B3+③), never a
         settlement step.
+
+        `details` is the failed cause's own diagnostic. It is filtered here,
+        at the one boundary every terminal passes, so no caller can widen
+        what a record keeps: a cause with no allowed diagnostic still closes
+        with its code alone, and a stop decision that arrives afterwards
+        keeps its own cancelled terminal without one.
         """
+        details = public_diagnostics(details)
         if self.interactive:
             interactive.close_turn(self, submission, self._turn_of(record),
-                                   "failed", code=code, interrupted=interrupted)
+                                   "failed", code=code, details=details,
+                                   interrupted=interrupted)
             if pump:
                 interactive.pump(self)
-        elif self.kind in ("workflow", "loop"):
-            terminal = {**record, "status": "failed", "code": code,
-                        "failedAt": now()}
+            return
+        terminal = {**record, "status": "failed", "code": code,
+                    "failedAt": now()}
+        if details is not None:
+            terminal["details"] = details
+        if self.kind in ("workflow", "loop"):
             workflow.close_input(self, submission, terminal)
         else:
-            self._publish(submission, {**record, "status": "failed", "code": code,
-                                       "failedAt": now()})
+            self._publish(submission, terminal)
 
-    def block_input(self, submission, record, code) -> None:
-        """Persist the blocked checkpoint; blocked stays distinct from failed."""
+    def block_input(self, submission, record, code, *, details=None) -> None:
+        """Persist the blocked checkpoint; blocked stays distinct from failed.
+
+        Like a failure terminal, the checkpoint keeps only the diagnostic the
+        narrow gate allows — an authorization checkpoint has none — and the
+        reopen that resumes it drops whatever it had.
+        """
+        details = public_diagnostics(details)
         if self.interactive:
-            interactive.block_turn(self, submission, record, code)
+            interactive.block_turn(self, submission, record, code, details)
             return
-        self._publish(submission, {**record, "status": "blocked", "code": code,
-                                   "blockedAt": now()})
+        blocked = {**record, "status": "blocked", "code": code,
+                   "blockedAt": now()}
+        if details is not None:
+            blocked["details"] = details
+        self._publish(submission, blocked)
 
     def _turn_of(self, record) -> dict:
         """The turn one interactive input is included in."""
@@ -1115,7 +1134,8 @@ class Session:
         if target is not None and target != record["requestId"]:
             return None
         stopped = {key: value for key, value in record.items()
-                   if key not in ("code", "blockedAt", "failedAt", "completedAt")}
+                   if key not in ("code", "details", "blockedAt", "failedAt",
+                                  "completedAt")}
         return {**stopped, "status": "cancelled",
                 "cancelledAt": stop.get("requestedAt") or now()}
 
@@ -1133,7 +1153,7 @@ class Session:
         if target is not None and target != turn["requestId"]:
             return None
         stopped = {key: value for key, value in turn.items()
-                   if key not in ("code", "blockedAt")}
+                   if key not in ("code", "details", "blockedAt")}
         return {**stopped, "status": "cancelled",
                 "endedAt": stop.get("requestedAt") or now()}
 
@@ -1687,7 +1707,7 @@ class Session:
             return
         if expired(record.get("deadlineAt")):
             closed = {key: value for key, value in record.items()
-                      if key not in ("code", "blockedAt")}
+                      if key not in ("code", "details", "blockedAt")}
             closed.update(status="failed", code="deadline", failedAt=now())
             self._close_blocked(submission, closed)
 
@@ -1719,10 +1739,13 @@ class Session:
         A checkpoint with no driver left is that same position after a
         restart: nothing waits for the child any more, so reopening the
         position also re-arms the children its gate parked. `resume_parked`
-        re-drives only a working child of this input that owns no driver,
-        which is exactly what the crash left behind, and leaves a child that
-        reached its own terminal alone — a decided refusal stays that child's
-        failure.
+        re-drives only a working child of this input that owns no driver and
+        no pending attempt, which is exactly the position the gate parked, and
+        leaves a child that reached its own terminal alone — a decided refusal
+        stays that child's failure. A child the crash caught inside its own
+        model round still owns a pending attempt for that round: it is an
+        interrupted round, not a resume point, so it settles through the same
+        restart rule instead of dispatching that round a second time.
         """
         resumed = False
         for record in list(self._inputs.values()):
@@ -1753,7 +1776,8 @@ class Session:
                 opened = self._reopen_input(submission, record)
                 self._drive(submission, opened, resume_ref=resume_ref)
             # 崩溃前挂在该位置上的 child 与这里重开的驱动一样没有活驱动:
-            # 同一判定只重驱仍 working 且无驱动的 child,已终结的不动。
+            # 同一判定只重驱仍 working、无驱动且无 pending attempt 的 parked
+            # child;已终结的不动,留在在途轮上的按重启规则收束而不是重派发。
             delegation_child.resume_parked(self, record["requestId"])
             resumed = True
         return resumed
@@ -1779,7 +1803,7 @@ class Session:
     def _reopen_input(self, submission, record) -> dict:
         """Put a blocked input back to accepted without touching its deadline."""
         opened = {key: value for key, value in record.items()
-                  if key not in ("code", "blockedAt")}
+                  if key not in ("code", "details", "blockedAt")}
         opened["status"] = "accepted"
         batch = [{"id": "input:" + opened["requestId"], "value": opened}]
         self.append(batch, point_kind=None)

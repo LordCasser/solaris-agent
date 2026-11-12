@@ -12,6 +12,7 @@ from ...execution.generation import stop_text
 from ...execution.qualification import ConversationRun, consume_task
 from ...execution.round import run_frozen_round, run_round
 from ...execution.tree_quota import take_model_call
+from ...surface import snapshot
 from ...tool import batch as tool_batch
 from ...tool import dispatch
 from ...tool import end as tool_end
@@ -343,7 +344,11 @@ async def drive(session, carrier, *, resume=None) -> None:
                                           tool_batch.adopted_calls(result),
                                           complete, response=result)
 
-    def fail(code):
+    def fail(code, details=None):
+        # A child conversation's own terminal keeps its `code`; the diagnostic
+        # a model error allowed stays on the attempt record that failed. The
+        # parameter keeps this callback on the round's `fail(code, details)`
+        # contract.
         if escalated.pop("owner", False) \
                 and code == "authorization-unavailable":
             _block_owner(session, carrier)
@@ -697,11 +702,21 @@ def resume_after_restart(session, turn_id) -> None:
             continue
         if carrier.task is not None and not carrier.task.done():
             continue
-        if state.suspended_wait(session, carrier, carrier.turn_id) is not None:
-            carrier.task = asyncio.create_task(drive(session, carrier))
-            resume_after_restart(session, carrier.turn_id)
-        else:
-            close_subtree(session, carrier, "failed", "result-unknown")
+        _resume_position(session, carrier)
+
+
+def _resume_position(session, carrier) -> None:
+    """Resume one interrupted position: rebuild its wait or close the subtree.
+
+    An admitted observe wait is the round this child already committed, so the
+    position rebuilds from it; any other interruption point closes as
+    `result-unknown` and takes its subtree with it.
+    """
+    if state.suspended_wait(session, carrier, carrier.turn_id) is not None:
+        carrier.task = asyncio.create_task(drive(session, carrier))
+        resume_after_restart(session, carrier.turn_id)
+    else:
+        close_subtree(session, carrier, "failed", "result-unknown")
 
 
 def resume_parked(session, request_id) -> None:
@@ -713,15 +728,54 @@ def resume_parked(session, request_id) -> None:
     consumed at its next boundary and the child finishes through its ordinary
     terminal. Only a working child of this input with no live driver is
     re-armed, so a sibling that kept working keeps its own driver.
+
+    A restart leaves a second kind of working child under the same checkpoint,
+    and it is not a parking position. A crash during its own model round
+    persists that round's attempt as `pending`, while a parked child stopped
+    after its last end batch and a settled attempt owns none. Re-dispatching
+    the interrupted round would send a request whose earlier send may already
+    have reached the provider; it settles through the same restart rule
+    instead — `result-unknown` with its subtree, or the admitted wait it
+    already committed.
     """
+    in_flight = _rounds_in_flight(session)
     for carrier in session._children.values():
         if carrier.request_id != request_id \
                 or carrier.conversation.get("status") != state.WORKING:
             continue
         if carrier.task is not None and not carrier.task.done():
             continue
+        if carrier.key in in_flight:
+            _resume_position(session, carrier)
+            continue
         carrier.task = asyncio.create_task(drive(session, carrier))
         carrier.task.add_done_callback(consume_task)
+
+
+def _rounds_in_flight(session) -> set:
+    """The conversations one committed log leaves inside their own round.
+
+    A send registers its attempt as `pending` before dispatching and replaces
+    it under the same journal id with the terminal record, so a round the
+    process lost is the persisted pending attempt of the request it was
+    dispatching. A parked child's last end batch already ran and its receipt
+    is paired, which leaves every attempt it ever sent settled. The frozen
+    request carries the owner, so an adopted replacement answers for the same
+    conversation through its summary chain.
+    """
+    records = session.journal.records
+    requests = snapshot.requests(records)
+    keys = set()
+    for reference, attempts in snapshot.attempts(records).items():
+        request = requests.get(reference)
+        if request is None:
+            raise snapshot.corrupt()
+        if not any(attempt.get("status") == "pending" for attempt in attempts):
+            continue
+        key = snapshot.owner(requests, request)["conversationKey"]
+        if key is not None:
+            keys.add(key)
+    return keys
 
 
 def adopt_children(session) -> None:

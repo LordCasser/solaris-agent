@@ -267,7 +267,7 @@ class WatchPreviewTests(unittest.IsolatedAsyncioTestCase):
         await anext(observer)
         submission = await session.submit(request_id="r1", content="go")
         self.assertEqual((await submission.wait()),
-                         {"status": "failed", "code": "invalid-stream"})
+                         {"status": "failed", "code": "invalid-stream", "retryable": False})
 
         def failed(item):
             return (item["type"] == "activity" and item["requests"]

@@ -270,7 +270,7 @@ def defer_completion(session, record, extra) -> None:
 
 
 def close_turn(session, submission, turn, status, *, output=None, code=None,
-               assistant_text=None, extra=None, interrupted=False,
+               details=None, assistant_text=None, extra=None, interrupted=False,
                _response=None) -> bool:
     """Commit one turn terminal with its message and queue effects in a batch.
 
@@ -305,7 +305,8 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
             and session.stopped_turn(current) is None):
         return False
     by_stop = session.stopped_turn(current)
-    terminal = by_stop or closed_turn(current, status, output=output, code=code)
+    terminal = by_stop or closed_turn(current, status, output=output, code=code,
+                                      details=details)
     if status == "completed":
         owner = session._inputs[current["requestId"]]
         # The terminal clock may admit material after the async gate. Claim
@@ -400,17 +401,21 @@ def close_turn(session, submission, turn, status, *, output=None, code=None,
     return True
 
 
-def block_turn(session, submission, record, code) -> None:
+def block_turn(session, submission, record, code, details=None) -> None:
     """Persist the blocked checkpoint on the turn; blocked is not a failure.
 
     The turn keeps the conversation's single open slot, so the queue stays
     where it stands. `Session.recover` continues this same turn after the
-    current execute grant; it does not start a later queued input first.
+    current execute grant; it does not start a later queued input first. A
+    diagnostic is written only when the checkpoint's cause carried one, so a
+    bare authorization checkpoint keeps its previous shape.
     """
     turn = session._turns.get(record.get("turnId"))
     if turn is None or turn["status"] != "running":
         return
     blocked = {**turn, "status": "blocked", "code": code, "blockedAt": now()}
+    if details is not None:
+        blocked["details"] = details
     batch = [{"id": "turn:" + blocked["turnId"], "value": blocked}]
     session.append(batch)
     apply_changes(session, batch)
@@ -426,8 +431,10 @@ def reopen_turn(session, record) -> None:
     turn = session._turns.get(record.get("turnId"))
     if turn is None or turn["status"] != "blocked":
         raise ServiceError("corrupt-session", 503)
+    # The checkpoint's cause and its diagnostic belong to that checkpoint;
+    # the reopened turn starts without them.
     opened = {key: value for key, value in turn.items()
-              if key not in ("code", "blockedAt")}
+              if key not in ("code", "blockedAt", "details")}
     opened["status"] = "running"
     batch = [{"id": "turn:" + opened["turnId"], "value": opened}]
     session.append(batch)
@@ -468,13 +475,17 @@ def stage_cancel(session, record, queue="discard", keep=(),
         stop["queue"] = "preserve"
     batch = [{"id": "stop", "value": stop}]
     if not session.interactive:
-        stopped = {**record, "status": "cancelled", "cancelledAt": stopped_at}
+        stopped = {key: value for key, value in record.items()
+                   if key not in ("code", "details")}
+        stopped.update(status="cancelled", cancelledAt=stopped_at)
         batch.append({"id": "input:" + record["requestId"], "value": stopped})
         return batch, stopped, []
     turn = session._turns.get(record.get("turnId"))
     if turn is None or turn["status"] not in OPEN_TURNS:
         raise ServiceError("nothing-to-cancel")
-    stopped = {**turn, "status": "cancelled", "endedAt": stopped_at}
+    stopped = {key: value for key, value in turn.items()
+               if key not in ("code", "details")}
+    stopped.update(status="cancelled", endedAt=stopped_at)
     batch.append({"id": "turn:" + turn["turnId"], "value": stopped})
     staged = [] if queue == "preserve" else stage_discards(session, batch,
                                                           "cancelled", keep,

@@ -7,14 +7,22 @@ child 完成门的来源复查不可确认时,消息保持 pending、child 保�
 只重开位置并启动输入驱动会重新挂起同一次等待,而 child 那边再也没有人消费
 消息、推进轮次,submission 只能等到期限。
 
-这些用例把派发中的整份日志连同 `.artifacts` 正文冻结成一份副本,再在副本上
-另开一个 server,正是被杀的进程留下的形状。覆盖:
+冷开后同一输入下的 working child 有两种位置,只有一种可以重驱:停在完成门上的
+parked child 最后一次 end 批次已执行、attempt 已终态(无 pending attempt);
+被崩溃打断在模型轮中途的 child 留有 `attempt:<requestRef>:<n>` 为 pending,
+那是中断的在途轮而不是续跑位置。这些用例把派发中的整份日志连同 `.artifacts`
+正文冻结成一份副本,再在副本上另开一个 server,正是被杀的进程留下的形状。覆盖:
 
-- 冷开 `recover()` 重建该输入下没有活驱动的 working child:消息在下一边界
+- 冷开 `recover()` 重建该输入下没有活驱动的 parked child:消息在下一边界
   消费恰一次进入 child 历史、child 以自己的 end 候选完成,父 submission 在
   期限内完成;重复 `recover()` 不再起第二条驱动、不再消费一次。
 - 已按明确拒绝收束的 child(`failed`/`conversation-forbidden`)不被冷恢复
   重驱:它不取得驱动、不产生新模型请求,原终态与已丢弃的消息都不变。
+- 有 pending attempt 的 working child 不被重驱:连子树按 `result-unknown`
+  收束(包括停在完成门上的后代)、崩溃遗留的 attempt 不引出第二次派发,父
+  blocked 检查点照常续行完成。
+- 挂在该输入下的已接纳 observe 等待仍是重建位置:冷开续等而不是按
+  `result-unknown` 收束,没有已接纳等待的后代由既有规则收束来释放它。
 """
 
 import asyncio
@@ -27,6 +35,7 @@ from uuid import uuid4
 
 from solaris_agent import (create_agent_server, define_interactive_channel,
                            define_tool)
+from solaris_agent.core.conversation.delegation import state as delegation_state
 
 from .fakes import PROVIDER, PRINCIPAL
 from .test_completion_material_auth import create_deep
@@ -41,6 +50,7 @@ PARENT_MARKER = "Chat briefly."
 PROBE_MARKER = "Probe deeply."
 DEEP_MARKER = "Deep child path."
 DEEPER_MARKER = "Deepest child path."
+AUDIT_MARKER = "Audit the second path."
 DELEGATION = {"maxGeneration": 3, "maxChildren": 4,
               "targets": {"probe": {"model": "prov/text",
                                     "instructions": PROBE_MARKER,
@@ -51,7 +61,10 @@ DELEGATION = {"maxGeneration": 3, "maxChildren": 4,
                                    "end": END_SCHEMA},
                           "deeper": {"model": "prov/text",
                                      "instructions": DEEPER_MARKER,
-                                     "tools": ["lookup"], "end": END_SCHEMA}}}
+                                     "tools": ["lookup"], "end": END_SCHEMA},
+                          "audit": {"model": "prov/text",
+                                    "instructions": AUDIT_MARKER,
+                                    "end": END_SCHEMA}}}
 END = tool_result(("end", '{"answer": "ok"}'))
 RESUMED = tool_result(("end", '{"answer": "resumed"}'))
 RESUMED_ANSWER = {"answer": "resumed"}
@@ -77,6 +90,13 @@ def create_deeper(key):
     return tool_result(("conversation_create",
                         json.dumps({"key": key, "target": "deeper",
                                     "material": "dig"})))
+
+
+def create_audit(key):
+    """A scripted create of one great-grandchild under the ``audit`` target."""
+    return tool_result(("conversation_create",
+                        json.dumps({"key": key, "target": "audit",
+                                    "material": "audit it"})))
 
 
 class ChildBlockedColdRecoverTests(unittest.IsolatedAsyncioTestCase):
@@ -173,6 +193,18 @@ class ChildBlockedColdRecoverTests(unittest.IsolatedAsyncioTestCase):
     def _internal(carrier) -> list:
         return [entry for entry in carrier.history()
                 if INTERNAL in str(entry.get("content", ""))]
+
+    @staticmethod
+    def _in_flight(session) -> list:
+        """The journal id of every attempt this log still leaves pending."""
+        return sorted(key for key, value in session.journal.records.items()
+                      if key.startswith("attempt:")
+                      and value.get("status") == "pending")
+
+    @staticmethod
+    def _attempt_reference(key) -> str:
+        """The frozen request one attempt journal id belongs to."""
+        return key[len("attempt:"):].rsplit(":", 1)[0]
 
     @staticmethod
     async def _eventually(predicate, timeout=3.0):
@@ -331,3 +363,140 @@ class ChildBlockedColdRecoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._internal(refused), [])
         self.assertEqual((cold.lanes[DEEP_MARKER].streams,
                           cold.lanes[DEEPER_MARKER].streams), (0, 0))
+
+    async def test_a_cold_reopen_settles_an_interrupted_child(self):
+        """A child the crash caught mid-round settles; it is no resume point."""
+        gate = asyncio.Event()
+        hold = asyncio.Event()
+        parent = Lane([create_call("b"), observe_child(),
+                       text_result(PARENT_ANSWER)])
+        # b 停在模型轮中途(hold 永不释放 → attempt 保持 pending),它创建
+        # 的 c 停在完成门上(d 的消息来源在崩溃前已撤权),d 自己已完成。
+        interrupted = Lane([create_deep("c"), (hold, END)])
+        parked = Lane([create_deeper("d"), (gate, END), RESUMED])
+        relayer = Lane([lookup_call(), send_to_parent("relay me"), END])
+        server, session = self._open(RouterProtocol(
+            {PARENT_MARKER: parent, PROBE_MARKER: interrupted,
+             DEEP_MARKER: parked, DEEPER_MARKER: relayer}))
+        submission = await session.submit(request_id="r1", content="go")
+        await self._eventually(lambda: interrupted.streams == 2)
+        await self._eventually(lambda: self._records(session, "inbox:"))
+        self.authority.lose("doc:b")
+        gate.set()
+        await self._blocked(submission)
+        # 崩溃前的形状:父输入持检查点,一个 child 在途、它的后代停在完成门。
+        self.assertEqual(self._committed(session, "b")["status"], "working")
+        self.assertEqual(self._committed(session, "c")["status"], "working")
+        (attempt_key,) = self._in_flight(session)
+        request = session.journal.records[
+            "request:" + self._attempt_reference(attempt_key)]
+        self.assertEqual(request["owner"]["conversationKey"],
+                         self._child(session, "b").key)
+        parked_child = self._child(session, "c")
+        self.assertEqual(self._deliveries(session, parked_child), ["pending"])
+        volume = self._freeze(session)
+        await self._close(server)
+
+        cold = RouterProtocol({PARENT_MARKER: Lane([text_result(PARENT_ANSWER)]),
+                               PROBE_MARKER: Lane([RESUMED]),
+                               DEEP_MARKER: Lane([RESUMED]),
+                               DEEPER_MARKER: Lane([])})
+        _server, restored = self._open(cold, data_dir=volume,
+                                       session_id=session.session_id,
+                                       authority=Authority())
+        interrupted_child = self._child(restored, "b")
+        parked_child = self._child(restored, "c")
+        self.assertIsNone(interrupted_child.task)
+        self.assertIsNone(parked_child.task)
+        self.assertTrue(restored.recover())
+        # 在途轮不是续跑位置:不重驱,连子树按 result-unknown 收束——包括
+        # 停在完成门上、否则会被当作 parked 重驱的后代。
+        self.assertIsNone(interrupted_child.task)
+        self.assertIsNone(parked_child.task)
+        self.assertEqual((self._committed(restored, "b")["status"],
+                          self._committed(restored, "b")["code"]),
+                         ("failed", "result-unknown"))
+        self.assertEqual((self._committed(restored, "c")["status"],
+                          self._committed(restored, "c")["code"]),
+                         ("failed", "result-unknown"))
+        self.assertEqual(self._deliveries(restored, parked_child), ["discarded"])
+        # 父 blocked 检查点照常续行:child 侧收束后 join 不被无人驱动的
+        # 子树挂住,submission 在期限内完成。
+        regained = await restored.submit(request_id="r1",
+                                         content="ignored on replay")
+        self.assertEqual(await asyncio.wait_for(regained.wait(), 3),
+                         {"status": "completed", "output": PARENT_ANSWER})
+        # 崩溃遗留的 pending attempt 仍是原来那一份:没有第二次登记,也没有
+        # 任何被中断轮次的重新派发。
+        self.assertEqual(self._in_flight(restored), [attempt_key])
+        self.assertEqual((cold.lanes[PROBE_MARKER].streams,
+                          cold.lanes[DEEP_MARKER].streams,
+                          cold.lanes[DEEPER_MARKER].streams), (0, 0, 0))
+
+    async def test_a_cold_reopen_rebuilds_a_suspended_wait(self):
+        """A descendant suspended in an admitted wait resumes that wait."""
+        gate = asyncio.Event()
+        hold = asyncio.Event()
+        parent = Lane([tool_result(
+            ("conversation_create",
+             json.dumps({"key": "w", "target": "deeper", "material": "dig"})),
+            ("conversation_create",
+             json.dumps({"key": "a", "target": "probe", "material": "find it"}))),
+            observe_child(), text_result(PARENT_ANSWER)])
+        # w 在已接纳的 observe 等待上等 d,d 停在模型轮中途。
+        waiting = Lane([create_audit("d"), observe_child(), RESUMED])
+        parked = Lane([create_deep("g"), (gate, END), RESUMED])
+        relayer = Lane([query_call(), send_to_parent("relay me"), END])
+        target = Lane([(hold, END)])
+        server, session = self._open(RouterProtocol(
+            {PARENT_MARKER: parent, PROBE_MARKER: parked,
+             DEEP_MARKER: relayer, DEEPER_MARKER: waiting,
+             AUDIT_MARKER: target}))
+        submission = await session.submit(request_id="r1", content="go")
+        await self._eventually(
+            lambda: {"a", "w"} <= {carrier.conversation["delegationKey"]
+                                   for carrier in session._children.values()})
+        suspended = self._child(session, "w")
+        await self._eventually(
+            lambda: delegation_state.suspended_wait(
+                session, suspended, suspended.turn_id) is not None)
+        await self._eventually(lambda: self._records(session, "inbox:"))
+        self.authority.lose("doc:a")
+        gate.set()
+        await self._blocked(submission)
+        self.assertEqual(self._committed(session, "w")["status"], "working")
+        self.assertEqual(self._committed(session, "d")["status"], "working")
+        volume = self._freeze(session)
+        await self._close(server)
+
+        cold = RouterProtocol({PARENT_MARKER: Lane([text_result(PARENT_ANSWER)]),
+                               PROBE_MARKER: Lane([RESUMED]),
+                               DEEP_MARKER: Lane([]),
+                               DEEPER_MARKER: Lane([RESUMED]),
+                               AUDIT_MARKER: Lane([])})
+        _server, restored = self._open(cold, data_dir=volume,
+                                       session_id=session.session_id,
+                                       authority=Authority())
+        waiting_child = self._child(restored, "w")
+        self.assertIsNone(waiting_child.task)
+        self.assertTrue(restored.recover())
+        # 已接纳等待是重建位置:重驱即续等,不按 result-unknown 收束。
+        self.assertIsNotNone(waiting_child.task)
+        regained = await restored.submit(request_id="r1",
+                                         content="ignored on replay")
+        self.assertEqual(await asyncio.wait_for(regained.wait(), 3),
+                         {"status": "completed", "output": PARENT_ANSWER})
+        self.assertEqual((self._committed(restored, "w")["status"],
+                          self._committed(restored, "w")["candidate"]),
+                         ("completed", RESUMED_ANSWER))
+        # 没有已接纳等待的后代仍按既有规则收束,正是它释放了 w 的等待。
+        self.assertEqual((self._committed(restored, "d")["status"],
+                          self._committed(restored, "d")["code"]),
+                         ("failed", "result-unknown"))
+        self.assertEqual((self._committed(restored, "a")["status"],
+                          self._committed(restored, "a")["candidate"]),
+                         ("completed", RESUMED_ANSWER))
+        # w 在冷开只跑等待之后的那一轮,等待本身不重新采样。
+        self.assertEqual(cold.lanes[DEEPER_MARKER].streams, 1)
+        self.assertEqual((cold.lanes[AUDIT_MARKER].streams,
+                          cold.lanes[DEEP_MARKER].streams), (0, 0))

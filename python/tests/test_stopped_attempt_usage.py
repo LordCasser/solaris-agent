@@ -237,7 +237,7 @@ class StoppedAttemptUsageTests(unittest.IsolatedAsyncioTestCase):
 
         session = self.generation(Failure())
         submission = await session.submit(request_id="original", content="input")
-        self.assertEqual(await submission.wait(), {"status": "failed", "code": "transport"})
+        self.assertEqual(await submission.wait(), {"status": "failed", "code": "transport", "retryable": True})
         self.assertEqual(session._attempt_observations, {})
         totals = session.usage()["totals"]
         self.assertEqual(totals["tokens"]["input"]["finalAttempts"], 1)

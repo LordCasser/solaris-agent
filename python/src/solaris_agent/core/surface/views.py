@@ -14,6 +14,42 @@ REWIND_KINDS = ("interactive", "workflow")
 _TERMINAL_VIEWS = {"completed": ("output",), "failed": ("code",),
                    "cancelled": (), "blocked": ("code",), "discarded": ("code",)}
 
+# The one retry table of the public surface. A failed submission publishes
+# `retryable` only for a model protocol verdict, and only `transport` /
+# `rate-limit` answer yes: every other verdict is a deterministic judgement on
+# this request or the result it produced, so sending it again reproduces the
+# same terminal. Everything else that can end an input — a host deadline, an
+# exhausted model/tool quota, an unknown recovery outcome, rejected tool
+# arguments, authorization, storage, damaged records, a host exception — is
+# not a verdict on the model request, so it gets no field at all.
+# `retryable` never enters a record: the fact is saved, the verdict is derived
+# here on read.
+_RETRYABLE_FAILURES = frozenset({"transport", "rate-limit"})
+_MODEL_FAILURES = frozenset({
+    # One send's protocol classification (llm/README), plus the two size
+    # verdicts this SDK reaches on the same request: context-budget before
+    # dispatch and model-output-too-large after it.
+    "transport", "rate-limit", "model-error", "model-auth",
+    "invalid-request", "invalid-stream", "context-overflow", "context-budget",
+    "model-output-too-large", "model-stream-too-large",
+})
+
+
+def model_retryable(code: str) -> bool | None:
+    """The retry classification of one model failure, or None for any other.
+
+    This answers one question: may a host that retries on failure send the
+    same request again? True means the failure looks transient (transport,
+    rate limit); False means retrying reproduces it. It is **not** a promise
+    that the terminal can be resumed in place, that a remote side effect may
+    be performed twice, or that this SDK already retried the request.
+    """
+    if code in _RETRYABLE_FAILURES:
+        return True
+    if code in _MODEL_FAILURES:
+        return False
+    return None
+
 
 def submission_view(record: dict, turn: dict | None = None) -> dict:
     """Project one input's result as the Submission.wait() surface.
@@ -24,6 +60,13 @@ def submission_view(record: dict, turn: dict | None = None) -> dict:
     authorization is a checkpoint, not a failure. An input without a turn —
     a queued delivery dropped as `discarded`, or a channel whose input is its
     own processing record — projects its own delivery state.
+
+    A `failed` terminal also publishes the optional diagnostic the record
+    kept (`details`) and, for a model failure, its retry classification
+    (`retryable`, see `model_retryable`). Both sit beside `code` rather than
+    inside a nested error object, and either is absent when the record has
+    nothing to say. Only `failed` carries them: `blocked` is a checkpoint,
+    `discarded` a cascade the input never ran, and `cancelled` a decision.
 
     This is the single read of a replayed terminal record, so a record without
     its required fields (status, output, code, requestId) is a corrupt session
@@ -45,7 +88,21 @@ def submission_view(record: dict, turn: dict | None = None) -> dict:
         view["output"] = source["output"]
     elif status != "cancelled":
         view["code"] = source["code"]
+        if status == "failed":
+            _failure_fields(view, source)
     return view
+
+
+def _failure_fields(view, source) -> None:
+    """Copy the failure's diagnostic and derive its retry class, if any."""
+    if "details" in source:
+        try:
+            view["details"] = clone(source["details"])
+        except (TypeError, ValueError, OverflowError):
+            raise ServiceError("corrupt-session", 503) from None
+    retryable = model_retryable(source["code"])
+    if retryable is not None:
+        view["retryable"] = retryable
 
 
 def session_view(session_id, channel, kind, status, created_at, loop=None,

@@ -229,7 +229,7 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         failed = self._create(FakeProtocol(error=ModelError("model-auth")))
         done = await failed.submit(request_id="r1", content="question-1")
         self.assertEqual(await done.wait(),
-                         {"status": "failed", "code": "model-auth"})
+                         {"status": "failed", "code": "model-auth", "retryable": False})
         changes = self._changes(failed)
         self.assertEqual({value["status"] for value in self._values(changes, "input:r1")},
                          {"accepted"})
@@ -356,7 +356,7 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         session = self._create(protocol)
         first = await session.submit(request_id="r1", content="question-1")
         second = await session.submit(request_id="r2", content="question-2")
-        self.assertEqual(await first.wait(), {"status": "failed", "code": "model-auth"})
+        self.assertEqual(await first.wait(), {"status": "failed", "code": "model-auth", "retryable": False})
         self.assertEqual(await second.wait(), {"status": "discarded",
                                                "code": "model-auth"})
         self.assertEqual(protocol.calls, 1)

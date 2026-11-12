@@ -302,7 +302,7 @@ class SummaryResumeTests(unittest.IsolatedAsyncioTestCase):
         submission = await cold.submit(request_id="r2", content="ignored on replay")
         self.assertTrue(cold.recover())
         self.assertEqual(await asyncio.wait_for(submission.wait(), 2),
-                         {"status": "failed", "code": "context-budget"})
+                         {"status": "failed", "code": "context-budget", "retryable": False})
 
         # 两次 attempt 用尽:不再发起第 3 次,也不采用任何候选。
         self.assertEqual(len(cold.protocol.requests), 1)

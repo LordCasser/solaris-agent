@@ -78,7 +78,11 @@ async def run_workflow(session, submission, record) -> None:
         except (TimeoutError, ModelError, ServiceError) as error:
             context.revoke()
             code = "deadline" if isinstance(error, TimeoutError) else error.code
-            fail_or_block(session, submission, record, code)
+            # A cause that carried a diagnostic keeps it into the input
+            # terminal; the terminal applies the same narrow shape gate the
+            # attempt record used, so a plain code keeps its old form.
+            fail_or_block(session, submission, record, code,
+                          getattr(error, "details", None))
             return
         except BaseException:
             context.revoke()

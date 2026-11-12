@@ -170,7 +170,7 @@ class WorkflowClosedPendingTests(unittest.IsolatedAsyncioTestCase):
         message_id = self._message_id(session)
         gate.set()
         self.assertEqual(await asyncio.wait_for(submission.wait(), 3),
-                         {"status": "failed", "code": "invalid-stream"})
+                         {"status": "failed", "code": "invalid-stream", "retryable": False})
         # 消息明确未处理,不留在已结束的 turn 上
         self.assertEqual(self._deliveries(session), ["discarded"])
         carrier = self._investigation(session)

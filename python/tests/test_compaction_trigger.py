@@ -315,7 +315,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         session = self._session(protocol)
         submission = await session.submit(request_id="r1", content="x" * 18000)
         self.assertEqual(await submission.wait(),
-                         {"status": "failed", "code": "context-budget"})
+                         {"status": "failed", "code": "context-budget", "retryable": False})
         self.assertEqual(protocol.requests, [])
         self.assertEqual(self._of(self._changes(session), "compaction:"), [])
 
@@ -331,7 +331,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
                 await self._closed_turn(session, protocol)
                 submission = await session.submit(request_id="r2", content=QUESTION)
                 self.assertEqual(await submission.wait(),
-                                 {"status": "failed", "code": "context-budget"})
+                                 {"status": "failed", "code": "context-budget", "retryable": False})
                 self.assertEqual(len(protocol.requests), 2)
                 changes = self._changes(session)
                 self.assertNotIn("replacement", self._of(changes, "compaction:")[-1])
@@ -356,7 +356,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         await self._closed_turn(session, protocol)
         submission = await session.submit(request_id="r2", content=QUESTION)
         self.assertEqual(await submission.wait(),
-                         {"status": "failed", "code": "context-budget"})
+                         {"status": "failed", "code": "context-budget", "retryable": False})
         self.assertEqual(len(protocol.requests), 3)
         changes = self._changes(session)
         summary_ref = self._of(changes, "compaction:")[0]["summary"]
@@ -397,7 +397,7 @@ class CompactionTriggerTests(unittest.IsolatedAsyncioTestCase):
         await self._closed_turn(session, protocol)
         submission = await session.submit(request_id="r2", content=QUESTION)
         self.assertEqual(await submission.wait(),
-                         {"status": "failed", "code": "context-budget"})
+                         {"status": "failed", "code": "context-budget", "retryable": False})
         self.assertEqual(len(protocol.requests), 2)
         changes = self._changes(session)
         self.assertEqual(len(self._of(changes, "compaction:")), 1)

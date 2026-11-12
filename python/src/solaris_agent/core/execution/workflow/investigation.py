@@ -309,9 +309,9 @@ async def drive(session, submission, record, carrier, revoke, *,
                                           tool_batch.adopted_calls(result), complete,
                                           response=result)
 
-    def fail(code):
+    def fail(code, details=None):
         revoke()
-        fail_or_block(session, submission, record, code)
+        fail_or_block(session, submission, record, code, details)
 
     frozen = resume
     while not session.input_settled(record["requestId"]):

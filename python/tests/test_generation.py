@@ -73,7 +73,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         session = self._create(self._server(protocol))
         submission = await session.submit(request_id="r1", content="hello")
         result = await submission.wait()
-        self.assertEqual(result, {"status": "failed", "code": "model-auth"})
+        self.assertEqual(result, {"status": "failed", "code": "model-auth", "retryable": False})
         self.assertEqual(session.view()["status"], "failed")
         attempts = [change for record in self._journal(session) for change in record["changes"]
                     if change["id"].startswith("attempt:")]

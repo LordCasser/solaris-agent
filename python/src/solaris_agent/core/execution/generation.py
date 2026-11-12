@@ -63,12 +63,17 @@ def stop_text(result) -> str:
     return result["text"]
 
 
-def fail_or_block(session, submission, record, code) -> None:
-    """Unknown authorization keeps the checkpoint blocked; anything else fails."""
+def fail_or_block(session, submission, record, code, details=None) -> None:
+    """Unknown authorization keeps the checkpoint blocked; anything else fails.
+
+    `details` is the cause's own diagnostic; the terminal filters it through
+    the same narrow gate as the attempt record, so a code-only failure keeps
+    its previous shape.
+    """
     if code == "authorization-unavailable":
-        session.block_input(submission, record, code)
+        session.block_input(submission, record, code, details=details)
     else:
-        session.fail_input(submission, record, code)
+        session.fail_input(submission, record, code, details=details)
 
 
 def register_attempt(session, record, request_ref, number=1) -> dict | None:
@@ -241,7 +246,8 @@ async def run_generation(session, submission, record, *, resume_ref=None) -> Non
                     _same_number(failed_attempt(error.code, started_at(attempt),
                                                 error), attempt)):
                 return
-        session.fail_input(submission, record, error.code)
+        session.fail_input(submission, record, error.code,
+                           details=getattr(error, "details", None))
         return
     except ServiceError as error:
         code = "deadline" if expired(record.get("deadlineAt")) else error.code

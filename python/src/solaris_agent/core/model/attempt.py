@@ -8,6 +8,7 @@ from ..tool.receipt import arguments_marker
 
 _STOP_VALUES = ("stop", "tools", "length")
 _OBSERVATION = "attemptObservation"
+_UPSTREAM_FIELDS = ("type", "message", "truncated")
 
 
 def _carry(error, snapshot):
@@ -291,6 +292,40 @@ def succeeded_attempt(result: dict, started_at: str | None = None) -> dict:
     return record
 
 
+def public_diagnostics(details) -> dict | None:
+    """The one shape a failure may persist beside its code, or None.
+
+    An error can carry more than one kind of detail. The provider's own
+    diagnostic of a failed response is worth keeping — it is what lets a host
+    tell two failures of the same code apart — while the transport's probe of
+    a non-event-stream body (`status`, wire `code`) is private protocol state
+    that only describes how this SDK read one response. Only the upstream
+    block, with only its own fields, is accepted; every other shape, and an
+    upstream block that carries no usable field, yields None so the record
+    keeps its previous code-only form instead of an empty object. A field of
+    the wrong type rejects the whole block rather than being dropped, because
+    a malformed diagnostic is not one this layer may repair.
+
+    Callers use this as the single gate before writing diagnostics, so a
+    producer cannot widen what a persisted record contains. Persisted details
+    pass through unchanged, which is what lets recovery replay them.
+    """
+    if not isinstance(details, dict) or set(details) != {"upstream"}:
+        return None
+    upstream = details["upstream"]
+    if not isinstance(upstream, dict) or set(upstream) - set(_UPSTREAM_FIELDS):
+        return None
+    if not upstream:
+        return None
+    for field in ("type", "message"):
+        if field in upstream and not (isinstance(upstream[field], str)
+                                      and upstream[field]):
+            return None
+    if "truncated" in upstream and not isinstance(upstream["truncated"], bool):
+        return None
+    return {"upstream": dict(upstream)}
+
+
 def failed_attempt(code: str, started_at: str | None = None, cause=None) -> dict:
     """Build the persisted record for a failed attempt.
 
@@ -299,12 +334,16 @@ def failed_attempt(code: str, started_at: str | None = None, cause=None) -> dict
     confirmed stay confirmed, because a failure terminal adds no confirmation
     and withdraws none (usage-statistics, 原 attempt 是唯一统计事实).
     `cause` is the failure that ended the dispatch — passing it is what carries
-    the observation here; an attempt that observed nothing stays a plain record.
+    the observation here and the diagnostic the cause itself allowed; an
+    attempt that observed nothing and diagnosed nothing stays a plain record.
     """
     record = {"number": 1, "status": "failed"}
     if started_at is not None:
         record["startedAt"] = started_at
     record["error"] = {"code": code}
+    diagnostics = public_diagnostics(getattr(cause, "details", None))
+    if diagnostics is not None:
+        record["error"]["details"] = diagnostics
     record["finishedAt"] = now()
     observed = _observation(cause)
     if observed is not None and observed["usage"]:

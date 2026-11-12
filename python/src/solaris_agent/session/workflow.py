@@ -133,7 +133,9 @@ def stage_cancel(session, record, scope="current-turn") -> tuple[list, dict]:
     the next fixed point still fires. A workflow input has no future trigger,
     so both values stage the same batch there.
     """
-    stopped = {**record, "status": "cancelled", "cancelledAt": now()}
+    stopped = {key: value for key, value in record.items()
+               if key not in ("code", "details")}
+    stopped.update(status="cancelled", cancelledAt=now())
     stop = {"status": "cancelled", "requestId": record["requestId"],
             "requestedAt": stopped["cancelledAt"]}
     batch = [{"id": "stop", "value": stop},

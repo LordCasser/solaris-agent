@@ -228,7 +228,7 @@ class WorkflowInvocationTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(asyncio.gather(
                     *(event.wait() for event in protocol.entered.values())), 1)
                 protocol.release["K1"].set()
-                expected = ({"status": "failed", "code": "invalid-stream"}
+                expected = ({"status": "failed", "code": "invalid-stream", "retryable": False}
                             if failure == "model" else {
                                 "status": "blocked", "code": "authorization-unavailable"})
                 self.assertEqual(await asyncio.wait_for(submission.wait(), 1), expected)

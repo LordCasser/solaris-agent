@@ -10,8 +10,9 @@ from ...execution.generation import (register_attempt, request_attribution,
                                      resolve_secret, started_at, stop_text)
 from ...execution.tree_quota import (MODEL_CODE, commit_model_request,
                                      take_model_call)
-from ...model import (build_request, exceeds_context, failed_attempt, run_attempt,
-                      stopped_unknown_attempt, succeeded_attempt)
+from ...model import (build_request, exceeds_context, failed_attempt,
+                      public_diagnostics, run_attempt, stopped_unknown_attempt,
+                      succeeded_attempt)
 from ...model.selection import (apply_selection, attach_sources,
                                 checked_sources, relayed_sources, selector_of,
                                 skill_sources, unique_sources)
@@ -671,7 +672,12 @@ async def _ask(session, carrier, record, prepared) -> AskReceipt:
     except ModelError as error:
         _settle_attempt(session, record, request_ref, attempt,
                         failed_attempt(error.code, started_at(attempt), error))
-        raise ServiceError(error.code) from None
+        # The failure stays this call's own, so the diagnostic the model
+        # error allowed becomes the call failure's details: the same narrow
+        # shape gate decides what may be written, and a code-only failure
+        # keeps its previous receipt.
+        raise ServiceError(error.code, details=public_diagnostics(
+            getattr(error, "details", None))) from None
     except ServiceError as error:
         # The qualification that guards the send can refuse it before the
         # stream (an already reached deadline, or a cause the invocation lost).

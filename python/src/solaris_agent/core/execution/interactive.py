@@ -83,8 +83,8 @@ def _handler(session, submission, record, specs, tools):
         return await _after_result(session, submission, record, specs, tools,
                                    result)
 
-    def fail(code):
-        fail_or_block(session, submission, record, code)
+    def fail(code, details=None):
+        fail_or_block(session, submission, record, code, details)
 
     return handle, fail
 

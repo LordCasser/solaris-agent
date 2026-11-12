@@ -297,7 +297,7 @@ class P1FixTests(unittest.IsolatedAsyncioTestCase):
         session = self._create(protocol)
         submission = await session.submit(request_id="r1", content="x" * 40000)
         self.assertEqual(await submission.wait(),
-                         {"status": "failed", "code": "context-budget"})
+                         {"status": "failed", "code": "context-budget", "retryable": False})
         self.assertEqual(protocol.calls, 0)
         changes = self._changes(session)
         self.assertEqual(self._values(changes, "input:r1")[-1]["code"], "context-budget")

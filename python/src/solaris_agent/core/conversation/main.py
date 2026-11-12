@@ -46,12 +46,14 @@ def new_turn(request_id: str) -> tuple[str, dict]:
 
 
 def closed_turn(turn: dict, status: str, *, output=None, code=None,
-                at: str | None = None) -> dict:
+                details=None, at: str | None = None) -> dict:
     """Close one turn record with its terminal status and outcome.
 
     The turn owns the terminal: `output` is the business result of a completed
-    turn and `code` the stable cause of a failed one. The base fields are
-    rebuilt so a closed record never carries an earlier checkpoint's cause.
+    turn, `code` the stable cause of a failed one and `details` the diagnostic
+    that cause allowed. The base fields are rebuilt so a closed record never
+    carries an earlier checkpoint's cause; the same holds for its diagnostic,
+    which is written only when this terminal has one.
     """
     value = {"turnId": turn["turnId"], "requestId": turn["requestId"],
              "status": status, "startedAt": turn["startedAt"],
@@ -60,6 +62,8 @@ def closed_turn(turn: dict, status: str, *, output=None, code=None,
         value["output"] = output
     if code is not None:
         value["code"] = code
+    if details is not None:
+        value["details"] = details
     return value
 
 

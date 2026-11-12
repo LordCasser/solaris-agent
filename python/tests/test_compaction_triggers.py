@@ -109,7 +109,7 @@ class OverflowTriggerTests(unittest.IsolatedAsyncioTestCase):
         await (await session.submit(request_id="r1", content="q1")).wait()
         second = await session.submit(request_id="r2", content=QUESTION)
         self.assertEqual(await second.wait(),
-                         {"status": "failed", "code": "context-budget"})
+                         {"status": "failed", "code": "context-budget", "retryable": False})
         self.assertEqual(len(protocol.requests), 4)
         self.assertEqual(len(self._summaries(session)), 1)
         self.assertEqual(len(self._compactions(session)), 1)
@@ -130,7 +130,7 @@ class OverflowTriggerTests(unittest.IsolatedAsyncioTestCase):
         await (await session.submit(request_id="r1", content="q1")).wait()
         second = await session.submit(request_id="r2", content=QUESTION)
         self.assertEqual(await second.wait(),
-                         {"status": "failed", "code": "context-budget"})
+                         {"status": "failed", "code": "context-budget", "retryable": False})
         self.assertEqual(len(protocol.requests), 3)
         self.assertEqual(len(self._summaries(session)), 1)
         self.assertEqual(len(self._compactions(session)), 1)

@@ -94,8 +94,25 @@ def qualify_delivery(session, owner, material, producers) -> None:
 
 
 def _has_material(result):
+    """Whether this view asks about saved session material at all.
+
+    Output and progress details are saved business values, so they always ask.
+    Error details ask only when they carry something besides the upstream
+    diagnostic excerpt: that excerpt is the provider's own account of a failed
+    response, not content this session read, so it is not material and needs
+    no `read` question. Any other detail — including a falsey value, which is
+    present by key — keeps the previous rule.
+    """
     return ("output" in result or "details" in result["progress"]
-            or "details" in result.get("error", {}))
+            or _material_details(result.get("error", {})))
+
+
+def _material_details(error):
+    """Whether saved error details ask about material, not just the upstream."""
+    if "details" not in error:
+        return False
+    details = error["details"]
+    return not (isinstance(details, dict) and set(details) == {"upstream"})
 
 
 def capture(session, full, physical_seq, request_id) -> CapturedInput:

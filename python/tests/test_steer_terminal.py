@@ -139,7 +139,7 @@ class SteerTerminalTests(unittest.IsolatedAsyncioTestCase):
         second = await session.submit(request_id="a-second", content="second", mode="steer")
         protocol.release.set()
         self.assertEqual(await asyncio.wait_for(owner.wait(), 1),
-                         {"status": "failed", "code": "invalid-stream"})
+                         {"status": "failed", "code": "invalid-stream", "retryable": False})
         self.assertEqual(await follow.wait(),
                          {"status": "discarded", "code": "invalid-stream"})
         for submission, output in ((first, "first"), (second, "second")):

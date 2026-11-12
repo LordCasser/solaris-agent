@@ -418,7 +418,7 @@ class ResponseAdoptionTests(unittest.IsolatedAsyncioTestCase):
                 submission = await session.submit(request_id="original", content="go")
                 if mode == "failed":
                     self.assertEqual(await submission.wait(),
-                                     {"status": "failed", "code": "transport"})
+                                     {"status": "failed", "code": "transport", "retryable": True})
                 else:
                     await asyncio.wait_for(protocol.protocol.started.wait(), 1)
                     self.assertTrue(all("result" not in request

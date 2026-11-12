@@ -7,8 +7,8 @@ from ....records import checkpoint
 from ....util.json_copy import clone
 from ....util.time import expired
 from ...context import build_generation_messages
-from ...model import (build_request, pending_attempt, run_attempt,
-                      stopped_unknown_attempt, succeeded_attempt)
+from ...model import (build_request, pending_attempt, public_diagnostics,
+                      run_attempt, stopped_unknown_attempt, succeeded_attempt)
 from ...model.selection import apply_selection, attach_sources
 from ...model.skill_text import authorize_request_read, outbound
 from ..generation import (failed_attempt, request_attribution,
@@ -318,7 +318,12 @@ async def _sample(context, key, config, entry, provider, material) -> str:
         # A stop or expiry that won during the failed send still decides the
         # input after the attempt's own outcome is durable.
         context._execution_check()
-        raise ServiceError(code) from None
+        # The failure leaves this sample as a service error, so the cause's
+        # diagnostic travels with it: the same allowed shape the attempt
+        # already kept reaches the input terminal instead of being dropped by
+        # the layer change.
+        raise ServiceError(code, details=public_diagnostics(
+            getattr(error, "details", None))) from None
     except ServiceError as error:
         _settle_attempt(session, record, request_ref, attempt,
                         failed_attempt(error.code, started_at(attempt), error))

@@ -771,7 +771,7 @@ class BusinessFailureTests(_Case):
         self.assertEqual((stop["requestId"], stop["queue"]), ("r1", "preserve"),
                          "前提:一条点名 r1 的保留决定仍在生效")
         self.assertEqual(await asyncio.wait_for(second.wait(), 2),
-                         {"status": "failed", "code": "model-auth"},
+                         {"status": "failed", "code": "model-auth", "retryable": False},
                          "r2 是业务失败,不是丢失结局")
         # 先读日志再等句柄:错误实现会让 r3 被当成保留队列而派发,它的句柄
         # 于是永远不会变成 discarded;断言写在前面,失败读起来是"少了哪条
