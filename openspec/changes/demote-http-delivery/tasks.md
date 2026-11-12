@@ -157,3 +157,28 @@ Rust 实现报告了一个真实分歧:它把「已进入 `execute` 后被取消
 **sol 补充的一条硬约束**:「持久写入派发事实」与「宿主处理器第一条指令」**无法原子**,必须显式定义一个统一的线性化点并测试;不能同时声称"函数没跑就必定 not-executed"和"跑过就必有持久事实"。
 
 **后续顺序**(排除在途 #1–#3、#7):#8(连同 #16 测试)→ #4 → #11 → #10;#14/#15 并入 #1/#2 的验收,不单列。
+
+## 审查驱动的修复与最终门禁(2026-11-13)
+
+**已修并提交**(每项均先红后绿):
+- Python `0a5be02`:safe 在进入 `execute` 时写派发事实;历史改用冻结来源解析(与 `fact_read` 同源)。
+- TypeScript `d8b2bd1`:同上。
+- Rust `e1505ac`:`open_running` 返回 `bool`,停止批已闭合时**拒绝执行**(多线程会合点证明修前 execute 1 次、修后 0 次);历史改用 `records/read_sources.rs::frozen_sources`。
+
+**最终门禁(顺序运行)**:
+
+| 套件 | 结果 |
+| --- | --- |
+| Python | **1581 passed / 1787 subtests / 0 failed** |
+| TypeScript | **2421 passed / 0 failed** |
+| Rust 默认 | **116 个目标 / 0 failed** |
+| Rust `--features mcp` | **116 个目标 / 1388 passed / 0 failed** |
+
+**未修、已裁决待排期**(sol 建议顺序 #8 → #4 → #11 → #10):
+- #8 TS/Python 两条 MCP 公开错误仍回显启动命令(含 #16 测试需改为完整等值+多哨兵)
+- #4 TS `conversation_observe` 先登记后检测环,崩溃可能把应拒绝的等待恢复为真实等待
+- #11 Rust 缺单 session 关闭(`Session::close` 仍 `pub(crate)`)
+- #10 工具回执消息字段集三语不一致(`callId` vs `createdAt`/`requestId`)
+- #12 Python `Submission.join` 应收回为 `_join`
+
+**已裁决为不修**:#6(透传集合差异,取消机制本就不同)、#9(conversation 不含正文,非授权绕过)、#13/#17(类型名缺失与运行时可达,均非缺陷)。
