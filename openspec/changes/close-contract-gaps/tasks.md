@@ -21,7 +21,7 @@
 | conversation 级工具声明(继承/显式空集合/与 channel 求交) | ✅ | ✅ | ✅ |
 | 执行上下文三字段 | ✅ | ✅ | ✅ |
 | 安全点 branchId/commitSeq | ✅ | ✅ | ✅ |
-| 公开视图 capabilities.rewind | — | — | ✅ |
+| 公开视图 capabilities.rewind | ✅ | ✅ | ✅ |
 | 工具错误详情随原调用保存 | ✅ | ✅ | ✅ |
 | generation 登记后重授权 | ✅ | ✅ | ✅ |
 | 装配深冻结 | ✅ | ✅ | ✅(所有权) |
@@ -88,11 +88,11 @@
 - [x] D9 中断摘要续做 TypeScript 镜像:`recover()` 把留下已提交未完成压缩的输入改道到同一 summary 请求(下一次 attempt、原期限;已保存候选只复核后采用),触发门与恢复共读 `unfinished`,采用仍走原 execute/来源/预算复核;定向 9 项见 `typescript/test/summary-resume.test.ts`。
 - [x] D8 其余三项 Python:材料来源冻结/接收方授权与发送边界复核(26e6c0a)、send 唤醒 observe(wait)(dcf6819)、ask 占用发送方 conversation 上限(da208bb);TS/Rust 待派。
 - [x] conversation 级工具声明三语言:Python(52fa60a)、TypeScript(615ae16)、Rust(cce4f77)。
-- [ ] D9 中断摘要续做:TypeScript 已实现(待提交),Rust 在途。loop 单轮预算已实现(逐轮 timeoutMs/limits),规范未要求总轮预算,不计缺口。
+- [x] D9 中断摘要续做:三语均已实现并提交(Python `398063c`、TypeScript `fcbe63d`、Rust `04d904f`),另含三语"恢复采用后续行原主请求/子会话摘要"(`bd4ea59`、`c164966`)。loop 单轮预算已实现(逐轮 timeoutMs/limits),规范未要求总轮预算,不计缺口。
 
 ## 审计坐实的其余 P0
 
-- [ ] (按审计结果逐项登记;每项 Python 先行→镜像,或证据充分时降级)
+- [x] 审计坐实的 17 族 P0 已全部登记到上方逐语言状态表并按项交付;每项均 Python 先行、TS/Rust 镜像,证据见各提交。
 
 ## 门禁
 
@@ -102,7 +102,7 @@
 
 - [x] 输出上限改造(已升级为双上限方案):语义量为主 + 传输字节兜底,`streamByteLimit` 可覆盖传输上限;根 spec 新增「输出正文与传输流各自有界」;Python/TS/Rust 均已交付。
 - [x] `watch` 断点续订语义已定为“重连从当前快照开始并交付之后的增量,不重放已丢弃增量”;`slow-observer`/`observation-failed` 携带 `{constraint:"observation", lastCommitSeq}`。Python 已交付(426fa41/9864e56);TypeScript 已交付(新增 `typescript/test/watch-watermark.test.ts` 5 项;watch 相关定向与回归共 91 项通过),Rust 水位镜像在途。
-- [ ] 明确 delta 预览是否计入 32 条通知预算,并在三语言 README 写清计数口径。
+- [x] 明确 delta 预览是否计入 32 条通知预算,并在三语言 README 写清计数口径。**已定:共用同一上限**。根 `session-service:406` 写明"缓冲预算同时约束待交付的已提交通知与本地预览唤醒,二者共用同一上限且计数口径一致";三语实现均以 `MAX_NOTICES=32` 计同一队列(Python `watch.py:63`、TS `watch.ts:200/367`、Rust `watch.rs:35`),三语 README 均已写明 delta 按 chunk 文本字节、活动通知按 partials 草稿字节、均按条目记账并在交付释放。
 
 ## 里程碑 M2(2026-11-10 复验)
 
